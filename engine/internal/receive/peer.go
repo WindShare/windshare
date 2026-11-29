@@ -163,10 +163,13 @@ func (paths *receiverContentPaths) observeContent(activity []transferlanes.Conte
 	paths.directAdmitted = false
 	paths.direct = false
 	paths.relay = false
+	var relayAdmitted bool
 	for _, entry := range activity {
 		if entry.Route == transferlanes.RouteDirect {
 			paths.directAdmitted = entry.AdmittedLanes > 0
 			paths.hadDirectTraffic = paths.hadDirectTraffic || entry.UsefulBytes > 0
+		} else {
+			relayAdmitted = relayAdmitted || entry.AdmittedLanes > 0
 		}
 		if entry.UsefulBytes == 0 || entry.LastUsefulAt.IsZero() || now.Sub(entry.LastUsefulAt) > receiverContentActivityWindow {
 			continue
@@ -181,7 +184,10 @@ func (paths *receiverContentPaths) observeContent(activity []transferlanes.Conte
 	if wasAdmitted && !paths.directAdmitted && paths.hadDirectTraffic {
 		paths.fallbackPending = true
 	}
-	if paths.fallbackPending && paths.relay {
+	// Useful bytes are recent history. When the session is stopping, every lane
+	// is retired and nothing carries content, so "using relay" would be false;
+	// the fallback stays pending until a relay lane is admitted again.
+	if paths.fallbackPending && paths.relay && relayAdmitted {
 		paths.fallbackPending = false
 		paths.observation.fallback(FailurePeerStopped)
 	}

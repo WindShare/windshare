@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
+	"github.com/windshare/windshare/core/transfer"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 	"github.com/windshare/windshare/engine/internal/task"
 )
@@ -124,6 +125,46 @@ func TestReceiverContentPathsDescribeUsefulDeliveryAndRealFallback(t *testing.T)
 		if _, ok := event.(FallbackObserved); ok {
 			t.Fatal("idle peer invented fallback")
 		}
+	}
+}
+func TestReceiverContentPathsDoNotClaimRelayFallbackWhenEveryLaneIsRetired(t *testing.T) {
+	observation, events := newTestObservation(t)
+	paths := newReceiverContentPaths(observation)
+	now := time.Unix(100, 0)
+	direct := transferlanes.ContentActivity{Route: transferlanes.RouteDirect, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now}
+	relay := transferlanes.ContentActivity{Route: transferlanes.RouteRelay, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now}
+	paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now)
+	// A local or sender stop retires all lanes at once while the relay's last
+	// useful delivery is still recent; no relay lane remains to fall back to.
+	direct.AdmittedLanes, relay.AdmittedLanes = 0, 0
+	paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now)
+	countFallbacks := func() (count int) {
+		for _, event := range *events {
+			if _, ok := event.(FallbackObserved); ok {
+				count++
+			}
+		}
+		return count
+	}
+	if got := countFallbacks(); got != 0 {
+		t.Fatalf("fallbacks after stop = %d, want 0", got)
+	}
+	// The same loss still reports the fallback once a relay lane carries content.
+	relay.AdmittedLanes = 1
+	paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now)
+	if got := countFallbacks(); got != 1 {
+		t.Fatalf("fallbacks after relay lane returned = %d, want 1", got)
+	}
+}
+func TestObserveUntilStoppedSkipsObservationsAfterTaskStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	observed := 0
+	observe := observeUntilStopped(ctx, func(transfer.ReceiveProgressSnapshot) { observed++ })
+	observe(transfer.ReceiveProgressSnapshot{})
+	cancel()
+	observe(transfer.ReceiveProgressSnapshot{})
+	if observed != 1 {
+		t.Fatalf("observed=%d, want only the observation before the stop", observed)
 	}
 }
 func TestReceiverPeerFactoryFailurePreservesRequiredAdmission(t *testing.T) {
