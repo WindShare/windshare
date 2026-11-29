@@ -138,21 +138,42 @@ func recordReceiverAdmissionDecision(
 const receiverContentActivityWindow = 2 * time.Second
 
 type receiverContentPaths struct {
-	mu               sync.Mutex
-	observation      getObservation
-	direct           bool
-	relay            bool
-	published        ContentPath
-	directAdmitted   bool
-	hadDirectTraffic bool
-	fallbackPending  bool
-	operation        receivecontract.OperationID
-	job              transfer.TransferJobID
+	mu                 sync.Mutex
+	observation        getObservation
+	direct             bool
+	relay              bool
+	published          ContentPath
+	directAdmitted     bool
+	hadDirectTraffic   bool
+	relayUsefulBytes   uint64
+	fallbackPending    bool
+	fallbackRelayBytes uint64
+	operation          receivecontract.OperationID
+	job                transfer.TransferJobID
 }
 
 func newReceiverContentPaths(observation getObservation) *receiverContentPaths {
 	return &receiverContentPaths{observation: observation}
 }
+
+// resetGeneration clears per-generation lane state before a replacement
+// session publishes content activity, while retaining the last published path
+// and transfer identity so unchanged paths do not duplicate status output.
+func (paths *receiverContentPaths) resetGeneration() {
+	if paths == nil {
+		return
+	}
+	paths.mu.Lock()
+	paths.direct = false
+	paths.relay = false
+	paths.directAdmitted = false
+	paths.hadDirectTraffic = false
+	paths.relayUsefulBytes = 0
+	paths.fallbackPending = false
+	paths.fallbackRelayBytes = 0
+	paths.mu.Unlock()
+}
+
 func (paths *receiverContentPaths) observeContent(activity []transferlanes.ContentActivity, now time.Time) {
 	if paths == nil {
 		return
@@ -160,34 +181,55 @@ func (paths *receiverContentPaths) observeContent(activity []transferlanes.Conte
 	paths.mu.Lock()
 	defer paths.mu.Unlock()
 	wasAdmitted := paths.directAdmitted
+	prevRelayBytes := paths.relayUsefulBytes
 	paths.directAdmitted = false
 	paths.direct = false
 	paths.relay = false
+	var relayUsefulBytes uint64
 	for _, entry := range activity {
-		if entry.Route == transferlanes.RouteDirect {
-			paths.directAdmitted = entry.AdmittedLanes > 0
-			paths.hadDirectTraffic = paths.hadDirectTraffic || entry.UsefulBytes > 0
-		}
-		if entry.UsefulBytes == 0 || entry.LastUsefulAt.IsZero() || now.Sub(entry.LastUsefulAt) > receiverContentActivityWindow {
-			continue
-		}
+		admitted := entry.AdmittedLanes > 0
+		active := admitted && entry.UsefulBytes > 0 && !entry.LastUsefulAt.IsZero() && now.Sub(entry.LastUsefulAt) <= receiverContentActivityWindow
 		switch entry.Route {
 		case transferlanes.RouteDirect:
-			paths.direct = true
+			paths.directAdmitted = paths.directAdmitted || admitted
+			paths.hadDirectTraffic = paths.hadDirectTraffic || entry.UsefulBytes > 0
+			if active {
+				paths.direct = true
+			}
 		case transferlanes.RouteRelay, transferlanes.RouteTURN:
-			paths.relay = true
+			relayUsefulBytes = saturatingAddUint64(relayUsefulBytes, entry.UsefulBytes)
+			if active {
+				paths.relay = true
+			}
 		}
 	}
-	if wasAdmitted && !paths.directAdmitted && paths.hadDirectTraffic {
+	paths.relayUsefulBytes = relayUsefulBytes
+	// Disarm fallbackPending whenever a direct lane is admitted again so a
+	// transient outage of every route cannot later claim WebRTC is unavailable
+	// while direct traffic is healthy.
+	if paths.directAdmitted {
+		paths.fallbackPending = false
+	} else if wasAdmitted && paths.hadDirectTraffic {
 		paths.fallbackPending = true
+		paths.fallbackRelayBytes = prevRelayBytes
 	}
-	if paths.fallbackPending && paths.relay {
+	// Require both an active admitted relay/TURN route and new delivered relay
+	// bytes past the pre-loss watermark so retired routes or staggered teardown
+	// without SessionTerminal cannot turn pre-drop relay history into a fallback.
+	if paths.fallbackPending && paths.relay && relayUsefulBytes > paths.fallbackRelayBytes {
 		paths.fallbackPending = false
 		paths.observation.fallback(FailurePeerStopped)
 	}
 	if path, changed := paths.changedPathLocked(); changed {
 		paths.observation.contentPath(path)
 	}
+}
+
+func saturatingAddUint64(a, b uint64) uint64 {
+	if b > ^uint64(0)-a {
+		return ^uint64(0)
+	}
+	return a + b
 }
 func (paths *receiverContentPaths) changedPathLocked() (ContentPath, bool) {
 	var current ContentPath

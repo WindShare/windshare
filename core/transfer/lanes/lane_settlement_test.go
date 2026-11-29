@@ -78,8 +78,29 @@ func TestUsefulContentActivityDoesNotRequireObservationQueue(t *testing.T) {
 	}
 	lanes.Remove(identity)
 	retired := lanes.ContentActivity()
-	if len(retired) != 1 || retired[0].AdmittedLanes != 0 || retired[0].UsefulBytes != activity[0].UsefulBytes {
+	if len(retired) != 1 || retired[0].AdmittedLanes != 0 || retired[0].UsefulBytes != activity[0].UsefulBytes || !retired[0].LastUsefulAt.IsZero() {
 		t.Fatal(retired)
+	}
+	// A newly attached idle lane on the same route retains cumulative bytes but
+	// must not inherit the retired lane's LastUsefulAt until it delivers a block.
+	replacement := Identity{ID: 1, Epoch: 2}
+	if err = lanes.Add(replacement, RouteDirect, laneFunction(func(context.Context, Demand) (records.BlockRecord, error) {
+		return transferRecord(t, descriptor, 0), nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	reattached := lanes.ContentActivity()
+	if len(reattached) != 1 || reattached[0].AdmittedLanes != 1 || reattached[0].UsefulBytes != activity[0].UsefulBytes || !reattached[0].LastUsefulAt.IsZero() {
+		t.Fatal(reattached)
+	}
+	now = now.Add(time.Second)
+	if _, err = lanes.Fetch(context.Background(), Request{Demand: demand, Validate: validateTransferRecord(demand)}); err != nil {
+		t.Fatal(err)
+	}
+	lanes.attempts.Wait()
+	resumed := lanes.ContentActivity()
+	if len(resumed) != 1 || resumed[0].AdmittedLanes != 1 || resumed[0].UsefulBytes != 2*uint64(catalog.MinChunkSize) || resumed[0].LastUsefulAt != now {
+		t.Fatal(resumed)
 	}
 }
 

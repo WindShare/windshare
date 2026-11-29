@@ -368,7 +368,7 @@ func (s *Set) finish(
 	s.mu.Lock()
 	if selected {
 		state.settlement.addDelivered(uint64(record.DataLength()))
-		s.recordContentActivityLocked(state.route, uint64(record.DataLength()))
+		s.recordContentActivityLocked(state, uint64(record.DataLength()))
 	}
 	state.inflight--
 	if state.inflight == 0 && state.capacity.canRecover() {

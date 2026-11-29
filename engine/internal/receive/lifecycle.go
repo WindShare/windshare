@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/v2peer/peerset"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/session/receivercontinuation"
 
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
-	"github.com/windshare/windshare/core/transfer"
+	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
 // receiveOperation retains output authority and metrics while replacing its
@@ -99,6 +100,7 @@ func (g *receiveOperation) replace(ctx context.Context, _ *receiversession.Runti
 		}
 		return nil, errors.Join(errors.New("replacement content admission failed"), cause)
 	}
+	nextExecution.paths.resetGeneration()
 	g.mu.Lock()
 	g.session, g.execution = next, nextExecution
 	g.mu.Unlock()
@@ -114,11 +116,51 @@ func (g *receiveOperation) demandContent() {
 	g.execution.peer.SetDemand(peerset.ContentDemand)
 }
 
-func (g *receiveOperation) observeContent(_ transfer.ReceiveProgressSnapshot) {
+func (g *receiveOperation) observeContent(ctx context.Context) {
+	if g == nil {
+		return
+	}
 	g.mu.Lock()
 	current := g.execution
 	g.mu.Unlock()
-	current.paths.observeContent(current.runtime.LaneSet().ContentActivity(), g.runner.clock.Now())
+	if current == nil || current.runtime == nil {
+		return
+	}
+	var now func() time.Time
+	if g.runner != nil && g.runner.clock != nil {
+		now = g.runner.clock.Now
+	}
+	observeActiveContent(
+		ctx,
+		current.paths,
+		current.runtime.Stopping,
+		current.runtime.LaneSet().ContentActivity,
+		now,
+	)
+}
+
+// observeActiveContent drops path updates once either the task context or the
+// active session runtime is stopping. Teardown retires lanes one by one, and
+// rechecking after ContentActivity closes the race where a stop retired the
+// direct lane under laneSet.mu before the snapshot was read.
+func observeActiveContent(
+	ctx context.Context,
+	paths *receiverContentPaths,
+	stopping func() bool,
+	readActivity func() []transferlanes.ContentActivity,
+	now func() time.Time,
+) {
+	if ctx == nil || paths == nil || stopping == nil || readActivity == nil || now == nil {
+		return
+	}
+	if ctx.Err() != nil || stopping() {
+		return
+	}
+	activity := readActivity()
+	if ctx.Err() != nil || stopping() {
+		return
+	}
+	paths.observeContent(activity, now())
 }
 
 func replacementAdmissionCause(failure Failure) error {
