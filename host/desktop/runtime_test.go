@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
@@ -22,7 +24,7 @@ func TestHostReadinessAndJoinedShutdownAreIndependentOfConfiguration(t *testing.
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	t.Setenv("WINDSHARE_CONFIG", filepath.Join(t.TempDir(), "missing-settings.json"))
 	t.Setenv("WINDSHARE_TRACE", "1")
-	host, err := Start()
+	host, err := Start(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +49,7 @@ func TestHostReadinessAndJoinedShutdownAreIndependentOfConfiguration(t *testing.
 		conn.Close()
 		t.Fatal("listener survived close")
 	}
-	host, err = Start()
+	host, err = Start(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,22 +69,35 @@ func TestHostRetainsSelectionWhenEngineCannotPlanNetwork(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", root)
 	configPath := filepath.Join(root, "config.json")
 	t.Setenv("WINDSHARE_CONFIG", configPath)
-	if err := os.WriteFile(configPath, []byte(`{"profiles":[]}`), 0600); err != nil {
+	// Supply an explicit frontend in settings while keeping the injected network
+	// free of live mirrors, frontends, or bootstrap seeds so planning reaches
+	// engine.StartShare without touching the internet.
+	if err := os.WriteFile(configPath, []byte(`{"profiles":[],"front_url":"https://front.example"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	trustPath := filepath.Join(configPath+".state", "network", "directory-windshare.json")
+	trustPath := filepath.Join(configPath+".state", "network", "directory-test.json")
 	if err := os.MkdirAll(filepath.Dir(trustPath), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(trustPath, []byte("{invalid"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	network := &networkconfig.Config{
+		CommunitySettingsPath: configPath,
+		Directory: networkdirectory.Config{
+			Network: "test",
+			Cache:   networkdirectory.NewFileCache(configPath, "test"),
+		},
+	}
 	t.Setenv("WINDSHARE_TRACE", "1")
-	host, err := Start()
+	host, err := Start(network)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = host.Close() })
+	if network.CommunityPaused != nil {
+		t.Fatal("Start mutated caller-owned network configuration")
+	}
 	host.app.execute(createRequest())
 	view := awaitShare(t, host.app, "operation", func(s Share) bool { return s.State == AwaitingConfiguration })
 	if view.Blocking == nil || view.Blocking.Reason != CreationBlockingReason(engine.NetworkTrustStateInvalid) || view.TaskID != "" {
@@ -114,7 +129,8 @@ func TestUnavailableLogStorageDoesNotPreventSharingHostStartup(t *testing.T) {
 	}
 	t.Setenv("LOCALAPPDATA", blocked)
 	t.Setenv("XDG_CACHE_HOME", blocked)
-	host, err := Start()
+	t.Setenv("WINDSHARE_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	host, err := Start(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +191,7 @@ func TestHostStartRoutesRelayEnrollmentThroughEngine(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(`{"profiles":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	host, err := Start()
+	host, err := Start(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +231,7 @@ func TestHostRecordsDiagnosticStreamDropsOnClose(t *testing.T) {
 	t.Setenv("WINDSHARE_CONFIG", filepath.Join(root, "missing-settings.json"))
 	t.Setenv("WINDSHARE_TRACE", "1")
 
-	host, err := Start()
+	host, err := Start(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

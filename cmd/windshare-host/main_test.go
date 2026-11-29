@@ -1,10 +1,21 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/windshare/windshare/engine/networkconfig"
+)
 
 func TestABIValuesAndHostOwnership(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("WINDSHARE_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	previous := loadNetwork
+	t.Cleanup(func() { loadNetwork = previous })
+	loadNetwork = func() (*networkconfig.Config, error) { return nil, nil }
+
 	started := startHost()
 	if started.Error != "" || started.Handle == 0 || started.Endpoint == nil {
 		t.Fatalf("%+v", started)
@@ -30,5 +41,22 @@ func TestABIValuesAndHostOwnership(t *testing.T) {
 	WindShareHostFree(value)
 	if result := stopHost(registry.handle); result.Error != "" {
 		t.Fatal(result.Error)
+	}
+
+	loadNetwork = func() (*networkconfig.Config, error) { return nil, errors.New("network load failed") }
+	if failed := startHost(); failed.Error != "network load failed" || failed.Handle != 0 || failed.Endpoint != nil {
+		t.Fatalf("network load failure = %+v", failed)
+	}
+}
+
+func TestDefaultBuiltInNetworkLoadsReleaseManifest(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("WINDSHARE_CONFIG", configPath)
+	network, err := defaultBuiltInNetwork()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if network == nil || network.CommunitySettingsPath != configPath || network.Directory.Network == "" || network.Directory.Cache == nil {
+		t.Fatalf("built-in network config = %+v", network)
 	}
 }

@@ -12,10 +12,25 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/windshare/windshare/engine/builtinnetwork"
+	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/host/desktop"
 )
 
 const abiVersion = 1
+
+// loadNetwork keeps built-in release wiring at the shared-library entry point
+// while letting ABI lifecycle tests run without contacting live infrastructure.
+var loadNetwork = defaultBuiltInNetwork
+
+func defaultBuiltInNetwork() (*networkconfig.Config, error) {
+	configPath, err := relayconfig.Path()
+	if err != nil {
+		return nil, err
+	}
+	return builtinnetwork.Config(configPath)
+}
 
 var registry struct {
 	sync.Mutex
@@ -39,7 +54,12 @@ func startHost() response {
 		result.Error = "the application host is already started"
 		return result
 	}
-	host, err := desktop.Start()
+	network, err := loadNetwork()
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	host, err := desktop.Start(network)
 	if err != nil {
 		result.Error = err.Error()
 		return result

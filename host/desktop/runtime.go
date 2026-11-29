@@ -11,7 +11,6 @@ import (
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/engine"
-	"github.com/windshare/windshare/engine/builtinnetwork"
 	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
@@ -45,7 +44,10 @@ type Host struct {
 	closeErr       error
 }
 
-func Start() (*Host, error) {
+// Start boots the desktop host with an explicit network configuration.
+// Built-in release wiring belongs at the process entry point; a nil network
+// leaves the host running without compiled-in network infrastructure.
+func Start(network *networkconfig.Config) (*Host, error) {
 	var entropy [identityBytes]byte
 	if _, err := rand.Read(entropy[:]); err != nil {
 		return nil, err
@@ -63,16 +65,6 @@ func Start() (*Host, error) {
 		_, _ = fmt.Fprintf(os.Stderr, "host.log_unavailable session_id=%s error=%v\n", sessionID, err)
 		log = diaglog.Disabled(sessionID, err)
 	}
-	configPath, err := relayconfig.Path()
-	if err != nil {
-		_ = log.Close()
-		return nil, err
-	}
-	network, err := builtinnetwork.Config(configPath)
-	if err != nil {
-		_ = log.Close()
-		return nil, err
-	}
 	host := &Host{log: log, diagnosticDone: make(chan struct{})}
 	var trace *senderTrace
 	if logAvailable {
@@ -87,12 +79,17 @@ func Start() (*Host, error) {
 		directory = ""
 		close(host.diagnosticDone)
 	}
-	communityNotices := make(chan struct{}, 1)
-	network.CommunityPaused = func() {
-		select {
-		case communityNotices <- struct{}{}:
-		default:
+	var communityNotices chan struct{}
+	if network != nil {
+		communityNotices = make(chan struct{}, 1)
+		cloned := *network
+		cloned.CommunityPaused = func() {
+			select {
+			case communityNotices <- struct{}{}:
+			default:
+			}
 		}
+		network = &cloned
 	}
 	store := relayconfig.FileStore{}
 	application, err := engine.New(engine.Config{
@@ -127,7 +124,9 @@ func Start() (*Host, error) {
 		deps.accounts = accounts
 	}
 	host.app = newApplication(sessionID, deps)
-	host.app.watchCommunityNotices(communityNotices)
+	if communityNotices != nil {
+		host.app.watchCommunityNotices(communityNotices)
+	}
 	host.server, err = listen(host.app, token)
 	if err != nil {
 		_ = host.closeEngine()
