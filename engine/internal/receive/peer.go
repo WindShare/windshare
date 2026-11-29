@@ -163,35 +163,34 @@ func (paths *receiverContentPaths) observeContent(activity []transferlanes.Conte
 	paths.directAdmitted = false
 	paths.direct = false
 	paths.relay = false
-	var relayAdmitted bool
 	for _, entry := range activity {
-		if entry.Route == transferlanes.RouteDirect {
-			paths.directAdmitted = entry.AdmittedLanes > 0
-			paths.hadDirectTraffic = paths.hadDirectTraffic || entry.UsefulBytes > 0
-		} else {
-			relayAdmitted = relayAdmitted || entry.AdmittedLanes > 0
-		}
-		if entry.UsefulBytes == 0 || entry.LastUsefulAt.IsZero() || now.Sub(entry.LastUsefulAt) > receiverContentActivityWindow {
-			continue
-		}
+		admitted := entry.AdmittedLanes > 0
+		active := admitted && entry.UsefulBytes > 0 && !entry.LastUsefulAt.IsZero() && now.Sub(entry.LastUsefulAt) <= receiverContentActivityWindow
 		switch entry.Route {
 		case transferlanes.RouteDirect:
-			paths.direct = true
+			paths.directAdmitted = paths.directAdmitted || admitted
+			paths.hadDirectTraffic = paths.hadDirectTraffic || entry.UsefulBytes > 0
+			if active {
+				paths.direct = true
+			}
 		case transferlanes.RouteRelay, transferlanes.RouteTURN:
-			paths.relay = true
+			if active {
+				paths.relay = true
+			}
 		}
 	}
-	if wasAdmitted && !paths.directAdmitted && paths.hadDirectTraffic {
+	// Disarm fallbackPending whenever a direct lane is admitted again so a
+	// transient outage of every route cannot later claim WebRTC is unavailable
+	// while direct traffic is healthy.
+	if paths.directAdmitted {
+		paths.fallbackPending = false
+	} else if wasAdmitted && paths.hadDirectTraffic {
 		paths.fallbackPending = true
 	}
-	// Useful bytes are recent history. When the session is stopping, every lane
-	// is retired and nothing carries content, so "using relay" would be false;
-	// fallbackPending persists (it is not cleared here) until a relay lane is
-	// admitted again.
-	// relayAdmitted covers data left over after all lanes retired. It is
-	// complementary to observeUntilStopped (run.go), which covers the race while
-	// lanes are retired one by one during a stop; keep both.
-	if paths.fallbackPending && paths.relay && relayAdmitted {
+	// Useful bytes remain in ContentActivity as recent history after a lane
+	// retires. Requiring an admitted lane for active delivery prevents retired
+	// routes from emitting false relay fallbacks or stale path transitions.
+	if paths.fallbackPending && paths.relay {
 		paths.fallbackPending = false
 		paths.observation.fallback(FailurePeerStopped)
 	}

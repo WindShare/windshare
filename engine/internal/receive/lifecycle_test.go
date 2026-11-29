@@ -12,6 +12,7 @@ import (
 	"github.com/windshare/windshare/core/link"
 
 	sessionobs "github.com/windshare/windshare/core/session/observation"
+	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 	"github.com/windshare/windshare/engine/internal/task"
 )
 
@@ -120,5 +121,85 @@ func TestDetachedReceiveObserverPreservesExecutionAndDurableSourceLoss(t *testin
 	if cut := stream.Close(); cut.CapacityDropped < 5 {
 		t.Fatalf("trace loss=%+v", cut)
 	}
+}
 
+func TestObserveActiveContentSuppressesFallbackDuringTaskAndRuntimeStop(t *testing.T) {
+	now := time.Unix(100, 0)
+	initial := []transferlanes.ContentActivity{
+		{Route: transferlanes.RouteDirect, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now},
+		{Route: transferlanes.RouteRelay, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now},
+	}
+	directRetired := []transferlanes.ContentActivity{
+		{Route: transferlanes.RouteDirect, AdmittedLanes: 0, UsefulBytes: 10, LastUsefulAt: now},
+		{Route: transferlanes.RouteRelay, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now},
+	}
+
+	for _, test := range []struct {
+		name          string
+		cancelBefore  bool
+		cancelDuring  bool
+		stopBefore    bool
+		stopDuring    bool
+		wantReads     int
+		wantFallbacks int
+		wantPathRelay bool
+	}{
+		{name: "task context canceled before read", cancelBefore: true, wantReads: 0, wantFallbacks: 0},
+		{name: "task context canceled while reading", cancelDuring: true, wantReads: 1, wantFallbacks: 0},
+		{name: "runtime stopping before read (sender stop)", stopBefore: true, wantReads: 0, wantFallbacks: 0},
+		{name: "runtime stops while reading (sender SessionTerminal race)", stopDuring: true, wantReads: 1, wantFallbacks: 0},
+		{name: "active task and runtime report real fallback", wantReads: 1, wantFallbacks: 1, wantPathRelay: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			observation, events := newTestObservation(t)
+			paths := newReceiverContentPaths(observation)
+			paths.observeContent(initial, now)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stopping := test.stopBefore
+			if test.cancelBefore {
+				cancel()
+			}
+			reads := 0
+			observeActiveContent(
+				ctx,
+				paths,
+				func() bool { return stopping },
+				func() []transferlanes.ContentActivity {
+					reads++
+					if test.cancelDuring {
+						cancel()
+					}
+					if test.stopDuring {
+						stopping = true
+					}
+					return directRetired
+				},
+				func() time.Time { return now },
+			)
+			if reads != test.wantReads {
+				t.Fatalf("activity reads = %d, want %d", reads, test.wantReads)
+			}
+			fallbacks := 0
+			var lastPath ContentPath
+			for _, event := range *events {
+				switch value := event.(type) {
+				case FallbackObserved:
+					fallbacks++
+				case ContentPathObserved:
+					lastPath = value.Path
+				}
+			}
+			if fallbacks != test.wantFallbacks {
+				t.Fatalf("fallbacks = %d, want %d", fallbacks, test.wantFallbacks)
+			}
+			if test.wantPathRelay && lastPath != ContentPathRelay {
+				t.Fatalf("lastPath = %v, want ContentPathRelay", lastPath)
+			}
+			if !test.wantPathRelay && lastPath != ContentPathDirectAndRelay {
+				t.Fatalf("lastPath = %v, want ContentPathDirectAndRelay unchanged", lastPath)
+			}
+		})
+	}
 }

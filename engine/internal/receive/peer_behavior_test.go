@@ -10,7 +10,6 @@ import (
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
-	"github.com/windshare/windshare/core/transfer"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 	"github.com/windshare/windshare/engine/internal/task"
 )
@@ -133,41 +132,94 @@ func TestReceiverContentPathsDoNotClaimRelayFallbackWhenEveryLaneIsRetired(t *te
 	paths := newReceiverContentPaths(observation)
 	now := time.Unix(100, 0)
 	direct := transferlanes.ContentActivity{Route: transferlanes.RouteDirect, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now}
-	relay := transferlanes.ContentActivity{Route: transferlanes.RouteRelay, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now}
-	paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now)
-	// A local or sender stop retires all lanes at once while the relay's last
-	// useful delivery is still recent; no relay lane remains to fall back to.
-	direct.AdmittedLanes, relay.AdmittedLanes = 0, 0
-	paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now)
-	countFallbacks := func() (count int) {
+	relay := transferlanes.ContentActivity{Route: transferlanes.RouteRelay, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now.Add(time.Second)}
+	paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now.Add(time.Second))
+
+	countEvents := func() (fallbacks int, selected []ContentPath) {
 		for _, event := range *events {
-			if _, ok := event.(FallbackObserved); ok {
-				count++
+			switch value := event.(type) {
+			case FallbackObserved:
+				fallbacks++
+			case ContentPathObserved:
+				selected = append(selected, value.Path)
 			}
 		}
-		return count
+		return fallbacks, selected
 	}
-	if got := countFallbacks(); got != 0 {
-		t.Fatalf("fallbacks after stop = %d, want 0", got)
+
+	// Retiring every lane leaves recent useful bytes in ContentActivity history.
+	// Neither a fallback nor a stale ContentPathRelay transition may fire, even
+	// after direct's timestamp ages past the activity window while relay's is still recent.
+	direct.AdmittedLanes, relay.AdmittedLanes = 0, 0
+	paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now.Add(receiverContentActivityWindow+500*time.Millisecond))
+	if fallbacks, selected := countEvents(); fallbacks != 0 || len(selected) != 1 || selected[0] != ContentPathDirectAndRelay {
+		t.Fatalf("after all lanes retired: fallbacks=%d paths=%v, want 0 and [DirectAndRelay]", fallbacks, selected)
 	}
-	// The same loss still reports the fallback once a relay lane carries content.
+
+	// An idle admitted TURN lane cannot combine with a retired relay route's
+	// historical bytes to synthesize a fallback.
+	idleTURN := transferlanes.ContentActivity{Route: transferlanes.RouteTURN, AdmittedLanes: 1}
+	paths.observeContent([]transferlanes.ContentActivity{direct, relay, idleTURN}, now.Add(receiverContentActivityWindow+500*time.Millisecond))
+	if fallbacks, _ := countEvents(); fallbacks != 0 {
+		t.Fatalf("after idle TURN with retired relay: fallbacks=%d, want 0", fallbacks)
+	}
+
+	// Once an admitted relay lane actually carries content while direct remains
+	// absent, the fallback and ContentPathRelay transition are reported immediately.
 	relay.AdmittedLanes = 1
-	paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now)
-	if got := countFallbacks(); got != 1 {
-		t.Fatalf("fallbacks after relay lane returned = %d, want 1", got)
+	relay.LastUsefulAt = now.Add(receiverContentActivityWindow + time.Second)
+	paths.observeContent([]transferlanes.ContentActivity{direct, relay}, relay.LastUsefulAt)
+	if fallbacks, selected := countEvents(); fallbacks != 1 || len(selected) != 2 || selected[1] != ContentPathRelay {
+		t.Fatalf("after relay resumed: fallbacks=%d paths=%v, want 1 and [DirectAndRelay Relay]", fallbacks, selected)
 	}
 }
 
-func TestObserveUntilStoppedSkipsObservationsAfterTaskStop(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	observed := 0
-	observe := observeUntilStopped(ctx, func(transfer.ReceiveProgressSnapshot) { observed++ })
-	observe(transfer.ReceiveProgressSnapshot{})
-	cancel()
-	observe(transfer.ReceiveProgressSnapshot{})
-	if observed != 1 {
-		t.Fatalf("observed=%d, want only the observation before the stop", observed)
-	}
+func TestReceiverContentPathsDisarmFallbackWhenDirectRecovers(t *testing.T) {
+	now := time.Unix(100, 0)
+	t.Run("every route drops then both recover", func(t *testing.T) {
+		observation, events := newTestObservation(t)
+		paths := newReceiverContentPaths(observation)
+		direct := transferlanes.ContentActivity{Route: transferlanes.RouteDirect, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now}
+		relay := transferlanes.ContentActivity{Route: transferlanes.RouteRelay, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now}
+		paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now)
+
+		direct.AdmittedLanes, relay.AdmittedLanes = 0, 0
+		paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now)
+
+		direct.AdmittedLanes, relay.AdmittedLanes = 1, 1
+		direct.UsefulBytes, relay.UsefulBytes = 20, 20
+		direct.LastUsefulAt, relay.LastUsefulAt = now.Add(time.Second), now.Add(time.Second)
+		paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now.Add(time.Second))
+
+		for _, event := range *events {
+			if _, ok := event.(FallbackObserved); ok {
+				t.Fatal("reported WebRTC unavailable after direct recovered")
+			}
+		}
+	})
+
+	t.Run("direct drops before relay carries traffic then direct recovers", func(t *testing.T) {
+		observation, events := newTestObservation(t)
+		paths := newReceiverContentPaths(observation)
+		direct := transferlanes.ContentActivity{Route: transferlanes.RouteDirect, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now}
+		relay := transferlanes.ContentActivity{Route: transferlanes.RouteRelay, AdmittedLanes: 1}
+		paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now)
+
+		direct.AdmittedLanes = 0
+		paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now)
+
+		direct.AdmittedLanes = 1
+		paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now)
+
+		relay.UsefulBytes, relay.LastUsefulAt = 10, now.Add(time.Second)
+		paths.observeContent([]transferlanes.ContentActivity{direct, relay}, now.Add(time.Second))
+
+		for _, event := range *events {
+			if _, ok := event.(FallbackObserved); ok {
+				t.Fatal("stale fallbackPending fired during healthy parallel delivery")
+			}
+		}
+	})
 }
 
 func TestReceiverPeerFactoryFailurePreservesRequiredAdmission(t *testing.T) {
