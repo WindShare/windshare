@@ -79,7 +79,7 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 	}
 	active.demandContent()
 	result := runWithSleepInhibition(deps.SleepInhibitor, deps.Control.Diagnostics, func() transfer.JobResult {
-		return a.runTransferJob(ctx, prepared.job, observation, active.observeContent(ctx))
+		return a.runTransferJob(ctx, prepared.job, observation, active.observeContent)
 	})
 	active.continuation.Close()
 	admissionErr := active.execution.admission.Err()
@@ -188,7 +188,7 @@ func emitReceiveSleepInhibit(sink diagnostics.Sink, transition, detailKey, detai
 	sink.Emit(diagnostics.New("receive_sleep_inhibit", fields))
 }
 
-func (a *runner) runTransferJob(ctx context.Context, job *transfer.TransferJob, observation getObservation, observeSelection func(transfer.ReceiveProgressSnapshot)) transfer.JobResult {
+func (a *runner) runTransferJob(ctx context.Context, job *transfer.TransferJob, observation getObservation, observeContent func(context.Context)) transfer.JobResult {
 	snapshots := job.ProgressSnapshots()
 	result := make(chan transfer.JobResult, 1)
 	go func() { result <- job.Run(ctx) }()
@@ -200,21 +200,21 @@ func (a *runner) runTransferJob(ctx context.Context, job *transfer.TransferJob, 
 		select {
 		case completed := <-result:
 			if snapshots != nil {
-				for snapshot := range snapshots {
-					if observeSelection != nil {
-						observeSelection(snapshot)
+				for range snapshots {
+					if observeContent != nil {
+						observeContent(ctx)
 					}
 				}
 			}
 			observation.progress(operation, jobID, completed.Progress)
 			return completed
-		case snapshot, ok := <-snapshots:
+		case _, ok := <-snapshots:
 			if !ok {
 				snapshots = nil
 				continue
 			}
-			if observeSelection != nil {
-				observeSelection(snapshot)
+			if observeContent != nil {
+				observeContent(ctx)
 			}
 		case <-ticker.C():
 			observation.progress(operation, jobID, job.Progress())

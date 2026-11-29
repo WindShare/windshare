@@ -391,8 +391,8 @@ func (s *Set) SchedulingDemand() SchedulingDemand {
 		result.InFlightBytes += state.performance.PendingBytes
 		result.UnfinishedBytes += state.receive.UnfinishedBytes()
 	}
-	for _, activity := range s.contentActivity {
-		result.UsefulBytes += activity.UsefulBytes
+	for _, useful := range s.routeUsefulBytes {
+		result.UsefulBytes += useful
 	}
 	result.RemainingBytes = result.QueuedBytes + result.InFlightBytes
 	observers := make([]*remainingObserver, 0, len(s.remaining))

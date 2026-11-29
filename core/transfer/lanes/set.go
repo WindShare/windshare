@@ -26,6 +26,7 @@ type laneState struct {
 	performance     lanescheduling.Performance
 	sampling        lanescheduling.Sampling
 	receive         lanescheduling.ReceiveWindow
+	lastUsefulAt    time.Time
 	retired         bool
 	settled         bool
 	settlement      *laneSettlementCounters
@@ -61,7 +62,7 @@ type Set struct {
 	settlementProducer observationstream.Producer[SettlementSummary]
 	settlementConsumer observationstream.Consumer[SettlementSummary]
 	finalSettlements   []*laneState
-	contentActivity    [RouteTURN + 1]ContentActivity
+	routeUsefulBytes   [RouteTURN + 1]uint64
 	downloadMetrics    *downloadmetrics.Metrics
 }
 

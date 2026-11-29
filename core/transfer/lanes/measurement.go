@@ -47,6 +47,9 @@ func (s *Set) attestBlock(state *laneState, record records.BlockRecord) Block {
 
 // ContentActivity counts only selected authenticated block results. Open
 // channels, discarded race losers and ciphertext never imply useful traffic.
+// UsefulBytes accumulates across the session generation, while LastUsefulAt
+// reflects only currently admitted lanes so retired or newly attached idle
+// lanes cannot inherit stale delivery timestamps.
 type ContentActivity struct {
 	Route         Route
 	UsefulBytes   uint64
@@ -54,12 +57,13 @@ type ContentActivity struct {
 	AdmittedLanes uint32
 }
 
-func (s *Set) recordContentActivityLocked(route Route, bytes uint64) {
-	activity := &s.contentActivity[route]
-	activity.Route = route
+func (s *Set) recordContentActivityLocked(state *laneState, bytes uint64) {
+	if bytes == 0 {
+		return
+	}
 	var incomplete bool
-	saturatingLaneCounter(&activity.UsefulBytes, bytes, &incomplete)
-	activity.LastUsefulAt = s.now()
+	saturatingLaneCounter(&s.routeUsefulBytes[state.route], bytes, &incomplete)
+	state.lastUsefulAt = s.now()
 }
 
 func (s *Set) ContentActivity() []ContentActivity {
@@ -68,14 +72,24 @@ func (s *Set) ContentActivity() []ContentActivity {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	result := make([]ContentActivity, 0, int(RouteTURN))
-	activityByRoute := s.contentActivity
-	for _, lane := range s.lanes {
-		if !lane.retired {
-			activityByRoute[lane.route].Route = lane.route
-			activityByRoute[lane.route].AdmittedLanes++
+	var activityByRoute [RouteTURN + 1]ContentActivity
+	for route := RouteRelay; route <= RouteTURN; route++ {
+		if useful := s.routeUsefulBytes[route]; useful != 0 {
+			activityByRoute[route] = ContentActivity{Route: route, UsefulBytes: useful}
 		}
 	}
+	for _, lane := range s.lanes {
+		if lane.retired {
+			continue
+		}
+		entry := &activityByRoute[lane.route]
+		entry.Route = lane.route
+		entry.AdmittedLanes++
+		if lane.lastUsefulAt.After(entry.LastUsefulAt) {
+			entry.LastUsefulAt = lane.lastUsefulAt
+		}
+	}
+	result := make([]ContentActivity, 0, int(RouteTURN))
 	for _, activity := range activityByRoute {
 		if activity.UsefulBytes != 0 || activity.AdmittedLanes != 0 {
 			result = append(result, activity)

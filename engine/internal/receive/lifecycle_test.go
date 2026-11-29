@@ -130,8 +130,8 @@ func TestObserveActiveContentSuppressesFallbackDuringTaskAndRuntimeStop(t *testi
 		{Route: transferlanes.RouteRelay, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now},
 	}
 	directRetired := []transferlanes.ContentActivity{
-		{Route: transferlanes.RouteDirect, AdmittedLanes: 0, UsefulBytes: 10, LastUsefulAt: now},
-		{Route: transferlanes.RouteRelay, AdmittedLanes: 1, UsefulBytes: 10, LastUsefulAt: now},
+		{Route: transferlanes.RouteDirect, AdmittedLanes: 0, UsefulBytes: 10},
+		{Route: transferlanes.RouteRelay, AdmittedLanes: 1, UsefulBytes: 20, LastUsefulAt: now},
 	}
 
 	for _, test := range []struct {
@@ -202,4 +202,17 @@ func TestObserveActiveContentSuppressesFallbackDuringTaskAndRuntimeStop(t *testi
 			}
 		})
 	}
+
+	t.Run("nil dependencies are ignored without panic", func(t *testing.T) {
+		var nilOp *receiveOperation
+		nilOp.observeContent(context.Background())
+		(&receiveOperation{}).observeContent(context.Background())
+		(&receiveOperation{execution: &getTransferExecution{}}).observeContent(context.Background())
+		observation, _ := newTestObservation(t)
+		paths := newReceiverContentPaths(observation)
+		observeActiveContent(nil, paths, func() bool { return false }, func() []transferlanes.ContentActivity { return directRetired }, func() time.Time { return now })
+		observeActiveContent(context.Background(), paths, nil, func() []transferlanes.ContentActivity { return directRetired }, func() time.Time { return now })
+		observeActiveContent(context.Background(), paths, func() bool { return false }, nil, func() time.Time { return now })
+		observeActiveContent(context.Background(), paths, func() bool { return false }, func() []transferlanes.ContentActivity { return directRetired }, nil)
+	})
 }

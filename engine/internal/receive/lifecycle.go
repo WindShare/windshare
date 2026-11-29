@@ -11,7 +11,6 @@ import (
 	"github.com/windshare/windshare/core/session/receivercontinuation"
 
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
-	"github.com/windshare/windshare/core/transfer"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
@@ -101,6 +100,7 @@ func (g *receiveOperation) replace(ctx context.Context, _ *receiversession.Runti
 		}
 		return nil, errors.Join(errors.New("replacement content admission failed"), cause)
 	}
+	nextExecution.paths.resetGeneration()
 	g.mu.Lock()
 	g.session, g.execution = next, nextExecution
 	g.mu.Unlock()
@@ -116,22 +116,27 @@ func (g *receiveOperation) demandContent() {
 	g.execution.peer.SetDemand(peerset.ContentDemand)
 }
 
-func (g *receiveOperation) observeContent(ctx context.Context) func(transfer.ReceiveProgressSnapshot) {
-	return func(_ transfer.ReceiveProgressSnapshot) {
-		g.mu.Lock()
-		current := g.execution
-		g.mu.Unlock()
-		if current == nil || current.runtime == nil {
-			return
-		}
-		observeActiveContent(
-			ctx,
-			current.paths,
-			current.runtime.Stopping,
-			current.runtime.LaneSet().ContentActivity,
-			g.runner.clock.Now,
-		)
+func (g *receiveOperation) observeContent(ctx context.Context) {
+	if g == nil {
+		return
 	}
+	g.mu.Lock()
+	current := g.execution
+	g.mu.Unlock()
+	if current == nil || current.runtime == nil {
+		return
+	}
+	var now func() time.Time
+	if g.runner != nil && g.runner.clock != nil {
+		now = g.runner.clock.Now
+	}
+	observeActiveContent(
+		ctx,
+		current.paths,
+		current.runtime.Stopping,
+		current.runtime.LaneSet().ContentActivity,
+		now,
+	)
 }
 
 // observeActiveContent drops path updates once either the task context or the
@@ -145,7 +150,10 @@ func observeActiveContent(
 	readActivity func() []transferlanes.ContentActivity,
 	now func() time.Time,
 ) {
-	if paths == nil || ctx.Err() != nil || stopping() {
+	if ctx == nil || paths == nil || stopping == nil || readActivity == nil || now == nil {
+		return
+	}
+	if ctx.Err() != nil || stopping() {
 		return
 	}
 	activity := readActivity()
