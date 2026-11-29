@@ -127,6 +127,7 @@ func TestReceiverContentPathsDescribeUsefulDeliveryAndRealFallback(t *testing.T)
 		}
 	}
 }
+
 func TestReceiverContentPathsDoNotClaimRelayFallbackWhenEveryLaneIsRetired(t *testing.T) {
 	observation, events := newTestObservation(t)
 	paths := newReceiverContentPaths(observation)
@@ -156,6 +157,7 @@ func TestReceiverContentPathsDoNotClaimRelayFallbackWhenEveryLaneIsRetired(t *te
 		t.Fatalf("fallbacks after relay lane returned = %d, want 1", got)
 	}
 }
+
 func TestObserveUntilStoppedSkipsObservationsAfterTaskStop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	observed := 0
@@ -167,6 +169,7 @@ func TestObserveUntilStoppedSkipsObservationsAfterTaskStop(t *testing.T) {
 		t.Fatalf("observed=%d, want only the observation before the stop", observed)
 	}
 }
+
 func TestReceiverPeerFactoryFailurePreservesRequiredAdmission(t *testing.T) {
 	observation, events := newTestObservation(t)
 	worker := &runner{receiverPeerFactory: func() (receiverPeerStarter, error) { return nil, errors.New("configuration failed") }}

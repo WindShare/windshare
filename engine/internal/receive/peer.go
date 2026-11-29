@@ -186,7 +186,11 @@ func (paths *receiverContentPaths) observeContent(activity []transferlanes.Conte
 	}
 	// Useful bytes are recent history. When the session is stopping, every lane
 	// is retired and nothing carries content, so "using relay" would be false;
-	// the fallback stays pending until a relay lane is admitted again.
+	// fallbackPending persists (it is not cleared here) until a relay lane is
+	// admitted again.
+	// relayAdmitted covers data left over after all lanes retired. It is
+	// complementary to observeUntilStopped (run.go), which covers the race while
+	// lanes are retired one by one during a stop; keep both.
 	if paths.fallbackPending && paths.relay && relayAdmitted {
 		paths.fallbackPending = false
 		paths.observation.fallback(FailurePeerStopped)

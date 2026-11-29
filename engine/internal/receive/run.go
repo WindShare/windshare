@@ -246,6 +246,8 @@ func getSettlementStopReason(contextErr, admissionErr, runtimeErr, connectionErr
 // observeUntilStopped silences content-path observations once the task stops.
 // A stopped task retires its lanes one at a time; that sequence is the stop
 // itself, not a path change worth reporting as a fallback.
+// It is complementary to the relayAdmitted check in observeContent (peer.go),
+// which covers leftover activity once every lane is retired; keep both.
 func observeUntilStopped(ctx context.Context, observe func(transfer.ReceiveProgressSnapshot)) func(transfer.ReceiveProgressSnapshot) {
 	return func(snapshot transfer.ReceiveProgressSnapshot) {
 		if ctx.Err() == nil {
