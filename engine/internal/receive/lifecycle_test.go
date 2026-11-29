@@ -210,7 +210,8 @@ func TestObserveActiveContentSuppressesFallbackDuringTaskAndRuntimeStop(t *testi
 		(&receiveOperation{execution: &getTransferExecution{}}).observeContent(context.Background())
 		observation, _ := newTestObservation(t)
 		paths := newReceiverContentPaths(observation)
-		observeActiveContent(nil, paths, func() bool { return false }, func() []transferlanes.ContentActivity { return directRetired }, func() time.Time { return now })
+		var nilContext context.Context
+		observeActiveContent(nilContext, paths, func() bool { return false }, func() []transferlanes.ContentActivity { return directRetired }, func() time.Time { return now })
 		observeActiveContent(context.Background(), paths, nil, func() []transferlanes.ContentActivity { return directRetired }, func() time.Time { return now })
 		observeActiveContent(context.Background(), paths, func() bool { return false }, nil, func() time.Time { return now })
 		observeActiveContent(context.Background(), paths, func() bool { return false }, func() []transferlanes.ContentActivity { return directRetired }, nil)
