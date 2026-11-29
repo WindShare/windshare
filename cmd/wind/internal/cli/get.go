@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -136,7 +138,15 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 		outputHelp = "directory to search for saved downloads"
 	}
 	outDir := flags.String("o", defaultReceiveOutputDirectory, outputHelp)
-	waitTimeout := flags.Duration("wait-timeout", 0, "maximum wait for initial connection or each reconnection (0: initial 10s, reconnection unlimited)")
+	var waitTimeout time.Duration
+	flags.Func("wait-timeout", "maximum `duration` to wait for initial connection or each reconnection; 0 uses the default (initial 10s, reconnection unlimited), and a bare integer is seconds", func(value string) error {
+		parsed, err := parseWaitTimeout(value)
+		if err != nil {
+			return err
+		}
+		waitTimeout = parsed
+		return nil
+	})
 	keyString := flags.String("key", "", "separate key string when the link has no fragment")
 	connectivityName := flags.String(
 		"connectivity",
@@ -157,7 +167,7 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 		a.writeCompleteLine("%s: -o must name an output directory", name)
 		return receiveRequest{}, requestParseUsageFailure
 	}
-	if *waitTimeout < 0 {
+	if waitTimeout < 0 {
 		a.writeCompleteLine("%s: wait-timeout must not be negative", name)
 		return receiveRequest{}, requestParseUsageFailure
 	}
@@ -205,7 +215,7 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 	return receiveRequest{
 		admission: admission, operationID: operationID,
 		outDir: *outDir, selection: selection, link: capability, connectivity: connectivity,
-		observation: observation, waitTimeout: *waitTimeout,
+		observation: observation, waitTimeout: waitTimeout,
 	}, requestParseReady
 }
 
@@ -269,4 +279,50 @@ func (a *App) resolveLink(ctx context.Context, raw, keyString string) (link.Link
 	}
 	input.SeparateKey = line
 	return engine.ResolveReceiveLink(input)
+}
+
+// parseWaitTimeout accepts Go duration spellings (10s, 1m, 0, 0s) and a bare
+// decimal integer as seconds. flags.Duration would accept "0" but reject "10"
+// with the opaque message "parse error", even though the help describes this
+// limit in seconds.
+func parseWaitTimeout(value string) (time.Duration, error) {
+	if parsed, err := time.ParseDuration(value); err == nil {
+		return parsed, nil
+	}
+	if parsed, ok := parseBareTimeoutSeconds(value); ok {
+		return parsed, nil
+	}
+	return 0, command.OptionError(fmt.Sprintf(
+		"invalid value %q for --wait-timeout: must be a duration such as 10s or 1m; a bare integer is seconds",
+		command.RedactToken(value),
+	))
+}
+
+func parseBareTimeoutSeconds(value string) (time.Duration, bool) {
+	digits := value
+	sign := time.Duration(1)
+	switch {
+	case strings.HasPrefix(digits, "+"):
+		digits = digits[1:]
+	case strings.HasPrefix(digits, "-"):
+		sign = -1
+		digits = digits[1:]
+	}
+	if digits == "" {
+		return 0, false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, false
+		}
+	}
+	seconds, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	const maxSeconds = math.MaxInt64 / int64(time.Second)
+	if seconds > maxSeconds {
+		return 0, false
+	}
+	return sign * time.Duration(seconds) * time.Second, true
 }

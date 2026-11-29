@@ -47,47 +47,152 @@ func TestGetWaitTimeoutRejectsInvalidDuration(t *testing.T) {
 	}
 }
 
-func TestGetFirstJoinWaitTimeoutAndCancellation(t *testing.T) {
-	for _, canceled := range []bool{false, true} {
-		t.Run(map[bool]string{false: "deadline", true: "caller"}[canceled], func(t *testing.T) {
-			clock := &getRecoveryClock{}
-			dials := atomic.Int32{}
-			output := testoutputroot.New(t)
-			errorsOutput := &lockedTestBuffer{}
-			app := &App{
-				Stdout: &lockedTestBuffer{}, Stderr: errorsOutput, Stdin: strings.NewReader(""),
-				receiverRecoveryOptions: engine.ReceiveRecoverySettings{Clock: clock, Jitter: func(delay time.Duration) time.Duration { return delay }},
-				receiverDial: func(context.Context, engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
-					dials.Add(1)
-					return nil, &relayv2.RelayError{Code: v2.ErrorNotFound}
-				},
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			if canceled {
-				cancel()
-			}
-			code := app.Run(ctx, []string{"get", validGetTestLink(t), "-o", output.RootPath, "--wait-timeout", "2s"})
-			expected := ExitNetwork
-			if canceled {
-				expected = ExitFailure
-			}
-			if code != expected {
-				t.Fatalf("exit=%d stderr=%s", code, errorsOutput.String())
-			}
-			if canceled {
-				if dials.Load() != 0 {
-					t.Fatal("dialed after caller cancellation")
+func TestParseWaitTimeoutAcceptsBareSeconds(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "zero", value: "0", want: 0},
+		{name: "plus-zero", value: "+0", want: 0},
+		{name: "leading-zeros", value: "00", want: 0},
+		{name: "zero-seconds", value: "0s", want: 0},
+		{name: "zero-milliseconds", value: "0ms", want: 0},
+		{name: "ten-seconds", value: "10s", want: 10 * time.Second},
+		{name: "one-minute", value: "1m", want: time.Minute},
+		{name: "composite", value: "2h45m", want: 2*time.Hour + 45*time.Minute},
+		{name: "fractional-seconds", value: "0.5s", want: 500 * time.Millisecond},
+		{name: "bare-ten", value: "10", want: 10 * time.Second},
+		{name: "bare-one", value: "1", want: time.Second},
+		{name: "bare-thirty", value: "30", want: 30 * time.Second},
+		{name: "bare-leading-zero-decimal", value: "010", want: 10 * time.Second},
+		{name: "bare-plus-ten", value: "+10", want: 10 * time.Second},
+		{name: "negative-duration", value: "-1s", want: -time.Second},
+		{name: "bare-negative", value: "-10", want: -10 * time.Second},
+		{name: "invalid", value: "invalid", wantErr: true},
+		{name: "uppercase-unit", value: "10S", wantErr: true},
+		{name: "spaced-unit", value: "10 sec", wantErr: true},
+		{name: "day-unit", value: "1d", wantErr: true},
+		{name: "bare-fraction", value: "0.0", wantErr: true},
+		{name: "hex", value: "0x10", wantErr: true},
+		{name: "underscore", value: "10_0", wantErr: true},
+		{name: "scientific", value: "1e3", wantErr: true},
+		{name: "empty", value: "", wantErr: true},
+		{name: "unit-only", value: "s", wantErr: true},
+		{name: "overflow-seconds", value: "9223372036854775807", wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := parseWaitTimeout(test.value)
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("parsed %q as %s, want error", test.value, got)
 				}
-			} else {
-				if clock.Now() != time.Unix(3, 0) || dials.Load() < 2 {
-					t.Fatal(clock.Now(), dials.Load(), errorsOutput.String())
+				if !strings.Contains(err.Error(), "must be a duration such as 10s or 1m; a bare integer is seconds") {
+					t.Fatalf("error %q is not actionable", err)
 				}
-				if !strings.Contains(errorsOutput.String(), "not currently available") || !strings.Contains(errorsOutput.String(), "original link") {
-					t.Fatal(errorsOutput.String())
+				if test.value != "" && !strings.Contains(err.Error(), test.value) && !strings.Contains(err.Error(), "#<redacted>") {
+					t.Fatalf("error %q does not name rejected value %q", err, test.value)
 				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseWaitTimeout(%q): %v", test.value, err)
+			}
+			if got != test.want {
+				t.Fatalf("parseWaitTimeout(%q) = %s, want %s", test.value, got, test.want)
 			}
 		})
+	}
+
+	t.Run("redacts-capability-fragment", func(t *testing.T) {
+		_, err := parseWaitTimeout("https://example.com/s#super-secret")
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if strings.Contains(err.Error(), "super-secret") || !strings.Contains(err.Error(), "#<redacted>") {
+			t.Fatalf("error leaked fragment: %q", err)
+		}
+	})
+}
+
+func TestGetWaitTimeoutBareSecondsReachLinkValidation(t *testing.T) {
+	// A bare integer is seconds, so it must get past flag parsing. An invalid
+	// link is enough to prove the duration was accepted.
+	for _, value := range []string{"10", "00", "30", "10s"} {
+		errorsOutput := &lockedTestBuffer{}
+		app := &App{Stderr: errorsOutput, Stdout: &lockedTestBuffer{}, Stdin: strings.NewReader("")}
+		code := app.Run(context.Background(), []string{"get", "unused-link", "--wait-timeout", value})
+		if code != ExitUsage {
+			t.Fatalf("%s: exit=%d stderr=%q", value, code, errorsOutput.String())
+		}
+		got := errorsOutput.String()
+		if !strings.Contains(got, invalidCapabilityDiagnostic) {
+			t.Fatalf("%s: stderr=%q, want invalid-link diagnostic (duration should already have been accepted)", value, got)
+		}
+		if strings.Contains(got, "parse error") {
+			t.Fatalf("%s: stderr still reports a parse error: %q", value, got)
+		}
+	}
+}
+
+func TestGetWaitTimeoutInvalidDurationIsActionable(t *testing.T) {
+	errorsOutput := &lockedTestBuffer{}
+	app := &App{Stderr: errorsOutput, Stdout: &lockedTestBuffer{}, Stdin: strings.NewReader("")}
+	code := app.Run(context.Background(), []string{"get", "unused-link", "--wait-timeout", "10S"})
+	if code != ExitUsage {
+		t.Fatalf("exit=%d stderr=%q", code, errorsOutput.String())
+	}
+	want := "get: invalid value \"10S\" for --wait-timeout: must be a duration such as 10s or 1m; a bare integer is seconds\n"
+	if errorsOutput.String() != want {
+		t.Fatalf("stderr=%q want=%q", errorsOutput.String(), want)
+	}
+}
+
+func TestGetFirstJoinWaitTimeoutAndCancellation(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		for _, timeout := range []string{"2s", "2"} {
+			t.Run(map[bool]string{false: "deadline", true: "caller"}[canceled]+"/"+timeout, func(t *testing.T) {
+				clock := &getRecoveryClock{}
+				dials := atomic.Int32{}
+				output := testoutputroot.New(t)
+				errorsOutput := &lockedTestBuffer{}
+				app := &App{
+					Stdout: &lockedTestBuffer{}, Stderr: errorsOutput, Stdin: strings.NewReader(""),
+					receiverRecoveryOptions: engine.ReceiveRecoverySettings{Clock: clock, Jitter: func(delay time.Duration) time.Duration { return delay }},
+					receiverDial: func(context.Context, engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
+						dials.Add(1)
+						return nil, &relayv2.RelayError{Code: v2.ErrorNotFound}
+					},
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if canceled {
+					cancel()
+				}
+				code := app.Run(ctx, []string{"get", validGetTestLink(t), "-o", output.RootPath, "--wait-timeout", timeout})
+				expected := ExitNetwork
+				if canceled {
+					expected = ExitFailure
+				}
+				if code != expected {
+					t.Fatalf("exit=%d stderr=%s", code, errorsOutput.String())
+				}
+				if canceled {
+					if dials.Load() != 0 {
+						t.Fatal("dialed after caller cancellation")
+					}
+				} else {
+					if clock.Now() != time.Unix(3, 0) || dials.Load() < 2 {
+						t.Fatal(clock.Now(), dials.Load(), errorsOutput.String())
+					}
+					if !strings.Contains(errorsOutput.String(), "not currently available") || !strings.Contains(errorsOutput.String(), "original link") {
+						t.Fatal(errorsOutput.String())
+					}
+				}
+			})
+		}
 	}
 }
 

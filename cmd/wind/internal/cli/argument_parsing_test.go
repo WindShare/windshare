@@ -110,6 +110,12 @@ func TestArgumentParsingReportsActionableDiagnostics(t *testing.T) {
 			wantExact:  true,
 		},
 		{
+			name:       "invalid get wait timeout",
+			args:       []string{"get", "unused-link", "--wait-timeout", "10S"},
+			wantPrefix: "get: invalid value \"10S\" for --wait-timeout: must be a duration such as 10s or 1m; a bare integer is seconds\n",
+			wantExact:  true,
+		},
+		{
 			name:       "invalid doctor network boolean",
 			args:       []string{"doctor", "network", "--json=maybe"},
 			wantPrefix: "doctor network: --json requires a boolean value (true or false)\nUsage: wind doctor network [--json]\n",
