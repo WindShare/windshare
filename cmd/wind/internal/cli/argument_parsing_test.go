@@ -110,6 +110,30 @@ func TestArgumentParsingReportsActionableDiagnostics(t *testing.T) {
 			wantExact:  true,
 		},
 		{
+			name:       "invalid get wait timeout",
+			args:       []string{"get", "unused-link", "--wait-timeout", "10S"},
+			wantPrefix: "get: invalid value \"10S\" for --wait-timeout: must be a duration such as 10s or 1m; a bare integer is seconds\n",
+			wantExact:  true,
+		},
+		{
+			name:       "negative get wait timeout",
+			args:       []string{"get", "unused-link", "--wait-timeout", "-10"},
+			wantPrefix: "get: invalid value \"-10\" for --wait-timeout: must not be negative\n",
+			wantExact:  true,
+		},
+		{
+			name:       "overflowing get wait timeout",
+			args:       []string{"get", "unused-link", "--wait-timeout", "9223372036854775807"},
+			wantPrefix: "get: invalid value \"9223372036854775807\" for --wait-timeout: exceeds maximum duration\n",
+			wantExact:  true,
+		},
+		{
+			name:       "invalid resume retry wait timeout",
+			args:       []string{"resume", "retry", "unused-link", "--wait-timeout", "10S"},
+			wantPrefix: "resume retry: invalid value \"10S\" for --wait-timeout: must be a duration such as 10s or 1m; a bare integer is seconds\n",
+			wantExact:  true,
+		},
+		{
 			name:       "invalid doctor network boolean",
 			args:       []string{"doctor", "network", "--json=maybe"},
 			wantPrefix: "doctor network: --json requires a boolean value (true or false)\nUsage: wind doctor network [--json]\n",
@@ -143,6 +167,7 @@ func TestArgumentParsingRedactsURLFragmentsAndProtectsCredentialBoundaries(t *te
 		{name: "invalid boolean", args: func(link string) []string { return []string{"share", "selected", "--split-key=" + link} }},
 		{name: "invalid integer", args: func(link string) []string { return []string{"share", "selected", "--block-size", link} }},
 		{name: "invalid connectivity", args: func(link string) []string { return []string{"get", completeLink, "--connectivity", link} }},
+		{name: "invalid wait timeout", args: func(link string) []string { return []string{"get", completeLink, "--wait-timeout", link} }},
 		{name: "invalid get only path", args: func(link string) []string {
 			if !strings.Contains(link, "://") {
 				link = "../" + link
