@@ -24,6 +24,7 @@ import (
 	"github.com/windshare/windshare/engine/builtinnetwork"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
+	"github.com/windshare/windshare/internal/buildinfo"
 	"github.com/windshare/windshare/internal/platformsetup"
 	"github.com/windshare/windshare/internal/powerinhibit"
 )
@@ -37,6 +38,8 @@ const (
 	ExitNetwork = int(command.ExitNetwork)
 	ExitDrift   = int(command.ExitDrift)
 )
+
+const versionSynopsis = command.Name + " version | --version | -V"
 
 const usageText = `Usage:
   ` + command.Name + ` share <path...> [--relay <url>]... [--configured-relays-only] [--block-size <bytes>] [--split-key] [--front-url <url>] [--browser-trace] [-v|--verbose] [--trace <file>|--trace-dir <directory>]
@@ -87,6 +90,8 @@ const usageText = `Usage:
   ` + resumecommand.DiscardSynopsis + `
       Re-list and exactly confirm one operation on a terminal before removing its .windshare-tmp/<op>/ scratch directory.
       Published and unrelated files in the destination are always preserved.
+
+  ` + versionSynopsis + `
 `
 
 // App 是一次 CLI 调用的执行环境;字段即全部外部依赖。
@@ -100,6 +105,7 @@ type App struct {
 	terminalCapabilities terminalCapabilityProvider
 	terminalCellWidth    terminalCellWidthFunc
 	openUserTrace        userTraceOpener
+	buildInfo            func() buildinfo.Info
 
 	receiverRecoveryOptions engine.ReceiveRecoverySettings
 	receiverPeerFactory     func() (engine.ReceivePeerStarter, error)
@@ -116,6 +122,14 @@ type App struct {
 // Main 是 os 进程入口的接线:真实标准流 + 终止信号取消(Ctrl-C、SIGTERM、
 // SIGHUP 都是"停止分享"/"中断下载"语义,§6.9)。
 func Main() int {
+	// Answer version queries before resolving user config or embedded network
+	// trust so minimal environments (unset HOME/APPDATA) and release probes work.
+	if len(os.Args) > 1 && command.IsVersionToken(os.Args[1]) {
+		app := &App{Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin}
+		code := app.runVersion(os.Args[2:])
+		app.closeTerminalOutput()
+		return code
+	}
 	configPath, err := relayconfig.Path()
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
@@ -160,6 +174,9 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		a.usage()
 		return ExitOK
 	}
+	if command.IsVersionToken(args[0]) {
+		return a.runVersion(args[1:])
+	}
 	switch args[0] {
 	case "share", "s":
 		return a.runShare(ctx, args[1:])
@@ -180,6 +197,34 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		a.usage()
 		return ExitUsage
 	}
+}
+
+func (a *App) runVersion(args []string) int {
+	flags := command.NewFlagSet("version")
+	if err := command.ParseNoPositionals(flags, args); err != nil {
+		if errors.Is(err, command.ErrHelp) {
+			a.writeCompleteLine("Usage: %s", versionSynopsis)
+			return ExitOK
+		}
+		a.writeCompleteLine("version: %v", err)
+		return command.ParseExitCode(err).Int()
+	}
+	if a.Stdout == nil {
+		a.writeCompleteLine("version: output writer is unavailable")
+		return ExitFailure
+	}
+	if _, err := fmt.Fprintln(a.Stdout, a.resolveBuildInfo().FormatLine(command.Name)); err != nil {
+		a.writeCompleteLine("version: write output: %v", err)
+		return ExitFailure
+	}
+	return ExitOK
+}
+
+func (a *App) resolveBuildInfo() buildinfo.Info {
+	if a.buildInfo != nil {
+		return a.buildInfo()
+	}
+	return buildinfo.Current()
 }
 
 func (a *App) runNetwork(ctx context.Context, cmd string, args []string) int {

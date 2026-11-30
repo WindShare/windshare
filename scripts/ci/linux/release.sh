@@ -267,6 +267,7 @@ if [ "$run_verify" = true ]; then
     bash scripts/install/install.sh "$install_root"
     test -x "$install_root/wind"
     "$install_root/wind" --help >/dev/null
+    "$install_root/wind" --version >/dev/null
   )
 
   if [ "$native_profile" = "linux-ext4" ]; then

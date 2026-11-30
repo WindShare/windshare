@@ -157,8 +157,9 @@ func renderHomebrewFormula(version, repo string, sums map[string]string) (string
 	fmt.Fprintf(&out, "    bin.install \"wind\"\n")
 	fmt.Fprintf(&out, "  end\n\n")
 
-	// wind writes its usage summary to stderr and exits 0.
+	// wind writes its version to stdout and its usage summary to stderr, exiting 0.
 	fmt.Fprintf(&out, "  test do\n")
+	fmt.Fprintf(&out, "    assert_match \"wind v#{version} (\", shell_output(\"#{bin}/wind --version\")\n")
 	fmt.Fprintf(&out, "    assert_match \"Usage:\", shell_output(\"#{bin}/wind --help 2>&1\")\n")
 	fmt.Fprintf(&out, "  end\n")
 	fmt.Fprintf(&out, "end\n")

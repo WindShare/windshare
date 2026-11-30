@@ -54,3 +54,14 @@ func IsHelpFlag(token string) bool {
 func IsHelpToken(token string) bool {
 	return token == "help" || IsHelpFlag(token)
 }
+
+// IsVersionFlag reports whether token is a standard flag-style version spelling.
+// Lowercase -v is intentionally excluded because subcommands reserve it for --verbose.
+func IsVersionFlag(token string) bool {
+	return token == "-V" || token == "-version" || token == "--version"
+}
+
+// IsVersionToken reports whether token is a version verb or flag spelling.
+func IsVersionToken(token string) bool {
+	return token == "version" || IsVersionFlag(token)
+}

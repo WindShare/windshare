@@ -265,12 +265,20 @@ jobs:
           # Execute the cross-compiled Mach-O binary natively on the target CPU.
           help_output="$("$extracted/wind" --help 2>&1)"
           grep -Fq "Usage:" <<< "$help_output"
+          expected_version="wind $RELEASE_VERSION ($RELEASE_COMMIT_SHA)"
+          version_err="$work_dir/version.err"
+          version_output="$("$extracted/wind" --version 2>"$version_err")"
+          test ! -s "$version_err"
+          test "$version_output" = "$expected_version"
 
           install_dir="$work_dir/installed"
           bash "$extracted/scripts/install/install.sh" "$install_dir"
           test -x "$install_dir/wind"
           installed_help="$("$install_dir/wind" --help 2>&1)"
           grep -Fq "Usage:" <<< "$installed_help"
+          installed_version="$("$install_dir/wind" --version 2>"$version_err")"
+          test ! -s "$version_err"
+          test "$installed_version" = "$expected_version"
 
   relay-binaries:
     name: Linux relay binary (${{ matrix.arch }}) and baseline probe

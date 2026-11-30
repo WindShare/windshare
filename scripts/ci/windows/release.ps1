@@ -508,6 +508,8 @@ try {
         }
         Invoke-Step 'execute the installed wind CLI' {
             & (Join-Path $cliInstallRoot 'wind.exe') --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { return }
+            & (Join-Path $cliInstallRoot 'wind.exe') --version | Out-Null
         }
         if ($NativeProfile -ceq 'windows-ntfs') {
             Invoke-RequiredWindowsNativeTestsAsStandardUser

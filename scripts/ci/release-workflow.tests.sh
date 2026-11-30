@@ -144,9 +144,11 @@ done
 assert_contains "$linux_gate" './scripts/ci/_piondeps -reproduce'
 
 assert_contains "$linux_gate" '"$install_root/wind" --help'
+assert_contains "$linux_gate" '"$install_root/wind" --version'
 assert_not_contains "$linux_gate" '"$install_root/windshare"'
 assert_contains "$windows_gate" "Join-Path \$cliInstallRoot 'wind.exe'"
 assert_not_contains "$windows_gate" "Join-Path \$cliInstallRoot 'windshare.exe'"
+assert_contains "$workflow" 'expected_version="wind $RELEASE_VERSION ($RELEASE_COMMIT_SHA)"'
 
 # Tests may execute arbitrary repository code, so exact-artifact consumers must
 # finish first and the Linux certifier itself must come from the proven checkout.
