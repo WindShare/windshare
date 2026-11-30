@@ -106,7 +106,9 @@ Install `scripts/deploy/network/install-web.sh` only on approved frontend hosts 
 to `/srv/windshare`, and a deployment SSH user allowed to invoke this installer via
 sudo. It verifies the archive, publishes versioned downloads under
 `/srv/windshare/downloads` for retained releases, atomically switches `current`,
-and retains recent releases for operator rollback.
+and retains recent releases for operator rollback. Keep the host Caddy/Nginx config aligned
+with the ingress templates so `/get-wind.sh` and `/downloads/latest` are served directly
+from `/srv/windshare/current/web` (switching and rolling back atomically with `current`).
 
 Set repository variable `OFFICIAL_FRONTEND_NODES` to the trusted frontend aliases
 (JSON array, default `["cn-a"]`; add `cn-b` only when its host meets that trust requirement).
@@ -129,7 +131,7 @@ Monitor TLS expiry and public UDP STUN reachability externally. On mainland fron
 
 ## Official node upgrades
 
-Keep the identity and SQLite database in `/var/lib/windshare-network`. Install the helper as root on each node and stream a trusted binary with its expected SHA-256.
+Keep the identity and SQLite database in `/var/lib/windshare-network`. When a node release adds new signed heartbeat fields (such as running build identity), deploy the updated authority Worker before upgrading nodes and do not roll the authority back behind them. Install the helper as root on each node and stream a trusted binary with its expected SHA-256.
 
 ```sh
 sudo install -o root -g root -m 0755 scripts/deploy/network/install-wsrelay.sh \

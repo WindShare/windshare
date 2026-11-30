@@ -5,39 +5,17 @@ use crate::fleet::{
 };
 use crate::{
     DiscoveryFailure, Fault, Zone,
-    host::{failure, read_body, routes},
+    host::{
+        failure,
+        fetch::{FetchError, REQUEST_TIMEOUT_MS, fetch_public},
+        read_body, routes,
+    },
 };
-use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
-use std::fmt;
-use worker::{
-    CacheMode, Env, Fetch, Method, Request, RequestInit, RequestRedirect, Response, Result,
-};
+use worker::{Env, Method, Request, Response, Result};
 
-const REQUEST_TIMEOUT_MS: u32 = 5000;
 const HTTP_OK: u16 = 200;
-// Match the WHATWG Fetch redirect status set rather than treating 300/304 as redirects.
-const REDIRECT_STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
-
-#[derive(Debug)]
-pub(super) enum FetchError {
-    Transport(String),
-    Redirect(u16),
-    HttpStatus(u16),
-    TooLarge,
-}
-impl fmt::Display for FetchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Transport(detail) => f.write_str(detail),
-            Self::Redirect(status) => write!(f, "remote redirect HTTP {status}"),
-            Self::HttpStatus(status) => write!(f, "remote HTTP {status}"),
-            Self::TooLarge => f.write_str("remote response too large"),
-        }
-    }
-}
-impl std::error::Error for FetchError {}
 
 #[derive(Debug)]
 pub(super) struct DiscoveryRejection {
@@ -76,48 +54,6 @@ struct Enroll {
     provider: String,
     roles: Vec<Role>,
     capacity_mbps: u32,
-}
-
-pub(super) async fn fetch_public(
-    url: &str,
-    limit: usize,
-    accept: &str,
-) -> std::result::Result<Vec<u8>, FetchError> {
-    let mut req = Request::new_with_init(
-        url,
-        RequestInit::new()
-            .with_method(Method::Get)
-            .with_redirect(RequestRedirect::Manual)
-            .with_cache(CacheMode::NoStore),
-    )
-    .map_err(|error| FetchError::Transport(error.to_string()))?;
-    req.headers_mut()
-        .and_then(|headers| headers.set("Accept", accept))
-        .map_err(|error| FetchError::Transport(error.to_string()))?;
-    let signal = web_sys::AbortSignal::timeout_with_u32(REQUEST_TIMEOUT_MS);
-    let mut response = Fetch::Request(req)
-        .send_with_signal(&signal.into())
-        .await
-        .map_err(|error| FetchError::Transport(error.to_string()))?;
-    let status = response.status_code();
-    if REDIRECT_STATUSES.contains(&status) {
-        return Err(FetchError::Redirect(status));
-    }
-    if status != HTTP_OK {
-        return Err(FetchError::HttpStatus(status));
-    }
-    let mut stream = response
-        .stream()
-        .map_err(|error| FetchError::Transport(error.to_string()))?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| FetchError::Transport(error.to_string()))?;
-        if bytes.len() + chunk.len() > limit {
-            return Err(FetchError::TooLarge);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 pub(in crate::host) async fn handle_edge(mut req: Request, env: &Env) -> Result<Response> {
@@ -255,6 +191,7 @@ async fn discover_node(
         &format!("{origin}/.well-known/windshare"),
         MAX_DESCRIPTOR,
         "application/json",
+        REQUEST_TIMEOUT_MS,
     )
     .await
     {

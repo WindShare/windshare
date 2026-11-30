@@ -58,25 +58,27 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Drain** stops fresh relay registrations while existing shares can resume and accept receivers. **Disable** withdraws all advertised services. **Remove** retires a disabled node and retains its policy version and permanent alias. Disable and removal require a fresh confirmation of the current policy and zero resident shares, or an explicit early cutoff. Activate can restore a Canary, draining or disabled node. STUN-only nodes always refuse new relay registrations.
 
-Nodes report load every minute. The console marks a previously reporting node offline after three minutes, and shows policy updates awaiting application. For binary updates, follow the [host upgrade procedure](../../../deploy/network/operations.md#official-node-upgrades).
+Nodes report load and running build identity every minute. The console marks a previously reporting node offline after three minutes, and shows policy updates awaiting application. For binary updates, follow the [host upgrade procedure](../../../deploy/network/operations.md#official-node-upgrades).
 
-In-place Worker upgrades assume a compatible Durable Object storage schema. Pre-v1.0 schema breaks in persisted credentials or node records require a fresh authority Durable Object and administrator initialization; bundled `deploy/network/release.json` and `history/` restore the signed directory and alias ledger, and any node with a higher cached `policy.version` needs its local access cache cleared.
+In-place Worker upgrades assume a compatible Durable Object storage schema. Deploy authority wire additions before upgrading nodes to send them, because older authorities reject unknown signed `Batch` fields. Pre-v1.0 schema breaks in persisted credentials or node records require a fresh authority Durable Object and administrator initialization; bundled `deploy/network/release.json` and `history/` restore the signed directory and alias ledger, and any node with a higher cached `policy.version` needs its local access cache cleared.
 
 ## Operations
 
 The console controls registration policy/difficulty, source/global creation rates,
-daily allowance, node admission, and share/account blocks. Under the default
+daily data and contention priority limits, node admission, and share/account blocks. Under the default
 `by_account_count` policy, new accounts switch from automatic to proof of work
 after 1,000 accounts and to email verification after 4,000 when mail delivery
 is configured (otherwise staying on proof of work); selecting a fixed mode keeps
 it unchanged. Both milestones prompt a capacity review.
+Use **Community** to sample community nodes currently observed by enrolled official Gossip seeds (read-only, on demand, without Durable Object writes).
 Use **Accounts** to find an account by ID or username and inspect its daily usage.
 **Reports** lists active account and share restrictions.
 
-Tickets last 12 hours; entitlements last five minutes and apply to one UTC day.
-Usage retries preserve batch IDs and accounting days across restarts. Current
-entitlement refreshes continue independently of old retries. Stale or exhausted
-allowance lowers scheduling priority while keeping identity and downloaded progress.
+Tickets last 12 hours. Entitlements last five minutes and apply to one UTC day.
+Accounts receive 10 minutes of priority time by default. Concurrent contention on
+multiple official nodes counts once. Spending this time moves the account to
+standard priority. Exhausted data or stale entitlements give it lowest priority.
+Usage retries preserve batch IDs and accounting days across restarts.
 Revocations and blocks persist until an explicit newer decision.
 
 PoW defaults to 28 bits, about 16 seconds at 16M attempts/s. Calibrate with

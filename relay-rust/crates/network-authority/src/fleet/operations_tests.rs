@@ -47,16 +47,18 @@ fn report_status(
         node: node.verifying_key().to_bytes(),
         issuer: auth.signing.generation.issuer,
         created_at: auth.environment.now,
-        records: vec![],
-        resident_accounts: vec![],
-        load: Load {
-            relay_budget: None,
-            applied_policy_version,
-            resident_shares,
-            active_sessions: 0,
-            wire_bytes: 0,
-            forwarded_bytes: 0,
-            admission_refusals: 0,
+        body: ReportBody::Status {
+            resident_accounts: vec![],
+            build: None,
+            load: Load {
+                relay_budget: None,
+                applied_policy_version,
+                resident_shares,
+                active_sessions: 0,
+                wire_bytes: 0,
+                forwarded_bytes: 0,
+                admission_refusals: 0,
+            },
         },
     };
     let signed = trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), node);
@@ -210,7 +212,7 @@ fn graceful_disable_and_remove_succeed_after_fresh_zero_resident_heartbeat() {
     let signing_key = SigningKey::from_bytes(&[15; 32]);
     let mut node_spec: Spec = serde_json::from_value(spec("graceful", 15)).unwrap();
     node_spec.node_key = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
-    let node = auth.enroll(&admin, node_spec, &signer).unwrap();
+    let node = auth.enroll(&admin, node_spec.clone(), &signer).unwrap();
     auth.manage(&admin, &command(&node, Action::Drain), &signer)
         .unwrap();
     let draining = auth.node_by_key(&admin, &node.key).unwrap().node;
@@ -239,6 +241,29 @@ fn graceful_disable_and_remove_succeed_after_fresh_zero_resident_heartbeat() {
     assert_eq!(disabled.state(), NodeState::Disabled);
     assert_eq!(directory_status(&auth.store, "graceful"), None);
 
+    let session = auth.register("source", registration(15)).unwrap();
+    let charged = usage_batch(
+        &auth,
+        &signing_key,
+        session.account,
+        99,
+        1,
+        auth.environment.now / DAY_SECONDS,
+        64,
+    );
+    assert_eq!(
+        reply(&mut auth, &charged),
+        ReportResult::UsageReceived {
+            acknowledged_seq: 1,
+        }
+    );
+    assert!(
+        auth.store
+            .get(&key("usage-cursor", &node.key))
+            .unwrap()
+            .is_some()
+    );
+
     let remove = command(
         &disabled,
         Action::Remove {
@@ -258,9 +283,52 @@ fn graceful_disable_and_remove_succeed_after_fresh_zero_resident_heartbeat() {
             .unwrap()
             .is_none()
     );
+    assert!(
+        auth.store
+            .get(&key("usage-cursor", &node.key))
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         report_status(&mut auth, &signing_key, 0, 0),
         disabled_policy
+    );
+    let retired_usage = usage_batch(
+        &auth,
+        &signing_key,
+        session.account,
+        100,
+        2,
+        auth.environment.now / DAY_SECONDS,
+        64,
+    );
+    assert_eq!(
+        reply(&mut auth, &retired_usage),
+        ReportResult::UsageReceived {
+            acknowledged_seq: 2,
+        }
+    );
+    // Re-enrolling the same node key continues its monotonic usage cursor without gaps.
+    auth.enroll(&admin, node_spec, &signer).unwrap();
+    let resumed_usage = usage_batch(
+        &auth,
+        &signing_key,
+        session.account,
+        101,
+        3,
+        auth.environment.now / DAY_SECONDS,
+        64,
+    );
+    assert_eq!(
+        reply(&mut auth, &resumed_usage),
+        ReportResult::UsageReceived {
+            acknowledged_seq: 3,
+        }
+    );
+    assert_eq!(
+        auth.daily_usage_bytes(&session.account, auth.environment.now / DAY_SECONDS)
+            .unwrap(),
+        128
     );
 }
 

@@ -3,18 +3,20 @@ package serviceauthority
 import "time"
 
 type Entitlement struct {
-	Version        uint64 `json:"version"`
-	Day            uint64 `json:"day"`
-	ValidUntil     uint64 `json:"valid_until"`
-	RemainingBytes uint64 `json:"remaining_bytes"`
+	Version                  uint64 `json:"version"`
+	Day                      uint64 `json:"day"`
+	ValidUntil               uint64 `json:"valid_until"`
+	RemainingBytes           uint64 `json:"remaining_bytes"`
+	RemainingPrioritySeconds uint64 `json:"remaining_priority_seconds"`
 }
 
 type Allowance string
 
 const (
-	AllowanceAvailable Allowance = "available"
-	AllowanceSpent     Allowance = "spent"
-	AllowanceStale     Allowance = "stale"
+	AllowanceAvailable     Allowance = "available"
+	AllowancePrioritySpent Allowance = "priority_spent"
+	AllowanceSpent         Allowance = "spent"
+	AllowanceStale         Allowance = "stale"
 )
 
 func (value Entitlement) Allowance(now time.Time) Allowance {
@@ -24,11 +26,14 @@ func (value Entitlement) Allowance(now time.Time) Allowance {
 	if value.RemainingBytes == 0 {
 		return AllowanceSpent
 	}
+	if value.RemainingPrioritySeconds == 0 {
+		return AllowancePrioritySpent
+	}
 	return AllowanceAvailable
 }
 
 func (value Entitlement) ValidSnapshot(issued uint64) bool {
-	return value.Version > 0 && issued <= MaximumCounter && value.Day == issued/DaySeconds &&
+	return value.Version > 0 && value.RemainingPrioritySeconds <= DaySeconds && issued <= MaximumCounter && value.Day == issued/DaySeconds &&
 		value.ValidUntil > issued && value.ValidUntil <= issued+EntitlementLifetime &&
 		value.ValidUntil <= (value.Day+1)*DaySeconds
 }
@@ -67,11 +72,12 @@ type Ticket struct {
 	Entitlement Entitlement
 }
 type entitlementWire struct {
-	_              struct{} `cbor:",toarray"`
-	Version        uint64
-	Day            uint64
-	ValidUntil     uint64
-	RemainingBytes uint64
+	_                        struct{} `cbor:",toarray"`
+	Version                  uint64
+	Day                      uint64
+	ValidUntil               uint64
+	RemainingBytes           uint64
+	RemainingPrioritySeconds uint64
 }
 type ticketWire struct {
 	_           struct{} `cbor:",toarray"`
@@ -99,7 +105,7 @@ func VerifyTicket(encoded string, generation Generation, now time.Time) (Ticket,
 	snapshot := wire.Entitlement
 	ticket := Ticket{Issuer: [32]byte(wire.Issuer), KeyID: wire.KeyID, Account: [16]byte(wire.Account),
 		Credential: [16]byte(wire.Credential), IssuedAt: wire.IssuedAt, ExpiresAt: wire.ExpiresAt,
-		Entitlement: Entitlement{snapshot.Version, snapshot.Day, snapshot.ValidUntil, snapshot.RemainingBytes}}
+		Entitlement: Entitlement{snapshot.Version, snapshot.Day, snapshot.ValidUntil, snapshot.RemainingBytes, snapshot.RemainingPrioritySeconds}}
 	if ticket.Issuer != generation.Issuer || ticket.KeyID != generation.Number {
 		return Ticket{}, ErrRollback
 	}

@@ -24,6 +24,7 @@ fn distinguishes_no_data_from_incomplete_or_nonpublic_answers() {
     }
     for bytes in [
         reply(0, false, json!([{"type":28,"data":"3fff:ffa::1"}])),
+        reply(0, false, json!([{"type":28,"data":"::ffff:1.1.1.1"}])),
         reply(0, false, json!([{"type":1,"data":"192.88.99.1"}])),
     ] {
         let error = public_answers(&bytes, 1).unwrap_err();

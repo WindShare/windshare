@@ -22,13 +22,55 @@ export function servesRelay(node: Pick<RelayNode, 'spec'>): boolean {
   return node.spec.roles.includes('relay')
 }
 
+export type NodeBuild =
+  | { release: string; commit: string; dirty?: false }
+  | { release?: undefined; commit: string; dirty?: boolean }
 export interface LoadReport {
   created_at: number
   reported_at: number
+  build?: NodeBuild
   load: { resident_shares: number; applied_policy_version: number; relay_budget?: { bytes: number; reset_day_utc: number }; active_sessions: number; forwarded_bytes: number; admission_refusals: number; wire_bytes: number }
 }
 export interface NodeDetails extends RelayNode { report: LoadReport | null; cutoff_ready: boolean; report_stale: boolean }
 export interface NodePage { entries: NodeDetails[]; next_cursor: string | null }
+
+export type PublicRelayState =
+  | { state: 'enabled'; anonymous: boolean }
+  | { state: 'budget_exhausted' }
+  | { state: 'unavailable' }
+
+export type SeedStatus = 'ok' | 'unreachable' | 'invalid_response'
+
+export interface SeedObservation {
+  alias: string
+  status: SeedStatus
+  valid_count: number
+  rejected_count: number
+}
+
+export interface ObservedPeer {
+  node_key: string
+  relay: string
+  ip_literal: boolean
+  roles: Role[]
+  stun: string[]
+  public_relay: PublicRelayState
+  capacity_mbps: number | null
+  zone: string | null
+  region: string | null
+  provider: string | null
+  operator: string | null
+  issued_at: number
+  expires_at: number
+  observed_by: string[]
+}
+
+export interface CommunitySnapshot {
+  sampled_at: number
+  total_seed_count: number
+  seeds: SeedObservation[]
+  peers: ObservedPeer[]
+}
 
 export interface AccountSummary {
   id: number[]
@@ -38,12 +80,14 @@ export interface AccountSummary {
   email: string | null
   has_password: boolean
   today_bytes: number
+  today_priority_seconds: number
 }
 export interface AccountPage { today_day: number; entries: AccountSummary[]; next_cursor: string | null }
-export interface DailyUsage { day: number; bytes: number }
+export interface DailyUsage { day: number; bytes: number; priority_seconds: number }
 export interface AccountDetails extends AccountSummary {
   today_day: number
   daily_limit_bytes: number
+  daily_priority_seconds: number
   remaining_bytes: number
   restricted: boolean
   restriction_version: number
@@ -62,11 +106,12 @@ export interface Settings {
   registration: 'by_account_count' | RegistrationMode
   pow_bits: number
   daily_bytes: number
+  daily_priority_seconds: number
   source_rate: Rate
   global_rate: Rate
 }
 export interface Rate { burst: number; refill_seconds: number }
-export type SettingsChanges = Partial<Pick<Settings, 'registration' | 'pow_bits' | 'daily_bytes'>> & {
+export type SettingsChanges = Partial<Pick<Settings, 'registration' | 'pow_bits' | 'daily_bytes' | 'daily_priority_seconds'>> & {
   source_rate?: Partial<Rate>
   global_rate?: Partial<Rate>
 }

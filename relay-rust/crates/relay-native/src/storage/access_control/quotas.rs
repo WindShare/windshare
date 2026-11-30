@@ -1,4 +1,4 @@
-use crate::node::access::{AccountKey, Quota};
+use crate::node::access::{AccountKey, Quota, QuotaBalance};
 use anyhow::Result;
 use rusqlite::{Connection, Statement, params};
 use windshare_relay_access::{Issuer, entitlement::DAY_SECONDS, usage::AccountEntitlement};
@@ -12,6 +12,8 @@ pub(super) const SCHEMA: &str = "
         day BLOB NOT NULL CHECK(length(day)=8), version BLOB NOT NULL CHECK(length(version)=8),
         valid_until BLOB NOT NULL CHECK(length(valid_until)=8),
         remaining_bytes BLOB CHECK(length(remaining_bytes)=8),
+        remaining_priority_seconds BLOB CHECK(length(remaining_priority_seconds)=8),
+        CHECK((remaining_bytes IS NULL) = (remaining_priority_seconds IS NULL)),
         PRIMARY KEY(issuer,account)) STRICT, WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS access_quota_days ON access_quotas(day);
     CREATE INDEX IF NOT EXISTS access_quota_expiries ON access_quotas(valid_until)
@@ -38,7 +40,7 @@ pub(super) fn prune(db: &Connection, now: u64) -> Result<u64> {
         [day.to_be_bytes()],
     )?;
     let expired = db.execute(
-        "UPDATE access_quotas SET remaining_bytes=NULL
+        "UPDATE access_quotas SET remaining_bytes=NULL,remaining_priority_seconds=NULL
          WHERE remaining_bytes IS NOT NULL AND valid_until <= ?1",
         [now.to_be_bytes()],
     )?;
@@ -50,7 +52,7 @@ pub(super) fn prune(db: &Connection, now: u64) -> Result<u64> {
 
 pub(super) fn restore(db: &Connection) -> Result<Vec<(AccountKey, Quota)>> {
     let mut statement = db.prepare(
-        "SELECT issuer,account,day,version,valid_until,remaining_bytes FROM access_quotas",
+        "SELECT issuer,account,day,version,valid_until,remaining_bytes,remaining_priority_seconds FROM access_quotas",
     )?;
     let rows = statement.query_map([], |row| {
         let version = row.get::<_, [u8; 8]>(3)?;
@@ -62,7 +64,14 @@ pub(super) fn restore(db: &Connection) -> Result<Vec<(AccountKey, Quota)>> {
                 day: u64::from_be_bytes(row.get(2)?),
                 version: u64::from_be_bytes(version),
                 valid_until: u64::from_be_bytes(valid_until),
-                remaining_bytes,
+                balance: remaining_bytes
+                    .map(|remaining_bytes| -> rusqlite::Result<_> {
+                        Ok(QuotaBalance {
+                            remaining_bytes,
+                            remaining_priority_seconds: u64::from_be_bytes(row.get(6)?),
+                        })
+                    })
+                    .transpose()?,
             },
         ))
     })?;
@@ -71,10 +80,11 @@ pub(super) fn restore(db: &Connection) -> Result<Vec<(AccountKey, Quota)>> {
 
 pub(super) fn prepare_upsert(db: &Connection) -> Result<Statement<'_>> {
     Ok(db.prepare(
-        "INSERT INTO access_quotas VALUES(?1,?2,?3,?4,?5,?6)
+        "INSERT INTO access_quotas VALUES(?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(issuer,account) DO UPDATE SET day=excluded.day,version=excluded.version,
-             valid_until=excluded.valid_until,remaining_bytes=excluded.remaining_bytes
-         WHERE day < ?7
+             valid_until=excluded.valid_until,remaining_bytes=excluded.remaining_bytes,
+             remaining_priority_seconds=excluded.remaining_priority_seconds
+         WHERE day < ?8
             OR (excluded.day, excluded.version, excluded.valid_until) > (day, version, valid_until)",
     )?)
 }
@@ -95,7 +105,10 @@ pub(super) fn save(
         quota.day.to_be_bytes(),
         quota.version.to_be_bytes(),
         quota.valid_until.to_be_bytes(),
-        quota.remaining_bytes.map(u64::to_be_bytes),
+        quota.balance.map(|b| b.remaining_bytes.to_be_bytes()),
+        quota
+            .balance
+            .map(|b| b.remaining_priority_seconds.to_be_bytes()),
         day_floor.to_be_bytes(),
     ])?;
     Ok(changed != 0)

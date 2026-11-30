@@ -80,6 +80,7 @@ pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
         AccountState::StorageError => Text::AccountStorageError,
         AccountState::Denied => Text::AccountDenied,
         AccountState::Ready => match value.allowance {
+            Allowance::PrioritySpent => Text::AccountPrioritySpent,
             Allowance::Spent => Text::AccountSpent,
             Allowance::Stale => Text::AccountStale,
             Allowance::Available => {

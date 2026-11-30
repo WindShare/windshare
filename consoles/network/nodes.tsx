@@ -9,11 +9,54 @@ import { BackLink, Badge, Bytes, DateStamp, EmptyState, Notice, ReadError } from
 import { Icon, type IconName } from '../ui/Icon'
 import type { AuthorityClient } from './api'
 import { encode } from './identity'
-import { servesRelay, type LoadReport, type NodeDetails, type NodePage, type NodeSpec, type NodeState, type PolicyChange, type Publication, type RelayNode } from './model'
+import { servesRelay, type LoadReport, type NodeBuild, type NodeDetails, type NodePage, type NodeSpec, type NodeState, type PolicyChange, type Publication, type RelayNode } from './model'
 
 type BadgeTone = 'neutral' | 'good' | 'warning' | 'info'
 
+const SHORT_COMMIT_LENGTH = 8
 const STATE_TONES = { canary: 'info', active: 'good', draining: 'warning', disabled: 'neutral' } as const
+
+function runningVersionKey(build: NodeBuild): string {
+  // Compare source revision and cleanliness rather than release-tag presence so
+  // identical clean commits from release zips and commit-stamped builds match.
+  return `${build.commit}:${build.dirty ? '1' : '0'}`
+}
+
+function distinctLiveVersionCount(nodes: NodeDetails[]): number {
+  const versions = new Set<string>()
+  for (const node of nodes) {
+    if (node.state !== 'disabled' && node.report && !node.report_stale && node.report.build) {
+      versions.add(runningVersionKey(node.report.build))
+    }
+  }
+  return versions.size
+}
+
+function NodeVersionCell({ report }: { report: LoadReport | null }) {
+  const t = useCopy(networkCopy)
+  const build = report?.build
+  if (!build) return <span title={report ? t.unreportedVersion : t.awaitingReport}>—</span>
+  const shortCommit = build.commit.slice(0, SHORT_COMMIT_LENGTH)
+  if (build.release) {
+    return <><code title={build.commit}>{build.release}</code><small><code title={build.commit}>{shortCommit}</code></small></>
+  }
+  return <span className="version-inline">
+    <code title={build.commit}>{shortCommit}</code>
+    {build.dirty && <Badge tone="warning">{t.dirtyBuild}</Badge>}
+  </span>
+}
+
+function NodeVersionDetail({ build }: { build: NodeBuild | undefined }) {
+  const t = useCopy(networkCopy)
+  if (!build) return <>{t.unreportedVersion}</>
+  if (build.release) {
+    return <><code>{build.release}</code><small><code>{build.commit}</code></small></>
+  }
+  return <span className="version-inline">
+    <code>{build.commit}</code>
+    {build.dirty && <Badge tone="warning">{t.dirtyBuild}</Badge>}
+  </span>
+}
 
 function relayPolicyStatus(node: RelayNode, t: typeof networkCopy.en): { tone: BadgeTone; label: string } {
   if (servesRelay(node)) {
@@ -78,20 +121,23 @@ export function Nodes({ page, directory, loading, loadMore }: {
   const t = useCopy(networkCopy)
   const shared = useCopy(sharedCopy)
   const { entries: nodes, next_cursor: cursor } = page
+  const complete = cursor === null
+  const versionCount = distinctLiveVersionCount(nodes)
   const enroll = <a className="button" href="#enroll"><Icon name="plus" size={17} />{t.enroll}</a>
   return <div className="view"><div className="page-title"><h1 id="node-heading">{t.nodes}</h1>
     {nodes.length > 0 && enroll}</div>
     <div className="actions"><Badge>{t.directoryVersion(directory.generation, directory.serial)}</Badge>
+      {versionCount > 1 && <Badge tone="info">{complete ? t.multipleVersions(versionCount) : t.multipleLoadedVersions(versionCount)}</Badge>}
       {directory.kv_sync_pending && <Badge tone="warning">{t.kvSyncPending}</Badge>}
       {directory.expiring_certificates.directory !== null && <Badge tone="warning">{t.directoryCertExpiry} · <DateStamp millis={directory.expiring_certificates.directory * 1000} /></Badge>}
       {directory.expiring_certificates.ticket !== null && <Badge tone="warning">{t.ticketCertExpiry} · <DateStamp millis={directory.expiring_certificates.ticket * 1000} /></Badge>}
     </div>
     {nodes.length === 0 ? <div className="panel"><EmptyState icon="network" title={t.noNodes}>
       <p>{t.registerHint}</p>{enroll}</EmptyState></div>
-      : <><NodeOverview nodes={nodes} complete={cursor === null} directory={directory} />
+      : <><NodeOverview nodes={nodes} complete={complete} directory={directory} />
         <div className="table-wrap panel" role="region" aria-labelledby="node-heading" tabIndex={0}>
-        <table><caption className="sr-only">{t.nodeTable}</caption>
-          <thead><tr>{[t.nodeDetails, t.savedRelayPolicy, t.lastReport, t.directory].map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead>
+        <table className="nodes-table"><caption className="sr-only">{t.nodeTable}</caption>
+          <thead><tr>{[t.nodeDetails, t.savedRelayPolicy, t.lastReport, t.directory, t.version].map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead>
           <tbody>{nodes.map(node => {
             const id = encode(node.key)
             return <tr key={id}>
@@ -101,6 +147,7 @@ export function Nodes({ page, directory, loading, loadMore }: {
               <td data-label={t.savedRelayPolicy}><div><RelayPolicyCell node={node} /></div></td>
               <td data-label={t.lastReport}><div><Latest report={node.report} /><HeartbeatStatus node={node} /></div></td>
               <td data-label={t.directory}><div><DirectoryStatus directory={directory} id={id} state={node.state} /></div></td>
+              <td data-label={t.version}><div><NodeVersionCell report={node.report} /></div></td>
             </tr>
           })}</tbody>
         </table>
@@ -159,8 +206,9 @@ export function NodeDetail({ node, directory, api, saved, refresh }: NodeDetailA
         <dt>{t.region}</dt><dd>{spec.region}</dd><dt>{t.zone}</dt><dd>{t.zones[spec.zone]}</dd><dt>{t.publicKey}</dt><dd><code>{id}</code></dd>
         <dt>{t.directory}</dt><dd><DirectoryStatus directory={directory} id={id} state={node.state} /></dd>
         <dt>{t.lastReport}</dt><dd>{report ? <DateStamp millis={report.reported_at * 1000} /> : t.awaitingReport} <HeartbeatStatus node={node} /></dd>
-        {report?.load.relay_budget && <><dt>{t.relayBudget}</dt><dd><Bytes value={report.load.relay_budget.bytes} /> · {t.resetsDay(report.load.relay_budget.reset_day_utc)}</dd></>}
-        {report && <><dt>{t.appliedPolicy}</dt><dd>v{report.load.applied_policy_version} / v{node.version}</dd>
+        {report && <><dt>{t.runningVersion}</dt><dd><NodeVersionDetail build={report.build} /></dd>
+          {report.load.relay_budget && <><dt>{t.relayBudget}</dt><dd><Bytes value={report.load.relay_budget.bytes} /> · {t.resetsDay(report.load.relay_budget.reset_day_utc)}</dd></>}
+          <dt>{t.appliedPolicy}</dt><dd>v{report.load.applied_policy_version} / v{node.version}</dd>
           <dt>{t.residentShares}</dt><dd>{report.load.resident_shares}</dd>
           <dt>{t.loadSnapshot} · <DateStamp millis={report.created_at * 1000} /></dt><dd>
           {t.sessions(report.load.active_sessions)} · {t.relayed} <Bytes value={report.load.forwarded_bytes} /> · {t.refusals(report.load.admission_refusals)}</dd></>}

@@ -1,7 +1,8 @@
-use super::edge::{DiscoveryRejection, fetch_public};
+use super::edge::DiscoveryRejection;
 use crate::{
     DiscoveryFailure,
-    fleet::dns::{DnsError, public_answers},
+    endpoints::dns::{DnsError, public_answers},
+    host::fetch::{REQUEST_TIMEOUT_MS, fetch_public},
 };
 use url::Url;
 
@@ -18,14 +19,19 @@ async fn addresses(host: &str, kind: u16) -> Result<usize, DiscoveryRejection> {
     url.query_pairs_mut()
         .append_pair("name", host)
         .append_pair("type", &kind.to_string());
-    let bytes = fetch_public(url.as_str(), MAX_DNS_BYTES, "application/dns-json")
-        .await
-        .map_err(|error| {
-            DiscoveryRejection::new(
-                DiscoveryFailure::DnsFailed,
-                format!("DNS query failed for {host} type {kind}: {error}"),
-            )
-        })?;
+    let bytes = fetch_public(
+        url.as_str(),
+        MAX_DNS_BYTES,
+        "application/dns-json",
+        REQUEST_TIMEOUT_MS,
+    )
+    .await
+    .map_err(|error| {
+        DiscoveryRejection::new(
+            DiscoveryFailure::DnsFailed,
+            format!("DNS query failed for {host} type {kind}: {error}"),
+        )
+    })?;
     public_answers(&bytes, kind).map_err(|error| match error {
         DnsError::NonPublicAddress(address) => DiscoveryRejection::new(
             DiscoveryFailure::NonPublicAddress,

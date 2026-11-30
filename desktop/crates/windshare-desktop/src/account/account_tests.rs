@@ -14,6 +14,7 @@ fn account_view(account: &str, state: AccountState) -> AccountView {
             pending_email: None,
             allowance: Allowance::Stale,
             remaining_bytes: 0,
+            remaining_priority_seconds: 0,
             reset_at: String::new(),
             reason: String::new(),
         },

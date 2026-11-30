@@ -305,3 +305,24 @@ fn config_failure_localizes_validation_reasons_and_sanitizes_paths() {
             .contains("storage device or network path is unavailable")
     );
 }
+
+#[test]
+fn priority_time_formats_hours_minutes_and_seconds() {
+    for (seconds, english, chinese) in [
+        (0, "0s", "0 秒"),
+        (1, "1s", "1 秒"),
+        (59, "59s", "59 秒"),
+        (60, "1m", "1 分钟"),
+        (65, "1m 5s", "1 分 5 秒"),
+        (600, "10m", "10 分钟"),
+        (3599, "59m 59s", "59 分 59 秒"),
+        (3600, "1h", "1 小时"),
+        (3605, "1h 5s", "1 小时 5 秒"),
+        (3660, "1h 1m", "1 小时 1 分"),
+        (3665, "1h 1m 5s", "1 小时 1 分 5 秒"),
+        (86_400, "24h", "24 小时"),
+    ] {
+        assert_eq!(Language::English.priority_time(seconds), english);
+        assert_eq!(Language::SimplifiedChinese.priority_time(seconds), chinese);
+    }
+}

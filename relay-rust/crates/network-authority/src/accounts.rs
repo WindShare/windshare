@@ -5,7 +5,6 @@ use crate::{
 };
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::{Deserialize, Serialize};
 use windshare_relay_access::{
     AccountId, CredentialId,
     entitlement::{DAY_SECONDS, ENTITLEMENT_LIFETIME, Entitlement},
@@ -13,13 +12,41 @@ use windshare_relay_access::{
     ticket::{TICKET_LIFETIME, Ticket},
 };
 
-pub const DAILY_BYTES_VERSION_KEY: &str = "daily-bytes-version";
-const INITIAL_DAILY_BYTES_VERSION: u64 = 1;
+pub const ALLOWANCE_POLICY_VERSION_KEY: &str = "daily-bytes-version";
+const INITIAL_ALLOWANCE_POLICY_VERSION: u64 = 1;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DailyUsageRecord {
-    pub bytes: u64,
-    pub version: u64,
+#[path = "accounts/daily_usage.rs"]
+mod daily;
+pub use daily::DailyUsageRecord;
+
+/// Request-scoped allowance snapshot shared by every entitlement computed in one transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntitlementPolicy {
+    pub day: u64,
+    pub valid_until: u64,
+    pub daily_bytes: u64,
+    pub daily_priority_seconds: u64,
+    pub allowance_policy_version: u64,
+}
+
+impl EntitlementPolicy {
+    pub fn evaluate(self, usage: &DailyUsageRecord) -> Result<Entitlement> {
+        // Combine global allowance-limit revisions with per-account daily charge counts so
+        // version increases strictly on state mutations without writing on read-only refreshes.
+        let version = self
+            .allowance_policy_version
+            .checked_add(usage.version)
+            .ok_or_else(|| anyhow!("entitlement version exhausted"))?;
+        Ok(Entitlement {
+            version,
+            day: self.day,
+            valid_until: self.valid_until,
+            remaining_bytes: self.daily_bytes.saturating_sub(usage.bytes),
+            remaining_priority_seconds: self
+                .daily_priority_seconds
+                .saturating_sub(usage.priority_seconds),
+        })
+    }
 }
 
 impl<R: Store, E: Environment> Authority<R, E> {
@@ -77,8 +104,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
     /// Revoked credentials and blocked accounts cannot obtain tickets; signing and storage failures propagate.
     pub fn refresh(&self, secret: &str) -> Result<Session> {
         let (credential, account) = self.authenticate(secret)?;
-        let entitlement = self.entitlement(credential.account)?;
         let now = self.environment.now();
+        let entitlement = self.entitlement_for(&account, now)?;
         let expires_at = now
             .saturating_add(TICKET_LIFETIME)
             .min(self.signing.generation.expires_at);
@@ -101,6 +128,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             expires_at,
             version = entitlement.version,
             valid_until = entitlement.valid_until,
+            remaining_priority_seconds = entitlement.remaining_priority_seconds,
         );
         Ok(Session {
             account: credential.account,
@@ -114,40 +142,38 @@ impl<R: Store, E: Environment> Authority<R, E> {
             certificate: self.signing.certificate.clone(),
         })
     }
-    pub(crate) fn daily_bytes_version(&self) -> Result<u64> {
-        Ok(load(&self.store, DAILY_BYTES_VERSION_KEY)?.unwrap_or(INITIAL_DAILY_BYTES_VERSION))
+    pub(crate) fn allowance_policy_version(&self) -> Result<u64> {
+        Ok(load(&self.store, ALLOWANCE_POLICY_VERSION_KEY)?
+            .unwrap_or(INITIAL_ALLOWANCE_POLICY_VERSION))
     }
 
     pub(crate) fn daily_usage(&self, id: &AccountId, day: u64) -> Result<DailyUsageRecord> {
         Ok(load(&self.store, &format!("{}/{day}", key("usage", id)))?.unwrap_or_default())
     }
 
+    #[cfg(test)]
     pub(crate) fn daily_usage_bytes(&self, id: &AccountId, day: u64) -> Result<u64> {
         Ok(self.daily_usage(id, day)?.bytes)
     }
 
-    pub(crate) fn entitlement_version(&self, usage: DailyUsageRecord) -> Result<u64> {
-        // Combine global allowance-limit revisions with per-account daily charge counts so
-        // version increases strictly on state mutations without writing on read-only refreshes.
-        self.daily_bytes_version()?
-            .checked_add(usage.version)
-            .ok_or_else(|| anyhow!("entitlement version exhausted"))
-    }
-
-    pub(crate) fn entitlement(&self, id: AccountId) -> Result<Entitlement> {
-        load::<Account>(&self.store, &key("account", &id))?.ok_or(Fault::Invalid)?;
-        let now = self.environment.now();
+    pub(crate) fn entitlement_policy(&self, now: u64) -> Result<EntitlementPolicy> {
         let day = now / DAY_SECONDS;
-        let usage = self.daily_usage(&id, day)?;
-        let version = self.entitlement_version(usage)?;
-        Ok(Entitlement {
-            version,
+        let settings = self.settings()?;
+        Ok(EntitlementPolicy {
             day,
             valid_until: now
                 .saturating_add(ENTITLEMENT_LIFETIME)
-                .min((day + 1) * DAY_SECONDS),
-            remaining_bytes: self.settings()?.daily_bytes.saturating_sub(usage.bytes),
+                .min(day.saturating_add(1).saturating_mul(DAY_SECONDS)),
+            daily_bytes: settings.daily_bytes,
+            daily_priority_seconds: settings.daily_priority_seconds,
+            allowance_policy_version: self.allowance_policy_version()?,
         })
+    }
+
+    pub(crate) fn entitlement_for(&self, account: &Account, now: u64) -> Result<Entitlement> {
+        let policy = self.entitlement_policy(now)?;
+        let usage = self.daily_usage(&account.id, policy.day)?;
+        policy.evaluate(&usage)
     }
     /// # Errors
     /// Only a live credential belonging to the same account can revoke a sibling.

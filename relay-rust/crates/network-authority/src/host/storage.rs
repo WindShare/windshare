@@ -27,8 +27,10 @@ impl Database {
     }
 
     pub fn ensure_schema(&self) -> Result<()> {
+        // Cluster authority_records directly on its TEXT primary key so inserts
+        // avoid a separate sqlite_autoindex B-tree (saving 1 DO row write per insert).
         api(self.0.exec(
-            "CREATE TABLE IF NOT EXISTS authority_records(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT",
+            "CREATE TABLE IF NOT EXISTS authority_records(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT, WITHOUT ROWID",
             None,
         ))?;
         // Provision partial indexes upfront outside transactions so online requests
@@ -65,6 +67,14 @@ impl Store for Database {
             _ => Err(anyhow!("invalid record")),
         })
         .transpose()
+    }
+    fn exists(&self, key: &str) -> Result<bool> {
+        // Check primary-key membership without copying or deserializing full JSON values across JS/Wasm.
+        let cursor = api(self.0.exec(
+            "SELECT 1 FROM authority_records WHERE key=?",
+            Some(vec![key.into()]),
+        ))?;
+        Ok(api(cursor.raw().next().transpose())?.is_some())
     }
     fn put(&mut self, key: &str, value: &str) -> Result<()> {
         api(self.0.exec("INSERT INTO authority_records VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",Some(vec![key.into(),value.into()])))?;

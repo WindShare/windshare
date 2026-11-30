@@ -88,20 +88,6 @@ pub struct Settings {
     pub contribution: ContributionLimits,
 }
 
-pub(super) fn zone_defaults(node: &mut serde_json::Value) {
-    if node.get("zone").and_then(serde_json::Value::as_str) == Some("cn") {
-        let access = node
-            .as_object_mut()
-            .expect("object with zone")
-            .entry("access")
-            .or_insert_with(|| serde_json::json!({}));
-        if let Some(access) = access.as_object_mut() {
-            access
-                .entry("anonymous")
-                .or_insert(serde_json::Value::Bool(false));
-        }
-    }
-}
 fn global_zone() -> String {
     "global".into()
 }

@@ -3,6 +3,7 @@
 extern crate alloc;
 
 mod attribution;
+pub mod build;
 mod cbor;
 mod credential;
 pub mod descriptor;

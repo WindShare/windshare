@@ -70,7 +70,7 @@ fn node_policy_versions_survive_same_second_changes_and_disabled_reports() {
         .register("source", registration(1))
         .unwrap()
         .account;
-    let bytes = batch(&authority, &node, account, 1, 2, 0);
+    let bytes = status_batch(&authority, &node, account, 1);
     assert_eq!(status(&mut authority, &bytes).1.version, 1);
     let changed = authority
         .set_node_policy(&admin, &node_key, NodePolicyChange::AnonymousSharing(true))
@@ -235,6 +235,7 @@ fn node_details_and_load_remain_reachable_beyond_the_console_page() {
         &NodeLoadReport {
             created_at: now - 1,
             reported_at: now,
+            build: None,
             load: load.clone(),
         },
     )

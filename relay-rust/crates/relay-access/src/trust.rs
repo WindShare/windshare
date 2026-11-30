@@ -134,6 +134,20 @@ pub fn sign(domain: &[u8], payload: &[u8], key: &SigningKey) -> Vec<u8> {
     result
 }
 
+pub(crate) fn verify_detached(
+    domain: &[u8],
+    payload: &[u8],
+    signature: &[u8],
+    key: &VerifyingKey,
+) -> Result<(), Error> {
+    let signature = Signature::from_slice(signature).map_err(|_| Error::Signature)?;
+    let mut preimage = Vec::with_capacity(domain.len() + payload.len());
+    preimage.extend_from_slice(domain);
+    preimage.extend_from_slice(payload);
+    key.verify_strict(&preimage, &signature)
+        .map_err(|_| Error::Signature)
+}
+
 /// # Errors
 /// Refuses truncated records, invalid keys and invalid Ed25519 signatures.
 pub fn verify<'a>(domain: &[u8], signed: &'a [u8], key: &[u8; 32]) -> Result<&'a [u8], Error> {
@@ -142,12 +156,7 @@ pub fn verify<'a>(domain: &[u8], signed: &'a [u8], key: &[u8; 32]) -> Result<&'a
         .checked_sub(SIGNATURE_LENGTH)
         .ok_or(Error::Encoding)?;
     let (payload, signature) = signed.split_at(length);
-    let signature = Signature::from_slice(signature).map_err(|_| Error::Signature)?;
     let key = VerifyingKey::from_bytes(key).map_err(|_| Error::Signature)?;
-    let mut preimage = Vec::with_capacity(domain.len() + payload.len());
-    preimage.extend_from_slice(domain);
-    preimage.extend_from_slice(payload);
-    key.verify_strict(&preimage, &signature)
-        .map_err(|_| Error::Signature)?;
+    verify_detached(domain, payload, signature, &key)?;
     Ok(payload)
 }

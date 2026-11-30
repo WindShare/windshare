@@ -8,6 +8,7 @@ import (
 	"github.com/windshare/windshare/core/session/contentflow"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,10 +27,15 @@ func newProtocolTraceRecorder(runtime *Runtime) *protocolTraceRecorder {
 	return recorder
 }
 
+const protocolTraceWaitTimeout = 2 * time.Second
+
 func (recorder *protocolTraceRecorder) facts() []sessionobs.ProtocolObservation {
 	for {
 		select {
-		case event := <-recorder.consumer:
+		case event, ok := <-recorder.consumer:
+			if !ok {
+				return append([]sessionobs.ProtocolObservation(nil), recorder.events...)
+			}
 			recorder.events = append(recorder.events, event)
 		default:
 			return append([]sessionobs.ProtocolObservation(nil), recorder.events...)
@@ -45,6 +51,37 @@ func (recorder *protocolTraceRecorder) snapshot() []sessionobs.ProtocolOperation
 		}
 	}
 	return result
+}
+
+// awaitOperation blocks on the observation stream until a matching operation
+// trace is published. Live runtimes emit below-window traces on lane pump or
+// deferred-promotion goroutines after enqueueing the wire reply, so receiving
+// the reply on another lane does not guarantee the trace is already buffered.
+func (recorder *protocolTraceRecorder) awaitOperation(
+	t *testing.T,
+	match func(sessionobs.ProtocolOperationObservation) bool,
+	description string,
+) {
+	t.Helper()
+	if slices.ContainsFunc(recorder.snapshot(), match) {
+		return
+	}
+	timer := time.NewTimer(protocolTraceWaitTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case event, ok := <-recorder.consumer:
+			if !ok {
+				t.Fatalf("missing %s before observation stream closed; events=%+v", description, recorder.snapshot())
+			}
+			recorder.events = append(recorder.events, event)
+			if obs, ok := event.(sessionobs.ProtocolOperationObservation); ok && match(obs) {
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("missing %s; events=%+v", description, recorder.snapshot())
+		}
+	}
 }
 
 func TestProtocolOperationTraceExplainsDeliveredReleaseLeaseDeadline(t *testing.T) {

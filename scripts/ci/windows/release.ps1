@@ -11,7 +11,7 @@ param(
 
     [string]$NativeProfile = '',
 
-    [ValidateSet('all', 'verify', 'package')]
+    [ValidateSet('all', 'verify', 'package-cli')]
     [string]$Mode = 'all'
 )
 
@@ -22,17 +22,17 @@ if (Test-Path Variable:PSNativeCommandUseErrorActionPreference) {
 }
 
 if ([string]::IsNullOrWhiteSpace($Version) -or $CommitSHA -cnotmatch '^[0-9a-f]{40}$') {
-    throw 'usage: scripts/ci/windows/release.ps1 -Version <version> -CommitSHA <40-char-sha> [-NativeProfile windows-ntfs] [-Mode all|verify|package]'
+    throw 'usage: scripts/ci/windows/release.ps1 -Version <version> -CommitSHA <40-char-sha> [-NativeProfile windows-ntfs] [-Mode all|verify|package-cli]'
 }
 if ($NativeProfile -cnotin @('', 'windows-ntfs')) {
     throw "unsupported Windows release native profile: $NativeProfile"
 }
-if ($Mode -ceq 'package' -and $NativeProfile -cne '') {
-    throw 'Windows release package mode does not execute native certification profiles'
+if ($Mode -ceq 'package-cli' -and $NativeProfile -cne '') {
+    throw 'Windows release package-cli mode does not execute native certification profiles'
 }
 
 $runVerify = $Mode -cin @('all', 'verify')
-$runPackage = $Mode -cin @('all', 'package')
+$runPackage = $Mode -cin @('all', 'package-cli')
 
 # The extracted osfs suite legitimately approaches Go's 10-minute default on
 # hosted Windows. The workflow job remains the outer hang bound; this package
@@ -422,10 +422,10 @@ try {
                 (Join-Path $ciRoot 'release-environment.tests.ps1')
         }
         Invoke-Step 'GOWORK=off go vet release helper' {
-            & $goExecutable vet ./scripts/ci/_sourcebundle
+            & $goExecutable vet ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula
         }
         Invoke-Step 'GOWORK=off go test release helper' {
-            & $goExecutable test -count=1 ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets
+            & $goExecutable test -count=1 ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula
         }
         Invoke-Step 'Windows first-setup contract (fake firewall commands)' {
             & $currentPowerShell -NoLogo -NoProfile -NonInteractive -File ./scripts/install/windows/network.tests.ps1
@@ -515,9 +515,9 @@ try {
     }
     if ($runPackage) {
         $assetsRoot = if ([string]::IsNullOrEmpty($env:WINDSHARE_RELEASE_ASSETS)) { Join-Path $temporaryRoot 'assets' } else { $env:WINDSHARE_RELEASE_ASSETS }
-        Invoke-Step 'build release binaries and preserve verified source bundle' {
+        Invoke-Step 'build CLI release archives and preserve verified source bundle' {
             Set-Location $releaseRepository
-            & $goExecutable run ./scripts/ci/_releaseassets -source $artifactRoot -source-zip $zipPath `
+            & $goExecutable run ./scripts/ci/_releaseassets -kind cli -source $artifactRoot -source-zip $zipPath `
                 -out $assetsRoot -version $Version -commit $CommitSHA
         }
     }

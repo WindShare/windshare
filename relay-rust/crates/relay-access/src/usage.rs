@@ -1,24 +1,40 @@
 //! Authority traffic records are transport-neutral and never contain content metadata.
-use crate::{AccountId, Issuer, entitlement::Entitlement};
+mod intervals;
+use crate::{AccountId, Issuer, build::NodeBuild, entitlement::Entitlement};
 use alloc::{string::String, vec::Vec};
+use core::num::NonZeroU64;
+pub use intervals::{DayInterval, MAX_RECORD_INTERVALS, canonicalize, union};
 use serde::{Deserialize, Serialize};
 
 pub const REPORT_INTERVAL_SECONDS: u64 = 60;
 // Accept previously queued batches while keeping new batches within the wire limit
 // even when all IDs, days and byte counts use their longest JSON representation.
-const MAX_REPORT_RECORDS: usize = 4096;
+pub const MAX_REPORT_RECORDS: usize = 4096;
 pub const USAGE_BATCH_ENTRIES: usize = 2048;
 pub const STATUS_BATCH_ENTRIES: usize = 1024;
 pub const MAX_REPORT_BYTES: usize = 512 * 1024;
-pub const USAGE_DOMAIN: &[u8] = b"windshare/node-usage/v1\0";
-pub const RESPONSE_DOMAIN: &[u8] = b"windshare/authority-response/v2\0";
+// Matches the signed 64-bit SQLite integer range used by relay node outboxes.
+pub const MAX_USAGE_SEQ: u64 = i64::MAX.cast_unsigned();
+pub const USAGE_DOMAIN: &[u8] = b"windshare/node-usage/v2\0";
+pub const RESPONSE_DOMAIN: &[u8] = b"windshare/authority-response/v3\0";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageRecord {
     pub account: AccountId,
     pub day: u64,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub priority_intervals: Vec<DayInterval>,
+}
+
+impl UsageRecord {
+    pub fn valid(&self, created_at: u64) -> bool {
+        self.account != [0; 16]
+            && (self.bytes > 0 || !self.priority_intervals.is_empty())
+            && intervals::valid(&self.priority_intervals, self.day, created_at)
+            && self.day <= created_at / crate::entitlement::DAY_SECONDS
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,35 +107,61 @@ pub struct Load {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReportBody {
+    Usage {
+        seq: NonZeroU64,
+        records: Vec<UsageRecord>,
+    },
+    EntitlementLookup {
+        accounts: Vec<AccountId>,
+    },
+    Status {
+        resident_accounts: Vec<AccountId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build: Option<NodeBuild>,
+        load: Load,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Batch {
     pub id: [u8; 16],
     pub node: [u8; 32],
     pub issuer: Issuer,
     pub created_at: u64,
-    pub records: Vec<UsageRecord>,
-    pub resident_accounts: Vec<AccountId>,
-    pub load: Load,
+    pub body: ReportBody,
 }
 
 impl Batch {
     pub fn valid(&self) -> bool {
-        self.id != [0; 16]
-            && self.node != [0; 32]
-            && self.issuer != [0; 32]
-            && self.records.len() <= MAX_REPORT_RECORDS
-            && self.resident_accounts.len() <= STATUS_BATCH_ENTRIES
-            && (self.records.is_empty() || self.resident_accounts.is_empty())
-            && self.records.iter().all(|record| {
-                record.account != [0; 16]
-                    && record.bytes > 0
-                    && record.day <= self.created_at / crate::entitlement::DAY_SECONDS
-            })
-            && self
-                .resident_accounts
-                .iter()
-                .all(|account| *account != [0; 16])
-            && self.load.relay_budget.is_none_or(MonthlyBudget::valid)
+        if self.id == [0; 16] || self.node == [0; 32] || self.issuer == [0; 32] {
+            return false;
+        }
+        match &self.body {
+            ReportBody::Usage { seq, records } => {
+                seq.get() <= MAX_USAGE_SEQ
+                    && !records.is_empty()
+                    && records.len() <= MAX_REPORT_RECORDS
+                    && records.iter().all(|record| record.valid(self.created_at))
+            }
+            ReportBody::EntitlementLookup { accounts } => {
+                !accounts.is_empty()
+                    && accounts.len() <= STATUS_BATCH_ENTRIES
+                    && accounts[0] != [0; 16]
+                    && accounts.windows(2).all(|p| p[0] < p[1])
+            }
+            ReportBody::Status {
+                resident_accounts,
+                load,
+                ..
+            } => {
+                resident_accounts.len() <= STATUS_BATCH_ENTRIES
+                    && resident_accounts.iter().all(|account| *account != [0; 16])
+                    && load.relay_budget.is_none_or(MonthlyBudget::valid)
+            }
+        }
     }
 }
 
@@ -158,14 +200,20 @@ pub struct Reply<T> {
     pub result: T,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReportResult {
-    UsageReceived,
+    Entitlements {
+        entitlements: Vec<AccountEntitlement>,
+    },
+    UsageReceived {
+        acknowledged_seq: u64,
+    },
     Status {
         entitlements: Vec<AccountEntitlement>,
         restriction_version: u64,
         policy: NodePolicy,
+        acknowledged_seq: u64,
     },
 }
 

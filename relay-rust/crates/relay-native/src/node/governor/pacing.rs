@@ -46,11 +46,15 @@ impl Bandwidth {
 }
 
 impl Credit {
+    pub(super) const fn fits(&self, class: Class, bytes: u64) -> bool {
+        matches!(class, Class::Owner) || (bytes <= self.node && bytes <= self.public)
+    }
+
     pub(super) fn reserve(&mut self, class: Class, bytes: u64) -> bool {
         if class == Class::Owner {
             return true;
         }
-        if bytes > self.node || bytes > self.public {
+        if !self.fits(class, bytes) {
             return false;
         }
         self.node -= bytes;

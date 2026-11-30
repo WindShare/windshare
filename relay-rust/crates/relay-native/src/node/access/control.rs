@@ -103,9 +103,12 @@ impl Service {
                 .or_default()
                 .advance(restrictions);
         }
-        state.quotas.retire_before(snapshot.quota_day_floor, now);
+        let mut quotas_changed = state.quotas.retire_before(snapshot.quota_day_floor, now) != 0;
         for (key, quota) in snapshot.quotas {
-            state.quotas.advance(key, quota, now);
+            quotas_changed |= state.quotas.advance(key, quota, now);
+        }
+        if quotas_changed {
+            self.bump_class_revision();
         }
         drop(state);
         self.changes.send_modify(|version| *version += 1);
@@ -125,7 +128,7 @@ impl Service {
         let mut traced = Vec::new();
         let mut state = self.write();
         let changed = state.authorities.apply(update.authority)?;
-        state.quotas.retire_before(update.quota_day_floor, now);
+        let retired = state.quotas.retire_before(update.quota_day_floor, now);
         let mut advanced = 0;
         for (key, quota) in update.quotas {
             if state.quotas.advance(key, quota, now) {
@@ -134,6 +137,9 @@ impl Service {
                     traced.push((key, quota));
                 }
             }
+        }
+        if retired != 0 || advanced != 0 {
+            self.bump_class_revision();
         }
         drop(state);
         if changed || advanced != 0 {
@@ -154,7 +160,9 @@ impl Service {
                     version = quota.version,
                     day = quota.day,
                     valid_until = quota.valid_until,
-                    remaining_bytes = quota.remaining_bytes,
+                    remaining_bytes = quota.balance.map(|b| b.remaining_bytes),
+                    remaining_priority_seconds =
+                        quota.balance.map(|b| b.remaining_priority_seconds),
                 );
             }
         }

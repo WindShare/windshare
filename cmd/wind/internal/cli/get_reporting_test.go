@@ -420,6 +420,72 @@ func TestMissingSelectionEchoesTypedOnlyValuesInCommandLineOrder(t *testing.T) {
 	}
 }
 
+func TestUnmatchedSelectionPreparationFailureReportsMissingPathsWithoutPartialTransfer(t *testing.T) {
+	const hint = "--only paths start with the shared file or folder name (<name>/...) and are case-sensitive."
+	stderr := &bytes.Buffer{}
+	recorder := newFakeUserTrace(diaglog.RunStatus{})
+	app := &App{
+		Stderr: stderr,
+		terminalCapabilities: terminalcanvas.CapabilityProviderFunc(func() terminalcanvas.Capabilities {
+			return terminalcanvas.Capabilities{Columns: 500}
+		}),
+		openUserTrace: func(diaglog.Target, string, diaglog.RunOptions) (runTraceRecorder, error) {
+			return recorder, nil
+		},
+	}
+	runtime, err := app.newCommandRuntime(commandGet, testExactTraceOptions(filepath.Join(t.TempDir(), "unmatched.ndjson")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := receiveSelection{
+		paths: []string{"tree/nested/missing.txt", "missing-root"},
+		typed: []string{"tree/nested/missing.txt", "missing-root/"},
+	}
+	completion := engine.TaskCompletion[engine.ReceiveResult]{
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureUsage,
+		Err:          engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
+		Value: engine.ReceiveResult{
+			Destination: t.TempDir(),
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionNone,
+				Reason:    engine.ReceiveRecoverySelectionMissing,
+			},
+			MissingSelectionPaths: []string{"missing-root", "tree/nested/missing.txt"},
+		},
+	}
+	code := app.reportEngineReceive(completion, selection, runtime, nil)
+	runtime.Close()
+	output := stderr.String()
+	wantBlock := strings.Join([]string{
+		"Not found in this share:",
+		`  --only "tree/nested/missing.txt"`,
+		`  --only "missing-root/"`,
+		hint,
+		"Correct --only and run wind get with the intended selection.",
+	}, "\n") + "\n"
+	if code != ExitUsage || !strings.Contains(output, wantBlock) || !strings.Contains(output, "Error: The selected content was not found.") {
+		t.Fatalf("exit=%d stderr=%q\nwant=%q", code, output, wantBlock)
+	}
+	for _, unwanted := range []string{"Saved partials", "Download finished partially"} {
+		if strings.Contains(output, unwanted) {
+			t.Fatalf("stderr=%q unexpectedly contains %q", output, unwanted)
+		}
+	}
+	var sawCommandFailed, sawTransferSettled bool
+	for _, rec := range recorder.recorded() {
+		switch rec.Event {
+		case "command_failed":
+			sawCommandFailed = true
+		case "transfer_settled":
+			sawTransferSettled = true
+		}
+	}
+	if !sawCommandFailed || sawTransferSettled {
+		t.Fatalf("unexpected trace events: %+v", recorder.recorded())
+	}
+}
+
 func TestGetResultReportsNameAdjustmentsWithoutChangingSuccessExit(t *testing.T) {
 	stderr := &bytes.Buffer{}
 	recorder := newFakeUserTrace(diaglog.RunStatus{})

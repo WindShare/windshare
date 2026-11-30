@@ -386,19 +386,12 @@ Implementation status (2026-11-27): implemented and archived in
 [P4 implementation plan](../../.archive/2026.11.27/p4-community-nodes.md); see also
 [native node installer](../../../scripts/deploy/wsrelay/README.md).
 
-### P5 — Priority time and redeem codes
+### P5 — Contention priority time
 
-Accounts get priority under contention, charged only while received.
+Accounts get priority under contention, charged only while received (10 minutes/day by default,
+debited across nodes by interval union).
 
-- A priority class between owner and standard: accounts with fresh entitlements and both daily
-  traffic and priority time remaining are served ahead under congestion.
-- Nodes record the intervals when an account was actually served ahead of waiting traffic and add
-  them to usage batches. The authority merges intervals per account across nodes and debits the
-  union from the daily allowance, 10 minutes by default; idle time is never charged. A "priority
-  exhausted" state returns otherwise eligible accounts to standard.
-- SuperShare codes are generated in the console and redeemed online to activate
-  [cosmetic features](../../clarifications/super-share.md), independently of resource allowances.
-- Traces: priority intervals per node and merged debits per account.
+Implementation plan: [P5 priority time plan](p5-priority-time.md).
 
 ### Data-triggered work
 

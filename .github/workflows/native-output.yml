@@ -2,14 +2,20 @@ name: Native output semantics
 
 on:
   workflow_call:
+    inputs:
+      ref:
+        description: Exact commit SHA to verify
+        type: string
+        required: false
+        default: ""
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: native-output-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: native-output-${{ github.workflow }}-${{ inputs.ref || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ inputs.ref == '' }}
 
 jobs:
   portable-remount:
@@ -24,10 +30,18 @@ jobs:
       GOTOOLCHAIN: local
       GOWORK: "off"
       CGO_ENABLED: "0"
+      EXPECTED_REF: ${{ inputs.ref }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
+      - name: Verify exact pinned checkout
+        if: inputs.ref != ''
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REF"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
       - uses: actions/setup-go@v7
         with:
           go-version: stable
@@ -51,10 +65,19 @@ jobs:
       GOWORK: "off"
       CGO_ENABLED: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/relay-rust/.target
+      EXPECTED_REF: ${{ inputs.ref }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
+      - name: Verify exact pinned checkout
+        if: inputs.ref != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REF"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
       - name: Read Go version from go.mod
         id: go-toolchain
         shell: bash

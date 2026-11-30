@@ -171,15 +171,16 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 		validUntil = time.Unix(int64(service.record.Entitlement.ValidUntil), 0).UTC()
 	}
 	allowance := service.record.Entitlement.Allowance(now)
-	var remainingBytes uint64
+	var remainingBytes, remainingPrioritySeconds uint64
 	var resetAt time.Time
 	// Stale entitlements may belong to an elapsed UTC day whose reset time is already in the past.
 	if allowance != serviceauthority.AllowanceStale {
 		remainingBytes = service.record.Entitlement.RemainingBytes
+		remainingPrioritySeconds = service.record.Entitlement.RemainingPrioritySeconds
 		resetAt = service.record.Entitlement.ResetAt()
 	}
 	value := Snapshot{Active: service.refreshDemandLocked().active(), State: service.state, Allowance: allowance,
-		RemainingBytes: remainingBytes, ResetAt: resetAt,
+		RemainingBytes: remainingBytes, RemainingPrioritySeconds: remainingPrioritySeconds, ResetAt: resetAt,
 		ValidUntil: validUntil, RetryAt: service.retryAt,
 		RegistrationPermille: service.registrationPermille, Reason: service.reason, StorageErr: service.storageErr}
 	// Email admission first returns an empty challenge. Only a delivered code has an ID.
@@ -267,10 +268,11 @@ func (service *Service) emitTicketIssued(record Record, expiresAt uint64, login 
 		return
 	}
 	fields := diagnostics.Fields{
-		"login":               diagnostics.Bool(login),
-		"entitlement_version": diagnostics.Uint(record.Entitlement.Version),
-		"entitlement_day":     diagnostics.Uint(record.Entitlement.Day),
-		"remaining_bytes":     diagnostics.Uint(record.Entitlement.RemainingBytes),
+		"login":                      diagnostics.Bool(login),
+		"entitlement_version":        diagnostics.Uint(record.Entitlement.Version),
+		"entitlement_day":            diagnostics.Uint(record.Entitlement.Day),
+		"remaining_bytes":            diagnostics.Uint(record.Entitlement.RemainingBytes),
+		"remaining_priority_seconds": diagnostics.Uint(record.Entitlement.RemainingPrioritySeconds),
 	}
 	credentialFields(fields, record.Credential)
 	if expiresAt > 0 {

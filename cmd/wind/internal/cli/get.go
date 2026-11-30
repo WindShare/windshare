@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -136,7 +138,15 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 		outputHelp = "directory to search for saved downloads"
 	}
 	outDir := flags.String("o", defaultReceiveOutputDirectory, outputHelp)
-	waitTimeout := flags.Duration("wait-timeout", 0, "maximum wait for initial connection or each reconnection (0: initial 10s, reconnection unlimited)")
+	var waitTimeout time.Duration
+	flags.Func("wait-timeout", "maximum `duration` to wait for initial connection or each reconnection; 0 uses the default (initial 10s, reconnection unlimited), and a bare integer is seconds", func(value string) error {
+		parsed, err := parseWaitTimeout(value)
+		if err != nil {
+			return err
+		}
+		waitTimeout = parsed
+		return nil
+	})
 	keyString := flags.String("key", "", "separate key string when the link has no fragment")
 	connectivityName := flags.String(
 		"connectivity",
@@ -155,10 +165,6 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 	}
 	if *outDir == "" {
 		a.writeCompleteLine("%s: -o must name an output directory", name)
-		return receiveRequest{}, requestParseUsageFailure
-	}
-	if *waitTimeout < 0 {
-		a.writeCompleteLine("%s: wait-timeout must not be negative", name)
 		return receiveRequest{}, requestParseUsageFailure
 	}
 	if len(positional) != 1 {
@@ -205,7 +211,7 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 	return receiveRequest{
 		admission: admission, operationID: operationID,
 		outDir: *outDir, selection: selection, link: capability, connectivity: connectivity,
-		observation: observation, waitTimeout: *waitTimeout,
+		observation: observation, waitTimeout: waitTimeout,
 	}, requestParseReady
 }
 
@@ -269,4 +275,59 @@ func (a *App) resolveLink(ctx context.Context, raw, keyString string) (link.Link
 	}
 	input.SeparateKey = line
 	return engine.ResolveReceiveLink(input)
+}
+
+var (
+	errInvalidWaitTimeout  = errors.New("must be a duration such as 10s or 1m; a bare integer is seconds")
+	errNegativeWaitTimeout = errors.New("must not be negative")
+	errWaitTimeoutOverflow = errors.New("exceeds maximum duration")
+)
+
+// parseWaitTimeout accepts non-negative Go duration spellings (10s, 1m, 0, 0s)
+// and bare decimal integers as seconds. Returning plain errors lets
+// command.ParseInterleaved own the uniform option wrapper and fragment
+// redaction instead of duplicating them here.
+func parseWaitTimeout(value string) (time.Duration, error) {
+	if parsed, err := time.ParseDuration(value); err == nil {
+		if parsed < 0 {
+			return 0, errNegativeWaitTimeout
+		}
+		return parsed, nil
+	}
+	return parseBareTimeoutSeconds(value)
+}
+
+func parseBareTimeoutSeconds(value string) (time.Duration, error) {
+	digits := value
+	negative := false
+	switch {
+	case strings.HasPrefix(digits, "+"):
+		digits = digits[1:]
+	case strings.HasPrefix(digits, "-"):
+		negative = true
+		digits = digits[1:]
+	}
+	if digits == "" {
+		return 0, errInvalidWaitTimeout
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, errInvalidWaitTimeout
+		}
+	}
+	const maxSeconds = math.MaxInt64 / int64(time.Second)
+	seconds, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || seconds > maxSeconds {
+		if negative {
+			return 0, errNegativeWaitTimeout
+		}
+		return 0, errWaitTimeoutOverflow
+	}
+	if negative {
+		if seconds == 0 {
+			return 0, nil
+		}
+		return 0, errNegativeWaitTimeout
+	}
+	return time.Duration(seconds) * time.Second, nil
 }

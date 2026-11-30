@@ -1,14 +1,15 @@
+use super::contention::{Candidates, Episodes, Pressure, Sample};
 use super::handoff::{Destination, WriterId};
 use super::{Bandwidth, Key, MAX_FRAME, MAX_SESSIONS, Service, WritePermit, WriteWindow};
 use crate::config::SUBMITTED_DATA_FRAMES;
 use std::sync::atomic::Ordering;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
 use tokio::{sync::Notify, time::Instant};
 use windshare_relay_access::{
-    Attribution, Principal,
+    AccountId, Attribution, Issuer, Principal,
     entitlement::Class,
     governor::{Demand, Scheduler},
 };
@@ -16,16 +17,23 @@ use windshare_relay_access::{
 enum Unavailable {
     Writer(Key),
     Bandwidth,
-    Handoff,
+    Handoff { saturated: bool },
 }
 
 struct Lane {
     session: Key,
     attribution: Attribution,
+    class: Class,
     writer: WriterId,
     heads: VecDeque<u64>,
     unclaimed: usize,
     queued: bool,
+}
+
+impl Lane {
+    fn is_active(&self) -> bool {
+        !self.heads.is_empty() || self.unclaimed != 0
+    }
 }
 
 #[derive(Default)]
@@ -38,10 +46,16 @@ pub(super) struct State {
     scheduler: Scheduler<Key>,
     sessions: BTreeMap<Key, Session>,
     lanes: BTreeMap<u64, Lane>,
+    // Lanes holding pending heads or unclaimed grants; keeps contention sampling
+    // proportional to active traffic rather than all resident idle flows.
+    active_lanes: BTreeSet<u64>,
     next_lane: u64,
     writers: BTreeMap<WriterId, Destination>,
     pub(super) pacing: Bandwidth,
     classified: u64,
+    class_revision: u64,
+    candidates: Candidates,
+    episodes: Episodes,
 }
 
 impl State {
@@ -50,10 +64,14 @@ impl State {
             scheduler: Scheduler::new(MAX_SESSIONS, MAX_FRAME),
             sessions: BTreeMap::new(),
             lanes: BTreeMap::new(),
+            active_lanes: BTreeSet::new(),
             next_lane: 0,
             writers: BTreeMap::new(),
             pacing: Bandwidth::default(),
             classified: 0,
+            class_revision: 0,
+            candidates: Candidates::default(),
+            episodes: Episodes::default(),
         }
     }
 
@@ -61,6 +79,7 @@ impl State {
         &mut self,
         session: Key,
         attribution: Attribution,
+        class: Class,
         wake: Arc<Notify>,
         window: Arc<WriteWindow>,
     ) -> Option<u64> {
@@ -82,6 +101,7 @@ impl State {
             Lane {
                 session,
                 attribution,
+                class,
                 writer,
                 heads: VecDeque::new(),
                 unclaimed: 0,
@@ -96,34 +116,38 @@ impl State {
         access: &Service,
         second: u64,
     ) -> Vec<(Principal, Class, Class)> {
-        if self.classified == second {
+        let revision = access.class_revision();
+        if self.classified == second && self.class_revision == revision {
             return Vec::new();
         }
-        access.expire_quotas(second);
+        if self.classified != second {
+            access.expire_quotas(second);
+        }
         let mut reclassified = Vec::new();
-        for lane in self.lanes.values() {
+        let classify = access.classifier(second);
+        for lane in self.lanes.values_mut() {
             let principal = lane.attribution.principal(lane.session.0);
-            let to = access.class(lane.attribution, second).0;
+            let to = classify(lane.attribution);
+            lane.class = to;
             if let Some(from) = self.scheduler.reclassify(principal, to) {
                 reclassified.push((principal, from, to));
             }
         }
+        self.class_revision = revision;
         self.classified = second;
         reclassified
     }
 
-    pub(super) fn offer(
-        &mut self,
-        id: u64,
-        sizes: impl Iterator<Item = u64>,
-        access: &Service,
-        now: Instant,
-    ) {
+    pub(super) fn offer(&mut self, id: u64, sizes: impl Iterator<Item = u64>, now: Instant) {
         let lane = self.lanes.get_mut(&id).expect("live lane");
+        let was_active = lane.is_active();
         // Published frames stay in the actor FIFO until it takes their grants.
         let known = lane.unclaimed + lane.heads.len();
         lane.heads
             .extend(sizes.take(SUBMITTED_DATA_FRAMES + 1).skip(known));
+        if !was_active && lane.is_active() {
+            self.active_lanes.insert(id);
+        }
         if !lane.heads.is_empty() {
             self.writers[&lane.writer]
                 .window
@@ -132,7 +156,7 @@ impl State {
         }
         let session = lane.session;
         if self.enqueue(id, now) {
-            self.publish_head(session, access);
+            self.publish_head(session);
         }
     }
 
@@ -158,12 +182,12 @@ impl State {
         directions.len() == 1
     }
 
-    fn publish_head(&mut self, session: Key, access: &Service) {
+    fn publish_head(&mut self, session: Key) {
         if let Some(id) = self.sessions[&session].directions.front() {
             let lane = &self.lanes[id];
             let demand = Demand {
                 principal: lane.attribution.principal(session.0),
-                class: access.class(lane.attribution, self.classified).0,
+                class: lane.class,
                 bytes: lane.heads[0],
             };
             assert!(self.scheduler.request(session, demand));
@@ -172,19 +196,21 @@ impl State {
 
     pub(super) fn grant_pending(
         &mut self,
-        access: &Service,
         caller: Option<WriterId>,
         now: Instant,
-    ) {
+        meter: Option<(Issuer, Sample)>,
+    ) -> Vec<(AccountId, u64)> {
         let available = self.pacing.replenish(now);
         let mut remaining = available;
-        loop {
+        let pressure = loop {
             let result = self.scheduler.try_next(|session, class, bytes| {
                 let id = self.sessions[&session].directions[0];
                 let destination = &self.writers[&self.lanes[&id].writer];
                 if !destination.fits(bytes) {
                     return Err(if destination.awaiting_actor(now) {
-                        Unavailable::Handoff
+                        Unavailable::Handoff {
+                            saturated: !remaining.fits(class, bytes),
+                        }
                     } else {
                         Unavailable::Writer(session)
                     });
@@ -200,7 +226,11 @@ impl State {
                     self.scheduler.withdraw(session);
                     (session, None)
                 }
-                Ok(None) | Err(Unavailable::Bandwidth | Unavailable::Handoff) => break,
+                Ok(None) => break Pressure::Idle,
+                Err(Unavailable::Bandwidth | Unavailable::Handoff { saturated: true }) => {
+                    break Pressure::Saturated;
+                }
+                Err(Unavailable::Handoff { saturated: false }) => break Pressure::Handoff,
             };
             let id = self
                 .sessions
@@ -214,6 +244,7 @@ impl State {
             if let Some(bytes) = granted_bytes {
                 lane.heads.pop_front();
                 lane.unclaimed += 1;
+                debug_assert!(self.active_lanes.contains(&id));
                 let writer = self
                     .writers
                     .get_mut(&lane.writer)
@@ -225,18 +256,53 @@ impl State {
                 // Preserve the successor's service position before selecting again.
                 self.enqueue(id, now);
             }
-            self.publish_head(session, access);
-        }
+            self.publish_head(session);
+        };
         self.pacing.charge(&available, &remaining);
+        let Some((issuer, at)) = meter else {
+            return Vec::new();
+        };
+        if !self.episodes.needs_candidates(pressure, at.monotonic) {
+            return self.episodes.observe(at, pressure, &[]);
+        }
+        self.collect_candidates(issuer, now);
+        self.episodes
+            .observe(at, pressure, self.candidates.accounts())
+    }
+
+    fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
+        self.candidates.clear();
+        for &id in &self.active_lanes {
+            let lane = &self.lanes[&id];
+            let writer = &self.writers[&lane.writer];
+            let writable = lane.heads.front().is_some_and(|&bytes| writer.fits(bytes));
+            // A recent unclaimed grant proves this writer was admissible before
+            // its window filled or its lookahead drained, regardless of class.
+            if writable || (lane.unclaimed != 0 && writer.recent_grant(id, now)) {
+                self.candidates.add(
+                    lane.attribution.principal(lane.session.0),
+                    lane.class,
+                    issuer,
+                );
+            }
+        }
+    }
+
+    pub(super) fn close_contention(&mut self, at: Sample) -> Vec<(AccountId, u64)> {
+        self.episodes.observe(at, Pressure::Idle, &[])
     }
 
     pub(super) fn take(&mut self, writer: WriterId) -> Option<(u64, WritePermit)> {
         let destination = self.writers.get_mut(&writer)?;
         let (id, permit) = destination.take()?;
         let lane = self.lanes.get_mut(&id).expect("granted lane");
+        debug_assert!(self.active_lanes.contains(&id));
         lane.unclaimed -= 1;
-        if destination.residents == 1 && lane.unclaimed == 0 && lane.heads.is_empty() {
-            destination.window.scheduled.store(false, Ordering::Relaxed);
+        if !lane.is_active() {
+            self.active_lanes.remove(&id);
+            if destination.residents == 1 {
+                destination.window.scheduled.store(false, Ordering::Relaxed);
+            }
         }
         Some((id, permit))
     }
@@ -247,6 +313,7 @@ impl State {
 
     pub(super) fn reset(&mut self) {
         self.scheduler = Scheduler::new(MAX_SESSIONS, MAX_FRAME);
+        self.active_lanes.clear();
         for session in self.sessions.values_mut() {
             session.directions.clear();
         }
@@ -260,8 +327,16 @@ impl State {
         }
     }
 
-    pub(super) fn remove(&mut self, id: u64, access: &Service) {
+    /// Returns whether the removed lane held pending heads or unclaimed grants.
+    pub(super) fn remove(&mut self, id: u64) -> bool {
         let lane = self.lanes.remove(&id).expect("live lane");
+        let was_active = lane.is_active();
+        if was_active {
+            debug_assert!(self.active_lanes.contains(&id));
+            self.active_lanes.remove(&id);
+        } else {
+            debug_assert!(!self.active_lanes.contains(&id));
+        }
         let destination = self
             .writers
             .get_mut(&lane.writer)
@@ -282,8 +357,29 @@ impl State {
             session.directions.retain(|other| *other != id);
             if was_head {
                 self.scheduler.withdraw(lane.session);
-                self.publish_head(lane.session, access);
+                self.publish_head(lane.session);
             }
         }
+        was_active
+    }
+
+    #[cfg(test)]
+    pub(super) const fn active_lanes(&self) -> &BTreeSet<u64> {
+        &self.active_lanes
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_bridging_handoff(&self, now: Instant) -> bool {
+        self.episodes.needs_candidates(Pressure::Handoff, now)
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_active_lanes_consistent(&self) {
+        let expected: BTreeSet<u64> = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, lane)| lane.is_active().then_some(id))
+            .collect();
+        assert_eq!(self.active_lanes, expected);
     }
 }

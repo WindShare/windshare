@@ -7,6 +7,9 @@ use windshare_relay_access::{
     usage::NodePolicy,
 };
 
+#[path = "quota_migration_tests.rs"]
+mod migration;
+
 const ISSUER: Issuer = [1; 32];
 const NOW: u64 = 20 * DAY_SECONDS + 120;
 
@@ -35,6 +38,13 @@ fn policy() -> NodePolicy {
     }
 }
 
+fn status_report() -> AccessReport {
+    AccessReport::Status {
+        policy: policy(),
+        acknowledged_seq: 0,
+    }
+}
+
 fn entitlement(account: u8, version: u64, valid_until: u64) -> AccountEntitlement {
     AccountEntitlement {
         account: [account; 16],
@@ -43,6 +53,7 @@ fn entitlement(account: u8, version: u64, valid_until: u64) -> AccountEntitlemen
             day: NOW / DAY_SECONDS,
             valid_until,
             remaining_bytes: u64::MAX,
+            remaining_priority_seconds: 600,
         },
     }
 }
@@ -66,8 +77,13 @@ fn startup_restores_durable_access_state_and_rejects_unknown_schema() {
     let expired = entitlement(5, 8, NOW);
     let mut yesterday = entitlement(6, 9, NOW - 120);
     yesterday.entitlement.day -= 1;
-    db.save_status(authority, vec![live, expired, yesterday], NOW)
-        .unwrap();
+    db.save_access_report(
+        authority.generation,
+        status_report(),
+        vec![live, expired, yesterday],
+        NOW,
+    )
+    .unwrap();
     db.save_restrictions(ISSUER, &restrictions).unwrap();
 
     drop(db);
@@ -110,7 +126,7 @@ fn startup_restores_durable_access_state_and_rejects_unknown_schema() {
         .unwrap()
         .execute(
             "UPDATE host SET format=?1",
-            [crate::storage::SCHEMA_VERSION - 1],
+            [crate::storage::SCHEMA_VERSION + 1],
         )
         .unwrap();
     drop(db);
@@ -135,13 +151,15 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
     let newer = entitlement(4, u64::MAX, NOW + 100);
     let other = entitlement(5, 1, NOW + 240);
     assert_eq!(
-        db.save_status(authority, vec![old, other], NOW)
+        db.save_access_report(authority.generation, status_report(), vec![old, other], NOW)
             .unwrap()
             .quotas
             .len(),
         2
     );
-    let update = db.save_status(authority, vec![newer], NOW + 10).unwrap();
+    let update = db
+        .save_access_report(authority.generation, status_report(), vec![newer], NOW + 10)
+        .unwrap();
     assert_eq!(
         update.quotas,
         [(
@@ -161,16 +179,26 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
         Quota::from_snapshot(newer.entitlement, expired_at)
     )));
     assert_eq!(
-        db.save_status(authority, vec![old, newer], expired_at)
-            .unwrap()
-            .quotas,
+        db.save_access_report(
+            authority.generation,
+            status_report(),
+            vec![old, newer],
+            expired_at
+        )
+        .unwrap()
+        .quotas,
         []
     );
     let renewed = entitlement(4, u64::MAX, expired_at + 60);
     assert_eq!(
-        db.save_status(authority, vec![renewed], expired_at)
-            .unwrap()
-            .quotas,
+        db.save_access_report(
+            authority.generation,
+            status_report(),
+            vec![renewed],
+            expired_at
+        )
+        .unwrap()
+        .quotas,
         [(
             (ISSUER, renewed.account),
             Quota::from_snapshot(renewed.entitlement, expired_at)
@@ -179,9 +207,14 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
     let mut tomorrow = entitlement(4, 1, NOW + DAY_SECONDS + 60);
     tomorrow.entitlement.day += 1;
     assert_eq!(
-        db.save_status(authority, vec![tomorrow], expired_at)
-            .unwrap()
-            .quotas,
+        db.save_access_report(
+            authority.generation,
+            status_report(),
+            vec![tomorrow],
+            expired_at
+        )
+        .unwrap()
+        .quotas,
         [(
             (ISSUER, tomorrow.account),
             Quota::from_snapshot(tomorrow.entitlement, expired_at)
@@ -201,7 +234,9 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
         )]
     );
     assert_eq!(
-        db.save_status(authority, vec![old], NOW).unwrap().quotas,
+        db.save_access_report(authority.generation, status_report(), vec![old], NOW)
+            .unwrap()
+            .quotas,
         []
     );
 }

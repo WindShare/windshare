@@ -40,6 +40,7 @@ type observationState struct {
 	relays       map[v2.RelayIdentity]observedSource
 	protocol     observationstream.Producer[sessionobs.ProtocolObservation]
 	failure      error
+	localFailure LocalFailure
 	failureCode  FailureCode
 	cleanupError error
 }
@@ -125,13 +126,25 @@ func (o getObservation) complete() {
 }
 func (o getObservation) fail(code stepOutcome, cause error) stepOutcome {
 	o.mu.Lock()
+	o.localFailure = LocalFailureNone
+	o.failureCode = 0
 	o.failure = cause
 	o.mu.Unlock()
 	return code
 }
-func (o getObservation) failCode(code stepOutcome, failure FailureCode) stepOutcome {
+func (o getObservation) failLocal(code stepOutcome, local LocalFailure, cause error) stepOutcome {
 	o.mu.Lock()
+	o.localFailure = local
+	o.failureCode = 0
+	o.failure = cause
+	o.mu.Unlock()
+	return code
+}
+func (o getObservation) failCode(code stepOutcome, failure FailureCode, cause error) stepOutcome {
+	o.mu.Lock()
+	o.localFailure = LocalFailureNone
 	o.failureCode = failure
+	o.failure = cause
 	o.mu.Unlock()
 	return code
 }
@@ -247,7 +260,7 @@ func (o getObservation) admission(decision receiverAdmissionDecision) {
 func (o getObservation) failureSnapshot() Failure {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return Failure{Code: o.failureCode, Cause: o.failure}
+	return Failure{Local: o.localFailure, Code: o.failureCode, Cause: o.failure}
 }
 func (o getObservation) recordCleanup(cause error) {
 	o.mu.Lock()

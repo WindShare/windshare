@@ -1,20 +1,24 @@
 use crate::{
-    Account, Authority, Environment, Fault, Node, NodeLoadReport, Store,
+    Authority, Environment, Fault, Node, NodeLoadReport, Store,
     accounts::DailyUsageRecord,
     store::{key, load, save},
 };
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
 use windshare_relay_access::{
-    Issuer,
+    AccountId, Issuer,
+    build::NodeBuild,
     restrictions::{self, PageRequest},
     trust,
     usage::{
-        AccountEntitlement, Batch, MAX_REPORT_BYTES, NodePolicy, RESPONSE_DOMAIN, Reply,
-        ReportResult, SignedReply, USAGE_DOMAIN,
+        AccountEntitlement, Batch, Load, MAX_REPORT_BYTES, NodePolicy, RESPONSE_DOMAIN, Reply,
+        ReportBody, ReportResult, SignedReply, USAGE_DOMAIN, UsageRecord,
     },
 };
 
@@ -23,22 +27,34 @@ enum ReportingNode {
     Retired(NodePolicy),
 }
 
+/// Per-node monotonic accounting cursor replacing unbounded per-batch receipts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct UsageCursor {
+    seq: u64,
+    digest: [u8; 32],
+}
+
 impl<R: Store, E: Environment> Authority<R, E> {
     /// # Errors
-    /// Refuses unauthenticated nodes, conflicting batch IDs, invalid records or storage failures.
+    /// Refuses unauthenticated nodes, out-of-order or conflicting usage sequences, invalid records,
+    /// or storage failures.
     pub fn usage(&mut self, signed: &[u8]) -> Result<SignedReply> {
         let batch: Batch = parse_signed(signed)?;
         let now = self.environment.now();
         ensure!(batch.valid(), Fault::Invalid);
-        let usage = !batch.records.is_empty();
         let reporting = self.authenticate_node(batch.issuer, batch.node, USAGE_DOMAIN, signed)?;
         // Queued accounting batches can arrive after an outage, so only future
-        // skew is bounded. Live status heartbeats must sit within the symmetric
-        // clock-skew window so stale signed status batches cannot be replayed.
-        let fresh = if usage {
-            batch.created_at <= now.saturating_add(trust::CLOCK_SKEW)
-        } else {
-            batch.created_at.abs_diff(now) <= trust::CLOCK_SKEW
+        // skew is bounded. Live status heartbeats and entitlement lookups must
+        // sit within the symmetric clock-skew window so stale signed requests
+        // cannot be replayed.
+        let (usage, fresh) = match &batch.body {
+            ReportBody::Usage { .. } => (
+                true,
+                batch.created_at <= now.saturating_add(trust::CLOCK_SKEW),
+            ),
+            ReportBody::Status { .. } | ReportBody::EntitlementLookup { .. } => {
+                (false, batch.created_at.abs_diff(now) <= trust::CLOCK_SKEW)
+            }
         };
         if !fresh {
             tracing::warn!(
@@ -56,37 +72,67 @@ impl<R: Store, E: Environment> Authority<R, E> {
             ReportingNode::Enrolled(policy) => policy,
             ReportingNode::Retired(policy) => {
                 // An offline node may first learn of an early cutoff after removal.
-                // Give it the final policy without granting access to any user records.
-                let reply = if usage {
-                    ReportResult::UsageReceived
-                } else {
-                    ReportResult::Status {
+                // Give it the final policy without granting access to any user records,
+                // while keeping its monotonic usage cursor in sync in case the same
+                // node key is later re-enrolled.
+                let reply = match &batch.body {
+                    ReportBody::EntitlementLookup { accounts } => {
+                        tracing::debug!(
+                            event = "node_entitlement_lookup_denied",
+                            node = ?batch.node,
+                            batch = ?batch.id,
+                            requested = accounts.len(),
+                            reason = "node_unregistered",
+                        );
+                        return Err(Fault::Denied {
+                            reason: "node_unregistered".into(),
+                        }
+                        .into());
+                    }
+                    ReportBody::Usage { seq, .. } => {
+                        let acknowledged_seq =
+                            self.acknowledge_retired_usage(batch.node, *seq, signed)?;
+                        ReportResult::UsageReceived { acknowledged_seq }
+                    }
+                    ReportBody::Status { .. } => ReportResult::Status {
                         entitlements: vec![],
                         restriction_version: 0,
                         policy,
-                    }
+                        acknowledged_seq: self.usage_cursor_seq(&batch.node)?,
+                    },
                 };
                 return self.sign_reply(RESPONSE_DOMAIN, batch.node, batch.id, now, reply);
             }
         };
-        // Expected admission refusals commit limiter state in the host transaction.
-        // Validate all referenced accounts before writing anything for this report.
-        for record in &batch.records {
-            ensure!(
-                load::<Account>(&self.store, &key("account", &record.account))?.is_some(),
-                Fault::Invalid
-            );
-        }
 
-        let result = if usage {
-            self.charge_usage(&batch, signed)?;
-            ReportResult::UsageReceived
-        } else {
-            let status = self.status(&batch, policy)?;
-            // Queued accounting batches can outlive several policy revisions.
-            // Only the signed status round trip can acknowledge a drain.
-            self.record_load(&batch, now)?;
-            status
+        let result = match &batch.body {
+            ReportBody::EntitlementLookup { accounts } => {
+                self.entitlement_lookup(batch.node, batch.id, accounts, now)?
+            }
+            ReportBody::Usage { seq, records } => {
+                let acknowledged_seq =
+                    self.charge_usage(batch.node, batch.id, *seq, records, signed)?;
+                ReportResult::UsageReceived { acknowledged_seq }
+            }
+            ReportBody::Status {
+                resident_accounts,
+                build,
+                load,
+            } => {
+                let acknowledged_seq = self.usage_cursor_seq(&batch.node)?;
+                let status = self.status(
+                    batch.node,
+                    batch.id,
+                    resident_accounts,
+                    policy,
+                    acknowledged_seq,
+                    now,
+                )?;
+                // Queued accounting batches can outlive several policy revisions.
+                // Only the signed status round trip can acknowledge a drain.
+                self.record_load(batch.node, batch.created_at, build.as_ref(), load, now)?;
+                status
+            }
         };
         self.sign_reply(RESPONSE_DOMAIN, batch.node, batch.id, now, result)
     }
@@ -178,88 +224,267 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok(response)
     }
 
-    fn charge_usage(&mut self, batch: &Batch, signed: &[u8]) -> Result<()> {
-        let receipt = format!(
-            "{}/{}",
-            key("batch", &batch.node),
-            URL_SAFE_NO_PAD.encode(batch.id)
-        );
-        let digest: [u8; 32] = Sha256::digest(signed).into();
-        let previous = load::<[u8; 32]>(&self.store, &receipt)?;
-        ensure!(
-            previous.is_none_or(|previous| previous == digest),
-            Fault::Invalid
-        );
-        if previous.is_none() {
-            for record in &batch.records {
-                let usage_key = format!("{}/{}", key("usage", &record.account), record.day);
-                let current =
-                    load::<DailyUsageRecord>(&self.store, &usage_key)?.unwrap_or_default();
-                let updated = DailyUsageRecord {
-                    bytes: current
-                        .bytes
-                        .checked_add(record.bytes)
-                        .ok_or_else(|| anyhow!("usage overflow"))?,
-                    version: current
-                        .version
-                        .checked_add(1)
-                        .ok_or_else(|| anyhow!("entitlement version exhausted"))?,
-                };
-                save(&mut self.store, &usage_key, &updated)?;
-            }
-            // Keep batch receipts so delayed retries cannot charge twice.
-            save(&mut self.store, &receipt, &digest)?;
-        }
-        tracing::info!(event="node_usage_applied",node=?batch.node,batch=?batch.id,records=batch.records.len(),
-            duplicate=previous.is_some());
-        Ok(())
+    fn usage_cursor_seq(&self, node: &[u8; 32]) -> Result<u64> {
+        Ok(
+            load::<UsageCursor>(&self.store, &key("usage-cursor", node))?
+                .map_or(0, |cursor| cursor.seq),
+        )
     }
 
-    fn status(&self, batch: &Batch, policy: NodePolicy) -> Result<ReportResult> {
-        let accounts: BTreeSet<_> = batch.resident_accounts.iter().copied().collect();
-        let mut entitlements = Vec::with_capacity(accounts.len());
-        for account in accounts {
-            if load::<Account>(&self.store, &key("account", &account))?.is_some() {
-                entitlements.push(AccountEntitlement {
-                    account,
-                    entitlement: self.entitlement(account)?,
-                });
+    fn acknowledge_retired_usage(
+        &mut self,
+        node: [u8; 32],
+        seq: NonZeroU64,
+        signed: &[u8],
+    ) -> Result<u64> {
+        let cursor_key = key("usage-cursor", &node);
+        let current = self.usage_cursor_seq(&node)?;
+        if current.checked_add(1) == Some(seq.get()) {
+            save(
+                &mut self.store,
+                &cursor_key,
+                &UsageCursor {
+                    seq: seq.get(),
+                    digest: Sha256::digest(signed).into(),
+                },
+            )?;
+        }
+        Ok(seq.get())
+    }
+
+    fn charge_usage(
+        &mut self,
+        node: [u8; 32],
+        batch_id: [u8; 16],
+        seq: NonZeroU64,
+        records: &[UsageRecord],
+        signed: &[u8],
+    ) -> Result<u64> {
+        let cursor_key = key("usage-cursor", &node);
+        let cursor = load::<UsageCursor>(&self.store, &cursor_key)?;
+        let acknowledged = cursor.map_or(0, |entry| entry.seq);
+        let digest: [u8; 32] = Sha256::digest(signed).into();
+
+        if let Some(previous) = cursor
+            && previous.seq == seq.get()
+        {
+            if previous.digest != digest {
+                tracing::warn!(
+                    event = "node_usage_sequence_conflict",
+                    ?node,
+                    batch = ?batch_id,
+                    seq = seq.get(),
+                    acknowledged_seq = acknowledged,
+                );
+                return Err(Fault::Invalid.into());
+            }
+            tracing::info!(
+                event = "node_usage_applied",
+                ?node,
+                batch = ?batch_id,
+                seq = seq.get(),
+                records = records.len(),
+                duplicate = true,
+            );
+            return Ok(acknowledged);
+        }
+
+        if acknowledged.checked_add(1) != Some(seq.get()) {
+            let reason = if seq.get() < acknowledged {
+                "stale_sequence"
+            } else {
+                "sequence_gap"
+            };
+            tracing::warn!(
+                event = "node_usage_sequence_rejected",
+                ?node,
+                batch = ?batch_id,
+                seq = seq.get(),
+                acknowledged_seq = acknowledged,
+                reason,
+            );
+            return Err(Fault::Invalid.into());
+        }
+
+        let mut charges = BTreeMap::new();
+        for record in records {
+            let (bytes, intervals) = charges
+                .entry((record.account, record.day))
+                .or_insert((0u64, Vec::new()));
+            *bytes = bytes
+                .checked_add(record.bytes)
+                .ok_or_else(|| anyhow!("usage overflow"))?;
+            intervals.extend_from_slice(&record.priority_intervals);
+        }
+        // Validate all referenced accounts before writing anything for this report.
+        let unique_accounts: BTreeSet<_> = charges.keys().map(|&(account, _)| account).collect();
+        for account in unique_accounts {
+            ensure!(
+                self.store.exists(&key("account", &account))?,
+                Fault::Invalid
+            );
+        }
+
+        let limits = if records.iter().any(|r| !r.priority_intervals.is_empty()) {
+            Some(self.settings()?)
+        } else {
+            None
+        };
+        for ((account, day), (bytes, intervals)) in charges {
+            let reported_seconds: u64 = intervals.iter().map(|i| i.seconds()).sum();
+            let usage_key = format!("{}/{day}", key("usage", &account));
+            let mut usage = load::<DailyUsageRecord>(&self.store, &usage_key)?.unwrap_or_default();
+            let previous = usage.priority_seconds;
+            if usage.charge(bytes, intervals)? {
+                save(&mut self.store, &usage_key, &usage)?;
+            }
+            if reported_seconds > 0
+                && let Some(policy) = &limits
+            {
+                tracing::info!(
+                    event = "account_priority_debited",
+                    ?node,
+                    batch = ?batch_id,
+                    ?account,
+                    day,
+                    reported_seconds,
+                    merged_delta_seconds = usage.priority_seconds.saturating_sub(previous),
+                    total_priority_seconds = usage.priority_seconds,
+                    remaining_priority_seconds = policy
+                        .daily_priority_seconds
+                        .saturating_sub(usage.priority_seconds),
+                );
             }
         }
+        // Keep a single per-node cursor so delayed head-of-line retries stay
+        // idempotent without accumulating unbounded per-batch rows.
+        save(
+            &mut self.store,
+            &cursor_key,
+            &UsageCursor {
+                seq: seq.get(),
+                digest,
+            },
+        )?;
+        tracing::info!(
+            event = "node_usage_applied",
+            ?node,
+            batch = ?batch_id,
+            seq = seq.get(),
+            records = records.len(),
+            duplicate = false,
+        );
+        Ok(seq.get())
+    }
+
+    fn entitlement_lookup(
+        &self,
+        node: [u8; 32],
+        batch_id: [u8; 16],
+        accounts: &[AccountId],
+        now: u64,
+    ) -> Result<ReportResult> {
+        let entitlements = self.entitlements(accounts, now)?;
+        tracing::debug!(
+            event = "node_entitlement_lookup_served",
+            ?node,
+            batch = ?batch_id,
+            requested = accounts.len(),
+            entitlements = entitlements.len(),
+        );
+        Ok(ReportResult::Entitlements { entitlements })
+    }
+
+    fn status(
+        &self,
+        node: [u8; 32],
+        batch_id: [u8; 16],
+        resident_accounts: &[AccountId],
+        policy: NodePolicy,
+        acknowledged_seq: u64,
+        now: u64,
+    ) -> Result<ReportResult> {
+        let entitlements = self.entitlements(resident_accounts, now)?;
         let restriction_version = self.restriction_version()?;
         tracing::debug!(
             event = "node_status_served",
-            node = ?batch.node,
-            batch = ?batch.id,
+            ?node,
+            batch = ?batch_id,
             entitlements = entitlements.len(),
             restriction_version,
             policy_version = policy.version,
+            acknowledged_seq,
         );
         Ok(ReportResult::Status {
             entitlements,
             restriction_version,
             policy,
+            acknowledged_seq,
         })
     }
 
-    fn record_load(&mut self, batch: &Batch, now: u64) -> Result<()> {
-        let load_key = key("node-load", &batch.node);
+    fn entitlements(
+        &self,
+        resident_accounts: &[AccountId],
+        now: u64,
+    ) -> Result<Vec<AccountEntitlement>> {
+        let accounts: BTreeSet<_> = resident_accounts.iter().copied().collect();
+        let mut entitlements = Vec::with_capacity(accounts.len());
+        if !accounts.is_empty() {
+            // Read global allowance policy once per status transaction and reuse `now`
+            // from `Reply.issued_at` so every returned snapshot satisfies `valid_snapshot`.
+            let allowance = self.entitlement_policy(now)?;
+            for account in accounts {
+                if self.store.exists(&key("account", &account))? {
+                    let usage = self.daily_usage(&account, allowance.day)?;
+                    entitlements.push(AccountEntitlement {
+                        account,
+                        entitlement: allowance.evaluate(&usage)?,
+                    });
+                }
+            }
+        }
+        Ok(entitlements)
+    }
+
+    fn record_load(
+        &mut self,
+        node: [u8; 32],
+        created_at: u64,
+        build: Option<&NodeBuild>,
+        load_snapshot: &Load,
+        now: u64,
+    ) -> Result<()> {
+        let load_key = key("node-load", &node);
         let previous = load::<NodeLoadReport>(&self.store, &load_key)?;
+        let previous_build = previous.as_ref().and_then(|entry| entry.build.as_ref());
         // Only live status heartbeats reach this path; trust receipt order rather
         // than node wall clocks so backward NTP steps never hide drain progress,
         // and persist every heartbeat so Durable Object eviction never reverts
         // liveness or drain confirmation to a stale snapshot.
         let next = NodeLoadReport {
-            created_at: batch.created_at,
-            reported_at: previous.map_or(now, |entry| now.max(entry.reported_at)),
-            load: batch.load.clone(),
+            created_at,
+            reported_at: previous
+                .as_ref()
+                .map_or(now, |entry| now.max(entry.reported_at)),
+            build: build.cloned(),
+            load: load_snapshot.clone(),
         };
         save(&mut self.store, &load_key, &next)?;
+        if previous_build != next.build.as_ref() {
+            tracing::info!(
+                event = "node_build_changed",
+                ?node,
+                previous = previous_build.map(ToString::to_string),
+                current = next.build.as_ref().map(ToString::to_string),
+            );
+        }
         tracing::debug!(
             event = "node_load_recorded",
-            node = ?batch.node,
+            ?node,
             created_at = next.created_at,
-            reported_at = next.reported_at
+            reported_at = next.reported_at,
+            build = next.build.as_ref().map(ToString::to_string)
         );
         Ok(())
     }
@@ -271,7 +496,12 @@ fn parse_signed<T: DeserializeOwned>(signed: &[u8]) -> Result<T> {
         (SIGNATURE_BYTES..=MAX_REPORT_BYTES).contains(&signed.len()),
         Fault::Invalid
     );
-    Ok(serde_json::from_slice(
-        &signed[..signed.len() - SIGNATURE_BYTES],
-    )?)
+    serde_json::from_slice(&signed[..signed.len() - SIGNATURE_BYTES]).map_err(|error| {
+        tracing::warn!(
+            event = "node_report_decode_failed",
+            bytes = signed.len(),
+            %error,
+        );
+        Fault::Invalid.into()
+    })
 }

@@ -30,13 +30,62 @@ fn draining_node(key: [u8; 32]) -> Node {
     node_in_state(key, NodeState::Draining)
 }
 
-fn sign_report(
+fn sign_status(
     auth: &Authority<Memory, Clock>,
     node: &SigningKey,
     id: u8,
     created_at: u64,
     applied_policy_version: u64,
     resident_shares: u64,
+) -> Vec<u8> {
+    sign_status_with_build(
+        auth,
+        node,
+        id,
+        created_at,
+        applied_policy_version,
+        resident_shares,
+        None,
+    )
+}
+
+fn sign_status_with_build(
+    auth: &Authority<Memory, Clock>,
+    node: &SigningKey,
+    id: u8,
+    created_at: u64,
+    applied_policy_version: u64,
+    resident_shares: u64,
+    build: Option<windshare_relay_access::build::NodeBuild>,
+) -> Vec<u8> {
+    let report = Batch {
+        id: [id; 16],
+        node: node.verifying_key().to_bytes(),
+        issuer: auth.signing.generation.issuer,
+        created_at,
+        body: ReportBody::Status {
+            resident_accounts: vec![],
+            build,
+            load: Load {
+                relay_budget: None,
+                applied_policy_version,
+                resident_shares,
+                active_sessions: 0,
+                wire_bytes: 0,
+                forwarded_bytes: 0,
+                admission_refusals: 0,
+            },
+        },
+    };
+    trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&report).unwrap(), node)
+}
+
+fn sign_usage(
+    auth: &Authority<Memory, Clock>,
+    node: &SigningKey,
+    id: u8,
+    seq: u64,
+    created_at: u64,
     records: Vec<UsageRecord>,
 ) -> Vec<u8> {
     let report = Batch {
@@ -44,16 +93,9 @@ fn sign_report(
         node: node.verifying_key().to_bytes(),
         issuer: auth.signing.generation.issuer,
         created_at,
-        records,
-        resident_accounts: vec![],
-        load: Load {
-            relay_budget: None,
-            applied_policy_version,
-            resident_shares,
-            active_sessions: 0,
-            wire_bytes: 0,
-            forwarded_bytes: 0,
-            admission_refusals: 0,
+        body: ReportBody::Usage {
+            seq: NonZeroU64::new(seq).unwrap(),
+            records,
         },
     };
     trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&report).unwrap(), node)
@@ -77,7 +119,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
     // Slow node clock (-240 s, inside +-300 s skew but beyond the 120 s freshness window).
     let slow_created = authority.environment.now - 240;
     let slow_receipt = authority.environment.now;
-    let signed = sign_report(&authority, &node, 1, slow_created, 2, 0, vec![]);
+    let signed = sign_status(&authority, &node, 1, slow_created, 2, 0);
     let _ = status(&mut authority, &signed);
     let detail = authority.node_by_key(&admin, &node_key).unwrap();
     assert!(detail.cutoff_ready);
@@ -127,6 +169,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
         &NodeLoadReport {
             created_at: slow_created,
             reported_at: slow_receipt,
+            build: None,
             load: Load {
                 relay_budget: None,
                 applied_policy_version: 2,
@@ -149,7 +192,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
     // Fast node clock (+240 s) confirms immediately while alive, and expires on
     // authority receipt time instead of resurrecting after the node goes silent.
     let fast_created = authority.environment.now + 240;
-    let signed = sign_report(&authority, &node, 2, fast_created, 2, 0, vec![]);
+    let signed = sign_status(&authority, &node, 2, fast_created, 2, 0);
     let _ = status(&mut authority, &signed);
     assert!(
         authority
@@ -169,7 +212,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
     // Backward NTP step: a newer heartbeat with a smaller node created_at still
     // updates applied_policy_version and resident_shares instead of sticking on old load.
     let pre_step_created = authority.environment.now + 200;
-    let signed = sign_report(&authority, &node, 3, pre_step_created, 2, 3, vec![]);
+    let signed = sign_status(&authority, &node, 3, pre_step_created, 2, 3);
     let _ = status(&mut authority, &signed);
     assert!(
         !authority
@@ -183,7 +226,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
     authority.environment.now += REPORT_INTERVAL_SECONDS;
     let stepped_created = authority.environment.now;
     assert!(stepped_created < pre_step_created);
-    let signed = sign_report(&authority, &node, 4, stepped_created, 3, 0, vec![]);
+    let signed = sign_status(&authority, &node, 4, stepped_created, 3, 0);
     let _ = status(&mut authority, &signed);
     let detail = authority.node_by_key(&admin, &node_key).unwrap();
     let report = detail.report.unwrap();
@@ -211,7 +254,7 @@ fn status_heartbeats_enforce_symmetric_clock_skew_while_queued_usage_retries_rem
     .unwrap();
 
     let initial_receipt = authority.environment.now;
-    let initial = sign_report(&authority, &node, 1, initial_receipt, 2, 0, vec![]);
+    let initial = sign_status(&authority, &node, 1, initial_receipt, 2, 0);
     let _ = status(&mut authority, &initial);
     authority.environment.now += 2 * REPORT_INTERVAL_SECONDS + 1;
     assert!(
@@ -221,23 +264,21 @@ fn status_heartbeats_enforce_symmetric_clock_skew_while_queued_usage_retries_rem
             .cutoff_ready
     );
 
-    let stale_status = sign_report(
+    let stale_status = sign_status(
         &authority,
         &node,
         2,
         authority.environment.now - trust::CLOCK_SKEW - 1,
         2,
         0,
-        vec![],
     );
-    let future_status = sign_report(
+    let future_status = sign_status(
         &authority,
         &node,
         3,
         authority.environment.now + trust::CLOCK_SKEW + 1,
         2,
         0,
-        vec![],
     );
     let events = observability::capture_events(|| {
         for rejected in [&stale_status, &future_status] {
@@ -259,23 +300,25 @@ fn status_heartbeats_enforce_symmetric_clock_skew_while_queued_usage_retries_rem
 
     // Delayed accounting batches from an outage older than CLOCK_SKEW are still accepted.
     let outage_created = authority.environment.now - trust::CLOCK_SKEW - 3600;
-    let queued_usage = sign_report(
+    let queued_usage = sign_usage(
         &authority,
         &node,
         4,
+        1,
         outage_created,
-        2,
-        0,
         vec![UsageRecord {
+            priority_intervals: Vec::new(),
             account: session.account,
             day: outage_created / DAY_SECONDS,
             bytes: 512,
         }],
     );
-    assert!(matches!(
+    assert_eq!(
         reply(&mut authority, &queued_usage),
-        ReportResult::UsageReceived
-    ));
+        ReportResult::UsageReceived {
+            acknowledged_seq: 1,
+        }
+    );
 }
 
 #[test]
@@ -298,7 +341,7 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
             authority.environment.now += REPORT_INTERVAL_SECONDS;
         }
         let now = authority.environment.now;
-        let signed = sign_report(&authority, &node, step, now, 2, 0, vec![]);
+        let signed = sign_status(&authority, &node, step, now, 2, 0);
         let _ = status(&mut authority, &signed);
         // Simulate Durable Object idle eviction between heartbeats by reconstructing Authority
         // from persisted storage alone.
@@ -319,4 +362,381 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
     );
     assert!(!page.entries[0].report_stale);
     assert!(page.entries[0].cutoff_ready);
+}
+
+#[test]
+fn status_heartbeats_persist_node_build_and_trace_transitions() {
+    use windshare_relay_access::build::NodeBuild;
+
+    let mut authority = fixture();
+    let admin = authority
+        .initialize("once", "once", "admin", "correct horse battery")
+        .unwrap();
+    let session = authority.register("source", registration(1)).unwrap();
+    let node = SigningKey::from_bytes(&[31; 32]);
+    let node_key = node.verifying_key().to_bytes();
+    save(
+        &mut authority.store,
+        &key("node", &node_key),
+        &node_in_state(node_key, NodeState::Active),
+    )
+    .unwrap();
+
+    let first_build = NodeBuild::from_parts(
+        Some("v0.1.7"),
+        "0123456789abcdef0123456789abcdef01234567",
+        false,
+    )
+    .unwrap();
+    let next_build =
+        NodeBuild::from_parts(None, "fedcba9876543210fedcba9876543210fedcba98", true).unwrap();
+
+    let now = authority.environment.now;
+    let first_signed =
+        sign_status_with_build(&authority, &node, 1, now, 2, 0, Some(first_build.clone()));
+    let events = observability::capture_events(|| {
+        let _ = status(&mut authority, &first_signed);
+    });
+    let changed = observability::events_named(&events, "node_build_changed");
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0]["fields"]["current"], first_build.to_string());
+    assert_eq!(
+        authority
+            .node_by_key(&admin, &node_key)
+            .unwrap()
+            .report
+            .unwrap()
+            .build,
+        Some(first_build.clone())
+    );
+
+    // A queued accounting batch must not clear the node's reported build.
+    let usage_signed = sign_usage(
+        &authority,
+        &node,
+        2,
+        1,
+        now,
+        vec![UsageRecord {
+            priority_intervals: Vec::new(),
+            account: session.account,
+            day: now / DAY_SECONDS,
+            bytes: 128,
+        }],
+    );
+    assert_eq!(
+        reply(&mut authority, &usage_signed),
+        ReportResult::UsageReceived {
+            acknowledged_seq: 1,
+        }
+    );
+    assert_eq!(
+        authority
+            .node_by_key(&admin, &node_key)
+            .unwrap()
+            .report
+            .unwrap()
+            .build,
+        Some(first_build.clone())
+    );
+
+    // Repeating the same build does not re-emit node_build_changed; upgrading to a new build does.
+    authority.environment.now += REPORT_INTERVAL_SECONDS;
+    let same_signed = sign_status_with_build(
+        &authority,
+        &node,
+        3,
+        authority.environment.now,
+        2,
+        0,
+        Some(first_build.clone()),
+    );
+    let same_events = observability::capture_events(|| {
+        let _ = status(&mut authority, &same_signed);
+    });
+    assert_eq!(
+        observability::events_named(&same_events, "node_build_changed").len(),
+        0
+    );
+
+    authority.environment.now += REPORT_INTERVAL_SECONDS;
+    let upgrade_signed = sign_status_with_build(
+        &authority,
+        &node,
+        4,
+        authority.environment.now,
+        2,
+        0,
+        Some(next_build.clone()),
+    );
+    let upgrade_events = observability::capture_events(|| {
+        let _ = status(&mut authority, &upgrade_signed);
+    });
+    let upgrade_changed = observability::events_named(&upgrade_events, "node_build_changed");
+    assert_eq!(upgrade_changed.len(), 1);
+    assert_eq!(
+        upgrade_changed[0]["fields"]["previous"],
+        first_build.to_string()
+    );
+    assert_eq!(
+        upgrade_changed[0]["fields"]["current"],
+        next_build.to_string()
+    );
+    assert_eq!(
+        authority.nodes(&admin, None).unwrap().entries[0]
+            .report
+            .as_ref()
+            .unwrap()
+            .build,
+        Some(next_build)
+    );
+}
+
+#[test]
+fn status_heartbeats_read_legacy_rows_and_reject_invalid_builds() {
+    use windshare_relay_access::build::NodeBuild;
+
+    let mut authority = fixture();
+    let admin = authority
+        .initialize("once", "once", "admin", "correct horse battery")
+        .unwrap();
+    let node = SigningKey::from_bytes(&[33; 32]);
+    let node_key = node.verifying_key().to_bytes();
+    save(
+        &mut authority.store,
+        &key("node", &node_key),
+        &node_in_state(node_key, NodeState::Active),
+    )
+    .unwrap();
+
+    // Pre-existing node-load rows written before build tracking omit `build` and stay readable.
+    let legacy_row = serde_json::json!({
+        "created_at": authority.environment.now,
+        "reported_at": authority.environment.now,
+        "load": {
+            "applied_policy_version": 2,
+            "resident_shares": 0,
+            "active_sessions": 0,
+            "wire_bytes": 0,
+            "forwarded_bytes": 0,
+            "admission_refusals": 0
+        }
+    });
+    authority
+        .store
+        .put(&key("node-load", &node_key), &legacy_row.to_string())
+        .unwrap();
+    assert_eq!(
+        authority
+            .node_by_key(&admin, &node_key)
+            .unwrap()
+            .report
+            .unwrap()
+            .build,
+        None
+    );
+
+    // Canonical vX.Y.Z release builds persist cleanly.
+    let release = NodeBuild::from_parts(
+        Some("v0.2.0"),
+        "0123456789abcdef0123456789abcdef01234567",
+        false,
+    )
+    .unwrap();
+    let release_signed = sign_status_with_build(
+        &authority,
+        &node,
+        4,
+        authority.environment.now,
+        2,
+        0,
+        Some(release.clone()),
+    );
+    let _ = status(&mut authority, &release_signed);
+    assert_eq!(
+        authority
+            .node_by_key(&admin, &node_key)
+            .unwrap()
+            .report
+            .unwrap()
+            .build,
+        Some(release.clone())
+    );
+
+    // Malformed builds fail deserialization as Fault::Invalid before reaching state mutation.
+    for invalid_build in [
+        serde_json::json!({
+            "release": "v0.1.7",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "dirty": true,
+        }),
+        serde_json::json!({
+            "release": "v0.2.0-rc.1",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+        }),
+        serde_json::json!({
+            "commit": "not-a-sha",
+        }),
+        serde_json::json!({
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "extra": true,
+        }),
+    ] {
+        let bad_id = [5_u8; 16];
+        let raw = serde_json::json!({
+            "id": bad_id,
+            "node": node_key,
+            "issuer": authority.signing.generation.issuer,
+            "created_at": authority.environment.now,
+            "body": {
+                "kind": "status",
+                "resident_accounts": [],
+                "build": invalid_build,
+                "load": {
+                    "applied_policy_version": 2,
+                    "resident_shares": 0,
+                    "active_sessions": 0,
+                    "wire_bytes": 0,
+                    "forwarded_bytes": 0,
+                    "admission_refusals": 0
+                }
+            }
+        });
+        let bad = trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&raw).unwrap(), &node);
+        let mut decode_result = None;
+        let decode_events = observability::capture_events(|| {
+            decode_result = Some(authority.usage(&bad));
+        });
+        let fault = decode_result
+            .unwrap()
+            .unwrap_err()
+            .downcast::<Fault>()
+            .unwrap();
+        assert!(matches!(fault, Fault::Invalid));
+        let decode_failed =
+            observability::events_named(&decode_events, "node_report_decode_failed");
+        assert_eq!(decode_failed.len(), 1);
+        assert!(
+            decode_failed[0]["fields"]["error"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
+        );
+    }
+
+    // Usage accounting batches must not carry build identity.
+    let session = authority.register("source", registration(2)).unwrap();
+    let usage_id = [6_u8; 16];
+    let usage_with_build_raw = serde_json::json!({
+        "id": usage_id,
+        "node": node_key,
+        "issuer": authority.signing.generation.issuer,
+        "created_at": authority.environment.now,
+        "body": {
+            "kind": "usage",
+            "seq": 1,
+            "records": [{
+                "account": session.account,
+                "day": authority.environment.now / DAY_SECONDS,
+                "bytes": 64
+            }],
+            "build": release
+        }
+    });
+    let usage_with_build = trust::sign(
+        USAGE_DOMAIN,
+        &serde_json::to_vec(&usage_with_build_raw).unwrap(),
+        &node,
+    );
+    let fault = authority
+        .usage(&usage_with_build)
+        .unwrap_err()
+        .downcast::<Fault>()
+        .unwrap();
+    assert!(matches!(fault, Fault::Invalid));
+}
+
+#[test]
+fn community_seeds_requires_admin_skips_disabled_and_classifies_heartbeats() {
+    let mut authority = fixture();
+    let admin = authority
+        .initialize("once", "once", "admin", "correct horse battery")
+        .unwrap();
+
+    let denied = authority
+        .community_seeds("")
+        .unwrap_err()
+        .downcast::<Fault>()
+        .unwrap();
+    assert!(matches!(
+        denied,
+        Fault::Denied { reason } if reason == "administrator_session"
+    ));
+
+    let fresh_key = SigningKey::from_bytes(&[71; 32]);
+    let stale_key = SigningKey::from_bytes(&[72; 32]);
+    let silent_key = SigningKey::from_bytes(&[73; 32]);
+    let disabled_key = SigningKey::from_bytes(&[74; 32]);
+
+    let make = |signing: &SigningKey, alias: &str, state: NodeState| {
+        let raw = signing.verifying_key().to_bytes();
+        Node::new(
+            Spec {
+                node_key: URL_SAFE_NO_PAD.encode(raw),
+                alias: alias.into(),
+                relay: format!("https://{alias}.example"),
+                roles: vec![Role::Relay],
+                stun: vec![],
+                zone: Zone::Global,
+                region: "test".into(),
+                provider: "test".into(),
+                operator: "official".into(),
+                capacity_mbps: 100,
+            },
+            state,
+            1,
+        )
+        .unwrap()
+    };
+
+    for node in [
+        make(&fresh_key, "fresh-node", NodeState::Active),
+        make(&stale_key, "stale-node", NodeState::Active),
+        make(&silent_key, "silent-node", NodeState::Canary),
+        make(&disabled_key, "disabled-node", NodeState::Disabled),
+    ] {
+        save(&mut authority.store, &key("node", &node.key), &node).unwrap();
+    }
+
+    let stale_report = sign_status(&authority, &stale_key, 1, authority.environment.now, 1, 0);
+    authority.usage(&stale_report).unwrap();
+
+    authority.environment.now += 3 * REPORT_INTERVAL_SECONDS + 5;
+    let fresh_report = sign_status(&authority, &fresh_key, 2, authority.environment.now, 1, 0);
+    authority.usage(&fresh_report).unwrap();
+
+    let mut seeds = authority.community_seeds(&admin).unwrap();
+    seeds.sort_by(|left, right| left.alias.cmp(&right.alias));
+    assert_eq!(
+        seeds,
+        vec![
+            crate::nodes::SeedCandidate {
+                alias: "fresh-node".into(),
+                relay: "https://fresh-node.example".into(),
+                state: NodeState::Active,
+                heartbeat: crate::nodes::SeedHeartbeat::Fresh,
+            },
+            crate::nodes::SeedCandidate {
+                alias: "silent-node".into(),
+                relay: "https://silent-node.example".into(),
+                state: NodeState::Canary,
+                heartbeat: crate::nodes::SeedHeartbeat::Unreported,
+            },
+            crate::nodes::SeedCandidate {
+                alias: "stale-node".into(),
+                relay: "https://stale-node.example".into(),
+                state: NodeState::Active,
+                heartbeat: crate::nodes::SeedHeartbeat::Stale,
+            },
+        ]
+    );
 }

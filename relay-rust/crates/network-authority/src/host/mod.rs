@@ -2,8 +2,10 @@
     clippy::future_not_send,
     reason = "Workers run JS futures on one isolate thread"
 )]
+mod community;
 mod device_login;
 mod edge;
+mod fetch;
 mod fleet;
 mod mail;
 mod routes;

@@ -3,6 +3,7 @@ package ordinaryoutput
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 
@@ -89,9 +90,22 @@ func (state *resolver) resolveWholeShare(ctx context.Context) (ShapeDecision, er
 	return ShapeDecision{}, ErrInvalidShapeResolution
 }
 
+type pathResolution struct {
+	proof      selectionRegionProof
+	hasMissing bool
+}
+
+func (resolution *pathResolution) recordMissing() ShapeFallbackReason {
+	resolution.hasMissing = true
+	if resolution.proof.count != 0 {
+		return ShapeFallbackUnresolvedTarget
+	}
+	return ShapeFallbackNone
+}
+
 func (state *resolver) resolveCatalogPaths(ctx context.Context) (ShapeDecision, error) {
 	trie := newTargetTrie(state.selection.pathTargets)
-	var proof selectionRegionProof
+	var resolution pathResolution
 	fallback, err := state.resolvePathTrieChildren(
 		ctx,
 		state.selection.syntheticRoot,
@@ -99,7 +113,7 @@ func (state *resolver) resolveCatalogPaths(ctx context.Context) (ShapeDecision, 
 		trie,
 		1,
 		nil,
-		&proof,
+		&resolution,
 	)
 	if err != nil {
 		return ShapeDecision{}, err
@@ -107,7 +121,17 @@ func (state *resolver) resolveCatalogPaths(ctx context.Context) (ShapeDecision, 
 	if fallback != ShapeFallbackNone {
 		return syntheticShape(fallback)
 	}
-	return proof.decision()
+	if resolution.hasMissing {
+		if resolution.proof.count == 0 {
+			// Every requested target was absent within the probe budget, so refuse
+			// shape materialization before any destination entry is reserved.
+			return ShapeDecision{}, &UnmatchedSelectionError{
+				missingPaths: slices.Clone(state.selection.pathTargets),
+			}
+		}
+		return syntheticShape(ShapeFallbackUnresolvedTarget)
+	}
+	return resolution.proof.decision()
 }
 
 func (state *resolver) resolvePathTrieChildren(
@@ -117,7 +141,7 @@ func (state *resolver) resolvePathTrieChildren(
 	target *targetTrie,
 	depth uint32,
 	ancestors []realDirectoryAnchor,
-	proof *selectionRegionProof,
+	resolution *pathResolution,
 ) (ShapeFallbackReason, error) {
 	if depth > state.budget.Depth() {
 		return ShapeFallbackDepthBudget, nil
@@ -132,51 +156,80 @@ func (state *resolver) resolvePathTrieChildren(
 	if err != nil || fallback != ShapeFallbackNone {
 		return fallback, err
 	}
-	if !result.Validated {
+	// An omitted synthetic root is a catalog integrity error handled by
+	// TransferJob; non-root directory omissions still treat absent --only
+	// targets as unmatched rather than hiding receiver typos.
+	if !result.Validated || (parentPath == "" && result.Directory.OmittedCount() != 0) {
 		return ShapeFallbackIncompleteGeneration, nil
 	}
 
 	for _, childName := range target.childNames() {
 		entry, found := matched[childName]
-		if !found {
-			return ShapeFallbackUnresolvedTarget, nil
-		}
-		childTarget := target.children[childName]
-		path := childName
-		if parentPath != "" {
-			path = parentPath + "/" + childName
-		}
-		if childTarget.terminal {
-			proof.addRegion(entry, path, ancestors)
-			if entry.Kind() == catalog.NodeKindDirectory {
-				// A selected directory already selects its entire subtree, so
-				// descendant path targets add no semantic result root.
-				continue
-			}
-			if len(childTarget.children) != 0 {
-				return ShapeFallbackUnresolvedTarget, nil
-			}
-			continue
-		}
-		directory, ok := entry.DirectoryID()
-		if !ok {
-			return ShapeFallbackUnresolvedTarget, nil
-		}
-		nextAncestors := appendDirectoryAnchor(ancestors, directory, path)
-		fallback, err := state.resolvePathTrieChildren(
-			ctx,
-			directory,
-			path,
-			childTarget,
-			depth+1,
-			nextAncestors,
-			proof,
+		fallback, err := state.resolvePathTrieChild(
+			ctx, parentPath, childName, target.children[childName],
+			entry, found, depth, ancestors, resolution,
 		)
 		if err != nil || fallback != ShapeFallbackNone {
 			return fallback, err
 		}
 	}
 	return ShapeFallbackNone, nil
+}
+
+func (state *resolver) resolvePathTrieChild(
+	ctx context.Context,
+	parentPath string,
+	childName string,
+	childTarget *targetTrie,
+	entry catalog.Entry,
+	found bool,
+	depth uint32,
+	ancestors []realDirectoryAnchor,
+	resolution *pathResolution,
+) (ShapeFallbackReason, error) {
+	if !found {
+		return resolution.recordMissing(), nil
+	}
+	path := childName
+	if parentPath != "" {
+		path = parentPath + "/" + childName
+	}
+	if childTarget.terminal {
+		return resolveTerminalPathChild(entry, path, childTarget, ancestors, resolution), nil
+	}
+	directory, ok := entry.DirectoryID()
+	if !ok {
+		// A regular file cannot contain descendants, proving every nested
+		// path beneath it absent without descending further.
+		return resolution.recordMissing(), nil
+	}
+	nextAncestors := appendDirectoryAnchor(ancestors, directory, path)
+	return state.resolvePathTrieChildren(
+		ctx, directory, path, childTarget, depth+1, nextAncestors, resolution,
+	)
+}
+
+func resolveTerminalPathChild(
+	entry catalog.Entry,
+	path string,
+	childTarget *targetTrie,
+	ancestors []realDirectoryAnchor,
+	resolution *pathResolution,
+) ShapeFallbackReason {
+	resolution.proof.addRegion(entry, path, ancestors)
+	if entry.Kind() == catalog.NodeKindDirectory {
+		// A selected directory already selects its entire subtree, so
+		// descendant path targets add no semantic result root.
+		if resolution.hasMissing {
+			return ShapeFallbackUnresolvedTarget
+		}
+		return ShapeFallbackNone
+	}
+	if len(childTarget.children) != 0 || resolution.hasMissing {
+		resolution.hasMissing = true
+		return ShapeFallbackUnresolvedTarget
+	}
+	return ShapeFallbackNone
 }
 
 func (state *resolver) resolveOpaqueNodes(ctx context.Context) (ShapeDecision, error) {

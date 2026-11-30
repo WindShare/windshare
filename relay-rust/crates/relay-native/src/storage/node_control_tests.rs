@@ -1,10 +1,7 @@
 use super::*;
 use crate::Endpoint;
 use std::path::Path;
-use windshare_relay_access::{
-    entitlement::DAY_SECONDS,
-    usage::{Load, UsageRecord},
-};
+use windshare_relay_access::{entitlement::DAY_SECONDS, usage::UsageRecord};
 
 const ISSUER_A: Issuer = [1; 32];
 const ISSUER_B: Issuer = [2; 32];
@@ -17,28 +14,13 @@ fn open(path: &Path) -> Database {
     Database::open(path, relay).unwrap()
 }
 
-fn batch(issuer: Issuer, id: u8, created_at: u64) -> Batch {
-    Batch {
-        id: [id; 16],
-        node: NODE,
-        issuer,
-        created_at,
-        records: vec![UsageRecord {
-            account: [4; 16],
-            day: created_at / DAY_SECONDS,
-            bytes: 17,
-        }],
-        resident_accounts: vec![],
-        load: Load {
-            relay_budget: None,
-            applied_policy_version: 0,
-            resident_shares: 0,
-            active_sessions: 0,
-            wire_bytes: 17,
-            forwarded_bytes: 17,
-            admission_refusals: 0,
-        },
-    }
+fn records(account: u8, created_at: u64, bytes: u64) -> Vec<UsageRecord> {
+    vec![UsageRecord {
+        priority_intervals: Vec::new(),
+        account: [account; 16],
+        day: created_at / DAY_SECONDS,
+        bytes,
+    }]
 }
 
 fn query_plan(db: &Database, issuer: Issuer) -> Vec<String> {
@@ -68,70 +50,137 @@ fn assert_indexed_queue_plan(plan: &[String]) {
 }
 
 #[test]
-fn next_usage_batch_uses_queue_index_and_preserves_fifo_order() {
+fn next_usage_batch_uses_queue_index_and_preserves_fifo_order_across_clock_steps() {
     let directory = tempfile::tempdir().unwrap();
     let db = open(&directory.path().join("node.db"));
     db.initialize_control(0).unwrap();
 
-    let other_issuer = batch(ISSUER_B, 1, DAY_SECONDS);
-    let later = batch(ISSUER_A, 4, DAY_SECONDS + 120);
-    let tie_high = batch(ISSUER_A, 3, DAY_SECONDS + 60);
-    let tie_low = batch(ISSUER_A, 2, DAY_SECONDS + 60);
-    db.enqueue_usage(&[
-        other_issuer.clone(),
-        later.clone(),
-        tie_high.clone(),
-        tie_low.clone(),
-    ])
+    let other_issuer = records(1, DAY_SECONDS, 17);
+    let first = records(2, DAY_SECONDS + 120, 20);
+    // Simulate a backward NTP clock step on the second batch: insertion slot order must win.
+    let stepped_back = records(3, DAY_SECONDS + 60, 30);
+    let third = records(4, DAY_SECONDS + 180, 40);
+
+    db.enqueue_usage(
+        ISSUER_B,
+        NODE,
+        DAY_SECONDS,
+        std::slice::from_ref(&other_issuer),
+    )
+    .unwrap();
+    db.enqueue_usage(
+        ISSUER_A,
+        NODE,
+        DAY_SECONDS + 120,
+        std::slice::from_ref(&first),
+    )
+    .unwrap();
+    db.enqueue_usage(
+        ISSUER_A,
+        NODE,
+        DAY_SECONDS + 60,
+        std::slice::from_ref(&stepped_back),
+    )
+    .unwrap();
+    db.enqueue_usage(
+        ISSUER_A,
+        NODE,
+        DAY_SECONDS + 180,
+        std::slice::from_ref(&third),
+    )
     .unwrap();
 
     assert_indexed_queue_plan(&query_plan(&db, ISSUER_A));
 
-    for expected in [&tie_low, &tie_high, &later] {
+    // Before the authority cursor is synced, queued batches stay durable and unstamped.
+    assert!(!db.has_usage_cursor(ISSUER_A).unwrap());
+    assert!(db.has_pending_usage(ISSUER_A).unwrap());
+    assert!(db.next_usage_batch(ISSUER_A, NODE).unwrap().is_none());
+
+    db.sync_usage_cursor(ISSUER_A, 10).unwrap();
+    db.sync_usage_cursor(ISSUER_B, 0).unwrap();
+
+    for (expected_seq, expected_records) in [(11, &first), (12, &stepped_back), (13, &third)] {
         let next = db.next_usage_batch(ISSUER_A, NODE).unwrap().unwrap();
-        assert_eq!(next, *expected);
-        db.acknowledge_usage(next.id).unwrap();
+        assert_eq!(next.seq.get(), expected_seq);
+        assert_eq!(
+            next.batch.body,
+            ReportBody::Usage {
+                seq: NonZeroU64::new(expected_seq).unwrap(),
+                records: expected_records.clone(),
+            }
+        );
+        // Repeated pops before acknowledgement keep the exact stamped sequence and batch ID.
+        let retry = db.next_usage_batch(ISSUER_A, NODE).unwrap().unwrap();
+        assert_eq!(retry, next);
+        let has_more = db
+            .acknowledge_usage(ISSUER_A, next.slot, next.seq.get())
+            .unwrap();
+        assert_eq!(has_more, expected_seq < 13);
     }
     assert!(db.next_usage_batch(ISSUER_A, NODE).unwrap().is_none());
+
+    let other = db.next_usage_batch(ISSUER_B, NODE).unwrap().unwrap();
+    assert_eq!(other.seq.get(), 1);
     assert_eq!(
-        db.next_usage_batch(ISSUER_B, NODE).unwrap(),
-        Some(other_issuer)
+        other.batch.body,
+        ReportBody::Usage {
+            seq: NonZeroU64::new(1).unwrap(),
+            records: other_issuer,
+        }
     );
 }
 
 #[test]
-fn initialize_control_creates_queue_index_for_existing_outbox() {
+fn superseded_stamped_batches_are_quarantined_without_blocking_newer_usage() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("legacy.db");
-    let existing = batch(ISSUER_A, 9, DAY_SECONDS + 30);
-
+    let path = directory.path().join("node.db");
     let db = open(&path);
-    {
-        let connection = db.0.connection.lock().unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE usage_outbox(
-                    id BLOB PRIMARY KEY, issuer BLOB NOT NULL, body BLOB NOT NULL,
-                    created_at INTEGER NOT NULL) STRICT;",
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO usage_outbox VALUES(?1,?2,?3,?4)",
-                params![
-                    existing.id.as_slice(),
-                    existing.issuer.as_slice(),
-                    serde_json::to_vec(&existing).unwrap(),
-                    i64::try_from(existing.created_at).unwrap()
-                ],
-            )
-            .unwrap();
-        drop(connection);
-    }
-    drop(db);
+    db.initialize_control(DAY_SECONDS).unwrap();
+    db.sync_usage_cursor(ISSUER_A, 5).unwrap();
 
-    let db = open(&path);
-    db.initialize_control(DAY_SECONDS + 30).unwrap();
-    assert_indexed_queue_plan(&query_plan(&db, ISSUER_A));
-    assert_eq!(db.next_usage_batch(ISSUER_A, NODE).unwrap(), Some(existing));
+    let old_records = records(4, DAY_SECONDS, 100);
+    let fresh_records = records(5, DAY_SECONDS + 60, 200);
+    db.enqueue_usage(
+        ISSUER_A,
+        NODE,
+        DAY_SECONDS,
+        std::slice::from_ref(&old_records),
+    )
+    .unwrap();
+    db.enqueue_usage(
+        ISSUER_A,
+        NODE,
+        DAY_SECONDS + 60,
+        std::slice::from_ref(&fresh_records),
+    )
+    .unwrap();
+
+    // Stamp the first batch as seq=6 (simulating an old backup captured before seq=6..8 were acked).
+    let stamped = db.next_usage_batch(ISSUER_A, NODE).unwrap().unwrap();
+    assert_eq!(stamped.seq.get(), 6);
+
+    // Authority later confirms acknowledged_seq=8 via Status.
+    db.sync_usage_cursor(ISSUER_A, 8).unwrap();
+
+    let next = db.next_usage_batch(ISSUER_A, NODE).unwrap().unwrap();
+    assert_eq!(next.seq.get(), 9);
+    assert_eq!(
+        next.batch.body,
+        ReportBody::Usage {
+            seq: NonZeroU64::new(9).unwrap(),
+            records: fresh_records,
+        }
+    );
+
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let (reason, seq): (String, Option<i64>) = sql
+        .query_row(
+            "SELECT reason,seq FROM usage_outbox_quarantine WHERE slot=?1",
+            [stamped.slot],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(reason, "usage_sequence_superseded");
+    assert_eq!(seq, Some(6));
 }

@@ -15,13 +15,16 @@ mod residency;
 mod tests;
 pub use policy::{Policy, TrustedIssuer};
 use quota::Quotas;
-pub(crate) use quota::{AccountKey, Quota};
+pub(crate) use quota::{AccountKey, Quota, QuotaBalance};
 pub(crate) use residency::Residency;
 use windshare_relay_access::usage::{Admission, NodePolicy};
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::watch;
 use windshare_relay_access::{
@@ -47,6 +50,9 @@ pub(crate) struct Service {
     // Serializes the writers of the effective credential index, including policy reloads.
     devices: Arc<Mutex<DeviceKeys>>,
     changes: watch::Sender<u64>,
+    // Monotonic invalidation token for the governor's cached lane classes; kept
+    // separate from `changes` so ticket admissions do not wake all share actors.
+    class_revision: Arc<AtomicU64>,
 }
 
 struct State {
@@ -77,6 +83,7 @@ impl Default for Service {
             })),
             devices: Arc::default(),
             changes: watch::channel(0).0,
+            class_revision: Arc::default(),
         }
     }
 }
@@ -130,6 +137,14 @@ impl Service {
         self.read().share_limit(priority)
     }
 
+    pub(super) fn class_revision(&self) -> u64 {
+        self.class_revision.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_class_revision(&self) {
+        self.class_revision.fetch_add(1, Ordering::Release);
+    }
+
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
     }
@@ -157,15 +172,28 @@ impl Service {
         self.read().owner(attribution)
     }
 
+    pub(super) fn classifier(&self, now: u64) -> impl Fn(Attribution) -> Class + '_ {
+        let state = self.read();
+        move |attribution| state.class(attribution, now).0
+    }
+
     pub fn class(&self, attribution: Attribution, now: u64) -> (Class, Option<Allowance>) {
         self.read().class(attribution, now)
     }
 
+    pub(crate) fn allowance(&self, issuer: Issuer, account: AccountId, now: u64) -> Allowance {
+        self.read().quotas.allowance((issuer, account), now)
+    }
+
     pub fn refresh(&self, issuer: Issuer, account: AccountId, next: Entitlement, now: u64) -> bool {
-        let changed =
-            self.write()
-                .quotas
-                .advance((issuer, account), Quota::from_snapshot(next, now), now);
+        let mut state = self.write();
+        let changed = state
+            .quotas
+            .advance((issuer, account), Quota::from_snapshot(next, now), now);
+        if changed {
+            self.bump_class_revision();
+        }
+        drop(state);
         if changed {
             self.changes.send_modify(|version| *version += 1);
             tracing::info!(
@@ -175,7 +203,8 @@ impl Service {
                 version = next.version,
                 day = next.day,
                 valid_until = next.valid_until,
-                remaining_bytes = next.remaining_bytes
+                remaining_bytes = next.remaining_bytes,
+                remaining_priority_seconds = next.remaining_priority_seconds
             );
         }
         changed
@@ -284,7 +313,7 @@ impl State {
     pub(super) fn class(&self, attribution: Attribution, now: u64) -> (Class, Option<Allowance>) {
         match attribution {
             Attribution::Credential { .. } if self.owner(attribution) => (Class::Owner, None),
-            Attribution::Credential { .. } => (Class::Standard, None),
+            Attribution::Credential { .. } => (Class::Priority, None),
             Attribution::Anonymous => (Class::Lowest, None),
             Attribution::Account {
                 issuer, account, ..

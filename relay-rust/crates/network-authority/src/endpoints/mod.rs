@@ -1,7 +1,42 @@
+//! Public IP, DNS hostname, and canonical relay/STUN endpoint validation shared
+//! across fleet enrollment and stateless community Gossip inspection.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub mod dns;
+
 use crate::Fault;
 use anyhow::{Result, ensure};
 use percent_encoding::percent_decode_str;
+use std::net::IpAddr;
 use url::{Host, Url};
+
+const RESERVED_DNS_SUFFIXES: [&str; 6] =
+    ["localhost", "local", "internal", "invalid", "onion", "arpa"];
+
+pub fn is_public_ip(address: IpAddr) -> bool {
+    // Keep IPv4-mapped IPv6 addresses (`::ffff:*`) rejected as non-public IPv6 so
+    // DNS AAAA records cannot tunnel IPv4 literals through IPv6 validation.
+    match address {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && a != 0
+                && a < 224
+                && !(a == 100 && (64..128).contains(&b))
+                && !(a == 198 && (18..=19).contains(&b))
+                && !matches!((a, b, c), (192, 0, 0) | (192, 88, 99))
+        }
+        IpAddr::V6(ip) => {
+            let [first, second, ..] = ip.segments();
+            first >> 13 == 1
+                && first != 0x2002
+                && !(first == 0x2001 && (second == 0xdb8 || second < 0x200))
+                && !(first == 0x3fff && second >> 12 == 0)
+        }
+    }
+}
 
 fn valid_domain(domain: &str) -> bool {
     let name = domain.strip_suffix('.').unwrap_or(domain);
@@ -16,6 +51,12 @@ fn valid_domain(domain: &str) -> bool {
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
+}
+
+fn is_public_domain(domain: &str) -> bool {
+    domain.contains('.')
+        && !domain.ends_with('.')
+        && !RESERVED_DNS_SUFFIXES.contains(&domain.rsplit('.').next().unwrap_or(""))
 }
 
 fn base(raw: &str) -> Result<Url> {
@@ -70,17 +111,57 @@ pub fn public_origin(raw: &str) -> Result<String> {
         return Err(Fault::Invalid.into());
     };
     ensure!(
-        url.path() == "/"
-            && domain.contains('.')
-            && !domain.ends_with('.')
-            && !["localhost", "local", "internal", "invalid", "onion", "arpa"]
-                .contains(&domain.rsplit('.').next().unwrap_or("")),
+        url.path() == "/" && is_public_domain(domain),
         Fault::Invalid
     );
     Ok(url.origin().ascii_serialization())
 }
 
-pub(super) fn relay_identity(raw: &str) -> Result<String> {
+/// Validates a community gossip `relay_endpoint` (`wss://<host>[:<port>][<path>]/v2/ws`),
+/// permitting public DNS domains as well as public IPv4/IPv6 literals for domainless nodes.
+///
+/// # Errors
+/// Rejects non-WSS endpoints, non-canonical paths/hosts, reserved domains, and non-public IPs.
+pub fn community_relay_base(relay_endpoint: &str) -> Result<(String, String, bool)> {
+    let without_scheme = relay_endpoint
+        .strip_prefix("wss://")
+        .ok_or(Fault::Invalid)?;
+    let without_ws = without_scheme
+        .strip_suffix("/v2/ws")
+        .ok_or(Fault::Invalid)?;
+    ensure!(
+        !without_ws.is_empty() && !without_ws.ends_with('/'),
+        Fault::Invalid
+    );
+    let candidate = format!("https://{without_ws}");
+    let url = base(&candidate)?;
+    let ip_literal = match url.host().ok_or(Fault::Invalid)? {
+        Host::Domain(domain) => {
+            ensure!(is_public_domain(domain), Fault::Invalid);
+            false
+        }
+        Host::Ipv4(ip) => {
+            ensure!(is_public_ip(ip.into()), Fault::Invalid);
+            true
+        }
+        Host::Ipv6(ip) => {
+            ensure!(is_public_ip(ip.into()), Fault::Invalid);
+            true
+        }
+    };
+    let canonical_base = url.as_str().trim_end_matches('/').to_owned();
+    let expected_endpoint = format!(
+        "wss://{}/v2/ws",
+        canonical_base
+            .strip_prefix("https://")
+            .ok_or(Fault::Invalid)?
+    );
+    ensure!(expected_endpoint == relay_endpoint, Fault::Invalid);
+    let host = url.host_str().ok_or(Fault::Invalid)?.to_owned();
+    Ok((canonical_base, host, ip_literal))
+}
+
+pub fn relay_identity(raw: &str) -> Result<String> {
     let url = base(raw)?;
     let address = &url[url::Position::BeforeHost..];
     Ok(format!(

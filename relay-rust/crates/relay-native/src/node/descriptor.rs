@@ -2,10 +2,10 @@ use super::{Identity, Runtime, Services, usage::Reporter};
 use anyhow::{Result, anyhow};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
-use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use windshare_relay_access::{Credential, trust};
 
+pub use windshare_relay_access::descriptor::Envelope as GossipEnvelope;
 use windshare_relay_access::descriptor::{
     DESCRIPTOR_VERSION, NODE_PLATFORM_NATIVE, PublicRelay, Purpose, offers_community_service,
 };
@@ -14,13 +14,6 @@ use windshare_relay_access::descriptor::{
 // exchange period so healthy peers refresh monotonic issued_at timestamps while
 // unauthenticated GET bursts avoid per-request signing and Runtime::state locks.
 pub const GOSSIP_CACHE_TTL: u64 = 5 * 60;
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct GossipEnvelope {
-    pub version: u8,
-    pub descriptor: String,
-    pub signature: String,
-}
 
 #[derive(Clone)]
 pub enum GossipDescriptor {
@@ -107,6 +100,16 @@ impl Runtime {
         Ok(())
     }
 
+    /// Installs the stamped binary build identity reported on live authority heartbeats.
+    ///
+    /// # Errors
+    /// Rejects installing build identity more than once on the same runtime.
+    pub fn set_build(&self, build: windshare_relay_access::build::NodeBuild) -> Result<()> {
+        self.build
+            .set(build)
+            .map_err(|_| anyhow!("node build already installed"))
+    }
+
     pub(crate) fn public_key_b64(&self) -> Option<&str> {
         self.identity.get().map(InstalledIdentity::key_b64)
     }
@@ -159,7 +162,14 @@ impl Runtime {
             .clone();
         let store = store.ok_or_else(|| anyhow!("authority requires persistent storage"))?;
         drop(writer);
-        Reporter::new(self.clone(), store, signing_key, authority).map(Some)
+        Reporter::new(
+            self.clone(),
+            store,
+            signing_key,
+            authority,
+            self.build.get().cloned(),
+        )
+        .map(Some)
     }
 
     pub(crate) fn report_stun_ports(&self, ports: impl Iterator<Item = u16>) -> Result<()> {
@@ -340,7 +350,7 @@ impl Runtime {
             "operator": snapshot.operator,
             "provider": snapshot.provider,
             "platform": NODE_PLATFORM_NATIVE,
-            "classes": ["owner", "standard", "lowest"],
+            "classes": ["owner", "priority", "standard", "lowest"],
             "issued_at": now,
             "expires_at": now + purpose.lifetime(),
             "public_relay": snapshot.public_relay,

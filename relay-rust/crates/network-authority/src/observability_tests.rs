@@ -396,7 +396,7 @@ fn ticket_auth_refusals_and_node_status_batches_emit_structured_traces() {
     let mut seeded = listed_node(node.verifying_key().to_bytes(), Zone::Global, "test");
     seeded.version = 3;
     save(&mut authority.store, &key("node", &seeded.key), &seeded).unwrap();
-    let status_batch = batch(&authority, &node, session.account, 5, 2, 0);
+    let status_batch = status_batch(&authority, &node, session.account, 5);
 
     let events = capture_events(|| {
         assert!(authority.refresh(bad_secret).is_err());

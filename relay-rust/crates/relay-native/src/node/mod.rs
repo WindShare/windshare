@@ -16,7 +16,7 @@ mod trace;
 pub use configuration::Configuration;
 
 pub(crate) use budget::WriteOrigin;
-pub(crate) use descriptor::{GossipDescriptor, GossipEnvelope};
+pub(crate) use descriptor::GossipDescriptor;
 pub(crate) use metered::Metered;
 pub(crate) use metrics::Metrics;
 pub use metrics::Snapshot;
@@ -55,6 +55,7 @@ pub struct Runtime {
     pub(crate) console: Arc<OnceLock<crate::console::Console>>,
     pub(crate) governor: governor::Governor,
     identity: Arc<OnceLock<descriptor::InstalledIdentity>>,
+    build: Arc<OnceLock<windshare_relay_access::build::NodeBuild>>,
     state: Arc<Mutex<State>>,
     pub(crate) local_contribution: Arc<OnceLock<contribution::Control>>,
     control_writer: Arc<Mutex<()>>,
@@ -76,12 +77,14 @@ pub struct Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         let access = access::Service::default();
+        let usage = usage::Collector::default();
         let default_services = Services::default();
         Self {
-            governor: governor::Governor::new(access.clone()),
+            governor: governor::Governor::new(access.clone(), usage.clone()),
             access,
             console: Arc::default(),
             identity: Arc::default(),
+            build: Arc::default(),
             state: Arc::new(Mutex::new(State {
                 bound_stun_ports: None,
                 settings: Settings::default(),
@@ -105,7 +108,7 @@ impl Default for Runtime {
             next_rollover: Arc::new(AtomicI64::new(i64::MAX)),
             last_config_bytes: Arc::default(),
             metrics: Metrics::default(),
-            usage: usage::Collector::default(),
+            usage,
         }
     }
 }

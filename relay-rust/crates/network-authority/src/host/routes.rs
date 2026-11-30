@@ -151,6 +151,10 @@ pub fn dispatch(
     context: Context,
     bytes: &[u8],
 ) -> Result<Response> {
+    if context.method == Method::Get && context.path == "/internal/community/seeds" {
+        let seeds = authority.community_seeds(&context.session)?;
+        return Response::from_json(&seeds).map_err(|error| anyhow::anyhow!("{error}"));
+    }
     if context.path.starts_with("/v1/admin/") {
         return admin_routes(authority, context, bytes);
     }

@@ -2,10 +2,13 @@ import { useEffect, useState } from 'react'
 import { PortalIcon } from '../PortalIcon'
 import { PORTAL_LINKS } from '../navigation'
 import { usePortalCopy, type PortalMessageKey } from '../locales/use-portal-copy'
+import { QuickInstallBar } from './QuickInstallBar'
 import {
+  buildQuickInstallCommand,
   detectVisitorEnvironment,
   formatDownloadAction,
   getReleaseDownloads,
+  hasMultipleArchesForTarget,
   selectRecommendedAsset,
 } from './release-downloads'
 
@@ -23,12 +26,17 @@ export function ShareGuide() {
   const t = usePortalCopy()
   const [status, setStatus] = useState<CopyStatus>('idle')
   const releaseDownloads = getReleaseDownloads()
+  const visitor = detectVisitorEnvironment()
   const cliDownload = releaseDownloads === undefined
     ? undefined
-    : selectRecommendedAsset(releaseDownloads, detectVisitorEnvironment(), {
+    : selectRecommendedAsset(releaseDownloads, visitor, {
         preferredKind: 'cli',
         allowOtherKind: false,
       })
+  const quickInstallCommand = releaseDownloads !== undefined && cliDownload !== undefined
+    ? buildQuickInstallCommand(visitor)
+    : undefined
+
   useEffect(() => {
     if (status !== 'copied') return
     const timer = window.setTimeout(() => setStatus('idle'), COPY_FEEDBACK_MS)
@@ -51,10 +59,14 @@ export function ShareGuide() {
         <h2>{t.shareTitle}</h2>
         <p>{t.shareDescription}</p>
       </div>
+      {quickInstallCommand !== undefined && (
+        <QuickInstallBar command={quickInstallCommand} />
+      )}
       <div className="portal-share-actions">
-        {cliDownload !== undefined && (
+        {quickInstallCommand === undefined && cliDownload !== undefined && releaseDownloads !== undefined && (
           <a href={cliDownload.href} download={cliDownload.filename} className="portal-text-link portal-share-download">
-            <PortalIcon name="download" size={15} /><span>{formatDownloadAction(t, cliDownload)}</span>
+            <PortalIcon name="download" size={15} />
+            <span>{formatDownloadAction(t, cliDownload, { includeArch: hasMultipleArchesForTarget(releaseDownloads, cliDownload) })}</span>
           </a>
         )}
         <a href={PORTAL_LINKS.installation} target="_blank" rel="noopener noreferrer" className="portal-text-link">

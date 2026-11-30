@@ -1,14 +1,17 @@
-use super::*;
+use super::{outbox::FlushMode, *};
 use crate::{
     Database, Endpoint,
     node::{Identity, Runtime},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use std::path::Path;
+use std::{num::NonZeroU64, path::Path};
 use windshare_relay_access::{
     Attribution,
-    usage::{Batch, Load, UsageRecord},
+    usage::{Batch, ReportBody, UsageRecord},
 };
+
+#[path = "priority_tests.rs"]
+mod priority;
 
 fn usage_store(path: &Path) -> Database {
     let relay = Endpoint::parse("ws://localhost:8787/v2/ws")
@@ -35,12 +38,92 @@ fn only_actual_writes_in_a_forwarding_scope_count_and_midnight_splits_days() {
     meter.record(&collector, 9, DAY_SECONDS);
     drop(scope);
     meter.record(&collector, 2000, DAY_SECONDS);
-    let records = collector.drain();
+    let records = collector.drain_all();
     assert_eq!(records.len(), 2);
-    assert_eq!(records[&([1; 32], [2; 16], 0)], 7);
-    assert_eq!(records[&([1; 32], [2; 16], 1)], 9);
+    assert_eq!(
+        records[&([1; 32], [2; 16], 0)],
+        PendingUsage {
+            priority_intervals: Vec::new(),
+            bytes: 7,
+            first_recorded_at: DAY_SECONDS - 1,
+        }
+    );
+    assert_eq!(
+        records[&([1; 32], [2; 16], 1)],
+        PendingUsage {
+            priority_intervals: Vec::new(),
+            bytes: 9,
+            first_recorded_at: DAY_SECONDS,
+        }
+    );
     collector.restore(records.clone());
-    assert_eq!(collector.drain(), records);
+    assert_eq!(collector.drain_all(), records);
+}
+
+#[test]
+fn micro_usage_coalesces_until_threshold_age_midnight_or_shutdown() {
+    let collector = Collector::default();
+    let issuer = [1; 32];
+    collector.configure(issuer);
+    let small_account = Attribution::Account {
+        issuer,
+        account: [2; 16],
+        credential: [3; 16],
+    };
+    let bulk_account = Attribution::Account {
+        issuer,
+        account: [4; 16],
+        credential: [5; 16],
+    };
+
+    let t0 = DAY_SECONDS + 100;
+    collector.record(small_account, 4096, t0);
+    collector.record(
+        bulk_account,
+        usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+        t0,
+    );
+
+    // Bulk transfer flushes on the first tick while sub-threshold micro-usage stays coalesced.
+    let first = collector.drain_due(t0 + 60);
+    assert_eq!(first.ready.len(), 1);
+    assert_eq!(
+        first.ready[&(issuer, [4; 16], 1)].bytes,
+        MICRO_USAGE_FLUSH_BYTES
+    );
+    assert_eq!(first.deferred_records, 1);
+    assert_eq!(first.deferred_bytes, 4096);
+
+    // Additional micro-usage accumulates without resetting first_recorded_at.
+    collector.record(small_account, 2048, t0 + 120);
+    let still_deferred = collector.drain_due(t0 + MICRO_USAGE_MAX_AGE_SECONDS - 1);
+    assert_eq!(still_deferred.ready.len(), 0);
+    assert_eq!(still_deferred.deferred_records, 1);
+    assert_eq!(still_deferred.deferred_bytes, 6144);
+
+    // Once MICRO_USAGE_MAX_AGE_SECONDS elapses, the coalesced total flushes.
+    let aged = collector.drain_due(t0 + MICRO_USAGE_MAX_AGE_SECONDS);
+    assert_eq!(aged.ready.len(), 1);
+    assert_eq!(
+        aged.ready[&(issuer, [2; 16], 1)],
+        PendingUsage {
+            priority_intervals: Vec::new(),
+            bytes: 6144,
+            first_recorded_at: t0,
+        }
+    );
+    assert_eq!(aged.deferred_records, 0);
+
+    // Restoring failed flushes preserves the original first_recorded_at timestamp.
+    collector.restore(aged.ready);
+    let retried = collector.drain_due(t0 + MICRO_USAGE_MAX_AGE_SECONDS);
+    assert_eq!(retried.ready.len(), 1);
+
+    // Crossing UTC midnight flushes yesterday's micro-usage immediately.
+    collector.record(small_account, 512, 2 * DAY_SECONDS - 10);
+    let across_midnight = collector.drain_due(2 * DAY_SECONDS + 5);
+    assert_eq!(across_midnight.ready.len(), 1);
+    assert_eq!(across_midnight.ready[&(issuer, [2; 16], 1)].bytes, 512);
 }
 
 #[tokio::test]
@@ -49,6 +132,7 @@ async fn flush_reads_the_clock_after_draining_midnight_usage() {
     let store = usage_store(&directory.path().join("usage.db"));
     let issuer = [1; 32];
     let account = [2; 16];
+    store.sync_usage_cursor(issuer, 0).unwrap();
     let reporter = Reporter::new(
         Runtime::default(),
         store.clone(),
@@ -57,6 +141,7 @@ async fn flush_reads_the_clock_after_draining_midnight_usage() {
             url: "http://localhost".into(),
             issuer: URL_SAFE_NO_PAD.encode(issuer),
         },
+        None,
     )
     .unwrap();
     let collector = &reporter.node.usage;
@@ -69,7 +154,7 @@ async fn flush_reads_the_clock_after_draining_midnight_usage() {
     collector.record(attribution, 9, DAY_SECONDS);
 
     reporter
-        .flush(|| {
+        .flush(FlushMode::All, DAY_SECONDS, || {
             collector.record(attribution, 11, DAY_SECONDS);
             i64::try_from(DAY_SECONDS).unwrap()
         })
@@ -77,73 +162,70 @@ async fn flush_reads_the_clock_after_draining_midnight_usage() {
         .unwrap();
 
     let node = reporter.signing_key.verifying_key().to_bytes();
-    let batch = store.next_usage_batch(issuer, node).unwrap().unwrap();
-    assert_eq!(batch.created_at, DAY_SECONDS);
+    let pending = store.next_usage_batch(issuer, node).unwrap().unwrap();
+    assert_eq!(pending.batch.created_at, DAY_SECONDS);
     assert_eq!(
-        batch.records,
-        [
-            UsageRecord {
-                account,
-                day: 0,
-                bytes: 7
-            },
-            UsageRecord {
-                account,
-                day: 1,
-                bytes: 9
-            },
-        ]
+        pending.batch.body,
+        ReportBody::Usage {
+            seq: NonZeroU64::new(1).unwrap(),
+            records: vec![
+                UsageRecord {
+                    priority_intervals: Vec::new(),
+                    account,
+                    day: 0,
+                    bytes: 7
+                },
+                UsageRecord {
+                    priority_intervals: Vec::new(),
+                    account,
+                    day: 1,
+                    bytes: 9
+                },
+            ],
+        }
     );
     assert_eq!(
-        collector.drain(),
-        BTreeMap::from([((issuer, account, 1), 11)])
+        collector.drain_all(),
+        BTreeMap::from([(
+            (issuer, account, 1),
+            PendingUsage {
+                priority_intervals: Vec::new(),
+                bytes: 11,
+                first_recorded_at: DAY_SECONDS,
+            },
+        )])
     );
-}
-
-fn usage_batch() -> Batch {
-    Batch {
-        id: [1; 16],
-        node: [2; 32],
-        issuer: [3; 32],
-        created_at: DAY_SECONDS,
-        records: vec![UsageRecord {
-            account: [4; 16],
-            day: 0,
-            bytes: 17,
-        }],
-        resident_accounts: vec![],
-        load: Load {
-            relay_budget: None,
-            applied_policy_version: 0,
-            resident_shares: 0,
-            active_sessions: 0,
-            wire_bytes: 17,
-            forwarded_bytes: 17,
-            admission_refusals: 0,
-        },
-    }
 }
 
 #[test]
-fn persisted_batches_retain_ids_and_bytes_across_process_restart() {
+fn persisted_batches_retain_sequence_ids_and_bytes_across_process_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("usage.db");
     let store = usage_store(&path);
-    let batch = usage_batch();
-    store.enqueue_usage(std::slice::from_ref(&batch)).unwrap();
+    let issuer = [3; 32];
+    let node = [2; 32];
+    let records = vec![UsageRecord {
+        priority_intervals: Vec::new(),
+        account: [4; 16],
+        day: 0,
+        bytes: 17,
+    }];
+    store.sync_usage_cursor(issuer, 0).unwrap();
+    store
+        .enqueue_usage(issuer, node, DAY_SECONDS, std::slice::from_ref(&records))
+        .unwrap();
+    let first = store.next_usage_batch(issuer, node).unwrap().unwrap();
     drop(store);
+
     let store = usage_store(&path);
     assert_eq!(
-        store.next_usage_batch(batch.issuer, batch.node).unwrap(),
-        Some(batch.clone())
+        store.next_usage_batch(issuer, node).unwrap(),
+        Some(first.clone())
     );
-    store.acknowledge_usage(batch.id).unwrap();
-    assert!(
-        store
-            .next_usage_batch(batch.issuer, batch.node)
-            .unwrap()
-            .is_none()
-    );
+    store
+        .acknowledge_usage(issuer, first.slot, first.seq.get())
+        .unwrap();
+    assert!(store.next_usage_batch(issuer, node).unwrap().is_none());
 }
 
 #[test]
@@ -151,93 +233,120 @@ fn unusable_outbox_entries_are_preserved_without_blocking_the_next_batch() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("usage.db");
     let store = usage_store(&path);
-    let good = usage_batch();
-    let mut invalid = good.clone();
-    invalid.id = [2; 16];
-    invalid.created_at = DAY_SECONDS - 1;
-    invalid.records[0].day = 1;
+    let issuer = [3; 32];
+    let node = [2; 32];
+    let good_records = vec![UsageRecord {
+        priority_intervals: Vec::new(),
+        account: [4; 16],
+        day: 0,
+        bytes: 17,
+    }];
+    let invalid_records = vec![UsageRecord {
+        priority_intervals: Vec::new(),
+        account: [4; 16],
+        day: 1,
+        bytes: 17,
+    }];
+    store.sync_usage_cursor(issuer, 0).unwrap();
 
     assert!(
         store
-            .enqueue_usage(&[good.clone(), invalid.clone()])
+            .enqueue_usage(
+                issuer,
+                node,
+                DAY_SECONDS - 1,
+                &[good_records.clone(), invalid_records.clone()]
+            )
             .is_err()
     );
-    assert!(
-        store
-            .next_usage_batch(good.issuer, good.node)
-            .unwrap()
-            .is_none()
-    );
-    let mut old_identity = good.clone();
-    old_identity.id = [4; 16];
-    old_identity.node = [5; 32];
-    old_identity.created_at = DAY_SECONDS - 1;
+    assert!(store.next_usage_batch(issuer, node).unwrap().is_none());
+
+    let old_node = [5; 32];
     store
-        .enqueue_usage(&[old_identity.clone(), good.clone()])
+        .enqueue_usage(
+            issuer,
+            old_node,
+            DAY_SECONDS - 1,
+            std::slice::from_ref(&good_records),
+        )
         .unwrap();
     drop(store);
 
-    // Seed a pre-fix batch and a damaged row outside the checked enqueue path.
-    let entries = [
-        (
-            invalid.id,
-            serde_json::to_vec(&invalid).unwrap(),
-            "invalid_usage_batch",
-        ),
-        ([3; 16], b"{".to_vec(), "invalid_json"),
-    ];
-    let created_at = i64::try_from(invalid.created_at).unwrap();
+    // Seed an invalid record row and a damaged JSON row outside the checked enqueue path.
+    let created_at = i64::try_from(DAY_SECONDS - 1).unwrap();
+    let invalid_json = serde_json::to_vec(&invalid_records).unwrap();
     let sql = rusqlite::Connection::open(&path).unwrap();
-    for (id, body, _) in &entries {
-        sql.execute(
-            "INSERT INTO usage_outbox VALUES(?1,?2,?3,?4)",
-            rusqlite::params![id.as_slice(), good.issuer.as_slice(), body, created_at],
-        )
-        .unwrap();
-    }
+    sql.execute(
+        "INSERT INTO usage_outbox (issuer,node,created_at,records,seq,batch_id)
+         VALUES(?1,?2,?3,?4,NULL,NULL)",
+        rusqlite::params![
+            issuer.as_slice(),
+            node.as_slice(),
+            created_at,
+            &invalid_json
+        ],
+    )
+    .unwrap();
+    sql.execute(
+        "INSERT INTO usage_outbox (issuer,node,created_at,records,seq,batch_id)
+         VALUES(?1,?2,?3,?4,NULL,NULL)",
+        rusqlite::params![
+            issuer.as_slice(),
+            node.as_slice(),
+            created_at,
+            b"{".as_slice()
+        ],
+    )
+    .unwrap();
     drop(sql);
 
     let store = usage_store(&path);
+    store
+        .enqueue_usage(
+            issuer,
+            node,
+            DAY_SECONDS,
+            std::slice::from_ref(&good_records),
+        )
+        .unwrap();
+    let pending = store.next_usage_batch(issuer, node).unwrap().unwrap();
+    assert_eq!(pending.seq.get(), 1);
     assert_eq!(
-        store
-            .next_usage_batch(good.issuer, good.node)
-            .unwrap()
-            .as_ref(),
-        Some(&good)
+        pending.batch.body,
+        ReportBody::Usage {
+            seq: NonZeroU64::new(1).unwrap(),
+            records: good_records,
+        }
     );
     drop(store);
 
     let store = usage_store(&path);
     assert_eq!(
-        store
-            .next_usage_batch(good.issuer, good.node)
-            .unwrap()
-            .as_ref(),
-        Some(&good)
+        store.next_usage_batch(issuer, node).unwrap().as_ref(),
+        Some(&pending)
     );
-    store.acknowledge_usage(good.id).unwrap();
-    assert!(
-        store
-            .next_usage_batch(good.issuer, good.node)
-            .unwrap()
-            .is_none()
-    );
+    store
+        .acknowledge_usage(issuer, pending.slot, pending.seq.get())
+        .unwrap();
+    assert!(store.next_usage_batch(issuer, node).unwrap().is_none());
 
     let sql = rusqlite::Connection::open(&path).unwrap();
-    for (id, body, reason) in entries.into_iter().chain([(
-        old_identity.id,
-        serde_json::to_vec(&old_identity).unwrap(),
-        "node_identity_mismatch",
-    )]) {
-        let saved: (Issuer, Vec<u8>, i64, String) = sql
-            .query_row(
-                "SELECT issuer,body,created_at,reason FROM usage_outbox_quarantine WHERE id=?1",
-                [id.as_slice()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!(saved, (good.issuer, body, created_at, reason.to_owned()));
-    }
+    let mut statement = sql
+        .prepare("SELECT reason FROM usage_outbox_quarantine ORDER BY slot")
+        .unwrap();
+    let reasons: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        reasons,
+        vec![
+            "node_identity_mismatch",
+            "invalid_usage_batch",
+            "invalid_json",
+        ]
+    );
 }
 
 struct FakeAuthority {
@@ -247,11 +356,23 @@ struct FakeAuthority {
     certificate: String,
     daily_limit: u64,
     fail_usage: bool,
+    fail_status: Option<hyper::StatusCode>,
+    fail_lookup: Option<hyper::StatusCode>,
     restriction_version: u64,
     used_bytes: u64,
     entitlement_version: u64,
+    acknowledged_seq: u64,
+    last_digest: Option<[u8; 32]>,
     order: Vec<&'static str>,
+    lookup_batches: Vec<Vec<[u8; 16]>>,
+    seen_seqs: Vec<u64>,
+    status_builds: Vec<Option<windshare_relay_access::build::NodeBuild>>,
     last_status: Option<Batch>,
+}
+
+enum FakeResponse {
+    Ok(Vec<u8>),
+    Status(hyper::StatusCode),
 }
 
 impl FakeAuthority {
@@ -274,64 +395,117 @@ impl FakeAuthority {
             certificate,
             daily_limit,
             fail_usage,
+            fail_status: None,
+            fail_lookup: None,
             restriction_version: 3,
             used_bytes: 0,
             entitlement_version: 0,
+            acknowledged_seq: 0,
+            last_digest: None,
             order: Vec::new(),
+            lookup_batches: Vec::new(),
+            seen_seqs: Vec::new(),
+            status_builds: Vec::new(),
             last_status: None,
         }
     }
 
-    fn handle(&mut self, body: &[u8], now: u64) -> Option<Vec<u8>> {
+    fn entitlements(
+        &mut self,
+        resident_accounts: &[[u8; 16]],
+        now: u64,
+    ) -> Vec<windshare_relay_access::usage::AccountEntitlement> {
         use windshare_relay_access::{
             entitlement::{ENTITLEMENT_LIFETIME, Entitlement},
+            usage::AccountEntitlement,
+        };
+        let day = now / DAY_SECONDS;
+        let remaining = self.daily_limit.saturating_sub(self.used_bytes);
+        resident_accounts
+            .iter()
+            .map(|&account| {
+                self.entitlement_version += 1;
+                AccountEntitlement {
+                    account,
+                    entitlement: Entitlement {
+                        version: self.entitlement_version,
+                        day,
+                        valid_until: now
+                            .saturating_add(ENTITLEMENT_LIFETIME)
+                            .min((day + 1) * DAY_SECONDS),
+                        remaining_bytes: remaining,
+                        remaining_priority_seconds: 600,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    fn handle(&mut self, body: &[u8], now: u64) -> FakeResponse {
+        use sha2::{Digest, Sha256};
+        use windshare_relay_access::{
             trust,
-            usage::{
-                AccountEntitlement, NodePolicy, RESPONSE_DOMAIN, Reply, ReportResult, SignedReply,
-            },
+            usage::{NodePolicy, RESPONSE_DOMAIN, Reply, ReportResult, SignedReply},
         };
         let batch: Batch = serde_json::from_slice(&body[..body.len() - 64]).unwrap();
-        let result = if batch.records.is_empty() {
-            self.order.push("status");
-            self.last_status = Some(batch.clone());
-            let day = now / DAY_SECONDS;
-            let remaining = self.daily_limit.saturating_sub(self.used_bytes);
-            let entitlements = batch
-                .resident_accounts
-                .iter()
-                .map(|&account| {
-                    self.entitlement_version += 1;
-                    AccountEntitlement {
-                        account,
-                        entitlement: Entitlement {
-                            version: self.entitlement_version,
-                            day,
-                            valid_until: now
-                                .saturating_add(ENTITLEMENT_LIFETIME)
-                                .min((day + 1) * DAY_SECONDS),
-                            remaining_bytes: remaining,
-                        },
+        let result = match &batch.body {
+            ReportBody::EntitlementLookup { accounts } => {
+                self.order.push("lookup");
+                self.lookup_batches.push(accounts.clone());
+                if let Some(status) = self.fail_lookup {
+                    return FakeResponse::Status(status);
+                }
+                ReportResult::Entitlements {
+                    entitlements: self.entitlements(accounts, now),
+                }
+            }
+            ReportBody::Status {
+                resident_accounts,
+                build,
+                ..
+            } => {
+                self.order.push("status");
+                self.status_builds.push(build.clone());
+                if let Some(status) = self.fail_status {
+                    return FakeResponse::Status(status);
+                }
+                self.last_status = Some(batch.clone());
+                let entitlements = self.entitlements(resident_accounts, now);
+                ReportResult::Status {
+                    entitlements,
+                    restriction_version: self.restriction_version,
+                    policy: NodePolicy {
+                        version: 1,
+                        admission: windshare_relay_access::usage::Admission::Accepting,
+                        anonymous: true,
+                    },
+                    acknowledged_seq: self.acknowledged_seq,
+                }
+            }
+            ReportBody::Usage { seq, records } => {
+                self.order.push("usage");
+                self.seen_seqs.push(seq.get());
+                if self.fail_usage {
+                    return FakeResponse::Status(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                let digest: [u8; 32] = Sha256::digest(body).into();
+                if seq.get() == self.acknowledged_seq && self.last_digest == Some(digest) {
+                    ReportResult::UsageReceived {
+                        acknowledged_seq: self.acknowledged_seq,
                     }
-                })
-                .collect();
-            ReportResult::Status {
-                entitlements,
-                restriction_version: self.restriction_version,
-                policy: NodePolicy {
-                    version: 1,
-                    admission: windshare_relay_access::usage::Admission::Accepting,
-                    anonymous: true,
-                },
+                } else if seq.get() == self.acknowledged_seq + 1 {
+                    for record in records {
+                        self.used_bytes = self.used_bytes.saturating_add(record.bytes);
+                    }
+                    self.acknowledged_seq = seq.get();
+                    self.last_digest = Some(digest);
+                    ReportResult::UsageReceived {
+                        acknowledged_seq: self.acknowledged_seq,
+                    }
+                } else {
+                    return FakeResponse::Status(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+                }
             }
-        } else {
-            self.order.push("usage");
-            if self.fail_usage {
-                return None;
-            }
-            for record in &batch.records {
-                self.used_bytes = self.used_bytes.saturating_add(record.bytes);
-            }
-            ReportResult::UsageReceived
         };
         let reply = Reply {
             request: batch.id,
@@ -349,7 +523,7 @@ impl FakeAuthority {
                 &self.signing,
             )),
         };
-        Some(serde_json::to_vec(&signed).unwrap())
+        FakeResponse::Ok(serde_json::to_vec(&signed).unwrap())
     }
 }
 
@@ -371,22 +545,18 @@ async fn spawn_fake_authority(
                     async move {
                         let bytes = request.into_body().collect().await.unwrap().to_bytes();
                         let now = crate::node::now().unsigned_abs();
-                        let payload = state.lock().unwrap().handle(&bytes, now);
-                        let response = payload.map_or_else(
-                            || {
-                                Response::builder()
-                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap()
-                            },
-                            |json| {
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "application/json")
-                                    .body(Full::new(Bytes::from(json)))
-                                    .unwrap()
-                            },
-                        );
+                        let reply = state.lock().unwrap().handle(&bytes, now);
+                        let response = match reply {
+                            FakeResponse::Status(status) => Response::builder()
+                                .status(status)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                            FakeResponse::Ok(body) => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        };
                         Ok::<_, hyper::Error>(response)
                     }
                 });
@@ -403,6 +573,7 @@ fn cycle_reporter(
     directory: &Path,
     authority: &FakeAuthority,
     url: String,
+    build: Option<windshare_relay_access::build::NodeBuild>,
 ) -> (Reporter, Database, Attribution) {
     use crate::node::{
         Settings,
@@ -432,6 +603,7 @@ fn cycle_reporter(
             url,
             issuer: URL_SAFE_NO_PAD.encode(issuer),
         },
+        build,
     )
     .unwrap();
     let attribution = Attribution::Account {
@@ -448,32 +620,67 @@ async fn report_cycle_submits_usage_before_refreshing_entitlements() {
     use windshare_relay_core::identifiers::ShareId;
 
     let now = crate::node::now().unsigned_abs();
-    let state = Arc::new(Mutex::new(FakeAuthority::new(now, 100, false)));
+    let state = Arc::new(Mutex::new(FakeAuthority::new(
+        now,
+        MICRO_USAGE_FLUSH_BYTES,
+        false,
+    )));
     let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
     let directory = tempfile::tempdir().unwrap();
+    let expected_build = windshare_relay_access::build::NodeBuild::from_parts(
+        Some("v0.1.7"),
+        "0123456789abcdef0123456789abcdef01234567",
+        false,
+    )
+    .unwrap();
     let (reporter, store, attribution) = {
         let authority = state.lock().unwrap();
-        cycle_reporter(directory.path(), &authority, url)
+        cycle_reporter(
+            directory.path(),
+            &authority,
+            url,
+            Some(expected_build.clone()),
+        )
     };
+    let issuer = reporter.authority.issuer().unwrap();
+    store.sync_usage_cursor(issuer, 0).unwrap();
     let _resident = reporter
         .node
         .access
         .reserve(ShareId::new([7; 12]).unwrap(), attribution)
         .unwrap();
-    reporter.node.usage.record(attribution, 100, now);
+    reporter.node.usage.record(
+        attribution,
+        usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+        now,
+    );
 
-    let (versions, updates) = tokio::sync::watch::channel(0);
+    let (versions, updates) = tokio::sync::watch::channel(backoff::StatusSignal::default());
     reporter.run_report_cycle(&versions, now).await;
     server.abort();
 
-    let order = state.lock().unwrap().order.clone();
+    let (order, seen_seqs, reported_build) = {
+        let authority = state.lock().unwrap();
+        (
+            authority.order.clone(),
+            authority.seen_seqs.clone(),
+            authority.last_status.as_ref().and_then(|batch| {
+                if let ReportBody::Status { build, .. } = &batch.body {
+                    build.clone()
+                } else {
+                    None
+                }
+            }),
+        )
+    };
     assert_eq!(order, vec!["usage", "status"]);
+    assert_eq!(seen_seqs, vec![1]);
+    assert_eq!(reported_build, Some(expected_build));
     assert_eq!(
         reporter.node.access.class(attribution, now),
         (Class::Lowest, Some(Allowance::Spent))
     );
-    assert_eq!(*updates.borrow(), 3);
-    let issuer = reporter.authority.issuer().unwrap();
+    assert_eq!(updates.borrow().restriction_version, 3);
     let node = reporter.signing_key.verifying_key().to_bytes();
     assert!(store.next_usage_batch(issuer, node).unwrap().is_none());
 }
@@ -484,21 +691,31 @@ async fn report_cycle_still_refreshes_status_when_usage_retry_fails() {
     use windshare_relay_core::identifiers::ShareId;
 
     let now = crate::node::now().unsigned_abs();
-    let state = Arc::new(Mutex::new(FakeAuthority::new(now, 100, true)));
+    let state = Arc::new(Mutex::new(FakeAuthority::new(
+        now,
+        2 * MICRO_USAGE_FLUSH_BYTES,
+        true,
+    )));
     let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
     let directory = tempfile::tempdir().unwrap();
     let (reporter, store, attribution) = {
         let authority = state.lock().unwrap();
-        cycle_reporter(directory.path(), &authority, url)
+        cycle_reporter(directory.path(), &authority, url, None)
     };
+    let issuer = reporter.authority.issuer().unwrap();
+    store.sync_usage_cursor(issuer, 0).unwrap();
     let _resident = reporter
         .node
         .access
         .reserve(ShareId::new([8; 12]).unwrap(), attribution)
         .unwrap();
-    reporter.node.usage.record(attribution, 50, now);
+    reporter.node.usage.record(
+        attribution,
+        usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+        now,
+    );
 
-    let (versions, updates) = tokio::sync::watch::channel(0);
+    let (versions, updates) = tokio::sync::watch::channel(backoff::StatusSignal::default());
     reporter.run_report_cycle(&versions, now).await;
     server.abort();
 
@@ -506,12 +723,131 @@ async fn report_cycle_still_refreshes_status_when_usage_retry_fails() {
     assert_eq!(order, vec!["usage", "status"]);
     assert_eq!(
         reporter.node.access.class(attribution, now),
-        (Class::Standard, Some(Allowance::Available))
+        (Class::Priority, Some(Allowance::Available))
     );
-    assert_eq!(*updates.borrow(), 3);
-    let issuer = reporter.authority.issuer().unwrap();
+    assert_eq!(updates.borrow().restriction_version, 3);
     let node = reporter.signing_key.verifying_key().to_bytes();
     assert!(store.next_usage_batch(issuer, node).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn fresh_database_bootstraps_cursor_from_status_before_stamping_usage() {
+    use windshare_relay_access::entitlement::{Allowance, Class};
+    use windshare_relay_core::identifiers::ShareId;
+
+    let now = crate::node::now().unsigned_abs();
+    let mut authority = FakeAuthority::new(now, MICRO_USAGE_FLUSH_BYTES, false);
+    authority.acknowledged_seq = 42;
+    let state = Arc::new(Mutex::new(authority));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (reporter, store, attribution) = {
+        let authority = state.lock().unwrap();
+        cycle_reporter(directory.path(), &authority, url, None)
+    };
+    let _resident = reporter
+        .node
+        .access
+        .reserve(ShareId::new([11; 12]).unwrap(), attribution)
+        .unwrap();
+    reporter.node.usage.record(
+        attribution,
+        usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+        now,
+    );
+
+    let (versions, _) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    reporter.run_report_cycle(&versions, now).await;
+    server.abort();
+
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.order, vec!["status", "usage", "status"]);
+    assert_eq!(guard.seen_seqs, vec![43]);
+    assert_eq!(guard.acknowledged_seq, 43);
+    drop(guard);
+    assert_eq!(
+        reporter.node.access.class(attribution, now),
+        (Class::Lowest, Some(Allowance::Spent))
+    );
+    let issuer = reporter.authority.issuer().unwrap();
+    let node = reporter.signing_key.verifying_key().to_bytes();
+    assert!(store.next_usage_batch(issuer, node).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn shutdown_flushes_coalesced_micro_usage_without_waiting_for_threshold() {
+    let now = crate::node::now().unsigned_abs();
+    let directory = tempfile::tempdir().unwrap();
+    let store = usage_store(&directory.path().join("shutdown.db"));
+    let issuer = [1; 32];
+    store.sync_usage_cursor(issuer, 0).unwrap();
+    let reporter = Reporter::new(
+        Runtime::default(),
+        store.clone(),
+        Identity::generate().unwrap().key(),
+        Authority {
+            url: "http://localhost".into(),
+            issuer: URL_SAFE_NO_PAD.encode(issuer),
+        },
+        None,
+    )
+    .unwrap();
+    let attribution = Attribution::Account {
+        issuer,
+        account: [2; 16],
+        credential: [3; 16],
+    };
+    reporter.node.usage.record(attribution, 2048, now);
+    reporter.shutdown().await.unwrap();
+
+    let node = reporter.signing_key.verifying_key().to_bytes();
+    let pending = store.next_usage_batch(issuer, node).unwrap().unwrap();
+    assert_eq!(
+        pending.batch.body,
+        ReportBody::Usage {
+            seq: NonZeroU64::new(1).unwrap(),
+            records: vec![UsageRecord {
+                priority_intervals: Vec::new(),
+                account: [2; 16],
+                day: now / DAY_SECONDS,
+                bytes: 2048,
+            }],
+        }
+    );
+}
+
+#[tokio::test]
+async fn status_refresh_does_not_amplify_or_strip_build_on_authority_outage() {
+    use hyper::StatusCode;
+    use windshare_relay_access::build::NodeBuild;
+
+    let build = NodeBuild::from_parts(
+        Some("v0.2.0"),
+        "0123456789abcdef0123456789abcdef01234567",
+        false,
+    )
+    .unwrap();
+
+    let now = crate::node::now().unsigned_abs();
+    let mut fake = FakeAuthority::new(now, 100, false);
+    fake.fail_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let state = Arc::new(Mutex::new(fake));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (reporter, _store, _attribution) = {
+        let authority = state.lock().unwrap();
+        cycle_reporter(directory.path(), &authority, url, Some(build.clone()))
+    };
+
+    assert!(reporter.refresh().await.is_err());
+
+    state.lock().unwrap().fail_status = None;
+    reporter.refresh().await.unwrap();
+    server.abort();
+    assert_eq!(
+        state.lock().unwrap().status_builds,
+        vec![Some(build.clone()), Some(build)]
+    );
 }
 
 #[test]

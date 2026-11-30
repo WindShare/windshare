@@ -342,18 +342,11 @@ func TestDelayedFirstRequestBelowReplayWindowRepliesRetryWithoutEndingSession(t 
 	}
 
 	// Verify structured trace recorded the below-window event.
-	foundBelowWindowTrace := false
-	for _, opObs := range recorder.snapshot() {
-		if opObs.Stage == sessionobs.ProtocolOperationSenderRequestBelowWindow &&
+	recorder.awaitOperation(t, func(opObs sessionobs.ProtocolOperationObservation) bool {
+		return opObs.Stage == sessionobs.ProtocolOperationSenderRequestBelowWindow &&
 			opObs.OperationID == 1 &&
-			opObs.Cause == sessionobs.ProtocolOperationCauseReplayWindow {
-			foundBelowWindowTrace = true
-			break
-		}
-	}
-	if !foundBelowWindowTrace {
-		t.Fatal("missing ProtocolOperationSenderRequestBelowWindow structured trace")
-	}
+			opObs.Cause == sessionobs.ProtocolOperationCauseReplayWindow
+	}, "ProtocolOperationSenderRequestBelowWindow structured trace")
 
 	// Proven in-window duplicate (conflicting body on freshID) must still terminate the session.
 	sendSealedPeerMessage(t, lane2Peer, lane2Sealer, protocolsession.MessageListChildren, freshID, []byte{0xa1, 0x00, 0x01})
@@ -453,19 +446,13 @@ func TestBelowReplayWindowRetryFallbackSkipsFullLanesAndDropsWhenAllFull(t *test
 			t.Fatalf("fallback retry reason = (%d, %v)", reason, err)
 		}
 
-		foundFallbackTrace := false
-		for _, obs := range recorder.snapshot() {
-			if obs.Stage == sessionobs.ProtocolOperationSenderRequestBelowWindow &&
+		recorder.awaitOperation(t, func(obs sessionobs.ProtocolOperationObservation) bool {
+			return obs.Stage == sessionobs.ProtocolOperationSenderRequestBelowWindow &&
 				obs.OperationID == 1 &&
 				obs.Lane == lane3ID &&
-				obs.SendStatus == sessionobs.SendStatusConfirmed {
-				foundFallbackTrace = true
-				break
-			}
-		}
-		if !foundFallbackTrace {
-			t.Fatalf("missing confirmed fallback trace on lane 3; events=%+v", recorder.snapshot())
-		}
+				obs.SendStatus == sessionobs.SendStatusConfirmed &&
+				obs.Cause == sessionobs.ProtocolOperationCauseReplayWindow
+		}, "confirmed fallback trace on lane 3")
 		if sender.Err() != nil {
 			t.Fatalf("session failed unexpectedly: %v", sender.Err())
 		}
@@ -549,19 +536,13 @@ func TestBelowReplayWindowRetryFallbackSkipsFullLanesAndDropsWhenAllFull(t *test
 			t.Fatal("inbound pump stalled after full-queue below-window retry drop")
 		}
 
-		foundNotSent := false
-		for _, obs := range recorder.snapshot() {
-			if obs.Stage == sessionobs.ProtocolOperationSenderRequestBelowWindow &&
+		recorder.awaitOperation(t, func(obs sessionobs.ProtocolOperationObservation) bool {
+			return obs.Stage == sessionobs.ProtocolOperationSenderRequestBelowWindow &&
 				obs.OperationID == 1 &&
 				obs.Lane == sender.initial &&
-				obs.SendStatus == sessionobs.SendStatusNotSent {
-				foundNotSent = true
-				break
-			}
-		}
-		if !foundNotSent {
-			t.Fatalf("missing SendStatusNotSent below-window trace; events=%+v", recorder.snapshot())
-		}
+				obs.SendStatus == sessionobs.SendStatusNotSent &&
+				obs.Cause == sessionobs.ProtocolOperationCauseReplayWindow
+		}, "SendStatusNotSent below-window trace")
 		if sender.Err() != nil {
 			t.Fatalf("session failed unexpectedly after best-effort drop: %v", sender.Err())
 		}
@@ -728,19 +709,12 @@ func TestDeferredPromotionBelowReplayWindowRepliesRetryAndDropsTrickledCandidate
 		t.Fatalf("freshID reply kind = %d", got.Kind())
 	}
 
-	foundTrace := false
-	for _, obs := range recorder.snapshot() {
-		if obs.Stage == sessionobs.ProtocolOperationSenderRequestBelowWindow &&
+	recorder.awaitOperation(t, func(obs sessionobs.ProtocolOperationObservation) bool {
+		return obs.Stage == sessionobs.ProtocolOperationSenderRequestBelowWindow &&
 			obs.OperationID == 1 &&
 			obs.SendStatus == sessionobs.SendStatusConfirmed &&
-			obs.Cause == sessionobs.ProtocolOperationCauseReplayWindow {
-			foundTrace = true
-			break
-		}
-	}
-	if !foundTrace {
-		t.Fatalf("missing ProtocolOperationSenderRequestBelowWindow trace after deferred promotion; events=%+v", recorder.snapshot())
-	}
+			obs.Cause == sessionobs.ProtocolOperationCauseReplayWindow
+	}, "ProtocolOperationSenderRequestBelowWindow trace after deferred promotion")
 	if sender.Err() != nil {
 		t.Fatalf("session ended unexpectedly: %v", sender.Err())
 	}

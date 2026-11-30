@@ -161,7 +161,7 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, selection recei
 	}
 	switch recovery.Reason {
 	case engine.ReceiveRecoverySelectionMissing:
-		a.reportMissingSelection(result.Transfer.MissingSelectionPaths, selection)
+		a.reportMissingSelection(result.MissingSelectionPaths, selection)
 		a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
 	case engine.ReceiveRecoveryInvalidRequest:
 		a.writeCompleteLine("Correct the request before starting another download.")

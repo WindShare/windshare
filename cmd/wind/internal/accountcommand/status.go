@@ -3,6 +3,8 @@ package accountcommand
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,6 +12,11 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/account"
+)
+
+const (
+	secondsPerMinute uint64 = 60
+	secondsPerHour   uint64 = 60 * secondsPerMinute
 )
 
 func Describe(value account.Snapshot) string {
@@ -39,23 +46,59 @@ func Describe(value account.Snapshot) string {
 	case account.Denied:
 		return "Official-service access denied: " + value.Reason
 	case account.Ready:
-		switch value.Allowance {
-		case serviceauthority.AllowanceSpent:
-			if value.ResetAt.IsZero() {
-				return "Daily relay allowance used; transfers continue at lower priority."
-			}
-			return "Daily relay allowance used; lower priority until " + value.ResetAt.Local().Format("Jan 2 15:04 MST") + "."
-		case serviceauthority.AllowanceStale:
-			return "Relay allowance is updating; transfers continue at lower priority."
-		default:
-			if value.ResetAt.IsZero() {
-				return humanoutput.FormatBytes(value.RemainingBytes) + " relay allowance remaining."
-			}
-			return humanoutput.FormatBytes(value.RemainingBytes) + " relay allowance remaining · resets " + value.ResetAt.Local().Format("Jan 2 15:04 MST")
-		}
+		return describeAllowance(value)
 	default:
 		return "Account access unavailable."
 	}
+}
+
+func describeAllowance(value account.Snapshot) string {
+	var balance string
+	switch value.Allowance {
+	case serviceauthority.AllowanceAvailable:
+		balance = fmt.Sprintf(
+			"%s relay data left · %s of congestion priority left",
+			humanoutput.FormatBytes(value.RemainingBytes),
+			formatPriorityDuration(value.RemainingPrioritySeconds),
+		)
+	case serviceauthority.AllowancePrioritySpent:
+		balance = humanoutput.FormatBytes(value.RemainingBytes) + " relay data left · 0s of congestion priority left · standard priority"
+	case serviceauthority.AllowanceSpent:
+		balance = "Daily relay data used up · lowest priority"
+	case serviceauthority.AllowanceStale:
+		return "Updating relay allowance. Relayed transfers currently have lowest priority."
+	default:
+		// Fail closed on uninitialized or unrecognized allowance states instead of
+		// misreporting them as active balances or claiming a background refresh.
+		return "Relay allowance unavailable."
+	}
+	if !value.ResetAt.IsZero() {
+		balance += " · resets " + value.ResetAt.Local().Format("Jan 2 15:04 MST")
+	}
+	return balance
+}
+
+// formatPriorityDuration uses uint64 arithmetic instead of time.Duration to avoid
+// int64 nanosecond overflow and omit zero components that time.Duration.String emits.
+func formatPriorityDuration(totalSeconds uint64) string {
+	if totalSeconds == 0 {
+		return "0s"
+	}
+	hours := totalSeconds / secondsPerHour
+	minutes := (totalSeconds % secondsPerHour) / secondsPerMinute
+	seconds := totalSeconds % secondsPerMinute
+
+	parts := make([]string, 0, 3)
+	if hours > 0 {
+		parts = append(parts, strconv.FormatUint(hours, 10)+"h")
+	}
+	if minutes > 0 {
+		parts = append(parts, strconv.FormatUint(minutes, 10)+"m")
+	}
+	if seconds > 0 {
+		parts = append(parts, strconv.FormatUint(seconds, 10)+"s")
+	}
+	return strings.Join(parts, " ")
 }
 
 func IdentityLines(value account.Snapshot) []string {

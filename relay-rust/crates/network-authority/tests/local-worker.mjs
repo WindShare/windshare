@@ -125,12 +125,15 @@ export async function fixture(
         this.ddlCount = 0;
         this.ddlInTransaction = 0;
         this.transactionDepth = 0;
+        this.sqlWriteQueries = 0;
+        this.sqlRowsWritten = 0;
         const self = this;
         const wrapSql = sql => new Proxy(sql, {
           get(target, prop) {
             if (prop === 'exec') {
               return (query, ...bindings) => {
-                if (/^\\s*CREATE\\s+(?:TABLE|INDEX)\\b/i.test(String(query))) {
+                const sqlText = String(query);
+                if (/^\\s*CREATE\\s+(?:TABLE|INDEX)\\b/i.test(sqlText)) {
                   self.ddlCount += 1;
                   if (self.transactionDepth > 0) self.ddlInTransaction += 1;
                 }
@@ -138,7 +141,12 @@ export async function fixture(
                   self.deliverySqlFailCount -= 1;
                   throw new Error('DO SQLite delivery ledger unavailable');
                 }
-                return target.exec(query, ...bindings);
+                const cursor = target.exec(query, ...bindings);
+                if (!/^\\s*SELECT\\b/i.test(sqlText)) {
+                  self.sqlWriteQueries += 1;
+                }
+                self.sqlRowsWritten += Number(cursor.rowsWritten ?? 0);
+                return cursor;
               };
             }
             const value = Reflect.get(target, prop, target);
@@ -281,12 +289,39 @@ export async function fixture(
             seed: this.signingSeedReads,
           });
         }
+        if (path === '/__test/sql-writes' && request.method === 'GET') {
+          return Response.json({
+            queries: this.sqlWriteQueries,
+            rowsWritten: this.sqlRowsWritten,
+          });
+        }
+        if (path === '/__test/sql-writes/reset' && request.method === 'POST') {
+          this.sqlWriteQueries = 0;
+          this.sqlRowsWritten = 0;
+          return Response.json({ queries: 0, rowsWritten: 0 });
+        }
         if (path === '/__test/schema-audit' && request.method === 'GET') {
           const indexes = [...this.state.storage.sql.exec(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'authority_records' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name",
           )].map(row => row.name);
+          const autoindexes = [...this.state.storage.sql.exec(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'authority_records' AND name LIKE 'sqlite_autoindex_%' ORDER BY name",
+          )].map(row => row.name);
+          const tableSql = [...this.state.storage.sql.exec(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'authority_records'",
+          )][0]?.sql ?? '';
+          const probeInsert = this.state.storage.sql.exec(
+            "INSERT INTO authority_records VALUES('__schema_audit_probe__', '{}')",
+          );
+          const probeInsertRowsWritten = probeInsert.rowsWritten;
+          this.state.storage.sql.exec(
+            "DELETE FROM authority_records WHERE key = '__schema_audit_probe__'",
+          );
           return Response.json({
             indexes,
+            autoindexes,
+            withoutRowid: /\\bWITHOUT\\s+ROWID\\b/i.test(String(tableSql)),
+            probeInsertRowsWritten,
             ddlCount: this.ddlCount,
             ddlInTransaction: this.ddlInTransaction,
           });

@@ -10,7 +10,10 @@ use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use windshare_relay_access::usage::{Admission, Load, NodePolicy, REPORT_INTERVAL_SECONDS};
+use windshare_relay_access::{
+    build::NodeBuild,
+    usage::{Admission, Load, NodePolicy, REPORT_INTERVAL_SECONDS},
+};
 
 const REPORT_STALE_SECONDS: u64 = 3 * REPORT_INTERVAL_SECONDS;
 const NODE_PAGE_SIZE: usize = 1000;
@@ -20,6 +23,44 @@ const NODE_PAGE_SIZE: usize = 1000;
 pub enum Zone {
     Global,
     Cn,
+}
+
+impl Zone {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "global" => Some(Self::Global),
+            "cn" => Some(Self::Cn),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedHeartbeat {
+    Fresh,
+    Unreported,
+    Stale,
+}
+
+impl SeedHeartbeat {
+    pub const fn from_report(has_report: bool, stale: bool) -> Self {
+        if !has_report {
+            Self::Unreported
+        } else if stale {
+            Self::Stale
+        } else {
+            Self::Fresh
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedCandidate {
+    pub alias: String,
+    pub relay: String,
+    pub state: NodeState,
+    pub heartbeat: SeedHeartbeat,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -109,10 +150,17 @@ pub struct NodeDetails {
     pub report_stale: bool,
 }
 
+#[derive(Deserialize)]
+struct LoadReceipt {
+    reported_at: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NodeLoadReport {
     pub created_at: u64,
     pub reported_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<NodeBuild>,
     pub load: Load,
 }
 
@@ -165,6 +213,47 @@ pub enum NodePolicyChange {
 }
 
 impl<R: Store, E: Environment> Authority<R, E> {
+    /// Lists non-disabled enrolled nodes with lightweight heartbeat status for
+    /// stateless community Gossip sampling, without serializing full load bodies.
+    ///
+    /// # Errors
+    /// Requires a live administrator session and readable node records.
+    pub fn community_seeds(&self, session: &str) -> Result<Vec<SeedCandidate>> {
+        self.require_admin(session)?;
+        let now = self.environment.now();
+        let mut nodes = Vec::new();
+        for (_, value) in self.store.scan("node/", None)? {
+            let node: Node = serde_json::from_str(&value)?;
+            if node.state != NodeState::Disabled {
+                nodes.push(node);
+            }
+        }
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let loads: BTreeMap<_, _> = self.store.scan("node-load/", None)?.into_iter().collect();
+        let mut seeds = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let reported_at = loads
+                .get(&key("node-load", &node.key))
+                .map(|raw| serde_json::from_str::<LoadReceipt>(raw).map(|r| r.reported_at))
+                .transpose()?;
+            let stale = reported_at
+                .is_some_and(|reported| now.saturating_sub(reported) > REPORT_STALE_SECONDS);
+            seeds.push(SeedCandidate {
+                alias: node.spec.alias,
+                relay: node.spec.relay,
+                state: node.state,
+                heartbeat: SeedHeartbeat::from_report(reported_at.is_some(), stale),
+            });
+        }
+        tracing::debug!(
+            event = "authority_community_seeds_listed",
+            count = seeds.len()
+        );
+        Ok(seeds)
+    }
+
     /// # Errors
     /// Requires a live administrator session and readable node records.
     pub fn nodes(&self, session: &str, after: Option<[u8; 32]>) -> Result<NodePage> {

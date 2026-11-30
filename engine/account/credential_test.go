@@ -108,7 +108,7 @@ func otherAccount(t *testing.T, config Config, first session) session {
 	payload, err := cbor.Marshal([]any{
 		1, generation.Issuer[:], generation.Number, second.Account[:], second.Credential[:],
 		uint64(config.Now().Unix()), second.ExpiresAt, "official",
-		[]uint64{entitlement.Version, entitlement.Day, entitlement.ValidUntil, entitlement.RemainingBytes},
+		[]uint64{entitlement.Version, entitlement.Day, entitlement.ValidUntil, entitlement.RemainingBytes, entitlement.RemainingPrioritySeconds},
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -1,4 +1,4 @@
-//! Two-tier hierarchical fair queueing. The host owns time, pacing and writer slots.
+//! Hierarchical fair queueing. The host owns time, pacing and writer slots.
 //!
 //! Owner traffic strictly preempts public traffic. Public classes share capacity
 //! through class-level weighted fair queueing, then distribute each class's share
@@ -9,11 +9,10 @@ use core::cmp::Reverse;
 
 /// Relative virtual-time cost per forwarded byte for public classes.
 ///
-/// A 19:1 ratio keeps ~95% of contended public capacity for `Standard` while
-/// leaving ~5% for `Lowest` so small E2E handshakes, browsing and P2P signaling
-/// pass promptly without starving or enabling per-session Sybil amplification.
-pub const STANDARD_WEIGHT_COST: u128 = 1;
-pub const LOWEST_WEIGHT_COST: u128 = 19;
+/// Lowest's penalty still lets a 2 KiB signaling frame precede a 64 KiB priority frame.
+pub const PRIORITY_WEIGHT_COST: u128 = 1;
+pub const STANDARD_WEIGHT_COST: u128 = 6;
+pub const LOWEST_WEIGHT_COST: u128 = 30;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Demand {
@@ -24,16 +23,18 @@ pub struct Demand {
 
 #[derive(Clone, Copy)]
 enum PublicClass {
+    Priority,
     Standard,
     Lowest,
 }
 
 impl PublicClass {
-    const ALL: [Self; 2] = [Self::Standard, Self::Lowest];
+    const ALL: [Self; 3] = [Self::Priority, Self::Standard, Self::Lowest];
 
     const fn from_class(class: Class) -> Option<Self> {
         match class {
             Class::Owner => None,
+            Class::Priority => Some(Self::Priority),
             Class::Standard => Some(Self::Standard),
             Class::Lowest => Some(Self::Lowest),
         }
@@ -41,6 +42,7 @@ impl PublicClass {
 
     const fn class(self) -> Class {
         match self {
+            Self::Priority => Class::Priority,
             Self::Standard => Class::Standard,
             Self::Lowest => Class::Lowest,
         }
@@ -48,6 +50,7 @@ impl PublicClass {
 
     const fn weight_cost(self) -> u128 {
         match self {
+            Self::Priority => PRIORITY_WEIGHT_COST,
             Self::Standard => STANDARD_WEIGHT_COST,
             Self::Lowest => LOWEST_WEIGHT_COST,
         }
@@ -99,6 +102,7 @@ pub struct Scheduler<K> {
     sessions: BTreeMap<K, Session>,
     principals: BTreeMap<Principal, Account<K>>,
     owner: ClassQueue,
+    priority: ClassQueue,
     standard: ClassQueue,
     lowest: ClassQueue,
     public_clock: u128,
@@ -117,6 +121,7 @@ impl<K: Copy + Ord> Scheduler<K> {
             sessions: BTreeMap::new(),
             principals: BTreeMap::new(),
             owner: ClassQueue::new(),
+            priority: ClassQueue::new(),
             standard: ClassQueue::new(),
             lowest: ClassQueue::new(),
             public_clock: 0,
@@ -129,6 +134,7 @@ impl<K: Copy + Ord> Scheduler<K> {
     const fn queue(&self, class: Class) -> &ClassQueue {
         match class {
             Class::Owner => &self.owner,
+            Class::Priority => &self.priority,
             Class::Standard => &self.standard,
             Class::Lowest => &self.lowest,
         }
@@ -137,6 +143,7 @@ impl<K: Copy + Ord> Scheduler<K> {
     const fn queue_mut(&mut self, class: Class) -> &mut ClassQueue {
         match class {
             Class::Owner => &mut self.owner,
+            Class::Priority => &mut self.priority,
             Class::Standard => &mut self.standard,
             Class::Lowest => &mut self.lowest,
         }

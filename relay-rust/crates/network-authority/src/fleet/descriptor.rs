@@ -1,22 +1,12 @@
-use super::{
-    signature::verify_bytes,
-    topology::{Role, public_key, public_origin, stun_host},
-};
+use super::topology::{Role, public_origin, stun_host};
 use crate::{DiscoveryFailure, Zone};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fmt;
-use windshare_relay_access::{
-    descriptor::{
-        DESCRIPTOR_VERSION, InvariantError, NODE_IDENTITY_DOMAIN, NODE_PLATFORM_NATIVE, Purpose,
-        validate_service_invariants,
-    },
-    trust,
+use windshare_relay_access::descriptor::{
+    Authority, Envelope, MAX_DESCRIPTOR_BYTES, Purpose, VerificationError, VerifiedDescriptor,
 };
 
-pub const MAX_DESCRIPTOR: usize = 16 * 1024;
-const MAX_DESCRIPTOR_LIFETIME_SECONDS: u64 = Purpose::Live.lifetime();
+pub const MAX_DESCRIPTOR: usize = MAX_DESCRIPTOR_BYTES;
 const BYTES_PER_MBPS: u64 = 125_000;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -51,41 +41,6 @@ impl fmt::Display for DescriptorError {
 }
 impl std::error::Error for DescriptorError {}
 
-#[derive(Deserialize)]
-struct Envelope {
-    version: u8,
-    descriptor: String,
-    signature: String,
-}
-#[derive(Deserialize)]
-struct Services {
-    relay: bool,
-    stun: bool,
-}
-#[derive(Deserialize)]
-struct Authority {
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    issuer: String,
-}
-#[derive(Deserialize)]
-struct Descriptor {
-    authority: Option<Authority>,
-    platform: String,
-    version: u8,
-    node_id: String,
-    node_key: String,
-    relay_endpoint: String,
-    services: Services,
-    public_relay: windshare_relay_access::descriptor::PublicRelay,
-    stun: Vec<String>,
-    zone: Zone,
-    region: String,
-    public_capacity_bytes_per_second: Option<u64>,
-    issued_at: u64,
-    expires_at: u64,
-}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Discovery {
     pub node_key: String,
@@ -97,7 +52,29 @@ pub struct Discovery {
     pub capacity_mbps: Option<u32>,
 }
 
-fn decode_verified(bytes: &[u8]) -> Result<(Descriptor, [u8; 32]), DescriptorError> {
+fn map_verification_error(error: VerificationError) -> DescriptorError {
+    match error {
+        VerificationError::Expired { .. }
+        | VerificationError::IssuedInFuture { .. }
+        | VerificationError::LifetimeOutOfBounds { .. } => {
+            DescriptorError::expired(error.to_string())
+        }
+        VerificationError::NodeIdMismatch | VerificationError::ServiceInvariant(_) => {
+            DescriptorError::mismatch(error.to_string())
+        }
+        VerificationError::OversizedEnvelope
+        | VerificationError::UnsupportedEnvelopeVersion(_)
+        | VerificationError::InvalidSignatureWidth
+        | VerificationError::InvalidPayloadEncoding
+        | VerificationError::InvalidPayloadJson
+        | VerificationError::InvalidNodeKey
+        | VerificationError::InvalidSignature
+        | VerificationError::UnsupportedPayloadVersion(_)
+        | VerificationError::UnsupportedPlatform => DescriptorError::invalid(error.to_string()),
+    }
+}
+
+fn decode_verified(bytes: &[u8], now: u64) -> Result<VerifiedDescriptor, DescriptorError> {
     if bytes.len() > MAX_DESCRIPTOR {
         return Err(DescriptorError::invalid(format!(
             "descriptor exceeds {MAX_DESCRIPTOR} bytes"
@@ -105,55 +82,12 @@ fn decode_verified(bytes: &[u8]) -> Result<(Descriptor, [u8; 32]), DescriptorErr
     }
     let envelope: Envelope = serde_json::from_slice(bytes)
         .map_err(|error| DescriptorError::invalid(format!("malformed descriptor JSON: {error}")))?;
-    if envelope.version != DESCRIPTOR_VERSION {
-        return Err(DescriptorError::invalid(format!(
-            "unsupported descriptor envelope version {}",
-            envelope.version
-        )));
-    }
-    let payload = B64.decode(envelope.descriptor).map_err(|error| {
-        DescriptorError::invalid(format!("invalid descriptor base64 payload: {error}"))
-    })?;
-    let value: Descriptor = serde_json::from_slice(&payload).map_err(|error| {
-        DescriptorError::invalid(format!("malformed descriptor payload JSON: {error}"))
-    })?;
-    verify_bytes(
-        &value.node_key,
-        Purpose::Live.domain(),
-        &payload,
-        &envelope.signature,
-    )
-    .map_err(|error| {
-        DescriptorError::invalid(format!("descriptor signature verification failed: {error}"))
-    })?;
-    if value.version != DESCRIPTOR_VERSION {
-        return Err(DescriptorError::invalid(format!(
-            "unsupported descriptor payload version {}",
-            value.version
-        )));
-    }
-    if value.platform != NODE_PLATFORM_NATIVE {
-        return Err(DescriptorError::invalid("unsupported node platform"));
-    }
-    let key = public_key(&value.node_key)
-        .map_err(|error| DescriptorError::invalid(format!("invalid node_key: {error}")))?;
-    Ok((value, key))
+    envelope
+        .verify(Purpose::Live, now)
+        .map_err(map_verification_error)
 }
 
-fn validate_identity_and_endpoint(
-    origin: &str,
-    value: &Descriptor,
-    key: &[u8; 32],
-) -> Result<(), DescriptorError> {
-    let mut digest = Sha256::new();
-    digest.update(NODE_IDENTITY_DOMAIN);
-    digest.update(key);
-    let expected_node_id = B64.encode(digest.finalize());
-    if value.node_id != expected_node_id {
-        return Err(DescriptorError::mismatch(
-            "descriptor node_id does not match node_key",
-        ));
-    }
+fn validate_endpoint(origin: &str, value: &VerifiedDescriptor) -> Result<(), DescriptorError> {
     let host = origin
         .strip_prefix("https://")
         .ok_or_else(|| DescriptorError::new(DiscoveryFailure::InvalidUrl, "non-HTTPS origin"))?;
@@ -167,48 +101,10 @@ fn validate_identity_and_endpoint(
     Ok(())
 }
 
-fn validate_freshness(value: &Descriptor, now: u64) -> Result<(), DescriptorError> {
-    if value.expires_at <= now {
-        return Err(DescriptorError::expired(format!(
-            "descriptor expired at {} (authority time {now})",
-            value.expires_at
-        )));
-    }
-    if value.issued_at > now.saturating_add(trust::CLOCK_SKEW) {
-        return Err(DescriptorError::expired(format!(
-            "descriptor issued_at {} exceeds authority clock skew (authority time {now})",
-            value.issued_at
-        )));
-    }
-    if value.expires_at <= value.issued_at
-        || value.expires_at - value.issued_at > MAX_DESCRIPTOR_LIFETIME_SECONDS
-    {
-        return Err(DescriptorError::expired(format!(
-            "descriptor lifetime {}..{} is out of bounds",
-            value.issued_at, value.expires_at
-        )));
-    }
-    Ok(())
-}
-
 fn validate_services(
     origin: &str,
-    value: &Descriptor,
+    value: &VerifiedDescriptor,
 ) -> Result<(Vec<Role>, Vec<String>), DescriptorError> {
-    validate_service_invariants(
-        value.services.relay,
-        value.services.stun,
-        value.stun.len(),
-        value.public_relay,
-    )
-    .map_err(|error| match error {
-        InvariantError::EnabledWithoutRelayService => {
-            DescriptorError::mismatch("enabled public relay requires the relay service")
-        }
-        InvariantError::TooManyStunUrls | InvariantError::StunServiceWithoutUrls => {
-            DescriptorError::mismatch("descriptor STUN URL count does not match declared services")
-        }
-    })?;
     let mut roles = Vec::new();
     if value.services.relay {
         roles.push(Role::Relay);
@@ -307,9 +203,10 @@ pub fn inspect(
 ) -> Result<Discovery, DescriptorError> {
     let origin = public_origin(origin)
         .map_err(|_| DescriptorError::new(DiscoveryFailure::InvalidUrl, "invalid public origin"))?;
-    let (value, key) = decode_verified(bytes)?;
-    validate_identity_and_endpoint(&origin, &value, &key)?;
-    validate_freshness(&value, now)?;
+    let value = decode_verified(bytes, now)?;
+    let zone = Zone::parse(&value.zone)
+        .ok_or_else(|| DescriptorError::invalid("unsupported descriptor zone"))?;
+    validate_endpoint(&origin, &value)?;
     if !matches_authority(value.authority.as_ref(), issuer, authority_origins) {
         return Err(DescriptorError::new(
             DiscoveryFailure::AuthorityMismatch,
@@ -319,13 +216,14 @@ pub fn inspect(
     let (roles, stun) = validate_services(&origin, &value)?;
     let capacity_mbps = value
         .public_capacity_bytes_per_second
+        .filter(|&bytes| bytes > 0)
         .and_then(|n| u32::try_from(n.div_ceil(BYTES_PER_MBPS)).ok());
     Ok(Discovery {
         node_key: value.node_key,
         relay: origin,
         roles,
         stun,
-        zone: value.zone,
+        zone,
         region: value.region,
         capacity_mbps,
     })

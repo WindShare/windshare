@@ -4,6 +4,10 @@ services:
     build:
       context: ../..
       dockerfile: deploy/wsrelay/Dockerfile
+      args:
+        WINDSHARE_BUILD_RELEASE: ${WINDSHARE_BUILD_RELEASE:-}
+        WINDSHARE_BUILD_COMMIT: ${WINDSHARE_BUILD_COMMIT:-}
+        WINDSHARE_BUILD_DIRTY: ${WINDSHARE_BUILD_DIRTY:-}
     # Mount the config directory rather than a single file so atomic edits
     # (vim, sed -i, mv) remain visible to wsrelay's hot-reload loop.
     command: ["--config", "/config/node.json"]

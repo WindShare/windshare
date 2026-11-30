@@ -128,6 +128,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
                         &key("retired-node", &node.key),
                         &node.policy(),
                     )?;
+                    // Retain `usage-cursor/<node>` alongside `retired-node/<node>` so
+                    // re-enrolling the same node key preserves monotonic usage sequences.
                     self.store.delete(&record)?;
                     self.store.delete(&key("node-load", &node.key))?;
                     tracing::info!(event="node_removed", %operation_id, node_id=%cmd.node_key, early_cutoff);
