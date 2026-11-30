@@ -87,6 +87,10 @@ const (
 	ShapeFallbackDepthBudget
 	ShapeFallbackDirectoryRequestBudget
 	ShapeFallbackUnsupportedRuleProof
+	// ShapeFallbackUnresolvedTarget falls back when at least one requested
+	// catalog-path target matched and another was unresolved, or when an
+	// opaque-node selection has any unresolved target. Completely unmatched
+	// catalog-path selections within budget return *UnmatchedSelectionError.
 	ShapeFallbackUnresolvedTarget
 	ShapeFallbackIncompleteGeneration
 )

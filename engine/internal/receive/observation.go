@@ -140,10 +140,11 @@ func (o getObservation) failLocal(code stepOutcome, local LocalFailure, cause er
 	o.mu.Unlock()
 	return code
 }
-func (o getObservation) failCode(code stepOutcome, failure FailureCode) stepOutcome {
+func (o getObservation) failCode(code stepOutcome, failure FailureCode, cause error) stepOutcome {
 	o.mu.Lock()
 	o.localFailure = LocalFailureNone
 	o.failureCode = failure
+	o.failure = cause
 	o.mu.Unlock()
 	return code
 }

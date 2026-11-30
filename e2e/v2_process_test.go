@@ -416,34 +416,39 @@ func TestLongV2ProcessProgressiveCatalogConcurrentReceiversAndSelection(t *testi
 	if err := os.MkdirAll(filepath.Join(unmatchedOutput, v2DefaultResultFolder), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, missingPath := range []string{
-		"missing-root",
-		"tree/missing.txt",
-		"tree/nested/missing.txt",
-		"tree/nested/a.txt/sub",
+	for _, missingPaths := range [][]string{
+		{"missing-root", "tree/missing.txt", "tree/nested/missing.txt", "tree/nested/a.txt/sub"},
+		{"tree/nested/missing.txt"},
 	} {
+		args := []string{"get", shareLink, "-o", unmatchedOutput}
+		for _, path := range missingPaths {
+			args = append(args, "--only", path)
+		}
 		unmatched := startTracedV2Process(
-			t, scenario, v2GetCommandComponent, binaries.wind,
-			"get", shareLink, "-o", unmatchedOutput, "--only", missingPath,
+			t, scenario, v2GetCommandComponent, binaries.wind, args...,
 		)
 		unmatched.forbidStderr(capabilitySecrets...)
-		unmatched.forbidUserTrace(slices.Concat(capabilitySecrets, []string{root, missingPath, unmatchedOutput})...)
+		unmatched.forbidUserTrace(slices.Concat(capabilitySecrets, []string{root, unmatchedOutput}, missingPaths)...)
 		result, err := unmatched.waitResultWithin(t, v2ProcessTimeout)
 		if cleanErr := testprocess.RequireClean(result, err); cleanErr != nil || *result.ExitCode != v2UsageExitCode {
-			t.Fatalf("unmatched receiver (%s): clean=%v result=%+v stdout=%q stderr=%q",
-				missingPath, cleanErr, result, unmatched.stdout.String(), unmatched.stderr.String())
+			t.Fatalf("unmatched receiver (%q): clean=%v result=%+v stdout=%q stderr=%q",
+				missingPaths, cleanErr, result, unmatched.stdout.String(), unmatched.stderr.String())
 		}
 		stderrText := unmatched.stderr.String()
 		if !strings.Contains(stderrText, "Not found in this share:") ||
-			!strings.Contains(stderrText, fmt.Sprintf(`--only %q`, missingPath)) ||
 			strings.Contains(stderrText, "Download finished partially") ||
 			strings.Contains(stderrText, "Saved partials") {
-			t.Fatalf("unmatched receiver (%s) stderr=%q", missingPath, stderrText)
+			t.Fatalf("unmatched receiver (%q) stderr=%q", missingPaths, stderrText)
 		}
-		assertV2UnmatchedSelectionTrace(t, unmatched, 1)
+		for _, path := range missingPaths {
+			if !strings.Contains(stderrText, fmt.Sprintf(`--only %q`, path)) {
+				t.Fatalf("unmatched receiver (%q) stderr=%q missing %q", missingPaths, stderrText, path)
+			}
+		}
+		assertV2UnmatchedSelectionTrace(t, unmatched, uint64(len(missingPaths)))
 		assertV2OutputInventory(t, unmatchedOutput, map[string]bool{v2DefaultResultFolder: true})
 		if _, err := os.Lstat(filepath.Join(unmatchedOutput, v2OutputControlDirectory)); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("unmatched selection (%s) created control dir: %v", missingPath, err)
+			t.Fatalf("unmatched selection (%q) created control dir: %v", missingPaths, err)
 		}
 	}
 

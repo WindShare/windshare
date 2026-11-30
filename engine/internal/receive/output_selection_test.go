@@ -17,6 +17,7 @@ import (
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
@@ -197,12 +198,28 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 	}
 
 	// A cleanup error takes precedence and must not report missing selection paths
-	// on either preparation or transfer settlement.
+	// on preparation settlement, transfer settlement, or deferred authority close.
 	cleanupSettled := settlePreparationFailure(step, failure, nil, errors.New("cleanup failed"))
 	if cleanupSettled.FailureClass != task.FailureLocal ||
 		cleanupSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
 		cleanupSettled.Value.MissingSelectionPaths != nil {
 		t.Fatalf("cleanupSettled=%+v", cleanupSettled)
+	}
+	closeErr := errors.New("authority close failed")
+	authorityCloseSettled := runOperation(ctx, Request{
+		Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+		Connectivity: ConnectivityRelayOnly,
+		Only:         []string{"missing-root"},
+		Destination:  outDir,
+	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		retained.authority = &failedOutputAuthority{closeErr: closeErr}
+		return settlePreparationFailure(step, failure, nil, nil)
+	})
+	if !errors.Is(authorityCloseSettled.CleanupError, closeErr) ||
+		authorityCloseSettled.FailureClass != task.FailureLocal ||
+		authorityCloseSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
+		authorityCloseSettled.Value.MissingSelectionPaths != nil {
+		t.Fatalf("authorityCloseSettled=%+v", authorityCloseSettled)
 	}
 	transferCleanupSettled, err := Settle(SettlementInput{
 		Result: transfer.JobResult{
@@ -218,17 +235,59 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		t.Fatalf("transferCleanupSettled=%+v err=%v", transferCleanupSettled, err)
 	}
 
-	// Failure setters on observationState must clear mutually exclusive discriminants.
-	observation.failCode(stepLocalFailure, FailureOutputOwnership)
-	if snap := observation.failureSnapshot(); snap.Local != LocalFailureNone || snap.Code != FailureOutputOwnership {
-		t.Fatalf("failCode retained stale local failure: %+v", snap)
+	// Transfer settlement only exposes MissingSelectionPaths when discovery proves
+	// absence, and keeps it when source drift coexists with proved absence.
+	for _, unproved := range []transfer.JobResult{
+		{
+			Outcome:                    transfer.DirectTreeOutcomePaused,
+			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
+			MissingSelectionPaths:      []string{"missing-root"},
+			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
+		},
+		{
+			Outcome:                    transfer.DirectTreeOutcomePartial,
+			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
+			MissingSelectionPaths:      []string{"missing-root"},
+			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: false},
+		},
+	} {
+		settled, settleErr := Settle(SettlementInput{Result: unproved})
+		if settleErr != nil || settled.Value.MissingSelectionPaths != nil {
+			t.Fatalf("unproved missing selection leaked paths: settled=%+v err=%v", settled, settleErr)
+		}
+	}
+	driftFault, err := transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	driftWithMissing, err := Settle(SettlementInput{
+		Result: transfer.JobResult{
+			Outcome:                    transfer.DirectTreeOutcomePartial,
+			SourceDriftFault:           driftFault,
+			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
+			MissingSelectionPaths:      []string{"missing-root"},
+			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
+		},
+	})
+	if err != nil || driftWithMissing.Value.Recovery.Reason != RecoverySelectionMissing ||
+		!slices.Equal(driftWithMissing.Value.MissingSelectionPaths, []string{"missing-root"}) {
+		t.Fatalf("driftWithMissing=%+v err=%v", driftWithMissing, err)
+	}
+
+	// Failure setters on observationState must replace mutually exclusive fields
+	// and Cause atomically so no stale state leaks across steps.
+	ownershipErr := errors.New("ownership")
+	observation.failCode(stepLocalFailure, FailureOutputOwnership, ownershipErr)
+	if snap := observation.failureSnapshot(); snap.Local != LocalFailureNone || snap.Code != FailureOutputOwnership || snap.Cause != ownershipErr {
+		t.Fatalf("failCode retained stale failure fields: %+v", snap)
 	}
 	observation.failLocal(stepInvalidRequest, LocalSelectionMissing, resolveErr)
-	if snap := observation.failureSnapshot(); snap.Local != LocalSelectionMissing || snap.Code != 0 {
+	if snap := observation.failureSnapshot(); snap.Local != LocalSelectionMissing || snap.Code != 0 || snap.Cause != resolveErr {
 		t.Fatalf("failLocal retained stale failure code: %+v", snap)
 	}
-	observation.fail(stepLocalFailure, errors.New("plain"))
-	if snap := observation.failureSnapshot(); snap.Local != LocalFailureNone || snap.Code != 0 {
+	plainErr := errors.New("plain")
+	observation.fail(stepLocalFailure, plainErr)
+	if snap := observation.failureSnapshot(); snap.Local != LocalFailureNone || snap.Code != 0 || snap.Cause != plainErr {
 		t.Fatalf("fail retained stale discriminants: %+v", snap)
 	}
 }

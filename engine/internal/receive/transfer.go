@@ -277,7 +277,7 @@ func (a *runner) prepareGetConnectivity(ctx context.Context, request preparedReq
 	execution.peer = peer
 	if err != nil {
 		if errors.Is(err, errReceiverP2PPathUnavailable) {
-			observation.failCode(stepNetworkFailure, FailurePeerNegotiation)
+			observation.failCode(stepNetworkFailure, FailurePeerNegotiation, err)
 			execution.CloseWithReason(ReceiverLocalStopRuntimeSessionFailure)
 			return nil, stepNetworkFailure
 		}
@@ -514,29 +514,30 @@ func currentProtocolSessionID(
 
 func reportGetOutputAdmissionFailure(observation getObservation, err error) stepOutcome {
 	if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](err); ok && unmatched != nil {
-		record := diagnostics.New("receive.selection_unmatched", diagnostics.Fields{
-			"missing_selection_count": diagnostics.Uint(uint64(len(unmatched.MissingPaths()))),
-		})
-		if !observation.session.IsZero() {
-			record = record.Correlate(diagnostics.Fields{
-				"protocol_session_id": diagnostics.Identity(observation.session[:]),
+		if observation.control.Diagnostics.Enabled() {
+			record := diagnostics.New("receive.selection_unmatched", diagnostics.Fields{
+				"missing_selection_count": diagnostics.Uint(uint64(len(unmatched.MissingPaths()))),
 			})
+			if !observation.session.IsZero() {
+				record = record.Correlate(diagnostics.Fields{
+					"protocol_session_id": diagnostics.Identity(observation.session[:]),
+				})
+			}
+			observation.control.Diagnostics.Emit(record)
 		}
-		observation.control.Diagnostics.Emit(record)
 		return observation.failLocal(stepInvalidRequest, LocalSelectionMissing, err)
 	}
-	observation.fail(stepLocalFailure, err)
 	switch {
 	case errors.Is(err, ErrRetainedOutputMissing):
-		return observation.failCode(stepLocalFailure, FailureRetainedOutputMissing)
+		return observation.failCode(stepLocalFailure, FailureRetainedOutputMissing, err)
 	case errors.Is(err, errGetOutputOperationAlreadyRunning):
-		return observation.failCode(stepLocalFailure, FailureOutputOperationAlreadyRunning)
+		return observation.failCode(stepLocalFailure, FailureOutputOperationAlreadyRunning, err)
 	case errors.Is(err, errGetOutputOperationNeedsAttention):
-		return observation.failCode(stepLocalFailure, FailureOutputNeedsAttention)
+		return observation.failCode(stepLocalFailure, FailureOutputNeedsAttention, err)
 	case errors.Is(err, errGetOutputOperationAmbiguous):
-		return observation.failCode(stepLocalFailure, FailureOutputOwnership)
+		return observation.failCode(stepLocalFailure, FailureOutputOwnership, err)
 	case errors.Is(err, errGetOutputReservationContract), errors.Is(err, errGetOutputAdapterContract):
-		return observation.failCode(stepLocalFailure, FailureOutputContract)
+		return observation.failCode(stepLocalFailure, FailureOutputContract, err)
 	default:
 		if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok && boundary != nil &&
 			isTerminalSessionFault(boundary.Fault()) {

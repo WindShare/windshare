@@ -80,9 +80,9 @@ type Result struct {
 	OutputAttention recovery.AttentionReason
 	Recovery        RecoveryOutcome
 	// MissingSelectionPaths is the authoritative consumer-facing list of
-	// unmatched --only catalog paths, populated for both construction-time
-	// rejection (where Transfer is zero) and transfer-time discovery, and
-	// omitted when a cleanup failure takes precedence.
+	// unmatched --only catalog paths, populated when selection absence is
+	// proved (construction-time rejection with zero Transfer, or transfer-time
+	// complete discovery) and omitted when a cleanup failure takes precedence.
 	MissingSelectionPaths []string
 	Transfer              transfer.JobResult
 	Operation             receivecontract.OperationID
@@ -233,7 +233,7 @@ func (input SettlementInput) diagnosticCauses() error {
 }
 
 func settledMissingSelectionPaths(r transfer.JobResult, cleanupErr error) []string {
-	if cleanupErr != nil {
+	if cleanupErr != nil || !provesMissingSelection(r) {
 		return nil
 	}
 	return slices.Clone(r.MissingSelectionPaths)
