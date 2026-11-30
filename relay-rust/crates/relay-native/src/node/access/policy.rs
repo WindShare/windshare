@@ -157,10 +157,14 @@ impl Service {
                 _retired: None,
             };
         };
+        let owners_changed = state.policy.owner_principals != prepared.next.policy.owner_principals;
         std::mem::swap(&mut state.policy, &mut prepared.next.policy);
         std::mem::swap(&mut state.authorities, &mut prepared.next.authorities);
         std::mem::swap(&mut state.active_issuers, &mut prepared.next.active_issuers);
         std::mem::swap(&mut state.credentials, &mut prepared.next.credentials);
+        if owners_changed {
+            self.bump_class_revision();
+        }
         drop(state);
 
         PolicyPublication {

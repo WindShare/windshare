@@ -684,3 +684,74 @@ fn self_hosted_contribution_opt_out_keeps_local_service_keys_and_rejects_public_
         })
     ));
 }
+
+#[test]
+fn class_revision_tracks_quota_and_owner_policy_mutations() {
+    let (service, ticket, key, generation, mut policy) = identity();
+    let mut changes = service.changes();
+    let mut rev = service.class_revision();
+
+    let bearer = Bearer::new(&URL_SAFE_NO_PAD.encode(ticket.issue(generation, &key).unwrap()));
+    assert!(matches!(
+        service.authorize(share(1), Some(&bearer), NOW),
+        Authorization::Granted {
+            class: Class::Priority,
+            ..
+        }
+    ));
+    assert!(!changes.has_changed().unwrap());
+    assert!(service.class_revision() > rev);
+    rev = service.class_revision();
+
+    // Replaying the same ticket does not advance quotas and must not bump `class_revision`.
+    assert!(matches!(
+        service.authorize(share(2), Some(&bearer), NOW),
+        Authorization::Granted {
+            class: Class::Priority,
+            ..
+        }
+    ));
+    assert!(!changes.has_changed().unwrap());
+    assert_eq!(service.class_revision(), rev);
+
+    // Restrictions and non-owner policy changes wake share actors without invalidating classes.
+    let mut restrictions = Restrictions {
+        version: 1,
+        ..Restrictions::default()
+    };
+    restrictions.shares.insert(*share(9).as_bytes());
+    assert!(service.restrict(ticket.issuer, restrictions));
+    assert!(changes.has_changed().unwrap());
+    let _ = changes.borrow_and_update();
+    assert_eq!(service.class_revision(), rev);
+
+    policy.anonymous = true;
+    service.configure(policy.clone()).unwrap();
+    assert!(changes.has_changed().unwrap());
+    let _ = changes.borrow_and_update();
+    assert_eq!(service.class_revision(), rev);
+
+    policy.owner_principals.push([7; 16]);
+    service.configure(policy).unwrap();
+    assert!(changes.has_changed().unwrap());
+    let _ = changes.borrow_and_update();
+    assert!(service.class_revision() > rev);
+    rev = service.class_revision();
+
+    // Advancing `quota_day_floor` retires active quotas even with no new quota entries.
+    service
+        .apply_access_update(
+            AccessUpdate {
+                authority: generation.into(),
+                quotas: Vec::new(),
+                quota_day_floor: ticket.entitlement.day + 1,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert!(service.class_revision() > rev);
+    assert_eq!(
+        service.class(ticket.attribution(), NOW),
+        (Class::Lowest, Some(Allowance::Stale))
+    );
+}

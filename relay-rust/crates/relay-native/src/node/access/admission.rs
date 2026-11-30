@@ -266,11 +266,13 @@ impl Service {
             AuthorizedIdentity::Anonymous => {}
             AuthorizedIdentity::Local { entry, .. } => entry.record_use(now.saturating_mul(1000)),
             AuthorizedIdentity::Ticket(ticket) => {
-                state.quotas.advance(
+                if state.quotas.advance(
                     (ticket.issuer, ticket.account),
                     super::Quota::from_snapshot(ticket.entitlement, now),
                     now,
-                );
+                ) {
+                    self.bump_class_revision();
+                }
             }
         }
         let (class, allowance) = state.class(attribution, now);

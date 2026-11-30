@@ -53,7 +53,7 @@ pub(super) struct State {
     writers: BTreeMap<WriterId, Destination>,
     pub(super) pacing: Bandwidth,
     classified: u64,
-    access_revision: u64,
+    class_revision: u64,
     candidates: Candidates,
     episodes: Episodes,
 }
@@ -69,7 +69,7 @@ impl State {
             writers: BTreeMap::new(),
             pacing: Bandwidth::default(),
             classified: 0,
-            access_revision: 0,
+            class_revision: 0,
             candidates: Candidates::default(),
             episodes: Episodes::default(),
         }
@@ -116,11 +116,13 @@ impl State {
         access: &Service,
         second: u64,
     ) -> Vec<(Principal, Class, Class)> {
-        let revision = access.revision();
-        if self.classified == second && self.access_revision == revision {
+        let revision = access.class_revision();
+        if self.classified == second && self.class_revision == revision {
             return Vec::new();
         }
-        access.expire_quotas(second);
+        if self.classified != second {
+            access.expire_quotas(second);
+        }
         let mut reclassified = Vec::new();
         let classify = access.classifier(second);
         for lane in self.lanes.values_mut() {
@@ -131,7 +133,7 @@ impl State {
                 reclassified.push((principal, from, to));
             }
         }
-        self.access_revision = revision;
+        self.class_revision = revision;
         self.classified = second;
         reclassified
     }
