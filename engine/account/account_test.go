@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -264,5 +265,71 @@ func TestStaleEntitlementOmitsRemainingBytesAndResetTime(t *testing.T) {
 	}
 	if encoded, err := json.Marshal(pastMidnight); err != nil || strings.Contains(string(encoded), "reset_at") {
 		t.Fatalf("post-midnight stale snapshot JSON emitted reset_at: err=%v json=%s", err, encoded)
+	}
+}
+
+func TestSnapshotEqualCoversAllSerializedFields(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	base := Snapshot{
+		Active:                   true,
+		State:                    Ready,
+		EmailCodePending:         true,
+		Account:                  "acc-1",
+		Credential:               "cred-1",
+		Username:                 "alice",
+		Profile:                  Profile{Revision: 1, Nickname: Nickname{Value: "Alice", NextChangeAt: 10}, Email: "a@example.com"},
+		PendingEmail:             PendingEmail{Address: "b@example.com", Challenge: Challenge{ID: "ch-1", Mode: "code", Bits: 8, ExpiresAt: 20}},
+		Allowance:                serviceauthority.AllowanceAvailable,
+		RemainingBytes:           1024,
+		RemainingPrioritySeconds: 300,
+		ResetAt:                  now,
+		ValidUntil:               now.Add(time.Hour),
+		TicketExpires:            now.Add(2 * time.Hour),
+		RetryAt:                  now.Add(3 * time.Hour),
+		RegistrationPermille:     500,
+		Reason:                   "ok",
+		StorageErr:               errors.New("first"),
+	}
+	sameWire := base
+	sameWire.StorageErr = errors.New("different non-serialized error")
+	if !base.Equal(sameWire) {
+		t.Fatal("Snapshot.Equal should ignore non-serialized StorageErr")
+	}
+
+	// Verify every JSON-serialized field affects Snapshot.Equal so future
+	// struct additions cannot silently drift from equality comparison.
+	snapshotType := reflect.TypeFor[Snapshot]()
+	mutations := map[string]func(*Snapshot){
+		"Active":                   func(s *Snapshot) { s.Active = !s.Active },
+		"State":                    func(s *Snapshot) { s.State = Denied },
+		"EmailCodePending":         func(s *Snapshot) { s.EmailCodePending = !s.EmailCodePending },
+		"Account":                  func(s *Snapshot) { s.Account = "acc-2" },
+		"Credential":               func(s *Snapshot) { s.Credential = "cred-2" },
+		"Username":                 func(s *Snapshot) { s.Username = "bob" },
+		"Profile":                  func(s *Snapshot) { s.Profile.Revision++ },
+		"PendingEmail":             func(s *Snapshot) { s.PendingEmail.Address = "c@example.com" },
+		"Allowance":                func(s *Snapshot) { s.Allowance = serviceauthority.AllowanceSpent },
+		"RemainingBytes":           func(s *Snapshot) { s.RemainingBytes++ },
+		"RemainingPrioritySeconds": func(s *Snapshot) { s.RemainingPrioritySeconds++ },
+		"ResetAt":                  func(s *Snapshot) { s.ResetAt = s.ResetAt.Add(time.Second) },
+		"ValidUntil":               func(s *Snapshot) { s.ValidUntil = s.ValidUntil.Add(time.Second) },
+		"TicketExpires":            func(s *Snapshot) { s.TicketExpires = s.TicketExpires.Add(time.Second) },
+		"RetryAt":                  func(s *Snapshot) { s.RetryAt = s.RetryAt.Add(time.Second) },
+		"RegistrationPermille":     func(s *Snapshot) { s.RegistrationPermille++ },
+		"Reason":                   func(s *Snapshot) { s.Reason = "changed" },
+	}
+	for field := range snapshotType.Fields() {
+		if field.Tag.Get("json") == "-" {
+			continue
+		}
+		mutate, ok := mutations[field.Name]
+		if !ok {
+			t.Fatalf("serialized Snapshot field %q missing from TestSnapshotEqualCoversAllSerializedFields", field.Name)
+		}
+		changed := base
+		mutate(&changed)
+		if base.Equal(changed) {
+			t.Fatalf("Snapshot.Equal ignored change to field %q", field.Name)
+		}
 	}
 }

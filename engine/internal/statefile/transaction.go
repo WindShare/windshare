@@ -147,11 +147,17 @@ func (tx *Transaction) Read(name string) ([]byte, error) {
 }
 
 func (tx *Transaction) Operations() ([]string, error) {
-	entries, err := os.ReadDir(filepath.Join(StateDirectory(tx.path), "setup"))
+	setupDir := filepath.Join(StateDirectory(tx.path), "setup")
+	entries, err := os.ReadDir(setupDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
+		// Match Windows when an ancestor (.state) is not a directory: no
+		// pending setup records exist, while writes still report ErrParentNotDirectory.
+		if parentNotDirectory(setupDir) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var names []string
@@ -237,7 +243,10 @@ func (tx *Transaction) commit(ctx context.Context) error {
 func (tx *Transaction) recover(ctx context.Context) error {
 	path := filepath.Join(StateDirectory(tx.path), commitName)
 	file, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || isNotDirError(err) {
+		// When only the .state sidecar path is a non-directory on Unix, no
+		// pending commit exists; match Windows so sidecar accesses report
+		// ErrParentNotDirectory on the path they actually touch.
 		return nil
 	}
 	if err != nil {

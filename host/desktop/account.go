@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"time"
 
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -39,6 +40,17 @@ type AccountOperation struct {
 
 func (view *AccountView) busy() bool {
 	return view != nil && view.Operation != nil && view.Operation.State == "running"
+}
+
+func accountViewEqual(left, right *AccountView) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return left.ResetLocal == right.ResetLocal &&
+		left.NicknameChangeLocal == right.NicknameChangeLocal &&
+		left.Account.Equal(right.Account) &&
+		reflect.DeepEqual(left.Operation, right.Operation) &&
+		reflect.DeepEqual(left.ConfigFailure, right.ConfigFailure)
 }
 
 type officialAuthorizationGrant struct {
@@ -153,6 +165,7 @@ func (a *Application) syncAccountLocked() <-chan struct{} {
 		// WINDSHARE_CONFIG_FILE), never local .account.json storage PathErrors.
 		view.ConfigFailure = configFailure("account_storage_error", status.StorageErr)
 	}
+	view.Account.StorageErr = nil
 	a.accountView = &view
 	return changed
 }
