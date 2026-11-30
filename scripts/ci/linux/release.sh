@@ -177,9 +177,9 @@ if [ "$run_verify" = true ]; then
   bash scripts/ci/release-environment.tests.sh
 
   echo "-- GOWORK=off go vet release helper"
-  go vet ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula
+  go vet ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula ./scripts/ci/_windstamp
   echo "-- GOWORK=off go test release helper"
-  go test -count=1 ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula
+  go test -count=1 ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula ./scripts/ci/_windstamp
   # Helper tests are allowed to execute code, so re-prove the verifier checkout
   # before compiling the archive builder that supplies release evidence.
   windshare_assert_exact_release_checkout "$repository_root" "$release_commit"

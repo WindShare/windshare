@@ -9,11 +9,15 @@ import (
 	"github.com/windshare/windshare/engine/relaysetup"
 )
 
-func (app *App) defaultFrontend() string {
-	if network := app.engineConfig.Network; network != nil {
-		return network.LinkHost
+func (app *App) defaultFrontend() (string, error) {
+	network, err := app.ensureNetwork()
+	if err != nil {
+		return "", err
 	}
-	return "default receiver website"
+	if network != nil {
+		return network.LinkHost, nil
+	}
+	return "default receiver website", nil
 }
 
 func relayEnabledLabel(enabled bool) string {
@@ -80,7 +84,11 @@ func (app *App) relayPreferences(ctx context.Context, args []string) int {
 	if err != nil {
 		return app.writeRelaySetupFailure(err)
 	}
-	view := saved.Preferences(app.defaultFrontend())
+	frontend, err := app.defaultFrontend()
+	if err != nil {
+		return app.writeRelaySetupFailure(err)
+	}
+	view := saved.Preferences(frontend)
 	app.writeCompleteLine("Relay mode: %s. Share website: %s", view.Mode, view.Frontend)
 	switch {
 	case view.Mode == relayconfig.Automatic:

@@ -16,6 +16,7 @@ const staleInstallerBinary = "STALE_UNTRACKED_BINARY"
 
 type installerPlatform struct {
 	name, shell, script, binary string
+	powershell                  bool
 }
 
 func TestInstallersSourceAuthority(t *testing.T) {
@@ -124,7 +125,7 @@ func TestInstallersStampGitBuildIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	platforms := availableInstallerPlatforms(t)
+	platforms := stampingInstallerPlatforms(t)
 
 	for _, platform := range platforms {
 		t.Run(platform.name, func(t *testing.T) {
@@ -134,45 +135,24 @@ func TestInstallersStampGitBuildIdentity(t *testing.T) {
 				tags        []string
 				dirty       bool
 				nestedInGit bool
-				wantRelease string
-				wantCommit  bool
-				wantDirty   string
+				wantLine    func(sha string) string
 			}{
 				{
-					name:        "clean canonical release tag",
-					tags:        []string{"v0.1.8"},
-					wantRelease: "v0.1.8",
-					wantCommit:  true,
-					wantDirty:   "false",
+					name:     "clean canonical release tag",
+					tags:     []string{"v0.1.8"},
+					wantLine: func(sha string) string { return "wind v0.1.8 (" + sha + ")" },
 				},
 				{
-					name:       "clean untagged commit",
-					wantCommit: true,
-					wantDirty:  "false",
-				},
-				{
-					name:       "dirty tagged checkout clears release",
-					tags:       []string{"v0.1.8"},
-					dirty:      true,
-					wantCommit: true,
-					wantDirty:  "true",
-				},
-				{
-					name:       "prerelease and overflow tags are ignored",
-					tags:       []string{"v0.1.8-rc.1", "v01.2.3", "v18446744073709551616.0.0"},
-					wantCommit: true,
-					wantDirty:  "false",
-				},
-				{
-					name:       "multiple canonical tags stay revision-only",
-					tags:       []string{"v0.1.8", "v0.1.9"},
-					wantCommit: true,
-					wantDirty:  "false",
+					name:     "dirty tagged checkout clears release",
+					tags:     []string{"v0.1.8"},
+					dirty:    true,
+					wantLine: func(sha string) string { return "wind " + sha + "-dirty" },
 				},
 				{
 					name:        "extracted source inside enclosing git repo stays unstamped",
 					tags:        []string{"v0.1.8"},
 					nestedInGit: true,
+					wantLine:    func(string) string { return "wind unstamped" },
 				},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -186,16 +166,22 @@ func TestInstallersStampGitBuildIdentity(t *testing.T) {
 					destination := filepath.Join(root, "installed app")
 					state := filepath.Join(root, "private setup state")
 
-					for _, path := range []string{platform.script, "scripts/install/windows/network.psm1"} {
+					// Copy the real _windstamp helper and real internal/buildinfo so
+					// installer tests prove the full end-to-end linker symbol contract.
+					for _, path := range []string{
+						platform.script,
+						"scripts/install/windows/network.psm1",
+						"scripts/ci/_windstamp/main.go",
+						"internal/buildinfo/buildinfo.go",
+					} {
 						content, err := os.ReadFile(filepath.Join(repository, filepath.FromSlash(path)))
 						if err != nil {
 							t.Fatal(err)
 						}
 						writeInstallerFixture(t, source, path, string(content))
 					}
-					writeInstallerFixture(t, source, "go.mod", "module github.com/windshare/windshare\n\ngo 1.23\n")
+					writeInstallerFixture(t, source, "go.mod", "module github.com/windshare/windshare\n\ngo 1.24\n")
 					writeInstallerFixture(t, source, "scripts/ci/_piondeps/main.go", installerCleanVerifierFixture)
-					writeInstallerFixture(t, source, "internal/buildinfo/buildinfo.go", installerBuildInfoFixture)
 					writeInstallerFixture(t, source, "cmd/wind/main.go", installerWindStampFixture)
 
 					if tc.nestedInGit {
@@ -236,18 +222,14 @@ func TestInstallersStampGitBuildIdentity(t *testing.T) {
 					}
 					installed := filepath.Join(destination, platform.binary)
 					command := exec.Command(installed)
-					if platform.name == "posix" {
+					if !platform.powershell {
 						command = exec.Command(platform.shell, "-c", `exec "$1"`, "installer-fixture", filepath.ToSlash(installed))
 					}
 					gotBytes, err := command.CombinedOutput()
 					if err != nil {
 						t.Fatalf("run installed binary: %v\n%s", err, gotBytes)
 					}
-					wantCommit := ""
-					if tc.wantCommit {
-						wantCommit = headSHA
-					}
-					want := "release=" + tc.wantRelease + "|commit=" + wantCommit + "|dirty=" + tc.wantDirty
+					want := tc.wantLine(headSHA)
 					if got := strings.TrimSpace(string(gotBytes)); got != want {
 						t.Fatalf("stamped build = %q, want %q", got, want)
 					}
@@ -265,7 +247,9 @@ func availableInstallerPlatforms(t *testing.T) []installerPlatform {
 		if err != nil {
 			t.Fatal("Windows installer regression requires pwsh:", err)
 		}
-		platforms = append(platforms, installerPlatform{"windows", shell, "scripts/install/windows/install.ps1", "wind.exe"})
+		platforms = append(platforms, installerPlatform{
+			name: "windows", shell: shell, script: "scripts/install/windows/install.ps1", binary: "wind.exe", powershell: true,
+		})
 	}
 	bash, err := exec.LookPath("bash")
 	if runtime.GOOS == "windows" {
@@ -273,11 +257,28 @@ func availableInstallerPlatforms(t *testing.T) []installerPlatform {
 		_, err = os.Stat(bash)
 	}
 	if err == nil {
-		platforms = append(platforms, installerPlatform{"posix", bash, "scripts/install/install.sh", "wind"})
+		platforms = append(platforms, installerPlatform{
+			name: "posix", shell: bash, script: "scripts/install/install.sh", binary: "wind",
+		})
 	} else if runtime.GOOS != "windows" {
 		t.Fatal("POSIX installer regression requires bash:", err)
 	} else {
 		t.Log("POSIX cross-platform regression unavailable on this Windows host:", err)
+	}
+	return platforms
+}
+
+func stampingInstallerPlatforms(t *testing.T) []installerPlatform {
+	t.Helper()
+	platforms := availableInstallerPlatforms(t)
+	if runtime.GOOS == "windows" {
+		// Also verify built-in Windows PowerShell 5.1 so PS7-only APIs cannot break
+		// source installations for users running default powershell.exe.
+		if ps5, err := exec.LookPath("powershell"); err == nil {
+			platforms = append(platforms, installerPlatform{
+				name: "windows-ps5", shell: ps5, script: "scripts/install/windows/install.ps1", binary: "wind.exe", powershell: true,
+			})
+		}
 	}
 	return platforms
 }
@@ -308,21 +309,12 @@ func main() {
 }
 `
 
-const installerBuildInfoFixture = `package buildinfo
-var (
-	release string
-	commit  string
-	dirty   string
-)
-func Summary() string { return "release=" + release + "|commit=" + commit + "|dirty=" + dirty }
-`
-
 const installerWindStampFixture = `package main
 import (
 	"fmt"
 	"github.com/windshare/windshare/internal/buildinfo"
 )
-func main() { fmt.Println(buildinfo.Summary()) }
+func main() { fmt.Println(buildinfo.Current().FormatLine("wind")) }
 `
 
 const installerVerifierFixture = `package main
@@ -339,9 +331,13 @@ func runInstallerFixture(t *testing.T, platform installerPlatform, source, desti
 	ctx, cancel := context.WithTimeout(context.Background(), installerTimeout)
 	defer cancel()
 	arguments := []string{filepath.Join(source, filepath.FromSlash(platform.script)), destination}
-	if platform.name == "windows" {
-		arguments = []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-File", arguments[0],
-			"-Destination", destination, "-StateDirectory", state, "-Firewall", choice}
+	if platform.powershell {
+		arguments = []string{"-NoLogo", "-NoProfile", "-NonInteractive"}
+		if platform.name == "windows-ps5" {
+			arguments = append(arguments, "-ExecutionPolicy", "Bypass")
+		}
+		arguments = append(arguments, "-File", filepath.Join(source, filepath.FromSlash(platform.script)),
+			"-Destination", destination, "-StateDirectory", state, "-Firewall", choice)
 	} else {
 		for i := range arguments {
 			arguments[i] = filepath.ToSlash(arguments[i])

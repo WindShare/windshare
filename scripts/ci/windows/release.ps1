@@ -422,10 +422,10 @@ try {
                 (Join-Path $ciRoot 'release-environment.tests.ps1')
         }
         Invoke-Step 'GOWORK=off go vet release helper' {
-            & $goExecutable vet ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula
+            & $goExecutable vet ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula ./scripts/ci/_windstamp
         }
         Invoke-Step 'GOWORK=off go test release helper' {
-            & $goExecutable test -count=1 ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula
+            & $goExecutable test -count=1 ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula ./scripts/ci/_windstamp
         }
         Invoke-Step 'Windows first-setup contract (fake firewall commands)' {
             & $currentPowerShell -NoLogo -NoProfile -NonInteractive -File ./scripts/install/windows/network.tests.ps1

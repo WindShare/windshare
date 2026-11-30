@@ -148,12 +148,12 @@ func TestParseCLITargetsAndArchiveNames(t *testing.T) {
 }
 
 func TestAssetInputAndBuildEnvironment(t *testing.T) {
-	for _, value := range []string{"", "../v0.1.0", "v0/1", "v1;bad"} {
-		if safeIdentity(value) {
+	for _, value := range []string{"", "../v0.1.0", "v0/1", "v1;bad", "v0.1.0-rc.1", "v01.2.3"} {
+		if isCanonicalReleaseVersion(value) {
 			t.Fatal(value)
 		}
 	}
-	if !safeIdentity("v0.1.0") {
+	if !isCanonicalReleaseVersion("v0.1.0") {
 		t.Fatal("version rejected")
 	}
 	t.Setenv("GOFLAGS", "-overlay=outside.json")
@@ -193,7 +193,17 @@ func TestAssetInputAndBuildEnvironment(t *testing.T) {
 	if err := buildAssets("", "", "", "", "", kindCLI, defaultCLITargets); err == nil {
 		t.Fatal("missing identity accepted")
 	}
-	if err := buildAssets("src", "zip", t.TempDir(), "v0.1.0", "deadbeef", "invalid", defaultCLITargets); err == nil {
+	nonexistentOut := filepath.Join(t.TempDir(), "should-not-be-created")
+	if err := buildAssets("src", "zip", nonexistentOut, "v0.1.0-rc.1", strings.Repeat("a", 40), kindRelay, defaultCLITargets); err == nil {
+		t.Fatal("non-canonical release version accepted")
+	}
+	if _, err := os.Stat(nonexistentOut); !os.IsNotExist(err) {
+		t.Fatalf("invalid release version still created output directory: %v", err)
+	}
+	if err := buildAssets("src", "zip", nonexistentOut, "v0.1.0", "deadbeef", kindRelay, defaultCLITargets); err == nil {
+		t.Fatal("short commit accepted")
+	}
+	if err := buildAssets("src", "zip", nonexistentOut, "v0.1.0", strings.Repeat("a", 40), "invalid", defaultCLITargets); err == nil {
 		t.Fatal("unsupported kind accepted")
 	}
 }

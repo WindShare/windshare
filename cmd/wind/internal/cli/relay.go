@@ -155,7 +155,11 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 	app.writeCompleteLine("Relay saved: %s (%s)", receipt.RelayURL, relayEnabledLabel(receipt.Enabled))
 	front := receipt.FrontURL
 	if front == "" {
-		front = app.defaultFrontend()
+		var err error
+		front, err = app.defaultFrontend()
+		if err != nil {
+			return app.writeRelaySetupFailure(err)
+		}
 	}
 	app.writeCompleteLine("Relay mode: %s. Share website: %s", mode, front)
 	if receipt.OfferedFrontend != "" && receipt.OfferedFrontend != front {

@@ -93,6 +93,10 @@ func TestFromPartsAndParseExplicit(t *testing.T) {
 		if got := info.FormatLine("wind"); got != "wind v0.1.8 ("+sampleCommit+")" {
 			t.Fatalf("FormatLine() = %q", got)
 		}
+		wantLDFlags := "-X " + LinkerPackage + ".release=v0.1.8 -X " + LinkerPackage + ".commit=" + sampleCommit + " -X " + LinkerPackage + ".dirty=false"
+		if got := info.LDFlags(); got != wantLDFlags {
+			t.Fatalf("LDFlags() = %q, want %q", got, wantLDFlags)
+		}
 	})
 
 	t.Run("clean revision build", func(t *testing.T) {
@@ -106,6 +110,10 @@ func TestFromPartsAndParseExplicit(t *testing.T) {
 		}
 		if got := info.FormatLine("wind"); got != "wind "+sampleCommit {
 			t.Fatalf("FormatLine() = %q", got)
+		}
+		wantLDFlags := "-X " + LinkerPackage + ".commit=" + sampleCommit + " -X " + LinkerPackage + ".dirty=false"
+		if got := info.LDFlags(); got != wantLDFlags {
+			t.Fatalf("LDFlags() = %q, want %q", got, wantLDFlags)
 		}
 	})
 
@@ -122,6 +130,10 @@ func TestFromPartsAndParseExplicit(t *testing.T) {
 			if got := info.FormatLine("wind"); got != "wind "+sampleCommit+"-dirty" {
 				t.Fatalf("dirty=%q FormatLine() = %q", flag, got)
 			}
+			wantLDFlags := "-X " + LinkerPackage + ".commit=" + sampleCommit + " -X " + LinkerPackage + ".dirty=true"
+			if got := info.LDFlags(); got != wantLDFlags {
+				t.Fatalf("dirty=%q LDFlags() = %q, want %q", flag, got, wantLDFlags)
+			}
 		}
 	})
 
@@ -133,6 +145,9 @@ func TestFromPartsAndParseExplicit(t *testing.T) {
 		}
 		if info.Kind() != KindUnstamped || info.Stamped() || info.String() != UnstampedLabel {
 			t.Fatalf("unexpected unstamped info: %+v", info)
+		}
+		if got := info.LDFlags(); got != "" {
+			t.Fatalf("unstamped LDFlags() = %q, want empty", got)
 		}
 		if got := info.FormatLine(""); got != UnstampedLabel {
 			t.Fatalf("FormatLine(\"\") = %q", got)

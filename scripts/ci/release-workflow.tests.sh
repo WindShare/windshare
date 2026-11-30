@@ -147,6 +147,7 @@ assert_contains "$linux_gate" '"$install_root/wind" --help'
 assert_contains "$linux_gate" '"$install_root/wind" --version'
 assert_not_contains "$linux_gate" '"$install_root/windshare"'
 assert_contains "$windows_gate" "Join-Path \$cliInstallRoot 'wind.exe'"
+assert_contains "$windows_gate" "& (Join-Path \$cliInstallRoot 'wind.exe') --version"
 assert_not_contains "$windows_gate" "Join-Path \$cliInstallRoot 'windshare.exe'"
 assert_contains "$workflow" 'expected_version="wind $RELEASE_VERSION ($RELEASE_COMMIT_SHA)"'
 

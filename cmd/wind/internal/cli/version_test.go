@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/internal/buildinfo"
 )
 
@@ -101,6 +102,93 @@ func TestVersionDefaultBuildInfoAndOutputFailures(t *testing.T) {
 		app.closeTerminalOutput()
 		if code != ExitFailure || !strings.Contains(stderr.String(), "broken pipe") {
 			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+		}
+	})
+}
+
+func TestBuiltinNetworkLoadsLazilyOnlyWhenRequired(t *testing.T) {
+	t.Run("help version and usage paths never resolve user config or network trust", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			args     []string
+			wantCode int
+		}{
+			{name: "version flag", args: []string{"--version"}, wantCode: ExitOK},
+			{name: "top-level help", args: []string{"--help"}, wantCode: ExitOK},
+			{name: "no arguments", args: nil, wantCode: ExitUsage},
+			{name: "subcommand help", args: []string{"share", "--help"}, wantCode: ExitOK},
+			{name: "unknown command", args: []string{"not-a-command"}, wantCode: ExitUsage},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				loaded := false
+				app := &App{
+					Stdout: &stdout,
+					Stderr: &stderr,
+					Stdin:  strings.NewReader(""),
+					loadNetwork: func() (*networkconfig.Config, error) {
+						loaded = true
+						return nil, errors.New("config dir unavailable")
+					},
+				}
+				code := app.Run(context.Background(), tc.args)
+				app.closeTerminalOutput()
+				if code != tc.wantCode {
+					t.Fatalf("args=%v exit=%d want=%d stderr=%q", tc.args, code, tc.wantCode, stderr.String())
+				}
+				if loaded {
+					t.Fatalf("args=%v unexpectedly loaded builtin network", tc.args)
+				}
+			})
+		}
+	})
+
+	t.Run("engine commands surface lazy network load failure", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Stdout: &stdout,
+			Stderr: &stderr,
+			Stdin:  strings.NewReader(""),
+			loadNetwork: func() (*networkconfig.Config, error) {
+				return nil, errors.New("config dir unavailable")
+			},
+		}
+		code := app.Run(context.Background(), []string{"account", "status"})
+		app.closeTerminalOutput()
+		if code != ExitFailure || !strings.Contains(stderr.String(), "config dir unavailable") {
+			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+		}
+	})
+
+	t.Run("defaultFrontend caches lazy network resolution and propagates error", func(t *testing.T) {
+		var calls int
+		app := &App{
+			Stdout: &bytes.Buffer{},
+			Stderr: &bytes.Buffer{},
+			Stdin:  strings.NewReader(""),
+			loadNetwork: func() (*networkconfig.Config, error) {
+				calls++
+				return &networkconfig.Config{LinkHost: "https://ws.example"}, nil
+			},
+		}
+		host, err := app.defaultFrontend()
+		if err != nil || host != "https://ws.example" {
+			t.Fatalf("defaultFrontend() = %q, %v", host, err)
+		}
+		if host2, err2 := app.defaultFrontend(); err2 != nil || host2 != "https://ws.example" || calls != 1 {
+			t.Fatalf("second defaultFrontend() = %q, %v (calls=%d)", host2, err2, calls)
+		}
+		if app.engineConfig.Network == nil || app.engineConfig.Network.CommunityPaused == nil {
+			t.Fatal("ensureNetwork did not attach CommunityPaused handler")
+		}
+
+		failingApp := &App{
+			loadNetwork: func() (*networkconfig.Config, error) {
+				return nil, errors.New("manifest unreadable")
+			},
+		}
+		if _, err := failingApp.defaultFrontend(); err == nil || !strings.Contains(err.Error(), "manifest unreadable") {
+			t.Fatalf("failing defaultFrontend() err = %v", err)
 		}
 	})
 }

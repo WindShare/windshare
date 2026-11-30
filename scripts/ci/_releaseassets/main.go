@@ -133,8 +133,14 @@ func archiveName(product, version string, target releaseTarget) string {
 }
 
 func buildAssets(source, archive, out, version, commit, kind string, cliTargets []releaseTarget) error {
-	if source == "" || archive == "" || out == "" || !safeIdentity(version) || !safeIdentity(commit) {
-		return errors.New("source, source-zip, out, version and commit are required")
+	if source == "" || archive == "" || out == "" {
+		return errors.New("source, source-zip, and out are required")
+	}
+	if !isCanonicalReleaseVersion(version) {
+		return fmt.Errorf("invalid release version %q: must have the form vX.Y.Z without leading zeroes", version)
+	}
+	if !isLowerHexCommit(commit) {
+		return fmt.Errorf("invalid release commit %q: must be a 40-character lowercase hex SHA", commit)
 	}
 	if kind != kindAll && kind != kindCLI && kind != kindRelay {
 		return fmt.Errorf("unsupported package kind %q (expected all, cli, or relay)", kind)
@@ -280,6 +286,9 @@ func probeWindVersion(executable, version, commit string) error {
 	return nil
 }
 
+// Release version and commit validators intentionally stay stdlib-only instead
+// of importing internal/buildinfo so WINDSHARE_RELEASE_VERIFIER_PATHS remains a
+// minimal self-contained verifier closure.
 func isLowerHexCommit(value string) bool {
 	if len(value) != commitHexLength {
 		return false
@@ -385,20 +394,6 @@ func executableExtension(goos string) string {
 		return ".exe"
 	}
 	return ""
-}
-
-func safeIdentity(value string) bool {
-	if value == "" {
-		return false
-	}
-	for _, character := range value {
-		isLower := character >= 'a' && character <= 'z'
-		isDigit := character >= '0' && character <= '9'
-		if !isLower && !isDigit && character != '.' && character != '-' {
-			return false
-		}
-	}
-	return true
 }
 
 func buildEnvironment(goos, goarch string) []string {

@@ -10,6 +10,8 @@ import (
 )
 
 const (
+	// LinkerPackage is the Go import path that owns the -ldflags -X stamp symbols.
+	LinkerPackage = "github.com/windshare/windshare/internal/buildinfo"
 	// CommitHexLength is the exact length of a canonical lowercase Git SHA-1.
 	CommitHexLength = 40
 	// MaxReleaseLength bounds canonical semantic release tags (vX.Y.Z).
@@ -105,6 +107,26 @@ func (info Info) FormatLine(program string) string {
 		return info.String()
 	}
 	return program + " " + info.String()
+}
+
+// LDFlags formats the go build -ldflags -X argument that stamps this validated
+// build identity into a binary, or "" for an unstamped Info.
+func (info Info) LDFlags() string {
+	switch info.kind {
+	case KindRelease:
+		return "-X " + LinkerPackage + ".release=" + info.release +
+			" -X " + LinkerPackage + ".commit=" + info.commit +
+			" -X " + LinkerPackage + ".dirty=false"
+	case KindRevision:
+		dirtyValue := "false"
+		if info.dirty {
+			dirtyValue = "true"
+		}
+		return "-X " + LinkerPackage + ".commit=" + info.commit +
+			" -X " + LinkerPackage + ".dirty=" + dirtyValue
+	default:
+		return ""
+	}
 }
 
 // Current resolves the running binary's build identity, preferring explicit

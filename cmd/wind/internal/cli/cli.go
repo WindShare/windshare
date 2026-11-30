@@ -22,6 +22,7 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/builtinnetwork"
+	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
 	"github.com/windshare/windshare/internal/buildinfo"
@@ -117,42 +118,25 @@ type App struct {
 	loadShareConfig         func() (relayconfig.Config, error)
 	saveShareConfig         func(relayconfig.Config) error
 	openBrowser             func(context.Context, string) error
+	loadNetwork             func() (*networkconfig.Config, error)
 }
 
 // Main 是 os 进程入口的接线:真实标准流 + 终止信号取消(Ctrl-C、SIGTERM、
 // SIGHUP 都是"停止分享"/"中断下载"语义,§6.9)。
 func Main() int {
-	// Answer version queries before resolving user config or embedded network
-	// trust so minimal environments (unset HOME/APPDATA) and release probes work.
-	if len(os.Args) > 1 && command.IsVersionToken(os.Args[1]) {
-		app := &App{Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin}
-		code := app.runVersion(os.Args[2:])
-		app.closeTerminalOutput()
-		return code
-	}
-	configPath, err := relayconfig.Path()
-	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, err)
-		return ExitFailure
-	}
-	network, err := builtinnetwork.Config(configPath)
-	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, err)
-		return ExitFailure
-	}
 	app := &App{
-		engineConfig: engine.Config{Network: network, SleepInhibitor: powerinhibit.New()},
-		Stdout:       os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin,
+		engineConfig:    engine.Config{SleepInhibitor: powerinhibit.New()},
+		Stdout:          os.Stdout,
+		Stderr:          os.Stderr,
+		Stdin:           os.Stdin,
 		networkSetup:    platformsetup.New(),
 		loadShareConfig: relayconfig.Load,
 		saveShareConfig: relayconfig.Save,
 		openBrowser:     openRelayBrowser,
+		loadNetwork:     loadBuiltinNetwork,
 	}
 	interrupts := make(chan os.Signal, interruptSignalBuffer)
 	defer notifyTerminationSignals(interrupts, signal.Ignored)()
-	network.CommunityPaused = func() {
-		app.writeCompleteLine("Community nodes are paused because contribution is disabled on all your native relays.")
-	}
 	app.engineConfig.RelaySetup.Store = relaysetup.FileStore{Settings: relayconfig.FileStore{}}
 	code := runCLIWithInterruptEscalation(
 		interrupts,
@@ -161,6 +145,14 @@ func Main() int {
 	)
 	app.closeTerminalOutput()
 	return code
+}
+
+func loadBuiltinNetwork() (*networkconfig.Config, error) {
+	configPath, err := relayconfig.Path()
+	if err != nil {
+		return nil, err
+	}
+	return builtinnetwork.Config(configPath)
 }
 
 // Run dispatches top-level commands. Every command parses arguments and answers
@@ -345,8 +337,36 @@ func (c engineCommandClock) Wait(ctx context.Context, delay time.Duration, wake 
 	return nil
 }
 
+// ensureNetwork resolves the compiled-in network trust lazily so help, version,
+// usage errors, and host-local commands succeed without user-config environment
+// variables or embedded manifest verification overhead.
+func (a *App) ensureNetwork() (*networkconfig.Config, error) {
+	if a.engineConfig.Network != nil {
+		return a.engineConfig.Network, nil
+	}
+	if a.loadNetwork == nil {
+		return nil, nil
+	}
+	network, err := a.loadNetwork()
+	if err != nil {
+		return nil, err
+	}
+	if network != nil {
+		network.CommunityPaused = func() {
+			a.writeCompleteLine("Community nodes are paused because contribution is disabled on all your native relays.")
+		}
+		a.engineConfig.Network = network
+	}
+	return network, nil
+}
+
 func (a *App) newApplication(diagnosticSink diagnostics.Sink) (*engine.Engine, error) {
+	network, err := a.ensureNetwork()
+	if err != nil {
+		return nil, err
+	}
 	config := a.engineConfig
+	config.Network = network
 	if diagnosticSink.Enabled() {
 		config.Diagnostics = diagnosticSink
 	}
