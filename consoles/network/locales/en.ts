@@ -22,6 +22,7 @@ export const en = {
   registeredAt: 'Registered',
   dailyAllowance: 'Daily allowance per account',
   priorityTime: 'Priority time during congestion',
+  priorityTimeShort: 'Priority',
   priorityMinutes: 'Daily congestion priority per account (minutes)',
   relayed: 'Relayed',
   exhausted: 'Allowance used up',

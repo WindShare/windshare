@@ -23,6 +23,7 @@ export const zhCN = {
   registeredAt: '注册时间',
   dailyAllowance: '单账号每日额度',
   priorityTime: '拥堵优先时长',
+  priorityTimeShort: '优先时长',
   priorityMinutes: '每个账号的每日拥堵优先时长（分钟）',
   relayed: '已中转',
   exhausted: '额度已用尽',

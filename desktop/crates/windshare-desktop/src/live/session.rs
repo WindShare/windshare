@@ -18,6 +18,7 @@ use windshare_host::{
 
 pub const PREVIEW_DEFAULT_FRONTEND: &str = "https://windshare.top";
 const PREVIEW_REMAINING_BYTES: u64 = 1_932_735_283;
+const PREVIEW_REMAINING_PRIORITY_SECONDS: u64 = 10 * 60;
 
 pub struct PreviewRuntime {
     pub delay: Duration,
@@ -117,7 +118,7 @@ impl Runtime {
                     pending_email: None,
                     allowance: Allowance::Available,
                     remaining_bytes: PREVIEW_REMAINING_BYTES,
-                    remaining_priority_seconds: 600,
+                    remaining_priority_seconds: PREVIEW_REMAINING_PRIORITY_SECONDS,
                     reset_at: String::new(),
                     reason: String::new(),
                 },

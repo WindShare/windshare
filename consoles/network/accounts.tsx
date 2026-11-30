@@ -15,6 +15,8 @@ import { useListNavigation } from './list-navigation'
 import { DirectRestriction, type AccessProps } from './restrictions'
 
 const DAY_MS = 86_400_000
+const SECONDS_PER_MINUTE = 60
+const SECONDS_PER_HOUR = 60 * SECONDS_PER_MINUTE
 
 function utcDate(day: number) {
   return new Date(day * DAY_MS).toISOString().slice(0, 10)
@@ -22,11 +24,16 @@ function utcDate(day: number) {
 
 function PriorityTime({ seconds }: { seconds: number }) {
   const { locale } = useLocale()
-  const minutes = Math.floor(seconds / 60)
-  const remainder = seconds % 60
-  const format = (value: number, unit: 'minute' | 'second') =>
+  const hours = Math.floor(seconds / SECONDS_PER_HOUR)
+  const minutes = Math.floor((seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE)
+  const remainder = seconds % SECONDS_PER_MINUTE
+  const format = (value: number, unit: 'hour' | 'minute' | 'second') =>
     new Intl.NumberFormat(locale, { style: 'unit', unit, unitDisplay: 'short' }).format(value)
-  return <>{[minutes > 0 && format(minutes, 'minute'), (remainder > 0 || minutes === 0) && format(remainder, 'second')].filter(Boolean).join(' ')}</>
+  return <>{[
+    hours > 0 && format(hours, 'hour'),
+    minutes > 0 && format(minutes, 'minute'),
+    (remainder > 0 || (hours === 0 && minutes === 0)) && format(remainder, 'second'),
+  ].filter(Boolean).join(' ')}</>
 }
 
 function AccountOverview({ snapshot }: { snapshot: Snapshot }) {
@@ -89,7 +96,7 @@ function AccountsTable({ page, settings, restrictions, leaving }: { page: Accoun
           <td data-label={t.registeredAt}><DateStamp millis={entry.created_at * 1000} /></td>
           <td data-label={usage}><div><Bytes value={entry.today_bytes} /> / <Bytes value={settings.daily_bytes} />
             {entry.today_bytes >= settings.daily_bytes && <small><Badge tone="warning">{t.exhausted}</Badge></small>}</div></td>
-          <td data-label={t.priorityTime}><PriorityTime seconds={entry.today_priority_seconds} /> / <PriorityTime seconds={settings.daily_priority_seconds} /></td>
+          <td data-label={t.priorityTime}><div><PriorityTime seconds={entry.today_priority_seconds} /> / <PriorityTime seconds={settings.daily_priority_seconds} /></div></td>
           <td data-label={t.status}><div><Badge tone={blocked ? 'warning' : 'good'}>{blocked ? t.restricted : t.normal}</Badge></div></td>
         </tr>
       })}</tbody>
@@ -138,7 +145,7 @@ function Usage({ account }: { account: AccountDetails }) {
       <dt>{t.remaining}</dt><dd><Bytes value={account.remaining_bytes} /></dd>
       <dt>{t.priorityTime}</dt><dd><PriorityTime seconds={account.today_priority_seconds} /> / <PriorityTime seconds={account.daily_priority_seconds} /></dd></dl>
     {account.recent_usage.length === 0 ? <p>{t.noUsage}</p> : <dl className="usage-days">{account.recent_usage.map(({ day, bytes, priority_seconds }) =>
-      <div key={day}><dt><time dateTime={utcDate(day)}>{utcDate(day)} UTC</time></dt><dd><Bytes value={bytes} /> · {t.priorityTime} <PriorityTime seconds={priority_seconds} /></dd></div>)}</dl>}
+      <div key={day}><dt><time dateTime={utcDate(day)}>{utcDate(day)} UTC</time></dt><dd><Bytes value={bytes} /> · {t.priorityTimeShort} <PriorityTime seconds={priority_seconds} /></dd></div>)}</dl>}
     {account.has_older_usage && <p>{t.recentUsageLimit}</p>}
   </section>
 }
