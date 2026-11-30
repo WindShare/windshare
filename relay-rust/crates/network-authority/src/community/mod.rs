@@ -1,48 +1,68 @@
-//! Stateless verification and aggregation of community gossip peer samples.
+//! Stateless verification and aggregation of community Gossip peer samples.
 //!
 //! Official nodes only observe community peers through bounded Gossip exchange;
-//! this module never imports community descriptors into directory trust or storage.
-use super::{
+//! this module stays outside fleet directory trust and never writes authority storage.
+use crate::fleet::{
     NodeState,
-    descriptor::MAX_DESCRIPTOR,
     endpoints::{community_relay_base, public_origin, stun_host},
-    signature::verify_bytes,
-    topology::{Role, public_key},
+    topology::Role,
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
 };
-use windshare_relay_access::{
-    descriptor::{
-        DESCRIPTOR_VERSION, NODE_IDENTITY_DOMAIN, NODE_PLATFORM_NATIVE, PublicRelay, Purpose,
-        offers_community_service, validate_service_invariants,
-    },
-    trust,
+use windshare_relay_access::descriptor::{
+    Envelope, PublicRelay, Purpose, VerificationError, json_array_bound,
 };
 
 /// Upper bound on official seeds queried per on-demand console sample to stay well
 /// within Cloudflare Workers' per-invocation subrequest limit.
 pub const MAX_SEED_QUERIES: usize = 12;
 pub const MAX_SAMPLE_PEERS: usize = 8;
-pub const MAX_SAMPLE_BYTES: usize = MAX_SAMPLE_PEERS * (MAX_DESCRIPTOR + 1) + 2;
+pub const MAX_SAMPLE_BYTES: usize = json_array_bound(MAX_SAMPLE_PEERS);
 pub const DISCOVERY_PEERS_PATH: &str = "/discovery/v1/peers";
+/// Shorter timeout than official enrollment so a single unresponsive seed cannot
+/// stall an interactive read-only console sample for a full 5 seconds.
+pub const COMMUNITY_SAMPLE_TIMEOUT_MS: u32 = 3_000;
 
 const BYTES_PER_MBPS: u64 = 125_000;
 const MAX_HINT_BYTES: usize = 64;
-const SIGNATURE_B64_LEN: usize = 86;
-const ENVELOPE_JSON_FRAMING: usize = r#"{"version":2,"descriptor":"","signature":""}"#.len();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedHeartbeat {
+    Fresh,
+    Unreported,
+    Stale,
+}
+
+impl SeedHeartbeat {
+    pub const fn from_report(has_report: bool, stale: bool) -> Self {
+        if !has_report {
+            Self::Unreported
+        } else if stale {
+            Self::Stale
+        } else {
+            Self::Fresh
+        }
+    }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Fresh => 0,
+            Self::Unreported => 1,
+            Self::Stale => 2,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeedCandidate {
     pub alias: String,
     pub relay: String,
     pub state: NodeState,
-    pub reporting: bool,
-    pub report_stale: bool,
+    pub heartbeat: SeedHeartbeat,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,55 +128,6 @@ pub struct CommunitySnapshot {
     pub peers: Vec<ObservedPeer>,
 }
 
-#[derive(Deserialize)]
-struct Envelope {
-    version: u8,
-    descriptor: String,
-    signature: String,
-}
-
-#[derive(Deserialize)]
-struct Services {
-    relay: bool,
-    stun: bool,
-}
-
-#[derive(Deserialize)]
-struct GossipPayload {
-    version: u8,
-    platform: String,
-    node_id: String,
-    node_key: String,
-    relay_endpoint: String,
-    services: Services,
-    public_relay: PublicRelay,
-    stun: Vec<String>,
-    #[serde(default)]
-    authority: Option<serde_json::Value>,
-    #[serde(default)]
-    zone: String,
-    #[serde(default)]
-    region: String,
-    #[serde(default)]
-    provider: String,
-    #[serde(default)]
-    operator: String,
-    #[serde(default)]
-    public_capacity_bytes_per_second: Option<u64>,
-    issued_at: u64,
-    expires_at: u64,
-}
-
-const fn seed_health_rank(candidate: &SeedCandidate) -> u8 {
-    if candidate.reporting && !candidate.report_stale {
-        0
-    } else if !candidate.reporting {
-        1
-    } else {
-        2
-    }
-}
-
 const fn seed_state_rank(state: NodeState) -> u8 {
     match state {
         NodeState::Active => 0,
@@ -166,37 +137,52 @@ const fn seed_state_rank(state: NodeState) -> u8 {
     }
 }
 
+fn tie_break_key(sample_seed: u64, alias: &str) -> [u8; 8] {
+    let digest = Sha256::new()
+        .chain_update(sample_seed.to_le_bytes())
+        .chain_update(alias.as_bytes())
+        .finalize();
+    let mut key = [0u8; 8];
+    key.copy_from_slice(&digest[..8]);
+    key
+}
+
 /// Chooses up to `MAX_SEED_QUERIES` non-disabled official nodes as Gossip seeds,
 /// preferring fresh-heartbeat Active nodes, and returns `(selected, total_eligible)`.
-pub fn select_seeds(candidates: &[SeedCandidate]) -> (Vec<SeedTarget>, usize) {
-    let mut ranked: Vec<(&SeedCandidate, String)> = Vec::new();
-    let mut seen_relays = BTreeSet::new();
-    for candidate in candidates {
-        if candidate.state == NodeState::Disabled {
-            continue;
-        }
-        let Ok(relay) = public_origin(&candidate.relay) else {
-            continue;
-        };
-        if seen_relays.insert(relay.clone()) {
-            ranked.push((candidate, relay));
-        }
-    }
-    ranked.sort_by(|(left, _), (right, _)| {
-        seed_health_rank(left)
-            .cmp(&seed_health_rank(right))
+///
+/// Within identical health/state tiers, `sample_seed` spreads selection across the
+/// full fleet so repeated resamples cover fleets larger than `MAX_SEED_QUERIES`.
+pub fn select_seeds(candidates: &[SeedCandidate], sample_seed: u64) -> (Vec<SeedTarget>, usize) {
+    let mut ranked: Vec<(&SeedCandidate, String, [u8; 8])> = candidates
+        .iter()
+        .filter(|candidate| candidate.state != NodeState::Disabled)
+        .filter_map(|candidate| {
+            let relay = public_origin(&candidate.relay).ok()?;
+            let tie = tie_break_key(sample_seed, &candidate.alias);
+            Some((candidate, relay, tie))
+        })
+        .collect();
+    ranked.sort_by(|(left, _, left_tie), (right, _, right_tie)| {
+        left.heartbeat
+            .rank()
+            .cmp(&right.heartbeat.rank())
             .then_with(|| seed_state_rank(left.state).cmp(&seed_state_rank(right.state)))
+            .then_with(|| left_tie.cmp(right_tie))
             .then_with(|| left.alias.cmp(&right.alias))
     });
-    let total = ranked.len();
-    let selected = ranked
+    let mut seen_relays = BTreeSet::new();
+    let unique: Vec<SeedTarget> = ranked
         .into_iter()
-        .take(MAX_SEED_QUERIES)
-        .map(|(candidate, relay)| SeedTarget {
+        .filter(|(_, relay, _)| seen_relays.insert(relay.clone()))
+        .map(|(candidate, relay, _)| SeedTarget {
             alias: candidate.alias.clone(),
             relay,
         })
         .collect();
+    let total = unique.len();
+    let mut selected: Vec<SeedTarget> = unique.into_iter().take(MAX_SEED_QUERIES).collect();
+    // Present selected seeds in stable alias order in the UI even when sampled randomly.
+    selected.sort_by(|left, right| left.alias.cmp(&right.alias));
     (selected, total)
 }
 
@@ -227,114 +213,58 @@ fn validate_stun_list(
     Ok(validated)
 }
 
-fn decode_verified_payload(envelope: &Envelope) -> Result<GossipPayload, &'static str> {
-    let approx_len = ENVELOPE_JSON_FRAMING
-        .saturating_add(envelope.descriptor.len())
-        .saturating_add(envelope.signature.len());
-    if envelope.version != DESCRIPTOR_VERSION
-        || approx_len > MAX_DESCRIPTOR
-        || envelope.signature.len() != SIGNATURE_B64_LEN
-    {
-        return Err("invalid_envelope");
-    }
-    let payload_bytes = B64
-        .decode(&envelope.descriptor)
-        .map_err(|_| "invalid_payload_encoding")?;
-    let payload: GossipPayload =
-        serde_json::from_slice(&payload_bytes).map_err(|_| "invalid_payload_json")?;
-    let key = public_key(&payload.node_key).map_err(|_| "invalid_node_key")?;
-    if B64.encode(key) != payload.node_key {
-        return Err("noncanonical_node_key");
-    }
-    verify_bytes(
-        &payload.node_key,
-        Purpose::Gossip.domain(),
-        &payload_bytes,
-        &envelope.signature,
-    )
-    .map_err(|_| "invalid_signature")?;
-    if payload.version != DESCRIPTOR_VERSION || payload.platform != NODE_PLATFORM_NATIVE {
-        return Err("unsupported_descriptor");
-    }
-    let expected_node_id = B64.encode(
-        Sha256::new()
-            .chain_update(NODE_IDENTITY_DOMAIN)
-            .chain_update(key)
-            .finalize(),
-    );
-    if payload.node_id != expected_node_id {
-        return Err("node_id_mismatch");
-    }
-    Ok(payload)
-}
-
 fn inspect_envelope(envelope: &Envelope, now: u64) -> Result<ObservedPeer, &'static str> {
-    let payload = decode_verified_payload(envelope)?;
-    if payload.issued_at > now.saturating_add(trust::CLOCK_SKEW)
-        || payload.expires_at <= now
-        || payload.expires_at <= payload.issued_at
-        || payload.expires_at - payload.issued_at > Purpose::Gossip.lifetime()
-    {
-        return Err("descriptor_lifetime");
-    }
-    if !offers_community_service(
-        payload.authority.is_some(),
-        payload.services.relay,
-        payload.services.stun,
-        payload.public_relay,
-    ) {
+    let verified = envelope
+        .verify(Purpose::Gossip, now)
+        .map_err(VerificationError::reason)?;
+    if !verified.offers_community_service() {
         return Err("not_community_service");
     }
-    validate_service_invariants(
-        payload.services.relay,
-        payload.services.stun,
-        payload.stun.len(),
-        payload.public_relay,
-    )
-    .map_err(|_| "service_invariant")?;
     let (relay, host, ip_literal) =
-        community_relay_base(&payload.relay_endpoint).map_err(|_| "invalid_relay_endpoint")?;
-    let stun = if payload.services.stun {
-        validate_stun_list(&host, &payload.stun)?
+        community_relay_base(&verified.relay_endpoint).map_err(|_| "invalid_relay_endpoint")?;
+    let stun = if verified.services.stun {
+        validate_stun_list(&host, &verified.stun)?
     } else {
         Vec::new()
     };
     let mut roles = Vec::new();
-    if payload.services.relay {
+    if verified.services.relay {
         roles.push(Role::Relay);
     }
-    if payload.services.stun {
+    if verified.services.stun {
         roles.push(Role::Stun);
     }
-    let capacity_mbps = payload
+    let capacity_mbps = verified
         .public_capacity_bytes_per_second
         .filter(|&bytes| bytes > 0)
         .and_then(|bytes| u32::try_from(bytes.div_ceil(BYTES_PER_MBPS)).ok());
     Ok(ObservedPeer {
-        node_key: payload.node_key,
+        node_key: verified.node_key,
         relay,
         ip_literal,
         roles,
         stun,
-        public_relay: payload.public_relay,
+        public_relay: verified.public_relay,
         capacity_mbps,
-        zone: clean_hint(&payload.zone),
-        region: clean_hint(&payload.region),
-        provider: clean_hint(&payload.provider),
-        operator: clean_hint(&payload.operator),
-        issued_at: payload.issued_at,
-        expires_at: payload.expires_at,
+        zone: clean_hint(&verified.zone),
+        region: clean_hint(&verified.region),
+        provider: clean_hint(&verified.provider),
+        operator: clean_hint(&verified.operator),
+        issued_at: verified.issued_at,
+        expires_at: verified.expires_at,
         observed_by: Vec::new(),
     })
 }
 
+/// Deduplicates peers by cryptographic `node_key` identity, matching `wsrelay`'s peer book
+/// so key rotations on a shared hostname remain visible without dropping seed observers.
 fn merge_peer(peers: &mut BTreeMap<String, ObservedPeer>, mut incoming: ObservedPeer, seed: &str) {
-    match peers.get_mut(&incoming.relay) {
+    match peers.get_mut(&incoming.node_key) {
         None => {
             incoming.observed_by.push(seed.to_owned());
-            peers.insert(incoming.relay.clone(), incoming);
+            peers.insert(incoming.node_key.clone(), incoming);
         }
-        Some(existing) if existing.node_key == incoming.node_key => {
+        Some(existing) => {
             let mut observers = std::mem::take(&mut existing.observed_by);
             if !observers.iter().any(|alias| alias == seed) {
                 observers.push(seed.to_owned());
@@ -346,14 +276,6 @@ fn merge_peer(peers: &mut BTreeMap<String, ObservedPeer>, mut incoming: Observed
                 *existing = incoming;
             } else {
                 existing.observed_by = observers;
-            }
-        }
-        Some(existing) => {
-            if (incoming.issued_at, incoming.expires_at, &incoming.node_key)
-                > (existing.issued_at, existing.expires_at, &existing.node_key)
-            {
-                incoming.observed_by.push(seed.to_owned());
-                *existing = incoming;
             }
         }
     }
@@ -402,11 +324,21 @@ fn evaluate_seed_payload(
     let sample_count = envelopes.len();
     let mut valid_count = 0;
     let mut rejected_count = 0;
+    let mut seen_keys = BTreeSet::new();
     for envelope in &envelopes {
         match inspect_envelope(envelope, now) {
             Ok(peer) => {
-                valid_count += 1;
-                merge_peer(merged, peer, &alias);
+                if seen_keys.insert(peer.node_key.clone()) {
+                    valid_count += 1;
+                    merge_peer(merged, peer, &alias);
+                } else {
+                    rejected_count += 1;
+                    tracing::debug!(
+                        event = "community_descriptor_rejected",
+                        seed = %alias,
+                        reason = "duplicate_node_key"
+                    );
+                }
             }
             Err(reason) => {
                 rejected_count += 1;
@@ -446,15 +378,14 @@ pub fn aggregate(samples: Vec<SeedSample>, total_seed_count: usize, now: u64) ->
         seeds.push(observation);
     }
     let mut peers: Vec<ObservedPeer> = merged.into_values().collect();
+    // Rank by verified service availability and cross-seed consensus rather than
+    // unverified self-reported capacity hints so a single spoofed number cannot top the list.
     peers.sort_by(|left, right| {
         (!accepts_anonymous_relay(left))
             .cmp(&(!accepts_anonymous_relay(right)))
             .then_with(|| Reverse(left.observed_by.len()).cmp(&Reverse(right.observed_by.len())))
-            .then_with(|| {
-                Reverse(left.capacity_mbps.unwrap_or(0))
-                    .cmp(&Reverse(right.capacity_mbps.unwrap_or(0)))
-            })
             .then_with(|| left.relay.cmp(&right.relay))
+            .then_with(|| left.node_key.cmp(&right.node_key))
     });
     CommunitySnapshot {
         sampled_at: now,

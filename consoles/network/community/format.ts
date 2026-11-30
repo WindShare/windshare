@@ -1,6 +1,6 @@
 import type { CommunitySnapshot, ObservedPeer } from '../model'
 
-export function displayHost(relay: string): string {
+export function displayAddress(relay: string): string {
   return relay.replace(/^https:\/\//, '')
 }
 
@@ -10,11 +10,13 @@ export function acceptsAnonymousRelay(peer: ObservedPeer): boolean {
 
 export function relayStatusBadge(peer: ObservedPeer): {
   tone: 'good' | 'warning' | 'info' | 'neutral'
-  key: 'acceptingAnonymous' | 'budgetExhausted' | 'stunOnly' | 'relayUnavailable'
+  key: 'acceptingAnonymous' | 'relayAuthRequired' | 'budgetExhausted' | 'stunOnly' | 'relayUnavailable'
 } {
   if (!peer.roles.includes('relay')) return { tone: 'info', key: 'stunOnly' }
-  if (peer.public_relay.state === 'enabled' && peer.public_relay.anonymous) {
-    return { tone: 'good', key: 'acceptingAnonymous' }
+  if (peer.public_relay.state === 'enabled') {
+    return peer.public_relay.anonymous
+      ? { tone: 'good', key: 'acceptingAnonymous' }
+      : { tone: 'neutral', key: 'relayAuthRequired' }
   }
   if (peer.public_relay.state === 'budget_exhausted') {
     return { tone: 'warning', key: 'budgetExhausted' }
@@ -25,19 +27,28 @@ export function relayStatusBadge(peer: ObservedPeer): {
 export function summarizeCommunity(snapshot: CommunitySnapshot) {
   let respondingSeeds = 0
   let failedSeeds = 0
+  let rejectedDescriptors = 0
   for (const seed of snapshot.seeds) {
-    if (seed.status === 'ok') respondingSeeds += 1
-    else failedSeeds += 1
-  }
-  let acceptingRelayCount = 0
-  let advertisedMbps = 0
-  for (const peer of snapshot.peers) {
-    if (acceptsAnonymousRelay(peer)) {
-      acceptingRelayCount += 1
-      if (peer.capacity_mbps !== null) advertisedMbps += peer.capacity_mbps
+    if (seed.status === 'ok') {
+      respondingSeeds += 1
+      rejectedDescriptors += seed.rejected_count
+    } else {
+      failedSeeds += 1
     }
   }
-  return { respondingSeeds, failedSeeds, acceptingRelayCount, advertisedMbps }
+  let acceptingRelayCount = 0
+  for (const peer of snapshot.peers) {
+    if (acceptsAnonymousRelay(peer)) acceptingRelayCount += 1
+  }
+  return { respondingSeeds, failedSeeds, rejectedDescriptors, acceptingRelayCount }
+}
+
+export function countPeersForSeed(peers: ObservedPeer[], seedAlias: string): number {
+  let count = 0
+  for (const peer of peers) {
+    if (peer.observed_by.includes(seedAlias)) count += 1
+  }
+  return count
 }
 
 export function filterPeersBySeed(peers: ObservedPeer[], seedAlias: string | null): ObservedPeer[] {

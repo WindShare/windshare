@@ -38,7 +38,6 @@ export type PublicRelayState =
   | { state: 'enabled'; anonymous: boolean }
   | { state: 'budget_exhausted' }
   | { state: 'unavailable' }
-  | { state: 'disabled' }
 
 export type SeedStatus = 'ok' | 'unreachable' | 'invalid_response'
 

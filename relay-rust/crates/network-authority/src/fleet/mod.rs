@@ -1,8 +1,7 @@
 //! Fleet mutations and their signed directory projection share one authority transaction.
-pub mod community;
 pub mod descriptor;
 pub(crate) mod dns;
-mod endpoints;
+pub(crate) mod endpoints;
 pub mod operations;
 pub mod publication;
 pub mod signature;

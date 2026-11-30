@@ -40,6 +40,9 @@ function signedGossip(relayEndpoint, overrides = {}) {
 
 test('GET /v1/admin/community verifies admin session and aggregates gossip peers without DO writes', async t => {
   const peerA = signedGossip('wss://community-a.example/v2/ws');
+  const peerARotated = signedGossip('wss://community-a.example/v2/ws', {
+    issued_at: Math.floor(Date.now() / 1000) - 5,
+  });
   const peerIp = signedGossip('wss://1.1.1.1/v2/ws', {
     stun: ['stun:1.1.1.1:3478'],
     public_capacity_bytes_per_second: 3_125_000,
@@ -50,8 +53,9 @@ test('GET /v1/admin/community verifies admin session and aggregates gossip peers
   });
 
   let relaySeedStatus = 200;
-  const { worker, requests, enrollment } = await fixture(t, {}, {
+  const { worker, mf, requests, enrollment } = await fixture(t, {}, {
     activeNode: true,
+    testControl: true,
     outbound: async (_request, url) => {
       if (url.href === 'https://active.example/discovery/v1/peers') {
         return Response.json([peerA.envelope, liveRejected.envelope]);
@@ -59,7 +63,7 @@ test('GET /v1/admin/community verifies admin session and aggregates gossip peers
       if (url.href === 'https://relay.example/discovery/v1/peers') {
         if (relaySeedStatus === 503) return new Response('unavailable', { status: 503 });
         if (relaySeedStatus === 404) return new Response('not found', { status: 404 });
-        return Response.json([peerA.envelope, peerIp.envelope]);
+        return Response.json([peerA.envelope, peerARotated.envelope, peerIp.envelope]);
       }
       return undefined;
     },
@@ -107,13 +111,19 @@ test('GET /v1/admin/community verifies admin session and aggregates gossip peers
   });
   assert.equal(enrollRes.status, 200);
 
+  const namespace = await mf.getDurableObjectNamespace('AUTHORITY', 'authority');
+  const authority = namespace.get(namespace.idFromName('network-authority-v1'));
+  await authority.fetch('https://authority/__test/sql-writes/reset', { method: 'POST' });
+
   const sampleRes = await worker.fetch('https://localhost/v1/admin/community', {
     headers: { Origin: 'https://localhost', Cookie: cookie },
   });
   assert.equal(sampleRes.status, 200);
   assert.equal(sampleRes.headers.get('cache-control'), 'no-store');
-  const snapshot = await sampleRes.json();
+  const writes = await (await authority.fetch('https://authority/__test/sql-writes')).json();
+  assert.deepEqual(writes, { queries: 0, rowsWritten: 0 }, 'community sampling must perform zero DO SQLite writes');
 
+  const snapshot = await sampleRes.json();
   assert.equal(snapshot.total_seed_count, 2);
   assert.equal(snapshot.seeds.length, 2);
   const activeSeed = snapshot.seeds.find(s => s.alias === 'active-edge');
@@ -122,15 +132,23 @@ test('GET /v1/admin/community verifies admin session and aggregates gossip peers
   assert.equal(activeSeed.valid_count, 1);
   assert.equal(activeSeed.rejected_count, 1);
   assert.equal(relaySeed.status, 'ok');
-  assert.equal(relaySeed.valid_count, 2);
+  assert.equal(relaySeed.valid_count, 3);
 
-  assert.equal(snapshot.peers.length, 2);
+  // Distinct node keys on the same hostname both remain visible with matching observer counts.
+  assert.equal(snapshot.peers.length, 3);
+  assert.equal(snapshot.peers[0].node_key, peerA.nodeKey);
   assert.equal(snapshot.peers[0].relay, 'https://community-a.example');
   assert.deepEqual(snapshot.peers[0].observed_by, ['active-edge', 'test-node']);
   assert.equal(snapshot.peers[0].capacity_mbps, 40);
-  assert.equal(snapshot.peers[1].relay, 'https://1.1.1.1');
-  assert.equal(snapshot.peers[1].ip_literal, true);
-  assert.deepEqual(snapshot.peers[1].observed_by, ['test-node']);
+  assert.ok(snapshot.peers.some(p => p.node_key === peerARotated.nodeKey && p.relay === 'https://community-a.example'));
+  const ipPeer = snapshot.peers.find(p => p.node_key === peerIp.nodeKey);
+  assert.equal(ipPeer.relay, 'https://1.1.1.1');
+  assert.equal(ipPeer.ip_literal, true);
+  assert.deepEqual(ipPeer.observed_by, ['test-node']);
+  for (const seed of snapshot.seeds) {
+    const observed = snapshot.peers.filter(p => p.observed_by.includes(seed.alias)).length;
+    assert.equal(observed, seed.valid_count);
+  }
 
   // Partial failure: 503 classifies as unreachable, 404 classifies as invalid_response.
   relaySeedStatus = 503;

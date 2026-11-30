@@ -1,20 +1,15 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
+use windshare_relay_access::descriptor::{DESCRIPTOR_VERSION, NODE_PLATFORM_NATIVE, node_identity};
 
 const NOW: u64 = 1_800_000_000;
 
 fn keypair(seed: u8) -> (SigningKey, String, String) {
     let signing = SigningKey::from_bytes(&[seed; 32]);
     let verifying = signing.verifying_key().to_bytes();
-    let node_key = B64.encode(verifying);
-    let node_id = B64.encode(
-        Sha256::new()
-            .chain_update(NODE_IDENTITY_DOMAIN)
-            .chain_update(verifying)
-            .finalize(),
-    );
-    (signing, node_key, node_id)
+    (signing, B64.encode(verifying), node_identity(&verifying))
 }
 
 fn signed_gossip(
@@ -55,132 +50,114 @@ fn seed_candidate(
     alias: &str,
     relay: &str,
     state: NodeState,
-    reporting: bool,
-    report_stale: bool,
+    heartbeat: SeedHeartbeat,
 ) -> SeedCandidate {
     SeedCandidate {
         alias: alias.to_owned(),
         relay: relay.to_owned(),
         state,
-        reporting,
-        report_stale,
+        heartbeat,
     }
 }
 
 #[test]
-fn select_seeds_ranks_healthy_active_first_and_bounds_count() {
+fn select_seeds_ranks_healthy_active_first_bounds_count_and_varies_with_seed() {
     let mut candidates = vec![
         seed_candidate(
             "off",
             "https://off.example",
             NodeState::Disabled,
-            true,
-            false,
+            SeedHeartbeat::Fresh,
         ),
-        seed_candidate("bad", "http://bad.example", NodeState::Active, true, false),
+        seed_candidate(
+            "bad",
+            "http://bad.example",
+            NodeState::Active,
+            SeedHeartbeat::Fresh,
+        ),
         seed_candidate(
             "stale-a",
             "https://stale.example",
             NodeState::Active,
-            true,
-            true,
+            SeedHeartbeat::Stale,
         ),
         seed_candidate(
             "fresh-d",
             "https://drain.example",
             NodeState::Draining,
-            true,
-            false,
+            SeedHeartbeat::Fresh,
         ),
         seed_candidate(
             "fresh-c",
             "https://canary.example",
             NodeState::Canary,
-            true,
-            false,
+            SeedHeartbeat::Fresh,
         ),
         seed_candidate(
             "new-a",
             "https://new.example",
             NodeState::Active,
-            false,
-            false,
+            SeedHeartbeat::Unreported,
         ),
         seed_candidate(
             "fresh-b",
             "https://b.example",
             NodeState::Active,
-            true,
-            false,
+            SeedHeartbeat::Fresh,
         ),
         seed_candidate(
             "fresh-a",
             "https://a.example",
             NodeState::Active,
-            true,
-            false,
+            SeedHeartbeat::Fresh,
         ),
-        seed_candidate("dup-a", "https://a.example", NodeState::Active, true, false),
+        seed_candidate(
+            "dup-stale",
+            "https://a.example",
+            NodeState::Active,
+            SeedHeartbeat::Stale,
+        ),
     ];
-    for i in 0..10 {
+    for i in 0..14 {
         candidates.push(seed_candidate(
             &format!("extra-{i:02}"),
             &format!("https://extra-{i}.example"),
             NodeState::Active,
-            true,
-            false,
+            SeedHeartbeat::Fresh,
         ));
     }
 
-    let (selected, total) = select_seeds(&candidates);
-    assert_eq!(total, 16);
-    assert_eq!(selected.len(), MAX_SEED_QUERIES);
-    assert_eq!(selected[0].alias, "extra-00");
+    let (first, total) = select_seeds(&candidates, 1);
+    let (second, _) = select_seeds(&candidates, 2);
+    assert_eq!(total, 20);
+    assert_eq!(first.len(), MAX_SEED_QUERIES);
     assert!(
-        selected
+        first
             .iter()
-            .all(|s| s.alias != "off" && s.alias != "bad")
+            .all(|s| s.alias != "off" && s.alias != "bad" && s.alias != "stale-a")
     );
-    assert!(selected.iter().all(|s| s.alias != "stale-a"));
-
-    let small = vec![
-        seed_candidate("stale", "https://s.example", NodeState::Active, true, true),
+    // Selected seeds are returned in stable alphabetical order for UI presentation.
+    assert!(first.windows(2).all(|pair| pair[0].alias < pair[1].alias));
+    // Distinct sample seeds cover different subsets of equal-tier active seeds.
+    assert_ne!(first, second);
+    // Dedup keeps the healthier candidate when two entries share an origin.
+    let small_dup = vec![
         seed_candidate(
-            "unreported",
-            "https://u.example",
+            "stale-first",
+            "https://same.example",
             NodeState::Active,
-            false,
-            false,
+            SeedHeartbeat::Stale,
         ),
         seed_candidate(
-            "draining",
-            "https://d.example",
-            NodeState::Draining,
-            true,
-            false,
-        ),
-        seed_candidate(
-            "canary",
-            "https://c.example",
-            NodeState::Canary,
-            true,
-            false,
-        ),
-        seed_candidate(
-            "active",
-            "https://a.example",
+            "fresh-second",
+            "https://same.example",
             NodeState::Active,
-            true,
-            false,
+            SeedHeartbeat::Fresh,
         ),
     ];
-    let (ordered, small_total) = select_seeds(&small);
-    let aliases: Vec<_> = ordered.iter().map(|s| s.alias.as_str()).collect();
-    assert_eq!(small_total, 5);
-    assert_eq!(
-        aliases,
-        vec!["active", "canary", "draining", "unreported", "stale"]
-    );
+    let (deduped, dedup_total) = select_seeds(&small_dup, 0);
+    assert_eq!(dedup_total, 1);
+    assert_eq!(deduped[0].alias, "fresh-second");
 }
 
 #[test]
@@ -198,6 +175,9 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
         p["public_capacity_bytes_per_second"] = json!(6_250_000u64);
         p["issued_at"] = json!(NOW - 10);
         p["expires_at"] = json!(NOW + 7200);
+    });
+    let inflated_capacity = signed_gossip(2, "wss://single.example/v2/ws", Purpose::Gossip, |p| {
+        p["public_capacity_bytes_per_second"] = json!(500_000_000_000u64);
     });
     let ipv6_stun_only = signed_gossip(
         3,
@@ -219,7 +199,8 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
                     relay: "https://us1.example".into(),
                 },
                 outcome: SeedFetchOutcome::Ok(
-                    serde_json::to_vec(&vec![&dns_old, &ipv6_stun_only]).unwrap(),
+                    serde_json::to_vec(&vec![&dns_old, &inflated_capacity, &ipv6_stun_only])
+                        .unwrap(),
                 ),
             },
             SeedSample {
@@ -245,8 +226,9 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
     assert_eq!(snapshot.total_seed_count, 3);
     assert_eq!(snapshot.seeds[0].status, SeedStatus::Ok);
     assert_eq!(snapshot.seeds[2].status, SeedStatus::Unreachable);
-    assert_eq!(snapshot.peers.len(), 2);
+    assert_eq!(snapshot.peers.len(), 3);
 
+    // Cross-seed consensus beats single-seed inflated self-reported capacity.
     let first = &snapshot.peers[0];
     assert_eq!(first.relay, "https://tokyo.example");
     assert!(!first.ip_literal);
@@ -255,12 +237,15 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
     assert_eq!(first.roles, vec![Role::Relay, Role::Stun]);
     assert_eq!(first.stun, vec!["stun:tokyo.example:3478"]);
 
-    let second = &snapshot.peers[1];
-    assert_eq!(second.relay, "https://[2606:4700:4700::1111]/sub");
-    assert!(second.ip_literal);
-    assert_eq!(second.roles, vec![Role::Stun]);
-    assert_eq!(second.public_relay, PublicRelay::Unavailable);
-    assert_eq!(second.capacity_mbps, None);
+    assert_eq!(snapshot.peers[1].relay, "https://single.example");
+    assert_eq!(snapshot.peers[1].observed_by, vec!["us1"]);
+
+    let third = &snapshot.peers[2];
+    assert_eq!(third.relay, "https://[2606:4700:4700::1111]/sub");
+    assert!(third.ip_literal);
+    assert_eq!(third.roles, vec![Role::Stun]);
+    assert_eq!(third.public_relay, PublicRelay::Unavailable);
+    assert_eq!(third.capacity_mbps, None);
 }
 
 #[test]
@@ -390,7 +375,7 @@ fn aggregate_rejects_live_domain_official_expired_nonpublic_and_invalid_samples(
 }
 
 #[test]
-fn aggregate_prefers_newer_key_rotation_on_same_endpoint() {
+fn aggregate_keys_by_node_key_so_rotations_and_duplicate_seed_entries_stay_consistent() {
     let old_key = signed_gossip(30, "wss://rotated.example/v2/ws", Purpose::Gossip, |p| {
         p["issued_at"] = json!(NOW - 200);
         p["expires_at"] = json!(NOW + 1000);
@@ -399,7 +384,8 @@ fn aggregate_prefers_newer_key_rotation_on_same_endpoint() {
         p["issued_at"] = json!(NOW - 10);
         p["expires_at"] = json!(NOW + 2000);
     });
-    let (_, expected_key, _) = keypair(31);
+    let (_, old_pub, _) = keypair(30);
+    let (_, new_pub, _) = keypair(31);
 
     let snapshot = aggregate(
         vec![
@@ -408,21 +394,40 @@ fn aggregate_prefers_newer_key_rotation_on_same_endpoint() {
                     alias: "s1".into(),
                     relay: "https://s1.example".into(),
                 },
-                outcome: SeedFetchOutcome::Ok(serde_json::to_vec(&vec![old_key]).unwrap()),
+                // Duplicate node_key within one seed counts once as valid and once as rejected.
+                outcome: SeedFetchOutcome::Ok(
+                    serde_json::to_vec(&vec![&old_key, &old_key]).unwrap(),
+                ),
             },
             SeedSample {
                 seed: SeedTarget {
                     alias: "s2".into(),
                     relay: "https://s2.example".into(),
                 },
-                outcome: SeedFetchOutcome::Ok(serde_json::to_vec(&vec![new_key]).unwrap()),
+                outcome: SeedFetchOutcome::Ok(serde_json::to_vec(&vec![&new_key]).unwrap()),
             },
         ],
         2,
         NOW,
     );
 
-    assert_eq!(snapshot.peers.len(), 1);
-    assert_eq!(snapshot.peers[0].node_key, expected_key);
-    assert_eq!(snapshot.peers[0].observed_by, vec!["s2"]);
+    assert_eq!(snapshot.peers.len(), 2);
+    assert_eq!(snapshot.seeds[0].sample_count, 2);
+    assert_eq!(snapshot.seeds[0].valid_count, 1);
+    assert_eq!(snapshot.seeds[0].rejected_count, 1);
+    assert_eq!(snapshot.seeds[1].valid_count, 1);
+
+    // Every seed's valid_count equals the number of peers observed by that seed.
+    for seed in &snapshot.seeds {
+        let matching = snapshot
+            .peers
+            .iter()
+            .filter(|peer| peer.observed_by.contains(&seed.alias))
+            .count();
+        assert_eq!(matching, seed.valid_count, "seed {}", seed.alias);
+    }
+
+    let keys: BTreeSet<&str> = snapshot.peers.iter().map(|p| p.node_key.as_str()).collect();
+    assert!(keys.contains(old_pub.as_str()));
+    assert!(keys.contains(new_pub.as_str()));
 }

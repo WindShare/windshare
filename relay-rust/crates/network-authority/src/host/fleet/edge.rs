@@ -15,13 +15,13 @@ use worker::{
     CacheMode, Env, Fetch, Method, Request, RequestInit, RequestRedirect, Response, Result,
 };
 
-const REQUEST_TIMEOUT_MS: u32 = 5000;
+pub(in crate::host) const REQUEST_TIMEOUT_MS: u32 = 5000;
 const HTTP_OK: u16 = 200;
 // Match the WHATWG Fetch redirect status set rather than treating 300/304 as redirects.
 const REDIRECT_STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
 
 #[derive(Debug)]
-pub(super) enum FetchError {
+pub(in crate::host) enum FetchError {
     Transport(String),
     Redirect(u16),
     HttpStatus(u16),
@@ -54,12 +54,11 @@ impl DiscoveryRejection {
 }
 
 pub(in crate::host) fn handles_edge(req: &Request) -> bool {
-    (req.method() == Method::Get && req.path() == "/v1/admin/community")
-        || (req.method() == Method::Post
-            && matches!(
-                req.path().as_str(),
-                "/v1/admin/nodes/discover" | "/v1/admin/nodes"
-            ))
+    req.method() == Method::Post
+        && matches!(
+            req.path().as_str(),
+            "/v1/admin/nodes/discover" | "/v1/admin/nodes"
+        )
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,10 +78,11 @@ struct Enroll {
     capacity_mbps: u32,
 }
 
-pub(super) async fn fetch_public(
+pub(in crate::host) async fn fetch_public(
     url: &str,
     limit: usize,
     accept: &str,
+    timeout_ms: u32,
 ) -> std::result::Result<Vec<u8>, FetchError> {
     let mut req = Request::new_with_init(
         url,
@@ -95,7 +95,7 @@ pub(super) async fn fetch_public(
     req.headers_mut()
         .and_then(|headers| headers.set("Accept", accept))
         .map_err(|error| FetchError::Transport(error.to_string()))?;
-    let signal = web_sys::AbortSignal::timeout_with_u32(REQUEST_TIMEOUT_MS);
+    let signal = web_sys::AbortSignal::timeout_with_u32(timeout_ms);
     let mut response = Fetch::Request(req)
         .send_with_signal(&signal.into())
         .await
@@ -122,9 +122,6 @@ pub(super) async fn fetch_public(
 }
 
 pub(in crate::host) async fn handle_edge(mut req: Request, env: &Env) -> Result<Response> {
-    if req.method() == Method::Get && req.path() == "/v1/admin/community" {
-        return super::community::handle(&req, env).await;
-    }
     let cookie = req.headers().get("Cookie")?;
     let csrf = req.headers().get("X-CSRF-Token")?;
     let auth = (cookie.as_deref(), csrf.as_deref());
@@ -259,6 +256,7 @@ async fn discover_node(
         &format!("{origin}/.well-known/windshare"),
         MAX_DESCRIPTOR,
         "application/json",
+        REQUEST_TIMEOUT_MS,
     )
     .await
     {

@@ -1,6 +1,13 @@
 use super::*;
 use crate::node::Identity;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde_json::json;
+use windshare_relay_access::{
+    descriptor::{
+        DESCRIPTOR_VERSION, ENVELOPE_JSON_FRAMING, NODE_PLATFORM_NATIVE, SIGNATURE_B64_LEN,
+    },
+    trust,
+};
 
 pub(in crate::discovery) fn padded_gossip_envelope(
     label: usize,
@@ -61,11 +68,11 @@ fn envelope_verify_enforces_serialized_wire_record_limit() {
     let now = crate::node::now().unsigned_abs();
 
     let exact_limit = padded_gossip_envelope(1, now, MAX_RECORD);
-    let record = exact_limit.verify(Purpose::Gossip, now).unwrap();
+    let record = Record::verify(exact_limit, Purpose::Gossip, now).unwrap();
     assert_eq!(record.endpoint, "wss://padded1.example/v2/ws");
 
     let one_byte_over = padded_gossip_envelope(2, now, MAX_RECORD + 1);
-    assert!(one_byte_over.verify(Purpose::Gossip, now).is_err());
+    assert!(Record::verify(one_byte_over, Purpose::Gossip, now).is_err());
 }
 
 #[test]
@@ -115,24 +122,33 @@ fn envelope_verify_matches_shared_clock_skew_for_live_and_gossip() {
         let lifetime = purpose.lifetime();
         let at_limit = now + trust::CLOCK_SKEW;
         assert!(
-            signed_descriptor(index, purpose, at_limit, at_limit + lifetime)
-                .verify(purpose, now)
-                .is_ok(),
+            Record::verify(
+                signed_descriptor(index, purpose, at_limit, at_limit + lifetime),
+                purpose,
+                now,
+            )
+            .is_ok(),
             "descriptor at shared trust::CLOCK_SKEW boundary should be accepted"
         );
 
         let beyond_limit = now + trust::CLOCK_SKEW + 1;
         assert!(
-            signed_descriptor(index + 10, purpose, beyond_limit, beyond_limit + lifetime)
-                .verify(purpose, now)
-                .is_err(),
+            Record::verify(
+                signed_descriptor(index + 10, purpose, beyond_limit, beyond_limit + lifetime),
+                purpose,
+                now,
+            )
+            .is_err(),
             "descriptor beyond shared trust::CLOCK_SKEW should be rejected"
         );
 
         assert!(
-            signed_descriptor(index + 20, purpose, now - lifetime, now)
-                .verify(purpose, now)
-                .is_err(),
+            Record::verify(
+                signed_descriptor(index + 20, purpose, now - lifetime, now),
+                purpose,
+                now,
+            )
+            .is_err(),
             "expired descriptor must remain rejected without skew grace"
         );
     }

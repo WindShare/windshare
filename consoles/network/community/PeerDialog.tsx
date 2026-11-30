@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
 import type { Feedback } from '../../ui/activity'
 import { Icon } from '../../ui/Icon'
 import { Badge, DateStamp, Notice } from '../../ui/layout'
@@ -6,7 +6,7 @@ import { message } from '../../ui/locale'
 import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { ObservedPeer } from '../model'
-import { displayHost, relayStatusBadge } from './format'
+import { displayAddress, relayStatusBadge } from './format'
 
 function SelfReportedHints({ peer }: { peer: ObservedPeer }) {
   const t = useCopy(networkCopy)
@@ -24,24 +24,18 @@ function SelfReportedHints({ peer }: { peer: ObservedPeer }) {
   </>
 }
 
-export function PeerDialog({ peer, onClose }: { peer: ObservedPeer | null; onClose: () => void }) {
+export function PeerDialog({ peer, onClose }: { peer: ObservedPeer; onClose: () => void }) {
   const t = useCopy(networkCopy)
   const dialog = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [copiedField, setCopiedField] = useState<'url' | 'key' | null>(null)
 
-  useEffect(() => {
-    const element = dialog.current
-    if (!element) return
-    if (peer && !element.open) element.showModal()
-    else if (!peer && element.open) element.close()
-  }, [peer])
-
-  function close() {
-    setFeedback(null)
-    setCopiedField(null)
-    onClose()
-  }
+  useLayoutEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => element.close()
+  }, [])
 
   async function copy(field: 'url' | 'key', value: string) {
     try {
@@ -54,22 +48,20 @@ export function PeerDialog({ peer, onClose }: { peer: ObservedPeer | null; onClo
     }
   }
 
-  const badge = peer ? relayStatusBadge(peer) : null
-  const services = peer ? peer.roles.map(role => role === 'stun' ? 'STUN' : t.publicRelay).join(' · ') : ''
+  const badge = relayStatusBadge(peer)
+  const services = peer.roles.map(role => role === 'stun' ? 'STUN' : t.relayService).join(' · ')
 
-  return <dialog ref={dialog} className="community-dialog" aria-labelledby="community-peer-title"
-    onCancel={event => { event.preventDefault(); close() }}
-    onClick={event => { if (event.target === event.currentTarget) close() }}>
-    {peer && badge && <div className="community-dialog-body">
-      <div className="community-dialog-head">
-        <div className="community-dialog-title">
-          <span className="row-icon"><Icon name="globe" size={20} /></span>
-          <div>
-            <h2 id="community-peer-title">{displayHost(peer.relay)}</h2>
-            <div className="community-dialog-badges">
-              <Badge tone={badge.tone}>{t[badge.key]}</Badge>
-              {peer.ip_literal && <span className="ip-pill">IP</span>}
-            </div>
+  return <dialog ref={dialog} className="community-dialog" aria-labelledby={titleId}
+    onCancel={event => { event.preventDefault(); onClose() }}
+    onClick={event => { if (event.target === event.currentTarget) onClose() }}>
+    <div className="community-dialog-body">
+      <div className="community-dialog-title">
+        <span className="row-icon"><Icon name="globe" size={20} /></span>
+        <div>
+          <h2 id={titleId}>{displayAddress(peer.relay)}</h2>
+          <div className="community-dialog-badges">
+            <Badge tone={badge.tone}>{t[badge.key]}</Badge>
+            {peer.ip_literal && <span className="ip-pill">IP</span>}
           </div>
         </div>
       </div>
@@ -95,13 +87,13 @@ export function PeerDialog({ peer, onClose }: { peer: ObservedPeer | null; onClo
 
       <div className="dialog-actions community-dialog-actions">
         <button type="button" className="secondary" onClick={() => { void copy('url', peer.relay) }}>
-          <Icon name={copiedField === 'url' ? 'check' : 'copy'} size={17} />{t.copyUrl}
+          <Icon name={copiedField === 'url' ? 'check' : 'copy'} size={16} />{t.copyUrl}
         </button>
         <button type="button" className="secondary" onClick={() => { void copy('key', peer.node_key) }}>
-          <Icon name={copiedField === 'key' ? 'check' : 'copy'} size={17} />{t.copyKey}
+          <Icon name={copiedField === 'key' ? 'check' : 'copy'} size={16} />{t.copyKey}
         </button>
-        <button type="button" onClick={close}>{t.close}</button>
+        <button type="button" onClick={onClose}>{t.close}</button>
       </div>
-    </div>}
+    </div>
   </dialog>
 }

@@ -41,7 +41,9 @@ struct Answer {
 }
 
 pub fn is_public(address: IpAddr) -> bool {
-    match address.to_canonical() {
+    // Keep IPv4-mapped IPv6 addresses (`::ffff:*`) rejected as non-public IPv6 so
+    // DNS AAAA records cannot tunnel IPv4 literals through IPv6 validation.
+    match address {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();
             !ip.is_private()

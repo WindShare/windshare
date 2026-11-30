@@ -103,10 +103,10 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
       { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !reports && !policy && !accounts },
-      { href: '#community', label: t.community, icon: 'globe', current: community },
       { href: '#accounts', label: t.accounts, icon: 'user', current: accounts },
       { href: '#reports', label: t.reports, icon: 'report', current: reports },
       { href: '#policy', label: t.policy, icon: 'policy', current: policy },
+      { href: '#community', label: t.community, icon: 'globe', current: community },
     ]} action={<button className="quiet" onClick={() => { void refreshCurrent() }} disabled={refreshing} aria-label={refreshLabel} title={refreshLabel}>
       <Icon name={refreshing ? 'loader' : 'refresh'} size={16} /><span className="action-text">{refreshLabel}</span></button>} />
     <ReadError error={error} retry={retry} />

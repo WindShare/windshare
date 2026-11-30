@@ -1,23 +1,23 @@
-use super::{
-    edge::{FetchError, fetch_public},
-    internal_get,
-};
-use crate::fleet::{
-    NodeState,
+use super::fleet::{FetchError, fetch_public};
+use crate::{
     community::{
-        self, DISCOVERY_PEERS_PATH, MAX_SAMPLE_BYTES, SeedCandidate, SeedFetchOutcome, SeedSample,
-        SeedStatus, SeedTarget,
+        self, COMMUNITY_SAMPLE_TIMEOUT_MS, DISCOVERY_PEERS_PATH, MAX_SAMPLE_BYTES, SeedCandidate,
+        SeedFetchOutcome, SeedHeartbeat, SeedSample, SeedStatus, SeedTarget,
     },
+    fleet::NodeState,
 };
 use futures_util::future::join_all;
 use serde::Deserialize;
-use worker::{Env, Request, Response, Result};
+use worker::{Env, Method, Request, RequestInit, Response, Result};
 
 const HTTP_OK: u16 = 200;
+const AUTHORITY_OBJECT: &str = "network-authority-v1";
 
 #[derive(Deserialize)]
 struct SeedNodePage {
     entries: Vec<SeedNodeEntry>,
+    #[serde(default)]
+    next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -45,9 +45,40 @@ const fn classify_fetch_error(error: &FetchError) -> SeedFetchOutcome {
     }
 }
 
+async fn internal_get(env: &Env, path: &str, cookie: Option<&str>) -> Result<Response> {
+    let url = format!("https://internal{path}");
+    let mut request = Request::new_with_init(&url, RequestInit::new().with_method(Method::Get))?;
+    let headers = request.headers_mut()?;
+    headers.set("X-Authority-Source", "community")?;
+    if let Some(cookie) = cookie {
+        headers.set("Cookie", cookie)?;
+    }
+    env.durable_object("AUTHORITY")?
+        .id_from_name(AUTHORITY_OBJECT)?
+        .get_stub()?
+        .fetch_with_request(request)
+        .await
+}
+
+fn random_sample_seed() -> u64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        u64::from_le_bytes(bytes)
+    } else {
+        worker::Date::now().as_millis()
+    }
+}
+
 async fn sample_seed(seed: SeedTarget) -> SeedSample {
     let url = format!("{}{DISCOVERY_PEERS_PATH}", seed.relay);
-    let outcome = match fetch_public(&url, MAX_SAMPLE_BYTES, "application/json").await {
+    let outcome = match fetch_public(
+        &url,
+        MAX_SAMPLE_BYTES,
+        "application/json",
+        COMMUNITY_SAMPLE_TIMEOUT_MS,
+    )
+    .await
+    {
         Ok(bytes) => SeedFetchOutcome::Ok(bytes),
         Err(error) => {
             tracing::warn!(
@@ -69,6 +100,12 @@ pub(super) async fn handle(req: &Request, env: &Env) -> Result<Response> {
         return Ok(nodes_response);
     }
     let page: SeedNodePage = nodes_response.json().await?;
+    if page.next_cursor.is_some() {
+        tracing::warn!(
+            event = "community_seed_list_truncated",
+            loaded = page.entries.len()
+        );
+    }
     let candidates: Vec<SeedCandidate> = page
         .entries
         .into_iter()
@@ -76,11 +113,10 @@ pub(super) async fn handle(req: &Request, env: &Env) -> Result<Response> {
             alias: entry.spec.alias,
             relay: entry.spec.relay,
             state: entry.state,
-            reporting: entry.report.is_some(),
-            report_stale: entry.report_stale,
+            heartbeat: SeedHeartbeat::from_report(entry.report.is_some(), entry.report_stale),
         })
         .collect();
-    let (selected, total_seed_count) = community::select_seeds(&candidates);
+    let (selected, total_seed_count) = community::select_seeds(&candidates, random_sample_seed());
     tracing::info!(
         event = "community_observation_started",
         selected = selected.len(),

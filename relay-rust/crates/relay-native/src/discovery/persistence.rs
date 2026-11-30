@@ -1,7 +1,7 @@
 use super::{
     Discovery,
     book::MAX_PEERS,
-    record::{Envelope, json_array_bound},
+    record::{Envelope, Record, json_array_bound},
 };
 use anyhow::Result;
 use std::time::Duration;
@@ -21,7 +21,7 @@ impl Discovery {
             let entries: Vec<Envelope> = serde_json::from_slice(&raw)?;
             for entry in entries.into_iter().take(MAX_PEERS) {
                 let now = crate::node::now().unsigned_abs();
-                if let Ok(record) = entry.verify(Purpose::Gossip, now)
+                if let Ok(record) = Record::verify(entry, Purpose::Gossip, now)
                     && record.offers_community_service()
                     && let Some(probe) = self.prepare_restored_probe(record, own_key, endpoint, now)
                 {

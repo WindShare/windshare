@@ -1,10 +1,14 @@
 use super::*;
 use crate::Fault;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use windshare_relay_access::trust;
 
 const NOW: u64 = 1_700_000_000;
 const ORIGIN: &str = "https://relay.example";
+const MAX_DESCRIPTOR_LIFETIME_SECONDS: u64 = Purpose::Live.lifetime();
 
 fn node_identity(seed: u8) -> (SigningKey, String, String) {
     let key = SigningKey::from_bytes(&[seed; 32]);
