@@ -14,16 +14,18 @@ fn fixture() -> serde_json::Value {
         "node":{"services":{"relay":true,"stun":false}}})
 }
 #[test]
-fn zone_defaults_paths_and_explicit_policy_have_one_configuration_owner() {
+fn anonymous_defaults_paths_and_explicit_policy_have_one_configuration_owner() {
     let mut value = fixture();
     value["node"]["zone"] = "cn".into();
     let (directory, config) = read(&value);
     let config = config.unwrap();
     assert_eq!(config.database, directory.path().join("relay.sqlite"));
     assert_eq!(config.identity_file, directory.path().join("identity.json"));
-    assert!(!config.node.access.anonymous);
-    value["node"]["access"] = json!({"anonymous":true});
+    assert!(config.node.access.anonymous);
+    value["node"]["access"] = json!({});
     assert!(read(&value).1.unwrap().node.access.anonymous);
+    value["node"]["access"] = json!({"anonymous":false});
+    assert!(!read(&value).1.unwrap().node.access.anonymous);
     value["node"]["zone"] = "global".into();
     value["node"].as_object_mut().unwrap().remove("access");
     assert!(read(&value).1.unwrap().node.access.anonymous);

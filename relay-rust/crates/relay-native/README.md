@@ -33,8 +33,8 @@ by changing configuration. JSON readiness goes to stdout; traces go to stderr.
   see [STUN](../../../docs/stun.md).
 - `node` sets services, locality hints, STUN endpoints, optional monthly billing
   budget and up to 16 untrusted `bootstrap_nodes`. The monthly budget counts all
-  WebSocket egress on the UTC billing cycle. Anonymous admission defaults off
-  for `cn` and on for `global`.
+  WebSocket egress on the UTC billing cycle. Anonymous admission defaults on
+  unless `node.access.anonymous` is set to `false`.
 - Self-hosted contribution lives in SQLite. Edit it in the native console.
   The defaults allow 10 GiB per UTC day, 25 Mbps and 64 public business connections.
   `node.ceiling` can bound `daily_bytes`, `bytes_per_second` and `connections`.

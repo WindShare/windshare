@@ -4,7 +4,7 @@ mod tests;
 
 use super::Settings;
 use crate::{ConnectionLimits, Endpoint, OriginPolicy, SourcePolicy, stun};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{
     net::{IpAddr, SocketAddr},
@@ -55,9 +55,7 @@ impl Configuration {
     }
 
     pub(super) fn read_bytes(path: &Path, bytes: &[u8]) -> Result<Self> {
-        let mut json: serde_json::Value = serde_json::from_slice(bytes)?;
-        super::settings::zone_defaults(json.get_mut("node").context("missing node settings")?);
-        let mut config: Self = serde_json::from_value(json)?;
+        let mut config: Self = serde_json::from_slice(bytes)?;
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         if config.database.is_relative() {
             config.database = parent.join(&config.database);
