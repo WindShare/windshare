@@ -1,38 +1,14 @@
-use super::fleet::{FetchError, fetch_public};
-use crate::{
-    community::{
-        self, COMMUNITY_SAMPLE_TIMEOUT_MS, DISCOVERY_PEERS_PATH, MAX_SAMPLE_BYTES, SeedCandidate,
-        SeedFetchOutcome, SeedHeartbeat, SeedSample, SeedStatus, SeedTarget,
-    },
-    fleet::NodeState,
+use super::fetch::{FetchError, fetch_public};
+use crate::community::{
+    self, DISCOVERY_PEERS_PATH, MAX_SAMPLE_BYTES, SeedCandidate, SeedFetchOutcome, SeedSample,
+    SeedStatus, SeedTarget,
 };
 use futures_util::future::join_all;
-use serde::Deserialize;
 use worker::{Env, Method, Request, RequestInit, Response, Result};
 
 const HTTP_OK: u16 = 200;
 const AUTHORITY_OBJECT: &str = "network-authority-v1";
-
-#[derive(Deserialize)]
-struct SeedNodePage {
-    entries: Vec<SeedNodeEntry>,
-    #[serde(default)]
-    next_cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct SeedNodeEntry {
-    spec: SeedNodeSpec,
-    state: NodeState,
-    report: Option<serde_json::Value>,
-    report_stale: bool,
-}
-
-#[derive(Deserialize)]
-struct SeedNodeSpec {
-    alias: String,
-    relay: String,
-}
+const INTERNAL_SEEDS_PATH: &str = "/internal/community/seeds";
 
 const fn classify_fetch_error(error: &FetchError) -> SeedFetchOutcome {
     match error {
@@ -48,10 +24,8 @@ const fn classify_fetch_error(error: &FetchError) -> SeedFetchOutcome {
 async fn internal_get(env: &Env, path: &str, cookie: Option<&str>) -> Result<Response> {
     let url = format!("https://internal{path}");
     let mut request = Request::new_with_init(&url, RequestInit::new().with_method(Method::Get))?;
-    let headers = request.headers_mut()?;
-    headers.set("X-Authority-Source", "community")?;
     if let Some(cookie) = cookie {
-        headers.set("Cookie", cookie)?;
+        request.headers_mut()?.set("Cookie", cookie)?;
     }
     env.durable_object("AUTHORITY")?
         .id_from_name(AUTHORITY_OBJECT)?
@@ -71,20 +45,15 @@ fn random_sample_seed() -> u64 {
 
 async fn sample_seed(seed: SeedTarget) -> SeedSample {
     let url = format!("{}{DISCOVERY_PEERS_PATH}", seed.relay);
-    let outcome = match fetch_public(
-        &url,
-        MAX_SAMPLE_BYTES,
-        "application/json",
-        COMMUNITY_SAMPLE_TIMEOUT_MS,
-    )
-    .await
-    {
+    let timeout_ms = seed.heartbeat.sample_timeout_ms();
+    let outcome = match fetch_public(&url, MAX_SAMPLE_BYTES, "application/json", timeout_ms).await {
         Ok(bytes) => SeedFetchOutcome::Ok(bytes),
         Err(error) => {
             tracing::warn!(
                 event = "community_seed_sample_failed",
                 alias = %seed.alias,
                 relay = %seed.relay,
+                timeout_ms,
                 %error
             );
             classify_fetch_error(&error)
@@ -95,27 +64,11 @@ async fn sample_seed(seed: SeedTarget) -> SeedSample {
 
 pub(super) async fn handle(req: &Request, env: &Env) -> Result<Response> {
     let cookie = req.headers().get("Cookie")?;
-    let mut nodes_response = internal_get(env, "/v1/admin/nodes", cookie.as_deref()).await?;
-    if nodes_response.status_code() != HTTP_OK {
-        return Ok(nodes_response);
+    let mut seeds_response = internal_get(env, INTERNAL_SEEDS_PATH, cookie.as_deref()).await?;
+    if seeds_response.status_code() != HTTP_OK {
+        return Ok(seeds_response);
     }
-    let page: SeedNodePage = nodes_response.json().await?;
-    if page.next_cursor.is_some() {
-        tracing::warn!(
-            event = "community_seed_list_truncated",
-            loaded = page.entries.len()
-        );
-    }
-    let candidates: Vec<SeedCandidate> = page
-        .entries
-        .into_iter()
-        .map(|entry| SeedCandidate {
-            alias: entry.spec.alias,
-            relay: entry.spec.relay,
-            state: entry.state,
-            heartbeat: SeedHeartbeat::from_report(entry.report.is_some(), entry.report_stale),
-        })
-        .collect();
+    let candidates: Vec<SeedCandidate> = seeds_response.json().await?;
     let (selected, total_seed_count) = community::select_seeds(&candidates, random_sample_seed());
     tracing::info!(
         event = "community_observation_started",

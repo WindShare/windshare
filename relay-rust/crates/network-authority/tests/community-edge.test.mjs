@@ -69,6 +69,11 @@ test('GET /v1/admin/community verifies admin session and aggregates gossip peers
     },
   });
 
+  const internalBlocked = await worker.fetch('https://localhost/internal/community/seeds', {
+    headers: { Origin: 'https://localhost' },
+  });
+  assert.equal(internalBlocked.status, 404, 'internal seed endpoint must stay unreachable at edge');
+
   const unauth = await worker.fetch('https://localhost/v1/admin/community', {
     headers: { Origin: 'https://localhost' },
   });

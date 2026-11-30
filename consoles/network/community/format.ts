@@ -1,5 +1,12 @@
 import type { CommunitySnapshot, ObservedPeer } from '../model'
 
+export interface CommunitySummary {
+  respondingSeeds: number
+  failedSeeds: number
+  rejectedDescriptors: number
+  acceptingRelayCount: number
+}
+
 export function displayAddress(relay: string): string {
   return relay.replace(/^https:\/\//, '')
 }
@@ -24,7 +31,7 @@ export function relayStatusBadge(peer: ObservedPeer): {
   return { tone: 'neutral', key: 'relayUnavailable' }
 }
 
-export function summarizeCommunity(snapshot: CommunitySnapshot) {
+export function summarizeCommunity(snapshot: CommunitySnapshot): CommunitySummary {
   let respondingSeeds = 0
   let failedSeeds = 0
   let rejectedDescriptors = 0
@@ -41,14 +48,6 @@ export function summarizeCommunity(snapshot: CommunitySnapshot) {
     if (acceptsAnonymousRelay(peer)) acceptingRelayCount += 1
   }
   return { respondingSeeds, failedSeeds, rejectedDescriptors, acceptingRelayCount }
-}
-
-export function countPeersForSeed(peers: ObservedPeer[], seedAlias: string): number {
-  let count = 0
-  for (const peer of peers) {
-    if (peer.observed_by.includes(seedAlias)) count += 1
-  }
-  return count
 }
 
 export function filterPeersBySeed(peers: ObservedPeer[], seedAlias: string | null): ObservedPeer[] {

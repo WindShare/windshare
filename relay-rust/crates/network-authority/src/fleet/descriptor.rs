@@ -54,9 +54,11 @@ pub struct Discovery {
 
 fn map_verification_error(error: VerificationError) -> DescriptorError {
     match error {
-        VerificationError::Expired
-        | VerificationError::IssuedInFuture
-        | VerificationError::LifetimeOutOfBounds => DescriptorError::expired(error.to_string()),
+        VerificationError::Expired { .. }
+        | VerificationError::IssuedInFuture { .. }
+        | VerificationError::LifetimeOutOfBounds { .. } => {
+            DescriptorError::expired(error.to_string())
+        }
         VerificationError::NodeIdMismatch | VerificationError::ServiceInvariant(_) => {
             DescriptorError::mismatch(error.to_string())
         }
@@ -207,6 +209,9 @@ pub fn inspect(
         "cn" => Zone::Cn,
         _ => return Err(DescriptorError::invalid("unsupported descriptor zone")),
     };
+    if value.region.trim().is_empty() {
+        return Err(DescriptorError::invalid("missing descriptor region"));
+    }
     validate_endpoint(&origin, &value)?;
     if !matches_authority(value.authority.as_ref(), issuer, authority_origins) {
         return Err(DescriptorError::new(
@@ -217,6 +222,7 @@ pub fn inspect(
     let (roles, stun) = validate_services(&origin, &value)?;
     let capacity_mbps = value
         .public_capacity_bytes_per_second
+        .filter(|&bytes| bytes > 0)
         .and_then(|n| u32::try_from(n.div_ceil(BYTES_PER_MBPS)).ok());
     Ok(Discovery {
         node_key: value.node_key,

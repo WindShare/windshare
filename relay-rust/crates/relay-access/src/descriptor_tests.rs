@@ -77,19 +77,30 @@ fn rejects_identity_freshness_size_and_service_violations() {
     );
 
     let expired = signed(6, Purpose::Gossip, |p| p["expires_at"] = json!(NOW));
+    let expired_err = expired.verify(Purpose::Gossip, NOW).unwrap_err();
     assert_eq!(
-        expired.verify(Purpose::Gossip, NOW).unwrap_err(),
-        VerificationError::Expired
+        expired_err,
+        VerificationError::Expired {
+            expires_at: NOW,
+            now: NOW,
+        }
     );
+    assert!(expired_err.to_string().contains(&NOW.to_string()));
 
+    let skewed_issued = NOW + trust::CLOCK_SKEW + 1;
     let skewed = signed(7, Purpose::Gossip, |p| {
-        p["issued_at"] = json!(NOW + trust::CLOCK_SKEW + 1);
+        p["issued_at"] = json!(skewed_issued);
         p["expires_at"] = json!(NOW + trust::CLOCK_SKEW + 100);
     });
+    let skewed_err = skewed.verify(Purpose::Gossip, NOW).unwrap_err();
     assert_eq!(
-        skewed.verify(Purpose::Gossip, NOW).unwrap_err(),
-        VerificationError::IssuedInFuture
+        skewed_err,
+        VerificationError::IssuedInFuture {
+            issued_at: skewed_issued,
+            now: NOW,
+        }
     );
+    assert!(skewed_err.to_string().contains(&skewed_issued.to_string()));
 
     let bad_service = signed(8, Purpose::Gossip, |p| {
         p["services"] = json!({ "relay": false, "stun": true });
@@ -100,6 +111,21 @@ fn rejects_identity_freshness_size_and_service_violations() {
         bad_service.verify(Purpose::Gossip, NOW).unwrap_err(),
         VerificationError::ServiceInvariant(InvariantError::EnabledWithoutRelayService)
     );
+}
+
+#[test]
+fn null_optional_hint_fields_deserialize_as_empty_strings() {
+    let envelope = signed(9, Purpose::Gossip, |p| {
+        p["zone"] = Value::Null;
+        p["region"] = Value::Null;
+        p["provider"] = Value::Null;
+        p["operator"] = Value::Null;
+    });
+    let verified = envelope.verify(Purpose::Gossip, NOW).unwrap();
+    assert_eq!(verified.zone, "");
+    assert_eq!(verified.region, "");
+    assert_eq!(verified.provider, "");
+    assert_eq!(verified.operator, "");
 }
 
 #[test]

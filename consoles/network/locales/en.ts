@@ -51,7 +51,7 @@ export const en = {
   resample: 'Resample',
   samplingCommunity: 'Sampling community nodes…',
   observedPeers: 'Sampled peers',
-  acceptingRelayPeers: 'Accepting relay',
+  acceptingRelayPeers: 'Anonymous relay',
   respondingSeeds: 'Responding seeds',
   mbpsValue: (mbps: number) => `${number.format(mbps)} Mbps`,
   sampledSeeds: 'Sampled seeds',

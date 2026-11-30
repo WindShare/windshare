@@ -112,6 +112,11 @@ pub struct NodeDetails {
     pub report_stale: bool,
 }
 
+#[derive(Deserialize)]
+struct LoadReceipt {
+    reported_at: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NodeLoadReport {
     pub created_at: u64,
@@ -170,6 +175,50 @@ pub enum NodePolicyChange {
 }
 
 impl<R: Store, E: Environment> Authority<R, E> {
+    /// Lists non-disabled enrolled nodes with lightweight heartbeat status for
+    /// stateless community Gossip sampling, without serializing full load bodies.
+    ///
+    /// # Errors
+    /// Requires a live administrator session and readable node records.
+    pub fn community_seeds(&self, session: &str) -> Result<Vec<crate::community::SeedCandidate>> {
+        self.require_admin(session)?;
+        let now = self.environment.now();
+        let mut nodes = Vec::new();
+        for (_, value) in self.store.scan("node/", None)? {
+            let node: Node = serde_json::from_str(&value)?;
+            if node.state != NodeState::Disabled {
+                nodes.push(node);
+            }
+        }
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let loads: BTreeMap<_, _> = self.store.scan("node-load/", None)?.into_iter().collect();
+        let mut seeds = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let reported_at = loads
+                .get(&key("node-load", &node.key))
+                .map(|raw| serde_json::from_str::<LoadReceipt>(raw).map(|r| r.reported_at))
+                .transpose()?;
+            let stale = reported_at
+                .is_some_and(|reported| now.saturating_sub(reported) > REPORT_STALE_SECONDS);
+            seeds.push(crate::community::SeedCandidate {
+                alias: node.spec.alias,
+                relay: node.spec.relay,
+                state: node.state,
+                heartbeat: crate::community::SeedHeartbeat::from_report(
+                    reported_at.is_some(),
+                    stale,
+                ),
+            });
+        }
+        tracing::debug!(
+            event = "authority_community_seeds_listed",
+            count = seeds.len()
+        );
+        Ok(seeds)
+    }
+
     /// # Errors
     /// Requires a live administrator session and readable node records.
     pub fn nodes(&self, session: &str, after: Option<[u8; 32]>) -> Result<NodePage> {

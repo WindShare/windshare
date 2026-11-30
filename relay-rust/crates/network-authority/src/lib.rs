@@ -7,6 +7,7 @@ mod challenges;
 pub mod community;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod device_login;
+pub(crate) mod endpoints;
 pub mod fleet;
 mod governance;
 mod model;

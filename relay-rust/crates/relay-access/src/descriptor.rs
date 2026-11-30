@@ -3,8 +3,8 @@ use crate::trust;
 use alloc::{string::String, vec::Vec};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use core::fmt;
-use ed25519_dalek::{SIGNATURE_LENGTH, Signature, VerifyingKey};
-use serde::{Deserialize, Serialize};
+use ed25519_dalek::VerifyingKey;
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const DESCRIPTOR_VERSION: u8 = 2;
@@ -138,6 +138,10 @@ pub struct Authority {
     pub issuer: String,
 }
 
+fn null_as_empty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct Payload {
     version: u8,
@@ -150,13 +154,13 @@ struct Payload {
     stun: Vec<String>,
     #[serde(default)]
     authority: Option<Authority>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     zone: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     region: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     provider: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     operator: String,
     #[serde(default)]
     public_capacity_bytes_per_second: Option<u64>,
@@ -206,9 +210,9 @@ pub enum VerificationError {
     UnsupportedPayloadVersion(u8),
     UnsupportedPlatform,
     NodeIdMismatch,
-    Expired,
-    IssuedInFuture,
-    LifetimeOutOfBounds,
+    Expired { expires_at: u64, now: u64 },
+    IssuedInFuture { issued_at: u64, now: u64 },
+    LifetimeOutOfBounds { issued_at: u64, expires_at: u64 },
     ServiceInvariant(InvariantError),
 }
 
@@ -226,9 +230,9 @@ impl VerificationError {
                 "unsupported_descriptor"
             }
             Self::NodeIdMismatch => "node_id_mismatch",
-            Self::Expired | Self::IssuedInFuture | Self::LifetimeOutOfBounds => {
-                "descriptor_lifetime"
-            }
+            Self::Expired { .. }
+            | Self::IssuedInFuture { .. }
+            | Self::LifetimeOutOfBounds { .. } => "descriptor_lifetime",
             Self::ServiceInvariant(_) => "service_invariant",
         }
     }
@@ -253,9 +257,24 @@ impl fmt::Display for VerificationError {
             }
             Self::UnsupportedPlatform => f.write_str("unsupported node platform"),
             Self::NodeIdMismatch => f.write_str("descriptor node_id does not match node_key"),
-            Self::Expired => f.write_str("descriptor expired"),
-            Self::IssuedInFuture => f.write_str("descriptor issued_at exceeds allowed clock skew"),
-            Self::LifetimeOutOfBounds => f.write_str("descriptor lifetime is out of bounds"),
+            Self::Expired { expires_at, now } => {
+                write!(f, "descriptor expired at {expires_at} (now {now})")
+            }
+            Self::IssuedInFuture { issued_at, now } => {
+                write!(
+                    f,
+                    "descriptor issued_at {issued_at} exceeds allowed clock skew (now {now})"
+                )
+            }
+            Self::LifetimeOutOfBounds {
+                issued_at,
+                expires_at,
+            } => {
+                write!(
+                    f,
+                    "descriptor lifetime {issued_at}..{expires_at} is out of bounds"
+                )
+            }
             Self::ServiceInvariant(error) => error.fmt(f),
         }
     }
@@ -286,16 +305,8 @@ fn verify_signature(
     let raw_sig = B64
         .decode(signature_b64)
         .map_err(|_| VerificationError::InvalidSignature)?;
-    if raw_sig.len() != SIGNATURE_LENGTH {
-        return Err(VerificationError::InvalidSignatureWidth);
-    }
-    let signature =
-        Signature::from_slice(&raw_sig).map_err(|_| VerificationError::InvalidSignature)?;
     let key = VerifyingKey::from_bytes(key_bytes).map_err(|_| VerificationError::InvalidNodeKey)?;
-    let mut preimage = Vec::with_capacity(domain.len() + payload.len());
-    preimage.extend_from_slice(domain);
-    preimage.extend_from_slice(payload);
-    key.verify_strict(&preimage, &signature)
+    trust::verify_detached(domain, payload, &raw_sig, &key)
         .map_err(|_| VerificationError::InvalidSignature)
 }
 
@@ -306,13 +317,16 @@ const fn validate_freshness(
     now: u64,
 ) -> Result<(), VerificationError> {
     if expires_at <= now {
-        return Err(VerificationError::Expired);
+        return Err(VerificationError::Expired { expires_at, now });
     }
     if issued_at > now.saturating_add(trust::CLOCK_SKEW) {
-        return Err(VerificationError::IssuedInFuture);
+        return Err(VerificationError::IssuedInFuture { issued_at, now });
     }
     if expires_at <= issued_at || expires_at - issued_at > purpose.lifetime() {
-        return Err(VerificationError::LifetimeOutOfBounds);
+        return Err(VerificationError::LifetimeOutOfBounds {
+            issued_at,
+            expires_at,
+        });
     }
     Ok(())
 }

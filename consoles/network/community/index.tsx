@@ -1,28 +1,29 @@
-import { useEffect, useRef, useState } from 'react'
-import { useResource } from '../../ui/activity'
+import { useState } from 'react'
 import { Icon, type IconName } from '../../ui/Icon'
 import { Badge, DateStamp, EmptyState, ReadError } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
-import type { AuthorityClient } from '../api'
 import { networkCopy } from '../locales'
 import type { CommunitySnapshot, ObservedPeer, SeedObservation } from '../model'
 import {
-  countPeersForSeed,
   displayAddress,
   filterPeersBySeed,
   peerLocationSummary,
   relayStatusBadge,
   summarizeCommunity,
+  type CommunitySummary,
 } from './format'
 import { PeerDialog } from './PeerDialog'
+import type { CommunityResource } from './use-community'
 import './community.css'
 
 const MAX_VISIBLE_SEED_TAGS = 3
 
-function CommunityOverview({ snapshot }: { snapshot: CommunitySnapshot }) {
+function CommunityOverview({ snapshot, summary }: {
+  snapshot: CommunitySnapshot
+  summary: CommunitySummary
+}) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const summary = summarizeCommunity(snapshot)
   const metrics: { icon: IconName; label: string; value: string }[] = [
     { icon: 'globe', label: t.observedPeers, value: snapshot.peers.length.toLocaleString(locale) },
     { icon: 'server', label: t.acceptingRelayPeers, value: summary.acceptingRelayCount.toLocaleString(locale) },
@@ -38,9 +39,9 @@ function CommunityOverview({ snapshot }: { snapshot: CommunitySnapshot }) {
   </div>)}</dl>
 }
 
-function SeedFilterBar({ seeds, peers, selectedSeed, onSelect }: {
+function SeedFilterBar({ seeds, totalPeers, selectedSeed, onSelect }: {
   seeds: SeedObservation[]
-  peers: ObservedPeer[]
+  totalPeers: number
   selectedSeed: string | null
   onSelect: (alias: string | null) => void
 }) {
@@ -53,7 +54,7 @@ function SeedFilterBar({ seeds, peers, selectedSeed, onSelect }: {
       <button type="button" className={selectedSeed === null ? 'seed-chip active' : 'seed-chip'}
         aria-pressed={selectedSeed === null} onClick={() => onSelect(null)}>
         <span>{t.allSeeds}</span>
-        <span className="seed-chip-count">{peers.length.toLocaleString(locale)}</span>
+        <span className="seed-chip-count">{totalPeers.toLocaleString(locale)}</span>
       </button>
       {seeds.map(seed => {
         if (seed.status !== 'ok') {
@@ -65,7 +66,6 @@ function SeedFilterBar({ seeds, peers, selectedSeed, onSelect }: {
           </span>
         }
         const active = selectedSeed === seed.alias
-        const observed = countPeersForSeed(peers, seed.alias)
         const hasRejected = seed.rejected_count > 0
         const classes = ['seed-chip']
         if (active) classes.push('active')
@@ -74,7 +74,7 @@ function SeedFilterBar({ seeds, peers, selectedSeed, onSelect }: {
           <span className={hasRejected ? 'seed-dot degraded' : 'seed-dot ok'} aria-hidden="true" />
           <span>{seed.alias}</span>
           <span className="seed-chip-count">
-            {observed.toLocaleString(locale)}
+            {seed.valid_count.toLocaleString(locale)}
             {hasRejected && ` · ${t.seedRejected(seed.rejected_count)}`}
           </span>
         </button>
@@ -131,15 +131,15 @@ function CommunityTable({ peers, onInspect }: { peers: ObservedPeer[]; onInspect
   </div>
 }
 
-function CommunityEmpty({ snapshot, selectedSeed, busy, onResetFilter, onResample }: {
+function CommunityEmpty({ snapshot, summary, selectedSeed, busy, onResetFilter, onResample }: {
   snapshot: CommunitySnapshot
+  summary: CommunitySummary
   selectedSeed: string | null
   busy: boolean
   onResetFilter: () => void
   onResample: () => void
 }) {
   const t = useCopy(networkCopy)
-  const { respondingSeeds } = summarizeCommunity(snapshot)
   if (snapshot.seeds.length === 0) {
     return <div className="panel community-empty"><EmptyState icon="globe" title={t.noActiveSeeds}>
       <a className="button" href="#nodes"><Icon name="server" size={17} />{t.manageOfficialNodes}</a>
@@ -150,7 +150,7 @@ function CommunityEmpty({ snapshot, selectedSeed, busy, onResetFilter, onResampl
       <button type="button" className="secondary" onClick={onResetFilter}>{t.showAllSeeds}</button>
     </EmptyState></div>
   }
-  if (respondingSeeds === 0) {
+  if (summary.respondingSeeds === 0) {
     return <div className="panel community-empty"><EmptyState icon="alert" title={t.noRespondingSeeds}>
       <button type="button" disabled={busy} onClick={onResample}>
         <Icon name={busy ? 'loader' : 'refresh'} size={17} />{t.resample}
@@ -164,35 +164,27 @@ function CommunityEmpty({ snapshot, selectedSeed, busy, onResetFilter, onResampl
   </EmptyState></div>
 }
 
-export function Community({ api, revision }: { api: AuthorityClient; revision: number }) {
+export function Community({ resource }: { resource: CommunityResource }) {
   const t = useCopy(networkCopy)
-  const resource = useResource(api.community)
-  const snapshot = resource.value
+  const { snapshot, busy, error, reload } = resource
   const [selectedSeed, setSelectedSeed] = useState<string | null>(null)
+  const [seenSnapshot, setSeenSnapshot] = useState<CommunitySnapshot | undefined>(snapshot)
   const [inspected, setInspected] = useState<ObservedPeer | null>(null)
-  const lastRevision = useRef(revision)
-  const reload = resource.reload
 
-  useEffect(() => {
-    if (revision !== lastRevision.current) {
-      lastRevision.current = revision
-      void reload()
+  if (snapshot !== seenSnapshot) {
+    setSeenSnapshot(snapshot)
+    if (selectedSeed !== null
+      && (!snapshot || !snapshot.seeds.some(seed => seed.alias === selectedSeed && seed.status === 'ok'))) {
+      setSelectedSeed(null)
     }
-  }, [revision, reload])
+  }
 
-  const activeSeed = snapshot && selectedSeed
-    && snapshot.seeds.some(seed => seed.alias === selectedSeed && seed.status === 'ok')
-    ? selectedSeed : null
-  const visiblePeers = snapshot ? filterPeersBySeed(snapshot.peers, activeSeed) : []
   const summary = snapshot ? summarizeCommunity(snapshot) : null
+  const visiblePeers = snapshot ? filterPeersBySeed(snapshot.peers, selectedSeed) : []
 
   return <div className="view">
     <div className="page-title">
       <h1 id="community-heading">{t.communityNodes}</h1>
-      <button type="button" className="secondary" disabled={resource.busy} onClick={() => { void reload() }}>
-        <Icon name={resource.busy ? 'loader' : 'refresh'} size={16} />
-        {resource.busy ? t.refreshing : t.resample}
-      </button>
     </div>
 
     <div className="actions">
@@ -206,21 +198,24 @@ export function Community({ api, revision }: { api: AuthorityClient; revision: n
         <Badge tone="warning">{t.rejectedSamplesBadge(summary.rejectedDescriptors)}</Badge>}
     </div>
 
-    <ReadError error={resource.error} retry={resource.retry} />
+    <ReadError error={error} retry={() => { void reload() }} />
 
-    {!snapshot && resource.busy && <div className="panel padded">
+    {!snapshot && busy && <div className="panel padded">
       <p className="resource-loading" role="status"><Icon name="loader" />{t.samplingCommunity}</p>
     </div>}
 
-    {snapshot && <>
-      <CommunityOverview snapshot={snapshot} />
-      <SeedFilterBar seeds={snapshot.seeds} peers={snapshot.peers}
-        selectedSeed={activeSeed} onSelect={setSelectedSeed} />
-      {visiblePeers.length > 0
-        ? <CommunityTable peers={visiblePeers} onInspect={setInspected} />
-        : <CommunityEmpty snapshot={snapshot} selectedSeed={activeSeed} busy={resource.busy}
-          onResetFilter={() => setSelectedSeed(null)} onResample={() => { void reload() }} />}
-    </>}
+    {snapshot && summary && (snapshot.seeds.length === 0
+      ? <CommunityEmpty snapshot={snapshot} summary={summary} selectedSeed={null} busy={busy}
+        onResetFilter={() => setSelectedSeed(null)} onResample={() => { void reload() }} />
+      : <>
+        <CommunityOverview snapshot={snapshot} summary={summary} />
+        <SeedFilterBar seeds={snapshot.seeds} totalPeers={snapshot.peers.length}
+          selectedSeed={selectedSeed} onSelect={setSelectedSeed} />
+        {visiblePeers.length > 0
+          ? <CommunityTable peers={visiblePeers} onInspect={setInspected} />
+          : <CommunityEmpty snapshot={snapshot} summary={summary} selectedSeed={selectedSeed} busy={busy}
+            onResetFilter={() => setSelectedSeed(null)} onResample={() => { void reload() }} />}
+      </>)}
 
     {inspected && <PeerDialog key={inspected.node_key} peer={inspected} onClose={() => setInspected(null)} />}
   </div>

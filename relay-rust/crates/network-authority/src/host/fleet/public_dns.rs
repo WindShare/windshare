@@ -1,7 +1,8 @@
-use super::edge::{DiscoveryRejection, REQUEST_TIMEOUT_MS, fetch_public};
+use super::edge::DiscoveryRejection;
 use crate::{
     DiscoveryFailure,
-    fleet::dns::{DnsError, public_answers},
+    endpoints::dns::{DnsError, public_answers},
+    host::fetch::{REQUEST_TIMEOUT_MS, fetch_public},
 };
 use url::Url;
 

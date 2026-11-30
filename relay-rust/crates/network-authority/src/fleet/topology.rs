@@ -1,4 +1,4 @@
-pub use super::endpoints::{public_origin, stun_host};
+pub use crate::endpoints::{public_origin, stun_host};
 use crate::{Fault, Zone};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -102,7 +102,7 @@ impl Spec {
         Ok(())
     }
     pub(super) fn relay_identity(&self) -> Result<String> {
-        super::endpoints::relay_identity(&self.relay)
+        crate::endpoints::relay_identity(&self.relay)
     }
 }
 

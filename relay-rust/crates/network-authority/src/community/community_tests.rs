@@ -60,6 +60,14 @@ fn seed_candidate(
     }
 }
 
+fn target(alias: &str, relay: &str) -> SeedTarget {
+    SeedTarget {
+        alias: alias.to_owned(),
+        relay: relay.to_owned(),
+        heartbeat: SeedHeartbeat::Fresh,
+    }
+}
+
 #[test]
 fn select_seeds_ranks_healthy_active_first_bounds_count_and_varies_with_seed() {
     let mut candidates = vec![
@@ -158,6 +166,38 @@ fn select_seeds_ranks_healthy_active_first_bounds_count_and_varies_with_seed() {
     let (deduped, dedup_total) = select_seeds(&small_dup, 0);
     assert_eq!(dedup_total, 1);
     assert_eq!(deduped[0].alias, "fresh-second");
+    assert_eq!(deduped[0].heartbeat, SeedHeartbeat::Fresh);
+}
+
+#[test]
+fn stale_seeds_use_tighter_sample_timeout_than_healthy_seeds() {
+    assert_eq!(
+        SeedHeartbeat::Fresh.sample_timeout_ms(),
+        COMMUNITY_SAMPLE_TIMEOUT_MS
+    );
+    assert_eq!(
+        SeedHeartbeat::Unreported.sample_timeout_ms(),
+        COMMUNITY_SAMPLE_TIMEOUT_MS
+    );
+    assert_eq!(
+        SeedHeartbeat::Stale.sample_timeout_ms(),
+        STALE_SEED_SAMPLE_TIMEOUT_MS
+    );
+    const {
+        assert!(STALE_SEED_SAMPLE_TIMEOUT_MS < COMMUNITY_SAMPLE_TIMEOUT_MS);
+    };
+
+    let (selected, total) = select_seeds(
+        &[seed_candidate(
+            "stale-one",
+            "https://stale-one.example",
+            NodeState::Active,
+            SeedHeartbeat::Stale,
+        )],
+        0,
+    );
+    assert_eq!(total, 1);
+    assert_eq!(selected[0].heartbeat, SeedHeartbeat::Stale);
 }
 
 #[test]
@@ -194,27 +234,18 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
     let snapshot = aggregate(
         vec![
             SeedSample {
-                seed: SeedTarget {
-                    alias: "us1".into(),
-                    relay: "https://us1.example".into(),
-                },
+                seed: target("us1", "https://us1.example"),
                 outcome: SeedFetchOutcome::Ok(
                     serde_json::to_vec(&vec![&dns_old, &inflated_capacity, &ipv6_stun_only])
                         .unwrap(),
                 ),
             },
             SeedSample {
-                seed: SeedTarget {
-                    alias: "cn1".into(),
-                    relay: "https://cn1.example".into(),
-                },
+                seed: target("cn1", "https://cn1.example"),
                 outcome: SeedFetchOutcome::Ok(serde_json::to_vec(&vec![&dns_fresh]).unwrap()),
             },
             SeedSample {
-                seed: SeedTarget {
-                    alias: "eu1".into(),
-                    relay: "https://eu1.example".into(),
-                },
+                seed: target("eu1", "https://eu1.example"),
                 outcome: SeedFetchOutcome::Unreachable,
             },
         ],
@@ -262,10 +293,7 @@ fn aggregate_accepts_ipv4_literal_and_sanitizes_unverified_hints() {
 
     let snapshot = aggregate(
         vec![SeedSample {
-            seed: SeedTarget {
-                alias: "cn1".into(),
-                relay: "https://cn1.example".into(),
-            },
+            seed: target("cn1", "https://cn1.example"),
             outcome: SeedFetchOutcome::Ok(serde_json::to_vec(&vec![&ipv4_peer]).unwrap()),
         }],
         1,
@@ -332,31 +360,19 @@ fn aggregate_rejects_live_domain_official_expired_nonpublic_and_invalid_samples(
     let snapshot = aggregate(
         vec![
             SeedSample {
-                seed: SeedTarget {
-                    alias: "s1".into(),
-                    relay: "https://s1.example".into(),
-                },
+                seed: target("s1", "https://s1.example"),
                 outcome: SeedFetchOutcome::Ok(bad_batch),
             },
             SeedSample {
-                seed: SeedTarget {
-                    alias: "s2".into(),
-                    relay: "https://s2.example".into(),
-                },
+                seed: target("s2", "https://s2.example"),
                 outcome: SeedFetchOutcome::Ok(b"not-json".to_vec()),
             },
             SeedSample {
-                seed: SeedTarget {
-                    alias: "s3".into(),
-                    relay: "https://s3.example".into(),
-                },
+                seed: target("s3", "https://s3.example"),
                 outcome: SeedFetchOutcome::Ok(too_many),
             },
             SeedSample {
-                seed: SeedTarget {
-                    alias: "s4".into(),
-                    relay: "https://s4.example".into(),
-                },
+                seed: target("s4", "https://s4.example"),
                 outcome: SeedFetchOutcome::InvalidResponse,
             },
         ],
@@ -366,7 +382,6 @@ fn aggregate_rejects_live_domain_official_expired_nonpublic_and_invalid_samples(
 
     assert_eq!(snapshot.peers, Vec::new());
     assert_eq!(snapshot.seeds[0].status, SeedStatus::Ok);
-    assert_eq!(snapshot.seeds[0].sample_count, 8);
     assert_eq!(snapshot.seeds[0].valid_count, 0);
     assert_eq!(snapshot.seeds[0].rejected_count, 8);
     assert_eq!(snapshot.seeds[1].status, SeedStatus::InvalidResponse);
@@ -390,20 +405,14 @@ fn aggregate_keys_by_node_key_so_rotations_and_duplicate_seed_entries_stay_consi
     let snapshot = aggregate(
         vec![
             SeedSample {
-                seed: SeedTarget {
-                    alias: "s1".into(),
-                    relay: "https://s1.example".into(),
-                },
+                seed: target("s1", "https://s1.example"),
                 // Duplicate node_key within one seed counts once as valid and once as rejected.
                 outcome: SeedFetchOutcome::Ok(
                     serde_json::to_vec(&vec![&old_key, &old_key]).unwrap(),
                 ),
             },
             SeedSample {
-                seed: SeedTarget {
-                    alias: "s2".into(),
-                    relay: "https://s2.example".into(),
-                },
+                seed: target("s2", "https://s2.example"),
                 outcome: SeedFetchOutcome::Ok(serde_json::to_vec(&vec![&new_key]).unwrap()),
             },
         ],
@@ -412,7 +421,6 @@ fn aggregate_keys_by_node_key_so_rotations_and_duplicate_seed_entries_stay_consi
     );
 
     assert_eq!(snapshot.peers.len(), 2);
-    assert_eq!(snapshot.seeds[0].sample_count, 2);
     assert_eq!(snapshot.seeds[0].valid_count, 1);
     assert_eq!(snapshot.seeds[0].rejected_count, 1);
     assert_eq!(snapshot.seeds[1].valid_count, 1);
@@ -430,4 +438,34 @@ fn aggregate_keys_by_node_key_so_rotations_and_duplicate_seed_entries_stay_consi
     let keys: BTreeSet<&str> = snapshot.peers.iter().map(|p| p.node_key.as_str()).collect();
     assert!(keys.contains(old_pub.as_str()));
     assert!(keys.contains(new_pub.as_str()));
+}
+
+#[test]
+fn aggregate_caches_identical_signed_envelopes_across_seeds() {
+    let shared_valid = signed_gossip(40, "wss://shared.example/v2/ws", Purpose::Gossip, |_| {});
+    let shared_invalid = signed_gossip(41, "wss://live.example/v2/ws", Purpose::Live, |_| {});
+    let batch = serde_json::to_vec(&vec![&shared_valid, &shared_invalid]).unwrap();
+
+    let samples: Vec<SeedSample> = (0..MAX_SEED_QUERIES)
+        .map(|index| SeedSample {
+            seed: target(
+                &format!("seed-{index:02}"),
+                &format!("https://seed-{index:02}.example"),
+            ),
+            outcome: SeedFetchOutcome::Ok(batch.clone()),
+        })
+        .collect();
+
+    let (snapshot, verifications, hits) = aggregate_with_stats(samples, MAX_SEED_QUERIES, NOW);
+    // Two distinct envelopes across 12 seeds verify exactly twice and reuse 22 cached outcomes.
+    assert_eq!(verifications, 2);
+    assert_eq!(hits, (MAX_SEED_QUERIES - 1) * 2);
+    assert_eq!(snapshot.peers.len(), 1);
+    assert_eq!(snapshot.peers[0].observed_by.len(), MAX_SEED_QUERIES);
+    assert!(
+        snapshot
+            .seeds
+            .iter()
+            .all(|seed| seed.valid_count == 1 && seed.rejected_count == 1)
+    );
 }

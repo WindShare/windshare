@@ -43,9 +43,7 @@ export type SeedStatus = 'ok' | 'unreachable' | 'invalid_response'
 
 export interface SeedObservation {
   alias: string
-  relay: string
   status: SeedStatus
-  sample_count: number
   valid_count: number
   rejected_count: number
 }

@@ -5,6 +5,7 @@
 mod community;
 mod device_login;
 mod edge;
+mod fetch;
 mod fleet;
 mod mail;
 mod routes;

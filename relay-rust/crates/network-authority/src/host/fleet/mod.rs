@@ -16,7 +16,7 @@ use crate::{
     },
 };
 use anyhow::Result;
-pub(super) use edge::{FetchError, fetch_public, handle_edge, handles_edge};
+pub(super) use edge::{handle_edge, handles_edge};
 pub(super) use public_directory::serve as public_directory;
 use reconcile::{DirectoryMirror, ReconcileMode, ReconcileOutcome};
 use route::PostCommitReconcile;

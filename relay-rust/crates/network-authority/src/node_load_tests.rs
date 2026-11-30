@@ -652,3 +652,89 @@ fn status_heartbeats_read_legacy_rows_and_reject_invalid_builds() {
         .unwrap();
     assert!(matches!(fault, Fault::Invalid));
 }
+
+#[test]
+fn community_seeds_requires_admin_skips_disabled_and_classifies_heartbeats() {
+    let mut authority = fixture();
+    let admin = authority
+        .initialize("once", "once", "admin", "correct horse battery")
+        .unwrap();
+
+    let denied = authority
+        .community_seeds("")
+        .unwrap_err()
+        .downcast::<Fault>()
+        .unwrap();
+    assert!(matches!(
+        denied,
+        Fault::Denied { reason } if reason == "administrator_session"
+    ));
+
+    let fresh_key = SigningKey::from_bytes(&[71; 32]);
+    let stale_key = SigningKey::from_bytes(&[72; 32]);
+    let silent_key = SigningKey::from_bytes(&[73; 32]);
+    let disabled_key = SigningKey::from_bytes(&[74; 32]);
+
+    let make = |signing: &SigningKey, alias: &str, state: NodeState| {
+        let raw = signing.verifying_key().to_bytes();
+        Node::new(
+            Spec {
+                node_key: URL_SAFE_NO_PAD.encode(raw),
+                alias: alias.into(),
+                relay: format!("https://{alias}.example"),
+                roles: vec![Role::Relay],
+                stun: vec![],
+                zone: Zone::Global,
+                region: "test".into(),
+                provider: "test".into(),
+                operator: "official".into(),
+                capacity_mbps: 100,
+            },
+            state,
+            1,
+        )
+        .unwrap()
+    };
+
+    for node in [
+        make(&fresh_key, "fresh-node", NodeState::Active),
+        make(&stale_key, "stale-node", NodeState::Active),
+        make(&silent_key, "silent-node", NodeState::Canary),
+        make(&disabled_key, "disabled-node", NodeState::Disabled),
+    ] {
+        save(&mut authority.store, &key("node", &node.key), &node).unwrap();
+    }
+
+    let stale_report = sign_status(&authority, &stale_key, 1, authority.environment.now, 1, 0);
+    authority.usage(&stale_report).unwrap();
+
+    authority.environment.now += 3 * REPORT_INTERVAL_SECONDS + 5;
+    let fresh_report = sign_status(&authority, &fresh_key, 2, authority.environment.now, 1, 0);
+    authority.usage(&fresh_report).unwrap();
+
+    let mut seeds = authority.community_seeds(&admin).unwrap();
+    seeds.sort_by(|left, right| left.alias.cmp(&right.alias));
+    assert_eq!(
+        seeds,
+        vec![
+            crate::community::SeedCandidate {
+                alias: "fresh-node".into(),
+                relay: "https://fresh-node.example".into(),
+                state: NodeState::Active,
+                heartbeat: crate::community::SeedHeartbeat::Fresh,
+            },
+            crate::community::SeedCandidate {
+                alias: "silent-node".into(),
+                relay: "https://silent-node.example".into(),
+                state: NodeState::Canary,
+                heartbeat: crate::community::SeedHeartbeat::Unreported,
+            },
+            crate::community::SeedCandidate {
+                alias: "stale-node".into(),
+                relay: "https://stale-node.example".into(),
+                state: NodeState::Active,
+                heartbeat: crate::community::SeedHeartbeat::Stale,
+            },
+        ]
+    );
+}

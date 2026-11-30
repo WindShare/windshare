@@ -2,12 +2,11 @@
 //!
 //! Official nodes only observe community peers through bounded Gossip exchange;
 //! this module stays outside fleet directory trust and never writes authority storage.
-use crate::fleet::{
-    NodeState,
+use crate::{
     endpoints::{community_relay_base, public_origin, stun_host},
-    topology::Role,
+    fleet::{NodeState, topology::Role},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
@@ -26,11 +25,17 @@ pub const DISCOVERY_PEERS_PATH: &str = "/discovery/v1/peers";
 /// Shorter timeout than official enrollment so a single unresponsive seed cannot
 /// stall an interactive read-only console sample for a full 5 seconds.
 pub const COMMUNITY_SAMPLE_TIMEOUT_MS: u32 = 3_000;
+/// Tighter timeout for seeds whose authority heartbeat is already stale.
+///
+/// Caps the tail stall from a known-offline node while still recovering quickly
+/// if only its authority-reporting link was disrupted.
+pub const STALE_SEED_SAMPLE_TIMEOUT_MS: u32 = 1_000;
 
 const BYTES_PER_MBPS: u64 = 125_000;
 const MAX_HINT_BYTES: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SeedHeartbeat {
     Fresh,
     Unreported,
@@ -48,6 +53,13 @@ impl SeedHeartbeat {
         }
     }
 
+    pub const fn sample_timeout_ms(self) -> u32 {
+        match self {
+            Self::Fresh | Self::Unreported => COMMUNITY_SAMPLE_TIMEOUT_MS,
+            Self::Stale => STALE_SEED_SAMPLE_TIMEOUT_MS,
+        }
+    }
+
     const fn rank(self) -> u8 {
         match self {
             Self::Fresh => 0,
@@ -57,7 +69,7 @@ impl SeedHeartbeat {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeedCandidate {
     pub alias: String,
     pub relay: String,
@@ -69,6 +81,7 @@ pub struct SeedCandidate {
 pub struct SeedTarget {
     pub alias: String,
     pub relay: String,
+    pub heartbeat: SeedHeartbeat,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,9 +108,7 @@ pub enum SeedStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SeedObservation {
     pub alias: String,
-    pub relay: String,
     pub status: SeedStatus,
-    pub sample_count: usize,
     pub valid_count: usize,
     pub rejected_count: usize,
 }
@@ -177,6 +188,7 @@ pub fn select_seeds(candidates: &[SeedCandidate], sample_seed: u64) -> (Vec<Seed
         .map(|(candidate, relay, _)| SeedTarget {
             alias: candidate.alias.clone(),
             relay,
+            heartbeat: candidate.heartbeat,
         })
         .collect();
     let total = unique.len();
@@ -256,6 +268,33 @@ fn inspect_envelope(envelope: &Envelope, now: u64) -> Result<ObservedPeer, &'sta
     })
 }
 
+/// Request-scoped memoization for identical signed Gossip envelopes returned by
+/// multiple official seeds so `wasm32` Ed25519 verification runs once per distinct envelope.
+#[derive(Default)]
+struct VerificationCache {
+    entries: BTreeMap<(u8, String, String), Result<ObservedPeer, &'static str>>,
+    verifications: usize,
+    hits: usize,
+}
+
+impl VerificationCache {
+    fn inspect(&mut self, envelope: &Envelope, now: u64) -> Result<ObservedPeer, &'static str> {
+        let key = (
+            envelope.version,
+            envelope.descriptor.clone(),
+            envelope.signature.clone(),
+        );
+        if let Some(cached) = self.entries.get(&key) {
+            self.hits += 1;
+            return cached.clone();
+        }
+        self.verifications += 1;
+        let result = inspect_envelope(envelope, now);
+        self.entries.insert(key, result.clone());
+        result
+    }
+}
+
 /// Deduplicates peers by cryptographic `node_key` identity, matching `wsrelay`'s peer book
 /// so key rotations on a shared hostname remain visible without dropping seed observers.
 fn merge_peer(peers: &mut BTreeMap<String, ObservedPeer>, mut incoming: ObservedPeer, seed: &str) {
@@ -286,12 +325,10 @@ fn accepts_anonymous_relay(peer: &ObservedPeer) -> bool {
         && matches!(peer.public_relay, PublicRelay::Enabled { anonymous: true })
 }
 
-const fn failed_seed(alias: String, relay: String, status: SeedStatus) -> SeedObservation {
+const fn failed_seed(alias: String, status: SeedStatus) -> SeedObservation {
     SeedObservation {
         alias,
-        relay,
         status,
-        sample_count: 0,
         valid_count: 0,
         rejected_count: 0,
     }
@@ -299,34 +336,30 @@ const fn failed_seed(alias: String, relay: String, status: SeedStatus) -> SeedOb
 
 fn evaluate_seed_payload(
     alias: String,
-    relay: String,
     bytes: &[u8],
     now: u64,
+    cache: &mut VerificationCache,
     merged: &mut BTreeMap<String, ObservedPeer>,
 ) -> SeedObservation {
     if bytes.len() > MAX_SAMPLE_BYTES {
-        return failed_seed(alias, relay, SeedStatus::InvalidResponse);
+        return failed_seed(alias, SeedStatus::InvalidResponse);
     }
     let Ok(envelopes) = serde_json::from_slice::<Vec<Envelope>>(bytes) else {
-        return failed_seed(alias, relay, SeedStatus::InvalidResponse);
+        return failed_seed(alias, SeedStatus::InvalidResponse);
     };
     if envelopes.len() > MAX_SAMPLE_PEERS {
-        let count = envelopes.len();
         return SeedObservation {
             alias,
-            relay,
             status: SeedStatus::InvalidResponse,
-            sample_count: count,
             valid_count: 0,
-            rejected_count: count,
+            rejected_count: envelopes.len(),
         };
     }
-    let sample_count = envelopes.len();
     let mut valid_count = 0;
     let mut rejected_count = 0;
     let mut seen_keys = BTreeSet::new();
     for envelope in &envelopes {
-        match inspect_envelope(envelope, now) {
+        match cache.inspect(envelope, now) {
             Ok(peer) => {
                 if seen_keys.insert(peer.node_key.clone()) {
                     valid_count += 1;
@@ -352,27 +385,27 @@ fn evaluate_seed_payload(
     }
     SeedObservation {
         alias,
-        relay,
         status: SeedStatus::Ok,
-        sample_count,
         valid_count,
         rejected_count,
     }
 }
 
-/// Verifies and merges bounded Gossip peer samples gathered from official seeds.
-pub fn aggregate(samples: Vec<SeedSample>, total_seed_count: usize, now: u64) -> CommunitySnapshot {
+fn aggregate_with_stats(
+    samples: Vec<SeedSample>,
+    total_seed_count: usize,
+    now: u64,
+) -> (CommunitySnapshot, usize, usize) {
     let mut seeds = Vec::with_capacity(samples.len());
     let mut merged: BTreeMap<String, ObservedPeer> = BTreeMap::new();
+    let mut cache = VerificationCache::default();
     for sample in samples {
-        let SeedTarget { alias, relay } = sample.seed;
+        let alias = sample.seed.alias;
         let observation = match sample.outcome {
-            SeedFetchOutcome::Unreachable => failed_seed(alias, relay, SeedStatus::Unreachable),
-            SeedFetchOutcome::InvalidResponse => {
-                failed_seed(alias, relay, SeedStatus::InvalidResponse)
-            }
+            SeedFetchOutcome::Unreachable => failed_seed(alias, SeedStatus::Unreachable),
+            SeedFetchOutcome::InvalidResponse => failed_seed(alias, SeedStatus::InvalidResponse),
             SeedFetchOutcome::Ok(bytes) => {
-                evaluate_seed_payload(alias, relay, &bytes, now, &mut merged)
+                evaluate_seed_payload(alias, &bytes, now, &mut cache, &mut merged)
             }
         };
         seeds.push(observation);
@@ -387,12 +420,26 @@ pub fn aggregate(samples: Vec<SeedSample>, total_seed_count: usize, now: u64) ->
             .then_with(|| left.relay.cmp(&right.relay))
             .then_with(|| left.node_key.cmp(&right.node_key))
     });
-    CommunitySnapshot {
-        sampled_at: now,
-        total_seed_count,
-        seeds,
-        peers,
-    }
+    tracing::debug!(
+        event = "community_envelopes_verified",
+        verifications = cache.verifications,
+        cache_hits = cache.hits,
+    );
+    (
+        CommunitySnapshot {
+            sampled_at: now,
+            total_seed_count,
+            seeds,
+            peers,
+        },
+        cache.verifications,
+        cache.hits,
+    )
+}
+
+/// Verifies and merges bounded Gossip peer samples gathered from official seeds.
+pub fn aggregate(samples: Vec<SeedSample>, total_seed_count: usize, now: u64) -> CommunitySnapshot {
+    aggregate_with_stats(samples, total_seed_count, now).0
 }
 
 #[cfg(test)]
