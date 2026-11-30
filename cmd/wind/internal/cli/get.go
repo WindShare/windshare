@@ -167,10 +167,6 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 		a.writeCompleteLine("%s: -o must name an output directory", name)
 		return receiveRequest{}, requestParseUsageFailure
 	}
-	if waitTimeout < 0 {
-		a.writeCompleteLine("%s: wait-timeout must not be negative", name)
-		return receiveRequest{}, requestParseUsageFailure
-	}
 	if len(positional) != 1 {
 		a.writeCompleteLine("%s: exactly one link argument is required", name)
 		return receiveRequest{}, requestParseUsageFailure
@@ -281,48 +277,57 @@ func (a *App) resolveLink(ctx context.Context, raw, keyString string) (link.Link
 	return engine.ResolveReceiveLink(input)
 }
 
-// parseWaitTimeout accepts Go duration spellings (10s, 1m, 0, 0s) and a bare
-// decimal integer as seconds. flags.Duration would accept "0" but reject "10"
-// with the opaque message "parse error", even though the help describes this
-// limit in seconds.
+var (
+	errInvalidWaitTimeout  = errors.New("must be a duration such as 10s or 1m; a bare integer is seconds")
+	errNegativeWaitTimeout = errors.New("must not be negative")
+	errWaitTimeoutOverflow = errors.New("exceeds maximum duration")
+)
+
+// parseWaitTimeout accepts non-negative Go duration spellings (10s, 1m, 0, 0s)
+// and bare decimal integers as seconds. Returning plain errors lets
+// command.ParseInterleaved own the uniform option wrapper and fragment
+// redaction instead of duplicating them here.
 func parseWaitTimeout(value string) (time.Duration, error) {
 	if parsed, err := time.ParseDuration(value); err == nil {
+		if parsed < 0 {
+			return 0, errNegativeWaitTimeout
+		}
 		return parsed, nil
 	}
-	if parsed, ok := parseBareTimeoutSeconds(value); ok {
-		return parsed, nil
-	}
-	return 0, command.OptionError(fmt.Sprintf(
-		"invalid value %q for --wait-timeout: must be a duration such as 10s or 1m; a bare integer is seconds",
-		command.RedactToken(value),
-	))
+	return parseBareTimeoutSeconds(value)
 }
 
-func parseBareTimeoutSeconds(value string) (time.Duration, bool) {
+func parseBareTimeoutSeconds(value string) (time.Duration, error) {
 	digits := value
-	sign := time.Duration(1)
+	negative := false
 	switch {
 	case strings.HasPrefix(digits, "+"):
 		digits = digits[1:]
 	case strings.HasPrefix(digits, "-"):
-		sign = -1
+		negative = true
 		digits = digits[1:]
 	}
 	if digits == "" {
-		return 0, false
+		return 0, errInvalidWaitTimeout
 	}
 	for i := 0; i < len(digits); i++ {
 		if digits[i] < '0' || digits[i] > '9' {
-			return 0, false
+			return 0, errInvalidWaitTimeout
 		}
 	}
-	seconds, err := strconv.ParseInt(digits, 10, 64)
-	if err != nil {
-		return 0, false
-	}
 	const maxSeconds = math.MaxInt64 / int64(time.Second)
-	if seconds > maxSeconds {
-		return 0, false
+	seconds, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || seconds > maxSeconds {
+		if negative {
+			return 0, errNegativeWaitTimeout
+		}
+		return 0, errWaitTimeoutOverflow
 	}
-	return sign * time.Duration(seconds) * time.Second, true
+	if negative {
+		if seconds == 0 {
+			return 0, nil
+		}
+		return 0, errNegativeWaitTimeout
+	}
+	return time.Duration(seconds) * time.Second, nil
 }

@@ -60,7 +60,7 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 wind get <link> [-o <directory>] [--only <path>]... [--redownload] [--key <key>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>]
 ```
 
-- `--wait-timeout` limits the wait for the first connection and each later reconnection. `0` (the default) waits 10 seconds on first join and indefinitely after joining. A bare integer is seconds (`10` or `10s`).
+- `--wait-timeout` limits the wait for the first connection and each later reconnection; `0` uses the default first-join limit and waits indefinitely after joining. A bare integer is seconds (`10` or `10s`).
 - Joins the share, resolves the selected catalog paths (`--only`, repeatable), and writes the result under `-o` (default `.`). Paths are relative, slash-separated, case-sensitive, and start with the shared file or folder name (`d/a.txt` when sharing `d`); a trailing directory slash and equivalent Unicode forms are normalized, and repeated paths are ignored. A bare link uses `--key` or prompts for the key on stdin.
 - Terminal result states are `success`, `partial`, `paused`, `stopped`, and `failed`. Source omissions produce `partial` with a nonzero exit status; published files remain complete. The sender reports sampled skipped names and reasons, including missing permissions and sibling names that match ignoring letter case or Unicode form. A skipped directory excludes its whole subtree. Fix source access or names and share again; retrying the same link does not restore omitted items.
 
@@ -107,7 +107,7 @@ CLI and desktop senders use the same `config.json`. Configure up to eight servic
 ## Resume
 
 ```text
-wind resume retry [-o <directory>] [--operation <id>] [--only <path>]... [--wait-timeout <duration>] <link>
+wind resume retry [-o <directory>] [--operation <id>] [--only <path>]... <link>
 wind resume list -o <directory>
 wind resume discard -o <directory> --item <N>
 ```

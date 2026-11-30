@@ -53,8 +53,8 @@ const usageText = `Usage:
       Save one ordinary named result inside the output container; -o defaults to the current directory.
       Compatible active downloads reuse their frozen result name and verified progress.
       --redownload starts a separate download in a new reserved destination while retaining existing progress.
-      Temporary outages reconnect automatically; --wait-timeout <duration> limits initial or each later connection wait.
-      The default waits 10 seconds on first join and indefinitely after joining; a bare integer is seconds (10 or 10s). Ctrl-C preserves resumable progress.
+      Temporary outages reconnect automatically; --wait-timeout <duration> limits initial or each later connection wait (10 or 10s).
+      The default waits 10 seconds on first join and indefinitely after joining; Ctrl-C preserves resumable progress.
       relay-only skips direct peer setup and transfers content through the configured relay.
       p2p-only uses the relay for bootstrap and signaling but never for content; direct-path failure stops the download.
       If the link has no key, use --key or enter the key interactively.

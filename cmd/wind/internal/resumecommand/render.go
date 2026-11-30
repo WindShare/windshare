@@ -11,7 +11,7 @@ import (
 // Resume synopses are the single source of truth shared between resumecommand
 // help and top-level wind usage.
 const (
-	RetrySynopsis   = command.Name + " resume retry [-o <directory>] [--operation <id>] [--only <path>]... [--wait-timeout <duration>] <link>"
+	RetrySynopsis   = command.Name + " resume retry [-o <directory>] [--operation <id>] [--only <path>]... <link>"
 	ListSynopsis    = command.Name + " resume list -o <directory>"
 	DiscardSynopsis = command.Name + " resume discard -o <directory> --item <N>"
 )

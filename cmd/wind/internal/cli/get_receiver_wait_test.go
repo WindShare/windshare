@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,25 +40,39 @@ func (clock *getRecoveryClock) Wait(ctx context.Context, delay time.Duration) er
 }
 
 func TestGetWaitTimeoutRejectsInvalidDuration(t *testing.T) {
-	for _, value := range []string{"-1s", "invalid"} {
+	tests := []struct {
+		value   string
+		wantErr string
+	}{
+		{value: "-1s", wantErr: "must not be negative"},
+		{value: "-10", wantErr: "must not be negative"},
+		{value: "-99999999999", wantErr: "must not be negative"},
+		{value: "9223372036854775807", wantErr: "exceeds maximum duration"},
+		{value: "invalid", wantErr: "must be a duration such as 10s or 1m; a bare integer is seconds"},
+	}
+	for _, test := range tests {
 		errorsOutput := &lockedTestBuffer{}
 		app := &App{Stderr: errorsOutput, Stdout: &lockedTestBuffer{}, Stdin: strings.NewReader("")}
-		if code := app.Run(context.Background(), []string{"get", "unused-link", "--wait-timeout", value}); code != ExitUsage {
-			t.Fatal(value, code, errorsOutput.String())
+		code := app.Run(context.Background(), []string{"get", "unused-link", "--wait-timeout", test.value})
+		if code != ExitUsage || !strings.Contains(errorsOutput.String(), test.wantErr) {
+			t.Fatalf("%q: exit=%d stderr=%q want substring %q", test.value, code, errorsOutput.String(), test.wantErr)
 		}
 	}
 }
 
 func TestParseWaitTimeoutAcceptsBareSeconds(t *testing.T) {
+	const maxSeconds = math.MaxInt64 / int64(time.Second)
 	tests := []struct {
 		name    string
 		value   string
 		want    time.Duration
-		wantErr bool
+		wantErr error
 	}{
 		{name: "zero", value: "0", want: 0},
 		{name: "plus-zero", value: "+0", want: 0},
+		{name: "minus-zero", value: "-0", want: 0},
 		{name: "leading-zeros", value: "00", want: 0},
+		{name: "negative-leading-zeros", value: "-00", want: 0},
 		{name: "zero-seconds", value: "0s", want: 0},
 		{name: "zero-milliseconds", value: "0ms", want: 0},
 		{name: "ten-seconds", value: "10s", want: 10 * time.Second},
@@ -68,32 +84,32 @@ func TestParseWaitTimeoutAcceptsBareSeconds(t *testing.T) {
 		{name: "bare-thirty", value: "30", want: 30 * time.Second},
 		{name: "bare-leading-zero-decimal", value: "010", want: 10 * time.Second},
 		{name: "bare-plus-ten", value: "+10", want: 10 * time.Second},
-		{name: "negative-duration", value: "-1s", want: -time.Second},
-		{name: "bare-negative", value: "-10", want: -10 * time.Second},
-		{name: "invalid", value: "invalid", wantErr: true},
-		{name: "uppercase-unit", value: "10S", wantErr: true},
-		{name: "spaced-unit", value: "10 sec", wantErr: true},
-		{name: "day-unit", value: "1d", wantErr: true},
-		{name: "bare-fraction", value: "0.0", wantErr: true},
-		{name: "hex", value: "0x10", wantErr: true},
-		{name: "underscore", value: "10_0", wantErr: true},
-		{name: "scientific", value: "1e3", wantErr: true},
-		{name: "empty", value: "", wantErr: true},
-		{name: "unit-only", value: "s", wantErr: true},
-		{name: "overflow-seconds", value: "9223372036854775807", wantErr: true},
+		{name: "bare-max-seconds", value: "9223372036", want: time.Duration(maxSeconds) * time.Second},
+		{name: "negative-duration", value: "-1s", wantErr: errNegativeWaitTimeout},
+		{name: "bare-negative", value: "-10", wantErr: errNegativeWaitTimeout},
+		{name: "bare-negative-overflow", value: "-99999999999", wantErr: errNegativeWaitTimeout},
+		{name: "bare-negative-int64-overflow", value: "-99999999999999999999999", wantErr: errNegativeWaitTimeout},
+		{name: "overflow-max-plus-one", value: "9223372037", wantErr: errWaitTimeoutOverflow},
+		{name: "overflow-seconds", value: "9223372036854775807", wantErr: errWaitTimeoutOverflow},
+		{name: "overflow-int64", value: "99999999999999999999999", wantErr: errWaitTimeoutOverflow},
+		{name: "invalid", value: "invalid", wantErr: errInvalidWaitTimeout},
+		{name: "uppercase-unit", value: "10S", wantErr: errInvalidWaitTimeout},
+		{name: "spaced-unit", value: "10 sec", wantErr: errInvalidWaitTimeout},
+		{name: "day-unit", value: "1d", wantErr: errInvalidWaitTimeout},
+		{name: "bare-fraction", value: "0.0", wantErr: errInvalidWaitTimeout},
+		{name: "hex", value: "0x10", wantErr: errInvalidWaitTimeout},
+		{name: "underscore", value: "10_0", wantErr: errInvalidWaitTimeout},
+		{name: "scientific", value: "1e3", wantErr: errInvalidWaitTimeout},
+		{name: "empty", value: "", wantErr: errInvalidWaitTimeout},
+		{name: "sign-only", value: "-", wantErr: errInvalidWaitTimeout},
+		{name: "unit-only", value: "s", wantErr: errInvalidWaitTimeout},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := parseWaitTimeout(test.value)
-			if test.wantErr {
-				if err == nil {
-					t.Fatalf("parsed %q as %s, want error", test.value, got)
-				}
-				if !strings.Contains(err.Error(), "must be a duration such as 10s or 1m; a bare integer is seconds") {
-					t.Fatalf("error %q is not actionable", err)
-				}
-				if test.value != "" && !strings.Contains(err.Error(), test.value) && !strings.Contains(err.Error(), "#<redacted>") {
-					t.Fatalf("error %q does not name rejected value %q", err, test.value)
+			if test.wantErr != nil {
+				if !errors.Is(err, test.wantErr) {
+					t.Fatalf("parseWaitTimeout(%q) = (%s, %v), want error %v", test.value, got, err, test.wantErr)
 				}
 				return
 			}
@@ -105,48 +121,29 @@ func TestParseWaitTimeoutAcceptsBareSeconds(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("redacts-capability-fragment", func(t *testing.T) {
-		_, err := parseWaitTimeout("https://example.com/s#super-secret")
-		if err == nil {
-			t.Fatal("expected error")
-		}
-		if strings.Contains(err.Error(), "super-secret") || !strings.Contains(err.Error(), "#<redacted>") {
-			t.Fatalf("error leaked fragment: %q", err)
-		}
-	})
 }
 
 func TestGetWaitTimeoutBareSecondsReachLinkValidation(t *testing.T) {
-	// A bare integer is seconds, so it must get past flag parsing. An invalid
-	// link is enough to prove the duration was accepted.
-	for _, value := range []string{"10", "00", "30", "10s"} {
-		errorsOutput := &lockedTestBuffer{}
-		app := &App{Stderr: errorsOutput, Stdout: &lockedTestBuffer{}, Stdin: strings.NewReader("")}
-		code := app.Run(context.Background(), []string{"get", "unused-link", "--wait-timeout", value})
-		if code != ExitUsage {
-			t.Fatalf("%s: exit=%d stderr=%q", value, code, errorsOutput.String())
+	// A bare integer is seconds, so it must get past flag parsing on both
+	// receive commands. An invalid link proves the duration was accepted.
+	commands := [][]string{{"get"}, {"resume", "retry"}}
+	for _, cmd := range commands {
+		for _, value := range []string{"10", "00", "30", "10s"} {
+			errorsOutput := &lockedTestBuffer{}
+			app := &App{Stderr: errorsOutput, Stdout: &lockedTestBuffer{}, Stdin: strings.NewReader("")}
+			args := append(append([]string(nil), cmd...), "unused-link", "--wait-timeout", value)
+			code := app.Run(context.Background(), args)
+			if code != ExitUsage {
+				t.Fatalf("%v %s: exit=%d stderr=%q", cmd, value, code, errorsOutput.String())
+			}
+			got := errorsOutput.String()
+			if !strings.Contains(got, invalidCapabilityDiagnostic) {
+				t.Fatalf("%v %s: stderr=%q, want invalid-link diagnostic (duration should already have been accepted)", cmd, value, got)
+			}
+			if strings.Contains(got, "parse error") {
+				t.Fatalf("%v %s: stderr still reports a parse error: %q", cmd, value, got)
+			}
 		}
-		got := errorsOutput.String()
-		if !strings.Contains(got, invalidCapabilityDiagnostic) {
-			t.Fatalf("%s: stderr=%q, want invalid-link diagnostic (duration should already have been accepted)", value, got)
-		}
-		if strings.Contains(got, "parse error") {
-			t.Fatalf("%s: stderr still reports a parse error: %q", value, got)
-		}
-	}
-}
-
-func TestGetWaitTimeoutInvalidDurationIsActionable(t *testing.T) {
-	errorsOutput := &lockedTestBuffer{}
-	app := &App{Stderr: errorsOutput, Stdout: &lockedTestBuffer{}, Stdin: strings.NewReader("")}
-	code := app.Run(context.Background(), []string{"get", "unused-link", "--wait-timeout", "10S"})
-	if code != ExitUsage {
-		t.Fatalf("exit=%d stderr=%q", code, errorsOutput.String())
-	}
-	want := "get: invalid value \"10S\" for --wait-timeout: must be a duration such as 10s or 1m; a bare integer is seconds\n"
-	if errorsOutput.String() != want {
-		t.Fatalf("stderr=%q want=%q", errorsOutput.String(), want)
 	}
 }
 
