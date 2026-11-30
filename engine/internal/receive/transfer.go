@@ -12,6 +12,7 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/liveshare"
+	"github.com/windshare/windshare/core/session/protocolsession"
 
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	"github.com/windshare/windshare/core/transfer"
@@ -297,7 +298,7 @@ func (a *runner) finishGetTransfer(ctx context.Context, request preparedRequest,
 		ctx, execution.runtime, output, request.selection, observation, dependencies,
 	)
 	if code != stepReady {
-		if errors.Is(execution.admission.Err(), errReceiverP2PPathUnavailable) {
+		if code != stepInvalidRequest && errors.Is(execution.admission.Err(), errReceiverP2PPathUnavailable) {
 			return nil, stepNetworkFailure
 		}
 		return nil, code
@@ -331,19 +332,11 @@ func (a *runner) buildGetTransferJob(
 	if len(overrides) != 0 {
 		dependencies = overrides[0]
 	}
-	var admission getOutputAdmission
-	if output.operation != nil && output.operation.Valid() {
-		admission.operation = *output.operation
-		if admission.operation.Intent.SelectionSpec().Digest() != selection.Digest() {
-			err = transfer.ErrInvalidOutputBinding
-		}
-	} else {
-		admission, err = resolveGetOutputOperation(ctx, output.authority, dependencies, selection, output.admission, output.operationID)
-		if err == nil && output.operation != nil {
-			*output.operation = admission.operation
-		}
-	}
+	admission, err := acquireGetOutputOperation(ctx, output, dependencies, selection)
 	if err != nil {
+		if sessionID := currentProtocolSessionID(dependencies, runtime); !sessionID.IsZero() {
+			observation.session = sessionID
+		}
 		return nil, getOutputOperation{}, "", false, reportGetOutputAdmissionFailure(observation, err)
 	}
 	destination, adjusted, err := getOperationDestination(output.displayRoot, admission.operation)
@@ -369,6 +362,30 @@ func (a *runner) buildGetTransferJob(
 		return nil, getOutputOperation{}, "", false, observation.fail(stepLocalFailure, err)
 	}
 	return job, admission.operation, destination, adjusted, stepReady
+}
+
+func acquireGetOutputOperation(
+	ctx context.Context,
+	output getOutputPreparation,
+	dependencies getTransferDependencies,
+	selection transfer.SelectionSpec,
+) (getOutputAdmission, error) {
+	if output.operation != nil && output.operation.Valid() {
+		if output.operation.Intent.SelectionSpec().Digest() != selection.Digest() {
+			return getOutputAdmission{}, transfer.ErrInvalidOutputBinding
+		}
+		return getOutputAdmission{operation: *output.operation}, nil
+	}
+	admission, err := resolveGetOutputOperation(
+		ctx, output.authority, dependencies, selection, output.admission, output.operationID,
+	)
+	if err != nil {
+		return getOutputAdmission{}, err
+	}
+	if output.operation != nil {
+		*output.operation = admission.operation
+	}
+	return admission, nil
 }
 
 type getShapeResolver interface {
@@ -480,7 +497,34 @@ func resolveGetOutputOperation(
 	}, nil
 }
 
+func currentProtocolSessionID(
+	dependencies getTransferDependencies,
+	runtime *receiversession.Runtime,
+) protocolsession.ProtocolSessionID {
+	if provider, ok := dependencies.(transfer.SessionIdentity); ok && provider != nil {
+		if id := provider.ProtocolSessionID(); !id.IsZero() {
+			return id
+		}
+	}
+	if runtime != nil {
+		return runtime.ProtocolSessionID()
+	}
+	return protocolsession.ProtocolSessionID{}
+}
+
 func reportGetOutputAdmissionFailure(observation getObservation, err error) stepOutcome {
+	if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](err); ok && unmatched != nil {
+		record := diagnostics.New("receive.selection_unmatched", diagnostics.Fields{
+			"missing_selection_count": diagnostics.Uint(uint64(len(unmatched.MissingPaths()))),
+		})
+		if !observation.session.IsZero() {
+			record = record.Correlate(diagnostics.Fields{
+				"protocol_session_id": diagnostics.Identity(observation.session[:]),
+			})
+		}
+		observation.control.Diagnostics.Emit(record)
+		return observation.failLocal(stepInvalidRequest, LocalSelectionMissing, err)
+	}
 	observation.fail(stepLocalFailure, err)
 	switch {
 	case errors.Is(err, ErrRetainedOutputMissing):

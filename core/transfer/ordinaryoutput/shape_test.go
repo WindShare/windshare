@@ -3,6 +3,7 @@ package ordinaryoutput
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -147,8 +148,20 @@ func TestResolveShapePathProofs(t *testing.T) {
 			wantReason: ShapeFallbackSyntheticNearestAncestor,
 		},
 		{
-			name:     "unresolved target stays for later job",
-			targets:  []string{"photos/missing.jpg"},
+			name:     "mixed present and missing targets stay for later job",
+			targets:  []string{"photos/image.jpg", "photos/missing.jpg"},
+			wantKind: ShapeSyntheticSelection, wantName: "windshare",
+			wantReason: ShapeFallbackUnresolvedTarget,
+		},
+		{
+			name:     "mixed missing before present targets stay for later job",
+			targets:  []string{"a-missing", "photos/nested/second.jpg"},
+			wantKind: ShapeSyntheticSelection, wantName: "windshare",
+			wantReason: ShapeFallbackUnresolvedTarget,
+		},
+		{
+			name:     "file target with child path stays for later job",
+			targets:  []string{"photos/image.jpg", "photos/image.jpg/child"},
 			wantKind: ShapeSyntheticSelection, wantName: "windshare",
 			wantReason: ShapeFallbackUnresolvedTarget,
 		},
@@ -168,6 +181,105 @@ func TestResolveShapePathProofs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveShapeRejectsCompletelyUnmatchedCatalogPaths(t *testing.T) {
+	share := shapeID[catalog.ShareInstance](1)
+	root := shapeID[catalog.DirectoryID](2)
+	photos := shapeID[catalog.DirectoryID](3)
+	nested := shapeID[catalog.DirectoryID](4)
+	image := shapeID[catalog.FileID](5)
+	second := shapeID[catalog.FileID](6)
+	source := newShapeCatalog(t, share, map[catalog.DirectoryID][]catalog.Entry{
+		root:   {shapeDirectoryEntry(t, photos, "photos")},
+		photos: {shapeFileEntry(t, image, "image.jpg"), shapeDirectoryEntry(t, nested, "nested")},
+		nested: {shapeFileEntry(t, second, "second.jpg")},
+	})
+
+	for _, test := range []struct {
+		name    string
+		targets []string
+		want    []string
+	}{
+		{"missing root", []string{"missing"}, []string{"missing"}},
+		{"missing depth 2", []string{"photos/missing.jpg"}, []string{"photos/missing.jpg"}},
+		{"missing depth 3", []string{"photos/nested/missing.jpg"}, []string{"photos/nested/missing.jpg"}},
+		{"path under regular file", []string{"photos/image.jpg/sub"}, []string{"photos/image.jpg/sub"}},
+		{
+			"multiple all-missing paths across depths",
+			[]string{"photos/nested/missing.jpg", "missing-root", "photos/missing.jpg"},
+			[]string{"missing-root", "photos/missing.jpg", "photos/nested/missing.jpg"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			decision, err := ResolveShape(
+				context.Background(), source, pathSelection(t, share, root, test.targets), DefaultShapeProbeBudgetV1,
+			)
+			unmatched, ok := errors.AsType[*UnmatchedSelectionError](err)
+			if decision.Valid() || !errors.Is(err, ErrSelectionUnmatched) || !ok || !slices.Equal(unmatched.MissingPaths(), test.want) {
+				t.Fatalf("decision=%+v err=%v missing=%q", decision, err, unmatched.MissingPaths())
+			}
+			for _, raw := range test.want {
+				if strings.Contains(err.Error(), raw) {
+					t.Fatalf("error text %q disclosed raw catalog path %q", err.Error(), raw)
+				}
+			}
+			// Mutating the returned slice must not alter the error's internal state.
+			returned := unmatched.MissingPaths()
+			returned[0] = "mutated"
+			if !slices.Equal(unmatched.MissingPaths(), test.want) {
+				t.Fatalf("MissingPaths exposed internal slice: %q", unmatched.MissingPaths())
+			}
+		})
+	}
+
+	t.Run("omitted synthetic root falls back while omitted non-root directory stays unmatched", func(t *testing.T) {
+		omittedRootCatalog := &staticShapeCatalog{
+			cursors: map[catalog.DirectoryID]*shapeCursor{
+				root:   {pages: []catalog.CatalogPage{shapePageWithOmissions(share, root, []catalog.Entry{shapeDirectoryEntry(t, photos, "photos")}, 1, 1)}},
+				photos: {pages: []catalog.CatalogPage{shapePageWithOmissions(share, photos, nil, 2, 0)}},
+			},
+		}
+		decision, err := ResolveShape(
+			context.Background(), omittedRootCatalog, pathSelection(t, share, root, []string{"photos/missing.jpg"}), DefaultShapeProbeBudgetV1,
+		)
+		if err != nil || decision.Kind() != ShapeSyntheticSelection || decision.FallbackReason() != ShapeFallbackIncompleteGeneration {
+			t.Fatalf("omittedRoot decision=%+v err=%v", decision, err)
+		}
+
+		omittedSubdirCatalog := &staticShapeCatalog{
+			cursors: map[catalog.DirectoryID]*shapeCursor{
+				root:   {pages: []catalog.CatalogPage{shapePageWithOmissions(share, root, []catalog.Entry{shapeDirectoryEntry(t, photos, "photos")}, 1, 0)}},
+				photos: {pages: []catalog.CatalogPage{shapePageWithOmissions(share, photos, nil, 2, 1)}},
+			},
+		}
+		decision, err = ResolveShape(
+			context.Background(), omittedSubdirCatalog, pathSelection(t, share, root, []string{"photos/missing.jpg"}), DefaultShapeProbeBudgetV1,
+		)
+		unmatched, ok := errors.AsType[*UnmatchedSelectionError](err)
+		if decision.Valid() || !errors.Is(err, ErrSelectionUnmatched) || !ok || !slices.Equal(unmatched.MissingPaths(), []string{"photos/missing.jpg"}) {
+			t.Fatalf("omittedSubdir decision=%+v err=%v missing=%q", decision, err, unmatched.MissingPaths())
+		}
+	})
+
+	t.Run("budget exhaustion on later branch falls back instead of claiming unmatched", func(t *testing.T) {
+		decision, err := ResolveShape(
+			context.Background(), source,
+			pathSelection(t, share, root, []string{"a-missing", "photos/nested/second.jpg"}),
+			shapeBudget(t, 4, 4, 10, 1<<20, 2),
+		)
+		if err != nil || decision.Kind() != ShapeSyntheticSelection || decision.FallbackReason() != ShapeFallbackDepthBudget {
+			t.Fatalf("decision=%+v err=%v", decision, err)
+		}
+	})
+
+	t.Run("constructor rejects invalid or duplicate paths", func(t *testing.T) {
+		for _, bad := range [][]string{nil, {"../escape"}, {"dup", "dup"}} {
+			if _, err := NewUnmatchedSelectionError(bad); !errors.Is(err, ErrInvalidShapeResolution) {
+				t.Fatalf("NewUnmatchedSelectionError(%q) = %v", bad, err)
+			}
+		}
+	})
 }
 
 func TestResolveShapePartialDirectoryUsesCanonicalTruncatedName(t *testing.T) {

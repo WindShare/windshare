@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +38,10 @@ const (
 	v2ResumeFileBytes        = 8 << 20
 	v2FailureLogStreamBytes  = 4 << 10
 	v2OutputControlDirectory = ".windshare-tmp"
+	// v2UsageExitCode is wind's exit status for a request the user must correct.
+	v2UsageExitCode = 2
+	// v2DefaultResultFolder names the result root of a synthetic selection.
+	v2DefaultResultFolder = "windshare"
 
 	v2PionRelayCutPayloadBytes  int64 = 1 << 20
 	v2PionRelayCutBlockBytes          = 4 << 10
@@ -399,6 +407,69 @@ func TestLongV2ProcessProgressiveCatalogConcurrentReceiversAndSelection(t *testi
 	assertV2OutputInventory(t, selectedOutput, map[string]bool{
 		"a.txt": false,
 	})
+
+	// Completely unmatched --only selections (including depth >= 3 paths under
+	// existing directories and paths under a regular file) must fail before
+	// creating any result folder or resumable operation, while leaving a user's
+	// own folder under the default synthetic name untouched.
+	unmatchedOutput := testoutputroot.New(t).RootPath
+	if err := os.MkdirAll(filepath.Join(unmatchedOutput, v2DefaultResultFolder), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, missingPath := range []string{
+		"missing-root",
+		"tree/missing.txt",
+		"tree/nested/missing.txt",
+		"tree/nested/a.txt/sub",
+	} {
+		unmatched := startTracedV2Process(
+			t, scenario, v2GetCommandComponent, binaries.wind,
+			"get", shareLink, "-o", unmatchedOutput, "--only", missingPath,
+		)
+		unmatched.forbidStderr(capabilitySecrets...)
+		unmatched.forbidUserTrace(slices.Concat(capabilitySecrets, []string{root, missingPath, unmatchedOutput})...)
+		result, err := unmatched.waitResultWithin(t, v2ProcessTimeout)
+		if cleanErr := testprocess.RequireClean(result, err); cleanErr != nil || *result.ExitCode != v2UsageExitCode {
+			t.Fatalf("unmatched receiver (%s): clean=%v result=%+v stdout=%q stderr=%q",
+				missingPath, cleanErr, result, unmatched.stdout.String(), unmatched.stderr.String())
+		}
+		stderrText := unmatched.stderr.String()
+		if !strings.Contains(stderrText, "Not found in this share:") ||
+			!strings.Contains(stderrText, fmt.Sprintf(`--only %q`, missingPath)) ||
+			strings.Contains(stderrText, "Download finished partially") ||
+			strings.Contains(stderrText, "Saved partials") {
+			t.Fatalf("unmatched receiver (%s) stderr=%q", missingPath, stderrText)
+		}
+		assertV2UnmatchedSelectionTrace(t, unmatched, 1)
+		assertV2OutputInventory(t, unmatchedOutput, map[string]bool{v2DefaultResultFolder: true})
+		if _, err := os.Lstat(filepath.Join(unmatchedOutput, v2OutputControlDirectory)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("unmatched selection (%s) created control dir: %v", missingPath, err)
+		}
+	}
+
+	// A mixed --only selection must still deliver its matched file, report only
+	// the missing path, and exit with usage status 2.
+	mixedOutput := testoutputroot.New(t).RootPath
+	mixed := startV2Process(
+		t, scenario, v2GetCommandComponent, binaries.wind,
+		"get", shareLink, "-o", mixedOutput, "--only", "tree/nested/a.txt", "--only", "tree/nested/missing.txt",
+	)
+	mixedResult, err := mixed.waitResultWithin(t, v2ProcessTimeout)
+	if cleanErr := testprocess.RequireClean(mixedResult, err); cleanErr != nil || *mixedResult.ExitCode != v2UsageExitCode {
+		t.Fatalf("mixed receiver: clean=%v result=%+v stdout=%q stderr=%q",
+			cleanErr, mixedResult, mixed.stdout.String(), mixed.stderr.String())
+	}
+	assertV2File(t, filepath.Join(mixedOutput, v2DefaultResultFolder, "tree", "nested", "a.txt"), []byte("selected-content"))
+	assertV2OutputInventory(t, mixedOutput, map[string]bool{
+		v2DefaultResultFolder:                        true,
+		v2DefaultResultFolder + "/tree":              true,
+		v2DefaultResultFolder + "/tree/nested":       true,
+		v2DefaultResultFolder + "/tree/nested/a.txt": false,
+	})
+	if mixedStderr := mixed.stderr.String(); !strings.Contains(mixedStderr, `--only "tree/nested/missing.txt"`) ||
+		strings.Contains(mixedStderr, `--only "tree/nested/a.txt"`) {
+		t.Fatalf("mixed receiver stderr=%q", mixedStderr)
+	}
 	scenario.requireSuccess(t)
 }
 
@@ -757,5 +828,45 @@ func assertV2OutputInventory(t *testing.T, root string, expected map[string]bool
 	}
 	if len(remaining) != 0 {
 		t.Fatalf("output inventory is missing artifacts: %#v", remaining)
+	}
+}
+
+func assertV2UnmatchedSelectionTrace(t *testing.T, process *v2Process, wantMissing uint64) {
+	t.Helper()
+	records, _ := readV5UserTrace(t, process.userTracePath, process.userTraceCommand)
+	var sawUnmatched, sawFailed bool
+	var liveSessionID, unmatchedSessionID string
+	for _, record := range records {
+		switch record.Event {
+		case "receive_generation_changed":
+			if record.Correlation != nil && record.Correlation.ProtocolSessionID != "" {
+				liveSessionID = record.Correlation.ProtocolSessionID
+			}
+		case "receive.selection_unmatched":
+			var got string
+			if err := json.Unmarshal(record.Payload["missing_selection_count"], &got); err != nil || got != strconv.FormatUint(wantMissing, 10) {
+				t.Fatalf("receive.selection_unmatched missing_selection_count = %s (err=%v), want %q",
+					string(record.Payload["missing_selection_count"]), err, strconv.FormatUint(wantMissing, 10))
+			}
+			if record.Correlation != nil {
+				unmatchedSessionID = record.Correlation.ProtocolSessionID
+			}
+			sawUnmatched = true
+		case "command_failed":
+			var exitCode int
+			if err := json.Unmarshal(record.Payload["exit_code"], &exitCode); err != nil || exitCode != v2UsageExitCode {
+				t.Fatalf("command_failed exit_code = %s (err=%v), want %d",
+					string(record.Payload["exit_code"]), err, v2UsageExitCode)
+			}
+			sawFailed = true
+		case "transfer_settled":
+			t.Fatalf("unmatched selection unexpectedly settled a transfer job")
+		}
+	}
+	if !sawUnmatched || !sawFailed {
+		t.Fatalf("unmatched selection trace missing expected events: unmatched=%t failed=%t", sawUnmatched, sawFailed)
+	}
+	if liveSessionID == "" || unmatchedSessionID != liveSessionID {
+		t.Fatalf("receive.selection_unmatched protocol_session_id = %q, want live session %q", unmatchedSessionID, liveSessionID)
 	}
 }

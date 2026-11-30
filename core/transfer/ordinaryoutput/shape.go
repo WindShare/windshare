@@ -3,13 +3,63 @@ package ordinaryoutput
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
-var ErrInvalidShapeResolution = errors.New("ordinary output shape resolution is invalid")
+var (
+	ErrInvalidShapeResolution = errors.New("ordinary output shape resolution is invalid")
+	// ErrSelectionUnmatched reports that construction-time shape resolution
+	// proved every requested catalog path absent within the probe budget.
+	ErrSelectionUnmatched = errors.New("ordinary output selection matched no catalog paths")
+)
+
+// UnmatchedSelectionError carries the canonical, sorted catalog paths that
+// shape resolution proved absent when no requested target existed in the share.
+// Error text intentionally omits raw catalog paths so diagnostic logs stay
+// privacy-safe; callers inspect MissingPaths directly for user presentation.
+type UnmatchedSelectionError struct {
+	missingPaths []string
+}
+
+func NewUnmatchedSelectionError(paths []string) (*UnmatchedSelectionError, error) {
+	if len(paths) == 0 {
+		return nil, ErrInvalidShapeResolution
+	}
+	canonical := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for _, raw := range paths {
+		path, err := NewSourceCatalogPath(raw)
+		if err != nil {
+			return nil, errors.Join(ErrInvalidShapeResolution, err)
+		}
+		if _, exists := seen[path.String()]; exists {
+			return nil, ErrInvalidShapeResolution
+		}
+		seen[path.String()] = struct{}{}
+		canonical = append(canonical, path.String())
+	}
+	sort.Strings(canonical)
+	return &UnmatchedSelectionError{missingPaths: canonical}, nil
+}
+
+func (err *UnmatchedSelectionError) Error() string {
+	return ErrSelectionUnmatched.Error()
+}
+
+func (err *UnmatchedSelectionError) Unwrap() error {
+	return ErrSelectionUnmatched
+}
+
+func (err *UnmatchedSelectionError) MissingPaths() []string {
+	if err == nil {
+		return nil
+	}
+	return slices.Clone(err.missingPaths)
+}
 
 type ShapeKind uint8
 

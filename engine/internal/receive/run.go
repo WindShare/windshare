@@ -143,7 +143,7 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 	failure := active.observation.failureSnapshot()
 	replacementErr := active.replacementFailure()
 	failure.Cause = errors.Join(failure.Cause, replacementErr, peerStop, relayStop)
-	if replacementErr != nil && failure.Code == 0 {
+	if replacementErr != nil && failure.Code == 0 && failure.Local == LocalFailureNone {
 		if boundary, ok := errors.AsType[*transferfault.BoundaryError](failure.Cause); ok &&
 			boundary != nil && IsTerminalSessionTransportFault(boundary.Fault()) {
 			failure.Fault = boundary.Fault()

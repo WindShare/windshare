@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/recovery"
+	"slices"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
@@ -12,6 +13,7 @@ import (
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
 )
@@ -75,16 +77,21 @@ func (failure Failure) Unwrap() []error {
 }
 
 type Result struct {
-	OutputAttention     recovery.AttentionReason
-	Recovery            RecoveryOutcome
-	Transfer            transfer.JobResult
-	Operation           receivecontract.OperationID
-	Job                 transfer.TransferJobID
-	Destination         string
-	DestinationAdjusted bool
-	NameAdjustments     output.NameAdjustmentSummary
-	Elapsed             time.Duration
-	Connectivity        downloadmetrics.Snapshot
+	OutputAttention recovery.AttentionReason
+	Recovery        RecoveryOutcome
+	// MissingSelectionPaths is the authoritative consumer-facing list of
+	// unmatched --only catalog paths, populated for both construction-time
+	// rejection (where Transfer is zero) and transfer-time discovery, and
+	// omitted when a cleanup failure takes precedence.
+	MissingSelectionPaths []string
+	Transfer              transfer.JobResult
+	Operation             receivecontract.OperationID
+	Job                   transfer.TransferJobID
+	Destination           string
+	DestinationAdjusted   bool
+	NameAdjustments       output.NameAdjustmentSummary
+	Elapsed               time.Duration
+	Connectivity          downloadmetrics.Snapshot
 }
 type SettlementInput struct {
 	Result                                                                                      transfer.JobResult
@@ -111,6 +118,11 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 	}
 	cause := failure.Cause
 	stop := shareStopSource(cause, failure.ReplacementCause)
+	if failure.Local == LocalSelectionMissing && cleanupErr == nil {
+		// A proven unmatched selection owns no retained operation; keep teardown
+		// share stops from masking the missing-path guidance.
+		stop = ShareStopUnconfirmed
+	}
 	if stop != ShareStopUnconfirmed && failure.Code == 0 && class != task.FailureUsage {
 		failure = Failure{Code: FailureShareStopped, Cause: cause}
 		class = task.FailureNetwork
@@ -120,6 +132,11 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		class = task.FailureLocal
 	}
 	value := Result{Recovery: RecoveryOutcome{Reason: recoveryReason(class, failure, transfer.JobResult{}, cleanupErr), ShareStop: stop}}
+	if cleanupErr == nil && failure.Local == LocalSelectionMissing {
+		if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](cause); ok && unmatched != nil {
+			value.MissingSelectionPaths = unmatched.MissingPaths()
+		}
+	}
 	if attention, ok := errors.AsType[*output.AttentionError](cause); ok {
 		value.OutputAttention = attention.Reason
 	}
@@ -181,7 +198,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	}
 	result := task.Completion[Result]{
 		Outcome: outcome, FailureClass: class, CleanupError: input.CleanupError,
-		Value: Result{Transfer: r, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
+		Value: Result{MissingSelectionPaths: settledMissingSelectionPaths(r, input.CleanupError), Transfer: r, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
 	}
 	if outcome != task.OutcomeSuccess {
 		// The typed reason keeps application precedence while the error tree retains
@@ -213,6 +230,13 @@ func (input SettlementInput) diagnosticCauses() error {
 	return errors.Join(input.AdmissionError, input.RuntimeError, input.ConnectionError,
 		input.ReplacementError, input.ContextError, input.CleanupError, r.TerminationCause, r.SettlementFailure,
 		r.SelectionResolutionFailure, r.SourceDriftFailure)
+}
+
+func settledMissingSelectionPaths(r transfer.JobResult, cleanupErr error) []string {
+	if cleanupErr != nil {
+		return nil
+	}
+	return slices.Clone(r.MissingSelectionPaths)
 }
 
 func provesMissingSelection(r transfer.JobResult) bool {

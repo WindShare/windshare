@@ -5,10 +5,21 @@ package receive
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/windshare/windshare/adapters/filesystem"
+	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/session/protocolsession"
+	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine/internal/task"
 )
 
 func TestResumeMissingOperationReportsDomainFailureBeforeShapeResolution(t *testing.T) {
@@ -56,5 +67,186 @@ func TestAutomaticSelectionRejectsExplicitNotFoundResult(t *testing.T) {
 		resolver, getReopenSelection(t, true, nil), OutputCreateOrResume, receivecontract.OperationID{})
 	if !errors.Is(err, errGetOutputReservationContract) || resolver.calls != 0 {
 		t.Fatalf("provider's contradictory result = %v; shape calls = %d", err, resolver.calls)
+	}
+}
+
+func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *testing.T) {
+	ctx := context.Background()
+	outDir := newCLICertifiedOutputTestRoot(t)
+	userFolder := filepath.Join(outDir, "windshare")
+	if err := os.Mkdir(userFolder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	authority, err := (filesystem.FilesystemOutput{
+		RootPath: outDir, CreateRoot: true,
+	}).NewOutputAuthority(OutputConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authority.Close()
+	if err := authority.BindDestination(ctx); err != nil {
+		t.Fatalf("bind = %v", err)
+	}
+
+	unmatched, err := ordinaryoutput.NewUnmatchedSelectionError([]string{"tree/nested/missing.txt", "missing-root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := &fixedGetShapeResolver{err: unmatched}
+	selection := getReopenSelection(t, false, []string{"missing-root", "tree/nested/missing.txt"})
+	admission, resolveErr := resolveGetOutputOperation(
+		ctx, authority, resolver, selection, OutputCreateOrResume, receivecontract.OperationID{},
+	)
+	if !errors.Is(resolveErr, ordinaryoutput.ErrSelectionUnmatched) || admission.operation.Valid() || resolver.calls != 1 {
+		t.Fatalf("resolveGetOutputOperation = (%+v, %v), calls=%d", admission, resolveErr, resolver.calls)
+	}
+
+	// Because CreateOperation was never called, neither .windshare-tmp nor any
+	// synthetic result folder exists, and the user's pre-existing folder stays intact.
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "windshare" || !entries[0].IsDir() {
+		t.Fatalf("unexpected entries in %s after unmatched selection: %v", outDir, entries)
+	}
+	if _, err := os.Lstat(filepath.Join(outDir, ".windshare-tmp")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("unmatched selection created control directory: %v", err)
+	}
+
+	stream, err := diagnostics.NewStream(8, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessionID protocolsession.ProtocolSessionID
+	sessionID[0] = 0x5a
+	sessionID[15] = 0xa5
+	observation := getObservation{
+		observationState: &observationState{
+			control: task.Control{Diagnostics: stream.Sink()},
+		},
+		session: sessionID,
+	}
+	step := reportGetOutputAdmissionFailure(observation, resolveErr)
+	stream.Close()
+
+	failure := observation.failureSnapshot()
+	if step != stepInvalidRequest || failure.Local != LocalSelectionMissing || !errors.Is(failure.Cause, ordinaryoutput.ErrSelectionUnmatched) {
+		t.Fatalf("step=%v failure=%+v", step, failure)
+	}
+	var sawDiagnostic bool
+	wantSession := diagnostics.Identity(sessionID[:]).Text()
+	for rec := range stream.Records() {
+		if rec.Name() == "receive.selection_unmatched" {
+			sawDiagnostic = true
+			if got := rec.Payload().Get("missing_selection_count").Uint(); got != 2 {
+				t.Fatalf("missing_selection_count = %d, want 2", got)
+			}
+			if got := rec.Correlation().Get("protocol_session_id").Text(); got != wantSession {
+				t.Fatalf("protocol_session_id = %q, want %q", got, wantSession)
+			}
+		}
+	}
+	if !sawDiagnostic {
+		t.Fatal("missing receive.selection_unmatched diagnostic record")
+	}
+
+	// Zero session IDs must not emit a bogus all-zeros correlation value.
+	zeroStream, err := diagnostics.NewStream(8, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reportGetOutputAdmissionFailure(getObservation{
+		observationState: &observationState{control: task.Control{Diagnostics: zeroStream.Sink()}},
+	}, resolveErr)
+	zeroStream.Close()
+	for rec := range zeroStream.Records() {
+		if rec.Name() == "receive.selection_unmatched" && rec.Correlation().Get("protocol_session_id").Present() {
+			t.Fatalf("zero session emitted protocol_session_id correlation: %+v", rec.Correlation())
+		}
+	}
+
+	// Even if the share stops during teardown, preparation settlement must keep
+	// missing-selection usage semantics, keep Transfer strictly zero, and never
+	// prompt for pause recovery.
+	failureWithTeardownStop := failure
+	failureWithTeardownStop.Cause = errors.Join(failure.Cause, relayset.ErrReceiverShareStopped)
+	prompts := 0
+	completed := runOperation(ctx, Request{
+		Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+		Connectivity: ConnectivityRelayOnly,
+		Only:         []string{"missing-root", "tree/nested/missing.txt"},
+		Destination:  outDir,
+		OnPause: func(context.Context, Pause) (RecoveryAction, error) {
+			prompts++
+			return RecoveryExit, nil
+		},
+	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, _ *getOutputPreparation) task.Completion[Result] {
+		settled := settlePreparationFailure(step, failureWithTeardownStop, nil, nil)
+		settled.Value.Destination = outDir
+		return settled
+	})
+	if prompts != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureUsage ||
+		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
+		!completed.Value.Operation.IsZero() || !completed.Value.Job.IsZero() ||
+		completed.Value.Destination != outDir ||
+		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"missing-root", "tree/nested/missing.txt"}) ||
+		completed.Value.Transfer.Outcome != 0 || completed.Value.Transfer.MissingSelectionPaths != nil {
+		t.Fatalf("completed=%+v prompts=%d", completed, prompts)
+	}
+
+	// A cleanup error takes precedence and must not report missing selection paths
+	// on either preparation or transfer settlement.
+	cleanupSettled := settlePreparationFailure(step, failure, nil, errors.New("cleanup failed"))
+	if cleanupSettled.FailureClass != task.FailureLocal ||
+		cleanupSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
+		cleanupSettled.Value.MissingSelectionPaths != nil {
+		t.Fatalf("cleanupSettled=%+v", cleanupSettled)
+	}
+	transferCleanupSettled, err := Settle(SettlementInput{
+		Result: transfer.JobResult{
+			Outcome:                    transfer.DirectTreeOutcomePartial,
+			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
+			MissingSelectionPaths:      []string{"missing-root"},
+			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
+		},
+		CleanupError: errors.New("cleanup failed"),
+	})
+	if err != nil || transferCleanupSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
+		transferCleanupSettled.Value.MissingSelectionPaths != nil {
+		t.Fatalf("transferCleanupSettled=%+v err=%v", transferCleanupSettled, err)
+	}
+
+	// Failure setters on observationState must clear mutually exclusive discriminants.
+	observation.failCode(stepLocalFailure, FailureOutputOwnership)
+	if snap := observation.failureSnapshot(); snap.Local != LocalFailureNone || snap.Code != FailureOutputOwnership {
+		t.Fatalf("failCode retained stale local failure: %+v", snap)
+	}
+	observation.failLocal(stepInvalidRequest, LocalSelectionMissing, resolveErr)
+	if snap := observation.failureSnapshot(); snap.Local != LocalSelectionMissing || snap.Code != 0 {
+		t.Fatalf("failLocal retained stale failure code: %+v", snap)
+	}
+	observation.fail(stepLocalFailure, errors.New("plain"))
+	if snap := observation.failureSnapshot(); snap.Local != LocalFailureNone || snap.Code != 0 {
+		t.Fatalf("fail retained stale discriminants: %+v", snap)
+	}
+}
+
+type sessionIDTransferDeps struct {
+	getTransferDependencies
+	sessionID protocolsession.ProtocolSessionID
+}
+
+func (deps sessionIDTransferDeps) ProtocolSessionID() protocolsession.ProtocolSessionID {
+	return deps.sessionID
+}
+
+func TestCurrentProtocolSessionIDPrefersContinuationSession(t *testing.T) {
+	var replaced protocolsession.ProtocolSessionID
+	replaced[0] = 0x77
+	got := currentProtocolSessionID(sessionIDTransferDeps{sessionID: replaced}, nil)
+	if got != replaced {
+		t.Fatalf("currentProtocolSessionID = %x, want %x", got, replaced)
 	}
 }
