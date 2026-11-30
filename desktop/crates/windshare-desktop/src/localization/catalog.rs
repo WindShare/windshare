@@ -105,7 +105,7 @@ messages! {
     AccountStorageError => ("Local account file cannot be read or is invalid. Repair or remove it, then retry.", "无法读取本地账号文件或文件无效。请修复或移除后重试。"),
     AccountDenied => ("This device was denied access to the official relay.", "这台设备的官方中转授权已被拒绝。"),
     AccountSpent => ("Daily relay data used up. Relayed transfers have lowest priority.", "今日中转流量已用完，中转传输使用最低优先级。"),
-    AccountStale => ("Updating daily allowance. Relayed transfers have lower priority.", "正在更新今日额度，中转传输暂时使用较低优先级。"),
+    AccountStale => ("Updating daily allowance. Relayed transfers temporarily have lowest priority.", "正在更新今日额度，中转传输暂时使用最低优先级。"),
     AccountRemaining => ("Relay data left today", "今日剩余中转流量"),
     AccountPriorityRemaining => ("Priority time left during congestion", "拥堵时剩余优先时长"),
     AccountStandardPriority => ("Standard priority", "标准优先级"),
