@@ -184,34 +184,50 @@ fn a_new_account_cannot_start_an_episode_during_another_accounts_handoff() {
 #[test]
 fn just_granted_priority_and_bandwidth_limited_writer_handoffs_both_meter() {
     // One-head offers leave only the competing head after a grant. With lookahead,
-    // the same priority writer's successor is selected during the socket handoff.
-    for (rate, step_ms, lookahead) in [(1_000_000, 10, 1), (12_500_000, 4, 3), (37_500_000, 1, 3)] {
-        one_grant_per_refill(rate, step_ms, lookahead);
+    // the same writer's successor is selected during the socket handoff. Using a
+    // tight threshold window ensures neither Priority nor Standard/Lowest grant
+    // turns drop a single refill interval.
+    for competitor in [Attribution::Anonymous, account(2)] {
+        for (rate, step_ms, lookahead, duration_ms) in [
+            (1_000_000, 10, 1, 150),
+            (12_500_000, 4, 3, 152),
+            (37_500_000, 1, 3, 150),
+        ] {
+            one_grant_per_refill(rate, step_ms, lookahead, duration_ms, competitor);
+        }
     }
 }
 
-fn one_grant_per_refill(rate: u64, step_ms: usize, lookahead: usize) {
+fn one_grant_per_refill(
+    rate: u64,
+    step_ms: usize,
+    lookahead: usize,
+    duration_ms: u64,
+    competitor: Attribution,
+) {
     let access = Service::default();
     let mut state = State::new();
     let start = Instant::now();
     state.pacing.node.configure(Some(rate), start);
-    access.refresh(
-        ISSUER,
-        [1; 16],
-        Entitlement {
-            version: 1,
-            day: 0,
-            valid_until: 300,
-            remaining_bytes: 1,
-            remaining_priority_seconds: 1,
-        },
-        100,
-    );
+    for (id, priority_seconds) in [(1, 1), (2, 0)] {
+        access.refresh(
+            ISSUER,
+            [id; 16],
+            Entitlement {
+                version: 1,
+                day: 0,
+                valid_until: 300,
+                remaining_bytes: 1,
+                remaining_priority_seconds: priority_seconds,
+            },
+            100,
+        );
+    }
     state.refresh_classes(&access, 100);
     let windows = [Arc::<WriteWindow>::default(), Arc::default()];
     let _occupied = windows.each_ref().map(|w| w.reserve(1).unwrap());
     let frame = rate * u64::try_from(step_ms).unwrap() / 1000;
-    let lanes = [account(1), Attribution::Anonymous]
+    let lanes = [account(1), competitor]
         .into_iter()
         .enumerate()
         .map(|(i, peer)| {
@@ -229,7 +245,7 @@ fn one_grant_per_refill(rate: u64, step_ms: usize, lookahead: usize) {
     let mut emitted = Vec::new();
     // Exactly one frame fits at each refill. Both actors republish before the next pass.
     state.pacing.node.charge(MAX_FRAME);
-    for ms in (0..=200).step_by(step_ms) {
+    for ms in (0..=duration_ms).step_by(step_ms) {
         let now = start + Duration::from_millis(ms);
         for lane in &lanes {
             state.offer(*lane, std::iter::repeat_n(frame, lookahead), now);
@@ -249,6 +265,150 @@ fn one_grant_per_refill(rate: u64, step_ms: usize, lookahead: usize) {
             drop(state.take(WriterId::from(window.as_ref())));
         }
     }
+    assert_eq!(
+        emitted,
+        [([1; 16], 100)],
+        "rate {rate}, step {step_ms}, lookahead {lookahead}, competitor {competitor:?}"
+    );
+}
+
+#[test]
+fn unclaimed_competitor_grant_expires_without_billing_stalled_peer() {
+    let access = Service::default();
+    let mut state = State::new();
+    let start = Instant::now();
+    let rate = 12_500_000;
+    state.pacing.node.configure(Some(rate), start);
+    for (id, priority_seconds) in [(1, 1), (2, 0)] {
+        access.refresh(
+            ISSUER,
+            [id; 16],
+            Entitlement {
+                version: 1,
+                day: 0,
+                valid_until: 300,
+                remaining_bytes: 1,
+                remaining_priority_seconds: priority_seconds,
+            },
+            100,
+        );
+    }
+    state.refresh_classes(&access, 100);
+    let windows = [Arc::<WriteWindow>::default(), Arc::default()];
+    let _occupied = windows.each_ref().map(|w| w.reserve(1).unwrap());
+    let lanes = [account(1), account(2)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, peer)| {
+            state
+                .register(
+                    Key([u8::try_from(i + 1).unwrap(); 12], [0; 16], 1),
+                    peer,
+                    access.class(peer, 100).0,
+                    Arc::default(),
+                    Arc::clone(&windows[i]),
+                )
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let frame = rate * 4 / 1000;
+    let mut emitted = Vec::new();
+    state.pacing.node.charge(MAX_FRAME);
+    for ms in (0..=400).step_by(4) {
+        let now = start + Duration::from_millis(ms);
+        for lane in &lanes {
+            state.offer(*lane, std::iter::repeat_n(frame, 3), now);
+        }
+        emitted.extend(state.grant_pending(
+            None,
+            now,
+            Some((
+                ISSUER,
+                Sample {
+                    monotonic: now,
+                    utc: Duration::from_millis(100_000 + ms),
+                },
+            )),
+        ));
+        // Only the Priority actor claims grants; the Standard actor stalls on its first grant.
+        drop(state.take(WriterId::from(windows[0].as_ref())));
+    }
+    assert_eq!(emitted, []);
+}
+
+#[test]
+fn recent_competitor_grant_bridges_handoff_when_both_windows_are_full() {
+    let access = Service::default();
+    let mut state = State::new();
+    let start = Instant::now();
+    let rate = 12_500_000;
+    let frame = rate * 2 / 1000; // 2ms of bandwidth per frame
+    state.pacing.node.configure(Some(rate), start);
+    for (id, priority_seconds) in [(1, 1), (2, 0)] {
+        access.refresh(
+            ISSUER,
+            [id; 16],
+            Entitlement {
+                version: 1,
+                day: 0,
+                valid_until: 300,
+                remaining_bytes: 1,
+                remaining_priority_seconds: priority_seconds,
+            },
+            100,
+        );
+    }
+    state.refresh_classes(&access, 100);
+    let windows = [Arc::<WriteWindow>::default(), Arc::default()];
+    let _occupied = windows.each_ref().map(|w| w.reserve(1).unwrap());
+    let lanes = [account(1), account(2)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, peer)| {
+            state
+                .register(
+                    Key([u8::try_from(i + 1).unwrap(); 12], [0; 16], 1),
+                    peer,
+                    access.class(peer, 100).0,
+                    Arc::default(),
+                    Arc::clone(&windows[i]),
+                )
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut emitted = Vec::new();
+    let mut both_full_handoffs = 0usize;
+    state.pacing.node.charge(MAX_FRAME);
+    for ms in (0..=150).step_by(2) {
+        let now = start + Duration::from_millis(ms);
+        let at = Sample {
+            monotonic: now,
+            utc: Duration::from_millis(100_000 + ms),
+        };
+        for lane in &lanes {
+            state.offer(*lane, std::iter::repeat_n(frame, 3), now);
+        }
+        emitted.extend(state.grant_pending(None, now, Some((ISSUER, at))));
+        // On Standard's first WFQ turn (ms = 12), defer both actors across ms = 14
+        // (Priority granted) and ms = 16 (Pressure::Handoff while both writers are full
+        // and neither receives a grant in that pass), then drain and catch up at ms = 16.
+        if ms == 12 || ms == 14 {
+            assert!(state.is_bridging_handoff(now));
+            continue;
+        }
+        let took_priority = state.take(WriterId::from(windows[0].as_ref())).is_some();
+        let took_standard = state.take(WriterId::from(windows[1].as_ref())).is_some();
+        if ms == 16 {
+            assert!(state.is_bridging_handoff(now));
+            assert!(took_priority && took_standard);
+            both_full_handoffs += 1;
+            emitted.extend(state.grant_pending(None, now, Some((ISSUER, at))));
+            for window in &windows {
+                drop(state.take(WriterId::from(window.as_ref())));
+            }
+        }
+    }
+    assert_eq!(both_full_handoffs, 1);
     assert_eq!(emitted, [([1; 16], 100)]);
 }
 

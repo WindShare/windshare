@@ -200,9 +200,6 @@ impl State {
     ) -> Vec<(AccountId, u64)> {
         let available = self.pacing.replenish(now);
         let mut remaining = available;
-        if meter.is_some() {
-            self.candidates.clear();
-        }
         let pressure = loop {
             let result = self.scheduler.try_next(|session, class, bytes| {
                 let id = self.sessions[&session].directions[0];
@@ -218,11 +215,11 @@ impl State {
                 }
                 remaining
                     .reserve(class, bytes)
-                    .then_some(class)
+                    .then_some(())
                     .ok_or(Unavailable::Bandwidth)
             });
-            let (session, grant) = match result {
-                Ok(Some((session, bytes, class))) => (session, Some((bytes, class))),
+            let (session, granted_bytes) = match result {
+                Ok(Some((session, bytes, ()))) => (session, Some(bytes)),
                 Err(Unavailable::Writer(session)) => {
                     self.scheduler.withdraw(session);
                     (session, None)
@@ -242,14 +239,7 @@ impl State {
                 .expect("ready direction");
             let lane = self.lanes.get_mut(&id).expect("ready lane");
             lane.queued = false;
-            if let Some((bytes, class)) = grant {
-                if class == Class::Priority
-                    && let Some((issuer, _)) = meter
-                {
-                    // Reserving the grant proved this writer was admissible before its window filled.
-                    self.candidates
-                        .add(lane.attribution.principal(session.0), class, issuer);
-                }
+            if let Some(bytes) = granted_bytes {
                 lane.heads.pop_front();
                 lane.unclaimed += 1;
                 debug_assert!(self.active_lanes.contains(&id));
@@ -279,17 +269,19 @@ impl State {
     }
 
     fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
+        self.candidates.clear();
         for &id in &self.active_lanes {
             let lane = &self.lanes[&id];
             let writer = &self.writers[&lane.writer];
             let writable = lane.heads.front().is_some_and(|&bytes| writer.fits(bytes));
-            if !(writable || lane.unclaimed != 0 && writer.recent_grant(id, now)) {
-                continue;
-            }
-            let class = lane.class;
-            if writable || class == Class::Priority {
-                self.candidates
-                    .add(lane.attribution.principal(lane.session.0), class, issuer);
+            // A recent unclaimed grant proves this writer was admissible before
+            // its window filled or its lookahead drained, regardless of class.
+            if writable || (lane.unclaimed != 0 && writer.recent_grant(id, now)) {
+                self.candidates.add(
+                    lane.attribution.principal(lane.session.0),
+                    lane.class,
+                    issuer,
+                );
             }
         }
     }
