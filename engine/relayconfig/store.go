@@ -3,6 +3,7 @@ package relayconfig
 import (
 	"bytes"
 	"encoding/json"
+	"strconv"
 )
 
 const (
@@ -40,7 +41,7 @@ func encode(config Config) ([]byte, error) {
 	// Keep a document accepted at the input limit readable after serialization.
 	buffer.Truncate(buffer.Len() - 1)
 	if buffer.Len() > maxConfigBytes {
-		return nil, configDiagnosticError{detail: maxConfigSizeDetail}
+		return nil, configDiagnosticError{detail: maxConfigSizeDetail, reasonArg: strconv.Itoa(maxConfigKiB)}
 	}
 	return buffer.Bytes(), nil
 }

@@ -10,7 +10,9 @@ mod connection;
 mod model;
 mod request;
 mod setup;
-pub use config_failure::{ConfigFailure, ConfigFailureKind, ConfigPathOrigin};
+pub use config_failure::{
+    ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
+};
 pub use model::ShareAuthorization;
 pub use setup::{
     PreferenceEdit, RelayMode, RelayOperation, RelayPreferences, SavedRelay, Setup, SetupContext,

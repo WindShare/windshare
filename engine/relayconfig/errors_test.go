@@ -15,7 +15,7 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-func TestLoadDiagnosticsPreserveKindOriginPathAndSafety(t *testing.T) {
+func TestLoadAndSaveDiagnosticsPreserveOpKindOriginPathAndSafety(t *testing.T) {
 	const leakedAccessKey = "wsak_test_access_key_must_not_appear"
 	root := t.TempDir()
 
@@ -50,6 +50,16 @@ func TestLoadDiagnosticsPreserveKindOriginPathAndSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	invalidRelay := filepath.Join(root, "invalid-relay.json")
+	if err := os.WriteFile(invalidRelay, []byte(`{"profiles":[{"url":"https://relay.123"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	repeatedCase := filepath.Join(root, "repeated-case.json")
+	if err := os.WriteFile(repeatedCase, []byte(`{"profiles":[{"url":"https://a.example","URL":"https://b.example"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	oversizedSmall := filepath.Join(root, "oversized-70k.json")
 	if err := os.WriteFile(oversizedSmall, []byte(`{"profiles":[]}`+strings.Repeat(" ", maxConfigBytes)), 0o600); err != nil {
 		t.Fatal(err)
@@ -74,82 +84,119 @@ func TestLoadDiagnosticsPreserveKindOriginPathAndSafety(t *testing.T) {
 	}
 
 	for _, test := range []struct {
-		name     string
-		envPath  string
-		wantKind LoadFailureKind
-		wantIs   []error
-		wantText []string
-		absent   []string
+		name         string
+		envPath      string
+		wantKind     FailureKind
+		wantUsage    bool
+		wantDetail   StructuredDetail
+		wantUserPath string
+		wantIs       []error
+		wantText     []string
+		absent       []string
 	}{
 		{
-			name:     "empty WINDSHARE_CONFIG_FILE",
-			envPath:  "",
-			wantKind: FailureEmptyEnvPath,
-			wantIs:   []error{ErrEmptyConfigFileEnv},
-			wantText: []string{ConfigFileEnvironment + " is set but empty"},
+			name:      "empty WINDSHARE_CONFIG_FILE",
+			envPath:   "",
+			wantKind:  FailureEmptyEnvPath,
+			wantUsage: true,
+			wantIs:    []error{ErrEmptyConfigFileEnv},
+			wantText:  []string{ConfigFileEnvironment + " is set but empty"},
 		},
 		{
-			name:     "missing explicit file",
-			envPath:  missing,
-			wantKind: FailureNotFound,
-			wantIs:   []error{os.ErrNotExist},
-			wantText: []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", missing},
+			name:      "missing explicit file",
+			envPath:   missing,
+			wantKind:  FailureNotFound,
+			wantUsage: true,
+			wantIs:    []error{os.ErrNotExist},
+			wantText:  []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", missing},
 		},
 		{
-			name:     "missing path with hash stays intact",
-			envPath:  hashMissing,
-			wantKind: FailureNotFound,
-			wantIs:   []error{os.ErrNotExist},
-			wantText: []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", hashMissing},
+			name:      "missing path with hash stays intact",
+			envPath:   hashMissing,
+			wantKind:  FailureNotFound,
+			wantUsage: true,
+			wantIs:    []error{os.ErrNotExist},
+			wantText:  []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", hashMissing},
 		},
 		{
-			name:     "corrupt file under path with hash stays intact",
-			envPath:  hashCorrupt,
-			wantKind: FailureInvalidContent,
-			wantIs:   []error{ErrConfig},
-			wantText: []string{"invalid sharing configuration; edit " + hashCorrupt + " (from " + ConfigFileEnvironment + ") and retry"},
-			absent:   []string{leakedAccessKey},
+			name:      "corrupt file under path with hash stays intact",
+			envPath:   hashCorrupt,
+			wantKind:  FailureInvalidContent,
+			wantUsage: true,
+			wantIs:    []error{ErrConfig},
+			wantText:  []string{"invalid sharing configuration; edit " + hashCorrupt + " (from " + ConfigFileEnvironment + ") and retry"},
+			absent:    []string{leakedAccessKey},
 		},
 		{
-			name:     "configured path is a directory",
-			envPath:  directory,
-			wantKind: FailureUnreadable,
-			wantText: []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", directory},
+			name:      "configured path is a directory",
+			envPath:   directory,
+			wantKind:  FailureNotRegularFile,
+			wantUsage: false,
+			wantIs:    []error{statefile.ErrNotRegularFile},
+			wantText:  []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", directory, "path must be a regular file"},
 		},
 		{
-			name:     "invalid bootstrap node names configured file",
-			envPath:  invalidBootstrap,
-			wantKind: FailureInvalidContent,
-			wantIs:   []error{ErrConfig},
-			wantText: []string{"invalid sharing configuration: invalid bootstrap node", invalidBootstrap, "(from " + ConfigFileEnvironment + ")"},
+			name:       "invalid bootstrap node names configured file and structured reason",
+			envPath:    invalidBootstrap,
+			wantKind:   FailureInvalidContent,
+			wantUsage:  true,
+			wantDetail: StructuredDetail{Reason: ReasonInvalidBootstrapNode},
+			wantIs:     []error{ErrConfig},
+			wantText:   []string{"invalid sharing configuration: invalid bootstrap node", invalidBootstrap, "(from " + ConfigFileEnvironment + ")"},
 		},
 		{
-			name:     "invalid front_url names configured file",
-			envPath:  invalidFront,
-			wantKind: FailureInvalidFront,
-			wantIs:   []error{ErrConfig, ErrFrontURL},
-			wantText: []string{"invalid frontend URL", invalidFront, "(from " + ConfigFileEnvironment + ")"},
+			name:       "invalid front_url names configured file and structured reason",
+			envPath:    invalidFront,
+			wantKind:   FailureInvalidFront,
+			wantUsage:  true,
+			wantDetail: StructuredDetail{Reason: ReasonFrontendURLFormat},
+			wantIs:     []error{ErrConfig, ErrFrontURL},
+			wantText:   []string{"invalid frontend URL", invalidFront, "(from " + ConfigFileEnvironment + ")"},
 		},
 		{
-			name:     "oversized 70 KiB file",
-			envPath:  oversizedSmall,
-			wantKind: FailureOversized,
-			wantIs:   []error{ErrConfig},
-			wantText: []string{"invalid sharing configuration: exceeds maximum size of 64 KiB", oversizedSmall, "(from " + ConfigFileEnvironment + ")"},
+			name:       "invalid relay numeric host extracts field and reason arg",
+			envPath:    invalidRelay,
+			wantKind:   FailureInvalidRelay,
+			wantUsage:  true,
+			wantDetail: StructuredDetail{Field: "profiles[0].url", Reason: ReasonRelayNumericHost, ReasonArg: "relay.123"},
+			wantIs:     []error{ErrConfig, ErrRelayURL},
+			wantText:   []string{"profiles[0].url", "relay.123", invalidRelay, "(from " + ConfigFileEnvironment + ")"},
 		},
 		{
-			name:     "oversized 300 KiB file beyond statefile record limit",
-			envPath:  oversizedLarge,
-			wantKind: FailureOversized,
-			wantIs:   []error{ErrConfig, statefile.ErrRecordTooLarge},
-			wantText: []string{"invalid sharing configuration: exceeds maximum size of 64 KiB", oversizedLarge, "(from " + ConfigFileEnvironment + ")"},
+			name:       "repeated member extracts location member and case-insensitive reason",
+			envPath:    repeatedCase,
+			wantKind:   FailureRepeatedMember,
+			wantUsage:  true,
+			wantDetail: StructuredDetail{Field: "profiles[0]", Member: "URL", Reason: ReasonRepeatedCaseInsensitive},
+			wantIs:     []error{ErrConfig, ErrRepeatedMember},
+			wantText:   []string{`member "URL"`, "profiles[0]", repeatedCase, "(from " + ConfigFileEnvironment + ")"},
 		},
 		{
-			name:     "corrupt pending state commit preserves cause",
-			envPath:  corruptCommitConfig,
-			wantKind: FailureCorruptCommit,
-			wantIs:   []error{statefile.ErrCorruptCommit},
-			wantText: []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", corruptCommitConfig, "pending state commit is invalid"},
+			name:       "oversized 70 KiB file",
+			envPath:    oversizedSmall,
+			wantKind:   FailureOversized,
+			wantUsage:  true,
+			wantDetail: StructuredDetail{ReasonArg: "64"},
+			wantIs:     []error{ErrConfig},
+			wantText:   []string{"invalid sharing configuration: exceeds maximum size of 64 KiB", oversizedSmall, "(from " + ConfigFileEnvironment + ")"},
+		},
+		{
+			name:       "oversized 300 KiB file beyond statefile record limit",
+			envPath:    oversizedLarge,
+			wantKind:   FailureOversized,
+			wantUsage:  true,
+			wantDetail: StructuredDetail{ReasonArg: "64"},
+			wantIs:     []error{ErrConfig, statefile.ErrRecordTooLarge},
+			wantText:   []string{"invalid sharing configuration: exceeds maximum size of 64 KiB", oversizedLarge, "(from " + ConfigFileEnvironment + ")"},
+		},
+		{
+			name:         "corrupt pending state commit points directly to commit.json",
+			envPath:      corruptCommitConfig,
+			wantKind:     FailureCorruptCommit,
+			wantUsage:    false,
+			wantUserPath: commitPath,
+			wantIs:       []error{statefile.ErrCorruptCommit},
+			wantText:     []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", commitPath, "pending state commit is invalid"},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -158,9 +205,20 @@ func TestLoadDiagnosticsPreserveKindOriginPathAndSafety(t *testing.T) {
 			if err == nil {
 				t.Fatalf("Load() succeeded for %q", test.envPath)
 			}
-			desc, ok := DescribeLoadError(err)
-			if !ok || desc.Kind != test.wantKind || desc.Origin != OriginEnvironment {
-				t.Fatalf("DescribeLoadError(%v) = (%+v, %v), want kind=%q origin=environment", err, desc, ok, test.wantKind)
+			desc, ok := DescribeError(err)
+			if !ok || desc.Op != OpLoad || desc.Kind != test.wantKind || desc.Origin != OriginEnvironment {
+				t.Fatalf("DescribeError(%v) = (%+v, %v), want op=load kind=%q origin=environment", err, desc, ok, test.wantKind)
+			}
+			if gotUsage := IsUsageError(err); gotUsage != test.wantUsage {
+				t.Errorf("IsUsageError(%v) = %v, want %v", err, gotUsage, test.wantUsage)
+			}
+			if test.wantDetail != (StructuredDetail{}) {
+				if gotDetail := desc.Detail(); gotDetail != test.wantDetail {
+					t.Errorf("Detail() = %+v, want %+v", gotDetail, test.wantDetail)
+				}
+			}
+			if test.wantUserPath != "" && desc.UserPath() != test.wantUserPath {
+				t.Errorf("UserPath() = %q, want %q", desc.UserPath(), test.wantUserPath)
 			}
 			for _, target := range test.wantIs {
 				if !errors.Is(err, target) {
@@ -184,29 +242,54 @@ func TestLoadDiagnosticsPreserveKindOriginPathAndSafety(t *testing.T) {
 		})
 	}
 
-	// FileStore.Update and Save wrap outer statefile errors (parent-not-directory / directory destination).
-	t.Run("store update wraps parent not directory with origin", func(t *testing.T) {
+	// FileStore.Update and Save report OpSave (never "cannot load") on storage errors.
+	t.Run("store update wraps parent not directory with save op and origin", func(t *testing.T) {
 		blocked := filepath.Join(parentFile, "config.json")
 		t.Setenv(ConfigFileEnvironment, blocked)
 		_, err := (FileStore{}).Update(context.Background(), func(*Config) error { return nil })
-		desc, ok := DescribeLoadError(err)
-		if !ok || desc.Kind != FailureNotDirectory || desc.Origin != OriginEnvironment || !errors.Is(err, statefile.ErrParentNotDirectory) {
+		desc, ok := DescribeError(err)
+		if !ok || desc.Op != OpSave || desc.Kind != FailureNotDirectory || desc.Origin != OriginEnvironment || !errors.Is(err, statefile.ErrParentNotDirectory) {
 			t.Fatalf("Update() = %v (desc=%+v ok=%v)", err, desc, ok)
 		}
-		if !strings.Contains(err.Error(), "parent path is not a directory") || !strings.Contains(err.Error(), ConfigFileEnvironment) {
-			t.Fatalf("Update() error lost cause or origin: %q", err.Error())
+		if !strings.Contains(err.Error(), "cannot save sharing configuration to "+ConfigFileEnvironment+":") || !strings.Contains(err.Error(), "parent path is not a directory") {
+			t.Fatalf("Update() error lost save op, cause, or origin: %q", err.Error())
 		}
 	})
 
-	t.Run("save to directory reports destination not regular", func(t *testing.T) {
+	t.Run("save to directory reports save op and not regular file", func(t *testing.T) {
 		t.Setenv(ConfigFileEnvironment, directory)
 		err := Save(Config{Profiles: []relayprofile.Candidate{}})
-		desc, ok := DescribeLoadError(err)
-		if !ok || desc.Kind != FailureDestinationNotRegular || desc.Origin != OriginEnvironment || !errors.Is(err, statefile.ErrDestinationNotRegular) {
+		desc, ok := DescribeError(err)
+		if !ok || desc.Op != OpSave || desc.Kind != FailureNotRegularFile || desc.Origin != OriginEnvironment || !errors.Is(err, statefile.ErrNotRegularFile) {
 			t.Fatalf("Save(dir) = %v (desc=%+v ok=%v)", err, desc, ok)
 		}
-		if formatted := FormatSaveError(err); !strings.Contains(formatted, "cannot save sharing configuration from "+ConfigFileEnvironment+":") || !strings.Contains(formatted, "destination must be a regular file") {
-			t.Fatalf("FormatSaveError(dir) = %q", formatted)
+		if got := err.Error(); !strings.Contains(got, "cannot save sharing configuration to "+ConfigFileEnvironment+":") || !strings.Contains(got, "destination must be a regular file") {
+			t.Fatalf("Save(dir).Error() = %q", got)
+		}
+		if formatted := FormatSaveError(err); formatted != err.Error() {
+			t.Fatalf("FormatSaveError(dir) = %q != err.Error() = %q", formatted, err.Error())
+		}
+	})
+
+	t.Run("update exceeding 64 KiB wraps as save oversized ConfigError", func(t *testing.T) {
+		path := filepath.Join(root, "grow-oversized.json")
+		t.Setenv(ConfigFileEnvironment, path)
+		_, err := (FileStore{}).Update(context.Background(), func(cfg *Config) error {
+			cfg.Profiles = make([]relayprofile.Candidate, 0, MaximumProfiles)
+			for i := range MaximumProfiles {
+				cfg.Profiles = append(cfg.Profiles, relayprofile.Candidate{
+					PublicURL: fmt.Sprintf("https://relay-%02d.example", i),
+					AccessKey: strings.Repeat("k", 1100),
+				})
+			}
+			return nil
+		})
+		desc, ok := DescribeError(err)
+		if !ok || desc.Op != OpSave || desc.Kind != FailureOversized || desc.Origin != OriginEnvironment || !IsUsageError(err) {
+			t.Fatalf("Update(oversized) = %v (desc=%+v ok=%v)", err, desc, ok)
+		}
+		if strings.Contains(err.Error(), "edit ") {
+			t.Fatalf("save oversized error should not tell caller to edit existing file: %q", err.Error())
 		}
 	})
 }
@@ -236,9 +319,9 @@ func TestDefaultConfigLoadErrorNamesFileWithoutMentioningEnvVar(t *testing.T) {
 	if !errors.Is(loadErr, ErrConfig) {
 		t.Fatalf("Load()=%v, want ErrConfig", loadErr)
 	}
-	loadStruct, ok := errors.AsType[*LoadError](loadErr)
-	if !ok || loadStruct.Origin != OriginDefault || loadStruct.Path != defaultPath {
-		t.Fatalf("LoadError = %+v, want Origin=default Path=%q", loadStruct, defaultPath)
+	cfgStruct, ok := errors.AsType[*ConfigError](loadErr)
+	if !ok || cfgStruct.Op != OpLoad || cfgStruct.Origin != OriginDefault || cfgStruct.Path != defaultPath {
+		t.Fatalf("ConfigError = %+v, want Op=load Origin=default Path=%q", cfgStruct, defaultPath)
 	}
 	got := loadErr.Error()
 	if !strings.Contains(got, defaultPath) {
@@ -250,9 +333,9 @@ func TestDefaultConfigLoadErrorNamesFileWithoutMentioningEnvVar(t *testing.T) {
 
 	explicitStore := FileStore{Path: defaultPath}
 	_, explicitErr := explicitStore.Load()
-	explicitStruct, ok := errors.AsType[*LoadError](explicitErr)
+	explicitStruct, ok := errors.AsType[*ConfigError](explicitErr)
 	if !ok || explicitStruct.Origin != OriginExplicit {
-		t.Fatalf("explicit FileStore LoadError = %+v, want Origin=explicit", explicitStruct)
+		t.Fatalf("explicit FileStore ConfigError = %+v, want Origin=explicit", explicitStruct)
 	}
 }
 
@@ -297,9 +380,12 @@ func TestFormatLoadErrorIsPureAndKeepsUntrustedWrappersOpaque(t *testing.T) {
 		if got := FormatLoadError(wrapped); strings.Contains(got, secret) {
 			t.Fatalf("FormatLoadError(%v) leaked secret: %q", sentinel, got)
 		}
-		wrappedLoad := &LoadError{Path: "/tmp/cfg.json", Origin: OriginDefault, Cause: wrapped}
-		if got := wrappedLoad.Error(); strings.Contains(got, secret) || !strings.Contains(got, "/tmp/cfg.json") {
-			t.Fatalf("LoadError(%v) leaked secret or lost path: %q", sentinel, got)
+		if got := SafeValidationMessage(wrapped); strings.Contains(got, secret) {
+			t.Fatalf("SafeValidationMessage(%v) leaked secret: %q", sentinel, got)
+		}
+		wrappedCfg := &ConfigError{Op: OpLoad, Path: "/tmp/cfg.json", Origin: OriginDefault, Cause: wrapped}
+		if got := wrappedCfg.Error(); strings.Contains(got, secret) || !strings.Contains(got, "/tmp/cfg.json") {
+			t.Fatalf("ConfigError(%v) leaked secret or lost path: %q", sentinel, got)
 		}
 	}
 
@@ -309,15 +395,43 @@ func TestFormatLoadErrorIsPureAndKeepsUntrustedWrappersOpaque(t *testing.T) {
 		t.Fatalf("wrapped fs.PathError leaked secret or lost cause: %q", got)
 	}
 
-	// LoadError.Path stays raw while Error() escapes terminal control characters.
-	rawEvil := "/tmp/evil\x1b[31m\n.json"
-	wrappedEvil := wrapLoadError(rawEvil, OriginDefault, ErrConfig)
-	loadStruct, ok := errors.AsType[*LoadError](wrappedEvil)
-	if !ok || !strings.Contains(loadStruct.Path, "\x1b") {
-		t.Fatalf("LoadError.Path did not preserve raw path: %+v", loadStruct)
+	// ConfigError.Path stays raw while Error() escapes control and line/paragraph separator runes.
+	for _, rawEvil := range []string{"/tmp/evil\x1b[31m\n.json", "/tmp/sep\u2028\u2029.json"} {
+		wrappedEvil := wrapConfigError(rawEvil, OriginDefault, OpLoad, ErrConfig)
+		cfgStruct, ok := errors.AsType[*ConfigError](wrappedEvil)
+		if !ok || !strings.ContainsAny(cfgStruct.Path, "\x1b\u2028") {
+			t.Fatalf("ConfigError.Path did not preserve raw path: %+v", cfgStruct)
+		}
+		if got := wrappedEvil.Error(); strings.ContainsAny(got, "\x1b\n\u2028\u2029") {
+			t.Fatalf("unsafe characters in path were not escaped on render: %q", got)
+		}
 	}
-	if got := wrappedEvil.Error(); strings.ContainsAny(got, "\x1b\n") || !strings.Contains(got, `\x1b`) {
-		t.Fatalf("control characters in path were not escaped on render: %q", got)
+
+	// UserPath hides internal .lock and .state-* sidecar paths behind config.json,
+	// while TargetPath hides ephemeral .state-* staging files.
+	lockErr := ConfigError{
+		Op:         OpSave,
+		Kind:       FailurePermission,
+		Path:       "/tmp/windshare/config.json",
+		FailedPath: "/tmp/windshare/config.json.lock",
+	}
+	if lockErr.UserPath() != "/tmp/windshare/config.json" || lockErr.TargetPath() != "/tmp/windshare/config.json.lock" {
+		t.Fatalf("lock path projection = user:%q target:%q", lockErr.UserPath(), lockErr.TargetPath())
+	}
+	stagingErr := ConfigError{
+		Op:         OpSave,
+		Kind:       FailureStorageIO,
+		Path:       "/tmp/windshare/config.json",
+		FailedPath: "/tmp/windshare/.state-random123",
+	}
+	if stagingErr.UserPath() != "/tmp/windshare/config.json" || stagingErr.TargetPath() != "/tmp/windshare/config.json" {
+		t.Fatalf("staging path projection = user:%q target:%q", stagingErr.UserPath(), stagingErr.TargetPath())
+	}
+
+	// DescribeError matches classifyCause precedence when a PathError wraps a state sentinel.
+	commitPathErr := &fs.PathError{Op: "read", Path: "/tmp/cfg.json.state/commit.json", Err: statefile.ErrCorruptCommit}
+	if desc, ok := DescribeError(commitPathErr); !ok || desc.Kind != FailureCorruptCommit || desc.UserPath() != "/tmp/cfg.json.state/commit.json" {
+		t.Fatalf("DescribeError(commitPathErr) = (%+v, %v), want FailureCorruptCommit", desc, ok)
 	}
 
 	// Genuine package-authored validator diagnostics stay intact.

@@ -28,10 +28,14 @@ type Request struct {
 }
 
 type ConfigFailure struct {
-	Kind   string `json:"kind"`
-	Origin string `json:"origin"`
-	Path   string `json:"path,omitempty"`
-	Detail string `json:"detail,omitempty"`
+	Operation string `json:"operation"`
+	Kind      string `json:"kind"`
+	Origin    string `json:"origin"`
+	Path      string `json:"path,omitempty"`
+	Field     string `json:"field,omitempty"`
+	Member    string `json:"member,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	ReasonArg string `json:"reason_arg,omitempty"`
 }
 
 type Failure struct {
@@ -185,19 +189,24 @@ func configFailure(code string, err error) *ConfigFailure {
 	// Only project saved-configuration file access errors into ConfigFailure so
 	// interactive relay/frontend form validation errors stay distinct.
 	if !errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) && code != string(blockingSettingsUnavailable) {
-		if _, ok := errors.AsType[*relayconfig.LoadError](err); !ok {
+		if _, ok := errors.AsType[*relayconfig.ConfigError](err); !ok {
 			return nil
 		}
 	}
-	desc, ok := relayconfig.DescribeLoadError(err)
+	desc, ok := relayconfig.DescribeError(err)
 	if !ok {
 		return nil
 	}
+	detail := desc.Detail()
 	return &ConfigFailure{
-		Kind:   string(desc.Kind),
-		Origin: desc.Origin.String(),
-		Path:   desc.TargetPath(),
-		Detail: desc.SafeDetail(),
+		Operation: desc.Op.String(),
+		Kind:      string(desc.Kind),
+		Origin:    desc.Origin.String(),
+		Path:      desc.UserPath(),
+		Field:     detail.Field,
+		Member:    detail.Member,
+		Reason:    string(detail.Reason),
+		ReasonArg: detail.ReasonArg,
 	}
 }
 

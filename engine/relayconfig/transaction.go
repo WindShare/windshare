@@ -20,26 +20,38 @@ func (config Config) SettingsRevision() string {
 }
 
 // Transact serializes read-modify-write state operations under the store's lock,
-// preserving configuration path origin and wrapping storage errors consistently.
+// preserving configuration path origin and wrapping storage errors as save
+// failures while leaving settings decode failures typed as load errors.
 func (store FileStore) Transact(ctx context.Context, action func(*statefile.Transaction, Config) error) error {
+	return store.transact(ctx, OpSave, action)
+}
+
+// TransactRead serializes a read-only state observation under the store's lock
+// (recovering any pending multi-file commit) so outer lock/recovery failures
+// retain load semantics instead of reporting a save error.
+func (store FileStore) TransactRead(ctx context.Context, action func(*statefile.Transaction, Config) error) error {
+	return store.transact(ctx, OpLoad, action)
+}
+
+func (store FileStore) transact(ctx context.Context, op AccessOp, action func(*statefile.Transaction, Config) error) error {
 	path, origin, err := store.locationWithOrigin()
 	if err != nil {
 		return err
 	}
-	var fromCallback bool
+	var inCallback bool
 	err = statefile.Transact(ctx, path, func(tx *statefile.Transaction) error {
 		current, err := readSettings(tx, origin)
 		if err != nil {
-			fromCallback = true
+			inCallback = true
 			return err
 		}
 		if err := action(tx, current); err != nil {
-			fromCallback = true
+			inCallback = true
 			return err
 		}
 		return nil
 	})
-	return wrapStorageError(path, origin, err, fromCallback)
+	return wrapTransactionError(path, origin, op, err, inCallback)
 }
 
 // Update serializes user edits across processes. Network activity never runs in
@@ -82,7 +94,7 @@ func (store FileStore) save(config Config) error {
 		_, err := ReconcileEligibility(tx, config, nil)
 		return err
 	})
-	return wrapStorageError(path, origin, err, false)
+	return wrapTransactionError(path, origin, OpSave, err, false)
 }
 
 // ReadSettings lets external transaction owners observe settings under the
@@ -97,7 +109,7 @@ func readSettings(tx *statefile.Transaction, origin PathOrigin) (Config, error) 
 		return emptyConfig(), nil
 	}
 	if err != nil {
-		return Config{}, wrapLoadError(tx.SettingsPath(), origin, mapReadError(err))
+		return Config{}, wrapConfigError(tx.SettingsPath(), origin, OpLoad, mapReadError(err))
 	}
 	return decodeSaved(tx.SettingsPath(), origin, data)
 }

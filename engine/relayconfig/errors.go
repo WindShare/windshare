@@ -12,7 +12,14 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/windshare/windshare/engine/internal/configjson"
 	"github.com/windshare/windshare/engine/internal/statefile"
+)
+
+const (
+	maxFilesystemOpBytes = 32
+	stateStagingPrefix   = ".state-"
+	stateLockSuffix      = ".lock"
 )
 
 var (
@@ -24,6 +31,22 @@ var (
 		ConfigFileEnvironment + " is set but empty; set it to a configuration file path or unset it to use the default",
 	)
 )
+
+// AccessOp identifies whether a configuration storage failure occurred while
+// reading or writing saved settings.
+type AccessOp uint8
+
+const (
+	OpLoad AccessOp = iota
+	OpSave
+)
+
+func (op AccessOp) String() string {
+	if op == OpSave {
+		return "save"
+	}
+	return "load"
+}
 
 // PathOrigin identifies how a configuration file path was chosen.
 type PathOrigin uint8
@@ -45,30 +68,66 @@ func (origin PathOrigin) String() string {
 	}
 }
 
-// LoadFailureKind classifies why accessing or validating saved sharing
+// FailureKind classifies why reading, writing, or validating saved sharing
 // configuration failed so CLI and GUI layers can render tailored diagnostics.
-type LoadFailureKind string
+type FailureKind string
 
 const (
-	FailureEmptyEnvPath          LoadFailureKind = "empty_env_path"
-	FailureNotFound              LoadFailureKind = "not_found"
-	FailurePermission            LoadFailureKind = "permission_denied"
-	FailureNotDirectory          LoadFailureKind = "parent_not_directory"
-	FailureDestinationNotRegular LoadFailureKind = "destination_not_regular"
-	FailureCorruptCommit         LoadFailureKind = "corrupt_commit"
-	FailureUnreadable            LoadFailureKind = "unreadable"
-	FailureOversized             LoadFailureKind = "oversized"
-	FailureRepeatedMember        LoadFailureKind = "repeated_member"
-	FailureInvalidRelay          LoadFailureKind = "invalid_relay"
-	FailureInvalidFront          LoadFailureKind = "invalid_frontend"
-	FailureInvalidContent        LoadFailureKind = "invalid_content"
+	FailureEmptyEnvPath   FailureKind = "empty_env_path"
+	FailureNotFound       FailureKind = "not_found"
+	FailurePermission     FailureKind = "permission_denied"
+	FailureNotDirectory   FailureKind = "parent_not_directory"
+	FailureNotRegularFile FailureKind = "not_regular_file"
+	FailureCorruptCommit  FailureKind = "corrupt_commit"
+	FailureStorageIO      FailureKind = "storage_io"
+	FailureOversized      FailureKind = "oversized"
+	FailureRepeatedMember FailureKind = "repeated_member"
+	FailureInvalidRelay   FailureKind = "invalid_relay"
+	FailureInvalidFront   FailureKind = "invalid_frontend"
+	FailureInvalidContent FailureKind = "invalid_content"
 )
+
+// FailureReason provides a machine-readable sub-cause so desktop clients can
+// render fully localized diagnostics without embedding raw English Go strings
+// or OS-locale errno text.
+type FailureReason string
+
+const (
+	ReasonRepeatedCaseInsensitive FailureReason = "repeated_case_insensitive"
+	ReasonRelayNumericHost        FailureReason = "relay_numeric_host"
+	ReasonRelayWhitespace         FailureReason = "relay_whitespace"
+	ReasonRelayURLFormat          FailureReason = "relay_url_format"
+	ReasonFrontendWhitespace      FailureReason = "frontend_whitespace"
+	ReasonFrontendURLFormat       FailureReason = "frontend_url_format"
+	ReasonFrontendInvalidHost     FailureReason = "frontend_invalid_host"
+	ReasonFrontendInvalidPort     FailureReason = "frontend_invalid_port"
+	ReasonTooManyBootstrapNodes   FailureReason = "too_many_bootstrap_nodes"
+	ReasonInvalidBootstrapNode    FailureReason = "invalid_bootstrap_node"
+	ReasonInvalidRelayMetadataURL FailureReason = "invalid_relay_metadata_url"
+	ReasonEnrolledIdentityChanged FailureReason = "enrolled_relay_identity_changed"
+	ReasonProfileLimitReached     FailureReason = "profile_limit_reached"
+	ReasonDiskFull                FailureReason = "disk_full"
+	ReasonReadOnlyFilesystem      FailureReason = "read_only_filesystem"
+	ReasonFileInUse               FailureReason = "file_in_use"
+	ReasonInvalidPath             FailureReason = "invalid_path"
+)
+
+// StructuredDetail carries localized-UI metadata extracted from a ConfigError.
+type StructuredDetail struct {
+	Field     string
+	Member    string
+	Reason    FailureReason
+	ReasonArg string
+}
 
 // configDiagnosticError marks a validation detail authored by relayconfig as
 // safe to surface verbatim without echoing untrusted document contents.
 type configDiagnosticError struct {
 	detail    string
 	separator string
+	field     string
+	reason    FailureReason
+	reasonArg string
 	cause     error
 }
 
@@ -83,101 +142,178 @@ func (err configDiagnosticError) Error() string {
 func (err configDiagnosticError) Is(target error) bool { return target == ErrConfig }
 func (err configDiagnosticError) Unwrap() error        { return err.cause }
 
-// LoadError describes a structured failure while accessing or validating a
-// saved configuration file. Path and FailedPath store raw resolved paths;
-// terminal-safe escaping is applied only when rendering text.
-type LoadError struct {
-	Kind       LoadFailureKind
+// ConfigError describes a structured failure while reading, writing, or
+// validating a saved configuration file. Path and FailedPath store raw resolved
+// paths; terminal-safe escaping is applied only when rendering text.
+type ConfigError struct {
+	Op         AccessOp
+	Kind       FailureKind
 	Origin     PathOrigin
 	Path       string
 	FailedPath string
 	Cause      error
 }
 
-// TargetPath returns the specific failing filesystem target when it differs
-// from the settings file path (for example, a lock file or pending commit log).
-func (err LoadError) TargetPath() string {
-	if err.FailedPath != "" {
+// TargetPath returns the specific failing filesystem target for CLI diagnostics
+// when it differs from the settings path, mapping ephemeral staging files back
+// to the settings file path.
+func (err ConfigError) TargetPath() string {
+	if err.FailedPath != "" && !isInternalStagingPath(err.FailedPath) {
 		return err.FailedPath
 	}
 	return err.Path
 }
 
-// SafeDetail returns an optional safe diagnostic detail for structured UI
-// rendering when Kind alone does not name the specific field or OS cause.
-func (err LoadError) SafeDetail() string {
+// UserPath returns the user-facing path for GUI diagnostics: it surfaces the
+// exact pending commit file for corrupt commits while keeping internal lock and
+// staging temp filenames hidden behind the main configuration file path.
+func (err ConfigError) UserPath() string {
+	if err.Kind == FailureCorruptCommit {
+		if err.FailedPath != "" {
+			return err.FailedPath
+		}
+		return err.Path
+	}
+	if err.FailedPath != "" && !isInternalSidecarPath(err.Path, err.FailedPath) {
+		return err.FailedPath
+	}
+	return err.Path
+}
+
+// Detail returns structured location and machine reason metadata for localized
+// UI rendering without raw English sentences or OS-locale errno text.
+func (err ConfigError) Detail() StructuredDetail {
 	switch err.Kind {
-	case FailureUnreadable:
-		if pathErr, ok := errors.AsType[*fs.PathError](err.Cause); ok {
-			if cause := safeFilesystemCause(pathErr.Err); cause != "failed" {
-				return cause
+	case FailureOversized:
+		return StructuredDetail{ReasonArg: strconv.Itoa(maxConfigKiB)}
+	case FailureRepeatedMember:
+		if rep, ok := configjson.RepeatedMember(err.Cause); ok {
+			var reason FailureReason
+			if rep.CaseInsensitive {
+				reason = ReasonRepeatedCaseInsensitive
+			}
+			return StructuredDetail{
+				Field:  rep.Location,
+				Member: rep.Name,
+				Reason: reason,
 			}
 		}
-		return ""
+		return StructuredDetail{}
 	case FailureInvalidFront:
 		if front, ok := errors.AsType[frontURLError](err.Cause); ok {
-			return front.detail
+			return StructuredDetail{Reason: front.reason}
 		}
-		return ""
-	case FailureRepeatedMember, FailureInvalidRelay, FailureInvalidContent:
+		return StructuredDetail{}
+	case FailureInvalidRelay:
 		if diag, ok := errors.AsType[configDiagnosticError](err.Cause); ok {
-			return diag.detail
+			return StructuredDetail{
+				Field:     diag.field,
+				Reason:    diag.reason,
+				ReasonArg: diag.reasonArg,
+			}
 		}
 		if relay, ok := errors.AsType[relayAddressError](err.Cause); ok {
-			return relay.Error()
+			reason, arg := relay.structuredReason()
+			return StructuredDetail{Reason: reason, ReasonArg: arg}
 		}
-		return ""
+		return StructuredDetail{}
+	case FailureInvalidContent:
+		if diag, ok := errors.AsType[configDiagnosticError](err.Cause); ok {
+			return StructuredDetail{
+				Field:     diag.field,
+				Reason:    diag.reason,
+				ReasonArg: diag.reasonArg,
+			}
+		}
+		return StructuredDetail{}
+	case FailureStorageIO:
+		if pathErr, ok := errors.AsType[*fs.PathError](err.Cause); ok {
+			return StructuredDetail{Reason: classifyFilesystemReason(pathErr.Err)}
+		}
+		return StructuredDetail{Reason: classifyFilesystemReason(err.Cause)}
 	default:
-		return ""
+		return StructuredDetail{}
 	}
 }
 
-func (err *LoadError) Unwrap() error {
+func (err *ConfigError) Unwrap() error {
 	if err == nil {
 		return nil
 	}
 	return err.Cause
 }
 
-func (err *LoadError) Error() string {
+func (err *ConfigError) Error() string {
 	if err == nil {
 		return ""
 	}
-	return formatAccessError(normalizeLoadError(*err), "load")
+	return formatAccessError(normalizeConfigError(*err))
 }
 
-// DescribeLoadError extracts a structured configuration access or validation
+// DescribeError extracts a structured configuration access or validation
 // failure without inspecting ambient process state. Arbitrary unknown errors
 // return ok == false so callers keep untrusted causes opaque.
-func DescribeLoadError(err error) (LoadError, bool) {
+func DescribeError(err error) (ConfigError, bool) {
 	if err == nil {
-		return LoadError{}, false
+		return ConfigError{}, false
 	}
 	if errors.Is(err, ErrEmptyConfigFileEnv) {
-		return LoadError{
+		return ConfigError{
+			Op:     OpLoad,
 			Kind:   FailureEmptyEnvPath,
 			Origin: OriginEnvironment,
 			Cause:  ErrEmptyConfigFileEnv,
 		}, true
 	}
-	if loadErr, ok := errors.AsType[*LoadError](err); ok {
-		return normalizeLoadError(*loadErr), true
+	if cfgErr, ok := errors.AsType[*ConfigError](err); ok {
+		return normalizeConfigError(*cfgErr), true
+	}
+	if kind, ok := classifyStateError(err); ok {
+		var failedPath string
+		if pathErr, ok := errors.AsType[*fs.PathError](err); ok && pathErr.Path != "" {
+			failedPath = pathErr.Path
+		}
+		return ConfigError{
+			Op:         OpLoad,
+			Kind:       kind,
+			Path:       failedPath,
+			FailedPath: failedPath,
+			Cause:      mapReadError(err),
+		}, true
 	}
 	if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
-		return LoadError{
+		return ConfigError{
+			Op:         OpLoad,
 			Kind:       classifyPathError(pathErr),
 			Path:       pathErr.Path,
 			FailedPath: pathErr.Path,
 			Cause:      pathErr,
 		}, true
 	}
-	if kind, ok := classifyStateError(err); ok {
-		return LoadError{Kind: kind, Cause: mapReadError(err)}, true
-	}
 	if kind, ok := classifyValidationError(err); ok {
-		return LoadError{Kind: kind, Cause: err}, true
+		return ConfigError{Op: OpLoad, Kind: kind, Cause: err}, true
 	}
-	return LoadError{}, false
+	return ConfigError{}, false
+}
+
+// IsUsageError reports whether err represents a user configuration or
+// environment error (empty WINDSHARE_CONFIG_FILE, missing explicit env file,
+// or invalid/oversized configuration content) rather than an external storage
+// or filesystem I/O failure.
+func IsUsageError(err error) bool {
+	desc, ok := DescribeError(err)
+	if !ok {
+		return false
+	}
+	switch desc.Kind {
+	case FailureEmptyEnvPath, FailureOversized, FailureRepeatedMember,
+		FailureInvalidRelay, FailureInvalidFront, FailureInvalidContent:
+		return true
+	case FailureNotFound:
+		return desc.Origin == OriginEnvironment
+	default:
+		return false
+	}
 }
 
 // ValidationDiagnostic returns a safe, package-authored validation message when
@@ -195,6 +331,25 @@ func ValidationDiagnostic(err error) (string, bool) {
 	return "", false
 }
 
+// SafeValidationMessage returns a package-authored validation message for err,
+// falling back to the matching static sentinel so untrusted outer wrappers
+// never leak arbitrary text.
+func SafeValidationMessage(err error) string {
+	if diagnostic, ok := ValidationDiagnostic(err); ok {
+		return diagnostic
+	}
+	switch {
+	case errors.Is(err, ErrFrontURL):
+		return ErrFrontURL.Error()
+	case errors.Is(err, ErrRelayURL):
+		return ErrRelayURL.Error()
+	case errors.Is(err, ErrRepeatedMember):
+		return ErrRepeatedMember.Error()
+	default:
+		return ErrConfig.Error()
+	}
+}
+
 // FormatLoadError returns a safe, actionable diagnostic for any error returned
 // while loading sharing configuration. It is pure and never inspects ambient
 // process environment variables or filesystem state.
@@ -202,8 +357,9 @@ func FormatLoadError(err error) string {
 	if err == nil {
 		return ""
 	}
-	if desc, ok := DescribeLoadError(err); ok {
-		return formatAccessError(desc, "load")
+	if desc, ok := DescribeError(err); ok {
+		desc.Op = OpLoad
+		return formatAccessError(desc)
 	}
 	return genericLoadFailureMessage()
 }
@@ -214,20 +370,21 @@ func FormatSaveError(err error) string {
 	if err == nil {
 		return ""
 	}
-	if desc, ok := DescribeLoadError(err); ok {
-		return formatAccessError(desc, "save")
+	if desc, ok := DescribeError(err); ok {
+		desc.Op = OpSave
+		return formatAccessError(desc)
 	}
 	return genericSaveFailureMessage()
 }
 
-func wrapLoadError(rawPath string, origin PathOrigin, cause error) error {
+func wrapConfigError(rawPath string, origin PathOrigin, op AccessOp, cause error) error {
 	if cause == nil {
 		return nil
 	}
 	if errors.Is(cause, ErrEmptyConfigFileEnv) {
 		return cause
 	}
-	if _, ok := errors.AsType[*LoadError](cause); ok {
+	if _, ok := errors.AsType[*ConfigError](cause); ok {
 		return cause
 	}
 	resolved := resolvePath(rawPath)
@@ -235,7 +392,8 @@ func wrapLoadError(rawPath string, origin PathOrigin, cause error) error {
 	if pathErr, ok := errors.AsType[*fs.PathError](cause); ok && pathErr.Path != "" && pathErr.Path != rawPath {
 		failedPath = resolvePath(pathErr.Path)
 	}
-	return &LoadError{
+	return &ConfigError{
+		Op:         op,
 		Kind:       classifyCause(cause),
 		Origin:     origin,
 		Path:       resolved,
@@ -244,24 +402,56 @@ func wrapLoadError(rawPath string, origin PathOrigin, cause error) error {
 	}
 }
 
-func wrapStorageError(path string, origin PathOrigin, err error, fromCallback bool) error {
-	if err == nil || fromCallback {
-		return err
+func wrapTransactionError(path string, origin PathOrigin, op AccessOp, err error, inCallback bool) error {
+	if err == nil {
+		return nil
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	return wrapLoadError(path, origin, mapReadError(err))
-}
-
-func mapReadError(err error) error {
-	if errors.Is(err, statefile.ErrRecordTooLarge) {
-		return configDiagnosticError{detail: maxConfigSizeDetail, cause: err}
+	if errors.Is(err, ErrEmptyConfigFileEnv) || errors.Is(err, ErrCorruptEligibility) {
+		return err
+	}
+	if _, ok := errors.AsType[*ConfigError](err); ok {
+		return err
+	}
+	if !inCallback {
+		return wrapConfigError(path, origin, op, mapReadError(err))
+	}
+	if isStorageFailure(err) {
+		return wrapConfigError(path, origin, op, mapReadError(err))
+	}
+	if isOversizedError(err) {
+		return wrapConfigError(path, origin, OpSave, err)
 	}
 	return err
 }
 
-func normalizeLoadError(desc LoadError) LoadError {
+func isStorageFailure(err error) bool {
+	if _, ok := classifyStateError(err); ok {
+		return true
+	}
+	_, ok := errors.AsType[*fs.PathError](err)
+	return ok
+}
+
+func isOversizedError(err error) bool {
+	diag, ok := errors.AsType[configDiagnosticError](err)
+	return ok && diag.detail == maxConfigSizeDetail
+}
+
+func mapReadError(err error) error {
+	if errors.Is(err, statefile.ErrRecordTooLarge) {
+		return configDiagnosticError{
+			detail:    maxConfigSizeDetail,
+			reasonArg: strconv.Itoa(maxConfigKiB),
+			cause:     err,
+		}
+	}
+	return err
+}
+
+func normalizeConfigError(desc ConfigError) ConfigError {
 	if errors.Is(desc.Cause, ErrEmptyConfigFileEnv) {
 		desc.Kind = FailureEmptyEnvPath
 		desc.Origin = OriginEnvironment
@@ -278,7 +468,7 @@ func normalizeLoadError(desc LoadError) LoadError {
 	return desc
 }
 
-func classifyCause(err error) LoadFailureKind {
+func classifyCause(err error) FailureKind {
 	if errors.Is(err, ErrEmptyConfigFileEnv) {
 		return FailureEmptyEnvPath
 	}
@@ -291,15 +481,15 @@ func classifyCause(err error) LoadFailureKind {
 	if kind, ok := classifyValidationError(err); ok {
 		return kind
 	}
-	return FailureUnreadable
+	return FailureStorageIO
 }
 
-func classifyStateError(err error) (LoadFailureKind, bool) {
+func classifyStateError(err error) (FailureKind, bool) {
 	switch {
 	case errors.Is(err, statefile.ErrParentNotDirectory):
 		return FailureNotDirectory, true
-	case errors.Is(err, statefile.ErrDestinationNotRegular):
-		return FailureDestinationNotRegular, true
+	case errors.Is(err, statefile.ErrNotRegularFile):
+		return FailureNotRegularFile, true
 	case errors.Is(err, statefile.ErrCorruptCommit):
 		return FailureCorruptCommit, true
 	case errors.Is(err, statefile.ErrRecordTooLarge):
@@ -309,18 +499,18 @@ func classifyStateError(err error) (LoadFailureKind, bool) {
 	}
 }
 
-func classifyPathError(pathErr *fs.PathError) LoadFailureKind {
+func classifyPathError(pathErr *fs.PathError) FailureKind {
 	switch {
 	case errors.Is(pathErr.Err, fs.ErrNotExist):
 		return FailureNotFound
 	case errors.Is(pathErr.Err, fs.ErrPermission):
 		return FailurePermission
 	default:
-		return FailureUnreadable
+		return FailureStorageIO
 	}
 }
 
-func classifyValidationError(err error) (LoadFailureKind, bool) {
+func classifyValidationError(err error) (FailureKind, bool) {
 	switch {
 	case errors.Is(err, ErrRepeatedMember):
 		return FailureRepeatedMember, true
@@ -329,7 +519,7 @@ func classifyValidationError(err error) (LoadFailureKind, bool) {
 	case errors.Is(err, ErrFrontURL):
 		return FailureInvalidFront, true
 	case errors.Is(err, ErrConfig):
-		if diag, ok := errors.AsType[configDiagnosticError](err); ok && diag.detail == maxConfigSizeDetail {
+		if isOversizedError(err) {
 			return FailureOversized, true
 		}
 		return FailureInvalidContent, true
@@ -338,19 +528,36 @@ func classifyValidationError(err error) (LoadFailureKind, bool) {
 	}
 }
 
-func formatAccessError(desc LoadError, verb string) string {
+func classifyFilesystemReason(err error) FailureReason {
+	if err == nil {
+		return ""
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) && errno != 0 {
+		return classifyErrnoReason(errno)
+	}
+	if errors.Is(err, fs.ErrInvalid) {
+		return ReasonInvalidPath
+	}
+	return ""
+}
+
+func formatAccessError(desc ConfigError) string {
 	switch desc.Kind {
 	case FailureEmptyEnvPath:
 		return ErrEmptyConfigFileEnv.Error()
 	case FailureOversized, FailureRepeatedMember, FailureInvalidRelay, FailureInvalidFront, FailureInvalidContent:
-		return formatValidationLoadError(desc)
+		return formatValidationError(desc)
 	default:
-		return formatStorageLoadError(desc, verb)
+		return formatStorageError(desc)
 	}
 }
 
-func formatValidationLoadError(desc LoadError) string {
-	diagnostic := safeValidationMessage(desc.Cause)
+func formatValidationError(desc ConfigError) string {
+	diagnostic := SafeValidationMessage(desc.Cause)
+	if desc.Op == OpSave {
+		return diagnostic
+	}
 	displayPath := sanitizeDisplayPath(desc.Path)
 	if displayPath == "" {
 		if _, detailed := ValidationDiagnostic(desc.Cause); detailed ||
@@ -367,8 +574,14 @@ func formatValidationLoadError(desc LoadError) string {
 	return diagnostic + "; edit " + displayPath + " and retry"
 }
 
-func formatStorageLoadError(desc LoadError, verb string) string {
+func formatStorageError(desc ConfigError) string {
 	target := sanitizeDisplayPath(desc.TargetPath())
+	if reason := staticStateReason(desc.Kind, desc.Op); reason != "" {
+		if target != "" {
+			return accessPrefix(desc.Op, desc.Origin) + target + ": " + reason
+		}
+		return accessPrefix(desc.Op, desc.Origin) + reason
+	}
 	if pathErr, ok := errors.AsType[*fs.PathError](desc.Cause); ok {
 		if target == "" {
 			target = sanitizeDisplayPath(pathErr.Path)
@@ -378,30 +591,27 @@ func formatStorageLoadError(desc LoadError, verb string) string {
 			if !isSafeFilesystemOp(op) {
 				op = "open"
 			}
-			return accessPrefix(verb, desc.Origin) + op + " " + target + ": " + safeFilesystemCause(pathErr.Err)
+			return accessPrefix(desc.Op, desc.Origin) + op + " " + target + ": " + safeFilesystemCause(pathErr.Err)
 		}
-	}
-	if reason := staticStateReason(desc.Kind); reason != "" {
-		if target != "" {
-			return accessPrefix(verb, desc.Origin) + target + ": " + reason
-		}
-		return accessPrefix(verb, desc.Origin) + reason
 	}
 	if target != "" {
-		return accessPrefix(verb, desc.Origin) + target
+		return accessPrefix(desc.Op, desc.Origin) + target
 	}
-	if verb == "save" {
+	if desc.Op == OpSave {
 		return genericSaveFailureMessage()
 	}
 	return genericLoadFailureMessage()
 }
 
-func staticStateReason(kind LoadFailureKind) string {
+func staticStateReason(kind FailureKind, op AccessOp) string {
 	switch kind {
 	case FailureNotDirectory:
 		return "parent path is not a directory"
-	case FailureDestinationNotRegular:
-		return "destination must be a regular file"
+	case FailureNotRegularFile:
+		if op == OpSave {
+			return "destination must be a regular file"
+		}
+		return "path must be a regular file"
 	case FailureCorruptCommit:
 		return "pending state commit is invalid"
 	default:
@@ -409,11 +619,14 @@ func staticStateReason(kind LoadFailureKind) string {
 	}
 }
 
-func accessPrefix(verb string, origin PathOrigin) string {
+func accessPrefix(op AccessOp, origin PathOrigin) string {
 	if origin == OriginEnvironment {
-		return "cannot " + verb + " sharing configuration from " + ConfigFileEnvironment + ": "
+		if op == OpSave {
+			return "cannot save sharing configuration to " + ConfigFileEnvironment + ": "
+		}
+		return "cannot load sharing configuration from " + ConfigFileEnvironment + ": "
 	}
-	return "cannot " + verb + " sharing configuration: "
+	return "cannot " + op.String() + " sharing configuration: "
 }
 
 func genericLoadFailureMessage() string {
@@ -422,22 +635,6 @@ func genericLoadFailureMessage() string {
 
 func genericSaveFailureMessage() string {
 	return "cannot save sharing configuration; check the user config directory or " + ConfigFileEnvironment
-}
-
-func safeValidationMessage(err error) string {
-	if diagnostic, ok := ValidationDiagnostic(err); ok {
-		return diagnostic
-	}
-	switch {
-	case errors.Is(err, ErrFrontURL):
-		return ErrFrontURL.Error()
-	case errors.Is(err, ErrRelayURL):
-		return ErrRelayURL.Error()
-	case errors.Is(err, ErrRepeatedMember):
-		return ErrRepeatedMember.Error()
-	default:
-		return ErrConfig.Error()
-	}
 }
 
 func safeFilesystemCause(err error) string {
@@ -466,8 +663,6 @@ func safeFilesystemCause(err error) string {
 	}
 }
 
-const maxFilesystemOpBytes = 32
-
 func isSafeFilesystemOp(op string) bool {
 	if op == "" || len(op) > maxFilesystemOpBytes {
 		return false
@@ -483,6 +678,17 @@ func isSafeFilesystemOp(op string) bool {
 	return true
 }
 
+func isInternalStagingPath(path string) bool {
+	return strings.HasPrefix(filepath.Base(path), stateStagingPrefix)
+}
+
+func isInternalSidecarPath(configPath, failedPath string) bool {
+	if isInternalStagingPath(failedPath) {
+		return true
+	}
+	return configPath != "" && failedPath == configPath+stateLockSuffix
+}
+
 func resolvePath(raw string) string {
 	if raw == "" {
 		return ""
@@ -494,8 +700,8 @@ func resolvePath(raw string) string {
 }
 
 // sanitizeDisplayPath keeps ordinary local paths readable (including valid '#'
-// and non-ASCII names) while ASCII-quoting paths with control/format runes or
-// invalid UTF-8 to prevent terminal or log injection.
+// and non-ASCII names) while ASCII-quoting paths with control/format/separator
+// runes or invalid UTF-8 to prevent terminal or log injection.
 func sanitizeDisplayPath(raw string) string {
 	if raw == "" {
 		return ""
@@ -507,5 +713,5 @@ func sanitizeDisplayPath(raw string) string {
 }
 
 func isUnsafePathRune(r rune) bool {
-	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
 }

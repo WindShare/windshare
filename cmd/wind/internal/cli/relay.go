@@ -192,7 +192,7 @@ func (app *App) writeRelaySetupFailure(err error) int {
 		app.writeCompleteLine("Choose another device name with --name.")
 		return ExitUsage
 	}
-	if errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+	if relayconfig.IsUsageError(err) {
 		return ExitUsage
 	}
 	return ExitFailure
@@ -202,7 +202,7 @@ func (app *App) writeRelaySetupFailure(err error) int {
 // an --only path or a resume item that does not exist: the command named
 // nothing to act on, and retrying it unchanged cannot succeed.
 func relayCancelExitCode(err error) int {
-	if errors.Is(err, relaysetup.ErrNoPendingSetup) || errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+	if errors.Is(err, relaysetup.ErrNoPendingSetup) || relayconfig.IsUsageError(err) {
 		return ExitUsage
 	}
 	return ExitFailure

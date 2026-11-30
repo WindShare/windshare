@@ -1,6 +1,7 @@
 package configjson
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -11,6 +12,33 @@ const (
 	maximumNameRunes = 64
 	maximumPathBytes = 256
 )
+
+// RepeatedMemberDetail carries structured location and key metadata for
+// ErrRepeatedMember without exposing any document values.
+type RepeatedMemberDetail struct {
+	Name            string
+	First           string
+	Location        string
+	CaseInsensitive bool
+}
+
+// RepeatedMember extracts structured key/path metadata when err wraps ErrRepeatedMember.
+func RepeatedMember(err error) (RepeatedMemberDetail, bool) {
+	failure, ok := errors.AsType[*repeatedMemberError](err)
+	if !ok {
+		return RepeatedMemberDetail{}, false
+	}
+	var location string
+	if len(failure.object) > 0 {
+		location = failure.objectPath()
+	}
+	return RepeatedMemberDetail{
+		Name:            truncateName(failure.name),
+		First:           truncateName(failure.first),
+		Location:        location,
+		CaseInsensitive: failure.first != failure.name,
+	}, true
+}
 
 type repeatedMemberError struct {
 	name, first string
@@ -48,15 +76,18 @@ func (failure *repeatedMemberError) objectPath() string {
 // Quote arbitrary names instead of deriving a second schema just to format
 // diagnostics. Limits apply to display only; comparison always uses full names.
 func quoteName(name string) string {
+	return strconv.QuoteToASCII(truncateName(name))
+}
+
+func truncateName(name string) string {
 	count := 0
 	for index := range name {
 		if count == maximumNameRunes {
-			name = name[:index] + "..."
-			break
+			return name[:index] + "..."
 		}
 		count++
 	}
-	return strconv.QuoteToASCII(name)
+	return name
 }
 
 func memberPath(folded string) string {

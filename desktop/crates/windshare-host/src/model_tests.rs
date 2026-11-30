@@ -564,9 +564,13 @@ fn structured_share_failure_and_omissions_wire_contract_deserializes() {
             "code": "settings_unavailable",
             "message": "fallback",
             "config_failure": {
-                "kind": "oversized",
+                "operation": "save",
+                "kind": "invalid_relay",
                 "origin": "environment",
-                "path": "C:\\Users\\alice\\config.json"
+                "path": "C:\\Users\\alice\\config.json",
+                "field": "profiles[0].url",
+                "reason": "relay_numeric_host",
+                "reason_arg": "relay.123"
             }
         }
     }))
@@ -575,11 +579,41 @@ fn structured_share_failure_and_omissions_wire_contract_deserializes() {
         .failure()
         .and_then(|failure| failure.config_failure.as_deref())
         .unwrap();
-    assert_eq!(config_failure.kind, crate::ConfigFailureKind::Oversized);
+    assert_eq!(config_failure.operation, crate::ConfigAccessOp::Save);
+    assert_eq!(config_failure.kind, crate::ConfigFailureKind::InvalidRelay);
     assert_eq!(config_failure.origin, crate::ConfigPathOrigin::Environment);
     assert_eq!(
         config_failure.path.as_deref(),
         Some("C:\\Users\\alice\\config.json")
+    );
+    assert_eq!(config_failure.field.as_deref(), Some("profiles[0].url"));
+    assert_eq!(
+        config_failure.reason,
+        Some(crate::ConfigFailureReason::RelayNumericHost)
+    );
+    assert_eq!(config_failure.reason_arg.as_deref(), Some("relay.123"));
+
+    let account_view: crate::AccountView = serde_json::from_value(serde_json::json!({
+        "status": {
+            "active": true,
+            "state": "storage_error",
+            "allowance": "stale",
+            "remaining_bytes": 0,
+            "reason": "empty env"
+        },
+        "config_failure": {
+            "operation": "load",
+            "kind": "empty_env_path",
+            "origin": "environment"
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        account_view
+            .config_failure
+            .as_deref()
+            .map(|failure| failure.kind),
+        Some(crate::ConfigFailureKind::EmptyEnvPath)
     );
 }
 

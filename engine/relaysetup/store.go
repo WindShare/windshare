@@ -21,7 +21,16 @@ type Snapshot struct {
 type FileStore struct{ Settings relayconfig.FileStore }
 
 func (store FileStore) Load() (Snapshot, error) {
-	return store.Update(context.Background(), func(*Snapshot) error { return nil })
+	var result Snapshot
+	err := store.Settings.TransactRead(context.Background(), func(tx *statefile.Transaction, settings relayconfig.Config) error {
+		current, err := loadSnapshot(tx, settings)
+		if err != nil {
+			return err
+		}
+		result = current
+		return nil
+	})
+	return result, err
 }
 
 func loadSnapshot(tx *statefile.Transaction, settings relayconfig.Config) (Snapshot, error) {

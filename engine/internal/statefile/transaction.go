@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -115,6 +116,13 @@ func (tx *Transaction) Read(name string) ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, &fs.PathError{Op: "read", Path: path, Err: ErrNotRegularFile}
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maximumCommitBytes+1))
 	if err != nil {
 		return nil, err
@@ -222,31 +230,35 @@ func (tx *Transaction) recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if info, statErr := file.Stat(); statErr == nil && !info.Mode().IsRegular() {
+		_ = file.Close()
+		return &fs.PathError{Op: "read", Path: path, Err: ErrCorruptCommit}
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maximumCommitBytes+1))
 	_ = file.Close()
 	if err != nil {
 		return err
 	}
 	if len(data) > maximumCommitBytes {
-		return fmt.Errorf("%w: size exceeds limit", ErrCorruptCommit)
+		return &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: size exceeds limit", ErrCorruptCommit)}
 	}
 	var changes []mutation
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&changes); err != nil {
-		return fmt.Errorf("%w: %w", ErrCorruptCommit, err)
+		return &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: %w", ErrCorruptCommit, err)}
 	}
 	var trailing any
 	if decoder.Decode(&trailing) != io.EOF || len(changes) < 2 {
-		return ErrCorruptCommit
+		return &fs.PathError{Op: "read", Path: path, Err: ErrCorruptCommit}
 	}
 	seen := make(map[string]bool)
 	for _, change := range changes {
 		if _, err := tx.location(change.Name); err != nil {
-			return fmt.Errorf("%w: %w", ErrCorruptCommit, err)
+			return &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: %w", ErrCorruptCommit, err)}
 		}
 		if seen[change.Name] || change.Delete && (change.Name == Settings || len(change.Data) != 0) {
-			return fmt.Errorf("%w: invalid mutation", ErrCorruptCommit)
+			return &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: invalid mutation", ErrCorruptCommit)}
 		}
 		seen[change.Name] = true
 	}

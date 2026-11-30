@@ -40,6 +40,27 @@ func Config(configPath string) (*networkconfig.Config, error) {
 	return Parse(release.Release, configPath)
 }
 
+// ConfigForSettings wires the embedded release network for a resolved settings
+// path. When pathErr is non-nil (for example, relayconfig.ErrEmptyConfigFileEnv),
+// account persistence is bound to an UnavailableStore carrying pathErr so
+// account operations never silently fall back to an ephemeral MemoryStore.
+func ConfigForSettings(configPath string, pathErr error) (*networkconfig.Config, error) {
+	if pathErr != nil {
+		configPath = ""
+	}
+	network, err := Parse(release.Release, configPath)
+	if err != nil {
+		return nil, err
+	}
+	if pathErr != nil {
+		network.BootstrapNodes = nil
+		if network.Authority != nil {
+			network.Authority.Store = account.UnavailableStore{Err: pathErr}
+		}
+	}
+	return network, nil
+}
+
 // Parse decodes and verifies an explicit release manifest with the same root
 // and snapshot checks as Config. End-user applications must continue calling
 // Config so compiled-in trust cannot be overridden at runtime.

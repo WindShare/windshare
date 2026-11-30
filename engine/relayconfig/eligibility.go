@@ -109,23 +109,23 @@ func (s FileStore) ReadCommunityState(ctx context.Context) (Config, Eligibility,
 	}
 	var c Config
 	var e Eligibility
-	var fromCallback bool
+	var inCallback bool
 	err = statefile.Read(ctx, path, func(tx *statefile.Transaction) error {
 		var err error
 		c, err = readSettings(tx, origin)
 		if err != nil {
-			fromCallback = true
+			inCallback = true
 			return err
 		}
 		stored, err := ReadEligibility(tx)
 		if err != nil {
-			fromCallback = true
+			inCallback = true
 			return err
 		}
 		e = EvaluateEligibility(stored, c, nil)
 		return nil
 	})
-	return c, e, wrapStorageError(path, origin, err, fromCallback)
+	return c, e, wrapTransactionError(path, origin, OpLoad, err, inCallback)
 }
 
 func (s FileStore) TakeCommunityNotice(ctx context.Context) (bool, error) {

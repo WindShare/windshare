@@ -75,6 +75,7 @@ func (a *Application) logShareState(share Share) {
 			fields["engine_error_code"] = share.Error.EngineCode
 		}
 		if share.Error.ConfigFailure != nil {
+			fields["config_error_op"] = share.Error.ConfigFailure.Operation
 			fields["config_error_kind"] = share.Error.ConfigFailure.Kind
 		}
 	}

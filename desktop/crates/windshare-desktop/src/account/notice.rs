@@ -62,6 +62,11 @@ const fn should_show_account_notice(
 
 pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
     let value = &view.status;
+    if value.state == AccountState::StorageError
+        && let Some(failure) = view.config_failure.as_deref()
+    {
+        return locale.config_failure_error(failure);
+    }
     let text = match value.state {
         AccountState::PendingSetup | AccountState::RegistrationRequired => Text::AccountDormant,
         AccountState::Registering { .. } => Text::AccountSetup,

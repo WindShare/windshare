@@ -171,7 +171,7 @@ func TestImportSurfacesSpecificValidationAndDestinationDiagnostics(t *testing.T)
 	if code := saveRunner.Run(context.Background(), []string{"import", "-"}); code != command.ExitFailure {
 		t.Fatalf("directory save exit=%v, want ExitFailure", code)
 	}
-	if got := output.String(); !strings.Contains(got, dir) || !strings.Contains(got, "destination must be a regular file") || !strings.Contains(got, relayconfig.ConfigFileEnvironment) {
+	if got := output.String(); !strings.Contains(got, dir) || !strings.Contains(got, "cannot save sharing configuration to "+relayconfig.ConfigFileEnvironment+":") || !strings.Contains(got, "destination must be a regular file") {
 		t.Fatalf("save failure lost destination diagnostic: %q", got)
 	}
 	assertPrivateOutput(t, output.String())

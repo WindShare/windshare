@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"testing"
 
+	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/relayconfig"
 )
 
 func TestABIValuesAndHostOwnership(t *testing.T) {
@@ -61,7 +64,8 @@ func TestDefaultBuiltInNetworkLoadsReleaseManifest(t *testing.T) {
 	}
 
 	// Empty WINDSHARE_CONFIG_FILE stays non-fatal at host startup so the desktop
-	// app can launch and render structured settings repair guidance.
+	// app can launch and render structured settings repair guidance, while
+	// preventing account operations from falling back to an in-memory store.
 	t.Setenv("WINDSHARE_CONFIG_FILE", "")
 	emptyNetwork, err := defaultBuiltInNetwork()
 	if err != nil {
@@ -69,5 +73,13 @@ func TestDefaultBuiltInNetworkLoadsReleaseManifest(t *testing.T) {
 	}
 	if emptyNetwork == nil || emptyNetwork.CommunitySettingsPath != "" {
 		t.Fatalf("empty env network config = %+v", emptyNetwork)
+	}
+	if emptyNetwork.Authority != nil {
+		if emptyNetwork.Authority.Store == nil {
+			t.Fatal("empty env left account store nil (would fall back to MemoryStore)")
+		}
+		if _, err := emptyNetwork.Authority.Store.Load(context.Background()); !errors.Is(err, account.ErrInvalidState) || !errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+			t.Fatalf("empty env account store Load() = %v, want ErrInvalidState + ErrEmptyConfigFileEnv", err)
+		}
 	}
 }

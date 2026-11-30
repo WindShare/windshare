@@ -94,17 +94,20 @@ func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
 func (runner Runner) reportReadError(log *slog.Logger, err error) command.ExitCode {
 	switch {
 	case errors.Is(err, relayconfig.ErrFrontURL):
-		log.Info("failed", "stage", "validate", "reason", "invalid_frontend", "error", err)
-		runner.writeLine("config import: %s", err)
+		message := relayconfig.SafeValidationMessage(err)
+		log.Info("failed", "stage", "validate", "reason", "invalid_frontend", "error", message)
+		runner.writeLine("config import: %s", message)
 		return command.ExitUsage
 	// Name the member: common JSON checkers accept repetitions silently.
 	case errors.Is(err, relayconfig.ErrRepeatedMember):
-		log.Info("failed", "stage", "validate", "reason", "repeated_member", "error", err)
-		runner.writeLine("config import: %s", err)
+		message := relayconfig.SafeValidationMessage(err)
+		log.Info("failed", "stage", "validate", "reason", "repeated_member", "error", message)
+		runner.writeLine("config import: %s", message)
 		return command.ExitUsage
 	case errors.Is(err, relayconfig.ErrRelayURL):
-		log.Info("failed", "stage", "validate", "reason", "invalid_relay", "error", err)
-		runner.writeLine("config import: %s", err)
+		message := relayconfig.SafeValidationMessage(err)
+		log.Info("failed", "stage", "validate", "reason", "invalid_relay", "error", message)
+		runner.writeLine("config import: %s", message)
 		return command.ExitUsage
 	case errors.Is(err, relayconfig.ErrConfig):
 		log.Info("failed", "stage", "validate", "reason", "invalid_configuration")
@@ -134,6 +137,9 @@ func (runner Runner) reportSaveError(log *slog.Logger, err error) command.ExitCo
 	}
 	log.Info("failed", "stage", "save", "reason", "write_failed")
 	runner.writeLine("config import: %s", relayconfig.FormatSaveError(err))
+	if relayconfig.IsUsageError(err) {
+		return command.ExitUsage
+	}
 	return command.ExitFailure
 }
 

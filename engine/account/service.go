@@ -34,6 +34,7 @@ type Service struct {
 	accountDenials       map[[16]byte]string
 	state                State
 	reason               string
+	storageErr           error
 	registrationPermille uint16
 	retryAt              time.Time
 	changed              chan struct{}
@@ -85,9 +86,9 @@ func New(config Config) (*Service, error) {
 	service.mu.Lock()
 	if err != nil {
 		if isLocalStoreError(err) {
-			service.state, service.reason = StorageError, err.Error()
+			service.state, service.reason, service.storageErr = StorageError, err.Error(), err
 		} else {
-			service.state, service.reason = Unavailable, err.Error()
+			service.state, service.reason, service.storageErr = Unavailable, err.Error(), nil
 		}
 	} else {
 		service.adoptLocked(record)
@@ -180,7 +181,7 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 	value := Snapshot{Active: service.refreshDemandLocked().active(), State: service.state, Allowance: allowance,
 		RemainingBytes: remainingBytes, ResetAt: resetAt,
 		ValidUntil: validUntil, RetryAt: service.retryAt,
-		RegistrationPermille: service.registrationPermille, Reason: service.reason}
+		RegistrationPermille: service.registrationPermille, Reason: service.reason, StorageErr: service.storageErr}
 	// Email admission first returns an empty challenge. Only a delivered code has an ID.
 	if proof := service.record.Proof; proof != nil {
 		value.EmailCodePending = proof.Challenge.hasEmailCode(now)

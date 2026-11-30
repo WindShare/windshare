@@ -94,6 +94,7 @@ type Snapshot struct {
 	RetryAt              time.Time                  `json:"retry_at,omitzero"`
 	RegistrationPermille uint16                     `json:"registration_permille,omitempty"`
 	Reason               string                     `json:"reason,omitempty"`
+	StorageErr           error                      `json:"-"`
 }
 
 type Credential struct {

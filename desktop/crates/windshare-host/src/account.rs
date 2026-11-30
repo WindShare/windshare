@@ -1,4 +1,4 @@
-use crate::Failure;
+use crate::{ConfigFailure, Failure};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime};
 
@@ -10,6 +10,8 @@ pub struct AccountView {
     #[serde(default)]
     pub nickname_change_local: String,
     pub operation: Option<AccountOperation>,
+    #[serde(default)]
+    pub config_failure: Option<Box<ConfigFailure>>,
 }
 
 impl AccountView {

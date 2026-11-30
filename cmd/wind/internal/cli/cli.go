@@ -108,6 +108,7 @@ type App struct {
 	engineConfig            engine.Config
 	getOutputFactory        engine.OutputFactory
 	networkSetup            *platformsetup.Service
+	configPathErr           error
 	loadShareConfig         func() (relayconfig.Config, error)
 	saveShareConfig         func(relayconfig.Config) error
 	openBrowser             func(context.Context, string) error
@@ -117,13 +118,17 @@ type App struct {
 // SIGHUP 都是"停止分享"/"中断下载"语义,§6.9)。
 func Main() int {
 	configPath, err := relayconfig.Path()
-	// Keep non-config commands (--help, get) runnable when WINDSHARE_CONFIG_FILE
-	// is empty; configuration-backed commands still fail with ErrEmptyConfigFileEnv.
-	if err != nil && !errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+	var configPathErr error
+	// Keep non-config commands (--help, get, resume, doctor/setup) runnable when
+	// WINDSHARE_CONFIG_FILE is empty; configuration-backed commands (share, relay,
+	// config import, account) fail with ErrEmptyConfigFileEnv (ExitUsage).
+	if errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+		configPathErr = err
+	} else if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		return ExitFailure
 	}
-	network, err := builtinnetwork.Config(configPath)
+	network, err := builtinnetwork.ConfigForSettings(configPath, configPathErr)
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		return ExitFailure
@@ -132,6 +137,7 @@ func Main() int {
 		engineConfig: engine.Config{Network: network, SleepInhibitor: powerinhibit.New()},
 		Stdout:       os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin,
 		networkSetup:    platformsetup.New(),
+		configPathErr:   configPathErr,
 		loadShareConfig: relayconfig.Load,
 		saveShareConfig: relayconfig.Save,
 		openBrowser:     openRelayBrowser,
@@ -216,6 +222,10 @@ func (a *App) runAccount(ctx context.Context, args []string) (code int) {
 	if !ready {
 		return exit.Int()
 	}
+	if a.configPathErr != nil {
+		a.writeCompleteLine("account: %s", a.configPathErr)
+		return ExitUsage
+	}
 	closeApp, err := a.ensureApplication(diagnostics.Sink{})
 	if err != nil {
 		return ExitFailure
@@ -223,6 +233,10 @@ func (a *App) runAccount(ctx context.Context, args []string) (code int) {
 	defer a.closeCommandApplication(closeApp, &code)
 	runner := accountcommand.Runner{Input: a.Stdin, Output: a.stderrLines(), JSONOutput: a.Stdout}
 	if service := a.application.Accounts(); service != nil {
+		if snapshot, _ := service.Snapshot(); errors.Is(snapshot.StorageErr, relayconfig.ErrEmptyConfigFileEnv) {
+			a.writeCompleteLine("account: %s", relayconfig.ErrEmptyConfigFileEnv)
+			return ExitUsage
+		}
 		runner.Service = service
 	}
 	return runner.Execute(ctx, request).Int()

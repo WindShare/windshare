@@ -18,9 +18,9 @@ const (
 )
 
 var (
-	// ErrDestinationNotRegular reports that a state write target exists but is
-	// not a regular file (for example, a directory or symbolic link).
-	ErrDestinationNotRegular = errors.New("state destination must be a regular file")
+	// ErrNotRegularFile reports that a state read or write target exists as a
+	// non-regular entry (for example, a directory, or a symbolic link on write).
+	ErrNotRegularFile = errors.New("state path must be a regular file")
 	// ErrParentNotDirectory reports that a parent segment of a state file path
 	// exists as a non-directory entry.
 	ErrParentNotDirectory = errors.New("state parent is not a directory")
@@ -34,7 +34,7 @@ func Write(ctx context.Context, path string, data []byte) (err error) {
 		return err
 	}
 	if info, failure := os.Lstat(path); failure == nil && !info.Mode().IsRegular() {
-		return ErrDestinationNotRegular
+		return ErrNotRegularFile
 	} else if failure != nil && !errors.Is(failure, os.ErrNotExist) {
 		return failure
 	}

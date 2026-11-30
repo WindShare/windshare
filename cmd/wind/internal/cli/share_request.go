@@ -90,7 +90,10 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 		saved, err = a.loadShareConfig()
 		if err != nil {
 			a.writeCompleteLine("share: %s", savedConfigurationFailure(err))
-			return shareRequest{}, requestParseUsageFailure
+			if relayconfig.IsUsageError(err) {
+				return shareRequest{}, requestParseUsageFailure
+			}
+			return shareRequest{}, requestParseInternalFailure
 		}
 	}
 	frontend, err := shareFrontend(flags, *frontURL, saved.FrontURL)

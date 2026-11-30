@@ -28,6 +28,7 @@ type AccountView struct {
 	NicknameChangeLocal string            `json:"nickname_change_local,omitempty"`
 	Account             account.Snapshot  `json:"status"`
 	Operation           *AccountOperation `json:"operation,omitempty"`
+	ConfigFailure       *ConfigFailure    `json:"config_failure,omitempty"`
 }
 
 type AccountOperation struct {
@@ -145,6 +146,10 @@ func (a *Application) syncAccountLocked() <-chan struct{} {
 	view.NicknameChangeLocal = ""
 	if at := status.Profile.Nickname.NextChangeAt; at > 0 {
 		view.NicknameChangeLocal = time.Unix(at, 0).Local().Format("2006-01-02 15:04:05 MST")
+	}
+	view.ConfigFailure = nil
+	if status.State == account.StorageError && status.StorageErr != nil {
+		view.ConfigFailure = configFailure(string(blockingSettingsUnavailable), status.StorageErr)
 	}
 	a.accountView = &view
 	return changed

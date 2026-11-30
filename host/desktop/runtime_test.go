@@ -40,6 +40,7 @@ func TestHostReadinessAndJoinedShutdownAreIndependentOfConfiguration(t *testing.
 	if view.Error == nil || view.Error.Code != "settings_unavailable" || view.Error.EngineCode != "" ||
 		!strings.Contains(view.Error.Message, missingConfig) || !strings.Contains(view.Error.Message, relayconfig.ConfigFileEnvironment) ||
 		view.Error.ConfigFailure == nil ||
+		view.Error.ConfigFailure.Operation != relayconfig.OpLoad.String() ||
 		view.Error.ConfigFailure.Kind != string(relayconfig.FailureNotFound) ||
 		view.Error.ConfigFailure.Origin != relayconfig.OriginEnvironment.String() ||
 		view.Error.ConfigFailure.Path != missingConfig {

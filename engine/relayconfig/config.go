@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/connectivity/relayset"
@@ -98,7 +99,7 @@ func loadPath(path string, origin PathOrigin, missingAllowed bool) (Config, erro
 		return emptyConfig(), nil
 	}
 	if err != nil {
-		return Config{}, wrapLoadError(path, origin, mapReadError(err))
+		return Config{}, wrapConfigError(path, origin, OpLoad, mapReadError(err))
 	}
 	return decodeSaved(path, origin, data)
 }
@@ -106,7 +107,7 @@ func loadPath(path string, origin PathOrigin, missingAllowed bool) (Config, erro
 func decodeSaved(path string, origin PathOrigin, data []byte) (Config, error) {
 	config, err := Decode(bytes.NewReader(data))
 	if err != nil {
-		return Config{}, wrapLoadError(path, origin, err)
+		return Config{}, wrapConfigError(path, origin, OpLoad, err)
 	}
 	return config, nil
 }
@@ -117,7 +118,7 @@ func Decode(reader io.Reader) (Config, error) {
 		return Config{}, ErrConfig
 	}
 	if len(data) > maxConfigBytes {
-		return Config{}, configDiagnosticError{detail: maxConfigSizeDetail}
+		return Config{}, configDiagnosticError{detail: maxConfigSizeDetail, reasonArg: strconv.Itoa(maxConfigKiB)}
 	}
 	var disk document
 	if err := configjson.Decode(data, &disk); err != nil {
@@ -148,11 +149,17 @@ func (config Config) Validate() error {
 // HTTPS origin rules for both user configuration and embedded release manifests.
 func ValidateBootstrapNodes(nodes []string) error {
 	if len(nodes) > MaximumBootstrapNodes {
-		return configDiagnosticError{detail: "too many bootstrap nodes"}
+		return configDiagnosticError{
+			detail: "too many bootstrap nodes",
+			reason: ReasonTooManyBootstrapNodes,
+		}
 	}
 	for _, seed := range nodes {
 		if _, err := (publicdial.Policy{}).Origin(seed); err != nil {
-			return configDiagnosticError{detail: "invalid bootstrap node"}
+			return configDiagnosticError{
+				detail: "invalid bootstrap node",
+				reason: ReasonInvalidBootstrapNode,
+			}
 		}
 	}
 	return nil
@@ -179,14 +186,23 @@ func (config Config) validateFields() error {
 		endpoint, err := v2.NormalizeRelayEndpoint(profile.PublicURL)
 		if err != nil {
 			addrErr := relayAddressError{cause: err}
+			reason, reasonArg := addrErr.structuredReason()
+			field := fmt.Sprintf("profiles[%d].url", index)
 			return configDiagnosticError{
-				detail: fmt.Sprintf("profiles[%d].url: %s", index, addrErr.Error()),
-				cause:  addrErr,
+				detail:    fmt.Sprintf("%s: %s", field, addrErr.Error()),
+				field:     field,
+				reason:    reason,
+				reasonArg: reasonArg,
+				cause:     addrErr,
 			}
 		}
 		for _, page := range []string{profile.ConsoleURL, profile.OfferedFrontend} {
 			if page != "" && ValidateFrontURL(page) != nil {
-				return configDiagnosticError{detail: "invalid relay management or frontend address"}
+				return configDiagnosticError{
+					detail: "invalid relay management or frontend address",
+					field:  fmt.Sprintf("profiles[%d]", index),
+					reason: ReasonInvalidRelayMetadataURL,
+				}
 			}
 		}
 		saved[endpoint.DialURL] = true
@@ -199,9 +215,14 @@ func (config Config) validateFields() error {
 		endpoint, err := v2.NormalizeRelayEndpoint(address)
 		if err != nil {
 			addrErr := relayAddressError{cause: err}
+			reason, reasonArg := addrErr.structuredReason()
+			field := fmt.Sprintf("active_relays[%d]", index)
 			return configDiagnosticError{
-				detail: fmt.Sprintf("active_relays[%d]: %s", index, addrErr.Error()),
-				cause:  addrErr,
+				detail:    fmt.Sprintf("%s: %s", field, addrErr.Error()),
+				field:     field,
+				reason:    reason,
+				reasonArg: reasonArg,
+				cause:     addrErr,
 			}
 		}
 		if !saved[endpoint.DialURL] || seen[endpoint.DialURL] {

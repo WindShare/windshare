@@ -14,6 +14,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/engine/relaysetup"
@@ -215,7 +216,9 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 	a.deps.load = func() (relayconfig.Config, error) { return relayconfig.Config{}, pathErr }
 	if reply := a.execute(Request{ID: "prefs", Command: "preferences"}); reply.Error == nil ||
 		reply.Error.Code != "settings_unavailable" || reply.Error.EngineCode != "" ||
-		reply.Error.ConfigFailure == nil || reply.Error.ConfigFailure.Kind != string(relayconfig.FailurePermission) {
+		reply.Error.ConfigFailure == nil ||
+		reply.Error.ConfigFailure.Operation != relayconfig.OpLoad.String() ||
+		reply.Error.ConfigFailure.Kind != string(relayconfig.FailurePermission) {
 		t.Fatalf("preferences error = %+v, want settings_unavailable with permission_denied ConfigFailure", reply.Error)
 	}
 	if reply := a.execute(Request{ID: "bad", Command: "unknown"}); reply.Error == nil ||
@@ -225,8 +228,32 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 	a.execute(createRequest())
 	blocked := awaitShare(t, a, "operation", func(s Share) bool { return s.State == AwaitingConfiguration })
 	if blocked.Error == nil || blocked.Error.Code != "settings_unavailable" || blocked.Error.EngineCode != "" ||
-		blocked.Error.ConfigFailure == nil || blocked.Error.ConfigFailure.Kind != string(relayconfig.FailurePermission) {
+		blocked.Error.ConfigFailure == nil ||
+		blocked.Error.ConfigFailure.Operation != relayconfig.OpLoad.String() ||
+		blocked.Error.ConfigFailure.Kind != string(relayconfig.FailurePermission) {
 		t.Fatalf("configurationBlocked error = %+v, want settings_unavailable with permission_denied ConfigFailure", blocked.Error)
+	}
+
+	// Account storage errors originating from empty WINDSHARE_CONFIG_FILE project
+	// structured ConfigFailure onto AccountView so desktop renders native guidance.
+	emptyEnvAccount := newApplication("account-empty-env", dependencies{
+		accounts: &controlledAccount{
+			changed: make(chan struct{}),
+			status: account.Snapshot{
+				State:      account.StorageError,
+				Reason:     relayconfig.ErrEmptyConfigFileEnv.Error(),
+				StorageErr: relayconfig.ErrEmptyConfigFileEnv,
+			},
+		},
+		load:  func() (relayconfig.Config, error) { return relayconfig.Config{}, relayconfig.ErrEmptyConfigFileEnv },
+		log:   func(string, any) {},
+		close: func(context.Context) error { return nil },
+	})
+	t.Cleanup(func() { _ = emptyEnvAccount.close() })
+	if view := emptyEnvAccount.snapshot().Account; view == nil || view.ConfigFailure == nil ||
+		view.ConfigFailure.Kind != string(relayconfig.FailureEmptyEnvPath) ||
+		view.ConfigFailure.Origin != relayconfig.OriginEnvironment.String() {
+		t.Fatalf("empty env AccountView = %+v, want empty_env_path ConfigFailure", view)
 	}
 
 	// Setup and setup-cancellation failures stay pure host failures.
