@@ -229,6 +229,7 @@ func requireOutputInspection(completed *task.Completion[Result], err error) {
 	completed.CleanupError = errors.Join(completed.CleanupError, err)
 	completed.Outcome, completed.FailureClass = task.OutcomeFailed, task.FailureLocal
 	completed.Value.Recovery.Reason = RecoveryNeedsInspection
+	completed.Value.MissingSelectionPaths = nil
 }
 
 func pauseActions(recovery RecoveryOutcome, idle bool) []RecoveryAction {

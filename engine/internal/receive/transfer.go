@@ -12,6 +12,7 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/liveshare"
+	"github.com/windshare/windshare/core/session/protocolsession"
 
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	"github.com/windshare/windshare/core/transfer"
@@ -276,7 +277,7 @@ func (a *runner) prepareGetConnectivity(ctx context.Context, request preparedReq
 	execution.peer = peer
 	if err != nil {
 		if errors.Is(err, errReceiverP2PPathUnavailable) {
-			observation.failCode(stepNetworkFailure, FailurePeerNegotiation)
+			observation.failCode(stepNetworkFailure, FailurePeerNegotiation, err)
 			execution.CloseWithReason(ReceiverLocalStopRuntimeSessionFailure)
 			return nil, stepNetworkFailure
 		}
@@ -297,7 +298,7 @@ func (a *runner) finishGetTransfer(ctx context.Context, request preparedRequest,
 		ctx, execution.runtime, output, request.selection, observation, dependencies,
 	)
 	if code != stepReady {
-		if errors.Is(execution.admission.Err(), errReceiverP2PPathUnavailable) {
+		if code != stepInvalidRequest && errors.Is(execution.admission.Err(), errReceiverP2PPathUnavailable) {
 			return nil, stepNetworkFailure
 		}
 		return nil, code
@@ -331,19 +332,11 @@ func (a *runner) buildGetTransferJob(
 	if len(overrides) != 0 {
 		dependencies = overrides[0]
 	}
-	var admission getOutputAdmission
-	if output.operation != nil && output.operation.Valid() {
-		admission.operation = *output.operation
-		if admission.operation.Intent.SelectionSpec().Digest() != selection.Digest() {
-			err = transfer.ErrInvalidOutputBinding
-		}
-	} else {
-		admission, err = resolveGetOutputOperation(ctx, output.authority, dependencies, selection, output.admission, output.operationID)
-		if err == nil && output.operation != nil {
-			*output.operation = admission.operation
-		}
-	}
+	admission, err := acquireGetOutputOperation(ctx, output, dependencies, selection)
 	if err != nil {
+		if sessionID := currentProtocolSessionID(dependencies, runtime); !sessionID.IsZero() {
+			observation.session = sessionID
+		}
 		return nil, getOutputOperation{}, "", false, reportGetOutputAdmissionFailure(observation, err)
 	}
 	destination, adjusted, err := getOperationDestination(output.displayRoot, admission.operation)
@@ -369,6 +362,30 @@ func (a *runner) buildGetTransferJob(
 		return nil, getOutputOperation{}, "", false, observation.fail(stepLocalFailure, err)
 	}
 	return job, admission.operation, destination, adjusted, stepReady
+}
+
+func acquireGetOutputOperation(
+	ctx context.Context,
+	output getOutputPreparation,
+	dependencies getTransferDependencies,
+	selection transfer.SelectionSpec,
+) (getOutputAdmission, error) {
+	if output.operation != nil && output.operation.Valid() {
+		if output.operation.Intent.SelectionSpec().Digest() != selection.Digest() {
+			return getOutputAdmission{}, transfer.ErrInvalidOutputBinding
+		}
+		return getOutputAdmission{operation: *output.operation}, nil
+	}
+	admission, err := resolveGetOutputOperation(
+		ctx, output.authority, dependencies, selection, output.admission, output.operationID,
+	)
+	if err != nil {
+		return getOutputAdmission{}, err
+	}
+	if output.operation != nil {
+		*output.operation = admission.operation
+	}
+	return admission, nil
 }
 
 type getShapeResolver interface {
@@ -480,19 +497,47 @@ func resolveGetOutputOperation(
 	}, nil
 }
 
+func currentProtocolSessionID(
+	dependencies getTransferDependencies,
+	runtime *receiversession.Runtime,
+) protocolsession.ProtocolSessionID {
+	if provider, ok := dependencies.(transfer.SessionIdentity); ok && provider != nil {
+		if id := provider.ProtocolSessionID(); !id.IsZero() {
+			return id
+		}
+	}
+	if runtime != nil {
+		return runtime.ProtocolSessionID()
+	}
+	return protocolsession.ProtocolSessionID{}
+}
+
 func reportGetOutputAdmissionFailure(observation getObservation, err error) stepOutcome {
-	observation.fail(stepLocalFailure, err)
+	if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](err); ok && unmatched != nil {
+		if observation.control.Diagnostics.Enabled() {
+			record := diagnostics.New("receive.selection_unmatched", diagnostics.Fields{
+				"missing_selection_count": diagnostics.Uint(uint64(len(unmatched.MissingPaths()))),
+			})
+			if !observation.session.IsZero() {
+				record = record.Correlate(diagnostics.Fields{
+					"protocol_session_id": diagnostics.Identity(observation.session[:]),
+				})
+			}
+			observation.control.Diagnostics.Emit(record)
+		}
+		return observation.failLocal(stepInvalidRequest, LocalSelectionMissing, err)
+	}
 	switch {
 	case errors.Is(err, ErrRetainedOutputMissing):
-		return observation.failCode(stepLocalFailure, FailureRetainedOutputMissing)
+		return observation.failCode(stepLocalFailure, FailureRetainedOutputMissing, err)
 	case errors.Is(err, errGetOutputOperationAlreadyRunning):
-		return observation.failCode(stepLocalFailure, FailureOutputOperationAlreadyRunning)
+		return observation.failCode(stepLocalFailure, FailureOutputOperationAlreadyRunning, err)
 	case errors.Is(err, errGetOutputOperationNeedsAttention):
-		return observation.failCode(stepLocalFailure, FailureOutputNeedsAttention)
+		return observation.failCode(stepLocalFailure, FailureOutputNeedsAttention, err)
 	case errors.Is(err, errGetOutputOperationAmbiguous):
-		return observation.failCode(stepLocalFailure, FailureOutputOwnership)
+		return observation.failCode(stepLocalFailure, FailureOutputOwnership, err)
 	case errors.Is(err, errGetOutputReservationContract), errors.Is(err, errGetOutputAdapterContract):
-		return observation.failCode(stepLocalFailure, FailureOutputContract)
+		return observation.failCode(stepLocalFailure, FailureOutputContract, err)
 	default:
 		if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok && boundary != nil &&
 			isTerminalSessionFault(boundary.Fault()) {
