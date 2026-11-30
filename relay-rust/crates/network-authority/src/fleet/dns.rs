@@ -1,11 +1,16 @@
+#[cfg(any(test, target_arch = "wasm32"))]
 use serde::Deserialize;
-use std::{fmt, net::IpAddr};
+#[cfg(any(test, target_arch = "wasm32"))]
+use std::fmt;
+use std::net::IpAddr;
 
+#[cfg(any(test, target_arch = "wasm32"))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum DnsError {
     InvalidReply(String),
     NonPublicAddress(IpAddr),
 }
+#[cfg(any(test, target_arch = "wasm32"))]
 impl fmt::Display for DnsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -14,8 +19,10 @@ impl fmt::Display for DnsError {
         }
     }
 }
+#[cfg(any(test, target_arch = "wasm32"))]
 impl std::error::Error for DnsError {}
 
+#[cfg(any(test, target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct Reply {
     #[serde(rename = "Status")]
@@ -25,6 +32,7 @@ struct Reply {
     #[serde(rename = "Answer", default)]
     answers: Vec<Answer>,
 }
+#[cfg(any(test, target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct Answer {
     #[serde(rename = "type")]
@@ -32,8 +40,8 @@ struct Answer {
     data: String,
 }
 
-fn public(address: IpAddr) -> bool {
-    match address {
+pub fn is_public(address: IpAddr) -> bool {
+    match address.to_canonical() {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();
             !ip.is_private()
@@ -56,6 +64,7 @@ fn public(address: IpAddr) -> bool {
     }
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
 pub fn public_answers(bytes: &[u8], kind: u16) -> Result<usize, DnsError> {
     let reply: Reply = serde_json::from_slice(bytes)
         .map_err(|error| DnsError::InvalidReply(format!("invalid DNS JSON reply: {error}")))?;
@@ -80,7 +89,7 @@ pub fn public_answers(bytes: &[u8], kind: u16) -> Result<usize, DnsError> {
         ) {
             return Err(DnsError::InvalidReply("DNS address family mismatch".into()));
         }
-        if !public(address) {
+        if !is_public(address) {
             return Err(DnsError::NonPublicAddress(address));
         }
         count += usize::from(entry.kind == kind);

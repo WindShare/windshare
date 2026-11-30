@@ -1,3 +1,4 @@
+mod community;
 mod edge;
 mod public_directory;
 mod public_dns;
@@ -117,6 +118,21 @@ pub(super) fn console(authority: &mut Service, env: &Env) -> Result<Value> {
     }
     Ok(value)
 }
+async fn internal_get(env: &Env, path: &str, cookie: Option<&str>) -> worker::Result<Response> {
+    let url = format!("https://internal{path}");
+    let mut request = Request::new_with_init(&url, RequestInit::new().with_method(Method::Get))?;
+    let headers = request.headers_mut()?;
+    headers.set("X-Authority-Source", "fleet")?;
+    if let Some(cookie) = cookie {
+        headers.set("Cookie", cookie)?;
+    }
+    env.durable_object("AUTHORITY")?
+        .id_from_name(AUTHORITY_OBJECT)?
+        .get_stub()?
+        .fetch_with_request(request)
+        .await
+}
+
 async fn internal(
     env: &Env,
     route: Route,

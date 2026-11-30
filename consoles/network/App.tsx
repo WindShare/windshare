@@ -14,6 +14,7 @@ import { EnrollNode } from './onboarding'
 import { encode } from './identity'
 import type { NodeDetails, Restrictions, Snapshot } from './model'
 import { LookupNode, NodeDetail, Nodes } from './nodes'
+import { Community } from './community'
 import { Accounts } from './accounts'
 import { LookupShare, Reports } from './restrictions'
 import { usePolicyEditor } from './policy-editor'
@@ -37,12 +38,14 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
   const [page, id] = usePage().split('/')
   const directory = snapshot.directory
   const editor = usePolicyEditor(snapshot.settings)
+  const community = page === 'community'
   const policy = page === 'policy'
   const accounts = page === 'accounts' || page === 'account'
   const reports = ['reports', 'report', 'share-access'].includes(page)
   const [accountRevision, setAccountRevision] = useState({ list: 0, detail: 0 })
   const [reportRevision, setReportRevision] = useState({ list: 0, detail: 0 })
   const [nodeRevision, setNodeRevision] = useState(0)
+  const [communityRevision, setCommunityRevision] = useState(0)
 
   function saveNode(next: NodeDetails) {
     const key = encode(next.key)
@@ -68,6 +71,7 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     if (page === 'accounts') setAccountRevision(current => ({ ...current, list: current.list + 1 }))
     if (page === 'account') setAccountRevision(current => ({ ...current, detail: current.detail + 1 }))
     if (page === 'node') setNodeRevision(current => current + 1)
+    if (page === 'community') setCommunityRevision(current => current + 1)
     if (page === 'reports') setReportRevision(current => ({ ...current, list: current.list + 1 }))
     if (page === 'report') setReportRevision(current => ({ ...current, detail: current.detail + 1 }))
     return refresh()
@@ -84,6 +88,8 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     const cached = snapshot.node_page.entries.find(entry => encode(entry.key) === id)
     view = cached ? <NodeDetail key={id} node={cached} api={api} saved={saveNode} directory={directory} refresh={refreshCurrent} />
       : <LookupNode key={id + ':' + nodeRevision} id={id ?? ''} api={api} saved={saveNode} directory={directory} refresh={refreshCurrent} />
+  } else if (community) {
+    view = <Community api={api} revision={communityRevision} />
   } else if (accounts) {
     view = <Accounts {...access} snapshot={snapshot} revision={accountRevision} refresh={refresh} selectedId={page === 'account' ? id ?? '' : undefined} />
   } else if (page === 'share-access') {
@@ -96,7 +102,8 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
   const refreshLabel = refreshing ? t.refreshing : t.refreshSnapshot
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
-      { href: '#nodes', label: t.nodes, icon: 'server', current: !reports && !policy && !accounts },
+      { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !reports && !policy && !accounts },
+      { href: '#community', label: t.community, icon: 'globe', current: community },
       { href: '#accounts', label: t.accounts, icon: 'user', current: accounts },
       { href: '#reports', label: t.reports, icon: 'report', current: reports },
       { href: '#policy', label: t.policy, icon: 'policy', current: policy },

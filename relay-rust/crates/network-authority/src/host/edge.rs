@@ -47,6 +47,8 @@ pub async fn fetch(request: Request, env: Env, _context: Context) -> Result<Resp
             asset(body, kind)?
         } else if path == "/healthz" {
             Response::from_json(&json!({"status":"ok"}))?
+        } else if super::fleet::handles_edge(&request) {
+            super::fleet::handle_edge(request, &env).await?
         } else {
             forward(request, &env).await?
         }

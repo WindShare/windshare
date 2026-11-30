@@ -62,6 +62,15 @@ fn base(raw: &str) -> Result<Url> {
     Ok(url)
 }
 
+const RESERVED_DNS_SUFFIXES: [&str; 6] =
+    ["localhost", "local", "internal", "invalid", "onion", "arpa"];
+
+fn is_public_domain(domain: &str) -> bool {
+    domain.contains('.')
+        && !domain.ends_with('.')
+        && !RESERVED_DNS_SUFFIXES.contains(&domain.rsplit('.').next().unwrap_or(""))
+}
+
 /// # Errors
 /// Rejects non-origin inputs and hosts outside public DNS enrollment.
 pub fn public_origin(raw: &str) -> Result<String> {
@@ -70,14 +79,54 @@ pub fn public_origin(raw: &str) -> Result<String> {
         return Err(Fault::Invalid.into());
     };
     ensure!(
-        url.path() == "/"
-            && domain.contains('.')
-            && !domain.ends_with('.')
-            && !["localhost", "local", "internal", "invalid", "onion", "arpa"]
-                .contains(&domain.rsplit('.').next().unwrap_or("")),
+        url.path() == "/" && is_public_domain(domain),
         Fault::Invalid
     );
     Ok(url.origin().ascii_serialization())
+}
+
+/// Validates a community gossip `relay_endpoint` (`wss://<host>[:<port>][<path>]/v2/ws`),
+/// permitting public DNS domains as well as public IPv4/IPv6 literals for domainless nodes.
+///
+/// # Errors
+/// Rejects non-WSS endpoints, non-canonical paths/hosts, reserved domains, and non-public IPs.
+pub fn community_relay_base(relay_endpoint: &str) -> Result<(String, String, bool)> {
+    let without_scheme = relay_endpoint
+        .strip_prefix("wss://")
+        .ok_or(Fault::Invalid)?;
+    let without_ws = without_scheme
+        .strip_suffix("/v2/ws")
+        .ok_or(Fault::Invalid)?;
+    ensure!(
+        !without_ws.is_empty() && !without_ws.ends_with('/'),
+        Fault::Invalid
+    );
+    let candidate = format!("https://{without_ws}");
+    let url = base(&candidate)?;
+    let ip_literal = match url.host().ok_or(Fault::Invalid)? {
+        Host::Domain(domain) => {
+            ensure!(is_public_domain(domain), Fault::Invalid);
+            false
+        }
+        Host::Ipv4(ip) => {
+            ensure!(super::dns::is_public(ip.into()), Fault::Invalid);
+            true
+        }
+        Host::Ipv6(ip) => {
+            ensure!(super::dns::is_public(ip.into()), Fault::Invalid);
+            true
+        }
+    };
+    let canonical_base = url.as_str().trim_end_matches('/').to_owned();
+    let expected_endpoint = format!(
+        "wss://{}/v2/ws",
+        canonical_base
+            .strip_prefix("https://")
+            .ok_or(Fault::Invalid)?
+    );
+    ensure!(expected_endpoint == relay_endpoint, Fault::Invalid);
+    let host = url.host_str().ok_or(Fault::Invalid)?.to_owned();
+    Ok((canonical_base, host, ip_literal))
 }
 
 pub(super) fn relay_identity(raw: &str) -> Result<String> {

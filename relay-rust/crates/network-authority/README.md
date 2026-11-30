@@ -70,6 +70,7 @@ daily allowance, node admission, and share/account blocks. Under the default
 after 1,000 accounts and to email verification after 4,000 when mail delivery
 is configured (otherwise staying on proof of work); selecting a fixed mode keeps
 it unchanged. Both milestones prompt a capacity review.
+Use **Community** to sample community nodes currently observed by enrolled official Gossip seeds (read-only, on demand, without Durable Object writes).
 Use **Accounts** to find an account by ID or username and inspect its daily usage.
 **Reports** lists active account and share restrictions.
 

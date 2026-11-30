@@ -54,11 +54,12 @@ impl DiscoveryRejection {
 }
 
 pub(in crate::host) fn handles_edge(req: &Request) -> bool {
-    req.method() == Method::Post
-        && matches!(
-            req.path().as_str(),
-            "/v1/admin/nodes/discover" | "/v1/admin/nodes"
-        )
+    (req.method() == Method::Get && req.path() == "/v1/admin/community")
+        || (req.method() == Method::Post
+            && matches!(
+                req.path().as_str(),
+                "/v1/admin/nodes/discover" | "/v1/admin/nodes"
+            ))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,6 +122,9 @@ pub(super) async fn fetch_public(
 }
 
 pub(in crate::host) async fn handle_edge(mut req: Request, env: &Env) -> Result<Response> {
+    if req.method() == Method::Get && req.path() == "/v1/admin/community" {
+        return super::community::handle(&req, env).await;
+    }
     let cookie = req.headers().get("Cookie")?;
     let csrf = req.headers().get("X-CSRF-Token")?;
     let auth = (cookie.as_deref(), csrf.as_deref());
