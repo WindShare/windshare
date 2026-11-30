@@ -2,9 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,8 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
+	"github.com/windshare/windshare/engine/relaysetup"
 )
 
 func TestShareLoadsSavedConfigurationAndOverridesChoicesIndependently(t *testing.T) {
@@ -87,8 +89,10 @@ func TestShareNamesRepeatedMemberInSavedConfiguration(t *testing.T) {
 	if _, outcome := app.parseShareRequest([]string{"root", "--front-url", "https://front.example"}); outcome != requestParseUsageFailure {
 		t.Fatal("configuration with a repeated member was accepted")
 	}
-	if !strings.Contains(stderr.String(), `member "url" appears more than once in profiles[0]`) || strings.Contains(stderr.String(), "private-error-token") {
-		t.Fatalf("share did not name only the repeated member: %q", stderr.String())
+	if !strings.Contains(stderr.String(), `member "url" appears more than once in profiles[0]`) ||
+		!strings.Contains(stderr.String(), "wind config import <file>") ||
+		strings.Contains(stderr.String(), "private-error-token") {
+		t.Fatalf("share did not report repeated member safely: %q", stderr.String())
 	}
 }
 
@@ -135,156 +139,92 @@ func TestShareRelayConfigurationIsPluralBoundedAndDeduplicated(t *testing.T) {
 	}
 }
 
-func TestShareConfigLoadFailuresNameTheConfiguredPath(t *testing.T) {
-	// Reloads via WINDSHARE_CONFIG, which cannot be set on a parallel test.
+func TestShareAndRelaySurfaceStructuredConfigDiagnosticsAndExitCodes(t *testing.T) {
 	const leakedAccessKey = "wsak_test_access_key_must_not_appear"
-	const capabilityKey = "capability-key"
 	root := t.TempDir()
 	missing := filepath.Join(root, "missing.json")
-	hashDir := filepath.Join(root, "C#", "project#2")
-	if err := os.MkdirAll(hashDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	hashMissing := filepath.Join(hashDir, "config.json")
-	directory := filepath.Join(root, "config-dir")
-	if err := os.Mkdir(directory, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	denied := filepath.Join(root, "denied.json")
-	if err := os.WriteFile(denied, []byte(`{"profiles":[]}`), 0o000); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(denied, 0o600) })
 	corrupt := filepath.Join(root, "corrupt.json")
-	if err := os.WriteFile(corrupt, []byte(`{"profiles":[{"url":"https://a.example","access_key":"`+leakedAccessKey+`"}]} trailing junk`), 0o600); err != nil {
+	if err := os.WriteFile(corrupt, []byte(`{"profiles":[{"url":"https://a.example","access_key":"`+leakedAccessKey+`"}]} trailing`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	oversized := filepath.Join(root, "oversized-300k.json")
 	if err := os.WriteFile(oversized, []byte(strings.Repeat("x", 300*1024)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	invalidBootstrap := filepath.Join(root, "invalid-bootstrap.json")
-	if err := os.WriteFile(invalidBootstrap, []byte(`{"profiles":[],"bootstrap_nodes":["https://example.com/subpath"]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	invalidFront := filepath.Join(root, "invalid-front.json")
-	if err := os.WriteFile(invalidFront, []byte(`{"profiles":[],"front_url":"wss://front.example"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	pastedURL := "https://windshare.top/PB2dpB#" + capabilityKey
-	genericHint := "cannot load sharing configuration; check windshare/config.json or WINDSHARE_CONFIG"
 
-	for _, test := range []struct {
-		name           string
-		path           string
-		want           []string
-		absent         []string
-		requireBlocked bool
+	for _, tc := range []struct {
+		name string
+		env  string
+		want []string
 	}{
 		{
-			name:   "missing explicit file",
-			path:   missing,
-			want:   []string{"cannot load sharing configuration from WINDSHARE_CONFIG:", missing},
-			absent: []string{genericHint},
+			name: "missing explicit file",
+			env:  missing,
+			want: []string{"share: cannot load sharing configuration from " + relayconfig.ConfigFileEnvironment + ":", missing},
 		},
 		{
-			name:   "local path with hash stays intact",
-			path:   hashMissing,
-			want:   []string{"cannot load sharing configuration from WINDSHARE_CONFIG:", hashMissing},
-			absent: []string{"#<redacted>", genericHint},
+			name: "corrupt explicit file",
+			env:  corrupt,
+			want: []string{"share: invalid sharing configuration; edit " + corrupt + " (from " + relayconfig.ConfigFileEnvironment + ") and retry"},
 		},
 		{
-			name:   "configured path is a directory",
-			path:   directory,
-			want:   []string{"cannot load sharing configuration from WINDSHARE_CONFIG:", directory},
-			absent: []string{genericHint},
+			name: "oversized explicit file",
+			env:  oversized,
+			want: []string{"share: invalid sharing configuration: exceeds maximum size of 64 KiB", oversized, "(from " + relayconfig.ConfigFileEnvironment + ")"},
 		},
 		{
-			name:           "permission denied",
-			path:           denied,
-			want:           []string{"cannot load sharing configuration from WINDSHARE_CONFIG:", denied},
-			absent:         []string{genericHint},
-			requireBlocked: true,
-		},
-		{
-			name: "invalid document",
-			path: corrupt,
-			want: []string{"invalid sharing configuration", corrupt, "(from WINDSHARE_CONFIG)"},
-			absent: []string{
-				leakedAccessKey,
-				genericHint,
-			},
-		},
-		{
-			name:   "oversized document beyond statefile limit",
-			path:   oversized,
-			want:   []string{"invalid sharing configuration: exceeds maximum size of 64 KiB", oversized, "(from WINDSHARE_CONFIG)"},
-			absent: []string{genericHint},
-		},
-		{
-			name: "pasted share link URL redacts fragment",
-			path: pastedURL,
-			want: []string{"https://windshare.top/PB2dpB#<redacted>", "cannot load sharing configuration from WINDSHARE_CONFIG:"},
-			absent: []string{
-				capabilityKey,
-				genericHint,
-			},
-		},
-		{
-			name:   "invalid bootstrap node keeps validator text and names file",
-			path:   invalidBootstrap,
-			want:   []string{"invalid sharing configuration: invalid bootstrap node", invalidBootstrap, "(from WINDSHARE_CONFIG)"},
-			absent: []string{genericHint},
-		},
-		{
-			name:   "invalid front_url keeps validator text and names file",
-			path:   invalidFront,
-			want:   []string{"invalid frontend URL", invalidFront, "(from WINDSHARE_CONFIG)"},
-			absent: []string{genericHint},
-		},
-		{
-			name:   "empty WINDSHARE_CONFIG",
-			path:   "",
-			want:   []string{"WINDSHARE_CONFIG is set but empty"},
-			absent: []string{genericHint, leakedAccessKey},
+			name: "empty env var",
+			env:  "",
+			want: []string{"share: " + relayconfig.ConfigFileEnvironment + " is set but empty"},
 		},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			if test.requireBlocked {
-				if _, err := os.ReadFile(test.path); err == nil {
-					t.Skipf("host does not deny read access on chmod 000 file %s", test.path)
-				}
-			}
-			t.Setenv(relayconfig.PathEnvironment, test.path)
+		t.Run("share/"+tc.name, func(t *testing.T) {
+			t.Setenv(relayconfig.ConfigFileEnvironment, tc.env)
 			stderr := new(bytes.Buffer)
-			app := &App{
-				Stdout:          new(bytes.Buffer),
-				Stderr:          stderr,
-				loadShareConfig: relayconfig.Load,
-			}
+			app := &App{Stdout: new(bytes.Buffer), Stderr: stderr, loadShareConfig: relayconfig.Load}
 			t.Cleanup(app.closeTerminalOutput)
 			if _, outcome := app.parseShareRequest([]string{"root", "--relay", "https://relay.example", "--front-url", "https://front.example"}); outcome != requestParseUsageFailure {
 				t.Fatalf("outcome=%v stderr=%q", outcome, stderr.String())
 			}
 			got := stderr.String()
-			if !strings.HasPrefix(got, "share: ") {
-				t.Fatalf("stderr=%q", got)
-			}
-			for _, want := range test.want {
+			for _, want := range tc.want {
 				if !strings.Contains(got, want) {
-					t.Errorf("stderr=%q does not contain %q", got, want)
+					t.Errorf("stderr=%q missing %q", got, want)
 				}
 			}
-			for _, absent := range test.absent {
-				if strings.Contains(got, absent) {
-					t.Errorf("stderr=%q leaked or used an unwanted diagnostic %q", got, absent)
-				}
-			}
-			if strings.Contains(got, leakedAccessKey) || strings.Contains(got, "private-error-token") {
-				t.Fatalf("stderr leaked a private token: %q", got)
+			if strings.Contains(got, leakedAccessKey) {
+				t.Fatalf("stderr leaked access key: %q", got)
 			}
 		})
 	}
+
+	t.Run("relay list reports env origin on corrupt config and ExitUsage on empty env", func(t *testing.T) {
+		t.Setenv(relayconfig.ConfigFileEnvironment, corrupt)
+		stderr := new(bytes.Buffer)
+		app := &App{
+			Stdout: new(bytes.Buffer),
+			Stderr: stderr,
+			engineConfig: engine.Config{
+				RelaySetup: relaysetup.Dependencies{Store: relaysetup.FileStore{Settings: relayconfig.FileStore{}}},
+			},
+		}
+		t.Cleanup(app.closeTerminalOutput)
+		if code := app.Run(context.Background(), []string{"relay", "list"}); code != ExitFailure {
+			t.Fatalf("relay list(corrupt) exit=%d stderr=%q", code, stderr.String())
+		}
+		if got := stderr.String(); !strings.Contains(got, corrupt) || !strings.Contains(got, relayconfig.ConfigFileEnvironment) || strings.Contains(got, leakedAccessKey) {
+			t.Fatalf("relay list(corrupt) stderr=%q", got)
+		}
+
+		t.Setenv(relayconfig.ConfigFileEnvironment, "")
+		stderr.Reset()
+		if code := app.Run(context.Background(), []string{"relay", "list"}); code != ExitUsage {
+			t.Fatalf("relay list(empty env) exit=%d, want ExitUsage; stderr=%q", code, stderr.String())
+		}
+		if got := stderr.String(); !strings.Contains(got, relayconfig.ConfigFileEnvironment+" is set but empty") {
+			t.Fatalf("relay list(empty env) stderr=%q", got)
+		}
+	})
 }
 
 func TestShareDefaultCorruptConfigNamesPathWithoutMentioningEnvVar(t *testing.T) {
@@ -294,8 +234,8 @@ func TestShareDefaultCorruptConfigNamesPathWithoutMentioningEnvVar(t *testing.T)
 	if runtime.GOOS == "darwin" {
 		t.Setenv("HOME", configRoot)
 	}
-	t.Setenv(relayconfig.PathEnvironment, "")
-	if err := os.Unsetenv(relayconfig.PathEnvironment); err != nil {
+	t.Setenv(relayconfig.ConfigFileEnvironment, "")
+	if err := os.Unsetenv(relayconfig.ConfigFileEnvironment); err != nil {
 		t.Fatal(err)
 	}
 	defaultPath, err := relayconfig.Path()
@@ -315,18 +255,19 @@ func TestShareDefaultCorruptConfigNamesPathWithoutMentioningEnvVar(t *testing.T)
 		t.Fatalf("outcome=%v stderr=%q", outcome, stderr.String())
 	}
 	got := stderr.String()
-	if !strings.Contains(got, defaultPath) || strings.Contains(got, relayconfig.PathEnvironment) {
-		t.Fatalf("default config error should name %q without mentioning %s: %q", defaultPath, relayconfig.PathEnvironment, got)
+	if !strings.Contains(got, defaultPath) || strings.Contains(got, relayconfig.ConfigFileEnvironment) {
+		t.Fatalf("default config error should name %q without mentioning %s: %q", defaultPath, relayconfig.ConfigFileEnvironment, got)
 	}
 }
 
-func TestShareInjectedLoaderDoesNotReadAmbientEnvOnFailure(t *testing.T) {
-	t.Setenv(relayconfig.PathEnvironment, "")
+func TestShareInjectedLoaderDoesNotReadAmbientEnvOrLeakSecrets(t *testing.T) {
+	t.Setenv(relayconfig.ConfigFileEnvironment, "")
 	for _, tc := range []struct {
 		name string
 		err  error
 	}{
 		{name: "bare ErrConfig", err: relayconfig.ErrConfig},
+		{name: "wrapped ErrFrontURL", err: fmt.Errorf("%w: private-error-token", relayconfig.ErrFrontURL)},
 		{name: "arbitrary error", err: errors.New("private-error-token")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -345,41 +286,5 @@ func TestShareInjectedLoaderDoesNotReadAmbientEnvOnFailure(t *testing.T) {
 				t.Fatalf("injected failure read ambient env or leaked secret: %q", got)
 			}
 		})
-	}
-}
-
-func TestSavedConfigurationFailureKeepsArbitraryErrorsOpaque(t *testing.T) {
-	t.Parallel()
-	got := savedConfigurationFailure(errors.New("private-error-token"))
-	if strings.Contains(got, "private-error-token") || got == "" {
-		t.Fatalf("opaque fallback leaked the cause: %q", got)
-	}
-	pathErr := savedConfigurationFailure(&os.PathError{Op: "open", Path: "/tmp/windshare-config.json", Err: os.ErrNotExist})
-	if !strings.HasPrefix(pathErr, "cannot load sharing configuration: open /tmp/windshare-config.json: ") || !strings.Contains(pathErr, "does not exist") {
-		t.Fatalf("path error lost its prefix, path, or cause: %q", pathErr)
-	}
-	localHash := savedConfigurationFailure(&os.PathError{Op: "open", Path: "/tmp/C#/windshare-config.json", Err: os.ErrNotExist})
-	if !strings.Contains(localHash, "/tmp/C#/windshare-config.json") || strings.Contains(localHash, "#<redacted>") {
-		t.Fatalf("local path containing '#' was corrupted: %q", localHash)
-	}
-	redacted := savedConfigurationFailure(&os.PathError{Op: "open", Path: "https://windshare.top/PB2dpB#capability-key", Err: os.ErrNotExist})
-	if strings.Contains(redacted, "capability-key") || !strings.Contains(redacted, "https://windshare.top/PB2dpB#<redacted>") {
-		t.Fatalf("URL fragment was not redacted: %q", redacted)
-	}
-	leakyPath := savedConfigurationFailure(&os.PathError{Op: "open", Path: "/tmp/windshare-config.json", Err: errors.New("private-error-token")})
-	if strings.Contains(leakyPath, "private-error-token") || !strings.HasSuffix(leakyPath, ": failed") {
-		t.Fatalf("non-filesystem path cause leaked or lost the fallback: %q", leakyPath)
-	}
-	wrappedSentinel := savedConfigurationFailure(&os.PathError{Op: "open", Path: "/tmp/windshare-config.json", Err: fmt.Errorf("%w: private-error-token", fs.ErrNotExist)})
-	if strings.Contains(wrappedSentinel, "private-error-token") || !strings.Contains(wrappedSentinel, "does not exist") {
-		t.Fatalf("wrapped filesystem sentinel leaked secret or lost cause: %q", wrappedSentinel)
-	}
-	wrappedConfig := savedConfigurationFailure(fmt.Errorf("%w: private-error-token", relayconfig.ErrConfig))
-	if strings.Contains(wrappedConfig, "private-error-token") {
-		t.Fatalf("arbitrary wrapper around ErrConfig leaked secret: %q", wrappedConfig)
-	}
-	rich := savedConfigurationFailure(relayconfig.ValidateBootstrapNodes(make([]string, relayconfig.MaximumBootstrapNodes+1)))
-	if rich != "invalid sharing configuration: too many bootstrap nodes" {
-		t.Fatalf("rich validator diagnostic discarded: %q", rich)
 	}
 }

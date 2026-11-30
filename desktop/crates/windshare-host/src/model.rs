@@ -1,4 +1,4 @@
-use crate::Setup;
+use crate::{ConfigFailure, Setup};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -266,6 +266,8 @@ pub struct Failure {
     pub source_path: Option<String>,
     #[serde(default)]
     pub selection_collision: Option<SelectionCollision>,
+    #[serde(default)]
+    pub config_failure: Option<Box<ConfigFailure>>,
 }
 
 impl Failure {
@@ -277,6 +279,7 @@ impl Failure {
             engine_code: None,
             source_path: None,
             selection_collision: None,
+            config_failure: None,
         }
     }
 }
@@ -342,7 +345,7 @@ pub struct Model {
     pub log_directory: Option<PathBuf>,
     pub revision: u64,
     pub operations: Vec<Operation>,
-    pub command_error: Option<String>,
+    pub command_error: Option<Failure>,
     pub account_request: crate::AccountRequest,
     pub setup_request: crate::SetupRequest,
     pub sender_trace: SenderTrace,

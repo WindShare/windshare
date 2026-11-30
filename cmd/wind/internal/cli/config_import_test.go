@@ -17,7 +17,7 @@ import (
 
 func TestConfigImportFeedsOrdinaryShareWithoutStartingAnEngine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	t.Setenv(relayconfig.PathEnvironment, path)
+	t.Setenv(relayconfig.ConfigFileEnvironment, path)
 	var stdout, stderr bytes.Buffer
 	app := &App{
 		Stdin:  strings.NewReader(`{"active_relays":["https://private.example"],"profiles":[{"url":"https://private.example","access_key":"private-import-canary"}]}`),

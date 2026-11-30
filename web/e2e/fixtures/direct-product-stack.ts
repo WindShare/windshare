@@ -145,7 +145,7 @@ export class DirectProductStack {
     await writeFile(configPath, JSON.stringify(configuration), { mode: 0o600 })
     const sender = this.#track(new DirectProcess(binaries.wind, commandArguments, {
       cwd: REPOSITORY_ROOT,
-      environment: { ...localGoEnvironment(), WINDSHARE_CONFIG: configPath },
+      environment: { ...localGoEnvironment(), WINDSHARE_CONFIG_FILE: configPath },
       operationId,
       disclosure: { stdout: 'capability', stderr: 'private' },
     }))

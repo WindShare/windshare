@@ -2,7 +2,7 @@ use super::host_store::{HostChange, HostStore, host_share_state};
 use crate::{
     desktop::Desktop,
     flow_state::ShareRun,
-    localization::Text,
+    localization::{Text, language},
     model::{Overlay, Page, ShareSource},
 };
 use gpui::{App, AppContext, Context, Entity, Subscription, Window};
@@ -163,11 +163,17 @@ impl Runtime {
         let Self::Native(session) = self else {
             return None;
         };
+        let locale = language(cx);
         let model = session.model(cx);
         session
             .error
             .clone()
-            .or_else(|| model.command_error.clone())
+            .or_else(|| {
+                model
+                    .command_error
+                    .as_ref()
+                    .map(|error| locale.failure_message(error))
+            })
             .or_else(|| {
                 if let Connection::Closed(Err(error)) = &model.connection {
                     Some(error.clone())
@@ -177,11 +183,11 @@ impl Runtime {
             })
     }
 
-    pub fn setup_cancellation_error<'a>(&self, cx: &'a App) -> Option<&'a str> {
+    pub fn setup_cancellation_error(&self, cx: &App) -> Option<String> {
         if let Self::Native(session) = self
             && let windshare_host::Setup::CancelFailed { error, .. } = &session.model(cx).setup
         {
-            Some(&error.message)
+            Some(language(cx).failure_message(error))
         } else {
             None
         }

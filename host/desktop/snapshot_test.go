@@ -214,17 +214,19 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 	a, _, _ := fixture(t)
 	a.deps.load = func() (relayconfig.Config, error) { return relayconfig.Config{}, pathErr }
 	if reply := a.execute(Request{ID: "prefs", Command: "preferences"}); reply.Error == nil ||
-		reply.Error.Code != "settings_unavailable" || reply.Error.EngineCode != "" {
-		t.Fatalf("preferences error = %+v, want settings_unavailable without EngineCode", reply.Error)
+		reply.Error.Code != "settings_unavailable" || reply.Error.EngineCode != "" ||
+		reply.Error.ConfigFailure == nil || reply.Error.ConfigFailure.Kind != string(relayconfig.FailurePermission) {
+		t.Fatalf("preferences error = %+v, want settings_unavailable with permission_denied ConfigFailure", reply.Error)
 	}
 	if reply := a.execute(Request{ID: "bad", Command: "unknown"}); reply.Error == nil ||
-		reply.Error.Code != "request_rejected" || reply.Error.EngineCode != "" {
-		t.Fatalf("request_rejected error = %+v, want empty EngineCode", reply.Error)
+		reply.Error.Code != "request_rejected" || reply.Error.EngineCode != "" || reply.Error.ConfigFailure != nil {
+		t.Fatalf("request_rejected error = %+v, want empty EngineCode and nil ConfigFailure", reply.Error)
 	}
 	a.execute(createRequest())
 	blocked := awaitShare(t, a, "operation", func(s Share) bool { return s.State == AwaitingConfiguration })
-	if blocked.Error == nil || blocked.Error.Code != "settings_unavailable" || blocked.Error.EngineCode != "" {
-		t.Fatalf("configurationBlocked error = %+v, want settings_unavailable without EngineCode", blocked.Error)
+	if blocked.Error == nil || blocked.Error.Code != "settings_unavailable" || blocked.Error.EngineCode != "" ||
+		blocked.Error.ConfigFailure == nil || blocked.Error.ConfigFailure.Kind != string(relayconfig.FailurePermission) {
+		t.Fatalf("configurationBlocked error = %+v, want settings_unavailable with permission_denied ConfigFailure", blocked.Error)
 	}
 
 	// Setup and setup-cancellation failures stay pure host failures.

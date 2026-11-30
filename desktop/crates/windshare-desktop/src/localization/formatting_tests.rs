@@ -1,5 +1,7 @@
 use super::*;
-use windshare_host::{Failure, SelectionCollision};
+use windshare_host::{
+    ConfigFailure, ConfigFailureKind, ConfigPathOrigin, Failure, SelectionCollision,
+};
 
 #[test]
 fn sanitize_display_text_borrows_safe_names_and_escapes_controls_and_bidi() {
@@ -96,6 +98,7 @@ fn share_error_from_failure_drops_empty_paths() {
         engine_code: Some("source_cloud_placeholder".into()),
         source_path: Some(String::new()),
         selection_collision: None,
+        config_failure: None,
     };
     assert_eq!(
         ShareError::from_failure(&empty_source),
@@ -111,9 +114,65 @@ fn share_error_from_failure_drops_empty_paths() {
             first_path: String::new(),
             second_path: r"C:\work\notes.txt".into(),
         }),
+        config_failure: None,
     };
     assert_eq!(
         ShareError::from_failure(&empty_collision),
         ShareError::Message("collision fallback".into())
+    );
+}
+
+#[test]
+fn config_failure_localizes_in_english_and_chinese_and_sanitizes_paths() {
+    let empty_env = Failure {
+        code: "settings_unavailable".into(),
+        message: "raw".into(),
+        engine_code: None,
+        source_path: None,
+        selection_collision: None,
+        config_failure: Some(Box::new(ConfigFailure {
+            kind: ConfigFailureKind::EmptyEnvPath,
+            origin: ConfigPathOrigin::Environment,
+            path: None,
+            detail: None,
+        })),
+    };
+    assert!(
+        Language::English
+            .failure_message(&empty_env)
+            .contains("WINDSHARE_CONFIG_FILE is set but empty")
+    );
+    assert!(
+        Language::SimplifiedChinese
+            .failure_message(&empty_env)
+            .contains("环境变量 WINDSHARE_CONFIG_FILE 已设置但为空")
+    );
+
+    let oversized = ConfigFailure {
+        kind: ConfigFailureKind::Oversized,
+        origin: ConfigPathOrigin::Default,
+        path: Some(r"C:\Users\张三\AppData\Roaming\windshare\config.json".into()),
+        detail: None,
+    };
+    let zh_oversized = Language::SimplifiedChinese.config_failure_error(&oversized);
+    assert!(zh_oversized.contains("64 KiB"));
+    assert!(zh_oversized.contains(r"C:\Users\张三\AppData\Roaming\windshare\config.json"));
+    assert!(!zh_oversized.contains("WINDSHARE_CONFIG_FILE"));
+
+    let injected = ConfigFailure {
+        kind: ConfigFailureKind::NotFound,
+        origin: ConfigPathOrigin::Environment,
+        path: Some("/tmp/bad\u{202E}config.json".into()),
+        detail: None,
+    };
+    let en_injected = Language::English.config_failure_error(&injected);
+    assert!(en_injected.contains("WINDSHARE_CONFIG_FILE"));
+    assert!(en_injected.contains(r"\u{202E}"));
+    assert!(!en_injected.contains('\u{202E}'));
+
+    let share_error = ShareError::from_failure(&empty_env);
+    assert_eq!(
+        share_error.message(Language::SimplifiedChinese),
+        Language::SimplifiedChinese.failure_message(&empty_env)
     );
 }

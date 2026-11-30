@@ -43,7 +43,7 @@ const usageText = `Usage:
   ` + command.Name + ` s <path...> [options] (alias for share)
       Commit selected roots, wait for relay registration, print a suite-02 link, and scan descendants on demand.
       --split-key prints a bare link and key string for delivery over separate channels.
-      Sharing defaults load from the user config directory's windshare/config.json (or WINDSHARE_CONFIG).
+      Sharing defaults load from the user config directory's windshare/config.json (or ` + relayconfig.ConfigFileEnvironment + `).
       --front-url overrides the saved frontend; otherwise links use ws.ourworld.top.
       --configured-relays-only disables built-in candidates for this share.
       --relay overrides the saved candidate set, retaining credentials for matching addresses.
@@ -117,7 +117,9 @@ type App struct {
 // SIGHUP 都是"停止分享"/"中断下载"语义,§6.9)。
 func Main() int {
 	configPath, err := relayconfig.Path()
-	if err != nil {
+	// Keep non-config commands (--help, get) runnable when WINDSHARE_CONFIG_FILE
+	// is empty; configuration-backed commands still fail with ErrEmptyConfigFileEnv.
+	if err != nil && !errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		return ExitFailure
 	}

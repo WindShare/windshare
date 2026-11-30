@@ -48,7 +48,7 @@ pub struct SetupDialog {
     pub(super) access_key: Entity<Input>,
     pub(super) frontend: Entity<Input>,
     pub(super) expanded_relay: Option<String>,
-    pub(super) feedback: Option<Result<Text, String>>,
+    pub(super) feedback: Option<Result<Text, Box<windshare_host::Failure>>>,
     pub(super) in_flight_id: Option<String>,
     overlay_scope: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -168,9 +168,9 @@ impl SetupDialog {
         }
     }
 
-    pub(super) fn command_error<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
+    pub(super) fn command_error<'a>(&'a self, cx: &'a App) -> Option<&'a windshare_host::Failure> {
         match &self.source {
-            SetupSource::Native { host, .. } => host.read(cx).model().command_error.as_deref(),
+            SetupSource::Native { host, .. } => host.read(cx).model().command_error.as_ref(),
             SetupSource::Preview { .. } => None,
         }
     }

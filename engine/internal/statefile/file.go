@@ -17,6 +17,15 @@ const (
 	stagingPrefix        = ".state-"
 )
 
+var (
+	// ErrDestinationNotRegular reports that a state write target exists but is
+	// not a regular file (for example, a directory or symbolic link).
+	ErrDestinationNotRegular = errors.New("state destination must be a regular file")
+	// ErrParentNotDirectory reports that a parent segment of a state file path
+	// exists as a non-directory entry.
+	ErrParentNotDirectory = errors.New("state parent is not a directory")
+)
+
 func Write(ctx context.Context, path string, data []byte) (err error) {
 	if path == "" {
 		return os.ErrInvalid
@@ -25,7 +34,7 @@ func Write(ctx context.Context, path string, data []byte) (err error) {
 		return err
 	}
 	if info, failure := os.Lstat(path); failure == nil && !info.Mode().IsRegular() {
-		return errors.New("state destination must be a regular file")
+		return ErrDestinationNotRegular
 	} else if failure != nil && !errors.Is(failure, os.ErrNotExist) {
 		return failure
 	}
@@ -103,7 +112,7 @@ func WithLock(ctx context.Context, path string, action func() error) error {
 func ensureDirectory(path string) error {
 	if info, err := os.Stat(path); err == nil {
 		if !info.IsDir() {
-			return errors.New("state parent is not a directory")
+			return ErrParentNotDirectory
 		}
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {

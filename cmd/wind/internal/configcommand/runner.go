@@ -62,30 +62,7 @@ func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
 		return command.ExitFailure
 	}
 	if err != nil {
-		if errors.Is(err, relayconfig.ErrFrontURL) {
-			log.Info("failed", "stage", "validate", "reason", "invalid_frontend", "error", err)
-			runner.writeLine("config import: %s", err)
-			return command.ExitUsage
-		}
-		// Name the member: common JSON checkers accept repetitions silently.
-		if errors.Is(err, relayconfig.ErrRepeatedMember) {
-			log.Info("failed", "stage", "validate", "reason", "repeated_member", "error", err)
-			runner.writeLine("config import: %s", err)
-			return command.ExitUsage
-		}
-		if errors.Is(err, relayconfig.ErrRelayURL) {
-			log.Info("failed", "stage", "validate", "reason", "invalid_relay", "error", err)
-			runner.writeLine("config import: %s", err)
-			return command.ExitUsage
-		}
-		if errors.Is(err, relayconfig.ErrConfig) {
-			log.Info("failed", "stage", "validate", "reason", "invalid_configuration")
-			runner.writeLine("config import: invalid sharing configuration. Provide a profiles array with up to %d entries. Optional fields include active_relays selected from those profiles, an HTTP(S) front_url, and up to %d turn_services.", relayconfig.MaximumProfiles, relayconfig.MaxTURNServices)
-			return command.ExitUsage
-		}
-		log.Info("failed", "stage", "read", "reason", "source_unreadable")
-		runner.writeLine("config import: cannot read the input file or stdin; saved configuration was not changed")
-		return command.ExitFailure
+		return runner.reportReadError(log, err)
 	}
 	if request.frontURL != "" {
 		config.FrontURL = request.frontURL
@@ -102,14 +79,7 @@ func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
 		return command.ExitFailure
 	}
 	if err := runner.Save(config); err != nil {
-		if errors.Is(err, relayconfig.ErrEmptyPath) {
-			log.Info("failed", "stage", "save", "reason", "empty_config_path")
-			runner.writeLine("config import: %s", err)
-			return command.ExitUsage
-		}
-		log.Info("failed", "stage", "save", "reason", "write_failed")
-		runner.writeLine("config import: cannot save configuration; check the user config directory or WINDSHARE_CONFIG")
-		return command.ExitFailure
+		return runner.reportSaveError(log, err)
 	}
 	log.Info("committed", "candidate_count", len(config.Profiles), "frontend_configured", config.FrontURL != "")
 	runner.writeLine("Saved sharing configuration with %d relay candidate(s).", len(config.Profiles))
@@ -119,6 +89,52 @@ func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
 		runner.writeLine("Frontend: %s. Future shares use these defaults.", config.FrontURL)
 	}
 	return command.ExitOK
+}
+
+func (runner Runner) reportReadError(log *slog.Logger, err error) command.ExitCode {
+	switch {
+	case errors.Is(err, relayconfig.ErrFrontURL):
+		log.Info("failed", "stage", "validate", "reason", "invalid_frontend", "error", err)
+		runner.writeLine("config import: %s", err)
+		return command.ExitUsage
+	// Name the member: common JSON checkers accept repetitions silently.
+	case errors.Is(err, relayconfig.ErrRepeatedMember):
+		log.Info("failed", "stage", "validate", "reason", "repeated_member", "error", err)
+		runner.writeLine("config import: %s", err)
+		return command.ExitUsage
+	case errors.Is(err, relayconfig.ErrRelayURL):
+		log.Info("failed", "stage", "validate", "reason", "invalid_relay", "error", err)
+		runner.writeLine("config import: %s", err)
+		return command.ExitUsage
+	case errors.Is(err, relayconfig.ErrConfig):
+		log.Info("failed", "stage", "validate", "reason", "invalid_configuration")
+		if diagnostic, ok := relayconfig.ValidationDiagnostic(err); ok {
+			runner.writeLine("config import: %s", diagnostic)
+			return command.ExitUsage
+		}
+		runner.writeLine("config import: invalid sharing configuration. Provide a profiles array with up to %d entries. Optional fields include active_relays selected from those profiles, an HTTP(S) front_url, and up to %d turn_services.", relayconfig.MaximumProfiles, relayconfig.MaxTURNServices)
+		return command.ExitUsage
+	default:
+		log.Info("failed", "stage", "read", "reason", "source_unreadable")
+		runner.writeLine("config import: cannot read the input file or stdin; saved configuration was not changed")
+		return command.ExitFailure
+	}
+}
+
+func (runner Runner) reportSaveError(log *slog.Logger, err error) command.ExitCode {
+	if errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+		log.Info("failed", "stage", "save", "reason", "empty_config_path")
+		runner.writeLine("config import: %s", err)
+		return command.ExitUsage
+	}
+	if diagnostic, ok := relayconfig.ValidationDiagnostic(err); ok {
+		log.Info("failed", "stage", "save", "reason", "invalid_configuration")
+		runner.writeLine("config import: %s", diagnostic)
+		return command.ExitUsage
+	}
+	log.Info("failed", "stage", "save", "reason", "write_failed")
+	runner.writeLine("config import: %s", relayconfig.FormatSaveError(err))
+	return command.ExitFailure
 }
 
 func (runner Runner) reportParseError(err error) command.ExitCode {

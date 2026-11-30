@@ -5,10 +5,12 @@ pub use account::{
     AccountStatus, AccountView, Allowance, Nickname,
 };
 mod admission;
+mod config_failure;
 mod connection;
 mod model;
 mod request;
 mod setup;
+pub use config_failure::{ConfigFailure, ConfigFailureKind, ConfigPathOrigin};
 pub use model::ShareAuthorization;
 pub use setup::{
     PreferenceEdit, RelayMode, RelayOperation, RelayPreferences, SavedRelay, Setup, SetupContext,
@@ -79,7 +81,7 @@ impl ModelDraft<'_> {
         }
     }
 
-    fn set_command_error(&mut self, error: Option<String>) {
+    fn set_command_error(&mut self, error: Option<Failure>) {
         if self.read().command_error != error {
             self.write().command_error = error;
         }
@@ -172,7 +174,7 @@ impl Controller {
     }
 
     fn command(&self, command: Command) -> bool {
-        let error = self.enqueue(command).err();
+        let error = self.enqueue(command).err().map(Failure::from);
         let queued = error.is_none();
         self.shared.update(|draft| draft.set_command_error(error));
         let _ = self.shared.wake.notify();

@@ -81,8 +81,10 @@ func TestImportFailureDoesNotSaveOrExposePrivateInput(t *testing.T) {
 		{name: "trailing document", args: []string{"import", "-"}, input: importedConfiguration + "{}", want: command.ExitUsage},
 		{name: "save failure", args: []string{"import", "-", "-v"}, input: importedConfiguration,
 			saveError: errors.New("secret-canary"), want: command.ExitFailure, saves: 1},
-		{name: "empty WINDSHARE_CONFIG destination", args: []string{"import", "-", "-v"}, input: importedConfiguration,
-			saveError: relayconfig.ErrEmptyPath, want: command.ExitUsage, saves: 1},
+		{name: "empty WINDSHARE_CONFIG_FILE destination", args: []string{"import", "-", "-v"}, input: importedConfiguration,
+			saveError: relayconfig.ErrEmptyConfigFileEnv, want: command.ExitUsage, saves: 1},
+		{name: "invalid bootstrap node", args: []string{"import", "-"}, input: `{"profiles":[],"bootstrap_nodes":["https://example.com/subpath"]}`,
+			want: command.ExitUsage},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			var output bytes.Buffer
@@ -142,6 +144,37 @@ func TestImportReportsTheRejectedRelayField(t *testing.T) {
 		t.Fatalf("trace lost the rejection category: %s", trace.String())
 	}
 	assertPrivateOutput(t, output.String()+trace.String())
+}
+
+func TestImportSurfacesSpecificValidationAndDestinationDiagnostics(t *testing.T) {
+	var output bytes.Buffer
+	runner := Runner{
+		Input:  strings.NewReader(`{"profiles":[],"bootstrap_nodes":["https://example.com/subpath"]}`),
+		Output: bufferLines{buffer: &output},
+		Save:   func(relayconfig.Config) error { t.Fatal("rejected import was saved"); return nil },
+	}
+	if code := runner.Run(context.Background(), []string{"import", "-"}); code != command.ExitUsage {
+		t.Fatalf("invalid bootstrap node exit=%v, want ExitUsage", code)
+	}
+	if !strings.Contains(output.String(), "invalid bootstrap node") {
+		t.Fatalf("import discarded specific validator detail: %q", output.String())
+	}
+
+	dir := t.TempDir()
+	t.Setenv(relayconfig.ConfigFileEnvironment, dir)
+	output.Reset()
+	saveRunner := Runner{
+		Input:  strings.NewReader(importedConfiguration),
+		Output: bufferLines{buffer: &output},
+		Save:   relayconfig.Save,
+	}
+	if code := saveRunner.Run(context.Background(), []string{"import", "-"}); code != command.ExitFailure {
+		t.Fatalf("directory save exit=%v, want ExitFailure", code)
+	}
+	if got := output.String(); !strings.Contains(got, dir) || !strings.Contains(got, "destination must be a regular file") || !strings.Contains(got, relayconfig.ConfigFileEnvironment) {
+		t.Fatalf("save failure lost destination diagnostic: %q", got)
+	}
+	assertPrivateOutput(t, output.String())
 }
 
 func TestImportParsePreservesFrontendValidationCause(t *testing.T) {

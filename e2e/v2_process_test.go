@@ -112,7 +112,7 @@ func startV2Process(
 	if err := os.WriteFile(configPath, []byte(`{"profiles":[],"active_relays":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	environment, err := testprocess.InheritEnvironment(map[string]string{"WINDSHARE_CONFIG": configPath})
+	environment, err := testprocess.InheritEnvironment(map[string]string{"WINDSHARE_CONFIG_FILE": configPath})
 	if err != nil {
 		t.Fatalf("prepare %s child environment: %v", component, err)
 	}

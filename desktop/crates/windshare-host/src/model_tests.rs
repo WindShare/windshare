@@ -555,6 +555,32 @@ fn structured_share_failure_and_omissions_wire_contract_deserializes() {
     assert_eq!(omissions.samples.len(), 1);
     assert_eq!(omissions.samples[0].name, "remote.docx");
     assert_eq!(omissions.samples[0].reason, "cloud_placeholder");
+
+    let blocked_config: Share = serde_json::from_value(serde_json::json!({
+        "operation_id": "config-op",
+        "state": "awaiting_configuration",
+        "blocking": { "reason": "settings_unavailable", "recovery": "repair_settings" },
+        "error": {
+            "code": "settings_unavailable",
+            "message": "fallback",
+            "config_failure": {
+                "kind": "oversized",
+                "origin": "environment",
+                "path": "C:\\Users\\alice\\config.json"
+            }
+        }
+    }))
+    .unwrap();
+    let config_failure = blocked_config
+        .failure()
+        .and_then(|failure| failure.config_failure.as_deref())
+        .unwrap();
+    assert_eq!(config_failure.kind, crate::ConfigFailureKind::Oversized);
+    assert_eq!(config_failure.origin, crate::ConfigPathOrigin::Environment);
+    assert_eq!(
+        config_failure.path.as_deref(),
+        Some("C:\\Users\\alice\\config.json")
+    );
 }
 
 #[test]

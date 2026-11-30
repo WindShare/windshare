@@ -20,7 +20,11 @@ const (
 	commitName           = "commit.json"
 )
 
-var ErrRecordTooLarge = errors.New("state record too large")
+var (
+	ErrRecordTooLarge = errors.New("state record too large")
+	// ErrCorruptCommit identifies an invalid or oversized pending commit log.
+	ErrCorruptCommit = errors.New("invalid local commit")
+)
 
 type mutation struct {
 	Name   string `json:"name"`
@@ -224,25 +228,25 @@ func (tx *Transaction) recover(ctx context.Context) error {
 		return err
 	}
 	if len(data) > maximumCommitBytes {
-		return errors.New("invalid local commit size")
+		return fmt.Errorf("%w: size exceeds limit", ErrCorruptCommit)
 	}
 	var changes []mutation
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&changes); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrCorruptCommit, err)
 	}
 	var trailing any
 	if decoder.Decode(&trailing) != io.EOF || len(changes) < 2 {
-		return errors.New("invalid local commit")
+		return ErrCorruptCommit
 	}
 	seen := make(map[string]bool)
 	for _, change := range changes {
 		if _, err := tx.location(change.Name); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrCorruptCommit, err)
 		}
 		if seen[change.Name] || change.Delete && (change.Name == Settings || len(change.Data) != 0) {
-			return errors.New("invalid local commit mutation")
+			return fmt.Errorf("%w: invalid mutation", ErrCorruptCommit)
 		}
 		seen[change.Name] = true
 	}

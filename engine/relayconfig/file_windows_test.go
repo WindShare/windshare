@@ -14,7 +14,7 @@ import (
 
 func TestWindowsReplacementKeepsOwnerOnlyAccess(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	t.Setenv(PathEnvironment, path)
+	t.Setenv(ConfigFileEnvironment, path)
 	for range 2 {
 		if err := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example", AccessKey: "private-token"}}}); err != nil {
 			t.Fatal(err)
@@ -50,7 +50,7 @@ func TestWindowsReplacementKeepsOwnerOnlyAccess(t *testing.T) {
 func TestWindowsFailedReplacementPreservesPreviousConfiguration(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "config.json")
-	t.Setenv(PathEnvironment, path)
+	t.Setenv(ConfigFileEnvironment, path)
 	before := []byte("previous bytes")
 	if err := os.WriteFile(path, before, privateFileMode); err != nil {
 		t.Fatal(err)

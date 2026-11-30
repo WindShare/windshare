@@ -24,11 +24,7 @@ func (store FileStore) Load() (Snapshot, error) {
 	return store.Update(context.Background(), func(*Snapshot) error { return nil })
 }
 
-func loadSnapshot(tx *statefile.Transaction) (Snapshot, error) {
-	settings, err := relayconfig.ReadSettings(tx)
-	if err != nil {
-		return Snapshot{}, err
-	}
+func loadSnapshot(tx *statefile.Transaction, settings relayconfig.Config) (Snapshot, error) {
 	names, err := tx.Operations()
 	if err != nil {
 		return Snapshot{}, err
@@ -57,13 +53,9 @@ func loadSnapshot(tx *statefile.Transaction) (Snapshot, error) {
 func recordName(pending *PendingSetup) string { return "setup/" + pending.OperationID + ".json" }
 
 func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error) (Snapshot, error) {
-	path, err := store.Settings.Location()
-	if err != nil {
-		return Snapshot{}, err
-	}
 	var result Snapshot
-	err = statefile.Transact(ctx, path, func(tx *statefile.Transaction) error {
-		current, err := loadSnapshot(tx)
+	err := store.Settings.Transact(ctx, func(tx *statefile.Transaction, settings relayconfig.Config) error {
+		current, err := loadSnapshot(tx, settings)
 		if err != nil {
 			return err
 		}

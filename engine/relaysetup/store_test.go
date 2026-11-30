@@ -2,12 +2,14 @@ package relaysetup
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
@@ -92,5 +94,36 @@ func TestCheckpointDecoderRejectsIllegalStagePayloads(t *testing.T) {
 	}
 	if _, err := relayconfig.Decode(strings.NewReader(`{"profiles":[],"pending_setup":{}}`)); err == nil {
 		t.Fatal("runtime state accepted as settings")
+	}
+}
+
+func TestSetupStorePreservesEnvOriginAndWrapsTransactionFailures(t *testing.T) {
+	root := t.TempDir()
+	corrupt := filepath.Join(root, "corrupt.json")
+	if err := os.WriteFile(corrupt, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(relayconfig.ConfigFileEnvironment, corrupt)
+	_, err := (FileStore{}).Load()
+	desc, ok := relayconfig.DescribeLoadError(err)
+	if !ok || desc.Origin != relayconfig.OriginEnvironment || desc.Path != corrupt || !strings.Contains(err.Error(), relayconfig.ConfigFileEnvironment) {
+		t.Fatalf("setup Load(corrupt) = %v (desc=%+v ok=%v)", err, desc, ok)
+	}
+
+	parentFile := filepath.Join(root, "parent-file")
+	if err := os.WriteFile(parentFile, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(parentFile, "config.json")
+	t.Setenv(relayconfig.ConfigFileEnvironment, blocked)
+	_, err = (FileStore{}).Load()
+	desc, ok = relayconfig.DescribeLoadError(err)
+	if !ok || desc.Origin != relayconfig.OriginEnvironment || !errors.Is(err, statefile.ErrParentNotDirectory) || !strings.Contains(err.Error(), "parent path is not a directory") {
+		t.Fatalf("setup Load(parent-file) = %v (desc=%+v ok=%v)", err, desc, ok)
+	}
+
+	t.Setenv(relayconfig.ConfigFileEnvironment, "")
+	if _, err := (FileStore{}).Load(); !errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+		t.Fatalf("setup Load(empty env) = %v, want ErrEmptyConfigFileEnv", err)
 	}
 }

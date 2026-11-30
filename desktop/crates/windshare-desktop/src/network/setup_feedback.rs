@@ -47,7 +47,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
         Setup::Failed { error, .. } | Setup::CancelFailed { error, .. } => {
             panel = panel.child(
                 theme
-                    .label(error.message.clone(), 15.)
+                    .label(locale.failure_message(error), 15.)
                     .text_color(Tone::Rose.text(theme)),
             );
         }

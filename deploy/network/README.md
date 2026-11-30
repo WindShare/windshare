@@ -26,7 +26,7 @@ the Go/browser release manifest, readable payload, signed archive and GitHub rel
 The live frontend mirrors update independently of this export.
 
 To verify first-run sharing, create a fresh settings file containing `{"profiles":[]}`
-and point `WINDSHARE_CONFIG` at it. Share a test file with `go run ./cmd/wind share <file>`
+and point `WINDSHARE_CONFIG_FILE` at it. Share a test file with `go run ./cmd/wind share <file>`
 or from `make desktop`. Open the link in a fresh browser profile and compare the
 download with the source. This smoke check uses the official frontend and live
 relay nodes. For local relay and browser work, run `dev.ps1`.

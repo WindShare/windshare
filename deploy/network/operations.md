@@ -123,7 +123,7 @@ Concurrent regional uploads are not globally atomic; rerun a failed destination.
 
 ## Test a new node
 
-Enroll the node as Canary in the authority console. Wait for a heartbeat showing the current policy version. On the sender, use a separate `WINDSHARE_CONFIG` for the test. Pair a restricted relay once with `wind relay onboard <url>`, then run `wind share <small-file> --relay <url>`. On another device, run `wind get <link> --connectivity relay-only` and compare the downloaded file. Test a STUN-only node with a UDP Binding request from outside its network. Choose **Activate** when the intended services work.
+Enroll the node as Canary in the authority console. Wait for a heartbeat showing the current policy version. On the sender, use a separate `WINDSHARE_CONFIG_FILE` for the test. Pair a restricted relay once with `wind relay onboard <url>`, then run `wind share <small-file> --relay <url>`. On another device, run `wind get <link> --connectivity relay-only` and compare the downloaded file. Test a STUN-only node with a UDP Binding request from outside its network. Choose **Activate** when the intended services work.
 
 Monitor TLS expiry and public UDP STUN reachability externally. On mainland frontend hosts, alert on failures of `windshare-directory.service` and compare the mirror revision with the authority's public directory.
 

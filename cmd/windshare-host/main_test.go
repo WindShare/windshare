@@ -11,7 +11,7 @@ import (
 func TestABIValuesAndHostOwnership(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("WINDSHARE_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	t.Setenv("WINDSHARE_CONFIG_FILE", filepath.Join(t.TempDir(), "config.json"))
 	previous := loadNetwork
 	t.Cleanup(func() { loadNetwork = previous })
 	loadNetwork = func() (*networkconfig.Config, error) { return nil, nil }
@@ -51,12 +51,23 @@ func TestABIValuesAndHostOwnership(t *testing.T) {
 
 func TestDefaultBuiltInNetworkLoadsReleaseManifest(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.json")
-	t.Setenv("WINDSHARE_CONFIG", configPath)
+	t.Setenv("WINDSHARE_CONFIG_FILE", configPath)
 	network, err := defaultBuiltInNetwork()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if network == nil || network.CommunitySettingsPath != configPath || network.Directory.Network == "" || network.Directory.Cache == nil {
 		t.Fatalf("built-in network config = %+v", network)
+	}
+
+	// Empty WINDSHARE_CONFIG_FILE stays non-fatal at host startup so the desktop
+	// app can launch and render structured settings repair guidance.
+	t.Setenv("WINDSHARE_CONFIG_FILE", "")
+	emptyNetwork, err := defaultBuiltInNetwork()
+	if err != nil {
+		t.Fatalf("empty env broke host startup: %v", err)
+	}
+	if emptyNetwork == nil || emptyNetwork.CommunitySettingsPath != "" {
+		t.Fatalf("empty env network config = %+v", emptyNetwork)
 	}
 }
