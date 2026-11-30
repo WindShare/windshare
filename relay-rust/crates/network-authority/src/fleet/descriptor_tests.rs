@@ -1,10 +1,14 @@
 use super::*;
 use crate::Fault;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use windshare_relay_access::trust;
 
 const NOW: u64 = 1_700_000_000;
 const ORIGIN: &str = "https://relay.example";
+const MAX_DESCRIPTOR_LIFETIME_SECONDS: u64 = Purpose::Live.lifetime();
 
 fn node_identity(seed: u8) -> (SigningKey, String, String) {
     let key = SigningKey::from_bytes(&[seed; 32]);
@@ -59,6 +63,23 @@ fn inspect_accepts_valid_signed_descriptor() {
     assert_eq!(discovery.roles, vec![Role::Relay, Role::Stun]);
     assert_eq!(discovery.stun, vec!["stun:relay.example:3478"]);
     assert_eq!(discovery.capacity_mbps, Some(100));
+    let mut zero_capacity = valid_payload(&node_key, &node_id);
+    zero_capacity["public_capacity_bytes_per_second"] = json!(0);
+    let discovered_zero = inspect_node(ORIGIN, &sign_envelope(&key, &zero_capacity), NOW).unwrap();
+    assert_eq!(discovered_zero.capacity_mbps, None);
+
+    // Fresh installs omit `node.region` (defaulting to "") and fill it in the enrollment form.
+    let mut empty_region = valid_payload(&node_key, &node_id);
+    empty_region["region"] = json!("");
+    let discovered_empty_region =
+        inspect_node(ORIGIN, &sign_envelope(&key, &empty_region), NOW).unwrap();
+    assert_eq!(discovered_empty_region.region, "");
+
+    let mut omitted_region = valid_payload(&node_key, &node_id);
+    omitted_region.as_object_mut().unwrap().remove("region");
+    let discovered_omitted_region =
+        inspect_node(ORIGIN, &sign_envelope(&key, &omitted_region), NOW).unwrap();
+    assert_eq!(discovered_omitted_region.region, "");
 }
 
 #[test]
@@ -91,6 +112,8 @@ fn inspect_classifies_malformed_oversized_and_unsigned_descriptors() {
     .unwrap();
     let mut bad_sig: Value = serde_json::from_slice(&sign_envelope(&key, &valid)).unwrap();
     bad_sig["signature"] = json!(B64.encode([0u8; 64]));
+    let mut unsupported_zone = valid.clone();
+    unsupported_zone["zone"] = json!("mars");
     let mut wrong_payload_version = valid;
     wrong_payload_version["version"] = json!(1);
 
@@ -101,6 +124,7 @@ fn inspect_classifies_malformed_oversized_and_unsigned_descriptors() {
         bad_base64,
         bad_payload_json,
         serde_json::to_vec(&bad_sig).unwrap(),
+        sign_envelope(&key, &unsupported_zone),
         sign_envelope(&key, &wrong_payload_version),
     ] {
         let error = inspect_node(ORIGIN, &raw, NOW).unwrap_err();
@@ -142,6 +166,11 @@ fn inspect_classifies_expired_skewed_and_mismatched_descriptors() {
             error.failure,
             DiscoveryFailure::DescriptorExpired,
             "{error}"
+        );
+        let detail = error.to_string();
+        assert!(
+            detail.contains(&NOW.to_string()) || detail.contains(&payload["issued_at"].to_string()),
+            "diagnostic detail should keep timestamp context: {detail}"
         );
     }
 

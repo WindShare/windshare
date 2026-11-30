@@ -14,6 +14,8 @@ import { EnrollNode } from './onboarding'
 import { encode } from './identity'
 import type { NodeDetails, Restrictions, Snapshot } from './model'
 import { LookupNode, NodeDetail, Nodes } from './nodes'
+import { Community } from './community'
+import { useCommunity } from './community/use-community'
 import { Accounts } from './accounts'
 import { LookupShare, Reports } from './restrictions'
 import { usePolicyEditor } from './policy-editor'
@@ -29,6 +31,16 @@ function mergeNodeEntries(current: NodeDetails[], received: NodeDetails[]) {
   return [...byKey.values()]
 }
 
+function WorkspaceRefreshAction({ busy, idleLabel, busyLabel, onRefresh }: {
+  busy: boolean; idleLabel: string; busyLabel: string; onRefresh: () => Promise<void>
+}) {
+  const label = busy ? busyLabel : idleLabel
+  return <button type="button" className="quiet" onClick={() => { void onRefresh() }} disabled={busy}
+    aria-label={label} title={label}>
+    <Icon name={busy ? 'loader' : 'refresh'} size={16} /><span className="action-text">{label}</span>
+  </button>
+}
+
 function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refreshing, error }: {
   api: AuthorityClient; snapshot: Snapshot; update: (merge: (current: Snapshot) => Snapshot) => void
   refresh: () => Promise<void>; loadMoreNodes: () => void; retry: () => void; refreshing: boolean; error: Message | null
@@ -37,12 +49,14 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
   const [page, id] = usePage().split('/')
   const directory = snapshot.directory
   const editor = usePolicyEditor(snapshot.settings)
+  const community = page === 'community'
   const policy = page === 'policy'
   const accounts = page === 'accounts' || page === 'account'
   const reports = ['reports', 'report', 'share-access'].includes(page)
   const [accountRevision, setAccountRevision] = useState({ list: 0, detail: 0 })
   const [reportRevision, setReportRevision] = useState({ list: 0, detail: 0 })
   const [nodeRevision, setNodeRevision] = useState(0)
+  const communityResource = useCommunity(api, community)
 
   function saveNode(next: NodeDetails) {
     const key = encode(next.key)
@@ -84,6 +98,8 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     const cached = snapshot.node_page.entries.find(entry => encode(entry.key) === id)
     view = cached ? <NodeDetail key={id} node={cached} api={api} saved={saveNode} directory={directory} refresh={refreshCurrent} />
       : <LookupNode key={id + ':' + nodeRevision} id={id ?? ''} api={api} saved={saveNode} directory={directory} refresh={refreshCurrent} />
+  } else if (community) {
+    view = <Community resource={communityResource} />
   } else if (accounts) {
     view = <Accounts {...access} snapshot={snapshot} revision={accountRevision} refresh={refresh} selectedId={page === 'account' ? id ?? '' : undefined} />
   } else if (page === 'share-access') {
@@ -93,15 +109,17 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
   } else {
     view = <Nodes page={snapshot.node_page} directory={directory} loading={refreshing} loadMore={loadMoreNodes} />
   }
-  const refreshLabel = refreshing ? t.refreshing : t.refreshSnapshot
+  const refreshAction = community
+    ? <WorkspaceRefreshAction busy={communityResource.busy} idleLabel={t.resample} busyLabel={t.sampling} onRefresh={communityResource.reload} />
+    : <WorkspaceRefreshAction busy={refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
-      { href: '#nodes', label: t.nodes, icon: 'server', current: !reports && !policy && !accounts },
+      { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !reports && !policy && !accounts },
       { href: '#accounts', label: t.accounts, icon: 'user', current: accounts },
       { href: '#reports', label: t.reports, icon: 'report', current: reports },
       { href: '#policy', label: t.policy, icon: 'policy', current: policy },
-    ]} action={<button className="quiet" onClick={() => { void refreshCurrent() }} disabled={refreshing} aria-label={refreshLabel} title={refreshLabel}>
-      <Icon name={refreshing ? 'loader' : 'refresh'} size={16} /><span className="action-text">{refreshLabel}</span></button>} />
+      { href: '#community', label: t.community, icon: 'globe', current: community },
+    ]} action={refreshAction} />
     <ReadError error={error} retry={retry} />
     {view}
   </div>

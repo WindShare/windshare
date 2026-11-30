@@ -67,30 +67,28 @@ fn only_live_verified_peers_fit_address_and_prefix_budgets() {
         (7, "1.1.2.1", true),
     ] {
         let envelope = signed(label, Purpose::Gossip);
-        assert!(envelope.clone().verify(Purpose::Live, now).is_err());
+        assert!(Record::verify(envelope.clone(), Purpose::Live, now).is_err());
         assert!(
-            envelope
-                .clone()
-                .verify(Purpose::Gossip, now + Purpose::Gossip.lifetime() + 1)
-                .is_err()
+            Record::verify(
+                envelope.clone(),
+                Purpose::Gossip,
+                now + Purpose::Gossip.lifetime() + 1,
+            )
+            .is_err()
         );
-        let record = envelope.verify(Purpose::Gossip, now).unwrap();
+        let record = Record::verify(envelope, Purpose::Gossip, now).unwrap();
         assert_eq!(
             book.insert(record, address.parse().unwrap(), now).is_ok(),
             accepted
         );
     }
     assert_eq!(book.sample(now, SAMPLE).len(), 5);
-    assert!(book.sample(now, 0).is_empty());
-    assert!(
-        book.sample(now + Purpose::Gossip.lifetime() + 1, SAMPLE)
-            .is_empty()
+    assert_eq!(book.sample(now, 0), Vec::new());
+    assert_eq!(
+        book.sample(now + Purpose::Gossip.lifetime() + 1, SAMPLE),
+        Vec::new()
     );
-    assert!(
-        signed(8, Purpose::Live)
-            .verify(Purpose::Gossip, now)
-            .is_err()
-    );
+    assert!(Record::verify(signed(8, Purpose::Live), Purpose::Gossip, now).is_err());
 }
 
 #[test]
@@ -104,7 +102,7 @@ fn peer_sampling_covers_full_book_uniformly_with_and_without_own_record() {
         let label = u8::try_from(index).unwrap();
         let envelope = signed(label, Purpose::Gossip);
         let serialized = serde_json::to_string(&envelope).unwrap();
-        let record = envelope.verify(Purpose::Gossip, now).unwrap();
+        let record = Record::verify(envelope, Purpose::Gossip, now).unwrap();
         let ip = [1, 1, label / 4, label % 4 + 1].into();
         discovery
             .book
@@ -127,10 +125,7 @@ fn peer_sampling_covers_full_book_uniformly_with_and_without_own_record() {
             let key = serde_json::to_string(envelope).unwrap();
             *counts.get_mut(&key).expect("known book peer") += 1;
         }
-        let own = sample[SAMPLE - 1]
-            .clone()
-            .verify(Purpose::Gossip, now)
-            .unwrap();
+        let own = Record::verify(sample[SAMPLE - 1].clone(), Purpose::Gossip, now).unwrap();
         assert_eq!(own.endpoint, endpoint.as_str());
     }
     assert!(
@@ -236,7 +231,7 @@ fn verify_enforces_descriptor_service_stun_and_authority_invariants() {
             mutate,
         );
         assert!(
-            envelope.verify(Purpose::Gossip, now).is_err(),
+            Record::verify(envelope, Purpose::Gossip, now).is_err(),
             "expected rejection for {label}"
         );
     }
@@ -279,7 +274,7 @@ fn book_admits_only_contributing_community_nodes_offering_relay_or_stun() {
         ),
     ];
     for (idx, (label, envelope)) in rejected.into_iter().enumerate() {
-        let record = envelope.verify(Purpose::Gossip, now).unwrap();
+        let record = Record::verify(envelope, Purpose::Gossip, now).unwrap();
         assert!(!record.offers_community_service(), "{label}");
         let ip = IpAddr::from([1, 2, u8::try_from(idx + 1).unwrap(), 1]);
         assert!(book.insert(record, ip, now).is_err(), "{label}");
@@ -308,7 +303,7 @@ fn book_admits_only_contributing_community_nodes_offering_relay_or_stun() {
         ),
     ];
     for (idx, (label, envelope)) in accepted.into_iter().enumerate() {
-        let record = envelope.verify(Purpose::Gossip, now).unwrap();
+        let record = Record::verify(envelope, Purpose::Gossip, now).unwrap();
         assert!(record.offers_community_service(), "{label}");
         let ip = IpAddr::from([2, 2, u8::try_from(idx + 1).unwrap(), 1]);
         assert!(book.insert(record, ip, now).is_ok(), "{label}");
@@ -398,9 +393,12 @@ fn failed_exchange_demotes_oldest_peer_for_eviction_and_evicts_after_threshold()
 
     // Fill the book with 128 distinct peers across distinct /24 prefixes.
     for i in 0..u16::try_from(book::MAX_PEERS).unwrap() {
-        let record = custom_envelope(i + 1, Purpose::Gossip, now, |_| {})
-            .verify(Purpose::Gossip, now)
-            .unwrap();
+        let record = Record::verify(
+            custom_envelope(i + 1, Purpose::Gossip, now, |_| {}),
+            Purpose::Gossip,
+            now,
+        )
+        .unwrap();
         let ip = IpAddr::from([
             100 + u8::try_from(i / 64).unwrap(),
             u8::try_from(i % 64).unwrap(),
@@ -419,9 +417,12 @@ fn failed_exchange_demotes_oldest_peer_for_eviction_and_evicts_after_threshold()
     // One transient failure followed by success restores seniority so healthy newcomer still loses.
     assert!(!book.note_exchange_failure("https://node1.example/"));
     book.note_exchange_success("https://node1.example");
-    let newcomer1 = custom_envelope(200, Purpose::Gossip, now, |_| {})
-        .verify(Purpose::Gossip, now)
-        .unwrap();
+    let newcomer1 = Record::verify(
+        custom_envelope(200, Purpose::Gossip, now, |_| {}),
+        Purpose::Gossip,
+        now,
+    )
+    .unwrap();
     book.insert(newcomer1, IpAddr::from([150, 1, 1, 1]), now + 500)
         .unwrap();
     let targets = book.targets(now);
@@ -430,9 +431,12 @@ fn failed_exchange_demotes_oldest_peer_for_eviction_and_evicts_after_threshold()
 
     // A single unresolved failure demotes the oldest peer behind all healthy peers on full-book insert.
     assert!(!book.note_exchange_failure("https://node1.example"));
-    let newcomer2 = custom_envelope(201, Purpose::Gossip, now, |_| {})
-        .verify(Purpose::Gossip, now)
-        .unwrap();
+    let newcomer2 = Record::verify(
+        custom_envelope(201, Purpose::Gossip, now, |_| {}),
+        Purpose::Gossip,
+        now,
+    )
+    .unwrap();
     book.insert(newcomer2, IpAddr::from([150, 2, 1, 1]), now + 600)
         .unwrap();
     let targets = book.targets(now);
@@ -441,9 +445,12 @@ fn failed_exchange_demotes_oldest_peer_for_eviction_and_evicts_after_threshold()
 
     // Repeated failures on a non-full book actively evict at MAX_EXCHANGE_FAILURES.
     let mut small = Book::default();
-    let peer = custom_envelope(300, Purpose::Gossip, now, |_| {})
-        .verify(Purpose::Gossip, now)
-        .unwrap();
+    let peer = Record::verify(
+        custom_envelope(300, Purpose::Gossip, now, |_| {}),
+        Purpose::Gossip,
+        now,
+    )
+    .unwrap();
     small
         .insert(peer, IpAddr::from([151, 1, 1, 1]), now)
         .unwrap();
@@ -452,7 +459,7 @@ fn failed_exchange_demotes_oldest_peer_for_eviction_and_evicts_after_threshold()
         assert_eq!(small.records(now).len(), 1);
     }
     assert!(small.note_exchange_failure("https://node300.example"));
-    assert!(small.records(now).is_empty());
+    assert_eq!(small.records(now), Vec::new());
 }
 
 async fn send_discovery_http(
@@ -524,7 +531,7 @@ async fn http_handler_suppresses_disabled_and_cleartext_self_and_rejects_invalid
     let (status, body) = send_discovery_http(&discovery, &node, &cleartext_ep, get_req).await;
     assert_eq!(status, StatusCode::OK);
     let entries: Vec<Envelope> = serde_json::from_slice(&body).unwrap();
-    assert!(entries.is_empty());
+    assert_eq!(entries, Vec::new());
 
     // Opted-out Disabled node omits own from GET.
     let mut disabled_settings = Settings::default();
@@ -533,7 +540,7 @@ async fn http_handler_suppresses_disabled_and_cleartext_self_and_rejects_invalid
     let (status, body) = send_discovery_http(&discovery, &node, &public_ep, get_req).await;
     assert_eq!(status, StatusCode::OK);
     let entries: Vec<Envelope> = serde_json::from_slice(&body).unwrap();
-    assert!(entries.is_empty());
+    assert_eq!(entries, Vec::new());
 
     // POST rejects Disabled and structurally invalid descriptors without queueing probes.
     let disabled_peer = custom_envelope(1, Purpose::Gossip, now, |p| {
@@ -588,9 +595,12 @@ fn exchange_targets_canonicalize_deduplicate_and_exclude_self() {
         ("wss://alt.example:8443/v2/ws", "1.1.3.1"),
         ("wss://self.example/v2/ws", "1.1.4.1"),
     ] {
-        let record = signed_endpoint(endpoint, Purpose::Gossip)
-            .verify(Purpose::Gossip, now)
-            .unwrap();
+        let record = Record::verify(
+            signed_endpoint(endpoint, Purpose::Gossip),
+            Purpose::Gossip,
+            now,
+        )
+        .unwrap();
         discovery
             .book
             .lock()

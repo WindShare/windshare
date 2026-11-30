@@ -34,6 +34,44 @@ export interface LoadReport {
 export interface NodeDetails extends RelayNode { report: LoadReport | null; cutoff_ready: boolean; report_stale: boolean }
 export interface NodePage { entries: NodeDetails[]; next_cursor: string | null }
 
+export type PublicRelayState =
+  | { state: 'enabled'; anonymous: boolean }
+  | { state: 'budget_exhausted' }
+  | { state: 'unavailable' }
+
+export type SeedStatus = 'ok' | 'unreachable' | 'invalid_response'
+
+export interface SeedObservation {
+  alias: string
+  status: SeedStatus
+  valid_count: number
+  rejected_count: number
+}
+
+export interface ObservedPeer {
+  node_key: string
+  relay: string
+  ip_literal: boolean
+  roles: Role[]
+  stun: string[]
+  public_relay: PublicRelayState
+  capacity_mbps: number | null
+  zone: string | null
+  region: string | null
+  provider: string | null
+  operator: string | null
+  issued_at: number
+  expires_at: number
+  observed_by: string[]
+}
+
+export interface CommunitySnapshot {
+  sampled_at: number
+  total_seed_count: number
+  seeds: SeedObservation[]
+  peers: ObservedPeer[]
+}
+
 export interface AccountSummary {
   id: number[]
   created_at: number

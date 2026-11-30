@@ -160,7 +160,7 @@ async fn post_deduplicates_self_known_and_in_flight_records_and_releases_on_drop
     let requeued = receiver.try_recv().expect("probe requeued after drop");
 
     // Once verified and stored in Book at t1, replaying <= t1 is skipped while > t1 queues.
-    let verified = peer_t1.clone().verify(Purpose::Gossip, now).unwrap();
+    let verified = Record::verify(peer_t1.clone(), Purpose::Gossip, now).unwrap();
     discovery
         .book
         .lock()
@@ -317,7 +317,7 @@ async fn exchange_skips_known_self_and_duplicate_peers_from_neighbor_sample() {
         .lock()
         .unwrap()
         .insert(
-            known_env.clone().verify(Purpose::Gossip, now).unwrap(),
+            Record::verify(known_env.clone(), Purpose::Gossip, now).unwrap(),
             [1, 1, 1, 1].into(),
             now,
         )

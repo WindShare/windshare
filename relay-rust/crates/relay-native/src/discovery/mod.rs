@@ -42,9 +42,7 @@ fn self_gossip(node: &crate::node::Runtime, endpoint: &crate::Endpoint) -> SelfG
     }
     match node.gossip_descriptor(endpoint) {
         Ok(crate::node::GossipDescriptor::OptedOut) => SelfGossip::OptedOut,
-        Ok(crate::node::GossipDescriptor::Advertise(envelope)) => {
-            SelfGossip::Advertise(envelope.into())
-        }
+        Ok(crate::node::GossipDescriptor::Advertise(envelope)) => SelfGossip::Advertise(envelope),
         Ok(crate::node::GossipDescriptor::ObserverOnly) | Err(_) => SelfGossip::ObserverOnly,
     }
 }
@@ -170,8 +168,11 @@ impl Discovery {
                             .await
                             .map_err(|_| anyhow::anyhow!("request size"))?
                             .to_bytes();
-                        let record = serde_json::from_slice::<Envelope>(&body)?
-                            .verify(Purpose::Gossip, now)?;
+                        let record = Record::verify(
+                            serde_json::from_slice::<Envelope>(&body)?,
+                            Purpose::Gossip,
+                            now,
+                        )?;
                         ensure!(
                             record.offers_community_service(),
                             "peer does not offer community service"
@@ -322,7 +323,11 @@ impl Discovery {
         let ip = transport::verified_remote_ip(&response)?;
         let data = transport::body(response, MAX_RECORD).await?;
         let now = crate::node::now().unsigned_abs();
-        let live = serde_json::from_slice::<Envelope>(&data)?.verify(Purpose::Live, now)?;
+        let live = Record::verify(
+            serde_json::from_slice::<Envelope>(&data)?,
+            Purpose::Live,
+            now,
+        )?;
         ensure!(
             record.key == live.key
                 && record.endpoint == live.endpoint
@@ -365,7 +370,7 @@ impl Discovery {
         ensure!(entries.len() <= SAMPLE, "oversized sample");
         let now = crate::node::now().unsigned_abs();
         for entry in entries {
-            let verified = entry.verify(Purpose::Gossip, now).and_then(|record| {
+            let verified = Record::verify(entry, Purpose::Gossip, now).and_then(|record| {
                 ensure!(
                     record.offers_community_service(),
                     "peer does not offer community service"

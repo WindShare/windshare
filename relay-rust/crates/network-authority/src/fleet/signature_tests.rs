@@ -81,7 +81,8 @@ fn rejects_oversized_publication_and_raw_wire_padding() {
 
 #[test]
 fn relay_spelling_and_text_match_the_shared_edge_table() {
-    use super::super::{endpoints::relay_identity, topology::valid_text};
+    use super::super::topology::valid_text;
+    use crate::endpoints::relay_identity;
     #[derive(Deserialize)]
     struct Edges {
         invalid_edge_code_points: Vec<u32>,
@@ -107,7 +108,7 @@ fn relay_spelling_and_text_match_the_shared_edge_table() {
 }
 #[test]
 fn directory_relay_identities_match_the_wire_contract() {
-    use super::super::endpoints::relay_identity;
+    use crate::endpoints::relay_identity;
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../core/testvectors/v2-session.json"
     ))

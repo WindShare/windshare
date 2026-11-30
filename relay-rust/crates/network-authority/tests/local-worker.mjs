@@ -125,12 +125,15 @@ export async function fixture(
         this.ddlCount = 0;
         this.ddlInTransaction = 0;
         this.transactionDepth = 0;
+        this.sqlWriteQueries = 0;
+        this.sqlRowsWritten = 0;
         const self = this;
         const wrapSql = sql => new Proxy(sql, {
           get(target, prop) {
             if (prop === 'exec') {
               return (query, ...bindings) => {
-                if (/^\\s*CREATE\\s+(?:TABLE|INDEX)\\b/i.test(String(query))) {
+                const sqlText = String(query);
+                if (/^\\s*CREATE\\s+(?:TABLE|INDEX)\\b/i.test(sqlText)) {
                   self.ddlCount += 1;
                   if (self.transactionDepth > 0) self.ddlInTransaction += 1;
                 }
@@ -138,7 +141,12 @@ export async function fixture(
                   self.deliverySqlFailCount -= 1;
                   throw new Error('DO SQLite delivery ledger unavailable');
                 }
-                return target.exec(query, ...bindings);
+                const cursor = target.exec(query, ...bindings);
+                if (!/^\\s*SELECT\\b/i.test(sqlText)) {
+                  self.sqlWriteQueries += 1;
+                }
+                self.sqlRowsWritten += Number(cursor.rowsWritten ?? 0);
+                return cursor;
               };
             }
             const value = Reflect.get(target, prop, target);
@@ -280,6 +288,17 @@ export async function fixture(
             certificate: this.signingCertReads,
             seed: this.signingSeedReads,
           });
+        }
+        if (path === '/__test/sql-writes' && request.method === 'GET') {
+          return Response.json({
+            queries: this.sqlWriteQueries,
+            rowsWritten: this.sqlRowsWritten,
+          });
+        }
+        if (path === '/__test/sql-writes/reset' && request.method === 'POST') {
+          this.sqlWriteQueries = 0;
+          this.sqlRowsWritten = 0;
+          return Response.json({ queries: 0, rowsWritten: 0 });
         }
         if (path === '/__test/schema-audit' && request.method === 'GET') {
           const indexes = [...this.state.storage.sql.exec(

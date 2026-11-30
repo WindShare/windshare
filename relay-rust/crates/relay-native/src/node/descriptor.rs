@@ -2,10 +2,10 @@ use super::{Identity, Runtime, Services, usage::Reporter};
 use anyhow::{Result, anyhow};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
-use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use windshare_relay_access::{Credential, trust};
 
+pub use windshare_relay_access::descriptor::Envelope as GossipEnvelope;
 use windshare_relay_access::descriptor::{
     DESCRIPTOR_VERSION, NODE_PLATFORM_NATIVE, PublicRelay, Purpose, offers_community_service,
 };
@@ -14,13 +14,6 @@ use windshare_relay_access::descriptor::{
 // exchange period so healthy peers refresh monotonic issued_at timestamps while
 // unauthenticated GET bursts avoid per-request signing and Runtime::state locks.
 pub const GOSSIP_CACHE_TTL: u64 = 5 * 60;
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct GossipEnvelope {
-    pub version: u8,
-    pub descriptor: String,
-    pub signature: String,
-}
 
 #[derive(Clone)]
 pub enum GossipDescriptor {

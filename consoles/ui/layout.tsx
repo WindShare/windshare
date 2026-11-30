@@ -57,10 +57,12 @@ export function Badge({ children, tone = 'neutral' }: {
   return <span className={'badge ' + tone}>{children}</span>
 }
 
-export function DateStamp({ millis }: { millis: number }) {
+export function DateStamp({ millis, seconds = false }: { millis: number; seconds?: boolean }) {
   const { locale } = useLocale()
   const date = new Date(millis)
-  return <time dateTime={date.toISOString()}>{date.toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' })}</time>
+  return <time dateTime={date.toISOString()}>
+    {date.toLocaleString(locale, { dateStyle: 'medium', timeStyle: seconds ? 'medium' : 'short' })}
+  </time>
 }
 
 export function Bytes({ value }: { value: number }) {

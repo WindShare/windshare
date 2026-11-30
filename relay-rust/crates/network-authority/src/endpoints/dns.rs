@@ -1,3 +1,4 @@
+use super::is_public_ip;
 use serde::Deserialize;
 use std::{fmt, net::IpAddr};
 
@@ -32,30 +33,6 @@ struct Answer {
     data: String,
 }
 
-fn public(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_documentation()
-                && a != 0
-                && a < 224
-                && !(a == 100 && (64..128).contains(&b))
-                && !(a == 198 && (18..=19).contains(&b))
-                && !matches!((a, b, c), (192, 0, 0) | (192, 88, 99))
-        }
-        IpAddr::V6(ip) => {
-            let [first, second, ..] = ip.segments();
-            first >> 13 == 1
-                && first != 0x2002
-                && !(first == 0x2001 && (second == 0xdb8 || second < 0x200))
-                && !(first == 0x3fff && second >> 12 == 0)
-        }
-    }
-}
-
 pub fn public_answers(bytes: &[u8], kind: u16) -> Result<usize, DnsError> {
     let reply: Reply = serde_json::from_slice(bytes)
         .map_err(|error| DnsError::InvalidReply(format!("invalid DNS JSON reply: {error}")))?;
@@ -80,7 +57,7 @@ pub fn public_answers(bytes: &[u8], kind: u16) -> Result<usize, DnsError> {
         ) {
             return Err(DnsError::InvalidReply("DNS address family mismatch".into()));
         }
-        if !public(address) {
+        if !is_public_ip(address) {
             return Err(DnsError::NonPublicAddress(address));
         }
         count += usize::from(entry.kind == kind);

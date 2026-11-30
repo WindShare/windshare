@@ -1,8 +1,5 @@
 //! Fleet mutations and their signed directory projection share one authority transaction.
 pub mod descriptor;
-#[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) mod dns;
-mod endpoints;
 pub mod operations;
 pub mod publication;
 pub mod signature;

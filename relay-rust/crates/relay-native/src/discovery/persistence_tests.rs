@@ -55,13 +55,16 @@ fn fill_distinct_peers(
     for i in 0..count {
         let idx = start_label + u16::try_from(i).unwrap();
         let id = Identity::generate().unwrap();
-        let record = signed_gossip(
-            &id,
-            &format!("wss://filler{idx}.example/v2/ws"),
+        let record = Record::verify(
+            signed_gossip(
+                &id,
+                &format!("wss://filler{idx}.example/v2/ws"),
+                now,
+                |_| {},
+            ),
+            Purpose::Gossip,
             now,
-            |_| {},
         )
-        .verify(Purpose::Gossip, now)
         .unwrap();
         let ip = IpAddr::from([
             100 + u8::try_from(idx / 64).unwrap(),
@@ -82,41 +85,56 @@ fn book_rejects_rollback_and_preserves_seniority_only_for_unchanged_endpoint_and
     let veteran_id = Identity::generate().unwrap();
     let veteran_ep = "wss://veteran.example/v2/ws";
     let veteran_addr = IpAddr::from([198, 51, 100, 1]);
-    let initial = signed_gossip(&veteran_id, veteran_ep, now - 20, |_| {})
-        .verify(Purpose::Gossip, now)
-        .unwrap();
+    let initial = Record::verify(
+        signed_gossip(&veteran_id, veteran_ep, now - 20, |_| {}),
+        Purpose::Gossip,
+        now,
+    )
+    .unwrap();
     book.insert(initial, veteran_addr, now).unwrap();
 
     // Older and equal issued_at records for the same node key must be rejected.
     for stale_issued in [now - 30, now - 20] {
-        let stale = signed_gossip(&veteran_id, veteran_ep, stale_issued, |_| {})
-            .verify(Purpose::Gossip, now)
-            .unwrap();
+        let stale = Record::verify(
+            signed_gossip(&veteran_id, veteran_ep, stale_issued, |_| {}),
+            Purpose::Gossip,
+            now,
+        )
+        .unwrap();
         assert!(book.insert(stale, veteran_addr, now + 5).is_err());
     }
 
     // Renewing with the same IP and endpoint preserves original seniority and clears failure marks.
     assert!(!book.note_exchange_failure("https://veteran.example"));
-    let renewed = signed_gossip(&veteran_id, veteran_ep, now - 10, |_| {})
-        .verify(Purpose::Gossip, now)
-        .unwrap();
+    let renewed = Record::verify(
+        signed_gossip(&veteran_id, veteran_ep, now - 10, |_| {}),
+        Purpose::Gossip,
+        now,
+    )
+    .unwrap();
     book.insert(renewed, veteran_addr, now + 50).unwrap();
 
     // Moving IP or endpoint resets seniority to the renewal timestamp.
     let moved_ip_id = Identity::generate().unwrap();
     let moved_ip_ep = "wss://moved-ip.example/v2/ws";
     book.insert(
-        signed_gossip(&moved_ip_id, moved_ip_ep, now - 20, |_| {})
-            .verify(Purpose::Gossip, now)
-            .unwrap(),
+        Record::verify(
+            signed_gossip(&moved_ip_id, moved_ip_ep, now - 20, |_| {}),
+            Purpose::Gossip,
+            now,
+        )
+        .unwrap(),
         IpAddr::from([198, 51, 101, 1]),
         now + 1,
     )
     .unwrap();
     book.insert(
-        signed_gossip(&moved_ip_id, moved_ip_ep, now - 10, |_| {})
-            .verify(Purpose::Gossip, now)
-            .unwrap(),
+        Record::verify(
+            signed_gossip(&moved_ip_id, moved_ip_ep, now - 10, |_| {}),
+            Purpose::Gossip,
+            now,
+        )
+        .unwrap(),
         IpAddr::from([198, 51, 102, 1]),
         now + 500,
     )
@@ -125,26 +143,32 @@ fn book_rejects_rollback_and_preserves_seniority_only_for_unchanged_endpoint_and
     let relocated_id = Identity::generate().unwrap();
     let relocated_addr = IpAddr::from([198, 51, 103, 1]);
     book.insert(
-        signed_gossip(
-            &relocated_id,
-            "wss://old-ep.example/v2/ws",
-            now - 20,
-            |_| {},
+        Record::verify(
+            signed_gossip(
+                &relocated_id,
+                "wss://old-ep.example/v2/ws",
+                now - 20,
+                |_| {},
+            ),
+            Purpose::Gossip,
+            now,
         )
-        .verify(Purpose::Gossip, now)
         .unwrap(),
         relocated_addr,
         now + 2,
     )
     .unwrap();
     book.insert(
-        signed_gossip(
-            &relocated_id,
-            "wss://new-ep.example/v2/ws",
-            now - 10,
-            |_| {},
+        Record::verify(
+            signed_gossip(
+                &relocated_id,
+                "wss://new-ep.example/v2/ws",
+                now - 10,
+                |_| {},
+            ),
+            Purpose::Gossip,
+            now,
         )
-        .verify(Purpose::Gossip, now)
         .unwrap(),
         relocated_addr,
         now + 600,
@@ -157,13 +181,16 @@ fn book_rejects_rollback_and_preserves_seniority_only_for_unchanged_endpoint_and
 
     // Two newcomers evict the two reset-seniority peers (now+600, now+500) while veteran survives.
     for extra in 0..2u16 {
-        let newcomer = signed_gossip(
-            &Identity::generate().unwrap(),
-            &format!("wss://extra{extra}.example/v2/ws"),
+        let newcomer = Record::verify(
+            signed_gossip(
+                &Identity::generate().unwrap(),
+                &format!("wss://extra{extra}.example/v2/ws"),
+                now,
+                |_| {},
+            ),
+            Purpose::Gossip,
             now,
-            |_| {},
         )
-        .verify(Purpose::Gossip, now)
         .unwrap();
         book.insert(
             newcomer,
@@ -192,13 +219,16 @@ fn book_enforces_ipv6_slash48_quota_and_isolates_ipv4_ipv6_prefixes() {
         (6, "2606:4700:4700:3::1", false),
         (7, "2606:4700:4701::1", true),
     ] {
-        let record = signed_gossip(
-            &Identity::generate().unwrap(),
-            &format!("wss://v6-{label}.example/v2/ws"),
+        let record = Record::verify(
+            signed_gossip(
+                &Identity::generate().unwrap(),
+                &format!("wss://v6-{label}.example/v2/ws"),
+                now,
+                |_| {},
+            ),
+            Purpose::Gossip,
             now,
-            |_| {},
         )
-        .verify(Purpose::Gossip, now)
         .unwrap();
         assert_eq!(
             book.insert(record, address.parse().unwrap(), now).is_ok(),
@@ -214,24 +244,30 @@ fn book_enforces_ipv6_slash48_quota_and_isolates_ipv4_ipv6_prefixes() {
     assert_eq!(book::prefix(v4_sample), book::prefix(v6_sample));
 
     for host in 1..=4u8 {
-        let record = signed_gossip(
-            &Identity::generate().unwrap(),
-            &format!("wss://v4-prefix-{host}.example/v2/ws"),
+        let record = Record::verify(
+            signed_gossip(
+                &Identity::generate().unwrap(),
+                &format!("wss://v4-prefix-{host}.example/v2/ws"),
+                now,
+                |_| {},
+            ),
+            Purpose::Gossip,
             now,
-            |_| {},
         )
-        .verify(Purpose::Gossip, now)
         .unwrap();
         book.insert(record, IpAddr::V4(Ipv4Addr::new(0, 0, 1, host)), now)
             .unwrap();
     }
-    let v6_same_numeric_prefix = signed_gossip(
-        &Identity::generate().unwrap(),
-        "wss://v6-prefix-1.example/v2/ws",
+    let v6_same_numeric_prefix = Record::verify(
+        signed_gossip(
+            &Identity::generate().unwrap(),
+            "wss://v6-prefix-1.example/v2/ws",
+            now,
+            |_| {},
+        ),
+        Purpose::Gossip,
         now,
-        |_| {},
     )
-    .verify(Purpose::Gossip, now)
     .unwrap();
     assert!(book.insert(v6_same_numeric_prefix, v6_sample, now).is_ok());
 }
@@ -311,7 +347,7 @@ async fn sqlite_cache_round_trips_and_restore_reprobes_only_valid_remote_communi
         .unwrap();
 
     // Restored records must never enter Book before passing live verification.
-    assert!(discovery.book.lock().unwrap().records(now).is_empty());
+    assert_eq!(discovery.book.lock().unwrap().records(now), Vec::new());
 
     let first = receiver.try_recv().expect("peer-a queued for reprobe");
     let second = receiver.try_recv().expect("peer-b queued for reprobe");
