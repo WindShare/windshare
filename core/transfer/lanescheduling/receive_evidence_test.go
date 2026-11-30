@@ -27,8 +27,21 @@ func TestDeliveryProgressExcludesNewerReservationsAndReceivedBytes(t *testing.T)
 	}
 	now = now.Add(100 * time.Millisecond)
 	first.Receive(block/2, now)
-	if first.Progress(now).RemainingBytes != 0 || window.UnfinishedBytes() != block {
-		t.Fatal("authentication charged as network work")
+	progress := first.Progress(now)
+	if progress.RemainingBytes != 0 || progress.Completed || window.UnfinishedBytes() != block {
+		t.Fatal("exhausted plaintext budget prematurely completed permit or charged authentication as network work")
+	}
+	// Trailing sealed-overhead bytes after RemainingBytes hits zero must still
+	// refresh liveness while wire completion has not arrived.
+	now = now.Add(50 * time.Millisecond)
+	first.Receive(128, now)
+	trailing := first.Progress(now.Add(10 * time.Millisecond))
+	if trailing.RemainingBytes != 0 || trailing.Completed || trailing.Silent != 10*time.Millisecond {
+		t.Fatalf("trailing receipt progress = %+v; want RemainingBytes=0 Completed=false Silent=10ms", trailing)
+	}
+	first.Complete(now.Add(20 * time.Millisecond))
+	if !first.Progress(now.Add(30 * time.Millisecond)).Completed {
+		t.Fatal("Complete did not mark DeliveryProgress completed")
 	}
 	first.Close()
 	next.Close()

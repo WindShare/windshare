@@ -16,6 +16,7 @@ export interface BlockReceivePermit {
   readonly admission: BlockReceiveAdmission
   progress(): DeliveryProgress
   receive(objectBytes: number): void
+  complete(): void
   close(): void
 }
 
@@ -23,6 +24,8 @@ interface IncomingResponse {
   readonly started: number
   remaining: number
   first: boolean
+  completed: boolean
+  closed: boolean
   lastReceiptAt: number | undefined
 }
 
@@ -90,7 +93,7 @@ export class BlockReceiveWindow {
     const sample = load.sample.kind === 'unknown' ? load.sample : { ...load.sample,
       startupMilliseconds: response.first ? Math.max(0, load.sample.startupMilliseconds - elapsedMilliseconds) : 0 }
     return {
-      remainingBytes: response.remaining, elapsedMilliseconds,
+      remainingBytes: response.remaining, completed: response.completed || response.closed, elapsedMilliseconds,
       silentMilliseconds: Math.max(0, now - (response.lastReceiptAt ?? response.started)),
       remaining: estimateCompletion({ remainingBytes, pendingResponses, sample }, response.remaining),
     }
@@ -162,33 +165,42 @@ export class BlockReceiveWindow {
     }
     this.#active += 1
     this.#remainingBytes += bytes
-    const response: IncomingResponse = { started, remaining: bytes, first: true, lastReceiptAt: undefined }
+    const response: IncomingResponse = {
+      started, remaining: bytes, first: true, completed: false, closed: false, lastReceiptAt: undefined,
+    }
     this.#responses.add(response)
     let receiving = false
-    let closed = false
+    const receive = (objectBytes: number) => {
+      if (response.closed || response.completed || !Number.isSafeInteger(objectBytes) || objectBytes <= 0) return
+      const wasAvailable = this.available
+      const now = this.#now()
+      const received = Math.min(response.remaining, objectBytes)
+      response.remaining -= received
+      // Sealed framing overhead can arrive after remaining plaintext reaches zero;
+      // every positive wire receipt refreshes liveness until completion.
+      response.lastReceiptAt = now
+      this.#remainingBytes -= received
+      this.#sampleDelivery(response, objectBytes, now)
+      if (response.remaining > 0 && !receiving) { receiving = true; this.#receiving += 1 }
+      if (response.remaining === 0 && receiving) { receiving = false; this.#receiving -= 1 }
+      if (!wasAvailable && this.available) this.#notifyAvailable()
+    }
     return {
       admission: Object.freeze({
         waitedMilliseconds: started - queuedAt, unfinishedBytes: this.#remainingBytes,
         aheadBytes: this.#bytesPerSecond === 0 ? 0 : ahead, bytesPerSecond: this.#bytesPerSecond,
       }),
       progress: () => this.#progress(response),
-      receive: objectBytes => {
-        if (closed || !Number.isSafeInteger(objectBytes) || objectBytes <= 0) return
-        const wasAvailable = this.available
-        const now = this.#now()
-        const received = Math.min(response.remaining, objectBytes)
-        response.remaining -= received
-        if (received > 0) response.lastReceiptAt = now
-        this.#remainingBytes -= received
-        this.#sampleDelivery(response, objectBytes, now)
-        if (response.remaining > 0 && !receiving) { receiving = true; this.#receiving += 1 }
-        if (response.remaining === 0 && receiving) { receiving = false; this.#receiving -= 1 }
-        if (!wasAvailable && this.available) this.#notifyAvailable()
+      receive,
+      complete: () => {
+        if (response.closed || response.completed) return
+        if (response.remaining > 0) receive(response.remaining)
+        response.completed = true
       },
       close: () => {
-        if (closed) return
+        if (response.closed) return
         const wasAvailable = this.available
-        closed = true
+        response.closed = true
         this.#active -= 1
         if (receiving) this.#receiving -= 1
         this.#remainingBytes -= response.remaining

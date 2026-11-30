@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FileGeometry } from '../../src/content/geometry'
 import { BlockBroker, type BlockPriority } from '../../src/content/broker'
-import { LaneSet, type BlockDemand, type BlockLane, type BlockSchedulingObservation } from '../../src/content/lane-set'
+import { LaneSet, type BlockDemand, type BlockLane, type BlockReadObserver, type BlockSchedulingObservation } from '../../src/content/lane-set'
 import type { BlockRecord, FileRevisionDescriptor } from '../../src/content/records'
 import type { BlockRouteEligibility } from '../../src/content/route-policy'
 import { LanePerformance } from '../../src/content/scheduling/performance'
@@ -368,5 +368,96 @@ describe('receiver content allocation', () => {
     expect(budget.acquire()).toBe(false)
     budget.release()
     expect(budget.acquire()).toBe(true)
+  })
+
+  it('rescues a frontier that received all payload bytes before stalling on completion', async () => {
+    const observations: BlockSchedulingObservation[] = []
+    const lanes = new LaneSet({ now: Date.now, onBlockScheduled: value => observations.push(value) })
+    let primarySignal!: AbortSignal
+    let primaryObserver!: BlockReadObserver
+    lanes.add({
+      id: 1,
+      fetchBlock: (_input, signal, observer) => {
+        primarySignal = signal
+        primaryObserver = observer!
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      },
+    }, 'application-relay')
+
+    const read = lanes.fetch(demand(1n), routes, new AbortController().signal)
+    await vi.advanceTimersByTimeAsync(10)
+    // Exhaust payload budget and deliver trailing framing overhead without completing the RPC.
+    primaryObserver.received(BLOCK_BYTES)
+    primaryObserver.received(128)
+    lanes.add(new BandwidthLane(2, 50), 'direct')
+    await warm(lanes, 'direct', 50)
+
+    // Still inside the initial cold-lane silence threshold (250ms): no premature hedge.
+    await vi.advanceTimersByTimeAsync(150)
+    expect(observations.some(value => value.localBlockIndex === 1n && value.purpose === 'rescue')).toBe(false)
+
+    // Past the 250ms silence threshold: rescue recovers the stalled frontier on lane 2.
+    await vi.advanceTimersByTimeAsync(150)
+    await expect(read).resolves.toMatchObject({ localBlockIndex: 1n })
+    expect(primarySignal.aborted).toBe(true)
+    expect(observations).toContainEqual(expect.objectContaining({
+      laneId: 2, localBlockIndex: 1n, purpose: 'rescue', rescueReason: 'no-progress',
+    }))
+    lanes.close()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('rescues a retired carrier after payload receipt without waiting for its stale forecast', async () => {
+    const observations: BlockSchedulingObservation[] = []
+    const lanes = new LaneSet({ now: Date.now, onBlockScheduled: value => observations.push(value) })
+    let calls = 0
+    let closed = false
+    let primarySignal!: AbortSignal
+    let primaryObserver!: BlockReadObserver
+    lanes.add({
+      id: 1,
+      fetchBlock: (input, signal, observer) => {
+        calls += 1
+        if (calls === 1) {
+          return new Promise((resolve, reject) => {
+            const abort = () => { clearTimeout(timer); reject(signal.reason) }
+            const timer = setTimeout(() => {
+              signal.removeEventListener('abort', abort)
+              resolve(record(input))
+            }, 5000)
+            signal.addEventListener('abort', abort, { once: true })
+          })
+        }
+        primarySignal = signal
+        primaryObserver = observer!
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      },
+      close: () => { closed = true },
+    }, 'application-relay')
+
+    await warm(lanes, 'application-relay', 5000)
+    const read = lanes.fetch(demand(1n), routes, new AbortController().signal)
+    await vi.advanceTimersByTimeAsync(10)
+    primaryObserver.received(BLOCK_BYTES)
+
+    lanes.add(new BandwidthLane(2, 50), 'direct')
+    await warm(lanes, 'direct', 50)
+    lanes.remove(1)
+    expect(closed).toBe(false)
+
+    // Surviving lane (50ms) rescues after its 2x hedge window, long before the retired 5000ms forecast.
+    await vi.advanceTimersByTimeAsync(200)
+    await expect(read).resolves.toMatchObject({ localBlockIndex: 1n })
+    expect(primarySignal.aborted).toBe(true)
+    expect(closed).toBe(true)
+    expect(observations).toContainEqual(expect.objectContaining({
+      laneId: 2, localBlockIndex: 1n, purpose: 'rescue', rescueReason: 'no-progress',
+    }))
+    lanes.close()
+    expect(vi.getTimerCount()).toBe(0)
   })
 })

@@ -73,7 +73,7 @@ const (
 )
 
 func RescueDecision(progress DeliveryProgress, initial, alternative DeliveryEstimate) RescueReason {
-	if progress.RemainingBytes == 0 || progress.Elapsed < MinimumRescueDelay {
+	if progress.Completed || progress.Elapsed < MinimumRescueDelay {
 		return ""
 	}
 	alternativeDuration := ConservativeDuration(alternative)
@@ -83,17 +83,30 @@ func RescueDecision(progress DeliveryProgress, initial, alternative DeliveryEsti
 		return ""
 	}
 	if alternative.Evidence != DeliveryUnknown {
-		if progress.Remaining.Duration > HedgeDelayFactor*alternativeDuration {
+		// Once the plaintext byte budget is exhausted, only trailing wire framing
+		// (such as OperationComplete) remains; avoid speculative speed hedges and
+		// rely on the silence threshold below.
+		if progress.RemainingBytes > 0 && progress.Remaining.Duration > HedgeDelayFactor*alternativeDuration {
 			return RescueFasterDelivery
 		}
 		// Silence can invalidate a frozen forecast; receiving bytes can keep a
-		// healthy attempt alive even after that forecast has expired.
-		if progress.Silent >= max(initial.Duration, HedgeDelayFactor*alternativeDuration) {
+		// healthy attempt alive even after that forecast has expired. Once the
+		// primary carrier retires, its initial queue forecast can no longer
+		// materialize, so only the surviving alternative bounds the silence wait.
+		silenceThreshold := HedgeDelayFactor * alternativeDuration
+		if !progress.CarrierRetired {
+			silenceThreshold = max(initial.Duration, silenceThreshold)
+		}
+		if progress.Silent >= silenceThreshold {
 			return RescueNoProgress
 		}
 		return ""
 	}
-	if progress.Silent >= HedgeDelayFactor*max(initial.Duration, alternative.Duration) {
+	bootstrapBase := alternative.Duration
+	if !progress.CarrierRetired {
+		bootstrapBase = max(initial.Duration, bootstrapBase)
+	}
+	if progress.Silent >= HedgeDelayFactor*bootstrapBase {
 		return RescueBootstrapOverdue
 	}
 	return ""

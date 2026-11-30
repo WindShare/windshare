@@ -38,6 +38,8 @@ type DeliveryEstimate struct {
 
 type DeliveryProgress struct {
 	RemainingBytes uint64
+	Completed      bool
+	CarrierRetired bool
 	Elapsed        time.Duration
 	Silent         time.Duration
 	Remaining      DeliveryEstimate

@@ -56,7 +56,8 @@ func (p *ReceivePermit) Progress(now time.Time) DeliveryProgress {
 		progressAt = p.started
 	}
 	return DeliveryProgress{
-		RemainingBytes: p.remaining, Elapsed: elapsed, Silent: max(0, now.Sub(progressAt)),
+		RemainingBytes: p.remaining, Completed: p.completed || p.closed,
+		Elapsed: elapsed, Silent: max(0, now.Sub(progressAt)),
 		Remaining: EstimateCompletion(load, p.remaining),
 	}
 }

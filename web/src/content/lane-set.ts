@@ -407,7 +407,11 @@ export class LaneSet {
     work.routes.assertActive()
     const candidate = orderedContentLanes([...this.#lanes.values()], work).find(lane => attempts.allows(lane))
     const decide = (lane: ContentLane) => work.distance() > 0n ? undefined
-      : rescueDecision(primary.permit.progress(), primary.expected, lane.receive.estimateCompletion(demandBytes(work.demand)))
+      : rescueDecision(
+          { ...primary.permit.progress(), carrierRetired: this.#retired.has(primary.lane) },
+          primary.expected,
+          lane.receive.estimateCompletion(demandBytes(work.demand)),
+        )
     if (candidate === undefined || decide(candidate) === undefined) return undefined
     const base = work.capacity
     const rescueWork: ContentWork = { ...work, capacity: {
@@ -442,7 +446,6 @@ export class LaneSet {
     const releaseAttempt = this.#attemptLifetimes.begin(demand.leaseId)
     this.#activeFetches.set(state, (this.#activeFetches.get(state) ?? 0) + 1)
     let outcome: ContentAdmissionOutcome = 'cancelled'
-    let received = 0
     try {
       signal.throwIfAborted()
       if (this.#lanes.get(state.lane.id) !== state) {
@@ -466,7 +469,7 @@ export class LaneSet {
         }))
       } catch { /* Scheduling observers cannot become transfer authority. */ }
       const record = await state.lane.fetchBlock(demand, signal, {
-        received: bytes => { received += bytes; permit.receive(bytes); onReceive?.(bytes) },
+        received: bytes => { permit.receive(bytes); onReceive?.(bytes) },
         admitted: admission => {
           try {
             this.#onBlockScheduled?.({ ...observation, purpose, expectedMilliseconds, deliveryEvidence: expected.evidence,
@@ -475,7 +478,7 @@ export class LaneSet {
           } catch { /* Admission evidence cannot redirect content. */ }
         },
       })
-      if (received < bytes) permit.receive(bytes - received)
+      permit.complete()
       outcome = 'completed'
       state.failed = false
       return { state, observation, record }

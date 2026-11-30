@@ -81,6 +81,12 @@ func laneCompletionCost(state *laneState, bytes uint64, now time.Time) float64 {
 	return lanescheduling.Cost(lanescheduling.ConservativeDuration(state.receive.EstimateCompletion(bytes, now)), factor)
 }
 
+func (a *laneAdmission) progressLocked(now time.Time) lanescheduling.DeliveryProgress {
+	progress := a.permit.Progress(now)
+	progress.CarrierRetired = a.retired
+	return progress
+}
+
 func blockDemandBytes(demand Demand) uint64 {
 	bytes, _ := demand.Descriptor.Geometry().BlockPlainLength(demand.Index)
 	return uint64(bytes)
@@ -109,7 +115,7 @@ func (s *Set) queueRescue(ctx context.Context, request Request, attempted map[Id
 	}
 	// Healthy transfers and single-path sessions need no queued rescue object.
 	// Once due, allocation rechecks this evidence when physical credit arrives.
-	if best == nil || lanescheduling.RescueDecision(primary.permit.Progress(now), primary.expected, best.receive.EstimateCompletion(bytes, now)) == "" {
+	if best == nil || lanescheduling.RescueDecision(primary.progressLocked(now), primary.expected, best.receive.EstimateCompletion(bytes, now)) == "" {
 		return nil
 	}
 	s.allocationSequence++
@@ -175,7 +181,7 @@ func (s *Set) allocateRescueLocked(pending *pendingAdmission, now time.Time) {
 	bytes := blockDemandBytes(pending.request.Demand)
 	s.orderLanesLocked(ordered, bytes)
 	best := ordered[0]
-	reason := lanescheduling.RescueDecision(pending.rescueOf.permit.Progress(now), pending.rescueOf.expected, best.receive.EstimateCompletion(bytes, now))
+	reason := lanescheduling.RescueDecision(pending.rescueOf.progressLocked(now), pending.rescueOf.expected, best.receive.EstimateCompletion(bytes, now))
 	if reason == "" || !best.receive.Available() {
 		return
 	}
