@@ -19,21 +19,34 @@ func (config Config) SettingsRevision() string {
 	return base64.RawURLEncoding.EncodeToString(digest[:])
 }
 
+// Read observes settings and sidecar state without acquiring a write lock or
+// creating directories/lock files unless a pending multi-file commit awaits
+// recovery, in which case statefile.Read escalates to a locked transaction.
+func (store FileStore) Read(ctx context.Context, action func(*statefile.Transaction, Config) error) error {
+	path, origin, err := store.locationWithOrigin()
+	if err != nil {
+		return err
+	}
+	var inCallback bool
+	err = statefile.Read(ctx, path, func(tx *statefile.Transaction) error {
+		current, err := readSettings(tx, origin)
+		if err != nil {
+			inCallback = true
+			return err
+		}
+		if err := action(tx, current); err != nil {
+			inCallback = true
+			return err
+		}
+		return nil
+	})
+	return wrapTransactionError(path, origin, OpLoad, err, inCallback)
+}
+
 // Transact serializes read-modify-write state operations under the store's lock,
-// preserving configuration path origin and wrapping storage errors as save
-// failures while leaving settings decode failures typed as load errors.
+// preserving configuration path origin and wrapping commit/lock failures as save
+// errors while keeping read-phase failures typed as load errors.
 func (store FileStore) Transact(ctx context.Context, action func(*statefile.Transaction, Config) error) error {
-	return store.transact(ctx, OpSave, action)
-}
-
-// TransactRead serializes a read-only state observation under the store's lock
-// (recovering any pending multi-file commit) so outer lock/recovery failures
-// retain load semantics instead of reporting a save error.
-func (store FileStore) TransactRead(ctx context.Context, action func(*statefile.Transaction, Config) error) error {
-	return store.transact(ctx, OpLoad, action)
-}
-
-func (store FileStore) transact(ctx context.Context, op AccessOp, action func(*statefile.Transaction, Config) error) error {
 	path, origin, err := store.locationWithOrigin()
 	if err != nil {
 		return err
@@ -51,7 +64,7 @@ func (store FileStore) transact(ctx context.Context, op AccessOp, action func(*s
 		}
 		return nil
 	})
-	return wrapTransactionError(path, origin, op, err, inCallback)
+	return wrapTransactionError(path, origin, OpSave, err, inCallback)
 }
 
 // Update serializes user edits across processes. Network activity never runs in
@@ -78,12 +91,8 @@ func (store FileStore) Update(ctx context.Context, change func(*Config) error) (
 	return committed, err
 }
 
-func (store FileStore) save(config Config) error {
+func (store FileStore) saveEncoded(config Config, data []byte) error {
 	path, origin, err := store.locationWithOrigin()
-	if err != nil {
-		return err
-	}
-	data, err := encode(config)
 	if err != nil {
 		return err
 	}

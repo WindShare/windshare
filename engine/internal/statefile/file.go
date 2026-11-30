@@ -125,6 +125,8 @@ func ensureDirectory(path string) error {
 			return ErrParentNotDirectory
 		}
 		return nil
+	} else if isNotDirError(err) {
+		return ErrParentNotDirectory
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -142,14 +144,18 @@ func ensureDirectory(path string) error {
 }
 
 // parentNotDirectory reports whether an existing ancestor of path is not a
-// directory (such as pfile/config.json where pfile is a regular file).
-// Only called on failed filesystem calls so ordinary reads do no extra stat I/O.
+// directory (such as pfile/config.json or pfile/sub/config.json where pfile is
+// a regular file). Only called on failed filesystem calls so ordinary reads do
+// no extra stat I/O.
 func parentNotDirectory(path string) bool {
 	dir := filepath.Dir(path)
 	for {
 		info, err := os.Stat(dir)
 		if err == nil {
 			return !info.IsDir()
+		}
+		if isNotDirError(err) {
+			return true
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return false

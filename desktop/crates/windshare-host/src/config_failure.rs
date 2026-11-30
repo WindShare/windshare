@@ -52,6 +52,8 @@ pub enum ConfigFailureReason {
     ReadOnlyFilesystem,
     FileInUse,
     InvalidPath,
+    SymlinkLoop,
+    StorageUnavailable,
     #[serde(other)]
     Unknown,
 }

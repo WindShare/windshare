@@ -192,6 +192,27 @@ func TestImportSurfacesSpecificValidationAndDestinationDiagnostics(t *testing.T)
 		t.Fatalf("wrapped empty env lost diagnostic: %q", output.String())
 	}
 	assertPrivateOutput(t, output.String())
+
+	// A save-returned *ConfigError carrying OpLoad preserves its path and origin.
+	output.Reset()
+	loadConfigErr := &relayconfig.ConfigError{
+		Op:     relayconfig.OpLoad,
+		Kind:   relayconfig.FailureInvalidContent,
+		Origin: relayconfig.OriginEnvironment,
+		Path:   filepath.Join(dir, "existing.json"),
+		Cause:  relayconfig.ValidateBootstrapNodes([]string{"https://example.com/subpath"}),
+	}
+	loadErrRunner := Runner{
+		Input:  strings.NewReader(importedConfiguration),
+		Output: bufferLines{buffer: &output},
+		Save:   func(relayconfig.Config) error { return loadConfigErr },
+	}
+	if code := loadErrRunner.Run(context.Background(), []string{"import", "-"}); code != command.ExitUsage {
+		t.Fatalf("ConfigError(OpLoad) exit=%v, want ExitUsage", code)
+	}
+	if got := output.String(); !strings.Contains(got, loadConfigErr.Path) || !strings.Contains(got, relayconfig.ConfigFileEnvironment) {
+		t.Fatalf("ConfigError(OpLoad) lost path or origin: %q", got)
+	}
 }
 
 func TestImportParsePreservesFrontendValidationCause(t *testing.T) {

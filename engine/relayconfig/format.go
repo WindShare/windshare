@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/windshare/windshare/engine/internal/statefile"
 )
 
 const maxFilesystemOpBytes = 32
@@ -208,6 +210,8 @@ func safeFilesystemCause(err error) string {
 		return fs.ErrClosed.Error()
 	case errors.Is(err, fs.ErrInvalid):
 		return fs.ErrInvalid.Error()
+	case errors.Is(err, statefile.ErrRecordTooLarge):
+		return statefile.ErrRecordTooLarge.Error()
 	default:
 		return ""
 	}

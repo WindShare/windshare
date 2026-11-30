@@ -189,16 +189,31 @@ impl Language {
         from_env: bool,
     ) -> String {
         match (self, op, kind, from_env) {
-            (Self::English, _, ConfigFailureKind::NotFound, true) => {
+            (Self::English, ConfigAccessOp::Save, ConfigFailureKind::NotFound, true) => {
+                format!(
+                    "Could not save configuration file to {CONFIG_FILE_ENV} because a required file or folder was not found"
+                )
+            }
+            (Self::English, ConfigAccessOp::Save, ConfigFailureKind::NotFound, false) => {
+                "Could not save configuration file because a required file or folder was not found"
+                    .into()
+            }
+            (Self::English, ConfigAccessOp::Load, ConfigFailureKind::NotFound, true) => {
                 format!("Configuration file from {CONFIG_FILE_ENV} was not found")
             }
-            (Self::English, _, ConfigFailureKind::NotFound, false) => {
+            (Self::English, ConfigAccessOp::Load, ConfigFailureKind::NotFound, false) => {
                 "Configuration file was not found".into()
             }
-            (Self::SimplifiedChinese, _, ConfigFailureKind::NotFound, true) => {
+            (Self::SimplifiedChinese, ConfigAccessOp::Save, ConfigFailureKind::NotFound, true) => {
+                format!("无法保存 {CONFIG_FILE_ENV} 指定的配置文件，目标路径或目录不存在")
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Save, ConfigFailureKind::NotFound, false) => {
+                "无法保存配置文件，目标路径或目录不存在".into()
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Load, ConfigFailureKind::NotFound, true) => {
                 format!("找不到 {CONFIG_FILE_ENV} 指定的配置文件")
             }
-            (Self::SimplifiedChinese, _, ConfigFailureKind::NotFound, false) => {
+            (Self::SimplifiedChinese, ConfigAccessOp::Load, ConfigFailureKind::NotFound, false) => {
                 "找不到配置文件".into()
             }
             (Self::English, ConfigAccessOp::Save, ConfigFailureKind::PermissionDenied, true) => {
@@ -455,6 +470,18 @@ impl Language {
             }
             (Self::SimplifiedChinese, ConfigFailureReason::InvalidPath) => {
                 Some("文件路径无效。".into())
+            }
+            (Self::English, ConfigFailureReason::SymlinkLoop) => {
+                Some("Too many levels of symbolic links.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::SymlinkLoop) => {
+                Some("符号链接存在循环嵌套。".into())
+            }
+            (Self::English, ConfigFailureReason::StorageUnavailable) => {
+                Some("The storage device or network path is unavailable.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::StorageUnavailable) => {
+                Some("存储设备或网络路径不可用。".into())
             }
         }
     }

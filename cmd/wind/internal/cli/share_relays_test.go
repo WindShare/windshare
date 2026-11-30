@@ -253,7 +253,7 @@ func TestShareAndRelaySurfaceStructuredConfigDiagnosticsAndExitCodes(t *testing.
 	})
 
 	t.Run("account rejects empty WINDSHARE_CONFIG_FILE instead of using MemoryStore", func(t *testing.T) {
-		network, err := builtinnetwork.ConfigForSettings("", relayconfig.ErrEmptyConfigFileEnv)
+		network, err := builtinnetwork.ConfigWithUnavailableSettings(relayconfig.ErrEmptyConfigFileEnv)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -273,6 +273,21 @@ func TestShareAndRelaySurfaceStructuredConfigDiagnosticsAndExitCodes(t *testing.
 		}
 		if got := stderr.String(); !strings.Contains(got, relayconfig.ConfigFileEnvironment+" is set but empty") {
 			t.Fatalf("account status(empty env) stderr=%q", got)
+		}
+	})
+
+	t.Run("relay failure exit codes distinguish user preference mistakes from server identity changes", func(t *testing.T) {
+		stderr := new(bytes.Buffer)
+		app := &App{Stdout: new(bytes.Buffer), Stderr: stderr}
+		t.Cleanup(app.closeTerminalOutput)
+		if code := app.writeRelaySetupFailure(relayconfig.ErrRelayIdentityChanged); code != ExitFailure {
+			t.Fatalf("ErrRelayIdentityChanged exit=%d, want ExitFailure", code)
+		}
+		if code := app.writeRelaySetupFailure(relayconfig.ErrProfileLimitReached); code != ExitFailure {
+			t.Fatalf("ErrProfileLimitReached exit=%d, want ExitFailure", code)
+		}
+		if code := app.writeRelaySetupFailure(relayconfig.ErrInvalidPreference); code != ExitUsage {
+			t.Fatalf("ErrInvalidPreference exit=%d, want ExitUsage", code)
 		}
 	})
 }

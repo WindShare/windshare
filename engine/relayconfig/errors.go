@@ -106,6 +106,8 @@ const (
 	ReasonReadOnlyFilesystem      FailureReason = "read_only_filesystem"
 	ReasonFileInUse               FailureReason = "file_in_use"
 	ReasonInvalidPath             FailureReason = "invalid_path"
+	ReasonSymlinkLoop             FailureReason = "symlink_loop"
+	ReasonStorageUnavailable      FailureReason = "storage_unavailable"
 )
 
 // StructuredDetail carries localized-UI metadata extracted from a ConfigError.
@@ -268,6 +270,19 @@ func describeError(err error, fallbackOp AccessOp) (ConfigError, bool) {
 	if cfgErr, ok := errors.AsType[*ConfigError](err); ok {
 		return normalizeConfigError(*cfgErr), true
 	}
+	if isOversizedError(err) {
+		var failedPath string
+		if _, errPath, _, matched := filesystemError(err); matched && errPath != "" {
+			failedPath = errPath
+		}
+		return ConfigError{
+			Op:         fallbackOp,
+			Kind:       FailureOversized,
+			Path:       failedPath,
+			FailedPath: failedPath,
+			Cause:      err,
+		}, true
+	}
 	if kind, ok := classifyStateError(err); ok {
 		var failedPath string
 		if _, errPath, _, matched := filesystemError(err); matched && errPath != "" {
@@ -278,7 +293,7 @@ func describeError(err error, fallbackOp AccessOp) (ConfigError, bool) {
 			Kind:       kind,
 			Path:       failedPath,
 			FailedPath: failedPath,
-			Cause:      mapReadError(err),
+			Cause:      err,
 		}, true
 	}
 	if _, errPath, _, ok := filesystemError(err); ok {
@@ -290,7 +305,7 @@ func describeError(err error, fallbackOp AccessOp) (ConfigError, bool) {
 			Cause:      err,
 		}, true
 	}
-	if hasErrno(err) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+	if hasErrno(err) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) || errors.Is(err, statefile.ErrRecordTooLarge) {
 		return ConfigError{
 			Op:    fallbackOp,
 			Kind:  classifyCause(err),
@@ -304,9 +319,9 @@ func describeError(err error, fallbackOp AccessOp) (ConfigError, bool) {
 }
 
 // IsUsageError reports whether err represents a user configuration or
-// environment error (empty WINDSHARE_CONFIG_FILE, missing explicit env file,
-// or invalid/oversized configuration content) rather than an external storage
-// or filesystem I/O failure.
+// environment error (empty WINDSHARE_CONFIG_FILE, missing explicit env file on
+// load, or invalid/oversized configuration content) rather than an external
+// storage or filesystem I/O failure.
 func IsUsageError(err error) bool {
 	desc, ok := DescribeError(err)
 	if !ok {
@@ -317,7 +332,7 @@ func IsUsageError(err error) bool {
 		FailureInvalidRelay, FailureInvalidFront, FailureInvalidContent:
 		return true
 	case FailureNotFound:
-		return desc.Origin == OriginEnvironment
+		return desc.Op == OpLoad && desc.Origin == OriginEnvironment
 	default:
 		return false
 	}
@@ -362,10 +377,12 @@ func wrapTransactionError(path string, origin PathOrigin, op AccessOp, err error
 		return err
 	}
 	if !inCallback {
-		return wrapConfigError(path, origin, op, mapReadError(err))
+		return wrapConfigError(path, origin, op, err)
 	}
 	if isStorageFailure(err) {
-		return wrapConfigError(path, origin, op, mapReadError(err))
+		// Callbacks only perform storage reads (tx.Read / tx.Operations);
+		// tx.Put and tx.Delete buffer in memory until tx.commit runs outside the callback.
+		return wrapConfigError(path, origin, OpLoad, err)
 	}
 	if isOversizedError(err) {
 		return wrapConfigError(path, origin, OpSave, err)
@@ -373,16 +390,39 @@ func wrapTransactionError(path string, origin PathOrigin, op AccessOp, err error
 	return err
 }
 
+// filesystemError extracts the first typed filesystem error in depth-first
+// unwrap order so a primary *os.LinkError (such as rename) takes precedence
+// over a secondary *fs.PathError joined during deferred cleanup (such as remove).
 func filesystemError(err error) (op, path string, cause error, ok bool) {
-	if pathErr, matched := errors.AsType[*fs.PathError](err); matched {
-		return pathErr.Op, pathErr.Path, pathErr.Err, true
+	if err == nil {
+		return "", "", nil, false
 	}
-	if linkErr, matched := errors.AsType[*os.LinkError](err); matched {
-		target := linkErr.New
-		if target == "" {
-			target = linkErr.Old
+	switch typed := err.(type) { //nolint:errorlint // walks unwrap tree depth-first so a primary LinkError outranks a joined cleanup PathError
+	case *fs.PathError:
+		if typed != nil {
+			return typed.Op, typed.Path, typed.Err, true
 		}
-		return linkErr.Op, target, linkErr.Err, true
+		return "", "", nil, false
+	case *os.LinkError:
+		if typed != nil {
+			target := typed.New
+			if target == "" {
+				target = typed.Old
+			}
+			return typed.Op, target, typed.Err, true
+		}
+		return "", "", nil, false
+	}
+	if multi, matched := err.(interface{ Unwrap() []error }); matched {
+		for _, child := range multi.Unwrap() {
+			if op, path, cause, found := filesystemError(child); found {
+				return op, path, cause, true
+			}
+		}
+		return "", "", nil, false
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return filesystemError(inner)
 	}
 	return "", "", nil, false
 }
@@ -394,6 +434,9 @@ func hasErrno(err error) bool {
 
 func isStorageFailure(err error) bool {
 	if _, ok := classifyStateError(err); ok {
+		return true
+	}
+	if errors.Is(err, statefile.ErrRecordTooLarge) {
 		return true
 	}
 	if _, _, _, ok := filesystemError(err); ok {
@@ -439,6 +482,9 @@ func classifyCause(err error) FailureKind {
 	if errors.Is(err, ErrEmptyConfigFileEnv) {
 		return FailureEmptyEnvPath
 	}
+	if isOversizedError(err) {
+		return FailureOversized
+	}
 	if kind, ok := classifyStateError(err); ok {
 		return kind
 	}
@@ -451,7 +497,7 @@ func classifyCause(err error) FailureKind {
 	if _, _, _, ok := filesystemError(err); ok {
 		return FailureStorageIO
 	}
-	if hasErrno(err) {
+	if hasErrno(err) || errors.Is(err, statefile.ErrRecordTooLarge) {
 		return FailureStorageIO
 	}
 	if kind, ok := classifyValidationError(err); ok {
@@ -468,8 +514,6 @@ func classifyStateError(err error) (FailureKind, bool) {
 		return FailureNotRegularFile, true
 	case errors.Is(err, statefile.ErrCorruptCommit):
 		return FailureCorruptCommit, true
-	case errors.Is(err, statefile.ErrRecordTooLarge):
-		return FailureOversized, true
 	default:
 		return "", false
 	}

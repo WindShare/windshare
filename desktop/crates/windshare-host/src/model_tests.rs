@@ -615,6 +615,23 @@ fn structured_share_failure_and_omissions_wire_contract_deserializes() {
             .map(|failure| failure.kind),
         Some(crate::ConfigFailureKind::EmptyEnvPath)
     );
+
+    for (raw, expected) in [
+        ("symlink_loop", crate::ConfigFailureReason::SymlinkLoop),
+        (
+            "storage_unavailable",
+            crate::ConfigFailureReason::StorageUnavailable,
+        ),
+    ] {
+        let parsed: crate::ConfigFailure = serde_json::from_value(serde_json::json!({
+            "operation": "load",
+            "kind": "storage_io",
+            "origin": "default",
+            "reason": raw
+        }))
+        .unwrap();
+        assert_eq!(parsed.reason, Some(expected));
+    }
 }
 
 #[test]

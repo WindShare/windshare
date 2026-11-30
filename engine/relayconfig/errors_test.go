@@ -145,6 +145,14 @@ func TestLoadAndSaveDiagnosticsPreserveOpKindOriginPathAndSafety(t *testing.T) {
 			wantText:  []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", filepath.Join(parentFile, "config.json"), "parent path is not a directory"},
 		},
 		{
+			name:      "configured path nested under regular file ancestor",
+			envPath:   filepath.Join(parentFile, "nested", "config.json"),
+			wantKind:  FailureNotDirectory,
+			wantUsage: false,
+			wantIs:    []error{statefile.ErrParentNotDirectory},
+			wantText:  []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", filepath.Join(parentFile, "nested", "config.json"), "parent path is not a directory"},
+		},
+		{
 			name:       "invalid bootstrap node names configured file and structured reason",
 			envPath:    invalidBootstrap,
 			wantKind:   FailureInvalidContent,
@@ -350,6 +358,59 @@ func TestLoadAndSaveDiagnosticsPreserveOpKindOriginPathAndSafety(t *testing.T) {
 		got := FormatSaveError(loadErr)
 		if !strings.Contains(got, hashCorrupt) || !strings.Contains(got, "edit ") {
 			t.Fatalf("FormatSaveError clobbered OpLoad on ConfigError: %q", got)
+		}
+	})
+
+	t.Run("save oversized wraps as ConfigError and save NotFound is not a usage error", func(t *testing.T) {
+		path := filepath.Join(root, "save-oversized.json")
+		t.Setenv(ConfigFileEnvironment, path)
+		huge := Config{Profiles: make([]relayprofile.Candidate, 0, MaximumProfiles)}
+		for i := range MaximumProfiles {
+			huge.Profiles = append(huge.Profiles, relayprofile.Candidate{
+				PublicURL: fmt.Sprintf("https://relay-%02d.example", i),
+				AccessKey: strings.Repeat("k", 1100),
+			})
+		}
+		err := Save(huge)
+		desc, ok := DescribeError(err)
+		if !ok || desc.Op != OpSave || desc.Kind != FailureOversized || desc.Origin != OriginEnvironment || desc.Path != path || !IsUsageError(err) {
+			t.Fatalf("Save(oversized) = %v (desc=%+v ok=%v)", err, desc, ok)
+		}
+
+		saveNotFound := wrapConfigError(path, OriginEnvironment, OpSave, &os.LinkError{
+			Op: "rename", Old: filepath.Join(root, ".state-abc"), New: path, Err: fs.ErrNotExist,
+		})
+		if IsUsageError(saveNotFound) {
+			t.Fatalf("OpSave FailureNotFound wrongly classified as usage error: %v", saveNotFound)
+		}
+	})
+
+	t.Run("joined LinkError and cleanup PathError keeps primary rename failure", func(t *testing.T) {
+		primary := &os.LinkError{Op: "rename", Old: "/tmp/.state-abc", New: "/tmp/cfg.json", Err: fs.ErrPermission}
+		cleanup := &fs.PathError{Op: "remove", Path: "/tmp/.state-abc", Err: syscall.EIO}
+		joined := wrapConfigError("/tmp/cfg.json", OriginDefault, OpSave, errors.Join(primary, cleanup))
+		desc, ok := DescribeError(joined)
+		if !ok || desc.Kind != FailurePermission {
+			t.Fatalf("joined rename+remove desc = (%+v, %v), want FailurePermission", desc, ok)
+		}
+		if got := FormatSaveError(joined); !strings.Contains(got, "rename") || strings.Contains(got, "remove") {
+			t.Fatalf("joined rename+remove picked secondary cleanup op: %q", got)
+		}
+	})
+
+	t.Run("relay domain rejections and preference errors stay outside ErrConfig and FailureInvalidContent", func(t *testing.T) {
+		for _, domainErr := range []error{ErrRelayIdentityChanged, ErrProfileLimitReached} {
+			if errors.Is(domainErr, ErrConfig) || IsUsageError(domainErr) {
+				t.Fatalf("domain error %v should not match ErrConfig or IsUsageError", domainErr)
+			}
+			if desc, ok := DescribeError(domainErr); ok {
+				t.Fatalf("DescribeError(%v) = %+v, want ok=false", domainErr, desc)
+			}
+		}
+		var cfg Config
+		prefErr := (PreferenceEdit{Action: "mode", Value: "bogus"}).Apply(&cfg)
+		if !errors.Is(prefErr, ErrInvalidPreference) || errors.Is(prefErr, ErrConfig) || IsUsageError(prefErr) {
+			t.Fatalf("PreferenceEdit error = %v, want ErrInvalidPreference without ErrConfig", prefErr)
 		}
 	})
 }

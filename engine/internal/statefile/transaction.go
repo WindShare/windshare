@@ -141,7 +141,7 @@ func (tx *Transaction) Read(name string) ([]byte, error) {
 		return nil, err
 	}
 	if len(data) > maximumCommitBytes {
-		return nil, ErrRecordTooLarge
+		return nil, &fs.PathError{Op: "read", Path: path, Err: ErrRecordTooLarge}
 	}
 	return data, nil
 }

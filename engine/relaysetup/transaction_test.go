@@ -112,7 +112,7 @@ func TestProfileCapacityIsCheckedBeforeEnrollmentAndAcknowledgement(t *testing.T
 					return nil, nil
 				})})
 			_, err := service.Run(t.Context(), Request{URL: "https://private.example", DeviceName: "Laptop", Operation: AddProfile}, nil)
-			if !errors.Is(err, relayconfig.ErrConfig) {
+			if !errors.Is(err, relayconfig.ErrProfileLimitReached) {
 				t.Fatal(err)
 			}
 			// An unclaimed capacity failure is rejected before anything is pending.

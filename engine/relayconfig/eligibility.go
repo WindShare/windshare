@@ -103,29 +103,18 @@ func ReconcileEligibility(tx *statefile.Transaction, c Config, observed map[stri
 // When only community-eligibility.json is corrupt, the decoded Config is still
 // returned alongside an error matching ErrCorruptEligibility.
 func (s FileStore) ReadCommunityState(ctx context.Context) (Config, Eligibility, error) {
-	path, origin, err := s.locationWithOrigin()
-	if err != nil {
-		return Config{}, Eligibility{}, err
-	}
 	var c Config
 	var e Eligibility
-	var inCallback bool
-	err = statefile.Read(ctx, path, func(tx *statefile.Transaction) error {
-		var err error
-		c, err = readSettings(tx, origin)
-		if err != nil {
-			inCallback = true
-			return err
-		}
+	err := s.Read(ctx, func(tx *statefile.Transaction, settings Config) error {
+		c = settings
 		stored, err := ReadEligibility(tx)
 		if err != nil {
-			inCallback = true
 			return err
 		}
 		e = EvaluateEligibility(stored, c, nil)
 		return nil
 	})
-	return c, e, wrapTransactionError(path, origin, OpLoad, err, inCallback)
+	return c, e, err
 }
 
 func (s FileStore) TakeCommunityNotice(ctx context.Context) (bool, error) {

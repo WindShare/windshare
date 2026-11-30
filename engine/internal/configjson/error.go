@@ -17,7 +17,6 @@ const (
 // ErrRepeatedMember without exposing any document values.
 type RepeatedMemberDetail struct {
 	Name            string
-	First           string
 	Location        string
 	CaseInsensitive bool
 }
@@ -34,7 +33,6 @@ func RepeatedMember(err error) (RepeatedMemberDetail, bool) {
 	}
 	return RepeatedMemberDetail{
 		Name:            truncateName(failure.name),
-		First:           truncateName(failure.first),
 		Location:        location,
 		CaseInsensitive: failure.first != failure.name,
 	}, true

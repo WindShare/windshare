@@ -29,12 +29,15 @@ func defaultBuiltInNetwork() (*networkconfig.Config, error) {
 	configPath, err := relayconfig.Path()
 	// Host readiness stays independent of settings availability so the desktop UI
 	// can render structured repair guidance when WINDSHARE_CONFIG_FILE is empty.
-	// Passing the empty-env error binds account storage to an UnavailableStore
-	// rather than silently falling back to an ephemeral MemoryStore.
-	if err != nil && !errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+	// Binding account storage to an UnavailableStore prevents silent fallback to
+	// an ephemeral MemoryStore.
+	if errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+		return builtinnetwork.ConfigWithUnavailableSettings(err)
+	}
+	if err != nil {
 		return nil, err
 	}
-	return builtinnetwork.ConfigForSettings(configPath, err)
+	return builtinnetwork.Config(configPath)
 }
 
 var registry struct {

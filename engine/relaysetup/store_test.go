@@ -114,21 +114,37 @@ func TestSetupStorePreservesEnvOriginOpAndWrapsTransactionFailures(t *testing.T)
 	if err := os.WriteFile(parentFile, []byte("file"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	blocked := filepath.Join(parentFile, "config.json")
-	t.Setenv(relayconfig.ConfigFileEnvironment, blocked)
-	_, err = (FileStore{}).Load()
-	desc, ok = relayconfig.DescribeError(err)
-	if !ok || desc.Op != relayconfig.OpLoad || desc.Origin != relayconfig.OriginEnvironment || !errors.Is(err, statefile.ErrParentNotDirectory) || !strings.Contains(err.Error(), "cannot load sharing configuration from "+relayconfig.ConfigFileEnvironment+":") {
-		t.Fatalf("setup Load(parent-file) = %v (desc=%+v ok=%v)", err, desc, ok)
+	for _, blocked := range []string{
+		filepath.Join(parentFile, "config.json"),
+		filepath.Join(parentFile, "nested", "config.json"),
+	} {
+		t.Setenv(relayconfig.ConfigFileEnvironment, blocked)
+		_, err = (FileStore{}).Load()
+		desc, ok = relayconfig.DescribeError(err)
+		if !ok || desc.Op != relayconfig.OpLoad || desc.Kind != relayconfig.FailureNotDirectory || desc.Origin != relayconfig.OriginEnvironment || !errors.Is(err, statefile.ErrParentNotDirectory) || !strings.Contains(err.Error(), "cannot load sharing configuration from "+relayconfig.ConfigFileEnvironment+":") {
+			t.Fatalf("setup Load(%q) = %v (desc=%+v ok=%v)", blocked, err, desc, ok)
+		}
+		_, err = (FileStore{}).Update(t.Context(), func(*Snapshot) error { return nil })
+		desc, ok = relayconfig.DescribeError(err)
+		if !ok || desc.Op != relayconfig.OpSave || desc.Kind != relayconfig.FailureNotDirectory || desc.Origin != relayconfig.OriginEnvironment || !errors.Is(err, statefile.ErrParentNotDirectory) || !strings.Contains(err.Error(), "cannot save sharing configuration to "+relayconfig.ConfigFileEnvironment+":") {
+			t.Fatalf("setup Update(%q) = %v (desc=%+v ok=%v)", blocked, err, desc, ok)
+		}
 	}
-	_, err = (FileStore{}).Update(t.Context(), func(*Snapshot) error { return nil })
-	desc, ok = relayconfig.DescribeError(err)
-	if !ok || desc.Op != relayconfig.OpSave || desc.Origin != relayconfig.OriginEnvironment || !errors.Is(err, statefile.ErrParentNotDirectory) || !strings.Contains(err.Error(), "cannot save sharing configuration to "+relayconfig.ConfigFileEnvironment+":") {
-		t.Fatalf("setup Update(parent-file) = %v (desc=%+v ok=%v)", err, desc, ok)
+
+	// Lock-free Load on a non-existent path must not create parent directories
+	// or leave .lock artifacts behind.
+	missingDir := filepath.Join(root, "never-created-dir")
+	t.Setenv(relayconfig.ConfigFileEnvironment, filepath.Join(missingDir, "config.json"))
+	if _, err := (FileStore{}).Load(); err != nil {
+		t.Fatalf("setup Load(missing) = %v", err)
+	}
+	if _, statErr := os.Stat(missingDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("setup Load(missing) unexpectedly created directory or lock: %v", statErr)
 	}
 
 	// Storage failures inside setup snapshot reads (for example, an oversized
-	// pending checkpoint record) must still wrap as ConfigError with env origin preserved.
+	// pending checkpoint record) must keep OpLoad, point at the failing sidecar
+	// record, and never misreport config.json as exceeding the 64 KiB limit.
 	brokenSetupCfg := filepath.Join(root, "broken-setup.json")
 	if err := os.WriteFile(brokenSetupCfg, []byte(`{"profiles":[]}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -141,10 +157,27 @@ func TestSetupStorePreservesEnvOriginOpAndWrapsTransactionFailures(t *testing.T)
 		t.Fatal(err)
 	}
 	t.Setenv(relayconfig.ConfigFileEnvironment, brokenSetupCfg)
-	_, err = (FileStore{}).Load()
-	desc, ok = relayconfig.DescribeError(err)
-	if !ok || desc.Op != relayconfig.OpLoad || desc.Origin != relayconfig.OriginEnvironment {
-		t.Fatalf("setup Load(oversized checkpoint) = %v (desc=%+v ok=%v)", err, desc, ok)
+	for _, invoke := range []struct {
+		name string
+		run  func() error
+	}{
+		{"Load", func() error { _, err := (FileStore{}).Load(); return err }},
+		{"Update", func() error {
+			_, err := (FileStore{}).Update(t.Context(), func(*Snapshot) error { return nil })
+			return err
+		}},
+	} {
+		err = invoke.run()
+		desc, ok = relayconfig.DescribeError(err)
+		if !ok || desc.Op != relayconfig.OpLoad || desc.Kind != relayconfig.FailureStorageIO || desc.Origin != relayconfig.OriginEnvironment {
+			t.Fatalf("setup %s(oversized checkpoint) = %v (desc=%+v ok=%v)", invoke.name, err, desc, ok)
+		}
+		if desc.TargetPath() != setupRecord || desc.UserPath() != setupRecord {
+			t.Fatalf("setup %s(oversized checkpoint) blamed wrong path: target=%q user=%q want=%q", invoke.name, desc.TargetPath(), desc.UserPath(), setupRecord)
+		}
+		if relayconfig.IsUsageError(err) || strings.Contains(err.Error(), "64 KiB") {
+			t.Fatalf("setup %s(oversized checkpoint) falsely reported config 64 KiB usage error: %q", invoke.name, err.Error())
+		}
 	}
 
 	t.Setenv(relayconfig.ConfigFileEnvironment, "")

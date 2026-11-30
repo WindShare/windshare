@@ -130,10 +130,12 @@ func (runner Runner) reportSaveError(log *slog.Logger, err error) command.ExitCo
 		runner.writeLine("config import: %s", relayconfig.ErrEmptyConfigFileEnv)
 		return command.ExitUsage
 	}
-	if diagnostic, ok := relayconfig.ValidationDiagnostic(err); ok {
-		log.Info("failed", "stage", "save", "reason", "invalid_configuration")
-		runner.writeLine("config import: %s", diagnostic)
-		return command.ExitUsage
+	if _, isConfigErr := errors.AsType[*relayconfig.ConfigError](err); !isConfigErr {
+		if diagnostic, ok := relayconfig.ValidationDiagnostic(err); ok {
+			log.Info("failed", "stage", "save", "reason", "invalid_configuration")
+			runner.writeLine("config import: %s", diagnostic)
+			return command.ExitUsage
+		}
 	}
 	usage := relayconfig.IsUsageError(err)
 	reason := "write_failed"

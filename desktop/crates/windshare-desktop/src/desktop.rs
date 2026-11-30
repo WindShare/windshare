@@ -583,15 +583,26 @@ impl Desktop {
         active: SettingsSection,
         cx: &'a App,
     ) -> Option<&'a windshare_host::ConfigFailure> {
-        if active != SettingsSection::Account {
-            return None;
+        if active == SettingsSection::Account {
+            return self
+                .account_view(cx)
+                .filter(|view| view.status.state == windshare_host::AccountState::StorageError)
+                .and_then(|view| view.config_failure.as_deref());
         }
-        self.account_view(cx)
-            .filter(|view| view.status.state == windshare_host::AccountState::StorageError)
-            .and_then(|view| view.config_failure.as_deref())
+        self.account_notice_config_failure(cx)
     }
 
     fn workspace_rendered_config_failure<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> Option<&'a windshare_host::ConfigFailure> {
+        if let Some(config) = self.share_card_rendered_config_failure(cx) {
+            return Some(config);
+        }
+        self.account_notice_config_failure(cx)
+    }
+
+    fn share_card_rendered_config_failure<'a>(
         &'a self,
         cx: &'a App,
     ) -> Option<&'a windshare_host::ConfigFailure> {

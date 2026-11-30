@@ -245,10 +245,16 @@ func (store FileStore) Load() (Config, error) {
 }
 
 func (store FileStore) Save(config Config) error {
-	if err := config.Validate(); err != nil {
+	data, err := encode(config)
+	if err != nil {
+		if isOversizedError(err) {
+			if path, origin, locErr := store.locationWithOrigin(); locErr == nil {
+				return wrapConfigError(path, origin, OpSave, err)
+			}
+		}
 		return err
 	}
-	return store.save(config)
+	return store.saveEncoded(config, data)
 }
 
 func (store FileStore) locationWithOrigin() (path string, origin PathOrigin, err error) {

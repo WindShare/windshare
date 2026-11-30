@@ -94,8 +94,11 @@ func TestEmbeddedReleaseSeparatesLiveAndNativeFallbackMirrors(t *testing.T) {
 	}
 }
 
-func TestConfigForSettingsBindsUnavailableAccountStoreOnEmptyEnvError(t *testing.T) {
-	network, err := ConfigForSettings("", relayconfig.ErrEmptyConfigFileEnv)
+func TestConfigWithUnavailableSettingsBindsUnavailableAccountStore(t *testing.T) {
+	if _, err := ConfigWithUnavailableSettings(nil); err == nil {
+		t.Fatal("ConfigWithUnavailableSettings(nil) succeeded")
+	}
+	network, err := ConfigWithUnavailableSettings(relayconfig.ErrEmptyConfigFileEnv)
 	if err != nil {
 		t.Fatal(err)
 	}

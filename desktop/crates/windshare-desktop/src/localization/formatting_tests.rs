@@ -253,4 +253,55 @@ fn config_failure_localizes_validation_reasons_and_sanitizes_paths() {
     assert!(en_injected.contains("WINDSHARE_CONFIG_FILE"));
     assert!(en_injected.contains(r"\u{202E}"));
     assert!(!en_injected.contains('\u{202E}'));
+
+    let save_not_found = ConfigFailure {
+        operation: ConfigAccessOp::Save,
+        kind: ConfigFailureKind::NotFound,
+        origin: ConfigPathOrigin::Environment,
+        path: Some("/tmp/missing/config.json".into()),
+        field: None,
+        member: None,
+        reason: None,
+        reason_arg: None,
+    };
+    let en_save_not_found = Language::English.config_failure_error(&save_not_found);
+    let zh_save_not_found = Language::SimplifiedChinese.config_failure_error(&save_not_found);
+    assert!(en_save_not_found.contains("Could not save configuration file"));
+    assert!(zh_save_not_found.contains("无法保存"));
+
+    let symlink_loop = ConfigFailure {
+        operation: ConfigAccessOp::Load,
+        kind: ConfigFailureKind::StorageIo,
+        origin: ConfigPathOrigin::Default,
+        path: Some("/tmp/loop.json".into()),
+        field: None,
+        member: None,
+        reason: Some(ConfigFailureReason::SymlinkLoop),
+        reason_arg: None,
+    };
+    assert!(
+        Language::SimplifiedChinese
+            .config_failure_error(&symlink_loop)
+            .contains("符号链接存在循环嵌套")
+    );
+    assert!(
+        Language::English
+            .config_failure_error(&symlink_loop)
+            .contains("symbolic links")
+    );
+
+    let storage_unavailable = ConfigFailure {
+        reason: Some(ConfigFailureReason::StorageUnavailable),
+        ..symlink_loop
+    };
+    assert!(
+        Language::SimplifiedChinese
+            .config_failure_error(&storage_unavailable)
+            .contains("存储设备或网络路径不可用")
+    );
+    assert!(
+        Language::English
+            .config_failure_error(&storage_unavailable)
+            .contains("storage device or network path is unavailable")
+    );
 }

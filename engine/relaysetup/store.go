@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
@@ -22,7 +23,7 @@ type FileStore struct{ Settings relayconfig.FileStore }
 
 func (store FileStore) Load() (Snapshot, error) {
 	var result Snapshot
-	err := store.Settings.TransactRead(context.Background(), func(tx *statefile.Transaction, settings relayconfig.Config) error {
+	err := store.Settings.Read(context.Background(), func(tx *statefile.Transaction, settings relayconfig.Config) error {
 		current, err := loadSnapshot(tx, settings)
 		if err != nil {
 			return err
@@ -44,6 +45,11 @@ func loadSnapshot(tx *statefile.Transaction, settings relayconfig.Config) (Snaps
 	snapshot := Snapshot{Config: settings}
 	if len(names) == 1 {
 		data, err := tx.Read(names[0])
+		if errors.Is(err, os.ErrNotExist) {
+			// Under lock-free reads, a concurrent single-file checkpoint removal
+			// can delete the setup record between ReadDir and Open.
+			return snapshot, nil
+		}
 		if err != nil {
 			return Snapshot{}, err
 		}

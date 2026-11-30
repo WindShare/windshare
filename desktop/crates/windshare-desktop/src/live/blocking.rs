@@ -206,9 +206,27 @@ impl Desktop {
                 Text::DirectoryUnavailable
             }
         };
-        let empty_env = matches!(
-            share.error(),
-            Some(ShareError::Config(config)) if config.kind == ConfigFailureKind::EmptyEnvPath
+        let config_kind = match share.error() {
+            Some(ShareError::Config(config))
+                if blocking.recovery == RecoveryAction::RepairSettings =>
+            {
+                Some(config.kind)
+            }
+            _ => None,
+        };
+        let empty_env = config_kind == Some(ConfigFailureKind::EmptyEnvPath);
+        // Path-shape and pending-commit failures cannot be resolved through the
+        // relay/frontend form, so omit the dead-end "Choose relays" button and
+        // generic "repair the settings file" prefix while keeping Retry available
+        // once the user fixes the filesystem outside WindShare.
+        let unconfigurable_settings = matches!(
+            config_kind,
+            Some(
+                ConfigFailureKind::EmptyEnvPath
+                    | ConfigFailureKind::NotRegularFile
+                    | ConfigFailureKind::ParentNotDirectory
+                    | ConfigFailureKind::CorruptCommit
+            )
         );
         let continuation = if empty_env {
             None
@@ -232,7 +250,7 @@ impl Desktop {
             .gap(px(20.))
             .child(theme.heading(locale.text(share.status().0), 24.))
             .child(theme.label(share.name.clone(), 16.));
-        if !empty_env {
+        if !unconfigurable_settings {
             card = card.child(theme.caption(locale.text(message)));
         }
         if cooling_down && let Some(at) = blocking.retry_at_ms {
@@ -257,7 +275,7 @@ impl Desktop {
                 .disabled(cooling_down || self.runtime.selection_disabled(cx)),
             );
         }
-        if !empty_env {
+        if !unconfigurable_settings {
             let (configure_label, configure_icon) =
                 if blocking.reason == BlockingReason::FrontendRequired {
                     (Text::SetReceiverSite, Icon::Link)

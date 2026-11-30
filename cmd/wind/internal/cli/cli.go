@@ -22,6 +22,7 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/builtinnetwork"
+	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
 	"github.com/windshare/windshare/internal/platformsetup"
@@ -119,16 +120,20 @@ type App struct {
 func Main() int {
 	configPath, err := relayconfig.Path()
 	var configPathErr error
+	var network *networkconfig.Config
 	// Keep non-config commands (--help, get, resume, doctor/setup) runnable when
 	// WINDSHARE_CONFIG_FILE is empty; configuration-backed commands (share, relay,
 	// config import, account) fail with ErrEmptyConfigFileEnv (ExitUsage).
-	if errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+	switch {
+	case errors.Is(err, relayconfig.ErrEmptyConfigFileEnv):
 		configPathErr = err
-	} else if err != nil {
+		network, err = builtinnetwork.ConfigWithUnavailableSettings(err)
+	case err != nil:
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		return ExitFailure
+	default:
+		network, err = builtinnetwork.Config(configPath)
 	}
-	network, err := builtinnetwork.ConfigForSettings(configPath, configPathErr)
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		return ExitFailure
@@ -222,8 +227,8 @@ func (a *App) runAccount(ctx context.Context, args []string) (code int) {
 	if !ready {
 		return exit.Int()
 	}
-	if a.configPathErr != nil {
-		a.writeCompleteLine("account: %s", a.configPathErr)
+	if errors.Is(a.configPathErr, relayconfig.ErrEmptyConfigFileEnv) {
+		a.writeCompleteLine("account: %s", relayconfig.ErrEmptyConfigFileEnv)
 		return ExitUsage
 	}
 	closeApp, err := a.ensureApplication(diagnostics.Sink{})
