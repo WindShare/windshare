@@ -45,6 +45,7 @@ func TestRenderHomebrewFormula(t *testing.T) {
 		`url "https://github.com/WindShare/windshare/releases/download/v0.2.0/windshare-v0.2.0-linux-amd64.tar.gz"`,
 		`sha256 "` + strings.Repeat("c", 64) + `"`,
 		`bin.install "wind"`,
+		`assert_match "wind v#{version} (", shell_output("#{bin}/wind --version")`,
 		`shell_output("#{bin}/wind --help 2>&1")`,
 	} {
 		if !strings.Contains(rendered, want) {

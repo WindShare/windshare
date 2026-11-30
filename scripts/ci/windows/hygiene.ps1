@@ -47,7 +47,7 @@ if ($unformatted.Count -ne 0) {
 }
 
 Invoke-Step 'whitespace' { git --no-pager diff --check }
-Invoke-Step 'Release source and binary packaging contracts' { go test ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula }
+Invoke-Step 'Release source and binary packaging contracts' { go test ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula ./scripts/ci/_windstamp }
 Invoke-Step 'Windows installer network contract (injected commands)' { & ./scripts/install/windows/network.tests.ps1 }
 Invoke-Step 'Pinned Pion source verifier tests' { go test ./scripts/ci/_piondeps }
 Invoke-Step 'Pinned Pion source and patch reproduction' { go run ./scripts/ci/_piondeps -reproduce }

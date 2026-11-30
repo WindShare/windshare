@@ -16,6 +16,7 @@ const staleInstallerBinary = "STALE_UNTRACKED_BINARY"
 
 type installerPlatform struct {
 	name, shell, script, binary string
+	powershell                  bool
 }
 
 func TestInstallersSourceAuthority(t *testing.T) {
@@ -23,27 +24,7 @@ func TestInstallersSourceAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	platforms := []installerPlatform{}
-	if runtime.GOOS == "windows" {
-		shell, err := exec.LookPath("pwsh")
-		if err != nil {
-			t.Fatal("Windows installer regression requires pwsh:", err)
-		}
-		platforms = append(platforms, installerPlatform{"windows", shell, "scripts/install/windows/install.ps1", "wind.exe"})
-	}
-	bash, err := exec.LookPath("bash")
-	if runtime.GOOS == "windows" {
-		// Windows' WSL launcher is not a POSIX shell for the host Go toolchain.
-		bash = filepath.Join(os.Getenv("ProgramFiles"), "Git", "bin", "bash.exe")
-		_, err = os.Stat(bash)
-	}
-	if err == nil {
-		platforms = append(platforms, installerPlatform{"posix", bash, "scripts/install/install.sh", "wind"})
-	} else if runtime.GOOS != "windows" {
-		t.Fatal("POSIX installer regression requires bash:", err)
-	} else {
-		t.Log("POSIX cross-platform regression unavailable on this Windows host:", err)
-	}
+	platforms := availableInstallerPlatforms(t)
 	for _, platform := range platforms {
 		t.Run(platform.name, func(t *testing.T) {
 			for _, scenario := range []string{"checkout", "source-bundle", "verification-failure", "build-failure", "binary-bundle", "missing-distribution"} {
@@ -135,6 +116,154 @@ func testInstallerFixture(t *testing.T, repository string, platform installerPla
 	}
 }
 
+func TestInstallersStampGitBuildIdentity(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is unavailable:", err)
+	}
+	repository, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	platforms := stampingInstallerPlatforms(t)
+
+	// Git dirty/tag/nesting matrix coverage lives in scripts/ci/_windstamp; here
+	// each installer shell proves end-to-end _windstamp -> go build -ldflags ->
+	// internal/buildinfo wiring (while unstamped builds are covered by
+	// TestInstallersSourceAuthority).
+	for _, platform := range platforms {
+		t.Run(platform.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			source := filepath.Join(root, "repo with spaces")
+			destination := filepath.Join(root, "installed app")
+			state := filepath.Join(root, "private setup state")
+
+			for _, path := range []string{
+				platform.script,
+				"scripts/install/windows/network.psm1",
+				"scripts/ci/_windstamp/main.go",
+				"internal/buildinfo/buildinfo.go",
+			} {
+				content, err := os.ReadFile(filepath.Join(repository, filepath.FromSlash(path)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeInstallerFixture(t, source, path, string(content))
+			}
+			writeInstallerFixture(t, source, "go.mod", "module github.com/windshare/windshare\n\ngo 1.24\n")
+			writeInstallerFixture(t, source, "scripts/ci/_piondeps/main.go", installerCleanVerifierFixture)
+			writeInstallerFixture(t, source, "cmd/wind/main.go", installerWindStampFixture)
+
+			runInstallerGit(t, source, "init", "--quiet")
+			runInstallerGit(t, source, "add", ".")
+			runInstallerGit(t, source, "-c", "user.name=WindShare", "-c", "user.email=test@windshare.invalid", "commit", "--quiet", "-m", "fixture")
+			headSHA := strings.TrimSpace(runInstallerGit(t, source, "rev-parse", "HEAD"))
+			runInstallerGit(t, source, "tag", "v0.1.8")
+
+			extraEnv := []string{
+				"GIT_DIR=" + filepath.Join(root, "redirected.git"),
+				"GIT_WORK_TREE=" + filepath.Join(root, "redirected-worktree"),
+			}
+			output, err := runInstallerFixture(t, platform, source, destination, state, "Skip", extraEnv...)
+			if err != nil {
+				t.Fatalf("install failed: %v\n%s", err, output)
+			}
+			installed := filepath.Join(destination, platform.binary)
+			command := exec.Command(installed)
+			if !platform.powershell {
+				command = exec.Command(platform.shell, "-c", `exec "$1"`, "installer-fixture", filepath.ToSlash(installed))
+			}
+			gotBytes, err := command.CombinedOutput()
+			if err != nil {
+				t.Fatalf("run installed binary: %v\n%s", err, gotBytes)
+			}
+			want := "wind v0.1.8 (" + headSHA + ")"
+			if got := strings.TrimSpace(string(gotBytes)); got != want {
+				t.Fatalf("stamped build = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func availableInstallerPlatforms(t *testing.T) []installerPlatform {
+	t.Helper()
+	var platforms []installerPlatform
+	if runtime.GOOS == "windows" {
+		shell, err := exec.LookPath("pwsh")
+		if err != nil {
+			t.Fatal("Windows installer regression requires pwsh:", err)
+		}
+		platforms = append(platforms, installerPlatform{
+			name: "windows", shell: shell, script: "scripts/install/windows/install.ps1", binary: "wind.exe", powershell: true,
+		})
+	}
+	bash, err := exec.LookPath("bash")
+	if runtime.GOOS == "windows" {
+		bash = filepath.Join(os.Getenv("ProgramFiles"), "Git", "bin", "bash.exe")
+		_, err = os.Stat(bash)
+	}
+	if err == nil {
+		platforms = append(platforms, installerPlatform{
+			name: "posix", shell: bash, script: "scripts/install/install.sh", binary: "wind",
+		})
+	} else if runtime.GOOS != "windows" {
+		t.Fatal("POSIX installer regression requires bash:", err)
+	} else {
+		t.Log("POSIX cross-platform regression unavailable on this Windows host:", err)
+	}
+	return platforms
+}
+
+func stampingInstallerPlatforms(t *testing.T) []installerPlatform {
+	t.Helper()
+	platforms := availableInstallerPlatforms(t)
+	if runtime.GOOS == "windows" {
+		// Also verify built-in Windows PowerShell 5.1 so PS7-only APIs cannot break
+		// source installations for users running default powershell.exe.
+		if ps5, err := exec.LookPath("powershell"); err == nil {
+			platforms = append(platforms, installerPlatform{
+				name: "windows-ps5", shell: ps5, script: "scripts/install/windows/install.ps1", binary: "wind.exe", powershell: true,
+			})
+		}
+	}
+	return platforms
+}
+
+func runInstallerGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	var env []string
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(strings.ToUpper(key), "GIT_") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+const installerCleanVerifierFixture = `package main
+import "os"
+func main() {
+	if os.Getenv("GOWORK") != "off" { panic("ambient workspace leaked") }
+}
+`
+
+const installerWindStampFixture = `package main
+import (
+	"fmt"
+	"github.com/windshare/windshare/internal/buildinfo"
+)
+func main() { fmt.Println(buildinfo.Current().FormatLine("wind")) }
+`
+
 const installerVerifierFixture = `package main
 import ("os")
 func main() {
@@ -144,14 +273,18 @@ func main() {
 }
 `
 
-func runInstallerFixture(t *testing.T, platform installerPlatform, source, destination, state, choice string) ([]byte, error) {
+func runInstallerFixture(t *testing.T, platform installerPlatform, source, destination, state, choice string, extraEnv ...string) ([]byte, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), installerTimeout)
 	defer cancel()
 	arguments := []string{filepath.Join(source, filepath.FromSlash(platform.script)), destination}
-	if platform.name == "windows" {
-		arguments = []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-File", arguments[0],
-			"-Destination", destination, "-StateDirectory", state, "-Firewall", choice}
+	if platform.powershell {
+		arguments = []string{"-NoLogo", "-NoProfile", "-NonInteractive"}
+		if platform.name == "windows-ps5" {
+			arguments = append(arguments, "-ExecutionPolicy", "Bypass")
+		}
+		arguments = append(arguments, "-File", filepath.Join(source, filepath.FromSlash(platform.script)),
+			"-Destination", destination, "-StateDirectory", state, "-Firewall", choice)
 	} else {
 		for i := range arguments {
 			arguments[i] = filepath.ToSlash(arguments[i])
@@ -162,6 +295,7 @@ func runInstallerFixture(t *testing.T, platform installerPlatform, source, desti
 	command.Env = buildEnvironment(runtime.GOOS, runtime.GOARCH)
 	// A source installer must explicitly isolate itself from an ambient workspace.
 	command.Env = append(command.Env, "GOWORK="+filepath.Join(source, "nonexistent.work"))
+	command.Env = append(command.Env, extraEnv...)
 	return command.CombinedOutput()
 }
 

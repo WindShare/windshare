@@ -11,7 +11,16 @@ if [ -e "$source_root/go.mod" ]; then
     cd "$source_root"
     export GOWORK=off
     go run ./scripts/ci/_piondeps
-    go build -trimpath -buildvcs=false -o "$destination/wind" ./cmd/wind
+    ldflags=""
+    if [ -e "$source_root/.git" ] && [ -d "$source_root/scripts/ci/_windstamp" ]; then
+      ldflags="$(go run ./scripts/ci/_windstamp 2>/dev/null || true)"
+      ldflags="${ldflags%$'\r'}"
+    fi
+    if [ -n "$ldflags" ]; then
+      go build -trimpath -buildvcs=false -ldflags "$ldflags" -o "$destination/wind" ./cmd/wind
+    else
+      go build -trimpath -buildvcs=false -o "$destination/wind" ./cmd/wind
+    fi
   )
 elif [ -f "$source_root/wind" ]; then
   install -m 0755 -- "$source_root/wind" "$destination/wind"

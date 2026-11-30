@@ -2,6 +2,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -12,13 +14,20 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
 	kindAll   = "all"
 	kindCLI   = "cli"
 	kindRelay = "relay"
+
+	windBuildInfoPackage = "github.com/windshare/windshare/internal/buildinfo"
+	windProbeTimeout     = 5 * time.Second
+	commitHexLength      = 40
+	maxReleaseLength     = 64
 )
 
 type releaseTarget struct {
@@ -124,8 +133,14 @@ func archiveName(product, version string, target releaseTarget) string {
 }
 
 func buildAssets(source, archive, out, version, commit, kind string, cliTargets []releaseTarget) error {
-	if source == "" || archive == "" || out == "" || !safeIdentity(version) || !safeIdentity(commit) {
-		return errors.New("source, source-zip, out, version and commit are required")
+	if source == "" || archive == "" || out == "" {
+		return errors.New("source, source-zip, and out are required")
+	}
+	if !isCanonicalReleaseVersion(version) {
+		return fmt.Errorf("invalid release version %q: must have the form vX.Y.Z without leading zeroes", version)
+	}
+	if !isLowerHexCommit(commit) {
+		return fmt.Errorf("invalid release commit %q: must be a 40-character lowercase hex SHA", commit)
 	}
 	if kind != kindAll && kind != kindCLI && kind != kindRelay {
 		return fmt.Errorf("unsupported package kind %q (expected all, cli, or relay)", kind)
@@ -185,11 +200,9 @@ func buildCLIArchive(source, out, version, commit string, target releaseTarget) 
 
 	extension := executableExtension(target.goos)
 	binaryRel := "wind" + extension
-	command := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-o", filepath.Join(staging, binaryRel), "./cmd/wind")
-	command.Dir = source
-	command.Env = buildEnvironment(target.goos, target.goarch)
-	if output, err := command.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("build wind (%s/%s): %s: %w", target.goos, target.goarch, output, err)
+	binaryPath := filepath.Join(staging, binaryRel)
+	if err := buildWind(source, binaryPath, version, commit, target); err != nil {
+		return "", err
 	}
 
 	executables := map[string]struct{}{binaryRel: {}}
@@ -213,6 +226,114 @@ func buildCLIArchive(source, out, version, commit string, target releaseTarget) 
 		return "", err
 	}
 	return name, nil
+}
+
+func buildWind(source, destination, version, commit string, target releaseTarget) error {
+	ldflags, err := windBuildLDFlags(version, commit)
+	if err != nil {
+		return err
+	}
+	command := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-ldflags", ldflags, "-o", destination, "./cmd/wind")
+	command.Dir = source
+	command.Env = buildEnvironment(target.goos, target.goarch)
+	if output, err := command.CombinedOutput(); err != nil {
+		return fmt.Errorf("build wind (%s/%s): %s: %w", target.goos, target.goarch, output, err)
+	}
+	if target.goos == runtime.GOOS && target.goarch == runtime.GOARCH {
+		return probeWindVersion(destination, version, commit)
+	}
+	return nil
+}
+
+func windBuildLDFlags(version, commit string) (string, error) {
+	if !isCanonicalReleaseVersion(version) {
+		return "", fmt.Errorf("invalid release version %q: must have the form vX.Y.Z without leading zeroes", version)
+	}
+	if !isLowerHexCommit(commit) {
+		return "", fmt.Errorf("invalid release commit %q: must be a 40-character lowercase hex SHA", commit)
+	}
+	return fmt.Sprintf(
+		"-X %s.release=%s -X %s.commit=%s -X %s.dirty=false",
+		windBuildInfoPackage, version,
+		windBuildInfoPackage, commit,
+		windBuildInfoPackage,
+	), nil
+}
+
+func expectedWindVersion(version, commit string) string {
+	return fmt.Sprintf("wind %s (%s)", version, commit)
+}
+
+func probeWindVersion(executable, version, commit string) error {
+	// Probe the host-runnable release binary so an unstamped build or drifted
+	// linker symbol fails packaging immediately instead of shipping to users.
+	ctx, cancel := context.WithTimeout(context.Background(), windProbeTimeout)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	command := exec.CommandContext(ctx, executable, "--version")
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	if err := command.Run(); err != nil {
+		return fmt.Errorf("probe release wind version: stdout=%q stderr=%q: %w", stdout.String(), stderr.String(), err)
+	}
+	if stderr.Len() != 0 {
+		return fmt.Errorf("release wind --version wrote unexpected stderr %q", stderr.String())
+	}
+	expected := expectedWindVersion(version, commit)
+	if actual := strings.TrimSpace(stdout.String()); actual != expected {
+		return fmt.Errorf("release wind version = %q, want %q", actual, expected)
+	}
+	return nil
+}
+
+// Release version and commit validators intentionally stay stdlib-only instead
+// of importing internal/buildinfo so WINDSHARE_RELEASE_VERIFIER_PATHS remains a
+// minimal self-contained verifier closure.
+func isLowerHexCommit(value string) bool {
+	if len(value) != commitHexLength {
+		return false
+	}
+	for i := range len(value) {
+		b := value[i]
+		isDigit := b >= '0' && b <= '9'
+		isLowerHex := b >= 'a' && b <= 'f'
+		if !isDigit && !isLowerHex {
+			return false
+		}
+	}
+	return true
+}
+
+func isCanonicalReleaseVersion(value string) bool {
+	if len(value) > maxReleaseLength {
+		return false
+	}
+	rest, ok := strings.CutPrefix(value, "v")
+	if !ok {
+		return false
+	}
+	major, rest, ok := strings.Cut(rest, ".")
+	if !ok {
+		return false
+	}
+	minor, patch, ok := strings.Cut(rest, ".")
+	if !ok || strings.ContainsRune(patch, '.') {
+		return false
+	}
+	return isCanonicalUint64(major) && isCanonicalUint64(minor) && isCanonicalUint64(patch)
+}
+
+func isCanonicalUint64(part string) bool {
+	if part == "" || (len(part) > 1 && part[0] == '0') {
+		return false
+	}
+	for i := range len(part) {
+		if part[i] < '0' || part[i] > '9' {
+			return false
+		}
+	}
+	_, err := strconv.ParseUint(part, 10, 64)
+	return err == nil
 }
 
 func buildRelayArchive(source, out, version, commit string) (string, error) {
@@ -273,20 +394,6 @@ func executableExtension(goos string) string {
 		return ".exe"
 	}
 	return ""
-}
-
-func safeIdentity(value string) bool {
-	if value == "" {
-		return false
-	}
-	for _, character := range value {
-		isLower := character >= 'a' && character <= 'z'
-		isDigit := character >= '0' && character <= '9'
-		if !isLower && !isDigit && character != '.' && character != '-' {
-			return false
-		}
-	}
-	return true
 }
 
 func buildEnvironment(goos, goarch string) []string {

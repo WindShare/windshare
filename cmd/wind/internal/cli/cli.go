@@ -25,6 +25,7 @@ import (
 	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
+	"github.com/windshare/windshare/internal/buildinfo"
 	"github.com/windshare/windshare/internal/platformsetup"
 	"github.com/windshare/windshare/internal/powerinhibit"
 )
@@ -38,6 +39,8 @@ const (
 	ExitNetwork = int(command.ExitNetwork)
 	ExitDrift   = int(command.ExitDrift)
 )
+
+const versionSynopsis = command.Name + " version | --version | -V"
 
 const usageText = `Usage:
   ` + command.Name + ` share <path...> [--relay <url>]... [--configured-relays-only] [--block-size <bytes>] [--split-key] [--front-url <url>] [--browser-trace] [-v|--verbose] [--trace <file>|--trace-dir <directory>]
@@ -88,6 +91,8 @@ const usageText = `Usage:
   ` + resumecommand.DiscardSynopsis + `
       Re-list and exactly confirm one operation on a terminal before removing its .windshare-tmp/<op>/ scratch directory.
       Published and unrelated files in the destination are always preserved.
+
+  ` + versionSynopsis + `
 `
 
 // App 是一次 CLI 调用的执行环境;字段即全部外部依赖。
@@ -101,6 +106,7 @@ type App struct {
 	terminalCapabilities terminalCapabilityProvider
 	terminalCellWidth    terminalCellWidthFunc
 	openUserTrace        userTraceOpener
+	buildInfo            func() buildinfo.Info
 
 	receiverRecoveryOptions engine.ReceiveRecoverySettings
 	receiverPeerFactory     func() (engine.ReceivePeerStarter, error)
@@ -109,49 +115,28 @@ type App struct {
 	engineConfig            engine.Config
 	getOutputFactory        engine.OutputFactory
 	networkSetup            *platformsetup.Service
-	configPathErr           error
 	loadShareConfig         func() (relayconfig.Config, error)
 	saveShareConfig         func(relayconfig.Config) error
 	openBrowser             func(context.Context, string) error
+	loadNetwork             func() (*networkconfig.Config, error)
 }
 
 // Main 是 os 进程入口的接线:真实标准流 + 终止信号取消(Ctrl-C、SIGTERM、
 // SIGHUP 都是"停止分享"/"中断下载"语义,§6.9)。
 func Main() int {
-	configPath, err := relayconfig.Path()
-	var configPathErr error
-	var network *networkconfig.Config
-	// Keep non-config commands (--help, get, resume, doctor/setup) runnable when
-	// WINDSHARE_CONFIG_FILE is empty; configuration-backed commands (share, relay,
-	// config import, account) fail with ErrEmptyConfigFileEnv (ExitUsage).
-	switch {
-	case errors.Is(err, relayconfig.ErrEmptyConfigFileEnv):
-		configPathErr = err
-		network, err = builtinnetwork.ConfigWithUnavailableSettings(err)
-	case err != nil:
-		_, _ = fmt.Fprintln(os.Stderr, err)
-		return ExitFailure
-	default:
-		network, err = builtinnetwork.Config(configPath)
-	}
-	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, err)
-		return ExitFailure
-	}
 	app := &App{
-		engineConfig: engine.Config{Network: network, SleepInhibitor: powerinhibit.New()},
-		Stdout:       os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin,
+		engineConfig:    engine.Config{SleepInhibitor: powerinhibit.New()},
+		Stdout:          os.Stdout,
+		Stderr:          os.Stderr,
+		Stdin:           os.Stdin,
 		networkSetup:    platformsetup.New(),
-		configPathErr:   configPathErr,
 		loadShareConfig: relayconfig.Load,
 		saveShareConfig: relayconfig.Save,
 		openBrowser:     openRelayBrowser,
+		loadNetwork:     loadBuiltinNetwork,
 	}
 	interrupts := make(chan os.Signal, interruptSignalBuffer)
 	defer notifyTerminationSignals(interrupts, signal.Ignored)()
-	network.CommunityPaused = func() {
-		app.writeCompleteLine("Community nodes are paused because contribution is disabled on all your native relays.")
-	}
 	app.engineConfig.RelaySetup.Store = relaysetup.FileStore{Settings: relayconfig.FileStore{}}
 	code := runCLIWithInterruptEscalation(
 		interrupts,
@@ -160,6 +145,21 @@ func Main() int {
 	)
 	app.closeTerminalOutput()
 	return code
+}
+
+func loadBuiltinNetwork() (*networkconfig.Config, error) {
+	configPath, err := relayconfig.Path()
+	// Keep non-config commands (get, resume) runnable when WINDSHARE_CONFIG_FILE
+	// is empty; account persistence binds to UnavailableStore so account commands
+	// fail with ErrEmptyConfigFileEnv (ExitUsage) instead of using MemoryStore.
+	switch {
+	case errors.Is(err, relayconfig.ErrEmptyConfigFileEnv):
+		return builtinnetwork.ConfigWithUnavailableSettings(err)
+	case err != nil:
+		return nil, err
+	default:
+		return builtinnetwork.Config(configPath)
+	}
 }
 
 // Run dispatches top-level commands. Every command parses arguments and answers
@@ -172,6 +172,9 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	if command.IsHelpToken(args[0]) {
 		a.usage()
 		return ExitOK
+	}
+	if command.IsVersionToken(args[0]) {
+		return a.runVersion(args[1:])
 	}
 	switch args[0] {
 	case "share", "s":
@@ -193,6 +196,34 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		a.usage()
 		return ExitUsage
 	}
+}
+
+func (a *App) runVersion(args []string) int {
+	flags := command.NewFlagSet("version")
+	if err := command.ParseNoPositionals(flags, args); err != nil {
+		if errors.Is(err, command.ErrHelp) {
+			a.writeCompleteLine("Usage: %s", versionSynopsis)
+			return ExitOK
+		}
+		a.writeCompleteLine("version: %v", err)
+		return command.ParseExitCode(err).Int()
+	}
+	if a.Stdout == nil {
+		a.writeCompleteLine("version: output writer is unavailable")
+		return ExitFailure
+	}
+	if _, err := fmt.Fprintln(a.Stdout, a.resolveBuildInfo().FormatLine(command.Name)); err != nil {
+		a.writeCompleteLine("version: write output: %v", err)
+		return ExitFailure
+	}
+	return ExitOK
+}
+
+func (a *App) resolveBuildInfo() buildinfo.Info {
+	if a.buildInfo != nil {
+		return a.buildInfo()
+	}
+	return buildinfo.Current()
 }
 
 func (a *App) runNetwork(ctx context.Context, cmd string, args []string) int {
@@ -226,10 +257,6 @@ func (a *App) runAccount(ctx context.Context, args []string) (code int) {
 	request, exit, ready := accountcommand.Parse(args, a.stderrLines())
 	if !ready {
 		return exit.Int()
-	}
-	if errors.Is(a.configPathErr, relayconfig.ErrEmptyConfigFileEnv) {
-		a.writeCompleteLine("account: %s", relayconfig.ErrEmptyConfigFileEnv)
-		return ExitUsage
 	}
 	closeApp, err := a.ensureApplication(diagnostics.Sink{})
 	if err != nil {
@@ -321,8 +348,36 @@ func (c engineCommandClock) Wait(ctx context.Context, delay time.Duration, wake 
 	return nil
 }
 
+// ensureNetwork resolves the compiled-in network trust lazily so help, version,
+// usage errors, and host-local commands succeed without user-config environment
+// variables or embedded manifest verification overhead.
+func (a *App) ensureNetwork() (*networkconfig.Config, error) {
+	if a.engineConfig.Network != nil {
+		return a.engineConfig.Network, nil
+	}
+	if a.loadNetwork == nil {
+		return nil, nil
+	}
+	network, err := a.loadNetwork()
+	if err != nil {
+		return nil, err
+	}
+	if network != nil {
+		network.CommunityPaused = func() {
+			a.writeCompleteLine("Community nodes are paused because contribution is disabled on all your native relays.")
+		}
+		a.engineConfig.Network = network
+	}
+	return network, nil
+}
+
 func (a *App) newApplication(diagnosticSink diagnostics.Sink) (*engine.Engine, error) {
+	network, err := a.ensureNetwork()
+	if err != nil {
+		return nil, err
+	}
 	config := a.engineConfig
+	config.Network = network
 	if diagnosticSink.Enabled() {
 		config.Diagnostics = diagnosticSink
 	}

@@ -4,9 +4,13 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -144,12 +148,12 @@ func TestParseCLITargetsAndArchiveNames(t *testing.T) {
 }
 
 func TestAssetInputAndBuildEnvironment(t *testing.T) {
-	for _, value := range []string{"", "../v0.1.0", "v0/1", "v1;bad"} {
-		if safeIdentity(value) {
+	for _, value := range []string{"", "../v0.1.0", "v0/1", "v1;bad", "v0.1.0-rc.1", "v01.2.3"} {
+		if isCanonicalReleaseVersion(value) {
 			t.Fatal(value)
 		}
 	}
-	if !safeIdentity("v0.1.0") {
+	if !isCanonicalReleaseVersion("v0.1.0") {
 		t.Fatal("version rejected")
 	}
 	t.Setenv("GOFLAGS", "-overlay=outside.json")
@@ -189,7 +193,17 @@ func TestAssetInputAndBuildEnvironment(t *testing.T) {
 	if err := buildAssets("", "", "", "", "", kindCLI, defaultCLITargets); err == nil {
 		t.Fatal("missing identity accepted")
 	}
-	if err := buildAssets("src", "zip", t.TempDir(), "v0.1.0", "deadbeef", "invalid", defaultCLITargets); err == nil {
+	nonexistentOut := filepath.Join(t.TempDir(), "should-not-be-created")
+	if err := buildAssets("src", "zip", nonexistentOut, "v0.1.0-rc.1", strings.Repeat("a", 40), kindRelay, defaultCLITargets); err == nil {
+		t.Fatal("non-canonical release version accepted")
+	}
+	if _, err := os.Stat(nonexistentOut); !os.IsNotExist(err) {
+		t.Fatalf("invalid release version still created output directory: %v", err)
+	}
+	if err := buildAssets("src", "zip", nonexistentOut, "v0.1.0", "deadbeef", kindRelay, defaultCLITargets); err == nil {
+		t.Fatal("short commit accepted")
+	}
+	if err := buildAssets("src", "zip", nonexistentOut, "v0.1.0", strings.Repeat("a", 40), "invalid", defaultCLITargets); err == nil {
 		t.Fatal("unsupported kind accepted")
 	}
 }
@@ -197,8 +211,28 @@ func TestAssetInputAndBuildEnvironment(t *testing.T) {
 func TestBuildCLIAssetsPackagesUnixAndWindowsWithoutRelay(t *testing.T) {
 	source := t.TempDir()
 	files := map[string]string{
-		"go.mod":                               "module releaseassets.fixture\n\ngo 1.23\n",
-		"cmd/wind/main.go":                     "package main\nfunc main() {}\n",
+		"go.mod": "module github.com/windshare/windshare\n\ngo 1.23\n",
+		"internal/buildinfo/buildinfo.go": `package buildinfo
+var (
+	release string
+	commit  string
+	dirty   string
+)
+func Line() string { return "wind " + release + " (" + commit + ")" }
+func Dirty() string { return dirty }
+`,
+		"cmd/wind/main.go": `package main
+import (
+	"fmt"
+	"os"
+	"github.com/windshare/windshare/internal/buildinfo"
+)
+func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--version" && buildinfo.Dirty() == "false" {
+		fmt.Println(buildinfo.Line())
+	}
+}
+`,
 		"LICENSE":                              "AGPL-3.0-or-later\n",
 		"NOTICE":                               "WindShare\n",
 		"docs/installation.md":                 "# Install\n",
@@ -223,9 +257,13 @@ func TestBuildCLIAssetsPackagesUnixAndWindowsWithoutRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := filepath.Join(t.TempDir(), "assets")
+	hostTarget := releaseTarget{goos: runtime.GOOS, goarch: runtime.GOARCH}
 	targets := []releaseTarget{
 		{goos: "darwin", goarch: "arm64"},
 		{goos: "windows", goarch: "amd64"},
+	}
+	if _, supported := supportedCLITargets[hostTarget]; supported && hostTarget != targets[0] && hostTarget != targets[1] {
+		targets = append(targets, hostTarget)
 	}
 	if err := buildAssets(source, sourceZip, out, "v0.2.0", strings.Repeat("a", 40), kindCLI, targets); err != nil {
 		t.Fatal(err)
@@ -299,4 +337,90 @@ func parseChecksumLinesForTest(t *testing.T, content string) map[string]string {
 		parsed[fields[1]] = fields[0]
 	}
 	return parsed
+}
+
+func TestWindReleaseBuildLDFlagsAndSymbolContract(t *testing.T) {
+	const sampleCommit = "0123456789abcdef0123456789abcdef01234567"
+	ldflags, err := windBuildLDFlags("v0.1.8", sampleCommit)
+	if err != nil {
+		t.Fatalf("windBuildLDFlags error = %v", err)
+	}
+	want := "-X github.com/windshare/windshare/internal/buildinfo.release=v0.1.8 " +
+		"-X github.com/windshare/windshare/internal/buildinfo.commit=" + sampleCommit + " " +
+		"-X github.com/windshare/windshare/internal/buildinfo.dirty=false"
+	if ldflags != want {
+		t.Fatalf("windBuildLDFlags = %q, want %q", ldflags, want)
+	}
+	if got := expectedWindVersion("v0.1.8", sampleCommit); got != "wind v0.1.8 ("+sampleCommit+")" {
+		t.Fatalf("expectedWindVersion = %q", got)
+	}
+
+	for _, bad := range []struct{ version, commit string }{
+		{"", sampleCommit},
+		{"0.1.8", sampleCommit},
+		{"v01.1.8", sampleCommit},
+		{"v0.1.8-rc.1", sampleCommit},
+		{"v18446744073709551616.0.0", sampleCommit},
+		{"v" + strings.Repeat("9", maxReleaseLength) + ".0.0", sampleCommit},
+		{"v0.1.8", ""},
+		{"v0.1.8", "short"},
+		{"v0.1.8", strings.ToUpper(sampleCommit)},
+	} {
+		if _, err := windBuildLDFlags(bad.version, bad.commit); err == nil {
+			t.Fatalf("windBuildLDFlags(%q, %q) unexpectedly succeeded", bad.version, bad.commit)
+		}
+	}
+
+	if err := probeWindVersion(filepath.Join(t.TempDir(), "missing-wind"), "v0.1.8", sampleCommit); err == nil {
+		t.Fatal("probeWindVersion accepted missing executable")
+	}
+
+	// Verify every -X symbol injected by windBuildLDFlags exists as a package-level
+	// string variable in internal/buildinfo so linker stamping cannot drift silently.
+	buildInfoSource := filepath.Join("..", "..", "..", "internal", "buildinfo", "buildinfo.go")
+	parsed, err := parser.ParseFile(token.NewFileSet(), buildInfoSource, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", buildInfoSource, err)
+	}
+	stringVars := make(map[string]bool)
+	for _, decl := range parsed.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			val, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			ident, ok := val.Type.(*ast.Ident)
+			if !ok || ident.Name != "string" {
+				continue
+			}
+			for _, name := range val.Names {
+				stringVars[name.Name] = true
+			}
+		}
+	}
+	prefix := windBuildInfoPackage + "."
+	fields := strings.Fields(ldflags)
+	var checked int
+	for i := 0; i < len(fields); i++ {
+		if fields[i] != "-X" || i+1 >= len(fields) {
+			continue
+		}
+		assignment := fields[i+1]
+		symbol, _, ok := strings.Cut(assignment, "=")
+		if !ok || !strings.HasPrefix(symbol, prefix) {
+			t.Fatalf("unexpected -X assignment %q", assignment)
+		}
+		varName := strings.TrimPrefix(symbol, prefix)
+		if !stringVars[varName] {
+			t.Fatalf("linker symbol %q is not a package-level string var in %s", symbol, buildInfoSource)
+		}
+		checked++
+	}
+	if checked != 3 {
+		t.Fatalf("checked %d linker symbols, want 3", checked)
+	}
 }

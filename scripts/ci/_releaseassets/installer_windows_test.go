@@ -36,6 +36,8 @@ func TestWindowsInstallerShortTemporaryPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A binary fixture reproduces the runner's aliases without another Go build.
-	platform := installerPlatform{"windows", shell, "scripts/install/windows/install.ps1", "wind.exe"}
+	platform := installerPlatform{
+		name: "windows", shell: shell, script: "scripts/install/windows/install.ps1", binary: "wind.exe", powershell: true,
+	}
 	testInstallerFixture(t, repository, platform, "binary-bundle", shortRoot)
 }

@@ -5,8 +5,9 @@
 > and [`engine/`](../engine/) is the source of truth for specifics.
 
 `wind` shares local files and directories, downloads capability links, enrolls or imports relay settings,
-and inspects or discards unfinished downloads. Capability links and split keys are written to stdout;
-progress, prompts, and diagnostics go to stderr. See [installation](installation.md).
+and inspects or discards unfinished downloads. Capability links, split keys, and version output
+(`wind --version`, `-V`, `version`) are written to stdout; progress, prompts, and diagnostics go to stderr.
+See [installation](installation.md).
 
 ## Maintenance
 
@@ -137,7 +138,7 @@ Traces record lifecycle, connectivity, catalog, content, and provider diagnostic
 
 | Topic | Packages |
 |---|---|
-| Command dispatch, flags, exit codes | [`cmd/wind`](../cmd/wind/), [`cmd/wind/internal/cli`](../cmd/wind/internal/cli/) |
+| Command dispatch, flags, exit codes | [`cmd/wind`](../cmd/wind/), [`cmd/wind/internal/cli`](../cmd/wind/internal/cli/), [`internal/buildinfo`](../internal/buildinfo/) |
 | Configuration import and storage | [`cmd/wind/internal/configcommand`](../cmd/wind/internal/configcommand/), [`engine/relayconfig`](../engine/relayconfig/) |
 | Relay enrollment | [`engine/relaysetup`](../engine/relaysetup/) |
 | Resume inventory and discard | [`cmd/wind/internal/resumecommand`](../cmd/wind/internal/resumecommand/), [`engine/recovery`](../engine/recovery/), [`adapters/filesystem`](../adapters/filesystem/) |

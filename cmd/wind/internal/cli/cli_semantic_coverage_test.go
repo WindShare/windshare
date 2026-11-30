@@ -110,6 +110,7 @@ func TestTopLevelHelpStaysAlignedWithSubcommandSynopsesAndFlags(t *testing.T) {
 		{"doctor", "--help"},
 		{"setup", "--help"},
 		{"resume", "--help"},
+		{"version", "--help"},
 	} {
 		subApp, subOut, subErr := newSemanticTestApp(strings.NewReader(""))
 		if code := subApp.Run(context.Background(), args); code != ExitOK || subOut.Len() != 0 {

@@ -139,6 +139,23 @@ func TestArgumentParsingReportsActionableDiagnostics(t *testing.T) {
 			wantPrefix: "doctor network: --json requires a boolean value (true or false)\nUsage: wind doctor network [--json]\n",
 			wantExact:  true,
 		},
+		{
+			name:       "unexpected version positional",
+			args:       []string{"--version", "extra"},
+			wantPrefix: "version: unexpected positional argument \"extra\"\n",
+			wantExact:  true,
+		},
+		{
+			name:       "unknown version option",
+			args:       []string{"version", "--unknown"},
+			wantPrefix: "version: unknown option \"--unknown\"\n",
+			wantExact:  true,
+		},
+		{
+			name:       "lowercase -v is not version",
+			args:       []string{"-v"},
+			wantPrefix: "wind: unknown command \"-v\"\nUsage:\n",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -176,6 +193,8 @@ func TestArgumentParsingRedactsURLFragmentsAndProtectsCredentialBoundaries(t *te
 		}},
 		{name: "invalid get capability", args: func(link string) []string { return []string{"get", strings.Replace(link, "://", "://[invalid]/", 1)} }},
 		{name: "invalid resume item", args: func(link string) []string { return []string{"resume", "discard", "-o", ".", "--item", link} }},
+		{name: "unexpected version positional", args: func(link string) []string { return []string{"--version", link} }},
+		{name: "unknown version option value", args: func(link string) []string { return []string{"version", "--not-registered=" + link} }},
 	}
 
 	for _, scenario := range scenarios {
@@ -328,6 +347,9 @@ func TestAllCommandsHandleHelpAndUsageWithoutStartingEngine(t *testing.T) {
 		{"resume discard --help", []string{"resume", "discard", "--help"}, ExitOK},
 		{"resume missing action", []string{"resume"}, ExitUsage},
 		{"resume unknown action", []string{"resume", "unknown"}, ExitUsage},
+		{"version --help", []string{"version", "--help"}, ExitOK},
+		{"--version -h", []string{"--version", "-h"}, ExitOK},
+		{"version extra positional", []string{"version", "extra"}, ExitUsage},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

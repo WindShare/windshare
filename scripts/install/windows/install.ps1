@@ -26,7 +26,21 @@ if (Test-Path -LiteralPath (Join-Path $sourceRoot 'go.mod')) {
         $env:GOWORK = 'off'
         & go run ./scripts/ci/_piondeps
         if ($LASTEXITCODE -ne 0) { throw 'Pinned dependency verification failed.' }
-        & go build -trimpath -buildvcs=false -o $executable ./cmd/wind
+        $buildArgs = @('build', '-trimpath', '-buildvcs=false')
+        $ldflags = ''
+        if ((Test-Path -LiteralPath (Join-Path $sourceRoot '.git')) -and (Test-Path -LiteralPath (Join-Path $sourceRoot 'scripts/ci/_windstamp') -PathType Container)) {
+            try {
+                $stampOutput = (& go run ./scripts/ci/_windstamp 2>$null | Out-String).Trim()
+                if ($LASTEXITCODE -eq 0) { $ldflags = $stampOutput }
+            } catch {
+                $ldflags = ''
+            }
+        }
+        if (-not [string]::IsNullOrEmpty($ldflags)) {
+            $buildArgs += @('-ldflags', $ldflags)
+        }
+        $buildArgs += @('-o', $executable, './cmd/wind')
+        & go @buildArgs
         if ($LASTEXITCODE -ne 0) { throw 'WindShare build failed.' }
     } finally { $env:GOWORK = $previousWorkspace; Pop-Location }
 } elseif (Test-Path -LiteralPath $binary -PathType Leaf) {

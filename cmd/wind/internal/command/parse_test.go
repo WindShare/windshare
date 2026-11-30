@@ -37,6 +37,22 @@ func TestHelpTokenClassification(t *testing.T) {
 	}
 }
 
+func TestVersionTokenClassification(t *testing.T) {
+	for _, token := range []string{"-V", "-version", "--version"} {
+		if !IsVersionFlag(token) || !IsVersionToken(token) {
+			t.Fatalf("%q was not recognized as a version flag", token)
+		}
+	}
+	if IsVersionFlag("version") || !IsVersionToken("version") {
+		t.Fatal("version verb classification was wrong")
+	}
+	for _, token := range []string{"", "-v", "--verbose", "--version=1", "help", "--"} {
+		if IsVersionFlag(token) || IsVersionToken(token) {
+			t.Fatalf("%q was misclassified as version", token)
+		}
+	}
+}
+
 func TestRedactTokenStripsURLFragments(t *testing.T) {
 	tests := []struct {
 		input string
