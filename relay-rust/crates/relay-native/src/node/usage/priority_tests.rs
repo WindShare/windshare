@@ -202,13 +202,13 @@ fn lookup_schedule_clears_and_rearms_across_status_lead_backoff_and_disablement(
         LookupAction::Send
     );
 
-    schedule.status(true);
+    schedule.status(true, ms(62_000));
     assert_eq!(
         schedule.poll(ms(62_000), ms(120_000), false, true),
         LookupAction::Wait
     );
     assert_eq!(schedule.due(), None);
-    schedule.status(false);
+    schedule.status(false, ms(68_000));
     assert_eq!(
         schedule.poll(ms(68_000), ms(120_000), false, true),
         LookupAction::Wait
@@ -219,6 +219,64 @@ fn lookup_schedule_clears_and_rearms_across_status_lead_backoff_and_disablement(
         LookupAction::Wait
     );
     assert_eq!(schedule.due(), None);
+}
+
+#[test]
+fn lookup_reenrollment_resets_retirement_backoff_without_defeating_healthy_backoff() {
+    use crate::node::usage::backoff::{AuthorityError, BackoffPolicy};
+    let at = Instant::now();
+    let ms = |v| at + Duration::from_millis(v);
+    let no_jitter = BackoffPolicy {
+        jitter_enabled: false,
+        ..BackoffPolicy::FAST_RETRY
+    };
+    let mut schedule = LookupSchedule::new(at, no_jitter);
+
+    // Routine healthy status heartbeats (false -> false) must preserve endpoint backoff.
+    let limited = AuthorityError::from_status(
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        Some(Duration::from_secs(40)),
+        "/usage",
+    );
+    schedule.finish(ms(1_000), &Err(limited));
+    schedule.status(false, ms(5_000));
+    assert_eq!(
+        schedule.poll(ms(5_000), ms(120_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), Some(ms(41_000)));
+
+    // Unauthorized retirement sets disabled=true with escalated backoff (attempt 2 -> 120s).
+    assert_eq!(
+        schedule.poll(ms(41_000), ms(120_000), false, true),
+        LookupAction::Send
+    );
+    let forbidden = AuthorityError::from_status(reqwest::StatusCode::FORBIDDEN, None, "/usage");
+    schedule.finish(ms(41_000), &Err(forbidden));
+    assert!(schedule.is_disabled());
+
+    // Re-enrollment (true -> false) clears both the retirement allowed_at and backoff attempts.
+    schedule.status(false, ms(50_000));
+    assert!(!schedule.is_disabled());
+    assert_eq!(
+        schedule.poll(ms(50_000), ms(120_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), Some(ms(50_150)));
+    assert_eq!(
+        schedule.poll(ms(50_150), ms(120_000), false, true),
+        LookupAction::Send
+    );
+
+    // A subsequent transient error starts fresh at attempt 1 (10s), not attempt 3 (40s).
+    let transient =
+        AuthorityError::from_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR, None, "/usage");
+    schedule.finish(ms(50_150), &Err(transient));
+    assert_eq!(
+        schedule.poll(ms(50_200), ms(120_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), Some(ms(60_150)));
 }
 
 #[tokio::test]
@@ -478,16 +536,17 @@ async fn lookup_transient_failure_retries_and_unauthorized_disables_without_requ
         .await;
     assert!(!reporter.node.usage.lookups.has_pending());
 
+    // Re-enrollment at 60s clears the 403 backoff (which would have held until 80.15s).
     reporter.node.usage.request_entitlement(account_d);
     reporter
-        .step_reports(&mut schedule, &signals, ms(85_000), now + 85)
+        .step_reports(&mut schedule, &signals, ms(65_000), now + 65)
         .await;
-    assert_eq!(schedule.next_lookup(), Some(ms(85_150)));
+    assert_eq!(schedule.next_lookup(), Some(ms(65_150)));
     reporter
-        .step_reports(&mut schedule, &signals, ms(85_150), now + 85)
+        .step_reports(&mut schedule, &signals, ms(65_150), now + 65)
         .await;
     assert_eq!(
-        reporter.node.access.class(account_d, now + 85).1,
+        reporter.node.access.class(account_d, now + 65).1,
         Some(Allowance::Available)
     );
     server.abort();

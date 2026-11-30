@@ -401,7 +401,7 @@ impl Reporter {
         schedule.lookup.clear_due();
         match self.refresh().await {
             Ok(refreshed) => {
-                schedule.lookup.status(refreshed.disabled);
+                schedule.lookup.status(refreshed.disabled, now_instant);
                 let recovered = schedule.status_backoff.is_active();
                 schedule.status_backoff.reset();
                 schedule.next_status = now_instant + schedule.status_interval;

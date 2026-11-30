@@ -155,7 +155,7 @@ impl Episodes {
                 None
             }
         };
-        let continuing = self.handoff_until.is_some();
+        let handoff_active = self.handoff_until.is_some();
         self.accounts.retain(|&account, episode| {
             if episode.active && !elapsed.is_zero() {
                 let boundary = Duration::from_secs(wall_start.as_secs().saturating_add(1));
@@ -175,15 +175,24 @@ impl Episodes {
                     );
                 }
             }
-            // A brief socket handoff can bridge an observed episode for this account.
-            // Only an actual bandwidth shortage can start a new one.
-            episode.active =
-                continuing && episode.active && accounts.binary_search(&account).is_ok();
+            // Saturation renews competing accounts directly; handoff only bridges
+            // an already-active episode within `TICK` of the last saturation sample.
+            episode.active = match pressure {
+                Pressure::Saturated => accounts.binary_search(&account).is_ok(),
+                Pressure::Handoff => {
+                    handoff_active && episode.active && accounts.binary_search(&account).is_ok()
+                }
+                Pressure::Idle => false,
+            };
             episode.active || episode.second == at.utc.as_secs()
         });
         if pressure == Pressure::Saturated {
             for &account in accounts {
-                self.accounts.entry(account).or_default().active = true;
+                self.accounts.entry(account).or_insert(AccountEpisode {
+                    active: true,
+                    second: 0,
+                    accumulated: Duration::ZERO,
+                });
             }
         }
         emitted

@@ -99,7 +99,16 @@ impl LookupSchedule {
         self.due = None;
     }
 
-    pub(super) const fn status(&mut self, disabled: bool) {
+    pub(super) const fn status(&mut self, disabled: bool, now: Instant) {
+        if disabled {
+            self.due = None;
+        } else if self.disabled {
+            // Re-enrollment clears retirement backoff so stale lookups resume immediately,
+            // while routine healthy heartbeats preserve endpoint-specific backoff.
+            self.due = None;
+            self.backoff.reset();
+            self.allowed_at = now;
+        }
         self.disabled = disabled;
     }
 

@@ -1,19 +1,21 @@
 mod quotas;
 
-pub(super) fn migrate_v6(db: &Connection) -> Result<()> {
-    if db.table_exists(None, "access_quotas")? {
-        db.execute_batch(
-            "ALTER TABLE access_quotas RENAME TO access_quotas_v6;
-            DROP INDEX IF EXISTS access_quota_days; DROP INDEX IF EXISTS access_quota_expiries;",
-        )?;
-        db.execute_batch(quotas::SCHEMA)?;
-        db.execute_batch(
-            "INSERT INTO access_quotas(issuer,account,day,version,valid_until)
-            SELECT issuer,account,day,version,valid_until FROM access_quotas_v6;
-            DROP TABLE access_quotas_v6;",
-        )?;
+pub(super) fn migrate_v6(db: &Connection) -> Result<usize> {
+    if !db.table_exists(None, "access_quotas")? {
+        return Ok(0);
     }
-    Ok(())
+    db.execute_batch(
+        "ALTER TABLE access_quotas RENAME TO access_quotas_v6;
+        DROP INDEX IF EXISTS access_quota_days; DROP INDEX IF EXISTS access_quota_expiries;",
+    )?;
+    db.execute_batch(quotas::SCHEMA)?;
+    let migrated_quotas = db.execute(
+        "INSERT INTO access_quotas(issuer,account,day,version,valid_until)
+        SELECT issuer,account,day,version,valid_until FROM access_quotas_v6",
+        [],
+    )?;
+    db.execute_batch("DROP TABLE access_quotas_v6;")?;
+    Ok(migrated_quotas)
 }
 
 use super::Database;

@@ -93,7 +93,13 @@ impl Governor {
         let mut emitted = Vec::new();
         if node_changed || public_changed {
             if paced {
-                emitted = state.grant_pending(None, now, self.meter(now));
+                emitted = state.grant_pending(
+                    None,
+                    now,
+                    self.usage
+                        .reporting_issuer()
+                        .map(|issuer| (issuer, Sample::now(now))),
+                );
             } else {
                 if self.usage.is_configured() {
                     emitted = state.close_contention(Sample::now(now));
@@ -184,15 +190,15 @@ impl Governor {
             return window.reserve(bytes).map(|permit| (0, permit));
         }
         let mut state = self.state.lock().expect("governor");
-        let now = Instant::now();
-        let preemption = state.pacing.observe_wire(&self.egress, now);
+        let sample = Sample::now(Instant::now());
+        let preemption = state.pacing.observe_wire(&self.egress, sample.monotonic);
         let writer = WriterId::from(window);
-        let reclassified = state.refresh_classes(&self.access, super::now().unsigned_abs());
+        let reclassified = state.refresh_classes(&self.access, sample.utc.as_secs());
         let was_waiting = state.waiting();
         for (lane, sizes) in flows.clone() {
-            state.offer(lane.id, sizes, now);
+            state.offer(lane.id, sizes, sample.monotonic);
         }
-        let emitted = state.grant_pending(Some(writer), now, self.meter(now));
+        let emitted = state.grant_pending(Some(writer), sample.monotonic, self.meter(sample));
         let grant = state.take(writer).map(|(id, permit)| {
             (
                 flows
@@ -212,10 +218,8 @@ impl Governor {
         grant
     }
 
-    fn meter(&self, now: Instant) -> Option<(windshare_relay_access::Issuer, Sample)> {
-        self.usage
-            .reporting_issuer()
-            .map(|issuer| (issuer, Sample::now(now)))
+    fn meter(&self, sample: Sample) -> Option<(windshare_relay_access::Issuer, Sample)> {
+        self.usage.reporting_issuer().map(|issuer| (issuer, sample))
     }
 
     fn collect(&self, emitted: &[(windshare_relay_access::AccountId, u64)]) {
@@ -239,10 +243,10 @@ impl Governor {
 
     fn pump(&self) -> bool {
         let mut state = self.state.lock().expect("governor");
-        let reclassified = state.refresh_classes(&self.access, super::now().unsigned_abs());
-        let now = Instant::now();
-        let preemption = state.pacing.observe_wire(&self.egress, now);
-        let emitted = state.grant_pending(None, now, self.meter(now));
+        let sample = Sample::now(Instant::now());
+        let reclassified = state.refresh_classes(&self.access, sample.utc.as_secs());
+        let preemption = state.pacing.observe_wire(&self.egress, sample.monotonic);
+        let emitted = state.grant_pending(None, sample.monotonic, self.meter(sample));
         let waiting = state.waiting();
         drop(state);
         self.collect(&emitted);

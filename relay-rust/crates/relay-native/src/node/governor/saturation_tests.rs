@@ -182,6 +182,42 @@ fn a_new_account_cannot_start_an_episode_during_another_accounts_handoff() {
 }
 
 #[test]
+fn same_second_inactive_episodes_preserve_threshold_dedup_and_block_handoff_restart() {
+    let start = Instant::now();
+    let mut tracker = Episodes::default();
+    let sample = |ms| Sample {
+        monotonic: start + Duration::from_millis(ms),
+        utc: Duration::from_millis(100_000 + ms),
+    };
+    let a = [1; 16];
+    let b = [2; 16];
+
+    // Accumulate 100ms for `a` (including a zero-elapsed duplicate sample), then pause.
+    let mut emitted = Vec::new();
+    emitted.extend(tracker.observe(sample(0), Pressure::Saturated, &[a]));
+    emitted.extend(tracker.observe(sample(0), Pressure::Saturated, &[a]));
+    for ms in (5..=100).step_by(5) {
+        emitted.extend(tracker.observe(sample(ms), Pressure::Saturated, &[a]));
+    }
+    emitted.extend(tracker.observe(sample(105), Pressure::Idle, &[]));
+    assert_eq!(emitted, []);
+
+    // An inactive account retained in the same second must not reactivate during `b`'s handoff.
+    for ms in (110..=260).step_by(5) {
+        emitted.extend(tracker.observe(sample(ms), Pressure::Saturated, &[b]));
+        emitted.extend(tracker.observe(sample(ms + 2), Pressure::Handoff, &[a, b]));
+    }
+    assert_eq!(emitted, [(b, 100)]);
+
+    // Returning under actual saturation accumulates the remaining 50ms once, without double-billing.
+    emitted.clear();
+    for ms in (270..=500).step_by(5) {
+        emitted.extend(tracker.observe(sample(ms), Pressure::Saturated, &[a]));
+    }
+    assert_eq!(emitted, [(a, 100)]);
+}
+
+#[test]
 fn just_granted_priority_and_bandwidth_limited_writer_handoffs_both_meter() {
     // One-head offers leave only the competing head after a grant. With lookahead,
     // the same writer's successor is selected during the socket handoff. Using a
