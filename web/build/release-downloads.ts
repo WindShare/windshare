@@ -47,7 +47,13 @@ const ARCH_ALIASES: Readonly<Record<string, ReleaseDownloadArch>> = {
 
 const KIND_PRIORITY: Readonly<Record<ReleaseDownloadKind, number>> = { desktop: 0, cli: 1 }
 const PLATFORM_PRIORITY: Readonly<Record<ReleaseDownloadPlatform, number>> = { windows: 0, macos: 1, linux: 2 }
-const ARCH_PRIORITY: Readonly<Record<ReleaseDownloadArch, number>> = { amd64: 0, arm64: 1 }
+// macOS browsers freeze User-Agent as "Intel Mac OS X", hiding CPU architecture;
+// prefer Apple Silicon (arm64) first for macOS while keeping amd64 first elsewhere.
+const PLATFORM_ARCH_PRIORITY: Readonly<Record<ReleaseDownloadPlatform, Readonly<Record<ReleaseDownloadArch, number>>>> = {
+  windows: { amd64: 0, arm64: 1 },
+  macos: { arm64: 0, amd64: 1 },
+  linux: { amd64: 0, arm64: 1 },
+}
 const EXTENSION_PRIORITY: Readonly<Record<string, number>> = {
   msi: 0, exe: 1, msix: 2, dmg: 3, appimage: 4, deb: 5, rpm: 6, zip: 7, 'tar.gz': 8,
 }
@@ -144,7 +150,7 @@ function extractArchiveExtension(lowercaseName: string): string | undefined {
 function compareReleaseAssets(left: ReleaseDownloadAsset, right: ReleaseDownloadAsset): number {
   return (KIND_PRIORITY[left.kind] - KIND_PRIORITY[right.kind])
     || (PLATFORM_PRIORITY[left.platform] - PLATFORM_PRIORITY[right.platform])
-    || (ARCH_PRIORITY[left.arch] - ARCH_PRIORITY[right.arch])
+    || (PLATFORM_ARCH_PRIORITY[left.platform][left.arch] - PLATFORM_ARCH_PRIORITY[right.platform][right.arch])
     || (extensionRank(left.filename) - extensionRank(right.filename))
     || left.filename.localeCompare(right.filename)
 }

@@ -57,6 +57,13 @@ jobs:
       app: all
       ref: ${{ needs.release.outputs.commit_sha }}
 
+  macos-native:
+    name: macOS APFS and portable output certification
+    needs: release
+    uses: ./.github/workflows/native-output.yml
+    with:
+      ref: ${{ needs.release.outputs.commit_sha }}
+
   linux-ext4:
     name: Linux ext4 root artifact and restart certification
     needs: release
@@ -112,55 +119,6 @@ jobs:
           set -euo pipefail
           bash scripts/ci/linux/release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA" linux-ext4 verify
           echo "source_sha256=$(cat "$WINDSHARE_RELEASE_SOURCE_SHA256_FILE")" >> "$GITHUB_OUTPUT"
-
-  linux-binaries:
-    name: Linux release binaries and baseline relay probe
-    needs: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    concurrency:
-      group: release-linux-binaries-${{ needs.release.outputs.version }}
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.release.outputs.commit_sha }}
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Verify exact clean checkout
-        env:
-          EXPECTED_SHA: ${{ needs.release.outputs.commit_sha }}
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test -z "$(git status --porcelain=v1 --untracked-files=all)"
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          check-latest: true
-          cache: false
-      - name: Prepare Rust native relay toolchain
-        run: rustup toolchain install stable --profile minimal
-      - name: Prepare standalone Linux relay build
-        run: |
-          rustup target add --toolchain stable x86_64-unknown-linux-musl
-          sudo apt-get update
-          sudo apt-get install -y musl-tools qemu-user
-      - name: Package Linux release binaries and verified source bundle
-        env:
-          RELEASE_VERSION: ${{ needs.release.outputs.version }}
-          RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
-          WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}/release-assets
-        run: bash scripts/ci/linux/release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA" "" package
-      - name: Reopen the packaged relay database on baseline amd64
-        env:
-          RELEASE_VERSION: ${{ needs.release.outputs.version }}
-        run: python3 scripts/ci/linux/relay-baseline.py "$RUNNER_TEMP/release-assets" "$RELEASE_VERSION"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-linux
-          path: ${{ runner.temp }}/release-assets/*
-          if-no-files-found: error
 
   windows-ntfs:
     name: Windows NTFS root artifact and restart certification
@@ -220,13 +178,13 @@ jobs:
           $digest = (Get-Content -LiteralPath $env:WINDSHARE_RELEASE_SOURCE_SHA256_FILE -Raw).Trim()
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "source_sha256=$digest" -Encoding utf8
 
-  windows-binaries:
-    name: Windows release binaries
+  cli-binaries:
+    name: Multi-platform CLI release binaries
     needs: release
-    runs-on: windows-latest
-    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     concurrency:
-      group: release-windows-binaries-${{ needs.release.outputs.version }}
+      group: release-cli-binaries-${{ needs.release.outputs.version }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
@@ -235,18 +193,50 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: Verify exact clean checkout
-        shell: pwsh
         env:
           EXPECTED_SHA: ${{ needs.release.outputs.commit_sha }}
         run: |
-          $actualSHA = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE -ne 0 -or $actualSHA -cne $env:EXPECTED_SHA) {
-              throw "checkout resolved to $actualSHA instead of $env:EXPECTED_SHA"
-          }
-          $status = @(git status --porcelain=v1 --untracked-files=all)
-          if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0) {
-              throw "release checkout is not clean: $($status -join '; ')"
-          }
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - name: Package multi-platform wind CLI archives and verified source bundle
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
+          WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}/release-assets
+        run: bash scripts/ci/linux/release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA" "" package-cli
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-cli
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+
+  relay-binaries:
+    name: Linux relay binary and baseline probe
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: release-relay-binaries-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.commit_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify exact clean checkout
+        env:
+          EXPECTED_SHA: ${{ needs.release.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
       - uses: actions/setup-go@v7
         with:
           go-version: stable
@@ -254,16 +244,24 @@ jobs:
           cache: false
       - name: Prepare Rust native relay toolchain
         run: rustup toolchain install stable --profile minimal
-      - name: Package Windows release binaries and verified source bundle
-        shell: pwsh
+      - name: Prepare standalone Linux relay build
+        run: |
+          rustup target add --toolchain stable x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y musl-tools qemu-user
+      - name: Package Linux wsrelay archive and verified source bundle
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
           RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
           WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}/release-assets
-        run: ./scripts/ci/windows/release.ps1 -Version $env:RELEASE_VERSION -CommitSHA $env:RELEASE_COMMIT_SHA -Mode package
+        run: bash scripts/ci/linux/release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA" "" package-relay
+      - name: Reopen the packaged relay database on baseline amd64
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+        run: python3 scripts/ci/linux/relay-baseline.py "$RUNNER_TEMP/release-assets" "$RELEASE_VERSION"
       - uses: actions/upload-artifact@v7
         with:
-          name: release-windows
+          name: release-relay
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
 
@@ -272,14 +270,17 @@ jobs:
     needs:
       - release
       - console-bundle
+      - macos-native
       - linux-ext4
-      - linux-binaries
       - windows-ntfs
-      - windows-binaries
+      - cli-binaries
+      - relay-binaries
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     concurrency:
       group: release-publish-${{ needs.release.outputs.version }}
       cancel-in-progress: false
@@ -291,25 +292,72 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: true
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
       - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: ${{ runner.temp }}/verified-release
-      - name: Verify all hosts reconstructed the same source bundle
+      - name: Verify artifacts, assemble unified SHA256SUMS, and render Homebrew formula
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
           ASSET_ROOT: ${{ runner.temp }}/verified-release
+          PUBLISH_ROOT: ${{ runner.temp }}/publish-assets
+          HOMEBREW_FORMULA: ${{ runner.temp }}/homebrew/wind.rb
           LINUX_VERIFY_SHA: ${{ needs.linux-ext4.outputs.source_sha256 }}
           WINDOWS_VERIFY_SHA: ${{ needs.windows-ntfs.outputs.source_sha256 }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          cmp "$ASSET_ROOT/release-linux/windshare-$RELEASE_VERSION-source.zip" \
-              "$ASSET_ROOT/release-windows/windshare-$RELEASE_VERSION-source.zip"
-          (cd "$ASSET_ROOT/release-linux" && sha256sum -c SHA256SUMS-linux-amd64)
-          (cd "$ASSET_ROOT/release-windows" && sha256sum -c SHA256SUMS-windows-amd64)
-          packaged_sha="$(sha256sum "$ASSET_ROOT/release-linux/windshare-$RELEASE_VERSION-source.zip" | cut -d ' ' -f 1)"
+          cmp "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" \
+              "$ASSET_ROOT/release-relay/windshare-$RELEASE_VERSION-source.zip"
+          (cd "$ASSET_ROOT/release-cli" && sha256sum -c SHA256SUMS-cli)
+          (cd "$ASSET_ROOT/release-relay" && sha256sum -c SHA256SUMS-relay-linux-amd64)
+          packaged_sha="$(sha256sum "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" | cut -d ' ' -f 1)"
           test "$packaged_sha" = "$LINUX_VERIFY_SHA"
           test "$packaged_sha" = "$WINDOWS_VERIFY_SHA"
+
+          mkdir -p "$PUBLISH_ROOT"
+          cp -- \
+            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" \
+            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-darwin-arm64.tar.gz" \
+            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-darwin-amd64.tar.gz" \
+            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-linux-amd64.tar.gz" \
+            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-linux-arm64.tar.gz" \
+            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-windows-amd64.zip" \
+            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-windows-arm64.zip" \
+            "$ASSET_ROOT/release-relay/wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz" \
+            "$PUBLISH_ROOT/"
+
+          (
+            cd "$PUBLISH_ROOT"
+            sha256sum \
+              "windshare-$RELEASE_VERSION-darwin-amd64.tar.gz" \
+              "windshare-$RELEASE_VERSION-darwin-arm64.tar.gz" \
+              "windshare-$RELEASE_VERSION-linux-amd64.tar.gz" \
+              "windshare-$RELEASE_VERSION-linux-arm64.tar.gz" \
+              "windshare-$RELEASE_VERSION-source.zip" \
+              "windshare-$RELEASE_VERSION-windows-amd64.zip" \
+              "windshare-$RELEASE_VERSION-windows-arm64.zip" \
+              "wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz" \
+              > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          go run ./scripts/ci/_releaseassets \
+            -mode homebrew \
+            -version "$RELEASE_VERSION" \
+            -repo "$REPOSITORY" \
+            -checksums "$PUBLISH_ROOT/SHA256SUMS" \
+            -out "$HOMEBREW_FORMULA"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: homebrew-formula
+          path: ${{ runner.temp }}/homebrew/wind.rb
+          if-no-files-found: error
       - name: Read the directory from the certified revision
         if: vars.OFFICIAL_NETWORK_ENABLED == 'true'
         env:
@@ -327,6 +375,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
           ASSET_ROOT: ${{ runner.temp }}/verified-release
+          PUBLISH_ROOT: ${{ runner.temp }}/publish-assets
         run: |
           set -euo pipefail
           directory=()
@@ -334,13 +383,77 @@ jobs:
             directory+=("$ASSET_ROOT/windshare-network.json")
           fi
           gh release create "$RELEASE_VERSION" --verify-tag --title "WindShare $RELEASE_VERSION" \
-            --notes 'Includes wind and wsrelay binaries, the complete source bundle with pinned Pion dependencies, and SHA-256 checksums. Follow docs/installation.md inside the bundle for installation and optional first setup.' \
-            "$ASSET_ROOT/release-linux/windshare-$RELEASE_VERSION-source.zip" \
-            "$ASSET_ROOT/release-linux/windshare-$RELEASE_VERSION-linux-amd64.zip" \
-            "$ASSET_ROOT/release-windows/windshare-$RELEASE_VERSION-windows-amd64.zip" \
-            "$ASSET_ROOT/release-linux/SHA256SUMS-linux-amd64" \
-            "$ASSET_ROOT/release-windows/SHA256SUMS-windows-amd64" \
+            --notes 'Includes standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), the standalone Linux wsrelay server archive, the complete source bundle with pinned Pion dependencies, and a unified SHA256SUMS manifest. Follow docs/installation.md for installation.' \
+            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-source.zip" \
+            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-darwin-arm64.tar.gz" \
+            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-darwin-amd64.tar.gz" \
+            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-linux-amd64.tar.gz" \
+            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-linux-arm64.tar.gz" \
+            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-windows-amd64.zip" \
+            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-windows-arm64.zip" \
+            "$PUBLISH_ROOT/wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz" \
+            "$PUBLISH_ROOT/SHA256SUMS" \
             "${directory[@]}"
+      - name: Attest build provenance for published archives
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.tar.gz
+            ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.zip
+            ${{ runner.temp }}/publish-assets/wsrelay-${{ needs.release.outputs.version }}-*.tar.gz
+            ${{ runner.temp }}/publish-assets/SHA256SUMS
+
+  homebrew-tap:
+    name: Update Homebrew tap formula
+    needs: [release, publish]
+    if: vars.HOMEBREW_TAP_REPO != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-homebrew-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - name: Validate Homebrew tap configuration
+        env:
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+          HAS_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAP_REPO" =~ ^[A-Za-z0-9_.-]+/homebrew-[A-Za-z0-9_.-]+$ ]]; then
+            echo "HOMEBREW_TAP_REPO must match <owner>/homebrew-<name> (got: $TAP_REPO)" >&2
+            exit 1
+          fi
+          if [[ "$HAS_TOKEN" != "true" ]]; then
+            echo "Configure HOMEBREW_TAP_TOKEN when HOMEBREW_TAP_REPO is enabled." >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@v8
+        with:
+          name: homebrew-formula
+          path: ${{ runner.temp }}/homebrew
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.HOMEBREW_TAP_REPO }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Commit and push updated wind formula
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          FORMULA_SOURCE: ${{ runner.temp }}/homebrew/wind.rb
+        run: |
+          set -euo pipefail
+          mkdir -p tap/Formula
+          cp -- "$FORMULA_SOURCE" tap/Formula/wind.rb
+          cd tap
+          if git diff --quiet -- Formula/wind.rb && [ -z "$(git ls-files --others --exclude-standard -- Formula/wind.rb)" ]; then
+            echo "Formula/wind.rb is already up to date for $RELEASE_VERSION"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/wind.rb
+          git commit -m "wind: update to $RELEASE_VERSION"
+          git push origin HEAD
 
   official-network:
     needs: [release, publish]

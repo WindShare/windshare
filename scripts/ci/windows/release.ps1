@@ -422,7 +422,7 @@ try {
                 (Join-Path $ciRoot 'release-environment.tests.ps1')
         }
         Invoke-Step 'GOWORK=off go vet release helper' {
-            & $goExecutable vet ./scripts/ci/_sourcebundle
+            & $goExecutable vet ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets
         }
         Invoke-Step 'GOWORK=off go test release helper' {
             & $goExecutable test -count=1 ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets
@@ -515,9 +515,9 @@ try {
     }
     if ($runPackage) {
         $assetsRoot = if ([string]::IsNullOrEmpty($env:WINDSHARE_RELEASE_ASSETS)) { Join-Path $temporaryRoot 'assets' } else { $env:WINDSHARE_RELEASE_ASSETS }
-        Invoke-Step 'build release binaries and preserve verified source bundle' {
+        Invoke-Step 'build CLI release archives and preserve verified source bundle' {
             Set-Location $releaseRepository
-            & $goExecutable run ./scripts/ci/_releaseassets -source $artifactRoot -source-zip $zipPath `
+            & $goExecutable run ./scripts/ci/_releaseassets -kind cli -source $artifactRoot -source-zip $zipPath `
                 -out $assetsRoot -version $Version -commit $CommitSHA
         }
     }

@@ -1,14 +1,14 @@
-"""Check the actual Linux distribution on an x86-64 CPU without optional extensions."""
+"""Check the actual Linux relay distribution on an x86-64 CPU without optional extensions."""
 import asyncio
 import json
 import os
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
-from zipfile import ZipFile
 
 
-async def boot(binary, config, expected_build):
+async def boot(binary, config):
     process = await asyncio.create_subprocess_exec(
         "qemu-x86_64", "-cpu", "qemu64", str(binary), "--config", str(config),
         stdout=asyncio.subprocess.PIPE, env={**os.environ, "TOKIO_WORKER_THREADS": "2"},
@@ -16,12 +16,7 @@ async def boot(binary, config, expected_build):
     try:
         async with asyncio.timeout(30):
             async for line in process.stdout:
-                event = json.loads(line)
-                if event.get("event") == "listening":
-                    if event.get("build") != expected_build:
-                        raise RuntimeError(
-                            f"relay build mismatch: got {event.get('build')!r}, want {expected_build!r}"
-                        )
+                if json.loads(line).get("event") == "listening":
                     break
             else:
                 raise RuntimeError(f"relay exited before readiness ({await process.wait()})")
@@ -38,16 +33,13 @@ async def verify(assets, version):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         binary = root / "wsrelay"
-        with ZipFile(assets / f"windshare-{version}-linux-amd64.zip") as release:
-            binary.write_bytes(release.read(f"windshare-{version}/wsrelay"))
-            version_lines = [
-                line.strip()
-                for line in release.read(f"windshare-{version}/VERSION").decode("utf-8").splitlines()
-                if line.strip()
-            ]
-        if len(version_lines) != 2 or version_lines[0] != version:
-            raise RuntimeError(f"unexpected VERSION contents: {version_lines!r}")
-        expected_build = {"release": version_lines[0], "commit": version_lines[1]}
+        archive_path = assets / f"wsrelay-{version}-linux-amd64.tar.gz"
+        member_name = f"wsrelay-{version}/wsrelay"
+        with tarfile.open(archive_path, "r:gz") as release:
+            extracted = release.extractfile(member_name)
+            if extracted is None:
+                raise RuntimeError(f"{archive_path} is missing {member_name}")
+            binary.write_bytes(extracted.read())
         binary.chmod(0o700)
         config = root / "node.json"
         config.write_text(json.dumps({
@@ -56,9 +48,9 @@ async def verify(assets, version):
             "stun": {"udp_addresses": [], "admin_address": None},
             "node": {"services": {"relay": True, "stun": False}},
         }), encoding="utf-8")
-        await boot(binary, config, expected_build)
+        await boot(binary, config)
         # Opening an existing SQLite B-tree executes code skipped by --help and first startup.
-        await boot(binary, config, expected_build)
+        await boot(binary, config)
 
 
 if __name__ == "__main__":

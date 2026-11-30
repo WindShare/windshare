@@ -81,9 +81,42 @@ describe('build release downloads manifest', () => {
 
   it('rejects non-client artifacts and unsafe filenames', () => {
     expect(parseReleaseDownloadAsset('v0.1.3', 'windshare-v0.1.3-source.zip')).toBeUndefined()
+    expect(parseReleaseDownloadAsset('v0.1.3', 'wsrelay-v0.1.3-linux-amd64.tar.gz')).toBeUndefined()
+    expect(parseReleaseDownloadAsset('v0.1.3', 'SHA256SUMS')).toBeUndefined()
     expect(parseReleaseDownloadAsset('v0.1.3', 'windshare-v0.1.3-windows-amd64.zip.sha256')).toBeUndefined()
     expect(parseReleaseDownloadAsset('v0.1.3', '../windshare-v0.1.3-windows-amd64.zip')).toBeUndefined()
     expect(parseReleaseDownloadAsset('v0.1.3', 'windshare-v0.1.4-windows-amd64.zip')).toBeUndefined()
+  })
+
+  it('orders Apple Silicon before Intel on macOS and recommends arm64 when macOS UA omits arch', () => {
+    const manifest = collectReleaseDownloads('v0.2.0', [
+      'SHA256SUMS',
+      'wsrelay-v0.2.0-linux-amd64.tar.gz',
+      'windshare-v0.2.0-source.zip',
+      'windshare-v0.2.0-darwin-amd64.tar.gz',
+      'windshare-v0.2.0-darwin-arm64.tar.gz',
+      'windshare-v0.2.0-linux-arm64.tar.gz',
+      'windshare-v0.2.0-linux-amd64.tar.gz',
+      'windshare-v0.2.0-windows-arm64.zip',
+      'windshare-v0.2.0-windows-amd64.zip',
+    ])
+    expect(manifest.assets.map(asset => asset.filename)).toEqual([
+      'windshare-v0.2.0-windows-amd64.zip',
+      'windshare-v0.2.0-windows-arm64.zip',
+      'windshare-v0.2.0-darwin-arm64.tar.gz',
+      'windshare-v0.2.0-darwin-amd64.tar.gz',
+      'windshare-v0.2.0-linux-amd64.tar.gz',
+      'windshare-v0.2.0-linux-arm64.tar.gz',
+    ])
+    const macBrowser = detectVisitorEnvironment({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36',
+      platform: 'MacIntel',
+    })
+    expect(macBrowser).toEqual({ platform: 'macos', arch: undefined })
+    expect(selectRecommendedAsset(manifest, macBrowser, {
+      preferredKind: 'desktop',
+      allowOtherKind: true,
+    })?.filename).toBe('windshare-v0.2.0-darwin-arm64.tar.gz')
   })
 })
 

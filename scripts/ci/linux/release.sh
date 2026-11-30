@@ -14,7 +14,7 @@ if ! command -v go >/dev/null 2>&1; then
 fi
 source scripts/ci/release-checkout.sh
 if [ "$#" -lt 2 ] || [ "$#" -gt 4 ]; then
-  echo "usage: scripts/ci/linux/release.sh <version> <commit-sha> [linux-ext4] [all|verify|package]" >&2
+  echo "usage: scripts/ci/linux/release.sh <version> <commit-sha> [linux-ext4] [all|verify|package|package-cli|package-relay]" >&2
   exit 2
 fi
 release_version="$1"
@@ -26,7 +26,7 @@ if [[ ! "$release_commit" =~ ^[0-9a-f]{40}$ ]]; then
   exit 2
 fi
 case "$release_mode" in
-  all|verify|package) ;;
+  all|verify|package|package-cli|package-relay) ;;
   *)
     echo "unsupported POSIX release mode: $release_mode" >&2
     exit 2
@@ -35,12 +35,29 @@ esac
 
 run_verify=false
 run_package=false
-if [ "$release_mode" = "all" ] || [ "$release_mode" = "verify" ]; then
-  run_verify=true
-fi
-if [ "$release_mode" = "all" ] || [ "$release_mode" = "package" ]; then
-  run_package=true
-fi
+package_kind="all"
+case "$release_mode" in
+  all)
+    run_verify=true
+    run_package=true
+    package_kind="all"
+    ;;
+  verify)
+    run_verify=true
+    ;;
+  package)
+    run_package=true
+    package_kind="all"
+    ;;
+  package-cli)
+    run_package=true
+    package_kind="cli"
+    ;;
+  package-relay)
+    run_package=true
+    package_kind="relay"
+    ;;
+esac
 
 govulncheck_executable=""
 if [ "$run_verify" = true ]; then
@@ -56,7 +73,7 @@ WINDSHARE_GO_EXECUTABLE="$(command -v go)"
 export WINDSHARE_GO_EXECUTABLE
 
 host_kernel="$(uname -s)"
-if [ "$release_mode" = "package" ]; then
+if [ "$run_verify" = false ]; then
   if [ -n "$native_profile" ]; then
     echo "POSIX release package mode does not execute native certification profiles" >&2
     exit 2
@@ -148,7 +165,7 @@ if [ "$run_verify" = true ]; then
   bash scripts/ci/release-environment.tests.sh
 
   echo "-- GOWORK=off go vet release helper"
-  go vet ./scripts/ci/_sourcebundle
+  go vet ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets
   echo "-- GOWORK=off go test release helper"
   go test -count=1 ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets
   # Helper tests are allowed to execute code, so re-prove the verifier checkout
@@ -257,7 +274,7 @@ if [ "$run_package" = true ]; then
   assets_root="${WINDSHARE_RELEASE_ASSETS:-$temporary_root/assets}"
   (
     cd "$release_repository"
-    go run ./scripts/ci/_releaseassets -source "$artifact_root" -source-zip "$zip_path" \
+    go run ./scripts/ci/_releaseassets -kind "$package_kind" -source "$artifact_root" -source-zip "$zip_path" \
       -out "$assets_root" -version "$release_version" -commit "$release_commit"
   )
 fi

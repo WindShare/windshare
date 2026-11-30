@@ -10,6 +10,7 @@ import (
 func TestNativeReleaseSelectsStandaloneTargets(t *testing.T) {
 	for _, platform := range []struct{ os, arch, target string }{
 		{"linux", "amd64", "x86_64-unknown-linux-musl"},
+		{"linux", "arm64", "aarch64-unknown-linux-musl"},
 		{"windows", "amd64", "x86_64-pc-windows-msvc"},
 	} {
 		target, err := nativeReleaseTarget(platform.os, platform.arch)
@@ -20,26 +21,26 @@ func TestNativeReleaseSelectsStandaloneTargets(t *testing.T) {
 	if _, err := nativeReleaseTarget("linux", "unsupported"); err == nil {
 		t.Fatal("unsupported distribution target accepted")
 	}
-	const sampleCommit = "0123456789abcdef0123456789abcdef01234567"
 	environment := nativeReleaseEnvironment([]string{
 		"PATH=tools", "CARGO_HOME=registry", "RUSTFLAGS=ambient",
 		"CARGO_ENCODED_RUSTFLAGS=ambient", "CARGO_BUILD_TARGET=ambient", "CARGO_TARGET_DIR=ambient",
-		"WINDSHARE_BUILD_RELEASE=ambient", "WINDSHARE_BUILD_COMMIT=ambient", "WINDSHARE_BUILD_DIRTY=true",
-		"WINDSHARE_RESOLVED_BUILD_RELEASE=ambient", "WINDSHARE_RESOLVED_BUILD_COMMIT=ambient", "WINDSHARE_RESOLVED_BUILD_DIRTY=true",
 		"CFLAGS=-march=ambient", "TARGET_CFLAGS=-mbmi", "CXXFLAGS_x86_64-unknown-linux-musl=-march=ambient",
-	}, linuxRelayTarget, "v0.1.7", sampleCommit)
+	}, linuxAMD64RelayTarget)
 	joined := strings.Join(environment, "\n")
 	if strings.Contains(joined, "ambient") || !strings.Contains(joined, "PATH=tools") ||
 		!strings.Contains(joined, "CARGO_HOME=registry") || !strings.Contains(joined, "+crt-static") ||
+		!strings.Contains(joined, "target-cpu=x86-64") ||
 		strings.Contains(joined, "-mbmi") || !strings.Contains(joined, "CFLAGS="+linuxBaselineCFlags) ||
-		!strings.Contains(joined, "CXXFLAGS="+linuxBaselineCFlags) ||
-		!strings.Contains(joined, "WINDSHARE_BUILD_RELEASE=v0.1.7") ||
-		!strings.Contains(joined, "WINDSHARE_BUILD_COMMIT="+sampleCommit) ||
-		!strings.Contains(joined, "WINDSHARE_BUILD_DIRTY=false") {
+		!strings.Contains(joined, "CXXFLAGS="+linuxBaselineCFlags) {
 		t.Fatalf("release build inherited target or flag overrides: %q", environment)
 	}
-	if got := expectedNativeRelayVersion("v0.1.7", sampleCommit); got != "wsrelay v0.1.7 ("+sampleCommit+")" {
-		t.Fatalf("expectedNativeRelayVersion = %q", got)
+
+	armEnv := strings.Join(nativeReleaseEnvironment([]string{
+		"PATH=tools", "CFLAGS_aarch64-unknown-linux-musl=-march=ambient", "RUSTFLAGS=ambient",
+	}, linuxARM64RelayTarget), "\n")
+	if strings.Contains(armEnv, "ambient") || strings.Contains(armEnv, "target-cpu=x86-64") ||
+		!strings.Contains(armEnv, "RUSTFLAGS=-C target-feature=+crt-static") {
+		t.Fatalf("arm64 release env unexpected: %q", armEnv)
 	}
 }
 

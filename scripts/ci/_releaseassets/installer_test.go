@@ -159,7 +159,7 @@ func runInstallerFixture(t *testing.T, platform installerPlatform, source, desti
 	}
 	command := exec.CommandContext(ctx, platform.shell, arguments...)
 	command.Dir = source
-	command.Env = buildEnvironment()
+	command.Env = buildEnvironment(runtime.GOOS, runtime.GOARCH)
 	// A source installer must explicitly isolate itself from an ambient workspace.
 	command.Env = append(command.Env, "GOWORK="+filepath.Join(source, "nonexistent.work"))
 	return command.CombinedOutput()
