@@ -44,7 +44,7 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 - New relays are enabled while a slot is free. `relay community off` keeps the official network available in automatic mode. `relay list` shows the shared CLI and desktop settings.
 - `relay cancel` abandons an unfinished enrollment and revokes its issued credential; it fails when nothing is pending for that relay.
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`).
-- Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
+- Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG_FILE`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
 
 ```json
 {

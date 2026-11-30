@@ -324,7 +324,7 @@ impl Desktop {
         let feedback = self.network_ui.inline_feedback(session.model(cx))?;
         let (message, tone) = match feedback {
             Ok(label) => (locale.text(label).to_owned(), Tone::Mint),
-            Err(error) => (error, Tone::Rose),
+            Err(error) => (locale.failure_message(&error), Tone::Rose),
         };
         Some(theme.caption(message).text_color(tone.text(theme)))
     }

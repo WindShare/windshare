@@ -134,4 +134,40 @@ describe('delivery evidence and allocation', () => {
     const selected = new ContentAllocation().select([work], [cold], 0, () => true)
     expect(selected.kind === 'dispatch' && selected.assignment.lane).toBe(cold)
   })
+
+  it('tracks wire completion separately from payload budget and refreshes liveness on trailing framing bytes', () => {
+    let now = 0
+    const receive = new BlockReceiveWindow(() => now)
+    const first = receive.tryAcquire(MIB)!
+    now = 100
+    first.receive(MIB)
+    expect(first.progress()).toMatchObject({ remainingBytes: 0, completed: false, silentMilliseconds: 0 })
+    expect(receive.unfinishedBytes).toBe(0)
+
+    now = 160
+    expect(first.progress().silentMilliseconds).toBe(60)
+    first.receive(128)
+    expect(first.progress()).toMatchObject({ remainingBytes: 0, completed: false, silentMilliseconds: 0 })
+    expect(receive.unfinishedBytes).toBe(0)
+
+    now = 210
+    first.complete()
+    expect(first.progress()).toMatchObject({ remainingBytes: 0, completed: true, silentMilliseconds: 50 })
+    now = 260
+    first.receive(128)
+    expect(first.progress()).toMatchObject({ remainingBytes: 0, completed: true, silentMilliseconds: 100 })
+    first.close()
+
+    const unfragmented = receive.tryAcquire(MIB)!
+    now = 360
+    unfragmented.complete()
+    expect(unfragmented.progress()).toMatchObject({ remainingBytes: 0, completed: true, silentMilliseconds: 0 })
+    expect(receive.unfinishedBytes).toBe(0)
+    unfragmented.close()
+
+    const aborted = receive.tryAcquire(MIB)!
+    expect(aborted.progress().completed).toBe(false)
+    aborted.close()
+    expect(aborted.progress().completed).toBe(true)
+  })
 })

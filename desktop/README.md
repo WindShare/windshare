@@ -2,7 +2,7 @@
 
 > This page outlines the desktop application's shape and vocabulary. The code under [`crates/`](crates/) and [`host/desktop/`](../host/desktop/) is the source of truth for specifics.
 
-Native GPUI client (`windshare`) that shares local files and folders through the Go engine and saved CLI settings (`WINDSHARE_CONFIG`). Default runs and `--preview` share one UI: default runs enable `Share files`, `My shares`, and `Preferences`, while `--preview` also unlocks sample `Receive files`, `Transfers`, `Components`, and `SuperShare` views backed by local fixtures.
+Native GPUI client (`windshare`) that shares local files and folders through the Go engine and saved CLI settings (`WINDSHARE_CONFIG_FILE`). Default runs and `--preview` share one UI: default runs enable `Share files`, `My shares`, and `Preferences`, while `--preview` also unlocks sample `Receive files`, `Transfers`, `Components`, and `SuperShare` views backed by local fixtures.
 
 ## Build and run
 

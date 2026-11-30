@@ -53,7 +53,7 @@ fn observe_active_setup_adopts_pending_global_setup_before_running_arrives() {
     assert!(settings_visible_setup(&failed.setup).is_none());
     assert!(matches!(
         state.inline_feedback(&failed),
-        Some(Err(ref message)) if message == "relay unreachable"
+        Some(Err(ref error)) if error.message == "relay unreachable"
     ));
 
     // A pending global setup that succeeds also surfaces inline completion feedback.
@@ -206,7 +206,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     };
     assert!(matches!(
         state.inline_feedback(&local_reject),
-        Some(Err(ref message)) if message == "WindShare is closing"
+        Some(Err(ref error)) if error.message == "WindShare is closing"
     ));
 }
 

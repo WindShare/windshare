@@ -21,6 +21,7 @@ fn account_view(account: &str, state: AccountState) -> AccountView {
         reset_local: String::new(),
         nickname_change_local: String::new(),
         operation: None,
+        config_failure: None,
     }
 }
 

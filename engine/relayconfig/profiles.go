@@ -31,6 +31,21 @@ const (
 	Selected  = "selected"
 )
 
+var (
+	// ErrRelayIdentityChanged reports that an enrolled relay advertised a
+	// different node identity than the saved credential expects.
+	ErrRelayIdentityChanged = errors.New("enrolled relay identity changed")
+	// ErrProfileLimitReached reports that the saved profile table is full.
+	ErrProfileLimitReached = fmt.Errorf("limit of %d relay profiles reached", MaximumProfiles)
+	// ErrInvalidPreference reports an invalid interactive relay preference edit.
+	ErrInvalidPreference = errors.New("invalid sharing preference")
+)
+
+type preferenceError struct{ message string }
+
+func (err preferenceError) Error() string        { return err.message }
+func (err preferenceError) Is(target error) bool { return target == ErrInvalidPreference }
+
 func matches(a, b string) bool {
 	left, err := v2.NormalizeRelayEndpoint(a)
 	right, other := v2.NormalizeRelayEndpoint(b)
@@ -78,7 +93,7 @@ func (c Config) RefreshMetadata(p relayprofile.Candidate) (Config, error) {
 	if i := c.profileIndex(p.PublicURL); i >= 0 {
 		previous := c.Profiles[i]
 		if previous.Node.NodeKey != "" && p.Node.NodeKey != previous.Node.NodeKey && previous.AccessKey != "" {
-			return Config{}, fmt.Errorf("%w: enrolled relay identity changed", ErrConfig)
+			return Config{}, ErrRelayIdentityChanged
 		}
 		p.AccessKey, p.Role = previous.AccessKey, previous.Role
 	}
@@ -95,7 +110,7 @@ func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
 	c.Profiles = slices.Clone(c.Profiles)
 	if index < 0 {
 		if len(c.Profiles) >= MaximumProfiles {
-			return Config{}, fmt.Errorf("%w: limit of %d relay profiles reached", ErrConfig, MaximumProfiles)
+			return Config{}, ErrProfileLimitReached
 		}
 		c.Profiles = append(c.Profiles, p)
 		// Newly added profiles start enabled whenever a slot is available,
@@ -116,7 +131,7 @@ func (c *Config) SetMode(mode string) error {
 	case Selected:
 		c.ConfiguredOnly = true
 	default:
-		return errors.New("choose automatic or selected relay mode")
+		return preferenceError{message: "choose automatic or selected relay mode"}
 	}
 	return nil
 }
@@ -124,13 +139,13 @@ func (c *Config) SetMode(mode string) error {
 func (c *Config) SetEnabled(address string, enabled bool) error {
 	index := c.profileIndex(address)
 	if index < 0 {
-		return errors.New("relay is not saved")
+		return preferenceError{message: "relay is not saved"}
 	}
 	active := c.enabledIndex(address)
 	switch {
 	case enabled && active < 0:
 		if len(c.ActiveRelays) >= relayprofile.MaximumEndpoints {
-			return fmt.Errorf("select at most %d relays", relayprofile.MaximumEndpoints)
+			return preferenceError{message: fmt.Sprintf("select at most %d relays", relayprofile.MaximumEndpoints)}
 		}
 		c.ActiveRelays = append(slices.Clone(c.ActiveRelays), c.Profiles[index].PublicURL)
 	case !enabled && active >= 0:
@@ -142,7 +157,7 @@ func (c *Config) SetEnabled(address string, enabled bool) error {
 func (c *Config) RemoveRelay(address string) error {
 	index := c.profileIndex(address)
 	if index < 0 {
-		return errors.New("relay is not saved")
+		return preferenceError{message: "relay is not saved"}
 	}
 	c.Profiles = slices.Delete(slices.Clone(c.Profiles), index, index+1)
 	if active := c.enabledIndex(address); active >= 0 {
@@ -165,7 +180,7 @@ func (e PreferenceEdit) Apply(c *Config) error {
 			c.CommunityNodes = &enabled
 			return nil
 		default:
-			return errors.New("choose on or off for community nodes")
+			return preferenceError{message: "choose on or off for community nodes"}
 		}
 	case "mode":
 		return c.SetMode(e.Value)
@@ -182,6 +197,6 @@ func (e PreferenceEdit) Apply(c *Config) error {
 		c.FrontURL = e.Value
 		return nil
 	default:
-		return errors.New("unknown sharing preference")
+		return preferenceError{message: "unknown sharing preference"}
 	}
 }

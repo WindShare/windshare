@@ -1,11 +1,13 @@
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
-    model::{Action, Share},
+    model::{Action, Share, ShareError},
 };
 use gpui::{Div, prelude::*, px};
 use std::time::{Duration, SystemTime};
-use windshare_host::{AccountState, BlockingReason, CreationBlock, RecoveryAction};
+use windshare_host::{
+    AccountState, AccountView, BlockingReason, ConfigFailureKind, CreationBlock, RecoveryAction,
+};
 use windshare_ui::{ButtonStyle, Icon, Theme, column, row};
 
 const BLOCKED_CARD_WIDTH: f32 = 560.;
@@ -61,7 +63,7 @@ impl Desktop {
         let official = matches!(authorization, windshare_host::ShareAuthorization::Official);
         let account = self.account_view(cx).filter(|_| official);
         if let Some(view) = account.filter(|view| view.status.state == AccountState::StorageError) {
-            return Self::account_storage_error_share(theme, share, &view.status.reason, cx);
+            return Self::account_storage_error_share(theme, share, view, cx);
         }
         let (label, action) = match (official, account) {
             (_, Some(view)) => (
@@ -120,10 +122,14 @@ impl Desktop {
     fn account_storage_error_share(
         theme: Theme,
         share: &Share,
-        reason: &str,
+        view: &AccountView,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
+        let empty_env = view
+            .config_failure
+            .as_deref()
+            .is_some_and(|failure| failure.kind == ConfigFailureKind::EmptyEnvPath);
         let mut card = theme
             .card()
             .w_full()
@@ -131,42 +137,47 @@ impl Desktop {
             .p(px(28.))
             .gap(px(20.))
             .child(theme.heading(locale.text(Text::SetupNeedsAttention), 24.))
-            .child(theme.label(share.name.clone(), 16.))
-            .child(theme.caption(locale.text(Text::OfficialAccountStorageError)));
-        if !reason.is_empty() {
-            card = card.child(theme.caption(reason.to_owned()));
+            .child(theme.label(share.name.clone(), 16.));
+        if let Some(failure) = view.config_failure.as_deref() {
+            card = card.child(theme.caption(locale.config_failure_error(failure)));
+        } else {
+            card = card.child(theme.caption(locale.text(Text::OfficialAccountStorageError)));
+            if !view.status.reason.is_empty() {
+                card = card.child(theme.caption(view.status.reason.clone()));
+            }
         }
-        column().w_full().items_center().py(px(24.)).child(
-            card.child(
-                row()
-                    .gap(px(10.))
-                    .flex_wrap()
-                    .child(Self::button(
-                        "other-relays",
-                        locale.text(Text::ChooseRelays),
-                        Icon::Sliders,
-                        ButtonStyle::Primary,
-                        Action::ChooseShareRelays(share.id),
-                        cx,
-                    ))
-                    .child(Self::button(
-                        "reload-account",
-                        locale.text(Text::RetryConnection),
-                        Icon::Refresh,
-                        ButtonStyle::Secondary,
-                        Action::ReloadAccountSelection,
-                        cx,
-                    ))
-                    .child(Self::button(
-                        "cancel-authorization",
-                        locale.text(Text::Cancel),
-                        Icon::Close,
-                        ButtonStyle::Quiet,
-                        Action::StopShare(share.id),
-                        cx,
-                    )),
-            ),
-        )
+        let mut actions = row().gap(px(10.)).flex_wrap();
+        if !empty_env {
+            actions = actions
+                .child(Self::button(
+                    "other-relays",
+                    locale.text(Text::ChooseRelays),
+                    Icon::Sliders,
+                    ButtonStyle::Primary,
+                    Action::ChooseShareRelays(share.id),
+                    cx,
+                ))
+                .child(Self::button(
+                    "reload-account",
+                    locale.text(Text::RetryConnection),
+                    Icon::Refresh,
+                    ButtonStyle::Secondary,
+                    Action::ReloadAccountSelection,
+                    cx,
+                ));
+        }
+        column()
+            .w_full()
+            .items_center()
+            .py(px(24.))
+            .child(card.child(actions.child(Self::button(
+                "cancel-authorization",
+                locale.text(Text::Cancel),
+                Icon::Close,
+                ButtonStyle::Quiet,
+                Action::StopShare(share.id),
+                cx,
+            ))))
     }
 
     pub fn blocked_share(
@@ -195,12 +206,40 @@ impl Desktop {
                 Text::DirectoryUnavailable
             }
         };
-        let continuation = match blocking.recovery {
-            RecoveryAction::Retry => Some((Text::RetryConnection, Action::ResumeShare(share.id))),
-            RecoveryAction::RepairSettings => {
-                Some((Text::RetryConnection, Action::UseSavedSettings(share.id)))
+        let config_kind = match share.error() {
+            Some(ShareError::Config(config))
+                if blocking.recovery == RecoveryAction::RepairSettings =>
+            {
+                Some(config.kind)
             }
             _ => None,
+        };
+        let empty_env = config_kind == Some(ConfigFailureKind::EmptyEnvPath);
+        // Path-shape and pending-commit failures cannot be resolved through the
+        // relay/frontend form, so omit the dead-end "Choose relays" button and
+        // generic "repair the settings file" prefix while keeping Retry available
+        // once the user fixes the filesystem outside WindShare.
+        let unconfigurable_settings = matches!(
+            config_kind,
+            Some(
+                ConfigFailureKind::EmptyEnvPath
+                    | ConfigFailureKind::NotRegularFile
+                    | ConfigFailureKind::ParentNotDirectory
+                    | ConfigFailureKind::CorruptCommit
+            )
+        );
+        let continuation = if empty_env {
+            None
+        } else {
+            match blocking.recovery {
+                RecoveryAction::Retry => {
+                    Some((Text::RetryConnection, Action::ResumeShare(share.id)))
+                }
+                RecoveryAction::RepairSettings => {
+                    Some((Text::RetryConnection, Action::UseSavedSettings(share.id)))
+                }
+                _ => None,
+            }
         };
         let cooling_down = retry_deadline(blocking).is_some_and(|at| at > SystemTime::now());
         let mut card = theme
@@ -210,8 +249,10 @@ impl Desktop {
             .p(px(28.))
             .gap(px(20.))
             .child(theme.heading(locale.text(share.status().0), 24.))
-            .child(theme.label(share.name.clone(), 16.))
-            .child(theme.caption(locale.text(message)));
+            .child(theme.label(share.name.clone(), 16.));
+        if !unconfigurable_settings {
+            card = card.child(theme.caption(locale.text(message)));
+        }
         if cooling_down && let Some(at) = blocking.retry_at_ms {
             card = card.child(theme.caption(retry_time(locale, at)));
         }
@@ -234,31 +275,30 @@ impl Desktop {
                 .disabled(cooling_down || self.runtime.selection_disabled(cx)),
             );
         }
-        let (configure_label, configure_icon) =
-            if blocking.reason == BlockingReason::FrontendRequired {
-                (Text::SetReceiverSite, Icon::Link)
-            } else {
-                (Text::ChooseRelays, Icon::Settings)
-            };
-        card = card.child(
-            actions
-                .child(Self::button(
-                    "configure-relay",
-                    locale.text(configure_label),
-                    configure_icon,
-                    ButtonStyle::Secondary,
-                    Action::ConfigureShare(share.id),
-                    cx,
-                ))
-                .child(Self::button(
-                    "cancel-blocked-share",
-                    locale.text(Text::Cancel),
-                    Icon::Close,
-                    ButtonStyle::Quiet,
-                    Action::ResetShare,
-                    cx,
-                )),
-        );
+        if !unconfigurable_settings {
+            let (configure_label, configure_icon) =
+                if blocking.reason == BlockingReason::FrontendRequired {
+                    (Text::SetReceiverSite, Icon::Link)
+                } else {
+                    (Text::ChooseRelays, Icon::Settings)
+                };
+            actions = actions.child(Self::button(
+                "configure-relay",
+                locale.text(configure_label),
+                configure_icon,
+                ButtonStyle::Secondary,
+                Action::ConfigureShare(share.id),
+                cx,
+            ));
+        }
+        card = card.child(actions.child(Self::button(
+            "cancel-blocked-share",
+            locale.text(Text::Cancel),
+            Icon::Close,
+            ButtonStyle::Quiet,
+            Action::ResetShare,
+            cx,
+        )));
         column().w_full().items_center().py(px(24.)).child(card)
     }
 }

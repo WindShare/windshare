@@ -1,0 +1,488 @@
+use super::{Language, formatting::sanitize_display_text};
+use std::fmt::Write as _;
+use windshare_host::{
+    ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
+    Failure,
+};
+
+const CONFIG_FILE_ENV: &str = "WINDSHARE_CONFIG_FILE";
+const DEFAULT_MAX_CONFIG_KIB: &str = "64";
+const MAX_PORT: u16 = 65535;
+
+impl Language {
+    pub fn failure_message(self, failure: &Failure) -> String {
+        failure.config_failure.as_deref().map_or_else(
+            || failure.message.clone(),
+            |config| self.config_failure_error(config),
+        )
+    }
+
+    pub fn config_failure_error(self, error: &ConfigFailure) -> String {
+        if error.kind == ConfigFailureKind::EmptyEnvPath {
+            return match self {
+                Self::English => format!(
+                    "{CONFIG_FILE_ENV} is set but empty. Set it to a configuration file path or unset it, then restart WindShare."
+                ),
+                Self::SimplifiedChinese => format!(
+                    "环境变量 {CONFIG_FILE_ENV} 已设置但为空。请将其指向配置文件路径或取消设置，然后重启 WindShare。"
+                ),
+            };
+        }
+        let from_env = error.origin == ConfigPathOrigin::Environment;
+        let mut text = self.config_failure_headline(error, from_env);
+        if let Some(path) = error
+            .path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .map(sanitize_display_text)
+        {
+            match self {
+                Self::English => {
+                    let _ = write!(text, ": {path}");
+                }
+                Self::SimplifiedChinese => {
+                    let _ = write!(text, "：{path}");
+                }
+            }
+        }
+        if let Some(reason) = error.reason
+            && let Some(guidance) = self.config_failure_reason_sentence(
+                reason,
+                error.reason_arg.as_deref().filter(|arg| !arg.is_empty()),
+            )
+        {
+            match self {
+                Self::English => {
+                    let _ = write!(text, ". {guidance}");
+                }
+                Self::SimplifiedChinese => {
+                    let _ = write!(text, "。{guidance}");
+                }
+            }
+        }
+        text
+    }
+
+    fn config_failure_headline(self, error: &ConfigFailure, from_env: bool) -> String {
+        let mut summary = match error.kind {
+            ConfigFailureKind::RepeatedMember => self.repeated_member_summary(error, from_env),
+            ConfigFailureKind::Oversized => {
+                let limit = error
+                    .reason_arg
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(DEFAULT_MAX_CONFIG_KIB);
+                self.oversized_summary(error.operation, from_env, limit)
+            }
+            _ => self.config_failure_summary(error.operation, error.kind, from_env),
+        };
+        if error.kind != ConfigFailureKind::RepeatedMember
+            && let Some(field) = error
+                .field
+                .as_deref()
+                .filter(|field| !field.is_empty())
+                .map(sanitize_display_text)
+        {
+            match self {
+                Self::English => {
+                    let _ = write!(summary, " ({field})");
+                }
+                Self::SimplifiedChinese => {
+                    let _ = write!(summary, "（{field}）");
+                }
+            }
+        }
+        summary
+    }
+
+    fn oversized_summary(self, op: ConfigAccessOp, from_env: bool, limit: &str) -> String {
+        let limit = sanitize_display_text(limit);
+        match (self, op, from_env) {
+            (Self::English, ConfigAccessOp::Save, true) => {
+                format!("Updated configuration exceeds the {limit} KiB limit for {CONFIG_FILE_ENV}")
+            }
+            (Self::English, ConfigAccessOp::Save, false) => {
+                format!("Updated configuration exceeds the {limit} KiB limit")
+            }
+            (Self::English, ConfigAccessOp::Load, true) => {
+                format!("Configuration file from {CONFIG_FILE_ENV} exceeds the {limit} KiB limit")
+            }
+            (Self::English, ConfigAccessOp::Load, false) => {
+                format!("Configuration file exceeds the {limit} KiB limit")
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Save, true) => {
+                format!("更新后的配置超过 {limit} KiB 限制（{CONFIG_FILE_ENV}）")
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Save, false) => {
+                format!("更新后的配置超过 {limit} KiB 限制")
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Load, true) => {
+                format!("{CONFIG_FILE_ENV} 指定的配置文件超过 {limit} KiB 限制")
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Load, false) => {
+                format!("配置文件超过 {limit} KiB 限制")
+            }
+        }
+    }
+
+    fn repeated_member_summary(self, error: &ConfigFailure, from_env: bool) -> String {
+        let member = error
+            .member
+            .as_deref()
+            .filter(|member| !member.is_empty())
+            .map(sanitize_display_text);
+        let location = error
+            .field
+            .as_deref()
+            .filter(|field| !field.is_empty())
+            .map(sanitize_display_text);
+        let case_note = error.reason == Some(ConfigFailureReason::RepeatedCaseInsensitive);
+        let mut text = match (self, from_env, member, location) {
+            (Self::English, true, Some(member), Some(location)) => format!(
+                "Configuration file from {CONFIG_FILE_ENV} contains duplicate key “{member}” in {location}"
+            ),
+            (Self::English, false, Some(member), Some(location)) => {
+                format!("Configuration file contains duplicate key “{member}” in {location}")
+            }
+            (Self::English, true, Some(member), None) => {
+                format!(
+                    "Configuration file from {CONFIG_FILE_ENV} contains duplicate key “{member}”"
+                )
+            }
+            (Self::English, false, Some(member), None) => {
+                format!("Configuration file contains duplicate key “{member}”")
+            }
+            (Self::English, true, None, _) => {
+                format!("Configuration file from {CONFIG_FILE_ENV} contains duplicate keys")
+            }
+            (Self::English, false, None, _) => "Configuration file contains duplicate keys".into(),
+            (Self::SimplifiedChinese, true, Some(member), Some(location)) => {
+                format!("{CONFIG_FILE_ENV} 指定的配置文件在 {location} 中包含重复字段“{member}”")
+            }
+            (Self::SimplifiedChinese, false, Some(member), Some(location)) => {
+                format!("配置文件在 {location} 中包含重复字段“{member}”")
+            }
+            (Self::SimplifiedChinese, true, Some(member), None) => {
+                format!("{CONFIG_FILE_ENV} 指定的配置文件包含重复字段“{member}”")
+            }
+            (Self::SimplifiedChinese, false, Some(member), None) => {
+                format!("配置文件包含重复字段“{member}”")
+            }
+            (Self::SimplifiedChinese, true, None, _) => {
+                format!("{CONFIG_FILE_ENV} 指定的配置文件包含重复字段")
+            }
+            (Self::SimplifiedChinese, false, None, _) => "配置文件包含重复字段".into(),
+        };
+        if case_note {
+            match self {
+                Self::English => text.push_str(" (key names are case-insensitive)"),
+                Self::SimplifiedChinese => text.push_str("（字段名不区分大小写）"),
+            }
+        }
+        text
+    }
+
+    fn config_failure_summary(
+        self,
+        op: ConfigAccessOp,
+        kind: ConfigFailureKind,
+        from_env: bool,
+    ) -> String {
+        match (self, op, kind, from_env) {
+            (Self::English, ConfigAccessOp::Save, ConfigFailureKind::NotFound, true) => {
+                format!(
+                    "Could not save configuration file to {CONFIG_FILE_ENV} because a required file or folder was not found"
+                )
+            }
+            (Self::English, ConfigAccessOp::Save, ConfigFailureKind::NotFound, false) => {
+                "Could not save configuration file because a required file or folder was not found"
+                    .into()
+            }
+            (Self::English, ConfigAccessOp::Load, ConfigFailureKind::NotFound, true) => {
+                format!("Configuration file from {CONFIG_FILE_ENV} was not found")
+            }
+            (Self::English, ConfigAccessOp::Load, ConfigFailureKind::NotFound, false) => {
+                "Configuration file was not found".into()
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Save, ConfigFailureKind::NotFound, true) => {
+                format!("无法保存 {CONFIG_FILE_ENV} 指定的配置文件，目标路径或目录不存在")
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Save, ConfigFailureKind::NotFound, false) => {
+                "无法保存配置文件，目标路径或目录不存在".into()
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Load, ConfigFailureKind::NotFound, true) => {
+                format!("找不到 {CONFIG_FILE_ENV} 指定的配置文件")
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Load, ConfigFailureKind::NotFound, false) => {
+                "找不到配置文件".into()
+            }
+            (Self::English, ConfigAccessOp::Save, ConfigFailureKind::PermissionDenied, true) => {
+                format!("Permission denied saving configuration file to {CONFIG_FILE_ENV}")
+            }
+            (Self::English, ConfigAccessOp::Save, ConfigFailureKind::PermissionDenied, false) => {
+                "Permission denied saving configuration file".into()
+            }
+            (Self::English, ConfigAccessOp::Load, ConfigFailureKind::PermissionDenied, true) => {
+                format!("Permission denied reading configuration file from {CONFIG_FILE_ENV}")
+            }
+            (Self::English, ConfigAccessOp::Load, ConfigFailureKind::PermissionDenied, false) => {
+                "Permission denied reading configuration file".into()
+            }
+            (
+                Self::SimplifiedChinese,
+                ConfigAccessOp::Save,
+                ConfigFailureKind::PermissionDenied,
+                true,
+            ) => format!("没有权限保存 {CONFIG_FILE_ENV} 指定的配置文件"),
+            (
+                Self::SimplifiedChinese,
+                ConfigAccessOp::Save,
+                ConfigFailureKind::PermissionDenied,
+                false,
+            ) => "没有权限保存配置文件".into(),
+            (
+                Self::SimplifiedChinese,
+                ConfigAccessOp::Load,
+                ConfigFailureKind::PermissionDenied,
+                true,
+            ) => format!("没有权限读取 {CONFIG_FILE_ENV} 指定的配置文件"),
+            (
+                Self::SimplifiedChinese,
+                ConfigAccessOp::Load,
+                ConfigFailureKind::PermissionDenied,
+                false,
+            ) => "没有权限读取配置文件".into(),
+            (Self::English, _, ConfigFailureKind::ParentNotDirectory, true) => {
+                format!("Parent path of {CONFIG_FILE_ENV} is not a directory")
+            }
+            (Self::English, _, ConfigFailureKind::ParentNotDirectory, false) => {
+                "Parent path of the configuration file is not a directory".into()
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::ParentNotDirectory, true) => {
+                format!("{CONFIG_FILE_ENV} 的上级路径不是文件夹")
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::ParentNotDirectory, false) => {
+                "配置文件的上级路径不是文件夹".into()
+            }
+            (Self::English, ConfigAccessOp::Save, ConfigFailureKind::NotRegularFile, true) => {
+                format!("Cannot save to {CONFIG_FILE_ENV} because it is not a regular file")
+            }
+            (Self::English, ConfigAccessOp::Save, ConfigFailureKind::NotRegularFile, false) => {
+                "Cannot save configuration because the target path is not a regular file".into()
+            }
+            (Self::English, ConfigAccessOp::Load, ConfigFailureKind::NotRegularFile, true) => {
+                format!("Configuration path from {CONFIG_FILE_ENV} must be a regular file")
+            }
+            (Self::English, ConfigAccessOp::Load, ConfigFailureKind::NotRegularFile, false) => {
+                "Configuration path must be a regular file".into()
+            }
+            (
+                Self::SimplifiedChinese,
+                ConfigAccessOp::Save,
+                ConfigFailureKind::NotRegularFile,
+                true,
+            ) => format!("无法保存到 {CONFIG_FILE_ENV} 指定的路径，目标必须是常规文件"),
+            (
+                Self::SimplifiedChinese,
+                ConfigAccessOp::Save,
+                ConfigFailureKind::NotRegularFile,
+                false,
+            ) => "无法保存配置，目标路径必须是常规文件".into(),
+            (
+                Self::SimplifiedChinese,
+                ConfigAccessOp::Load,
+                ConfigFailureKind::NotRegularFile,
+                true,
+            ) => format!("{CONFIG_FILE_ENV} 指定的配置路径必须是常规文件"),
+            (
+                Self::SimplifiedChinese,
+                ConfigAccessOp::Load,
+                ConfigFailureKind::NotRegularFile,
+                false,
+            ) => "配置路径必须是常规文件".into(),
+            (Self::English, _, ConfigFailureKind::CorruptCommit, true) => {
+                format!("Pending configuration update from {CONFIG_FILE_ENV} is invalid")
+            }
+            (Self::English, _, ConfigFailureKind::CorruptCommit, false) => {
+                "Pending configuration update state is invalid".into()
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::CorruptCommit, true) => {
+                format!("{CONFIG_FILE_ENV} 的待恢复配置状态无效")
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::CorruptCommit, false) => {
+                "待恢复的配置更新状态无效".into()
+            }
+            (Self::English, _, ConfigFailureKind::InvalidRelay, true) => {
+                format!("Configuration file from {CONFIG_FILE_ENV} contains an invalid relay URL")
+            }
+            (Self::English, _, ConfigFailureKind::InvalidRelay, false) => {
+                "Configuration file contains an invalid relay URL".into()
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::InvalidRelay, true) => {
+                format!("{CONFIG_FILE_ENV} 指定的配置文件包含无效的中转地址")
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::InvalidRelay, false) => {
+                "配置文件包含无效的中转地址".into()
+            }
+            (Self::English, _, ConfigFailureKind::InvalidFrontend, true) => {
+                format!(
+                    "Configuration file from {CONFIG_FILE_ENV} contains an invalid receiver website URL"
+                )
+            }
+            (Self::English, _, ConfigFailureKind::InvalidFrontend, false) => {
+                "Configuration file contains an invalid receiver website URL".into()
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::InvalidFrontend, true) => {
+                format!("{CONFIG_FILE_ENV} 指定的配置文件包含无效的接收网页地址")
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::InvalidFrontend, false) => {
+                "配置文件包含无效的接收网页地址".into()
+            }
+            (Self::English, _, ConfigFailureKind::InvalidContent, true) => {
+                format!("Configuration file from {CONFIG_FILE_ENV} is invalid")
+            }
+            (Self::English, _, ConfigFailureKind::InvalidContent, false) => {
+                "Configuration file is invalid".into()
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::InvalidContent, true) => {
+                format!("{CONFIG_FILE_ENV} 指定的配置文件内容无效")
+            }
+            (Self::SimplifiedChinese, _, ConfigFailureKind::InvalidContent, false) => {
+                "配置文件内容无效".into()
+            }
+            (Self::English, ConfigAccessOp::Save, _, true) => {
+                format!("Could not save configuration file to {CONFIG_FILE_ENV}")
+            }
+            (Self::English, ConfigAccessOp::Save, _, false) => {
+                "Could not save configuration file".into()
+            }
+            (Self::English, ConfigAccessOp::Load, _, true) => {
+                format!("Could not read configuration file from {CONFIG_FILE_ENV}")
+            }
+            (Self::English, ConfigAccessOp::Load, _, false) => {
+                "Could not read configuration file".into()
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Save, _, true) => {
+                format!("无法保存 {CONFIG_FILE_ENV} 指定的配置文件")
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Save, _, false) => "无法保存配置文件".into(),
+            (Self::SimplifiedChinese, ConfigAccessOp::Load, _, true) => {
+                format!("无法读取 {CONFIG_FILE_ENV} 指定的配置文件")
+            }
+            (Self::SimplifiedChinese, ConfigAccessOp::Load, _, false) => "无法读取配置文件".into(),
+        }
+    }
+
+    fn config_failure_reason_sentence(
+        self,
+        reason: ConfigFailureReason,
+        arg: Option<&str>,
+    ) -> Option<String> {
+        let arg = arg.map(sanitize_display_text);
+        match (self, reason) {
+            (_, ConfigFailureReason::RepeatedCaseInsensitive | ConfigFailureReason::Unknown) => {
+                None
+            }
+            (Self::English, ConfigFailureReason::RelayNumericHost) => Some(arg.map_or_else(
+                || "Host ends in a number; use a DNS name or canonical IP address.".into(),
+                |host| {
+                    format!(
+                        "Host “{host}” ends in a number; use a DNS name or canonical IP address."
+                    )
+                },
+            )),
+            (Self::SimplifiedChinese, ConfigFailureReason::RelayNumericHost) => {
+                Some(arg.map_or_else(
+                    || "主机名以数字结尾，请使用域名或标准 IP 地址。".into(),
+                    |host| format!("主机名“{host}”以数字结尾，请使用域名或标准 IP 地址。"),
+                ))
+            }
+            (
+                Self::English,
+                ConfigFailureReason::RelayWhitespace | ConfigFailureReason::FrontendWhitespace,
+            ) => Some("Remove whitespace or invisible spacing from the address.".into()),
+            (
+                Self::SimplifiedChinese,
+                ConfigFailureReason::RelayWhitespace | ConfigFailureReason::FrontendWhitespace,
+            ) => Some("请移除地址中的空格或不可见空白字符。".into()),
+            (Self::English, ConfigFailureReason::RelayUrlFormat) => Some(
+                "Use an absolute http, https, ws, or wss URL without credentials or #fragment."
+                    .into(),
+            ),
+            (Self::SimplifiedChinese, ConfigFailureReason::RelayUrlFormat) => {
+                Some("请使用不含账号密码和 # 片段的完整 http、https、ws 或 wss 地址。".into())
+            }
+            (Self::English, ConfigFailureReason::FrontendUrlFormat) => Some(
+                "Use an absolute http or https URL without credentials, query, or #fragment."
+                    .into(),
+            ),
+            (Self::SimplifiedChinese, ConfigFailureReason::FrontendUrlFormat) => {
+                Some("请使用不含账号密码、查询参数和 # 片段的完整 http 或 https 地址。".into())
+            }
+            (Self::English, ConfigFailureReason::FrontendInvalidHost) => {
+                Some("The website host is invalid.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::FrontendInvalidHost) => {
+                Some("网页主机名无效。".into())
+            }
+            (Self::English, ConfigFailureReason::FrontendInvalidPort) => {
+                Some(format!("Port must be between 1 and {MAX_PORT}."))
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::FrontendInvalidPort) => {
+                Some(format!("端口号必须在 1 到 {MAX_PORT} 之间。"))
+            }
+            (Self::English, ConfigFailureReason::TooManyBootstrapNodes) => {
+                Some("Too many bootstrap nodes are configured.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::TooManyBootstrapNodes) => {
+                Some("配置的引导节点数量超过上限。".into())
+            }
+            (Self::English, ConfigFailureReason::InvalidBootstrapNode) => {
+                Some("Contains an invalid bootstrap node address.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::InvalidBootstrapNode) => {
+                Some("包含无效的引导节点地址。".into())
+            }
+            (Self::English, ConfigFailureReason::InvalidRelayMetadataUrl) => {
+                Some("Contains an invalid relay management or receiver website address.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::InvalidRelayMetadataUrl) => {
+                Some("包含无效的中转管理后台或接收网页地址。".into())
+            }
+            (Self::English, ConfigFailureReason::DiskFull) => Some("Not enough disk space.".into()),
+            (Self::SimplifiedChinese, ConfigFailureReason::DiskFull) => {
+                Some("磁盘空间不足。".into())
+            }
+            (Self::English, ConfigFailureReason::ReadOnlyFilesystem) => {
+                Some("The disk or folder is read-only.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::ReadOnlyFilesystem) => {
+                Some("磁盘或文件夹为只读状态。".into())
+            }
+            (Self::English, ConfigFailureReason::FileInUse) => {
+                Some("The file is currently in use by another program.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::FileInUse) => {
+                Some("文件正被其他程序占用。".into())
+            }
+            (Self::English, ConfigFailureReason::InvalidPath) => {
+                Some("The file path is invalid.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::InvalidPath) => {
+                Some("文件路径无效。".into())
+            }
+            (Self::English, ConfigFailureReason::SymlinkLoop) => {
+                Some("Too many levels of symbolic links.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::SymlinkLoop) => {
+                Some("符号链接存在循环嵌套。".into())
+            }
+            (Self::English, ConfigFailureReason::StorageUnavailable) => {
+                Some("The storage device or network path is unavailable.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::StorageUnavailable) => {
+                Some("存储设备或网络路径不可用。".into())
+            }
+        }
+    }
+}

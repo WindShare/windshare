@@ -311,7 +311,7 @@ impl SetupDialog {
             }
             Some(SetupSettlement::Failed(error)) => {
                 self.in_flight_id = None;
-                self.feedback = (!model.setup.unfinished()).then(|| Err(error.message.clone()));
+                self.feedback = (!model.setup.unfinished()).then(|| Err(Box::new(error.clone())));
                 false
             }
             None => false,

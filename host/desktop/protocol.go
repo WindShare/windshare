@@ -3,6 +3,7 @@ package desktop
 
 import (
 	"encoding/json"
+	"errors"
 
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -26,12 +27,24 @@ type Request struct {
 	SenderTrace        *bool         `json:"sender_trace,omitempty"`
 }
 
+type ConfigFailure struct {
+	Operation string `json:"operation"`
+	Kind      string `json:"kind"`
+	Origin    string `json:"origin"`
+	Path      string `json:"path,omitempty"`
+	Field     string `json:"field,omitempty"`
+	Member    string `json:"member,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	ReasonArg string `json:"reason_arg,omitempty"`
+}
+
 type Failure struct {
 	Code               string                     `json:"code"`
 	Message            string                     `json:"message"`
 	EngineCode         string                     `json:"engine_code,omitempty"`
 	SourcePath         string                     `json:"source_path,omitempty"`
 	SelectionCollision *engine.SelectionCollision `json:"selection_collision,omitempty"`
+	ConfigFailure      *ConfigFailure             `json:"config_failure,omitempty"`
 }
 
 type SourceOmission struct {
@@ -162,7 +175,39 @@ type Message struct {
 // failure builds a host/control-layer error without engine domain classification
 // so settings, account, setup, and request errors never inherit transfer fallback codes.
 func failure(code string, err error) *Failure {
-	return &Failure{Code: code, Message: errorText(err)}
+	result := &Failure{Code: code, Message: errorText(err)}
+	if structured := configFailure(code, err); structured != nil {
+		result.ConfigFailure = structured
+	}
+	return result
+}
+
+func configFailure(code string, err error) *ConfigFailure {
+	if err == nil {
+		return nil
+	}
+	// Only project saved-configuration file access errors into ConfigFailure so
+	// interactive relay/frontend form validation and local account file errors stay distinct.
+	if !errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) && code != string(blockingSettingsUnavailable) {
+		if _, ok := errors.AsType[*relayconfig.ConfigError](err); !ok {
+			return nil
+		}
+	}
+	desc, ok := relayconfig.DescribeError(err)
+	if !ok {
+		return nil
+	}
+	detail := desc.Detail()
+	return &ConfigFailure{
+		Operation: desc.Op.String(),
+		Kind:      string(desc.Kind),
+		Origin:    desc.Origin.String(),
+		Path:      desc.UserPath(),
+		Field:     detail.Field,
+		Member:    detail.Member,
+		Reason:    string(detail.Reason),
+		ReasonArg: detail.ReasonArg,
+	}
 }
 
 // engineFailure attaches structured engine classification and source metadata

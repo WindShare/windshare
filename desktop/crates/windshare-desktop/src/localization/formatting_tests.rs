@@ -1,5 +1,8 @@
 use super::*;
-use windshare_host::{Failure, SelectionCollision};
+use windshare_host::{
+    ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
+    Failure, SelectionCollision,
+};
 
 #[test]
 fn sanitize_display_text_borrows_safe_names_and_escapes_controls_and_bidi() {
@@ -96,6 +99,7 @@ fn share_error_from_failure_drops_empty_paths() {
         engine_code: Some("source_cloud_placeholder".into()),
         source_path: Some(String::new()),
         selection_collision: None,
+        config_failure: None,
     };
     assert_eq!(
         ShareError::from_failure(&empty_source),
@@ -111,10 +115,194 @@ fn share_error_from_failure_drops_empty_paths() {
             first_path: String::new(),
             second_path: r"C:\work\notes.txt".into(),
         }),
+        config_failure: None,
     };
     assert_eq!(
         ShareError::from_failure(&empty_collision),
         ShareError::Message("collision fallback".into())
+    );
+}
+
+#[test]
+fn config_failure_localizes_load_and_save_operations() {
+    let empty_env = Failure {
+        code: "settings_unavailable".into(),
+        message: "raw".into(),
+        engine_code: None,
+        source_path: None,
+        selection_collision: None,
+        config_failure: Some(Box::new(ConfigFailure {
+            operation: ConfigAccessOp::Load,
+            kind: ConfigFailureKind::EmptyEnvPath,
+            origin: ConfigPathOrigin::Environment,
+            path: None,
+            field: None,
+            member: None,
+            reason: None,
+            reason_arg: None,
+        })),
+    };
+    let en_empty = Language::English.failure_message(&empty_env);
+    let zh_empty = Language::SimplifiedChinese.failure_message(&empty_env);
+    assert!(en_empty.contains("WINDSHARE_CONFIG_FILE is set but empty"));
+    assert!(en_empty.contains("restart WindShare"));
+    assert!(zh_empty.contains("环境变量 WINDSHARE_CONFIG_FILE 已设置但为空"));
+    assert!(zh_empty.contains("重启 WindShare"));
+
+    let save_perm = ConfigFailure {
+        operation: ConfigAccessOp::Save,
+        kind: ConfigFailureKind::PermissionDenied,
+        origin: ConfigPathOrigin::Default,
+        path: Some(r"C:\Users\张三\AppData\Roaming\windshare\config.json".into()),
+        field: None,
+        member: None,
+        reason: None,
+        reason_arg: None,
+    };
+    let en_save_perm = Language::English.config_failure_error(&save_perm);
+    let zh_save_perm = Language::SimplifiedChinese.config_failure_error(&save_perm);
+    assert!(en_save_perm.contains("saving configuration file"));
+    assert!(!en_save_perm.contains("reading"));
+    assert!(zh_save_perm.contains("没有权限保存配置文件"));
+    assert!(!zh_save_perm.contains("读取"));
+
+    let save_disk_full = ConfigFailure {
+        operation: ConfigAccessOp::Save,
+        kind: ConfigFailureKind::StorageIo,
+        origin: ConfigPathOrigin::Default,
+        path: Some(r"C:\Users\张三\AppData\Roaming\windshare\config.json".into()),
+        field: None,
+        member: None,
+        reason: Some(ConfigFailureReason::DiskFull),
+        reason_arg: None,
+    };
+    let zh_disk_full = Language::SimplifiedChinese.config_failure_error(&save_disk_full);
+    assert!(zh_disk_full.contains("无法保存配置文件"));
+    assert!(zh_disk_full.contains("磁盘空间不足"));
+
+    let share_error = ShareError::from_failure(&empty_env);
+    assert_eq!(
+        share_error.message(Language::SimplifiedChinese),
+        Language::SimplifiedChinese.failure_message(&empty_env)
+    );
+}
+
+#[test]
+fn config_failure_localizes_validation_reasons_and_sanitizes_paths() {
+    let relay_numeric = ConfigFailure {
+        operation: ConfigAccessOp::Load,
+        kind: ConfigFailureKind::InvalidRelay,
+        origin: ConfigPathOrigin::Default,
+        path: Some(r"C:\Users\张三\config.json".into()),
+        field: Some("profiles[0].url".into()),
+        member: None,
+        reason: Some(ConfigFailureReason::RelayNumericHost),
+        reason_arg: Some("relay.123".into()),
+    };
+    let en_relay = Language::English.config_failure_error(&relay_numeric);
+    let zh_relay = Language::SimplifiedChinese.config_failure_error(&relay_numeric);
+    assert!(en_relay.contains("(profiles[0].url)"));
+    assert!(en_relay.contains("relay.123"));
+    assert_eq!(en_relay.matches("invalid relay URL").count(), 1);
+    assert!(zh_relay.contains("（profiles[0].url）"));
+    assert!(zh_relay.contains("主机名“relay.123”以数字结尾"));
+    assert!(!zh_relay.contains("invalid relay URL"));
+
+    let repeated = ConfigFailure {
+        operation: ConfigAccessOp::Load,
+        kind: ConfigFailureKind::RepeatedMember,
+        origin: ConfigPathOrigin::Default,
+        path: Some(r"C:\Users\张三\config.json".into()),
+        field: Some("profiles[0]".into()),
+        member: Some("URL".into()),
+        reason: Some(ConfigFailureReason::RepeatedCaseInsensitive),
+        reason_arg: None,
+    };
+    let zh_repeated = Language::SimplifiedChinese.config_failure_error(&repeated);
+    assert!(zh_repeated.contains("profiles[0]"));
+    assert!(zh_repeated.contains("重复字段“URL”"));
+    assert!(zh_repeated.contains("不区分大小写"));
+    assert!(!zh_repeated.contains("repeated configuration member"));
+
+    let oversized = ConfigFailure {
+        operation: ConfigAccessOp::Save,
+        kind: ConfigFailureKind::Oversized,
+        origin: ConfigPathOrigin::Default,
+        path: Some(r"C:\Users\张三\AppData\Roaming\windshare\config.json".into()),
+        field: None,
+        member: None,
+        reason: None,
+        reason_arg: Some("64".into()),
+    };
+    let zh_oversized = Language::SimplifiedChinese.config_failure_error(&oversized);
+    assert!(zh_oversized.contains("更新后的配置超过 64 KiB 限制"));
+    assert!(zh_oversized.contains(r"C:\Users\张三\AppData\Roaming\windshare\config.json"));
+    assert!(!zh_oversized.contains("WINDSHARE_CONFIG_FILE"));
+
+    let injected = ConfigFailure {
+        operation: ConfigAccessOp::Load,
+        kind: ConfigFailureKind::NotFound,
+        origin: ConfigPathOrigin::Environment,
+        path: Some("/tmp/bad\u{202E}config.json".into()),
+        field: None,
+        member: None,
+        reason: None,
+        reason_arg: None,
+    };
+    let en_injected = Language::English.config_failure_error(&injected);
+    assert!(en_injected.contains("WINDSHARE_CONFIG_FILE"));
+    assert!(en_injected.contains(r"\u{202E}"));
+    assert!(!en_injected.contains('\u{202E}'));
+
+    let save_not_found = ConfigFailure {
+        operation: ConfigAccessOp::Save,
+        kind: ConfigFailureKind::NotFound,
+        origin: ConfigPathOrigin::Environment,
+        path: Some("/tmp/missing/config.json".into()),
+        field: None,
+        member: None,
+        reason: None,
+        reason_arg: None,
+    };
+    let en_save_not_found = Language::English.config_failure_error(&save_not_found);
+    let zh_save_not_found = Language::SimplifiedChinese.config_failure_error(&save_not_found);
+    assert!(en_save_not_found.contains("Could not save configuration file"));
+    assert!(zh_save_not_found.contains("无法保存"));
+
+    let symlink_loop = ConfigFailure {
+        operation: ConfigAccessOp::Load,
+        kind: ConfigFailureKind::StorageIo,
+        origin: ConfigPathOrigin::Default,
+        path: Some("/tmp/loop.json".into()),
+        field: None,
+        member: None,
+        reason: Some(ConfigFailureReason::SymlinkLoop),
+        reason_arg: None,
+    };
+    assert!(
+        Language::SimplifiedChinese
+            .config_failure_error(&symlink_loop)
+            .contains("符号链接存在循环嵌套")
+    );
+    assert!(
+        Language::English
+            .config_failure_error(&symlink_loop)
+            .contains("symbolic links")
+    );
+
+    let storage_unavailable = ConfigFailure {
+        reason: Some(ConfigFailureReason::StorageUnavailable),
+        ..symlink_loop
+    };
+    assert!(
+        Language::SimplifiedChinese
+            .config_failure_error(&storage_unavailable)
+            .contains("存储设备或网络路径不可用")
+    );
+    assert!(
+        Language::English
+            .config_failure_error(&storage_unavailable)
+            .contains("storage device or network path is unavailable")
     );
 }
 

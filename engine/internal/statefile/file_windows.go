@@ -5,6 +5,7 @@ package statefile
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"time"
 	"unsafe"
@@ -29,7 +30,7 @@ var windowsReplaceBackoff = [...]time.Duration{
 func createPrivateFile(path string) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return nil, err
+		return nil, &fs.PathError{Op: "open", Path: path, Err: err}
 	}
 	user, err := windows.GetCurrentThreadEffectiveToken().GetTokenUser()
 	if err != nil {
@@ -48,7 +49,7 @@ func createPrivateFile(path string) (*os.File, error) {
 	handle, err := windows.CreateFile(name, windows.GENERIC_WRITE, windows.FILE_SHARE_READ,
 		&security, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
-		return nil, err
+		return nil, &fs.PathError{Op: "open", Path: path, Err: err}
 	}
 	return os.NewFile(uintptr(handle), path), nil
 }
@@ -56,15 +57,19 @@ func createPrivateFile(path string) (*os.File, error) {
 func replaceFile(ctx context.Context, source, destination string) error {
 	from, err := windows.UTF16PtrFromString(source)
 	if err != nil {
-		return err
+		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
 	}
 	to, err := windows.UTF16PtrFromString(destination)
 	if err != nil {
-		return err
+		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
 	}
-	return replaceFileOnWindows(ctx, func() error {
+	err = replaceFileOnWindows(ctx, func() error {
 		return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
 	}, waitWindowsReplace)
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
+	}
+	return err
 }
 
 func replaceFileOnWindows(

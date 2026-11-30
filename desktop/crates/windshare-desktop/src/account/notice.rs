@@ -7,7 +7,10 @@ use crate::{
     model::{Action, Page, SettingsSection, Share, ShareState},
 };
 use gpui::{Div, prelude::*, px};
-use windshare_host::{AccountState, AccountStatus, AccountView, Allowance, ShareAuthorization};
+use windshare_host::{
+    AccountState, AccountStatus, AccountView, Allowance, ConfigFailure, ConfigFailureKind,
+    ShareAuthorization,
+};
 use windshare_ui::{ButtonStyle, Icon, Theme, row};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +65,11 @@ const fn should_show_account_notice(
 
 pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
     let value = &view.status;
+    if value.state == AccountState::StorageError
+        && let Some(failure) = view.config_failure.as_deref()
+    {
+        return locale.config_failure_error(failure);
+    }
     let text = match value.state {
         AccountState::PendingSetup | AccountState::RegistrationRequired => Text::AccountDormant,
         AccountState::Registering { .. } => Text::AccountSetup,
@@ -118,6 +126,23 @@ impl Desktop {
         any_unfinished.then_some(demand)
     }
 
+    pub(crate) fn account_notice_config_failure<'a>(
+        &'a self,
+        cx: &'a gpui::App,
+    ) -> Option<&'a ConfigFailure> {
+        let view = self.account_view(cx)?;
+        if !should_show_account_notice(
+            &view.status,
+            self.account_notice_surface(),
+            self.active_share_demand(),
+        ) {
+            return None;
+        }
+        (view.status.state == AccountState::StorageError)
+            .then_some(view.config_failure.as_deref())
+            .flatten()
+    }
+
     pub fn account_notice(&self, theme: Theme, cx: &Context<Self>) -> Option<Div> {
         let view = self.account_view(cx)?;
         if !should_show_account_notice(
@@ -128,23 +153,29 @@ impl Desktop {
             return None;
         }
         let locale = language(cx);
-        Some(
-            row()
-                .gap(px(12.))
-                .justify_between()
-                .child(theme.caption(account_status_summary(view, locale)))
-                .child(
-                    Self::button(
-                        "account-attention",
-                        locale.text(AccountPage::entry(view).1),
-                        Icon::User,
-                        ButtonStyle::Quiet,
-                        Action::OpenAccount,
-                        cx,
-                    )
-                    .compact(),
-                ),
-        )
+        let empty_env = view
+            .config_failure
+            .as_deref()
+            .is_some_and(|failure| failure.kind == ConfigFailureKind::EmptyEnvPath);
+        let banner = row()
+            .gap(px(12.))
+            .justify_between()
+            .child(theme.caption(account_status_summary(view, locale)));
+        Some(if empty_env {
+            banner
+        } else {
+            banner.child(
+                Self::button(
+                    "account-attention",
+                    locale.text(AccountPage::entry(view).1),
+                    Icon::User,
+                    ButtonStyle::Quiet,
+                    Action::OpenAccount,
+                    cx,
+                )
+                .compact(),
+            )
+        })
     }
 }
 

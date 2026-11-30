@@ -16,7 +16,7 @@ import (
 func TestNativeSetupEnablesNewRelaysWhilePreservingSavedChoices(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "disabled", true: "explicit"}[enabled], func(t *testing.T) {
-			t.Setenv(relayconfig.PathEnvironment, filepath.Join(t.TempDir(), "settings.json"))
+			t.Setenv(relayconfig.ConfigFileEnvironment, filepath.Join(t.TempDir(), "settings.json"))
 			store := relayconfig.FileStore{}
 			initial := relayconfig.Config{ConfiguredOnly: true,
 				Profiles: []relayprofile.Candidate{{PublicURL: "https://saved.example"}},

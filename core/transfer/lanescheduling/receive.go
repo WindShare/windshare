@@ -33,6 +33,7 @@ type ReceivePermit struct {
 	remaining   uint64
 	first       bool
 	receiving   bool
+	completed   bool
 	closed      bool
 }
 
@@ -67,16 +68,16 @@ func (w *ReceiveWindow) TryReserve(bytes uint64, now time.Time) *ReceivePermit {
 // transition. Waiters check and reserve under the same owner lock, so another
 // broadcast is unnecessary while capacity stays available.
 func (p *ReceivePermit) Receive(bytes uint64, now time.Time) bool {
-	if p == nil || p.closed || bytes == 0 {
+	if p == nil || p.closed || p.completed || bytes == 0 {
 		return false
 	}
 	w := p.window
 	wasAvailable := w.Available()
 	received := min(bytes, p.remaining)
 	p.remaining -= received
-	if received > 0 {
-		p.lastReceipt = now
-	}
+	// Trailing sealed-overhead bytes arrive after the plaintext budget reaches
+	// zero; still refresh liveness so active delivery does not look silent.
+	p.lastReceipt = now
 	w.remaining -= received
 	w.sampleDelivery(p, bytes, now)
 	if p.remaining > 0 && !p.receiving {
@@ -126,9 +127,11 @@ func (w *ReceiveWindow) sampleDelivery(p *ReceivePermit, bytes uint64, now time.
 }
 
 func (p *ReceivePermit) Complete(now time.Time) {
-	if p != nil {
-		p.Receive(p.remaining, now)
+	if p == nil || p.closed || p.completed {
+		return
 	}
+	p.Receive(p.remaining, now)
+	p.completed = true
 }
 
 func (p *ReceivePermit) Close() {

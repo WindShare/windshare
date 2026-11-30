@@ -104,5 +104,15 @@ func (err relayAddressError) Error() string {
 	return ErrRelayURL.Error() + ": " + detail
 }
 
+func (err relayAddressError) structuredReason() (FailureReason, string) {
+	if host, ok := errors.AsType[*networkendpoint.NumericHostError](err.cause); ok {
+		return ReasonRelayNumericHost, host.Host
+	}
+	if errors.Is(err.cause, v2.ErrRelayEndpointWhitespace) {
+		return ReasonRelayWhitespace, ""
+	}
+	return ReasonRelayURLFormat, ""
+}
+
 func (err relayAddressError) Is(target error) bool { return target == ErrRelayURL }
 func (err relayAddressError) Unwrap() error        { return err.cause }

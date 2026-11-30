@@ -1,8 +1,10 @@
 package builtinnetwork
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
@@ -87,6 +90,27 @@ func TestEmbeddedReleaseSeparatesLiveAndNativeFallbackMirrors(t *testing.T) {
 	for _, mirror := range config.Directory.Mirrors {
 		if strings.Contains(strings.ToLower(mirror), "github.com") {
 			t.Fatalf("live mirror list contains release asset %q", mirror)
+		}
+	}
+}
+
+func TestConfigWithUnavailableSettingsBindsUnavailableAccountStore(t *testing.T) {
+	if _, err := ConfigWithUnavailableSettings(nil); err == nil {
+		t.Fatal("ConfigWithUnavailableSettings(nil) succeeded")
+	}
+	network, err := ConfigWithUnavailableSettings(relayconfig.ErrEmptyConfigFileEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if network.CommunitySettingsPath != "" || len(network.BootstrapNodes) != 0 {
+		t.Fatalf("empty env network should stay inert: %+v", network)
+	}
+	if network.Authority != nil {
+		if network.Authority.Store == nil {
+			t.Fatal("empty env left Authority.Store nil")
+		}
+		if _, err := network.Authority.Store.Load(context.Background()); !errors.Is(err, account.ErrInvalidState) || !errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+			t.Fatalf("Authority.Store.Load() = %v, want ErrInvalidState + ErrEmptyConfigFileEnv", err)
 		}
 	}
 }

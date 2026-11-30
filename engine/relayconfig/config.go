@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/connectivity/relayset"
@@ -19,8 +20,9 @@ import (
 )
 
 const (
-	PathEnvironment       = "WINDSHARE_CONFIG"
-	maxConfigBytes        = 64 * 1024
+	ConfigFileEnvironment = "WINDSHARE_CONFIG_FILE"
+	maxConfigKiB          = 64
+	maxConfigBytes        = maxConfigKiB * 1024
 	MaximumProfiles       = 64
 	MaximumBootstrapNodes = 16
 )
@@ -65,59 +67,63 @@ type savedRelay struct {
 	AccessKey       string                      `json:"access_key,omitempty"`
 }
 
-func configurationPath() (path string, explicit bool, err error) {
-	if path, explicit = os.LookupEnv(PathEnvironment); explicit {
-		return path, true, nil
+func configurationPath() (path string, origin PathOrigin, err error) {
+	if envPath, present := os.LookupEnv(ConfigFileEnvironment); present {
+		if envPath == "" {
+			return "", OriginEnvironment, ErrEmptyConfigFileEnv
+		}
+		return envPath, OriginEnvironment, nil
 	}
 	directory, err := os.UserConfigDir()
 	if err != nil {
-		return "", false, err
+		return "", OriginDefault, err
 	}
-	return filepath.Join(directory, "windshare", "config.json"), false, nil
+	return filepath.Join(directory, "windshare", "config.json"), OriginDefault, nil
 }
 
+// Path returns the resolved configuration file path or ErrEmptyConfigFileEnv
+// when WINDSHARE_CONFIG_FILE is set to an empty string.
 func Path() (string, error) { path, _, err := configurationPath(); return path, err }
 
 func Load() (Config, error) {
-	path, explicit, err := configurationPath()
+	path, origin, err := configurationPath()
 	if err != nil {
 		return Config{}, err
 	}
-	return loadPath(path, !explicit)
+	return loadPath(path, origin, origin != OriginEnvironment)
 }
-func loadPath(path string, missingAllowed bool) (Config, error) {
+
+func loadPath(path string, origin PathOrigin, missingAllowed bool) (Config, error) {
 	data, err := statefile.ReadSettings(context.Background(), path)
 	if missingAllowed && errors.Is(err, os.ErrNotExist) {
 		return emptyConfig(), nil
 	}
 	if err != nil {
-		return Config{}, err
+		return Config{}, wrapConfigError(path, origin, OpLoad, mapReadError(err))
 	}
-	return decodeSaved(path, data)
+	return decodeSaved(path, origin, data)
 }
 
-func decodeSaved(path string, data []byte) (Config, error) {
+func decodeSaved(path string, origin PathOrigin, data []byte) (Config, error) {
 	config, err := Decode(bytes.NewReader(data))
-	if errors.Is(err, ErrRepeatedMember) || errors.Is(err, ErrRelayURL) {
-		// Report the file used by this operation, including injected/relative paths.
-		// Editing through a read-modify-write cannot repair a rejected document.
-		if absolute, pathErr := filepath.Abs(path); pathErr == nil {
-			path = absolute
-		}
-		return Config{}, fmt.Errorf("%w; edit %+q and retry", err, path)
+	if err != nil {
+		return Config{}, wrapConfigError(path, origin, OpLoad, err)
 	}
-	return config, err
+	return config, nil
 }
 
 func Decode(reader io.Reader) (Config, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, maxConfigBytes+1))
-	if err != nil || len(data) > maxConfigBytes {
+	if err != nil {
 		return Config{}, ErrConfig
+	}
+	if len(data) > maxConfigBytes {
+		return Config{}, configDiagnosticError{detail: maxConfigSizeDetail, reasonArg: strconv.Itoa(maxConfigKiB)}
 	}
 	var disk document
 	if err := configjson.Decode(data, &disk); err != nil {
 		if errors.Is(err, ErrRepeatedMember) {
-			return Config{}, fmt.Errorf("%w; %w", ErrConfig, err)
+			return Config{}, configDiagnosticError{detail: err.Error(), separator: "; ", cause: err}
 		}
 		return Config{}, ErrConfig
 	}
@@ -143,11 +149,17 @@ func (config Config) Validate() error {
 // HTTPS origin rules for both user configuration and embedded release manifests.
 func ValidateBootstrapNodes(nodes []string) error {
 	if len(nodes) > MaximumBootstrapNodes {
-		return fmt.Errorf("%w: too many bootstrap nodes", ErrConfig)
+		return configDiagnosticError{
+			detail: "too many bootstrap nodes",
+			reason: ReasonTooManyBootstrapNodes,
+		}
 	}
 	for _, seed := range nodes {
 		if _, err := (publicdial.Policy{}).Origin(seed); err != nil {
-			return fmt.Errorf("%w: invalid bootstrap node", ErrConfig)
+			return configDiagnosticError{
+				detail: "invalid bootstrap node",
+				reason: ReasonInvalidBootstrapNode,
+			}
 		}
 	}
 	return nil
@@ -162,7 +174,7 @@ func (config Config) validateFields() error {
 	}
 	if config.FrontURL != "" {
 		if err := ValidateFrontURL(config.FrontURL); err != nil {
-			return fmt.Errorf("%w: %w", ErrConfig, err)
+			return configDiagnosticError{detail: err.Error(), cause: err}
 		}
 	}
 	if config.Profiles == nil || len(config.Profiles) > MaximumProfiles ||
@@ -173,11 +185,24 @@ func (config Config) validateFields() error {
 	for index, profile := range config.Profiles {
 		endpoint, err := v2.NormalizeRelayEndpoint(profile.PublicURL)
 		if err != nil {
-			return fmt.Errorf("%w: profiles[%d].url: %w", ErrConfig, index, relayAddressError{cause: err})
+			addrErr := relayAddressError{cause: err}
+			reason, reasonArg := addrErr.structuredReason()
+			field := fmt.Sprintf("profiles[%d].url", index)
+			return configDiagnosticError{
+				detail:    fmt.Sprintf("%s: %s", field, addrErr.Error()),
+				field:     field,
+				reason:    reason,
+				reasonArg: reasonArg,
+				cause:     addrErr,
+			}
 		}
 		for _, page := range []string{profile.ConsoleURL, profile.OfferedFrontend} {
 			if page != "" && ValidateFrontURL(page) != nil {
-				return fmt.Errorf("%w: invalid relay management or frontend address", ErrConfig)
+				return configDiagnosticError{
+					detail: "invalid relay management or frontend address",
+					field:  fmt.Sprintf("profiles[%d]", index),
+					reason: ReasonInvalidRelayMetadataURL,
+				}
 			}
 		}
 		saved[endpoint.DialURL] = true
@@ -189,7 +214,16 @@ func (config Config) validateFields() error {
 	for index, address := range config.ActiveRelays {
 		endpoint, err := v2.NormalizeRelayEndpoint(address)
 		if err != nil {
-			return fmt.Errorf("%w: active_relays[%d]: %w", ErrConfig, index, relayAddressError{cause: err})
+			addrErr := relayAddressError{cause: err}
+			reason, reasonArg := addrErr.structuredReason()
+			field := fmt.Sprintf("active_relays[%d]", index)
+			return configDiagnosticError{
+				detail:    fmt.Sprintf("%s: %s", field, addrErr.Error()),
+				field:     field,
+				reason:    reason,
+				reasonArg: reasonArg,
+				cause:     addrErr,
+			}
 		}
 		if !saved[endpoint.DialURL] || seen[endpoint.DialURL] {
 			return ErrConfig
@@ -203,27 +237,35 @@ func (config Config) validateFields() error {
 type FileStore struct{ Path string }
 
 func (store FileStore) Load() (Config, error) {
-	if store.Path == "" {
-		path, _, err := configurationPath()
-		if err != nil {
-			return Config{}, err
-		}
-		return loadPath(path, true)
+	path, origin, err := store.locationWithOrigin()
+	if err != nil {
+		return Config{}, err
 	}
-	return loadPath(store.Path, true)
+	return loadPath(path, origin, true)
 }
+
 func (store FileStore) Save(config Config) error {
-	if err := config.Validate(); err != nil {
+	data, err := encode(config)
+	if err != nil {
+		if isOversizedError(err) {
+			if path, origin, locErr := store.locationWithOrigin(); locErr == nil {
+				return wrapConfigError(path, origin, OpSave, err)
+			}
+		}
 		return err
 	}
-	return store.save(config)
+	return store.saveEncoded(config, data)
+}
+
+func (store FileStore) locationWithOrigin() (path string, origin PathOrigin, err error) {
+	if store.Path != "" {
+		return store.Path, OriginExplicit, nil
+	}
+	return configurationPath()
 }
 
 // Location identifies the namespace shared by settings and durable setup commits.
 func (store FileStore) Location() (string, error) {
-	if store.Path != "" {
-		return store.Path, nil
-	}
-	path, _, err := configurationPath()
+	path, _, err := store.locationWithOrigin()
 	return path, err
 }

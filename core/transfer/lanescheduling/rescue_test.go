@@ -39,9 +39,51 @@ func TestFrontierRescuePolicy(t *testing.T) {
 			initial: recent(100 * time.Millisecond), alternative: recent(100 * time.Millisecond),
 		},
 		{
-			name:     "fully received block needs no network rescue",
-			progress: DeliveryProgress{Elapsed: 5 * time.Second, Silent: time.Second, Remaining: recent(time.Millisecond)},
+			name:     "completed block needs no network rescue",
+			progress: DeliveryProgress{Completed: true, Elapsed: 5 * time.Second, Silent: time.Second, Remaining: recent(time.Millisecond)},
 			initial:  cold, alternative: recent(20 * time.Millisecond),
+		},
+		{
+			name: "exhausted byte budget without completion does not trigger faster delivery",
+			progress: DeliveryProgress{Elapsed: 300 * time.Millisecond, Silent: 50 * time.Millisecond,
+				Remaining: recent(time.Second)},
+			initial: recent(300 * time.Millisecond), alternative: recent(100 * time.Millisecond),
+		},
+		{
+			name: "exhausted byte budget rescues once silence outlives forecast",
+			progress: DeliveryProgress{Elapsed: 400 * time.Millisecond, Silent: 300 * time.Millisecond,
+				Remaining: recent(time.Millisecond)},
+			initial: recent(300 * time.Millisecond), alternative: recent(100 * time.Millisecond), reason: RescueNoProgress,
+		},
+		{
+			name: "exhausted byte budget rescues on cold alternative after bootstrap overdue",
+			progress: DeliveryProgress{Elapsed: HedgeDelayFactor * InitialBlockTime,
+				Silent: HedgeDelayFactor * InitialBlockTime, Remaining: cold},
+			initial: cold, alternative: cold, reason: RescueBootstrapOverdue,
+		},
+		{
+			name: "retired carrier still waits surviving hedge delay before rescuing",
+			progress: DeliveryProgress{CarrierRetired: true, Elapsed: 500 * time.Millisecond,
+				Silent: 200*time.Millisecond - time.Millisecond, Remaining: recent(time.Millisecond)},
+			initial: recent(5 * time.Second), alternative: recent(100 * time.Millisecond),
+		},
+		{
+			name: "retired carrier bounds silence wait to surviving alternative",
+			progress: DeliveryProgress{CarrierRetired: true, Elapsed: 500 * time.Millisecond,
+				Silent: 200 * time.Millisecond, Remaining: recent(time.Millisecond)},
+			initial: recent(5 * time.Second), alternative: recent(100 * time.Millisecond), reason: RescueNoProgress,
+		},
+		{
+			name: "retired carrier ignores dead initial forecast for cold alternative",
+			progress: DeliveryProgress{CarrierRetired: true, Elapsed: 500 * time.Millisecond,
+				Silent: HedgeDelayFactor * InitialBlockTime, Remaining: cold},
+			initial: recent(5 * time.Second), alternative: cold, reason: RescueBootstrapOverdue,
+		},
+		{
+			name: "completed block on retired carrier never rescues",
+			progress: DeliveryProgress{Completed: true, CarrierRetired: true,
+				Elapsed: 5 * time.Second, Silent: 5 * time.Second, Remaining: cold},
+			initial: cold, alternative: recent(20 * time.Millisecond),
 		},
 		{
 			name: "silent frontier does not wait for twice an old forecast",

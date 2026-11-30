@@ -40,6 +40,25 @@ func Config(configPath string) (*networkconfig.Config, error) {
 	return Parse(release.Release, configPath)
 }
 
+// ConfigWithUnavailableSettings wires the embedded release network without
+// local disk caches or community seeds, binding account persistence to an
+// UnavailableStore carrying pathErr so account operations never silently fall
+// back to an ephemeral MemoryStore.
+func ConfigWithUnavailableSettings(pathErr error) (*networkconfig.Config, error) {
+	if pathErr == nil {
+		return nil, errors.New("unavailable settings error is required")
+	}
+	network, err := Parse(release.Release, "")
+	if err != nil {
+		return nil, err
+	}
+	network.BootstrapNodes = nil
+	if network.Authority != nil {
+		network.Authority.Store = account.UnavailableStore{Err: pathErr}
+	}
+	return network, nil
+}
+
 // Parse decodes and verifies an explicit release manifest with the same root
 // and snapshot checks as Config. End-user applications must continue calling
 // Config so compiled-in trust cannot be overridden at runtime.

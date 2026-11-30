@@ -12,59 +12,104 @@ describe('browser frontier rescue policy', () => {
   }[] = [
     {
       name: 'minimum delay protects transient startup',
-      progress: { remainingBytes: 1000, elapsedMilliseconds: MINIMUM_RESCUE_MILLISECONDS - 1,
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: MINIMUM_RESCUE_MILLISECONDS - 1,
         silentMilliseconds: MINIMUM_RESCUE_MILLISECONDS - 1, remaining: cold },
       initial: cold, alternative: recent(1),
     },
     {
       name: 'measured alternatives help before bootstrap expires',
-      progress: { remainingBytes: 1000, elapsedMilliseconds: MINIMUM_RESCUE_MILLISECONDS,
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: MINIMUM_RESCUE_MILLISECONDS,
         silentMilliseconds: MINIMUM_RESCUE_MILLISECONDS, remaining: cold },
       initial: cold, alternative: recent(1), reason: 'faster-delivery',
     },
     {
       name: 'ongoing receipt can outlive the initial forecast',
-      progress: { remainingBytes: 10, elapsedMilliseconds: 10000, silentMilliseconds: 10, remaining: recent(20) },
+      progress: { remainingBytes: 10, completed: false, elapsedMilliseconds: 10000, silentMilliseconds: 10, remaining: recent(20) },
       initial: recent(100), alternative: recent(100),
     },
     {
       name: 'fully received blocks need no network rescue',
-      progress: { remainingBytes: 0, elapsedMilliseconds: 5000, silentMilliseconds: 1000, remaining: recent(1) },
+      progress: { remainingBytes: 0, completed: true, elapsedMilliseconds: 5000, silentMilliseconds: 1000, remaining: recent(1) },
       initial: cold, alternative: recent(20),
     },
     {
+      name: 'completed delivery never rescues even after carrier retirement',
+      progress: { remainingBytes: 0, completed: true, carrierRetired: true, elapsedMilliseconds: 5000, silentMilliseconds: 5000, remaining: recent(1) },
+      initial: cold, alternative: recent(20),
+    },
+    {
+      name: 'zero remaining bytes without completion does not trigger faster-delivery',
+      progress: { remainingBytes: 0, completed: false, elapsedMilliseconds: 500, silentMilliseconds: 10, remaining: recent(1000) },
+      initial: recent(1000), alternative: recent(100),
+    },
+    {
+      name: 'zero remaining bytes without completion waits for the silence threshold',
+      progress: { remainingBytes: 0, completed: false, elapsedMilliseconds: 500, silentMilliseconds: 199, remaining: recent(1) },
+      initial: recent(200), alternative: recent(50),
+    },
+    {
+      name: 'zero remaining bytes without completion rescues once silent past threshold',
+      progress: { remainingBytes: 0, completed: false, elapsedMilliseconds: 500, silentMilliseconds: 200, remaining: recent(1) },
+      initial: recent(200), alternative: recent(50), reason: 'no-progress',
+    },
+    {
+      name: 'zero remaining bytes without completion retains unknown-alternative liveness',
+      progress: { remainingBytes: 0, completed: false, elapsedMilliseconds: 500, silentMilliseconds: 500, remaining: recent(1) },
+      initial: cold, alternative: cold, reason: 'bootstrap-overdue',
+    },
+    {
+      name: 'retired carrier still gives a surviving lane its hedge window',
+      progress: { remainingBytes: 0, completed: false, carrierRetired: true, elapsedMilliseconds: 500, silentMilliseconds: 199, remaining: recent(1) },
+      initial: recent(5000), alternative: recent(100),
+    },
+    {
+      name: 'retired carrier bounds measured silence by the surviving lane instead of stale forecast',
+      progress: { remainingBytes: 0, completed: false, carrierRetired: true, elapsedMilliseconds: 500, silentMilliseconds: 200, remaining: recent(1) },
+      initial: recent(5000), alternative: recent(100), reason: 'no-progress',
+    },
+    {
+      name: 'retired carrier still respects cold-start hedge window for unknown alternatives',
+      progress: { remainingBytes: 0, completed: false, carrierRetired: true, elapsedMilliseconds: 500, silentMilliseconds: 499, remaining: recent(1) },
+      initial: recent(5000), alternative: cold,
+    },
+    {
+      name: 'retired carrier bounds unknown-alternative silence by bootstrap interval instead of stale forecast',
+      progress: { remainingBytes: 0, completed: false, carrierRetired: true, elapsedMilliseconds: 500, silentMilliseconds: 500, remaining: recent(1) },
+      initial: recent(5000), alternative: cold, reason: 'bootstrap-overdue',
+    },
+    {
       name: 'silent frontiers do not wait for twice an old forecast',
-      progress: { remainingBytes: 131072, elapsedMilliseconds: 8824, silentMilliseconds: 8824, remaining: stale(250) },
+      progress: { remainingBytes: 131072, completed: false, elapsedMilliseconds: 8824, silentMilliseconds: 8824, remaining: stale(250) },
       initial: recent(5056), alternative: recent(439), reason: 'no-progress',
     },
     {
       name: 'unknown alternatives cannot win by bootstrap score',
-      progress: { remainingBytes: 1000, elapsedMilliseconds: 499, silentMilliseconds: 499, remaining: cold },
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 499, silentMilliseconds: 499, remaining: cold },
       initial: cold, alternative: cold,
     },
     {
       name: 'unknown alternatives retain bounded cold-start liveness',
-      progress: { remainingBytes: 1000, elapsedMilliseconds: 500, silentMilliseconds: 500, remaining: cold },
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 500, silentMilliseconds: 500, remaining: cold },
       initial: cold, alternative: cold, reason: 'bootstrap-overdue',
     },
     {
       name: 'fresh progress prevents an unmeasured rescue',
-      progress: { remainingBytes: 100, elapsedMilliseconds: 300, silentMilliseconds: 0, remaining: recent(100) },
+      progress: { remainingBytes: 100, completed: false, elapsedMilliseconds: 300, silentMilliseconds: 0, remaining: recent(100) },
       initial: recent(100), alternative: cold,
     },
     {
       name: 'startup gets one alternative delivery interval',
-      progress: { remainingBytes: 1000, elapsedMilliseconds: 99, silentMilliseconds: 99, remaining: recent(1000) },
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 99, silentMilliseconds: 99, remaining: recent(1000) },
       initial: recent(1000), alternative: recent(100),
     },
     {
       name: 'old fast evidence can revalidate a slow frontier',
-      progress: { remainingBytes: 1000, elapsedMilliseconds: 400, silentMilliseconds: 5, remaining: recent(1000) },
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 400, silentMilliseconds: 5, remaining: recent(1000) },
       initial: recent(1000), alternative: stale(100), reason: 'faster-delivery',
     },
     {
       name: 'stale speed is not counted at face value',
-      progress: { remainingBytes: 1000, elapsedMilliseconds: 400, silentMilliseconds: 5, remaining: recent(300) },
+      progress: { remainingBytes: 1000, completed: false, elapsedMilliseconds: 400, silentMilliseconds: 5, remaining: recent(300) },
       initial: recent(1000), alternative: stale(100),
     },
   ]

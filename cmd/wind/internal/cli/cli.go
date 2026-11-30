@@ -47,7 +47,7 @@ const usageText = `Usage:
   ` + command.Name + ` s <path...> [options] (alias for share)
       Commit selected roots, wait for relay registration, print a suite-02 link, and scan descendants on demand.
       --split-key prints a bare link and key string for delivery over separate channels.
-      Sharing defaults load from the user config directory's windshare/config.json (or WINDSHARE_CONFIG).
+      Sharing defaults load from the user config directory's windshare/config.json (or ` + relayconfig.ConfigFileEnvironment + `).
       --front-url overrides the saved frontend; otherwise links use ws.ourworld.top.
       --configured-relays-only disables built-in candidates for this share.
       --relay overrides the saved candidate set, retaining credentials for matching addresses.
@@ -149,10 +149,17 @@ func Main() int {
 
 func loadBuiltinNetwork() (*networkconfig.Config, error) {
 	configPath, err := relayconfig.Path()
-	if err != nil {
+	// Keep non-config commands (get, resume) runnable when WINDSHARE_CONFIG_FILE
+	// is empty; account persistence binds to UnavailableStore so account commands
+	// fail with ErrEmptyConfigFileEnv (ExitUsage) instead of using MemoryStore.
+	switch {
+	case errors.Is(err, relayconfig.ErrEmptyConfigFileEnv):
+		return builtinnetwork.ConfigWithUnavailableSettings(err)
+	case err != nil:
 		return nil, err
+	default:
+		return builtinnetwork.Config(configPath)
 	}
-	return builtinnetwork.Config(configPath)
 }
 
 // Run dispatches top-level commands. Every command parses arguments and answers
@@ -258,6 +265,10 @@ func (a *App) runAccount(ctx context.Context, args []string) (code int) {
 	defer a.closeCommandApplication(closeApp, &code)
 	runner := accountcommand.Runner{Input: a.Stdin, Output: a.stderrLines(), JSONOutput: a.Stdout}
 	if service := a.application.Accounts(); service != nil {
+		if snapshot, _ := service.Snapshot(); errors.Is(snapshot.StorageErr, relayconfig.ErrEmptyConfigFileEnv) {
+			a.writeCompleteLine("account: %s", relayconfig.ErrEmptyConfigFileEnv)
+			return ExitUsage
+		}
 		runner.Service = service
 	}
 	return runner.Execute(ctx, request).Int()

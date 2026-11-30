@@ -3,7 +3,6 @@ package relayconfig
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,7 +62,7 @@ func TestRepeatedSavedMembersIdentifyTheRepairFile(t *testing.T) {
 		return nil
 	})
 	for _, err := range []error{loadErr, updateErr} {
-		if !errors.Is(err, ErrRepeatedMember) || !strings.Contains(err.Error(), fmt.Sprintf("%+q", filepath.Join(directory, path))) {
+		if !errors.Is(err, ErrRepeatedMember) || !strings.Contains(err.Error(), filepath.Join(directory, path)) {
 			t.Fatalf("repair diagnostic lost the actual file or error category: %v", err)
 		}
 	}

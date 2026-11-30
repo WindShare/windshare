@@ -24,6 +24,8 @@ export interface DeliveryEstimate {
 
 export interface DeliveryProgress {
   readonly remainingBytes: number
+  readonly completed: boolean
+  readonly carrierRetired?: boolean
   readonly elapsedMilliseconds: number
   readonly silentMilliseconds: number
   readonly remaining: DeliveryEstimate

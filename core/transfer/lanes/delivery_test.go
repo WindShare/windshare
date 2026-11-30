@@ -155,3 +155,65 @@ func TestQueuedRescueReceivesCreditBeforeReadAheadAndWithdrawsUnusedAdmission(t 
 		t.Fatal("undispatched rescue leaked ownership")
 	}
 }
+
+func TestRetiredPrimaryWithExhaustedByteBudgetRescuesWithoutWaitingForDeadForecast(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		set := newBoundaryLaneSet(t, 145)
+		descriptor := transferDescriptor(t, 1)
+		demand := validDemand(t, descriptor, 0)
+		bytes := blockDemandBytes(demand)
+
+		deliveredAllPayload := make(chan struct{})
+		primaryBlocked := make(chan struct{})
+		_ = set.Add(Identity{ID: 1}, RouteDirect, receiptLaneFunction(func(ctx context.Context, _ Demand, received func(uint64)) (records.BlockRecord, error) {
+			received(bytes)
+			close(deliveredAllPayload)
+			<-ctx.Done()
+			close(primaryBlocked)
+			return records.BlockRecord{}, ctx.Err()
+		}))
+		// Seed a slow initial forecast on lane 1 (5s) before starting the fetch;
+		// lane 2 (50ms) is added once lane 1 has accepted the demand.
+		set.mu.Lock()
+		seedDelivery(set.lanes[1], bytes, 5*time.Second, set.now())
+		set.mu.Unlock()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := set.Fetch(t.Context(), Request{Demand: demand, Validate: validateTransferRecord(demand)})
+			done <- err
+		}()
+		<-deliveredAllPayload
+
+		var rescued atomic.Bool
+		_ = set.Add(Identity{ID: 2}, RouteRelay, laneFunction(func(_ context.Context, input Demand) (records.BlockRecord, error) {
+			rescued.Store(true)
+			return transferRecord(t, descriptor, input.Index), nil
+		}))
+		set.mu.Lock()
+		seedDelivery(set.lanes[2], bytes, 50*time.Millisecond, set.now())
+		set.mu.Unlock()
+
+		// Retire lane 1 after its payload bytes exhausted the permit budget but
+		// before FetchBlock returned (missing OperationComplete).
+		if !set.Remove(Identity{ID: 1}) {
+			t.Fatal("primary lane did not retire")
+		}
+
+		// Survival threshold is HedgeDelayFactor * 50ms = 100ms (ignoring lane 1's
+		// dead 5s initial forecast); 500ms leaves ample margin for rescue polling.
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("retired primary rescue failed: %v", err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("retired primary with RemainingBytes==0 stalled past surviving hedge threshold")
+		}
+		if !rescued.Load() {
+			t.Fatal("surviving lane did not execute rescue")
+		}
+		<-primaryBlocked
+		set.Close()
+	})
+}

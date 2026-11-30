@@ -28,22 +28,32 @@ export type RescueReason = 'faster-delivery' | 'no-progress' | 'bootstrap-overdu
 export function rescueDecision(
   progress: DeliveryProgress, initial: DeliveryEstimate, alternative: DeliveryEstimate,
 ): RescueReason | undefined {
-  if (progress.remainingBytes === 0 || progress.elapsedMilliseconds < MINIMUM_RESCUE_MILLISECONDS) return undefined
+  // Exhausting estimated payload bytes is not wire completion; terminal control
+  // frames and sealed overhead can still be lost until the attempt completes.
+  if (progress.completed || progress.elapsedMilliseconds < MINIMUM_RESCUE_MILLISECONDS) return undefined
   const alternativeMilliseconds = conservativeDeliveryMilliseconds(alternative)
   // Give an active request at least one alternative delivery interval before
   // spending duplicate work on a transient startup or scheduling burst.
   if (progress.elapsedMilliseconds < alternativeMilliseconds) return undefined
   if (alternative.evidence !== 'unknown') {
-    if (progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * alternativeMilliseconds) return 'faster-delivery'
-    // An overdue forecast is not proof of zero remaining work. Stop waiting
-    // when the request is silent long enough for a measured alternative to help.
-    if (progress.silentMilliseconds >= Math.max(initial.milliseconds, HEDGE_DELAY_FACTOR * alternativeMilliseconds)) {
+    if (progress.remainingBytes > 0 && progress.remaining.milliseconds > HEDGE_DELAY_FACTOR * alternativeMilliseconds) {
+      return 'faster-delivery'
+    }
+    // Once the primary carrier is retired, its stale forecast cannot delay
+    // recovery past the surviving lane's migration and hedge window.
+    const silenceThreshold = progress.carrierRetired
+      ? HEDGE_DELAY_FACTOR * alternativeMilliseconds
+      : Math.max(initial.milliseconds, HEDGE_DELAY_FACTOR * alternativeMilliseconds)
+    if (progress.silentMilliseconds >= silenceThreshold) {
       return 'no-progress'
     }
     return undefined
   }
   // Unknown alternatives retain a bounded liveness escape, but cannot consume a
   // rescue merely by presenting an optimistic bootstrap score.
-  return progress.silentMilliseconds >= HEDGE_DELAY_FACTOR * Math.max(initial.milliseconds, alternative.milliseconds)
+  const bootstrapBase = progress.carrierRetired
+    ? alternative.milliseconds
+    : Math.max(initial.milliseconds, alternative.milliseconds)
+  return progress.silentMilliseconds >= HEDGE_DELAY_FACTOR * bootstrapBase
     ? 'bootstrap-overdue' : undefined
 }

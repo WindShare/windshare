@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/internal/buildinfo"
 )
 
@@ -190,5 +191,27 @@ func TestBuiltinNetworkLoadsLazilyOnlyWhenRequired(t *testing.T) {
 		if _, err := failingApp.defaultFrontend(); err == nil || !strings.Contains(err.Error(), "manifest unreadable") {
 			t.Fatalf("failing defaultFrontend() err = %v", err)
 		}
+	})
+
+	t.Run("empty WINDSHARE_CONFIG_FILE keeps version runnable and fails account with ExitUsage", func(t *testing.T) {
+		t.Setenv(relayconfig.ConfigFileEnvironment, "")
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Stdout:      &stdout,
+			Stderr:      &stderr,
+			Stdin:       strings.NewReader(""),
+			loadNetwork: loadBuiltinNetwork,
+		}
+		if code := app.Run(context.Background(), []string{"--version"}); code != ExitOK || stderr.Len() != 0 {
+			app.closeTerminalOutput()
+			t.Fatalf("version exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := app.Run(context.Background(), []string{"account", "status"}); code != ExitUsage || !strings.Contains(stderr.String(), relayconfig.ConfigFileEnvironment+" is set but empty") {
+			app.closeTerminalOutput()
+			t.Fatalf("account status exit=%d stderr=%q", code, stderr.String())
+		}
+		app.closeTerminalOutput()
 	})
 }

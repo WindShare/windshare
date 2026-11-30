@@ -2,7 +2,7 @@ use super::host_store::{HostChange, HostStore, host_share_state};
 use crate::{
     desktop::Desktop,
     flow_state::ShareRun,
-    localization::Text,
+    localization::{Text, language},
     model::{Overlay, Page, ShareSource},
 };
 use gpui::{App, AppContext, Context, Entity, Subscription, Window};
@@ -125,6 +125,7 @@ impl Runtime {
                 reset_local: "2026-11-21 08:00 CST".into(),
                 nickname_change_local: String::new(),
                 operation: None,
+                config_failure: None,
             },
         }))
     }
@@ -161,29 +162,29 @@ impl Runtime {
         }
     }
 
-    pub fn notice(&self, cx: &App) -> Option<String> {
+    pub fn notice(
+        &self,
+        rendered_config: Option<&windshare_host::ConfigFailure>,
+        cx: &App,
+    ) -> Option<String> {
         let Self::Native(session) = self else {
             return None;
         };
         let model = session.model(cx);
-        session
-            .error
-            .clone()
-            .or_else(|| model.command_error.clone())
-            .or_else(|| {
-                if let Connection::Closed(Err(error)) = &model.connection {
-                    Some(error.clone())
-                } else {
-                    None
-                }
-            })
+        select_runtime_notice(
+            session.error.as_deref(),
+            model.command_error.as_ref(),
+            &model.connection,
+            rendered_config,
+            language(cx),
+        )
     }
 
-    pub fn setup_cancellation_error<'a>(&self, cx: &'a App) -> Option<&'a str> {
+    pub fn setup_cancellation_error(&self, cx: &App) -> Option<String> {
         if let Self::Native(session) = self
             && let windshare_host::Setup::CancelFailed { error, .. } = &session.model(cx).setup
         {
-            Some(&error.message)
+            Some(language(cx).failure_message(error))
         } else {
             None
         }
@@ -436,3 +437,34 @@ impl Desktop {
         }
     }
 }
+
+fn select_runtime_notice(
+    session_error: Option<&str>,
+    command_error: Option<&windshare_host::Failure>,
+    connection: &Connection,
+    rendered_config: Option<&windshare_host::ConfigFailure>,
+    locale: crate::localization::Language,
+) -> Option<String> {
+    if let Some(error) = session_error {
+        return Some(error.to_owned());
+    }
+    if let Some(error) = command_error {
+        // Suppress the global command banner when the active page card already
+        // renders the exact same ConfigFailure (for example, EmptyEnvPath on
+        // Official Account settings or a blocked share card).
+        let duplicated =
+            rendered_config.is_some() && error.config_failure.as_deref() == rendered_config;
+        if !duplicated {
+            return Some(locale.failure_message(error));
+        }
+    }
+    if let Connection::Closed(Err(error)) = connection {
+        Some(error.clone())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

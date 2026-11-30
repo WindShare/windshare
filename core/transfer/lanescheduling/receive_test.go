@@ -67,3 +67,26 @@ func TestCancelledUnfinishedResponseReleasesOnlyItsRemainingBytes(t *testing.T) 
 		t.Fatal("idle lane could not restart")
 	}
 }
+
+func TestPermitCompletionMarksWireDeliveryAndIgnoresLateReceipts(t *testing.T) {
+	var window ReceiveWindow
+	start := time.Unix(1, 0)
+	permit := window.TryReserve(1024, start)
+	defer permit.Close()
+
+	permit.Receive(512, start.Add(10*time.Millisecond))
+	if permit.Progress(start.Add(20 * time.Millisecond)).Completed {
+		t.Fatal("partial receipt marked permit completed")
+	}
+	permit.Complete(start.Add(30 * time.Millisecond))
+	permit.Complete(start.Add(40 * time.Millisecond))
+	if !permit.Progress(start.Add(50*time.Millisecond)).Completed || permit.Progress(start.Add(50*time.Millisecond)).RemainingBytes != 0 {
+		t.Fatal("Complete did not finalize permit and drain remaining bytes")
+	}
+	if permit.Receive(128, start.Add(60*time.Millisecond)) {
+		t.Fatal("completed permit accepted late receipt")
+	}
+	if permit.Progress(start.Add(60*time.Millisecond)).Silent != 30*time.Millisecond {
+		t.Fatal("late receipt mutated completed permit liveness")
+	}
+}

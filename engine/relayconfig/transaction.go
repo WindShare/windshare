@@ -19,19 +19,59 @@ func (config Config) SettingsRevision() string {
 	return base64.RawURLEncoding.EncodeToString(digest[:])
 }
 
+// Read observes settings and sidecar state without acquiring a write lock or
+// creating directories/lock files unless a pending multi-file commit awaits
+// recovery, in which case statefile.Read escalates to a locked transaction.
+func (store FileStore) Read(ctx context.Context, action func(*statefile.Transaction, Config) error) error {
+	path, origin, err := store.locationWithOrigin()
+	if err != nil {
+		return err
+	}
+	var inCallback bool
+	err = statefile.Read(ctx, path, func(tx *statefile.Transaction) error {
+		current, err := readSettings(tx, origin)
+		if err != nil {
+			inCallback = true
+			return err
+		}
+		if err := action(tx, current); err != nil {
+			inCallback = true
+			return err
+		}
+		return nil
+	})
+	return wrapTransactionError(path, origin, OpLoad, err, inCallback)
+}
+
+// Transact serializes read-modify-write state operations under the store's lock,
+// preserving configuration path origin and wrapping commit/lock failures as save
+// errors while keeping read-phase failures typed as load errors.
+func (store FileStore) Transact(ctx context.Context, action func(*statefile.Transaction, Config) error) error {
+	path, origin, err := store.locationWithOrigin()
+	if err != nil {
+		return err
+	}
+	var inCallback bool
+	err = statefile.Transact(ctx, path, func(tx *statefile.Transaction) error {
+		current, err := readSettings(tx, origin)
+		if err != nil {
+			inCallback = true
+			return err
+		}
+		if err := action(tx, current); err != nil {
+			inCallback = true
+			return err
+		}
+		return nil
+	})
+	return wrapTransactionError(path, origin, OpSave, err, inCallback)
+}
+
 // Update serializes user edits across processes. Network activity never runs in
 // its callback; setup commits use the same storage transaction boundary.
 func (store FileStore) Update(ctx context.Context, change func(*Config) error) (Config, error) {
 	var committed Config
-	path, err := store.Location()
-	if err != nil {
-		return committed, err
-	}
-	err = statefile.Transact(ctx, path, func(tx *statefile.Transaction) error {
-		current, err := ReadSettings(tx)
-		if err != nil {
-			return err
-		}
+	err := store.Transact(ctx, func(tx *statefile.Transaction, current Config) error {
 		if err := change(&current); err != nil {
 			return err
 		}
@@ -51,32 +91,34 @@ func (store FileStore) Update(ctx context.Context, change func(*Config) error) (
 	return committed, err
 }
 
-func (store FileStore) save(config Config) error {
-	path, err := store.Location()
+func (store FileStore) saveEncoded(config Config, data []byte) error {
+	path, origin, err := store.locationWithOrigin()
 	if err != nil {
 		return err
 	}
-	data, err := encode(config)
-	if err != nil {
-		return err
-	}
-	return statefile.Transact(context.Background(), path, func(tx *statefile.Transaction) error {
+	err = statefile.Transact(context.Background(), path, func(tx *statefile.Transaction) error {
 		if err := tx.Put(statefile.Settings, data); err != nil {
 			return err
 		}
 		_, err := ReconcileEligibility(tx, config, nil)
 		return err
 	})
+	return wrapTransactionError(path, origin, OpSave, err, false)
 }
 
-// ReadSettings lets the setup store observe settings under the shared commit lock.
+// ReadSettings lets external transaction owners observe settings under the
+// shared commit lock when the path was already supplied explicitly.
 func ReadSettings(tx *statefile.Transaction) (Config, error) {
+	return readSettings(tx, OriginExplicit)
+}
+
+func readSettings(tx *statefile.Transaction, origin PathOrigin) (Config, error) {
 	data, err := tx.Read(statefile.Settings)
 	if errors.Is(err, os.ErrNotExist) {
 		return emptyConfig(), nil
 	}
 	if err != nil {
-		return Config{}, err
+		return Config{}, wrapConfigError(tx.SettingsPath(), origin, OpLoad, mapReadError(err))
 	}
-	return decodeSaved(tx.SettingsPath(), data)
+	return decodeSaved(tx.SettingsPath(), origin, data)
 }
