@@ -10,6 +10,9 @@ use windshare_relay_access::{
     usage::{Batch, ReportBody, UsageRecord},
 };
 
+#[path = "priority_tests.rs"]
+mod priority;
+
 fn usage_store(path: &Path) -> Database {
     let relay = Endpoint::parse("ws://localhost:8787/v2/ws")
         .unwrap()
@@ -40,6 +43,7 @@ fn only_actual_writes_in_a_forwarding_scope_count_and_midnight_splits_days() {
     assert_eq!(
         records[&([1; 32], [2; 16], 0)],
         PendingUsage {
+            priority_intervals: Vec::new(),
             bytes: 7,
             first_recorded_at: DAY_SECONDS - 1,
         }
@@ -47,6 +51,7 @@ fn only_actual_writes_in_a_forwarding_scope_count_and_midnight_splits_days() {
     assert_eq!(
         records[&([1; 32], [2; 16], 1)],
         PendingUsage {
+            priority_intervals: Vec::new(),
             bytes: 9,
             first_recorded_at: DAY_SECONDS,
         }
@@ -102,6 +107,7 @@ fn micro_usage_coalesces_until_threshold_age_midnight_or_shutdown() {
     assert_eq!(
         aged.ready[&(issuer, [2; 16], 1)],
         PendingUsage {
+            priority_intervals: Vec::new(),
             bytes: 6144,
             first_recorded_at: t0,
         }
@@ -164,11 +170,13 @@ async fn flush_reads_the_clock_after_draining_midnight_usage() {
             seq: NonZeroU64::new(1).unwrap(),
             records: vec![
                 UsageRecord {
+                    priority_intervals: Vec::new(),
                     account,
                     day: 0,
                     bytes: 7
                 },
                 UsageRecord {
+                    priority_intervals: Vec::new(),
                     account,
                     day: 1,
                     bytes: 9
@@ -181,6 +189,7 @@ async fn flush_reads_the_clock_after_draining_midnight_usage() {
         BTreeMap::from([(
             (issuer, account, 1),
             PendingUsage {
+                priority_intervals: Vec::new(),
                 bytes: 11,
                 first_recorded_at: DAY_SECONDS,
             },
@@ -196,6 +205,7 @@ fn persisted_batches_retain_sequence_ids_and_bytes_across_process_restart() {
     let issuer = [3; 32];
     let node = [2; 32];
     let records = vec![UsageRecord {
+        priority_intervals: Vec::new(),
         account: [4; 16],
         day: 0,
         bytes: 17,
@@ -226,11 +236,13 @@ fn unusable_outbox_entries_are_preserved_without_blocking_the_next_batch() {
     let issuer = [3; 32];
     let node = [2; 32];
     let good_records = vec![UsageRecord {
+        priority_intervals: Vec::new(),
         account: [4; 16],
         day: 0,
         bytes: 17,
     }];
     let invalid_records = vec![UsageRecord {
+        priority_intervals: Vec::new(),
         account: [4; 16],
         day: 1,
         bytes: 17,
@@ -394,17 +406,51 @@ impl FakeAuthority {
         }
     }
 
+    fn entitlements(
+        &mut self,
+        resident_accounts: &[[u8; 16]],
+        now: u64,
+    ) -> Vec<windshare_relay_access::usage::AccountEntitlement> {
+        use windshare_relay_access::{
+            entitlement::{ENTITLEMENT_LIFETIME, Entitlement},
+            usage::AccountEntitlement,
+        };
+        let day = now / DAY_SECONDS;
+        let remaining = self.daily_limit.saturating_sub(self.used_bytes);
+        resident_accounts
+            .iter()
+            .map(|&account| {
+                self.entitlement_version += 1;
+                AccountEntitlement {
+                    account,
+                    entitlement: Entitlement {
+                        version: self.entitlement_version,
+                        day,
+                        valid_until: now
+                            .saturating_add(ENTITLEMENT_LIFETIME)
+                            .min((day + 1) * DAY_SECONDS),
+                        remaining_bytes: remaining,
+                        remaining_priority_seconds: 600,
+                    },
+                }
+            })
+            .collect()
+    }
+
     fn handle(&mut self, body: &[u8], now: u64) -> FakeResponse {
         use sha2::{Digest, Sha256};
         use windshare_relay_access::{
-            entitlement::{ENTITLEMENT_LIFETIME, Entitlement},
             trust,
-            usage::{
-                AccountEntitlement, NodePolicy, RESPONSE_DOMAIN, Reply, ReportResult, SignedReply,
-            },
+            usage::{NodePolicy, RESPONSE_DOMAIN, Reply, ReportResult, SignedReply},
         };
         let batch: Batch = serde_json::from_slice(&body[..body.len() - 64]).unwrap();
         let result = match &batch.body {
+            ReportBody::EntitlementLookup { accounts } => {
+                self.order.push("lookup");
+                ReportResult::Entitlements {
+                    entitlements: self.entitlements(accounts, now),
+                }
+            }
             ReportBody::Status {
                 resident_accounts,
                 build,
@@ -416,25 +462,7 @@ impl FakeAuthority {
                     return FakeResponse::Status(status);
                 }
                 self.last_status = Some(batch.clone());
-                let day = now / DAY_SECONDS;
-                let remaining = self.daily_limit.saturating_sub(self.used_bytes);
-                let entitlements = resident_accounts
-                    .iter()
-                    .map(|&account| {
-                        self.entitlement_version += 1;
-                        AccountEntitlement {
-                            account,
-                            entitlement: Entitlement {
-                                version: self.entitlement_version,
-                                day,
-                                valid_until: now
-                                    .saturating_add(ENTITLEMENT_LIFETIME)
-                                    .min((day + 1) * DAY_SECONDS),
-                                remaining_bytes: remaining,
-                            },
-                        }
-                    })
-                    .collect();
+                let entitlements = self.entitlements(resident_accounts, now);
                 ReportResult::Status {
                     entitlements,
                     restriction_version: self.restriction_version,
@@ -687,7 +715,7 @@ async fn report_cycle_still_refreshes_status_when_usage_retry_fails() {
     assert_eq!(order, vec!["usage", "status"]);
     assert_eq!(
         reporter.node.access.class(attribution, now),
-        (Class::Standard, Some(Allowance::Available))
+        (Class::Priority, Some(Allowance::Available))
     );
     assert_eq!(updates.borrow().restriction_version, 3);
     let node = reporter.signing_key.verifying_key().to_bytes();
@@ -771,6 +799,7 @@ async fn shutdown_flushes_coalesced_micro_usage_without_waiting_for_threshold() 
         ReportBody::Usage {
             seq: NonZeroU64::new(1).unwrap(),
             records: vec![UsageRecord {
+                priority_intervals: Vec::new(),
                 account: [2; 16],
                 day: now / DAY_SECONDS,
                 bytes: 2048,

@@ -365,6 +365,18 @@ impl Language {
         }
     }
 
+    pub fn priority_time(self, seconds: u64) -> String {
+        let (minutes, seconds) = (seconds / 60, seconds % 60);
+        match (self, minutes, seconds) {
+            (Self::English, 0, s) => format!("{s}s"),
+            (Self::English, m, 0) => format!("{m}m"),
+            (Self::English, m, s) => format!("{m}m {s}s"),
+            (Self::SimplifiedChinese, 0, s) => format!("{s} 秒"),
+            (Self::SimplifiedChinese, m, 0) => format!("{m} 分钟"),
+            (Self::SimplifiedChinese, m, s) => format!("{m} 分 {s} 秒"),
+        }
+    }
+
     pub fn minutes_ago(self, minutes: u32) -> String {
         match self {
             Self::English => format!(

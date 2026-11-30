@@ -26,6 +26,7 @@ fn fixture() -> (SigningKey, SigningKey, Generation, Ticket, TrustStore) {
             day: NOW / DAY_SECONDS,
             valid_until: NOW + ENTITLEMENT_LIFETIME,
             remaining_bytes: 100,
+            remaining_priority_seconds: 600,
         },
     };
     let certified =
@@ -69,6 +70,7 @@ fn identity_outlives_entitlement_without_replenishing_it() {
         day: spent.day + 1,
         valid_until: (spent.day + 1) * DAY_SECONDS + ENTITLEMENT_LIFETIME,
         remaining_bytes: 100,
+        remaining_priority_seconds: 600,
     };
     assert!(advance(&mut cached, next_day));
     assert!(!advance(&mut cached, spent));
@@ -212,4 +214,34 @@ fn malformed_key_ids_are_invalid_even_for_a_different_generation() {
             Err(VerificationError::Invalid(Error::Lifetime))
         );
     }
+}
+
+#[test]
+fn traffic_and_priority_balances_define_a_single_fresh_class() {
+    let (_, _, _, ticket, _) = fixture();
+    for (bytes, seconds, state, class) in [
+        (1, DAY_SECONDS, Allowance::Available, Class::Priority),
+        (1, 0, Allowance::PrioritySpent, Class::Standard),
+        (0, 600, Allowance::Spent, Class::Lowest),
+        (0, 0, Allowance::Spent, Class::Lowest),
+    ] {
+        let value = Entitlement {
+            remaining_bytes: bytes,
+            remaining_priority_seconds: seconds,
+            ..ticket.entitlement
+        };
+        assert!(value.valid_snapshot(NOW));
+        assert_eq!(
+            (value.allowance(NOW), Entitlement::class(state)),
+            (state, class)
+        );
+        assert_eq!(value.allowance(value.valid_until), Allowance::Stale);
+    }
+    assert!(
+        !Entitlement {
+            remaining_priority_seconds: DAY_SECONDS + 1,
+            ..ticket.entitlement
+        }
+        .valid_snapshot(NOW)
+    );
 }

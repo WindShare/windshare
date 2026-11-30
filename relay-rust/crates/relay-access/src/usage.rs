@@ -1,7 +1,9 @@
 //! Authority traffic records are transport-neutral and never contain content metadata.
+mod intervals;
 use crate::{AccountId, Issuer, build::NodeBuild, entitlement::Entitlement};
 use alloc::{string::String, vec::Vec};
 use core::num::NonZeroU64;
+pub use intervals::{DayInterval, MAX_RECORD_INTERVALS, canonicalize, union};
 use serde::{Deserialize, Serialize};
 
 pub const REPORT_INTERVAL_SECONDS: u64 = 60;
@@ -16,18 +18,21 @@ pub const MAX_USAGE_SEQ: u64 = i64::MAX.cast_unsigned();
 pub const USAGE_DOMAIN: &[u8] = b"windshare/node-usage/v2\0";
 pub const RESPONSE_DOMAIN: &[u8] = b"windshare/authority-response/v3\0";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageRecord {
     pub account: AccountId,
     pub day: u64,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub priority_intervals: Vec<DayInterval>,
 }
 
 impl UsageRecord {
-    pub fn valid(self, created_at: u64) -> bool {
+    pub fn valid(&self, created_at: u64) -> bool {
         self.account != [0; 16]
-            && self.bytes > 0
+            && (self.bytes > 0 || !self.priority_intervals.is_empty())
+            && intervals::valid(&self.priority_intervals, self.day, created_at)
             && self.day <= created_at / crate::entitlement::DAY_SECONDS
     }
 }
@@ -108,6 +113,9 @@ pub enum ReportBody {
         seq: NonZeroU64,
         records: Vec<UsageRecord>,
     },
+    EntitlementLookup {
+        accounts: Vec<AccountId>,
+    },
     Status {
         resident_accounts: Vec<AccountId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,6 +145,12 @@ impl Batch {
                     && !records.is_empty()
                     && records.len() <= MAX_REPORT_RECORDS
                     && records.iter().all(|record| record.valid(self.created_at))
+            }
+            ReportBody::EntitlementLookup { accounts } => {
+                !accounts.is_empty()
+                    && accounts.len() <= STATUS_BATCH_ENTRIES
+                    && accounts[0] != [0; 16]
+                    && accounts.windows(2).all(|p| p[0] < p[1])
             }
             ReportBody::Status {
                 resident_accounts,
@@ -189,6 +203,9 @@ pub struct Reply<T> {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReportResult {
+    Entitlements {
+        entitlements: Vec<AccountEntitlement>,
+    },
     UsageReceived {
         acknowledged_seq: u64,
     },

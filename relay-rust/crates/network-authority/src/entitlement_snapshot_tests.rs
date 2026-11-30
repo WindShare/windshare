@@ -1,5 +1,5 @@
 use super::*;
-use crate::accounts::DAILY_BYTES_VERSION_KEY;
+use crate::accounts::ALLOWANCE_POLICY_VERSION_KEY;
 use windshare_relay_access::{device_login::Invitation, usage::SignedReply};
 
 fn signed_status_for(
@@ -71,11 +71,13 @@ fn status_reads_global_allowance_once_and_each_resident_account_once() {
             seq: NonZeroU64::new(1).unwrap(),
             records: vec![
                 UsageRecord {
+                    priority_intervals: Vec::new(),
                     account: first,
                     day,
                     bytes: 1_500,
                 },
                 UsageRecord {
+                    priority_intervals: Vec::new(),
                     account: second,
                     day,
                     bytes: 4_000,
@@ -98,7 +100,7 @@ fn status_reads_global_allowance_once_and_each_resident_account_once() {
     let signed_reply = authority.usage(&signed).unwrap();
     assert_eq!(authority.environment.now_calls(), 1);
     assert_eq!(authority.store.key_reads("settings"), 1);
-    assert_eq!(authority.store.key_reads(DAILY_BYTES_VERSION_KEY), 1);
+    assert_eq!(authority.store.key_reads(ALLOWANCE_POLICY_VERSION_KEY), 1);
 
     for existing in [first, second, third] {
         assert_eq!(authority.store.key_reads(&key("account", &existing)), 1);
@@ -147,7 +149,7 @@ fn empty_status_skips_allowance_policy_reads() {
     let signed_reply = authority.usage(&signed).unwrap();
     assert_eq!(authority.environment.now_calls(), 1);
     assert_eq!(authority.store.key_reads("settings"), 0);
-    assert_eq!(authority.store.key_reads(DAILY_BYTES_VERSION_KEY), 0);
+    assert_eq!(authority.store.key_reads(ALLOWANCE_POLICY_VERSION_KEY), 0);
     assert!(matches!(
         decode_reply(&authority, signed_reply).result,
         ReportResult::Status { entitlements, .. } if entitlements.is_empty()
@@ -169,7 +171,7 @@ fn refresh_and_device_approval_avoid_redundant_account_reads() {
     assert_eq!(authority.environment.now_calls(), 1);
     assert_eq!(authority.store.key_reads(&account_key), 1);
     assert_eq!(authority.store.key_reads("settings"), 1);
-    assert_eq!(authority.store.key_reads(DAILY_BYTES_VERSION_KEY), 1);
+    assert_eq!(authority.store.key_reads(ALLOWANCE_POLICY_VERSION_KEY), 1);
 
     let mut trusted = TrustStore::default();
     trusted
@@ -202,7 +204,7 @@ fn refresh_and_device_approval_avoid_redundant_account_reads() {
     assert_eq!(authority.environment.now_calls(), 1);
     assert_eq!(authority.store.key_reads(&account_key), 0);
     assert_eq!(authority.store.key_reads("settings"), 1);
-    assert_eq!(authority.store.key_reads(DAILY_BYTES_VERSION_KEY), 1);
+    assert_eq!(authority.store.key_reads(ALLOWANCE_POLICY_VERSION_KEY), 1);
 }
 
 #[test]
@@ -222,11 +224,13 @@ fn charge_usage_deduplicates_account_existence_checks_across_days() {
             seq: NonZeroU64::new(1).unwrap(),
             records: vec![
                 UsageRecord {
+                    priority_intervals: Vec::new(),
                     account,
                     day: day - 1,
                     bytes: 250,
                 },
                 UsageRecord {
+                    priority_intervals: Vec::new(),
                     account,
                     day,
                     bytes: 750,
@@ -253,9 +257,10 @@ fn entitlement_policy_clamps_valid_until_at_utc_midnight_and_rejects_version_ove
     let near_midnight = 3 * DAY_SECONDS - 10;
     let policy = authority.entitlement_policy(near_midnight).unwrap();
     let entitlement = policy
-        .evaluate(DailyUsageRecord {
+        .evaluate(&DailyUsageRecord {
             bytes: 128,
             version: 2,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(entitlement.day, 2);
@@ -263,9 +268,10 @@ fn entitlement_policy_clamps_valid_until_at_utc_midnight_and_rejects_version_ove
     assert!(entitlement.valid_snapshot(near_midnight));
     assert!(
         policy
-            .evaluate(DailyUsageRecord {
+            .evaluate(&DailyUsageRecord {
                 bytes: 0,
                 version: u64::MAX,
+                ..Default::default()
             })
             .is_err()
     );

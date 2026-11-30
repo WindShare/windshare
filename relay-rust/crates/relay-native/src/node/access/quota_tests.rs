@@ -8,7 +8,10 @@ fn quota(version: u64, day: u64, valid_until: u64) -> Quota {
         day,
         version,
         valid_until,
-        remaining_bytes: Some(10),
+        balance: Some(QuotaBalance {
+            remaining_bytes: 10,
+            remaining_priority_seconds: 600,
+        }),
     }
 }
 
@@ -23,7 +26,7 @@ fn quota_expires_before_its_version_and_previous_days_cannot_be_revived() {
     assert_eq!(quotas.allowance(KEY, now), Allowance::Available);
 
     assert_eq!(quotas.retire_before(21, now + 50), 1);
-    assert_eq!(quotas.accounts[&KEY].remaining_bytes, None);
+    assert_eq!(quotas.accounts[&KEY].balance, None);
     assert_eq!(quotas.accounts[&KEY].valid_until, newer.valid_until);
     assert_eq!(quotas.allowance(KEY, now + 50), Allowance::Stale);
     assert!(!quotas.advance(KEY, old, now + 50));

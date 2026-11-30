@@ -2,7 +2,7 @@ use super::{Key, PendingUsage, Reporter, backoff::AuthorityError};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use windshare_relay_access::usage::{
-    Batch, Load, ReportBody, ReportResult, STATUS_BATCH_ENTRIES, USAGE_BATCH_ENTRIES, UsageRecord,
+    Batch, Load, ReportBody, ReportResult, STATUS_BATCH_ENTRIES, UsageRecord,
 };
 
 const _: () = assert!(crate::config::MAX_RESIDENT_SHARES <= STATUS_BATCH_ENTRIES);
@@ -15,6 +15,7 @@ pub(super) enum FlushMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct StatusRefresh {
+    pub disabled: bool,
     pub restriction_version: u64,
     pub acknowledged_seq: u64,
 }
@@ -85,7 +86,20 @@ impl Reporter {
             return Ok(false);
         }
         // The scheduling tick can precede a concurrent write across UTC midnight.
-        let created_at = clock().unsigned_abs();
+        let created_at = records.iter().fold(
+            clock().max(0).cast_unsigned(),
+            |latest, ((_, _, day), usage)| {
+                let start = day.saturating_mul(super::DAY_SECONDS);
+                latest.max(
+                    start.saturating_add(
+                        usage
+                            .priority_intervals
+                            .last()
+                            .map_or(0, |i| u64::from(i.1)),
+                    ),
+                )
+            },
+        );
         let result = self.persist(&records, created_at).await;
         if result.is_err() {
             self.node.usage.restore(records);
@@ -107,18 +121,23 @@ impl Reporter {
                 account: *account,
                 day: *day,
                 bytes: pending.bytes,
+                priority_intervals: pending.priority_intervals.clone(),
             })
             .collect();
         if records.is_empty() {
             return Ok(false);
         }
-        let chunks: Vec<Vec<UsageRecord>> = records
-            .chunks(USAGE_BATCH_ENTRIES)
-            .map(ToOwned::to_owned)
-            .collect();
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.enqueue_usage(issuer, node, created_at, &chunks))
-            .await??;
+        tokio::task::spawn_blocking(move || {
+            let chunks = crate::storage::usage_batch::Budget::new(issuer, node, created_at)?.split(records)?;
+            store.enqueue_usage(issuer, node, created_at, &chunks)?;
+            for record in chunks.iter().flatten().filter(|r| !r.priority_intervals.is_empty()) {
+                tracing::debug!(event = "priority_intervals_flushed", ?node, account = ?record.account,
+                    day = record.day, intervals = record.priority_intervals.len(),
+                    seconds = record.priority_intervals.iter().map(|i| i.seconds()).sum::<u64>());
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await??;
         Ok(true)
     }
 
@@ -153,20 +172,23 @@ impl Reporter {
                 "expected node status"
             )));
         };
-        if !(policy.version > 0
-            && entitlements.len() <= STATUS_BATCH_ENTRIES
-            && entitlements.iter().all(|entry| {
-                entry.entitlement.valid_snapshot(reply.issued_at)
-                    && accounts.binary_search(&entry.account).is_ok()
-            }))
+        if policy.version == 0
+            || !super::lookup::valid_entitlements(&entitlements, &accounts, reply.issued_at)
         {
             return Err(AuthorityError::transient(anyhow::anyhow!(
                 "invalid node status"
             )));
         }
         let entitlement_count = entitlements.len();
-        self.persist_status(generation, policy, entitlements, acknowledged_seq)
-            .await?;
+        self.persist_access(
+            generation,
+            crate::storage::AccessReport::Status {
+                policy,
+                acknowledged_seq,
+            },
+            entitlements,
+        )
+        .await?;
         self.node.access.observe_device_login(issuer, login);
         tracing::debug!(
             event = "authority_status_refreshed",
@@ -178,6 +200,7 @@ impl Reporter {
             acknowledged_seq,
         );
         Ok(StatusRefresh {
+            disabled: policy.admission == windshare_relay_access::usage::Admission::Disabled,
             restriction_version,
             acknowledged_seq,
         })
@@ -212,7 +235,7 @@ impl Reporter {
         .await??;
         let record_count = match &pending.batch.body {
             ReportBody::Usage { records, .. } => records.len(),
-            ReportBody::Status { .. } => 0,
+            ReportBody::EntitlementLookup { .. } | ReportBody::Status { .. } => 0,
         };
         tracing::info!(
             event = "usage_batch_acknowledged",

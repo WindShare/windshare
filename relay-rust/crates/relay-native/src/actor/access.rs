@@ -165,6 +165,11 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 class,
                 allowance,
             } => {
+                if allowance == Some(windshare_relay_access::entitlement::Allowance::Stale)
+                    && !self.has_terminal_authority()
+                {
+                    self.node.usage.request_entitlement(attribution);
+                }
                 let decision = RegistrationDecision::Granted(attribution);
                 tracing::info!(
                     event = "registration_authorized",

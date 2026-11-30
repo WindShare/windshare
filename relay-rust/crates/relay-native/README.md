@@ -53,22 +53,21 @@ authority changes require restart. Unknown fields and invalid policies fail vali
 HTTP liveness independently of relay capacity; UDP STUN has its own private health
 endpoint. Ctrl-C or SIGTERM joins relay, reporter and STUN teardown.
 
-A node-wide governor gives owners strict priority and shares remaining capacity
-across public classes (weighted toward standard so lowest keeps a small
-signaling/progress share without starving), then fairly across principals and
-sessions. Idle capacity is shared. Bounded flow queues preserve order; scheduling
-and writer capacity are obtained before synchronous forwarding authorization.
-Bandwidth-pressure controls let clients back off without losing downloaded progress.
+Owners preempt public traffic. During congestion the governor shares public bandwidth
+between Priority, Standard and Lowest at a 30:5:1 ratio, then fairly across principals
+and sessions. Local service keys receive Priority. Idle capacity is shared.
 
-Actual forwarded account bytes are split by UTC day. Durable signed minute batches
-retry idempotently, independently of zero-byte entitlement refreshes. Expired or spent
-allowance lowers scheduling priority without dropping account attribution. Blocks and
-credential revocations independently stop registration, join, resume and active
-forwarding. Local owner credentials remain independent of official account policy.
+Official accounts spend priority time only when competing with another principal for
+saturated bandwidth. The authority unions usage intervals across nodes by UTC day.
+Spending the daily priority time moves an account to Standard. Spending its relay data,
+or waiting for a fresh allowance, moves it to Lowest. Completed socket writes count
+toward daily relay data. Restrictions and revocations independently control access.
 
 REGISTER acknowledgements follow committed SQLite receipts. STOP retains its permanent
 intent through cleanup; process restart recovers committed ownership and grace.
-Schema version 5 rejects older databases. Unsubmitted frames are discarded on closure;
+Schema v7 migrates v6 quota watermarks and refreshes both balances. Roll out the authority,
+official nodes (canary first) and clients together for the signed ticket change.
+Unsubmitted frames are discarded on closure;
 already submitted bytes may still arrive. Slow socket writes cannot block share actors.
 
 `make rust` covers protocol, persistence, fair scheduling, admission, usage, HTTP/STUN,

@@ -154,7 +154,9 @@ impl Service {
                     version = quota.version,
                     day = quota.day,
                     valid_until = quota.valid_until,
-                    remaining_bytes = quota.remaining_bytes,
+                    remaining_bytes = quota.balance.map(|b| b.remaining_bytes),
+                    remaining_priority_seconds =
+                        quota.balance.map(|b| b.remaining_priority_seconds),
                 );
             }
         }

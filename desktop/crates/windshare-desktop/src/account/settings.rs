@@ -25,6 +25,7 @@ const fn status_badge(view: &AccountView) -> (Text, Tone) {
     match view.status.state {
         AccountState::Ready => match view.status.allowance {
             Allowance::Available => (Text::AccountStatusReady, Tone::Mint),
+            Allowance::PrioritySpent => (Text::AccountStandardPriority, Tone::Neutral),
             Allowance::Spent => (Text::AccountStatusSpent, Tone::Peach),
             Allowance::Stale => (Text::AccountStatusUpdating, Tone::Neutral),
         },
@@ -160,7 +161,14 @@ impl Desktop {
     pub(crate) fn account_attention_tone(&self, cx: &gpui::App) -> Option<Tone> {
         let view = self.account_view(cx)?;
         match view.status.state {
-            AccountState::Ready if view.status.allowance == Allowance::Available => None,
+            AccountState::Ready
+                if matches!(
+                    view.status.allowance,
+                    Allowance::Available | Allowance::PrioritySpent
+                ) =>
+            {
+                None
+            }
             AccountState::Ready if view.status.allowance == Allowance::Spent => Some(Tone::Peach),
             AccountState::EmailRequired => Some(Tone::Peach),
             AccountState::TemporarilyUnavailable
@@ -433,17 +441,30 @@ impl Desktop {
         let locale = language(cx);
         let busy = self.account_busy(cx);
         match view.status.state {
-            AccountState::Ready if view.status.allowance == Allowance::Available => row()
-                .flex_wrap()
-                .gap(px(10.))
-                .items_baseline()
-                .child(
-                    theme
-                        .heading(byte_size(view.status.remaining_bytes), 28.)
-                        .font_family(FONT)
-                        .text_color(theme.accent_text()),
-                )
-                .child(theme.caption(locale.text(Text::AccountRemainingShort))),
+            AccountState::Ready
+                if matches!(
+                    view.status.allowance,
+                    Allowance::Available | Allowance::PrioritySpent
+                ) =>
+            {
+                let metric = |amount: String, label: Text| {
+                    column()
+                        .gap(px(4.))
+                        .child(theme.heading(amount, 24.).font_family(FONT))
+                        .child(theme.caption(locale.text(label)))
+                };
+                row()
+                    .flex_wrap()
+                    .gap(px(28.))
+                    .child(metric(
+                        byte_size(view.status.remaining_bytes),
+                        Text::AccountRemaining,
+                    ))
+                    .child(metric(
+                        locale.priority_time(view.status.remaining_priority_seconds),
+                        Text::AccountPriorityRemaining,
+                    ))
+            }
             AccountState::Ready if view.status.allowance == Allowance::Spent => column()
                 .gap(px(6.))
                 .child(

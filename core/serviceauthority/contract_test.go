@@ -69,6 +69,19 @@ func TestRustAuthorityContractsAndMonotonicIdentity(t *testing.T) {
 	if Advance(ticket.Entitlement, renewed) != renewed || Advance(renewed, ticket.Entitlement) != renewed {
 		t.Fatal("lease renewal did not advance monotonically")
 	}
+	prioritySpent := ticket.Entitlement
+	if prioritySpent.RemainingPrioritySeconds != 600 || prioritySpent.Allowance(now) != AllowanceAvailable {
+		t.Fatalf("initial priority allowance = %+v", prioritySpent)
+	}
+	prioritySpent.RemainingPrioritySeconds = 0
+	if prioritySpent.Allowance(now) != AllowancePrioritySpent {
+		t.Fatal("expected standard priority with relay data remaining")
+	}
+	outOfRange := ticket.Entitlement
+	outOfRange.RemainingPrioritySeconds = DaySeconds + 1
+	if outOfRange.ValidSnapshot(ticket.IssuedAt) {
+		t.Fatal("accepted more than one day of priority time")
+	}
 	spent := refreshed.Entitlement
 	spent.Version++
 	spent.RemainingBytes = 0
@@ -77,10 +90,11 @@ func TestRustAuthorityContractsAndMonotonicIdentity(t *testing.T) {
 		t.Fatal("old ticket replenished allowance")
 	}
 	nextDay := Entitlement{
-		Version:        1,
-		Day:            spent.Day + 1,
-		ValidUntil:     (spent.Day+1)*DaySeconds + EntitlementLifetime,
-		RemainingBytes: ticket.Entitlement.RemainingBytes,
+		Version:                  1,
+		Day:                      spent.Day + 1,
+		ValidUntil:               (spent.Day+1)*DaySeconds + EntitlementLifetime,
+		RemainingBytes:           ticket.Entitlement.RemainingBytes,
+		RemainingPrioritySeconds: ticket.Entitlement.RemainingPrioritySeconds,
 	}
 	if Advance(spent, nextDay) != nextDay || Advance(nextDay, spent) != nextDay {
 		t.Fatal("new UTC day did not supersede prior day version")

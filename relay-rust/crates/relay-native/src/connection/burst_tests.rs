@@ -54,12 +54,12 @@ async fn paced_bursts_preserve_weighted_bytes_in_either_actor_order() {
         for reverse in [true, false] {
             let (_dir, node, [account, _]) = network(rate as u64);
             let sent = serve(&node, [account, Attribution::Anonymous], frame, reverse).await;
-            let (standard, lowest) = (sent[0] / frame, sent[1] / frame);
+            let (priority, lowest) = (sent[0] / frame, sent[1] / frame);
             let total = expected_frames(rate, frame);
-            assert_eq!(standard + lowest, total);
+            assert_eq!(priority + lowest, total);
             assert!(
-                lowest.abs_diff(total / 20) <= 1,
-                "standard={standard}, lowest={lowest}, total={total}"
+                lowest.abs_diff(total / 31) <= 1,
+                "priority={priority}, lowest={lowest}, total={total}"
             );
         }
     }

@@ -15,7 +15,7 @@ mod residency;
 mod tests;
 pub use policy::{Policy, TrustedIssuer};
 use quota::Quotas;
-pub(crate) use quota::{AccountKey, Quota};
+pub(crate) use quota::{AccountKey, Quota, QuotaBalance};
 pub(crate) use residency::Residency;
 use windshare_relay_access::usage::{Admission, NodePolicy};
 
@@ -130,6 +130,10 @@ impl Service {
         self.read().share_limit(priority)
     }
 
+    pub(super) fn revision(&self) -> u64 {
+        *self.changes.borrow()
+    }
+
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
     }
@@ -157,8 +161,17 @@ impl Service {
         self.read().owner(attribution)
     }
 
+    pub(super) fn classifier(&self, now: u64) -> impl Fn(Attribution) -> Class + '_ {
+        let state = self.read();
+        move |attribution| state.class(attribution, now).0
+    }
+
     pub fn class(&self, attribution: Attribution, now: u64) -> (Class, Option<Allowance>) {
         self.read().class(attribution, now)
+    }
+
+    pub(crate) fn allowance(&self, issuer: Issuer, account: AccountId, now: u64) -> Allowance {
+        self.read().quotas.allowance((issuer, account), now)
     }
 
     pub fn refresh(&self, issuer: Issuer, account: AccountId, next: Entitlement, now: u64) -> bool {
@@ -175,7 +188,8 @@ impl Service {
                 version = next.version,
                 day = next.day,
                 valid_until = next.valid_until,
-                remaining_bytes = next.remaining_bytes
+                remaining_bytes = next.remaining_bytes,
+                remaining_priority_seconds = next.remaining_priority_seconds
             );
         }
         changed
@@ -284,7 +298,7 @@ impl State {
     pub(super) fn class(&self, attribution: Attribution, now: u64) -> (Class, Option<Allowance>) {
         match attribution {
             Attribution::Credential { .. } if self.owner(attribution) => (Class::Owner, None),
-            Attribution::Credential { .. } => (Class::Standard, None),
+            Attribution::Credential { .. } => (Class::Priority, None),
             Attribution::Anonymous => (Class::Lowest, None),
             Attribution::Account {
                 issuer, account, ..

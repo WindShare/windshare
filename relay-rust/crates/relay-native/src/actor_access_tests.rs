@@ -141,6 +141,7 @@ fn access_fixture(now: u64) -> (SigningGeneration, String, Policy) {
             day: now / DAY_SECONDS,
             valid_until: now + ENTITLEMENT_LIFETIME,
             remaining_bytes: 1000,
+            remaining_priority_seconds: 600,
         },
     };
     let account_bearer = URL_SAFE_NO_PAD.encode(ticket.issue(generation, &key).unwrap());
@@ -823,7 +824,7 @@ async fn registration_authorized_traces_record_class_and_specific_refusal_reason
 
     let granted = capture_registration(&node, &fixture, Some(&account_bearer)).await;
     assert_eq!(granted.len(), 1);
-    assert_eq!(granted[0]["fields"]["class"], "Standard");
+    assert_eq!(granted[0]["fields"]["class"], "Priority");
     assert_eq!(granted[0]["fields"]["allowance"], "Some(Available)");
     assert!(granted[0]["fields"].get("reason").is_none());
 
@@ -906,4 +907,33 @@ async fn disabling_self_hosted_contribution_keeps_local_service_keys_and_drops_p
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn stale_lookup_only_follows_successful_live_admission_to_the_reporting_node() {
+    let fixture = Fixture::new();
+    let now = fixture.now(false).0 / 1000;
+    let (generation, ticket, policy) = access_fixture(now - ENTITLEMENT_LIFETIME);
+    let node = Runtime::default();
+    node.access.configure(policy).unwrap();
+    node.usage.configure(generation.issuer);
+    set_admission(&node, generation, 1, Admission::Accepting);
+    assert!(
+        with_sender(&node, &fixture, Some(&ticket), async |sender| {
+            sender.finish_registration(&fixture).await;
+        })
+        .await
+    );
+    assert_eq!(node.usage.take_entitlement_requests(), [[3; 16]]);
+    set_admission(&node, generation, 2, Admission::Disabled);
+    assert!(
+        !with_sender(&node, &fixture, Some(&ticket), async |sender| {
+            assert_refused(&mut sender.writer, ErrorFrame::AccessDenied).await;
+        })
+        .await
+    );
+    assert_eq!(
+        node.usage.take_entitlement_requests(),
+        Vec::<[u8; 16]>::new()
+    );
 }

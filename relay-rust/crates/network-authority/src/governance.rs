@@ -1,7 +1,7 @@
 use crate::{
     Authority, Environment, Fault, RegistrationMode, RegistrationPolicy, Settings, SettingsChanges,
     Store,
-    accounts::DAILY_BYTES_VERSION_KEY,
+    accounts::ALLOWANCE_POLICY_VERSION_KEY,
     store::{key, save},
 };
 use anyhow::{Result, anyhow, ensure};
@@ -66,6 +66,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
         ensure!(
             (16..=30).contains(&settings.pow_bits)
                 && settings.daily_bytes > 0
+                && (60..=windshare_relay_access::entitlement::DAY_SECONDS)
+                    .contains(&settings.daily_priority_seconds)
                 && settings.source_rate.burst > 0
                 && settings.source_rate.refill_seconds > 0
                 && settings.global_rate.burst > 0
@@ -77,12 +79,14 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let mode = settings.registration.mode(account_count, email_configured);
         if settings != current {
             save(&mut self.store, "settings", &settings)?;
-            if settings.daily_bytes != current.daily_bytes {
+            if settings.daily_bytes != current.daily_bytes
+                || settings.daily_priority_seconds != current.daily_priority_seconds
+            {
                 let next_version = self
-                    .daily_bytes_version()?
+                    .allowance_policy_version()?
                     .checked_add(1)
                     .ok_or_else(|| anyhow!("entitlement version exhausted"))?;
-                save(&mut self.store, DAILY_BYTES_VERSION_KEY, &next_version)?;
+                save(&mut self.store, ALLOWANCE_POLICY_VERSION_KEY, &next_version)?;
             }
             tracing::info!(
                 event = "authority_policy_changed",

@@ -117,6 +117,7 @@ impl Runtime {
                     pending_email: None,
                     allowance: Allowance::Available,
                     remaining_bytes: PREVIEW_REMAINING_BYTES,
+                    remaining_priority_seconds: 600,
                     reset_at: String::new(),
                     reason: String::new(),
                 },

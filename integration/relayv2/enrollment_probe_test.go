@@ -89,7 +89,7 @@ func TestEnrollmentThroughNativeTLSIngress(t *testing.T) {
 		t.Fatal(err)
 	}
 	day := now / serviceauthority.DaySeconds
-	entitlement := []any{1, day, min(now+180, (day+1)*serviceauthority.DaySeconds), 4096}
+	entitlement := []any{1, day, min(now+180, (day+1)*serviceauthority.DaySeconds), 4096, 600}
 	ticket := signed(onlineKey, serviceauthority.TicketDomain, []any{1, []byte(root), 1, []byte("ordinary-account"),
 		[]byte("login-credential"), now, now + 180, "official", entitlement})
 	sender, err := relayv2.DialSender(ctx, relayv2.SenderConfig{

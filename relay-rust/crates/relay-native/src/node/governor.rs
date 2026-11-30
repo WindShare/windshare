@@ -1,4 +1,5 @@
 //! Node-wide pacing, with one fair scheduling identity for both session directions.
+mod contention;
 mod handoff;
 mod pacing;
 mod preemption;
@@ -8,7 +9,8 @@ use crate::connection::{WritePermit, WriteWindow};
 use handoff::WriterId;
 use scheduling::State;
 
-use super::access::Service;
+use super::{access::Service, usage::Collector};
+use contention::Sample;
 use pacing::Bandwidth;
 use std::{
     sync::{
@@ -43,6 +45,7 @@ impl From<SessionKey> for Key {
 pub struct Governor {
     state: Arc<Mutex<State>>,
     access: Service,
+    usage: Collector,
     wake: Arc<Notify>,
     paced: Arc<AtomicBool>,
     egress: Arc<preemption::Egress>,
@@ -55,10 +58,11 @@ pub struct LaneLease {
 }
 
 impl Governor {
-    pub fn new(access: Service) -> Self {
+    pub fn new(access: Service, usage: Collector) -> Self {
         Self {
             state: Arc::new(Mutex::new(State::new())),
             access,
+            usage,
             wake: Arc::default(),
             paced: Arc::default(),
             egress: Arc::default(),
@@ -86,10 +90,14 @@ impl Governor {
         // A scheduler pass must see the new rate and its admission policy together.
         let result = publish_node();
         let paced = bytes_per_second.is_some() || public_bytes_per_second.is_some();
+        let mut emitted = Vec::new();
         if node_changed || public_changed {
             if paced {
-                state.grant_pending(&self.access, None, now);
+                emitted = state.grant_pending(None, now, self.meter(now));
             } else {
+                if self.usage.is_configured() {
+                    emitted = state.close_contention(Sample::now(now));
+                }
                 state.reset();
             }
             self.paced.store(paced, Ordering::Release);
@@ -99,6 +107,7 @@ impl Governor {
         }
         let preemption_mode = state.pacing.preemption.mode_name();
         drop(state);
+        self.collect(&emitted);
         if node_changed || public_changed {
             tracing::info!(
                 event = "governor_capacity_changed",
@@ -142,7 +151,11 @@ impl Governor {
         window: Arc<WriteWindow>,
     ) -> Option<LaneLease> {
         let mut state = self.state.lock().expect("governor");
-        let id = state.register(Key::from(flow.session()), attribution, wake, window)?;
+        let class = self
+            .access
+            .class(attribution, super::now().unsigned_abs())
+            .0;
+        let id = state.register(Key::from(flow.session()), attribution, class, wake, window)?;
         drop(state);
         Some(LaneLease {
             id,
@@ -177,9 +190,9 @@ impl Governor {
         let reclassified = state.refresh_classes(&self.access, super::now().unsigned_abs());
         let was_waiting = state.waiting();
         for (lane, sizes) in flows.clone() {
-            state.offer(lane.id, sizes, &self.access, now);
+            state.offer(lane.id, sizes, now);
         }
-        state.grant_pending(&self.access, Some(writer), now);
+        let emitted = state.grant_pending(Some(writer), now, self.meter(now));
         let grant = state.take(writer).map(|(id, permit)| {
             (
                 flows
@@ -193,9 +206,22 @@ impl Governor {
             self.wake.notify_one();
         }
         drop(state);
+        self.collect(&emitted);
         log_preemption(preemption);
         log_reclassifications(reclassified);
         grant
+    }
+
+    fn meter(&self, now: Instant) -> Option<(windshare_relay_access::Issuer, Sample)> {
+        self.usage
+            .reporting_issuer()
+            .map(|issuer| (issuer, Sample::now(now)))
+    }
+
+    fn collect(&self, emitted: &[(windshare_relay_access::AccountId, u64)]) {
+        if !emitted.is_empty() {
+            self.usage.record_priority(emitted);
+        }
     }
 
     pub async fn run(&self) {
@@ -216,9 +242,10 @@ impl Governor {
         let reclassified = state.refresh_classes(&self.access, super::now().unsigned_abs());
         let now = Instant::now();
         let preemption = state.pacing.observe_wire(&self.egress, now);
-        state.grant_pending(&self.access, None, now);
+        let emitted = state.grant_pending(None, now, self.meter(now));
         let waiting = state.waiting();
         drop(state);
+        self.collect(&emitted);
         log_preemption(preemption);
         log_reclassifications(reclassified);
         waiting
@@ -253,13 +280,26 @@ fn log_reclassifications(reclassified: Vec<(Principal, Class, Class)>) {
 
 impl Drop for LaneLease {
     fn drop(&mut self) {
-        self.governor
-            .state
-            .lock()
-            .expect("governor")
-            .remove(self.id, &self.governor.access);
+        let mut state = self.governor.state.lock().expect("governor");
+        state.remove(self.id);
+        let emitted = self
+            .governor
+            .usage
+            .reporting_issuer()
+            .map_or_else(Vec::new, |issuer| {
+                // Re-evaluate the remaining ready writers. Closing an unrelated idle lane
+                // must not interrupt another account's ongoing contention episode.
+                let now = Instant::now();
+                state.grant_pending(None, now, Some((issuer, Sample::now(now))))
+            });
+        drop(state);
+        self.governor.collect(&emitted);
     }
 }
+
+#[cfg(test)]
+#[path = "governor/saturation_tests.rs"]
+mod saturation_tests;
 
 #[cfg(test)]
 #[path = "governor/governor_tests.rs"]

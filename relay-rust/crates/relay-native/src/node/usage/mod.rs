@@ -1,5 +1,6 @@
-//! Only completed socket writes enter accounting; queues and failed writes are free.
+//! Completed socket writes and governor contention are independent usage measurements.
 mod backoff;
+mod lookup;
 mod outbox;
 mod reporting;
 mod restriction_sync;
@@ -13,7 +14,9 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use windshare_relay_access::{
-    AccountId, Attribution, Issuer, entitlement::DAY_SECONDS, usage::REPORT_INTERVAL_SECONDS,
+    AccountId, Attribution, Issuer,
+    entitlement::DAY_SECONDS,
+    usage::{DayInterval, REPORT_INTERVAL_SECONDS, canonicalize, union},
 };
 
 /// Micro-usage below this threshold stays coalesced in memory up to
@@ -25,15 +28,17 @@ const MICRO_USAGE_MAX_AGE_SECONDS: u64 = 5 * REPORT_INTERVAL_SECONDS;
 
 type Key = (Issuer, AccountId, u64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PendingUsage {
     pub bytes: u64,
+    pub priority_intervals: Vec<DayInterval>,
     pub first_recorded_at: u64,
 }
 
 impl PendingUsage {
-    const fn is_due(self, day: u64, now: u64) -> bool {
-        self.bytes >= MICRO_USAGE_FLUSH_BYTES
+    const fn is_due(&self, day: u64, now: u64) -> bool {
+        !self.priority_intervals.is_empty()
+            || self.bytes >= MICRO_USAGE_FLUSH_BYTES
             || now.saturating_sub(self.first_recorded_at) >= MICRO_USAGE_MAX_AGE_SECONDS
             || day < now / DAY_SECONDS
             || self.first_recorded_at.saturating_sub(now) >= REPORT_INTERVAL_SECONDS
@@ -50,6 +55,7 @@ pub(super) struct DrainOutcome {
 #[derive(Clone, Default)]
 pub struct Collector {
     issuer: Arc<OnceLock<Issuer>>,
+    lookups: Arc<lookup::Requests>,
     records: Arc<Mutex<BTreeMap<Key, PendingUsage>>>,
 }
 impl Collector {
@@ -79,9 +85,60 @@ impl Collector {
                 })
                 .or_insert(PendingUsage {
                     bytes: bytes as u64,
+                    priority_intervals: Vec::new(),
                     first_recorded_at: timestamp,
                 });
             drop(records);
+        }
+    }
+
+    pub(super) fn reporting_issuer(&self) -> Option<Issuer> {
+        self.issuer.get().copied()
+    }
+
+    pub(super) fn record_priority(&self, seconds: &[(AccountId, u64)]) {
+        let Some(issuer) = self.reporting_issuer() else {
+            return;
+        };
+        if seconds.is_empty() {
+            return;
+        }
+        let mut records = self.records.lock().expect("usage collector");
+        for &(account, timestamp) in seconds {
+            let start = u32::try_from(timestamp % DAY_SECONDS).expect("UTC second");
+            let entry = records
+                .entry((issuer, account, timestamp / DAY_SECONDS))
+                .or_insert_with(|| PendingUsage {
+                    bytes: 0,
+                    priority_intervals: Vec::new(),
+                    first_recorded_at: timestamp,
+                });
+            entry.first_recorded_at = entry.first_recorded_at.min(timestamp);
+            let interval = DayInterval(start, start + 1);
+            // Usually extends the last interval. Two governor callers can publish out of order.
+            match entry.priority_intervals.last_mut() {
+                Some(last) if last.1 == start => last.1 = interval.1,
+                Some(last) if last.1 > start => {
+                    entry.priority_intervals.push(interval);
+                    canonicalize(&mut entry.priority_intervals);
+                }
+                _ => entry.priority_intervals.push(interval),
+            }
+        }
+        drop(records);
+    }
+
+    pub(crate) fn take_entitlement_requests(&self) -> Vec<AccountId> {
+        self.lookups.take()
+    }
+
+    pub(crate) fn request_entitlement(&self, attribution: Attribution) {
+        if let Attribution::Account {
+            issuer, account, ..
+        } = attribution
+            && self.issuer.get() == Some(&issuer)
+        {
+            self.lookups.request(account);
         }
     }
 
@@ -114,6 +171,10 @@ impl Collector {
                 .entry(key)
                 .and_modify(|entry| {
                     entry.bytes = entry.bytes.saturating_add(restored.bytes);
+                    if !restored.priority_intervals.is_empty() {
+                        entry.priority_intervals =
+                            union(&entry.priority_intervals, &restored.priority_intervals);
+                    }
                     entry.first_recorded_at =
                         entry.first_recorded_at.min(restored.first_recorded_at);
                 })

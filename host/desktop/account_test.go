@@ -224,6 +224,11 @@ func TestAccountViewResetLocalRequiresFreshReadyAllowance(t *testing.T) {
 			wantReset: wantFormatted,
 		},
 		{
+			name:      "ready priority spent",
+			status:    account.Snapshot{State: account.Ready, Allowance: serviceauthority.AllowancePrioritySpent, ResetAt: resetAt},
+			wantReset: wantFormatted,
+		},
+		{
 			name:      "ready spent",
 			status:    account.Snapshot{State: account.Ready, Allowance: serviceauthority.AllowanceSpent, ResetAt: resetAt},
 			wantReset: wantFormatted,

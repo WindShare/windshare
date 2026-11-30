@@ -67,6 +67,7 @@ fn identity() -> (Service, Ticket, SigningKey, Generation, Policy) {
             day: NOW / DAY_SECONDS,
             valid_until: NOW + ENTITLEMENT_LIFETIME,
             remaining_bytes: 1000,
+            remaining_priority_seconds: 600,
         },
     };
     let policy = Policy {
@@ -101,7 +102,7 @@ fn offline_tickets_share_a_resident_limit_and_reconnect_reuses_it() {
     };
     assert_eq!(
         (class, allowance),
-        (Class::Standard, Some(Allowance::Available))
+        (Class::Priority, Some(Allowance::Available))
     );
     let first = service.reserve(share(1), attribution).unwrap();
     let resumed = service.reserve(share(1), attribution).unwrap();
@@ -136,7 +137,7 @@ fn old_tickets_do_not_revive_allowance_or_revoked_credentials() {
     assert!(matches!(
         service.authorize(share(1), Some(&token), NOW),
         Authorization::Granted {
-            class: Class::Standard,
+            class: Class::Priority,
             allowance: Some(Allowance::Available),
             ..
         }
@@ -282,7 +283,7 @@ fn registration_retries_generation_mismatches_and_revalidates_cached_proof() {
         service.authorize(share(1), Some(&next_bearer), NOW + 1),
         Authorization::Granted {
             attribution,
-            class: Class::Standard,
+            class: Class::Priority,
             allowance: Some(Allowance::Available),
         } if attribution == ticket.attribution()
     ));
@@ -619,7 +620,7 @@ fn self_hosted_contribution_opt_out_keeps_local_service_keys_and_rejects_public_
     );
     let Authorization::Granted {
         attribution: local_service,
-        class: Class::Standard,
+        class: Class::Priority,
         allowance: None,
     } = service.authorize(share(2), Some(&service_bearer), NOW)
     else {

@@ -17,6 +17,8 @@ mod node_load;
 mod observability;
 #[path = "password_flow_tests.rs"]
 mod password_flow;
+#[path = "accounts/priority_tests.rs"]
+mod priority;
 #[path = "profile_tests.rs"]
 mod profile;
 #[path = "restriction_sync_tests.rs"]
@@ -311,6 +313,7 @@ fn usage_batch(
         body: ReportBody::Usage {
             seq: NonZeroU64::new(seq).unwrap(),
             records: vec![UsageRecord {
+                priority_intervals: Vec::new(),
                 account,
                 day,
                 bytes,
@@ -461,6 +464,7 @@ fn late_reports_charge_the_original_day_and_restart_retries_do_not_double_charge
         Some(DailyUsageRecord {
             bytes: 700,
             version: 1,
+            ..Default::default()
         })
     );
     let current = usage_batch(&authority, &node, session.account, 3, 2, 2, 300);

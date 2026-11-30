@@ -184,7 +184,7 @@ test('the local Worker preserves account and node policy across signed reports a
   const day = Math.floor(batch.created_at / 86400);
   const report = {
     ...batch,
-    body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345 }] },
+    body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345, priority_intervals: [[0, 2]] }] },
   };
   await usage({
     ...batch,
@@ -192,6 +192,14 @@ test('the local Worker preserves account and node policy across signed reports a
     body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345 }], build },
   }, { status: 400 });
   assert.deepEqual(await usage(report), { kind: 'usage_received', acknowledged_seq: 1 });
+  const lookup = await usage({
+    ...batch,
+    id: [...randomBytes(16)],
+    body: { kind: 'entitlement_lookup', accounts: [first.account] },
+  });
+  assert.equal(lookup.kind, 'entitlements');
+  assert.equal(lookup.entitlements[0].entitlement.remaining_priority_seconds, allowance.remaining_priority_seconds - 2);
+  assert.deepEqual((await call(nodeDetail, undefined, adminGet)).value.report, reenrolled.report);
   const afterFirst = await status();
   assert.equal(afterFirst.acknowledged_seq, 1);
   const remaining = afterFirst.entitlements[0].entitlement.remaining_bytes;
@@ -214,6 +222,7 @@ test('the local Worker preserves account and node policy across signed reports a
   const afterSecond = await status();
   assert.equal(afterSecond.acknowledged_seq, 2);
   assert.equal(afterSecond.entitlements[0].entitlement.remaining_bytes, remaining);
+  assert.equal(afterSecond.entitlements[0].entitlement.remaining_priority_seconds, allowance.remaining_priority_seconds - 2);
   await call('/v1/accounts/credentials/revoke', { credential: first.credential }, { secret: second.credential_secret });
   await call('/v1/accounts/ticket', {}, { secret, status: 403 });
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret });
@@ -239,7 +248,7 @@ test('the local Worker preserves account and node policy across signed reports a
   const { value: account } = await call(accountDetail, undefined, adminGet);
   assert(account.restricted && account.has_password);
   assert.equal(account.restriction_version, blocked.restriction_version);
-  assert.deepEqual(account.recent_usage.find(entry => entry.day === day), { day, bytes: 12345 });
+  assert.deepEqual(account.recent_usage.find(entry => entry.day === day), { day, bytes: 12345, priority_seconds: 2 });
   const requestPage = version => nodeRequest('/v1/node/restrictions',
     'windshare/node-restrictions/v1\0', 'windshare/restriction-page/v1\0',
     { id: [...randomBytes(16)], node, issuer: batch.issuer, version, after: null });

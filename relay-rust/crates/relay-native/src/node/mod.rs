@@ -77,9 +77,10 @@ pub struct Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         let access = access::Service::default();
+        let usage = usage::Collector::default();
         let default_services = Services::default();
         Self {
-            governor: governor::Governor::new(access.clone()),
+            governor: governor::Governor::new(access.clone(), usage.clone()),
             access,
             console: Arc::default(),
             identity: Arc::default(),
@@ -107,7 +108,7 @@ impl Default for Runtime {
             next_rollover: Arc::new(AtomicI64::new(i64::MAX)),
             last_config_bytes: Arc::default(),
             metrics: Metrics::default(),
-            usage: usage::Collector::default(),
+            usage,
         }
     }
 }

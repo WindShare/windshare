@@ -131,7 +131,7 @@ func showsAllowanceReset(status account.Snapshot) bool {
 		return false
 	}
 	return status.Allowance == serviceauthority.AllowanceAvailable ||
-		status.Allowance == serviceauthority.AllowanceSpent
+		status.Allowance == serviceauthority.AllowancePrioritySpent || status.Allowance == serviceauthority.AllowanceSpent
 }
 
 func (a *Application) syncAccountLocked() <-chan struct{} {

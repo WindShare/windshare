@@ -164,8 +164,9 @@ func (service *Service) emitRetainedCredentialRefreshed(record Record) {
 		return
 	}
 	fields := diagnostics.Fields{
-		"entitlement_version": diagnostics.Uint(record.Entitlement.Version),
-		"remaining_bytes":     diagnostics.Uint(record.Entitlement.RemainingBytes),
+		"entitlement_version":        diagnostics.Uint(record.Entitlement.Version),
+		"remaining_bytes":            diagnostics.Uint(record.Entitlement.RemainingBytes),
+		"remaining_priority_seconds": diagnostics.Uint(record.Entitlement.RemainingPrioritySeconds),
 	}
 	credentialFields(fields, record.Credential)
 	if record.Entitlement.ValidUntil > 0 {

@@ -2,8 +2,8 @@
 match path {
     "/assets/device-C2ZP-MxG.js" => Some((include_str!("assets/device-C2ZP-MxG.js"), "text/javascript; charset=utf-8")),
     "/assets/identity-C_bij-Ax.js" => Some((include_str!("assets/identity-C_bij-Ax.js"), "text/javascript; charset=utf-8")),
-    "/assets/index-BkRXWLtW.js" => Some((include_str!("assets/index-BkRXWLtW.js"), "text/javascript; charset=utf-8")),
     "/assets/index-DDsxJA6n.css" => Some((include_str!("assets/index-DDsxJA6n.css"), "text/css; charset=utf-8")),
+    "/assets/index-Dctfntq-.js" => Some((include_str!("assets/index-Dctfntq-.js"), "text/javascript; charset=utf-8")),
     "/assets/layout-CByNnoj1.js" => Some((include_str!("assets/layout-CByNnoj1.js"), "text/javascript; charset=utf-8")),
     "/assets/layout-CDcdjL14.css" => Some((include_str!("assets/layout-CDcdjL14.css"), "text/css; charset=utf-8")),
     "/assets/password-ChfpgyUl.js" => Some((include_str!("assets/password-ChfpgyUl.js"), "text/javascript; charset=utf-8")),

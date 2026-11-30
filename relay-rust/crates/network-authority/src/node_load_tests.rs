@@ -307,6 +307,7 @@ fn status_heartbeats_enforce_symmetric_clock_skew_while_queued_usage_retries_rem
         1,
         outage_created,
         vec![UsageRecord {
+            priority_intervals: Vec::new(),
             account: session.account,
             day: outage_created / DAY_SECONDS,
             bytes: 512,
@@ -417,6 +418,7 @@ fn status_heartbeats_persist_node_build_and_trace_transitions() {
         1,
         now,
         vec![UsageRecord {
+            priority_intervals: Vec::new(),
             account: session.account,
             day: now / DAY_SECONDS,
             bytes: 128,
