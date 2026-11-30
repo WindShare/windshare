@@ -66,7 +66,7 @@ fn startup_restores_durable_access_state_and_rejects_unknown_schema() {
     let expired = entitlement(5, 8, NOW);
     let mut yesterday = entitlement(6, 9, NOW - 120);
     yesterday.entitlement.day -= 1;
-    db.save_status(authority, vec![live, expired, yesterday], NOW)
+    db.save_status(authority, vec![live, expired, yesterday], 0, NOW)
         .unwrap();
     db.save_restrictions(ISSUER, &restrictions).unwrap();
 
@@ -135,13 +135,13 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
     let newer = entitlement(4, u64::MAX, NOW + 100);
     let other = entitlement(5, 1, NOW + 240);
     assert_eq!(
-        db.save_status(authority, vec![old, other], NOW)
+        db.save_status(authority, vec![old, other], 0, NOW)
             .unwrap()
             .quotas
             .len(),
         2
     );
-    let update = db.save_status(authority, vec![newer], NOW + 10).unwrap();
+    let update = db.save_status(authority, vec![newer], 0, NOW + 10).unwrap();
     assert_eq!(
         update.quotas,
         [(
@@ -161,14 +161,14 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
         Quota::from_snapshot(newer.entitlement, expired_at)
     )));
     assert_eq!(
-        db.save_status(authority, vec![old, newer], expired_at)
+        db.save_status(authority, vec![old, newer], 0, expired_at)
             .unwrap()
             .quotas,
         []
     );
     let renewed = entitlement(4, u64::MAX, expired_at + 60);
     assert_eq!(
-        db.save_status(authority, vec![renewed], expired_at)
+        db.save_status(authority, vec![renewed], 0, expired_at)
             .unwrap()
             .quotas,
         [(
@@ -179,7 +179,7 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
     let mut tomorrow = entitlement(4, 1, NOW + DAY_SECONDS + 60);
     tomorrow.entitlement.day += 1;
     assert_eq!(
-        db.save_status(authority, vec![tomorrow], expired_at)
+        db.save_status(authority, vec![tomorrow], 0, expired_at)
             .unwrap()
             .quotas,
         [(
@@ -201,7 +201,7 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
         )]
     );
     assert_eq!(
-        db.save_status(authority, vec![old], NOW).unwrap().quotas,
+        db.save_status(authority, vec![old], 0, NOW).unwrap().quotas,
         []
     );
 }

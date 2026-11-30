@@ -285,8 +285,24 @@ export async function fixture(
           const indexes = [...this.state.storage.sql.exec(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'authority_records' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name",
           )].map(row => row.name);
+          const autoindexes = [...this.state.storage.sql.exec(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'authority_records' AND name LIKE 'sqlite_autoindex_%' ORDER BY name",
+          )].map(row => row.name);
+          const tableSql = [...this.state.storage.sql.exec(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'authority_records'",
+          )][0]?.sql ?? '';
+          const probeInsert = this.state.storage.sql.exec(
+            "INSERT INTO authority_records VALUES('__schema_audit_probe__', '{}')",
+          );
+          const probeInsertRowsWritten = probeInsert.rowsWritten;
+          this.state.storage.sql.exec(
+            "DELETE FROM authority_records WHERE key = '__schema_audit_probe__'",
+          );
           return Response.json({
             indexes,
+            autoindexes,
+            withoutRowid: /\\bWITHOUT\\s+ROWID\\b/i.test(String(tableSql)),
+            probeInsertRowsWritten,
             ddlCount: this.ddlCount,
             ddlInTransaction: this.ddlInTransaction,
           });

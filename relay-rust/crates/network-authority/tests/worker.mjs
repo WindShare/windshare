@@ -112,19 +112,24 @@ test('the local Worker preserves account and node policy across signed reports a
   const existing = (await call('/v1/admin/nodes', enrollment, { admin: true })).value;
   assert.equal(existing.spec.zone, 'cn');
   assert(existing.admission === 'accepting' && existing.anonymous && existing.version === 2);
+  const initialLoad = {
+    applied_policy_version: 2, resident_shares: 0, active_sessions: 0,
+    wire_bytes: 0, forwarded_bytes: 0, admission_refusals: 0,
+  };
   const batch = {
     id: [...randomBytes(16)], node, issuer: [...Buffer.from(trust.root, 'base64url')],
-    created_at: Math.floor(Date.now() / 1000), records: [], resident_accounts: [first.account],
-    load: { applied_policy_version: 2, resident_shares: 0, active_sessions: 0, wire_bytes: 0, forwarded_bytes: 0, admission_refusals: 0 },
+    created_at: Math.floor(Date.now() / 1000),
+    body: { kind: 'status', resident_accounts: [first.account], load: initialLoad },
   };
   const onlineSeed = (await readFile(join(keys, 'online-1.seed'), 'utf8')).trim();
   const onlineKey = createPublicKey(createPrivateKey({ key: Buffer.concat([
     Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(onlineSeed, 'base64url'),
   ]), type: 'pkcs8', format: 'der' }));
-  async function nodeRequest(path, requestDomain, responseDomain, value) {
+  async function nodeRequest(path, requestDomain, responseDomain, value, options = {}) {
     const body = Buffer.from(JSON.stringify(value));
     const signature = sign(null, Buffer.concat([Buffer.from(requestDomain), body]), privateKey);
-    const reply = (await call(path, Buffer.concat([body, signature]))).value;
+    const reply = (await call(path, Buffer.concat([body, signature]), options)).value;
+    if ((options.status ?? 200) !== 200) return reply;
     const envelope = Buffer.from(reply.body, 'base64url');
     assert(verify(null, Buffer.concat([Buffer.from(responseDomain), envelope.subarray(0, -64)]),
       onlineKey, envelope.subarray(-64)));
@@ -132,11 +137,12 @@ test('the local Worker preserves account and node policy across signed reports a
     assert.deepEqual(decoded.request, value.id);
     return decoded.result;
   }
-  const usage = value => nodeRequest('/v1/node/usage',
-    'windshare/node-usage/v1\0', 'windshare/authority-response/v2\0', value);
+  const usage = (value, options) => nodeRequest('/v1/node/usage',
+    'windshare/node-usage/v2\0', 'windshare/authority-response/v3\0', value, options);
   const status = () => usage({ ...batch, id: [...randomBytes(16)] });
   const initial = await status();
   assert.equal(initial.kind, 'status');
+  assert.equal(initial.acknowledged_seq, 0);
   const adminGet = { admin: true, method: 'GET' };
   const accountsEndpoint = '/v1/admin/accounts';
   const accountId = Buffer.from(first.account).toString('base64url');
@@ -156,9 +162,14 @@ test('the local Worker preserves account and node policy across signed reports a
   const { value: inspected } = await call(nodeDetail, undefined, adminGet);
   assert.deepEqual(inspected.key, node);
   assert.equal(inspected.version, existing.version);
-  assert.deepEqual(inspected.report.load, batch.load);
-  const liveLoad = { ...batch.load, active_sessions: 3 };
-  await usage({ ...batch, id: [...randomBytes(16)], created_at: batch.created_at + 1, load: liveLoad });
+  assert.deepEqual(inspected.report.load, initialLoad);
+  const liveLoad = { ...initialLoad, active_sessions: 3 };
+  await usage({
+    ...batch,
+    id: [...randomBytes(16)],
+    created_at: batch.created_at + 1,
+    body: { kind: 'status', resident_accounts: [first.account], load: liveLoad },
+  });
   const reenrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value;
   assert.deepEqual(reenrolled.report.load, liveLoad);
   const { value: nextNodes } = await call(nodesEndpoint + '?after=' + encodedNodeKey, undefined, adminGet);
@@ -170,15 +181,32 @@ test('the local Worker preserves account and node policy across signed reports a
   const allowance = initial.entitlements[0].entitlement;
   const day = Math.floor(batch.created_at / 86400);
   const report = {
-    ...batch, resident_accounts: [], records: [{ account: first.account, day, bytes: 12345 }],
+    ...batch,
+    body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345 }] },
   };
-  assert.deepEqual(await usage(report), { kind: 'usage_received' });
-  const remaining = (await status()).entitlements[0].entitlement.remaining_bytes;
+  assert.deepEqual(await usage(report), { kind: 'usage_received', acknowledged_seq: 1 });
+  const afterFirst = await status();
+  assert.equal(afterFirst.acknowledged_seq, 1);
+  const remaining = afterFirst.entitlements[0].entitlement.remaining_bytes;
   assert.equal(remaining, allowance.remaining_bytes - 12345);
-  assert.deepEqual(await usage(report), { kind: 'usage_received' });
-  assert.deepEqual(await usage({ ...report, id: [...randomBytes(16)], records: [{ account: first.account, day: day - 1, bytes: 6789 }] }),
-    { kind: 'usage_received' });
-  assert.equal((await status()).entitlements[0].entitlement.remaining_bytes, remaining);
+  assert.deepEqual(await usage(report), { kind: 'usage_received', acknowledged_seq: 1 });
+  assert.deepEqual(
+    await usage({
+      ...batch,
+      id: [...randomBytes(16)],
+      body: { kind: 'usage', seq: 2, records: [{ account: first.account, day: day - 1, bytes: 6789 }] },
+    }),
+    { kind: 'usage_received', acknowledged_seq: 2 },
+  );
+  await usage(report, { status: 400 });
+  await usage({
+    ...batch,
+    id: [...randomBytes(16)],
+    body: { kind: 'usage', seq: 4, records: [{ account: first.account, day, bytes: 1 }] },
+  }, { status: 400 });
+  const afterSecond = await status();
+  assert.equal(afterSecond.acknowledged_seq, 2);
+  assert.equal(afterSecond.entitlements[0].entitlement.remaining_bytes, remaining);
   await call('/v1/accounts/credentials/revoke', { credential: first.credential }, { secret: second.credential_secret });
   await call('/v1/accounts/ticket', {}, { secret, status: 403 });
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret });

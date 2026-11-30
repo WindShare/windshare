@@ -11,13 +11,45 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},
 };
-use windshare_relay_access::{AccountId, Attribution, Issuer, entitlement::DAY_SECONDS};
+use windshare_relay_access::{
+    AccountId, Attribution, Issuer, entitlement::DAY_SECONDS, usage::REPORT_INTERVAL_SECONDS,
+};
+
+/// Micro-usage below this threshold stays coalesced in memory up to
+/// `MICRO_USAGE_MAX_AGE_SECONDS` so P2P signaling and catalog browsing do not
+/// trigger per-minute authority SQLite writes, while bulk relay transfers still
+/// flush every report interval.
+const MICRO_USAGE_FLUSH_BYTES: u64 = 1024 * 1024;
+const MICRO_USAGE_MAX_AGE_SECONDS: u64 = 5 * REPORT_INTERVAL_SECONDS;
 
 type Key = (Issuer, AccountId, u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PendingUsage {
+    pub bytes: u64,
+    pub first_recorded_at: u64,
+}
+
+impl PendingUsage {
+    const fn is_due(self, day: u64, now: u64) -> bool {
+        self.bytes >= MICRO_USAGE_FLUSH_BYTES
+            || now.saturating_sub(self.first_recorded_at) >= MICRO_USAGE_MAX_AGE_SECONDS
+            || day < now / DAY_SECONDS
+            || self.first_recorded_at.saturating_sub(now) >= REPORT_INTERVAL_SECONDS
+    }
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct DrainOutcome {
+    pub ready: BTreeMap<Key, PendingUsage>,
+    pub deferred_records: usize,
+    pub deferred_bytes: u64,
+}
+
 #[derive(Clone, Default)]
 pub struct Collector {
     issuer: Arc<OnceLock<Issuer>>,
-    records: Arc<Mutex<BTreeMap<Key, u64>>>,
+    records: Arc<Mutex<BTreeMap<Key, PendingUsage>>>,
 }
 impl Collector {
     pub fn configure(&self, issuer: Issuer) {
@@ -38,23 +70,53 @@ impl Collector {
                 return;
             }
             let mut records = self.records.lock().expect("usage collector");
-            let total = records
+            records
                 .entry((issuer, account, timestamp / DAY_SECONDS))
-                .or_default();
-            *total = total.saturating_add(bytes as u64);
+                .and_modify(|entry| {
+                    entry.bytes = entry.bytes.saturating_add(bytes as u64);
+                    entry.first_recorded_at = entry.first_recorded_at.min(timestamp);
+                })
+                .or_insert(PendingUsage {
+                    bytes: bytes as u64,
+                    first_recorded_at: timestamp,
+                });
             drop(records);
         }
     }
 
-    fn drain(&self) -> BTreeMap<Key, u64> {
+    fn drain_all(&self) -> BTreeMap<Key, PendingUsage> {
         std::mem::take(&mut *self.records.lock().expect("usage collector"))
     }
 
-    fn restore(&self, records: BTreeMap<Key, u64>) {
+    fn drain_due(&self, now: u64) -> DrainOutcome {
+        let mut records = self.records.lock().expect("usage collector");
+        let mut remaining = BTreeMap::new();
+        let mut outcome = DrainOutcome::default();
+        for (key, entry) in std::mem::take(&mut *records) {
+            if entry.is_due(key.2, now) {
+                outcome.ready.insert(key, entry);
+            } else {
+                outcome.deferred_records += 1;
+                outcome.deferred_bytes = outcome.deferred_bytes.saturating_add(entry.bytes);
+                remaining.insert(key, entry);
+            }
+        }
+        *records = remaining;
+        drop(records);
+        outcome
+    }
+
+    fn restore(&self, records: BTreeMap<Key, PendingUsage>) {
         let mut pending = self.records.lock().expect("usage collector");
-        for (key, bytes) in records {
-            let value = pending.entry(key).or_default();
-            *value = value.saturating_add(bytes);
+        for (key, restored) in records {
+            pending
+                .entry(key)
+                .and_modify(|entry| {
+                    entry.bytes = entry.bytes.saturating_add(restored.bytes);
+                    entry.first_recorded_at =
+                        entry.first_recorded_at.min(restored.first_recorded_at);
+                })
+                .or_insert(restored);
         }
         drop(pending);
     }

@@ -27,8 +27,10 @@ impl Database {
     }
 
     pub fn ensure_schema(&self) -> Result<()> {
+        // Cluster authority_records directly on its TEXT primary key so inserts
+        // avoid a separate sqlite_autoindex B-tree (saving 1 DO row write per insert).
         api(self.0.exec(
-            "CREATE TABLE IF NOT EXISTS authority_records(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT",
+            "CREATE TABLE IF NOT EXISTS authority_records(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT, WITHOUT ROWID",
             None,
         ))?;
         // Provision partial indexes upfront outside transactions so online requests

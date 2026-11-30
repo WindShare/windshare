@@ -28,6 +28,7 @@ impl Database {
         &self,
         authority: AuthorityState,
         snapshots: Vec<AccountEntitlement>,
+        acknowledged_seq: u64,
         now: u64,
     ) -> Result<AccessUpdate> {
         let mut connection = self
@@ -37,6 +38,11 @@ impl Database {
             .map_err(|_| anyhow!("database lock"))?;
         let transaction = connection.transaction()?;
         let authority = save_authority(&transaction, authority)?;
+        super::node_control::write_usage_cursor(
+            &transaction,
+            authority.generation.issuer,
+            acknowledged_seq,
+        )?;
         let quota_day_floor = quotas::day_floor(&transaction)?;
         let quotas = quotas::save_batch(
             &transaction,

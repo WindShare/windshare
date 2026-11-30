@@ -70,12 +70,14 @@ fn oversized_restrictions_paginate_without_blocking_usage_or_status() {
             > MAX_REPORT_BYTES
     );
 
-    let usage = batch(&authority, &node, session.account, 1, 2, 300);
-    assert!(matches!(
+    let usage = usage_batch(&authority, &node, session.account, 1, 1, 2, 300);
+    assert_eq!(
         reply(&mut authority, &usage),
-        ReportResult::UsageReceived
-    ));
-    let refresh = batch(&authority, &node, session.account, 2, 2, 0);
+        ReportResult::UsageReceived {
+            acknowledged_seq: 1,
+        }
+    );
+    let refresh = status_batch(&authority, &node, session.account, 2);
     assert!(matches!(
         reply(&mut authority, &refresh),
         ReportResult::Status {

@@ -386,11 +386,15 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal(directoryDigest(JSON.parse(await kv.get(KV_DIRECTORY_KEY))), drained.digest);
   assert.equal((await directory()).kv_sync_pending, false);
 
-  // All partial indexes exist upfront from ensure_schema(), and neither report reads nor PoW pruning run DDL.
+  // All partial indexes exist upfront from ensure_schema(), WITHOUT ROWID removes the
+  // redundant TEXT PRIMARY KEY autoindex, and neither report reads nor PoW pruning run DDL.
   const expectedIndexes = ['authority_reports_newest', 'registration_email_expiry', 'registration_work_expiry'];
   const beforeOnlineQueries = await (await authority.fetch('https://authority/__test/schema-audit')).json();
   assert.deepEqual(beforeOnlineQueries, {
     indexes: expectedIndexes,
+    autoindexes: [],
+    withoutRowid: true,
+    probeInsertRowsWritten: 1,
     ddlCount: 4,
     ddlInTransaction: 0,
   });
@@ -404,6 +408,9 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   const afterOnlineQueries = await (await authority.fetch('https://authority/__test/schema-audit')).json();
   assert.deepEqual(afterOnlineQueries, {
     indexes: expectedIndexes,
+    autoindexes: [],
+    withoutRowid: true,
+    probeInsertRowsWritten: 1,
     ddlCount: 4,
     ddlInTransaction: 0,
   });

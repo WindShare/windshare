@@ -4,11 +4,38 @@ use crate::node::{
     contribution::Policy as ContributionPolicy,
 };
 use anyhow::{Result, anyhow, ensure};
-use rusqlite::{OptionalExtension, params};
-use windshare_relay_access::{Issuer, trust::Generation, usage::Batch};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::num::NonZeroU64;
+use windshare_relay_access::{
+    Issuer,
+    trust::Generation,
+    usage::{Batch, MAX_REPORT_RECORDS, MAX_USAGE_SEQ, ReportBody, UsageRecord},
+};
 
-const NEXT_USAGE_BATCH_SQL: &str =
-    "SELECT id,body FROM usage_outbox WHERE issuer=?1 ORDER BY created_at,id LIMIT 1";
+const NEXT_USAGE_BATCH_SQL: &str = "SELECT slot,node,created_at,records,seq,batch_id FROM usage_outbox WHERE issuer=?1 ORDER BY slot LIMIT 1";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingUsageBatch {
+    pub slot: i64,
+    pub seq: NonZeroU64,
+    pub batch: Batch,
+}
+
+type OutboxRow = (i64, Vec<u8>, i64, Vec<u8>, Option<i64>, Option<Vec<u8>>);
+
+enum DecodedRow {
+    Ready(PendingUsageBatch),
+    Unstamped {
+        slot: i64,
+        created_at: u64,
+        records: Vec<UsageRecord>,
+    },
+    Quarantine {
+        slot: i64,
+        reason: &'static str,
+        batch_node: Option<[u8; 32]>,
+    },
+}
 
 impl Database {
     pub(crate) fn initialize_control(&self, now: u64) -> Result<AccessSnapshot> {
@@ -18,14 +45,19 @@ impl Database {
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
         let transaction = connection.transaction()?;
-        // Keep queue pops O(log N) under the shared SQLite mutex even during authority outages.
+        // Keep queue pops O(log N) under the shared SQLite mutex even during authority outages,
+        // ordered by monotonic insertion slot so backward NTP steps cannot reorder usage batches.
         transaction.execute_batch(
-            "CREATE TABLE IF NOT EXISTS usage_outbox(
-             id BLOB PRIMARY KEY, issuer BLOB NOT NULL, body BLOB NOT NULL, created_at INTEGER NOT NULL) STRICT;
+            "CREATE TABLE IF NOT EXISTS usage_cursor(
+              issuer BLOB PRIMARY KEY, acknowledged_seq INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS usage_outbox(
+              slot INTEGER PRIMARY KEY AUTOINCREMENT, issuer BLOB NOT NULL, node BLOB NOT NULL,
+              created_at INTEGER NOT NULL, records BLOB NOT NULL, seq INTEGER, batch_id BLOB) STRICT;
              CREATE INDEX IF NOT EXISTS usage_outbox_queue
-              ON usage_outbox(issuer, created_at, id);
+              ON usage_outbox(issuer, slot);
              CREATE TABLE IF NOT EXISTS usage_outbox_quarantine(
-              id BLOB PRIMARY KEY, issuer BLOB NOT NULL, body BLOB NOT NULL, created_at INTEGER NOT NULL,
+              slot INTEGER PRIMARY KEY, issuer BLOB NOT NULL, node BLOB NOT NULL,
+              created_at INTEGER NOT NULL, records BLOB NOT NULL, seq INTEGER, batch_id BLOB,
               reason TEXT NOT NULL) STRICT;",
         )?;
         let snapshot = super::access_control::restore(&transaction, now)?;
@@ -58,12 +90,55 @@ impl Database {
         })
     }
 
-    pub(crate) fn enqueue_usage(&self, batches: &[Batch]) -> Result<()> {
-        for batch in batches {
+    pub(crate) fn has_usage_cursor(&self, issuer: Issuer) -> Result<bool> {
+        let connection = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| anyhow!("database lock"))?;
+        Ok(read_usage_cursor(&connection, issuer)?.is_some())
+    }
+
+    pub(crate) fn has_pending_usage(&self, issuer: Issuer) -> Result<bool> {
+        let connection = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| anyhow!("database lock"))?;
+        let exists: Option<i64> = connection
+            .query_row(
+                "SELECT slot FROM usage_outbox WHERE issuer=?1 ORDER BY slot LIMIT 1",
+                [issuer.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        drop(connection);
+        Ok(exists.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_usage_cursor(&self, issuer: Issuer, acknowledged_seq: u64) -> Result<()> {
+        let connection = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| anyhow!("database lock"))?;
+        write_usage_cursor(&connection, issuer, acknowledged_seq)
+    }
+
+    pub(crate) fn enqueue_usage(
+        &self,
+        issuer: Issuer,
+        node: [u8; 32],
+        created_at: u64,
+        batches: &[Vec<UsageRecord>],
+    ) -> Result<()> {
+        ensure!(issuer != [0; 32] && node != [0; 32], "invalid usage batch");
+        let created_at_sql = i64::try_from(created_at)?;
+        for records in batches {
             ensure!(
-                valid_usage_batch(batch),
-                "invalid usage batch {:?}",
-                batch.id
+                valid_usage_records(records, created_at),
+                "invalid usage batch"
             );
         }
         let mut connection = self
@@ -72,14 +147,15 @@ impl Database {
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
         let transaction = connection.transaction()?;
-        for batch in batches {
+        for records in batches {
             transaction.execute(
-                "INSERT INTO usage_outbox VALUES(?1,?2,?3,?4)",
+                "INSERT INTO usage_outbox (issuer,node,created_at,records,seq,batch_id)
+                 VALUES(?1,?2,?3,?4,NULL,NULL)",
                 params![
-                    batch.id.as_slice(),
-                    batch.issuer.as_slice(),
-                    serde_json::to_vec(batch)?,
-                    i64::try_from(batch.created_at)?
+                    issuer.as_slice(),
+                    node.as_slice(),
+                    created_at_sql,
+                    serde_json::to_vec(records)?,
                 ],
             )?;
         }
@@ -88,82 +164,312 @@ impl Database {
         Ok(())
     }
 
-    /// A batch can only be retried by the node that originally recorded it.
-    pub(crate) fn next_usage_batch(&self, issuer: Issuer, node: [u8; 32]) -> Result<Option<Batch>> {
+    /// Returns the head-of-line usage batch once the authority cursor is known, stamping its
+    /// monotonic sequence and request ID durably before transmission so retries remain identical.
+    pub(crate) fn next_usage_batch(
+        &self,
+        issuer: Issuer,
+        node: [u8; 32],
+    ) -> Result<Option<PendingUsageBatch>> {
+        self.next_usage_batch_with_id(issuer, node, random_batch_id)
+    }
+
+    fn next_usage_batch_with_id(
+        &self,
+        issuer: Issuer,
+        node: [u8; 32],
+        mut next_id: impl FnMut() -> Result<[u8; 16]>,
+    ) -> Result<Option<PendingUsageBatch>> {
+        let mut connection = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| anyhow!("database lock"))?;
+        let Some(acknowledged) = read_usage_cursor(&connection, issuer)? else {
+            return Ok(None);
+        };
         loop {
-            let entry: Option<(Vec<u8>, Vec<u8>)> = self
-                .0
-                .connection
-                .lock()
-                .map_err(|_| anyhow!("database lock"))?
+            let entry: Option<OutboxRow> = connection
                 .query_row(NEXT_USAGE_BATCH_SQL, [issuer.as_slice()], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
                 })
                 .optional()?;
-            let Some((id, body)) = entry else {
+            let Some(row) = entry else {
                 return Ok(None);
             };
-            // Local, time-independent validation can prove rejection before
-            // contacting the authority, whose errors may be transient.
-            let (reason, batch_node) = match serde_json::from_slice::<Batch>(&body) {
-                Ok(batch) if batch.id.as_slice() != id || batch.issuer != issuer => {
-                    ("metadata_mismatch", Some(batch.node))
+            match decode_outbox_row(row, issuer, node, acknowledged) {
+                DecodedRow::Ready(pending) => {
+                    drop(connection);
+                    return Ok(Some(pending));
                 }
-                Ok(batch) if !valid_usage_batch(&batch) => {
-                    ("invalid_usage_batch", Some(batch.node))
+                DecodedRow::Unstamped {
+                    slot,
+                    created_at,
+                    records,
+                } => {
+                    let seq_value = acknowledged
+                        .checked_add(1)
+                        .filter(|&value| value <= MAX_USAGE_SEQ)
+                        .ok_or_else(|| anyhow!("usage sequence exhausted"))?;
+                    let seq = NonZeroU64::new(seq_value).expect("incremented sequence is non-zero");
+                    let id = next_id()?;
+                    ensure!(id != [0; 16], "zero usage batch id");
+                    let transaction = connection.transaction()?;
+                    let updated = transaction.execute(
+                        "UPDATE usage_outbox SET seq=?1, batch_id=?2
+                         WHERE slot=?3 AND issuer=?4 AND seq IS NULL",
+                        params![
+                            i64::try_from(seq.get())?,
+                            id.as_slice(),
+                            slot,
+                            issuer.as_slice()
+                        ],
+                    )?;
+                    ensure!(updated == 1, "usage outbox row disappeared before stamping");
+                    transaction.commit()?;
+                    drop(connection);
+                    return Ok(Some(PendingUsageBatch {
+                        slot,
+                        seq,
+                        batch: Batch {
+                            id,
+                            node,
+                            issuer,
+                            created_at,
+                            body: ReportBody::Usage { seq, records },
+                        },
+                    }));
                 }
-                Ok(batch) if batch.node != node => ("node_identity_mismatch", Some(batch.node)),
-                Ok(batch) => return Ok(Some(batch)),
-                Err(_) => ("invalid_json", None),
-            };
-            if self.quarantine_usage(issuer, &id, &body, reason)? {
-                tracing::error!(event = "usage_batch_quarantined", batch = ?id, ?issuer,
-                    ?batch_node, active_node = ?node, reason);
+                DecodedRow::Quarantine {
+                    slot,
+                    reason,
+                    batch_node,
+                } => {
+                    if quarantine_usage(&mut connection, issuer, slot, reason)? {
+                        tracing::error!(
+                            event = "usage_batch_quarantined",
+                            slot,
+                            ?issuer,
+                            ?batch_node,
+                            active_node = ?node,
+                            reason
+                        );
+                    }
+                }
             }
         }
     }
 
-    fn quarantine_usage(
+    pub(crate) fn acknowledge_usage(
         &self,
         issuer: Issuer,
-        id: &[u8],
-        body: &[u8],
-        reason: &str,
-    ) -> Result<bool> {
+        slot: i64,
+        acknowledged_seq: u64,
+    ) -> Result<()> {
         let mut connection = self
             .0
             .connection
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
         let transaction = connection.transaction()?;
-        // Keep the original bytes for accounting recovery, even if they cannot be decoded.
-        let moved = transaction.execute(
-            "INSERT INTO usage_outbox_quarantine (id,issuer,body,created_at,reason)
-             SELECT id,issuer,body,created_at,?4 FROM usage_outbox
-             WHERE id=?1 AND issuer=?2 AND body=?3",
-            params![id, issuer.as_slice(), body, reason],
+        transaction.execute(
+            "DELETE FROM usage_outbox WHERE slot=?1 AND issuer=?2",
+            params![slot, issuer.as_slice()],
         )?;
-        if moved == 0 {
-            return Ok(false);
-        }
-        transaction.execute("DELETE FROM usage_outbox WHERE id=?1", [id])?;
+        write_usage_cursor(&transaction, issuer, acknowledged_seq)?;
         transaction.commit()?;
         drop(connection);
-        Ok(true)
-    }
-
-    pub(crate) fn acknowledge_usage(&self, id: [u8; 16]) -> Result<()> {
-        self.0
-            .connection
-            .lock()
-            .map_err(|_| anyhow!("database lock"))?
-            .execute("DELETE FROM usage_outbox WHERE id=?1", [id.as_slice()])?;
         Ok(())
     }
 }
 
-fn valid_usage_batch(batch: &Batch) -> bool {
-    !batch.records.is_empty() && batch.valid()
+pub(super) fn write_usage_cursor(
+    db: &Connection,
+    issuer: Issuer,
+    acknowledged_seq: u64,
+) -> Result<()> {
+    ensure!(
+        acknowledged_seq <= MAX_USAGE_SEQ,
+        "usage sequence out of range"
+    );
+    db.execute(
+        "INSERT INTO usage_cursor (issuer, acknowledged_seq) VALUES(?1,?2)
+         ON CONFLICT(issuer) DO UPDATE
+          SET acknowledged_seq = MAX(usage_cursor.acknowledged_seq, excluded.acknowledged_seq)",
+        params![issuer.as_slice(), i64::try_from(acknowledged_seq)?],
+    )?;
+    Ok(())
+}
+
+fn read_usage_cursor(db: &Connection, issuer: Issuer) -> Result<Option<u64>> {
+    let raw: Option<i64> = db
+        .query_row(
+            "SELECT acknowledged_seq FROM usage_cursor WHERE issuer=?1",
+            [issuer.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.map(|value| {
+        let seq = u64::try_from(value).map_err(|_| anyhow!("negative usage cursor"))?;
+        ensure!(seq <= MAX_USAGE_SEQ, "usage cursor out of range");
+        Ok(seq)
+    })
+    .transpose()
+}
+
+fn decode_outbox_row(
+    row: OutboxRow,
+    issuer: Issuer,
+    active_node: [u8; 32],
+    acknowledged: u64,
+) -> DecodedRow {
+    let (slot, node_bytes, raw_created_at, raw_records, raw_seq, raw_batch_id) = row;
+    let Ok(batch_node): std::result::Result<[u8; 32], _> = node_bytes.try_into() else {
+        return DecodedRow::Quarantine {
+            slot,
+            reason: "metadata_mismatch",
+            batch_node: None,
+        };
+    };
+    if batch_node != active_node {
+        return DecodedRow::Quarantine {
+            slot,
+            reason: "node_identity_mismatch",
+            batch_node: Some(batch_node),
+        };
+    }
+    let Ok(created_at) = u64::try_from(raw_created_at) else {
+        return DecodedRow::Quarantine {
+            slot,
+            reason: "invalid_usage_batch",
+            batch_node: Some(batch_node),
+        };
+    };
+    let Ok(records) = serde_json::from_slice::<Vec<UsageRecord>>(&raw_records) else {
+        return DecodedRow::Quarantine {
+            slot,
+            reason: "invalid_json",
+            batch_node: Some(batch_node),
+        };
+    };
+    if !valid_usage_records(&records, created_at) {
+        return DecodedRow::Quarantine {
+            slot,
+            reason: "invalid_usage_batch",
+            batch_node: Some(batch_node),
+        };
+    }
+    match (raw_seq, raw_batch_id) {
+        (None, None) => DecodedRow::Unstamped {
+            slot,
+            created_at,
+            records,
+        },
+        (Some(stored_seq), Some(id_bytes)) => {
+            let Ok(parsed_seq) = u64::try_from(stored_seq) else {
+                return DecodedRow::Quarantine {
+                    slot,
+                    reason: "metadata_mismatch",
+                    batch_node: Some(batch_node),
+                };
+            };
+            let Some(seq) = NonZeroU64::new(parsed_seq).filter(|s| s.get() <= MAX_USAGE_SEQ) else {
+                return DecodedRow::Quarantine {
+                    slot,
+                    reason: "metadata_mismatch",
+                    batch_node: Some(batch_node),
+                };
+            };
+            let Ok(id): std::result::Result<[u8; 16], _> = id_bytes.try_into() else {
+                return DecodedRow::Quarantine {
+                    slot,
+                    reason: "metadata_mismatch",
+                    batch_node: Some(batch_node),
+                };
+            };
+            if id == [0; 16] {
+                return DecodedRow::Quarantine {
+                    slot,
+                    reason: "metadata_mismatch",
+                    batch_node: Some(batch_node),
+                };
+            }
+            if seq.get() < acknowledged {
+                return DecodedRow::Quarantine {
+                    slot,
+                    reason: "usage_sequence_superseded",
+                    batch_node: Some(batch_node),
+                };
+            }
+            if seq.get() > acknowledged.saturating_add(1) {
+                return DecodedRow::Quarantine {
+                    slot,
+                    reason: "usage_sequence_gap",
+                    batch_node: Some(batch_node),
+                };
+            }
+            DecodedRow::Ready(PendingUsageBatch {
+                slot,
+                seq,
+                batch: Batch {
+                    id,
+                    node: batch_node,
+                    issuer,
+                    created_at,
+                    body: ReportBody::Usage { seq, records },
+                },
+            })
+        }
+        (Some(_), None) | (None, Some(_)) => DecodedRow::Quarantine {
+            slot,
+            reason: "metadata_mismatch",
+            batch_node: Some(batch_node),
+        },
+    }
+}
+
+fn quarantine_usage(
+    connection: &mut Connection,
+    issuer: Issuer,
+    slot: i64,
+    reason: &str,
+) -> Result<bool> {
+    let transaction = connection.transaction()?;
+    // Keep the original bytes for accounting recovery, even if they cannot be decoded.
+    let moved = transaction.execute(
+        "INSERT INTO usage_outbox_quarantine (slot,issuer,node,created_at,records,seq,batch_id,reason)
+         SELECT slot,issuer,node,created_at,records,seq,batch_id,?3 FROM usage_outbox
+         WHERE slot=?1 AND issuer=?2",
+        params![slot, issuer.as_slice(), reason],
+    )?;
+    if moved == 0 {
+        return Ok(false);
+    }
+    transaction.execute(
+        "DELETE FROM usage_outbox WHERE slot=?1 AND issuer=?2",
+        params![slot, issuer.as_slice()],
+    )?;
+    transaction.commit()?;
+    Ok(true)
+}
+
+fn random_batch_id() -> Result<[u8; 16]> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|error| anyhow!("usage batch entropy: {error}"))?;
+    Ok(bytes)
+}
+
+fn valid_usage_records(records: &[UsageRecord], created_at: u64) -> bool {
+    !records.is_empty()
+        && records.len() <= MAX_REPORT_RECORDS
+        && records.iter().all(|record| record.valid(created_at))
 }
 
 #[cfg(test)]

@@ -1,4 +1,7 @@
-use super::super::{Runtime, access::AuthorityState};
+use super::{
+    super::{Runtime, access::AuthorityState},
+    outbox::FlushMode,
+};
 use crate::storage::Database;
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -122,8 +125,24 @@ impl Reporter {
     }
 
     pub(super) async fn run_report_cycle(&self, versions: &watch::Sender<u64>, now: u64) {
-        if let Err(error) = self.flush(super::super::now).await {
+        if let Err(error) = self.flush(FlushMode::Due, now, super::super::now).await {
             tracing::error!(event = "usage_persist_failed", %error);
+        }
+        // A freshly initialized node database learns the authority's acknowledged
+        // usage sequence via Status before stamping and submitting queued batches.
+        let needs_bootstrap = match self.needs_cursor_bootstrap().await {
+            Ok(needed) => needed,
+            Err(error) => {
+                tracing::warn!(event = "usage_cursor_check_failed", %error);
+                false
+            }
+        };
+        if needs_bootstrap && let Err(error) = self.refresh(versions).await {
+            tracing::warn!(event = "authority_usage_retry", %error);
+            if let Err(error) = self.prune_quotas(now).await {
+                tracing::warn!(event = "access_quota_prune_failed", %error);
+            }
+            return;
         }
         // Submit the pending usage batch before querying status so fresh
         // entitlements reflect just-flushed bytes, without letting a failed
@@ -210,6 +229,7 @@ impl Reporter {
         generation: Generation,
         policy: NodePolicy,
         entitlements: Vec<AccountEntitlement>,
+        acknowledged_seq: u64,
     ) -> Result<()> {
         let store = self.store.clone();
         let node = self.node.clone();
@@ -220,7 +240,7 @@ impl Reporter {
         tokio::task::spawn_blocking(move || {
             let writer = node.lock_control()?;
             let now = super::super::now().unsigned_abs();
-            let update = store.save_status(authority, entitlements, now)?;
+            let update = store.save_status(authority, entitlements, acknowledged_seq, now)?;
             let result = node.access.apply_access_update(update, now);
             drop(writer);
             result
@@ -235,6 +255,7 @@ impl Reporter {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
-        self.flush(super::super::now).await
+        let now = super::super::now().unsigned_abs();
+        self.flush(FlushMode::All, now, super::super::now).await
     }
 }

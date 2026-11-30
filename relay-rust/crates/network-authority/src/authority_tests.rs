@@ -28,12 +28,14 @@ use crate::{
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, num::NonZeroU64, path::PathBuf};
 use windshare_relay_access::{
     entitlement::{DAY_SECONDS, ENTITLEMENT_LIFETIME},
     ticket::Ticket,
     trust::{self, Generation, TrustStore},
-    usage::{Batch, Load, RESPONSE_DOMAIN, Reply, ReportResult, USAGE_DOMAIN, UsageRecord},
+    usage::{
+        Batch, Load, RESPONSE_DOMAIN, Reply, ReportBody, ReportResult, USAGE_DOMAIN, UsageRecord,
+    },
 };
 
 fn manifest_dir() -> PathBuf {
@@ -262,11 +264,12 @@ impl Authority<Memory, Clock> {
         self.set_password(source, &secret, name, &test_verifier(password))
     }
 }
-fn batch(
+fn usage_batch(
     authority: &Authority<Memory, Clock>,
     node: &SigningKey,
     account: [u8; 16],
     id: u8,
+    seq: u64,
     day: u64,
     bytes: u64,
 ) -> Vec<u8> {
@@ -275,24 +278,40 @@ fn batch(
         node: node.verifying_key().to_bytes(),
         issuer: authority.signing.generation.issuer,
         created_at: authority.environment.now(),
-        records: if bytes == 0 {
-            vec![]
-        } else {
-            vec![UsageRecord {
+        body: ReportBody::Usage {
+            seq: NonZeroU64::new(seq).unwrap(),
+            records: vec![UsageRecord {
                 account,
                 day,
                 bytes,
-            }]
+            }],
         },
-        resident_accounts: if bytes == 0 { vec![account] } else { vec![] },
-        load: Load {
-            relay_budget: None,
-            applied_policy_version: 0,
-            resident_shares: 0,
-            active_sessions: 1,
-            wire_bytes: bytes,
-            forwarded_bytes: bytes,
-            admission_refusals: 0,
+    };
+    trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), node)
+}
+
+fn status_batch(
+    authority: &Authority<Memory, Clock>,
+    node: &SigningKey,
+    account: [u8; 16],
+    id: u8,
+) -> Vec<u8> {
+    let batch = Batch {
+        id: [id; 16],
+        node: node.verifying_key().to_bytes(),
+        issuer: authority.signing.generation.issuer,
+        created_at: authority.environment.now(),
+        body: ReportBody::Status {
+            resident_accounts: vec![account],
+            load: Load {
+                relay_budget: None,
+                applied_policy_version: 0,
+                resident_shares: 0,
+                active_sessions: 1,
+                wire_bytes: 0,
+                forwarded_bytes: 0,
+                admission_refusals: 0,
+            },
         },
     };
     trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), node)
@@ -366,14 +385,24 @@ fn late_reports_charge_the_original_day_and_restart_retries_do_not_double_charge
         ..Settings::default()
     };
     save(&mut authority.store, "settings", &settings).unwrap();
-    let report = batch(&authority, &node, session.account, 1, 1, 700);
-    assert!(matches!(
+    let report = usage_batch(&authority, &node, session.account, 1, 1, 1, 700);
+    assert_eq!(
         reply(&mut authority, &report),
-        ReportResult::UsageReceived
-    ));
-    let refresh = batch(&authority, &node, session.account, 2, 2, 0);
+        ReportResult::UsageReceived {
+            acknowledged_seq: 1,
+        }
+    );
+    let refresh = status_batch(&authority, &node, session.account, 2);
     let writes_before_idle = authority.store.put_count;
-    let (before, _) = status(&mut authority, &refresh);
+    let ReportResult::Status {
+        entitlements: before,
+        acknowledged_seq,
+        ..
+    } = reply(&mut authority, &refresh)
+    else {
+        panic!("expected status");
+    };
+    assert_eq!(acknowledged_seq, 1);
     assert_eq!(before[0].entitlement.remaining_bytes, 1000);
     assert_eq!(before[0].entitlement.version, session.entitlement.version);
     // Queued usage cannot confirm admission; each status heartbeat persists only its node-load row.
@@ -383,10 +412,15 @@ fn late_reports_charge_the_original_day_and_restart_retries_do_not_double_charge
     assert_eq!(authority.store.put_count, writes_after_status + 1);
     let store = authority.store.clone();
     authority = Authority::new(store, authority.environment, authority.signing).unwrap();
-    assert!(matches!(
+    let writes_before_retry = authority.store.put_count;
+    assert_eq!(
         reply(&mut authority, &report),
-        ReportResult::UsageReceived
-    ));
+        ReportResult::UsageReceived {
+            acknowledged_seq: 1,
+        }
+    );
+    // Exact head-of-line retries must be read-only without rewriting the cursor or usage.
+    assert_eq!(authority.store.put_count, writes_before_retry);
     assert_eq!(
         load::<DailyUsageRecord>(
             &authority.store,
@@ -398,17 +432,19 @@ fn late_reports_charge_the_original_day_and_restart_retries_do_not_double_charge
             version: 1,
         })
     );
-    let current = batch(&authority, &node, session.account, 3, 2, 300);
-    assert!(matches!(
+    let current = usage_batch(&authority, &node, session.account, 3, 2, 2, 300);
+    assert_eq!(
         reply(&mut authority, &current),
-        ReportResult::UsageReceived
-    ));
+        ReportResult::UsageReceived {
+            acknowledged_seq: 2,
+        }
+    );
     let (current, _) = status(&mut authority, &refresh);
     assert_eq!(current[0].entitlement.remaining_bytes, 700);
     assert!(current[0].entitlement.version > before[0].entitlement.version);
     let writes_after_charge = authority.store.put_count;
     authority.environment.now += ENTITLEMENT_LIFETIME - 1;
-    let refresh = batch(&authority, &node, session.account, 4, 2, 0);
+    let refresh = status_batch(&authority, &node, session.account, 4);
     let (fresh, _) = status(&mut authority, &refresh);
     // Entitlement refreshes stay read-only; the single write persists the node-load heartbeat.
     assert_eq!(authority.store.put_count, writes_after_charge + 1);
@@ -434,10 +470,94 @@ fn late_reports_charge_the_original_day_and_restart_retries_do_not_double_charge
             },
         )
         .unwrap();
-    let refresh = batch(&authority, &node, session.account, 5, 2, 0);
+    let refresh = status_batch(&authority, &node, session.account, 5);
     let (raised, _) = status(&mut authority, &refresh);
     assert_eq!(raised[0].entitlement.remaining_bytes, 1700);
     assert!(raised[0].entitlement.version > fresh[0].entitlement.version);
+}
+
+#[test]
+fn usage_cursor_bounds_storage_to_one_row_per_node_and_rejects_sequence_anomalies() {
+    let mut authority = fixture();
+    let session = authority.register("source", registration(1)).unwrap();
+    let node = SigningKey::from_bytes(&[13; 32]);
+    let node_key = node.verifying_key().to_bytes();
+    authority.seed_node(node_key, Zone::Global, "cursor-test");
+
+    let initial_status = status_batch(&authority, &node, session.account, 1);
+    assert!(matches!(
+        reply(&mut authority, &initial_status),
+        ReportResult::Status {
+            acknowledged_seq: 0,
+            ..
+        }
+    ));
+
+    let gap = usage_batch(&authority, &node, session.account, 2, 2, 2, 100);
+    let events = observability::capture_events(|| {
+        let fault = authority
+            .usage(&gap)
+            .unwrap_err()
+            .downcast::<Fault>()
+            .unwrap();
+        assert!(matches!(fault, Fault::Invalid));
+    });
+    let rejected = observability::events_named(&events, "node_usage_sequence_rejected");
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0]["fields"]["reason"], "sequence_gap");
+    assert_eq!(rejected[0]["fields"]["acknowledged_seq"], 0);
+
+    let first = usage_batch(&authority, &node, session.account, 3, 1, 2, 100);
+    assert_eq!(
+        reply(&mut authority, &first),
+        ReportResult::UsageReceived {
+            acknowledged_seq: 1,
+        }
+    );
+    let conflicting = usage_batch(&authority, &node, session.account, 4, 1, 2, 200);
+    let events = observability::capture_events(|| {
+        let fault = authority
+            .usage(&conflicting)
+            .unwrap_err()
+            .downcast::<Fault>()
+            .unwrap();
+        assert!(matches!(fault, Fault::Invalid));
+    });
+    assert_eq!(
+        observability::events_named(&events, "node_usage_sequence_conflict").len(),
+        1
+    );
+
+    let second = usage_batch(&authority, &node, session.account, 5, 2, 2, 250);
+    assert_eq!(
+        reply(&mut authority, &second),
+        ReportResult::UsageReceived {
+            acknowledged_seq: 2,
+        }
+    );
+
+    let stale_events = observability::capture_events(|| {
+        let fault = authority
+            .usage(&first)
+            .unwrap_err()
+            .downcast::<Fault>()
+            .unwrap();
+        assert!(matches!(fault, Fault::Invalid));
+    });
+    let stale = observability::events_named(&stale_events, "node_usage_sequence_rejected");
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0]["fields"]["reason"], "stale_sequence");
+    assert_eq!(stale[0]["fields"]["acknowledged_seq"], 2);
+
+    assert_eq!(authority.store.scan("batch/", None).unwrap().len(), 0);
+    assert_eq!(
+        authority.store.scan("usage-cursor/", None).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        authority.daily_usage_bytes(&session.account, 2).unwrap(),
+        350
+    );
 }
 #[test]
 fn credential_revocation_preserves_siblings_and_is_not_reset_by_new_days() {
@@ -663,16 +783,17 @@ fn usage_report_rejects_invalid_monthly_relay_budget() {
             node: node_key,
             issuer: authority.signing.generation.issuer,
             created_at: authority.environment.now(),
-            records: vec![],
-            resident_accounts: vec![],
-            load: Load {
-                relay_budget: Some(budget),
-                applied_policy_version: 0,
-                resident_shares: 0,
-                active_sessions: 0,
-                wire_bytes: 0,
-                forwarded_bytes: 0,
-                admission_refusals: 0,
+            body: ReportBody::Status {
+                resident_accounts: vec![],
+                load: Load {
+                    relay_budget: Some(budget),
+                    applied_policy_version: 0,
+                    resident_shares: 0,
+                    active_sessions: 0,
+                    wire_bytes: 0,
+                    forwarded_bytes: 0,
+                    admission_refusals: 0,
+                },
             },
         };
         let signed = trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&invalid).unwrap(), &node);

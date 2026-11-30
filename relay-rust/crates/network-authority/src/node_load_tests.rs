@@ -30,13 +30,41 @@ fn draining_node(key: [u8; 32]) -> Node {
     node_in_state(key, NodeState::Draining)
 }
 
-fn sign_report(
+fn sign_status(
     auth: &Authority<Memory, Clock>,
     node: &SigningKey,
     id: u8,
     created_at: u64,
     applied_policy_version: u64,
     resident_shares: u64,
+) -> Vec<u8> {
+    let report = Batch {
+        id: [id; 16],
+        node: node.verifying_key().to_bytes(),
+        issuer: auth.signing.generation.issuer,
+        created_at,
+        body: ReportBody::Status {
+            resident_accounts: vec![],
+            load: Load {
+                relay_budget: None,
+                applied_policy_version,
+                resident_shares,
+                active_sessions: 0,
+                wire_bytes: 0,
+                forwarded_bytes: 0,
+                admission_refusals: 0,
+            },
+        },
+    };
+    trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&report).unwrap(), node)
+}
+
+fn sign_usage(
+    auth: &Authority<Memory, Clock>,
+    node: &SigningKey,
+    id: u8,
+    seq: u64,
+    created_at: u64,
     records: Vec<UsageRecord>,
 ) -> Vec<u8> {
     let report = Batch {
@@ -44,16 +72,9 @@ fn sign_report(
         node: node.verifying_key().to_bytes(),
         issuer: auth.signing.generation.issuer,
         created_at,
-        records,
-        resident_accounts: vec![],
-        load: Load {
-            relay_budget: None,
-            applied_policy_version,
-            resident_shares,
-            active_sessions: 0,
-            wire_bytes: 0,
-            forwarded_bytes: 0,
-            admission_refusals: 0,
+        body: ReportBody::Usage {
+            seq: NonZeroU64::new(seq).unwrap(),
+            records,
         },
     };
     trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&report).unwrap(), node)
@@ -77,7 +98,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
     // Slow node clock (-240 s, inside +-300 s skew but beyond the 120 s freshness window).
     let slow_created = authority.environment.now - 240;
     let slow_receipt = authority.environment.now;
-    let signed = sign_report(&authority, &node, 1, slow_created, 2, 0, vec![]);
+    let signed = sign_status(&authority, &node, 1, slow_created, 2, 0);
     let _ = status(&mut authority, &signed);
     let detail = authority.node_by_key(&admin, &node_key).unwrap();
     assert!(detail.cutoff_ready);
@@ -149,7 +170,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
     // Fast node clock (+240 s) confirms immediately while alive, and expires on
     // authority receipt time instead of resurrecting after the node goes silent.
     let fast_created = authority.environment.now + 240;
-    let signed = sign_report(&authority, &node, 2, fast_created, 2, 0, vec![]);
+    let signed = sign_status(&authority, &node, 2, fast_created, 2, 0);
     let _ = status(&mut authority, &signed);
     assert!(
         authority
@@ -169,7 +190,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
     // Backward NTP step: a newer heartbeat with a smaller node created_at still
     // updates applied_policy_version and resident_shares instead of sticking on old load.
     let pre_step_created = authority.environment.now + 200;
-    let signed = sign_report(&authority, &node, 3, pre_step_created, 2, 3, vec![]);
+    let signed = sign_status(&authority, &node, 3, pre_step_created, 2, 3);
     let _ = status(&mut authority, &signed);
     assert!(
         !authority
@@ -183,7 +204,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
     authority.environment.now += REPORT_INTERVAL_SECONDS;
     let stepped_created = authority.environment.now;
     assert!(stepped_created < pre_step_created);
-    let signed = sign_report(&authority, &node, 4, stepped_created, 3, 0, vec![]);
+    let signed = sign_status(&authority, &node, 4, stepped_created, 3, 0);
     let _ = status(&mut authority, &signed);
     let detail = authority.node_by_key(&admin, &node_key).unwrap();
     let report = detail.report.unwrap();
@@ -211,7 +232,7 @@ fn status_heartbeats_enforce_symmetric_clock_skew_while_queued_usage_retries_rem
     .unwrap();
 
     let initial_receipt = authority.environment.now;
-    let initial = sign_report(&authority, &node, 1, initial_receipt, 2, 0, vec![]);
+    let initial = sign_status(&authority, &node, 1, initial_receipt, 2, 0);
     let _ = status(&mut authority, &initial);
     authority.environment.now += 2 * REPORT_INTERVAL_SECONDS + 1;
     assert!(
@@ -221,23 +242,21 @@ fn status_heartbeats_enforce_symmetric_clock_skew_while_queued_usage_retries_rem
             .cutoff_ready
     );
 
-    let stale_status = sign_report(
+    let stale_status = sign_status(
         &authority,
         &node,
         2,
         authority.environment.now - trust::CLOCK_SKEW - 1,
         2,
         0,
-        vec![],
     );
-    let future_status = sign_report(
+    let future_status = sign_status(
         &authority,
         &node,
         3,
         authority.environment.now + trust::CLOCK_SKEW + 1,
         2,
         0,
-        vec![],
     );
     let events = observability::capture_events(|| {
         for rejected in [&stale_status, &future_status] {
@@ -259,23 +278,24 @@ fn status_heartbeats_enforce_symmetric_clock_skew_while_queued_usage_retries_rem
 
     // Delayed accounting batches from an outage older than CLOCK_SKEW are still accepted.
     let outage_created = authority.environment.now - trust::CLOCK_SKEW - 3600;
-    let queued_usage = sign_report(
+    let queued_usage = sign_usage(
         &authority,
         &node,
         4,
+        1,
         outage_created,
-        2,
-        0,
         vec![UsageRecord {
             account: session.account,
             day: outage_created / DAY_SECONDS,
             bytes: 512,
         }],
     );
-    assert!(matches!(
+    assert_eq!(
         reply(&mut authority, &queued_usage),
-        ReportResult::UsageReceived
-    ));
+        ReportResult::UsageReceived {
+            acknowledged_seq: 1,
+        }
+    );
 }
 
 #[test]
@@ -298,7 +318,7 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
             authority.environment.now += REPORT_INTERVAL_SECONDS;
         }
         let now = authority.environment.now;
-        let signed = sign_report(&authority, &node, step, now, 2, 0, vec![]);
+        let signed = sign_status(&authority, &node, step, now, 2, 0);
         let _ = status(&mut authority, &signed);
         // Simulate Durable Object idle eviction between heartbeats by reconstructing Authority
         // from persisted storage alone.
