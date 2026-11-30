@@ -61,7 +61,7 @@ func (app *App) relayPreferences(ctx context.Context, args []string) int {
 	}
 	store := app.engineConfig.RelaySetup.Store
 	if store == nil {
-		return app.writeRelaySetupFailure(relayconfig.ErrConfig)
+		return app.writeRelaySetupFailure(errors.New("relay configuration storage is unavailable"))
 	}
 	var saved relaysetup.Snapshot
 	var err error

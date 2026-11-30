@@ -191,7 +191,7 @@ async function runSmoke() {
   const savedConfig = join(directory, 'saved-config.json');
   const outputDirectory = join(directory, 'addresses');
   const env = { ...process.env, CLOUDFLARE_WORKER_NAME: workerName, WINDSHARE_DEPLOYMENT_OUTPUT: outputDirectory,
-    WINDSHARE_CONFIG: savedConfig, WINDSHARE_OWNER_PASSWORD: randomBytes(32).toString('base64url'),
+    WINDSHARE_CONFIG_FILE: savedConfig, WINDSHARE_OWNER_PASSWORD: randomBytes(32).toString('base64url'),
     CI: 'true', WRANGLER_SEND_METRICS: 'false', CLOUDFLARE_DEPLOYMENT_MODE: FULL_DEPLOYMENT,
     CLOUDFLARE_RELAY_DOMAIN: '', CLOUDFLARE_CONSOLE_DOMAIN: '', CLOUDFLARE_ZONE_ID: '' };
   const paths = [stateFile, savedConfig, join(outputDirectory, 'deployment.json')];

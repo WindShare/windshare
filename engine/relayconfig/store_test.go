@@ -15,7 +15,7 @@ import (
 
 func TestSaveReplacesEntireSelectionAndRetainsAddressBoundCredentials(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config", "config.json")
-	t.Setenv(PathEnvironment, path)
+	t.Setenv(ConfigFileEnvironment, path)
 	initial := []relayprofile.Candidate{
 		{PublicURL: "https://public.example"},
 		{PublicURL: "https://old-private.example", AccessKey: "old-token"},
@@ -61,7 +61,7 @@ func TestSaveReplacesEntireSelectionAndRetainsAddressBoundCredentials(t *testing
 
 func TestSaveRejectsInvalidSelectionBeforeTouchingDisk(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	t.Setenv(PathEnvironment, path)
+	t.Setenv(ConfigFileEnvironment, path)
 	original := []byte("previous configuration bytes")
 	if err := os.WriteFile(path, original, privateFileMode); err != nil {
 		t.Fatal(err)
@@ -92,7 +92,7 @@ func TestImportAtByteLimitCanBeSavedAndLoaded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(PathEnvironment, filepath.Join(t.TempDir(), "config.json"))
+	t.Setenv(ConfigFileEnvironment, filepath.Join(t.TempDir(), "config.json"))
 	if err := Save(candidates); err != nil {
 		t.Fatal("accepted configuration could not be saved:", err)
 	}
@@ -109,7 +109,7 @@ func TestSaveDestinationFailuresDoNotCreateStagedCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"", root, filepath.Join(parentFile, "config.json")} {
-		t.Setenv(PathEnvironment, path)
+		t.Setenv(ConfigFileEnvironment, path)
 		if err := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example"}}}); err == nil {
 			t.Fatal("invalid destination was accepted")
 		}
@@ -136,7 +136,7 @@ func TestSaveRefusesSymlinkDestination(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	t.Setenv(PathEnvironment, link)
+	t.Setenv(ConfigFileEnvironment, link)
 	if err := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example"}}}); err == nil {
 		t.Fatal("import replaced a symbolic destination")
 	}

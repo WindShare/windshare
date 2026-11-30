@@ -30,7 +30,7 @@ func (a *Application) snapshotLocked() Snapshot {
 	slices.SortFunc(next.Shares, func(left, right Share) int { return cmp.Compare(left.OperationID, right.OperationID) })
 	if next.Revision != 0 && next.SenderTrace == a.snapshotValue.SenderTrace &&
 		reflect.DeepEqual(next.Shares, a.snapshotValue.Shares) && reflect.DeepEqual(next.Setup, a.snapshotValue.Setup) &&
-		reflect.DeepEqual(next.Preferences, a.snapshotValue.Preferences) && reflect.DeepEqual(next.Account, a.snapshotValue.Account) {
+		reflect.DeepEqual(next.Preferences, a.snapshotValue.Preferences) && accountViewEqual(next.Account, a.snapshotValue.Account) {
 		return a.snapshotValue
 	}
 	next.Revision++

@@ -137,7 +137,13 @@ fn a_rejected_settings_submission_retains_its_own_failure() {
             "4"
         )))
     );
-    assert_eq!(model.command_error.as_deref(), Some("5"));
+    assert_eq!(
+        model
+            .command_error
+            .as_ref()
+            .map(|error| error.message.as_str()),
+        Some("5")
+    );
 }
 
 #[test]

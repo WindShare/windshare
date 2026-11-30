@@ -563,6 +563,84 @@ fn structured_share_failure_and_omissions_wire_contract_deserializes() {
     assert_eq!(omissions.samples.len(), 1);
     assert_eq!(omissions.samples[0].name, "remote.docx");
     assert_eq!(omissions.samples[0].reason, "cloud_placeholder");
+
+    let blocked_config: Share = serde_json::from_value(serde_json::json!({
+        "operation_id": "config-op",
+        "state": "awaiting_configuration",
+        "blocking": { "reason": "settings_unavailable", "recovery": "repair_settings" },
+        "error": {
+            "code": "settings_unavailable",
+            "message": "fallback",
+            "config_failure": {
+                "operation": "save",
+                "kind": "invalid_relay",
+                "origin": "environment",
+                "path": "C:\\Users\\alice\\config.json",
+                "field": "profiles[0].url",
+                "reason": "relay_numeric_host",
+                "reason_arg": "relay.123"
+            }
+        }
+    }))
+    .unwrap();
+    let config_failure = blocked_config
+        .failure()
+        .and_then(|failure| failure.config_failure.as_deref())
+        .unwrap();
+    assert_eq!(config_failure.operation, crate::ConfigAccessOp::Save);
+    assert_eq!(config_failure.kind, crate::ConfigFailureKind::InvalidRelay);
+    assert_eq!(config_failure.origin, crate::ConfigPathOrigin::Environment);
+    assert_eq!(
+        config_failure.path.as_deref(),
+        Some("C:\\Users\\alice\\config.json")
+    );
+    assert_eq!(config_failure.field.as_deref(), Some("profiles[0].url"));
+    assert_eq!(
+        config_failure.reason,
+        Some(crate::ConfigFailureReason::RelayNumericHost)
+    );
+    assert_eq!(config_failure.reason_arg.as_deref(), Some("relay.123"));
+
+    let account_view: crate::AccountView = serde_json::from_value(serde_json::json!({
+        "status": {
+            "active": true,
+            "state": "storage_error",
+            "allowance": "stale",
+            "remaining_bytes": 0,
+            "remaining_priority_seconds": 0,
+            "reason": "empty env"
+        },
+        "config_failure": {
+            "operation": "load",
+            "kind": "empty_env_path",
+            "origin": "environment"
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        account_view
+            .config_failure
+            .as_deref()
+            .map(|failure| failure.kind),
+        Some(crate::ConfigFailureKind::EmptyEnvPath)
+    );
+
+    for (raw, expected) in [
+        ("symlink_loop", crate::ConfigFailureReason::SymlinkLoop),
+        (
+            "storage_unavailable",
+            crate::ConfigFailureReason::StorageUnavailable,
+        ),
+    ] {
+        let parsed: crate::ConfigFailure = serde_json::from_value(serde_json::json!({
+            "operation": "load",
+            "kind": "storage_io",
+            "origin": "default",
+            "reason": raw
+        }))
+        .unwrap();
+        assert_eq!(parsed.reason, Some(expected));
+    }
 }
 
 #[test]

@@ -95,6 +95,30 @@ type Snapshot struct {
 	RetryAt                  time.Time                  `json:"retry_at,omitzero"`
 	RegistrationPermille     uint16                     `json:"registration_permille,omitempty"`
 	Reason                   string                     `json:"reason,omitempty"`
+	StorageErr               error                      `json:"-"`
+}
+
+// Equal reports whether two snapshots carry identical wire-visible state,
+// ignoring the non-serialized StorageErr so callers never pass error values to
+// reflect.DeepEqual.
+func (s Snapshot) Equal(other Snapshot) bool {
+	return s.Active == other.Active &&
+		s.State == other.State &&
+		s.EmailCodePending == other.EmailCodePending &&
+		s.Account == other.Account &&
+		s.Credential == other.Credential &&
+		s.Username == other.Username &&
+		s.Profile == other.Profile &&
+		s.PendingEmail == other.PendingEmail &&
+		s.Allowance == other.Allowance &&
+		s.RemainingBytes == other.RemainingBytes &&
+		s.RemainingPrioritySeconds == other.RemainingPrioritySeconds &&
+		s.ResetAt.Equal(other.ResetAt) &&
+		s.ValidUntil.Equal(other.ValidUntil) &&
+		s.TicketExpires.Equal(other.TicketExpires) &&
+		s.RetryAt.Equal(other.RetryAt) &&
+		s.RegistrationPermille == other.RegistrationPermille &&
+		s.Reason == other.Reason
 }
 
 type Credential struct {

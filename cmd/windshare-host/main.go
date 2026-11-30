@@ -9,6 +9,7 @@ import "C"
 
 import (
 	"encoding/json"
+	"errors"
 	"sync"
 	"unsafe"
 
@@ -26,6 +27,13 @@ var loadNetwork = defaultBuiltInNetwork
 
 func defaultBuiltInNetwork() (*networkconfig.Config, error) {
 	configPath, err := relayconfig.Path()
+	// Host readiness stays independent of settings availability so the desktop UI
+	// can render structured repair guidance when WINDSHARE_CONFIG_FILE is empty.
+	// Binding account storage to an UnavailableStore prevents silent fallback to
+	// an ephemeral MemoryStore.
+	if errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
+		return builtinnetwork.ConfigWithUnavailableSettings(err)
+	}
 	if err != nil {
 		return nil, err
 	}

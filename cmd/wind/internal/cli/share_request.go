@@ -90,7 +90,10 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 		saved, err = a.loadShareConfig()
 		if err != nil {
 			a.writeCompleteLine("share: %s", savedConfigurationFailure(err))
-			return shareRequest{}, requestParseUsageFailure
+			if relayconfig.IsUsageError(err) {
+				return shareRequest{}, requestParseUsageFailure
+			}
+			return shareRequest{}, requestParseInternalFailure
 		}
 	}
 	frontend, err := shareFrontend(flags, *frontURL, saved.FrontURL)
@@ -140,15 +143,12 @@ func shareFrontend(flags *flag.FlagSet, override, saved string) (string, error) 
 	return override, nil
 }
 
-// Configuration validators own repair diagnostics; arbitrary storage errors
-// still use the generic fallback.
+// Configuration loaders and validators own safe repair diagnostics; arbitrary
+// storage errors stay opaque so document contents and credentials never leak.
 func savedConfigurationFailure(err error) string {
-	switch {
-	case errors.Is(err, relayconfig.ErrFrontURL), errors.Is(err, relayconfig.ErrRelayURL):
-		return err.Error()
-	case errors.Is(err, relayconfig.ErrRepeatedMember):
-		return err.Error() + "; alternatively, wind config import <file> replaces all saved settings"
-	default:
-		return "cannot load sharing configuration; check windshare/config.json or WINDSHARE_CONFIG"
+	message := relayconfig.FormatLoadError(err)
+	if errors.Is(err, relayconfig.ErrRepeatedMember) {
+		return message + "; alternatively, wind config import <file> replaces all saved settings"
 	}
+	return message
 }

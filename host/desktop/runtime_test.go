@@ -22,7 +22,8 @@ import (
 func TestHostReadinessAndJoinedShutdownAreIndependentOfConfiguration(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("WINDSHARE_CONFIG", filepath.Join(t.TempDir(), "missing-settings.json"))
+	missingConfig := filepath.Join(t.TempDir(), "missing-settings.json")
+	t.Setenv(relayconfig.ConfigFileEnvironment, missingConfig)
 	t.Setenv("WINDSHARE_TRACE", "1")
 	host, err := Start(nil)
 	if err != nil {
@@ -36,7 +37,13 @@ func TestHostReadinessAndJoinedShutdownAreIndependentOfConfiguration(t *testing.
 	}
 	host.app.execute(createRequest())
 	view := awaitShare(t, host.app, "operation", func(s Share) bool { return s.State == AwaitingConfiguration })
-	if view.Error == nil || view.Error.Code != "settings_unavailable" || view.Error.EngineCode != "" {
+	if view.Error == nil || view.Error.Code != "settings_unavailable" || view.Error.EngineCode != "" ||
+		!strings.Contains(view.Error.Message, missingConfig) || !strings.Contains(view.Error.Message, relayconfig.ConfigFileEnvironment) ||
+		view.Error.ConfigFailure == nil ||
+		view.Error.ConfigFailure.Operation != relayconfig.OpLoad.String() ||
+		view.Error.ConfigFailure.Kind != string(relayconfig.FailureNotFound) ||
+		view.Error.ConfigFailure.Origin != relayconfig.OriginEnvironment.String() ||
+		view.Error.ConfigFailure.Path != missingConfig {
 		t.Fatalf("missing configuration failure = %+v", view.Error)
 	}
 	if err := host.Close(); err != nil {
@@ -68,7 +75,7 @@ func TestHostRetainsSelectionWhenEngineCannotPlanNetwork(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", root)
 	t.Setenv("XDG_CACHE_HOME", root)
 	configPath := filepath.Join(root, "config.json")
-	t.Setenv("WINDSHARE_CONFIG", configPath)
+	t.Setenv(relayconfig.ConfigFileEnvironment, configPath)
 	// Supply an explicit frontend in settings while keeping the injected network
 	// free of live mirrors, frontends, or bootstrap seeds so planning reaches
 	// engine.StartShare without touching the internet.
@@ -129,7 +136,7 @@ func TestUnavailableLogStorageDoesNotPreventSharingHostStartup(t *testing.T) {
 	}
 	t.Setenv("LOCALAPPDATA", blocked)
 	t.Setenv("XDG_CACHE_HOME", blocked)
-	t.Setenv("WINDSHARE_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+	t.Setenv(relayconfig.ConfigFileEnvironment, filepath.Join(t.TempDir(), "config.json"))
 	host, err := Start(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -187,7 +194,7 @@ func TestHostStartRoutesRelayEnrollmentThroughEngine(t *testing.T) {
 	configPath := filepath.Join(root, "config.json")
 	t.Setenv("LOCALAPPDATA", root)
 	t.Setenv("XDG_CACHE_HOME", root)
-	t.Setenv(relayconfig.PathEnvironment, configPath)
+	t.Setenv(relayconfig.ConfigFileEnvironment, configPath)
 	if err := os.WriteFile(configPath, []byte(`{"profiles":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +235,7 @@ func TestHostRecordsDiagnosticStreamDropsOnClose(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("LOCALAPPDATA", root)
 	t.Setenv("XDG_CACHE_HOME", root)
-	t.Setenv("WINDSHARE_CONFIG", filepath.Join(root, "missing-settings.json"))
+	t.Setenv(relayconfig.ConfigFileEnvironment, filepath.Join(root, "missing-settings.json"))
 	t.Setenv("WINDSHARE_TRACE", "1")
 
 	host, err := Start(nil)

@@ -402,13 +402,13 @@ impl SetupDialog {
         } else if let Some(feedback) = &self.feedback {
             let (message, tone) = match feedback {
                 Ok(label) => (locale.text(*label).to_owned(), Tone::Mint),
-                Err(error) => (error.clone(), Tone::Rose),
+                Err(error) => (locale.failure_message(error), Tone::Rose),
             };
             Some(theme.caption(message).text_color(tone.text(theme)))
         } else {
             self.command_error(cx).map(|error| {
                 theme
-                    .caption(error.to_owned())
+                    .caption(locale.failure_message(error))
                     .text_color(Tone::Rose.text(theme))
             })
         }

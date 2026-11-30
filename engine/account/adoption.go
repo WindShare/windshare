@@ -109,6 +109,7 @@ func (service *Service) adoptLocked(record Record) {
 	if selectionChanged || service.state == "" || recoveredStorage {
 		// Progress and retry deadlines belong to the previous selection or local store failure.
 		service.state, service.reason = service.cachedState(record)
+		service.storageErr = nil
 		service.registrationPermille, service.retryAt = 0, time.Time{}
 	}
 	if previousState != "" && previousState != service.state {
@@ -135,10 +136,11 @@ func (service *Service) adoptLocked(record Record) {
 func (service *Service) recordStorageErrorLocked(err error) {
 	reason := err.Error()
 	if service.state == StorageError && service.reason == reason {
+		service.storageErr = err
 		return
 	}
 	previous := service.state
-	service.state, service.reason = StorageError, reason
+	service.state, service.reason, service.storageErr = StorageError, reason, err
 	service.registrationPermille, service.retryAt = 0, time.Time{}
 	service.notifyLocked()
 	if service.config.Diagnostics.Enabled() {

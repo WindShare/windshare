@@ -151,11 +151,11 @@ func TestSetupDoesNotRequireBlockedCreation(t *testing.T) {
 }
 
 func TestMissingDefaultSettingsStillAdmitDefaultShare(t *testing.T) {
-	previous, explicit := os.LookupEnv(relayconfig.PathEnvironment)
-	_ = os.Unsetenv(relayconfig.PathEnvironment)
+	previous, explicit := os.LookupEnv(relayconfig.ConfigFileEnvironment)
+	_ = os.Unsetenv(relayconfig.ConfigFileEnvironment)
 	t.Cleanup(func() {
 		if explicit {
-			_ = os.Setenv(relayconfig.PathEnvironment, previous)
+			_ = os.Setenv(relayconfig.ConfigFileEnvironment, previous)
 		}
 	})
 	t.Setenv("APPDATA", t.TempDir())
@@ -176,7 +176,7 @@ func TestMissingDefaultSettingsStillAdmitDefaultShare(t *testing.T) {
 		t.Fatal("default settings required setup")
 	}
 
-	t.Setenv(relayconfig.PathEnvironment, filepath.Join(t.TempDir(), "explicit-missing.json"))
+	t.Setenv(relayconfig.ConfigFileEnvironment, filepath.Join(t.TempDir(), "explicit-missing.json"))
 	config, err := relayconfig.Load()
 	if !errors.Is(err, os.ErrNotExist) || config.FrontURL != "" {
 		t.Fatal("explicit missing settings were ignored", err)

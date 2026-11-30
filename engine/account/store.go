@@ -120,6 +120,35 @@ type MemoryStore struct {
 	record Record
 }
 
+// UnavailableStore rejects every persistence operation with Err so callers
+// with an invalid configuration path (such as an empty WINDSHARE_CONFIG_FILE)
+// surface a storage error instead of silently falling back to MemoryStore.
+type UnavailableStore struct{ Err error }
+
+func (store UnavailableStore) failure() error {
+	if store.Err == nil {
+		return ErrInvalidState
+	}
+	if isLocalStoreError(store.Err) {
+		return store.Err
+	}
+	return fmt.Errorf("%w: %w", ErrInvalidState, store.Err)
+}
+
+func (store UnavailableStore) Load(ctx context.Context) (Record, error) {
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
+	return Record{}, store.failure()
+}
+
+func (store UnavailableStore) Update(ctx context.Context, _ func(Record) (Record, error)) (Record, error) {
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
+	return Record{}, store.failure()
+}
+
 func (store *MemoryStore) Load(ctx context.Context) (Record, error) {
 	if err := ctx.Err(); err != nil {
 		return Record{}, err

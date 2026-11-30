@@ -5,6 +5,7 @@ package relayconfig
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -14,7 +15,7 @@ import (
 
 func TestWindowsReplacementKeepsOwnerOnlyAccess(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	t.Setenv(PathEnvironment, path)
+	t.Setenv(ConfigFileEnvironment, path)
 	for range 2 {
 		if err := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example", AccessKey: "private-token"}}}); err != nil {
 			t.Fatal(err)
@@ -50,7 +51,7 @@ func TestWindowsReplacementKeepsOwnerOnlyAccess(t *testing.T) {
 func TestWindowsFailedReplacementPreservesPreviousConfiguration(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "config.json")
-	t.Setenv(PathEnvironment, path)
+	t.Setenv(ConfigFileEnvironment, path)
 	before := []byte("previous bytes")
 	if err := os.WriteFile(path, before, privateFileMode); err != nil {
 		t.Fatal(err)
@@ -67,8 +68,12 @@ func TestWindowsFailedReplacementPreservesPreviousConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(handle)
-	if err := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://replacement.example"}}}); err == nil {
+	saveErr := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://replacement.example"}}})
+	if saveErr == nil {
 		t.Fatal("replacement of a locked destination succeeded")
+	}
+	if desc, ok := DescribeError(saveErr); !ok || desc.Op != OpSave || !strings.Contains(saveErr.Error(), "rename ") {
+		t.Fatalf("locked Windows replacement lost structured save diagnostic: desc=%+v ok=%v err=%q", desc, ok, saveErr.Error())
 	}
 	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
 		t.Fatal("failed commit changed the prior configuration:", err)

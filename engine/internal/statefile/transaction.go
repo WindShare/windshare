@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -20,7 +21,11 @@ const (
 	commitName           = "commit.json"
 )
 
-var ErrRecordTooLarge = errors.New("state record too large")
+var (
+	ErrRecordTooLarge = errors.New("state record too large")
+	// ErrCorruptCommit identifies an invalid or oversized pending commit log.
+	ErrCorruptCommit = errors.New("invalid local commit")
+)
 
 type mutation struct {
 	Name   string `json:"name"`
@@ -50,8 +55,18 @@ func Read(ctx context.Context, path string, action func(*Transaction) error) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := os.Stat(filepath.Join(StateDirectory(path), commitName)); errors.Is(err, os.ErrNotExist) {
+	commitPath := filepath.Join(StateDirectory(path), commitName)
+	if _, err := os.Stat(commitPath); errors.Is(err, os.ErrNotExist) {
 		return action(&Transaction{path: path})
+	} else if err != nil {
+		if parentNotDirectory(path) {
+			return &fs.PathError{Op: "read", Path: path, Err: ErrParentNotDirectory}
+		}
+		// If only the .state sidecar path is not a directory, no pending commit
+		// exists; match Windows by letting lock-free Settings reads proceed.
+		if parentNotDirectory(commitPath) {
+			return action(&Transaction{path: path})
+		}
 	}
 	return Transact(ctx, path, func(tx *Transaction) error {
 		return action(&Transaction{path: tx.path})
@@ -108,25 +123,41 @@ func (tx *Transaction) Read(name string) ([]byte, error) {
 	}
 	file, err := os.Open(path)
 	if err != nil {
+		if parentNotDirectory(path) {
+			return nil, &fs.PathError{Op: "read", Path: path, Err: ErrParentNotDirectory}
+		}
 		return nil, err
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, &fs.PathError{Op: "read", Path: path, Err: ErrNotRegularFile}
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maximumCommitBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(data) > maximumCommitBytes {
-		return nil, ErrRecordTooLarge
+		return nil, &fs.PathError{Op: "read", Path: path, Err: ErrRecordTooLarge}
 	}
 	return data, nil
 }
 
 func (tx *Transaction) Operations() ([]string, error) {
-	entries, err := os.ReadDir(filepath.Join(StateDirectory(tx.path), "setup"))
+	setupDir := filepath.Join(StateDirectory(tx.path), "setup")
+	entries, err := os.ReadDir(setupDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
+		// Match Windows when an ancestor (.state) is not a directory: no
+		// pending setup records exist, while writes still report ErrParentNotDirectory.
+		if parentNotDirectory(setupDir) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var names []string
@@ -212,11 +243,18 @@ func (tx *Transaction) commit(ctx context.Context) error {
 func (tx *Transaction) recover(ctx context.Context) error {
 	path := filepath.Join(StateDirectory(tx.path), commitName)
 	file, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || isNotDirError(err) {
+		// When only the .state sidecar path is a non-directory on Unix, no
+		// pending commit exists; match Windows so sidecar accesses report
+		// ErrParentNotDirectory on the path they actually touch.
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if info, statErr := file.Stat(); statErr == nil && !info.Mode().IsRegular() {
+		_ = file.Close()
+		return &fs.PathError{Op: "read", Path: path, Err: ErrCorruptCommit}
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maximumCommitBytes+1))
 	_ = file.Close()
@@ -224,25 +262,25 @@ func (tx *Transaction) recover(ctx context.Context) error {
 		return err
 	}
 	if len(data) > maximumCommitBytes {
-		return errors.New("invalid local commit size")
+		return &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: size exceeds limit", ErrCorruptCommit)}
 	}
 	var changes []mutation
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&changes); err != nil {
-		return err
+		return &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: %w", ErrCorruptCommit, err)}
 	}
 	var trailing any
 	if decoder.Decode(&trailing) != io.EOF || len(changes) < 2 {
-		return errors.New("invalid local commit")
+		return &fs.PathError{Op: "read", Path: path, Err: ErrCorruptCommit}
 	}
 	seen := make(map[string]bool)
 	for _, change := range changes {
 		if _, err := tx.location(change.Name); err != nil {
-			return err
+			return &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: %w", ErrCorruptCommit, err)}
 		}
 		if seen[change.Name] || change.Delete && (change.Name == Settings || len(change.Data) != 0) {
-			return errors.New("invalid local commit mutation")
+			return &fs.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: invalid mutation", ErrCorruptCommit)}
 		}
 		seen[change.Name] = true
 	}

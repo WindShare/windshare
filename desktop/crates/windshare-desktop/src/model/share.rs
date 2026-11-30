@@ -29,11 +29,15 @@ pub enum ShareError {
         first_path: String,
         second_path: String,
     },
+    Config(windshare_host::ConfigFailure),
     Message(String),
 }
 
 impl ShareError {
     pub fn from_failure(failure: &windshare_host::Failure) -> Self {
+        if let Some(config) = failure.config_failure.as_deref() {
+            return Self::Config(config.clone());
+        }
         let source_path = || {
             failure
                 .source_path

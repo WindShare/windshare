@@ -167,13 +167,16 @@ impl NetworkSettingsState {
         }
     }
 
-    pub fn inline_feedback(&self, model: &Model) -> Option<Result<Text, String>> {
+    pub fn inline_feedback(
+        &self,
+        model: &Model,
+    ) -> Option<Result<Text, Box<windshare_host::Failure>>> {
         let tracked = self.inline_request_id.as_deref()?;
         match model.setup_settlement(tracked)? {
             SetupSettlement::Finished => setup_finished_feedback(model).map(Ok),
             SetupSettlement::Cancelled => Some(Ok(Text::SetupCancelled)),
             SetupSettlement::Failed(error) => {
-                (!model.setup.unfinished()).then(|| Err(error.message.clone()))
+                (!model.setup.unfinished()).then(|| Err(Box::new(error.clone())))
             }
         }
     }

@@ -20,7 +20,7 @@ const fn is_unsafe_display_char(ch: char) -> bool {
         )
 }
 
-fn sanitize_display_text(text: &str) -> Cow<'_, str> {
+pub(super) fn sanitize_display_text(text: &str) -> Cow<'_, str> {
     if !text.chars().any(is_unsafe_display_char) {
         return Cow::Borrowed(text);
     }
@@ -113,6 +113,7 @@ impl Language {
                 first_path,
                 second_path,
             } => self.selection_collision_error(first_path, second_path),
+            ShareError::Config(config) => self.config_failure_error(config),
             ShareError::Message(message) => message.clone(),
         }
     }

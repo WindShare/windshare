@@ -74,6 +74,10 @@ func (a *Application) logShareState(share Share) {
 		if share.Error.EngineCode != "" {
 			fields["engine_error_code"] = share.Error.EngineCode
 		}
+		if share.Error.ConfigFailure != nil {
+			fields["config_error_op"] = share.Error.ConfigFailure.Operation
+			fields["config_error_kind"] = share.Error.ConfigFailure.Kind
+		}
 	}
 	if share.Omissions != nil && share.Omissions.Count > 0 {
 		fields["omitted_count"] = share.Omissions.Count

@@ -140,8 +140,8 @@ func TestLoadDefaultsAndExplicitFileFailures(t *testing.T) {
 	if runtime.GOOS == "darwin" {
 		t.Setenv("HOME", directory)
 	}
-	t.Setenv(PathEnvironment, "")
-	if err := os.Unsetenv(PathEnvironment); err != nil {
+	t.Setenv(ConfigFileEnvironment, "")
+	if err := os.Unsetenv(ConfigFileEnvironment); err != nil {
 		t.Fatal(err)
 	}
 	if candidates, err := Load(); err != nil || len(candidates.Profiles) != 0 {
@@ -164,11 +164,11 @@ func TestLoadDefaultsAndExplicitFileFailures(t *testing.T) {
 			t.Fatal("saved configuration was not reusable")
 		}
 	}
-	t.Setenv(PathEnvironment, filepath.Join(directory, "missing.json"))
+	t.Setenv(ConfigFileEnvironment, filepath.Join(directory, "missing.json"))
 	if _, err := Load(); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("explicit missing config silently fell back: %v", err)
 	}
-	t.Setenv(PathEnvironment, path)
+	t.Setenv(ConfigFileEnvironment, path)
 	if err := os.WriteFile(path, []byte("corrupted"), 0o600); err != nil {
 		t.Fatal(err)
 	}

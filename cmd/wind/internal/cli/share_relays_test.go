@@ -2,14 +2,21 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/builtinnetwork"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
+	"github.com/windshare/windshare/engine/relaysetup"
 )
 
 func TestShareLoadsSavedConfigurationAndOverridesChoicesIndependently(t *testing.T) {
@@ -50,13 +57,14 @@ func TestShareLoadsSavedConfigurationAndOverridesChoicesIndependently(t *testing
 
 func TestShareConfigurationFailuresDoNotFallBackToLocalhost(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		config relayconfig.Config
-		err    error
-		args   []string
+		name        string
+		config      relayconfig.Config
+		err         error
+		args        []string
+		wantOutcome requestParseOutcome
 	}{
-		{name: "invalid saved configuration", err: errors.New("private-error-token"), args: []string{"--front-url", "https://front.example", "--relay", "https://relay.example"}},
-		{name: "invalid frontend override", args: []string{"--front-url", "wss://front.example", "--relay", "https://relay.example"}},
+		{name: "opaque storage failure", err: errors.New("private-error-token"), args: []string{"--front-url", "https://front.example", "--relay", "https://relay.example"}, wantOutcome: requestParseInternalFailure},
+		{name: "invalid frontend override", args: []string{"--front-url", "wss://front.example", "--relay", "https://relay.example"}, wantOutcome: requestParseUsageFailure},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stdout, stderr := new(bytes.Buffer), new(bytes.Buffer)
@@ -64,8 +72,8 @@ func TestShareConfigurationFailuresDoNotFallBackToLocalhost(t *testing.T) {
 				loadShareConfig: func() (relayconfig.Config, error) { return test.config, test.err },
 			}
 			t.Cleanup(app.closeTerminalOutput)
-			if _, outcome := app.parseShareRequest(append([]string{"root"}, test.args...)); outcome != requestParseUsageFailure {
-				t.Fatal("incomplete configuration was accepted")
+			if _, outcome := app.parseShareRequest(append([]string{"root"}, test.args...)); outcome != test.wantOutcome {
+				t.Fatalf("outcome=%v, want %v", outcome, test.wantOutcome)
 			}
 			if stderr.Len() == 0 || bytes.Contains(stderr.Bytes(), []byte("private-error-token")) || stdout.Len() != 0 {
 				t.Fatal("configuration failure exposed private input or a capability")
@@ -83,8 +91,10 @@ func TestShareNamesRepeatedMemberInSavedConfiguration(t *testing.T) {
 	if _, outcome := app.parseShareRequest([]string{"root", "--front-url", "https://front.example"}); outcome != requestParseUsageFailure {
 		t.Fatal("configuration with a repeated member was accepted")
 	}
-	if !strings.Contains(stderr.String(), `member "url" appears more than once in profiles[0]`) || strings.Contains(stderr.String(), "private-error-token") {
-		t.Fatalf("share did not name only the repeated member: %q", stderr.String())
+	if !strings.Contains(stderr.String(), `member "url" appears more than once in profiles[0]`) ||
+		!strings.Contains(stderr.String(), "wind config import <file>") ||
+		strings.Contains(stderr.String(), "private-error-token") {
+		t.Fatalf("share did not report repeated member safely: %q", stderr.String())
 	}
 }
 
@@ -128,5 +138,219 @@ func TestShareRelayConfigurationIsPluralBoundedAndDeduplicated(t *testing.T) {
 	}
 	if _, outcome = app.parseShareRequest(args); outcome != requestParseUsageFailure {
 		t.Fatal("unbounded relay configuration accepted")
+	}
+}
+
+func TestShareAndRelaySurfaceStructuredConfigDiagnosticsAndExitCodes(t *testing.T) {
+	const leakedAccessKey = "wsak_test_access_key_must_not_appear"
+	root := t.TempDir()
+	missing := filepath.Join(root, "missing.json")
+	corrupt := filepath.Join(root, "corrupt.json")
+	if err := os.WriteFile(corrupt, []byte(`{"profiles":[{"url":"https://a.example","access_key":"`+leakedAccessKey+`"}]} trailing`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oversized := filepath.Join(root, "oversized-300k.json")
+	if err := os.WriteFile(oversized, []byte(strings.Repeat("x", 300*1024)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dirPath := filepath.Join(root, "config-dir")
+	if err := os.Mkdir(dirPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		env         string
+		wantOutcome requestParseOutcome
+		want        []string
+	}{
+		{
+			name:        "missing explicit file",
+			env:         missing,
+			wantOutcome: requestParseUsageFailure,
+			want:        []string{"share: cannot load sharing configuration from " + relayconfig.ConfigFileEnvironment + ":", missing},
+		},
+		{
+			name:        "corrupt explicit file",
+			env:         corrupt,
+			wantOutcome: requestParseUsageFailure,
+			want:        []string{"share: invalid sharing configuration; edit " + corrupt + " (from " + relayconfig.ConfigFileEnvironment + ") and retry"},
+		},
+		{
+			name:        "oversized explicit file",
+			env:         oversized,
+			wantOutcome: requestParseUsageFailure,
+			want:        []string{"share: invalid sharing configuration: exceeds maximum size of 64 KiB", oversized, "(from " + relayconfig.ConfigFileEnvironment + ")"},
+		},
+		{
+			name:        "directory path is storage failure",
+			env:         dirPath,
+			wantOutcome: requestParseInternalFailure,
+			want:        []string{"share: cannot load sharing configuration from " + relayconfig.ConfigFileEnvironment + ":", dirPath, "path must be a regular file"},
+		},
+		{
+			name:        "empty env var",
+			env:         "",
+			wantOutcome: requestParseUsageFailure,
+			want:        []string{"share: " + relayconfig.ConfigFileEnvironment + " is set but empty"},
+		},
+	} {
+		t.Run("share/"+tc.name, func(t *testing.T) {
+			t.Setenv(relayconfig.ConfigFileEnvironment, tc.env)
+			stderr := new(bytes.Buffer)
+			app := &App{Stdout: new(bytes.Buffer), Stderr: stderr, loadShareConfig: relayconfig.Load}
+			t.Cleanup(app.closeTerminalOutput)
+			if _, outcome := app.parseShareRequest([]string{"root", "--relay", "https://relay.example", "--front-url", "https://front.example"}); outcome != tc.wantOutcome {
+				t.Fatalf("outcome=%v, want %v; stderr=%q", outcome, tc.wantOutcome, stderr.String())
+			}
+			got := stderr.String()
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("stderr=%q missing %q", got, want)
+				}
+			}
+			if strings.Contains(got, leakedAccessKey) {
+				t.Fatalf("stderr leaked access key: %q", got)
+			}
+		})
+	}
+
+	t.Run("relay list aligns usage vs storage exit codes and preserves env origin", func(t *testing.T) {
+		t.Setenv(relayconfig.ConfigFileEnvironment, corrupt)
+		stderr := new(bytes.Buffer)
+		app := &App{
+			Stdout: new(bytes.Buffer),
+			Stderr: stderr,
+			engineConfig: engine.Config{
+				RelaySetup: relaysetup.Dependencies{Store: relaysetup.FileStore{Settings: relayconfig.FileStore{}}},
+			},
+		}
+		t.Cleanup(app.closeTerminalOutput)
+		if code := app.Run(context.Background(), []string{"relay", "list"}); code != ExitUsage {
+			t.Fatalf("relay list(corrupt) exit=%d, want ExitUsage; stderr=%q", code, stderr.String())
+		}
+		if got := stderr.String(); !strings.Contains(got, corrupt) || !strings.Contains(got, relayconfig.ConfigFileEnvironment) || strings.Contains(got, leakedAccessKey) {
+			t.Fatalf("relay list(corrupt) stderr=%q", got)
+		}
+
+		t.Setenv(relayconfig.ConfigFileEnvironment, dirPath)
+		stderr.Reset()
+		if code := app.Run(context.Background(), []string{"relay", "list"}); code != ExitFailure {
+			t.Fatalf("relay list(dir) exit=%d, want ExitFailure; stderr=%q", code, stderr.String())
+		}
+		if got := stderr.String(); !strings.Contains(got, "path must be a regular file") || !strings.Contains(got, relayconfig.ConfigFileEnvironment) {
+			t.Fatalf("relay list(dir) stderr=%q", got)
+		}
+
+		t.Setenv(relayconfig.ConfigFileEnvironment, "")
+		stderr.Reset()
+		if code := app.Run(context.Background(), []string{"relay", "list"}); code != ExitUsage {
+			t.Fatalf("relay list(empty env) exit=%d, want ExitUsage; stderr=%q", code, stderr.String())
+		}
+		if got := stderr.String(); !strings.Contains(got, relayconfig.ConfigFileEnvironment+" is set but empty") {
+			t.Fatalf("relay list(empty env) stderr=%q", got)
+		}
+	})
+
+	t.Run("account rejects empty WINDSHARE_CONFIG_FILE instead of using MemoryStore", func(t *testing.T) {
+		network, err := builtinnetwork.ConfigWithUnavailableSettings(relayconfig.ErrEmptyConfigFileEnv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stderr := new(bytes.Buffer)
+		app := &App{
+			Stdout:       new(bytes.Buffer),
+			Stderr:       stderr,
+			engineConfig: engine.Config{Network: network},
+		}
+		t.Cleanup(app.closeTerminalOutput)
+		if code := app.Run(context.Background(), []string{"account", "--help"}); code != ExitOK {
+			t.Fatalf("account --help exit=%d, want ExitOK; stderr=%q", code, stderr.String())
+		}
+		stderr.Reset()
+		if code := app.Run(context.Background(), []string{"account", "status"}); code != ExitUsage {
+			t.Fatalf("account status(empty env) exit=%d, want ExitUsage; stderr=%q", code, stderr.String())
+		}
+		if got := stderr.String(); !strings.Contains(got, relayconfig.ConfigFileEnvironment+" is set but empty") {
+			t.Fatalf("account status(empty env) stderr=%q", got)
+		}
+	})
+
+	t.Run("relay failure exit codes distinguish user preference mistakes from server identity changes", func(t *testing.T) {
+		stderr := new(bytes.Buffer)
+		app := &App{Stdout: new(bytes.Buffer), Stderr: stderr}
+		t.Cleanup(app.closeTerminalOutput)
+		if code := app.writeRelaySetupFailure(relayconfig.ErrRelayIdentityChanged); code != ExitFailure {
+			t.Fatalf("ErrRelayIdentityChanged exit=%d, want ExitFailure", code)
+		}
+		if code := app.writeRelaySetupFailure(relayconfig.ErrProfileLimitReached); code != ExitFailure {
+			t.Fatalf("ErrProfileLimitReached exit=%d, want ExitFailure", code)
+		}
+		if code := app.writeRelaySetupFailure(relayconfig.ErrInvalidPreference); code != ExitUsage {
+			t.Fatalf("ErrInvalidPreference exit=%d, want ExitUsage", code)
+		}
+	})
+}
+
+func TestShareDefaultCorruptConfigNamesPathWithoutMentioningEnvVar(t *testing.T) {
+	configRoot := t.TempDir()
+	t.Setenv("APPDATA", configRoot)
+	t.Setenv("XDG_CONFIG_HOME", configRoot)
+	if runtime.GOOS == "darwin" {
+		t.Setenv("HOME", configRoot)
+	}
+	t.Setenv(relayconfig.ConfigFileEnvironment, "")
+	if err := os.Unsetenv(relayconfig.ConfigFileEnvironment); err != nil {
+		t.Fatal(err)
+	}
+	defaultPath, err := relayconfig.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(defaultPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defaultPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stderr := new(bytes.Buffer)
+	app := &App{Stdout: new(bytes.Buffer), Stderr: stderr, loadShareConfig: relayconfig.Load}
+	t.Cleanup(app.closeTerminalOutput)
+	if _, outcome := app.parseShareRequest([]string{"root", "--relay", "https://relay.example", "--front-url", "https://front.example"}); outcome != requestParseUsageFailure {
+		t.Fatalf("outcome=%v stderr=%q", outcome, stderr.String())
+	}
+	got := stderr.String()
+	if !strings.Contains(got, defaultPath) || strings.Contains(got, relayconfig.ConfigFileEnvironment) {
+		t.Fatalf("default config error should name %q without mentioning %s: %q", defaultPath, relayconfig.ConfigFileEnvironment, got)
+	}
+}
+
+func TestShareInjectedLoaderDoesNotReadAmbientEnvOrLeakSecrets(t *testing.T) {
+	t.Setenv(relayconfig.ConfigFileEnvironment, "")
+	for _, tc := range []struct {
+		name        string
+		err         error
+		wantOutcome requestParseOutcome
+	}{
+		{name: "bare ErrConfig", err: relayconfig.ErrConfig, wantOutcome: requestParseUsageFailure},
+		{name: "wrapped ErrFrontURL", err: fmt.Errorf("%w: private-error-token", relayconfig.ErrFrontURL), wantOutcome: requestParseUsageFailure},
+		{name: "arbitrary error", err: errors.New("private-error-token"), wantOutcome: requestParseInternalFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stderr := new(bytes.Buffer)
+			app := &App{
+				Stdout:          new(bytes.Buffer),
+				Stderr:          stderr,
+				loadShareConfig: func() (relayconfig.Config, error) { return relayconfig.Config{}, tc.err },
+			}
+			t.Cleanup(app.closeTerminalOutput)
+			if _, outcome := app.parseShareRequest([]string{"root", "--relay", "https://relay.example", "--front-url", "https://front.example"}); outcome != tc.wantOutcome {
+				t.Fatalf("outcome=%v, want %v; stderr=%q", outcome, tc.wantOutcome, stderr.String())
+			}
+			got := stderr.String()
+			if strings.Contains(got, "set but empty") || strings.Contains(got, "private-error-token") {
+				t.Fatalf("injected failure read ambient env or leaked secret: %q", got)
+			}
+		})
 	}
 }

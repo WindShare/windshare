@@ -386,6 +386,6 @@ fn apply_command_error(
                 };
             }
         }
-        _ => draft.set_command_error(Some(error.message)),
+        _ => draft.set_command_error(Some(error)),
     }
 }

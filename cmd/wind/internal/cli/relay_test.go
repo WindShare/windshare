@@ -294,8 +294,8 @@ func TestRelayRemoveDeletesSavedProfileAndRejectsUnknownRelay(t *testing.T) {
 		t.Fatalf("saved config = %+v err=%v", saved, err)
 	}
 	stderr.Reset()
-	if code := app.Run(t.Context(), []string{"relay", "remove", "https://one.example"}); code != ExitFailure {
-		t.Fatalf("removing missing relay exit=%d stderr=%q", code, stderr.String())
+	if code := app.Run(t.Context(), []string{"relay", "remove", "https://one.example"}); code != ExitUsage {
+		t.Fatalf("removing missing relay exit=%d, want ExitUsage; stderr=%q", code, stderr.String())
 	}
 }
 
@@ -575,8 +575,8 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 	if cfg, err := store.Load(); err != nil || !cfg.CommunityEnabled() {
 		t.Fatalf("community on did not persist: enabled=%v err=%v", cfg.CommunityEnabled(), err)
 	}
-	if code := app.Run(t.Context(), []string{"relay", "community", "invalid"}); code != ExitFailure {
-		t.Fatalf("relay community invalid exit=%d, want ExitFailure", code)
+	if code := app.Run(t.Context(), []string{"relay", "community", "invalid"}); code != ExitUsage {
+		t.Fatalf("relay community invalid exit=%d, want ExitUsage", code)
 	}
 	if cfg, err := store.Load(); err != nil || !cfg.CommunityEnabled() {
 		t.Fatalf("invalid community edit mutated config: enabled=%v err=%v", cfg.CommunityEnabled(), err)

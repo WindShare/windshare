@@ -20,34 +20,39 @@ pub(super) fn account_feedback_banner(
             (locale.text(Text::AccountChanged).to_owned(), Tone::Rose)
         }
         Err(AccountFormError::Command(error)) => {
-            let text = match error.code.as_str() {
-                "invalid_credentials" => Some(Text::InvalidCredentials),
-                "username_taken" => Some(Text::UsernameTaken),
-                "email_taken" => Some(Text::EmailTaken),
-                "invalid_nickname" => Some(Text::InvalidNickname),
-                "nickname_cooldown" => Some(Text::NicknameInterval),
-                "invalid_email" => Some(Text::InvalidEmail),
-                "unsupported_email" => Some(Text::UnsupportedEmail),
-                "email_delivery_unavailable" => Some(Text::EmailDeliveryUnavailable),
-                "account_denied" => Some(Text::AccountDenied),
-                "email_code_incorrect" => Some(Text::EmailCodeIncorrect),
-                "email_code_rejected" => Some(Text::EmailCodeRejected),
-                "rate_limited" => Some(Text::AccountRateLimited),
-                "invalid_account_input" => Some(Text::InvalidAccountInput),
-                "account_service_unreachable" => Some(Text::AccountUnavailable),
-                "account_storage_error" => Some(Text::AccountStorageError),
-                _ if matches!(
-                    page,
-                    AccountPage::Registration | AccountPage::Email(EmailPurpose::Registration, _)
-                ) =>
-                {
-                    Some(Text::AccountRegistrationFailed)
-                }
-                _ => None,
-            };
-            let text =
-                text.map_or_else(|| error.message.clone(), |key| locale.text(key).to_owned());
-            (text, Tone::Rose)
+            if error.config_failure.is_some() {
+                (locale.failure_message(error), Tone::Rose)
+            } else {
+                let text = match error.code.as_str() {
+                    "invalid_credentials" => Some(Text::InvalidCredentials),
+                    "username_taken" => Some(Text::UsernameTaken),
+                    "email_taken" => Some(Text::EmailTaken),
+                    "invalid_nickname" => Some(Text::InvalidNickname),
+                    "nickname_cooldown" => Some(Text::NicknameInterval),
+                    "invalid_email" => Some(Text::InvalidEmail),
+                    "unsupported_email" => Some(Text::UnsupportedEmail),
+                    "email_delivery_unavailable" => Some(Text::EmailDeliveryUnavailable),
+                    "account_denied" => Some(Text::AccountDenied),
+                    "email_code_incorrect" => Some(Text::EmailCodeIncorrect),
+                    "email_code_rejected" => Some(Text::EmailCodeRejected),
+                    "rate_limited" => Some(Text::AccountRateLimited),
+                    "invalid_account_input" => Some(Text::InvalidAccountInput),
+                    "account_service_unreachable" => Some(Text::AccountUnavailable),
+                    "account_storage_error" => Some(Text::AccountStorageError),
+                    _ if matches!(
+                        page,
+                        AccountPage::Registration
+                            | AccountPage::Email(EmailPurpose::Registration, _)
+                    ) =>
+                    {
+                        Some(Text::AccountRegistrationFailed)
+                    }
+                    _ => None,
+                };
+                let text =
+                    text.map_or_else(|| error.message.clone(), |key| locale.text(key).to_owned());
+                (text, Tone::Rose)
+            }
         }
     };
     Some(
