@@ -5,6 +5,8 @@ mod account_admin;
 mod contract_vectors;
 #[path = "device_login_tests.rs"]
 mod device_login;
+#[path = "entitlement_snapshot_tests.rs"]
+mod entitlement_snapshot;
 #[path = "fleet/workflow_tests.rs"]
 mod fleet_workflow;
 #[path = "governance_tests.rs"]
@@ -28,7 +30,12 @@ use crate::{
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
-use std::{collections::BTreeMap, num::NonZeroU64, path::PathBuf};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    num::NonZeroU64,
+    path::PathBuf,
+};
 use windshare_relay_access::{
     entitlement::{DAY_SECONDS, ENTITLEMENT_LIFETIME},
     ticket::Ticket,
@@ -49,9 +56,20 @@ fn manifest_dir() -> PathBuf {
 struct Memory {
     records: BTreeMap<String, String>,
     put_count: usize,
+    read_counts: RefCell<BTreeMap<String, usize>>,
+}
+impl Memory {
+    fn reset_reads(&self) {
+        self.read_counts.borrow_mut().clear();
+    }
+
+    fn key_reads(&self, key: &str) -> usize {
+        self.read_counts.borrow().get(key).copied().unwrap_or(0)
+    }
 }
 impl Store for Memory {
     fn get(&self, key: &str) -> Result<Option<String>> {
+        *self.read_counts.borrow_mut().entry(key.into()).or_default() += 1;
         Ok(self.records.get(key).cloned())
     }
     fn put(&mut self, key: &str, value: &str) -> Result<()> {
@@ -114,12 +132,23 @@ impl Store for Memory {
 }
 struct Clock {
     now: u64,
+    now_count: Cell<usize>,
     next: u64,
     registration_email_configured: bool,
     peppers: PepperRing,
 }
+impl Clock {
+    fn reset_now_count(&self) {
+        self.now_count.set(0);
+    }
+
+    fn now_calls(&self) -> usize {
+        self.now_count.get()
+    }
+}
 impl Environment for Clock {
     fn now(&self) -> u64 {
+        self.now_count.set(self.now_count.get() + 1);
         self.now
     }
     fn registration_email_configured(&self) -> bool {
@@ -199,6 +228,7 @@ fn fixture() -> Authority<Memory, Clock> {
         Memory::default(),
         Clock {
             now: DAY_SECONDS * 2,
+            now_count: Cell::new(0),
             next: 10,
             registration_email_configured: false,
             peppers: test_peppers(),

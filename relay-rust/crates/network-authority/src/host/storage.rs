@@ -68,6 +68,14 @@ impl Store for Database {
         })
         .transpose()
     }
+    fn exists(&self, key: &str) -> Result<bool> {
+        // Check primary-key membership without copying or deserializing full JSON values across JS/Wasm.
+        let cursor = api(self.0.exec(
+            "SELECT 1 FROM authority_records WHERE key=?",
+            Some(vec![key.into()]),
+        ))?;
+        Ok(api(cursor.raw().next().transpose())?.is_some())
+    }
     fn put(&mut self, key: &str, value: &str) -> Result<()> {
         api(self.0.exec("INSERT INTO authority_records VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",Some(vec![key.into(),value.into()])))?;
         Ok(())

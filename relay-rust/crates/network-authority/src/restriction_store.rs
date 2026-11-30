@@ -34,7 +34,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 
     pub(crate) fn restricted(&self, entry: Restriction) -> Result<bool> {
-        Ok(self.store.get(&entry_key(entry))?.is_some())
+        self.store.exists(&entry_key(entry))
     }
 
     pub(crate) fn set_restriction(&mut self, entry: Restriction, blocked: bool) -> Result<bool> {

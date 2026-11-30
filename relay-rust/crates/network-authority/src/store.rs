@@ -7,6 +7,11 @@ pub trait Store {
     /// Propagates storage read failures.
     fn get(&self, key: &str) -> Result<Option<String>>;
     /// # Errors
+    /// Propagates storage read failures.
+    fn exists(&self, key: &str) -> Result<bool> {
+        Ok(self.get(key)?.is_some())
+    }
+    /// # Errors
     /// Propagates storage write failures.
     fn put(&mut self, key: &str, value: &str) -> Result<()>;
     /// # Errors

@@ -1,5 +1,5 @@
 use crate::{
-    Account, Authority, Environment, Fault, Node, NodeLoadReport, Store,
+    Authority, Environment, Fault, Node, NodeLoadReport, Store,
     accounts::DailyUsageRecord,
     store::{key, load, save},
 };
@@ -101,6 +101,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     resident_accounts,
                     policy,
                     acknowledged_seq,
+                    now,
                 )?;
                 // Queued accounting batches can outlive several policy revisions.
                 // Only the signed status round trip can acknowledge a drain.
@@ -281,9 +282,10 @@ impl<R: Store, E: Environment> Authority<R, E> {
         }
 
         // Validate all referenced accounts before writing anything for this report.
-        for record in records {
+        let unique_accounts: BTreeSet<_> = records.iter().map(|record| record.account).collect();
+        for account in unique_accounts {
             ensure!(
-                load::<Account>(&self.store, &key("account", &record.account))?.is_some(),
+                self.store.exists(&key("account", &account))?,
                 Fault::Invalid
             );
         }
@@ -331,15 +333,22 @@ impl<R: Store, E: Environment> Authority<R, E> {
         resident_accounts: &[AccountId],
         policy: NodePolicy,
         acknowledged_seq: u64,
+        now: u64,
     ) -> Result<ReportResult> {
         let accounts: BTreeSet<_> = resident_accounts.iter().copied().collect();
         let mut entitlements = Vec::with_capacity(accounts.len());
-        for account in accounts {
-            if load::<Account>(&self.store, &key("account", &account))?.is_some() {
-                entitlements.push(AccountEntitlement {
-                    account,
-                    entitlement: self.entitlement(account)?,
-                });
+        if !accounts.is_empty() {
+            // Read global allowance policy once per status transaction and reuse `now`
+            // from `Reply.issued_at` so every returned snapshot satisfies `valid_snapshot`.
+            let allowance = self.entitlement_policy(now)?;
+            for account in accounts {
+                if self.store.exists(&key("account", &account))? {
+                    let usage = self.daily_usage(&account, allowance.day)?;
+                    entitlements.push(AccountEntitlement {
+                        account,
+                        entitlement: allowance.evaluate(usage)?,
+                    });
+                }
             }
         }
         let restriction_version = self.restriction_version()?;

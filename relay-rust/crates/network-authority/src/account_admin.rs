@@ -153,22 +153,20 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let account = load::<Account>(&self.store, &key("account", &id))?;
         tracing::debug!(event = "authority_account_read", account = %text, found = account.is_some());
         let account = account.ok_or(Fault::AccountNotFound)?;
-        let today_day = self.environment.now() / DAY_SECONDS;
-        let today_usage = self.daily_usage(&id, today_day)?;
-        let entitlement_version = self.entitlement_version(today_usage)?;
+        let policy = self.entitlement_policy(self.environment.now())?;
+        let today_usage = self.daily_usage(&id, policy.day)?;
+        let entitlement = policy.evaluate(today_usage)?;
         let summary = account_summary_with_bytes(account, today_usage.bytes);
-        let daily_limit_bytes = self.settings()?.daily_bytes;
-        let remaining_bytes = daily_limit_bytes.saturating_sub(summary.today_bytes);
         let restricted = self.restricted(Restriction::Account(id))?;
         let (recent_usage, has_older_usage) = self.recent_usage(&id)?;
         Ok(AccountDetails {
             summary,
-            today_day,
-            daily_limit_bytes,
-            remaining_bytes,
+            today_day: entitlement.day,
+            daily_limit_bytes: policy.daily_bytes,
+            remaining_bytes: entitlement.remaining_bytes,
             restricted,
             restriction_version: self.restriction_version()?,
-            entitlement_version,
+            entitlement_version: entitlement.version,
             recent_usage,
             has_older_usage,
         })

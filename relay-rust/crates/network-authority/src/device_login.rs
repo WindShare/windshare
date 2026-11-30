@@ -130,7 +130,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             issuer: invite.issuer,
             enrollment: invite.enrollment,
             account: account.id,
-            entitlement: self.entitlement(account.id)?,
+            entitlement: self.entitlement_for(account, self.environment.now())?,
             expires_ms: invite.expires_ms,
         }
         .issue(&self.signing.key)

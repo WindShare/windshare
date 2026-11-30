@@ -207,9 +207,15 @@ fn blocked_account_diagnostics_are_read_only_numeric_and_bounded() {
         ),
         (110, 220, 100, 0)
     );
+    let account = load::<Account>(&authority.store, &key("account", &id))
+        .unwrap()
+        .unwrap();
     assert_eq!(
         details.entitlement_version,
-        authority.entitlement(id).unwrap().version
+        authority
+            .entitlement_for(&account, authority.environment.now())
+            .unwrap()
+            .version
     );
     assert_eq!(details.entitlement_version, session.entitlement.version + 1);
     assert_eq!(
