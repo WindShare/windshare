@@ -25,7 +25,7 @@ echo "-- whitespace"
 git --no-pager diff --check
 
 echo "-- Release source and binary packaging contracts"
-go test ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets
+go test ./scripts/ci/_sourcebundle ./scripts/ci/_releaseassets ./scripts/ci/_homebrewformula
 
 echo "-- Pinned Pion source verifier tests"
 go test ./scripts/ci/_piondeps

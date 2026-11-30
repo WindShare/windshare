@@ -10,6 +10,7 @@ $script:ReleaseVerifierPaths = @(
     'scripts/ci/_sourcebundle/archive.go',
     'scripts/ci/_releaseassets/main.go',
     'scripts/ci/_releaseassets/archive.go',
+    'scripts/ci/_releaseassets/native.go',
     'scripts/ci/native-output/windows/certify.psm1',
     'scripts/ci/native-output/windows/worker.ps1'
 )

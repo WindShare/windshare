@@ -15,6 +15,13 @@ export interface ReleaseDownloadsManifest {
   readonly assets: readonly ReleaseDownloadAsset[]
 }
 
+export interface ReleaseAssetGroup {
+  readonly key: string
+  readonly kind: ReleaseDownloadKind
+  readonly platform: ReleaseDownloadPlatform
+  readonly assets: readonly ReleaseDownloadAsset[]
+}
+
 export interface VisitorEnvironment {
   readonly platform: ReleaseDownloadPlatform | undefined
   readonly arch: ReleaseDownloadArch | undefined
@@ -36,6 +43,8 @@ declare global {
   const __WIND_RELEASE_DOWNLOADS__: ReleaseDownloadsManifest | undefined
 }
 
+const DEFAULT_INSTALL_ORIGIN = 'https://ws.ourworld.top'
+const SAFE_INSTALL_ORIGIN = /^https?:\/\/[A-Za-z0-9.:-]+$/u
 const MOBILE_PATTERN = /android|iphone|ipad|ipod|mobile/i
 const WINDOWS_PATTERN = /win/i
 const MACOS_PATTERN = /mac|darwin/i
@@ -90,18 +99,98 @@ export function selectRecommendedAsset(
   return pickByArch(forPlatform, visitor.arch)
 }
 
-export function formatDownloadAction(copy: DownloadCopy, asset: ReleaseDownloadAsset): string {
-  const template = asset.kind === 'desktop' ? copy.downloadDesktopTarget : copy.downloadCliTarget
-  return template.replace('{platform}', PLATFORM_LABELS[asset.platform])
+export function groupReleaseAssets(manifest: ReleaseDownloadsManifest): readonly ReleaseAssetGroup[] {
+  const groups: {
+    readonly key: string
+    readonly kind: ReleaseDownloadKind
+    readonly platform: ReleaseDownloadPlatform
+    readonly assets: ReleaseDownloadAsset[]
+  }[] = []
+  const byKey = new Map<string, (typeof groups)[number]>()
+  for (const asset of manifest.assets) {
+    const key = `${asset.kind}:${asset.platform}`
+    const existing = byKey.get(key)
+    if (existing !== undefined) {
+      existing.assets.push(asset)
+      continue
+    }
+    const created = { key, kind: asset.kind, platform: asset.platform, assets: [asset] }
+    byKey.set(key, created)
+    groups.push(created)
+  }
+  return groups
 }
 
-export function formatAssetLabel(copy: DownloadCopy, asset: ReleaseDownloadAsset): string {
+export function hasMultipleArchesForTarget(
+  manifest: ReleaseDownloadsManifest,
+  target: Pick<ReleaseDownloadAsset, 'kind' | 'platform'>,
+): boolean {
+  const arches = new Set<ReleaseDownloadArch>()
+  for (const asset of manifest.assets) {
+    if (asset.kind === target.kind && asset.platform === target.platform) {
+      arches.add(asset.arch)
+      if (arches.size > 1) return true
+    }
+  }
+  return false
+}
+
+export function buildQuickInstallCommand(
+  visitor: VisitorEnvironment,
+  origin?: string,
+): string | undefined {
+  if (visitor.platform !== 'macos' && visitor.platform !== 'linux') return undefined
+  const resolvedOrigin = normalizeInstallOrigin(origin) ?? readWindowOrigin() ?? DEFAULT_INSTALL_ORIGIN
+  return `curl -fsSL ${resolvedOrigin}/get-wind.sh | sh`
+}
+
+export function formatDownloadAction(
+  copy: DownloadCopy,
+  asset: ReleaseDownloadAsset,
+  options?: { readonly includeArch?: boolean },
+): string {
+  const template = asset.kind === 'desktop' ? copy.downloadDesktopTarget : copy.downloadCliTarget
+  const base = template.replace('{platform}', PLATFORM_LABELS[asset.platform])
+  return options?.includeArch === true ? `${base} (${ARCH_LABELS[asset.arch]})` : base
+}
+
+export function formatAssetLabel(copy: DownloadCopy, asset: Pick<ReleaseDownloadAsset, 'kind' | 'platform'>): string {
   const platform = PLATFORM_LABELS[asset.platform]
   return asset.kind === 'desktop' ? platform : copy.assetCliLabel.replace('{platform}', platform)
 }
 
-export function formatArchLabel(arch: ReleaseDownloadArch): string {
-  return ARCH_LABELS[arch]
+export function formatAssetChipLabel(
+  asset: ReleaseDownloadAsset,
+  siblings: readonly ReleaseDownloadAsset[],
+): string {
+  const archLabel = ARCH_LABELS[asset.arch]
+  const sameArchCount = siblings.filter(candidate => candidate.arch === asset.arch).length
+  if (sameArchCount <= 1) return archLabel
+  const extension = extractDisplayExtension(asset.filename)
+  return extension === undefined ? archLabel : `${archLabel} · ${extension}`
+}
+
+function extractDisplayExtension(filename: string): string | undefined {
+  const lower = filename.toLowerCase()
+  if (lower.endsWith('.tar.gz')) return 'tar.gz'
+  const dotIndex = lower.lastIndexOf('.')
+  if (dotIndex <= 0 || dotIndex === lower.length - 1) return undefined
+  return lower.slice(dotIndex + 1)
+}
+
+function normalizeInstallOrigin(origin: string | undefined): string | undefined {
+  if (origin === undefined) return undefined
+  const trimmed = origin.trim()
+  let end = trimmed.length
+  while (end > 0 && trimmed.charCodeAt(end - 1) === 47) end -= 1
+  const normalized = trimmed.slice(0, end)
+  return SAFE_INSTALL_ORIGIN.test(normalized) ? normalized : undefined
+}
+
+function readWindowOrigin(): string | undefined {
+  if (typeof window === 'undefined') return undefined
+  if (window.location.protocol !== 'https:' && window.location.protocol !== 'http:') return undefined
+  return normalizeInstallOrigin(window.location.origin)
 }
 
 function readNavigatorEnvironment(): VisitorEnvironmentInput {

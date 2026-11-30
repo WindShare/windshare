@@ -15,18 +15,24 @@ import (
 	"time"
 )
 
-const linuxRelayTarget = "x86_64-unknown-linux-musl"
-const linuxBaselineCFlags = "-march=x86-64 -mtune=generic"
-const nativeRelayPackage = "windshare-relay-native"
-const nativeRelayBinary = "relay-native"
-const nativeRelayProbeTimeout = 5 * time.Second
+const (
+	linuxAMD64RelayTarget = "x86_64-unknown-linux-musl"
+	linuxARM64RelayTarget = "aarch64-unknown-linux-musl"
+
+	linuxARM64CrossMuslCC   = "aarch64-linux-musl-gcc"
+	linuxHostMuslCC         = "musl-gcc"
+	linuxBaselineCFlags     = "-march=x86-64 -mtune=generic"
+	nativeRelayPackage      = "windshare-relay-native"
+	nativeRelayBinary       = "relay-native"
+	nativeRelayProbeTimeout = 5 * time.Second
+)
 
 func nativeReleaseTarget(goos, goarch string) (string, error) {
 	switch goos + "/" + goarch {
 	case "linux/amd64":
-		return linuxRelayTarget, nil
-	case "windows/amd64":
-		return "x86_64-pc-windows-msvc", nil
+		return linuxAMD64RelayTarget, nil
+	case "linux/arm64":
+		return linuxARM64RelayTarget, nil
 	default:
 		return "", fmt.Errorf("unsupported native relay release target %s/%s", goos, goarch)
 	}
@@ -38,19 +44,18 @@ func buildNativeRelay(source, destination, version, commit string) error {
 		return err
 	}
 	workspace := filepath.Join(source, "relay-rust")
-	// Keep Cargo's target directory outside the nested release checkout so MSVC
-	// link.exe stays below Windows MAX_PATH on deep Cargo build-dir paths.
+	// Keep Cargo's target directory outside the nested release checkout.
 	targetDir, err := os.MkdirTemp("", "ws-r-")
 	if err != nil {
 		return fmt.Errorf("create native relay target directory: %w", err)
 	}
-	defer os.RemoveAll(targetDir)
+	defer func() { _ = os.RemoveAll(targetDir) }()
 	command := exec.Command("rustup", "run", "stable", "cargo", "build",
 		"--locked", "--release", "--package", nativeRelayPackage, "--bin", nativeRelayBinary,
 		"--target", target, "--target-dir", targetDir,
 		"--message-format=json-render-diagnostics")
 	command.Dir = workspace
-	command.Env = nativeReleaseEnvironment(os.Environ(), target, version, commit)
+	command.Env = nativeReleaseEnvironment(os.Environ(), target, version, commit, exec.LookPath)
 	var output bytes.Buffer
 	command.Stdout, command.Stderr = &output, os.Stderr
 	if err := command.Run(); err != nil {
@@ -88,8 +93,24 @@ func expectedNativeRelayVersion(version, commit string) string {
 	return fmt.Sprintf("wsrelay %s (%s)", version, commit)
 }
 
-func nativeReleaseEnvironment(inherited []string, target, version, commit string) []string {
-	environment := make([]string, 0, len(inherited)+4)
+func resolveMuslCCompiler(target string, lookPath func(string) (string, error)) string {
+	// Unlike x86_64-unknown-linux-musl, the cc crate does not fall back from
+	// aarch64-linux-musl-gcc to musl-gcc; Ubuntu arm64 musl-tools only ships musl-gcc.
+	if target != linuxARM64RelayTarget || lookPath == nil {
+		return ""
+	}
+	for _, candidate := range []string{linuxARM64CrossMuslCC, linuxHostMuslCC} {
+		if _, err := lookPath(candidate); err == nil {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func nativeReleaseEnvironment(inherited []string, target, version, commit string, lookPath func(string) (string, error)) []string {
+	environment := make([]string, 0, len(inherited)+7)
+	isMusl := target == linuxAMD64RelayTarget || target == linuxARM64RelayTarget
+	arm64MuslCC := resolveMuslCCompiler(target, lookPath)
 	for _, item := range inherited {
 		key, _, _ := strings.Cut(item, "=")
 		switch strings.ToUpper(strings.ReplaceAll(key, "-", "_")) {
@@ -98,23 +119,35 @@ func nativeReleaseEnvironment(inherited []string, target, version, commit string
 			"WINDSHARE_RESOLVED_BUILD_RELEASE", "WINDSHARE_RESOLVED_BUILD_COMMIT", "WINDSHARE_RESOLVED_BUILD_DIRTY":
 			continue
 		case "CFLAGS", "CXXFLAGS", "TARGET_CFLAGS", "TARGET_CXXFLAGS",
-			"CFLAGS_X86_64_UNKNOWN_LINUX_MUSL", "CXXFLAGS_X86_64_UNKNOWN_LINUX_MUSL":
-			if target == linuxRelayTarget {
+			"CFLAGS_X86_64_UNKNOWN_LINUX_MUSL", "CXXFLAGS_X86_64_UNKNOWN_LINUX_MUSL",
+			"CFLAGS_AARCH64_UNKNOWN_LINUX_MUSL", "CXXFLAGS_AARCH64_UNKNOWN_LINUX_MUSL":
+			if isMusl {
+				continue
+			}
+		case "CC_AARCH64_UNKNOWN_LINUX_MUSL":
+			if arm64MuslCC != "" {
 				continue
 			}
 		}
 		environment = append(environment, item)
 	}
-	// Release ZIPs must run without a separately installed C runtime. The
+	// Release binaries must run without a separately installed C runtime. The
 	// explicit Cargo target also keeps this flag off host build scripts.
-	if target == linuxRelayTarget {
+	if target == linuxAMD64RelayTarget {
 		// The distribution compiler can default to x86-64-v3. Bundled SQLite
 		// runs before CPU dispatch and must open databases on baseline amd64.
 		environment = append(environment, "CFLAGS="+linuxBaselineCFlags, "CXXFLAGS="+linuxBaselineCFlags)
 	}
+	if arm64MuslCC != "" {
+		environment = append(environment, "CC_aarch64_unknown_linux_musl="+arm64MuslCC)
+	}
+	rustflags := "-C target-feature=+crt-static"
+	if target == linuxAMD64RelayTarget {
+		rustflags = "-C target-cpu=x86-64 " + rustflags
+	}
 	return append(
 		environment,
-		"RUSTFLAGS=-C target-cpu=x86-64 -C target-feature=+crt-static",
+		"RUSTFLAGS="+rustflags,
 		"WINDSHARE_BUILD_RELEASE="+version,
 		"WINDSHARE_BUILD_COMMIT="+commit,
 		"WINDSHARE_BUILD_DIRTY=false",

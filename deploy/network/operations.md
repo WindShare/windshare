@@ -106,7 +106,9 @@ Install `scripts/deploy/network/install-web.sh` only on approved frontend hosts 
 to `/srv/windshare`, and a deployment SSH user allowed to invoke this installer via
 sudo. It verifies the archive, publishes versioned downloads under
 `/srv/windshare/downloads` for retained releases, atomically switches `current`,
-and retains recent releases for operator rollback.
+and retains recent releases for operator rollback. Keep the host Caddy/Nginx config aligned
+with the ingress templates so `/get-wind.sh` and `/downloads/latest` are served directly
+from `/srv/windshare/current/web` (switching and rolling back atomically with `current`).
 
 Set repository variable `OFFICIAL_FRONTEND_NODES` to the trusted frontend aliases
 (JSON array, default `["cn-a"]`; add `cn-b` only when its host meets that trust requirement).

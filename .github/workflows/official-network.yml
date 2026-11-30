@@ -61,7 +61,7 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          [[ $RELEASE_SHA =~ ^[0-9a-f]{40}$ && $RELEASE_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $RELEASE_SHA =~ ^[0-9a-f]{40}$ && $RELEASE_VERSION =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           test "$(git rev-parse "refs/tags/$RELEASE_VERSION^{commit}")" = "$RELEASE_SHA"
       - uses: actions/setup-go@v7
         with:
@@ -72,11 +72,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_STAGE: ${{ runner.temp }}/release-downloads
         run: |
           set -euo pipefail
-          mkdir -p "official/downloads/$RELEASE_VERSION"
-          gh release download "$RELEASE_VERSION" --dir "official/downloads/$RELEASE_VERSION"
-          cmp deploy/network/windshare-network.json "official/downloads/$RELEASE_VERSION/windshare-network.json"
+          rm -rf "$RELEASE_STAGE"
+          mkdir -p "$RELEASE_STAGE" "official/downloads/$RELEASE_VERSION"
+          gh release download "$RELEASE_VERSION" --dir "$RELEASE_STAGE"
+          cmp deploy/network/windshare-network.json "$RELEASE_STAGE/windshare-network.json"
+          # Mirror only client packages and checksum manifests to frontend download hosts,
+          # excluding source bundles, server-only wsrelay archives, and duplicate directory JSON.
+          shopt -s nullglob
+          for file in "$RELEASE_STAGE"/*; do
+            name="$(basename -- "$file")"
+            case "$name" in
+              "windshare-$RELEASE_VERSION-source.zip") continue ;;
+              "windshare-$RELEASE_VERSION-"*|"windshare-desktop-$RELEASE_VERSION-"*|SHA256SUMS*)
+                cp -- "$file" "official/downloads/$RELEASE_VERSION/$name"
+                ;;
+            esac
+          done
+          test -f "official/downloads/$RELEASE_VERSION/SHA256SUMS"
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -92,6 +107,8 @@ jobs:
           set -euo pipefail
           pnpm -C web install --frozen-lockfile
           pnpm -C web build
+          test -f web/dist/get-wind.sh
+          test -f web/dist/downloads/latest
           mkdir -p official/web
           cp -a web/dist/. official/web/
           tar -czf official-network.tar.gz -C official web downloads

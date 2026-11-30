@@ -1,13 +1,20 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
   collectReleaseDownloads,
   parseReleaseDownloadAsset,
+  renderHostedInstallerScript,
+  resolveHostedInstallerDownloadBase,
   resolveReleaseDownloads,
 } from '../../build/release-downloads'
 import {
+  buildQuickInstallCommand,
   detectVisitorEnvironment,
+  formatAssetChipLabel,
   formatAssetLabel,
   formatDownloadAction,
+  groupReleaseAssets,
+  hasMultipleArchesForTarget,
   selectRecommendedAsset,
 } from '../../src/ui/portal/console/release-downloads'
 import { en } from '../../src/ui/portal/locales/en'
@@ -81,9 +88,42 @@ describe('build release downloads manifest', () => {
 
   it('rejects non-client artifacts and unsafe filenames', () => {
     expect(parseReleaseDownloadAsset('v0.1.3', 'windshare-v0.1.3-source.zip')).toBeUndefined()
+    expect(parseReleaseDownloadAsset('v0.1.3', 'wsrelay-v0.1.3-linux-amd64.tar.gz')).toBeUndefined()
+    expect(parseReleaseDownloadAsset('v0.1.3', 'SHA256SUMS')).toBeUndefined()
     expect(parseReleaseDownloadAsset('v0.1.3', 'windshare-v0.1.3-windows-amd64.zip.sha256')).toBeUndefined()
     expect(parseReleaseDownloadAsset('v0.1.3', '../windshare-v0.1.3-windows-amd64.zip')).toBeUndefined()
     expect(parseReleaseDownloadAsset('v0.1.3', 'windshare-v0.1.4-windows-amd64.zip')).toBeUndefined()
+  })
+
+  it('orders Apple Silicon before Intel on macOS and recommends arm64 when macOS UA omits arch', () => {
+    const manifest = collectReleaseDownloads('v0.2.0', [
+      'SHA256SUMS',
+      'wsrelay-v0.2.0-linux-amd64.tar.gz',
+      'windshare-v0.2.0-source.zip',
+      'windshare-v0.2.0-darwin-amd64.tar.gz',
+      'windshare-v0.2.0-darwin-arm64.tar.gz',
+      'windshare-v0.2.0-linux-arm64.tar.gz',
+      'windshare-v0.2.0-linux-amd64.tar.gz',
+      'windshare-v0.2.0-windows-arm64.zip',
+      'windshare-v0.2.0-windows-amd64.zip',
+    ])
+    expect(manifest.assets.map(asset => asset.filename)).toEqual([
+      'windshare-v0.2.0-windows-amd64.zip',
+      'windshare-v0.2.0-windows-arm64.zip',
+      'windshare-v0.2.0-darwin-arm64.tar.gz',
+      'windshare-v0.2.0-darwin-amd64.tar.gz',
+      'windshare-v0.2.0-linux-amd64.tar.gz',
+      'windshare-v0.2.0-linux-arm64.tar.gz',
+    ])
+    const macBrowser = detectVisitorEnvironment({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36',
+      platform: 'MacIntel',
+    })
+    expect(macBrowser).toEqual({ platform: 'macos', arch: undefined })
+    expect(selectRecommendedAsset(manifest, macBrowser, {
+      preferredKind: 'desktop',
+      allowOtherKind: true,
+    })?.filename).toBe('windshare-v0.2.0-darwin-arm64.tar.gz')
   })
 })
 
@@ -167,7 +207,46 @@ describe('portal release download recommendation', () => {
     const [desktop, cli] = manifest.assets
     expect(desktop && formatDownloadAction(zh, desktop)).toBe('下载 Windows 版')
     expect(cli && formatDownloadAction(zh, cli)).toBe('下载 Windows CLI')
+    expect(cli && formatDownloadAction(zh, cli, { includeArch: true })).toBe('下载 Windows CLI (x64)')
     expect(desktop && formatAssetLabel(en, desktop)).toBe('Windows')
     expect(cli && formatAssetLabel(en, cli)).toBe('Windows CLI')
+  })
+
+  it('groups architectures per platform and builds Unix quick-install commands', () => {
+    const manifest = collectReleaseDownloads('v0.2.0', [
+      'windshare-v0.2.0-darwin-amd64.tar.gz',
+      'windshare-v0.2.0-darwin-arm64.tar.gz',
+      'windshare-v0.2.0-linux-amd64.tar.gz',
+      'windshare-v0.2.0-linux-arm64.tar.gz',
+      'windshare-v0.2.0-windows-amd64.zip',
+      'windshare-v0.2.0-windows-arm64.zip',
+    ])
+    const groups = groupReleaseAssets(manifest)
+    expect(groups.map(group => [group.key, group.assets.map(asset => formatAssetChipLabel(asset, group.assets))])).toEqual([
+      ['cli:windows', ['x64', 'ARM64']],
+      ['cli:macos', ['ARM64', 'x64']],
+      ['cli:linux', ['x64', 'ARM64']],
+    ])
+    expect(hasMultipleArchesForTarget(manifest, { kind: 'cli', platform: 'macos' })).toBe(true)
+    expect(buildQuickInstallCommand({ platform: 'macos', arch: undefined }, 'https://ws.ourworld.top'))
+      .toBe('curl -fsSL https://ws.ourworld.top/get-wind.sh | sh')
+    expect(buildQuickInstallCommand({ platform: 'linux', arch: 'amd64' }, 'https://windshare.cc/'))
+      .toBe('curl -fsSL https://windshare.cc/get-wind.sh | sh')
+    expect(buildQuickInstallCommand({ platform: 'macos', arch: undefined }, 'https://evil.example;id'))
+      .toBe('curl -fsSL https://ws.ourworld.top/get-wind.sh | sh')
+    expect(buildQuickInstallCommand({ platform: 'windows', arch: 'amd64' })).toBeUndefined()
+  })
+
+  it('stamps hosted get-wind.sh with mirror base without pinning a static release version', () => {
+    const raw = readFileSync(new URL('../../../scripts/install/get-wind.sh', import.meta.url), 'utf8')
+    const hosted = renderHostedInstallerScript(raw)
+    expect(hosted).toContain('DEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"')
+    expect(hosted).not.toContain('DEFAULT_VERSION=')
+    expect(resolveHostedInstallerDownloadBase({})).toBe('https://ws.ourworld.top/downloads')
+    expect(resolveHostedInstallerDownloadBase({ WIND_RELEASE_INSTALLER_DOWNLOAD_BASE: 'https://mirror.example/downloads/' }))
+      .toBe('https://mirror.example/downloads')
+    expect(() => resolveHostedInstallerDownloadBase({ WIND_RELEASE_INSTALLER_DOWNLOAD_BASE: 'http://insecure.example/downloads' }))
+      .toThrow(/Invalid download base URL/)
+    expect(() => renderHostedInstallerScript('#!/usr/bin/env sh\n')).toThrow(/missing DEFAULT_DOWNLOAD_BASE/)
   })
 })

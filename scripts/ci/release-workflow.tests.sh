@@ -39,6 +39,7 @@ assert_precedes() {
 workflow=.github/workflows/release.yml
 official_network=.github/workflows/official-network.yml
 console_bundle=.github/workflows/console-bundle.yml
+native_output=.github/workflows/native-output.yml
 weekly=.github/workflows/weekly.yml
 ci=.github/workflows/ci.yml
 linux_gate=scripts/ci/linux/release.sh
@@ -59,25 +60,54 @@ assert_contains "$official_network" 'DEFAULT_BRANCH: ${{ github.event.repository
 assert_precedes "$official_network" 'Verify default-branch workflow authority' \
   'Verify immutable release identity and provisioned trust'
 assert_contains "$workflow" 'uses: ./.github/workflows/console-bundle.yml'
+assert_contains "$workflow" 'uses: ./.github/workflows/native-output.yml'
 assert_contains "$workflow" 'ref: ${{ needs.release.outputs.commit_sha }}'
 assert_contains "$workflow" '- console-bundle'
+assert_contains "$workflow" '- native-output'
+assert_contains "$workflow" '- cli-macos-smoke'
 assert_contains "$console_bundle" 'test "$(git rev-parse HEAD)" = "$EXPECTED_REF"'
 assert_contains "$console_bundle" 'pnpm -C consoles run verify:dist "$APP"'
+assert_contains "$native_output" 'test "$(git rev-parse HEAD)" = "$EXPECTED_REF"'
 assert_contains "$linux_web" 'pnpm -C consoles verify:dist'
 assert_contains "$windows_web" 'pnpm -C consoles verify:dist'
 assert_contains "$workflow" 'scripts/ci/linux/release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA" linux-ext4 verify'
-assert_contains "$workflow" 'scripts/ci/linux/release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA" "" package'
+assert_contains "$workflow" 'scripts/ci/linux/release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA" "" package-cli'
+assert_contains "$workflow" 'scripts/ci/linux/release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA" "" package-relay'
 assert_contains "$workflow" 'scripts/ci/windows/release.ps1 -Version $env:RELEASE_VERSION -CommitSHA $env:RELEASE_COMMIT_SHA -NativeProfile windows-ntfs -Mode verify'
-assert_contains "$workflow" 'scripts/ci/windows/release.ps1 -Version $env:RELEASE_VERSION -CommitSHA $env:RELEASE_COMMIT_SHA -Mode package'
 assert_contains "$workflow" 'group: release-linux-${{ needs.release.outputs.version }}'
-assert_contains "$workflow" 'group: release-linux-binaries-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-windows-${{ needs.release.outputs.version }}'
-assert_contains "$workflow" 'group: release-windows-binaries-${{ needs.release.outputs.version }}'
+assert_contains "$workflow" 'group: release-cli-binaries-${{ needs.release.outputs.version }}'
+assert_contains "$workflow" 'group: release-cli-macos-smoke-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
+assert_contains "$workflow" 'group: release-relay-binaries-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-publish-${{ needs.release.outputs.version }}'
-assert_contains "$workflow" '- linux-binaries'
-assert_contains "$workflow" '- windows-binaries'
+assert_contains "$workflow" 'group: release-homebrew-${{ needs.release.outputs.version }}'
+assert_contains "$workflow" '- cli-binaries'
+assert_contains "$workflow" '- relay-binaries'
+assert_contains "$workflow" 'runner: macos-15'
+assert_contains "$workflow" 'runner: macos-15-intel'
+assert_contains "$workflow" 'runner: ubuntu-24.04-arm'
+assert_contains "$workflow" 'musl_target: aarch64-unknown-linux-musl'
 assert_contains "$workflow" 'test "$packaged_sha" = "$LINUX_VERIFY_SHA"'
 assert_contains "$workflow" 'test "$packaged_sha" = "$WINDOWS_VERIFY_SHA"'
+assert_contains "$workflow" 'windshare-$RELEASE_VERSION-darwin-arm64.tar.gz'
+assert_contains "$workflow" 'windshare-$RELEASE_VERSION-darwin-amd64.tar.gz'
+assert_contains "$workflow" 'windshare-$RELEASE_VERSION-linux-amd64.tar.gz'
+assert_contains "$workflow" 'windshare-$RELEASE_VERSION-linux-arm64.tar.gz'
+assert_contains "$workflow" 'windshare-$RELEASE_VERSION-windows-amd64.zip'
+assert_contains "$workflow" 'windshare-$RELEASE_VERSION-windows-arm64.zip'
+assert_contains "$workflow" 'wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz'
+assert_contains "$workflow" 'wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz'
+assert_contains "$workflow" '"$PUBLISH_ROOT/SHA256SUMS"'
+assert_contains "$workflow" 'actions/attest-build-provenance@v4'
+assert_precedes "$workflow" 'actions/attest-build-provenance@v4' 'gh release create "$RELEASE_VERSION" --verify-tag'
+assert_contains "$workflow" './scripts/ci/_homebrewformula'
+assert_contains "$workflow" 'HOMEBREW_TAP_REPO'
+assert_contains "$official_network" 'test -f "official/downloads/$RELEASE_VERSION/SHA256SUMS"'
+assert_contains "$official_network" 'test -f web/dist/get-wind.sh'
+assert_contains "$official_network" 'test -f web/dist/downloads/latest'
+assert_not_contains "$official_network" 'official/downloads/latest'
+assert_contains "$linux_gate" 'package|package-relay)'
+assert_contains "$weekly" 'release.ps1 -Version v0.0.0 -CommitSHA $env:GITHUB_SHA -NativeProfile windows-ntfs -Mode verify'
 [ "$(grep -Ec '^[[:space:]]+contents:[[:space:]]+write[[:space:]]*$' "$workflow")" -eq 1 ] ||
   fail "exactly one release job must receive contents: write"
 
@@ -91,7 +121,7 @@ assert_contains scripts/ci/_sourcebundle/main.go 'modulePath = "github.com/winds
 assert_contains scripts/ci/_sourcebundle/archive.go 'No module-aware archive filter'
 assert_contains scripts/ci/_sourcebundle/main_test.go 'third_party/pion/sctp/LICENSE'
 assert_contains "$workflow" 'gh release create "$RELEASE_VERSION" --verify-tag'
-assert_contains "$workflow" 'cmp "$ASSET_ROOT/release-linux/windshare-$RELEASE_VERSION-source.zip"'
+assert_contains "$workflow" 'cmp "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip"'
 assert_contains "$workflow" 'if-no-files-found: error'
 
 assert_contains "$workflow" 'uses: ./.github/actions/setup-govulncheck'
@@ -109,7 +139,7 @@ for release_gate in "$linux_gate" "$windows_gate"; do
   assert_contains "$release_gate" 'build ./...'
   assert_contains "$release_gate" 'test'
   assert_contains "$release_gate" './scripts/ci/_piondeps'
-  assert_contains "$release_gate" './scripts/ci/_releaseassets -source'
+  assert_contains "$release_gate" './scripts/ci/_releaseassets'
 done
 assert_contains "$linux_gate" './scripts/ci/_piondeps -reproduce'
 
