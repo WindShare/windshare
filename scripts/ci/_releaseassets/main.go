@@ -1,4 +1,4 @@
-// releaseassets packages verified release binaries and renders distribution metadata.
+// releaseassets packages verified release binaries from an already verified source bundle.
 package main
 
 import (
@@ -16,14 +16,9 @@ import (
 )
 
 const (
-	modePackage  = "package"
-	modeHomebrew = "homebrew"
-
 	kindAll   = "all"
 	kindCLI   = "cli"
 	kindRelay = "relay"
-
-	defaultHomebrewRepo = "WindShare/windshare"
 )
 
 type releaseTarget struct {
@@ -67,39 +62,30 @@ var relayBundleDocs = []string{
 }
 
 func main() {
-	mode := flag.String("mode", modePackage, "operation mode: package or homebrew")
 	source := flag.String("source", "", "extracted verified source root")
 	archive := flag.String("source-zip", "", "verified source bundle")
-	out := flag.String("out", "", "output directory (package) or formula path (homebrew)")
+	out := flag.String("out", "", "new assets directory")
 	version := flag.String("version", "", "release version")
 	commit := flag.String("commit", "", "release commit")
 	kind := flag.String("kind", kindAll, "package artifact kind: all, cli, or relay")
 	targets := flag.String("targets", "", "comma-separated CLI os/arch targets (defaults to full CLI matrix)")
-	checksums := flag.String("checksums", "", "SHA256SUMS file path for homebrew rendering")
-	repo := flag.String("repo", defaultHomebrewRepo, "GitHub repository owner/name for homebrew formula")
 	flag.Parse()
 
-	var err error
-	switch *mode {
-	case modePackage:
-		if *kind == kindRelay && strings.TrimSpace(*targets) != "" {
-			err = errors.New("-targets is only valid when -kind includes cli")
-			break
-		}
-		var parsedTargets []releaseTarget
-		parsedTargets, err = parseCLITargets(*targets)
-		if err == nil {
-			err = buildAssets(*source, *archive, *out, *version, *commit, *kind, parsedTargets)
-		}
-	case modeHomebrew:
-		err = writeHomebrewFormula(*version, *repo, *checksums, *out)
-	default:
-		err = fmt.Errorf("unsupported mode %q (expected %q or %q)", *mode, modePackage, modeHomebrew)
-	}
-	if err != nil {
+	if err := runPackage(*source, *archive, *out, *version, *commit, *kind, *targets); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func runPackage(source, archive, out, version, commit, kind, rawTargets string) error {
+	if kind == kindRelay && strings.TrimSpace(rawTargets) != "" {
+		return errors.New("-targets is only valid when -kind includes cli")
+	}
+	parsedTargets, err := parseCLITargets(rawTargets)
+	if err != nil {
+		return err
+	}
+	return buildAssets(source, archive, out, version, commit, kind, parsedTargets)
 }
 
 func parseCLITargets(raw string) ([]releaseTarget, error) {
@@ -238,7 +224,7 @@ func buildRelayArchive(source, out, version, commit string) (string, error) {
 
 	target := releaseTarget{goos: runtime.GOOS, goarch: runtime.GOARCH}
 	binaryRel := "wsrelay" + executableExtension(target.goos)
-	if err := buildNativeRelay(source, filepath.Join(staging, binaryRel)); err != nil {
+	if err := buildNativeRelay(source, filepath.Join(staging, binaryRel), version, commit); err != nil {
 		return "", err
 	}
 	if err := stageBundleFiles(source, staging, relayBundleDocs, version, commit); err != nil {

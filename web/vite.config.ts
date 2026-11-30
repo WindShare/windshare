@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vitest/config'
 import { networkAssets } from './build/network-assets.js'
 import { resolveReleaseDownloads } from './build/release-downloads.js'
+import { releaseInstallerAssets } from './build/release-installer-assets.js'
 
 const UNIT_TEST_PATTERN = 'test/**/*.test.{ts,tsx}'
 const MAX_UNIT_TEST_WORKERS = 2
@@ -38,7 +39,7 @@ export default defineConfig(({ command, mode }) => {
         ? 'undefined'
         : JSON.stringify(releaseDownloads),
     },
-    plugins: [react(), networkAssets()],
+    plugins: [react(), networkAssets(), releaseInstallerAssets(releaseDownloads)],
     ...(mode === LOCAL_DEVELOPMENT_MODE
       ? {
           server: {

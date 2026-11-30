@@ -415,4 +415,6 @@ jobs:
           # Reuse the cached Cargo target directory for test-only relay-native
           # builds; _releaseassets strips CARGO_TARGET_DIR for clean-room packaging.
           CARGO_TARGET_DIR: ${{ github.workspace }}\relay-rust\.target
-        run: ./scripts/ci/windows/release.ps1 -Version v0.0.0 -CommitSHA $env:GITHUB_SHA -NativeProfile windows-ntfs
+        # CLI cross-packaging is exercised weekly by native-output-linux; Windows
+        # certifies NTFS semantics and native verification without discarding 6 archives.
+        run: ./scripts/ci/windows/release.ps1 -Version v0.0.0 -CommitSHA $env:GITHUB_SHA -NativeProfile windows-ntfs -Mode verify

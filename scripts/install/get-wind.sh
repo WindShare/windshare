@@ -2,10 +2,15 @@
 # Download, verify, and install a published WindShare CLI (`wind`) release archive.
 set -eu
 
+# Official frontend builds stamp these defaults to serve same-network mirrors
+# without contacting GitHub; the repository copy keeps them empty.
+DEFAULT_VERSION=""
+DEFAULT_DOWNLOAD_BASE=""
+
 REPO="${WINDSHARE_REPO:-WindShare/windshare}"
-VERSION="${WINDSHARE_VERSION:-}"
-INSTALL_DIR="${WINDSHARE_INSTALL_DIR:-${HOME}/.local/bin}"
-DOWNLOAD_BASE="${WINDSHARE_DOWNLOAD_BASE:-}"
+VERSION="${WINDSHARE_VERSION:-$DEFAULT_VERSION}"
+INSTALL_DIR="${WINDSHARE_INSTALL_DIR:-}"
+DOWNLOAD_BASE="${WINDSHARE_DOWNLOAD_BASE:-$DEFAULT_DOWNLOAD_BASE}"
 LATEST_URL="${WINDSHARE_LATEST_URL:-}"
 
 usage() {
@@ -50,6 +55,11 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ -z "$INSTALL_DIR" ]; then
+  [ -n "${HOME:-}" ] || fail "HOME is not set; pass --dir <directory>"
+  INSTALL_DIR="${HOME}/.local/bin"
+fi
+
 command -v curl >/dev/null 2>&1 || fail "curl is required"
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 
@@ -86,30 +96,82 @@ detect_arch() {
   esac
 }
 
-validate_version() {
+validate_repo() {
+  case "$1" in
+    ""|/*|*/|*/*/*) fail "invalid repository: $1 (expected owner/name)" ;;
+    */*)
+      owner="${1%%/*}"
+      name="${1#*/}"
+      case "$owner$name" in
+        *[!A-Za-z0-9_.-]*) fail "invalid repository: $1 (expected owner/name)" ;;
+      esac
+      ;;
+    *)
+      fail "invalid repository: $1 (expected owner/name)"
+      ;;
+  esac
+}
+
+is_valid_version() {
   case "$1" in
     v[0-9]*.[0-9]*.[0-9]*)
-      # Confirm only digits and two dots follow the leading v.
+      # Confirm canonical vX.Y.Z without leading zeroes, matching release-ref.sh.
       rest="${1#v}"
       major="${rest%%.*}"
       tail="${rest#*.}"
       minor="${tail%%.*}"
       patch="${tail#*.}"
       case "$major:$minor:$patch" in
-        *[!0-9:]*|*:*:*.|:*|*:*:|*::*) fail "invalid version: $1 (expected vX.Y.Z)" ;;
+        *[!0-9:]*|*:*:*.|:*|*:*:|*::*) return 1 ;;
       esac
-      [ -n "$major" ] && [ -n "$minor" ] && [ -n "$patch" ] || fail "invalid version: $1 (expected vX.Y.Z)"
+      for part in "$major" "$minor" "$patch"; do
+        [ -n "$part" ] || return 1
+        case "$part" in
+          0) ;;
+          0*) return 1 ;;
+        esac
+      done
+      return 0
       ;;
     *)
-      fail "invalid version: $1 (expected vX.Y.Z)"
+      return 1
       ;;
   esac
 }
 
+validate_version() {
+  is_valid_version "$1" || fail "invalid version: $1 (expected vX.Y.Z)"
+}
+
+resolve_latest_from_mirror() {
+  mirror_latest_url="${1%/}/latest"
+  candidate="$(curl -fsSL "$mirror_latest_url" 2>/dev/null | tr -d '\r\n')" || return 1
+  if is_valid_version "$candidate"; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  return 1
+}
+
 resolve_latest_version() {
-  probe_url="${LATEST_URL:-https://github.com/${REPO}/releases/latest}"
-  effective_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$probe_url")" ||
+  if [ -n "$DOWNLOAD_BASE" ] && [ -z "$LATEST_URL" ]; then
+    if mirrored="$(resolve_latest_from_mirror "$DOWNLOAD_BASE")"; then
+      printf '%s\n' "$mirrored"
+      return 0
+    fi
+  fi
+  if [ -n "$LATEST_URL" ]; then
+    probe_url="$LATEST_URL"
+  else
+    validate_repo "$REPO"
+    probe_url="https://github.com/${REPO}/releases/latest"
+  fi
+  effective_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$probe_url")" || {
+    if [ -n "$DOWNLOAD_BASE" ]; then
+      fail "could not resolve latest release from ${DOWNLOAD_BASE%/}/latest or $probe_url; pass --version vX.Y.Z when using a mirror"
+    fi
     fail "could not resolve latest release from $probe_url"
+  }
   resolved="${effective_url##*/}"
   validate_version "$resolved"
   printf '%s\n' "$resolved"
@@ -132,7 +194,7 @@ lookup_checksum() {
   matched=""
   count=0
   cr="$(printf '\r')"
-  while read -r digest filename extra; do
+  while read -r digest filename extra || [ -n "${digest:-}" ]; do
     filename="${filename%"$cr"}"
     [ -n "$digest" ] || continue
     [ -z "$extra" ] || continue
@@ -159,6 +221,7 @@ else
 fi
 
 if [ -z "$DOWNLOAD_BASE" ]; then
+  validate_repo "$REPO"
   DOWNLOAD_BASE="https://github.com/${REPO}/releases/download"
 fi
 DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"
@@ -173,7 +236,9 @@ cleanup() {
   [ -z "$STAGED_TARGET" ] || rm -f -- "$STAGED_TARGET"
   rm -rf -- "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 printf 'Downloading %s...\n' "$ARCHIVE_URL" >&2
 curl -fsSL "$ARCHIVE_URL" -o "$TMP_DIR/$ARCHIVE" || fail "failed to download $ARCHIVE_URL"

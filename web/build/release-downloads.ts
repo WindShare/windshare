@@ -23,8 +23,14 @@ export interface ReleaseDownloadsEnv {
 }
 
 const DOWNLOADS_ROUTE_PREFIX = '/downloads'
-const RELEASE_VERSION_PATTERN = /^v\d+\.\d+\.\d+$/
+// Match release-ref.sh and relay-native/build.rs: canonical vX.Y.Z without leading zeroes.
+const RELEASE_VERSION_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const SAFE_ASSET_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/
+const SAFE_DOWNLOAD_BASE_PATTERN = /^https:\/\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._/-]*)?$/
+const DEFAULT_VERSION_PLACEHOLDER = 'DEFAULT_VERSION=""'
+const DEFAULT_DOWNLOAD_BASE_PLACEHOLDER = 'DEFAULT_DOWNLOAD_BASE=""'
+
+export const HOSTED_INSTALLER_DOWNLOAD_BASE = 'https://ws.ourworld.top/downloads'
 const DESKTOP_ARCHIVE_EXTENSIONS = new Set([
   'msi', 'exe', 'msix', 'dmg', 'appimage', 'deb', 'rpm', 'zip', 'tar.gz',
 ])
@@ -164,6 +170,32 @@ function extensionRank(filename: string): number {
 function normalizeEnvValue(value: string | undefined): string | undefined {
   const trimmed = value?.trim()
   return trimmed === undefined || trimmed.length === 0 ? undefined : trimmed
+}
+
+export function renderHostedInstallerScript(
+  source: string,
+  version: string,
+  downloadBase: string = HOSTED_INSTALLER_DOWNLOAD_BASE,
+): string {
+  if (!RELEASE_VERSION_PATTERN.test(version)) {
+    throw new Error(`Invalid release version for hosted installer: ${version}`)
+  }
+  const normalizedBase = trimTrailingSlashes(downloadBase)
+  if (!SAFE_DOWNLOAD_BASE_PATTERN.test(normalizedBase)) {
+    throw new Error(`Invalid download base URL for hosted installer: ${downloadBase}`)
+  }
+  if (!source.includes(DEFAULT_VERSION_PLACEHOLDER) || !source.includes(DEFAULT_DOWNLOAD_BASE_PLACEHOLDER)) {
+    throw new Error('get-wind.sh is missing DEFAULT_VERSION or DEFAULT_DOWNLOAD_BASE placeholders.')
+  }
+  return source
+    .replace(DEFAULT_VERSION_PLACEHOLDER, `DEFAULT_VERSION="${version}"`)
+    .replace(DEFAULT_DOWNLOAD_BASE_PLACEHOLDER, `DEFAULT_DOWNLOAD_BASE="${normalizedBase}"`)
+}
+
+function trimTrailingSlashes(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1
+  return value.slice(0, end)
 }
 
 function listRegularFiles(directory: string): readonly string[] {

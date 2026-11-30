@@ -42,12 +42,19 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 	validSums := hex.EncodeToString(digest[:]) + "  " + archiveFilename + "\n"
 
 	currentSums := validSums
+	serveMirrorLatest := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/releases/latest":
 			http.Redirect(w, r, "/releases/tag/"+version, http.StatusFound)
 		case "/releases/tag/" + version:
 			w.WriteHeader(http.StatusOK)
+		case "/download/latest":
+			if !serveMirrorLatest {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write([]byte(version + "\n"))
 		case "/download/" + version + "/" + archiveFilename:
 			_, _ = w.Write(archiveBytes)
 		case "/download/" + version + "/SHA256SUMS":
@@ -58,19 +65,25 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 	}))
 	defer server.Close()
 
-	runInstaller := func(dest string, extraEnv []string, args ...string) (string, error) {
+	runScript := func(scriptPath string, env []string, args ...string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), installerTimeout)
 		defer cancel()
-		cmdArgs := append([]string{script, "--dir", filepath.ToSlash(dest), "--base-url", server.URL + "/download"}, args...)
+		cmdArgs := append([]string{scriptPath}, args...)
 		cmd := exec.CommandContext(ctx, shell, cmdArgs...)
-		cmd.Env = append(os.Environ(),
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	runInstaller := func(dest string, extraEnv []string, args ...string) (string, error) {
+		env := append(cleanLoopbackEnv(os.Environ()),
 			"WINDSHARE_OS=darwin",
 			"WINDSHARE_ARCH=arm64",
 			"WINDSHARE_LATEST_URL="+server.URL+"/releases/latest",
 		)
-		cmd.Env = append(cmd.Env, extraEnv...)
-		out, err := cmd.CombinedOutput()
-		return string(out), err
+		env = append(env, extraEnv...)
+		cmdArgs := append([]string{"--dir", filepath.ToSlash(dest), "--base-url", server.URL + "/download"}, args...)
+		return runScript(script, env, cmdArgs...)
 	}
 
 	t.Run("explicit version installs and verifies checksum", func(t *testing.T) {
@@ -88,16 +101,85 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		}
 	})
 
+	t.Run("handles SHA256SUMS without trailing newline", func(t *testing.T) {
+		dest := t.TempDir()
+		currentSums = strings.TrimSuffix(validSums, "\n")
+		defer func() { currentSums = validSums }()
+
+		out, err := runInstaller(dest, nil, "--version", version)
+		if err != nil {
+			t.Fatalf("installer failed without trailing newline: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
+	})
+
 	t.Run("resolves latest release via redirect", func(t *testing.T) {
 		dest := t.TempDir()
 		out, err := runInstaller(dest, nil)
 		if err != nil {
 			t.Fatalf("latest resolution failed: %v\n%s", err, out)
 		}
-		got, err := os.ReadFile(filepath.Join(dest, "wind"))
-		if err != nil || string(got) != wantBinary {
-			t.Fatalf("installed wind = %q, %v", got, err)
+		assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
+	})
+
+	t.Run("resolves latest release from mirror without contacting GitHub", func(t *testing.T) {
+		dest := t.TempDir()
+		serveMirrorLatest = true
+		defer func() { serveMirrorLatest = false }()
+
+		env := append(cleanLoopbackEnv(os.Environ()),
+			"WINDSHARE_OS=darwin",
+			"WINDSHARE_ARCH=arm64",
+			"WINDSHARE_REPO=invalid/must-not-be-called",
+		)
+		out, err := runScript(script, env, "--dir", filepath.ToSlash(dest), "--base-url", server.URL+"/download")
+		if err != nil {
+			t.Fatalf("mirror latest resolution failed: %v\n%s", err, out)
 		}
+		assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
+	})
+
+	t.Run("suggests --version when mirror latest and fallback probe both fail", func(t *testing.T) {
+		dest := t.TempDir()
+		out, err := runInstaller(dest, []string{"WINDSHARE_LATEST_URL=" + server.URL + "/missing"})
+		if err == nil {
+			t.Fatalf("expected latest resolution failure, got success:\n%s", out)
+		}
+		if !strings.Contains(out, "--version vX.Y.Z") {
+			t.Fatalf("expected --version mirror hint in error output:\n%s", out)
+		}
+	})
+
+	t.Run("supports --dir when HOME is unset", func(t *testing.T) {
+		dest := t.TempDir()
+		env := filterEnvKey(cleanLoopbackEnv(os.Environ()), "HOME")
+		env = append(env, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64")
+		out, err := runScript(script, env, "--dir", filepath.ToSlash(dest), "--base-url", server.URL+"/download", "--version", version)
+		if err != nil {
+			t.Fatalf("installer failed with unset HOME and explicit --dir: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
+	})
+
+	t.Run("supports hosted copy with baked-in default version and download base", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join(repository, "scripts", "install", "get-wind.sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hosted := strings.Replace(string(raw), `DEFAULT_VERSION=""`, `DEFAULT_VERSION="`+version+`"`, 1)
+		hosted = strings.Replace(hosted, `DEFAULT_DOWNLOAD_BASE=""`, `DEFAULT_DOWNLOAD_BASE="`+server.URL+`/download"`, 1)
+		hostedPath := filepath.Join(t.TempDir(), "get-wind.sh")
+		if err := os.WriteFile(hostedPath, []byte(hosted), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		dest := t.TempDir()
+		env := append(cleanLoopbackEnv(os.Environ()), "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64")
+		out, err := runScript(filepath.ToSlash(hostedPath), env, "--dir", filepath.ToSlash(dest))
+		if err != nil {
+			t.Fatalf("hosted get-wind.sh failed: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
 	})
 
 	t.Run("fails closed on checksum mismatch and preserves existing binary", func(t *testing.T) {
@@ -133,10 +215,12 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects malformed version and unsupported platform", func(t *testing.T) {
+	t.Run("rejects malformed version, leading zeroes, and unsupported platform", func(t *testing.T) {
 		dest := t.TempDir()
-		if _, err := runInstaller(dest, nil, "--version", "../v0.2.1"); err == nil {
-			t.Fatal("accepted malformed version")
+		for _, bad := range []string{"../v0.2.1", "v01.2.1", "v0.02.1", "v0.2.01"} {
+			if _, err := runInstaller(dest, nil, "--version", bad); err == nil {
+				t.Fatalf("accepted invalid version %q", bad)
+			}
 		}
 		if _, err := runInstaller(dest, []string{"WINDSHARE_OS=plan9"}, "--version", version); err == nil {
 			t.Fatal("accepted unsupported OS")
@@ -145,6 +229,32 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 			t.Fatal("accepted unsupported architecture")
 		}
 	})
+}
+
+// Local httptest servers must bypass developer HTTP(S)/ALL_PROXY settings.
+func cleanLoopbackEnv(inherited []string) []string {
+	filtered := make([]string, 0, len(inherited)+2)
+	for _, entry := range inherited {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return append(filtered, "NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost")
+}
+
+func filterEnvKey(env []string, drop string) []string {
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.EqualFold(key, drop) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }
 
 func locatePOSIXShellForTest(t *testing.T) string {

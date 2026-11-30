@@ -16,9 +16,8 @@ import (
 )
 
 const (
-	linuxAMD64RelayTarget   = "x86_64-unknown-linux-musl"
-	linuxARM64RelayTarget   = "aarch64-unknown-linux-musl"
-	windowsAMD64RelayTarget = "x86_64-pc-windows-msvc"
+	linuxAMD64RelayTarget = "x86_64-unknown-linux-musl"
+	linuxARM64RelayTarget = "aarch64-unknown-linux-musl"
 
 	linuxBaselineCFlags     = "-march=x86-64 -mtune=generic"
 	nativeRelayPackage      = "windshare-relay-native"
@@ -32,21 +31,18 @@ func nativeReleaseTarget(goos, goarch string) (string, error) {
 		return linuxAMD64RelayTarget, nil
 	case "linux/arm64":
 		return linuxARM64RelayTarget, nil
-	case "windows/amd64":
-		return windowsAMD64RelayTarget, nil
 	default:
 		return "", fmt.Errorf("unsupported native relay release target %s/%s", goos, goarch)
 	}
 }
 
-func buildNativeRelay(source, destination string) error {
+func buildNativeRelay(source, destination, version, commit string) error {
 	target, err := nativeReleaseTarget(runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		return err
 	}
 	workspace := filepath.Join(source, "relay-rust")
-	// Keep Cargo's target directory outside the nested release checkout so MSVC
-	// link.exe stays below Windows MAX_PATH on deep Cargo build-dir paths.
+	// Keep Cargo's target directory outside the nested release checkout.
 	targetDir, err := os.MkdirTemp("", "ws-r-")
 	if err != nil {
 		return fmt.Errorf("create native relay target directory: %w", err)
@@ -57,7 +53,7 @@ func buildNativeRelay(source, destination string) error {
 		"--target", target, "--target-dir", targetDir,
 		"--message-format=json-render-diagnostics")
 	command.Dir = workspace
-	command.Env = nativeReleaseEnvironment(os.Environ(), target)
+	command.Env = nativeReleaseEnvironment(os.Environ(), target, version, commit)
 	var output bytes.Buffer
 	command.Stdout, command.Stderr = &output, os.Stderr
 	if err := command.Run(); err != nil {
@@ -73,23 +69,37 @@ func buildNativeRelay(source, destination string) error {
 	if err := os.Chmod(destination, 0o755); err != nil {
 		return err
 	}
-	// Probe the shipped file, so a wrong-target executable cannot survive until
-	// a user tries to start the installed server.
+	// Probe the shipped file, so a wrong-target executable or unstamped binary
+	// cannot survive until a user tries to start the installed server.
 	ctx, cancel := context.WithTimeout(context.Background(), nativeRelayProbeTimeout)
 	defer cancel()
 	if output, err := exec.CommandContext(ctx, destination, "--help").CombinedOutput(); err != nil {
 		return fmt.Errorf("probe release relay: %s: %w", output, err)
 	}
+	versionOutput, err := exec.CommandContext(ctx, destination, "--version").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("probe release relay version: %s: %w", versionOutput, err)
+	}
+	expected := expectedNativeRelayVersion(version, commit)
+	if actual := strings.TrimSpace(string(versionOutput)); actual != expected {
+		return fmt.Errorf("release relay version = %q, want %q", actual, expected)
+	}
 	return nil
 }
 
-func nativeReleaseEnvironment(inherited []string, target string) []string {
-	environment := make([]string, 0, len(inherited)+3)
+func expectedNativeRelayVersion(version, commit string) string {
+	return fmt.Sprintf("wsrelay %s (%s)", version, commit)
+}
+
+func nativeReleaseEnvironment(inherited []string, target, version, commit string) []string {
+	environment := make([]string, 0, len(inherited)+6)
 	isMusl := target == linuxAMD64RelayTarget || target == linuxARM64RelayTarget
 	for _, item := range inherited {
 		key, _, _ := strings.Cut(item, "=")
 		switch strings.ToUpper(strings.ReplaceAll(key, "-", "_")) {
-		case "CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS":
+		case "CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS",
+			"WINDSHARE_BUILD_RELEASE", "WINDSHARE_BUILD_COMMIT", "WINDSHARE_BUILD_DIRTY",
+			"WINDSHARE_RESOLVED_BUILD_RELEASE", "WINDSHARE_RESOLVED_BUILD_COMMIT", "WINDSHARE_RESOLVED_BUILD_DIRTY":
 			continue
 		case "CFLAGS", "CXXFLAGS", "TARGET_CFLAGS", "TARGET_CXXFLAGS",
 			"CFLAGS_X86_64_UNKNOWN_LINUX_MUSL", "CXXFLAGS_X86_64_UNKNOWN_LINUX_MUSL",
@@ -108,10 +118,16 @@ func nativeReleaseEnvironment(inherited []string, target string) []string {
 		environment = append(environment, "CFLAGS="+linuxBaselineCFlags, "CXXFLAGS="+linuxBaselineCFlags)
 	}
 	rustflags := "-C target-feature=+crt-static"
-	if target == linuxAMD64RelayTarget || target == windowsAMD64RelayTarget {
+	if target == linuxAMD64RelayTarget {
 		rustflags = "-C target-cpu=x86-64 " + rustflags
 	}
-	return append(environment, "RUSTFLAGS="+rustflags)
+	return append(
+		environment,
+		"RUSTFLAGS="+rustflags,
+		"WINDSHARE_BUILD_RELEASE="+version,
+		"WINDSHARE_BUILD_COMMIT="+commit,
+		"WINDSHARE_BUILD_DIRTY=false",
+	)
 }
 
 func nativeReleaseArtifact(output io.Reader) (string, error) {

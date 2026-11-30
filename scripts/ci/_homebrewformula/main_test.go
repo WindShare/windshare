@@ -15,6 +15,7 @@ func TestRenderHomebrewFormula(t *testing.T) {
 		strings.Repeat("d", 64) + "  windshare-v0.2.0-linux-arm64.tar.gz",
 		strings.Repeat("e", 64) + "  windshare-v0.2.0-windows-amd64.zip",
 		strings.Repeat("f", 64) + "  wsrelay-v0.2.0-linux-amd64.tar.gz",
+		strings.Repeat("9", 64) + "  wsrelay-v0.2.0-linux-arm64.tar.gz",
 	}, "\n") + "\n"
 
 	dir := t.TempDir()
@@ -60,8 +61,10 @@ func TestRenderHomebrewFormulaRejectsInvalidInputs(t *testing.T) {
 		"windshare-v0.2.0-linux-amd64.tar.gz":  strings.Repeat("c", 64),
 	}
 
-	if _, err := renderHomebrewFormula("0.2.0", "WindShare/windshare", validSums); err == nil {
-		t.Fatal("accepted version without v prefix")
+	for _, badVersion := range []string{"0.2.0", "v01.2.0", "v0.02.0", "v0.2.00", "v0.2"} {
+		if _, err := renderHomebrewFormula(badVersion, "WindShare/windshare", validSums); err == nil {
+			t.Fatalf("accepted invalid version %q", badVersion)
+		}
 	}
 	if _, err := renderHomebrewFormula("v0.2.0", "WindShare/windshare;evil", validSums); err == nil {
 		t.Fatal("accepted unsafe repository name")

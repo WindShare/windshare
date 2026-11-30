@@ -1,9 +1,11 @@
+// homebrewformula renders Formula/wind.rb from a published release's SHA256SUMS manifest.
 package main
 
 import (
 	"bufio"
 	"bytes"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,15 +13,40 @@ import (
 	"strings"
 )
 
+const defaultHomebrewRepo = "WindShare/windshare"
+
+type formulaTarget struct {
+	goos   string
+	goarch string
+}
+
 var (
-	releaseVersionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+	// Match release-ref.sh and relay-native/build.rs: canonical vX.Y.Z without leading zeroes.
+	releaseVersionPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 	githubRepoPattern     = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 	sha256HexPattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
+func main() {
+	version := flag.String("version", "", "release version (vX.Y.Z)")
+	repo := flag.String("repo", defaultHomebrewRepo, "GitHub repository owner/name")
+	checksums := flag.String("checksums", "", "unified SHA256SUMS manifest path")
+	out := flag.String("out", "", "output formula file path (writes to stdout if omitted)")
+	flag.Parse()
+
+	if err := writeHomebrewFormula(*version, *repo, *checksums, *out); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func archiveName(version string, target formulaTarget) string {
+	return fmt.Sprintf("windshare-%s-%s-%s.tar.gz", version, target.goos, target.goarch)
+}
+
 func writeHomebrewFormula(version, repo, checksumsPath, outPath string) error {
 	if checksumsPath == "" {
-		return errors.New("-checksums is required for homebrew mode")
+		return errors.New("-checksums is required")
 	}
 	data, err := os.ReadFile(checksumsPath)
 	if err != nil {
@@ -74,21 +101,21 @@ func parseSHA256Sums(content []byte) (map[string]string, error) {
 
 func renderHomebrewFormula(version, repo string, sums map[string]string) (string, error) {
 	if !releaseVersionPattern.MatchString(version) {
-		return "", fmt.Errorf("invalid release version %q (expected vX.Y.Z)", version)
+		return "", fmt.Errorf("invalid release version %q (expected vX.Y.Z without leading zeroes)", version)
 	}
 	if !githubRepoPattern.MatchString(repo) {
 		return "", fmt.Errorf("invalid GitHub repository %q (expected owner/name)", repo)
 	}
 
-	requiredTargets := []releaseTarget{
-		{goos: "darwin", goarch: "arm64"},
-		{goos: "darwin", goarch: "amd64"},
-		{goos: "linux", goarch: "arm64"},
-		{goos: "linux", goarch: "amd64"},
-	}
-	digests := make(map[releaseTarget]string, len(requiredTargets))
+	darwinARM64 := formulaTarget{goos: "darwin", goarch: "arm64"}
+	darwinAMD64 := formulaTarget{goos: "darwin", goarch: "amd64"}
+	linuxARM64 := formulaTarget{goos: "linux", goarch: "arm64"}
+	linuxAMD64 := formulaTarget{goos: "linux", goarch: "amd64"}
+
+	requiredTargets := []formulaTarget{darwinARM64, darwinAMD64, linuxARM64, linuxAMD64}
+	digests := make(map[formulaTarget]string, len(requiredTargets))
 	for _, target := range requiredTargets {
-		name := archiveName("windshare", version, target)
+		name := archiveName(version, target)
 		digest, ok := sums[name]
 		if !ok || !sha256HexPattern.MatchString(digest) {
 			return "", fmt.Errorf("missing valid SHA-256 for %s", name)
@@ -98,10 +125,6 @@ func renderHomebrewFormula(version, repo string, sums map[string]string) (string
 
 	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", repo, version)
 	bareVersion := strings.TrimPrefix(version, "v")
-	darwinARM64 := releaseTarget{goos: "darwin", goarch: "arm64"}
-	darwinAMD64 := releaseTarget{goos: "darwin", goarch: "amd64"}
-	linuxARM64 := releaseTarget{goos: "linux", goarch: "arm64"}
-	linuxAMD64 := releaseTarget{goos: "linux", goarch: "amd64"}
 
 	var out strings.Builder
 	fmt.Fprintf(&out, "class Wind < Formula\n")
@@ -112,20 +135,20 @@ func renderHomebrewFormula(version, repo string, sums map[string]string) (string
 
 	fmt.Fprintf(&out, "  on_macos do\n")
 	fmt.Fprintf(&out, "    if Hardware::CPU.arm?\n")
-	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName("windshare", version, darwinARM64))
+	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName(version, darwinARM64))
 	fmt.Fprintf(&out, "      sha256 \"%s\"\n", digests[darwinARM64])
 	fmt.Fprintf(&out, "    else\n")
-	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName("windshare", version, darwinAMD64))
+	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName(version, darwinAMD64))
 	fmt.Fprintf(&out, "      sha256 \"%s\"\n", digests[darwinAMD64])
 	fmt.Fprintf(&out, "    end\n")
 	fmt.Fprintf(&out, "  end\n\n")
 
 	fmt.Fprintf(&out, "  on_linux do\n")
 	fmt.Fprintf(&out, "    if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?\n")
-	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName("windshare", version, linuxARM64))
+	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName(version, linuxARM64))
 	fmt.Fprintf(&out, "      sha256 \"%s\"\n", digests[linuxARM64])
 	fmt.Fprintf(&out, "    elsif Hardware::CPU.intel? && Hardware::CPU.is_64_bit?\n")
-	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName("windshare", version, linuxAMD64))
+	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName(version, linuxAMD64))
 	fmt.Fprintf(&out, "      sha256 \"%s\"\n", digests[linuxAMD64])
 	fmt.Fprintf(&out, "    end\n")
 	fmt.Fprintf(&out, "  end\n\n")

@@ -1,13 +1,19 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
   collectReleaseDownloads,
   parseReleaseDownloadAsset,
+  renderHostedInstallerScript,
   resolveReleaseDownloads,
 } from '../../build/release-downloads'
 import {
+  buildQuickInstallCommand,
   detectVisitorEnvironment,
+  formatAssetChipLabel,
   formatAssetLabel,
   formatDownloadAction,
+  groupReleaseAssets,
+  hasMultipleArchesForTarget,
   selectRecommendedAsset,
 } from '../../src/ui/portal/console/release-downloads'
 import { en } from '../../src/ui/portal/locales/en'
@@ -200,7 +206,40 @@ describe('portal release download recommendation', () => {
     const [desktop, cli] = manifest.assets
     expect(desktop && formatDownloadAction(zh, desktop)).toBe('下载 Windows 版')
     expect(cli && formatDownloadAction(zh, cli)).toBe('下载 Windows CLI')
+    expect(cli && formatDownloadAction(zh, cli, { includeArch: true })).toBe('下载 Windows CLI (x64)')
     expect(desktop && formatAssetLabel(en, desktop)).toBe('Windows')
     expect(cli && formatAssetLabel(en, cli)).toBe('Windows CLI')
+  })
+
+  it('groups architectures per platform and builds Unix quick-install commands', () => {
+    const manifest = collectReleaseDownloads('v0.2.0', [
+      'windshare-v0.2.0-darwin-amd64.tar.gz',
+      'windshare-v0.2.0-darwin-arm64.tar.gz',
+      'windshare-v0.2.0-linux-amd64.tar.gz',
+      'windshare-v0.2.0-linux-arm64.tar.gz',
+      'windshare-v0.2.0-windows-amd64.zip',
+      'windshare-v0.2.0-windows-arm64.zip',
+    ])
+    const groups = groupReleaseAssets(manifest)
+    expect(groups.map(group => [group.key, group.assets.map(asset => formatAssetChipLabel(asset, group.assets))])).toEqual([
+      ['cli:windows', ['x64', 'ARM64']],
+      ['cli:macos', ['ARM64', 'x64']],
+      ['cli:linux', ['x64', 'ARM64']],
+    ])
+    expect(hasMultipleArchesForTarget(manifest, { kind: 'cli', platform: 'macos' })).toBe(true)
+    expect(buildQuickInstallCommand({ platform: 'macos', arch: undefined }, 'https://ws.ourworld.top'))
+      .toBe('curl -fsSL https://ws.ourworld.top/get-wind.sh | sh')
+    expect(buildQuickInstallCommand({ platform: 'linux', arch: 'amd64' }, 'https://windshare.cc/'))
+      .toBe('curl -fsSL https://windshare.cc/get-wind.sh | sh')
+    expect(buildQuickInstallCommand({ platform: 'windows', arch: 'amd64' })).toBeUndefined()
+  })
+
+  it('stamps hosted get-wind.sh with release version and official mirror base', () => {
+    const raw = readFileSync(new URL('../../../scripts/install/get-wind.sh', import.meta.url), 'utf8')
+    const hosted = renderHostedInstallerScript(raw, 'v0.1.8')
+    expect(hosted).toContain('DEFAULT_VERSION="v0.1.8"')
+    expect(hosted).toContain('DEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"')
+    expect(() => renderHostedInstallerScript(raw, 'v01.1.8')).toThrow(/Invalid release version/)
+    expect(() => renderHostedInstallerScript('#!/usr/bin/env sh\n', 'v0.1.8')).toThrow(/missing DEFAULT_VERSION/)
   })
 })

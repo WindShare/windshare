@@ -217,12 +217,24 @@ jobs:
           if-no-files-found: error
 
   relay-binaries:
-    name: Linux relay binary and baseline probe
+    name: Linux relay binary (${{ matrix.arch }}) and baseline probe
     needs: release
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            musl_target: x86_64-unknown-linux-musl
+            apt_packages: musl-tools qemu-user
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            musl_target: aarch64-unknown-linux-musl
+            apt_packages: musl-tools
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     concurrency:
-      group: release-relay-binaries-${{ needs.release.outputs.version }}
+      group: release-relay-binaries-${{ matrix.arch }}-${{ needs.release.outputs.version }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
@@ -245,23 +257,29 @@ jobs:
       - name: Prepare Rust native relay toolchain
         run: rustup toolchain install stable --profile minimal
       - name: Prepare standalone Linux relay build
+        env:
+          MUSL_TARGET: ${{ matrix.musl_target }}
+          APT_PACKAGES: ${{ matrix.apt_packages }}
         run: |
-          rustup target add --toolchain stable x86_64-unknown-linux-musl
+          set -euo pipefail
+          rustup target add --toolchain stable "$MUSL_TARGET"
+          read -r -a packages <<< "$APT_PACKAGES"
           sudo apt-get update
-          sudo apt-get install -y musl-tools qemu-user
+          sudo apt-get install -y "${packages[@]}"
       - name: Package Linux wsrelay archive and verified source bundle
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
           RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
           WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}/release-assets
         run: bash scripts/ci/linux/release.sh "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA" "" package-relay
-      - name: Reopen the packaged relay database on baseline amd64
+      - name: Reopen the packaged relay database and verify build stamp
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
-        run: python3 scripts/ci/linux/relay-baseline.py "$RUNNER_TEMP/release-assets" "$RELEASE_VERSION"
+          RELAY_ARCH: ${{ matrix.arch }}
+        run: python3 scripts/ci/linux/relay-baseline.py "$RUNNER_TEMP/release-assets" "$RELEASE_VERSION" --arch "$RELAY_ARCH"
       - uses: actions/upload-artifact@v7
         with:
-          name: release-relay
+          name: release-relay-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
 
@@ -313,42 +331,45 @@ jobs:
         run: |
           set -euo pipefail
           cmp "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" \
-              "$ASSET_ROOT/release-relay/windshare-$RELEASE_VERSION-source.zip"
+              "$ASSET_ROOT/release-relay-linux-amd64/windshare-$RELEASE_VERSION-source.zip"
+          cmp "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" \
+              "$ASSET_ROOT/release-relay-linux-arm64/windshare-$RELEASE_VERSION-source.zip"
           (cd "$ASSET_ROOT/release-cli" && sha256sum -c SHA256SUMS-cli)
-          (cd "$ASSET_ROOT/release-relay" && sha256sum -c SHA256SUMS-relay-linux-amd64)
+          (cd "$ASSET_ROOT/release-relay-linux-amd64" && sha256sum -c SHA256SUMS-relay-linux-amd64)
+          (cd "$ASSET_ROOT/release-relay-linux-arm64" && sha256sum -c SHA256SUMS-relay-linux-arm64)
           packaged_sha="$(sha256sum "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" | cut -d ' ' -f 1)"
           test "$packaged_sha" = "$LINUX_VERIFY_SHA"
           test "$packaged_sha" = "$WINDOWS_VERIFY_SHA"
 
+          cli_assets=(
+            "windshare-$RELEASE_VERSION-source.zip"
+            "windshare-$RELEASE_VERSION-darwin-arm64.tar.gz"
+            "windshare-$RELEASE_VERSION-darwin-amd64.tar.gz"
+            "windshare-$RELEASE_VERSION-linux-amd64.tar.gz"
+            "windshare-$RELEASE_VERSION-linux-arm64.tar.gz"
+            "windshare-$RELEASE_VERSION-windows-amd64.zip"
+            "windshare-$RELEASE_VERSION-windows-arm64.zip"
+          )
+          relay_amd64="wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz"
+          relay_arm64="wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz"
+
           mkdir -p "$PUBLISH_ROOT"
-          cp -- \
-            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" \
-            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-darwin-arm64.tar.gz" \
-            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-darwin-amd64.tar.gz" \
-            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-linux-amd64.tar.gz" \
-            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-linux-arm64.tar.gz" \
-            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-windows-amd64.zip" \
-            "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-windows-arm64.zip" \
-            "$ASSET_ROOT/release-relay/wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz" \
-            "$PUBLISH_ROOT/"
+          for name in "${cli_assets[@]}"; do
+            cp -- "$ASSET_ROOT/release-cli/$name" "$PUBLISH_ROOT/$name"
+          done
+          cp -- "$ASSET_ROOT/release-relay-linux-amd64/$relay_amd64" "$PUBLISH_ROOT/$relay_amd64"
+          cp -- "$ASSET_ROOT/release-relay-linux-arm64/$relay_arm64" "$PUBLISH_ROOT/$relay_arm64"
 
           (
             cd "$PUBLISH_ROOT"
-            sha256sum \
-              "windshare-$RELEASE_VERSION-darwin-amd64.tar.gz" \
-              "windshare-$RELEASE_VERSION-darwin-arm64.tar.gz" \
-              "windshare-$RELEASE_VERSION-linux-amd64.tar.gz" \
-              "windshare-$RELEASE_VERSION-linux-arm64.tar.gz" \
-              "windshare-$RELEASE_VERSION-source.zip" \
-              "windshare-$RELEASE_VERSION-windows-amd64.zip" \
-              "windshare-$RELEASE_VERSION-windows-arm64.zip" \
-              "wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz" \
-              > SHA256SUMS
+            mapfile -t sorted_assets < <(
+              printf '%s\n' "${cli_assets[@]}" "$relay_amd64" "$relay_arm64" | LC_ALL=C sort
+            )
+            sha256sum "${sorted_assets[@]}" > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
 
-          go run ./scripts/ci/_releaseassets \
-            -mode homebrew \
+          go run ./scripts/ci/_homebrewformula \
             -version "$RELEASE_VERSION" \
             -repo "$REPOSITORY" \
             -checksums "$PUBLISH_ROOT/SHA256SUMS" \
@@ -363,6 +384,16 @@ jobs:
         env:
           RELEASE_SHA: ${{ needs.release.outputs.commit_sha }}
         run: git show "$RELEASE_SHA:deploy/network/windshare-network.json" > "$RUNNER_TEMP/verified-release/windshare-network.json"
+      # Attest local archives before creating the tag or release so a transient
+      # attestation failure cannot leave a public release without provenance.
+      - name: Attest build provenance for published archives
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.tar.gz
+            ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.zip
+            ${{ runner.temp }}/publish-assets/wsrelay-${{ needs.release.outputs.version }}-*.tar.gz
+            ${{ runner.temp }}/publish-assets/SHA256SUMS
       - name: Create immutable root release tag
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
@@ -378,30 +409,17 @@ jobs:
           PUBLISH_ROOT: ${{ runner.temp }}/publish-assets
         run: |
           set -euo pipefail
-          directory=()
+          assets=()
+          while read -r _ filename; do
+            assets+=("$PUBLISH_ROOT/$filename")
+          done < "$PUBLISH_ROOT/SHA256SUMS"
+          assets+=("$PUBLISH_ROOT/SHA256SUMS")
           if [[ -f "$ASSET_ROOT/windshare-network.json" ]]; then
-            directory+=("$ASSET_ROOT/windshare-network.json")
+            assets+=("$ASSET_ROOT/windshare-network.json")
           fi
           gh release create "$RELEASE_VERSION" --verify-tag --title "WindShare $RELEASE_VERSION" \
-            --notes 'Includes standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), the standalone Linux wsrelay server archive, the complete source bundle with pinned Pion dependencies, and a unified SHA256SUMS manifest. Follow docs/installation.md for installation.' \
-            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-source.zip" \
-            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-darwin-arm64.tar.gz" \
-            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-darwin-amd64.tar.gz" \
-            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-linux-amd64.tar.gz" \
-            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-linux-arm64.tar.gz" \
-            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-windows-amd64.zip" \
-            "$PUBLISH_ROOT/windshare-$RELEASE_VERSION-windows-arm64.zip" \
-            "$PUBLISH_ROOT/wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz" \
-            "$PUBLISH_ROOT/SHA256SUMS" \
-            "${directory[@]}"
-      - name: Attest build provenance for published archives
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: |
-            ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.tar.gz
-            ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.zip
-            ${{ runner.temp }}/publish-assets/wsrelay-${{ needs.release.outputs.version }}-*.tar.gz
-            ${{ runner.temp }}/publish-assets/SHA256SUMS
+            --notes 'Includes standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the complete source bundle with pinned Pion dependencies, and a unified SHA256SUMS manifest. Follow docs/installation.md for installation.' \
+            "${assets[@]}"
 
   homebrew-tap:
     name: Update Homebrew tap formula

@@ -267,17 +267,27 @@ func TestBuildCLIAssetsPackagesUnixAndWindowsWithoutRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parsed, err := parseSHA256Sums(sumsBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
+	parsed := parseChecksumLinesForTest(t, string(sumsBytes))
 	for _, name := range []string{
 		"windshare-v0.2.0-darwin-arm64.tar.gz",
 		"windshare-v0.2.0-windows-amd64.zip",
 		"windshare-v0.2.0-source.zip",
 	} {
-		if _, ok := parsed[name]; !ok {
-			t.Fatalf("SHA256SUMS-cli missing %s", name)
+		if digest, ok := parsed[name]; !ok || len(digest) != 64 {
+			t.Fatalf("SHA256SUMS-cli missing valid digest for %s: %q", name, digest)
 		}
 	}
+}
+
+func parseChecksumLinesForTest(t *testing.T, content string) map[string]string {
+	t.Helper()
+	parsed := make(map[string]string)
+	for _, line := range strings.Split(strings.TrimSpace(content), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			t.Fatalf("unexpected checksum line: %q", line)
+		}
+		parsed[fields[1]] = fields[0]
+	}
+	return parsed
 }

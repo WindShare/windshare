@@ -93,6 +93,32 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest/windshare-v0.1.3-windows-amd64.zip'), env)).status, 404);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/https:%2F%2Fevil'), env)).status, 404);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/windshare-v0.1.3-windows-amd64.zip', { method: 'POST' }), env)).status, 405);
+  // Missing /get-wind.sh or /downloads/latest must not fall back to SPA HTML.
+  assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/get-wind.sh'), env)).status, 404);
+  assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest'), env)).status, 404);
+  assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/get-wind.sh', { method: 'POST' }), env)).status, 405);
+  assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest', { method: 'POST' }), env)).status, 405);
+
+  const hostedEnv = {
+    ASSETS: {
+      fetch: async request => {
+        const { pathname } = new URL(request.url);
+        if (pathname === '/get-wind.sh') return new Response('#!/usr/bin/env sh\n', { headers: { 'Content-Type': 'application/x-sh' } });
+        if (pathname === '/downloads/latest') return new Response('v0.1.8\n', { headers: { 'Content-Type': 'application/octet-stream' } });
+        return new Response('page', { headers: { 'Content-Type': 'text/html' } });
+      },
+    },
+  };
+  const installer = await worker.fetch(new Request('https://ws.ourworld.top/get-wind.sh'), hostedEnv);
+  assert.equal(installer.status, 200);
+  assert.equal(installer.headers.get('Cache-Control'), 'no-cache');
+  assert.equal(installer.headers.get('Content-Type'), 'text/plain; charset=utf-8');
+  assert.equal(await installer.text(), '#!/usr/bin/env sh\n');
+
+  const latest = await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest'), hostedEnv);
+  assert.equal(latest.status, 200);
+  assert.equal(latest.headers.get('Cache-Control'), 'public, max-age=60');
+  assert.equal(await latest.text(), 'v0.1.8\n');
 });
 
 test('signed directory mirrors are readable from self-hosted frontends', async t => {

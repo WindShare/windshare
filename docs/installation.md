@@ -5,11 +5,15 @@
 Download, SHA-256 verify against `SHA256SUMS`, and install `wind` into `~/.local/bin`:
 
 ```sh
+# Official global / mainland China entry
+curl -fsSL https://ws.ourworld.top/get-wind.sh | sh
+
+# Or directly from GitHub
 curl -fsSL https://raw.githubusercontent.com/WindShare/windshare/main/scripts/install/get-wind.sh | sh
 ```
 
 Pass `--version vX.Y.Z`, `--dir <path>`, or `--base-url <mirror>` via `sh -s -- ...` to pin a release, change the install directory, or use a download mirror.
-When the Homebrew tap is enabled, macOS and Linux users can also install via:
+macOS and Linux users can also install and upgrade via Homebrew:
 
 ```sh
 brew install windshare/tap/wind
@@ -17,7 +21,7 @@ brew install windshare/tap/wind
 
 ## Release archives
 
-Download the CLI archive for your platform from GitHub Releases and verify it against `SHA256SUMS`:
+Download the CLI archive for your platform from GitHub Releases and verify it against `SHA256SUMS` (`sha256sum -c --ignore-missing SHA256SUMS` on Linux or `shasum -a 256 -c --ignore-missing SHA256SUMS` on macOS):
 
 - macOS: `windshare-vX.Y.Z-darwin-arm64.tar.gz` (Apple Silicon) or `windshare-vX.Y.Z-darwin-amd64.tar.gz` (Intel)
 - Linux: `windshare-vX.Y.Z-linux-amd64.tar.gz` or `windshare-vX.Y.Z-linux-arm64.tar.gz`
@@ -37,7 +41,7 @@ bash scripts/install/install.sh ~/.local/bin
 
 If macOS Gatekeeper blocks a manually downloaded browser archive before notarized builds are enabled, clear the quarantine attribute (`xattr -d com.apple.quarantine ~/.local/bin/wind`) or use the `curl` / Homebrew installer above.
 
-The standalone relay server is published separately as `wsrelay-vX.Y.Z-linux-amd64.tar.gz`. For server operation see [wsrelay deployment](../scripts/deploy/wsrelay/README.md). The source bundle contains its deployment scripts and templates.
+The standalone Linux relay server is published separately as `wsrelay-vX.Y.Z-linux-amd64.tar.gz` and `wsrelay-vX.Y.Z-linux-arm64.tar.gz` (Windows relay builds are source-only). For server operation see [wsrelay deployment](../scripts/deploy/wsrelay/README.md). The source bundle contains its deployment scripts and templates.
 
 ## Windows first setup
 
@@ -85,7 +89,7 @@ rustup run stable cargo build --locked --release -p windshare-relay-native --bin
 ```
 
 The executable is `.target/release/relay-native` (`.exe` on Windows). Standalone
-`wsrelay-vX.Y.Z-linux-amd64.tar.gz` archives ship this Rust executable as `wsrelay`;
+`wsrelay-vX.Y.Z-linux-{amd64,arm64}.tar.gz` archives ship this Rust executable as `wsrelay`;
 see its `--help` and the deployment guide.
 
 Run source commands with `GOWORK=off`. Other Go dependencies are downloaded through

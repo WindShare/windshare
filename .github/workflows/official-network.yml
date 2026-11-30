@@ -61,7 +61,7 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          [[ $RELEASE_SHA =~ ^[0-9a-f]{40}$ && $RELEASE_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $RELEASE_SHA =~ ^[0-9a-f]{40}$ && $RELEASE_VERSION =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           test "$(git rev-parse "refs/tags/$RELEASE_VERSION^{commit}")" = "$RELEASE_SHA"
       - uses: actions/setup-go@v7
         with:
@@ -91,6 +91,7 @@ jobs:
                 ;;
             esac
           done
+          printf '%s\n' "$RELEASE_VERSION" > "official/downloads/latest"
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -106,6 +107,8 @@ jobs:
           set -euo pipefail
           pnpm -C web install --frozen-lockfile
           pnpm -C web build
+          test -f web/dist/get-wind.sh
+          test -f web/dist/downloads/latest
           mkdir -p official/web
           cp -a web/dist/. official/web/
           tar -czf official-network.tar.gz -C official web downloads
