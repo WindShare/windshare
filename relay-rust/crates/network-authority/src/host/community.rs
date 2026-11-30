@@ -45,7 +45,7 @@ fn random_sample_seed() -> u64 {
 
 async fn sample_seed(seed: SeedTarget) -> SeedSample {
     let url = format!("{}{DISCOVERY_PEERS_PATH}", seed.relay);
-    let timeout_ms = seed.heartbeat.sample_timeout_ms();
+    let timeout_ms = community::sample_timeout_ms(seed.heartbeat);
     let outcome = match fetch_public(&url, MAX_SAMPLE_BYTES, "application/json", timeout_ms).await {
         Ok(bytes) => SeedFetchOutcome::Ok(bytes),
         Err(error) => {

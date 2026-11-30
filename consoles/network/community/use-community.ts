@@ -13,15 +13,25 @@ export interface CommunityResource {
 
 export function useCommunity(api: AuthorityClient, active: boolean): CommunityResource {
   const inflight = useRef<AbortController | null>(null)
+  const hasSnapshot = useRef(false)
   const [snapshot, setSnapshot] = useState<CommunitySnapshot>()
   const [error, setError] = useState<Message | null>(null)
   const [busy, setBusy] = useState(active)
   const [wasActive, setWasActive] = useState(active)
 
+  // Only sample automatically on first entry (or after an empty failed load) so
+  // switching tabs to check official nodes preserves the last random Gossip draw.
   if (active !== wasActive) {
     setWasActive(active)
-    setBusy(active)
-    if (active) setError(null)
+    if (active) {
+      if (snapshot === undefined) {
+        setBusy(true)
+        setError(null)
+      }
+    } else {
+      setBusy(false)
+      setError(null)
+    }
   }
 
   const start = useCallback((): Promise<void> => {
@@ -30,6 +40,7 @@ export function useCommunity(api: AuthorityClient, active: boolean): CommunityRe
     inflight.current = controller
     return api.community(controller.signal).then(result => {
       if (!controller.signal.aborted) {
+        hasSnapshot.current = true
         setSnapshot(result)
         setError(null)
       }
@@ -54,7 +65,9 @@ export function useCommunity(api: AuthorityClient, active: boolean): CommunityRe
       inflight.current = null
       return
     }
-    void start()
+    if (!hasSnapshot.current) {
+      void start()
+    }
     return () => {
       inflight.current?.abort()
       inflight.current = null

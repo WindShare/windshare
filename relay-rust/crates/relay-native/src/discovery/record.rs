@@ -1,5 +1,5 @@
 use super::transport;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use url::Url;
 use windshare_relay_access::descriptor::decode_public_key;
 pub(super) use windshare_relay_access::descriptor::{
@@ -30,9 +30,7 @@ impl Record {
     }
 
     pub fn verify(envelope: Envelope, purpose: Purpose, now: u64) -> Result<Self> {
-        let verified = envelope
-            .verify(purpose, now)
-            .map_err(|error| anyhow!("{error}"))?;
+        let verified = envelope.verify(purpose, now)?;
         if let Some(authority) = &verified.authority {
             decode_public_key(&authority.issuer).context("authority issuer")?;
         }

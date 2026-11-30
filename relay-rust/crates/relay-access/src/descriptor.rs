@@ -77,6 +77,8 @@ impl fmt::Display for InvariantError {
     }
 }
 
+impl core::error::Error for InvariantError {}
+
 /// Validates cross-field service and public-relay invariants shared across
 /// node discovery and fleet inspection.
 ///
@@ -276,6 +278,15 @@ impl fmt::Display for VerificationError {
                 )
             }
             Self::ServiceInvariant(error) => error.fmt(f),
+        }
+    }
+}
+
+impl core::error::Error for VerificationError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::ServiceInvariant(error) => Some(error),
+            _ => None,
         }
     }
 }

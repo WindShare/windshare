@@ -67,6 +67,19 @@ fn inspect_accepts_valid_signed_descriptor() {
     zero_capacity["public_capacity_bytes_per_second"] = json!(0);
     let discovered_zero = inspect_node(ORIGIN, &sign_envelope(&key, &zero_capacity), NOW).unwrap();
     assert_eq!(discovered_zero.capacity_mbps, None);
+
+    // Fresh installs omit `node.region` (defaulting to "") and fill it in the enrollment form.
+    let mut empty_region = valid_payload(&node_key, &node_id);
+    empty_region["region"] = json!("");
+    let discovered_empty_region =
+        inspect_node(ORIGIN, &sign_envelope(&key, &empty_region), NOW).unwrap();
+    assert_eq!(discovered_empty_region.region, "");
+
+    let mut omitted_region = valid_payload(&node_key, &node_id);
+    omitted_region.as_object_mut().unwrap().remove("region");
+    let discovered_omitted_region =
+        inspect_node(ORIGIN, &sign_envelope(&key, &omitted_region), NOW).unwrap();
+    assert_eq!(discovered_omitted_region.region, "");
 }
 
 #[test]
@@ -99,8 +112,8 @@ fn inspect_classifies_malformed_oversized_and_unsigned_descriptors() {
     .unwrap();
     let mut bad_sig: Value = serde_json::from_slice(&sign_envelope(&key, &valid)).unwrap();
     bad_sig["signature"] = json!(B64.encode([0u8; 64]));
-    let mut missing_region = valid.clone();
-    missing_region.as_object_mut().unwrap().remove("region");
+    let mut unsupported_zone = valid.clone();
+    unsupported_zone["zone"] = json!("mars");
     let mut wrong_payload_version = valid;
     wrong_payload_version["version"] = json!(1);
 
@@ -111,7 +124,7 @@ fn inspect_classifies_malformed_oversized_and_unsigned_descriptors() {
         bad_base64,
         bad_payload_json,
         serde_json::to_vec(&bad_sig).unwrap(),
-        sign_envelope(&key, &missing_region),
+        sign_envelope(&key, &unsupported_zone),
         sign_envelope(&key, &wrong_payload_version),
     ] {
         let error = inspect_node(ORIGIN, &raw, NOW).unwrap_err();

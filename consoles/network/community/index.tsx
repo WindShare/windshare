@@ -177,6 +177,9 @@ export function Community({ resource }: { resource: CommunityResource }) {
       && (!snapshot || !snapshot.seeds.some(seed => seed.alias === selectedSeed && seed.status === 'ok'))) {
       setSelectedSeed(null)
     }
+    if (inspected !== null) {
+      setInspected(snapshot?.peers.find(peer => peer.node_key === inspected.node_key) ?? null)
+    }
   }
 
   const summary = snapshot ? summarizeCommunity(snapshot) : null

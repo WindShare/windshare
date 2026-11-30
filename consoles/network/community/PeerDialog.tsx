@@ -27,6 +27,7 @@ function SelfReportedHints({ peer }: { peer: ObservedPeer }) {
 export function PeerDialog({ peer, onClose }: { peer: ObservedPeer; onClose: () => void }) {
   const t = useCopy(networkCopy)
   const dialog = useRef<HTMLDialogElement>(null)
+  const backdropDown = useRef(false)
   const titleId = useId()
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [copiedField, setCopiedField] = useState<'url' | 'key' | null>(null)
@@ -53,7 +54,12 @@ export function PeerDialog({ peer, onClose }: { peer: ObservedPeer; onClose: () 
 
   return <dialog ref={dialog} className="community-dialog" aria-labelledby={titleId}
     onCancel={event => { event.preventDefault(); onClose() }}
-    onClick={event => { if (event.target === event.currentTarget) onClose() }}>
+    onPointerDown={event => { backdropDown.current = event.target === event.currentTarget }}
+    onClick={event => {
+      const shouldClose = backdropDown.current && event.target === event.currentTarget
+      backdropDown.current = false
+      if (shouldClose) onClose()
+    }}>
     <div className="community-dialog-body">
       <div className="community-dialog-title">
         <span className="row-icon"><Icon name="globe" size={20} /></span>

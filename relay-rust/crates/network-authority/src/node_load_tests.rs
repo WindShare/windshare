@@ -719,23 +719,23 @@ fn community_seeds_requires_admin_skips_disabled_and_classifies_heartbeats() {
     assert_eq!(
         seeds,
         vec![
-            crate::community::SeedCandidate {
+            crate::nodes::SeedCandidate {
                 alias: "fresh-node".into(),
                 relay: "https://fresh-node.example".into(),
                 state: NodeState::Active,
-                heartbeat: crate::community::SeedHeartbeat::Fresh,
+                heartbeat: crate::nodes::SeedHeartbeat::Fresh,
             },
-            crate::community::SeedCandidate {
+            crate::nodes::SeedCandidate {
                 alias: "silent-node".into(),
                 relay: "https://silent-node.example".into(),
                 state: NodeState::Canary,
-                heartbeat: crate::community::SeedHeartbeat::Unreported,
+                heartbeat: crate::nodes::SeedHeartbeat::Unreported,
             },
-            crate::community::SeedCandidate {
+            crate::nodes::SeedCandidate {
                 alias: "stale-node".into(),
                 relay: "https://stale-node.example".into(),
                 state: NodeState::Active,
-                heartbeat: crate::community::SeedHeartbeat::Stale,
+                heartbeat: crate::nodes::SeedHeartbeat::Stale,
             },
         ]
     );

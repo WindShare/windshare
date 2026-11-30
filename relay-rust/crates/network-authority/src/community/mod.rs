@@ -2,18 +2,19 @@
 //!
 //! Official nodes only observe community peers through bounded Gossip exchange;
 //! this module stays outside fleet directory trust and never writes authority storage.
+pub use crate::nodes::{SeedCandidate, SeedHeartbeat};
 use crate::{
     endpoints::{community_relay_base, public_origin, stun_host},
     fleet::{NodeState, topology::Role},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
 };
 use windshare_relay_access::descriptor::{
-    Envelope, PublicRelay, Purpose, VerificationError, json_array_bound,
+    Envelope, MAX_DESCRIPTOR_BYTES, PublicRelay, Purpose, VerificationError, json_array_bound,
 };
 
 /// Upper bound on official seeds queried per on-demand console sample to stay well
@@ -34,47 +35,19 @@ pub const STALE_SEED_SAMPLE_TIMEOUT_MS: u32 = 1_000;
 const BYTES_PER_MBPS: u64 = 125_000;
 const MAX_HINT_BYTES: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SeedHeartbeat {
-    Fresh,
-    Unreported,
-    Stale,
-}
-
-impl SeedHeartbeat {
-    pub const fn from_report(has_report: bool, stale: bool) -> Self {
-        if !has_report {
-            Self::Unreported
-        } else if stale {
-            Self::Stale
-        } else {
-            Self::Fresh
-        }
-    }
-
-    pub const fn sample_timeout_ms(self) -> u32 {
-        match self {
-            Self::Fresh | Self::Unreported => COMMUNITY_SAMPLE_TIMEOUT_MS,
-            Self::Stale => STALE_SEED_SAMPLE_TIMEOUT_MS,
-        }
-    }
-
-    const fn rank(self) -> u8 {
-        match self {
-            Self::Fresh => 0,
-            Self::Unreported => 1,
-            Self::Stale => 2,
-        }
+pub const fn sample_timeout_ms(heartbeat: SeedHeartbeat) -> u32 {
+    match heartbeat {
+        SeedHeartbeat::Fresh | SeedHeartbeat::Unreported => COMMUNITY_SAMPLE_TIMEOUT_MS,
+        SeedHeartbeat::Stale => STALE_SEED_SAMPLE_TIMEOUT_MS,
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeedCandidate {
-    pub alias: String,
-    pub relay: String,
-    pub state: NodeState,
-    pub heartbeat: SeedHeartbeat,
+const fn heartbeat_rank(heartbeat: SeedHeartbeat) -> u8 {
+    match heartbeat {
+        SeedHeartbeat::Fresh => 0,
+        SeedHeartbeat::Unreported => 1,
+        SeedHeartbeat::Stale => 2,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,9 +147,8 @@ pub fn select_seeds(candidates: &[SeedCandidate], sample_seed: u64) -> (Vec<Seed
         })
         .collect();
     ranked.sort_by(|(left, _, left_tie), (right, _, right_tie)| {
-        left.heartbeat
-            .rank()
-            .cmp(&right.heartbeat.rank())
+        heartbeat_rank(left.heartbeat)
+            .cmp(&heartbeat_rank(right.heartbeat))
             .then_with(|| seed_state_rank(left.state).cmp(&seed_state_rank(right.state)))
             .then_with(|| left_tie.cmp(right_tie))
             .then_with(|| left.alias.cmp(&right.alias))
@@ -268,22 +240,40 @@ fn inspect_envelope(envelope: &Envelope, now: u64) -> Result<ObservedPeer, &'sta
     })
 }
 
+fn envelope_cache_key(envelope: &Envelope) -> [u8; 32] {
+    Sha256::new()
+        .chain_update([envelope.version])
+        .chain_update(
+            u64::try_from(envelope.descriptor.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        )
+        .chain_update(envelope.descriptor.as_bytes())
+        .chain_update(
+            u64::try_from(envelope.signature.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        )
+        .chain_update(envelope.signature.as_bytes())
+        .finalize()
+        .into()
+}
+
 /// Request-scoped memoization for identical signed Gossip envelopes returned by
 /// multiple official seeds so `wasm32` Ed25519 verification runs once per distinct envelope.
 #[derive(Default)]
 struct VerificationCache {
-    entries: BTreeMap<(u8, String, String), Result<ObservedPeer, &'static str>>,
+    entries: BTreeMap<[u8; 32], Result<ObservedPeer, &'static str>>,
     verifications: usize,
     hits: usize,
 }
 
 impl VerificationCache {
     fn inspect(&mut self, envelope: &Envelope, now: u64) -> Result<ObservedPeer, &'static str> {
-        let key = (
-            envelope.version,
-            envelope.descriptor.clone(),
-            envelope.signature.clone(),
-        );
+        if envelope.encoded_len() > MAX_DESCRIPTOR_BYTES {
+            return Err(VerificationError::OversizedEnvelope.reason());
+        }
+        let key = envelope_cache_key(envelope);
         if let Some(cached) = self.entries.get(&key) {
             self.hits += 1;
             return cached.clone();
@@ -348,12 +338,12 @@ fn evaluate_seed_payload(
         return failed_seed(alias, SeedStatus::InvalidResponse);
     };
     if envelopes.len() > MAX_SAMPLE_PEERS {
-        return SeedObservation {
-            alias,
-            status: SeedStatus::InvalidResponse,
-            valid_count: 0,
-            rejected_count: envelopes.len(),
-        };
+        tracing::debug!(
+            event = "community_sample_oversized",
+            seed = %alias,
+            count = envelopes.len()
+        );
+        return failed_seed(alias, SeedStatus::InvalidResponse);
     }
     let mut valid_count = 0;
     let mut rejected_count = 0;

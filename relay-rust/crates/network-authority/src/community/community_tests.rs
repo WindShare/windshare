@@ -172,15 +172,15 @@ fn select_seeds_ranks_healthy_active_first_bounds_count_and_varies_with_seed() {
 #[test]
 fn stale_seeds_use_tighter_sample_timeout_than_healthy_seeds() {
     assert_eq!(
-        SeedHeartbeat::Fresh.sample_timeout_ms(),
+        sample_timeout_ms(SeedHeartbeat::Fresh),
         COMMUNITY_SAMPLE_TIMEOUT_MS
     );
     assert_eq!(
-        SeedHeartbeat::Unreported.sample_timeout_ms(),
+        sample_timeout_ms(SeedHeartbeat::Unreported),
         COMMUNITY_SAMPLE_TIMEOUT_MS
     );
     assert_eq!(
-        SeedHeartbeat::Stale.sample_timeout_ms(),
+        sample_timeout_ms(SeedHeartbeat::Stale),
         STALE_SEED_SAMPLE_TIMEOUT_MS
     );
     const {
@@ -385,8 +385,11 @@ fn aggregate_rejects_live_domain_official_expired_nonpublic_and_invalid_samples(
     assert_eq!(snapshot.seeds[0].valid_count, 0);
     assert_eq!(snapshot.seeds[0].rejected_count, 8);
     assert_eq!(snapshot.seeds[1].status, SeedStatus::InvalidResponse);
+    assert_eq!(snapshot.seeds[1].rejected_count, 0);
     assert_eq!(snapshot.seeds[2].status, SeedStatus::InvalidResponse);
+    assert_eq!(snapshot.seeds[2].rejected_count, 0);
     assert_eq!(snapshot.seeds[3].status, SeedStatus::InvalidResponse);
+    assert_eq!(snapshot.seeds[3].rejected_count, 0);
 }
 
 #[test]
@@ -444,7 +447,12 @@ fn aggregate_keys_by_node_key_so_rotations_and_duplicate_seed_entries_stay_consi
 fn aggregate_caches_identical_signed_envelopes_across_seeds() {
     let shared_valid = signed_gossip(40, "wss://shared.example/v2/ws", Purpose::Gossip, |_| {});
     let shared_invalid = signed_gossip(41, "wss://live.example/v2/ws", Purpose::Live, |_| {});
-    let batch = serde_json::to_vec(&vec![&shared_valid, &shared_invalid]).unwrap();
+    let oversized = json!({
+        "version": DESCRIPTOR_VERSION,
+        "descriptor": "A".repeat(MAX_DESCRIPTOR_BYTES),
+        "signature": "B".repeat(86),
+    });
+    let batch = serde_json::to_vec(&vec![&shared_valid, &shared_invalid, &oversized]).unwrap();
 
     let samples: Vec<SeedSample> = (0..MAX_SEED_QUERIES)
         .map(|index| SeedSample {
@@ -457,7 +465,8 @@ fn aggregate_caches_identical_signed_envelopes_across_seeds() {
         .collect();
 
     let (snapshot, verifications, hits) = aggregate_with_stats(samples, MAX_SEED_QUERIES, NOW);
-    // Two distinct envelopes across 12 seeds verify exactly twice and reuse 22 cached outcomes.
+    // Two distinct in-bounds envelopes across 12 seeds verify twice and reuse 22 cached outcomes;
+    // oversized envelopes short-circuit before hashing or entering the verification cache.
     assert_eq!(verifications, 2);
     assert_eq!(hits, (MAX_SEED_QUERIES - 1) * 2);
     assert_eq!(snapshot.peers.len(), 1);
@@ -466,6 +475,6 @@ fn aggregate_caches_identical_signed_envelopes_across_seeds() {
         snapshot
             .seeds
             .iter()
-            .all(|seed| seed.valid_count == 1 && seed.rejected_count == 1)
+            .all(|seed| seed.valid_count == 1 && seed.rejected_count == 2)
     );
 }

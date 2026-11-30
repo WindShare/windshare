@@ -25,6 +25,44 @@ pub enum Zone {
     Cn,
 }
 
+impl Zone {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "global" => Some(Self::Global),
+            "cn" => Some(Self::Cn),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedHeartbeat {
+    Fresh,
+    Unreported,
+    Stale,
+}
+
+impl SeedHeartbeat {
+    pub const fn from_report(has_report: bool, stale: bool) -> Self {
+        if !has_report {
+            Self::Unreported
+        } else if stale {
+            Self::Stale
+        } else {
+            Self::Fresh
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedCandidate {
+    pub alias: String,
+    pub relay: String,
+    pub state: NodeState,
+    pub heartbeat: SeedHeartbeat,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Node {
     pub key: [u8; 32],
@@ -180,7 +218,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
     ///
     /// # Errors
     /// Requires a live administrator session and readable node records.
-    pub fn community_seeds(&self, session: &str) -> Result<Vec<crate::community::SeedCandidate>> {
+    pub fn community_seeds(&self, session: &str) -> Result<Vec<SeedCandidate>> {
         self.require_admin(session)?;
         let now = self.environment.now();
         let mut nodes = Vec::new();
@@ -202,14 +240,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 .transpose()?;
             let stale = reported_at
                 .is_some_and(|reported| now.saturating_sub(reported) > REPORT_STALE_SECONDS);
-            seeds.push(crate::community::SeedCandidate {
+            seeds.push(SeedCandidate {
                 alias: node.spec.alias,
                 relay: node.spec.relay,
                 state: node.state,
-                heartbeat: crate::community::SeedHeartbeat::from_report(
-                    reported_at.is_some(),
-                    stale,
-                ),
+                heartbeat: SeedHeartbeat::from_report(reported_at.is_some(), stale),
             });
         }
         tracing::debug!(

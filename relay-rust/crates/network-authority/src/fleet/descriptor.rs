@@ -204,14 +204,8 @@ pub fn inspect(
     let origin = public_origin(origin)
         .map_err(|_| DescriptorError::new(DiscoveryFailure::InvalidUrl, "invalid public origin"))?;
     let value = decode_verified(bytes, now)?;
-    let zone = match value.zone.as_str() {
-        "global" => Zone::Global,
-        "cn" => Zone::Cn,
-        _ => return Err(DescriptorError::invalid("unsupported descriptor zone")),
-    };
-    if value.region.trim().is_empty() {
-        return Err(DescriptorError::invalid("missing descriptor region"));
-    }
+    let zone = Zone::parse(&value.zone)
+        .ok_or_else(|| DescriptorError::invalid("unsupported descriptor zone"))?;
     validate_endpoint(&origin, &value)?;
     if !matches_authority(value.authority.as_ref(), issuer, authority_origins) {
         return Err(DescriptorError::new(

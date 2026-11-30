@@ -31,11 +31,10 @@ function mergeNodeEntries(current: NodeDetails[], received: NodeDetails[]) {
   return [...byKey.values()]
 }
 
-function WorkspaceRefreshAction({ busy, idleLabel, onRefresh }: {
-  busy: boolean; idleLabel: string; onRefresh: () => Promise<void>
+function WorkspaceRefreshAction({ busy, idleLabel, busyLabel, onRefresh }: {
+  busy: boolean; idleLabel: string; busyLabel: string; onRefresh: () => Promise<void>
 }) {
-  const t = useCopy(networkCopy)
-  const label = busy ? t.refreshing : idleLabel
+  const label = busy ? busyLabel : idleLabel
   return <button type="button" className="quiet" onClick={() => { void onRefresh() }} disabled={busy}
     aria-label={label} title={label}>
     <Icon name={busy ? 'loader' : 'refresh'} size={16} /><span className="action-text">{label}</span>
@@ -111,8 +110,8 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     view = <Nodes page={snapshot.node_page} directory={directory} loading={refreshing} loadMore={loadMoreNodes} />
   }
   const refreshAction = community
-    ? <WorkspaceRefreshAction busy={communityResource.busy} idleLabel={t.resample} onRefresh={communityResource.reload} />
-    : <WorkspaceRefreshAction busy={refreshing} idleLabel={t.refreshSnapshot} onRefresh={refreshCurrent} />
+    ? <WorkspaceRefreshAction busy={communityResource.busy} idleLabel={t.resample} busyLabel={t.sampling} onRefresh={communityResource.reload} />
+    : <WorkspaceRefreshAction busy={refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
       { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !reports && !policy && !accounts },
