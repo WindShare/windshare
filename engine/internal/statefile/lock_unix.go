@@ -4,6 +4,7 @@ package statefile
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -14,7 +15,10 @@ func tryConfigurationLock(file *os.File) (bool, error) {
 	if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, &fs.PathError{Op: "lock", Path: file.Name(), Err: err}
+	}
+	return true, nil
 }
 
 func releaseConfigurationLock(file *os.File) {

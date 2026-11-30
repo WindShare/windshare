@@ -127,7 +127,7 @@ func (runner Runner) reportReadError(log *slog.Logger, err error) command.ExitCo
 func (runner Runner) reportSaveError(log *slog.Logger, err error) command.ExitCode {
 	if errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
 		log.Info("failed", "stage", "save", "reason", "empty_config_path")
-		runner.writeLine("config import: %s", err)
+		runner.writeLine("config import: %s", relayconfig.ErrEmptyConfigFileEnv)
 		return command.ExitUsage
 	}
 	if diagnostic, ok := relayconfig.ValidationDiagnostic(err); ok {
@@ -135,9 +135,14 @@ func (runner Runner) reportSaveError(log *slog.Logger, err error) command.ExitCo
 		runner.writeLine("config import: %s", diagnostic)
 		return command.ExitUsage
 	}
-	log.Info("failed", "stage", "save", "reason", "write_failed")
+	usage := relayconfig.IsUsageError(err)
+	reason := "write_failed"
+	if usage {
+		reason = "invalid_configuration"
+	}
+	log.Info("failed", "stage", "save", "reason", reason)
 	runner.writeLine("config import: %s", relayconfig.FormatSaveError(err))
-	if relayconfig.IsUsageError(err) {
+	if usage {
 		return command.ExitUsage
 	}
 	return command.ExitFailure

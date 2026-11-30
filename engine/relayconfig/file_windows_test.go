@@ -5,6 +5,7 @@ package relayconfig
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -67,8 +68,12 @@ func TestWindowsFailedReplacementPreservesPreviousConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(handle)
-	if err := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://replacement.example"}}}); err == nil {
+	saveErr := Save(Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://replacement.example"}}})
+	if saveErr == nil {
 		t.Fatal("replacement of a locked destination succeeded")
+	}
+	if desc, ok := DescribeError(saveErr); !ok || desc.Op != OpSave || !strings.Contains(saveErr.Error(), "rename ") {
+		t.Fatalf("locked Windows replacement lost structured save diagnostic: desc=%+v ok=%v err=%q", desc, ok, saveErr.Error())
 	}
 	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
 		t.Fatal("failed commit changed the prior configuration:", err)

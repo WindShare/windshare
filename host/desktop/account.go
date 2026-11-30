@@ -149,7 +149,9 @@ func (a *Application) syncAccountLocked() <-chan struct{} {
 	}
 	view.ConfigFailure = nil
 	if status.State == account.StorageError && status.StorageErr != nil {
-		view.ConfigFailure = configFailure(string(blockingSettingsUnavailable), status.StorageErr)
+		// Project only genuine sharing-configuration errors (such as empty
+		// WINDSHARE_CONFIG_FILE), never local .account.json storage PathErrors.
+		view.ConfigFailure = configFailure("account_storage_error", status.StorageErr)
 	}
 	a.accountView = &view
 	return changed

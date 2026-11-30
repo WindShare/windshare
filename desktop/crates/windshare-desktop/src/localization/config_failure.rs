@@ -434,18 +434,6 @@ impl Language {
             (Self::SimplifiedChinese, ConfigFailureReason::InvalidRelayMetadataUrl) => {
                 Some("包含无效的中转管理后台或接收网页地址。".into())
             }
-            (Self::English, ConfigFailureReason::EnrolledRelayIdentityChanged) => {
-                Some("The enrolled relay identity changed.".into())
-            }
-            (Self::SimplifiedChinese, ConfigFailureReason::EnrolledRelayIdentityChanged) => {
-                Some("已授权中转的身份标识发生了变化。".into())
-            }
-            (Self::English, ConfigFailureReason::ProfileLimitReached) => {
-                Some("The saved relay profile limit has been reached.".into())
-            }
-            (Self::SimplifiedChinese, ConfigFailureReason::ProfileLimitReached) => {
-                Some("已保存的中转配置数量达到上限。".into())
-            }
             (Self::English, ConfigFailureReason::DiskFull) => Some("Not enough disk space.".into()),
             (Self::SimplifiedChinese, ConfigFailureReason::DiskFull) => {
                 Some("磁盘空间不足。".into())

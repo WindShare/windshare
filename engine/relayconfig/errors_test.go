@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/windshare/windshare/engine/internal/statefile"
@@ -134,6 +135,14 @@ func TestLoadAndSaveDiagnosticsPreserveOpKindOriginPathAndSafety(t *testing.T) {
 			wantUsage: false,
 			wantIs:    []error{statefile.ErrNotRegularFile},
 			wantText:  []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", directory, "path must be a regular file"},
+		},
+		{
+			name:      "configured path parent is a regular file",
+			envPath:   filepath.Join(parentFile, "config.json"),
+			wantKind:  FailureNotDirectory,
+			wantUsage: false,
+			wantIs:    []error{statefile.ErrParentNotDirectory},
+			wantText:  []string{"cannot load sharing configuration from " + ConfigFileEnvironment + ":", filepath.Join(parentFile, "config.json"), "parent path is not a directory"},
 		},
 		{
 			name:       "invalid bootstrap node names configured file and structured reason",
@@ -290,6 +299,57 @@ func TestLoadAndSaveDiagnosticsPreserveOpKindOriginPathAndSafety(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "edit ") {
 			t.Fatalf("save oversized error should not tell caller to edit existing file: %q", err.Error())
+		}
+	})
+
+	t.Run("sidecar state file blocking commit points at failing sidecar path", func(t *testing.T) {
+		cfgPath := filepath.Join(root, "sidecar-blocked.json")
+		if err := os.WriteFile(statefile.StateDirectory(cfgPath), []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(ConfigFileEnvironment, cfgPath)
+		err := Save(Config{Profiles: []relayprofile.Candidate{{
+			PublicURL: "https://native.example",
+			AccessKey: "owner-key",
+			Role:      relayprofile.Owner,
+			Node:      relayprofile.NodeIdentity{Platform: "native", NodeKey: "test-node"},
+		}}})
+		desc, ok := DescribeError(err)
+		if !ok || desc.Op != OpSave || desc.Kind != FailureNotDirectory || !errors.Is(err, statefile.ErrParentNotDirectory) {
+			t.Fatalf("Save(sidecar blocked) = %v (desc=%+v ok=%v)", err, desc, ok)
+		}
+		if desc.TargetPath() == cfgPath || !strings.Contains(desc.TargetPath(), statefile.StateDirectory(cfgPath)) {
+			t.Fatalf("sidecar parent error misattributed to config.json: target=%q user=%q", desc.TargetPath(), desc.UserPath())
+		}
+	})
+
+	t.Run("link error and bare errno preserve kind reason and CLI cause", func(t *testing.T) {
+		renamePerm := wrapConfigError("/tmp/cfg.json", OriginDefault, OpSave, &os.LinkError{
+			Op: "rename", Old: "/tmp/.state-abc", New: "/tmp/cfg.json", Err: fs.ErrPermission,
+		})
+		desc, ok := DescribeError(renamePerm)
+		if !ok || desc.Op != OpSave || desc.Kind != FailurePermission {
+			t.Fatalf("LinkError(permission) desc = (%+v, %v), want OpSave FailurePermission", desc, ok)
+		}
+		if got := FormatSaveError(renamePerm); !strings.Contains(got, "rename") || !strings.Contains(got, fs.ErrPermission.Error()) {
+			t.Fatalf("LinkError(permission) CLI text lost op or cause: %q", got)
+		}
+
+		bareErrno := wrapConfigError("/tmp/cfg.json", OriginDefault, OpSave, syscall.EACCES)
+		desc, ok = DescribeError(bareErrno)
+		if !ok || desc.Kind != FailurePermission {
+			t.Fatalf("bare EACCES desc = (%+v, %v), want FailurePermission", desc, ok)
+		}
+		if got := FormatSaveError(bareErrno); !strings.Contains(got, syscall.EACCES.Error()) {
+			t.Fatalf("bare EACCES CLI text lost errno cause: %q", got)
+		}
+	})
+
+	t.Run("FormatSaveError preserves OpLoad on existing load ConfigError", func(t *testing.T) {
+		loadErr := wrapConfigError(hashCorrupt, OriginEnvironment, OpLoad, ErrConfig)
+		got := FormatSaveError(loadErr)
+		if !strings.Contains(got, hashCorrupt) || !strings.Contains(got, "edit ") {
+			t.Fatalf("FormatSaveError clobbered OpLoad on ConfigError: %q", got)
 		}
 	})
 }

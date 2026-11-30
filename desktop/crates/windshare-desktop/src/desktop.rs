@@ -496,11 +496,15 @@ impl Desktop {
                             .when_some(self.account_notice(theme, cx), |el, notice| {
                                 el.child(notice)
                             })
-                            .when_some(self.runtime.notice(cx), |el, error| {
-                                el.child(theme.card().p(px(18.)).child(
-                                    theme.label(error, 15.).text_color(Tone::Rose.text(theme)),
-                                ))
-                            })
+                            .when_some(
+                                self.runtime
+                                    .notice(self.settings_rendered_config_failure(active, cx), cx),
+                                |el, error| {
+                                    el.child(theme.card().p(px(18.)).child(
+                                        theme.label(error, 15.).text_color(Tone::Rose.text(theme)),
+                                    ))
+                                },
+                            )
                             .child(self.settings_section_body(theme, active, compact, cx)),
                     ),
             )
@@ -560,16 +564,64 @@ impl Desktop {
                         .when_some(self.account_notice(theme, cx), |el, notice| {
                             el.child(notice)
                         })
-                        .when_some(self.runtime.notice(cx), |el, error| {
-                            el.child(
-                                theme.card().p(px(18.)).child(
+                        .when_some(
+                            self.runtime
+                                .notice(self.workspace_rendered_config_failure(cx), cx),
+                            |el, error| {
+                                el.child(theme.card().p(px(18.)).child(
                                     theme.label(error, 15.).text_color(Tone::Rose.text(theme)),
-                                ),
-                            )
-                        })
+                                ))
+                            },
+                        )
                         .child(content),
                 ),
         )
+    }
+
+    fn settings_rendered_config_failure<'a>(
+        &'a self,
+        active: SettingsSection,
+        cx: &'a App,
+    ) -> Option<&'a windshare_host::ConfigFailure> {
+        if active != SettingsSection::Account {
+            return None;
+        }
+        self.account_view(cx)
+            .filter(|view| view.status.state == windshare_host::AccountState::StorageError)
+            .and_then(|view| view.config_failure.as_deref())
+    }
+
+    fn workspace_rendered_config_failure<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> Option<&'a windshare_host::ConfigFailure> {
+        if self.page != Page::Share {
+            return None;
+        }
+        let ShareFlow::Running(run) = self.share_flow else {
+            return None;
+        };
+        let share = self.shares.iter().find(|share| share.id == run.share_id)?;
+        if let crate::model::ShareSource::Native { operation_id } = &share.source
+            && self.has_setup_return(operation_id, cx)
+        {
+            return None;
+        }
+        match &share.state {
+            crate::model::ShareState::AwaitingConfiguration {
+                blocking,
+                error: Some(crate::model::ShareError::Config(config)),
+            } if blocking.recovery == windshare_host::RecoveryAction::RepairSettings => {
+                Some(config)
+            }
+            crate::model::ShareState::AwaitingAuthorization(
+                windshare_host::ShareAuthorization::Official,
+            ) => self
+                .account_view(cx)
+                .filter(|view| view.status.state == windshare_host::AccountState::StorageError)
+                .and_then(|view| view.config_failure.as_deref()),
+            _ => None,
+        }
     }
 }
 impl Render for Desktop {

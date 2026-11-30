@@ -48,8 +48,6 @@ pub enum ConfigFailureReason {
     TooManyBootstrapNodes,
     InvalidBootstrapNode,
     InvalidRelayMetadataUrl,
-    EnrolledRelayIdentityChanged,
-    ProfileLimitReached,
     DiskFull,
     ReadOnlyFilesystem,
     FileInUse,

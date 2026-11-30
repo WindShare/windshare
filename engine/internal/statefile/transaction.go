@@ -55,8 +55,18 @@ func Read(ctx context.Context, path string, action func(*Transaction) error) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := os.Stat(filepath.Join(StateDirectory(path), commitName)); errors.Is(err, os.ErrNotExist) {
+	commitPath := filepath.Join(StateDirectory(path), commitName)
+	if _, err := os.Stat(commitPath); errors.Is(err, os.ErrNotExist) {
 		return action(&Transaction{path: path})
+	} else if err != nil {
+		if parentNotDirectory(path) {
+			return &fs.PathError{Op: "read", Path: path, Err: ErrParentNotDirectory}
+		}
+		// If only the .state sidecar path is not a directory, no pending commit
+		// exists; match Windows by letting lock-free Settings reads proceed.
+		if parentNotDirectory(commitPath) {
+			return action(&Transaction{path: path})
+		}
 	}
 	return Transact(ctx, path, func(tx *Transaction) error {
 		return action(&Transaction{path: tx.path})
@@ -113,6 +123,9 @@ func (tx *Transaction) Read(name string) ([]byte, error) {
 	}
 	file, err := os.Open(path)
 	if err != nil {
+		if parentNotDirectory(path) {
+			return nil, &fs.PathError{Op: "read", Path: path, Err: ErrParentNotDirectory}
+		}
 		return nil, err
 	}
 	defer file.Close()

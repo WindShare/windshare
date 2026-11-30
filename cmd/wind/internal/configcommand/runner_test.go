@@ -175,6 +175,23 @@ func TestImportSurfacesSpecificValidationAndDestinationDiagnostics(t *testing.T)
 		t.Fatalf("save failure lost destination diagnostic: %q", got)
 	}
 	assertPrivateOutput(t, output.String())
+
+	// Wrapped ErrEmptyConfigFileEnv must not leak outer wrapper text.
+	output.Reset()
+	wrappedEmptyRunner := Runner{
+		Input:  strings.NewReader(importedConfiguration),
+		Output: bufferLines{buffer: &output},
+		Save: func(relayconfig.Config) error {
+			return fmt.Errorf("secret-canary: %w", relayconfig.ErrEmptyConfigFileEnv)
+		},
+	}
+	if code := wrappedEmptyRunner.Run(context.Background(), []string{"import", "-"}); code != command.ExitUsage {
+		t.Fatalf("wrapped empty env exit=%v, want ExitUsage", code)
+	}
+	if !strings.Contains(output.String(), relayconfig.ConfigFileEnvironment+" is set but empty") {
+		t.Fatalf("wrapped empty env lost diagnostic: %q", output.String())
+	}
+	assertPrivateOutput(t, output.String())
 }
 
 func TestImportParsePreservesFrontendValidationCause(t *testing.T) {

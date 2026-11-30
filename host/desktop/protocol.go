@@ -187,7 +187,7 @@ func configFailure(code string, err error) *ConfigFailure {
 		return nil
 	}
 	// Only project saved-configuration file access errors into ConfigFailure so
-	// interactive relay/frontend form validation errors stay distinct.
+	// interactive relay/frontend form validation and local account file errors stay distinct.
 	if !errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) && code != string(blockingSettingsUnavailable) {
 		if _, ok := errors.AsType[*relayconfig.ConfigError](err); !ok {
 			return nil

@@ -160,28 +160,22 @@ impl Runtime {
         }
     }
 
-    pub fn notice(&self, cx: &App) -> Option<String> {
+    pub fn notice(
+        &self,
+        rendered_config: Option<&windshare_host::ConfigFailure>,
+        cx: &App,
+    ) -> Option<String> {
         let Self::Native(session) = self else {
             return None;
         };
-        let locale = language(cx);
         let model = session.model(cx);
-        session
-            .error
-            .clone()
-            .or_else(|| {
-                model
-                    .command_error
-                    .as_ref()
-                    .map(|error| locale.failure_message(error))
-            })
-            .or_else(|| {
-                if let Connection::Closed(Err(error)) = &model.connection {
-                    Some(error.clone())
-                } else {
-                    None
-                }
-            })
+        select_runtime_notice(
+            session.error.as_deref(),
+            model.command_error.as_ref(),
+            &model.connection,
+            rendered_config,
+            language(cx),
+        )
     }
 
     pub fn setup_cancellation_error(&self, cx: &App) -> Option<String> {
@@ -441,3 +435,34 @@ impl Desktop {
         }
     }
 }
+
+fn select_runtime_notice(
+    session_error: Option<&str>,
+    command_error: Option<&windshare_host::Failure>,
+    connection: &Connection,
+    rendered_config: Option<&windshare_host::ConfigFailure>,
+    locale: crate::localization::Language,
+) -> Option<String> {
+    if let Some(error) = session_error {
+        return Some(error.to_owned());
+    }
+    if let Some(error) = command_error {
+        // Suppress the global command banner when the active page card already
+        // renders the exact same ConfigFailure (for example, EmptyEnvPath on
+        // Official Account settings or a blocked share card).
+        let duplicated =
+            rendered_config.is_some() && error.config_failure.as_deref() == rendered_config;
+        if !duplicated {
+            return Some(locale.failure_message(error));
+        }
+    }
+    if let Connection::Closed(Err(error)) = connection {
+        Some(error.clone())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

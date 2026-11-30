@@ -256,6 +256,29 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 		t.Fatalf("empty env AccountView = %+v, want empty_env_path ConfigFailure", view)
 	}
 
+	// Local .account.json storage failures (including .lock PathErrors) must
+	// never be misclassified as sharing-configuration ConfigFailure entries.
+	localAccountErr := fmt.Errorf("%w: %w", account.ErrUnreadableState, &fs.PathError{
+		Op: "open", Path: "/tmp/windshare/config.json.account.json.lock", Err: fs.ErrPermission,
+	})
+	localAccountApp := newApplication("account-local-file", dependencies{
+		accounts: &controlledAccount{
+			changed: make(chan struct{}),
+			status: account.Snapshot{
+				State:      account.StorageError,
+				Reason:     localAccountErr.Error(),
+				StorageErr: localAccountErr,
+			},
+		},
+		load:  func() (relayconfig.Config, error) { return configured(), nil },
+		log:   func(string, any) {},
+		close: func(context.Context) error { return nil },
+	})
+	t.Cleanup(func() { _ = localAccountApp.close() })
+	if view := localAccountApp.snapshot().Account; view == nil || view.ConfigFailure != nil {
+		t.Fatalf("local .account.json failure wrongly projected ConfigFailure: %+v", view)
+	}
+
 	// Setup and setup-cancellation failures stay pure host failures.
 	setupApp := newApplication("setup-test", dependencies{
 		load:  func() (relayconfig.Config, error) { return configured(), nil },

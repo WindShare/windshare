@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -34,11 +35,17 @@ func Write(ctx context.Context, path string, data []byte) (err error) {
 		return err
 	}
 	if info, failure := os.Lstat(path); failure == nil && !info.Mode().IsRegular() {
-		return ErrNotRegularFile
+		return &fs.PathError{Op: "write", Path: path, Err: ErrNotRegularFile}
 	} else if failure != nil && !errors.Is(failure, os.ErrNotExist) {
+		if parentNotDirectory(path) {
+			return &fs.PathError{Op: "write", Path: path, Err: ErrParentNotDirectory}
+		}
 		return failure
 	}
 	if err := ensureDirectory(filepath.Dir(path)); err != nil {
+		if errors.Is(err, ErrParentNotDirectory) {
+			return &fs.PathError{Op: "write", Path: path, Err: err}
+		}
 		return err
 	}
 	staging := filepath.Join(filepath.Dir(path), stagingPrefix+rand.Text())
@@ -78,6 +85,9 @@ func WithLock(ctx context.Context, path string, action func() error) error {
 		return os.ErrInvalid
 	}
 	if err := ensureDirectory(filepath.Dir(path)); err != nil {
+		if errors.Is(err, ErrParentNotDirectory) {
+			return &fs.PathError{Op: "lock", Path: path, Err: err}
+		}
 		return err
 	}
 	// A stable inode keeps waiters on the same lock across process boundaries.
@@ -129,4 +139,25 @@ func ensureDirectory(path string) error {
 		return err
 	}
 	return syncDirectory(path)
+}
+
+// parentNotDirectory reports whether an existing ancestor of path is not a
+// directory (such as pfile/config.json where pfile is a regular file).
+// Only called on failed filesystem calls so ordinary reads do no extra stat I/O.
+func parentNotDirectory(path string) bool {
+	dir := filepath.Dir(path)
+	for {
+		info, err := os.Stat(dir)
+		if err == nil {
+			return !info.IsDir()
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		next := filepath.Dir(dir)
+		if next == dir {
+			return false
+		}
+		dir = next
+	}
 }

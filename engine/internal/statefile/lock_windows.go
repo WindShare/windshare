@@ -4,6 +4,7 @@ package statefile
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 
 	"golang.org/x/sys/windows"
@@ -15,7 +16,10 @@ func tryConfigurationLock(file *os.File) (bool, error) {
 	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, &fs.PathError{Op: "lock", Path: file.Name(), Err: err}
+	}
+	return true, nil
 }
 
 func releaseConfigurationLock(file *os.File) {
