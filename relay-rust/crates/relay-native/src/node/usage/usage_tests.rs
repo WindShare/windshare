@@ -594,7 +594,7 @@ async fn report_cycle_submits_usage_before_refreshing_entitlements() {
         now,
     );
 
-    let (versions, updates) = tokio::sync::watch::channel(0);
+    let (versions, updates) = tokio::sync::watch::channel(backoff::StatusSignal::default());
     reporter.run_report_cycle(&versions, now).await;
     server.abort();
 
@@ -605,7 +605,7 @@ async fn report_cycle_submits_usage_before_refreshing_entitlements() {
         reporter.node.access.class(attribution, now),
         (Class::Lowest, Some(Allowance::Spent))
     );
-    assert_eq!(*updates.borrow(), 3);
+    assert_eq!(updates.borrow().restriction_version, 3);
     let node = reporter.signing_key.verifying_key().to_bytes();
     assert!(store.next_usage_batch(issuer, node).unwrap().is_none());
 }
@@ -640,7 +640,7 @@ async fn report_cycle_still_refreshes_status_when_usage_retry_fails() {
         now,
     );
 
-    let (versions, updates) = tokio::sync::watch::channel(0);
+    let (versions, updates) = tokio::sync::watch::channel(backoff::StatusSignal::default());
     reporter.run_report_cycle(&versions, now).await;
     server.abort();
 
@@ -650,7 +650,7 @@ async fn report_cycle_still_refreshes_status_when_usage_retry_fails() {
         reporter.node.access.class(attribution, now),
         (Class::Standard, Some(Allowance::Available))
     );
-    assert_eq!(*updates.borrow(), 3);
+    assert_eq!(updates.borrow().restriction_version, 3);
     let node = reporter.signing_key.verifying_key().to_bytes();
     assert!(store.next_usage_batch(issuer, node).unwrap().is_some());
 }
@@ -681,7 +681,7 @@ async fn fresh_database_bootstraps_cursor_from_status_before_stamping_usage() {
         now,
     );
 
-    let (versions, _) = tokio::sync::watch::channel(0);
+    let (versions, _) = tokio::sync::watch::channel(backoff::StatusSignal::default());
     reporter.run_report_cycle(&versions, now).await;
     server.abort();
 

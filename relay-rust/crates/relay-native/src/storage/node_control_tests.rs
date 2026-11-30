@@ -112,8 +112,10 @@ fn next_usage_batch_uses_queue_index_and_preserves_fifo_order_across_clock_steps
         // Repeated pops before acknowledgement keep the exact stamped sequence and batch ID.
         let retry = db.next_usage_batch(ISSUER_A, NODE).unwrap().unwrap();
         assert_eq!(retry, next);
-        db.acknowledge_usage(ISSUER_A, next.slot, next.seq.get())
+        let has_more = db
+            .acknowledge_usage(ISSUER_A, next.slot, next.seq.get())
             .unwrap();
+        assert_eq!(has_more, expected_seq < 13);
     }
     assert!(db.next_usage_batch(ISSUER_A, NODE).unwrap().is_none());
 

@@ -272,7 +272,7 @@ impl Database {
         issuer: Issuer,
         slot: i64,
         acknowledged_seq: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut connection = self
             .0
             .connection
@@ -284,9 +284,17 @@ impl Database {
             params![slot, issuer.as_slice()],
         )?;
         write_usage_cursor(&transaction, issuer, acknowledged_seq)?;
+        let has_more = transaction
+            .query_row(
+                "SELECT 1 FROM usage_outbox WHERE issuer=?1 LIMIT 1",
+                [issuer.as_slice()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
         transaction.commit()?;
         drop(connection);
-        Ok(())
+        Ok(has_more)
     }
 }
 
