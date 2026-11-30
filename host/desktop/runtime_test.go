@@ -22,7 +22,8 @@ import (
 func TestHostReadinessAndJoinedShutdownAreIndependentOfConfiguration(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("WINDSHARE_CONFIG", filepath.Join(t.TempDir(), "missing-settings.json"))
+	missingConfig := filepath.Join(t.TempDir(), "missing-settings.json")
+	t.Setenv("WINDSHARE_CONFIG", missingConfig)
 	t.Setenv("WINDSHARE_TRACE", "1")
 	host, err := Start(nil)
 	if err != nil {
@@ -36,7 +37,8 @@ func TestHostReadinessAndJoinedShutdownAreIndependentOfConfiguration(t *testing.
 	}
 	host.app.execute(createRequest())
 	view := awaitShare(t, host.app, "operation", func(s Share) bool { return s.State == AwaitingConfiguration })
-	if view.Error == nil || view.Error.Code != "settings_unavailable" || view.Error.EngineCode != "" {
+	if view.Error == nil || view.Error.Code != "settings_unavailable" || view.Error.EngineCode != "" ||
+		!strings.Contains(view.Error.Message, missingConfig) || !strings.Contains(view.Error.Message, relayconfig.PathEnvironment) {
 		t.Fatalf("missing configuration failure = %+v", view.Error)
 	}
 	if err := host.Close(); err != nil {

@@ -81,6 +81,8 @@ func TestImportFailureDoesNotSaveOrExposePrivateInput(t *testing.T) {
 		{name: "trailing document", args: []string{"import", "-"}, input: importedConfiguration + "{}", want: command.ExitUsage},
 		{name: "save failure", args: []string{"import", "-", "-v"}, input: importedConfiguration,
 			saveError: errors.New("secret-canary"), want: command.ExitFailure, saves: 1},
+		{name: "empty WINDSHARE_CONFIG destination", args: []string{"import", "-", "-v"}, input: importedConfiguration,
+			saveError: relayconfig.ErrEmptyPath, want: command.ExitUsage, saves: 1},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			var output bytes.Buffer

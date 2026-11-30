@@ -102,6 +102,11 @@ func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
 		return command.ExitFailure
 	}
 	if err := runner.Save(config); err != nil {
+		if errors.Is(err, relayconfig.ErrEmptyPath) {
+			log.Info("failed", "stage", "save", "reason", "empty_config_path")
+			runner.writeLine("config import: %s", err)
+			return command.ExitUsage
+		}
 		log.Info("failed", "stage", "save", "reason", "write_failed")
 		runner.writeLine("config import: cannot save configuration; check the user config directory or WINDSHARE_CONFIG")
 		return command.ExitFailure

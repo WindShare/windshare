@@ -83,36 +83,38 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	return loadPath(path, !explicit)
+	if explicit && path == "" {
+		return Config{}, ErrEmptyPath
+	}
+	return loadPath(path, explicit, !explicit)
 }
-func loadPath(path string, missingAllowed bool) (Config, error) {
+
+func loadPath(path string, explicit, missingAllowed bool) (Config, error) {
 	data, err := statefile.ReadSettings(context.Background(), path)
 	if missingAllowed && errors.Is(err, os.ErrNotExist) {
 		return emptyConfig(), nil
 	}
 	if err != nil {
-		return Config{}, err
+		return Config{}, wrapLoadError(path, explicit, mapReadError(err))
 	}
-	return decodeSaved(path, data)
+	return decodeSaved(path, explicit, data)
 }
 
-func decodeSaved(path string, data []byte) (Config, error) {
+func decodeSaved(path string, explicit bool, data []byte) (Config, error) {
 	config, err := Decode(bytes.NewReader(data))
-	if errors.Is(err, ErrRepeatedMember) || errors.Is(err, ErrRelayURL) {
-		// Report the file used by this operation, including injected/relative paths.
-		// Editing through a read-modify-write cannot repair a rejected document.
-		if absolute, pathErr := filepath.Abs(path); pathErr == nil {
-			path = absolute
-		}
-		return Config{}, fmt.Errorf("%w; edit %+q and retry", err, path)
+	if err != nil {
+		return Config{}, wrapLoadError(path, explicit, err)
 	}
-	return config, err
+	return config, nil
 }
 
 func Decode(reader io.Reader) (Config, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, maxConfigBytes+1))
-	if err != nil || len(data) > maxConfigBytes {
+	if err != nil {
 		return Config{}, ErrConfig
+	}
+	if len(data) > maxConfigBytes {
+		return Config{}, configDiagnosticError{detail: maxConfigSizeDetail}
 	}
 	var disk document
 	if err := configjson.Decode(data, &disk); err != nil {
@@ -143,11 +145,11 @@ func (config Config) Validate() error {
 // HTTPS origin rules for both user configuration and embedded release manifests.
 func ValidateBootstrapNodes(nodes []string) error {
 	if len(nodes) > MaximumBootstrapNodes {
-		return fmt.Errorf("%w: too many bootstrap nodes", ErrConfig)
+		return configDiagnosticError{detail: "too many bootstrap nodes"}
 	}
 	for _, seed := range nodes {
 		if _, err := (publicdial.Policy{}).Origin(seed); err != nil {
-			return fmt.Errorf("%w: invalid bootstrap node", ErrConfig)
+			return configDiagnosticError{detail: "invalid bootstrap node"}
 		}
 	}
 	return nil
@@ -177,7 +179,7 @@ func (config Config) validateFields() error {
 		}
 		for _, page := range []string{profile.ConsoleURL, profile.OfferedFrontend} {
 			if page != "" && ValidateFrontURL(page) != nil {
-				return fmt.Errorf("%w: invalid relay management or frontend address", ErrConfig)
+				return configDiagnosticError{detail: "invalid relay management or frontend address"}
 			}
 		}
 		saved[endpoint.DialURL] = true
@@ -203,15 +205,13 @@ func (config Config) validateFields() error {
 type FileStore struct{ Path string }
 
 func (store FileStore) Load() (Config, error) {
-	if store.Path == "" {
-		path, _, err := configurationPath()
-		if err != nil {
-			return Config{}, err
-		}
-		return loadPath(path, true)
+	path, explicit, err := store.locationWithOrigin()
+	if err != nil {
+		return Config{}, err
 	}
-	return loadPath(store.Path, true)
+	return loadPath(path, explicit, true)
 }
+
 func (store FileStore) Save(config Config) error {
 	if err := config.Validate(); err != nil {
 		return err
@@ -219,11 +219,22 @@ func (store FileStore) Save(config Config) error {
 	return store.save(config)
 }
 
+func (store FileStore) locationWithOrigin() (path string, explicit bool, err error) {
+	if store.Path != "" {
+		return store.Path, false, nil
+	}
+	path, explicit, err = configurationPath()
+	if err != nil {
+		return "", false, err
+	}
+	if explicit && path == "" {
+		return "", true, ErrEmptyPath
+	}
+	return path, explicit, nil
+}
+
 // Location identifies the namespace shared by settings and durable setup commits.
 func (store FileStore) Location() (string, error) {
-	if store.Path != "" {
-		return store.Path, nil
-	}
-	path, _, err := configurationPath()
+	path, _, err := store.locationWithOrigin()
 	return path, err
 }

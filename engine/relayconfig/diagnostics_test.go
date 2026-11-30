@@ -3,7 +3,6 @@ package relayconfig
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,7 +81,7 @@ func TestSavedRelayAddressDiagnosticsIdentifyTheRepairFile(t *testing.T) {
 		if !errors.Is(err, ErrRelayURL) || !errors.Is(err, ErrConfig) {
 			t.Fatalf("saved address lost its error categories: %v", err)
 		}
-		for _, detail := range []string{fmt.Sprintf("%+q", filepath.Join(directory, store.Path)), "profiles[0].url", "relay.0x10"} {
+		for _, detail := range []string{filepath.Join(directory, store.Path), "profiles[0].url", "relay.0x10"} {
 			if !strings.Contains(err.Error(), detail) {
 				t.Errorf("repair detail %q missing: %v", detail, err)
 			}

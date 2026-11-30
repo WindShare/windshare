@@ -78,7 +78,7 @@ func (c Config) RefreshMetadata(p relayprofile.Candidate) (Config, error) {
 	if i := c.profileIndex(p.PublicURL); i >= 0 {
 		previous := c.Profiles[i]
 		if previous.Node.NodeKey != "" && p.Node.NodeKey != previous.Node.NodeKey && previous.AccessKey != "" {
-			return Config{}, fmt.Errorf("%w: enrolled relay identity changed", ErrConfig)
+			return Config{}, configDiagnosticError{detail: "enrolled relay identity changed"}
 		}
 		p.AccessKey, p.Role = previous.AccessKey, previous.Role
 	}
@@ -95,7 +95,7 @@ func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
 	c.Profiles = slices.Clone(c.Profiles)
 	if index < 0 {
 		if len(c.Profiles) >= MaximumProfiles {
-			return Config{}, fmt.Errorf("%w: limit of %d relay profiles reached", ErrConfig, MaximumProfiles)
+			return Config{}, configDiagnosticError{detail: fmt.Sprintf("limit of %d relay profiles reached", MaximumProfiles)}
 		}
 		c.Profiles = append(c.Profiles, p)
 		// Newly added profiles start enabled whenever a slot is available,

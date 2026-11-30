@@ -40,7 +40,7 @@ func encode(config Config) ([]byte, error) {
 	// Keep a document accepted at the input limit readable after serialization.
 	buffer.Truncate(buffer.Len() - 1)
 	if buffer.Len() > maxConfigBytes {
-		return nil, ErrConfig
+		return nil, configDiagnosticError{detail: maxConfigSizeDetail}
 	}
 	return buffer.Bytes(), nil
 }

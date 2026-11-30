@@ -23,12 +23,12 @@ func (config Config) SettingsRevision() string {
 // its callback; setup commits use the same storage transaction boundary.
 func (store FileStore) Update(ctx context.Context, change func(*Config) error) (Config, error) {
 	var committed Config
-	path, err := store.Location()
+	path, explicit, err := store.locationWithOrigin()
 	if err != nil {
 		return committed, err
 	}
 	err = statefile.Transact(ctx, path, func(tx *statefile.Transaction) error {
-		current, err := ReadSettings(tx)
+		current, err := readSettings(tx, explicit)
 		if err != nil {
 			return err
 		}
@@ -71,12 +71,16 @@ func (store FileStore) save(config Config) error {
 
 // ReadSettings lets the setup store observe settings under the shared commit lock.
 func ReadSettings(tx *statefile.Transaction) (Config, error) {
+	return readSettings(tx, false)
+}
+
+func readSettings(tx *statefile.Transaction, explicit bool) (Config, error) {
 	data, err := tx.Read(statefile.Settings)
 	if errors.Is(err, os.ErrNotExist) {
 		return emptyConfig(), nil
 	}
 	if err != nil {
-		return Config{}, err
+		return Config{}, wrapLoadError(tx.SettingsPath(), explicit, mapReadError(err))
 	}
-	return decodeSaved(tx.SettingsPath(), data)
+	return decodeSaved(tx.SettingsPath(), explicit, data)
 }
