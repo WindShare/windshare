@@ -95,8 +95,58 @@ else:
     with env_file.open("x") as out:
         out.write(env)
 PY
+repo_root=$(CDPATH='' cd -- "$bundle/../.." && pwd -P)
+build_release=""
+build_commit=""
+build_dirty=""
+if command -v git >/dev/null 2>&1; then
+    # Require the checkout root itself to be the Git toplevel so extracted source
+    # archives nested inside an unrelated Git repo never inherit outer history.
+    git_top=$(git -C "$repo_root" rev-parse --show-toplevel 2>/dev/null || true)
+    if [ -n "$git_top" ] && [ "$(CDPATH='' cd -- "$git_top" && pwd -P)" = "$repo_root" ]; then
+        head_commit=$(git -C "$repo_root" rev-parse --verify HEAD 2>/dev/null || true)
+        if printf '%s\n' "$head_commit" | grep -Eq '^[0-9a-f]{40}$'; then
+            if status_out=$(git -C "$repo_root" status --porcelain=v1 --untracked-files=all -- relay-rust deploy/wsrelay/Dockerfile 2>/dev/null); then
+                if [ -n "$status_out" ]; then
+                    build_dirty="true"
+                else
+                    build_dirty="false"
+                    build_release=$(git -C "$repo_root" tag --points-at HEAD 2>/dev/null | python3 -c '
+import re, sys
+tags = [
+    tag for tag in (line.strip() for line in sys.stdin)
+    if len(tag) <= 64
+    and re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag)
+    and all(int(part) <= (1 << 64) - 1 for part in tag[1:].split("."))
+]
+if len(tags) == 1:
+    print(tags[0])
+' || true)
+                fi
+                if [ -n "$build_release" ]; then
+                    build_commit="$head_commit"
+                else
+                    # Scope untagged builds to the latest commit touching relay build
+                    # inputs so unrelated monorepo commits keep Docker cache warm and
+                    # avoid restarting a live relay container on rerun.
+                    relay_commit=$(git -C "$repo_root" log -n 1 --format=%H -- relay-rust deploy/wsrelay/Dockerfile 2>/dev/null || true)
+                    if printf '%s\n' "$relay_commit" | grep -Eq '^[0-9a-f]{40}$'; then
+                        build_commit="$relay_commit"
+                    else
+                        build_commit="$head_commit"
+                    fi
+                fi
+            fi
+        fi
+    fi
+fi
 compose() { docker compose --env-file "$instance/.env" -f "$bundle/compose.yaml" "$@"; }
-compose up --build -d
+(
+    export WINDSHARE_BUILD_RELEASE="$build_release"
+    export WINDSHARE_BUILD_COMMIT="$build_commit"
+    export WINDSHARE_BUILD_DIRTY="$build_dirty"
+    compose up --build -d
+)
 python3 - "$instance/node.json" "$instance/.env" "$bundle/compose.yaml" <<'PY'
 import http.client
 import json

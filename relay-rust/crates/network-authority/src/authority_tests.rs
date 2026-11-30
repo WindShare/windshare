@@ -333,6 +333,7 @@ fn status_batch(
         created_at: authority.environment.now(),
         body: ReportBody::Status {
             resident_accounts: vec![account],
+            build: None,
             load: Load {
                 relay_budget: None,
                 applied_policy_version: 0,
@@ -815,6 +816,7 @@ fn usage_report_rejects_invalid_monthly_relay_budget() {
             created_at: authority.environment.now(),
             body: ReportBody::Status {
                 resident_accounts: vec![],
+                build: None,
                 load: Load {
                     relay_budget: Some(budget),
                     applied_policy_version: 0,

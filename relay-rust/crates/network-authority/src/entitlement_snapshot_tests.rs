@@ -15,6 +15,7 @@ fn signed_status_for(
         created_at: authority.environment.now,
         body: ReportBody::Status {
             resident_accounts,
+            build: None,
             load: Load {
                 relay_budget: None,
                 applied_policy_version: 0,

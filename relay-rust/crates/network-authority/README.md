@@ -58,9 +58,9 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Drain** stops fresh relay registrations while existing shares can resume and accept receivers. **Disable** withdraws all advertised services. **Remove** retires a disabled node and retains its policy version and permanent alias. Disable and removal require a fresh confirmation of the current policy and zero resident shares, or an explicit early cutoff. Activate can restore a Canary, draining or disabled node. STUN-only nodes always refuse new relay registrations.
 
-Nodes report load every minute. The console marks a previously reporting node offline after three minutes, and shows policy updates awaiting application. For binary updates, follow the [host upgrade procedure](../../../deploy/network/operations.md#official-node-upgrades).
+Nodes report load and running build identity every minute. The console marks a previously reporting node offline after three minutes, and shows policy updates awaiting application. For binary updates, follow the [host upgrade procedure](../../../deploy/network/operations.md#official-node-upgrades).
 
-In-place Worker upgrades assume a compatible Durable Object storage schema. Pre-v1.0 schema breaks in persisted credentials or node records require a fresh authority Durable Object and administrator initialization; bundled `deploy/network/release.json` and `history/` restore the signed directory and alias ledger, and any node with a higher cached `policy.version` needs its local access cache cleared.
+In-place Worker upgrades assume a compatible Durable Object storage schema. Deploy authority wire additions before upgrading nodes to send them, because older authorities reject unknown signed `Batch` fields. Pre-v1.0 schema breaks in persisted credentials or node records require a fresh authority Durable Object and administrator initialization; bundled `deploy/network/release.json` and `history/` restore the signed directory and alias ledger, and any node with a higher cached `policy.version` needs its local access cache cleared.
 
 ## Operations
 

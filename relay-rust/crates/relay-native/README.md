@@ -1,6 +1,6 @@
 # Native relay host
 
-Run `wsrelay --config node.json`. Copy the [example](../../../deploy/wsrelay/node.example.json),
+Run `wsrelay --config node.json` (or `wsrelay --version` to inspect its embedded build identity). Local `cargo build` binaries report `wsrelay unstamped` intentionally so Cargo incremental builds stay independent of Git state; release and deploy scripts stamp builds via `WINDSHARE_BUILD_COMMIT` plus optional `WINDSHARE_BUILD_RELEASE` (`vX.Y.Z`) and `WINDSHARE_BUILD_DIRTY`. Copy the [example](../../../deploy/wsrelay/node.example.json),
 set the public WebSocket endpoint and browser origins, and terminate TLS
 at a reverse proxy. Relative database and identity paths resolve beside the config.
 A wildcard listen address requires an explicit endpoint. Copy `relay_url` from

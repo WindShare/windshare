@@ -49,6 +49,7 @@ fn report_status(
         created_at: auth.environment.now,
         body: ReportBody::Status {
             resident_accounts: vec![],
+            build: None,
             load: Load {
                 relay_budget: None,
                 applied_policy_version,

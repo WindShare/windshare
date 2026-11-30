@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, num::NonZeroU64};
 use windshare_relay_access::{
     AccountId, Issuer,
+    build::NodeBuild,
     restrictions::{self, PageRequest},
     trust,
     usage::{
@@ -92,6 +93,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             }
             ReportBody::Status {
                 resident_accounts,
+                build,
                 load,
             } => {
                 let acknowledged_seq = self.usage_cursor_seq(&batch.node)?;
@@ -105,7 +107,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 )?;
                 // Queued accounting batches can outlive several policy revisions.
                 // Only the signed status round trip can acknowledge a drain.
-                self.record_load(batch.node, batch.created_at, load, now)?;
+                self.record_load(batch.node, batch.created_at, build.as_ref(), load, now)?;
                 status
             }
         };
@@ -373,26 +375,40 @@ impl<R: Store, E: Environment> Authority<R, E> {
         &mut self,
         node: [u8; 32],
         created_at: u64,
+        build: Option<&NodeBuild>,
         load_snapshot: &Load,
         now: u64,
     ) -> Result<()> {
         let load_key = key("node-load", &node);
         let previous = load::<NodeLoadReport>(&self.store, &load_key)?;
+        let previous_build = previous.as_ref().and_then(|entry| entry.build.as_ref());
         // Only live status heartbeats reach this path; trust receipt order rather
         // than node wall clocks so backward NTP steps never hide drain progress,
         // and persist every heartbeat so Durable Object eviction never reverts
         // liveness or drain confirmation to a stale snapshot.
         let next = NodeLoadReport {
             created_at,
-            reported_at: previous.map_or(now, |entry| now.max(entry.reported_at)),
+            reported_at: previous
+                .as_ref()
+                .map_or(now, |entry| now.max(entry.reported_at)),
+            build: build.cloned(),
             load: load_snapshot.clone(),
         };
         save(&mut self.store, &load_key, &next)?;
+        if previous_build != next.build.as_ref() {
+            tracing::info!(
+                event = "node_build_changed",
+                ?node,
+                previous = previous_build.map(ToString::to_string),
+                current = next.build.as_ref().map(ToString::to_string),
+            );
+        }
         tracing::debug!(
             event = "node_load_recorded",
             ?node,
             created_at = next.created_at,
-            reported_at = next.reported_at
+            reported_at = next.reported_at,
+            build = next.build.as_ref().map(ToString::to_string)
         );
         Ok(())
     }
@@ -404,7 +420,12 @@ fn parse_signed<T: DeserializeOwned>(signed: &[u8]) -> Result<T> {
         (SIGNATURE_BYTES..=MAX_REPORT_BYTES).contains(&signed.len()),
         Fault::Invalid
     );
-    Ok(serde_json::from_slice(
-        &signed[..signed.len() - SIGNATURE_BYTES],
-    )?)
+    serde_json::from_slice(&signed[..signed.len() - SIGNATURE_BYTES]).map_err(|error| {
+        tracing::warn!(
+            event = "node_report_decode_failed",
+            bytes = signed.len(),
+            %error,
+        );
+        Fault::Invalid.into()
+    })
 }

@@ -135,6 +135,7 @@ async fn flush_reads_the_clock_after_draining_midnight_usage() {
             url: "http://localhost".into(),
             issuer: URL_SAFE_NO_PAD.encode(issuer),
         },
+        None,
     )
     .unwrap();
     let collector = &reporter.node.usage;
@@ -343,6 +344,7 @@ struct FakeAuthority {
     certificate: String,
     daily_limit: u64,
     fail_usage: bool,
+    fail_status: Option<hyper::StatusCode>,
     restriction_version: u64,
     used_bytes: u64,
     entitlement_version: u64,
@@ -350,7 +352,13 @@ struct FakeAuthority {
     last_digest: Option<[u8; 32]>,
     order: Vec<&'static str>,
     seen_seqs: Vec<u64>,
+    status_builds: Vec<Option<windshare_relay_access::build::NodeBuild>>,
     last_status: Option<Batch>,
+}
+
+enum FakeResponse {
+    Ok(Vec<u8>),
+    Status(hyper::StatusCode),
 }
 
 impl FakeAuthority {
@@ -373,6 +381,7 @@ impl FakeAuthority {
             certificate,
             daily_limit,
             fail_usage,
+            fail_status: None,
             restriction_version: 3,
             used_bytes: 0,
             entitlement_version: 0,
@@ -380,11 +389,12 @@ impl FakeAuthority {
             last_digest: None,
             order: Vec::new(),
             seen_seqs: Vec::new(),
+            status_builds: Vec::new(),
             last_status: None,
         }
     }
 
-    fn handle(&mut self, body: &[u8], now: u64) -> Option<Vec<u8>> {
+    fn handle(&mut self, body: &[u8], now: u64) -> FakeResponse {
         use sha2::{Digest, Sha256};
         use windshare_relay_access::{
             entitlement::{ENTITLEMENT_LIFETIME, Entitlement},
@@ -396,9 +406,15 @@ impl FakeAuthority {
         let batch: Batch = serde_json::from_slice(&body[..body.len() - 64]).unwrap();
         let result = match &batch.body {
             ReportBody::Status {
-                resident_accounts, ..
+                resident_accounts,
+                build,
+                ..
             } => {
                 self.order.push("status");
+                self.status_builds.push(build.clone());
+                if let Some(status) = self.fail_status {
+                    return FakeResponse::Status(status);
+                }
                 self.last_status = Some(batch.clone());
                 let day = now / DAY_SECONDS;
                 let remaining = self.daily_limit.saturating_sub(self.used_bytes);
@@ -434,7 +450,7 @@ impl FakeAuthority {
                 self.order.push("usage");
                 self.seen_seqs.push(seq.get());
                 if self.fail_usage {
-                    return None;
+                    return FakeResponse::Status(hyper::StatusCode::INTERNAL_SERVER_ERROR);
                 }
                 let digest: [u8; 32] = Sha256::digest(body).into();
                 if seq.get() == self.acknowledged_seq && self.last_digest == Some(digest) {
@@ -451,7 +467,7 @@ impl FakeAuthority {
                         acknowledged_seq: self.acknowledged_seq,
                     }
                 } else {
-                    return None;
+                    return FakeResponse::Status(hyper::StatusCode::INTERNAL_SERVER_ERROR);
                 }
             }
         };
@@ -471,7 +487,7 @@ impl FakeAuthority {
                 &self.signing,
             )),
         };
-        Some(serde_json::to_vec(&signed).unwrap())
+        FakeResponse::Ok(serde_json::to_vec(&signed).unwrap())
     }
 }
 
@@ -493,22 +509,18 @@ async fn spawn_fake_authority(
                     async move {
                         let bytes = request.into_body().collect().await.unwrap().to_bytes();
                         let now = crate::node::now().unsigned_abs();
-                        let payload = state.lock().unwrap().handle(&bytes, now);
-                        let response = payload.map_or_else(
-                            || {
-                                Response::builder()
-                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap()
-                            },
-                            |json| {
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "application/json")
-                                    .body(Full::new(Bytes::from(json)))
-                                    .unwrap()
-                            },
-                        );
+                        let reply = state.lock().unwrap().handle(&bytes, now);
+                        let response = match reply {
+                            FakeResponse::Status(status) => Response::builder()
+                                .status(status)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                            FakeResponse::Ok(body) => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        };
                         Ok::<_, hyper::Error>(response)
                     }
                 });
@@ -525,6 +537,7 @@ fn cycle_reporter(
     directory: &Path,
     authority: &FakeAuthority,
     url: String,
+    build: Option<windshare_relay_access::build::NodeBuild>,
 ) -> (Reporter, Database, Attribution) {
     use crate::node::{
         Settings,
@@ -554,6 +567,7 @@ fn cycle_reporter(
             url,
             issuer: URL_SAFE_NO_PAD.encode(issuer),
         },
+        build,
     )
     .unwrap();
     let attribution = Attribution::Account {
@@ -577,9 +591,20 @@ async fn report_cycle_submits_usage_before_refreshing_entitlements() {
     )));
     let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
     let directory = tempfile::tempdir().unwrap();
+    let expected_build = windshare_relay_access::build::NodeBuild::from_parts(
+        Some("v0.1.7"),
+        "0123456789abcdef0123456789abcdef01234567",
+        false,
+    )
+    .unwrap();
     let (reporter, store, attribution) = {
         let authority = state.lock().unwrap();
-        cycle_reporter(directory.path(), &authority, url)
+        cycle_reporter(
+            directory.path(),
+            &authority,
+            url,
+            Some(expected_build.clone()),
+        )
     };
     let issuer = reporter.authority.issuer().unwrap();
     store.sync_usage_cursor(issuer, 0).unwrap();
@@ -598,9 +623,23 @@ async fn report_cycle_submits_usage_before_refreshing_entitlements() {
     reporter.run_report_cycle(&versions, now).await;
     server.abort();
 
-    let order = state.lock().unwrap().order.clone();
+    let (order, seen_seqs, reported_build) = {
+        let authority = state.lock().unwrap();
+        (
+            authority.order.clone(),
+            authority.seen_seqs.clone(),
+            authority.last_status.as_ref().and_then(|batch| {
+                if let ReportBody::Status { build, .. } = &batch.body {
+                    build.clone()
+                } else {
+                    None
+                }
+            }),
+        )
+    };
     assert_eq!(order, vec!["usage", "status"]);
-    assert_eq!(state.lock().unwrap().seen_seqs, vec![1]);
+    assert_eq!(seen_seqs, vec![1]);
+    assert_eq!(reported_build, Some(expected_build));
     assert_eq!(
         reporter.node.access.class(attribution, now),
         (Class::Lowest, Some(Allowance::Spent))
@@ -625,7 +664,7 @@ async fn report_cycle_still_refreshes_status_when_usage_retry_fails() {
     let directory = tempfile::tempdir().unwrap();
     let (reporter, store, attribution) = {
         let authority = state.lock().unwrap();
-        cycle_reporter(directory.path(), &authority, url)
+        cycle_reporter(directory.path(), &authority, url, None)
     };
     let issuer = reporter.authority.issuer().unwrap();
     store.sync_usage_cursor(issuer, 0).unwrap();
@@ -668,7 +707,7 @@ async fn fresh_database_bootstraps_cursor_from_status_before_stamping_usage() {
     let directory = tempfile::tempdir().unwrap();
     let (reporter, store, attribution) = {
         let authority = state.lock().unwrap();
-        cycle_reporter(directory.path(), &authority, url)
+        cycle_reporter(directory.path(), &authority, url, None)
     };
     let _resident = reporter
         .node
@@ -714,6 +753,7 @@ async fn shutdown_flushes_coalesced_micro_usage_without_waiting_for_threshold() 
             url: "http://localhost".into(),
             issuer: URL_SAFE_NO_PAD.encode(issuer),
         },
+        None,
     )
     .unwrap();
     let attribution = Attribution::Account {
@@ -736,6 +776,40 @@ async fn shutdown_flushes_coalesced_micro_usage_without_waiting_for_threshold() 
                 bytes: 2048,
             }],
         }
+    );
+}
+
+#[tokio::test]
+async fn status_refresh_does_not_amplify_or_strip_build_on_authority_outage() {
+    use hyper::StatusCode;
+    use windshare_relay_access::build::NodeBuild;
+
+    let build = NodeBuild::from_parts(
+        Some("v0.2.0"),
+        "0123456789abcdef0123456789abcdef01234567",
+        false,
+    )
+    .unwrap();
+
+    let now = crate::node::now().unsigned_abs();
+    let mut fake = FakeAuthority::new(now, 100, false);
+    fake.fail_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+    let state = Arc::new(Mutex::new(fake));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (reporter, _store, _attribution) = {
+        let authority = state.lock().unwrap();
+        cycle_reporter(directory.path(), &authority, url, Some(build.clone()))
+    };
+
+    assert!(reporter.refresh().await.is_err());
+
+    state.lock().unwrap().fail_status = None;
+    reporter.refresh().await.unwrap();
+    server.abort();
+    assert_eq!(
+        state.lock().unwrap().status_builds,
+        vec![Some(build.clone()), Some(build)]
     );
 }
 

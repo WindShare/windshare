@@ -21,8 +21,44 @@ use windshare_relay_native::{
     stun,
 };
 
-const USAGE: &str =
-    "WindShare native relay\nUsage: wsrelay --config <node.json> | --check-config <node.json>";
+const USAGE: &str = "WindShare native relay\nUsage: wsrelay --config <node.json> | --check-config <node.json> | --version";
+
+fn info_flag_output(
+    args: &[String],
+    build: Option<&windshare_relay_access::build::NodeBuild>,
+) -> Option<String> {
+    match args {
+        [flag] if flag == "--help" || flag == "-h" => Some(USAGE.to_owned()),
+        [flag] if flag == "--version" || flag == "-V" => {
+            Some(windshare_relay_native::version_line(build))
+        }
+        _ => None,
+    }
+}
+
+fn listening_event(
+    address: &str,
+    endpoint: &Endpoint,
+    build: Option<&windshare_relay_access::build::NodeBuild>,
+    stun: &stun::Service,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "event": "listening",
+        "address": address,
+        "endpoint": endpoint.as_str(),
+        "relay_url": endpoint.relay_url(),
+        "capabilities": ["registration", "resume", "join", "delivery", "stop", "heartbeat", "healthz", "stun", "account_admission"],
+        "stun_udp": stun.udp_addresses(),
+        "stun_admin": stun.admin_address(),
+    });
+    if let (Some(build), Some(object)) = (build, payload.as_object_mut()) {
+        object.insert(
+            "build".to_owned(),
+            serde_json::to_value(build).expect("validated build serializes"),
+        );
+    }
+    payload
+}
 
 struct NodeJsonFormat {
     inner: Format<Json>,
@@ -71,8 +107,8 @@ where
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.as_slice() == ["--help"] || args.as_slice() == ["-h"] {
-        println!("{USAGE}");
+    if let Some(output) = info_flag_output(&args, windshare_relay_native::build_info().as_ref()) {
+        println!("{output}");
         return Ok(());
     }
     let node_id_json = Arc::new(OnceLock::new());
@@ -147,16 +183,25 @@ async fn run(
     )?;
     let _ = node_id_json.set(serde_json::to_string(&identity.id())?);
     server.node().identify(identity)?;
+    let build = windshare_relay_native::build_info();
+    if let Some(info) = build.clone() {
+        server.node().set_build(info)?;
+    }
     let configured = server.configure(config.node, Some(path))?;
     let stun = stun::Service::bind_with_node(config.stun, configured.node())?;
+    tracing::info!(
+        event = "node_started",
+        release = build
+            .as_ref()
+            .and_then(windshare_relay_access::build::NodeBuild::release_str),
+        commit = build.as_ref().map(|info| info.commit().as_str()),
+        dirty = build
+            .as_ref()
+            .map(windshare_relay_access::build::NodeBuild::is_dirty),
+    );
     println!(
         "{}",
-        serde_json::json!({
-            "event": "listening", "address": address.to_string(), "endpoint": endpoint.as_str(),
-            "relay_url": endpoint.relay_url(),
-            "capabilities": ["registration", "resume", "join", "delivery", "stop", "heartbeat", "healthz", "stun", "account_admission"],
-            "stun_udp": stun.udp_addresses(), "stun_admin": stun.admin_address(),
-        })
+        listening_event(&address.to_string(), &endpoint, build.as_ref(), &stun)
     );
     let stopping = CancellationToken::new();
     let stopped = stopping.clone();
