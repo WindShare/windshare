@@ -157,6 +157,7 @@ fn network(rate: u64) -> (tempfile::TempDir, Runtime, [Attribution; 2]) {
                 day: now / DAY_SECONDS,
                 valid_until: now + ENTITLEMENT_LIFETIME,
                 remaining_bytes: 1 << 30,
+                remaining_priority_seconds: 600,
             },
             now
         ));
@@ -174,16 +175,16 @@ fn network(rate: u64) -> (tempfile::TempDir, Runtime, [Attribution; 2]) {
 #[tokio::test(start_paused = true)]
 async fn writable_successors_keep_public_byte_shares_across_two_frame_bursts() {
     let (_dir, node, [account, _]) = network(2 * FRAME as u64);
-    let mut standard = Stream::new(&node, 1, account, FRAME, BACKLOG);
+    let mut priority = Stream::new(&node, 1, account, FRAME, BACKLOG);
     let mut lowest = Stream::new(&node, 2, Attribution::Anonymous, FRAME, BACKLOG);
-    standard.serve_backlog();
+    priority.serve_backlog();
     lowest.serve_backlog();
-    for _ in 0..20 {
+    for _ in 0..31 {
         tokio::time::advance(Duration::from_secs(1)).await;
         lowest.serve_backlog();
-        standard.serve_backlog();
+        priority.serve_backlog();
     }
-    assert_eq!((standard.sent, lowest.sent), (38 * FRAME, 2 * FRAME));
+    assert_eq!((priority.sent, lowest.sent), (60 * FRAME, 2 * FRAME));
 }
 
 #[tokio::test(start_paused = true)]
@@ -210,9 +211,9 @@ async fn a_full_owner_writer_yields_until_writable_and_small_signaling_can_go_fi
     let bulk = 64 << 10;
     let (_dir, node, [account, _]) = network(bulk as u64);
     let mut owner = Stream::new(&node, 1, OWNER, FRAME, 4);
-    let mut standard = Stream::new(&node, 2, account, bulk, 4);
+    let mut priority = Stream::new(&node, 2, account, bulk, 4);
     let mut signal = Stream::new(&node, 3, Attribution::Anonymous, FRAME, 2);
-    for stream in [&mut standard, &mut signal] {
+    for stream in [&mut priority, &mut signal] {
         assert!(!stream.submit());
     }
     tokio::time::advance(Duration::from_millis(63)).await;
@@ -221,16 +222,16 @@ async fn a_full_owner_writer_yields_until_writable_and_small_signaling_can_go_fi
     }
     assert!(!owner.submit());
     tokio::time::advance(Duration::from_secs(1)).await;
-    standard.drain();
+    priority.drain();
     assert!(signal.submit());
     assert_eq!(signal.writer.try_recv().unwrap().len(), FRAME);
     assert_eq!(owner.writer.try_recv().unwrap().len(), FRAME);
     assert!(owner.submit());
     tokio::time::advance(Duration::from_secs(1)).await;
-    standard.drain();
-    assert!(standard.sent >= bulk);
+    priority.drain();
+    assert!(priority.sent >= bulk);
     // The stalled sockets must still own their slots while the public writer drains.
-    drop((owner, standard, signal));
+    drop((owner, priority, signal));
 }
 #[test]
 fn competing_flows_share_one_writer_window_and_discard_releases_its_reserved_slot() {

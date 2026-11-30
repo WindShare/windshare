@@ -42,7 +42,7 @@ export function PolicySettings({ snapshot, api, saved, reviewsSaved, editor }: {
   const modes = { automatic: t.automatic, proof_of_work: t.proofOfWork, email: t.verifyEmail }
   function field(key: NumberField, label: string, min: number, max?: number) {
     return <div className="field"><label htmlFor={key}>{label}</label><input id={key} type="number" required min={min}
-      step={key === 'gib' ? 'any' : 1} max={max ?? (key === 'gib' ? Number.MAX_SAFE_INTEGER / GIB : Number.MAX_SAFE_INTEGER)} value={value[key]}
+      step={key === 'gib' || key === 'priorityMinutes' ? 'any' : 1} max={max ?? (key === 'gib' ? Number.MAX_SAFE_INTEGER / GIB : Number.MAX_SAFE_INTEGER)} value={value[key]}
       onChange={event => edit(key, event.target.value)} /></div>
   }
   return <div className="view"><div className="page-title"><h1>{t.networkPolicy}</h1>
@@ -73,6 +73,7 @@ export function PolicySettings({ snapshot, api, saved, reviewsSaved, editor }: {
           <p className="muted">{t.defaultRegistrationMode(modes[snapshot.registration_mode])}</p>
           {showDifficulty && field('bits', t.difficulty, 16, 30)}
           {field('gib', t.allowance, 1 / GIB)}
+          {field('priorityMinutes', t.priorityMinutes, 1, 1440)}
         </fieldset>
         <fieldset className="rate-grid"><legend>{t.rateLimits}</legend>
           {field('sourceBurst', t.sourceBurst, 1)}{field('sourceRefill', t.sourceRefill, 1)}

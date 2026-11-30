@@ -7,6 +7,8 @@ use std::{borrow::Cow, fmt::Write as _};
 mod tests;
 
 const MAX_OMISSION_PREVIEW_ITEMS: usize = 2;
+const SECONDS_PER_MINUTE: u64 = 60;
+const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
 
 const fn is_unsafe_display_char(ch: char) -> bool {
     // Control chars, Unicode line/paragraph separators (U+2028..=U+2029), and
@@ -362,6 +364,28 @@ impl Language {
         match self {
             Self::English => format!("{count} in progress"),
             Self::SimplifiedChinese => format!("{count} 项进行中"),
+        }
+    }
+
+    pub fn priority_time(self, seconds: u64) -> String {
+        let hours = seconds / SECONDS_PER_HOUR;
+        let minutes = (seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
+        let seconds = seconds % SECONDS_PER_MINUTE;
+        match (self, hours, minutes, seconds) {
+            (Self::English, 0, 0, s) => format!("{s}s"),
+            (Self::English, 0, m, 0) => format!("{m}m"),
+            (Self::English, 0, m, s) => format!("{m}m {s}s"),
+            (Self::English, h, 0, 0) => format!("{h}h"),
+            (Self::English, h, 0, s) => format!("{h}h {s}s"),
+            (Self::English, h, m, 0) => format!("{h}h {m}m"),
+            (Self::English, h, m, s) => format!("{h}h {m}m {s}s"),
+            (Self::SimplifiedChinese, 0, 0, s) => format!("{s} 秒"),
+            (Self::SimplifiedChinese, 0, m, 0) => format!("{m} 分钟"),
+            (Self::SimplifiedChinese, 0, m, s) => format!("{m} 分 {s} 秒"),
+            (Self::SimplifiedChinese, h, 0, 0) => format!("{h} 小时"),
+            (Self::SimplifiedChinese, h, 0, s) => format!("{h} 小时 {s} 秒"),
+            (Self::SimplifiedChinese, h, m, 0) => format!("{h} 小时 {m} 分"),
+            (Self::SimplifiedChinese, h, m, s) => format!("{h} 小时 {m} 分 {s} 秒"),
         }
     }
 

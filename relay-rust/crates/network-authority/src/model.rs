@@ -2,7 +2,7 @@ use crate::StoredPassword;
 use serde::{Deserialize, Deserializer, Serialize};
 use windshare_relay_access::{
     AccountId, CredentialId,
-    entitlement::{DEFAULT_DAILY_BYTES, Entitlement},
+    entitlement::{DEFAULT_DAILY_BYTES, DEFAULT_DAILY_PRIORITY_SECONDS, Entitlement},
 };
 
 // Approximately 16 seconds at the native client's measured 16M attempts/s.
@@ -60,15 +60,22 @@ pub struct Settings {
     pub registration: RegistrationPolicy,
     pub pow_bits: u8,
     pub daily_bytes: u64,
+    #[serde(default = "default_daily_priority_seconds")]
+    pub daily_priority_seconds: u64,
     pub source_rate: Rate,
     pub global_rate: Rate,
 }
+const fn default_daily_priority_seconds() -> u64 {
+    DEFAULT_DAILY_PRIORITY_SECONDS
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             registration: RegistrationPolicy::ByAccountCount,
             pow_bits: DEFAULT_POW_BITS,
             daily_bytes: DEFAULT_DAILY_BYTES,
+            daily_priority_seconds: DEFAULT_DAILY_PRIORITY_SECONDS,
             source_rate: Rate {
                 burst: 20,
                 refill_seconds: 600,
@@ -90,6 +97,8 @@ pub struct SettingsChanges {
     pub pow_bits: Option<u8>,
     #[serde(deserialize_with = "specified")]
     pub daily_bytes: Option<u64>,
+    #[serde(deserialize_with = "specified")]
+    pub daily_priority_seconds: Option<u64>,
     pub source_rate: RateChanges,
     pub global_rate: RateChanges,
 }
@@ -100,6 +109,9 @@ impl SettingsChanges {
             registration: self.registration.unwrap_or(current.registration),
             pow_bits: self.pow_bits.unwrap_or(current.pow_bits),
             daily_bytes: self.daily_bytes.unwrap_or(current.daily_bytes),
+            daily_priority_seconds: self
+                .daily_priority_seconds
+                .unwrap_or(current.daily_priority_seconds),
             source_rate: self.source_rate.apply_to(&current.source_rate),
             global_rate: self.global_rate.apply_to(&current.global_rate),
         }

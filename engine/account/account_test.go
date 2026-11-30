@@ -217,8 +217,16 @@ func TestStaleEntitlementOmitsRemainingBytesAndResetTime(t *testing.T) {
 
 	fresh, _ := service.Snapshot()
 	if fresh.State != Ready || fresh.Allowance != serviceauthority.AllowanceAvailable ||
-		fresh.RemainingBytes != response.Entitlement.RemainingBytes || !fresh.ResetAt.Equal(wantReset) {
+		fresh.RemainingBytes != response.Entitlement.RemainingBytes || fresh.RemainingPrioritySeconds != response.Entitlement.RemainingPrioritySeconds || !fresh.ResetAt.Equal(wantReset) {
 		t.Fatalf("fresh snapshot lost allowance details: %+v", fresh)
+	}
+
+	service.mu.Lock()
+	service.record.Entitlement.RemainingPrioritySeconds = 0
+	service.mu.Unlock()
+	standard, _ := service.Snapshot()
+	if standard.Allowance != serviceauthority.AllowancePrioritySpent || standard.RemainingBytes != fresh.RemainingBytes || standard.RemainingPrioritySeconds != 0 || !standard.ResetAt.Equal(wantReset) {
+		t.Fatalf("priority-spent balance or reset changed: %+v", standard)
 	}
 
 	service.mu.Lock()
@@ -232,11 +240,12 @@ func TestStaleEntitlementOmitsRemainingBytesAndResetTime(t *testing.T) {
 
 	service.mu.Lock()
 	service.record.Entitlement.RemainingBytes = response.Entitlement.RemainingBytes
+	service.record.Entitlement.RemainingPrioritySeconds = response.Entitlement.RemainingPrioritySeconds
 	service.mu.Unlock()
 	nowUnix.Store(int64(response.Entitlement.ValidUntil))
 	expiredWindow, _ := service.Snapshot()
 	if expiredWindow.State != Ready || expiredWindow.Allowance != serviceauthority.AllowanceStale ||
-		expiredWindow.RemainingBytes != 0 || !expiredWindow.ResetAt.IsZero() {
+		expiredWindow.RemainingBytes != 0 || expiredWindow.RemainingPrioritySeconds != 0 || !expiredWindow.ResetAt.IsZero() {
 		t.Fatalf("expired entitlement window leaked stale allowance: %+v", expiredWindow)
 	}
 	if encoded, err := json.Marshal(expiredWindow); err != nil || strings.Contains(string(encoded), "reset_at") {

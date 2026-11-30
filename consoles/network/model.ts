@@ -80,12 +80,14 @@ export interface AccountSummary {
   email: string | null
   has_password: boolean
   today_bytes: number
+  today_priority_seconds: number
 }
 export interface AccountPage { today_day: number; entries: AccountSummary[]; next_cursor: string | null }
-export interface DailyUsage { day: number; bytes: number }
+export interface DailyUsage { day: number; bytes: number; priority_seconds: number }
 export interface AccountDetails extends AccountSummary {
   today_day: number
   daily_limit_bytes: number
+  daily_priority_seconds: number
   remaining_bytes: number
   restricted: boolean
   restriction_version: number
@@ -104,11 +106,12 @@ export interface Settings {
   registration: 'by_account_count' | RegistrationMode
   pow_bits: number
   daily_bytes: number
+  daily_priority_seconds: number
   source_rate: Rate
   global_rate: Rate
 }
 export interface Rate { burst: number; refill_seconds: number }
-export type SettingsChanges = Partial<Pick<Settings, 'registration' | 'pow_bits' | 'daily_bytes'>> & {
+export type SettingsChanges = Partial<Pick<Settings, 'registration' | 'pow_bits' | 'daily_bytes' | 'daily_priority_seconds'>> & {
   source_rate?: Partial<Rate>
   global_rate?: Partial<Rate>
 }

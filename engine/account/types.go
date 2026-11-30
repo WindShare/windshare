@@ -78,22 +78,23 @@ type Proof struct {
 	Solution  string    `json:"solution"`
 }
 type Snapshot struct {
-	Active               bool                       `json:"active"`
-	State                State                      `json:"state"`
-	EmailCodePending     bool                       `json:"email_code_pending,omitempty"`
-	Account              string                     `json:"account,omitempty"`
-	Credential           string                     `json:"credential,omitempty"`
-	Username             string                     `json:"username,omitempty"`
-	Profile              Profile                    `json:"profile"`
-	PendingEmail         PendingEmail               `json:"pending_email,omitzero"`
-	Allowance            serviceauthority.Allowance `json:"allowance"`
-	RemainingBytes       uint64                     `json:"remaining_bytes"`
-	ResetAt              time.Time                  `json:"reset_at,omitzero"`
-	ValidUntil           time.Time                  `json:"valid_until,omitzero"`
-	TicketExpires        time.Time                  `json:"ticket_expires,omitzero"`
-	RetryAt              time.Time                  `json:"retry_at,omitzero"`
-	RegistrationPermille uint16                     `json:"registration_permille,omitempty"`
-	Reason               string                     `json:"reason,omitempty"`
+	Active                   bool                       `json:"active"`
+	State                    State                      `json:"state"`
+	EmailCodePending         bool                       `json:"email_code_pending,omitempty"`
+	Account                  string                     `json:"account,omitempty"`
+	Credential               string                     `json:"credential,omitempty"`
+	Username                 string                     `json:"username,omitempty"`
+	Profile                  Profile                    `json:"profile"`
+	PendingEmail             PendingEmail               `json:"pending_email,omitzero"`
+	Allowance                serviceauthority.Allowance `json:"allowance"`
+	RemainingBytes           uint64                     `json:"remaining_bytes"`
+	RemainingPrioritySeconds uint64                     `json:"remaining_priority_seconds"`
+	ResetAt                  time.Time                  `json:"reset_at,omitzero"`
+	ValidUntil               time.Time                  `json:"valid_until,omitzero"`
+	TicketExpires            time.Time                  `json:"ticket_expires,omitzero"`
+	RetryAt                  time.Time                  `json:"retry_at,omitzero"`
+	RegistrationPermille     uint16                     `json:"registration_permille,omitempty"`
+	Reason                   string                     `json:"reason,omitempty"`
 }
 
 type Credential struct {

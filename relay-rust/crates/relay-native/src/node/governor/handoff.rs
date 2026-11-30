@@ -43,6 +43,12 @@ impl Destination {
             .is_some_and(|g| now.duration_since(g.issued) < TICK)
     }
 
+    pub(super) fn recent_grant(&self, lane: u64, now: Instant) -> bool {
+        self.grants
+            .iter()
+            .any(|g| g.lane == lane && now.duration_since(g.issued) < TICK)
+    }
+
     pub(super) fn fits(&self, bytes: u64) -> bool {
         // Only the destination actor can consume a slot. Count its outstanding
         // promises as well as frames already handed to the socket.

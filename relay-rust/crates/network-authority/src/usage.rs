@@ -7,7 +7,10 @@ use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, num::NonZeroU64};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
 use windshare_relay_access::{
     AccountId, Issuer,
     build::NodeBuild,
@@ -39,15 +42,19 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let batch: Batch = parse_signed(signed)?;
         let now = self.environment.now();
         ensure!(batch.valid(), Fault::Invalid);
-        let usage = matches!(batch.body, ReportBody::Usage { .. });
         let reporting = self.authenticate_node(batch.issuer, batch.node, USAGE_DOMAIN, signed)?;
         // Queued accounting batches can arrive after an outage, so only future
-        // skew is bounded. Live status heartbeats must sit within the symmetric
-        // clock-skew window so stale signed status batches cannot be replayed.
-        let fresh = if usage {
-            batch.created_at <= now.saturating_add(trust::CLOCK_SKEW)
-        } else {
-            batch.created_at.abs_diff(now) <= trust::CLOCK_SKEW
+        // skew is bounded. Live status heartbeats and entitlement lookups must
+        // sit within the symmetric clock-skew window so stale signed requests
+        // cannot be replayed.
+        let (usage, fresh) = match &batch.body {
+            ReportBody::Usage { .. } => (
+                true,
+                batch.created_at <= now.saturating_add(trust::CLOCK_SKEW),
+            ),
+            ReportBody::Status { .. } | ReportBody::EntitlementLookup { .. } => {
+                (false, batch.created_at.abs_diff(now) <= trust::CLOCK_SKEW)
+            }
         };
         if !fresh {
             tracing::warn!(
@@ -69,6 +76,19 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 // while keeping its monotonic usage cursor in sync in case the same
                 // node key is later re-enrolled.
                 let reply = match &batch.body {
+                    ReportBody::EntitlementLookup { accounts } => {
+                        tracing::debug!(
+                            event = "node_entitlement_lookup_denied",
+                            node = ?batch.node,
+                            batch = ?batch.id,
+                            requested = accounts.len(),
+                            reason = "node_unregistered",
+                        );
+                        return Err(Fault::Denied {
+                            reason: "node_unregistered".into(),
+                        }
+                        .into());
+                    }
                     ReportBody::Usage { seq, .. } => {
                         let acknowledged_seq =
                             self.acknowledge_retired_usage(batch.node, *seq, signed)?;
@@ -86,6 +106,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
         };
 
         let result = match &batch.body {
+            ReportBody::EntitlementLookup { accounts } => {
+                self.entitlement_lookup(batch.node, batch.id, accounts, now)?
+            }
             ReportBody::Usage { seq, records } => {
                 let acknowledged_seq =
                     self.charge_usage(batch.node, batch.id, *seq, records, signed)?;
@@ -283,8 +306,18 @@ impl<R: Store, E: Environment> Authority<R, E> {
             return Err(Fault::Invalid.into());
         }
 
+        let mut charges = BTreeMap::new();
+        for record in records {
+            let (bytes, intervals) = charges
+                .entry((record.account, record.day))
+                .or_insert((0u64, Vec::new()));
+            *bytes = bytes
+                .checked_add(record.bytes)
+                .ok_or_else(|| anyhow!("usage overflow"))?;
+            intervals.extend_from_slice(&record.priority_intervals);
+        }
         // Validate all referenced accounts before writing anything for this report.
-        let unique_accounts: BTreeSet<_> = records.iter().map(|record| record.account).collect();
+        let unique_accounts: BTreeSet<_> = charges.keys().map(|&(account, _)| account).collect();
         for account in unique_accounts {
             ensure!(
                 self.store.exists(&key("account", &account))?,
@@ -292,20 +325,36 @@ impl<R: Store, E: Environment> Authority<R, E> {
             );
         }
 
-        for record in records {
-            let usage_key = format!("{}/{}", key("usage", &record.account), record.day);
-            let current = load::<DailyUsageRecord>(&self.store, &usage_key)?.unwrap_or_default();
-            let updated = DailyUsageRecord {
-                bytes: current
-                    .bytes
-                    .checked_add(record.bytes)
-                    .ok_or_else(|| anyhow!("usage overflow"))?,
-                version: current
-                    .version
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("entitlement version exhausted"))?,
-            };
-            save(&mut self.store, &usage_key, &updated)?;
+        let limits = if records.iter().any(|r| !r.priority_intervals.is_empty()) {
+            Some(self.settings()?)
+        } else {
+            None
+        };
+        for ((account, day), (bytes, intervals)) in charges {
+            let reported_seconds: u64 = intervals.iter().map(|i| i.seconds()).sum();
+            let usage_key = format!("{}/{day}", key("usage", &account));
+            let mut usage = load::<DailyUsageRecord>(&self.store, &usage_key)?.unwrap_or_default();
+            let previous = usage.priority_seconds;
+            if usage.charge(bytes, intervals)? {
+                save(&mut self.store, &usage_key, &usage)?;
+            }
+            if reported_seconds > 0
+                && let Some(policy) = &limits
+            {
+                tracing::info!(
+                    event = "account_priority_debited",
+                    ?node,
+                    batch = ?batch_id,
+                    ?account,
+                    day,
+                    reported_seconds,
+                    merged_delta_seconds = usage.priority_seconds.saturating_sub(previous),
+                    total_priority_seconds = usage.priority_seconds,
+                    remaining_priority_seconds = policy
+                        .daily_priority_seconds
+                        .saturating_sub(usage.priority_seconds),
+                );
+            }
         }
         // Keep a single per-node cursor so delayed head-of-line retries stay
         // idempotent without accumulating unbounded per-batch rows.
@@ -328,6 +377,24 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok(seq.get())
     }
 
+    fn entitlement_lookup(
+        &self,
+        node: [u8; 32],
+        batch_id: [u8; 16],
+        accounts: &[AccountId],
+        now: u64,
+    ) -> Result<ReportResult> {
+        let entitlements = self.entitlements(accounts, now)?;
+        tracing::debug!(
+            event = "node_entitlement_lookup_served",
+            ?node,
+            batch = ?batch_id,
+            requested = accounts.len(),
+            entitlements = entitlements.len(),
+        );
+        Ok(ReportResult::Entitlements { entitlements })
+    }
+
     fn status(
         &self,
         node: [u8; 32],
@@ -337,22 +404,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         acknowledged_seq: u64,
         now: u64,
     ) -> Result<ReportResult> {
-        let accounts: BTreeSet<_> = resident_accounts.iter().copied().collect();
-        let mut entitlements = Vec::with_capacity(accounts.len());
-        if !accounts.is_empty() {
-            // Read global allowance policy once per status transaction and reuse `now`
-            // from `Reply.issued_at` so every returned snapshot satisfies `valid_snapshot`.
-            let allowance = self.entitlement_policy(now)?;
-            for account in accounts {
-                if self.store.exists(&key("account", &account))? {
-                    let usage = self.daily_usage(&account, allowance.day)?;
-                    entitlements.push(AccountEntitlement {
-                        account,
-                        entitlement: allowance.evaluate(usage)?,
-                    });
-                }
-            }
-        }
+        let entitlements = self.entitlements(resident_accounts, now)?;
         let restriction_version = self.restriction_version()?;
         tracing::debug!(
             event = "node_status_served",
@@ -369,6 +421,30 @@ impl<R: Store, E: Environment> Authority<R, E> {
             policy,
             acknowledged_seq,
         })
+    }
+
+    fn entitlements(
+        &self,
+        resident_accounts: &[AccountId],
+        now: u64,
+    ) -> Result<Vec<AccountEntitlement>> {
+        let accounts: BTreeSet<_> = resident_accounts.iter().copied().collect();
+        let mut entitlements = Vec::with_capacity(accounts.len());
+        if !accounts.is_empty() {
+            // Read global allowance policy once per status transaction and reuse `now`
+            // from `Reply.issued_at` so every returned snapshot satisfies `valid_snapshot`.
+            let allowance = self.entitlement_policy(now)?;
+            for account in accounts {
+                if self.store.exists(&key("account", &account))? {
+                    let usage = self.daily_usage(&account, allowance.day)?;
+                    entitlements.push(AccountEntitlement {
+                        account,
+                        entitlement: allowance.evaluate(&usage)?,
+                    });
+                }
+            }
+        }
+        Ok(entitlements)
     }
 
     fn record_load(

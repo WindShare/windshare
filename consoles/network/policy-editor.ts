@@ -5,6 +5,7 @@ import { GIB, type Rate, type Settings, type SettingsChanges } from './model'
 function formValues(settings: Settings) {
   return {
     mode: settings.registration, bits: String(settings.pow_bits), gib: String(settings.daily_bytes / GIB),
+    priorityMinutes: String(settings.daily_priority_seconds / 60),
     sourceBurst: String(settings.source_rate.burst), sourceRefill: String(settings.source_rate.refill_seconds),
     globalBurst: String(settings.global_rate.burst), globalRefill: String(settings.global_rate.refill_seconds),
   }
@@ -31,6 +32,7 @@ function settingsChanges(draft: Draft): SettingsChanges {
   if (draft.mode !== undefined) changes.registration = draft.mode
   if (draft.bits !== undefined) changes.pow_bits = Number(draft.bits)
   if (draft.gib !== undefined) changes.daily_bytes = Math.round(Number(draft.gib) * GIB)
+  if (draft.priorityMinutes !== undefined) changes.daily_priority_seconds = Math.round(Number(draft.priorityMinutes) * 60)
   const source = rateChanges(draft.sourceBurst, draft.sourceRefill)
   const global = rateChanges(draft.globalBurst, draft.globalRefill)
   if (source) changes.source_rate = source

@@ -109,6 +109,7 @@ fn service_approval_installs_an_account_key_and_node_revocation_survives_restart
             day: 0,
             valid_until: 300,
             remaining_bytes: 100,
+            remaining_priority_seconds: 600,
         },
     };
     let approve = json!({"approval":grant.issue(&signing).unwrap()});

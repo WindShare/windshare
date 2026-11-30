@@ -273,6 +273,9 @@ impl MockAuthority {
     ) -> (StatusCode, Option<&'static str>, Vec<u8>) {
         let batch: Batch = serde_json::from_slice(&body[..body.len() - 64]).unwrap();
         match &batch.body {
+            ReportBody::EntitlementLookup { .. } => {
+                panic!("unexpected entitlement lookup in scheduled report")
+            }
             ReportBody::Usage { seq, .. } => {
                 self.events.push("usage");
                 if let MockResponse::Error(status, retry_after) = self.usage_response {
@@ -309,6 +312,7 @@ impl MockAuthority {
                                 .saturating_add(ENTITLEMENT_LIFETIME)
                                 .min((day + 1) * DAY_SECONDS),
                             remaining_bytes: MICRO_USAGE_FLUSH_BYTES,
+                            remaining_priority_seconds: 600,
                         },
                     })
                     .collect();

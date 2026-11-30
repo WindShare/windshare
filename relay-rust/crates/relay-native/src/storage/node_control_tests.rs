@@ -16,6 +16,7 @@ fn open(path: &Path) -> Database {
 
 fn records(account: u8, created_at: u64, bytes: u64) -> Vec<UsageRecord> {
     vec![UsageRecord {
+        priority_intervals: Vec::new(),
         account: [account; 16],
         day: created_at / DAY_SECONDS,
         bytes,

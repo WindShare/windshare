@@ -7,11 +7,17 @@ use windshare_relay_access::{
 pub type AccountKey = (Issuer, AccountId);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuotaBalance {
+    pub remaining_bytes: u64,
+    pub remaining_priority_seconds: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Quota {
     pub day: u64,
     pub version: u64,
     pub valid_until: u64,
-    pub remaining_bytes: Option<u64>,
+    pub balance: Option<QuotaBalance>,
 }
 
 impl Quota {
@@ -20,7 +26,10 @@ impl Quota {
             day: snapshot.day,
             version: snapshot.version,
             valid_until: snapshot.valid_until,
-            remaining_bytes: Some(snapshot.remaining_bytes),
+            balance: Some(QuotaBalance {
+                remaining_bytes: snapshot.remaining_bytes,
+                remaining_priority_seconds: snapshot.remaining_priority_seconds,
+            }),
         }
         .at(now)
     }
@@ -33,7 +42,7 @@ impl Quota {
         // Keep `valid_until` as part of the monotonic watermark after expiry so
         // replaying an old snapshot cannot revive allowance even under clock rollback.
         if now >= self.valid_until {
-            self.remaining_bytes = None;
+            self.balance = None;
         }
         self
     }
@@ -41,7 +50,7 @@ impl Quota {
     fn deadline(self) -> u128 {
         // Active grants retire when `valid_until` passes; expired watermarks stay
         // until the end of the UTC day so older tickets cannot roll them back.
-        if self.remaining_bytes.is_some() {
+        if self.balance.is_some() {
             u128::from(self.valid_until)
         } else {
             (u128::from(self.day) + 1) * u128::from(DAY_SECONDS)
@@ -49,16 +58,16 @@ impl Quota {
     }
 
     fn allowance(self, now: u64) -> Allowance {
-        self.remaining_bytes
-            .map_or(Allowance::Stale, |remaining_bytes| {
-                Entitlement {
-                    day: self.day,
-                    version: self.version,
-                    valid_until: self.valid_until,
-                    remaining_bytes,
-                }
-                .allowance(now)
-            })
+        self.balance.map_or(Allowance::Stale, |balance| {
+            Entitlement {
+                day: self.day,
+                version: self.version,
+                valid_until: self.valid_until,
+                remaining_bytes: balance.remaining_bytes,
+                remaining_priority_seconds: balance.remaining_priority_seconds,
+            }
+            .allowance(now)
+        })
     }
 }
 

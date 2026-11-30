@@ -1,11 +1,32 @@
 mod quotas;
 
+pub(super) fn migrate_v6(db: &Connection) -> Result<usize> {
+    if !db.table_exists(None, "access_quotas")? {
+        return Ok(0);
+    }
+    db.execute_batch(
+        "ALTER TABLE access_quotas RENAME TO access_quotas_v6;
+        DROP INDEX IF EXISTS access_quota_days; DROP INDEX IF EXISTS access_quota_expiries;",
+    )?;
+    db.execute_batch(quotas::SCHEMA)?;
+    let migrated_quotas = db.execute(
+        "INSERT INTO access_quotas(issuer,account,day,version,valid_until)
+        SELECT issuer,account,day,version,valid_until FROM access_quotas_v6",
+        [],
+    )?;
+    db.execute_batch("DROP TABLE access_quotas_v6;")?;
+    Ok(migrated_quotas)
+}
+
 use super::Database;
 use crate::node::access::{AccessSnapshot, AccessUpdate, AuthorityState};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
 use windshare_relay_access::{
-    Issuer, restrictions::Restrictions, trust::Generation, usage::AccountEntitlement,
+    Issuer,
+    restrictions::Restrictions,
+    trust::Generation,
+    usage::{AccountEntitlement, NodePolicy},
 };
 
 const SCHEMA: &str = "
@@ -13,6 +34,15 @@ const SCHEMA: &str = "
         issuer BLOB PRIMARY KEY, body BLOB NOT NULL) STRICT, WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS access_restrictions(
         issuer BLOB PRIMARY KEY, version BLOB NOT NULL, body BLOB NOT NULL) STRICT;";
+
+#[derive(Clone, Copy)]
+pub enum AccessReport {
+    Entitlements,
+    Status {
+        policy: NodePolicy,
+        acknowledged_seq: u64,
+    },
+}
 
 impl Database {
     pub(crate) fn save_authority(&self, generation: Generation) -> Result<AuthorityState> {
@@ -24,11 +54,11 @@ impl Database {
         save_authority(&connection, generation.into())
     }
 
-    pub(crate) fn save_status(
+    pub(crate) fn save_access_report(
         &self,
-        authority: AuthorityState,
+        generation: Generation,
+        report: AccessReport,
         snapshots: Vec<AccountEntitlement>,
-        acknowledged_seq: u64,
         now: u64,
     ) -> Result<AccessUpdate> {
         let mut connection = self
@@ -37,12 +67,21 @@ impl Database {
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
         let transaction = connection.transaction()?;
-        let authority = save_authority(&transaction, authority)?;
-        super::node_control::write_usage_cursor(
-            &transaction,
-            authority.generation.issuer,
-            acknowledged_seq,
-        )?;
+        let policy = match report {
+            AccessReport::Entitlements => None,
+            AccessReport::Status {
+                policy,
+                acknowledged_seq,
+            } => {
+                super::node_control::write_usage_cursor(
+                    &transaction,
+                    generation.issuer,
+                    acknowledged_seq,
+                )?;
+                Some(policy)
+            }
+        };
+        let authority = save_authority(&transaction, AuthorityState { generation, policy })?;
         let quota_day_floor = quotas::day_floor(&transaction)?;
         let quotas = quotas::save_batch(
             &transaction,

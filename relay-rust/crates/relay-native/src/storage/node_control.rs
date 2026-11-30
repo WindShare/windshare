@@ -135,11 +135,20 @@ impl Database {
     ) -> Result<()> {
         ensure!(issuer != [0; 32] && node != [0; 32], "invalid usage batch");
         let created_at_sql = i64::try_from(created_at)?;
+        let budget = super::usage_batch::Budget::new(issuer, node, created_at)?;
+        let mut encoded = Vec::with_capacity(batches.len());
         for records in batches {
             ensure!(
                 valid_usage_records(records, created_at),
                 "invalid usage batch"
             );
+            let json = serde_json::to_vec(records)?;
+            ensure!(
+                records.len() <= windshare_relay_access::usage::USAGE_BATCH_ENTRIES
+                    && budget.fits(json.len()),
+                "oversized usage batch"
+            );
+            encoded.push(json);
         }
         let mut connection = self
             .0
@@ -147,16 +156,11 @@ impl Database {
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
         let transaction = connection.transaction()?;
-        for records in batches {
+        for records in encoded {
             transaction.execute(
                 "INSERT INTO usage_outbox (issuer,node,created_at,records,seq,batch_id)
                  VALUES(?1,?2,?3,?4,NULL,NULL)",
-                params![
-                    issuer.as_slice(),
-                    node.as_slice(),
-                    created_at_sql,
-                    serde_json::to_vec(records)?,
-                ],
+                params![issuer.as_slice(), node.as_slice(), created_at_sql, records,],
             )?;
         }
         transaction.commit()?;

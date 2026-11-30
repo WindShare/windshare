@@ -23,6 +23,7 @@ pub struct AccountSummary {
     pub email: Option<String>,
     pub has_password: bool,
     pub today_bytes: u64,
+    pub today_priority_seconds: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -36,6 +37,7 @@ pub struct AccountPage {
 pub struct DailyUsage {
     pub day: u64,
     pub bytes: u64,
+    pub priority_seconds: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -44,6 +46,7 @@ pub struct AccountDetails {
     pub summary: AccountSummary,
     pub today_day: u64,
     pub daily_limit_bytes: u64,
+    pub daily_priority_seconds: u64,
     pub remaining_bytes: u64,
     pub restricted: bool,
     pub restriction_version: u64,
@@ -155,14 +158,15 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let account = account.ok_or(Fault::AccountNotFound)?;
         let policy = self.entitlement_policy(self.environment.now())?;
         let today_usage = self.daily_usage(&id, policy.day)?;
-        let entitlement = policy.evaluate(today_usage)?;
-        let summary = account_summary_with_bytes(account, today_usage.bytes);
+        let entitlement = policy.evaluate(&today_usage)?;
+        let summary = account_summary_with_usage(account, &today_usage);
         let restricted = self.restricted(Restriction::Account(id))?;
         let (recent_usage, has_older_usage) = self.recent_usage(&id)?;
         Ok(AccountDetails {
             summary,
             today_day: entitlement.day,
             daily_limit_bytes: policy.daily_bytes,
+            daily_priority_seconds: policy.daily_priority_seconds,
             remaining_bytes: entitlement.remaining_bytes,
             restricted,
             restriction_version: self.restriction_version()?,
@@ -173,8 +177,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 
     fn account_summary(&self, account: Account, day: u64) -> Result<AccountSummary> {
-        let today_bytes = self.daily_usage_bytes(&account.id, day)?;
-        Ok(account_summary_with_bytes(account, today_bytes))
+        let usage = self.daily_usage(&account.id, day)?;
+        Ok(account_summary_with_usage(account, &usage))
     }
 
     fn recent_usage(&self, id: &AccountId) -> Result<(Vec<DailyUsage>, bool)> {
@@ -182,7 +186,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let mut days = Vec::new();
         for (record, value) in self.store.scan(&prefix, None)? {
             let entry: DailyUsageRecord = serde_json::from_str(&value)?;
-            if entry.bytes > 0 {
+            if entry.bytes > 0 || entry.priority_seconds > 0 {
                 let day = record
                     .strip_prefix(&prefix)
                     .context("invalid usage record")?
@@ -190,6 +194,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 days.push(DailyUsage {
                     day,
                     bytes: entry.bytes,
+                    priority_seconds: entry.priority_seconds,
                 });
             }
         }
@@ -201,7 +206,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 }
 
-fn account_summary_with_bytes(account: Account, today_bytes: u64) -> AccountSummary {
+fn account_summary_with_usage(account: Account, usage: &DailyUsageRecord) -> AccountSummary {
     AccountSummary {
         id: account.id,
         created_at: account.created_at,
@@ -209,6 +214,7 @@ fn account_summary_with_bytes(account: Account, today_bytes: u64) -> AccountSumm
         nickname: account.profile.nickname.map(|name| name.value),
         email: account.profile.email,
         has_password: account.password.is_some(),
-        today_bytes,
+        today_bytes: usage.bytes,
+        today_priority_seconds: usage.priority_seconds,
     }
 }

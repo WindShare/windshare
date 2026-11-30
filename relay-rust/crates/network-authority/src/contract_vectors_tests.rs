@@ -38,7 +38,7 @@ fn account_contract_vectors_match_go_and_browser() {
         "node_id":URL_SAFE_NO_PAD.encode(Sha256::new().chain_update(b"windshare/node-identity/v1\0").chain_update(node.verifying_key().to_bytes()).finalize()),
         "relay_endpoint":"wss://node.example/v2/ws","services":{"relay":true,"stun":false},
         "stun":[],"zone":"global","region":"test","public_capacity_bytes_per_second":1_000_000,
-        "classes":["owner","standard","lowest"],"issued_at":authority.environment.now(),
+        "classes":["owner","priority","standard","lowest"],"issued_at":authority.environment.now(),
         "expires_at":authority.environment.now()+300,"public_relay":{"state":"enabled","anonymous":true}
     })).unwrap();
     let signed = trust::sign(b"windshare/node-descriptor/v2\0", &descriptor, &node);

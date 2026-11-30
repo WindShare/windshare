@@ -15,6 +15,7 @@ fn account_status(active: bool, state: AccountState, allowance: Allowance) -> Ac
         pending_email: None,
         allowance,
         remaining_bytes: 0,
+        remaining_priority_seconds: 0,
         reset_at: String::new(),
         reason: String::new(),
     }
@@ -49,6 +50,7 @@ fn transient_background_states_do_not_flash_ambient_notice() {
         (AccountState::Refreshing, Allowance::Stale),
         (AccountState::Ready, Allowance::Stale),
         (AccountState::Ready, Allowance::Available),
+        (AccountState::Ready, Allowance::PrioritySpent),
     ] {
         let status = account_status(true, state, allowance);
         assert!(

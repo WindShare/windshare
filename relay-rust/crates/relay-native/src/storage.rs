@@ -17,14 +17,16 @@ use windshare_relay_core::{
 };
 
 mod access_control;
+pub use access_control::AccessReport;
 pub mod budget;
 mod contribution;
 mod discovery;
 pub mod node_control;
 mod transactions;
+pub mod usage_batch;
 use transactions::read;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub trait Persistence: Clone + Send + Sync + 'static {
@@ -225,15 +227,20 @@ fn initialize(connection: &mut Connection, relay: RelayIdentity) -> Result<NonZe
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
+    let mut migrated_from = None;
     let generation = if let Some((format, stored_relay, previous)) = existing {
         ensure!(
-            format == SCHEMA_VERSION,
+            matches!(format, 6 | SCHEMA_VERSION),
             "unsupported native authority schema"
         );
         ensure!(
             stored_relay == relay.as_bytes(),
             "database belongs to a different public endpoint"
         );
+        if format == 6 {
+            let migrated_quotas = access_control::migrate_v6(&transaction)?;
+            migrated_from = Some((format, migrated_quotas));
+        }
         previous
             .checked_add(1)
             .ok_or_else(|| anyhow!("connection generation exhausted"))?
@@ -245,10 +252,18 @@ fn initialize(connection: &mut Connection, relay: RelayIdentity) -> Result<NonZe
     };
     transaction.execute(
         "INSERT INTO host VALUES (1, ?1, ?2, ?3)
-         ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation",
+         ON CONFLICT(singleton) DO UPDATE SET format=excluded.format,generation=excluded.generation",
         params![SCHEMA_VERSION, relay.as_bytes(), generation],
     )?;
     transaction.commit()?;
+    if let Some((from, migrated_quotas)) = migrated_from {
+        tracing::info!(
+            event = "storage_schema_migrated",
+            from,
+            to = SCHEMA_VERSION,
+            migrated_quotas,
+        );
+    }
     NonZeroU64::new(u64::try_from(generation)?).ok_or_else(|| anyhow!("invalid generation"))
 }
 

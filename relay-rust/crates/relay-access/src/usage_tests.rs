@@ -97,16 +97,35 @@ fn batch_validation_checks_optional_relay_budget() {
 #[test]
 fn usage_batch_validation_enforces_non_empty_records_and_sequence_range() {
     let record = UsageRecord {
+        priority_intervals: Vec::new(),
         account: [4; 16],
         day: 2,
         bytes: 1024,
     };
-    assert!(sample_usage(1, vec![record]).valid());
-    assert!(sample_usage(MAX_USAGE_SEQ, vec![record]).valid());
-    assert!(!sample_usage(MAX_USAGE_SEQ + 1, vec![record]).valid());
+    assert!(sample_usage(1, vec![record.clone()]).valid());
+    assert!(sample_usage(MAX_USAGE_SEQ, vec![record.clone()]).valid());
+    assert!(!sample_usage(MAX_USAGE_SEQ + 1, vec![record.clone()]).valid());
     assert!(!sample_usage(1, Vec::new()).valid());
-    assert!(!sample_usage(1, vec![UsageRecord { day: 3, ..record }]).valid());
-    assert!(!sample_usage(1, vec![UsageRecord { bytes: 0, ..record }]).valid());
+    assert!(
+        !sample_usage(
+            1,
+            vec![UsageRecord {
+                day: 3,
+                ..record.clone()
+            }]
+        )
+        .valid()
+    );
+    assert!(
+        !sample_usage(
+            1,
+            vec![UsageRecord {
+                bytes: 0,
+                ..record.clone()
+            }]
+        )
+        .valid()
+    );
     assert!(
         !sample_usage(
             1,
@@ -149,6 +168,7 @@ fn status_batch_checks_optional_build_and_omits_absent_build_on_wire() {
     let mut usage_with_build = serde_json::to_value(sample_usage(
         1,
         vec![UsageRecord {
+            priority_intervals: Vec::new(),
             account: [4; 16],
             day: 1,
             bytes: 64,
@@ -171,4 +191,63 @@ fn status_batch_checks_optional_build_and_omits_absent_build_on_wire() {
         "commit": "short",
     });
     assert!(serde_json::from_value::<Batch>(invalid_short_commit).is_err());
+}
+
+#[test]
+fn priority_records_require_canonical_bounded_intervals_in_the_reported_day() {
+    use crate::{entitlement::DAY_SECONDS, trust::CLOCK_SKEW};
+    let record = |intervals| UsageRecord {
+        account: [9; 16],
+        day: 1,
+        bytes: 0,
+        priority_intervals: intervals,
+    };
+    let created = DAY_SECONDS + 4;
+    assert!(record(vec![DayInterval(0, 1), DayInterval(2, 4)]).valid(created));
+    for intervals in [
+        vec![DayInterval(3, 3)],
+        vec![DayInterval(3, 2)],
+        vec![DayInterval(0, 86_401)],
+        vec![DayInterval(0, 2), DayInterval(2, 4)],
+        vec![DayInterval(3, 4), DayInterval(1, 2)],
+        vec![DayInterval(0, 3), DayInterval(2, 4)],
+    ] {
+        assert!(!record(intervals).valid(created));
+    }
+    let skew_end = u32::try_from(4 + CLOCK_SKEW).unwrap();
+    assert!(record(vec![DayInterval(0, skew_end)]).valid(created));
+    assert!(!record(vec![DayInterval(0, skew_end + 1)]).valid(created));
+    let late = UsageRecord {
+        day: u64::MAX / DAY_SECONDS,
+        ..record(vec![DayInterval(0, 86_400)])
+    };
+    assert!(!late.valid(u64::MAX));
+    let many = (0..=u32::try_from(MAX_RECORD_INTERVALS).unwrap())
+        .map(|i| DayInterval(2 * i, 2 * i + 1))
+        .collect();
+    assert!(!record(many).valid(2 * DAY_SECONDS));
+    assert_eq!(serde_json::to_string(&DayInterval(0, 1)).unwrap(), "[0,1]");
+}
+
+#[test]
+fn lookup_requires_bounded_sorted_distinct_accounts() {
+    let mut batch = sample_status(None);
+    let ascending: Vec<AccountId> = (1..=u128::try_from(STATUS_BATCH_ENTRIES + 1).unwrap())
+        .map(u128::to_be_bytes)
+        .collect();
+    let max_accounts = ascending[..STATUS_BATCH_ENTRIES].to_vec();
+    for accounts in [
+        vec![],
+        vec![[0; 16]],
+        vec![[2; 16], [1; 16]],
+        vec![[1; 16]; 2],
+        ascending,
+    ] {
+        batch.body = ReportBody::EntitlementLookup { accounts };
+        assert!(!batch.valid());
+    }
+    for accounts in [vec![[1; 16], [2; 16]], max_accounts] {
+        batch.body = ReportBody::EntitlementLookup { accounts };
+        assert!(batch.valid());
+    }
 }

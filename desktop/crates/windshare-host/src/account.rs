@@ -28,7 +28,7 @@ impl AccountView {
         (self.status.state == AccountState::Ready
             && matches!(
                 self.status.allowance,
-                Allowance::Available | Allowance::Spent
+                Allowance::Available | Allowance::PrioritySpent | Allowance::Spent
             )
             && !self.reset_local.is_empty())
         .then_some(self.reset_local.as_str())
@@ -86,6 +86,7 @@ pub struct AccountStatus {
     pub pending_email: Option<PendingEmail>,
     pub allowance: Allowance,
     pub remaining_bytes: u64,
+    pub remaining_priority_seconds: u64,
     #[serde(default)]
     pub reset_at: String,
     #[serde(default)]
@@ -137,6 +138,7 @@ pub enum AccountState {
 #[serde(rename_all = "snake_case")]
 pub enum Allowance {
     Available,
+    PrioritySpent,
     Spent,
     Stale,
 }

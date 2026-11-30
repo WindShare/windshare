@@ -67,6 +67,7 @@ fn immutable_registration_index_pages_stably_across_timestamp_ties_and_retries()
         &DailyUsageRecord {
             bytes: 42,
             version: 1,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -127,7 +128,7 @@ fn lookup_prefers_exact_ids_and_falls_back_to_normalized_usernames_without_loadi
     assert!(result.has_password);
     assert_eq!(result.id, account);
     let json = serde_json::to_value(result).unwrap();
-    assert_eq!(json.as_object().unwrap().len(), 7);
+    assert_eq!(json.as_object().unwrap().len(), 8);
     assert!(json.get("password").is_none());
     let id_text = URL_SAFE_NO_PAD.encode(account);
     save(
@@ -179,6 +180,7 @@ fn blocked_account_diagnostics_are_read_only_numeric_and_bounded() {
             &DailyUsageRecord {
                 bytes: day * 2,
                 version: 1,
+                ..Default::default()
             },
         )
         .unwrap();

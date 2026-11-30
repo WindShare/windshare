@@ -210,6 +210,7 @@ fn account_storage_error_deserializes_and_disables_profile_edits() {
             "account": "acct-1",
             "allowance": "stale",
             "remaining_bytes": 0,
+            "remaining_priority_seconds": 0,
             "reason": "invalid account state"
         }
     }))
@@ -231,6 +232,12 @@ fn allowance_reset_local_requires_ready_non_stale_allowance() {
         (
             "ready",
             "spent",
+            "2026-11-21 08:00 CST",
+            Some("2026-11-21 08:00 CST"),
+        ),
+        (
+            "ready",
+            "priority_spent",
             "2026-11-21 08:00 CST",
             Some("2026-11-21 08:00 CST"),
         ),
@@ -256,7 +263,8 @@ fn allowance_reset_local_requires_ready_non_stale_allowance() {
                 "state": state,
                 "account": "acct-1",
                 "allowance": allowance,
-                "remaining_bytes": 0
+                "remaining_bytes": 0,
+                "remaining_priority_seconds": 0
             },
             "reset_local": reset_local
         }))
@@ -592,7 +600,8 @@ fn in_flight_registration_id_tracks_only_pending_register_commands() {
                 "active": true,
                 "state": "registration_required",
                 "allowance": "stale",
-                "remaining_bytes": 0
+                "remaining_bytes": 0,
+                "remaining_priority_seconds": 0
             },
             "operation": {
                 "id": "account:3",

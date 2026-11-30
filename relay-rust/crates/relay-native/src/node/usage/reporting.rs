@@ -1,11 +1,12 @@
 use super::{
-    super::{Runtime, access::AuthorityState},
+    super::Runtime,
     backoff::{
         AuthorityError, Backoff, BackoffPolicy, FailureClass, StatusSignal, parse_retry_after,
     },
+    lookup::{LookupAction, LookupSchedule},
     outbox::{BatchDelivery, FlushMode},
 };
-use crate::storage::Database;
+use crate::storage::{AccessReport, Database};
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
@@ -18,8 +19,8 @@ use windshare_relay_access::{
     trust,
     trust::Generation,
     usage::{
-        AccountEntitlement, Batch, MAX_REPORT_BYTES, NodePolicy, RESPONSE_DOMAIN, Reply,
-        ReportResult, SignedReply, USAGE_DOMAIN,
+        AccountEntitlement, Batch, MAX_REPORT_BYTES, RESPONSE_DOMAIN, Reply, ReportResult,
+        SignedReply, USAGE_DOMAIN,
     },
 };
 
@@ -30,6 +31,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 /// cleanly without stalling local durability or recovery draining.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ReportSchedule {
+    lookup: LookupSchedule,
     next_housekeeping: Instant,
     next_status: Instant,
     next_usage: Option<Instant>,
@@ -57,6 +59,7 @@ impl ReportSchedule {
         status: BackoffPolicy,
     ) -> Self {
         Self {
+            lookup: LookupSchedule::new(start, usage),
             next_housekeeping: start,
             next_status: start,
             next_usage: Some(start),
@@ -75,7 +78,12 @@ impl ReportSchedule {
         if let Some(usage) = self.next_usage {
             deadline = deadline.min(usage);
         }
-        deadline
+        self.lookup.due().map_or(deadline, |at| at.min(deadline))
+    }
+
+    #[cfg(test)]
+    pub(super) const fn next_lookup(&self) -> Option<Instant> {
+        self.lookup.due()
     }
 
     #[cfg(test)]
@@ -192,10 +200,13 @@ impl Reporter {
         );
     }
 
-    async fn run_reports(&self, signals: &watch::Sender<StatusSignal>) {
+    pub(super) async fn run_reports(&self, signals: &watch::Sender<StatusSignal>) {
         let mut schedule = ReportSchedule::new(Instant::now());
         loop {
-            tokio::time::sleep_until(schedule.next_deadline()).await;
+            tokio::select! {
+                () = tokio::time::sleep_until(schedule.next_deadline()) => {}
+                () = self.node.usage.lookups.wake.notified() => {}
+            }
             let now_instant = Instant::now();
             let wall_now = super::super::now().unsigned_abs();
             self.step_reports(&mut schedule, signals, now_instant, wall_now)
@@ -251,7 +262,61 @@ impl Reporter {
         if status_due || (bootstrapped && usage_delivered) || now_instant >= schedule.next_status {
             self.attempt_status(schedule, signals, now_instant).await;
         }
+        self.attempt_lookup(schedule, now_instant, wall_now).await;
         self.finish_housekeeping(housekeeping_due, wall_now).await;
+    }
+
+    async fn attempt_lookup(
+        &self,
+        schedule: &mut ReportSchedule,
+        now_instant: Instant,
+        wall_now: u64,
+    ) {
+        let backed_off = schedule.status_backoff.is_active() || schedule.usage_backoff.is_active();
+        if schedule.lookup.poll(
+            now_instant,
+            schedule.next_status,
+            backed_off,
+            self.node.usage.lookups.has_pending(),
+        ) == LookupAction::Wait
+        {
+            return;
+        }
+        let issuer = self
+            .node
+            .usage
+            .reporting_issuer()
+            .expect("configured reporter");
+        let mut accounts = self.node.usage.take_entitlement_requests();
+        accounts.retain(|&account| {
+            self.node.access.allowance(issuer, account, wall_now)
+                == windshare_relay_access::entitlement::Allowance::Stale
+        });
+        if accounts.is_empty() {
+            return;
+        }
+        let result = self.lookup(&accounts).await;
+        schedule.lookup.finish(now_instant, &result);
+        if let Err(error) = result {
+            tracing::warn!(
+                event = "entitlement_lookup_failed",
+                node = ?self.signing_key.verifying_key().to_bytes(),
+                accounts = accounts.len(),
+                failure_class = error.class.as_str(),
+                %error,
+            );
+            if !schedule.lookup.is_disabled() {
+                self.node.usage.lookups.restore(accounts);
+            }
+        }
+        // Re-arm immediately when a retry was restored or new requests arrived in flight.
+        let follow_up = schedule.lookup.poll(
+            now_instant,
+            schedule.next_status,
+            backed_off,
+            self.node.usage.lookups.has_pending(),
+        );
+        debug_assert_eq!(follow_up, LookupAction::Wait);
     }
 
     async fn flush_due_into_schedule(
@@ -332,8 +397,11 @@ impl Reporter {
         signals: &watch::Sender<StatusSignal>,
         now_instant: Instant,
     ) -> bool {
+        self.node.usage.take_entitlement_requests();
+        schedule.lookup.clear_due();
         match self.refresh().await {
             Ok(refreshed) => {
+                schedule.lookup.status(refreshed.disabled, now_instant);
                 let recovered = schedule.status_backoff.is_active();
                 schedule.status_backoff.reset();
                 schedule.next_status = now_instant + schedule.status_interval;
@@ -475,26 +543,21 @@ impl Reporter {
         .await?
     }
 
-    pub(super) async fn persist_status(
+    pub(super) async fn persist_access(
         &self,
         generation: Generation,
-        policy: NodePolicy,
+        report: AccessReport,
         entitlements: Vec<AccountEntitlement>,
-        acknowledged_seq: u64,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let store = self.store.clone();
         let node = self.node.clone();
-        let authority = AuthorityState {
-            generation,
-            policy: Some(policy),
-        };
         tokio::task::spawn_blocking(move || {
-            let writer = node.lock_control()?;
+            let _writer = node.lock_control()?;
             let now = super::super::now().unsigned_abs();
-            let update = store.save_status(authority, entitlements, acknowledged_seq, now)?;
-            let result = node.access.apply_access_update(update, now);
-            drop(writer);
-            result
+            let update = store.save_access_report(generation, report, entitlements, now)?;
+            let refreshed = update.quotas.len();
+            node.access.apply_access_update(update, now)?;
+            Ok(refreshed)
         })
         .await?
     }

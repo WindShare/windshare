@@ -350,7 +350,7 @@ impl Runtime {
             "operator": snapshot.operator,
             "provider": snapshot.provider,
             "platform": NODE_PLATFORM_NATIVE,
-            "classes": ["owner", "standard", "lowest"],
+            "classes": ["owner", "priority", "standard", "lowest"],
             "issued_at": now,
             "expires_at": now + purpose.lifetime(),
             "public_relay": snapshot.public_relay,
