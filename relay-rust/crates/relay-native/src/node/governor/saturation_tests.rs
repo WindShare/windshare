@@ -251,3 +251,199 @@ fn one_grant_per_refill(rate: u64, step_ms: usize, lookahead: usize) {
     }
     assert_eq!(emitted, [([1; 16], 100)]);
 }
+
+#[test]
+fn active_lanes_tracks_offer_grant_take_remove_and_reset() {
+    let mut state = State::new();
+    let now = Instant::now();
+    let windows: [Arc<WriteWindow>; 3] = std::array::from_fn(|_| Arc::default());
+    let [idle, first, second] = [1_u8, 2, 3].map(|i| {
+        state
+            .register(
+                Key([i; 12], [0; 16], 1),
+                account(i),
+                Class::Priority,
+                Arc::default(),
+                Arc::clone(&windows[usize::from(i - 1)]),
+            )
+            .unwrap()
+    });
+    assert!(state.active_lanes().is_empty());
+    state.assert_active_lanes_consistent();
+
+    state.offer(idle, std::iter::empty(), now);
+    assert!(state.active_lanes().is_empty());
+
+    // Offering makes the lane active; granting moves the head to unclaimed without deactivating it.
+    state.offer(first, std::iter::once(FRAME), now);
+    assert_eq!(
+        state.active_lanes().iter().copied().collect::<Vec<_>>(),
+        [first]
+    );
+    state.assert_active_lanes_consistent();
+
+    let _ = state.grant_pending(None, now, None);
+    assert_eq!(
+        state.active_lanes().iter().copied().collect::<Vec<_>>(),
+        [first]
+    );
+    state.assert_active_lanes_consistent();
+
+    let (taken, permit) = state.take(WriterId::from(windows[1].as_ref())).unwrap();
+    assert_eq!(taken, first);
+    drop(permit);
+    assert!(state.active_lanes().is_empty());
+    state.assert_active_lanes_consistent();
+
+    state.offer(first, std::iter::repeat_n(FRAME, 2), now);
+    state.offer(second, std::iter::once(FRAME), now);
+    assert_eq!(
+        state.active_lanes().iter().copied().collect::<Vec<_>>(),
+        [first, second]
+    );
+    assert!(!state.remove(idle));
+    assert!(state.remove(second));
+    assert_eq!(
+        state.active_lanes().iter().copied().collect::<Vec<_>>(),
+        [first]
+    );
+    state.assert_active_lanes_consistent();
+
+    state.reset();
+    assert!(state.active_lanes().is_empty());
+    state.assert_active_lanes_consistent();
+}
+
+#[test]
+fn episodes_need_candidates_only_during_saturation_or_handoff_bridge() {
+    let start = Instant::now();
+    let mut tracker = Episodes::default();
+    let sample = |ms| Sample {
+        monotonic: start + Duration::from_millis(ms),
+        utc: Duration::from_millis(100_000 + ms),
+    };
+
+    assert!(!tracker.needs_candidates(Pressure::Idle, start));
+    assert!(!tracker.needs_candidates(Pressure::Handoff, start));
+    assert!(tracker.needs_candidates(Pressure::Saturated, start));
+
+    let mut emitted = Vec::new();
+    for ms in (0..=145).step_by(5) {
+        emitted.extend(tracker.observe(sample(ms), Pressure::Saturated, &[[1; 16]]));
+    }
+    assert!(tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(149)));
+    assert!(!tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(150)));
+    assert!(!tracker.needs_candidates(Pressure::Idle, start + Duration::from_millis(146)));
+
+    // Bridge within TICK, then let the handoff window expire with an empty candidate slice:
+    // the pending episode still accrues up to its handoff deadline and emits the second.
+    emitted.extend(tracker.observe(sample(148), Pressure::Handoff, &[[1; 16]]));
+    assert_eq!(emitted, []);
+    emitted.extend(tracker.observe(sample(152), Pressure::Handoff, &[]));
+    assert_eq!(emitted, [([1; 16], 100)]);
+    assert!(!tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(153)));
+}
+
+#[test]
+fn resident_idle_lanes_stay_excluded_and_only_active_drop_reevaluates_contention() {
+    let access = Service::default();
+    let now_sec = super::super::now().unsigned_abs();
+    access.refresh(
+        ISSUER,
+        [1; 16],
+        Entitlement {
+            version: 1,
+            day: now_sec / DAY_SECONDS,
+            valid_until: now_sec + 300,
+            remaining_bytes: 1_000_000,
+            remaining_priority_seconds: 600,
+        },
+        now_sec,
+    );
+    let usage = Collector::default();
+    usage.configure(ISSUER);
+    let governor = Governor::new(access, usage);
+    governor.publish_capacity(Some(1_000_000), None, None, || ());
+
+    let start = Instant::now();
+    let mut state = governor.state.lock().unwrap();
+    state.pacing.node.charge(MAX_FRAME);
+    for seq in 1..=512_u64 {
+        state
+            .register(
+                Key([9; 12], [0; 16], seq),
+                Attribution::Anonymous,
+                Class::Lowest,
+                Arc::default(),
+                Arc::default(),
+            )
+            .unwrap();
+    }
+    let priority_window = Arc::<WriteWindow>::default();
+    let competitor_window = Arc::<WriteWindow>::default();
+    let priority_id = state
+        .register(
+            Key([1; 12], [1; 16], 1),
+            account(1),
+            Class::Priority,
+            Arc::default(),
+            Arc::clone(&priority_window),
+        )
+        .unwrap();
+    let competitor_id = state
+        .register(
+            Key([2; 12], [1; 16], 1),
+            Attribution::Anonymous,
+            Class::Lowest,
+            Arc::default(),
+            Arc::clone(&competitor_window),
+        )
+        .unwrap();
+    let idle_id = state
+        .register(
+            Key([3; 12], [1; 16], 1),
+            Attribution::Anonymous,
+            Class::Lowest,
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+
+    state.offer(priority_id, std::iter::repeat_n(FRAME, 2), start);
+    state.offer(competitor_id, std::iter::repeat_n(FRAME, 2), start);
+    let _ = state.grant_pending(None, start, Some((ISSUER, Sample::now(start))));
+    assert_eq!(state.active_lanes().len(), 2);
+    assert!(state.is_bridging_handoff(start));
+    state.assert_active_lanes_consistent();
+    drop(state);
+
+    let idle_lease = LaneLease {
+        id: idle_id,
+        governor: governor.clone(),
+    };
+    let competitor_lease = LaneLease {
+        id: competitor_id,
+        governor: governor.clone(),
+    };
+    let priority_lease = LaneLease {
+        id: priority_id,
+        governor: governor.clone(),
+    };
+
+    drop(idle_lease);
+    let state = governor.state.lock().unwrap();
+    assert_eq!(state.active_lanes().len(), 2);
+    assert!(state.is_bridging_handoff(start));
+    drop(state);
+
+    drop(competitor_lease);
+    let state = governor.state.lock().unwrap();
+    assert_eq!(
+        state.active_lanes().iter().copied().collect::<Vec<_>>(),
+        [priority_id]
+    );
+    assert!(!state.is_bridging_handoff(start));
+    state.assert_active_lanes_consistent();
+    drop(state);
+    drop(priority_lease);
+}

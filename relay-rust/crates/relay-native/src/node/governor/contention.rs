@@ -110,6 +110,23 @@ pub(super) struct Episodes {
 }
 
 impl Episodes {
+    fn handoff_deadline(&self, now: Instant) -> Option<Instant> {
+        self.last_saturated
+            .map(|last| last + TICK)
+            .filter(|&deadline| now < deadline)
+    }
+
+    /// Only saturation can open an episode, and handoff can only bridge one
+    /// within `TICK` of the last saturation sample. Outside those windows,
+    /// `observe` ignores candidate accounts.
+    pub(super) fn needs_candidates(&self, pressure: Pressure, now: Instant) -> bool {
+        match pressure {
+            Pressure::Saturated => true,
+            Pressure::Handoff => self.handoff_deadline(now).is_some(),
+            Pressure::Idle => false,
+        }
+    }
+
     pub(super) fn observe(
         &mut self,
         at: Sample,
@@ -132,10 +149,7 @@ impl Episodes {
                 self.last_saturated = Some(at.monotonic);
                 None
             }
-            (Pressure::Handoff, true) => self
-                .last_saturated
-                .map(|last| last + TICK)
-                .filter(|&deadline| at.monotonic < deadline),
+            (Pressure::Handoff, true) => self.handoff_deadline(at.monotonic),
             _ => {
                 self.last_saturated = None;
                 None

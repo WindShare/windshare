@@ -281,17 +281,21 @@ fn log_reclassifications(reclassified: Vec<(Principal, Class, Class)>) {
 impl Drop for LaneLease {
     fn drop(&mut self) {
         let mut state = self.governor.state.lock().expect("governor");
-        state.remove(self.id);
-        let emitted = self
-            .governor
-            .usage
-            .reporting_issuer()
-            .map_or_else(Vec::new, |issuer| {
-                // Re-evaluate the remaining ready writers. Closing an unrelated idle lane
-                // must not interrupt another account's ongoing contention episode.
-                let now = Instant::now();
-                state.grant_pending(None, now, Some((issuer, Sample::now(now))))
-            });
+        let was_active = state.remove(self.id);
+        let emitted = if was_active {
+            self.governor
+                .usage
+                .reporting_issuer()
+                .map_or_else(Vec::new, |issuer| {
+                    // Only an active lane could hold a grant, scheduler demand, or
+                    // contention vote. Re-evaluate remaining writers without
+                    // disrupting unrelated episodes when an idle lane closes.
+                    let now = Instant::now();
+                    state.grant_pending(None, now, Some((issuer, Sample::now(now))))
+                })
+        } else {
+            Vec::new()
+        };
         drop(state);
         self.governor.collect(&emitted);
     }
