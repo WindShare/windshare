@@ -230,20 +230,24 @@ fn priority_records_require_canonical_bounded_intervals_in_the_reported_day() {
 }
 
 #[test]
-fn lookup_requires_sorted_distinct_accounts() {
+fn lookup_requires_bounded_sorted_distinct_accounts() {
     let mut batch = sample_status(None);
+    let ascending: Vec<AccountId> = (1..=u128::try_from(STATUS_BATCH_ENTRIES + 1).unwrap())
+        .map(u128::to_be_bytes)
+        .collect();
+    let max_accounts = ascending[..STATUS_BATCH_ENTRIES].to_vec();
     for accounts in [
         vec![],
         vec![[0; 16]],
         vec![[2; 16], [1; 16]],
         vec![[1; 16]; 2],
-        vec![[1; 16]; STATUS_BATCH_ENTRIES + 1],
+        ascending,
     ] {
         batch.body = ReportBody::EntitlementLookup { accounts };
         assert!(!batch.valid());
     }
-    batch.body = ReportBody::EntitlementLookup {
-        accounts: vec![[1; 16], [2; 16]],
-    };
-    assert!(batch.valid());
+    for accounts in [vec![[1; 16], [2; 16]], max_accounts] {
+        batch.body = ReportBody::EntitlementLookup { accounts };
+        assert!(batch.valid());
+    }
 }
