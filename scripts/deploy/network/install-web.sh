@@ -143,18 +143,6 @@ for release in retained:
 
 for version, src_dir in desired.items():
     sync_tree(src_dir, downloads_dir / version, stage_root)
-
-active_latest = active / "downloads" / "latest"
-if active_latest.is_file() and not active_latest.is_symlink():
-    dst_latest = downloads_dir / "latest"
-    if dst_latest.is_dir() and not dst_latest.is_symlink():
-        shutil.rmtree(dst_latest)
-    if not (dst_latest.exists() and not dst_latest.is_symlink() and os.path.samefile(active_latest, dst_latest)):
-        staged_latest = stage_root / f"f.{os.getpid()}.latest"
-        if staged_latest.exists() or staged_latest.is_symlink():
-            staged_latest.unlink()
-        link_or_copy(active_latest, staged_latest)
-        os.replace(staged_latest, dst_latest)
 PY
 
 # Serialize the release switch with the timer, which may still be reading the old current.
@@ -210,13 +198,8 @@ for release in retained:
         if not version_dir.is_symlink() and version_dir.is_dir() and not version_dir.name.startswith("."):
             keep_versions.add(version_dir.name)
 
-active_latest = active / "downloads" / "latest"
-keep_latest = active_latest.is_file() and not active_latest.is_symlink()
-
 removed_downloads = 0
 for existing in list(downloads_dir.iterdir()):
-    if existing.name == "latest" and keep_latest and not existing.is_symlink() and existing.is_file():
-        continue
     if existing.name in keep_versions and not existing.is_symlink() and existing.is_dir():
         continue
     if existing.is_dir() and not existing.is_symlink():

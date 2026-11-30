@@ -2,7 +2,7 @@
 
 ## macOS and Linux (quick install)
 
-Download, SHA-256 verify against `SHA256SUMS`, and install `wind` into `~/.local/bin`:
+Download, SHA-256 verify against `SHA256SUMS`, install `wind` into `~/.local/bin`, and add it to your shell `PATH`:
 
 ```sh
 # Official global / mainland China entry
@@ -12,7 +12,7 @@ curl -fsSL https://ws.ourworld.top/get-wind.sh | sh
 curl -fsSL https://raw.githubusercontent.com/WindShare/windshare/main/scripts/install/get-wind.sh | sh
 ```
 
-Pass `--version vX.Y.Z`, `--dir <path>`, or `--base-url <mirror>` via `sh -s -- ...` to pin a release, change the install directory, or use a download mirror.
+Pass `--version vX.Y.Z`, `--dir <path>`, `--base-url <mirror>`, or `--no-modify-path` via `sh -s -- ...` to pin a release, change the install directory, use a download mirror, or leave shell profiles untouched.
 macOS and Linux users can also install and upgrade via Homebrew:
 
 ```sh

@@ -232,6 +232,8 @@ describe('portal release download recommendation', () => {
       .toBe('curl -fsSL https://ws.ourworld.top/get-wind.sh | sh')
     expect(buildQuickInstallCommand({ platform: 'linux', arch: 'amd64' }, 'https://windshare.cc/'))
       .toBe('curl -fsSL https://windshare.cc/get-wind.sh | sh')
+    expect(buildQuickInstallCommand({ platform: 'macos', arch: undefined }, 'https://evil.example;id'))
+      .toBe('curl -fsSL https://ws.ourworld.top/get-wind.sh | sh')
     expect(buildQuickInstallCommand({ platform: 'windows', arch: 'amd64' })).toBeUndefined()
   })
 

@@ -83,7 +83,7 @@ test('SaaS link hostname requires validated TLS and refuses another Worker route
   await assert.rejects(deployFrontend({ inputs, cloudflare, deploy }), /route must belong/);
   assert.deepEqual(frontendConfig(inputs).routes[1], { pattern: 'ws.ourworld.top/*', zone_id: inputs.route.zoneId });
 });
-test('frontend serves assets, refuses absent directory and redirects only versioned installer paths', async () => {
+test('frontend serves assets, refuses absent directory and redirects only versioned installer paths', async t => {
   const env = { ASSETS: { fetch: async () => new Response('page', { headers: { 'Content-Type': 'text/html' } }) } };
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/share'), env)).status, 200);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/.well-known/windshare-network'), env)).status, 503);
@@ -134,6 +134,21 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   assert.equal(latest.status, 200);
   assert.equal(latest.headers.get('Cache-Control'), 'public, max-age=60');
   assert.equal(await latest.text(), 'v0.1.8\n');
+
+  // Fail loudly if the bundled installer script is missing its origin placeholder.
+  const errors = [];
+  t.mock.method(console, 'error', (event, fields) => errors.push({ event, ...fields }));
+  const driftedEnv = {
+    ASSETS: {
+      fetch: async () => new Response('#!/usr/bin/env sh\necho drifted\n', {
+        headers: { 'Content-Type': 'application/x-sh' },
+      }),
+    },
+  };
+  const drifted = await worker.fetch(new Request('https://windshare.cc/get-wind.sh'), driftedEnv);
+  assert.equal(drifted.status, 500);
+  assert.equal(drifted.headers.get('Cache-Control'), 'no-store');
+  assert.deepEqual(errors, [{ event: 'hosted_installer_origin_bind_failed', origin: 'https://windshare.cc' }]);
 });
 
 test('signed directory mirrors are readable from self-hosted frontends', async t => {

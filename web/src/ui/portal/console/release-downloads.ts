@@ -44,6 +44,7 @@ declare global {
 }
 
 const DEFAULT_INSTALL_ORIGIN = 'https://ws.ourworld.top'
+const SAFE_INSTALL_ORIGIN = /^https?:\/\/[A-Za-z0-9.:-]+$/u
 const MOBILE_PATTERN = /android|iphone|ipad|ipod|mobile/i
 const WINDOWS_PATTERN = /win/i
 const MACOS_PATTERN = /mac|darwin/i
@@ -187,7 +188,7 @@ function normalizeInstallOrigin(origin: string | undefined): string | undefined 
   let end = trimmed.length
   while (end > 0 && trimmed.charCodeAt(end - 1) === 47) end -= 1
   const normalized = trimmed.slice(0, end)
-  return /^https?:\/\/[^/\s]+$/u.test(normalized) ? normalized : undefined
+  return SAFE_INSTALL_ORIGIN.test(normalized) ? normalized : undefined
 }
 
 function readWindowOrigin(): string | undefined {

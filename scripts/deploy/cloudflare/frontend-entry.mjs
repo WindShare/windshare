@@ -44,11 +44,13 @@ async function serveHostedInstaller(request, env, url) {
     return new Response(null, { status: 200, headers: plainTextHeaders('no-cache') });
   }
   const source = await asset.text();
-  // Keep backup and custom frontend hosts self-contained by binding the script's
-  // default download base to the serving origin instead of redirecting back to one host.
-  const body = SAFE_INSTALL_ORIGIN.test(url.origin) && DEFAULT_DOWNLOAD_BASE_LINE.test(source)
-    ? source.replace(DEFAULT_DOWNLOAD_BASE_LINE, `DEFAULT_DOWNLOAD_BASE="${url.origin}/downloads"`)
-    : source;
+  // Fail loudly instead of serving a script bound to the wrong origin if the
+  // bundled installer template ever drifts out of sync with this handler.
+  if (!SAFE_INSTALL_ORIGIN.test(url.origin) || !DEFAULT_DOWNLOAD_BASE_LINE.test(source)) {
+    console.error('hosted_installer_origin_bind_failed', { origin: url.origin });
+    return new Response(null, { status: 500, headers: { 'Cache-Control': 'no-store' } });
+  }
+  const body = source.replace(DEFAULT_DOWNLOAD_BASE_LINE, `DEFAULT_DOWNLOAD_BASE="${url.origin}/downloads"`);
   return new Response(body, { status: 200, headers: plainTextHeaders('no-cache') });
 }
 

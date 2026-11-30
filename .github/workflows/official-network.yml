@@ -91,7 +91,6 @@ jobs:
                 ;;
             esac
           done
-          printf '%s\n' "$RELEASE_VERSION" > "official/downloads/latest"
       - uses: actions/setup-node@v7
         with:
           node-version: 24

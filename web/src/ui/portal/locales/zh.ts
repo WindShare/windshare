@@ -77,6 +77,7 @@ export const zh: typeof en = {
   quickInstall: '一键安装',
   copyInstall: '复制安装命令',
   copyShort: '复制',
+  copyRetryShort: '重试',
   allReleases: '全部版本',
   downloadDesktopTarget: '下载 {platform} 版',
   downloadCliTarget: '下载 {platform} CLI',

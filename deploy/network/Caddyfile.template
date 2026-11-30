@@ -24,6 +24,7 @@ ws.ourworld.top {
         }
     }
     # Never fall back to SPA HTML so missing installer endpoints cannot pipe HTML into sh.
+    # Both endpoints read from /srv/windshare/current/web so release switches and rollbacks stay atomic.
     handle /get-wind.sh {
         @installer file /get-wind.sh
         handle @installer {
@@ -36,7 +37,6 @@ ws.ourworld.top {
         }
     }
     handle /downloads/latest {
-        root * /srv/windshare
         @latest file /downloads/latest
         handle @latest {
             header Cache-Control "public, max-age=60"

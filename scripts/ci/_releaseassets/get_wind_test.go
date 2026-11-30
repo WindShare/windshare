@@ -75,8 +75,17 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		return string(out), err
 	}
 
-	runInstaller := func(dest string, extraEnv []string, args ...string) (string, error) {
-		env := append(cleanLoopbackEnv(os.Environ()),
+	baseEnv := func(home string, extraEnv ...string) []string {
+		env := filterEnvKeys(cleanLoopbackEnv(os.Environ()), "HOME", "ZDOTDIR", "XDG_CONFIG_HOME", "WINDSHARE_NO_MODIFY_PATH")
+		if home != "" {
+			env = append(env, "HOME="+filepath.ToSlash(home))
+		}
+		return append(env, extraEnv...)
+	}
+
+	runInstaller := func(t *testing.T, dest string, extraEnv []string, args ...string) (string, error) {
+		t.Helper()
+		env := baseEnv(t.TempDir(),
 			"WINDSHARE_OS=darwin",
 			"WINDSHARE_ARCH=arm64",
 			"WINDSHARE_LATEST_URL="+server.URL+"/releases/latest",
@@ -88,7 +97,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 
 	t.Run("explicit version installs and verifies checksum", func(t *testing.T) {
 		dest := t.TempDir()
-		out, err := runInstaller(dest, nil, "--version", version)
+		out, err := runInstaller(t, dest, nil, "--version", version)
 		if err != nil {
 			t.Fatalf("get-wind.sh failed: %v\n%s", err, out)
 		}
@@ -106,7 +115,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		currentSums = strings.TrimSuffix(validSums, "\n")
 		defer func() { currentSums = validSums }()
 
-		out, err := runInstaller(dest, nil, "--version", version)
+		out, err := runInstaller(t, dest, nil, "--version", version)
 		if err != nil {
 			t.Fatalf("installer failed without trailing newline: %v\n%s", err, out)
 		}
@@ -115,7 +124,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 
 	t.Run("resolves latest release via redirect", func(t *testing.T) {
 		dest := t.TempDir()
-		out, err := runInstaller(dest, nil)
+		out, err := runInstaller(t, dest, nil)
 		if err != nil {
 			t.Fatalf("latest resolution failed: %v\n%s", err, out)
 		}
@@ -127,7 +136,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		serveMirrorLatest = true
 		defer func() { serveMirrorLatest = false }()
 
-		env := append(cleanLoopbackEnv(os.Environ()),
+		env := baseEnv(t.TempDir(),
 			"WINDSHARE_OS=darwin",
 			"WINDSHARE_ARCH=arm64",
 			"WINDSHARE_REPO=invalid/must-not-be-called",
@@ -141,7 +150,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 
 	t.Run("suggests --version when mirror latest and fallback probe both fail", func(t *testing.T) {
 		dest := t.TempDir()
-		out, err := runInstaller(dest, []string{"WINDSHARE_LATEST_URL=" + server.URL + "/missing"})
+		out, err := runInstaller(t, dest, []string{"WINDSHARE_LATEST_URL=" + server.URL + "/missing"})
 		if err == nil {
 			t.Fatalf("expected latest resolution failure, got success:\n%s", out)
 		}
@@ -152,8 +161,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 
 	t.Run("supports --dir when HOME is unset", func(t *testing.T) {
 		dest := t.TempDir()
-		env := filterEnvKey(cleanLoopbackEnv(os.Environ()), "HOME")
-		env = append(env, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64")
+		env := baseEnv("", "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64")
 		out, err := runScript(script, env, "--dir", filepath.ToSlash(dest), "--base-url", server.URL+"/download", "--version", version)
 		if err != nil {
 			t.Fatalf("installer failed with unset HOME and explicit --dir: %v\n%s", err, out)
@@ -161,7 +169,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
 	})
 
-	t.Run("supports hosted copy with stamped download base resolving mirror latest without GitHub", func(t *testing.T) {
+	t.Run("supports hosted copy with stamped download base and idempotently updates zshrc", func(t *testing.T) {
 		raw, err := os.ReadFile(filepath.Join(repository, "scripts", "install", "get-wind.sh"))
 		if err != nil {
 			t.Fatal(err)
@@ -175,27 +183,173 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		serveMirrorLatest = true
 		defer func() { serveMirrorLatest = false }()
 
-		dest := t.TempDir()
-		env := append(cleanLoopbackEnv(os.Environ()),
+		home := t.TempDir()
+		zshrc := filepath.Join(home, ".zshrc")
+		// Seed without trailing newline to verify clean line separation.
+		if err := os.WriteFile(zshrc, []byte("# existing zsh config"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		env := baseEnv(home,
 			"WINDSHARE_OS=darwin",
 			"WINDSHARE_ARCH=arm64",
 			"WINDSHARE_REPO=invalid/must-not-be-called",
 			"SHELL=/bin/zsh",
 		)
-		out, err := runScript(filepath.ToSlash(hostedPath), env, "--dir", filepath.ToSlash(dest))
+		out, err := runScript(filepath.ToSlash(hostedPath), env)
 		if err != nil {
 			t.Fatalf("hosted get-wind.sh failed: %v\n%s", err, out)
 		}
-		assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
+		assertInstallerFile(t, filepath.Join(home, ".local", "bin", "wind"), wantBinary)
+		wantProfile := "# existing zsh config\nexport PATH=\"$HOME/.local/bin:$PATH\"\n"
+		assertInstallerFile(t, zshrc, wantProfile)
+		if !strings.Contains(out, "Added ~/.local/bin to PATH in ~/.zshrc.") {
+			t.Fatalf("expected zshrc update confirmation in output:\n%s", out)
+		}
+
+		// Re-running must stay idempotent and never append a duplicate PATH entry.
+		secondOut, err := runScript(filepath.ToSlash(hostedPath), env)
+		if err != nil {
+			t.Fatalf("second hosted get-wind.sh run failed: %v\n%s", err, secondOut)
+		}
+		assertInstallerFile(t, zshrc, wantProfile)
+		if !strings.Contains(secondOut, "~/.local/bin is already configured in ~/.zshrc.") {
+			t.Fatalf("expected already-configured message on rerun:\n%s", secondOut)
+		}
+	})
+
+	t.Run("targets bash_profile on macOS, bashrc on Linux, and conf.d on fish", func(t *testing.T) {
+		linuxArchiveName := "windshare-" + version + "-linux-amd64.tar.gz"
+		linuxArchivePath := filepath.Join(t.TempDir(), linuxArchiveName)
+		if err := archiveTarGz(linuxArchivePath, payloadDir, "windshare-"+version+"/", map[string]struct{}{"wind": {}}); err != nil {
+			t.Fatal(err)
+		}
+		linuxBytes, err := os.ReadFile(linuxArchivePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		linuxDigest := sha256.Sum256(linuxBytes)
+		linuxSums := validSums + hex.EncodeToString(linuxDigest[:]) + "  " + linuxArchiveName + "\n"
+		multiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/download/" + version + "/" + archiveFilename:
+				_, _ = w.Write(archiveBytes)
+			case "/download/" + version + "/" + linuxArchiveName:
+				_, _ = w.Write(linuxBytes)
+			case "/download/" + version + "/SHA256SUMS":
+				_, _ = w.Write([]byte(linuxSums))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer multiServer.Close()
+
+		macHome := t.TempDir()
+		macEnv := baseEnv(macHome, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64", "SHELL=/bin/bash")
+		out, err := runScript(script, macEnv, "--base-url", multiServer.URL+"/download", "--version", version)
+		if err != nil {
+			t.Fatalf("macOS bash install failed: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(macHome, ".bash_profile"), "export PATH=\"$HOME/.local/bin:$PATH\"\n")
+		if _, err := os.Stat(filepath.Join(macHome, ".bashrc")); !os.IsNotExist(err) {
+			t.Fatalf("macOS bash install should not create ~/.bashrc (stat err=%v)", err)
+		}
+
+		linuxHome := t.TempDir()
+		linuxEnv := baseEnv(linuxHome, "WINDSHARE_OS=linux", "WINDSHARE_ARCH=amd64", "SHELL=/bin/bash")
+		out, err = runScript(script, linuxEnv, "--base-url", multiServer.URL+"/download", "--version", version)
+		if err != nil {
+			t.Fatalf("Linux bash install failed: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(linuxHome, ".bashrc"), "export PATH=\"$HOME/.local/bin:$PATH\"\n")
+
+		fishHome := t.TempDir()
+		fishEnv := baseEnv(fishHome, "WINDSHARE_OS=linux", "WINDSHARE_ARCH=amd64", "SHELL=/usr/bin/fish")
+		out, err = runScript(script, fishEnv, "--base-url", multiServer.URL+"/download", "--version", version)
+		if err != nil {
+			t.Fatalf("fish install failed: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(fishHome, ".config", "fish", "conf.d", "wind.fish"), "fish_add_path --path \"$HOME/.local/bin\"\n")
+	})
+
+	t.Run("respects --no-modify-path and WINDSHARE_NO_MODIFY_PATH without touching profiles", func(t *testing.T) {
+		home := t.TempDir()
+		env := baseEnv(home, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64", "SHELL=/bin/bash")
+		out, err := runScript(script, env, "--base-url", server.URL+"/download", "--version", version, "--no-modify-path")
+		if err != nil {
+			t.Fatalf("--no-modify-path failed: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(home, ".local", "bin", "wind"), wantBinary)
+		if _, err := os.Stat(filepath.Join(home, ".bash_profile")); !os.IsNotExist(err) {
+			t.Fatalf("--no-modify-path unexpectedly created ~/.bash_profile (err=%v)", err)
+		}
+		if !strings.Contains(out, ">> ~/.bash_profile") {
+			t.Fatalf("expected macOS bash_profile manual hint in output:\n%s", out)
+		}
+
+		envHome := t.TempDir()
+		envOptOut := baseEnv(envHome, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64", "SHELL=/bin/zsh", "WINDSHARE_NO_MODIFY_PATH=1")
+		out, err = runScript(script, envOptOut, "--base-url", server.URL+"/download", "--version", version)
+		if err != nil {
+			t.Fatalf("WINDSHARE_NO_MODIFY_PATH=1 failed: %v\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(envHome, ".zshrc")); !os.IsNotExist(err) {
+			t.Fatalf("WINDSHARE_NO_MODIFY_PATH=1 unexpectedly created ~/.zshrc (err=%v)", err)
+		}
 		if !strings.Contains(out, ">> ~/.zshrc") {
-			t.Fatalf("expected zsh persistence hint in output:\n%s", out)
+			t.Fatalf("expected zshrc manual hint in output:\n%s", out)
+		}
+	})
+
+	t.Run("skips profile updates when install directory is already on PATH", func(t *testing.T) {
+		home := t.TempDir()
+		binDir := filepath.Join(home, ".local", "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Resolve the POSIX path string inside the target shell so PATH matches on both Unix and Windows Git sh.
+		resolvedOut, err := exec.Command(shell, "-c", `cd -- "$1" && pwd -P`, "_", filepath.ToSlash(binDir)).Output()
+		if err != nil {
+			t.Fatalf("resolve POSIX bin dir: %v", err)
+		}
+		posixBinDir := strings.TrimSpace(string(resolvedOut))
+		ctx, cancel := context.WithTimeout(context.Background(), installerTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, shell, "-c", `PATH="$1:$PATH" "$2" --base-url "$3" --version "$4"`,
+			"_", posixBinDir, script, server.URL+"/download", version)
+		cmd.Env = baseEnv(home, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64", "SHELL=/bin/zsh")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("already-on-PATH install failed: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(binDir, "wind"), wantBinary)
+		if _, err := os.Stat(filepath.Join(home, ".zshrc")); !os.IsNotExist(err) {
+			t.Fatalf("installer modified ~/.zshrc even though bin dir was on PATH (err=%v)", err)
+		}
+		if strings.Contains(string(out), "PATH") {
+			t.Fatalf("unexpected PATH message when bin dir is already on PATH:\n%s", out)
+		}
+	})
+
+	t.Run("warns and falls back to PATH hint when profile target is unwritable", func(t *testing.T) {
+		home := t.TempDir()
+		// A directory at ~/.zshrc cannot be appended to on any OS, including Windows Git sh.
+		if err := os.Mkdir(filepath.Join(home, ".zshrc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		env := baseEnv(home, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64", "SHELL=/bin/zsh")
+		out, err := runScript(script, env, "--base-url", server.URL+"/download", "--version", version)
+		if err != nil {
+			t.Fatalf("installer should succeed even when profile cannot be updated: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(home, ".local", "bin", "wind"), wantBinary)
+		if !strings.Contains(out, "skipping PATH update") || !strings.Contains(out, "export PATH=") {
+			t.Fatalf("expected graceful warning and fallback PATH hint:\n%s", out)
 		}
 	})
 
 	t.Run("handles unset SHELL when printing PATH hint", func(t *testing.T) {
 		dest := t.TempDir()
-		env := filterEnvKey(cleanLoopbackEnv(os.Environ()), "SHELL")
-		env = append(env, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64")
+		env := filterEnvKeys(baseEnv(t.TempDir(), "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64"), "SHELL")
 		out, err := runScript(script, env, "--dir", filepath.ToSlash(dest), "--base-url", server.URL+"/download", "--version", version)
 		if err != nil {
 			t.Fatalf("installer failed with unset SHELL: %v\n%s", err, out)
@@ -215,7 +369,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		currentSums = strings.Repeat("0", 64) + "  " + archiveFilename + "\n"
 		defer func() { currentSums = validSums }()
 
-		out, err := runInstaller(dest, nil, "--version", version)
+		out, err := runInstaller(t, dest, nil, "--version", version)
 		if err == nil {
 			t.Fatalf("expected checksum mismatch failure, got success:\n%s", out)
 		}
@@ -230,7 +384,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		currentSums = strings.Repeat("a", 64) + "  windshare-v0.2.1-linux-amd64.tar.gz\n"
 		defer func() { currentSums = validSums }()
 
-		out, err := runInstaller(dest, nil, "--version", version)
+		out, err := runInstaller(t, dest, nil, "--version", version)
 		if err == nil {
 			t.Fatalf("expected missing checksum failure, got success:\n%s", out)
 		}
@@ -239,17 +393,20 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects malformed version, leading zeroes, and unsupported platform", func(t *testing.T) {
+	t.Run("rejects malformed version, leading zeroes, invalid opt-out, and unsupported platform", func(t *testing.T) {
 		dest := t.TempDir()
 		for _, bad := range []string{"../v0.2.1", "v01.2.1", "v0.02.1", "v0.2.01"} {
-			if _, err := runInstaller(dest, nil, "--version", bad); err == nil {
+			if _, err := runInstaller(t, dest, nil, "--version", bad); err == nil {
 				t.Fatalf("accepted invalid version %q", bad)
 			}
 		}
-		if _, err := runInstaller(dest, []string{"WINDSHARE_OS=plan9"}, "--version", version); err == nil {
+		if _, err := runInstaller(t, dest, []string{"WINDSHARE_NO_MODIFY_PATH=maybe"}, "--version", version); err == nil {
+			t.Fatal("accepted invalid WINDSHARE_NO_MODIFY_PATH")
+		}
+		if _, err := runInstaller(t, dest, []string{"WINDSHARE_OS=plan9"}, "--version", version); err == nil {
 			t.Fatal("accepted unsupported OS")
 		}
-		if _, err := runInstaller(dest, []string{"WINDSHARE_ARCH=mips"}, "--version", version); err == nil {
+		if _, err := runInstaller(t, dest, []string{"WINDSHARE_ARCH=mips"}, "--version", version); err == nil {
 			t.Fatal("accepted unsupported architecture")
 		}
 	})
@@ -269,14 +426,20 @@ func cleanLoopbackEnv(inherited []string) []string {
 	return append(filtered, "NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost")
 }
 
-func filterEnvKey(env []string, drop string) []string {
+func filterEnvKeys(env []string, drop ...string) []string {
 	filtered := make([]string, 0, len(env))
 	for _, entry := range env {
 		key, _, _ := strings.Cut(entry, "=")
-		if strings.EqualFold(key, drop) {
-			continue
+		skip := false
+		for _, candidate := range drop {
+			if strings.EqualFold(key, candidate) {
+				skip = true
+				break
+			}
 		}
-		filtered = append(filtered, entry)
+		if !skip {
+			filtered = append(filtered, entry)
+		}
 	}
 	return filtered
 }

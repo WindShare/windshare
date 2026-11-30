@@ -54,7 +54,6 @@ class InstallWebDownloadsTests(unittest.TestCase):
         tag_index: int,
         version: str | None,
         assets: dict[str, bytes] | None = None,
-        latest: bytes | None = None,
         retain: int = 3,
         mtime_ns: int,
     ) -> tuple[Path, tuple[int, int, int]]:
@@ -69,8 +68,6 @@ class InstallWebDownloadsTests(unittest.TestCase):
         if version is not None:
             for name, content in (assets or {}).items():
                 entries[f"downloads/{version}/{name}"] = content
-        if latest is not None:
-            entries["downloads/latest"] = latest
 
         archive_path = root / f"artifact-{tag_index}.tar.gz"
         digest = make_archive(archive_path, entries)
@@ -225,38 +222,6 @@ class InstallWebDownloadsTests(unittest.TestCase):
             result = run_block(EXTRACT_BLOCK, str(bad_archive), str(candidate))
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Unexpected hidden download entry", result.stderr)
-
-    def test_updates_and_prunes_latest_version_pointer_with_active_release(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self._install_release(
-                root,
-                tag_index=1,
-                version="v0.1.8",
-                assets={"windshare-v0.1.8-linux-amd64.tar.gz": b"pkg-018"},
-                latest=b"v0.1.8\n",
-                mtime_ns=1_000_000_000,
-            )
-            self.assertEqual((root / "downloads/latest").read_bytes(), b"v0.1.8\n")
-
-            self._install_release(
-                root,
-                tag_index=2,
-                version="v0.1.9",
-                assets={"windshare-v0.1.9-linux-amd64.tar.gz": b"pkg-019"},
-                latest=b"v0.1.9\n",
-                mtime_ns=2_000_000_000,
-            )
-            self.assertEqual((root / "downloads/latest").read_bytes(), b"v0.1.9\n")
-
-            # A release without downloads/latest removes the stale pointer cleanly.
-            self._install_release(
-                root,
-                tag_index=3,
-                version=None,
-                mtime_ns=3_000_000_000,
-            )
-            self.assertFalse((root / "downloads/latest").exists())
 
 
 if __name__ == "__main__":

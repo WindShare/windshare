@@ -16,14 +16,16 @@ VERSION="${WINDSHARE_VERSION:-}"
 INSTALL_DIR="${WINDSHARE_INSTALL_DIR:-}"
 DOWNLOAD_BASE="${WINDSHARE_DOWNLOAD_BASE:-$DEFAULT_DOWNLOAD_BASE}"
 LATEST_URL="${WINDSHARE_LATEST_URL:-}"
+NO_MODIFY_PATH="${WINDSHARE_NO_MODIFY_PATH:-0}"
 
 usage() {
   cat <<'EOF'
-Usage: get-wind.sh [--version vX.Y.Z] [--dir <directory>] [--base-url <url>]
+Usage: get-wind.sh [--version vX.Y.Z] [--dir <directory>] [--base-url <url>] [--no-modify-path]
 
 Downloads the matching macOS or Linux wind release archive, verifies its
-SHA-256 checksum against SHA256SUMS, and installs wind into --dir
-(default: $HOME/.local/bin).
+SHA-256 checksum against SHA256SUMS, installs wind into --dir
+(default: $HOME/.local/bin), and adds --dir to your shell profile PATH
+unless --no-modify-path (or WINDSHARE_NO_MODIFY_PATH=1) is set.
 EOF
 }
 
@@ -49,6 +51,10 @@ while [ "$#" -gt 0 ]; do
       DOWNLOAD_BASE="$2"
       shift 2
       ;;
+    --no-modify-path)
+      NO_MODIFY_PATH="1"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -58,6 +64,12 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+case "$NO_MODIFY_PATH" in
+  ""|0|false) NO_MODIFY_PATH="0" ;;
+  1|true) NO_MODIFY_PATH="1" ;;
+  *) fail "invalid WINDSHARE_NO_MODIFY_PATH: $NO_MODIFY_PATH (expected 0, 1, false, or true)" ;;
+esac
 
 if [ -z "$INSTALL_DIR" ]; then
   [ -n "${HOME:-}" ] || fail "HOME is not set; pass --dir <directory>"
@@ -270,35 +282,160 @@ install -m 0755 -- "$BINARY" "$STAGED_TARGET"
 mv -f -- "$STAGED_TARGET" "$INSTALL_DIR/wind"
 STAGED_TARGET=""
 
-print_path_hint() {
+path_contains() {
+  target="$1"
+  case ":${PATH:-}:" in
+    *":${target}:"*|*":${target}/:"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_safe_profile_dir() {
+  nl="$(printf '\nx')"
+  nl="${nl%x}"
+  case "$1" in
+    *\"*|*\'*|*'$'*|*'`'*|*'\'*|*"$nl"*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+resolve_path_config() {
   dir="$1"
   shell_path="${SHELL:-}"
   shell_name="${shell_path##*/}"
+  PROFILE_FILE=""
+  PROFILE_DISPLAY=""
+  PROFILE_KIND="posix"
+  PATH_DIR_IS_SAFE="1"
+
+  canonical_home=""
+  if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
+    canonical_home="$(cd -- "$HOME" && pwd -P 2>/dev/null || printf '%s' "$HOME")"
+  fi
+
+  if [ -n "$canonical_home" ] && [ "$dir" = "${canonical_home%/}/.local/bin" ]; then
+    DISPLAY_DIR="~/.local/bin"
+    posix_path_expr='$HOME/.local/bin'
+    fish_path_expr='$HOME/.local/bin'
+  else
+    DISPLAY_DIR="$dir"
+    posix_path_expr="$dir"
+    fish_path_expr="$dir"
+    if ! is_safe_profile_dir "$dir"; then
+      PATH_DIR_IS_SAFE="0"
+    fi
+  fi
+
   case "$shell_name" in
     fish)
-      printf 'Add %s to your PATH:\n  fish_add_path "%s"\n' "$dir" "$dir"
-      return
+      PROFILE_KIND="fish"
+      if [ -n "${HOME:-}" ]; then
+        if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+          PROFILE_FILE="${XDG_CONFIG_HOME%/}/fish/conf.d/wind.fish"
+          PROFILE_DISPLAY="$PROFILE_FILE"
+        else
+          PROFILE_FILE="${HOME%/}/.config/fish/conf.d/wind.fish"
+          PROFILE_DISPLAY="~/.config/fish/conf.d/wind.fish"
+        fi
+      fi
       ;;
     zsh)
-      profile_hint="~/.zshrc"
+      if [ -n "${ZDOTDIR:-}" ]; then
+        PROFILE_FILE="${ZDOTDIR%/}/.zshrc"
+        if [ -n "${HOME:-}" ] && [ "${ZDOTDIR%/}" = "${HOME%/}" ]; then
+          PROFILE_DISPLAY="~/.zshrc"
+        else
+          PROFILE_DISPLAY="$PROFILE_FILE"
+        fi
+      elif [ -n "${HOME:-}" ]; then
+        PROFILE_FILE="${HOME%/}/.zshrc"
+        PROFILE_DISPLAY="~/.zshrc"
+      fi
       ;;
     bash)
-      profile_hint="~/.bashrc"
+      if [ -n "${HOME:-}" ]; then
+        # macOS terminals launch login shells that read ~/.bash_profile rather than ~/.bashrc.
+        if [ "$OS" = "darwin" ]; then
+          PROFILE_FILE="${HOME%/}/.bash_profile"
+          PROFILE_DISPLAY="~/.bash_profile"
+        else
+          PROFILE_FILE="${HOME%/}/.bashrc"
+          PROFILE_DISPLAY="~/.bashrc"
+        fi
+      fi
       ;;
-    *)
-      profile_hint=""
+    sh|dash|ash|ksh)
+      if [ -n "${HOME:-}" ]; then
+        PROFILE_FILE="${HOME%/}/.profile"
+        PROFILE_DISPLAY="~/.profile"
+      fi
       ;;
   esac
-  printf 'Add %s to your PATH:\n  export PATH="%s:$PATH"\n' "$dir" "$dir"
-  if [ -n "$profile_hint" ]; then
-    printf 'To persist across new shells:\n  echo '\''export PATH="%s:$PATH"'\'' >> %s\n' "$dir" "$profile_hint"
+
+  if [ "$PROFILE_KIND" = "fish" ]; then
+    PATH_LINE="fish_add_path --path \"${fish_path_expr}\""
+    ACTIVATE_CMD="$PATH_LINE"
+  else
+    PATH_LINE="export PATH=\"${posix_path_expr}:\$PATH\""
+    ACTIVATE_CMD="$PATH_LINE"
   fi
 }
 
+print_path_hint() {
+  dir="$1"
+  if [ "$PROFILE_KIND" = "fish" ]; then
+    printf 'Add %s to your PATH:\n  %s\n' "$dir" "$ACTIVATE_CMD"
+    return
+  fi
+  printf 'Add %s to your PATH:\n  %s\n' "$dir" "$ACTIVATE_CMD"
+  if [ -n "$PROFILE_DISPLAY" ]; then
+    printf 'To persist across new shells:\n  echo '\''%s'\'' >> %s\n' "$PATH_LINE" "$PROFILE_DISPLAY"
+  fi
+}
+
+configure_path() {
+  dir="$1"
+  resolve_path_config "$dir"
+  if [ "$NO_MODIFY_PATH" = "1" ] || [ -z "$PROFILE_FILE" ] || [ "$PATH_DIR_IS_SAFE" != "1" ]; then
+    print_path_hint "$dir"
+    return 0
+  fi
+  if [ -d "$PROFILE_FILE" ]; then
+    printf 'get-wind: warning: %s is a directory; skipping PATH update\n' "$PROFILE_DISPLAY" >&2
+    print_path_hint "$dir"
+    return 0
+  fi
+  if [ -f "$PROFILE_FILE" ] && grep -Fqx -- "$PATH_LINE" "$PROFILE_FILE" 2>/dev/null; then
+    printf '%s is already configured in %s.\n' "$DISPLAY_DIR" "$PROFILE_DISPLAY"
+    printf 'Restart your terminal or run:\n  %s\n' "$ACTIVATE_CMD"
+    return 0
+  fi
+  profile_parent="${PROFILE_FILE%/*}"
+  if ! mkdir -p -- "$profile_parent" 2>/dev/null; then
+    printf 'get-wind: warning: could not create %s; skipping PATH update\n' "$profile_parent" >&2
+    print_path_hint "$dir"
+    return 0
+  fi
+  if [ -e "$PROFILE_FILE" ] && [ ! -w "$PROFILE_FILE" ]; then
+    printf 'get-wind: warning: %s is not writable; skipping PATH update\n' "$PROFILE_DISPLAY" >&2
+    print_path_hint "$dir"
+    return 0
+  fi
+  if ! (
+    if [ -s "$PROFILE_FILE" ] && [ -n "$(tail -c 1 "$PROFILE_FILE" 2>/dev/null || true)" ]; then
+      printf '\n' >> "$PROFILE_FILE"
+    fi
+    printf '%s\n' "$PATH_LINE" >> "$PROFILE_FILE"
+  ) 2>/dev/null; then
+    printf 'get-wind: warning: could not update %s; skipping PATH update\n' "$PROFILE_DISPLAY" >&2
+    print_path_hint "$dir"
+    return 0
+  fi
+  printf 'Added %s to PATH in %s.\n' "$DISPLAY_DIR" "$PROFILE_DISPLAY"
+  printf 'Restart your terminal or run:\n  %s\n' "$ACTIVATE_CMD"
+}
+
 printf 'Installed %s/wind (%s, %s/%s).\n' "$INSTALL_DIR" "$VERSION" "$OS" "$ARCH"
-case ":${PATH:-}:" in
-  *":${INSTALL_DIR}:"*) ;;
-  *)
-    print_path_hint "$INSTALL_DIR"
-    ;;
-esac
+if ! path_contains "$INSTALL_DIR"; then
+  configure_path "$INSTALL_DIR"
+fi

@@ -27,6 +27,12 @@ export function QuickInstallBar({ command }: { readonly command: string }) {
     selection.addRange(range)
   }
 
+  const handleCodeClick = () => {
+    // Preserve deliberate partial drag-selection (for example inspecting the script URL).
+    if (typeof window !== 'undefined' && (window.getSelection()?.toString().length ?? 0) > 0) return
+    selectCommandText()
+  }
+
   const copy = async () => {
     setStatus('copying')
     try {
@@ -41,12 +47,12 @@ export function QuickInstallBar({ command }: { readonly command: string }) {
   let buttonLabel = t.copyShort
   if (status === 'copying') buttonLabel = t.copying
   else if (status === 'copied') buttonLabel = t.copied
-  else if (status === 'failed') buttonLabel = t.copyRetry
+  else if (status === 'failed') buttonLabel = t.copyRetryShort
 
   return (
     <div className="portal-install-wrap">
       <div className="portal-install-bar" aria-label={t.quickInstall}>
-        <code className="portal-install-code" title={command} onClick={selectCommandText}>
+        <code className="portal-install-code" title={command} onClick={handleCodeClick}>
           <span className="portal-install-prompt" aria-hidden="true">$ </span>
           <span ref={commandRef}>{command}</span>
         </code>

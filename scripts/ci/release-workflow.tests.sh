@@ -102,8 +102,9 @@ assert_contains "$workflow" 'actions/attest-build-provenance@v4'
 assert_precedes "$workflow" 'actions/attest-build-provenance@v4' 'gh release create "$RELEASE_VERSION" --verify-tag'
 assert_contains "$workflow" './scripts/ci/_homebrewformula'
 assert_contains "$workflow" 'HOMEBREW_TAP_REPO'
-assert_contains "$official_network" 'official/downloads/latest'
 assert_contains "$official_network" 'test -f web/dist/get-wind.sh'
+assert_contains "$official_network" 'test -f web/dist/downloads/latest'
+assert_not_contains "$official_network" 'official/downloads/latest'
 assert_contains "$weekly" 'release.ps1 -Version v0.0.0 -CommitSHA $env:GITHUB_SHA -NativeProfile windows-ntfs -Mode verify'
 [ "$(grep -Ec '^[[:space:]]+contents:[[:space:]]+write[[:space:]]*$' "$workflow")" -eq 1 ] ||
   fail "exactly one release job must receive contents: write"
