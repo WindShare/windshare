@@ -10,6 +10,8 @@ DEFAULT_DOWNLOAD_BASE=""
 CONNECT_TIMEOUT_SECS="15"
 PROBE_MAX_TIME_SECS="20"
 CHECKSUMS_MAX_TIME_SECS="30"
+ARCHIVE_SPEED_TIME_SECS="30"
+ARCHIVE_SPEED_LIMIT_BPS="1024"
 
 REPO="${WINDSHARE_REPO:-WindShare/windshare}"
 VERSION="${WINDSHARE_VERSION:-}"
@@ -257,7 +259,13 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 printf 'Downloading %s...\n' "$ARCHIVE_URL" >&2
-curl -fsSL --connect-timeout "$CONNECT_TIMEOUT_SECS" "$ARCHIVE_URL" -o "$TMP_DIR/$ARCHIVE" || fail "failed to download $ARCHIVE_URL"
+if [ -t 2 ]; then
+  # Interactive curl|sh keeps stderr attached to the user's TTY; show a compact
+  # progress bar for humans while CI and automated tests stay quiet.
+  curl -fL# --connect-timeout "$CONNECT_TIMEOUT_SECS" --speed-time "$ARCHIVE_SPEED_TIME_SECS" --speed-limit "$ARCHIVE_SPEED_LIMIT_BPS" "$ARCHIVE_URL" -o "$TMP_DIR/$ARCHIVE" || fail "failed to download $ARCHIVE_URL"
+else
+  curl -fsSL --connect-timeout "$CONNECT_TIMEOUT_SECS" --speed-time "$ARCHIVE_SPEED_TIME_SECS" --speed-limit "$ARCHIVE_SPEED_LIMIT_BPS" "$ARCHIVE_URL" -o "$TMP_DIR/$ARCHIVE" || fail "failed to download $ARCHIVE_URL"
+fi
 curl -fsSL --connect-timeout "$CONNECT_TIMEOUT_SECS" --max-time "$CHECKSUMS_MAX_TIME_SECS" "$CHECKSUMS_URL" -o "$TMP_DIR/SHA256SUMS" || fail "failed to download $CHECKSUMS_URL"
 
 EXPECTED_SHA="$(lookup_checksum "$TMP_DIR/SHA256SUMS" "$ARCHIVE")"
@@ -275,6 +283,10 @@ if [ ! -f "$BINARY" ] || [ -L "$BINARY" ]; then
   fail "archive did not contain windshare-${VERSION}/wind"
 fi
 
+REQUESTED_INSTALL_DIR="$INSTALL_DIR"
+while [ "$REQUESTED_INSTALL_DIR" != "/" ] && [ "${REQUESTED_INSTALL_DIR%/}" != "$REQUESTED_INSTALL_DIR" ]; do
+  REQUESTED_INSTALL_DIR="${REQUESTED_INSTALL_DIR%/}"
+done
 mkdir -p -- "$INSTALL_DIR"
 INSTALL_DIR="$(cd -- "$INSTALL_DIR" && pwd -P)"
 STAGED_TARGET="${INSTALL_DIR}/.wind.tmp.$$"
@@ -375,16 +387,23 @@ resolve_path_config() {
   if [ "$PROFILE_KIND" = "fish" ]; then
     PATH_LINE="fish_add_path --path \"${fish_path_expr}\""
     ACTIVATE_CMD="$PATH_LINE"
+    FISH_PERSIST_CMD="fish_add_path \"${fish_path_expr}\""
   else
     PATH_LINE="export PATH=\"${posix_path_expr}:\$PATH\""
     ACTIVATE_CMD="$PATH_LINE"
+    FISH_PERSIST_CMD=""
   fi
 }
 
 print_path_hint() {
   dir="$1"
+  if [ "$PATH_DIR_IS_SAFE" != "1" ]; then
+    printf 'Add %s to your PATH manually.\n' "$dir"
+    return
+  fi
   if [ "$PROFILE_KIND" = "fish" ]; then
     printf 'Add %s to your PATH:\n  %s\n' "$dir" "$ACTIVATE_CMD"
+    printf 'To persist across new shells:\n  %s\n' "$FISH_PERSIST_CMD"
     return
   fi
   printf 'Add %s to your PATH:\n  %s\n' "$dir" "$ACTIVATE_CMD"
@@ -436,6 +455,6 @@ configure_path() {
 }
 
 printf 'Installed %s/wind (%s, %s/%s).\n' "$INSTALL_DIR" "$VERSION" "$OS" "$ARCH"
-if ! path_contains "$INSTALL_DIR"; then
+if ! path_contains "$INSTALL_DIR" && ! path_contains "$REQUESTED_INSTALL_DIR"; then
   configure_path "$INSTALL_DIR"
 fi

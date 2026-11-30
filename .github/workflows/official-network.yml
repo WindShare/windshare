@@ -91,6 +91,7 @@ jobs:
                 ;;
             esac
           done
+          test -f "official/downloads/$RELEASE_VERSION/SHA256SUMS"
       - uses: actions/setup-node@v7
         with:
           node-version: 24

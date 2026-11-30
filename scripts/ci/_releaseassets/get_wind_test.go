@@ -298,6 +298,71 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		if !strings.Contains(out, ">> ~/.zshrc") {
 			t.Fatalf("expected zshrc manual hint in output:\n%s", out)
 		}
+
+		fishHome := t.TempDir()
+		fishOptOut := baseEnv(fishHome, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64", "SHELL=/usr/bin/fish")
+		out, err = runScript(script, fishOptOut, "--base-url", server.URL+"/download", "--version", version, "--no-modify-path")
+		if err != nil {
+			t.Fatalf("fish --no-modify-path failed: %v\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(fishHome, ".config", "fish", "conf.d", "wind.fish")); !os.IsNotExist(err) {
+			t.Fatalf("fish --no-modify-path unexpectedly created wind.fish (err=%v)", err)
+		}
+		if !strings.Contains(out, `fish_add_path --path "$HOME/.local/bin"`) || !strings.Contains(out, `fish_add_path "$HOME/.local/bin"`) {
+			t.Fatalf("expected session and persistent fish hints in output:\n%s", out)
+		}
+	})
+
+	t.Run("avoids unsafe shell snippets when --dir contains shell metacharacters", func(t *testing.T) {
+		home := t.TempDir()
+		// Use '$' rather than '\'' so Windows MSYS2 sh.exe argv parsing preserves subsequent flags.
+		unsafeDir := filepath.Join(t.TempDir(), "dir$dollar")
+		env := baseEnv(home, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64", "SHELL=/bin/zsh")
+		out, err := runScript(script, env, "--dir", filepath.ToSlash(unsafeDir), "--base-url", server.URL+"/download", "--version", version)
+		if err != nil {
+			t.Fatalf("unsafe --dir install failed: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(unsafeDir, "wind"), wantBinary)
+		if _, err := os.Stat(filepath.Join(home, ".zshrc")); !os.IsNotExist(err) {
+			t.Fatalf("unsafe --dir unexpectedly created ~/.zshrc (err=%v)", err)
+		}
+		if !strings.Contains(out, "to your PATH manually.") || strings.Contains(out, "echo '") || strings.Contains(out, "export PATH=") {
+			t.Fatalf("expected plain manual PATH reminder without unescaped shell snippet:\n%s", out)
+		}
+	})
+
+	t.Run("skips profile updates when symlinked install directory is already on PATH", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real-bin")
+		linkDir := filepath.Join(root, "link-bin")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Skipf("symlinks unavailable in this environment: %v", err)
+		}
+		posixLinkOut, err := exec.Command(shell, "-c", `cd -- "$1" && pwd -L`, "_", filepath.ToSlash(linkDir)).Output()
+		if err != nil {
+			t.Fatalf("resolve logical POSIX link dir: %v", err)
+		}
+		posixLinkDir := strings.TrimSpace(string(posixLinkOut))
+		home := t.TempDir()
+		ctx, cancel := context.WithTimeout(context.Background(), installerTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, shell, "-c", `PATH="$1:$PATH" "$2" --dir "$1" --base-url "$3" --version "$4"`,
+			"_", posixLinkDir, script, server.URL+"/download", version)
+		cmd.Env = baseEnv(home, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64", "SHELL=/bin/zsh")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("symlinked already-on-PATH install failed: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(realDir, "wind"), wantBinary)
+		if _, err := os.Stat(filepath.Join(home, ".zshrc")); !os.IsNotExist(err) {
+			t.Fatalf("installer modified ~/.zshrc even though symlinked bin dir was on PATH (err=%v)", err)
+		}
+		if strings.Contains(string(out), "PATH") {
+			t.Fatalf("unexpected PATH message when symlinked bin dir is already on PATH:\n%s", out)
+		}
 	})
 
 	t.Run("skips profile updates when install directory is already on PATH", func(t *testing.T) {

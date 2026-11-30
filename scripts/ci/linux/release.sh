@@ -73,6 +73,18 @@ WINDSHARE_GO_EXECUTABLE="$(command -v go)"
 export WINDSHARE_GO_EXECUTABLE
 
 host_kernel="$(uname -s)"
+if [ "$host_kernel" != "Linux" ]; then
+  case "$release_mode" in
+    package|package-relay)
+      echo "POSIX release $release_mode mode requires a Linux host (use package-cli for standalone CLI archives)" >&2
+      exit 2
+      ;;
+    all)
+      # Standalone wsrelay archives are Linux-only; align non-Linux all mode with windows/release.ps1.
+      package_kind="cli"
+      ;;
+  esac
+fi
 if [ "$run_verify" = false ]; then
   if [ -n "$native_profile" ]; then
     echo "POSIX release package mode does not execute native certification profiles" >&2

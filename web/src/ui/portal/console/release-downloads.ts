@@ -159,10 +159,6 @@ export function formatAssetLabel(copy: DownloadCopy, asset: Pick<ReleaseDownload
   return asset.kind === 'desktop' ? platform : copy.assetCliLabel.replace('{platform}', platform)
 }
 
-export function formatArchLabel(arch: ReleaseDownloadArch): string {
-  return ARCH_LABELS[arch]
-}
-
 export function formatAssetChipLabel(
   asset: ReleaseDownloadAsset,
   siblings: readonly ReleaseDownloadAsset[],

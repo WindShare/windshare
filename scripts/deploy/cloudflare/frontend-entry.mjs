@@ -7,14 +7,16 @@ const ASSET_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/;
 const SAFE_INSTALL_ORIGIN = /^https?:\/\/[A-Za-z0-9.:-]+$/;
 const DEFAULT_DOWNLOAD_BASE_LINE = /^DEFAULT_DOWNLOAD_BASE="[^"\r\n]*"$/m;
 
-async function fetchPlainAsset(request, env) {
+async function fetchPlainAsset(request, env, url, assetMethod = request.method) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return { response: new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } }) };
   }
-  const asset = await env.ASSETS.fetch(request);
+  // Strip client conditional/Range headers so ASSETS cannot return 304
+  // (misclassified as 404) or 206 partial slices to text rewriters.
+  const asset = await env.ASSETS.fetch(new Request(new URL(url.pathname, url.origin), { method: assetMethod }));
   const contentType = asset.headers.get('Content-Type') ?? '';
-  // Reject SPA HTML fallback so missing installer endpoints never pipe HTML into sh.
-  if (!asset.ok || contentType.toLowerCase().includes('text/html')) {
+  // Reject non-200 responses and SPA HTML fallback so missing installer endpoints never pipe HTML into sh.
+  if (asset.status !== 200 || contentType.toLowerCase().includes('text/html')) {
     return { response: new Response(null, { status: 404 }) };
   }
   return { asset };
@@ -28,8 +30,8 @@ function plainTextHeaders(cacheControl) {
   };
 }
 
-async function servePlainAsset(request, env, cacheControl) {
-  const { asset, response } = await fetchPlainAsset(request, env);
+async function servePlainAsset(request, env, url, cacheControl) {
+  const { asset, response } = await fetchPlainAsset(request, env, url);
   if (response) return response;
   return new Response(request.method === 'HEAD' ? null : asset.body, {
     status: 200,
@@ -38,17 +40,18 @@ async function servePlainAsset(request, env, cacheControl) {
 }
 
 async function serveHostedInstaller(request, env, url) {
-  const { asset, response } = await fetchPlainAsset(request, env);
+  // Always read the bundled script via GET so HEAD also validates origin/template integrity.
+  const { asset, response } = await fetchPlainAsset(request, env, url, 'GET');
   if (response) return response;
-  if (request.method === 'HEAD') {
-    return new Response(null, { status: 200, headers: plainTextHeaders('no-cache') });
-  }
   const source = await asset.text();
   // Fail loudly instead of serving a script bound to the wrong origin if the
   // bundled installer template ever drifts out of sync with this handler.
   if (!SAFE_INSTALL_ORIGIN.test(url.origin) || !DEFAULT_DOWNLOAD_BASE_LINE.test(source)) {
     console.error('hosted_installer_origin_bind_failed', { origin: url.origin });
     return new Response(null, { status: 500, headers: { 'Cache-Control': 'no-store' } });
+  }
+  if (request.method === 'HEAD') {
+    return new Response(null, { status: 200, headers: plainTextHeaders('no-cache') });
   }
   const body = source.replace(DEFAULT_DOWNLOAD_BASE_LINE, `DEFAULT_DOWNLOAD_BASE="${url.origin}/downloads"`);
   return new Response(body, { status: 200, headers: plainTextHeaders('no-cache') });
@@ -61,7 +64,7 @@ export default {
       return serveHostedInstaller(request, env, url);
     }
     if (url.pathname === '/downloads/latest') {
-      return servePlainAsset(request, env, 'public, max-age=60');
+      return servePlainAsset(request, env, url, 'public, max-age=60');
     }
     if (url.pathname.startsWith('/downloads/')) {
       if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } });

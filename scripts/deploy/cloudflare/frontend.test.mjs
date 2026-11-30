@@ -103,6 +103,13 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   const hostedEnv = {
     ASSETS: {
       fetch: async request => {
+        // Simulate real Cloudflare Static Assets honoring conditional/Range headers if leaked.
+        if (request.headers.has('If-None-Match') || request.headers.has('If-Modified-Since')) {
+          return new Response(null, { status: 304 });
+        }
+        if (request.headers.has('Range')) {
+          return new Response('#!/usr/bin/env sh\n', { status: 206, headers: { 'Content-Type': 'application/x-sh' } });
+        }
         const { pathname } = new URL(request.url);
         if (pathname === '/get-wind.sh') {
           return new Response('#!/usr/bin/env sh\nDEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"\n', {
@@ -121,6 +128,19 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   assert.equal(installer.headers.get('X-Content-Type-Options'), 'nosniff');
   assert.equal(await installer.text(), '#!/usr/bin/env sh\nDEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"\n');
 
+  // Conditional cache revalidation and Range headers must not trigger 304->404 or 206->500/truncation.
+  const revalidatedInstaller = await worker.fetch(new Request('https://windshare.cc/get-wind.sh', {
+    headers: { 'If-None-Match': '"abc"', Range: 'bytes=0-15' },
+  }), hostedEnv);
+  assert.equal(revalidatedInstaller.status, 200);
+  assert.equal(await revalidatedInstaller.text(), '#!/usr/bin/env sh\nDEFAULT_DOWNLOAD_BASE="https://windshare.cc/downloads"\n');
+
+  const revalidatedLatest = await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest', {
+    headers: { 'If-Modified-Since': 'Wed, 21 Oct 2026 07:28:00 GMT', Range: 'bytes=0-2' },
+  }), hostedEnv);
+  assert.equal(revalidatedLatest.status, 200);
+  assert.equal(await revalidatedLatest.text(), 'v0.1.8\n');
+
   // Backup and custom frontend hosts keep installer downloads on their own origin.
   const backupInstaller = await worker.fetch(new Request('https://windshare.cc/get-wind.sh'), hostedEnv);
   assert.equal(backupInstaller.status, 200);
@@ -135,7 +155,11 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   assert.equal(latest.headers.get('Cache-Control'), 'public, max-age=60');
   assert.equal(await latest.text(), 'v0.1.8\n');
 
-  // Fail loudly if the bundled installer script is missing its origin placeholder.
+  const headLatest = await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest', { method: 'HEAD' }), hostedEnv);
+  assert.equal(headLatest.status, 200);
+  assert.equal(await headLatest.text(), '');
+
+  // Fail loudly if the bundled installer script is missing its origin placeholder (both GET and HEAD).
   const errors = [];
   t.mock.method(console, 'error', (event, fields) => errors.push({ event, ...fields }));
   const driftedEnv = {
@@ -148,7 +172,13 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   const drifted = await worker.fetch(new Request('https://windshare.cc/get-wind.sh'), driftedEnv);
   assert.equal(drifted.status, 500);
   assert.equal(drifted.headers.get('Cache-Control'), 'no-store');
-  assert.deepEqual(errors, [{ event: 'hosted_installer_origin_bind_failed', origin: 'https://windshare.cc' }]);
+  const driftedHead = await worker.fetch(new Request('https://windshare.cc/get-wind.sh', { method: 'HEAD' }), driftedEnv);
+  assert.equal(driftedHead.status, 500);
+  assert.equal(driftedHead.headers.get('Cache-Control'), 'no-store');
+  assert.deepEqual(errors, [
+    { event: 'hosted_installer_origin_bind_failed', origin: 'https://windshare.cc' },
+    { event: 'hosted_installer_origin_bind_failed', origin: 'https://windshare.cc' },
+  ]);
 });
 
 test('signed directory mirrors are readable from self-hosted frontends', async t => {

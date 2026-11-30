@@ -51,7 +51,7 @@ export function QuickInstallBar({ command }: { readonly command: string }) {
 
   return (
     <div className="portal-install-wrap">
-      <div className="portal-install-bar" aria-label={t.quickInstall}>
+      <div className="portal-install-bar" role="group" aria-label={t.quickInstall}>
         <code className="portal-install-code" title={command} onClick={handleCodeClick}>
           <span className="portal-install-prompt" aria-hidden="true">$ </span>
           <span ref={commandRef}>{command}</span>
@@ -61,7 +61,7 @@ export function QuickInstallBar({ command }: { readonly command: string }) {
           className="portal-install-copy"
           onClick={() => { void copy() }}
           disabled={status === 'copying'}
-          aria-label={t.copyInstall}
+          aria-label={status === 'idle' ? t.copyInstall : undefined}
         >
           <PortalIcon name={status === 'copied' ? 'check' : 'clipboard'} size={14} />
           <span>{buttonLabel}</span>
