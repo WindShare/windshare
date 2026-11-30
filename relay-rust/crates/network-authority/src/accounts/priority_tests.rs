@@ -91,15 +91,33 @@ fn entitlement_lookups_are_read_only_fresh_and_private_to_enrolled_nodes() {
     let id = node.verifying_key().to_bytes();
     authority.seed_node(id, Zone::Global, "relay");
     let now = authority.environment.now;
-    let body = ReportBody::EntitlementLookup {
-        accounts: vec![session.account],
+    let missing = if session.account == [u8::MAX; 16] {
+        [1; 16]
+    } else {
+        [u8::MAX; 16]
     };
+    let mut accounts = vec![session.account, missing];
+    accounts.sort_unstable();
+    let body = ReportBody::EntitlementLookup { accounts };
     let request = signed(&authority, &node, body.clone(), now);
     let writes = authority.store.put_count;
-    let ReportResult::Entitlements { entitlements } = reply(&mut authority, &request) else {
-        panic!("expected lookup reply")
-    };
+    let mut entitlements = Vec::new();
+    let served_events = observability::capture_events(|| {
+        let ReportResult::Entitlements {
+            entitlements: found,
+        } = reply(&mut authority, &request)
+        else {
+            panic!("expected lookup reply")
+        };
+        entitlements = found;
+    });
+    assert_eq!(entitlements.len(), 1);
     assert_eq!(entitlements[0].entitlement, session.entitlement);
+    let served = observability::events_named(&served_events, "node_entitlement_lookup_served");
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0]["level"], "DEBUG");
+    assert_eq!(served[0]["fields"]["requested"], 2);
+    assert_eq!(served[0]["fields"]["entitlements"], 1);
     for at in [now - trust::CLOCK_SKEW - 1, now + trust::CLOCK_SKEW + 1] {
         let invalid = signed(&authority, &node, body.clone(), at);
         assert!(matches!(
@@ -124,13 +142,69 @@ fn entitlement_lookups_are_read_only_fresh_and_private_to_enrolled_nodes() {
     )
     .unwrap();
     authority.store.reset_reads();
-    assert!(
-        matches!(authority.usage(&request).unwrap_err().downcast::<Fault>().unwrap(), Fault::Denied { reason } if reason == "node_unregistered")
-    );
+    let denied_events = observability::capture_events(|| {
+        assert!(
+            matches!(authority.usage(&request).unwrap_err().downcast::<Fault>().unwrap(), Fault::Denied { reason } if reason == "node_unregistered")
+        );
+    });
+    let denied = observability::events_named(&denied_events, "node_entitlement_lookup_denied");
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0]["level"], "DEBUG");
+    assert_eq!(denied[0]["fields"]["requested"], 2);
+    assert_eq!(denied[0]["fields"]["reason"], "node_unregistered");
     assert_eq!(
         authority.store.key_reads(&key("account", &session.account)),
         0
     );
+}
+
+#[test]
+fn corrupted_priority_seconds_recomputes_without_underflowing_trace_delta() {
+    let mut authority = fixture();
+    let account = authority
+        .register("source", registration(1))
+        .unwrap()
+        .account;
+    let node = SigningKey::from_bytes(&[14; 32]);
+    authority.seed_node(node.verifying_key().to_bytes(), Zone::Global, "relay");
+    let now = authority.environment.now;
+    let day = now / DAY_SECONDS;
+    save(
+        &mut authority.store,
+        &format!("{}/{day}", key("usage", &account)),
+        &DailyUsageRecord {
+            bytes: 0,
+            version: 1,
+            priority_intervals: Vec::new(),
+            priority_seconds: 500,
+        },
+    )
+    .unwrap();
+    let request = signed(
+        &authority,
+        &node,
+        ReportBody::Usage {
+            seq: NonZeroU64::new(1).unwrap(),
+            records: vec![UsageRecord {
+                account,
+                day,
+                bytes: 0,
+                priority_intervals: vec![DayInterval(10, 20)],
+            }],
+        },
+        now,
+    );
+    let events = observability::capture_events(|| {
+        reply(&mut authority, &request);
+    });
+    let daily = authority.daily_usage(&account, day).unwrap();
+    assert_eq!(daily.priority_seconds, 10);
+    assert_eq!(daily.priority_intervals, [DayInterval(10, 20)]);
+    let debited = observability::events_named(&events, "account_priority_debited");
+    assert_eq!(debited.len(), 1);
+    assert_eq!(debited[0]["fields"]["reported_seconds"], 10);
+    assert_eq!(debited[0]["fields"]["merged_delta_seconds"], 0);
+    assert_eq!(debited[0]["fields"]["total_priority_seconds"], 10);
 }
 
 #[test]
@@ -146,6 +220,12 @@ fn historical_rows_keep_the_allowance_revision_when_priority_policy_changes() {
     save(&mut authority.store, "settings", &old).unwrap();
     save(&mut authority.store, "daily-bytes-version", &17).unwrap();
     let usage: DailyUsageRecord = serde_json::from_str(r#"{"bytes":10,"version":3}"#).unwrap();
+    assert!(
+        serde_json::to_value(&usage)
+            .unwrap()
+            .get("priority_intervals")
+            .is_none()
+    );
     let policy = authority
         .entitlement_policy(authority.environment.now)
         .unwrap();

@@ -9,7 +9,7 @@ const STORED_INTERVAL_LIMIT: usize = 4096;
 pub struct DailyUsageRecord {
     pub bytes: u64,
     pub version: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub priority_intervals: Vec<DayInterval>,
     #[serde(default)]
     pub priority_seconds: u64,

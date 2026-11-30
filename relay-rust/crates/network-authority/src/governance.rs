@@ -11,6 +11,7 @@ use windshare_relay_access::restrictions::Restriction;
 const MAX_REPORT_REASON: usize = 2000;
 const MAX_CONSOLE_REVIEWS: usize = 1000;
 const REPORT_PAGE_SIZE: usize = 50;
+const MIN_DAILY_PRIORITY_SECONDS: u64 = 60;
 #[derive(Clone, Copy, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Block {
@@ -66,7 +67,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         ensure!(
             (16..=30).contains(&settings.pow_bits)
                 && settings.daily_bytes > 0
-                && (60..=windshare_relay_access::entitlement::DAY_SECONDS)
+                && (MIN_DAILY_PRIORITY_SECONDS..=windshare_relay_access::entitlement::DAY_SECONDS)
                     .contains(&settings.daily_priority_seconds)
                 && settings.source_rate.burst > 0
                 && settings.source_rate.refill_seconds > 0

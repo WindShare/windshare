@@ -42,15 +42,19 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let batch: Batch = parse_signed(signed)?;
         let now = self.environment.now();
         ensure!(batch.valid(), Fault::Invalid);
-        let usage = matches!(batch.body, ReportBody::Usage { .. });
         let reporting = self.authenticate_node(batch.issuer, batch.node, USAGE_DOMAIN, signed)?;
         // Queued accounting batches can arrive after an outage, so only future
-        // skew is bounded. Live status heartbeats must sit within the symmetric
-        // clock-skew window so stale signed status batches cannot be replayed.
-        let fresh = if usage {
-            batch.created_at <= now.saturating_add(trust::CLOCK_SKEW)
-        } else {
-            batch.created_at.abs_diff(now) <= trust::CLOCK_SKEW
+        // skew is bounded. Live status heartbeats and entitlement lookups must
+        // sit within the symmetric clock-skew window so stale signed requests
+        // cannot be replayed.
+        let (usage, fresh) = match &batch.body {
+            ReportBody::Usage { .. } => (
+                true,
+                batch.created_at <= now.saturating_add(trust::CLOCK_SKEW),
+            ),
+            ReportBody::Status { .. } | ReportBody::EntitlementLookup { .. } => {
+                (false, batch.created_at.abs_diff(now) <= trust::CLOCK_SKEW)
+            }
         };
         if !fresh {
             tracing::warn!(
@@ -72,7 +76,14 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 // while keeping its monotonic usage cursor in sync in case the same
                 // node key is later re-enrolled.
                 let reply = match &batch.body {
-                    ReportBody::EntitlementLookup { .. } => {
+                    ReportBody::EntitlementLookup { accounts } => {
+                        tracing::debug!(
+                            event = "node_entitlement_lookup_denied",
+                            node = ?batch.node,
+                            batch = ?batch.id,
+                            requested = accounts.len(),
+                            reason = "node_unregistered",
+                        );
                         return Err(Fault::Denied {
                             reason: "node_unregistered".into(),
                         }
@@ -95,9 +106,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
         };
 
         let result = match &batch.body {
-            ReportBody::EntitlementLookup { accounts } => ReportResult::Entitlements {
-                entitlements: self.entitlements(accounts, now)?,
-            },
+            ReportBody::EntitlementLookup { accounts } => {
+                self.entitlement_lookup(batch.node, batch.id, accounts, now)?
+            }
             ReportBody::Usage { seq, records } => {
                 let acknowledged_seq =
                     self.charge_usage(batch.node, batch.id, *seq, records, signed)?;
@@ -330,10 +341,19 @@ impl<R: Store, E: Environment> Authority<R, E> {
             if reported_seconds > 0
                 && let Some(policy) = &limits
             {
-                tracing::info!(event = "account_priority_debited", ?node, batch = ?batch_id,
-                    ?account, day, reported_seconds, merged_delta_seconds = usage.priority_seconds - previous,
+                tracing::info!(
+                    event = "account_priority_debited",
+                    ?node,
+                    batch = ?batch_id,
+                    ?account,
+                    day,
+                    reported_seconds,
+                    merged_delta_seconds = usage.priority_seconds.saturating_sub(previous),
                     total_priority_seconds = usage.priority_seconds,
-                    remaining_priority_seconds = policy.daily_priority_seconds.saturating_sub(usage.priority_seconds));
+                    remaining_priority_seconds = policy
+                        .daily_priority_seconds
+                        .saturating_sub(usage.priority_seconds),
+                );
             }
         }
         // Keep a single per-node cursor so delayed head-of-line retries stay
@@ -355,6 +375,24 @@ impl<R: Store, E: Environment> Authority<R, E> {
             duplicate = false,
         );
         Ok(seq.get())
+    }
+
+    fn entitlement_lookup(
+        &self,
+        node: [u8; 32],
+        batch_id: [u8; 16],
+        accounts: &[AccountId],
+        now: u64,
+    ) -> Result<ReportResult> {
+        let entitlements = self.entitlements(accounts, now)?;
+        tracing::debug!(
+            event = "node_entitlement_lookup_served",
+            ?node,
+            batch = ?batch_id,
+            requested = accounts.len(),
+            entitlements = entitlements.len(),
+        );
+        Ok(ReportResult::Entitlements { entitlements })
     }
 
     fn status(
