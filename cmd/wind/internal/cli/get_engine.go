@@ -56,7 +56,7 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	}
 	failure, hasFailure := engine.DescribeFailure(cause)
 	if result.Outcome != engine.OutcomeSuccess {
-		a.reportBlockedReceiveItems(result.Value.Transfer)
+		a.reportBlockedReceiveItems(result.Value.ItemFailures)
 	}
 	if hasFailure && failure.Code == engine.FailureRetainedOutputMissing {
 		a.writeCompleteLine("Searched output directory: %q. Check -o, --only, and --operation, or use wind get to start a download.", result.Value.Destination)
@@ -415,24 +415,15 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 	if err := ctx.Err(); err != nil {
 		return engine.ReceiveRecoveryExit, err
 	}
-	reason := "a transfer or output failure"
-	switch pause.Recovery.Reason {
-	case engine.ReceiveRecoveryCollision:
-		reason = "a destination collision; move the conflicting entry before retrying"
-	case engine.ReceiveRecoveryOwnershipUnknown:
-		reason = "blocked output ownership; unknown objects will remain untouched"
-	case engine.ReceiveRecoveryCheckpointRevisionConflict:
-		reason = "a checkpoint revision conflict; prior verified progress remains isolated"
-	}
 	switch {
 	case pause.Recovery.ShareStopped():
 		a.writeCompleteLine("Download stopped. The share has ended. Discard unfinished output or keep it for manual cleanup.")
 	case pause.Recovery.Reason == engine.ReceiveRecoverySourceChanged:
 		a.writeCompleteLine("Download stopped. %s Discard unfinished output or keep it for manual cleanup.", changedSourceStopped)
 	default:
-		a.writeCompleteLine("Download paused: %s. Saved partials: %d bytes. Previously delivered: %d files (%d bytes).", reason, pause.Transfer.Progress.RestartReusableBytes, pause.Transfer.Progress.FileOutcomes.PreviouslyPublishedFiles, pause.Transfer.Progress.PreviouslyPublishedBytes)
+		a.writeCompleteLine("Download paused: %s. Saved partials: %d bytes. Previously delivered: %d files (%d bytes).", receivePauseReason(pause), pause.Transfer.Progress.RestartReusableBytes, pause.Transfer.Progress.FileOutcomes.PreviouslyPublishedFiles, pause.Transfer.Progress.PreviouslyPublishedBytes)
 	}
-	a.reportBlockedReceiveItems(pause.Transfer)
+	a.reportBlockedReceiveItems(pause.ItemFailures)
 	if pause.Allows(engine.ReceiveRecoveryRetry) && pause.Recovery.HasSourceDrift {
 		a.writeCompleteLine("%s Retry can finish the rest.", partialSourceChangeNote)
 	}
@@ -455,51 +446,84 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 	}
 }
 
-const defaultBlockedFileReason = "transfer or output failure"
+func receivePauseReason(pause engine.ReceivePause) string {
+	switch pause.Recovery.Reason {
+	case engine.ReceiveRecoveryCollision:
+		return "a destination collision; move the conflicting entry before retrying"
+	case engine.ReceiveRecoveryOwnershipUnknown:
+		return "blocked output ownership; unknown objects will remain untouched"
+	case engine.ReceiveRecoveryCheckpointRevisionConflict:
+		return "a checkpoint revision conflict; prior verified progress remains isolated"
+	}
+	if pause.Failure.Valid() {
+		return strings.TrimSuffix(humanoutput.FailureReason(pause.Failure), ".")
+	}
+	return "the transfer could not finish"
+}
 
-func blockedReceiveFileReason(item transfer.FileJobFailure) string {
-	if _, blocked, ok := item.Settlement.ItemBlock(); ok {
-		switch blocked {
+const (
+	unknownFileFailureReason    = "failed"
+	outputFailureFileReason     = "output failure"
+	transferFailureFileReason   = "transfer failure"
+	sourceUnavailableFileReason = "source unavailable"
+	shareStoppedFileReason      = "share stopped"
+	directoryUnavailableReason  = "directory unavailable"
+)
+
+func receiveFileFailureLabel(item engine.ReceiveFileFailure) string {
+	switch item.Kind {
+	case engine.ReceiveFileFailureItemBlocked:
+		if !item.ItemBlock.Valid() {
+			return unknownFileFailureReason
+		}
+		switch item.ItemBlock {
 		case transfer.ItemBlockOwnedObjectUnknown, transfer.ItemBlockOwnershipUnknown:
 			return "staged data could not be verified for resume"
 		default:
-			return blocked.DiagnosticName()
+			return item.ItemBlock.DiagnosticName()
 		}
-	}
-	switch {
-	case item.Settlement.Kind() == transfer.FileCollision:
+	case engine.ReceiveFileFailureCollision:
 		return "destination collision"
-	// Concrete settlement, source-change, or transfer/output faults outrank
-	// caller interruption so a real failure is never masked by cancellation.
-	case item.SettlementFault.Valid():
-		return defaultBlockedFileReason
-	case item.Fault.SourceChanged():
+	case engine.ReceiveFileFailureOutput:
+		return outputFailureFileReason
+	case engine.ReceiveFileFailureSourceChanged:
 		return changedSourceLabel
-	case item.Fault.Valid(), item.Settlement.Kind() == transfer.FileFailed:
-		return defaultBlockedFileReason
-	case item.Interruption == transfer.TransferInterruptionCanceled:
-		return "interrupted"
-	case item.Interruption == transfer.TransferInterruptionDeadline:
+	case engine.ReceiveFileFailureSourceUnavailable:
+		return sourceUnavailableFileReason
+	case engine.ReceiveFileFailureShareStopped:
+		return shareStoppedFileReason
+	case engine.ReceiveFileFailureTimedOut:
 		return "timed out"
+	case engine.ReceiveFileFailureInterrupted:
+		return "interrupted"
+	case engine.ReceiveFileFailureTransfer:
+		return transferFailureFileReason
 	default:
-		return defaultBlockedFileReason
+		return unknownFileFailureReason
+	}
+}
+
+func receiveDirectoryFailureLabel(item engine.ReceiveDirectoryFailure) string {
+	switch item.Kind {
+	case engine.ReceiveDirectoryFailureSourceChanged:
+		return changedSourceLabel
+	case engine.ReceiveDirectoryFailureOutput:
+		return outputFailureFileReason
+	default:
+		return directoryUnavailableReason
 	}
 }
 
 // Job diagnostics are already bounded by the transfer; never rebuild a manifest
 // merely to explain why a user needs to intervene.
-func (a *App) reportBlockedReceiveItems(result transfer.JobResult) {
-	for _, item := range result.Files {
-		a.writeCompleteLine("  %q: %s", item.Path, blockedReceiveFileReason(item))
+func (a *App) reportBlockedReceiveItems(items engine.ReceiveItemFailures) {
+	for _, item := range items.Files {
+		a.writeCompleteLine("  %q: %s", item.Path, receiveFileFailureLabel(item))
 	}
-	for _, item := range result.Directories {
-		reason := "directory unavailable"
-		if item.Fault.SourceChanged() {
-			reason = changedSourceLabel
-		}
-		a.writeCompleteLine("  %q: %s", item.Path, reason)
+	for _, item := range items.Directories {
+		a.writeCompleteLine("  %q: %s", item.Path, receiveDirectoryFailureLabel(item))
 	}
-	if omitted := result.OmittedFileFailures + result.OmittedDirectoryFailures; omitted != 0 {
-		a.writeCompleteLine("  %d additional affected items omitted; inspect the recovery inventory.", omitted)
+	if items.Omitted != 0 {
+		a.writeCompleteLine("  %d additional affected items omitted; inspect the recovery inventory.", items.Omitted)
 	}
 }

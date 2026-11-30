@@ -217,28 +217,32 @@ func TestGetSessionReplacementPreservesRecoveryFailureEndToEnd(t *testing.T) {
 		{name: "mid-transfer", dropAfterFrames: 4, expectTransferJob: true},
 	}
 	cases := []struct {
-		name        string
-		waitTimeout string
-		replaceErr  error
-		wantReason  string
-		wantAdvance bool
+		name         string
+		waitTimeout  string
+		replaceErr   error
+		wantReason   string
+		wantFileLine string
+		wantAdvance  bool
 	}{
 		{
-			name:        "wait timeout expiry",
-			waitTimeout: "2s",
-			replaceErr:  &relayv2.RelayError{Code: v2.ErrorNotFound},
-			wantReason:  "The operation timed out.",
-			wantAdvance: true,
+			name:         "wait timeout expiry",
+			waitTimeout:  "2s",
+			replaceErr:   &relayv2.RelayError{Code: v2.ErrorNotFound},
+			wantReason:   "The operation timed out.",
+			wantFileLine: `"payload.bin": timed out`,
+			wantAdvance:  true,
 		},
 		{
-			name:       "relay access denied",
-			replaceErr: &relayv2.RelayError{Code: v2.ErrorAccessDenied},
-			wantReason: "Relay access was denied.",
+			name:         "relay access denied",
+			replaceErr:   &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+			wantReason:   "Relay access was denied.",
+			wantFileLine: `"payload.bin": transfer failure`,
 		},
 		{
-			name:       "share stopped",
-			replaceErr: &relayv2.RelayError{Code: v2.ErrorStopped},
-			wantReason: "This share has stopped.",
+			name:         "share stopped",
+			replaceErr:   &relayv2.RelayError{Code: v2.ErrorStopped},
+			wantReason:   "This share has stopped.",
+			wantFileLine: `"payload.bin": share stopped`,
 		},
 	}
 
@@ -301,6 +305,12 @@ func TestGetSessionReplacementPreservesRecoveryFailureEndToEnd(t *testing.T) {
 				if stage.expectTransferJob {
 					if !strings.Contains(got, "Reason: "+tc.wantReason) {
 						t.Fatalf("mid-transfer stderr = %q, want transfer result reason %q", got, tc.wantReason)
+					}
+					if !strings.Contains(got, tc.wantFileLine) {
+						t.Fatalf("mid-transfer stderr = %q, want file line %q", got, tc.wantFileLine)
+					}
+					if strings.Contains(got, "transfer or output failure") || strings.Contains(got, outputFailureFileReason) {
+						t.Fatalf("mid-transfer stderr = %q, unexpectedly blamed local output", got)
 					}
 				} else {
 					if !strings.Contains(got, "Error: "+tc.wantReason) {

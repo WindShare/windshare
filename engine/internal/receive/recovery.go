@@ -103,11 +103,15 @@ func (outcome RecoveryOutcome) Retryable() bool {
 
 // Pause is a settled attempt while the operation still owns its output. The
 // decision port is optional; unattended callers always get an explicit result.
+// Cause stays internal to package engine, which projects it into a closed
+// engine.Failure before invoking caller callbacks.
 type Pause struct {
-	Operation receivecontract.OperationID
-	Recovery  RecoveryOutcome
-	Actions   []RecoveryAction
-	Transfer  transfer.JobResult
+	Operation    receivecontract.OperationID
+	Recovery     RecoveryOutcome
+	Actions      []RecoveryAction
+	ItemFailures ItemFailures
+	Transfer     transfer.JobResult
+	Cause        error
 }
 
 func (pause Pause) Allows(action RecoveryAction) bool {
@@ -166,8 +170,14 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		if ctx.Err() != nil || request.OnPause == nil || len(actions) == 0 {
 			return
 		}
-		paused := Pause{Operation: completed.Value.Operation, Recovery: recovery,
-			Actions: actions, Transfer: completed.Value.Transfer}
+		paused := Pause{
+			Operation:    completed.Value.Operation,
+			Recovery:     recovery,
+			Actions:      actions,
+			ItemFailures: completed.Value.ItemFailures,
+			Transfer:     completed.Value.Transfer,
+			Cause:        completed.Err,
+		}
 		action, err := request.OnPause(ctx, paused)
 		if ctx.Err() != nil {
 			return

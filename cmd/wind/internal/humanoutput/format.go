@@ -136,9 +136,13 @@ const ConfigureRelaysGuidance = "configure relay candidates with wind config imp
 // CLI users after a terminal wait has already elapsed.
 const minHumanRetryAfter = time.Second
 
-// failureReason describes what failed without appending manual retry advice.
-// Non-terminal recovery attempts and live warnings use it because the command
-// is still retrying on the user's behalf.
+// FailureReason describes what failed without appending manual retry advice.
+// Non-terminal recovery attempts, interactive pause prompts, and live warnings
+// use it because the command is still retrying or asking the user how to act.
+func FailureReason(failure engine.Failure) string {
+	return failureReason(failure)
+}
+
 func failureReason(failure engine.Failure) string {
 	return appendFailureSourcePath(failureCause(failure), failure.SourcePath)
 }

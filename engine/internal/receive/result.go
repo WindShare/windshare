@@ -84,14 +84,18 @@ type Result struct {
 	// proved (construction-time rejection with zero Transfer, or transfer-time
 	// complete discovery) and omitted when a cleanup failure takes precedence.
 	MissingSelectionPaths []string
-	Transfer              transfer.JobResult
-	Operation             receivecontract.OperationID
-	Job                   transfer.TransferJobID
-	Destination           string
-	DestinationAdjusted   bool
-	NameAdjustments       output.NameAdjustmentSummary
-	Elapsed               time.Duration
-	Connectivity          downloadmetrics.Snapshot
+	// ItemFailures is the bounded consumer-facing projection of unfinished files
+	// and directories computed once at settlement time from transfer evidence
+	// and authoritative task verdicts.
+	ItemFailures        ItemFailures
+	Transfer            transfer.JobResult
+	Operation           receivecontract.OperationID
+	Job                 transfer.TransferJobID
+	Destination         string
+	DestinationAdjusted bool
+	NameAdjustments     output.NameAdjustmentSummary
+	Elapsed             time.Duration
+	Connectivity        downloadmetrics.Snapshot
 }
 type SettlementInput struct {
 	Result                                                                                      transfer.JobResult
@@ -208,6 +212,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		if failure.Local == LocalSourceOmitted {
 			stop = ShareStopUnconfirmed
 		}
+		result.Value.ItemFailures = settledItemFailures(input, stop)
 		if stop != ShareStopUnconfirmed {
 			failure, class = stoppedShareFailure(input, failure, class)
 			result.FailureClass = class
