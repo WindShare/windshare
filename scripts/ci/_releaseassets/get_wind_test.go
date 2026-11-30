@@ -161,25 +161,49 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
 	})
 
-	t.Run("supports hosted copy with baked-in default version and download base", func(t *testing.T) {
+	t.Run("supports hosted copy with stamped download base resolving mirror latest without GitHub", func(t *testing.T) {
 		raw, err := os.ReadFile(filepath.Join(repository, "scripts", "install", "get-wind.sh"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		hosted := strings.Replace(string(raw), `DEFAULT_VERSION=""`, `DEFAULT_VERSION="`+version+`"`, 1)
-		hosted = strings.Replace(hosted, `DEFAULT_DOWNLOAD_BASE=""`, `DEFAULT_DOWNLOAD_BASE="`+server.URL+`/download"`, 1)
+		hosted := strings.Replace(string(raw), `DEFAULT_DOWNLOAD_BASE=""`, `DEFAULT_DOWNLOAD_BASE="`+server.URL+`/download"`, 1)
 		hostedPath := filepath.Join(t.TempDir(), "get-wind.sh")
 		if err := os.WriteFile(hostedPath, []byte(hosted), 0o755); err != nil {
 			t.Fatal(err)
 		}
 
+		serveMirrorLatest = true
+		defer func() { serveMirrorLatest = false }()
+
 		dest := t.TempDir()
-		env := append(cleanLoopbackEnv(os.Environ()), "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64")
+		env := append(cleanLoopbackEnv(os.Environ()),
+			"WINDSHARE_OS=darwin",
+			"WINDSHARE_ARCH=arm64",
+			"WINDSHARE_REPO=invalid/must-not-be-called",
+			"SHELL=/bin/zsh",
+		)
 		out, err := runScript(filepath.ToSlash(hostedPath), env, "--dir", filepath.ToSlash(dest))
 		if err != nil {
 			t.Fatalf("hosted get-wind.sh failed: %v\n%s", err, out)
 		}
 		assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
+		if !strings.Contains(out, ">> ~/.zshrc") {
+			t.Fatalf("expected zsh persistence hint in output:\n%s", out)
+		}
+	})
+
+	t.Run("handles unset SHELL when printing PATH hint", func(t *testing.T) {
+		dest := t.TempDir()
+		env := filterEnvKey(cleanLoopbackEnv(os.Environ()), "SHELL")
+		env = append(env, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64")
+		out, err := runScript(script, env, "--dir", filepath.ToSlash(dest), "--base-url", server.URL+"/download", "--version", version)
+		if err != nil {
+			t.Fatalf("installer failed with unset SHELL: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
+		if !strings.Contains(out, "export PATH=") {
+			t.Fatalf("expected PATH hint in output:\n%s", out)
+		}
 	})
 
 	t.Run("fails closed on checksum mismatch and preserves existing binary", func(t *testing.T) {

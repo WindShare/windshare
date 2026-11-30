@@ -23,6 +23,30 @@ ws.ourworld.top {
             respond "Official network directory is not provisioned." 503
         }
     }
+    # Never fall back to SPA HTML so missing installer endpoints cannot pipe HTML into sh.
+    handle /get-wind.sh {
+        @installer file /get-wind.sh
+        handle @installer {
+            header Cache-Control "no-cache"
+            header Content-Type "text/plain; charset=utf-8"
+            file_server
+        }
+        handle {
+            respond 404
+        }
+    }
+    handle /downloads/latest {
+        root * /srv/windshare
+        @latest file /downloads/latest
+        handle @latest {
+            header Cache-Control "public, max-age=60"
+            header Content-Type "text/plain; charset=utf-8"
+            file_server
+        }
+        handle {
+            respond 404
+        }
+    }
     handle_path /downloads/* {
         root * /srv/windshare/downloads
         file_server

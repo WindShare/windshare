@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
 import { PortalIcon } from '../PortalIcon'
 import { PORTAL_LINKS } from '../navigation'
 import { usePortalCopy } from '../locales/use-portal-copy'
+import { QuickInstallBar } from './QuickInstallBar'
 import {
   buildQuickInstallCommand,
   detectVisitorEnvironment,
@@ -14,8 +14,6 @@ import {
   selectRecommendedAsset,
   type ReleaseDownloadsManifest,
 } from './release-downloads'
-
-const COPY_FEEDBACK_MS = 2400
 
 const CLIENT_PLATFORM_GROUPS = [
   { label: 'desktopDevices', icon: 'monitor', platforms: ['Windows', 'macOS', 'Linux'] },
@@ -77,49 +75,6 @@ export function ClientDownloads() {
         </a>
       </div>
       <div className="portal-privacy-note"><PortalIcon name="globe" size={15} /><span>{t.recipientNoInstall}</span></div>
-    </div>
-  )
-}
-
-function QuickInstallBar({ command }: { readonly command: string }) {
-  const t = usePortalCopy()
-  const [status, setStatus] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle')
-  useEffect(() => {
-    if (status !== 'copied') return
-    const timer = window.setTimeout(() => setStatus('idle'), COPY_FEEDBACK_MS)
-    return () => window.clearTimeout(timer)
-  }, [status])
-
-  const copy = async () => {
-    setStatus('copying')
-    try {
-      await navigator.clipboard.writeText(command)
-      setStatus('copied')
-    } catch {
-      setStatus('failed')
-    }
-  }
-
-  let buttonLabel = t.copy
-  if (status === 'copying') buttonLabel = t.copying
-  else if (status === 'copied') buttonLabel = t.copied
-  else if (status === 'failed') buttonLabel = t.copyRetry
-
-  return (
-    <div className="portal-install-bar" aria-label={t.quickInstall}>
-      <code className="portal-install-code" title={command}>
-        <span aria-hidden="true">$ </span>{command}
-      </code>
-      <button
-        type="button"
-        className="portal-install-copy"
-        onClick={() => { void copy() }}
-        disabled={status === 'copying'}
-        aria-label={t.copyInstall}
-      >
-        <PortalIcon name={status === 'copied' ? 'check' : 'clipboard'} size={14} />
-        <span>{buttonLabel}</span>
-      </button>
     </div>
   )
 }

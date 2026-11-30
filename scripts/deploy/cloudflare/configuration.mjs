@@ -35,9 +35,9 @@ export function frontendConfig(inputs, directory = FRONTEND_DIRECTORY) {
         ...(inputs.route.saasHostname ? [{ pattern: `${inputs.route.saasHostname}/*`, zone_id: inputs.route.zoneId }] : [])] : [],
     ...(inputs.directory ? { kv_namespaces: [{ binding: 'DIRECTORY', id: inputs.directory }] } : {}),
     // Static page traffic must not consume Worker invocations or their free request quota.
-    // Only directory validation and installer redirects require the handler.
+    // Only directory validation, hosted installer delivery, and download redirects require the handler.
     assets: { directory, binding: 'ASSETS', not_found_handling: 'single-page-application',
-      run_worker_first: ['/.well-known/windshare-network', '/downloads/*'] },
+      run_worker_first: ['/.well-known/windshare-network', '/get-wind.sh', '/downloads/*'] },
     observability: { enabled: true },
   };
 }

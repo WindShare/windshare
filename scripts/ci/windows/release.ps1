@@ -11,7 +11,7 @@ param(
 
     [string]$NativeProfile = '',
 
-    [ValidateSet('all', 'verify', 'package')]
+    [ValidateSet('all', 'verify', 'package-cli')]
     [string]$Mode = 'all'
 )
 
@@ -22,17 +22,17 @@ if (Test-Path Variable:PSNativeCommandUseErrorActionPreference) {
 }
 
 if ([string]::IsNullOrWhiteSpace($Version) -or $CommitSHA -cnotmatch '^[0-9a-f]{40}$') {
-    throw 'usage: scripts/ci/windows/release.ps1 -Version <version> -CommitSHA <40-char-sha> [-NativeProfile windows-ntfs] [-Mode all|verify|package]'
+    throw 'usage: scripts/ci/windows/release.ps1 -Version <version> -CommitSHA <40-char-sha> [-NativeProfile windows-ntfs] [-Mode all|verify|package-cli]'
 }
 if ($NativeProfile -cnotin @('', 'windows-ntfs')) {
     throw "unsupported Windows release native profile: $NativeProfile"
 }
-if ($Mode -ceq 'package' -and $NativeProfile -cne '') {
-    throw 'Windows release package mode does not execute native certification profiles'
+if ($Mode -ceq 'package-cli' -and $NativeProfile -cne '') {
+    throw 'Windows release package-cli mode does not execute native certification profiles'
 }
 
 $runVerify = $Mode -cin @('all', 'verify')
-$runPackage = $Mode -cin @('all', 'package')
+$runPackage = $Mode -cin @('all', 'package-cli')
 
 # The extracted osfs suite legitimately approaches Go's 10-minute default on
 # hosted Windows. The workflow job remains the outer hang bound; this package

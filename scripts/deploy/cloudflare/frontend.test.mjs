@@ -37,6 +37,7 @@ test('frontend creates and updates without credentials, namespaces or TURN', asy
   assert.equal(config.durable_objects, undefined);
   assert.equal(config.build, undefined);
   assert.equal(config.assets.binding, 'ASSETS');
+  assert.deepEqual(config.assets.run_worker_first, ['/.well-known/windshare-network', '/get-wind.sh', '/downloads/*']);
 });
 test('frontend rejects existing relay storage and unrelated Workers before upload', async () => {
   for (const settings of [{ bindings: [{ type: 'durable_object_namespace' }] }, { bindings: [] }]) {
@@ -103,7 +104,11 @@ test('frontend serves assets, refuses absent directory and redirects only versio
     ASSETS: {
       fetch: async request => {
         const { pathname } = new URL(request.url);
-        if (pathname === '/get-wind.sh') return new Response('#!/usr/bin/env sh\n', { headers: { 'Content-Type': 'application/x-sh' } });
+        if (pathname === '/get-wind.sh') {
+          return new Response('#!/usr/bin/env sh\nDEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"\n', {
+            headers: { 'Content-Type': 'application/x-sh' },
+          });
+        }
         if (pathname === '/downloads/latest') return new Response('v0.1.8\n', { headers: { 'Content-Type': 'application/octet-stream' } });
         return new Response('page', { headers: { 'Content-Type': 'text/html' } });
       },
@@ -113,7 +118,17 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   assert.equal(installer.status, 200);
   assert.equal(installer.headers.get('Cache-Control'), 'no-cache');
   assert.equal(installer.headers.get('Content-Type'), 'text/plain; charset=utf-8');
-  assert.equal(await installer.text(), '#!/usr/bin/env sh\n');
+  assert.equal(installer.headers.get('X-Content-Type-Options'), 'nosniff');
+  assert.equal(await installer.text(), '#!/usr/bin/env sh\nDEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"\n');
+
+  // Backup and custom frontend hosts keep installer downloads on their own origin.
+  const backupInstaller = await worker.fetch(new Request('https://windshare.cc/get-wind.sh'), hostedEnv);
+  assert.equal(backupInstaller.status, 200);
+  assert.equal(await backupInstaller.text(), '#!/usr/bin/env sh\nDEFAULT_DOWNLOAD_BASE="https://windshare.cc/downloads"\n');
+
+  const headInstaller = await worker.fetch(new Request('https://windshare.cc/get-wind.sh', { method: 'HEAD' }), hostedEnv);
+  assert.equal(headInstaller.status, 200);
+  assert.equal(await headInstaller.text(), '');
 
   const latest = await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest'), hostedEnv);
   assert.equal(latest.status, 200);

@@ -74,7 +74,7 @@ export const en = {
   directDownloads: 'Direct downloads',
   quickInstall: 'Quick install',
   copyInstall: 'Copy install command',
-  installCopied: 'Install command copied',
+  copyShort: 'Copy',
   allReleases: 'All releases',
   downloadDesktopTarget: 'Download for {platform}',
   downloadCliTarget: 'Download {platform} CLI',

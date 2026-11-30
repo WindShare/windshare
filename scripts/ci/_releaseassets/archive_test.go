@@ -126,6 +126,15 @@ func TestParseCLITargetsAndArchiveNames(t *testing.T) {
 	if got := archiveName("wsrelay", "v0.1.8", releaseTarget{"linux", "amd64"}); got != "wsrelay-v0.1.8-linux-amd64.tar.gz" {
 		t.Fatalf("relay archive name = %q", got)
 	}
+	if got := checksumFilename(kindCLI); got != "SHA256SUMS-cli" {
+		t.Fatalf("cli checksum filename = %q", got)
+	}
+	if got := checksumFilename(kindRelay); !strings.HasPrefix(got, "SHA256SUMS-relay-") {
+		t.Fatalf("relay checksum filename = %q", got)
+	}
+	if got := checksumFilename(kindAll); !strings.HasPrefix(got, "SHA256SUMS-all-") {
+		t.Fatalf("all checksum filename = %q", got)
+	}
 
 	for _, bad := range []string{"darwin", "darwin/", "/arm64", "plan9/amd64", "darwin/arm64,darwin/arm64"} {
 		if _, err := parseCLITargets(bad); err == nil {

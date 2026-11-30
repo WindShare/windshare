@@ -19,6 +19,8 @@ const (
 	linuxAMD64RelayTarget = "x86_64-unknown-linux-musl"
 	linuxARM64RelayTarget = "aarch64-unknown-linux-musl"
 
+	linuxARM64CrossMuslCC   = "aarch64-linux-musl-gcc"
+	linuxHostMuslCC         = "musl-gcc"
 	linuxBaselineCFlags     = "-march=x86-64 -mtune=generic"
 	nativeRelayPackage      = "windshare-relay-native"
 	nativeRelayBinary       = "relay-native"
@@ -53,7 +55,7 @@ func buildNativeRelay(source, destination, version, commit string) error {
 		"--target", target, "--target-dir", targetDir,
 		"--message-format=json-render-diagnostics")
 	command.Dir = workspace
-	command.Env = nativeReleaseEnvironment(os.Environ(), target, version, commit)
+	command.Env = nativeReleaseEnvironment(os.Environ(), target, version, commit, exec.LookPath)
 	var output bytes.Buffer
 	command.Stdout, command.Stderr = &output, os.Stderr
 	if err := command.Run(); err != nil {
@@ -91,9 +93,24 @@ func expectedNativeRelayVersion(version, commit string) string {
 	return fmt.Sprintf("wsrelay %s (%s)", version, commit)
 }
 
-func nativeReleaseEnvironment(inherited []string, target, version, commit string) []string {
-	environment := make([]string, 0, len(inherited)+6)
+func resolveMuslCCompiler(target string, lookPath func(string) (string, error)) string {
+	// Unlike x86_64-unknown-linux-musl, the cc crate does not fall back from
+	// aarch64-linux-musl-gcc to musl-gcc; Ubuntu arm64 musl-tools only ships musl-gcc.
+	if target != linuxARM64RelayTarget || lookPath == nil {
+		return ""
+	}
+	for _, candidate := range []string{linuxARM64CrossMuslCC, linuxHostMuslCC} {
+		if _, err := lookPath(candidate); err == nil {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func nativeReleaseEnvironment(inherited []string, target, version, commit string, lookPath func(string) (string, error)) []string {
+	environment := make([]string, 0, len(inherited)+7)
 	isMusl := target == linuxAMD64RelayTarget || target == linuxARM64RelayTarget
+	arm64MuslCC := resolveMuslCCompiler(target, lookPath)
 	for _, item := range inherited {
 		key, _, _ := strings.Cut(item, "=")
 		switch strings.ToUpper(strings.ReplaceAll(key, "-", "_")) {
@@ -107,6 +124,10 @@ func nativeReleaseEnvironment(inherited []string, target, version, commit string
 			if isMusl {
 				continue
 			}
+		case "CC_AARCH64_UNKNOWN_LINUX_MUSL":
+			if arm64MuslCC != "" {
+				continue
+			}
 		}
 		environment = append(environment, item)
 	}
@@ -116,6 +137,9 @@ func nativeReleaseEnvironment(inherited []string, target, version, commit string
 		// The distribution compiler can default to x86-64-v3. Bundled SQLite
 		// runs before CPU dispatch and must open databases on baseline amd64.
 		environment = append(environment, "CFLAGS="+linuxBaselineCFlags, "CXXFLAGS="+linuxBaselineCFlags)
+	}
+	if arm64MuslCC != "" {
+		environment = append(environment, "CC_aarch64_unknown_linux_musl="+arm64MuslCC)
 	}
 	rustflags := "-C target-feature=+crt-static"
 	if target == linuxAMD64RelayTarget {

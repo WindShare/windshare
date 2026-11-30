@@ -20,6 +20,7 @@ export interface ReleaseDownloadsManifest {
 export interface ReleaseDownloadsEnv {
   readonly WIND_RELEASE_VERSION?: string
   readonly WIND_RELEASE_DOWNLOADS_DIR?: string
+  readonly WIND_RELEASE_INSTALLER_DOWNLOAD_BASE?: string
 }
 
 const DOWNLOADS_ROUTE_PREFIX = '/downloads'
@@ -27,7 +28,6 @@ const DOWNLOADS_ROUTE_PREFIX = '/downloads'
 const RELEASE_VERSION_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const SAFE_ASSET_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/
 const SAFE_DOWNLOAD_BASE_PATTERN = /^https:\/\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._/-]*)?$/
-const DEFAULT_VERSION_PLACEHOLDER = 'DEFAULT_VERSION=""'
 const DEFAULT_DOWNLOAD_BASE_PLACEHOLDER = 'DEFAULT_DOWNLOAD_BASE=""'
 
 export const HOSTED_INSTALLER_DOWNLOAD_BASE = 'https://ws.ourworld.top/downloads'
@@ -172,24 +172,29 @@ function normalizeEnvValue(value: string | undefined): string | undefined {
   return trimmed === undefined || trimmed.length === 0 ? undefined : trimmed
 }
 
+export function resolveHostedInstallerDownloadBase(env: ReleaseDownloadsEnv): string {
+  const configured = normalizeEnvValue(env.WIND_RELEASE_INSTALLER_DOWNLOAD_BASE)
+  const base = trimTrailingSlashes(configured ?? HOSTED_INSTALLER_DOWNLOAD_BASE)
+  if (!SAFE_DOWNLOAD_BASE_PATTERN.test(base)) {
+    throw new Error(`Invalid download base URL for hosted installer: ${configured ?? HOSTED_INSTALLER_DOWNLOAD_BASE}`)
+  }
+  return base
+}
+
 export function renderHostedInstallerScript(
   source: string,
-  version: string,
   downloadBase: string = HOSTED_INSTALLER_DOWNLOAD_BASE,
 ): string {
-  if (!RELEASE_VERSION_PATTERN.test(version)) {
-    throw new Error(`Invalid release version for hosted installer: ${version}`)
-  }
   const normalizedBase = trimTrailingSlashes(downloadBase)
   if (!SAFE_DOWNLOAD_BASE_PATTERN.test(normalizedBase)) {
     throw new Error(`Invalid download base URL for hosted installer: ${downloadBase}`)
   }
-  if (!source.includes(DEFAULT_VERSION_PLACEHOLDER) || !source.includes(DEFAULT_DOWNLOAD_BASE_PLACEHOLDER)) {
-    throw new Error('get-wind.sh is missing DEFAULT_VERSION or DEFAULT_DOWNLOAD_BASE placeholders.')
+  if (!source.includes(DEFAULT_DOWNLOAD_BASE_PLACEHOLDER)) {
+    throw new Error('get-wind.sh is missing DEFAULT_DOWNLOAD_BASE placeholder.')
   }
-  return source
-    .replace(DEFAULT_VERSION_PLACEHOLDER, `DEFAULT_VERSION="${version}"`)
-    .replace(DEFAULT_DOWNLOAD_BASE_PLACEHOLDER, `DEFAULT_DOWNLOAD_BASE="${normalizedBase}"`)
+  // Keep version resolution dynamic via <base>/latest so saved or cached copies
+  // always follow the mirror's active release and --base-url overrides work cleanly.
+  return source.replace(DEFAULT_DOWNLOAD_BASE_PLACEHOLDER, `DEFAULT_DOWNLOAD_BASE="${normalizedBase}"`)
 }
 
 function trimTrailingSlashes(value: string): string {

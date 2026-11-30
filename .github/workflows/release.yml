@@ -57,8 +57,8 @@ jobs:
       app: all
       ref: ${{ needs.release.outputs.commit_sha }}
 
-  macos-native:
-    name: macOS APFS and portable output certification
+  native-output:
+    name: Native macOS APFS and portable output certification
     needs: release
     uses: ./.github/workflows/native-output.yml
     with:
@@ -216,6 +216,62 @@ jobs:
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
 
+  cli-macos-smoke:
+    name: Smoke-test packaged macOS CLI (${{ matrix.arch }})
+    needs: [release, cli-binaries]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: amd64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    concurrency:
+      group: release-cli-macos-smoke-${{ matrix.arch }}-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-cli
+          path: ${{ runner.temp }}/release-cli
+      - name: Verify packaged macOS CLI archive and installer
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
+          CLI_ARCH: ${{ matrix.arch }}
+          ASSETS_DIR: ${{ runner.temp }}/release-cli
+        run: |
+          set -euo pipefail
+          archive="windshare-$RELEASE_VERSION-darwin-$CLI_ARCH.tar.gz"
+          (
+            cd "$ASSETS_DIR"
+            checksum_line="$(awk -v target="$archive" '$2 == target && NF == 2 { print; count++ } END { if (count != 1) exit 1 }' SHA256SUMS-cli)"
+            printf '%s\n' "$checksum_line" | shasum -a 256 -c -
+          )
+
+          work_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-macos-smoke.XXXXXXXX")"
+          trap 'rm -rf -- "$work_dir"' EXIT
+          tar -xzf "$ASSETS_DIR/$archive" -C "$work_dir"
+
+          extracted="$work_dir/windshare-$RELEASE_VERSION"
+          test -f "$extracted/wind" && test ! -L "$extracted/wind" && test -x "$extracted/wind"
+          test -f "$extracted/scripts/install/install.sh" && test -x "$extracted/scripts/install/install.sh"
+          cmp -s "$extracted/VERSION" <(printf '%s\n%s\n' "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA")
+
+          # Execute the cross-compiled Mach-O binary natively on the target CPU.
+          help_output="$("$extracted/wind" --help 2>&1)"
+          grep -Fq "Usage:" <<< "$help_output"
+
+          install_dir="$work_dir/installed"
+          bash "$extracted/scripts/install/install.sh" "$install_dir"
+          test -x "$install_dir/wind"
+          installed_help="$("$install_dir/wind" --help 2>&1)"
+          grep -Fq "Usage:" <<< "$installed_help"
+
   relay-binaries:
     name: Linux relay binary (${{ matrix.arch }}) and baseline probe
     needs: release
@@ -288,10 +344,11 @@ jobs:
     needs:
       - release
       - console-bundle
-      - macos-native
+      - native-output
       - linux-ext4
       - windows-ntfs
       - cli-binaries
+      - cli-macos-smoke
       - relay-binaries
     runs-on: ubuntu-latest
     timeout-minutes: 15

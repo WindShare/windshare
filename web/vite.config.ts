@@ -2,7 +2,10 @@ import { readFileSync } from 'node:fs'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vitest/config'
 import { networkAssets } from './build/network-assets.js'
-import { resolveReleaseDownloads } from './build/release-downloads.js'
+import {
+  resolveHostedInstallerDownloadBase,
+  resolveReleaseDownloads,
+} from './build/release-downloads.js'
 import { releaseInstallerAssets } from './build/release-installer-assets.js'
 
 const UNIT_TEST_PATTERN = 'test/**/*.test.{ts,tsx}'
@@ -26,6 +29,9 @@ export default defineConfig(({ command, mode }) => {
   const revision = process.env.WIND_BUILD_REVISION
   const buildMode = resolveBuildMode(command, mode)
   const releaseDownloads = resolveReleaseDownloads(process.env)
+  const installerDownloadBase = releaseDownloads === undefined
+    ? undefined
+    : resolveHostedInstallerDownloadBase(process.env)
 
   return {
     define: {
@@ -39,7 +45,7 @@ export default defineConfig(({ command, mode }) => {
         ? 'undefined'
         : JSON.stringify(releaseDownloads),
     },
-    plugins: [react(), networkAssets(), releaseInstallerAssets(releaseDownloads)],
+    plugins: [react(), networkAssets(), releaseInstallerAssets(releaseDownloads, installerDownloadBase)],
     ...(mode === LOCAL_DEVELOPMENT_MODE
       ? {
           server: {

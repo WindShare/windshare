@@ -4,32 +4,59 @@ const RELEASES = 'https://github.com/WindShare/windshare/releases';
 // Published archives carry exact release tags; immutable versioned routes match CN static hosting 1:1.
 const RELEASE_VERSION = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const ASSET_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/;
+const SAFE_INSTALL_ORIGIN = /^https?:\/\/[A-Za-z0-9.:-]+$/;
+const DEFAULT_DOWNLOAD_BASE_LINE = /^DEFAULT_DOWNLOAD_BASE="[^"\r\n]*"$/m;
 
-async function servePlainAsset(request, env, cacheControl) {
+async function fetchPlainAsset(request, env) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
-    return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } });
+    return { response: new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } }) };
   }
   const asset = await env.ASSETS.fetch(request);
   const contentType = asset.headers.get('Content-Type') ?? '';
   // Reject SPA HTML fallback so missing installer endpoints never pipe HTML into sh.
   if (!asset.ok || contentType.toLowerCase().includes('text/html')) {
-    return new Response(null, { status: 404 });
+    return { response: new Response(null, { status: 404 }) };
   }
+  return { asset };
+}
+
+function plainTextHeaders(cacheControl) {
+  return {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': cacheControl,
+    'X-Content-Type-Options': 'nosniff',
+  };
+}
+
+async function servePlainAsset(request, env, cacheControl) {
+  const { asset, response } = await fetchPlainAsset(request, env);
+  if (response) return response;
   return new Response(request.method === 'HEAD' ? null : asset.body, {
     status: 200,
-    headers: {
-      'Content-Type': 'text/plain; charset=utf-8',
-      'Cache-Control': cacheControl,
-      'X-Content-Type-Options': 'nosniff',
-    },
+    headers: plainTextHeaders(cacheControl),
   });
+}
+
+async function serveHostedInstaller(request, env, url) {
+  const { asset, response } = await fetchPlainAsset(request, env);
+  if (response) return response;
+  if (request.method === 'HEAD') {
+    return new Response(null, { status: 200, headers: plainTextHeaders('no-cache') });
+  }
+  const source = await asset.text();
+  // Keep backup and custom frontend hosts self-contained by binding the script's
+  // default download base to the serving origin instead of redirecting back to one host.
+  const body = SAFE_INSTALL_ORIGIN.test(url.origin) && DEFAULT_DOWNLOAD_BASE_LINE.test(source)
+    ? source.replace(DEFAULT_DOWNLOAD_BASE_LINE, `DEFAULT_DOWNLOAD_BASE="${url.origin}/downloads"`)
+    : source;
+  return new Response(body, { status: 200, headers: plainTextHeaders('no-cache') });
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === '/get-wind.sh') {
-      return servePlainAsset(request, env, 'no-cache');
+      return serveHostedInstaller(request, env, url);
     }
     if (url.pathname === '/downloads/latest') {
       return servePlainAsset(request, env, 'public, max-age=60');

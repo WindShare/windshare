@@ -37,9 +37,8 @@
 
 .portal-share-guide, .portal-client-downloads { display: flex; flex-direction: column; gap: 18px; }
 .portal-share-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; margin-top: -6px; }
+.portal-share-guide > .portal-install-wrap + .portal-share-actions { margin-top: -12px; }
 .portal-share-actions .portal-text-link { min-height: 36px; gap: 6px; font-size: 12px; }
-.portal-share-action-btn { padding: 0; border: 0; background: transparent; font: inherit; cursor: pointer; }
-.portal-share-action-btn:disabled { cursor: wait; opacity: .6; }
 .portal-share-download:hover svg { transform: translateY(2px); }
 .portal-command { border: 1px solid var(--portal-border); border-radius: 8px; background: var(--portal-inset); overflow: hidden; }
 .portal-command-heading { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px 4px 14px; border-bottom: 1px solid var(--portal-border-soft); color: var(--portal-dim); font-size: 10px; }
@@ -56,14 +55,16 @@
 .portal-client-platform-group dd { min-width: 0; margin: 0; }
 .portal-client-platform-group ul { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 0; padding: 0; list-style: none; }
 .portal-client-platform-group li { color: var(--portal-text); font-size: 13px; font-weight: 550; line-height: 1.5; }
-.portal-install-bar { display: flex; align-items: center; gap: 8px; min-height: 50px; padding: 6px 6px 6px 14px; border: 1px solid var(--portal-border-strong); border-radius: 8px; background: var(--portal-inset); box-sizing: border-box; }
-.portal-install-code { min-width: 0; flex: 1; font-family: var(--portal-code-font); color: var(--portal-text); font-size: 11px; line-height: 1.5; white-space: nowrap; overflow-x: auto; scrollbar-width: none; }
-.portal-install-code::-webkit-scrollbar { display: none; }
-.portal-install-code > span { color: var(--portal-accent); user-select: none; }
-.portal-install-copy { display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex-shrink: 0; min-height: 36px; padding: 6px 11px; border: 1px solid transparent; border-radius: 6px; background: var(--portal-accent); color: var(--portal-on-accent); font-size: 12px; font-weight: 600; cursor: pointer; transition: background-color 160ms, transform 160ms var(--portal-ease); }
+.portal-install-wrap { display: flex; flex-direction: column; gap: 6px; }
+.portal-install-bar { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 6px 6px 6px 12px; border: 1px solid var(--portal-border-strong); border-radius: 8px; background: var(--portal-inset); box-sizing: border-box; transition: border-color 180ms, box-shadow 180ms; }
+.portal-install-bar:focus-within { border-color: var(--portal-accent); box-shadow: 0 0 0 3px var(--portal-focus-wash); }
+.portal-install-code { min-width: 0; flex: 1; font-family: var(--portal-code-font); color: var(--portal-text); font-size: 11px; line-height: 1.5; white-space: nowrap; overflow-x: auto; scrollbar-width: thin; cursor: text; }
+.portal-install-prompt { color: var(--portal-accent); user-select: none; }
+.portal-install-copy { display: inline-flex; align-items: center; justify-content: center; gap: 5px; flex-shrink: 0; min-height: 36px; padding: 6px 10px; border: 1px solid transparent; border-radius: 6px; background: var(--portal-accent); color: var(--portal-on-accent); font-size: 12px; font-weight: 600; cursor: pointer; transition: background-color 160ms, transform 160ms var(--portal-ease); }
 .portal-install-copy:hover:not(:disabled) { background: var(--portal-accent-hover); }
 .portal-install-copy:active:not(:disabled) { transform: translateY(1px); }
 .portal-install-copy:disabled { cursor: wait; opacity: .6; }
+.portal-install-feedback { margin: 0; color: var(--portal-error); font-size: 11px; line-height: 1.6; }
 .portal-release-list { border: 1px solid var(--portal-border); border-radius: 9px; background: var(--portal-inset); overflow: hidden; }
 .portal-release-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 14px; border-bottom: 1px solid var(--portal-border-soft); color: var(--portal-dim); font-size: 11px; }
 .portal-release-heading code { font-family: var(--portal-code-font); font-size: 11px; color: var(--portal-muted); }
@@ -104,6 +105,8 @@
   .portal-key-input-wrapper > svg { display: none; }
   .portal-btn-paste { padding-inline: 8px; }
   .portal-btn-copy { min-height: 44px; }
+  .portal-install-copy { min-height: 44px; }
+  .portal-release-chip { min-height: 44px; padding: 8px 12px; }
   .portal-share-actions .portal-text-link { min-height: 44px; }
 }
 @media (max-width: 360px) {

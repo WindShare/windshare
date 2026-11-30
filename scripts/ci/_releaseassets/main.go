@@ -172,7 +172,7 @@ func checksumFilename(kind string) string {
 	case kindRelay:
 		return "SHA256SUMS-relay-" + runtime.GOOS + "-" + runtime.GOARCH
 	default:
-		return "SHA256SUMS-" + runtime.GOOS + "-" + runtime.GOARCH
+		return "SHA256SUMS-all-" + runtime.GOOS + "-" + runtime.GOARCH
 	}
 }
 

@@ -2,13 +2,17 @@
 # Download, verify, and install a published WindShare CLI (`wind`) release archive.
 set -eu
 
-# Official frontend builds stamp these defaults to serve same-network mirrors
-# without contacting GitHub; the repository copy keeps them empty.
-DEFAULT_VERSION=""
+# Hosted frontend mirrors stamp DEFAULT_DOWNLOAD_BASE so installs resolve
+# /latest and archives from that mirror without contacting GitHub; the
+# repository copy leaves it empty to default to GitHub Releases.
 DEFAULT_DOWNLOAD_BASE=""
 
+CONNECT_TIMEOUT_SECS="15"
+PROBE_MAX_TIME_SECS="20"
+CHECKSUMS_MAX_TIME_SECS="30"
+
 REPO="${WINDSHARE_REPO:-WindShare/windshare}"
-VERSION="${WINDSHARE_VERSION:-$DEFAULT_VERSION}"
+VERSION="${WINDSHARE_VERSION:-}"
 INSTALL_DIR="${WINDSHARE_INSTALL_DIR:-}"
 DOWNLOAD_BASE="${WINDSHARE_DOWNLOAD_BASE:-$DEFAULT_DOWNLOAD_BASE}"
 LATEST_URL="${WINDSHARE_LATEST_URL:-}"
@@ -145,7 +149,7 @@ validate_version() {
 
 resolve_latest_from_mirror() {
   mirror_latest_url="${1%/}/latest"
-  candidate="$(curl -fsSL "$mirror_latest_url" 2>/dev/null | tr -d '\r\n')" || return 1
+  candidate="$(curl -fsSL --connect-timeout "$CONNECT_TIMEOUT_SECS" --max-time "$PROBE_MAX_TIME_SECS" "$mirror_latest_url" 2>/dev/null | tr -d '\r\n')" || return 1
   if is_valid_version "$candidate"; then
     printf '%s\n' "$candidate"
     return 0
@@ -166,7 +170,7 @@ resolve_latest_version() {
     validate_repo "$REPO"
     probe_url="https://github.com/${REPO}/releases/latest"
   fi
-  effective_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$probe_url")" || {
+  effective_url="$(curl -fsSL --connect-timeout "$CONNECT_TIMEOUT_SECS" --max-time "$PROBE_MAX_TIME_SECS" -o /dev/null -w '%{url_effective}' "$probe_url")" || {
     if [ -n "$DOWNLOAD_BASE" ]; then
       fail "could not resolve latest release from ${DOWNLOAD_BASE%/}/latest or $probe_url; pass --version vX.Y.Z when using a mirror"
     fi
@@ -241,8 +245,8 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 printf 'Downloading %s...\n' "$ARCHIVE_URL" >&2
-curl -fsSL "$ARCHIVE_URL" -o "$TMP_DIR/$ARCHIVE" || fail "failed to download $ARCHIVE_URL"
-curl -fsSL "$CHECKSUMS_URL" -o "$TMP_DIR/SHA256SUMS" || fail "failed to download $CHECKSUMS_URL"
+curl -fsSL --connect-timeout "$CONNECT_TIMEOUT_SECS" "$ARCHIVE_URL" -o "$TMP_DIR/$ARCHIVE" || fail "failed to download $ARCHIVE_URL"
+curl -fsSL --connect-timeout "$CONNECT_TIMEOUT_SECS" --max-time "$CHECKSUMS_MAX_TIME_SECS" "$CHECKSUMS_URL" -o "$TMP_DIR/SHA256SUMS" || fail "failed to download $CHECKSUMS_URL"
 
 EXPECTED_SHA="$(lookup_checksum "$TMP_DIR/SHA256SUMS" "$ARCHIVE")"
 ACTUAL_SHA="$(compute_sha256 "$TMP_DIR/$ARCHIVE")"
@@ -266,10 +270,35 @@ install -m 0755 -- "$BINARY" "$STAGED_TARGET"
 mv -f -- "$STAGED_TARGET" "$INSTALL_DIR/wind"
 STAGED_TARGET=""
 
+print_path_hint() {
+  dir="$1"
+  shell_path="${SHELL:-}"
+  shell_name="${shell_path##*/}"
+  case "$shell_name" in
+    fish)
+      printf 'Add %s to your PATH:\n  fish_add_path "%s"\n' "$dir" "$dir"
+      return
+      ;;
+    zsh)
+      profile_hint="~/.zshrc"
+      ;;
+    bash)
+      profile_hint="~/.bashrc"
+      ;;
+    *)
+      profile_hint=""
+      ;;
+  esac
+  printf 'Add %s to your PATH:\n  export PATH="%s:$PATH"\n' "$dir" "$dir"
+  if [ -n "$profile_hint" ]; then
+    printf 'To persist across new shells:\n  echo '\''export PATH="%s:$PATH"'\'' >> %s\n' "$dir" "$profile_hint"
+  fi
+}
+
 printf 'Installed %s/wind (%s, %s/%s).\n' "$INSTALL_DIR" "$VERSION" "$OS" "$ARCH"
 case ":${PATH:-}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
-    printf 'Add %s to your PATH:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR" "$INSTALL_DIR"
+    print_path_hint "$INSTALL_DIR"
     ;;
 esac

@@ -4,6 +4,7 @@ import {
   collectReleaseDownloads,
   parseReleaseDownloadAsset,
   renderHostedInstallerScript,
+  resolveHostedInstallerDownloadBase,
   resolveReleaseDownloads,
 } from '../../build/release-downloads'
 import {
@@ -234,12 +235,16 @@ describe('portal release download recommendation', () => {
     expect(buildQuickInstallCommand({ platform: 'windows', arch: 'amd64' })).toBeUndefined()
   })
 
-  it('stamps hosted get-wind.sh with release version and official mirror base', () => {
+  it('stamps hosted get-wind.sh with mirror base without pinning a static release version', () => {
     const raw = readFileSync(new URL('../../../scripts/install/get-wind.sh', import.meta.url), 'utf8')
-    const hosted = renderHostedInstallerScript(raw, 'v0.1.8')
-    expect(hosted).toContain('DEFAULT_VERSION="v0.1.8"')
+    const hosted = renderHostedInstallerScript(raw)
     expect(hosted).toContain('DEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"')
-    expect(() => renderHostedInstallerScript(raw, 'v01.1.8')).toThrow(/Invalid release version/)
-    expect(() => renderHostedInstallerScript('#!/usr/bin/env sh\n', 'v0.1.8')).toThrow(/missing DEFAULT_VERSION/)
+    expect(hosted).not.toContain('DEFAULT_VERSION=')
+    expect(resolveHostedInstallerDownloadBase({})).toBe('https://ws.ourworld.top/downloads')
+    expect(resolveHostedInstallerDownloadBase({ WIND_RELEASE_INSTALLER_DOWNLOAD_BASE: 'https://mirror.example/downloads/' }))
+      .toBe('https://mirror.example/downloads')
+    expect(() => resolveHostedInstallerDownloadBase({ WIND_RELEASE_INSTALLER_DOWNLOAD_BASE: 'http://insecure.example/downloads' }))
+      .toThrow(/Invalid download base URL/)
+    expect(() => renderHostedInstallerScript('#!/usr/bin/env sh\n')).toThrow(/missing DEFAULT_DOWNLOAD_BASE/)
   })
 })
