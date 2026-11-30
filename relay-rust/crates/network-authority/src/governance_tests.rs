@@ -235,6 +235,7 @@ fn node_details_and_load_remain_reachable_beyond_the_console_page() {
         &NodeLoadReport {
             created_at: now - 1,
             reported_at: now,
+            build: None,
             load: load.clone(),
         },
     )

@@ -32,7 +32,7 @@ func nativeReleaseTarget(goos, goarch string) (string, error) {
 	}
 }
 
-func buildNativeRelay(source, destination string) error {
+func buildNativeRelay(source, destination, version, commit string) error {
 	target, err := nativeReleaseTarget(runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		return err
@@ -50,7 +50,7 @@ func buildNativeRelay(source, destination string) error {
 		"--target", target, "--target-dir", targetDir,
 		"--message-format=json-render-diagnostics")
 	command.Dir = workspace
-	command.Env = nativeReleaseEnvironment(os.Environ(), target)
+	command.Env = nativeReleaseEnvironment(os.Environ(), target, version, commit)
 	var output bytes.Buffer
 	command.Stdout, command.Stderr = &output, os.Stderr
 	if err := command.Run(); err != nil {
@@ -66,22 +66,36 @@ func buildNativeRelay(source, destination string) error {
 	if err := os.Chmod(destination, 0o755); err != nil {
 		return err
 	}
-	// Probe the shipped file, so a wrong-target executable cannot survive until
-	// a user tries to start the installed server.
+	// Probe the shipped file, so a wrong-target executable or unstamped binary
+	// cannot survive until a user tries to start the installed server.
 	ctx, cancel := context.WithTimeout(context.Background(), nativeRelayProbeTimeout)
 	defer cancel()
 	if output, err := exec.CommandContext(ctx, destination, "--help").CombinedOutput(); err != nil {
 		return fmt.Errorf("probe release relay: %s: %w", output, err)
 	}
+	versionOutput, err := exec.CommandContext(ctx, destination, "--version").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("probe release relay version: %s: %w", versionOutput, err)
+	}
+	expected := expectedNativeRelayVersion(version, commit)
+	if actual := strings.TrimSpace(string(versionOutput)); actual != expected {
+		return fmt.Errorf("release relay version = %q, want %q", actual, expected)
+	}
 	return nil
 }
 
-func nativeReleaseEnvironment(inherited []string, target string) []string {
-	environment := make([]string, 0, len(inherited)+1)
+func expectedNativeRelayVersion(version, commit string) string {
+	return fmt.Sprintf("wsrelay %s (%s)", version, commit)
+}
+
+func nativeReleaseEnvironment(inherited []string, target, version, commit string) []string {
+	environment := make([]string, 0, len(inherited)+4)
 	for _, item := range inherited {
 		key, _, _ := strings.Cut(item, "=")
 		switch strings.ToUpper(strings.ReplaceAll(key, "-", "_")) {
-		case "CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS":
+		case "CARGO_BUILD_TARGET", "CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS",
+			"WINDSHARE_BUILD_RELEASE", "WINDSHARE_BUILD_COMMIT", "WINDSHARE_BUILD_DIRTY",
+			"WINDSHARE_RESOLVED_BUILD_RELEASE", "WINDSHARE_RESOLVED_BUILD_COMMIT", "WINDSHARE_RESOLVED_BUILD_DIRTY":
 			continue
 		case "CFLAGS", "CXXFLAGS", "TARGET_CFLAGS", "TARGET_CXXFLAGS",
 			"CFLAGS_X86_64_UNKNOWN_LINUX_MUSL", "CXXFLAGS_X86_64_UNKNOWN_LINUX_MUSL":
@@ -98,7 +112,13 @@ func nativeReleaseEnvironment(inherited []string, target string) []string {
 		// runs before CPU dispatch and must open databases on baseline amd64.
 		environment = append(environment, "CFLAGS="+linuxBaselineCFlags, "CXXFLAGS="+linuxBaselineCFlags)
 	}
-	return append(environment, "RUSTFLAGS=-C target-cpu=x86-64 -C target-feature=+crt-static")
+	return append(
+		environment,
+		"RUSTFLAGS=-C target-cpu=x86-64 -C target-feature=+crt-static",
+		"WINDSHARE_BUILD_RELEASE="+version,
+		"WINDSHARE_BUILD_COMMIT="+commit,
+		"WINDSHARE_BUILD_DIRTY=false",
+	)
 }
 
 func nativeReleaseArtifact(output io.Reader) (string, error) {

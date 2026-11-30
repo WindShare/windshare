@@ -55,6 +55,7 @@ pub struct Runtime {
     pub(crate) console: Arc<OnceLock<crate::console::Console>>,
     pub(crate) governor: governor::Governor,
     identity: Arc<OnceLock<descriptor::InstalledIdentity>>,
+    build: Arc<OnceLock<windshare_relay_access::build::NodeBuild>>,
     state: Arc<Mutex<State>>,
     pub(crate) local_contribution: Arc<OnceLock<contribution::Control>>,
     control_writer: Arc<Mutex<()>>,
@@ -82,6 +83,7 @@ impl Default for Runtime {
             access,
             console: Arc::default(),
             identity: Arc::default(),
+            build: Arc::default(),
             state: Arc::new(Mutex::new(State {
                 bound_stun_ports: None,
                 settings: Settings::default(),

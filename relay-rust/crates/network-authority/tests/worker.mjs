@@ -112,6 +112,7 @@ test('the local Worker preserves account and node policy across signed reports a
   const existing = (await call('/v1/admin/nodes', enrollment, { admin: true })).value;
   assert.equal(existing.spec.zone, 'cn');
   assert(existing.admission === 'accepting' && existing.anonymous && existing.version === 2);
+  const build = { release: 'v0.1.7', commit: '0123456789abcdef0123456789abcdef01234567' };
   const initialLoad = {
     applied_policy_version: 2, resident_shares: 0, active_sessions: 0,
     wire_bytes: 0, forwarded_bytes: 0, admission_refusals: 0,
@@ -119,7 +120,7 @@ test('the local Worker preserves account and node policy across signed reports a
   const batch = {
     id: [...randomBytes(16)], node, issuer: [...Buffer.from(trust.root, 'base64url')],
     created_at: Math.floor(Date.now() / 1000),
-    body: { kind: 'status', resident_accounts: [first.account], load: initialLoad },
+    body: { kind: 'status', resident_accounts: [first.account], build, load: initialLoad },
   };
   const onlineSeed = (await readFile(join(keys, 'online-1.seed'), 'utf8')).trim();
   const onlineKey = createPublicKey(createPrivateKey({ key: Buffer.concat([
@@ -162,13 +163,14 @@ test('the local Worker preserves account and node policy across signed reports a
   const { value: inspected } = await call(nodeDetail, undefined, adminGet);
   assert.deepEqual(inspected.key, node);
   assert.equal(inspected.version, existing.version);
+  assert.deepEqual(inspected.report.build, build);
   assert.deepEqual(inspected.report.load, initialLoad);
   const liveLoad = { ...initialLoad, active_sessions: 3 };
   await usage({
     ...batch,
     id: [...randomBytes(16)],
     created_at: batch.created_at + 1,
-    body: { kind: 'status', resident_accounts: [first.account], load: liveLoad },
+    body: { kind: 'status', resident_accounts: [first.account], build, load: liveLoad },
   });
   const reenrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value;
   assert.deepEqual(reenrolled.report.load, liveLoad);
@@ -184,6 +186,11 @@ test('the local Worker preserves account and node policy across signed reports a
     ...batch,
     body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345 }] },
   };
+  await usage({
+    ...batch,
+    id: [...randomBytes(16)],
+    body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345 }], build },
+  }, { status: 400 });
   assert.deepEqual(await usage(report), { kind: 'usage_received', acknowledged_seq: 1 });
   const afterFirst = await status();
   assert.equal(afterFirst.acknowledged_seq, 1);

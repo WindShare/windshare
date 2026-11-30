@@ -129,7 +129,7 @@ Monitor TLS expiry and public UDP STUN reachability externally. On mainland fron
 
 ## Official node upgrades
 
-Keep the identity and SQLite database in `/var/lib/windshare-network`. Install the helper as root on each node and stream a trusted binary with its expected SHA-256.
+Keep the identity and SQLite database in `/var/lib/windshare-network`. When a node release adds new signed heartbeat fields (such as running build identity), deploy the updated authority Worker before upgrading nodes and do not roll the authority back behind them. Install the helper as root on each node and stream a trusted binary with its expected SHA-256.
 
 ```sh
 sudo install -o root -g root -m 0755 scripts/deploy/network/install-wsrelay.sh \

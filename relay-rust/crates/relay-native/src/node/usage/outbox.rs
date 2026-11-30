@@ -40,6 +40,7 @@ impl Reporter {
             created_at,
             body: ReportBody::Status {
                 resident_accounts,
+                build: self.build.clone(),
                 load: Load {
                     applied_policy_version,
                     resident_shares,

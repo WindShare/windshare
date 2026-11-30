@@ -107,6 +107,16 @@ impl Runtime {
         Ok(())
     }
 
+    /// Installs the stamped binary build identity reported on live authority heartbeats.
+    ///
+    /// # Errors
+    /// Rejects installing build identity more than once on the same runtime.
+    pub fn set_build(&self, build: windshare_relay_access::build::NodeBuild) -> Result<()> {
+        self.build
+            .set(build)
+            .map_err(|_| anyhow!("node build already installed"))
+    }
+
     pub(crate) fn public_key_b64(&self) -> Option<&str> {
         self.identity.get().map(InstalledIdentity::key_b64)
     }
@@ -159,7 +169,14 @@ impl Runtime {
             .clone();
         let store = store.ok_or_else(|| anyhow!("authority requires persistent storage"))?;
         drop(writer);
-        Reporter::new(self.clone(), store, signing_key, authority).map(Some)
+        Reporter::new(
+            self.clone(),
+            store,
+            signing_key,
+            authority,
+            self.build.get().cloned(),
+        )
+        .map(Some)
     }
 
     pub(crate) fn report_stun_ports(&self, ports: impl Iterator<Item = u16>) -> Result<()> {

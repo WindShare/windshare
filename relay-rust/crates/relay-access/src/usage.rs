@@ -1,5 +1,5 @@
 //! Authority traffic records are transport-neutral and never contain content metadata.
-use crate::{AccountId, Issuer, entitlement::Entitlement};
+use crate::{AccountId, Issuer, build::NodeBuild, entitlement::Entitlement};
 use alloc::{string::String, vec::Vec};
 use core::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
@@ -110,6 +110,8 @@ pub enum ReportBody {
     },
     Status {
         resident_accounts: Vec<AccountId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build: Option<NodeBuild>,
         load: Load,
     },
 }
@@ -139,6 +141,7 @@ impl Batch {
             ReportBody::Status {
                 resident_accounts,
                 load,
+                ..
             } => {
                 resident_accounts.len() <= STATUS_BATCH_ENTRIES
                     && resident_accounts.iter().all(|account| *account != [0; 16])

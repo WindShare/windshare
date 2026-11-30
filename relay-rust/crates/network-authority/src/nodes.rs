@@ -10,7 +10,10 @@ use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use windshare_relay_access::usage::{Admission, Load, NodePolicy, REPORT_INTERVAL_SECONDS};
+use windshare_relay_access::{
+    build::NodeBuild,
+    usage::{Admission, Load, NodePolicy, REPORT_INTERVAL_SECONDS},
+};
 
 const REPORT_STALE_SECONDS: u64 = 3 * REPORT_INTERVAL_SECONDS;
 const NODE_PAGE_SIZE: usize = 1000;
@@ -113,6 +116,8 @@ pub struct NodeDetails {
 pub struct NodeLoadReport {
     pub created_at: u64,
     pub reported_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<NodeBuild>,
     pub load: Load,
 }
 

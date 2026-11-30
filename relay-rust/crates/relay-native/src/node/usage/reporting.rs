@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
 use windshare_relay_access::{
-    Issuer, trust,
+    Issuer,
+    build::NodeBuild,
+    trust,
     trust::Generation,
     usage::{
         AccountEntitlement, Batch, MAX_REPORT_BYTES, NodePolicy, RESPONSE_DOMAIN, Reply,
@@ -155,6 +157,7 @@ pub struct Reporter {
     pub(super) store: Database,
     pub(super) signing_key: SigningKey,
     pub(super) authority: Authority,
+    pub(super) build: Option<NodeBuild>,
     client: reqwest::Client,
 }
 impl Reporter {
@@ -163,6 +166,7 @@ impl Reporter {
         store: Database,
         signing_key: SigningKey,
         authority: Authority,
+        build: Option<NodeBuild>,
     ) -> Result<Self> {
         authority.validate()?;
         let client = reqwest::Client::builder()
@@ -175,6 +179,7 @@ impl Reporter {
             store,
             signing_key,
             authority,
+            build,
             client,
         })
     }

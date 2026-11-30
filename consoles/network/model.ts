@@ -22,9 +22,13 @@ export function servesRelay(node: Pick<RelayNode, 'spec'>): boolean {
   return node.spec.roles.includes('relay')
 }
 
+export type NodeBuild =
+  | { release: string; commit: string; dirty?: false }
+  | { release?: undefined; commit: string; dirty?: boolean }
 export interface LoadReport {
   created_at: number
   reported_at: number
+  build?: NodeBuild
   load: { resident_shares: number; applied_policy_version: number; relay_budget?: { bytes: number; reset_day_utc: number }; active_sessions: number; forwarded_bytes: number; admission_refusals: number; wire_bytes: number }
 }
 export interface NodeDetails extends RelayNode { report: LoadReport | null; cutoff_ready: boolean; report_stale: boolean }

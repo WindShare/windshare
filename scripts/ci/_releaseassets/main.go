@@ -48,7 +48,7 @@ func buildAssets(source, archive, out, version, commit string) error {
 	if output, err := command.CombinedOutput(); err != nil {
 		return fmt.Errorf("build wind: %s: %w", output, err)
 	}
-	if err := buildNativeRelay(source, filepath.Join(staging, "wsrelay"+extension)); err != nil {
+	if err := buildNativeRelay(source, filepath.Join(staging, "wsrelay"+extension), version, commit); err != nil {
 		return err
 	}
 	for _, path := range []string{"LICENSE", "NOTICE", "docs/installation.md", "docs/stun.md", "scripts/deploy/wsrelay/README.md", "relay-rust/crates/relay-native/README.md", "third_party/pion/README.md", "third_party/pion/manifest.json", "third_party/pion/sctp/LICENSE"} {
