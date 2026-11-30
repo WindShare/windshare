@@ -127,113 +127,60 @@ func TestInstallersStampGitBuildIdentity(t *testing.T) {
 	}
 	platforms := stampingInstallerPlatforms(t)
 
+	// Git dirty/tag/nesting matrix coverage lives in scripts/ci/_windstamp; here
+	// each installer shell proves end-to-end _windstamp -> go build -ldflags ->
+	// internal/buildinfo wiring (while unstamped builds are covered by
+	// TestInstallersSourceAuthority).
 	for _, platform := range platforms {
 		t.Run(platform.name, func(t *testing.T) {
 			t.Parallel()
-			for _, tc := range []struct {
-				name        string
-				tags        []string
-				dirty       bool
-				nestedInGit bool
-				wantLine    func(sha string) string
-			}{
-				{
-					name:     "clean canonical release tag",
-					tags:     []string{"v0.1.8"},
-					wantLine: func(sha string) string { return "wind v0.1.8 (" + sha + ")" },
-				},
-				{
-					name:     "dirty tagged checkout clears release",
-					tags:     []string{"v0.1.8"},
-					dirty:    true,
-					wantLine: func(sha string) string { return "wind " + sha + "-dirty" },
-				},
-				{
-					name:        "extracted source inside enclosing git repo stays unstamped",
-					tags:        []string{"v0.1.8"},
-					nestedInGit: true,
-					wantLine:    func(string) string { return "wind unstamped" },
-				},
+			root := t.TempDir()
+			source := filepath.Join(root, "repo with spaces")
+			destination := filepath.Join(root, "installed app")
+			state := filepath.Join(root, "private setup state")
+
+			for _, path := range []string{
+				platform.script,
+				"scripts/install/windows/network.psm1",
+				"scripts/ci/_windstamp/main.go",
+				"internal/buildinfo/buildinfo.go",
 			} {
-				t.Run(tc.name, func(t *testing.T) {
-					t.Parallel()
-					root := t.TempDir()
-					gitRoot := filepath.Join(root, "repo with spaces")
-					source := gitRoot
-					if tc.nestedInGit {
-						source = filepath.Join(gitRoot, "extracted source")
-					}
-					destination := filepath.Join(root, "installed app")
-					state := filepath.Join(root, "private setup state")
+				content, err := os.ReadFile(filepath.Join(repository, filepath.FromSlash(path)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeInstallerFixture(t, source, path, string(content))
+			}
+			writeInstallerFixture(t, source, "go.mod", "module github.com/windshare/windshare\n\ngo 1.24\n")
+			writeInstallerFixture(t, source, "scripts/ci/_piondeps/main.go", installerCleanVerifierFixture)
+			writeInstallerFixture(t, source, "cmd/wind/main.go", installerWindStampFixture)
 
-					// Copy the real _windstamp helper and real internal/buildinfo so
-					// installer tests prove the full end-to-end linker symbol contract.
-					for _, path := range []string{
-						platform.script,
-						"scripts/install/windows/network.psm1",
-						"scripts/ci/_windstamp/main.go",
-						"internal/buildinfo/buildinfo.go",
-					} {
-						content, err := os.ReadFile(filepath.Join(repository, filepath.FromSlash(path)))
-						if err != nil {
-							t.Fatal(err)
-						}
-						writeInstallerFixture(t, source, path, string(content))
-					}
-					writeInstallerFixture(t, source, "go.mod", "module github.com/windshare/windshare\n\ngo 1.24\n")
-					writeInstallerFixture(t, source, "scripts/ci/_piondeps/main.go", installerCleanVerifierFixture)
-					writeInstallerFixture(t, source, "cmd/wind/main.go", installerWindStampFixture)
+			runInstallerGit(t, source, "init", "--quiet")
+			runInstallerGit(t, source, "add", ".")
+			runInstallerGit(t, source, "-c", "user.name=WindShare", "-c", "user.email=test@windshare.invalid", "commit", "--quiet", "-m", "fixture")
+			headSHA := strings.TrimSpace(runInstallerGit(t, source, "rev-parse", "HEAD"))
+			runInstallerGit(t, source, "tag", "v0.1.8")
 
-					if tc.nestedInGit {
-						writeInstallerFixture(t, gitRoot, "outer.txt", "enclosing repository\n")
-					}
-					runInstallerGit(t, gitRoot, "init", "--quiet")
-					if tc.nestedInGit {
-						runInstallerGit(t, gitRoot, "add", "outer.txt")
-					} else {
-						runInstallerGit(t, gitRoot, "add", ".")
-					}
-					runInstallerGit(t, gitRoot, "-c", "user.name=WindShare", "-c", "user.email=test@windshare.invalid", "commit", "--quiet", "-m", "fixture")
-					headSHA := strings.TrimSpace(runInstallerGit(t, gitRoot, "rev-parse", "HEAD"))
-					for _, tag := range tc.tags {
-						runInstallerGit(t, gitRoot, "tag", tag)
-					}
-					if tc.dirty {
-						writeInstallerFixture(t, source, "dirty.txt", "uncommitted\n")
-					}
-
-					var extraEnv []string
-					if tc.nestedInGit {
-						// Verify ambient GIT_* redirects cannot make an extracted source bundle
-						// inherit an enclosing repository's commit or release tag.
-						extraEnv = []string{
-							"GIT_DIR=" + filepath.Join(gitRoot, ".git"),
-							"GIT_WORK_TREE=" + gitRoot,
-						}
-					} else {
-						extraEnv = []string{
-							"GIT_DIR=" + filepath.Join(root, "redirected.git"),
-							"GIT_WORK_TREE=" + filepath.Join(root, "redirected-worktree"),
-						}
-					}
-					output, err := runInstallerFixture(t, platform, source, destination, state, "Skip", extraEnv...)
-					if err != nil {
-						t.Fatalf("install failed: %v\n%s", err, output)
-					}
-					installed := filepath.Join(destination, platform.binary)
-					command := exec.Command(installed)
-					if !platform.powershell {
-						command = exec.Command(platform.shell, "-c", `exec "$1"`, "installer-fixture", filepath.ToSlash(installed))
-					}
-					gotBytes, err := command.CombinedOutput()
-					if err != nil {
-						t.Fatalf("run installed binary: %v\n%s", err, gotBytes)
-					}
-					want := tc.wantLine(headSHA)
-					if got := strings.TrimSpace(string(gotBytes)); got != want {
-						t.Fatalf("stamped build = %q, want %q", got, want)
-					}
-				})
+			extraEnv := []string{
+				"GIT_DIR=" + filepath.Join(root, "redirected.git"),
+				"GIT_WORK_TREE=" + filepath.Join(root, "redirected-worktree"),
+			}
+			output, err := runInstallerFixture(t, platform, source, destination, state, "Skip", extraEnv...)
+			if err != nil {
+				t.Fatalf("install failed: %v\n%s", err, output)
+			}
+			installed := filepath.Join(destination, platform.binary)
+			command := exec.Command(installed)
+			if !platform.powershell {
+				command = exec.Command(platform.shell, "-c", `exec "$1"`, "installer-fixture", filepath.ToSlash(installed))
+			}
+			gotBytes, err := command.CombinedOutput()
+			if err != nil {
+				t.Fatalf("run installed binary: %v\n%s", err, gotBytes)
+			}
+			want := "wind v0.1.8 (" + headSHA + ")"
+			if got := strings.TrimSpace(string(gotBytes)); got != want {
+				t.Fatalf("stamped build = %q, want %q", got, want)
 			}
 		})
 	}

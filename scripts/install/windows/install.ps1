@@ -28,7 +28,7 @@ if (Test-Path -LiteralPath (Join-Path $sourceRoot 'go.mod')) {
         if ($LASTEXITCODE -ne 0) { throw 'Pinned dependency verification failed.' }
         $buildArgs = @('build', '-trimpath', '-buildvcs=false')
         $ldflags = ''
-        if (Test-Path -LiteralPath (Join-Path $sourceRoot 'scripts/ci/_windstamp') -PathType Container) {
+        if ((Test-Path -LiteralPath (Join-Path $sourceRoot '.git')) -and (Test-Path -LiteralPath (Join-Path $sourceRoot 'scripts/ci/_windstamp') -PathType Container)) {
             try {
                 $stampOutput = (& go run ./scripts/ci/_windstamp 2>$null | Out-String).Trim()
                 if ($LASTEXITCODE -eq 0) { $ldflags = $stampOutput }

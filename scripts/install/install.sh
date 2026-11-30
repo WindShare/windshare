@@ -12,7 +12,7 @@ if [ -e "$source_root/go.mod" ]; then
     export GOWORK=off
     go run ./scripts/ci/_piondeps
     ldflags=""
-    if [ -d "$source_root/scripts/ci/_windstamp" ]; then
+    if [ -e "$source_root/.git" ] && [ -d "$source_root/scripts/ci/_windstamp" ]; then
       ldflags="$(go run ./scripts/ci/_windstamp 2>/dev/null || true)"
       ldflags="${ldflags%$'\r'}"
     fi

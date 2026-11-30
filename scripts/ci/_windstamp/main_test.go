@@ -77,6 +77,7 @@ func TestResolveBuildInfoFailsSoftOnErrors(t *testing.T) {
 }
 
 func TestResolveBuildInfoAgainstRealGitRepositories(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is unavailable:", err)
 	}
@@ -127,6 +128,7 @@ func TestResolveBuildInfoAgainstRealGitRepositories(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			gitRoot := filepath.Join(root, "repo with spaces")
 			source := gitRoot
@@ -154,15 +156,22 @@ func TestResolveBuildInfoAgainstRealGitRepositories(t *testing.T) {
 
 			// Ambient GIT_* redirects must neither hijack a real repo nor cause
 			// an extracted source tree to inherit an enclosing repository.
+			inherited := os.Environ()
 			if tc.nestedInGit {
-				t.Setenv("GIT_DIR", filepath.Join(gitRoot, ".git"))
-				t.Setenv("GIT_WORK_TREE", gitRoot)
+				inherited = append(inherited,
+					"GIT_DIR="+filepath.Join(gitRoot, ".git"),
+					"GIT_WORK_TREE="+gitRoot,
+				)
 			} else {
-				t.Setenv("GIT_DIR", filepath.Join(root, "redirected.git"))
-				t.Setenv("GIT_WORK_TREE", filepath.Join(root, "redirected-worktree"))
+				inherited = append(inherited,
+					"GIT_DIR="+filepath.Join(root, "redirected.git"),
+					"GIT_WORK_TREE="+filepath.Join(root, "redirected-worktree"),
+				)
 			}
 
-			got := resolveBuildInfo(context.Background(), source, runIsolatedGit)
+			got := resolveBuildInfo(context.Background(), source, func(ctx context.Context, root string, args ...string) (string, error) {
+				return runIsolatedGitWithEnv(ctx, root, inherited, args...)
+			})
 			if got.Kind() != tc.wantKind || got.Release() != tc.wantRelease || got.Dirty() != tc.wantDirty {
 				t.Fatalf("got %+v (kind=%v release=%q dirty=%v), want kind=%v release=%q dirty=%v",
 					got, got.Kind(), got.Release(), got.Dirty(), tc.wantKind, tc.wantRelease, tc.wantDirty)
@@ -179,6 +188,7 @@ func TestResolveBuildInfoAgainstRealGitRepositories(t *testing.T) {
 }
 
 func TestResolveBuildInfoThroughAliasedDirectory(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is unavailable:", err)
 	}

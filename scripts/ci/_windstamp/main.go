@@ -63,7 +63,7 @@ func resolveBuildInfo(ctx context.Context, root string, runGit gitCommandFunc) b
 		return buildinfo.Info{}
 	}
 
-	statusOut, err := runGit(ctx, root, "status", "--porcelain=v1", "--untracked-files=all")
+	statusOut, err := runGit(ctx, root, "status", "--porcelain=v1", "--untracked-files=normal")
 	if err != nil {
 		return buildinfo.Info{}
 	}
@@ -110,13 +110,17 @@ func isolatedGitEnvironment(inherited []string) []string {
 }
 
 func runIsolatedGit(ctx context.Context, root string, args ...string) (string, error) {
+	return runIsolatedGitWithEnv(ctx, root, os.Environ(), args...)
+}
+
+func runIsolatedGitWithEnv(ctx context.Context, root string, inherited []string, args ...string) (string, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
 	defer cancel()
 	fullArgs := make([]string, 0, len(args)+2)
 	fullArgs = append(fullArgs, "-C", root)
 	fullArgs = append(fullArgs, args...)
 	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
-	cmd.Env = isolatedGitEnvironment(os.Environ())
+	cmd.Env = isolatedGitEnvironment(inherited)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
