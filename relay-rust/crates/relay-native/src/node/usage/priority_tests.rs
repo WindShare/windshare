@@ -1,5 +1,5 @@
 use super::*;
-use crate::node::usage::lookup::LookupSchedule;
+use crate::node::usage::lookup::{LookupAction, LookupSchedule};
 use std::time::Duration;
 use tokio::time::Instant;
 use windshare_relay_access::{
@@ -106,33 +106,119 @@ fn oversized_account_days_fit_after_worst_case_outbox_stamping() {
 }
 
 #[test]
-fn lookup_schedule_coalesces_debounces_and_honors_node_backoff() {
-    use crate::node::usage::backoff::AuthorityError;
+fn lookup_schedule_coalesces_debounces_and_honors_cooldown() {
+    use crate::node::usage::backoff::{AuthorityError, BackoffPolicy};
     let at = Instant::now();
     let ms = |v| at + Duration::from_millis(v);
-    let mut schedule = LookupSchedule::new(at);
-    schedule.wake(at);
-    schedule.wake(ms(100));
-    assert!(!schedule.may_send(ms(149), ms(60_000), false));
-    assert!(schedule.may_send(ms(150), ms(60_000), false));
+    let no_jitter = BackoffPolicy {
+        jitter_enabled: false,
+        ..BackoffPolicy::FAST_RETRY
+    };
+    let mut schedule = LookupSchedule::new(at, no_jitter);
+
+    assert_eq!(
+        schedule.poll(at, ms(60_000), false, false),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), None);
+
+    assert_eq!(
+        schedule.poll(at, ms(60_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), Some(ms(150)));
+    assert_eq!(
+        schedule.poll(ms(100), ms(60_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), Some(ms(150)));
+    assert_eq!(
+        schedule.poll(ms(149), ms(60_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(
+        schedule.poll(ms(150), ms(60_000), false, true),
+        LookupAction::Send
+    );
+    assert_eq!(schedule.due(), None);
+
     schedule.finish(ms(150), &Ok(()));
-    schedule.wake(ms(151));
-    assert!(!schedule.may_send(ms(6000), ms(60_000), false));
-    assert!(schedule.may_send(ms(6150), ms(60_000), false));
+    assert_eq!(
+        schedule.poll(ms(151), ms(60_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), Some(ms(6150)));
+    assert_eq!(
+        schedule.poll(ms(6000), ms(60_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(
+        schedule.poll(ms(6150), ms(60_000), false, true),
+        LookupAction::Send
+    );
+
     let limited = AuthorityError::from_status(
         reqwest::StatusCode::TOO_MANY_REQUESTS,
         Some(Duration::from_secs(40)),
         "/usage",
     );
     schedule.finish(ms(6150), &Err(limited));
-    schedule.wake(ms(6151));
-    assert!(!schedule.may_send(ms(46_149), ms(60_000), false));
-    assert!(!schedule.may_send(ms(59_000), ms(60_000), false));
-    schedule.wake(ms(60_000));
-    assert!(!schedule.may_send(ms(61_000), ms(120_000), true));
+    assert_eq!(
+        schedule.poll(ms(6151), ms(60_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), Some(ms(46_150)));
+    assert_eq!(
+        schedule.poll(ms(46_149), ms(60_000), false, true),
+        LookupAction::Wait
+    );
+}
+
+#[test]
+fn lookup_schedule_clears_and_rearms_across_status_lead_backoff_and_disablement() {
+    use crate::node::usage::backoff::BackoffPolicy;
+    let at = Instant::now();
+    let ms = |v| at + Duration::from_millis(v);
+    let mut schedule = LookupSchedule::new(at, BackoffPolicy::FAST_RETRY);
+
+    assert_eq!(
+        schedule.poll(ms(54_900), ms(60_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), None);
+
+    assert_eq!(
+        schedule.poll(ms(60_000), ms(120_000), true, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), None);
+    assert_eq!(
+        schedule.poll(ms(61_000), ms(120_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), Some(ms(61_150)));
+    assert_eq!(
+        schedule.poll(ms(61_150), ms(120_000), false, true),
+        LookupAction::Send
+    );
+
     schedule.status(true);
-    schedule.wake(ms(62_000));
-    assert!(!schedule.may_send(ms(63_000), ms(120_000), false));
+    assert_eq!(
+        schedule.poll(ms(62_000), ms(120_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), None);
+    schedule.status(false);
+    assert_eq!(
+        schedule.poll(ms(68_000), ms(120_000), false, true),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), Some(ms(68_150)));
+    assert_eq!(
+        schedule.poll(ms(68_050), ms(120_000), false, false),
+        LookupAction::Wait
+    );
+    assert_eq!(schedule.due(), None);
 }
 
 #[tokio::test]
@@ -202,5 +288,207 @@ async fn stale_admission_wakes_the_sleeping_reporter_without_a_status_write() {
     );
     drop(resident);
     task.abort();
+    server.abort();
+}
+
+fn no_jitter_schedule(start: Instant) -> reporting::ReportSchedule {
+    use crate::node::usage::backoff::BackoffPolicy;
+    reporting::ReportSchedule::with_policies(
+        start,
+        BackoffPolicy {
+            jitter_enabled: false,
+            ..BackoffPolicy::FAST_RETRY
+        },
+        BackoffPolicy {
+            jitter_enabled: false,
+            ..BackoffPolicy::STATUS_HEARTBEAT
+        },
+    )
+}
+
+const fn account_attribution(issuer: [u8; 32], id: u8) -> Attribution {
+    Attribution::Account {
+        issuer,
+        account: [id; 16],
+        credential: [id; 16],
+    }
+}
+
+#[tokio::test]
+async fn usage_backoff_suppression_rearms_pending_and_subsequent_stale_lookups() {
+    let now = crate::node::now().unsigned_abs();
+    let state = Arc::new(Mutex::new(FakeAuthority::new(
+        now,
+        2 * MICRO_USAGE_FLUSH_BYTES,
+        true,
+    )));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, usage_account) =
+        cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    store.sync_usage_cursor(issuer, 0).unwrap();
+    reporter.node.usage.record(
+        usage_account,
+        usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+        now,
+    );
+
+    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let t0 = Instant::now();
+    let ms = |v| t0 + Duration::from_millis(v);
+    let mut schedule = no_jitter_schedule(t0);
+
+    reporter
+        .step_reports(&mut schedule, &signals, t0, now)
+        .await;
+    assert_eq!(state.lock().unwrap().order, ["usage", "status"]);
+    assert_eq!(schedule.next_usage(), Some(ms(10_000)));
+    assert_eq!(schedule.next_status(), ms(60_000));
+
+    let account_a = account_attribution(issuer, 11);
+    let account_b = account_attribution(issuer, 12);
+    let account_c = account_attribution(issuer, 13);
+    reporter.node.usage.request_entitlement(account_a);
+    reporter.node.usage.lookups.wake.notified().await;
+    reporter
+        .step_reports(&mut schedule, &signals, ms(2_000), now + 2)
+        .await;
+    assert_eq!(schedule.next_lookup(), None);
+    reporter.node.usage.request_entitlement(account_b);
+    reporter
+        .step_reports(&mut schedule, &signals, ms(3_000), now + 3)
+        .await;
+    assert_eq!(schedule.next_lookup(), None);
+    assert!(reporter.node.usage.lookups.has_pending());
+
+    state.lock().unwrap().fail_usage = false;
+    reporter
+        .step_reports(&mut schedule, &signals, ms(10_000), now + 10)
+        .await;
+    assert_eq!(schedule.next_lookup(), Some(ms(10_150)));
+    reporter
+        .step_reports(&mut schedule, &signals, ms(10_150), now + 10)
+        .await;
+    assert_eq!(schedule.next_lookup(), None);
+    assert!(!reporter.node.usage.lookups.has_pending());
+    assert_eq!(
+        reporter.node.access.class(account_a, now + 10).1,
+        Some(Allowance::Available)
+    );
+    assert_eq!(
+        reporter.node.access.class(account_b, now + 10).1,
+        Some(Allowance::Available)
+    );
+
+    reporter.node.usage.request_entitlement(account_c);
+    tokio::time::timeout(
+        Duration::from_millis(50),
+        reporter.node.usage.lookups.wake.notified(),
+    )
+    .await
+    .unwrap();
+    reporter
+        .step_reports(&mut schedule, &signals, ms(17_000), now + 17)
+        .await;
+    assert_eq!(schedule.next_lookup(), Some(ms(17_150)));
+    reporter
+        .step_reports(&mut schedule, &signals, ms(17_150), now + 17)
+        .await;
+    assert_eq!(
+        reporter.node.access.class(account_c, now + 17).1,
+        Some(Allowance::Available)
+    );
+    let guard = state.lock().unwrap();
+    assert_eq!(
+        guard.order,
+        ["usage", "status", "usage", "lookup", "lookup"]
+    );
+    assert_eq!(
+        guard.lookup_batches,
+        vec![vec![[11; 16], [12; 16]], vec![[13; 16]]]
+    );
+    drop(guard);
+    server.abort();
+}
+
+#[tokio::test]
+async fn lookup_transient_failure_retries_and_unauthorized_disables_without_requeuing() {
+    let now = crate::node::now().unsigned_abs();
+    let state = Arc::new(Mutex::new(FakeAuthority::new(now, 1024, false)));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, _) = cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    store.sync_usage_cursor(issuer, 0).unwrap();
+
+    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let t0 = Instant::now();
+    let ms = |v| t0 + Duration::from_millis(v);
+    let mut schedule = no_jitter_schedule(t0);
+    reporter
+        .step_reports(&mut schedule, &signals, t0, now)
+        .await;
+
+    let account_a = account_attribution(issuer, 21);
+    let account_b = account_attribution(issuer, 22);
+    let account_c = account_attribution(issuer, 23);
+    let account_d = account_attribution(issuer, 24);
+    state.lock().unwrap().fail_lookup = Some(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    reporter.node.usage.request_entitlement(account_a);
+    reporter
+        .step_reports(&mut schedule, &signals, ms(2_000), now + 2)
+        .await;
+    reporter
+        .step_reports(&mut schedule, &signals, ms(2_150), now + 2)
+        .await;
+    assert!(reporter.node.usage.lookups.has_pending());
+    assert_eq!(schedule.next_lookup(), Some(ms(12_150)));
+
+    state.lock().unwrap().fail_lookup = None;
+    reporter
+        .step_reports(&mut schedule, &signals, ms(12_150), now + 12)
+        .await;
+    assert!(!reporter.node.usage.lookups.has_pending());
+    assert_eq!(
+        reporter.node.access.class(account_a, now + 12).1,
+        Some(Allowance::Available)
+    );
+
+    state.lock().unwrap().fail_lookup = Some(hyper::StatusCode::FORBIDDEN);
+    reporter.node.usage.request_entitlement(account_b);
+    reporter
+        .step_reports(&mut schedule, &signals, ms(20_000), now + 20)
+        .await;
+    reporter
+        .step_reports(&mut schedule, &signals, ms(20_150), now + 20)
+        .await;
+    assert!(!reporter.node.usage.lookups.has_pending());
+    assert_eq!(schedule.next_lookup(), None);
+
+    reporter.node.usage.request_entitlement(account_c);
+    reporter
+        .step_reports(&mut schedule, &signals, ms(30_000), now + 30)
+        .await;
+    assert_eq!(schedule.next_lookup(), None);
+
+    state.lock().unwrap().fail_lookup = None;
+    reporter
+        .step_reports(&mut schedule, &signals, ms(60_000), now + 60)
+        .await;
+    assert!(!reporter.node.usage.lookups.has_pending());
+
+    reporter.node.usage.request_entitlement(account_d);
+    reporter
+        .step_reports(&mut schedule, &signals, ms(85_000), now + 85)
+        .await;
+    assert_eq!(schedule.next_lookup(), Some(ms(85_150)));
+    reporter
+        .step_reports(&mut schedule, &signals, ms(85_150), now + 85)
+        .await;
+    assert_eq!(
+        reporter.node.access.class(account_d, now + 85).1,
+        Some(Allowance::Available)
+    );
     server.abort();
 }

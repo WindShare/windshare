@@ -3,7 +3,7 @@ use super::{
     backoff::{
         AuthorityError, Backoff, BackoffPolicy, FailureClass, StatusSignal, parse_retry_after,
     },
-    lookup::LookupSchedule,
+    lookup::{LookupAction, LookupSchedule},
     outbox::{BatchDelivery, FlushMode},
 };
 use crate::storage::{AccessReport, Database};
@@ -59,7 +59,7 @@ impl ReportSchedule {
         status: BackoffPolicy,
     ) -> Self {
         Self {
-            lookup: LookupSchedule::new(start),
+            lookup: LookupSchedule::new(start, usage),
             next_housekeeping: start,
             next_status: start,
             next_usage: Some(start),
@@ -78,7 +78,12 @@ impl ReportSchedule {
         if let Some(usage) = self.next_usage {
             deadline = deadline.min(usage);
         }
-        self.lookup.due.map_or(deadline, |at| at.min(deadline))
+        self.lookup.due().map_or(deadline, |at| at.min(deadline))
+    }
+
+    #[cfg(test)]
+    pub(super) const fn next_lookup(&self) -> Option<Instant> {
+        self.lookup.due()
     }
 
     #[cfg(test)]
@@ -200,7 +205,7 @@ impl Reporter {
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(schedule.next_deadline()) => {}
-                () = self.node.usage.lookups.wake.notified() => schedule.lookup.wake(Instant::now()),
+                () = self.node.usage.lookups.wake.notified() => {}
             }
             let now_instant = Instant::now();
             let wall_now = super::super::now().unsigned_abs();
@@ -257,35 +262,61 @@ impl Reporter {
         if status_due || (bootstrapped && usage_delivered) || now_instant >= schedule.next_status {
             self.attempt_status(schedule, signals, now_instant).await;
         }
-        let now = Instant::now();
-        if schedule.lookup.may_send(
-            now,
+        self.attempt_lookup(schedule, now_instant, wall_now).await;
+        self.finish_housekeeping(housekeeping_due, wall_now).await;
+    }
+
+    async fn attempt_lookup(
+        &self,
+        schedule: &mut ReportSchedule,
+        now_instant: Instant,
+        wall_now: u64,
+    ) {
+        let backed_off = schedule.status_backoff.is_active() || schedule.usage_backoff.is_active();
+        if schedule.lookup.poll(
+            now_instant,
             schedule.next_status,
-            schedule.status_backoff.is_active() || schedule.usage_backoff.is_active(),
-        ) {
-            let issuer = self
-                .node
-                .usage
-                .reporting_issuer()
-                .expect("configured reporter");
-            let mut accounts = self.node.usage.take_entitlement_requests();
-            accounts.retain(|&account| {
-                self.node.access.allowance(issuer, account, wall_now)
-                    == windshare_relay_access::entitlement::Allowance::Stale
-            });
-            if !accounts.is_empty() {
-                let result = self.lookup(&accounts).await;
-                schedule.lookup.finish(Instant::now(), &result);
-                if let Err(error) = result {
-                    tracing::warn!(event = "entitlement_lookup_failed", node = ?self.signing_key.verifying_key().to_bytes(),
-                        accounts = accounts.len(), failure_class = error.class.as_str(), %error);
-                    for account in accounts {
-                        self.node.usage.lookups.request(account);
-                    }
-                }
+            backed_off,
+            self.node.usage.lookups.has_pending(),
+        ) == LookupAction::Wait
+        {
+            return;
+        }
+        let issuer = self
+            .node
+            .usage
+            .reporting_issuer()
+            .expect("configured reporter");
+        let mut accounts = self.node.usage.take_entitlement_requests();
+        accounts.retain(|&account| {
+            self.node.access.allowance(issuer, account, wall_now)
+                == windshare_relay_access::entitlement::Allowance::Stale
+        });
+        if accounts.is_empty() {
+            return;
+        }
+        let result = self.lookup(&accounts).await;
+        schedule.lookup.finish(now_instant, &result);
+        if let Err(error) = result {
+            tracing::warn!(
+                event = "entitlement_lookup_failed",
+                node = ?self.signing_key.verifying_key().to_bytes(),
+                accounts = accounts.len(),
+                failure_class = error.class.as_str(),
+                %error,
+            );
+            if !schedule.lookup.is_disabled() {
+                self.node.usage.lookups.restore(accounts);
             }
         }
-        self.finish_housekeeping(housekeeping_due, wall_now).await;
+        // Re-arm immediately when a retry was restored or new requests arrived in flight.
+        let follow_up = schedule.lookup.poll(
+            now_instant,
+            schedule.next_status,
+            backed_off,
+            self.node.usage.lookups.has_pending(),
+        );
+        debug_assert_eq!(follow_up, LookupAction::Wait);
     }
 
     async fn flush_due_into_schedule(
@@ -367,7 +398,7 @@ impl Reporter {
         now_instant: Instant,
     ) -> bool {
         self.node.usage.take_entitlement_requests();
-        schedule.lookup.due = None;
+        schedule.lookup.clear_due();
         match self.refresh().await {
             Ok(refreshed) => {
                 schedule.lookup.status(refreshed.disabled);

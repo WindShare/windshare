@@ -357,12 +357,14 @@ struct FakeAuthority {
     daily_limit: u64,
     fail_usage: bool,
     fail_status: Option<hyper::StatusCode>,
+    fail_lookup: Option<hyper::StatusCode>,
     restriction_version: u64,
     used_bytes: u64,
     entitlement_version: u64,
     acknowledged_seq: u64,
     last_digest: Option<[u8; 32]>,
     order: Vec<&'static str>,
+    lookup_batches: Vec<Vec<[u8; 16]>>,
     seen_seqs: Vec<u64>,
     status_builds: Vec<Option<windshare_relay_access::build::NodeBuild>>,
     last_status: Option<Batch>,
@@ -394,12 +396,14 @@ impl FakeAuthority {
             daily_limit,
             fail_usage,
             fail_status: None,
+            fail_lookup: None,
             restriction_version: 3,
             used_bytes: 0,
             entitlement_version: 0,
             acknowledged_seq: 0,
             last_digest: None,
             order: Vec::new(),
+            lookup_batches: Vec::new(),
             seen_seqs: Vec::new(),
             status_builds: Vec::new(),
             last_status: None,
@@ -447,6 +451,10 @@ impl FakeAuthority {
         let result = match &batch.body {
             ReportBody::EntitlementLookup { accounts } => {
                 self.order.push("lookup");
+                self.lookup_batches.push(accounts.clone());
+                if let Some(status) = self.fail_lookup {
+                    return FakeResponse::Status(status);
+                }
                 ReportResult::Entitlements {
                     entitlements: self.entitlements(accounts, now),
                 }

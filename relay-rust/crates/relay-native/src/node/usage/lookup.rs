@@ -31,6 +31,30 @@ impl Requests {
         }
     }
 
+    pub(super) fn restore(&self, pending: impl IntoIterator<Item = AccountId>) {
+        let mut accounts = self.accounts.lock().expect("entitlement requests");
+        let idle = accounts.is_empty();
+        let mut inserted = false;
+        for account in pending {
+            if accounts.len() >= STATUS_BATCH_ENTRIES {
+                break;
+            }
+            inserted |= accounts.insert(account);
+        }
+        drop(accounts);
+        if idle && inserted {
+            self.wake.notify_one();
+        }
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        !self
+            .accounts
+            .lock()
+            .expect("entitlement requests")
+            .is_empty()
+    }
+
     pub(super) fn take(&self) -> Vec<AccountId> {
         std::mem::take(&mut *self.accounts.lock().expect("entitlement requests"))
             .into_iter()
@@ -38,39 +62,73 @@ impl Requests {
     }
 }
 
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LookupAction {
+    Wait,
+    Send,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LookupSchedule {
-    pub(super) due: Option<Instant>,
+    due: Option<Instant>,
     allowed_at: Instant,
     backoff: Backoff,
     disabled: bool,
 }
 
 impl LookupSchedule {
-    pub(super) const fn new(start: Instant) -> Self {
+    pub(super) const fn new(start: Instant, policy: BackoffPolicy) -> Self {
         Self {
             due: None,
             allowed_at: start,
-            backoff: Backoff::new(BackoffPolicy::FAST_RETRY),
+            backoff: Backoff::new(policy),
             disabled: false,
         }
     }
 
-    pub(super) fn wake(&mut self, now: Instant) {
+    pub(super) const fn due(&self) -> Option<Instant> {
         self.due
-            .get_or_insert_with(|| (now + DEBOUNCE).max(self.allowed_at));
+    }
+
+    pub(super) const fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    pub(super) const fn clear_due(&mut self) {
+        self.due = None;
     }
 
     pub(super) const fn status(&mut self, disabled: bool) {
         self.disabled = disabled;
     }
 
-    pub(super) fn may_send(&mut self, now: Instant, status: Instant, backed_off: bool) -> bool {
-        if self.due.is_none_or(|at| at > now) {
-            return false;
+    // Reconcile the schedule directly against pending queue state so suppression
+    // during backoff, disablement, or imminent Status never strands queued accounts
+    // without a timer once the blocker clears.
+    pub(super) fn poll(
+        &mut self,
+        now: Instant,
+        status: Instant,
+        backed_off: bool,
+        has_pending: bool,
+    ) -> LookupAction {
+        if !has_pending || self.disabled || backed_off {
+            self.due = None;
+            return LookupAction::Wait;
+        }
+        let due = *self
+            .due
+            .get_or_insert_with(|| (now + DEBOUNCE).max(self.allowed_at));
+        if status.saturating_duration_since(now.max(due)) <= STATUS_LEAD {
+            self.due = None;
+            return LookupAction::Wait;
+        }
+        if now < due {
+            return LookupAction::Wait;
         }
         self.due = None;
-        !self.disabled && !backed_off && now >= self.allowed_at && status > now + STATUS_LEAD
+        LookupAction::Send
     }
 
     pub(super) fn finish(&mut self, now: Instant, result: &Result<(), AuthorityError>) {
