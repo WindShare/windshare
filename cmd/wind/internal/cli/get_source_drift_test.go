@@ -61,7 +61,7 @@ func reportSourceDriftAt(t *testing.T, job transfer.JobResult, contextErr error,
 		t.Fatal(err)
 	}
 	settled.Value.Recovery.Retention = retention
-	code := app.reportEngineReceive(settled, receiveSelection{}, outputDirectory, runtime, nil)
+	code := app.reportEngineReceive(settled, receiveReportContext{outputDirectory: outputDirectory}, runtime, nil)
 	runtime.Close()
 	return code, stderr.String(), operation
 }

@@ -103,7 +103,10 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 	// Close the engine before staging the final transfer outcome so shutdown
 	// failures align across exit code, trace, and human summary without erasing
 	// published transfer facts.
-	return a.reportReceiveTask(result, request.selection, destination, runtime, closeEngine())
+	return a.reportReceiveTask(result, receiveReportContext{
+		selection:       request.selection,
+		outputDirectory: destination,
+	}, runtime, closeEngine())
 }
 
 const (
