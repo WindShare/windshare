@@ -180,6 +180,7 @@ jobs:
           name: official-network
       - name: Install the verified artifact
         env:
+          NODE_ALIAS: ${{ matrix.node }}
           NODE_HOST: ${{ secrets.SSH_HOST }}
           NODE_USER: ${{ secrets.SSH_USER }}
           NODE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
@@ -189,21 +190,66 @@ jobs:
           set -euo pipefail
           [[ $NODE_HOST =~ ^[a-zA-Z0-9.-]+$ && $NODE_USER =~ ^[a-z_][a-z0-9_-]*$ && $RELEASE_SHA =~ ^[0-9a-f]{40}$ ]]
           [[ $GITHUB_RUN_ID =~ ^[0-9]+$ && $GITHUB_RUN_ATTEMPT =~ ^[0-9]+$ ]]
+          readonly ssh_connect_timeout_secs=10
+          readonly ssh_alive_interval_secs=15
+          readonly ssh_alive_count_max=3
+          readonly scp_max_attempts=3
+          readonly scp_retry_delay_secs=5
+          ssh_opts=(
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o "ConnectTimeout=$ssh_connect_timeout_secs"
+            -o "ServerAliveInterval=$ssh_alive_interval_secs"
+            -o "ServerAliveCountMax=$ssh_alive_count_max"
+          )
           install -d -m 0700 ~/.ssh
           printf '%s\n' "$NODE_KEY" > ~/.ssh/id_ed25519
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 0600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
           sha256sum -c official-network.sha256
           read -r digest _ < official-network.sha256
-          remote="/tmp/windshare-web-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz"
+          remote_prefix="/tmp/windshare-web-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          remote_paths=()
           cleanup_remote() {
             # Remove partial uploads or failed install archives so /tmp does not accumulate tarballs.
-            ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
-              "$NODE_USER@$NODE_HOST" "rm -f -- '$remote'" || true
+            if ((${#remote_paths[@]} == 0)); then
+              return
+            fi
+            local rm_cmd="rm -f --"
+            local path
+            for path in "${remote_paths[@]}"; do
+              rm_cmd+=" '$path'"
+            done
+            ssh "${ssh_opts[@]}" "$NODE_USER@$NODE_HOST" "$rm_cmd" || true
           }
           trap cleanup_remote EXIT
-          scp -o BatchMode=yes -o StrictHostKeyChecking=yes official-network.tar.gz "$NODE_USER@$NODE_HOST:$remote"
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$NODE_USER@$NODE_HOST" \
+          # Cross-border SSH transfers can blackhole mid-stream; keepalive bounds stall detection
+          # while per-attempt staging paths keep retries isolated from lingering server writers.
+          remote=""
+          upload_status=0
+          for ((attempt = 1; attempt <= scp_max_attempts; attempt++)); do
+            candidate="${remote_prefix}-${attempt}.tar.gz"
+            remote_paths+=("$candidate")
+            if scp "${ssh_opts[@]}" official-network.tar.gz "$NODE_USER@$NODE_HOST:$candidate"; then
+              remote="$candidate"
+              upload_status=0
+              printf 'event=mainland_upload_completed node=%s attempt=%d\n' "$NODE_ALIAS" "$attempt"
+              break
+            else
+              upload_status=$?
+            fi
+            if ((attempt < scp_max_attempts)); then
+              printf 'event=mainland_upload_retry node=%s attempt=%d max_attempts=%d exit_code=%d retry_delay_secs=%d\n' \
+                "$NODE_ALIAS" "$attempt" "$scp_max_attempts" "$upload_status" "$scp_retry_delay_secs" >&2
+              sleep "$scp_retry_delay_secs"
+            fi
+          done
+          if ((upload_status != 0)); then
+            printf 'event=mainland_upload_failed node=%s attempts=%d exit_code=%d\n' \
+              "$NODE_ALIAS" "$scp_max_attempts" "$upload_status" >&2
+            exit "$upload_status"
+          fi
+          ssh "${ssh_opts[@]}" "$NODE_USER@$NODE_HOST" \
             "sudo /usr/local/sbin/windshare-install-web '$remote' '$digest' '$RELEASE_SHA'"
       - name: Verify mainland frontend ingress
         env:
