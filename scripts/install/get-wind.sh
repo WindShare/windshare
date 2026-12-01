@@ -381,10 +381,19 @@ resolve_path_config() {
       ;;
     bash)
       if [ -n "${HOME:-}" ]; then
-        # macOS terminals launch login shells that read ~/.bash_profile rather than ~/.bashrc.
         if [ "$OS" = "darwin" ]; then
+          # macOS terminals launch login shells that read the first existing file of
+          # ~/.bash_profile, ~/.bash_login, and ~/.profile; creating ~/.bash_profile
+          # unconditionally would shadow an existing ~/.bash_login or ~/.profile.
           PROFILE_FILE="${HOME%/}/.bash_profile"
           PROFILE_DISPLAY="~/.bash_profile"
+          for profile_candidate in .bash_profile .bash_login .profile; do
+            if [ -f "${HOME%/}/${profile_candidate}" ]; then
+              PROFILE_FILE="${HOME%/}/${profile_candidate}"
+              PROFILE_DISPLAY="~/${profile_candidate}"
+              break
+            fi
+          done
         else
           PROFILE_FILE="${HOME%/}/.bashrc"
           PROFILE_DISPLAY="~/.bashrc"

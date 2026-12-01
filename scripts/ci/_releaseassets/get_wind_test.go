@@ -356,6 +356,96 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		assertInstallerFile(t, filepath.Join(fishHome, ".config", "fish", "conf.d", "wind.fish"), "fish_add_path --path \"$HOME/.local/bin\"\n")
 	})
 
+	t.Run("macOS bash preserves existing bash_login or profile precedence without shadowing", func(t *testing.T) {
+		const pathLine = "export PATH=\"$HOME/.local/bin:$PATH\"\n"
+		cases := []struct {
+			name        string
+			existing    []string
+			wantTarget  string
+			mustNotMake []string
+			checkHint   bool
+			checkRerun  bool
+		}{
+			{
+				name:        "updates existing profile without creating bash_profile",
+				existing:    []string{".profile"},
+				wantTarget:  ".profile",
+				mustNotMake: []string{".bash_profile", ".bash_login"},
+				checkHint:   true,
+				checkRerun:  true,
+			},
+			{
+				name:        "prefers bash_login over profile without creating bash_profile",
+				existing:    []string{".bash_login", ".profile"},
+				wantTarget:  ".bash_login",
+				mustNotMake: []string{".bash_profile"},
+			},
+			{
+				name:       "prefers bash_profile when all login profiles exist",
+				existing:   []string{".bash_profile", ".bash_login", ".profile"},
+				wantTarget: ".bash_profile",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				home := t.TempDir()
+				for _, name := range tc.existing {
+					seed := "# existing " + name + "\n"
+					if err := os.WriteFile(filepath.Join(home, name), []byte(seed), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				env := baseEnv(home, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64", "SHELL=/bin/bash")
+
+				if tc.checkHint {
+					// Verify --no-modify-path hints the active login profile rather than suggesting a shadowing file.
+					hintOut, err := runScript(script, env, "--base-url", server.URL+"/download", "--version", version, "--no-modify-path")
+					if err != nil {
+						t.Fatalf("--no-modify-path failed: %v\n%s", err, hintOut)
+					}
+					if !strings.Contains(hintOut, ">> ~/"+tc.wantTarget) {
+						t.Fatalf("expected manual hint for ~/%s, got:\n%s", tc.wantTarget, hintOut)
+					}
+					for _, name := range tc.existing {
+						assertInstallerFile(t, filepath.Join(home, name), "# existing "+name+"\n")
+					}
+				}
+
+				out, err := runScript(script, env, "--base-url", server.URL+"/download", "--version", version)
+				if err != nil {
+					t.Fatalf("macOS bash install failed: %v\n%s", err, out)
+				}
+				if !strings.Contains(out, "Added ~/.local/bin to PATH in ~/"+tc.wantTarget+".") {
+					t.Fatalf("expected confirmation for ~/%s, got:\n%s", tc.wantTarget, out)
+				}
+				for _, name := range tc.existing {
+					want := "# existing " + name + "\n"
+					if name == tc.wantTarget {
+						want += pathLine
+					}
+					assertInstallerFile(t, filepath.Join(home, name), want)
+				}
+				for _, absent := range tc.mustNotMake {
+					if _, err := os.Stat(filepath.Join(home, absent)); !os.IsNotExist(err) {
+						t.Fatalf("installer unexpectedly created ~/%s (stat err=%v)", absent, err)
+					}
+				}
+
+				if tc.checkRerun {
+					rerunOut, err := runScript(script, env, "--base-url", server.URL+"/download", "--version", version)
+					if err != nil {
+						t.Fatalf("rerun failed: %v\n%s", err, rerunOut)
+					}
+					if !strings.Contains(rerunOut, "~/.local/bin is already configured in ~/"+tc.wantTarget+".") {
+						t.Fatalf("expected idempotent rerun message for ~/%s, got:\n%s", tc.wantTarget, rerunOut)
+					}
+					assertInstallerFile(t, filepath.Join(home, tc.wantTarget), "# existing "+tc.wantTarget+"\n"+pathLine)
+				}
+			})
+		}
+	})
+
 	t.Run("respects --no-modify-path and WINDSHARE_NO_MODIFY_PATH without touching profiles", func(t *testing.T) {
 		home := t.TempDir()
 		env := baseEnv(home, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64", "SHELL=/bin/bash")
