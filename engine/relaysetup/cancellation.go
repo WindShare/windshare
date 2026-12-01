@@ -61,6 +61,9 @@ func (service *workflow) finishCancellation(ctx context.Context, pending *Pendin
 		var response map[string]any
 		err := service.call(ctx, http.MethodPost, endpoint(pending.ConsoleURL, "enrollments/cancel"), claimant(pending), &response)
 		if err != nil && !errors.Is(err, ErrExpired) {
+			logFailure(service.dependencies.Log, "relay_cancel_failed", err,
+				"operation_id", pending.OperationID, "enrollment_id", pending.enrollment().ID,
+				"relay_url", pending.RelayURL, "reason", err)
 			return err
 		}
 	}
