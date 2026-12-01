@@ -130,7 +130,9 @@ func rendererEvents(t *testing.T) []visibilityExpectation {
 			})
 		}, false, false, false, true},
 		{"warning", func(r *Renderer) { r.RenderWarning(engine.Failure{Code: engine.FailureRelayUnavailable}) }, false, false, true, false},
-		{"command failed", func(r *Renderer) { r.RenderCommandFailed(false, engine.Failure{Code: engine.FailureRelayUnavailable}) }, false, false, true, false},
+		{"command failed", func(r *Renderer) {
+			r.RenderCommandFailed(CommandGet, engine.Failure{Code: engine.FailureRelayUnavailable})
+		}, false, false, true, false},
 		{"transfer settled", func(r *Renderer) {
 			r.RenderTransferResult(TransferResult{Status: ResultSuccess, Destination: "output", CountersExact: true})
 		}, false, false, true, false},

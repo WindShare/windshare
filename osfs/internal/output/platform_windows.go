@@ -61,14 +61,20 @@ func resolveContainerTarget(path string, info os.FileInfo, follow func(string) (
 		return "", nil, errors.Join(ErrUnsafeNamespace, err)
 	}
 	if !link {
-		if !info.IsDir() || isWindowsReparsePoint(info) {
+		if isWindowsReparsePoint(info) {
 			return "", nil, ErrUnsafeNamespace
+		}
+		if !info.IsDir() {
+			return "", nil, errors.Join(ErrUnsafeNamespace, ErrNotDirectory)
 		}
 		return path, info, nil
 	}
 	followed, err := follow(path)
-	if err != nil || !followed.IsDir() {
+	if err != nil {
 		return "", nil, errors.Join(ErrUnsafeNamespace, err)
+	}
+	if !followed.IsDir() {
+		return "", nil, errors.Join(ErrUnsafeNamespace, ErrNotDirectory)
 	}
 	resolved, err := windowsResolvedContainerPath(path)
 	if err != nil {
@@ -699,6 +705,21 @@ func classifyPlatformError(err error) (NativeErrorClass, bool) {
 		return NativeErrorUnsupported, true
 	case errors.Is(err, windows.ERROR_IO_DEVICE), errors.Is(err, windows.ERROR_CRC):
 		return NativeErrorIO, true
+	default:
+		return 0, false
+	}
+}
+
+func classifyPlatformBindingError(err error, allowNotDirectory bool) (DestinationBindingReason, bool) {
+	switch {
+	// Do not match syscall.ENOTDIR on Windows: Go aliases it to
+	// ERROR_PATH_NOT_FOUND, which also reports genuinely missing paths/drives.
+	case allowNotDirectory && errors.Is(err, windows.ERROR_DIRECTORY):
+		return DestinationBindingNotADirectory, true
+	case errors.Is(err, windows.ERROR_WRITE_PROTECT):
+		return DestinationBindingReadOnly, true
+	case errors.Is(err, windows.ERROR_DISK_FULL), errors.Is(err, windows.ERROR_HANDLE_DISK_FULL):
+		return DestinationBindingNoSpace, true
 	default:
 		return 0, false
 	}

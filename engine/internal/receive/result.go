@@ -42,6 +42,7 @@ type Failure struct {
 	Interruption     transfer.TransferInterruption
 	Local            LocalFailure
 	Code             FailureCode
+	Destination      string
 	ReplacementCause error
 	Cause            error
 }

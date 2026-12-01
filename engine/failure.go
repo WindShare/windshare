@@ -64,6 +64,7 @@ const (
 	FailureCatalogUnavailable            FailureCode = "catalog_unavailable"
 	FailureSessionFailed                 FailureCode = "session_failed"
 	FailureOutputFailed                  FailureCode = "output_failed"
+	FailureDestinationBinding            FailureCode = "destination_binding_failed"
 	FailureOutputBusy                    FailureCode = "output_busy"
 	FailureOutputOperationAlreadyRunning FailureCode = "output_operation_already_running"
 	FailureOutputNeedsAttention          FailureCode = "output_needs_attention"
@@ -73,6 +74,19 @@ const (
 	FailureCheckpointRevisionConflict    FailureCode = "checkpoint_revision_conflict"
 	FailureCheckpointInvalid             FailureCode = "checkpoint_invalid"
 	FailureOwnedObjectUnknown            FailureCode = "owned_object_unknown"
+)
+
+type DestinationBindingReason = output.DestinationBindingReason
+
+const (
+	DestinationBindingAccessDenied          = output.DestinationBindingAccessDenied
+	DestinationBindingNotFound              = output.DestinationBindingNotFound
+	DestinationBindingNotADirectory         = output.DestinationBindingNotADirectory
+	DestinationBindingReadOnly              = output.DestinationBindingReadOnly
+	DestinationBindingUnsupportedFilesystem = output.DestinationBindingUnsupportedFilesystem
+	DestinationBindingNoSpace               = output.DestinationBindingNoSpace
+	DestinationBindingInUse                 = output.DestinationBindingInUse
+	DestinationBindingIO                    = output.DestinationBindingIO
 )
 
 type SelectionCollision struct {
@@ -85,6 +99,8 @@ type SelectionCollision struct {
 type Failure struct {
 	Code               FailureCode
 	SourcePath         string
+	DestinationPath    string
+	DestinationBinding DestinationBindingReason
 	RelayBaseHint      networkendpoint.RelayBaseHint
 	SelectionCollision *SelectionCollision
 	Fault              transferfault.Fault
@@ -96,6 +112,9 @@ func (f Failure) Valid() bool { return f.Code != "" }
 func (f Failure) DiagnosticValue() diagnostics.Value {
 	fields := diagnostics.Fields{
 		"code": diagnostics.Text(string(f.Code)),
+	}
+	if f.DestinationBinding.Valid() {
+		fields["destination_binding_reason"] = diagnostics.Text(f.DestinationBinding.String())
 	}
 	if f.Fault.Valid() {
 		fields["fault"] = diagnostics.Object(diagnostics.Fields{
@@ -151,6 +170,9 @@ func classifyDomainError(cause error) (Failure, bool) {
 			return f, true
 		}
 		if f, known := classifyError(reason.Cause); known {
+			if f.Code == FailureDestinationBinding && reason.Destination != "" && f.DestinationPath == "" {
+				f.DestinationPath = reason.Destination
+			}
 			return f, true
 		}
 		return Failure{Code: FailureUnexpected}, true
@@ -169,8 +191,8 @@ func classifyDomainError(cause error) (Failure, bool) {
 			return f, true
 		}
 	}
-	if diagnostic, ok := output.FindDiagnostic(cause); ok && diagnostic.Fault.Valid() {
-		if f, known := FailureFromFault(diagnostic.Fault); known {
+	if diagnostic, ok := output.FindDiagnostic(cause); ok {
+		if f, known := classifyOutputDiagnostic(cause, diagnostic); known {
 			return f, true
 		}
 	}
@@ -466,6 +488,30 @@ func classifyReceiveCode(code receive.FailureCode) (FailureCode, bool) {
 		return FailureShareStopped, true
 	default:
 		return "", false
+	}
+}
+
+func classifyOutputDiagnostic(cause error, diagnostic output.FailureDiagnostic) (Failure, bool) {
+	if diagnostic.Stage == output.FailureDestinationBinding && !errors.Is(cause, output.ErrBusy) {
+		return destinationBindingFailure(diagnostic), true
+	}
+	if diagnostic.Fault.Valid() {
+		return FailureFromFault(diagnostic.Fault)
+	}
+	return Failure{}, false
+}
+
+func destinationBindingFailure(diagnostic output.FailureDiagnostic) Failure {
+	reason := diagnostic.DestinationBinding
+	if reason == 0 {
+		if oc, ok := diagnostic.Fault.OutputCode(); ok && oc == transferfault.OutputUnsupportedFilesystem {
+			reason = DestinationBindingUnsupportedFilesystem
+		}
+	}
+	return Failure{
+		Code:               FailureDestinationBinding,
+		DestinationBinding: reason,
+		Fault:              diagnostic.Fault,
 	}
 }
 

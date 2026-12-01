@@ -13,28 +13,29 @@ const identitySchemePortableV1 = "portable-witness-v1"
 // traceEvent carries structured filesystem_output telemetry emitted at key
 // milestones (binding, session admission, file recovery, name repair, pause).
 type traceEvent struct {
-	component          string
-	operation          string
-	decision           string
-	checkpointDecision string
-	failed             bool
-	failureStage       FailureStage
-	nativeClass        NativeErrorClass
-	bindingID          [32]byte
-	operationID        receivecontract.OperationID
-	intentDigest       transfer.ReceiveIntentDigest
-	sessionID          transfer.OutputSessionID
-	fileID             catalog.FileID
-	capabilities       DestinationCapabilities
-	previousRevision   content.FileRevision
-	currentRevision    content.FileRevision
-	recoveryReason     content.RevisionComparisonReason
-	reusedBytes        uint64
-	retainedBytes      uint64
-	logicalPath        string
-	physicalPath       string
-	nameAttempt        uint32
-	nameReused         bool
+	component                string
+	operation                string
+	decision                 string
+	checkpointDecision       string
+	failed                   bool
+	failureStage             FailureStage
+	destinationBindingReason DestinationBindingReason
+	nativeClass              NativeErrorClass
+	bindingID                [32]byte
+	operationID              receivecontract.OperationID
+	intentDigest             transfer.ReceiveIntentDigest
+	sessionID                transfer.OutputSessionID
+	fileID                   catalog.FileID
+	capabilities             DestinationCapabilities
+	previousRevision         content.FileRevision
+	currentRevision          content.FileRevision
+	recoveryReason           content.RevisionComparisonReason
+	reusedBytes              uint64
+	retainedBytes            uint64
+	logicalPath              string
+	physicalPath             string
+	nameAttempt              uint32
+	nameReused               bool
 }
 
 func emitTrace(sink diagnostics.Sink, ev traceEvent) {
@@ -50,6 +51,9 @@ func emitTrace(sink diagnostics.Sink, ev traceEvent) {
 		"failed":             diagnostics.Bool(ev.failed),
 		"failure_stage":      diagnostics.Text(ev.failureStage.String()),
 		"native_error_class": diagnostics.Text(ev.nativeClass.String()),
+	}
+	if ev.destinationBindingReason.Valid() {
+		fields["destination_binding_reason"] = diagnostics.Text(ev.destinationBindingReason.String())
 	}
 	if ev.checkpointDecision != "" {
 		fields["checkpoint_decision"] = diagnostics.Text(ev.checkpointDecision)

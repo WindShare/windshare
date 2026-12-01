@@ -51,7 +51,11 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 	if parsed != requestParseReady {
 		return parsed.exitCode()
 	}
-	runtime, err := a.newCommandRuntime(commandGet, request.observation)
+	runtimeCommand := commandGet
+	if command == receiveResumeRetry {
+		runtimeCommand = commandResumeRetry
+	}
+	runtime, err := a.newCommandRuntime(runtimeCommand, request.observation)
 	if err != nil {
 		if !errors.Is(err, errUserTraceOpen) {
 			a.writeCompleteLine("%s: command observation could not start", command)
@@ -73,7 +77,12 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 	}
 	factory := a.getOutputFactory
 	if factory == nil {
-		factory = filesystem.FilesystemOutput{RootPath: destination, CreateRoot: true}
+		// resume retry only reopens an existing directory and must never create
+		// an empty orphan directory on a mistyped -o path.
+		factory = filesystem.FilesystemOutput{
+			RootPath:   destination,
+			CreateRoot: request.admission != engine.ReceiveResumeExisting,
+		}
 	}
 	pause := a.interactiveReceivePause()
 	task, err := a.application.StartReceive(ctx, engine.ReceiveRequest{

@@ -467,3 +467,76 @@ func TestRelayOriginHostPortFormatsIPv6WithBrackets(t *testing.T) {
 		}
 	}
 }
+
+func TestDescribeFailureProjectsDestinationBindingAndRedactsPath(t *testing.T) {
+	ownershipFault, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputOwnership)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsupportedFault, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputUnsupportedFilesystem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secretDir = `/private/user/downloads`
+
+	for _, tc := range []struct {
+		name       string
+		diagnostic output.FailureDiagnostic
+		wantReason DestinationBindingReason
+	}{
+		{"access denied", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingAccessDenied, Fault: ownershipFault}, DestinationBindingAccessDenied},
+		{"not found", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingNotFound, Fault: ownershipFault}, DestinationBindingNotFound},
+		{"not a directory", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingNotADirectory, Fault: ownershipFault}, DestinationBindingNotADirectory},
+		{"read only", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingReadOnly, Fault: ownershipFault}, DestinationBindingReadOnly},
+		{"unsupported", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingUnsupportedFilesystem, Fault: unsupportedFault}, DestinationBindingUnsupportedFilesystem},
+		{"unsupported inferred from fault", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, Fault: unsupportedFault}, DestinationBindingUnsupportedFilesystem},
+		{"no space", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingNoSpace, Fault: ownershipFault}, DestinationBindingNoSpace},
+		{"in use", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingInUse, Fault: ownershipFault}, DestinationBindingInUse},
+		{"io", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingIO, Fault: ownershipFault}, DestinationBindingIO},
+		{"unclassified", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, Fault: ownershipFault}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sealed, ok := output.SealFailure(errors.New("bind failed"), tc.diagnostic)
+			if !ok {
+				t.Fatalf("SealFailure(%+v) failed", tc.diagnostic)
+			}
+			got, ok := DescribeFailure(receive.Failure{Destination: secretDir, Cause: sealed})
+			if !ok || got.Code != FailureDestinationBinding ||
+				got.DestinationBinding != tc.wantReason ||
+				got.DestinationPath != secretDir ||
+				got.Fault != tc.diagnostic.Fault {
+				t.Fatalf("DescribeFailure() = (%+v, %t), want code=%q reason=%v path=%q fault=%v",
+					got, ok, FailureDestinationBinding, tc.wantReason, secretDir, tc.diagnostic.Fault)
+			}
+			encoded, err := json.Marshal(got.DiagnosticValue())
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := string(encoded)
+			if strings.Contains(body, "private") || strings.Contains(body, "downloads") {
+				t.Fatalf("DiagnosticValue leaked destination path: %s", body)
+			}
+			if !strings.Contains(body, `"destination_binding_failed"`) {
+				t.Fatalf("DiagnosticValue missing failure code: %s", body)
+			}
+			wantField := `"destination_binding_reason"`
+			if tc.wantReason.Valid() {
+				if !strings.Contains(body, wantField+`:"`+tc.wantReason.String()+`"`) {
+					t.Fatalf("DiagnosticValue missing reason %q: %s", tc.wantReason.String(), body)
+				}
+			} else if strings.Contains(body, wantField) {
+				t.Fatalf("unclassified DiagnosticValue emitted %s: %s", wantField, body)
+			}
+		})
+	}
+
+	canceled, ok := DescribeFailure(receive.Failure{Destination: secretDir, Cause: context.Canceled})
+	if !ok || canceled.Code != FailureCanceled || canceled.DestinationPath != "" {
+		t.Fatalf("canceled receive failure = (%+v, %t), want FailureCanceled without path", canceled, ok)
+	}
+	sealedBusy, _ := output.SealFailure(errors.Join(output.ErrBusy, errors.New("busy")), output.FailureDiagnostic{Stage: output.FailureDestinationBinding})
+	busy, ok := DescribeFailure(sealedBusy)
+	if !ok || busy.Code != FailureOutputBusy {
+		t.Fatalf("busy binding failure = (%+v, %t), want FailureOutputBusy", busy, ok)
+	}
+}

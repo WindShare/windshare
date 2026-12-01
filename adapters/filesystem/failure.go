@@ -24,13 +24,18 @@ const (
 // OutputFailureDiagnostic holds value-only native failure evidence for sealing
 // or presentation at the filesystem adapter boundary.
 type OutputFailureDiagnostic struct {
-	Stage            output.FailureStage
-	NativeErrorClass NativeErrorClass
-	Fault            transferfault.Fault
+	Stage              output.FailureStage
+	DestinationBinding output.DestinationBindingReason
+	NativeErrorClass   NativeErrorClass
+	Fault              transferfault.Fault
 }
 
 func (diagnostic OutputFailureDiagnostic) Valid() bool {
 	if !diagnostic.Stage.Valid() {
+		return false
+	}
+	if diagnostic.DestinationBinding != 0 &&
+		(diagnostic.Stage != output.FailureDestinationBinding || !diagnostic.DestinationBinding.Valid()) {
 		return false
 	}
 	if diagnostic.NativeErrorClass != 0 && !diagnostic.NativeErrorClass.Valid() {
@@ -58,7 +63,9 @@ func SealOutputFailure(diagnostic OutputFailureDiagnostic) (error, bool) {
 		NativeErrorClass: diagnostic.NativeErrorClass,
 	}}
 	return output.SealFailure(cause, output.FailureDiagnostic{
-		Stage: diagnostic.Stage, Fault: diagnostic.Fault,
+		Stage:              diagnostic.Stage,
+		DestinationBinding: diagnostic.DestinationBinding,
+		Fault:              diagnostic.Fault,
 	})
 }
 
@@ -107,6 +114,29 @@ func projectFailureStage(stage osfs.OutputFailureStage) output.FailureStage {
 		return output.FailureDurability
 	case osfs.OutputFailureClose:
 		return output.FailureClose
+	default:
+		return 0
+	}
+}
+
+func projectDestinationBindingReason(reason osfs.OutputDestinationBindingReason) output.DestinationBindingReason {
+	switch reason {
+	case osfs.OutputDestinationBindingAccessDenied:
+		return output.DestinationBindingAccessDenied
+	case osfs.OutputDestinationBindingNotFound:
+		return output.DestinationBindingNotFound
+	case osfs.OutputDestinationBindingNotADirectory:
+		return output.DestinationBindingNotADirectory
+	case osfs.OutputDestinationBindingReadOnly:
+		return output.DestinationBindingReadOnly
+	case osfs.OutputDestinationBindingUnsupportedFilesystem:
+		return output.DestinationBindingUnsupportedFilesystem
+	case osfs.OutputDestinationBindingNoSpace:
+		return output.DestinationBindingNoSpace
+	case osfs.OutputDestinationBindingInUse:
+		return output.DestinationBindingInUse
+	case osfs.OutputDestinationBindingIO:
+		return output.DestinationBindingIO
 	default:
 		return 0
 	}
@@ -161,7 +191,9 @@ func sealOutputError(cause error) error {
 		evidence = append(evidence, output.FailureEvidence{
 			Cause: matching,
 			Diagnostic: output.FailureDiagnostic{
-				Stage: projectFailureStage(stage), Fault: detail.Fault,
+				Stage:              projectFailureStage(stage),
+				DestinationBinding: projectDestinationBindingReason(detail.DestinationBinding),
+				Fault:              detail.Fault,
 			},
 		})
 	}

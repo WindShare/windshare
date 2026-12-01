@@ -52,14 +52,63 @@ func (stage FailureStage) String() string {
 	}
 }
 
+// DestinationBindingReason classifies why a destination container could not be
+// bound before transfer work starts, independently of OS-specific error codes.
+type DestinationBindingReason uint8
+
+const (
+	DestinationBindingAccessDenied DestinationBindingReason = iota + 1
+	DestinationBindingNotFound
+	DestinationBindingNotADirectory
+	DestinationBindingReadOnly
+	DestinationBindingUnsupportedFilesystem
+	DestinationBindingNoSpace
+	DestinationBindingInUse
+	DestinationBindingIO
+)
+
+func (reason DestinationBindingReason) Valid() bool {
+	return reason >= DestinationBindingAccessDenied && reason <= DestinationBindingIO
+}
+
+func (reason DestinationBindingReason) String() string {
+	switch reason {
+	case DestinationBindingAccessDenied:
+		return "access_denied"
+	case DestinationBindingNotFound:
+		return "not_found"
+	case DestinationBindingNotADirectory:
+		return "not_a_directory"
+	case DestinationBindingReadOnly:
+		return "read_only"
+	case DestinationBindingUnsupportedFilesystem:
+		return "unsupported_filesystem"
+	case DestinationBindingNoSpace:
+		return "no_space"
+	case DestinationBindingInUse:
+		return "in_use"
+	case DestinationBindingIO:
+		return "io"
+	default:
+		return ""
+	}
+}
+
 type FailureDiagnostic struct {
-	Stage FailureStage
-	Fault transferfault.Fault
+	Stage              FailureStage
+	DestinationBinding DestinationBindingReason
+	Fault              transferfault.Fault
 }
 
 func (diagnostic FailureDiagnostic) Valid() bool {
-	return diagnostic.Stage.Valid() &&
-		(diagnostic.Fault.IsZero() || diagnostic.Fault.Valid())
+	if !diagnostic.Stage.Valid() {
+		return false
+	}
+	if diagnostic.DestinationBinding != 0 &&
+		(diagnostic.Stage != FailureDestinationBinding || !diagnostic.DestinationBinding.Valid()) {
+		return false
+	}
+	return diagnostic.Fault.IsZero() || diagnostic.Fault.Valid()
 }
 
 // FailureEvidence binds one stage to its exact causes, so cleanup failures can

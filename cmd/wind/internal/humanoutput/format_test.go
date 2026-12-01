@@ -74,6 +74,7 @@ func TestFailureMessagesCoverClosedVocabulary(t *testing.T) {
 		engine.FailureSourceUnavailable, engine.FailureSourceChanged, engine.FailureSourceMissing,
 		engine.FailureSourceAccessDenied, engine.FailureSourceUnsupported, engine.FailureSourceOmitted,
 		engine.FailureCatalogUnavailable, engine.FailureSessionFailed, engine.FailureOutputFailed,
+		engine.FailureDestinationBinding,
 		engine.FailureOutputBusy, engine.FailureOutputOperationAlreadyRunning,
 		engine.FailureOutputNeedsAttention, engine.FailureRetainedOutputMissing, engine.FailureDestinationCollision,
 		engine.FailureCheckpointFailed, engine.FailureCheckpointRevisionConflict, engine.FailureCheckpointInvalid,

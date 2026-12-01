@@ -118,7 +118,7 @@ func OpenContainer(path string, create bool) (*Dir, RootDisposition, error) {
 	info, err := os.Lstat(abs)
 	if create && errors.Is(err, fs.ErrNotExist) {
 		if err := os.MkdirAll(abs, publicDirMode); err != nil {
-			return nil, 0, err
+			return nil, 0, annotateMkdirAllError(err)
 		}
 		dir, err := openDirHandle(abs)
 		if err != nil {
@@ -138,6 +138,20 @@ func OpenContainer(path string, create bool) (*Dir, RootDisposition, error) {
 		return nil, 0, err
 	}
 	return dir, CallerProvidedContainer, nil
+}
+
+// annotateMkdirAllError distinguishes an existing non-directory ancestor from a
+// missing drive or path on Windows, where Go's os.MkdirAll uses syscall.ENOTDIR
+// (an alias for ERROR_PATH_NOT_FOUND).
+func annotateMkdirAllError(err error) error {
+	pathErr, ok := errors.AsType[*os.PathError](err)
+	if !ok || pathErr == nil || pathErr.Path == "" {
+		return err
+	}
+	if stat, statErr := os.Stat(pathErr.Path); statErr == nil && !stat.IsDir() {
+		return errors.Join(ErrNotDirectory, err)
+	}
+	return err
 }
 
 func ValidComponent(name string) error {

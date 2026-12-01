@@ -146,6 +146,9 @@ func failureReason(failure engine.Failure) string {
 // failureMessage describes a terminal failure together with actionable user
 // recovery advice and any human-scale RetryAfter cooldown.
 func failureMessage(failure engine.Failure) string {
+	if failure.Code == engine.FailureDestinationBinding {
+		return destinationBindingMessage(failure, false)
+	}
 	message := failureCause(failure)
 	if advice := failureRecoveryAdvice(failure.Code); advice != "" {
 		message += " " + advice
@@ -154,6 +157,17 @@ func failureMessage(failure engine.Failure) string {
 		message += " " + retry
 	}
 	return appendFailureSourcePath(message, failure.SourcePath)
+}
+
+func commandFailureMessage(command CommandKind, failure engine.Failure) string {
+	if failure.Code == engine.FailureDestinationBinding {
+		return destinationBindingMessage(failure, command == CommandResumeRetry)
+	}
+	message := failureMessage(failure)
+	if command == CommandShare && (failure.Code == engine.FailureNetworkUnavailable || failure.Code == engine.FailureAccountStorageError) {
+		message += " Alternatively, " + ConfigureRelaysGuidance + "."
+	}
+	return message
 }
 
 func failureCause(failure engine.Failure) string {
@@ -213,6 +227,8 @@ func failureCause(failure engine.Failure) string {
 		return "The content catalog is unavailable."
 	case engine.FailureSessionFailed:
 		return "The transfer session failed."
+	case engine.FailureDestinationBinding:
+		return destinationBindingCause(failure, false)
 	case engine.FailureOutputFailed, engine.FailureOutputBusy, engine.FailureOutputOperationAlreadyRunning,
 		engine.FailureCheckpointFailed,
 		engine.FailureOutputNeedsAttention, engine.FailureDestinationCollision,
@@ -279,6 +295,95 @@ func outputFailureMessage(code engine.FailureCode) string {
 	default:
 		return "The destination could not be updated safely."
 	}
+}
+
+func destinationBindingSubject(path string) string {
+	if path == "" {
+		return "The output directory"
+	}
+	return `Output directory "` + escapedDisplay(path) + `"`
+}
+
+func destinationBindingCause(failure engine.Failure, existingOnly bool) string {
+	subject := destinationBindingSubject(failure.DestinationPath)
+	switch failure.DestinationBinding {
+	case engine.DestinationBindingAccessDenied:
+		if existingOnly {
+			return subject + " could not be opened or written: permission denied."
+		}
+		return subject + " could not be created or written: permission denied."
+	case engine.DestinationBindingNotFound:
+		if existingOnly {
+			return subject + " was not found."
+		}
+		return subject + " could not be created or opened: path not found."
+	case engine.DestinationBindingNotADirectory:
+		return subject + " is not a directory."
+	case engine.DestinationBindingReadOnly:
+		return subject + " is on a read-only filesystem."
+	case engine.DestinationBindingUnsupportedFilesystem:
+		return subject + " is on a filesystem that does not support safe downloads (common on network shares)."
+	case engine.DestinationBindingNoSpace:
+		return subject + " has no space left on the device."
+	case engine.DestinationBindingInUse:
+		return subject + " is in use by another program."
+	case engine.DestinationBindingIO:
+		return subject + " could not be read or written (I/O error)."
+	default:
+		return subject + " could not be used."
+	}
+}
+
+func destinationBindingAdvice(reason engine.DestinationBindingReason, existingOnly bool) string {
+	switch reason {
+	case engine.DestinationBindingAccessDenied:
+		if existingOnly {
+			return "Make it writable, or check -o."
+		}
+		return "Make it writable, or choose another directory with -o."
+	case engine.DestinationBindingNotFound:
+		return "Check -o."
+	case engine.DestinationBindingNotADirectory:
+		if existingOnly {
+			return "Check -o."
+		}
+		return "Choose a directory with -o."
+	case engine.DestinationBindingReadOnly:
+		if existingOnly {
+			return "Make it writable, or check -o."
+		}
+		return "Choose a writable directory with -o."
+	case engine.DestinationBindingUnsupportedFilesystem:
+		if existingOnly {
+			return "Check -o."
+		}
+		return "Choose a directory on a local disk with -o."
+	case engine.DestinationBindingNoSpace:
+		if existingOnly {
+			return "Free disk space and retry."
+		}
+		return "Free disk space, or choose another directory with -o."
+	case engine.DestinationBindingInUse:
+		if existingOnly {
+			return "Close the program using it and retry."
+		}
+		return "Close the program using it and retry, or choose another directory with -o."
+	case engine.DestinationBindingIO:
+		if existingOnly {
+			return "Check the disk and retry."
+		}
+		return "Check the disk, or choose another directory with -o."
+	default:
+		if existingOnly {
+			return "Check that -o names an existing writable directory."
+		}
+		return "Check that -o names a writable directory or a path where one can be created."
+	}
+}
+
+func destinationBindingMessage(failure engine.Failure, existingOnly bool) string {
+	return destinationBindingCause(failure, existingOnly) + " " +
+		destinationBindingAdvice(failure.DestinationBinding, existingOnly)
 }
 
 func sourceFailureMessage(failure engine.Failure) string {
