@@ -4,7 +4,7 @@ import { defineConfig } from 'vitest/config'
 import { networkAssets } from './build/network-assets.js'
 import {
   resolveHostedInstallerDownloadBase,
-  resolveReleaseDownloads,
+  resolveOfficialDownloadsEnabled,
 } from './build/release-downloads.js'
 import { releaseInstallerAssets } from './build/release-installer-assets.js'
 
@@ -28,10 +28,10 @@ const packageMetadata = JSON.parse(
 export default defineConfig(({ command, mode }) => {
   const revision = process.env.WIND_BUILD_REVISION
   const buildMode = resolveBuildMode(command, mode)
-  const releaseDownloads = resolveReleaseDownloads(process.env)
-  const installerDownloadBase = releaseDownloads === undefined
-    ? undefined
-    : resolveHostedInstallerDownloadBase(process.env)
+  const officialDownloads = resolveOfficialDownloadsEnabled(process.env)
+  const installerDownloadBase = officialDownloads
+    ? resolveHostedInstallerDownloadBase(process.env)
+    : undefined
 
   return {
     define: {
@@ -41,11 +41,9 @@ export default defineConfig(({ command, mode }) => {
         ? JSON.stringify(revision)
         : 'undefined',
       __WIND_BUILD_MODE__: JSON.stringify(buildMode),
-      __WIND_RELEASE_DOWNLOADS__: releaseDownloads === undefined
-        ? 'undefined'
-        : JSON.stringify(releaseDownloads),
+      __WIND_OFFICIAL_DOWNLOADS__: JSON.stringify(officialDownloads),
     },
-    plugins: [react(), networkAssets(), releaseInstallerAssets(releaseDownloads, installerDownloadBase)],
+    plugins: [react(), networkAssets(), releaseInstallerAssets(officialDownloads, installerDownloadBase)],
     ...(mode === LOCAL_DEVELOPMENT_MODE
       ? {
           server: {

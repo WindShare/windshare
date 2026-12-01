@@ -3,12 +3,13 @@ import { PortalIcon } from '../PortalIcon'
 import { PORTAL_LINKS } from '../navigation'
 import { usePortalCopy, type PortalMessageKey } from '../locales/use-portal-copy'
 import { QuickInstallBar } from './QuickInstallBar'
+import { useOfficialDownloadsState } from './official-downloads'
 import {
   buildQuickInstallCommand,
   detectVisitorEnvironment,
   formatDownloadAction,
-  getReleaseDownloads,
   hasMultipleArchesForTarget,
+  isOfficialDownloadsEnabled,
   selectRecommendedAsset,
 } from './release-downloads'
 
@@ -25,15 +26,19 @@ const COPY_MESSAGES: Record<CopyStatus, PortalMessageKey> = {
 export function ShareGuide() {
   const t = usePortalCopy()
   const [status, setStatus] = useState<CopyStatus>('idle')
-  const releaseDownloads = getReleaseDownloads()
+  const downloadsState = useOfficialDownloadsState()
+  const officialDownloadsEnabled = isOfficialDownloadsEnabled()
   const visitor = detectVisitorEnvironment()
-  const cliDownload = releaseDownloads === undefined
+  const manifest = downloadsState.status === 'ready' ? downloadsState.manifest : undefined
+  const cliDownload = manifest === undefined
     ? undefined
-    : selectRecommendedAsset(releaseDownloads, visitor, {
+    : selectRecommendedAsset(manifest, visitor, {
         preferredKind: 'cli',
         allowOtherKind: false,
       })
-  const quickInstallCommand = releaseDownloads !== undefined && cliDownload !== undefined
+  // /get-wind.sh resolves the mirror's active version dynamically at runtime, so
+  // Unix visitors on official hosts can see the one-line installer synchronously.
+  const quickInstallCommand = officialDownloadsEnabled
     ? buildQuickInstallCommand(visitor)
     : undefined
 
@@ -63,10 +68,10 @@ export function ShareGuide() {
         <QuickInstallBar command={quickInstallCommand} />
       )}
       <div className="portal-share-actions">
-        {quickInstallCommand === undefined && cliDownload !== undefined && releaseDownloads !== undefined && (
+        {quickInstallCommand === undefined && cliDownload !== undefined && manifest !== undefined && (
           <a href={cliDownload.href} download={cliDownload.filename} className="portal-text-link portal-share-download">
             <PortalIcon name="download" size={15} />
-            <span>{formatDownloadAction(t, cliDownload, { includeArch: hasMultipleArchesForTarget(releaseDownloads, cliDownload) })}</span>
+            <span>{formatDownloadAction(t, cliDownload, { includeArch: hasMultipleArchesForTarget(manifest, cliDownload) })}</span>
           </a>
         )}
         <a href={PORTAL_LINKS.installation} target="_blank" rel="noopener noreferrer" className="portal-text-link">

@@ -102,16 +102,24 @@ Set `DIRECTORY_KV_ID` in `official-cloudflare` to the authority's directory name
 Export the signed release head for each client release as described in the [release guide](README.md).
 
 Install `scripts/deploy/network/install-web.sh` only on approved frontend hosts as
-`/usr/local/sbin/windshare-install-web`. It requires Python 3.12+, web-server read access
-to `/srv/windshare`, and a deployment SSH user allowed to invoke this installer via
-sudo. It verifies the archive, publishes versioned downloads under
-`/srv/windshare/downloads` for retained releases, atomically switches `current`,
-and retains recent releases for operator rollback. Keep the host Caddy/Nginx config aligned
-with the ingress templates so `/get-wind.sh` and `/downloads/latest` are served directly
-from `/srv/windshare/current/web` (switching and rolling back atomically with `current`).
+`/usr/local/sbin/windshare-install-web`, and `scripts/deploy/network/install-downloads.sh`
+as `/usr/local/sbin/windshare-install-downloads`. Both require Python 3.12+, web-server
+read access to `/srv/windshare`, and a deployment SSH user allowed to invoke them via sudo.
+`windshare-install-web` deploys only static frontend assets under `/srv/windshare/releases`,
+atomically switches `current`, and retains three releases for rollback.
+`windshare-install-downloads` verifies full release checksums against `SHA256SUMS`,
+publishes `/srv/windshare/downloads/<version>/`, atomically updates `/downloads/manifest.json`
+and `/downloads/latest`, retains three versions, and supports `activate <vX.Y.Z>` rollback.
+Keep the host Caddy/Nginx config aligned with the ingress templates so `/get-wind.sh` is served
+from `/srv/windshare/current/web` while all `/downloads/*` routes are served solely from
+`/srv/windshare/downloads`.
 
 Set repository variable `OFFICIAL_FRONTEND_NODES` to the trusted frontend aliases
 (JSON array, default `["cn-a"]`; add `cn-b` only when its host meets that trust requirement).
+Before adding a newly provisioned frontend host to `OFFICIAL_FRONTEND_NODES`, seed its
+`/srv/windshare/downloads/` mirror once with `windshare-install-downloads` so CI's ingress
+self-consistency probe observes a valid `/downloads/latest`, `/downloads/manifest.json`, and
+`SHA256SUMS`.
 Configure their GitHub environments `official-<alias>` with `SSH_HOST`,
 `SSH_USER`, `SSH_PRIVATE_KEY`, and pinned `SSH_KNOWN_HOSTS`. Configure
 `official-cloudflare` with `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
@@ -119,8 +127,10 @@ Configure their GitHub environments `official-<alias>` with `SSH_HOST`,
 needs Worker deployment/routes, Zone Read, and SSL and Certificates Read for the
 zone's custom hostnames.
 Set `OFFICIAL_NETWORK_ENABLED=true` after provisioning. The root release workflow
-builds once and publishes the identical archive to Cloudflare and those hosts. The
-`Publish official network frontend` workflow can retry a released SHA/version.
+builds the static frontend once and publishes it to Cloudflare (with generated download
+metadata pointing to GitHub Releases) and to mainland frontend hosts; mainland binary mirrors
+sync independently via `windshare-install-downloads`. The `Publish official network frontend`
+workflow can retry a released SHA/version.
 Concurrent regional uploads are not globally atomic; rerun a failed destination.
 
 ## Test a new node

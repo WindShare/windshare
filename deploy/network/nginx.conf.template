@@ -29,8 +29,8 @@ server {
         add_header Cache-Control "no-store" always;
         return 503;
     }
-    # Never fall back to SPA HTML so missing installer endpoints cannot pipe HTML into sh.
-    # Both endpoints read from /srv/windshare/current/web so release switches and rollbacks stay atomic.
+    # Never fall back to SPA HTML so missing installer or manifest endpoints never return HTML.
+    # /get-wind.sh switches with /srv/windshare/current/web; /downloads/* is owned solely by /srv/windshare/downloads.
     location = /get-wind.sh {
         try_files $uri =404;
         types {}
@@ -40,6 +40,7 @@ server {
         add_header X-Content-Type-Options nosniff;
     }
     location = /downloads/latest {
+        root /srv/windshare;
         try_files $uri =404;
         types {}
         default_type text/plain;
@@ -47,9 +48,22 @@ server {
         add_header Cache-Control "public, max-age=60";
         add_header X-Content-Type-Options nosniff;
     }
+    location = /downloads/manifest.json {
+        root /srv/windshare;
+        try_files $uri =404;
+        types {}
+        default_type application/json;
+        charset utf-8;
+        add_header Cache-Control "public, max-age=60";
+        add_header X-Content-Type-Options nosniff;
+    }
+    location ~ ^/downloads/\. {
+        return 404;
+    }
     location /downloads/ {
         alias /srv/windshare/downloads/;
         autoindex off;
+        add_header Cache-Control "public, max-age=31536000, immutable";
         add_header X-Content-Type-Options nosniff;
     }
     location /assets/ { try_files $uri =404; add_header Cache-Control "public, max-age=31536000, immutable"; }

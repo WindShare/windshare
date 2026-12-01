@@ -2,13 +2,13 @@ import { PortalIcon } from '../PortalIcon'
 import { PORTAL_LINKS } from '../navigation'
 import { usePortalCopy } from '../locales/use-portal-copy'
 import { QuickInstallBar } from './QuickInstallBar'
+import { useOfficialDownloadsState } from './official-downloads'
 import {
   buildQuickInstallCommand,
   detectVisitorEnvironment,
   formatAssetChipLabel,
   formatAssetLabel,
   formatDownloadAction,
-  getReleaseDownloads,
   groupReleaseAssets,
   hasMultipleArchesForTarget,
   selectRecommendedAsset,
@@ -20,10 +20,14 @@ const CLIENT_PLATFORM_GROUPS = [
   { label: 'mobileDevices', icon: 'smartphone', platforms: ['Android', 'iOS'] },
 ] as const
 
+const SKELETON_ROWS = ['windows', 'macos', 'linux'] as const
+
 export function ClientDownloads() {
   const t = usePortalCopy()
-  const releaseDownloads = getReleaseDownloads()
+  const downloadsState = useOfficialDownloadsState()
   const visitor = detectVisitorEnvironment()
+  const isPending = downloadsState.status === 'idle' || downloadsState.status === 'loading'
+  const releaseDownloads = downloadsState.status === 'ready' ? downloadsState.manifest : undefined
   const recommended = releaseDownloads === undefined
     ? undefined
     : selectRecommendedAsset(releaseDownloads, visitor, {
@@ -37,32 +41,38 @@ export function ClientDownloads() {
     : undefined
 
   return (
-    <div className="portal-client-downloads">
+    <div className="portal-client-downloads" aria-busy={downloadsState.status === 'loading' || undefined}>
       <div className="portal-panel-heading">
         <h2>{t.clientsTitle}</h2>
         <p>{t.clientsDescription}</p>
       </div>
-      {quickInstallCommand !== undefined && (
-        <QuickInstallBar command={quickInstallCommand} />
-      )}
-      {quickInstallCommand === undefined && recommended !== undefined && releaseDownloads !== undefined && (
-        <a className="portal-btn-primary portal-client-download" href={recommended.href} download={recommended.filename}>
-          <PortalIcon name="download" size={18} />
-          <span>{formatDownloadAction(t, recommended, { includeArch: hasMultipleArchesForTarget(releaseDownloads, recommended) })}</span>
-        </a>
-      )}
-      {releaseDownloads === undefined
-        ? <PlatformOverview />
-        : <ReleaseAssetList manifest={releaseDownloads} />}
-      {recommended === undefined && (
-        <a className="portal-btn-primary portal-client-download" href={PORTAL_LINKS.releases}
-          target="_blank" rel="noopener noreferrer">
-          <PortalIcon name="download" size={18} />
-          <span>{releaseDownloads === undefined ? t.downloadClient : t.allReleases}</span>
-        </a>
+      {isPending ? (
+        <ClientDownloadsSkeleton />
+      ) : (
+        <>
+          {quickInstallCommand !== undefined && (
+            <QuickInstallBar command={quickInstallCommand} />
+          )}
+          {quickInstallCommand === undefined && recommended !== undefined && releaseDownloads !== undefined && (
+            <a className="portal-btn-primary portal-client-download" href={recommended.href} download={recommended.filename}>
+              <PortalIcon name="download" size={18} />
+              <span>{formatDownloadAction(t, recommended, { includeArch: hasMultipleArchesForTarget(releaseDownloads, recommended) })}</span>
+            </a>
+          )}
+          {releaseDownloads === undefined
+            ? <PlatformOverview />
+            : <ReleaseAssetList manifest={releaseDownloads} />}
+          {recommended === undefined && (
+            <a className="portal-btn-primary portal-client-download" href={PORTAL_LINKS.releases}
+              target="_blank" rel="noopener noreferrer">
+              <PortalIcon name="download" size={18} />
+              <span>{releaseDownloads === undefined ? t.downloadClient : t.allReleases}</span>
+            </a>
+          )}
+        </>
       )}
       <div className="portal-client-resources">
-        {recommended !== undefined && (
+        {(recommended !== undefined || isPending) && (
           <a className="portal-text-link" href={PORTAL_LINKS.releases} target="_blank" rel="noopener noreferrer">
             <span>{t.allReleases}</span><PortalIcon name="arrow" size={14} />
           </a>
@@ -76,6 +86,34 @@ export function ClientDownloads() {
       </div>
       <div className="portal-privacy-note"><PortalIcon name="globe" size={15} /><span>{t.recipientNoInstall}</span></div>
     </div>
+  )
+}
+
+function ClientDownloadsSkeleton() {
+  const t = usePortalCopy()
+  // Match the loaded CTA + 3-platform asset list height so the shared CSS grid
+  // cell never causes vertical layout shift on the default receive tab.
+  return (
+    <>
+      <div className="portal-download-skeleton-cta" aria-hidden="true" />
+      <div className="portal-release-list" aria-hidden="true">
+        <div className="portal-release-heading">
+          <span>{t.directDownloads}</span>
+          <span className="portal-skeleton-bar portal-skeleton-version" />
+        </div>
+        <ul className="portal-release-assets">
+          {SKELETON_ROWS.map(row => (
+            <li key={row} className="portal-release-group">
+              <span className="portal-skeleton-bar portal-skeleton-label" />
+              <span className="portal-release-chips">
+                <span className="portal-skeleton-bar portal-skeleton-chip" />
+                <span className="portal-skeleton-bar portal-skeleton-chip" />
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </>
   )
 }
 

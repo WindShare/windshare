@@ -40,8 +40,14 @@ export interface DownloadCopy {
 }
 
 declare global {
-  const __WIND_RELEASE_DOWNLOADS__: ReleaseDownloadsManifest | undefined
+  const __WIND_OFFICIAL_DOWNLOADS__: boolean | undefined
 }
+
+const DOWNLOADS_ROUTE_PREFIX = '/downloads'
+// Match release-ref.sh and relay-native/build.rs: canonical vX.Y.Z without leading zeroes.
+const RELEASE_VERSION_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+const SAFE_ASSET_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/
+const MAX_MANIFEST_FILES = 128
 
 const DEFAULT_INSTALL_ORIGIN = 'https://ws.ourworld.top'
 const SAFE_INSTALL_ORIGIN = /^https?:\/\/[A-Za-z0-9.:-]+$/u
@@ -51,6 +57,39 @@ const MACOS_PATTERN = /mac|darwin/i
 const LINUX_PATTERN = /linux|x11/i
 const ARM64_PATTERN = /arm64|aarch64/i
 const AMD64_PATTERN = /x86_64|x64|win64|wow64|amd64/i
+
+const DESKTOP_ARCHIVE_EXTENSIONS = new Set([
+  'msi', 'exe', 'msix', 'dmg', 'appimage', 'deb', 'rpm', 'zip', 'tar.gz',
+])
+const CLI_ARCHIVE_EXTENSIONS = new Set(['zip', 'tar.gz'])
+
+const PLATFORM_ALIASES: Readonly<Record<string, ReleaseDownloadPlatform>> = {
+  windows: 'windows',
+  darwin: 'macos',
+  macos: 'macos',
+  linux: 'linux',
+}
+
+const ARCH_ALIASES: Readonly<Record<string, ReleaseDownloadArch>> = {
+  amd64: 'amd64',
+  x64: 'amd64',
+  x86_64: 'amd64',
+  arm64: 'arm64',
+  aarch64: 'arm64',
+}
+
+const KIND_PRIORITY: Readonly<Record<ReleaseDownloadKind, number>> = { desktop: 0, cli: 1 }
+const PLATFORM_PRIORITY: Readonly<Record<ReleaseDownloadPlatform, number>> = { windows: 0, macos: 1, linux: 2 }
+// macOS browsers freeze User-Agent as "Intel Mac OS X", hiding CPU architecture;
+// prefer Apple Silicon (arm64) first for macOS while keeping amd64 first elsewhere.
+const PLATFORM_ARCH_PRIORITY: Readonly<Record<ReleaseDownloadPlatform, Readonly<Record<ReleaseDownloadArch, number>>>> = {
+  windows: { amd64: 0, arm64: 1 },
+  macos: { arm64: 0, amd64: 1 },
+  linux: { amd64: 0, arm64: 1 },
+}
+const EXTENSION_PRIORITY: Readonly<Record<string, number>> = {
+  msi: 0, exe: 1, msix: 2, dmg: 3, appimage: 4, deb: 5, rpm: 6, zip: 7, 'tar.gz': 8,
+}
 
 const PLATFORM_LABELS: Readonly<Record<ReleaseDownloadPlatform, string>> = {
   windows: 'Windows',
@@ -67,8 +106,83 @@ interface NavigatorWithUAData extends Navigator {
   readonly userAgentData?: { readonly platform?: string }
 }
 
-export function getReleaseDownloads(): ReleaseDownloadsManifest | undefined {
-  return typeof __WIND_RELEASE_DOWNLOADS__ === 'undefined' ? undefined : __WIND_RELEASE_DOWNLOADS__
+export function isOfficialDownloadsEnabled(): boolean {
+  return typeof __WIND_OFFICIAL_DOWNLOADS__ === 'boolean' && __WIND_OFFICIAL_DOWNLOADS__
+}
+
+export function collectReleaseDownloads(
+  version: string,
+  filenames: readonly string[],
+): ReleaseDownloadsManifest {
+  if (!RELEASE_VERSION_PATTERN.test(version)) {
+    throw new Error(`Invalid release version for downloads manifest: ${version}`)
+  }
+  const seen = new Set<string>()
+  const assets: ReleaseDownloadAsset[] = []
+  for (const filename of filenames) {
+    if (seen.has(filename)) continue
+    const parsed = parseReleaseDownloadAsset(version, filename)
+    if (parsed === undefined) continue
+    seen.add(filename)
+    assets.push(parsed)
+  }
+  assets.sort(compareReleaseAssets)
+  if (assets.length === 0) {
+    throw new Error(`No client download assets found for release ${version}.`)
+  }
+  return { version, assets }
+}
+
+export function parseReleaseDownloadsPayload(raw: unknown): ReleaseDownloadsManifest | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  if (typeof record.version !== 'string' || !RELEASE_VERSION_PATTERN.test(record.version)) {
+    return undefined
+  }
+  if (!Array.isArray(record.files) || record.files.length === 0 || record.files.length > MAX_MANIFEST_FILES) {
+    return undefined
+  }
+  const filenames: string[] = []
+  for (const entry of record.files) {
+    if (typeof entry !== 'string') return undefined
+    filenames.push(entry)
+  }
+  try {
+    return collectReleaseDownloads(record.version, filenames)
+  } catch {
+    return undefined
+  }
+}
+
+export function parseReleaseDownloadAsset(
+  version: string,
+  filename: string,
+): ReleaseDownloadAsset | undefined {
+  if (!SAFE_ASSET_NAME_PATTERN.test(filename) || filename === '.' || filename === '..') {
+    return undefined
+  }
+  const desktopPrefix = `windshare-desktop-${version}-`
+  const cliPrefix = `windshare-${version}-`
+  let kind: ReleaseDownloadKind
+  let remainder: string
+  if (filename.startsWith(desktopPrefix)) {
+    kind = 'desktop'
+    remainder = filename.slice(desktopPrefix.length)
+  } else if (filename.startsWith(cliPrefix)) {
+    kind = 'cli'
+    remainder = filename.slice(cliPrefix.length)
+  } else {
+    return undefined
+  }
+  const target = parseTargetAndExtension(remainder, kind)
+  if (target === undefined) return undefined
+  return {
+    kind,
+    platform: target.platform,
+    arch: target.arch,
+    filename,
+    href: `${DOWNLOADS_ROUTE_PREFIX}/${version}/${filename}`,
+  }
 }
 
 export function detectVisitorEnvironment(source?: VisitorEnvironmentInput): VisitorEnvironment {
@@ -166,16 +280,48 @@ export function formatAssetChipLabel(
   const archLabel = ARCH_LABELS[asset.arch]
   const sameArchCount = siblings.filter(candidate => candidate.arch === asset.arch).length
   if (sameArchCount <= 1) return archLabel
-  const extension = extractDisplayExtension(asset.filename)
+  const extension = extractArchiveExtension(asset.filename.toLowerCase())
   return extension === undefined ? archLabel : `${archLabel} · ${extension}`
 }
 
-function extractDisplayExtension(filename: string): string | undefined {
-  const lower = filename.toLowerCase()
-  if (lower.endsWith('.tar.gz')) return 'tar.gz'
-  const dotIndex = lower.lastIndexOf('.')
-  if (dotIndex <= 0 || dotIndex === lower.length - 1) return undefined
-  return lower.slice(dotIndex + 1)
+function parseTargetAndExtension(
+  remainder: string,
+  kind: ReleaseDownloadKind,
+): { readonly platform: ReleaseDownloadPlatform; readonly arch: ReleaseDownloadArch } | undefined {
+  const normalized = remainder.toLowerCase()
+  const extension = extractArchiveExtension(normalized)
+  if (extension === undefined) return undefined
+  const allowedExtensions = kind === 'desktop' ? DESKTOP_ARCHIVE_EXTENSIONS : CLI_ARCHIVE_EXTENSIONS
+  if (!allowedExtensions.has(extension)) return undefined
+  const stem = normalized.slice(0, normalized.length - extension.length - 1)
+  const parts = stem.split('-')
+  if (parts.length !== 2) return undefined
+  const [rawPlatform, rawArch] = parts
+  const platform = rawPlatform === undefined ? undefined : PLATFORM_ALIASES[rawPlatform]
+  const arch = rawArch === undefined ? undefined : ARCH_ALIASES[rawArch]
+  if (platform === undefined || arch === undefined) return undefined
+  return { platform, arch }
+}
+
+function extractArchiveExtension(lowercaseName: string): string | undefined {
+  if (lowercaseName.endsWith('.tar.gz')) return 'tar.gz'
+  const dotIndex = lowercaseName.lastIndexOf('.')
+  if (dotIndex <= 0 || dotIndex === lowercaseName.length - 1) return undefined
+  return lowercaseName.slice(dotIndex + 1)
+}
+
+function compareReleaseAssets(left: ReleaseDownloadAsset, right: ReleaseDownloadAsset): number {
+  return (KIND_PRIORITY[left.kind] - KIND_PRIORITY[right.kind])
+    || (PLATFORM_PRIORITY[left.platform] - PLATFORM_PRIORITY[right.platform])
+    || (PLATFORM_ARCH_PRIORITY[left.platform][left.arch] - PLATFORM_ARCH_PRIORITY[right.platform][right.arch])
+    || (extensionRank(left.filename) - extensionRank(right.filename))
+    || left.filename.localeCompare(right.filename)
+}
+
+function extensionRank(filename: string): number {
+  const extension = extractArchiveExtension(filename.toLowerCase())
+  if (extension === undefined) return Number.MAX_SAFE_INTEGER
+  return EXTENSION_PRIORITY[extension] ?? Number.MAX_SAFE_INTEGER
 }
 
 function normalizeInstallOrigin(origin: string | undefined): string | undefined {

@@ -68,57 +68,57 @@ jobs:
           go-version-file: go.mod
       - name: Verify directory authority, validity and mirror identity
         run: go run ./cmd/network-sign verify
-      - name: Download release assets and verify the published directory
+      - name: Download release metadata and verify the published directory
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
-          RELEASE_STAGE: ${{ runner.temp }}/release-downloads
+          RELEASE_STAGE: ${{ runner.temp }}/release-metadata
         run: |
           set -euo pipefail
           rm -rf "$RELEASE_STAGE"
-          mkdir -p "$RELEASE_STAGE" "official/downloads/$RELEASE_VERSION"
-          gh release download "$RELEASE_VERSION" --dir "$RELEASE_STAGE"
+          mkdir -p "$RELEASE_STAGE"
+          gh release download "$RELEASE_VERSION" \
+            --dir "$RELEASE_STAGE" \
+            --pattern 'windshare-network.json' \
+            --pattern 'SHA256SUMS'
           cmp deploy/network/windshare-network.json "$RELEASE_STAGE/windshare-network.json"
-          # Mirror only client packages and checksum manifests to frontend download hosts,
-          # excluding source bundles, server-only wsrelay archives, and duplicate directory JSON.
-          shopt -s nullglob
-          for file in "$RELEASE_STAGE"/*; do
-            name="$(basename -- "$file")"
-            case "$name" in
-              "windshare-$RELEASE_VERSION-source.zip") continue ;;
-              "windshare-$RELEASE_VERSION-"*|"windshare-desktop-$RELEASE_VERSION-"*|SHA256SUMS*)
-                cp -- "$file" "official/downloads/$RELEASE_VERSION/$name"
-                ;;
-            esac
-          done
-          test -f "official/downloads/$RELEASE_VERSION/SHA256SUMS"
+          test -s "$RELEASE_STAGE/SHA256SUMS"
       - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: pnpm/action-setup@v6
         with:
           version: latest
-      - name: Build one frontend for every region and pack the release archive
+      - name: Build one frontend for every region and generate Cloudflare download metadata
         env:
           WIND_BUILD_REVISION: ${{ inputs.commit_sha }}
-          WIND_RELEASE_VERSION: ${{ inputs.version }}
-          WIND_RELEASE_DOWNLOADS_DIR: ${{ github.workspace }}/official/downloads/${{ inputs.version }}
+          WIND_OFFICIAL_DOWNLOADS: "true"
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_STAGE: ${{ runner.temp }}/release-metadata
         run: |
           set -euo pipefail
           pnpm -C web install --frozen-lockfile
           pnpm -C web build
           test -f web/dist/get-wind.sh
-          test -f web/dist/downloads/latest
+          test ! -e web/dist/downloads
           mkdir -p official/web
           cp -a web/dist/. official/web/
-          tar -czf official-network.tar.gz -C official web downloads
-          sha256sum official-network.tar.gz > official-network.sha256
+          tar -czf official-web.tar.gz -C official web
+          sha256sum official-web.tar.gz > official-web.sha256
+          node scripts/deploy/cloudflare/release-downloads.mjs \
+            --version "$RELEASE_VERSION" \
+            --checksums "$RELEASE_STAGE/SHA256SUMS" \
+            --out cloudflare-downloads
+          test -f cloudflare-downloads/latest
+          test -f cloudflare-downloads/manifest.json
       - uses: actions/upload-artifact@v7
         with:
           name: official-network
           path: |
-            official-network.tar.gz
-            official-network.sha256
+            official-web.tar.gz
+            official-web.sha256
+            cloudflare-downloads/latest
+            cloudflare-downloads/manifest.json
           retention-days: 14
           if-no-files-found: error
 
@@ -150,13 +150,16 @@ jobs:
           CLOUDFLARE_FRONTEND_SAAS_HOST: ws.ourworld.top
           CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
         run: |
+          set -euo pipefail
           if [[ -z "${DIRECTORY_KV_ID//[[:space:]]/}" ]]; then
             echo 'Configure DIRECTORY_KV_ID in official-cloudflare with the authority directory namespace.' >&2
             exit 1
           fi
-          sha256sum -c official-network.sha256
-          mkdir official
-          tar -xzf official-network.tar.gz -C official
+          sha256sum -c official-web.sha256
+          mkdir -p official
+          tar -xzf official-web.tar.gz -C official
+          mkdir -p official/web/downloads
+          cp -- cloudflare-downloads/latest cloudflare-downloads/manifest.json official/web/downloads/
           npm ci --prefix relay-rust/crates/relay-cloudflare
           node scripts/deploy/cloudflare/run.mjs
 
@@ -178,7 +181,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: official-network
-      - name: Install the verified artifact
+      - name: Install the verified frontend artifact
         env:
           NODE_ALIAS: ${{ matrix.node }}
           NODE_HOST: ${{ secrets.SSH_HOST }}
@@ -206,8 +209,8 @@ jobs:
           printf '%s\n' "$NODE_KEY" > ~/.ssh/id_ed25519
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 0600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
-          sha256sum -c official-network.sha256
-          read -r digest _ < official-network.sha256
+          sha256sum -c official-web.sha256
+          read -r digest _ < official-web.sha256
           remote_prefix="/tmp/windshare-web-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           remote_paths=()
           cleanup_remote() {
@@ -230,7 +233,7 @@ jobs:
           for ((attempt = 1; attempt <= scp_max_attempts; attempt++)); do
             candidate="${remote_prefix}-${attempt}.tar.gz"
             remote_paths+=("$candidate")
-            if scp "${ssh_opts[@]}" official-network.tar.gz "$NODE_USER@$NODE_HOST:$candidate"; then
+            if scp "${ssh_opts[@]}" official-web.tar.gz "$NODE_USER@$NODE_HOST:$candidate"; then
               remote="$candidate"
               upload_status=0
               printf 'event=mainland_upload_completed node=%s attempt=%d\n' "$NODE_ALIAS" "$attempt"
@@ -264,12 +267,12 @@ jobs:
           probe() {
             local path="$1"
             local expected_ct="$2"
+            local out_body="$3"
             local headers="$probe_dir/headers"
-            local body="$probe_dir/body"
             local status
             status="$(curl -sS --connect-timeout 15 --max-time 30 --retry 2 --retry-delay 2 \
               --connect-to "ws.ourworld.top:443:${NODE_HOST}:443" \
-              -D "$headers" -o "$body" -w '%{http_code}' "https://ws.ourworld.top${path}")"
+              -D "$headers" -o "$out_body" -w '%{http_code}' "https://ws.ourworld.top${path}")"
             if [[ "$status" != "200" ]]; then
               echo "mainland ingress drift on ${path}: expected HTTP 200, got ${status}" >&2
               cat "$headers" >&2
@@ -281,19 +284,47 @@ jobs:
               exit 1
             fi
           }
-          # Detect host-side Caddy or installer drift immediately instead of silently serving 404 or SPA HTML.
-          probe "/get-wind.sh" "text/plain"
-          grep -Fq 'DEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"' "$probe_dir/body" || {
+          # Detect host-side Caddy/Nginx or installer drift immediately instead of silently serving 404 or SPA HTML.
+          probe "/get-wind.sh" "text/plain" "$probe_dir/get-wind.sh"
+          grep -Fq 'DEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"' "$probe_dir/get-wind.sh" || {
             echo "mainland ingress drift on /get-wind.sh: missing stamped download base" >&2
             exit 1
           }
-          probe "/downloads/latest" "text/plain"
-          latest="$(tr -d '\r\n' < "$probe_dir/body")"
-          if [[ "$latest" != "$RELEASE_VERSION" ]]; then
-            echo "mainland ingress drift on /downloads/latest: got '${latest}', expected '${RELEASE_VERSION}'" >&2
+          probe "/.well-known/windshare-network" "application/json" "$probe_dir/network.json"
+
+          # Regional downloads sync independently from web deploys; verify the node's active
+          # mirror pointers and checksums are internally consistent with zero 404 risk.
+          probe "/downloads/latest" "text/plain" "$probe_dir/latest"
+          mirrored_version="$(tr -d '\r\n' < "$probe_dir/latest")"
+          if [[ ! $mirrored_version =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "mainland ingress drift on /downloads/latest: invalid version '${mirrored_version}'" >&2
             exit 1
           fi
-          probe "/downloads/${RELEASE_VERSION}/SHA256SUMS" ""
-          test -s "$probe_dir/body"
-          probe "/.well-known/windshare-network" "application/json"
-          printf 'event=mainland_ingress_verified node=%s version=%s\n' "$NODE_ALIAS" "$RELEASE_VERSION"
+          probe "/downloads/manifest.json" "application/json" "$probe_dir/manifest.json"
+          probe "/downloads/${mirrored_version}/SHA256SUMS" "" "$probe_dir/SHA256SUMS"
+          python3 - "$mirrored_version" "$probe_dir/manifest.json" "$probe_dir/SHA256SUMS" <<'PY'
+          import json, pathlib, sys
+          expected_version, manifest_path, sums_path = sys.argv[1:4]
+          manifest = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
+          if manifest.get("version") != expected_version:
+              raise SystemExit(
+                  f"mainland downloads drift: manifest version {manifest.get('version')!r} != latest {expected_version!r}"
+              )
+          files = manifest.get("files")
+          if not isinstance(files, list) or not files or not all(isinstance(f, str) and f for f in files):
+              raise SystemExit("mainland downloads drift: manifest.files must be a non-empty string array")
+          sums_entries = set()
+          for raw_line in pathlib.Path(sums_path).read_text(encoding="utf-8").splitlines():
+              parts = raw_line.strip().split(None, 1)
+              if len(parts) == 2:
+                  sums_entries.add(parts[1].lstrip("*").strip())
+          missing = [name for name in files if name not in sums_entries]
+          if missing:
+              raise SystemExit(f"mainland downloads drift: manifest entries missing from SHA256SUMS: {missing}")
+          PY
+          printf 'event=mainland_ingress_verified node=%s release_version=%s mirrored_downloads_version=%s\n' \
+            "$NODE_ALIAS" "$RELEASE_VERSION" "$mirrored_version"
+          if [[ "$mirrored_version" != "$RELEASE_VERSION" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            printf -- '- **%s**: frontend updated to `%s`; regional downloads currently mirror `%s` (run `sync-downloads %s` to publish new binaries).\n' \
+              "$NODE_ALIAS" "$RELEASE_VERSION" "$mirrored_version" "$RELEASE_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          fi

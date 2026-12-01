@@ -217,6 +217,91 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		}
 	})
 
+	t.Run("hosted script falls back to GitHub download base when mirror latest is unavailable", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join(repository, "scripts", "install", "get-wind.sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hosted := strings.Replace(string(raw), `DEFAULT_DOWNLOAD_BASE=""`, `DEFAULT_DOWNLOAD_BASE="https://mirror.example/downloads"`, 1)
+		hostedPath := filepath.Join(t.TempDir(), "get-wind.sh")
+		if err := os.WriteFile(hostedPath, []byte(hosted), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Intercept curl on PATH to simulate an unsynced mirror (/latest -> 404)
+		// and verify both latest probe and archive download switch to GitHub Releases.
+		realCurl, err := exec.LookPath("curl")
+		if err != nil {
+			t.Fatalf("locate curl: %v", err)
+		}
+		shimDir := t.TempDir()
+		logFile := filepath.Join(shimDir, "curl-urls.log")
+		// Rewrite only the URL argument while forwarding all curl flags to real curl.
+		curlWrapper := "#!/usr/bin/env sh\n" +
+			"set -eu\n" +
+			"i=1\n" +
+			"n=$#\n" +
+			"while [ \"$i\" -le \"$n\" ]; do\n" +
+			"  arg=\"$1\"\n" +
+			"  shift\n" +
+			"  case \"$arg\" in\n" +
+			"    https://mirror.example/downloads/latest)\n" +
+			"      printf '%s\\n' \"$arg\" >> \"" + filepath.ToSlash(logFile) + "\"\n" +
+			"      exit 22\n" +
+			"      ;;\n" +
+			"    https://github.com/WindShare/windshare/releases/latest)\n" +
+			"      printf '%s\\n' \"$arg\" >> \"" + filepath.ToSlash(logFile) + "\"\n" +
+			"      arg=\"" + server.URL + "/releases/latest\"\n" +
+			"      ;;\n" +
+			"    https://github.com/WindShare/windshare/releases/download/*)\n" +
+			"      printf '%s\\n' \"$arg\" >> \"" + filepath.ToSlash(logFile) + "\"\n" +
+			"      suffix=\"${arg#https://github.com/WindShare/windshare/releases/download/}\"\n" +
+			"      arg=\"" + server.URL + "/download/${suffix}\"\n" +
+			"      ;;\n" +
+			"    https://mirror.example/*)\n" +
+			"      printf '%s\\n' \"$arg\" >> \"" + filepath.ToSlash(logFile) + "\"\n" +
+			"      exit 98\n" +
+			"      ;;\n" +
+			"  esac\n" +
+			"  set -- \"$@\" \"$arg\"\n" +
+			"  i=$((i + 1))\n" +
+			"done\n" +
+			"exec \"" + filepath.ToSlash(realCurl) + "\" \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(shimDir, "curl"), []byte(curlWrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		dest := t.TempDir()
+		posixShimDirOut, err := exec.Command(shell, "-c", `cd -- "$1" && pwd -P`, "_", filepath.ToSlash(shimDir)).Output()
+		if err != nil {
+			t.Fatalf("resolve shim dir: %v", err)
+		}
+		posixShimDir := strings.TrimSpace(string(posixShimDirOut))
+		ctx, cancel := context.WithTimeout(context.Background(), installerTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, shell, "-c", `PATH="$1:$PATH" "$2" --dir "$3" --no-modify-path`,
+			"_", posixShimDir, filepath.ToSlash(hostedPath), filepath.ToSlash(dest))
+		cmd.Env = baseEnv(t.TempDir(), "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("hosted cold-start fallback failed: %v\n%s", err, out)
+		}
+		assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
+		logged, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantUrls := strings.Join([]string{
+			"https://mirror.example/downloads/latest",
+			"https://github.com/WindShare/windshare/releases/latest",
+			"https://github.com/WindShare/windshare/releases/download/" + version + "/" + archiveFilename,
+			"https://github.com/WindShare/windshare/releases/download/" + version + "/SHA256SUMS",
+		}, "\n") + "\n"
+		if string(logged) != wantUrls {
+			t.Fatalf("fallback URLs =\n%s\nwant:\n%s", string(logged), wantUrls)
+		}
+	})
+
 	t.Run("targets bash_profile on macOS, bashrc on Linux, and conf.d on fish", func(t *testing.T) {
 		linuxArchiveName := "windshare-" + version + "-linux-amd64.tar.gz"
 		linuxArchivePath := filepath.Join(t.TempDir(), linuxArchiveName)

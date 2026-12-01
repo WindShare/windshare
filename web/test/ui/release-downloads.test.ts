@@ -1,20 +1,25 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
-  collectReleaseDownloads,
-  parseReleaseDownloadAsset,
   renderHostedInstallerScript,
   resolveHostedInstallerDownloadBase,
-  resolveReleaseDownloads,
+  resolveOfficialDownloadsEnabled,
 } from '../../build/release-downloads'
 import {
+  createOfficialDownloadsStore,
+  OFFICIAL_DOWNLOADS_MANIFEST_PATH,
+} from '../../src/ui/portal/console/official-downloads'
+import {
   buildQuickInstallCommand,
+  collectReleaseDownloads,
   detectVisitorEnvironment,
   formatAssetChipLabel,
   formatAssetLabel,
   formatDownloadAction,
   groupReleaseAssets,
   hasMultipleArchesForTarget,
+  parseReleaseDownloadAsset,
+  parseReleaseDownloadsPayload,
   selectRecommendedAsset,
 } from '../../src/ui/portal/console/release-downloads'
 import { en } from '../../src/ui/portal/locales/en'
@@ -29,25 +34,33 @@ const RELEASE_ASSETS_V013 = [
   'windshare-v0.1.3-windows-amd64.zip',
 ] as const
 
-describe('build release downloads manifest', () => {
-  it('omits the manifest for default and self-hosted builds', () => {
-    expect(resolveReleaseDownloads({})).toBeUndefined()
-    expect(resolveReleaseDownloads({ WIND_RELEASE_VERSION: '  ', WIND_RELEASE_DOWNLOADS_DIR: '' })).toBeUndefined()
+describe('build hosted installer configuration', () => {
+  it('disables official downloads by default and rejects non-boolean values', () => {
+    expect(resolveOfficialDownloadsEnabled({})).toBe(false)
+    expect(resolveOfficialDownloadsEnabled({ WIND_OFFICIAL_DOWNLOADS: '  ' })).toBe(false)
+    expect(resolveOfficialDownloadsEnabled({ WIND_OFFICIAL_DOWNLOADS: 'false' })).toBe(false)
+    expect(resolveOfficialDownloadsEnabled({ WIND_OFFICIAL_DOWNLOADS: 'true' })).toBe(true)
+    expect(() => resolveOfficialDownloadsEnabled({ WIND_OFFICIAL_DOWNLOADS: '1' }))
+      .toThrow(/must be "true" or "false"/)
   })
 
-  it('fails closed on partial or malformed release configuration', () => {
-    expect(() => resolveReleaseDownloads({ WIND_RELEASE_VERSION: 'v0.1.3' })).toThrow(/must both be set/)
-    expect(() => resolveReleaseDownloads({ WIND_RELEASE_DOWNLOADS_DIR: 'fixtures/downloads' })).toThrow(/must both be set/)
-    expect(() => collectReleaseDownloads('latest', RELEASE_ASSETS_V013)).toThrow(/Invalid release version/)
-    expect(() => collectReleaseDownloads('v0.1.3', ['windshare-v0.1.3-source.zip', 'windshare-network.json']))
-      .toThrow(/No client download assets/)
+  it('stamps hosted get-wind.sh with mirror base without pinning a static release version', () => {
+    const raw = readFileSync(new URL('../../../scripts/install/get-wind.sh', import.meta.url), 'utf8')
+    const hosted = renderHostedInstallerScript(raw)
+    expect(hosted).toContain('DEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"')
+    expect(hosted).not.toContain('DEFAULT_VERSION=')
+    expect(resolveHostedInstallerDownloadBase({})).toBe('https://ws.ourworld.top/downloads')
+    expect(resolveHostedInstallerDownloadBase({ WIND_RELEASE_INSTALLER_DOWNLOAD_BASE: 'https://mirror.example/downloads/' }))
+      .toBe('https://mirror.example/downloads')
+    expect(() => resolveHostedInstallerDownloadBase({ WIND_RELEASE_INSTALLER_DOWNLOAD_BASE: 'http://insecure.example/downloads' }))
+      .toThrow(/Invalid download base URL/)
+    expect(() => renderHostedInstallerScript('#!/usr/bin/env sh\n')).toThrow(/missing DEFAULT_DOWNLOAD_BASE/)
   })
+})
 
+describe('runtime release downloads manifest parsing', () => {
   it('collects only published client binaries with immutable versioned /downloads/ routes', () => {
-    const manifest = resolveReleaseDownloads(
-      { WIND_RELEASE_VERSION: 'v0.1.3', WIND_RELEASE_DOWNLOADS_DIR: 'fixtures/downloads' },
-      () => RELEASE_ASSETS_V013,
-    )
+    const manifest = collectReleaseDownloads('v0.1.3', RELEASE_ASSETS_V013)
     expect(manifest).toEqual({
       version: 'v0.1.3',
       assets: [
@@ -67,6 +80,49 @@ describe('build release downloads manifest', () => {
         },
       ],
     })
+  })
+
+  it('fails closed on invalid version or missing client assets', () => {
+    expect(() => collectReleaseDownloads('latest', RELEASE_ASSETS_V013)).toThrow(/Invalid release version/)
+    expect(() => collectReleaseDownloads('v0.1.3', ['windshare-v0.1.3-source.zip', 'windshare-network.json']))
+      .toThrow(/No client download assets/)
+  })
+
+  it('validates minimal JSON manifest payloads and rejects malformed inputs', () => {
+    expect(parseReleaseDownloadsPayload({
+      version: 'v0.1.8',
+      files: [
+        'windshare-v0.1.8-darwin-arm64.tar.gz',
+        'windshare-v0.1.8-darwin-arm64.tar.gz',
+        'windshare-v0.1.8-windows-amd64.zip',
+        'wsrelay-v0.1.8-linux-amd64.tar.gz',
+      ],
+    })).toEqual({
+      version: 'v0.1.8',
+      assets: [
+        {
+          kind: 'cli',
+          platform: 'windows',
+          arch: 'amd64',
+          filename: 'windshare-v0.1.8-windows-amd64.zip',
+          href: '/downloads/v0.1.8/windshare-v0.1.8-windows-amd64.zip',
+        },
+        {
+          kind: 'cli',
+          platform: 'macos',
+          arch: 'arm64',
+          filename: 'windshare-v0.1.8-darwin-arm64.tar.gz',
+          href: '/downloads/v0.1.8/windshare-v0.1.8-darwin-arm64.tar.gz',
+        },
+      ],
+    })
+
+    expect(parseReleaseDownloadsPayload(null)).toBeUndefined()
+    expect(parseReleaseDownloadsPayload([])).toBeUndefined()
+    expect(parseReleaseDownloadsPayload({ version: 'v01.0.0', files: ['windshare-v01.0.0-linux-amd64.tar.gz'] })).toBeUndefined()
+    expect(parseReleaseDownloadsPayload({ version: 'v0.1.8', files: [] })).toBeUndefined()
+    expect(parseReleaseDownloadsPayload({ version: 'v0.1.8', files: [123] })).toBeUndefined()
+    expect(parseReleaseDownloadsPayload({ version: 'v0.1.8', files: ['windshare-v0.1.8-source.zip'] })).toBeUndefined()
   })
 
   it('ranks desktop packages before CLI archives and prefers native installers over zips', () => {
@@ -124,6 +180,111 @@ describe('build release downloads manifest', () => {
       preferredKind: 'desktop',
       allowOtherKind: true,
     })?.filename).toBe('windshare-v0.2.0-darwin-arm64.tar.gz')
+  })
+})
+
+describe('official downloads runtime store', () => {
+  it('stays disabled without fetching on self-hosted and local builds', async () => {
+    let calls = 0
+    const store = createOfficialDownloadsStore({
+      enabled: false,
+      fetchImpl: async () => {
+        calls += 1
+        return new Response('{}')
+      },
+    })
+    expect(store.getSnapshot()).toEqual({ status: 'disabled' })
+    await store.ensureLoaded()
+    expect(calls).toBe(0)
+    expect(store.getSnapshot()).toEqual({ status: 'disabled' })
+  })
+
+  it('loads /downloads/manifest.json lazily once and deduplicates concurrent callers', async () => {
+    let calls = 0
+    const seenUrls: string[] = []
+    const store = createOfficialDownloadsStore({
+      enabled: true,
+      fetchImpl: async input => {
+        calls += 1
+        seenUrls.push(String(input))
+        return new Response(JSON.stringify({
+          version: 'v0.1.9',
+          files: ['windshare-v0.1.9-windows-amd64.zip'],
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        })
+      },
+    })
+    const snapshots: string[] = []
+    const unsubscribe = store.subscribe(() => snapshots.push(store.getSnapshot().status))
+
+    expect(store.getSnapshot()).toEqual({ status: 'idle' })
+    await Promise.all([store.ensureLoaded(), store.ensureLoaded()])
+    await store.ensureLoaded()
+    unsubscribe()
+
+    expect(calls).toBe(1)
+    expect(seenUrls).toEqual([OFFICIAL_DOWNLOADS_MANIFEST_PATH])
+    expect(snapshots).toEqual(['loading', 'ready'])
+    expect(store.getSnapshot()).toEqual({
+      status: 'ready',
+      manifest: {
+        version: 'v0.1.9',
+        assets: [{
+          kind: 'cli',
+          platform: 'windows',
+          arch: 'amd64',
+          filename: 'windshare-v0.1.9-windows-amd64.zip',
+          href: '/downloads/v0.1.9/windshare-v0.1.9-windows-amd64.zip',
+        }],
+      },
+    })
+  })
+
+  it('degrades cleanly to unavailable on 404, SPA HTML fallback, bad JSON, invalid payload, or network failure', async () => {
+    const cases: readonly { readonly response: () => Promise<Response>; readonly expectedReason: string }[] = [
+      { response: async () => new Response(null, { status: 404 }), expectedReason: 'http_404' },
+      {
+        response: async () => new Response('<html>spa</html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        }),
+        expectedReason: 'html_fallback',
+      },
+      {
+        response: async () => new Response('{not-json', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+        expectedReason: 'invalid_json',
+      },
+      {
+        response: async () => new Response(JSON.stringify({ version: 'v0.1.9', files: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+        expectedReason: 'invalid_manifest',
+      },
+      {
+        response: async () => {
+          throw new TypeError('offline')
+        },
+        expectedReason: 'TypeError',
+      },
+    ]
+
+    for (const testCase of cases) {
+      const reasons: string[] = []
+      const store = createOfficialDownloadsStore({
+        enabled: true,
+        fetchImpl: () => testCase.response(),
+        onUnavailable: reason => reasons.push(reason),
+      })
+      await store.ensureLoaded()
+      expect(store.getSnapshot()).toEqual({ status: 'unavailable' })
+      expect(reasons).toEqual([testCase.expectedReason])
+    }
   })
 })
 
@@ -235,18 +396,5 @@ describe('portal release download recommendation', () => {
     expect(buildQuickInstallCommand({ platform: 'macos', arch: undefined }, 'https://evil.example;id'))
       .toBe('curl -fsSL https://ws.ourworld.top/get-wind.sh | sh')
     expect(buildQuickInstallCommand({ platform: 'windows', arch: 'amd64' })).toBeUndefined()
-  })
-
-  it('stamps hosted get-wind.sh with mirror base without pinning a static release version', () => {
-    const raw = readFileSync(new URL('../../../scripts/install/get-wind.sh', import.meta.url), 'utf8')
-    const hosted = renderHostedInstallerScript(raw)
-    expect(hosted).toContain('DEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"')
-    expect(hosted).not.toContain('DEFAULT_VERSION=')
-    expect(resolveHostedInstallerDownloadBase({})).toBe('https://ws.ourworld.top/downloads')
-    expect(resolveHostedInstallerDownloadBase({ WIND_RELEASE_INSTALLER_DOWNLOAD_BASE: 'https://mirror.example/downloads/' }))
-      .toBe('https://mirror.example/downloads')
-    expect(() => resolveHostedInstallerDownloadBase({ WIND_RELEASE_INSTALLER_DOWNLOAD_BASE: 'http://insecure.example/downloads' }))
-      .toThrow(/Invalid download base URL/)
-    expect(() => renderHostedInstallerScript('#!/usr/bin/env sh\n')).toThrow(/missing DEFAULT_DOWNLOAD_BASE/)
   })
 })

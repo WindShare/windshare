@@ -23,8 +23,8 @@ ws.ourworld.top {
             respond "Official network directory is not provisioned." 503
         }
     }
-    # Never fall back to SPA HTML so missing installer endpoints cannot pipe HTML into sh.
-    # Both endpoints read from /srv/windshare/current/web so release switches and rollbacks stay atomic.
+    # Never fall back to SPA HTML so missing installer or manifest endpoints never return HTML.
+    # /get-wind.sh switches with /srv/windshare/current/web; /downloads/* is owned solely by /srv/windshare/downloads.
     handle /get-wind.sh {
         @installer file /get-wind.sh
         handle @installer {
@@ -37,6 +37,7 @@ ws.ourworld.top {
         }
     }
     handle /downloads/latest {
+        root * /srv/windshare
         @latest file /downloads/latest
         handle @latest {
             header Cache-Control "public, max-age=60"
@@ -47,9 +48,24 @@ ws.ourworld.top {
             respond 404
         }
     }
+    handle /downloads/manifest.json {
+        root * /srv/windshare
+        @manifest file /downloads/manifest.json
+        handle @manifest {
+            header Cache-Control "public, max-age=60"
+            header Content-Type "application/json; charset=utf-8"
+            file_server
+        }
+        handle {
+            respond 404
+        }
+    }
     handle_path /downloads/* {
         root * /srv/windshare/downloads
-        file_server
+        header Cache-Control "public, max-age=31536000, immutable"
+        file_server {
+            hide .*
+        }
     }
     handle /assets/* {
         header Cache-Control "public, max-age=31536000, immutable"

@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { directoryRevision, MAX_BYTES } from './directory-revision.mjs';
 import { frontendConfig } from './configuration.mjs';
 import { deployFrontend, readFrontendInputs } from './frontend.mjs';
 import { STATE_BINDING } from './deployment.mjs';
 import worker from './frontend-entry.mjs';
 import { serveDirectory } from './directory-mirror.mjs';
+import { buildDownloadsManifest, writeCloudflareDownloadsMetadata } from './release-downloads.mjs';
 
 const vectors = JSON.parse(readFileSync(new URL('../../../testdata/network/directory.json', import.meta.url), 'utf8'));
 const signed = name => JSON.stringify(vectors.entries.find(entry => entry.name === name).envelope);
@@ -37,7 +40,7 @@ test('frontend creates and updates without credentials, namespaces or TURN', asy
   assert.equal(config.durable_objects, undefined);
   assert.equal(config.build, undefined);
   assert.equal(config.assets.binding, 'ASSETS');
-  assert.deepEqual(config.assets.run_worker_first, ['/.well-known/windshare-network', '/get-wind.sh', '/downloads/*']);
+  assert.deepEqual(config.assets.run_worker_first, ['/.well-known/windshare-network', '/get-wind.sh', '/downloads/*', '!/downloads/manifest.json']);
 });
 test('frontend rejects existing relay storage and unrelated Workers before upload', async () => {
   for (const settings of [{ bindings: [{ type: 'durable_object_namespace' }] }, { bindings: [] }]) {
@@ -94,11 +97,13 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest/windshare-v0.1.3-windows-amd64.zip'), env)).status, 404);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/https:%2F%2Fevil'), env)).status, 404);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/windshare-v0.1.3-windows-amd64.zip', { method: 'POST' }), env)).status, 405);
-  // Missing /get-wind.sh or /downloads/latest must not fall back to SPA HTML.
+  // Missing /get-wind.sh, /downloads/latest, or /downloads/manifest.json must not fall back to SPA HTML.
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/get-wind.sh'), env)).status, 404);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest'), env)).status, 404);
+  assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/manifest.json'), env)).status, 404);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/get-wind.sh', { method: 'POST' }), env)).status, 405);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest', { method: 'POST' }), env)).status, 405);
+  assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/manifest.json', { method: 'POST' }), env)).status, 405);
 
   const hostedEnv = {
     ASSETS: {
@@ -117,6 +122,11 @@ test('frontend serves assets, refuses absent directory and redirects only versio
           });
         }
         if (pathname === '/downloads/latest') return new Response('v0.1.8\n', { headers: { 'Content-Type': 'application/octet-stream' } });
+        if (pathname === '/downloads/manifest.json') {
+          return new Response('{"version":"v0.1.8","files":["windshare-v0.1.8-windows-amd64.zip"]}\n', {
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         return new Response('page', { headers: { 'Content-Type': 'text/html' } });
       },
     },
@@ -158,6 +168,19 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   const headLatest = await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest', { method: 'HEAD' }), hostedEnv);
   assert.equal(headLatest.status, 200);
   assert.equal(await headLatest.text(), '');
+
+  const manifestRes = await worker.fetch(new Request('https://ws.ourworld.top/downloads/manifest.json', {
+    headers: { 'If-None-Match': '"abc"', Range: 'bytes=0-10' },
+  }), hostedEnv);
+  assert.equal(manifestRes.status, 200);
+  assert.equal(manifestRes.headers.get('Content-Type'), 'application/json; charset=utf-8');
+  assert.equal(manifestRes.headers.get('Cache-Control'), 'public, max-age=60');
+  assert.equal(manifestRes.headers.get('X-Content-Type-Options'), 'nosniff');
+  assert.deepEqual(await manifestRes.json(), { version: 'v0.1.8', files: ['windshare-v0.1.8-windows-amd64.zip'] });
+
+  const headManifest = await worker.fetch(new Request('https://ws.ourworld.top/downloads/manifest.json', { method: 'HEAD' }), hostedEnv);
+  assert.equal(headManifest.status, 200);
+  assert.equal(await headManifest.text(), '');
 
   // Fail loudly if the bundled installer script is missing its origin placeholder (both GET and HEAD).
   const errors = [];
@@ -609,4 +632,42 @@ test('oversized KV payloads are rejected without pinning isolate memory and reco
   current = invalidSmall;
   assert.equal(await (await serveDirectory(request, env)).text(), baseline);
   assert.equal(encodedCount(invalidSmall), smallFirstCalls * 5);
+});
+
+test('release downloads metadata generator filters client packages from SHA256SUMS', async () => {
+  const sha = 'a'.repeat(64);
+  const checksums = [
+    `${sha}  windshare-v0.1.9-source.zip`,
+    `${sha}  wsrelay-v0.1.9-linux-amd64.tar.gz`,
+    `${sha}  windshare-v0.1.9-windows-amd64.zip`,
+    `${sha}  windshare-v0.1.9-darwin-arm64.tar.gz`,
+    `${sha}  windshare-desktop-v0.1.9-darwin-arm64.dmg`,
+  ].join('\n') + '\n';
+
+  const manifest = buildDownloadsManifest('v0.1.9', checksums);
+  assert.deepEqual(manifest, {
+    version: 'v0.1.9',
+    files: [
+      'windshare-desktop-v0.1.9-darwin-arm64.dmg',
+      'windshare-v0.1.9-darwin-arm64.tar.gz',
+      'windshare-v0.1.9-windows-amd64.zip',
+    ],
+  });
+
+  assert.throws(() => buildDownloadsManifest('v01.0.0', checksums), /Invalid release version/);
+  assert.throws(() => buildDownloadsManifest('v0.1.9', `${sha}  windshare-v0.1.9-source.zip\n`), /No client download assets/);
+  assert.throws(() => buildDownloadsManifest('v0.1.9', 'not-a-checksum-line\n'), /Unrecognized SHA256SUMS/);
+  assert.throws(() => buildDownloadsManifest('v0.1.9', `${sha}  ../escape.zip\n`), /Unsafe filename/);
+
+  const tmp = mkdtempSync(join(tmpdir(), 'windshare-cf-downloads-'));
+  try {
+    const sumsPath = join(tmp, 'SHA256SUMS');
+    const outDir = join(tmp, 'out');
+    writeFileSync(sumsPath, checksums, 'utf8');
+    await writeCloudflareDownloadsMetadata({ version: 'v0.1.9', checksumsPath: sumsPath, outDir });
+    assert.equal(readFileSync(join(outDir, 'latest'), 'utf8'), 'v0.1.9\n');
+    assert.deepEqual(JSON.parse(readFileSync(join(outDir, 'manifest.json'), 'utf8')), manifest);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

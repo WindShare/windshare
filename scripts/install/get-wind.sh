@@ -16,6 +16,10 @@ ARCHIVE_SPEED_LIMIT_BPS="1024"
 REPO="${WINDSHARE_REPO:-WindShare/windshare}"
 VERSION="${WINDSHARE_VERSION:-}"
 INSTALL_DIR="${WINDSHARE_INSTALL_DIR:-}"
+DOWNLOAD_BASE_EXPLICIT="0"
+if [ -n "${WINDSHARE_DOWNLOAD_BASE:-}" ]; then
+  DOWNLOAD_BASE_EXPLICIT="1"
+fi
 DOWNLOAD_BASE="${WINDSHARE_DOWNLOAD_BASE:-$DEFAULT_DOWNLOAD_BASE}"
 LATEST_URL="${WINDSHARE_LATEST_URL:-}"
 NO_MODIFY_PATH="${WINDSHARE_NO_MODIFY_PATH:-0}"
@@ -51,6 +55,7 @@ while [ "$#" -gt 0 ]; do
     --base-url)
       [ "$#" -ge 2 ] || fail "--base-url requires a value"
       DOWNLOAD_BASE="$2"
+      DOWNLOAD_BASE_EXPLICIT="1"
       shift 2
       ;;
     --no-modify-path)
@@ -171,13 +176,8 @@ resolve_latest_from_mirror() {
   return 1
 }
 
-resolve_latest_version() {
-  if [ -n "$DOWNLOAD_BASE" ] && [ -z "$LATEST_URL" ]; then
-    if mirrored="$(resolve_latest_from_mirror "$DOWNLOAD_BASE")"; then
-      printf '%s\n' "$mirrored"
-      return 0
-    fi
-  fi
+resolve_latest_from_probe() {
+  mirror_hint_base="${1:-}"
   if [ -n "$LATEST_URL" ]; then
     probe_url="$LATEST_URL"
   else
@@ -185,8 +185,8 @@ resolve_latest_version() {
     probe_url="https://github.com/${REPO}/releases/latest"
   fi
   effective_url="$(curl -fsSL --connect-timeout "$CONNECT_TIMEOUT_SECS" --max-time "$PROBE_MAX_TIME_SECS" -o /dev/null -w '%{url_effective}' "$probe_url")" || {
-    if [ -n "$DOWNLOAD_BASE" ]; then
-      fail "could not resolve latest release from ${DOWNLOAD_BASE%/}/latest or $probe_url; pass --version vX.Y.Z when using a mirror"
+    if [ -n "$mirror_hint_base" ]; then
+      fail "could not resolve latest release from ${mirror_hint_base%/}/latest or $probe_url; pass --version vX.Y.Z when using a mirror"
     fi
     fail "could not resolve latest release from $probe_url"
   }
@@ -233,7 +233,22 @@ OS="$(detect_os)"
 ARCH="$(detect_arch "$OS")"
 
 if [ -z "$VERSION" ]; then
-  VERSION="$(resolve_latest_version)"
+  if [ -n "$DOWNLOAD_BASE" ] && [ -z "$LATEST_URL" ]; then
+    if mirrored="$(resolve_latest_from_mirror "$DOWNLOAD_BASE")"; then
+      VERSION="$mirrored"
+    else
+      mirror_hint="$DOWNLOAD_BASE"
+      if [ "$DOWNLOAD_BASE_EXPLICIT" = "0" ]; then
+        # Hosted copies fall back to GitHub Releases for both version and archive
+        # when a freshly provisioned mirror has not published /downloads/latest yet.
+        printf 'get-wind: warning: %s/latest unavailable; falling back to GitHub Releases\n' "${DOWNLOAD_BASE%/}" >&2
+        DOWNLOAD_BASE=""
+      fi
+      VERSION="$(resolve_latest_from_probe "$mirror_hint")"
+    fi
+  else
+    VERSION="$(resolve_latest_from_probe "$DOWNLOAD_BASE")"
+  fi
 else
   validate_version "$VERSION"
 fi

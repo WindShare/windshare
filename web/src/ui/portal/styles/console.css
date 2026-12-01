@@ -82,6 +82,14 @@
 .portal-client-resources { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 16px; margin-top: -10px; }
 .portal-client-resources .portal-text-link { gap: 6px; min-height: 44px; font-size: 11px; }
 .portal-client-downloads > .portal-privacy-note { justify-content: flex-start; padding-top: 12px; margin-top: -10px; border-top: 1px solid var(--portal-border-soft); }
+.portal-download-skeleton-cta { min-height: 50px; width: 100%; border: 1px solid var(--portal-border); border-radius: 8px; background: var(--portal-wash); box-sizing: border-box; }
+.portal-skeleton-bar { display: inline-block; border-radius: 5px; background: var(--portal-wash); }
+.portal-skeleton-version { width: 44px; height: 14px; }
+.portal-skeleton-label { width: 92px; height: 15px; }
+.portal-skeleton-chip { width: 54px; height: 30px; border-radius: 6px; }
+.portal-client-downloads[aria-busy="true"] .portal-download-skeleton-cta,
+.portal-client-downloads[aria-busy="true"] .portal-skeleton-bar { animation: portal-skeleton-pulse 1.4s ease-in-out infinite; }
+@keyframes portal-skeleton-pulse { 0%, 100% { opacity: .85; } 50% { opacity: .45; } }
 
 @media (max-width: 420px) {
   .portal-client-platform-group { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px; }

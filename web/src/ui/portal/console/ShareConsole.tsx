@@ -1,11 +1,17 @@
-import type { KeyboardEvent } from 'react'
+import { useEffect, type KeyboardEvent } from 'react'
 import type { PortalCommands } from '../commands'
 import { PortalIcon } from '../PortalIcon'
 import { usePortalCopy } from '../locales/use-portal-copy'
 import { ReceiveForm } from './ReceiveForm'
 import { ClientDownloads } from './ClientDownloads'
 import { ShareGuide } from './ShareGuide'
+import { prefetchOfficialDownloads } from './official-downloads'
+import { buildQuickInstallCommand, detectVisitorEnvironment } from './release-downloads'
 import { CONSOLE_TABS, type PortalTab } from './tabs'
+
+function tabNeedsReleaseManifest(tab: PortalTab, hasUnixQuickInstall: boolean): boolean {
+  return tab === 'download' || (tab === 'cli' && !hasUnixQuickInstall)
+}
 
 export function ShareConsole({ controller, activeTab, onTabChange }: {
   readonly controller: PortalCommands
@@ -13,6 +19,17 @@ export function ShareConsole({ controller, activeTab, onTabChange }: {
   readonly onTabChange: (tab: PortalTab) => void
 }) {
   const t = usePortalCopy()
+  const hasUnixQuickInstall = buildQuickInstallCommand(detectVisitorEnvironment()) !== undefined
+
+  // Defer fetching /downloads/manifest.json until the visitor actually intends to
+  // inspect downloads (or CLI downloads on Windows) so homepage receive traffic
+  // makes zero extra requests and consumes zero Cloudflare Worker invocations.
+  useEffect(() => {
+    if (tabNeedsReleaseManifest(activeTab, hasUnixQuickInstall)) {
+      prefetchOfficialDownloads()
+    }
+  }, [activeTab, hasUnixQuickInstall])
+
   const navigateTabs = (event: KeyboardEvent<HTMLDivElement>) => {
     const index = CONSOLE_TABS.findIndex(tab => tab.id === activeTab)
     const last = CONSOLE_TABS.length - 1
@@ -29,12 +46,18 @@ export function ShareConsole({ controller, activeTab, onTabChange }: {
   return (
     <div className="portal-console-card" id="cli">
       <div className="portal-console-tabs" role="tablist" aria-label={t.consoleLabel} onKeyDown={navigateTabs}>
-        {CONSOLE_TABS.map(tab => <button key={tab.id} type="button" role="tab"
-          id={`portal-tab-${tab.id}`} aria-controls={`portal-panel-${tab.id}`}
-          aria-selected={activeTab === tab.id} tabIndex={activeTab === tab.id ? 0 : -1}
-          className="portal-tab-btn" onClick={() => onTabChange(tab.id)}>
-          <PortalIcon name={tab.icon} size={17} /><span>{t[tab.label]}</span>
-        </button>)}
+        {CONSOLE_TABS.map(tab => {
+          const prefetch = tabNeedsReleaseManifest(tab.id, hasUnixQuickInstall)
+            ? prefetchOfficialDownloads
+            : undefined
+          return <button key={tab.id} type="button" role="tab"
+            id={`portal-tab-${tab.id}`} aria-controls={`portal-panel-${tab.id}`}
+            aria-selected={activeTab === tab.id} tabIndex={activeTab === tab.id ? 0 : -1}
+            className="portal-tab-btn" onClick={() => onTabChange(tab.id)}
+            onPointerEnter={prefetch} onFocus={prefetch}>
+            <PortalIcon name={tab.icon} size={17} /><span>{t[tab.label]}</span>
+          </button>
+        })}
       </div>
       <div className="portal-console-panels">
         {CONSOLE_TABS.map(tab => <div key={tab.id} role="tabpanel" className="portal-tab-panel"
