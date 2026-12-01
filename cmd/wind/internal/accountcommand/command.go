@@ -5,7 +5,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -171,35 +170,45 @@ func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
 
 func (runner Runner) Execute(ctx context.Context, request Request) command.ExitCode {
 	if runner.Service == nil {
-		command.WriteLines(runner.Output, account.ErrNotConfigured.Error())
+		runner.writeLines(account.ErrNotConfigured.Error())
 		return command.ExitFailure
 	}
 	if request.action == "status" && request.jsonOutput {
 		snapshot, _ := runner.Service.Snapshot()
-		if err := json.NewEncoder(runner.JSONOutput).Encode(snapshot); err != nil {
+		if err := command.WriteJSON(runner.JSONOutput, snapshot); err != nil {
+			runner.writeLinef("account status: %v", err)
 			return command.ExitFailure
 		}
 		return command.ExitOK
 	}
 	if err := runner.execute(ctx, request); err != nil {
 		if usage, ok := errors.AsType[usageError](err); ok {
-			command.WriteLines(runner.Output, usage.message)
+			runner.writeLines(usage.message)
 			return command.ExitUsage
 		}
-		command.WriteLines(runner.Output, "Account: "+err.Error())
+		runner.writeLines("Account: " + err.Error())
 		return command.ExitFailure
 	}
 	snapshot, _ := runner.Service.Snapshot()
 	if request.action == "verify" {
-		command.WriteLines(runner.Output, "Account setup complete.")
+		runner.writeLines("Account setup complete.")
 	} else {
-		command.WriteLines(runner.Output, Describe(snapshot))
+		runner.writeLines(Describe(snapshot))
 	}
 	if identity := IdentityLines(snapshot); len(identity) > 0 {
-		command.WriteLines(runner.Output, identity...)
+		runner.writeLines(identity...)
 	}
 	return command.ExitOK
 }
+
+func (runner Runner) writeLines(records ...string) {
+	command.WriteLines(runner.Output, records...)
+}
+
+func (runner Runner) writeLinef(format string, args ...any) {
+	command.WriteLinef(runner.Output, format, args...)
+}
+
 func (runner Runner) execute(ctx context.Context, request Request) error {
 	switch request.action {
 	case "register":
@@ -228,7 +237,7 @@ func (runner Runner) execute(ctx context.Context, request Request) error {
 }
 
 func (runner Runner) register(ctx context.Context) error {
-	runner.Output.WriteLines("Creating your account…")
+	runner.writeLines("Creating your account…")
 	done := make(chan error, 1)
 	go func() { done <- runner.Service.Register(ctx) }()
 	// A redirected terminal should get a few useful milestones, even on slow devices.
@@ -237,7 +246,7 @@ func (runner Runner) register(ctx context.Context) error {
 	for {
 		value, changed := runner.Service.Snapshot()
 		if step := value.RegistrationPermille / milestone; value.State == account.Registering && step > previous {
-			runner.Output.WriteLines(Describe(value))
+			runner.writeLines(Describe(value))
 			previous = step
 		}
 		select {
@@ -287,6 +296,9 @@ func (runner Runner) revoke(ctx context.Context, credential [16]byte) error {
 
 func (runner Runner) password(ctx context.Context, stdin bool) (string, error) {
 	if stdin {
+		if runner.Input == nil {
+			return "", errors.New("standard input is unavailable")
+		}
 		text, err := commandinput.ReadLine(ctx, bufio.NewReader(io.LimitReader(runner.Input, 258)))
 		if err != nil && !errors.Is(err, io.EOF) {
 			return "", err
@@ -297,7 +309,7 @@ func (runner Runner) password(ctx context.Context, stdin bool) (string, error) {
 	if !ok || !term.IsTerminal(int(input.Fd())) {
 		return "", usageError{message: "Account: use --password-stdin when input is redirected"}
 	}
-	runner.Output.WriteLines("Password:")
+	runner.writeLines("Password:")
 	secret, err := commandinput.Read(ctx, func() ([]byte, error) { return term.ReadPassword(int(input.Fd())) })
 	defer clear(secret)
 	if err != nil {
@@ -306,7 +318,7 @@ func (runner Runner) password(ctx context.Context, stdin bool) (string, error) {
 	return string(secret), nil
 }
 func (runner Runner) refresh(ctx context.Context) error {
-	runner.Output.WriteLines(Describe(account.Snapshot{State: account.Refreshing}))
+	runner.writeLines(Describe(account.Snapshot{State: account.Refreshing}))
 	outcome, err := runner.Service.RefreshOnce(ctx)
 	if err != nil {
 		return err

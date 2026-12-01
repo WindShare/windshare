@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -68,7 +69,7 @@ func TestCommandsKeepReadingPreferenceAndMutationIndependent(t *testing.T) {
 		{"setup", nil, 0, 0, 0, false, 0, command.ExitUsage},
 	} {
 		service := &fakeService{supportsSetup: true, operation: platformsetup.Operation{State: platformsetup.RulesApplied}}
-		runner := Runner{Service: service, Output: &recordedLines{}, Interactive: func() bool { return true }}
+		runner := Runner{Service: service, Output: &recordedLines{}, JSONOutput: io.Discard, Interactive: func() bool { return true }}
 		code := runner.Run(t.Context(), test.command, test.args)
 		if code != test.code || service.checks != test.checks || service.setups != test.setups || service.skips != test.skips || service.elevation != test.elevation || service.action != test.action {
 			t.Fatalf("%s %v: code=%d, service=%+v", test.command, test.args, code, service)
@@ -154,4 +155,82 @@ func TestNetworkCommandReportsActionableParseDiagnostics(t *testing.T) {
 			}
 		})
 	}
+}
+
+type failingWriter struct {
+	err error
+}
+
+func (writer failingWriter) Write([]byte) (int, error) {
+	return 0, writer.err
+}
+
+func TestNetworkJSONFailsClosedOnUnavailableOrFailingOutput(t *testing.T) {
+	t.Run("nil JSONOutput fails before inspecting or mutating service", func(t *testing.T) {
+		for _, tc := range []struct {
+			cmd  string
+			args []string
+			want string
+		}{
+			{"doctor", []string{"network", "--json"}, "doctor network: output writer is unavailable"},
+			{"setup", []string{"network", "--json"}, "setup network: output writer is unavailable"},
+			{"setup", []string{"network", "--skip", "--json"}, "setup network: output writer is unavailable"},
+		} {
+			t.Run(tc.cmd+"/"+strings.Join(tc.args, "_"), func(t *testing.T) {
+				var human recordedLines
+				service := &fakeService{supportsSetup: true, operation: platformsetup.Operation{State: platformsetup.RulesApplied}}
+				runner := Runner{Service: service, Output: &human}
+				if code := runner.Run(t.Context(), tc.cmd, tc.args); code != command.ExitFailure {
+					t.Fatalf("code=%d want=%d output=%q", code, command.ExitFailure, human)
+				}
+				if service.checks != 0 || service.setups != 0 || service.skips != 0 {
+					t.Fatalf("service was invoked despite nil JSONOutput: %+v", service)
+				}
+				if !strings.Contains(strings.Join(human, "\n"), tc.want) {
+					t.Fatalf("output=%q want=%q", human, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("write failure surfaces diagnostic and exits with failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			cmd  string
+			args []string
+			want string
+		}{
+			{"doctor", []string{"network", "--json"}, "doctor network: write output: broken pipe"},
+			{"setup", []string{"network", "--json"}, "setup network: write output: broken pipe"},
+			{"setup", []string{"network", "--skip", "--json"}, "setup network: write output: broken pipe"},
+		} {
+			t.Run(tc.cmd+"/"+strings.Join(tc.args, "_"), func(t *testing.T) {
+				var human recordedLines
+				service := &fakeService{supportsSetup: true, operation: platformsetup.Operation{State: platformsetup.RulesApplied}}
+				runner := Runner{
+					Service:    service,
+					Output:     &human,
+					JSONOutput: failingWriter{err: errors.New("broken pipe")},
+				}
+				if code := runner.Run(t.Context(), tc.cmd, tc.args); code != command.ExitFailure {
+					t.Fatalf("code=%d want=%d output=%q", code, command.ExitFailure, human)
+				}
+				if !strings.Contains(strings.Join(human, "\n"), tc.want) {
+					t.Fatalf("output=%q want=%q", human, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("skip JSON preserves wire shape", func(t *testing.T) {
+		var human recordedLines
+		var machine bytes.Buffer
+		service := &fakeService{}
+		runner := Runner{Service: service, Output: &human, JSONOutput: &machine}
+		if code := runner.Run(t.Context(), "setup", []string{"network", "--skip", "--json"}); code != command.ExitOK {
+			t.Fatalf("code=%d human=%q", code, human)
+		}
+		if got, want := machine.String(), "{\"choice\":\"skip\"}\n"; got != want || len(human) != 0 {
+			t.Fatalf("machine=%q want=%q human=%q", got, want, human)
+		}
+	})
 }

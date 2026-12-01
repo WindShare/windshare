@@ -19,6 +19,10 @@ type jsonRule struct {
 	Restrictions string `json:"restrictions,omitempty"`
 }
 
+type jsonSkipChoice struct {
+	Choice string `json:"choice"`
+}
+
 type jsonReport struct {
 	Scope                string                   `json:"scope"`
 	Executable           string                   `json:"executable"`

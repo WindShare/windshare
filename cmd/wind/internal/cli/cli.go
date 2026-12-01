@@ -208,12 +208,8 @@ func (a *App) runVersion(args []string) int {
 		a.writeCompleteLine("version: %v", err)
 		return command.ParseExitCode(err).Int()
 	}
-	if a.Stdout == nil {
-		a.writeCompleteLine("version: output writer is unavailable")
-		return ExitFailure
-	}
-	if _, err := fmt.Fprintln(a.Stdout, a.resolveBuildInfo().FormatLine(command.Name)); err != nil {
-		a.writeCompleteLine("version: write output: %v", err)
+	if err := command.WriteOutputLine(a.Stdout, a.resolveBuildInfo().FormatLine(command.Name)); err != nil {
+		a.writeCompleteLine("version: %v", err)
 		return ExitFailure
 	}
 	return ExitOK

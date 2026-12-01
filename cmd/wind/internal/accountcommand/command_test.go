@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -325,4 +326,110 @@ func TestAccountStatusAndErrors(t *testing.T) {
 	if code := storageRunner.Run(context.Background(), []string{"register"}); code != command.ExitFailure || !strings.Contains(output.String(), "local account file is unreadable or invalid") {
 		t.Fatalf("storage register returned %d output=%q", code, output.String())
 	}
+}
+
+type failingJSONWriter struct {
+	err error
+}
+
+func (writer failingJSONWriter) Write([]byte) (int, error) {
+	return 0, writer.err
+}
+
+type shortJSONWriter struct{}
+
+func (shortJSONWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return len(p) - 1, nil
+}
+
+func TestAccountStatusJSONFailsClosedOnUnavailableOrFailingOutput(t *testing.T) {
+	service := &commandService{value: account.Snapshot{State: account.Ready, Account: "account"}}
+
+	t.Run("nil JSONOutput fails cleanly with diagnostic", func(t *testing.T) {
+		output := &lines{}
+		runner := Runner{Service: service, Output: output}
+		if code := runner.Run(t.Context(), []string{"status", "--json"}); code != command.ExitFailure {
+			t.Fatalf("status --json with nil JSONOutput returned %d, want %d", code, command.ExitFailure)
+		}
+		if !strings.Contains(output.String(), "account status: output writer is unavailable") {
+			t.Fatalf("missing unavailable diagnostic: %q", output.String())
+		}
+	})
+
+	t.Run("nil JSONOutput and nil Output do not panic", func(t *testing.T) {
+		runner := Runner{Service: service}
+		if code := runner.Run(t.Context(), []string{"status", "--json"}); code != command.ExitFailure {
+			t.Fatalf("status --json with nil streams returned %d, want %d", code, command.ExitFailure)
+		}
+	})
+
+	t.Run("write failure surfaces diagnostic on Output", func(t *testing.T) {
+		output := &lines{}
+		runner := Runner{
+			Service:    service,
+			Output:     output,
+			JSONOutput: failingJSONWriter{err: errors.New("broken pipe")},
+		}
+		if code := runner.Run(t.Context(), []string{"status", "--json"}); code != command.ExitFailure {
+			t.Fatalf("status --json write failure returned %d, want %d", code, command.ExitFailure)
+		}
+		if !strings.Contains(output.String(), "account status: write output: broken pipe") {
+			t.Fatalf("missing write failure diagnostic: %q", output.String())
+		}
+	})
+
+	t.Run("short write fails closed with diagnostic", func(t *testing.T) {
+		output := &lines{}
+		runner := Runner{
+			Service:    service,
+			Output:     output,
+			JSONOutput: shortJSONWriter{},
+		}
+		if code := runner.Run(t.Context(), []string{"status", "--json"}); code != command.ExitFailure {
+			t.Fatalf("status --json short write returned %d, want %d", code, command.ExitFailure)
+		}
+		if !strings.Contains(output.String(), io.ErrShortWrite.Error()) {
+			t.Fatalf("missing short write diagnostic: %q", output.String())
+		}
+	})
+}
+
+func TestAccountCommandsTolerateNilOutputAndUnavailableStdin(t *testing.T) {
+	t.Run("register milestone and refresh tolerate nil Output", func(t *testing.T) {
+		registerService := &commandService{
+			value: account.Snapshot{State: account.Registering, RegistrationPermille: 200},
+		}
+		if code := (Runner{Service: registerService}).Run(t.Context(), []string{"register"}); code != command.ExitOK || registerService.action != "register" {
+			t.Fatalf("register with nil Output returned %d action=%q", code, registerService.action)
+		}
+
+		refreshService := &commandService{
+			value: account.Snapshot{State: account.Ready},
+			refresh: func(context.Context) (account.RefreshOutcome, error) {
+				return account.RefreshSucceeded, nil
+			},
+		}
+		if code := (Runner{Service: refreshService}).Run(t.Context(), []string{"refresh"}); code != command.ExitOK || refreshService.action != "refresh" {
+			t.Fatalf("refresh with nil Output returned %d action=%q", code, refreshService.action)
+		}
+	})
+
+	t.Run("password-stdin fails cleanly when Input is nil", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"login", "alice", "--password-stdin"},
+			{"password", "alice", "--password-stdin"},
+		} {
+			service := &commandService{value: account.Snapshot{State: account.Ready, Account: "active-account"}}
+			output := &lines{}
+			if code := (Runner{Service: service, Output: output}).Run(t.Context(), args); code != command.ExitFailure || service.action != "" {
+				t.Fatalf("%v with nil Input returned %d action=%q output=%q", args, code, service.action, output.String())
+			}
+			if !strings.Contains(output.String(), "standard input is unavailable") {
+				t.Fatalf("%v missing stdin diagnostic: %q", args, output.String())
+			}
+		}
+	})
 }

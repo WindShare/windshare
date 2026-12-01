@@ -1,8 +1,13 @@
-// Package command provides the shared identity, exit-code contract, and
-// interleaved flag-parsing primitives used by wind and its subcommands.
+// Package command provides the shared identity, exit-code contract, output
+// stream primitives, and interleaved flag-parsing used by wind subcommands.
 package command
 
-import "fmt"
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+)
 
 // Name stays independent of os.Args[0] so help and diagnostics remain stable
 // when callers invoke the executable through an absolute path or a symlink.
@@ -43,6 +48,44 @@ func WriteLinef(output LineOutput, format string, args ...any) {
 	if output != nil {
 		output.WriteLines(fmt.Sprintf(format, args...))
 	}
+}
+
+// ErrOutputUnavailable reports that a command's required primary output stream
+// (such as stdout for version or --json deliverables) was not provided.
+var ErrOutputUnavailable = errors.New("output writer is unavailable")
+
+// WriteJSON encodes value as a single JSON record on dst. Unlike LineOutput
+// diagnostics, JSON output is a primary command deliverable and fails closed
+// when dst is nil or encoding/writing fails.
+func WriteJSON(dst io.Writer, value any) error {
+	if dst == nil {
+		return ErrOutputUnavailable
+	}
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("encode output: %w", err)
+	}
+	return writePrimaryBytes(dst, append(payload, '\n'))
+}
+
+// WriteOutputLine writes one complete primary output line to dst, failing
+// closed when dst is nil or the write fails.
+func WriteOutputLine(dst io.Writer, line string) error {
+	if dst == nil {
+		return ErrOutputUnavailable
+	}
+	return writePrimaryBytes(dst, []byte(line+"\n"))
+}
+
+func writePrimaryBytes(dst io.Writer, payload []byte) error {
+	written, err := dst.Write(payload)
+	if err == nil && written != len(payload) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return fmt.Errorf("write output: %w", err)
+	}
+	return nil
 }
 
 // IsHelpFlag reports whether token is a standard flag-style help spelling.

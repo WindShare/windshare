@@ -5,7 +5,6 @@ package networkcommand
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -53,36 +52,56 @@ func networkUsage(cmd string) string {
 }
 
 func (runner Runner) Run(ctx context.Context, cmd string, args []string) command.ExitCode {
-	if runner.JSONOutput == nil {
-		runner.JSONOutput = io.Discard
-	}
 	options, err := parseNetworkArgs(cmd, args)
 	if err != nil {
 		return runner.reportParseError(cmd, err)
+	}
+	// Fail before inspecting or mutating host state when a caller requested JSON
+	// without wiring a primary output stream.
+	if options.jsonOutput && runner.JSONOutput == nil {
+		runner.writeLine("%s network: %v", cmd, command.ErrOutputUnavailable)
+		return command.ExitFailure
 	}
 	if runner.Service == nil {
 		runner.Service = platformsetup.New()
 	}
 	if cmd == "doctor" {
-		report := runner.Service.Check(ctx)
-		runner.report(report, nil, options.jsonOutput)
-		if report.InspectionError != "" || report.PreferenceError != "" {
-			return command.ExitFailure
-		}
-		return command.ExitOK
+		return runner.runDoctor(ctx, options.jsonOutput)
 	}
 	if options.skip {
-		if err := runner.Service.Skip(); err != nil {
-			runner.writeLine("Network preference: %v", err)
-			return command.ExitFailure
-		}
-		if options.jsonOutput {
-			fmt.Fprintln(runner.JSONOutput, `{"choice":"skip"}`)
-		} else {
-			runner.writeLine("Network setup reminders disabled.")
-		}
+		return runner.runSkip(cmd, options.jsonOutput)
+	}
+	return runner.runSetup(ctx, cmd, options)
+}
+
+func (runner Runner) runDoctor(ctx context.Context, jsonOutput bool) command.ExitCode {
+	report := runner.Service.Check(ctx)
+	if err := runner.report("doctor", report, nil, jsonOutput); err != nil {
+		return command.ExitFailure
+	}
+	if report.InspectionError != "" || report.PreferenceError != "" {
+		return command.ExitFailure
+	}
+	return command.ExitOK
+}
+
+func (runner Runner) runSkip(cmd string, jsonOutput bool) command.ExitCode {
+	if err := runner.Service.Skip(); err != nil {
+		runner.writeLine("Network preference: %v", err)
+		return command.ExitFailure
+	}
+	if !jsonOutput {
+		runner.writeLine("Network setup reminders disabled.")
 		return command.ExitOK
 	}
+	if err := command.WriteJSON(runner.JSONOutput, jsonSkipChoice{Choice: "skip"}); err != nil {
+		runner.writeLine("%s network: %v", cmd, err)
+		return command.ExitFailure
+	}
+	return command.ExitOK
+}
+
+func (runner Runner) runSetup(ctx context.Context, cmd string, options networkOptions) command.ExitCode {
 	action := platformsetup.EnsureRules
 	if options.remove {
 		action = platformsetup.RemoveRules
@@ -101,7 +120,9 @@ func (runner Runner) Run(ctx context.Context, cmd string, args []string) command
 	// Elevation depends on the host's raw terminal handles, not its line sink.
 	allowElevation := !options.noninteractive && !options.jsonOutput && runner.Interactive != nil && runner.Interactive()
 	operation, report := runner.Service.Setup(ctx, action, allowElevation)
-	runner.report(report, &operation, options.jsonOutput)
+	if err := runner.report(cmd, report, &operation, options.jsonOutput); err != nil {
+		return command.ExitFailure
+	}
 	if !operation.Succeeded() || report.PreferenceError != "" {
 		return command.ExitFailure
 	}
@@ -195,10 +216,13 @@ func IsInteractive(input io.Reader, output io.Writer) bool {
 	return inputOK && outputOK && term.IsTerminal(int(in.Fd())) && term.IsTerminal(int(out.Fd()))
 }
 
-func (runner Runner) report(report platformsetup.Report, operation *platformsetup.Operation, jsonOutput bool) {
+func (runner Runner) report(cmd string, report platformsetup.Report, operation *platformsetup.Operation, jsonOutput bool) error {
 	if jsonOutput {
-		_ = json.NewEncoder(runner.JSONOutput).Encode(newJSONReport(report, operation))
-		return
+		if err := command.WriteJSON(runner.JSONOutput, newJSONReport(report, operation)); err != nil {
+			runner.writeLine("%s network: %v", cmd, err)
+			return err
+		}
+		return nil
 	}
 	if operation != nil {
 		runner.writeLine("Rule operation: %s%s", operation.State, parenthesized(operation.Detail))
@@ -219,6 +243,7 @@ func (runner Runner) report(report platformsetup.Report, operation *platformsetu
 	if report.SuggestSetup() {
 		runner.writeLine("Configure: %s setup network", command.Name)
 	}
+	return nil
 }
 
 func (runner Runner) writeLine(format string, args ...any) {
