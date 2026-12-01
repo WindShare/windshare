@@ -188,6 +188,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ $NODE_HOST =~ ^[a-zA-Z0-9.-]+$ && $NODE_USER =~ ^[a-z_][a-z0-9_-]*$ && $RELEASE_SHA =~ ^[0-9a-f]{40}$ ]]
+          [[ $GITHUB_RUN_ID =~ ^[0-9]+$ && $GITHUB_RUN_ATTEMPT =~ ^[0-9]+$ ]]
           install -d -m 0700 ~/.ssh
           printf '%s\n' "$NODE_KEY" > ~/.ssh/id_ed25519
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
@@ -195,6 +196,58 @@ jobs:
           sha256sum -c official-network.sha256
           read -r digest _ < official-network.sha256
           remote="/tmp/windshare-web-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz"
+          cleanup_remote() {
+            # Remove partial uploads or failed install archives so /tmp does not accumulate tarballs.
+            ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
+              "$NODE_USER@$NODE_HOST" "rm -f -- '$remote'" || true
+          }
+          trap cleanup_remote EXIT
           scp -o BatchMode=yes -o StrictHostKeyChecking=yes official-network.tar.gz "$NODE_USER@$NODE_HOST:$remote"
           ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$NODE_USER@$NODE_HOST" \
-            "sudo /usr/local/sbin/windshare-install-web '$remote' '$digest' '$RELEASE_SHA' && rm -f '$remote'"
+            "sudo /usr/local/sbin/windshare-install-web '$remote' '$digest' '$RELEASE_SHA'"
+      - name: Verify mainland frontend ingress
+        env:
+          NODE_ALIAS: ${{ matrix.node }}
+          NODE_HOST: ${{ secrets.SSH_HOST }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ $NODE_HOST =~ ^[a-zA-Z0-9.-]+$ && $RELEASE_VERSION =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          probe_dir=$(mktemp -d)
+          trap 'rm -rf -- "$probe_dir"' EXIT
+          probe() {
+            local path="$1"
+            local expected_ct="$2"
+            local headers="$probe_dir/headers"
+            local body="$probe_dir/body"
+            local status
+            status="$(curl -sS --connect-timeout 15 --max-time 30 --retry 2 --retry-delay 2 \
+              --connect-to "ws.ourworld.top:443:${NODE_HOST}:443" \
+              -D "$headers" -o "$body" -w '%{http_code}' "https://ws.ourworld.top${path}")"
+            if [[ "$status" != "200" ]]; then
+              echo "mainland ingress drift on ${path}: expected HTTP 200, got ${status}" >&2
+              cat "$headers" >&2
+              exit 1
+            fi
+            if [[ -n "$expected_ct" ]] && ! grep -qiE "^content-type:[[:space:]]*${expected_ct}" "$headers"; then
+              echo "mainland ingress drift on ${path}: unexpected Content-Type" >&2
+              cat "$headers" >&2
+              exit 1
+            fi
+          }
+          # Detect host-side Caddy or installer drift immediately instead of silently serving 404 or SPA HTML.
+          probe "/get-wind.sh" "text/plain"
+          grep -Fq 'DEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"' "$probe_dir/body" || {
+            echo "mainland ingress drift on /get-wind.sh: missing stamped download base" >&2
+            exit 1
+          }
+          probe "/downloads/latest" "text/plain"
+          latest="$(tr -d '\r\n' < "$probe_dir/body")"
+          if [[ "$latest" != "$RELEASE_VERSION" ]]; then
+            echo "mainland ingress drift on /downloads/latest: got '${latest}', expected '${RELEASE_VERSION}'" >&2
+            exit 1
+          fi
+          probe "/downloads/${RELEASE_VERSION}/SHA256SUMS" ""
+          test -s "$probe_dir/body"
+          probe "/.well-known/windshare-network" "application/json"
+          printf 'event=mainland_ingress_verified node=%s version=%s\n' "$NODE_ALIAS" "$RELEASE_VERSION"

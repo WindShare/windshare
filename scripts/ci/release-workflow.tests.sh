@@ -106,6 +106,13 @@ assert_contains "$official_network" 'test -f "official/downloads/$RELEASE_VERSIO
 assert_contains "$official_network" 'test -f web/dist/get-wind.sh'
 assert_contains "$official_network" 'test -f web/dist/downloads/latest'
 assert_not_contains "$official_network" 'official/downloads/latest'
+assert_contains "$official_network" 'trap cleanup_remote EXIT'
+assert_precedes "$official_network" 'Install the verified artifact' \
+  'Verify mainland frontend ingress'
+assert_contains "$official_network" 'probe "/get-wind.sh" "text/plain"'
+assert_contains "$official_network" 'probe "/downloads/latest" "text/plain"'
+assert_contains "$official_network" 'probe "/downloads/${RELEASE_VERSION}/SHA256SUMS" ""'
+assert_contains "$official_network" 'probe "/.well-known/windshare-network" "application/json"'
 assert_contains "$linux_gate" 'package|package-relay)'
 assert_contains "$weekly" 'release.ps1 -Version v0.0.0 -CommitSHA $env:GITHUB_SHA -NativeProfile windows-ntfs -Mode verify'
 [ "$(grep -Ec '^[[:space:]]+contents:[[:space:]]+write[[:space:]]*$' "$workflow")" -eq 1 ] ||
