@@ -107,7 +107,7 @@ func (r *jobRun) transferQueueWorker(
 		case transferQueueDirectoryFinalization:
 			err = r.finalizeIncrementalDirectory(ctx, item.admission)
 		default:
-			err = fault.DependencyContract(ErrOutputContract)
+			err = outputContractFault(ErrOutputContract)
 		}
 		if err != nil {
 			reportTransferWorkerFailure(workerErr, cancel, err)
@@ -419,17 +419,17 @@ func (discovery *incrementalDirectoryDiscovery) admitDirectory(
 	case ordinaryoutput.ArtifactTraverseOnly:
 		if materialized {
 			return DirectoryAdmission{}, MaterializedDirectoryClaim{}, false,
-				fault.DependencyContract(ErrOutputContract)
+				outputContractFault(ErrOutputContract)
 		}
 		return DirectoryAdmission{}, MaterializedDirectoryClaim{}, true, nil
 	case ordinaryoutput.ArtifactMaterialize:
 		if !materialized {
 			return DirectoryAdmission{}, MaterializedDirectoryClaim{}, false,
-				fault.DependencyContract(ErrOutputContract)
+				outputContractFault(ErrOutputContract)
 		}
 	default:
 		return DirectoryAdmission{}, MaterializedDirectoryClaim{}, false,
-			fault.DependencyContract(ErrOutputContract)
+			outputContractFault(ErrOutputContract)
 	}
 	admission, err := discovery.run.admitIncrementalDirectory(ctx, request)
 	if err == nil {
@@ -485,7 +485,7 @@ func (r *jobRun) recordSelectedProjectionRejection(
 	projection ordinaryoutput.ArtifactPathProjection,
 ) error {
 	if projection.Kind() != ordinaryoutput.ArtifactReject {
-		return fault.DependencyContract(ErrOutputContract)
+		return outputContractFault(ErrOutputContract)
 	}
 	switch projection.RejectReason() {
 	case ordinaryoutput.ArtifactRejectWrongKind,
@@ -500,7 +500,7 @@ func (r *jobRun) recordSelectedProjectionRejection(
 		r.job.progress.failDiscovery()
 		return nil
 	default:
-		return fault.DependencyContract(ErrOutputContract)
+		return outputContractFault(ErrOutputContract)
 	}
 }
 

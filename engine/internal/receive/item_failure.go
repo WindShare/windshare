@@ -136,13 +136,13 @@ func classifyFileFailure(item transfer.FileJobFailure, shareStopped, waitTimedOu
 	// Concrete settlement, source, output, or transfer faults outrank caller
 	// interruption so a real failure is never masked by cancellation.
 	if item.SettlementFault.Valid() {
-		return FileFailure{Path: item.Path, Kind: FileFailureOutput}
+		return FileFailure{Path: item.Path, Kind: classifyFileFault(item.SettlementFault)}
 	}
 	if item.Fault.SourceChanged() {
 		return FileFailure{Path: item.Path, Kind: FileFailureSourceChanged}
 	}
-	if item.Settlement.Kind() == transfer.FilePaused {
-		if kind, ok := attributePausedTransportTeardown(item.Fault, shareStopped, waitTimedOut); ok {
+	if canAttributeTransportTeardown(item) {
+		if kind, ok := attributeTransportTeardown(item.Fault, shareStopped, waitTimedOut); ok {
 			return FileFailure{Path: item.Path, Kind: kind}
 		}
 	}
@@ -165,7 +165,19 @@ func classifyFileFailure(item transfer.FileJobFailure, shareStopped, waitTimedOu
 	}
 }
 
-func attributePausedTransportTeardown(
+// Pre-transaction admission/lookup failures canceled by a concurrent discovery
+// transport fault carry a zero FileSettlement with no SettlementFailure. Both
+// those and verified FilePaused transactions inherit job-level stop/timeout
+// attribution, while definite FileFailed or failed settlement attempts stay
+// distinct.
+func canAttributeTransportTeardown(item transfer.FileJobFailure) bool {
+	if item.Settlement.Kind() == transfer.FilePaused {
+		return true
+	}
+	return item.Settlement.Kind() == 0 && item.SettlementFailure == nil
+}
+
+func attributeTransportTeardown(
 	value transferfault.Fault,
 	shareStopped, waitTimedOut bool,
 ) (FileFailureKind, bool) {

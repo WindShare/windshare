@@ -155,6 +155,12 @@ func TestClassifyFileFailurePrecedenceAndAttribution(t *testing.T) {
 			want:         FileFailure{Path: "a", Kind: FileFailureOutput},
 		},
 		{
+			name:         "non-output settlement fault classifies by fault domain",
+			item:         transfer.FileJobFailure{Path: "a", Fault: driftFault, Settlement: paused, SettlementFault: dependencyContract},
+			shareStopped: true,
+			want:         FileFailure{Path: "a", Kind: FileFailureTransfer},
+		},
+		{
 			name:         "source revision changed outranks stop and interruption",
 			item:         transfer.FileJobFailure{Path: "a", Fault: driftFault, Settlement: paused, Interruption: transfer.TransferInterruptionCanceled},
 			shareStopped: true,
@@ -177,6 +183,24 @@ func TestClassifyFileFailurePrecedenceAndAttribution(t *testing.T) {
 			item:         transfer.FileJobFailure{Path: "a", Fault: outputPauseTransport, Settlement: paused},
 			shareStopped: true,
 			want:         FileFailure{Path: "a", Kind: FileFailureShareStopped},
+		},
+		{
+			name:         "stopped share attributes pre-transaction transport interruption",
+			item:         transfer.FileJobFailure{Path: "a", Stage: transfer.FailureFileOutput, Fault: terminalTransport},
+			shareStopped: true,
+			want:         FileFailure{Path: "a", Kind: FileFailureShareStopped},
+		},
+		{
+			name:         "stopped share attributes pre-transaction output-pause transport exhaustion",
+			item:         transfer.FileJobFailure{Path: "a", Stage: transfer.FailureFileOutput, Fault: outputPauseTransport},
+			shareStopped: true,
+			want:         FileFailure{Path: "a", Kind: FileFailureShareStopped},
+		},
+		{
+			name:         "stopped share does not relabel unsettled pause failure",
+			item:         transfer.FileJobFailure{Path: "a", Fault: terminalTransport, SettlementFailure: context.DeadlineExceeded},
+			shareStopped: true,
+			want:         FileFailure{Path: "a", Kind: FileFailureTransfer},
 		},
 		{
 			name:         "stopped share does not attribute file-local session transport",
@@ -213,6 +237,18 @@ func TestClassifyFileFailurePrecedenceAndAttribution(t *testing.T) {
 			item:         transfer.FileJobFailure{Path: "a", Fault: terminalTransport, Settlement: paused},
 			waitTimedOut: true,
 			want:         FileFailure{Path: "a", Kind: FileFailureTimedOut},
+		},
+		{
+			name:         "wait timeout attributes pre-transaction session-terminal transport interruption",
+			item:         transfer.FileJobFailure{Path: "a", Stage: transfer.FailureFileOutput, Fault: terminalTransport},
+			waitTimedOut: true,
+			want:         FileFailure{Path: "a", Kind: FileFailureTimedOut},
+		},
+		{
+			name:         "wait timeout does not relabel unsettled pause failure",
+			item:         transfer.FileJobFailure{Path: "a", Fault: terminalTransport, SettlementFailure: context.DeadlineExceeded},
+			waitTimedOut: true,
+			want:         FileFailure{Path: "a", Kind: FileFailureTransfer},
 		},
 		{
 			name:         "wait timeout does not attribute output-pause transport",

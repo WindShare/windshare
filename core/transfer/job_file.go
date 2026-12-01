@@ -51,7 +51,7 @@ func (r *jobRun) transferFileAttempt(
 		opened.Descriptor, r.output.SessionID(), plan.parent,
 	)
 	if err != nil || file.ArtifactPath() != plan.artifactPath || file.ExpectedSize() != plan.expectedSize {
-		return nil, r.rejectUnstartedFile(ctx, plan, opened, fault.DependencyContract(errors.Join(ErrOutputContract, err)))
+		return nil, r.rejectUnstartedFile(ctx, plan, opened, outputContractFault(errors.Join(ErrOutputContract, err)))
 	}
 	target := file.Target()
 	start, err := r.output.BeginFile(ctx, file)
