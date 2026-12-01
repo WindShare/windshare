@@ -333,6 +333,117 @@ fn graceful_disable_and_remove_succeed_after_fresh_zero_resident_heartbeat() {
 }
 
 #[test]
+fn retired_usage_enforces_strict_cursor_without_touching_accounts() {
+    use super::super::observability::{capture_events, events_named};
+
+    let mut auth = fixture();
+    let admin = auth
+        .initialize("init", "init", "operator", "reasonable password")
+        .unwrap();
+    let (release, signer, history) = directory();
+    Publication::bootstrap(&mut auth.store, &release, &[&history]).unwrap();
+    let signing_key = SigningKey::from_bytes(&[19; 32]);
+    let mut node_spec: Spec = serde_json::from_value(spec("retired-cursor", 19)).unwrap();
+    node_spec.node_key = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
+    let node = auth.enroll(&admin, node_spec.clone(), &signer).unwrap();
+    let session = auth.register("source", registration(19)).unwrap();
+    let day = auth.environment.now / DAY_SECONDS;
+
+    let first = usage_batch(&auth, &signing_key, session.account, 1, 1, day, 64);
+    assert_eq!(
+        reply(&mut auth, &first),
+        ReportResult::UsageReceived {
+            acknowledged_seq: 1,
+        }
+    );
+    auth.manage(
+        &admin,
+        &command(&node, Action::Disable { early_cutoff: true }),
+        &signer,
+    )
+    .unwrap();
+    let disabled = auth.node_by_key(&admin, &node.key).unwrap().node;
+    auth.manage(
+        &admin,
+        &command(&disabled, Action::Remove { early_cutoff: true }),
+        &signer,
+    )
+    .unwrap();
+
+    let writes_before = auth.store.put_count;
+    auth.store.reset_reads();
+
+    // Gap must be rejected without advancing cursor or issuing a signed ack ahead of storage.
+    let gap = usage_batch(&auth, &signing_key, session.account, 2, 3, day, 64);
+    let gap_events = capture_events(|| assert_invalid(auth.usage(&gap)));
+    let gap_rejected = events_named(&gap_events, "node_usage_sequence_rejected");
+    assert_eq!(gap_rejected.len(), 1);
+    assert_eq!(gap_rejected[0]["fields"]["reason"], "sequence_gap");
+    assert_eq!(gap_rejected[0]["fields"]["acknowledged_seq"], 1);
+    assert_eq!(gap_rejected[0]["fields"]["retired"], true);
+    assert_eq!(auth.store.put_count, writes_before);
+
+    // Exact head-of-line retry stays read-only and idempotent across retirement.
+    let dup_events = capture_events(|| {
+        assert_eq!(
+            reply(&mut auth, &first),
+            ReportResult::UsageReceived {
+                acknowledged_seq: 1,
+            }
+        );
+    });
+    let dup_acked = events_named(&dup_events, "node_retired_usage_acknowledged");
+    assert_eq!(dup_acked.len(), 1);
+    assert_eq!(dup_acked[0]["fields"]["duplicate"], true);
+    assert_eq!(auth.store.put_count, writes_before);
+
+    // Conflicting digest at the current cursor sequence must be rejected.
+    let conflict = usage_batch(&auth, &signing_key, session.account, 3, 1, day, 128);
+    let conflict_events = capture_events(|| assert_invalid(auth.usage(&conflict)));
+    let conflicts = events_named(&conflict_events, "node_usage_sequence_conflict");
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["fields"]["acknowledged_seq"], 1);
+    assert_eq!(conflicts[0]["fields"]["retired"], true);
+    assert_eq!(auth.store.put_count, writes_before);
+
+    // Advancing seq=2 succeeds even for an unknown account without reading account records.
+    let unknown_account = [0xAA; 16];
+    let second = usage_batch(&auth, &signing_key, unknown_account, 4, 2, day, 99);
+    let adv_events = capture_events(|| {
+        assert_eq!(
+            reply(&mut auth, &second),
+            ReportResult::UsageReceived {
+                acknowledged_seq: 2,
+            }
+        );
+    });
+    let adv_acked = events_named(&adv_events, "node_retired_usage_acknowledged");
+    assert_eq!(adv_acked.len(), 1);
+    assert_eq!(adv_acked[0]["fields"]["duplicate"], false);
+    assert_eq!(auth.store.key_reads(&key("account", &unknown_account)), 0);
+    assert_eq!(auth.store.key_reads(&key("account", &session.account)), 0);
+
+    // Stale seq=1 is rejected once cursor has advanced to 2.
+    let stale_events = capture_events(|| assert_invalid(auth.usage(&first)));
+    let stale = events_named(&stale_events, "node_usage_sequence_rejected");
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0]["fields"]["reason"], "stale_sequence");
+    assert_eq!(stale[0]["fields"]["acknowledged_seq"], 2);
+    assert_eq!(stale[0]["fields"]["retired"], true);
+
+    // Re-enrolling continues cleanly from seq=3 without any cursor divergence.
+    auth.enroll(&admin, node_spec, &signer).unwrap();
+    let third = usage_batch(&auth, &signing_key, session.account, 5, 3, day, 64);
+    assert_eq!(
+        reply(&mut auth, &third),
+        ReportResult::UsageReceived {
+            acknowledged_seq: 3,
+        }
+    );
+    assert_eq!(auth.daily_usage_bytes(&session.account, day).unwrap(), 128);
+}
+
+#[test]
 fn pure_stun_is_published_but_never_admits_relay_traffic() {
     let mut auth = fixture();
     let admin = auth

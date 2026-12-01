@@ -34,6 +34,14 @@ struct UsageCursor {
     digest: [u8; 32],
 }
 
+enum CursorTransition {
+    Duplicate(u64),
+    Advance {
+        cursor_key: String,
+        cursor: UsageCursor,
+    },
+}
+
 impl<R: Store, E: Environment> Authority<R, E> {
     /// # Errors
     /// Refuses unauthenticated nodes, out-of-order or conflicting usage sequences, invalid records,
@@ -89,9 +97,14 @@ impl<R: Store, E: Environment> Authority<R, E> {
                         }
                         .into());
                     }
-                    ReportBody::Usage { seq, .. } => {
-                        let acknowledged_seq =
-                            self.acknowledge_retired_usage(batch.node, *seq, signed)?;
+                    ReportBody::Usage { seq, records } => {
+                        let acknowledged_seq = self.acknowledge_retired_usage(
+                            batch.node,
+                            batch.id,
+                            *seq,
+                            records.len(),
+                            signed,
+                        )?;
                         ReportResult::UsageReceived { acknowledged_seq }
                     }
                     ReportBody::Status { .. } => ReportResult::Status {
@@ -231,43 +244,22 @@ impl<R: Store, E: Environment> Authority<R, E> {
         )
     }
 
-    fn acknowledge_retired_usage(
-        &mut self,
-        node: [u8; 32],
-        seq: NonZeroU64,
-        signed: &[u8],
-    ) -> Result<u64> {
-        let cursor_key = key("usage-cursor", &node);
-        let current = self.usage_cursor_seq(&node)?;
-        if current.checked_add(1) == Some(seq.get()) {
-            save(
-                &mut self.store,
-                &cursor_key,
-                &UsageCursor {
-                    seq: seq.get(),
-                    digest: Sha256::digest(signed).into(),
-                },
-            )?;
-        }
-        Ok(seq.get())
-    }
-
-    fn charge_usage(
-        &mut self,
+    fn check_usage_cursor(
+        &self,
         node: [u8; 32],
         batch_id: [u8; 16],
         seq: NonZeroU64,
-        records: &[UsageRecord],
         signed: &[u8],
-    ) -> Result<u64> {
+        retired: bool,
+    ) -> Result<CursorTransition> {
         let cursor_key = key("usage-cursor", &node);
         let cursor = load::<UsageCursor>(&self.store, &cursor_key)?;
         let acknowledged = cursor.map_or(0, |entry| entry.seq);
-        let digest: [u8; 32] = Sha256::digest(signed).into();
 
         if let Some(previous) = cursor
             && previous.seq == seq.get()
         {
+            let digest: [u8; 32] = Sha256::digest(signed).into();
             if previous.digest != digest {
                 tracing::warn!(
                     event = "node_usage_sequence_conflict",
@@ -275,18 +267,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     batch = ?batch_id,
                     seq = seq.get(),
                     acknowledged_seq = acknowledged,
+                    retired,
                 );
                 return Err(Fault::Invalid.into());
             }
-            tracing::info!(
-                event = "node_usage_applied",
-                ?node,
-                batch = ?batch_id,
-                seq = seq.get(),
-                records = records.len(),
-                duplicate = true,
-            );
-            return Ok(acknowledged);
+            return Ok(CursorTransition::Duplicate(acknowledged));
         }
 
         if acknowledged.checked_add(1) != Some(seq.get()) {
@@ -302,9 +287,74 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 seq = seq.get(),
                 acknowledged_seq = acknowledged,
                 reason,
+                retired,
             );
             return Err(Fault::Invalid.into());
         }
+
+        let digest: [u8; 32] = Sha256::digest(signed).into();
+        Ok(CursorTransition::Advance {
+            cursor_key,
+            cursor: UsageCursor {
+                seq: seq.get(),
+                digest,
+            },
+        })
+    }
+
+    fn acknowledge_retired_usage(
+        &mut self,
+        node: [u8; 32],
+        batch_id: [u8; 16],
+        seq: NonZeroU64,
+        records: usize,
+        signed: &[u8],
+    ) -> Result<u64> {
+        // Share strict cursor validation with `charge_usage` so retired nodes
+        // never receive signed acknowledgements ahead of persisted state, while
+        // skipping account lookups and billing.
+        let (acknowledged, duplicate) =
+            match self.check_usage_cursor(node, batch_id, seq, signed, true)? {
+                CursorTransition::Duplicate(acknowledged) => (acknowledged, true),
+                CursorTransition::Advance { cursor_key, cursor } => {
+                    save(&mut self.store, &cursor_key, &cursor)?;
+                    (cursor.seq, false)
+                }
+            };
+        tracing::info!(
+            event = "node_retired_usage_acknowledged",
+            ?node,
+            batch = ?batch_id,
+            seq = acknowledged,
+            records,
+            duplicate,
+        );
+        Ok(acknowledged)
+    }
+
+    fn charge_usage(
+        &mut self,
+        node: [u8; 32],
+        batch_id: [u8; 16],
+        seq: NonZeroU64,
+        records: &[UsageRecord],
+        signed: &[u8],
+    ) -> Result<u64> {
+        let (cursor_key, cursor) =
+            match self.check_usage_cursor(node, batch_id, seq, signed, false)? {
+                CursorTransition::Duplicate(acknowledged) => {
+                    tracing::info!(
+                        event = "node_usage_applied",
+                        ?node,
+                        batch = ?batch_id,
+                        seq = acknowledged,
+                        records = records.len(),
+                        duplicate = true,
+                    );
+                    return Ok(acknowledged);
+                }
+                CursorTransition::Advance { cursor_key, cursor } => (cursor_key, cursor),
+            };
 
         let mut charges = BTreeMap::new();
         for record in records {
@@ -358,23 +408,16 @@ impl<R: Store, E: Environment> Authority<R, E> {
         }
         // Keep a single per-node cursor so delayed head-of-line retries stay
         // idempotent without accumulating unbounded per-batch rows.
-        save(
-            &mut self.store,
-            &cursor_key,
-            &UsageCursor {
-                seq: seq.get(),
-                digest,
-            },
-        )?;
+        save(&mut self.store, &cursor_key, &cursor)?;
         tracing::info!(
             event = "node_usage_applied",
             ?node,
             batch = ?batch_id,
-            seq = seq.get(),
+            seq = cursor.seq,
             records = records.len(),
             duplicate = false,
         );
-        Ok(seq.get())
+        Ok(cursor.seq)
     }
 
     fn entitlement_lookup(
