@@ -4,7 +4,7 @@ Official servers worldwide, a fast entry in mainland China, and community relays
 existing relay, STUN, and P2P stack.
 
 Inputs: [原始需求](../../clarifications/原始需求.md), [中转服务](../../clarifications/中转服务.md),
-[conversation](global-service-历史对话.md).
+[conversation](../../plans/global-service/global-service-历史对话.md).
 
 ## 1. Context
 
@@ -206,7 +206,7 @@ P1 needs the P0 fleet; P2 can start alongside P1. P0–P2 enable mainland relayi
 promotion. P3 automates fleet operations afterward; P1's local signing already adds servers without
 client releases. P4 builds on P2's descriptors and classes. P5's priority time builds on P2's
 governor and can ship before P4.
-[Desktop live sharing](../desktop-live-sharing.md) step 2 builds on P1.
+[Desktop live sharing](../../plans/desktop-live-sharing.md) step 2 builds on P1.
 
 ### P0 — Fleet bring-up
 
@@ -369,21 +369,21 @@ Directory payload, signed as exact bytes with Ed25519 so no JSON canonicalizatio
 Account admission and fair relaying enable mainland service and public promotion.
 
 Implementation status (2026-11-21): implemented and archived in
-[P2 implementation plan](../../.archive/2026.11.21/p2-authority-accounts-fair-relaying.md).
+[P2 implementation plan](../2026.11.21/p2-authority-accounts-fair-relaying.md).
 
 ### P3 — Console onboarding and fleet automation
 
 Adding a server takes one command and one approval.
 
 Implementation status (2026-11-26): implemented and archived in
-[P3 implementation plan](../../.archive/2026.11.26/p3-console-onboarding-fleet-automation.md).
+[P3 implementation plan](../2026.11.26/p3-console-onboarding-fleet-automation.md).
 
 ### P4 — Community nodes
 
 Volunteers join by running a node, and discovery works without the official operator.
 
 Implementation status (2026-11-27): implemented and archived in
-[P4 implementation plan](../../.archive/2026.11.27/p4-community-nodes.md); see also
+[P4 implementation plan](../2026.11.27/p4-community-nodes.md); see also
 [native node installer](../../../scripts/deploy/wsrelay/README.md).
 
 ### P5 — Contention priority time
@@ -391,7 +391,8 @@ Implementation status (2026-11-27): implemented and archived in
 Accounts get priority under contention, charged only while received (10 minutes/day by default,
 debited across nodes by interval union).
 
-Implementation plan: [P5 priority time plan](p5-priority-time.md).
+Implementation status (2026-12-01): implemented and archived in
+[P5 priority time plan](p5-priority-time.md).
 
 ### Data-triggered work
 
