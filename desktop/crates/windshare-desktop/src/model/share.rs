@@ -3,7 +3,90 @@ use crate::{
     localization::{Language, Text},
     sharing::{ShareLink, SharePublication},
 };
+use windshare_host::{ConfigFailureKind, CreationBlock, RecoveryAction};
 use windshare_ui::{Icon, Tone};
+
+/// How a share blocked in [`ShareState::AwaitingConfiguration`] can recover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigurationRecovery {
+    /// Process environment prevents reading or writing settings until restart.
+    RestartRequired,
+    /// Path-shape or pending-commit failure outside the settings file itself;
+    /// fix the filesystem externally, then retry with saved settings.
+    RetryAfterFilesystemRepair,
+    /// Existing settings file cannot be loaded (and therefore cannot be updated
+    /// through read-modify-write setup); repair it externally, then retry.
+    RetryAfterSettingsRepair,
+    /// Missing explicit settings file can be created through the setup form or
+    /// loaded by retrying after external creation.
+    ConfigureOrRetrySettings,
+    /// Relay or receiver-website setup can resolve or bypass the block.
+    Configure,
+}
+
+impl ConfigurationRecovery {
+    pub const fn can_configure(self) -> bool {
+        matches!(self, Self::ConfigureOrRetrySettings | Self::Configure)
+    }
+
+    pub const fn can_retry_saved_settings(self) -> bool {
+        matches!(
+            self,
+            Self::RetryAfterFilesystemRepair
+                | Self::RetryAfterSettingsRepair
+                | Self::ConfigureOrRetrySettings
+        )
+    }
+
+    pub const fn uses_reason_caption(self) -> bool {
+        matches!(
+            self,
+            Self::RetryAfterSettingsRepair | Self::ConfigureOrRetrySettings | Self::Configure
+        )
+    }
+}
+
+const fn classify_configuration_recovery(
+    blocking: CreationBlock,
+    error: Option<&ShareError>,
+) -> ConfigurationRecovery {
+    match blocking.recovery {
+        RecoveryAction::RepairSettings => match error {
+            Some(ShareError::Config(config)) => match config.kind {
+                ConfigFailureKind::EmptyEnvPath => ConfigurationRecovery::RestartRequired,
+                // FileStore transactions treat a missing explicit settings file
+                // as an empty document on write, so setup can create it directly.
+                ConfigFailureKind::NotFound => ConfigurationRecovery::ConfigureOrRetrySettings,
+                // Path-shape and pending-commit failures are not edits to the
+                // settings file itself, so omit the generic "repair the
+                // settings file" prefix while keeping Retry available once the
+                // filesystem is fixed outside WindShare.
+                ConfigFailureKind::NotRegularFile
+                | ConfigFailureKind::ParentNotDirectory
+                | ConfigFailureKind::CorruptCommit => {
+                    ConfigurationRecovery::RetryAfterFilesystemRepair
+                }
+                // Settings transactions re-read existing files before writing,
+                // so the setup form cannot overwrite unreadable, oversized, or
+                // invalid files.
+                ConfigFailureKind::PermissionDenied
+                | ConfigFailureKind::StorageIo
+                | ConfigFailureKind::Oversized
+                | ConfigFailureKind::RepeatedMember
+                | ConfigFailureKind::InvalidRelay
+                | ConfigFailureKind::InvalidFrontend
+                | ConfigFailureKind::InvalidContent => {
+                    ConfigurationRecovery::RetryAfterSettingsRepair
+                }
+            },
+            _ => ConfigurationRecovery::RetryAfterSettingsRepair,
+        },
+        RecoveryAction::Configure
+        | RecoveryAction::RepairTrustState
+        | RecoveryAction::ReplaceBuild
+        | RecoveryAction::Retry => ConfigurationRecovery::Configure,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShareError {
@@ -243,6 +326,15 @@ impl Share {
         }
     }
 
+    pub const fn configuration_recovery(&self) -> Option<ConfigurationRecovery> {
+        match &self.state {
+            ShareState::AwaitingConfiguration { blocking, error } => {
+                Some(classify_configuration_recovery(*blocking, error.as_ref()))
+            }
+            _ => None,
+        }
+    }
+
     pub const fn control(&self) -> (Text, Icon, Action) {
         match &self.state {
             ShareState::AwaitingAuthorization(authorization)
@@ -260,11 +352,25 @@ impl Share {
                 };
                 (label, icon, Action::ConfigureShare(self.id))
             }
-            ShareState::AwaitingConfiguration { .. } => (
-                Text::SharingSetup,
-                Icon::Settings,
-                Action::ConfigureShare(self.id),
-            ),
+            ShareState::AwaitingConfiguration { blocking, error } => {
+                match classify_configuration_recovery(*blocking, error.as_ref()) {
+                    ConfigurationRecovery::RestartRequired => {
+                        (Text::Cancel, Icon::Close, Action::StopShare(self.id))
+                    }
+                    ConfigurationRecovery::RetryAfterFilesystemRepair
+                    | ConfigurationRecovery::RetryAfterSettingsRepair => (
+                        Text::RetryConnection,
+                        Icon::Refresh,
+                        Action::UseSavedSettings(self.id),
+                    ),
+                    ConfigurationRecovery::ConfigureOrRetrySettings
+                    | ConfigurationRecovery::Configure => (
+                        Text::SharingSetup,
+                        Icon::Settings,
+                        Action::ConfigureShare(self.id),
+                    ),
+                }
+            }
             ShareState::AwaitingNetwork { .. } => (
                 Text::RetryConnection,
                 Icon::Refresh,
@@ -282,3 +388,7 @@ impl Share {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "share_tests.rs"]
+mod tests;

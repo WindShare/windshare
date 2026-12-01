@@ -1,0 +1,231 @@
+use super::*;
+use windshare_host::{
+    BlockingReason, ConfigAccessOp, ConfigFailure, ConfigPathOrigin, ShareAuthorization,
+};
+
+fn config_error(kind: ConfigFailureKind) -> ShareError {
+    ShareError::Config(ConfigFailure {
+        operation: ConfigAccessOp::Load,
+        kind,
+        origin: ConfigPathOrigin::Environment,
+        path: Some("/tmp/windshare-config.json".into()),
+        field: None,
+        member: None,
+        reason: None,
+        reason_arg: None,
+    })
+}
+
+fn share_with(state: ShareState) -> Share {
+    Share {
+        id: 7,
+        source: ShareSource::Native {
+            operation_id: "op-7".into(),
+        },
+        name: "release.tar.gz".into(),
+        contents: ShareContents::Selected(1),
+        size: Some("4.2 MiB".into()),
+        age: ShareAge::JustNow,
+        tone: Tone::Mint,
+        symbol: Icon::File,
+        omissions: None,
+        state,
+    }
+}
+
+fn repair_settings_share(error: Option<ShareError>) -> Share {
+    share_with(ShareState::AwaitingConfiguration {
+        blocking: CreationBlock {
+            reason: BlockingReason::SettingsUnavailable,
+            recovery: RecoveryAction::RepairSettings,
+            retry_at_ms: None,
+        },
+        error,
+    })
+}
+
+#[test]
+fn empty_env_path_requires_restart_and_maps_control_to_cancel() {
+    let share = repair_settings_share(Some(config_error(ConfigFailureKind::EmptyEnvPath)));
+    let recovery = share.configuration_recovery();
+
+    assert_eq!(recovery, Some(ConfigurationRecovery::RestartRequired));
+    assert!(!recovery.unwrap().can_configure());
+    assert!(!recovery.unwrap().can_retry_saved_settings());
+    assert!(!recovery.unwrap().uses_reason_caption());
+    assert!(matches!(
+        share.control(),
+        (Text::Cancel, Icon::Close, Action::StopShare(7))
+    ));
+}
+
+#[test]
+fn filesystem_and_commit_failures_retry_without_settings_file_prefix() {
+    for kind in [
+        ConfigFailureKind::NotRegularFile,
+        ConfigFailureKind::ParentNotDirectory,
+        ConfigFailureKind::CorruptCommit,
+    ] {
+        let share = repair_settings_share(Some(config_error(kind)));
+        let recovery = share.configuration_recovery();
+
+        assert_eq!(
+            recovery,
+            Some(ConfigurationRecovery::RetryAfterFilesystemRepair),
+            "unexpected recovery for {kind:?}"
+        );
+        assert!(!recovery.unwrap().can_configure());
+        assert!(recovery.unwrap().can_retry_saved_settings());
+        assert!(!recovery.unwrap().uses_reason_caption());
+        assert!(matches!(
+            share.control(),
+            (
+                Text::RetryConnection,
+                Icon::Refresh,
+                Action::UseSavedSettings(7)
+            )
+        ));
+    }
+}
+
+#[test]
+fn unreadable_and_invalid_settings_files_retry_with_repair_guidance() {
+    let cases = [
+        Some(config_error(ConfigFailureKind::PermissionDenied)),
+        Some(config_error(ConfigFailureKind::StorageIo)),
+        Some(config_error(ConfigFailureKind::Oversized)),
+        Some(config_error(ConfigFailureKind::RepeatedMember)),
+        Some(config_error(ConfigFailureKind::InvalidRelay)),
+        Some(config_error(ConfigFailureKind::InvalidFrontend)),
+        Some(config_error(ConfigFailureKind::InvalidContent)),
+        Some(ShareError::Message("unstructured load error".into())),
+        None,
+    ];
+    for error in cases {
+        let share = repair_settings_share(error);
+        let recovery = share.configuration_recovery();
+
+        assert_eq!(
+            recovery,
+            Some(ConfigurationRecovery::RetryAfterSettingsRepair)
+        );
+        assert!(!recovery.unwrap().can_configure());
+        assert!(recovery.unwrap().can_retry_saved_settings());
+        assert!(recovery.unwrap().uses_reason_caption());
+        assert!(matches!(
+            share.control(),
+            (
+                Text::RetryConnection,
+                Icon::Refresh,
+                Action::UseSavedSettings(7)
+            )
+        ));
+    }
+}
+
+#[test]
+fn missing_explicit_settings_file_stays_configurable_and_retryable() {
+    let share = repair_settings_share(Some(config_error(ConfigFailureKind::NotFound)));
+    let recovery = share.configuration_recovery();
+
+    assert_eq!(
+        recovery,
+        Some(ConfigurationRecovery::ConfigureOrRetrySettings)
+    );
+    assert!(recovery.unwrap().can_configure());
+    assert!(recovery.unwrap().can_retry_saved_settings());
+    assert!(recovery.unwrap().uses_reason_caption());
+    assert!(matches!(
+        share.control(),
+        (
+            Text::SharingSetup,
+            Icon::Settings,
+            Action::ConfigureShare(7)
+        )
+    ));
+}
+
+#[test]
+fn non_settings_configuration_blocks_preserve_setup_control() {
+    for (reason, recovery_action) in [
+        (
+            BlockingReason::ConfigurationRequired,
+            RecoveryAction::Configure,
+        ),
+        (BlockingReason::FrontendRequired, RecoveryAction::Configure),
+        (BlockingReason::Unprovisioned, RecoveryAction::Configure),
+        (
+            BlockingReason::InvalidNetworkConfiguration,
+            RecoveryAction::ReplaceBuild,
+        ),
+        (
+            BlockingReason::TrustStateUnreadable,
+            RecoveryAction::RepairTrustState,
+        ),
+        (
+            BlockingReason::TrustStateInvalid,
+            RecoveryAction::RepairTrustState,
+        ),
+        (
+            BlockingReason::TrustStateUnwritable,
+            RecoveryAction::RepairTrustState,
+        ),
+    ] {
+        let share = share_with(ShareState::AwaitingConfiguration {
+            blocking: CreationBlock {
+                reason,
+                recovery: recovery_action,
+                retry_at_ms: None,
+            },
+            error: None,
+        });
+        let recovery = share.configuration_recovery();
+
+        assert_eq!(
+            recovery,
+            Some(ConfigurationRecovery::Configure),
+            "unexpected recovery for {reason:?}/{recovery_action:?}"
+        );
+        assert!(recovery.unwrap().can_configure());
+        assert!(!recovery.unwrap().can_retry_saved_settings());
+        assert!(recovery.unwrap().uses_reason_caption());
+        assert!(matches!(
+            share.control(),
+            (
+                Text::SharingSetup,
+                Icon::Settings,
+                Action::ConfigureShare(7)
+            )
+        ));
+    }
+}
+
+#[test]
+fn non_configuration_states_have_no_configuration_recovery() {
+    let network = share_with(ShareState::AwaitingNetwork {
+        blocking: CreationBlock {
+            reason: BlockingReason::DirectoryUnavailable,
+            recovery: RecoveryAction::Retry,
+            retry_at_ms: None,
+        },
+        error: None,
+    });
+    assert_eq!(network.configuration_recovery(), None);
+    assert!(matches!(
+        network.control(),
+        (Text::RetryConnection, Icon::Refresh, Action::ResumeShare(7))
+    ));
+
+    let auth = share_with(ShareState::AwaitingAuthorization(
+        ShareAuthorization::Official,
+    ));
+    assert_eq!(auth.configuration_recovery(), None);
+    assert!(matches!(
+        auth.control(),
+        (
+            Text::AuthorizationRequired,
+            Icon::Settings,
+            Action::ConfigureShare(7)
+        )
+    ));
+}

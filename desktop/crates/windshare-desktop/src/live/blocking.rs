@@ -1,7 +1,7 @@
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
-    model::{Action, Share, ShareError},
+    model::{Action, ConfigurationRecovery, Share},
 };
 use gpui::{Div, prelude::*, px};
 use std::time::{Duration, SystemTime};
@@ -206,40 +206,18 @@ impl Desktop {
                 Text::DirectoryUnavailable
             }
         };
-        let config_kind = match share.error() {
-            Some(ShareError::Config(config))
-                if blocking.recovery == RecoveryAction::RepairSettings =>
-            {
-                Some(config.kind)
+        let config_recovery = share.configuration_recovery();
+        let show_reason_caption =
+            config_recovery.is_none_or(ConfigurationRecovery::uses_reason_caption);
+        let allow_configure = config_recovery.is_none_or(ConfigurationRecovery::can_configure);
+        let continuation = match config_recovery {
+            Some(recovery) => recovery
+                .can_retry_saved_settings()
+                .then_some((Text::RetryConnection, Action::UseSavedSettings(share.id))),
+            None if blocking.recovery == RecoveryAction::Retry => {
+                Some((Text::RetryConnection, Action::ResumeShare(share.id)))
             }
-            _ => None,
-        };
-        let empty_env = config_kind == Some(ConfigFailureKind::EmptyEnvPath);
-        // Path-shape and pending-commit failures cannot be resolved through the
-        // relay/frontend form, so omit the dead-end "Choose relays" button and
-        // generic "repair the settings file" prefix while keeping Retry available
-        // once the user fixes the filesystem outside WindShare.
-        let unconfigurable_settings = matches!(
-            config_kind,
-            Some(
-                ConfigFailureKind::EmptyEnvPath
-                    | ConfigFailureKind::NotRegularFile
-                    | ConfigFailureKind::ParentNotDirectory
-                    | ConfigFailureKind::CorruptCommit
-            )
-        );
-        let continuation = if empty_env {
-            None
-        } else {
-            match blocking.recovery {
-                RecoveryAction::Retry => {
-                    Some((Text::RetryConnection, Action::ResumeShare(share.id)))
-                }
-                RecoveryAction::RepairSettings => {
-                    Some((Text::RetryConnection, Action::UseSavedSettings(share.id)))
-                }
-                _ => None,
-            }
+            None => None,
         };
         let cooling_down = retry_deadline(blocking).is_some_and(|at| at > SystemTime::now());
         let mut card = theme
@@ -250,7 +228,7 @@ impl Desktop {
             .gap(px(20.))
             .child(theme.heading(locale.text(share.status().0), 24.))
             .child(theme.label(share.name.clone(), 16.));
-        if !unconfigurable_settings {
+        if show_reason_caption {
             card = card.child(theme.caption(locale.text(message)));
         }
         if cooling_down && let Some(at) = blocking.retry_at_ms {
@@ -275,7 +253,7 @@ impl Desktop {
                 .disabled(cooling_down || self.runtime.selection_disabled(cx)),
             );
         }
-        if !unconfigurable_settings {
+        if allow_configure {
             let (configure_label, configure_icon) =
                 if blocking.reason == BlockingReason::FrontendRequired {
                     (Text::SetReceiverSite, Icon::Link)

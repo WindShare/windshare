@@ -1,5 +1,5 @@
 mod share;
-pub use share::{Share, ShareError, ShareSource, ShareState};
+pub use share::{ConfigurationRecovery, Share, ShareError, ShareSource, ShareState};
 
 use crate::localization::{Language, LanguageChoice, Text};
 use crate::sharing::{LinkKind, SharePublication};
