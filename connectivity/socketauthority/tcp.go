@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 
 	"github.com/pion/ice/v4"
 )
@@ -100,7 +101,7 @@ func (l *Lease) PrepareTCP() error {
 			_ = allocated.Close()
 			return err
 		}
-		endpoint := tcpEndpoint{address: listener.Addr().(*net.TCPAddr).AddrPort(), mux: ice.NewTCPMuxDefault(ice.TCPMuxParams{Listener: listener})}
+		endpoint := tcpEndpoint{address: listener.Addr().(*net.TCPAddr).AddrPort(), mux: ice.NewTCPMuxDefault(ice.TCPMuxParams{Listener: trackAccepted(listener)})}
 		allocated.endpoints = append(allocated.endpoints, endpoint)
 	}
 	l.entry.tcp = allocated
@@ -126,4 +127,68 @@ func (l *Lease) TCP() *TCPMux {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return l.entry.tcp
+}
+
+// acceptedListener closes accepted connections when the ICE TCP mux closes.
+// Pion only closes connections that have already delivered their first STUN
+// binding. A peer connection still awaiting it would otherwise hold
+// TCPMuxDefault.Close for the first-binding timeout (30 seconds), and a binding
+// arriving after Close would recreate a packet connection that only its
+// 30-second alive timer retires.
+type acceptedListener struct {
+	net.Listener
+	mu     sync.Mutex
+	closed bool
+	conns  map[*acceptedConn]struct{}
+}
+
+type acceptedConn struct {
+	net.Conn
+	owner *acceptedListener
+	once  sync.Once
+}
+
+func trackAccepted(listener net.Listener) *acceptedListener {
+	return &acceptedListener{Listener: listener, conns: make(map[*acceptedConn]struct{})}
+}
+
+func (l *acceptedListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	tracked := &acceptedConn{Conn: conn, owner: l}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	l.conns[tracked] = struct{}{}
+	return tracked, nil
+}
+
+func (l *acceptedListener) Close() error {
+	l.mu.Lock()
+	l.closed = true
+	conns := make([]*acceptedConn, 0, len(l.conns))
+	for conn := range l.conns {
+		conns = append(conns, conn)
+	}
+	l.mu.Unlock()
+	err := l.Listener.Close()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	return err
+}
+
+func (c *acceptedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() {
+		c.owner.mu.Lock()
+		delete(c.owner.conns, c)
+		c.owner.mu.Unlock()
+	})
+	return err
 }
