@@ -609,3 +609,57 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 		t.Fatalf("selected-mode community on missing confirmation: %q", stderr.String())
 	}
 }
+
+func TestRelaySetupFailureNamesTheOperationOnce(t *testing.T) {
+	const relayURL = "https://relay.example"
+	for _, test := range []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{"server error", http.StatusServiceUnavailable, "", "relay setup: relay is unreachable or temporarily unavailable\n"},
+		{"coded refusal", http.StatusBadRequest, `{"error":"invalid_request"}`, "relay setup: relay reported invalid_request\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				writer.WriteHeader(test.status)
+				_, _ = writer.Write([]byte(test.body))
+			}))
+			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+			var stdout, stderr bytes.Buffer
+			app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
+				Store: relaysetup.FileStore{Settings: store}, HTTP: server.Client(),
+			}}}
+			t.Cleanup(app.closeTerminalOutput)
+			if code := app.Run(t.Context(), []string{"relay", "add", relayURL, "--no-browser"}); code != ExitFailure {
+				t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+			}
+			if stderr.String() != test.wantErr {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), test.wantErr)
+			}
+		})
+	}
+}
+
+type failingHTTPClient struct{}
+
+func (failingHTTPClient) Do(*http.Request) (*http.Response, error) {
+	return nil, errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
+}
+
+func TestRelaySetupUnreachableRelayUsesTheSameWording(t *testing.T) {
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+	var stdout, stderr bytes.Buffer
+	app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
+		Store: relaysetup.FileStore{Settings: store}, HTTP: failingHTTPClient{},
+	}}}
+	t.Cleanup(app.closeTerminalOutput)
+	if code := app.Run(t.Context(), []string{"relay", "add", "http://127.0.0.1:1", "--no-browser"}); code != ExitFailure {
+		t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+	}
+	const want = "relay setup: relay is unreachable or temporarily unavailable\n"
+	if stderr.String() != want {
+		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+	}
+}

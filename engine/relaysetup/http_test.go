@@ -25,3 +25,17 @@ func TestRetryDelayBoundsBeforeDurationConversion(t *testing.T) {
 		}
 	}
 }
+
+func TestAPIFailureErrorIsAUserFacingSentenceWithoutOperationPrefix(t *testing.T) {
+	for _, test := range []struct {
+		code, expected string
+	}{
+		{codeTemporarilyUnavailable, "relay is unreachable or temporarily unavailable"},
+		{"invalid_request", "relay reported invalid_request"},
+		{"slow_down", "relay reported slow_down"},
+	} {
+		if got := (&apiFailure{ErrorCode: test.code}).Error(); got != test.expected {
+			t.Fatalf("Error() for %q = %q; expected %q", test.code, got, test.expected)
+		}
+	}
+}

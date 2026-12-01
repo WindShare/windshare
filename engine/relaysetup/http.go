@@ -23,19 +23,33 @@ import (
 const maximumResponseBytes = 64 * 1024
 const maximumRetry = 30 * time.Second
 
+// codeTemporarilyUnavailable is the wire code the access service uses for a
+// transient outage; it is also synthesized locally for transport failures and 5xx.
+const codeTemporarilyUnavailable = "temporarily_unavailable"
+
 type apiFailure struct {
 	ErrorCode string `json:"error"`
 	RetryMS   int64  `json:"retry_after_ms"`
 }
 
-func (failure *apiFailure) Error() string { return "relay setup: " + failure.ErrorCode }
+// Error returns a user-facing sentence without an operation prefix: callers
+// (the wind CLI) already label the failure with the operation, and the other
+// setup errors carry no prefix. Unavailability is described in words; any other
+// code is kept verbatim so the relay's own reason stays visible.
+func (failure *apiFailure) Error() string {
+	if failure.ErrorCode == codeTemporarilyUnavailable {
+		return "relay is unreachable or temporarily unavailable"
+	}
+	return "relay reported " + failure.ErrorCode
+}
+
 func (failure *apiFailure) delay() time.Duration {
 	milliseconds := min(max(failure.RetryMS, time.Second.Milliseconds()), maximumRetry.Milliseconds())
 	return time.Duration(milliseconds) * time.Millisecond
 }
 func (failure *apiFailure) temporary() bool {
 	switch failure.ErrorCode {
-	case "authorization_pending", "slow_down", "temporarily_unavailable":
+	case "authorization_pending", "slow_down", codeTemporarilyUnavailable:
 		return true
 	}
 	return false
@@ -75,7 +89,7 @@ func (run *workflow) call(ctx context.Context, method, address string, body, out
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &apiFailure{ErrorCode: "temporarily_unavailable", RetryMS: 5_000}
+		return &apiFailure{ErrorCode: codeTemporarilyUnavailable, RetryMS: 5_000}
 	}
 	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, maximumResponseBytes+1))
@@ -83,7 +97,7 @@ func (run *workflow) call(ctx context.Context, method, address string, body, out
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &apiFailure{ErrorCode: "temporarily_unavailable", RetryMS: 5_000}
+		return &apiFailure{ErrorCode: codeTemporarilyUnavailable, RetryMS: 5_000}
 	}
 	if len(data) > maximumResponseBytes {
 		return errors.New("access service response exceeds the size limit")
@@ -96,7 +110,7 @@ func (run *workflow) call(ctx context.Context, method, address string, body, out
 	}
 	failure := &apiFailure{}
 	if response.StatusCode >= 500 {
-		failure.ErrorCode = "temporarily_unavailable"
+		failure.ErrorCode = codeTemporarilyUnavailable
 		failure.RetryMS = 5_000
 	} else if json.Unmarshal(data, failure) != nil || failure.ErrorCode == "" {
 		return errors.New("unsupported relay access endpoint")
