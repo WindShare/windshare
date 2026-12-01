@@ -1,5 +1,3 @@
-import { Contribution } from './contribution'
-import { ManagedTURN } from './managed-turn'
 import { useMemo, useState } from 'react'
 import { useAction, useResource, type Feedback } from '../ui/activity'
 import { ChangePasswordDialog, Login } from '../ui/forms'
@@ -13,24 +11,31 @@ import { sharedCopy } from '../ui/locales'
 import { relayCopy } from './locales'
 import { usePage } from '../ui/location'
 import { RelayClient, type Capabilities } from './api'
+import { ContributionPage } from './contribution'
 import { Credentials } from './credentials'
 import { ServiceKey } from './service-key'
+import { NodeSettings } from './settings'
 import { useServiceKeyCreation } from './use-service-key-creation'
 import { CodeEntry, Pairing } from './pairing'
 
-function RelayContent({ api, session, capabilities, code, token, expired, clearToken, resetSession }: {
+function hasNodeSettings(capabilities: Capabilities): boolean {
+  return Boolean(capabilities.password_change || capabilities.contribution || capabilities.managed_turn)
+}
+
+function RelayContent({ api, session, capabilities, page, code, token, expired, clearToken, resetSession, onChangePassword }: {
   api: RelayClient
   session: ReturnType<typeof useResource<Capabilities | 'uninitialized' | null>>
   capabilities: Capabilities | 'uninitialized' | null | undefined
+  page: string
   code: string
   token: string | null
   expired: boolean
   clearToken: () => void
   resetSession: () => void
+  onChangePassword: () => void
 }) {
   const t = useCopy(relayCopy)
   const shared = useCopy(sharedCopy)
-  const page = usePage()
   // The signed-in console owns delivery of the key across route changes.
   const keyCreation = useServiceKeyCreation(api)
   if (capabilities === undefined) return <SessionWait error={session.error} retry={session.reload} />
@@ -47,12 +52,14 @@ function RelayContent({ api, session, capabilities, code, token, expired, clearT
   }
   if (code) return <Pairing api={api} code={code} />
   if (page === 'service-key') return <ServiceKey creation={keyCreation} />
+  if (page === 'settings/contribution' && capabilities.contribution) return <ContributionPage api={api} />
+  if (page === 'settings' && hasNodeSettings(capabilities)) {
+    return <NodeSettings api={api} capabilities={capabilities} onChangePassword={onChangePassword} />
+  }
   return <div className="workspace">
     <div className="view"><div className="page-title"><h1>{t.access}</h1></div>
       <CodeEntry /><Credentials api={api} capabilities={capabilities} keyPhase={keyCreation.state.phase}
-        keyFeedback={keyCreation.feedback} />
-      {capabilities.contribution && <Contribution api={api} />}
-      {capabilities.managed_turn && <ManagedTURN api={api} />}</div>
+        keyFeedback={keyCreation.feedback} /></div>
   </div>
 }
 
@@ -60,24 +67,29 @@ function Console({ api, code, token, expired, clearToken, resetSession }: {
   api: RelayClient; code: string; token: string | null; expired: boolean; clearToken: () => void; resetSession: () => void
 }) {
   const session = useResource(api.session)
+  const page = usePage()
   const logout = useAction()
   const [changingPassword, setChangingPassword] = useState(false)
   const [passwordNotice, setPasswordNotice] = useState<Feedback | null>(null)
   const t = useCopy(relayCopy)
   const shared = useCopy(sharedCopy)
   const capabilities = session.value
-  const tools = capabilities && capabilities !== 'uninitialized' && <div className="mast-account">
-    {capabilities.password_change && <button type="button" className="quiet" aria-label={shared.changePassword}
-      title={shared.changePassword} disabled={logout.busy} onClick={() => { setPasswordNotice(null); setChangingPassword(true) }}>
-      <Icon name="key" size={16} /><span>{shared.changePassword}</span></button>}
+  const signedIn = capabilities && capabilities !== 'uninitialized'
+  const settingsAvailable = signedIn && hasNodeSettings(capabilities)
+  const inSettings = !code && (page === 'settings' || page === 'settings/contribution')
+  const tools = signedIn && <div className="mast-account">
+    {settingsAvailable && <a className="button quiet" href={code ? '/#settings' : '#settings'}
+      aria-current={inSettings ? 'page' : undefined} aria-label={t.settings} title={t.settings}>
+      <Icon name="settings" size={16} /><span>{t.settings}</span></a>}
     <button type="button" className="quiet" aria-label={shared.signOut} title={shared.signOut} disabled={logout.busy}
       onClick={() => { setPasswordNotice(null); void logout.run(async () => { await api.signOut(); resetSession() }) }}>
       <Icon name="logout" size={16} /><span>{shared.signOut}</span></button>
   </div>
   return <Frame area={t.title} tools={tools}>
     <Notice feedback={logout.feedback ?? passwordNotice} />
-    <RelayContent api={api} session={session} capabilities={capabilities} code={code}
-      token={token} expired={expired} clearToken={clearToken} resetSession={resetSession} />
+    <RelayContent api={api} session={session} capabilities={capabilities} page={page} code={code}
+      token={token} expired={expired} clearToken={clearToken} resetSession={resetSession}
+      onChangePassword={() => { setPasswordNotice(null); setChangingPassword(true) }} />
     {changingPassword && <ChangePasswordDialog onCancel={() => setChangingPassword(false)}
       onSubmit={async (current, next) => {
         await api.changePassword(current, next)

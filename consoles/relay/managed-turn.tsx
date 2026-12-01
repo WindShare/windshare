@@ -11,9 +11,25 @@ export function ManagedTURN({ api }: { api: RelayClient }) {
   const status = useResource(api.turnStatus)
   const action = useAction()
   return (
-    <section className="panel managed-turn">
-      <label>
+    <div className="settings-item managed-turn">
+      <div className="settings-row">
+        <div className="settings-row-copy">
+          <label htmlFor="managed-turn-switch" className="settings-row-title">
+            {t.managedTURN}
+          </label>
+          <p id="turn-quota">
+            {t.managedTURNHint}{' '}
+            <a
+              href={CLOUDFLARE_BILLING_DASHBOARD_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {t.managedTURNBilling}
+            </a>
+          </p>
+        </div>
         <input
+          id="managed-turn-switch"
           type="checkbox"
           role="switch"
           aria-describedby="turn-quota"
@@ -26,21 +42,10 @@ export function ManagedTURN({ api }: { api: RelayClient }) {
               status.update(() => value)
             })
           }}
-        />{' '}
-        {t.managedTURN}
-      </label>
-      <p id="turn-quota">
-        {t.managedTURNHint}{' '}
-        <a
-          href={CLOUDFLARE_BILLING_DASHBOARD_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          {t.managedTURNBilling}
-        </a>
-      </p>
+        />
+      </div>
       <ReadError error={status.error} retry={status.retry} />
       <Notice feedback={action.feedback} />
-    </section>
+    </div>
   )
 }

@@ -82,3 +82,13 @@ export function parseContributionDraft(draft: ContributionDraft): ContributionPo
   }
   return { enabled: draft.enabled, daily_bytes, bytes_per_second, connections, host_uplink }
 }
+
+export function hasLimitChanges(saved: ContributionPolicy, draft: ContributionDraft): boolean {
+  const baseline = draftFromPolicy(saved)
+  return (
+    draft.daily_bytes.trim() !== baseline.daily_bytes
+    || draft.bytes_per_second.trim() !== baseline.bytes_per_second
+    || draft.connections.trim() !== baseline.connections
+    || draft.host_uplink.trim() !== baseline.host_uplink
+  )
+}

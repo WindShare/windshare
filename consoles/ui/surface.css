@@ -31,7 +31,7 @@ main:focus, h1[tabindex="-1"]:focus { outline: 0; }
 .workspace, .mast-inner { width: min(var(--layout), calc(100% - var(--gutter) * 2)); margin-inline: auto; }
 .workspace { padding-block: clamp(1.25rem, 3vw, 2.4rem) 5rem; }
 .view { min-width: 0; }
-.view > * + * { margin-block-start: clamp(1.2rem, 2.4vw, 1.85rem); }
+.view > * + :not(dialog) { margin-block-start: clamp(1.2rem, 2.4vw, 1.85rem); }
 .page-title, .section-title, .actions, .dialog-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; }
 .page-title, .section-title { justify-content: space-between; gap: .85rem 1.2rem; }
 .page-title { min-height: 3rem; }

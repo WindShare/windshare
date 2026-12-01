@@ -10,8 +10,8 @@ button:disabled { cursor: default; opacity: .56; }
 button.secondary, .button.secondary { background: var(--paper); border-color: var(--line); color: var(--ink); }
 button.secondary:enabled:hover, .button.secondary:hover { border-color: var(--control-border); background: var(--surface-hover); }
 :is(button, .button).secondary:focus-visible { outline-offset: -1px; }
-button.quiet { background: transparent; color: var(--muted); padding-inline: .7rem; }
-button.quiet:enabled:hover { color: var(--ink); background: var(--surface-muted); }
+:is(button, .button).quiet { background: transparent; color: var(--muted); padding-inline: .7rem; }
+:is(button:enabled, .button).quiet:hover { color: var(--ink); background: var(--surface-muted); }
 button.danger-text { color: var(--danger); }
 button.danger-text:enabled:hover { color: var(--danger); background: var(--error-surface); }
 button.destructive { color: var(--on-danger); background: var(--danger); }
@@ -43,7 +43,27 @@ textarea { resize: vertical; line-height: 1.55; }
 fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .check { display: flex; gap: .65rem; align-items: baseline; padding-block: .45rem; font-weight: 500; }
 input:is([type="checkbox"], [type="radio"]) { accent-color: var(--accent); }
-dialog { width: min(28rem, calc(100% - 2rem)); padding: clamp(1.25rem, 3vw, 1.85rem); color: var(--ink); max-height: calc(100dvh - 2rem); overscroll-behavior: contain; }
+input[type="checkbox"][role="switch"] {
+  appearance: none; position: relative; flex: none;
+  width: 2.75rem; height: 1.6rem; margin: 0; border-radius: 999px;
+  border: 1px solid var(--control-border); background: var(--surface-muted); cursor: pointer;
+}
+input[type="checkbox"][role="switch"]::before {
+  content: ""; position: absolute; inset-block-start: 50%; inset-inline-start: .18rem;
+  width: 1.14rem; height: 1.14rem; border-radius: 50%;
+  background: var(--switch-thumb); box-shadow: 0 1px 2px rgb(0 0 0 / 16%);
+  transform: translateY(-50%);
+}
+input[type="checkbox"][role="switch"]:hover:not(:disabled) { border-color: var(--muted); }
+input[type="checkbox"][role="switch"]:checked { background: var(--accent); border-color: transparent; }
+input[type="checkbox"][role="switch"]:checked:hover:not(:disabled) { background: var(--accent-hover); }
+input[type="checkbox"][role="switch"]:checked::before {
+  background: var(--on-accent);
+  transform: translate(calc(2.75rem - 1.14rem - .36rem - 2px), -50%);
+}
+input[type="checkbox"][role="switch"]:disabled { opacity: .56; cursor: default; }
+input[type="checkbox"][role="switch"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+dialog { margin: auto; width: min(28rem, calc(100% - 2rem)); padding: clamp(1.25rem, 3vw, 1.85rem); color: var(--ink); max-height: calc(100dvh - 2rem); overscroll-behavior: contain; }
 dialog p, dialog .check, dialog .dialog-form { margin-top: .9rem; }
 dialog::backdrop { background: var(--backdrop); }
 .dialog-actions { margin-top: 1.6rem; justify-content: flex-end; }
@@ -54,6 +74,9 @@ dialog::backdrop { background: var(--backdrop); }
 @media (prefers-reduced-motion: no-preference) {
   button, .button, .preference, .workspace-nav a, input, select, textarea {
     transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease), transform 120ms var(--ease);
+  }
+  input[type="checkbox"][role="switch"]::before {
+    transition: transform 160ms var(--ease), background-color 150ms var(--ease);
   }
   button:enabled:active, .button:active { transform: translateY(1px); }
   dialog[open] { animation: settle 170ms var(--ease); }

@@ -8,6 +8,7 @@ import {
   MAX_RATE_MBPS,
   draftFromPolicy,
   formatCeilingLimit,
+  hasLimitChanges,
   parseContributionDraft,
 } from '../relay/contribution-policy.ts'
 
@@ -104,4 +105,22 @@ test('formatCeilingLimit rounds fractional ceilings with units and preserves non
   assert.equal(formatCeilingLimit(100, BYTES_PER_MEGABIT, 'Mbps', 'en'), '< 0.01 Mbps')
   assert.equal(formatCeilingLimit(64, 1, undefined, 'en'), '64')
   assert.equal(formatCeilingLimit(1024, 1, undefined, 'en'), '1,024')
+})
+
+test('hasLimitChanges compares only numeric limit drafts against saved policy', () => {
+  const saved = {
+    enabled: true,
+    daily_bytes: 10 * GIB,
+    bytes_per_second: 25 * BYTES_PER_MEGABIT,
+    connections: 64,
+    host_uplink: null,
+  }
+  const clean = draftFromPolicy(saved)
+  assert.equal(hasLimitChanges(saved, clean), false)
+  assert.equal(hasLimitChanges(saved, { ...clean, enabled: false }), false)
+  assert.equal(hasLimitChanges(saved, { ...clean, daily_bytes: ' 10 ' }), false)
+  assert.equal(hasLimitChanges(saved, { ...clean, daily_bytes: '5' }), true)
+  assert.equal(hasLimitChanges(saved, { ...clean, bytes_per_second: '15' }), true)
+  assert.equal(hasLimitChanges(saved, { ...clean, connections: '32' }), true)
+  assert.equal(hasLimitChanges(saved, { ...clean, host_uplink: '100' }), true)
 })
