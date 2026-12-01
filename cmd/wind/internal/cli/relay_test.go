@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -618,7 +620,10 @@ func TestRelaySetupFailureNamesTheOperationOnce(t *testing.T) {
 		body    string
 		wantErr string
 	}{
-		{"server error", http.StatusServiceUnavailable, "", "relay setup: relay is unreachable or temporarily unavailable\n"},
+		{"server 503", http.StatusServiceUnavailable, "", "relay setup: relay is temporarily unavailable (HTTP 503)\n"},
+		{"server 502", http.StatusBadGateway, "<html>bad gateway</html>", "relay setup: relay is temporarily unavailable (HTTP 502)\n"},
+		{"rate limited", http.StatusTooManyRequests, `{"error":"slow_down","retry_after_ms":5000}`, "relay setup: relay is rate-limiting setup requests; try again later\n"},
+		{"credential capacity", http.StatusTooManyRequests, `{"error":"credential_capacity"}`, "relay setup: relay has reached its device credential limit\n"},
 		{"coded refusal", http.StatusBadRequest, `{"error":"invalid_request"}`, "relay setup: relay reported invalid_request\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -635,31 +640,132 @@ func TestRelaySetupFailureNamesTheOperationOnce(t *testing.T) {
 			if code := app.Run(t.Context(), []string{"relay", "add", relayURL, "--no-browser"}); code != ExitFailure {
 				t.Fatalf("exit=%d stderr=%q", code, stderr.String())
 			}
-			if stderr.String() != test.wantErr {
-				t.Fatalf("stderr = %q, want %q", stderr.String(), test.wantErr)
+			if stdout.Len() != 0 || stderr.String() != test.wantErr {
+				t.Fatalf("stdout=%q stderr=%q, want stderr %q", stdout.String(), stderr.String(), test.wantErr)
 			}
 		})
 	}
 }
 
-type failingHTTPClient struct{}
+type failingHTTPClient struct{ err error }
 
-func (failingHTTPClient) Do(*http.Request) (*http.Response, error) {
-	return nil, errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
+func (client failingHTTPClient) Do(*http.Request) (*http.Response, error) {
+	return nil, client.err
 }
 
-func TestRelaySetupUnreachableRelayUsesTheSameWording(t *testing.T) {
-	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
-	var stdout, stderr bytes.Buffer
-	app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-		Store: relaysetup.FileStore{Settings: store}, HTTP: failingHTTPClient{},
-	}}}
-	t.Cleanup(app.closeTerminalOutput)
-	if code := app.Run(t.Context(), []string{"relay", "add", "http://127.0.0.1:1", "--no-browser"}); code != ExitFailure {
-		t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+func TestRelaySetupTransportFailuresDescribeTheCauseOnce(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		url     string
+		err     error
+		wantErr string
+	}{
+		{"connection refused", "http://127.0.0.1:1", errors.New("dial tcp 127.0.0.1:1: connect: connection refused"), "relay setup: could not reach relay\n"},
+		{"dns lookup", "https://missing.example", &net.DNSError{Err: "no such host", Name: "missing.example"}, "relay setup: could not resolve relay host\n"},
+		{"tls certificate", "https://selfsigned.example", x509.UnknownAuthorityError{}, "relay setup: relay TLS certificate could not be verified\n"},
+		{"timeout", "https://slow.example", context.DeadlineExceeded, "relay setup: request to relay timed out\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+			var stdout, stderr bytes.Buffer
+			app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
+				Store: relaysetup.FileStore{Settings: store}, HTTP: failingHTTPClient{err: test.err},
+			}}}
+			t.Cleanup(app.closeTerminalOutput)
+			if code := app.Run(t.Context(), []string{"relay", "add", test.url, "--no-browser"}); code != ExitFailure {
+				t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+			}
+			if stdout.Len() != 0 || stderr.String() != test.wantErr {
+				t.Fatalf("stdout=%q stderr=%q, want stderr %q", stdout.String(), stderr.String(), test.wantErr)
+			}
+		})
 	}
-	const want = "relay setup: relay is unreachable or temporarily unavailable\n"
-	if stderr.String() != want {
-		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+}
+
+func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
+	const relayURL = "https://relay.example"
+	for _, test := range []struct {
+		name       string
+		cancelHTTP func() relaysetup.HTTPClient
+		wantErr    string
+	}{
+		{
+			name: "unreachable relay",
+			cancelHTTP: func() relaysetup.HTTPClient {
+				return failingHTTPClient{err: errors.New("dial tcp 127.0.0.1:1: connect: connection refused")}
+			},
+			wantErr: "relay cancel: could not reach relay\n",
+		},
+		{
+			name: "server 503",
+			cancelHTTP: func() relaysetup.HTTPClient {
+				return httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+					writer.WriteHeader(http.StatusServiceUnavailable)
+				})).Client()
+			},
+			wantErr: "relay cancel: relay is temporarily unavailable (HTTP 503)\n",
+		},
+		{
+			name: "coded refusal",
+			cancelHTTP: func() relaysetup.HTTPClient {
+				return httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+					writer.WriteHeader(http.StatusBadRequest)
+					_, _ = writer.Write([]byte(`{"error":"invalid_request"}`))
+				})).Client()
+			},
+			wantErr: "relay cancel: relay reported invalid_request\n",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Unix(1_700_000_000, 0)
+			ctx, cancel := context.WithCancel(t.Context())
+			setupServer := httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				var resp any
+				switch request.URL.Path {
+				case "/.well-known/windshare":
+					resp = map[string]any{"version": 1, "access": "restricted", "relay_url": relayURL, "console_url": relayURL}
+				case "/api/enrollments":
+					resp = map[string]any{
+						"enrollment_id":             "pending-cancel",
+						"user_code":                 "ABCD-EFGH",
+						"verification_uri_complete": relayURL + "/?code=ABCD-EFGH",
+						"expires_at":                now.Add(time.Minute).UnixMilli(),
+						"interval_ms":               5000,
+					}
+				case "/api/enrollments/claim":
+					cancel()
+					writer.WriteHeader(http.StatusAccepted)
+					resp = map[string]any{"error": "authorization_pending", "retry_after_ms": 5000}
+				default:
+					t.Errorf("unexpected endpoint %s", request.URL.Path)
+					writer.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if err := json.NewEncoder(writer).Encode(resp); err != nil {
+					t.Error(err)
+				}
+			}))
+			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+			var setupOut, setupErr bytes.Buffer
+			setupApp := &App{Stdout: &setupOut, Stderr: &setupErr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
+				Store: relaysetup.FileStore{Settings: store}, HTTP: setupServer.Client(), Now: func() time.Time { return now },
+			}}}
+			t.Cleanup(setupApp.closeTerminalOutput)
+			if code := setupApp.Run(ctx, []string{"relay", "add", relayURL, "--no-browser"}); code != ExitFailure {
+				t.Fatalf("interrupted add exit=%d stderr=%q", code, setupErr.String())
+			}
+
+			var stdout, stderr bytes.Buffer
+			cancelApp := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
+				Store: relaysetup.FileStore{Settings: store}, HTTP: test.cancelHTTP(), Now: func() time.Time { return now },
+			}}}
+			t.Cleanup(cancelApp.closeTerminalOutput)
+			if code := cancelApp.Run(t.Context(), []string{"relay", "cancel", relayURL}); code != ExitFailure {
+				t.Fatalf("cancel exit=%d stderr=%q", code, stderr.String())
+			}
+			if stdout.Len() != 0 || stderr.String() != test.wantErr {
+				t.Fatalf("stdout=%q stderr=%q, want stderr %q", stdout.String(), stderr.String(), test.wantErr)
+			}
+		})
 	}
 }

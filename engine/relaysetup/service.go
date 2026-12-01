@@ -127,9 +127,9 @@ func (service *Service) Run(ctx context.Context, request Request, progress func(
 	run := workflow{dependencies: dependencies}
 	result, resultErr = run.execute(ctx, request, progress)
 	if resultErr != nil {
-		service.dependencies.Log.Info("relay_setup_failed", "operation", request.Operation,
-			"operation_id", store.recovery.OperationID, "relay_url", store.recovery.RelayURL,
-			"recovery", store.recovery.Action, "reason", resultErr)
+		logFailure(service.dependencies.Log, "relay_setup_failed", resultErr,
+			"operation", request.Operation, "operation_id", store.recovery.OperationID,
+			"relay_url", store.recovery.RelayURL, "recovery", store.recovery.Action, "reason", resultErr)
 		resultErr = &SetupError{Recovery: store.recovery, cause: resultErr}
 	}
 	return result, resultErr

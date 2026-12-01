@@ -94,12 +94,12 @@ func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(
 		if err == nil {
 			break
 		}
-		var failure *apiFailure
-		if !errors.As(err, &failure) || !failure.temporary() {
+		stage, retryDelay, ok := transientFailure(err)
+		if !ok {
 			return Result{}, err
 		}
-		run.emit(progress, Progress{Stage: failure.ErrorCode, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID, RetryAfter: failure.delay()})
-		if err := run.dependencies.Wait(ctx, failure.delay()); err != nil {
+		run.emit(progress, Progress{Stage: stage, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID, RetryAfter: retryDelay})
+		if err := run.dependencies.Wait(ctx, retryDelay); err != nil {
 			return Result{}, err
 		}
 	}

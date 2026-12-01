@@ -46,12 +46,12 @@ func (run *workflow) awaitCredential(ctx context.Context, pending *PendingSetup,
 				return installing{Enrollment: current.enrollment(), Credential: credentialValue(credential)}
 			})
 		}
-		var failure *apiFailure
-		if !errors.As(err, &failure) || !failure.temporary() {
+		stage, retryDelay, ok := transientFailure(err)
+		if !ok {
 			return Snapshot{}, err
 		}
-		delay := max(failure.delay(), time.Duration(pending.enrollment().IntervalMS)*time.Millisecond)
-		run.emit(progress, Progress{Stage: failure.ErrorCode, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID, RetryAfter: delay})
+		delay := max(retryDelay, time.Duration(pending.enrollment().IntervalMS)*time.Millisecond)
+		run.emit(progress, Progress{Stage: stage, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID, RetryAfter: delay})
 		if err = run.dependencies.Wait(ctx, delay); err != nil {
 			return Snapshot{}, err
 		}

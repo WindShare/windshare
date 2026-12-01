@@ -48,9 +48,12 @@ func TestSetupTransportTimeoutPreservesConfiguration(t *testing.T) {
 				timeout := service.dependencies.HTTP.(*http.Client).Timeout
 				started := time.Now()
 				_, err := service.Run(t.Context(), Request{URL: "https://relay.example", Operation: AddProfile}, nil)
-				var failure *apiFailure
-				if !errors.As(err, &failure) || !failure.temporary() || time.Since(started) != timeout {
-					t.Fatalf("discovery error=%v elapsed=%s, want timeout after %s", err, time.Since(started), timeout)
+				var transport *transportError
+				stage, _, transient := transientFailure(err)
+				if !errors.As(err, &transport) || !transient || stage != codeTemporarilyUnavailable ||
+					err.Error() != "request to relay timed out" || time.Since(started) != timeout {
+					t.Fatalf("discovery error=%v stage=%q transient=%t elapsed=%s, want timeout after %s",
+						err, stage, transient, time.Since(started), timeout)
 				}
 				synctest.Wait()
 				if requests != 1 || !canceled {
