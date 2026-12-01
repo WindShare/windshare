@@ -223,6 +223,7 @@ messages! {
     SuperWalletAddress => ("Wallet address", "收款地址"),
     SuperCopyAddress => ("Copy address", "复制地址"),
     SuperAddressCopied => ("Copied", "已复制"),
+    SuperCopySupportEmail => ("Copy email", "复制邮箱"),
     SuperPaid => ("I've paid", "我已付款"),
     SuperConfirming => ("Confirming…", "确认中…"),
     SuperUnconfirmed => ("Unable to confirm just yet", "暂时无法确认"),

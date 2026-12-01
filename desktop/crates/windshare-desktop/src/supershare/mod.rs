@@ -11,8 +11,8 @@ mod visuals;
 
 use crate::localization::{LanguageSettings, Text, language};
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task, Window,
-    prelude::*,
+    AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription,
+    Task, Window, prelude::*,
 };
 use payments::{Coin, Payment};
 use state::{
@@ -29,6 +29,13 @@ pub use visuals::brand_mark;
 // Wake hourly while a 1-month activation is active so system sleep or wall-clock
 // adjustments cannot defer local expiration for weeks.
 const EXPIRATION_POLL_CAP: Duration = Duration::from_hours(1);
+const COPY_FEEDBACK: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Copied {
+    Address(Coin),
+    SupportEmail,
+}
 
 pub struct SuperShare {
     preview: bool,
@@ -37,7 +44,8 @@ pub struct SuperShare {
     code: Entity<Input>,
     primary_focus: FocusHandle,
     sequence: usize,
-    copied_address: Option<Coin>,
+    copied: Option<Copied>,
+    copy_reset: Option<Task<()>>,
     expiration_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -85,7 +93,8 @@ impl SuperShare {
             code,
             primary_focus: cx.focus_handle(),
             sequence: 0,
-            copied_address: None,
+            copied: None,
+            copy_reset: None,
             expiration_task: None,
             _subscriptions: subscriptions,
         };
@@ -101,7 +110,7 @@ impl SuperShare {
         self.check_expiration(cx);
         let before = self.state;
         self.state.enter();
-        self.copied_address = None;
+        self.clear_copied();
         tracing::info!(
             event = "supershare.entered", session = std::process::id(),
             enabled = self.state.enabled(), preview = self.preview, ?before, after = ?self.state,
@@ -110,7 +119,7 @@ impl SuperShare {
     }
 
     pub fn leave(&mut self, cx: &mut Context<Self>) {
-        self.copied_address = None;
+        self.clear_copied();
         if let Some(operation) = self.state.page.operation() {
             tracing::info!(
                 event = "supershare.operation_canceled",
@@ -121,6 +130,26 @@ impl SuperShare {
             self.state.page.cancel_pending();
         }
         cx.notify();
+    }
+
+    fn copy_text(&mut self, text: &str, copied: Copied, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.copied = Some(copied);
+        self.copy_reset = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(COPY_FEEDBACK).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.copied == Some(copied) {
+                    this.clear_copied();
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn clear_copied(&mut self) {
+        self.copied = None;
+        self.copy_reset = None;
     }
 
     fn button(id: &'static str, label: &'static str, action: Action, cx: &Context<Self>) -> Button {
@@ -168,7 +197,7 @@ impl SuperShare {
 
     fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let before = self.state;
-        self.copied_address = None;
+        self.clear_copied();
         match action {
             Action::SelectPlan(plan) if matches!(self.state.page, Page::Offer(_)) => {
                 self.state.page = Page::Offer(plan);
@@ -373,7 +402,7 @@ impl Render for SuperShare {
                     .min_h(gpui::px(stage.height))
                     .justify_center()
                     .px(gpui::px(stage.gutter))
-                    .py(gpui::px(32.))
+                    .py(gpui::px(24.))
                     .child(content),
             )
     }

@@ -1,14 +1,12 @@
 use super::{Coin, KOFI_DISPLAY_URL, KOFI_URL, Payment, artwork, code};
 use crate::{
     localization::{Text, language},
-    supershare::{SuperShare, state::Action},
+    supershare::{Copied, SuperShare, state::Action},
 };
-use gpui::{ClipboardItem, Context, Div, div, prelude::*, px};
-use std::time::Duration;
+use gpui::{Context, Div, div, prelude::*, px};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, row};
 
 const MARK_SIDE: f32 = 22.;
-const COPY_FEEDBACK: Duration = Duration::from_secs(2);
 
 impl SuperShare {
     pub(in crate::supershare) fn payment_tabs(
@@ -173,7 +171,7 @@ impl SuperShare {
     fn wallet_details(&self, theme: Theme, coin: Coin, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         let wallet = coin.wallet();
-        let copied = self.copied_address == Some(coin);
+        let copied = self.copied == Some(Copied::Address(coin));
         column()
             .flex_1()
             .min_w_0()
@@ -214,27 +212,13 @@ impl SuperShare {
     }
 
     fn copy_address(&mut self, coin: Coin, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(coin.wallet().address.to_owned()));
-        self.copied_address = Some(coin);
-        self.sequence += 1;
-        let operation = self.sequence;
+        let wallet = coin.wallet();
         tracing::info!(
             event = "supershare.address_copied",
             session = std::process::id(),
-            operation,
             ?coin,
-            network = coin.wallet().network,
+            network = wallet.network,
         );
-        cx.notify();
-        cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(COPY_FEEDBACK).await;
-            let _ = view.update(cx, |this, cx| {
-                if this.sequence == operation {
-                    this.copied_address = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.copy_text(wallet.address, Copied::Address(coin), cx);
     }
 }

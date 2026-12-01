@@ -1,5 +1,5 @@
 use super::{
-    SuperShare,
+    Copied, SuperShare,
     layout::Stage,
     payments::Payment,
     state::{Action, Confirmation, Plan},
@@ -7,10 +7,11 @@ use super::{
 };
 use crate::localization::{Text, language};
 use gpui::{Context, Div, prelude::*, px};
-use windshare_ui::{ButtonStyle, Icon, Theme, Tone, column, icon, row};
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
 const CHECKOUT_MAX_WIDTH: f32 = 760.;
 const STACKED_PAYMENT_WIDTH: f32 = 640.;
+const SUPPORT_EMAIL: &str = "help@windshare.cc";
 
 impl SuperShare {
     pub(super) fn checkout_page(
@@ -27,11 +28,11 @@ impl SuperShare {
             .w_full()
             .max_w(px(CHECKOUT_MAX_WIDTH))
             .mx_auto()
-            .gap(px(22.))
+            .gap(px(18.))
             .child(Self::page_navigation(theme, cx))
             .child(
                 column()
-                    .gap(px(28.))
+                    .gap(px(24.))
                     .child(
                         row()
                             .justify_between()
@@ -59,7 +60,12 @@ impl SuperShare {
                         stage.content_width < STACKED_PAYMENT_WIDTH,
                         cx,
                     ))
-                    .child(self.confirmation_view(theme, confirmation, cx)),
+                    .child(
+                        column()
+                            .gap(px(12.))
+                            .child(self.confirmation_view(theme, confirmation, cx))
+                            .child(self.support_contact(cx)),
+                    ),
             )
     }
 
@@ -97,10 +103,10 @@ impl SuperShare {
             Confirmation::Unconfirmed => Text::SuperRetry,
         };
         column()
-            .gap(px(14.))
+            .gap(px(12.))
             .child(
                 column()
-                    .min_h(px(34.))
+                    .min_h(px(30.))
                     .items_center()
                     .justify_center()
                     .gap(px(9.))
@@ -127,5 +133,40 @@ impl SuperShare {
                     .disabled(confirmation.busy())
                     .focus_handle(&self.primary_focus),
             )
+    }
+
+    fn support_contact(&self, cx: &Context<Self>) -> Div {
+        let locale = language(cx);
+        let copied = self.copied == Some(Copied::SupportEmail);
+        // Copy rather than opening mailto: so Windows users relying on webmail avoid unconfigured
+        // OS mail-handler dialogs.
+        row().justify_center().child(
+            Button::new(
+                "super-support-email",
+                if copied {
+                    locale.text(Text::Copied)
+                } else {
+                    SUPPORT_EMAIL
+                },
+            )
+            .icon(if copied { Icon::Check } else { Icon::Mail })
+            .style(if copied {
+                ButtonStyle::Tinted(Tone::Mint)
+            } else {
+                ButtonStyle::Quiet
+            })
+            .compact()
+            .tooltip(locale.text(Text::SuperCopySupportEmail))
+            .on_press(cx.listener(|this, (), _, cx| this.copy_support_email(cx))),
+        )
+    }
+
+    fn copy_support_email(&mut self, cx: &mut Context<Self>) {
+        tracing::info!(
+            event = "supershare.support_email_copied",
+            session = std::process::id(),
+            email = SUPPORT_EMAIL,
+        );
+        self.copy_text(SUPPORT_EMAIL, Copied::SupportEmail, cx);
     }
 }
