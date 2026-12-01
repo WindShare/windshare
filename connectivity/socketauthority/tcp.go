@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 
 	"github.com/pion/ice/v4"
 )
@@ -100,7 +101,7 @@ func (l *Lease) PrepareTCP() error {
 			_ = allocated.Close()
 			return err
 		}
-		endpoint := tcpEndpoint{address: listener.Addr().(*net.TCPAddr).AddrPort(), mux: ice.NewTCPMuxDefault(ice.TCPMuxParams{Listener: listener})}
+		endpoint := tcpEndpoint{address: listener.Addr().(*net.TCPAddr).AddrPort(), mux: ice.NewTCPMuxDefault(ice.TCPMuxParams{Listener: trackAccepted(listener)})}
 		allocated.endpoints = append(allocated.endpoints, endpoint)
 	}
 	l.entry.tcp = allocated
@@ -126,4 +127,74 @@ func (l *Lease) TCP() *TCPMux {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return l.entry.tcp
+}
+
+// trackedListener closes accepted connections when the ICE TCP mux closes.
+// Pion only closes connections that have already delivered their first STUN
+// binding. A peer connection still awaiting it would otherwise hold
+// TCPMuxDefault.Close for the first-binding timeout (30 seconds), and a binding
+// arriving after Close would recreate a packet connection that only its
+// 30-second alive timer retires.
+type trackedListener struct {
+	net.Listener
+	mu     sync.Mutex
+	closed bool
+	conns  map[*trackedConn]struct{}
+}
+
+type trackedConn struct {
+	net.Conn
+	owner *trackedListener
+	once  sync.Once
+}
+
+func trackAccepted(listener net.Listener) *trackedListener {
+	return &trackedListener{Listener: listener, conns: make(map[*trackedConn]struct{})}
+}
+
+func (l *trackedListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	tracked := &trackedConn{Conn: conn, owner: l}
+	l.conns[tracked] = struct{}{}
+	l.mu.Unlock()
+	return tracked, nil
+}
+
+// Close runs inside TCPMuxDefault.Close while Pion holds the mux lock (m.mu),
+// so it must only close sockets and never call back into the mux.
+func (l *trackedListener) Close() error {
+	l.mu.Lock()
+	l.closed = true
+	conns := make([]*trackedConn, 0, len(l.conns))
+	for conn := range l.conns {
+		conns = append(conns, conn)
+	}
+	l.mu.Unlock()
+	err := l.Listener.Close()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	return err
+}
+
+// Close is idempotent: the listener and Pion may both close a connection, and
+// only the first call reports the socket's close error.
+func (c *trackedConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		err = c.Conn.Close()
+		c.owner.mu.Lock()
+		delete(c.owner.conns, c)
+		c.owner.mu.Unlock()
+	})
+	return err
 }
