@@ -1,15 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { PortalIcon } from '../portal/PortalIcon'
 import { usePreferences } from '../preferences/use-preferences'
+import { AlipayPanel } from './AlipayPanel'
 import { DirectCryptoPanel } from './DirectCryptoPanel'
-import { QrCodeSvg } from './QrCodeSvg'
 import {
   classifyCryptoIntentError,
   createCryptoIntent,
   type CryptoIntentErrorKind,
 } from './api'
 import {
-  AFDIAN_ORDER_URL,
   DEFAULT_DIRECT_WALLET_ID,
   KOFI_PAGE_URL,
   canCreateCryptoIntent,
@@ -26,10 +25,10 @@ import {
 } from './format'
 import { useDonateCopy } from './locales/use-donate-copy'
 
-type DonateChannel = 'afdian' | 'kofi' | 'crypto'
-type CryptoSubMode = 'checkout' | 'direct'
+type DonateChannel = 'alipay' | 'kofi' | 'crypto'
+type CryptoSubMode = 'direct' | 'checkout'
 
-const CHANNELS: readonly DonateChannel[] = ['afdian', 'kofi', 'crypto']
+const CHANNELS: readonly DonateChannel[] = ['alipay', 'kofi', 'crypto']
 
 interface DonateActionsProps {
   readonly submittedFromCheckout: boolean
@@ -276,11 +275,11 @@ export function DonateActions({
   const { language } = usePreferences()
   const t = useDonateCopy()
   const [selectedChannel, setSelectedChannel] = useState<DonateChannel | null>(null)
-  const [cryptoMode, setCryptoMode] = useState<CryptoSubMode>('checkout')
+  const [cryptoMode, setCryptoMode] = useState<CryptoSubMode>('direct')
   const [selectedCoin, setSelectedCoin] = useState<CryptoWalletId>(DEFAULT_DIRECT_WALLET_ID)
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([])
 
-  const defaultChannel: DonateChannel = language === 'zh-CN' ? 'afdian' : 'kofi'
+  const defaultChannel: DonateChannel = language === 'zh-CN' ? 'alipay' : 'kofi'
   const activeChannel = selectedChannel ?? defaultChannel
   const hostedCryptoAllowed = typeof window !== 'undefined'
     && canCreateCryptoIntent(window.location.origin, { allowLocalhost: import.meta.env.DEV })
@@ -302,7 +301,7 @@ export function DonateActions({
   }
 
   const tabLabels: Readonly<Record<DonateChannel, string>> = {
-    afdian: t.tabAfdian,
+    alipay: t.tabAlipay,
     kofi: t.tabKofi,
     crypto: t.tabCrypto,
   }
@@ -348,29 +347,14 @@ export function DonateActions({
       </div>
 
       <div className="donate-panel-body">
-        {activeChannel === 'afdian' && (
+        {activeChannel === 'alipay' && (
           <div
-            id="donate-panel-afdian"
+            id="donate-panel-alipay"
             role="tabpanel"
-            aria-labelledby="donate-tab-afdian"
+            aria-labelledby="donate-tab-alipay"
             className="donate-panel-stack"
           >
-            <a
-              href={AFDIAN_ORDER_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="portal-btn-primary donate-cta-link"
-            >
-              <span>{t.afdianCta}</span>
-              <PortalIcon name="arrow" size={18} />
-            </a>
-            <div className="donate-qr-box">
-              <div className="donate-qr-frame">
-                <QrCodeSvg value={AFDIAN_ORDER_URL} label={t.afdianQrLabel} />
-              </div>
-              <span className="donate-qr-caption">{t.afdianScanHint}</span>
-            </div>
-            <p className="donate-note">{t.afdianNotice}</p>
+            <AlipayPanel />
           </div>
         )}
 
@@ -411,28 +395,28 @@ export function DonateActions({
                   <button
                     type="button"
                     className="donate-crypto-mode-btn"
-                    aria-pressed={cryptoMode === 'checkout'}
-                    onClick={() => setCryptoMode('checkout')}
-                  >
-                    {t.cryptoModeCheckout}
-                  </button>
-                  <button
-                    type="button"
-                    className="donate-crypto-mode-btn"
                     aria-pressed={cryptoMode === 'direct'}
                     onClick={() => setCryptoMode('direct')}
                   >
                     {t.cryptoModeDirect}
                   </button>
+                  <button
+                    type="button"
+                    className="donate-crypto-mode-btn"
+                    aria-pressed={cryptoMode === 'checkout'}
+                    onClick={() => setCryptoMode('checkout')}
+                  >
+                    {t.cryptoModeCheckout}
+                  </button>
                 </div>
-                {cryptoMode === 'checkout' ? (
-                  <CryptoCheckoutForm onSwitchToDirect={() => setCryptoMode('direct')} />
-                ) : (
+                {cryptoMode === 'direct' ? (
                   <DirectCryptoPanel
                     selectedCoin={selectedCoin}
                     onSelectCoin={setSelectedCoin}
                     showSelfHostFooter={false}
                   />
+                ) : (
+                  <CryptoCheckoutForm onSwitchToDirect={() => setCryptoMode('direct')} />
                 )}
               </>
             ) : (

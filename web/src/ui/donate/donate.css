@@ -133,35 +133,85 @@
   text-decoration: none;
 }
 
-.donate-qr-box {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  padding: 20px;
-  border: 1px solid var(--portal-border-soft);
-  border-radius: 12px;
-  background: var(--portal-inset);
-}
-
-.donate-qr-frame {
-  width: 176px;
-  height: 176px;
-  padding: 8px;
-  border-radius: 10px;
-  background: #ffffff;
-  border: 1px solid var(--portal-border-soft);
-}
-
 .donate-qr-svg {
   display: block;
   width: 100%;
   height: 100%;
 }
 
-.donate-qr-caption {
-  color: var(--portal-muted);
-  font-size: 12px;
+.donate-alipay-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 32px 24px 28px;
+  border: 1px solid var(--portal-border-soft);
+  border-radius: 14px;
+  background: var(--portal-inset);
+}
+
+.donate-alipay-qr-frame {
+  box-sizing: border-box;
+  width: min(212px, 100%);
+  aspect-ratio: 1;
+  padding: 6px;
+  border: 1px solid var(--portal-border);
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 4px 16px var(--portal-shadow);
+  overflow: hidden;
+}
+
+.donate-alipay-caption {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--portal-text);
+  font-size: 13.5px;
+  font-weight: 560;
+  line-height: 1.4;
+}
+
+/* On desktop, qr.alipay.com redirects to an app-download page, so keep the card
+   purely scan-focused and reveal the direct app handoff only on mobile/touch. */
+.donate-alipay-mobile-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  box-sizing: border-box;
+  width: min(212px, 100%);
+  min-height: 44px;
+  margin-top: 2px;
+  padding: 9px 14px;
+  border: 1px solid var(--portal-border-strong);
+  border-radius: 9px;
+  background: var(--portal-surface);
+  color: var(--portal-text);
+  font-size: 13px;
+  font-weight: 560;
+  text-decoration: none;
+  transition: color 160ms, background-color 160ms, border-color 160ms, transform 160ms var(--portal-ease);
+}
+
+.donate-alipay-mobile-btn:hover {
+  background: var(--portal-wash);
+  border-color: var(--portal-accent);
+  color: var(--portal-accent);
+}
+
+.donate-alipay-mobile-btn:active {
+  background: var(--portal-border);
+  transform: translateY(1px);
+}
+
+.donate-alipay-mobile-btn svg {
+  transition: transform 180ms var(--portal-ease);
+}
+
+.donate-alipay-mobile-btn:hover svg {
+  transform: translateX(2px);
 }
 
 .donate-note {
@@ -912,6 +962,7 @@
   font-size: 12.5px;
   line-height: 1.6;
   max-width: 340px;
+  text-wrap: balance;
 }
 
 .donate-retry-btn {
@@ -1028,6 +1079,12 @@
   }
 }
 
+@media (max-width: 600px), (hover: none) and (pointer: coarse) {
+  .donate-alipay-mobile-btn {
+    display: inline-flex;
+  }
+}
+
 /* Expand compact utility buttons to comfortable touch targets only on narrow or
    coarse-pointer devices, preserving restrained visual density on desktop. */
 @media (max-width: 600px), (pointer: coarse) {
@@ -1071,6 +1128,10 @@
 /* Switch from equal-width segments to content-proportional tabs and stack the
    direct wallet QR card vertically whenever the actions card gets narrow. */
 @container donate-actions (max-width: 420px) {
+  .donate-alipay-card {
+    padding: 24px 18px 22px;
+  }
+
   .donate-tabs {
     display: flex;
   }
