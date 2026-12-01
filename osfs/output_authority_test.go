@@ -68,11 +68,29 @@ func TestOutputOutcomeVocabularyIsClosed(t *testing.T) {
 	}
 
 	if OutputFailureStage(0).Valid() || OutputFailureStage(255).Valid() ||
+		OutputDestinationBindingReason(0).Valid() || OutputDestinationBindingReason(255).Valid() ||
 		NativeErrorClass(0).Valid() || NativeErrorClass(255).Valid() {
 		t.Fatal("unknown native outcome value was accepted")
 	}
-	if OutputFailureStage(255).String() != "" || NativeErrorClass(255).String() != "" {
+	if OutputFailureStage(255).String() != "" || OutputDestinationBindingReason(255).String() != "" || NativeErrorClass(255).String() != "" {
 		t.Fatal("native outcome vocabulary is not fail-closed")
+	}
+	for _, reason := range []struct {
+		value OutputDestinationBindingReason
+		name  string
+	}{
+		{OutputDestinationBindingAccessDenied, "access_denied"},
+		{OutputDestinationBindingNotFound, "not_found"},
+		{OutputDestinationBindingNotADirectory, "not_a_directory"},
+		{OutputDestinationBindingReadOnly, "read_only"},
+		{OutputDestinationBindingUnsupportedFilesystem, "unsupported_filesystem"},
+		{OutputDestinationBindingNoSpace, "no_space"},
+		{OutputDestinationBindingInUse, "in_use"},
+		{OutputDestinationBindingIO, "io"},
+	} {
+		if !reason.value.Valid() || reason.value.String() != reason.name {
+			t.Fatalf("destination binding reason %d = %q, want %q", reason.value, reason.value, reason.name)
+		}
 	}
 	if !(OutputDiagnostic{
 		Stage:            OutputFailureDurability,

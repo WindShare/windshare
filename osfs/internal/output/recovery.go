@@ -109,7 +109,7 @@ func ListOperations(ctx context.Context, rootPath string) (RecoveryInventory, er
 	}
 	root, _, err := OpenContainer(filepath.Clean(rootPath), false)
 	if err != nil {
-		return RecoveryInventory{}, DiagnoseFailure(FailureDestinationBinding, err)
+		return RecoveryInventory{}, diagnoseDestinationBindingFailure(bindingStepOpenContainer, err)
 	}
 	defer root.Close()
 
@@ -370,7 +370,7 @@ func DiscardOperation(
 	}
 	root, _, err := OpenContainer(filepath.Clean(rootPath), false)
 	if err != nil {
-		return RecoverySummary{}, DiagnoseFailure(FailureDestinationBinding, err)
+		return RecoverySummary{}, diagnoseDestinationBindingFailure(bindingStepOpenContainer, err)
 	}
 	// Preserve root close errors under FailureClose without clearing a valid
 	// summary so callers can distinguish completed cleanup from release failure.

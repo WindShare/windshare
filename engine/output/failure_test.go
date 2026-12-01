@@ -51,10 +51,24 @@ func TestFailureLookupIsBoundedAndDoesNotInventProviderEvidence(t *testing.T) {
 			t.Fatalf("invented cleanup: %v", got)
 		}
 	}
-	for _, diagnostic := range []FailureDiagnostic{{}, {Stage: 255}} {
+	for _, diagnostic := range []FailureDiagnostic{
+		{},
+		{Stage: 255},
+		{Stage: FailureCreate, DestinationBinding: DestinationBindingAccessDenied},
+		{Stage: FailureDestinationBinding, DestinationBinding: 255},
+	} {
 		if _, ok := SealFailure(errors.New("cause"), diagnostic); ok {
-			t.Fatal("invalid stage accepted")
+			t.Fatalf("invalid diagnostic %+v accepted", diagnostic)
 		}
+	}
+	for reason := DestinationBindingAccessDenied; reason <= DestinationBindingIO; reason++ {
+		if !reason.Valid() || reason.String() == "" {
+			t.Fatalf("missing destination binding reason %d", reason)
+		}
+	}
+	if DestinationBindingReason(0).Valid() || DestinationBindingReason(0).String() != "" ||
+		DestinationBindingReason(255).Valid() || DestinationBindingReason(255).String() != "" {
+		t.Fatal("destination binding reason vocabulary is not fail-closed")
 	}
 	if _, ok := SealFailure(nil, FailureDiagnostic{Stage: FailureClose}); ok {
 		t.Fatal("nil cause accepted")

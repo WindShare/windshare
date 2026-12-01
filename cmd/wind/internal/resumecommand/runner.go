@@ -7,6 +7,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/output"
 )
 
 // Parse validates resume list/discard arguments before the caller acquires
@@ -177,6 +178,10 @@ func (runner Runner) reportListOpenFailure(err error) command.ExitCode {
 		message = "command was cancelled; no additional objects were changed"
 	case engine.RecoveryFailureBusy:
 		message = "destination resume authority is already in use"
+	default:
+		if binding := destinationBindingResumeMessage(failure.Detail); binding != "" {
+			message = binding
+		}
 	}
 	runner.dependencies.logger.Logf("resume list: %s", message)
 	return command.ExitFailure
@@ -275,7 +280,9 @@ func (runner Runner) reportDiscardFailure(itemNumber int, failure *engine.Recove
 	case resumeCommandCancelledReason:
 		message = "command was cancelled; no additional objects were changed"
 	default:
-		if failure.Kind == engine.RecoveryFailureNeedsAttention && failure.Reason != resumeOperationUnknownReason {
+		if binding := destinationBindingResumeMessage(failure.Detail); binding != "" {
+			message = binding
+		} else if failure.Kind == engine.RecoveryFailureNeedsAttention && failure.Reason != resumeOperationUnknownReason {
 			message = "destination state could not be verified; no objects were changed"
 		}
 	}
@@ -283,6 +290,32 @@ func (runner Runner) reportDiscardFailure(itemNumber int, failure *engine.Recove
 		failureStatus(failure, resumeDiscardStatusNeedsAttention),
 		itemNumber, failure.Reason, message, presentFailureDetail(failure),
 	)
+}
+
+func destinationBindingResumeMessage(detail engine.RecoveryFailureDetail) string {
+	if detail.Stage != output.FailureDestinationBinding {
+		return ""
+	}
+	switch detail.DestinationBinding {
+	case output.DestinationBindingNotFound:
+		return "output directory was not found; check -o; no objects were changed"
+	case output.DestinationBindingNotADirectory:
+		return "output destination is not a directory; check -o; no objects were changed"
+	case output.DestinationBindingAccessDenied:
+		return "output directory could not be opened: permission denied; check -o; no objects were changed"
+	case output.DestinationBindingReadOnly:
+		return "output directory is on a read-only filesystem; check -o; no objects were changed"
+	case output.DestinationBindingUnsupportedFilesystem:
+		return "output directory is on an unsupported filesystem; check -o; no objects were changed"
+	case output.DestinationBindingNoSpace:
+		return "output directory has no space left on the device; no objects were changed"
+	case output.DestinationBindingInUse:
+		return "output directory is in use by another program; no objects were changed"
+	case output.DestinationBindingIO:
+		return "output directory could not be read (I/O error); no objects were changed"
+	default:
+		return ""
+	}
 }
 
 func (runner Runner) reportDiscardControl(

@@ -32,6 +32,19 @@ const (
 	OutputFailureClose              = output.FailureClose
 )
 
+type OutputDestinationBindingReason = output.DestinationBindingReason
+
+const (
+	OutputDestinationBindingAccessDenied          = output.DestinationBindingAccessDenied
+	OutputDestinationBindingNotFound              = output.DestinationBindingNotFound
+	OutputDestinationBindingNotADirectory         = output.DestinationBindingNotADirectory
+	OutputDestinationBindingReadOnly              = output.DestinationBindingReadOnly
+	OutputDestinationBindingUnsupportedFilesystem = output.DestinationBindingUnsupportedFilesystem
+	OutputDestinationBindingNoSpace               = output.DestinationBindingNoSpace
+	OutputDestinationBindingInUse                 = output.DestinationBindingInUse
+	OutputDestinationBindingIO                    = output.DestinationBindingIO
+)
+
 type OutputLookupKind = output.LookupKind
 
 const (

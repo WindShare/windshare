@@ -25,6 +25,7 @@ var (
 	ErrNameRejected       = errors.New("osfs: destination rejects the output name")
 	ErrNamespaceLockBusy  = errors.New("osfs: output namespace lock is already held")
 	ErrUnsupportedOutput  = errors.New("osfs: recoverable native output is unsupported by the destination")
+	ErrNotDirectory       = errors.New("osfs: destination is not a directory")
 )
 
 // AttentionError preserves the attention reason when CreateOperation re-checks
@@ -163,15 +164,69 @@ func ClassifyNativeError(err error) (NativeErrorClass, bool) {
 	}
 }
 
+type DestinationBindingReason uint8
+
+const (
+	DestinationBindingAccessDenied DestinationBindingReason = iota + 1
+	DestinationBindingNotFound
+	DestinationBindingNotADirectory
+	DestinationBindingReadOnly
+	DestinationBindingUnsupportedFilesystem
+	DestinationBindingNoSpace
+	DestinationBindingInUse
+	DestinationBindingIO
+)
+
+func (reason DestinationBindingReason) Valid() bool {
+	return reason >= DestinationBindingAccessDenied && reason <= DestinationBindingIO
+}
+
+func (reason DestinationBindingReason) String() string {
+	switch reason {
+	case DestinationBindingAccessDenied:
+		return "access_denied"
+	case DestinationBindingNotFound:
+		return "not_found"
+	case DestinationBindingNotADirectory:
+		return "not_a_directory"
+	case DestinationBindingReadOnly:
+		return "read_only"
+	case DestinationBindingUnsupportedFilesystem:
+		return "unsupported_filesystem"
+	case DestinationBindingNoSpace:
+		return "no_space"
+	case DestinationBindingInUse:
+		return "in_use"
+	case DestinationBindingIO:
+		return "io"
+	default:
+		return ""
+	}
+}
+
+type destinationBindingStep uint8
+
+const (
+	bindingStepNone destinationBindingStep = iota
+	bindingStepOpenContainer
+	bindingStepProbeDestination
+	bindingStepValidateSupport
+)
+
 // Diagnostic is value-only native failure evidence extracted at adapter edges.
 type Diagnostic struct {
-	Stage            FailureStage
-	NativeErrorClass NativeErrorClass
-	Fault            transferfault.Fault
+	Stage              FailureStage
+	DestinationBinding DestinationBindingReason
+	NativeErrorClass   NativeErrorClass
+	Fault              transferfault.Fault
 }
 
 func (diagnostic Diagnostic) Valid() bool {
 	if !diagnostic.Stage.Valid() {
+		return false
+	}
+	if diagnostic.DestinationBinding != 0 &&
+		(diagnostic.Stage != FailureDestinationBinding || !diagnostic.DestinationBinding.Valid()) {
 		return false
 	}
 	if diagnostic.NativeErrorClass != 0 && !diagnostic.NativeErrorClass.Valid() {
@@ -271,6 +326,61 @@ func DiagnoseFailure(stage FailureStage, cause error) error {
 		return cause
 	}
 	return &diagnosticError{diagnostic: buildDiagnostic(stage, cause), cause: cause}
+}
+
+// diagnoseDestinationBindingFailure records step-aware destination binding
+// evidence so callers never infer container absence from probe failures inside
+// an already-opened directory (for example, /proc returning ENOENT on mkdir).
+func diagnoseDestinationBindingFailure(step destinationBindingStep, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return cause
+	}
+	if _, existing := DiagnosticFor(cause); existing {
+		return cause
+	}
+	diagnostic := buildDiagnostic(FailureDestinationBinding, cause)
+	diagnostic.DestinationBinding = classifyDestinationBindingReason(step, cause, diagnostic.NativeErrorClass)
+	return &diagnosticError{diagnostic: diagnostic, cause: cause}
+}
+
+func classifyDestinationBindingReason(
+	step destinationBindingStep,
+	cause error,
+	nativeClass NativeErrorClass,
+) DestinationBindingReason {
+	if step == bindingStepValidateSupport || errors.Is(cause, ErrUnsupportedOutput) {
+		return DestinationBindingUnsupportedFilesystem
+	}
+	if step == bindingStepNone {
+		return 0
+	}
+	openingContainer := step == bindingStepOpenContainer
+	if openingContainer && errors.Is(cause, ErrNotDirectory) {
+		return DestinationBindingNotADirectory
+	}
+	if reason, ok := classifyPlatformBindingError(cause, openingContainer); ok {
+		return reason
+	}
+	switch nativeClass {
+	case NativeErrorAccessDenied:
+		return DestinationBindingAccessDenied
+	case NativeErrorNotFound:
+		if openingContainer {
+			return DestinationBindingNotFound
+		}
+		return 0
+	case NativeErrorUnsupported:
+		return DestinationBindingUnsupportedFilesystem
+	case NativeErrorSharingViolation:
+		return DestinationBindingInUse
+	case NativeErrorIO:
+		return DestinationBindingIO
+	default:
+		return 0
+	}
 }
 
 func freezeFailure(primary, cleanup error) error {

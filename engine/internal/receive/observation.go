@@ -42,6 +42,7 @@ type observationState struct {
 	failure      error
 	localFailure LocalFailure
 	failureCode  FailureCode
+	destination  string
 	cleanupError error
 }
 type getObservation struct {
@@ -128,6 +129,16 @@ func (o getObservation) fail(code stepOutcome, cause error) stepOutcome {
 	o.mu.Lock()
 	o.localFailure = LocalFailureNone
 	o.failureCode = 0
+	o.destination = ""
+	o.failure = cause
+	o.mu.Unlock()
+	return code
+}
+func (o getObservation) failDestination(code stepOutcome, destination string, cause error) stepOutcome {
+	o.mu.Lock()
+	o.localFailure = LocalFailureNone
+	o.failureCode = 0
+	o.destination = destination
 	o.failure = cause
 	o.mu.Unlock()
 	return code
@@ -136,6 +147,7 @@ func (o getObservation) failLocal(code stepOutcome, local LocalFailure, cause er
 	o.mu.Lock()
 	o.localFailure = local
 	o.failureCode = 0
+	o.destination = ""
 	o.failure = cause
 	o.mu.Unlock()
 	return code
@@ -144,6 +156,7 @@ func (o getObservation) failCode(code stepOutcome, failure FailureCode, cause er
 	o.mu.Lock()
 	o.localFailure = LocalFailureNone
 	o.failureCode = failure
+	o.destination = ""
 	o.failure = cause
 	o.mu.Unlock()
 	return code
@@ -260,7 +273,7 @@ func (o getObservation) admission(decision receiverAdmissionDecision) {
 func (o getObservation) failureSnapshot() Failure {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return Failure{Local: o.localFailure, Code: o.failureCode, Cause: o.failure}
+	return Failure{Local: o.localFailure, Code: o.failureCode, Destination: o.destination, Cause: o.failure}
 }
 func (o getObservation) recordCleanup(cause error) {
 	o.mu.Lock()

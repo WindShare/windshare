@@ -325,16 +325,23 @@ func (renderer *Renderer) RenderTraceOpenFailure(exists bool) {
 	renderer.finish(statusLine(symbols.Failure, "Error: "+message, terminalcanvas.StyleError))
 }
 
-func (renderer *Renderer) RenderCommandFailed(isShare bool, failure engine.Failure) {
+// CommandKind distinguishes CLI command contracts when rendering terminal
+// failures so guidance matches what the command is allowed to do.
+type CommandKind uint8
+
+const (
+	CommandGet CommandKind = iota
+	CommandShare
+	CommandResumeRetry
+)
+
+func (renderer *Renderer) RenderCommandFailed(command CommandKind, failure engine.Failure) {
 	if renderer == nil {
 		return
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
-	message := failureMessage(failure)
-	if isShare && (failure.Code == engine.FailureNetworkUnavailable || failure.Code == engine.FailureAccountStorageError) {
-		message += " Alternatively, " + ConfigureRelaysGuidance + "."
-	}
+	message := commandFailureMessage(command, failure)
 	symbols := SelectSymbols(renderer.capabilities.Snapshot().Unicode)
 	renderer.finish(statusLine(symbols.Failure, "Error: "+message, terminalcanvas.StyleError))
 }

@@ -71,7 +71,7 @@ func (a *runner) prepareGetOutput(
 	if err := authority.BindDestination(ctx); err != nil {
 		closeErr := authority.Close()
 		observation.recordCleanup(closeErr)
-		return getOutputPreparation{}, observation.fail(stepLocalFailure, errors.Join(err, closeErr))
+		return getOutputPreparation{}, observation.failDestination(stepLocalFailure, outputRoot, errors.Join(err, closeErr))
 	}
 	return getOutputPreparation{
 		authority: authority, displayRoot: outputRoot, operation: new(getOutputOperation), admission: request.admission, operationID: request.operationID,

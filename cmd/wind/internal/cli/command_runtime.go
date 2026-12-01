@@ -19,6 +19,7 @@ import (
 const (
 	commandShare              = "share"
 	commandGet                = "get"
+	commandResumeRetry        = "resume retry"
 	defaultDiagnosticCapacity = 256
 )
 
@@ -48,7 +49,7 @@ type terminalOutcome struct {
 }
 
 type commandRuntime struct {
-	command             string
+	commandKind         humanoutput.CommandKind
 	clock               commandClock
 	human               *humanoutput.Renderer
 	trace               runTraceRecorder
@@ -75,7 +76,18 @@ func (a *App) newCommandRuntime(
 	command string,
 	options observationOptions,
 ) (*commandRuntime, error) {
-	if command != commandShare && command != commandGet {
+	var (
+		traceCommand string
+		commandKind  humanoutput.CommandKind
+	)
+	switch command {
+	case commandShare:
+		traceCommand, commandKind = commandShare, humanoutput.CommandShare
+	case commandGet:
+		traceCommand, commandKind = commandGet, humanoutput.CommandGet
+	case commandResumeRetry:
+		traceCommand, commandKind = commandGet, humanoutput.CommandResumeRetry
+	default:
 		return nil, errCommandRuntimeConfig
 	}
 	if err := options.validate(); err != nil {
@@ -93,13 +105,13 @@ func (a *App) newCommandRuntime(
 		return nil, errCommandRuntimeConfig
 	}
 
-	recorder, err := a.openCommandTrace(command, options, terminal, renderer)
+	recorder, err := a.openCommandTrace(traceCommand, options, terminal, renderer)
 	if err != nil {
 		return nil, err
 	}
 
 	runtime := &commandRuntime{
-		command:             command,
+		commandKind:         commandKind,
 		clock:               terminal.clock,
 		human:               renderer,
 		trace:               recorder,
@@ -199,7 +211,7 @@ func (runtime *commandRuntime) ObserveEngine(obs engine.Observation) {
 	if runtime == nil || obs.Event == nil {
 		return
 	}
-	isShare := runtime.command == commandShare
+	isShare := runtime.commandKind == humanoutput.CommandShare
 	switch value := obs.Event.(type) {
 	case engine.RelayAvailability:
 		runtime.human.RenderRelayAvailability(value)
@@ -308,7 +320,7 @@ func (runtime *commandRuntime) StageCommandFailure(exit int, failure engine.Fail
 	if !failure.Valid() {
 		failure = engine.Failure{Code: engine.FailureUnexpected}
 	}
-	isShare := runtime.command == commandShare
+	commandKind := runtime.commandKind
 	runtime.stageTerminal(nil, terminalOutcome{
 		event: "command_failed",
 		level: "error",
@@ -317,7 +329,7 @@ func (runtime *commandRuntime) StageCommandFailure(exit int, failure engine.Fail
 			Failure:  failure.DiagnosticValue(),
 		},
 		renderHuman: func(h *humanoutput.Renderer) {
-			h.RenderCommandFailed(isShare, failure)
+			h.RenderCommandFailed(commandKind, failure)
 		},
 	})
 }

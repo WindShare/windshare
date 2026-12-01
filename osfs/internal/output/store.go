@@ -120,8 +120,26 @@ func New(cfg Config) (*Authority, error) {
 }
 
 func (a *Authority) BindDestination(ctx context.Context) (resultErr error) {
+	var bindingStep destinationBindingStep
 	defer func() {
-		resultErr = DiagnoseFailure(FailureDestinationBinding, resultErr)
+		if resultErr == nil {
+			return
+		}
+		resultErr = diagnoseDestinationBindingFailure(bindingStep, resultErr)
+		if a == nil || errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
+			return
+		}
+		if diag, ok := DiagnosticFor(resultErr); ok && diag.Stage == FailureDestinationBinding {
+			emitTrace(a.diagnostics, traceEvent{
+				component:                "session",
+				operation:                "admit_destination",
+				decision:                 "rejected",
+				failed:                   true,
+				failureStage:             diag.Stage,
+				destinationBindingReason: diag.DestinationBinding,
+				nativeClass:              diag.NativeErrorClass,
+			})
+		}
 	}()
 	if a == nil || ctx == nil {
 		return transfer.ErrInvalidOutputBinding
@@ -134,22 +152,27 @@ func (a *Authority) BindDestination(ctx context.Context) (resultErr error) {
 	if a.closed || a.stage != stageConstructed {
 		return transfer.ErrInvalidOutputBinding
 	}
+	bindingStep = bindingStepOpenContainer
 	root, disposition, err := OpenContainer(a.rootPath, a.createRoot)
 	if err != nil {
 		return wrapOutputFault(ctx, transferfault.OutputOwnership, "open destination container", err)
 	}
+	bindingStep = bindingStepProbeDestination
 	caps, err := ProbeDestination(root)
 	if err != nil {
-		return freezeFailure(
+		primary := diagnoseDestinationBindingFailure(
+			bindingStepProbeDestination,
 			wrapOutputFault(ctx, transferfault.OutputOwnership, "probe destination capabilities", err),
-			root.Close(),
 		)
+		return freezeFailure(primary, root.Close())
 	}
+	bindingStep = bindingStepValidateSupport
 	if err := caps.ValidateSupport(); err != nil {
-		return freezeFailure(
+		primary := diagnoseDestinationBindingFailure(
+			bindingStepValidateSupport,
 			wrapOutputFault(ctx, transferfault.OutputUnsupportedFilesystem, "destination lacks required primitives", err),
-			root.Close(),
 		)
+		return freezeFailure(primary, root.Close())
 	}
 	bindingID := sha256.Sum256([]byte("windshare/destination-binding/v1\x00" + root.path))
 	a.root = root

@@ -27,7 +27,7 @@ func resolveContainerTarget(
 ) (string, os.FileInfo, error) {
 	if info.Mode()&os.ModeSymlink == 0 {
 		if !info.IsDir() {
-			return "", nil, ErrUnsafeNamespace
+			return "", nil, errors.Join(ErrUnsafeNamespace, ErrNotDirectory)
 		}
 		return path, info, nil
 	}
@@ -35,6 +35,9 @@ func resolveContainerTarget(
 		Follow: follow,
 	})
 	if err != nil {
+		if errors.Is(err, linkresolve.ErrNotDirectory) {
+			return "", nil, errors.Join(ErrUnsafeNamespace, ErrNotDirectory, err)
+		}
 		return "", nil, errors.Join(ErrUnsafeNamespace, err)
 	}
 	return resolved, followed, nil
@@ -346,6 +349,19 @@ func classifyPlatformError(err error) (NativeErrorClass, bool) {
 		return NativeErrorUnsupported, true
 	case errors.Is(err, unix.EIO):
 		return NativeErrorIO, true
+	default:
+		return 0, false
+	}
+}
+
+func classifyPlatformBindingError(err error, openingContainer bool) (DestinationBindingReason, bool) {
+	switch {
+	case openingContainer && errors.Is(err, unix.ENOTDIR):
+		return DestinationBindingNotADirectory, true
+	case errors.Is(err, unix.EROFS):
+		return DestinationBindingReadOnly, true
+	case errors.Is(err, unix.ENOSPC), errors.Is(err, unix.EDQUOT):
+		return DestinationBindingNoSpace, true
 	default:
 		return 0, false
 	}

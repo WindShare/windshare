@@ -98,11 +98,31 @@ func TestSealOutputErrorSealsNativeDiagnosticWithoutLeakingHostPath(t *testing.T
 		t.Fatalf("sealed error text leaked host path: %q", bindErr.Error())
 	}
 	diag, ok := output.DiagnosticFor(bindErr)
-	if !ok || diag.Stage != output.FailureDestinationBinding || !diag.Fault.Valid() {
-		t.Fatalf("output.DiagnosticFor = (%+v, %t), want destination_binding with valid fault", diag, ok)
+	if !ok || diag.Stage != output.FailureDestinationBinding ||
+		diag.DestinationBinding != output.DestinationBindingNotFound || !diag.Fault.Valid() {
+		t.Fatalf("output.DiagnosticFor = (%+v, %t), want destination_binding/not_found with valid fault", diag, ok)
 	}
 	detail, ok := FailureDetailFor(bindErr)
 	if !ok || detail.Stage != output.FailureDestinationBinding || detail.NativeErrorClass != NativeErrorNotFound {
 		t.Fatalf("FailureDetailFor = (%+v, %t), want destination_binding/not_found", detail, ok)
+	}
+
+	if _, ok := SealOutputFailure(OutputFailureDiagnostic{
+		Stage:              output.FailureCreate,
+		DestinationBinding: output.DestinationBindingAccessDenied,
+	}); ok {
+		t.Fatal("destination binding reason on non-binding stage was sealed")
+	}
+	sealedBinding, ok := SealOutputFailure(OutputFailureDiagnostic{
+		Stage:              output.FailureDestinationBinding,
+		DestinationBinding: output.DestinationBindingReadOnly,
+	})
+	if !ok {
+		t.Fatal("valid destination binding diagnostic was rejected")
+	}
+	if got, present := output.DiagnosticFor(sealedBinding); !present ||
+		got.Stage != output.FailureDestinationBinding ||
+		got.DestinationBinding != output.DestinationBindingReadOnly {
+		t.Fatalf("sealed destination binding = (%+v, %t)", got, present)
 	}
 }
