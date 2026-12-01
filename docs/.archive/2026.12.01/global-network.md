@@ -206,7 +206,7 @@ P1 needs the P0 fleet; P2 can start alongside P1. P0–P2 enable mainland relayi
 promotion. P3 automates fleet operations afterward; P1's local signing already adds servers without
 client releases. P4 builds on P2's descriptors and classes. P5's priority time builds on P2's
 governor and can ship before P4.
-[Desktop live sharing](../../plans/desktop-live-sharing.md) step 2 builds on P1.
+[Desktop live sharing](desktop-live-sharing.md) step 2 builds on P1.
 
 ### P0 — Fleet bring-up
 
