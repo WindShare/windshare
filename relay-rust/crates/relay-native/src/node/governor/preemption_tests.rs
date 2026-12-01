@@ -113,10 +113,17 @@ async fn tcp_contention_reclaims_capacity_only_while_owner_benefits() {
             let hint = use_hint.then_some(idle);
             tasks.spawn(async move {
                 let mut control = Preemption::default();
-                control.configure(true, static_cap, hint);
+                let policy = hint.map_or(Policy::Adaptive { cap: static_cap }, |uplink| {
+                    Policy::Hinted {
+                        cap: static_cap,
+                        uplink,
+                    }
+                });
+                control.configure(policy);
                 loop {
                     let rate = control
                         .sample(&wire, Instant::now())
+                        .expect("preemption enabled")
                         .pacing
                         .limit()
                         .unwrap_or(LINK * 4);
@@ -154,7 +161,7 @@ fn step_outcome(
     wire.record(true, owner_rate / 4);
     wire.record(false, public_rate / 4);
     *now += SAMPLE;
-    control.sample(wire, *now)
+    control.sample(wire, *now).expect("preemption enabled")
 }
 
 fn step(
@@ -178,7 +185,10 @@ fn enter_protected_hold(
     initial_owner: u64,
     peak_owner: u64,
 ) -> u64 {
-    assert_eq!(control.sample(wire, *now).pacing, PublicPacing::Adjust(cap));
+    assert_eq!(
+        control.sample(wire, *now).unwrap().pacing,
+        PublicPacing::Adjust(cap)
+    );
     // Initial probe cuts public to half of cap.
     let probed = step(control, wire, now, initial_owner, cap);
     assert_eq!(probed, cap / 2);
@@ -211,7 +221,7 @@ fn restore_confirmation_survives_transient_owner_recovery_and_refreshes_protecte
     let mut control = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    assert!(control.configure(true, Some(cap), None));
+    assert!(control.configure(Policy::Adaptive { cap: Some(cap) }));
 
     let retained = enter_protected_hold(&mut control, &wire, &mut now, cap, 256_000, 500_000);
     // Owner settles modestly lower during Hold (still above 500k * 2/3) before Hold expires.
@@ -245,7 +255,7 @@ fn post_restore_recovery_releases_promptly_when_owner_stops_or_stays_slow() {
     let mut idle_case = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    idle_case.configure(true, Some(cap), None);
+    idle_case.configure(Policy::Adaptive { cap: Some(cap) });
     let retained = enter_protected_hold(&mut idle_case, &wire, &mut now, cap, 256_000, 480_000);
     hold_until_expiry(&mut idle_case, &wire, &mut now, 480_000, retained);
     assert_eq!(
@@ -262,7 +272,7 @@ fn post_restore_recovery_releases_promptly_when_owner_stops_or_stays_slow() {
     // releases right after the bounded recovery grace.
     let mut slow_case = Preemption::default();
     let mut now = Instant::now();
-    slow_case.configure(true, Some(cap), None);
+    slow_case.configure(Policy::Adaptive { cap: Some(cap) });
     let retained = enter_protected_hold(&mut slow_case, &wire, &mut now, cap, 256_000, 480_000);
     hold_until_expiry(&mut slow_case, &wire, &mut now, 480_000, retained);
     assert_eq!(
@@ -286,7 +296,7 @@ fn post_restore_recovery_releases_promptly_when_owner_stops_or_stays_slow() {
     // Fast recovery exits Recover early so a subsequent slowdown releases immediately.
     let mut fast_case = Preemption::default();
     let mut now = Instant::now();
-    fast_case.configure(true, Some(cap), None);
+    fast_case.configure(Policy::Adaptive { cap: Some(cap) });
     let retained = enter_protected_hold(&mut fast_case, &wire, &mut now, cap, 256_000, 480_000);
     hold_until_expiry(&mut fast_case, &wire, &mut now, 480_000, retained);
     assert_eq!(
@@ -310,7 +320,7 @@ fn restore_release_clears_protected_rate_for_subsequent_probes() {
     let mut control = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    control.configure(true, Some(cap), None);
+    control.configure(Policy::Adaptive { cap: Some(cap) });
 
     // Episode 1 establishes a high protected rate (600k), then Restore sees no drop and releases.
     let retained = enter_protected_hold(&mut control, &wire, &mut now, cap, 300_000, 600_000);
@@ -333,20 +343,23 @@ fn first_sample_and_reconfigure_drain_stale_egress_counters() {
     let mut control = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    control.configure(true, Some(cap), None);
+    control.configure(Policy::Adaptive { cap: Some(cap) });
 
     // Pre-sample bytes recorded before the first window opens must not create a phantom spike.
     wire.record(true, 10_000_000);
     wire.record(false, 10_000_000);
-    assert_eq!(control.sample(&wire, now).pacing, PublicPacing::Adjust(cap));
+    assert_eq!(
+        control.sample(&wire, now).unwrap().pacing,
+        PublicPacing::Adjust(cap)
+    );
     assert_eq!(step(&mut control, &wire, &mut now, 0, cap), cap);
 
     // Mid-window bytes recorded before reconfigure must not leak into the next window either.
     wire.record(true, 5_000_000);
     wire.record(false, 5_000_000);
-    assert!(control.configure(true, Some(cap / 2), None));
+    assert!(control.configure(Policy::Adaptive { cap: Some(cap / 2) }));
     assert_eq!(
-        control.sample(&wire, now).pacing,
+        control.sample(&wire, now).unwrap().pacing,
         PublicPacing::Adjust(cap / 2)
     );
     assert_eq!(step(&mut control, &wire, &mut now, 0, cap / 2), cap / 2);
@@ -359,9 +372,12 @@ fn hinted_ramp_clamps_backoff_to_uplink_when_uplink_is_below_cap() {
 
     // Small uplink below the public cap must still back off to uplink / 4.
     let mut clamped = Preemption::default();
-    clamped.configure(true, Some(3_125_000), Some(500_000));
+    clamped.configure(Policy::Hinted {
+        cap: Some(3_125_000),
+        uplink: 500_000,
+    });
     assert_eq!(
-        clamped.sample(&wire, now).pacing,
+        clamped.sample(&wire, now).unwrap().pacing,
         PublicPacing::Adjust(3_125_000)
     );
     assert_eq!(
@@ -376,9 +392,12 @@ fn hinted_ramp_clamps_backoff_to_uplink_when_uplink_is_below_cap() {
 
     // When uplink exceeds cap, Ramp preserves cap / 4.
     let mut uncapped = Preemption::default();
-    uncapped.configure(true, Some(1_000_000), Some(4_000_000));
+    uncapped.configure(Policy::Hinted {
+        cap: Some(1_000_000),
+        uplink: 4_000_000,
+    });
     assert_eq!(
-        uncapped.sample(&wire, now).pacing,
+        uncapped.sample(&wire, now).unwrap().pacing,
         PublicPacing::Adjust(1_000_000)
     );
     assert_eq!(
@@ -393,8 +412,11 @@ fn saturated_owner_rate_does_not_overflow_release_threshold() {
     let mut control = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    control.configure(true, Some(cap), None);
-    assert_eq!(control.sample(&wire, now).pacing, PublicPacing::Adjust(cap));
+    control.configure(Policy::Adaptive { cap: Some(cap) });
+    assert_eq!(
+        control.sample(&wire, now).unwrap().pacing,
+        PublicPacing::Adjust(cap)
+    );
 
     let probed = step(&mut control, &wire, &mut now, 256_000, cap);
     assert_eq!(probed, cap / 2);
@@ -404,7 +426,7 @@ fn saturated_owner_rate_does_not_overflow_release_threshold() {
     wire.record(false, SIGNAL_FLOOR / 4);
     now += SAMPLE;
     assert_eq!(
-        control.sample(&wire, now).pacing,
+        control.sample(&wire, now).unwrap().pacing,
         PublicPacing::Adjust(probed)
     );
 
@@ -413,7 +435,7 @@ fn saturated_owner_rate_does_not_overflow_release_threshold() {
     wire.record(false, SIGNAL_FLOOR / 4);
     now += SAMPLE;
     assert_eq!(
-        control.sample(&wire, now).pacing,
+        control.sample(&wire, now).unwrap().pacing,
         PublicPacing::Adjust(probed)
     );
 
@@ -431,9 +453,10 @@ fn adaptive_transitions_include_mode_and_rate_preserving_phases_without_idle_chu
     let wire = Egress::default();
     let mut now = Instant::now();
     assert_eq!(control.mode_name(), "disabled");
-    assert!(control.configure(true, Some(cap), None));
+    assert_eq!(control.sample(&wire, now), None);
+    assert!(control.configure(Policy::Adaptive { cap: Some(cap) }));
     assert_eq!(control.mode_name(), "adaptive");
-    assert_eq!(control.sample(&wire, now).transition, None);
+    assert_eq!(control.sample(&wire, now).unwrap().transition, None);
 
     // Owner-only traffic with no competing public egress stays silent across idle <-> cooldown.
     let no_public = step_outcome(&mut control, &wire, &mut now, 256_000, 0);
@@ -559,9 +582,12 @@ fn hinted_transitions_report_mode_and_same_rate_ramp_to_tracking() {
     let mut now = Instant::now();
     // uplink=1_000_000, cap=1_000_000 => Ramp limit=250_000.
     // Tracking limit = 1_000_000 - 700_000 - 50_000 = 250_000 (unchanged limit, phase changes).
-    assert!(control.configure(true, Some(1_000_000), Some(1_000_000)));
+    assert!(control.configure(Policy::Hinted {
+        cap: Some(1_000_000),
+        uplink: 1_000_000,
+    }));
     assert_eq!(control.mode_name(), "hinted");
-    assert_eq!(control.sample(&wire, now).transition, None);
+    assert_eq!(control.sample(&wire, now).unwrap().transition, None);
 
     let ramp = step_outcome(&mut control, &wire, &mut now, 200_000, 1_000_000);
     assert_eq!(
@@ -611,9 +637,12 @@ fn uncapped_adaptive_preemption_probes_measured_public_rate_and_releases_to_unli
     let mut control = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    assert!(control.configure(true, None, None));
+    assert!(control.configure(Policy::Adaptive { cap: None }));
     assert_eq!(control.mode_name(), "adaptive");
-    assert_eq!(control.sample(&wire, now).pacing, PublicPacing::Unlimited);
+    assert_eq!(
+        control.sample(&wire, now).unwrap().pacing,
+        PublicPacing::Unlimited
+    );
 
     // Idle owner leaves public bandwidth unlimited even under heavy public load.
     assert_eq!(
@@ -668,10 +697,10 @@ fn uncapped_adaptive_preemption_probes_measured_public_rate_and_releases_to_unli
         PublicPacing::Unlimited
     );
 
-    // Disabling preemption with no static cap returns to Disabled.
-    assert!(control.configure(false, None, None));
+    // Disabling preemption returns to Disabled and yields no pacing updates.
+    assert!(control.configure(Policy::Disabled));
     assert_eq!(control.mode_name(), "disabled");
-    assert_eq!(control.sample(&wire, now).pacing, PublicPacing::Unlimited);
+    assert_eq!(control.sample(&wire, now), None);
 }
 
 #[test]
@@ -679,9 +708,15 @@ fn uncapped_hinted_preemption_throttles_during_owner_activity_and_releases_to_un
     let mut control = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    assert!(control.configure(true, None, Some(10_000_000)));
+    assert!(control.configure(Policy::Hinted {
+        cap: None,
+        uplink: 10_000_000,
+    }));
     assert_eq!(control.mode_name(), "hinted");
-    assert_eq!(control.sample(&wire, now).pacing, PublicPacing::Unlimited);
+    assert_eq!(
+        control.sample(&wire, now).unwrap().pacing,
+        PublicPacing::Unlimited
+    );
 
     // Owner idle -> unlimited public egress.
     assert_eq!(

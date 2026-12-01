@@ -200,3 +200,91 @@ fn bandwidth_paced_matches_credit_paced_across_caps_and_classes() {
         }
     }
 }
+
+#[test]
+fn disabled_preemption_preserves_static_public_cap_and_updates_on_reconfigure() {
+    use super::{Bandwidth, preemption::Egress};
+
+    let now = Instant::now();
+    for (node_cap, public_cap, expected_cap) in [
+        (Some(10_000_000), None, Some(10_000_000)),
+        (None, Some(5_000_000), Some(5_000_000)),
+        (Some(10_000_000), Some(5_000_000), Some(5_000_000)),
+    ] {
+        let mut bandwidth = Bandwidth::default();
+        let change = bandwidth.configure(node_cap, public_cap, Some(20_000_000), false, now);
+        assert!(change.changed);
+        assert!(change.governed);
+        assert!(!change.preempting);
+        assert_eq!(change.preemption_mode, "disabled");
+        assert_eq!(bandwidth.public.capacity(), expected_cap);
+
+        let wire = Egress::default();
+        wire.record(true, 1_000_000);
+        wire.record(false, 1_000_000);
+        assert_eq!(bandwidth.observe_wire(&wire, now), None);
+        assert_eq!(
+            bandwidth.observe_wire(&wire, now + Duration::from_millis(250)),
+            None
+        );
+        assert_eq!(bandwidth.public.capacity(), expected_cap);
+
+        // Changing static cap while preemption stays disabled updates public pacing directly.
+        let lowered = expected_cap.map(|rate| rate / 2);
+        let updated = bandwidth.configure(
+            node_cap.map(|_| lowered.unwrap()),
+            lowered,
+            None,
+            false,
+            now,
+        );
+        assert!(updated.changed);
+        assert!(!updated.preempting);
+        assert_eq!(updated.preemption_mode, "disabled");
+        assert_eq!(bandwidth.public.capacity(), lowered);
+        assert_eq!(
+            bandwidth.observe_wire(&wire, now + Duration::from_millis(500)),
+            None
+        );
+        assert_eq!(bandwidth.public.capacity(), lowered);
+    }
+}
+
+#[test]
+fn unrelated_reconfigure_preserves_active_preemption_and_disabling_restores_static_cap() {
+    use super::{Bandwidth, preemption::Egress};
+
+    for static_cap in [Some(10_000_000), None] {
+        let start = Instant::now();
+        let mut bandwidth = Bandwidth::default();
+        let initial = bandwidth.configure(static_cap, None, None, true, start);
+        assert!(initial.changed && initial.governed && initial.preempting);
+        assert_eq!(initial.preemption_mode, "adaptive");
+        assert_eq!(bandwidth.public.capacity(), static_cap);
+
+        let wire = Egress::default();
+        assert_eq!(bandwidth.observe_wire(&wire, start), None);
+        wire.record(true, 500_000);
+        wire.record(false, 2_500_000);
+        let probe_at = start + Duration::from_millis(250);
+        assert!(bandwidth.observe_wire(&wire, probe_at).is_some());
+        assert_eq!(bandwidth.public.capacity(), Some(5_000_000));
+
+        // Unrelated reload with unchanged capacity/policy must not clobber the active backoff.
+        let unchanged = bandwidth.configure(static_cap, None, None, true, probe_at);
+        assert!(!unchanged.changed);
+        assert_eq!(bandwidth.public.capacity(), Some(5_000_000));
+
+        // Disabling preemption immediately restores the static ceiling and keeps it intact.
+        let disabled = bandwidth.configure(static_cap, None, None, false, probe_at);
+        assert!(disabled.changed && !disabled.preempting);
+        assert_eq!(disabled.governed, static_cap.is_some());
+        assert_eq!(disabled.preemption_mode, "disabled");
+        assert_eq!(bandwidth.public.capacity(), static_cap);
+        assert_eq!(
+            bandwidth.observe_wire(&wire, probe_at + Duration::from_millis(250)),
+            None
+        );
+        assert_eq!(bandwidth.public.capacity(), static_cap);
+    }
+}

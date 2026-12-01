@@ -552,3 +552,47 @@ fn multi_flow_unpaced_handoff_does_not_requeue_shared_window_peers() {
     assert!(state.take(writer).is_some());
     drop(state);
 }
+
+#[test]
+fn capped_non_preempting_governor_stays_disabled_and_skips_egress_attribution() {
+    let governor = Governor::new(Service::default(), Collector::default());
+    governor.publish_capacity(Some(10_000_000), None, Some(20_000_000), false, || ());
+    assert!(governor.paced.load(Ordering::Acquire));
+    assert!(!governor.preempting.load(Ordering::Acquire));
+    assert_eq!(governor.preemption_mode(), "disabled");
+    assert_eq!(governor.capacity(), Some(10_000_000));
+
+    // Static-only pacing must not invoke the owner attribution closure on socket writes.
+    governor.record_egress(
+        || panic!("owner attribution must be skipped when preemption is disabled"),
+        65_536,
+    );
+
+    let start = Instant::now();
+    let mut state = governor.state.lock().unwrap();
+    assert_eq!(state.pacing.public.capacity(), Some(10_000_000));
+    assert_eq!(state.pacing.observe_wire(&governor.egress, start), None);
+    assert_eq!(
+        state
+            .pacing
+            .observe_wire(&governor.egress, start + Duration::from_millis(250)),
+        None
+    );
+    assert_eq!(state.pacing.public.capacity(), Some(10_000_000));
+    drop(state);
+
+    // Enabling preemption activates hinted mode and resumes egress recording.
+    governor.publish_capacity(Some(10_000_000), None, Some(20_000_000), true, || ());
+    assert!(governor.paced.load(Ordering::Acquire));
+    assert!(governor.preempting.load(Ordering::Acquire));
+    assert_eq!(governor.preemption_mode(), "hinted");
+    let mut evaluated = false;
+    governor.record_egress(
+        || {
+            evaluated = true;
+            true
+        },
+        65_536,
+    );
+    assert!(evaluated);
+}

@@ -48,6 +48,9 @@ pub struct Governor {
     usage: Collector,
     wake: Arc<Notify>,
     paced: Arc<AtomicBool>,
+    // Track active preemption separately from static pacing so authority and
+    // non-contributing nodes skip per-write owner attribution checks.
+    preempting: Arc<AtomicBool>,
     egress: Arc<preemption::Egress>,
 }
 
@@ -65,6 +68,7 @@ impl Governor {
             usage,
             wake: Arc::default(),
             paced: Arc::default(),
+            preempting: Arc::default(),
             egress: Arc::default(),
         }
     }
@@ -79,27 +83,18 @@ impl Governor {
     ) -> T {
         let mut state = self.state.lock().expect("governor");
         let now = Instant::now();
-        let node_changed = state.pacing.node.configure(bytes_per_second, now);
-        let cap = match (public_bytes_per_second, bytes_per_second) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let preemption_enabled = preempt_public || cap.is_some();
-        let public_changed =
-            state
-                .pacing
-                .preemption
-                .configure(preemption_enabled, cap, host_uplink);
-        if public_changed {
-            state.pacing.public.configure(cap, now);
-        }
+        let change = state.pacing.configure(
+            bytes_per_second,
+            public_bytes_per_second,
+            host_uplink,
+            preempt_public,
+            now,
+        );
         // A scheduler pass must see the new rate and its admission policy together.
         let result = publish_node();
-        let governed =
-            bytes_per_second.is_some() || public_bytes_per_second.is_some() || preemption_enabled;
         let mut emitted = Vec::new();
-        if node_changed || public_changed {
-            if governed {
+        if change.changed {
+            if change.governed {
                 emitted = state.grant_pending(
                     None,
                     now,
@@ -113,21 +108,21 @@ impl Governor {
                 }
                 state.reset();
             }
-            self.paced.store(governed, Ordering::Release);
+            self.paced.store(change.governed, Ordering::Release);
+            self.preempting.store(change.preempting, Ordering::Release);
             if state.waiting() {
                 self.wake.notify_one();
             }
         }
-        let preemption_mode = state.pacing.preemption.mode_name();
         drop(state);
         self.collect(&emitted);
-        if node_changed || public_changed {
+        if change.changed {
             tracing::info!(
                 event = "governor_capacity_changed",
                 ?bytes_per_second,
                 ?public_bytes_per_second,
                 ?host_uplink,
-                preemption_mode,
+                preemption_mode = change.preemption_mode,
             );
         }
         result
@@ -156,7 +151,7 @@ impl Governor {
     }
 
     pub(crate) fn record_egress(&self, owner: impl FnOnce() -> bool, bytes: u64) {
-        if self.paced.load(Ordering::Relaxed) {
+        if self.preempting.load(Ordering::Relaxed) {
             self.egress.record(owner(), bytes);
         }
     }

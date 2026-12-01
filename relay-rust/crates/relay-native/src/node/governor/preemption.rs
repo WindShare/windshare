@@ -435,6 +435,20 @@ impl AdaptivePhase {
     }
 }
 
+/// Dynamic owner-preemption policy for non-owner egress.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Policy {
+    #[default]
+    Disabled,
+    Hinted {
+        cap: Option<u64>,
+        uplink: u64,
+    },
+    Adaptive {
+        cap: Option<u64>,
+    },
+}
+
 #[derive(Default)]
 enum Mode {
     #[default]
@@ -483,23 +497,22 @@ impl Mode {
         }
     }
 
-    const fn same_config(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Disabled, Self::Disabled) => true,
+    const fn matches_policy(&self, policy: Policy) -> bool {
+        match (self, policy) {
+            (Self::Disabled, Policy::Disabled) => true,
             (
                 Self::Hinted {
                     cap: a_cap,
                     uplink: a_uplink,
                     ..
                 },
-                Self::Hinted {
+                Policy::Hinted {
                     cap: b_cap,
                     uplink: b_uplink,
-                    ..
                 },
-            ) => same_opt_u64(*a_cap, *b_cap) && *a_uplink == *b_uplink,
-            (Self::Adaptive { cap: a_cap, .. }, Self::Adaptive { cap: b_cap, .. }) => {
-                same_opt_u64(*a_cap, *b_cap)
+            ) => same_opt_u64(*a_cap, b_cap) && *a_uplink == b_uplink,
+            (Self::Adaptive { cap: a_cap, .. }, Policy::Adaptive { cap: b_cap }) => {
+                same_opt_u64(*a_cap, b_cap)
             }
             _ => false,
         }
@@ -513,42 +526,37 @@ pub(super) struct Preemption {
 }
 
 impl Preemption {
-    pub const fn configure(
-        &mut self,
-        enabled: bool,
-        cap: Option<u64>,
-        uplink: Option<u64>,
-    ) -> bool {
-        let next = match (enabled, cap, uplink) {
-            (false, None, _) => Mode::Disabled,
-            (_, cap, Some(uplink)) => Mode::Hinted {
+    pub const fn configure(&mut self, policy: Policy) -> bool {
+        if self.mode.matches_policy(policy) {
+            return false;
+        }
+        self.mode = match policy {
+            Policy::Disabled => Mode::Disabled,
+            Policy::Hinted { cap, uplink } => Mode::Hinted {
                 cap,
                 uplink,
                 phase: HintedPhase::Idle,
             },
-            (_, cap, None) => Mode::Adaptive {
+            Policy::Adaptive { cap } => Mode::Adaptive {
                 cap,
                 phase: AdaptivePhase::Idle,
             },
         };
-        if self.mode.same_config(&next) {
-            return false;
-        }
-        self.mode = next;
         self.measured = None;
         true
+    }
+
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self.mode, Mode::Disabled)
     }
 
     pub const fn mode_name(&self) -> &'static str {
         self.mode.mode_name()
     }
 
-    pub fn sample(&mut self, wire: &Egress, now: Instant) -> SampleOutcome {
+    pub fn sample(&mut self, wire: &Egress, now: Instant) -> Option<SampleOutcome> {
         if matches!(self.mode, Mode::Disabled) {
-            return SampleOutcome {
-                pacing: PublicPacing::Unlimited,
-                transition: None,
-            };
+            return None;
         }
         let Some(last) = self.measured else {
             // Discard bytes recorded before this sampling window opened
@@ -556,17 +564,17 @@ impl Preemption {
             // cannot inflate into a phantom spike.
             let _ = wire.drain();
             self.measured = Some(now);
-            return SampleOutcome {
+            return Some(SampleOutcome {
                 pacing: PublicPacing::adjust(self.mode.current()),
                 transition: None,
-            };
+            });
         };
         let elapsed = now.duration_since(last);
         if elapsed < SAMPLE {
-            return SampleOutcome {
+            return Some(SampleOutcome {
                 pacing: PublicPacing::adjust(self.mode.current()),
                 transition: None,
-            };
+            });
         }
         self.measured = Some(now);
         let (owner_bytes, public_bytes) = wire.drain();
@@ -579,12 +587,7 @@ impl Preemption {
         let previous_phase = self.mode.phase_name();
         let previous = self.mode.current();
         let pacing = match &mut self.mode {
-            Mode::Disabled => {
-                return SampleOutcome {
-                    pacing: PublicPacing::Unlimited,
-                    transition: None,
-                };
-            }
+            Mode::Disabled => return None,
             Mode::Hinted { cap, uplink, phase } => phase.step(*cap, *uplink, sample.owner),
             Mode::Adaptive { cap, phase } => phase.step(*cap, sample),
         };
@@ -609,7 +612,7 @@ impl Preemption {
                 previous_limit: previous,
                 public_limit: next,
             });
-        SampleOutcome { pacing, transition }
+        Some(SampleOutcome { pacing, transition })
     }
 }
 

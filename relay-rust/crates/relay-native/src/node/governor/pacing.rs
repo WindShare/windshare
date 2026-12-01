@@ -1,4 +1,7 @@
-use super::{MAX_FRAME, preemption::PublicPacing};
+use super::{
+    MAX_FRAME,
+    preemption::{self, PublicPacing},
+};
 use std::time::Duration;
 use tokio::time::Instant;
 use windshare_relay_access::entitlement::Class;
@@ -13,7 +16,19 @@ const FRAME_CREDIT: u128 = MAX_FRAME as u128 * CREDIT_PER_BYTE;
 pub(super) struct Bandwidth {
     pub(super) node: Pacing,
     pub(super) public: Pacing,
-    pub(super) preemption: super::preemption::Preemption,
+    // Static public ceiling owned separately from preemption so disabling
+    // preemption keeps static pacing intact and unrelated reloads do not
+    // clobber an active dynamic backoff.
+    public_cap: Option<u64>,
+    pub(super) preemption: preemption::Preemption,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CapacityChange {
+    pub(super) changed: bool,
+    pub(super) governed: bool,
+    pub(super) preempting: bool,
+    pub(super) preemption_mode: &'static str,
 }
 
 #[derive(Clone, Copy)]
@@ -28,6 +43,40 @@ const fn is_paced(paced_public: bool, class: Class) -> bool {
 }
 
 impl Bandwidth {
+    pub(super) fn configure(
+        &mut self,
+        bytes_per_second: Option<u64>,
+        public_bytes_per_second: Option<u64>,
+        host_uplink: Option<u64>,
+        preempt_public: bool,
+        now: Instant,
+    ) -> CapacityChange {
+        let node_changed = self.node.configure(bytes_per_second, now);
+        let cap = match (public_bytes_per_second, bytes_per_second) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let cap_changed = self.public_cap != cap;
+        self.public_cap = cap;
+        let policy = match (preempt_public, host_uplink) {
+            (false, _) => preemption::Policy::Disabled,
+            (true, Some(uplink)) => preemption::Policy::Hinted { cap, uplink },
+            (true, None) => preemption::Policy::Adaptive { cap },
+        };
+        let preemption_changed = self.preemption.configure(policy);
+        if cap_changed || preemption_changed {
+            self.public.configure(cap, now);
+        }
+        let preempting = self.preemption.is_enabled();
+        let governed = cap.is_some() || preempting;
+        CapacityChange {
+            changed: node_changed || cap_changed || preemption_changed,
+            governed,
+            preempting,
+            preemption_mode: self.preemption.mode_name(),
+        }
+    }
+
     const fn paced_public(&self) -> bool {
         self.node.capacity().is_some() || self.public.capacity().is_some()
     }
@@ -38,10 +87,10 @@ impl Bandwidth {
 
     pub(super) fn observe_wire(
         &mut self,
-        wire: &super::preemption::Egress,
+        wire: &preemption::Egress,
         now: Instant,
-    ) -> Option<super::preemption::Transition> {
-        let outcome = self.preemption.sample(wire, now);
+    ) -> Option<preemption::Transition> {
+        let outcome = self.preemption.sample(wire, now)?;
         self.public.apply_preemption(outcome.pacing, now);
         outcome.transition
     }

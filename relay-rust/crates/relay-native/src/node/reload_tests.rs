@@ -668,3 +668,100 @@ fn default_self_hosted_contribution_tracks_monthly_budget_without_pacing_warning
     );
     assert_eq!(budgeted.relay_budget, Some(monthly));
 }
+
+#[test]
+fn capped_authority_and_non_contributing_nodes_keep_preemption_disabled() {
+    use crate::node::{Ceiling, access::TrustedIssuer, contribution::Policy, usage::Authority};
+
+    // Self-hosted node with a static ceiling disables preemption when contribution turns off.
+    let self_hosted_dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::parse("wss://node.example/v2/ws").unwrap();
+    let store = Database::open(
+        &self_hosted_dir.path().join("self-hosted.sqlite"),
+        endpoint.identity,
+    )
+    .unwrap();
+    let self_hosted = Runtime::default();
+    self_hosted.identify(Identity::generate().unwrap()).unwrap();
+    self_hosted
+        .configure(
+            Settings {
+                ceiling: Ceiling {
+                    bytes_per_second: Some(5_000_000),
+                    ..Default::default()
+                },
+                ..Settings::default()
+            },
+            store,
+        )
+        .unwrap();
+    assert_eq!(self_hosted.governor.preemption_mode(), "adaptive");
+    assert_eq!(self_hosted.governor.capacity(), Some(5_000_000));
+
+    let events = capture_events(|| {
+        assert!(
+            self_hosted
+                .set_contribution(
+                    Policy {
+                        enabled: false,
+                        ..Policy::default()
+                    },
+                    now(),
+                )
+                .unwrap()
+        );
+    });
+    assert_eq!(self_hosted.governor.preemption_mode(), "disabled");
+    assert_eq!(self_hosted.governor.capacity(), Some(5_000_000));
+    let capacity_event = events
+        .iter()
+        .find(|entry| entry["fields"]["event"] == "governor_capacity_changed")
+        .expect("governor_capacity_changed event");
+    assert_eq!(capacity_event["fields"]["preemption_mode"], "disabled");
+
+    // Official authority node with a static ceiling never enables preemption.
+    let authority_dir = tempfile::tempdir().unwrap();
+    let authority_store = Database::open(
+        &authority_dir.path().join("authority.sqlite"),
+        endpoint.identity,
+    )
+    .unwrap();
+    let root = SigningKey::from_bytes(&[9; 32]);
+    let generation = Generation {
+        issuer: root.verifying_key().to_bytes(),
+        number: 1,
+        key: SigningKey::from_bytes(&[10; 32]).verifying_key().to_bytes(),
+        not_before: 1,
+        expires_at: 2,
+    };
+    let issuer = URL_SAFE_NO_PAD.encode(generation.issuer);
+    let authority_node = Runtime::default();
+    authority_node
+        .identify(Identity::generate().unwrap())
+        .unwrap();
+    authority_node
+        .configure(
+            Settings {
+                authority: Some(Authority {
+                    url: "https://api.example".into(),
+                    issuer: issuer.clone(),
+                }),
+                ceiling: Ceiling {
+                    bytes_per_second: Some(10_000_000),
+                    ..Default::default()
+                },
+                access: super::super::access::Policy {
+                    trusted_issuers: vec![TrustedIssuer {
+                        root: issuer,
+                        certificate: URL_SAFE_NO_PAD.encode(generation.certify(&root).unwrap()),
+                    }],
+                    ..Default::default()
+                },
+                ..Settings::default()
+            },
+            authority_store,
+        )
+        .unwrap();
+    assert_eq!(authority_node.governor.preemption_mode(), "disabled");
+    assert_eq!(authority_node.governor.capacity(), Some(10_000_000));
+}
