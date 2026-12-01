@@ -168,6 +168,8 @@ func (l *acceptedListener) Accept() (net.Conn, error) {
 	return tracked, nil
 }
 
+// Close runs inside TCPMuxDefault.Close while Pion holds the mux lock (m.mu),
+// so it must only close sockets and never call back into the mux.
 func (l *acceptedListener) Close() error {
 	l.mu.Lock()
 	l.closed = true
@@ -183,9 +185,12 @@ func (l *acceptedListener) Close() error {
 	return err
 }
 
+// Close is idempotent: the listener and Pion may both close a connection, and
+// only the first call reports the socket's close error.
 func (c *acceptedConn) Close() error {
-	err := c.Conn.Close()
+	var err error
 	c.once.Do(func() {
+		err = c.Conn.Close()
 		c.owner.mu.Lock()
 		delete(c.owner.conns, c)
 		c.owner.mu.Unlock()

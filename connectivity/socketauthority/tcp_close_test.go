@@ -1,6 +1,8 @@
 package socketauthority
 
 import (
+	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"testing"
@@ -70,12 +72,13 @@ func TestTCPPathCloseDoesNotWaitForPendingFirstBinding(t *testing.T) {
 	}
 }
 
-func TestAcceptedListenerForgetsClosedConnectionsAndRejectsLateAccepts(t *testing.T) {
+func TestAcceptedListenerForgetsClosedConnectionsAndClosesIdempotently(t *testing.T) {
 	inner, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	listener := trackAccepted(inner)
+	defer listener.Close()
 	peer, err := net.Dial("tcp", inner.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -88,17 +91,46 @@ func TestAcceptedListenerForgetsClosedConnectionsAndRejectsLateAccepts(t *testin
 	if err = conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_ = conn.Close()
+	if err = conn.Close(); err != nil {
+		t.Fatalf("second Close = %v, want nil", err)
+	}
 	listener.mu.Lock()
 	tracked := len(listener.conns)
 	listener.mu.Unlock()
 	if tracked != 0 {
 		t.Fatalf("tracked connections after close = %d, want 0", tracked)
 	}
-	if err = listener.Close(); err != nil {
+}
+
+// lateAcceptListener models an inner Accept that returns a connection after
+// the wrapper has already been closed.
+type lateAcceptListener struct {
+	net.Listener
+	conn net.Conn
+}
+
+func (l lateAcceptListener) Accept() (net.Conn, error) { return l.conn, nil }
+func (l lateAcceptListener) Close() error              { return nil }
+
+func TestAcceptedListenerClosesConnectionAcceptedAfterClose(t *testing.T) {
+	local, remote := net.Pipe()
+	defer remote.Close()
+	listener := trackAccepted(lateAcceptListener{conn: local})
+	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = listener.Accept(); err == nil {
-		t.Fatal("closed listener accepted a connection")
+	conn, err := listener.Accept()
+	if conn != nil || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Accept after Close = (%v, %v), want (nil, net.ErrClosed)", conn, err)
+	}
+	_ = remote.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err = remote.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("late connection was not closed: read error %v", err)
+	}
+	listener.mu.Lock()
+	tracked := len(listener.conns)
+	listener.mu.Unlock()
+	if tracked != 0 {
+		t.Fatalf("late connection was tracked: %d", tracked)
 	}
 }
