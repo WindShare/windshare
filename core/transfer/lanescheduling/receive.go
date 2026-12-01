@@ -71,13 +71,17 @@ func (p *ReceivePermit) Receive(bytes uint64, now time.Time) bool {
 	if p == nil || p.closed || p.completed || bytes == 0 {
 		return false
 	}
+	// Trailing record framing can arrive after the plaintext budget reaches
+	// zero; refresh attempt liveness without feeding tiny overhead tails into
+	// the throughput estimator.
+	p.lastReceipt = now
+	received := min(bytes, p.remaining)
+	if received == 0 {
+		return false
+	}
 	w := p.window
 	wasAvailable := w.Available()
-	received := min(bytes, p.remaining)
 	p.remaining -= received
-	// Trailing sealed-overhead bytes arrive after the plaintext budget reaches
-	// zero; still refresh liveness so active delivery does not look silent.
-	p.lastReceipt = now
 	w.remaining -= received
 	w.sampleDelivery(p, bytes, now)
 	if p.remaining > 0 && !p.receiving {

@@ -31,10 +31,14 @@ func TestDeliveryProgressExcludesNewerReservationsAndReceivedBytes(t *testing.T)
 	if progress.RemainingBytes != 0 || progress.Completed || window.UnfinishedBytes() != block {
 		t.Fatal("exhausted plaintext budget prematurely completed permit or charged authentication as network work")
 	}
-	// Trailing sealed-overhead bytes after RemainingBytes hits zero must still
-	// refresh liveness while wire completion has not arrived.
+	// Trailing record framing after RemainingBytes hits zero must refresh
+	// liveness without feeding tiny overhead tails into throughput sampling.
+	beforeTrailing := window.Load(now)
 	now = now.Add(50 * time.Millisecond)
 	first.Receive(128, now)
+	if after := window.Load(now); after.BytesPerSecond != beforeTrailing.BytesPerSecond || after.Startup != beforeTrailing.Startup {
+		t.Fatalf("trailing receipt altered delivery load: before=%+v after=%+v", beforeTrailing, after)
+	}
 	trailing := first.Progress(now.Add(10 * time.Millisecond))
 	if trailing.RemainingBytes != 0 || trailing.Completed || trailing.Silent != 10*time.Millisecond {
 		t.Fatalf("trailing receipt progress = %+v; want RemainingBytes=0 Completed=false Silent=10ms", trailing)
@@ -110,5 +114,53 @@ func TestStreamingCapacitySurvivesStartupButRespondsToSlowerFragments(t *testing
 	next.Receive(block/4, now)
 	if receive.Load(now).BytesPerSecond >= before.BytesPerSecond {
 		t.Fatal("slower streaming fragments did not reduce capacity")
+	}
+}
+
+func TestTrailingOverheadPreservesRateAcrossStreamingAndNextStartup(t *testing.T) {
+	const block = uint64(1 << 20)
+	now := time.Unix(1, 0)
+	var single ReceiveWindow
+	first := single.TryReserve(block, now)
+	now = now.Add(100 * time.Millisecond)
+	first.Receive(block, now)
+	baseline := single.Load(now)
+	// Cover trailing receipts arriving both within and beyond the measured
+	// response delay so neither streaming nor whole-response sampling runs.
+	now = now.Add(60 * time.Millisecond)
+	first.Receive(128, now)
+	if got := single.Load(now); got.BytesPerSecond != baseline.BytesPerSecond || got.Startup != baseline.Startup {
+		t.Fatalf("within-delay trailing receipt collapsed rate: before=%+v after=%+v", baseline, got)
+	}
+	now = now.Add(150 * time.Millisecond)
+	first.Receive(64, now)
+	if got := single.Load(now); got.BytesPerSecond != baseline.BytesPerSecond || got.Startup != baseline.Startup {
+		t.Fatalf("late trailing receipt collapsed rate: before=%+v after=%+v", baseline, got)
+	}
+	first.Complete(now)
+	first.Close()
+
+	// Ensure trailing overhead does not advance window lastReceipt and trick
+	// the next response's first fragment into bypassing startup protection.
+	var stream ReceiveWindow
+	now = time.Unix(2, 0)
+	a := stream.TryReserve(block, now)
+	now = now.Add(100 * time.Millisecond)
+	a.Receive(block/2, now)
+	now = now.Add(10 * time.Millisecond)
+	a.Receive(block/2, now)
+	established := stream.Load(now)
+	now = now.Add(10 * time.Millisecond)
+	b := stream.TryReserve(block, now)
+	defer b.Close()
+	now = now.Add(50 * time.Millisecond)
+	a.Receive(128, now)
+	a.Complete(now)
+	a.Close()
+
+	now = now.Add(50 * time.Millisecond)
+	b.Receive(block/2, now)
+	if got := stream.Load(now); got.BytesPerSecond != established.BytesPerSecond || got.Startup != established.Startup {
+		t.Fatalf("trailing receipt broke next response startup retention: want=%+v got=%+v", established, got)
 	}
 }

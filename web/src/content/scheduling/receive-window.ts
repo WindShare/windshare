@@ -172,13 +172,15 @@ export class BlockReceiveWindow {
     let receiving = false
     const receive = (objectBytes: number) => {
       if (response.closed || response.completed || !Number.isSafeInteger(objectBytes) || objectBytes <= 0) return
-      const wasAvailable = this.available
       const now = this.#now()
-      const received = Math.min(response.remaining, objectBytes)
-      response.remaining -= received
-      // Sealed framing overhead can arrive after remaining plaintext reaches zero;
-      // every positive wire receipt refreshes liveness until completion.
+      // Trailing record framing can arrive after the plaintext budget reaches
+      // zero; refresh attempt liveness without feeding tiny overhead tails into
+      // the throughput estimator.
       response.lastReceiptAt = now
+      const received = Math.min(response.remaining, objectBytes)
+      if (received === 0) return
+      const wasAvailable = this.available
+      response.remaining -= received
       this.#remainingBytes -= received
       this.#sampleDelivery(response, objectBytes, now)
       if (response.remaining > 0 && !receiving) { receiving = true; this.#receiving += 1 }

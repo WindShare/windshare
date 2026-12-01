@@ -141,6 +141,7 @@ describe('delivery evidence and allocation', () => {
     const first = receive.tryAcquire(MIB)!
     now = 100
     first.receive(MIB)
+    const beforeTrailing = receive.load().sample
     expect(first.progress()).toMatchObject({ remainingBytes: 0, completed: false, silentMilliseconds: 0 })
     expect(receive.unfinishedBytes).toBe(0)
 
@@ -149,17 +150,24 @@ describe('delivery evidence and allocation', () => {
     first.receive(128)
     expect(first.progress()).toMatchObject({ remainingBytes: 0, completed: false, silentMilliseconds: 0 })
     expect(receive.unfinishedBytes).toBe(0)
+    expect(receive.load().sample).toEqual(beforeTrailing)
 
-    now = 210
+    now = 310
+    first.receive(64)
+    expect(first.progress()).toMatchObject({ remainingBytes: 0, completed: false, silentMilliseconds: 0 })
+    expect(receive.load().sample).toEqual(beforeTrailing)
+
+    now = 360
     first.complete()
     expect(first.progress()).toMatchObject({ remainingBytes: 0, completed: true, silentMilliseconds: 50 })
-    now = 260
+    now = 410
     first.receive(128)
     expect(first.progress()).toMatchObject({ remainingBytes: 0, completed: true, silentMilliseconds: 100 })
+    expect(receive.load().sample).toEqual(beforeTrailing)
     first.close()
 
     const unfragmented = receive.tryAcquire(MIB)!
-    now = 360
+    now = 510
     unfragmented.complete()
     expect(unfragmented.progress()).toMatchObject({ remainingBytes: 0, completed: true, silentMilliseconds: 0 })
     expect(receive.unfinishedBytes).toBe(0)
@@ -169,5 +177,23 @@ describe('delivery evidence and allocation', () => {
     expect(aborted.progress().completed).toBe(false)
     aborted.close()
     expect(aborted.progress().completed).toBe(true)
+  })
+
+  it('keeps streaming startup protection across trailing framing receipts', () => {
+    let now = 0
+    const receive = new BlockReceiveWindow(() => now)
+    const first = receive.tryAcquire(MIB)!
+    now = 100; first.receive(MIB / 2)
+    now = 110; first.receive(MIB / 2)
+    const established = receive.load().sample
+    now = 120
+    const next = receive.tryAcquire(MIB)!
+    now = 170; first.receive(128)
+    expect(receive.load().sample).toEqual(established)
+    first.complete(); first.close()
+
+    now = 220; next.receive(MIB / 2)
+    expect(receive.load().sample).toEqual(established)
+    next.close()
   })
 })
