@@ -6,11 +6,12 @@ mod offer;
 mod payments;
 mod redemption;
 mod state;
+mod storage;
 mod visuals;
 
 use crate::localization::{LanguageSettings, Text, language};
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Window,
+    AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task, Window,
     prelude::*,
 };
 use payments::{Coin, Payment};
@@ -18,17 +19,26 @@ use state::{
     Action, Attempt, CONFIRM_DELAY, Confirmation, ENABLE_DELAY, OFFLINE_CODE, PREVIEW_CODE, Page,
     Plan, REDEEM_DELAY, Redemption, State,
 };
+use std::time::{Duration, SystemTime};
+use storage::Storage;
 use windshare_ui::{Button, Input, InputEvent};
 
 pub use backdrop::backdrop;
 pub use visuals::brand_mark;
 
+// Wake hourly while a 1-month activation is active so system sleep or wall-clock
+// adjustments cannot defer local expiration for weeks.
+const EXPIRATION_POLL_CAP: Duration = Duration::from_hours(1);
+
 pub struct SuperShare {
+    preview: bool,
+    storage: Storage,
     state: State,
     code: Entity<Input>,
     primary_focus: FocusHandle,
     sequence: usize,
     copied_address: Option<Coin>,
+    expiration_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -42,7 +52,13 @@ pub struct StartSharing;
 impl EventEmitter<StartSharing> for SuperShare {}
 
 impl SuperShare {
-    pub fn new(window: &Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &Window, preview: bool, cx: &mut Context<Self>) -> Self {
+        let storage = if preview {
+            Storage::in_memory()
+        } else {
+            Storage::local_install()
+        };
+        let state = State::with_activation(storage.load(SystemTime::now()));
         let label = language(cx).text(Text::SuperCode);
         let code = cx.new(|cx| Input::new(label, cx).placeholder(label));
         let subscriptions = vec![
@@ -62,14 +78,19 @@ impl SuperShare {
                 }
             }),
         ];
-        Self {
-            state: State::default(),
+        let mut this = Self {
+            preview,
+            storage,
+            state,
             code,
             primary_focus: cx.focus_handle(),
             sequence: 0,
             copied_address: None,
+            expiration_task: None,
             _subscriptions: subscriptions,
-        }
+        };
+        this.schedule_expiration(cx);
+        this
     }
 
     pub const fn enabled(&self) -> bool {
@@ -77,12 +98,13 @@ impl SuperShare {
     }
 
     pub fn enter(&mut self, cx: &mut Context<Self>) {
+        self.check_expiration(cx);
         let before = self.state;
         self.state.enter();
         self.copied_address = None;
         tracing::info!(
             event = "supershare.entered", session = std::process::id(),
-            enabled = self.state.enabled(), ?before, after = ?self.state,
+            enabled = self.state.enabled(), preview = self.preview, ?before, after = ?self.state,
         );
         cx.notify();
     }
@@ -104,6 +126,44 @@ impl SuperShare {
     fn button(id: &'static str, label: &'static str, action: Action, cx: &Context<Self>) -> Button {
         Button::new(id, label)
             .on_press(cx.listener(move |this, (), window, cx| this.dispatch(action, window, cx)))
+    }
+
+    fn activate(&mut self, plan: Plan, payment: Payment, cx: &Context<Self>) {
+        let activation = self.state.enable(plan, payment, SystemTime::now());
+        self.storage.save(activation);
+        self.schedule_expiration(cx);
+    }
+
+    fn check_expiration(&mut self, cx: &mut Context<Self>) {
+        if self.state.expire_if_needed(SystemTime::now()) {
+            self.expiration_task = None;
+            self.storage.clear();
+            tracing::info!(
+                event = "supershare.expired",
+                session = std::process::id(),
+                preview = self.preview,
+            );
+            cx.notify();
+        }
+    }
+
+    fn schedule_expiration(&mut self, cx: &Context<Self>) {
+        self.expiration_task = self.state.expiration().map(|deadline| {
+            cx.spawn(async move |view, cx| {
+                loop {
+                    let remaining = deadline
+                        .duration_since(SystemTime::now())
+                        .unwrap_or(Duration::ZERO);
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(remaining.min(EXPIRATION_POLL_CAP))
+                        .await;
+                }
+                let _ = view.update(cx, Self::check_expiration);
+            })
+        });
     }
 
     fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -144,14 +204,14 @@ impl SuperShare {
                 self.state.page = Page::Offer(self.state.page.plan());
                 window.focus(&self.primary_focus, cx);
             }
-            Action::Redeem if matches!(self.state.page, Page::Offer(_)) => {
+            Action::Redeem if self.preview && matches!(self.state.page, Page::Offer(_)) => {
                 self.state.page = Page::Redeem {
                     plan: self.state.page.plan(),
                     status: Redemption::Ready,
                 };
                 window.focus(&self.code.read(cx).focus_handle(cx), cx);
             }
-            Action::SubmitCode => self.redeem(cx),
+            Action::SubmitCode if self.preview => self.redeem(cx),
             Action::StartSharing if matches!(self.state.page, Page::ActivationComplete(_)) => {
                 cx.emit(StartSharing);
             }
@@ -169,7 +229,7 @@ impl SuperShare {
         }
         tracing::info!(
             event = "supershare.action", session = std::process::id(),
-            ?action, ?before, after = ?self.state, preview = true,
+            ?action, ?before, after = ?self.state, preview = self.preview,
         );
         cx.notify();
     }
@@ -201,7 +261,7 @@ impl SuperShare {
                 if !this.accept_completion(operation) {
                     return;
                 }
-                // This preview never claims a payment settled; confirmation only changes local appearance.
+                // Confirmation is intentionally local-only without payment verification.
                 match attempt {
                     Attempt::Initial => {
                         this.state.page = Page::Checkout {
@@ -210,7 +270,7 @@ impl SuperShare {
                             confirmation: Confirmation::Unconfirmed,
                         };
                     }
-                    Attempt::Retry => this.state.enable(plan, payment),
+                    Attempt::Retry => this.activate(plan, payment, cx),
                 }
                 this.trace_completion(operation);
                 cx.notify();
@@ -242,10 +302,9 @@ impl SuperShare {
                 if !this.accept_completion(operation) {
                     return;
                 }
-                // Fixed fixtures exercise UI outcomes without inventing an official redemption service.
+                // Fixed preview fixtures exercise UI outcomes without an official redemption service.
                 if code == PREVIEW_CODE {
-                    this.state
-                        .enable(Plan::LongTerm, Payment::default_for(language(cx)));
+                    this.activate(Plan::LongTerm, Payment::default_for(language(cx)), cx);
                 } else {
                     this.state.page = Page::Redeem {
                         plan,
@@ -281,7 +340,7 @@ impl SuperShare {
     fn trace_completion(&self, operation: usize) {
         tracing::info!(
             event = "supershare.completed", session = std::process::id(),
-            operation, state = ?self.state, preview = true, network = false,
+            operation, state = ?self.state, preview = self.preview, network = false,
         );
     }
 }

@@ -50,6 +50,22 @@ impl Coin {
         }
     }
 
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Btc => "btc",
+            Self::Eth => "eth",
+            Self::UsdtTrc20 => "usdt_trc20",
+            Self::Sol => "sol",
+            Self::Sui => "sui",
+            Self::Bch => "bch",
+            Self::Bnb => "bnb",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|coin| coin.code() == value)
+    }
+
     pub const fn wallet(self) -> Wallet {
         let (name, network, address) = match self {
             Self::Btc => (
@@ -110,6 +126,27 @@ impl Payment {
             Self::WeChat => language.text(Text::SuperWeChat),
             Self::Kofi => "Ko-fi",
             Self::Crypto(_) => language.text(Text::SuperCrypto),
+        }
+    }
+
+    pub fn code(self) -> String {
+        match self {
+            Self::Alipay => "alipay".to_owned(),
+            Self::WeChat => "wechat".to_owned(),
+            Self::Kofi => "kofi".to_owned(),
+            Self::Crypto(coin) => format!("crypto:{}", coin.code()),
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "alipay" => Some(Self::Alipay),
+            "wechat" => Some(Self::WeChat),
+            "kofi" => Some(Self::Kofi),
+            _ => value
+                .strip_prefix("crypto:")
+                .and_then(Coin::parse)
+                .map(Self::Crypto),
         }
     }
 }

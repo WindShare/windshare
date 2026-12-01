@@ -232,7 +232,11 @@ impl Desktop {
     }
 
     pub const fn page_available(&self, page: Page) -> bool {
-        self.runtime.is_preview() || matches!(page, Page::Share | Page::Shares | Page::Settings)
+        self.runtime.is_preview()
+            || matches!(
+                page,
+                Page::Share | Page::Shares | Page::Settings | Page::SuperShare
+            )
     }
 
     pub fn observe_runtime(

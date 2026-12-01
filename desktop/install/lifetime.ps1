@@ -3,6 +3,11 @@ function Get-WindShareInstallRoot([string]$Channel) {
     Join-Path $env:LOCALAPPDATA "Programs/WindShare/$Channel"
 }
 
+function Get-WindShareSuperShareStatePath([string]$Channel) {
+    if ($Channel -notin @('development', 'release')) { throw 'Unknown installation channel' }
+    Join-Path $env:LOCALAPPDATA "windshare/desktop/$Channel/supershare"
+}
+
 function Wait-WindShareIdle([string]$Root, [int]$TimeoutSeconds) {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $rootPrefix = [IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar

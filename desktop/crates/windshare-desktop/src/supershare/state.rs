@@ -1,10 +1,11 @@
 use super::payments::Payment;
 use crate::localization::Text;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub const CONFIRM_DELAY: Duration = Duration::from_millis(2400);
 pub const ENABLE_DELAY: Duration = Duration::from_millis(1600);
 pub const REDEEM_DELAY: Duration = Duration::from_millis(1800);
+pub const MONTH_DURATION: Duration = Duration::from_hours(30 * 24);
 pub const PREVIEW_CODE: &str = "SUPER-PREVIEW";
 pub const OFFLINE_CODE: &str = "OFFLINE-PREVIEW";
 
@@ -27,6 +28,21 @@ impl Plan {
         match self {
             Self::Month => "4.9",
             Self::LongTerm => "9.9",
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Month => "month",
+            Self::LongTerm => "long_term",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "month" => Some(Self::Month),
+            "long_term" => Some(Self::LongTerm),
+            _ => None,
         }
     }
 }
@@ -58,10 +74,38 @@ pub enum Redemption {
     Unavailable,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Activation {
-    plan: Plan,
-    payment: Payment,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expiration {
+    Never,
+    At(SystemTime),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activation {
+    pub plan: Plan,
+    pub payment: Payment,
+    pub expires: Expiration,
+}
+
+impl Activation {
+    pub fn new(plan: Plan, payment: Payment, now: SystemTime) -> Self {
+        let expires = match plan {
+            Plan::Month => Expiration::At(now + MONTH_DURATION),
+            Plan::LongTerm => Expiration::Never,
+        };
+        Self {
+            plan,
+            payment,
+            expires,
+        }
+    }
+
+    pub fn is_active(self, now: SystemTime) -> bool {
+        match self.expires {
+            Expiration::Never => true,
+            Expiration::At(deadline) => now < deadline,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -72,19 +116,55 @@ pub struct State {
 }
 
 impl State {
+    pub fn with_activation(activation: Option<Activation>) -> Self {
+        Self {
+            page: Page::default(),
+            activation,
+        }
+    }
+
     pub const fn enabled(self) -> bool {
         self.activation.is_some()
     }
 
+    pub const fn expiration(self) -> Option<SystemTime> {
+        match self.activation {
+            Some(Activation {
+                expires: Expiration::At(deadline),
+                ..
+            }) => Some(deadline),
+            _ => None,
+        }
+    }
+
+    pub fn expire_if_needed(&mut self, now: SystemTime) -> bool {
+        let Some(activation) = self.activation else {
+            return false;
+        };
+        if activation.is_active(now) {
+            return false;
+        }
+        self.activation = None;
+        if matches!(
+            self.page,
+            Page::Enabled { .. } | Page::ActivationComplete(_)
+        ) {
+            self.page = Page::default();
+        }
+        true
+    }
+
     pub const fn enter(&mut self) {
-        if let Some(Activation { plan, payment }) = self.activation {
+        if let Some(Activation { plan, payment, .. }) = self.activation {
             self.page = Page::Enabled { plan, payment };
         }
     }
 
-    pub const fn enable(&mut self, plan: Plan, payment: Payment) {
-        self.activation = Some(Activation { plan, payment });
+    pub fn enable(&mut self, plan: Plan, payment: Payment, now: SystemTime) -> Activation {
+        let activation = Activation::new(plan, payment, now);
+        self.activation = Some(activation);
         self.page = Page::ActivationComplete(plan);
+        activation
     }
 }
 
