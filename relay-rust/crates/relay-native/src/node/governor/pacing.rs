@@ -20,6 +20,7 @@ pub(super) struct Bandwidth {
 pub(super) struct Credit {
     node: u64,
     public: u64,
+    paced_public: bool,
 }
 
 impl Bandwidth {
@@ -33,9 +34,11 @@ impl Bandwidth {
         outcome.transition
     }
     pub(super) fn replenish(&mut self, now: Instant) -> Credit {
+        let paced_public = self.node.capacity().is_some() || self.public.capacity().is_some();
         Credit {
             node: self.node.replenish(now),
             public: self.public.replenish(now),
+            paced_public,
         }
     }
 
@@ -46,6 +49,10 @@ impl Bandwidth {
 }
 
 impl Credit {
+    pub(super) const fn paced(&self, class: Class) -> bool {
+        self.paced_public && !matches!(class, Class::Owner)
+    }
+
     pub(super) const fn fits(&self, class: Class, bytes: u64) -> bool {
         matches!(class, Class::Owner) || (bytes <= self.node && bytes <= self.public)
     }

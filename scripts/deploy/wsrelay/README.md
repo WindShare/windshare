@@ -6,7 +6,7 @@ On a Linux host with Docker Compose and Python 3, point a DNS name at the host a
 sh scripts/deploy/wsrelay/install.sh relay.example.com
 ```
 
-Open the one-time initialization URL from the relay log, set the console password, then add the relay address in WindShare to pair an owner device. The console controls anonymous contribution, daily traffic, public bandwidth, connections and an optional host uplink estimate. Defaults are 10 GiB/day, 25 Mbps and 64 public connections. Keep the identity file, SQLite database and WAL together in the relay state volume.
+Open the one-time initialization URL from the relay log, set the console password, then add the relay address in WindShare to pair an owner device. The console controls anonymous contribution, daily traffic, public bandwidth, connections and an optional host uplink estimate. Defaults are `relay_budget / 60` per UTC day when `relay_budget` is configured (20 GiB/day otherwise), unlimited public bandwidth and 64 public connections. Keep the identity file, SQLite database and WAL together in the relay state volume.
 
 Open TCP 443 for HTTPS and WebSockets, UDP 3478 for STUN, and preferably TCP 80 for HTTP-01. A public IP address also works as the installer argument. The pinned Caddy obtains Let's Encrypt's 160-hour `shortlived` IP certificates, uses ACME Renewal Info for automatic renewal and can validate on port 443 using TLS-ALPN-01 when port 80 is blocked. Keep the Caddy data volume across upgrades.
 

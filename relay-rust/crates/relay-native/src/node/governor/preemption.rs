@@ -47,8 +47,8 @@ pub(super) struct Transition {
     pub phase: &'static str,
     pub owner_bytes_per_second: u64,
     pub public_bytes_per_second: u64,
-    pub previous_limit: u64,
-    pub public_limit: u64,
+    pub previous_limit: Option<u64>,
+    pub public_limit: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,46 +65,65 @@ struct Sample {
 }
 
 #[derive(Clone, Copy)]
+struct ProtectedLimit {
+    rate: u64,
+    limit: u64,
+}
+
+#[derive(Clone, Copy)]
 struct ProbeState {
     previous_owner: u64,
-    previous_cap: u64,
     previous_public: u64,
-    protected_rate: Option<u64>,
+    limit: u64,
+    prior: Option<ProtectedLimit>,
 }
 
 #[derive(Clone, Copy, Default)]
 enum HintedPhase {
     #[default]
     Idle,
-    Ramp,
-    Tracking,
+    Ramp {
+        limit: u64,
+    },
+    Tracking {
+        limit: u64,
+    },
 }
 
 impl HintedPhase {
     const fn name(self) -> &'static str {
         match self {
             Self::Idle => "idle",
-            Self::Ramp => "ramp",
-            Self::Tracking => "tracking",
+            Self::Ramp { .. } => "ramp",
+            Self::Tracking { .. } => "tracking",
         }
     }
 
-    fn step(&mut self, cap: u64, uplink: u64, owner: u64) -> u64 {
-        let floor = SIGNAL_FLOOR.min(cap);
+    const fn limit(self, cap: Option<u64>) -> Option<u64> {
+        match self {
+            Self::Idle => cap,
+            Self::Ramp { limit } | Self::Tracking { limit } => Some(limit),
+        }
+    }
+
+    fn step(&mut self, cap: Option<u64>, uplink: u64, owner: u64) -> Option<u64> {
+        let floor = cap.map_or(SIGNAL_FLOOR, |c| SIGNAL_FLOOR.min(c));
         if owner < ACTIVE_RATE {
             *self = Self::Idle;
             cap
         } else if matches!(self, Self::Idle) {
-            *self = Self::Ramp;
-            floor.max(cap.min(uplink) / RAMP_DIVISOR)
+            let effective = cap.map_or(uplink, |c| c.min(uplink));
+            let limit = floor.max(effective / RAMP_DIVISOR);
+            *self = Self::Ramp { limit };
+            Some(limit)
         } else {
-            *self = Self::Tracking;
-            cap.min(
-                uplink
-                    .saturating_sub(owner)
-                    .saturating_sub(uplink / UPLINK_MARGIN_DIVISOR)
-                    .max(floor),
-            )
+            let target = uplink
+                .saturating_sub(owner)
+                .saturating_sub(uplink / UPLINK_MARGIN_DIVISOR)
+                .max(floor);
+            let limit = cap.map_or(target, |c| c.min(target));
+            *self = Self::Tracking { limit };
+            Some(limit)
         }
     }
 }
@@ -119,15 +138,18 @@ enum AdaptivePhase {
     Probe(ProbeState),
     Tracking {
         protected_rate: u64,
+        limit: u64,
     },
     Recover {
         protected_rate: u64,
         hold_until: Instant,
         remaining_samples: u8,
+        limit: u64,
     },
     Hold {
         until: Instant,
         protected_rate: u64,
+        limit: u64,
     },
     Restore {
         owner: u64,
@@ -148,7 +170,17 @@ impl AdaptivePhase {
         }
     }
 
-    fn step(&mut self, cap: u64, current: u64, sample: Sample) -> u64 {
+    const fn limit(self, cap: Option<u64>) -> Option<u64> {
+        match self {
+            Self::Idle | Self::Cooldown { .. } | Self::Restore { .. } => cap,
+            Self::Probe(probe) => Some(probe.limit),
+            Self::Tracking { limit, .. }
+            | Self::Recover { limit, .. }
+            | Self::Hold { limit, .. } => Some(limit),
+        }
+    }
+
+    fn step(&mut self, cap: Option<u64>, sample: Sample) -> Option<u64> {
         if sample.owner < ACTIVE_RATE {
             *self = Self::Idle;
             return cap;
@@ -156,17 +188,19 @@ impl AdaptivePhase {
         match *self {
             Self::Cooldown { until } if sample.now < until => cap,
             Self::Idle | Self::Cooldown { .. } => self.probe_or_cooldown(cap, sample),
-            Self::Probe(probe) => self.evaluate_probe(cap, current, probe, sample),
-            Self::Tracking { protected_rate } => {
-                self.evaluate_tracking(cap, current, protected_rate, sample)
-            }
+            Self::Probe(probe) => self.evaluate_probe(cap, probe, sample),
+            Self::Tracking {
+                protected_rate,
+                limit,
+            } => self.evaluate_tracking(cap, limit, protected_rate, sample),
             Self::Recover {
                 protected_rate,
                 hold_until,
                 remaining_samples,
+                limit,
             } => self.evaluate_recover(
                 cap,
-                current,
+                limit,
                 protected_rate,
                 hold_until,
                 remaining_samples,
@@ -175,17 +209,18 @@ impl AdaptivePhase {
             Self::Hold {
                 until,
                 protected_rate,
-            } => self.evaluate_hold(cap, current, until, protected_rate, sample),
+                limit,
+            } => self.evaluate_hold(cap, limit, until, protected_rate, sample),
             Self::Restore { owner, retained } => {
                 self.evaluate_restore(cap, owner, retained, sample)
             }
         }
     }
 
-    fn probe_or_cooldown(&mut self, cap: u64, sample: Sample) -> u64 {
-        let floor = SIGNAL_FLOOR.min(cap);
-        if sample.public > floor && cap > floor {
-            self.begin_probe(cap, floor, None, sample)
+    fn probe_or_cooldown(&mut self, cap: Option<u64>, sample: Sample) -> Option<u64> {
+        let floor = cap.map_or(SIGNAL_FLOOR, |c| SIGNAL_FLOOR.min(c));
+        if sample.public > floor && cap.is_none_or(|c| c > floor) {
+            Some(self.begin_probe(cap, floor, None, sample))
         } else {
             *self = Self::Cooldown {
                 until: sample.now + PROBE_INTERVAL,
@@ -196,31 +231,38 @@ impl AdaptivePhase {
 
     fn begin_probe(
         &mut self,
-        current: u64,
+        current: Option<u64>,
         floor: u64,
-        protected_rate: Option<u64>,
+        prior: Option<ProtectedLimit>,
         sample: Sample,
     ) -> u64 {
+        let baseline = current.map_or(sample.public, |c| sample.public.min(c));
+        let limit = (baseline / 2).max(floor);
         *self = Self::Probe(ProbeState {
             previous_owner: sample.owner,
-            previous_cap: current,
             previous_public: sample.public,
-            protected_rate,
+            limit,
+            prior,
         });
-        (sample.public.min(current) / 2).max(floor)
+        limit
     }
 
-    fn evaluate_probe(&mut self, cap: u64, current: u64, probe: ProbeState, sample: Sample) -> u64 {
+    fn evaluate_probe(
+        &mut self,
+        cap: Option<u64>,
+        probe: ProbeState,
+        sample: Sample,
+    ) -> Option<u64> {
         if probe
-            .protected_rate
-            .is_some_and(|rate| below_release_threshold(sample.owner, rate))
+            .prior
+            .is_some_and(|prior| below_release_threshold(sample.owner, prior.rate))
         {
             *self = Self::Idle;
             return cap;
         }
         // Keep a reduction only when the owner used a material part of the
         // reclaimed bandwidth. A remote slow writer fails this test.
-        let gain = probe.previous_public.saturating_sub(current) / PROBE_GAIN_DIVISOR;
+        let gain = probe.previous_public.saturating_sub(probe.limit) / PROBE_GAIN_DIVISOR;
         if sample.owner
             > probe
                 .previous_owner
@@ -228,14 +270,16 @@ impl AdaptivePhase {
         {
             *self = Self::Tracking {
                 protected_rate: sample.owner,
+                limit: probe.limit,
             };
-            current
-        } else if let Some(protected_rate) = probe.protected_rate {
+            Some(probe.limit)
+        } else if let Some(prior) = probe.prior {
             *self = Self::Hold {
                 until: sample.now + PROBE_INTERVAL,
-                protected_rate,
+                protected_rate: prior.rate,
+                limit: prior.limit,
             };
-            probe.previous_cap
+            Some(prior.limit)
         } else {
             *self = Self::Cooldown {
                 until: sample.now + PROBE_INTERVAL,
@@ -246,36 +290,45 @@ impl AdaptivePhase {
 
     fn evaluate_tracking(
         &mut self,
-        cap: u64,
+        cap: Option<u64>,
         current: u64,
         protected_rate: u64,
         sample: Sample,
-    ) -> u64 {
+    ) -> Option<u64> {
         if below_release_threshold(sample.owner, protected_rate) {
             *self = Self::Idle;
             return cap;
         }
-        let floor = SIGNAL_FLOOR.min(cap);
+        let floor = cap.map_or(SIGNAL_FLOOR, |c| SIGNAL_FLOOR.min(c));
         if sample.public > floor && current > floor {
-            self.begin_probe(current, floor, Some(protected_rate), sample)
+            Some(self.begin_probe(
+                Some(current),
+                floor,
+                Some(ProtectedLimit {
+                    rate: protected_rate,
+                    limit: current,
+                }),
+                sample,
+            ))
         } else {
             *self = Self::Hold {
                 until: sample.now + PROBE_INTERVAL,
                 protected_rate,
+                limit: current,
             };
-            current
+            Some(current)
         }
     }
 
     fn evaluate_recover(
         &mut self,
-        cap: u64,
+        cap: Option<u64>,
         current: u64,
         protected_rate: u64,
         hold_until: Instant,
         remaining_samples: u8,
         sample: Sample,
-    ) -> u64 {
+    ) -> Option<u64> {
         if sample.now >= hold_until {
             if below_release_threshold(sample.owner, protected_rate) {
                 *self = Self::Idle;
@@ -291,30 +344,32 @@ impl AdaptivePhase {
             *self = Self::Hold {
                 until: hold_until,
                 protected_rate,
+                limit: current,
             };
         } else {
             *self = Self::Recover {
                 protected_rate,
                 hold_until,
                 remaining_samples: remaining_samples - 1,
+                limit: current,
             };
         }
-        current
+        Some(current)
     }
 
     fn evaluate_hold(
         &mut self,
-        cap: u64,
+        cap: Option<u64>,
         current: u64,
         until: Instant,
         protected_rate: u64,
         sample: Sample,
-    ) -> u64 {
+    ) -> Option<u64> {
         if below_release_threshold(sample.owner, protected_rate) {
             *self = Self::Idle;
             cap
         } else if sample.now < until {
-            current
+            Some(current)
         } else {
             *self = Self::Restore {
                 owner: sample.owner,
@@ -324,15 +379,22 @@ impl AdaptivePhase {
         }
     }
 
-    fn evaluate_restore(&mut self, cap: u64, protected: u64, retained: u64, sample: Sample) -> u64 {
+    fn evaluate_restore(
+        &mut self,
+        cap: Option<u64>,
+        protected: u64,
+        retained: u64,
+        sample: Sample,
+    ) -> Option<u64> {
         let drop = (protected / RESTORE_DROP_DIVISOR).max(ACTIVE_RATE / 8);
         if sample.owner < protected.saturating_sub(drop) {
             *self = Self::Recover {
                 protected_rate: protected,
                 hold_until: sample.now + PROBE_INTERVAL,
                 remaining_samples: RESTORE_RECOVERY_SAMPLES,
+                limit: retained,
             };
-            retained
+            Some(retained)
         } else {
             *self = Self::Cooldown {
                 until: sample.now + PROBE_INTERVAL,
@@ -347,23 +409,30 @@ enum Mode {
     #[default]
     Disabled,
     Hinted {
-        cap: u64,
+        cap: Option<u64>,
         uplink: u64,
-        current: u64,
         phase: HintedPhase,
     },
     Adaptive {
-        cap: u64,
-        current: u64,
+        cap: Option<u64>,
         phase: AdaptivePhase,
     },
+}
+
+const fn same_opt_u64(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
 }
 
 impl Mode {
     const fn current(&self) -> Option<u64> {
         match *self {
             Self::Disabled => None,
-            Self::Hinted { current, .. } | Self::Adaptive { current, .. } => Some(current),
+            Self::Hinted { cap, phase, .. } => phase.limit(cap),
+            Self::Adaptive { cap, phase } => phase.limit(cap),
         }
     }
 
@@ -397,9 +466,9 @@ impl Mode {
                     uplink: b_uplink,
                     ..
                 },
-            ) => *a_cap == *b_cap && *a_uplink == *b_uplink,
+            ) => same_opt_u64(*a_cap, *b_cap) && *a_uplink == *b_uplink,
             (Self::Adaptive { cap: a_cap, .. }, Self::Adaptive { cap: b_cap, .. }) => {
-                *a_cap == *b_cap
+                same_opt_u64(*a_cap, *b_cap)
             }
             _ => false,
         }
@@ -413,18 +482,21 @@ pub(super) struct Preemption {
 }
 
 impl Preemption {
-    pub const fn configure(&mut self, cap: Option<u64>, uplink: Option<u64>) -> bool {
-        let next = match (cap, uplink) {
-            (None, _) => Mode::Disabled,
-            (Some(cap), Some(uplink)) => Mode::Hinted {
+    pub const fn configure(
+        &mut self,
+        enabled: bool,
+        cap: Option<u64>,
+        uplink: Option<u64>,
+    ) -> bool {
+        let next = match (enabled, cap, uplink) {
+            (false, None, _) => Mode::Disabled,
+            (_, cap, Some(uplink)) => Mode::Hinted {
                 cap,
                 uplink,
-                current: cap,
                 phase: HintedPhase::Idle,
             },
-            (Some(cap), None) => Mode::Adaptive {
+            (_, cap, None) => Mode::Adaptive {
                 cap,
-                current: cap,
                 phase: AdaptivePhase::Idle,
             },
         };
@@ -474,34 +546,16 @@ impl Preemption {
         };
         let mode = self.mode.mode_name();
         let previous_phase = self.mode.phase_name();
-        let (previous, next) = match &mut self.mode {
+        let previous = self.mode.current();
+        let next = match &mut self.mode {
             Mode::Disabled => {
                 return SampleOutcome {
                     public_limit: None,
                     transition: None,
                 };
             }
-            Mode::Hinted {
-                cap,
-                uplink,
-                current,
-                phase,
-            } => {
-                let previous = *current;
-                let next = phase.step(*cap, *uplink, sample.owner);
-                *current = next;
-                (previous, next)
-            }
-            Mode::Adaptive {
-                cap,
-                current,
-                phase,
-            } => {
-                let previous = *current;
-                let next = phase.step(*cap, previous, sample);
-                *current = next;
-                (previous, next)
-            }
+            Mode::Hinted { cap, uplink, phase } => phase.step(*cap, *uplink, sample.owner),
+            Mode::Adaptive { cap, phase } => phase.step(*cap, sample),
         };
         let next_phase = self.mode.phase_name();
         // Owner-only transfers with no competing public traffic cycle between
@@ -524,7 +578,7 @@ impl Preemption {
                 public_limit: next,
             });
         SampleOutcome {
-            public_limit: Some(next),
+            public_limit: next,
             transition,
         }
     }

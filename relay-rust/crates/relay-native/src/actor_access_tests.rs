@@ -870,7 +870,7 @@ async fn disabling_self_hosted_contribution_keeps_local_service_keys_and_drops_p
     let wall_now = crate::node::now();
     let disabled = ContributionPolicy {
         enabled: false,
-        daily_bytes: 0,
+        daily_bytes: Some(0),
         ..ContributionPolicy::default()
     };
     for (bearer, kept) in [

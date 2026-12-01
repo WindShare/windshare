@@ -559,7 +559,7 @@ fn resident_idle_lanes_stay_excluded_and_only_active_drop_reevaluates_contention
     let usage = Collector::default();
     usage.configure(ISSUER);
     let governor = Governor::new(access, usage);
-    governor.publish_capacity(Some(1_000_000), None, None, || ());
+    governor.publish_capacity(Some(1_000_000), None, None, false, || ());
 
     let start = Instant::now();
     let mut state = governor.state.lock().unwrap();

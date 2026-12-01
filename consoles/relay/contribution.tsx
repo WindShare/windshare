@@ -13,7 +13,7 @@ import {
   MAX_DAILY_GIB,
   MAX_RATE_MBPS,
   draftFromPolicy,
-  formatCeilingLimit,
+  formatLimit,
   hasLimitChanges,
   parseContributionDraft,
 } from './contribution-policy'
@@ -92,10 +92,11 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
   const busy = toggleAction.busy || saveAction.busy
   const dirty = hasLimitChanges(policy, draft)
 
+  const defaultDaily = t.defaultLimit(formatLimit(settings.defaults.daily_bytes, GIB, undefined, locale))
   const limits = [
-    { key: 'daily_bytes', label: t.dailyBudget, unit: GIB, unitLabel: 'GiB', min: 0, max: MAX_DAILY_GIB },
-    { key: 'bytes_per_second', label: t.publicRate, unit: BYTES_PER_MEGABIT, unitLabel: 'Mbps', min: 1 / BYTES_PER_MEGABIT, max: MAX_RATE_MBPS },
-    { key: 'connections', label: t.publicConnections, unit: 1, unitLabel: undefined, min: 1, max: MAX_CONNECTIONS },
+    { key: 'daily_bytes', label: t.dailyBudget, unit: GIB, unitLabel: 'GiB', min: 0, max: MAX_DAILY_GIB, required: false, placeholder: defaultDaily },
+    { key: 'bytes_per_second', label: t.publicRate, unit: BYTES_PER_MEGABIT, unitLabel: 'Mbps', min: 1 / BYTES_PER_MEGABIT, max: MAX_RATE_MBPS, required: false, placeholder: t.unlimited },
+    { key: 'connections', label: t.publicConnections, unit: 1, unitLabel: undefined, min: 1, max: MAX_CONNECTIONS, required: true, placeholder: undefined },
   ] as const
 
   function handleToggle(nextEnabled: boolean) {
@@ -150,15 +151,17 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
         <fieldset disabled={!policy.enabled || busy} className="contribution-limits">
           <legend>{t.contributionLimits}</legend>
           <div className="contribution-grid">
-            {limits.map(({ key, label, unit, unitLabel, min, max }) => (
-              <label className="field" key={key}>{label}
-                <input type="number" required min={min} max={max} step={unit === 1 ? 1 : 'any'} value={draft[key]}
+            {limits.map(({ key, label, unit, unitLabel, min, max, required, placeholder }) => {
+              const ceiling = settings.ceiling[key]
+              return <label className="field" key={key}>{label}
+                <input type="number" required={required} min={min} max={max} step={unit === 1 ? 1 : 'any'}
+                  placeholder={placeholder} value={draft[key]}
                   onChange={event => setDraft(current => ({ ...current, [key]: event.target.value }))} />
-                {settings.ceiling[key] != null && (
-                  <small>{t.ceiling} {formatCeilingLimit(settings.ceiling[key], unit, unitLabel, locale)}</small>
+                {ceiling != null && (
+                  <small>{t.ceiling} {formatLimit(ceiling, unit, unitLabel, locale)}</small>
                 )}
               </label>
-            ))}
+            })}
             <label className="field">{t.hostUplink}
               <input type="number" min={1 / BYTES_PER_MEGABIT} max={MAX_RATE_MBPS} step="any" value={draft.host_uplink}
                 onChange={event => setDraft(current => ({ ...current, host_uplink: event.target.value }))} />

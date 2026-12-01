@@ -67,6 +67,8 @@ impl Runtime {
             "local contribution policy is unavailable with an accounting authority"
         );
         policy.apply_to(&mut settings);
+        let effective_daily_bytes = settings.contribution.daily_bytes;
+        let effective_bytes_per_second = settings.contribution.bytes_per_second;
         let generations = settings.validate()?;
         let disabled = self.commit_settings(settings, &generations, Some(policy), timestamp)?;
         drop(writer);
@@ -75,8 +77,10 @@ impl Runtime {
             timestamp,
             enabled = policy.enabled,
             daily_bytes = policy.daily_bytes,
+            effective_daily_bytes,
             connections = policy.connections,
             public_bytes_per_second = policy.bytes_per_second,
+            effective_bytes_per_second,
             host_uplink = policy.host_uplink,
             disabled_notice = disabled,
         );
@@ -180,10 +184,15 @@ impl Runtime {
         let mut state = self.state.lock().expect("node state");
         let changed = state.settings != settings;
         let was_public_exhausted = state.budgets.public_exhausted(&state.settings, timestamp);
+        let preempt_public = self.has_local_contribution()
+            && settings.services.relay
+            && settings.access.contributing
+            && settings.authority.is_none();
         let publication = self.governor.publish_capacity(
             settings.ceiling.bytes_per_second,
             settings.contribution.bytes_per_second,
             settings.host_uplink,
+            preempt_public,
             || {
                 state.budgets.advance(budgets);
                 state.settings = settings;
@@ -233,10 +242,13 @@ impl Runtime {
         }
         // Track the active unpaced state independently of `changed` so initial
         // default settings still warn once without repeating on every 1s reload.
-        // Public pacing alone still governs non-owner traffic even without a node rate.
+        // Public pacing alone still governs non-owner traffic even without a node rate,
+        // and self-hosted nodes intentionally default to uncapped public egress with
+        // dynamic owner preemption rather than a static public rate cap.
         let unpaced_relay = state.settings.services.relay
             && state.settings.ceiling.bytes_per_second.is_none()
-            && state.settings.contribution.bytes_per_second.is_none();
+            && state.settings.contribution.bytes_per_second.is_none()
+            && !self.has_local_contribution();
         let unpaced_warning = (unpaced_relay && !state.unpaced_relay_warned).then(|| {
             (
                 self.identity.get().map(|identity| identity.id().to_owned()),
@@ -244,10 +256,11 @@ impl Runtime {
             )
         });
         let ceiling = state.settings.ceiling;
+        let relay_budget = state.settings.relay_budget;
         state.unpaced_relay_warned = unpaced_relay;
         drop(state);
         if let Some(local) = self.local_contribution.get() {
-            local.record_ceiling(ceiling);
+            local.record_node(ceiling, relay_budget);
         }
         if let Some((node_id, zone)) = unpaced_warning {
             tracing::warn!(

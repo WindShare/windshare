@@ -9,10 +9,10 @@ export const BYTES_PER_MEGABIT = 125_000
 export const MAX_DAILY_GIB = Math.floor(Number.MAX_SAFE_INTEGER / GIB)
 export const MAX_RATE_MBPS = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MEGABIT)
 export const MAX_CONNECTIONS = Number.MAX_SAFE_INTEGER
-const CEILING_FRACTION_DIGITS = 2
-const MIN_DISPLAYED_CEILING = 10 ** -CEILING_FRACTION_DIGITS
+const DISPLAY_FRACTION_DIGITS = 2
+const MIN_DISPLAYED_LIMIT = 10 ** -DISPLAY_FRACTION_DIGITS
 
-export function formatCeilingLimit(
+export function formatLimit(
   raw: number,
   unit: number,
   unitLabel: string | undefined,
@@ -22,15 +22,15 @@ export function formatCeilingLimit(
   let formatted: string
   if (unit === 1) {
     formatted = scaled.toLocaleString(locale, { maximumFractionDigits: 0 })
-  } else if (scaled > 0 && scaled < MIN_DISPLAYED_CEILING) {
-    // Keep small positive ceilings distinguishable from an explicit zero budget.
-    const floor = MIN_DISPLAYED_CEILING.toLocaleString(locale, {
-      minimumFractionDigits: CEILING_FRACTION_DIGITS,
-      maximumFractionDigits: CEILING_FRACTION_DIGITS,
+  } else if (scaled > 0 && scaled < MIN_DISPLAYED_LIMIT) {
+    // Keep small positive limits distinguishable from an explicit zero budget.
+    const floor = MIN_DISPLAYED_LIMIT.toLocaleString(locale, {
+      minimumFractionDigits: DISPLAY_FRACTION_DIGITS,
+      maximumFractionDigits: DISPLAY_FRACTION_DIGITS,
     })
     formatted = `< ${floor}`
   } else {
-    formatted = scaled.toLocaleString(locale, { maximumFractionDigits: CEILING_FRACTION_DIGITS })
+    formatted = scaled.toLocaleString(locale, { maximumFractionDigits: DISPLAY_FRACTION_DIGITS })
   }
   return unitLabel ? `${formatted} ${unitLabel}` : formatted
 }
@@ -46,8 +46,8 @@ export interface ContributionDraft {
 export function draftFromPolicy(policy: ContributionPolicy): ContributionDraft {
   return {
     enabled: policy.enabled,
-    daily_bytes: String(policy.daily_bytes / GIB),
-    bytes_per_second: String(policy.bytes_per_second / BYTES_PER_MEGABIT),
+    daily_bytes: policy.daily_bytes === null ? '' : String(policy.daily_bytes / GIB),
+    bytes_per_second: policy.bytes_per_second === null ? '' : String(policy.bytes_per_second / BYTES_PER_MEGABIT),
     connections: String(policy.connections),
     host_uplink: policy.host_uplink === null ? '' : String(policy.host_uplink / BYTES_PER_MEGABIT),
   }
@@ -64,23 +64,33 @@ function parseScaledLimit(raw: string, unit: number, min: number, maxDisplay: nu
   return scaled === 0 ? 0 : scaled
 }
 
+function parseOptionalScaledLimit(
+  raw: string,
+  unit: number,
+  min: number,
+  maxDisplay: number,
+): { ok: true; value: number | null } | { ok: false } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { ok: true, value: null }
+  const parsed = parseScaledLimit(trimmed, unit, min, maxDisplay)
+  return parsed === null ? { ok: false } : { ok: true, value: parsed }
+}
+
 export function parseContributionDraft(draft: ContributionDraft): ContributionPolicy | null {
-  const daily_bytes = parseScaledLimit(draft.daily_bytes, GIB, 0, MAX_DAILY_GIB)
-  const bytes_per_second = parseScaledLimit(draft.bytes_per_second, BYTES_PER_MEGABIT, 1, MAX_RATE_MBPS)
+  const daily = parseOptionalScaledLimit(draft.daily_bytes, GIB, 0, MAX_DAILY_GIB)
+  const rate = parseOptionalScaledLimit(draft.bytes_per_second, BYTES_PER_MEGABIT, 1, MAX_RATE_MBPS)
   const connections = parseScaledLimit(draft.connections, 1, 1, MAX_CONNECTIONS)
-  const hostUplinkText = draft.host_uplink.trim()
-  const host_uplink = hostUplinkText
-    ? parseScaledLimit(hostUplinkText, BYTES_PER_MEGABIT, 1, MAX_RATE_MBPS)
-    : null
-  if (
-    daily_bytes === null
-    || bytes_per_second === null
-    || connections === null
-    || (hostUplinkText !== '' && host_uplink === null)
-  ) {
+  const hostUplink = parseOptionalScaledLimit(draft.host_uplink, BYTES_PER_MEGABIT, 1, MAX_RATE_MBPS)
+  if (!daily.ok || !rate.ok || connections === null || !hostUplink.ok) {
     return null
   }
-  return { enabled: draft.enabled, daily_bytes, bytes_per_second, connections, host_uplink }
+  return {
+    enabled: draft.enabled,
+    daily_bytes: daily.value,
+    bytes_per_second: rate.value,
+    connections,
+    host_uplink: hostUplink.value,
+  }
 }
 
 export function hasLimitChanges(saved: ContributionPolicy, draft: ContributionDraft): boolean {

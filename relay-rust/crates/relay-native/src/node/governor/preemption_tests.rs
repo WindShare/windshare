@@ -96,43 +96,50 @@ async fn measure(owner: &AtomicU64, public: &AtomicU64, period: Duration) -> (u6
 #[tokio::test]
 #[ignore = "wall-clock TCP contention evidence; run explicitly"]
 async fn tcp_contention_reclaims_capacity_only_while_owner_benefits() {
-    for use_hint in [false, true] {
-        let (tx1, rx1) = socket_pair().await;
-        let (tx2, rx2) = socket_pair().await;
-        let wire = Arc::new(Egress::default());
-        let owner = Arc::new(AtomicU64::new(0));
-        let public = Arc::new(AtomicU64::new(0));
-        let demand = Arc::new(AtomicU64::new(0));
-        let cap = Arc::new(AtomicU64::new(LINK));
-        let mut tasks = JoinSet::new();
-        tasks.spawn(bottleneck([rx1, rx2]));
-        tasks.spawn(send(tx1, true, demand.clone(), wire.clone(), owner.clone()));
-        tasks.spawn(send(tx2, false, cap.clone(), wire.clone(), public.clone()));
-        let (_, idle) = measure(&owner, &public, Duration::from_secs(2)).await;
-        let hint = use_hint.then_some(idle);
-        tasks.spawn(async move {
-            let mut control = Preemption::default();
-            control.configure(Some(LINK), hint);
-            loop {
-                let rate = control.sample(&wire, Instant::now()).public_limit.unwrap();
-                cap.store(rate, Ordering::Relaxed);
-                time::sleep(SAMPLE).await;
-            }
-        });
-        demand.store(LINK * 4, Ordering::Relaxed);
-        time::sleep(Duration::from_secs(2)).await;
-        let (bulk, shared) = measure(&owner, &public, Duration::from_secs(2)).await;
-        demand.store(LINK / 8, Ordering::Relaxed);
-        time::sleep(Duration::from_secs(3)).await;
-        let (slow, restored) = measure(&owner, &public, Duration::from_secs(2)).await;
-        eprintln!(
-            "hint={hint:?} idle_public={idle} bulk_owner={bulk} bulk_public={shared} slow_owner={slow} slow_public={restored} B/s"
-        );
-        assert!(idle > LINK / 3 && bulk > idle * 6 / 10 && shared < idle / 2);
-        assert!(
-            slow < LINK / 5 && restored > idle.saturating_sub(slow) * 7 / 10 && restored > shared
-        );
-        tasks.shutdown().await;
+    for static_cap in [Some(LINK), None] {
+        for use_hint in [false, true] {
+            let (tx1, rx1) = socket_pair().await;
+            let (tx2, rx2) = socket_pair().await;
+            let wire = Arc::new(Egress::default());
+            let owner = Arc::new(AtomicU64::new(0));
+            let public = Arc::new(AtomicU64::new(0));
+            let demand = Arc::new(AtomicU64::new(0));
+            let cap = Arc::new(AtomicU64::new(static_cap.unwrap_or(LINK * 4)));
+            let mut tasks = JoinSet::new();
+            tasks.spawn(bottleneck([rx1, rx2]));
+            tasks.spawn(send(tx1, true, demand.clone(), wire.clone(), owner.clone()));
+            tasks.spawn(send(tx2, false, cap.clone(), wire.clone(), public.clone()));
+            let (_, idle) = measure(&owner, &public, Duration::from_secs(2)).await;
+            let hint = use_hint.then_some(idle);
+            tasks.spawn(async move {
+                let mut control = Preemption::default();
+                control.configure(true, static_cap, hint);
+                loop {
+                    let rate = control
+                        .sample(&wire, Instant::now())
+                        .public_limit
+                        .unwrap_or(LINK * 4);
+                    cap.store(rate, Ordering::Relaxed);
+                    time::sleep(SAMPLE).await;
+                }
+            });
+            demand.store(LINK * 4, Ordering::Relaxed);
+            time::sleep(Duration::from_secs(2)).await;
+            let (bulk, shared) = measure(&owner, &public, Duration::from_secs(2)).await;
+            demand.store(LINK / 8, Ordering::Relaxed);
+            time::sleep(Duration::from_secs(3)).await;
+            let (slow, restored) = measure(&owner, &public, Duration::from_secs(2)).await;
+            eprintln!(
+                "cap={static_cap:?} hint={hint:?} idle_public={idle} bulk_owner={bulk} bulk_public={shared} slow_owner={slow} slow_public={restored} B/s"
+            );
+            assert!(idle > LINK / 3 && bulk > idle * 6 / 10 && shared < idle / 2);
+            assert!(
+                slow < LINK / 5
+                    && restored > idle.saturating_sub(slow) * 7 / 10
+                    && restored > shared
+            );
+            tasks.shutdown().await;
+        }
     }
 }
 
@@ -202,7 +209,7 @@ fn restore_confirmation_survives_transient_owner_recovery_and_refreshes_protecte
     let mut control = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    assert!(control.configure(Some(cap), None));
+    assert!(control.configure(true, Some(cap), None));
 
     let retained = enter_protected_hold(&mut control, &wire, &mut now, cap, 256_000, 500_000);
     // Owner settles modestly lower during Hold (still above 500k * 2/3) before Hold expires.
@@ -236,7 +243,7 @@ fn post_restore_recovery_releases_promptly_when_owner_stops_or_stays_slow() {
     let mut idle_case = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    idle_case.configure(Some(cap), None);
+    idle_case.configure(true, Some(cap), None);
     let retained = enter_protected_hold(&mut idle_case, &wire, &mut now, cap, 256_000, 480_000);
     hold_until_expiry(&mut idle_case, &wire, &mut now, 480_000, retained);
     assert_eq!(
@@ -253,7 +260,7 @@ fn post_restore_recovery_releases_promptly_when_owner_stops_or_stays_slow() {
     // releases right after the bounded recovery grace.
     let mut slow_case = Preemption::default();
     let mut now = Instant::now();
-    slow_case.configure(Some(cap), None);
+    slow_case.configure(true, Some(cap), None);
     let retained = enter_protected_hold(&mut slow_case, &wire, &mut now, cap, 256_000, 480_000);
     hold_until_expiry(&mut slow_case, &wire, &mut now, 480_000, retained);
     assert_eq!(
@@ -277,7 +284,7 @@ fn post_restore_recovery_releases_promptly_when_owner_stops_or_stays_slow() {
     // Fast recovery exits Recover early so a subsequent slowdown releases immediately.
     let mut fast_case = Preemption::default();
     let mut now = Instant::now();
-    fast_case.configure(Some(cap), None);
+    fast_case.configure(true, Some(cap), None);
     let retained = enter_protected_hold(&mut fast_case, &wire, &mut now, cap, 256_000, 480_000);
     hold_until_expiry(&mut fast_case, &wire, &mut now, 480_000, retained);
     assert_eq!(
@@ -301,7 +308,7 @@ fn restore_release_clears_protected_rate_for_subsequent_probes() {
     let mut control = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    control.configure(Some(cap), None);
+    control.configure(true, Some(cap), None);
 
     // Episode 1 establishes a high protected rate (600k), then Restore sees no drop and releases.
     let retained = enter_protected_hold(&mut control, &wire, &mut now, cap, 300_000, 600_000);
@@ -324,7 +331,7 @@ fn first_sample_and_reconfigure_drain_stale_egress_counters() {
     let mut control = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    control.configure(Some(cap), None);
+    control.configure(true, Some(cap), None);
 
     // Pre-sample bytes recorded before the first window opens must not create a phantom spike.
     wire.record(true, 10_000_000);
@@ -335,7 +342,7 @@ fn first_sample_and_reconfigure_drain_stale_egress_counters() {
     // Mid-window bytes recorded before reconfigure must not leak into the next window either.
     wire.record(true, 5_000_000);
     wire.record(false, 5_000_000);
-    assert!(control.configure(Some(cap / 2), None));
+    assert!(control.configure(true, Some(cap / 2), None));
     assert_eq!(control.sample(&wire, now).public_limit, Some(cap / 2));
     assert_eq!(step(&mut control, &wire, &mut now, 0, cap / 2), cap / 2);
 }
@@ -345,9 +352,9 @@ fn hinted_ramp_clamps_backoff_to_uplink_when_uplink_is_below_cap() {
     let wire = Egress::default();
     let mut now = Instant::now();
 
-    // Small uplink below the default public cap must still back off to uplink / 4.
+    // Small uplink below the public cap must still back off to uplink / 4.
     let mut clamped = Preemption::default();
-    clamped.configure(Some(3_125_000), Some(500_000));
+    clamped.configure(true, Some(3_125_000), Some(500_000));
     assert_eq!(clamped.sample(&wire, now).public_limit, Some(3_125_000));
     assert_eq!(
         step(&mut clamped, &wire, &mut now, 100_000, 500_000),
@@ -361,7 +368,7 @@ fn hinted_ramp_clamps_backoff_to_uplink_when_uplink_is_below_cap() {
 
     // When uplink exceeds cap, Ramp preserves cap / 4.
     let mut uncapped = Preemption::default();
-    uncapped.configure(Some(1_000_000), Some(4_000_000));
+    uncapped.configure(true, Some(1_000_000), Some(4_000_000));
     assert_eq!(uncapped.sample(&wire, now).public_limit, Some(1_000_000));
     assert_eq!(
         step(&mut uncapped, &wire, &mut now, 200_000, 1_000_000),
@@ -375,7 +382,7 @@ fn saturated_owner_rate_does_not_overflow_release_threshold() {
     let mut control = Preemption::default();
     let wire = Egress::default();
     let mut now = Instant::now();
-    control.configure(Some(cap), None);
+    control.configure(true, Some(cap), None);
     assert_eq!(control.sample(&wire, now).public_limit, Some(cap));
 
     let probed = step(&mut control, &wire, &mut now, 256_000, cap);
@@ -407,7 +414,7 @@ fn adaptive_transitions_include_mode_and_rate_preserving_phases_without_idle_chu
     let wire = Egress::default();
     let mut now = Instant::now();
     assert_eq!(control.mode_name(), "disabled");
-    assert!(control.configure(Some(cap), None));
+    assert!(control.configure(true, Some(cap), None));
     assert_eq!(control.mode_name(), "adaptive");
     assert_eq!(control.sample(&wire, now).transition, None);
 
@@ -430,8 +437,8 @@ fn adaptive_transitions_include_mode_and_rate_preserving_phases_without_idle_chu
             phase: "probe",
             owner_bytes_per_second: 256_000,
             public_bytes_per_second: cap,
-            previous_limit: cap,
-            public_limit: probed,
+            previous_limit: Some(cap),
+            public_limit: Some(probed),
         })
     );
 
@@ -444,8 +451,8 @@ fn adaptive_transitions_include_mode_and_rate_preserving_phases_without_idle_chu
             phase: "tracking",
             owner_bytes_per_second: 500_000,
             public_bytes_per_second: probed,
-            previous_limit: probed,
-            public_limit: probed,
+            previous_limit: Some(probed),
+            public_limit: Some(probed),
         })
     );
 
@@ -458,8 +465,8 @@ fn adaptive_transitions_include_mode_and_rate_preserving_phases_without_idle_chu
             phase: "hold",
             owner_bytes_per_second: 500_000,
             public_bytes_per_second: SIGNAL_FLOOR,
-            previous_limit: probed,
-            public_limit: probed,
+            previous_limit: Some(probed),
+            public_limit: Some(probed),
         })
     );
 
@@ -492,8 +499,8 @@ fn adaptive_transitions_include_mode_and_rate_preserving_phases_without_idle_chu
             phase: "hold",
             owner_bytes_per_second: 480_000,
             public_bytes_per_second: probed,
-            previous_limit: probed,
-            public_limit: probed,
+            previous_limit: Some(probed),
+            public_limit: Some(probed),
         })
     );
 
@@ -519,8 +526,8 @@ fn adaptive_transitions_include_mode_and_rate_preserving_phases_without_idle_chu
             phase: "cooldown",
             owner_bytes_per_second: 480_000,
             public_bytes_per_second: cap,
-            previous_limit: cap,
-            public_limit: cap,
+            previous_limit: Some(cap),
+            public_limit: Some(cap),
         })
     );
 }
@@ -532,7 +539,7 @@ fn hinted_transitions_report_mode_and_same_rate_ramp_to_tracking() {
     let mut now = Instant::now();
     // uplink=1_000_000, cap=1_000_000 => Ramp limit=250_000.
     // Tracking limit = 1_000_000 - 700_000 - 50_000 = 250_000 (unchanged limit, phase changes).
-    assert!(control.configure(Some(1_000_000), Some(1_000_000)));
+    assert!(control.configure(true, Some(1_000_000), Some(1_000_000)));
     assert_eq!(control.mode_name(), "hinted");
     assert_eq!(control.sample(&wire, now).transition, None);
 
@@ -545,8 +552,8 @@ fn hinted_transitions_report_mode_and_same_rate_ramp_to_tracking() {
             phase: "ramp",
             owner_bytes_per_second: 200_000,
             public_bytes_per_second: 1_000_000,
-            previous_limit: 1_000_000,
-            public_limit: 250_000,
+            previous_limit: Some(1_000_000),
+            public_limit: Some(250_000),
         })
     );
 
@@ -559,8 +566,8 @@ fn hinted_transitions_report_mode_and_same_rate_ramp_to_tracking() {
             phase: "tracking",
             owner_bytes_per_second: 700_000,
             public_bytes_per_second: 250_000,
-            previous_limit: 250_000,
-            public_limit: 250_000,
+            previous_limit: Some(250_000),
+            public_limit: Some(250_000),
         })
     );
 
@@ -575,6 +582,108 @@ fn hinted_transitions_report_mode_and_same_rate_ramp_to_tracking() {
     assert_eq!(
         idle.transition
             .map(|t| (t.mode, t.previous_phase, t.phase, t.public_limit)),
-        Some(("hinted", "tracking", "idle", 1_000_000))
+        Some(("hinted", "tracking", "idle", Some(1_000_000)))
+    );
+}
+
+#[test]
+fn uncapped_adaptive_preemption_probes_measured_public_rate_and_releases_to_unlimited() {
+    let mut control = Preemption::default();
+    let wire = Egress::default();
+    let mut now = Instant::now();
+    assert!(control.configure(true, None, None));
+    assert_eq!(control.mode_name(), "adaptive");
+    assert_eq!(control.sample(&wire, now).public_limit, None);
+
+    // Idle owner leaves public bandwidth unlimited even under heavy public load.
+    assert_eq!(
+        step_outcome(&mut control, &wire, &mut now, 0, 10_000_000).public_limit,
+        None
+    );
+
+    // Contending owner probes half of the measured public rate.
+    let probe = step_outcome(&mut control, &wire, &mut now, 4_000_000, 10_000_000);
+    assert_eq!(probe.public_limit, Some(5_000_000));
+    assert_eq!(
+        probe.transition,
+        Some(Transition {
+            mode: "adaptive",
+            previous_phase: "idle",
+            phase: "probe",
+            owner_bytes_per_second: 4_000_000,
+            public_bytes_per_second: 10_000_000,
+            previous_limit: None,
+            public_limit: Some(5_000_000),
+        })
+    );
+
+    // Owner gains reclaimed bandwidth -> enters Tracking, then settles into Hold.
+    assert_eq!(
+        step_outcome(&mut control, &wire, &mut now, 8_000_000, 5_000_000).public_limit,
+        Some(5_000_000)
+    );
+    assert_eq!(
+        step_outcome(&mut control, &wire, &mut now, 8_000_000, SIGNAL_FLOOR).public_limit,
+        Some(5_000_000)
+    );
+    hold_until_expiry(&mut control, &wire, &mut now, 8_000_000, 5_000_000);
+
+    // Hold expiry lifts public bandwidth back to unlimited to test whether contention persists.
+    assert_eq!(
+        step_outcome(&mut control, &wire, &mut now, 8_000_000, 5_000_000).public_limit,
+        None
+    );
+    // Owner drop re-engages retained limit; stopping owner restores unlimited public egress.
+    assert_eq!(
+        step_outcome(&mut control, &wire, &mut now, 5_000_000, 10_000_000).public_limit,
+        Some(5_000_000)
+    );
+    assert_eq!(
+        step_outcome(&mut control, &wire, &mut now, 0, 5_000_000).public_limit,
+        None
+    );
+
+    // Disabling preemption with no static cap returns to Disabled.
+    assert!(control.configure(false, None, None));
+    assert_eq!(control.mode_name(), "disabled");
+    assert_eq!(control.sample(&wire, now).public_limit, None);
+}
+
+#[test]
+fn uncapped_hinted_preemption_throttles_during_owner_activity_and_releases_to_unlimited() {
+    let mut control = Preemption::default();
+    let wire = Egress::default();
+    let mut now = Instant::now();
+    assert!(control.configure(true, None, Some(10_000_000)));
+    assert_eq!(control.mode_name(), "hinted");
+    assert_eq!(control.sample(&wire, now).public_limit, None);
+
+    // Owner idle -> unlimited public egress.
+    assert_eq!(
+        step_outcome(&mut control, &wire, &mut now, 0, 9_000_000).public_limit,
+        None
+    );
+    // Owner starts -> Ramp backs off to uplink / 4.
+    assert_eq!(
+        step_outcome(&mut control, &wire, &mut now, 500_000, 9_000_000).public_limit,
+        Some(2_500_000)
+    );
+    // Tracking leaves uplink - owner - 5% margin.
+    assert_eq!(
+        step_outcome(&mut control, &wire, &mut now, 7_000_000, 2_500_000).public_limit,
+        Some(2_500_000)
+    );
+    // Owner stops -> returns to unlimited public egress.
+    let idle = step_outcome(&mut control, &wire, &mut now, 0, 2_500_000);
+    assert_eq!(idle.public_limit, None);
+    assert_eq!(
+        idle.transition.map(|t| (
+            t.mode,
+            t.previous_phase,
+            t.phase,
+            t.previous_limit,
+            t.public_limit
+        )),
+        Some(("hinted", "tracking", "idle", Some(2_500_000), None))
     );
 }

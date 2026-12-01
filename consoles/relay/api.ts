@@ -10,14 +10,15 @@ export interface Capabilities {
 }
 export interface ContributionPolicy {
   enabled: boolean
-  daily_bytes: number
-  bytes_per_second: number
+  daily_bytes: number | null
+  bytes_per_second: number | null
   connections: number
   host_uplink: number | null
 }
 export interface ContributionSettings {
   policy: ContributionPolicy
-  ceiling: { daily_bytes?: number; bytes_per_second?: number; connections?: number }
+  defaults: { daily_bytes: number }
+  ceiling: { daily_bytes?: number | null; bytes_per_second?: number | null; connections?: number | null }
 }
 export interface Enrollment {
   enrollment_id: string

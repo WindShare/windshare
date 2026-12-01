@@ -207,13 +207,17 @@ impl State {
                 let id = self.sessions[&session].directions[0];
                 let destination = &self.writers[&self.lanes[&id].writer];
                 if !destination.fits(bytes) {
-                    return Err(if destination.awaiting_actor(now) {
-                        Unavailable::Handoff {
-                            saturated: !remaining.fits(class, bytes),
-                        }
-                    } else {
-                        Unavailable::Writer(session)
-                    });
+                    // Only hold the scheduler during actor handoff when pacing tokens are scarce;
+                    // uncapped flows have no shared token budget to protect from head-of-line stalls.
+                    return Err(
+                        if remaining.paced(class) && destination.awaiting_actor(now) {
+                            Unavailable::Handoff {
+                                saturated: !remaining.fits(class, bytes),
+                            }
+                        } else {
+                            Unavailable::Writer(session)
+                        },
+                    );
                 }
                 remaining
                     .reserve(class, bytes)

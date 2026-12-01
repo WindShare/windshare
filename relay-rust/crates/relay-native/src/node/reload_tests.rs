@@ -360,7 +360,7 @@ fn headless_contribution_is_durable_and_independent_of_the_host_uplink() {
     let policy = Policy {
         enabled: false,
         host_uplink: Some(25_000_000),
-        bytes_per_second: 2_000_000,
+        bytes_per_second: Some(2_000_000),
         ..Policy::default()
     };
     let changes = node.access.changes();
@@ -390,7 +390,7 @@ fn headless_contribution_is_durable_and_independent_of_the_host_uplink() {
             .set_contribution(
                 Policy {
                     enabled: true,
-                    daily_bytes: 0,
+                    daily_bytes: Some(0),
                     ..policy
                 },
                 now(),
@@ -440,8 +440,8 @@ fn contribution_updates_apply_synchronously_even_when_config_file_is_broken() {
 
     let updated = Policy {
         enabled: false,
-        daily_bytes: 4_096,
-        bytes_per_second: 10_000_000,
+        daily_bytes: Some(4_096),
+        bytes_per_second: Some(10_000_000),
         connections: 32,
         host_uplink: Some(25_000_000),
     };
@@ -511,8 +511,8 @@ fn disabling_contribution_clears_community_caps_when_no_static_ceiling_is_config
         node.set_contribution(
             Policy {
                 enabled: false,
-                daily_bytes: 0,
-                bytes_per_second: 1_000_000,
+                daily_bytes: Some(0),
+                bytes_per_second: Some(1_000_000),
                 connections: 4,
                 host_uplink: Some(10_000_000),
             },
@@ -596,4 +596,75 @@ fn bootstrap_nodes_hot_reload_updates_subscribers_and_rejects_reserved_suffixes(
         seeds_watch.borrow().as_ref(),
         ["https://seed1.example", "https://seed2.example"]
     );
+}
+
+#[test]
+fn default_self_hosted_contribution_tracks_monthly_budget_without_pacing_warning() {
+    use crate::node::contribution::Policy;
+    const TWENTY_GIB: u64 = 20 * 1024 * 1024 * 1024;
+    const NO_WARNINGS: &[serde_json::Value] = &[];
+
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = Endpoint::parse("wss://community.example/v2/ws").unwrap();
+    let store = Database::open(&dir.path().join("node.sqlite"), endpoint.identity).unwrap();
+    let node = Runtime::default();
+    node.identify(Identity::generate().unwrap()).unwrap();
+
+    // Unbudgeted self-hosted startup defaults to 20 GiB/day, unlimited bandwidth,
+    // adaptive preemption, and no spurious unpaced-relay warning.
+    let warnings = capture_pacing_warnings(|| {
+        node.configure(Settings::default(), store).unwrap();
+    });
+    assert_eq!(warnings, NO_WARNINGS);
+    assert_eq!(node.governor.preemption_mode(), "adaptive");
+    assert!(describe(&node, &endpoint)["public_capacity_bytes_per_second"].is_null());
+    assert_eq!(
+        node.contribution_view().unwrap()["defaults"]["daily_bytes"],
+        TWENTY_GIB
+    );
+    {
+        let state = node.state.lock().unwrap();
+        assert_eq!(state.settings.contribution.daily_bytes, Some(TWENTY_GIB));
+        assert_eq!(state.settings.contribution.bytes_per_second, None);
+    }
+
+    // Adding a monthly relay_budget automatically derives daily public budget as relay_budget / 60.
+    let monthly = MonthlyBudget {
+        bytes: 1_200_000_000_000,
+        reset_day_utc: 1,
+    };
+    let budgeted = Settings {
+        relay_budget: Some(monthly),
+        ..Settings::default()
+    };
+    node.update(budgeted.clone(), now()).unwrap();
+    assert_eq!(
+        node.contribution_view().unwrap()["defaults"]["daily_bytes"],
+        monthly.bytes / 60
+    );
+    assert_eq!(
+        node.state.lock().unwrap().settings.contribution.daily_bytes,
+        Some(monthly.bytes / 60)
+    );
+
+    // An explicit daily override takes precedence over the monthly-budget default,
+    // and clearing it back to None resumes tracking relay_budget / 60.
+    node.set_contribution(
+        Policy {
+            daily_bytes: Some(5_000_000),
+            ..Policy::default()
+        },
+        now(),
+    )
+    .unwrap();
+    assert_eq!(
+        node.state.lock().unwrap().settings.contribution.daily_bytes,
+        Some(5_000_000)
+    );
+    node.set_contribution(Policy::default(), now()).unwrap();
+    assert_eq!(
+        node.state.lock().unwrap().settings.contribution.daily_bytes,
+        Some(monthly.bytes / 60)
+    );
+    assert_eq!(budgeted.relay_budget, Some(monthly));
 }

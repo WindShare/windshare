@@ -28,6 +28,8 @@ export const en = {
   confirmDisable: 'Turn off',
   disabling: 'Turning off…',
   ceiling: 'Configured ceiling',
+  defaultLimit: (value: string) => `Default ${value}`,
+  unlimited: 'Unlimited',
   limitsSaved: 'Saved.',
   loadingContribution: 'Loading contribution settings…',
   managedTURN: 'Managed TURN',

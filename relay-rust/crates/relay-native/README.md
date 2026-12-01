@@ -36,7 +36,9 @@ by changing configuration. JSON readiness goes to stdout; traces go to stderr.
   WebSocket egress on the UTC billing cycle. Anonymous admission defaults on
   unless `node.access.anonymous` is set to `false`.
 - Self-hosted contribution lives in SQLite. Edit it in the native console.
-  The defaults allow 10 GiB per UTC day, 25 Mbps and 64 public business connections.
+  The defaults allow `relay_budget / 60` per UTC day when a monthly `relay_budget`
+  is configured (20 GiB per UTC day otherwise), unlimited public bandwidth (with
+  dynamic owner preemption), and 64 public business connections.
   `node.ceiling` can bound `daily_bytes`, `bytes_per_second` and `connections`.
   Owner traffic bypasses public pacing and the public daily budget.
 - `node.access`: local credentials/owner principals, trusted issuer certificates,

@@ -74,6 +74,7 @@ impl Governor {
         bytes_per_second: Option<u64>,
         public_bytes_per_second: Option<u64>,
         host_uplink: Option<u64>,
+        preempt_public: bool,
         publish_node: impl FnOnce() -> T,
     ) -> T {
         let mut state = self.state.lock().expect("governor");
@@ -83,16 +84,22 @@ impl Governor {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let public_changed = state.pacing.preemption.configure(cap, host_uplink);
+        let preemption_enabled = preempt_public || cap.is_some();
+        let public_changed =
+            state
+                .pacing
+                .preemption
+                .configure(preemption_enabled, cap, host_uplink);
         if public_changed {
             state.pacing.public.configure(cap, now);
         }
         // A scheduler pass must see the new rate and its admission policy together.
         let result = publish_node();
-        let paced = bytes_per_second.is_some() || public_bytes_per_second.is_some();
+        let governed =
+            bytes_per_second.is_some() || public_bytes_per_second.is_some() || preemption_enabled;
         let mut emitted = Vec::new();
         if node_changed || public_changed {
-            if paced {
+            if governed {
                 emitted = state.grant_pending(
                     None,
                     now,
@@ -106,7 +113,7 @@ impl Governor {
                 }
                 state.reset();
             }
-            self.paced.store(paced, Ordering::Release);
+            self.paced.store(governed, Ordering::Release);
             if state.waiting() {
                 self.wake.notify_one();
             }
@@ -141,6 +148,11 @@ impl Governor {
     #[cfg(test)]
     pub(super) fn capacity(&self) -> Option<u64> {
         self.state.lock().unwrap().pacing.node.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn preemption_mode(&self) -> &'static str {
+        self.state.lock().unwrap().pacing.preemption.mode_name()
     }
 
     pub(crate) fn record_egress(&self, owner: impl FnOnce() -> bool, bytes: u64) {

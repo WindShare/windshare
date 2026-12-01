@@ -212,7 +212,7 @@ fn gossip_descriptor_cache_invalidates_on_budget_exhaustion_and_rollover_boundar
     node.set_contribution(
         crate::node::contribution::Policy {
             enabled: true,
-            daily_bytes: 64,
+            daily_bytes: Some(64),
             ..Default::default()
         },
         t0,

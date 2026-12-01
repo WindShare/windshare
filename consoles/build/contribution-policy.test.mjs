@@ -7,28 +7,45 @@ import {
   MAX_DAILY_GIB,
   MAX_RATE_MBPS,
   draftFromPolicy,
-  formatCeilingLimit,
+  formatLimit,
   hasLimitChanges,
   parseContributionDraft,
 } from '../relay/contribution-policy.ts'
 
-test('contribution policy draft round-trips decimals, zero daily budget, and optional uplink', () => {
-  const initial = {
+test('contribution policy draft round-trips defaults, unlimited rate, zero daily budget, and decimals', () => {
+  const defaults = {
     enabled: true,
-    daily_bytes: 10 * GIB,
+    daily_bytes: null,
+    bytes_per_second: null,
+    connections: 64,
+    host_uplink: null,
+  }
+  const defaultDraft = draftFromPolicy(defaults)
+  assert.deepEqual(defaultDraft, {
+    enabled: true,
+    daily_bytes: '',
+    bytes_per_second: '',
+    connections: '64',
+    host_uplink: '',
+  })
+  assert.deepEqual(parseContributionDraft(defaultDraft), defaults)
+
+  const explicit = {
+    enabled: true,
+    daily_bytes: 20 * GIB,
     bytes_per_second: 25 * BYTES_PER_MEGABIT,
     connections: 64,
     host_uplink: null,
   }
-  const draft = draftFromPolicy(initial)
+  const draft = draftFromPolicy(explicit)
   assert.deepEqual(draft, {
     enabled: true,
-    daily_bytes: '10',
+    daily_bytes: '20',
     bytes_per_second: '25',
     connections: '64',
     host_uplink: '',
   })
-  assert.deepEqual(parseContributionDraft(draft), initial)
+  assert.deepEqual(parseContributionDraft(draft), explicit)
 
   const fractional = parseContributionDraft({
     enabled: false,
@@ -48,16 +65,22 @@ test('contribution policy draft round-trips decimals, zero daily budget, and opt
   const zeroDaily = parseContributionDraft({
     ...draft,
     daily_bytes: '0',
+    bytes_per_second: '   ',
     host_uplink: '   ',
   })
-  assert.deepEqual(zeroDaily, { ...initial, daily_bytes: 0, host_uplink: null })
+  assert.deepEqual(zeroDaily, {
+    ...explicit,
+    daily_bytes: 0,
+    bytes_per_second: null,
+    host_uplink: null,
+  })
 })
 
 test('contribution policy parser enforces safe integer bounds and rejects invalid drafts', () => {
   const valid = {
     enabled: true,
-    daily_bytes: '10',
-    bytes_per_second: '25',
+    daily_bytes: '',
+    bytes_per_second: '',
     connections: '64',
     host_uplink: '',
   }
@@ -76,13 +99,13 @@ test('contribution policy parser enforces safe integer bounds and rejects invali
   assert.equal(Number.isSafeInteger(maxValid.host_uplink), true)
 
   const invalidCases = [
-    { ...valid, daily_bytes: '' },
     { ...valid, daily_bytes: '-1' },
     { ...valid, daily_bytes: String(MAX_DAILY_GIB + 1) },
     { ...valid, daily_bytes: '1e20' },
     { ...valid, bytes_per_second: '0' },
     { ...valid, bytes_per_second: '0.000003' },
     { ...valid, bytes_per_second: String(MAX_RATE_MBPS + 1) },
+    { ...valid, connections: '' },
     { ...valid, connections: '0' },
     { ...valid, connections: '1.5' },
     { ...valid, connections: String(MAX_CONNECTIONS + 2) },
@@ -95,31 +118,33 @@ test('contribution policy parser enforces safe integer bounds and rejects invali
   }
 })
 
-test('formatCeilingLimit rounds fractional ceilings with units and preserves non-zero floors', () => {
-  assert.equal(formatCeilingLimit(500_000_000_000, GIB, 'GiB', 'en'), '465.66 GiB')
-  assert.equal(formatCeilingLimit(10 * GIB, GIB, 'GiB', 'en'), '10 GiB')
-  assert.equal(formatCeilingLimit(0, GIB, 'GiB', 'en'), '0 GiB')
-  assert.equal(formatCeilingLimit(1024, GIB, 'GiB', 'en'), '< 0.01 GiB')
-  assert.equal(formatCeilingLimit(12_500_000, BYTES_PER_MEGABIT, 'Mbps', 'en'), '100 Mbps')
-  assert.equal(formatCeilingLimit(10_485_760, BYTES_PER_MEGABIT, 'Mbps', 'en'), '83.89 Mbps')
-  assert.equal(formatCeilingLimit(100, BYTES_PER_MEGABIT, 'Mbps', 'en'), '< 0.01 Mbps')
-  assert.equal(formatCeilingLimit(64, 1, undefined, 'en'), '64')
-  assert.equal(formatCeilingLimit(1024, 1, undefined, 'en'), '1,024')
+test('formatLimit rounds fractional values with optional units and preserves non-zero floors', () => {
+  assert.equal(formatLimit(500_000_000_000, GIB, 'GiB', 'en'), '465.66 GiB')
+  assert.equal(formatLimit(20 * GIB, GIB, undefined, 'en'), '20')
+  assert.equal(formatLimit(1_000_000_000_000 / 60, GIB, undefined, 'en'), '15.52')
+  assert.equal(formatLimit(10 * GIB, GIB, 'GiB', 'en'), '10 GiB')
+  assert.equal(formatLimit(0, GIB, 'GiB', 'en'), '0 GiB')
+  assert.equal(formatLimit(1024, GIB, 'GiB', 'en'), '< 0.01 GiB')
+  assert.equal(formatLimit(12_500_000, BYTES_PER_MEGABIT, 'Mbps', 'en'), '100 Mbps')
+  assert.equal(formatLimit(10_485_760, BYTES_PER_MEGABIT, 'Mbps', 'en'), '83.89 Mbps')
+  assert.equal(formatLimit(100, BYTES_PER_MEGABIT, 'Mbps', 'en'), '< 0.01 Mbps')
+  assert.equal(formatLimit(64, 1, undefined, 'en'), '64')
+  assert.equal(formatLimit(1024, 1, undefined, 'en'), '1,024')
 })
 
 test('hasLimitChanges compares only numeric limit drafts against saved policy', () => {
   const saved = {
     enabled: true,
-    daily_bytes: 10 * GIB,
-    bytes_per_second: 25 * BYTES_PER_MEGABIT,
+    daily_bytes: null,
+    bytes_per_second: null,
     connections: 64,
     host_uplink: null,
   }
   const clean = draftFromPolicy(saved)
   assert.equal(hasLimitChanges(saved, clean), false)
   assert.equal(hasLimitChanges(saved, { ...clean, enabled: false }), false)
-  assert.equal(hasLimitChanges(saved, { ...clean, daily_bytes: ' 10 ' }), false)
-  assert.equal(hasLimitChanges(saved, { ...clean, daily_bytes: '5' }), true)
+  assert.equal(hasLimitChanges(saved, { ...clean, daily_bytes: '   ', bytes_per_second: ' ' }), false)
+  assert.equal(hasLimitChanges(saved, { ...clean, daily_bytes: '20' }), true)
   assert.equal(hasLimitChanges(saved, { ...clean, bytes_per_second: '15' }), true)
   assert.equal(hasLimitChanges(saved, { ...clean, connections: '32' }), true)
   assert.equal(hasLimitChanges(saved, { ...clean, host_uplink: '100' }), true)

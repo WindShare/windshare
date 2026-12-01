@@ -686,13 +686,27 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
             .unwrap()
     };
 
-    // GET returns current policy together with configured static ceilings.
+    // GET returns current policy together with automatic defaults and configured static ceilings.
     let initial = call(Method::GET, &json!({}), 10_000);
     assert_eq!(initial.status, StatusCode::OK);
-    assert_eq!(initial.body["policy"]["enabled"], true);
-    assert_eq!(initial.body["ceiling"]["daily_bytes"], 20_000_000);
-    assert_eq!(initial.body["ceiling"]["bytes_per_second"], 4_000_000);
-    assert_eq!(initial.body["ceiling"]["connections"], 12);
+    assert_eq!(
+        initial.body["policy"],
+        json!({
+            "enabled": true,
+            "daily_bytes": null,
+            "bytes_per_second": null,
+            "connections": 64,
+            "host_uplink": null,
+        })
+    );
+    assert_eq!(
+        initial.body["defaults"],
+        json!({"daily_bytes": 20_u64 * 1024 * 1024 * 1024})
+    );
+    assert_eq!(
+        initial.body["ceiling"],
+        json!({"daily_bytes": 20_000_000, "bytes_per_second": 4_000_000, "connections": 12})
+    );
 
     // Malformed or out-of-range policies are rejected with 400 invalid_request.
     for invalid in [
@@ -707,26 +721,31 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
     }
 
     // Valid enabled update persists and does not emit disabled_notice.
-    let updated = call(
-        Method::POST,
-        &json!({
-            "enabled": true,
-            "daily_bytes": 5_000_000,
-            "bytes_per_second": 1_500_000,
-            "connections": 6,
-            "host_uplink": 10_000_000,
-        }),
-        20_000,
-    );
+    let explicit = json!({
+        "enabled": true,
+        "daily_bytes": 5_000_000,
+        "bytes_per_second": 1_500_000,
+        "connections": 6,
+        "host_uplink": 10_000_000,
+    });
+    let updated = call(Method::POST, &explicit, 20_000);
     assert_eq!(updated.status, StatusCode::OK);
     assert_eq!(updated.body, json!({"disabled_notice": false}));
+    assert_eq!(
+        call(Method::GET, &json!({}), 20_000).body["policy"],
+        explicit
+    );
 
-    let persisted = call(Method::GET, &json!({}), 20_000);
-    assert_eq!(persisted.status, StatusCode::OK);
-    assert_eq!(persisted.body["policy"]["daily_bytes"], 5_000_000);
-    assert_eq!(persisted.body["policy"]["bytes_per_second"], 1_500_000);
-    assert_eq!(persisted.body["policy"]["connections"], 6);
-    assert_eq!(persisted.body["policy"]["host_uplink"], 10_000_000);
+    // Clearing daily_bytes and bytes_per_second returns to automatic daily budget and unlimited bandwidth.
+    let reset = json!({
+        "enabled": true,
+        "daily_bytes": null,
+        "bytes_per_second": null,
+        "connections": 6,
+        "host_uplink": null,
+    });
+    assert_eq!(call(Method::POST, &reset, 25_000).status, StatusCode::OK);
+    assert_eq!(call(Method::GET, &json!({}), 25_000).body["policy"], reset);
 
     // Disabling contribution reports disabled_notice=true and persists enabled=false.
     let disabled = call(

@@ -204,3 +204,82 @@ fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_ac
     );
     drop(state);
 }
+
+#[test]
+fn uncapped_contributing_governor_enables_adaptive_preemption_and_releases_when_owner_idles() {
+    let governor = Governor::new(Service::default(), Collector::default());
+    governor.publish_capacity(None, None, None, true, || ());
+    assert!(governor.paced.load(Ordering::Acquire));
+    assert_eq!(governor.preemption_mode(), "adaptive");
+    assert_eq!(governor.capacity(), None);
+
+    let mut state = governor.state.lock().unwrap();
+    let start = Instant::now();
+    assert_eq!(state.pacing.public.capacity(), None);
+    let _ = state.pacing.observe_wire(&governor.egress, start);
+    drop(state);
+
+    // Egress recording stays active so contending owner traffic triggers dynamic public pacing.
+    governor.record_egress(|| true, 1_000_000);
+    governor.record_egress(|| false, 2_000_000);
+
+    let mut state = governor.state.lock().unwrap();
+    let after_probe = start + Duration::from_millis(250);
+    let transition = state.pacing.observe_wire(&governor.egress, after_probe);
+    assert!(transition.is_some());
+    assert_eq!(state.pacing.public.capacity(), Some(4_000_000));
+
+    // Once owner traffic stops, public pacing clears back to unlimited.
+    let after_idle = after_probe + Duration::from_millis(250);
+    let _ = state.pacing.observe_wire(&governor.egress, after_idle);
+    assert_eq!(state.pacing.public.capacity(), None);
+    drop(state);
+
+    // Turning off contribution without a static cap disables preemption and pacing.
+    governor.publish_capacity(None, None, None, false, || ());
+    assert!(!governor.paced.load(Ordering::Acquire));
+    assert_eq!(governor.preemption_mode(), "disabled");
+}
+
+#[test]
+fn uncapped_public_flows_never_stall_behind_another_writers_handoff() {
+    let governor = Governor::new(Service::default(), Collector::default());
+    governor.publish_capacity(None, None, None, true, || ());
+    let mut state = governor.state.lock().unwrap();
+    let start = Instant::now();
+    let slow_window = Arc::<WriteWindow>::default();
+    let fast_window = Arc::<WriteWindow>::default();
+    let slow = state
+        .register(
+            Key([1; 12], [1; 16], 1),
+            Attribution::Anonymous,
+            Class::Lowest,
+            Arc::default(),
+            Arc::clone(&slow_window),
+        )
+        .unwrap();
+    let fast = state
+        .register(
+            Key([2; 12], [1; 16], 1),
+            Attribution::Anonymous,
+            Class::Lowest,
+            Arc::default(),
+            Arc::clone(&fast_window),
+        )
+        .unwrap();
+
+    // Fill slow's full write window with unclaimed grants, then keep offering frames to fast.
+    state.offer(slow, std::iter::repeat_n(2_048, 4), start);
+    state.offer(fast, std::iter::repeat_n(2_048, 4), start);
+    let _ = state.grant_pending(None, start, None);
+
+    let mut fast_granted = 0;
+    while let Some((_, permit)) = state.take(WriterId::from(fast_window.as_ref())) {
+        fast_granted += 1;
+        drop(permit);
+        state.offer(fast, std::iter::repeat_n(2_048, 4 - fast_granted), start);
+        let _ = state.grant_pending(None, start, None);
+    }
+    assert_eq!(fast_granted, 4);
+    drop(state);
+}

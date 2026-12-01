@@ -30,6 +30,8 @@ export const zhCN = {
   confirmDisable: '确认关闭',
   disabling: '正在关闭…',
   ceiling: '配置文件上限',
+  defaultLimit: (value: string) => `默认 ${value}`,
+  unlimited: '不限制',
   limitsSaved: '已保存。',
   loadingContribution: '正在加载社区贡献设置…',
   managedTURN: '托管 TURN',

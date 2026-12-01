@@ -1,19 +1,29 @@
-use super::{ContributionLimits, Settings, settings::Ceiling};
+use super::{ContributionLimits, MonthlyBudget, Settings, settings::Ceiling};
 use crate::Database;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
 
-const DEFAULT_DAILY_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-const DEFAULT_PUBLIC_RATE: u64 = 3_125_000;
+const DEFAULT_DAILY_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+// Reserve half of a node's average daily monthly allowance for its owner.
+const MONTHLY_BUDGET_DAYS: u64 = 30;
+const MONTHLY_PUBLIC_SHARE_DIVISOR: u64 = 2;
+const MONTHLY_PUBLIC_DAILY_DIVISOR: u64 = MONTHLY_BUDGET_DAYS * MONTHLY_PUBLIC_SHARE_DIVISOR;
 const DEFAULT_PUBLIC_CONNECTIONS: usize = 64;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+const fn default_daily_bytes(relay_budget: Option<MonthlyBudget>) -> u64 {
+    match relay_budget {
+        Some(budget) => budget.bytes / MONTHLY_PUBLIC_DAILY_DIVISOR,
+        None => DEFAULT_DAILY_BYTES,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub enabled: bool,
-    pub daily_bytes: u64,
-    pub bytes_per_second: u64,
+    pub daily_bytes: Option<u64>,
+    pub bytes_per_second: Option<u64>,
     pub connections: usize,
     pub host_uplink: Option<u64>,
 }
@@ -21,8 +31,8 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             enabled: true,
-            daily_bytes: DEFAULT_DAILY_BYTES,
-            bytes_per_second: DEFAULT_PUBLIC_RATE,
+            daily_bytes: None,
+            bytes_per_second: None,
             connections: DEFAULT_PUBLIC_CONNECTIONS,
             host_uplink: None,
         }
@@ -31,8 +41,8 @@ impl Default for Policy {
 impl Policy {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            i64::try_from(self.daily_bytes).is_ok()
-                && self.bytes_per_second > 0
+            self.daily_bytes.is_none_or(|n| i64::try_from(n).is_ok())
+                && self.bytes_per_second != Some(0)
                 && self.connections > 0
                 && self.host_uplink != Some(0),
             "invalid contribution limits"
@@ -44,14 +54,16 @@ impl Policy {
         let limit = settings.ceiling;
         settings.access.contributing = self.enabled;
         if self.enabled {
+            let daily = self
+                .daily_bytes
+                .unwrap_or_else(|| default_daily_bytes(settings.relay_budget));
+            let rate = match (self.bytes_per_second, limit.bytes_per_second) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             settings.contribution = ContributionLimits {
-                daily_bytes: Some(limit.daily_bytes.unwrap_or(u64::MAX).min(self.daily_bytes)),
-                bytes_per_second: Some(
-                    limit
-                        .bytes_per_second
-                        .unwrap_or(u64::MAX)
-                        .min(self.bytes_per_second),
-                ),
+                daily_bytes: Some(limit.daily_bytes.unwrap_or(u64::MAX).min(daily)),
+                bytes_per_second: rate,
             };
             settings.host_uplink = self.host_uplink;
             settings.access.public_connections = limit
@@ -71,22 +83,40 @@ impl Policy {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct NodeBounds {
+    ceiling: Ceiling,
+    default_daily_bytes: u64,
+}
+impl Default for NodeBounds {
+    fn default() -> Self {
+        Self {
+            ceiling: Ceiling::default(),
+            default_daily_bytes: DEFAULT_DAILY_BYTES,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Control {
     store: Database,
-    ceiling: Arc<RwLock<Ceiling>>,
+    bounds: Arc<RwLock<NodeBounds>>,
 }
 impl Control {
     pub fn new(store: Database) -> Self {
         Self {
             store,
-            ceiling: Arc::default(),
+            bounds: Arc::default(),
         }
     }
     pub fn view(&self) -> Result<serde_json::Value> {
         let policy = self.store.contribution_policy()?;
-        let ceiling = *self.ceiling.read().expect("contribution ceiling");
-        Ok(serde_json::json!({"policy": policy, "ceiling": ceiling}))
+        let bounds = *self.bounds.read().expect("contribution bounds");
+        Ok(serde_json::json!({
+            "policy": policy,
+            "defaults": { "daily_bytes": bounds.default_daily_bytes },
+            "ceiling": bounds.ceiling,
+        }))
     }
     pub fn apply(&self, settings: &mut Settings) -> Result<()> {
         let policy = self.store.contribution_policy()?;
@@ -94,7 +124,14 @@ impl Control {
         policy.apply_to(settings);
         Ok(())
     }
-    pub(super) fn record_ceiling(&self, ceiling: Ceiling) {
-        *self.ceiling.write().expect("contribution ceiling") = ceiling;
+    pub(super) fn record_node(&self, ceiling: Ceiling, relay_budget: Option<MonthlyBudget>) {
+        *self.bounds.write().expect("contribution bounds") = NodeBounds {
+            ceiling,
+            default_daily_bytes: default_daily_bytes(relay_budget),
+        };
     }
 }
+
+#[cfg(test)]
+#[path = "contribution_tests.rs"]
+mod tests;
