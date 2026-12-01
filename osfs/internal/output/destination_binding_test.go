@@ -78,6 +78,7 @@ func TestBindDestinationClassifiesRegularFileNestedChildAndEmitsRedactedTrace(t 
 	}{
 		{"regular file", regularFile, true, DestinationBindingNotADirectory, true},
 		{"child under regular file", filepath.Join(regularFile, "sub"), true, DestinationBindingNotADirectory, false},
+		{"child under regular file when create disabled", filepath.Join(regularFile, "sub"), false, DestinationBindingNotADirectory, false},
 		{"missing directory when create disabled", missingDir, false, DestinationBindingNotFound, false},
 	}
 	for _, tc := range cases {

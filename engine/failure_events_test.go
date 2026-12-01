@@ -534,9 +534,48 @@ func TestDescribeFailureProjectsDestinationBindingAndRedactsPath(t *testing.T) {
 	if !ok || canceled.Code != FailureCanceled || canceled.DestinationPath != "" {
 		t.Fatalf("canceled receive failure = (%+v, %t), want FailureCanceled without path", canceled, ok)
 	}
-	sealedBusy, _ := output.SealFailure(errors.Join(output.ErrBusy, errors.New("busy")), output.FailureDiagnostic{Stage: output.FailureDestinationBinding})
-	busy, ok := DescribeFailure(sealedBusy)
-	if !ok || busy.Code != FailureOutputBusy {
-		t.Fatalf("busy binding failure = (%+v, %t), want FailureOutputBusy", busy, ok)
+	for _, tc := range []struct {
+		name  string
+		cause error
+		diag  output.FailureDiagnostic
+	}{
+		{
+			name:  "busy without fault",
+			cause: errors.Join(output.ErrBusy, errors.New("busy")),
+			diag:  output.FailureDiagnostic{Stage: output.FailureDestinationBinding},
+		},
+		{
+			name:  "busy with ownership boundary fault",
+			cause: errors.Join(output.ErrBusy, transferfault.Wrap(ownershipFault, errors.New("busy"))),
+			diag:  output.FailureDiagnostic{Stage: output.FailureDestinationBinding, Fault: ownershipFault},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sealedBusy, ok := output.SealFailure(tc.cause, tc.diag)
+			if !ok {
+				t.Fatalf("SealFailure(%+v) failed", tc.diag)
+			}
+			busy, ok := DescribeFailure(sealedBusy)
+			if !ok || busy.Code != FailureOutputBusy {
+				t.Fatalf("busy binding failure = (%+v, %t), want FailureOutputBusy", busy, ok)
+			}
+		})
+	}
+	sealedContract, ok := output.SealFailure(transfer.ErrInvalidOutputBinding, output.FailureDiagnostic{Stage: output.FailureDestinationBinding})
+	if !ok {
+		t.Fatal("SealFailure(contract) failed")
+	}
+	if contract, ok := DescribeFailure(sealedContract); !ok || contract.Code != FailureOutputFailed {
+		t.Fatalf("contract binding failure = (%+v, %t), want FailureOutputFailed", contract, ok)
+	}
+	mismatched := Failure{Code: FailureOutputFailed, DestinationBinding: DestinationBindingReadOnly}
+	if mismatched.Valid() {
+		t.Fatalf("mismatched destination binding accepted as valid: %+v", mismatched)
+	}
+	if encoded, err := json.Marshal(mismatched.DiagnosticValue()); err != nil || strings.Contains(string(encoded), "destination_binding_reason") {
+		t.Fatalf("mismatched DiagnosticValue = (%s, %v), want no destination_binding_reason", encoded, err)
+	}
+	if (Failure{Code: FailureDestinationBinding, DestinationBinding: DestinationBindingReason(255)}).Valid() {
+		t.Fatal("unknown destination binding reason accepted as valid")
 	}
 }

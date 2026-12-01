@@ -354,9 +354,9 @@ func classifyPlatformError(err error) (NativeErrorClass, bool) {
 	}
 }
 
-func classifyPlatformBindingError(err error, allowNotDirectory bool) (DestinationBindingReason, bool) {
+func classifyPlatformBindingError(err error, openingContainer bool) (DestinationBindingReason, bool) {
 	switch {
-	case allowNotDirectory && errors.Is(err, unix.ENOTDIR):
+	case openingContainer && errors.Is(err, unix.ENOTDIR):
 		return DestinationBindingNotADirectory, true
 	case errors.Is(err, unix.EROFS):
 		return DestinationBindingReadOnly, true

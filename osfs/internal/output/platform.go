@@ -127,6 +127,9 @@ func OpenContainer(path string, create bool) (*Dir, RootDisposition, error) {
 		return dir, AuthorityCreatedRoot, nil
 	}
 	if err != nil {
+		if !create && errors.Is(err, fs.ErrNotExist) {
+			return nil, 0, annotateNotExistAncestor(abs, err)
+		}
 		return nil, 0, err
 	}
 	resolved, expected, err := resolveContainerTarget(abs, info, os.Stat)
@@ -152,6 +155,25 @@ func annotateMkdirAllError(err error) error {
 		return errors.Join(ErrNotDirectory, err)
 	}
 	return err
+}
+
+// annotateNotExistAncestor mirrors annotateMkdirAllError for create=false opens
+// on Windows, where os.Lstat returns ERROR_PATH_NOT_FOUND (matching
+// fs.ErrNotExist) rather than POSIX ENOTDIR for paths under a regular file.
+func annotateNotExistAncestor(abs string, err error) error {
+	for cur := filepath.Dir(abs); ; {
+		if stat, statErr := os.Stat(cur); statErr == nil {
+			if !stat.IsDir() {
+				return errors.Join(ErrNotDirectory, err)
+			}
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return err
+		}
+		cur = parent
+	}
 }
 
 func ValidComponent(name string) error {

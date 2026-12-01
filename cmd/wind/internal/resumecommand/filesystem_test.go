@@ -59,8 +59,30 @@ func TestFilesystemRunnerUsesEngineRecoveryWithoutCreatingMissingRoot(t *testing
 	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("read-only resume created destination: %v", err)
 	}
-	if !strings.Contains(stdout.String(), resumeDestinationBindingReason) || stderr.Len() == 0 {
+	if !strings.Contains(stdout.String(), resumeDestinationBindingReason) ||
+		!strings.Contains(stdout.String(), `destination_binding_reason="not_found"`) ||
+		!strings.Contains(stderr.String(), "output directory was not found") {
 		t.Fatalf("engine failure projection stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	regularFile := filepath.Join(t.TempDir(), "afile")
+	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{regularFile, filepath.Join(regularFile, "sub")} {
+		fileOut, fileErr := &bytes.Buffer{}, &bytes.Buffer{}
+		fileRunner := NewFilesystemRunner(FilesystemConfig{
+			Recovery: application, Input: strings.NewReader(""), Output: fileOut,
+			RawTerminalOutput: fileErr, DiagnosticOutput: testDiagnosticOutput{writer: fileErr},
+			Logf: func(format string, args ...any) { _, _ = fmt.Fprintf(fileErr, format, args...) },
+		})
+		if result := fileRunner.Run(context.Background(), []string{"list", "-o", target}); result != command.ExitFailure {
+			t.Fatalf("file destination %q result=%d", target, result)
+		}
+		if !strings.Contains(fileOut.String(), `destination_binding_reason="not_a_directory"`) ||
+			!strings.Contains(fileErr.String(), "output destination is not a directory") {
+			t.Fatalf("file destination %q stdout=%q stderr=%q", target, fileOut.String(), fileErr.String())
+		}
 	}
 }
 

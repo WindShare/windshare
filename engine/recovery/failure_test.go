@@ -45,6 +45,24 @@ func TestRecoveryFailureDetailRejectsUnknownStage(t *testing.T) {
 	if (FailureDetail{Stage: 255}).Valid() || !(FailureDetail{}).Valid() {
 		t.Fatal("invalid optional failure stage")
 	}
+	if (FailureDetail{Stage: output.FailureOpen, DestinationBinding: output.DestinationBindingNotFound}).Valid() ||
+		(FailureDetail{Stage: output.FailureDestinationBinding, DestinationBinding: 255}).Valid() ||
+		(FailureDetail{DestinationBinding: output.DestinationBindingNotFound}).Valid() {
+		t.Fatal("invalid destination binding detail accepted")
+	}
+	cause, ok := output.SealFailure(errors.New("not a dir"), output.FailureDiagnostic{
+		Stage:              output.FailureDestinationBinding,
+		DestinationBinding: output.DestinationBindingNotADirectory,
+	})
+	if !ok {
+		t.Fatal("SealFailure failed")
+	}
+	failure := DestinationFailure(cause)
+	if !failure.Detail.Valid() ||
+		failure.Detail.Stage != output.FailureDestinationBinding ||
+		failure.Detail.DestinationBinding != output.DestinationBindingNotADirectory {
+		t.Fatalf("failure.Detail = %+v, want destination_binding/not_a_directory", failure.Detail)
+	}
 }
 
 func TestDestinationAndOperationContentionRemainDistinct(t *testing.T) {

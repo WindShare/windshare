@@ -69,16 +69,23 @@ type resumeDiscardRequest struct {
 }
 
 type resumeFailureDetail struct {
-	Stage       output.FailureStage
-	NativeClass filesystem.NativeErrorClass
+	Stage              output.FailureStage
+	DestinationBinding output.DestinationBindingReason
+	NativeClass        filesystem.NativeErrorClass
 }
 
 func (detail resumeFailureDetail) Valid() bool {
 	if detail.Stage == 0 {
-		return detail.NativeClass == 0
+		return detail.DestinationBinding == 0 && detail.NativeClass == 0
 	}
-	return detail.Stage.Valid() &&
-		(detail.NativeClass == 0 || detail.NativeClass.Valid())
+	if !detail.Stage.Valid() {
+		return false
+	}
+	if detail.DestinationBinding != 0 &&
+		(detail.Stage != output.FailureDestinationBinding || !detail.DestinationBinding.Valid()) {
+		return false
+	}
+	return detail.NativeClass == 0 || detail.NativeClass.Valid()
 }
 
 // Native OS error classes only refine a stage surfaced by engine/recovery;
@@ -87,7 +94,10 @@ func presentFailureDetail(failure *engine.RecoveryFailure) resumeFailureDetail {
 	if failure == nil || failure.Detail.Stage == 0 {
 		return resumeFailureDetail{}
 	}
-	detail := resumeFailureDetail{Stage: failure.Detail.Stage}
+	detail := resumeFailureDetail{
+		Stage:              failure.Detail.Stage,
+		DestinationBinding: failure.Detail.DestinationBinding,
+	}
 	if native, ok := filesystem.FailureDetailFor(failure.Cause); ok && native.Stage == detail.Stage {
 		detail.NativeClass = native.NativeErrorClass
 	}

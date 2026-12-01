@@ -126,10 +126,10 @@ func (a *Authority) BindDestination(ctx context.Context) (resultErr error) {
 			return
 		}
 		resultErr = diagnoseDestinationBindingFailure(bindingStep, resultErr)
-		if a == nil {
+		if a == nil || errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
 			return
 		}
-		if diag, ok := DiagnosticFor(resultErr); ok {
+		if diag, ok := DiagnosticFor(resultErr); ok && diag.Stage == FailureDestinationBinding {
 			emitTrace(a.diagnostics, traceEvent{
 				component:                "session",
 				operation:                "admit_destination",

@@ -35,11 +35,22 @@ const (
 )
 
 type FailureDetail struct {
-	Stage output.FailureStage
+	Stage              output.FailureStage
+	DestinationBinding output.DestinationBindingReason
 }
 
 func (detail FailureDetail) Valid() bool {
-	return detail == (FailureDetail{}) || detail.Stage.Valid()
+	if detail == (FailureDetail{}) {
+		return true
+	}
+	if !detail.Stage.Valid() {
+		return false
+	}
+	if detail.DestinationBinding != 0 &&
+		(detail.Stage != output.FailureDestinationBinding || !detail.DestinationBinding.Valid()) {
+		return false
+	}
+	return true
 }
 
 var ErrBusy = output.ErrBusy
@@ -123,5 +134,8 @@ func failureDiagnostic(err error, fallback string) (string, FailureDetail) {
 	case output.FailureClose:
 		reason = reasonAuthorityClose
 	}
-	return reason, FailureDetail{Stage: diagnostic.Stage}
+	return reason, FailureDetail{
+		Stage:              diagnostic.Stage,
+		DestinationBinding: diagnostic.DestinationBinding,
+	}
 }

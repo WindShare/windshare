@@ -20,7 +20,7 @@ func TestDestinationBindingFailuresRenderSingleAuthoritativeErrorPerCommand(t *t
 		{
 			name:       "access denied",
 			reason:     engine.DestinationBindingAccessDenied,
-			wantGet:    `Output directory "/downloads/out" could not be created or written: permission denied. Make it writable, or choose another directory with -o.`,
+			wantGet:    `Output directory "/downloads/out" could not be created, opened, or written: permission denied. Make it writable, or choose another directory with -o.`,
 			wantResume: `Output directory "/downloads/out" could not be opened or written: permission denied. Make it writable, or check -o.`,
 		},
 		{
@@ -39,7 +39,7 @@ func TestDestinationBindingFailuresRenderSingleAuthoritativeErrorPerCommand(t *t
 			name:       "read only",
 			reason:     engine.DestinationBindingReadOnly,
 			wantGet:    `Output directory "/downloads/out" is on a read-only filesystem. Choose a writable directory with -o.`,
-			wantResume: `Output directory "/downloads/out" is on a read-only filesystem. Make it writable, or check -o.`,
+			wantResume: `Output directory "/downloads/out" is on a read-only filesystem. Remount it writable, or check -o.`,
 		},
 		{
 			name:       "unsupported filesystem",
@@ -109,7 +109,7 @@ func TestDestinationBindingFailuresRenderSingleAuthoritativeErrorPerCommand(t *t
 			DestinationPath:    raw,
 			DestinationBinding: engine.DestinationBindingAccessDenied,
 		})
-		wantPrefix := `Output directory "C:\Users\me\dl\n\x1b[2J" could not be created or written`
+		wantPrefix := `Output directory "C:\Users\me\dl\n\x1b[2J" could not be created, opened, or written`
 		if !strings.HasPrefix(got, wantPrefix) || strings.Contains(got, "\x1b") {
 			t.Fatalf("got=%q, want inert prefix %q", got, wantPrefix)
 		}

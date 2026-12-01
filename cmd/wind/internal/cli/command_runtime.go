@@ -49,7 +49,6 @@ type terminalOutcome struct {
 }
 
 type commandRuntime struct {
-	command             string
 	commandKind         humanoutput.CommandKind
 	clock               commandClock
 	human               *humanoutput.Renderer
@@ -112,7 +111,6 @@ func (a *App) newCommandRuntime(
 	}
 
 	runtime := &commandRuntime{
-		command:             traceCommand,
 		commandKind:         commandKind,
 		clock:               terminal.clock,
 		human:               renderer,
@@ -213,7 +211,7 @@ func (runtime *commandRuntime) ObserveEngine(obs engine.Observation) {
 	if runtime == nil || obs.Event == nil {
 		return
 	}
-	isShare := runtime.command == commandShare
+	isShare := runtime.commandKind == humanoutput.CommandShare
 	switch value := obs.Event.(type) {
 	case engine.RelayAvailability:
 		runtime.human.RenderRelayAvailability(value)

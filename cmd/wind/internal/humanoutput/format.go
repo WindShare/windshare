@@ -311,7 +311,7 @@ func destinationBindingCause(failure engine.Failure, existingOnly bool) string {
 		if existingOnly {
 			return subject + " could not be opened or written: permission denied."
 		}
-		return subject + " could not be created or written: permission denied."
+		return subject + " could not be created, opened, or written: permission denied."
 	case engine.DestinationBindingNotFound:
 		if existingOnly {
 			return subject + " was not found."
@@ -350,7 +350,7 @@ func destinationBindingAdvice(reason engine.DestinationBindingReason, existingOn
 		return "Choose a directory with -o."
 	case engine.DestinationBindingReadOnly:
 		if existingOnly {
-			return "Make it writable, or check -o."
+			return "Remount it writable, or check -o."
 		}
 		return "Choose a writable directory with -o."
 	case engine.DestinationBindingUnsupportedFilesystem:

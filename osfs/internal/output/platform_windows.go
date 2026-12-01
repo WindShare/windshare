@@ -61,11 +61,11 @@ func resolveContainerTarget(path string, info os.FileInfo, follow func(string) (
 		return "", nil, errors.Join(ErrUnsafeNamespace, err)
 	}
 	if !link {
-		if isWindowsReparsePoint(info) {
-			return "", nil, ErrUnsafeNamespace
-		}
 		if !info.IsDir() {
 			return "", nil, errors.Join(ErrUnsafeNamespace, ErrNotDirectory)
+		}
+		if isWindowsReparsePoint(info) {
+			return "", nil, ErrUnsafeNamespace
 		}
 		return path, info, nil
 	}
@@ -710,11 +710,11 @@ func classifyPlatformError(err error) (NativeErrorClass, bool) {
 	}
 }
 
-func classifyPlatformBindingError(err error, allowNotDirectory bool) (DestinationBindingReason, bool) {
+func classifyPlatformBindingError(err error, openingContainer bool) (DestinationBindingReason, bool) {
 	switch {
 	// Do not match syscall.ENOTDIR on Windows: Go aliases it to
 	// ERROR_PATH_NOT_FOUND, which also reports genuinely missing paths/drives.
-	case allowNotDirectory && errors.Is(err, windows.ERROR_DIRECTORY):
+	case openingContainer && errors.Is(err, windows.ERROR_DIRECTORY):
 		return DestinationBindingNotADirectory, true
 	case errors.Is(err, windows.ERROR_WRITE_PROTECT):
 		return DestinationBindingReadOnly, true

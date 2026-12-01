@@ -81,6 +81,18 @@ func TestResumeListFailureStageMatrixIsClosedAndPathFree(t *testing.T) {
 			reason: resumeDestinationBindingReason,
 		},
 		{
+			name: "destination binding not a directory",
+			diagnostic: filesystem.OutputFailureDiagnostic{
+				Stage:              output.FailureDestinationBinding,
+				DestinationBinding: output.DestinationBindingNotADirectory,
+			},
+			stage:  output.FailureDestinationBinding,
+			reason: resumeDestinationBindingReason,
+			fields: []string{
+				`destination_binding_reason="not_a_directory"`,
+			},
+		},
+		{
 			name: "inventory paging",
 			diagnostic: filesystem.OutputFailureDiagnostic{
 				Stage: output.FailureInventory,
@@ -160,6 +172,15 @@ func TestResumeFailureDetailRejectsOrphanNativeClassAndGatesStage(t *testing.T) 
 	orphan := resumeFailureDetail{NativeClass: filesystem.NativeErrorNotFound}
 	if orphan.Valid() {
 		t.Fatalf("orphan native class accepted as valid: %+v", orphan)
+	}
+	for _, invalid := range []resumeFailureDetail{
+		{DestinationBinding: output.DestinationBindingNotFound},
+		{Stage: output.FailureOpen, DestinationBinding: output.DestinationBindingNotFound},
+		{Stage: output.FailureDestinationBinding, DestinationBinding: 255},
+	} {
+		if invalid.Valid() {
+			t.Fatalf("invalid destination binding detail accepted: %+v", invalid)
+		}
 	}
 	renderer := textRenderer{}
 	if _, err := renderer.ListControlStatus(resumeListStatusNeedsAttention, resumeDestinationUnknownReason, orphan); !errors.Is(err, errResumeStateContract) {

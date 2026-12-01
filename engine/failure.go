@@ -107,13 +107,22 @@ type Failure struct {
 	RetryAfter         time.Duration
 }
 
-func (f Failure) Valid() bool { return f.Code != "" }
+func (f Failure) Valid() bool {
+	if f.Code == "" {
+		return false
+	}
+	if f.DestinationBinding != 0 &&
+		(f.Code != FailureDestinationBinding || !f.DestinationBinding.Valid()) {
+		return false
+	}
+	return true
+}
 
 func (f Failure) DiagnosticValue() diagnostics.Value {
 	fields := diagnostics.Fields{
 		"code": diagnostics.Text(string(f.Code)),
 	}
-	if f.DestinationBinding.Valid() {
+	if f.Code == FailureDestinationBinding && f.DestinationBinding.Valid() {
 		fields["destination_binding_reason"] = diagnostics.Text(f.DestinationBinding.String())
 	}
 	if f.Fault.Valid() {
@@ -492,7 +501,10 @@ func classifyReceiveCode(code receive.FailureCode) (FailureCode, bool) {
 }
 
 func classifyOutputDiagnostic(cause error, diagnostic output.FailureDiagnostic) (Failure, bool) {
-	if diagnostic.Stage == output.FailureDestinationBinding && !errors.Is(cause, output.ErrBusy) {
+	if errors.Is(cause, output.ErrBusy) {
+		return Failure{Code: FailureOutputBusy}, true
+	}
+	if diagnostic.Stage == output.FailureDestinationBinding && !errors.Is(cause, transfer.ErrInvalidOutputBinding) {
 		return destinationBindingFailure(diagnostic), true
 	}
 	if diagnostic.Fault.Valid() {

@@ -85,6 +85,9 @@ func renderResumeFailureDetail(output *strings.Builder, detail resumeFailureDeta
 	if detail.Stage != 0 {
 		fmt.Fprintf(output, " stage=%q", detail.Stage.String())
 	}
+	if detail.DestinationBinding != 0 {
+		fmt.Fprintf(output, " destination_binding_reason=%q", detail.DestinationBinding.String())
+	}
 	if detail.NativeClass != 0 {
 		fmt.Fprintf(output, " native_error_class=%q", detail.NativeClass.String())
 	}

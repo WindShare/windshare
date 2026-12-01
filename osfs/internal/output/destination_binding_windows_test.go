@@ -3,7 +3,13 @@
 package output
 
 import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -35,5 +41,43 @@ func TestWindowsPlatformDestinationBindingClassification(t *testing.T) {
 				t.Fatalf("DiagnosticFor = (%+v, %t), want reason %v", diag, ok, tc.want)
 			}
 		})
+	}
+}
+
+type stubWindowsReparseInfo struct {
+	name string
+	dir  bool
+}
+
+func (i stubWindowsReparseInfo) Name() string { return i.name }
+func (i stubWindowsReparseInfo) Size() int64  { return 0 }
+func (i stubWindowsReparseInfo) Mode() fs.FileMode {
+	if i.dir {
+		return fs.ModeDir | 0o755
+	}
+	return 0o600
+}
+func (i stubWindowsReparseInfo) ModTime() time.Time { return time.Time{} }
+func (i stubWindowsReparseInfo) IsDir() bool        { return i.dir }
+func (i stubWindowsReparseInfo) Sys() any {
+	attrs := uint32(windows.FILE_ATTRIBUTE_REPARSE_POINT)
+	if i.dir {
+		attrs |= windows.FILE_ATTRIBUTE_DIRECTORY
+	}
+	return &syscall.Win32FileAttributeData{FileAttributes: attrs}
+}
+
+func TestWindowsResolveContainerTargetSeparatesNonLinkReparseFileAndDir(t *testing.T) {
+	probeFile := filepath.Join(t.TempDir(), "entry")
+	if err := os.WriteFile(probeFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, fileErr := resolveContainerTarget(probeFile, stubWindowsReparseInfo{name: "entry", dir: false}, os.Stat)
+	if !errors.Is(fileErr, ErrUnsafeNamespace) || !errors.Is(fileErr, ErrNotDirectory) {
+		t.Fatalf("non-link reparse file err = %v, want ErrUnsafeNamespace + ErrNotDirectory", fileErr)
+	}
+	_, _, dirErr := resolveContainerTarget(probeFile, stubWindowsReparseInfo{name: "entry", dir: true}, os.Stat)
+	if !errors.Is(dirErr, ErrUnsafeNamespace) || errors.Is(dirErr, ErrNotDirectory) {
+		t.Fatalf("non-link reparse dir err = %v, want ErrUnsafeNamespace without ErrNotDirectory", dirErr)
 	}
 }

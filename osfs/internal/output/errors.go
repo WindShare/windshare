@@ -357,18 +357,18 @@ func classifyDestinationBindingReason(
 	if step == bindingStepNone {
 		return 0
 	}
-	allowNotDirectory := step == bindingStepOpenContainer
-	if allowNotDirectory && errors.Is(cause, ErrNotDirectory) {
+	openingContainer := step == bindingStepOpenContainer
+	if openingContainer && errors.Is(cause, ErrNotDirectory) {
 		return DestinationBindingNotADirectory
 	}
-	if reason, ok := classifyPlatformBindingError(cause, allowNotDirectory); ok {
+	if reason, ok := classifyPlatformBindingError(cause, openingContainer); ok {
 		return reason
 	}
 	switch nativeClass {
 	case NativeErrorAccessDenied:
 		return DestinationBindingAccessDenied
 	case NativeErrorNotFound:
-		if allowNotDirectory {
+		if openingContainer {
 			return DestinationBindingNotFound
 		}
 		return 0

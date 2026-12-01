@@ -12,7 +12,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/output"
@@ -99,10 +98,12 @@ func TestResumeRetryRejectsMissingOrFileOutputDirectoryWithoutCreatingIt(t *test
 	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fileStderr := runReceiveWithUnusableOutput(t, []string{"resume", "retry", "-o", regularFile}, nil)
-	wantFile := `Error: Output directory "` + regularFile + `" is not a directory. Check -o.`
-	if !strings.Contains(fileStderr, wantFile) || strings.Contains(fileStderr, "created") {
-		t.Fatalf("resume retry file stderr=%q, want %q", fileStderr, wantFile)
+	for _, outPath := range []string{regularFile, filepath.Join(regularFile, "sub")} {
+		fileStderr := runReceiveWithUnusableOutput(t, []string{"resume", "retry", "-o", outPath}, nil)
+		wantFile := `Error: Output directory "` + outPath + `" is not a directory. Check -o.`
+		if !strings.Contains(fileStderr, wantFile) || strings.Contains(fileStderr, "created") {
+			t.Fatalf("resume retry out=%q stderr=%q, want %q", outPath, fileStderr, wantFile)
+		}
 	}
 }
 
@@ -189,7 +190,7 @@ func TestGetExplainsUnwritableOutputDirectory(t *testing.T) {
 	}
 	outDir := filepath.Join(parent, "downloads")
 	stderr := runReceiveWithUnusableOutput(t, []string{"get", "-o", outDir}, nil)
-	want := `Error: Output directory "` + outDir + `" could not be created or written: permission denied. Make it writable, or choose another directory with -o.`
+	want := `Error: Output directory "` + outDir + `" could not be created, opened, or written: permission denied. Make it writable, or choose another directory with -o.`
 	if !strings.Contains(stderr, want) || strings.Contains(stderr, "could not be updated safely") {
 		t.Fatalf("stderr=%q, want %q", stderr, want)
 	}
@@ -238,7 +239,7 @@ func TestReceiveRendersSealedDestinationBindingReasons(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sealed, ok := output.SealFailure(transfer.ErrInvalidOutputBinding, tc.diagnostic)
+			sealed, ok := output.SealFailure(errors.New("bind failed"), tc.diagnostic)
 			if !ok {
 				t.Fatalf("SealFailure(%+v) failed", tc.diagnostic)
 			}
