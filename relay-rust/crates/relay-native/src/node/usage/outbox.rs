@@ -18,7 +18,7 @@ pub(super) enum FlushMode {
 pub(super) struct StatusRefresh {
     pub disabled: bool,
     pub restriction_version: u64,
-    pub acknowledged_seq: u64,
+    pub cursor_advanced: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -179,15 +179,16 @@ impl Reporter {
             )));
         }
         let entitlement_count = entitlements.len();
-        self.persist_access(
-            generation,
-            crate::storage::AccessReport::Status {
-                policy,
-                acknowledged_seq,
-            },
-            entitlements,
-        )
-        .await?;
+        let persisted = self
+            .persist_access(
+                generation,
+                crate::storage::AccessReport::Status {
+                    policy,
+                    acknowledged_seq,
+                },
+                entitlements,
+            )
+            .await?;
         self.node.access.observe_device_login(issuer, login);
         tracing::debug!(
             event = "authority_status_refreshed",
@@ -197,11 +198,12 @@ impl Reporter {
             restriction_version,
             policy_version = policy.version,
             acknowledged_seq,
+            cursor_advanced = persisted.cursor_advanced,
         );
         Ok(StatusRefresh {
             disabled: policy.admission == windshare_relay_access::usage::Admission::Disabled,
             restriction_version,
-            acknowledged_seq,
+            cursor_advanced: persisted.cursor_advanced,
         })
     }
 

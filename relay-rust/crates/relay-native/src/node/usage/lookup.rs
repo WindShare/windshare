@@ -194,11 +194,11 @@ impl Reporter {
             reply.issued_at,
             super::super::now().unsigned_abs(),
         )?;
-        let refreshed = self
+        let persisted = self
             .persist_access(generation, AccessReport::Entitlements, entitlements)
             .await?;
         tracing::debug!(event = "stale_entitlement_refreshed", node = ?batch.node, batch = ?batch.id,
-            accounts = accounts.len(), refreshed);
+            accounts = accounts.len(), refreshed = persisted.refreshed_quotas);
         Ok(())
     }
 }

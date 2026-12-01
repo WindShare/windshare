@@ -40,6 +40,7 @@ fn migrates_v6_with_or_without_control_and_keeps_the_watermark() {
             assert_eq!(
                 db.save_access_report(generation(1), AccessReport::Entitlements, vec![old], NOW)
                     .unwrap()
+                    .update
                     .quotas,
                 []
             );
@@ -51,7 +52,7 @@ fn migrates_v6_with_or_without_control_and_keeps_the_watermark() {
             .save_access_report(generation(1), AccessReport::Entitlements, vec![fresh], NOW)
             .unwrap();
         assert_eq!(
-            refreshed.quotas[0].1,
+            refreshed.update.quotas[0].1,
             Quota::from_snapshot(fresh.entitlement, NOW)
         );
         let conn = db.0.connection.lock().unwrap();

@@ -18,7 +18,7 @@ pub(super) fn migrate_v6(db: &Connection) -> Result<usize> {
     Ok(migrated_quotas)
 }
 
-use super::Database;
+use super::{Database, node_control::UsageCursorUpdate};
 use crate::node::access::{AccessSnapshot, AccessUpdate, AuthorityState};
 use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -44,6 +44,11 @@ pub enum AccessReport {
     },
 }
 
+pub struct SavedAccessReport {
+    pub update: AccessUpdate,
+    pub usage_cursor: Option<UsageCursorUpdate>,
+}
+
 impl Database {
     pub(crate) fn save_authority(&self, generation: Generation) -> Result<AuthorityState> {
         let connection = self
@@ -60,26 +65,26 @@ impl Database {
         report: AccessReport,
         snapshots: Vec<AccountEntitlement>,
         now: u64,
-    ) -> Result<AccessUpdate> {
+    ) -> Result<SavedAccessReport> {
         let mut connection = self
             .0
             .connection
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
         let transaction = connection.transaction()?;
-        let policy = match report {
-            AccessReport::Entitlements => None,
+        let (policy, usage_cursor) = match report {
+            AccessReport::Entitlements => (None, None),
             AccessReport::Status {
                 policy,
                 acknowledged_seq,
-            } => {
-                super::node_control::write_usage_cursor(
+            } => (
+                Some(policy),
+                Some(super::node_control::write_usage_cursor(
                     &transaction,
                     generation.issuer,
                     acknowledged_seq,
-                )?;
-                Some(policy)
-            }
+                )?),
+            ),
         };
         let authority = save_authority(&transaction, AuthorityState { generation, policy })?;
         let quota_day_floor = quotas::day_floor(&transaction)?;
@@ -92,10 +97,13 @@ impl Database {
         )?;
         transaction.commit()?;
         drop(connection);
-        Ok(AccessUpdate {
-            authority,
-            quotas,
-            quota_day_floor,
+        Ok(SavedAccessReport {
+            update: AccessUpdate {
+                authority,
+                quotas,
+                quota_day_floor,
+            },
+            usage_cursor,
         })
     }
 

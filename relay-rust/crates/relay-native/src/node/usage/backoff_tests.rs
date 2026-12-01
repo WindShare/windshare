@@ -31,6 +31,9 @@ use windshare_relay_access::{
 };
 use windshare_relay_core::identifiers::ShareId;
 
+#[path = "cursor_backoff_tests.rs"]
+mod cursor;
+
 const NO_JITTER_USAGE: BackoffPolicy = BackoffPolicy {
     jitter_enabled: false,
     ..BackoffPolicy::FAST_RETRY

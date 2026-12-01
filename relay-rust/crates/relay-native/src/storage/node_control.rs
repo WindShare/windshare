@@ -28,6 +28,13 @@ pub enum NextUsageBatch {
     Empty,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UsageCursorUpdate {
+    Initialized,
+    Unchanged,
+    Advanced,
+}
+
 type OutboxRow = (i64, Vec<u8>, i64, Vec<u8>, Option<i64>, Option<Vec<u8>>);
 
 struct UnstampedRow {
@@ -142,7 +149,8 @@ impl Database {
             .connection
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
-        write_usage_cursor(&connection, issuer, acknowledged_seq)
+        write_usage_cursor(&connection, issuer, acknowledged_seq)?;
+        Ok(())
     }
 
     pub(crate) fn enqueue_usage(
@@ -308,18 +316,27 @@ pub(super) fn write_usage_cursor(
     db: &Connection,
     issuer: Issuer,
     acknowledged_seq: u64,
-) -> Result<()> {
+) -> Result<UsageCursorUpdate> {
     ensure!(
         acknowledged_seq <= MAX_USAGE_SEQ,
         "usage sequence out of range"
     );
+    let previous = read_usage_cursor(db, issuer)?;
+    // Avoid dirtying SQLite on routine heartbeats and let Status detect only real durable advances.
+    if previous.is_some_and(|current| acknowledged_seq <= current) {
+        return Ok(UsageCursorUpdate::Unchanged);
+    }
     db.execute(
         "INSERT INTO usage_cursor (issuer, acknowledged_seq) VALUES(?1,?2)
          ON CONFLICT(issuer) DO UPDATE
           SET acknowledged_seq = MAX(usage_cursor.acknowledged_seq, excluded.acknowledged_seq)",
         params![issuer.as_slice(), i64::try_from(acknowledged_seq)?],
     )?;
-    Ok(())
+    Ok(if previous.is_some() {
+        UsageCursorUpdate::Advanced
+    } else {
+        UsageCursorUpdate::Initialized
+    })
 }
 
 fn read_usage_cursor(db: &Connection, issuer: Issuer) -> Result<Option<u64>> {

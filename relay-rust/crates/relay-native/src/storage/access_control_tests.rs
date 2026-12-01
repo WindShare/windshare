@@ -153,15 +153,16 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
     assert_eq!(
         db.save_access_report(authority.generation, status_report(), vec![old, other], NOW)
             .unwrap()
+            .update
             .quotas
             .len(),
         2
     );
-    let update = db
+    let saved = db
         .save_access_report(authority.generation, status_report(), vec![newer], NOW + 10)
         .unwrap();
     assert_eq!(
-        update.quotas,
+        saved.update.quotas,
         [(
             (ISSUER, newer.account),
             Quota::from_snapshot(newer.entitlement, NOW + 10)
@@ -186,6 +187,7 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
             expired_at
         )
         .unwrap()
+        .update
         .quotas,
         []
     );
@@ -198,6 +200,7 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
             expired_at
         )
         .unwrap()
+        .update
         .quotas,
         [(
             (ISSUER, renewed.account),
@@ -214,6 +217,7 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
             expired_at
         )
         .unwrap()
+        .update
         .quotas,
         [(
             (ISSUER, tomorrow.account),
@@ -236,7 +240,63 @@ fn status_returns_only_advanced_quotas_and_expiry_survives_restart() {
     assert_eq!(
         db.save_access_report(authority.generation, status_report(), vec![old], NOW)
             .unwrap()
+            .update
             .quotas,
         []
+    );
+}
+
+#[test]
+fn status_report_tracks_durable_usage_cursor_transitions() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = open(&directory.path().join("cursor.db"));
+    db.initialize_control(NOW).unwrap();
+    let authority_gen = generation(1);
+
+    let entitlements = db
+        .save_access_report(authority_gen, AccessReport::Entitlements, vec![], NOW)
+        .unwrap();
+    assert_eq!(entitlements.usage_cursor, None);
+
+    let status_at = |acknowledged_seq| AccessReport::Status {
+        policy: policy(),
+        acknowledged_seq,
+    };
+    assert_eq!(
+        db.save_access_report(authority_gen, status_at(0), vec![], NOW)
+            .unwrap()
+            .usage_cursor,
+        Some(UsageCursorUpdate::Initialized)
+    );
+    assert_eq!(
+        db.save_access_report(authority_gen, status_at(0), vec![], NOW)
+            .unwrap()
+            .usage_cursor,
+        Some(UsageCursorUpdate::Unchanged)
+    );
+    assert_eq!(
+        db.save_access_report(authority_gen, status_at(5), vec![], NOW)
+            .unwrap()
+            .usage_cursor,
+        Some(UsageCursorUpdate::Advanced)
+    );
+    // Authority regressions below the durable watermark must neither roll it back nor report an advance.
+    assert_eq!(
+        db.save_access_report(authority_gen, status_at(3), vec![], NOW)
+            .unwrap()
+            .usage_cursor,
+        Some(UsageCursorUpdate::Unchanged)
+    );
+    assert_eq!(
+        db.save_access_report(authority_gen, status_at(4), vec![], NOW)
+            .unwrap()
+            .usage_cursor,
+        Some(UsageCursorUpdate::Unchanged)
+    );
+    assert_eq!(
+        db.save_access_report(authority_gen, status_at(6), vec![], NOW)
+            .unwrap()
+            .usage_cursor,
+        Some(UsageCursorUpdate::Advanced)
     );
 }

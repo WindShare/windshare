@@ -6,7 +6,7 @@ use super::{
     lookup::{LookupAction, LookupSchedule},
     outbox::{BatchDelivery, FlushMode},
 };
-use crate::storage::{AccessReport, Database};
+use crate::storage::{AccessReport, Database, node_control::UsageCursorUpdate};
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
@@ -73,6 +73,12 @@ impl ReportClock for FixedClock {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PersistedAccess {
+    pub refreshed_quotas: usize,
+    pub cursor_advanced: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UsageOutcome {
     Idle,
     Failed,
@@ -110,7 +116,6 @@ pub(super) struct ReportSchedule {
     usage: UsageSchedule,
     status_backoff: Backoff,
     usage_backoff: Backoff,
-    last_acknowledged_seq: Option<u64>,
     authority_recoveries: u64,
     drain_interval: Duration,
     status_interval: Duration,
@@ -137,7 +142,6 @@ impl ReportSchedule {
             usage: UsageSchedule::Scheduled(start),
             status_backoff: Backoff::new(status),
             usage_backoff: Backoff::new(usage),
-            last_acknowledged_seq: None,
             authority_recoveries: 0,
             drain_interval: usage.drain_interval,
             status_interval: status.status_interval,
@@ -525,10 +529,6 @@ impl Reporter {
                 } else {
                     (beat_start + schedule.status_interval).max(finished_at)
                 };
-                let cursor_advanced = schedule
-                    .last_acknowledged_seq
-                    .is_some_and(|prev| refreshed.acknowledged_seq > prev);
-                schedule.last_acknowledged_seq = Some(refreshed.acknowledged_seq);
                 if recovered {
                     schedule.authority_recoveries = schedule.authority_recoveries.saturating_add(1);
                 }
@@ -551,9 +551,10 @@ impl Reporter {
                 });
                 // Reset usage backoff only on a real outage recovery (not routine healthy
                 // heartbeats, which must not defeat backoff on usage-only failures) or when
-                // the authority cursor advanced (which can unblock stale sequence rejections).
+                // Status advanced the durable usage cursor (which can unblock stale sequence
+                // rejections or confirm a batch whose HTTP reply was lost).
                 let wake_usage = schedule.usage_backoff.is_active()
-                    && (cursor_advanced
+                    && (refreshed.cursor_advanced
                         || (recovered
                             && schedule.usage_backoff.last_failure()
                                 != Some(FailureClass::Rejected)));
@@ -666,16 +667,19 @@ impl Reporter {
         generation: Generation,
         report: AccessReport,
         entitlements: Vec<AccountEntitlement>,
-    ) -> Result<usize> {
+    ) -> Result<PersistedAccess> {
         let store = self.store.clone();
         let node = self.node.clone();
         tokio::task::spawn_blocking(move || {
             let _writer = node.lock_control()?;
             let now = super::super::now().unsigned_abs();
-            let update = store.save_access_report(generation, report, entitlements, now)?;
-            let refreshed = update.quotas.len();
-            node.access.apply_access_update(update, now)?;
-            Ok(refreshed)
+            let saved = store.save_access_report(generation, report, entitlements, now)?;
+            let refreshed_quotas = saved.update.quotas.len();
+            node.access.apply_access_update(saved.update, now)?;
+            Ok(PersistedAccess {
+                refreshed_quotas,
+                cursor_advanced: saved.usage_cursor == Some(UsageCursorUpdate::Advanced),
+            })
         })
         .await?
     }
