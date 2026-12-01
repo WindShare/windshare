@@ -81,6 +81,13 @@ pub enum Expiration {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpirationCheck {
+    NoDeadline,
+    Pending { remaining: Duration },
+    Expired,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Activation {
     pub plan: Plan,
     pub payment: Payment,
@@ -127,22 +134,28 @@ impl State {
         self.activation.is_some()
     }
 
-    pub const fn expiration(self) -> Option<SystemTime> {
-        match self.activation {
+    pub const fn has_deadline(self) -> bool {
+        matches!(
+            self.activation,
             Some(Activation {
-                expires: Expiration::At(deadline),
+                expires: Expiration::At(_),
                 ..
-            }) => Some(deadline),
-            _ => None,
-        }
+            })
+        )
     }
 
-    pub fn expire_if_needed(&mut self, now: SystemTime) -> bool {
-        let Some(activation) = self.activation else {
-            return false;
+    pub fn check_expiration(&mut self, now: SystemTime) -> ExpirationCheck {
+        let Some(Activation {
+            expires: Expiration::At(deadline),
+            ..
+        }) = self.activation
+        else {
+            return ExpirationCheck::NoDeadline;
         };
-        if activation.is_active(now) {
-            return false;
+        if let Ok(remaining) = deadline.duration_since(now)
+            && !remaining.is_zero()
+        {
+            return ExpirationCheck::Pending { remaining };
         }
         self.activation = None;
         if matches!(
@@ -151,7 +164,7 @@ impl State {
         ) {
             self.page = Page::default();
         }
-        true
+        ExpirationCheck::Expired
     }
 
     pub const fn enter(&mut self) {

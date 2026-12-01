@@ -16,8 +16,8 @@ use gpui::{
 };
 use payments::{Coin, Payment};
 use state::{
-    Action, Attempt, CONFIRM_DELAY, Confirmation, ENABLE_DELAY, OFFLINE_CODE, PREVIEW_CODE, Page,
-    Plan, REDEEM_DELAY, Redemption, State,
+    Action, Attempt, CONFIRM_DELAY, Confirmation, ENABLE_DELAY, ExpirationCheck, OFFLINE_CODE,
+    PREVIEW_CODE, Page, Plan, REDEEM_DELAY, Redemption, State,
 };
 use std::time::{Duration, SystemTime};
 use storage::Storage;
@@ -164,33 +164,35 @@ impl SuperShare {
     }
 
     fn check_expiration(&mut self, cx: &mut Context<Self>) {
-        if self.state.expire_if_needed(SystemTime::now()) {
-            self.expiration_task = None;
-            self.storage.clear();
-            tracing::info!(
-                event = "supershare.expired",
-                session = std::process::id(),
-                preview = self.preview,
-            );
-            cx.notify();
+        let _ = self.poll_expiration(cx);
+    }
+
+    fn poll_expiration(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+        match self.state.check_expiration(SystemTime::now()) {
+            ExpirationCheck::NoDeadline => None,
+            ExpirationCheck::Pending { remaining } => Some(remaining.min(EXPIRATION_POLL_CAP)),
+            ExpirationCheck::Expired => {
+                self.expiration_task = None;
+                self.storage.clear();
+                tracing::info!(
+                    event = "supershare.expired",
+                    session = std::process::id(),
+                    preview = self.preview,
+                );
+                cx.notify();
+                None
+            }
         }
     }
 
     fn schedule_expiration(&mut self, cx: &Context<Self>) {
-        self.expiration_task = self.state.expiration().map(|deadline| {
+        self.expiration_task = self.state.has_deadline().then(|| {
             cx.spawn(async move |view, cx| {
-                loop {
-                    let remaining = deadline
-                        .duration_since(SystemTime::now())
-                        .unwrap_or(Duration::ZERO);
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    cx.background_executor()
-                        .timer(remaining.min(EXPIRATION_POLL_CAP))
-                        .await;
+                // Evaluate the wall clock and current activation together on each wake so
+                // a backward clock jump near the deadline reschedules instead of abandoning expiry.
+                while let Some(delay) = view.update(cx, Self::poll_expiration).ok().flatten() {
+                    cx.background_executor().timer(delay).await;
                 }
-                let _ = view.update(cx, Self::check_expiration);
             })
         });
     }

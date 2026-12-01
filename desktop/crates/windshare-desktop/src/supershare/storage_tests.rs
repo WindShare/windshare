@@ -1,7 +1,7 @@
 use super::Storage;
 use crate::supershare::{
     payments::{Coin, Payment},
-    state::{Activation, MONTH_DURATION, Plan, State},
+    state::{Activation, ExpirationCheck, MONTH_DURATION, Plan, State},
 };
 use std::{
     fs,
@@ -68,15 +68,65 @@ fn corrupt_or_inconsistent_records_are_ignored() {
 fn state_expiration_resets_enabled_page_back_to_offer() {
     let start = UNIX_EPOCH + Duration::from_hours(500_000);
     let mut state = State::default();
+    assert!(!state.has_deadline());
+    assert_eq!(state.check_expiration(start), ExpirationCheck::NoDeadline);
+
     state.enable(Plan::Month, Payment::WeChat, start);
     state.enter();
     assert!(state.enabled());
-    assert!(!state.expire_if_needed(start + Duration::from_mins(1)));
+    assert!(state.has_deadline());
+    assert_eq!(
+        state.check_expiration(start + Duration::from_mins(1)),
+        ExpirationCheck::Pending {
+            remaining: MONTH_DURATION.checked_sub(Duration::from_mins(1)).unwrap(),
+        }
+    );
+    assert_eq!(
+        state.check_expiration(start + Duration::from_secs(10)),
+        ExpirationCheck::Pending {
+            remaining: MONTH_DURATION.checked_sub(Duration::from_secs(10)).unwrap(),
+        }
+    );
     assert!(state.enabled());
 
-    assert!(state.expire_if_needed(start + MONTH_DURATION));
+    assert_eq!(
+        state.check_expiration(start + MONTH_DURATION),
+        ExpirationCheck::Expired
+    );
     assert!(!state.enabled());
+    assert!(!state.has_deadline());
     assert_eq!(state.page, crate::supershare::state::Page::default());
+    assert_eq!(
+        state.check_expiration(start + MONTH_DURATION),
+        ExpirationCheck::NoDeadline
+    );
+}
+
+#[test]
+fn state_expiration_tracks_current_activation_after_renewal_or_upgrade() {
+    let start = UNIX_EPOCH + Duration::from_hours(500_000);
+    let mut state = State::default();
+    state.enable(Plan::Month, Payment::Alipay, start);
+
+    // Renewing with a later month plan updates the single source of truth checked on wake.
+    let renewal = start + Duration::from_hours(24);
+    state.enable(Plan::Month, Payment::WeChat, renewal);
+    assert!(state.has_deadline());
+    assert_eq!(
+        state.check_expiration(start + MONTH_DURATION),
+        ExpirationCheck::Pending {
+            remaining: Duration::from_hours(24),
+        }
+    );
+
+    // Upgrading to long-term removes any expiration deadline.
+    state.enable(Plan::LongTerm, Payment::Kofi, renewal);
+    assert!(!state.has_deadline());
+    assert_eq!(
+        state.check_expiration(start + MONTH_DURATION * 24),
+        ExpirationCheck::NoDeadline
+    );
+    assert!(state.enabled());
 }
 
 #[test]
