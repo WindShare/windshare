@@ -25,14 +25,14 @@
 
 .portal-footer { padding: 30px 0; border-top: 1px solid var(--portal-border-soft); }
 .portal-footer-inner, .portal-footer-left, .portal-footer-brand, .portal-footer-links { display: flex; align-items: center; }
-.portal-footer-inner { justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+.portal-footer-inner { justify-content: space-between; gap: 12px 24px; flex-wrap: wrap; }
 .portal-footer-left { gap: 18px; }
 .portal-footer-brand { gap: 7px; font-size: 14px; letter-spacing: -.2px; }
 .portal-footer-note { color: var(--portal-dim); font-size: 12px; }
-.portal-footer-links { gap: 24px; flex-wrap: wrap; }
-.portal-footer-links a { display: inline-flex; align-items: center; min-height: 44px; color: var(--portal-muted); font-size: 12px; text-decoration: none; }
+.portal-footer-links { gap: 0 24px; flex-wrap: wrap; }
+.portal-footer-links a { display: inline-flex; align-items: center; min-height: 44px; color: var(--portal-muted); font-size: 12px; text-decoration: none; white-space: nowrap; transition: color 160ms; }
 .portal-footer-links a:hover { color: var(--portal-accent); }
-.portal-footer-links .diagnostics-entry { min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--portal-muted); font: inherit; font-size: 12px; cursor: pointer; }
+.portal-footer-links .diagnostics-entry { min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--portal-muted); font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer; transition: color 160ms; }
 .portal-footer-links .diagnostics-entry:hover { color: var(--portal-accent); }
 
 @media (max-width: 1080px) {
@@ -50,8 +50,8 @@
   .portal-header-actions { gap: 8px; }
   .portal-repository-link { padding: 10px; }
   .portal-footer-left { flex-wrap: wrap; gap: 10px 20px; }
-  .portal-footer-inner { gap: 16px; }
-  .portal-footer-links { gap: 22px; }
+  .portal-footer-inner { gap: 8px 16px; }
+  .portal-footer-links { gap: 0 20px; }
 }
 @media (max-width: 360px) {
   .portal-repository-link > span { display: none; }

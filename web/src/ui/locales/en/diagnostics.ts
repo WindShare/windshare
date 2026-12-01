@@ -27,5 +27,6 @@ export const diagnostics = {
   saveFile: 'Save file',
   copyLog: 'Copy log',
   log: 'Diagnostic log',
+  supportPrefix: 'Email exported logs to',
   ends: (time: string) => `Recording ends at ${time}.`,
 }

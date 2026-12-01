@@ -51,6 +51,7 @@ export const zh: typeof en = {
   copyAddressFailedHint: '无法自动复制，请手动复制选中的地址。',
   selfHostFooterNote: '当前站点仅支持直付，如需留言上墙：',
   selfHostOfficialCta: '前往官网赞助页',
+  supportPrefix: '赞助问题或修改致谢墙留言，请联系',
 
   submittedBannerTitle: '已收到支付提交',
   submittedBannerBody: '感谢支持 WindShare，链上确认完成后，符合公开展示条件的留言将展示于致谢墙。',

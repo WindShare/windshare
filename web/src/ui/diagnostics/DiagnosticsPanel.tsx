@@ -1,4 +1,5 @@
 import { diagnosticsCopy } from '../locales/diagnostics'
+import { PORTAL_LINKS, SUPPORT_EMAIL } from '../portal/navigation'
 import { usePreferences } from '../preferences/use-preferences'
 import type { DiagnosticsDelivery } from '../../diagnostics/delivery'
 import type { DiagnosticsRuntime, DiagnosticsSnapshot } from '../../diagnostics/runtime'
@@ -26,5 +27,9 @@ export function DiagnosticsPanel({ snapshot, runtime, delivery }: {
       <h3>{t.current}</h3>
       <DiagnosticFileActions key={status.capture_generation} readFile={() => runtime.exportFile()} delivery={delivery} />
     </section> : <p>{t.none}</p>}
+    <p className="diagnostics-support">
+      {t.supportPrefix}{' '}
+      <a className="diagnostics-support-link" href={PORTAL_LINKS.supportEmail}>{SUPPORT_EMAIL}</a>
+    </p>
   </>
 }

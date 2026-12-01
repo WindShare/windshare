@@ -1,6 +1,6 @@
 import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
 import { WindShareMark } from '../brand/WindShareMark'
-import { PORTAL_LINKS } from './navigation'
+import { PORTAL_LINKS, SUPPORT_EMAIL } from './navigation'
 import { usePortalCopy } from './locales/use-portal-copy'
 
 export function PortalFooter() {
@@ -18,6 +18,7 @@ export function PortalFooter() {
           <a href={PORTAL_LINKS.protocol} target="_blank" rel="noopener noreferrer">{t.protocol}</a>
           <a href={PORTAL_LINKS.issues} target="_blank" rel="noopener noreferrer">{t.feedback}</a>
           <DiagnosticsEntry label={t.diagnostics} />
+          <a href={PORTAL_LINKS.supportEmail}>{SUPPORT_EMAIL}</a>
         </nav>
       </div>
     </footer>

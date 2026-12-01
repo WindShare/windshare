@@ -29,5 +29,6 @@ export const diagnostics: typeof English = {
   saveFile: '保存文件',
   copyLog: '复制日志',
   log: '诊断日志',
+  supportPrefix: '可将导出的诊断日志发送至',
   ends: time => `记录将于 ${time} 结束。`,
 }

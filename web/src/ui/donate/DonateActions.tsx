@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { PortalIcon } from '../portal/PortalIcon'
+import { PORTAL_LINKS, SUPPORT_EMAIL } from '../portal/navigation'
 import { usePreferences } from '../preferences/use-preferences'
 import { AlipayPanel } from './AlipayPanel'
 import { DirectCryptoPanel } from './DirectCryptoPanel'
@@ -429,6 +430,12 @@ export function DonateActions({
           </div>
         )}
       </div>
+      <p className="donate-support-note">
+        {t.supportPrefix}{' '}
+        <a className="donate-support-link" href={PORTAL_LINKS.supportEmail}>
+          {SUPPORT_EMAIL}
+        </a>
+      </p>
     </section>
   )
 }

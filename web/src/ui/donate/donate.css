@@ -614,6 +614,29 @@
   font-size: 12.5px;
 }
 
+.donate-support-note {
+  margin: 20px 0 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--portal-border-soft);
+  color: var(--portal-dim);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.donate-support-link {
+  color: var(--portal-accent);
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color 160ms;
+}
+
+.donate-support-link:hover {
+  color: var(--portal-accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 /* Special Thanks (All-Time Top 3) */
 .donate-top-card {
   animation: portal-arrive 220ms var(--portal-ease);

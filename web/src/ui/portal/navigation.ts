@@ -1,5 +1,7 @@
 const REPOSITORY_URL = 'https://github.com/WindShare/windshare'
 
+export const SUPPORT_EMAIL = 'help@windshare.cc'
+
 export const PORTAL_LINKS = Object.freeze({
   repository: REPOSITORY_URL,
   releases: `${REPOSITORY_URL}/releases`,
@@ -8,6 +10,7 @@ export const PORTAL_LINKS = Object.freeze({
   cloudflare: `${REPOSITORY_URL}/blob/main/docs/deploy/cloudflare-relay.md`,
   protocol: `${REPOSITORY_URL}/blob/main/docs/protocol.md`,
   issues: `${REPOSITORY_URL}/issues`,
+  supportEmail: `mailto:${SUPPORT_EMAIL}`,
 })
 
 export const PORTAL_SECTIONS = Object.freeze({

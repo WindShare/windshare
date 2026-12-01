@@ -28,6 +28,31 @@
 .diagnostics-surface button:disabled { opacity: .6; cursor: wait; }
 .diagnostics-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .diagnostics-sheet section { margin-block: 24px; padding-top: 8px; border-top: 1px solid var(--receiver-rule); }
+.diagnostics-sheet .diagnostics-support {
+  margin: 24px 0 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--receiver-rule);
+  color: var(--receiver-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.diagnostics-support-link {
+  color: var(--receiver-accent);
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color 160ms;
+}
+.diagnostics-support-link:hover {
+  color: var(--receiver-accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.diagnostics-support-link:focus-visible {
+  outline: 2px solid var(--receiver-accent);
+  outline-offset: 3px;
+  border-radius: 3px;
+}
 .diagnostics-copy { display: grid; gap: 8px; }
 .diagnostics-copy textarea {
   width: 100%;
