@@ -21,7 +21,7 @@
     "test:browser:progressive": "playwright test --config playwright.progressive.config.ts --project chromium"
   },
   "dependencies": {
-    "@noble/curves": "2.2.0",
+    "@noble/curves": "2.4.0",
     "cborg": "6.2.1",
     "mp4box": "2.4.1",
     "punycode": "2.3.1",
