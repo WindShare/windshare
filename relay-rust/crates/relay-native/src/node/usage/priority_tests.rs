@@ -42,7 +42,10 @@ async fn interval_only_flush_survives_clock_rollback_and_restore_unions_concurre
         .unwrap();
     store.sync_usage_cursor(issuer, 0).unwrap();
     let node = reporter.signing_key.verifying_key().to_bytes();
-    let batch = store.next_usage_batch(issuer, node).unwrap().unwrap().batch;
+    let NextUsageBatch::Ready(pending) = store.next_usage_batch(issuer, node).unwrap() else {
+        panic!("expected flushed priority usage batch");
+    };
+    let batch = pending.batch;
     assert!(batch.valid());
     assert_eq!(batch.created_at, midnight + 3);
     let ReportBody::Usage { records, .. } = batch.body else {
@@ -79,10 +82,12 @@ fn oversized_account_days_fit_after_worst_case_outbox_stamping() {
     let mut recovered = Vec::new();
     let mut charged = 0u64;
     for expected in start + 1..=MAX_USAGE_SEQ {
-        let pending = store.next_usage_batch(issuer, node).unwrap().unwrap();
+        let NextUsageBatch::Ready(pending) = store.next_usage_batch(issuer, node).unwrap() else {
+            panic!("expected stamped usage batch");
+        };
         assert_eq!(
-            store.next_usage_batch(issuer, node).unwrap().as_ref(),
-            Some(&pending)
+            store.next_usage_batch(issuer, node).unwrap(),
+            NextUsageBatch::Ready(pending.clone())
         );
         assert_eq!(pending.seq.get(), expected);
         let mut batch = pending.batch;
@@ -338,15 +343,10 @@ async fn stale_admission_wakes_the_sleeping_reporter_without_a_status_write() {
     store
         .enqueue_usage(issuer, node, now, &[vec![record]])
         .unwrap();
-    assert_eq!(
-        store
-            .next_usage_batch(issuer, node)
-            .unwrap()
-            .unwrap()
-            .seq
-            .get(),
-        43
-    );
+    let NextUsageBatch::Ready(pending) = store.next_usage_batch(issuer, node).unwrap() else {
+        panic!("expected stamped usage batch");
+    };
+    assert_eq!(pending.seq.get(), 43);
     drop(resident);
     task.abort();
     server.abort();

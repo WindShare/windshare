@@ -21,15 +21,24 @@ pub struct PendingUsageBatch {
     pub batch: Batch,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NextUsageBatch {
+    Ready(Box<PendingUsageBatch>),
+    WaitingForCursor,
+    Empty,
+}
+
 type OutboxRow = (i64, Vec<u8>, i64, Vec<u8>, Option<i64>, Option<Vec<u8>>);
+
+struct UnstampedRow {
+    slot: i64,
+    created_at: u64,
+    records: Vec<UsageRecord>,
+}
 
 enum DecodedRow {
     Ready(PendingUsageBatch),
-    Unstamped {
-        slot: i64,
-        created_at: u64,
-        records: Vec<UsageRecord>,
-    },
+    Unstamped(UnstampedRow),
     Quarantine {
         slot: i64,
         reason: &'static str,
@@ -90,30 +99,40 @@ impl Database {
         })
     }
 
+    pub(crate) fn needs_usage_cursor_bootstrap(&self, issuer: Issuer) -> Result<bool> {
+        let connection = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| anyhow!("database lock"))?;
+        let needed = read_usage_cursor(&connection, issuer)?.is_none()
+            && has_pending_usage(&connection, issuer)?;
+        drop(connection);
+        Ok(needed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_usage_cursor(&self, issuer: Issuer) -> Result<bool> {
         let connection = self
             .0
             .connection
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
-        Ok(read_usage_cursor(&connection, issuer)?.is_some())
+        let exists = read_usage_cursor(&connection, issuer)?.is_some();
+        drop(connection);
+        Ok(exists)
     }
 
+    #[cfg(test)]
     pub(crate) fn has_pending_usage(&self, issuer: Issuer) -> Result<bool> {
         let connection = self
             .0
             .connection
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
-        let exists: Option<i64> = connection
-            .query_row(
-                "SELECT slot FROM usage_outbox WHERE issuer=?1 ORDER BY slot LIMIT 1",
-                [issuer.as_slice()],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let exists = has_pending_usage(&connection, issuer)?;
         drop(connection);
-        Ok(exists.is_some())
+        Ok(exists)
     }
 
     #[cfg(test)]
@@ -174,7 +193,7 @@ impl Database {
         &self,
         issuer: Issuer,
         node: [u8; 32],
-    ) -> Result<Option<PendingUsageBatch>> {
+    ) -> Result<NextUsageBatch> {
         self.next_usage_batch_with_id(issuer, node, random_batch_id)
     }
 
@@ -183,14 +202,22 @@ impl Database {
         issuer: Issuer,
         node: [u8; 32],
         mut next_id: impl FnMut() -> Result<[u8; 16]>,
-    ) -> Result<Option<PendingUsageBatch>> {
+    ) -> Result<NextUsageBatch> {
         let mut connection = self
             .0
             .connection
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
         let Some(acknowledged) = read_usage_cursor(&connection, issuer)? else {
-            return Ok(None);
+            // Distinguish queued batches waiting on cursor bootstrap from an empty outbox
+            // inside the same lock so callers never silence a pending wake.
+            let state = if has_pending_usage(&connection, issuer)? {
+                NextUsageBatch::WaitingForCursor
+            } else {
+                NextUsageBatch::Empty
+            };
+            drop(connection);
+            return Ok(state);
         };
         loop {
             let entry: Option<OutboxRow> = connection
@@ -206,50 +233,25 @@ impl Database {
                 })
                 .optional()?;
             let Some(row) = entry else {
-                return Ok(None);
+                drop(connection);
+                return Ok(NextUsageBatch::Empty);
             };
             match decode_outbox_row(row, issuer, node, acknowledged) {
                 DecodedRow::Ready(pending) => {
                     drop(connection);
-                    return Ok(Some(pending));
+                    return Ok(NextUsageBatch::Ready(Box::new(pending)));
                 }
-                DecodedRow::Unstamped {
-                    slot,
-                    created_at,
-                    records,
-                } => {
-                    let seq_value = acknowledged
-                        .checked_add(1)
-                        .filter(|&value| value <= MAX_USAGE_SEQ)
-                        .ok_or_else(|| anyhow!("usage sequence exhausted"))?;
-                    let seq = NonZeroU64::new(seq_value).expect("incremented sequence is non-zero");
-                    let id = next_id()?;
-                    ensure!(id != [0; 16], "zero usage batch id");
-                    let transaction = connection.transaction()?;
-                    let updated = transaction.execute(
-                        "UPDATE usage_outbox SET seq=?1, batch_id=?2
-                         WHERE slot=?3 AND issuer=?4 AND seq IS NULL",
-                        params![
-                            i64::try_from(seq.get())?,
-                            id.as_slice(),
-                            slot,
-                            issuer.as_slice()
-                        ],
+                DecodedRow::Unstamped(unstamped) => {
+                    let pending = stamp_usage_batch(
+                        &mut connection,
+                        issuer,
+                        node,
+                        acknowledged,
+                        unstamped,
+                        &mut next_id,
                     )?;
-                    ensure!(updated == 1, "usage outbox row disappeared before stamping");
-                    transaction.commit()?;
                     drop(connection);
-                    return Ok(Some(PendingUsageBatch {
-                        slot,
-                        seq,
-                        batch: Batch {
-                            id,
-                            node,
-                            issuer,
-                            created_at,
-                            body: ReportBody::Usage { seq, records },
-                        },
-                    }));
+                    return Ok(NextUsageBatch::Ready(Box::new(pending)));
                 }
                 DecodedRow::Quarantine {
                     slot,
@@ -336,6 +338,61 @@ fn read_usage_cursor(db: &Connection, issuer: Issuer) -> Result<Option<u64>> {
     .transpose()
 }
 
+fn has_pending_usage(db: &Connection, issuer: Issuer) -> Result<bool> {
+    let exists: Option<i64> = db
+        .query_row(
+            "SELECT slot FROM usage_outbox WHERE issuer=?1 ORDER BY slot LIMIT 1",
+            [issuer.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn stamp_usage_batch(
+    connection: &mut Connection,
+    issuer: Issuer,
+    node: [u8; 32],
+    acknowledged: u64,
+    row: UnstampedRow,
+    next_id: &mut impl FnMut() -> Result<[u8; 16]>,
+) -> Result<PendingUsageBatch> {
+    let seq_value = acknowledged
+        .checked_add(1)
+        .filter(|&value| value <= MAX_USAGE_SEQ)
+        .ok_or_else(|| anyhow!("usage sequence exhausted"))?;
+    let seq = NonZeroU64::new(seq_value).expect("incremented sequence is non-zero");
+    let id = next_id()?;
+    ensure!(id != [0; 16], "zero usage batch id");
+    let transaction = connection.transaction()?;
+    let updated = transaction.execute(
+        "UPDATE usage_outbox SET seq=?1, batch_id=?2
+         WHERE slot=?3 AND issuer=?4 AND seq IS NULL",
+        params![
+            i64::try_from(seq.get())?,
+            id.as_slice(),
+            row.slot,
+            issuer.as_slice()
+        ],
+    )?;
+    ensure!(updated == 1, "usage outbox row disappeared before stamping");
+    transaction.commit()?;
+    Ok(PendingUsageBatch {
+        slot: row.slot,
+        seq,
+        batch: Batch {
+            id,
+            node,
+            issuer,
+            created_at: row.created_at,
+            body: ReportBody::Usage {
+                seq,
+                records: row.records,
+            },
+        },
+    })
+}
+
 fn decode_outbox_row(
     row: OutboxRow,
     issuer: Issuer,
@@ -379,11 +436,11 @@ fn decode_outbox_row(
         };
     }
     match (raw_seq, raw_batch_id) {
-        (None, None) => DecodedRow::Unstamped {
+        (None, None) => DecodedRow::Unstamped(UnstampedRow {
             slot,
             created_at,
             records,
-        },
+        }),
         (Some(stored_seq), Some(id_bytes)) => {
             let Ok(parsed_seq) = u64::try_from(stored_seq) else {
                 return DecodedRow::Quarantine {

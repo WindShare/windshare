@@ -2,6 +2,7 @@ use super::{outbox::FlushMode, *};
 use crate::{
     Database, Endpoint,
     node::{Identity, Runtime},
+    storage::node_control::NextUsageBatch,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::{num::NonZeroU64, path::Path};
@@ -164,7 +165,9 @@ async fn flush_reads_the_clock_after_draining_midnight_usage() {
         .unwrap();
 
     let node = reporter.signing_key.verifying_key().to_bytes();
-    let pending = store.next_usage_batch(issuer, node).unwrap().unwrap();
+    let NextUsageBatch::Ready(pending) = store.next_usage_batch(issuer, node).unwrap() else {
+        panic!("expected flushed usage batch");
+    };
     assert_eq!(pending.batch.created_at, DAY_SECONDS);
     assert_eq!(
         pending.batch.body,
@@ -216,18 +219,23 @@ fn persisted_batches_retain_sequence_ids_and_bytes_across_process_restart() {
     store
         .enqueue_usage(issuer, node, DAY_SECONDS, std::slice::from_ref(&records))
         .unwrap();
-    let first = store.next_usage_batch(issuer, node).unwrap().unwrap();
+    let NextUsageBatch::Ready(first) = store.next_usage_batch(issuer, node).unwrap() else {
+        panic!("expected stamped usage batch");
+    };
     drop(store);
 
     let store = usage_store(&path);
     assert_eq!(
         store.next_usage_batch(issuer, node).unwrap(),
-        Some(first.clone())
+        NextUsageBatch::Ready(first.clone())
     );
     store
         .acknowledge_usage(issuer, first.slot, first.seq.get())
         .unwrap();
-    assert!(store.next_usage_batch(issuer, node).unwrap().is_none());
+    assert_eq!(
+        store.next_usage_batch(issuer, node).unwrap(),
+        NextUsageBatch::Empty
+    );
 }
 
 #[test]
@@ -261,7 +269,10 @@ fn unusable_outbox_entries_are_preserved_without_blocking_the_next_batch() {
             )
             .is_err()
     );
-    assert!(store.next_usage_batch(issuer, node).unwrap().is_none());
+    assert_eq!(
+        store.next_usage_batch(issuer, node).unwrap(),
+        NextUsageBatch::Empty
+    );
 
     let old_node = [5; 32];
     store
@@ -311,7 +322,9 @@ fn unusable_outbox_entries_are_preserved_without_blocking_the_next_batch() {
             std::slice::from_ref(&good_records),
         )
         .unwrap();
-    let pending = store.next_usage_batch(issuer, node).unwrap().unwrap();
+    let NextUsageBatch::Ready(pending) = store.next_usage_batch(issuer, node).unwrap() else {
+        panic!("expected usable batch after quarantining bad entries");
+    };
     assert_eq!(pending.seq.get(), 1);
     assert_eq!(
         pending.batch.body,
@@ -324,13 +337,16 @@ fn unusable_outbox_entries_are_preserved_without_blocking_the_next_batch() {
 
     let store = usage_store(&path);
     assert_eq!(
-        store.next_usage_batch(issuer, node).unwrap().as_ref(),
-        Some(&pending)
+        store.next_usage_batch(issuer, node).unwrap(),
+        NextUsageBatch::Ready(pending.clone())
     );
     store
         .acknowledge_usage(issuer, pending.slot, pending.seq.get())
         .unwrap();
-    assert!(store.next_usage_batch(issuer, node).unwrap().is_none());
+    assert_eq!(
+        store.next_usage_batch(issuer, node).unwrap(),
+        NextUsageBatch::Empty
+    );
 
     let sql = rusqlite::Connection::open(&path).unwrap();
     let mut statement = sql
@@ -694,7 +710,10 @@ async fn report_cycle_submits_usage_before_refreshing_entitlements() {
     );
     assert_eq!(updates.borrow().restriction_version, 3);
     let node = reporter.signing_key.verifying_key().to_bytes();
-    assert!(store.next_usage_batch(issuer, node).unwrap().is_none());
+    assert_eq!(
+        store.next_usage_batch(issuer, node).unwrap(),
+        NextUsageBatch::Empty
+    );
 }
 
 #[tokio::test]
@@ -739,7 +758,10 @@ async fn report_cycle_still_refreshes_status_when_usage_retry_fails() {
     );
     assert_eq!(updates.borrow().restriction_version, 3);
     let node = reporter.signing_key.verifying_key().to_bytes();
-    assert!(store.next_usage_batch(issuer, node).unwrap().is_some());
+    assert!(matches!(
+        store.next_usage_batch(issuer, node).unwrap(),
+        NextUsageBatch::Ready(_)
+    ));
 }
 
 #[tokio::test]
@@ -783,7 +805,10 @@ async fn fresh_database_bootstraps_cursor_from_status_before_stamping_usage() {
     );
     let issuer = reporter.authority.issuer().unwrap();
     let node = reporter.signing_key.verifying_key().to_bytes();
-    assert!(store.next_usage_batch(issuer, node).unwrap().is_none());
+    assert_eq!(
+        store.next_usage_batch(issuer, node).unwrap(),
+        NextUsageBatch::Empty
+    );
 }
 
 #[tokio::test]
@@ -813,7 +838,9 @@ async fn shutdown_flushes_coalesced_micro_usage_without_waiting_for_threshold() 
     reporter.shutdown().await.unwrap();
 
     let node = reporter.signing_key.verifying_key().to_bytes();
-    let pending = store.next_usage_batch(issuer, node).unwrap().unwrap();
+    let NextUsageBatch::Ready(pending) = store.next_usage_batch(issuer, node).unwrap() else {
+        panic!("expected flushed usage batch");
+    };
     assert_eq!(
         pending.batch.body,
         ReportBody::Usage {

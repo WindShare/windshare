@@ -55,6 +55,15 @@ fn next_usage_batch_uses_queue_index_and_preserves_fifo_order_across_clock_steps
     let db = open(&directory.path().join("node.db"));
     db.initialize_control(0).unwrap();
 
+    // Without a cursor, an empty outbox reports Empty rather than WaitingForCursor.
+    assert!(!db.has_usage_cursor(ISSUER_A).unwrap());
+    assert!(!db.has_pending_usage(ISSUER_A).unwrap());
+    assert!(!db.needs_usage_cursor_bootstrap(ISSUER_A).unwrap());
+    assert_eq!(
+        db.next_usage_batch(ISSUER_A, NODE).unwrap(),
+        NextUsageBatch::Empty
+    );
+
     let other_issuer = records(1, DAY_SECONDS, 17);
     let first = records(2, DAY_SECONDS + 120, 20);
     // Simulate a backward NTP clock step on the second batch: insertion slot order must win.
@@ -95,13 +104,20 @@ fn next_usage_batch_uses_queue_index_and_preserves_fifo_order_across_clock_steps
     // Before the authority cursor is synced, queued batches stay durable and unstamped.
     assert!(!db.has_usage_cursor(ISSUER_A).unwrap());
     assert!(db.has_pending_usage(ISSUER_A).unwrap());
-    assert!(db.next_usage_batch(ISSUER_A, NODE).unwrap().is_none());
+    assert!(db.needs_usage_cursor_bootstrap(ISSUER_A).unwrap());
+    assert_eq!(
+        db.next_usage_batch(ISSUER_A, NODE).unwrap(),
+        NextUsageBatch::WaitingForCursor
+    );
 
     db.sync_usage_cursor(ISSUER_A, 10).unwrap();
     db.sync_usage_cursor(ISSUER_B, 0).unwrap();
+    assert!(!db.needs_usage_cursor_bootstrap(ISSUER_A).unwrap());
 
     for (expected_seq, expected_records) in [(11, &first), (12, &stepped_back), (13, &third)] {
-        let next = db.next_usage_batch(ISSUER_A, NODE).unwrap().unwrap();
+        let NextUsageBatch::Ready(next) = db.next_usage_batch(ISSUER_A, NODE).unwrap() else {
+            panic!("expected stamped usage batch");
+        };
         assert_eq!(next.seq.get(), expected_seq);
         assert_eq!(
             next.batch.body,
@@ -111,16 +127,23 @@ fn next_usage_batch_uses_queue_index_and_preserves_fifo_order_across_clock_steps
             }
         );
         // Repeated pops before acknowledgement keep the exact stamped sequence and batch ID.
-        let retry = db.next_usage_batch(ISSUER_A, NODE).unwrap().unwrap();
-        assert_eq!(retry, next);
+        assert_eq!(
+            db.next_usage_batch(ISSUER_A, NODE).unwrap(),
+            NextUsageBatch::Ready(next.clone())
+        );
         let has_more = db
             .acknowledge_usage(ISSUER_A, next.slot, next.seq.get())
             .unwrap();
         assert_eq!(has_more, expected_seq < 13);
     }
-    assert!(db.next_usage_batch(ISSUER_A, NODE).unwrap().is_none());
+    assert_eq!(
+        db.next_usage_batch(ISSUER_A, NODE).unwrap(),
+        NextUsageBatch::Empty
+    );
 
-    let other = db.next_usage_batch(ISSUER_B, NODE).unwrap().unwrap();
+    let NextUsageBatch::Ready(other) = db.next_usage_batch(ISSUER_B, NODE).unwrap() else {
+        panic!("expected stamped usage batch for second issuer");
+    };
     assert_eq!(other.seq.get(), 1);
     assert_eq!(
         other.batch.body,
@@ -157,13 +180,17 @@ fn superseded_stamped_batches_are_quarantined_without_blocking_newer_usage() {
     .unwrap();
 
     // Stamp the first batch as seq=6 (simulating an old backup captured before seq=6..8 were acked).
-    let stamped = db.next_usage_batch(ISSUER_A, NODE).unwrap().unwrap();
+    let NextUsageBatch::Ready(stamped) = db.next_usage_batch(ISSUER_A, NODE).unwrap() else {
+        panic!("expected stamped batch");
+    };
     assert_eq!(stamped.seq.get(), 6);
 
     // Authority later confirms acknowledged_seq=8 via Status.
     db.sync_usage_cursor(ISSUER_A, 8).unwrap();
 
-    let next = db.next_usage_batch(ISSUER_A, NODE).unwrap().unwrap();
+    let NextUsageBatch::Ready(next) = db.next_usage_batch(ISSUER_A, NODE).unwrap() else {
+        panic!("expected next batch after quarantining superseded entry");
+    };
     assert_eq!(next.seq.get(), 9);
     assert_eq!(
         next.batch.body,

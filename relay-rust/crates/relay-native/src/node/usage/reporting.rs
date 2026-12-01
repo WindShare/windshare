@@ -79,6 +79,26 @@ enum UsageOutcome {
     Delivered { wake_status: bool },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UsageSchedule {
+    Idle,
+    WaitingForCursor,
+    Scheduled(Instant),
+}
+
+impl UsageSchedule {
+    const fn due(self) -> Option<Instant> {
+        match self {
+            Self::Scheduled(at) => Some(at),
+            Self::Idle | Self::WaitingForCursor => None,
+        }
+    }
+
+    fn is_due_at(self, now: Instant) -> bool {
+        matches!(self, Self::Scheduled(at) if now >= at)
+    }
+}
+
 /// Tracks independent monotonic schedules for local persistence, status heartbeats,
 /// and usage outbox retries/draining so transient or permanent failures back off
 /// cleanly without stalling local durability or recovery draining.
@@ -87,12 +107,11 @@ pub(super) struct ReportSchedule {
     lookup: LookupSchedule,
     next_housekeeping: Instant,
     next_status: Instant,
-    next_usage: Option<Instant>,
+    usage: UsageSchedule,
     status_backoff: Backoff,
     usage_backoff: Backoff,
     last_acknowledged_seq: Option<u64>,
     authority_recoveries: u64,
-    usage_waiting_for_cursor: bool,
     drain_interval: Duration,
     status_interval: Duration,
 }
@@ -115,12 +134,11 @@ impl ReportSchedule {
             lookup: LookupSchedule::new(start, usage),
             next_housekeeping: start,
             next_status: start,
-            next_usage: Some(start),
+            usage: UsageSchedule::Scheduled(start),
             status_backoff: Backoff::new(status),
             usage_backoff: Backoff::new(usage),
             last_acknowledged_seq: None,
             authority_recoveries: 0,
-            usage_waiting_for_cursor: false,
             drain_interval: usage.drain_interval,
             status_interval: status.status_interval,
         }
@@ -128,7 +146,7 @@ impl ReportSchedule {
 
     pub(super) fn next_deadline(&self) -> Instant {
         let mut deadline = self.next_housekeeping.min(self.next_status);
-        if let Some(usage) = self.next_usage {
+        if let Some(usage) = self.usage.due() {
             deadline = deadline.min(usage);
         }
         self.lookup.due().map_or(deadline, |at| at.min(deadline))
@@ -146,7 +164,12 @@ impl ReportSchedule {
 
     #[cfg(test)]
     pub(super) const fn next_usage(&self) -> Option<Instant> {
-        self.next_usage
+        self.usage.due()
+    }
+
+    #[cfg(test)]
+    pub(super) const fn is_waiting_for_cursor(&self) -> bool {
+        matches!(self.usage, UsageSchedule::WaitingForCursor)
     }
 
     #[cfg(test)]
@@ -284,6 +307,19 @@ impl Reporter {
         signals: &watch::Sender<StatusSignal>,
         clock: &impl ReportClock,
     ) {
+        self.step_reports_with_bootstrap(schedule, signals, clock, async || {
+            self.needs_cursor_bootstrap().await
+        })
+        .await;
+    }
+
+    pub(super) async fn step_reports_with_bootstrap(
+        &self,
+        schedule: &mut ReportSchedule,
+        signals: &watch::Sender<StatusSignal>,
+        clock: &impl ReportClock,
+        check_bootstrap: impl AsyncFnOnce() -> Result<bool>,
+    ) {
         let beat_start = clock.instant();
         let housekeeping_due = beat_start >= schedule.next_housekeeping;
         if housekeeping_due {
@@ -293,19 +329,19 @@ impl Reporter {
 
         let mut status_due = beat_start >= schedule.next_status;
         let mut bootstrapped = false;
-        if status_due && self.should_bootstrap_cursor().await {
+        if status_due && resolve_cursor_bootstrap(check_bootstrap().await) {
             // A freshly initialized node database learns the authority's acknowledged
             // usage sequence via Status before stamping and submitting queued batches.
             if !self
                 .attempt_status(schedule, signals, beat_start, housekeeping_due, clock)
                 .await
             {
-                schedule.next_usage = None;
-                schedule.usage_waiting_for_cursor = true;
+                schedule.usage_backoff.reset();
+                schedule.usage = UsageSchedule::WaitingForCursor;
                 self.finish_housekeeping(housekeeping_due, clock).await;
                 return;
             }
-            schedule.next_usage = Some(clock.instant());
+            schedule.usage = UsageSchedule::Scheduled(clock.instant());
             bootstrapped = true;
             status_due = false;
         }
@@ -313,7 +349,7 @@ impl Reporter {
         // Submit the pending usage batch before querying status so fresh
         // entitlements reflect just-flushed bytes, without letting a failed
         // batch suppress policy, restriction, or allowance refreshes.
-        let usage_outcome = if schedule.next_usage.is_some_and(|at| clock.instant() >= at) {
+        let usage_outcome = if schedule.usage.is_due_at(clock.instant()) {
             self.attempt_usage(schedule, clock).await
         } else {
             UsageOutcome::Idle
@@ -396,22 +432,13 @@ impl Reporter {
             })
             .await
         {
-            Ok(true) if schedule.next_usage.is_none() => {
-                // Only wake idle usage submission; never clobber an active backoff or drain timer.
-                schedule.next_usage = Some(clock.instant());
+            Ok(true) if schedule.usage == UsageSchedule::Idle => {
+                // Only wake idle usage submission; never clobber an active backoff,
+                // drain timer, or cursor-bootstrap wait.
+                schedule.usage = UsageSchedule::Scheduled(clock.instant());
             }
             Ok(_) => {}
             Err(error) => tracing::error!(event = "usage_persist_failed", %error),
-        }
-    }
-
-    async fn should_bootstrap_cursor(&self) -> bool {
-        match self.needs_cursor_bootstrap().await {
-            Ok(needed) => needed,
-            Err(error) => {
-                tracing::warn!(event = "usage_cursor_check_failed", %error);
-                false
-            }
         }
     }
 
@@ -429,13 +456,26 @@ impl Reporter {
         match self.retry().await {
             Ok(BatchDelivery::Idle) => {
                 schedule.usage_backoff.reset();
-                schedule.next_usage = None;
+                schedule.usage = UsageSchedule::Idle;
+                UsageOutcome::Idle
+            }
+            Ok(BatchDelivery::WaitingForCursor) => {
+                schedule.usage_backoff.reset();
+                schedule.usage = UsageSchedule::WaitingForCursor;
+                tracing::debug!(
+                    event = "usage_waiting_for_cursor",
+                    node = ?self.signing_key.verifying_key().to_bytes(),
+                );
                 UsageOutcome::Idle
             }
             Ok(BatchDelivery::Acknowledged { has_more }) => {
                 let finished_at = clock.instant();
                 schedule.usage_backoff.reset();
-                schedule.next_usage = has_more.then(|| finished_at + schedule.drain_interval);
+                schedule.usage = if has_more {
+                    UsageSchedule::Scheduled(finished_at + schedule.drain_interval)
+                } else {
+                    UsageSchedule::Idle
+                };
                 // Reaching the authority proves connectivity/auth recovered, so wake a
                 // backed-off status heartbeat promptly unless status failed with 4xx rejection.
                 let wake_status = schedule.status_backoff.is_active()
@@ -447,7 +487,7 @@ impl Reporter {
                 let delay = schedule
                     .usage_backoff
                     .record_failure(error.class, error.retry_after);
-                schedule.next_usage = Some(finished_at + delay);
+                schedule.usage = UsageSchedule::Scheduled(finished_at + delay);
                 tracing::warn!(
                     event = "authority_usage_retry",
                     failure_class = error.class.as_str(),
@@ -519,12 +559,9 @@ impl Reporter {
                                 != Some(FailureClass::Rejected)));
                 if wake_usage {
                     schedule.usage_backoff.reset();
-                    schedule.next_usage = Some(finished_at);
-                } else if schedule.usage_waiting_for_cursor {
-                    schedule.usage_waiting_for_cursor = false;
-                    if schedule.next_usage.is_none() {
-                        schedule.next_usage = Some(finished_at);
-                    }
+                    schedule.usage = UsageSchedule::Scheduled(finished_at);
+                } else if schedule.usage == UsageSchedule::WaitingForCursor {
+                    schedule.usage = UsageSchedule::Scheduled(finished_at);
                 }
                 true
             }
@@ -654,5 +691,15 @@ impl Reporter {
         self.flush(FlushMode::All, now, super::super::now)
             .await
             .map(|_| ())
+    }
+}
+
+fn resolve_cursor_bootstrap(result: Result<bool>) -> bool {
+    match result {
+        Ok(needed) => needed,
+        Err(error) => {
+            tracing::warn!(event = "usage_cursor_check_failed", %error);
+            false
+        }
     }
 }

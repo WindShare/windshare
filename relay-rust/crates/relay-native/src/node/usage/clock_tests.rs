@@ -458,3 +458,138 @@ async fn slow_usage_crossing_status_deadline_does_not_preempt_housekeeping_flush
     assert_eq!(state.lock().unwrap().acknowledged_seq, 3);
     server.abort();
 }
+
+#[tokio::test]
+async fn transient_cursor_check_error_still_wakes_usage_after_status_persists_cursor() {
+    let wall0 = crate::node::now().unsigned_abs();
+    let mut fake = FakeAuthority::new(wall0, 10 * MICRO_USAGE_FLUSH_BYTES, false);
+    fake.acknowledged_seq = 42;
+    let state = Arc::new(Mutex::new(fake));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, usage_account) =
+        cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    let node = reporter.signing_key.verifying_key().to_bytes();
+
+    reporter.node.usage.record(
+        usage_account,
+        usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+        wall0,
+    );
+
+    let t0 = Instant::now();
+    let clock = AdvancingClock::new(t0, wall0);
+    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let mut schedule = no_jitter_schedule(t0);
+
+    // Beat 0: cursor-bootstrap pre-check fails transiently (e.g. SQLITE_BUSY), so
+    // `attempt_usage` runs first, observes `WaitingForCursor`, and `attempt_status`
+    // in the same beat writes the cursor and immediately re-arms usage delivery.
+    reporter
+        .step_reports_with_bootstrap(&mut schedule, &signals, &clock, async || {
+            Err(anyhow::anyhow!("database is locked"))
+        })
+        .await;
+    assert_eq!(state.lock().unwrap().order, ["status"]);
+    assert_eq!(schedule.usage_attempts(), 0);
+    assert!(!schedule.is_waiting_for_cursor());
+    assert_eq!(schedule.next_usage(), Some(clock.instant()));
+
+    // Immediate next beat delivers the queued batch stamped at seq = 43.
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.order, ["status", "usage"]);
+        assert_eq!(guard.seen_seqs, [43]);
+        assert_eq!(guard.acknowledged_seq, 43);
+    }
+    assert_eq!(schedule.next_usage(), None);
+    assert!(!schedule.is_waiting_for_cursor());
+    assert_eq!(
+        store.next_usage_batch(issuer, node).unwrap(),
+        NextUsageBatch::Empty
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn usage_flushed_while_status_backed_off_waits_for_cursor_without_dropping_wake() {
+    let wall0 = crate::node::now().unsigned_abs();
+    let mut fake = FakeAuthority::new(wall0, 10 * MICRO_USAGE_FLUSH_BYTES, false);
+    fake.acknowledged_seq = 7;
+    fake.fail_status = Some(hyper::StatusCode::SERVICE_UNAVAILABLE);
+    let state = Arc::new(Mutex::new(fake));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, usage_account) =
+        cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    let node = reporter.signing_key.verifying_key().to_bytes();
+
+    let t0 = Instant::now();
+    let clock = AdvancingClock::new(t0, wall0);
+    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let mut schedule = no_jitter_schedule(t0);
+
+    // Beat 0 (+0s) with an empty outbox stays Idle (not WaitingForCursor); status fails -> +60s.
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(schedule.next_usage(), None);
+    assert!(!schedule.is_waiting_for_cursor());
+    assert_eq!(schedule.next_status(), clock.at(Duration::from_secs(60)));
+
+    // Beat 1 (+60s) still fails status -> exponential backoff pushes next_status to +180s
+    // while housekeeping continues at +120s.
+    clock.set_elapsed(Duration::from_secs(60));
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(
+        schedule.next_housekeeping(),
+        clock.at(Duration::from_secs(120))
+    );
+    assert_eq!(schedule.next_status(), clock.at(Duration::from_secs(180)));
+
+    // Beat 2 (+120s): usage flushes while status_due is false; attempt_usage hits
+    // WaitingForCursor without backing off or dropping the cursor wait.
+    clock.set_elapsed(Duration::from_secs(120));
+    reporter.node.usage.record(
+        usage_account,
+        usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+        clock.wall_secs(),
+    );
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert!(schedule.is_waiting_for_cursor());
+    assert_eq!(schedule.next_usage(), None);
+    assert_eq!(schedule.usage_attempts(), 0);
+    assert_eq!(state.lock().unwrap().order, ["status", "status"]);
+
+    // Beat 3 (+180s): authority recovers. Even if the cursor-bootstrap pre-check hits a
+    // transient error (and attempt_usage does not run), WaitingForCursor ensures Status
+    // wakes usage delivery as soon as it persists the cursor.
+    state.lock().unwrap().fail_status = None;
+    clock.set_elapsed(Duration::from_secs(180));
+    reporter
+        .step_reports_with_bootstrap(&mut schedule, &signals, &clock, async || {
+            Err(anyhow::anyhow!("database is locked"))
+        })
+        .await;
+    assert!(!schedule.is_waiting_for_cursor());
+    assert_eq!(
+        schedule.next_usage(),
+        Some(clock.at(Duration::from_secs(180)))
+    );
+
+    // Immediate next beat delivers the pending batch at seq = 8.
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.order, ["status", "status", "status", "usage"]);
+        assert_eq!(guard.seen_seqs, [8]);
+        assert_eq!(guard.acknowledged_seq, 8);
+    }
+    assert_eq!(schedule.next_usage(), None);
+    assert_eq!(
+        store.next_usage_batch(issuer, node).unwrap(),
+        NextUsageBatch::Empty
+    );
+    server.abort();
+}

@@ -1,4 +1,5 @@
 use super::{Key, PendingUsage, Reporter, backoff::AuthorityError};
+use crate::storage::node_control::NextUsageBatch;
 use anyhow::Result;
 use std::collections::BTreeMap;
 use windshare_relay_access::usage::{
@@ -23,6 +24,7 @@ pub(super) struct StatusRefresh {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BatchDelivery {
     Idle,
+    WaitingForCursor,
     Acknowledged { has_more: bool },
 }
 
@@ -144,10 +146,7 @@ impl Reporter {
     pub(super) async fn needs_cursor_bootstrap(&self) -> Result<bool> {
         let issuer = self.authority.issuer()?;
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
-            Ok(!store.has_usage_cursor(issuer)? && store.has_pending_usage(issuer)?)
-        })
-        .await?
+        tokio::task::spawn_blocking(move || store.needs_usage_cursor_bootstrap(issuer)).await?
     }
 
     pub(super) async fn refresh(&self) -> Result<StatusRefresh, AuthorityError> {
@@ -211,10 +210,13 @@ impl Reporter {
         let issuer = self.authority.issuer()?;
         let node = self.signing_key.verifying_key().to_bytes();
         let pending =
-            tokio::task::spawn_blocking(move || store.next_usage_batch(issuer, node)).await??;
-        let Some(pending) = pending else {
-            return Ok(BatchDelivery::Idle);
-        };
+            match tokio::task::spawn_blocking(move || store.next_usage_batch(issuer, node))
+                .await??
+            {
+                NextUsageBatch::Ready(pending) => pending,
+                NextUsageBatch::WaitingForCursor => return Ok(BatchDelivery::WaitingForCursor),
+                NextUsageBatch::Empty => return Ok(BatchDelivery::Idle),
+            };
         let (generation, reply, _) = self.report(&pending.batch).await?;
         let ReportResult::UsageReceived { acknowledged_seq } = reply.result else {
             return Err(AuthorityError::transient(anyhow::anyhow!(
