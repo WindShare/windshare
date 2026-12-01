@@ -36,7 +36,6 @@ const (
 	RefreshInterval       = 2 * time.Minute
 	requestTimeout        = 4 * time.Second
 	exchangePath          = "/discovery/v1/peers"
-	bytesPerMbps          = 125_000
 )
 
 type Scope struct {
@@ -266,17 +265,12 @@ func (p *Pool) Candidates(scope Scope) []relayplan.Candidate {
 		}
 		u, _ := url.Parse(d.RelayEndpoint)
 		_, err := netip.ParseAddr(u.Hostname())
-		cap := uint32(0)
-		if d.PublicCapacity != nil {
-			cap = uint32(min(*d.PublicCapacity/bytesPerMbps, uint64(^uint32(0))))
-		}
 		result = append(result, relayplan.Candidate{
 			Source:        relayplan.Community,
 			URL:           d.RelayBaseURL(),
 			Identity:      d.RelayEndpoint,
 			Verified:      entry.relay.scope == scope && entry.relay.until.After(now),
 			IPLiteral:     err == nil,
-			CapacityMbps:  cap,
 			CooldownUntil: cooldownUntil,
 			ProbeFailed:   recentFailure,
 		})

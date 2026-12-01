@@ -52,11 +52,12 @@ type Candidate struct {
 	Operator         string
 	history          registrationHistory
 	ObservedDuration time.Duration
-	CapacityMbps     uint32
-	Canary           bool
-	Source           Source
-	Verified         bool
-	IPLiteral        bool
+	// Signed directory sustainable capacity for official candidates; unused for community peers.
+	CapacityMbps uint32
+	Canary       bool
+	Source       Source
+	Verified     bool
+	IPLiteral    bool
 	// ProbeFailed marks a community candidate whose scoped live probe failed
 	// recently, keeping it behind unmeasured peers even after short backoff expires.
 	ProbeFailed   bool

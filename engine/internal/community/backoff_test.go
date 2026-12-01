@@ -732,3 +732,34 @@ func TestRecordOriginForbiddenInvalidatesScopePreservesSTUNAndOtherOrigins(t *te
 		t.Fatalf("dial 403 hid origin-independent STUN: %+v", stun)
 	}
 }
+
+func TestCandidatesIgnoreSelfReportedCapacity(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	pool := New("", publicdial.Policy{}, func() time.Time { return now }, diagnostics.Sink{})
+	defer pool.Close()
+
+	lowCap, highCap := uint64(125_000), ^uint64(0)
+	peers := []struct {
+		seed     byte
+		endpoint string
+		capBS    *uint64
+	}{
+		{91, "wss://uncapped.example/v2/ws", nil},
+		{92, "wss://lowcap.example/v2/ws", &lowCap},
+		{93, "wss://highcap.example/v2/ws", &highCap},
+	}
+	for _, peer := range peers {
+		if !pool.accept(signedEnvelope(t, peer.seed, peer.endpoint, serviceauthority.GossipDomain, now, 24*time.Hour, serviceauthority.RelayAnonymous, peer.capBS), "seed") {
+			t.Fatalf("failed to accept %s", peer.endpoint)
+		}
+	}
+	candidates := pool.Candidates(Scope{Origin: "https://front.example", Generation: 1})
+	if len(candidates) != len(peers) {
+		t.Fatalf("candidates = %+v, want %d", candidates, len(peers))
+	}
+	for _, c := range candidates {
+		if c.CapacityMbps != 0 {
+			t.Fatalf("community candidate %s exposed self-reported CapacityMbps=%d", c.Identity, c.CapacityMbps)
+		}
+	}
+}

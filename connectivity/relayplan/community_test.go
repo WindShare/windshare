@@ -17,7 +17,7 @@ func TestCommunitySupplementAndFallback(t *testing.T) {
 	cold, warm, ip := peer("cold.example", false), peer("warm.example", true), peer("1.1.1.1", true)
 	in := Input{Now: time.Now(), Directory: nodedirectory.Payload{Nodes: []nodedirectory.Node{planNode(0, "global"), planNode(1, "cn"), planNode(2, "global")}}, Community: []Candidate{ip, cold, warm}}
 	p := selected(t, in)
-	if len(p.Network) != 3 || p.Network[0].Source != Official || p.Network[1].Source != Official || p.Network[0].Zone == p.Network[1].Zone || p.Network[2].URL != warm.URL || p.Network[2].Alias != "" || p.Network[2].Zone != "" {
+	if len(p.Network) != 3 || p.Network[0].Source != Official || p.Network[1].Source != Official || p.Network[0].Zone == p.Network[1].Zone || p.Network[2].URL != warm.URL || p.Network[2].Alias != "" || p.Network[2].Zone != "" || p.Network[2].CapacityMbps != 0 {
 		t.Fatal(p.Network)
 	}
 	if !p.Standby[len(p.Standby)-1].IPLiteral || len(p.DirectoryCandidates()) != 3 {
@@ -111,8 +111,8 @@ func TestCommunityRankingOrdersHistoryAndClampsDuration(t *testing.T) {
 		t.Fatalf("failed community candidate = %+v", plan.Network[1])
 	}
 
-	// Negative duration clamps to bucket 0 so higher capacity wins the same bucket; faster bucket beats capacity.
-	slow, fast := peer("a-slow.example", true, 200), peer("b-fast.example", true, 100)
+	// Negative duration clamps to bucket 0; same-bucket ties ignore self-reported capacity and use tieBreak, while a faster bucket still wins.
+	slow, fast := peer("a-slow.example", true, 0), peer("b-fast.example", true, 10000)
 	in = Input{Now: now, NetworkGeneration: "1", Community: []Candidate{slow, fast}}
 	slowFact, fastFact := communityObservation(t, in, slow.URL), communityObservation(t, in, fast.URL)
 	slowFact.Admitted, fastFact.Admitted = true, true
@@ -138,7 +138,7 @@ func TestCommunityRankingOrdersHistoryAndClampsDuration(t *testing.T) {
 
 	// Verified must remain ahead of history so a single transient failure on the sole verified peer
 	// does not let an unverified peer displace the supplemental verified slot.
-	verifiedFailed := peer("z-verified.example", true, 25)
+	verifiedFailed := peer("z-verified.example", true, 0)
 	unverified := peer("a-unverified.example", false, 1000)
 	in = Input{
 		Now:               now,
@@ -153,19 +153,21 @@ func TestCommunityRankingOrdersHistoryAndClampsDuration(t *testing.T) {
 	}
 }
 
-func TestCommunityColdStartSeedSpreadsEqualCapacityPeers(t *testing.T) {
+func TestCommunityColdStartSeedSpreadsAcrossReportedCapacities(t *testing.T) {
 	now := time.Now()
-	peers := make([]Candidate, 0, 12)
-	for i := range 12 {
+	reported := []uint32{0, 1, 25, 10000, ^uint32(0), 0, 0, 5, 0, 50, 0, 0}
+	peers := make([]Candidate, 0, len(reported))
+	for i, capMbps := range reported {
 		peers = append(peers, Candidate{
 			URL:          fmt.Sprintf("https://peer%02d.example", i),
 			Source:       Community,
 			Verified:     true,
-			CapacityMbps: 25,
+			CapacityMbps: capMbps,
 		})
 	}
 
-	// Empty seed preserves deterministic Identity order.
+	// Empty seed preserves deterministic Identity order without letting capped
+	// or inflated peers outrank uncapped (0) defaults.
 	base := Input{Now: now, NetworkGeneration: "1", Community: slices.Clone(peers)}
 	if got := selected(t, base).Network[0].URL; got != peers[0].URL {
 		t.Fatalf("empty seed picked %q, want %q", got, peers[0].URL)
@@ -208,7 +210,7 @@ func TestCommunityProbeCooldownDemotionAndSingleNodeFallback(t *testing.T) {
 	now := time.Now()
 	sybil1 := Candidate{URL: "https://sybil1.example", Source: Community, CapacityMbps: ^uint32(0), CooldownUntil: now.Add(15 * time.Second), ProbeFailed: true}
 	sybil2 := Candidate{URL: "https://sybil2.example", Source: Community, CapacityMbps: ^uint32(0), CooldownUntil: now.Add(30 * time.Second), ProbeFailed: true}
-	good1 := Candidate{URL: "https://good1.example", Source: Community, CapacityMbps: 25}
+	good1 := Candidate{URL: "https://good1.example", Source: Community}
 	good2 := Candidate{URL: "https://good2.example", Source: Community, CapacityMbps: 25}
 
 	// Active probe cooldown filters broken/Sybil high-capacity peers and surfaces healthy peers.
@@ -253,7 +255,7 @@ func TestCommunityProbeCooldownDemotionAndSingleNodeFallback(t *testing.T) {
 func TestCommunityObservationCooldownFallbackPrioritizesDialableAndServerDeadlines(t *testing.T) {
 	now := time.Now()
 	peer := func(host string) Candidate {
-		return Candidate{URL: "https://" + host, Source: Community, CapacityMbps: 25}
+		return Candidate{URL: "https://" + host, Source: Community}
 	}
 	obs := func(in Input, rawURL string, reason CooldownReason, local, server time.Duration) Observation {
 		fact := communityObservation(t, in, rawURL)

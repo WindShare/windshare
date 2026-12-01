@@ -75,6 +75,8 @@ func writeCachedCommunityPool(t *testing.T, r *Runtime, peers ...cachedCommunity
 		d["authority"], d["platform"], d["issued_at"], d["expires_at"] = nil, "native", r.now().Unix(), r.now().Add(24*time.Hour).Unix()
 		if peer.capacityBS > 0 {
 			d["public_capacity_bytes_per_second"] = peer.capacityBS
+		} else {
+			d["public_capacity_bytes_per_second"] = nil
 		}
 		payload, err := json.Marshal(d)
 		if err != nil {
@@ -127,9 +129,11 @@ func TestCachedCommunityPlanWithoutDirectoryDoesNotLeakTicketsOrColdHints(t *tes
 
 func TestCommunityObservationDiagnosticsAndFirstFailureDemotion(t *testing.T) {
 	r := fixtureRuntime(t)
+	// An uncapped default peer (public_capacity_bytes_per_second: null) must not
+	// rank behind a rate-limited peer on cold start before observation history exists.
 	writeCachedCommunityPool(t, r,
-		cachedCommunityPeer{host: "a-high.example", seedByte: 44, capacityBS: 12_500_000},
-		cachedCommunityPeer{host: "b-default.example", seedByte: 45, capacityBS: 3_125_000},
+		cachedCommunityPeer{host: "a-uncapped.example", seedByte: 44},
+		cachedCommunityPeer{host: "b-capped.example", seedByte: 45, capacityBS: 12_500_000},
 	)
 	r.directory.Close()
 	r.directory = nil
@@ -155,39 +159,39 @@ func TestCommunityObservationDiagnosticsAndFirstFailureDemotion(t *testing.T) {
 		return out
 	}
 
-	const highURL, defaultURL = "https://a-high.example", "https://b-default.example"
+	const uncappedURL, cappedURL = "https://a-uncapped.example", "https://b-capped.example"
 	initial, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
-	if err != nil || len(initial.Plan.Network) != 2 || initial.Plan.Network[0].URL != highURL {
+	if err != nil || len(initial.Plan.Network) != 2 || initial.Plan.Network[0].URL != uncappedURL {
 		t.Fatalf("initial community plan = (%+v, %v)", initial.Plan, err)
 	}
 
 	observe := r.Observer(initial, diagnostics.Sink{})
-	observe(highURL, relayset.Attempt{State: relayset.AttemptStarted})
-	observe(highURL, relayset.Attempt{State: relayset.AttemptSucceeded, HandshakeDuration: 145 * time.Millisecond})
+	observe(uncappedURL, relayset.Attempt{State: relayset.AttemptStarted})
+	observe(uncappedURL, relayset.Attempt{State: relayset.AttemptSucceeded, HandshakeDuration: 145 * time.Millisecond})
 
 	afterAdmit, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := readDiagnostics(afterAdmit)
-	if len(got) != 2 || got[0].Endpoint != highURL || got[0].Tier != string(relayplan.TierCommunityNamed) ||
+	if len(got) != 2 || got[0].Endpoint != uncappedURL || got[0].Tier != string(relayplan.TierCommunityNamed) ||
 		got[0].Verified == nil || *got[0].Verified || got[0].IPLiteral == nil || *got[0].IPLiteral ||
 		got[0].Observation != "admitted" || got[0].ObservedHandshakeMS != "145" {
 		t.Fatalf("admitted community diagnostics = %+v", got)
 	}
 
-	// First transport failure records Admitted=false with CooldownUntil=0; the failed high-capacity
-	// peer must drop behind the unmeasured peer and report observation="failed".
-	observe(highURL, relayset.Attempt{State: relayset.AttemptStarted})
-	observe(highURL, relayset.Attempt{State: relayset.AttemptFailed, Failure: errors.New("dial tcp timeout")})
+	// First transport failure records Admitted=false with CooldownUntil=0; the failed peer
+	// must drop behind the unmeasured peer and report observation="failed".
+	observe(uncappedURL, relayset.Attempt{State: relayset.AttemptStarted})
+	observe(uncappedURL, relayset.Attempt{State: relayset.AttemptFailed, Failure: errors.New("dial tcp timeout")})
 
 	afterFail, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	got = readDiagnostics(afterFail)
-	if len(got) != 2 || got[0].Endpoint != defaultURL || got[0].Observation != "unmeasured" ||
-		got[1].Endpoint != highURL || got[1].Observation != "failed" || got[1].ObservedHandshakeMS != "" {
+	if len(got) != 2 || got[0].Endpoint != cappedURL || got[0].Observation != "unmeasured" ||
+		got[1].Endpoint != uncappedURL || got[1].Observation != "failed" || got[1].ObservedHandshakeMS != "" {
 		t.Fatalf("post-failure community diagnostics = %+v", got)
 	}
 }
@@ -610,6 +614,10 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 		if domain == serviceauthority.DescriptorDomain {
 			lifetime = 5 * time.Minute
 		}
+		var capValue any
+		if capBS > 0 {
+			capValue = capBS
+		}
 		payload, err := json.Marshal(map[string]any{
 			"version":                          2,
 			"platform":                         "native",
@@ -618,7 +626,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 			"relay_endpoint":                   endpoint,
 			"services":                         map[string]bool{"relay": true, "stun": false},
 			"public_relay":                     state,
-			"public_capacity_bytes_per_second": capBS,
+			"public_capacity_bytes_per_second": capValue,
 			"issued_at":                        now.Unix(),
 			"expires_at":                       now.Add(lifetime).Unix(),
 		})
@@ -643,8 +651,8 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 		{host: "a-sybil-403.example.com", seedByte: 51, capBS: math.MaxUint64, live: serviceauthority.RelayAnonymous},
 		{host: "b-sybil-budget.example.com", seedByte: 52, capBS: math.MaxUint64, live: serviceauthority.RelayBudgetExhausted},
 		{host: "c-broken-503.example.com", seedByte: 53, capBS: 125_000_000, live: serviceauthority.RelayAnonymous},
-		{host: "d-healthy-1.example.com", seedByte: 54, capBS: 3_125_000, live: serviceauthority.RelayAnonymous},
-		{host: "e-healthy-2.example.com", seedByte: 55, capBS: 3_125_000, live: serviceauthority.RelayAnonymous},
+		{host: "d-healthy-1.example.com", seedByte: 54, capBS: 0, live: serviceauthority.RelayAnonymous},
+		{host: "e-healthy-2.example.com", seedByte: 55, capBS: 0, live: serviceauthority.RelayAnonymous},
 	}
 
 	var port string
@@ -709,7 +717,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 
 	urlFor := func(host string) string { return "https://" + host + ":" + port }
 
-	// Plan 1: the two MaxUint64 Sybil nodes win cold slots, then both fail route.Check.
+	// Plan 1: the first two unmeasured peers win deterministic cold slots, then both fail route.Check.
 	sel1, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
 	if err != nil || len(sel1.Relays) != 2 || sel1.Relays[0].PublicURL != urlFor("a-sybil-403.example.com") || sel1.Relays[1].PublicURL != urlFor("b-sybil-budget.example.com") {
 		t.Fatalf("plan 1 = (%+v, %v)", sel1.Relays, err)

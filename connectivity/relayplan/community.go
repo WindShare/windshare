@@ -92,7 +92,10 @@ func normalizeCommunityCandidate(c Candidate, identity string, order selectionOr
 	host, _ := url.Parse(identity)
 	_, err := netip.ParseAddr(host.Hostname())
 	c.IPLiteral = err == nil
-	c.Alias, c.Zone, c.Operator, c.Provider = "", "", "", ""
+	// Strip unverified self-reported hints, including capacity: default
+	// self-hosted nodes leave public bandwidth uncapped (null), and
+	// self-reported rates cannot be trusted to rank community peers.
+	c.Alias, c.Zone, c.Operator, c.Provider, c.CapacityMbps = "", "", "", "", 0
 	return c
 }
 
@@ -155,9 +158,6 @@ func (order selectionOrder) communityLess(a, b Candidate) bool {
 		if l, r := max(a.ObservedDuration, 0)/DurationBucket, max(b.ObservedDuration, 0)/DurationBucket; l != r {
 			return l < r
 		}
-	}
-	if a.CapacityMbps != b.CapacityMbps {
-		return a.CapacityMbps > b.CapacityMbps
 	}
 	return order.tieBreak(a, b)
 }
