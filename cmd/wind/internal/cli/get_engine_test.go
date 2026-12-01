@@ -39,7 +39,7 @@ func TestReceiveTaskCompletionReportsDroppedObservationsInTraceSummary(t *testin
 		Err:          engine.ReceiveFailure{Code: engine.ReceiveFailureInvalidInput},
 		Observations: observationstream.Completion{CapacityDropped: 7},
 	}
-	if code := app.reportReceiveTask(result, receiveSelection{}, runtime, nil); code != ExitFailure {
+	if code := app.reportReceiveTask(result, receiveSelection{}, "", runtime, nil); code != ExitFailure {
 		t.Fatalf("exit=%d", code)
 	}
 	runtime.Close()

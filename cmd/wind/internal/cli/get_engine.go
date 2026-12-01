@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -13,6 +14,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
+	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine"
 )
@@ -36,7 +38,7 @@ func (a *App) receiveDependencies() engine.ReceiveDependencies {
 	return dependencies
 }
 
-func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveResult], selection receiveSelection, runtime *commandRuntime, closeErr error) int {
+func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveResult], selection receiveSelection, outputDirectory string, runtime *commandRuntime, closeErr error) int {
 	code := exitCodeForClass(result.FailureClass)
 	cause := result.Err
 	if cause == nil {
@@ -53,7 +55,7 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	if hasFailure && failure.Code == engine.FailureRetainedOutputMissing {
 		a.writeCompleteLine("Searched output directory: %q. Check -o, --only, and --operation, or use wind get to start a download.", result.Value.Destination)
 	}
-	a.reportReceiveRecovery(result.Value, selection)
+	a.reportReceiveRecovery(result.Value, selection, outputDirectory)
 	if result.Value.Job.IsZero() {
 		if !hasFailure {
 			failure = engine.Failure{Code: engine.FailureUnexpected}
@@ -136,12 +138,15 @@ func saturatingAddUint64(left, right uint64) uint64 {
 	return left + right
 }
 
-func (a *App) reportReceiveTask(result engine.TaskResult[engine.ReceiveResult], selection receiveSelection, runtime *commandRuntime, closeErr error) int {
+func (a *App) reportReceiveTask(result engine.TaskResult[engine.ReceiveResult], selection receiveSelection, outputDirectory string, runtime *commandRuntime, closeErr error) int {
 	runtime.AddDropped(result.Observations.CapacityDropped)
-	return a.reportEngineReceive(result.Completion, selection, runtime, closeErr)
+	return a.reportEngineReceive(result.Completion, selection, outputDirectory, runtime, closeErr)
 }
 
-func (a *App) reportReceiveRecovery(result engine.ReceiveResult, selection receiveSelection) {
+// outputDirectory is the absolute -o directory this command searched or wrote;
+// recovery commands name it so they can be run as printed from any directory.
+func (a *App) reportReceiveRecovery(result engine.ReceiveResult, selection receiveSelection, outputDirectory string) {
+	directory := commandLinePath(outputDirectory, runtime.GOOS == "windows")
 	recovery := result.Recovery
 	switch recovery.Retention {
 	case engine.ReceiveRetentionCheckpoints:
@@ -156,7 +161,7 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, selection recei
 		return
 	}
 	if recovery.ShareStopped() {
-		a.reportStoppedReceiveRecovery(result)
+		a.reportStoppedReceiveRecovery(result, directory)
 		return
 	}
 	switch recovery.Reason {
@@ -169,23 +174,23 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, selection recei
 		a.writeCompleteLine("Inspect the reported failure before retrying.")
 	case engine.ReceiveRecoverySourceChanged:
 		a.writeCompleteLine(changedSourceGuidance)
-		a.reportRetainedOperationCleanup(result)
+		a.reportRetainedOperationCleanup(result, directory)
 	default:
 		if recovery.HasSourceDrift {
 			a.writeCompleteLine(partialSourceChangeNote)
 		}
 		if recovery.Retention == engine.ReceiveRetentionCheckpoints && recovery.Retryable() {
-			a.writeCompleteLine("Retry with wind resume retry -o <original-directory> --operation %x and the same link and selection.", result.Operation.Bytes())
+			a.writeCompleteLine("Retry with wind resume retry -o %s --operation %x and the same link and selection.", directory, result.Operation.Bytes())
 		}
 	}
 }
 
-func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult) {
+func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult, directory string) {
 	if result.Recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
 		a.writeCompleteLine("The share has stopped. Inspect the reported failure before removing saved progress.")
 		return
 	}
-	a.reportRetainedOperationCleanup(result)
+	a.reportRetainedOperationCleanup(result, directory)
 }
 
 const (
@@ -195,12 +200,49 @@ const (
 	partialSourceChangeNote = "Items " + changedSourceLabel + " need a new link from the sender."
 )
 
-func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult) {
+func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, directory string) {
 	if result.Recovery.Retention != engine.ReceiveRetentionCheckpoints || result.Operation.IsZero() {
 		return
 	}
-	a.writeCompleteLine("Look for operation ID %x in wind resume list -o <original-directory>.", result.Operation.Bytes())
-	a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o <original-directory> --item <N> in an interactive terminal.")
+	a.writeCompleteLine("Look for operation ID %x in wind resume list -o %s.", result.Operation.Bytes(), directory)
+	a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", directory)
+}
+
+// unknownOutputDirectory stands in only when a report has no -o directory.
+const unknownOutputDirectory = "<original-directory>"
+
+// commandLinePath renders a directory as one argument that the user's shell
+// passes through unchanged, so a printed recovery command can be pasted as is.
+// Plain paths stay bare. Others are quoted for the platform's shells: POSIX
+// single quotes, or double quotes on Windows, where file names cannot contain
+// '"'. A path with control or invisible characters cannot be pasted safely;
+// it is shown escaped, like the summary's Destination, never raw.
+func commandLinePath(path string, windows bool) string {
+	if path == "" {
+		return unknownOutputDirectory
+	}
+	if terminalcanvas.EscapeText(path) != path {
+		return `"` + terminalcanvas.EscapeText(path) + `"`
+	}
+	if !strings.ContainsFunc(path, func(r rune) bool { return !isPlainCommandPathRune(r, windows) }) {
+		return path
+	}
+	if windows {
+		return `"` + path + `"`
+	}
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}
+
+func isPlainCommandPathRune(r rune, windows bool) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	case r == '\\':
+		return windows
+	}
+	// Omit characters that some shell treats specially even mid-word, such as
+	// PowerShell's ',' and cmd's '%'.
+	return strings.ContainsRune("/._-+:", r)
 }
 
 // maxReportedMissingSelections keeps a long mistyped selection from flooding
