@@ -12,10 +12,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -654,13 +656,15 @@ func (client failingHTTPClient) Do(*http.Request) (*http.Response, error) {
 }
 
 func TestRelaySetupTransportFailuresDescribeTheCauseOnce(t *testing.T) {
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
 	for _, test := range []struct {
 		name    string
 		url     string
 		err     error
 		wantErr string
 	}{
-		{"connection refused", "http://127.0.0.1:1", errors.New("dial tcp 127.0.0.1:1: connect: connection refused"), "relay setup: could not reach relay\n"},
+		{"connection refused", "http://127.0.0.1:1", refused, "relay setup: relay refused the connection\n"},
+		{"unreachable relay", "https://offline.example", errors.New("dial tcp 192.0.2.1:443: connect: network is unreachable"), "relay setup: could not reach relay\n"},
 		{"dns lookup", "https://missing.example", &net.DNSError{Err: "no such host", Name: "missing.example"}, "relay setup: could not resolve relay host\n"},
 		{"tls certificate", "https://selfsigned.example", x509.UnknownAuthorityError{}, "relay setup: relay TLS certificate could not be verified\n"},
 		{"timeout", "https://slow.example", context.DeadlineExceeded, "relay setup: request to relay timed out\n"},
@@ -690,9 +694,16 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 		wantErr    string
 	}{
 		{
+			name: "connection refused",
+			cancelHTTP: func() relaysetup.HTTPClient {
+				return failingHTTPClient{err: &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}}
+			},
+			wantErr: "relay cancel: relay refused the connection\n",
+		},
+		{
 			name: "unreachable relay",
 			cancelHTTP: func() relaysetup.HTTPClient {
-				return failingHTTPClient{err: errors.New("dial tcp 127.0.0.1:1: connect: connection refused")}
+				return failingHTTPClient{err: errors.New("dial tcp 192.0.2.1:443: connect: network is unreachable")}
 			},
 			wantErr: "relay cancel: could not reach relay\n",
 		},

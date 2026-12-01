@@ -13,7 +13,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -65,7 +69,13 @@ func TestAPIFailureErrorIsPrefixFreeAndSanitized(t *testing.T) {
 }
 
 func TestTransportErrorClassifiesAndUnwrapsCauses(t *testing.T) {
-	refused := errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
+	unreachable := errors.New("dial tcp 192.0.2.1:443: connect: network is unreachable")
+	refused := &url.Error{Op: "Get", URL: "http://127.0.0.1:1", Err: &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}}
+	winRefused := &url.Error{Op: "Get", URL: "http://127.0.0.1:1", Err: &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connectex", Err: winErrConnRefused}}}
+	wantWinRefused := "could not reach relay"
+	if runtime.GOOS == "windows" {
+		wantWinRefused = "relay refused the connection"
+	}
 	dnsLookup := &url.Error{Op: "Get", URL: "https://missing.example", Err: &net.DNSError{Err: "no such host", Name: "missing.example"}}
 	dnsTimeout := &url.Error{Op: "Get", URL: "https://slow.example", Err: &net.DNSError{Err: "i/o timeout", Name: "slow.example", IsTimeout: true}}
 	certVerify := &url.Error{Op: "Get", URL: "https://selfsigned.example", Err: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}}
@@ -81,7 +91,9 @@ func TestTransportErrorClassifiesAndUnwrapsCauses(t *testing.T) {
 		readingBody bool
 		expected    string
 	}{
-		{"connection refused", refused, false, "could not reach relay"},
+		{"unreachable", unreachable, false, "could not reach relay"},
+		{"connection refused", refused, false, "relay refused the connection"},
+		{"windows connection refused", winRefused, false, wantWinRefused},
 		{"context deadline", context.DeadlineExceeded, false, "request to relay timed out"},
 		{"dns timeout", dnsTimeout, false, "request to relay timed out"},
 		{"dns lookup", dnsLookup, false, "could not resolve relay host"},
@@ -118,8 +130,12 @@ func TestServerStatusAndTransientClassification(t *testing.T) {
 		wantStage string
 		wantDelay time.Duration
 	}{
-		{"transport error", &transportError{cause: errors.New("refused")}, true, codeTemporarilyUnavailable, defaultRetryDelay},
-		{"server 5xx", statusErr, true, codeTemporarilyUnavailable, defaultRetryDelay},
+		{"transport error", &transportError{cause: errors.New("unreachable")}, true, codeTemporarilyUnavailable, defaultRetryDelay},
+		{"server 5xx default delay", statusErr, true, codeTemporarilyUnavailable, defaultRetryDelay},
+		{"server 5xx honors retry_after_ms", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 12_000}, true, codeTemporarilyUnavailable, 12 * time.Second},
+		{"server 5xx clamps short retry_after_ms", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: 250}, true, codeTemporarilyUnavailable, time.Second},
+		{"server 5xx clamps huge retry_after_ms", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: math.MaxInt64}, true, codeTemporarilyUnavailable, maximumRetry},
+		{"server 5xx negative retry_after_ms uses default", &serverStatusError{status: http.StatusServiceUnavailable, retryMS: -1_000}, true, codeTemporarilyUnavailable, defaultRetryDelay},
 		{"api slow_down", &apiFailure{ErrorCode: codeSlowDown, RetryMS: 7_000}, true, codeSlowDown, 7 * time.Second},
 		{"api pending", &apiFailure{ErrorCode: codeAuthorizationPending, RetryMS: 3_000}, true, codeAuthorizationPending, 3 * time.Second},
 		{"api unavailable", &apiFailure{ErrorCode: codeTemporarilyUnavailable, RetryMS: 2_000}, true, codeTemporarilyUnavailable, 2 * time.Second},
@@ -132,6 +148,61 @@ func TestServerStatusAndTransientClassification(t *testing.T) {
 			if ok != test.wantOK || stage != test.wantStage || delay != test.wantDelay {
 				t.Fatalf("transientFailure() = (%q, %s, %t), want (%q, %s, %t)",
 					stage, delay, ok, test.wantStage, test.wantDelay, test.wantOK)
+			}
+		})
+	}
+}
+
+func TestConfirmHonors5xxRetryAfterMS(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		status    int
+		body      string
+		wantDelay time.Duration
+	}{
+		{"json 503 with retry_after_ms", http.StatusServiceUnavailable, `{"error":"temporarily_unavailable","retry_after_ms":12000}`, 12 * time.Second},
+		{"json 503 clamps excessive retry_after_ms", http.StatusServiceUnavailable, `{"error":"temporarily_unavailable","retry_after_ms":90000}`, maximumRetry},
+		{"json 503 without retry_after_ms uses default", http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`, defaultRetryDelay},
+		{"html 502 uses default", http.StatusBadGateway, `<html>bad gateway</html>`, defaultRetryDelay},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			store := &memoryStore{saved: pendingCredential(now)}
+			attempts := 0
+			var waits []time.Duration
+			var retryProgress []Progress
+			service := New(Dependencies{
+				Store: store,
+				Now:   func() time.Time { return now },
+				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path != "/api/enrollments/installed" {
+						t.Fatalf("unexpected endpoint %s", req.URL)
+					}
+					attempts++
+					if attempts == 1 {
+						return &http.Response{StatusCode: test.status, Body: io.NopCloser(strings.NewReader(test.body))}, nil
+					}
+					return response(http.StatusOK, map[string]bool{"ok": true})
+				}),
+				Wait: func(_ context.Context, delay time.Duration) error {
+					waits = append(waits, delay)
+					now = now.Add(delay)
+					return nil
+				},
+			})
+			result, err := service.Run(t.Context(), Request{URL: "https://private.example", Operation: AddProfile}, func(event Progress) {
+				if event.Stage == codeTemporarilyUnavailable {
+					retryProgress = append(retryProgress, event)
+				}
+			})
+			if err != nil || result.CredentialID != "credential" {
+				t.Fatalf("Run() = (%+v, %v)", result, err)
+			}
+			if !slices.Equal(waits, []time.Duration{test.wantDelay}) {
+				t.Fatalf("waits = %v, want [%s]", waits, test.wantDelay)
+			}
+			if len(retryProgress) != 1 || retryProgress[0].RetryAfter != test.wantDelay {
+				t.Fatalf("retry progress = %+v, want single RetryAfter=%s", retryProgress, test.wantDelay)
 			}
 		})
 	}

@@ -13,7 +13,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -39,6 +41,10 @@ const (
 	codeCredentialCapacity     = "credential_capacity"
 	codeAlreadyCompleted       = "already_completed"
 	codeInvalidName            = "invalid_name"
+
+	// WSAECONNREFUSED from Winsock; stdlib syscall.ECONNREFUSED on Windows is a
+	// synthetic placeholder that does not match real connectex errors.
+	winErrConnRefused syscall.Errno = 10061
 )
 
 // transportError preserves local network/TLS/body I/O causes for logs and
@@ -58,6 +64,8 @@ func (failure *transportError) Error() string {
 		return "TLS handshake with relay failed"
 	case isDNSLookupError(failure.cause):
 		return "could not resolve relay host"
+	case isConnectionRefusedError(failure.cause):
+		return "relay refused the connection"
 	case failure.readingBody:
 		return "connection to relay was interrupted"
 	default:
@@ -68,13 +76,22 @@ func (failure *transportError) Error() string {
 func (failure *transportError) Unwrap() error { return failure.cause }
 
 // serverStatusError records an HTTP 5xx failure without overloading the remote
-// JSON refusal type, keeping the status code visible to users and logs.
+// JSON refusal type, keeping the status code visible to users and logs while
+// honoring any server-supplied JSON retry hint.
 type serverStatusError struct {
-	status int
+	status  int
+	retryMS int64
 }
 
 func (failure *serverStatusError) Error() string {
 	return fmt.Sprintf("relay is temporarily unavailable (HTTP %d)", failure.status)
+}
+
+func (failure *serverStatusError) delay() time.Duration {
+	if failure.retryMS <= 0 {
+		return defaultRetryDelay
+	}
+	return boundedRetryDelay(failure.retryMS)
 }
 
 type apiFailure struct {
@@ -109,9 +126,13 @@ func (failure *apiFailure) Error() string {
 	return "relay reported " + code
 }
 
-func (failure *apiFailure) delay() time.Duration {
-	milliseconds := min(max(failure.RetryMS, time.Second.Milliseconds()), maximumRetry.Milliseconds())
+func boundedRetryDelay(retryMS int64) time.Duration {
+	milliseconds := min(max(retryMS, time.Second.Milliseconds()), maximumRetry.Milliseconds())
 	return time.Duration(milliseconds) * time.Millisecond
+}
+
+func (failure *apiFailure) delay() time.Duration {
+	return boundedRetryDelay(failure.RetryMS)
 }
 
 func (failure *apiFailure) temporary() bool {
@@ -129,8 +150,8 @@ func transientFailure(err error) (stage string, delay time.Duration, ok bool) {
 	if _, ok := errors.AsType[*transportError](err); ok {
 		return codeTemporarilyUnavailable, defaultRetryDelay, true
 	}
-	if _, ok := errors.AsType[*serverStatusError](err); ok {
-		return codeTemporarilyUnavailable, defaultRetryDelay, true
+	if statusErr, ok := errors.AsType[*serverStatusError](err); ok {
+		return codeTemporarilyUnavailable, statusErr.delay(), true
 	}
 	if failure, ok := errors.AsType[*apiFailure](err); ok && failure.temporary() {
 		return failure.ErrorCode, failure.delay(), true
@@ -196,6 +217,23 @@ func isTLSHandshakeError(err error) bool {
 func isDNSLookupError(err error) bool {
 	_, ok := errors.AsType[*net.DNSError](err)
 	return ok
+}
+
+func isConnectionRefusedError(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	return runtime.GOOS == "windows" && errors.Is(err, winErrConnRefused)
+}
+
+func parseRetryAfterMS(data []byte) int64 {
+	var hint struct {
+		RetryMS int64 `json:"retry_after_ms"`
+	}
+	if json.Unmarshal(data, &hint) != nil || hint.RetryMS <= 0 {
+		return 0
+	}
+	return hint.RetryMS
 }
 
 // sanitizeRemoteCode strips control characters and bounds untrusted relay error
@@ -276,7 +314,10 @@ func (run *workflow) call(ctx context.Context, method, address string, body, out
 		return nil
 	}
 	if response.StatusCode >= 500 {
-		return &serverStatusError{status: response.StatusCode}
+		return &serverStatusError{
+			status:  response.StatusCode,
+			retryMS: parseRetryAfterMS(data),
+		}
 	}
 	failure := &apiFailure{}
 	if json.Unmarshal(data, failure) != nil || failure.ErrorCode == "" {
