@@ -56,9 +56,11 @@ func Read(ctx context.Context, path string, action func(*Transaction) error) err
 		return err
 	}
 	commitPath := filepath.Join(StateDirectory(path), commitName)
-	if _, err := os.Stat(commitPath); errors.Is(err, os.ErrNotExist) {
+	_, err := os.Stat(commitPath)
+	if errors.Is(err, os.ErrNotExist) {
 		return action(&Transaction{path: path})
-	} else if err != nil {
+	}
+	if err != nil {
 		if parentNotDirectory(path) {
 			return &fs.PathError{Op: "read", Path: path, Err: ErrParentNotDirectory}
 		}
@@ -67,6 +69,13 @@ func Read(ctx context.Context, path string, action func(*Transaction) error) err
 		if parentNotDirectory(commitPath) {
 			return action(&Transaction{path: path})
 		}
+		// Attribute shared-ancestor or path-level stat failures (such as an
+		// inaccessible parent directory, symlink loop, or invalid path) to path
+		// rather than exposing the internal commit log path.
+		if _, pathErr := os.Stat(path); pathErr != nil && !errors.Is(pathErr, os.ErrNotExist) {
+			return pathErr
+		}
+		return err
 	}
 	return Transact(ctx, path, func(tx *Transaction) error {
 		return action(&Transaction{path: tx.path})

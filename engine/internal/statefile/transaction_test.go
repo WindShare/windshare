@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -277,5 +278,23 @@ func TestReadIsLockFreeReadOnlyAndHonorsCancelDuringRecovery(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReadDoesNotEscalateOnInvalidPathStatError(t *testing.T) {
+	badPath := filepath.Join(t.TempDir(), "bad\x00config.json")
+	err := Read(t.Context(), badPath, func(*Transaction) error {
+		t.Fatal("callback ran for invalid path")
+		return nil
+	})
+	if err == nil {
+		t.Fatal("Read succeeded for path containing NUL byte")
+	}
+	pathErr, ok := errors.AsType[*fs.PathError](err)
+	if !ok {
+		t.Fatalf("err=%T (%v), want *fs.PathError", err, err)
+	}
+	if pathErr.Path != badPath {
+		t.Fatalf("PathError.Path = %q, want %q (must not fall through to .lock or expose commit.json)", pathErr.Path, badPath)
 	}
 }

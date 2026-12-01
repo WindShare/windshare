@@ -83,3 +83,22 @@ func TestWindowsFailedReplacementPreservesPreviousConfiguration(t *testing.T) {
 		t.Fatal("failed commit left staged credentials:", err)
 	}
 }
+
+func TestWindowsLoadInvalidPathDoesNotExposeLockOrCommitPath(t *testing.T) {
+	badPath := filepath.Join(t.TempDir(), "bad|config.json")
+	t.Setenv(ConfigFileEnvironment, badPath)
+	_, err := Load()
+	if err == nil {
+		t.Fatal("Load() succeeded for invalid Windows filename")
+	}
+	desc, ok := DescribeError(err)
+	if !ok || desc.Op != OpLoad || desc.Kind != FailureStorageIO || desc.Origin != OriginEnvironment || desc.Detail().Reason != ReasonInvalidPath {
+		t.Fatalf("DescribeError(%v) = (%+v, detail=%+v, ok=%v), want OpLoad ReasonInvalidPath", err, desc, desc.Detail(), ok)
+	}
+	if desc.TargetPath() != badPath || desc.UserPath() != badPath {
+		t.Fatalf("paths = target:%q user:%q, want %q", desc.TargetPath(), desc.UserPath(), badPath)
+	}
+	if got := err.Error(); strings.Contains(got, ".lock") || strings.Contains(got, "commit.json") {
+		t.Fatalf("Load() error exposed internal sidecar path: %q", got)
+	}
+}
