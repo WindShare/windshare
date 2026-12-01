@@ -21,6 +21,7 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/resumecommand"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/builtinnetwork"
 	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -249,25 +250,94 @@ func (a *App) runConfig(ctx context.Context, args []string) int {
 	return runner.Run(ctx, args).Int()
 }
 
-func (a *App) runAccount(ctx context.Context, args []string) (code int) {
+func (a *App) runAccount(ctx context.Context, args []string) int {
 	request, exit, ready := accountcommand.Parse(args, a.stderrLines())
 	if !ready {
 		return exit.Int()
 	}
-	closeApp, err := a.ensureApplication(diagnostics.Sink{})
+	service, closeService, err := a.ensureAccountService()
 	if err != nil {
-		return ExitFailure
-	}
-	defer a.closeCommandApplication(closeApp, &code)
-	runner := accountcommand.Runner{Input: a.Stdin, Output: a.stderrLines(), JSONOutput: a.Stdout}
-	if service := a.application.Accounts(); service != nil {
-		if snapshot, _ := service.Snapshot(); errors.Is(snapshot.StorageErr, relayconfig.ErrEmptyConfigFileEnv) {
+		if errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
 			a.writeCompleteLine("account: %s", relayconfig.ErrEmptyConfigFileEnv)
 			return ExitUsage
 		}
+		a.writeCompleteLine("account: %v", err)
+		return ExitFailure
+	}
+	defer closeService()
+	runner := accountcommand.Runner{Input: a.Stdin, Output: a.stderrLines(), JSONOutput: a.Stdout}
+	if service != nil {
 		runner.Service = service
 	}
 	return runner.Execute(ctx, request).Int()
+}
+
+// ensureAccountService resolves the official account service without starting
+// the transfer engine, directory refreshers, frontend probes, or OS network
+// watchers that account subcommands do not use.
+func (a *App) ensureAccountService() (*account.Service, func(), error) {
+	if a.application != nil {
+		service := a.application.Accounts()
+		if err := accountEmptyConfigEnvError(service); err != nil {
+			return nil, nil, err
+		}
+		return service, func() {}, nil
+	}
+	network, err := a.ensureNetwork()
+	if err != nil {
+		return nil, nil, err
+	}
+	if network == nil || network.Authority == nil {
+		return nil, func() {}, nil
+	}
+	if err := emptyConfigStoreError(network.Authority.Store); err != nil {
+		return nil, nil, err
+	}
+	authority := *network.Authority
+	if authority.Now == nil {
+		switch {
+		case a.engineConfig.Clock != nil:
+			authority.Now = a.engineConfig.Clock.Now
+		case a.clock != nil:
+			authority.Now = a.clock.Now
+		}
+	}
+	if !authority.Diagnostics.Enabled() && a.engineConfig.Diagnostics.Enabled() {
+		authority.Diagnostics = a.engineConfig.Diagnostics
+	}
+	service, err := account.New(authority)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := accountEmptyConfigEnvError(service); err != nil {
+		service.Close()
+		return nil, nil, err
+	}
+	return service, service.Close, nil
+}
+
+func emptyConfigStoreError(store account.Store) error {
+	switch unavailable := store.(type) {
+	case account.UnavailableStore:
+		if errors.Is(unavailable.Err, relayconfig.ErrEmptyConfigFileEnv) {
+			return relayconfig.ErrEmptyConfigFileEnv
+		}
+	case *account.UnavailableStore:
+		if unavailable != nil && errors.Is(unavailable.Err, relayconfig.ErrEmptyConfigFileEnv) {
+			return relayconfig.ErrEmptyConfigFileEnv
+		}
+	}
+	return nil
+}
+
+func accountEmptyConfigEnvError(service *account.Service) error {
+	if service == nil {
+		return nil
+	}
+	if snapshot, _ := service.Snapshot(); errors.Is(snapshot.StorageErr, relayconfig.ErrEmptyConfigFileEnv) {
+		return relayconfig.ErrEmptyConfigFileEnv
+	}
+	return nil
 }
 
 // ensureApplication constructs a command-scoped engine after flags and trace
@@ -298,7 +368,7 @@ func (a *App) ensureApplication(diagnosticSink diagnostics.Sink) (func() error, 
 }
 
 // closeCommandApplication settles a command-scoped engine for subcommands
-// without a commandRuntime (account, relay, resume list/discard).
+// without a commandRuntime (relay, resume list/discard).
 func (a *App) closeCommandApplication(closeApp func() error, code *int) {
 	if err := closeApp(); err != nil {
 		a.writeCompleteLine("%s: close application: %v", command.Name, err)

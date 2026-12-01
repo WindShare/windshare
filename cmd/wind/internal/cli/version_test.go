@@ -202,6 +202,8 @@ func TestBuiltinNetworkLoadsLazilyOnlyWhenRequired(t *testing.T) {
 			Stdin:       strings.NewReader(""),
 			loadNetwork: loadBuiltinNetwork,
 		}
+		// Inject invalid engine config so any engine startup fails visibly.
+		app.engineConfig.CleanupTimeout = -1
 		if code := app.Run(context.Background(), []string{"--version"}); code != ExitOK || stderr.Len() != 0 {
 			app.closeTerminalOutput()
 			t.Fatalf("version exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
@@ -211,6 +213,10 @@ func TestBuiltinNetworkLoadsLazilyOnlyWhenRequired(t *testing.T) {
 		if code := app.Run(context.Background(), []string{"account", "status"}); code != ExitUsage || !strings.Contains(stderr.String(), relayconfig.ConfigFileEnvironment+" is set but empty") {
 			app.closeTerminalOutput()
 			t.Fatalf("account status exit=%d stderr=%q", code, stderr.String())
+		}
+		if app.application != nil {
+			app.closeTerminalOutput()
+			t.Fatal("account status unexpectedly initialized application engine")
 		}
 		app.closeTerminalOutput()
 	})

@@ -261,7 +261,7 @@ func TestShareAndRelaySurfaceStructuredConfigDiagnosticsAndExitCodes(t *testing.
 		app := &App{
 			Stdout:       new(bytes.Buffer),
 			Stderr:       stderr,
-			engineConfig: engine.Config{Network: network},
+			engineConfig: engine.Config{Network: network, CleanupTimeout: -1},
 		}
 		t.Cleanup(app.closeTerminalOutput)
 		if code := app.Run(context.Background(), []string{"account", "--help"}); code != ExitOK {
@@ -273,6 +273,9 @@ func TestShareAndRelaySurfaceStructuredConfigDiagnosticsAndExitCodes(t *testing.
 		}
 		if got := stderr.String(); !strings.Contains(got, relayconfig.ConfigFileEnvironment+" is set but empty") {
 			t.Fatalf("account status(empty env) stderr=%q", got)
+		}
+		if app.application != nil {
+			t.Fatal("account status(empty env) unexpectedly initialized application engine")
 		}
 	})
 
