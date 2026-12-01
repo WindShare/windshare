@@ -409,55 +409,63 @@ describe('receiver content allocation', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
-  it('rescues a retired carrier after payload receipt without waiting for its stale forecast', async () => {
-    const observations: BlockSchedulingObservation[] = []
-    const lanes = new LaneSet({ now: Date.now, onBlockScheduled: value => observations.push(value) })
-    let calls = 0
-    let closed = false
-    let primarySignal!: AbortSignal
-    let primaryObserver!: BlockReadObserver
-    lanes.add({
-      id: 1,
-      fetchBlock: (input, signal, observer) => {
-        calls += 1
-        if (calls === 1) {
-          return new Promise((resolve, reject) => {
-            const abort = () => { clearTimeout(timer); reject(signal.reason) }
-            const timer = setTimeout(() => {
-              signal.removeEventListener('abort', abort)
-              resolve(record(input))
-            }, 5000)
-            signal.addEventListener('abort', abort, { once: true })
+  it.each(['remove', 'withdraw'] as const)(
+    'rescues a %s-retired carrier after payload receipt without waiting for its stale forecast',
+    async (retireMode) => {
+      const observations: BlockSchedulingObservation[] = []
+      const lanes = new LaneSet({ now: Date.now, onBlockScheduled: value => observations.push(value) })
+      let calls = 0
+      let closed = false
+      let primarySignal!: AbortSignal
+      let primaryObserver!: BlockReadObserver
+      lanes.add({
+        id: 1,
+        fetchBlock: (input, signal, observer) => {
+          calls += 1
+          if (calls === 1) {
+            return new Promise((resolve, reject) => {
+              const abort = () => { clearTimeout(timer); reject(signal.reason) }
+              const timer = setTimeout(() => {
+                signal.removeEventListener('abort', abort)
+                resolve(record(input))
+              }, 5000)
+              signal.addEventListener('abort', abort, { once: true })
+            })
+          }
+          primarySignal = signal
+          primaryObserver = observer!
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })
           })
-        }
-        primarySignal = signal
-        primaryObserver = observer!
-        return new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
-        })
-      },
-      close: () => { closed = true },
-    }, 'application-relay')
+        },
+        close: () => { closed = true },
+      }, 'application-relay', 2)
 
-    await warm(lanes, 'application-relay', 5000)
-    const read = lanes.fetch(demand(1n), routes, new AbortController().signal)
-    await vi.advanceTimersByTimeAsync(10)
-    primaryObserver.received(BLOCK_BYTES)
+      await warm(lanes, 'application-relay', 5000)
+      const read = lanes.fetch(demand(1n), routes, new AbortController().signal)
+      await vi.advanceTimersByTimeAsync(10)
+      primaryObserver.received(BLOCK_BYTES)
 
-    lanes.add(new BandwidthLane(2, 50), 'direct')
-    await warm(lanes, 'direct', 50)
-    lanes.remove(1)
-    expect(closed).toBe(false)
+      lanes.add(new BandwidthLane(2, 50), 'direct')
+      await warm(lanes, 'direct', 50)
+      if (retireMode === 'withdraw') lanes.withdraw(1, 2)
+      else lanes.remove(1)
+      expect(closed).toBe(false)
 
-    // Surviving lane (50ms) rescues after its 2x hedge window, long before the retired 5000ms forecast.
-    await vi.advanceTimersByTimeAsync(200)
-    await expect(read).resolves.toMatchObject({ localBlockIndex: 1n })
-    expect(primarySignal.aborted).toBe(true)
-    expect(closed).toBe(true)
-    expect(observations).toContainEqual(expect.objectContaining({
-      laneId: 2, localBlockIndex: 1n, purpose: 'rescue', rescueReason: 'no-progress',
-    }))
-    lanes.close()
-    expect(vi.getTimerCount()).toBe(0)
-  })
+      // Surviving lane (50ms) rescues after its 2x hedge window, long before the retired 5000ms forecast.
+      await vi.advanceTimersByTimeAsync(200)
+      await expect(read).resolves.toMatchObject({ localBlockIndex: 1n })
+      expect(primarySignal.aborted).toBe(true)
+      expect(closed).toBe(retireMode === 'remove')
+      if (retireMode === 'withdraw') {
+        lanes.remove(1)
+        expect(closed).toBe(true)
+      }
+      expect(observations).toContainEqual(expect.objectContaining({
+        laneId: 2, localBlockIndex: 1n, purpose: 'rescue', rescueReason: 'no-progress',
+      }))
+      lanes.close()
+      expect(vi.getTimerCount()).toBe(0)
+    },
+  )
 })

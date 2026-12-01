@@ -128,7 +128,7 @@ export class LaneSet {
   #outputBytes = 0
   readonly #lanes = new Map<number, LaneState>()
   readonly #draining = new Map<number, LaneState>()
-  readonly #retired = new Set<LaneState>()
+  readonly #pendingClose = new Set<LaneState>()
   readonly #activeFetches = new Map<LaneState, number>()
   readonly #idleWaiters = new Set<() => void>()
   readonly #work = new Set<Promise<BlockRecord>>()
@@ -190,8 +190,8 @@ export class LaneSet {
     if (state !== undefined) {
       state.unsubscribeReceive()
       this.#admissions.removeLane(state)
-      this.#retired.add(state)
-      this.#releaseRetired(state)
+      this.#pendingClose.add(state)
+      this.#releasePendingClose(state)
     }
     this.#lanes.delete(laneId)
     this.#draining.delete(laneId)
@@ -204,8 +204,12 @@ export class LaneSet {
     return new Promise(resolve => this.#idleWaiters.add(resolve))
   }
 
-  #releaseRetired(state: LaneState): void {
-    if (this.#activeFetches.has(state) || !this.#retired.delete(state)) return
+  #isActiveLane(state: LaneState): boolean {
+    return this.#lanes.get(state.lane.id) === state
+  }
+
+  #releasePendingClose(state: LaneState): void {
+    if (this.#activeFetches.has(state) || !this.#pendingClose.delete(state)) return
     state.lane.close?.()
   }
 
@@ -408,7 +412,7 @@ export class LaneSet {
     const candidate = orderedContentLanes([...this.#lanes.values()], work).find(lane => attempts.allows(lane))
     const decide = (lane: ContentLane) => work.distance() > 0n ? undefined
       : rescueDecision(
-          { ...primary.permit.progress(), carrierRetired: this.#retired.has(primary.lane) },
+          { ...primary.permit.progress(), carrierRetired: !this.#isActiveLane(primary.lane) },
           primary.expected,
           lane.receive.estimateCompletion(demandBytes(work.demand)),
         )
@@ -448,7 +452,7 @@ export class LaneSet {
     let outcome: ContentAdmissionOutcome = 'cancelled'
     try {
       signal.throwIfAborted()
-      if (this.#lanes.get(state.lane.id) !== state) {
+      if (!this.#isActiveLane(state)) {
         throw new SessionRuntimeError('lane', 'Content lane is no longer available')
       }
       const observation = Object.freeze({
@@ -509,13 +513,13 @@ export class LaneSet {
     const active = this.#activeFetches.get(state)! - 1
     if (active === 0) this.#activeFetches.delete(state)
     else this.#activeFetches.set(state, active)
-    this.#releaseRetired(state)
+    this.#releasePendingClose(state)
   }
 
   #observeFetched(state: LaneState, observation: BlockDispatchObservation, record: BlockRecord): void {
 	this.#authenticatedBytes += record.data.byteLength
     // A retired route may finish valid content, but cannot attest which replacement path carried it.
-    if (this.#lanes.get(state.lane.id) !== state) return
+    if (!this.#isActiveLane(state)) return
     deliveredRoutes.set(record, state.route)
     try {
       this.#onBlockFetched(Object.freeze({ ...observation, usefulBytes: record.data.byteLength }))
@@ -529,14 +533,14 @@ export class LaneSet {
     this.#closed = true
     this.requests.close()
     this.#lifetime.abort(new Error('LaneSet is closed'))
-    for (const state of new Set([...this.#lanes.values(), ...this.#draining.values(), ...this.#retired])) {
+    for (const state of new Set([...this.#lanes.values(), ...this.#draining.values(), ...this.#pendingClose])) {
       state.unsubscribeReceive()
       this.#admissions.removeLane(state)
       state.lane.close?.()
     }
     this.#lanes.clear()
     this.#draining.clear()
-    this.#retired.clear()
+    this.#pendingClose.clear()
     const reason = new Error('LaneSet is closed')
     for (const waiter of [...this.#waiters]) this.#rejectWaiter(waiter, reason)
   }
