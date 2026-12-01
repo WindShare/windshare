@@ -1,0 +1,460 @@
+use super::*;
+use crate::node::usage::{
+    backoff::BackoffPolicy,
+    reporting::{ReportClock, ReportSchedule},
+};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+use tokio::time::Instant;
+use windshare_relay_access::entitlement::{Allowance, DAY_SECONDS, Entitlement};
+
+#[derive(Clone)]
+struct AdvancingClock {
+    base_instant: Instant,
+    base_wall: u64,
+    elapsed_ms: Arc<AtomicU64>,
+}
+
+impl AdvancingClock {
+    fn new(base_instant: Instant, base_wall: u64) -> Self {
+        Self {
+            base_instant,
+            base_wall,
+            elapsed_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn advance(&self, delta: Duration) {
+        let delta_ms = u64::try_from(delta.as_millis()).expect("test duration fits u64");
+        self.elapsed_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+
+    fn set_elapsed(&self, elapsed: Duration) {
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).expect("test duration fits u64");
+        self.elapsed_ms.store(elapsed_ms, Ordering::SeqCst);
+    }
+
+    fn at(&self, offset: Duration) -> Instant {
+        self.base_instant + offset
+    }
+}
+
+impl ReportClock for AdvancingClock {
+    fn instant(&self) -> Instant {
+        self.base_instant + Duration::from_millis(self.elapsed_ms.load(Ordering::SeqCst))
+    }
+
+    fn wall_secs(&self) -> u64 {
+        self.base_wall + self.elapsed_ms.load(Ordering::SeqCst) / 1000
+    }
+}
+
+fn no_jitter_schedule(start: Instant) -> ReportSchedule {
+    ReportSchedule::with_policies(
+        start,
+        BackoffPolicy {
+            jitter_enabled: false,
+            ..BackoffPolicy::FAST_RETRY
+        },
+        BackoffPolicy {
+            jitter_enabled: false,
+            ..BackoffPolicy::STATUS_HEARTBEAT
+        },
+    )
+}
+
+const fn account_attribution(issuer: [u8; 32], id: u8) -> Attribution {
+    Attribution::Account {
+        issuer,
+        account: [id; 16],
+        credential: [id; 16],
+    }
+}
+
+fn enqueue_batches(
+    store: &Database,
+    reporter: &Reporter,
+    account: [u8; 16],
+    wall_now: u64,
+    count: usize,
+) {
+    let issuer = reporter.authority.issuer().unwrap();
+    let node = reporter.signing_key.verifying_key().to_bytes();
+    let chunks: Vec<_> = (0..count)
+        .map(|_| {
+            vec![UsageRecord {
+                account,
+                day: wall_now / DAY_SECONDS,
+                bytes: 128,
+                priority_intervals: Vec::new(),
+            }]
+        })
+        .collect();
+    store
+        .enqueue_usage(issuer, node, wall_now, &chunks)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn timeout_backoffs_and_drain_pacing_measure_from_completion() {
+    let wall0 = crate::node::now().unsigned_abs();
+    let mut fake = FakeAuthority::new(wall0, 4 * MICRO_USAGE_FLUSH_BYTES, true);
+    fake.fail_status = Some(hyper::StatusCode::SERVICE_UNAVAILABLE);
+    let state = Arc::new(Mutex::new(fake));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, usage_account) =
+        cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    store.sync_usage_cursor(issuer, 0).unwrap();
+    reporter.node.usage.record(
+        usage_account,
+        usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+        wall0,
+    );
+
+    let t0 = Instant::now();
+    let clock = AdvancingClock::new(t0, wall0);
+    {
+        let hook_clock = clock.clone();
+        state.lock().unwrap().on_request = Some(Box::new(move |kind| {
+            if matches!(kind, "usage" | "status") {
+                hook_clock.advance(Duration::from_secs(8));
+            }
+        }));
+    }
+
+    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let mut schedule = no_jitter_schedule(t0);
+
+    // Usage times out at +8s (+10s backoff -> +18s) and Status times out at +16s (+60s -> +76s).
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(clock.instant(), clock.at(Duration::from_secs(16)));
+    assert_eq!(
+        schedule.next_usage(),
+        Some(clock.at(Duration::from_secs(18)))
+    );
+    assert_eq!(schedule.next_status(), clock.at(Duration::from_secs(76)));
+
+    // Enqueue a second batch so recovery drains with `has_more = true` after a slow 7s usage ack.
+    enqueue_batches(&store, &reporter, [9; 16], wall0, 1);
+    {
+        let hook_clock = clock.clone();
+        let mut guard = state.lock().unwrap();
+        guard.fail_usage = false;
+        guard.fail_status = None;
+        guard.on_request = Some(Box::new(move |kind| match kind {
+            "usage" => hook_clock.advance(Duration::from_secs(7)),
+            "status" => hook_clock.advance(Duration::from_secs(1)),
+            _ => {}
+        }));
+    }
+
+    clock.set_elapsed(Duration::from_secs(18));
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    // Usage finishes at +25s -> 10s drain pacing lands at +35s; recovered status finishes at +26s -> +86s.
+    assert_eq!(clock.instant(), clock.at(Duration::from_secs(26)));
+    assert_eq!(
+        schedule.next_usage(),
+        Some(clock.at(Duration::from_secs(35)))
+    );
+    assert_eq!(schedule.next_status(), clock.at(Duration::from_secs(86)));
+    server.abort();
+}
+
+#[tokio::test]
+async fn lookup_cooldown_and_backoff_measure_from_completion_across_slow_awaits() {
+    let wall0 = crate::node::now().unsigned_abs();
+    let state = Arc::new(Mutex::new(FakeAuthority::new(wall0, 4096, false)));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, _) = cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    store.sync_usage_cursor(issuer, 0).unwrap();
+    enqueue_batches(&store, &reporter, [9; 16], wall0, 2);
+
+    let t0 = Instant::now();
+    let clock = AdvancingClock::new(t0, wall0);
+    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let mut schedule = no_jitter_schedule(t0);
+
+    // Initial beat delivers batch 1 (next_usage = +10s) and refreshes status (next_status = +60s).
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(
+        schedule.next_usage(),
+        Some(clock.at(Duration::from_secs(10)))
+    );
+    assert_eq!(schedule.next_status(), clock.at(Duration::from_secs(60)));
+
+    let account_a = account_attribution(issuer, 31);
+    let account_b = account_attribution(issuer, 32);
+    reporter.node.usage.request_entitlement(account_a);
+    clock.set_elapsed(Duration::from_millis(9_850));
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(
+        schedule.next_lookup(),
+        Some(clock.at(Duration::from_secs(10)))
+    );
+
+    // Usage (4s) + lookup (6s) finish at +20s, so the 6s cooldown must hold until +26s.
+    {
+        let hook_clock = clock.clone();
+        state.lock().unwrap().on_request = Some(Box::new(move |kind| match kind {
+            "usage" => hook_clock.advance(Duration::from_secs(4)),
+            "lookup" => hook_clock.advance(Duration::from_secs(6)),
+            _ => {}
+        }));
+    }
+    clock.set_elapsed(Duration::from_secs(10));
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(clock.instant(), clock.at(Duration::from_secs(20)));
+    assert_eq!(state.lock().unwrap().lookup_batches, vec![vec![[31; 16]]]);
+
+    reporter.node.usage.request_entitlement(account_b);
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(
+        schedule.next_lookup(),
+        Some(clock.at(Duration::from_secs(26)))
+    );
+    assert_eq!(state.lock().unwrap().lookup_batches.len(), 1);
+
+    // An 8s failing lookup at +26s completes at +34s and backs off 10s to +44s.
+    {
+        let hook_clock = clock.clone();
+        let mut guard = state.lock().unwrap();
+        guard.fail_lookup = Some(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+        guard.on_request = Some(Box::new(move |kind| {
+            if kind == "lookup" {
+                hook_clock.advance(Duration::from_secs(8));
+            }
+        }));
+    }
+    clock.set_elapsed(Duration::from_secs(26));
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(clock.instant(), clock.at(Duration::from_secs(34)));
+    assert_eq!(
+        schedule.next_lookup(),
+        Some(clock.at(Duration::from_secs(44)))
+    );
+    assert!(reporter.node.usage.lookups.has_pending());
+    server.abort();
+}
+
+#[tokio::test]
+async fn inflight_expiring_account_is_not_dropped_by_stale_wall_clock() {
+    let wall_now = crate::node::now().unsigned_abs();
+    let wall_start = wall_now.saturating_sub(15);
+    let state = Arc::new(Mutex::new(FakeAuthority::new(wall_now, 4096, false)));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, _) = cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    store.sync_usage_cursor(issuer, 0).unwrap();
+    enqueue_batches(&store, &reporter, [9; 16], wall_start, 2);
+
+    let t0 = Instant::now();
+    let clock = AdvancingClock::new(t0, wall_start);
+    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let mut schedule = no_jitter_schedule(t0);
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+
+    let account_a = account_attribution(issuer, 41);
+    let account_b = account_attribution(issuer, 42);
+    let account_c = account_attribution(issuer, 43);
+    // Account B is still fresh at step entry (wall_now - 5) but expires during usage (wall_now - 2).
+    let entry_wall = wall_start + 10;
+    assert!(reporter.node.access.refresh(
+        issuer,
+        [42; 16],
+        Entitlement {
+            version: 1,
+            day: entry_wall / DAY_SECONDS,
+            valid_until: entry_wall + 3,
+            remaining_bytes: 1024,
+            remaining_priority_seconds: 600,
+        },
+        entry_wall,
+    ));
+
+    reporter.node.usage.request_entitlement(account_a);
+    reporter.node.usage.request_entitlement(account_c);
+    clock.set_elapsed(Duration::from_millis(9_850));
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(
+        schedule.next_lookup(),
+        Some(clock.at(Duration::from_secs(10)))
+    );
+
+    {
+        let hook_clock = clock.clone();
+        let node = reporter.node.clone();
+        state.lock().unwrap().on_request = Some(Box::new(move |kind| {
+            if kind == "usage" {
+                hook_clock.advance(Duration::from_secs(5));
+                let now = hook_clock.wall_secs();
+                assert_eq!(
+                    node.access.allowance(issuer, [42; 16], now),
+                    Allowance::Stale
+                );
+                node.usage.request_entitlement(account_b);
+                // Meanwhile account C receives a fresh ticket snapshot while usage is in flight.
+                node.access.refresh(
+                    issuer,
+                    [43; 16],
+                    Entitlement {
+                        version: 1,
+                        day: now / DAY_SECONDS,
+                        valid_until: now + 300,
+                        remaining_bytes: 1024,
+                        remaining_priority_seconds: 600,
+                    },
+                    now,
+                );
+            }
+        }));
+    }
+
+    clock.set_elapsed(Duration::from_secs(10));
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(
+        state.lock().unwrap().lookup_batches,
+        vec![vec![[41; 16], [42; 16]]]
+    );
+    assert_eq!(
+        reporter.node.access.class(account_b, clock.wall_secs()).1,
+        Some(Allowance::Available)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn healthy_housekeeping_and_status_stay_phase_aligned_despite_http_latency() {
+    let wall0 = crate::node::now().unsigned_abs();
+    let state = Arc::new(Mutex::new(FakeAuthority::new(
+        wall0,
+        10 * MICRO_USAGE_FLUSH_BYTES,
+        false,
+    )));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, usage_account) =
+        cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    store.sync_usage_cursor(issuer, 0).unwrap();
+
+    let t0 = Instant::now();
+    let clock = AdvancingClock::new(t0, wall0);
+    {
+        let hook_clock = clock.clone();
+        state.lock().unwrap().on_request = Some(Box::new(move |kind| match kind {
+            "usage" => hook_clock.advance(Duration::from_millis(200)),
+            "status" => hook_clock.advance(Duration::from_millis(250)),
+            _ => {}
+        }));
+    }
+
+    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let mut schedule = no_jitter_schedule(t0);
+
+    for beat in 0..3u64 {
+        let elapsed = Duration::from_secs(beat * 60);
+        clock.set_elapsed(elapsed);
+        reporter.node.usage.record(
+            usage_account,
+            usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+            clock.wall_secs(),
+        );
+        reporter.step_reports(&mut schedule, &signals, &clock).await;
+        let expected_next = clock.at(Duration::from_secs((beat + 1) * 60));
+        assert_eq!(schedule.next_housekeeping(), expected_next);
+        assert_eq!(schedule.next_status(), expected_next);
+    }
+
+    assert_eq!(
+        state.lock().unwrap().order,
+        ["usage", "status", "usage", "status", "usage", "status"]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn slow_usage_crossing_status_deadline_does_not_preempt_housekeeping_flush() {
+    let wall0 = crate::node::now().unsigned_abs();
+    let state = Arc::new(Mutex::new(FakeAuthority::new(
+        wall0,
+        10 * MICRO_USAGE_FLUSH_BYTES,
+        false,
+    )));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, usage_account) =
+        cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    store.sync_usage_cursor(issuer, 0).unwrap();
+    enqueue_batches(&store, &reporter, [9; 16], wall0, 2);
+
+    let t0 = Instant::now();
+    let clock = AdvancingClock::new(t0, wall0);
+    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let mut schedule = ReportSchedule::with_policies(
+        t0,
+        BackoffPolicy {
+            drain_interval: Duration::from_secs(58),
+            jitter_enabled: false,
+            ..BackoffPolicy::FAST_RETRY
+        },
+        BackoffPolicy {
+            jitter_enabled: false,
+            ..BackoffPolicy::STATUS_HEARTBEAT
+        },
+    );
+
+    // Beat 0 delivers batch 1 (next_usage = +58s) and aligns housekeeping/status at +60s.
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(
+        schedule.next_usage(),
+        Some(clock.at(Duration::from_secs(58)))
+    );
+    assert_eq!(
+        schedule.next_housekeeping(),
+        clock.at(Duration::from_secs(60))
+    );
+    assert_eq!(schedule.next_status(), clock.at(Duration::from_secs(60)));
+
+    // Record new usage waiting for the +60s housekeeping flush, then let the +58s drain cross +60s.
+    reporter.node.usage.record(
+        usage_account,
+        usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+        wall0 + 58,
+    );
+    {
+        let hook_clock = clock.clone();
+        state.lock().unwrap().on_request = Some(Box::new(move |kind| {
+            if kind == "usage" {
+                hook_clock.advance(Duration::from_secs(4));
+            }
+        }));
+    }
+
+    clock.set_elapsed(Duration::from_secs(58));
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(clock.instant(), clock.at(Duration::from_secs(62)));
+    assert_eq!(state.lock().unwrap().order, ["usage", "status", "usage"]);
+    assert_eq!(
+        schedule.next_housekeeping(),
+        clock.at(Duration::from_secs(60))
+    );
+    assert_eq!(schedule.next_status(), clock.at(Duration::from_secs(60)));
+
+    // The immediate next beat at +62s flushes pending usage, delivers it, and then runs status.
+    state.lock().unwrap().on_request = None;
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(
+        state.lock().unwrap().order,
+        ["usage", "status", "usage", "usage", "status"]
+    );
+    assert_eq!(state.lock().unwrap().acknowledged_seq, 3);
+    server.abort();
+}

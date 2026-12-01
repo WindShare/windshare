@@ -10,6 +10,8 @@ use windshare_relay_access::{
     usage::{Batch, ReportBody, UsageRecord},
 };
 
+#[path = "clock_tests.rs"]
+mod clock;
 #[path = "priority_tests.rs"]
 mod priority;
 
@@ -368,6 +370,7 @@ struct FakeAuthority {
     seen_seqs: Vec<u64>,
     status_builds: Vec<Option<windshare_relay_access::build::NodeBuild>>,
     last_status: Option<Batch>,
+    on_request: Option<Box<dyn FnMut(&'static str) + Send>>,
 }
 
 enum FakeResponse {
@@ -407,6 +410,7 @@ impl FakeAuthority {
             seen_seqs: Vec::new(),
             status_builds: Vec::new(),
             last_status: None,
+            on_request: None,
         }
     }
 
@@ -448,6 +452,14 @@ impl FakeAuthority {
             usage::{NodePolicy, RESPONSE_DOMAIN, Reply, ReportResult, SignedReply},
         };
         let batch: Batch = serde_json::from_slice(&body[..body.len() - 64]).unwrap();
+        let kind = match &batch.body {
+            ReportBody::EntitlementLookup { .. } => "lookup",
+            ReportBody::Status { .. } => "status",
+            ReportBody::Usage { .. } => "usage",
+        };
+        if let Some(hook) = self.on_request.as_mut() {
+            hook(kind);
+        }
         let result = match &batch.body {
             ReportBody::EntitlementLookup { accounts } => {
                 self.order.push("lookup");

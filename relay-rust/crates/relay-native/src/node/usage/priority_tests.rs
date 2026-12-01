@@ -1,5 +1,8 @@
 use super::*;
-use crate::node::usage::lookup::{LookupAction, LookupSchedule};
+use crate::node::usage::{
+    lookup::{LookupAction, LookupSchedule},
+    reporting::FixedClock,
+};
 use std::time::Duration;
 use tokio::time::Instant;
 use windshare_relay_access::{
@@ -398,7 +401,7 @@ async fn usage_backoff_suppression_rearms_pending_and_subsequent_stale_lookups()
     let mut schedule = no_jitter_schedule(t0);
 
     reporter
-        .step_reports(&mut schedule, &signals, t0, now)
+        .step_reports(&mut schedule, &signals, &FixedClock::new(t0, now))
         .await;
     assert_eq!(state.lock().unwrap().order, ["usage", "status"]);
     assert_eq!(schedule.next_usage(), Some(ms(10_000)));
@@ -410,23 +413,39 @@ async fn usage_backoff_suppression_rearms_pending_and_subsequent_stale_lookups()
     reporter.node.usage.request_entitlement(account_a);
     reporter.node.usage.lookups.wake.notified().await;
     reporter
-        .step_reports(&mut schedule, &signals, ms(2_000), now + 2)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(2_000), now + 2),
+        )
         .await;
     assert_eq!(schedule.next_lookup(), None);
     reporter.node.usage.request_entitlement(account_b);
     reporter
-        .step_reports(&mut schedule, &signals, ms(3_000), now + 3)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(3_000), now + 3),
+        )
         .await;
     assert_eq!(schedule.next_lookup(), None);
     assert!(reporter.node.usage.lookups.has_pending());
 
     state.lock().unwrap().fail_usage = false;
     reporter
-        .step_reports(&mut schedule, &signals, ms(10_000), now + 10)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(10_000), now + 10),
+        )
         .await;
     assert_eq!(schedule.next_lookup(), Some(ms(10_150)));
     reporter
-        .step_reports(&mut schedule, &signals, ms(10_150), now + 10)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(10_150), now + 10),
+        )
         .await;
     assert_eq!(schedule.next_lookup(), None);
     assert!(!reporter.node.usage.lookups.has_pending());
@@ -447,11 +466,19 @@ async fn usage_backoff_suppression_rearms_pending_and_subsequent_stale_lookups()
     .await
     .unwrap();
     reporter
-        .step_reports(&mut schedule, &signals, ms(17_000), now + 17)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(17_000), now + 17),
+        )
         .await;
     assert_eq!(schedule.next_lookup(), Some(ms(17_150)));
     reporter
-        .step_reports(&mut schedule, &signals, ms(17_150), now + 17)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(17_150), now + 17),
+        )
         .await;
     assert_eq!(
         reporter.node.access.class(account_c, now + 17).1,
@@ -485,7 +512,7 @@ async fn lookup_transient_failure_retries_and_unauthorized_disables_without_requ
     let ms = |v| t0 + Duration::from_millis(v);
     let mut schedule = no_jitter_schedule(t0);
     reporter
-        .step_reports(&mut schedule, &signals, t0, now)
+        .step_reports(&mut schedule, &signals, &FixedClock::new(t0, now))
         .await;
 
     let account_a = account_attribution(issuer, 21);
@@ -495,17 +522,29 @@ async fn lookup_transient_failure_retries_and_unauthorized_disables_without_requ
     state.lock().unwrap().fail_lookup = Some(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     reporter.node.usage.request_entitlement(account_a);
     reporter
-        .step_reports(&mut schedule, &signals, ms(2_000), now + 2)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(2_000), now + 2),
+        )
         .await;
     reporter
-        .step_reports(&mut schedule, &signals, ms(2_150), now + 2)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(2_150), now + 2),
+        )
         .await;
     assert!(reporter.node.usage.lookups.has_pending());
     assert_eq!(schedule.next_lookup(), Some(ms(12_150)));
 
     state.lock().unwrap().fail_lookup = None;
     reporter
-        .step_reports(&mut schedule, &signals, ms(12_150), now + 12)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(12_150), now + 12),
+        )
         .await;
     assert!(!reporter.node.usage.lookups.has_pending());
     assert_eq!(
@@ -516,34 +555,58 @@ async fn lookup_transient_failure_retries_and_unauthorized_disables_without_requ
     state.lock().unwrap().fail_lookup = Some(hyper::StatusCode::FORBIDDEN);
     reporter.node.usage.request_entitlement(account_b);
     reporter
-        .step_reports(&mut schedule, &signals, ms(20_000), now + 20)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(20_000), now + 20),
+        )
         .await;
     reporter
-        .step_reports(&mut schedule, &signals, ms(20_150), now + 20)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(20_150), now + 20),
+        )
         .await;
     assert!(!reporter.node.usage.lookups.has_pending());
     assert_eq!(schedule.next_lookup(), None);
 
     reporter.node.usage.request_entitlement(account_c);
     reporter
-        .step_reports(&mut schedule, &signals, ms(30_000), now + 30)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(30_000), now + 30),
+        )
         .await;
     assert_eq!(schedule.next_lookup(), None);
 
     state.lock().unwrap().fail_lookup = None;
     reporter
-        .step_reports(&mut schedule, &signals, ms(60_000), now + 60)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(60_000), now + 60),
+        )
         .await;
     assert!(!reporter.node.usage.lookups.has_pending());
 
     // Re-enrollment at 60s clears the 403 backoff (which would have held until 80.15s).
     reporter.node.usage.request_entitlement(account_d);
     reporter
-        .step_reports(&mut schedule, &signals, ms(65_000), now + 65)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(65_000), now + 65),
+        )
         .await;
     assert_eq!(schedule.next_lookup(), Some(ms(65_150)));
     reporter
-        .step_reports(&mut schedule, &signals, ms(65_150), now + 65)
+        .step_reports(
+            &mut schedule,
+            &signals,
+            &FixedClock::new(ms(65_150), now + 65),
+        )
         .await;
     assert_eq!(
         reporter.node.access.class(account_d, now + 65).1,

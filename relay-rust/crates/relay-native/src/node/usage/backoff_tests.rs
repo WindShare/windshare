@@ -4,7 +4,10 @@ use crate::{
     node::{
         Identity, Runtime, Settings,
         access::{Policy, TrustedIssuer},
-        usage::{Authority, MICRO_USAGE_FLUSH_BYTES, Reporter, reporting::ReportSchedule},
+        usage::{
+            Authority, MICRO_USAGE_FLUSH_BYTES, Reporter,
+            reporting::{FixedClock, ReportSchedule},
+        },
     },
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -536,8 +539,10 @@ impl TestHarness {
             .step_reports(
                 schedule,
                 signals,
-                self.t0 + Duration::from_secs(offset_secs),
-                self.wall_now + offset_secs,
+                &FixedClock::new(
+                    self.t0 + Duration::from_secs(offset_secs),
+                    self.wall_now + offset_secs,
+                ),
             )
             .await;
     }

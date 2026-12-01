@@ -26,6 +26,59 @@ use windshare_relay_access::{
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Provides monotonic and wall-clock samples so reporting steps measure post-await
+/// backoffs, cooldowns, and stale-quota checks against elapsed time instead of a
+/// frozen entry timestamp.
+pub(super) trait ReportClock: Sync {
+    fn instant(&self) -> Instant;
+    fn wall_secs(&self) -> u64;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SystemClock;
+
+impl ReportClock for SystemClock {
+    fn instant(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn wall_secs(&self) -> u64 {
+        super::super::now().unsigned_abs()
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FixedClock {
+    instant: Instant,
+    wall_secs: u64,
+}
+
+#[cfg(test)]
+impl FixedClock {
+    pub(super) const fn new(instant: Instant, wall_secs: u64) -> Self {
+        Self { instant, wall_secs }
+    }
+}
+
+#[cfg(test)]
+impl ReportClock for FixedClock {
+    fn instant(&self) -> Instant {
+        self.instant
+    }
+
+    fn wall_secs(&self) -> u64 {
+        self.wall_secs
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UsageOutcome {
+    Idle,
+    Failed,
+    Delivered { wake_status: bool },
+}
+
 /// Tracks independent monotonic schedules for local persistence, status heartbeats,
 /// and usage outbox retries/draining so transient or permanent failures back off
 /// cleanly without stalling local durability or recovery draining.
@@ -79,6 +132,11 @@ impl ReportSchedule {
             deadline = deadline.min(usage);
         }
         self.lookup.due().map_or(deadline, |at| at.min(deadline))
+    }
+
+    #[cfg(test)]
+    pub(super) const fn next_housekeeping(&self) -> Instant {
+        self.next_housekeeping
     }
 
     #[cfg(test)]
@@ -207,9 +265,7 @@ impl Reporter {
                 () = tokio::time::sleep_until(schedule.next_deadline()) => {}
                 () = self.node.usage.lookups.wake.notified() => {}
             }
-            let now_instant = Instant::now();
-            let wall_now = super::super::now().unsigned_abs();
-            self.step_reports(&mut schedule, signals, now_instant, wall_now)
+            self.step_reports(&mut schedule, signals, &SystemClock)
                 .await;
         }
     }
@@ -218,35 +274,38 @@ impl Reporter {
     pub(super) async fn run_report_cycle(&self, signals: &watch::Sender<StatusSignal>, now: u64) {
         let start = Instant::now();
         let mut schedule = ReportSchedule::new(start);
-        self.step_reports(&mut schedule, signals, start, now).await;
+        self.step_reports(&mut schedule, signals, &FixedClock::new(start, now))
+            .await;
     }
 
     pub(super) async fn step_reports(
         &self,
         schedule: &mut ReportSchedule,
         signals: &watch::Sender<StatusSignal>,
-        now_instant: Instant,
-        wall_now: u64,
+        clock: &impl ReportClock,
     ) {
-        let housekeeping_due = now_instant >= schedule.next_housekeeping;
+        let beat_start = clock.instant();
+        let housekeeping_due = beat_start >= schedule.next_housekeeping;
         if housekeeping_due {
-            schedule.next_housekeeping = now_instant + schedule.status_interval;
-            self.flush_due_into_schedule(schedule, now_instant, wall_now)
-                .await;
+            schedule.next_housekeeping = beat_start + schedule.status_interval;
+            self.flush_due_into_schedule(schedule, clock).await;
         }
 
-        let mut status_due = now_instant >= schedule.next_status;
+        let mut status_due = beat_start >= schedule.next_status;
         let mut bootstrapped = false;
         if status_due && self.should_bootstrap_cursor().await {
             // A freshly initialized node database learns the authority's acknowledged
             // usage sequence via Status before stamping and submitting queued batches.
-            if !self.attempt_status(schedule, signals, now_instant).await {
+            if !self
+                .attempt_status(schedule, signals, beat_start, housekeeping_due, clock)
+                .await
+            {
                 schedule.next_usage = None;
                 schedule.usage_waiting_for_cursor = true;
-                self.finish_housekeeping(housekeeping_due, wall_now).await;
+                self.finish_housekeeping(housekeeping_due, clock).await;
                 return;
             }
-            schedule.next_usage = Some(now_instant);
+            schedule.next_usage = Some(clock.instant());
             bootstrapped = true;
             status_due = false;
         }
@@ -254,24 +313,26 @@ impl Reporter {
         // Submit the pending usage batch before querying status so fresh
         // entitlements reflect just-flushed bytes, without letting a failed
         // batch suppress policy, restriction, or allowance refreshes.
-        let usage_delivered = if schedule.next_usage.is_some_and(|at| now_instant >= at) {
-            self.attempt_usage(schedule, now_instant).await
+        let usage_outcome = if schedule.next_usage.is_some_and(|at| clock.instant() >= at) {
+            self.attempt_usage(schedule, clock).await
         } else {
-            false
+            UsageOutcome::Idle
         };
-        if status_due || (bootstrapped && usage_delivered) || now_instant >= schedule.next_status {
-            self.attempt_status(schedule, signals, now_instant).await;
+        let run_status = status_due
+            || matches!(
+                usage_outcome,
+                UsageOutcome::Delivered { wake_status } if bootstrapped || wake_status
+            );
+        if run_status {
+            self.attempt_status(schedule, signals, beat_start, housekeeping_due, clock)
+                .await;
         }
-        self.attempt_lookup(schedule, now_instant, wall_now).await;
-        self.finish_housekeeping(housekeeping_due, wall_now).await;
+        self.attempt_lookup(schedule, clock).await;
+        self.finish_housekeeping(housekeeping_due, clock).await;
     }
 
-    async fn attempt_lookup(
-        &self,
-        schedule: &mut ReportSchedule,
-        now_instant: Instant,
-        wall_now: u64,
-    ) {
+    async fn attempt_lookup(&self, schedule: &mut ReportSchedule, clock: &impl ReportClock) {
+        let now_instant = clock.instant();
         let backed_off = schedule.status_backoff.is_active() || schedule.usage_backoff.is_active();
         if schedule.lookup.poll(
             now_instant,
@@ -288,6 +349,9 @@ impl Reporter {
             .reporting_issuer()
             .expect("configured reporter");
         let mut accounts = self.node.usage.take_entitlement_requests();
+        // Sample wall time after draining the queue so accounts marked Stale by
+        // actor admission during earlier awaits are never dropped by an older timestamp.
+        let wall_now = clock.wall_secs();
         accounts.retain(|&account| {
             self.node.access.allowance(issuer, account, wall_now)
                 == windshare_relay_access::entitlement::Allowance::Stale
@@ -296,7 +360,8 @@ impl Reporter {
             return;
         }
         let result = self.lookup(&accounts).await;
-        schedule.lookup.finish(now_instant, &result);
+        let finished_at = clock.instant();
+        schedule.lookup.finish(finished_at, &result);
         if let Err(error) = result {
             tracing::warn!(
                 event = "entitlement_lookup_failed",
@@ -311,7 +376,7 @@ impl Reporter {
         }
         // Re-arm immediately when a retry was restored or new requests arrived in flight.
         let follow_up = schedule.lookup.poll(
-            now_instant,
+            finished_at,
             schedule.next_status,
             backed_off,
             self.node.usage.lookups.has_pending(),
@@ -322,16 +387,18 @@ impl Reporter {
     async fn flush_due_into_schedule(
         &self,
         schedule: &mut ReportSchedule,
-        now_instant: Instant,
-        wall_now: u64,
+        clock: &impl ReportClock,
     ) {
+        let wall_now = clock.wall_secs();
         match self
-            .flush(FlushMode::Due, wall_now, super::super::now)
+            .flush(FlushMode::Due, wall_now, || {
+                i64::try_from(clock.wall_secs()).unwrap_or(i64::MAX)
+            })
             .await
         {
             Ok(true) if schedule.next_usage.is_none() => {
                 // Only wake idle usage submission; never clobber an active backoff or drain timer.
-                schedule.next_usage = Some(now_instant);
+                schedule.next_usage = Some(clock.instant());
             }
             Ok(_) => {}
             Err(error) => tracing::error!(event = "usage_persist_failed", %error),
@@ -348,36 +415,39 @@ impl Reporter {
         }
     }
 
-    async fn finish_housekeeping(&self, housekeeping_due: bool, wall_now: u64) {
-        if housekeeping_due && let Err(error) = self.prune_quotas(wall_now).await {
+    async fn finish_housekeeping(&self, housekeeping_due: bool, clock: &impl ReportClock) {
+        if housekeeping_due && let Err(error) = self.prune_quotas(clock.wall_secs()).await {
             tracing::warn!(event = "access_quota_prune_failed", %error);
         }
     }
 
-    async fn attempt_usage(&self, schedule: &mut ReportSchedule, now_instant: Instant) -> bool {
+    async fn attempt_usage(
+        &self,
+        schedule: &mut ReportSchedule,
+        clock: &impl ReportClock,
+    ) -> UsageOutcome {
         match self.retry().await {
             Ok(BatchDelivery::Idle) => {
                 schedule.usage_backoff.reset();
                 schedule.next_usage = None;
-                false
+                UsageOutcome::Idle
             }
             Ok(BatchDelivery::Acknowledged { has_more }) => {
+                let finished_at = clock.instant();
                 schedule.usage_backoff.reset();
-                schedule.next_usage = has_more.then(|| now_instant + schedule.drain_interval);
+                schedule.next_usage = has_more.then(|| finished_at + schedule.drain_interval);
                 // Reaching the authority proves connectivity/auth recovered, so wake a
                 // backed-off status heartbeat promptly unless status failed with 4xx rejection.
-                if schedule.status_backoff.is_active()
-                    && schedule.status_backoff.last_failure() != Some(FailureClass::Rejected)
-                {
-                    schedule.next_status = now_instant;
-                }
-                true
+                let wake_status = schedule.status_backoff.is_active()
+                    && schedule.status_backoff.last_failure() != Some(FailureClass::Rejected);
+                UsageOutcome::Delivered { wake_status }
             }
             Err(error) => {
+                let finished_at = clock.instant();
                 let delay = schedule
                     .usage_backoff
                     .record_failure(error.class, error.retry_after);
-                schedule.next_usage = Some(now_instant + delay);
+                schedule.next_usage = Some(finished_at + delay);
                 tracing::warn!(
                     event = "authority_usage_retry",
                     failure_class = error.class.as_str(),
@@ -386,7 +456,7 @@ impl Reporter {
                     retry_in_secs = delay.as_secs(),
                     %error,
                 );
-                false
+                UsageOutcome::Failed
             }
         }
     }
@@ -395,16 +465,26 @@ impl Reporter {
         &self,
         schedule: &mut ReportSchedule,
         signals: &watch::Sender<StatusSignal>,
-        now_instant: Instant,
+        beat_start: Instant,
+        housekeeping_due: bool,
+        clock: &impl ReportClock,
     ) -> bool {
         self.node.usage.take_entitlement_requests();
         schedule.lookup.clear_due();
         match self.refresh().await {
             Ok(refreshed) => {
-                schedule.lookup.status(refreshed.disabled, now_instant);
+                let finished_at = clock.instant();
+                schedule.lookup.status(refreshed.disabled, finished_at);
                 let recovered = schedule.status_backoff.is_active();
                 schedule.status_backoff.reset();
-                schedule.next_status = now_instant + schedule.status_interval;
+                // Keep steady-state status heartbeats phase-aligned with the 60s
+                // housekeeping beat so routine HTTP latency does not drift them apart
+                // and split `flush -> usage -> status` across separate wakeups.
+                schedule.next_status = if recovered && !housekeeping_due {
+                    finished_at + schedule.status_interval
+                } else {
+                    (beat_start + schedule.status_interval).max(finished_at)
+                };
                 let cursor_advanced = schedule
                     .last_acknowledged_seq
                     .is_some_and(|prev| refreshed.acknowledged_seq > prev);
@@ -439,20 +519,21 @@ impl Reporter {
                                 != Some(FailureClass::Rejected)));
                 if wake_usage {
                     schedule.usage_backoff.reset();
-                    schedule.next_usage = Some(now_instant);
+                    schedule.next_usage = Some(finished_at);
                 } else if schedule.usage_waiting_for_cursor {
                     schedule.usage_waiting_for_cursor = false;
                     if schedule.next_usage.is_none() {
-                        schedule.next_usage = Some(now_instant);
+                        schedule.next_usage = Some(finished_at);
                     }
                 }
                 true
             }
             Err(error) => {
+                let finished_at = clock.instant();
                 let delay = schedule
                     .status_backoff
                     .record_failure(error.class, error.retry_after);
-                schedule.next_status = now_instant + delay;
+                schedule.next_status = finished_at + delay;
                 tracing::warn!(
                     event = "authority_status_retry",
                     failure_class = error.class.as_str(),
