@@ -171,3 +171,32 @@ fn preemption_adjust_settles_prior_credit_and_avoids_large_frame_starvation() {
     tracked.charge(MAX_FRAME);
     assert_eq!(tracked.replenish(t3), 2_500);
 }
+
+#[test]
+fn bandwidth_paced_matches_credit_paced_across_caps_and_classes() {
+    use super::Bandwidth;
+    use windshare_relay_access::entitlement::Class;
+
+    let now = Instant::now();
+    for (node_cap, public_cap, expect_public_paced) in [
+        (None, None, false),
+        (Some(EXAMPLE_RATE), None, true),
+        (None, Some(EXAMPLE_RATE), true),
+        (Some(EXAMPLE_RATE), Some(EXAMPLE_RATE / 2), true),
+    ] {
+        let mut bandwidth = Bandwidth::default();
+        bandwidth.node.configure(node_cap, now);
+        bandwidth.public.configure(public_cap, now);
+        let credit = bandwidth.replenish(now);
+        for class in [
+            Class::Owner,
+            Class::Priority,
+            Class::Standard,
+            Class::Lowest,
+        ] {
+            let expected = expect_public_paced && class != Class::Owner;
+            assert_eq!(bandwidth.paced(class), expected);
+            assert_eq!(credit.paced(class), expected);
+        }
+    }
+}

@@ -23,7 +23,19 @@ pub(super) struct Credit {
     paced_public: bool,
 }
 
+const fn is_paced(paced_public: bool, class: Class) -> bool {
+    paced_public && !matches!(class, Class::Owner)
+}
+
 impl Bandwidth {
+    const fn paced_public(&self) -> bool {
+        self.node.capacity().is_some() || self.public.capacity().is_some()
+    }
+
+    pub(super) const fn paced(&self, class: Class) -> bool {
+        is_paced(self.paced_public(), class)
+    }
+
     pub(super) fn observe_wire(
         &mut self,
         wire: &super::preemption::Egress,
@@ -33,8 +45,9 @@ impl Bandwidth {
         self.public.apply_preemption(outcome.pacing, now);
         outcome.transition
     }
+
     pub(super) fn replenish(&mut self, now: Instant) -> Credit {
-        let paced_public = self.node.capacity().is_some() || self.public.capacity().is_some();
+        let paced_public = self.paced_public();
         Credit {
             node: self.node.replenish(now),
             public: self.public.replenish(now),
@@ -50,7 +63,7 @@ impl Bandwidth {
 
 impl Credit {
     pub(super) const fn paced(&self, class: Class) -> bool {
-        self.paced_public && !matches!(class, Class::Owner)
+        is_paced(self.paced_public, class)
     }
 
     pub(super) const fn fits(&self, class: Class, bytes: u64) -> bool {
@@ -105,8 +118,11 @@ impl Bucket {
 }
 
 impl Pacing {
-    pub(super) fn capacity(&self) -> Option<u64> {
-        self.bucket.as_ref().map(|bucket| bucket.bytes_per_second)
+    pub(super) const fn capacity(&self) -> Option<u64> {
+        match &self.bucket {
+            Some(bucket) => Some(bucket.bytes_per_second),
+            None => None,
+        }
     }
 
     pub(super) fn configure(&mut self, bytes_per_second: Option<u64>, now: Instant) -> bool {

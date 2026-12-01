@@ -398,3 +398,157 @@ fn adaptive_preemption_reclaims_low_uplink_through_governor_pacing() {
         drop(state);
     }
 }
+
+#[test]
+fn unpaced_and_owner_handoff_do_not_enqueue_into_scheduler() {
+    const FRAME_BYTES: u64 = 2_048;
+    const BACKLOG_FRAMES: usize = crate::config::SUBMITTED_DATA_FRAMES + 2;
+
+    let start = Instant::now();
+
+    // Uncapped contributing node: public flows are unpaced while owner is idle, so a full
+    // window with unclaimed grants must not re-enqueue the flow into the scheduler.
+    let uncapped = Governor::new(Service::default(), Collector::default());
+    uncapped.publish_capacity(None, None, None, true, || ());
+    let mut state = uncapped.state.lock().unwrap();
+    let uncapped_window = Arc::<WriteWindow>::default();
+    let uncapped_lane = state
+        .register(
+            Key([1; 12], [1; 16], 1),
+            Attribution::Anonymous,
+            Class::Lowest,
+            Arc::default(),
+            Arc::clone(&uncapped_window),
+        )
+        .unwrap();
+    state.offer(
+        uncapped_lane,
+        std::iter::repeat_n(FRAME_BYTES, BACKLOG_FRAMES),
+        start,
+    );
+    let _ = state.grant_pending(None, start, None);
+    assert!(!state.waiting());
+    state.offer(
+        uncapped_lane,
+        std::iter::repeat_n(FRAME_BYTES, BACKLOG_FRAMES),
+        start,
+    );
+    assert!(!state.waiting());
+    for _ in 0..crate::config::SUBMITTED_DATA_FRAMES {
+        assert!(
+            state
+                .take(WriterId::from(uncapped_window.as_ref()))
+                .is_some()
+        );
+    }
+    drop(state);
+
+    // Paced node: Owner flows remain unpaced during handoff, while paced public flows still
+    // retain their scheduler turn across the actor handoff window.
+    let paced = Governor::new(Service::default(), Collector::default());
+    paced.publish_capacity(Some(10_000_000), None, None, false, || ());
+    let mut state = paced.state.lock().unwrap();
+    let owner_window = Arc::<WriteWindow>::default();
+    let owner_lane = state
+        .register(
+            Key([2; 12], [1; 16], 1),
+            Attribution::Credential {
+                principal: [7; 16],
+                credential: [7; 16],
+            },
+            Class::Owner,
+            Arc::default(),
+            Arc::clone(&owner_window),
+        )
+        .unwrap();
+    state.offer(
+        owner_lane,
+        std::iter::repeat_n(FRAME_BYTES, BACKLOG_FRAMES),
+        start,
+    );
+    let _ = state.grant_pending(None, start, None);
+    assert!(!state.waiting());
+    state.offer(
+        owner_lane,
+        std::iter::repeat_n(FRAME_BYTES, BACKLOG_FRAMES),
+        start,
+    );
+    assert!(!state.waiting());
+    for _ in 0..crate::config::SUBMITTED_DATA_FRAMES {
+        assert!(state.take(WriterId::from(owner_window.as_ref())).is_some());
+    }
+
+    let public_lane = state
+        .register(
+            Key([3; 12], [1; 16], 1),
+            Attribution::Anonymous,
+            Class::Lowest,
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+    state.offer(
+        public_lane,
+        std::iter::repeat_n(FRAME_BYTES, BACKLOG_FRAMES),
+        start,
+    );
+    let _ = state.grant_pending(None, start, None);
+    assert!(state.waiting());
+    drop(state);
+}
+
+#[test]
+fn multi_flow_unpaced_handoff_does_not_requeue_shared_window_peers() {
+    const FRAME_BYTES: u64 = 2_048;
+    const SHARED_FLOWS: u8 = 31;
+
+    let governor = Governor::new(Service::default(), Collector::default());
+    governor.publish_capacity(None, None, None, true, || ());
+    let mut state = governor.state.lock().unwrap();
+    let start = Instant::now();
+    let shared_window = Arc::<WriteWindow>::default();
+    let writer = WriterId::from(shared_window.as_ref());
+    let lanes: Vec<_> = (1..=SHARED_FLOWS)
+        .map(|seq| {
+            state
+                .register(
+                    Key([9; 12], [1; 16], u64::from(seq)),
+                    Attribution::Anonymous,
+                    Class::Lowest,
+                    Arc::default(),
+                    Arc::clone(&shared_window),
+                )
+                .unwrap()
+        })
+        .collect();
+
+    // First pass fills SUBMITTED_DATA_FRAMES = 2 slots across the shared window; claiming one
+    // grant leaves one frame in flight and one unclaimed grant (full window, awaiting_actor).
+    for &lane in &lanes {
+        state.offer(lane, std::iter::repeat_n(FRAME_BYTES, 2), start);
+    }
+    let _ = state.grant_pending(Some(writer), start, None);
+    let (first_lane, first_permit) = state.take(writer).expect("first grant");
+    assert!(!state.waiting());
+
+    // Mirror Actor::pump's second Governor::take call: none of the 31 flows should enqueue while
+    // the shared window is still full with an unclaimed grant.
+    for &lane in &lanes {
+        let remaining = if lane == first_lane { 1 } else { 2 };
+        state.offer(lane, std::iter::repeat_n(FRAME_BYTES, remaining), start);
+    }
+    assert!(!state.waiting());
+    let _ = state.grant_pending(Some(writer), start, None);
+    let (second_lane, second_permit) = state.take(writer).expect("second grant");
+    assert_ne!(second_lane, first_lane);
+
+    // Once both permits complete, the shared window becomes writable and serves waiting peers.
+    drop((first_permit, second_permit));
+    for &lane in &lanes {
+        state.offer(lane, std::iter::once(FRAME_BYTES), start);
+    }
+    assert!(state.waiting());
+    let _ = state.grant_pending(Some(writer), start, None);
+    assert!(state.take(writer).is_some());
+    drop(state);
+}

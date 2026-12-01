@@ -164,11 +164,13 @@ impl State {
     fn enqueue(&mut self, id: u64, now: Instant) -> bool {
         let lane = self.lanes.get_mut(&id).expect("live lane");
         let destination = &self.writers[&lane.writer];
+        // Mirror `grant_pending`: only paced lanes hold a scheduler turn during
+        // actor handoff; unpaced and owner lanes compete only when writable.
+        let paced = self.pacing.paced(lane.class);
         if lane.queued
-            || !lane
-                .heads
-                .front()
-                .is_some_and(|&bytes| destination.fits(bytes) || destination.awaiting_actor(now))
+            || !lane.heads.front().is_some_and(|&bytes| {
+                destination.fits(bytes) || (paced && destination.awaiting_actor(now))
+            })
         {
             return false;
         }
