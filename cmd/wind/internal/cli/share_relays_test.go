@@ -229,7 +229,7 @@ func TestShareAndRelaySurfaceStructuredConfigDiagnosticsAndExitCodes(t *testing.
 		if code := app.Run(context.Background(), []string{"relay", "list"}); code != ExitUsage {
 			t.Fatalf("relay list(corrupt) exit=%d, want ExitUsage; stderr=%q", code, stderr.String())
 		}
-		if got := stderr.String(); !strings.Contains(got, corrupt) || !strings.Contains(got, relayconfig.ConfigFileEnvironment) || strings.Contains(got, leakedAccessKey) {
+		if got := stderr.String(); !strings.HasPrefix(got, "relay list: ") || !strings.Contains(got, corrupt) || !strings.Contains(got, relayconfig.ConfigFileEnvironment) || strings.Contains(got, leakedAccessKey) {
 			t.Fatalf("relay list(corrupt) stderr=%q", got)
 		}
 
@@ -238,7 +238,7 @@ func TestShareAndRelaySurfaceStructuredConfigDiagnosticsAndExitCodes(t *testing.
 		if code := app.Run(context.Background(), []string{"relay", "list"}); code != ExitFailure {
 			t.Fatalf("relay list(dir) exit=%d, want ExitFailure; stderr=%q", code, stderr.String())
 		}
-		if got := stderr.String(); !strings.Contains(got, "path must be a regular file") || !strings.Contains(got, relayconfig.ConfigFileEnvironment) {
+		if got := stderr.String(); !strings.HasPrefix(got, "relay list: ") || !strings.Contains(got, "path must be a regular file") || !strings.Contains(got, relayconfig.ConfigFileEnvironment) {
 			t.Fatalf("relay list(dir) stderr=%q", got)
 		}
 
@@ -247,7 +247,7 @@ func TestShareAndRelaySurfaceStructuredConfigDiagnosticsAndExitCodes(t *testing.
 		if code := app.Run(context.Background(), []string{"relay", "list"}); code != ExitUsage {
 			t.Fatalf("relay list(empty env) exit=%d, want ExitUsage; stderr=%q", code, stderr.String())
 		}
-		if got := stderr.String(); !strings.Contains(got, relayconfig.ConfigFileEnvironment+" is set but empty") {
+		if got := stderr.String(); !strings.HasPrefix(got, "relay list: ") || !strings.Contains(got, relayconfig.ConfigFileEnvironment+" is set but empty") {
 			t.Fatalf("relay list(empty env) stderr=%q", got)
 		}
 	})
@@ -283,11 +283,22 @@ func TestShareAndRelaySurfaceStructuredConfigDiagnosticsAndExitCodes(t *testing.
 		if code := app.writeRelaySetupFailure(relayconfig.ErrRelayIdentityChanged); code != ExitFailure {
 			t.Fatalf("ErrRelayIdentityChanged exit=%d, want ExitFailure", code)
 		}
+		if got := stderr.String(); !strings.HasPrefix(got, "relay setup: ") {
+			t.Fatalf("ErrRelayIdentityChanged stderr=%q, want relay setup prefix", got)
+		}
+		stderr.Reset()
 		if code := app.writeRelaySetupFailure(relayconfig.ErrProfileLimitReached); code != ExitFailure {
 			t.Fatalf("ErrProfileLimitReached exit=%d, want ExitFailure", code)
 		}
-		if code := app.writeRelaySetupFailure(relayconfig.ErrInvalidPreference); code != ExitUsage {
+		if got := stderr.String(); !strings.HasPrefix(got, "relay setup: ") {
+			t.Fatalf("ErrProfileLimitReached stderr=%q, want relay setup prefix", got)
+		}
+		stderr.Reset()
+		if code := app.writeRelayPreferenceFailure("mode", relayconfig.ErrInvalidPreference); code != ExitUsage {
 			t.Fatalf("ErrInvalidPreference exit=%d, want ExitUsage", code)
+		}
+		if got := stderr.String(); !strings.HasPrefix(got, "relay mode: ") {
+			t.Fatalf("ErrInvalidPreference stderr=%q, want relay mode prefix", got)
 		}
 	})
 }

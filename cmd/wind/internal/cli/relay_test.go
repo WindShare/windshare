@@ -23,6 +23,7 @@ import (
 
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/engine/relaysetup"
@@ -300,6 +301,9 @@ func TestRelayRemoveDeletesSavedProfileAndRejectsUnknownRelay(t *testing.T) {
 	stderr.Reset()
 	if code := app.Run(t.Context(), []string{"relay", "remove", "https://one.example"}); code != ExitUsage {
 		t.Fatalf("removing missing relay exit=%d, want ExitUsage; stderr=%q", code, stderr.String())
+	}
+	if got := stderr.String(); got != "relay remove: relay is not saved\n" {
+		t.Fatalf("removing missing relay stderr=%q", got)
 	}
 }
 
@@ -579,8 +583,12 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 	if cfg, err := store.Load(); err != nil || !cfg.CommunityEnabled() {
 		t.Fatalf("community on did not persist: enabled=%v err=%v", cfg.CommunityEnabled(), err)
 	}
+	stderr.Reset()
 	if code := app.Run(t.Context(), []string{"relay", "community", "invalid"}); code != ExitUsage {
 		t.Fatalf("relay community invalid exit=%d, want ExitUsage", code)
+	}
+	if got := stderr.String(); got != "relay community: choose on or off for community nodes\n" {
+		t.Fatalf("relay community invalid stderr=%q", got)
 	}
 	if cfg, err := store.Load(); err != nil || !cfg.CommunityEnabled() {
 		t.Fatalf("invalid community edit mutated config: enabled=%v err=%v", cfg.CommunityEnabled(), err)
@@ -779,4 +787,58 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRelayPreferenceFailuresNameTheAction(t *testing.T) {
+	t.Run("validation failures", func(t *testing.T) {
+		for _, tc := range []struct {
+			args       []string
+			wantPrefix string
+		}{
+			{[]string{"relay", "mode", "invalid"}, "relay mode: choose automatic or selected relay mode\n"},
+			{[]string{"relay", "enable", "https://missing.example"}, "relay enable: relay is not saved\n"},
+			{[]string{"relay", "disable", "https://missing.example"}, "relay disable: relay is not saved\n"},
+			{[]string{"relay", "remove", "https://missing.example"}, "relay remove: relay is not saved\n"},
+			{[]string{"relay", "community", "invalid"}, "relay community: choose on or off for community nodes\n"},
+			{[]string{"relay", "frontend", "ftp://not-http.example"}, "relay frontend: invalid frontend URL:"},
+		} {
+			t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+				app, stdout, stderr := newRelayTestApp(t, nil)
+				code := app.Run(t.Context(), tc.args)
+				if code != ExitUsage || stdout.Len() != 0 || !strings.HasPrefix(stderr.String(), tc.wantPrefix) {
+					t.Fatalf("exit=%d stdout=%q stderr=%q, want prefix %q", code, stdout.String(), stderr.String(), tc.wantPrefix)
+				}
+			})
+		}
+	})
+
+	t.Run("unavailable storage", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"relay", "list"},
+			{"relay", "mode", "automatic"},
+		} {
+			t.Run(strings.Join(args, " "), func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				app := &App{Stdout: &stdout, Stderr: &stderr}
+				t.Cleanup(app.closeTerminalOutput)
+				code := app.Run(t.Context(), args)
+				want := "relay " + args[1] + ": relay configuration storage is unavailable\n"
+				if code != ExitFailure || stdout.Len() != 0 || stderr.String() != want {
+					t.Fatalf("exit=%d stdout=%q stderr=%q, want %q", code, stdout.String(), stderr.String(), want)
+				}
+			})
+		}
+	})
+
+	t.Run("default frontend resolution failure", func(t *testing.T) {
+		app, stdout, stderr := newRelayTestApp(t, nil)
+		app.loadNetwork = func() (*networkconfig.Config, error) {
+			return nil, errors.New("network metadata unavailable")
+		}
+		code := app.Run(t.Context(), []string{"relay", "list"})
+		const want = "relay list: network metadata unavailable\n"
+		if code != ExitFailure || stdout.Len() != 0 || stderr.String() != want {
+			t.Fatalf("exit=%d stdout=%q stderr=%q, want %q", code, stdout.String(), stderr.String(), want)
+		}
+	})
 }

@@ -58,6 +58,14 @@ func (app *App) parseRelayPreferenceArgs(args []string) (string, string, int, bo
 	return action, positionals[0], ExitOK, true
 }
 
+func (app *App) writeRelayPreferenceFailure(action string, err error) int {
+	app.writeCompleteLine("relay %s: %v", action, err)
+	if errors.Is(err, relayconfig.ErrInvalidPreference) || relayconfig.IsUsageError(err) {
+		return ExitUsage
+	}
+	return ExitFailure
+}
+
 func (app *App) relayPreferences(ctx context.Context, args []string) int {
 	action, value, code, ready := app.parseRelayPreferenceArgs(args)
 	if !ready {
@@ -65,7 +73,7 @@ func (app *App) relayPreferences(ctx context.Context, args []string) int {
 	}
 	store := app.engineConfig.RelaySetup.Store
 	if store == nil {
-		return app.writeRelaySetupFailure(errors.New("relay configuration storage is unavailable"))
+		return app.writeRelayPreferenceFailure(action, errors.New("relay configuration storage is unavailable"))
 	}
 	var saved relaysetup.Snapshot
 	var err error
@@ -82,11 +90,11 @@ func (app *App) relayPreferences(ctx context.Context, args []string) int {
 		saved, err = store.Update(ctx, func(snapshot *relaysetup.Snapshot) error { return change.Apply(&snapshot.Config) })
 	}
 	if err != nil {
-		return app.writeRelaySetupFailure(err)
+		return app.writeRelayPreferenceFailure(action, err)
 	}
 	frontend, err := app.defaultFrontend()
 	if err != nil {
-		return app.writeRelaySetupFailure(err)
+		return app.writeRelayPreferenceFailure(action, err)
 	}
 	view := saved.Preferences(frontend)
 	app.writeCompleteLine("Relay mode: %s. Share website: %s", view.Mode, view.Frontend)
