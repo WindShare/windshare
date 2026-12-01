@@ -51,3 +51,22 @@ func TestSourceOmissionsCountNounsAgreeWithCounts(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceOmissionsDoesNotUnderflowWhenCountBelowSamples(t *testing.T) {
+	t.Parallel()
+	samples := []catalog.SourceOmission{
+		{Name: "link-a", Reason: catalog.SourceOmissionSymbolicLink},
+		{Name: "link-b", Reason: catalog.SourceOmissionSymbolicLink},
+	}
+	for _, count := range []uint64{0, 1} {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		harness.renderer.RenderSourceOmissions(catalog.SourceOmissions{
+			DirectoryPath: "/src",
+			Count:         count,
+			Samples:       samples,
+		})
+		if output := harness.buffer.String(); strings.Contains(output, "more skipped") {
+			t.Errorf("count=%d emitted unexpected unsampled line:\n%s", count, output)
+		}
+	}
+}

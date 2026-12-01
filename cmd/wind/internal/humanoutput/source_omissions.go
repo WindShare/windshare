@@ -12,7 +12,8 @@ func formatSourceOmissions(summary catalog.SourceOmissions, symbols Symbols) []t
 	for _, sample := range summary.Samples {
 		lines = append(lines, terminalcanvas.Plain("  "+escapedDisplay(sample.Name)+": "+sourceOmissionReason(sample)))
 	}
-	if unsampled := summary.Count - uint64(len(summary.Samples)); unsampled != 0 {
+	if summary.Count > uint64(len(summary.Samples)) {
+		unsampled := summary.Count - uint64(len(summary.Samples))
 		lines = append(lines, terminalcanvas.Plain("  "+exactCountedNoun(unsampled, "more skipped item", "more skipped items")+"; examples above are limited."))
 	}
 	lines = append(lines, terminalcanvas.Plain("  A skipped directory counts as one item; none of its contents are shared. Fix the source and share again to include it."))
