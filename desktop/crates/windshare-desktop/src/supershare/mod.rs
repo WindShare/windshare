@@ -62,7 +62,7 @@ impl EventEmitter<StartSharing> for SuperShare {}
 impl SuperShare {
     pub fn new(window: &Window, preview: bool, cx: &mut Context<Self>) -> Self {
         let storage = if preview {
-            Storage::in_memory()
+            Storage::ephemeral()
         } else {
             Storage::local_install()
         };

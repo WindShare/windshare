@@ -4,9 +4,46 @@ use crate::supershare::{
     state::{Activation, ExpirationCheck, MONTH_DURATION, Plan, State},
 };
 use std::{
-    fs,
+    fs, io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
     time::{Duration, UNIX_EPOCH},
 };
+use tracing_subscriber::fmt::MakeWriter;
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for LogBuffer {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn capture_logs(run: impl FnOnce()) -> String {
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    let bytes = buffer.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
 
 #[test]
 fn long_term_activation_round_trips_every_payment_method() {
@@ -148,10 +185,101 @@ fn month_confirmation_after_long_term_persists_as_long_term() {
 }
 
 #[test]
-fn in_memory_storage_is_a_noop() {
-    let storage = Storage::in_memory();
+fn duplicate_or_masked_invalid_keys_are_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("supershare");
+    let storage = Storage::at(path.clone());
     let now = UNIX_EPOCH + Duration::from_hours(500_000);
-    storage.save(Activation::new(Plan::LongTerm, Payment::Kofi, now));
-    assert_eq!(storage.load(now), None);
-    storage.clear();
+
+    for invalid in [
+        "v1\nplan=month\nplan=long_term\npayment=alipay\nexpires=never\n",
+        "v1\nplan=long_term\nplan=long_term\npayment=alipay\nexpires=never\n",
+        "v1\nplan=invalid\nplan=long_term\npayment=alipay\nexpires=never\n",
+        "v1\nplan=long_term\nplan=invalid\npayment=alipay\nexpires=never\n",
+        "v1\nplan=long_term\npayment=alipay\npayment=kofi\nexpires=never\n",
+        "v1\nplan=long_term\npayment=unknown\npayment=alipay\nexpires=never\n",
+        "v1\nplan=long_term\npayment=alipay\nexpires=never\nexpires=never\n",
+        "v1\nplan=month\npayment=alipay\nexpires=1900000000\nexpires=1900000001\n",
+        "v1\nplan=month\npayment=alipay\nexpires=bad\nexpires=1900000000\n",
+    ] {
+        fs::write(&path, invalid).unwrap();
+        let logs = capture_logs(|| {
+            assert_eq!(
+                storage.load(now),
+                None,
+                "expected rejection for {invalid:?}"
+            );
+        });
+        assert!(
+            logs.contains("supershare.storage_corrupt"),
+            "expected corrupt warning for {invalid:?}, got: {logs}"
+        );
+    }
+}
+
+#[test]
+fn reordered_keys_and_crlf_records_load_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("supershare");
+    let storage = Storage::at(path.clone());
+    let now = UNIX_EPOCH + Duration::from_hours(500_000);
+
+    fs::write(
+        &path,
+        "v1\r\n\r\nexpires=never\r\npayment=kofi\r\nplan=long_term\r\n",
+    )
+    .unwrap();
+    assert_eq!(
+        storage.load(now),
+        Some(Activation::new(Plan::LongTerm, Payment::Kofi, now))
+    );
+}
+
+#[test]
+fn local_dir_resolves_channel_scoped_file_storage() {
+    let base = PathBuf::from("local-data");
+    let storage = Storage::from_local_dir(Some(base.clone()), "release");
+    assert_eq!(
+        storage,
+        Storage::File(
+            base.join("windshare")
+                .join("desktop")
+                .join("release")
+                .join("supershare")
+        )
+    );
+}
+
+#[test]
+fn missing_local_dir_degrades_to_unavailable_with_warnings() {
+    let now = UNIX_EPOCH + Duration::from_hours(500_000);
+    let activation = Activation::new(Plan::LongTerm, Payment::Kofi, now);
+
+    let logs = capture_logs(|| {
+        let storage = Storage::from_local_dir(None, "release");
+        assert_eq!(storage, Storage::Unavailable);
+        assert_eq!(storage.load(now), None);
+        storage.save(activation);
+        storage.clear();
+    });
+
+    assert!(logs.contains("supershare.storage_unavailable"), "{logs}");
+    assert!(logs.contains("channel=\"release\""), "{logs}");
+    assert!(logs.contains("supershare.storage_load_failed"), "{logs}");
+    assert!(logs.contains("supershare.storage_save_failed"), "{logs}");
+    assert!(logs.contains("supershare.storage_clear_failed"), "{logs}");
+    assert!(logs.contains("local_data_dir_unavailable"), "{logs}");
+}
+
+#[test]
+fn ephemeral_storage_is_a_silent_noop() {
+    let now = UNIX_EPOCH + Duration::from_hours(500_000);
+    let logs = capture_logs(|| {
+        let storage = Storage::ephemeral();
+        assert_eq!(storage, Storage::Ephemeral);
+        storage.save(Activation::new(Plan::LongTerm, Payment::Kofi, now));
+        assert_eq!(storage.load(now), None);
+        storage.clear();
+    });
+    assert!(logs.is_empty(), "expected no logs, got: {logs}");
 }

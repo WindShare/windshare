@@ -13,40 +13,71 @@ const FORMAT_VERSION: &str = "v1";
 const APP_DIRECTORY: &str = "windshare";
 const DESKTOP_DIRECTORY: &str = "desktop";
 const STATE_FILE: &str = "supershare";
+const DEFAULT_CHANNEL: &str = "development";
+const KEY_PLAN: &str = "plan";
+const KEY_PAYMENT: &str = "payment";
+const KEY_EXPIRES: &str = "expires";
 const EXPIRES_NEVER: &str = "never";
+const UNAVAILABLE_REASON: &str = "local_data_dir_unavailable";
 
-pub struct Storage {
-    path: Option<PathBuf>,
+#[derive(Debug, PartialEq, Eq)]
+pub enum Storage {
+    // Preview sessions intentionally skip disk persistence while SuperShare holds state in memory.
+    Ephemeral,
+    File(PathBuf),
+    Unavailable,
 }
 
 impl Storage {
-    pub const fn in_memory() -> Self {
-        Self { path: None }
+    pub const fn ephemeral() -> Self {
+        Self::Ephemeral
     }
 
     pub fn local_install() -> Self {
         // Keep SuperShare activation scoped to the local install channel (separate from
         // roaming sharing settings) so development and release installs stay isolated and
         // uninstallation cleanly resets SuperShare without deleting user relay configs.
-        let channel = option_env!("WINDSHARE_INSTALL_CHANNEL").unwrap_or("development");
-        Self {
-            path: dirs::data_local_dir().map(|directory| {
-                directory
-                    .join(APP_DIRECTORY)
-                    .join(DESKTOP_DIRECTORY)
-                    .join(channel)
-                    .join(STATE_FILE)
-            }),
-        }
+        let channel = option_env!("WINDSHARE_INSTALL_CHANNEL").unwrap_or(DEFAULT_CHANNEL);
+        Self::from_local_dir(dirs::data_local_dir(), channel)
+    }
+
+    fn from_local_dir(directory: Option<PathBuf>, channel: &str) -> Self {
+        let Some(directory) = directory else {
+            tracing::warn!(
+                event = "supershare.storage_unavailable",
+                session = std::process::id(),
+                channel,
+                reason = UNAVAILABLE_REASON,
+            );
+            return Self::Unavailable;
+        };
+        Self::File(
+            directory
+                .join(APP_DIRECTORY)
+                .join(DESKTOP_DIRECTORY)
+                .join(channel)
+                .join(STATE_FILE),
+        )
     }
 
     #[cfg(test)]
     pub const fn at(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self::File(path)
     }
 
     pub fn load(&self, now: SystemTime) -> Option<Activation> {
-        let path = self.path.as_deref()?;
+        let path = match self {
+            Self::Ephemeral => return None,
+            Self::Unavailable => {
+                tracing::warn!(
+                    event = "supershare.storage_load_failed",
+                    session = std::process::id(),
+                    reason = UNAVAILABLE_REASON,
+                );
+                return None;
+            }
+            Self::File(path) => path.as_path(),
+        };
         let raw = match fs::read_to_string(path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
@@ -88,8 +119,18 @@ impl Storage {
     }
 
     pub fn save(&self, activation: Activation) {
-        let Some(path) = self.path.as_deref() else {
-            return;
+        let path = match self {
+            Self::Ephemeral => return,
+            Self::Unavailable => {
+                tracing::warn!(
+                    event = "supershare.storage_save_failed",
+                    session = std::process::id(),
+                    plan = activation.plan().code(),
+                    reason = UNAVAILABLE_REASON,
+                );
+                return;
+            }
+            Self::File(path) => path.as_path(),
         };
         match write_atomic(path, &format_activation(activation)) {
             Ok(()) => tracing::info!(
@@ -109,8 +150,17 @@ impl Storage {
     }
 
     pub fn clear(&self) {
-        let Some(path) = self.path.as_deref() else {
-            return;
+        let path = match self {
+            Self::Ephemeral => return,
+            Self::Unavailable => {
+                tracing::warn!(
+                    event = "supershare.storage_clear_failed",
+                    session = std::process::id(),
+                    reason = UNAVAILABLE_REASON,
+                );
+                return;
+            }
+            Self::File(path) => path.as_path(),
         };
         if let Err(error) = fs::remove_file(path)
             && error.kind() != io::ErrorKind::NotFound
@@ -135,7 +185,7 @@ fn format_activation(activation: Activation) -> String {
             .to_string(),
     };
     format!(
-        "{FORMAT_VERSION}\nplan={}\npayment={}\nexpires={expires}\n",
+        "{FORMAT_VERSION}\n{KEY_PLAN}={}\n{KEY_PAYMENT}={}\n{KEY_EXPIRES}={expires}\n",
         activation.plan().code(),
         activation.payment.code(),
     )
@@ -152,9 +202,9 @@ fn parse_activation(raw: &str) -> Option<Activation> {
     for line in lines {
         let (key, value) = line.split_once('=')?;
         match key {
-            "plan" => plan = Plan::parse(value),
-            "payment" => payment = Payment::parse(value),
-            "expires" => expires_raw = Some(value),
+            KEY_PLAN => set_once(&mut plan, Plan::parse(value)?)?,
+            KEY_PAYMENT => set_once(&mut payment, Payment::parse(value)?)?,
+            KEY_EXPIRES => set_once(&mut expires_raw, value)?,
             _ => return None,
         }
     }
@@ -174,6 +224,15 @@ fn parse_activation(raw: &str) -> Option<Activation> {
         entitlement,
         payment,
     })
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
+    // Duplicate keys indicate a malformed or tampered state file rather than an override.
+    if slot.is_some() {
+        return None;
+    }
+    *slot = Some(value);
+    Some(())
 }
 
 fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
