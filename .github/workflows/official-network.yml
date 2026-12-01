@@ -192,12 +192,13 @@ jobs:
         run: |
           set -euo pipefail
           [[ $NODE_HOST =~ ^[a-zA-Z0-9.-]+$ && $NODE_USER =~ ^[a-z_][a-z0-9_-]*$ && $RELEASE_SHA =~ ^[0-9a-f]{40}$ ]]
-          [[ $GITHUB_RUN_ID =~ ^[0-9]+$ && $GITHUB_RUN_ATTEMPT =~ ^[0-9]+$ ]]
           readonly ssh_connect_timeout_secs=10
           readonly ssh_alive_interval_secs=15
           readonly ssh_alive_count_max=3
           readonly scp_max_attempts=3
           readonly scp_retry_delay_secs=5
+          readonly remote_stage_template="/tmp/windshare-web.XXXXXXXX"
+          readonly remote_stage_pattern='^/tmp/windshare-web\.[A-Za-z0-9_-]{8}$'
           ssh_opts=(
             -o BatchMode=yes
             -o StrictHostKeyChecking=yes
@@ -211,28 +212,39 @@ jobs:
           chmod 0600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
           sha256sum -c official-web.sha256
           read -r digest _ < official-web.sha256
-          remote_prefix="/tmp/windshare-web-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          remote_paths=()
+          remote_dir=""
           cleanup_remote() {
-            # Remove partial uploads or failed install archives so /tmp does not accumulate tarballs.
-            if ((${#remote_paths[@]} == 0)); then
+            # Remove the private staging directory (including partial retries) so /tmp stays clean.
+            if [[ -z "$remote_dir" || ! "$remote_dir" =~ $remote_stage_pattern ]]; then
               return
             fi
-            local rm_cmd="rm -f --"
-            local path
-            for path in "${remote_paths[@]}"; do
-              rm_cmd+=" '$path'"
-            done
-            ssh "${ssh_opts[@]}" "$NODE_USER@$NODE_HOST" "$rm_cmd" || true
+            ssh "${ssh_opts[@]}" "$NODE_USER@$NODE_HOST" "rm -rf -- '$remote_dir'" || true
           }
           trap cleanup_remote EXIT
-          # Cross-border SSH transfers can blackhole mid-stream; keepalive bounds stall detection
-          # while per-attempt staging paths keep retries isolated from lingering server writers.
+          # Cross-border SSH transfers can blackhole mid-stream; keepalive bounds stall detection,
+          # a 0700 mktemp staging directory prevents predictable /tmp squatting by other local users,
+          # and per-attempt filenames keep retries isolated from lingering server writers.
           remote=""
           upload_status=0
           for ((attempt = 1; attempt <= scp_max_attempts; attempt++)); do
-            candidate="${remote_prefix}-${attempt}.tar.gz"
-            remote_paths+=("$candidate")
+            if [[ -z "$remote_dir" ]]; then
+              if stage_out="$(ssh "${ssh_opts[@]}" "$NODE_USER@$NODE_HOST" "mktemp -d '$remote_stage_template'")"; then
+                if [[ ! "$stage_out" =~ $remote_stage_pattern ]]; then
+                  printf 'event=mainland_stage_invalid node=%s path=%q\n' "$NODE_ALIAS" "$stage_out" >&2
+                  exit 1
+                fi
+                remote_dir="$stage_out"
+              else
+                upload_status=$?
+                if ((attempt < scp_max_attempts)); then
+                  printf 'event=mainland_upload_retry node=%s stage=mktemp attempt=%d max_attempts=%d exit_code=%d retry_delay_secs=%d\n' \
+                    "$NODE_ALIAS" "$attempt" "$scp_max_attempts" "$upload_status" "$scp_retry_delay_secs" >&2
+                  sleep "$scp_retry_delay_secs"
+                fi
+                continue
+              fi
+            fi
+            candidate="${remote_dir}/attempt-${attempt}.tar.gz"
             if scp "${ssh_opts[@]}" official-web.tar.gz "$NODE_USER@$NODE_HOST:$candidate"; then
               remote="$candidate"
               upload_status=0
@@ -242,7 +254,7 @@ jobs:
               upload_status=$?
             fi
             if ((attempt < scp_max_attempts)); then
-              printf 'event=mainland_upload_retry node=%s attempt=%d max_attempts=%d exit_code=%d retry_delay_secs=%d\n' \
+              printf 'event=mainland_upload_retry node=%s stage=scp attempt=%d max_attempts=%d exit_code=%d retry_delay_secs=%d\n' \
                 "$NODE_ALIAS" "$attempt" "$scp_max_attempts" "$upload_status" "$scp_retry_delay_secs" >&2
               sleep "$scp_retry_delay_secs"
             fi
