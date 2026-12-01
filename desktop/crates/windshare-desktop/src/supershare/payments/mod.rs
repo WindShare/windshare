@@ -1,10 +1,13 @@
 mod artwork;
-mod qr;
+mod code;
 mod view;
 
 use crate::localization::{Language, Text};
 
 const EVM_ADDRESS: &str = "0x5eebb308017317b059b11b00aa90ad2a21feb256";
+pub const ALIPAY_URL: &str = "https://qr.alipay.com/2m614178yyitwgkawcrycfc";
+pub const KOFI_URL: &str = "https://ko-fi.com/windshare";
+pub const KOFI_DISPLAY_URL: &str = "ko-fi.com/windshare";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Coin {
@@ -88,18 +91,29 @@ impl Coin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Payment {
     Alipay,
-    OkxPay,
-    BinancePay,
+    WeChat,
+    Kofi,
     Crypto(Coin),
 }
 
 impl Payment {
+    pub const fn default_for(language: Language) -> Self {
+        match language {
+            Language::SimplifiedChinese => Self::Alipay,
+            Language::English => Self::Kofi,
+        }
+    }
+
     pub const fn label(self, language: Language) -> &'static str {
         match self {
             Self::Alipay => language.text(Text::SuperAlipay),
-            Self::OkxPay => "OKX Pay",
-            Self::BinancePay => "Binance Pay",
+            Self::WeChat => language.text(Text::SuperWeChat),
+            Self::Kofi => "Ko-fi",
             Self::Crypto(_) => language.text(Text::SuperCrypto),
         }
     }
 }
+
+#[cfg(test)]
+#[path = "payments_tests.rs"]
+mod tests;

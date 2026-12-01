@@ -116,7 +116,7 @@ impl SuperShare {
             Action::Checkout if matches!(self.state.page, Page::Offer(_)) => {
                 self.state.page = Page::Checkout {
                     plan: self.state.page.plan(),
-                    payment: Payment::Alipay,
+                    payment: Payment::default_for(language(cx)),
                     confirmation: Confirmation::Ready,
                 };
                 window.focus(&self.primary_focus, cx);
@@ -244,7 +244,8 @@ impl SuperShare {
                 }
                 // Fixed fixtures exercise UI outcomes without inventing an official redemption service.
                 if code == PREVIEW_CODE {
-                    this.state.enable(Plan::LongTerm, Payment::Alipay);
+                    this.state
+                        .enable(Plan::LongTerm, Payment::default_for(language(cx)));
                 } else {
                     this.state.page = Page::Redeem {
                         plan,

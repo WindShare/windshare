@@ -6,7 +6,8 @@ use windshare_ui::{Icon, Theme, VectorArtwork, icon};
 #[derive(Clone, Copy)]
 enum Mark {
     Alipay,
-    Okx,
+    WeChat,
+    Kofi,
     Binance,
     Bitcoin,
     Ethereum,
@@ -16,10 +17,11 @@ enum Mark {
     BitcoinCash,
 }
 
-static MARKS: LazyLock<[VectorArtwork; 9]> = LazyLock::new(|| {
+static MARKS: LazyLock<[VectorArtwork; 10]> = LazyLock::new(|| {
     [
         include_bytes!("../../../assets/payments/icons/alipay.svg").as_slice(),
-        include_bytes!("../../../assets/payments/icons/okx.svg").as_slice(),
+        include_bytes!("../../../assets/payments/icons/wechat.svg").as_slice(),
+        include_bytes!("../../../assets/payments/icons/kofi.svg").as_slice(),
         include_bytes!("../../../assets/payments/icons/binance.svg").as_slice(),
         include_bytes!("../../../assets/payments/icons/bitcoin.svg").as_slice(),
         include_bytes!("../../../assets/payments/icons/ethereum.svg").as_slice(),
@@ -60,8 +62,8 @@ pub(super) fn coin(coin: Coin, side: f32) -> Div {
 pub(super) fn payment(payment: Payment, theme: Theme, side: f32) -> Div {
     match payment {
         Payment::Alipay => mark(Mark::Alipay, side),
-        Payment::OkxPay => mark(Mark::Okx, side),
-        Payment::BinancePay => mark(Mark::Binance, side),
+        Payment::WeChat => mark(Mark::WeChat, side),
+        Payment::Kofi => mark(Mark::Kofi, side),
         Payment::Crypto(_) => div()
             .size(px(side))
             .flex_shrink_0()

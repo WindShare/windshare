@@ -1,4 +1,4 @@
-use super::{Coin, Payment, artwork, qr};
+use super::{Coin, KOFI_DISPLAY_URL, KOFI_URL, Payment, artwork, code};
 use crate::{
     localization::{Text, language},
     supershare::{SuperShare, state::Action},
@@ -29,8 +29,8 @@ impl SuperShare {
             .children(
                 [
                     Payment::Alipay,
-                    Payment::OkxPay,
-                    Payment::BinancePay,
+                    Payment::WeChat,
+                    Payment::Kofi,
                     Payment::Crypto(coin),
                 ]
                 .into_iter()
@@ -63,29 +63,36 @@ impl SuperShare {
     ) -> Div {
         let card = div()
             .w_full()
-            .p(px(24.))
             .rounded(px(20.))
             .border_1()
             .border_color(theme.border())
             .bg(theme.surface().opacity(0.84));
         match payment {
+            // Ko-fi details are short enough to stay beside the QR even at minimum window width,
+            // keeping the primary browser button above the fold without vertical stacking.
+            Payment::Kofi => card.p(px(24.)).child(
+                row()
+                    .gap(px(28.))
+                    .child(code::plate(theme, payment, cx))
+                    .child(Self::kofi_details(theme, busy, cx)),
+            ),
             Payment::Crypto(coin) => column()
                 .gap(px(16.))
                 .child(Self::coin_picker(theme, coin, busy, cx))
                 .child(
-                    card.child(
+                    card.p(px(24.)).child(
                         row()
                             .gap(px(28.))
                             .when(narrow, gpui::Styled::flex_col)
-                            .child(Self::qr_frame(theme, payment))
+                            .child(code::plate(theme, payment, cx))
                             .child(self.wallet_details(theme, coin, cx)),
                     ),
                 ),
-            _ => card.child(
+            _ => card.px(px(24.)).py(px(28.)).child(
                 column()
                     .items_center()
-                    .gap(px(14.))
-                    .child(Self::qr_frame(theme, payment))
+                    .gap(px(16.))
+                    .child(code::plate(theme, payment, cx))
                     .child(
                         row()
                             .gap(px(10.))
@@ -96,14 +103,47 @@ impl SuperShare {
         }
     }
 
-    fn qr_frame(theme: Theme, payment: Payment) -> Div {
-        div()
-            .flex_shrink_0()
-            .rounded(px(12.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(theme.border())
-            .child(qr::code(payment))
+    fn kofi_details(theme: Theme, busy: bool, cx: &Context<Self>) -> Div {
+        let locale = language(cx);
+        column()
+            .flex_1()
+            .min_w_0()
+            .justify_center()
+            .gap(px(20.))
+            .child(
+                row()
+                    .gap(px(12.))
+                    .child(artwork::payment(Payment::Kofi, theme, 40.))
+                    .child(
+                        column()
+                            .gap(px(5.))
+                            .child(theme.heading("Ko-fi", 22.))
+                            .child(
+                                theme
+                                    .label(locale.text(Text::SuperKofiChannel), 13.)
+                                    .text_color(theme.accent_text()),
+                            ),
+                    ),
+            )
+            .child(theme.label(KOFI_DISPLAY_URL, 14.).font_family("Consolas"))
+            .child(
+                row().child(
+                    Button::new("super-open-kofi", locale.text(Text::SuperOpenKofi))
+                        .icon(Icon::Arrow)
+                        .style(ButtonStyle::Tinted(Tone::Mint))
+                        .large()
+                        .disabled(busy)
+                        .on_press(|(), _, cx| {
+                            tracing::info!(
+                                event = "supershare.payment_link_opened",
+                                session = std::process::id(),
+                                payment = ?Payment::Kofi,
+                                url = KOFI_URL,
+                            );
+                            cx.open_url(KOFI_URL);
+                        }),
+                ),
+            )
     }
 
     fn coin_picker(theme: Theme, selected: Coin, busy: bool, cx: &Context<Self>) -> Div {
