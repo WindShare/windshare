@@ -283,3 +283,118 @@ fn uncapped_public_flows_never_stall_behind_another_writers_handoff() {
     assert_eq!(fast_granted, 4);
     drop(state);
 }
+
+#[test]
+fn adaptive_preemption_reclaims_low_uplink_through_governor_pacing() {
+    use std::collections::VecDeque;
+
+    const LINK_BYTES_PER_SECOND: u64 = 1_250_000; // 10 Mbps shared host uplink
+    const LINK_BYTES_PER_TICK: u64 = LINK_BYTES_PER_SECOND * 5 / 1_000;
+
+    for (static_cap, frame_bytes) in [
+        (None, 16 * 1024),
+        (None, MAX_FRAME),
+        (Some(6_250_000), MAX_FRAME),
+    ] {
+        let governor = Governor::new(Service::default(), Collector::default());
+        governor.publish_capacity(None, static_cap, None, true, || ());
+        let mut state = governor.state.lock().unwrap();
+        let start = Instant::now();
+        let window = Arc::<WriteWindow>::default();
+        let writer = WriterId::from(window.as_ref());
+        let public = state
+            .register(
+                Key([4; 12], [1; 16], 1),
+                Attribution::Anonymous,
+                Class::Lowest,
+                Arc::default(),
+                Arc::clone(&window),
+            )
+            .unwrap();
+        let _ = state.pacing.observe_wire(&governor.egress, start);
+
+        let mut in_flight: VecDeque<(u64, WritePermit)> = VecDeque::new();
+        let mut phases = Vec::new();
+        let mut recover_initial_grants = Vec::new();
+        let mut owner_bytes_protected = 0_u64;
+        let mut public_bytes_protected = 0_u64;
+
+        // Run 6 seconds (1200 ticks of 5 ms): baseline contention -> Probe -> Tracking ->
+        // Hold (2 s) -> Restore -> Recover -> Hold, exercising both backoff entry paths.
+        for step in 1..=1_200_u64 {
+            let now = start + Duration::from_millis(step * 5);
+
+            // Emulate 50/50 wire contention when public has frames queued in its socket
+            // write window; any unused share is immediately absorbed by the backlogged owner.
+            let mut public_wire = 0_u64;
+            let mut public_budget = LINK_BYTES_PER_TICK / 2;
+            while public_budget > 0 {
+                let Some((remaining, _)) = in_flight.front_mut() else {
+                    break;
+                };
+                let sent = (*remaining).min(public_budget);
+                *remaining -= sent;
+                public_wire += sent;
+                public_budget -= sent;
+                if *remaining == 0 {
+                    let _ = in_flight.pop_front();
+                }
+            }
+            let owner_wire = LINK_BYTES_PER_TICK - public_wire;
+            governor.record_egress(|| true, owner_wire);
+            governor.record_egress(|| false, public_wire);
+
+            let transition = state.pacing.observe_wire(&governor.egress, now);
+            let entered_recover = transition.is_some_and(|t| t.phase == "recover");
+            if let Some(t) = transition {
+                phases.push((t.previous_phase, t.phase));
+            }
+
+            state.offer(public, std::iter::repeat_n(frame_bytes, 3), now);
+            let _ = state.grant_pending(None, now, None);
+            let mut granted_now = 0_u64;
+            while let Some((_, permit)) = state.take(writer) {
+                granted_now += frame_bytes;
+                in_flight.push_back((frame_bytes, permit));
+            }
+            if entered_recover {
+                recover_initial_grants.push(granted_now);
+            }
+            if step >= 200 {
+                owner_bytes_protected += owner_wire;
+                public_bytes_protected += public_wire;
+            }
+        }
+
+        assert!(
+            phases.contains(&("probe", "tracking")),
+            "cap={static_cap:?} frame={frame_bytes}: probe must succeed on 10 Mbps link, got {phases:?}"
+        );
+        assert!(
+            phases.iter().any(|&(_, phase)| phase == "hold"),
+            "cap={static_cap:?} frame={frame_bytes}: preemption must settle into hold, got {phases:?}"
+        );
+        assert!(
+            phases.contains(&("restore", "recover")),
+            "cap={static_cap:?} frame={frame_bytes}: restore must confirm contention and recover, got {phases:?}"
+        );
+        assert!(
+            recover_initial_grants.iter().all(|&bytes| bytes == 0),
+            "cap={static_cap:?} frame={frame_bytes}: recover must not inject cold-start burst, got {recover_initial_grants:?}"
+        );
+        assert!(
+            !phases.iter().any(|&(_, phase)| phase == "idle"),
+            "cap={static_cap:?} frame={frame_bytes}: active owner must not false-release to idle, got {phases:?}"
+        );
+        assert!(
+            owner_bytes_protected > public_bytes_protected * 2,
+            "cap={static_cap:?} frame={frame_bytes}: owner should reclaim majority of uplink ({owner_bytes_protected} vs {public_bytes_protected})"
+        );
+
+        // Once owner idles, public pacing releases cleanly back to the configured cap.
+        let idle_at = start + Duration::from_millis(1_200 * 5 + 250);
+        let _ = state.pacing.observe_wire(&governor.egress, idle_at);
+        assert_eq!(state.pacing.public.capacity(), static_cap);
+        drop(state);
+    }
+}

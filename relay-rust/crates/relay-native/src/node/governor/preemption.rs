@@ -51,9 +51,40 @@ pub(super) struct Transition {
     pub public_limit: Option<u64>,
 }
 
+/// How preemption asks the public pacer to apply its current ceiling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PublicPacing {
+    /// No public rate cap; clear any active token bucket.
+    Unlimited,
+    /// Entering or re-engaging a backoff (`Ramp`, `Probe`, `Recover`) on an
+    /// active public stream: start with zero credit so neither cold-start burst
+    /// nor surplus credit from an unbinding cap masks the backoff window.
+    Engage(u64),
+    /// Continuing or relaxing an already-governed limit: settle earned credit
+    /// at the prior rate so routine updates neither lose tick credit nor starve
+    /// full-size frames.
+    Adjust(u64),
+}
+
+impl PublicPacing {
+    pub(super) const fn limit(self) -> Option<u64> {
+        match self {
+            Self::Unlimited => None,
+            Self::Engage(rate) | Self::Adjust(rate) => Some(rate),
+        }
+    }
+
+    const fn adjust(limit: Option<u64>) -> Self {
+        match limit {
+            Some(rate) => Self::Adjust(rate),
+            None => Self::Unlimited,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SampleOutcome {
-    pub public_limit: Option<u64>,
+    pub pacing: PublicPacing,
     pub transition: Option<Transition>,
 }
 
@@ -106,16 +137,16 @@ impl HintedPhase {
         }
     }
 
-    fn step(&mut self, cap: Option<u64>, uplink: u64, owner: u64) -> Option<u64> {
+    fn step(&mut self, cap: Option<u64>, uplink: u64, owner: u64) -> PublicPacing {
         let floor = cap.map_or(SIGNAL_FLOOR, |c| SIGNAL_FLOOR.min(c));
         if owner < ACTIVE_RATE {
             *self = Self::Idle;
-            cap
+            PublicPacing::adjust(cap)
         } else if matches!(self, Self::Idle) {
             let effective = cap.map_or(uplink, |c| c.min(uplink));
             let limit = floor.max(effective / RAMP_DIVISOR);
             *self = Self::Ramp { limit };
-            Some(limit)
+            PublicPacing::Engage(limit)
         } else {
             let target = uplink
                 .saturating_sub(owner)
@@ -123,7 +154,7 @@ impl HintedPhase {
                 .max(floor);
             let limit = cap.map_or(target, |c| c.min(target));
             *self = Self::Tracking { limit };
-            Some(limit)
+            PublicPacing::Adjust(limit)
         }
     }
 }
@@ -180,13 +211,13 @@ impl AdaptivePhase {
         }
     }
 
-    fn step(&mut self, cap: Option<u64>, sample: Sample) -> Option<u64> {
+    fn step(&mut self, cap: Option<u64>, sample: Sample) -> PublicPacing {
         if sample.owner < ACTIVE_RATE {
             *self = Self::Idle;
-            return cap;
+            return PublicPacing::adjust(cap);
         }
         match *self {
-            Self::Cooldown { until } if sample.now < until => cap,
+            Self::Cooldown { until } if sample.now < until => PublicPacing::adjust(cap),
             Self::Idle | Self::Cooldown { .. } => self.probe_or_cooldown(cap, sample),
             Self::Probe(probe) => self.evaluate_probe(cap, probe, sample),
             Self::Tracking {
@@ -217,15 +248,15 @@ impl AdaptivePhase {
         }
     }
 
-    fn probe_or_cooldown(&mut self, cap: Option<u64>, sample: Sample) -> Option<u64> {
+    fn probe_or_cooldown(&mut self, cap: Option<u64>, sample: Sample) -> PublicPacing {
         let floor = cap.map_or(SIGNAL_FLOOR, |c| SIGNAL_FLOOR.min(c));
         if sample.public > floor && cap.is_none_or(|c| c > floor) {
-            Some(self.begin_probe(cap, floor, None, sample))
+            PublicPacing::Engage(self.begin_probe(cap, floor, None, sample))
         } else {
             *self = Self::Cooldown {
                 until: sample.now + PROBE_INTERVAL,
             };
-            cap
+            PublicPacing::adjust(cap)
         }
     }
 
@@ -252,13 +283,13 @@ impl AdaptivePhase {
         cap: Option<u64>,
         probe: ProbeState,
         sample: Sample,
-    ) -> Option<u64> {
+    ) -> PublicPacing {
         if probe
             .prior
             .is_some_and(|prior| below_release_threshold(sample.owner, prior.rate))
         {
             *self = Self::Idle;
-            return cap;
+            return PublicPacing::adjust(cap);
         }
         // Keep a reduction only when the owner used a material part of the
         // reclaimed bandwidth. A remote slow writer fails this test.
@@ -272,19 +303,19 @@ impl AdaptivePhase {
                 protected_rate: sample.owner,
                 limit: probe.limit,
             };
-            Some(probe.limit)
+            PublicPacing::Adjust(probe.limit)
         } else if let Some(prior) = probe.prior {
             *self = Self::Hold {
                 until: sample.now + PROBE_INTERVAL,
                 protected_rate: prior.rate,
                 limit: prior.limit,
             };
-            Some(prior.limit)
+            PublicPacing::Adjust(prior.limit)
         } else {
             *self = Self::Cooldown {
                 until: sample.now + PROBE_INTERVAL,
             };
-            cap
+            PublicPacing::adjust(cap)
         }
     }
 
@@ -294,14 +325,14 @@ impl AdaptivePhase {
         current: u64,
         protected_rate: u64,
         sample: Sample,
-    ) -> Option<u64> {
+    ) -> PublicPacing {
         if below_release_threshold(sample.owner, protected_rate) {
             *self = Self::Idle;
-            return cap;
+            return PublicPacing::adjust(cap);
         }
         let floor = cap.map_or(SIGNAL_FLOOR, |c| SIGNAL_FLOOR.min(c));
         if sample.public > floor && current > floor {
-            Some(self.begin_probe(
+            PublicPacing::Engage(self.begin_probe(
                 Some(current),
                 floor,
                 Some(ProtectedLimit {
@@ -316,7 +347,7 @@ impl AdaptivePhase {
                 protected_rate,
                 limit: current,
             };
-            Some(current)
+            PublicPacing::Adjust(current)
         }
     }
 
@@ -328,7 +359,7 @@ impl AdaptivePhase {
         hold_until: Instant,
         remaining_samples: u8,
         sample: Sample,
-    ) -> Option<u64> {
+    ) -> PublicPacing {
         if sample.now >= hold_until {
             if below_release_threshold(sample.owner, protected_rate) {
                 *self = Self::Idle;
@@ -338,7 +369,7 @@ impl AdaptivePhase {
                     retained: current,
                 };
             }
-            return cap;
+            return PublicPacing::adjust(cap);
         }
         if !below_release_threshold(sample.owner, protected_rate) || remaining_samples <= 1 {
             *self = Self::Hold {
@@ -354,7 +385,7 @@ impl AdaptivePhase {
                 limit: current,
             };
         }
-        Some(current)
+        PublicPacing::Adjust(current)
     }
 
     fn evaluate_hold(
@@ -364,18 +395,18 @@ impl AdaptivePhase {
         until: Instant,
         protected_rate: u64,
         sample: Sample,
-    ) -> Option<u64> {
+    ) -> PublicPacing {
         if below_release_threshold(sample.owner, protected_rate) {
             *self = Self::Idle;
-            cap
+            PublicPacing::adjust(cap)
         } else if sample.now < until {
-            Some(current)
+            PublicPacing::Adjust(current)
         } else {
             *self = Self::Restore {
                 owner: sample.owner,
                 retained: current,
             };
-            cap
+            PublicPacing::adjust(cap)
         }
     }
 
@@ -385,7 +416,7 @@ impl AdaptivePhase {
         protected: u64,
         retained: u64,
         sample: Sample,
-    ) -> Option<u64> {
+    ) -> PublicPacing {
         let drop = (protected / RESTORE_DROP_DIVISOR).max(ACTIVE_RATE / 8);
         if sample.owner < protected.saturating_sub(drop) {
             *self = Self::Recover {
@@ -394,12 +425,12 @@ impl AdaptivePhase {
                 remaining_samples: RESTORE_RECOVERY_SAMPLES,
                 limit: retained,
             };
-            Some(retained)
+            PublicPacing::Engage(retained)
         } else {
             *self = Self::Cooldown {
                 until: sample.now + PROBE_INTERVAL,
             };
-            cap
+            PublicPacing::adjust(cap)
         }
     }
 }
@@ -515,7 +546,7 @@ impl Preemption {
     pub fn sample(&mut self, wire: &Egress, now: Instant) -> SampleOutcome {
         if matches!(self.mode, Mode::Disabled) {
             return SampleOutcome {
-                public_limit: None,
+                pacing: PublicPacing::Unlimited,
                 transition: None,
             };
         }
@@ -526,14 +557,14 @@ impl Preemption {
             let _ = wire.drain();
             self.measured = Some(now);
             return SampleOutcome {
-                public_limit: self.mode.current(),
+                pacing: PublicPacing::adjust(self.mode.current()),
                 transition: None,
             };
         };
         let elapsed = now.duration_since(last);
         if elapsed < SAMPLE {
             return SampleOutcome {
-                public_limit: self.mode.current(),
+                pacing: PublicPacing::adjust(self.mode.current()),
                 transition: None,
             };
         }
@@ -547,16 +578,17 @@ impl Preemption {
         let mode = self.mode.mode_name();
         let previous_phase = self.mode.phase_name();
         let previous = self.mode.current();
-        let next = match &mut self.mode {
+        let pacing = match &mut self.mode {
             Mode::Disabled => {
                 return SampleOutcome {
-                    public_limit: None,
+                    pacing: PublicPacing::Unlimited,
                     transition: None,
                 };
             }
             Mode::Hinted { cap, uplink, phase } => phase.step(*cap, *uplink, sample.owner),
             Mode::Adaptive { cap, phase } => phase.step(*cap, sample),
         };
+        let next = pacing.limit();
         let next_phase = self.mode.phase_name();
         // Owner-only transfers with no competing public traffic cycle between
         // idle and cooldown at full cap; suppress that no-op churn so debug
@@ -577,10 +609,7 @@ impl Preemption {
                 previous_limit: previous,
                 public_limit: next,
             });
-        SampleOutcome {
-            public_limit: next,
-            transition,
-        }
+        SampleOutcome { pacing, transition }
     }
 }
 

@@ -117,7 +117,8 @@ async fn tcp_contention_reclaims_capacity_only_while_owner_benefits() {
                 loop {
                     let rate = control
                         .sample(&wire, Instant::now())
-                        .public_limit
+                        .pacing
+                        .limit()
                         .unwrap_or(LINK * 4);
                     cap.store(rate, Ordering::Relaxed);
                     time::sleep(SAMPLE).await;
@@ -164,7 +165,8 @@ fn step(
     public_rate: u64,
 ) -> u64 {
     step_outcome(control, wire, now, owner_rate, public_rate)
-        .public_limit
+        .pacing
+        .limit()
         .expect("preemption enabled")
 }
 
@@ -176,7 +178,7 @@ fn enter_protected_hold(
     initial_owner: u64,
     peak_owner: u64,
 ) -> u64 {
-    assert_eq!(control.sample(wire, *now).public_limit, Some(cap));
+    assert_eq!(control.sample(wire, *now).pacing, PublicPacing::Adjust(cap));
     // Initial probe cuts public to half of cap.
     let probed = step(control, wire, now, initial_owner, cap);
     assert_eq!(probed, cap / 2);
@@ -336,14 +338,17 @@ fn first_sample_and_reconfigure_drain_stale_egress_counters() {
     // Pre-sample bytes recorded before the first window opens must not create a phantom spike.
     wire.record(true, 10_000_000);
     wire.record(false, 10_000_000);
-    assert_eq!(control.sample(&wire, now).public_limit, Some(cap));
+    assert_eq!(control.sample(&wire, now).pacing, PublicPacing::Adjust(cap));
     assert_eq!(step(&mut control, &wire, &mut now, 0, cap), cap);
 
     // Mid-window bytes recorded before reconfigure must not leak into the next window either.
     wire.record(true, 5_000_000);
     wire.record(false, 5_000_000);
     assert!(control.configure(true, Some(cap / 2), None));
-    assert_eq!(control.sample(&wire, now).public_limit, Some(cap / 2));
+    assert_eq!(
+        control.sample(&wire, now).pacing,
+        PublicPacing::Adjust(cap / 2)
+    );
     assert_eq!(step(&mut control, &wire, &mut now, 0, cap / 2), cap / 2);
 }
 
@@ -355,24 +360,30 @@ fn hinted_ramp_clamps_backoff_to_uplink_when_uplink_is_below_cap() {
     // Small uplink below the public cap must still back off to uplink / 4.
     let mut clamped = Preemption::default();
     clamped.configure(true, Some(3_125_000), Some(500_000));
-    assert_eq!(clamped.sample(&wire, now).public_limit, Some(3_125_000));
     assert_eq!(
-        step(&mut clamped, &wire, &mut now, 100_000, 500_000),
-        125_000
+        clamped.sample(&wire, now).pacing,
+        PublicPacing::Adjust(3_125_000)
+    );
+    assert_eq!(
+        step_outcome(&mut clamped, &wire, &mut now, 100_000, 500_000).pacing,
+        PublicPacing::Engage(125_000)
     );
     // Tracking then leaves uplink - owner - 5% margin.
     assert_eq!(
-        step(&mut clamped, &wire, &mut now, 400_000, 125_000),
-        75_000
+        step_outcome(&mut clamped, &wire, &mut now, 400_000, 125_000).pacing,
+        PublicPacing::Adjust(75_000)
     );
 
     // When uplink exceeds cap, Ramp preserves cap / 4.
     let mut uncapped = Preemption::default();
     uncapped.configure(true, Some(1_000_000), Some(4_000_000));
-    assert_eq!(uncapped.sample(&wire, now).public_limit, Some(1_000_000));
     assert_eq!(
-        step(&mut uncapped, &wire, &mut now, 200_000, 1_000_000),
-        250_000
+        uncapped.sample(&wire, now).pacing,
+        PublicPacing::Adjust(1_000_000)
+    );
+    assert_eq!(
+        step_outcome(&mut uncapped, &wire, &mut now, 200_000, 1_000_000).pacing,
+        PublicPacing::Engage(250_000)
     );
 }
 
@@ -383,7 +394,7 @@ fn saturated_owner_rate_does_not_overflow_release_threshold() {
     let wire = Egress::default();
     let mut now = Instant::now();
     control.configure(true, Some(cap), None);
-    assert_eq!(control.sample(&wire, now).public_limit, Some(cap));
+    assert_eq!(control.sample(&wire, now).pacing, PublicPacing::Adjust(cap));
 
     let probed = step(&mut control, &wire, &mut now, 256_000, cap);
     assert_eq!(probed, cap / 2);
@@ -392,13 +403,19 @@ fn saturated_owner_rate_does_not_overflow_release_threshold() {
     wire.record(true, u64::MAX);
     wire.record(false, SIGNAL_FLOOR / 4);
     now += SAMPLE;
-    assert_eq!(control.sample(&wire, now).public_limit, Some(probed));
+    assert_eq!(
+        control.sample(&wire, now).pacing,
+        PublicPacing::Adjust(probed)
+    );
 
     // Evaluating the 2/3 release threshold against u64::MAX must neither overflow nor release.
     wire.record(true, u64::MAX);
     wire.record(false, SIGNAL_FLOOR / 4);
     now += SAMPLE;
-    assert_eq!(control.sample(&wire, now).public_limit, Some(probed));
+    assert_eq!(
+        control.sample(&wire, now).pacing,
+        PublicPacing::Adjust(probed)
+    );
 
     // A genuinely lower rate cleanly triggers release without overflowing.
     assert_eq!(
@@ -420,15 +437,17 @@ fn adaptive_transitions_include_mode_and_rate_preserving_phases_without_idle_chu
 
     // Owner-only traffic with no competing public egress stays silent across idle <-> cooldown.
     let no_public = step_outcome(&mut control, &wire, &mut now, 256_000, 0);
-    assert_eq!(no_public.public_limit, Some(cap));
+    assert_eq!(no_public.pacing, PublicPacing::Adjust(cap));
     assert_eq!(no_public.transition, None);
     let back_idle = step_outcome(&mut control, &wire, &mut now, 0, 0);
-    assert_eq!(back_idle.public_limit, Some(cap));
+    assert_eq!(back_idle.pacing, PublicPacing::Adjust(cap));
     assert_eq!(back_idle.transition, None);
 
     // Probe -> Tracking -> Hold -> Restore -> Recover -> Hold -> Restore -> Cooldown.
     let probe = step_outcome(&mut control, &wire, &mut now, 256_000, cap);
-    let probed = probe.public_limit.unwrap();
+    let PublicPacing::Engage(probed) = probe.pacing else {
+        panic!("expected Probe to engage backoff, got {:?}", probe.pacing);
+    };
     assert_eq!(
         probe.transition,
         Some(Transition {
@@ -485,6 +504,7 @@ fn adaptive_transitions_include_mode_and_rate_preserving_phases_without_idle_chu
     );
 
     let recover = step_outcome(&mut control, &wire, &mut now, 300_000, cap);
+    assert_eq!(recover.pacing, PublicPacing::Engage(probed));
     assert_eq!(
         recover.transition.map(|t| (t.previous_phase, t.phase)),
         Some(("restore", "recover"))
@@ -593,17 +613,17 @@ fn uncapped_adaptive_preemption_probes_measured_public_rate_and_releases_to_unli
     let mut now = Instant::now();
     assert!(control.configure(true, None, None));
     assert_eq!(control.mode_name(), "adaptive");
-    assert_eq!(control.sample(&wire, now).public_limit, None);
+    assert_eq!(control.sample(&wire, now).pacing, PublicPacing::Unlimited);
 
     // Idle owner leaves public bandwidth unlimited even under heavy public load.
     assert_eq!(
-        step_outcome(&mut control, &wire, &mut now, 0, 10_000_000).public_limit,
-        None
+        step_outcome(&mut control, &wire, &mut now, 0, 10_000_000).pacing,
+        PublicPacing::Unlimited
     );
 
     // Contending owner probes half of the measured public rate.
     let probe = step_outcome(&mut control, &wire, &mut now, 4_000_000, 10_000_000);
-    assert_eq!(probe.public_limit, Some(5_000_000));
+    assert_eq!(probe.pacing, PublicPacing::Engage(5_000_000));
     assert_eq!(
         probe.transition,
         Some(Transition {
@@ -617,36 +637,41 @@ fn uncapped_adaptive_preemption_probes_measured_public_rate_and_releases_to_unli
         })
     );
 
-    // Owner gains reclaimed bandwidth -> enters Tracking, then settles into Hold.
+    // Owner gains reclaimed bandwidth -> enters Tracking, then a deeper Probe
+    // engages tighter backoff and falls back to Hold via Adjust when no further gain appears.
     assert_eq!(
-        step_outcome(&mut control, &wire, &mut now, 8_000_000, 5_000_000).public_limit,
-        Some(5_000_000)
+        step_outcome(&mut control, &wire, &mut now, 8_000_000, 5_000_000).pacing,
+        PublicPacing::Adjust(5_000_000)
     );
     assert_eq!(
-        step_outcome(&mut control, &wire, &mut now, 8_000_000, SIGNAL_FLOOR).public_limit,
-        Some(5_000_000)
+        step_outcome(&mut control, &wire, &mut now, 8_000_000, 5_000_000).pacing,
+        PublicPacing::Engage(2_500_000)
+    );
+    assert_eq!(
+        step_outcome(&mut control, &wire, &mut now, 8_000_000, 2_500_000).pacing,
+        PublicPacing::Adjust(5_000_000)
     );
     hold_until_expiry(&mut control, &wire, &mut now, 8_000_000, 5_000_000);
 
     // Hold expiry lifts public bandwidth back to unlimited to test whether contention persists.
     assert_eq!(
-        step_outcome(&mut control, &wire, &mut now, 8_000_000, 5_000_000).public_limit,
-        None
+        step_outcome(&mut control, &wire, &mut now, 8_000_000, 5_000_000).pacing,
+        PublicPacing::Unlimited
     );
     // Owner drop re-engages retained limit; stopping owner restores unlimited public egress.
     assert_eq!(
-        step_outcome(&mut control, &wire, &mut now, 5_000_000, 10_000_000).public_limit,
-        Some(5_000_000)
+        step_outcome(&mut control, &wire, &mut now, 5_000_000, 10_000_000).pacing,
+        PublicPacing::Engage(5_000_000)
     );
     assert_eq!(
-        step_outcome(&mut control, &wire, &mut now, 0, 5_000_000).public_limit,
-        None
+        step_outcome(&mut control, &wire, &mut now, 0, 5_000_000).pacing,
+        PublicPacing::Unlimited
     );
 
     // Disabling preemption with no static cap returns to Disabled.
     assert!(control.configure(false, None, None));
     assert_eq!(control.mode_name(), "disabled");
-    assert_eq!(control.sample(&wire, now).public_limit, None);
+    assert_eq!(control.sample(&wire, now).pacing, PublicPacing::Unlimited);
 }
 
 #[test]
@@ -656,26 +681,26 @@ fn uncapped_hinted_preemption_throttles_during_owner_activity_and_releases_to_un
     let mut now = Instant::now();
     assert!(control.configure(true, None, Some(10_000_000)));
     assert_eq!(control.mode_name(), "hinted");
-    assert_eq!(control.sample(&wire, now).public_limit, None);
+    assert_eq!(control.sample(&wire, now).pacing, PublicPacing::Unlimited);
 
     // Owner idle -> unlimited public egress.
     assert_eq!(
-        step_outcome(&mut control, &wire, &mut now, 0, 9_000_000).public_limit,
-        None
+        step_outcome(&mut control, &wire, &mut now, 0, 9_000_000).pacing,
+        PublicPacing::Unlimited
     );
-    // Owner starts -> Ramp backs off to uplink / 4.
+    // Owner starts -> Ramp engages backoff at uplink / 4.
     assert_eq!(
-        step_outcome(&mut control, &wire, &mut now, 500_000, 9_000_000).public_limit,
-        Some(2_500_000)
+        step_outcome(&mut control, &wire, &mut now, 500_000, 9_000_000).pacing,
+        PublicPacing::Engage(2_500_000)
     );
-    // Tracking leaves uplink - owner - 5% margin.
+    // Tracking adjusts to uplink - owner - 5% margin.
     assert_eq!(
-        step_outcome(&mut control, &wire, &mut now, 7_000_000, 2_500_000).public_limit,
-        Some(2_500_000)
+        step_outcome(&mut control, &wire, &mut now, 7_000_000, 2_500_000).pacing,
+        PublicPacing::Adjust(2_500_000)
     );
     // Owner stops -> returns to unlimited public egress.
     let idle = step_outcome(&mut control, &wire, &mut now, 0, 2_500_000);
-    assert_eq!(idle.public_limit, None);
+    assert_eq!(idle.pacing, PublicPacing::Unlimited);
     assert_eq!(
         idle.transition.map(|t| (
             t.mode,

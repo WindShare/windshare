@@ -1,4 +1,4 @@
-use super::MAX_FRAME;
+use super::{MAX_FRAME, preemption::PublicPacing};
 use std::time::Duration;
 use tokio::time::Instant;
 use windshare_relay_access::entitlement::Class;
@@ -30,7 +30,7 @@ impl Bandwidth {
         now: Instant,
     ) -> Option<super::preemption::Transition> {
         let outcome = self.preemption.sample(wire, now);
-        self.public.configure(outcome.public_limit, now);
+        self.public.apply_preemption(outcome.pacing, now);
         outcome.transition
     }
     pub(super) fn replenish(&mut self, now: Instant) -> Credit {
@@ -83,6 +83,27 @@ struct Bucket {
     updated: Instant,
 }
 
+impl Bucket {
+    fn new(bytes_per_second: u64, credit: u128, now: Instant) -> Self {
+        let burst_limit = FRAME_CREDIT + u128::from(bytes_per_second) * CATCH_UP_WINDOW.as_nanos();
+        Self {
+            bytes_per_second,
+            credit: credit.min(burst_limit),
+            burst_limit,
+            updated: now,
+        }
+    }
+
+    fn settle(&mut self, now: Instant) {
+        let elapsed = now.duration_since(self.updated);
+        let earned = elapsed
+            .as_nanos()
+            .saturating_mul(u128::from(self.bytes_per_second));
+        self.credit = self.credit.saturating_add(earned).min(self.burst_limit);
+        self.updated = now;
+    }
+}
+
 impl Pacing {
     pub(super) fn capacity(&self) -> Option<u64> {
         self.bucket.as_ref().map(|bucket| bucket.bytes_per_second)
@@ -93,16 +114,38 @@ impl Pacing {
             return false;
         }
 
-        self.bucket = bytes_per_second.map(|rate| Bucket {
-            bytes_per_second: rate,
-            // An administrative rate change discards catch-up credit at the old rate.
-            credit: self
+        self.bucket = bytes_per_second.map(|rate| {
+            // Administrative setup grants one full frame on cold start so an
+            // idle node forwards immediately, while rate changes discard
+            // catch-up credit accumulated at the old rate.
+            let credit = self
                 .bucket
                 .as_ref()
-                .map_or(FRAME_CREDIT, |bucket| bucket.credit.min(FRAME_CREDIT)),
-            burst_limit: FRAME_CREDIT + u128::from(rate) * CATCH_UP_WINDOW.as_nanos(),
-            updated: now,
+                .map_or(FRAME_CREDIT, |bucket| bucket.credit.min(FRAME_CREDIT));
+            Bucket::new(rate, credit, now)
         });
+        true
+    }
+
+    pub(super) fn apply_preemption(&mut self, pacing: PublicPacing, now: Instant) -> bool {
+        if pacing.limit() == self.capacity() {
+            return false;
+        }
+
+        self.bucket = match pacing {
+            PublicPacing::Unlimited => None,
+            PublicPacing::Engage(rate) => Some(Bucket::new(rate, 0, now)),
+            PublicPacing::Adjust(rate) => {
+                // Settle credit earned since the last wake at the prior rate
+                // before switching so routine 250 ms adjustments neither drop
+                // tick credit nor starve full-size frames.
+                let credit = self.bucket.as_mut().map_or(0, |bucket| {
+                    bucket.settle(now);
+                    bucket.credit
+                });
+                Some(Bucket::new(rate, credit, now))
+            }
+        };
         true
     }
 
@@ -111,12 +154,7 @@ impl Pacing {
             return u64::MAX;
         };
 
-        let elapsed = now.duration_since(bucket.updated);
-        let earned = elapsed
-            .as_nanos()
-            .saturating_mul(u128::from(bucket.bytes_per_second));
-        bucket.credit = bucket.credit.saturating_add(earned).min(bucket.burst_limit);
-        bucket.updated = now;
+        bucket.settle(now);
         u64::try_from(bucket.credit / CREDIT_PER_BYTE).expect("burst limit fits in bytes")
     }
 

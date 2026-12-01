@@ -1,4 +1,4 @@
-use super::{CATCH_UP_WINDOW, MAX_FRAME, Pacing};
+use super::{CATCH_UP_WINDOW, MAX_FRAME, Pacing, PublicPacing};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -117,4 +117,57 @@ fn public_ceiling_limits_only_public_frames_with_or_without_node_capacity() {
             Some((1, MAX_FRAME))
         );
     }
+}
+
+#[test]
+fn preemption_engage_starts_without_burst_credit_and_still_admits_max_frame() {
+    let now = Instant::now();
+
+    // Uncapped None -> Some backoff starts at zero credit but keeps burst_limit >= MAX_FRAME.
+    let mut uncapped = Pacing::default();
+    assert!(uncapped.apply_preemption(PublicPacing::Engage(8_192), now));
+    assert_eq!(uncapped.replenish(now), 0);
+    assert!(uncapped.replenish(now + Duration::from_secs(9)) >= MAX_FRAME);
+
+    // An unbinding static cap with full burst credit also resets to zero on backoff entry.
+    let mut capped = Pacing::default();
+    assert!(capped.configure(Some(6_250_000), now));
+    let idle = now + Duration::from_secs(1);
+    assert!(capped.replenish(idle) > MAX_FRAME);
+    assert!(capped.apply_preemption(PublicPacing::Engage(300_000), idle));
+    assert_eq!(capped.replenish(idle), 0);
+
+    // Re-applying the same rate is a no-op and preserves earned credit.
+    let after_100ms = idle + Duration::from_millis(100);
+    assert!(!capped.apply_preemption(PublicPacing::Engage(300_000), after_100ms));
+    assert_eq!(capped.replenish(after_100ms), 30_000);
+}
+
+#[test]
+fn preemption_adjust_settles_prior_credit_and_avoids_large_frame_starvation() {
+    let now = Instant::now();
+
+    // High-rate tick credit earned before a 250 ms rate tweak is settled instead of dropped.
+    let mut high_rate = Pacing::default();
+    assert!(high_rate.apply_preemption(PublicPacing::Engage(100_000_000), now));
+    let tick = now + Duration::from_millis(5);
+    assert!(high_rate.apply_preemption(PublicPacing::Adjust(99_000_000), tick));
+    assert_eq!(high_rate.replenish(tick), 500_000);
+
+    // Repeated 250 ms adjustments below MAX_FRAME * 4 B/s accumulate credit until MAX_FRAME fits,
+    // remaining bounded by the bucket's burst_limit.
+    let mut tracked = Pacing::default();
+    assert!(tracked.apply_preemption(PublicPacing::Engage(100_000), now));
+    let t1 = now + Duration::from_millis(250);
+    assert!(tracked.apply_preemption(PublicPacing::Adjust(104_000), t1));
+    assert_eq!(tracked.replenish(t1), 25_000);
+    let t2 = t1 + Duration::from_millis(250);
+    assert!(tracked.apply_preemption(PublicPacing::Adjust(100_000), t2));
+    assert_eq!(tracked.replenish(t2), 51_000);
+    let t3 = t2 + Duration::from_millis(250);
+    assert!(tracked.apply_preemption(PublicPacing::Adjust(104_000), t3));
+    let available = tracked.replenish(t3);
+    assert_eq!(available, MAX_FRAME + 2_500);
+    tracked.charge(MAX_FRAME);
+    assert_eq!(tracked.replenish(t3), 2_500);
 }
