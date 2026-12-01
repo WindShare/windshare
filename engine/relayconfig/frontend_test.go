@@ -3,25 +3,38 @@ package relayconfig
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/urlhost"
 )
 
 func TestFrontendValidationPreservesWebsiteAddress(t *testing.T) {
 	for _, raw := range []string{
 		"https://front.example", "https://front.example/app/", "http://localhost:38384", "http://[::1]:38384",
+		"http://192.0.2.1:8080/app", "https://[2001:db8::1]:8443/app", "https://FRONT.EXAMPLE:0443/app",
+		"http://my_host.local:8080",
 		"https://m\u00fcnchen.de/app", "https://xn--mnchen-3ya.de/app",
 		"https://front.example/\u5206\u4eab", "https://front.example/my%C2%A0app", "https://front.example/app%C2%85",
 	} {
 		if err := ValidateFrontURL(raw); err != nil {
 			t.Fatalf("valid frontend %q: %v", raw, err)
 		}
+		parsed, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse valid frontend %q: %v", raw, err)
+		}
+		if origin, err := urlhost.Origin(parsed); err != nil || origin == "" {
+			t.Fatalf("valid frontend %q did not yield canonical origin: (%q, %v)", raw, origin, err)
+		}
 	}
 	for _, raw := range []string{
 		"", "front.example", "/app", "//front.example", "wss://front.example", "https:///app",
 		"https://\u00ad", "https://a\u200db.com", "https://xn--test.example", "https://\u00fc.com\uff1a8080",
+		"http://[192.0.2.1]:8080", "https://[ws.example]", "https://[fe80::1%25eth0]", "https://[fe80::1%25eth0]:8080",
+		"https://ws%20example.com", "https://ws%25example.com", "https://ws<example>.com", "https://ws]example.com",
 		"https://user:password@front.example", "https://front.example?route=other", "https://front.example?",
 		"https://front.example#key", "https://front.example#", " https://front.example", "https://front.example/has space",
 		"https://front.example:0", "https://front.example:65536", "https://front.example:", "https://front.example:nope",
@@ -93,5 +106,35 @@ func TestFrontendValidationRejectsNELBeforeShareLinksEncodeIt(t *testing.T) {
 	}
 	if published == clean {
 		t.Fatal("U+0085 FrontURL unexpectedly matched the clean share URL")
+	}
+}
+
+func TestFrontendValidationClassifiesHostAndPortReasons(t *testing.T) {
+	for _, test := range []struct {
+		raw        string
+		wantReason FailureReason
+	}{
+		{" https://front.example", ReasonFrontendWhitespace},
+		{"wss://front.example", ReasonFrontendURLFormat},
+		{"https://front.example:0", ReasonFrontendInvalidPort},
+		{"https://front.example:65536", ReasonFrontendInvalidPort},
+		{"https://xn--test.example", ReasonFrontendInvalidHost},
+		{"https://[fe80::1%25eth0]", ReasonFrontendInvalidHost},
+		{"https://[fe80::1%25eth0]:8080", ReasonFrontendInvalidHost},
+		{"https://ws<example>.com", ReasonFrontendInvalidHost},
+		{"https://ws]example.com", ReasonFrontendInvalidHost},
+		{"https://ws%25example.com", ReasonFrontendInvalidHost},
+	} {
+		t.Run(test.raw, func(t *testing.T) {
+			err := ValidateFrontURL(test.raw)
+			if !errors.Is(err, ErrFrontURL) {
+				t.Fatalf("ValidateFrontURL(%q) = %v, want ErrFrontURL", test.raw, err)
+			}
+			desc, ok := DescribeError(err)
+			if !ok || desc.Kind != FailureInvalidFront || desc.Detail().Reason != test.wantReason {
+				t.Fatalf("DescribeError(%q) = (%+v, ok=%v, detail=%+v), want kind=%q reason=%q",
+					test.raw, desc, ok, desc.Detail(), FailureInvalidFront, test.wantReason)
+			}
+		})
 	}
 }

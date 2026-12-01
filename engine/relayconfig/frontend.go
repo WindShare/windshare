@@ -44,19 +44,23 @@ func ValidateFrontURL(raw string) error {
 			reason: ReasonFrontendURLFormat,
 		}
 	}
-	if err := urlhost.Normalize(u); err != nil {
-		return frontURLError{
-			detail: "invalid host",
-			reason: ReasonFrontendInvalidHost,
-		}
-	}
 	if port := u.Port(); port != "" {
-		value, err := strconv.Atoi(port)
-		if err != nil || value <= 0 || value > maximumPort {
+		value, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || value == 0 {
 			return frontURLError{
 				detail: fmt.Sprintf("port must be between 1 and %d", maximumPort),
 				reason: ReasonFrontendInvalidPort,
 			}
+		}
+	}
+	// Require the exact canonical browser origin that Runtime.Plan derives so
+	// admission and community-relay scope never disagree on ASCII hosts or
+	// IPv6 zone literals. Checked after port validation so out-of-range ports
+	// retain ReasonFrontendInvalidPort instead of collapsing into invalid host.
+	if _, err := urlhost.Origin(u); err != nil {
+		return frontURLError{
+			detail: "invalid host",
+			reason: ReasonFrontendInvalidHost,
 		}
 	}
 	return nil

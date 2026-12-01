@@ -125,6 +125,10 @@ func TestPlanRejectsInvalidFrontendBeforeLatchingCommunityOrigin(t *testing.T) {
 		"https://user:pass@ws.example/",
 		"https://ws.example:0/",
 		"https://xn--test.example/",
+		"https://[fe80::1%25eth0]",
+		"https://ws<example>.com",
+		"https://ws]example.com",
+		"https://ws%25example.com",
 	} {
 		if _, err := r.Plan(t.Context(), relayprofile.Plan(nil), invalid); !errors.Is(err, relayconfig.ErrFrontURL) {
 			t.Fatalf("Plan(%q) err = %v, want ErrFrontURL", invalid, err)
