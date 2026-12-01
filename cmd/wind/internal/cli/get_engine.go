@@ -214,20 +214,22 @@ const unknownOutputDirectory = "<original-directory>"
 // commandLinePath renders a directory as one argument that the user's shell
 // passes through unchanged, so a printed recovery command can be pasted as is.
 // Plain paths stay bare. Others are quoted for the platform's shells: POSIX
-// single quotes, or double quotes on Windows, where file names cannot contain
-// '"'. A path with control or invisible characters cannot be pasted safely;
-// it is shown escaped, like the summary's Destination, never raw.
+// single quotes, which expand nothing, or double quotes on Windows. A printed
+// command must never run anything, so paths that no quoting here can paste
+// literally keep the placeholder: control or invisible characters on any
+// platform, and on Windows characters that PowerShell or cmd still expand
+// inside double quotes ('$', '`', '%') or that end the quotes ('"').
 func commandLinePath(path string, windows bool) string {
-	if path == "" {
+	if path == "" || terminalcanvas.EscapeText(path) != path {
 		return unknownOutputDirectory
-	}
-	if terminalcanvas.EscapeText(path) != path {
-		return `"` + terminalcanvas.EscapeText(path) + `"`
 	}
 	if !strings.ContainsFunc(path, func(r rune) bool { return !isPlainCommandPathRune(r, windows) }) {
 		return path
 	}
 	if windows {
+		if strings.ContainsAny(path, "$`%\"") {
+			return unknownOutputDirectory
+		}
 		return `"` + path + `"`
 	}
 	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
