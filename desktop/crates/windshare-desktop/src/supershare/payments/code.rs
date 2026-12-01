@@ -1,11 +1,11 @@
 use super::{ALIPAY_URL, Coin, KOFI_URL, Payment};
-use gpui::{App, Div, Image, ImageFormat, RenderImage, div, img, prelude::*, px, rgb};
+use gpui::{App, Div, Image, ImageFormat, RenderImage, div, img, prelude::*, px};
 use std::sync::{Arc, LazyLock, OnceLock};
 use windshare_ui::{QrCodeImage, Theme};
 
 const CODE_SIDE: f32 = 232.;
 const SQUARE_FRAME_RADIUS: f32 = 14.;
-const CODE_GROUND: u32 = 0xff_ffff;
+const SQUARE_CODE_RADIUS: f32 = SQUARE_FRAME_RADIUS - 1.;
 
 static ALIPAY_QR: LazyLock<QrCodeImage> = LazyLock::new(|| {
     QrCodeImage::encode(ALIPAY_URL).expect("bundled Alipay URL must fit a QR code")
@@ -41,20 +41,22 @@ fn wechat_reward(cx: &App) -> Arc<RenderImage> {
 }
 
 fn square_plate(base: Div, code: &QrCodeImage) -> Div {
-    // GPUI's overflow_hidden clips to a rectangle; round the QR child to match the frame
-    // so its white ground never bleeds outside the border corners on dark surfaces.
+    // GPUI's overflow_hidden clips to the border-inset rectangle, not rounded corners;
+    // match the concentric inner radius so the QR's white ground stays inside the border.
     base.rounded(px(SQUARE_FRAME_RADIUS))
-        .child(code.view(CODE_SIDE).rounded(px(SQUARE_FRAME_RADIUS)))
+        .child(code.view().rounded(px(SQUARE_CODE_RADIUS)))
 }
 
 pub(super) fn plate(theme: Theme, payment: Payment, cx: &App) -> Div {
+    // Omit a white background on the frame itself: GPUI paints background and border in
+    // separate antialiased passes, which would fringe white outside dark rounded borders.
+    // Every payment child fills the border-inset box with its own opaque white ground.
     let base = div()
         .size(px(CODE_SIDE))
         .flex_shrink_0()
         .overflow_hidden()
         .border_1()
-        .border_color(theme.border())
-        .bg(rgb(CODE_GROUND));
+        .border_color(theme.border());
     match payment {
         Payment::Alipay => square_plate(base, &ALIPAY_QR),
         // WeChat's reward code is a circular radial mark, not a square QR code; frame it

@@ -111,34 +111,32 @@ impl QrCodeImage {
             .flat_map(|run| (run.x..run.x + run.width).map(move |x| (x, run.y)))
     }
 
-    pub fn view(&self, side: f32) -> Div {
+    /// Fills its container by default so bordered frames and fractional DPI do not drift;
+    /// standalone callers can set explicit dimensions with `.size(px(...)).flex_shrink_0()`.
+    pub fn view(&self) -> Div {
         let code = self.clone();
-        div()
-            .size(px(side))
-            .flex_shrink_0()
-            .bg(rgb(Self::GROUND))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, _| {
-                        let grid = code.grid(bounds, window.scale_factor());
-                        for run in code.runs.iter() {
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    grid.origin
-                                        + point(
-                                            grid.cell * f32::from(run.x),
-                                            grid.cell * f32::from(run.y),
-                                        ),
-                                    size(grid.cell * f32::from(run.width), grid.cell),
-                                ),
-                                rgb(Self::INK),
-                            ));
-                        }
-                    },
-                )
-                .size_full(),
+        div().size_full().bg(rgb(Self::GROUND)).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let grid = code.grid(bounds, window.scale_factor());
+                    for run in code.runs.iter() {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                grid.origin
+                                    + point(
+                                        grid.cell * f32::from(run.x),
+                                        grid.cell * f32::from(run.y),
+                                    ),
+                                size(grid.cell * f32::from(run.width), grid.cell),
+                            ),
+                            rgb(Self::INK),
+                        ));
+                    }
+                },
             )
+            .size_full(),
+        )
     }
 }
 

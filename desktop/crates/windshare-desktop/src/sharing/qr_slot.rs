@@ -270,7 +270,7 @@ impl Render for SlotView {
                         .absolute()
                         .inset_0()
                         .opacity(presence)
-                        .child(code.view(QR_INLINE_SIDE).rounded(px(QR_CODE_RADIUS))),
+                        .child(code.view().rounded(px(QR_CODE_RADIUS))),
                 )
             })
             .when(self.phase == Phase::Unavailable, |el| {

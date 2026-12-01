@@ -166,11 +166,11 @@ impl Desktop {
                     .map_or_else(
                         || column().child(theme.caption(locale.text(Text::QrUnavailable))),
                         |code| {
-                            column().child(code.view(enlarged_qr_side(
-                                share,
-                                self.browser_trace,
-                                window,
-                            )))
+                            column().child(
+                                code.view()
+                                    .size(px(enlarged_qr_side(share, self.browser_trace, window)))
+                                    .flex_shrink_0(),
+                            )
                         },
                     ),
             )
