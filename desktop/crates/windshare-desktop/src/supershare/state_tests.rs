@@ -1,0 +1,132 @@
+use super::{Activation, Entitlement, ExpirationCheck, MONTH_DURATION, Page, Plan, State};
+use crate::supershare::payments::Payment;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn max_system_time() -> SystemTime {
+    let mut step = Duration::MAX;
+    let mut time = UNIX_EPOCH;
+    while step > Duration::ZERO {
+        if let Some(next) = time.checked_add(step) {
+            time = next;
+        }
+        step /= 2;
+    }
+    time
+}
+
+#[test]
+fn month_after_long_term_preserves_long_term_and_updates_payment() {
+    let start = UNIX_EPOCH + Duration::from_hours(500_000);
+    let mut state = State::default();
+    state.enable(Plan::LongTerm, Payment::Alipay, start);
+
+    let activation = state.enable(
+        Plan::Month,
+        Payment::WeChat,
+        start + Duration::from_hours(10 * 24),
+    );
+
+    assert_eq!(activation.entitlement, Entitlement::LongTerm);
+    assert_eq!(activation.plan(), Plan::LongTerm);
+    assert_eq!(activation.payment, Payment::WeChat);
+    assert!(!state.has_deadline());
+    assert_eq!(state.page, Page::ActivationComplete(Plan::LongTerm));
+
+    state.enter();
+    assert_eq!(
+        state.page,
+        Page::Enabled {
+            plan: Plan::LongTerm,
+            payment: Payment::WeChat,
+        }
+    );
+    assert_eq!(
+        state.check_expiration(start + MONTH_DURATION * 24),
+        ExpirationCheck::NoDeadline
+    );
+    assert!(state.enabled());
+}
+
+#[test]
+fn month_extends_from_remaining_deadline_when_still_active() {
+    let start = UNIX_EPOCH + Duration::from_hours(500_000);
+    let mut state = State::default();
+    state.enable(Plan::Month, Payment::Alipay, start);
+
+    let extended = state.enable(
+        Plan::Month,
+        Payment::Kofi,
+        start + Duration::from_hours(10 * 24),
+    );
+
+    assert_eq!(
+        extended,
+        Activation {
+            entitlement: Entitlement::Month {
+                expires: start + MONTH_DURATION * 2,
+            },
+            payment: Payment::Kofi,
+        }
+    );
+    assert_eq!(state.activation(), Some(extended));
+    assert!(state.has_deadline());
+}
+
+#[test]
+fn month_starts_from_now_when_existing_month_already_expired() {
+    let start = UNIX_EPOCH + Duration::from_hours(500_000);
+    let later = start + MONTH_DURATION + Duration::from_hours(5 * 24);
+    let mut state = State::default();
+    state.enable(Plan::Month, Payment::Alipay, start);
+
+    let renewed = state.enable(Plan::Month, Payment::WeChat, later);
+
+    assert_eq!(
+        renewed.entitlement,
+        Entitlement::Month {
+            expires: later + MONTH_DURATION,
+        }
+    );
+    assert_eq!(state.activation(), Some(renewed));
+}
+
+#[test]
+fn long_term_upgrades_active_month_entitlement() {
+    let start = UNIX_EPOCH + Duration::from_hours(500_000);
+    let mut state = State::default();
+    state.enable(Plan::Month, Payment::Alipay, start);
+
+    let upgraded = state.enable(
+        Plan::LongTerm,
+        Payment::Kofi,
+        start + Duration::from_hours(5 * 24),
+    );
+
+    assert_eq!(upgraded.entitlement, Entitlement::LongTerm);
+    assert!(!state.has_deadline());
+    assert_eq!(state.page, Page::ActivationComplete(Plan::LongTerm));
+}
+
+#[test]
+fn month_overflow_promotes_to_long_term_without_panicking() {
+    let start = UNIX_EPOCH + Duration::from_hours(500_000);
+    let max_time = max_system_time();
+
+    let fresh = Activation::extend(None, Plan::Month, Payment::Alipay, max_time);
+    assert_eq!(fresh.entitlement, Entitlement::LongTerm);
+
+    let near_max = Activation {
+        entitlement: Entitlement::Month {
+            expires: max_time - Duration::from_secs(1),
+        },
+        payment: Payment::Alipay,
+    };
+    let extended = Activation::extend(Some(near_max), Plan::Month, Payment::WeChat, start);
+    assert_eq!(
+        extended,
+        Activation {
+            entitlement: Entitlement::LongTerm,
+            payment: Payment::WeChat,
+        }
+    );
+}

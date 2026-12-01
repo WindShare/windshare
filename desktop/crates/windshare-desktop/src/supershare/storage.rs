@@ -1,6 +1,6 @@
 use super::{
     payments::Payment,
-    state::{Activation, Expiration, Plan},
+    state::{Activation, Entitlement, Plan},
 };
 use std::{
     fs,
@@ -72,7 +72,7 @@ impl Storage {
             tracing::info!(
                 event = "supershare.storage_expired_cleared",
                 session = std::process::id(),
-                plan = activation.plan.code(),
+                plan = activation.plan().code(),
                 ?path,
             );
             self.clear();
@@ -81,7 +81,7 @@ impl Storage {
         tracing::info!(
             event = "supershare.storage_loaded",
             session = std::process::id(),
-            plan = activation.plan.code(),
+            plan = activation.plan().code(),
             ?path,
         );
         Some(activation)
@@ -95,13 +95,13 @@ impl Storage {
             Ok(()) => tracing::info!(
                 event = "supershare.storage_saved",
                 session = std::process::id(),
-                plan = activation.plan.code(),
+                plan = activation.plan().code(),
                 ?path,
             ),
             Err(error) => tracing::warn!(
                 event = "supershare.storage_save_failed",
                 session = std::process::id(),
-                plan = activation.plan.code(),
+                plan = activation.plan().code(),
                 ?path,
                 %error,
             ),
@@ -126,9 +126,9 @@ impl Storage {
 }
 
 fn format_activation(activation: Activation) -> String {
-    let expires = match activation.expires {
-        Expiration::Never => EXPIRES_NEVER.to_owned(),
-        Expiration::At(deadline) => deadline
+    let expires = match activation.entitlement {
+        Entitlement::LongTerm => EXPIRES_NEVER.to_owned(),
+        Entitlement::Month { expires } => expires
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_secs()
@@ -136,7 +136,7 @@ fn format_activation(activation: Activation) -> String {
     };
     format!(
         "{FORMAT_VERSION}\nplan={}\npayment={}\nexpires={expires}\n",
-        activation.plan.code(),
+        activation.plan().code(),
         activation.payment.code(),
     )
 }
@@ -160,18 +160,19 @@ fn parse_activation(raw: &str) -> Option<Activation> {
     }
     let plan = plan?;
     let payment = payment?;
-    let expires = match (plan, expires_raw?) {
-        (Plan::LongTerm, EXPIRES_NEVER) => Expiration::Never,
+    let entitlement = match (plan, expires_raw?) {
+        (Plan::LongTerm, EXPIRES_NEVER) => Entitlement::LongTerm,
         (Plan::Month, seconds) => {
             let secs = seconds.parse::<u64>().ok()?;
-            Expiration::At(UNIX_EPOCH.checked_add(Duration::from_secs(secs))?)
+            Entitlement::Month {
+                expires: UNIX_EPOCH.checked_add(Duration::from_secs(secs))?,
+            }
         }
         _ => return None,
     };
     Some(Activation {
-        plan,
+        entitlement,
         payment,
-        expires,
     })
 }
 

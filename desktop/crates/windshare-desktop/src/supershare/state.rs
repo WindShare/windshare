@@ -75,9 +75,9 @@ pub enum Redemption {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Expiration {
-    Never,
-    At(SystemTime),
+pub enum Entitlement {
+    Month { expires: SystemTime },
+    LongTerm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,31 +87,60 @@ pub enum ExpirationCheck {
     Expired,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Activation {
-    pub plan: Plan,
-    pub payment: Payment,
-    pub expires: Expiration,
-}
-
-impl Activation {
-    pub fn new(plan: Plan, payment: Payment, now: SystemTime) -> Self {
-        let expires = match plan {
-            Plan::Month => Expiration::At(now + MONTH_DURATION),
-            Plan::LongTerm => Expiration::Never,
-        };
-        Self {
-            plan,
-            payment,
-            expires,
+impl Entitlement {
+    pub const fn plan(self) -> Plan {
+        match self {
+            Self::Month { .. } => Plan::Month,
+            Self::LongTerm => Plan::LongTerm,
         }
     }
 
     pub fn is_active(self, now: SystemTime) -> bool {
-        match self.expires {
-            Expiration::Never => true,
-            Expiration::At(deadline) => now < deadline,
+        match self {
+            Self::Month { expires } => now < expires,
+            Self::LongTerm => true,
         }
+    }
+
+    fn extend(existing: Option<Self>, plan: Plan, now: SystemTime) -> Self {
+        let base = match (existing, plan) {
+            (Some(Self::LongTerm), _) | (_, Plan::LongTerm) => return Self::LongTerm,
+            (Some(Self::Month { expires }), Plan::Month) => expires.max(now),
+            (None, Plan::Month) => now,
+        };
+        // Promote to LongTerm rather than panicking if wall-clock addition overflows SystemTime.
+        base.checked_add(MONTH_DURATION)
+            .map_or(Self::LongTerm, |expires| Self::Month { expires })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activation {
+    pub entitlement: Entitlement,
+    pub payment: Payment,
+}
+
+impl Activation {
+    #[cfg(test)]
+    pub fn new(plan: Plan, payment: Payment, now: SystemTime) -> Self {
+        Self::extend(None, plan, payment, now)
+    }
+
+    pub fn extend(existing: Option<Self>, plan: Plan, payment: Payment, now: SystemTime) -> Self {
+        let entitlement =
+            Entitlement::extend(existing.map(|current| current.entitlement), plan, now);
+        Self {
+            entitlement,
+            payment,
+        }
+    }
+
+    pub const fn plan(self) -> Plan {
+        self.entitlement.plan()
+    }
+
+    pub fn is_active(self, now: SystemTime) -> bool {
+        self.entitlement.is_active(now)
     }
 }
 
@@ -134,11 +163,15 @@ impl State {
         self.activation.is_some()
     }
 
+    pub const fn activation(self) -> Option<Activation> {
+        self.activation
+    }
+
     pub const fn has_deadline(self) -> bool {
         matches!(
             self.activation,
             Some(Activation {
-                expires: Expiration::At(_),
+                entitlement: Entitlement::Month { .. },
                 ..
             })
         )
@@ -146,13 +179,13 @@ impl State {
 
     pub fn check_expiration(&mut self, now: SystemTime) -> ExpirationCheck {
         let Some(Activation {
-            expires: Expiration::At(deadline),
+            entitlement: Entitlement::Month { expires },
             ..
         }) = self.activation
         else {
             return ExpirationCheck::NoDeadline;
         };
-        if let Ok(remaining) = deadline.duration_since(now)
+        if let Ok(remaining) = expires.duration_since(now)
             && !remaining.is_zero()
         {
             return ExpirationCheck::Pending { remaining };
@@ -168,15 +201,18 @@ impl State {
     }
 
     pub const fn enter(&mut self) {
-        if let Some(Activation { plan, payment, .. }) = self.activation {
-            self.page = Page::Enabled { plan, payment };
+        if let Some(activation) = self.activation {
+            self.page = Page::Enabled {
+                plan: activation.plan(),
+                payment: activation.payment,
+            };
         }
     }
 
     pub fn enable(&mut self, plan: Plan, payment: Payment, now: SystemTime) -> Activation {
-        let activation = Activation::new(plan, payment, now);
+        let activation = Activation::extend(self.activation, plan, payment, now);
         self.activation = Some(activation);
-        self.page = Page::ActivationComplete(plan);
+        self.page = Page::ActivationComplete(activation.plan());
         activation
     }
 }
@@ -261,3 +297,7 @@ pub enum Action {
     StartSharing,
     ReturnToCheckout,
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;

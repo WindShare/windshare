@@ -108,14 +108,14 @@ fn state_expiration_tracks_current_activation_after_renewal_or_upgrade() {
     let mut state = State::default();
     state.enable(Plan::Month, Payment::Alipay, start);
 
-    // Renewing with a later month plan updates the single source of truth checked on wake.
+    // Renewing while active extends from the remaining deadline rather than resetting to now.
     let renewal = start + Duration::from_hours(24);
     state.enable(Plan::Month, Payment::WeChat, renewal);
     assert!(state.has_deadline());
     assert_eq!(
         state.check_expiration(start + MONTH_DURATION),
         ExpirationCheck::Pending {
-            remaining: Duration::from_hours(24),
+            remaining: MONTH_DURATION,
         }
     );
 
@@ -127,6 +127,24 @@ fn state_expiration_tracks_current_activation_after_renewal_or_upgrade() {
         ExpirationCheck::NoDeadline
     );
     assert!(state.enabled());
+}
+
+#[test]
+fn month_confirmation_after_long_term_persists_as_long_term() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = Storage::at(temp.path().join("supershare"));
+    let start = UNIX_EPOCH + Duration::from_hours(500_000);
+    let mut state = State::default();
+
+    storage.save(state.enable(Plan::LongTerm, Payment::Alipay, start));
+    let saved = state.enable(
+        Plan::Month,
+        Payment::WeChat,
+        start + Duration::from_hours(24),
+    );
+    storage.save(saved);
+
+    assert_eq!(storage.load(start + MONTH_DURATION * 24), Some(saved));
 }
 
 #[test]

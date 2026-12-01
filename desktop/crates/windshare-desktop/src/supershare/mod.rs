@@ -158,7 +158,17 @@ impl SuperShare {
     }
 
     fn activate(&mut self, plan: Plan, payment: Payment, cx: &Context<Self>) {
+        let previous = self.state.activation();
         let activation = self.state.enable(plan, payment, SystemTime::now());
+        tracing::info!(
+            event = "supershare.activated",
+            session = std::process::id(),
+            requested_plan = plan.code(),
+            effective_plan = activation.plan().code(),
+            ?previous,
+            ?activation,
+            preview = self.preview,
+        );
         self.storage.save(activation);
         self.schedule_expiration(cx);
     }
