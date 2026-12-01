@@ -26,7 +26,7 @@ pub use input::{Input, InputEvent};
 pub use primitives::*;
 pub use qr_code::{QrCodeError, QrCodeImage, QrGrid};
 pub use theme::*;
-pub use typography::{FONT, INPUT_FONT_SIZE, INPUT_LINE_HEIGHT, UI_FONT};
+pub use typography::{FONT, INPUT_FONT_SIZE, INPUT_LINE_HEIGHT, MONO_FONT, UI_FONT};
 pub use window_controls::{toggle_window_maximize, window_drag_area};
 
 /// # Panics

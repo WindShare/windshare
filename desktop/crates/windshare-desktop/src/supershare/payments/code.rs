@@ -1,5 +1,5 @@
 use super::{ALIPAY_URL, Coin, KOFI_URL, Payment};
-use gpui::{App, Div, Image, ImageFormat, RenderImage, div, img, prelude::*, px};
+use gpui::{App, Div, Image, ImageFormat, RenderImage, SvgRenderer, div, img, prelude::*, px};
 use std::sync::{Arc, LazyLock, OnceLock};
 use windshare_ui::{QrCodeImage, Theme};
 
@@ -25,17 +25,21 @@ static WALLETS: LazyLock<[(Coin, QrCodeImage); Coin::ALL.len()]> = LazyLock::new
     })
 });
 
+pub(super) fn decode_wechat_reward(svg_renderer: SvgRenderer) -> gpui::Result<Arc<RenderImage>> {
+    Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../../../assets/payments/wechat.png").to_vec(),
+    )
+    .to_image_data(svg_renderer)
+}
+
 fn wechat_reward(cx: &App) -> Arc<RenderImage> {
     WECHAT_REWARD
         .get_or_init(|| {
             // Decode the bundled PNG synchronously once so switching to WeChat paints on frame 0
             // without a blank flash while GPUI's async image loader finishes.
-            Image::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../../assets/payments/wechat.png").to_vec(),
-            )
-            .to_image_data(cx.svg_renderer())
-            .expect("bundled WeChat reward image must be valid PNG")
+            decode_wechat_reward(cx.svg_renderer())
+                .expect("bundled WeChat reward image must be valid PNG")
         })
         .clone()
 }

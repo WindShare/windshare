@@ -5,6 +5,13 @@ pub const FONT: &str = "Manrope";
 pub const UI_FONT: &str = "Microsoft YaHei UI";
 #[cfg(not(target_os = "windows"))]
 pub const UI_FONT: &str = "Noto Sans CJK SC";
+// GPUI matches concrete platform font families rather than CSS generic names like "monospace".
+#[cfg(target_os = "windows")]
+pub const MONO_FONT: &str = "Consolas";
+#[cfg(target_os = "macos")]
+pub const MONO_FONT: &str = "Menlo";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const MONO_FONT: &str = "DejaVu Sans Mono";
 pub const INPUT_FONT_SIZE: f32 = 16.;
 pub const INPUT_LINE_HEIGHT: f32 = 26.;
 

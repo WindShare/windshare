@@ -4,7 +4,7 @@ use crate::{
     supershare::{Copied, SuperShare, state::Action},
 };
 use gpui::{Context, Div, div, prelude::*, px};
-use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, row};
+use windshare_ui::{Button, ButtonStyle, Icon, MONO_FONT, Theme, Tone, column, row};
 
 const MARK_SIDE: f32 = 22.;
 
@@ -123,7 +123,7 @@ impl SuperShare {
                             ),
                     ),
             )
-            .child(theme.label(KOFI_DISPLAY_URL, 14.).font_family("Consolas"))
+            .child(theme.label(KOFI_DISPLAY_URL, 14.).font_family(MONO_FONT))
             .child(
                 row().child(
                     Button::new("super-open-kofi", locale.text(Text::SuperOpenKofi))
@@ -192,7 +192,7 @@ impl SuperShare {
                 column()
                     .gap(px(8.))
                     .child(theme.caption(locale.text(Text::SuperWalletAddress)))
-                    .child(theme.label(wallet.address, 14.).font_family("Consolas")),
+                    .child(theme.label(wallet.address, 14.).font_family(MONO_FONT)),
             )
             .child(
                 row().child(

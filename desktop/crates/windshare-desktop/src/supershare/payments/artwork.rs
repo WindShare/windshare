@@ -3,7 +3,7 @@ use gpui::{Div, div, point, prelude::*, px, size};
 use std::sync::LazyLock;
 use windshare_ui::{Icon, Theme, VectorArtwork, icon};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Mark {
     Alipay,
     WeChat,
@@ -17,21 +17,51 @@ enum Mark {
     BitcoinCash,
 }
 
-static MARKS: LazyLock<[VectorArtwork; 10]> = LazyLock::new(|| {
-    [
-        include_bytes!("../../../assets/payments/icons/alipay.svg").as_slice(),
-        include_bytes!("../../../assets/payments/icons/wechat.svg").as_slice(),
-        include_bytes!("../../../assets/payments/icons/kofi.svg").as_slice(),
-        include_bytes!("../../../assets/payments/icons/binance.svg").as_slice(),
-        include_bytes!("../../../assets/payments/icons/bitcoin.svg").as_slice(),
-        include_bytes!("../../../assets/payments/icons/ethereum.svg").as_slice(),
-        include_bytes!("../../../assets/payments/icons/tether.svg").as_slice(),
-        include_bytes!("../../../assets/payments/icons/solana.svg").as_slice(),
-        include_bytes!("../../../assets/payments/icons/sui.svg").as_slice(),
-        include_bytes!("../../../assets/payments/icons/bitcoincash.svg").as_slice(),
-    ]
-    .map(|source| VectorArtwork::from_svg(source).expect("bundled payment mark must be valid"))
-});
+impl Mark {
+    const ALL: [Self; 10] = [
+        Self::Alipay,
+        Self::WeChat,
+        Self::Kofi,
+        Self::Binance,
+        Self::Bitcoin,
+        Self::Ethereum,
+        Self::Tether,
+        Self::Solana,
+        Self::Sui,
+        Self::BitcoinCash,
+    ];
+
+    const fn svg(self) -> &'static [u8] {
+        match self {
+            Self::Alipay => include_bytes!("../../../assets/payments/icons/alipay.svg"),
+            Self::WeChat => include_bytes!("../../../assets/payments/icons/wechat.svg"),
+            Self::Kofi => include_bytes!("../../../assets/payments/icons/kofi.svg"),
+            Self::Binance => include_bytes!("../../../assets/payments/icons/binance.svg"),
+            Self::Bitcoin => include_bytes!("../../../assets/payments/icons/bitcoin.svg"),
+            Self::Ethereum => include_bytes!("../../../assets/payments/icons/ethereum.svg"),
+            Self::Tether => include_bytes!("../../../assets/payments/icons/tether.svg"),
+            Self::Solana => include_bytes!("../../../assets/payments/icons/solana.svg"),
+            Self::Sui => include_bytes!("../../../assets/payments/icons/sui.svg"),
+            Self::BitcoinCash => include_bytes!("../../../assets/payments/icons/bitcoincash.svg"),
+        }
+    }
+}
+
+pub(super) fn decode_marks() -> gpui::Result<[VectorArtwork; Mark::ALL.len()]> {
+    let mut decoded = Vec::with_capacity(Mark::ALL.len());
+    for mark in Mark::ALL {
+        debug_assert_eq!(mark as usize, decoded.len());
+        let artwork = VectorArtwork::from_svg(mark.svg())
+            .map_err(|error| error.context(format!("invalid bundled payment mark {mark:?}")))?;
+        decoded.push(artwork);
+    }
+    Ok(decoded
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("decoded length matches Mark::ALL")))
+}
+
+static MARKS: LazyLock<[VectorArtwork; Mark::ALL.len()]> =
+    LazyLock::new(|| decode_marks().expect("bundled payment marks must be valid"));
 
 fn mark(mark: Mark, side: f32) -> Div {
     div()
