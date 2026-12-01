@@ -18,12 +18,14 @@ trap 'rm -rf -- ${stage:+"$stage"}' EXIT
 stage=$(mktemp -d "$root/.downloads-stage.XXXXXXXX")
 
 python3 - "$mode" "$root/downloads" "$stage" "$retain_versions" "$@" <<'PY'
+import errno
 import hashlib
 import json
 import os
 import pathlib
 import re
 import shutil
+import stat
 import sys
 
 VERSION_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
@@ -31,29 +33,159 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$")
 CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
 
+COPY_CHUNK_BYTES = 1024 * 1024
+MAX_CHECKSUMS_BYTES = 1024 * 1024
+MAX_ASSET_BYTES = 512 * 1024 * 1024
+MAX_RELEASE_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+MAX_RELEASE_ASSETS = 128
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
 
 def fail(message: str, code: int = 1) -> None:
     print(f"windshare-install-downloads: {message}", file=sys.stderr)
     raise SystemExit(code)
 
 
-def sha256_file(path: pathlib.Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
+def open_directory_no_follow(path: pathlib.Path, label: str, *, error_code: int = 1) -> int:
+    # Pin the directory FD without following a leaf symlink or blocking on a swapped FIFO.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | O_CLOEXEC
+    try:
+        return os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            fail(f"{label} must be a non-symlink directory: {path}", code=error_code)
+        if exc.errno == errno.ENOENT:
+            fail(f"{label} not found: {path}", code=error_code)
+        fail(f"Cannot open {label} {path}: {exc.strerror or exc}", code=error_code)
 
 
-def copy_regular_file(src: pathlib.Path, dst: pathlib.Path) -> None:
-    if src.is_symlink() or not src.is_file():
-        fail(f"Expected regular file: {src.name}")
-    with src.open("rb") as reader, dst.open("wb") as writer:
-        shutil.copyfileobj(reader, writer, length=1024 * 1024)
-    os.chmod(dst, 0o644)
+def open_regular_stream_in_dir(dir_fd: int, filename: str, label: str):
+    # Open relative to the pinned dir_fd without following symlinks or blocking on FIFOs/devices,
+    # then verify the opened handle is a regular file to eliminate stat-then-open TOCTOU races.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | O_CLOEXEC
+    try:
+        fd = os.open(filename, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            fail(f"{label} must not be a symlink: {filename}")
+        if exc.errno == errno.ENOENT:
+            fail(f"Missing {label}: {filename}")
+        fail(f"Cannot open {label} {filename}: {exc.strerror or exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"Expected regular file for {label}: {filename}")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _stream_regular_in_dir(
+    dir_fd: int,
+    filename: str,
+    *,
+    label: str,
+    max_file_bytes: int,
+    max_remaining_total_bytes: int | None = None,
+    dst: pathlib.Path | None = None,
+) -> tuple[str, int]:
+    with open_regular_stream_in_dir(dir_fd, filename, label) as reader:
+        file_size = os.fstat(reader.fileno()).st_size
+        if file_size > max_file_bytes:
+            fail(f"{label} exceeds maximum size ({max_file_bytes} bytes): {filename}")
+        if max_remaining_total_bytes is not None and file_size > max_remaining_total_bytes:
+            fail(f"Release exceeds maximum total size ({MAX_RELEASE_TOTAL_BYTES} bytes) at {filename}")
+
+        effective_limit = (
+            min(max_file_bytes, max_remaining_total_bytes)
+            if max_remaining_total_bytes is not None
+            else max_file_bytes
+        )
+        digest = hashlib.sha256()
+        total = 0
+
+        writer = None
+        if dst is not None:
+            dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | O_CLOEXEC
+            dst_fd = os.open(dst, dst_flags, 0o644)
+            try:
+                writer = os.fdopen(dst_fd, "wb")
+            except BaseException:
+                os.close(dst_fd)
+                raise
+
+        try:
+            while True:
+                remaining = effective_limit - total
+                chunk = reader.read(min(COPY_CHUNK_BYTES, remaining + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_file_bytes:
+                    fail(f"{label} exceeds maximum size ({max_file_bytes} bytes): {filename}")
+                if max_remaining_total_bytes is not None and total > max_remaining_total_bytes:
+                    fail(f"Release exceeds maximum total size ({MAX_RELEASE_TOTAL_BYTES} bytes) at {filename}")
+                digest.update(chunk)
+                if writer is not None:
+                    writer.write(chunk)
+            if writer is not None:
+                # Apply mode on the open handle so root's umask cannot make published assets unreadable.
+                os.fchmod(writer.fileno(), 0o644)
+        finally:
+            if writer is not None:
+                writer.close()
+
+        return digest.hexdigest(), total
+
+
+def copy_and_hash_regular_in_dir(
+    dir_fd: int,
+    filename: str,
+    dst: pathlib.Path,
+    *,
+    label: str,
+    max_file_bytes: int,
+    max_remaining_total_bytes: int | None = None,
+) -> tuple[str, int]:
+    return _stream_regular_in_dir(
+        dir_fd,
+        filename,
+        label=label,
+        max_file_bytes=max_file_bytes,
+        max_remaining_total_bytes=max_remaining_total_bytes,
+        dst=dst,
+    )
+
+
+def hash_regular_in_dir(
+    dir_fd: int,
+    filename: str,
+    *,
+    label: str,
+    max_file_bytes: int,
+    max_remaining_total_bytes: int | None = None,
+) -> tuple[str, int]:
+    return _stream_regular_in_dir(
+        dir_fd,
+        filename,
+        label=label,
+        max_file_bytes=max_file_bytes,
+        max_remaining_total_bytes=max_remaining_total_bytes,
+    )
+
+
+def read_bounded_text_in_dir(dir_fd: int, filename: str, *, label: str, max_bytes: int) -> str:
+    with open_regular_stream_in_dir(dir_fd, filename, label) as reader:
+        if os.fstat(reader.fileno()).st_size > max_bytes:
+            fail(f"{label} exceeds maximum size ({max_bytes} bytes): {filename}")
+        data = reader.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            fail(f"{label} exceeds maximum size ({max_bytes} bytes): {filename}")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        fail(f"{label} is not valid UTF-8: {filename}")
 
 
 def parse_client_checksums(version: str, text: str) -> dict[str, str]:
@@ -79,6 +211,8 @@ def parse_client_checksums(version: str, text: str) -> dict[str, str]:
         if filename == source_bundle:
             continue
         if filename.startswith(cli_prefix) or filename.startswith(desktop_prefix):
+            if len(client_entries) >= MAX_RELEASE_ASSETS:
+                fail(f"Too many client download entries in SHA256SUMS (max {MAX_RELEASE_ASSETS})")
             client_entries[filename] = digest
     if not client_entries:
         fail(f"No client download entries found in SHA256SUMS for {version}")
@@ -153,29 +287,48 @@ def run_install(downloads_dir: pathlib.Path, stage_root: pathlib.Path, retain: i
         fail(f"Invalid release version: {version}", code=2)
     if not SHA256_RE.match(expected_sums_sha):
         fail("Invalid SHA256SUMS digest", code=2)
-    src_dir = pathlib.Path(stage_dir_arg)
-    if src_dir.is_symlink() or not src_dir.is_dir():
-        fail(f"Staging directory not found: {stage_dir_arg}", code=2)
 
-    staged_version = stage_root / version
-    staged_version.mkdir(mode=0o755)
-    os.chmod(staged_version, 0o755)
+    src_dir_fd = open_directory_no_follow(pathlib.Path(stage_dir_arg), "Staging directory", error_code=2)
+    try:
+        staged_version = stage_root / version
+        staged_version.mkdir(mode=0o755)
+        os.chmod(staged_version, 0o755)
 
-    # Copy SHA256SUMS into the root-owned staging directory first and verify its
-    # digest there so an unprivileged uploader cannot swap files after verification.
-    staged_sums = staged_version / "SHA256SUMS"
-    copy_regular_file(src_dir / "SHA256SUMS", staged_sums)
-    actual_sums_sha = sha256_file(staged_sums)
-    if actual_sums_sha != expected_sums_sha:
-        fail(f"SHA256SUMS checksum mismatch (expected {expected_sums_sha}, got {actual_sums_sha})")
+        # Copy SHA256SUMS and every asset through the pinned dir_fd while hashing in a single
+        # bounded pass so an unprivileged uploader cannot swap files during or after verification.
+        staged_sums = staged_version / "SHA256SUMS"
+        actual_sums_sha, _ = copy_and_hash_regular_in_dir(
+            src_dir_fd,
+            "SHA256SUMS",
+            staged_sums,
+            label="SHA256SUMS",
+            max_file_bytes=MAX_CHECKSUMS_BYTES,
+        )
+        if actual_sums_sha != expected_sums_sha:
+            fail(f"SHA256SUMS checksum mismatch (expected {expected_sums_sha}, got {actual_sums_sha})")
 
-    client_checksums = parse_client_checksums(version, staged_sums.read_text(encoding="utf-8"))
-    for filename, expected_sha in sorted(client_checksums.items()):
-        staged_asset = staged_version / filename
-        copy_regular_file(src_dir / filename, staged_asset)
-        actual_sha = sha256_file(staged_asset)
-        if actual_sha != expected_sha:
-            fail(f"Asset checksum mismatch for {filename} (expected {expected_sha}, got {actual_sha})")
+        try:
+            sums_text = staged_sums.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            fail("SHA256SUMS is not valid UTF-8")
+        client_checksums = parse_client_checksums(version, sums_text)
+
+        total_bytes = 0
+        for filename, expected_sha in sorted(client_checksums.items()):
+            staged_asset = staged_version / filename
+            actual_sha, copied = copy_and_hash_regular_in_dir(
+                src_dir_fd,
+                filename,
+                staged_asset,
+                label="Asset",
+                max_file_bytes=MAX_ASSET_BYTES,
+                max_remaining_total_bytes=MAX_RELEASE_TOTAL_BYTES - total_bytes,
+            )
+            total_bytes += copied
+            if actual_sha != expected_sha:
+                fail(f"Asset checksum mismatch for {filename} (expected {expected_sha}, got {actual_sha})")
+    finally:
+        os.close(src_dir_fd)
 
     target_dir = downloads_dir / version
     publish_version_dir(staged_version, target_dir, stage_root)
@@ -195,34 +348,51 @@ def run_activate(downloads_dir: pathlib.Path, stage_root: pathlib.Path, args: li
     if not VERSION_RE.match(version):
         fail(f"Invalid release version: {version}", code=2)
     target_dir = downloads_dir / version
-    if target_dir.is_symlink() or not target_dir.is_dir():
-        fail(f"Retained version not found: {version}")
-    sums_path = target_dir / "SHA256SUMS"
-    if sums_path.is_symlink() or not sums_path.is_file():
-        fail(f"Retained version missing SHA256SUMS: {version}")
-    client_checksums = parse_client_checksums(version, sums_path.read_text(encoding="utf-8"))
-    for filename, expected_sha in sorted(client_checksums.items()):
-        asset_path = target_dir / filename
-        if asset_path.is_symlink() or not asset_path.is_file():
-            fail(f"Retained version missing asset {filename}")
-        actual_sha = sha256_file(asset_path)
-        if actual_sha != expected_sha:
-            fail(f"Retained asset checksum mismatch for {filename}")
+    target_dir_fd = open_directory_no_follow(target_dir, f"Retained version {version}", error_code=1)
+    try:
+        sums_text = read_bounded_text_in_dir(
+            target_dir_fd,
+            "SHA256SUMS",
+            label="Retained SHA256SUMS",
+            max_bytes=MAX_CHECKSUMS_BYTES,
+        )
+        client_checksums = parse_client_checksums(version, sums_text)
+        total_bytes = 0
+        for filename, expected_sha in sorted(client_checksums.items()):
+            actual_sha, size = hash_regular_in_dir(
+                target_dir_fd,
+                filename,
+                label="Retained asset",
+                max_file_bytes=MAX_ASSET_BYTES,
+                max_remaining_total_bytes=MAX_RELEASE_TOTAL_BYTES - total_bytes,
+            )
+            total_bytes += size
+            if actual_sha != expected_sha:
+                fail(f"Retained asset checksum mismatch for {filename}")
+    finally:
+        os.close(target_dir_fd)
     os.utime(target_dir, None)
     publish_pointers(downloads_dir, stage_root, version, list(client_checksums.keys()))
     print(f"event=downloads_activated version={version} assets={len(client_checksums)}")
 
 
-mode = sys.argv[1]
-downloads_dir = pathlib.Path(sys.argv[2]).resolve()
-stage_root = pathlib.Path(sys.argv[3]).resolve()
-retain = int(sys.argv[4])
-extra_args = sys.argv[5:]
+def main(argv: list[str]) -> None:
+    if len(argv) < 4:
+        fail("Expected <mode> <downloads_dir> <stage_root> <retain> [args...]", code=2)
+    mode = argv[0]
+    downloads_dir = pathlib.Path(argv[1]).resolve()
+    stage_root = pathlib.Path(argv[2]).resolve()
+    retain = int(argv[3])
+    extra_args = argv[4:]
 
-if mode == "install":
-    run_install(downloads_dir, stage_root, retain, extra_args)
-elif mode == "activate":
-    run_activate(downloads_dir, stage_root, extra_args)
-else:
-    fail(f"Unknown command: {mode}", code=2)
+    if mode == "install":
+        run_install(downloads_dir, stage_root, retain, extra_args)
+    elif mode == "activate":
+        run_activate(downloads_dir, stage_root, extra_args)
+    else:
+        fail(f"Unknown command: {mode}", code=2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
 PY

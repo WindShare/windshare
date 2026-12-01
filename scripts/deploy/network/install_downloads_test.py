@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -33,7 +35,14 @@ def run_engine(mode: str, downloads_dir: Path, stage_dir: Path, retain: int, *ar
         check=False,
         capture_output=True,
         text=True,
+        timeout=10,
     )
+
+
+def load_module_namespace() -> dict[str, object]:
+    namespace: dict[str, object] = {"__name__": "windshare_install_downloads_test"}
+    exec(compile(PYTHON_BLOCK, str(INSTALL_SCRIPT), "exec"), namespace)
+    return namespace
 
 
 def build_stage_bundle(
@@ -55,6 +64,7 @@ def build_stage_bundle(
     return sha256_bytes(sums_bytes)
 
 
+@unittest.skipUnless(os.name == "posix", "Host installer targets Linux/POSIX fd APIs")
 class InstallDownloadsTests(unittest.TestCase):
     def test_installs_verifies_retains_prunes_and_activates_rollback(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,6 +168,150 @@ class InstallDownloadsTests(unittest.TestCase):
             rb_fail = run_engine("activate", downloads, rb_stage, 3, "v0.1.8")
             self.assertNotEqual(rb_fail.returncode, 0)
             self.assertIn("Retained asset checksum mismatch", rb_fail.stderr)
+
+    def test_rejects_symlinks_and_non_regular_files_without_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads = root / "downloads"
+            downloads.mkdir()
+
+            # Symlinked staging directory is rejected via O_DIRECTORY | O_NOFOLLOW.
+            real_stage_in = root / "real-in"
+            sums_sha = build_stage_bundle(real_stage_in, "v0.1.9", {"windshare-v0.1.9-linux-amd64.tar.gz": b"ok"})
+            sym_stage_in = root / "sym-in"
+            os.symlink(real_stage_in, sym_stage_in)
+            stage_dir = root / "stage-sym-dir"
+            stage_dir.mkdir()
+            res_sym_dir = run_engine("install", downloads, stage_dir, 3, "v0.1.9", str(sym_stage_in), sums_sha)
+            self.assertEqual(res_sym_dir.returncode, 2)
+            self.assertIn("must be a non-symlink directory", res_sym_dir.stderr)
+
+            # FIFO passed as staging directory fails immediately instead of blocking.
+            fifo_dir = root / "fifo-as-dir"
+            os.mkfifo(fifo_dir)
+            stage_fifo_dir = root / "stage-fifo-dir"
+            stage_fifo_dir.mkdir()
+            res_fifo_dir = run_engine("install", downloads, stage_fifo_dir, 3, "v0.1.9", str(fifo_dir), sums_sha)
+            self.assertEqual(res_fifo_dir.returncode, 2)
+            self.assertIn("must be a non-symlink directory", res_fifo_dir.stderr)
+
+            # Symlinked asset (even with a matching digest in SHA256SUMS) is rejected via dir_fd + O_NOFOLLOW.
+            secret_file = root / "secret.txt"
+            secret_file.write_bytes(b"root-secret-material")
+            sym_asset_in = root / "sym-asset-in"
+            sym_asset_in.mkdir()
+            asset_name = "windshare-v0.1.9-linux-amd64.tar.gz"
+            os.symlink(secret_file, sym_asset_in / asset_name)
+            sums_bytes = f"{sha256_bytes(b'root-secret-material')}  {asset_name}\n".encode("utf-8")
+            (sym_asset_in / "SHA256SUMS").write_bytes(sums_bytes)
+            stage_sym_asset = root / "stage-sym-asset"
+            stage_sym_asset.mkdir()
+            res_sym_asset = run_engine(
+                "install", downloads, stage_sym_asset, 3, "v0.1.9", str(sym_asset_in), sha256_bytes(sums_bytes)
+            )
+            self.assertEqual(res_sym_asset.returncode, 1)
+            self.assertIn("must not be a symlink", res_sym_asset.stderr)
+            self.assertFalse((downloads / "v0.1.9").exists())
+
+            # Unopened FIFO in place of an asset fails immediately via O_NONBLOCK + fstat(S_ISREG).
+            fifo_asset_in = root / "fifo-asset-in"
+            fifo_asset_in.mkdir()
+            os.mkfifo(fifo_asset_in / asset_name)
+            (fifo_asset_in / "SHA256SUMS").write_bytes(sums_bytes)
+            stage_fifo_asset = root / "stage-fifo-asset"
+            stage_fifo_asset.mkdir()
+            res_fifo_asset = run_engine(
+                "install", downloads, stage_fifo_asset, 3, "v0.1.9", str(fifo_asset_in), sha256_bytes(sums_bytes)
+            )
+            self.assertEqual(res_fifo_asset.returncode, 1)
+            self.assertIn("Expected regular file", res_fifo_asset.stderr)
+
+            # Unopened FIFO in place of SHA256SUMS also fails immediately.
+            fifo_sums_in = root / "fifo-sums-in"
+            fifo_sums_in.mkdir()
+            os.mkfifo(fifo_sums_in / "SHA256SUMS")
+            stage_fifo_sums = root / "stage-fifo-sums"
+            stage_fifo_sums.mkdir()
+            res_fifo_sums = run_engine(
+                "install", downloads, stage_fifo_sums, 3, "v0.1.9", str(fifo_sums_in), "0" * 64
+            )
+            self.assertEqual(res_fifo_sums.returncode, 1)
+            self.assertIn("Expected regular file", res_fifo_sums.stderr)
+
+    def test_enforces_checksums_asset_and_release_size_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads = root / "downloads"
+            downloads.mkdir()
+
+            # Production MAX_CHECKSUMS_BYTES rejects an oversized sparse SHA256SUMS immediately.
+            big_sums_in = root / "big-sums-in"
+            big_sums_in.mkdir()
+            with (big_sums_in / "SHA256SUMS").open("wb") as handle:
+                handle.truncate(1024 * 1024 + 1)
+            stage_big_sums = root / "stage-big-sums"
+            stage_big_sums.mkdir()
+            res_big_sums = run_engine("install", downloads, stage_big_sums, 3, "v0.1.9", str(big_sums_in), "0" * 64)
+            self.assertEqual(res_big_sums.returncode, 1)
+            self.assertIn("SHA256SUMS exceeds maximum size", res_big_sums.stderr)
+
+            # Production MAX_ASSET_BYTES rejects an oversized sparse asset immediately without writing it out.
+            big_asset_in = root / "big-asset-in"
+            big_asset_in.mkdir()
+            asset_name = "windshare-v0.1.9-linux-amd64.tar.gz"
+            with (big_asset_in / asset_name).open("wb") as handle:
+                handle.truncate(512 * 1024 * 1024 + 1)
+            sums_bytes = f"{'a' * 64}  {asset_name}\n".encode("utf-8")
+            (big_asset_in / "SHA256SUMS").write_bytes(sums_bytes)
+            stage_big_asset = root / "stage-big-asset"
+            stage_big_asset.mkdir()
+            res_big_asset = run_engine(
+                "install", downloads, stage_big_asset, 3, "v0.1.9", str(big_asset_in), sha256_bytes(sums_bytes)
+            )
+            self.assertEqual(res_big_asset.returncode, 1)
+            self.assertIn("Asset exceeds maximum size", res_big_asset.stderr)
+
+            # Cumulative MAX_RELEASE_TOTAL_BYTES rejects a release whose assets collectively exceed the budget.
+            ns = load_module_namespace()
+            ns["MAX_ASSET_BYTES"] = 16
+            ns["MAX_RELEASE_TOTAL_BYTES"] = 24
+            total_in = root / "total-in"
+            total_sha = build_stage_bundle(
+                total_in,
+                "v0.1.9",
+                {
+                    "windshare-v0.1.9-linux-amd64.tar.gz": b"0123456789abcdef",
+                    "windshare-v0.1.9-darwin-arm64.tar.gz": b"fedcba9876543210",
+                },
+            )
+            stage_total = root / "stage-total"
+            stage_total.mkdir()
+            total_err = io.StringIO()
+            with contextlib.redirect_stderr(total_err), self.assertRaises(SystemExit) as total_exc:
+                ns["main"](["install", str(downloads), str(stage_total), "3", "v0.1.9", str(total_in), total_sha])
+            self.assertEqual(total_exc.exception.code, 1)
+            self.assertIn("Release exceeds maximum total size", total_err.getvalue())
+            self.assertFalse((downloads / "v0.1.9").exists())
+
+            # MAX_RELEASE_ASSETS rejects manifests with too many client entries.
+            ns = load_module_namespace()
+            ns["MAX_RELEASE_ASSETS"] = 1
+            many_in = root / "many-in"
+            many_sha = build_stage_bundle(
+                many_in,
+                "v0.1.9",
+                {
+                    "windshare-v0.1.9-linux-amd64.tar.gz": b"a",
+                    "windshare-v0.1.9-darwin-arm64.tar.gz": b"b",
+                },
+            )
+            stage_many = root / "stage-many"
+            stage_many.mkdir()
+            many_err = io.StringIO()
+            with contextlib.redirect_stderr(many_err), self.assertRaises(SystemExit) as many_exc:
+                ns["main"](["install", str(downloads), str(stage_many), "3", "v0.1.9", str(many_in), many_sha])
+            self.assertEqual(many_exc.exception.code, 1)
+            self.assertIn("Too many client download entries", many_err.getvalue())
 
 
 if __name__ == "__main__":
