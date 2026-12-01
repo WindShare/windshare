@@ -137,7 +137,10 @@ func TestSourceDriftPromptMatchesOfferedActions(t *testing.T) {
 			Recovery: engine.ReceiveRecoveryOutcome{
 				Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoverySourceChanged, HasSourceDrift: true,
 			},
-			Actions:  []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
+			Actions: []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
+			ItemFailures: engine.ReceiveItemFailures{
+				Files: []engine.ReceiveFileFailure{{Path: "e/b.txt", Kind: engine.ReceiveFileFailureSourceChanged}},
+			},
 			Transfer: sourceDriftJob(t),
 		}
 		action, err := app.promptReceiveRecovery(t.Context(), bufio.NewReader(strings.NewReader("r\nd\n")), pause)
@@ -159,7 +162,11 @@ func TestSourceDriftPromptMatchesOfferedActions(t *testing.T) {
 			Recovery: engine.ReceiveRecoveryOutcome{
 				Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure, HasSourceDrift: true,
 			},
-			Actions:  []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryRetry, engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
+			Failure: engine.Failure{Code: engine.FailureSourceChanged},
+			Actions: []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryRetry, engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
+			ItemFailures: engine.ReceiveItemFailures{
+				Files: []engine.ReceiveFileFailure{{Path: "e/b.txt", Kind: engine.ReceiveFileFailureSourceChanged}},
+			},
 			Transfer: sourceDriftJob(t),
 		}
 		action, err := app.promptReceiveRecovery(t.Context(), bufio.NewReader(strings.NewReader("r\n")), pause)
@@ -183,7 +190,10 @@ func TestSourceDriftPromptMatchesOfferedActions(t *testing.T) {
 				Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure,
 				ShareStop: engine.ReceiveShareStopSender, HasSourceDrift: true,
 			},
-			Actions:  []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
+			Actions: []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
+			ItemFailures: engine.ReceiveItemFailures{
+				Files: []engine.ReceiveFileFailure{{Path: "e/b.txt", Kind: engine.ReceiveFileFailureSourceChanged}},
+			},
 			Transfer: job,
 		}
 		action, err := app.promptReceiveRecovery(t.Context(), bufio.NewReader(strings.NewReader("e\n")), pause)

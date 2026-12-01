@@ -690,7 +690,7 @@ func TestTransferJobValidationEmptySelectionAndFailureBranches(t *testing.T) {
 		}, blocks: scriptedRangeReader{}, wantOutcome: DirectTreeOutcomePaused},
 		{name: "write", configure: func(output *jobOutput, _ *jobRevisionClient, _ catalog.FileID) {
 			output.transactionScript.writeErr = errors.New("disk full")
-		}, blocks: scriptedRangeReader{}, wantOutcome: DirectTreeOutcomePaused, wantFailureStage: FailureBlockTransfer},
+		}, blocks: scriptedRangeReader{}, wantOutcome: DirectTreeOutcomePaused, wantFailureStage: FailureFileOutput},
 		{name: "checkpoint", configure: func(output *jobOutput, _ *jobRevisionClient, _ catalog.FileID) {
 			output.transactionScript.checkpointErr = errors.New("sync failed")
 		}, blocks: scriptedRangeReader{}, wantOutcome: DirectTreeOutcomePaused, wantFailureStage: FailureFileOutput},

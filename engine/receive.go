@@ -2,17 +2,43 @@ package engine
 
 import (
 	"context"
+	"slices"
+	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/receive"
 	"github.com/windshare/windshare/engine/internal/task"
 )
 
-type ReceivePause = receive.Pause
 type ReceiveRecoveryAction = receive.RecoveryAction
 type ReceiveRecoveryReason = receive.RecoveryReason
 type ReceiveShareStopSource = receive.ShareStopSource
 type ReceiveRecoveryOutcome = receive.RecoveryOutcome
 type ReceiveProgressRetention = receive.ProgressRetention
+type ReceiveFileFailureKind = receive.FileFailureKind
+type ReceiveFileFailure = receive.FileFailure
+type ReceiveDirectoryFailureKind = receive.DirectoryFailureKind
+type ReceiveDirectoryFailure = receive.DirectoryFailure
+type ReceiveItemFailures = receive.ItemFailures
+
+// ReceivePause describes a settled receive attempt while the operation still
+// owns its retained output and awaits a recovery decision. Both Failure and
+// ItemFailures are closed, privacy-safe domain projections computed by Engine.
+type ReceivePause struct {
+	Operation    receivecontract.OperationID
+	Recovery     ReceiveRecoveryOutcome
+	Failure      Failure
+	Actions      []ReceiveRecoveryAction
+	ItemFailures ReceiveItemFailures
+	Transfer     transfer.JobResult
+}
+
+func (pause ReceivePause) Allows(action ReceiveRecoveryAction) bool {
+	return slices.Contains(pause.Actions, action)
+}
 
 const (
 	ReceiveRecoveryExit                       = receive.RecoveryExit
@@ -34,9 +60,35 @@ const (
 	ReceiveRetentionNone                      = receive.RetentionNone
 	ReceiveRetentionCheckpoints               = receive.RetentionCheckpoints
 	ReceiveRetentionDiscarded                 = receive.RetentionDiscarded
+
+	ReceiveFileFailureUnknown           = receive.FileFailureUnknown
+	ReceiveFileFailureItemBlocked       = receive.FileFailureItemBlocked
+	ReceiveFileFailureCollision         = receive.FileFailureCollision
+	ReceiveFileFailureOutput            = receive.FileFailureOutput
+	ReceiveFileFailureSourceChanged     = receive.FileFailureSourceChanged
+	ReceiveFileFailureSourceUnavailable = receive.FileFailureSourceUnavailable
+	ReceiveFileFailureShareStopped      = receive.FileFailureShareStopped
+	ReceiveFileFailureTimedOut          = receive.FileFailureTimedOut
+	ReceiveFileFailureInterrupted       = receive.FileFailureInterrupted
+	ReceiveFileFailureTransfer          = receive.FileFailureTransfer
+
+	ReceiveDirectoryFailureUnavailable   = receive.DirectoryFailureUnavailable
+	ReceiveDirectoryFailureOutput        = receive.DirectoryFailureOutput
+	ReceiveDirectoryFailureSourceChanged = receive.DirectoryFailureSourceChanged
 )
 
-type ReceiveRequest = receive.Request
+type ReceiveRequest struct {
+	Admission    ReceiveOutputAdmission
+	OperationID  receivecontract.OperationID
+	Capability   link.Link
+	Only         []string
+	Connectivity ConnectivityPolicy
+	WaitTimeout  time.Duration
+	Output       OutputFactory
+	Destination  string
+	Diagnostics  diagnostics.Sink
+	OnPause      func(context.Context, ReceivePause) (ReceiveRecoveryAction, error)
+}
 type ReceiveOutputAdmission = receive.OutputAdmission
 
 const (
@@ -101,16 +153,33 @@ type ReceiveTask struct{ *Task[ReceiveResult] }
 
 func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) (*ReceiveTask, error) {
 	// Admission transfers value ownership before asynchronous work can outlive its caller.
-	request.Only = append([]string(nil), request.Only...)
-	request.Capability.ReadSecret = append([]byte(nil), request.Capability.ReadSecret...)
-	request.Capability.PKHash = append([]byte(nil), request.Capability.PKHash...)
-	request.Capability.Relays = append([]string(nil), request.Capability.Relays...)
-	request.Capability.NodeAliases = append([]string(nil), request.Capability.NodeAliases...)
-	known, expand, resolveErr := engine.network.Resolve(request.Capability)
+	capability := request.Capability
+	capability.ReadSecret = append([]byte(nil), capability.ReadSecret...)
+	capability.PKHash = append([]byte(nil), capability.PKHash...)
+	capability.Relays = append([]string(nil), capability.Relays...)
+	capability.NodeAliases = append([]string(nil), capability.NodeAliases...)
+	known, expand, resolveErr := engine.network.Resolve(capability)
 	if resolveErr != nil {
 		return nil, resolveErr
 	}
-	request.Capability.Relays = known
+	capability.Relays = known
+	internalRequest := receive.Request{
+		Admission:    request.Admission,
+		OperationID:  request.OperationID,
+		Capability:   capability,
+		Only:         append([]string(nil), request.Only...),
+		Connectivity: request.Connectivity,
+		WaitTimeout:  request.WaitTimeout,
+		Output:       request.Output,
+		Destination:  request.Destination,
+		Diagnostics:  request.Diagnostics,
+	}
+	if request.OnPause != nil {
+		onPause := request.OnPause
+		internalRequest.OnPause = func(ctx context.Context, paused receive.Pause) (receive.RecoveryAction, error) {
+			return onPause(ctx, projectReceivePause(paused))
+		}
+	}
 	injected := engine.config.Receive
 	dependencies := receive.Dependencies{
 		Clock: injected.Clock, ReceiverDial: receiveDial(injected.ReceiverDial),
@@ -121,15 +190,27 @@ func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) 
 		ICEPool:          engine.network.ICEPool,
 		SleepInhibitor:   engine.config.SleepInhibitor,
 	}
-	current, err := startWorkflow(engine, ctx, "receive", request.Diagnostics, func(ctx context.Context, control task.Control) task.Completion[receive.Result] {
+	current, err := startWorkflow(engine, ctx, "receive", internalRequest.Diagnostics, func(ctx context.Context, control task.Control) task.Completion[receive.Result] {
 		dependencies.Control = control
-		request.Diagnostics = control.Diagnostics
-		return receive.Run(ctx, request, dependencies)
+		internalRequest.Diagnostics = control.Diagnostics
+		return receive.Run(ctx, internalRequest, dependencies)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &ReceiveTask{Task: current}, nil
+}
+
+func projectReceivePause(paused receive.Pause) ReceivePause {
+	failure, _ := DescribeFailure(paused.Cause)
+	return ReceivePause{
+		Operation:    paused.Operation,
+		Recovery:     paused.Recovery,
+		Failure:      failure,
+		Actions:      paused.Actions,
+		ItemFailures: paused.ItemFailures,
+		Transfer:     paused.Transfer,
+	}
 }
 
 func ParseConnectivityPolicy(value string) (ConnectivityPolicy, error) {

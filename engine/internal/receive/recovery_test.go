@@ -18,10 +18,14 @@ type retainedAttemptAuthority struct {
 	discards int
 	stops    int
 	stopErr  error
+	closeErr error
 	busy     bool
 }
 
-func (authority *retainedAttemptAuthority) Close() error { authority.closes++; return nil }
+func (authority *retainedAttemptAuthority) Close() error {
+	authority.closes++
+	return authority.closeErr
+}
 func (authority *retainedAttemptAuthority) Idle() bool {
 	return authority.closes == 0 && !authority.busy
 }

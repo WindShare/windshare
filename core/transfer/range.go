@@ -450,8 +450,12 @@ func (r *jobRun) transferRequestedRange(
 	// The interval is pending before the write: cancellation can make a
 	// completed write look failed, and a pause may still persist its bytes.
 	if err := buffered.Flush(ctx); err != nil {
+		stage := FailureFileOutput
+		if errors.Is(err, errRangeReaderContract) {
+			stage = FailureBlockTransfer
+		}
 		return false, r.settleFailedFile(
-			ctx, plan, opened, transaction, FailureBlockTransfer, err, false, progress,
+			ctx, plan, opened, transaction, stage, err, false, progress,
 		)
 	}
 	// Authentication fills a bounded range buffer; only the materializer's

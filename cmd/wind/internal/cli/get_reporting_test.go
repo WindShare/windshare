@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -13,6 +14,8 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
+	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -614,88 +617,119 @@ func testFileSettlementFixtures(t *testing.T) (paused, failed, collision, owners
 	return paused, failed, collision, ownershipBlocked, revisionConflict
 }
 
-func TestBlockedReceiveFileReasonPrecedence(t *testing.T) {
-	paused, failed, collision, ownershipBlocked, revisionConflict := testFileSettlementFixtures(t)
-	ioFault, err := transferfault.NewOutput(transferfault.ScopeFileLocal, transferfault.OutputStateIO)
-	if err != nil {
-		t.Fatal(err)
-	}
-	driftFault, err := transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tests := []struct {
+func TestReceiveItemFailureLabels(t *testing.T) {
+	fileTests := []struct {
 		name string
-		item transfer.FileJobFailure
+		item engine.ReceiveFileFailure
 		want string
 	}{
+		{name: "interrupted", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureInterrupted}, want: "interrupted"},
+		{name: "timed out", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureTimedOut}, want: "timed out"},
+		{name: "output", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureOutput}, want: outputFailureFileReason},
+		{name: "source changed", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureSourceChanged}, want: changedSourceLabel},
+		{name: "source unavailable", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureSourceUnavailable}, want: sourceUnavailableFileReason},
+		{name: "share stopped", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureShareStopped}, want: shareStoppedFileReason},
+		{name: "transfer", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureTransfer}, want: transferFailureFileReason},
+		{name: "collision", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureCollision}, want: "destination collision"},
+		{name: "ownership item block", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureItemBlocked, ItemBlock: transfer.ItemBlockOwnershipUnknown}, want: "staged data could not be verified for resume"},
+		{name: "owned object item block", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureItemBlocked, ItemBlock: transfer.ItemBlockOwnedObjectUnknown}, want: "staged data could not be verified for resume"},
+		{name: "diagnostic item block", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureItemBlocked, ItemBlock: transfer.ItemBlockRevisionConflict}, want: transfer.ItemBlockRevisionConflict.DiagnosticName()},
+		{name: "invalid item block falls back to neutral failed", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureItemBlocked}, want: unknownFileFailureReason},
+		{name: "unknown falls back to neutral failed", item: engine.ReceiveFileFailure{Kind: engine.ReceiveFileFailureUnknown}, want: unknownFileFailureReason},
+		{name: "zero falls back to neutral failed", item: engine.ReceiveFileFailure{}, want: unknownFileFailureReason},
+	}
+	for _, test := range fileTests {
+		t.Run("file/"+test.name, func(t *testing.T) {
+			if got := receiveFileFailureLabel(test.item); got != test.want {
+				t.Fatalf("receiveFileFailureLabel(%+v) = %q, want %q", test.item, got, test.want)
+			}
+		})
+	}
+
+	dirTests := []struct {
+		name string
+		item engine.ReceiveDirectoryFailure
+		want string
+	}{
+		{name: "source changed", item: engine.ReceiveDirectoryFailure{Kind: engine.ReceiveDirectoryFailureSourceChanged}, want: changedSourceLabel},
+		{name: "output", item: engine.ReceiveDirectoryFailure{Kind: engine.ReceiveDirectoryFailureOutput}, want: outputFailureFileReason},
+		{name: "unavailable", item: engine.ReceiveDirectoryFailure{Kind: engine.ReceiveDirectoryFailureUnavailable}, want: directoryUnavailableReason},
+		{name: "zero fallback", item: engine.ReceiveDirectoryFailure{}, want: directoryUnavailableReason},
+	}
+	for _, test := range dirTests {
+		t.Run("dir/"+test.name, func(t *testing.T) {
+			if got := receiveDirectoryFailureLabel(test.item); got != test.want {
+				t.Fatalf("receiveDirectoryFailureLabel(%+v) = %q, want %q", test.item, got, test.want)
+			}
+		})
+	}
+}
+
+func TestReceivePausePromptAlignsHeadlineAndItemLabels(t *testing.T) {
+	tests := []struct {
+		name         string
+		pause        engine.ReceivePause
+		wantPresent  []string
+		wantExcluded []string
+	}{
 		{
-			name: "canceled interruption",
-			item: transfer.FileJobFailure{Settlement: paused, Interruption: transfer.TransferInterruptionCanceled},
-			want: "interrupted",
+			name: "wait timeout aligns headline and file line without output blame",
+			pause: engine.ReceivePause{
+				Recovery: engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure},
+				Failure:  engine.Failure{Code: engine.FailureDeadline},
+				Actions:  []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryRetry, engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
+				ItemFailures: engine.ReceiveItemFailures{
+					Files: []engine.ReceiveFileFailure{{Path: "payload.bin", Kind: engine.ReceiveFileFailureTimedOut}},
+				},
+			},
+			wantPresent:  []string{"Download paused: The operation timed out. Saved partials:", `"payload.bin": timed out`},
+			wantExcluded: []string{"transfer or output failure", outputFailureFileReason, ".."},
 		},
 		{
-			name: "deadline interruption",
-			item: transfer.FileJobFailure{Settlement: paused, Interruption: transfer.TransferInterruptionDeadline},
-			want: "timed out",
+			name: "relay access denied aligns headline and transfer file line",
+			pause: engine.ReceivePause{
+				Recovery: engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure},
+				Failure:  engine.Failure{Code: engine.FailureRelayAccessDenied},
+				Actions:  []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryRetry, engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
+				ItemFailures: engine.ReceiveItemFailures{
+					Files: []engine.ReceiveFileFailure{{Path: "payload.bin", Kind: engine.ReceiveFileFailureTransfer}},
+				},
+			},
+			wantPresent:  []string{"Download paused: Relay access was denied. Saved partials:", `"payload.bin": transfer failure`},
+			wantExcluded: []string{"transfer or output failure", outputFailureFileReason, ".."},
 		},
 		{
-			name: "concrete fault outranks interruption",
-			item: transfer.FileJobFailure{Fault: ioFault, Settlement: paused, Interruption: transfer.TransferInterruptionCanceled},
-			want: defaultBlockedFileReason,
+			name: "local output failure aligns headline with file and directory output lines",
+			pause: engine.ReceivePause{
+				Recovery: engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure},
+				Failure:  engine.Failure{Code: engine.FailureOutputFailed},
+				Actions:  []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryRetry, engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
+				ItemFailures: engine.ReceiveItemFailures{
+					Files:       []engine.ReceiveFileFailure{{Path: "payload.bin", Kind: engine.ReceiveFileFailureOutput}},
+					Directories: []engine.ReceiveDirectoryFailure{{Path: "sub", Kind: engine.ReceiveDirectoryFailureOutput}},
+				},
+			},
+			wantPresent:  []string{"Download paused: The destination could not be updated safely. Saved partials:", `"payload.bin": output failure`, `"sub": output failure`},
+			wantExcluded: []string{"transfer or output failure", directoryUnavailableReason, ".."},
 		},
 		{
-			name: "source changed preserves drift label",
-			item: transfer.FileJobFailure{Fault: driftFault},
-			want: changedSourceLabel,
-		},
-		{
-			name: "source changed outranks interruption",
-			item: transfer.FileJobFailure{Fault: driftFault, Interruption: transfer.TransferInterruptionCanceled},
-			want: changedSourceLabel,
-		},
-		{
-			name: "settlement fault outranks source changed",
-			item: transfer.FileJobFailure{Fault: driftFault, SettlementFault: ioFault},
-			want: defaultBlockedFileReason,
-		},
-		{
-			name: "settlement fault with paused settlement outranks interruption",
-			item: transfer.FileJobFailure{Settlement: paused, SettlementFault: ioFault, Interruption: transfer.TransferInterruptionCanceled},
-			want: defaultBlockedFileReason,
-		},
-		{
-			name: "failed settlement outranks interruption",
-			item: transfer.FileJobFailure{Settlement: failed, Interruption: transfer.TransferInterruptionCanceled},
-			want: defaultBlockedFileReason,
-		},
-		{
-			name: "destination collision outranks fault and interruption",
-			item: transfer.FileJobFailure{Fault: ioFault, Settlement: collision, Interruption: transfer.TransferInterruptionCanceled},
-			want: "destination collision",
-		},
-		{
-			name: "ownership item block outranks fault and interruption",
-			item: transfer.FileJobFailure{Fault: ioFault, Settlement: ownershipBlocked, Interruption: transfer.TransferInterruptionCanceled},
-			want: "staged data could not be verified for resume",
-		},
-		{
-			name: "diagnostic item block outranks fault and interruption",
-			item: transfer.FileJobFailure{Fault: driftFault, Settlement: revisionConflict, Interruption: transfer.TransferInterruptionDeadline},
-			want: transfer.ItemBlockRevisionConflict.DiagnosticName(),
-		},
-		{
-			name: "zero fallback",
-			item: transfer.FileJobFailure{},
-			want: defaultBlockedFileReason,
+			name: "zero failure uses neutral pause headline",
+			pause: engine.ReceivePause{
+				Recovery: engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure},
+				Actions:  []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryExit},
+			},
+			wantPresent:  []string{"Download paused: the transfer could not finish. Saved partials:"},
+			wantExcluded: []string{"transfer or output failure", ".."},
 		},
 	}
+
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := blockedReceiveFileReason(test.item); got != test.want {
-				t.Fatalf("blockedReceiveFileReason(%+v) = %q, want %q", test.item, got, test.want)
+			app, stderr := newSourceDriftReportingApp(t)
+			if _, err := app.promptReceiveRecovery(t.Context(), bufio.NewReader(strings.NewReader("e\n")), test.pause); err != nil {
+				t.Fatal(err)
 			}
+			assertContainsAndExcludes(t, stderr.String(), test.wantPresent, test.wantExcluded)
 		})
 	}
 }
@@ -769,9 +803,157 @@ func TestGetResultReportsInterruptedFileReasonMatchingSummary(t *testing.T) {
 					t.Fatalf("stderr=%q missing %q", output, want)
 				}
 			}
-			if strings.Contains(output, defaultBlockedFileReason) {
-				t.Fatalf("stderr=%q unexpectedly contains %q", output, defaultBlockedFileReason)
+			if strings.Contains(output, "transfer or output failure") || strings.Contains(output, `"dir/file.bin": `+unknownFileFailureReason) {
+				t.Fatalf("stderr=%q unexpectedly mislabeled interrupted file", output)
 			}
 		})
 	}
+}
+
+func testPeerStoppedError(t *testing.T) error {
+	t.Helper()
+	body, err := protocolsession.EncodeSessionTerminal(protocolsession.SessionTerminal{
+		Code:    session.SessionStoppedCode,
+		Message: "Sender stopped",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := protocolsession.NewMessage(protocolsession.MessageSessionTerminal, nil, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return protocolsession.NewPeerSessionTerminalError(message)
+}
+
+// A stopped share ends every in-flight file through the transport, so the file
+// lines must agree with the "This share has stopped" result instead of
+// blaming the transfer or the destination.
+func TestStoppedShareFileReasonMatchesSummary(t *testing.T) {
+	paused, _, _, _, _ := testFileSettlementFixtures(t)
+	transport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := transfer.JobResult{
+		Outcome:          transfer.DirectTreeOutcomePaused,
+		TerminationFault: transport,
+		Files: []transfer.FileJobFailure{{
+			Path: "dir/file.bin", Stage: transfer.FailureBlockTransfer, Fault: transport, Settlement: paused,
+		}},
+		Progress: transfer.ReceiveProgressSnapshot{
+			Discovery: transfer.DiscoveryComplete, CountersExact: true, DiscoveredFiles: 1,
+			FileOutcomes: transfer.FileOutcomeSummary{PausedFiles: 1},
+		},
+	}
+	const fileLine = `"dir/file.bin": share stopped`
+	excluded := []string{"transfer or output failure", outputFailureFileReason, transferFailureFileReason}
+
+	t.Run("final report", func(t *testing.T) {
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		operation, jobID := newGetReportingIDs(t)
+		settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+			Result:       job,
+			RuntimeError: testPeerStoppedError(t),
+			Destination:  t.TempDir(),
+			Operation:    operation,
+			Job:          jobID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		settled.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
+		code := app.reportEngineReceive(settled, receiveReportContext{}, runtime, nil)
+		runtime.Close()
+		if code != ExitNetwork {
+			t.Fatalf("exit=%d want=%d stderr=%q", code, ExitNetwork, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			fileLine,
+			"Download stopped",
+			"Reason: This share has stopped.",
+		}, excluded)
+	})
+
+	t.Run("recovery prompt", func(t *testing.T) {
+		app, stderr := newSourceDriftReportingApp(t)
+		settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+			Result:       job,
+			RuntimeError: testPeerStoppedError(t),
+			Destination:  t.TempDir(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failure, _ := engine.DescribeFailure(settled.Err)
+		pause := engine.ReceivePause{
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    settled.Value.Recovery.Reason,
+				ShareStop: settled.Value.Recovery.ShareStop,
+			},
+			Failure:      failure,
+			Actions:      []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
+			ItemFailures: settled.Value.ItemFailures,
+			Transfer:     job,
+		}
+		if _, err := app.promptReceiveRecovery(t.Context(), bufio.NewReader(strings.NewReader("e\n")), pause); err != nil {
+			t.Fatal(err)
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{"Download stopped", fileLine}, excluded)
+	})
+}
+
+// The stop verdict is task-wide but the label is per file: a local output
+// fault on one file must stay visible beside the files the stop interrupted.
+func TestStoppedShareKeepsLocalFaultLabelBesideStoppedFiles(t *testing.T) {
+	paused, _, _, _, _ := testFileSettlementFixtures(t)
+	transport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := transferfault.NewOutput(transferfault.ScopeFileLocal, transferfault.OutputStateIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+		Result: transfer.JobResult{
+			Outcome:          transfer.DirectTreeOutcomePaused,
+			TerminationFault: transport,
+			Files: []transfer.FileJobFailure{
+				{Path: "a.bin", Stage: transfer.FailureBlockTransfer, Fault: transport, Settlement: paused},
+				{Path: "b.bin", Stage: transfer.FailureFileOutput, Fault: local, Settlement: paused},
+			},
+		},
+		RuntimeError: testPeerStoppedError(t),
+		Destination:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure, _ := engine.DescribeFailure(settled.Err)
+	pause := engine.ReceivePause{
+		Recovery: engine.ReceiveRecoveryOutcome{
+			Retention: engine.ReceiveRetentionCheckpoints,
+			Reason:    settled.Value.Recovery.Reason,
+			ShareStop: settled.Value.Recovery.ShareStop,
+		},
+		Failure:      failure,
+		Actions:      []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
+		ItemFailures: settled.Value.ItemFailures,
+		Transfer:     settled.Value.Transfer,
+	}
+	app, stderr := newSourceDriftReportingApp(t)
+	if _, err := app.promptReceiveRecovery(t.Context(), bufio.NewReader(strings.NewReader("e\n")), pause); err != nil {
+		t.Fatal(err)
+	}
+	out := stderr.String()
+	assertContainsAndExcludes(t, out, []string{
+		`"a.bin": share stopped`,
+		`"b.bin": ` + outputFailureFileReason,
+	}, []string{`"b.bin": share stopped`, "transfer or output failure"})
 }

@@ -399,3 +399,79 @@ func TestSourceDriftKeepsRetryWhileOtherWorkCanFinish(t *testing.T) {
 		})
 	}
 }
+
+func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
+	terminalTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused, _, _, _, _ := testItemFailureSettlementFixtures(t)
+
+	t.Run("wait timeout pause carries settled cause and timed_out file failure", func(t *testing.T) {
+		prepared, _ := recoveryTestPreparation(t)
+		var observed Pause
+		request := Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+			OnPause: func(_ context.Context, pause Pause) (RecoveryAction, error) {
+				observed = pause
+				return RecoveryExit, nil
+			},
+		}
+		runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			*retained = prepared
+			settled, settleErr := Settle(SettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: terminalTransport,
+					Files: []transfer.FileJobFailure{{
+						Path: "payload.bin", Stage: transfer.FailureBlockTransfer, Fault: terminalTransport, Settlement: paused,
+					}},
+				},
+				ReplacementError: relayset.ErrReceiverWaitExpired,
+			})
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			return settled
+		})
+		if !errors.Is(observed.Cause, relayset.ErrReceiverWaitExpired) {
+			t.Fatalf("Pause.Cause = %v, want wrapped %v", observed.Cause, relayset.ErrReceiverWaitExpired)
+		}
+		if len(observed.ItemFailures.Files) != 1 || observed.ItemFailures.Files[0].Kind != FileFailureTimedOut {
+			t.Fatalf("Pause.ItemFailures = %+v, want timed_out file failure", observed.ItemFailures)
+		}
+	})
+
+	t.Run("authority close timeout after transport pause keeps transfer file failure", func(t *testing.T) {
+		prepared, authority := recoveryTestPreparation(t)
+		authority.closeErr = context.DeadlineExceeded
+		request := Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}
+		completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			*retained = prepared
+			settled, settleErr := Settle(SettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: terminalTransport,
+					Files: []transfer.FileJobFailure{{
+						Path: "payload.bin", Stage: transfer.FailureBlockTransfer, Fault: terminalTransport, Settlement: paused,
+					}},
+				},
+			})
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			return settled
+		})
+		if completed.Value.Recovery.Reason != RecoveryNeedsInspection ||
+			!errors.Is(completed.Err, context.DeadlineExceeded) {
+			t.Fatalf("completed = %+v, want inspection with close timeout", completed)
+		}
+		if len(completed.Value.ItemFailures.Files) != 1 || completed.Value.ItemFailures.Files[0].Kind != FileFailureTransfer {
+			t.Fatalf("ItemFailures = %+v, want transfer failure unaffected by close timeout", completed.Value.ItemFailures)
+		}
+	})
+}

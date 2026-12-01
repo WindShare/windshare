@@ -22,7 +22,7 @@ func TestCollaboratorBoundaryNormalizationIsClosed(t *testing.T) {
 	}
 
 	unknown := normalizeOutputBoundary(context.Background(), errors.New("untyped backend failure"))
-	if got := normalizedFault(unknown); got != fault.DependencyContractFault() {
+	if got := normalizedFault(unknown); got != mustOutputFault(fault.ScopeOutputPause, fault.OutputContract) {
 		t.Fatalf("unknown boundary fault = %v", got)
 	}
 	if !isJobTerminalError(unknown) {

@@ -18,7 +18,13 @@ func normalizeSourceBoundary(ctx context.Context, err error) error {
 }
 
 func normalizeOutputBoundary(ctx context.Context, err error) error {
-	return fault.Normalize(ctx, err, nil).Err()
+	return fault.Normalize(ctx, err, outputBoundaryFault).Err()
+}
+
+// Untyped errors from output adapters breach the output contract rather than
+// the remote session contract, so they pause output authority under DomainOutput.
+func outputBoundaryFault(error) (fault.Fault, bool) {
+	return mustOutputFault(fault.ScopeOutputPause, fault.OutputContract), true
 }
 
 func catalogBoundaryFault(err error) (fault.Fault, bool) {
