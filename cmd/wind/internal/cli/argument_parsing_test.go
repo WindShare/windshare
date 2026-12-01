@@ -80,6 +80,16 @@ func TestArgumentParsingReportsActionableDiagnostics(t *testing.T) {
 			wantPrefix: "share: --block-size must be 0 for the default or a power of two",
 		},
 		{
+			name:       "negative share block size without path",
+			args:       []string{"share", "--block-size", "-1"},
+			wantPrefix: "share: --block-size must be 0 for the default or a power of two",
+		},
+		{
+			name:       "negative share block size before valid repeat",
+			args:       []string{"share", "--block-size", "-1", "--block-size", "65536", "selected"},
+			wantPrefix: "share: --block-size must be 0 for the default or a power of two",
+		},
+		{
 			name:       "invalid connectivity",
 			args:       []string{"get", completeLink, "--connectivity", "bogus"},
 			wantPrefix: "get: invalid value \"bogus\" for --connectivity: must be auto, relay-only, or p2p-only\n",

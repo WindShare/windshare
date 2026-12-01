@@ -4,9 +4,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
@@ -40,17 +40,12 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 		relayURLs = append(relayURLs, value)
 		return nil
 	})
-	// flag.Int64 parses with base 0, which would silently read 010000 as octal
-	// 4096 and accept 0x10000 or 65_536. A byte count is decimal.
-	var blockSize int64
+	var blockSize uint32
 	flags.Func("block-size", fmt.Sprintf("file-local block size in `bytes`; 0 uses the default, otherwise a power of two from %d to %d",
 		catalog.MinChunkSize, catalog.MaxChunkSize), func(value string) error {
-		parsed, err := strconv.ParseInt(value, 10, 64)
+		parsed, err := parseBlockSize(value)
 		if err != nil {
-			if errors.Is(err, strconv.ErrRange) {
-				return command.OptionError(invalidBlockSizeMessage())
-			}
-			return errors.New("must be a decimal integer")
+			return err
 		}
 		blockSize = parsed
 		return nil
@@ -74,12 +69,6 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 	}
 	if len(paths) == 0 {
 		a.writeCompleteLine("share: at least one path is required")
-		return shareRequest{}, requestParseUsageFailure
-	}
-	// Report invalid flags before configuration or workflow failures can obscure
-	// the user's input error.
-	if blockSize != 0 && (blockSize < 0 || blockSize > math.MaxUint32 || !catalog.ValidChunkSize(uint32(blockSize))) {
-		a.writeCompleteLine("share: %s", invalidBlockSizeMessage())
 		return shareRequest{}, requestParseUsageFailure
 	}
 	// The process entry point supplies personal configuration. Embedded callers
@@ -116,8 +105,45 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 	return shareRequest{
 		paths: paths, relayIntent: intent, turnServices: saved.TURNServices,
 		link:      shareLinkPresentation{frontURL: frontend, splitKey: *splitKey, browserTrace: *browserTrace},
-		chunkSize: uint32(blockSize), observation: observation,
+		chunkSize: blockSize, observation: observation,
 	}, requestParseReady
+}
+
+var errBlockSizeNotDecimal = errors.New("must be a decimal integer")
+
+// parseBlockSize parses a decimal byte count and validates suite boundaries in
+// one step so every --block-size occurrence is checked consistently at parse
+// time. Validating decimal digits up front avoids flag.Int64's base-0 octal
+// trap and strconv.ParseUint's early range return on trailing non-digits.
+func parseBlockSize(value string) (uint32, error) {
+	digits := value
+	negative := false
+	switch {
+	case strings.HasPrefix(digits, "+"):
+		digits = digits[1:]
+	case strings.HasPrefix(digits, "-"):
+		negative = true
+		digits = digits[1:]
+	}
+	if digits == "" {
+		return 0, errBlockSizeNotDecimal
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, errBlockSizeNotDecimal
+		}
+	}
+	parsed, err := strconv.ParseUint(digits, 10, 32)
+	if err != nil {
+		return 0, command.OptionError(invalidBlockSizeMessage())
+	}
+	if parsed == 0 {
+		return 0, nil
+	}
+	if negative || !catalog.ValidChunkSize(uint32(parsed)) {
+		return 0, command.OptionError(invalidBlockSizeMessage())
+	}
+	return uint32(parsed), nil
 }
 
 func invalidBlockSizeMessage() string {

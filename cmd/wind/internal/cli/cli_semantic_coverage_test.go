@@ -219,6 +219,7 @@ func TestShareRequestValidationPreservesSuiteBoundaries(t *testing.T) {
 			{"0o10000", "must be a decimal integer"},
 			{"65_536", "must be a decimal integer"},
 			{"0_0", "must be a decimal integer"},
+			{"99999999999999999999999abc", "must be a decimal integer"},
 		} {
 			app, _, stderr := newSemanticTestApp(strings.NewReader(""))
 			request, parse := app.parseShareRequest([]string{
@@ -237,6 +238,26 @@ func TestShareRequestValidationPreservesSuiteBoundaries(t *testing.T) {
 		})
 		if parse != requestParseReady || request.chunkSize != 4096 {
 			t.Fatalf("zero-padded decimal parse=%d chunk=%d stderr=%q", parse, request.chunkSize, stderr.String())
+		}
+	})
+
+	t.Run("repeated valid block size keeps last value", func(t *testing.T) {
+		for _, tc := range []struct {
+			values []string
+			want   uint32
+		}{
+			{values: []string{"65536", "1048576"}, want: 1048576},
+			{values: []string{"65536", "0"}, want: 0},
+		} {
+			app, _, stderr := newSemanticTestApp(strings.NewReader(""))
+			request, parse := app.parseShareRequest([]string{
+				"root", "--relay", "wss://relay.example", "--front-url", "https://app.example",
+				"--block-size", tc.values[0], "--block-size", tc.values[1],
+			})
+			if parse != requestParseReady || request.chunkSize != tc.want {
+				t.Fatalf("values=%v parse=%d chunk=%d want=%d stderr=%q",
+					tc.values, parse, request.chunkSize, tc.want, stderr.String())
+			}
 		}
 	})
 
@@ -286,6 +307,24 @@ func TestShareRequestValidationPreservesSuiteBoundaries(t *testing.T) {
 		{name: "block size below suite minimum", args: []string{"root", "--block-size", "512"}, wantStderr: "--block-size"},
 		{name: "block size above suite maximum", args: []string{"root", "--block-size", "8388608"}, wantStderr: "--block-size"},
 		{name: "block size not a power of two", args: []string{"root", "--block-size", "1000000"}, wantStderr: "--block-size"},
+		{name: "negative block size without paths", args: []string{"--block-size", "-1"}, wantStderr: "--block-size"},
+		{name: "out-of-range block size without paths", args: []string{"--block-size", "512"}, wantStderr: "--block-size"},
+		{name: "overflowing block size without paths", args: []string{"--block-size", "99999999999999999999999"}, wantStderr: "--block-size"},
+		{
+			name:       "negative block size before valid repeat",
+			args:       []string{"root", "--relay", "wss://relay.example", "--front-url", "https://app.example", "--block-size", "-1", "--block-size", "65536"},
+			wantStderr: "--block-size",
+		},
+		{
+			name:       "out-of-range block size before valid repeat",
+			args:       []string{"root", "--relay", "wss://relay.example", "--front-url", "https://app.example", "--block-size", "512", "--block-size", "65536"},
+			wantStderr: "--block-size",
+		},
+		{
+			name:       "overflowing block size before valid repeat",
+			args:       []string{"root", "--relay", "wss://relay.example", "--front-url", "https://app.example", "--block-size", "99999999999999999999999", "--block-size", "65536"},
+			wantStderr: "--block-size",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			app, _, stderr := newSemanticTestApp(strings.NewReader(""))
