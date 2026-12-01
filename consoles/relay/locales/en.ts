@@ -16,7 +16,6 @@ export const en = {
   saving: 'Saving…',
   discardChanges: 'Discard',
   contributionEnabled: 'Community contribution enabled.',
-  contributionDisabled: 'Community contribution turned off.',
   disabledNotice: 'Community contribution is turned off on this node. Community access on your devices pauses when all your native relays have contribution turned off.',
   confirmDisableTitle: 'Turn off community contribution?',
   disableHarmAccessTitle: 'Community node access will pause',

@@ -63,6 +63,7 @@ export function useAction() {
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const running = useRef(false)
+  const clearFeedback = useCallback(() => setFeedback(null), [])
   async function run(operation: () => Promise<Message | void>) {
     if (running.current) return
     running.current = true
@@ -78,5 +79,5 @@ export function useAction() {
       setBusy(false)
     }
   }
-  return { busy, feedback, run }
+  return { busy, feedback, run, clearFeedback }
 }

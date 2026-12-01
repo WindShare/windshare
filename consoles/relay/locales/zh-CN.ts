@@ -18,7 +18,6 @@ export const zhCN = {
   saving: '正在保存…',
   discardChanges: '放弃更改',
   contributionEnabled: '已开启社区贡献。',
-  contributionDisabled: '已关闭社区贡献。',
   disabledNotice: '本节点已关闭社区贡献。当你拥有的所有自建原生节点都关闭贡献时，你的设备将暂停使用社区节点。',
   confirmDisableTitle: '确定关闭社区贡献？',
   disableHarmAccessTitle: '暂停社区节点资格',

@@ -104,6 +104,7 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
       setConfirmingDisable(true)
       return
     }
+    saveAction.clearFeedback()
     void toggleAction.run(async () => {
       const next: ContributionPolicy = { ...policy, enabled: true }
       await api.saveContribution(next)
@@ -118,6 +119,8 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
     await api.saveContribution(next)
     onPolicySaved(next)
     setDraft(draftFromPolicy(next))
+    toggleAction.clearFeedback()
+    saveAction.clearFeedback()
     setConfirmingDisable(false)
   }
 
@@ -135,10 +138,11 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
           <span>{t.disabledNotice}</span>
         </div>
       )}
-      {policy.enabled && <Notice feedback={toggleAction.feedback} />}
+      <Notice feedback={toggleAction.feedback} />
 
       <ValidatedForm className="contribution-form" onSubmit={event => {
         event.preventDefault()
+        toggleAction.clearFeedback()
         void saveAction.run(async () => {
           const parsed = parseContributionDraft({ ...draft, enabled: policy.enabled })
           if (!parsed) throw new MessageError(message(relayCopy, 'invalidValues'))
@@ -173,7 +177,10 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
             </button>
             {dirty && policy.enabled && (
               <button type="button" className="quiet" disabled={busy}
-                onClick={() => setDraft(draftFromPolicy(policy))}>
+                onClick={() => {
+                  setDraft(draftFromPolicy(policy))
+                  saveAction.clearFeedback()
+                }}>
                 {t.discardChanges}
               </button>
             )}
