@@ -4,7 +4,7 @@ Make the primary Windows flow: select files and folders in Explorer → choose *
 
 ## Implementation status
 
-Implemented 2026-11-15. [Desktop usage and installation](../../desktop/README.md) describes the supported sources and package channels.
+Implemented 2026-11-15. [Desktop usage and installation](../../../desktop/README.md) describes the supported sources and package channels.
 
 - `make desktop-check`: formatting, strict Clippy, 46 Rust tests, 6 build tests and native build passed. `make sloc` passed with no failures.
 - Windows 11 build 26300.9974: direct Explorer mixed selections, successive shares, minimized-window restoration, picker cancellation and quit-prompt invalidation passed. Signed development installation, repeated installation, deferred update, idle update and removal passed.
@@ -15,10 +15,10 @@ Implemented 2026-11-15. [Desktop usage and installation](../../desktop/README.md
 
 | Location | Responsibility |
 | --- | --- |
-| [Activation adapter](../../desktop/crates/windshare-activation/src/) | Native paths, instance election, bounded handoff, system-share source lifetime and cancellable native picker |
-| [Application admission](../../desktop/crates/windshare-desktop/src/live/application.rs) | Serialized intent ownership, presentation queue and shutdown lifecycle |
-| [Controller admission](../../desktop/crates/windshare-host/src/admission.rs) | Stable operation identity, retained selections and explicit submission failures |
-| [Desktop packaging](../../desktop/package.mjs) | Matching signed binaries, external-location identity package and current-user installation |
+| [Activation adapter](../../../desktop/crates/windshare-activation/src/) | Native paths, instance election, bounded handoff, system-share source lifetime and cancellable native picker |
+| [Application admission](../../../desktop/crates/windshare-desktop/src/live/application.rs) | Serialized intent ownership, presentation queue and shutdown lifecycle |
+| [Controller admission](../../../desktop/crates/windshare-host/src/admission.rs) | Stable operation identity, retained selections and explicit submission failures |
+| [Desktop packaging](../../../desktop/package.mjs) | Matching signed binaries, external-location identity package and current-user installation |
 
 ## Product behavior
 
@@ -65,7 +65,7 @@ Perform instance election before loading the Go host or constructing GPUI. Use W
 
 Let a short-lived dispatch mode of the desktop executable own bounded launch, connection and retry work. Transfer selections through bounded local IPC instead of concatenating selected paths into a shell command or command line. Explorer returns after the dispatcher receives the selection; the dispatcher remains responsible until application acceptance or a visible failure.
 
-Model the receiver lifecycle as starting, running and closing, serializing application acceptance with committed shutdown. Retain accepted selections in the controller while the window is being constructed, then acknowledge ownership. Preserve intent identities across lost replies and reconnects, with bounded queues and explicit capacity errors. Respect the [host request byte limit](../../desktop/crates/windshare-host/src/request.rs) and existing selected-root count limit; never truncate a selection.
+Model the receiver lifecycle as starting, running and closing, serializing application acceptance with committed shutdown. Retain accepted selections in the controller while the window is being constructed, then acknowledge ownership. Preserve intent identities across lost replies and reconnects, with bounded queues and explicit capacity errors. Respect the [host request byte limit](../../../desktop/crates/windshare-host/src/request.rs) and existing selected-root count limit; never truncate a selection.
 
 A secondary process forwards its intent without starting another engine, then exits after application acceptance and settlement of any system share operation. During committed shutdown, wait for the old owner within the dispatch deadline before launching a replacement. Report startup or handoff failure visibly and allow the user to retry from Explorer.
 
@@ -99,4 +99,4 @@ Extend desktop build and packaging to include the matching shell DLL, localized 
 
 Add current-user installation and removal entry points that register and unregister both system entries through the package alongside its installed binaries. Defer updates until the application exits and affected shell binaries can be replaced, keeping the current registered target usable. Active shares need no automatic shutdown, restart or hot-update mechanism. Keep development package identity separate from the release publisher and application identity. Ordinary development builds remain runnable without signing or installation.
 
-Carry the built-in network identity and saved configuration through the installed launch path. Explorer commands and Windows Share activations should reach the same network and recovery behavior as an ordinary desktop launch, without requiring the user to repeat setup. Official zero-configuration sharing also requires provisioned [release trust roots and a signed directory](../../deploy/network/README.md), a separate release dependency.
+Carry the built-in network identity and saved configuration through the installed launch path. Explorer commands and Windows Share activations should reach the same network and recovery behavior as an ordinary desktop launch, without requiring the user to repeat setup. Official zero-configuration sharing also requires provisioned [release trust roots and a signed directory](../../../deploy/network/README.md), a separate release dependency.
