@@ -17,6 +17,14 @@ import (
 	"github.com/windshare/windshare/engine"
 )
 
+// receiveReportContext carries CLI-owned invocation details that stay outside
+// the platform-neutral engine result: typed --only spellings and the resolved
+// absolute -o directory for printed recovery commands.
+type receiveReportContext struct {
+	selection       receiveSelection
+	outputDirectory string
+}
+
 func (a *App) receiveDependencies() engine.ReceiveDependencies {
 	dependencies := a.engineConfig.Receive
 	if a.clock != nil {
@@ -36,7 +44,7 @@ func (a *App) receiveDependencies() engine.ReceiveDependencies {
 	return dependencies
 }
 
-func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveResult], selection receiveSelection, runtime *commandRuntime, closeErr error) int {
+func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveResult], report receiveReportContext, runtime *commandRuntime, closeErr error) int {
 	code := exitCodeForClass(result.FailureClass)
 	cause := result.Err
 	if cause == nil {
@@ -53,7 +61,7 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	if hasFailure && failure.Code == engine.FailureRetainedOutputMissing {
 		a.writeCompleteLine("Searched output directory: %q. Check -o, --only, and --operation, or use wind get to start a download.", result.Value.Destination)
 	}
-	a.reportReceiveRecovery(result.Value, selection)
+	a.reportReceiveRecovery(result.Value, report)
 	if result.Value.Job.IsZero() {
 		if !hasFailure {
 			failure = engine.Failure{Code: engine.FailureUnexpected}
@@ -136,12 +144,13 @@ func saturatingAddUint64(left, right uint64) uint64 {
 	return left + right
 }
 
-func (a *App) reportReceiveTask(result engine.TaskResult[engine.ReceiveResult], selection receiveSelection, runtime *commandRuntime, closeErr error) int {
+func (a *App) reportReceiveTask(result engine.TaskResult[engine.ReceiveResult], report receiveReportContext, runtime *commandRuntime, closeErr error) int {
 	runtime.AddDropped(result.Observations.CapacityDropped)
-	return a.reportEngineReceive(result.Completion, selection, runtime, closeErr)
+	return a.reportEngineReceive(result.Completion, report, runtime, closeErr)
 }
 
-func (a *App) reportReceiveRecovery(result engine.ReceiveResult, selection receiveSelection) {
+func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveReportContext) {
+	outputDir := recoveryOutputDirectoryArg(report.outputDirectory, hostShellIsWindows())
 	recovery := result.Recovery
 	switch recovery.Retention {
 	case engine.ReceiveRetentionCheckpoints:
@@ -156,12 +165,12 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, selection recei
 		return
 	}
 	if recovery.ShareStopped() {
-		a.reportStoppedReceiveRecovery(result)
+		a.reportStoppedReceiveRecovery(result, outputDir)
 		return
 	}
 	switch recovery.Reason {
 	case engine.ReceiveRecoverySelectionMissing:
-		a.reportMissingSelection(result.MissingSelectionPaths, selection)
+		a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
 		a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
 	case engine.ReceiveRecoveryInvalidRequest:
 		a.writeCompleteLine("Correct the request before starting another download.")
@@ -169,23 +178,23 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, selection recei
 		a.writeCompleteLine("Inspect the reported failure before retrying.")
 	case engine.ReceiveRecoverySourceChanged:
 		a.writeCompleteLine(changedSourceGuidance)
-		a.reportRetainedOperationCleanup(result)
+		a.reportRetainedOperationCleanup(result, outputDir)
 	default:
 		if recovery.HasSourceDrift {
 			a.writeCompleteLine(partialSourceChangeNote)
 		}
 		if recovery.Retention == engine.ReceiveRetentionCheckpoints && recovery.Retryable() {
-			a.writeCompleteLine("Retry with wind resume retry -o <original-directory> --operation %x and the same link and selection.", result.Operation.Bytes())
+			a.writeCompleteLine("Retry with wind resume retry -o %s --operation %x and the same link and selection.", outputDir, result.Operation.Bytes())
 		}
 	}
 }
 
-func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult) {
+func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {
 	if result.Recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
 		a.writeCompleteLine("The share has stopped. Inspect the reported failure before removing saved progress.")
 		return
 	}
-	a.reportRetainedOperationCleanup(result)
+	a.reportRetainedOperationCleanup(result, outputDir)
 }
 
 const (
@@ -195,12 +204,12 @@ const (
 	partialSourceChangeNote = "Items " + changedSourceLabel + " need a new link from the sender."
 )
 
-func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult) {
+func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, outputDir shellArgument) {
 	if result.Recovery.Retention != engine.ReceiveRetentionCheckpoints || result.Operation.IsZero() {
 		return
 	}
-	a.writeCompleteLine("Look for operation ID %x in wind resume list -o <original-directory>.", result.Operation.Bytes())
-	a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o <original-directory> --item <N> in an interactive terminal.")
+	a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.Operation.Bytes(), outputDir)
+	a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
 }
 
 // maxReportedMissingSelections keeps a long mistyped selection from flooding

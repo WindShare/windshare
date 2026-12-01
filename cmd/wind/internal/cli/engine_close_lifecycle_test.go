@@ -257,7 +257,7 @@ func TestGetEngineCloseFailurePreservesPublishedSummaryWithoutGreenCompletion(t 
 
 	closeErr := &engine.UnreleasedResourcesError{CacheBytes: 4096}
 	closeEngine := app.observeApplicationClose(func() error { return closeErr })
-	code := app.reportReceiveTask(engine.TaskResult[engine.ReceiveResult]{Completion: settled}, receiveSelection{}, runtime, closeEngine())
+	code := app.reportReceiveTask(engine.TaskResult[engine.ReceiveResult]{Completion: settled}, receiveReportContext{}, runtime, closeEngine())
 	_ = closeEngine()
 	runtime.Close()
 
@@ -372,7 +372,7 @@ func TestEngineCloseFailureDoesNotOverridePrimaryFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		code := app.reportEngineReceive(settled, receiveSelection{}, runtime, closeErr)
+		code := app.reportEngineReceive(settled, receiveReportContext{}, runtime, closeErr)
 		runtime.Close()
 		if code != ExitDrift {
 			t.Fatalf("exit=%d want=%d", code, ExitDrift)

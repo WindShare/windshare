@@ -41,6 +41,13 @@ func sourceDriftJob(t *testing.T) transfer.JobResult {
 
 func reportSourceDrift(t *testing.T, job transfer.JobResult, contextErr error, retention engine.ReceiveProgressRetention) (int, string, receivecontract.OperationID) {
 	t.Helper()
+	return reportSourceDriftAt(t, job, contextErr, retention, "")
+}
+
+// reportSourceDriftAt reports as a command whose absolute -o directory is
+// outputDirectory; empty means the report has no directory to name.
+func reportSourceDriftAt(t *testing.T, job transfer.JobResult, contextErr error, retention engine.ReceiveProgressRetention, outputDirectory string) (int, string, receivecontract.OperationID) {
+	t.Helper()
 	operation, jobID := newGetReportingIDs(t)
 	app, stderr := newSourceDriftReportingApp(t)
 	runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
@@ -54,7 +61,7 @@ func reportSourceDrift(t *testing.T, job transfer.JobResult, contextErr error, r
 		t.Fatal(err)
 	}
 	settled.Value.Recovery.Retention = retention
-	code := app.reportEngineReceive(settled, receiveSelection{}, runtime, nil)
+	code := app.reportEngineReceive(settled, receiveReportContext{outputDirectory: outputDirectory}, runtime, nil)
 	runtime.Close()
 	return code, stderr.String(), operation
 }
