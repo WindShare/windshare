@@ -3,15 +3,20 @@ package relaysetup
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -20,25 +25,201 @@ import (
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
-const maximumResponseBytes = 64 * 1024
-const maximumRetry = 30 * time.Second
+const (
+	maximumResponseBytes     = 64 * 1024
+	maximumRetry             = 30 * time.Second
+	defaultRetryDelay        = 5 * time.Second
+	maximumReportedCodeBytes = 64
+
+	codeAccessDenied           = "access_denied"
+	codeExpiredToken           = "expired_token"
+	codeTemporarilyUnavailable = "temporarily_unavailable"
+	codeAuthorizationPending   = "authorization_pending"
+	codeSlowDown               = "slow_down"
+	codeCredentialCapacity     = "credential_capacity"
+	codeAlreadyCompleted       = "already_completed"
+	codeInvalidName            = "invalid_name"
+)
+
+// transportError preserves local network/TLS/body I/O causes for logs and
+// callers while presenting a concise, prefix-free message.
+type transportError struct {
+	cause       error
+	readingBody bool
+}
+
+func (failure *transportError) Error() string {
+	switch {
+	case isTimeoutError(failure.cause):
+		return "request to relay timed out"
+	case isTLSCertificateError(failure.cause):
+		return "relay TLS certificate could not be verified"
+	case isTLSHandshakeError(failure.cause):
+		return "TLS handshake with relay failed"
+	case isDNSLookupError(failure.cause):
+		return "could not resolve relay host"
+	case failure.readingBody:
+		return "connection to relay was interrupted"
+	default:
+		return "could not reach relay"
+	}
+}
+
+func (failure *transportError) Unwrap() error { return failure.cause }
+
+// serverStatusError records an HTTP 5xx failure without overloading the remote
+// JSON refusal type, keeping the status code visible to users and logs.
+type serverStatusError struct {
+	status int
+}
+
+func (failure *serverStatusError) Error() string {
+	return fmt.Sprintf("relay is temporarily unavailable (HTTP %d)", failure.status)
+}
 
 type apiFailure struct {
 	ErrorCode string `json:"error"`
 	RetryMS   int64  `json:"retry_after_ms"`
 }
 
-func (failure *apiFailure) Error() string { return "relay setup: " + failure.ErrorCode }
+// Error returns a user-facing message without an operation prefix: callers own
+// operation labels (such as CLI command prefixes or desktop UI framing), matching
+// every other error in this package. Known protocol codes are described in plain
+// words; unknown codes are sanitized and kept visible so relay-specific reasons
+// remain diagnosable.
+func (failure *apiFailure) Error() string {
+	switch failure.ErrorCode {
+	case codeTemporarilyUnavailable:
+		return "relay is temporarily unavailable"
+	case codeAuthorizationPending:
+		return "relay device approval is still pending"
+	case codeSlowDown:
+		return "relay is rate-limiting setup requests; try again later"
+	case codeCredentialCapacity:
+		return "relay has reached its device credential limit"
+	case codeAlreadyCompleted:
+		return "relay enrollment was already completed"
+	case codeInvalidName:
+		return "relay rejected the device name"
+	}
+	code := sanitizeRemoteCode(failure.ErrorCode)
+	if code == "" {
+		return "relay rejected the request"
+	}
+	return "relay reported " + code
+}
+
 func (failure *apiFailure) delay() time.Duration {
 	milliseconds := min(max(failure.RetryMS, time.Second.Milliseconds()), maximumRetry.Milliseconds())
 	return time.Duration(milliseconds) * time.Millisecond
 }
+
 func (failure *apiFailure) temporary() bool {
 	switch failure.ErrorCode {
-	case "authorization_pending", "slow_down", "temporarily_unavailable":
+	case codeAuthorizationPending, codeSlowDown, codeTemporarilyUnavailable:
 		return true
 	}
 	return false
+}
+
+// transientFailure classifies failures that polling loops should back off and
+// retry, mapping transport outages and 5xx responses onto the same progress
+// stage while preserving distinct error types for callers and logs.
+func transientFailure(err error) (stage string, delay time.Duration, ok bool) {
+	if _, ok := errors.AsType[*transportError](err); ok {
+		return codeTemporarilyUnavailable, defaultRetryDelay, true
+	}
+	if _, ok := errors.AsType[*serverStatusError](err); ok {
+		return codeTemporarilyUnavailable, defaultRetryDelay, true
+	}
+	if failure, ok := errors.AsType[*apiFailure](err); ok && failure.temporary() {
+		return failure.ErrorCode, failure.delay(), true
+	}
+	return "", 0, false
+}
+
+func logFailure(logger *slog.Logger, message string, err error, attrs ...any) {
+	if detail, ok := failureDiagnosticAttr(err); ok {
+		attrs = append(attrs, detail)
+	}
+	logger.Info(message, attrs...)
+}
+
+func failureDiagnosticAttr(err error) (slog.Attr, bool) {
+	if transport, ok := errors.AsType[*transportError](err); ok && transport.cause != nil {
+		return slog.Any("cause", transport.cause), true
+	}
+	if statusErr, ok := errors.AsType[*serverStatusError](err); ok {
+		return slog.Int("http_status", statusErr.status), true
+	}
+	if apiErr, ok := errors.AsType[*apiFailure](err); ok {
+		if code := sanitizeRemoteCode(apiErr.ErrorCode); code != "" {
+			return slog.String("error_code", code), true
+		}
+	}
+	return slog.Attr{}, false
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	netErr, ok := errors.AsType[net.Error](err)
+	return ok && netErr.Timeout()
+}
+
+func isTLSCertificateError(err error) bool {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[x509.SystemRootsError](err)
+	return ok
+}
+
+func isTLSHandshakeError(err error) bool {
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[tls.AlertError](err)
+	return ok
+}
+
+func isDNSLookupError(err error) bool {
+	_, ok := errors.AsType[*net.DNSError](err)
+	return ok
+}
+
+// sanitizeRemoteCode strips control characters and bounds untrusted relay error
+// tokens so a remote response cannot inject terminal escapes or oversized text.
+func sanitizeRemoteCode(raw string) string {
+	cleaned := strings.Map(func(value rune) rune {
+		switch {
+		case value == '\n' || value == '\r' || value == '\t':
+			return ' '
+		case unicode.IsControl(value) || unicode.Is(unicode.Cf, value):
+			return -1
+		default:
+			return value
+		}
+	}, strings.ToValidUTF8(raw, ""))
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	if len(cleaned) <= maximumReportedCodeBytes {
+		return cleaned
+	}
+	end := maximumReportedCodeBytes
+	for end > 0 && !utf8.RuneStart(cleaned[end]) {
+		end--
+	}
+	return strings.TrimRight(cleaned[:end], " ") + "..."
 }
 
 type discovery struct {
@@ -75,7 +256,7 @@ func (run *workflow) call(ctx context.Context, method, address string, body, out
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &apiFailure{ErrorCode: "temporarily_unavailable", RetryMS: 5_000}
+		return &transportError{cause: err}
 	}
 	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, maximumResponseBytes+1))
@@ -83,7 +264,7 @@ func (run *workflow) call(ctx context.Context, method, address string, body, out
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &apiFailure{ErrorCode: "temporarily_unavailable", RetryMS: 5_000}
+		return &transportError{cause: err, readingBody: true}
 	}
 	if len(data) > maximumResponseBytes {
 		return errors.New("access service response exceeds the size limit")
@@ -94,17 +275,17 @@ func (run *workflow) call(ctx context.Context, method, address string, body, out
 		}
 		return nil
 	}
-	failure := &apiFailure{}
 	if response.StatusCode >= 500 {
-		failure.ErrorCode = "temporarily_unavailable"
-		failure.RetryMS = 5_000
-	} else if json.Unmarshal(data, failure) != nil || failure.ErrorCode == "" {
+		return &serverStatusError{status: response.StatusCode}
+	}
+	failure := &apiFailure{}
+	if json.Unmarshal(data, failure) != nil || failure.ErrorCode == "" {
 		return errors.New("unsupported relay access endpoint")
 	}
 	switch failure.ErrorCode {
-	case "access_denied":
+	case codeAccessDenied:
 		return ErrDenied
-	case "expired_token":
+	case codeExpiredToken:
 		return ErrExpired
 	}
 	return failure
