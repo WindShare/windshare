@@ -1,4 +1,4 @@
-import type { ContributionPolicy } from './api'
+import type { ContributionPolicy, ContributionPolicyChanges } from './api'
 
 export const GIB = 1024 ** 3
 export const BYTES_PER_MEGABIT = 125_000
@@ -35,17 +35,18 @@ export function formatLimit(
   return unitLabel ? `${formatted} ${unitLabel}` : formatted
 }
 
-export interface ContributionDraft {
-  enabled: boolean
+export interface ContributionLimitDraft {
   daily_bytes: string
   bytes_per_second: string
   connections: string
   host_uplink: string
 }
 
-export function draftFromPolicy(policy: ContributionPolicy): ContributionDraft {
+export type ContributionLimitKey = keyof ContributionLimitDraft
+export type ContributionLimitEdits = Partial<ContributionLimitDraft>
+
+export function draftFromPolicy(policy: ContributionPolicy): ContributionLimitDraft {
   return {
-    enabled: policy.enabled,
     daily_bytes: policy.daily_bytes === null ? '' : String(policy.daily_bytes / GIB),
     bytes_per_second: policy.bytes_per_second === null ? '' : String(policy.bytes_per_second / BYTES_PER_MEGABIT),
     connections: String(policy.connections),
@@ -76,29 +77,27 @@ function parseOptionalScaledLimit(
   return parsed === null ? { ok: false } : { ok: true, value: parsed }
 }
 
-export function parseContributionDraft(draft: ContributionDraft): ContributionPolicy | null {
-  const daily = parseOptionalScaledLimit(draft.daily_bytes, GIB, 0, MAX_DAILY_GIB)
-  const rate = parseOptionalScaledLimit(draft.bytes_per_second, BYTES_PER_MEGABIT, 1, MAX_RATE_MBPS)
-  const connections = parseScaledLimit(draft.connections, 1, 1, MAX_CONNECTIONS)
-  const hostUplink = parseOptionalScaledLimit(draft.host_uplink, BYTES_PER_MEGABIT, 1, MAX_RATE_MBPS)
-  if (!daily.ok || !rate.ok || connections === null || !hostUplink.ok) {
-    return null
+export function parseContributionChanges(edits: ContributionLimitEdits): ContributionPolicyChanges | null {
+  const changes: ContributionPolicyChanges = {}
+  if (edits.daily_bytes !== undefined) {
+    const daily = parseOptionalScaledLimit(edits.daily_bytes, GIB, 0, MAX_DAILY_GIB)
+    if (!daily.ok) return null
+    changes.daily_bytes = daily.value
   }
-  return {
-    enabled: draft.enabled,
-    daily_bytes: daily.value,
-    bytes_per_second: rate.value,
-    connections,
-    host_uplink: hostUplink.value,
+  if (edits.bytes_per_second !== undefined) {
+    const rate = parseOptionalScaledLimit(edits.bytes_per_second, BYTES_PER_MEGABIT, 1, MAX_RATE_MBPS)
+    if (!rate.ok) return null
+    changes.bytes_per_second = rate.value
   }
-}
-
-export function hasLimitChanges(saved: ContributionPolicy, draft: ContributionDraft): boolean {
-  const baseline = draftFromPolicy(saved)
-  return (
-    draft.daily_bytes.trim() !== baseline.daily_bytes
-    || draft.bytes_per_second.trim() !== baseline.bytes_per_second
-    || draft.connections.trim() !== baseline.connections
-    || draft.host_uplink.trim() !== baseline.host_uplink
-  )
+  if (edits.connections !== undefined) {
+    const connections = parseScaledLimit(edits.connections, 1, 1, MAX_CONNECTIONS)
+    if (connections === null) return null
+    changes.connections = connections
+  }
+  if (edits.host_uplink !== undefined) {
+    const hostUplink = parseOptionalScaledLimit(edits.host_uplink, BYTES_PER_MEGABIT, 1, MAX_RATE_MBPS)
+    if (!hostUplink.ok) return null
+    changes.host_uplink = hostUplink.value
+  }
+  return changes
 }

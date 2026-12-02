@@ -1,7 +1,7 @@
 use super::{ContributionLimits, MonthlyBudget, Settings, settings::Ceiling};
 use crate::Database;
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::{Arc, RwLock};
 
 const DEFAULT_DAILY_BYTES: u64 = 20 * 1024 * 1024 * 1024;
@@ -83,6 +83,96 @@ impl Policy {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LimitChange {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(u64),
+}
+
+impl LimitChange {
+    const fn from_option(value: Option<u64>) -> Self {
+        match value {
+            Some(limit) => Self::Set(limit),
+            None => Self::Clear,
+        }
+    }
+
+    const fn apply(self, current: Option<u64>) -> Option<u64> {
+        match self {
+            Self::Unchanged => current,
+            Self::Clear => None,
+            Self::Set(limit) => Some(limit),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LimitChange {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Option::<u64>::deserialize(deserializer).map(Self::from_option)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyChanges {
+    #[serde(deserialize_with = "specified")]
+    pub enabled: Option<bool>,
+    pub daily_bytes: LimitChange,
+    pub bytes_per_second: LimitChange,
+    #[serde(deserialize_with = "specified")]
+    pub connections: Option<usize>,
+    pub host_uplink: LimitChange,
+}
+
+// Required fields reject `null` rather than clearing to a default.
+fn specified<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+impl From<Policy> for PolicyChanges {
+    fn from(policy: Policy) -> Self {
+        Self {
+            enabled: Some(policy.enabled),
+            daily_bytes: LimitChange::from_option(policy.daily_bytes),
+            bytes_per_second: LimitChange::from_option(policy.bytes_per_second),
+            connections: Some(policy.connections),
+            host_uplink: LimitChange::from_option(policy.host_uplink),
+        }
+    }
+}
+
+impl PolicyChanges {
+    pub const fn apply_to(self, current: Policy) -> Policy {
+        Policy {
+            enabled: match self.enabled {
+                Some(enabled) => enabled,
+                None => current.enabled,
+            },
+            daily_bytes: self.daily_bytes.apply(current.daily_bytes),
+            bytes_per_second: self.bytes_per_second.apply(current.bytes_per_second),
+            connections: match self.connections {
+                Some(connections) => connections,
+                None => current.connections,
+            },
+            host_uplink: self.host_uplink.apply(current.host_uplink),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.apply_to(Policy::default()).validate()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct Update {
+    pub policy: Policy,
+    pub disabled_notice: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct NodeBounds {
     ceiling: Ceiling,
@@ -108,6 +198,9 @@ impl Control {
             store,
             bounds: Arc::default(),
         }
+    }
+    pub(super) fn policy(&self) -> Result<Policy> {
+        self.store.contribution_policy()
     }
     pub fn view(&self) -> Result<serde_json::Value> {
         let policy = self.store.contribution_policy()?;

@@ -14,8 +14,9 @@ import {
   MAX_RATE_MBPS,
   draftFromPolicy,
   formatLimit,
-  hasLimitChanges,
-  parseContributionDraft,
+  parseContributionChanges,
+  type ContributionLimitEdits,
+  type ContributionLimitKey,
 } from './contribution-policy'
 import { relayCopy } from './locales'
 
@@ -86,11 +87,22 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
   const t = relayCopy[locale]
   const toggleAction = useAction()
   const saveAction = useAction()
-  const [draft, setDraft] = useState(() => draftFromPolicy(settings.policy))
+  const [edits, setEdits] = useState<ContributionLimitEdits>({})
   const [confirmingDisable, setConfirmingDisable] = useState(false)
   const policy = settings.policy
+  const saved = draftFromPolicy(policy)
+  const draft = { ...saved, ...edits }
   const busy = toggleAction.busy || saveAction.busy
-  const dirty = hasLimitChanges(policy, draft)
+  const dirty = Object.keys(edits).length > 0
+
+  function editLimit(key: ContributionLimitKey, value: string) {
+    setEdits(previous => {
+      const next = { ...previous }
+      if (value.trim() === saved[key]) delete next[key]
+      else next[key] = value
+      return next
+    })
+  }
 
   const defaultDaily = t.defaultLimit(formatLimit(settings.defaults.daily_bytes, GIB, undefined, locale))
   const limits = [
@@ -106,19 +118,17 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
     }
     saveAction.clearFeedback()
     void toggleAction.run(async () => {
-      const next: ContributionPolicy = { ...policy, enabled: true }
-      await api.saveContribution(next)
-      onPolicySaved(next)
+      const updated = await api.updateContribution({ enabled: true })
+      onPolicySaved(updated.policy)
+      setEdits({})
       return message(relayCopy, 'contributionEnabled')
     })
   }
 
   async function confirmDisable() {
-    // Persist against the server-accepted limits so unsaved or invalid form drafts cannot block turning off.
-    const next: ContributionPolicy = { ...policy, enabled: false }
-    await api.saveContribution(next)
-    onPolicySaved(next)
-    setDraft(draftFromPolicy(next))
+    const updated = await api.updateContribution({ enabled: false })
+    onPolicySaved(updated.policy)
+    setEdits({})
     toggleAction.clearFeedback()
     saveAction.clearFeedback()
     setConfirmingDisable(false)
@@ -142,13 +152,14 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
 
       <ValidatedForm className="contribution-form" onSubmit={event => {
         event.preventDefault()
+        if (!dirty) return
         toggleAction.clearFeedback()
         void saveAction.run(async () => {
-          const parsed = parseContributionDraft({ ...draft, enabled: policy.enabled })
-          if (!parsed) throw new MessageError(message(relayCopy, 'invalidValues'))
-          await api.saveContribution(parsed)
-          onPolicySaved(parsed)
-          setDraft(draftFromPolicy(parsed))
+          const changes = parseContributionChanges(edits)
+          if (!changes) throw new MessageError(message(relayCopy, 'invalidValues'))
+          const updated = await api.updateContribution(changes)
+          onPolicySaved(updated.policy)
+          setEdits({})
           return message(relayCopy, 'limitsSaved')
         })
       }}>
@@ -160,7 +171,7 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
               return <label className="field" key={key}>{label}
                 <input type="number" required={required} min={min} max={max} step={unit === 1 ? 1 : 'any'}
                   placeholder={placeholder} value={draft[key]}
-                  onChange={event => setDraft(current => ({ ...current, [key]: event.target.value }))} />
+                  onChange={event => editLimit(key, event.target.value)} />
                 {ceiling != null && (
                   <small>{t.ceiling} {formatLimit(ceiling, unit, unitLabel, locale)}</small>
                 )}
@@ -168,7 +179,7 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
             })}
             <label className="field">{t.hostUplink}
               <input type="number" min={1 / BYTES_PER_MEGABIT} max={MAX_RATE_MBPS} step="any" value={draft.host_uplink}
-                onChange={event => setDraft(current => ({ ...current, host_uplink: event.target.value }))} />
+                onChange={event => editLimit('host_uplink', event.target.value)} />
             </label>
           </div>
           <div className="actions contribution-actions">
@@ -178,7 +189,7 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
             {dirty && policy.enabled && (
               <button type="button" className="quiet" disabled={busy}
                 onClick={() => {
-                  setDraft(draftFromPolicy(policy))
+                  setEdits({})
                   saveAction.clearFeedback()
                 }}>
                 {t.discardChanges}

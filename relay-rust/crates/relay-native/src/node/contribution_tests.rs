@@ -117,3 +117,65 @@ fn policy_validation_accepts_optional_limits_and_rejects_zero_rates_or_overflows
         assert!(invalid.validate().is_err(), "{invalid:?}");
     }
 }
+
+#[test]
+fn policy_changes_merge_omitted_fields_clear_nulls_and_reject_invalid_patches() {
+    let base = Policy {
+        enabled: true,
+        daily_bytes: Some(i64::MAX as u64),
+        bytes_per_second: Some(u64::MAX),
+        connections: 32,
+        host_uplink: Some(25_000_000),
+    };
+
+    let toggle_off: PolicyChanges = serde_json::from_value(serde_json::json!({
+        "enabled": false,
+    }))
+    .unwrap();
+    toggle_off.validate().unwrap();
+    assert_eq!(
+        toggle_off.apply_to(base),
+        Policy {
+            enabled: false,
+            ..base
+        }
+    );
+
+    let clear_optional: PolicyChanges = serde_json::from_value(serde_json::json!({
+        "daily_bytes": null,
+        "bytes_per_second": null,
+        "host_uplink": null,
+    }))
+    .unwrap();
+    clear_optional.validate().unwrap();
+    assert_eq!(
+        clear_optional.apply_to(base),
+        Policy {
+            daily_bytes: None,
+            bytes_per_second: None,
+            host_uplink: None,
+            ..base
+        }
+    );
+
+    for malformed in [
+        serde_json::json!({"enabled": null}),
+        serde_json::json!({"connections": null}),
+        serde_json::json!({"extra": 1}),
+    ] {
+        assert!(
+            serde_json::from_value::<PolicyChanges>(malformed.clone()).is_err(),
+            "{malformed}"
+        );
+    }
+
+    for invalid in [
+        serde_json::json!({"daily_bytes": u64::MAX}),
+        serde_json::json!({"bytes_per_second": 0}),
+        serde_json::json!({"connections": 0}),
+        serde_json::json!({"host_uplink": 0}),
+    ] {
+        let patch: PolicyChanges = serde_json::from_value(invalid.clone()).unwrap();
+        assert!(patch.validate().is_err(), "{invalid}");
+    }
+}

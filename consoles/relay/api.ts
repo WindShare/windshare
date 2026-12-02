@@ -15,6 +15,11 @@ export interface ContributionPolicy {
   connections: number
   host_uplink: number | null
 }
+export type ContributionPolicyChanges = Partial<ContributionPolicy>
+export interface ContributionUpdate {
+  policy: ContributionPolicy
+  disabled_notice: boolean
+}
 export interface ContributionSettings {
   policy: ContributionPolicy
   defaults: { daily_bytes: number }
@@ -72,7 +77,7 @@ export class RelayClient {
     return this.call(token ? 'initialize' : 'login', token ? { password, token } : { password })
   }
   contribution = (signal: AbortSignal) => this.call<ContributionSettings>('contribution', undefined, signal)
-  saveContribution = (policy: ContributionPolicy) => this.call<{ disabled_notice: boolean }>('contribution', policy)
+  updateContribution = (changes: ContributionPolicyChanges) => this.call<ContributionUpdate>('contribution', changes)
   turnStatus = (signal: AbortSignal) => this.call<{ enabled: boolean }>('turn/status', undefined, signal)
   toggleTURN = (enabled: boolean) => this.call<{ enabled: boolean }>('turn/toggle', { enabled })
   signOut = () => this.call('logout', {})
