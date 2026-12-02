@@ -14,7 +14,7 @@ import {
   type CreateManualDonationInput,
   type DonationProvider,
 } from '../model'
-import { parseFixedPointAmount, sanitizePlainText } from '../sanitize'
+import { parseFixedPointAmount, parseOptionalBoundedText } from '../sanitize'
 import type { RuntimeDeps } from '../webhooks/handlers'
 
 export type ManualDonationParseResult =
@@ -28,28 +28,6 @@ function parseManualProvider(raw: unknown): DonationProvider | null {
   return (DONATION_PROVIDERS as readonly string[]).includes(value)
     ? (value as DonationProvider)
     : null
-}
-
-function parseOptionalBoundedText(
-  raw: unknown,
-  maxCodePoints: number,
-): { readonly ok: true; readonly value: string | null } | { readonly ok: false } {
-  if (raw === undefined || raw === null) {
-    return { ok: true, value: null }
-  }
-  if (typeof raw !== 'string') {
-    return { ok: false }
-  }
-  // Sanitize without truncating so overlong operator input fails explicitly
-  // instead of silently dropping donor notes or on-chain transaction hashes.
-  const sanitized = sanitizePlainText(raw)
-  if (sanitized === null) {
-    return { ok: true, value: null }
-  }
-  if (Array.from(sanitized).length > maxCodePoints) {
-    return { ok: false }
-  }
-  return { ok: true, value: sanitized }
 }
 
 function parseOptionalDonatedAt(

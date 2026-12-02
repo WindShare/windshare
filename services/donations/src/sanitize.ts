@@ -10,8 +10,8 @@ import {
 const MAX_INFERRED_MINOR_DIGITS = 4
 const ISO_CURRENCY_PATTERN = /^[A-Z]{3}$/
 const DECIMAL_AMOUNT_PATTERN = /^(\d+)(?:\.(\d+))?$/
-// Strip invisible formatting characters and Unicode BiDi controls so untrusted UGC
-// cannot spoof visual reading order (e.g. RLO) or split URL/PII detection patterns.
+// Strip invisible formatting characters and Unicode BiDi controls so single-line
+// text fields cannot spoof visual reading order (e.g. RLO) or split URL/PII detection patterns.
 const INVISIBLE_FORMAT_PATTERN = /[\u00AD\u200B-\u200D\u2060\uFEFF]/g
 const BIDI_CONTROL_PATTERN = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g
 const COLLAPSIBLE_WHITESPACE_PATTERN = /[\r\n\t\u2028\u2029]+/g
@@ -74,6 +74,33 @@ export function sanitizeAndTruncatePlainText(
     ? codePoints.slice(0, maxCodePoints).join('').trimEnd()
     : sanitized
   return truncated.length === 0 ? null : truncated
+}
+
+export type BoundedTextParseResult =
+  | { readonly ok: true; readonly value: string | null }
+  | { readonly ok: false }
+
+export function parseOptionalBoundedText(
+  raw: unknown,
+  maxCodePoints: number,
+): BoundedTextParseResult {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: null }
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false }
+  }
+  // Sanitize before checking the codepoint limit so overlong operator input fails explicitly
+  // instead of silently truncating notes or on-chain transaction hashes, while leading/trailing
+  // whitespace and stripped control characters do not trigger false rejections.
+  const sanitized = sanitizePlainText(raw)
+  if (sanitized === null) {
+    return { ok: true, value: null }
+  }
+  if (Array.from(sanitized).length > maxCodePoints) {
+    return { ok: false }
+  }
+  return { ok: true, value: sanitized }
 }
 
 function stripTrailingZeros(digits: string): string {

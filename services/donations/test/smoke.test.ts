@@ -19,6 +19,7 @@ import {
   containsExternalUrl,
   determineInitialVisibility,
   parseFixedPointAmount,
+  parseOptionalBoundedText,
   sanitizeAndTruncatePlainText,
   sanitizePlainText,
 } from '../src/sanitize'
@@ -94,6 +95,13 @@ describe('donations worker scaffold', () => {
     expect(sanitizeAndTruncatePlainText('😀😀😀😀', 3)).toBe('😀😀😀')
     expect(sanitizeAndTruncatePlainText('abc   def', 5)).toBe('abc')
     expect(sanitizeAndTruncatePlainText('   \n\t  ', 32)).toBeNull()
+
+    expect(parseOptionalBoundedText(undefined, 3)).toEqual({ ok: true, value: null })
+    expect(parseOptionalBoundedText(null, 3)).toEqual({ ok: true, value: null })
+    expect(parseOptionalBoundedText(123, 3)).toEqual({ ok: false })
+    expect(parseOptionalBoundedText('  \u0000\u202E😀😀😀\u200B\n  ', 3)).toEqual({ ok: true, value: '😀😀😀' })
+    expect(parseOptionalBoundedText('  \u200B\u202E\u0000  ', 3)).toEqual({ ok: true, value: null })
+    expect(parseOptionalBoundedText('😀😀😀😀', 3)).toEqual({ ok: false })
   })
 
   it('strips Unicode BiDi controls and soft hyphens and collapses LS/PS before moderation checks', () => {

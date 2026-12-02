@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import type { DonationsEnv } from '../src/env'
+import { MAX_NOTE_LENGTH, type CreatedCodes } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
 import { requestSource } from '../src/source'
 import { canonicalCode, displayCode, generateCode, hashCode, hashSource } from '../src/supershare/code'
@@ -389,6 +390,46 @@ describe('SuperShare code and transaction semantics', () => {
     } finally {
       logSpy.mockRestore()
       errorSpy.mockRestore()
+      ctx.close()
+    }
+  })
+
+  it('sanitizes batch notes and enforces MAX_NOTE_LENGTH after normalization', async () => {
+    const ctx = environment()
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const loginRes = await ctx.post('admin/login', { password: ctx.env.DONATE_ADMIN_PASSWORD })
+      expect(loginRes.status).toBe(200)
+      const cookie = (loginRes.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+      const { csrfToken } = await loginRes.json() as { csrfToken: string }
+      const createBatch = (note: unknown) =>
+        ctx.post('admin/supershare/codes', { ...input, note }, { Cookie: cookie, 'X-CSRF-Token': csrfToken })
+
+      const sanitizedRes = await createBatch('  \u0000\u202Ecampaign\u200B\r\n\tbatch\u00AD  ')
+      expect(sanitizedRes.status).toBe(201)
+      expect(((await sanitizedRes.json()) as CreatedCodes).batch.note).toBe('campaign batch')
+
+      const exact200 = 'a'.repeat(MAX_NOTE_LENGTH)
+      const paddedRes = await createBatch(`  \u202E${exact200}\u200B\u0000  `)
+      expect(paddedRes.status).toBe(201)
+      expect(((await paddedRes.json()) as CreatedCodes).batch.note).toBe(exact200)
+
+      const emoji200 = '😀'.repeat(MAX_NOTE_LENGTH)
+      const emojiRes = await createBatch(` ${emoji200} `)
+      expect(emojiRes.status).toBe(201)
+      expect(((await emojiRes.json()) as CreatedCodes).batch.note).toBe(emoji200)
+
+      const invisibleOnlyRes = await createBatch(' \u200B\u202E\u0000\uFEFF\n ')
+      expect(invisibleOnlyRes.status).toBe(201)
+      expect(((await invisibleOnlyRes.json()) as CreatedCodes).batch.note).toBeNull()
+
+      for (const badNote of ['x'.repeat(MAX_NOTE_LENGTH + 1), '😀'.repeat(MAX_NOTE_LENGTH + 1), 123, []]) {
+        const rejected = await createBatch(badNote)
+        expect(rejected.status).toBe(400)
+        expect(await rejected.json()).toEqual({ error: 'invalid_batch' })
+      }
+    } finally {
+      logSpy.mockRestore()
       ctx.close()
     }
   })

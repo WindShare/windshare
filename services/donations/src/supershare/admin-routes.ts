@@ -1,6 +1,7 @@
 import { readAdminJsonBody, verifyAdminMutationGuards } from '../admin/guards'
 import type { DonationsEnv } from '../env'
 import { adminJsonResponse, getSuperShareCodesStub } from '../http'
+import { parseOptionalBoundedText } from '../sanitize'
 import {
   MAX_CODES,
   MAX_NOTE_LENGTH,
@@ -19,10 +20,6 @@ function bounded(value: unknown, max: number): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= max
 }
 
-function validNote(note: unknown): note is string | null {
-  return note === null || (typeof note === 'string' && [...note].length <= MAX_NOTE_LENGTH)
-}
-
 function batchInput(data: Record<string, unknown>, now: number): BatchInput | null {
   if (Object.keys(data).some(key => !['plan', 'count', 'max_uses', 'expires_at', 'note'].includes(key)))
     return null
@@ -30,8 +27,9 @@ function batchInput(data: Record<string, unknown>, now: number): BatchInput | nu
   if (plan !== 'month' && plan !== 'long_term') return null
   if (!bounded(count, MAX_CODES) || !bounded(max_uses, MAX_USES)) return null
   if (expires_at !== null && !(bounded(expires_at, MAX_EXPIRY) && expires_at > now)) return null
-  if (!validNote(note)) return null
-  return { plan, count, max_uses, expires_at, note: note?.trim() || null }
+  const parsedNote = parseOptionalBoundedText(note, MAX_NOTE_LENGTH)
+  if (!parsedNote.ok) return null
+  return { plan, count, max_uses, expires_at, note: parsedNote.value }
 }
 
 function target(data: Record<string, unknown>): RevokeTarget | null {
