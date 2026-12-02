@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import type { DonationsEnv } from '../src/env'
-import { MAX_NOTE_LENGTH, type CreatedCodes } from '../src/model'
+import { MAX_CODES, MAX_NOTE_LENGTH, type CodePage, type CodePreview, type CreatedCodes } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
 import { requestSource } from '../src/source'
 import { canonicalCode, displayCode, generateCode, hashCode, hashSource } from '../src/supershare/code'
@@ -101,7 +101,7 @@ describe('SuperShare code and transaction semantics', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
       const { batch, codes } = s.createCodes({ ...input, count: 2 }, now)
-      const page = s.listBatchCodes(batch.id, 0)!
+      const page = s.listBatchCodes(batch.id, null)!
       const [first, second] = page.items
       const firstHash = hashCode(canonicalCode(codes[0])!)
       const secondHash = hashCode(canonicalCode(codes[1])!)
@@ -145,11 +145,12 @@ describe('SuperShare code and transaction semantics', () => {
   it('orders pages by export sequence and stores only a hash and four-character suffix', () => {
     const { store: s, db } = createInMemorySuperShareStoreWithDb()
     const { codes, batch } = s.createCodes({ ...input, count: 100, expires_at: now + 1 }, now)
-    let after = 0
+    let after: number | null = null
+    let expected = 0
     do {
-      const page = s.listBatchCodes(batch.id, after)!
+      const page: CodePage<CodePreview> = s.listBatchCodes(batch.id, after)!
       for (const item of page.items) {
-        expect(item.seq).toBe(++after)
+        expect(item.seq).toBe(++expected)
         const full = codes[item.seq - 1]!
         expect(item.preview).toBe('WS-••••-' + full.slice(-4))
         expect(item).not.toHaveProperty('code_hash')
@@ -157,8 +158,9 @@ describe('SuperShare code and transaction semantics', () => {
         expect(stored).not.toContain(full)
         expect(stored).not.toContain(canonicalCode(full))
       }
-      expect(page.nextCursor).toBe(after === 100 ? null : String(after))
-    } while (after < 100)
+      expect(page.nextCursor).toBe(expected === 100 ? null : String(expected))
+      after = page.nextCursor === null ? null : Number(page.nextCursor)
+    } while (after !== null)
     expect(
       s.redeemCode({
         codeHash: hashCode(canonicalCode(codes[0])!),
@@ -281,7 +283,7 @@ describe('SuperShare code and transaction semantics', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
       const { batch } = s.createCodes({ ...input, max_uses: 1 }, now)
-      const codeId = s.listBatchCodes(batch.id, 0)!.items[0]!.id
+      const codeId = s.listBatchCodes(batch.id, null)!.items[0]!.id
       const hotBucket = hashSource('198.51.100.7')
       const randomHash = hashCode(generateCode())
 
@@ -428,6 +430,76 @@ describe('SuperShare code and transaction semantics', () => {
         expect(rejected.status).toBe(400)
         expect(await rejected.json()).toEqual({ error: 'invalid_batch' })
       }
+    } finally {
+      logSpy.mockRestore()
+      ctx.close()
+    }
+  })
+})
+
+describe('SuperShare admin routes', () => {
+  it('paginates batch codes past MAX_CODES with explicit null first-page cursors and rejects malformed cursors', async () => {
+    const ctx = environment()
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const loginRes = await ctx.post('admin/login', { password: ctx.env.DONATE_ADMIN_PASSWORD })
+      expect(loginRes.status).toBe(200)
+      const cookie = (loginRes.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+
+      // Seed a historical batch with codes beyond MAX_CODES to ensure read pagination stays
+      // decoupled from the write-side batch creation limit.
+      const { batch } = ctx.supershare.createCodes({ ...input, count: 1 }, now)
+      for (const seq of [MAX_CODES + 1, MAX_CODES + 2]) {
+        const code = generateCode()
+        ctx.db
+          .prepare('INSERT INTO supershare_codes (id, batch_id, seq, code_hash, preview) VALUES (?, ?, ?, ?, ?)')
+          .run(
+            `00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`,
+            batch.id,
+            seq,
+            hashCode(code),
+            'WS-••••-' + code.slice(-4),
+          )
+      }
+
+      const listSpy = vi.spyOn(ctx.supershare, 'listBatchCodes')
+      const getCodes = (query = '') =>
+        handleWorkerFetch(
+          new Request(`${origin}/v1/admin/supershare/batches/${batch.id}/codes${query}`, {
+            headers: { Cookie: cookie },
+          }),
+          ctx.env,
+          { nowSec: () => now },
+        )
+
+      const firstRes = await getCodes()
+      expect(firstRes.status).toBe(200)
+      expect(listSpy).toHaveBeenLastCalledWith(batch.id, null)
+      expect(((await firstRes.json()) as CodePage<CodePreview>).items.map(item => item.seq)).toEqual([
+        1,
+        MAX_CODES + 1,
+        MAX_CODES + 2,
+      ])
+
+      const beyondLimitRes = await getCodes(`?after=${MAX_CODES + 1}`)
+      expect(beyondLimitRes.status).toBe(200)
+      expect(listSpy).toHaveBeenLastCalledWith(batch.id, MAX_CODES + 1)
+      const beyondPage = (await beyondLimitRes.json()) as CodePage<CodePreview>
+      expect(beyondPage.items.map(item => item.seq)).toEqual([MAX_CODES + 2])
+      expect(beyondPage.nextCursor).toBeNull()
+
+      const pastEndRes = await getCodes(`?after=${Number.MAX_SAFE_INTEGER}`)
+      expect(pastEndRes.status).toBe(200)
+      expect(listSpy).toHaveBeenLastCalledWith(batch.id, Number.MAX_SAFE_INTEGER)
+      expect(await pastEndRes.json()).toEqual({ items: [], nextCursor: null })
+
+      const callsBeforeInvalid = ctx.codeCalls.mock.calls.length
+      for (const bad of ['', '0', '-1', '01', '1.5', '1e2', ' 1 ', 'abc', '9007199254740992']) {
+        const res = await getCodes(`?after=${encodeURIComponent(bad)}`)
+        expect(res.status).toBe(400)
+        expect(await res.json()).toEqual({ error: 'invalid_cursor' })
+      }
+      expect(ctx.codeCalls).toHaveBeenCalledTimes(callsBeforeInvalid)
     } finally {
       logSpy.mockRestore()
       ctx.close()

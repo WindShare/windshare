@@ -47,6 +47,14 @@ function batchCursor(raw: string): BatchCursor | null {
   return Number.isSafeInteger(created_at) ? { created_at, id } : null
 }
 
+// Validate read cursors as positive safe integers without bounding by MAX_CODES so
+// lowering the write limit never breaks pagination of larger historical batches.
+function codeCursor(raw: string): number | null {
+  if (!/^[1-9]\d*$/.test(raw)) return null
+  const seq = Number(raw)
+  return Number.isSafeInteger(seq) ? seq : null
+}
+
 async function list(env: DonationsEnv, url: URL): Promise<Response> {
   const after = url.searchParams.get('after')
   const stub = getSuperShareCodesStub(env)
@@ -57,9 +65,9 @@ async function list(env: DonationsEnv, url: URL): Promise<Response> {
   }
   const id = CODE_LIST.exec(url.pathname)?.[1]
   if (!id || !UUID.test(id)) return adminJsonResponse({ error: 'not_found' }, 404)
-  if (after !== null && (!/^[1-9]\d*$/.test(after) || !bounded(Number(after), MAX_CODES)))
-    return adminJsonResponse({ error: 'invalid_cursor' }, 400)
-  const result = await stub.listBatchCodes(id, Number(after))
+  const cursor = after === null ? null : codeCursor(after)
+  if (after !== null && cursor === null) return adminJsonResponse({ error: 'invalid_cursor' }, 400)
+  const result = await stub.listBatchCodes(id, cursor)
   return result ? adminJsonResponse(result) : adminJsonResponse({ error: 'not_found' }, 404)
 }
 

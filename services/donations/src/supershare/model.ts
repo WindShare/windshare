@@ -60,7 +60,7 @@ export type RedeemResult =
 export interface SuperShareRpc {
   createCodes(input: BatchInput, now: number): CreatedCodes
   listCodeBatches(after: BatchCursor | null): CodePage<CodeBatch>
-  listBatchCodes(batchId: string, after: number): CodePage<CodePreview> | null
+  listBatchCodes(batchId: string, after: number | null): CodePage<CodePreview> | null
   revokeCodes(target: RevokeTarget): boolean
   redeemCode(input: RedeemInput): RedeemResult
 }

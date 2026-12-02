@@ -34,7 +34,7 @@ export class SuperShareCodes extends DurableObject<DonationsEnv> implements Supe
     return this.store.listCodeBatches(after)
   }
 
-  listBatchCodes(batchId: string, after: number): CodePage<CodePreview> | null {
+  listBatchCodes(batchId: string, after: number | null): CodePage<CodePreview> | null {
     return this.store.listBatchCodes(batchId, after)
   }
 

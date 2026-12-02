@@ -151,13 +151,14 @@ export class SuperShareStore implements SuperShareRpc {
     return page(Array.from(rows, batch), b => b.created_at + ':' + b.id)
   }
 
-  listBatchCodes(batchId: string, after: number): CodePage<CodePreview> | null {
+  listBatchCodes(batchId: string, after: number | null): CodePage<CodePreview> | null {
     if (!firstRow(this.sql.exec('SELECT id FROM supershare_batches WHERE id = ?', batchId))) return null
+    const filter = after === null ? '' : 'AND seq > ?'
+    const params = after === null ? [batchId] : [batchId, after]
     const rows = this.sql.exec(
-      `SELECT ${PREVIEW_COLUMNS} FROM supershare_codes WHERE batch_id = ? AND seq > ?
+      `SELECT ${PREVIEW_COLUMNS} FROM supershare_codes WHERE batch_id = ? ${filter}
       ORDER BY seq LIMIT ?`,
-      batchId,
-      after,
+      ...params,
       PAGE_SIZE + 1,
     )
     return page(Array.from(rows, preview), c => String(c.seq))
