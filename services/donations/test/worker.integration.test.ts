@@ -917,8 +917,10 @@ it('creates and revokes authenticated batches, serializing concurrent public red
   const page = await (await get(detail)).json() as CodePage<CodePreview>
   expect(page.items[0]?.used_count).toBe(2)
   expect((await post('revoke', { code_id: page.items[1]!.id })).status).toBe(200)
+  expect((await post('revoke', { code_id: page.items[1]!.id })).status).toBe(200)
   const invalid = { error: 'supershare_code_invalid' }
   expect(await (await redeem(codes[1]!, keyA)).json()).toEqual(invalid)
+  expect((await post('revoke', { batch_id: batch.id })).status).toBe(200)
   expect((await post('revoke', { batch_id: batch.id })).status).toBe(200)
   expect(await (await redeem(codes[0]!, keyA)).json()).toEqual(invalid)
   expect(await (await redeem(codes[2]!, keyA)).json()).toEqual(invalid)

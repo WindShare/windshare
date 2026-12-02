@@ -12,6 +12,7 @@ import type {
   CreatedCodes,
   RedeemInput,
   RedeemResult,
+  RevokeResult,
   RevokeTarget,
   SuperSharePlan,
   SuperShareRpc,
@@ -164,12 +165,15 @@ export class SuperShareStore implements SuperShareRpc {
     return page(Array.from(rows, preview), c => String(c.seq))
   }
 
-  revokeCodes(target: RevokeTarget): boolean {
+  revokeCodes(target: RevokeTarget): RevokeResult {
     const isBatch = 'batch_id' in target
     const table = isBatch ? 'supershare_batches' : 'supershare_codes'
     const id = isBatch ? target.batch_id : target.code_id
-    const changed = this.tx(() => {
-      if (!firstRow(this.sql.exec(`SELECT id FROM ${table} WHERE id = ?`, id))) return false
+    const outcome = this.tx((): RevokeResult => {
+      const row = firstRow(this.sql.exec(`SELECT revoked FROM ${table} WHERE id = ?`, id))
+      if (!row) return 'not_found'
+      // Short-circuit duplicate revocations so retries stay read-only without emitting duplicate audit logs.
+      if (Number(row.revoked) === 1) return 'already_revoked'
       this.sql.exec(`UPDATE ${table} SET revoked = 1 WHERE id = ?`, id)
       // Revocation immediately stops future /redeem responses; purge cached replay
       // rows now so revoked codes do not hold dead replay state for 24 hours.
@@ -182,10 +186,10 @@ export class SuperShareStore implements SuperShareRpc {
       } else {
         this.sql.exec('DELETE FROM supershare_redemptions WHERE code_id = ?', id)
       }
-      return true
+      return 'revoked'
     })
-    if (changed) emit('info', 'supershare_code_revoked', { target })
-    return changed
+    if (outcome === 'revoked') emit('info', 'supershare_code_revoked', { target })
+    return outcome
   }
 
   redeemCode(input: RedeemInput): RedeemResult {

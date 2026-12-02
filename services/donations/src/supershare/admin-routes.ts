@@ -95,9 +95,10 @@ export async function handleSuperShareAdmin(
   if (url.pathname === ROOT + '/revoke') {
     const selected = target(body.data)
     if (!selected) return adminJsonResponse({ error: 'invalid_target' }, 400)
-    return (await stub.revokeCodes(selected))
-      ? adminJsonResponse({ ok: true })
-      : adminJsonResponse({ error: 'not_found' }, 404)
+    // Keep duplicate revocations idempotent (200) so retries and stale tabs converge cleanly.
+    return (await stub.revokeCodes(selected)) === 'not_found'
+      ? adminJsonResponse({ error: 'not_found' }, 404)
+      : adminJsonResponse({ ok: true })
   }
   return adminJsonResponse({ error: 'not_found' }, 404)
 }

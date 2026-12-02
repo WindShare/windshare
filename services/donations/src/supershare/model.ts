@@ -40,6 +40,7 @@ export interface BatchCursor {
 }
 
 export type RevokeTarget = { batch_id: string } | { code_id: string }
+export type RevokeResult = 'revoked' | 'already_revoked' | 'not_found'
 export interface CreatedCodes {
   batch: CodeBatch
   codes: string[]
@@ -61,6 +62,6 @@ export interface SuperShareRpc {
   createCodes(input: BatchInput, now: number): CreatedCodes
   listCodeBatches(after: BatchCursor | null): CodePage<CodeBatch>
   listBatchCodes(batchId: string, after: number | null): CodePage<CodePreview> | null
-  revokeCodes(target: RevokeTarget): boolean
+  revokeCodes(target: RevokeTarget): RevokeResult
   redeemCode(input: RedeemInput): RedeemResult
 }

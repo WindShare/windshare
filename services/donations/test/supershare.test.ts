@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import type { DonationsEnv } from '../src/env'
-import { MAX_CODES, MAX_NOTE_LENGTH, type CodePage, type CodePreview, type CreatedCodes } from '../src/model'
+import { MAX_CODES, MAX_NOTE_LENGTH, MAX_USES, type CodePage, type CodePreview, type CreatedCodes } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
 import { requestSource } from '../src/source'
 import { canonicalCode, displayCode, generateCode, hashCode, hashSource } from '../src/supershare/code'
@@ -118,7 +118,7 @@ describe('SuperShare code and transaction semantics', () => {
       expect(db.prepare('SELECT * FROM supershare_redemptions').all()).toHaveLength(2)
 
       // Revoking one code purges only its replay row and immediately rejects retries with code_revoked.
-      expect(s.revokeCodes({ code_id: first!.id })).toBe(true)
+      expect(s.revokeCodes({ code_id: first!.id })).toBe('revoked')
       expect(db.prepare('SELECT code_id FROM supershare_redemptions').all()).toEqual([{ code_id: second!.id }])
       expect(
         s.redeemCode({ now: now + 1, codeHash: firstHash, sourceBucket: hashSource('a'), idempotencyKey: keyA }),
@@ -128,7 +128,7 @@ describe('SuperShare code and transaction semantics', () => {
       ).toEqual({ status: 'redeemed', plan: 'month' })
 
       // Revoking the batch purges remaining replay rows and immediately rejects retries with batch_revoked.
-      expect(s.revokeCodes({ batch_id: batch.id })).toBe(true)
+      expect(s.revokeCodes({ batch_id: batch.id })).toBe('revoked')
       expect(db.prepare('SELECT * FROM supershare_redemptions').all()).toHaveLength(0)
       expect(
         s.redeemCode({ now: now + 2, codeHash: secondHash, sourceBucket: hashSource('b'), idempotencyKey: keyB }),
@@ -437,6 +437,112 @@ describe('SuperShare code and transaction semantics', () => {
   })
 })
 
+describe('SuperShare revocation deduplication and schema invariants', () => {
+  it('short-circuits duplicate revocations read-only without emitting duplicate audit logs', () => {
+    const executedSql: string[] = []
+    const { db, store: s } = createInMemorySuperShareStoreWithDb({
+      onSqlExec: (query) => {
+        executedSql.push(query.trimStart().toUpperCase())
+      },
+    })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const { batch } = s.createCodes({ ...input, count: 1 }, now)
+      const codeId = s.listBatchCodes(batch.id, null)!.items[0]!.id
+      const revokeEvents = () =>
+        logSpy.mock.calls
+          .map(([line]) => JSON.parse(String(line)) as { event?: string; target?: unknown })
+          .filter(entry => entry.event === 'supershare_code_revoked')
+
+      expect(s.revokeCodes({ code_id: codeId })).toBe('revoked')
+      expect(revokeEvents()).toEqual([{ event: 'supershare_code_revoked', target: { code_id: codeId } }])
+
+      executedSql.length = 0
+      expect(s.revokeCodes({ code_id: codeId })).toBe('already_revoked')
+      expect(executedSql.length).toBeGreaterThan(0)
+      expect(executedSql.every(q => q.startsWith('SELECT'))).toBe(true)
+      expect(revokeEvents()).toHaveLength(1)
+
+      expect(s.revokeCodes({ batch_id: batch.id })).toBe('revoked')
+      expect(revokeEvents()).toHaveLength(2)
+
+      executedSql.length = 0
+      expect(s.revokeCodes({ batch_id: batch.id })).toBe('already_revoked')
+      expect(executedSql.length).toBeGreaterThan(0)
+      expect(executedSql.every(q => q.startsWith('SELECT'))).toBe(true)
+      expect(revokeEvents()).toHaveLength(2)
+
+      const missingId = '00000000-0000-4000-8000-000000000000'
+      executedSql.length = 0
+      expect(s.revokeCodes({ code_id: missingId })).toBe('not_found')
+      expect(s.revokeCodes({ batch_id: missingId })).toBe('not_found')
+      expect(executedSql.every(q => q.startsWith('SELECT'))).toBe(true)
+      expect(revokeEvents()).toHaveLength(2)
+    } finally {
+      logSpy.mockRestore()
+      db.close()
+    }
+  })
+
+  it('enforces structural SQLite CHECK invariants without encoding configurable write limits', () => {
+    const { db, store: s } = createInMemorySuperShareStoreWithDb()
+    try {
+      const { batch } = s.createCodes({ ...input, count: 1 }, now)
+      const codeId = s.listBatchCodes(batch.id, null)!.items[0]!.id
+
+      const insertBatch = db.prepare(
+        `INSERT INTO supershare_batches
+         (id, plan, code_count, max_uses, total_used_count, expires_at, revoked, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      const badBatches: Array<readonly [string, number, number, number, number | null, number, number]> = [
+        ['year', 1, 1, 0, null, 0, now],
+        ['month', 0, 1, 0, null, 0, now],
+        ['month', 1, 0, 0, null, 0, now],
+        ['month', 1, 1, -1, null, 0, now],
+        ['month', 1, 1, 0, 0, 0, now],
+        ['month', 1, 1, 0, null, 2, now],
+        ['month', 1, 1, 0, null, 0, -1],
+      ]
+      for (const [idx, row] of badBatches.entries()) {
+        expect(() => insertBatch.run(`bad-batch-${idx}`, row[0], row[1], row[2], row[3], row[4], row[5], null, row[6])).toThrow(
+          /CHECK constraint failed/,
+        )
+      }
+
+      // Values above current write limits remain valid at the schema boundary.
+      expect(() =>
+        insertBatch.run('large-historical-batch', 'long_term', MAX_CODES + 1, MAX_USES + 1, 0, null, 0, null, now),
+      ).not.toThrow()
+
+      const insertCode = db.prepare(
+        `INSERT INTO supershare_codes (id, batch_id, seq, code_hash, preview, used_count, revoked, last_redeemed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      const badCodes: Array<readonly [number, number, number, number | null]> = [
+        [0, 0, 0, null],
+        [2, -1, 0, null],
+        [3, 0, 2, null],
+        [4, 0, 0, -1],
+      ]
+      for (const [idx, row] of badCodes.entries()) {
+        expect(() =>
+          insertCode.run(`bad-code-${idx}`, batch.id, row[0], `hash-${idx}`, 'WS-••••-0000', row[1], row[2], row[3]),
+        ).toThrow(/CHECK constraint failed/)
+      }
+
+      const insertRedemption = db.prepare(
+        `INSERT INTO supershare_redemptions (code_id, idempotency_key, plan, created_at) VALUES (?, ?, ?, ?)`,
+      )
+      expect(() => insertRedemption.run(codeId, 'a'.repeat(32), 'year', now)).toThrow(/CHECK constraint failed/)
+      expect(() => insertRedemption.run(codeId, 'b'.repeat(32), 'month', -1)).toThrow(/CHECK constraint failed/)
+      expect(() => insertRedemption.run(codeId, 'c'.repeat(32), 'long_term', now)).not.toThrow()
+    } finally {
+      db.close()
+    }
+  })
+})
+
 describe('SuperShare admin routes', () => {
   it('paginates batch codes past MAX_CODES with explicit null first-page cursors and rejects malformed cursors', async () => {
     const ctx = environment()
@@ -500,6 +606,51 @@ describe('SuperShare admin routes', () => {
         expect(await res.json()).toEqual({ error: 'invalid_cursor' })
       }
       expect(ctx.codeCalls).toHaveBeenCalledTimes(callsBeforeInvalid)
+    } finally {
+      logSpy.mockRestore()
+      ctx.close()
+    }
+  })
+
+  it('keeps duplicate admin revoke requests idempotent with 200 while logging only once and returning 404 for missing targets', async () => {
+    const ctx = environment()
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const loginRes = await ctx.post('admin/login', { password: ctx.env.DONATE_ADMIN_PASSWORD })
+      expect(loginRes.status).toBe(200)
+      const cookie = (loginRes.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+      const { csrfToken } = await loginRes.json() as { csrfToken: string }
+      const revoke = (target: Record<string, string>) =>
+        ctx.post('admin/supershare/revoke', target, { Cookie: cookie, 'X-CSRF-Token': csrfToken })
+
+      const { batch } = ctx.supershare.createCodes({ ...input, count: 1 }, now)
+      const codeId = ctx.supershare.listBatchCodes(batch.id, null)!.items[0]!.id
+      const revokeEvents = () =>
+        logSpy.mock.calls
+          .map(([line]) => JSON.parse(String(line)) as { event?: string })
+          .filter(entry => entry.event === 'supershare_code_revoked')
+
+      const firstCode = await revoke({ code_id: codeId })
+      expect(firstCode.status).toBe(200)
+      expect(await firstCode.json()).toEqual({ ok: true })
+      const repeatCode = await revoke({ code_id: codeId })
+      expect(repeatCode.status).toBe(200)
+      expect(await repeatCode.json()).toEqual({ ok: true })
+      expect(revokeEvents()).toHaveLength(1)
+
+      const firstBatch = await revoke({ batch_id: batch.id })
+      expect(firstBatch.status).toBe(200)
+      expect(await firstBatch.json()).toEqual({ ok: true })
+      const repeatBatch = await revoke({ batch_id: batch.id })
+      expect(repeatBatch.status).toBe(200)
+      expect(await repeatBatch.json()).toEqual({ ok: true })
+      expect(revokeEvents()).toHaveLength(2)
+
+      const missingId = '00000000-0000-4000-8000-000000000000'
+      const missingRes = await revoke({ batch_id: missingId })
+      expect(missingRes.status).toBe(404)
+      expect(await missingRes.json()).toEqual({ error: 'not_found' })
+      expect(revokeEvents()).toHaveLength(2)
     } finally {
       logSpy.mockRestore()
       ctx.close()

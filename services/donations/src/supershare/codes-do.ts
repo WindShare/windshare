@@ -9,6 +9,7 @@ import type {
   CreatedCodes,
   RedeemInput,
   RedeemResult,
+  RevokeResult,
   RevokeTarget,
 } from './model'
 import { SuperShareStore } from './store'
@@ -38,7 +39,7 @@ export class SuperShareCodes extends DurableObject<DonationsEnv> implements Supe
     return this.store.listBatchCodes(batchId, after)
   }
 
-  revokeCodes(target: RevokeTarget): boolean {
+  revokeCodes(target: RevokeTarget): RevokeResult {
     return this.store.revokeCodes(target)
   }
 
