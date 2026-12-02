@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -319,11 +320,7 @@ func hasTimeout(err error) bool {
 			continue
 		}
 		if joined, ok := err.(interface{ Unwrap() []error }); ok {
-			for _, child := range joined.Unwrap() {
-				if hasTimeout(child) {
-					return true
-				}
-			}
+			return slices.ContainsFunc(joined.Unwrap(), hasTimeout)
 		}
 		return false
 	}
