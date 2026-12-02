@@ -367,14 +367,21 @@ describe('AdminApiClient response validation and transport semantics', () => {
     }
   })
 
-  it('formats invalid_response errors with localized copy in both locales', () => {
-    const failure = {
-      ok: false as const,
-      status: 201,
-      error: 'invalid_response',
-      retryAfterSeconds: null,
+  it('formats mapped API errors with localized copy in both locales', () => {
+    const cases = [
+      { status: 201, error: 'invalid_response', key: 'invalidResponse' },
+      { status: 403, error: 'invalid_csrf_token', key: 'invalidCsrfToken' },
+      { status: 404, error: 'not_found', key: 'notFound' },
+    ] as const
+    for (const entry of cases) {
+      const failure = {
+        ok: false as const,
+        status: entry.status,
+        error: entry.error,
+        retryAfterSeconds: null,
+      }
+      expect(formatApiError(failure, getCopy('en'))).toBe(getCopy('en').errors[entry.key])
+      expect(formatApiError(failure, getCopy('zh-CN'))).toBe(getCopy('zh-CN').errors[entry.key])
     }
-    expect(formatApiError(failure, getCopy('en'))).toBe(getCopy('en').errors.invalidResponse)
-    expect(formatApiError(failure, getCopy('zh-CN'))).toBe(getCopy('zh-CN').errors.invalidResponse)
   })
 })

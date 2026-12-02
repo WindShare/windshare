@@ -26,6 +26,13 @@
 .code-batch-head { justify-content: space-between; align-items: start; }
 .code-batch-head > div { flex: 1; min-width: 0; }
 .code-status { font-size: 0.8rem; color: var(--muted); }
+.code-batch-usage, .code-usage {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.code-breakdown, .code-last-redeemed { font-size: 0.8rem; color: var(--muted); }
 .code-batch button, .code-row { font-size: 0.86rem; }
 .code-batch button { min-height: 2.1rem; padding: 0.3rem 0.8rem; }
 .code-actions, .code-row { font-variant-numeric: tabular-nums; }

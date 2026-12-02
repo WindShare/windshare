@@ -109,10 +109,18 @@ export default defineConfig([
     },
     rules: {
       'no-restricted-imports': ['error', {
-        patterns: [{
-          group: ['cloudflare:*', 'node:*', '../../src/!(model)*'],
-          message: 'Browser admin UI may only import pure domain types from src/model.ts.',
-        }],
+        patterns: [
+          {
+            group: ['cloudflare:*', 'node:*'],
+            message: 'Browser admin UI must not depend on Cloudflare Workers or Node.js built-ins.',
+          },
+          {
+            // ESLint no-restricted-imports `group` uses gitignore matching (no bash extglob `!(...)`),
+            // so match any parent-traversing src/ import via regex and allow only src/model.
+            regex: '^(?:\\./)*(?:\\.\\./)+src(?:/(?!model(?:\\.[jt]s)?$)|$)',
+            message: 'Browser admin UI may only import pure domain types from src/model.ts.',
+          },
+        ],
       }],
     },
   },

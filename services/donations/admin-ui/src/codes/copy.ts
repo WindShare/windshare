@@ -1,6 +1,8 @@
 import type { Locale } from '../preferences'
 
 const english = {
+  title: 'SuperShare codes',
+  newBatch: 'New batch',
   future: 'Choose a future date and time.',
   invalidBatch: 'Check the batch size, uses and deadline.',
   generate: 'Generate codes',
@@ -19,6 +21,9 @@ const english = {
   copyFailed: 'Could not copy. Download the text file instead.',
   download: 'Download .txt',
   used: 'Redeemed',
+  batchSpec: (codes: number, uses: number, format: (value: number) => string) =>
+    `${format(codes)} ${codes === 1 ? 'code' : 'codes'} × ${format(uses)} ${uses === 1 ? 'use' : 'uses'}`,
+  lastRedeemed: 'Last redeemed',
   revokeBatch: 'Revoke batch',
   revokeCode: 'Revoke code',
   confirmRevokeBatch: 'Revoke batch',
@@ -41,6 +46,8 @@ const english = {
   savedCodes: 'Generated codes',
 }
 const chinese: typeof english = {
+  title: 'SuperShare 兑换码',
+  newBatch: '新建批次',
   future: '请选择未来的日期和时间。',
   invalidBatch: '请检查数量、使用次数和截止时间。',
   generate: '生成兑换码',
@@ -56,9 +63,12 @@ const chinese: typeof english = {
   once: '请保存这批兑换码，完整号码仅显示一次。',
   copy: '复制全部',
   copied: '已复制',
-  copyFailed: '复制失败，请下载文本文件。',
+  copyFailed: '复制失败，请改用「导出 .txt」。',
   download: '导出 .txt',
   used: '已核销',
+  batchSpec: (codes: number, uses: number, format: (value: number) => string) =>
+    `${format(codes)} 码 × ${format(uses)} 次`,
+  lastRedeemed: '最近核销',
   revokeBatch: '撤销整批',
   revokeCode: '撤销单码',
   confirmRevokeBatch: '确认撤销整批',

@@ -2,6 +2,11 @@ import { MAX_CODES, MAX_USES, MAX_NOTE_LENGTH, type BatchInput } from '../../../
 import { h } from '../dom'
 import type { CodeCopy } from './copy'
 
+// Align with backend MAX_EXPIRY and keep Chromium datetime-local locked to a 4-digit year segment.
+const MAX_EXPIRY_DATETIME = '9999-12-31T23:59'
+
+type FormFieldKey = 'plan' | 'count' | 'uses' | 'expires' | 'note'
+
 export function generationForm(t: CodeCopy, submit: (input: BatchInput) => void) {
   const plan = h(
     'select',
@@ -13,11 +18,11 @@ export function generationForm(t: CodeCopy, submit: (input: BatchInput) => void)
     h('input', { attrs: { type: 'number', min: '1', max, value: '1', required: true } })
   const count = numberField(String(MAX_CODES))
   const uses = numberField(String(MAX_USES))
-  const expires = h('input', { attrs: { type: 'datetime-local' } })
+  const expires = h('input', { attrs: { type: 'datetime-local', max: MAX_EXPIRY_DATETIME } })
   expires.addEventListener('input', () => expires.setCustomValidity(''))
   const note = h('input', { attrs: { type: 'text', maxlength: String(MAX_NOTE_LENGTH) } })
-  const labels = new Map<keyof CodeCopy, HTMLElement>()
-  const label = (key: keyof CodeCopy, input: HTMLElement) => {
+  const labels = new Map<FormFieldKey, HTMLElement>()
+  const label = (key: FormFieldKey, input: HTMLElement) => {
     const caption = h('span', null, t[key])
     labels.set(key, caption)
     return h('label', { className: 'field' }, caption, input)
@@ -60,5 +65,12 @@ export function generationForm(t: CodeCopy, submit: (input: BatchInput) => void)
     button.textContent = t.generate
     if (expires.validity.customError) expires.setCustomValidity(t.future)
   }
-  return { form, button, localize }
+  // Clear per-batch metadata after issuance so stale titles or deadlines never leak into later batches,
+  // while keeping plan/count/uses intact for repeated issuances of the same tier.
+  function resetBatchMetadata(): void {
+    expires.value = ''
+    expires.setCustomValidity('')
+    note.value = ''
+  }
+  return { form, button, localize, resetBatchMetadata }
 }

@@ -111,6 +111,8 @@ const SYNC_AFDIAN_KEYS = [
 
 const STATIC_ERROR_KEYS = {
   invalid_credentials: 'invalidCredentials',
+  invalid_csrf_token: 'invalidCsrfToken',
+  not_found: 'notFound',
   admin_not_configured: 'adminNotConfigured',
   afdian_not_configured: 'afdianNotConfigured',
   afdian_query_failed: 'afdianQueryFailed',

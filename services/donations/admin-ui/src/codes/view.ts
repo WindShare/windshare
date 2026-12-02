@@ -1,7 +1,7 @@
 import type { CodeBatch, CodePage, CodePreview, CreatedCodes } from '../../../src/model'
 import { renderReadError } from '../chrome'
 import { h } from '../dom'
-import { formatDateTime } from '../format'
+import { formatCount, formatDateTime } from '../format'
 import { getCopy } from '../locales'
 import type { Locale } from '../preferences'
 import { codeCopy, type CodeCopy } from './copy'
@@ -41,10 +41,42 @@ function dangerAction(
   return h('button', { className, attrs: { type: 'button', disabled }, on: { click } }, label)
 }
 
-function status(t: CodeCopy, b: CodeBatch): string {
-  if (b.revoked) return t.revoked
-  if (b.expires_at !== null && b.expires_at <= Date.now() / 1000) return t.expired
-  return b.total_used_count === b.code_count * b.max_uses ? t.exhausted : t.active
+type BatchStatus = 'active' | 'exhausted' | 'expired' | 'revoked'
+
+const BATCH_STATUS_BADGE: Readonly<Record<BatchStatus, string>> = {
+  active: 'badge good',
+  exhausted: 'badge',
+  expired: 'badge warning',
+  revoked: 'badge danger',
+}
+
+function batchStatus(b: CodeBatch): BatchStatus {
+  if (b.revoked) return 'revoked'
+  if (b.expires_at !== null && b.expires_at <= Date.now() / 1000) return 'expired'
+  return b.total_used_count >= b.code_count * b.max_uses ? 'exhausted' : 'active'
+}
+
+function codeUsageCell(t: CodeCopy, code: CodePreview, maxUses: number, locale: Locale): HTMLElement {
+  const summary = `${formatCount(code.used_count, locale)} / ${formatCount(maxUses, locale)}`
+  if (code.last_redeemed_at === null) {
+    return h('span', { className: 'code-usage' }, summary)
+  }
+  const stamp = formatDateTime(code.last_redeemed_at, locale)
+  return h(
+    'span',
+    { className: 'code-usage' },
+    summary,
+    h('span', { className: 'meta-sep', attrs: { 'aria-hidden': 'true' } }, '·'),
+    h(
+      'time',
+      {
+        className: 'code-last-redeemed',
+        title: `${t.lastRedeemed}: ${stamp.iso}`,
+        attrs: { datetime: stamp.iso },
+      },
+      stamp.label,
+    ),
+  )
 }
 
 function detailRows(t: CodeCopy, batch: CodeBatch, view: BatchView, page: CodePage<CodePreview>): HTMLElement {
@@ -57,9 +89,9 @@ function detailRows(t: CodeCopy, batch: CodeBatch, view: BatchView, page: CodePa
         { className: 'code-row' },
         h('small', null, '#' + c.seq),
         h('code', null, c.preview),
-        h('span', { className: 'code-usage' }, c.used_count + ' / ' + batch.max_uses),
+        codeUsageCell(t, c, batch.max_uses, view.locale),
         c.revoked
-          ? h('span', { className: 'code-row-action code-status' }, t.revoked)
+          ? h('span', { className: 'code-row-action badge danger' }, t.revoked)
           : dangerAction(
               t.revokeCode,
               () => view.revoke({ kind: 'code', batch, code: c }),
@@ -88,6 +120,9 @@ function batchRow(batch: CodeBatch, view: BatchView): HTMLElement {
     () => view.revoke({ kind: 'batch', batch }),
     view.busy || batch.revoked,
   )
+  const currentStatus = batchStatus(batch)
+  const fmt = (value: number): string => formatCount(value, view.locale)
+  const totalCapacity = batch.code_count * batch.max_uses
   return h(
     'article',
     { className: 'code-batch' },
@@ -104,12 +139,18 @@ function batchRow(batch: CodeBatch, view: BatchView): HTMLElement {
           [t[batch.plan], formatDateTime(batch.created_at, view.locale).label, expires].join(' · '),
         ),
       ),
-      h('span', { className: 'code-status' }, status(t, batch)),
+      h('span', { className: BATCH_STATUS_BADGE[currentStatus] }, t[currentStatus]),
     ),
     h(
       'div',
       { className: 'code-actions' },
-      h('span', null, t.used + ' ' + batch.total_used_count + ' / ' + batch.code_count * batch.max_uses),
+      h(
+        'span',
+        { className: 'code-batch-usage' },
+        `${t.used} ${fmt(batch.total_used_count)} / ${fmt(totalCapacity)}`,
+        h('span', { className: 'meta-sep', attrs: { 'aria-hidden': 'true' } }, '·'),
+        h('span', { className: 'code-breakdown' }, t.batchSpec(batch.code_count, batch.max_uses, fmt)),
+      ),
       open,
       revoke,
     ),

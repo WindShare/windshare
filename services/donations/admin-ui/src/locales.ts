@@ -113,6 +113,8 @@ export interface CopyCatalog {
     readonly duplicateExternalId: string
     readonly idempotencyKeyConflict: string
     readonly invalidCredentials: string
+    readonly invalidCsrfToken: string
+    readonly notFound: string
     readonly rateLimited: (seconds: number | null) => string
     readonly adminNotConfigured: string
     readonly afdianNotConfigured: string
@@ -263,6 +265,8 @@ const en: CopyCatalog = {
     duplicateExternalId: 'A donation with this reference ID already exists for this channel.',
     idempotencyKeyConflict: 'This submission was already recorded with earlier details. Close the dialog to view it.',
     invalidCredentials: 'Incorrect password.',
+    invalidCsrfToken: 'Session token changed (for example, after signing in from another tab). Reload the page and try again.',
+    notFound: 'The requested record could not be found. Refresh and try again.',
     rateLimited: sec => (sec ? `Too many attempts. Try again in ${sec}s.` : 'Too many attempts. Try again later.'),
     adminNotConfigured: 'Admin password is not configured on this worker.',
     afdianNotConfigured: 'Afdian sync token is not configured.',
@@ -413,6 +417,8 @@ const zhCN: CopyCatalog = {
     duplicateExternalId: '该渠道下已存在相同参考号的记录。',
     idempotencyKeyConflict: '此次提交已按先前内容入库，请关闭弹窗核对。',
     invalidCredentials: '管理密码不正确。',
+    invalidCsrfToken: '页面会话凭证已变化（例如在其他标签页重新登录），请刷新页面后重试。',
+    notFound: '未找到对应记录，请刷新列表后重试。',
     rateLimited: sec => (sec ? `尝试过于频繁，请 ${sec} 秒后再试。` : '尝试过于频繁，请稍后再试。'),
     adminNotConfigured: '服务未配置有效的管理密码。',
     afdianNotConfigured: '服务未配置爱发电同步密钥。',

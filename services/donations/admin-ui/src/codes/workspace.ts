@@ -27,10 +27,12 @@ function isUncertainMutationFailure(failure: ApiFailure): boolean {
 }
 
 export class CodesWorkspace {
-  readonly element = h('div', { className: 'stack' })
+  readonly element = h('div', { className: 'view' })
   private readonly session = new AbortController()
   private readonly api: CodeApi
   private readonly notify: () => void
+  private readonly heading: HTMLElement
+  private readonly formHeading: HTMLElement
   private readonly topSlot = h('div', { className: 'code-slot' })
   private readonly noticeSlot = h('div', { className: 'code-slot' })
   private readonly listSlot = h('div', { className: 'code-slot' })
@@ -59,16 +61,26 @@ export class CodesWorkspace {
     this.api = api
     this.locale = locale
     this.notify = notify
-    this.form = generationForm(codeCopy(locale), input => this.generate(input))
-    this.formPanel = h('section', { className: 'code-panel' }, h('h2', null, 'SuperShare'), this.form.form)
+    const initialCopy = codeCopy(locale)
+    this.heading = h('h1', null, initialCopy.title)
+    this.formHeading = h('h2', null, initialCopy.newBatch)
+    this.form = generationForm(initialCopy, input => this.generate(input))
+    this.formPanel = h('section', { className: 'code-panel' }, this.formHeading, this.form.form)
     this.topSlot.replaceChildren(this.formPanel)
     this.noticeSlot.hidden = true
-    this.element.replaceChildren(this.topSlot, this.noticeSlot, this.listSlot)
+    this.element.replaceChildren(
+      h('div', { className: 'page-title' }, this.heading),
+      this.topSlot,
+      this.noticeSlot,
+      this.listSlot,
+    )
   }
 
   show(locale: Locale): void {
     if (locale !== this.locale) {
       const nextCopy = codeCopy(locale)
+      this.heading.textContent = nextCopy.title
+      this.formHeading.textContent = nextCopy.newBatch
       this.form.localize(nextCopy)
       this.generatedPanel?.view.localize(nextCopy)
       this.locale = locale
@@ -226,6 +238,7 @@ export class CodesWorkspace {
       const res = await this.api.generate(input, this.session.signal)
       if (this.session.signal.aborted || !res) return
       if (res.ok) {
+        this.form.resetBatchMetadata()
         this.showGenerated(res.data)
         await this.load(null)
         return
