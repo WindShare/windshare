@@ -99,35 +99,122 @@ export function batchList(view: BatchView): HTMLElement {
   )
 }
 
-export function generatedCodes(result: CreatedCodes, t: CodeCopy, done: () => void): HTMLElement {
+const BLOB_REVOKE_DELAY_MS = 1000
+
+type CopyFeedbackState = 'none' | 'copied' | 'failed'
+
+export interface GeneratedCodesCallbacks {
+  readonly onSaved: () => void
+  readonly onDone: () => void
+}
+
+export interface GeneratedCodesView {
+  readonly element: HTMLElement
+  localize(next: CodeCopy): void
+}
+
+function feedbackText(state: CopyFeedbackState, t: CodeCopy): string {
+  if (state === 'copied') return t.copied
+  if (state === 'failed') return t.copyFailed
+  return ''
+}
+
+function feedbackClass(state: CopyFeedbackState): string {
+  if (state === 'copied') return 'code-feedback is-copied'
+  if (state === 'failed') return 'code-feedback is-error'
+  return 'code-feedback'
+}
+
+export function generatedCodes(
+  result: CreatedCodes,
+  initialCopy: CodeCopy,
+  callbacks: GeneratedCodesCallbacks,
+): GeneratedCodesView {
+  let copy = initialCopy
+  let feedbackState: CopyFeedbackState = 'none'
   const text = result.codes.join('\n')
-  const feedback = h('span', { role: 'status' })
-  const copy = action(t.copy, () => {
-    if (!navigator.clipboard) {
-      feedback.textContent = t.copyFailed
-      return
-    }
-    void navigator.clipboard
-      .writeText(text)
-      .then(() => {
-        feedback.textContent = t.copied
-      })
-      .catch(() => {
-        feedback.textContent = t.copyFailed
-      })
-  })
-  const download = action(t.download, () => {
+  const heading = h('h2', null, copy.savedCodes)
+  const hint = h('p', null, copy.once)
+  const feedback = h('span', { className: 'code-feedback', role: 'status' })
+
+  const setFeedback = (state: CopyFeedbackState): void => {
+    feedbackState = state
+    feedback.className = feedbackClass(state)
+    feedback.textContent = feedbackText(state, copy)
+  }
+
+  const copyBtn = h(
+    'button',
+    {
+      attrs: { type: 'button' },
+      on: {
+        click: () => {
+          if (!navigator.clipboard) {
+            setFeedback('failed')
+            return
+          }
+          void navigator.clipboard
+            .writeText(text)
+            .then(() => {
+              setFeedback('copied')
+              callbacks.onSaved()
+            })
+            .catch(() => {
+              setFeedback('failed')
+            })
+        },
+      },
+    },
+    copy.copy,
+  )
+
+  const downloadBtn = action(copy.download, () => {
     const url = URL.createObjectURL(new Blob([text + '\n'], { type: 'text/plain;charset=utf-8' }))
     const link = h('a', { attrs: { href: url, download: 'supershare-' + result.batch.id + '.txt' } })
     link.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    callbacks.onSaved()
+    window.setTimeout(() => URL.revokeObjectURL(url), BLOB_REVOKE_DELAY_MS)
   })
-  return h(
+
+  const doneBtn = h(
+    'button',
+    {
+      className: 'quiet code-done',
+      attrs: { type: 'button' },
+      on: { click: callbacks.onDone },
+    },
+    copy.saved,
+  )
+
+  const plaintext = h(
+    'pre',
+    {
+      className: 'code-plaintext',
+      attrs: { tabindex: '0' },
+      // Manual Ctrl+C from the code box counts as saving so single-code users aren't nagged.
+      on: { copy: () => callbacks.onSaved() },
+    },
+    text,
+  )
+
+  const element = h(
     'section',
     { className: 'code-panel' },
-    h('h2', null, t.savedCodes),
-    h('p', null, t.once),
-    h('pre', { className: 'code-plaintext', attrs: { tabindex: '0' } }, text),
-    h('div', { className: 'code-actions' }, copy, download, action(t.saved, done), feedback),
+    heading,
+    hint,
+    plaintext,
+    h('div', { className: 'code-actions' }, copyBtn, downloadBtn, feedback, doneBtn),
   )
+
+  const localize = (next: CodeCopy): void => {
+    copy = next
+    heading.textContent = copy.savedCodes
+    hint.textContent = copy.once
+    copyBtn.textContent = copy.copy
+    downloadBtn.textContent = copy.download
+    doneBtn.textContent = copy.saved
+    feedback.textContent = feedbackText(feedbackState, copy)
+  }
+
+  return { element, localize }
 }
