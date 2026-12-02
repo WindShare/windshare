@@ -2,13 +2,17 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/account"
+	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/internal/diaglog"
 )
 
@@ -100,5 +104,45 @@ func TestRelayAuthorizationTraceLevelsAndStartupFlushOrdering(t *testing.T) {
 	}
 	if len(authLevels) != 2 || authLevels[0] != "info" || authLevels[1] != "warn" {
 		t.Fatalf("relay_authorization trace levels = %v, want [info warn]", authLevels)
+	}
+}
+
+func TestReportDeniedAccountDetailSurfacesSanitizedReasonOnlyOnDeniedAccess(t *testing.T) {
+	store := &account.MemoryStore{}
+	if _, err := store.Update(t.Context(), func(record account.Record) (account.Record, error) {
+		record.Denial = "abuse\x1b[2Jhold"
+		return record, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := engine.New(engine.Config{
+		Network: &networkconfig.Config{
+			Authority: &account.Config{
+				URL:   "https://api.example",
+				Root:  [32]byte{1},
+				Store: store,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close(t.Context()) }()
+
+	var stderr bytes.Buffer
+	app := &App{Stderr: &stderr, application: eng}
+	// Non-access-denied failures must stay silent.
+	app.reportDeniedAccountDetail(errors.New("dial timeout"))
+	if stderr.Len() != 0 {
+		t.Fatalf("non-access-denied wrote %q", stderr.String())
+	}
+
+	app.reportDeniedAccountDetail(&relayset.AuthorizationError{State: relayset.AuthorizationDenied})
+	out := stderr.String()
+	if !strings.Contains(out, "Official-service access denied:") || !strings.Contains(out, "abuse") || !strings.Contains(out, "hold") {
+		t.Fatalf("denied detail = %q, want sanitized denial reason", out)
+	}
+	if strings.Contains(out, "\x1b[2J") {
+		t.Fatalf("denied detail leaked raw terminal control sequence: %q", out)
 	}
 }

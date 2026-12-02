@@ -518,13 +518,11 @@ func TestNodePolicyCacheRetainsVerifiedNonAnonymousPolicyUntilExpiryOrKeyRotatio
 			}
 			return Node{}, false
 		}
-		var allowAnonymous atomic.Bool
+		var publicRelay atomic.Uint32
+		publicRelay.Store(uint32(serviceauthority.RelayAuthenticated))
 		config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 			if request.URL.Path == "/.well-known/windshare" {
-				mode := serviceauthority.RelayAuthenticated
-				if allowAnonymous.Load() {
-					mode = serviceauthority.RelayAnonymous
-				}
+				mode := serviceauthority.PublicRelay(publicRelay.Load())
 				body := signTestNodeDescriptor(t, public, private, "wss://account-only.example/v2/ws", mode, config.Now())
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
 			}
@@ -561,8 +559,22 @@ func TestNodePolicyCacheRetainsVerifiedNonAnonymousPolicyUntilExpiryOrKeyRotatio
 		default:
 		}
 
+		// Transient states (budget_exhausted, unavailable, disabled) must never be cached as account-only.
+		for _, transient := range []serviceauthority.PublicRelay{
+			serviceauthority.RelayBudgetExhausted,
+			serviceauthority.RelayUnavailable,
+			serviceauthority.RelayDisabled,
+		} {
+			publicRelay.Store(uint32(transient))
+			time.Sleep(RefreshInterval)
+			synctest.Wait()
+			if got := service.nodes.policy("https://account-only.example", Node{Key: key}); got != nodeAnonymousUnknown {
+				t.Fatalf("transient state %v cached as policy %v, want nodeAnonymousUnknown", transient, got)
+			}
+		}
+
 		// Flipping the node to anonymous wakes the waiting share on next refresh.
-		allowAnonymous.Store(true)
+		publicRelay.Store(uint32(serviceauthority.RelayAnonymous))
 		time.Sleep(RefreshInterval)
 		synctest.Wait()
 		select {

@@ -51,10 +51,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 	}()
 	flushObservations, observationsDone := startShareObservationLoop(current.Observations(), runtime)
 
-	finishAccountProgress := accountcommand.Watch(ctx, a.application.Accounts(), a.terminalOutput().canvas)
-	defer finishAccountProgress()
 	ready, readyErr, authRequired := awaitShareStartup(current)
-	finishAccountProgress()
 	// Drain pre-publication observations before printing Link: so startup relay
 	// lines do not interleave after the published link and ready banner.
 	flushObservations()
@@ -92,10 +89,27 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 		runtime.StageCommandFailure(ExitNetwork, engine.Failure{Code: engine.FailureRelayAccessDenied})
 		return ExitNetwork
 	}
+	if !result.Value.Ready && result.Err != nil {
+		a.reportDeniedAccountDetail(result.Err)
+	}
 	// Close the engine before staging the final command result so shutdown
 	// failures align across exit code, trace, and human summary while
 	// diagnostics remain open.
 	return reportShareResult(runtime, result, publicationErr, closeEngine())
+}
+
+func (a *App) reportDeniedAccountDetail(cause error) {
+	if classifyFailure(cause).Code != engine.FailureRelayAccessDenied {
+		return
+	}
+	accounts := a.application.Accounts()
+	if accounts == nil {
+		return
+	}
+	snapshot, _ := accounts.Snapshot()
+	if snapshot.State == account.Denied && snapshot.Reason != "" {
+		a.writeCompleteLine("%s", accountcommand.Describe(snapshot))
+	}
 }
 
 func startShareObservationLoop(observations <-chan engine.Observation, runtime *commandRuntime) (func(), <-chan struct{}) {

@@ -76,31 +76,54 @@ type shareRouteEligibility interface {
 type publicationAvailabilityGate struct {
 	mu          sync.Mutex
 	frozen      bool
+	seq         uint64
 	hasLatest   bool
 	latest      relayset.SenderAvailability
 	hasEmitted  bool
 	lastEmitted relayset.SenderAvailability
 }
 
-// observe emits pre-publication availability immediately, and holds the first
-// EverReady snapshot until publication freezes link candidates so routes
-// retired at freeze time never cause a transient count flicker.
-func (g *publicationAvailabilityGate) observe(value relayset.SenderAvailability, emit func(relayset.SenderAvailability)) {
+// observe holds g.mu across non-blocking leaf notifications so emission order
+// stays causal. Pre-publication updates emit immediately; EverReady transitions
+// wait until publication freezes link candidates so retired routes never flicker
+// in CLI observations or desktop snapshots.
+func (g *publicationAvailabilityGate) observe(
+	status relayset.SenderStatus,
+	statusChanged, availabilityChanged bool,
+	notifyState func(),
+	emit func(relayset.SenderAvailability),
+) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.latest, g.hasLatest = value, true
-	if (!value.EverReady || g.frozen) && (!g.hasEmitted || g.lastEmitted != value) {
-		g.lastEmitted, g.hasEmitted = value, true
-		emit(value)
+	if availabilityChanged {
+		g.latest, g.hasLatest = status.Availability, true
+		g.seq++
+	}
+	if status.Availability.EverReady && !g.frozen {
+		return
+	}
+	if statusChanged && notifyState != nil {
+		notifyState()
+	}
+	if availabilityChanged && (!g.hasEmitted || g.lastEmitted != status.Availability) {
+		g.lastEmitted, g.hasEmitted = status.Availability, true
+		emit(status.Availability)
 	}
 }
 
-func (g *publicationAvailabilityGate) release(fallback relayset.SenderAvailability, emit func(relayset.SenderAvailability)) {
+func (g *publicationAvailabilityGate) sequence() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.seq
+}
+
+func (g *publicationAvailabilityGate) release(seqBeforeRead uint64, current relayset.SenderAvailability, emit func(relayset.SenderAvailability)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.frozen = true
-	current := fallback
-	if g.hasLatest {
+	// Prefer g.latest only if an ObserveStatus callback raced after the
+	// post-freeze Status() read; otherwise emit current directly.
+	if g.hasLatest && g.seq != seqBeforeRead {
 		current = g.latest
 	}
 	if !g.hasEmitted || g.lastEmitted != current {
@@ -197,11 +220,10 @@ func (s *activeShare) run(ctx, resourceContext context.Context, request Request)
 			o.emit(Observation{RelayAvailability: &availability})
 		}
 		status.ObserveStatus(func(value relayset.SenderStatus) {
-			if value != previous {
-				d.Control.NotifyStateChanged()
-			}
-			if value.Availability != previous.Availability {
-				s.availability.observe(value.Availability, emitAvailability)
+			statusChanged := value != previous
+			availabilityChanged := value.Availability != previous.Availability
+			if statusChanged || availabilityChanged {
+				s.availability.observe(value, statusChanged, availabilityChanged, d.Control.NotifyStateChanged, emitAvailability)
 			}
 			previous = value
 		})
@@ -253,7 +275,9 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 	s.server = startSessionServer(resourceContext, s.factory, s.relays, o)
 	registrations := s.freezePublishedRegistrations(initial, candidates)
 	if status, ok := s.relays.(interface{ Status() relayset.SenderStatus }); ok {
-		s.availability.release(status.Status().Availability, func(availability relayset.SenderAvailability) {
+		seqBefore := s.availability.sequence()
+		current := status.Status().Availability
+		s.availability.release(seqBefore, current, func(availability relayset.SenderAvailability) {
 			o.emit(Observation{RelayAvailability: &availability})
 		})
 	}
@@ -277,10 +301,26 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 	}
 }
 
+func ineligibleShareRoutes(candidates map[string]relayprofile.Registration) map[string]bool {
+	var ineligible map[string]bool
+	for url, candidate := range candidates {
+		if eligible, ok := candidate.Authorization.(shareRouteEligibility); ok && !eligible.EligibleForShare() {
+			if ineligible == nil {
+				ineligible = make(map[string]bool)
+			}
+			ineligible[url] = true
+		}
+	}
+	return ineligible
+}
+
 func (s *activeShare) freezePublishedRegistrations(initial []string, candidates map[string]relayprofile.Registration) relayset.SenderRegistrations {
 	if source, ok := s.relays.(interface {
 		FreezeRegistrations(keep func(string) bool) relayset.SenderRegistrations
 	}); ok {
+		// Evaluate account/directory eligibility outside Sender.mu so the keep
+		// predicate stays strictly leaf-level and non-blocking under Sender.mu.
+		ineligible := ineligibleShareRoutes(candidates)
 		var retiredUnverified, retiredIneligible []string
 		registrations := source.FreezeRegistrations(func(url string) bool {
 			candidate, ok := candidates[url]
@@ -292,7 +332,7 @@ func (s *activeShare) freezePublishedRegistrations(initial []string, candidates 
 				retiredUnverified = append(retiredUnverified, url)
 				return false
 			}
-			if eligible, ok := candidate.Authorization.(shareRouteEligibility); ok && !eligible.EligibleForShare() {
+			if ineligible[url] {
 				retiredIneligible = append(retiredIneligible, url)
 				return false
 			}

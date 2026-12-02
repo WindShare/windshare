@@ -37,7 +37,7 @@ func TestAnonymousAttributionWaitsForEveryRegistrationOutcome(t *testing.T) {
 			share := service.NewShareAuthorization(t.Context())
 			defer share.Close()
 			for _, address := range []string{"primary", "secondary"} {
-				service.nodes.put(address, &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+				service.nodes.put(address, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 			}
 			first := reserveBearer(t, &Source{share: share, address: "primary"}, "")
 			if err := service.install(t.Context(), Record{}, ticket, true); err != nil {
@@ -101,7 +101,7 @@ func TestFirstShareUsesNewTicketAfterAnonymousUpgradeFailure(t *testing.T) {
 	}))
 	t.Cleanup(backup.Close)
 
-	service.nodes.put(anonymous.URL, &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put(anonymous.URL, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 	share := service.NewShareAuthorization(ctx)
 	defer share.Close()
 	registration := testRegistrationConfig(t)
@@ -199,13 +199,15 @@ func TestAccountReservationNotSentReleasesTentativeCredential(t *testing.T) {
 func TestAnonymousShareExcludesKnownAccountOnlyRelayWithoutDialing(t *testing.T) {
 	config, ticket := accountFixture(t)
 	service := testService(t, config)
-	service.nodes.put("anonymous-node", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
-	service.nodes.put("account-only", &nodeState{key: [32]byte{1}, anonymous: false, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put("anonymous-node", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put("account-only", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAuthenticated, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put("budget-exhausted", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayBudgetExhausted, available: true, expires: config.Now().Add(time.Hour)})
 
 	share := service.NewShareAuthorization(t.Context())
 	defer share.Close()
 	anonSource := &Source{share: share, address: "anonymous-node"}
 	accountOnlySource := &Source{share: share, address: "account-only"}
+	budgetSource := &Source{share: share, address: "budget-exhausted"}
 	unknownSource := &Source{share: share, address: "uncached-node"}
 
 	// Before attribution commits, account-only nodes remain eligible (the share could still bind an account).
@@ -222,18 +224,20 @@ func TestAnonymousShareExcludesKnownAccountOnlyRelayWithoutDialing(t *testing.T)
 	if accountOnlySource.EligibleForShare() {
 		t.Fatal("known account-only relay stayed eligible after anonymous commit")
 	}
-	if !anonSource.EligibleForShare() || !unknownSource.EligibleForShare() {
-		t.Fatal("anonymous or uncached relay wrongly excluded after anonymous commit")
+	if !anonSource.EligibleForShare() || !unknownSource.EligibleForShare() || !budgetSource.EligibleForShare() {
+		t.Fatal("anonymous, uncached, or transiently budget-exhausted relay wrongly excluded after anonymous commit")
 	}
 
 	excluded := accountOnlySource.ReserveRegistrationAuthorization()
 	if excluded.State != serviceauthority.AdmissionAnonymousDisallowed || excluded.Bearer != "" || excluded.Anonymous {
 		t.Fatalf("account-only relay authorization = %+v, want anonymous_disallowed", excluded)
 	}
-	// Unknown/expired policy nodes still get anonymous AdmissionReady so recovery is never held up by cache expiry.
-	fallback := unknownSource.ReserveRegistrationAuthorization()
-	if fallback.State != serviceauthority.AdmissionReady || fallback.Bearer != "" || !fallback.Anonymous {
-		t.Fatalf("uncached relay after anonymous commit = %+v, want ready anonymous", fallback)
+	// Transiently budget-exhausted and uncached nodes stay retryable on already-anonymous shares.
+	for _, candidate := range []*Source{budgetSource, unknownSource} {
+		fallback := candidate.ReserveRegistrationAuthorization()
+		if fallback.State != serviceauthority.AdmissionReady || fallback.Bearer != "" || !fallback.Anonymous {
+			t.Fatalf("%s after anonymous commit = %+v, want ready anonymous", candidate.address, fallback)
+		}
 	}
 
 	// Account-bound shares must never set Anonymous=true and keep account-only nodes eligible.

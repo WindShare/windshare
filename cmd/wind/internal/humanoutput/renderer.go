@@ -47,6 +47,7 @@ type Renderer struct {
 	lastProgress            transfer.ReceiveProgressSnapshot
 	hasLastProgress         bool
 	lastSharedAuthorization serviceauthority.AdmissionState
+	connectedOrigins        map[engine.RelayOrigin]bool
 	lastAvailabilityMessage string
 }
 
@@ -72,6 +73,7 @@ func (renderer *Renderer) finish(lines ...terminalcanvas.Line) {
 	renderer.hasRedirectedDiscovery = false
 	renderer.hasLastProgress = false
 	renderer.lastSharedAuthorization = 0
+	clear(renderer.connectedOrigins)
 	renderer.lastAvailabilityMessage = ""
 }
 
@@ -116,7 +118,10 @@ func (renderer *Renderer) RenderRelayConnected(isShare bool) {
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
-	renderer.lastSharedAuthorization = 0
+	if !isShare {
+		renderer.lastSharedAuthorization = 0
+		clear(renderer.connectedOrigins)
+	}
 	caps := renderer.capabilities.Snapshot()
 	symbols := SelectSymbols(caps.Unicode)
 	if isShare && renderer.mainVisible(caps) {
@@ -147,26 +152,41 @@ func isSharedOfficialAuthorization(state serviceauthority.AdmissionState) bool {
 	}
 }
 
+func (renderer *Renderer) suppressRelayAuthorizationLocked(event engine.RelayAuthorization) bool {
+	if renderer.verbose {
+		return false
+	}
+	// Internal attribution coordination and anonymous-share node exclusions
+	// are non-actionable for ordinary users; keep them in -v and --trace.
+	if isInternalRelayAuthorization(event.State) {
+		return true
+	}
+	// Shared official-service states are observed once per relay goroutine;
+	// suppress consecutive duplicates in default mode so startup stays concise.
+	// Only an origin that already completed an earlier connection starts a new
+	// recovery cycle; a slower sibling still finishing startup stays deduplicated.
+	if !isSharedOfficialAuthorization(event.State) {
+		return false
+	}
+	if renderer.connectedOrigins[event.Origin] {
+		clear(renderer.connectedOrigins)
+		renderer.lastSharedAuthorization = 0
+	}
+	if renderer.lastSharedAuthorization == event.State {
+		return true
+	}
+	renderer.lastSharedAuthorization = event.State
+	return false
+}
+
 func (renderer *Renderer) RenderRelayAuthorization(event engine.RelayAuthorization) {
 	if renderer == nil {
 		return
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
-	if !renderer.verbose {
-		// Internal attribution coordination and anonymous-share node exclusions
-		// are non-actionable for ordinary users; keep them in -v and --trace.
-		if isInternalRelayAuthorization(event.State) {
-			return
-		}
-		// Shared official-service states are observed once per relay goroutine;
-		// suppress consecutive duplicates in default mode so startup stays concise.
-		if isSharedOfficialAuthorization(event.State) {
-			if renderer.lastSharedAuthorization == event.State {
-				return
-			}
-			renderer.lastSharedAuthorization = event.State
-		}
+	if renderer.suppressRelayAuthorizationLocked(event) {
+		return
 	}
 	caps := renderer.capabilities.Snapshot()
 	if line, ok := formatRelayAuthorization(event, SelectSymbols(caps.Unicode)); ok {
@@ -180,8 +200,11 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery) {
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
-	if event.State == engine.RelayRecoverySucceeded {
-		renderer.lastSharedAuthorization = 0
+	if event.State == engine.RelayRecoverySucceeded && event.Origin.Valid() {
+		if renderer.connectedOrigins == nil {
+			renderer.connectedOrigins = make(map[engine.RelayOrigin]bool)
+		}
+		renderer.connectedOrigins[event.Origin] = true
 	}
 	if !renderer.verbose {
 		if event.State == engine.RelayRecoveryStarted {

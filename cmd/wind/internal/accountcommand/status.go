@@ -1,15 +1,11 @@
 package accountcommand
 
 import (
-	"context"
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
-	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/account"
 )
@@ -120,40 +116,4 @@ func IdentityLines(value account.Snapshot) []string {
 	}
 	lines = append(lines, "Account: "+value.Account, "Credential: "+value.Credential)
 	return lines
-}
-
-// Watch owns the progress row only for live account registration progress
-// until initial publication, so transfer progress never competes with setup
-// and other shared authorization states are not duplicated beside humanoutput.
-func Watch(ctx context.Context, service *account.Service, canvas *terminalcanvas.Canvas) func() {
-	if service == nil {
-		return func() {}
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer canvas.FinishProgress()
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		previous := ""
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				value, _ := service.Snapshot()
-				if !value.Active || value.State != account.Registering {
-					continue
-				}
-				message := Describe(value)
-				if message != previous {
-					canvas.ReplaceProgress(terminalcanvas.Plain(message))
-					previous = message
-				}
-			}
-		}
-	}()
-	var once sync.Once
-	return func() { once.Do(func() { cancel(); <-done }) }
 }

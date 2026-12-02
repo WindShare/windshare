@@ -107,7 +107,7 @@ func TestShareWaitsForConfirmedSelectionAfterLocalReadFailure(t *testing.T) {
 	store.record = cachedRecord(first)
 	config.Store = store
 	service := testService(t, config)
-	service.nodes.put("primary", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put("primary", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 
 	failure := errors.New("could not open shared account state")
 	store.err = failure
@@ -157,7 +157,7 @@ func TestLoggedInShareWaitsForTicketRenewalBeforeAnonymousFallback(t *testing.T)
 			})
 
 			service := testService(t, config)
-			service.nodes.put("global", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+			service.nodes.put("global", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 			share := service.NewShareAuthorization(t.Context())
 			defer share.Close()
 			share.beginOfficialUse()
@@ -205,7 +205,7 @@ func TestLoggedInShareWaitsForTicketRenewalBeforeAnonymousFallback(t *testing.T)
 			})
 
 			service := testService(t, config)
-			service.nodes.put("global", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+			service.nodes.put("global", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 			first := service.NewShareAuthorization(t.Context())
 			first.beginOfficialUse()
 			synctest.Wait()
@@ -260,7 +260,7 @@ func TestLoggedInShareWaitsForTicketRenewalBeforeAnonymousFallback(t *testing.T)
 			service.mu.Lock()
 			service.adoptLocked(Record{SetupSecret: "new-selection"})
 			service.mu.Unlock()
-			service.nodes.put("global", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+			service.nodes.put("global", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 
 			global := &Source{share: share, address: "global"}
 			waiting := global.ReserveRegistrationAuthorization()
@@ -333,7 +333,7 @@ func TestCorruptOrUnreadableAccountStoreRequiresActionWithoutAnonymousFallback(t
 			config.Store = FileStore{Path: path}
 
 			service := testService(t, config)
-			service.nodes.put("primary", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+			service.nodes.put("primary", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 			if snapshot, _ := service.Snapshot(); snapshot.State != StorageError || snapshot.Reason == "" {
 				t.Fatalf("startup snapshot = %+v, want storage_error", snapshot)
 			}
@@ -388,7 +388,7 @@ func TestCorruptingAccountStoreAfterHealthyLoadRecoversWhenRestored(t *testing.T
 	}
 
 	service := testService(t, config)
-	service.nodes.put("primary", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put("primary", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 	if err := os.WriteFile(path, []byte("{corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +432,7 @@ func TestPersistentStoreReadErrorEscalatesToUserActionAndRecovers(t *testing.T) 
 		config.Store = store
 
 		service := testService(t, config)
-		service.nodes.put("primary", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+		service.nodes.put("primary", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 		share := service.NewShareAuthorization(t.Context())
 		defer share.Close()
 		source := share.Source("primary")
@@ -504,7 +504,7 @@ func TestPrepareShareAuthorizationAfterCloseFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service.nodes.put("primary", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put("primary", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 	service.Close()
 
 	share := service.PrepareShareAuthorization(t.Context())
@@ -532,7 +532,7 @@ func TestPrepareShareAuthorizationCloseCancelsInFlightLoadImmediately(t *testing
 			t.Fatal(err)
 		}
 		defer service.Close()
-		service.nodes.put("primary", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+		service.nodes.put("primary", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 
 		store.block.Store(true)
 		share := service.PrepareShareAuthorization(context.Background())

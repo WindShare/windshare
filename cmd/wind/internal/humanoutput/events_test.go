@@ -262,7 +262,9 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingAttribution})
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true})
 		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
-		// After a relay succeeds, a later shared authorization state renders again.
+		// A slower sibling finishing startup after eu connected must stay deduplicated.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
+		// After eu already connected, a later recovery-cycle wait renders once again.
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, State: serviceauthority.AdmissionPendingSetup})
 
 		out := harness.buffer.String()
@@ -274,6 +276,19 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 		}
 		if strings.Contains(out, "cn1.example:443") {
 			t.Fatalf("default output leaked internal cn1 coordination: %q", out)
+		}
+	})
+
+	t.Run("default mode deduplicates shared recovery wait across two connected relays", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, State: serviceauthority.AdmissionExpired})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 2, State: serviceauthority.AdmissionExpired})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Refreshing account access"); got != 1 {
+			t.Fatalf("expired refresh line count = %d, want 1 across two connected relays; output=%q", got, out)
 		}
 	})
 

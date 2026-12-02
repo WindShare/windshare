@@ -1,14 +1,10 @@
 package accountcommand
 
 import (
-	"bytes"
-	"context"
 	"math"
 	"testing"
-	"testing/synctest"
 	"time"
 
-	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/account"
 )
@@ -130,30 +126,4 @@ func TestFormatPriorityDuration(t *testing.T) {
 			t.Errorf("formatPriorityDuration(%d) = %q, want %q", tc.seconds, got, tc.want)
 		}
 	}
-}
-
-func TestWatchSkipsPendingSetupAlreadyReportedByHumanOutput(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		service, err := account.New(account.Config{
-			URL:   "https://api.example",
-			Root:  [32]byte{1},
-			Store: &account.MemoryStore{},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer service.Close()
-		release := service.ObserveAccount()
-		defer release()
-
-		var buf bytes.Buffer
-		canvas := terminalcanvas.New(terminalcanvas.Config{Writer: &buf})
-		stop := Watch(context.Background(), service, canvas)
-		time.Sleep(2 * time.Second)
-		synctest.Wait()
-		stop()
-		if buf.Len() != 0 {
-			t.Fatalf("Watch emitted non-registration status onto canvas: %q", buf.String())
-		}
-	})
 }

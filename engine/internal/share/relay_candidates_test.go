@@ -307,8 +307,16 @@ func TestSharePublicationRetiresAnonymousIneligibleOfficialRouteAndDefersReadyAv
 	}
 	var availMu sync.Mutex
 	var availEvents []relayset.SenderAvailability
+	var prePublishStateNotifications atomic.Int32
 	dependencies := nativeDependencies(t)
 	dependencies.PollNetwork = func(ctx context.Context, _ func()) { <-ctx.Done() }
+	dependencies.Control.StateChanged = func() {
+		// StateChanged runs under Sender.mu during ObserveStatus, so only inspect
+		// Controller.Startup (never RelayStatus) here.
+		if _, _, settled := dependencies.Controller.Startup(); !settled {
+			prePublishStateNotifications.Add(1)
+		}
+	}
 	dependencies.Control.Emit = func(event task.Event) bool {
 		if obs, ok := event.(Observation); ok && obs.RelayAvailability != nil {
 			availMu.Lock()
@@ -386,7 +394,36 @@ func TestSharePublicationRetiresAnonymousIneligibleOfficialRouteAndDefersReadyAv
 			t.Fatal(err)
 		}
 	}
+	// Only the initial pre-ready status notification (Total=2, Available=0) should
+	// fire before publication; the transient unfrozen EverReady notification is held.
+	if got := prePublishStateNotifications.Load(); got > 1 {
+		t.Fatalf("pre-publish StateChanged count = %d, want <= 1 (unfrozen EverReady leaked)", got)
+	}
 	if !slices.Equal(retiredRelays, []string{cnURL}) {
 		t.Fatalf("retired ineligible diagnostic = %v, want [%s]", retiredRelays, cnURL)
+	}
+}
+
+func TestPublicationAvailabilityGateReleaseUsesFrozenSnapshotWithoutCallback(t *testing.T) {
+	var gate publicationAvailabilityGate
+	var emitted []relayset.SenderAvailability
+	var notifications int
+	emit := func(v relayset.SenderAvailability) { emitted = append(emitted, v) }
+	notify := func() { notifications++ }
+
+	pre := relayset.SenderAvailability{Available: 0, Total: 2, EverReady: false}
+	gate.observe(relayset.SenderStatus{Availability: pre}, true, true, notify, emit)
+	unfrozen := relayset.SenderAvailability{Available: 1, Total: 2, EverReady: true}
+	gate.observe(relayset.SenderStatus{Availability: unfrozen}, true, true, notify, emit)
+	if notifications != 1 || len(emitted) != 1 || emitted[0] != pre {
+		t.Fatalf("before release: notifications=%d emitted=%+v", notifications, emitted)
+	}
+
+	seqBefore := gate.sequence()
+	frozen := relayset.SenderAvailability{Available: 1, Total: 1, EverReady: true}
+	// Even if FreezeRegistrations did not fire ObserveStatus, release emits frozen current.
+	gate.release(seqBefore, frozen, emit)
+	if len(emitted) != 2 || emitted[1] != frozen {
+		t.Fatalf("after release without callback: emitted=%+v, want [pre frozen]", emitted)
 	}
 }

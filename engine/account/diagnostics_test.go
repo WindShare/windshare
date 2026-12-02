@@ -146,7 +146,7 @@ func TestAccountDiagnosticsCaptureRegistrationFallbackAndStorageErrorWithoutSlog
 	service.state = Unavailable
 	service.retryAt = config.Now().Add(time.Minute)
 	service.nodes.put("https://node.example", &nodeState{
-		key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour),
+		key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour),
 	})
 	service.mu.Unlock()
 	share := &ShareAuthorization{service: service}

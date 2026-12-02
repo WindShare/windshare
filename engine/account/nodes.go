@@ -15,10 +15,10 @@ import (
 )
 
 type nodeState struct {
-	key       [32]byte
-	expires   time.Time
-	anonymous bool
-	available bool
+	key         [32]byte
+	expires     time.Time
+	publicRelay serviceauthority.PublicRelay
+	available   bool
 }
 
 type nodePoller struct {
@@ -111,7 +111,16 @@ const (
 )
 
 func (state nodeState) permits(key [32]byte, now time.Time) bool {
-	return state.key == key && state.expires.After(now) && state.anonymous && state.available
+	return state.key == key && state.expires.After(now) && state.available && state.publicRelay == serviceauthority.RelayAnonymous
+}
+
+func (state nodeState) disallowsAnonymous(key [32]byte, now time.Time) bool {
+	return state.key == key && state.expires.After(now) && state.available && state.publicRelay == serviceauthority.RelayAuthenticated
+}
+
+func (state nodeState) cacheable(now time.Time) bool {
+	return state.expires.After(now) && state.available &&
+		(state.publicRelay == serviceauthority.RelayAnonymous || state.publicRelay == serviceauthority.RelayAuthenticated)
 }
 
 func (cache *nodePolicyCache) policy(address string, node Node) nodeAnonymousPolicy {
@@ -121,16 +130,17 @@ func (cache *nodePolicyCache) policy(address string, node Node) nodeAnonymousPol
 	if !ok {
 		return nodeAnonymousUnknown
 	}
-	if state.key != node.Key || !state.expires.After(cache.now()) {
-		// Evict expired or key-mismatched entries on read so callers immediately
-		// rediscover against the node's current directory key.
-		delete(cache.policies, address)
-		return nodeAnonymousUnknown
-	}
-	if state.anonymous && state.available {
+	now := cache.now()
+	if state.permits(node.Key, now) {
 		return nodeAnonymousPermitted
 	}
-	return nodeAnonymousDisallowed
+	if state.disallowsAnonymous(node.Key, now) {
+		return nodeAnonymousDisallowed
+	}
+	// Evict expired, key-mismatched, or transient/non-policy entries on read so
+	// callers rediscover against the node's current directory key and state.
+	delete(cache.policies, address)
+	return nodeAnonymousUnknown
 }
 
 func (cache *nodePolicyCache) permitsAnonymous(address string, node Node) bool {
@@ -201,16 +211,17 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 		now := cache.now()
 		before := cache.policies[address].permits(node.Key, now)
 		next := nodeState{
-			key:       node.Key,
-			expires:   time.Unix(int64(descriptor.ExpiresAt), 0),
-			anonymous: descriptor.PublicRelay == serviceauthority.RelayAnonymous,
-			available: descriptor.Services.Relay,
+			key:         node.Key,
+			expires:     time.Unix(int64(descriptor.ExpiresAt), 0),
+			publicRelay: descriptor.PublicRelay,
+			available:   descriptor.Services.Relay,
 		}
 		permits = next.permits(node.Key, now)
-		if next.expires.After(now) {
-			// Retain verified signed non-anonymous policies until expiry or key
-			// rotation so already-anonymous shares can skip account-only nodes
-			// without dialing them and triggering spurious access-denied errors.
+		if next.cacheable(now) {
+			// Retain verified signed anonymous and account-only policies until expiry
+			// or key rotation. Transient states (budget_exhausted, unavailable,
+			// disabled) are evicted so already-anonymous shares keep them retryable
+			// instead of misclassifying them as account-only.
 			cache.policies[address] = next
 		} else {
 			delete(cache.policies, address)

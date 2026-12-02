@@ -174,13 +174,22 @@ func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 
 func (s *Sender) recordRegistrationFailureLocked(url string, err error) func() {
 	s.registrationErrors = append(s.registrationErrors, &RegistrationFailure{URL: url, Cause: err})
-	if !isAnonymousDisallowed(err) || len(s.routes) <= 1 {
+	if !isAnonymousDisallowed(err) {
 		return s.setRegistrationLocked(url, routeRegistration{terminal: true})
 	}
-	notifyFallback := s.advanceStartupLocked(url, routeRegistration{terminal: true})
-	// Exclude an account-only route from an already-anonymous share rather than
-	// keeping it as a broken terminal route while other routes remain active.
-	if _, stillSelected := s.routes[url]; stillSelected {
+	current, exists := s.routes[url]
+	if !exists || current.terminal {
+		return nil
+	}
+	terminal := routeRegistration{terminal: true}
+	// Mark the route terminal before advancing startup fallback so wave drops
+	// prefer retiring this route and community standbys observe it as failed.
+	s.routes[url] = terminal
+	notifyFallback := s.advanceStartupLocked(url, terminal)
+	// Exclude an account-only route from an already-anonymous share only while
+	// another non-terminal route remains active (or was just promoted); keep it
+	// terminal when no viable route remains so startup fails closed accurately.
+	if _, stillSelected := s.routes[url]; stillSelected && s.hasOtherNonTerminalRouteLocked(url) {
 		s.retireRouteLocked(url)
 		if s.startup != nil {
 			s.startup.dropActive(url)
@@ -190,6 +199,15 @@ func (s *Sender) recordRegistrationFailureLocked(url string, err error) func() {
 		s.observer(s.statusLocked())
 	}
 	return notifyFallback
+}
+
+func (s *Sender) hasOtherNonTerminalRouteLocked(excluded string) bool {
+	for url, registration := range s.routes {
+		if url != excluded && !registration.terminal {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Sender) finishPendingLocked() {

@@ -105,46 +105,67 @@ func (lifecycle *SenderLifecycle) recoverRegistration(callerContext, recoveryCon
 		if errors.Is(dialErr, errParked) {
 			event.State = AttemptParked
 			lifecycle.observeRecoveryAttempt(event)
-			if attempt != ^uint32(0) {
-				attempt++
-			}
+			attempt = nextAttemptNumber(attempt)
 			continue
 		}
-		if authErr := lifecycle.anonymousAccessDenied(&event, authorization, dialErr); authErr != nil {
-			return authErr
+		if terminalErr := lifecycle.terminalDialFailure(&event, authorization, dialErr); terminalErr != nil {
+			return terminalErr
 		}
-		if lifecycle.registrationFailed(&event, dialErr) {
-			return dialErr
+		if err := lifecycle.markRetrying(); err != nil {
+			return err
 		}
-		lifecycle.mu.Lock()
-		if lifecycle.stopping {
-			lifecycle.mu.Unlock()
-			return ErrStopped
-		}
-		if lifecycle.generation == 0 {
-			lifecycle.setRegistrationLocked(RegistrationRetrying)
-		}
-		lifecycle.mu.Unlock()
-		now := lifecycle.config.Clock.Now()
-		slow = slow || !now.Add(delay).Before(deadline)
-		wait := max(lifecycle.retryDelay(delay, slow), event.ServerRetryAt.Sub(now))
-		// Announce the actual wait crossing the fast window without delaying this retry further.
-		slow = slow || !now.Add(wait).Before(deadline)
-		event.NextDelay = wait
-		lifecycle.observeRecoveryAttempt(event)
-		if slow && !waitingAnnounced {
-			event.State, event.Failure, event.Slow, event.NextDelay = AttemptWaiting, nil, true, wait
-			lifecycle.observeRecoveryAttempt(event)
-			waitingAnnounced = true
-		}
+		wait := lifecycle.nextRetryWait(&event, &slow, &waitingAnnounced, deadline, delay)
 		if err := lifecycle.config.Clock.Wait(recoveryContext, wait, lifecycle.wake); err != nil {
 			return lifecycle.attemptCause(callerContext, recoveryContext, err)
 		}
 		delay = min(delay*2, senderRelayRetryMaximum)
-		if attempt != ^uint32(0) {
-			attempt++
-		}
+		attempt = nextAttemptNumber(attempt)
 	}
+}
+
+func nextAttemptNumber(attempt uint32) uint32 {
+	if attempt == ^uint32(0) {
+		return attempt
+	}
+	return attempt + 1
+}
+
+func (lifecycle *SenderLifecycle) terminalDialFailure(event *Attempt, authorization Authorization, dialErr error) error {
+	if authErr := lifecycle.anonymousAccessDenied(event, authorization, dialErr); authErr != nil {
+		return authErr
+	}
+	if lifecycle.registrationFailed(event, dialErr) {
+		return dialErr
+	}
+	return nil
+}
+
+func (lifecycle *SenderLifecycle) markRetrying() error {
+	lifecycle.mu.Lock()
+	defer lifecycle.mu.Unlock()
+	if lifecycle.stopping {
+		return ErrStopped
+	}
+	if lifecycle.generation == 0 {
+		lifecycle.setRegistrationLocked(RegistrationRetrying)
+	}
+	return nil
+}
+
+func (lifecycle *SenderLifecycle) nextRetryWait(event *Attempt, slow, waitingAnnounced *bool, deadline time.Time, delay time.Duration) time.Duration {
+	now := lifecycle.config.Clock.Now()
+	*slow = *slow || !now.Add(delay).Before(deadline)
+	wait := max(lifecycle.retryDelay(delay, *slow), event.ServerRetryAt.Sub(now))
+	// Announce the actual wait crossing the fast window without delaying this retry further.
+	*slow = *slow || !now.Add(wait).Before(deadline)
+	event.NextDelay = wait
+	lifecycle.observeRecoveryAttempt(*event)
+	if *slow && !*waitingAnnounced {
+		event.State, event.Failure, event.Slow, event.NextDelay = AttemptWaiting, nil, true, wait
+		lifecycle.observeRecoveryAttempt(*event)
+		*waitingAnnounced = true
+	}
+	return wait
 }
 
 func (lifecycle *SenderLifecycle) beginAttempt(ctx context.Context) (AttemptPermit, error) {
@@ -282,11 +303,13 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 }
 
 func (lifecycle *SenderLifecycle) anonymousAccessDenied(event *Attempt, authorization Authorization, dialErr error) error {
-	if !authorization.Anonymous || !isRelayAccessDenied(dialErr) {
+	// Only initial startup registration (generation == 0) treats an anonymous
+	// AccessDenied as an account-only route exclusion. Once this relay already
+	// admitted the share (generation > 0), a later AccessDenied signals active
+	// revocation or policy refusal and must remain a visible terminal failure.
+	if lifecycle.generation != 0 || !authorization.Anonymous || !isRelayAccessDenied(dialErr) {
 		return nil
 	}
-	// An official anonymous dial rejected with AccessDenied means this relay
-	// requires an account rather than indicating a broken user credential.
 	authErr := &AuthorizationError{State: AuthorizationAnonymousDisallowed, Cause: dialErr}
 	event.State, event.Authorization, event.Failure, event.Terminal = AttemptAuthorization, AuthorizationAnonymousDisallowed, authErr, true
 	lifecycle.observeRecoveryAttempt(*event)

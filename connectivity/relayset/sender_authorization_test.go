@@ -485,4 +485,284 @@ func TestAnonymousDisallowedRetiresAccountOnlyRouteAndPreservesOtherReadyRoute(t
 			t.Fatal(err)
 		}
 	})
+
+	t.Run("post-publication anonymous AccessDenied remains terminal recovery failure", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		var dialCount int
+		firstDropped := make(chan struct{})
+		dialer := &senderRelayTestDialer{dial: func(_ context.Context, cfg relayv2.SenderConfig) (SenderConnection, error) {
+			dialCount++
+			switch dialCount {
+			case 1:
+				return NewSenderConnection(&senderRelayTestEndpoint{
+					accept: func(context.Context) (*relayv2.Channel, error) {
+						<-firstDropped
+						return nil, relayv2.ErrClosed
+					},
+				}), nil
+			case 2:
+				// RESUME reports NotFound so the lifecycle performs a fresh anonymous REGISTER.
+				return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorNotFound}
+			default:
+				return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorAccessDenied}
+			}
+		}}
+		cfg := newSenderRelayTestConfig(t, nil, dialer, nil)
+		cfg.Candidate.Authorization = authorizationFunc(func() Authorization {
+			return Authorization{State: AuthorizationReady, Anonymous: true}
+		})
+		var terminalAttempt Attempt
+		cfg.ObserveAttempt = func(attempt Attempt) {
+			if attempt.Terminal {
+				terminalAttempt = attempt
+			}
+		}
+		lifecycle, err := NewSenderLifecycle(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lifecycle.StopRecovery()
+		if err := lifecycle.WaitReady(ctx); err != nil {
+			t.Fatal(err)
+		}
+		close(firstDropped)
+		_, err = lifecycle.Accept(ctx)
+		if _, isAuth := errors.AsType[*AuthorizationError](err); isAuth {
+			t.Fatalf("post-publication anonymous AccessDenied misclassified as AuthorizationError: %v", err)
+		}
+		if relayErr, ok := errors.AsType[*relayv2.RelayError](err); !ok || relayErr.Code != v2.ErrorAccessDenied {
+			t.Fatalf("post-publication Accept err = %v, want RelayError(AccessDenied)", err)
+		}
+		if terminalAttempt.State != AttemptFailed || !terminalAttempt.Terminal || terminalAttempt.Generation == 0 {
+			t.Fatalf("terminal attempt = %+v, want terminal AttemptFailed with Generation>0", terminalAttempt)
+		}
+	})
+
+	t.Run("anonymous_disallowed after sibling terminal fails closed without retiring", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		const (
+			euURL = "https://eu1.example"
+			cnURL = "https://cn1.example"
+		)
+		releaseCN := make(chan struct{})
+		euTerminal := make(chan struct{})
+		set, err := NewSender(ctx, []string{euURL, cnURL}, func(_ context.Context, address string) (SenderEndpoint, error) {
+			dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+				return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorStopped}
+			}}
+			cfg := newSenderRelayTestConfig(t, nil, dialer, nil)
+			cfg.Candidate.PublicURL = address
+			if address == euURL {
+				cfg.ObserveAttempt = func(attempt Attempt) {
+					if attempt.Terminal {
+						select {
+						case <-euTerminal:
+						default:
+							close(euTerminal)
+						}
+					}
+				}
+			} else {
+				cfg.Candidate.Authorization = authorizationFunc(func() Authorization {
+					select {
+					case <-releaseCN:
+						return Authorization{State: AuthorizationAnonymousDisallowed, Cause: errors.New("account required")}
+					default:
+						return Authorization{State: AuthorizationPendingAttribution, Changed: releaseCN}
+					}
+				})
+			}
+			return NewSenderLifecycle(cfg)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer set.StopRecovery()
+		<-euTerminal
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if set.Status().Availability.Terminal == 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(releaseCN)
+		if err := set.WaitReady(ctx); err == nil {
+			t.Fatal("WaitReady() = nil, want failure")
+		}
+		if status := set.Status(); status.Availability.Total != 2 || status.Availability.Terminal != 2 {
+			t.Fatalf("status = %+v, want Total=2 Terminal=2", status)
+		}
+	})
+
+	t.Run("anonymous_disallowed marks route terminal before community standby fallback", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		const (
+			euURL   = "https://eu1.example"
+			cnURL   = "https://cn1.example"
+			commURL = "https://comm1.example"
+		)
+		euWaiting := make(chan struct{})
+		releaseCN := make(chan struct{})
+		commDialed := make(chan struct{})
+		plan := relayplan.Plan{
+			Network: []relayplan.Candidate{
+				{URL: euURL, Source: relayplan.Official, Zone: "global"},
+				{URL: cnURL, Source: relayplan.Official, Zone: "cn"},
+			},
+			Standby: []relayplan.Candidate{
+				{URL: commURL, Source: relayplan.Community},
+			},
+		}
+		set, err := NewPlannedSender(ctx, plan, func(_ context.Context, address string) (SenderEndpoint, error) {
+			dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+				if address == commURL {
+					select {
+					case <-commDialed:
+					default:
+						close(commDialed)
+					}
+				}
+				return NewSenderConnection(blockingAcceptEndpoint()), nil
+			}}
+			cfg := newSenderRelayTestConfig(t, nil, dialer, nil)
+			cfg.Candidate.PublicURL = address
+			switch address {
+			case euURL:
+				cfg.Candidate.Authorization = authorizationFunc(func() Authorization {
+					return Authorization{State: AuthorizationPendingSetup, Changed: make(chan struct{})}
+				})
+				cfg.ObserveAttempt = func(attempt Attempt) {
+					if attempt.State == AttemptAuthorization && attempt.Authorization == AuthorizationPendingSetup {
+						select {
+						case <-euWaiting:
+						default:
+							close(euWaiting)
+						}
+					}
+				}
+			case cnURL:
+				cfg.Candidate.Authorization = authorizationFunc(func() Authorization {
+					select {
+					case <-releaseCN:
+						return Authorization{State: AuthorizationAnonymousDisallowed, Cause: errors.New("account required")}
+					default:
+						return Authorization{State: AuthorizationPendingAttribution, Changed: releaseCN}
+					}
+				})
+			}
+			return NewSenderLifecycle(cfg)
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer set.StopRecovery()
+		<-euWaiting
+		close(releaseCN)
+		select {
+		case <-commDialed:
+		case <-ctx.Done():
+			t.Fatal("community standby was not promoted after cn1 failed with anonymous_disallowed")
+		}
+		if err := set.WaitReady(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := set.ReadyRelayURL(); got != commURL {
+			t.Fatalf("ReadyRelayURL() = %q, want %q", got, commURL)
+		}
+	})
+
+	t.Run("anonymous_disallowed marks route terminal before wave fallback drops excess routes", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		// Six configured routes leave limit = MaximumEndpoints - 6 = 2 network slots.
+		// Active network has [eu1 (retrying), cn1 (anonymous_disallowed)] and standby has [canary1].
+		// Wave fallback needs drop = 2 + 1 - 2 = 1 and must retire terminal cn1, keeping retrying eu1.
+		var configured []relayplan.Candidate
+		for i := range MaximumEndpoints - 2 {
+			configured = append(configured, relayplan.Candidate{URL: "https://cfg" + string(rune('1'+i)) + ".example"})
+		}
+		const (
+			euURL     = "https://eu1.example"
+			cnURL     = "https://cn1.example"
+			canaryURL = "https://canary1.example"
+		)
+		euRetrying := make(chan struct{})
+		releaseCN := make(chan struct{})
+		canaryDialed := make(chan struct{})
+		plan := relayplan.Plan{
+			Configured: configured,
+			Network: []relayplan.Candidate{
+				{URL: euURL, Source: relayplan.Official, Zone: "global"},
+				{URL: cnURL, Source: relayplan.Official, Zone: "cn"},
+			},
+			Standby: []relayplan.Candidate{
+				{URL: canaryURL, Source: relayplan.Official, Zone: "global", Canary: true},
+			},
+		}
+		set, err := NewPlannedSender(ctx, plan, func(_ context.Context, address string) (SenderEndpoint, error) {
+			dialer := &senderRelayTestDialer{dial: func(dialCtx context.Context, _ relayv2.SenderConfig) (SenderConnection, error) {
+				switch address {
+				case euURL:
+					return SenderConnection{}, errors.New("temporary dial error")
+				case canaryURL:
+					select {
+					case <-canaryDialed:
+					default:
+						close(canaryDialed)
+					}
+					return NewSenderConnection(blockingAcceptEndpoint()), nil
+				default:
+					<-dialCtx.Done()
+					return SenderConnection{}, dialCtx.Err()
+				}
+			}}
+			cfg := newSenderRelayTestConfig(t, nil, dialer, nil)
+			cfg.Candidate.PublicURL = address
+			switch address {
+			case euURL:
+				cfg.ObserveAttempt = func(attempt Attempt) {
+					// AttemptFailed fires after markRetrying updates Sender registration state.
+					if attempt.State == AttemptFailed {
+						select {
+						case <-euRetrying:
+						default:
+							close(euRetrying)
+						}
+					}
+				}
+			case cnURL:
+				cfg.Candidate.Authorization = authorizationFunc(func() Authorization {
+					select {
+					case <-releaseCN:
+						return Authorization{State: AuthorizationAnonymousDisallowed, Cause: errors.New("account required")}
+					default:
+						return Authorization{State: AuthorizationPendingAttribution, Changed: releaseCN}
+					}
+				})
+			}
+			return NewSenderLifecycle(cfg)
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer set.StopRecovery()
+		<-euRetrying
+		close(releaseCN)
+		select {
+		case <-canaryDialed:
+		case <-ctx.Done():
+			t.Fatal("canary wave did not start after eu1 retrying + cn1 anonymous_disallowed")
+		}
+		if err := set.WaitReady(ctx); err != nil {
+			t.Fatal(err)
+		}
+		candidates := set.Registrations().Candidates
+		if !slices.Contains(candidates, euURL) || !slices.Contains(candidates, canaryURL) || slices.Contains(candidates, cnURL) {
+			t.Fatalf("wave fallback retired wrong route: candidates=%v, want %s and %s without %s", candidates, euURL, canaryURL, cnURL)
+		}
+	})
 }
