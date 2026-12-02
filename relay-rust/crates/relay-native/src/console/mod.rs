@@ -39,7 +39,10 @@ struct Inner {
 enum Outcome<'a> {
     Reply(Reply),
     ViewContribution(&'a crate::node::Runtime),
-    SetContribution(&'a crate::node::Runtime, crate::node::contribution::Policy),
+    UpdateContribution(
+        &'a crate::node::Runtime,
+        crate::node::contribution::PolicyChanges,
+    ),
 }
 
 struct Reply {
@@ -181,9 +184,11 @@ impl Console {
                 Ok(Outcome::ViewContribution(runtime))
             }
             (&Method::POST, "/api/contribution") if let Some(runtime) = contribution => {
-                match serde_json::from_value::<crate::node::contribution::Policy>(body.clone()) {
-                    Ok(policy) if policy.validate().is_ok() => {
-                        Ok(Outcome::SetContribution(runtime, policy))
+                match serde_json::from_value::<crate::node::contribution::PolicyChanges>(
+                    body.clone(),
+                ) {
+                    Ok(changes) if changes.validate().is_ok() => {
+                        Ok(Outcome::UpdateContribution(runtime, changes))
                     }
                     _ => Ok(Outcome::Reply(Reply::error(
                         StatusCode::BAD_REQUEST,
@@ -216,9 +221,9 @@ impl Console {
         let reply = match outcome {
             Outcome::Reply(reply) => reply,
             Outcome::ViewContribution(runtime) => Reply::ok(runtime.contribution_view()?),
-            Outcome::SetContribution(runtime, policy) => {
-                let disabled = runtime.set_contribution(policy, i64::try_from(now / 1_000)?)?;
-                Reply::ok(json!({"disabled_notice": disabled}))
+            Outcome::UpdateContribution(runtime, changes) => {
+                let updated = runtime.update_contribution(changes, i64::try_from(now / 1_000)?)?;
+                Reply::ok(serde_json::to_value(updated)?)
             }
         };
         tracing::debug!(

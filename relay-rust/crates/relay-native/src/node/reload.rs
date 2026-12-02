@@ -43,19 +43,21 @@ impl Runtime {
             .view()
     }
 
-    /// Persists and immediately publishes a self-hosted contribution policy,
-    /// serialized against `node.json` reloads without re-reading the file.
-    pub(crate) fn set_contribution(
+    /// Merges, persists, and immediately publishes partial self-hosted contribution
+    /// policy changes, serialized against `node.json` reloads without re-reading the file.
+    pub(crate) fn update_contribution(
         &self,
-        policy: super::contribution::Policy,
+        changes: super::contribution::PolicyChanges,
         timestamp: i64,
-    ) -> Result<bool> {
-        policy.validate()?;
-        ensure!(
-            self.local_contribution.get().is_some(),
-            "local contribution policy is unavailable"
-        );
+    ) -> Result<super::contribution::Update> {
+        changes.validate()?;
+        let local = self
+            .local_contribution
+            .get()
+            .ok_or_else(|| anyhow!("local contribution policy is unavailable"))?;
         let writer = self.lock_control()?;
+        let policy = changes.apply_to(local.policy()?);
+        policy.validate()?;
         let mut settings = self
             .state
             .lock()
@@ -70,11 +72,13 @@ impl Runtime {
         let effective_daily_bytes = settings.contribution.daily_bytes;
         let effective_bytes_per_second = settings.contribution.bytes_per_second;
         let generations = settings.validate()?;
-        let disabled = self.commit_settings(settings, &generations, Some(policy), timestamp)?;
+        let disabled_notice =
+            self.commit_settings(settings, &generations, Some(policy), timestamp)?;
         drop(writer);
         tracing::info!(
             event = "contribution_policy_changed",
             timestamp,
+            ?changes,
             enabled = policy.enabled,
             daily_bytes = policy.daily_bytes,
             effective_daily_bytes,
@@ -82,9 +86,22 @@ impl Runtime {
             public_bytes_per_second = policy.bytes_per_second,
             effective_bytes_per_second,
             host_uplink = policy.host_uplink,
-            disabled_notice = disabled,
+            disabled_notice,
         );
-        Ok(disabled)
+        Ok(super::contribution::Update {
+            policy,
+            disabled_notice,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_contribution(
+        &self,
+        policy: super::contribution::Policy,
+        timestamp: i64,
+    ) -> Result<bool> {
+        self.update_contribution(policy.into(), timestamp)
+            .map(|updated| updated.disabled_notice)
     }
 
     // The caller holds the control writer until publication, so quota reservations

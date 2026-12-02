@@ -710,17 +710,20 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
 
     // Malformed or out-of-range policies are rejected with 400 invalid_request.
     for invalid in [
-        json!({"enabled": true, "daily_bytes": 100, "bytes_per_second": 0, "connections": 4, "host_uplink": null}),
-        json!({"enabled": true, "daily_bytes": 100, "bytes_per_second": 1000, "connections": 0, "host_uplink": null}),
-        json!({"enabled": true, "daily_bytes": 100, "bytes_per_second": 1000, "connections": 4, "host_uplink": 0}),
-        json!({"enabled": true, "daily_bytes": 100, "bytes_per_second": 1000, "connections": 4, "host_uplink": null, "extra": 1}),
+        json!({"bytes_per_second": 0}),
+        json!({"connections": 0}),
+        json!({"host_uplink": 0}),
+        json!({"daily_bytes": u64::MAX}),
+        json!({"enabled": null}),
+        json!({"connections": null}),
+        json!({"enabled": true, "extra": 1}),
     ] {
         let rejected = call(Method::POST, &invalid, 10_000);
         assert_eq!(rejected.status, StatusCode::BAD_REQUEST, "{invalid}");
         assert_eq!(rejected.body, json!({"error": "invalid_request"}));
     }
 
-    // Valid enabled update persists and does not emit disabled_notice.
+    // Valid enabled update persists and returns the authoritative merged policy.
     let explicit = json!({
         "enabled": true,
         "daily_bytes": 5_000_000,
@@ -730,41 +733,71 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
     });
     let updated = call(Method::POST, &explicit, 20_000);
     assert_eq!(updated.status, StatusCode::OK);
-    assert_eq!(updated.body, json!({"disabled_notice": false}));
+    assert_eq!(
+        updated.body,
+        json!({"policy": explicit, "disabled_notice": false})
+    );
     assert_eq!(
         call(Method::GET, &json!({}), 20_000).body["policy"],
         explicit
     );
 
-    // Clearing daily_bytes and bytes_per_second returns to automatic daily budget and unlimited bandwidth.
-    let reset = json!({
-        "enabled": true,
-        "daily_bytes": null,
-        "bytes_per_second": null,
-        "connections": 6,
-        "host_uplink": null,
-    });
-    assert_eq!(call(Method::POST, &reset, 25_000).status, StatusCode::OK);
-    assert_eq!(call(Method::GET, &json!({}), 25_000).body["policy"], reset);
-
-    // Disabling contribution reports disabled_notice=true and persists enabled=false.
-    let disabled = call(
+    // Partial limit updates merge only specified fields and clear explicit nulls.
+    let patched = call(
         Method::POST,
         &json!({
-            "enabled": false,
-            "daily_bytes": 5_000_000,
-            "bytes_per_second": 1_500_000,
-            "connections": 6,
-            "host_uplink": null,
+            "daily_bytes": null,
+            "connections": 10,
         }),
-        30_000,
+        25_000,
     );
-    assert_eq!(disabled.status, StatusCode::OK);
-    assert_eq!(disabled.body, json!({"disabled_notice": true}));
+    let expected_after_patch = json!({
+        "enabled": true,
+        "daily_bytes": null,
+        "bytes_per_second": 1_500_000,
+        "connections": 10,
+        "host_uplink": 10_000_000,
+    });
+    assert_eq!(patched.status, StatusCode::OK);
     assert_eq!(
-        call(Method::GET, &json!({}), 30_000).body["policy"]["enabled"],
-        false
+        patched.body,
+        json!({"policy": expected_after_patch, "disabled_notice": false})
     );
+    assert_eq!(
+        call(Method::GET, &json!({}), 25_000).body["policy"],
+        expected_after_patch
+    );
+
+    // Toggle-only updates preserve stored limits even when limits exceed JS safe integers.
+    let extreme_limits = json!({
+        "daily_bytes": i64::MAX as u64,
+        "bytes_per_second": u64::MAX,
+        "host_uplink": u64::MAX,
+    });
+    assert_eq!(
+        call(Method::POST, &extreme_limits, 28_000).status,
+        StatusCode::OK
+    );
+    let disabled = call(Method::POST, &json!({"enabled": false}), 30_000);
+    let expected_disabled = json!({
+        "enabled": false,
+        "daily_bytes": i64::MAX as u64,
+        "bytes_per_second": u64::MAX,
+        "connections": 10,
+        "host_uplink": u64::MAX,
+    });
+    assert_eq!(disabled.status, StatusCode::OK);
+    assert_eq!(
+        disabled.body,
+        json!({"policy": expected_disabled, "disabled_notice": true})
+    );
+    let reenabled = call(Method::POST, &json!({"enabled": true}), 32_000);
+    assert_eq!(reenabled.status, StatusCode::OK);
+    assert_eq!(reenabled.body["disabled_notice"], false);
+    assert_eq!(reenabled.body["policy"]["enabled"], true);
+    assert_eq!(reenabled.body["policy"]["daily_bytes"], i64::MAX as u64);
+    assert_eq!(reenabled.body["policy"]["bytes_per_second"], u64::MAX);
+    assert_eq!(reenabled.body["policy"]["connections"], 10);
 }
 
 #[test]
