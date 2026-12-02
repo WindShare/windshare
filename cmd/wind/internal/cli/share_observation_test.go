@@ -2,7 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,7 +16,10 @@ import (
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/internal/diaglog"
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 func TestShareReadyEventsPreserveHumanMilestoneOrder(t *testing.T) {
@@ -77,7 +83,7 @@ func TestRelayAuthorizationTraceLevelsAndStartupFlushOrdering(t *testing.T) {
 	eu := engine.RelayOrigin{Scheme: "wss", Host: "eu1.example", Port: 443}
 	cn := engine.RelayOrigin{Scheme: "wss", Host: "cn1.example", Port: 443}
 	deniedFailure := engine.Failure{Code: engine.FailureRelayAccessDenied}
-	observations <- engine.Observation{Event: engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true, Failure: &deniedFailure}}
+	observations <- engine.Observation{Event: engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true}}
 	observations <- engine.Observation{Event: engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure}}
 	observations <- engine.Observation{Event: engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1}}
 	observations <- engine.Observation{Event: engine.RelayAvailability{Available: 1, Total: 1, EverReady: true}}
@@ -131,18 +137,86 @@ func TestReportDeniedAccountDetailSurfacesSanitizedReasonOnlyOnDeniedAccess(t *t
 
 	var stderr bytes.Buffer
 	app := &App{Stderr: &stderr, application: eng}
-	// Non-access-denied failures must stay silent.
-	app.reportDeniedAccountDetail(errors.New("dial timeout"))
+	officialAuth := &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
+	selfHostedAuth := &engine.ShareAuthorization{Kind: engine.ShareSelfHostedAuthorization, RelayURL: "https://self.example"}
+	deniedErr := &relayset.AuthorizationError{State: relayset.AuthorizationDenied}
+
+	// Non-official authorizations and non-access-denied failures must stay silent.
+	app.reportDeniedAccountDetail(nil, deniedErr)
+	app.reportDeniedAccountDetail(selfHostedAuth, deniedErr)
+	app.reportDeniedAccountDetail(officialAuth, errors.New("dial timeout"))
 	if stderr.Len() != 0 {
-		t.Fatalf("non-access-denied wrote %q", stderr.String())
+		t.Fatalf("non-official or non-access-denied wrote %q", stderr.String())
 	}
 
-	app.reportDeniedAccountDetail(&relayset.AuthorizationError{State: relayset.AuthorizationDenied})
+	app.reportDeniedAccountDetail(officialAuth, deniedErr)
 	out := stderr.String()
 	if !strings.Contains(out, "Official-service access denied:") || !strings.Contains(out, "abuse") || !strings.Contains(out, "hold") {
 		t.Fatalf("denied detail = %q, want sanitized denial reason", out)
 	}
 	if strings.Contains(out, "\x1b[2J") {
 		t.Fatalf("denied detail leaked raw terminal control sequence: %q", out)
+	}
+}
+
+type failingShareRelays struct {
+	cliShareRelays
+	waitErr error
+}
+
+func (relays *failingShareRelays) WaitReady(context.Context) error { return relays.waitErr }
+func (*failingShareRelays) StopRecovery()                          {}
+func (*failingShareRelays) Cleanup(context.Context) error          { return nil }
+
+func TestSelfHostedRelayAccessDeniedDoesNotReportOfficialAccountDenial(t *testing.T) {
+	store := &account.MemoryStore{}
+	if _, err := store.Update(t.Context(), func(record account.Record) (account.Record, error) {
+		record.Denial = "abuse_hold"
+		return record, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "file.txt")
+	if err := os.WriteFile(file, []byte("self hosted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const selfHostedURL = "https://self.example"
+	relays := &failingShareRelays{
+		waitErr: &relayset.RegistrationFailure{
+			URL:   selfHostedURL,
+			Cause: &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Stdin:  strings.NewReader(""),
+		engineConfig: engine.Config{
+			Network: &networkconfig.Config{
+				Authority: &account.Config{
+					URL:   "https://api.example",
+					Root:  [32]byte{1},
+					Store: store,
+				},
+			},
+			Share: engine.ShareDependencies{
+				Relays: func(context.Context, []relayprofile.Registration) (engine.ShareRelays, error) {
+					return relays, nil
+				},
+				PollNetwork: func(ctx context.Context, _ func()) { <-ctx.Done() },
+			},
+		},
+	}
+	code := app.Run(t.Context(), []string{"share", file, "--relay", selfHostedURL, "--front-url", "https://front.example"})
+	if code != ExitNetwork || stdout.Len() != 0 {
+		t.Fatalf("exit=%d want=%d stdout=%q stderr=%q", code, ExitNetwork, stdout.String(), stderr.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, "Relay access was denied.") {
+		t.Fatalf("stderr = %q, want relay access denied error", out)
+	}
+	if strings.Contains(out, "Official-service access denied") || strings.Contains(out, "abuse_hold") {
+		t.Fatalf("self-hosted relay failure leaked official account denial: %q", out)
 	}
 }

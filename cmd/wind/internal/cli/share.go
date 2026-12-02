@@ -90,7 +90,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 		return ExitNetwork
 	}
 	if !result.Value.Ready && result.Err != nil {
-		a.reportDeniedAccountDetail(result.Err)
+		a.reportDeniedAccountDetail(current.Snapshot().Authorization, result.Err)
 	}
 	// Close the engine before staging the final command result so shutdown
 	// failures align across exit code, trace, and human summary while
@@ -98,7 +98,10 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 	return reportShareResult(runtime, result, publicationErr, closeEngine())
 }
 
-func (a *App) reportDeniedAccountDetail(cause error) {
+func (a *App) reportDeniedAccountDetail(authorization *engine.ShareAuthorization, cause error) {
+	if authorization == nil || authorization.Kind != engine.ShareOfficialAuthorization {
+		return
+	}
 	if classifyFailure(cause).Code != engine.FailureRelayAccessDenied {
 		return
 	}

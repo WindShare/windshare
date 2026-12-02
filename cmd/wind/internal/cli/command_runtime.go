@@ -498,12 +498,7 @@ func sourceRecordLevel(rec diagnostics.Record) string {
 	switch rec.Name() {
 	case "warning", "fallback", "source_omissions":
 		return "warn"
-	case "relay_authorization":
-		if rec.Payload().Get("failure").Present() && rec.Payload().Get("state").Text() != "anonymous_disallowed" {
-			return "warn"
-		}
-		return "info"
-	case "relay_recovering":
+	case "relay_authorization", "relay_recovering":
 		if rec.Payload().Get("failure").Present() {
 			return "warn"
 		}

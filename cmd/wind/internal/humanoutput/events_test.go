@@ -292,6 +292,22 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 		}
 	})
 
+	t.Run("default mode reports staggered recovery waits for relays that stayed connected", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		// eu drops, waits on account refresh, and recovers while cn stays connected.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, State: serviceauthority.AdmissionExpired})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 2, State: engine.RelayRecoverySucceeded, Generation: 2})
+		// Later, cn disconnects for the first time and hits the same shared state; it must not be swallowed.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 2, State: serviceauthority.AdmissionExpired})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Refreshing account access"); got != 2 {
+			t.Fatalf("staggered recovery refresh line count = %d, want 2; output=%q", got, out)
+		}
+	})
+
 	t.Run("verbose mode shows per-relay internal coordination and repeated events", func(t *testing.T) {
 		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, true)
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})

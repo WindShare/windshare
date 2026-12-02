@@ -117,6 +117,9 @@ func (g *publicationAvailabilityGate) sequence() uint64 {
 	return g.seq
 }
 
+// release lifts the pre-freeze availability gate and emits the frozen snapshot
+// once; the caller's subsequent Controller.publish / Run finish emits the
+// matching StateChanged notification for desktop snapshots.
 func (g *publicationAvailabilityGate) release(seqBeforeRead uint64, current relayset.SenderAvailability, emit func(relayset.SenderAvailability)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

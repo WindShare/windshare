@@ -151,11 +151,6 @@ func (s *Sender) registerDialed(url string, endpoint SenderEndpoint) bool {
 	return selected
 }
 
-func isAnonymousDisallowed(err error) bool {
-	authErr, ok := errors.AsType[*AuthorizationError](err)
-	return ok && authErr.State == AuthorizationAnonymousDisallowed
-}
-
 func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -174,40 +169,7 @@ func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 
 func (s *Sender) recordRegistrationFailureLocked(url string, err error) func() {
 	s.registrationErrors = append(s.registrationErrors, &RegistrationFailure{URL: url, Cause: err})
-	if !isAnonymousDisallowed(err) {
-		return s.setRegistrationLocked(url, routeRegistration{terminal: true})
-	}
-	current, exists := s.routes[url]
-	if !exists || current.terminal {
-		return nil
-	}
-	terminal := routeRegistration{terminal: true}
-	// Mark the route terminal before advancing startup fallback so wave drops
-	// prefer retiring this route and community standbys observe it as failed.
-	s.routes[url] = terminal
-	notifyFallback := s.advanceStartupLocked(url, terminal)
-	// Exclude an account-only route from an already-anonymous share only while
-	// another non-terminal route remains active (or was just promoted); keep it
-	// terminal when no viable route remains so startup fails closed accurately.
-	if _, stillSelected := s.routes[url]; stillSelected && s.hasOtherNonTerminalRouteLocked(url) {
-		s.retireRouteLocked(url)
-		if s.startup != nil {
-			s.startup.dropActive(url)
-		}
-	}
-	if !s.stopping && s.ctx.Err() == nil && s.observer != nil {
-		s.observer(s.statusLocked())
-	}
-	return notifyFallback
-}
-
-func (s *Sender) hasOtherNonTerminalRouteLocked(excluded string) bool {
-	for url, registration := range s.routes {
-		if url != excluded && !registration.terminal {
-			return true
-		}
-	}
-	return false
+	return s.transitionRegistrationLocked(url, routeRegistration{terminal: true}, isShareIncompatibleRouteError(err))
 }
 
 func (s *Sender) finishPendingLocked() {
@@ -282,8 +244,8 @@ func (s *Sender) FreezeRegistrations(keep func(string) bool) SenderRegistrations
 	if s.firstReady != "" {
 		s.startup = nil
 	}
-	if retired && !s.stopping && s.ctx.Err() == nil && s.observer != nil {
-		s.observer(s.statusLocked())
+	if retired {
+		s.notifyObserverLocked()
 	}
 	return s.registrationsLocked()
 }

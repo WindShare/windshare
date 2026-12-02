@@ -93,7 +93,7 @@ func formatRelayAuthorization(event engine.RelayAuthorization, symbols Symbols) 
 		if relay != "" {
 			target = relay
 		}
-		return statusLine(symbols.Relay, "Skipping "+target+": requires an account for this anonymous share.", terminalcanvas.StyleDefault), true
+		return statusLine(symbols.Relay, "Skipping "+target+": does not allow anonymous shares.", terminalcanvas.StyleDefault), true
 	case serviceauthority.AdmissionUserActionRequired:
 		return statusLine(symbols.Warning, "Official-service access requires attention before continuing.", terminalcanvas.StyleWarning), true
 	case serviceauthority.AdmissionExpired:

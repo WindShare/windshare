@@ -63,16 +63,44 @@ func (s *Sender) setRegistration(url string, registration routeRegistration) {
 }
 
 func (s *Sender) setRegistrationLocked(url string, registration routeRegistration) func() {
+	return s.transitionRegistrationLocked(url, registration, false)
+}
+
+func (s *Sender) transitionRegistrationLocked(url string, registration routeRegistration, retireIfOtherViable bool) func() {
 	if current, exists := s.routes[url]; !exists || current == registration || current.terminal {
 		return nil
 	}
 	s.routes[url] = registration
 	s.everReady = s.everReady || registration.state == RegistrationAvailable
 	notifyFallback := s.advanceStartupLocked(url, registration)
+	if retireIfOtherViable {
+		// Retire a share-incompatible route only while another non-terminal route
+		// remains active (or was just promoted); keep it terminal when no viable
+		// route remains so startup fails closed accurately.
+		if _, stillSelected := s.routes[url]; stillSelected && s.hasOtherNonTerminalRouteLocked(url) {
+			s.retireRouteLocked(url)
+			if s.startup != nil {
+				s.startup.dropActive(url)
+			}
+		}
+	}
+	s.notifyObserverLocked()
+	return notifyFallback
+}
+
+func (s *Sender) hasOtherNonTerminalRouteLocked(excluded string) bool {
+	for url, registration := range s.routes {
+		if url != excluded && !registration.terminal {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Sender) notifyObserverLocked() {
 	if !s.stopping && s.ctx.Err() == nil && s.observer != nil {
 		s.observer(s.statusLocked())
 	}
-	return notifyFallback
 }
 
 // ObserveStatus delivers the current status immediately and subsequent

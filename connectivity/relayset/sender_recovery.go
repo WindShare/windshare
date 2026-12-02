@@ -304,9 +304,9 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 
 func (lifecycle *SenderLifecycle) anonymousAccessDenied(event *Attempt, authorization Authorization, dialErr error) error {
 	// Only initial startup registration (generation == 0) treats an anonymous
-	// AccessDenied as an account-only route exclusion. Once this relay already
-	// admitted the share (generation > 0), a later AccessDenied signals active
-	// revocation or policy refusal and must remain a visible terminal failure.
+	// AccessDenied as a share-incompatible route exclusion. Once this relay
+	// already admitted the share (generation > 0), a later AccessDenied signals
+	// active revocation or policy refusal and must remain a visible terminal failure.
 	if lifecycle.generation != 0 || !authorization.Anonymous || !isRelayAccessDenied(dialErr) {
 		return nil
 	}

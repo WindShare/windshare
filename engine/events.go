@@ -385,8 +385,8 @@ func translateWorkflowEvent(workflow string, envelope task.Observation, publish 
 			return emit(RelayAvailability{
 				Available: v.Available, Total: v.Total, EverReady: v.EverReady, Terminal: v.Terminal,
 			})
-		case value.RelayRecovery != nil:
-			if translated, ok := translateSenderAttempt(*value.RelayRecovery); ok {
+		case value.RelayAttempt != nil:
+			if translated, ok := translateSenderAttempt(*value.RelayAttempt); ok {
 				return emit(translated)
 			}
 		}
@@ -566,7 +566,7 @@ func classifyReceiverCauseClass(value v2peer.ReceiverCauseClass) (Failure, bool)
 	}
 }
 
-func translateSenderAttempt(value share.RelayRecovery) (task.Event, bool) {
+func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 	origin, err := relayOriginFromEndpoint(value.Endpoint)
 	if err != nil {
 		return nil, false
@@ -577,7 +577,11 @@ func translateSenderAttempt(value share.RelayRecovery) (task.Event, bool) {
 			return nil, false
 		}
 		var failure *Failure
-		if attempt.Terminal {
+		// An anonymous-share exclusion is a route compatibility disposition rather
+		// than an authorization failure; leave Failure unset on the per-route event
+		// while aggregate startup errors still classify FailureRelayAccessDenied if
+		// no other route succeeds.
+		if attempt.Terminal && attempt.Authorization != relayset.AuthorizationAnonymousDisallowed {
 			f, _ := DescribeFailure(attempt.Failure)
 			if !f.Valid() {
 				f = Failure{Code: FailureUnexpected}

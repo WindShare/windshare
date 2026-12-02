@@ -58,7 +58,7 @@ func prepareRelay(prepared Prepared, candidate relayprofile.Registration, d Depe
 		Clock:                        d.Clock,
 		ObserveAttempt: func(attempt relayset.Attempt) {
 			if attempt.State != relayset.AttemptParked && attempt.State != relayset.AttemptStage {
-				o.emit(Observation{RelayRecovery: &RelayRecovery{Endpoint: endpoint, Attempt: attempt}})
+				o.emit(Observation{RelayAttempt: &RelayAttempt{Endpoint: endpoint, Attempt: attempt}})
 			}
 			if d.ObserveAttempt != nil {
 				d.ObserveAttempt(candidate.PublicURL, attempt)

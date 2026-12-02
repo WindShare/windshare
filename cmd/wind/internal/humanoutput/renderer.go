@@ -38,17 +38,18 @@ type Renderer struct {
 	cellWidth    terminalcanvas.CellWidthFunc
 	verbose      bool
 
-	rate                    rateWindow
-	receiveOperation        receivecontract.OperationID
-	transferJob             transfer.TransferJobID
-	hasProgressIdentity     bool
-	redirectedDiscovery     transfer.DiscoveryStatus
-	hasRedirectedDiscovery  bool
-	lastProgress            transfer.ReceiveProgressSnapshot
-	hasLastProgress         bool
-	lastSharedAuthorization serviceauthority.AdmissionState
-	connectedOrigins        map[engine.RelayOrigin]bool
-	lastAvailabilityMessage string
+	rate                      rateWindow
+	receiveOperation          receivecontract.OperationID
+	transferJob               transfer.TransferJobID
+	hasProgressIdentity       bool
+	redirectedDiscovery       transfer.DiscoveryStatus
+	hasRedirectedDiscovery    bool
+	lastProgress              transfer.ReceiveProgressSnapshot
+	hasLastProgress           bool
+	lastSharedAuthorization   serviceauthority.AdmissionState
+	sharedAuthResetOnRecovery bool
+	connectedOrigins          map[engine.RelayOrigin]bool
+	lastAvailabilityMessage   string
 }
 
 func New(config Config) (*Renderer, error) {
@@ -73,6 +74,7 @@ func (renderer *Renderer) finish(lines ...terminalcanvas.Line) {
 	renderer.hasRedirectedDiscovery = false
 	renderer.hasLastProgress = false
 	renderer.lastSharedAuthorization = 0
+	renderer.sharedAuthResetOnRecovery = false
 	clear(renderer.connectedOrigins)
 	renderer.lastAvailabilityMessage = ""
 }
@@ -118,10 +120,6 @@ func (renderer *Renderer) RenderRelayConnected(isShare bool) {
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
-	if !isShare {
-		renderer.lastSharedAuthorization = 0
-		clear(renderer.connectedOrigins)
-	}
 	caps := renderer.capabilities.Snapshot()
 	symbols := SelectSymbols(caps.Unicode)
 	if isShare && renderer.mainVisible(caps) {
@@ -162,20 +160,24 @@ func (renderer *Renderer) suppressRelayAuthorizationLocked(event engine.RelayAut
 		return true
 	}
 	// Shared official-service states are observed once per relay goroutine;
-	// suppress consecutive duplicates in default mode so startup stays concise.
-	// Only an origin that already completed an earlier connection starts a new
-	// recovery cycle; a slower sibling still finishing startup stays deduplicated.
+	// suppress consecutive duplicates in default mode so startup and concurrent
+	// reconnects stay concise. Only an origin that already completed an earlier
+	// connection, after at least one relay succeeded since the last shared wait,
+	// opens a new recovery episode; slower startup siblings and co-failing
+	// siblings within the same outage stay deduplicated while other still-connected
+	// relays remain able to open later recovery episodes.
 	if !isSharedOfficialAuthorization(event.State) {
 		return false
 	}
-	if renderer.connectedOrigins[event.Origin] {
-		clear(renderer.connectedOrigins)
+	if renderer.connectedOrigins[event.Origin] && renderer.sharedAuthResetOnRecovery {
 		renderer.lastSharedAuthorization = 0
+		renderer.sharedAuthResetOnRecovery = false
 	}
 	if renderer.lastSharedAuthorization == event.State {
 		return true
 	}
 	renderer.lastSharedAuthorization = event.State
+	renderer.sharedAuthResetOnRecovery = false
 	return false
 }
 
@@ -205,6 +207,7 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery) {
 			renderer.connectedOrigins = make(map[engine.RelayOrigin]bool)
 		}
 		renderer.connectedOrigins[event.Origin] = true
+		renderer.sharedAuthResetOnRecovery = true
 	}
 	if !renderer.verbose {
 		if event.State == engine.RelayRecoveryStarted {

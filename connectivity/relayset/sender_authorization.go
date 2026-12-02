@@ -52,6 +52,14 @@ func (err *AuthorizationError) Error() string {
 
 func (err *AuthorizationError) Unwrap() error { return err.Cause }
 
+// isShareIncompatibleRouteError reports whether a registration failure means
+// only that this route cannot join the share's chosen attribution, allowing the
+// relay set to retire it quietly whenever another viable route exists.
+func isShareIncompatibleRouteError(err error) bool {
+	authErr, ok := errors.AsType[*AuthorizationError](err)
+	return ok && authErr.State == AuthorizationAnonymousDisallowed
+}
+
 func validBearer(token string) bool {
 	if len(token) > MaxAccessKeyBytes {
 		return false
