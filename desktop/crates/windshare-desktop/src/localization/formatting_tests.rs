@@ -142,16 +142,12 @@ fn share_error_from_failure_drops_empty_paths() {
             .share_error(&parsed, false)
             .contains("创建或登录账号")
     );
-    assert!(
-        Language::English
-            .share_error(&parsed, true)
-            .contains("Refresh your account")
-    );
-    assert!(
-        Language::SimplifiedChinese
-            .share_error(&parsed, true)
-            .contains("刷新账号")
-    );
+    let signed_in_en = Language::English.share_error(&parsed, true);
+    assert!(signed_in_en.contains("Refresh your account"));
+    assert!(!signed_in_en.to_lowercase().contains("anonymous fallback"));
+    let signed_in_zh = Language::SimplifiedChinese.share_error(&parsed, true);
+    assert!(signed_in_zh.contains("刷新账号"));
+    assert!(!signed_in_zh.contains("匿名回退"));
 }
 
 #[test]

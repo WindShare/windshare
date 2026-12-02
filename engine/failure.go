@@ -241,12 +241,7 @@ func classifyTransportError(cause error) (Failure, bool) {
 	if route, ok := errors.AsType[*relayv2.WebSocketRouteError](cause); ok && route != nil {
 		return Failure{Code: FailureRelayRouteNotFound, RelayBaseHint: route.BaseHint}, true
 	}
-	if relayErr, ok := errors.AsType[*relayv2.RelayError](cause); ok && relayErr != nil {
-		if f, known := classifyRelayError(relayErr); known {
-			return f, true
-		}
-	}
-	if f, ok := classifyAuthorizationErrors(cause); ok {
+	if f, ok := classifyRelayAndAuthorizationErrors(cause); ok {
 		return f, true
 	}
 	if blocked, ok := errors.AsType[*networkdirectory.UnavailableError](cause); ok && blocked != nil {
@@ -384,40 +379,74 @@ func classifyRelayError(relayErr *relayv2.RelayError) (Failure, bool) {
 	return f, true
 }
 
-func classifyAuthorizationErrors(cause error) (Failure, bool) {
+const (
+	transportFailureRankTransient = iota + 1
+	transportFailureRankAnonymousDisallowed
+	transportFailureRankRelayTerminal
+	transportFailureRankAccessDenied
+)
+
+func classifyRelayAndAuthorizationErrors(cause error) (Failure, bool) {
 	var best Failure
 	var bestRank int
-	collectAuthorizationFailure(cause, &best, &bestRank)
+	collectRelayAndAuthorizationFailure(cause, &best, &bestRank)
 	return best, bestRank > 0
 }
 
-//nolint:errorlint // Walk every joined branch so explicit account denials always outrank anonymous-disallowed or transient waits regardless of join order.
-func collectAuthorizationFailure(err error, best *Failure, bestRank *int) {
-	if authErr, ok := err.(*relayset.AuthorizationError); ok && authErr != nil {
-		if f, rank := rankAuthorizationState(authErr.State); rank > *bestRank {
-			*best, *bestRank = f, rank
+//nolint:errorlint // Walk every joined branch without letting AuthorizationError.Cause bypass the outer authorization classification.
+func collectRelayAndAuthorizationFailure(err error, best *Failure, bestRank *int) {
+	switch failure := err.(type) {
+	case *relayset.AuthorizationError:
+		if failure != nil {
+			f, rank := rankAuthorizationState(failure.State)
+			recordRankedFailure(best, bestRank, f, rank)
 		}
 		return
-	}
-	switch failure := err.(type) {
+	case *relayv2.RelayError:
+		if failure != nil {
+			f, rank := rankRelayError(failure)
+			recordRankedFailure(best, bestRank, f, rank)
+		}
+		return
 	case interface{ Unwrap() []error }:
 		for _, cause := range failure.Unwrap() {
-			collectAuthorizationFailure(cause, best, bestRank)
+			collectRelayAndAuthorizationFailure(cause, best, bestRank)
 		}
 	case interface{ Unwrap() error }:
-		collectAuthorizationFailure(failure.Unwrap(), best, bestRank)
+		collectRelayAndAuthorizationFailure(failure.Unwrap(), best, bestRank)
+	}
+}
+
+func recordRankedFailure(best *Failure, bestRank *int, candidate Failure, rank int) {
+	if rank > *bestRank || (rank > 0 && rank == *bestRank && candidate.RetryAfter > 0 && best.RetryAfter == 0) {
+		*best, *bestRank = candidate, rank
+	}
+}
+
+func rankRelayError(relayErr *relayv2.RelayError) (Failure, int) {
+	f, known := classifyRelayError(relayErr)
+	if !known {
+		return Failure{}, 0
+	}
+	switch relayErr.Code {
+	case v2.ErrorAccessDenied:
+		return f, transportFailureRankAccessDenied
+	case v2.ErrorAdmission, v2.ErrorAccessUnavailable:
+		return f, transportFailureRankTransient
+	default:
+		return f, transportFailureRankRelayTerminal
 	}
 }
 
 func rankAuthorizationState(state relayset.AuthorizationState) (Failure, int) {
 	switch state {
 	case relayset.AuthorizationDenied, relayset.AuthorizationUserActionRequired:
-		return Failure{Code: FailureRelayAccessDenied}, 3
+		return Failure{Code: FailureRelayAccessDenied}, transportFailureRankAccessDenied
 	case relayset.AuthorizationAnonymousDisallowed:
-		return Failure{Code: FailureRelayAnonymousDisallowed}, 2
+		return Failure{Code: FailureRelayAnonymousDisallowed}, transportFailureRankAnonymousDisallowed
 	case relayset.AuthorizationPendingSetup, relayset.AuthorizationPendingAttribution,
 		relayset.AuthorizationExpired, relayset.AuthorizationTemporaryFailure:
-		return Failure{Code: FailureRelayUnavailable}, 1
+		return Failure{Code: FailureRelayUnavailable}, transportFailureRankTransient
 	default:
 		return Failure{}, 0
 	}

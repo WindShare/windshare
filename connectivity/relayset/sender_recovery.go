@@ -322,16 +322,15 @@ func (lifecycle *SenderLifecycle) anonymousAccessDenied(event *Attempt, authoriz
 	// pre-dial cache hits and post-dial rejections share one event and trace semantics,
 	// while preserving the real dial timing and post-dial provenance.
 	lifecycle.observeRecoveryAttempt(Attempt{
-		ShareInstance:     lifecycle.config.Fresh.ShareInstance,
-		Number:            event.Number,
-		State:             AttemptAuthorization,
-		Generation:        lifecycle.generation,
-		Authorization:     AuthorizationAnonymousDisallowed,
-		Failure:           authErr,
-		Terminal:          true,
-		Duration:          event.Duration,
-		HandshakeDuration: event.HandshakeDuration,
-		AfterDial:         true,
+		ShareInstance: lifecycle.config.Fresh.ShareInstance,
+		Number:        event.Number,
+		State:         AttemptAuthorization,
+		Generation:    lifecycle.generation,
+		Authorization: AuthorizationAnonymousDisallowed,
+		Failure:       authErr,
+		Terminal:      true,
+		Duration:      event.Duration,
+		AfterDial:     true,
 	})
 	lifecycle.setTerminalError(authErr)
 	return authErr

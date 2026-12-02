@@ -123,7 +123,7 @@ func (a *App) startupAuthorizationDetail(authorization *engine.ShareAuthorizatio
 		return accountcommand.Describe(snapshot)
 	default:
 		if snapshot.Account != "" {
-			return "Anonymous fallback was rejected by these official relays. Run wind account refresh or retry once account access is ready."
+			return "Could not verify your official account, and these official relays require a signed-in account. Run wind account refresh or retry once account access is ready."
 		}
 		return ""
 	}

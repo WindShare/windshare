@@ -115,7 +115,7 @@ impl Language {
             } => self.selection_collision_error(first_path, second_path),
             ShareError::RelayAnonymousDisallowed => self
                 .text(if has_account {
-                    Text::RelayAnonymousFallbackDisallowed
+                    Text::RelayAccountVerificationRequired
                 } else {
                     Text::RelayAnonymousDisallowed
                 })

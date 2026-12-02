@@ -681,7 +681,8 @@ func TestInFlightNodeDiscoveryWarmsPolicyCacheAfterAttributionCommit(t *testing.
 			t.Fatalf("cn1 discoveries after commit = %d, want 1", got)
 		}
 
-		// Subsequent anonymous shares skip cn1 immediately from the warmed cache.
+		// Subsequent anonymous shares skip cn1 from the warmed cache even when cn1
+		// queries concurrently while eu1's dial is still in flight.
 		second := service.NewShareAuthorization(t.Context())
 		defer second.Close()
 		euSecond := second.Source(euURL)
@@ -689,6 +690,13 @@ func TestInFlightNodeDiscoveryWarmsPolicyCacheAfterAttributionCommit(t *testing.
 		euSecondAuth := euSecond.ReserveRegistrationAuthorization()
 		if euSecondAuth.State != serviceauthority.AdmissionReady || !euSecondAuth.Anonymous {
 			t.Fatalf("eu1 second auth = %+v, want ready anonymous from cache", euSecondAuth)
+		}
+		if pending := cnSecond.ReserveRegistrationAuthorization(); pending.State != serviceauthority.AdmissionPendingAttribution {
+			t.Fatalf("cn1 concurrent auth = %+v, want pending_attribution", pending)
+		}
+		synctest.Wait()
+		if got := cnDiscoveries.Load(); got != 1 {
+			t.Fatalf("cn1 discoveries during concurrent second share = %d, want 1", got)
 		}
 		euSecondAuth.Reservation.Finish(serviceauthority.RegistrationMayHaveBeenSent)
 		if cnSecond.EligibleForShare() {
@@ -845,6 +853,76 @@ func TestInvalidateAnonymousPreventsStaleInFlightAnonymousWriteBack(t *testing.T
 		synctest.Wait()
 		if got := service.nodes.policy(relayURL, Node{Key: key}); got != nodeAnonymousDisallowed {
 			t.Fatalf("policy after fresh rediscovery = %v, want nodeAnonymousDisallowed", got)
+		}
+	})
+}
+
+func TestCachedAccountOnlyPolicySkipsImmediateProbeButRefreshesWhenWaiting(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(strings.NewReader(strings.Repeat("f", 64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key [32]byte
+	copy(key[:], pub)
+
+	synctest.Test(t, func(t *testing.T) {
+		const relayURL = "https://cn-flip.example"
+		config, _ := accountFixture(t)
+		start := time.Now()
+		base := config.Now()
+		config.Now = func() time.Time { return base.Add(time.Since(start)) }
+		config.Store = &MemoryStore{}
+		config.ResolveNode = func(address string) (Node, bool) {
+			if address == relayURL {
+				return Node{Key: key}, true
+			}
+			return Node{}, false
+		}
+		var calls atomic.Int32
+		config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path != "/.well-known/windshare" {
+				return accountReply(t, http.StatusTooManyRequests, fault{
+					Kind: "rate_limited", RetryAfter: maxRateLimitSeconds,
+				}), nil
+			}
+			calls.Add(1)
+			body := signTestNodeDescriptor(t, pub, priv, "wss://cn-flip.example/v2/ws", serviceauthority.RelayAnonymous, config.Now())
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+		})
+		service := testService(t, config)
+		// Seed a cached account-only policy valid for longer than RefreshInterval.
+		service.nodes.put(relayURL, &nodeState{
+			key:         key,
+			expires:     config.Now().Add(5 * RefreshInterval),
+			publicRelay: serviceauthority.RelayAuthenticated,
+			available:   true,
+		})
+
+		share := service.NewShareAuthorization(t.Context())
+		defer share.Close()
+		source := share.Source(relayURL)
+		waiting := source.ReserveRegistrationAuthorization()
+		if waiting.State != serviceauthority.AdmissionPendingSetup && waiting.State != serviceauthority.AdmissionTemporaryFailure {
+			t.Fatalf("initial waiting state = %s, want waiting", waiting.State.Name())
+		}
+		synctest.Wait()
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("immediate probes with valid cached account-only policy = %d, want 0", got)
+		}
+
+		// After RefreshInterval, a long-waiting share re-probes and observes the flip.
+		time.Sleep(RefreshInterval)
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("probes after RefreshInterval = %d, want 1", got)
+		}
+		select {
+		case <-waiting.Changed:
+		default:
+			t.Fatal("policy flip after RefreshInterval did not wake waiting share")
+		}
+		if got := source.ReserveRegistrationAuthorization(); got.State != serviceauthority.AdmissionReady || !got.Anonymous {
+			t.Fatalf("post-flip auth = %+v, want ready anonymous", got)
 		}
 	})
 }

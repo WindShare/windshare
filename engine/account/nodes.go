@@ -196,18 +196,52 @@ func (cache *nodePolicyCache) policyCount() int {
 }
 
 func (cache *nodePolicyCache) pollNode(ctx context.Context, address string, poller *nodePoller) {
+	// Respect an already-cached verified account-only policy on initial entry so
+	// concurrent shares do not immediately re-probe /.well-known/windshare while
+	// another anonymous-capable relay is finishing its handshake, while still
+	// refreshing periodically if the share remains waiting.
+	if wait := cache.initialPollWait(address); wait > 0 {
+		if !waitForNodePoll(ctx, wait) {
+			return
+		}
+	}
 	for {
 		cache.refreshNode(ctx, address, poller)
 		if ctx.Err() != nil {
 			return
 		}
-		timer := time.NewTimer(RefreshInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !waitForNodePoll(ctx, RefreshInterval) {
 			return
-		case <-timer.C:
 		}
+	}
+}
+
+func (cache *nodePolicyCache) initialPollWait(address string) time.Duration {
+	node, official := cache.resolveNode(address)
+	if !official {
+		return 0
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	state, ok := cache.policies[address]
+	if !ok {
+		return 0
+	}
+	now := cache.now()
+	if !state.disallowsAnonymous(node.Key, now) {
+		return 0
+	}
+	return min(RefreshInterval, state.expires.Sub(now))
+}
+
+func waitForNodePoll(ctx context.Context, wait time.Duration) bool {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 

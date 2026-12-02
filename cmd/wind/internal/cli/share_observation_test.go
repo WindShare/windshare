@@ -227,18 +227,29 @@ func TestStartupAuthorizationDetailGuidesAnonymousDisallowedUsers(t *testing.T) 
 			t.Fatal(err)
 		}
 		defer func() { _ = eng.Close(t.Context()) }()
+		postDialErr := &relayset.RegistrationFailure{
+			URL: "https://eu1.example",
+			Cause: &relayset.AuthorizationError{
+				State: relayset.AuthorizationAnonymousDisallowed,
+				Cause: &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+			},
+		}
+		classified := classifyFailure(postDialErr)
+		if classified.Code != engine.FailureRelayAnonymousDisallowed {
+			t.Fatalf("classifyFailure(postDialErr) = %+v, want FailureRelayAnonymousDisallowed", classified)
+		}
 		var stderr bytes.Buffer
 		app := &App{Stderr: &stderr, application: eng}
-		detail := app.startupAuthorizationDetail(officialAuth, anonFailure)
+		detail := app.startupAuthorizationDetail(officialAuth, classified)
 		runtime, err := app.newCommandRuntime(commandShare, observationOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		runtime.StageCommandFailureWithOverride(ExitNetwork, anonFailure, detail)
+		runtime.StageCommandFailureWithOverride(ExitNetwork, classified, detail)
 		runtime.Close()
 		got := stderr.String()
-		if !strings.Contains(got, "wind account refresh") || strings.Contains(got, "wind account register") {
-			t.Fatalf("existing-account anonymous_disallowed output = %q, want refresh guidance without register", got)
+		if !strings.Contains(got, "wind account refresh") || strings.Contains(got, "wind account register") || strings.Contains(strings.ToLower(got), "anonymous fallback") {
+			t.Fatalf("existing-account anonymous_disallowed output = %q, want plain-language refresh guidance without register or internal jargon", got)
 		}
 	})
 }

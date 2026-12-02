@@ -403,8 +403,8 @@ func TestAnonymousDisallowedRetiresAccountOnlyRouteAndPreservesOtherReadyRoute(t
 		select {
 		case got := <-cnExcluded:
 			if got.Authorization != AuthorizationAnonymousDisallowed || !got.Terminal || got.Generation != 0 ||
-				!got.AfterDial || got.Duration != dialDuration || got.HandshakeDuration != dialDuration {
-				t.Fatalf("cn attempt = %+v, want terminal post-dial AttemptAuthorization(AuthorizationAnonymousDisallowed) at gen 0 with duration %v", got, dialDuration)
+				!got.AfterDial || got.Duration != dialDuration || got.HandshakeDuration != 0 {
+				t.Fatalf("cn attempt = %+v, want terminal post-dial AttemptAuthorization(AuthorizationAnonymousDisallowed) at gen 0 with duration %v and zero HandshakeDuration", got, dialDuration)
 			}
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
