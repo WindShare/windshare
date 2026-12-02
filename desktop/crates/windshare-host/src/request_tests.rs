@@ -1,5 +1,5 @@
 use super::{Command, SetupInput};
-use crate::{AccountCommand, PreferenceEdit, RelayOperation};
+use crate::{AccountCommand, PreferenceEdit, RelayOperation, supershare::SuperShareInput};
 
 #[test]
 fn preference_commands_log_the_action_and_keep_the_address_on_the_wire() {
@@ -130,4 +130,33 @@ fn credential_commands_project_only_diagnostic_fields() {
         serde_json::to_value(RelayOperation::AuthorizeDevice).unwrap(),
         "authorize_device"
     );
+}
+
+#[test]
+fn redeem_command_projects_only_diagnostic_fields() {
+    const CODE: &str = "WS-REDEEM-SECRET-FIXTURE";
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    let command = Command::RedeemSupershareCode {
+        operation_id: "supershare:1".into(),
+        supershare: SuperShareInput {
+            code: CODE.into(),
+            idempotency_key: KEY.into(),
+        },
+    };
+    let fields = command.log_fields();
+    assert_eq!(fields.command, "redeem_supershare_code");
+    assert_eq!(fields.operation_id, Some("supershare:1"));
+    assert_eq!(fields.action, None);
+    assert_eq!(fields.setup_id, None);
+    assert_eq!(fields.task_id, None);
+    let debug = format!("{fields:?}");
+    assert!(!debug.contains(CODE));
+    assert!(!debug.contains(KEY));
+
+    let wire = serde_json::to_value(&command).unwrap();
+    assert_eq!(wire["command"], "redeem_supershare_code");
+    assert_eq!(wire["operation_id"], "supershare:1");
+    assert_eq!(wire["supershare"]["code"], CODE);
+    assert_eq!(wire["supershare"]["idempotency_key"], KEY);
 }

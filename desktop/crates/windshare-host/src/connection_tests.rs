@@ -590,7 +590,9 @@ fn supershare_rejection_logs_sanitized_reason_and_skips_model_write_when_stale()
         });
         receive(&controller.shared, &mut pending, &reply.to_string()).unwrap();
     });
+    assert!(pending.is_empty());
     assert_no_secrets(&events, CODE, KEY);
+    assert_eq!(controller.model().command_error, None);
     assert_eq!(
         controller.model().supershare_request.result(&op_id),
         Some(RedemptionStatus::Unavailable)
@@ -638,4 +640,169 @@ fn supershare_rejection_logs_sanitized_reason_and_skips_model_write_when_stale()
             && event.fields.get("reason").map(String::as_str) == Some("redacted")
             && event.fields.get("pending").map(String::as_str) == Some("false")
     }));
+}
+
+#[test]
+fn supershare_stale_rejection_preserves_newer_pending_request_and_redacts_key() {
+    use crate::supershare::{
+        SuperShareInput,
+        tests::{assert_no_secrets, capture_events, test_controller},
+    };
+
+    const CODE: &str = "WS-PRIVATE-TEST-CODE";
+    const KEY: &str = "abcdef0123456789abcdef0123456789";
+
+    let (controller, receiver) = test_controller();
+    let active_id = controller
+        .redeem_supershare_code(CODE.into(), KEY.into())
+        .unwrap();
+    let _ = receiver.try_recv().unwrap();
+    let before = controller.model();
+
+    let mut pending = BTreeMap::from([(
+        4,
+        Request {
+            id: "4".into(),
+            command: Command::RedeemSupershareCode {
+                operation_id: "supershare:stale".into(),
+                supershare: SuperShareInput {
+                    code: CODE.into(),
+                    idempotency_key: KEY.into(),
+                },
+            },
+        },
+    )]);
+    let events = capture_events(|| {
+        let reply = serde_json::json!({
+            "version": 1,
+            "id": "4",
+            "error": { "code": "request_rejected", "message": format!("bad key {KEY}") }
+        });
+        receive(&controller.shared, &mut pending, &reply.to_string()).unwrap();
+    });
+    assert!(pending.is_empty());
+    assert_no_secrets(&events, CODE, KEY);
+    assert!(Arc::ptr_eq(&before, &controller.model()));
+    assert_eq!(controller.model().command_error, None);
+    assert_eq!(
+        controller.model().supershare_request.pending_id(),
+        Some(active_id.as_str())
+    );
+    assert_eq!(
+        controller.model().supershare_request.result(&active_id),
+        None
+    );
+    assert!(events.iter().any(|event| {
+        event.level == tracing::Level::WARN
+            && event.fields.get("event").map(String::as_str)
+                == Some("desktop.supershare_redeem_rejected")
+            && event.fields.get("reason").map(String::as_str) == Some("redacted")
+            && event.fields.get("pending").map(String::as_str) == Some("false")
+    }));
+}
+
+#[test]
+fn supershare_replay_ack_after_settled_snapshot_clears_pending_without_rewrite() {
+    use crate::{RedemptionStatus, SuperSharePlan, supershare::tests::test_controller};
+
+    let (controller, receiver) = test_controller();
+    let op_id = controller
+        .redeem_supershare_code("WS-CODE-1".into(), "1".repeat(32))
+        .unwrap();
+    let command = receiver.try_recv().unwrap();
+    let mut pending = BTreeMap::from([(
+        1,
+        Request {
+            id: "1".into(),
+            command,
+        },
+    )]);
+    let receipt = serde_json::json!({
+        "operation_id": op_id,
+        "state": "succeeded",
+        "plan": "long_term"
+    });
+
+    // Reconnect snapshot already settled the redemption before the replayed command's ack arrives.
+    let initial = serde_json::json!({
+        "version": 1,
+        "snapshot": { "session_id": "session-1", "revision": 2, "shares": [], "supershare_redemption": receipt }
+    });
+    receive(&controller.shared, &mut pending, &initial.to_string()).unwrap();
+    assert_eq!(pending.len(), 1);
+    let settled = controller.model();
+    assert_eq!(
+        settled.supershare_request.result(&op_id),
+        Some(RedemptionStatus::Succeeded {
+            plan: SuperSharePlan::LongTerm,
+        })
+    );
+
+    let replay_ack = serde_json::json!({
+        "version": 1,
+        "id": "1",
+        "snapshot": { "session_id": "session-1", "revision": 2, "shares": [], "supershare_redemption": receipt }
+    });
+    receive(&controller.shared, &mut pending, &replay_ack.to_string()).unwrap();
+    assert!(pending.is_empty());
+    assert!(Arc::ptr_eq(&settled, &controller.model()));
+}
+
+#[test]
+fn supershare_pre_admission_snapshot_keeps_pending_until_settled() {
+    use crate::{RedemptionStatus, supershare::tests::test_controller};
+
+    let (controller, receiver) = test_controller();
+    let op_id = controller
+        .redeem_supershare_code("WS-CODE-2".into(), "2".repeat(32))
+        .unwrap();
+    let command = receiver.try_recv().unwrap();
+    let mut pending = BTreeMap::from([(
+        2,
+        Request {
+            id: "2".into(),
+            command,
+        },
+    )]);
+
+    let pre_admission = serde_json::json!({
+        "version": 1,
+        "snapshot": { "session_id": "session-1", "revision": 1, "shares": [] }
+    });
+    receive(&controller.shared, &mut pending, &pre_admission.to_string()).unwrap();
+    assert_eq!(
+        controller.model().supershare_request.pending_id(),
+        Some(op_id.as_str())
+    );
+
+    let running_ack = serde_json::json!({
+        "version": 1,
+        "id": "2",
+        "snapshot": {
+            "session_id": "session-1",
+            "revision": 2,
+            "shares": [],
+            "supershare_redemption": { "operation_id": op_id, "state": "running" }
+        }
+    });
+    receive(&controller.shared, &mut pending, &running_ack.to_string()).unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(controller.model().supershare_request.result(&op_id), None);
+
+    let rate_limited = serde_json::json!({
+        "version": 1,
+        "snapshot": {
+            "session_id": "session-1",
+            "revision": 3,
+            "shares": [],
+            "supershare_redemption": { "operation_id": op_id, "state": "rate_limited" }
+        }
+    });
+    receive(&controller.shared, &mut pending, &rate_limited.to_string()).unwrap();
+    assert_eq!(
+        controller.model().supershare_request.result(&op_id),
+        Some(RedemptionStatus::RateLimited {
+            retry_after_seconds: 0,
+        })
+    );
 }

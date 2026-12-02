@@ -1,4 +1,7 @@
-use crate::{COMMAND_QUEUE_CAPACITY, Connection, Controller, Model, Shared, request::Command};
+use crate::{
+    COMMAND_QUEUE_CAPACITY, Connection, Controller, Model, RedemptionStatus, Shared, Snapshot,
+    SuperSharePlan, SuperShareRedemption, request::Command,
+};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -279,4 +282,98 @@ fn redeem_allocates_strictly_increasing_ids_in_queue_order_under_concurrency() {
     let processed = consumer.join().unwrap();
     assert!(submitted > 0);
     assert_eq!(processed, submitted);
+}
+
+#[test]
+fn redemption_wire_contract_covers_all_statuses_and_rejects_illegal_payloads() {
+    let valid_cases = [
+        (
+            "running",
+            serde_json::json!({ "operation_id": "supershare:1", "state": "running" }),
+            RedemptionStatus::Running,
+        ),
+        (
+            "succeeded_month",
+            serde_json::json!({
+                "operation_id": "supershare:1",
+                "state": "succeeded",
+                "plan": "month"
+            }),
+            RedemptionStatus::Succeeded {
+                plan: SuperSharePlan::Month,
+            },
+        ),
+        (
+            "succeeded_long_term",
+            serde_json::json!({
+                "operation_id": "supershare:1",
+                "state": "succeeded",
+                "plan": "long_term"
+            }),
+            RedemptionStatus::Succeeded {
+                plan: SuperSharePlan::LongTerm,
+            },
+        ),
+        (
+            "invalid",
+            serde_json::json!({ "operation_id": "supershare:1", "state": "invalid" }),
+            RedemptionStatus::Invalid,
+        ),
+        (
+            "rate_limited_with_retry_after",
+            serde_json::json!({
+                "operation_id": "supershare:1",
+                "state": "rate_limited",
+                "retry_after_seconds": 19
+            }),
+            RedemptionStatus::RateLimited {
+                retry_after_seconds: 19,
+            },
+        ),
+        (
+            // Go omits retry_after_seconds via `omitempty` when RetryAfterSeconds == 0.
+            "rate_limited_without_retry_after",
+            serde_json::json!({ "operation_id": "supershare:1", "state": "rate_limited" }),
+            RedemptionStatus::RateLimited {
+                retry_after_seconds: 0,
+            },
+        ),
+        (
+            "unavailable",
+            serde_json::json!({ "operation_id": "supershare:1", "state": "unavailable" }),
+            RedemptionStatus::Unavailable,
+        ),
+    ];
+
+    for (label, payload, expected) in valid_cases {
+        let receipt: SuperShareRedemption = serde_json::from_value(payload.clone())
+            .unwrap_or_else(|error| panic!("{label}: failed to deserialize {payload}: {error}"));
+        assert_eq!(receipt.operation_id, "supershare:1", "{label}");
+        assert_eq!(receipt.status, expected, "{label}");
+
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "session_id": "session-1",
+            "revision": 1,
+            "shares": [],
+            "supershare_redemption": payload,
+        }))
+        .unwrap_or_else(|error| panic!("{label}: failed to deserialize snapshot: {error}"));
+        assert_eq!(snapshot.supershare_redemption, Some(receipt), "{label}");
+    }
+
+    for invalid in [
+        serde_json::json!({ "operation_id": "supershare:1", "state": "succeeded" }),
+        serde_json::json!({
+            "operation_id": "supershare:1",
+            "state": "succeeded",
+            "plan": "enterprise"
+        }),
+        serde_json::json!({ "operation_id": "supershare:1", "state": "unknown" }),
+        serde_json::json!({ "state": "running" }),
+    ] {
+        assert!(
+            serde_json::from_value::<SuperShareRedemption>(invalid.clone()).is_err(),
+            "accepted illegal redemption payload: {invalid}"
+        );
+    }
 }

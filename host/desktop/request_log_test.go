@@ -11,6 +11,7 @@ import (
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
+	"github.com/windshare/windshare/engine/supershare"
 	"github.com/windshare/windshare/internal/diaglog"
 )
 
@@ -90,6 +91,24 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 	if reply.Error == nil {
 		t.Fatal("account operation was accepted without an account service")
 	}
+	const redeemCode = "WS-REDEEM-SECRET-FIXTURE"
+	const redeemKey = "0123456789abcdef0123456789abcdef"
+	a.deps.redemption = redeemFunc(func(_ context.Context, code, idempotencyKey string) (supershare.Plan, error) {
+		if code != redeemCode || idempotencyKey != redeemKey {
+			t.Error("redemption workflow did not receive its original input")
+		}
+		return supershare.Month, nil
+	})
+	reply = a.execute(Request{ID: "redeem-invalid", Command: "redeem_supershare_code", OperationID: "supershare:0",
+		SuperShare: &SuperShareInput{Code: redeemCode, IdempotencyKey: redeemKey}})
+	if reply.Error == nil {
+		t.Fatal("invalid SuperShare operation ID was accepted")
+	}
+	reply = a.execute(Request{ID: "redeem-accepted", Command: "redeem_supershare_code", OperationID: "supershare:1",
+		SuperShare: &SuperShareInput{Code: redeemCode, IdempotencyKey: redeemKey}})
+	if reply.Error != nil {
+		t.Fatalf("SuperShare redemption was not accepted: %v", reply.Error)
+	}
 	a.work.Wait()
 	a.logShareState(Share{
 		OperationID: "share-fixture", URL: "https://example.test/s/sample#share-key-fixture",
@@ -125,7 +144,7 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 	}
 	body := string(data)
 	for _, secret := range []string{
-		key, password, "password-fixture", "private-path", "query-fixture", "fragment-fixture",
+		key, password, redeemCode, redeemKey, "password-fixture", "private-path", "query-fixture", "fragment-fixture",
 		"share-key-fixture", "backup-key-fixture", "private-file-fixture",
 		"private-error-message-fixture", "private-source-fixture",
 		"collision-first-fixture", "collision-second-fixture",
@@ -139,6 +158,9 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 		{`"event":"host.request_result"`, `"request_id":"invalid-setup"`, `"accepted":false`, `"error_code":"request_rejected"`},
 		{`"event":"host.request_result"`, `"request_id":"accepted-setup"`, `"setup_id":"relay-setup"`, `"accepted":true`, `"relay_origin":"https://relay.example:8443"`},
 		{`"event":"host.request_result"`, `"request_id":"account-login"`, `"operation_id":"account-operation"`, `"action":"login"`, `"accepted":false`},
+		{`"event":"host.request_result"`, `"request_id":"redeem-invalid"`, `"command":"redeem_supershare_code"`, `"operation_id":"supershare:0"`, `"accepted":false`, `"error_code":"request_rejected"`},
+		{`"event":"host.request_result"`, `"request_id":"redeem-accepted"`, `"command":"redeem_supershare_code"`, `"operation_id":"supershare:1"`, `"accepted":true`},
+		{`"event":"host.supershare_redeem_completed"`, `"operation_id":"supershare:1"`, `"state":"succeeded"`, `"plan":"month"`},
 		{`"event":"host.setup_completed"`, `"setup_id":"relay-setup"`, `"state":"failed"`, `"error_code":"setup_failed"`},
 		{`"event":"host.share_state"`, `"operation_id":"share-fixture"`, `"state":"sharing"`, `"engine_error_code":"selection_collision"`, `"omitted_count":3`},
 	} {
