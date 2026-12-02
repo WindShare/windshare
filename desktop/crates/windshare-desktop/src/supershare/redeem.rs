@@ -104,9 +104,10 @@ impl SuperShare {
             self.schedule_expiration(cx);
             tracing::info!(
                 event = "supershare.redeemed",
+                session = std::process::id(),
                 operation_id = id,
                 plan = activation.plan().code(),
-                preview = self.mode.is_preview()
+                preview = self.mode.is_preview(),
             );
         }
         self.sync_code_input(cx);

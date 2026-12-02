@@ -54,7 +54,10 @@ For subsequent binary changes use the [host installer](#official-node-upgrades).
 For the independent donations Worker, provision `donate.ourworld.top` as a SaaS custom
 hostname with the same fallback. Issue and register its DNS-01 certificate on `cn1` as below,
 then import [the donations ingress](../../services/donations/ingress.Caddyfile). From
-`services/donations`, set the exact ingress egress addresses with `pnpm exec wrangler secret put TRUSTED_PROXY_IPS`.
+`services/donations`, set the exact ingress egress addresses with
+`pnpm exec wrangler secret put TRUSTED_PROXY_IPS` (include both IPv4 and IPv6 for dual-stack
+`cn1`, or IPv6 upstream requests will collapse all mainland users into a single proxy `/64`
+rate-limit bucket).
 After certificate validation and Worker deployment, set the AliDNS mainland A record to
 `cn1` and the overseas CNAME to the SaaS fallback. Verify `/healthz` and `/admin#codes` on both lines.
 

@@ -90,6 +90,7 @@ impl AssetSource for Assets {
                 r#"<path d="M9 5V3h12v12h-2"/><rect x="3" y="9" width="12" height="12" rx="1"/>"#
             }
             "refresh" => r#"<path d="M20 8a9 9 0 1 0 0 8M20 2v6h-6"/>"#,
+            "alert" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3h.01"/>"#,
             "external" => r#"<path d="M14 3h7v7M21 3 10 14M10 3H3v18h18v-7"/>"#,
             "sliders" => {
                 r#"<path d="M3 6h5m4 0h9M3 18h9m4 0h5"/><circle cx="10" cy="6" r="2"/><circle cx="14" cy="18" r="2"/>"#

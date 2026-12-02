@@ -38,7 +38,7 @@ DONATE_API_ORIGIN = "https://donate.windshare.cc"
 enabled = true
 
 # Required Cloudflare Secrets (configure via `wrangler secret put` or dashboard; never commit values):
-# - TRUSTED_PROXY_IPS (exact comma-separated reverse proxy egress addresses)
+# - TRUSTED_PROXY_IPS (exact comma-separated reverse proxy egress addresses; include both IPv4 and IPv6 on dual-stack hosts)
 # - AFDIAN_TOKEN
 # - AFDIAN_WEBHOOK_SECRET
 # - KOFI_VERIFICATION_TOKEN

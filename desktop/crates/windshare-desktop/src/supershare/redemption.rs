@@ -59,40 +59,62 @@ impl SuperShare {
 
     fn redemption_feedback(theme: Theme, status: Redemption, cx: &Context<Self>) -> Div {
         let locale = language(cx);
-        let message = match status {
-            Redemption::Invalid => Some(locale.text(Text::SuperCodeInvalid).to_owned()),
-            Redemption::Unavailable => Some(locale.text(Text::SuperCodeUnavailable).to_owned()),
-            Redemption::AlreadyLongTerm => Some(locale.text(Text::SuperAlreadyLongTerm).to_owned()),
+        let feedback = match status {
+            Redemption::Invalid => Some((
+                locale.text(Text::SuperCodeInvalid).to_owned(),
+                Icon::Alert,
+                Tone::Rose,
+            )),
+            Redemption::Unavailable => Some((
+                locale.text(Text::SuperCodeUnavailable).to_owned(),
+                Icon::Refresh,
+                Tone::Peach,
+            )),
+            Redemption::AlreadyLongTerm => Some((
+                locale.text(Text::SuperAlreadyLongTerm).to_owned(),
+                Icon::Check,
+                Tone::Mint,
+            )),
             Redemption::RateLimited {
                 retry_after_seconds: None,
-            } => Some(locale.text(Text::SuperTryLater).to_owned()),
+            } => Some((
+                locale.text(Text::SuperTryLater).to_owned(),
+                Icon::Refresh,
+                Tone::Peach,
+            )),
             Redemption::RateLimited {
                 retry_after_seconds: Some(retry_after_seconds),
-            } => Some(
+            } => Some((
                 locale
                     .text(Text::SuperCodeRateLimited)
                     .replace("{seconds}", &retry_after_seconds.to_string()),
-            ),
-            _ => None,
+                Icon::Refresh,
+                Tone::Peach,
+            )),
+            Redemption::Ready | Redemption::Checking => None,
         };
         column()
-            .h(px(32.))
+            .w_full()
+            .min_h(px(32.))
             .items_center()
             .justify_center()
             .when(matches!(status, Redemption::Checking), |el| {
                 el.child(visuals::progress(theme, cx.reduce_motion()))
             })
-            .when_some(message, |el, text| {
-                let (symbol, tone) = if status == Redemption::AlreadyLongTerm {
-                    (Icon::Check, Tone::Mint)
-                } else {
-                    (Icon::Refresh, Tone::Peach)
-                };
+            .when_some(feedback, |el, (text, symbol, tone)| {
                 el.child(
                     row()
+                        .max_w_full()
+                        .min_w_0()
+                        .justify_center()
                         .gap(px(8.))
                         .child(icon(symbol, 16.).text_color(tone.text(theme)))
-                        .child(theme.label(text, 15.).text_color(tone.text(theme))),
+                        .child(
+                            theme
+                                .label(text, 15.)
+                                .min_w_0()
+                                .text_color(tone.text(theme)),
+                        ),
                 )
             })
     }

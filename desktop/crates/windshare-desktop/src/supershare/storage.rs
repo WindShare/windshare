@@ -10,8 +10,9 @@ use std::{
 };
 
 const FORMAT_VERSION: &str = "v2";
-const PURCHASE_FORMAT_V1: &str = "v1";
 const KEY_SOURCE: &str = "source";
+const SOURCE_PURCHASED: &str = "purchased";
+const SOURCE_REDEEMED: &str = "redeemed";
 const APP_DIRECTORY: &str = "windshare";
 const DESKTOP_DIRECTORY: &str = "desktop";
 const STATE_FILE: &str = "supershare";
@@ -188,9 +189,12 @@ fn format_activation(activation: Activation) -> String {
     };
     let source = match activation {
         Activation::Purchased { payment, .. } => {
-            format!("{KEY_SOURCE}=purchased\n{KEY_PAYMENT}={}", payment.code())
+            format!(
+                "{KEY_SOURCE}={SOURCE_PURCHASED}\n{KEY_PAYMENT}={}",
+                payment.code()
+            )
         }
-        Activation::Redeemed { .. } => format!("{KEY_SOURCE}=redeemed"),
+        Activation::Redeemed { .. } => format!("{KEY_SOURCE}={SOURCE_REDEEMED}"),
     };
     format!(
         "{FORMAT_VERSION}\n{source}\n{KEY_PLAN}={}\n{KEY_EXPIRES}={expires}\n",
@@ -200,11 +204,10 @@ fn format_activation(activation: Activation) -> String {
 
 fn parse_activation(raw: &str) -> Option<Activation> {
     let mut lines = raw.lines().map(str::trim).filter(|line| !line.is_empty());
-    let mut source = match lines.next()? {
-        FORMAT_VERSION => None,
-        PURCHASE_FORMAT_V1 => Some("purchased"),
-        _ => return None,
-    };
+    if lines.next()? != FORMAT_VERSION {
+        return None;
+    }
+    let mut source = None;
     let mut plan = None;
     let mut payment = None;
     let mut expires_raw = None;
@@ -230,11 +233,11 @@ fn parse_activation(raw: &str) -> Option<Activation> {
         _ => return None,
     };
     match (source?, payment) {
-        ("purchased", Some(payment)) => Some(Activation::Purchased {
+        (SOURCE_PURCHASED, Some(payment)) => Some(Activation::Purchased {
             entitlement,
             payment,
         }),
-        ("redeemed", None) => Some(Activation::Redeemed { entitlement }),
+        (SOURCE_REDEEMED, None) => Some(Activation::Redeemed { entitlement }),
         _ => None,
     }
 }

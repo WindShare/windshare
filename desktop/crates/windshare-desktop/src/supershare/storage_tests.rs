@@ -1,7 +1,7 @@
 use super::Storage;
 use crate::supershare::{
     payments::{Coin, Payment},
-    state::{Activation, ExpirationCheck, MONTH_DURATION, Plan, State},
+    state::{Activation, Entitlement, ExpirationCheck, MONTH_DURATION, Plan, State},
 };
 use std::{
     fs, io,
@@ -79,6 +79,37 @@ fn month_activation_expires_locally_and_clears_file() {
 }
 
 #[test]
+fn redeemed_activations_round_trip_and_month_expires_locally() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("supershare");
+    let storage = Storage::at(path.clone());
+    let start = UNIX_EPOCH + Duration::from_hours(500_000);
+
+    let long_term = Activation::Redeemed {
+        entitlement: Entitlement::LongTerm,
+    };
+    storage.save(long_term);
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.starts_with("v2\n"), "{raw:?}");
+    assert!(raw.contains("source=redeemed\n"), "{raw:?}");
+    assert!(!raw.contains("payment="), "{raw:?}");
+    assert_eq!(storage.load(start + MONTH_DURATION * 24), Some(long_term));
+
+    let month = Activation::Redeemed {
+        entitlement: Entitlement::Month {
+            expires: start + MONTH_DURATION,
+        },
+    };
+    storage.save(month);
+    assert_eq!(
+        storage.load(start + MONTH_DURATION - Duration::from_secs(1)),
+        Some(month)
+    );
+    assert_eq!(storage.load(start + MONTH_DURATION), None);
+    assert!(!path.exists());
+}
+
+#[test]
 fn corrupt_or_inconsistent_records_are_ignored() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("supershare");
@@ -86,10 +117,17 @@ fn corrupt_or_inconsistent_records_are_ignored() {
     let now = UNIX_EPOCH + Duration::from_hours(500_000);
 
     for invalid in [
+        "v1\nplan=long_term\npayment=alipay\nexpires=never\n",
+        "v3\nsource=purchased\nplan=long_term\npayment=alipay\nexpires=never\n",
         "v2\nplan=long_term\npayment=alipay\nexpires=never\n",
-        "v1\nplan=month\npayment=alipay\nexpires=never\n",
-        "v1\nplan=long_term\npayment=alipay\nexpires=1900000000\n",
-        "v1\nplan=long_term\npayment=unknown\nexpires=never\n",
+        "v2\nsource=unknown\nplan=long_term\npayment=alipay\nexpires=never\n",
+        "v2\nsource=purchased\nplan=long_term\nexpires=never\n",
+        "v2\nsource=redeemed\nplan=long_term\npayment=alipay\nexpires=never\n",
+        "v2\nsource=purchased\nplan=month\npayment=alipay\nexpires=never\n",
+        "v2\nsource=redeemed\nplan=month\nexpires=never\n",
+        "v2\nsource=purchased\nplan=long_term\npayment=alipay\nexpires=1900000000\n",
+        "v2\nsource=redeemed\nplan=long_term\nexpires=1900000000\n",
+        "v2\nsource=purchased\nplan=long_term\npayment=unknown\nexpires=never\n",
         "garbage",
     ] {
         fs::write(&path, invalid).unwrap();
@@ -192,15 +230,18 @@ fn duplicate_or_masked_invalid_keys_are_rejected() {
     let now = UNIX_EPOCH + Duration::from_hours(500_000);
 
     for invalid in [
-        "v1\nplan=month\nplan=long_term\npayment=alipay\nexpires=never\n",
-        "v1\nplan=long_term\nplan=long_term\npayment=alipay\nexpires=never\n",
-        "v1\nplan=invalid\nplan=long_term\npayment=alipay\nexpires=never\n",
-        "v1\nplan=long_term\nplan=invalid\npayment=alipay\nexpires=never\n",
-        "v1\nplan=long_term\npayment=alipay\npayment=kofi\nexpires=never\n",
-        "v1\nplan=long_term\npayment=unknown\npayment=alipay\nexpires=never\n",
-        "v1\nplan=long_term\npayment=alipay\nexpires=never\nexpires=never\n",
-        "v1\nplan=month\npayment=alipay\nexpires=1900000000\nexpires=1900000001\n",
-        "v1\nplan=month\npayment=alipay\nexpires=bad\nexpires=1900000000\n",
+        "v2\nsource=redeemed\nsource=redeemed\nplan=long_term\nexpires=never\n",
+        "v2\nsource=purchased\nsource=redeemed\nplan=long_term\npayment=alipay\nexpires=never\n",
+        "v2\nsource=unknown\nsource=redeemed\nplan=long_term\nexpires=never\n",
+        "v2\nsource=purchased\nplan=month\nplan=long_term\npayment=alipay\nexpires=never\n",
+        "v2\nsource=purchased\nplan=long_term\nplan=long_term\npayment=alipay\nexpires=never\n",
+        "v2\nsource=purchased\nplan=invalid\nplan=long_term\npayment=alipay\nexpires=never\n",
+        "v2\nsource=purchased\nplan=long_term\nplan=invalid\npayment=alipay\nexpires=never\n",
+        "v2\nsource=purchased\nplan=long_term\npayment=alipay\npayment=kofi\nexpires=never\n",
+        "v2\nsource=purchased\nplan=long_term\npayment=unknown\npayment=alipay\nexpires=never\n",
+        "v2\nsource=purchased\nplan=long_term\npayment=alipay\nexpires=never\nexpires=never\n",
+        "v2\nsource=purchased\nplan=month\npayment=alipay\nexpires=1900000000\nexpires=1900000001\n",
+        "v2\nsource=purchased\nplan=month\npayment=alipay\nexpires=bad\nexpires=1900000000\n",
     ] {
         fs::write(&path, invalid).unwrap();
         let logs = capture_logs(|| {
@@ -226,12 +267,24 @@ fn reordered_keys_and_crlf_records_load_cleanly() {
 
     fs::write(
         &path,
-        "v1\r\n\r\nexpires=never\r\npayment=kofi\r\nplan=long_term\r\n",
+        "v2\r\n\r\nexpires=never\r\npayment=kofi\r\nplan=long_term\r\nsource=purchased\r\n",
     )
     .unwrap();
     assert_eq!(
         storage.load(now),
         Some(Activation::new(Plan::LongTerm, Payment::Kofi, now))
+    );
+
+    fs::write(
+        &path,
+        "v2\r\n\r\nexpires=never\r\nplan=long_term\r\nsource=redeemed\r\n",
+    )
+    .unwrap();
+    assert_eq!(
+        storage.load(now),
+        Some(Activation::Redeemed {
+            entitlement: Entitlement::LongTerm,
+        })
     );
 }
 
