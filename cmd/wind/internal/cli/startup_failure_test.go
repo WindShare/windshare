@@ -15,21 +15,31 @@ import (
 
 func TestShareWithoutConfiguredCandidatesIsUsageFailure(t *testing.T) {
 	disabled := []relayprofile.Candidate{{PublicURL: "https://own.example", AccessKey: "private-access-key"}}
-	const importGuidance = "share: configure relay candidates with wind config import <file|->, or pass --relay for this share\n"
+	const (
+		importGuidance = "share: configure relay candidates with wind config import <file|->, or pass --relay for this share\n"
+		modeDisabled   = "share: relay mode is selected, but no saved relay is enabled; enable one with wind relay enable <url>, run wind relay mode automatic, or pass --relay for this share\n"
+		modeEmpty      = "share: relay mode is selected, but no relay is saved; add one with wind relay add <url>, run wind relay mode automatic, or pass --relay for this share\n"
+		flagDisabled   = "share: --configured-relays-only uses only enabled saved relays, but no saved relay is enabled; enable one with wind relay enable <url>, or pass --relay for this share\n"
+		flagEmpty      = "share: --configured-relays-only uses only enabled saved relays, but no relay is saved; add one with wind relay add <url>, or pass --relay for this share\n"
+	)
+	// Saved relay settings are repaired with relay add or enable: config import
+	// replaces credentials, relay mode and preferences those commands saved.
 	for _, test := range []struct {
 		name  string
 		saved relayconfig.Config
 		args  []string
 		want  string
 	}{
-		{"command policy", relayconfig.Config{}, []string{"--configured-relays-only"}, importGuidance},
-		{"saved policy", relayconfig.Config{ConfiguredOnly: true}, nil, importGuidance},
-		// A saved relay must be enabled, not re-imported: config import replaces
-		// credentials and preferences that relay add and relay mode saved.
-		{"saved policy with only disabled relays", relayconfig.Config{ConfiguredOnly: true, Profiles: disabled}, nil,
-			"share: relay mode is selected, but no saved relay is enabled; enable one with wind relay enable <url> (wind relay list shows saved relays), run wind relay mode automatic, or pass --relay for this share\n"},
-		{"command policy with only disabled relays", relayconfig.Config{Profiles: disabled}, []string{"--configured-relays-only"},
-			"share: --configured-relays-only uses only enabled saved relays, and none is enabled; enable one with wind relay enable <url> (wind relay list shows saved relays), or pass --relay for this share\n"},
+		{"command policy without saved relays", relayconfig.Config{}, []string{"--configured-relays-only"}, flagEmpty},
+		{"saved policy without saved relays", relayconfig.Config{ConfiguredOnly: true}, nil, modeEmpty},
+		{"saved policy with only disabled relays", relayconfig.Config{ConfiguredOnly: true, Profiles: disabled}, nil, modeDisabled},
+		{"command policy with only disabled relays", relayconfig.Config{Profiles: disabled}, []string{"--configured-relays-only"}, flagDisabled},
+		{"saved and command policy", relayconfig.Config{ConfiguredOnly: true, Profiles: disabled}, []string{"--configured-relays-only"}, modeDisabled},
+		// --relay ignores saved relays, so a rejected override must not blame them.
+		{"rejected relay override", relayconfig.Config{Profiles: disabled},
+			[]string{"--relay", "http://a.example?x=1", "--relay", "http://a.example?x=2"}, importGuidance},
+		{"rejected relay override in selected mode", relayconfig.Config{ConfiguredOnly: true, Profiles: disabled},
+			[]string{"--configured-relays-only", "--relay", "http://a.example?x=1", "--relay", "http://a.example?x=2"}, importGuidance},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stdout, stderr := new(bytes.Buffer), new(bytes.Buffer)

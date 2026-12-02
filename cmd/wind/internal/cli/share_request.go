@@ -90,16 +90,16 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 		a.writeCompleteLine("share: %s", err)
 		return shareRequest{}, requestParseUsageFailure
 	}
-	savedSelectedMode := saved.ConfiguredOnly
+	effective := saved
 	if *configuredOnly {
-		saved.ConfiguredOnly = true
+		effective.ConfiguredOnly = true
 	}
-	intent, err := relayconfig.ShareIntent(saved, relayURLs)
+	intent, err := relayconfig.ShareIntent(effective, relayURLs)
 	if err != nil {
 		if errors.Is(err, relayconfig.ErrRelayURL) {
 			a.writeCompleteLine("share: %s", err)
 		} else {
-			a.writeCompleteLine("share: %s", missingRelayCandidatesGuidance(saved, savedSelectedMode))
+			a.writeCompleteLine("share: %s", missingRelayCandidatesGuidance(saved, len(relayURLs) != 0, *configuredOnly))
 		}
 		return shareRequest{}, requestParseUsageFailure
 	}
@@ -111,21 +111,27 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 }
 
 // missingRelayCandidatesGuidance points at the setting that actually blocks the
-// share. Saved but disabled relays need enabling, not a config import that
-// would replace every saved credential and preference.
-func missingRelayCandidatesGuidance(saved relayconfig.Config, savedSelectedMode bool) string {
-	if len(saved.Profiles) == 0 || len(saved.ActiveRelays) != 0 {
+// share. Saved relay settings need relay add or enable, not a config import
+// that would replace saved credentials, relay mode and preferences.
+func missingRelayCandidatesGuidance(saved relayconfig.Config, relayOverride, configuredOnlyFlag bool) string {
+	// --relay ignores saved relays, so their state cannot explain the refusal.
+	if relayOverride || saved.HasEnabledRelay() {
 		return humanoutput.ConfigureRelaysGuidance
 	}
-	if savedSelectedMode {
-		return "relay mode is selected, but no saved relay is enabled; " + enableSavedRelayGuidance +
-			", run wind relay mode automatic, or pass --relay for this share"
+	var policy, alternatives string
+	switch {
+	case saved.ConfiguredOnly:
+		policy, alternatives = "relay mode is selected", ", run wind relay mode automatic, or pass --relay for this share"
+	case configuredOnlyFlag:
+		policy, alternatives = "--configured-relays-only uses only enabled saved relays", ", or pass --relay for this share"
+	default:
+		return humanoutput.ConfigureRelaysGuidance
 	}
-	return "--configured-relays-only uses only enabled saved relays, and none is enabled; " + enableSavedRelayGuidance +
-		", or pass --relay for this share"
+	if len(saved.Profiles) == 0 {
+		return policy + ", but no relay is saved; add one with wind relay add <url>" + alternatives
+	}
+	return policy + ", but no saved relay is enabled; enable one with wind relay enable <url>" + alternatives
 }
-
-const enableSavedRelayGuidance = "enable one with wind relay enable <url> (wind relay list shows saved relays)"
 
 var errBlockSizeNotDecimal = errors.New("must be a decimal integer")
 

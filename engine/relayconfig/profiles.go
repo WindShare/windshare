@@ -76,6 +76,12 @@ func (c Config) Preferences(defaultFrontend string) Preferences {
 	return view
 }
 
+// HasEnabledRelay reports whether a saved relay is selected for new shares.
+// Selected mode excludes the built-in network, so it cannot share without one.
+func (c Config) HasEnabledRelay() bool {
+	return slices.ContainsFunc(c.Profiles, func(p relayprofile.Candidate) bool { return c.enabledIndex(p.PublicURL) >= 0 })
+}
+
 // CredentialProfile updates only the secret for an existing endpoint. A manual
 // credential carries no discovery metadata and cannot withdraw a published capability.
 func (c Config) CredentialProfile(address, key string) relayprofile.Candidate {

@@ -624,7 +624,7 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 
 func TestRelayPreferencesWarnWhenSelectedModeHasNoEnabledRelay(t *testing.T) {
 	const relayURL = "https://own.example"
-	const warning = "No relay is enabled, so shares cannot start in selected mode. Enable or add a relay, or run wind relay mode automatic.\n"
+	const warning = "No saved relay is enabled, so shares cannot start in selected mode. Run wind relay enable <url>, wind relay add <url>, or wind relay mode automatic.\n"
 	app, _, stderr := newRelayTestApp(t, nil)
 	store := app.engineConfig.RelaySetup.Store
 	if _, err := store.Update(t.Context(), func(snapshot *relaysetup.Snapshot) error {
@@ -644,6 +644,7 @@ func TestRelayPreferencesWarnWhenSelectedModeHasNoEnabledRelay(t *testing.T) {
 		{[]string{"relay", "mode", "automatic"}, false},
 		{[]string{"relay", "mode", "selected"}, true},
 		{[]string{"relay", "enable", relayURL}, false},
+		{[]string{"relay", "remove", relayURL}, true},
 	} {
 		stderr.Reset()
 		if code := app.Run(t.Context(), step.args); code != ExitOK {
