@@ -151,6 +151,11 @@ func (s *Sender) registerDialed(url string, endpoint SenderEndpoint) bool {
 	return selected
 }
 
+func isAnonymousDisallowed(err error) bool {
+	authErr, ok := errors.AsType[*AuthorizationError](err)
+	return ok && authErr.State == AuthorizationAnonymousDisallowed
+}
+
 func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -161,11 +166,30 @@ func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 			s.firstReady = url
 		}
 	} else if selected {
-		s.registrationErrors = append(s.registrationErrors, &RegistrationFailure{URL: url, Cause: err})
-		notifyFallback = s.setRegistrationLocked(url, routeRegistration{terminal: true})
+		notifyFallback = s.recordRegistrationFailureLocked(url, err)
 	}
 	s.finishPendingLocked()
 	return selected, notifyFallback
+}
+
+func (s *Sender) recordRegistrationFailureLocked(url string, err error) func() {
+	s.registrationErrors = append(s.registrationErrors, &RegistrationFailure{URL: url, Cause: err})
+	if !isAnonymousDisallowed(err) || len(s.routes) <= 1 {
+		return s.setRegistrationLocked(url, routeRegistration{terminal: true})
+	}
+	notifyFallback := s.advanceStartupLocked(url, routeRegistration{terminal: true})
+	// Exclude an account-only route from an already-anonymous share rather than
+	// keeping it as a broken terminal route while other routes remain active.
+	if _, stillSelected := s.routes[url]; stillSelected {
+		s.retireRouteLocked(url)
+		if s.startup != nil {
+			s.startup.dropActive(url)
+		}
+	}
+	if !s.stopping && s.ctx.Err() == nil && s.observer != nil {
+		s.observer(s.statusLocked())
+	}
+	return notifyFallback
 }
 
 func (s *Sender) finishPendingLocked() {

@@ -215,6 +215,8 @@ func (runtime *commandRuntime) ObserveEngine(obs engine.Observation) {
 	switch value := obs.Event.(type) {
 	case engine.RelayAvailability:
 		runtime.human.RenderRelayAvailability(value)
+	case engine.RelayAuthorization:
+		runtime.human.RenderRelayAuthorization(value)
 	case engine.RelayConnected:
 		runtime.human.RenderRelayConnected(isShare)
 	case engine.RelayRecovery:
@@ -496,6 +498,11 @@ func sourceRecordLevel(rec diagnostics.Record) string {
 	switch rec.Name() {
 	case "warning", "fallback", "source_omissions":
 		return "warn"
+	case "relay_authorization":
+		if rec.Payload().Get("failure").Present() && rec.Payload().Get("state").Text() != "anonymous_disallowed" {
+			return "warn"
+		}
+		return "info"
 	case "relay_recovering":
 		if rec.Payload().Get("failure").Present() {
 			return "warn"

@@ -7,6 +7,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine"
 )
 
@@ -189,4 +190,106 @@ func TestUnknownDiagnosticsRemainQuietAndProviderTextCannotControlTerminal(t *te
 	if strings.Contains(harness.buffer.String(), "\x1b[2J") || strings.Contains(harness.buffer.String(), "\r") {
 		t.Fatal("provider text controlled terminal")
 	}
+}
+
+func TestAuthorizationStatesAreExhaustivelyFormattedWithoutAttemptCounters(t *testing.T) {
+	t.Parallel()
+	origin := engine.RelayOrigin{Scheme: "wss", Host: "relay.example", Port: 443}
+	for _, state := range serviceauthority.AllAdmissionStates() {
+		if state == serviceauthority.AdmissionReady {
+			continue
+		}
+		t.Run(state.Name(), func(t *testing.T) {
+			terminal := state == serviceauthority.AdmissionDenied || state == serviceauthority.AdmissionAnonymousDisallowed
+			line, ok := formatRelayAuthorization(engine.RelayAuthorization{
+				Origin:   origin,
+				Attempt:  1,
+				State:    state,
+				Terminal: terminal,
+			}, SelectSymbols(false))
+			if !ok {
+				t.Fatalf("formatRelayAuthorization(%s) returned ok=false", state.Name())
+			}
+			got := lineText(line)
+			if strings.Contains(got, "Relay recovery attempt") {
+				t.Fatalf("%s rendered as a bare attempt counter: %q", state.Name(), got)
+			}
+			switch state {
+			case serviceauthority.AdmissionPendingAttribution:
+				if !strings.Contains(got, "relay.example:443") {
+					t.Fatalf("pending_attribution = %q, want relay host:port", got)
+				}
+				// Signing in does not interrupt an in-flight anonymous reservation, and no dial retry happened yet.
+				for _, bad := range []string{"account", "attribution", "log in", "sign in", "retrying"} {
+					if strings.Contains(strings.ToLower(got), bad) {
+						t.Fatalf("pending_attribution = %q, must not contain %q", got, bad)
+					}
+				}
+			case serviceauthority.AdmissionAnonymousDisallowed:
+				if !strings.Contains(got, "relay.example:443") || !strings.Contains(strings.ToLower(got), "skipping") {
+					t.Fatalf("anonymous_disallowed = %q, want relay host:port and skip reason", got)
+				}
+			case serviceauthority.AdmissionDenied:
+				if !strings.Contains(got, "relay.example:443") || !strings.Contains(strings.ToLower(got), "denied") {
+					t.Fatalf("denied = %q, want relay host:port and denied", got)
+				}
+			}
+
+			// Invalid/zero origin must never render ":0".
+			zeroLine, zeroOK := formatRelayAuthorization(engine.RelayAuthorization{
+				Attempt:  1,
+				State:    state,
+				Terminal: terminal,
+			}, SelectSymbols(false))
+			if !zeroOK || strings.Contains(lineText(zeroLine), ":0") {
+				t.Fatalf("zero-origin %s = (%q, %v)", state.Name(), lineText(zeroLine), zeroOK)
+			}
+		})
+	}
+}
+
+func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
+	t.Parallel()
+	eu := engine.RelayOrigin{Scheme: "wss", Host: "eu1.example", Port: 443}
+	cn := engine.RelayOrigin{Scheme: "wss", Host: "cn1.example", Port: 443}
+
+	t.Run("default mode suppresses internal coordination and deduplicates shared waits", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		harness.renderer.RenderRelayAvailability(engine.RelayAvailability{Available: 0, Total: 2, EverReady: false})
+		harness.renderer.RenderRelayAvailability(engine.RelayAvailability{Available: 0, Total: 1, EverReady: false})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingAttribution})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		// After a relay succeeds, a later shared authorization state renders again.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, State: serviceauthority.AdmissionPendingSetup})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Waiting for a relay before publishing the link"); got != 1 {
+			t.Fatalf("waiting-for-relay count = %d, want 1; output=%q", got, out)
+		}
+		if got := strings.Count(out, "Setting up official-service access"); got != 2 {
+			t.Fatalf("setup line count = %d, want 2 (1 deduplicated startup + 1 post-connect reset); output=%q", got, out)
+		}
+		if strings.Contains(out, "cn1.example:443") {
+			t.Fatalf("default output leaked internal cn1 coordination: %q", out)
+		}
+	})
+
+	t.Run("verbose mode shows per-relay internal coordination and repeated events", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, true)
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingAttribution})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Setting up official-service access"); got != 2 {
+			t.Fatalf("verbose setup count = %d, want 2; output=%q", got, out)
+		}
+		if !strings.Contains(out, "Waiting to join cn1.example:443") || !strings.Contains(out, "Skipping cn1.example:443") {
+			t.Fatalf("verbose output omitted internal cn1 authorization lines: %q", out)
+		}
+	})
 }

@@ -70,24 +70,52 @@ func formatFallback(event engine.Fallback, symbols Symbols) terminalcanvas.Line 
 	return statusLine(symbols.Warning, "Warning: "+message, terminalcanvas.StyleWarning)
 }
 
+func formatRelayAuthorization(event engine.RelayAuthorization, symbols Symbols) (terminalcanvas.Line, bool) {
+	relay := ""
+	if event.Origin.Valid() {
+		relay = event.Origin.HostPort()
+	}
+	switch event.State {
+	case serviceauthority.AdmissionPendingSetup:
+		return statusLine(symbols.Relay, "Setting up official-service access; your selection is retained.", terminalcanvas.StyleDefault), true
+	case serviceauthority.AdmissionPendingAttribution:
+		// Another relay has an in-flight anonymous registration for this share, and
+		// this relay either disallows anonymous access or has not completed policy
+		// discovery yet. Signing in does not interrupt an in-flight anonymous
+		// reservation (see engine/account/source.go), so avoid suggesting login.
+		target := "this relay"
+		if relay != "" {
+			target = relay
+		}
+		return statusLine(symbols.Relay, "Waiting to join "+target+" until this share's relay identity is settled.", terminalcanvas.StyleDefault), true
+	case serviceauthority.AdmissionAnonymousDisallowed:
+		target := "relay"
+		if relay != "" {
+			target = relay
+		}
+		return statusLine(symbols.Relay, "Skipping "+target+": requires an account for this anonymous share.", terminalcanvas.StyleDefault), true
+	case serviceauthority.AdmissionUserActionRequired:
+		return statusLine(symbols.Warning, "Official-service access requires attention before continuing.", terminalcanvas.StyleWarning), true
+	case serviceauthority.AdmissionExpired:
+		return statusLine(symbols.Relay, "Refreshing account access; this share will continue automatically.", terminalcanvas.StyleDefault), true
+	case serviceauthority.AdmissionTemporaryFailure:
+		return statusLine(symbols.Warning, "Account service unavailable; retrying automatically.", terminalcanvas.StyleWarning), true
+	case serviceauthority.AdmissionDenied:
+		if relay != "" {
+			return statusLine(symbols.Warning, "Official-service access denied for "+relay+". Check your account.", terminalcanvas.StyleWarning), true
+		}
+		return statusLine(symbols.Warning, "Official-service access denied. Check your account.", terminalcanvas.StyleWarning), true
+	default:
+		return terminalcanvas.Line{}, false
+	}
+}
+
 func formatRelayRecovery(event engine.RelayRecovery, symbols Symbols) terminalcanvas.Line {
 	if event.Failure != nil && event.Failure.Code == engine.FailureRelayStopped {
 		return statusLine(symbols.Warning, failureReason(*event.Failure), terminalcanvas.StyleWarning)
 	}
 	if event.WaitReason == engine.RelayWaitBandwidth {
 		return statusLine(symbols.Relay, "Relay bandwidth is busy; your download will resume automatically.", terminalcanvas.StyleDefault)
-	}
-	switch event.Authorization {
-	case serviceauthority.AdmissionPendingSetup:
-		return statusLine(symbols.Relay, "Setting up official-service access; your selection is retained.", terminalcanvas.StyleDefault)
-	case serviceauthority.AdmissionUserActionRequired:
-		return statusLine(symbols.Warning, "Official-service access requires attention before continuing.", terminalcanvas.StyleWarning)
-	case serviceauthority.AdmissionExpired:
-		return statusLine(symbols.Relay, "Refreshing account access; this share will continue automatically.", terminalcanvas.StyleDefault)
-	case serviceauthority.AdmissionTemporaryFailure:
-		return statusLine(symbols.Warning, "Account service unavailable; retrying automatically.", terminalcanvas.StyleWarning)
-	case serviceauthority.AdmissionDenied:
-		return statusLine(symbols.Warning, "Official-service access denied. Check your account.", terminalcanvas.StyleWarning)
 	}
 	relay := event.Origin.HostPort()
 	message := "Relay recovery attempt " + strconv.FormatUint(uint64(event.Attempt), 10) + " " + string(event.State) + "."
@@ -119,9 +147,10 @@ func formatRelayRecovery(event engine.RelayRecovery, symbols Symbols) terminalca
 	return statusLine(symbol, message, style)
 }
 
-func formatRelayAvailability(event engine.RelayAvailability, symbols Symbols) terminalcanvas.Line {
+func relayAvailabilityLine(event engine.RelayAvailability, symbols Symbols) (string, terminalcanvas.Line) {
 	if event.Available > 0 {
-		return statusLine(symbols.Relay, "New receivers can join through "+strconv.FormatUint(uint64(event.Available), 10)+" of "+strconv.FormatUint(uint64(event.Total), 10)+" relays.", terminalcanvas.StyleAccent)
+		message := "New receivers can join through " + strconv.FormatUint(uint64(event.Available), 10) + " of " + strconv.FormatUint(uint64(event.Total), 10) + " relays."
+		return message, statusLine(symbols.Relay, message, terminalcanvas.StyleAccent)
 	}
 	message := "Waiting for a relay before publishing the link; press Ctrl-C to stop."
 	if event.EverReady {
@@ -130,7 +159,7 @@ func formatRelayAvailability(event engine.RelayAvailability, symbols Symbols) te
 	if event.Terminal == event.Total {
 		message = "New receivers cannot join: all relays need attention. Healthy direct transfers can continue."
 	}
-	return statusLine(symbols.Warning, message, terminalcanvas.StyleWarning)
+	return message, statusLine(symbols.Warning, message, terminalcanvas.StyleWarning)
 }
 
 func formatLaneAdopted(event engine.LaneAdopted, symbols Symbols) terminalcanvas.Line {

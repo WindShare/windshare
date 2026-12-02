@@ -301,3 +301,29 @@ func TestDescriptorOffersCommunityService(t *testing.T) {
 		}
 	}
 }
+
+func TestAllAdmissionStatesCoversEveryDefinedState(t *testing.T) {
+	states := AllAdmissionStates()
+	if len(states) == 0 {
+		t.Fatal("AllAdmissionStates() returned empty slice")
+	}
+	seen := make(map[AdmissionState]bool, len(states))
+	names := make(map[string]bool, len(states))
+	for i, state := range states {
+		wantValue := AdmissionState(i + 1)
+		if state != wantValue {
+			t.Fatalf("AllAdmissionStates()[%d] = %d, want contiguous %d", i, state, wantValue)
+		}
+		name := state.Name()
+		if name == "" {
+			t.Fatalf("AdmissionState(%d) has empty Name()", state)
+		}
+		if seen[state] || names[name] {
+			t.Fatalf("duplicate AdmissionState %d (%q)", state, name)
+		}
+		seen[state], names[name] = true, true
+	}
+	if extra := AdmissionState(len(states) + 1); extra.Name() != "" {
+		t.Fatalf("AdmissionState(%d) named %q is missing from AllAdmissionStates()", extra, extra.Name())
+	}
+}

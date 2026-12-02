@@ -18,13 +18,14 @@ type AuthorizationState = serviceauthority.AdmissionState
 type Authorization = serviceauthority.RegistrationAuthorization
 
 const (
-	AuthorizationReady              = serviceauthority.AdmissionReady
-	AuthorizationPendingSetup       = serviceauthority.AdmissionPendingSetup
-	AuthorizationPendingAttribution = serviceauthority.AdmissionPendingAttribution
-	AuthorizationExpired            = serviceauthority.AdmissionExpired
-	AuthorizationTemporaryFailure   = serviceauthority.AdmissionTemporaryFailure
-	AuthorizationDenied             = serviceauthority.AdmissionDenied
-	AuthorizationUserActionRequired = serviceauthority.AdmissionUserActionRequired
+	AuthorizationReady               = serviceauthority.AdmissionReady
+	AuthorizationPendingSetup        = serviceauthority.AdmissionPendingSetup
+	AuthorizationPendingAttribution  = serviceauthority.AdmissionPendingAttribution
+	AuthorizationAnonymousDisallowed = serviceauthority.AdmissionAnonymousDisallowed
+	AuthorizationExpired             = serviceauthority.AdmissionExpired
+	AuthorizationTemporaryFailure    = serviceauthority.AdmissionTemporaryFailure
+	AuthorizationDenied              = serviceauthority.AdmissionDenied
+	AuthorizationUserActionRequired  = serviceauthority.AdmissionUserActionRequired
 )
 
 type StaticKey string
@@ -104,20 +105,23 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 }
 
 func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, authorization Authorization) {
-	state := RegistrationWaitingAuthorization
-	if authorization.State == AuthorizationUserActionRequired {
-		state = RegistrationNeedsUserAuthorization
+	if authorization.State != AuthorizationAnonymousDisallowed {
+		state := RegistrationWaitingAuthorization
+		if authorization.State == AuthorizationUserActionRequired {
+			state = RegistrationNeedsUserAuthorization
+		}
+		lifecycle.showAuthorizationWait(state)
 	}
-	lifecycle.showAuthorizationWait(state)
+	terminal := authorization.State == AuthorizationDenied || authorization.State == AuthorizationAnonymousDisallowed
 	lifecycle.observeRecoveryAttempt(Attempt{ShareInstance: lifecycle.config.Fresh.ShareInstance,
 		Number: attempt, State: AttemptAuthorization, Authorization: authorization.State,
 		Failure:  &AuthorizationError{State: authorization.State, Cause: authorization.Cause},
-		Terminal: authorization.State == AuthorizationDenied})
+		Terminal: terminal})
 }
 
 func (lifecycle *SenderLifecycle) waitAuthorization(ctx context.Context, authorization Authorization) error {
 	switch authorization.State {
-	case AuthorizationDenied:
+	case AuthorizationDenied, AuthorizationAnonymousDisallowed:
 		return &AuthorizationError{State: authorization.State, Cause: authorization.Cause}
 	case AuthorizationPendingSetup, AuthorizationPendingAttribution, AuthorizationExpired, AuthorizationTemporaryFailure, AuthorizationUserActionRequired:
 		if authorization.Changed == nil {

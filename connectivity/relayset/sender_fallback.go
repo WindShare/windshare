@@ -278,6 +278,13 @@ func (s *Sender) replaceActiveLocked(f *startupFallback, old, next string) {
 	s.startLocked(next, f.dial)
 }
 
+func (f *startupFallback) dropActive(url string) {
+	delete(f.untried, url)
+	if i := slices.Index(f.active, url); i >= 0 {
+		f.active = slices.Delete(f.active, i, i+1)
+	}
+}
+
 func (s *Sender) retireRouteLocked(url string) {
 	delete(s.routes, url)
 	if cancel := s.cancelRoute[url]; cancel != nil {

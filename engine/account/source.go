@@ -213,9 +213,15 @@ func (source *Source) ReserveRegistrationAuthorization() serviceauthority.Regist
 	case attributionClosed:
 		return deniedAuthorization("share authorization is closed")
 	case attributionAnonymous:
-		// The relay enforces its current anonymous policy. A stale discovery
-		// result need not hold up recovery once the share is already anonymous.
-		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady}
+		if service.nodes.policy(source.address, node) == nodeAnonymousDisallowed {
+			return serviceauthority.RegistrationAuthorization{
+				State: serviceauthority.AdmissionAnonymousDisallowed,
+				Cause: errors.New("relay does not allow anonymous shares"),
+			}
+		}
+		// The relay enforces its current anonymous policy. A stale or uncached
+		// discovery result need not hold up recovery once the share is already anonymous.
+		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Anonymous: true}
 	}
 	if share.loading != nil {
 		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionPendingSetup, Changed: share.loading}
@@ -316,7 +322,7 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 	}
 	if identity == attributionAnonymous {
 		if source.permitsAnonymousLocked(node) {
-			return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady}
+			return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Anonymous: true}
 		}
 		// Only an anonymous-capable node can join this reservation. A ticket
 		// becoming available cannot replace the identity of an in-flight dial.
@@ -326,7 +332,7 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Bearer: record.Ticket}
 	}
 	if identity == attributionPending && share.allowsAnonymousFallbackLocked(record) && source.permitsAnonymousLocked(node) {
-		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady}
+		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Anonymous: true}
 	}
 	authorization := serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionPendingSetup, Changed: service.changed}
 	switch {
@@ -361,6 +367,32 @@ func (share *ShareAuthorization) allowsAnonymousFallbackLocked(record Record) bo
 		return share.credential.retry > 0
 	}
 	return share.service.state == Unavailable && share.service.config.Now().Before(share.service.retryAt)
+}
+
+// EligibleForShare reports whether this relay remains compatible with the
+// share's committed attribution when freezing published link candidates.
+func (source *Source) EligibleForShare() bool {
+	if source == nil {
+		return true
+	}
+	share := source.share
+	service := share.service
+	if service.config.ResolveNode == nil {
+		return false
+	}
+	node, official := service.config.ResolveNode(source.address)
+	if !official {
+		return false
+	}
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if share.attribution == attributionClosed {
+		return false
+	}
+	if share.attribution == attributionAnonymous && service.nodes.policy(source.address, node) == nodeAnonymousDisallowed {
+		return false
+	}
+	return true
 }
 
 func (source *Source) permitsAnonymousLocked(node Node) bool {

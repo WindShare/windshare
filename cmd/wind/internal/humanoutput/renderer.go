@@ -7,6 +7,7 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
@@ -37,14 +38,16 @@ type Renderer struct {
 	cellWidth    terminalcanvas.CellWidthFunc
 	verbose      bool
 
-	rate                   rateWindow
-	receiveOperation       receivecontract.OperationID
-	transferJob            transfer.TransferJobID
-	hasProgressIdentity    bool
-	redirectedDiscovery    transfer.DiscoveryStatus
-	hasRedirectedDiscovery bool
-	lastProgress           transfer.ReceiveProgressSnapshot
-	hasLastProgress        bool
+	rate                    rateWindow
+	receiveOperation        receivecontract.OperationID
+	transferJob             transfer.TransferJobID
+	hasProgressIdentity     bool
+	redirectedDiscovery     transfer.DiscoveryStatus
+	hasRedirectedDiscovery  bool
+	lastProgress            transfer.ReceiveProgressSnapshot
+	hasLastProgress         bool
+	lastSharedAuthorization serviceauthority.AdmissionState
+	lastAvailabilityMessage string
 }
 
 func New(config Config) (*Renderer, error) {
@@ -68,6 +71,8 @@ func (renderer *Renderer) finish(lines ...terminalcanvas.Line) {
 	renderer.hasProgressIdentity = false
 	renderer.hasRedirectedDiscovery = false
 	renderer.hasLastProgress = false
+	renderer.lastSharedAuthorization = 0
+	renderer.lastAvailabilityMessage = ""
 }
 
 func (renderer *Renderer) mainVisible(caps terminalcanvas.Capabilities) bool {
@@ -111,6 +116,7 @@ func (renderer *Renderer) RenderRelayConnected(isShare bool) {
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
+	renderer.lastSharedAuthorization = 0
 	caps := renderer.capabilities.Snapshot()
 	symbols := SelectSymbols(caps.Unicode)
 	if isShare && renderer.mainVisible(caps) {
@@ -124,19 +130,66 @@ func (renderer *Renderer) RenderRelayConnected(isShare bool) {
 	}
 }
 
-func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery) {
+func isInternalRelayAuthorization(state serviceauthority.AdmissionState) bool {
+	return state == serviceauthority.AdmissionPendingAttribution ||
+		state == serviceauthority.AdmissionAnonymousDisallowed
+}
+
+func isSharedOfficialAuthorization(state serviceauthority.AdmissionState) bool {
+	switch state {
+	case serviceauthority.AdmissionPendingSetup,
+		serviceauthority.AdmissionExpired,
+		serviceauthority.AdmissionTemporaryFailure,
+		serviceauthority.AdmissionUserActionRequired:
+		return true
+	default:
+		return false
+	}
+}
+
+func (renderer *Renderer) RenderRelayAuthorization(event engine.RelayAuthorization) {
 	if renderer == nil {
 		return
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
 	if !renderer.verbose {
+		// Internal attribution coordination and anonymous-share node exclusions
+		// are non-actionable for ordinary users; keep them in -v and --trace.
+		if isInternalRelayAuthorization(event.State) {
+			return
+		}
+		// Shared official-service states are observed once per relay goroutine;
+		// suppress consecutive duplicates in default mode so startup stays concise.
+		if isSharedOfficialAuthorization(event.State) {
+			if renderer.lastSharedAuthorization == event.State {
+				return
+			}
+			renderer.lastSharedAuthorization = event.State
+		}
+	}
+	caps := renderer.capabilities.Snapshot()
+	if line, ok := formatRelayAuthorization(event, SelectSymbols(caps.Unicode)); ok {
+		renderer.insert(line)
+	}
+}
+
+func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery) {
+	if renderer == nil {
+		return
+	}
+	renderer.mu.Lock()
+	defer renderer.mu.Unlock()
+	if event.State == engine.RelayRecoverySucceeded {
+		renderer.lastSharedAuthorization = 0
+	}
+	if !renderer.verbose {
 		if event.State == engine.RelayRecoveryStarted {
 			return
 		}
 		hasDetails := event.Generation > 0 || event.Slow || event.Resume || event.NextDelay > 0
 		if event.State == engine.RelayRecoveryFailed && hasDetails && !event.Terminal &&
-			event.WaitReason == engine.RelayWaitConnection && event.Authorization == 0 &&
+			event.WaitReason == engine.RelayWaitConnection &&
 			(event.Failure == nil || event.Failure.Code != engine.FailureRelayStopped) {
 			return
 		}
@@ -152,7 +205,12 @@ func (renderer *Renderer) RenderRelayAvailability(event engine.RelayAvailability
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
 	caps := renderer.capabilities.Snapshot()
-	renderer.insert(formatRelayAvailability(event, SelectSymbols(caps.Unicode)))
+	message, line := relayAvailabilityLine(event, SelectSymbols(caps.Unicode))
+	if !renderer.verbose && message == renderer.lastAvailabilityMessage {
+		return
+	}
+	renderer.lastAvailabilityMessage = message
+	renderer.insert(line)
 }
 
 func (renderer *Renderer) RenderContentPath(path engine.ContentPath) {

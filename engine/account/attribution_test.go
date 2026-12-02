@@ -196,6 +196,58 @@ func TestAccountReservationNotSentReleasesTentativeCredential(t *testing.T) {
 	requireBearer(t, &Source{share: prebound, address: "primary"}, first.Ticket)
 }
 
+func TestAnonymousShareExcludesKnownAccountOnlyRelayWithoutDialing(t *testing.T) {
+	config, ticket := accountFixture(t)
+	service := testService(t, config)
+	service.nodes.put("anonymous-node", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put("account-only", &nodeState{key: [32]byte{1}, anonymous: false, available: true, expires: config.Now().Add(time.Hour)})
+
+	share := service.NewShareAuthorization(t.Context())
+	defer share.Close()
+	anonSource := &Source{share: share, address: "anonymous-node"}
+	accountOnlySource := &Source{share: share, address: "account-only"}
+	unknownSource := &Source{share: share, address: "uncached-node"}
+
+	// Before attribution commits, account-only nodes remain eligible (the share could still bind an account).
+	if !accountOnlySource.EligibleForShare() {
+		t.Fatal("account-only relay marked ineligible before attribution committed")
+	}
+
+	reserved := anonSource.ReserveRegistrationAuthorization()
+	if reserved.State != serviceauthority.AdmissionReady || reserved.Bearer != "" || !reserved.Anonymous {
+		t.Fatalf("anonymous reservation = %+v, want ready anonymous", reserved)
+	}
+	reserved.Reservation.Finish(serviceauthority.RegistrationMayHaveBeenSent)
+
+	if accountOnlySource.EligibleForShare() {
+		t.Fatal("known account-only relay stayed eligible after anonymous commit")
+	}
+	if !anonSource.EligibleForShare() || !unknownSource.EligibleForShare() {
+		t.Fatal("anonymous or uncached relay wrongly excluded after anonymous commit")
+	}
+
+	excluded := accountOnlySource.ReserveRegistrationAuthorization()
+	if excluded.State != serviceauthority.AdmissionAnonymousDisallowed || excluded.Bearer != "" || excluded.Anonymous {
+		t.Fatalf("account-only relay authorization = %+v, want anonymous_disallowed", excluded)
+	}
+	// Unknown/expired policy nodes still get anonymous AdmissionReady so recovery is never held up by cache expiry.
+	fallback := unknownSource.ReserveRegistrationAuthorization()
+	if fallback.State != serviceauthority.AdmissionReady || fallback.Bearer != "" || !fallback.Anonymous {
+		t.Fatalf("uncached relay after anonymous commit = %+v, want ready anonymous", fallback)
+	}
+
+	// Account-bound shares must never set Anonymous=true and keep account-only nodes eligible.
+	if err := service.install(t.Context(), Record{}, ticket, true); err != nil {
+		t.Fatal(err)
+	}
+	accountShare := service.NewShareAuthorization(t.Context())
+	defer accountShare.Close()
+	accountAuth := (&Source{share: accountShare, address: "account-only"}).ReserveRegistrationAuthorization()
+	if accountAuth.State != serviceauthority.AdmissionReady || accountAuth.Bearer != ticket.Ticket || accountAuth.Anonymous {
+		t.Fatalf("account authorization = %+v, want ready non-anonymous ticket", accountAuth)
+	}
+}
+
 func testRegistrationConfig(t *testing.T) relayset.SenderLifecycleConfig {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)

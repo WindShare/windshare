@@ -364,7 +364,15 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 	run("share", share.Observation{RelayAvailability: &relayset.SenderAvailability{Available: 1, Total: 2, EverReady: true}})
 	run("share", share.Observation{RelayRecovery: &share.RelayRecovery{
 		Endpoint: endpoint,
-		Attempt:  relayset.Attempt{Number: 1, State: relayset.AttemptFailed, Failure: &relayv2.WebSocketRouteError{}, Authorization: serviceauthority.AdmissionTemporaryFailure, ShareInstance: [16]byte{1}},
+		Attempt:  relayset.Attempt{Number: 1, State: relayset.AttemptAuthorization, Authorization: serviceauthority.AdmissionPendingAttribution, ShareInstance: [16]byte{1}},
+	}})
+	run("share", share.Observation{RelayRecovery: &share.RelayRecovery{
+		Endpoint: endpoint,
+		Attempt:  relayset.Attempt{Number: 1, State: relayset.AttemptAuthorization, Authorization: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true, Failure: &relayset.AuthorizationError{State: relayset.AuthorizationAnonymousDisallowed}, ShareInstance: [16]byte{1}},
+	}})
+	run("share", share.Observation{RelayRecovery: &share.RelayRecovery{
+		Endpoint: endpoint,
+		Attempt:  relayset.Attempt{Number: 1, State: relayset.AttemptFailed, Failure: &relayv2.WebSocketRouteError{}, ShareInstance: [16]byte{1}},
 	}})
 	run("share", share.SourceOmissionsObserved{Summary: catalog.SourceOmissions{Count: 1, Samples: []catalog.SourceOmission{{Reason: catalog.SourceOmissionSymbolicLink}}}})
 	run("receive", receive.RelayConnected{Endpoint: endpoint})
@@ -381,8 +389,19 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 		Value: transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 	})
 
-	if len(emitted) != 9 {
-		t.Fatalf("emitted=%d, want 9", len(emitted))
+	if len(emitted) != 11 {
+		t.Fatalf("emitted=%d, want 11", len(emitted))
+	}
+	authWaiting, ok := emitted[1].(RelayAuthorization)
+	if !ok || authWaiting.State != serviceauthority.AdmissionPendingAttribution || authWaiting.Terminal || authWaiting.Failure != nil {
+		t.Fatalf("emitted[1] = %#v, want non-terminal RelayAuthorization", emitted[1])
+	}
+	if rec := authWaiting.DiagnosticRecord(); rec.Name() != "relay_authorization" || rec.Payload().Get("state").Text() != "pending_attribution" {
+		t.Fatalf("authWaiting diagnostic = %+v", rec)
+	}
+	authExcluded, ok := emitted[2].(RelayAuthorization)
+	if !ok || authExcluded.State != serviceauthority.AdmissionAnonymousDisallowed || !authExcluded.Terminal || authExcluded.Failure == nil || authExcluded.Failure.Code != FailureRelayAccessDenied {
+		t.Fatalf("emitted[2] = %#v, want terminal RelayAuthorization anonymous_disallowed", emitted[2])
 	}
 	for _, ev := range emitted {
 		source, ok := ev.(diagnostics.Source)

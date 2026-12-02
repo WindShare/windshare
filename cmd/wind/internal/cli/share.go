@@ -49,18 +49,15 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 		case <-current.Done():
 		}
 	}()
-	observationsDone := make(chan struct{})
-	go func() {
-		defer close(observationsDone)
-		for value := range current.Observations() {
-			runtime.ObserveEngine(value)
-		}
-	}()
+	flushObservations, observationsDone := startShareObservationLoop(current.Observations(), runtime)
 
 	finishAccountProgress := accountcommand.Watch(ctx, a.application.Accounts(), a.terminalOutput().canvas)
 	defer finishAccountProgress()
 	ready, readyErr, authRequired := awaitShareStartup(current)
 	finishAccountProgress()
+	// Drain pre-publication observations before printing Link: so startup relay
+	// lines do not interleave after the published link and ready banner.
+	flushObservations()
 	var publicationErr error
 	if !authRequired && readyErr == nil {
 		publicationErr = a.publishEngineShare(ready, request.link, runtime)
@@ -99,6 +96,51 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 	// failures align across exit code, trace, and human summary while
 	// diagnostics remain open.
 	return reportShareResult(runtime, result, publicationErr, closeEngine())
+}
+
+func startShareObservationLoop(observations <-chan engine.Observation, runtime *commandRuntime) (func(), <-chan struct{}) {
+	flush := make(chan chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case value, ok := <-observations:
+				if !ok {
+					return
+				}
+				runtime.ObserveEngine(value)
+			case ack := <-flush:
+				if !drainQueuedObservations(observations, runtime) {
+					close(ack)
+					return
+				}
+				close(ack)
+			}
+		}
+	}()
+	return func() {
+		ack := make(chan struct{})
+		select {
+		case flush <- ack:
+			<-ack
+		case <-done:
+		}
+	}, done
+}
+
+func drainQueuedObservations(observations <-chan engine.Observation, runtime *commandRuntime) bool {
+	for {
+		select {
+		case value, ok := <-observations:
+			if !ok {
+				return false
+			}
+			runtime.ObserveEngine(value)
+		default:
+			return true
+		}
+	}
 }
 
 // awaitShareStartup resolves initial publication for the CLI. Unlike the

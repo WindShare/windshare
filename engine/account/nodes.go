@@ -102,24 +102,39 @@ func (cache *nodePolicyCache) release(address string) {
 	cache.pruneExpiredPoliciesLocked(cache.now())
 }
 
+type nodeAnonymousPolicy uint8
+
+const (
+	nodeAnonymousUnknown nodeAnonymousPolicy = iota
+	nodeAnonymousPermitted
+	nodeAnonymousDisallowed
+)
+
 func (state nodeState) permits(key [32]byte, now time.Time) bool {
 	return state.key == key && state.expires.After(now) && state.anonymous && state.available
 }
 
-func (cache *nodePolicyCache) permitsAnonymous(address string, node Node) bool {
+func (cache *nodePolicyCache) policy(address string, node Node) nodeAnonymousPolicy {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	policy, ok := cache.policies[address]
+	state, ok := cache.policies[address]
 	if !ok {
-		return false
+		return nodeAnonymousUnknown
 	}
-	if policy.permits(node.Key, cache.now()) {
-		return true
+	if state.key != node.Key || !state.expires.After(cache.now()) {
+		// Evict expired or key-mismatched entries on read so callers immediately
+		// rediscover against the node's current directory key.
+		delete(cache.policies, address)
+		return nodeAnonymousUnknown
 	}
-	// Evict expired, key-mismatched, or non-permitting entries on read so
-	// callers immediately rediscover against the node's current directory key.
-	delete(cache.policies, address)
-	return false
+	if state.anonymous && state.available {
+		return nodeAnonymousPermitted
+	}
+	return nodeAnonymousDisallowed
+}
+
+func (cache *nodePolicyCache) permitsAnonymous(address string, node Node) bool {
+	return cache.policy(address, node) == nodeAnonymousPermitted
 }
 
 func (cache *nodePolicyCache) pruneExpiredPoliciesLocked(now time.Time) {
@@ -192,7 +207,10 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 			available: descriptor.Services.Relay,
 		}
 		permits = next.permits(node.Key, now)
-		if permits {
+		if next.expires.After(now) {
+			// Retain verified signed non-anonymous policies until expiry or key
+			// rotation so already-anonymous shares can skip account-only nodes
+			// without dialing them and triggering spurious access-denied errors.
 			cache.policies[address] = next
 		} else {
 			delete(cache.policies, address)

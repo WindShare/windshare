@@ -122,8 +122,9 @@ func IdentityLines(value account.Snapshot) []string {
 	return lines
 }
 
-// Watch owns the progress row only until initial publication, so transfer
-// progress never competes with account setup for terminal presentation.
+// Watch owns the progress row only for live account registration progress
+// until initial publication, so transfer progress never competes with setup
+// and other shared authorization states are not duplicated beside humanoutput.
 func Watch(ctx context.Context, service *account.Service, canvas *terminalcanvas.Canvas) func() {
 	if service == nil {
 		return func() {}
@@ -142,7 +143,7 @@ func Watch(ctx context.Context, service *account.Service, canvas *terminalcanvas
 				return
 			case <-ticker.C:
 				value, _ := service.Snapshot()
-				if !value.Active || value.State == account.Ready {
+				if !value.Active || value.State != account.Registering {
 					continue
 				}
 				message := Describe(value)

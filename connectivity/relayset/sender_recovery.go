@@ -110,6 +110,9 @@ func (lifecycle *SenderLifecycle) recoverRegistration(callerContext, recoveryCon
 			}
 			continue
 		}
+		if authErr := lifecycle.anonymousAccessDenied(&event, authorization, dialErr); authErr != nil {
+			return authErr
+		}
 		if lifecycle.registrationFailed(&event, dialErr) {
 			return dialErr
 		}
@@ -249,7 +252,7 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 	}
 	if authorization.Reservation != nil && delivery == serviceauthority.RegistrationNotSent {
 		slog.DebugContext(recovery, "share_attribution_attempt_unsent",
-			"share_instance_id", attempt.ShareInstance, "attempt", attempt.Number, "anonymous", authorization.Bearer == "")
+			"share_instance_id", attempt.ShareInstance, "attempt", attempt.Number, "anonymous", authorization.Anonymous)
 	}
 	authorization.Reservation.Finish(delivery)
 	if err == nil {
@@ -276,6 +279,26 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		_ = lifecycle.retireConnection(connection)
 	}
 	return err
+}
+
+func (lifecycle *SenderLifecycle) anonymousAccessDenied(event *Attempt, authorization Authorization, dialErr error) error {
+	if !authorization.Anonymous || !isRelayAccessDenied(dialErr) {
+		return nil
+	}
+	// An official anonymous dial rejected with AccessDenied means this relay
+	// requires an account rather than indicating a broken user credential.
+	authErr := &AuthorizationError{State: AuthorizationAnonymousDisallowed, Cause: dialErr}
+	event.State, event.Authorization, event.Failure, event.Terminal = AttemptAuthorization, AuthorizationAnonymousDisallowed, authErr, true
+	lifecycle.observeRecoveryAttempt(*event)
+	lifecycle.mu.Lock()
+	lifecycle.terminalErr = authErr
+	lifecycle.mu.Unlock()
+	return authErr
+}
+
+func isRelayAccessDenied(err error) bool {
+	relayErr, ok := errors.AsType[*relayv2.RelayError](err)
+	return ok && relayErr.Code == v2.ErrorAccessDenied
 }
 
 func classifyRegistrationFailure(resume bool, failure error) (resumeNext, terminal bool) {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
@@ -116,6 +117,15 @@ func rendererEvents(t *testing.T) []visibilityExpectation {
 			r.RenderSharingSubject(SharingSubject{Kind: SharingDirectory, Name: "photos"})
 		}, true, false, false, false},
 		{"relay connected", func(r *Renderer) { r.RenderRelayConnected(true) }, true, false, false, false},
+		{"relay authorization shared", func(r *Renderer) {
+			r.RenderRelayAuthorization(engine.RelayAuthorization{Origin: origin, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
+		}, false, false, true, false},
+		{"relay authorization internal", func(r *Renderer) {
+			r.RenderRelayAuthorization(engine.RelayAuthorization{Origin: origin, Attempt: 1, State: serviceauthority.AdmissionPendingAttribution})
+		}, false, true, false, false},
+		{"relay authorization anonymous disallowed", func(r *Renderer) {
+			r.RenderRelayAuthorization(engine.RelayAuthorization{Origin: origin, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true})
+		}, false, true, false, false},
 		{"relay recovering", func(r *Renderer) {
 			r.RenderRelayRecovery(engine.RelayRecovery{Origin: origin, Attempt: 1, State: engine.RelayRecoveryStarted})
 		}, false, true, false, false},

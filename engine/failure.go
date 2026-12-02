@@ -387,7 +387,7 @@ func classifyRelayError(relayErr *relayv2.RelayError) (Failure, bool) {
 
 func classifyAuthorizationState(state relayset.AuthorizationState) (Failure, bool) {
 	switch state {
-	case relayset.AuthorizationDenied, relayset.AuthorizationUserActionRequired:
+	case relayset.AuthorizationDenied, relayset.AuthorizationUserActionRequired, relayset.AuthorizationAnonymousDisallowed:
 		return Failure{Code: FailureRelayAccessDenied}, true
 	case relayset.AuthorizationPendingSetup, relayset.AuthorizationPendingAttribution,
 		relayset.AuthorizationExpired, relayset.AuthorizationTemporaryFailure:

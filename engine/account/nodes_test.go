@@ -1,6 +1,9 @@
 package account
 
 import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -459,4 +462,123 @@ func TestFileStoreLoadIsLockFree(t *testing.T) {
 	if err != nil || loaded.Ticket != saved.Ticket {
 		t.Fatalf("load under active write lock=%+v err=%v", loaded, err)
 	}
+}
+
+func signTestNodeDescriptor(t *testing.T, public ed25519.PublicKey, private ed25519.PrivateKey, endpoint string, publicRelay serviceauthority.PublicRelay, now time.Time) []byte {
+	t.Helper()
+	issuedAt := uint64(now.Unix())
+	expiresAt := issuedAt + 300
+	digest := sha256.Sum256(append([]byte("windshare/node-identity/v1\x00"), public...))
+	desc := serviceauthority.Descriptor{
+		Version:       2,
+		NodeID:        base64.RawURLEncoding.EncodeToString(digest[:]),
+		NodeKey:       base64.RawURLEncoding.EncodeToString(public),
+		RelayEndpoint: endpoint,
+		Platform:      "native",
+		IssuedAt:      issuedAt,
+		ExpiresAt:     expiresAt,
+		PublicRelay:   publicRelay,
+	}
+	desc.Services.Relay = true
+	payload, err := json.Marshal(desc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := ed25519.Sign(private, append([]byte(serviceauthority.DescriptorDomain), payload...))
+	body, err := json.Marshal(map[string]any{
+		"version":    2,
+		"descriptor": base64.RawURLEncoding.EncodeToString(payload),
+		"signature":  base64.RawURLEncoding.EncodeToString(sig),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestNodePolicyCacheRetainsVerifiedNonAnonymousPolicyUntilExpiryOrKeyRotation(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(strings.NewReader(strings.Repeat("k", 64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key [32]byte
+	copy(key[:], public)
+
+	synctest.Test(t, func(t *testing.T) {
+		config, _ := accountFixture(t)
+		start := time.Now()
+		base := config.Now()
+		config.Now = func() time.Time { return base.Add(time.Since(start)) }
+		config.Store = &MemoryStore{}
+		var activeKey atomic.Value
+		activeKey.Store(key)
+		config.ResolveNode = func(address string) (Node, bool) {
+			if address == "https://account-only.example" {
+				return Node{Key: activeKey.Load().([32]byte)}, true
+			}
+			return Node{}, false
+		}
+		var allowAnonymous atomic.Bool
+		config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path == "/.well-known/windshare" {
+				mode := serviceauthority.RelayAuthenticated
+				if allowAnonymous.Load() {
+					mode = serviceauthority.RelayAnonymous
+				}
+				body := signTestNodeDescriptor(t, public, private, "wss://account-only.example/v2/ws", mode, config.Now())
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+			}
+			return accountReply(t, http.StatusTooManyRequests, fault{
+				Kind: "rate_limited", RetryAfter: maxRateLimitSeconds,
+			}), nil
+		})
+		service := testService(t, config)
+		share := service.NewShareAuthorization(t.Context())
+		defer share.Close()
+		source := share.Source("https://account-only.example")
+		synctest.Wait()
+
+		waiting := source.ReserveRegistrationAuthorization()
+		if waiting.State != serviceauthority.AdmissionPendingSetup && waiting.State != serviceauthority.AdmissionTemporaryFailure {
+			t.Fatalf("initial state = %s, want waiting", waiting.State.Name())
+		}
+		synctest.Wait()
+
+		if got := service.nodes.policy("https://account-only.example", Node{Key: key}); got != nodeAnonymousDisallowed {
+			t.Fatalf("cached policy = %v, want nodeAnonymousDisallowed", got)
+		}
+		// Non-anonymous discovery and steady-state renewals must not spuriously wake waiters.
+		select {
+		case <-waiting.Changed:
+			t.Fatal("non-anonymous discovery spuriously woke waiting share")
+		default:
+		}
+		time.Sleep(RefreshInterval)
+		synctest.Wait()
+		select {
+		case <-waiting.Changed:
+			t.Fatal("unchanged non-anonymous renewal spuriously woke waiting share")
+		default:
+		}
+
+		// Flipping the node to anonymous wakes the waiting share on next refresh.
+		allowAnonymous.Store(true)
+		time.Sleep(RefreshInterval)
+		synctest.Wait()
+		select {
+		case <-waiting.Changed:
+		default:
+			t.Fatal("transition to anonymous did not wake waiting share")
+		}
+		if got := service.nodes.policy("https://account-only.example", Node{Key: key}); got != nodeAnonymousPermitted {
+			t.Fatalf("updated policy = %v, want nodeAnonymousPermitted", got)
+		}
+
+		// Directory key rotation evicts the cached entry immediately on read.
+		rotated := key
+		rotated[0] ^= 1
+		if got := service.nodes.policy("https://account-only.example", Node{Key: rotated}); got != nodeAnonymousUnknown {
+			t.Fatalf("rotated key policy = %v, want nodeAnonymousUnknown", got)
+		}
+	})
 }

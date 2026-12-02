@@ -10,7 +10,23 @@ const (
 	AdmissionDenied
 	AdmissionUserActionRequired
 	AdmissionPendingAttribution
+	AdmissionAnonymousDisallowed
 )
+
+// AllAdmissionStates lists every defined AdmissionState in declaration order so
+// presentation and classification tests can check exhaustiveness without manual lists.
+func AllAdmissionStates() []AdmissionState {
+	return []AdmissionState{
+		AdmissionReady,
+		AdmissionPendingSetup,
+		AdmissionExpired,
+		AdmissionTemporaryFailure,
+		AdmissionDenied,
+		AdmissionUserActionRequired,
+		AdmissionPendingAttribution,
+		AdmissionAnonymousDisallowed,
+	}
+}
 
 func (state AdmissionState) Name() string {
 	switch state {
@@ -20,6 +36,8 @@ func (state AdmissionState) Name() string {
 		return "pending_setup"
 	case AdmissionPendingAttribution:
 		return "pending_attribution"
+	case AdmissionAnonymousDisallowed:
+		return "anonymous_disallowed"
 	case AdmissionExpired:
 		return "expired"
 	case AdmissionTemporaryFailure:
@@ -36,8 +54,11 @@ func (state AdmissionState) Name() string {
 // A waiting RegistrationAuthorization and its Changed signal describe the
 // same revision so progress cannot be missed while starting a wait.
 type RegistrationAuthorization struct {
-	State       AdmissionState
-	Bearer      string                  `json:"-"`
+	State  AdmissionState
+	Bearer string `json:"-"`
+	// Anonymous distinguishes an official share explicitly authorized for
+	// anonymous admission from an unauthenticated static/self-hosted route.
+	Anonymous   bool                    `json:"-"`
 	Changed     <-chan struct{}         `json:"-"`
 	Cause       error                   `json:"-"`
 	Reservation RegistrationReservation `json:"-"`
