@@ -70,9 +70,8 @@ impl Desktop {
         let super_share = cx.new(|cx| crate::supershare::SuperShare::new(window, redeem_mode, cx));
         let mut subscriptions = vec![
             cx.observe(&super_share, |_, _, cx| cx.notify()),
-            cx.subscribe_in(&super_share, window, |this, _, _, window, cx| {
-                this.navigate(Page::Share, window, cx);
-                cx.notify();
+            cx.subscribe_in(&super_share, window, |this, _, event, window, cx| {
+                this.handle_supershare_event(event, window, cx);
             }),
             cx.observe_global_in::<LanguageSettings>(window, |this, window, cx| {
                 let locale = language(cx);

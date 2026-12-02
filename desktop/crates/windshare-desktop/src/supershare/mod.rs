@@ -18,11 +18,12 @@ use gpui::{
     Task, Window, prelude::*,
 };
 use payments::{Coin, Payment};
-use redeem_flow::RedeemFlow;
+use redeem_flow::{RateLimitPoll, RedeemFlow};
 use state::{
-    Action, Attempt, CONFIRM_DELAY, Confirmation, ENABLE_DELAY, ExpirationCheck, Page, Plan, State,
+    Action, Attempt, CONFIRM_DELAY, Confirmation, ENABLE_DELAY, ExpirationCheck, FocusTarget, Page,
+    Plan, State,
 };
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use storage::Storage;
 use windshare_ui::{Button, Input, InputEvent};
 
@@ -48,21 +49,31 @@ pub struct SuperShare {
     state: State,
     code: Entity<Input>,
     primary_focus: FocusHandle,
+    container_focus: FocusHandle,
+    visible: bool,
     sequence: usize,
     copied: Option<Copied>,
     copy_reset: Option<Task<()>>,
     expiration_task: Option<Task<()>>,
+    rate_limit_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Focusable for SuperShare {
-    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
-        self.primary_focus.clone()
+    fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
+        match self.focus_target() {
+            FocusTarget::Primary => self.primary_focus.clone(),
+            FocusTarget::CodeInput => self.code.read(cx).focus_handle(cx),
+            FocusTarget::Container => self.container_focus.clone(),
+        }
     }
 }
 
-pub struct StartSharing;
-impl EventEmitter<StartSharing> for SuperShare {}
+pub enum SuperShareEvent {
+    StartSharing,
+    FocusChanged,
+}
+impl EventEmitter<SuperShareEvent> for SuperShare {}
 
 impl SuperShare {
     pub fn new(window: &Window, mode: RedeemMode, cx: &mut Context<Self>) -> Self {
@@ -87,6 +98,7 @@ impl SuperShare {
                 }
                 InputEvent::Changed if this.redemption.can_edit(this.state) => {
                     this.redemption.changed(this.state);
+                    this.sync_rate_limit_timer(cx);
                     cx.notify();
                 }
                 _ => {}
@@ -102,10 +114,13 @@ impl SuperShare {
             state,
             code,
             primary_focus: cx.focus_handle(),
+            container_focus: cx.focus_handle(),
+            visible: false,
             sequence: 0,
             copied: None,
             copy_reset: None,
             expiration_task: None,
+            rate_limit_task: None,
             _subscriptions: subscriptions,
         };
         this.schedule_expiration(cx);
@@ -117,18 +132,106 @@ impl SuperShare {
         self.state.enabled()
     }
 
+    pub(super) fn focus_target(&self) -> FocusTarget {
+        self.state
+            .page
+            .focus_target(self.redemption.can_edit(self.state))
+    }
+
+    fn focus_current(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
     pub(super) fn sync_code_input(&self, cx: &mut Context<Self>) {
         let disabled = !self.redemption.can_edit(self.state);
         self.code
             .update(cx, |input, cx| input.set_disabled(disabled, cx));
     }
 
+    pub(super) fn sync_rate_limit_timer(&mut self, cx: &Context<Self>) {
+        let poll = self.redemption.poll_rate_limit(self.state, Instant::now());
+        if matches!(poll, RateLimitPoll::Expired) {
+            self.rate_limit_task = None;
+            self.trace_rate_limit_expired();
+            return;
+        }
+        if !self.visible || !matches!(self.state.page, Page::Redeem { .. }) {
+            self.rate_limit_task = None;
+            return;
+        }
+        let RateLimitPoll::Pending { next_tick } = poll else {
+            self.rate_limit_task = None;
+            return;
+        };
+        self.rate_limit_task = Some(cx.spawn(async move |view, cx| {
+            let mut delay = next_tick;
+            loop {
+                cx.background_executor().timer(delay).await;
+                let Some(next) = view.update(cx, Self::poll_rate_limit).ok().flatten() else {
+                    break;
+                };
+                delay = next;
+            }
+        }));
+    }
+
+    fn poll_rate_limit(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+        if !self.visible || !matches!(self.state.page, Page::Redeem { .. }) {
+            self.rate_limit_task = None;
+            return None;
+        }
+        match self.redemption.poll_rate_limit(self.state, Instant::now()) {
+            RateLimitPoll::Inactive => {
+                self.rate_limit_task = None;
+                None
+            }
+            RateLimitPoll::Pending { next_tick } => {
+                cx.notify();
+                Some(next_tick)
+            }
+            RateLimitPoll::Expired => {
+                self.rate_limit_task = None;
+                self.trace_rate_limit_expired();
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    fn trace_rate_limit_expired(&self) {
+        tracing::info!(
+            event = "supershare.rate_limit_expired",
+            session = std::process::id(),
+            preview = self.mode.is_preview(),
+        );
+    }
+
+    fn open_checkout(
+        &mut self,
+        plan: Plan,
+        payment: Payment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.page = Page::Checkout {
+            plan,
+            payment,
+            confirmation: Confirmation::Ready,
+        };
+        self.focus_current(window, cx);
+    }
+
     pub fn enter(&mut self, cx: &mut Context<Self>) {
+        self.visible = true;
         self.check_expiration(cx);
         let before = self.state;
         let redemption_checking = self.redemption.is_checking(self.state);
-        self.redemption.enter(&mut self.state);
+        if self.redemption.enter(&mut self.state, Instant::now()) {
+            self.trace_rate_limit_expired();
+        }
         self.sync_code_input(cx);
+        self.sync_rate_limit_timer(cx);
         self.clear_copied();
         tracing::info!(
             event = "supershare.entered", session = std::process::id(),
@@ -139,6 +242,8 @@ impl SuperShare {
     }
 
     pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.visible = false;
+        self.rate_limit_task = None;
         self.clear_copied();
         if let Some(operation) = self.state.page.operation() {
             tracing::info!(
@@ -192,6 +297,7 @@ impl SuperShare {
         self.storage.save(activation);
         self.schedule_expiration(cx);
         self.sync_code_input(cx);
+        self.sync_rate_limit_timer(cx);
     }
 
     fn check_expiration(&mut self, cx: &mut Context<Self>) {
@@ -199,6 +305,8 @@ impl SuperShare {
     }
 
     fn poll_expiration(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+        let before_page = self.state.page;
+        let before_focus = self.focus_target();
         match self.state.check_expiration(SystemTime::now()) {
             ExpirationCheck::NoDeadline => None,
             ExpirationCheck::Pending { remaining } => Some(remaining.min(EXPIRATION_POLL_CAP)),
@@ -206,11 +314,15 @@ impl SuperShare {
                 self.expiration_task = None;
                 self.storage.clear();
                 self.sync_code_input(cx);
+                self.sync_rate_limit_timer(cx);
                 tracing::info!(
                     event = "supershare.expired",
                     session = std::process::id(),
                     preview = self.mode.is_preview(),
                 );
+                if self.state.page != before_page || self.focus_target() != before_focus {
+                    cx.emit(SuperShareEvent::FocusChanged);
+                }
                 cx.notify();
                 None
             }
@@ -237,12 +349,12 @@ impl SuperShare {
                 self.state.page = Page::Offer(plan);
             }
             Action::Checkout if matches!(self.state.page, Page::Offer(_)) => {
-                self.state.page = Page::Checkout {
-                    plan: self.state.page.plan(),
-                    payment: Payment::default_for(language(cx)),
-                    confirmation: Confirmation::Ready,
-                };
-                window.focus(&self.primary_focus, cx);
+                self.open_checkout(
+                    self.state.page.plan(),
+                    Payment::default_for(language(cx)),
+                    window,
+                    cx,
+                );
             }
             Action::SelectPayment(payment) => {
                 if let Page::Checkout {
@@ -260,14 +372,21 @@ impl SuperShare {
                     };
                 }
             }
-            Action::Confirm => self.confirm(cx),
+            Action::Confirm => {
+                let before_focus = self.focus_target();
+                self.confirm(cx);
+                if self.focus_target() != before_focus {
+                    self.focus_current(window, cx);
+                }
+            }
             Action::Back
                 if matches!(self.state.page, Page::Checkout { .. })
                     || (matches!(self.state.page, Page::Redeem { .. })
                         && !self.redemption.is_checking(self.state)) =>
             {
                 self.state.page = Page::Offer(self.state.page.plan());
-                window.focus(&self.primary_focus, cx);
+                self.sync_rate_limit_timer(cx);
+                self.focus_current(window, cx);
             }
             Action::Redeem
                 if matches!(
@@ -283,21 +402,23 @@ impl SuperShare {
                     plan: self.state.page.plan(),
                 };
                 self.sync_code_input(cx);
-                if self.redemption.can_edit(self.state) {
-                    let focus = self.code.read(cx).focus_handle(cx);
-                    window.focus(&focus, cx);
-                } else {
-                    window.focus(&self.primary_focus, cx);
+                self.sync_rate_limit_timer(cx);
+                self.focus_current(window, cx);
+            }
+            Action::SubmitCode => {
+                let before_focus = self.focus_target();
+                self.redeem(cx);
+                if self.focus_target() != before_focus {
+                    self.focus_current(window, cx);
                 }
             }
-            Action::SubmitCode => self.redeem(cx),
             Action::StartSharing
                 if matches!(
                     self.state.page,
                     Page::ActivationComplete(_) | Page::Enabled { payment: None, .. }
                 ) =>
             {
-                cx.emit(StartSharing);
+                cx.emit(SuperShareEvent::StartSharing);
             }
             Action::ReturnToCheckout => {
                 if let Page::Enabled {
@@ -305,12 +426,7 @@ impl SuperShare {
                     payment: Some(payment),
                 } = self.state.page
                 {
-                    self.state.page = Page::Checkout {
-                        plan,
-                        payment,
-                        confirmation: Confirmation::Ready,
-                    };
-                    window.focus(&self.primary_focus, cx);
+                    self.open_checkout(plan, payment, window, cx);
                 }
             }
             _ => {}
@@ -349,6 +465,8 @@ impl SuperShare {
                 if !this.accept_completion(operation) {
                     return;
                 }
+                let before_page = this.state.page;
+                let before_focus = this.focus_target();
                 // Confirmation is intentionally local-only without payment verification.
                 match attempt {
                     Attempt::Initial => {
@@ -361,6 +479,9 @@ impl SuperShare {
                     Attempt::Retry => this.activate(plan, payment, cx),
                 }
                 this.trace_completion(operation);
+                if this.state.page != before_page || this.focus_target() != before_focus {
+                    cx.emit(SuperShareEvent::FocusChanged);
+                }
                 cx.notify();
             });
         })
@@ -401,9 +522,11 @@ impl Render for SuperShare {
                 payment,
                 confirmation,
             } => self.checkout_page(theme, stage, plan, payment, confirmation, cx),
-            Page::Redeem { .. } => {
-                self.redemption_page(theme, self.redemption.status(self.state), cx)
-            }
+            Page::Redeem { .. } => self.redemption_page(
+                theme,
+                self.redemption.status(self.state, Instant::now()),
+                cx,
+            ),
             Page::ActivationComplete(_) | Page::Enabled { .. } => {
                 self.enabled_page(theme, stage, window, cx)
             }
@@ -412,6 +535,8 @@ impl Render for SuperShare {
             .id("super-page-scroll")
             .size_full()
             .overflow_y_scroll()
+            // Keep a mounted fallback focus target whenever inputs or buttons are disabled.
+            .track_focus(&self.container_focus)
             .child(
                 windshare_ui::column()
                     .w_full()

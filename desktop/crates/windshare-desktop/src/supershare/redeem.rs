@@ -1,11 +1,11 @@
 use super::{
-    SuperShare,
+    SuperShare, SuperShareEvent,
     redeem_flow::canonical_code,
     state::{OFFLINE_CODE, PREVIEW_CODE, Page, REDEEM_DELAY},
 };
 use crate::live::{HostChange, HostStore};
 use gpui::{Context, Entity};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use windshare_host::{RedemptionStatus, SuperSharePlan};
 
 pub enum RedeemMode {
@@ -44,6 +44,7 @@ impl SuperShare {
                 let id = format!("preview:{}", self.sequence);
                 self.redemption.start(Some(id.clone()));
                 self.sync_code_input(cx);
+                self.sync_rate_limit_timer(cx);
                 cx.spawn(async move |view, cx| {
                     cx.background_executor().timer(REDEEM_DELAY).await;
                     let _ = view.update(cx, |this, cx| this.complete_redemption(&id, status, cx));
@@ -53,6 +54,7 @@ impl SuperShare {
             RedeemMode::Native(host) => {
                 let Some(code) = canonical_code(raw) else {
                     self.redemption.reject_invalid();
+                    self.sync_rate_limit_timer(cx);
                     tracing::info!(
                         event = "supershare.code_rejected_locally",
                         session = std::process::id(),
@@ -63,11 +65,13 @@ impl SuperShare {
                 let Ok(key) = self.redemption.key(&code) else {
                     self.redemption.start(None);
                     self.sync_code_input(cx);
+                    self.sync_rate_limit_timer(cx);
                     return;
                 };
                 let id = host.update(cx, |store, cx| store.redeem_supershare_code(code, key, cx));
                 self.redemption.start(id);
                 self.sync_code_input(cx);
+                self.sync_rate_limit_timer(cx);
             }
         }
     }
@@ -86,10 +90,15 @@ impl SuperShare {
     }
 
     fn complete_redemption(&mut self, id: &str, status: RedemptionStatus, cx: &mut Context<Self>) {
-        if let Some(activation) =
-            self.redemption
-                .finish(id, status, &mut self.state, SystemTime::now())
-        {
+        let before_page = self.state.page;
+        let before_focus = self.focus_target();
+        if let Some(activation) = self.redemption.finish(
+            id,
+            status,
+            &mut self.state,
+            SystemTime::now(),
+            Instant::now(),
+        ) {
             self.code.update(cx, |input, cx| input.set_value("", cx));
             self.storage.save(activation);
             self.schedule_expiration(cx);
@@ -101,6 +110,10 @@ impl SuperShare {
             );
         }
         self.sync_code_input(cx);
+        self.sync_rate_limit_timer(cx);
+        if self.state.page != before_page || self.focus_target() != before_focus {
+            cx.emit(SuperShareEvent::FocusChanged);
+        }
         cx.notify();
     }
 }

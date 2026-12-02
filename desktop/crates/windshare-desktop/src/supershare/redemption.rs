@@ -50,8 +50,7 @@ impl SuperShare {
                                 .disabled(
                                     !self.redemption.can_edit(self.state)
                                         || self.code.read(cx).value().trim().is_empty(),
-                                )
-                                .focus_handle(&self.primary_focus),
+                                ),
                             )
                             .child(Self::redemption_feedback(theme, status, cx)),
                     ),
@@ -65,10 +64,10 @@ impl SuperShare {
             Redemption::Unavailable => Some(locale.text(Text::SuperCodeUnavailable).to_owned()),
             Redemption::AlreadyLongTerm => Some(locale.text(Text::SuperAlreadyLongTerm).to_owned()),
             Redemption::RateLimited {
-                retry_after_seconds: 0,
+                retry_after_seconds: None,
             } => Some(locale.text(Text::SuperTryLater).to_owned()),
             Redemption::RateLimited {
-                retry_after_seconds,
+                retry_after_seconds: Some(retry_after_seconds),
             } => Some(
                 locale
                     .text(Text::SuperCodeRateLimited)

@@ -1,6 +1,9 @@
 use super::payments::Payment;
 use crate::localization::Text;
-use std::time::{Duration, SystemTime};
+use std::{
+    num::NonZeroU32,
+    time::{Duration, SystemTime},
+};
 
 pub const CONFIRM_DELAY: Duration = Duration::from_millis(2400);
 pub const ENABLE_DELAY: Duration = Duration::from_millis(1600);
@@ -71,9 +74,18 @@ pub enum Redemption {
     Ready,
     Checking,
     AlreadyLongTerm,
-    RateLimited { retry_after_seconds: u32 },
+    RateLimited {
+        retry_after_seconds: Option<NonZeroU32>,
+    },
     Invalid,
     Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusTarget {
+    Primary,
+    CodeInput,
+    Container,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,6 +316,28 @@ impl Page {
                 Attempt::Initial => Confirmation::Ready,
                 Attempt::Retry => Confirmation::Unconfirmed,
             };
+        }
+    }
+
+    pub const fn focus_target(self, can_edit_code: bool) -> FocusTarget {
+        match self {
+            Self::Offer(_) | Self::ActivationComplete(_) | Self::Enabled { .. } => {
+                FocusTarget::Primary
+            }
+            Self::Checkout { confirmation, .. } => {
+                if confirmation.busy() {
+                    FocusTarget::Container
+                } else {
+                    FocusTarget::Primary
+                }
+            }
+            Self::Redeem { .. } => {
+                if can_edit_code {
+                    FocusTarget::CodeInput
+                } else {
+                    FocusTarget::Container
+                }
+            }
         }
     }
 }

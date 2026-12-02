@@ -1,4 +1,7 @@
-use super::{Activation, Entitlement, ExpirationCheck, MONTH_DURATION, Page, Plan, State};
+use super::{
+    Activation, Attempt, Confirmation, Entitlement, ExpirationCheck, FocusTarget, MONTH_DURATION,
+    Page, Plan, State,
+};
 use crate::supershare::payments::Payment;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -148,5 +151,51 @@ fn redeem_after_purchased_long_term_preserves_purchased_activation() {
             plan: Plan::LongTerm,
             payment: Some(Payment::Alipay),
         }
+    );
+}
+
+#[test]
+fn page_focus_target_avoids_disabled_checkout_confirmation_button() {
+    assert_eq!(
+        Page::Offer(Plan::LongTerm).focus_target(true),
+        FocusTarget::Primary
+    );
+    assert_eq!(
+        Page::Checkout {
+            plan: Plan::LongTerm,
+            payment: Payment::Alipay,
+            confirmation: Confirmation::Ready,
+        }
+        .focus_target(true),
+        FocusTarget::Primary
+    );
+    assert_eq!(
+        Page::Checkout {
+            plan: Plan::LongTerm,
+            payment: Payment::Alipay,
+            confirmation: Confirmation::Checking {
+                operation: 1,
+                attempt: Attempt::Initial,
+            },
+        }
+        .focus_target(true),
+        FocusTarget::Container
+    );
+    assert_eq!(
+        Page::Checkout {
+            plan: Plan::LongTerm,
+            payment: Payment::Alipay,
+            confirmation: Confirmation::Unconfirmed,
+        }
+        .focus_target(true),
+        FocusTarget::Primary
+    );
+    assert_eq!(
+        Page::Enabled {
+            plan: Plan::Month,
+            payment: None,
+        }
+        .focus_target(true),
+        FocusTarget::Primary
     );
 }

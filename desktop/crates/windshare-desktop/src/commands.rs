@@ -14,6 +14,34 @@ use std::time::Duration;
 const DEMO_LINK: &str = "https://windshare.example/s/kyoto-weekend";
 
 impl Desktop {
+    pub(crate) fn handle_supershare_event(
+        &mut self,
+        event: &crate::supershare::SuperShareEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            crate::supershare::SuperShareEvent::StartSharing => {
+                self.navigate(Page::Share, window, cx);
+            }
+            crate::supershare::SuperShareEvent::FocusChanged => {
+                // Desktop owns window focus so background completions never steal focus
+                // from another workspace page or an active modal overlay.
+                if self.page == Page::SuperShare && self.overlays.is_empty() {
+                    self.focus_task(window, cx);
+                } else {
+                    tracing::debug!(
+                        event = "desktop.supershare_focus_ignored",
+                        session = std::process::id(),
+                        page = ?self.page,
+                        overlay_depth = self.overlays.len(),
+                    );
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         tracing::info!(operation = "desktop.action", session = std::process::id(), action = ?action, preview = self.runtime.is_preview());
         match action {
