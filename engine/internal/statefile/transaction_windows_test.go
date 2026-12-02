@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -44,9 +45,9 @@ func denyCurrentUserAccess(t *testing.T, paths ...string) func() {
 	var once sync.Once
 	restore := func() {
 		once.Do(func() {
-			for i := len(denied) - 1; i >= 0; i-- {
+			for _, path := range slices.Backward(denied) {
 				_ = windows.SetNamedSecurityInfo(
-					denied[i],
+					path,
 					windows.SE_FILE_OBJECT,
 					windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
 					nil, nil, allowACL, nil,
@@ -55,16 +56,16 @@ func denyCurrentUserAccess(t *testing.T, paths ...string) func() {
 		})
 	}
 	t.Cleanup(restore)
-	for i := len(paths) - 1; i >= 0; i-- {
+	for _, path := range slices.Backward(paths) {
 		if err := windows.SetNamedSecurityInfo(
-			paths[i],
+			path,
 			windows.SE_FILE_OBJECT,
 			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
 			nil, nil, denyACL, nil,
 		); err != nil {
 			t.Fatal(err)
 		}
-		denied = append(denied, paths[i])
+		denied = append(denied, path)
 	}
 	return restore
 }
