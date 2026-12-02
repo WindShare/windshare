@@ -93,6 +93,16 @@ func formatRelayAuthorization(event engine.RelayAuthorization, symbols Symbols) 
 		if relay != "" {
 			target = relay
 		}
+		if event.Generation > 0 {
+			failure := engine.Failure{Code: engine.FailureRelayAnonymousDisallowed}
+			if event.Failure != nil && event.Failure.Valid() {
+				failure = *event.Failure
+			}
+			return statusLine(symbols.Warning, "Relay recovery needs attention: "+target+". "+failureMessage(failure), terminalcanvas.StyleWarning), true
+		}
+		if event.AfterDial {
+			return statusLine(symbols.Relay, target+" refused anonymous share; excluding it.", terminalcanvas.StyleDefault), true
+		}
 		return statusLine(symbols.Relay, "Skipping "+target+": does not allow anonymous shares.", terminalcanvas.StyleDefault), true
 	case serviceauthority.AdmissionUserActionRequired:
 		return statusLine(symbols.Warning, "Official-service access requires attention before continuing.", terminalcanvas.StyleWarning), true

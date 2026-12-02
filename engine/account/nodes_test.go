@@ -775,3 +775,76 @@ func TestNodePolicyCacheDeduplicatesOverlappingInFlightDiscovery(t *testing.T) {
 		}
 	})
 }
+
+func TestInvalidateAnonymousPreventsStaleInFlightAnonymousWriteBack(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(strings.NewReader(strings.Repeat("e", 64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key [32]byte
+	copy(key[:], pub)
+
+	synctest.Test(t, func(t *testing.T) {
+		const relayURL = "https://flip.example"
+		config, _ := accountFixture(t)
+		start := time.Now()
+		base := config.Now()
+		config.Now = func() time.Time { return base.Add(time.Since(start)) }
+		config.Store = &MemoryStore{}
+		config.ResolveNode = func(address string) (Node, bool) {
+			if address == relayURL {
+				return Node{Key: key}, true
+			}
+			return Node{}, false
+		}
+		releaseFirst := make(chan struct{})
+		var calls atomic.Int32
+		config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path != "/.well-known/windshare" {
+				return accountReply(t, http.StatusTooManyRequests, fault{
+					Kind: "rate_limited", RetryAfter: maxRateLimitSeconds,
+				}), nil
+			}
+			call := calls.Add(1)
+			if call == 1 {
+				select {
+				case <-releaseFirst:
+				case <-request.Context().Done():
+					return nil, request.Context().Err()
+				}
+				// Stale pre-flip descriptor still claims anonymous admission.
+				body := signTestNodeDescriptor(t, pub, priv, "wss://flip.example/v2/ws", serviceauthority.RelayAnonymous, config.Now())
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+			}
+			// Fresh discovery after invalidation sees the flipped account-only descriptor.
+			body := signTestNodeDescriptor(t, pub, priv, "wss://flip.example/v2/ws", serviceauthority.RelayAuthenticated, config.Now())
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+		})
+		service := testService(t, config)
+
+		first := service.NewShareAuthorization(t.Context())
+		firstSource := first.Source(relayURL)
+		firstSource.ReserveRegistrationAuthorization()
+		synctest.Wait()
+
+		// A live startup AccessDenied invalidates anonymous policy while discovery #1 is still in flight.
+		firstSource.InvalidateAnonymous()
+		first.Close()
+
+		// Completing the stale in-flight discovery must not resurrect RelayAnonymous.
+		close(releaseFirst)
+		synctest.Wait()
+		if got := service.nodes.policy(relayURL, Node{Key: key}); got != nodeAnonymousUnknown {
+			t.Fatalf("policy after stale in-flight write-back = %v, want nodeAnonymousUnknown", got)
+		}
+
+		// A subsequent share rediscovers and caches the post-flip account-only policy.
+		second := service.NewShareAuthorization(t.Context())
+		defer second.Close()
+		second.Source(relayURL).ReserveRegistrationAuthorization()
+		synctest.Wait()
+		if got := service.nodes.policy(relayURL, Node{Key: key}); got != nodeAnonymousDisallowed {
+			t.Fatalf("policy after fresh rediscovery = %v, want nodeAnonymousDisallowed", got)
+		}
+	})
+}

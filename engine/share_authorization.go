@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -21,6 +22,8 @@ type RelayAuthorization struct {
 	Generation    uint64
 	State         serviceauthority.AdmissionState
 	Terminal      bool
+	AfterDial     bool
+	Duration      time.Duration
 	Failure       *Failure
 	ShareInstance [16]byte
 }
@@ -34,6 +37,10 @@ func (e RelayAuthorization) DiagnosticRecord() diagnostics.Record {
 		"connection_generation": diagnostics.Uint(e.Generation),
 		"state":                 diagnostics.Text(e.State.Name()),
 		"terminal":              diagnostics.Bool(e.Terminal),
+	}
+	if e.AfterDial {
+		fields["after_dial"] = diagnostics.Bool(true)
+		fields["duration_ms"] = diagnostics.Millis(max(e.Duration, 0))
 	}
 	if e.ShareInstance != ([16]byte{}) {
 		fields["share_instance"] = diagnostics.Identity(e.ShareInstance[:])

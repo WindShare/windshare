@@ -180,6 +180,7 @@ messages! {
     AuthorizationRequired => ("Authorization required", "需要授权"),
     OfficialAuthorizationRequired => ("The official network requires account authorization. You can also use your own relay.", "官方网络需要账号授权，也可以使用自托管中转。"),
     RelayAnonymousDisallowed => ("These official relays do not allow anonymous shares. Create an account or sign in, then retry.", "这些官方中转不支持匿名分享。请创建或登录账号后重试。"),
+    RelayAnonymousFallbackDisallowed => ("Anonymous fallback was rejected by these official relays. Refresh your account or retry once account access is ready.", "这些官方中转拒绝了匿名回退。请刷新账号或待账号访问恢复后重试。"),
     OfficialAccountStorageError => ("Local account file cannot be read or is invalid. Repair or remove it to retry, or use another relay for this share.", "无法读取本地账号文件或文件无效。请修复或移除后重试，或为本次分享改用其他中转。"),
     RelayApprovalDetail => ("Confirm this code on the relay’s approval page to connect this device.", "请在中转的授权网页核对此验证码，允许本设备连接。"),
     ApproveDevice => ("Approve this device", "授权此设备"),

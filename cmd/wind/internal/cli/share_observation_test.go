@@ -156,7 +156,7 @@ func TestStartupAuthorizationDetailSurfacesSanitizedReasonOnlyOnDeniedOfficialAc
 	if err != nil {
 		t.Fatal(err)
 	}
-	runtime.StageCommandFailureWithDetail(ExitNetwork, deniedFailure, detail)
+	runtime.StageCommandFailureWithOverride(ExitNetwork, deniedFailure, detail)
 	runtime.Close()
 	out := stderr.String()
 	if !strings.Contains(out, "Error: Official-service access denied:") || !strings.Contains(out, "abuse") || !strings.Contains(out, "hold") {
@@ -195,7 +195,7 @@ func TestStartupAuthorizationDetailGuidesAnonymousDisallowedUsers(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		runtime.StageCommandFailureWithDetail(ExitNetwork, anonFailure, detail)
+		runtime.StageCommandFailureWithOverride(ExitNetwork, anonFailure, detail)
 		runtime.Close()
 		if got := stderr.String(); !strings.Contains(got, "wind account register") || strings.Count(got, "Error:") != 1 {
 			t.Fatalf("no-account anonymous_disallowed output = %q, want single registration error", got)
@@ -234,7 +234,7 @@ func TestStartupAuthorizationDetailGuidesAnonymousDisallowedUsers(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		runtime.StageCommandFailureWithDetail(ExitNetwork, anonFailure, detail)
+		runtime.StageCommandFailureWithOverride(ExitNetwork, anonFailure, detail)
 		runtime.Close()
 		got := stderr.String()
 		if !strings.Contains(got, "wind account refresh") || strings.Contains(got, "wind account register") {

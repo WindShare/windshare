@@ -8,18 +8,14 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
-// AuthorizationSource reserves authorization for one fresh registration. Waiting
+// AuthorizationSource owns registration authorization, policy-cache
+// invalidation, and publication eligibility for one relay route. Waiting
 // results describe the revision to watch and hold no reservation or dial slot.
 type AuthorizationSource interface {
 	ReserveRegistrationAuthorization() Authorization
-}
-
-type recoveryAuthorizationSource interface {
 	ReserveRecoveryAuthorization() Authorization
-}
-
-type anonymousPolicyInvalidator interface {
 	InvalidateAnonymous()
+	EligibleForShare() bool
 }
 
 type AuthorizationState = serviceauthority.AdmissionState
@@ -41,6 +37,14 @@ type StaticKey string
 func (key StaticKey) ReserveRegistrationAuthorization() Authorization {
 	return Authorization{State: AuthorizationReady, Bearer: string(key)}
 }
+
+func (key StaticKey) ReserveRecoveryAuthorization() Authorization {
+	return key.ReserveRegistrationAuthorization()
+}
+
+func (StaticKey) InvalidateAnonymous() {}
+
+func (StaticKey) EligibleForShare() bool { return true }
 
 type AuthorizationError struct {
 	State AuthorizationState
@@ -85,9 +89,7 @@ func (candidate Candidate) reserveAuthorization(recovering bool) Authorization {
 		return StaticKey("").ReserveRegistrationAuthorization()
 	}
 	if recovering {
-		if source, ok := candidate.Authorization.(recoveryAuthorizationSource); ok {
-			return source.ReserveRecoveryAuthorization()
-		}
+		return candidate.Authorization.ReserveRecoveryAuthorization()
 	}
 	return candidate.Authorization.ReserveRegistrationAuthorization()
 }

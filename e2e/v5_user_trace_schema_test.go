@@ -183,6 +183,8 @@ func buildV5TracePayloadSchemas() map[string]*v5TraceObjectSchema {
 			v5TraceFields(v5TraceDecimal, "connection_generation"),
 			v5TraceFields(v5TraceString, "state"),
 			v5TraceFields(v5TraceBool, "terminal"),
+			v5TraceOptionalFields(v5TraceBool, "after_dial"),
+			v5TraceOptionalFields(v5TraceDecimal, "duration_ms"),
 			v5TraceOptionalFields(v5TraceIdentity, "share_instance"),
 			v5TraceObjectField("failure", failure, true),
 		),

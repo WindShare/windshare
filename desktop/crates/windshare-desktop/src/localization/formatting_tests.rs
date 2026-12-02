@@ -132,11 +132,25 @@ fn share_error_from_failure_drops_empty_paths() {
     };
     let parsed = ShareError::from_failure(&anon_disallowed);
     assert_eq!(parsed, ShareError::RelayAnonymousDisallowed);
-    assert!(Language::English.share_error(&parsed).contains("anonymous"));
+    assert!(
+        Language::English
+            .share_error(&parsed, false)
+            .contains("Create an account or sign in")
+    );
     assert!(
         Language::SimplifiedChinese
-            .share_error(&parsed)
-            .contains("匿名")
+            .share_error(&parsed, false)
+            .contains("创建或登录账号")
+    );
+    assert!(
+        Language::English
+            .share_error(&parsed, true)
+            .contains("Refresh your account")
+    );
+    assert!(
+        Language::SimplifiedChinese
+            .share_error(&parsed, true)
+            .contains("刷新账号")
     );
 }
 
@@ -199,7 +213,7 @@ fn config_failure_localizes_load_and_save_operations() {
 
     let share_error = ShareError::from_failure(&empty_env);
     assert_eq!(
-        share_error.message(Language::SimplifiedChinese),
+        share_error.message(Language::SimplifiedChinese, false),
         Language::SimplifiedChinese.failure_message(&empty_env)
     );
 }

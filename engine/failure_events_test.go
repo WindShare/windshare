@@ -368,7 +368,7 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 	}})
 	run("share", share.Observation{RelayAttempt: &share.RelayAttempt{
 		Endpoint: endpoint,
-		Attempt:  relayset.Attempt{Number: 1, State: relayset.AttemptAuthorization, Authorization: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true, Failure: &relayset.AuthorizationError{State: relayset.AuthorizationAnonymousDisallowed}, ShareInstance: [16]byte{1}},
+		Attempt:  relayset.Attempt{Number: 1, State: relayset.AttemptAuthorization, Authorization: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true, AfterDial: true, Duration: 250 * time.Millisecond, Failure: &relayset.AuthorizationError{State: relayset.AuthorizationAnonymousDisallowed}, ShareInstance: [16]byte{1}},
 	}})
 	run("share", share.Observation{RelayAttempt: &share.RelayAttempt{
 		Endpoint: endpoint,
@@ -412,11 +412,12 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 		t.Fatalf("authWaiting diagnostic = %+v", rec)
 	}
 	authExcluded, ok := emitted[2].(RelayAuthorization)
-	if !ok || authExcluded.State != serviceauthority.AdmissionAnonymousDisallowed || !authExcluded.Terminal || authExcluded.Failure != nil {
-		t.Fatalf("emitted[2] = %#v, want terminal RelayAuthorization anonymous_disallowed without Failure", emitted[2])
+	if !ok || authExcluded.State != serviceauthority.AdmissionAnonymousDisallowed || !authExcluded.Terminal || !authExcluded.AfterDial || authExcluded.Duration != 250*time.Millisecond || authExcluded.Failure != nil {
+		t.Fatalf("emitted[2] = %#v, want terminal post-dial RelayAuthorization anonymous_disallowed with duration 250ms and no Failure", emitted[2])
 	}
-	if rec := authExcluded.DiagnosticRecord(); rec.Payload().Get("failure").Present() {
-		t.Fatalf("authExcluded diagnostic unexpectedly carried failure: %+v", rec)
+	if rec := authExcluded.DiagnosticRecord(); rec.Payload().Get("failure").Present() ||
+		!rec.Payload().Get("after_dial").Bool() || rec.Payload().Get("duration_ms").Uint() != 250 {
+		t.Fatalf("authExcluded diagnostic = %+v, want after_dial=true duration_ms=250 without failure", rec)
 	}
 	authDenied, ok := emitted[3].(RelayAuthorization)
 	if !ok || authDenied.State != serviceauthority.AdmissionDenied || authDenied.Generation != 0 || !authDenied.Terminal || authDenied.Failure == nil || authDenied.Failure.Code != FailureRelayAccessDenied {

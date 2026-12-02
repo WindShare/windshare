@@ -178,6 +178,9 @@ func (renderer *Renderer) suppressRelayAuthorizationLocked(event engine.RelayAut
 		return true
 	}
 	renderer.lastRecoveryAuth = event.State
+	if event.State == serviceauthority.AdmissionDenied {
+		renderer.lastStartupAuth = event.State
+	}
 	return false
 }
 
@@ -202,7 +205,7 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery) {
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
-	if event.State == engine.RelayRecoverySucceeded {
+	if event.State == engine.RelayRecoverySucceeded && (event.Generation > 1 || event.Resume) {
 		renderer.lastRecoveryAuth = 0
 	}
 	if !renderer.verbose {
@@ -416,18 +419,20 @@ const (
 )
 
 func (renderer *Renderer) RenderCommandFailed(command CommandKind, failure engine.Failure) {
-	renderer.RenderCommandFailedWithDetail(command, failure, "")
+	renderer.RenderCommandFailedWithOverride(command, failure, "")
 }
 
-func (renderer *Renderer) RenderCommandFailedWithDetail(command CommandKind, failure engine.Failure, detail string) {
+// RenderCommandFailedWithOverride replaces the default command failure line with
+// overrideMessage when non-empty (after terminal escaping).
+func (renderer *Renderer) RenderCommandFailedWithOverride(command CommandKind, failure engine.Failure, overrideMessage string) {
 	if renderer == nil {
 		return
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
 	message := commandFailureMessage(command, failure)
-	if detail != "" {
-		message = escapedDisplay(detail)
+	if overrideMessage != "" {
+		message = escapedDisplay(overrideMessage)
 	}
 	symbols := SelectSymbols(renderer.capabilities.Snapshot().Unicode)
 	renderer.finish(statusLine(symbols.Failure, "Error: "+message, terminalcanvas.StyleError))

@@ -32,17 +32,18 @@ type nodePoller struct {
 // until signature expiry or directory key rotation.
 // Lock ordering with Service: Service.mu -> nodePolicyCache.mu.
 type nodePolicyCache struct {
-	ctx         context.Context
-	workers     *sync.WaitGroup
-	client      HTTPClient
-	now         func() time.Time
-	resolveNode func(string) (Node, bool)
-	onChange    func()
-	diagnostics diagnostics.Sink
-	mu          sync.Mutex
-	policies    map[string]nodeState
-	pollers     map[string]*nodePoller
-	inFlight    map[string]chan struct{}
+	ctx                    context.Context
+	workers                *sync.WaitGroup
+	client                 HTTPClient
+	now                    func() time.Time
+	resolveNode            func(string) (Node, bool)
+	onChange               func()
+	diagnostics            diagnostics.Sink
+	mu                     sync.Mutex
+	policies               map[string]nodeState
+	pollers                map[string]*nodePoller
+	inFlight               map[string]chan struct{}
+	anonymousInvalidations map[string]uint64
 }
 
 func newNodePolicyCache(
@@ -55,16 +56,17 @@ func newNodePolicyCache(
 	sink diagnostics.Sink,
 ) *nodePolicyCache {
 	return &nodePolicyCache{
-		ctx:         ctx,
-		workers:     workers,
-		client:      client,
-		now:         now,
-		resolveNode: resolveNode,
-		onChange:    onChange,
-		diagnostics: sink,
-		policies:    make(map[string]nodeState),
-		pollers:     make(map[string]*nodePoller),
-		inFlight:    make(map[string]chan struct{}),
+		ctx:                    ctx,
+		workers:                workers,
+		client:                 client,
+		now:                    now,
+		resolveNode:            resolveNode,
+		onChange:               onChange,
+		diagnostics:            sink,
+		policies:               make(map[string]nodeState),
+		pollers:                make(map[string]*nodePoller),
+		inFlight:               make(map[string]chan struct{}),
+		anonymousInvalidations: make(map[string]uint64),
 	}
 }
 
@@ -151,9 +153,12 @@ func (cache *nodePolicyCache) permitsAnonymous(address string, node Node) bool {
 
 // invalidateAnonymous evicts a stale positive anonymous policy after a live
 // relay rejects anonymous admission, so subsequent shares rediscover instead
-// of repeating failed anonymous dials until descriptor expiry.
+// of repeating failed anonymous dials until descriptor expiry. Bumping the
+// per-address invalidation epoch also prevents an in-flight pre-rejection
+// discovery from writing a stale anonymous descriptor back into the cache.
 func (cache *nodePolicyCache) invalidateAnonymous(address string) {
 	cache.mu.Lock()
+	cache.anonymousInvalidations[address]++
 	if state, ok := cache.policies[address]; ok && state.publicRelay == serviceauthority.RelayAnonymous {
 		delete(cache.policies, address)
 	}
@@ -216,7 +221,7 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 		cache.mu.Unlock()
 		return
 	}
-	done, acquired := cache.beginDiscover(ctx, address, poller, node)
+	done, invalidationEpoch, acquired := cache.beginDiscover(ctx, address, poller, node)
 	if !acquired {
 		return
 	}
@@ -240,17 +245,21 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 			publicRelay: descriptor.PublicRelay,
 			available:   descriptor.Services.Relay,
 		}
-		permits = next.permits(node.Key, now)
-		if next.cacheable(now) {
-			// Retain verified signed anonymous and account-only policies until expiry
-			// or key rotation. Transient states (budget_exhausted, unavailable,
-			// disabled) are evicted so already-anonymous shares keep them retryable
-			// instead of misclassifying them as account-only.
-			cache.policies[address] = next
-		} else {
-			delete(cache.policies, address)
+		staleAnonymous := next.publicRelay == serviceauthority.RelayAnonymous &&
+			cache.anonymousInvalidations[address] != invalidationEpoch
+		if !staleAnonymous {
+			permits = next.permits(node.Key, now)
+			if next.cacheable(now) {
+				// Retain verified signed anonymous and account-only policies until expiry
+				// or key rotation. Transient states (budget_exhausted, unavailable,
+				// disabled) are evicted so already-anonymous shares keep them retryable
+				// instead of misclassifying them as account-only.
+				cache.policies[address] = next
+			} else {
+				delete(cache.policies, address)
+			}
+			changed = cache.pollers[address] != nil && before != permits
 		}
-		changed = cache.pollers[address] != nil && before != permits
 	}
 	cache.mu.Unlock()
 	// Notify after releasing cache.mu to preserve Service.mu -> nodePolicyCache.mu order.
@@ -269,28 +278,29 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 	}
 }
 
-func (cache *nodePolicyCache) beginDiscover(ctx context.Context, address string, poller *nodePoller, node Node) (chan struct{}, bool) {
+func (cache *nodePolicyCache) beginDiscover(ctx context.Context, address string, poller *nodePoller, node Node) (chan struct{}, uint64, bool) {
 	for {
 		cache.mu.Lock()
 		if cache.pollers[address] != poller || ctx.Err() != nil {
 			cache.mu.Unlock()
-			return nil, false
+			return nil, 0, false
 		}
 		wait := cache.inFlight[address]
 		if wait == nil {
 			done := make(chan struct{})
+			epoch := cache.anonymousInvalidations[address]
 			cache.inFlight[address] = done
 			cache.mu.Unlock()
-			return done, true
+			return done, epoch, true
 		}
 		cache.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, false
+			return nil, 0, false
 		case <-wait:
 		}
 		if cache.policy(address, node) != nodeAnonymousUnknown {
-			return nil, false
+			return nil, 0, false
 		}
 	}
 }

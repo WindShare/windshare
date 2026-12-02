@@ -286,12 +286,26 @@ func (s *Sender) WaitReady(ctx context.Context) error {
 		if s.firstReady != "" {
 			return nil
 		}
-		failures := make([]error, len(s.registrationErrors))
-		for index, failure := range s.registrationErrors {
-			failures[index] = failure
-		}
-		return errors.Join(failures...)
+		return s.waitReadyErrorLocked()
 	}
+}
+
+// waitReadyErrorLocked excludes share-incompatible route dispositions whenever
+// any viable route failed with a non-incompatible error, keeping aggregate
+// classification deterministic regardless of goroutine completion order.
+func (s *Sender) waitReadyErrorLocked() error {
+	var primary, incompatible []error
+	for _, failure := range s.registrationErrors {
+		if isShareIncompatibleRouteError(failure.Cause) {
+			incompatible = append(incompatible, failure)
+		} else {
+			primary = append(primary, failure)
+		}
+	}
+	if len(primary) > 0 {
+		return errors.Join(primary...)
+	}
+	return errors.Join(incompatible...)
 }
 
 func (s *Sender) Accept(ctx context.Context) (*relayv2.Channel, error) {

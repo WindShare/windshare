@@ -87,7 +87,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 				return ExitFailure
 			}
 		}
-		runtime.StageCommandFailureWithDetail(ExitNetwork, engine.Failure{Code: engine.FailureRelayAccessDenied}, detail)
+		runtime.StageCommandFailureWithOverride(ExitNetwork, engine.Failure{Code: engine.FailureRelayAccessDenied}, detail)
 		return ExitNetwork
 	}
 	var startupDetail string
@@ -254,7 +254,7 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 	}
 	if !result.Value.Ready && cause != nil {
 		if code != ExitOK {
-			runtime.StageCommandFailureWithDetail(code, classifyFailure(cause), startupDetail)
+			runtime.StageCommandFailureWithOverride(code, classifyFailure(cause), startupDetail)
 		}
 		return code
 	}

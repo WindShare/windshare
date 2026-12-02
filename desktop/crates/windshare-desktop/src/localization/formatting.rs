@@ -95,7 +95,7 @@ fn distinguishing_display_names(first_path: &str, second_path: &str) -> Option<(
 }
 
 impl Language {
-    pub fn share_error(self, error: &ShareError) -> String {
+    pub fn share_error(self, error: &ShareError, has_account: bool) -> String {
         match error {
             ShareError::CloudPlaceholder { path } => self.cloud_placeholder_error(path.as_deref()),
             ShareError::SourceUnsupported { path } => {
@@ -113,9 +113,13 @@ impl Language {
                 first_path,
                 second_path,
             } => self.selection_collision_error(first_path, second_path),
-            ShareError::RelayAnonymousDisallowed => {
-                self.text(Text::RelayAnonymousDisallowed).into()
-            }
+            ShareError::RelayAnonymousDisallowed => self
+                .text(if has_account {
+                    Text::RelayAnonymousFallbackDisallowed
+                } else {
+                    Text::RelayAnonymousDisallowed
+                })
+                .into(),
             ShareError::Config(config) => self.config_failure_error(config),
             ShareError::Message(message) => message.clone(),
         }

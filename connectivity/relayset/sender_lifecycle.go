@@ -91,6 +91,7 @@ type Attempt struct {
 	Duration          time.Duration
 	Stage             string
 	Authorization     AuthorizationState
+	AfterDial         bool
 }
 
 type RegistrationState uint8

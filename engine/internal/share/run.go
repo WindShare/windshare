@@ -69,10 +69,6 @@ func Run(ctx context.Context, request Request, dependencies Dependencies) task.C
 		CleanupError: cleanupErr, CleanupClass: cleanupClass}
 }
 
-type shareRouteEligibility interface {
-	EligibleForShare() bool
-}
-
 type publicationAvailabilityGate struct {
 	mu          sync.Mutex
 	frozen      bool
@@ -307,7 +303,7 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 func ineligibleShareRoutes(candidates map[string]relayprofile.Registration) map[string]bool {
 	var ineligible map[string]bool
 	for url, candidate := range candidates {
-		if eligible, ok := candidate.Authorization.(shareRouteEligibility); ok && !eligible.EligibleForShare() {
+		if candidate.Authorization != nil && !candidate.Authorization.EligibleForShare() {
 			if ineligible == nil {
 				ineligible = make(map[string]bool)
 			}

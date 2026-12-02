@@ -323,32 +323,76 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 		}
 	})
 
-	t.Run("default mode deduplicates shared denied state across startup and connected relays", func(t *testing.T) {
-		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+	t.Run("default mode deduplicates shared denied state across startup and connected relays in either order", func(t *testing.T) {
 		deniedFailure := engine.Failure{Code: engine.FailureRelayAccessDenied}
-		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
-		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
-		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
+		for _, startupFirst := range []bool{true, false} {
+			harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+			harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+			if startupFirst {
+				harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
+				harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
+			} else {
+				harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
+				harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
+			}
 
-		out := harness.buffer.String()
-		if got := strings.Count(out, "Official-service access denied."); got != 1 {
-			t.Fatalf("denied line count = %d, want 1; output=%q", got, out)
+			out := harness.buffer.String()
+			if got := strings.Count(out, "Official-service access denied."); got != 1 {
+				t.Fatalf("startupFirst=%v denied line count = %d, want 1; output=%q", startupFirst, got, out)
+			}
 		}
 	})
 
-	t.Run("verbose mode shows per-relay internal coordination and repeated events", func(t *testing.T) {
+	t.Run("initial sibling connect does not reset active recovery wait deduplication", func(t *testing.T) {
+		us := engine.RelayOrigin{Scheme: "wss", Host: "us1.example", Port: 443}
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
+		// A third relay finishing its initial connection (Generation == 1, Resume == false) must not clear recovery dedup.
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: us, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Refreshing account access"); got != 1 {
+			t.Fatalf("expired refresh line count = %d, want 1; output=%q", got, out)
+		}
+	})
+
+	t.Run("post-publication anonymous_disallowed renders as visible warning", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		anonFailure := engine.Failure{Code: engine.FailureRelayAnonymousDisallowed}
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{
+			Origin:     eu,
+			Attempt:    2,
+			Generation: 1,
+			State:      serviceauthority.AdmissionAnonymousDisallowed,
+			Terminal:   true,
+			Failure:    &anonFailure,
+		})
+		out := harness.buffer.String()
+		if !strings.Contains(out, "Relay recovery needs attention: eu1.example:443.") ||
+			!strings.Contains(out, "Anonymous shares are not available") ||
+			strings.Contains(out, "Skipping") {
+			t.Fatalf("post-publication anonymous_disallowed output = %q, want warning without Skipping", out)
+		}
+	})
+
+	t.Run("verbose mode distinguishes cached skip from post-dial refusal", func(t *testing.T) {
 		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, true)
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingAttribution})
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true, AfterDial: true})
 
 		out := harness.buffer.String()
 		if got := strings.Count(out, "Setting up official-service access"); got != 2 {
 			t.Fatalf("verbose setup count = %d, want 2; output=%q", got, out)
 		}
 		if !strings.Contains(out, "Waiting to join cn1.example:443") ||
-			!strings.Contains(out, "Skipping cn1.example:443: does not allow anonymous shares.") {
+			!strings.Contains(out, "Skipping cn1.example:443: does not allow anonymous shares.") ||
+			!strings.Contains(out, "cn1.example:443 refused anonymous share; excluding it.") {
 			t.Fatalf("verbose output omitted expected cn1 lines: %q", out)
 		}
 	})

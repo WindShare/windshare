@@ -594,6 +594,8 @@ func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 			Generation:    attempt.Generation,
 			State:         attempt.Authorization,
 			Terminal:      attempt.Terminal,
+			AfterDial:     attempt.AfterDial,
+			Duration:      attempt.Duration,
 			Failure:       failure,
 			ShareInstance: attempt.ShareInstance,
 		}, true

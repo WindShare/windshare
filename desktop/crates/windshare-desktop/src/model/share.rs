@@ -166,8 +166,8 @@ impl ShareError {
         }
     }
 
-    pub fn message(&self, locale: Language) -> String {
-        locale.share_error(self)
+    pub fn message(&self, locale: Language, has_account: bool) -> String {
+        locale.share_error(self, has_account)
     }
 }
 
@@ -251,8 +251,8 @@ impl Share {
         }
     }
 
-    pub fn error_message(&self, locale: Language) -> Option<String> {
-        self.error().map(|error| error.message(locale))
+    pub fn error_message(&self, locale: Language, has_account: bool) -> Option<String> {
+        self.error().map(|error| error.message(locale, has_account))
     }
 
     pub fn omission_notice(&self, locale: Language) -> Option<String> {

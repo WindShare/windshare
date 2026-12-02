@@ -284,6 +284,12 @@ func (s eligibilityAuthSource) ReserveRegistrationAuthorization() relayset.Autho
 	return relayset.Authorization{State: relayset.AuthorizationReady, Anonymous: true}
 }
 
+func (s eligibilityAuthSource) ReserveRecoveryAuthorization() relayset.Authorization {
+	return s.ReserveRegistrationAuthorization()
+}
+
+func (eligibilityAuthSource) InvalidateAnonymous() {}
+
 func (s eligibilityAuthSource) EligibleForShare() bool {
 	return s.eligible.Load()
 }

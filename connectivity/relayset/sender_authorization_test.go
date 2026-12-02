@@ -36,9 +36,14 @@ func (s *trackingAnonymousSource) InvalidateAnonymous() {
 	s.invalidated.Add(1)
 }
 
+func (*trackingAnonymousSource) EligibleForShare() bool { return true }
+
 type authorizationFunc func() Authorization
 
 func (source authorizationFunc) ReserveRegistrationAuthorization() Authorization { return source() }
+func (source authorizationFunc) ReserveRecoveryAuthorization() Authorization     { return source() }
+func (authorizationFunc) InvalidateAnonymous()                                   {}
+func (authorizationFunc) EligibleForShare() bool                                 { return true }
 
 func TestCandidateValidationDoesNotSelectDynamicAuthorization(t *testing.T) {
 	config := newSenderRelayTestConfig(t, nil, nil, nil)
@@ -166,6 +171,11 @@ func (source *changingAuthorization) ReserveRegistrationAuthorization() Authoriz
 	value.Changed = source.changed
 	return value
 }
+func (source *changingAuthorization) ReserveRecoveryAuthorization() Authorization {
+	return source.ReserveRegistrationAuthorization()
+}
+func (*changingAuthorization) InvalidateAnonymous()   {}
+func (*changingAuthorization) EligibleForShare() bool { return true }
 func (source *changingAuthorization) set(value Authorization) {
 	source.mu.Lock()
 	defer source.mu.Unlock()
@@ -348,14 +358,23 @@ func TestAnonymousDisallowedRetiresAccountOnlyRouteAndPreservesOtherReadyRoute(t
 		cnSource := &trackingAnonymousSource{
 			reserve: func() Authorization { return Authorization{State: AuthorizationReady, Anonymous: true} },
 		}
+		cnClock := newSenderRelayTestClock()
+		const dialDuration = 250 * time.Millisecond
 		set, err := NewSender(ctx, []string{euURL, cnURL}, func(_ context.Context, address string) (SenderEndpoint, error) {
 			dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
 				if address == cnURL {
+					cnClock.mu.Lock()
+					cnClock.now = cnClock.now.Add(dialDuration)
+					cnClock.mu.Unlock()
 					return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorAccessDenied}
 				}
 				return NewSenderConnection(blockingAcceptEndpoint()), nil
 			}}
-			cfg := newSenderRelayTestConfig(t, nil, dialer, nil)
+			var clock Clock
+			if address == cnURL {
+				clock = cnClock
+			}
+			cfg := newSenderRelayTestConfig(t, nil, dialer, clock)
 			cfg.Candidate.PublicURL = address
 			if address == cnURL {
 				cfg.Candidate.Authorization = cnSource
@@ -383,8 +402,9 @@ func TestAnonymousDisallowedRetiresAccountOnlyRouteAndPreservesOtherReadyRoute(t
 		}
 		select {
 		case got := <-cnExcluded:
-			if got.Authorization != AuthorizationAnonymousDisallowed || !got.Terminal || got.Generation != 0 {
-				t.Fatalf("cn attempt = %+v, want terminal AttemptAuthorization(AuthorizationAnonymousDisallowed) at gen 0", got)
+			if got.Authorization != AuthorizationAnonymousDisallowed || !got.Terminal || got.Generation != 0 ||
+				!got.AfterDial || got.Duration != dialDuration || got.HandshakeDuration != dialDuration {
+				t.Fatalf("cn attempt = %+v, want terminal post-dial AttemptAuthorization(AuthorizationAnonymousDisallowed) at gen 0 with duration %v", got, dialDuration)
 			}
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
@@ -631,6 +651,68 @@ func TestAnonymousDisallowedRetiresAccountOnlyRouteAndPreservesOtherReadyRoute(t
 		}
 		if _, hasAuthErr := errors.AsType[*AuthorizationError](waitErr); hasAuthErr {
 			t.Fatalf("retired cn1 AuthorizationAnonymousDisallowed leaked into WaitReady error: %v", waitErr)
+		}
+	})
+
+	t.Run("late anonymous_disallowed after sibling transport failure still preserves sibling error", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		const (
+			euURL = "https://eu1.example"
+			cnURL = "https://cn1.example"
+		)
+		releaseCN := make(chan struct{})
+		euFailed := make(chan struct{})
+		set, err := NewSender(ctx, []string{euURL, cnURL}, func(_ context.Context, address string) (SenderEndpoint, error) {
+			dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+				return SenderConnection{}, relayv2.ErrProtocol
+			}}
+			cfg := newSenderRelayTestConfig(t, nil, dialer, nil)
+			cfg.Candidate.PublicURL = address
+			if address == euURL {
+				cfg.Candidate.Authorization = authorizationFunc(func() Authorization {
+					return Authorization{State: AuthorizationReady, Anonymous: true}
+				})
+				cfg.ObserveAttempt = func(attempt Attempt) {
+					if attempt.Terminal {
+						select {
+						case <-euFailed:
+						default:
+							close(euFailed)
+						}
+					}
+				}
+			} else {
+				cfg.Candidate.Authorization = authorizationFunc(func() Authorization {
+					select {
+					case <-releaseCN:
+						return Authorization{State: AuthorizationAnonymousDisallowed, Cause: errors.New("account required")}
+					default:
+						return Authorization{State: AuthorizationPendingAttribution, Changed: releaseCN}
+					}
+				})
+			}
+			return NewSenderLifecycle(cfg)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer set.StopRecovery()
+		<-euFailed
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if set.Status().Availability.Terminal == 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(releaseCN)
+		waitErr := set.WaitReady(ctx)
+		if !errors.Is(waitErr, relayv2.ErrProtocol) {
+			t.Fatalf("WaitReady() = %v, want relayv2.ErrProtocol", waitErr)
+		}
+		if _, hasAuthErr := errors.AsType[*AuthorizationError](waitErr); hasAuthErr {
+			t.Fatalf("late cn1 AuthorizationAnonymousDisallowed hijacked earlier eu1 transport error: %v", waitErr)
 		}
 	})
 
