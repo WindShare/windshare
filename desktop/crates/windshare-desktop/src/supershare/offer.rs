@@ -2,7 +2,7 @@ use super::{
     SuperShare,
     emblem::emblem,
     layout::{COLUMN_GAP, OfferLayout, PURCHASE_MAX_WIDTH, STACKED_HERO_GAP, Stage},
-    state::{Action, Page, Plan},
+    state::{Action, Plan},
     visuals::{self, Finish},
 };
 use crate::localization::{Text, language};
@@ -16,6 +16,12 @@ const ENABLE_ENTRANCE: Duration = Duration::from_millis(640);
 const PURCHASE_BUTTON_WIDTH: f32 = 240.;
 const DETAILS_GAP: f32 = 48.;
 const STACKED_PURCHASE_GAP: f32 = 28.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EnabledMode {
+    ActivationComplete,
+    Reopened { show_redeem: bool },
+}
 
 impl SuperShare {
     pub(super) fn offer_page(
@@ -170,31 +176,25 @@ impl SuperShare {
         &self,
         theme: Theme,
         stage: Stage,
+        mode: EnabledMode,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let (id, label, action) = match self.state.page {
-            Page::Enabled {
-                payment: Some(_), ..
-            } => (
-                "super-return-to-checkout",
-                Text::SuperReturnToPayment,
-                Action::ReturnToCheckout,
-            ),
-            _ => (
+        let (id, label, action, show_redeem) = match mode {
+            EnabledMode::ActivationComplete => (
                 "super-start-sharing",
                 Text::SuperStartSharing,
                 Action::StartSharing,
+                false,
+            ),
+            EnabledMode::Reopened { show_redeem } => (
+                "super-return-to-checkout",
+                Text::SuperViewDetails,
+                Action::ReturnToCheckout,
+                show_redeem,
             ),
         };
-        let show_redeem = matches!(
-            self.state.page,
-            Page::Enabled {
-                plan: Plan::Month,
-                ..
-            }
-        );
         column()
             .w_full()
             .items_center()

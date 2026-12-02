@@ -17,6 +17,7 @@ use gpui::{
     AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription,
     Task, Window, prelude::*,
 };
+use offer::EnabledMode;
 use payments::{Coin, Payment};
 use redeem_flow::{RateLimitPoll, RedeemFlow};
 use state::{
@@ -214,12 +215,17 @@ impl SuperShare {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state.page = Page::Checkout {
-            plan,
-            payment,
-            confirmation: Confirmation::Ready,
-        };
+        self.state.open_checkout(plan, payment);
         self.focus_current(window, cx);
+    }
+
+    fn return_to_checkout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .state
+            .return_to_checkout(Payment::default_for(language(cx)))
+        {
+            self.focus_current(window, cx);
+        }
     }
 
     pub fn enter(&mut self, cx: &mut Context<Self>) {
@@ -412,23 +418,10 @@ impl SuperShare {
                     self.focus_current(window, cx);
                 }
             }
-            Action::StartSharing
-                if matches!(
-                    self.state.page,
-                    Page::ActivationComplete(_) | Page::Enabled { payment: None, .. }
-                ) =>
-            {
+            Action::StartSharing if self.state.can_start_sharing() => {
                 cx.emit(SuperShareEvent::StartSharing);
             }
-            Action::ReturnToCheckout => {
-                if let Page::Enabled {
-                    plan,
-                    payment: Some(payment),
-                } = self.state.page
-                {
-                    self.open_checkout(plan, payment, window, cx);
-                }
-            }
+            Action::ReturnToCheckout => self.return_to_checkout(window, cx),
             _ => {}
         }
         tracing::info!(
@@ -527,9 +520,18 @@ impl Render for SuperShare {
                 self.redemption.status(self.state, Instant::now()),
                 cx,
             ),
-            Page::ActivationComplete(_) | Page::Enabled { .. } => {
-                self.enabled_page(theme, stage, window, cx)
+            Page::ActivationComplete(_) => {
+                self.enabled_page(theme, stage, EnabledMode::ActivationComplete, window, cx)
             }
+            Page::Enabled { plan, .. } => self.enabled_page(
+                theme,
+                stage,
+                EnabledMode::Reopened {
+                    show_redeem: plan == Plan::Month,
+                },
+                window,
+                cx,
+            ),
         };
         windshare_ui::column()
             .id("super-page-scroll")

@@ -235,7 +235,7 @@ messages! {
     SuperRetry => ("Confirm again", "再次确认"),
     SuperEnabled => ("SuperShare is enabled", "SuperShare 已启用"),
     SuperStartSharing => ("Start sharing", "开始分享"),
-    SuperReturnToPayment => ("Back to payment", "返回付款"),
+    SuperViewDetails => ("View details", "返回查看"),
     SuperRedeeming => ("Redeeming…", "兑换中…"),
     JustNow => ("just now", "刚刚"),
     Yesterday => ("yesterday", "昨天"),

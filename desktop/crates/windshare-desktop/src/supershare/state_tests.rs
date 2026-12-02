@@ -199,3 +199,74 @@ fn page_focus_target_avoids_disabled_checkout_confirmation_button() {
         FocusTarget::Primary
     );
 }
+
+#[test]
+fn redeemed_activation_starts_sharing_first_and_returns_to_default_checkout_on_reentry() {
+    let start = UNIX_EPOCH + Duration::from_hours(500_000);
+    let mut state = State::default();
+    let redeemed = state.redeem(Plan::LongTerm, start);
+
+    assert_eq!(state.page, Page::ActivationComplete(Plan::LongTerm));
+    assert!(state.can_start_sharing());
+    assert!(!state.return_to_checkout(Payment::Alipay));
+
+    state.enter();
+    assert_eq!(
+        state.page,
+        Page::Enabled {
+            plan: Plan::LongTerm,
+            payment: None,
+        }
+    );
+    assert!(!state.can_start_sharing());
+    assert!(state.return_to_checkout(Payment::Kofi));
+    assert_eq!(
+        state.page,
+        Page::Checkout {
+            plan: Plan::LongTerm,
+            payment: Payment::Kofi,
+            confirmation: Confirmation::Ready,
+        }
+    );
+    assert_eq!(state.activation(), Some(redeemed));
+
+    state.enter();
+    assert_eq!(
+        state.page,
+        Page::Enabled {
+            plan: Plan::LongTerm,
+            payment: None,
+        }
+    );
+}
+
+#[test]
+fn purchased_activation_reentry_returns_to_saved_payment_method() {
+    let start = UNIX_EPOCH + Duration::from_hours(500_000);
+    let mut state = State::default();
+    let purchased = state.enable(Plan::Month, Payment::WeChat, start);
+
+    assert_eq!(state.page, Page::ActivationComplete(Plan::Month));
+    assert!(state.can_start_sharing());
+    assert!(!state.return_to_checkout(Payment::Alipay));
+
+    state.enter();
+    assert_eq!(
+        state.page,
+        Page::Enabled {
+            plan: Plan::Month,
+            payment: Some(Payment::WeChat),
+        }
+    );
+    assert!(!state.can_start_sharing());
+    assert!(state.return_to_checkout(Payment::Alipay));
+    assert_eq!(
+        state.page,
+        Page::Checkout {
+            plan: Plan::Month,
+            payment: Payment::WeChat,
+            confirmation: Confirmation::Ready,
+        }
+    );
+    assert_eq!(state.activation(), Some(purchased));
+}

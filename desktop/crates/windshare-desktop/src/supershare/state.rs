@@ -238,6 +238,30 @@ impl State {
         }
     }
 
+    pub const fn can_start_sharing(self) -> bool {
+        matches!(self.page, Page::ActivationComplete(_))
+    }
+
+    pub const fn open_checkout(&mut self, plan: Plan, payment: Payment) {
+        self.page = Page::Checkout {
+            plan,
+            payment,
+            confirmation: Confirmation::Ready,
+        };
+    }
+
+    pub const fn return_to_checkout(&mut self, default_payment: Payment) -> bool {
+        let Page::Enabled { plan, payment } = self.page else {
+            return false;
+        };
+        let payment = match payment {
+            Some(payment) => payment,
+            None => default_payment,
+        };
+        self.open_checkout(plan, payment);
+        true
+    }
+
     pub fn enable(&mut self, plan: Plan, payment: Payment, now: SystemTime) -> Activation {
         let activation = Activation::extend(self.activation, plan, payment, now);
         self.install(activation)
