@@ -16,7 +16,6 @@ import (
 	"github.com/windshare/windshare/engine/internal/configjson"
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayprofile"
-	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
 const (
@@ -177,24 +176,17 @@ func (config Config) validateFields() error {
 			return configDiagnosticError{detail: err.Error(), cause: err}
 		}
 	}
-	if config.Profiles == nil || len(config.Profiles) > MaximumProfiles ||
-		len(config.ActiveRelays) > relayset.MaximumEndpoints {
+	if config.Profiles == nil || len(config.Profiles) > MaximumProfiles {
 		return ErrConfig
+	}
+	if len(config.ActiveRelays) > relayset.MaximumEndpoints {
+		return tooManyActiveRelaysError()
 	}
 	saved := map[string]bool{}
 	for index, profile := range config.Profiles {
-		endpoint, err := v2.NormalizeRelayEndpoint(profile.PublicURL)
+		endpoint, err := validateRelayAddress(profile.PublicURL)
 		if err != nil {
-			addrErr := relayAddressError{cause: err}
-			reason, reasonArg := addrErr.structuredReason()
-			field := fmt.Sprintf("profiles[%d].url", index)
-			return configDiagnosticError{
-				detail:    fmt.Sprintf("%s: %s", field, addrErr.Error()),
-				field:     field,
-				reason:    reason,
-				reasonArg: reasonArg,
-				cause:     addrErr,
-			}
+			return invalidRelayFieldError(fmt.Sprintf("profiles[%d].url", index), err)
 		}
 		for _, page := range []string{profile.ConsoleURL, profile.OfferedFrontend} {
 			if page != "" && ValidateFrontURL(page) != nil {
@@ -208,22 +200,16 @@ func (config Config) validateFields() error {
 		saved[endpoint.DialURL] = true
 	}
 	if _, err := relayprofile.PublicURLs(config.Profiles); err != nil {
+		if errors.Is(err, ErrDuplicateRelayIdentity) {
+			return duplicateRelayIdentityError()
+		}
 		return ErrConfig
 	}
 	seen := map[string]bool{}
 	for index, address := range config.ActiveRelays {
-		endpoint, err := v2.NormalizeRelayEndpoint(address)
+		endpoint, err := validateRelayAddress(address)
 		if err != nil {
-			addrErr := relayAddressError{cause: err}
-			reason, reasonArg := addrErr.structuredReason()
-			field := fmt.Sprintf("active_relays[%d]", index)
-			return configDiagnosticError{
-				detail:    fmt.Sprintf("%s: %s", field, addrErr.Error()),
-				field:     field,
-				reason:    reason,
-				reasonArg: reasonArg,
-				cause:     addrErr,
-			}
+			return invalidRelayFieldError(fmt.Sprintf("active_relays[%d]", index), err)
 		}
 		if !saved[endpoint.DialURL] || seen[endpoint.DialURL] {
 			return ErrConfig
@@ -231,6 +217,21 @@ func (config Config) validateFields() error {
 		seen[endpoint.DialURL] = true
 	}
 	return nil
+}
+
+func invalidRelayFieldError(field string, err error) error {
+	addrErr, ok := errors.AsType[relayAddressError](err)
+	if !ok {
+		addrErr = relayAddressError{cause: err}
+	}
+	reason, reasonArg := addrErr.structuredReason()
+	return configDiagnosticError{
+		detail:    fmt.Sprintf("%s: %s", field, addrErr.Error()),
+		field:     field,
+		reason:    reason,
+		reasonArg: reasonArg,
+		cause:     addrErr,
+	}
 }
 
 // FileStore is injectable so applications never read another caller's configuration implicitly.

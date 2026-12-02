@@ -113,16 +113,27 @@ func (app *App) relayPreferences(ctx context.Context, args []string) int {
 	// Selected mode excludes the built-in network, so without an enabled relay
 	// every later share would stop before publishing a link.
 	if view.Mode == relayconfig.Selected && !view.HasEnabledRelay() {
-		app.writeCompleteLine("%s", selectedModeNoEnabledRelayWarning(len(view.Relays) > 0))
+		app.writeCompleteLine("%s", selectedModeNoEnabledRelayWarning(view.Relays))
 	}
 	return ExitOK
 }
 
-func selectedModeNoEnabledRelayWarning(hasSavedRelays bool) string {
-	if !hasSavedRelays {
+func selectedModeNoEnabledRelayWarning(relays []relayconfig.RelayView) string {
+	if len(relays) == 0 {
 		return "No relay is saved, so shares cannot start in selected mode. Run " +
 			command.Name + " relay add <url> or " + command.Name + " relay mode automatic."
 	}
+	target := "<url>"
+	if len(relays) == 1 {
+		target = relayURLCommandArg(relays[0].URL)
+	}
 	return "No saved relay is enabled, so shares cannot start in selected mode. Run " +
-		command.Name + " relay enable <url>, " + command.Name + " relay add <url>, or " + command.Name + " relay mode automatic."
+		command.Name + " relay enable " + target + ", " + command.Name + " relay add <url>, or " + command.Name + " relay mode automatic."
+}
+
+func relayURLCommandArg(raw string) string {
+	if formatted, ok := formatShellPath(raw, hostShellIsWindows()); ok {
+		return formatted
+	}
+	return "<url>"
 }

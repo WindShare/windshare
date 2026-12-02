@@ -14,7 +14,7 @@ import (
 )
 
 func TestShareWithoutConfiguredCandidatesIsUsageFailure(t *testing.T) {
-	disabled := []relayprofile.Candidate{{PublicURL: "https://own.example", AccessKey: "private-access-key"}}
+	disabled := []relayprofile.Candidate{{PublicURL: "https://own.example?token=private-query-token", AccessKey: "private-access-key"}}
 	// Saved relay settings are repaired with relay add or enable: config import
 	// replaces credentials, relay mode, and preferences those commands saved.
 	for _, test := range []struct {
@@ -40,22 +40,22 @@ func TestShareWithoutConfiguredCandidatesIsUsageFailure(t *testing.T) {
 		{
 			name:           "saved policy with only disabled relays",
 			saved:          relayconfig.Config{ConfiguredOnly: true, Profiles: disabled},
-			mustContain:    []string{"relay mode is selected", "no saved relay is enabled", "wind relay enable <url>", "wind relay mode automatic", "--relay"},
-			mustNotContain: []string{"config import", "private-access-key"},
+			mustContain:    []string{"relay mode is selected", "no saved relay is enabled", "wind relay list", "wind relay enable <url>", "wind relay mode automatic", "--relay"},
+			mustNotContain: []string{"config import", "private-access-key", "private-query-token"},
 		},
 		{
 			name:           "command policy with only disabled relays",
 			saved:          relayconfig.Config{Profiles: disabled},
 			args:           []string{"--configured-relays-only"},
-			mustContain:    []string{"--configured-relays-only", "no saved relay is enabled", "wind relay enable <url>", "--relay"},
-			mustNotContain: []string{"config import", "wind relay mode automatic", "private-access-key"},
+			mustContain:    []string{"--configured-relays-only", "no saved relay is enabled", "wind relay list", "wind relay enable <url>", "--relay"},
+			mustNotContain: []string{"config import", "wind relay mode automatic", "private-access-key", "private-query-token"},
 		},
 		{
 			name:           "saved and command policy with only disabled relays",
 			saved:          relayconfig.Config{ConfiguredOnly: true, Profiles: disabled},
 			args:           []string{"--configured-relays-only"},
-			mustContain:    []string{"relay mode is selected", "--configured-relays-only", "no saved relay is enabled", "wind relay enable <url>", "--relay"},
-			mustNotContain: []string{"config import", "wind relay mode automatic", "private-access-key"},
+			mustContain:    []string{"relay mode is selected", "--configured-relays-only", "no saved relay is enabled", "wind relay list", "wind relay enable <url>", "--relay"},
+			mustNotContain: []string{"config import", "wind relay mode automatic", "private-access-key", "private-query-token"},
 		},
 		{
 			name:           "saved and command policy without saved relays",
@@ -71,26 +71,26 @@ func TestShareWithoutConfiguredCandidatesIsUsageFailure(t *testing.T) {
 			saved:          relayconfig.Config{Profiles: disabled},
 			args:           []string{"--relay", "http://a.example?x=1", "--relay", "http://a.example?x=2"},
 			mustContain:    []string{"same relay identity"},
-			mustNotContain: []string{"config import", "pass --relay", "wind relay enable", "wind relay add"},
+			mustNotContain: []string{"config import", "invalid sharing configuration", "pass --relay", "wind relay enable", "wind relay add"},
 		},
 		{
 			name:           "rejected duplicate relay override in selected mode",
 			saved:          relayconfig.Config{ConfiguredOnly: true, Profiles: disabled},
 			args:           []string{"--configured-relays-only", "--relay", "http://a.example?x=1", "--relay", "http://a.example?x=2"},
 			mustContain:    []string{"same relay identity"},
-			mustNotContain: []string{"config import", "pass --relay", "wind relay enable", "wind relay add"},
+			mustNotContain: []string{"config import", "invalid sharing configuration", "pass --relay", "wind relay enable", "wind relay add"},
 		},
 		{
 			name:           "rejected reserved share_id query override",
 			saved:          relayconfig.Config{ConfiguredOnly: true, Profiles: disabled},
 			args:           []string{"--relay", "https://a.example?share_id=1"},
-			mustContain:    []string{"share_id"},
+			mustContain:    []string{"invalid relay URL", "share_id"},
 			mustNotContain: []string{"config import", "pass --relay", "wind relay enable", "wind relay add"},
 		},
 		{
 			name:           "invalid active relay is not misclassified as missing saved relays",
 			saved:          relayconfig.Config{ConfiguredOnly: true, ActiveRelays: []string{"https://a.example?share_id=1"}},
-			mustContain:    []string{"share_id"},
+			mustContain:    []string{"invalid relay URL", "share_id"},
 			mustNotContain: []string{"config import", "no relay is saved", "wind relay add"},
 		},
 	} {

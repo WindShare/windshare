@@ -631,6 +631,18 @@ fn structured_share_failure_and_omissions_wire_contract_deserializes() {
             "storage_unavailable",
             crate::ConfigFailureReason::StorageUnavailable,
         ),
+        (
+            "relay_reserved_query",
+            crate::ConfigFailureReason::RelayReservedQuery,
+        ),
+        (
+            "duplicate_relay_identity",
+            crate::ConfigFailureReason::DuplicateRelayIdentity,
+        ),
+        (
+            "too_many_active_relays",
+            crate::ConfigFailureReason::TooManyActiveRelays,
+        ),
     ] {
         let parsed: crate::ConfigFailure = serde_json::from_value(serde_json::json!({
             "operation": "load",

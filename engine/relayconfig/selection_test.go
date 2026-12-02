@@ -3,6 +3,7 @@ package relayconfig
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -48,41 +49,135 @@ func TestShareIntentAndSelectRelaysClassifySelectionErrors(t *testing.T) {
 		tooMany[i] = fmt.Sprintf("https://relay-%d.example", i)
 	}
 	for _, test := range []struct {
-		name     string
-		config   Config
-		override []string
-		want     error
+		name         string
+		config       Config
+		override     []string
+		want         error
+		wantRelayURL bool
+		wantConfig   bool
+		wantKind     FailureKind
+		wantReason   FailureReason
 	}{
 		{
-			name:     "duplicate relay identity across query overrides",
-			override: []string{"http://a.example?x=1", "http://a.example?x=2"},
-			want:     ErrDuplicateRelayIdentity,
+			name:       "duplicate relay identity across query overrides",
+			override:   []string{"http://a.example?x=1", "http://a.example?x=2"},
+			want:       ErrDuplicateRelayIdentity,
+			wantConfig: true,
+			wantKind:   FailureInvalidContent,
+			wantReason: ReasonDuplicateRelayIdentity,
 		},
 		{
-			name:     "reserved share_id query parameter",
-			override: []string{"https://a.example?share_id=1"},
-			want:     ErrReservedRelayQuery,
+			name:         "reserved share_id query parameter",
+			override:     []string{"https://a.example?share_id=1"},
+			want:         ErrReservedRelayQuery,
+			wantRelayURL: true,
+			wantKind:     FailureInvalidRelay,
+			wantReason:   ReasonRelayReservedQuery,
 		},
 		{
-			name:     "more than maximum endpoints",
-			override: tooMany,
-			want:     ErrTooManyRelays,
+			name:       "more than maximum endpoints",
+			override:   tooMany,
+			want:       ErrTooManyRelays,
+			wantConfig: true,
+			wantKind:   FailureInvalidContent,
+			wantReason: ReasonTooManyActiveRelays,
 		},
 		{
-			name:   "invalid active relay is not misclassified as missing candidates",
-			config: Config{ConfiguredOnly: true, ActiveRelays: []string{"https://a.example?share_id=1"}},
-			want:   ErrReservedRelayQuery,
+			name:         "invalid active relay is not misclassified as missing candidates",
+			config:       Config{ConfiguredOnly: true, ActiveRelays: []string{"https://a.example?share_id=1"}},
+			want:         ErrReservedRelayQuery,
+			wantRelayURL: true,
+			wantKind:     FailureInvalidRelay,
+			wantReason:   ReasonRelayReservedQuery,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := ShareIntent(test.config, test.override)
-			if !errors.Is(err, ErrConfig) || !errors.Is(err, test.want) ||
-				errors.Is(err, ErrRelayURL) || errors.Is(err, relayprofile.ErrCandidatesRequired) {
-				t.Fatalf("ShareIntent error = %v, want ErrConfig + %v", err, test.want)
+			if !errors.Is(err, test.want) ||
+				errors.Is(err, ErrConfig) != test.wantConfig ||
+				errors.Is(err, ErrRelayURL) != test.wantRelayURL ||
+				errors.Is(err, relayprofile.ErrCandidatesRequired) {
+				t.Fatalf("ShareIntent error = %v, want %v (ErrConfig=%v ErrRelayURL=%v)", err, test.want, test.wantConfig, test.wantRelayURL)
+			}
+			desc, ok := DescribeError(err)
+			if !ok || !IsUsageError(err) || desc.Kind != test.wantKind || desc.Detail().Reason != test.wantReason {
+				t.Fatalf("DescribeError(%v) = (%+v, %v), want kind=%q reason=%q", err, desc, ok, test.wantKind, test.wantReason)
+			}
+			if _, ok := ValidationDiagnostic(err); !ok {
+				t.Fatalf("ValidationDiagnostic(%v) lost diagnostic detail", err)
 			}
 		})
 	}
 	if _, err := SelectRelays(Config{}, nil); !errors.Is(err, ErrConfig) || !errors.Is(err, relayprofile.ErrCandidatesRequired) || errors.Is(err, ErrRelayURL) {
 		t.Fatalf("SelectRelays empty error = %v, want ErrConfig + ErrCandidatesRequired", err)
+	}
+}
+
+func TestDecodeAndReplaceIdentityUnifyRelayValidationDiagnostics(t *testing.T) {
+	tooManyProfiles := make([]string, relayprofile.MaximumEndpoints+1)
+	tooManyActive := make([]string, relayprofile.MaximumEndpoints+1)
+	for i := range tooManyProfiles {
+		url := fmt.Sprintf("https://relay-%d.example", i)
+		tooManyProfiles[i] = fmt.Sprintf(`{"url":%q}`, url)
+		tooManyActive[i] = fmt.Sprintf("%q", url)
+	}
+	for _, test := range []struct {
+		name       string
+		document   string
+		want       error
+		wantRelay  bool
+		wantKind   FailureKind
+		wantField  string
+		wantReason FailureReason
+		wantText   string
+	}{
+		{
+			name:       "reserved share_id query in profile",
+			document:   `{"profiles":[{"url":"https://a.example?share_id=1"}]}`,
+			want:       ErrReservedRelayQuery,
+			wantRelay:  true,
+			wantKind:   FailureInvalidRelay,
+			wantField:  "profiles[0].url",
+			wantReason: ReasonRelayReservedQuery,
+			wantText:   `profiles[0].url: invalid relay URL: cannot include reserved "share_id" query parameter`,
+		},
+		{
+			name:       "duplicate relay identity across query profiles",
+			document:   `{"profiles":[{"url":"https://a.example?x=1"},{"url":"https://a.example?x=2"}]}`,
+			want:       ErrDuplicateRelayIdentity,
+			wantKind:   FailureInvalidContent,
+			wantReason: ReasonDuplicateRelayIdentity,
+			wantText:   ErrDuplicateRelayIdentity.Error(),
+		},
+		{
+			name:       "too many active relays",
+			document:   `{"profiles":[` + strings.Join(tooManyProfiles, ",") + `],"active_relays":[` + strings.Join(tooManyActive, ",") + `]}`,
+			want:       ErrTooManyRelays,
+			wantKind:   FailureInvalidContent,
+			wantReason: ReasonTooManyActiveRelays,
+			wantText:   ErrTooManyRelays.Error(),
+		},
+	} {
+		t.Run("decode/"+test.name, func(t *testing.T) {
+			_, err := Decode(strings.NewReader(test.document))
+			if !errors.Is(err, ErrConfig) || !errors.Is(err, test.want) || errors.Is(err, ErrRelayURL) != test.wantRelay {
+				t.Fatalf("Decode error = %v, want ErrConfig + %v (ErrRelayURL=%v)", err, test.want, test.wantRelay)
+			}
+			desc, ok := DescribeError(err)
+			if !ok || !IsUsageError(err) || desc.Kind != test.wantKind || desc.Detail().Field != test.wantField || desc.Detail().Reason != test.wantReason {
+				t.Fatalf("DescribeError = (%+v, %v), want kind=%q field=%q reason=%q", desc, ok, test.wantKind, test.wantField, test.wantReason)
+			}
+			if diag, ok := ValidationDiagnostic(err); !ok || !strings.Contains(diag, test.wantText) {
+				t.Fatalf("ValidationDiagnostic = (%q, %v), want %q", diag, ok, test.wantText)
+			}
+		})
+	}
+
+	base := Config{Profiles: []relayprofile.Candidate{{PublicURL: "https://a.example?x=1"}}}
+	if _, err := base.ReplaceIdentity(relayprofile.Candidate{PublicURL: "https://a.example?share_id=1"}); !errors.Is(err, ErrRelayURL) || !errors.Is(err, ErrReservedRelayQuery) || !IsUsageError(err) || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("ReplaceIdentity reserved query = %v", err)
+	}
+	if _, err := base.ReplaceIdentity(relayprofile.Candidate{PublicURL: "https://a.example?x=2"}); !errors.Is(err, ErrConfig) || !errors.Is(err, ErrDuplicateRelayIdentity) || !IsUsageError(err) || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("ReplaceIdentity duplicate identity = %v", err)
 	}
 }

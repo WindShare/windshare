@@ -35,7 +35,7 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 			return nil
 		}
 		if len(relayURLs) >= relayprofile.MaximumEndpoints {
-			return command.OptionError("too many --relay endpoints")
+			return command.OptionError(relayconfig.ErrTooManyRelays.Error())
 		}
 		relayURLs = append(relayURLs, value)
 		return nil
@@ -108,11 +108,12 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 
 func shareRelaySelectionFailure(err error, saved relayconfig.Config, configuredOnlyFlag bool) string {
 	switch {
-	case errors.Is(err, relayconfig.ErrRelayURL),
-		errors.Is(err, relayconfig.ErrDuplicateRelayIdentity),
-		errors.Is(err, relayconfig.ErrReservedRelayQuery),
-		errors.Is(err, relayconfig.ErrTooManyRelays):
-		return err.Error()
+	case errors.Is(err, relayconfig.ErrRelayURL):
+		return relayconfig.SafeValidationMessage(err)
+	case errors.Is(err, relayconfig.ErrDuplicateRelayIdentity):
+		return relayconfig.ErrDuplicateRelayIdentity.Error()
+	case errors.Is(err, relayconfig.ErrTooManyRelays):
+		return relayconfig.ErrTooManyRelays.Error()
 	case errors.Is(err, relayprofile.ErrCandidatesRequired):
 		return missingRelayCandidatesGuidance(saved, configuredOnlyFlag)
 	default:
@@ -141,7 +142,7 @@ func missingRelayCandidatesGuidance(saved relayconfig.Config, configuredOnlyFlag
 	if len(saved.Profiles) == 0 {
 		return policy + ", but no relay is saved; add one with " + command.Name + " relay add <url>" + alternatives
 	}
-	return policy + ", but no saved relay is enabled; enable one with " + command.Name + " relay enable <url>" + alternatives
+	return policy + ", but no saved relay is enabled; check " + command.Name + " relay list and enable one with " + command.Name + " relay enable <url>" + alternatives
 }
 
 var errBlockSizeNotDecimal = errors.New("must be a decimal integer")

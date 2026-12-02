@@ -621,7 +621,7 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 		t.Fatalf("selected-mode community on missing confirmation: %q", stderr.String())
 	}
 	// Re-adding an already disabled relay in selected mode keeps it disabled and
-	// warns immediately that shares still have no enabled relay.
+	// warns immediately with the saved relay's concrete enable command.
 	if code := app.Run(t.Context(), []string{"relay", "disable", relayURL}); code != ExitOK {
 		t.Fatalf("relay disable exit=%d stderr=%q", code, stderr.String())
 	}
@@ -630,13 +630,15 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 		t.Fatalf("re-add disabled relay exit=%d stderr=%q", code, stderr.String())
 	}
 	if !strings.Contains(stderr.String(), "Relay saved: "+relayURL+" (disabled)") ||
-		!strings.Contains(stderr.String(), "wind relay enable <url>") {
-		t.Fatalf("re-adding disabled relay in selected mode did not warn: %q", stderr.String())
+		!strings.Contains(stderr.String(), "wind relay enable "+relayURL) ||
+		strings.Contains(stderr.String(), "wind relay add") {
+		t.Fatalf("re-adding disabled relay in selected mode did not warn cleanly: %q", stderr.String())
 	}
 }
 
 func TestRelayPreferencesWarnWhenSelectedModeHasNoEnabledRelay(t *testing.T) {
 	const relayURL = "https://own.example"
+	const secondRelayURL = "https://backup.example"
 	app, _, stderr := newRelayTestApp(t, nil)
 	store := app.engineConfig.RelaySetup.Store
 	if _, err := store.Update(t.Context(), func(snapshot *relaysetup.Snapshot) error {
@@ -657,11 +659,11 @@ func TestRelayPreferencesWarnWhenSelectedModeHasNoEnabledRelay(t *testing.T) {
 		},
 		{
 			args:        []string{"relay", "disable", relayURL},
-			mustContain: []string{"shares cannot start in selected mode", "wind relay enable <url>", "wind relay add <url>", "wind relay mode automatic"},
+			mustContain: []string{"shares cannot start in selected mode", "wind relay enable " + relayURL, "wind relay add <url>", "wind relay mode automatic"},
 		},
 		{
 			args:        []string{"relay", "list"},
-			mustContain: []string{"shares cannot start in selected mode", "wind relay enable <url>", "wind relay add <url>", "wind relay mode automatic"},
+			mustContain: []string{"shares cannot start in selected mode", "wind relay enable " + relayURL, "wind relay add <url>", "wind relay mode automatic"},
 		},
 		{
 			args:           []string{"relay", "mode", "automatic"},
@@ -669,7 +671,7 @@ func TestRelayPreferencesWarnWhenSelectedModeHasNoEnabledRelay(t *testing.T) {
 		},
 		{
 			args:        []string{"relay", "mode", "selected"},
-			mustContain: []string{"shares cannot start in selected mode", "wind relay enable <url>", "wind relay add <url>", "wind relay mode automatic"},
+			mustContain: []string{"shares cannot start in selected mode", "wind relay enable " + relayURL, "wind relay add <url>", "wind relay mode automatic"},
 		},
 		{
 			args:           []string{"relay", "enable", relayURL},
@@ -701,6 +703,54 @@ func TestRelayPreferencesWarnWhenSelectedModeHasNoEnabledRelay(t *testing.T) {
 				t.Errorf("%v stderr %q unexpectedly contained %q", step.args, output, forbid)
 			}
 		}
+	}
+
+	// Multiple disabled saved relays use <url> because all saved addresses are listed above.
+	if _, err := store.Update(t.Context(), func(snapshot *relaysetup.Snapshot) error {
+		snapshot.Config.Profiles = []relayprofile.Candidate{{PublicURL: relayURL}, {PublicURL: secondRelayURL}}
+		snapshot.Config.ActiveRelays = nil
+		snapshot.Config.ConfiguredOnly = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	if code := app.Run(t.Context(), []string{"relay", "list"}); code != ExitOK {
+		t.Fatalf("relay list(two disabled) exit=%d stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "wind relay enable <url>") {
+		t.Fatalf("two disabled relays should use <url> placeholder: %q", stderr.String())
+	}
+}
+
+func TestRelayAddManualKeyRejectsReservedQueryAndDuplicateIdentityAsUsageError(t *testing.T) {
+	app, _, stderr := newRelayTestApp(t, nil)
+	store := app.engineConfig.RelaySetup.Store
+	if _, err := store.Update(t.Context(), func(snapshot *relaysetup.Snapshot) error {
+		snapshot.Config.Profiles = []relayprofile.Candidate{{PublicURL: "https://own.example?x=1"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name string
+		url  string
+		want string
+	}{
+		{name: "reserved share_id query", url: "https://own.example?share_id=1", want: "share_id"},
+		{name: "duplicate relay identity", url: "https://own.example?x=2", want: "same relay identity"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stderr.Reset()
+			code := app.Run(t.Context(), []string{"relay", "add", test.url, "--access-key", "wsak_test_key"})
+			output := stderr.String()
+			if code != ExitUsage {
+				t.Fatalf("exit=%d, want ExitUsage; stderr=%q", code, output)
+			}
+			if !strings.Contains(output, test.want) || strings.Contains(output, "invalid sender relay candidate") || strings.Count(strings.TrimSpace(output), "\n") != 0 {
+				t.Fatalf("stderr = %q, want single-line diagnostic containing %q", output, test.want)
+			}
+		})
 	}
 }
 

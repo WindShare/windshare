@@ -109,6 +109,9 @@ func (c Config) RefreshMetadata(p relayprofile.Candidate) (Config, error) {
 func (c Config) CommunityEnabled() bool { return c.CommunityNodes == nil || *c.CommunityNodes }
 
 func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
+	if _, err := validateRelayAddress(p.PublicURL); err != nil {
+		return Config{}, err
+	}
 	if err := p.Validate(); err != nil {
 		return Config{}, err
 	}
