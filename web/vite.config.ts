@@ -16,6 +16,7 @@ const LOCAL_RELAY_PROXY_TARGET = 'http://127.0.0.1:8484'
 const RELAY_WEBSOCKET_PATH = '/v2/ws'
 const RELAY_HEALTH_PATH = '/healthz'
 const RELAY_DISCOVERY_PATH_PATTERN = '^/\\.well-known/windshare$'
+const THIRD_PARTY_LICENSES_FILE = 'third-party-licenses.txt'
 
 interface PackageMetadata {
   readonly version: string
@@ -44,6 +45,9 @@ export default defineConfig(({ command, mode }) => {
       __WIND_OFFICIAL_DOWNLOADS__: JSON.stringify(officialDownloads),
     },
     plugins: [react(), networkAssets(), releaseInstallerAssets(officialDownloads, installerDownloadBase)],
+    build: {
+      license: { fileName: THIRD_PARTY_LICENSES_FILE },
+    },
     ...(mode === LOCAL_DEVELOPMENT_MODE
       ? {
           server: {
