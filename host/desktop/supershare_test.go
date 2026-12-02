@@ -73,6 +73,34 @@ func TestRedemptionReceiptsAreIndependentOfAccountAndConnection(t *testing.T) {
 	}
 }
 
+func TestRedemptionCopiesCallerInputBeforeAsyncRun(t *testing.T) {
+	request := redemptionRequest()
+	wantCode := request.SuperShare.Code
+	wantKey := request.SuperShare.IdempotencyKey
+	release := make(chan struct{})
+	var gotCode, gotKey string
+	app := newApplication("session", dependencies{
+		close: func(context.Context) error { return nil },
+		log:   func(string, any) {},
+		redemption: redeemFunc(func(ctx context.Context, code, key string) (supershare.Plan, error) {
+			<-release
+			gotCode, gotKey = code, key
+			return supershare.Month, nil
+		}),
+	})
+	defer app.close()
+	if reply := app.execute(request); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	request.SuperShare.Code = "mutated-after-submit"
+	request.SuperShare.IdempotencyKey = strings.Repeat("b", 32)
+	close(release)
+	app.work.Wait()
+	if gotCode != wantCode || gotKey != wantKey {
+		t.Fatalf("got (%q, %q), want (%q, %q)", gotCode, gotKey, wantCode, wantKey)
+	}
+}
+
 func TestCloseCancelsRedemption(t *testing.T) {
 	started := make(chan struct{})
 	app := newApplication("session", dependencies{

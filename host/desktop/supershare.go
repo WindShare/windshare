@@ -12,8 +12,9 @@ import (
 	"github.com/windshare/windshare/engine/supershare"
 )
 
-type redemptionService interface {
-	Redeem(context.Context, string, string) (supershare.Plan, error)
+// RedemptionService redeems SuperShare codes for the desktop host.
+type RedemptionService interface {
+	Redeem(ctx context.Context, code, idempotencyKey string) (supershare.Plan, error)
 }
 
 type SuperShareInput struct {
@@ -72,8 +73,9 @@ func (a *Application) redeemSuperShare(request Request) error {
 		sequence: seq, digest: digest,
 		view: &SuperShareRedemption{OperationID: request.OperationID, State: redemptionRunning},
 	}
+	input := *in
 	a.work.Go(func() {
-		outcome := a.runRedemption(request.OperationID, in)
+		outcome := a.runRedemption(request.OperationID, input)
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		a.redemption.view = &outcome.view
@@ -109,7 +111,7 @@ type redemptionOutcome struct {
 	attempts    int
 }
 
-func (a *Application) runRedemption(id string, input *SuperShareInput) redemptionOutcome {
+func (a *Application) runRedemption(id string, input SuperShareInput) redemptionOutcome {
 	outcome := redemptionOutcome{
 		view: SuperShareRedemption{OperationID: id, State: redemptionUnavailable},
 	}

@@ -48,7 +48,7 @@ type dependencies struct {
 	defaultFrontend       string
 	networkUnavailability func() *engine.NetworkUnavailableError
 	accounts              accountService
-	redemption            redemptionService
+	redemption            RedemptionService
 	start                 func(context.Context, engine.ShareRequest) (shareTask, error)
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)

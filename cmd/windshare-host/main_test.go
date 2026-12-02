@@ -9,7 +9,11 @@ import (
 	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/supershare"
+	"github.com/windshare/windshare/host/desktop"
 )
+
+var _ desktop.RedemptionService = (*supershare.Client)(nil)
 
 func TestABIValuesAndHostOwnership(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())

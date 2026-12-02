@@ -44,10 +44,11 @@ type Host struct {
 	closeErr       error
 }
 
-// Start boots the desktop host with an explicit network configuration.
+// Start boots the desktop host with an explicit network configuration and
+// optional SuperShare redemption service.
 // Built-in release wiring belongs at the process entry point; a nil network
 // leaves the host running without compiled-in network infrastructure.
-func Start(network *networkconfig.Config, redemption redemptionService) (*Host, error) {
+func Start(network *networkconfig.Config, redemption RedemptionService) (*Host, error) {
 	var entropy [identityBytes]byte
 	if _, err := rand.Read(entropy[:]); err != nil {
 		return nil, err

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -138,14 +139,20 @@ func (c *Client) Redeem(ctx context.Context, code, key string) (Plan, error) {
 	if len(body) > maxRequestBytes {
 		return "", ErrInvalidCode
 	}
-	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
+	// Automatic retries are only safe when an idempotency key prevents double
+	// consumption or exhausting a single-use code after an ambiguous failure.
+	limit, budget := maxAttempts, totalTimeout
+	if key == "" {
+		limit, budget = 1, attemptTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	for attempt := range maxAttempts {
+	for attempt := range limit {
 		attemptCtx, end := context.WithTimeout(ctx, attemptTimeout)
 		plan, retry, err := c.attempt(attemptCtx, body, key)
 		end()
 		attempts := attempt + 1
-		if retry == retryNone || attempt == maxAttempts-1 || ctx.Err() != nil {
+		if retry == retryNone || attempt == limit-1 || ctx.Err() != nil {
 			return plan, withAttempts(err, attempts)
 		}
 		if retry == retryAfterBackoff && !waitBackoff(ctx, serverRetryBackoff) {
@@ -160,7 +167,7 @@ func (c *Client) Redeem(ctx context.Context, code, key string) (Plan, error) {
 			}
 		}
 	}
-	return "", &UnavailableError{Reason: ReasonNetwork, Attempts: maxAttempts}
+	return "", &UnavailableError{Reason: ReasonNetwork, Attempts: limit}
 }
 
 func (c *Client) attempt(ctx context.Context, body []byte, key string) (Plan, retryMode, error) {
@@ -169,7 +176,9 @@ func (c *Client) attempt(ctx context.Context, body []byte, key string) (Plan, re
 		return "", retryNone, &UnavailableError{Reason: ReasonRequestBuild}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Idempotency-Key", key)
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
 	res, err := c.http.Do(req)
 	if err != nil {
 		return "", timeoutRetry(ctx, err), &UnavailableError{Reason: classifyTransportError(ctx, err)}
@@ -332,13 +341,17 @@ func waitBackoff(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
+// Unparseable, past, or out-of-range Retry-After values return 0 so callers
+// fall back to generic rate-limit guidance instead of an unreasonable countdown.
 func retryAfter(raw string, now time.Time) uint32 {
+	raw = strings.TrimSpace(raw)
 	if n, err := strconv.ParseUint(raw, 10, 32); err == nil {
 		return uint32(n)
 	}
 	if date, err := http.ParseTime(raw); err == nil && date.After(now) {
-		seconds := date.Unix() - now.Unix()
-		return uint32(min(seconds, 1<<32-1))
+		if seconds := date.Unix() - now.Unix(); seconds <= math.MaxUint32 {
+			return uint32(seconds)
+		}
 	}
 	return 0
 }

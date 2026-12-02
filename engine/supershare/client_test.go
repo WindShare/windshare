@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -323,9 +324,90 @@ func TestResponseMapping(t *testing.T) {
 			t.Fatalf("status=%d plan=%v err=%v", tc.status, plan, err)
 		}
 	}
-	now := time.Now().UTC()
-	if retryAfter(now.Add(time.Minute).Format(http.TimeFormat), now) != 60 || retryAfter("-1", now) != 0 {
-		t.Fatal("invalid retry timing")
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	maxDate := now.Add(time.Duration(math.MaxUint32) * time.Second).Format(http.TimeFormat)
+	overflowDate := now.Add((time.Duration(math.MaxUint32) + 1) * time.Second).Format(http.TimeFormat)
+	for _, tc := range []struct {
+		raw  string
+		want uint32
+	}{
+		{" 19 ", 19},
+		{now.Add(time.Minute).Format(http.TimeFormat), 60},
+		{"4294967295", math.MaxUint32},
+		{"4294967296", 0},
+		{maxDate, math.MaxUint32},
+		{overflowDate, 0},
+		{now.Add(-time.Second).Format(http.TimeFormat), 0},
+		{"-1", 0},
+	} {
+		if got := retryAfter(tc.raw, now); got != tc.want {
+			t.Fatalf("retryAfter(%q) = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestEmptyIdempotencyKeyOmitsHeaderAndSkipsRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rt         transport
+		wantPlan   Plan
+		wantReason UnavailableReason
+		wantStatus int
+	}{
+		{
+			name: "omits header on success",
+			rt: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"plan":"month"}`))}, nil
+			},
+			wantPlan: Month,
+		},
+		{
+			name: "does not retry 503 without idempotency key",
+			rt: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+			},
+			wantReason: ReasonHTTPStatus,
+			wantStatus: http.StatusServiceUnavailable,
+		},
+		{
+			name: "does not retry timeout without idempotency key",
+			rt: func(*http.Request) (*http.Response, error) {
+				return nil, context.DeadlineExceeded
+			},
+			wantReason: ReasonTimeout,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				calls := 0
+				client, err := NewClient("https://donate.example", transport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if _, present := r.Header["Idempotency-Key"]; present {
+						t.Fatalf("unexpected Idempotency-Key header: %q", r.Header.Values("Idempotency-Key"))
+					}
+					return tc.rt(r)
+				}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan, err := client.Redeem(t.Context(), "example", "")
+				if calls != 1 || time.Since(start) != 0 {
+					t.Fatalf("calls=%d elapsed=%v, want 1 call with no backoff", calls, time.Since(start))
+				}
+				if tc.wantPlan != "" {
+					if err != nil || plan != tc.wantPlan {
+						t.Fatalf("plan=%q err=%v", plan, err)
+					}
+					return
+				}
+				got, ok := errors.AsType[*UnavailableError](err)
+				want := UnavailableError{Reason: tc.wantReason, HTTPStatus: tc.wantStatus, Attempts: 1}
+				if !ok || *got != want {
+					t.Fatalf("err=%v want %+v", err, want)
+				}
+			})
+		})
 	}
 }
 
