@@ -90,6 +90,7 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 		a.writeCompleteLine("share: %s", err)
 		return shareRequest{}, requestParseUsageFailure
 	}
+	savedSelectedMode := saved.ConfiguredOnly
 	if *configuredOnly {
 		saved.ConfiguredOnly = true
 	}
@@ -98,7 +99,7 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 		if errors.Is(err, relayconfig.ErrRelayURL) {
 			a.writeCompleteLine("share: %s", err)
 		} else {
-			a.writeCompleteLine("share: %s", humanoutput.ConfigureRelaysGuidance)
+			a.writeCompleteLine("share: %s", missingRelayCandidatesGuidance(saved, savedSelectedMode))
 		}
 		return shareRequest{}, requestParseUsageFailure
 	}
@@ -108,6 +109,23 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 		chunkSize: blockSize, observation: observation,
 	}, requestParseReady
 }
+
+// missingRelayCandidatesGuidance points at the setting that actually blocks the
+// share. Saved but disabled relays need enabling, not a config import that
+// would replace every saved credential and preference.
+func missingRelayCandidatesGuidance(saved relayconfig.Config, savedSelectedMode bool) string {
+	if len(saved.Profiles) == 0 || len(saved.ActiveRelays) != 0 {
+		return humanoutput.ConfigureRelaysGuidance
+	}
+	if savedSelectedMode {
+		return "relay mode is selected, but no saved relay is enabled; " + enableSavedRelayGuidance +
+			", run wind relay mode automatic, or pass --relay for this share"
+	}
+	return "--configured-relays-only uses only enabled saved relays, and none is enabled; " + enableSavedRelayGuidance +
+		", or pass --relay for this share"
+}
+
+const enableSavedRelayGuidance = "enable one with wind relay enable <url> (wind relay list shows saved relays)"
 
 var errBlockSizeNotDecimal = errors.New("must be a decimal integer")
 

@@ -10,16 +10,26 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/relayprofile"
 )
 
 func TestShareWithoutConfiguredCandidatesIsUsageFailure(t *testing.T) {
+	disabled := []relayprofile.Candidate{{PublicURL: "https://own.example", AccessKey: "private-access-key"}}
+	const importGuidance = "share: configure relay candidates with wind config import <file|->, or pass --relay for this share\n"
 	for _, test := range []struct {
 		name  string
 		saved relayconfig.Config
 		args  []string
+		want  string
 	}{
-		{"command policy", relayconfig.Config{}, []string{"--configured-relays-only"}},
-		{"saved policy", relayconfig.Config{ConfiguredOnly: true}, nil},
+		{"command policy", relayconfig.Config{}, []string{"--configured-relays-only"}, importGuidance},
+		{"saved policy", relayconfig.Config{ConfiguredOnly: true}, nil, importGuidance},
+		// A saved relay must be enabled, not re-imported: config import replaces
+		// credentials and preferences that relay add and relay mode saved.
+		{"saved policy with only disabled relays", relayconfig.Config{ConfiguredOnly: true, Profiles: disabled}, nil,
+			"share: relay mode is selected, but no saved relay is enabled; enable one with wind relay enable <url> (wind relay list shows saved relays), run wind relay mode automatic, or pass --relay for this share\n"},
+		{"command policy with only disabled relays", relayconfig.Config{Profiles: disabled}, []string{"--configured-relays-only"},
+			"share: --configured-relays-only uses only enabled saved relays, and none is enabled; enable one with wind relay enable <url> (wind relay list shows saved relays), or pass --relay for this share\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stdout, stderr := new(bytes.Buffer), new(bytes.Buffer)
@@ -27,8 +37,8 @@ func TestShareWithoutConfiguredCandidatesIsUsageFailure(t *testing.T) {
 				loadShareConfig: func() (relayconfig.Config, error) { return test.saved, nil }}
 			t.Cleanup(app.closeTerminalOutput)
 			code := app.Run(context.Background(), append([]string{"share", t.TempDir()}, test.args...))
-			if code != ExitUsage || stdout.Len() != 0 {
-				t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			if code != ExitUsage || stdout.Len() != 0 || stderr.String() != test.want {
+				t.Fatalf("exit=%d stdout=%q stderr=%q, want %q", code, stdout.String(), stderr.String(), test.want)
 			}
 		})
 	}

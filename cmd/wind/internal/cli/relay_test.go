@@ -622,6 +622,39 @@ func TestRelayAddAnonymousAndCommunityPreferences(t *testing.T) {
 	}
 }
 
+func TestRelayPreferencesWarnWhenSelectedModeHasNoEnabledRelay(t *testing.T) {
+	const relayURL = "https://own.example"
+	const warning = "No relay is enabled, so shares cannot start in selected mode. Enable or add a relay, or run wind relay mode automatic.\n"
+	app, _, stderr := newRelayTestApp(t, nil)
+	store := app.engineConfig.RelaySetup.Store
+	if _, err := store.Update(t.Context(), func(snapshot *relaysetup.Snapshot) error {
+		snapshot.Config.Profiles = []relayprofile.Candidate{{PublicURL: relayURL}}
+		snapshot.Config.ActiveRelays = []string{relayURL}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		args []string
+		warn bool
+	}{
+		{[]string{"relay", "mode", "selected"}, false},
+		{[]string{"relay", "disable", relayURL}, true},
+		{[]string{"relay", "list"}, true},
+		{[]string{"relay", "mode", "automatic"}, false},
+		{[]string{"relay", "mode", "selected"}, true},
+		{[]string{"relay", "enable", relayURL}, false},
+	} {
+		stderr.Reset()
+		if code := app.Run(t.Context(), step.args); code != ExitOK {
+			t.Fatalf("%v exit=%d stderr=%q", step.args, code, stderr.String())
+		}
+		if got := strings.HasSuffix(stderr.String(), warning); got != step.warn {
+			t.Fatalf("%v warned=%v, want %v: %q", step.args, got, step.warn, stderr.String())
+		}
+	}
+}
+
 func TestRelaySetupFailureNamesTheOperationOnce(t *testing.T) {
 	const relayURL = "https://relay.example"
 	for _, test := range []struct {

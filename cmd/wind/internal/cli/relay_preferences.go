@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -109,6 +110,11 @@ func (app *App) relayPreferences(ctx context.Context, args []string) int {
 	}
 	if view.AtCapacity && view.Mode == relayconfig.Automatic {
 		app.writeCompleteLine("All eight relay slots are selected. Disable a relay to make room for the built-in network.")
+	}
+	// Selected mode excludes the built-in network, so without an enabled relay
+	// every later share would stop before publishing a link.
+	if view.Mode == relayconfig.Selected && !slices.ContainsFunc(view.Relays, func(relay relayconfig.RelayView) bool { return relay.Enabled }) {
+		app.writeCompleteLine("No relay is enabled, so shares cannot start in selected mode. Enable or add a relay, or run wind relay mode automatic.")
 	}
 	return ExitOK
 }
