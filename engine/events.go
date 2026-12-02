@@ -160,6 +160,7 @@ type RelayRecovery struct {
 	Slow              bool
 	Resume            bool
 	Terminal          bool
+	AnonymousRejected bool
 	NextDelay         time.Duration
 	ProtocolSessionID [16]byte
 }
@@ -173,6 +174,9 @@ func (e RelayRecovery) DiagnosticRecord() diagnostics.Record {
 		"resume_registration":   diagnostics.Bool(e.Resume),
 		"terminal":              diagnostics.Bool(e.Terminal),
 		"next_delay_ms":         diagnostics.Millis(e.NextDelay),
+	}
+	if e.AnonymousRejected {
+		details["anonymous_rejected"] = diagnostics.Bool(true)
 	}
 	if e.WaitReason != "" {
 		details["wait_reason"] = diagnostics.Text(string(e.WaitReason))
@@ -611,7 +615,13 @@ func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 		return nil, false
 	}
 	var failure *Failure
+	var anonymousRejected bool
 	if state == RelayRecoveryFailed {
+		if authErr, ok := errors.AsType[*relayset.AuthorizationError](attempt.Failure); ok &&
+			attempt.Generation == 0 && attempt.Terminal &&
+			authErr.State == relayset.AuthorizationAnonymousDisallowed {
+			anonymousRejected = true
+		}
 		f, _ := DescribeFailure(attempt.Failure)
 		// A previously usable route remains eligible for recovery; treat a
 		// non-terminal 404 as transient unavailability rather than a route config error.
@@ -624,16 +634,17 @@ func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 		failure = &f
 	}
 	return RelayRecovery{
-		Origin:        origin,
-		Attempt:       attempt.Number,
-		State:         state,
-		Failure:       failure,
-		ShareInstance: attempt.ShareInstance,
-		Generation:    attempt.Generation,
-		Slow:          attempt.Slow,
-		Resume:        attempt.Resume,
-		Terminal:      attempt.Terminal,
-		NextDelay:     attempt.NextDelay,
+		Origin:            origin,
+		Attempt:           attempt.Number,
+		State:             state,
+		Failure:           failure,
+		ShareInstance:     attempt.ShareInstance,
+		Generation:        attempt.Generation,
+		Slow:              attempt.Slow,
+		Resume:            attempt.Resume,
+		Terminal:          attempt.Terminal,
+		AnonymousRejected: anonymousRejected,
+		NextDelay:         attempt.NextDelay,
 	}, true
 }
 

@@ -230,8 +230,8 @@ func TestAuthorizationStatesAreExhaustivelyFormattedWithoutAttemptCounters(t *te
 					t.Fatalf("anonymous_disallowed = %q, want relay host:port and skip reason", got)
 				}
 			case serviceauthority.AdmissionDenied:
-				if !strings.Contains(got, "relay.example:443") || !strings.Contains(strings.ToLower(got), "denied") {
-					t.Fatalf("denied = %q, want relay host:port and denied", got)
+				if !strings.Contains(strings.ToLower(got), "denied") || strings.Contains(got, "relay.example:443") {
+					t.Fatalf("denied = %q, want relay-agnostic official denial message", got)
 				}
 			}
 
@@ -308,19 +308,60 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 		}
 	})
 
-	t.Run("verbose mode shows per-relay internal coordination and repeated events", func(t *testing.T) {
+	t.Run("unconnected startup sibling changing shared state does not clobber connected recovery reset", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		// Unconnected cn emits a different shared state during startup.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionTemporaryFailure})
+		// Connected eu later drops and hits that same shared state; its recovery wait must still render.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, State: serviceauthority.AdmissionTemporaryFailure})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Account service unavailable"); got != 2 {
+			t.Fatalf("temporary failure count = %d, want 2; output=%q", got, out)
+		}
+	})
+
+	t.Run("default mode deduplicates shared denied state and suppresses startup anonymous_rejected recovery", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		deniedFailure := engine.Failure{Code: engine.FailureRelayAccessDenied}
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 1, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{
+			Origin: cn, Attempt: 1, State: engine.RelayRecoveryFailed,
+			Terminal: true, AnonymousRejected: true, Failure: &deniedFailure,
+		})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Official-service access denied."); got != 1 {
+			t.Fatalf("denied line count = %d, want 1; output=%q", got, out)
+		}
+		if strings.Contains(out, "cn1.example:443") || strings.Contains(out, "Relay recovery needs attention") {
+			t.Fatalf("default output leaked startup anonymous_rejected failure: %q", out)
+		}
+	})
+
+	t.Run("verbose mode shows per-relay internal coordination, repeated events, and honest anonymous rejection", func(t *testing.T) {
 		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, true)
+		deniedFailure := engine.Failure{Code: engine.FailureRelayAccessDenied}
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingAttribution})
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{
+			Origin: cn, Attempt: 1, State: engine.RelayRecoveryFailed,
+			Terminal: true, AnonymousRejected: true, Failure: &deniedFailure,
+		})
 
 		out := harness.buffer.String()
 		if got := strings.Count(out, "Setting up official-service access"); got != 2 {
 			t.Fatalf("verbose setup count = %d, want 2; output=%q", got, out)
 		}
-		if !strings.Contains(out, "Waiting to join cn1.example:443") || !strings.Contains(out, "Skipping cn1.example:443") {
-			t.Fatalf("verbose output omitted internal cn1 authorization lines: %q", out)
+		if !strings.Contains(out, "Waiting to join cn1.example:443") ||
+			!strings.Contains(out, "Skipping cn1.example:443: does not allow anonymous shares.") ||
+			!strings.Contains(out, "Skipping cn1.example:443: anonymous registration was rejected.") {
+			t.Fatalf("verbose output omitted expected cn1 lines: %q", out)
 		}
 	})
 }

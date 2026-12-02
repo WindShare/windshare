@@ -240,22 +240,21 @@ func (source *Source) ReserveRegistrationAuthorization() serviceauthority.Regist
 	}
 	authorization := source.selectAuthorizationLocked(node)
 	if authorization.State == serviceauthority.AdmissionReady && share.attribution == attributionPending {
-		authorization.Reservation = share.reserveAttributionLocked(authorization.Bearer)
+		authorization.Reservation = share.reserveAttributionLocked(authorization.Anonymous)
 	}
 	return authorization
 }
 
-func (share *ShareAuthorization) reserveAttributionLocked(bearer string) serviceauthority.RegistrationReservation {
+func (share *ShareAuthorization) reserveAttributionLocked(anonymous bool) serviceauthority.RegistrationReservation {
 	service := share.service
 	if share.reservation == nil {
-		identity := attributionAnonymous
+		identity := attributionAccount
 		retainedCredential := false
-		if bearer != "" {
-			identity = attributionAccount
-			if share.credential == nil {
-				share.credential = service.retainCredentialLocked(service.record)
-				retainedCredential = share.credential != nil
-			}
+		if anonymous {
+			identity = attributionAnonymous
+		} else if share.credential == nil {
+			share.credential = service.retainCredentialLocked(service.record)
+			retainedCredential = share.credential != nil
 		}
 		share.reservation = &attributionReservation{
 			identity:           identity,

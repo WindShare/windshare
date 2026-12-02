@@ -113,6 +113,7 @@ func buildV5TracePayloadSchemas() map[string]*v5TraceObjectSchema {
 	relayRecoveryDetails := v5TraceSchema(
 		v5TraceOptionalFields(v5TraceIdentity, "share_instance"),
 		v5TraceOptionalFields(v5TraceString, "wait_reason"),
+		v5TraceOptionalFields(v5TraceBool, "anonymous_rejected"),
 		v5TraceFields(v5TraceDecimal, "connection_generation", "next_delay_ms"),
 		v5TraceFields(v5TraceBool, "slow_wait", "resume_registration", "terminal"),
 	)

@@ -143,7 +143,8 @@ func isSharedOfficialAuthorization(state serviceauthority.AdmissionState) bool {
 	case serviceauthority.AdmissionPendingSetup,
 		serviceauthority.AdmissionExpired,
 		serviceauthority.AdmissionTemporaryFailure,
-		serviceauthority.AdmissionUserActionRequired:
+		serviceauthority.AdmissionUserActionRequired,
+		serviceauthority.AdmissionDenied:
 		return true
 	default:
 		return false
@@ -169,7 +170,8 @@ func (renderer *Renderer) suppressRelayAuthorizationLocked(event engine.RelayAut
 	if !isSharedOfficialAuthorization(event.State) {
 		return false
 	}
-	if renderer.connectedOrigins[event.Origin] && renderer.sharedAuthResetOnRecovery {
+	connected := renderer.connectedOrigins[event.Origin]
+	if connected && renderer.sharedAuthResetOnRecovery {
 		renderer.lastSharedAuthorization = 0
 		renderer.sharedAuthResetOnRecovery = false
 	}
@@ -177,7 +179,12 @@ func (renderer *Renderer) suppressRelayAuthorizationLocked(event engine.RelayAut
 		return true
 	}
 	renderer.lastSharedAuthorization = event.State
-	renderer.sharedAuthResetOnRecovery = false
+	// Only a connected origin consumes the recovery-episode reset; an unconnected
+	// startup sibling emitting a different state must not swallow a connected
+	// relay's later recovery wait.
+	if connected {
+		renderer.sharedAuthResetOnRecovery = false
+	}
 	return false
 }
 
@@ -210,7 +217,7 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery) {
 		renderer.sharedAuthResetOnRecovery = true
 	}
 	if !renderer.verbose {
-		if event.State == engine.RelayRecoveryStarted {
+		if event.State == engine.RelayRecoveryStarted || event.AnonymousRejected {
 			return
 		}
 		hasDetails := event.Generation > 0 || event.Slow || event.Resume || event.NextDelay > 0

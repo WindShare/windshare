@@ -38,8 +38,8 @@ Correlate events across the session using:
 - `sender_session_terminated`: Session shutdown reason, failing component (`source`), error cause chain (`nodes`), and stack trace (`capture_stack`).
 - `peer_attempt`: WebRTC / ICE attempts and disconnect causes; admitted attempts carry the actual `route` (`direct`). Earlier stages do not claim a route.
 - `relay_availability`: Current ready, configured, and terminal relay counts plus whether any relay was previously ready; separate from active download paths.
-- `relay_authorization`: Per-relay official admission waits and startup anonymous-share exclusions (`state`, `terminal`, optional `failure`).
-- `relay_recovering`: Per-relay attempt state and failure; sender details include connection generation, fast/slow waiting, resume/publication mode, terminal disposition, and next delay.
+- `relay_authorization`: Per-relay pre-dial official admission waits and startup anonymous-share exclusions (`state`, `terminal`, optional `failure`).
+- `relay_recovering`: Per-relay attempt state and failure; sender details include connection generation, fast/slow waiting, resume/publication mode, terminal disposition, startup `anonymous_rejected` flag, and next delay.
 - `relay_lifecycle`: Connection and channel transitions, including heartbeat probe, acknowledgement, and failure with round, timeout, and elapsed wait (round trip for an acknowledgement, inbound silence for a failure).
 - `filesystem_output`: Output ownership, `runtime_component`, `runtime_operation`, `runtime_decision`, `failure_stage`, `destination_binding_reason`, `native_error_class`, and probed destination `capabilities` (`safe_publish`, `operation_recovery`).
 - `receive.selection_unmatched`: Shape resolution proved every requested `--only` path absent before creating an output operation (`missing_selection_count`).

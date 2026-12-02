@@ -313,14 +313,16 @@ func TestAnonymousDisallowedRetiresAccountOnlyRouteAndPreservesOtherReadyRoute(t
 		}
 	})
 
-	t.Run("post-dial anonymous AccessDenied classifies as anonymous_disallowed and retires route", func(t *testing.T) {
+	t.Run("post-dial anonymous AccessDenied closes dial attempt as failed and retires route", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		const (
 			euURL = "https://eu1.example"
 			cnURL = "https://cn1.example"
 		)
-		cnAttempt := make(chan Attempt, 2)
+		var cnMu sync.Mutex
+		var cnStates []AttemptState
+		cnFailed := make(chan Attempt, 2)
 		set, err := NewSender(ctx, []string{euURL, cnURL}, func(_ context.Context, address string) (SenderEndpoint, error) {
 			dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
 				if address == cnURL {
@@ -335,8 +337,11 @@ func TestAnonymousDisallowedRetiresAccountOnlyRouteAndPreservesOtherReadyRoute(t
 			})
 			if address == cnURL {
 				cfg.ObserveAttempt = func(attempt Attempt) {
-					if attempt.State == AttemptAuthorization {
-						cnAttempt <- attempt
+					cnMu.Lock()
+					cnStates = append(cnStates, attempt.State)
+					cnMu.Unlock()
+					if attempt.State == AttemptFailed && attempt.Terminal {
+						cnFailed <- attempt
 					}
 				}
 			}
@@ -350,12 +355,19 @@ func TestAnonymousDisallowedRetiresAccountOnlyRouteAndPreservesOtherReadyRoute(t
 			t.Fatal(err)
 		}
 		select {
-		case got := <-cnAttempt:
-			if got.Authorization != AuthorizationAnonymousDisallowed || !got.Terminal {
-				t.Fatalf("cn attempt = %+v, want terminal anonymous_disallowed", got)
+		case got := <-cnFailed:
+			authErr, ok := errors.AsType[*AuthorizationError](got.Failure)
+			if !ok || authErr.State != AuthorizationAnonymousDisallowed || !got.Terminal || got.Generation != 0 {
+				t.Fatalf("cn attempt = %+v, want terminal AttemptFailed(AuthorizationAnonymousDisallowed) at gen 0", got)
 			}
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
+		}
+		cnMu.Lock()
+		gotStates := slices.Clone(cnStates)
+		cnMu.Unlock()
+		if !slices.Contains(gotStates, AttemptStarted) || !slices.Contains(gotStates, AttemptFailed) || slices.Contains(gotStates, AttemptAuthorization) {
+			t.Fatalf("cn attempt states = %v, want paired AttemptStarted+AttemptFailed without AttemptAuthorization", gotStates)
 		}
 		deadline := time.Now().Add(time.Second)
 		for time.Now().Before(deadline) {
@@ -536,6 +548,64 @@ func TestAnonymousDisallowedRetiresAccountOnlyRouteAndPreservesOtherReadyRoute(t
 		}
 		if terminalAttempt.State != AttemptFailed || !terminalAttempt.Terminal || terminalAttempt.Generation == 0 {
 			t.Fatalf("terminal attempt = %+v, want terminal AttemptFailed with Generation>0", terminalAttempt)
+		}
+	})
+
+	t.Run("post-publication pre-dial anonymous_disallowed remains terminal recovery failure", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		var dialCount, authCalls int
+		firstDropped := make(chan struct{})
+		dialer := &senderRelayTestDialer{dial: func(_ context.Context, _ relayv2.SenderConfig) (SenderConnection, error) {
+			dialCount++
+			switch dialCount {
+			case 1:
+				return NewSenderConnection(&senderRelayTestEndpoint{
+					accept: func(context.Context) (*relayv2.Channel, error) {
+						<-firstDropped
+						return nil, relayv2.ErrClosed
+					},
+				}), nil
+			case 2:
+				return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorNotFound}
+			default:
+				t.Errorf("unexpected dial %d after pre-dial anonymous_disallowed", dialCount)
+				return SenderConnection{}, errors.New("unexpected dial")
+			}
+		}}
+		cfg := newSenderRelayTestConfig(t, nil, dialer, nil)
+		cfg.Candidate.Authorization = authorizationFunc(func() Authorization {
+			authCalls++
+			if authCalls == 1 {
+				return Authorization{State: AuthorizationReady, Anonymous: true}
+			}
+			return Authorization{State: AuthorizationAnonymousDisallowed, Cause: errors.New("policy changed to account-only")}
+		})
+		var terminalAttempt Attempt
+		cfg.ObserveAttempt = func(attempt Attempt) {
+			if attempt.Terminal {
+				terminalAttempt = attempt
+			}
+		}
+		lifecycle, err := NewSenderLifecycle(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lifecycle.StopRecovery()
+		if err := lifecycle.WaitReady(ctx); err != nil {
+			t.Fatal(err)
+		}
+		close(firstDropped)
+		_, err = lifecycle.Accept(ctx)
+		if authErr, ok := errors.AsType[*AuthorizationError](err); !ok || authErr.State != AuthorizationAnonymousDisallowed {
+			t.Fatalf("post-publication Accept err = %v, want AuthorizationAnonymousDisallowed", err)
+		}
+		if terminalAttempt.State != AttemptFailed || !terminalAttempt.Terminal || terminalAttempt.Generation == 0 {
+			t.Fatalf("terminal attempt = %+v, want terminal AttemptFailed with Generation>0", terminalAttempt)
+		}
+		// Terminal pre-dial auth errors must latch terminalErr without re-invoking the source.
+		if _, again := lifecycle.Accept(ctx); again == nil || authCalls != 2 {
+			t.Fatalf("second Accept = %v with authCalls=%d, want latched terminal error and authCalls=2", again, authCalls)
 		}
 	})
 

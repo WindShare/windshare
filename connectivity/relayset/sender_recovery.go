@@ -200,11 +200,15 @@ func (lifecycle *SenderLifecycle) registrationFailed(event *Attempt, failure err
 	}
 	if event.Terminal {
 		lifecycle.observeRecoveryAttempt(*event)
-		lifecycle.mu.Lock()
-		lifecycle.terminalErr = failure
-		lifecycle.mu.Unlock()
+		lifecycle.setTerminalError(failure)
 	}
 	return event.Terminal
+}
+
+func (lifecycle *SenderLifecycle) setTerminalError(err error) {
+	lifecycle.mu.Lock()
+	lifecycle.terminalErr = err
+	lifecycle.mu.Unlock()
 }
 
 // A server deadline belongs to the registration, so it survives a local wake
@@ -311,11 +315,11 @@ func (lifecycle *SenderLifecycle) anonymousAccessDenied(event *Attempt, authoriz
 		return nil
 	}
 	authErr := &AuthorizationError{State: AuthorizationAnonymousDisallowed, Cause: dialErr}
-	event.State, event.Authorization, event.Failure, event.Terminal = AttemptAuthorization, AuthorizationAnonymousDisallowed, authErr, true
+	// Close the in-progress dial attempt on AttemptFailed so AttemptStarted
+	// pairs cleanly in traces instead of jumping tracks to AttemptAuthorization.
+	event.State, event.Failure, event.Terminal = AttemptFailed, authErr, true
 	lifecycle.observeRecoveryAttempt(*event)
-	lifecycle.mu.Lock()
-	lifecycle.terminalErr = authErr
-	lifecycle.mu.Unlock()
+	lifecycle.setTerminalError(authErr)
 	return authErr
 }
 

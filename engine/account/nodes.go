@@ -180,6 +180,9 @@ func (cache *nodePolicyCache) policyCount() int {
 func (cache *nodePolicyCache) pollNode(ctx context.Context, address string, poller *nodePoller) {
 	for {
 		cache.refreshNode(ctx, address, poller)
+		if ctx.Err() != nil {
+			return
+		}
 		timer := time.NewTimer(RefreshInterval)
 		select {
 		case <-ctx.Done():
@@ -200,14 +203,17 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 		cache.mu.Unlock()
 		return
 	}
-	descriptor, err := cache.discover(ctx, address, node.Key)
+	// Let an already-started discovery finish warming the signed policy cache
+	// even if attribution commits mid-flight; Service.Close still cancels it via cache.ctx.
+	descriptor, err := cache.discover(cache.ctx, address, node.Key)
 	if err != nil {
 		return
 	}
 	changed := false
 	permits := false
 	cache.mu.Lock()
-	if cache.pollers[address] == poller && ctx.Err() == nil {
+	active := cache.pollers[address] == poller && ctx.Err() == nil
+	if cache.ctx.Err() == nil && (active || cache.pollers[address] == nil) {
 		now := cache.now()
 		before := cache.policies[address].permits(node.Key, now)
 		next := nodeState{
@@ -226,7 +232,7 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 		} else {
 			delete(cache.policies, address)
 		}
-		changed = before != permits
+		changed = active && before != permits
 	}
 	cache.mu.Unlock()
 	// Notify after releasing cache.mu to preserve Service.mu -> nodePolicyCache.mu order.

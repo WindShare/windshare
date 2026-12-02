@@ -113,6 +113,20 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 }
 
 func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, authorization Authorization) {
+	if authorization.State == AuthorizationAnonymousDisallowed && lifecycle.generation > 0 {
+		// Once this relay already admitted the share, a cached policy switch to
+		// account-only is a terminal recovery failure rather than a quiet startup skip.
+		authErr := &AuthorizationError{State: authorization.State, Cause: authorization.Cause}
+		lifecycle.observeRecoveryAttempt(Attempt{
+			ShareInstance: lifecycle.config.Fresh.ShareInstance,
+			Number:        attempt,
+			State:         AttemptFailed,
+			Generation:    lifecycle.generation,
+			Failure:       authErr,
+			Terminal:      true,
+		})
+		return
+	}
 	if authorization.State != AuthorizationAnonymousDisallowed {
 		state := RegistrationWaitingAuthorization
 		if authorization.State == AuthorizationUserActionRequired {
@@ -130,7 +144,9 @@ func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, autho
 func (lifecycle *SenderLifecycle) waitAuthorization(ctx context.Context, authorization Authorization) error {
 	switch authorization.State {
 	case AuthorizationDenied, AuthorizationAnonymousDisallowed:
-		return &AuthorizationError{State: authorization.State, Cause: authorization.Cause}
+		authErr := &AuthorizationError{State: authorization.State, Cause: authorization.Cause}
+		lifecycle.setTerminalError(authErr)
+		return authErr
 	case AuthorizationPendingSetup, AuthorizationPendingAttribution, AuthorizationExpired, AuthorizationTemporaryFailure, AuthorizationUserActionRequired:
 		if authorization.Changed == nil {
 			return errors.Join(ErrCandidate, errors.New("authorization source has no change signal"))

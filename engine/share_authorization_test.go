@@ -121,3 +121,26 @@ func TestShareSnapshotTerminalAttributesOfficialAuthorizationAfterStandbyFallbac
 		t.Fatalf("terminal authorization after standby denial = %+v, want official", terminal.Authorization)
 	}
 }
+
+func TestIsAnonymousShareDisallowed(t *testing.T) {
+	anon := &relayset.RegistrationFailure{
+		URL:   "https://cn1.example",
+		Cause: &relayset.AuthorizationError{State: relayset.AuthorizationAnonymousDisallowed},
+	}
+	denied := &relayset.RegistrationFailure{
+		URL:   "https://eu1.example",
+		Cause: &relayset.AuthorizationError{State: relayset.AuthorizationDenied},
+	}
+	if IsAnonymousShareDisallowed(nil) || IsAnonymousShareDisallowed(errors.New("boom")) || IsAnonymousShareDisallowed(denied) {
+		t.Fatal("non-anonymous-disallowed errors matched IsAnonymousShareDisallowed")
+	}
+	if !IsAnonymousShareDisallowed(anon) {
+		t.Fatal("wrapped AuthorizationAnonymousDisallowed did not match")
+	}
+	if !IsAnonymousShareDisallowed(errors.Join(errors.New("other"), anon)) {
+		t.Fatal("joined AuthorizationAnonymousDisallowed did not match")
+	}
+	if IsAnonymousShareDisallowed(errors.Join(anon, denied)) {
+		t.Fatal("explicit account denial was masked by anonymous_disallowed")
+	}
+}

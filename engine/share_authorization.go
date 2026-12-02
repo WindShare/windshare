@@ -100,3 +100,32 @@ func registrationDenied(cause error) bool {
 	}
 	return false
 }
+
+// IsAnonymousShareDisallowed reports whether a startup failure resulted from
+// official relays rejecting anonymous admission rather than an account denial.
+func IsAnonymousShareDisallowed(cause error) bool {
+	var anonDisallowed, denied bool
+	collectAnonymousDisallowed(cause, &anonDisallowed, &denied)
+	return anonDisallowed && !denied
+}
+
+//nolint:errorlint // Walk every joined branch so sibling registration failures do not mask each other.
+func collectAnonymousDisallowed(err error, anonDisallowed, denied *bool) {
+	if auth, ok := err.(*relayset.AuthorizationError); ok {
+		switch auth.State {
+		case relayset.AuthorizationAnonymousDisallowed:
+			*anonDisallowed = true
+		case relayset.AuthorizationDenied:
+			*denied = true
+		}
+		return
+	}
+	switch failure := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, cause := range failure.Unwrap() {
+			collectAnonymousDisallowed(cause, anonDisallowed, denied)
+		}
+	case interface{ Unwrap() error }:
+		collectAnonymousDisallowed(failure.Unwrap(), anonDisallowed, denied)
+	}
+}

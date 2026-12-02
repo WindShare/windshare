@@ -90,7 +90,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 		return ExitNetwork
 	}
 	if !result.Value.Ready && result.Err != nil {
-		a.reportDeniedAccountDetail(current.Snapshot().Authorization, result.Err)
+		a.reportStartupAuthorizationDetail(current.Snapshot().Authorization, result.Err)
 	}
 	// Close the engine before staging the final command result so shutdown
 	// failures align across exit code, trace, and human summary while
@@ -98,7 +98,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 	return reportShareResult(runtime, result, publicationErr, closeEngine())
 }
 
-func (a *App) reportDeniedAccountDetail(authorization *engine.ShareAuthorization, cause error) {
+func (a *App) reportStartupAuthorizationDetail(authorization *engine.ShareAuthorization, cause error) {
 	if authorization == nil || authorization.Kind != engine.ShareOfficialAuthorization {
 		return
 	}
@@ -112,6 +112,20 @@ func (a *App) reportDeniedAccountDetail(authorization *engine.ShareAuthorization
 	snapshot, _ := accounts.Snapshot()
 	if snapshot.State == account.Denied && snapshot.Reason != "" {
 		a.writeCompleteLine("%s", accountcommand.Describe(snapshot))
+		return
+	}
+	if !engine.IsAnonymousShareDisallowed(cause) {
+		return
+	}
+	switch snapshot.State {
+	case account.RegistrationRequired, account.EmailRequired:
+		a.writeCompleteLine("%s", accountcommand.Describe(snapshot))
+	default:
+		if snapshot.Account == "" {
+			a.writeCompleteLine("Anonymous shares are not available on these official relays. Run wind account register or sign in, then retry.")
+			return
+		}
+		a.writeCompleteLine("Anonymous fallback was rejected by these official relays. Run wind account refresh or retry once account access is ready.")
 	}
 }
 

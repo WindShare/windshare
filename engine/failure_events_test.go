@@ -376,6 +376,14 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 	}})
 	run("share", share.Observation{RelayAttempt: &share.RelayAttempt{
 		Endpoint: endpoint,
+		Attempt:  relayset.Attempt{Number: 1, State: relayset.AttemptFailed, Failure: &relayset.AuthorizationError{State: relayset.AuthorizationAnonymousDisallowed}, Generation: 0, Terminal: true, ShareInstance: [16]byte{1}},
+	}})
+	run("share", share.Observation{RelayAttempt: &share.RelayAttempt{
+		Endpoint: endpoint,
+		Attempt:  relayset.Attempt{Number: 2, State: relayset.AttemptFailed, Failure: &relayset.AuthorizationError{State: relayset.AuthorizationAnonymousDisallowed}, Generation: 1, Terminal: true, ShareInstance: [16]byte{1}},
+	}})
+	run("share", share.Observation{RelayAttempt: &share.RelayAttempt{
+		Endpoint: endpoint,
 		Attempt:  relayset.Attempt{Number: 1, State: relayset.AttemptFailed, Failure: &relayv2.WebSocketRouteError{}, ShareInstance: [16]byte{1}},
 	}})
 	run("share", share.SourceOmissionsObserved{Summary: catalog.SourceOmissions{Count: 1, Samples: []catalog.SourceOmission{{Reason: catalog.SourceOmissionSymbolicLink}}}})
@@ -393,8 +401,8 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 		Value: transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 	})
 
-	if len(emitted) != 12 {
-		t.Fatalf("emitted=%d, want 12", len(emitted))
+	if len(emitted) != 14 {
+		t.Fatalf("emitted=%d, want 14", len(emitted))
 	}
 	authWaiting, ok := emitted[1].(RelayAuthorization)
 	if !ok || authWaiting.State != serviceauthority.AdmissionPendingAttribution || authWaiting.Terminal || authWaiting.Failure != nil {
@@ -413,6 +421,20 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 	authDenied, ok := emitted[3].(RelayAuthorization)
 	if !ok || authDenied.State != serviceauthority.AdmissionDenied || !authDenied.Terminal || authDenied.Failure == nil || authDenied.Failure.Code != FailureRelayAccessDenied {
 		t.Fatalf("emitted[3] = %#v, want terminal RelayAuthorization denied with FailureRelayAccessDenied", emitted[3])
+	}
+	startupAnonRejected, ok := emitted[4].(RelayRecovery)
+	if !ok || startupAnonRejected.State != RelayRecoveryFailed || !startupAnonRejected.Terminal || !startupAnonRejected.AnonymousRejected || startupAnonRejected.Failure == nil || startupAnonRejected.Failure.Code != FailureRelayAccessDenied {
+		t.Fatalf("emitted[4] = %#v, want startup anonymous_rejected RelayRecovery with FailureRelayAccessDenied", emitted[4])
+	}
+	if rec := startupAnonRejected.DiagnosticRecord(); !rec.Payload().Get("details").Get("anonymous_rejected").Bool() {
+		t.Fatalf("startupAnonRejected diagnostic missing details.anonymous_rejected: %+v", rec)
+	}
+	postPubAnonDenied, ok := emitted[5].(RelayRecovery)
+	if !ok || postPubAnonDenied.State != RelayRecoveryFailed || !postPubAnonDenied.Terminal || postPubAnonDenied.AnonymousRejected || postPubAnonDenied.Failure == nil || postPubAnonDenied.Failure.Code != FailureRelayAccessDenied {
+		t.Fatalf("emitted[5] = %#v, want post-publication RelayRecovery without AnonymousRejected", emitted[5])
+	}
+	if rec := postPubAnonDenied.DiagnosticRecord(); rec.Payload().Get("details").Get("anonymous_rejected").Present() {
+		t.Fatalf("postPubAnonDenied diagnostic unexpectedly set anonymous_rejected: %+v", rec)
 	}
 	for _, ev := range emitted {
 		source, ok := ev.(diagnostics.Source)

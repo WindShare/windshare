@@ -101,9 +101,6 @@ func formatRelayAuthorization(event engine.RelayAuthorization, symbols Symbols) 
 	case serviceauthority.AdmissionTemporaryFailure:
 		return statusLine(symbols.Warning, "Account service unavailable; retrying automatically.", terminalcanvas.StyleWarning), true
 	case serviceauthority.AdmissionDenied:
-		if relay != "" {
-			return statusLine(symbols.Warning, "Official-service access denied for "+relay+". Check your account.", terminalcanvas.StyleWarning), true
-		}
 		return statusLine(symbols.Warning, "Official-service access denied. Check your account.", terminalcanvas.StyleWarning), true
 	default:
 		return terminalcanvas.Line{}, false
@@ -111,6 +108,13 @@ func formatRelayAuthorization(event engine.RelayAuthorization, symbols Symbols) 
 }
 
 func formatRelayRecovery(event engine.RelayRecovery, symbols Symbols) terminalcanvas.Line {
+	if event.AnonymousRejected {
+		target := "relay"
+		if event.Origin.Valid() {
+			target = event.Origin.HostPort()
+		}
+		return statusLine(symbols.Relay, "Skipping "+target+": anonymous registration was rejected.", terminalcanvas.StyleDefault)
+	}
 	if event.Failure != nil && event.Failure.Code == engine.FailureRelayStopped {
 		return statusLine(symbols.Warning, failureReason(*event.Failure), terminalcanvas.StyleWarning)
 	}

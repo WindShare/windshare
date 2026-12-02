@@ -594,3 +594,108 @@ func TestNodePolicyCacheRetainsVerifiedNonAnonymousPolicyUntilExpiryOrKeyRotatio
 		}
 	})
 }
+
+func TestInFlightNodeDiscoveryWarmsPolicyCacheAfterAttributionCommit(t *testing.T) {
+	euPub, euPriv, err := ed25519.GenerateKey(strings.NewReader(strings.Repeat("e", 64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnPub, cnPriv, err := ed25519.GenerateKey(strings.NewReader(strings.Repeat("c", 64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var euKey, cnKey [32]byte
+	copy(euKey[:], euPub)
+	copy(cnKey[:], cnPub)
+
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			euURL = "https://eu1.example"
+			cnURL = "https://cn1.example"
+		)
+		config, _ := accountFixture(t)
+		start := time.Now()
+		base := config.Now()
+		config.Now = func() time.Time { return base.Add(time.Since(start)) }
+		config.Store = &MemoryStore{}
+		config.ResolveNode = func(address string) (Node, bool) {
+			switch address {
+			case euURL:
+				return Node{Key: euKey}, true
+			case cnURL:
+				return Node{Key: cnKey}, true
+			default:
+				return Node{}, false
+			}
+		}
+		releaseCN := make(chan struct{})
+		var cnDiscoveries atomic.Int32
+		config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path != "/.well-known/windshare" {
+				return accountReply(t, http.StatusTooManyRequests, fault{
+					Kind: "rate_limited", RetryAfter: maxRateLimitSeconds,
+				}), nil
+			}
+			if request.URL.Host == "eu1.example" {
+				body := signTestNodeDescriptor(t, euPub, euPriv, "wss://eu1.example/v2/ws", serviceauthority.RelayAnonymous, config.Now())
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+			}
+			cnDiscoveries.Add(1)
+			select {
+			case <-releaseCN:
+			case <-request.Context().Done():
+				return nil, request.Context().Err()
+			}
+			body := signTestNodeDescriptor(t, cnPub, cnPriv, "wss://cn1.example/v2/ws", serviceauthority.RelayAuthenticated, config.Now())
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+		})
+		service := testService(t, config)
+
+		first := service.NewShareAuthorization(t.Context())
+		defer first.Close()
+		euFirst := first.Source(euURL)
+		cnFirst := first.Source(cnURL)
+		euFirst.ReserveRegistrationAuthorization()
+		cnFirst.ReserveRegistrationAuthorization()
+		synctest.Wait()
+
+		// Fast eu1 commits anonymous attribution while slow cn1 discovery is still in flight.
+		euAuth := euFirst.ReserveRegistrationAuthorization()
+		if euAuth.State != serviceauthority.AdmissionReady || !euAuth.Anonymous {
+			t.Fatalf("eu1 first auth = %+v, want ready anonymous", euAuth)
+		}
+		euAuth.Reservation.Finish(serviceauthority.RegistrationMayHaveBeenSent)
+		if pollers := service.nodes.pollerCount(); pollers != 0 {
+			t.Fatalf("active pollers after attribution commit = %d, want 0", pollers)
+		}
+
+		// Once the in-flight cn1 probe completes, it warms the cache without continuing to poll.
+		close(releaseCN)
+		synctest.Wait()
+		if got := service.nodes.policy(cnURL, Node{Key: cnKey}); got != nodeAnonymousDisallowed {
+			t.Fatalf("cn1 cached policy = %v, want nodeAnonymousDisallowed", got)
+		}
+		time.Sleep(3 * RefreshInterval)
+		synctest.Wait()
+		if got := cnDiscoveries.Load(); got != 1 {
+			t.Fatalf("cn1 discoveries after commit = %d, want 1", got)
+		}
+
+		// Subsequent anonymous shares skip cn1 immediately from the warmed cache.
+		second := service.NewShareAuthorization(t.Context())
+		defer second.Close()
+		euSecond := second.Source(euURL)
+		cnSecond := second.Source(cnURL)
+		euSecondAuth := euSecond.ReserveRegistrationAuthorization()
+		if euSecondAuth.State != serviceauthority.AdmissionReady || !euSecondAuth.Anonymous {
+			t.Fatalf("eu1 second auth = %+v, want ready anonymous from cache", euSecondAuth)
+		}
+		euSecondAuth.Reservation.Finish(serviceauthority.RegistrationMayHaveBeenSent)
+		if cnSecond.EligibleForShare() {
+			t.Fatal("second anonymous share kept warmed account-only cn1 eligible")
+		}
+		if got := cnSecond.ReserveRegistrationAuthorization(); got.State != serviceauthority.AdmissionAnonymousDisallowed {
+			t.Fatalf("cn1 second auth = %+v, want anonymous_disallowed", got)
+		}
+	})
+}
