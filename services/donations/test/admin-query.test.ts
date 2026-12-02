@@ -4,7 +4,11 @@ import { parseMajorTwoDecimalToMinor, formatDonationMoney } from '../admin-ui/sr
 import type { DonationsEnv } from '../src/env'
 import type { AdminDonationsPage } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
-import { createInMemoryWallStore, createWallNamespaceFromStore } from './wall-harness'
+import {
+  createInMemoryWallStore,
+  createUnreachableSuperShareNamespace,
+  createWallNamespaceFromStore,
+} from './wall-harness'
 
 describe('admin donations server-side filtering, counts, and fixed-point currency helpers', () => {
   it('filters by visibility, provider, and escaped LIKE query while preserving global counts', async () => {
@@ -76,6 +80,7 @@ describe('admin donations server-side filtering, counts, and fixed-point currenc
     const adminPassword = randomBytes(16).toString('hex')
     const env: DonationsEnv = {
       DONATION_WALL: createWallNamespaceFromStore(store),
+      SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
       AFDIAN_USER_ID: 'creator',
       ALLOWED_ORIGINS: 'https://windshare.cc',
       DONATE_API_ORIGIN: origin,

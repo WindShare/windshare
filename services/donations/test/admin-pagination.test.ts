@@ -3,7 +3,11 @@ import { describe, expect, it } from 'vitest'
 import type { DonationsEnv } from '../src/env'
 import { decodeAdminCursor, encodeAdminCursor, type DonationRecord } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
-import { createInMemoryWallStore, createWallNamespaceFromStore } from './wall-harness'
+import {
+  createInMemoryWallStore,
+  createUnreachableSuperShareNamespace,
+  createWallNamespaceFromStore,
+} from './wall-harness'
 
 describe('admin donations cursor validation and pagination', () => {
   it('round-trips valid cursors and rejects malformed cursor strings', () => {
@@ -56,6 +60,7 @@ describe('admin donations cursor validation and pagination', () => {
           },
         },
       }),
+      SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
       AFDIAN_USER_ID: 'creator',
       ALLOWED_ORIGINS: 'https://windshare.cc',
       DONATE_API_ORIGIN: origin,

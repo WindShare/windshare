@@ -4,7 +4,12 @@ import type { DonationsEnv } from '../src/env'
 import { handleWorkerFetch } from '../src/router'
 import { requestSource } from '../src/source'
 import { canonicalCode, displayCode, generateCode, hashCode, hashSource } from '../src/supershare/code'
-import { createInMemoryWallStoreWithDb, createWallNamespaceFromStore } from './wall-harness'
+import {
+  createInMemorySuperShareStoreWithDb,
+  createInMemoryWallStoreWithDb,
+  createSuperShareNamespaceFromStore,
+  createWallNamespaceFromStore,
+} from './wall-harness'
 
 const now = 1_800_000_000
 const origin = 'https://donate.windshare.cc'
@@ -13,16 +18,20 @@ const proxy = '2001:db8:1::1'
 const input = { plan: 'month' as const, count: 1, max_uses: 2, expires_at: null, note: null }
 
 function environment(overrides: Partial<DonationsEnv> = {}) {
-  const { store, db } = createInMemoryWallStoreWithDb()
-  const calls = vi.fn()
+  const { store: wallStore, db: wallDb } = createInMemoryWallStoreWithDb()
+  const { store: supershare, db: supershareDb } = createInMemorySuperShareStoreWithDb()
+  const wallCalls = vi.fn()
+  const codeCalls = vi.fn()
   const env: DonationsEnv = {
-    DONATION_WALL: createWallNamespaceFromStore(store, { onCall: calls }),
+    DONATION_WALL: createWallNamespaceFromStore(wallStore, { onCall: wallCalls }),
+    SUPERSHARE_CODES: createSuperShareNamespaceFromStore(supershare, { onCall: codeCalls }),
     AFDIAN_USER_ID: '',
     ALLOWED_ORIGINS: publicOrigin,
     DONATE_API_ORIGIN: origin,
     DONATE_PUBLIC_ORIGIN: publicOrigin,
     TRUSTED_PROXY_IPS: proxy,
     DONATE_ADMIN_PASSWORD: randomBytes(24).toString('hex'),
+    KOFI_VERIFICATION_TOKEN: 'kofi-test-token',
     NOWPAYMENTS_API_KEY: 'test',
     NOWPAYMENTS_IPN_SECRET: 'test',
     ...overrides,
@@ -38,7 +47,11 @@ function environment(overrides: Partial<DonationsEnv> = {}) {
       { nowSec: () => now },
     )
   }
-  return { db, store, env, calls, post }
+  function close() {
+    wallDb.close()
+    supershareDb.close()
+  }
+  return { wallDb, wallStore, db: supershareDb, supershare, env, wallCalls, codeCalls, post, close }
 }
 
 describe('SuperShare code and transaction semantics', () => {
@@ -58,8 +71,7 @@ describe('SuperShare code and transaction semantics', () => {
   })
 
   it('replays across IP changes and expiry for 24 hours, and evicts stale rows and buckets', () => {
-    const { db, store } = createInMemoryWallStoreWithDb()
-    const s = store.supershare
+    const { db, store: s } = createInMemorySuperShareStoreWithDb()
     const { codes } = s.createCodes({ ...input, expires_at: now + 86401 }, now)
     const codeHash = hashCode(canonicalCode(codes[0])!)
     const key = 'a'.repeat(32)
@@ -84,8 +96,7 @@ describe('SuperShare code and transaction semantics', () => {
   })
 
   it('stops idempotent replay immediately upon code or batch revocation and purges cached rows', () => {
-    const { db, store } = createInMemoryWallStoreWithDb()
-    const s = store.supershare
+    const { db, store: s } = createInMemorySuperShareStoreWithDb()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
       const { batch, codes } = s.createCodes({ ...input, count: 2 }, now)
@@ -131,8 +142,7 @@ describe('SuperShare code and transaction semantics', () => {
   })
 
   it('orders pages by export sequence and stores only a hash and four-character suffix', () => {
-    const { store, db } = createInMemoryWallStoreWithDb()
-    const s = store.supershare
+    const { store: s, db } = createInMemorySuperShareStoreWithDb()
     const { codes, batch } = s.createCodes({ ...input, count: 100, expires_at: now + 1 }, now)
     let after = 0
     do {
@@ -160,8 +170,7 @@ describe('SuperShare code and transaction semantics', () => {
   })
 
   it('pages tied timestamps without repeating batches and omits secrets from audit logs', () => {
-    const { store, db } = createInMemoryWallStoreWithDb()
-    const s = store.supershare
+    const { store: s, db } = createInMemorySuperShareStoreWithDb()
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
       const batches = Array.from({ length: 27 }, () => s.createCodes(input, now))
@@ -194,7 +203,7 @@ describe('SuperShare code and transaction semantics', () => {
   })
 
   it('rejects malformed requests and non-hex replay keys at the edge without leaking them', async () => {
-    const { store, db, calls, post } = environment()
+    const { supershare, db, wallCalls, codeCalls, post, close } = environment()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
       const code = generateCode()
@@ -207,14 +216,15 @@ describe('SuperShare code and transaction semantics', () => {
         expect(await invalidRes.json()).toEqual({ error: 'invalid_idempotency_key' })
       }
       expect((await post('supershare/redeem', { code: 'a'.repeat(1025) })).status).toBe(413)
-      expect(calls).not.toHaveBeenCalled()
+      expect(wallCalls).not.toHaveBeenCalled()
+      expect(codeCalls).not.toHaveBeenCalled()
       const warnLog = JSON.stringify(warn.mock.calls)
       const warnReasons = warn.mock.calls.map(([line]) => (JSON.parse(String(line)) as { reason?: string }).reason)
       expect(warnReasons).toContain('invalid_idempotency_key')
       expect(warnLog).not.toContain('g'.repeat(32))
 
       // Omitted Idempotency-Key stays allowed (no replay stored); 32-hex keys normalize to lowercase.
-      const { codes } = store.supershare.createCodes({ ...input, count: 2, max_uses: 1 }, now)
+      const { codes } = supershare.createCodes({ ...input, count: 2, max_uses: 1 }, now)
       const omitted = await post('supershare/redeem', { code: codes[0]! })
       expect(omitted.status).toBe(200)
       expect(db.prepare('SELECT * FROM supershare_redemptions').all()).toHaveLength(0)
@@ -224,9 +234,10 @@ describe('SuperShare code and transaction semantics', () => {
       expect(firstHex.status).toBe(200)
       const replayHex = await post('supershare/redeem', { code: codes[1]! }, { 'Idempotency-Key': upperKey.toLowerCase() })
       expect(replayHex.status).toBe(200)
-      expect(store.supershare.listCodeBatches(null).items[0]?.total_used_count).toBe(2)
+      expect(supershare.listCodeBatches(null).items[0]?.total_used_count).toBe(2)
+      expect(wallCalls).not.toHaveBeenCalled()
 
-      vi.spyOn(store.supershare, 'redeemCode').mockImplementation(() => {
+      vi.spyOn(supershare, 'redeemCode').mockImplementation(() => {
         throw new Error('overloaded')
       })
       const res = await post('supershare/redeem', { code })
@@ -235,7 +246,130 @@ describe('SuperShare code and transaction semantics', () => {
       expect(await res.json()).toEqual({ error: 'service_unavailable' })
     } finally {
       warn.mockRestore()
+      close()
+    }
+  })
+
+  it('keeps 429 redeem rejections read-only even when stale buckets and replay rows exist', () => {
+    const executedSql: string[] = []
+    const { store: s, db } = createInMemorySuperShareStoreWithDb({
+      onSqlExec: (query) => {
+        executedSql.push(query.trimStart().toUpperCase())
+      },
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const { batch } = s.createCodes({ ...input, max_uses: 1 }, now)
+      const codeId = s.listBatchCodes(batch.id, 0)!.items[0]!.id
+      const hotBucket = hashSource('198.51.100.7')
+      const randomHash = hashCode(generateCode())
+
+      for (let i = 0; i < 12; i += 1) {
+        expect(s.redeemCode({ now, codeHash: randomHash, sourceBucket: hotBucket, idempotencyKey: null }).status).toBe('invalid')
+      }
+      // Seed stale rows right before the 429 call so any premature cleanup would mutate SQLite.
+      db.prepare('INSERT INTO rate_limits (bucket_key, tokens, updated_at) VALUES (?, ?, ?)').run(
+        'supershare:ip:stale-429-check',
+        11,
+        now - 3601,
+      )
+      db.prepare(
+        'INSERT INTO supershare_redemptions (code_id, idempotency_key, plan, created_at) VALUES (?, ?, ?, ?)',
+      ).run(codeId, 'a'.repeat(32), 'month', now - 86401)
+
+      executedSql.length = 0
+      const limited = s.redeemCode({ now, codeHash: randomHash, sourceBucket: hotBucket, idempotencyKey: null })
+      expect(limited).toEqual({ status: 'rate_limited', retryAfterSeconds: 5 })
+      expect(executedSql.length).toBeGreaterThan(0)
+      expect(executedSql.every(q => q.startsWith('SELECT'))).toBe(true)
+      expect(
+        db.prepare("SELECT bucket_key FROM rate_limits WHERE bucket_key = 'supershare:ip:stale-429-check'").all(),
+      ).toHaveLength(1)
+      expect(db.prepare('SELECT code_id FROM supershare_redemptions').all()).toHaveLength(1)
+
+      // Next admitted request from an independent IP performs both deferred cleanups.
+      expect(s.redeemCode({ now, codeHash: randomHash, sourceBucket: hashSource('198.51.100.8'), idempotencyKey: null }).status).toBe('invalid')
+      expect(
+        db.prepare("SELECT bucket_key FROM rate_limits WHERE bucket_key = 'supershare:ip:stale-429-check'").all(),
+      ).toHaveLength(0)
+      expect(db.prepare('SELECT code_id FROM supershare_redemptions').all()).toHaveLength(0)
+    } finally {
+      warn.mockRestore()
       db.close()
+    }
+  })
+
+  it('isolates SuperShareCodes schema and DO overload from DonationWall webhooks, wall reads, and admin auth', async () => {
+    const ctx = environment()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const wallTables = ctx.wallDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>
+      const codeTables = ctx.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>
+      expect(wallTables.some(t => t.name.startsWith('supershare_'))).toBe(false)
+      expect(codeTables.some(t => t.name === 'donations' || t.name === 'admin_sessions' || t.name === 'donation_config')).toBe(false)
+
+      const overloaded = Object.assign(new Error('Durable Object overloaded'), { overloaded: true })
+      vi.spyOn(ctx.supershare, 'redeemCode').mockImplementation(() => { throw overloaded })
+      vi.spyOn(ctx.supershare, 'listCodeBatches').mockImplementation(() => { throw overloaded })
+
+      const redeemRes = await ctx.post('supershare/redeem', { code: generateCode() })
+      expect(redeemRes.status).toBe(503)
+      expect(ctx.wallCalls).not.toHaveBeenCalled()
+      expect(ctx.codeCalls).toHaveBeenCalledTimes(1)
+
+      // Public wall, payment webhook, and admin auth/donations continue serving cleanly from DONATION_WALL.
+      const wallRes = await handleWorkerFetch(new Request(`${origin}/v1/donations/wall`), ctx.env, { nowSec: () => now })
+      expect(wallRes.status).toBe(200)
+
+      const kofiRes = await handleWorkerFetch(
+        new Request(`${origin}/v1/donations/webhooks/kofi`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            data: JSON.stringify({
+              verification_token: 'kofi-test-token',
+              type: 'Donation',
+              kofi_transaction_id: 'KOFI-ISOLATED-1',
+              amount: '10.00',
+              currency: 'USD',
+              is_public: true,
+              from_name: 'Alice',
+              message: 'Great work',
+            }),
+          }).toString(),
+        }),
+        ctx.env,
+        { nowSec: () => now },
+      )
+      expect(kofiRes.status).toBe(200)
+
+      const loginRes = await ctx.post('admin/login', { password: ctx.env.DONATE_ADMIN_PASSWORD })
+      expect(loginRes.status).toBe(200)
+      const cookie = (loginRes.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+
+      const sessionRes = await handleWorkerFetch(
+        new Request(`${origin}/v1/admin/session`, { headers: { Cookie: cookie } }),
+        ctx.env,
+        { nowSec: () => now },
+      )
+      expect(sessionRes.status).toBe(200)
+      expect(ctx.codeCalls).toHaveBeenCalledTimes(1)
+
+      // Admin SuperShare routes fail closed with 503 when only SUPERSHARE_CODES is overloaded.
+      const batchesRes = await handleWorkerFetch(
+        new Request(`${origin}/v1/admin/supershare/batches`, { headers: { Cookie: cookie } }),
+        ctx.env,
+        { nowSec: () => now },
+      )
+      expect(batchesRes.status).toBe(503)
+      expect(await batchesRes.json()).toEqual({ error: 'service_unavailable' })
+      expect(ctx.codeCalls).toHaveBeenCalledTimes(2)
+      expect(errorSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      logSpy.mockRestore()
+      errorSpy.mockRestore()
+      ctx.close()
     }
   })
 })
@@ -263,25 +397,30 @@ describe('trusted ingress', () => {
 
   /* eslint-enable sonarjs/no-hardcoded-ip */
   it('fails closed on all three metered routes and keeps proxied clients independent', async () => {
-    const { db, calls, post } = environment()
-    const peer = { 'CF-Connecting-IP': proxy }
-    const data = { code: generateCode() }
-    for (const [path, body] of [
-      ['supershare/redeem', data],
-      ['admin/login', {}],
-      ['donations/crypto-intents', { amountUsd: '5' }],
-    ] as const) {
-      expect((await post(path, body, peer)).status).toBe(503)
-      expect((await post(path, body, { ...peer, 'X-Windshare-Source-Ip': 'bad' })).status).toBe(400)
+    const { wallCalls, codeCalls, post, close } = environment()
+    try {
+      const peer = { 'CF-Connecting-IP': proxy }
+      const data = { code: generateCode() }
+      for (const [path, body] of [
+        ['supershare/redeem', data],
+        ['admin/login', {}],
+        ['donations/crypto-intents', { amountUsd: '5' }],
+      ] as const) {
+        expect((await post(path, body, peer)).status).toBe(503)
+        expect((await post(path, body, { ...peer, 'X-Windshare-Source-Ip': 'bad' })).status).toBe(400)
+      }
+      expect(wallCalls).not.toHaveBeenCalled()
+      expect(codeCalls).not.toHaveBeenCalled()
+      const redeem = (ip: string) => post('supershare/redeem', data, { ...peer, 'X-Windshare-Source-Ip': ip })
+      for (let i = 0; i < 12; i++) expect((await redeem('2001:db8:2::1')).status).toBe(400)
+      const blocked = await redeem('2001:db8:2::2')
+      expect(blocked.status).toBe(429)
+      expect(blocked.headers.get('Retry-After')).toBe('5')
+      expect((await redeem('2001:db8:3::2')).status).toBe(400)
+      expect(wallCalls).not.toHaveBeenCalled()
+    } finally {
+      close()
     }
-    expect(calls).not.toHaveBeenCalled()
-    const redeem = (ip: string) => post('supershare/redeem', data, { ...peer, 'X-Windshare-Source-Ip': ip })
-    for (let i = 0; i < 12; i++) expect((await redeem('2001:db8:2::1')).status).toBe(400)
-    const blocked = await redeem('2001:db8:2::2')
-    expect(blocked.status).toBe(429)
-    expect(blocked.headers.get('Retry-After')).toBe('5')
-    expect((await redeem('2001:db8:3::2')).status).toBe(400)
-    db.close()
   })
 
   it('normalizes DONATE_PUBLIC_ORIGIN for proxied admin login and mutations and blocks empty Origin bypasses', async () => {
@@ -298,7 +437,7 @@ describe('trusted ingress', () => {
       })
       expect(mutateRes.status).toBe(201)
     } finally {
-      trailingSlash.db.close()
+      trailingSlash.close()
     }
 
     const emptyPublic = environment({ DONATE_PUBLIC_ORIGIN: '' })
@@ -330,7 +469,7 @@ describe('trusted ingress', () => {
         expect(await mutateBlocked.json()).toEqual({ error: 'forbidden_origin' })
       }
     } finally {
-      emptyPublic.db.close()
+      emptyPublic.close()
     }
   })
 })

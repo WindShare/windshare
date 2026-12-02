@@ -72,21 +72,32 @@ export default defineConfig([
     rules: {
       'no-restricted-imports': ['error', {
         patterns: [{
-          group: ['cloudflare:*', './wall-do*', './worker*', './admin/**'],
+          group: ['cloudflare:*', './wall-do*', './supershare/codes-do*', './worker*', './admin/**'],
           message: 'Pure domain modules must not depend on Cloudflare Workers runtime, Durable Objects, or HTTP routes.',
         }],
       }],
     },
   },
   {
-    // Single-threaded Durable Object owns SQLite state only; outbound provider
+    // Single-threaded Durable Objects own isolated SQLite state only; outbound provider
     // HTTP calls and edge routing belong in the stateless Worker entrypoint.
     files: ['src/wall-do.ts'],
     rules: {
       'no-restricted-imports': ['error', {
         patterns: [{
-          group: ['./worker*', './admin/**'],
-          message: 'DonationWall Durable Object must stay decoupled from HTTP routing and admin asset serving.',
+          group: ['./worker*', './router*', './admin/**', './supershare/**'],
+          message: 'DonationWall Durable Object must stay decoupled from HTTP routing, admin asset serving, and SuperShare storage.',
+        }],
+      }],
+    },
+  },
+  {
+    files: ['src/supershare/codes-do.ts'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [{
+          group: ['../worker*', '../router*', '../admin/**', '../wall-*', './redeem*', './admin-routes*'],
+          message: 'SuperShareCodes Durable Object must stay decoupled from HTTP routing and DonationWall storage.',
         }],
       }],
     },

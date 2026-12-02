@@ -82,14 +82,6 @@ export function consumeRateLimitInTx(
   const ipKey = `${scope}:ip:${clientIp}`
   const globalKey = policy.global === undefined ? null : `${scope}:global`
 
-  sql.exec(
-    `DELETE FROM rate_limits WHERE bucket_key IN (
-      SELECT bucket_key FROM rate_limits WHERE updated_at <= ? LIMIT ?
-    )`,
-    nowSec - RATE_LIMIT_STALE_SECONDS,
-    CLEANUP_BATCH_SIZE,
-  )
-
   const ipRow = firstRow(sql.exec(
     'SELECT tokens, updated_at FROM rate_limits WHERE bucket_key = ?',
     ipKey,
@@ -114,6 +106,15 @@ export function consumeRateLimitInTx(
   if (retryAfterSeconds > 0) {
     return { allowed: false, retryAfterSeconds }
   }
+
+  // Defer stale-bucket eviction until after admission so 429 rejections remain read-only.
+  sql.exec(
+    `DELETE FROM rate_limits WHERE bucket_key IN (
+      SELECT bucket_key FROM rate_limits WHERE updated_at <= ? LIMIT ?
+    )`,
+    nowSec - RATE_LIMIT_STALE_SECONDS,
+    CLEANUP_BATCH_SIZE,
+  )
 
   const upsertSql = `INSERT INTO rate_limits (bucket_key, tokens, updated_at)
     VALUES (?, ?, ?)

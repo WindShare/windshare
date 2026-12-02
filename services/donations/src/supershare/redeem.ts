@@ -1,5 +1,5 @@
 import type { DonationsEnv } from '../env'
-import { getDonationWallStub, hasMediaType, jsonResponse, parseJsonObject, readBoundedText } from '../http'
+import { getSuperShareCodesStub, hasMediaType, jsonResponse, parseJsonObject, readBoundedText } from '../http'
 import { IDEMPOTENCY_KEY_HEADER } from '../idempotency'
 import { emit } from '../log'
 import { requestSource } from '../source'
@@ -44,7 +44,7 @@ export async function handleRedeem(
     return jsonResponse({ error: 'invalid_idempotency_key' }, 400, NO_STORE)
   }
   try {
-    const result = await getDonationWallStub(env).redeemCode({
+    const result = await getSuperShareCodesStub(env).redeemCode({
       sourceBucket,
       codeHash: hashCode(code),
       idempotencyKey: key.value,

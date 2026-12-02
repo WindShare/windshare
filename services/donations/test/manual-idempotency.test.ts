@@ -8,7 +8,11 @@ import {
   type DonationRecord,
 } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
-import { createInMemoryWallStore, createWallNamespaceFromStore } from './wall-harness'
+import {
+  createInMemoryWallStore,
+  createUnreachableSuperShareNamespace,
+  createWallNamespaceFromStore,
+} from './wall-harness'
 
 const API_ORIGIN = 'https://donate.windshare.cc'
 
@@ -157,6 +161,7 @@ describe('POST /v1/admin/donations idempotency HTTP boundary and observability',
     let now = 1_700_000_000
     const env: DonationsEnv = {
       DONATION_WALL: createWallNamespaceFromStore(store),
+      SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
       AFDIAN_USER_ID: 'creator',
       ALLOWED_ORIGINS: 'https://windshare.cc',
       DONATE_API_ORIGIN: API_ORIGIN,

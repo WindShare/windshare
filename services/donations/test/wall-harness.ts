@@ -1,6 +1,5 @@
-import { SuperShareStore } from '../src/supershare/store'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
-import type { DonationWallRpc } from '../src/env'
+import type { DonationWallRpc, SuperShareCodesRpc } from '../src/env'
 import type {
   AdminConfigPatch,
   AdminDonationsCursor,
@@ -12,14 +11,13 @@ import type {
   CreateManualDonationInput,
   DonationProvider,
 } from '../src/model'
+import type { SqlStoragePort, Transaction } from '../src/sqlite'
+import { SuperShareStore } from '../src/supershare/store'
 import {
   WallStore,
   matchesIfNoneMatch,
-  type SqlStoragePort,
   type WallStoreOptions,
 } from '../src/wall-store'
-
-type TestWallStore = WallStore & { readonly supershare: SuperShareStore }
 
 export type AsyncWallStub = {
   [K in Exclude<keyof DonationWallRpc, keyof Rpc.DurableObjectBranded>]: DonationWallRpc[K] extends (...args: infer P) => infer R
@@ -27,15 +25,24 @@ export type AsyncWallStub = {
     : never
 }
 
-export interface WallHarnessOptions {
-  readonly storeOptions?: WallStoreOptions
+export type AsyncSuperShareStub = {
+  [K in Exclude<keyof SuperShareCodesRpc, keyof Rpc.DurableObjectBranded>]: SuperShareCodesRpc[K] extends (...args: infer P) => infer R
+    ? (...args: P) => Promise<R>
+    : never
+}
+
+export interface SqlHarnessOptions {
   readonly onSqlExec?: (query: string, bindings: readonly unknown[]) => void
 }
 
-export function createWallStoreFromDb(
+export interface WallHarnessOptions extends SqlHarnessOptions {
+  readonly storeOptions?: WallStoreOptions
+}
+
+function createSqliteBinding(
   db: DatabaseSync,
-  options?: WallHarnessOptions,
-): TestWallStore {
+  options?: SqlHarnessOptions,
+): { readonly sqlPort: SqlStoragePort; readonly runTx: Transaction } {
   const sqlPort: SqlStoragePort = {
     exec(query: string, ...bindings: unknown[]): Iterable<Record<string, unknown>> {
       options?.onSqlExec?.(query, bindings)
@@ -50,10 +57,10 @@ export function createWallStoreFromDb(
     },
   }
   let inTx = false
-  const runTx = <T,>(closure: () => T): T => {
+  const runTx: Transaction = <T,>(closure: () => T): T => {
     // Enforce flat transaction boundaries so tests catch any accidental nested runTx calls.
     if (inTx) {
-      throw new Error('nested WallStore transaction detected')
+      throw new Error('nested SQLite transaction detected')
     }
     inTx = true
     db.exec('BEGIN')
@@ -68,20 +75,45 @@ export function createWallStoreFromDb(
       inTx = false
     }
   }
-  return Object.assign(new WallStore(sqlPort, runTx, options?.storeOptions), { supershare: new SuperShareStore(sqlPort, runTx) })
+  return { sqlPort, runTx }
 }
 
-export function createInMemoryWallStoreWithDb(): { readonly store: TestWallStore; readonly db: DatabaseSync } {
+export function createWallStoreFromDb(
+  db: DatabaseSync,
+  options?: WallHarnessOptions,
+): WallStore {
+  const { sqlPort, runTx } = createSqliteBinding(db, options)
+  return new WallStore(sqlPort, runTx, options?.storeOptions)
+}
+
+export function createInMemoryWallStoreWithDb(
+  options?: WallHarnessOptions,
+): { readonly store: WallStore; readonly db: DatabaseSync } {
   const db = new DatabaseSync(':memory:')
-  return { store: createWallStoreFromDb(db), db }
+  return { store: createWallStoreFromDb(db, options), db }
 }
 
-export function createInMemoryWallStore(): TestWallStore {
+export function createInMemoryWallStore(): WallStore {
   return createInMemoryWallStoreWithDb().store
 }
 
+export function createSuperShareStoreFromDb(
+  db: DatabaseSync,
+  options?: SqlHarnessOptions,
+): SuperShareStore {
+  const { sqlPort, runTx } = createSqliteBinding(db, options)
+  return new SuperShareStore(sqlPort, runTx)
+}
+
+export function createInMemorySuperShareStoreWithDb(
+  options?: SqlHarnessOptions,
+): { readonly store: SuperShareStore; readonly db: DatabaseSync } {
+  const db = new DatabaseSync(':memory:')
+  return { store: createSuperShareStoreFromDb(db, options), db }
+}
+
 export function createWallNamespaceFromStore(
-  store: TestWallStore,
+  store: WallStore,
   options?: {
     readonly onCall?: () => void
     readonly overrides?: Partial<AsyncWallStub>
@@ -91,11 +123,6 @@ export function createWallNamespaceFromStore(
     options?.onCall?.()
   }
   const baseStub: AsyncWallStub = {
-    createCodes: async (...args) => { track(); return store.supershare.createCodes(...args) },
-    listCodeBatches: async (...args) => { track(); return store.supershare.listCodeBatches(...args) },
-    listBatchCodes: async (...args) => { track(); return store.supershare.listBatchCodes(...args) },
-    revokeCodes: async (...args) => { track(); return store.supershare.revokeCodes(...args) },
-    redeemCode: async (...args) => { track(); return store.supershare.redeemCode(...args) },
     getPublicWall: async (ifNoneMatch: string | null) => {
       track()
       const snapshot = store.getPublicWallSnapshot()
@@ -174,4 +201,52 @@ export function createWallNamespaceFromStore(
     idFromName: (name: string) => ({ toString: () => name }),
     get: () => stub,
   } as unknown as DurableObjectNamespace<DonationWallRpc>
+}
+
+export function createSuperShareNamespaceFromStore(
+  store: SuperShareStore,
+  options?: {
+    readonly onCall?: () => void
+    readonly overrides?: Partial<AsyncSuperShareStub>
+  },
+): DurableObjectNamespace<SuperShareCodesRpc> {
+  const track = (): void => {
+    options?.onCall?.()
+  }
+  const baseStub: AsyncSuperShareStub = {
+    createCodes: async (...args) => {
+      track()
+      return store.createCodes(...args)
+    },
+    listCodeBatches: async (...args) => {
+      track()
+      return store.listCodeBatches(...args)
+    },
+    listBatchCodes: async (...args) => {
+      track()
+      return store.listBatchCodes(...args)
+    },
+    revokeCodes: async (...args) => {
+      track()
+      return store.revokeCodes(...args)
+    },
+    redeemCode: async (...args) => {
+      track()
+      return store.redeemCode(...args)
+    },
+  }
+  const stub: AsyncSuperShareStub = { ...baseStub, ...options?.overrides }
+  return {
+    idFromName: (name: string) => ({ toString: () => name }),
+    get: () => stub,
+  } as unknown as DurableObjectNamespace<SuperShareCodesRpc>
+}
+
+export function createUnreachableSuperShareNamespace(): DurableObjectNamespace<SuperShareCodesRpc> {
+  return {
+    idFromName: (name: string) => ({ toString: () => name }),
+    get: () => {
+      throw new Error('unexpected SUPERSHARE_CODES Durable Object call in donation-only test')
+    },
+  } as unknown as DurableObjectNamespace<SuperShareCodesRpc>
 }

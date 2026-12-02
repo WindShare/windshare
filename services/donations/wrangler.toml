@@ -16,9 +16,17 @@ zone_name = "windshare.cc"
 name = "DONATION_WALL"
 class_name = "DonationWall"
 
+[[durable_objects.bindings]]
+name = "SUPERSHARE_CODES"
+class_name = "SuperShareCodes"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["DonationWall"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["SuperShareCodes"]
 
 [vars]
 AFDIAN_USER_ID = "735de47ce57c11f1b2c95254001e7c00"

@@ -1,6 +1,6 @@
 import { readAdminJsonBody, verifyAdminMutationGuards } from '../admin/guards'
 import type { DonationsEnv } from '../env'
-import { adminJsonResponse, getDonationWallStub } from '../http'
+import { adminJsonResponse, getSuperShareCodesStub } from '../http'
 import {
   MAX_CODES,
   MAX_NOTE_LENGTH,
@@ -51,7 +51,7 @@ function batchCursor(raw: string): BatchCursor | null {
 
 async function list(env: DonationsEnv, url: URL): Promise<Response> {
   const after = url.searchParams.get('after')
-  const stub = getDonationWallStub(env)
+  const stub = getSuperShareCodesStub(env)
   if (url.pathname === ROOT + '/batches') {
     const cursor = after === null ? null : batchCursor(after)
     if (after !== null && cursor === null) return adminJsonResponse({ error: 'invalid_cursor' }, 400)
@@ -78,7 +78,7 @@ export async function handleSuperShareAdmin(
   if (denied) return denied
   const body = await readAdminJsonBody(request)
   if (!body.ok) return body.response
-  const stub = getDonationWallStub(env)
+  const stub = getSuperShareCodesStub(env)
   if (url.pathname === ROOT + '/codes') {
     const now = nowSec()
     const input = batchInput(body.data, now)

@@ -1,16 +1,26 @@
 import { ADMIN_CSP } from './admin/assets'
-import { normalizeHttpOrigin, type DonationWallRpc, type DonationsEnv } from './env'
+import {
+  normalizeHttpOrigin,
+  type DonationWallRpc,
+  type DonationsEnv,
+  type SuperShareCodesRpc,
+} from './env'
 
 export const MAX_CRYPTO_INTENT_BODY_BYTES = 8 * 1024
 export const MAX_WEBHOOK_BODY_BYTES = 64 * 1024
 export const MAX_ADMIN_BODY_BYTES = 8 * 1024
 export const DONATION_WALL_INSTANCE_NAME = 'global'
+export const SUPERSHARE_CODES_INSTANCE_NAME = 'global'
 // __Host- binds the admin session cookie to this host (Secure, Path=/, no Domain)
 // so sibling *.windshare.cc origins cannot shadow it via a Domain=.windshare.cc cookie.
 export const ADMIN_COOKIE_NAME = '__Host-windshare_donate_admin'
 
 export function getDonationWallStub(env: DonationsEnv): DurableObjectStub<DonationWallRpc> {
   return env.DONATION_WALL.get(env.DONATION_WALL.idFromName(DONATION_WALL_INSTANCE_NAME))
+}
+
+export function getSuperShareCodesStub(env: DonationsEnv): DurableObjectStub<SuperShareCodesRpc> {
+  return env.SUPERSHARE_CODES.get(env.SUPERSHARE_CODES.idFromName(SUPERSHARE_CODES_INSTANCE_NAME))
 }
 
 export type BodyReadResult =

@@ -23,7 +23,7 @@ import type {
   ModerateVisibilityResult,
 } from './wall-store'
 
-export interface DonationWallRpc extends Rpc.DurableObjectBranded, SuperShareRpc {
+export interface DonationWallRpc extends Rpc.DurableObjectBranded {
   getPublicWall(ifNoneMatch: string | null): PublicWallReadResult
   createCryptoIntent(input: CreateCryptoIntentInput): CreateIntentResult
   getCryptoIntent(intentId: string, nowSec: number): CryptoCheckoutIntent | null
@@ -50,8 +50,11 @@ export interface DonationWallRpc extends Rpc.DurableObjectBranded, SuperShareRpc
   ): ModerateVisibilityResult
 }
 
+export interface SuperShareCodesRpc extends Rpc.DurableObjectBranded, SuperShareRpc {}
+
 export interface DonationsEnv {
   readonly DONATION_WALL: DurableObjectNamespace<DonationWallRpc>
+  readonly SUPERSHARE_CODES: DurableObjectNamespace<SuperShareCodesRpc>
   readonly AFDIAN_USER_ID: string
   readonly ALLOWED_ORIGINS: string
   readonly DONATE_API_ORIGIN: string

@@ -51,6 +51,7 @@ import { computePublicWallEtag, matchesIfNoneMatch } from '../src/wall-store'
 import {
   createInMemoryWallStore,
   createInMemoryWallStoreWithDb,
+  createUnreachableSuperShareNamespace,
   createWallNamespaceFromStore,
 } from './wall-harness'
 
@@ -737,6 +738,7 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
 
     const createEnv = (adminSecret?: string): DonationsEnv => ({
       DONATION_WALL: wallNamespace,
+      SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
       AFDIAN_USER_ID: 'creator',
       ALLOWED_ORIGINS: 'https://windshare.cc',
       DONATE_API_ORIGIN: origin,
@@ -976,6 +978,7 @@ describe('admin donations page limit normalization', () => {
     const adminPassword = randomBytes(16).toString('hex')
     const env: DonationsEnv = {
       DONATION_WALL: createWallNamespaceFromStore(store),
+      SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
       AFDIAN_USER_ID: 'creator',
       ALLOWED_ORIGINS: 'https://windshare.cc',
       DONATE_API_ORIGIN: origin,
@@ -1042,6 +1045,7 @@ function createSyncHarness() {
 
   const env: DonationsEnv = {
     DONATION_WALL: wallNamespace,
+    SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
     AFDIAN_USER_ID: 'creator',
     AFDIAN_TOKEN: 'afdian-token',
     AFDIAN_WEBHOOK_SECRET: 'afdian-webhook-secret',

@@ -169,6 +169,7 @@ beforeEach(() => {
         },
         durableObjects: {
           DONATION_WALL: { className: 'DonationWall', useSQLite: true },
+          SUPERSHARE_CODES: { className: 'SuperShareCodes', useSQLite: true },
         },
         outboundService: request => handleOutboundMock(currentOutbound, request),
       },

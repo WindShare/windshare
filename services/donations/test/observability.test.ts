@@ -6,6 +6,7 @@ import { handleWorkerFetch } from '../src/router'
 import { computeNowPaymentsSignature } from '../src/verify'
 import {
   createInMemoryWallStore,
+  createUnreachableSuperShareNamespace,
   createWallNamespaceFromStore,
   type AsyncWallStub,
 } from './wall-harness'
@@ -48,6 +49,7 @@ function createObservabilityHarness(overrides: Partial<AsyncWallStub> = {}) {
         ...overrides,
       },
     }),
+    SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
     AFDIAN_USER_ID: 'creator',
     AFDIAN_TOKEN: 'afdian-token',
     AFDIAN_WEBHOOK_SECRET: AFDIAN_SECRET,

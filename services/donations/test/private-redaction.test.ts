@@ -4,7 +4,11 @@ import { IDEMPOTENCY_KEY_HEADER } from '../src/idempotency'
 import type { DonationsEnv } from '../src/env'
 import type { DonationRecord, PublicWallResponse } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
-import { createInMemoryWallStore, createWallNamespaceFromStore } from './wall-harness'
+import {
+  createInMemoryWallStore,
+  createUnreachableSuperShareNamespace,
+  createWallNamespaceFromStore,
+} from './wall-harness'
 
 const API_ORIGIN = 'https://donate.windshare.cc'
 const KOFI_TOKEN = 'test-kofi-verification-token'
@@ -227,6 +231,7 @@ describe('Ko-fi webhook HTTP boundary and structured redaction logging', () => {
     let now = 1_700_000_000
     const env: DonationsEnv = {
       DONATION_WALL: createWallNamespaceFromStore(store),
+      SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
       AFDIAN_USER_ID: 'creator',
       KOFI_VERIFICATION_TOKEN: KOFI_TOKEN,
       ALLOWED_ORIGINS: 'https://windshare.cc',

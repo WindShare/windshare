@@ -30,6 +30,7 @@ import {
   md5Hex,
 } from '../src/verify'
 import { computePublicWallEtag } from '../src/wall-store'
+import { createUnreachableSuperShareNamespace } from './wall-harness'
 
 const EMPTY_WALL_JSON = JSON.stringify({ version: 0, entries: [], topSupporters: [] })
 const EMPTY_WALL_ETAG = computePublicWallEtag(0, EMPTY_WALL_JSON)
@@ -48,6 +49,7 @@ function createStubEnv(): DonationsEnv {
 
   return {
     DONATION_WALL: namespace,
+    SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
     AFDIAN_USER_ID: 'test-user',
     ALLOWED_ORIGINS: 'https://ws.ourworld.top, https://windshare.cc, invalid-origin',
     DONATE_API_ORIGIN: 'https://donate.windshare.cc',

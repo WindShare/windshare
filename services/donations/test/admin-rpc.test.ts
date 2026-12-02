@@ -4,6 +4,7 @@ import type { DonationsEnv } from '../src/env'
 import { handleWorkerFetch } from '../src/router'
 import {
   createInMemoryWallStore,
+  createUnreachableSuperShareNamespace,
   createWallNamespaceFromStore,
   type AsyncWallStub,
 } from './wall-harness'
@@ -18,6 +19,7 @@ describe('Admin DO RPC fail-closed error boundary', () => {
 
     const makeEnv = (overrides?: Partial<AsyncWallStub>): DonationsEnv => ({
       DONATION_WALL: createWallNamespaceFromStore(store, overrides === undefined ? undefined : { overrides }),
+      SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
       AFDIAN_USER_ID: 'creator',
       ALLOWED_ORIGINS: 'https://windshare.cc',
       DONATE_API_ORIGIN: origin,

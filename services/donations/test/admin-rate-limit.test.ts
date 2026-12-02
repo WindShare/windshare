@@ -9,6 +9,7 @@ import { normalizeClientIp, requestSource } from '../src/source'
 import { handleWorkerFetch } from '../src/router'
 import {
   createInMemoryWallStoreWithDb,
+  createUnreachableSuperShareNamespace,
   createWallNamespaceFromStore,
 } from './wall-harness'
 
@@ -22,6 +23,7 @@ function createAdminEnv(
 ): DonationsEnv {
   return {
     DONATION_WALL: createWallNamespaceFromStore(store, onCall === undefined ? undefined : { onCall }),
+    SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
     AFDIAN_USER_ID: 'creator',
     ALLOWED_ORIGINS: 'https://windshare.cc',
     DONATE_API_ORIGIN: API_ORIGIN,
@@ -132,6 +134,49 @@ describe('admin login per-IP isolation and high-entropy secret enforcement', () 
     const globalBlocked = store.consumeRateLimit('crypto', 'crypto-ip-overflow', NOW_SEC)
     expect(globalBlocked.allowed).toBe(false)
     expect(globalBlocked.retryAfterSeconds).toBe(2)
+  })
+
+  it('keeps rate-limited rejections read-only even when stale buckets exist, then evicts on admission', () => {
+    const executedSql: string[] = []
+    const { store, db } = createInMemoryWallStoreWithDb({
+      onSqlExec: (query) => {
+        executedSql.push(query.trimStart().toUpperCase())
+      },
+    })
+    try {
+      // Seed a stale bucket (> 1h old) before exhausting an active IP bucket.
+      expect(store.consumeRateLimit('admin_login', 'stale-ip', NOW_SEC - 3601).allowed).toBe(true)
+      for (let i = 0; i < 5; i += 1) {
+        expect(store.consumeRateLimit('admin_login', 'hot-ip', NOW_SEC).allowed).toBe(true)
+      }
+      // Exhaust crypto per-IP bucket too so both scopes are checked.
+      for (let i = 0; i < 5; i += 1) {
+        expect(store.consumeRateLimit('crypto', 'hot-ip', NOW_SEC).allowed).toBe(true)
+      }
+      // Re-insert a stale bucket so stale rows definitely exist during the rejected calls.
+      db.prepare('INSERT INTO rate_limits (bucket_key, tokens, updated_at) VALUES (?, ?, ?)').run(
+        'admin_login:ip:stale-pending',
+        4,
+        NOW_SEC - 3601,
+      )
+
+      executedSql.length = 0
+      expect(store.consumeRateLimit('admin_login', 'hot-ip', NOW_SEC).allowed).toBe(false)
+      expect(store.consumeRateLimit('crypto', 'hot-ip', NOW_SEC).allowed).toBe(false)
+      expect(executedSql.length).toBeGreaterThan(0)
+      expect(executedSql.every(q => q.startsWith('SELECT'))).toBe(true)
+      expect(
+        db.prepare("SELECT bucket_key FROM rate_limits WHERE bucket_key = 'admin_login:ip:stale-pending'").all(),
+      ).toHaveLength(1)
+
+      // The next admitted request performs the deferred stale-bucket cleanup.
+      expect(store.consumeRateLimit('admin_login', 'clean-ip', NOW_SEC).allowed).toBe(true)
+      expect(
+        db.prepare("SELECT bucket_key FROM rate_limits WHERE bucket_key = 'admin_login:ip:stale-pending'").all(),
+      ).toHaveLength(0)
+    } finally {
+      db.close()
+    }
   })
 
   it('rejects short or whitespace-padded DONATE_ADMIN_PASSWORD fail-closed before touching the DO', async () => {
