@@ -170,3 +170,45 @@ func TestResponseMapping(t *testing.T) {
 		t.Fatal("invalid retry timing")
 	}
 }
+
+func TestOversizedCodeRejectedLocally(t *testing.T) {
+	const jsonOverhead = len(`{"code":""}`)
+	var calls atomic.Int32
+	client, err := NewClient("https://example.com", transport(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(`{"error":"supershare_code_invalid"}`))}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exact 1024-byte JSON payload is still allowed through.
+	if _, err = client.Redeem(t.Context(), strings.Repeat("a", maxRequestBytes-jsonOverhead), "key"); !errors.Is(err, ErrInvalidCode) || calls.Load() != 1 {
+		t.Fatalf("boundary calls=%d err=%v", calls.Load(), err)
+	}
+	// One byte over the limit or JSON escaping past 1024 bytes fails locally without HTTP.
+	for _, code := range []string{
+		strings.Repeat("a", maxRequestBytes-jsonOverhead+1),
+		strings.Repeat("<", 200),
+	} {
+		if _, err = client.Redeem(t.Context(), code, "key"); !errors.Is(err, ErrInvalidCode) {
+			t.Fatalf("len=%d err=%v", len(code), err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("oversized codes sent %d HTTP requests", calls.Load()-1)
+	}
+	// Disabled client and canceled context still report ErrUnavailable first.
+	disabled, err := NewClient("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized := strings.Repeat("a", maxRequestBytes)
+	if _, err = disabled.Redeem(t.Context(), oversized, "key"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("disabled err=%v", err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err = client.Redeem(canceled, oversized, "key"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("canceled err=%v", err)
+	}
+}

@@ -1,6 +1,6 @@
 use super::{
     SuperShare,
-    redeem_flow::normalized,
+    redeem_flow::canonical_code,
     state::{OFFLINE_CODE, PREVIEW_CODE, Page, REDEEM_DELAY},
 };
 use crate::live::{HostChange, HostStore};
@@ -50,7 +50,15 @@ impl SuperShare {
                 .detach();
             }
             RedeemMode::Native(host) => {
-                let code = normalized(raw);
+                let Some(code) = canonical_code(raw) else {
+                    self.redemption.reject_invalid();
+                    tracing::info!(
+                        event = "supershare.code_rejected_locally",
+                        session = std::process::id(),
+                        reason = "invalid_format",
+                    );
+                    return;
+                };
                 let Ok(key) = self.redemption.key(&code) else {
                     self.redemption.start(None);
                     return;

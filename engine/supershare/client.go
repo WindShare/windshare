@@ -20,11 +20,14 @@ import (
 type Plan string
 
 const (
-	Month            Plan = "month"
-	LongTerm         Plan = "long_term"
-	attemptTimeout        = 6 * time.Second
-	totalTimeout          = 2 * attemptTimeout
-	maxResponseBytes      = 4096
+	Month          Plan = "month"
+	LongTerm       Plan = "long_term"
+	attemptTimeout      = 6 * time.Second
+	totalTimeout        = 2 * attemptTimeout
+	// Matches MAX_REDEEM_BYTES in services/donations/src/supershare/redeem.ts so
+	// oversized codes fail locally as ErrInvalidCode instead of HTTP 413 -> ErrUnavailable.
+	maxRequestBytes  = 1024
+	maxResponseBytes = 4096
 )
 
 var (
@@ -82,6 +85,9 @@ func (c *Client) Redeem(ctx context.Context, code, key string) (Plan, error) {
 	}{code})
 	if err != nil {
 		return "", ErrUnavailable
+	}
+	if len(body) > maxRequestBytes {
+		return "", ErrInvalidCode
 	}
 	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()

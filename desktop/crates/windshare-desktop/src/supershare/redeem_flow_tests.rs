@@ -62,9 +62,9 @@ fn redemption_survives_navigation_and_renews_across_sources_once() {
 fn ambiguous_attempts_keep_one_random_identity_until_submitted_code_or_outcome_changes() {
     let mut flow = RedeemFlow::default();
     let mut state = State::default();
-    let code = normalized("ws-WSoi-labc-defg-hijk");
+    let code = canonical_code("ws-WSoi-labc-defg-hijk").unwrap();
     assert_eq!(code, "WS011ABCDEFGH1JK");
-    assert_eq!(normalized(&code), code);
+    assert_eq!(canonical_code(&code).as_deref(), Some(code.as_str()));
     let key = flow.key(&code).unwrap();
     assert_eq!(key.len(), 32);
     for status in [
@@ -86,14 +86,67 @@ fn ambiguous_attempts_keep_one_random_identity_until_submitted_code_or_outcome_c
     flow.changed(state);
     assert_eq!(flow.status(state), Redemption::Ready);
     assert_eq!(key, flow.key(&code).unwrap());
+    flow.reject_invalid();
+    assert_eq!(flow.status(state), Redemption::Invalid);
+    assert!(flow.can_edit(state));
+    assert_eq!(key, flow.key(&code).unwrap());
+    flow.changed(state);
+    assert_eq!(flow.status(state), Redemption::Ready);
+    assert_eq!(key, flow.key(&code).unwrap());
     flow.start(Some("final".into()));
     flow.finish("final", RedemptionStatus::Invalid, &mut state, UNIX_EPOCH);
     let fresh = flow.key(&code).unwrap();
     assert_ne!(fresh, key);
     flow.changed(state);
     assert_eq!(fresh, flow.key(&code).unwrap());
-    let other = normalized("another code");
+    let other = canonical_code("WS-1234-5678-9ABC-DEFG").unwrap();
     let rotated = flow.key(&other).unwrap();
     assert_ne!(rotated, fresh);
     assert_ne!(rotated, flow.key(&code).unwrap());
+}
+
+#[test]
+fn canonical_code_matches_server_format_and_rejects_malformed_inputs() {
+    assert_eq!(
+        canonical_code(" \u{feff}ws- WSoi-labc\u{00a0}defg\u{3000}hijk\u{feff} ").as_deref(),
+        Some("WS011ABCDEFGH1JK"),
+    );
+    assert_eq!(
+        canonical_code("0123456789ABCDEF").as_deref(),
+        Some("0123456789ABCDEF"),
+    );
+    assert_eq!(
+        canonical_code("GHJKMNPQRSTVWXYZ").as_deref(),
+        Some("GHJKMNPQRSTVWXYZ"),
+    );
+    assert_eq!(
+        canonical_code("WS-0000-0000-0000-0000").as_deref(),
+        Some("0000000000000000"),
+    );
+
+    let oversized = "A".repeat(300 * 1024);
+    for invalid in [
+        "",
+        "   ",
+        "\u{feff}",
+        "---",
+        " - - ",
+        "UUUUUUUUUUUUUUUU",
+        "WS-U000-0000-0000-0000",
+        "WS-0000-0000-0000-000",
+        "0000-0000-0000-000",
+        "AB0000000000000000",
+        "WS-0000-0000-0000-00000",
+        "WS-0000\u{0085}0000-0000-0000",
+        "WS-0000-0000-0000-000!",
+        "WS-中文-0000-0000-0000",
+        "https://share.example/tVW-68OSeLBZTpU-#secret",
+        oversized.as_str(),
+    ] {
+        assert_eq!(
+            canonical_code(invalid),
+            None,
+            "unexpectedly accepted {invalid:?}"
+        );
+    }
 }

@@ -3,6 +3,9 @@ use std::{fmt::Write as _, time::SystemTime};
 use windshare_host::{RedemptionStatus, SuperSharePlan};
 
 const KEY_BYTES: usize = 16;
+const CODE_LENGTH: usize = 16;
+const CODE_PREFIX: &str = "WS";
+const PREFIXED_CODE_LENGTH: usize = CODE_PREFIX.len() + CODE_LENGTH;
 
 // Keep the secret and its retry identity outside the diagnostic State snapshot.
 #[derive(Default)]
@@ -21,21 +24,35 @@ enum Phase {
     RateLimited(u32),
 }
 
-pub(super) fn normalized(raw: &str) -> String {
-    let compact: String = raw
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .map(|c| match c.to_ascii_uppercase() {
+const fn is_code_separator(ch: char) -> bool {
+    // Match ECMAScript `/[\s-]/gu` in `services/donations/src/supershare/code.ts`,
+    // including UTF-8 BOM (U+FEFF) and excluding U+0085 (NEL).
+    ch == '-' || ch == '\u{feff}' || (ch.is_whitespace() && ch != '\u{0085}')
+}
+
+pub(super) fn canonical_code(raw: &str) -> Option<String> {
+    let mut compact = String::with_capacity(PREFIXED_CODE_LENGTH);
+    for ch in raw.chars() {
+        if is_code_separator(ch) {
+            continue;
+        }
+        if !ch.is_ascii_alphanumeric() || compact.len() == PREFIXED_CODE_LENGTH {
+            return None;
+        }
+        let mapped = match ch.to_ascii_uppercase() {
             'I' | 'L' => '1',
             'O' => '0',
+            'U' => return None,
             other => other,
-        })
-        .collect();
-    if compact.len() == 18 && compact.starts_with("WS") {
-        compact[2..].to_owned()
-    } else {
-        compact
+        };
+        compact.push(mapped);
     }
+    let code = if compact.len() == PREFIXED_CODE_LENGTH && compact.starts_with(CODE_PREFIX) {
+        &compact[CODE_PREFIX.len()..]
+    } else {
+        compact.as_str()
+    };
+    (code.len() == CODE_LENGTH).then(|| code.to_owned())
 }
 
 impl RedeemFlow {
@@ -56,6 +73,12 @@ impl RedeemFlow {
 
     pub fn start(&mut self, id: Option<String>) {
         self.phase = id.map_or(Phase::Unavailable, Phase::Pending);
+    }
+
+    pub fn reject_invalid(&mut self) {
+        // Keep any prior retry identity intact so a local typo or mispaste after
+        // a transient failure does not break idempotent replay of the valid code.
+        self.phase = Phase::Invalid;
     }
 
     pub fn pending_id(&self) -> Option<&str> {
