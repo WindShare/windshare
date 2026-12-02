@@ -354,13 +354,14 @@ impl Desktop {
             .iter()
             .map(|op| (op.id.as_str(), op))
             .collect();
+        let has_account = super::projection::has_official_account(model);
         for share in &mut self.shares {
             let ShareSource::Native { operation_id } = &share.source else {
                 continue;
             };
             if let Some(operation) = operations.get(operation_id.as_str()) {
                 let was_ready = share.live_publication().is_some();
-                super::projection::update_share(share, operation);
+                super::projection::update_share(share, operation, has_account);
                 if !was_ready && share.live_publication().is_some() {
                     tracing::info!(
                         event = "share.ready",

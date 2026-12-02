@@ -102,7 +102,7 @@ fn share_error_from_failure_drops_empty_paths() {
         config_failure: None,
     };
     assert_eq!(
-        ShareError::from_failure(&empty_source),
+        ShareError::from_failure(&empty_source, false),
         ShareError::CloudPlaceholder { path: None }
     );
 
@@ -118,9 +118,44 @@ fn share_error_from_failure_drops_empty_paths() {
         config_failure: None,
     };
     assert_eq!(
-        ShareError::from_failure(&empty_collision),
+        ShareError::from_failure(&empty_collision, false),
         ShareError::Message("collision fallback".into())
     );
+
+    let anon_disallowed = Failure {
+        code: "startup_failed".into(),
+        message: "raw fallback".into(),
+        engine_code: Some("relay_anonymous_disallowed".into()),
+        source_path: None,
+        selection_collision: None,
+        config_failure: None,
+    };
+    let parsed_guest = ShareError::from_failure(&anon_disallowed, false);
+    assert_eq!(
+        parsed_guest,
+        ShareError::RelayAnonymousDisallowed { has_account: false }
+    );
+    assert!(
+        Language::English
+            .share_error(&parsed_guest)
+            .contains("Create an account or sign in")
+    );
+    assert!(
+        Language::SimplifiedChinese
+            .share_error(&parsed_guest)
+            .contains("创建或登录账号")
+    );
+    let parsed_signed_in = ShareError::from_failure(&anon_disallowed, true);
+    assert_eq!(
+        parsed_signed_in,
+        ShareError::RelayAnonymousDisallowed { has_account: true }
+    );
+    let signed_in_en = Language::English.share_error(&parsed_signed_in);
+    assert!(signed_in_en.contains("Refresh your account"));
+    assert!(!signed_in_en.to_lowercase().contains("anonymous fallback"));
+    let signed_in_zh = Language::SimplifiedChinese.share_error(&parsed_signed_in);
+    assert!(signed_in_zh.contains("刷新账号"));
+    assert!(!signed_in_zh.contains("匿名回退"));
 }
 
 #[test]
@@ -180,7 +215,7 @@ fn config_failure_localizes_load_and_save_operations() {
     assert!(zh_disk_full.contains("无法保存配置文件"));
     assert!(zh_disk_full.contains("磁盘空间不足"));
 
-    let share_error = ShareError::from_failure(&empty_env);
+    let share_error = ShareError::from_failure(&empty_env, false);
     assert_eq!(
         share_error.message(Language::SimplifiedChinese),
         Language::SimplifiedChinese.failure_message(&empty_env)

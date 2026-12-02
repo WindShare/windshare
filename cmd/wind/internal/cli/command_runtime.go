@@ -215,6 +215,8 @@ func (runtime *commandRuntime) ObserveEngine(obs engine.Observation) {
 	switch value := obs.Event.(type) {
 	case engine.RelayAvailability:
 		runtime.human.RenderRelayAvailability(value)
+	case engine.RelayAuthorization:
+		runtime.human.RenderRelayAuthorization(value)
 	case engine.RelayConnected:
 		runtime.human.RenderRelayConnected(isShare)
 	case engine.RelayRecovery:
@@ -314,6 +316,10 @@ func (runtime *commandRuntime) failToStart(cause error) int {
 }
 
 func (runtime *commandRuntime) StageCommandFailure(exit int, failure engine.Failure) {
+	runtime.StageCommandFailureWithOverride(exit, failure, "")
+}
+
+func (runtime *commandRuntime) StageCommandFailureWithOverride(exit int, failure engine.Failure, overrideMessage string) {
 	if runtime == nil {
 		return
 	}
@@ -329,7 +335,7 @@ func (runtime *commandRuntime) StageCommandFailure(exit int, failure engine.Fail
 			Failure:  failure.DiagnosticValue(),
 		},
 		renderHuman: func(h *humanoutput.Renderer) {
-			h.RenderCommandFailed(commandKind, failure)
+			h.RenderCommandFailedWithOverride(commandKind, failure, overrideMessage)
 		},
 	})
 }
@@ -496,7 +502,7 @@ func sourceRecordLevel(rec diagnostics.Record) string {
 	switch rec.Name() {
 	case "warning", "fallback", "source_omissions":
 		return "warn"
-	case "relay_recovering":
+	case "relay_authorization", "relay_recovering":
 		if rec.Payload().Get("failure").Present() {
 			return "warn"
 		}

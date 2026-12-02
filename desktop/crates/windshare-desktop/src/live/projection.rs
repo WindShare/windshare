@@ -3,13 +3,28 @@ use crate::{
     sharing::SharePublication,
 };
 use std::time::{Duration, SystemTime};
-use windshare_host::{Operation, OperationState, Outcome, SelectedRoot, ShareState as HostState};
+use windshare_host::{
+    Model, Operation, OperationState, Outcome, SelectedRoot, ShareState as HostState,
+};
 use windshare_ui::Icon;
 
-pub fn update_share(share: &mut Share, operation: &Operation) {
+pub fn has_official_account(model: &Model) -> bool {
+    model
+        .account
+        .as_ref()
+        .is_some_and(|view| !view.status.account.is_empty())
+}
+
+pub fn update_share(share: &mut Share, operation: &Operation, has_account: bool) {
+    // Freeze the account presence recorded when RelayAnonymousDisallowed was
+    // first observed so later sign-ins or sign-outs never rewrite past failures.
+    let frozen_has_account = match share.error() {
+        Some(ShareError::RelayAnonymousDisallowed { has_account }) => Some(*has_account),
+        _ => None,
+    };
     let error = operation
         .failure()
-        .map(ShareError::from_failure)
+        .map(|failure| ShareError::from_failure(failure, frozen_has_account.unwrap_or(has_account)))
         .or_else(|| {
             operation
                 .error()
@@ -139,3 +154,7 @@ pub fn byte_size(bytes: u64) -> String {
     }
     format!("{bytes} B")
 }
+
+#[cfg(test)]
+#[path = "projection_tests.rs"]
+mod tests;

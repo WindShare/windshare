@@ -2,12 +2,54 @@ package engine
 
 import (
 	"errors"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/networkruntime"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
+
+// RelayAuthorization reports per-relay official admission waits, denials, and
+// anonymous-share exclusions across startup and recovery. Keeping admission
+// distinct from RelayRecovery prevents authorization states from mimicking
+// transport reconnect recovery.
+type RelayAuthorization struct {
+	Origin        RelayOrigin
+	Attempt       uint32
+	Generation    uint64
+	State         serviceauthority.AdmissionState
+	Terminal      bool
+	AfterDial     bool
+	Duration      time.Duration
+	Failure       *Failure
+	ShareInstance [16]byte
+}
+
+func (RelayAuthorization) EngineEvent() {}
+
+func (e RelayAuthorization) DiagnosticRecord() diagnostics.Record {
+	fields := diagnostics.Fields{
+		"relay_origin":          e.Origin.diagnosticValue(),
+		"attempt":               diagnostics.Number(float64(e.Attempt)),
+		"connection_generation": diagnostics.Uint(e.Generation),
+		"state":                 diagnostics.Text(e.State.Name()),
+		"terminal":              diagnostics.Bool(e.Terminal),
+	}
+	if e.AfterDial {
+		fields["after_dial"] = diagnostics.Bool(true)
+		fields["duration_ms"] = diagnostics.Millis(max(e.Duration, 0))
+	}
+	if e.ShareInstance != ([16]byte{}) {
+		fields["share_instance"] = diagnostics.Identity(e.ShareInstance[:])
+	}
+	if e.Failure != nil && e.Failure.Valid() {
+		fields["failure"] = e.Failure.DiagnosticValue()
+	}
+	return diagnostics.New("relay_authorization", fields)
+}
 
 type ShareAuthorizationKind string
 
@@ -61,7 +103,8 @@ func registrationDenied(cause error) bool {
 	if rejection, ok := errors.AsType[*relayv2.RelayError](cause); ok && rejection.Code == v2.ErrorAccessDenied {
 		return true
 	}
-	if auth, ok := errors.AsType[*relayset.AuthorizationError](cause); ok && auth.State == relayset.AuthorizationDenied {
+	if auth, ok := errors.AsType[*relayset.AuthorizationError](cause); ok &&
+		(auth.State == relayset.AuthorizationDenied || auth.State == relayset.AuthorizationAnonymousDisallowed) {
 		return true
 	}
 	return false

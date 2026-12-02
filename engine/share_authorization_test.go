@@ -121,3 +121,74 @@ func TestShareSnapshotTerminalAttributesOfficialAuthorizationAfterStandbyFallbac
 		t.Fatalf("terminal authorization after standby denial = %+v, want official", terminal.Authorization)
 	}
 }
+
+func TestDescribeFailureRanksAuthorizationErrorsDeterministically(t *testing.T) {
+	preDialAnon := &relayset.RegistrationFailure{
+		URL:   "https://cn1.example",
+		Cause: &relayset.AuthorizationError{State: relayset.AuthorizationAnonymousDisallowed, Cause: errors.New("relay does not allow anonymous shares")},
+	}
+	postDialAnon := &relayset.RegistrationFailure{
+		URL: "https://eu1.example",
+		Cause: &relayset.AuthorizationError{
+			State: relayset.AuthorizationAnonymousDisallowed,
+			Cause: &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+		},
+	}
+	denied := &relayset.RegistrationFailure{
+		URL:   "https://eu2.example",
+		Cause: &relayset.AuthorizationError{State: relayset.AuthorizationDenied},
+	}
+	relayDenied := &relayset.RegistrationFailure{
+		URL:   "https://self.example",
+		Cause: &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+	}
+	relayStopped := &relayset.RegistrationFailure{
+		URL:   "https://us2.example",
+		Cause: &relayv2.RelayError{Code: v2.ErrorStopped},
+	}
+	transient := &relayset.RegistrationFailure{
+		URL:   "https://us1.example",
+		Cause: &relayset.AuthorizationError{State: relayset.AuthorizationTemporaryFailure},
+	}
+	transientWithRetry := &relayset.RegistrationFailure{
+		URL:   "https://us3.example",
+		Cause: &relayv2.RelayError{Code: v2.ErrorAdmission, RetryAfter: 3 * time.Second},
+	}
+
+	// Post-dial anonymous rejection wraps *relayv2.RelayError{ErrorAccessDenied}
+	// and must still classify as FailureRelayAnonymousDisallowed rather than
+	// letting the wrapped transport error hijack it into FailureRelayAccessDenied.
+	for _, err := range []error{
+		preDialAnon,
+		postDialAnon,
+		errors.Join(preDialAnon, postDialAnon),
+		errors.Join(postDialAnon, preDialAnon),
+		errors.Join(transient, postDialAnon),
+		errors.Join(transientWithRetry, postDialAnon),
+	} {
+		if f, ok := DescribeFailure(err); !ok || f.Code != FailureRelayAnonymousDisallowed {
+			t.Fatalf("DescribeFailure(%v) = (%+v, %v), want FailureRelayAnonymousDisallowed", err, f, ok)
+		}
+	}
+	for _, err := range []error{
+		errors.Join(postDialAnon, denied),
+		errors.Join(denied, postDialAnon),
+		errors.Join(postDialAnon, relayDenied),
+		errors.Join(relayDenied, postDialAnon),
+	} {
+		if f, ok := DescribeFailure(err); !ok || f.Code != FailureRelayAccessDenied {
+			t.Fatalf("DescribeFailure(%v) = (%+v, %v), want FailureRelayAccessDenied", err, f, ok)
+		}
+	}
+	for _, err := range []error{
+		errors.Join(postDialAnon, relayStopped),
+		errors.Join(relayStopped, postDialAnon),
+	} {
+		if f, ok := DescribeFailure(err); !ok || f.Code != FailureRelayStopped {
+			t.Fatalf("DescribeFailure(%v) = (%+v, %v), want FailureRelayStopped", err, f, ok)
+		}
+	}
+	if f, ok := DescribeFailure(errors.Join(transient, transientWithRetry)); !ok || f.Code != FailureRelayUnavailable || f.RetryAfter != 3*time.Second {
+		t.Fatalf("transient+retry = (%+v, %v), want FailureRelayUnavailable with RetryAfter=3s", f, ok)
+	}
+}

@@ -87,13 +87,13 @@ func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFacto
 	return newSender(ctx, urls, fallback, dial)
 }
 
-func (s *Sender) advanceStartupLocked(url string, registration routeRegistration) func() {
+func (s *Sender) advanceStartupLocked(url string, registration routeRegistration, allowZoneSubstitute bool) func() {
 	f := s.startup
 	if f == nil || s.everReady || s.firstReady != "" || s.stopping || s.ctx.Err() != nil {
 		return nil
 	}
 	if registration.failed() {
-		if notify, advanced := s.initialFailureLocked(url); advanced {
+		if notify, advanced := s.initialFailureLocked(url, allowZoneSubstitute); advanced {
 			return notify
 		}
 		// A route failure can leave every remaining official route blocked on shared
@@ -106,7 +106,7 @@ func (s *Sender) advanceStartupLocked(url string, registration routeRegistration
 	return nil
 }
 
-func (s *Sender) initialFailureLocked(url string) (func(), bool) {
+func (s *Sender) initialFailureLocked(url string, allowZoneSubstitute bool) (func(), bool) {
 	f := s.startup
 	if f == nil {
 		return nil, false
@@ -115,9 +115,11 @@ func (s *Sender) initialFailureLocked(url string) (func(), bool) {
 		return nil, false
 	}
 	delete(f.untried, url)
-	if replacement := f.substitute(url); replacement != "" {
-		s.replaceActiveLocked(f, url, replacement)
-		return f.notification(FallbackReasonZoneSubstitute, []string{url}, []string{replacement}), true
+	if allowZoneSubstitute {
+		if replacement := f.substitute(url); replacement != "" {
+			s.replaceActiveLocked(f, url, replacement)
+			return f.notification(FallbackReasonZoneSubstitute, []string{url}, []string{replacement}), true
+		}
 	}
 	if len(f.untried) != 0 {
 		return nil, false
@@ -276,6 +278,13 @@ func (s *Sender) replaceActiveLocked(f *startupFallback, old, next string) {
 	f.active[slices.Index(f.active, old)] = next
 	f.untried[next] = struct{}{}
 	s.startLocked(next, f.dial)
+}
+
+func (f *startupFallback) dropActive(url string) {
+	delete(f.untried, url)
+	if i := slices.Index(f.active, url); i >= 0 {
+		f.active = slices.Delete(f.active, i, i+1)
+	}
 }
 
 func (s *Sender) retireRouteLocked(url string) {

@@ -37,7 +37,7 @@ func TestAnonymousAttributionWaitsForEveryRegistrationOutcome(t *testing.T) {
 			share := service.NewShareAuthorization(t.Context())
 			defer share.Close()
 			for _, address := range []string{"primary", "secondary"} {
-				service.nodes.put(address, &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+				service.nodes.put(address, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 			}
 			first := reserveBearer(t, &Source{share: share, address: "primary"}, "")
 			if err := service.install(t.Context(), Record{}, ticket, true); err != nil {
@@ -101,7 +101,7 @@ func TestFirstShareUsesNewTicketAfterAnonymousUpgradeFailure(t *testing.T) {
 	}))
 	t.Cleanup(backup.Close)
 
-	service.nodes.put(anonymous.URL, &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put(anonymous.URL, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 	share := service.NewShareAuthorization(ctx)
 	defer share.Close()
 	registration := testRegistrationConfig(t)
@@ -144,6 +144,80 @@ func TestFirstShareUsesNewTicketAfterAnonymousUpgradeFailure(t *testing.T) {
 	}
 	if set.ReadyRelayURL() != backup.URL {
 		t.Fatal("the account relay did not publish the original share")
+	}
+}
+
+func TestFirstShareUsesNewTicketAfterStaleAnonymousAccessDenied(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	config, ticket := accountFixture(t)
+	service := testService(t, config)
+
+	dialedAnon := make(chan struct{}, 1)
+	releaseDeny := make(chan struct{})
+	staleAnon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			select {
+			case dialedAnon <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-releaseDeny:
+		case <-ctx.Done():
+			return
+		}
+		serveTestAccountRegistration(t, ctx, w, r, ticket.Ticket)
+	}))
+	t.Cleanup(staleAnon.Close)
+	accountOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveTestAccountRegistration(t, ctx, w, r, ticket.Ticket)
+	}))
+	t.Cleanup(accountOnly.Close)
+
+	service.nodes.put(staleAnon.URL, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put(accountOnly.URL, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAuthenticated, available: true, expires: config.Now().Add(time.Hour)})
+	share := service.NewShareAuthorization(ctx)
+	defer share.Close()
+	registration := testRegistrationConfig(t)
+	waiting := make(chan struct{}, 1)
+	set, err := relayset.NewSender(ctx, []string{staleAnon.URL, accountOnly.URL}, func(_ context.Context, address string) (relayset.SenderEndpoint, error) {
+		candidate := registration
+		candidate.Candidate = relayset.Candidate{PublicURL: address, Authorization: &Source{share: share, address: address}}
+		candidate.ObserveAttempt = func(attempt relayset.Attempt) {
+			if address == accountOnly.URL && attempt.State == relayset.AttemptAuthorization &&
+				attempt.Authorization == relayset.AuthorizationPendingAttribution {
+				select {
+				case waiting <- struct{}{}:
+				default:
+				}
+			}
+		}
+		return relayset.NewSenderLifecycle(candidate)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer set.StopRecovery()
+	for _, stage := range []<-chan struct{}{dialedAnon, waiting} {
+		select {
+		case <-stage:
+		case <-ctx.Done():
+			t.Fatalf("stale anonymous dial or pending-attribution wait not reached: %v", ctx.Err())
+		}
+	}
+	if err := service.install(ctx, Record{}, ticket, true); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseDeny)
+	if err := set.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady() = %v, want account-only sibling to succeed after stale anonymous refusal", err)
+	}
+	if set.ReadyRelayURL() != accountOnly.URL {
+		t.Fatalf("ReadyRelayURL() = %q, want %q", set.ReadyRelayURL(), accountOnly.URL)
+	}
+	if got := service.nodes.policy(staleAnon.URL, Node{Key: [32]byte{1}}); got != nodeAnonymousUnknown {
+		t.Fatalf("stale anonymous cache policy = %v, want evicted (nodeAnonymousUnknown)", got)
 	}
 }
 
@@ -194,6 +268,62 @@ func TestAccountReservationNotSentReleasesTentativeCredential(t *testing.T) {
 	}
 	requireBearer(t, &Source{share: unbound, address: "primary"}, second.Ticket)
 	requireBearer(t, &Source{share: prebound, address: "primary"}, first.Ticket)
+}
+
+func TestAnonymousShareExcludesKnownAccountOnlyRelayWithoutDialing(t *testing.T) {
+	config, ticket := accountFixture(t)
+	service := testService(t, config)
+	service.nodes.put("anonymous-node", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put("account-only", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAuthenticated, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put("budget-exhausted", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayBudgetExhausted, available: true, expires: config.Now().Add(time.Hour)})
+
+	share := service.NewShareAuthorization(t.Context())
+	defer share.Close()
+	anonSource := &Source{share: share, address: "anonymous-node"}
+	accountOnlySource := &Source{share: share, address: "account-only"}
+	budgetSource := &Source{share: share, address: "budget-exhausted"}
+	unknownSource := &Source{share: share, address: "uncached-node"}
+
+	// Before attribution commits, account-only nodes remain eligible (the share could still bind an account).
+	if !accountOnlySource.EligibleForShare() {
+		t.Fatal("account-only relay marked ineligible before attribution committed")
+	}
+
+	reserved := anonSource.ReserveRegistrationAuthorization()
+	if reserved.State != serviceauthority.AdmissionReady || reserved.Bearer != "" || !reserved.Anonymous {
+		t.Fatalf("anonymous reservation = %+v, want ready anonymous", reserved)
+	}
+	reserved.Reservation.Finish(serviceauthority.RegistrationMayHaveBeenSent)
+
+	if accountOnlySource.EligibleForShare() {
+		t.Fatal("known account-only relay stayed eligible after anonymous commit")
+	}
+	if !anonSource.EligibleForShare() || !unknownSource.EligibleForShare() || !budgetSource.EligibleForShare() {
+		t.Fatal("anonymous, uncached, or transiently budget-exhausted relay wrongly excluded after anonymous commit")
+	}
+
+	excluded := accountOnlySource.ReserveRegistrationAuthorization()
+	if excluded.State != serviceauthority.AdmissionAnonymousDisallowed || excluded.Bearer != "" || excluded.Anonymous {
+		t.Fatalf("account-only relay authorization = %+v, want anonymous_disallowed", excluded)
+	}
+	// Transiently budget-exhausted and uncached nodes stay retryable on already-anonymous shares.
+	for _, candidate := range []*Source{budgetSource, unknownSource} {
+		fallback := candidate.ReserveRegistrationAuthorization()
+		if fallback.State != serviceauthority.AdmissionReady || fallback.Bearer != "" || !fallback.Anonymous {
+			t.Fatalf("%s after anonymous commit = %+v, want ready anonymous", candidate.address, fallback)
+		}
+	}
+
+	// Account-bound shares must never set Anonymous=true and keep account-only nodes eligible.
+	if err := service.install(t.Context(), Record{}, ticket, true); err != nil {
+		t.Fatal(err)
+	}
+	accountShare := service.NewShareAuthorization(t.Context())
+	defer accountShare.Close()
+	accountAuth := (&Source{share: accountShare, address: "account-only"}).ReserveRegistrationAuthorization()
+	if accountAuth.State != serviceauthority.AdmissionReady || accountAuth.Bearer != ticket.Ticket || accountAuth.Anonymous {
+		t.Fatalf("account authorization = %+v, want ready non-anonymous ticket", accountAuth)
+	}
 }
 
 func testRegistrationConfig(t *testing.T) relayset.SenderLifecycleConfig {

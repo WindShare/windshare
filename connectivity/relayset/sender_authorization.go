@@ -8,23 +8,28 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
-// AuthorizationSource reserves authorization for one fresh registration. Waiting
+// AuthorizationSource owns registration authorization, policy-cache
+// invalidation, and publication eligibility for one relay route. Waiting
 // results describe the revision to watch and hold no reservation or dial slot.
 type AuthorizationSource interface {
 	ReserveRegistrationAuthorization() Authorization
+	ReserveRecoveryAuthorization() Authorization
+	InvalidateAnonymous()
+	EligibleForShare() bool
 }
 
 type AuthorizationState = serviceauthority.AdmissionState
 type Authorization = serviceauthority.RegistrationAuthorization
 
 const (
-	AuthorizationReady              = serviceauthority.AdmissionReady
-	AuthorizationPendingSetup       = serviceauthority.AdmissionPendingSetup
-	AuthorizationPendingAttribution = serviceauthority.AdmissionPendingAttribution
-	AuthorizationExpired            = serviceauthority.AdmissionExpired
-	AuthorizationTemporaryFailure   = serviceauthority.AdmissionTemporaryFailure
-	AuthorizationDenied             = serviceauthority.AdmissionDenied
-	AuthorizationUserActionRequired = serviceauthority.AdmissionUserActionRequired
+	AuthorizationReady               = serviceauthority.AdmissionReady
+	AuthorizationPendingSetup        = serviceauthority.AdmissionPendingSetup
+	AuthorizationPendingAttribution  = serviceauthority.AdmissionPendingAttribution
+	AuthorizationAnonymousDisallowed = serviceauthority.AdmissionAnonymousDisallowed
+	AuthorizationExpired             = serviceauthority.AdmissionExpired
+	AuthorizationTemporaryFailure    = serviceauthority.AdmissionTemporaryFailure
+	AuthorizationDenied              = serviceauthority.AdmissionDenied
+	AuthorizationUserActionRequired  = serviceauthority.AdmissionUserActionRequired
 )
 
 type StaticKey string
@@ -32,6 +37,14 @@ type StaticKey string
 func (key StaticKey) ReserveRegistrationAuthorization() Authorization {
 	return Authorization{State: AuthorizationReady, Bearer: string(key)}
 }
+
+func (key StaticKey) ReserveRecoveryAuthorization() Authorization {
+	return key.ReserveRegistrationAuthorization()
+}
+
+func (StaticKey) InvalidateAnonymous() {}
+
+func (StaticKey) EligibleForShare() bool { return true }
 
 type AuthorizationError struct {
 	State AuthorizationState
@@ -51,6 +64,14 @@ func (err *AuthorizationError) Error() string {
 
 func (err *AuthorizationError) Unwrap() error { return err.Cause }
 
+// isShareIncompatibleRouteError reports whether a registration failure means
+// only that this route cannot join the share's chosen attribution, allowing the
+// relay set to retire it quietly whenever another viable route exists.
+func isShareIncompatibleRouteError(err error) bool {
+	authErr, ok := errors.AsType[*AuthorizationError](err)
+	return ok && authErr.State == AuthorizationAnonymousDisallowed
+}
+
 func validBearer(token string) bool {
 	if len(token) > MaxAccessKeyBytes {
 		return false
@@ -63,9 +84,12 @@ func validBearer(token string) bool {
 	return true
 }
 
-func (candidate Candidate) reserveAuthorization() Authorization {
+func (candidate Candidate) reserveAuthorization(recovering bool) Authorization {
 	if candidate.Authorization == nil {
 		return StaticKey("").ReserveRegistrationAuthorization()
+	}
+	if recovering {
+		return candidate.Authorization.ReserveRecoveryAuthorization()
 	}
 	return candidate.Authorization.ReserveRegistrationAuthorization()
 }
@@ -78,7 +102,7 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 			return permit, Authorization{}, err
 		}
 		// A candidate can wait for a slot longer than a ticket is valid.
-		authorization := lifecycle.config.Candidate.reserveAuthorization()
+		authorization := lifecycle.config.Candidate.reserveAuthorization(lifecycle.generation > 0)
 		if authorization.State == AuthorizationReady && validBearer(authorization.Bearer) {
 			if announced != 0 {
 				lifecycle.showAuthorizationWait(RegistrationPending)
@@ -104,21 +128,31 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 }
 
 func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, authorization Authorization) {
-	state := RegistrationWaitingAuthorization
-	if authorization.State == AuthorizationUserActionRequired {
-		state = RegistrationNeedsUserAuthorization
+	if authorization.State != AuthorizationAnonymousDisallowed {
+		state := RegistrationWaitingAuthorization
+		if authorization.State == AuthorizationUserActionRequired {
+			state = RegistrationNeedsUserAuthorization
+		}
+		lifecycle.showAuthorizationWait(state)
 	}
-	lifecycle.showAuthorizationWait(state)
-	lifecycle.observeRecoveryAttempt(Attempt{ShareInstance: lifecycle.config.Fresh.ShareInstance,
-		Number: attempt, State: AttemptAuthorization, Authorization: authorization.State,
-		Failure:  &AuthorizationError{State: authorization.State, Cause: authorization.Cause},
-		Terminal: authorization.State == AuthorizationDenied})
+	terminal := authorization.State == AuthorizationDenied || authorization.State == AuthorizationAnonymousDisallowed
+	lifecycle.observeRecoveryAttempt(Attempt{
+		ShareInstance: lifecycle.config.Fresh.ShareInstance,
+		Number:        attempt,
+		State:         AttemptAuthorization,
+		Generation:    lifecycle.generation,
+		Authorization: authorization.State,
+		Failure:       &AuthorizationError{State: authorization.State, Cause: authorization.Cause},
+		Terminal:      terminal,
+	})
 }
 
 func (lifecycle *SenderLifecycle) waitAuthorization(ctx context.Context, authorization Authorization) error {
 	switch authorization.State {
-	case AuthorizationDenied:
-		return &AuthorizationError{State: authorization.State, Cause: authorization.Cause}
+	case AuthorizationDenied, AuthorizationAnonymousDisallowed:
+		authErr := &AuthorizationError{State: authorization.State, Cause: authorization.Cause}
+		lifecycle.setTerminalError(authErr)
+		return authErr
 	case AuthorizationPendingSetup, AuthorizationPendingAttribution, AuthorizationExpired, AuthorizationTemporaryFailure, AuthorizationUserActionRequired:
 		if authorization.Changed == nil {
 			return errors.Join(ErrCandidate, errors.New("authorization source has no change signal"))

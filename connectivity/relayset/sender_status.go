@@ -63,16 +63,50 @@ func (s *Sender) setRegistration(url string, registration routeRegistration) {
 }
 
 func (s *Sender) setRegistrationLocked(url string, registration routeRegistration) func() {
+	notifyFallback, _ := s.transitionRegistrationLocked(url, registration, false)
+	return notifyFallback
+}
+
+func (s *Sender) transitionRegistrationLocked(url string, registration routeRegistration, shareIncompatible bool) (func(), bool) {
 	if current, exists := s.routes[url]; !exists || current == registration || current.terminal {
-		return nil
+		return nil, false
 	}
 	s.routes[url] = registration
 	s.everReady = s.everReady || registration.state == RegistrationAvailable
-	notifyFallback := s.advanceStartupLocked(url, registration)
+	notifyFallback := s.advanceStartupLocked(url, registration, !shareIncompatible)
+	retired := false
+	// Only retire a share-incompatible route before publication freezes link
+	// candidates, and only while another non-terminal route remains active (or
+	// was just promoted). Once frozen, Total stays aligned with the published
+	// link and late incompatible routes remain terminal without shrinking counts.
+	if shareIncompatible && !s.frozen {
+		if _, stillSelected := s.routes[url]; !stillSelected {
+			retired = true
+		} else if s.hasOtherNonTerminalRouteLocked(url) {
+			s.retireRouteLocked(url)
+			if s.startup != nil {
+				s.startup.dropActive(url)
+			}
+			retired = true
+		}
+	}
+	s.notifyObserverLocked()
+	return notifyFallback, retired
+}
+
+func (s *Sender) hasOtherNonTerminalRouteLocked(excluded string) bool {
+	for url, registration := range s.routes {
+		if url != excluded && !registration.terminal {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Sender) notifyObserverLocked() {
 	if !s.stopping && s.ctx.Err() == nil && s.observer != nil {
 		s.observer(s.statusLocked())
 	}
-	return notifyFallback
 }
 
 // ObserveStatus delivers the current status immediately and subsequent

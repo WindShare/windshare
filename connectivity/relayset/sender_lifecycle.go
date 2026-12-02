@@ -91,6 +91,7 @@ type Attempt struct {
 	Duration          time.Duration
 	Stage             string
 	Authorization     AuthorizationState
+	AfterDial         bool
 }
 
 type RegistrationState uint8
@@ -127,6 +128,7 @@ type SenderLifecycle struct {
 	registration        RegistrationState
 	observeRegistration func(RegistrationState)
 	mayHaveRegistered   bool
+	startupAnonymous    bool
 }
 
 func NewSenderLifecycle(config SenderLifecycleConfig) (*SenderLifecycle, error) {
@@ -320,6 +322,7 @@ func (lifecycle *SenderLifecycle) installRecovered(
 	}
 	lifecycle.connection = connection
 	lifecycle.generation++
+	lifecycle.startupAnonymous = false
 	return nil
 }
 

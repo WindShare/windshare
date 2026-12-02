@@ -7,6 +7,7 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
@@ -37,14 +38,17 @@ type Renderer struct {
 	cellWidth    terminalcanvas.CellWidthFunc
 	verbose      bool
 
-	rate                   rateWindow
-	receiveOperation       receivecontract.OperationID
-	transferJob            transfer.TransferJobID
-	hasProgressIdentity    bool
-	redirectedDiscovery    transfer.DiscoveryStatus
-	hasRedirectedDiscovery bool
-	lastProgress           transfer.ReceiveProgressSnapshot
-	hasLastProgress        bool
+	rate                    rateWindow
+	receiveOperation        receivecontract.OperationID
+	transferJob             transfer.TransferJobID
+	hasProgressIdentity     bool
+	redirectedDiscovery     transfer.DiscoveryStatus
+	hasRedirectedDiscovery  bool
+	lastProgress            transfer.ReceiveProgressSnapshot
+	hasLastProgress         bool
+	lastStartupAuth         serviceauthority.AdmissionState
+	lastRecoveryAuth        serviceauthority.AdmissionState
+	lastAvailabilityMessage string
 }
 
 func New(config Config) (*Renderer, error) {
@@ -68,6 +72,9 @@ func (renderer *Renderer) finish(lines ...terminalcanvas.Line) {
 	renderer.hasProgressIdentity = false
 	renderer.hasRedirectedDiscovery = false
 	renderer.hasLastProgress = false
+	renderer.lastStartupAuth = 0
+	renderer.lastRecoveryAuth = 0
+	renderer.lastAvailabilityMessage = ""
 }
 
 func (renderer *Renderer) mainVisible(caps terminalcanvas.Capabilities) bool {
@@ -124,19 +131,90 @@ func (renderer *Renderer) RenderRelayConnected(isShare bool) {
 	}
 }
 
+func isInternalRelayAuthorization(state serviceauthority.AdmissionState) bool {
+	return state == serviceauthority.AdmissionPendingAttribution ||
+		state == serviceauthority.AdmissionAnonymousDisallowed
+}
+
+func isSharedOfficialAuthorization(state serviceauthority.AdmissionState) bool {
+	switch state {
+	case serviceauthority.AdmissionPendingSetup,
+		serviceauthority.AdmissionExpired,
+		serviceauthority.AdmissionTemporaryFailure,
+		serviceauthority.AdmissionUserActionRequired,
+		serviceauthority.AdmissionDenied:
+		return true
+	default:
+		return false
+	}
+}
+
+func (renderer *Renderer) suppressRelayAuthorizationLocked(event engine.RelayAuthorization) bool {
+	if renderer.verbose {
+		return false
+	}
+	// Startup internal attribution coordination and anonymous-share node exclusions
+	// are non-actionable for ordinary users; keep them in -v and --trace.
+	if isInternalRelayAuthorization(event.State) && event.Generation == 0 {
+		return true
+	}
+	// Shared official-service states are observed once per relay goroutine;
+	// deduplicate separately across initial startup (Generation == 0) and each
+	// post-connection recovery episode (Generation > 0, reset on recovery success).
+	if !isSharedOfficialAuthorization(event.State) {
+		return false
+	}
+	if event.Generation == 0 {
+		if renderer.lastStartupAuth == event.State {
+			return true
+		}
+		renderer.lastStartupAuth = event.State
+		if event.State == serviceauthority.AdmissionDenied {
+			renderer.lastRecoveryAuth = event.State
+		}
+		return false
+	}
+	if renderer.lastRecoveryAuth == event.State {
+		return true
+	}
+	renderer.lastRecoveryAuth = event.State
+	if event.State == serviceauthority.AdmissionDenied {
+		renderer.lastStartupAuth = event.State
+	}
+	return false
+}
+
+func (renderer *Renderer) RenderRelayAuthorization(event engine.RelayAuthorization) {
+	if renderer == nil {
+		return
+	}
+	renderer.mu.Lock()
+	defer renderer.mu.Unlock()
+	if renderer.suppressRelayAuthorizationLocked(event) {
+		return
+	}
+	caps := renderer.capabilities.Snapshot()
+	if line, ok := formatRelayAuthorization(event, SelectSymbols(caps.Unicode)); ok {
+		renderer.insert(line)
+	}
+}
+
 func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery) {
 	if renderer == nil {
 		return
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
+	if event.State == engine.RelayRecoverySucceeded && (event.Generation > 1 || event.Resume) {
+		renderer.lastRecoveryAuth = 0
+	}
 	if !renderer.verbose {
 		if event.State == engine.RelayRecoveryStarted {
 			return
 		}
 		hasDetails := event.Generation > 0 || event.Slow || event.Resume || event.NextDelay > 0
 		if event.State == engine.RelayRecoveryFailed && hasDetails && !event.Terminal &&
-			event.WaitReason == engine.RelayWaitConnection && event.Authorization == 0 &&
+			event.WaitReason == engine.RelayWaitConnection &&
 			(event.Failure == nil || event.Failure.Code != engine.FailureRelayStopped) {
 			return
 		}
@@ -152,7 +230,12 @@ func (renderer *Renderer) RenderRelayAvailability(event engine.RelayAvailability
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
 	caps := renderer.capabilities.Snapshot()
-	renderer.insert(formatRelayAvailability(event, SelectSymbols(caps.Unicode)))
+	message, line := relayAvailabilityLine(event, SelectSymbols(caps.Unicode))
+	if !renderer.verbose && message == renderer.lastAvailabilityMessage {
+		return
+	}
+	renderer.lastAvailabilityMessage = message
+	renderer.insert(line)
 }
 
 func (renderer *Renderer) RenderContentPath(path engine.ContentPath) {
@@ -336,12 +419,21 @@ const (
 )
 
 func (renderer *Renderer) RenderCommandFailed(command CommandKind, failure engine.Failure) {
+	renderer.RenderCommandFailedWithOverride(command, failure, "")
+}
+
+// RenderCommandFailedWithOverride replaces the default command failure line with
+// overrideMessage when non-empty (after terminal escaping).
+func (renderer *Renderer) RenderCommandFailedWithOverride(command CommandKind, failure engine.Failure, overrideMessage string) {
 	if renderer == nil {
 		return
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
 	message := commandFailureMessage(command, failure)
+	if overrideMessage != "" {
+		message = escapedDisplay(overrideMessage)
+	}
 	symbols := SelectSymbols(renderer.capabilities.Snapshot().Unicode)
 	renderer.finish(statusLine(symbols.Failure, "Error: "+message, terminalcanvas.StyleError))
 }

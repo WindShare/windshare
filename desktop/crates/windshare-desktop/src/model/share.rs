@@ -112,12 +112,15 @@ pub enum ShareError {
         first_path: String,
         second_path: String,
     },
+    RelayAnonymousDisallowed {
+        has_account: bool,
+    },
     Config(windshare_host::ConfigFailure),
     Message(String),
 }
 
 impl ShareError {
-    pub fn from_failure(failure: &windshare_host::Failure) -> Self {
+    pub fn from_failure(failure: &windshare_host::Failure, has_account: bool) -> Self {
         if let Some(config) = failure.config_failure.as_deref() {
             return Self::Config(config.clone());
         }
@@ -160,6 +163,7 @@ impl ShareError {
                         second_path: collision.second_path.clone(),
                     },
                 ),
+            Some("relay_anonymous_disallowed") => Self::RelayAnonymousDisallowed { has_account },
             _ => Self::Message(failure.message.clone()),
         }
     }

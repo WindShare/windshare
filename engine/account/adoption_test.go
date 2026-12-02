@@ -151,7 +151,7 @@ func TestDenialSurvivesFailedWriteAndCacheReload(t *testing.T) {
 	}
 	service.mu.Lock()
 	service.adoptLocked(cached)
-	service.nodes.put("node", &nodeState{key: [32]byte{1}, anonymous: true, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put("node", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 	service.mu.Unlock()
 	newShare := service.NewShareAuthorization(t.Context())
 	defer newShare.Close()

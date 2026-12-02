@@ -8,6 +8,7 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/accountcommand"
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
 	"github.com/windshare/windshare/cmd/wind/internal/networkcommand"
+	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
 )
@@ -49,18 +50,12 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 		case <-current.Done():
 		}
 	}()
-	observationsDone := make(chan struct{})
-	go func() {
-		defer close(observationsDone)
-		for value := range current.Observations() {
-			runtime.ObserveEngine(value)
-		}
-	}()
+	flushObservations, observationsDone := startShareObservationLoop(current.Observations(), runtime)
 
-	finishAccountProgress := accountcommand.Watch(ctx, a.application.Accounts(), a.terminalOutput().canvas)
-	defer finishAccountProgress()
 	ready, readyErr, authRequired := awaitShareStartup(current)
-	finishAccountProgress()
+	// Drain pre-publication observations before printing Link: so startup relay
+	// lines do not interleave after the published link and ready banner.
+	flushObservations()
 	var publicationErr error
 	if !authRequired && readyErr == nil {
 		publicationErr = a.publishEngineShare(ready, request.link, runtime)
@@ -79,26 +74,105 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 		return ExitFailure
 	}
 	if authRequired {
+		var detail string
 		if accounts := a.application.Accounts(); accounts != nil {
 			snapshot, _ := accounts.Snapshot()
 			switch snapshot.State {
 			case account.RegistrationRequired, account.EmailRequired:
-				a.writeCompleteLine("%s", accountcommand.Describe(snapshot))
+				detail = accountcommand.Describe(snapshot)
 			case account.StorageError:
 				if snapshot.Reason != "" {
-					a.writeCompleteLine("Account: %s", snapshot.Reason)
+					a.writeCompleteLine("Account: %s", terminalcanvas.EscapeText(snapshot.Reason))
 				}
 				runtime.StageCommandFailure(ExitFailure, engine.Failure{Code: engine.FailureAccountStorageError})
 				return ExitFailure
 			}
 		}
-		runtime.StageCommandFailure(ExitNetwork, engine.Failure{Code: engine.FailureRelayAccessDenied})
+		runtime.StageCommandFailureWithOverride(ExitNetwork, engine.Failure{Code: engine.FailureRelayAccessDenied}, detail)
 		return ExitNetwork
+	}
+	var startupDetail string
+	if !result.Value.Ready && result.Err != nil {
+		startupDetail = a.startupAuthorizationDetail(current.Snapshot().Authorization, classifyFailure(result.Err))
 	}
 	// Close the engine before staging the final command result so shutdown
 	// failures align across exit code, trace, and human summary while
 	// diagnostics remain open.
-	return reportShareResult(runtime, result, publicationErr, closeEngine())
+	return reportShareResult(runtime, result, publicationErr, closeEngine(), startupDetail)
+}
+
+func (a *App) startupAuthorizationDetail(authorization *engine.ShareAuthorization, failure engine.Failure) string {
+	if authorization == nil || authorization.Kind != engine.ShareOfficialAuthorization {
+		return ""
+	}
+	if failure.Code != engine.FailureRelayAccessDenied && failure.Code != engine.FailureRelayAnonymousDisallowed {
+		return ""
+	}
+	accounts := a.application.Accounts()
+	if accounts == nil {
+		return ""
+	}
+	snapshot, _ := accounts.Snapshot()
+	if snapshot.State == account.Denied && snapshot.Reason != "" {
+		return accountcommand.Describe(snapshot)
+	}
+	if failure.Code != engine.FailureRelayAnonymousDisallowed {
+		return ""
+	}
+	switch snapshot.State {
+	case account.RegistrationRequired, account.EmailRequired:
+		return accountcommand.Describe(snapshot)
+	default:
+		if snapshot.Account != "" {
+			return "Could not verify your official account, and these official relays require a signed-in account. Run wind account refresh or retry once account access is ready."
+		}
+		return ""
+	}
+}
+
+func startShareObservationLoop(observations <-chan engine.Observation, runtime *commandRuntime) (func(), <-chan struct{}) {
+	flush := make(chan chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case value, ok := <-observations:
+				if !ok {
+					return
+				}
+				runtime.ObserveEngine(value)
+			case ack := <-flush:
+				if !drainQueuedObservations(observations, runtime) {
+					close(ack)
+					return
+				}
+				close(ack)
+			}
+		}
+	}()
+	return func() {
+		ack := make(chan struct{})
+		select {
+		case flush <- ack:
+			<-ack
+		case <-done:
+		}
+	}, done
+}
+
+func drainQueuedObservations(observations <-chan engine.Observation, runtime *commandRuntime) bool {
+	for {
+		select {
+		case value, ok := <-observations:
+			if !ok {
+				return false
+			}
+			runtime.ObserveEngine(value)
+		default:
+			return true
+		}
+	}
 }
 
 // awaitShareStartup resolves initial publication for the CLI. Unlike the
@@ -155,7 +229,7 @@ func (a *App) publishEngineShare(ready engine.ShareReady, presentation shareLink
 	return nil
 }
 
-func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.ShareResult], publicationErr, closeErr error) int {
+func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.ShareResult], publicationErr, closeErr error, startupDetail string) int {
 	if publicationErr != nil {
 		// The engine settles service shutdown separately. Its stop outcome and
 		// cleanup failures cannot turn an output error into success or usage error.
@@ -181,7 +255,7 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 	}
 	if !result.Value.Ready && cause != nil {
 		if code != ExitOK {
-			runtime.StageCommandFailure(code, classifyFailure(cause))
+			runtime.StageCommandFailureWithOverride(code, classifyFailure(cause), startupDetail)
 		}
 		return code
 	}

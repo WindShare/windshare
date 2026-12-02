@@ -36,7 +36,7 @@ const (
 	SessionRetired          Milestone = "session_retired"
 )
 
-type RelayRecovery struct {
+type RelayAttempt struct {
 	Endpoint v2.RelayEndpoint
 	Attempt  relayset.Attempt
 }
@@ -67,7 +67,7 @@ type Observation struct {
 	ShareInstance     catalog.ShareInstance
 	Session           protocolsession.ProtocolSessionID
 	Failure           error
-	RelayRecovery     *RelayRecovery
+	RelayAttempt      *RelayAttempt
 	RelayAvailability *relayset.SenderAvailability
 }
 

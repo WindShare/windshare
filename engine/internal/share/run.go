@@ -69,11 +69,74 @@ func Run(ctx context.Context, request Request, dependencies Dependencies) task.C
 		CleanupError: cleanupErr, CleanupClass: cleanupClass}
 }
 
+type publicationAvailabilityGate struct {
+	mu          sync.Mutex
+	frozen      bool
+	seq         uint64
+	hasLatest   bool
+	latest      relayset.SenderAvailability
+	hasEmitted  bool
+	lastEmitted relayset.SenderAvailability
+}
+
+// observe holds g.mu across non-blocking leaf notifications so emission order
+// stays causal. Pre-publication updates emit immediately; EverReady transitions
+// wait until publication freezes link candidates so retired routes never flicker
+// in CLI observations or desktop snapshots.
+func (g *publicationAvailabilityGate) observe(
+	status relayset.SenderStatus,
+	statusChanged, availabilityChanged bool,
+	notifyState func(),
+	emit func(relayset.SenderAvailability),
+) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if availabilityChanged {
+		g.latest, g.hasLatest = status.Availability, true
+		g.seq++
+	}
+	if status.Availability.EverReady && !g.frozen {
+		return
+	}
+	if statusChanged && notifyState != nil {
+		notifyState()
+	}
+	if availabilityChanged && (!g.hasEmitted || g.lastEmitted != status.Availability) {
+		g.lastEmitted, g.hasEmitted = status.Availability, true
+		emit(status.Availability)
+	}
+}
+
+func (g *publicationAvailabilityGate) sequence() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.seq
+}
+
+// release lifts the pre-freeze availability gate and emits the frozen snapshot
+// once; the caller's subsequent Controller.publish / Run finish emits the
+// matching StateChanged notification for desktop snapshots.
+func (g *publicationAvailabilityGate) release(seqBeforeRead uint64, current relayset.SenderAvailability, emit func(relayset.SenderAvailability)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.frozen = true
+	// Prefer g.latest only if an ObserveStatus callback raced after the
+	// post-freeze Status() read; otherwise emit current directly.
+	if g.hasLatest && g.seq != seqBeforeRead {
+		current = g.latest
+	}
+	if !g.hasEmitted || g.lastEmitted != current {
+		g.lastEmitted, g.hasEmitted = current, true
+		emit(current)
+	}
+}
+
 type activeShare struct {
 	dependencies    Dependencies
 	observations    *observations
 	prepared        Prepared
 	relays          Relays
+	availability    publicationAvailabilityGate
 	peers           Peers
 	factory         SessionFactory
 	sleep           *sleepGuard
@@ -152,13 +215,14 @@ func (s *activeShare) run(ctx, resourceContext context.Context, request Request)
 		// previous requires no separate mutex; keep this callback non-blocking
 		// and non-reentrant (leaf notifications only).
 		var previous relayset.SenderStatus
+		emitAvailability := func(availability relayset.SenderAvailability) {
+			o.emit(Observation{RelayAvailability: &availability})
+		}
 		status.ObserveStatus(func(value relayset.SenderStatus) {
-			if value != previous {
-				d.Control.NotifyStateChanged()
-			}
-			if value.Availability != previous.Availability {
-				availability := value.Availability
-				o.emit(Observation{RelayAvailability: &availability})
+			statusChanged := value != previous
+			availabilityChanged := value.Availability != previous.Availability
+			if statusChanged || availabilityChanged {
+				s.availability.observe(value, statusChanged, availabilityChanged, d.Control.NotifyStateChanged, emitAvailability)
 			}
 			previous = value
 		})
@@ -209,6 +273,13 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 	// acknowledgement to make a returned capability usable.
 	s.server = startSessionServer(resourceContext, s.factory, s.relays, o)
 	registrations := s.freezePublishedRegistrations(initial, candidates)
+	if status, ok := s.relays.(interface{ Status() relayset.SenderStatus }); ok {
+		seqBefore := s.availability.sequence()
+		current := status.Status().Availability
+		s.availability.release(seqBefore, current, func(availability relayset.SenderAvailability) {
+			o.emit(Observation{RelayAvailability: &availability})
+		})
+	}
 	if !d.Controller.publish(Ready{Capability: s.prepared.Capability(), SelectedRootSummary: s.prepared.SelectedRootSummary(), RelayEndpoint: endpoint, Registrations: registrations}) {
 		return task.FailureNone, context.Cause(ctx)
 	}
@@ -229,29 +300,45 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, initial []stri
 	}
 }
 
+func ineligibleShareRoutes(candidates map[string]relayprofile.Registration) map[string]bool {
+	var ineligible map[string]bool
+	for url, candidate := range candidates {
+		if candidate.Authorization != nil && !candidate.Authorization.EligibleForShare() {
+			if ineligible == nil {
+				ineligible = make(map[string]bool)
+			}
+			ineligible[url] = true
+		}
+	}
+	return ineligible
+}
+
 func (s *activeShare) freezePublishedRegistrations(initial []string, candidates map[string]relayprofile.Registration) relayset.SenderRegistrations {
 	if source, ok := s.relays.(interface {
 		FreezeRegistrations(keep func(string) bool) relayset.SenderRegistrations
 	}); ok {
-		var retired []string
+		// Evaluate account/directory eligibility outside Sender.mu so the keep
+		// predicate stays strictly leaf-level and non-blocking under Sender.mu.
+		ineligible := ineligibleShareRoutes(candidates)
+		var retiredUnverified, retiredIneligible []string
 		registrations := source.FreezeRegistrations(func(url string) bool {
 			candidate, ok := candidates[url]
-			if ok && (candidate.Community == nil || candidate.Community.Ready.Load()) {
-				return true
+			if !ok {
+				retiredUnverified = append(retiredUnverified, url)
+				return false
 			}
-			retired = append(retired, url)
-			return false
+			if candidate.Community != nil && !candidate.Community.Ready.Load() {
+				retiredUnverified = append(retiredUnverified, url)
+				return false
+			}
+			if ineligible[url] {
+				retiredIneligible = append(retiredIneligible, url)
+				return false
+			}
+			return true
 		})
-		if len(retired) > 0 && s.dependencies.Control.Diagnostics.Enabled() {
-			slices.Sort(retired)
-			items := make([]diagnostics.Value, len(retired))
-			for i, url := range retired {
-				items[i] = diagnostics.Text(url)
-			}
-			s.dependencies.Control.Diagnostics.Emit(diagnostics.New("share_publication_retired_unverified_routes", diagnostics.Fields{
-				"retired_relays": diagnostics.Array(items...),
-			}))
-		}
+		emitRetiredRoutesDiagnostic(s.dependencies.Control.Diagnostics, "share_publication_retired_unverified_routes", retiredUnverified)
+		emitRetiredRoutesDiagnostic(s.dependencies.Control.Diagnostics, "share_publication_retired_ineligible_routes", retiredIneligible)
 		return registrations
 	}
 	if source, ok := s.relays.(interface {
@@ -260,6 +347,20 @@ func (s *activeShare) freezePublishedRegistrations(initial []string, candidates 
 		return source.Registrations()
 	}
 	return relayset.SenderRegistrations{Candidates: initial, Admitted: []string{s.relays.ReadyRelayURL()}}
+}
+
+func emitRetiredRoutesDiagnostic(sink diagnostics.Sink, event string, retired []string) {
+	if len(retired) == 0 || !sink.Enabled() {
+		return
+	}
+	slices.Sort(retired)
+	items := make([]diagnostics.Value, len(retired))
+	for i, url := range retired {
+		items[i] = diagnostics.Text(url)
+	}
+	sink.Emit(diagnostics.New(event, diagnostics.Fields{
+		"retired_relays": diagnostics.Array(items...),
+	}))
 }
 
 func (s *activeShare) close() (task.FailureClass, error) {

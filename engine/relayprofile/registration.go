@@ -11,6 +11,9 @@ import (
 
 type AuthorizationSource interface {
 	ReserveRegistrationAuthorization() serviceauthority.RegistrationAuthorization
+	ReserveRecoveryAuthorization() serviceauthority.RegistrationAuthorization
+	InvalidateAnonymous()
+	EligibleForShare() bool
 }
 
 type CommunityRoute struct {

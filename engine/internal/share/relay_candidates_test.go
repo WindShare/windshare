@@ -275,3 +275,161 @@ func TestSharePublicationRetiresUnverifiedCommunityRouteBeforeRegistration(t *te
 		t.Fatalf("retired diagnostic = %v, want [%s]", retiredRelays, coldURL)
 	}
 }
+
+type eligibilityAuthSource struct {
+	eligible *atomic.Bool
+}
+
+func (s eligibilityAuthSource) ReserveRegistrationAuthorization() relayset.Authorization {
+	return relayset.Authorization{State: relayset.AuthorizationReady, Anonymous: true}
+}
+
+func (s eligibilityAuthSource) ReserveRecoveryAuthorization() relayset.Authorization {
+	return s.ReserveRegistrationAuthorization()
+}
+
+func (eligibilityAuthSource) InvalidateAnonymous() {}
+
+func (s eligibilityAuthSource) EligibleForShare() bool {
+	return s.eligible.Load()
+}
+
+func TestSharePublicationRetiresAnonymousIneligibleOfficialRouteAndDefersReadyAvailability(t *testing.T) {
+	const (
+		euURL = "https://eu1.example"
+		cnURL = "https://cn1.example"
+	)
+	var cnEligible atomic.Bool
+	cnEligible.Store(true)
+	cnEndpoint := &deferredRelayEndpoint{
+		readyEndpoint: &readyEndpoint{testRelays: &testRelays{step: func(string) {}, stopped: make(chan struct{})}},
+		ready:         make(chan struct{}),
+		observed:      make(chan struct{}),
+	}
+
+	stream, err := diagnostics.NewStream(64, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var availMu sync.Mutex
+	var availEvents []relayset.SenderAvailability
+	var prePublishStateNotifications atomic.Int32
+	dependencies := nativeDependencies(t)
+	dependencies.PollNetwork = func(ctx context.Context, _ func()) { <-ctx.Done() }
+	dependencies.Control.StateChanged = func() {
+		// StateChanged runs under Sender.mu during ObserveStatus, so only inspect
+		// Controller.Startup (never RelayStatus) here.
+		if _, _, settled := dependencies.Controller.Startup(); !settled {
+			prePublishStateNotifications.Add(1)
+		}
+	}
+	dependencies.Control.Emit = func(event task.Event) bool {
+		if obs, ok := event.(Observation); ok && obs.RelayAvailability != nil {
+			availMu.Lock()
+			availEvents = append(availEvents, *obs.RelayAvailability)
+			availMu.Unlock()
+		}
+		return true
+	}
+	dependencies.Relays = PlannedRelays(relayplan.Plan{
+		Network: []relayplan.Candidate{
+			{URL: euURL, Source: relayplan.Official, Zone: "global"},
+			{URL: cnURL, Source: relayplan.Official, Zone: "cn"},
+		},
+	}, nil)
+	dependencies.Relay = func(config relayset.SenderLifecycleConfig) (Relay, error) {
+		if config.Candidate.PublicURL == euURL {
+			// Simulate eu1 committing anonymous attribution before publication freezes candidates.
+			cnEligible.Store(false)
+			return &readyEndpoint{testRelays: &testRelays{step: func(string) {}, stopped: make(chan struct{})}}, nil
+		}
+		return cnEndpoint, nil
+	}
+
+	ctx, stop := context.WithCancelCause(t.Context())
+	defer stop(task.ErrShareStopped)
+	request := Request{
+		Source: nativeSource([]string{t.TempDir()}),
+		Relays: []relayprofile.Registration{
+			{PublicURL: euURL, Authorization: relayset.StaticKey("")},
+			{PublicURL: cnURL, Authorization: eligibilityAuthSource{eligible: &cnEligible}},
+		},
+		Diagnostics: stream.Sink(),
+	}
+	done := make(chan task.Completion[Result], 1)
+	go func() { done <- Run(ctx, request, dependencies) }()
+
+	wait, cancel := context.WithTimeout(ctx, testWaitTimeout)
+	defer cancel()
+	ready, err := dependencies.Controller.Ready(wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ready.Registrations.Candidates, []string{euURL}) {
+		t.Fatalf("published candidates = %v, want [%s]", ready.Registrations.Candidates, euURL)
+	}
+
+	stop(task.ErrShareStopped)
+	if result := awaitResult(t, done); result.Err != nil {
+		t.Fatal(result.Err)
+	}
+
+	availMu.Lock()
+	gotAvail := slices.Clone(availEvents)
+	availMu.Unlock()
+	for _, ev := range gotAvail {
+		if ev.EverReady && ev.Total != 1 {
+			t.Fatalf("published availability flickered retired route count: %+v (all=%+v)", ev, gotAvail)
+		}
+	}
+	if len(gotAvail) == 0 || !gotAvail[len(gotAvail)-1].EverReady || gotAvail[len(gotAvail)-1].Available != 1 || gotAvail[len(gotAvail)-1].Total != 1 {
+		t.Fatalf("final availability = %+v, want EverReady Available=1 Total=1", gotAvail)
+	}
+
+	stream.Close()
+	var retiredRelays []string
+	for record := range stream.Records() {
+		if record.Name() != "share_publication_retired_ineligible_routes" {
+			continue
+		}
+		raw, err := record.Payload().Get("retired_relays").MarshalJSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &retiredRelays); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Only the initial pre-ready status notification (Total=2, Available=0) should
+	// fire before publication; the transient unfrozen EverReady notification is held.
+	if got := prePublishStateNotifications.Load(); got > 1 {
+		t.Fatalf("pre-publish StateChanged count = %d, want <= 1 (unfrozen EverReady leaked)", got)
+	}
+	if !slices.Equal(retiredRelays, []string{cnURL}) {
+		t.Fatalf("retired ineligible diagnostic = %v, want [%s]", retiredRelays, cnURL)
+	}
+}
+
+func TestPublicationAvailabilityGateReleaseUsesFrozenSnapshotWithoutCallback(t *testing.T) {
+	var gate publicationAvailabilityGate
+	var emitted []relayset.SenderAvailability
+	var notifications int
+	emit := func(v relayset.SenderAvailability) { emitted = append(emitted, v) }
+	notify := func() { notifications++ }
+
+	pre := relayset.SenderAvailability{Available: 0, Total: 2, EverReady: false}
+	gate.observe(relayset.SenderStatus{Availability: pre}, true, true, notify, emit)
+	unfrozen := relayset.SenderAvailability{Available: 1, Total: 2, EverReady: true}
+	gate.observe(relayset.SenderStatus{Availability: unfrozen}, true, true, notify, emit)
+	if notifications != 1 || len(emitted) != 1 || emitted[0] != pre {
+		t.Fatalf("before release: notifications=%d emitted=%+v", notifications, emitted)
+	}
+
+	seqBefore := gate.sequence()
+	frozen := relayset.SenderAvailability{Available: 1, Total: 1, EverReady: true}
+	// Even if FreezeRegistrations did not fire ObserveStatus, release emits frozen current.
+	gate.release(seqBefore, frozen, emit)
+	if len(emitted) != 2 || emitted[1] != frozen {
+		t.Fatalf("after release without callback: emitted=%+v, want [pre frozen]", emitted)
+	}
+}

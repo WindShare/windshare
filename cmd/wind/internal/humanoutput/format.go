@@ -202,6 +202,8 @@ func failureCause(failure engine.Failure) string {
 		return relayconfig.RelayRouteGuidance(failure.RelayBaseHint)
 	case engine.FailureRelayAccessDenied:
 		return "Relay access was denied."
+	case engine.FailureRelayAnonymousDisallowed:
+		return "Anonymous shares are not available on these official relays."
 	case engine.FailureAccountStorageError:
 		return "The local account file cannot be read or is invalid."
 	case engine.FailureRelayRejected:
@@ -252,6 +254,8 @@ func failureRecoveryAdvice(code engine.FailureCode) string {
 		return "Check your connection and retry."
 	case engine.FailureRelayAccessDenied:
 		return "Check your account or relay authorization."
+	case engine.FailureRelayAnonymousDisallowed:
+		return "Run wind account register or wind account login, then retry."
 	case engine.FailureAccountStorageError:
 		return "Repair or remove it, then retry."
 	case engine.FailureRelayNotFound:

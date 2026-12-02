@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -112,5 +113,108 @@ func TestAttributionAndCleanupUseDeliveryResultIndependentlyOfObservations(t *te
 				t.Fatalf("cleanup = %v, notSent=%t", err, notSent)
 			}
 		})
+	}
+}
+
+func TestFreshAccessDeniedReleasesReservationAndSkipsCleanupStop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var order []string
+	var deliveries []serviceauthority.RegistrationDelivery
+	var src *trackingAnonymousSource
+	src = &trackingAnonymousSource{
+		reserve: func() Authorization {
+			return Authorization{
+				State:     AuthorizationReady,
+				Anonymous: true,
+				Reservation: func(delivery serviceauthority.RegistrationDelivery) {
+					deliveries = append(deliveries, delivery)
+					if src.invalidated.Load() == 0 {
+						order = append(order, "finish_before_invalidate")
+					} else {
+						order = append(order, "finish_after_invalidate")
+					}
+				},
+			}
+		},
+	}
+	dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+		return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorAccessDenied}
+	}}
+	cfg := newSenderRelayTestConfig(t, nil, dialer, nil)
+	cfg.Candidate.Authorization = src
+	lifecycle, err := NewSenderLifecycle(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lifecycle.StopRecovery()
+	err = lifecycle.WaitReady(ctx)
+	if authErr, ok := errors.AsType[*AuthorizationError](err); !ok || authErr.State != AuthorizationAnonymousDisallowed {
+		t.Fatalf("WaitReady() = %v, want AuthorizationAnonymousDisallowed", err)
+	}
+	if src.invalidated.Load() != 1 {
+		t.Fatalf("InvalidateAnonymous calls = %d, want 1", src.invalidated.Load())
+	}
+	if len(deliveries) != 1 || deliveries[0] != serviceauthority.RegistrationNotSent {
+		t.Fatalf("deliveries = %v, want [RegistrationNotSent]", deliveries)
+	}
+	if !slices.Equal(order, []string{"finish_after_invalidate"}) {
+		t.Fatalf("invalidation/reservation order = %v, want [finish_after_invalidate]", order)
+	}
+	// Cleanup with an already-canceled context succeeds only when mayHaveRegistered
+	// stayed false and no superfluous STOP dial is attempted.
+	canceledCtx, cancelCleanup := context.WithCancel(t.Context())
+	cancelCleanup()
+	if err := lifecycle.Cleanup(canceledCtx); err != nil {
+		t.Fatalf("Cleanup() = %v, want nil (no STOP dial for refused fresh REGISTER)", err)
+	}
+}
+
+func TestStartupResumeAfterAnonymousRegisterPreservesAnonymousAccessDenied(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	attempts := 0
+	src := &trackingAnonymousSource{
+		reserve: func() Authorization {
+			return Authorization{State: AuthorizationReady, Anonymous: true}
+		},
+	}
+	dialer := &senderRelayTestDialer{dial: func(_ context.Context, cfg relayv2.SenderConfig) (SenderConnection, error) {
+		attempts++
+		if attempts == 1 {
+			if cfg.Init.Mode != v2.RegistrationFresh {
+				t.Errorf("attempt 1 mode = %v, want RegistrationFresh", cfg.Init.Mode)
+			}
+			return SenderConnection{}, errors.New("lost register ack")
+		}
+		if cfg.Init.Mode != v2.RegistrationResume {
+			t.Errorf("attempt 2 mode = %v, want RegistrationResume", cfg.Init.Mode)
+		}
+		return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorAccessDenied}
+	}}
+	clock := newSenderRelayTestClock()
+	clock.wait = func(context.Context, time.Duration, <-chan struct{}) error { return nil }
+	cfg := newSenderRelayTestConfig(t, nil, dialer, clock)
+	cfg.Candidate.Authorization = src
+	var excluded Attempt
+	cfg.ObserveAttempt = func(attempt Attempt) {
+		if attempt.State == AttemptAuthorization && attempt.Terminal {
+			excluded = attempt
+		}
+	}
+	lifecycle, err := NewSenderLifecycle(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lifecycle.StopRecovery()
+	err = lifecycle.WaitReady(ctx)
+	if authErr, ok := errors.AsType[*AuthorizationError](err); !ok || authErr.State != AuthorizationAnonymousDisallowed {
+		t.Fatalf("WaitReady() = %v, want AuthorizationAnonymousDisallowed", err)
+	}
+	if src.invalidated.Load() != 1 {
+		t.Fatalf("InvalidateAnonymous calls = %d, want 1", src.invalidated.Load())
+	}
+	if excluded.Authorization != AuthorizationAnonymousDisallowed || !excluded.AfterDial || !excluded.Terminal {
+		t.Fatalf("excluded attempt = %+v, want terminal post-dial AuthorizationAnonymousDisallowed", excluded)
 	}
 }

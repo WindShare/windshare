@@ -105,43 +105,67 @@ func (lifecycle *SenderLifecycle) recoverRegistration(callerContext, recoveryCon
 		if errors.Is(dialErr, errParked) {
 			event.State = AttemptParked
 			lifecycle.observeRecoveryAttempt(event)
-			if attempt != ^uint32(0) {
-				attempt++
-			}
+			attempt = nextAttemptNumber(attempt)
 			continue
 		}
-		if lifecycle.registrationFailed(&event, dialErr) {
-			return dialErr
+		if terminalErr := lifecycle.terminalDialFailure(&event, authorization, dialErr); terminalErr != nil {
+			return terminalErr
 		}
-		lifecycle.mu.Lock()
-		if lifecycle.stopping {
-			lifecycle.mu.Unlock()
-			return ErrStopped
+		if err := lifecycle.markRetrying(); err != nil {
+			return err
 		}
-		if lifecycle.generation == 0 {
-			lifecycle.setRegistrationLocked(RegistrationRetrying)
-		}
-		lifecycle.mu.Unlock()
-		now := lifecycle.config.Clock.Now()
-		slow = slow || !now.Add(delay).Before(deadline)
-		wait := max(lifecycle.retryDelay(delay, slow), event.ServerRetryAt.Sub(now))
-		// Announce the actual wait crossing the fast window without delaying this retry further.
-		slow = slow || !now.Add(wait).Before(deadline)
-		event.NextDelay = wait
-		lifecycle.observeRecoveryAttempt(event)
-		if slow && !waitingAnnounced {
-			event.State, event.Failure, event.Slow, event.NextDelay = AttemptWaiting, nil, true, wait
-			lifecycle.observeRecoveryAttempt(event)
-			waitingAnnounced = true
-		}
+		wait := lifecycle.nextRetryWait(&event, &slow, &waitingAnnounced, deadline, delay)
 		if err := lifecycle.config.Clock.Wait(recoveryContext, wait, lifecycle.wake); err != nil {
 			return lifecycle.attemptCause(callerContext, recoveryContext, err)
 		}
 		delay = min(delay*2, senderRelayRetryMaximum)
-		if attempt != ^uint32(0) {
-			attempt++
-		}
+		attempt = nextAttemptNumber(attempt)
 	}
+}
+
+func nextAttemptNumber(attempt uint32) uint32 {
+	if attempt == ^uint32(0) {
+		return attempt
+	}
+	return attempt + 1
+}
+
+func (lifecycle *SenderLifecycle) terminalDialFailure(event *Attempt, authorization Authorization, dialErr error) error {
+	if authErr := lifecycle.anonymousAccessDenied(event, authorization, dialErr); authErr != nil {
+		return authErr
+	}
+	if lifecycle.registrationFailed(event, dialErr) {
+		return dialErr
+	}
+	return nil
+}
+
+func (lifecycle *SenderLifecycle) markRetrying() error {
+	lifecycle.mu.Lock()
+	defer lifecycle.mu.Unlock()
+	if lifecycle.stopping {
+		return ErrStopped
+	}
+	if lifecycle.generation == 0 {
+		lifecycle.setRegistrationLocked(RegistrationRetrying)
+	}
+	return nil
+}
+
+func (lifecycle *SenderLifecycle) nextRetryWait(event *Attempt, slow, waitingAnnounced *bool, deadline time.Time, delay time.Duration) time.Duration {
+	now := lifecycle.config.Clock.Now()
+	*slow = *slow || !now.Add(delay).Before(deadline)
+	wait := max(lifecycle.retryDelay(delay, *slow), event.ServerRetryAt.Sub(now))
+	// Announce the actual wait crossing the fast window without delaying this retry further.
+	*slow = *slow || !now.Add(wait).Before(deadline)
+	event.NextDelay = wait
+	lifecycle.observeRecoveryAttempt(*event)
+	if *slow && !*waitingAnnounced {
+		event.State, event.Failure, event.Slow, event.NextDelay = AttemptWaiting, nil, true, wait
+		lifecycle.observeRecoveryAttempt(*event)
+		*waitingAnnounced = true
+	}
+	return wait
 }
 
 func (lifecycle *SenderLifecycle) beginAttempt(ctx context.Context) (AttemptPermit, error) {
@@ -176,11 +200,15 @@ func (lifecycle *SenderLifecycle) registrationFailed(event *Attempt, failure err
 	}
 	if event.Terminal {
 		lifecycle.observeRecoveryAttempt(*event)
-		lifecycle.mu.Lock()
-		lifecycle.terminalErr = failure
-		lifecycle.mu.Unlock()
+		lifecycle.setTerminalError(failure)
 	}
 	return event.Terminal
+}
+
+func (lifecycle *SenderLifecycle) setTerminalError(err error) {
+	lifecycle.mu.Lock()
+	lifecycle.terminalErr = err
+	lifecycle.mu.Unlock()
 }
 
 // A server deadline belongs to the registration, so it survives a local wake
@@ -225,6 +253,10 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		event.State, event.Stage, event.Duration, event.Failure = AttemptStage, stage.Stage, stage.Duration, stage.Failure
 		lifecycle.observeRecoveryAttempt(event)
 	}
+	if !resume {
+		lifecycle.startupAnonymous = lifecycle.generation == 0 && authorization.Anonymous
+	}
+	isAnonymousAttempt := authorization.Anonymous || (resume && lifecycle.startupAnonymous)
 	started := lifecycle.config.Clock.Now()
 	connection, err := lifecycle.config.Dialer.Dial(dialContext, relayv2.SenderConfig{
 		RelayBaseURL: lifecycle.config.Candidate.PublicURL, Init: init, SenderPrivateKey: lifecycle.config.PrivateKey,
@@ -239,19 +271,7 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		}
 		attempt.ServerRetryAt = lifecycle.serverRetryAt
 	}
-	// Delivery uncertainty survives later failures: a lost acknowledgement can
-	// leave a registration that must be resumed and permanently revoked on stop.
-	delivery := serviceauthority.RegistrationNotSent
-	if _, notSent := errors.AsType[*relayv2.RegistrationNotSentError](err); !notSent {
-		delivery = serviceauthority.RegistrationMayHaveBeenSent
-		lifecycle.mayHaveRegistered = true
-		lifecycle.resumeNext = true
-	}
-	if authorization.Reservation != nil && delivery == serviceauthority.RegistrationNotSent {
-		slog.DebugContext(recovery, "share_attribution_attempt_unsent",
-			"share_instance_id", attempt.ShareInstance, "attempt", attempt.Number, "anonymous", authorization.Bearer == "")
-	}
-	authorization.Reservation.Finish(delivery)
+	lifecycle.recordDialDelivery(recovery, resume, attempt, authorization, isAnonymousAttempt, err)
 	if err == nil {
 		err = dialContext.Err()
 	}
@@ -276,6 +296,71 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		_ = lifecycle.retireConnection(connection)
 	}
 	return err
+}
+
+func (lifecycle *SenderLifecycle) recordDialDelivery(
+	recovery context.Context,
+	resume bool,
+	attempt *Attempt,
+	authorization Authorization,
+	isAnonymous bool,
+	err error,
+) {
+	// Delivery uncertainty survives later failures: a lost acknowledgement can
+	// leave a registration that must be resumed and permanently revoked on stop.
+	// An explicit protocol ErrorAccessDenied on fresh REGISTER proves the relay
+	// rejected admission before reserving share state.
+	_, notSent := errors.AsType[*relayv2.RegistrationNotSentError](err)
+	refusedFresh := !resume && isRelayAccessDenied(err)
+	delivery := serviceauthority.RegistrationNotSent
+	if !notSent && !refusedFresh {
+		delivery = serviceauthority.RegistrationMayHaveBeenSent
+		lifecycle.mayHaveRegistered = true
+		lifecycle.resumeNext = true
+	}
+	if lifecycle.generation == 0 && isAnonymous && isRelayAccessDenied(err) && lifecycle.config.Candidate.Authorization != nil {
+		// Evict a stale positive anonymous cache entry before releasing any
+		// pending attribution reservation so waking siblings cannot re-read it.
+		lifecycle.config.Candidate.Authorization.InvalidateAnonymous()
+	}
+	if authorization.Reservation != nil && delivery == serviceauthority.RegistrationNotSent {
+		slog.DebugContext(recovery, "share_attribution_attempt_unsent",
+			"share_instance_id", attempt.ShareInstance, "attempt", attempt.Number, "anonymous", authorization.Anonymous)
+	}
+	authorization.Reservation.Finish(delivery)
+}
+
+func (lifecycle *SenderLifecycle) anonymousAccessDenied(event *Attempt, authorization Authorization, dialErr error) error {
+	// Only initial startup registration (generation == 0) treats an anonymous
+	// AccessDenied as a share-incompatible route exclusion. Once this relay
+	// already admitted the share (generation > 0), a later AccessDenied signals
+	// active revocation or policy refusal and must remain a visible terminal failure.
+	isAnonymous := authorization.Anonymous || (event.Resume && lifecycle.startupAnonymous)
+	if lifecycle.generation != 0 || !isAnonymous || !isRelayAccessDenied(dialErr) {
+		return nil
+	}
+	authErr := &AuthorizationError{State: AuthorizationAnonymousDisallowed, Cause: dialErr}
+	// Report startup anonymous exclusion uniformly on AttemptAuthorization so
+	// pre-dial cache hits and post-dial rejections share one event and trace semantics,
+	// while preserving the real dial timing and post-dial provenance.
+	lifecycle.observeRecoveryAttempt(Attempt{
+		ShareInstance: lifecycle.config.Fresh.ShareInstance,
+		Number:        event.Number,
+		State:         AttemptAuthorization,
+		Generation:    lifecycle.generation,
+		Authorization: AuthorizationAnonymousDisallowed,
+		Failure:       authErr,
+		Terminal:      true,
+		Duration:      event.Duration,
+		AfterDial:     true,
+	})
+	lifecycle.setTerminalError(authErr)
+	return authErr
+}
+
+func isRelayAccessDenied(err error) bool {
+	relayErr, ok := errors.AsType[*relayv2.RelayError](err)
+	return ok && relayErr.Code == v2.ErrorAccessDenied
 }
 
 func classifyRegistrationFailure(resume bool, failure error) (resumeNext, terminal bool) {

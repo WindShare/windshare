@@ -7,6 +7,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine"
 )
 
@@ -189,4 +190,210 @@ func TestUnknownDiagnosticsRemainQuietAndProviderTextCannotControlTerminal(t *te
 	if strings.Contains(harness.buffer.String(), "\x1b[2J") || strings.Contains(harness.buffer.String(), "\r") {
 		t.Fatal("provider text controlled terminal")
 	}
+}
+
+func TestAuthorizationStatesAreExhaustivelyFormattedWithoutAttemptCounters(t *testing.T) {
+	t.Parallel()
+	origin := engine.RelayOrigin{Scheme: "wss", Host: "relay.example", Port: 443}
+	for _, state := range serviceauthority.AllAdmissionStates() {
+		if state == serviceauthority.AdmissionReady {
+			continue
+		}
+		t.Run(state.Name(), func(t *testing.T) {
+			terminal := state == serviceauthority.AdmissionDenied || state == serviceauthority.AdmissionAnonymousDisallowed
+			line, ok := formatRelayAuthorization(engine.RelayAuthorization{
+				Origin:   origin,
+				Attempt:  1,
+				State:    state,
+				Terminal: terminal,
+			}, SelectSymbols(false))
+			if !ok {
+				t.Fatalf("formatRelayAuthorization(%s) returned ok=false", state.Name())
+			}
+			got := lineText(line)
+			if strings.Contains(got, "Relay recovery attempt") {
+				t.Fatalf("%s rendered as a bare attempt counter: %q", state.Name(), got)
+			}
+			switch state {
+			case serviceauthority.AdmissionPendingAttribution:
+				if !strings.Contains(got, "relay.example:443") {
+					t.Fatalf("pending_attribution = %q, want relay host:port", got)
+				}
+				// Signing in does not interrupt an in-flight anonymous reservation, and no dial retry happened yet.
+				for _, bad := range []string{"account", "attribution", "log in", "sign in", "retrying"} {
+					if strings.Contains(strings.ToLower(got), bad) {
+						t.Fatalf("pending_attribution = %q, must not contain %q", got, bad)
+					}
+				}
+			case serviceauthority.AdmissionAnonymousDisallowed:
+				if !strings.Contains(got, "relay.example:443") || !strings.Contains(strings.ToLower(got), "skipping") {
+					t.Fatalf("anonymous_disallowed = %q, want relay host:port and skip reason", got)
+				}
+			case serviceauthority.AdmissionDenied:
+				if !strings.Contains(strings.ToLower(got), "denied") || strings.Contains(got, "relay.example:443") {
+					t.Fatalf("denied = %q, want relay-agnostic official denial message", got)
+				}
+			}
+
+			// Invalid/zero origin must never render ":0".
+			zeroLine, zeroOK := formatRelayAuthorization(engine.RelayAuthorization{
+				Attempt:  1,
+				State:    state,
+				Terminal: terminal,
+			}, SelectSymbols(false))
+			if !zeroOK || strings.Contains(lineText(zeroLine), ":0") {
+				t.Fatalf("zero-origin %s = (%q, %v)", state.Name(), lineText(zeroLine), zeroOK)
+			}
+		})
+	}
+}
+
+func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
+	t.Parallel()
+	eu := engine.RelayOrigin{Scheme: "wss", Host: "eu1.example", Port: 443}
+	cn := engine.RelayOrigin{Scheme: "wss", Host: "cn1.example", Port: 443}
+
+	t.Run("default mode suppresses internal coordination and deduplicates shared waits", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		harness.renderer.RenderRelayAvailability(engine.RelayAvailability{Available: 0, Total: 2, EverReady: false})
+		harness.renderer.RenderRelayAvailability(engine.RelayAvailability{Available: 0, Total: 1, EverReady: false})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingAttribution})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		// Slower startup sibling (Generation == 0) after eu connected stays deduplicated.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionPendingSetup})
+		// Connected relay recovery (Generation > 0) renders once for the new recovery episode.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionPendingSetup})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Waiting for a relay before publishing the link"); got != 1 {
+			t.Fatalf("waiting-for-relay count = %d, want 1; output=%q", got, out)
+		}
+		if got := strings.Count(out, "Setting up official-service access"); got != 2 {
+			t.Fatalf("setup line count = %d, want 2 (1 deduplicated startup + 1 post-connect recovery); output=%q", got, out)
+		}
+		if strings.Contains(out, "cn1.example:443") {
+			t.Fatalf("default output leaked internal cn1 coordination: %q", out)
+		}
+	})
+
+	t.Run("default mode deduplicates shared recovery wait across two connected relays", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Refreshing account access"); got != 1 {
+			t.Fatalf("expired refresh line count = %d, want 1 across two connected relays; output=%q", got, out)
+		}
+	})
+
+	t.Run("default mode reports staggered recovery waits for relays that stayed connected", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		// eu drops, waits on account refresh, and recovers while cn stays connected.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 2, State: engine.RelayRecoverySucceeded, Generation: 2})
+		// Later, cn disconnects for the first time and hits the same shared state; it must not be swallowed.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Refreshing account access"); got != 2 {
+			t.Fatalf("staggered recovery refresh line count = %d, want 2; output=%q", got, out)
+		}
+	})
+
+	t.Run("unconnected startup sibling changing shared state does not clobber connected recovery wait", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionPendingSetup})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		// Unconnected cn emits a different shared state during startup.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionTemporaryFailure})
+		// Connected eu later drops and hits that same shared state; its recovery wait must still render.
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionTemporaryFailure})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Account service unavailable"); got != 2 {
+			t.Fatalf("temporary failure count = %d, want 2; output=%q", got, out)
+		}
+	})
+
+	t.Run("default mode deduplicates shared denied state across startup and connected relays in either order", func(t *testing.T) {
+		deniedFailure := engine.Failure{Code: engine.FailureRelayAccessDenied}
+		for _, startupFirst := range []bool{true, false} {
+			harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+			harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+			if startupFirst {
+				harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
+				harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
+			} else {
+				harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
+				harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
+			}
+
+			out := harness.buffer.String()
+			if got := strings.Count(out, "Official-service access denied."); got != 1 {
+				t.Fatalf("startupFirst=%v denied line count = %d, want 1; output=%q", startupFirst, got, out)
+			}
+		}
+	})
+
+	t.Run("initial sibling connect does not reset active recovery wait deduplication", func(t *testing.T) {
+		us := engine.RelayOrigin{Scheme: "wss", Host: "us1.example", Port: 443}
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
+		// A third relay finishing its initial connection (Generation == 1, Resume == false) must not clear recovery dedup.
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: us, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Refreshing account access"); got != 1 {
+			t.Fatalf("expired refresh line count = %d, want 1; output=%q", got, out)
+		}
+	})
+
+	t.Run("post-publication anonymous_disallowed renders as visible warning", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+		anonFailure := engine.Failure{Code: engine.FailureRelayAnonymousDisallowed}
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{
+			Origin:     eu,
+			Attempt:    2,
+			Generation: 1,
+			State:      serviceauthority.AdmissionAnonymousDisallowed,
+			Terminal:   true,
+			Failure:    &anonFailure,
+		})
+		out := harness.buffer.String()
+		if !strings.Contains(out, "Relay recovery needs attention: eu1.example:443.") ||
+			!strings.Contains(out, "Anonymous shares are not available") ||
+			strings.Contains(out, "Skipping") {
+			t.Fatalf("post-publication anonymous_disallowed output = %q, want warning without Skipping", out)
+		}
+	})
+
+	t.Run("verbose mode distinguishes cached skip from post-dial refusal", func(t *testing.T) {
+		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, true)
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingAttribution})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true})
+		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true, AfterDial: true})
+
+		out := harness.buffer.String()
+		if got := strings.Count(out, "Setting up official-service access"); got != 2 {
+			t.Fatalf("verbose setup count = %d, want 2; output=%q", got, out)
+		}
+		if !strings.Contains(out, "Waiting to join cn1.example:443") ||
+			!strings.Contains(out, "Skipping cn1.example:443: does not allow anonymous shares.") ||
+			!strings.Contains(out, "cn1.example:443 refused anonymous share; excluding it.") {
+			t.Fatalf("verbose output omitted expected cn1 lines: %q", out)
+		}
+	})
 }

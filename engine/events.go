@@ -13,7 +13,6 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/networkendpoint"
-	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
@@ -156,7 +155,6 @@ type RelayRecovery struct {
 	State             RelayRecoveryState
 	Failure           *Failure
 	WaitReason        RelayWaitReason
-	Authorization     serviceauthority.AdmissionState
 	ShareInstance     [16]byte
 	Generation        uint64
 	Slow              bool
@@ -178,9 +176,6 @@ func (e RelayRecovery) DiagnosticRecord() diagnostics.Record {
 	}
 	if e.WaitReason != "" {
 		details["wait_reason"] = diagnostics.Text(string(e.WaitReason))
-	}
-	if auth := e.Authorization.Name(); auth != "" {
-		details["authorization"] = diagnostics.Text(auth)
 	}
 	if e.ShareInstance != ([16]byte{}) {
 		details["share_instance"] = diagnostics.Identity(e.ShareInstance[:])
@@ -390,8 +385,8 @@ func translateWorkflowEvent(workflow string, envelope task.Observation, publish 
 			return emit(RelayAvailability{
 				Available: v.Available, Total: v.Total, EverReady: v.EverReady, Terminal: v.Terminal,
 			})
-		case value.RelayRecovery != nil:
-			if translated, ok := translateSenderRecovery(*value.RelayRecovery); ok {
+		case value.RelayAttempt != nil:
+			if translated, ok := translateSenderAttempt(*value.RelayAttempt); ok {
 				return emit(translated)
 			}
 		}
@@ -571,12 +566,40 @@ func classifyReceiverCauseClass(value v2peer.ReceiverCauseClass) (Failure, bool)
 	}
 }
 
-func translateSenderRecovery(value share.RelayRecovery) (RelayRecovery, bool) {
+func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 	origin, err := relayOriginFromEndpoint(value.Endpoint)
 	if err != nil {
-		return RelayRecovery{}, false
+		return nil, false
 	}
 	attempt := value.Attempt
+	if attempt.State == relayset.AttemptAuthorization {
+		if attempt.Authorization.Name() == "" {
+			return nil, false
+		}
+		var failure *Failure
+		// A startup anonymous-share exclusion (generation == 0) is a route
+		// compatibility disposition rather than a per-route failure; leave Failure
+		// unset on the event while aggregate startup errors still classify
+		// FailureRelayAnonymousDisallowed if no other route succeeds.
+		if attempt.Terminal && (attempt.Authorization != relayset.AuthorizationAnonymousDisallowed || attempt.Generation > 0) {
+			f, _ := DescribeFailure(attempt.Failure)
+			if !f.Valid() {
+				f = Failure{Code: FailureUnexpected}
+			}
+			failure = &f
+		}
+		return RelayAuthorization{
+			Origin:        origin,
+			Attempt:       attempt.Number,
+			Generation:    attempt.Generation,
+			State:         attempt.Authorization,
+			Terminal:      attempt.Terminal,
+			AfterDial:     attempt.AfterDial,
+			Duration:      attempt.Duration,
+			Failure:       failure,
+			ShareInstance: attempt.ShareInstance,
+		}, true
+	}
 	var state RelayRecoveryState
 	switch attempt.State {
 	case relayset.AttemptStarted:
@@ -585,15 +608,10 @@ func translateSenderRecovery(value share.RelayRecovery) (RelayRecovery, bool) {
 		state = RelayRecoverySucceeded
 	case relayset.AttemptFailed:
 		state = RelayRecoveryFailed
-	case relayset.AttemptAuthorization:
-		state = RelayRecoveryWaiting
-		if attempt.Terminal {
-			state = RelayRecoveryFailed
-		}
 	case relayset.AttemptWaiting:
 		state = RelayRecoveryWaiting
 	default:
-		return RelayRecovery{}, false
+		return nil, false
 	}
 	var failure *Failure
 	if state == RelayRecoveryFailed {
@@ -613,7 +631,6 @@ func translateSenderRecovery(value share.RelayRecovery) (RelayRecovery, bool) {
 		Attempt:       attempt.Number,
 		State:         state,
 		Failure:       failure,
-		Authorization: attempt.Authorization,
 		ShareInstance: attempt.ShareInstance,
 		Generation:    attempt.Generation,
 		Slow:          attempt.Slow,

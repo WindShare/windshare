@@ -52,6 +52,7 @@ type Sender struct {
 	startup               *startupFallback
 	cancelRoute           map[string]context.CancelFunc
 	stopping              bool
+	frozen                bool
 	observer              func(SenderStatus)
 	everReady             bool
 	firstReady            string
@@ -161,11 +162,19 @@ func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 			s.firstReady = url
 		}
 	} else if selected {
-		s.registrationErrors = append(s.registrationErrors, &RegistrationFailure{URL: url, Cause: err})
-		notifyFallback = s.setRegistrationLocked(url, routeRegistration{terminal: true})
+		notifyFallback = s.recordRegistrationFailureLocked(url, err)
 	}
 	s.finishPendingLocked()
 	return selected, notifyFallback
+}
+
+func (s *Sender) recordRegistrationFailureLocked(url string, err error) func() {
+	shareIncompatible := isShareIncompatibleRouteError(err)
+	notifyFallback, retired := s.transitionRegistrationLocked(url, routeRegistration{terminal: true}, shareIncompatible)
+	if !retired {
+		s.registrationErrors = append(s.registrationErrors, &RegistrationFailure{URL: url, Cause: err})
+	}
+	return notifyFallback
 }
 
 func (s *Sender) finishPendingLocked() {
@@ -227,6 +236,7 @@ func (s *Sender) Registrations() SenderRegistrations {
 func (s *Sender) FreezeRegistrations(keep func(string) bool) SenderRegistrations {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.frozen = true
 	var retired bool
 	if keep != nil {
 		for url, registration := range s.routes {
@@ -240,8 +250,8 @@ func (s *Sender) FreezeRegistrations(keep func(string) bool) SenderRegistrations
 	if s.firstReady != "" {
 		s.startup = nil
 	}
-	if retired && !s.stopping && s.ctx.Err() == nil && s.observer != nil {
-		s.observer(s.statusLocked())
+	if retired {
+		s.notifyObserverLocked()
 	}
 	return s.registrationsLocked()
 }
@@ -276,12 +286,26 @@ func (s *Sender) WaitReady(ctx context.Context) error {
 		if s.firstReady != "" {
 			return nil
 		}
-		failures := make([]error, len(s.registrationErrors))
-		for index, failure := range s.registrationErrors {
-			failures[index] = failure
-		}
-		return errors.Join(failures...)
+		return s.waitReadyErrorLocked()
 	}
+}
+
+// waitReadyErrorLocked excludes share-incompatible route dispositions whenever
+// any viable route failed with a non-incompatible error, keeping aggregate
+// classification deterministic regardless of goroutine completion order.
+func (s *Sender) waitReadyErrorLocked() error {
+	var primary, incompatible []error
+	for _, failure := range s.registrationErrors {
+		if isShareIncompatibleRouteError(failure.Cause) {
+			incompatible = append(incompatible, failure)
+		} else {
+			primary = append(primary, failure)
+		}
+	}
+	if len(primary) > 0 {
+		return errors.Join(primary...)
+	}
+	return errors.Join(incompatible...)
 }
 
 func (s *Sender) Accept(ctx context.Context) (*relayv2.Channel, error) {
