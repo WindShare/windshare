@@ -58,9 +58,11 @@ const (
 )
 
 type Result struct {
-	Scope   protocolsession.PeerFailureRecoveryScope
-	Cause   error
-	Stopped bool
+	Scope             protocolsession.PeerFailureRecoveryScope
+	Disposition       v2peer.ReceiverAttemptDisposition
+	RuntimeClosedOnly bool
+	Cause             error
+	Stopped           bool
 }
 type Config struct {
 	Budget *Budget

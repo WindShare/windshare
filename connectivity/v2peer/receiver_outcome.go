@@ -280,6 +280,21 @@ func (m receiverTerminalMetadata) RequiresSessionClose() bool {
 	return m.Disposition() == ReceiverDispositionSessionUnsafe
 }
 
+// RuntimeClosedOnly reports whether termination happened solely because the
+// session runtime is stopping, with no additional retained failure classes and
+// without diagnostic truncation.
+func (m receiverTerminalMetadata) RuntimeClosedOnly() bool {
+	if m.Disposition() != ReceiverDispositionSessionUnavailable || m.diagnosticsTruncated {
+		return false
+	}
+	for _, class := range m.retainedCauseClasses {
+		if class != ReceiverCauseRuntimeClosed {
+			return false
+		}
+	}
+	return true
+}
+
 func (m receiverTerminalMetadata) BenignComponents() []ReceiverBenignCause {
 	return append([]ReceiverBenignCause(nil), m.benignComponents...)
 }

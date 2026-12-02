@@ -48,6 +48,11 @@ func TestReceiverPeerOperationClosedStateIsInert(t *testing.T) {
 	)
 	termination := closed.Terminate(context.Background())
 	assertReceiverPeerTerminationsEqual(t, received, termination)
+
+	stopTestCore(runtime)
+	if _, err := closed.SendCandidate(context.Background(), nil); !errors.Is(err, session.ErrRuntimeClosed) {
+		t.Fatalf("closed peer candidate on stopping runtime = %v, want %v", err, session.ErrRuntimeClosed)
+	}
 }
 
 func TestReceiverPeerCancelReconcilesTombstonedWireSuppressionLocally(t *testing.T) {

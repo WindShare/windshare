@@ -223,3 +223,68 @@ func TestReceiverPeerTerminalPublicationContainsControlAndCleanupRaces(t *testin
 		t.Fatal("unsafe provenance validated as operation-only")
 	}
 }
+
+func TestNormalizeRuntimeCloseTriggerStripsOnlyRuntimeOwnedError(t *testing.T) {
+	runtimeErr := errors.New("pump failed: peer stopped")
+	unrelated := errors.New("unexpected peer error")
+
+	joinedRuntime := errors.Join(session.ErrRuntimeClosed, runtimeErr)
+	if got := normalizeRuntimeCloseTrigger(joinedRuntime, runtimeErr); got != session.ErrRuntimeClosed {
+		t.Fatalf("normalizeRuntimeCloseTrigger(runtime join) = %v, want %v", got, session.ErrRuntimeClosed)
+	}
+	if got := normalizeRuntimeCloseTrigger(session.ErrOperationMissing, runtimeErr); got != session.ErrRuntimeClosed {
+		t.Fatalf("normalizeRuntimeCloseTrigger(operation missing) = %v, want %v", got, session.ErrRuntimeClosed)
+	}
+	joinedMissing := errors.Join(session.ErrOperationMissing, session.ErrOperationMissing)
+	if got := normalizeRuntimeCloseTrigger(joinedMissing, runtimeErr); got != session.ErrRuntimeClosed {
+		t.Fatalf("normalizeRuntimeCloseTrigger(joined operation missing) = %v, want %v", got, session.ErrRuntimeClosed)
+	}
+	joinedUnrelated := errors.Join(session.ErrRuntimeClosed, unrelated)
+	if got := normalizeRuntimeCloseTrigger(joinedUnrelated, runtimeErr); got != joinedUnrelated {
+		t.Fatalf("normalizeRuntimeCloseTrigger(unrelated join) = %v, want original", got)
+	}
+	if got := normalizeRuntimeCloseTrigger(context.Canceled, runtimeErr); got != context.Canceled {
+		t.Fatalf("normalizeRuntimeCloseTrigger(context.Canceled) = %v, want context.Canceled", got)
+	}
+
+	t.Run("cleanup normalizes operation missing on stopping runtime without hiding unrelated failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			cause    error
+			wantCode []PeerDiagnosticCode
+		}{
+			{
+				name:     "operation missing collapses to runtime closed",
+				cause:    session.ErrOperationMissing,
+				wantCode: []PeerDiagnosticCode{PeerDiagnosticRuntimeClosed},
+			},
+			{
+				name:     "unrelated cleanup error stays cleanup failed",
+				cause:    unrelated,
+				wantCode: []PeerDiagnosticCode{PeerDiagnosticRuntimeClosed, PeerDiagnosticCleanupFailed},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				op := &PeerOperation{token: new(receiverPeerOperationToken)}
+				_, claimed, done := op.claimTerminal(receiverPeerRuntimeEvidence(nil))
+				if !claimed {
+					t.Fatal("failed to claim terminal")
+				}
+				op.completeTerminalCleanup(tc.cause)
+				termination := op.awaitTerminal(done)
+				if termination.Severity() != PeerTerminalSessionUnavailable {
+					t.Fatalf("severity=%v, want SessionUnavailable", termination.Severity())
+				}
+				diags := termination.Diagnostics().Components()
+				if len(diags) != len(tc.wantCode) {
+					t.Fatalf("diagnostics len=%d, want %d", len(diags), len(tc.wantCode))
+				}
+				for i, want := range tc.wantCode {
+					if got := diags[i].Code(); got != want {
+						t.Fatalf("diagnostic[%d]=%v, want %v", i, got, want)
+					}
+				}
+			})
+		}
+	})
+}

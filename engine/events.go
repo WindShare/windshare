@@ -534,8 +534,23 @@ func translateReceiveWarning(code receive.FailureCode, cause error) Failure {
 	return Failure{Code: FailureUnexpected}
 }
 
-func translatePeerTerminationWarning(value v2peer.ReceiverTerminationTrace) (Failure, bool) {
+type peerTerminationSummary interface {
+	Disposition() v2peer.ReceiverAttemptDisposition
+	DiagnosticsTruncated() bool
+	RetainedCauseClasses() []v2peer.ReceiverCauseClass
+	PeerShutdownFailed() bool
+	ChannelDrainFailed() bool
+}
+
+func translatePeerTerminationWarning(value peerTerminationSummary) (Failure, bool) {
+	runtimeUnavailable := value.Disposition() == v2peer.ReceiverDispositionSessionUnavailable
 	for _, cause := range value.RetainedCauseClasses() {
+		// Runtime closure under SessionUnavailable is a consequence of the
+		// session stopping (already reported by transfer settlement), not an
+		// independent direct-path failure.
+		if runtimeUnavailable && cause == v2peer.ReceiverCauseRuntimeClosed && !value.DiagnosticsTruncated() {
+			continue
+		}
 		if f, ok := classifyReceiverCauseClass(cause); ok {
 			return f, true
 		}

@@ -63,7 +63,7 @@ func OpenReceiverSession(parent context.Context, config Config, receiver Receive
 		<-ctx.Done()
 		s.mu.Lock()
 		s.closed = true
-		if s.result.Cause == nil {
+		if s.result.Scope == "" && s.result.Disposition == "" && s.result.Cause == nil {
 			s.result.Stopped = true
 		}
 		s.mu.Unlock()

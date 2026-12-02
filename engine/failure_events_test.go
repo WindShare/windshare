@@ -629,3 +629,94 @@ func TestDescribeFailureProjectsDestinationBindingAndRedactsPath(t *testing.T) {
 		t.Fatal("unknown destination binding reason accepted as valid")
 	}
 }
+
+type stubPeerTermination struct {
+	disposition  v2peer.ReceiverAttemptDisposition
+	truncated    bool
+	causes       []v2peer.ReceiverCauseClass
+	shutdownFail bool
+	drainFail    bool
+}
+
+func (s stubPeerTermination) Disposition() v2peer.ReceiverAttemptDisposition { return s.disposition }
+func (s stubPeerTermination) DiagnosticsTruncated() bool                     { return s.truncated }
+func (s stubPeerTermination) RetainedCauseClasses() []v2peer.ReceiverCauseClass {
+	return s.causes
+}
+func (s stubPeerTermination) PeerShutdownFailed() bool { return s.shutdownFail }
+func (s stubPeerTermination) ChannelDrainFailed() bool { return s.drainFail }
+
+func TestTranslatePeerTerminationWarningSkipsPureRuntimeClosureOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		trace    stubPeerTermination
+		wantWarn bool
+		wantCode FailureCode
+	}{
+		{
+			name: "session unavailable runtime closed only suppresses warning",
+			trace: stubPeerTermination{
+				disposition: v2peer.ReceiverDispositionSessionUnavailable,
+				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed},
+			},
+			wantWarn: false,
+		},
+		{
+			name: "session unavailable with truncated diagnostics keeps warning",
+			trace: stubPeerTermination{
+				disposition: v2peer.ReceiverDispositionSessionUnavailable,
+				truncated:   true,
+				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed},
+			},
+			wantWarn: true,
+			wantCode: FailureDirectUnavailable,
+		},
+		{
+			name: "session unavailable with secondary unknown cause surfaces unexpected instead of runtime closed",
+			trace: stubPeerTermination{
+				disposition: v2peer.ReceiverDispositionSessionUnavailable,
+				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed, v2peer.ReceiverCauseUnknown},
+			},
+			wantWarn: true,
+			wantCode: FailureUnexpected,
+		},
+		{
+			name: "session unavailable with peer shutdown failure still warns",
+			trace: stubPeerTermination{
+				disposition:  v2peer.ReceiverDispositionSessionUnavailable,
+				causes:       []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed},
+				shutdownFail: true,
+			},
+			wantWarn: true,
+			wantCode: FailureDirectUnavailable,
+		},
+		{
+			name: "session unsafe with runtime closed still warns",
+			trace: stubPeerTermination{
+				disposition: v2peer.ReceiverDispositionSessionUnsafe,
+				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed},
+			},
+			wantWarn: true,
+			wantCode: FailureDirectUnavailable,
+		},
+		{
+			name: "fallback allowed with negotiation timeout still warns",
+			trace: stubPeerTermination{
+				disposition: v2peer.ReceiverDispositionFallbackAllowed,
+				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseNegotiationTimeout},
+			},
+			wantWarn: true,
+			wantCode: FailureDirectUnavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := translatePeerTerminationWarning(tc.trace)
+			if ok != tc.wantWarn {
+				t.Fatalf("translatePeerTerminationWarning() = (%+v, %v), want warn=%v", got, ok, tc.wantWarn)
+			}
+			if tc.wantWarn && got.Code != tc.wantCode {
+				t.Fatalf("translatePeerTerminationWarning().Code = %q, want %q", got.Code, tc.wantCode)
+			}
+		})
+	}
+}

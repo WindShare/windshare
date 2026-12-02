@@ -568,3 +568,65 @@ func TestPathSetDemandContentWhileActiveNotifiesNativeMaintenance(t *testing.T) 
 		}
 	}
 }
+
+func TestOpenReceiverSessionPreservesUnavailableDispositionOnStoppingRuntime(t *testing.T) {
+	clock := newClock()
+	factory := newTestReceiverFactory(t, clock)
+	signaling, err := v2peer.NewRuntimeReceiverSignaling(&receiversession.Runtime{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	controls := &fakePathControls{sent: make(chan []byte, 32)}
+	receiverSession, err := OpenReceiverSession(t.Context(), Config{Clock: clock}, ReceiverConfig{
+		Factory:   factory,
+		Signaling: signaling,
+		Lanes: &fakeReceiverLanes{
+			fakePathControls: controls,
+			sessionID:        protocolsession.ProtocolSessionID{18},
+		},
+		Demand: ContentDemand,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receive(t, receiverSession.Done())
+
+	result := receiverSession.Result()
+	if result.Stopped ||
+		result.Scope != protocolsession.PeerFailureSessionTerminal ||
+		result.Disposition != v2peer.ReceiverDispositionSessionUnavailable ||
+		!result.RuntimeClosedOnly ||
+		!errors.Is(result.Cause, session.ErrRuntimeClosed) {
+		t.Fatalf("stopping runtime result = %+v, want session-terminal unavailable runtime-closed-only", result)
+	}
+}
+
+func TestReceiverSessionRetainsNilCauseSessionTerminalResultWithoutMarkingStopped(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	s := &ReceiverSession{ctx: ctx, cancel: cancel, done: done}
+	go func() {
+		<-ctx.Done()
+		s.mu.Lock()
+		s.closed = true
+		if s.result.Scope == "" && s.result.Disposition == "" && s.result.Cause == nil {
+			s.result.Stopped = true
+		}
+		s.mu.Unlock()
+		close(s.done)
+	}()
+
+	s.pathFinished(Result{
+		Scope:       protocolsession.PeerFailureSessionTerminal,
+		Disposition: v2peer.ReceiverDispositionSessionUnsafe,
+	})
+	receive(t, done)
+
+	result := s.Result()
+	if result.Stopped ||
+		result.Scope != protocolsession.PeerFailureSessionTerminal ||
+		result.Disposition != v2peer.ReceiverDispositionSessionUnsafe {
+		t.Fatalf("nil-cause session-unsafe result = %+v, want Stopped=false SessionUnsafe", result)
+	}
+}

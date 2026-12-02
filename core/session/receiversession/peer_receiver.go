@@ -131,7 +131,11 @@ func (operation *PeerOperation) SendCandidate(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return operation.rpc.SendContinuation(ctx, call, protocolsession.MessagePeerCandidate, body)
+	disposition, err := operation.rpc.SendContinuation(ctx, call, protocolsession.MessagePeerCandidate, body)
+	if err != nil && operation.runtimeStopping() && isExactReceiverPeerCause(err, session.ErrOperationMissing) {
+		return disposition, session.ErrRuntimeClosed
+	}
+	return disposition, err
 }
 
 func (operation *PeerOperation) Receive(ctx context.Context) PeerReceiveResult {
@@ -331,13 +335,14 @@ func (operation *PeerOperation) claimTerminal(
 func (operation *PeerOperation) completeTerminalCleanup(cause error) {
 	operation.mu.Lock()
 	if !operation.terminalPublished {
+		if runtimeEvidence, stopping := operation.runtimeTerminalEvidence(nil); stopping {
+			cause = normalizeRuntimeCloseTrigger(cause, operation.runtimeErr())
+			operation.mergeTerminalEvidenceLocked(runtimeEvidence)
+		}
 		operation.terminalDiagnostics.append(receiverPeerDiagnosticForCause(
 			cause,
 			PeerDiagnosticCleanupFailed,
 		))
-		if runtimeEvidence, stopping := operation.runtimeTerminalEvidence(nil); stopping {
-			operation.mergeTerminalEvidenceLocked(runtimeEvidence)
-		}
 	}
 	operation.terminalCleanupDone = true
 	operation.publishTerminalLocked()
@@ -479,7 +484,7 @@ func validReceiverPeerConsequence(consequence receiverPeerTerminalConsequence) b
 }
 
 func (operation *PeerOperation) activeCall() (*sessioncore.Call, error) {
-	if operation == nil || operation.rpc == nil || operation.rpc.Runtime() == nil {
+	if operation.runtimeStopping() {
 		return nil, session.ErrRuntimeClosed
 	}
 	operation.mu.Lock()

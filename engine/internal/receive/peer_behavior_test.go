@@ -7,10 +7,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/v2peer"
+	"github.com/windshare/windshare/connectivity/v2peer/peerset"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
@@ -54,6 +57,136 @@ func TestReceiverPeerDispositionOwnsSessionClosure(t *testing.T) {
 			}
 			if test.warning && !errors.Is(warnings[0].(Warning).Cause, retained) {
 				t.Fatalf("joined failure=%v", warnings[0])
+			}
+		})
+	}
+}
+
+func TestPeerSetResultPreservesSessionUnavailableVsUnsafeMonitorBehavior(t *testing.T) {
+	shutdownErr := errors.New("peer shutdown failed")
+	sessionFault, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionProtocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundaryRuntimeClosed := transferfault.Wrap(sessionFault, session.ErrRuntimeClosed)
+
+	for _, test := range []struct {
+		name        string
+		result      peerset.Result
+		wantLocal   bool
+		wantSignal  receiverPeerSignal
+		wantCloses  int32
+		wantWarning bool
+		wantCode    FailureCode
+		wantCause   error
+	}{
+		{
+			name: "runtime stopping with runtime-closed only emits no warning and does not close runtime",
+			result: peerset.Result{
+				Scope:             protocolsession.PeerFailureSessionTerminal,
+				Disposition:       v2peer.ReceiverDispositionSessionUnavailable,
+				RuntimeClosedOnly: true,
+				Cause:             protocolsession.MarkNotSent(session.ErrRuntimeClosed),
+			},
+			wantSignal:  receiverPeerRuntimeTerminal,
+			wantCloses:  0,
+			wantWarning: false,
+		},
+		{
+			name: "runtime stopping with secondary failure warns without closing runtime",
+			result: peerset.Result{
+				Scope:             protocolsession.PeerFailureSessionTerminal,
+				Disposition:       v2peer.ReceiverDispositionSessionUnavailable,
+				RuntimeClosedOnly: false,
+				Cause:             errors.Join(session.ErrRuntimeClosed, shutdownErr),
+			},
+			wantSignal:  receiverPeerRuntimeTerminal,
+			wantCloses:  0,
+			wantWarning: true,
+			wantCause:   shutdownErr,
+		},
+		{
+			name: "session unsafe wrapping runtime closed still warns and closes runtime",
+			result: peerset.Result{
+				Scope:       protocolsession.PeerFailureSessionTerminal,
+				Disposition: v2peer.ReceiverDispositionSessionUnsafe,
+				Cause:       boundaryRuntimeClosed,
+			},
+			wantSignal:  receiverPeerSessionFatal,
+			wantCloses:  1,
+			wantWarning: true,
+			wantCause:   boundaryRuntimeClosed,
+		},
+		{
+			name: "session unsafe without cause warns peer protocol and closes runtime",
+			result: peerset.Result{
+				Scope:       protocolsession.PeerFailureSessionTerminal,
+				Disposition: v2peer.ReceiverDispositionSessionUnsafe,
+			},
+			wantSignal:  receiverPeerSessionFatal,
+			wantCloses:  1,
+			wantWarning: true,
+			wantCode:    FailurePeerProtocol,
+		},
+		{
+			name: "session terminal without disposition fails closed to session unsafe",
+			result: peerset.Result{
+				Scope: protocolsession.PeerFailureSessionTerminal,
+				Cause: shutdownErr,
+			},
+			wantSignal:  receiverPeerSessionFatal,
+			wantCloses:  1,
+			wantWarning: true,
+			wantCause:   shutdownErr,
+		},
+		{
+			name: "local stop stays silent",
+			result: peerset.Result{
+				Stopped: true,
+				Cause:   session.ErrRuntimeClosed,
+			},
+			wantLocal:   true,
+			wantCloses:  0,
+			wantWarning: false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			observation, events := newTestObservation(t)
+			attempt := newCLIReceiverPeerAttempt()
+			runtime := &testRuntimeCloser{}
+			attempt.finishOutcome(monitorOutcomeFromPeerSetResult(test.result))
+
+			var signals []receiverPeerSignal
+			local := (&runner{}).monitorReceiverPeer(
+				attempt, runtime, protocolsession.ProtocolSessionID{1}, observation,
+				func(signal receiverPeerSignal) { signals = append(signals, signal) },
+			)
+			if local != test.wantLocal || runtime.calls.Load() != test.wantCloses {
+				t.Fatalf("local=%v closes=%d, want local=%v closes=%d", local, runtime.calls.Load(), test.wantLocal, test.wantCloses)
+			}
+			if test.wantSignal == 0 {
+				if len(signals) != 0 {
+					t.Fatalf("signals=%v, want none", signals)
+				}
+			} else if len(signals) != 1 || signals[0] != test.wantSignal {
+				t.Fatalf("signals=%v, want [%v]", signals, test.wantSignal)
+			}
+			warnings := warningEvents(*events)
+			if !test.wantWarning {
+				if len(warnings) != 0 {
+					t.Fatalf("warnings=%v, want none", warnings)
+				}
+				return
+			}
+			if len(warnings) != 1 {
+				t.Fatalf("warnings=%v, want 1", warnings)
+			}
+			warning := warnings[0].(Warning)
+			if test.wantCode != 0 && warning.Code != test.wantCode {
+				t.Fatalf("warning.Code=%v, want %v", warning.Code, test.wantCode)
+			}
+			if test.wantCause != nil && !errors.Is(warning.Cause, test.wantCause) {
+				t.Fatalf("warning.Cause=%v, want %v", warning.Cause, test.wantCause)
 			}
 		})
 	}

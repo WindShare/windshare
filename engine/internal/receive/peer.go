@@ -560,14 +560,43 @@ func (a *receiverPeerSetAdapter) Lane() (session.LaneIdentity, bool) { return a.
 func (a *receiverPeerSetAdapter) Err() error                         { return a.path.Err() }
 func (a *receiverPeerSetAdapter) Close() error                       { return a.path.Close() }
 func (a *receiverPeerSetAdapter) Outcome() receiverPeerMonitorOutcome {
-	result := a.path.Result()
-	disposition := receiverPeerFallbackAllowed
-	if result.Stopped {
-		disposition = receiverPeerLocalStop
-	} else if result.Scope == protocolsession.PeerFailureSessionTerminal {
-		disposition = receiverPeerSessionUnsafe
+	return monitorOutcomeFromPeerSetResult(a.path.Result())
+}
+
+func monitorOutcomeFromPeerSetResult(result peerset.Result) receiverPeerMonitorOutcome {
+	switch {
+	case result.Stopped:
+		return receiverPeerMonitorOutcome{
+			disposition:   receiverPeerLocalStop,
+			retainedCause: result.Cause,
+		}
+	case result.Disposition == v2peer.ReceiverDispositionSessionUnavailable:
+		// Runtime closure is a consequence of the session's own terminal
+		// outcome, which the settled transfer already reports. Retain only
+		// secondary failures (for example teardown errors or truncated
+		// diagnostics) as monitor warnings.
+		cause := result.Cause
+		if result.RuntimeClosedOnly {
+			cause = nil
+		}
+		return receiverPeerMonitorOutcome{
+			disposition:   receiverPeerSessionUnavailable,
+			retainedCause: cause,
+		}
+	case result.Disposition == v2peer.ReceiverDispositionSessionUnsafe,
+		result.Scope == protocolsession.PeerFailureSessionTerminal:
+		// Fail closed to SessionUnsafe if a session-terminal result lacks
+		// an explicit SessionUnavailable disposition.
+		return receiverPeerMonitorOutcome{
+			disposition:   receiverPeerSessionUnsafe,
+			retainedCause: result.Cause,
+		}
+	default:
+		return receiverPeerMonitorOutcome{
+			disposition:   receiverPeerFallbackAllowed,
+			retainedCause: result.Cause,
+		}
 	}
-	return receiverPeerMonitorOutcome{disposition: disposition, retainedCause: result.Cause}
 }
 func (adapter receiverPeerFactoryAdapter) startPeerSet(ctx context.Context, signaling v2peer.ReceiverSignaling, lanes v2peer.ReceiverLaneSession) (receiverPeerAttempt, error) {
 	demand := adapter.options.demand

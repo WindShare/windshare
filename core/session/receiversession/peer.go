@@ -333,25 +333,75 @@ func (operation *PeerOperation) classifyReceiveError(
 	return receiverPeerLocalEvidence(PeerProvenanceLocalOperationContract, err)
 }
 
-func (operation *PeerOperation) runtimeTerminalEvidence(
-	trigger error,
-) (receiverPeerTerminalEvidence, bool) {
+func (operation *PeerOperation) runtimeStopping() bool {
 	if operation == nil || operation.rpc == nil || operation.rpc.Runtime() == nil {
-		return receiverPeerRuntimeEvidence(trigger), true
+		return true
 	}
 	runtime := operation.rpc.Runtime()
 	if runtime.Lifetime() == nil || runtime.Done() == nil {
-		return receiverPeerRuntimeEvidence(trigger), true
+		return true
 	}
 	if runtime.Lifetime().Err() != nil {
-		return receiverPeerRuntimeEvidence(trigger), true
+		return true
 	}
 	select {
 	case <-runtime.Done():
-		return receiverPeerRuntimeEvidence(trigger), true
+		return true
 	default:
+		return false
+	}
+}
+
+func (operation *PeerOperation) runtimeErr() error {
+	if operation == nil || operation.rpc == nil || operation.rpc.Runtime() == nil {
+		return nil
+	}
+	return operation.rpc.Runtime().Err()
+}
+
+func (operation *PeerOperation) runtimeTerminalEvidence(
+	trigger error,
+) (receiverPeerTerminalEvidence, bool) {
+	if !operation.runtimeStopping() {
 		return receiverPeerTerminalEvidence{}, false
 	}
+	return receiverPeerRuntimeEvidence(normalizeRuntimeCloseTrigger(trigger, operation.runtimeErr())), true
+}
+
+// normalizeRuntimeCloseTrigger maps expected runtime-shutdown wakeups and
+// cleanup errors — session.ErrOperationMissing from rpc.Close() finalization or
+// errors.Join(session.ErrRuntimeClosed, runtime.Err()) from AwaitPeer — to
+// canonical session.ErrRuntimeClosed so peer diagnostics do not misclassify a
+// session stop as an opaque or operation-missing peer failure.
+func normalizeRuntimeCloseTrigger(trigger, runtimeErr error) error {
+	if isExactReceiverPeerCause(trigger, session.ErrRuntimeClosed) ||
+		isExactReceiverPeerCause(trigger, session.ErrOperationMissing) {
+		return session.ErrRuntimeClosed
+	}
+	multi, ok := trigger.(interface{ Unwrap() []error })
+	if !ok {
+		return trigger
+	}
+	children := multi.Unwrap()
+	if len(children) == 0 {
+		return trigger
+	}
+	sawShutdownCause := false
+	for _, child := range children {
+		if isExactReceiverPeerCause(child, session.ErrRuntimeClosed) ||
+			isExactReceiverPeerCause(child, session.ErrOperationMissing) {
+			sawShutdownCause = true
+			continue
+		}
+		if runtimeErr != nil && isExactReceiverPeerCause(child, runtimeErr) {
+			continue
+		}
+		return trigger
+	}
+	if sawShutdownCause {
+		return session.ErrRuntimeClosed
+	}
+	return trigger
 }
 
 func receiverPeerLocalEvidence(
