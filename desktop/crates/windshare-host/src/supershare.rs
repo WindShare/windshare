@@ -83,15 +83,14 @@ impl SuperShareRequest {
 
 impl Controller {
     pub fn redeem_supershare_code(&self, code: String, idempotency_key: String) -> Option<String> {
-        let id = self.operation_id("supershare");
-        let mut submitted = false;
+        let mut submitted_id = None;
         self.shared.update(|draft| {
             let model = draft.read();
-            if model.supershare_request.pending_id().is_some() {
+            if let Some(pending_operation_id) = model.supershare_request.pending_id() {
                 tracing::debug!(
                     event = "desktop.supershare_redeem_ignored",
                     session_id = ?model.session_id,
-                    operation_id = %id,
+                    pending_operation_id,
                     reason = "already_pending",
                 );
                 return;
@@ -105,11 +104,13 @@ impl Controller {
                 tracing::warn!(
                     event = "desktop.supershare_redeem_queue_failed",
                     session_id = ?model.session_id,
-                    operation_id = %id,
                     reason,
                 );
                 return;
             }
+            // Allocate under the model lock so concurrent callers enqueue strictly
+            // increasing IDs, matching the host's monotonic watermark check.
+            let id = self.operation_id("supershare");
             let command = Command::RedeemSupershareCode {
                 operation_id: id.clone(),
                 supershare: SuperShareInput {
@@ -124,7 +125,7 @@ impl Controller {
                             operation_id: id.clone(),
                             status: RedemptionStatus::Running,
                         }));
-                    submitted = true;
+                    submitted_id = Some(id);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -136,9 +137,9 @@ impl Controller {
                 }
             }
         });
-        if submitted {
-            self.shared.notify();
+        if submitted_id.is_some() {
+            let _ = self.shared.wake.notify();
         }
-        submitted.then_some(id)
+        submitted_id
     }
 }

@@ -4,10 +4,11 @@ use std::{
     collections::BTreeMap,
     fmt,
     sync::{
-        Arc, Mutex, Once,
-        atomic::{AtomicBool, AtomicU64},
+        Arc, Barrier, Mutex, Once,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
+    thread,
 };
 
 #[derive(Clone, Debug)]
@@ -146,24 +147,30 @@ fn redeem_logs_sanitized_enqueue_failures_and_distinguishes_already_pending() {
 
     // Pending duplicate submission is an expected guard, logged at debug rather than warn.
     let (controller, _receiver) = test_controller();
+    let mut first_id = None;
     let events = capture_events(|| {
-        assert!(
-            controller
-                .redeem_supershare_code(CODE.into(), KEY.into())
-                .is_some()
-        );
+        first_id = controller.redeem_supershare_code(CODE.into(), KEY.into());
+        assert!(first_id.is_some());
+        assert!(controller.updates.try_recv().is_ok());
+        assert!(controller.updates.try_recv().is_err());
         assert!(
             controller
                 .redeem_supershare_code(CODE.into(), KEY.into())
                 .is_none()
         );
+        assert!(controller.updates.try_recv().is_err());
     });
+    let first_id = first_id.unwrap();
+    assert_eq!(controller.sequence.load(Ordering::Relaxed), 1);
     assert_no_secrets(&events, CODE, KEY);
     assert!(events.iter().any(|event| {
         event.level == tracing::Level::DEBUG
             && event.fields.get("event").map(String::as_str)
                 == Some("desktop.supershare_redeem_ignored")
             && event.fields.get("reason").map(String::as_str) == Some("already_pending")
+            && event.fields.get("pending_operation_id").map(String::as_str)
+                == Some(first_id.as_str())
+            && !event.fields.contains_key("operation_id")
     }));
 
     let (closed_controller, _receiver) = test_controller();
@@ -177,8 +184,14 @@ fn redeem_logs_sanitized_enqueue_failures_and_distinguishes_already_pending() {
                 .is_none()
         );
     });
+    assert_eq!(closed_controller.sequence.load(Ordering::Relaxed), 0);
     assert_no_secrets(&events, CODE, KEY);
     assert!(has_queue_warn(&events, "connection_closed"));
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.fields.contains_key("operation_id"))
+    );
 
     let (full_controller, _receiver) = test_controller();
     for _ in 0..COMMAND_QUEUE_CAPACITY {
@@ -205,4 +218,65 @@ fn redeem_logs_sanitized_enqueue_failures_and_distinguishes_already_pending() {
     });
     assert_no_secrets(&events, CODE, KEY);
     assert!(has_queue_warn(&events, "channel_closed"));
+}
+
+#[test]
+fn redeem_allocates_strictly_increasing_ids_in_queue_order_under_concurrency() {
+    const WORKERS: usize = 4;
+    const ATTEMPTS_PER_WORKER: usize = 64;
+
+    let (controller, receiver) = test_controller();
+    let start = Arc::new(Barrier::new(WORKERS + 1));
+    let consumer_shared = Arc::clone(&controller.shared);
+    let consumer = thread::spawn(move || {
+        let mut last_seq = 0_u64;
+        let mut processed = 0_usize;
+        while let Ok(command) = receiver.recv() {
+            let Command::RedeemSupershareCode { operation_id, .. } = command else {
+                panic!("unexpected command queued during redemption test");
+            };
+            let seq: u64 = operation_id
+                .strip_prefix("supershare:")
+                .expect("supershare operation prefix")
+                .parse()
+                .expect("numeric operation sequence");
+            assert!(
+                seq > last_seq,
+                "enqueued operation_id regressed: {seq} <= {last_seq}"
+            );
+            last_seq = seq;
+            processed += 1;
+            consumer_shared.update(|draft| {
+                draft.write().supershare_request.fail(&operation_id);
+            });
+        }
+        processed
+    });
+
+    let mut handles = Vec::with_capacity(WORKERS);
+    for _ in 0..WORKERS {
+        let worker_controller = controller.clone();
+        let barrier = Arc::clone(&start);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            let mut accepted = 0_usize;
+            for _ in 0..ATTEMPTS_PER_WORKER {
+                if worker_controller
+                    .redeem_supershare_code("WS-TEST-CODE".into(), "0".repeat(32))
+                    .is_some()
+                {
+                    accepted += 1;
+                }
+                thread::yield_now();
+            }
+            accepted
+        }));
+    }
+
+    start.wait();
+    let submitted: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    drop(controller);
+    let processed = consumer.join().unwrap();
+    assert!(submitted > 0);
+    assert_eq!(processed, submitted);
 }
