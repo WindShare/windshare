@@ -12,7 +12,7 @@ import {
 } from './http'
 import { requestSource } from './source'
 import { handleRedeem } from './supershare/redeem'
-import { logCryptoIntentCreated, logCryptoInvoiceFailed } from './log'
+import { logCryptoIntentCreated, logCryptoInvoiceFailed, logRequestSourceRejected } from './log'
 import {
   MAX_DISPLAY_NAME_CODEPOINTS,
   MAX_MESSAGE_CODEPOINTS,
@@ -167,7 +167,14 @@ async function handleCreateCryptoIntent(
   )
 
   const source = requestSource(request, env.TRUSTED_PROXY_IPS)
-  if (!source.ok) return jsonResponse({ error: source.error }, source.status, cors)
+  if (!source.ok) {
+    logRequestSourceRejected({
+      route: '/v1/donations/crypto-intents',
+      reason: source.reason,
+      status: source.status,
+    })
+    return jsonResponse({ error: source.error }, source.status, cors)
+  }
   const created = await getDonationWallStub(env).createCryptoIntent({
     clientIp: source.key,
     displayName,

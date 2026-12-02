@@ -122,6 +122,33 @@ impl Shared {
     }
 }
 
+pub(crate) enum EnqueueError {
+    Closing,
+    Invalid(String),
+    QueueFull,
+    ChannelClosed,
+}
+
+impl EnqueueError {
+    pub(crate) const fn reason(&self) -> &'static str {
+        match self {
+            Self::Closing => "closing",
+            Self::Invalid(_) => "invalid_request",
+            Self::QueueFull => "queue_full",
+            Self::ChannelClosed => "channel_closed",
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Closing => "WindShare is closing".into(),
+            Self::Invalid(message) => message,
+            Self::QueueFull => "sending on a full channel".into(),
+            Self::ChannelClosed => "sending on a closed channel".into(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Controller {
     shared: Arc<Shared>,
@@ -176,14 +203,22 @@ impl Controller {
         let _ = self.updates.recv().await;
     }
 
-    fn enqueue(&self, command: Command) -> Result<(), String> {
+    pub(crate) fn enqueue_command(&self, command: Command) -> Result<(), EnqueueError> {
         if self.shared.closing.load(Ordering::Acquire) {
-            return Err("WindShare is closing".into());
+            return Err(EnqueueError::Closing);
         }
-        command.validate()?;
+        command.validate().map_err(EnqueueError::Invalid)?;
         self.commands
             .try_send(command)
-            .map_err(|error| error.to_string())
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => EnqueueError::QueueFull,
+                mpsc::TrySendError::Disconnected(_) => EnqueueError::ChannelClosed,
+            })
+    }
+
+    fn enqueue(&self, command: Command) -> Result<(), String> {
+        self.enqueue_command(command)
+            .map_err(EnqueueError::into_message)
     }
 
     fn command(&self, command: Command) -> bool {

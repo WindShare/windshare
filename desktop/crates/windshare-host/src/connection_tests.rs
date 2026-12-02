@@ -555,3 +555,87 @@ fn guest_setup_same_revision_reply_clears_pending_state() {
     assert!(!model.setup_pending());
     assert!(!model.has_unfinished_work());
 }
+
+#[test]
+fn supershare_rejection_logs_sanitized_reason_and_skips_model_write_when_stale() {
+    use crate::{
+        RedemptionStatus,
+        supershare::{
+            SuperShareInput,
+            tests::{assert_no_secrets, capture_events, test_controller},
+        },
+    };
+
+    const CODE: &str = "WS-PRIVATE-TEST-CODE";
+    const KEY: &str = "abcdef0123456789abcdef0123456789";
+
+    let (controller, receiver) = test_controller();
+    let op_id = controller
+        .redeem_supershare_code(CODE.into(), KEY.into())
+        .unwrap();
+    let command = receiver.try_recv().unwrap();
+    let mut pending = BTreeMap::from([(
+        2,
+        Request {
+            id: "2".into(),
+            command,
+        },
+    )]);
+
+    let events = capture_events(|| {
+        let reply = serde_json::json!({
+            "version": 1,
+            "id": "2",
+            "error": { "code": "request_rejected", "message": "stale or conflicting SuperShare operation" }
+        });
+        receive(&controller.shared, &mut pending, &reply.to_string()).unwrap();
+    });
+    assert_no_secrets(&events, CODE, KEY);
+    assert_eq!(
+        controller.model().supershare_request.result(&op_id),
+        Some(RedemptionStatus::Unavailable)
+    );
+    assert!(events.iter().any(|event| {
+        event.level == tracing::Level::WARN
+            && event.fields.get("event").map(String::as_str)
+                == Some("desktop.supershare_redeem_rejected")
+            && event.fields.get("operation_id").map(String::as_str) == Some(op_id.as_str())
+            && event.fields.get("error_code").map(String::as_str) == Some("request_rejected")
+            && event.fields.get("reason").map(String::as_str)
+                == Some("stale or conflicting SuperShare operation")
+            && event.fields.get("pending").map(String::as_str) == Some("true")
+    }));
+
+    // Stale rejection must neither clone Model nor leak any echoed secret.
+    let before = controller.model();
+    pending.insert(
+        3,
+        Request {
+            id: "3".into(),
+            command: Command::RedeemSupershareCode {
+                operation_id: "supershare:stale".into(),
+                supershare: SuperShareInput {
+                    code: CODE.into(),
+                    idempotency_key: KEY.into(),
+                },
+            },
+        },
+    );
+    let events = capture_events(|| {
+        let reply = serde_json::json!({
+            "version": 1,
+            "id": "3",
+            "error": { "code": "request_rejected", "message": format!("bad {CODE}") }
+        });
+        receive(&controller.shared, &mut pending, &reply.to_string()).unwrap();
+    });
+    assert_no_secrets(&events, CODE, KEY);
+    assert!(Arc::ptr_eq(&before, &controller.model()));
+    assert!(events.iter().any(|event| {
+        event.level == tracing::Level::WARN
+            && event.fields.get("event").map(String::as_str)
+                == Some("desktop.supershare_redeem_rejected")
+            && event.fields.get("reason").map(String::as_str) == Some("redacted")
+            && event.fields.get("pending").map(String::as_str) == Some("false")
+    }));
+}

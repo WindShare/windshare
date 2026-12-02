@@ -1,6 +1,10 @@
 use crate::{Connection, Controller, request::Command};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+#[path = "supershare_tests.rs"]
+pub mod tests;
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SuperSharePlan {
@@ -32,8 +36,8 @@ pub struct SuperShareRedemption {
 
 #[derive(Serialize)]
 pub struct SuperShareInput {
-    code: String,
-    idempotency_key: String,
+    pub(crate) code: String,
+    pub(crate) idempotency_key: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -47,7 +51,7 @@ impl SuperShareRequest {
             .map(|r| r.status)
     }
 
-    fn pending_id(&self) -> Option<&str> {
+    pub(crate) fn pending_id(&self) -> Option<&str> {
         self.0
             .as_ref()
             .filter(|r| r.status == RedemptionStatus::Running)
@@ -82,12 +86,28 @@ impl Controller {
         let id = self.operation_id("supershare");
         let mut submitted = false;
         self.shared.update(|draft| {
-            if draft.read().supershare_request.pending_id().is_some()
-                || matches!(
-                    draft.read().connection,
-                    Connection::Closing | Connection::Closed(_)
-                )
-            {
+            let model = draft.read();
+            if model.supershare_request.pending_id().is_some() {
+                tracing::debug!(
+                    event = "desktop.supershare_redeem_ignored",
+                    session_id = ?model.session_id,
+                    operation_id = %id,
+                    reason = "already_pending",
+                );
+                return;
+            }
+            let closed_reason = match model.connection {
+                Connection::Closing => Some("connection_closing"),
+                Connection::Closed(_) => Some("connection_closed"),
+                Connection::Starting | Connection::Connected | Connection::Reconnecting(_) => None,
+            };
+            if let Some(reason) = closed_reason {
+                tracing::warn!(
+                    event = "desktop.supershare_redeem_queue_failed",
+                    session_id = ?model.session_id,
+                    operation_id = %id,
+                    reason,
+                );
                 return;
             }
             let command = Command::RedeemSupershareCode {
@@ -97,12 +117,23 @@ impl Controller {
                     idempotency_key,
                 },
             };
-            if self.enqueue(command).is_ok() {
-                draft.write().supershare_request = SuperShareRequest(Some(SuperShareRedemption {
-                    operation_id: id.clone(),
-                    status: RedemptionStatus::Running,
-                }));
-                submitted = true;
+            match self.enqueue_command(command) {
+                Ok(()) => {
+                    draft.write().supershare_request =
+                        SuperShareRequest(Some(SuperShareRedemption {
+                            operation_id: id.clone(),
+                            status: RedemptionStatus::Running,
+                        }));
+                    submitted = true;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        event = "desktop.supershare_redeem_queue_failed",
+                        session_id = ?model.session_id,
+                        operation_id = %id,
+                        reason = error.reason(),
+                    );
+                }
             }
         });
         if submitted {

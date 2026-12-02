@@ -14,7 +14,9 @@ import {
   logAdminStorageError,
   logAfdianSponsorLookupFallback,
   logDonationModerated,
+  logRequestSourceRejected,
   logWebhookRejected,
+  summarizeStorageError,
 } from '../log'
 import {
   ADMIN_SESSION_TTL_SECONDS,
@@ -149,7 +151,14 @@ async function handleAdminLogin(
   const stub = getDonationWallStub(env)
 
   const source = requestSource(request, env.TRUSTED_PROXY_IPS)
-  if (!source.ok) return adminJsonResponse({ error: source.error }, source.status)
+  if (!source.ok) {
+    logRequestSourceRejected({
+      route: '/v1/admin/login',
+      reason: source.reason,
+      status: source.status,
+    })
+    return adminJsonResponse({ error: source.error }, source.status)
+  }
   const limit = await stub.consumeAdminLoginRateLimit(source.key, nowSec)
   if (!limit.allowed) {
     logAdminLogin({ ok: false, reason: 'rate_limited' })
@@ -580,21 +589,6 @@ async function handleAuthenticatedAdminMutation(
     return handleSyncAfdian(env, deps)
   }
   return handleVisibilityPostRoute(request, env, pathname, deps)
-}
-
-function summarizeStorageError(error: unknown): {
-  readonly message: string
-  readonly retryable: boolean
-  readonly overloaded: boolean
-} {
-  const message = error instanceof Error ? error.message : String(error)
-  const retryable = typeof error === 'object'
-    && error !== null
-    && (error as { retryable?: unknown }).retryable === true
-  const overloaded = typeof error === 'object'
-    && error !== null
-    && (error as { overloaded?: unknown }).overloaded === true
-  return { message, retryable, overloaded }
 }
 
 async function handleAdminDonationsList(

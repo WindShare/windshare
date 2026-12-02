@@ -84,20 +84,41 @@ export function normalizeClientIp(raw: string): string | null {
   return ip === null ? null : bucket(ip)
 }
 
-type Source = { ok: true; key: string } | { ok: false; status: 400 | 503; error: string }
+export type RequestSourceRejectionReason =
+  | 'invalid_trusted_proxy_config'
+  | 'proxy_source_missing'
+  | 'invalid_peer_address'
+  | 'invalid_forwarded_address'
+
+export type Source =
+  | { readonly ok: true; readonly key: string }
+  | {
+    readonly ok: false
+    readonly status: 400 | 503
+    readonly error: string
+    readonly reason: RequestSourceRejectionReason
+  }
 
 export function requestSource(request: Request, trusted = ''): Source {
   const raw = request.headers.get('CF-Connecting-IP')
   if (raw === null) return { ok: true, key: 'unknown' }
   const peer = address(raw)
-  if (peer === null) return { ok: false, status: 400, error: 'invalid_source_address' }
+  if (peer === null) {
+    return { ok: false, status: 400, error: 'invalid_source_address', reason: 'invalid_peer_address' }
+  }
   const proxies = trusted.split(',').map(ip => ip.trim()).filter(Boolean).map(address)
-  if (proxies.includes(null)) return { ok: false, status: 503, error: 'service_unavailable' }
+  if (proxies.includes(null)) {
+    return { ok: false, status: 503, error: 'service_unavailable', reason: 'invalid_trusted_proxy_config' }
+  }
   if (!proxies.includes(peer)) return { ok: true, key: bucket(peer) }
 
   // Exact peer identity must be established before folding client IPv6 host bits into a bucket.
   const forwarded = request.headers.get('X-Windshare-Source-Ip')
-  if (forwarded === null) return { ok: false, status: 503, error: 'proxy_source_missing' }
+  if (forwarded === null) {
+    return { ok: false, status: 503, error: 'proxy_source_missing', reason: 'proxy_source_missing' }
+  }
   const key = normalizeClientIp(forwarded)
-  return key === null ? { ok: false, status: 400, error: 'invalid_source_address' } : { ok: true, key }
+  return key === null
+    ? { ok: false, status: 400, error: 'invalid_source_address', reason: 'invalid_forwarded_address' }
+    : { ok: true, key }
 }

@@ -237,13 +237,33 @@ describe('SuperShare code and transaction semantics', () => {
       expect(supershare.listCodeBatches(null).items[0]?.total_used_count).toBe(2)
       expect(wallCalls).not.toHaveBeenCalled()
 
-      vi.spyOn(supershare, 'redeemCode').mockImplementation(() => {
-        throw new Error('overloaded')
-      })
-      const res = await post('supershare/redeem', { code })
-      expect(res.status).toBe(503)
-      expect(res.headers.get('Cache-Control')).toBe('no-store')
-      expect(await res.json()).toEqual({ error: 'service_unavailable' })
+      const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        const storageErr = Object.assign(new Error('do_overloaded'), {
+          retryable: true,
+          overloaded: true,
+        })
+        vi.spyOn(supershare, 'redeemCode').mockImplementation(() => {
+          throw storageErr
+        })
+        const res = await post('supershare/redeem', { code })
+        expect(res.status).toBe(503)
+        expect(res.headers.get('Cache-Control')).toBe('no-store')
+        expect(await res.json()).toEqual({ error: 'service_unavailable' })
+
+        const parsedErrors = errorLog.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
+        expect(parsedErrors).toContainEqual(
+          expect.objectContaining({
+            event: 'supershare_storage_unavailable',
+            message: 'do_overloaded',
+            retryable: true,
+            overloaded: true,
+          }),
+        )
+        expect(JSON.stringify(errorLog.mock.calls)).not.toContain(code)
+      } finally {
+        errorLog.mockRestore()
+      }
     } finally {
       warn.mockRestore()
       close()
@@ -392,23 +412,74 @@ describe('trusted ingress', () => {
       expect(source(bad, '::1').ok).toBe(false)
       expect(source(proxy, bad).ok).toBe(false)
     }
-    expect(source(proxy, '::1', 'invalid')).toMatchObject({ status: 503 })
+    expect(source(proxy, '::1', 'invalid')).toMatchObject({
+      ok: false,
+      status: 503,
+      error: 'service_unavailable',
+      reason: 'invalid_trusted_proxy_config',
+    })
   })
 
   /* eslint-enable sonarjs/no-hardcoded-ip */
-  it('fails closed on all three metered routes and keeps proxied clients independent', async () => {
+  it('fails closed on all three metered routes, logs sanitized source failures, and keeps proxied clients independent', async () => {
     const { wallCalls, codeCalls, post, close } = environment()
+    const peer = { 'CF-Connecting-IP': proxy }
+    const data = { code: generateCode() }
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const warnLog = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
-      const peer = { 'CF-Connecting-IP': proxy }
-      const data = { code: generateCode() }
-      for (const [path, body] of [
-        ['supershare/redeem', data],
-        ['admin/login', {}],
-        ['donations/crypto-intents', { amountUsd: '5' }],
-      ] as const) {
+      const meteredRoutes = [
+        ['/v1/supershare/redeem', 'supershare/redeem', data],
+        ['/v1/admin/login', 'admin/login', {}],
+        ['/v1/donations/crypto-intents', 'donations/crypto-intents', { amountUsd: '5' }],
+      ] as const
+      for (const [route, path, body] of meteredRoutes) {
         expect((await post(path, body, peer)).status).toBe(503)
-        expect((await post(path, body, { ...peer, 'X-Windshare-Source-Ip': 'bad' })).status).toBe(400)
+        expect((await post(path, body, { ...peer, 'X-Windshare-Source-Ip': 'bad-forwarded-ip' })).status).toBe(400)
+        expect((await post(path, body, { 'CF-Connecting-IP': 'bad-peer-ip' })).status).toBe(400)
+        expect(
+          errorLog.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>),
+        ).toContainEqual({
+          event: 'donation.request_source_rejected',
+          route,
+          reason: 'proxy_source_missing',
+          status: 503,
+        })
+        const warnings = warnLog.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
+        expect(warnings).toContainEqual({
+          event: 'donation.request_source_rejected',
+          route,
+          reason: 'invalid_forwarded_address',
+          status: 400,
+        })
+        expect(warnings).toContainEqual({
+          event: 'donation.request_source_rejected',
+          route,
+          reason: 'invalid_peer_address',
+          status: 400,
+        })
       }
+
+      const misconfigured = environment({ TRUSTED_PROXY_IPS: '2001:db8:1::1/64' })
+      try {
+        expect((await misconfigured.post('supershare/redeem', data, peer)).status).toBe(503)
+      } finally {
+        misconfigured.close()
+      }
+      expect(
+        errorLog.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>),
+      ).toContainEqual({
+        event: 'donation.request_source_rejected',
+        route: '/v1/supershare/redeem',
+        reason: 'invalid_trusted_proxy_config',
+        status: 503,
+      })
+
+      const rawLogs = JSON.stringify([...errorLog.mock.calls, ...warnLog.mock.calls])
+      for (const sensitive of [proxy, 'bad-forwarded-ip', 'bad-peer-ip', '2001:db8:1::1/64']) {
+        expect(rawLogs).not.toContain(sensitive)
+      }
+
       expect(wallCalls).not.toHaveBeenCalled()
       expect(codeCalls).not.toHaveBeenCalled()
       const redeem = (ip: string) => post('supershare/redeem', data, { ...peer, 'X-Windshare-Source-Ip': ip })
@@ -419,6 +490,8 @@ describe('trusted ingress', () => {
       expect((await redeem('2001:db8:3::2')).status).toBe(400)
       expect(wallCalls).not.toHaveBeenCalled()
     } finally {
+      errorLog.mockRestore()
+      warnLog.mockRestore()
       close()
     }
   })

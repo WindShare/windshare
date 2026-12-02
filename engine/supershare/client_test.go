@@ -2,6 +2,8 @@ package supershare
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -366,5 +368,165 @@ func TestOversizedCodeRejectedLocally(t *testing.T) {
 	cancel()
 	if _, err = client.Redeem(canceled, oversized, "key"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("canceled err=%v", err)
+	}
+}
+
+func TestUnavailableDiagnosticsPreserveContractAndSanitizeOutput(t *testing.T) {
+	const secretCode = "WS-SECRET-CODE-1234"
+	const secretKey = "deadbeefdeadbeefdeadbeefdeadbeef"
+
+	assertDiag := func(t *testing.T, err error, want UnavailableError) {
+		t.Helper()
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("err=%v does not unwrap ErrUnavailable", err)
+		}
+		got, ok := errors.AsType[*UnavailableError](err)
+		if !ok {
+			t.Fatalf("err=%T want *UnavailableError", err)
+		}
+		if *got != want {
+			t.Fatalf("diag=%+v want %+v", *got, want)
+		}
+		text := err.Error()
+		if strings.Contains(text, secretCode) || strings.Contains(text, secretKey) {
+			t.Fatalf("diagnostic error leaked secret: %q", text)
+		}
+	}
+
+	t.Run("disabled and pre-canceled contexts", func(t *testing.T) {
+		disabled, err := NewClient("", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = disabled.Redeem(t.Context(), secretCode, secretKey)
+		assertDiag(t, err, UnavailableError{Reason: ReasonDisabled})
+
+		client, err := NewClient("https://donate.example", transport(func(*http.Request) (*http.Response, error) {
+			t.Fatal("unexpected HTTP request")
+			return nil, nil
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = client.Redeem(canceled, secretCode, secretKey)
+		assertDiag(t, err, UnavailableError{Reason: ReasonCanceled})
+
+		expired, expire := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer expire()
+		_, err = client.Redeem(expired, secretCode, secretKey)
+		assertDiag(t, err, UnavailableError{Reason: ReasonTimeout})
+	})
+
+	cases := []struct {
+		name string
+		rt   transport
+		want UnavailableError
+	}{
+		{
+			name: "redirect",
+			rt: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusTemporaryRedirect, Body: http.NoBody}, nil
+			},
+			want: UnavailableError{Reason: ReasonRedirect, HTTPStatus: http.StatusTemporaryRedirect, Attempts: 1},
+		},
+		{
+			name: "400 proxy source error",
+			rt: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{"error":"invalid_source_address"}`))}, nil
+			},
+			want: UnavailableError{Reason: ReasonHTTPStatus, HTTPStatus: http.StatusBadRequest, ServerError: "invalid_source_address", Attempts: 1},
+		},
+		{
+			name: "400 untrusted server error prose is dropped",
+			rt: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{"error":"unexpected prose ` + secretCode + `"}`))}, nil
+			},
+			want: UnavailableError{Reason: ReasonHTTPStatus, HTTPStatus: http.StatusBadRequest, Attempts: 1},
+		},
+		{
+			name: "403 forbidden",
+			rt: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody}, nil
+			},
+			want: UnavailableError{Reason: ReasonHTTPStatus, HTTPStatus: http.StatusForbidden, Attempts: 1},
+		},
+		{
+			name: "413 from proxy",
+			rt: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusRequestEntityTooLarge, Body: http.NoBody}, nil
+			},
+			want: UnavailableError{Reason: ReasonHTTPStatus, HTTPStatus: http.StatusRequestEntityTooLarge, Attempts: 1},
+		},
+		{
+			name: "503 persistent after retry",
+			rt: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+			},
+			want: UnavailableError{Reason: ReasonHTTPStatus, HTTPStatus: http.StatusServiceUnavailable, Attempts: maxAttempts},
+		},
+		{
+			name: "200 malformed json",
+			rt: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("<html>portal</html>"))}, nil
+			},
+			want: UnavailableError{Reason: ReasonBadResponse, HTTPStatus: http.StatusOK, Attempts: 1},
+		},
+		{
+			name: "200 unknown plan",
+			rt: func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"plan":"enterprise"}`))}, nil
+			},
+			want: UnavailableError{Reason: ReasonInvalidPlan, HTTPStatus: http.StatusOK, Attempts: 1},
+		},
+		{
+			name: "dns failure",
+			rt: func(*http.Request) (*http.Response, error) {
+				return nil, &net.DNSError{Err: "no such host", Name: "donate.example"}
+			},
+			want: UnavailableError{Reason: ReasonDNS, Attempts: 1},
+		},
+		{
+			name: "x509 tls failure",
+			rt: func(*http.Request) (*http.Response, error) {
+				return nil, x509.UnknownAuthorityError{}
+			},
+			want: UnavailableError{Reason: ReasonTLS, Attempts: 1},
+		},
+		{
+			name: "tls alert failure",
+			rt: func(*http.Request) (*http.Response, error) {
+				return nil, fmt.Errorf("handshake: %w", tls.AlertError(42))
+			},
+			want: UnavailableError{Reason: ReasonTLS, Attempts: 1},
+		},
+		{
+			name: "network eof",
+			rt: func(*http.Request) (*http.Response, error) {
+				return nil, io.ErrUnexpectedEOF
+			},
+			want: UnavailableError{Reason: ReasonNetwork, Attempts: 1},
+		},
+		{
+			name: "timeout retries twice",
+			rt: func(*http.Request) (*http.Response, error) {
+				return nil, context.DeadlineExceeded
+			},
+			want: UnavailableError{Reason: ReasonTimeout, Attempts: maxAttempts},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, err := NewClient("https://donate.example", tc.rt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = client.Redeem(t.Context(), secretCode, secretKey)
+				assertDiag(t, err, tc.want)
+			})
+		})
 	}
 }

@@ -94,3 +94,69 @@ func TestCloseCancelsRedemption(t *testing.T) {
 		t.Fatal("redemption did not settle")
 	}
 }
+
+func TestRedemptionCompletionLogsSanitizedDiagnostics(t *testing.T) {
+	request := redemptionRequest()
+	var completed map[string]any
+	captureLog := func(event string, v any) {
+		payload, err := json.Marshal(v)
+		if err != nil || strings.Contains(string(payload), request.SuperShare.Code) || strings.Contains(string(payload), request.SuperShare.IdempotencyKey) {
+			t.Errorf("unsafe diagnostic payload for %s", event)
+		}
+		if event == "host.supershare_redeem_completed" {
+			if err := json.Unmarshal(payload, &completed); err != nil {
+				t.Fatalf("decode completed log: %v", err)
+			}
+		}
+	}
+
+	t.Run("structured unavailable error fields", func(t *testing.T) {
+		completed = nil
+		app := newApplication("session", dependencies{
+			close: func(context.Context) error { return nil },
+			log:   captureLog,
+			redemption: redeemFunc(func(context.Context, string, string) (supershare.Plan, error) {
+				return "", &supershare.UnavailableError{
+					Reason:      supershare.ReasonHTTPStatus,
+					HTTPStatus:  400,
+					ServerError: "invalid_source_address",
+					Attempts:    1,
+				}
+			}),
+		})
+		defer app.close()
+		if app.execute(request).Error != nil {
+			t.Fatal("rejected")
+		}
+		app.work.Wait()
+		if app.snapshot().SuperShareRedemption.State != redemptionUnavailable {
+			t.Fatalf("state=%q", app.snapshot().SuperShareRedemption.State)
+		}
+		if completed["state"] != string(redemptionUnavailable) ||
+			completed["reason"] != string(supershare.ReasonHTTPStatus) ||
+			completed["http_status"] != float64(400) ||
+			completed["server_error"] != "invalid_source_address" ||
+			completed["attempts"] != float64(1) {
+			t.Fatalf("unexpected completed log: %+v", completed)
+		}
+	})
+
+	t.Run("unconfigured redemption service", func(t *testing.T) {
+		completed = nil
+		app := newApplication("session", dependencies{
+			close: func(context.Context) error { return nil },
+			log:   captureLog,
+		})
+		defer app.close()
+		if app.execute(request).Error != nil {
+			t.Fatal("rejected")
+		}
+		app.work.Wait()
+		if completed["state"] != string(redemptionUnavailable) || completed["reason"] != "unconfigured" {
+			t.Fatalf("unexpected completed log: %+v", completed)
+		}
+		if _, hasStatus := completed["http_status"]; hasStatus {
+			t.Fatalf("unexpected http_status: %+v", completed)
+		}
+	})
+}

@@ -4,9 +4,12 @@ package supershare
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,6 +22,8 @@ import (
 
 type Plan string
 
+type UnavailableReason string
+
 const (
 	Month              Plan = "month"
 	LongTerm           Plan = "long_term"
@@ -28,8 +33,21 @@ const (
 	serverRetryBackoff      = 250 * time.Millisecond
 	// Matches MAX_REDEEM_BYTES in services/donations/src/supershare/redeem.ts so
 	// oversized codes fail locally as ErrInvalidCode instead of HTTP 413 -> ErrUnavailable.
-	maxRequestBytes  = 1024
-	maxResponseBytes = 4096
+	maxRequestBytes     = 1024
+	maxResponseBytes    = 4096
+	maxServerErrorBytes = 64
+
+	ReasonDisabled     UnavailableReason = "disabled"
+	ReasonCanceled     UnavailableReason = "canceled"
+	ReasonRequestBuild UnavailableReason = "request_build"
+	ReasonTimeout      UnavailableReason = "timeout"
+	ReasonDNS          UnavailableReason = "dns"
+	ReasonTLS          UnavailableReason = "tls"
+	ReasonNetwork      UnavailableReason = "network"
+	ReasonRedirect     UnavailableReason = "redirect"
+	ReasonHTTPStatus   UnavailableReason = "http_status"
+	ReasonBadResponse  UnavailableReason = "bad_response"
+	ReasonInvalidPlan  UnavailableReason = "invalid_plan"
 )
 
 type retryMode uint8
@@ -48,6 +66,24 @@ var (
 type RateLimited struct{ RetryAfterSeconds uint32 }
 
 func (*RateLimited) Error() string { return "SuperShare redemption rate limited" }
+
+// UnavailableError attaches sanitized operational diagnostics to ErrUnavailable
+// without changing callers' errors.Is(err, ErrUnavailable) domain handling.
+type UnavailableError struct {
+	Reason      UnavailableReason
+	HTTPStatus  int
+	ServerError string
+	Attempts    int
+}
+
+func (e *UnavailableError) Error() string {
+	if e == nil || e.Reason == "" {
+		return ErrUnavailable.Error()
+	}
+	return ErrUnavailable.Error() + ": " + string(e.Reason)
+}
+
+func (*UnavailableError) Unwrap() error { return ErrUnavailable }
 
 type Client struct {
 	endpoint string
@@ -87,14 +123,17 @@ func NewClient(origin string, transport http.RoundTripper) (*Client, error) {
 }
 
 func (c *Client) Redeem(ctx context.Context, code, key string) (Plan, error) {
-	if c.endpoint == "" || ctx.Err() != nil {
-		return "", ErrUnavailable
+	if c.endpoint == "" {
+		return "", &UnavailableError{Reason: ReasonDisabled}
+	}
+	if ctx.Err() != nil {
+		return "", &UnavailableError{Reason: contextReason(ctx.Err())}
 	}
 	body, err := json.Marshal(struct {
 		Code string `json:"code"`
 	}{code})
 	if err != nil {
-		return "", ErrUnavailable
+		return "", &UnavailableError{Reason: ReasonRequestBuild}
 	}
 	if len(body) > maxRequestBytes {
 		return "", ErrInvalidCode
@@ -105,46 +144,61 @@ func (c *Client) Redeem(ctx context.Context, code, key string) (Plan, error) {
 		attemptCtx, end := context.WithTimeout(ctx, attemptTimeout)
 		plan, retry, err := c.attempt(attemptCtx, body, key)
 		end()
+		attempts := attempt + 1
 		if retry == retryNone || attempt == maxAttempts-1 || ctx.Err() != nil {
-			return plan, err
+			return plan, withAttempts(err, attempts)
 		}
 		if retry == retryAfterBackoff && !waitBackoff(ctx, serverRetryBackoff) {
-			return "", ErrUnavailable
+			status := 0
+			if unavailable, ok := errors.AsType[*UnavailableError](err); ok {
+				status = unavailable.HTTPStatus
+			}
+			return "", &UnavailableError{
+				Reason:     contextReason(ctx.Err()),
+				HTTPStatus: status,
+				Attempts:   attempts,
+			}
 		}
 	}
-	return "", ErrUnavailable
+	return "", &UnavailableError{Reason: ReasonNetwork, Attempts: maxAttempts}
 }
 
 func (c *Client) attempt(ctx context.Context, body []byte, key string) (Plan, retryMode, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", retryNone, ErrUnavailable
+		return "", retryNone, &UnavailableError{Reason: ReasonRequestBuild}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", key)
 	res, err := c.http.Do(req)
 	if err != nil {
-		return "", timeoutRetry(ctx, err), ErrUnavailable
+		return "", timeoutRetry(ctx, err), &UnavailableError{Reason: classifyTransportError(ctx, err)}
 	}
 	defer res.Body.Close()
 	switch {
+	case res.StatusCode >= 300 && res.StatusCode < 400:
+		return "", retryNone, &UnavailableError{Reason: ReasonRedirect, HTTPStatus: res.StatusCode}
 	case res.StatusCode >= 500 && res.StatusCode < 600:
-		return "", retryAfterBackoff, ErrUnavailable
+		// Skip draining unknown 5xx bodies so a stalled proxy cannot block the 250ms retry backoff.
+		return "", retryAfterBackoff, &UnavailableError{Reason: ReasonHTTPStatus, HTTPStatus: res.StatusCode}
 	case res.StatusCode == http.StatusTooManyRequests:
 		return "", retryNone, &RateLimited{RetryAfterSeconds: retryAfter(res.Header.Get("Retry-After"), time.Now())}
 	case res.StatusCode != http.StatusOK && res.StatusCode != http.StatusBadRequest:
-		return "", retryNone, ErrUnavailable
+		return "", retryNone, &UnavailableError{Reason: ReasonHTTPStatus, HTTPStatus: res.StatusCode}
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
 	if err != nil {
-		return "", timeoutRetry(ctx, err), ErrUnavailable
+		return "", timeoutRetry(ctx, err), &UnavailableError{
+			Reason:     classifyTransportError(ctx, err),
+			HTTPStatus: res.StatusCode,
+		}
 	}
 	var reply struct {
 		Plan  Plan   `json:"plan"`
 		Error string `json:"error"`
 	}
 	if len(raw) > maxResponseBytes || json.Unmarshal(raw, &reply) != nil {
-		return "", retryNone, ErrUnavailable
+		return "", retryNone, &UnavailableError{Reason: ReasonBadResponse, HTTPStatus: res.StatusCode}
 	}
 	if res.StatusCode == http.StatusBadRequest && reply.Error == "supershare_code_invalid" {
 		return "", retryNone, ErrInvalidCode
@@ -152,7 +206,83 @@ func (c *Client) attempt(ctx context.Context, body []byte, key string) (Plan, re
 	if res.StatusCode == http.StatusOK && (reply.Plan == Month || reply.Plan == LongTerm) {
 		return reply.Plan, retryNone, nil
 	}
-	return "", retryNone, ErrUnavailable
+	if res.StatusCode == http.StatusOK {
+		return "", retryNone, &UnavailableError{Reason: ReasonInvalidPlan, HTTPStatus: res.StatusCode}
+	}
+	return "", retryNone, &UnavailableError{
+		Reason:      ReasonHTTPStatus,
+		HTTPStatus:  res.StatusCode,
+		ServerError: sanitizeServerError(reply.Error),
+	}
+}
+
+func withAttempts(err error, attempts int) error {
+	if unavailable, ok := errors.AsType[*UnavailableError](err); ok {
+		unavailable.Attempts = attempts
+	}
+	return err
+}
+
+func contextReason(err error) UnavailableReason {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ReasonTimeout
+	}
+	return ReasonCanceled
+}
+
+func classifyTransportError(ctx context.Context, err error) UnavailableReason {
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return ReasonCanceled
+	}
+	if timeout(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return ReasonTimeout
+	}
+	if isTLSError(err) {
+		return ReasonTLS
+	}
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return ReasonDNS
+	}
+	return ReasonNetwork
+}
+
+func isTLSError(err error) bool {
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.SystemRootsError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[tls.AlertError](err)
+	return ok
+}
+
+// Keep only short machine-readable error tokens from JSON error replies so
+// unexpected proxy or upstream prose cannot leak into local support logs.
+func sanitizeServerError(raw string) string {
+	if raw == "" || len(raw) > maxServerErrorBytes {
+		return ""
+	}
+	for i := range len(raw) {
+		ch := raw[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '_' && ch != '-' && ch != '.' {
+			return ""
+		}
+	}
+	return raw
 }
 
 func timeoutRetry(ctx context.Context, err error) retryMode {

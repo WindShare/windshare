@@ -338,8 +338,24 @@ fn apply_command_error(
                 draft.write().reject(&operation_id, error);
             }
         }
-        Some(Command::RedeemSupershareCode { operation_id, .. }) => {
-            draft.write().supershare_request.fail(&operation_id);
+        Some(Command::RedeemSupershareCode {
+            operation_id,
+            supershare,
+        }) => {
+            let model = draft.read();
+            let pending = model.supershare_request.pending_id() == Some(operation_id.as_str());
+            let reason = sanitize_redemption_rejection(&error.message, &supershare);
+            tracing::warn!(
+                event = "desktop.supershare_redeem_rejected",
+                session_id = ?model.session_id,
+                operation_id = %operation_id,
+                error_code = %error.code,
+                reason,
+                pending,
+            );
+            if pending {
+                draft.write().supershare_request.fail(&operation_id);
+            }
         }
         Some(Command::Account { operation_id, .. }) => {
             if matches!(
@@ -391,4 +407,18 @@ fn apply_command_error(
         }
         _ => draft.set_command_error(Some(error)),
     }
+}
+
+fn sanitize_redemption_rejection<'a>(
+    message: &'a str,
+    input: &crate::supershare::SuperShareInput,
+) -> &'a str {
+    // Defense in depth: never let an unexpected host message echo the bearer code
+    // or replay key into local support logs.
+    if (!input.code.is_empty() && message.contains(&input.code))
+        || (!input.idempotency_key.is_empty() && message.contains(&input.idempotency_key))
+    {
+        return "redacted";
+    }
+    message
 }

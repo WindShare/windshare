@@ -4,6 +4,7 @@ import type {
   DonationProvider,
   NonPrivateVisibilityKind,
 } from './model'
+import type { RequestSourceRejectionReason } from './source'
 
 export type WebhookRejectionReason =
   | 'invalid_signature'
@@ -271,6 +272,37 @@ export function logAdminSecretRejected(fields: {
   emit('warn', 'donation.admin_secret_rejected', {
     reason: fields.reason,
     min_length: fields.minLength,
+  })
+}
+
+export interface StorageErrorSummary {
+  readonly message: string
+  readonly retryable: boolean
+  readonly overloaded: boolean
+}
+
+export function summarizeStorageError(error: unknown): StorageErrorSummary {
+  const message = error instanceof Error ? error.message : String(error)
+  const retryable = typeof error === 'object'
+    && error !== null
+    && (error as { retryable?: unknown }).retryable === true
+  const overloaded = typeof error === 'object'
+    && error !== null
+    && (error as { overloaded?: unknown }).overloaded === true
+  return { message, retryable, overloaded }
+}
+
+export function logRequestSourceRejected(fields: {
+  readonly route: string
+  readonly reason: RequestSourceRejectionReason
+  readonly status: 400 | 503
+}): void {
+  // 503 reflects operator proxy config or ingress header breakage; 400 reflects malformed source headers.
+  // Never log raw peer or forwarded IP headers.
+  emit(fields.status === 503 ? 'error' : 'warn', 'donation.request_source_rejected', {
+    route: fields.route,
+    reason: fields.reason,
+    status: fields.status,
   })
 }
 

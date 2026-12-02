@@ -1,7 +1,7 @@
 import type { DonationsEnv } from '../env'
 import { getSuperShareCodesStub, hasMediaType, jsonResponse, parseJsonObject, readBoundedText } from '../http'
 import { IDEMPOTENCY_KEY_HEADER } from '../idempotency'
-import { emit } from '../log'
+import { emit, logRequestSourceRejected, summarizeStorageError } from '../log'
 import { requestSource } from '../source'
 import { canonicalCode, hashCode, hashSource } from './code'
 
@@ -26,7 +26,14 @@ export async function handleRedeem(
   nowSec: () => number,
 ): Promise<Response> {
   const source = requestSource(request, env.TRUSTED_PROXY_IPS)
-  if (!source.ok) return jsonResponse({ error: source.error }, source.status, NO_STORE)
+  if (!source.ok) {
+    logRequestSourceRejected({
+      route: '/v1/supershare/redeem',
+      reason: source.reason,
+      status: source.status,
+    })
+    return jsonResponse({ error: source.error }, source.status, NO_STORE)
+  }
   if (!hasMediaType(request, 'application/json'))
     return jsonResponse({ error: 'unsupported_media_type' }, 400, NO_STORE)
   const body = await readBoundedText(request, MAX_REDEEM_BYTES)
@@ -61,8 +68,11 @@ export async function handleRedeem(
       case 'redeemed':
         return jsonResponse({ plan: result.plan }, 200, NO_STORE)
     }
-  } catch {
-    emit('error', 'supershare_storage_unavailable', { source_bucket: sourceBucket })
+  } catch (error) {
+    emit('error', 'supershare_storage_unavailable', {
+      source_bucket: sourceBucket,
+      ...summarizeStorageError(error),
+    })
     return jsonResponse({ error: 'service_unavailable' }, 503, NO_STORE)
   }
 }
