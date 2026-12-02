@@ -147,6 +147,80 @@ func TestFirstShareUsesNewTicketAfterAnonymousUpgradeFailure(t *testing.T) {
 	}
 }
 
+func TestFirstShareUsesNewTicketAfterStaleAnonymousAccessDenied(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	config, ticket := accountFixture(t)
+	service := testService(t, config)
+
+	dialedAnon := make(chan struct{}, 1)
+	releaseDeny := make(chan struct{})
+	staleAnon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			select {
+			case dialedAnon <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-releaseDeny:
+		case <-ctx.Done():
+			return
+		}
+		serveTestAccountRegistration(t, ctx, w, r, ticket.Ticket)
+	}))
+	t.Cleanup(staleAnon.Close)
+	accountOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveTestAccountRegistration(t, ctx, w, r, ticket.Ticket)
+	}))
+	t.Cleanup(accountOnly.Close)
+
+	service.nodes.put(staleAnon.URL, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
+	service.nodes.put(accountOnly.URL, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAuthenticated, available: true, expires: config.Now().Add(time.Hour)})
+	share := service.NewShareAuthorization(ctx)
+	defer share.Close()
+	registration := testRegistrationConfig(t)
+	waiting := make(chan struct{}, 1)
+	set, err := relayset.NewSender(ctx, []string{staleAnon.URL, accountOnly.URL}, func(_ context.Context, address string) (relayset.SenderEndpoint, error) {
+		candidate := registration
+		candidate.Candidate = relayset.Candidate{PublicURL: address, Authorization: &Source{share: share, address: address}}
+		candidate.ObserveAttempt = func(attempt relayset.Attempt) {
+			if address == accountOnly.URL && attempt.State == relayset.AttemptAuthorization &&
+				attempt.Authorization == relayset.AuthorizationPendingAttribution {
+				select {
+				case waiting <- struct{}{}:
+				default:
+				}
+			}
+		}
+		return relayset.NewSenderLifecycle(candidate)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer set.StopRecovery()
+	for _, stage := range []<-chan struct{}{dialedAnon, waiting} {
+		select {
+		case <-stage:
+		case <-ctx.Done():
+			t.Fatalf("stale anonymous dial or pending-attribution wait not reached: %v", ctx.Err())
+		}
+	}
+	if err := service.install(ctx, Record{}, ticket, true); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseDeny)
+	if err := set.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady() = %v, want account-only sibling to succeed after stale anonymous refusal", err)
+	}
+	if set.ReadyRelayURL() != accountOnly.URL {
+		t.Fatalf("ReadyRelayURL() = %q, want %q", set.ReadyRelayURL(), accountOnly.URL)
+	}
+	if got := service.nodes.policy(staleAnon.URL, Node{Key: [32]byte{1}}); got != nodeAnonymousUnknown {
+		t.Fatalf("stale anonymous cache policy = %v, want evicted (nodeAnonymousUnknown)", got)
+	}
+}
+
 func TestAccountReservationNotSentReleasesTentativeCredential(t *testing.T) {
 	config, first := accountFixture(t)
 	second := otherAccount(t, config, first)

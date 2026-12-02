@@ -255,7 +255,7 @@ func failureRecoveryAdvice(code engine.FailureCode) string {
 	case engine.FailureRelayAccessDenied:
 		return "Check your account or relay authorization."
 	case engine.FailureRelayAnonymousDisallowed:
-		return "Run wind account register or sign in, then retry."
+		return "Run wind account register or wind account login, then retry."
 	case engine.FailureAccountStorageError:
 		return "Repair or remove it, then retry."
 	case engine.FailureRelayNotFound:

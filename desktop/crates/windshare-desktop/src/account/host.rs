@@ -20,11 +20,6 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn has_official_account(&self, cx: &App) -> bool {
-        self.account_view(cx)
-            .is_some_and(|view| !view.status.account.is_empty())
-    }
-
     pub(super) fn account_busy(&self, cx: &App) -> bool {
         match &self.runtime {
             Runtime::Native(session) => session.model(cx).account_busy(),

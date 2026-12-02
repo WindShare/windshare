@@ -82,7 +82,7 @@ impl Desktop {
                     ),
             )
             .when(share.has_notice(), |el| {
-                el.child(self.share_notice(theme, share, cx))
+                el.child(Self::share_notice(theme, share, cx))
             })
             .child(
                 column()

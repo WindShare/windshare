@@ -235,7 +235,7 @@ impl Desktop {
             card = card.child(theme.caption(retry_time(locale, at)));
         }
         if blocking.recovery == RecoveryAction::RepairSettings
-            && let Some(error) = share.error_message(locale, self.has_official_account(cx))
+            && let Some(error) = share.error_message(locale)
         {
             card = card.child(theme.caption(error));
         }

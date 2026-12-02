@@ -63,7 +63,7 @@ impl Desktop {
             ))
             .child(file_summary(theme, share, locale))
             .when(revealed && share.has_notice(), |el| {
-                el.child(self.share_notice(theme, share, cx))
+                el.child(Self::share_notice(theme, share, cx))
             })
             .child(
                 self.result_action(theme, share.id, publication, cx)
@@ -197,14 +197,13 @@ impl Desktop {
             )
     }
 
-    pub(crate) fn share_notice(&self, theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
+    pub(crate) fn share_notice(theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
         let locale = language(cx);
-        let has_account = self.has_official_account(cx);
         column()
             .w_full()
             .min_w_0()
             .gap(px(8.))
-            .when_some(share.error_message(locale, has_account), |el, error| {
+            .when_some(share.error_message(locale), |el, error| {
                 el.child(
                     theme
                         .label(error, 15.)

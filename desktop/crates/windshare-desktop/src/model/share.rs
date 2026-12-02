@@ -112,13 +112,15 @@ pub enum ShareError {
         first_path: String,
         second_path: String,
     },
-    RelayAnonymousDisallowed,
+    RelayAnonymousDisallowed {
+        has_account: bool,
+    },
     Config(windshare_host::ConfigFailure),
     Message(String),
 }
 
 impl ShareError {
-    pub fn from_failure(failure: &windshare_host::Failure) -> Self {
+    pub fn from_failure(failure: &windshare_host::Failure, has_account: bool) -> Self {
         if let Some(config) = failure.config_failure.as_deref() {
             return Self::Config(config.clone());
         }
@@ -161,13 +163,13 @@ impl ShareError {
                         second_path: collision.second_path.clone(),
                     },
                 ),
-            Some("relay_anonymous_disallowed") => Self::RelayAnonymousDisallowed,
+            Some("relay_anonymous_disallowed") => Self::RelayAnonymousDisallowed { has_account },
             _ => Self::Message(failure.message.clone()),
         }
     }
 
-    pub fn message(&self, locale: Language, has_account: bool) -> String {
-        locale.share_error(self, has_account)
+    pub fn message(&self, locale: Language) -> String {
+        locale.share_error(self)
     }
 }
 
@@ -251,8 +253,8 @@ impl Share {
         }
     }
 
-    pub fn error_message(&self, locale: Language, has_account: bool) -> Option<String> {
-        self.error().map(|error| error.message(locale, has_account))
+    pub fn error_message(&self, locale: Language) -> Option<String> {
+        self.error().map(|error| error.message(locale))
     }
 
     pub fn omission_notice(&self, locale: Language) -> Option<String> {

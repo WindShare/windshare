@@ -12,9 +12,9 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
-// RelayAuthorization reports an official relay's admission wait or its startup
-// exclusion when it cannot join an anonymous share. Keeping admission distinct
-// from RelayRecovery prevents startup authorization states from mimicking
+// RelayAuthorization reports per-relay official admission waits, denials, and
+// anonymous-share exclusions across startup and recovery. Keeping admission
+// distinct from RelayRecovery prevents authorization states from mimicking
 // transport reconnect recovery.
 type RelayAuthorization struct {
 	Origin        RelayOrigin

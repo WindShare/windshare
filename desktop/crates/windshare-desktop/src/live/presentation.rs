@@ -105,8 +105,9 @@ impl Desktop {
             );
             0
         };
+        let has_account = super::projection::has_official_account(&model);
         let share = &mut self.shares[index];
-        super::projection::update_share(share, operation);
+        super::projection::update_share(share, operation, has_account);
         let id = share.id;
         let perch = self.intro_anchors.perch.get();
         let animation = cx

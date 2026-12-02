@@ -3,10 +3,10 @@ use crate::{
     desktop::Desktop,
     live::Runtime,
     localization::Text,
-    model::{Overlay, Page, SettingsSection, ShareSource, SharingSetupTarget},
+    model::{Overlay, Page, SettingsSection, ShareError, ShareSource, SharingSetupTarget},
 };
 use gpui::{App, Context, Window, prelude::*};
-use windshare_host::{RelayOperation, SavedRelay, Setup, ShareAuthorization};
+use windshare_host::{AccountState, RelayOperation, SavedRelay, Setup, ShareAuthorization};
 
 impl Desktop {
     pub(crate) fn native_operation(&self, id: usize) -> Option<&str> {
@@ -138,7 +138,12 @@ impl Desktop {
             return;
         };
         let authorization = share.authorization().cloned();
-        let id = if share.finished() {
+        let finished = share.finished();
+        let anonymous_disallowed = matches!(
+            share.error(),
+            Some(ShareError::RelayAnonymousDisallowed { .. })
+        );
+        let id = if finished {
             let Some(repeated) = self.repeat_native_share(id, window, cx) else {
                 return;
             };
@@ -147,8 +152,14 @@ impl Desktop {
             id
         };
         if matches!(authorization, Some(ShareAuthorization::Official))
-            && self.account_view(cx).is_some()
+            && let Some(account) = self.account_view(cx)
         {
+            // An anonymous-disallowed share failed while no ready official grant
+            // existed; if the official account is now ready, repeat resumes it
+            // directly without navigating away to Settings.
+            if finished && anonymous_disallowed && account.status.state == AccountState::Ready {
+                return;
+            }
             self.open_account(window, cx);
             return;
         }

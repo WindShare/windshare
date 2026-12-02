@@ -197,8 +197,8 @@ func TestStartupAuthorizationDetailGuidesAnonymousDisallowedUsers(t *testing.T) 
 		}
 		runtime.StageCommandFailureWithOverride(ExitNetwork, anonFailure, detail)
 		runtime.Close()
-		if got := stderr.String(); !strings.Contains(got, "wind account register") || strings.Count(got, "Error:") != 1 {
-			t.Fatalf("no-account anonymous_disallowed output = %q, want single registration error", got)
+		if got := stderr.String(); !strings.Contains(got, "wind account register") || !strings.Contains(got, "wind account login") || strings.Count(got, "Error:") != 1 {
+			t.Fatalf("no-account anonymous_disallowed output = %q, want single registration/login error", got)
 		}
 	})
 
