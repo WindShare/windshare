@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import type { DonationsEnv } from '../src/env'
-import { MAX_CODES, MAX_NOTE_LENGTH, MAX_USES, type CodePage, type CodePreview, type CreatedCodes } from '../src/model'
+import { MAX_CODES, MAX_NOTE_LENGTH, MAX_USES, type CodeBatch, type CodePage, type CodePreview, type CreatedCodes } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
 import { requestSource } from '../src/source'
 import { canonicalCode, displayCode, generateCode, hashCode, hashSource } from '../src/supershare/code'
@@ -437,6 +437,51 @@ describe('SuperShare code and transaction semantics', () => {
   })
 })
 
+describe('SuperShare replay conflict recovery', () => {
+  it('updates an existing expired replay row via ON CONFLICT DO UPDATE when bounded cleanup leaves it behind', () => {
+    const { db, store: s } = createInMemorySuperShareStoreWithDb()
+    try {
+      const { batch, codes } = s.createCodes({ ...input, max_uses: 2 }, now)
+      const codeId = s.listBatchCodes(batch.id, null)!.items[0]!.id
+      const codeHash = hashCode(canonicalCode(codes[0])!)
+      const targetKey = 'a'.repeat(32)
+      const staleBeforeTarget = now - 100_000
+      const targetExpiredAt = now - 86_400
+
+      // Seed 32 strictly older expired rows (matching CLEANUP_BATCH) plus the target expired row
+      // so bounded lazy eviction removes the 32 older rows via supershare_redemption_age and leaves
+      // (codeId, targetKey) occupying its primary key when consume() executes.
+      const seed = db.prepare(
+        'INSERT INTO supershare_redemptions (code_id, idempotency_key, plan, created_at) VALUES (?, ?, ?, ?)',
+      )
+      for (let i = 0; i < 32; i += 1) {
+        seed.run(codeId, i.toString(16).padStart(32, '0'), 'month', staleBeforeTarget)
+      }
+      // Seed the stale target row with a distinct plan so the assertion proves both plan and created_at update.
+      seed.run(codeId, targetKey, 'long_term', targetExpiredAt)
+      expect(db.prepare('SELECT COUNT(*) AS count FROM supershare_redemptions').get()).toEqual({ count: 33 })
+
+      const attempt = { now, codeHash, sourceBucket: hashSource('a'), idempotencyKey: targetKey }
+      expect(s.redeemCode(attempt)).toEqual({ status: 'redeemed', plan: 'month' })
+      expect(s.listCodeBatches(null).items[0]?.total_used_count).toBe(1)
+
+      // Exactly 1 remaining row with updated plan/created_at proves the target row was updated in place
+      // rather than evicted before INSERT (which would leave 1 older row + 1 newly inserted row = 2 rows).
+      expect(
+        db.prepare('SELECT code_id, idempotency_key, plan, created_at FROM supershare_redemptions').all(),
+      ).toEqual([{ code_id: codeId, idempotency_key: targetKey, plan: 'month', created_at: now }])
+
+      expect(s.redeemCode({ ...attempt, now: now + 86_399, sourceBucket: hashSource('b') })).toEqual({
+        status: 'redeemed',
+        plan: 'month',
+      })
+      expect(s.listCodeBatches(null).items[0]?.total_used_count).toBe(1)
+    } finally {
+      db.close()
+    }
+  })
+})
+
 describe('SuperShare revocation deduplication and schema invariants', () => {
   it('short-circuits duplicate revocations read-only without emitting duplicate audit logs', () => {
     const executedSql: string[] = []
@@ -612,7 +657,70 @@ describe('SuperShare admin routes', () => {
     }
   })
 
-  it('keeps duplicate admin revoke requests idempotent with 200 while logging only once and returning 404 for missing targets', async () => {
+  it('paginates batches via HTTP after cursors with tied timestamps and rejects malformed batch cursors before DO RPC', async () => {
+    const ctx = environment()
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const loginRes = await ctx.post('admin/login', { password: ctx.env.DONATE_ADMIN_PASSWORD })
+      expect(loginRes.status).toBe(200)
+      const cookie = (loginRes.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+
+      const created = Array.from({ length: 27 }, () => ctx.supershare.createCodes(input, now))
+      const listSpy = vi.spyOn(ctx.supershare, 'listCodeBatches')
+      const getBatches = (query = '') =>
+        handleWorkerFetch(
+          new Request(`${origin}/v1/admin/supershare/batches${query}`, {
+            headers: { Cookie: cookie },
+          }),
+          ctx.env,
+          { nowSec: () => now },
+        )
+
+      const firstRes = await getBatches()
+      expect(firstRes.status).toBe(200)
+      expect(listSpy).toHaveBeenLastCalledWith(null)
+      const firstPage = (await firstRes.json()) as CodePage<CodeBatch>
+      expect(firstPage.items).toHaveLength(25)
+      const boundary = firstPage.items.at(-1)!
+      expect(firstPage.nextCursor).toBe(`${now}:${boundary.id}`)
+
+      const secondRes = await getBatches(`?after=${encodeURIComponent(firstPage.nextCursor!)}`)
+      expect(secondRes.status).toBe(200)
+      expect(listSpy).toHaveBeenLastCalledWith({ created_at: now, id: boundary.id })
+      const secondPage = (await secondRes.json()) as CodePage<CodeBatch>
+      expect(secondPage.items).toHaveLength(2)
+      expect(secondPage.nextCursor).toBeNull()
+      expect(firstPage.items.concat(secondPage.items).map(b => b.id)).toEqual(
+        created
+          .map(item => item.batch.id)
+          .sort()
+          .reverse(),
+      )
+
+      const validId = boundary.id
+      const callsBeforeInvalid = ctx.codeCalls.mock.calls.length
+      for (const bad of [
+        '',
+        'bad',
+        String(now),
+        `${now}:not-a-uuid`,
+        `-1:${validId}`,
+        `9007199254740992:${validId}`,
+        `${now}:${validId}:extra`,
+        `${now}:${validId.toUpperCase()}`,
+      ]) {
+        const res = await getBatches(`?after=${encodeURIComponent(bad)}`)
+        expect(res.status).toBe(400)
+        expect(await res.json()).toEqual({ error: 'invalid_cursor' })
+      }
+      expect(ctx.codeCalls).toHaveBeenCalledTimes(callsBeforeInvalid)
+    } finally {
+      logSpy.mockRestore()
+      ctx.close()
+    }
+  })
+
+  it('keeps duplicate admin revoke requests idempotent with 200 while rejecting invalid targets with 400 and missing targets with 404', async () => {
     const ctx = environment()
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
@@ -620,7 +728,7 @@ describe('SuperShare admin routes', () => {
       expect(loginRes.status).toBe(200)
       const cookie = (loginRes.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
       const { csrfToken } = await loginRes.json() as { csrfToken: string }
-      const revoke = (target: Record<string, string>) =>
+      const revoke = (target: Record<string, unknown>) =>
         ctx.post('admin/supershare/revoke', target, { Cookie: cookie, 'X-CSRF-Token': csrfToken })
 
       const { batch } = ctx.supershare.createCodes({ ...input, count: 1 }, now)
@@ -629,6 +737,23 @@ describe('SuperShare admin routes', () => {
         logSpy.mock.calls
           .map(([line]) => JSON.parse(String(line)) as { event?: string })
           .filter(entry => entry.event === 'supershare_code_revoked')
+
+      const callsBeforeInvalid = ctx.codeCalls.mock.calls.length
+      for (const badTarget of [
+        {},
+        { batch_id: batch.id, code_id: codeId },
+        { batch_id: 'not-a-uuid' },
+        { code_id: 'not-a-uuid' },
+        { batch_id: batch.id.toUpperCase() },
+        { batch_id: batch.id, extra: true },
+        { other: batch.id },
+      ]) {
+        const invalidRes = await revoke(badTarget)
+        expect(invalidRes.status).toBe(400)
+        expect(await invalidRes.json()).toEqual({ error: 'invalid_target' })
+      }
+      expect(ctx.codeCalls).toHaveBeenCalledTimes(callsBeforeInvalid)
+      expect(revokeEvents()).toHaveLength(0)
 
       const firstCode = await revoke({ code_id: codeId })
       expect(firstCode.status).toBe(200)
@@ -647,9 +772,11 @@ describe('SuperShare admin routes', () => {
       expect(revokeEvents()).toHaveLength(2)
 
       const missingId = '00000000-0000-4000-8000-000000000000'
-      const missingRes = await revoke({ batch_id: missingId })
-      expect(missingRes.status).toBe(404)
-      expect(await missingRes.json()).toEqual({ error: 'not_found' })
+      for (const missingTarget of [{ batch_id: missingId }, { code_id: missingId }]) {
+        const missingRes = await revoke(missingTarget)
+        expect(missingRes.status).toBe(404)
+        expect(await missingRes.json()).toEqual({ error: 'not_found' })
+      }
       expect(revokeEvents()).toHaveLength(2)
     } finally {
       logSpy.mockRestore()

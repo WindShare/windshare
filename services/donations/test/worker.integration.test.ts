@@ -22,6 +22,7 @@ import { computeNowPaymentsSignature } from '../src/verify'
 const SERVICE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DONATE_ORIGIN = 'https://donate.windshare.cc'
 const ALLOWED_ORIGIN = 'https://windshare.cc'
+const TRUSTED_PROXY_IP = '2001:db8:1::1'
 // Mirror wrangler.toml so integration tests exercise the same Workers runtime flags as production.
 const WORKER_COMPATIBILITY_DATE = '2026-09-28'
 const WORKER_COMPATIBILITY_FLAGS = ['nodejs_compat', 'global_fetch_strictly_public'] as const
@@ -166,6 +167,7 @@ beforeEach(() => {
           ALLOWED_ORIGINS: `https://ws.ourworld.top,${ALLOWED_ORIGIN}`,
           DONATE_API_ORIGIN: DONATE_ORIGIN,
           DONATE_PUBLIC_ORIGIN: 'https://donate.ourworld.top',
+          TRUSTED_PROXY_IPS: TRUSTED_PROXY_IP,
         },
         durableObjects: {
           DONATION_WALL: { className: 'DonationWall', useSQLite: true },
@@ -898,8 +900,8 @@ it('creates and revokes authenticated batches, serializing concurrent public red
     expect((await post('codes', { ...input, ...bad })).status).toBe(400)
   }
   const { batch, codes } = await (await post('codes', input)).json() as CreatedCodes
-  const redeem = (code: string, key: string) => mf.dispatchFetch(DONATE_ORIGIN + '/v1/supershare/redeem', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify({ code }),
+  const redeem = (code: string, key: string, extraHeaders: Record<string, string> = {}) => mf.dispatchFetch(DONATE_ORIGIN + '/v1/supershare/redeem', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, ...extraHeaders }, body: JSON.stringify({ code }),
   })
   const keyA = 'a'.repeat(32)
   const keyB = 'b'.repeat(32)
@@ -920,6 +922,23 @@ it('creates and revokes authenticated batches, serializing concurrent public red
   expect((await post('revoke', { code_id: page.items[1]!.id })).status).toBe(200)
   const invalid = { error: 'supershare_code_invalid' }
   expect(await (await redeem(codes[1]!, keyA)).json()).toEqual(invalid)
+  // Verify TRUSTED_PROXY_IPS end-to-end inside workerd: missing/bad forwarded IP fails closed,
+  // while a valid forwarded client IP redeems cleanly through the isolated SuperShareCodes DO.
+  const missingForwarded = await redeem(codes[2]!, keyA, { 'CF-Connecting-IP': TRUSTED_PROXY_IP })
+  expect(missingForwarded.status).toBe(503)
+  expect(await missingForwarded.json()).toEqual({ error: 'proxy_source_missing' })
+  const badForwarded = await redeem(codes[2]!, keyA, {
+    'CF-Connecting-IP': TRUSTED_PROXY_IP,
+    'X-Windshare-Source-Ip': 'not-an-ip',
+  })
+  expect(badForwarded.status).toBe(400)
+  expect(await badForwarded.json()).toEqual({ error: 'invalid_source_address' })
+  const proxiedOk = await redeem(codes[2]!, keyA, {
+    'CF-Connecting-IP': TRUSTED_PROXY_IP,
+    'X-Windshare-Source-Ip': '2001:db8:2::1',
+  })
+  expect(proxiedOk.status).toBe(200)
+  expect(await proxiedOk.json()).toEqual({ plan: 'long_term' })
   expect((await post('revoke', { batch_id: batch.id })).status).toBe(200)
   expect((await post('revoke', { batch_id: batch.id })).status).toBe(200)
   expect(await (await redeem(codes[0]!, keyA)).json()).toEqual(invalid)
