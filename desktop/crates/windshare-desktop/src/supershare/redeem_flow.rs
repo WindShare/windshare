@@ -72,17 +72,13 @@ impl RedeemFlow {
         )
     }
 
-    pub fn changed(&mut self, raw: &str, state: State) {
+    pub fn changed(&mut self, state: State) {
         if !self.can_edit(state) {
             return;
         }
-        if self
-            .retry
-            .as_ref()
-            .is_some_and(|(code, _)| *code != normalized(raw))
-        {
-            self.retry = None;
-        }
+        // Keep the pending retry identity across intermediate edits (such as
+        // backspace-and-retype or delete-and-repaste) so retrying the same code
+        // still replays idempotently; submitting a different code rotates it in `key`.
         self.phase = Phase::Ready;
     }
 

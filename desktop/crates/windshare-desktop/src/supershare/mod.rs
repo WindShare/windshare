@@ -86,8 +86,7 @@ impl SuperShare {
                     this.dispatch(Action::SubmitCode, window, cx);
                 }
                 InputEvent::Changed if this.redemption.can_edit(this.state) => {
-                    this.redemption
-                        .changed(this.code.read(cx).value(), this.state);
+                    this.redemption.changed(this.state);
                     cx.notify();
                 }
                 _ => {}

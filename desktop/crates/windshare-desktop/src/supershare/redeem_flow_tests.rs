@@ -53,13 +53,13 @@ fn redemption_survives_navigation_and_renews_across_sources_once() {
     );
     restored.enable(Plan::LongTerm, Payment::Alipay, UNIX_EPOCH);
     restored.page = Page::Redeem { plan: Plan::Month };
-    flow.changed("new", restored);
+    flow.changed(restored);
     assert_eq!(flow.status(restored), Redemption::AlreadyLongTerm);
     assert!(!flow.can_edit(restored));
 }
 
 #[test]
-fn ambiguous_attempts_keep_one_random_identity_until_code_or_outcome_changes() {
+fn ambiguous_attempts_keep_one_random_identity_until_submitted_code_or_outcome_changes() {
     let mut flow = RedeemFlow::default();
     let mut state = State::default();
     let code = normalized("ws-WSoi-labc-defg-hijk");
@@ -83,12 +83,17 @@ fn ambiguous_attempts_keep_one_random_identity_until_code_or_outcome_changes() {
             retry_after_seconds: 15
         }
     );
-    flow.changed("WS-WS01-1ABC-DEFG-H1JK", state);
+    flow.changed(state);
+    assert_eq!(flow.status(state), Redemption::Ready);
     assert_eq!(key, flow.key(&code).unwrap());
     flow.start(Some("final".into()));
     flow.finish("final", RedemptionStatus::Invalid, &mut state, UNIX_EPOCH);
     let fresh = flow.key(&code).unwrap();
     assert_ne!(fresh, key);
-    flow.changed("another code", state);
-    assert_ne!(fresh, flow.key(&code).unwrap());
+    flow.changed(state);
+    assert_eq!(fresh, flow.key(&code).unwrap());
+    let other = normalized("another code");
+    let rotated = flow.key(&other).unwrap();
+    assert_ne!(rotated, fresh);
+    assert_ne!(rotated, flow.key(&code).unwrap());
 }
