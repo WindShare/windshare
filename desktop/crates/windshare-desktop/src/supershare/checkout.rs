@@ -29,7 +29,7 @@ impl SuperShare {
             .max_w(px(CHECKOUT_MAX_WIDTH))
             .mx_auto()
             .gap(px(18.))
-            .child(Self::page_navigation(theme, cx))
+            .child(Self::page_navigation(theme, false, cx))
             .child(
                 column()
                     .gap(px(24.))
@@ -69,14 +69,15 @@ impl SuperShare {
             )
     }
 
-    pub(super) fn page_navigation(theme: Theme, cx: &Context<Self>) -> Div {
+    pub(super) fn page_navigation(theme: Theme, back_disabled: bool, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         row()
             .justify_between()
             .child(
                 Self::button("super-back", locale.text(Text::SuperBack), Action::Back, cx)
                     .style(ButtonStyle::Quiet)
-                    .compact(),
+                    .compact()
+                    .disabled(back_disabled),
             )
             .child(
                 row()

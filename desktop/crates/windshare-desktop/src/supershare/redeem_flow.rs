@@ -1,4 +1,4 @@
-use super::state::{Activation, Plan, Redemption, State};
+use super::state::{Activation, Page, Plan, Redemption, State};
 use std::{fmt::Write as _, time::SystemTime};
 use windshare_host::{RedemptionStatus, SuperSharePlan};
 
@@ -86,6 +86,24 @@ impl RedeemFlow {
             Phase::Pending(id) => Some(id),
             _ => None,
         }
+    }
+
+    pub fn is_checking(&self, state: State) -> bool {
+        matches!(self.status(state), Redemption::Checking)
+    }
+
+    pub fn enter(&self, state: &mut State) {
+        // Keep an in-flight network redemption visible across navigation instead of
+        // hiding its progress behind the activated status page.
+        if self.is_checking(*state) {
+            if !matches!(state.page, Page::Redeem { .. }) {
+                state.page = Page::Redeem {
+                    plan: state.page.plan(),
+                };
+            }
+            return;
+        }
+        state.enter();
     }
 
     pub fn can_edit(&self, state: State) -> bool {

@@ -175,17 +175,26 @@ impl SuperShare {
     ) -> Div {
         let locale = language(cx);
         let (id, label, action) = match self.state.page {
-            Page::ActivationComplete(_) => (
-                "super-start-sharing",
-                Text::SuperStartSharing,
-                Action::StartSharing,
-            ),
-            _ => (
+            Page::Enabled {
+                payment: Some(_), ..
+            } => (
                 "super-return-to-checkout",
                 Text::SuperReturnToPayment,
                 Action::ReturnToCheckout,
             ),
+            _ => (
+                "super-start-sharing",
+                Text::SuperStartSharing,
+                Action::StartSharing,
+            ),
         };
+        let show_redeem = matches!(
+            self.state.page,
+            Page::Enabled {
+                plan: Plan::Month,
+                ..
+            }
+        );
         column()
             .w_full()
             .items_center()
@@ -215,12 +224,28 @@ impl SuperShare {
                     .child(theme.heading(locale.text(Text::SuperEnabled), 30.)),
             )
             .child(
-                Self::button(id, locale.text(label), action, cx)
-                    .icon(Icon::Arrow)
-                    .style(ButtonStyle::Contrast)
-                    .large()
-                    .min_width(px(PURCHASE_BUTTON_WIDTH))
-                    .focus_handle(&self.primary_focus),
+                column()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(
+                        Self::button(id, locale.text(label), action, cx)
+                            .icon(Icon::Arrow)
+                            .style(ButtonStyle::Contrast)
+                            .large()
+                            .min_width(px(PURCHASE_BUTTON_WIDTH))
+                            .focus_handle(&self.primary_focus),
+                    )
+                    .when(show_redeem, |el| {
+                        el.child(
+                            Self::button(
+                                "super-redeem-link",
+                                locale.text(Text::SuperRedeemLink),
+                                Action::Redeem,
+                                cx,
+                            )
+                            .style(ButtonStyle::Quiet),
+                        )
+                    }),
             )
     }
 }

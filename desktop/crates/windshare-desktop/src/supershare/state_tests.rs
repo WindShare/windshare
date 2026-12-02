@@ -130,3 +130,23 @@ fn month_overflow_promotes_to_long_term_without_panicking() {
         }
     );
 }
+
+#[test]
+fn redeem_after_purchased_long_term_preserves_purchased_activation() {
+    let start = UNIX_EPOCH + Duration::from_hours(500_000);
+    let mut state = State::default();
+    let purchased = state.enable(Plan::LongTerm, Payment::Alipay, start);
+
+    let after_month = state.redeem(Plan::Month, start + Duration::from_hours(1));
+    assert_eq!(after_month, purchased);
+    assert_eq!(state.activation(), Some(purchased));
+
+    state.enter();
+    assert_eq!(
+        state.page,
+        Page::Enabled {
+            plan: Plan::LongTerm,
+            payment: Some(Payment::Alipay),
+        }
+    );
+}

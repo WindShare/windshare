@@ -109,6 +109,7 @@ impl SuperShare {
             _subscriptions: subscriptions,
         };
         this.schedule_expiration(cx);
+        this.sync_code_input(cx);
         this
     }
 
@@ -116,14 +117,23 @@ impl SuperShare {
         self.state.enabled()
     }
 
+    pub(super) fn sync_code_input(&self, cx: &mut Context<Self>) {
+        let disabled = !self.redemption.can_edit(self.state);
+        self.code
+            .update(cx, |input, cx| input.set_disabled(disabled, cx));
+    }
+
     pub fn enter(&mut self, cx: &mut Context<Self>) {
         self.check_expiration(cx);
         let before = self.state;
-        self.state.enter();
+        let redemption_checking = self.redemption.is_checking(self.state);
+        self.redemption.enter(&mut self.state);
+        self.sync_code_input(cx);
         self.clear_copied();
         tracing::info!(
             event = "supershare.entered", session = std::process::id(),
-            enabled = self.state.enabled(), preview = self.mode.is_preview(), ?before, after = ?self.state,
+            enabled = self.state.enabled(), preview = self.mode.is_preview(),
+            redemption_checking, ?before, after = ?self.state,
         );
         cx.notify();
     }
@@ -167,7 +177,7 @@ impl SuperShare {
             .on_press(cx.listener(move |this, (), window, cx| this.dispatch(action, window, cx)))
     }
 
-    fn activate(&mut self, plan: Plan, payment: Payment, cx: &Context<Self>) {
+    fn activate(&mut self, plan: Plan, payment: Payment, cx: &mut Context<Self>) {
         let previous = self.state.activation();
         let activation = self.state.enable(plan, payment, SystemTime::now());
         tracing::info!(
@@ -181,6 +191,7 @@ impl SuperShare {
         );
         self.storage.save(activation);
         self.schedule_expiration(cx);
+        self.sync_code_input(cx);
     }
 
     fn check_expiration(&mut self, cx: &mut Context<Self>) {
@@ -194,6 +205,7 @@ impl SuperShare {
             ExpirationCheck::Expired => {
                 self.expiration_task = None;
                 self.storage.clear();
+                self.sync_code_input(cx);
                 tracing::info!(
                     event = "supershare.expired",
                     session = std::process::id(),
@@ -250,26 +262,52 @@ impl SuperShare {
             }
             Action::Confirm => self.confirm(cx),
             Action::Back
-                if matches!(self.state.page, Page::Checkout { .. } | Page::Redeem { .. }) =>
+                if matches!(self.state.page, Page::Checkout { .. })
+                    || (matches!(self.state.page, Page::Redeem { .. })
+                        && !self.redemption.is_checking(self.state)) =>
             {
                 self.state.page = Page::Offer(self.state.page.plan());
                 window.focus(&self.primary_focus, cx);
             }
-            Action::Redeem if matches!(self.state.page, Page::Offer(_)) => {
+            Action::Redeem
+                if matches!(
+                    self.state.page,
+                    Page::Offer(_)
+                        | Page::Enabled {
+                            plan: Plan::Month,
+                            ..
+                        }
+                ) =>
+            {
                 self.state.page = Page::Redeem {
                     plan: self.state.page.plan(),
                 };
-                window.focus(&self.code.read(cx).focus_handle(cx), cx);
+                self.sync_code_input(cx);
+                if self.redemption.can_edit(self.state) {
+                    let focus = self.code.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                } else {
+                    window.focus(&self.primary_focus, cx);
+                }
             }
             Action::SubmitCode => self.redeem(cx),
-            Action::StartSharing if matches!(self.state.page, Page::ActivationComplete(_)) => {
+            Action::StartSharing
+                if matches!(
+                    self.state.page,
+                    Page::ActivationComplete(_) | Page::Enabled { payment: None, .. }
+                ) =>
+            {
                 cx.emit(StartSharing);
             }
             Action::ReturnToCheckout => {
-                if let Page::Enabled { plan, payment } = self.state.page {
+                if let Page::Enabled {
+                    plan,
+                    payment: Some(payment),
+                } = self.state.page
+                {
                     self.state.page = Page::Checkout {
                         plan,
-                        payment: payment.unwrap_or_else(|| Payment::default_for(language(cx))),
+                        payment,
                         confirmation: Confirmation::Ready,
                     };
                     window.focus(&self.primary_focus, cx);

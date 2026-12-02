@@ -33,6 +33,7 @@ pub struct Input {
     bounds: Option<Bounds<Pixels>>,
     scroll: Pixels,
     selecting: bool,
+    disabled: bool,
 }
 
 impl EventEmitter<InputEvent> for Input {}
@@ -59,6 +60,7 @@ impl Input {
             bounds: None,
             scroll: px(0.),
             selecting: false,
+            disabled: false,
         }
     }
     pub fn placeholder(mut self, text: impl Into<SharedString>) -> Self {
@@ -101,8 +103,26 @@ impl Input {
         self.placeholder = placeholder.into();
         cx.notify();
     }
+    pub const fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+    pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+        if self.disabled == disabled {
+            return;
+        }
+        self.disabled = disabled;
+        if disabled {
+            // Drop transient drag and IME composition state so locking never leaves dangling edits.
+            self.selecting = false;
+            self.marked = None;
+            self.anchor = self.cursor;
+        }
+        cx.notify();
+    }
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        window.focus(&self.focus, cx);
+        if !self.disabled {
+            window.focus(&self.focus, cx);
+        }
     }
     fn selection(&self) -> Range<usize> {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
@@ -162,6 +182,9 @@ impl Input {
         }
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         let key = &event.keystroke;
         let command = key.modifiers.control || key.modifiers.platform;
         let range = self.selection();
@@ -244,50 +267,61 @@ impl Render for Input {
             .h(px(52.))
             .px(px(12.))
             .py(px(12.))
-            .bg(theme.surface())
+            .bg(if self.disabled {
+                theme.inset()
+            } else {
+                theme.surface()
+            })
             .rounded(px(10.))
             .border_1()
             .border_color(theme.border())
             .text_size(px(INPUT_FONT_SIZE))
-            .text_color(theme.text())
+            .text_color(if self.disabled {
+                theme.muted_text()
+            } else {
+                theme.text()
+            })
             .line_height(px(INPUT_LINE_HEIGHT))
-            .track_focus(&self.focus)
-            .tab_index(0)
-            .cursor_text()
-            .focus(|s| s.border_color(focus_color))
             .overflow_hidden()
-            .on_key_down(cx.listener(Self::key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus, cx);
-                    let index = this.index_at(event.position);
-                    this.cursor = index;
-                    if !event.modifiers.shift {
-                        this.anchor = index;
-                    }
-                    if event.click_count >= 2 {
-                        this.anchor = 0;
-                        this.cursor = this.value.len();
-                    }
-                    this.selecting = true;
-                    cx.notify();
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if this.selecting {
-                    this.cursor = this.index_at(event.position);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.selecting = false),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.selecting = false),
-            )
+            .when(self.disabled, |el| el.opacity(0.7).cursor_not_allowed())
+            .when(!self.disabled, |el| {
+                el.track_focus(&self.focus)
+                    .tab_index(0)
+                    .cursor_text()
+                    .focus(|s| s.border_color(focus_color))
+                    .on_key_down(cx.listener(Self::key))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus, cx);
+                            let index = this.index_at(event.position);
+                            this.cursor = index;
+                            if !event.modifiers.shift {
+                                this.anchor = index;
+                            }
+                            if event.click_count >= 2 {
+                                this.anchor = 0;
+                                this.cursor = this.value.len();
+                            }
+                            this.selecting = true;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if this.selecting {
+                            this.cursor = this.index_at(event.position);
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.selecting = false),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.selecting = false),
+                    )
+            })
             .child(paint::text_canvas(cx.entity()))
     }
 }

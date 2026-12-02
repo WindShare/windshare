@@ -21,7 +21,7 @@ impl SuperShare {
             .max_w(px(640.))
             .mx_auto()
             .gap(px(24.))
-            .child(Self::page_navigation(theme, cx))
+            .child(Self::page_navigation(theme, busy, cx))
             .child(
                 column()
                     .py(px(36.))

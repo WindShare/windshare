@@ -232,6 +232,13 @@ impl State {
     }
 
     pub fn redeem(&mut self, plan: Plan, now: SystemTime) -> Activation {
+        // A late redemption cannot improve an existing long-term entitlement;
+        // preserve the original activation record (including any payment method).
+        if let Some(existing) = self.activation
+            && existing.entitlement() == Entitlement::LongTerm
+        {
+            return self.install(existing);
+        }
         let entitlement =
             Entitlement::extend(self.activation.map(Activation::entitlement), plan, now);
         self.install(Activation::Redeemed { entitlement })

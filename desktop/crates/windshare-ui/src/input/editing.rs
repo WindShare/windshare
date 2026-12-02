@@ -38,6 +38,9 @@ impl EntityInputHandler for Input {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         let bytes = self.byte_range(range);
         self.anchor = bytes.start;
         self.cursor = bytes.end;
@@ -51,6 +54,9 @@ impl EntityInputHandler for Input {
         self.marked.clone().map(|r| self.utf16_range(r))
     }
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
         self.marked = None;
         window.notify_text_input_changed(&self.focus);
         cx.notify();
@@ -62,6 +68,9 @@ impl EntityInputHandler for Input {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         let bytes = range
             .map(|r| self.byte_range(r))
             .or_else(|| self.marked.clone())
@@ -76,6 +85,9 @@ impl EntityInputHandler for Input {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         let bytes = range
             .map(|r| self.byte_range(r))
             .or_else(|| self.marked.clone())

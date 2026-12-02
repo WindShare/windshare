@@ -43,6 +43,7 @@ impl SuperShare {
                 self.sequence += 1;
                 let id = format!("preview:{}", self.sequence);
                 self.redemption.start(Some(id.clone()));
+                self.sync_code_input(cx);
                 cx.spawn(async move |view, cx| {
                     cx.background_executor().timer(REDEEM_DELAY).await;
                     let _ = view.update(cx, |this, cx| this.complete_redemption(&id, status, cx));
@@ -61,10 +62,12 @@ impl SuperShare {
                 };
                 let Ok(key) = self.redemption.key(&code) else {
                     self.redemption.start(None);
+                    self.sync_code_input(cx);
                     return;
                 };
                 let id = host.update(cx, |store, cx| store.redeem_supershare_code(code, key, cx));
                 self.redemption.start(id);
+                self.sync_code_input(cx);
             }
         }
     }
@@ -97,6 +100,7 @@ impl SuperShare {
                 preview = self.mode.is_preview()
             );
         }
+        self.sync_code_input(cx);
         cx.notify();
     }
 }

@@ -150,3 +150,71 @@ fn canonical_code_matches_server_format_and_rejects_malformed_inputs() {
         );
     }
 }
+
+#[test]
+fn enter_keeps_redeem_page_while_checking_and_returns_to_enabled_once_finished() {
+    let mut state = State::default();
+    state.enable(Plan::Month, Payment::Alipay, UNIX_EPOCH);
+    state.page = Page::Redeem { plan: Plan::Month };
+
+    let mut flow = RedeemFlow::default();
+    flow.start(Some("op-1".into()));
+    assert!(flow.is_checking(state));
+
+    flow.enter(&mut state);
+    assert_eq!(state.page, Page::Redeem { plan: Plan::Month });
+
+    // Once redemption fails, returning to SuperShare restores the active Enabled page
+    // while preserving the failure status for when the user opens Redeem again.
+    flow.finish("op-1", RedemptionStatus::Invalid, &mut state, UNIX_EPOCH);
+    assert!(!flow.is_checking(state));
+    flow.enter(&mut state);
+    assert_eq!(
+        state.page,
+        Page::Enabled {
+            plan: Plan::Month,
+            payment: Some(Payment::Alipay),
+        }
+    );
+    assert_eq!(flow.status(state), Redemption::Invalid);
+
+    // Succeeding transitions to ActivationComplete, and subsequent enter() settles to Enabled.
+    state.page = Page::Redeem { plan: Plan::Month };
+    flow.start(Some("op-2".into()));
+    flow.finish(
+        "op-2",
+        RedemptionStatus::Succeeded {
+            plan: SuperSharePlan::LongTerm,
+        },
+        &mut state,
+        UNIX_EPOCH,
+    );
+    assert_eq!(state.page, Page::ActivationComplete(Plan::LongTerm));
+    flow.enter(&mut state);
+    assert_eq!(
+        state.page,
+        Page::Enabled {
+            plan: Plan::LongTerm,
+            payment: None,
+        }
+    );
+}
+
+#[test]
+fn enter_preserves_redeem_failure_when_not_yet_activated() {
+    let mut state = State::default();
+    state.page = Page::Redeem {
+        plan: Plan::LongTerm,
+    };
+    let mut flow = RedeemFlow::default();
+    flow.start(Some("op".into()));
+    flow.finish("op", RedemptionStatus::Unavailable, &mut state, UNIX_EPOCH);
+    flow.enter(&mut state);
+    assert_eq!(
+        state.page,
+        Page::Redeem {
+            plan: Plan::LongTerm,
+        }
+    );
+    assert_eq!(flow.status(state), Redemption::Unavailable);
+}

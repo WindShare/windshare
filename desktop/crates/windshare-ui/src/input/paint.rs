@@ -15,7 +15,7 @@ fn shape(
     let run = TextRun {
         len: text.len(),
         font: style.font(),
-        color: if field.value.is_empty() {
+        color: if field.value.is_empty() || field.disabled {
             theme.muted_text()
         } else {
             style.color
@@ -55,18 +55,21 @@ pub(super) fn text_canvas(input: Entity<Input>) -> impl IntoElement {
             let selected = field.selection();
             let selection =
                 field.display_offset(selected.start)..field.display_offset(selected.end);
-            let focused = field.focus.is_focused(window);
+            let focused = !field.disabled && field.focus.is_focused(window);
             let cursor = field.display_offset(field.cursor);
             let marked = field
                 .marked
                 .as_ref()
+                .filter(|_| !field.disabled)
                 .map(|range| field.display_offset(range.start)..field.display_offset(range.end));
             let origin = point(bounds.left() - scroll, bounds.top());
-            window.handle_input(
-                &field.focus,
-                ElementInputHandler::new(bounds, input.clone()),
-                cx,
-            );
+            if !field.disabled {
+                window.handle_input(
+                    &field.focus,
+                    ElementInputHandler::new(bounds, input.clone()),
+                    cx,
+                );
+            }
             if focused && !selection.is_empty() {
                 window.paint_quad(fill(
                     Bounds::from_corners(
