@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -128,7 +129,7 @@ func statusLine(symbol, text string, style terminalcanvas.Style) terminalcanvas.
 	)
 }
 
-const ConfigureRelaysGuidance = "configure relay candidates with wind config import <file|->, or pass --relay for this share"
+const ConfigureRelaysGuidance = "add a relay with " + command.Name + " relay add <url>, or pass --relay for this share"
 
 // Sub-second RetryAfter values (such as relay-core's 250ms lifecycle and
 // admission polling hints) pace automatic client retries rather than human

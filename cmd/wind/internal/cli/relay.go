@@ -162,6 +162,10 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 		}
 	}
 	app.writeCompleteLine("Relay mode: %s. Share website: %s", mode, front)
+	if receipt.ConfiguredOnly && len(receipt.ActiveRelays) == 0 {
+		app.writeCompleteLine("No saved relay is enabled, so shares cannot start in selected mode. Run %s relay enable %s or %s relay mode automatic.",
+			command.Name, relayURLCommandArg(receipt.RelayURL), command.Name)
+	}
 	if receipt.OfferedFrontend != "" && receipt.OfferedFrontend != front {
 		app.writeCompleteLine("Use your receiver website: %s relay frontend %s", command.Name, receipt.OfferedFrontend)
 	}

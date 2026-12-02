@@ -412,6 +412,24 @@ impl Language {
             (Self::SimplifiedChinese, ConfigFailureReason::RelayUrlFormat) => {
                 Some("请使用不含账号密码和 # 片段的完整 http、https、ws 或 wss 地址。".into())
             }
+            (Self::English, ConfigFailureReason::RelayReservedQuery) => Some(
+                "Remove the reserved “share_id” query parameter from the relay address.".into(),
+            ),
+            (Self::SimplifiedChinese, ConfigFailureReason::RelayReservedQuery) => {
+                Some("请移除中转地址中保留的“share_id”查询参数。".into())
+            }
+            (Self::English, ConfigFailureReason::DuplicateRelayIdentity) => {
+                Some("Multiple saved relay addresses point to the same relay.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::DuplicateRelayIdentity) => {
+                Some("多个已保存的中转地址指向同一个中转。".into())
+            }
+            (Self::English, ConfigFailureReason::TooManyActiveRelays) => {
+                Some("Too many active relays are selected.".into())
+            }
+            (Self::SimplifiedChinese, ConfigFailureReason::TooManyActiveRelays) => {
+                Some("启用的中转数量超过上限。".into())
+            }
             (Self::English, ConfigFailureReason::FrontendUrlFormat) => Some(
                 "Use an absolute http or https URL without credentials, query, or #fragment."
                     .into(),

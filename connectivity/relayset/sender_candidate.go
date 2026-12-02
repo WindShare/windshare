@@ -12,7 +12,11 @@ import (
 
 const MaxAccessKeyBytes = 4096
 
-var ErrCandidate = errors.New("invalid sender relay candidate")
+var (
+	ErrCandidate              = errors.New("invalid sender relay candidate")
+	ErrDuplicateRelayIdentity = errors.New("multiple relay addresses target the same relay identity")
+	ErrReservedRelayQuery     = errors.New(`relay URL cannot include reserved "` + v2.ShareRouteQuery + `" query parameter`)
+)
 
 // Candidate binds deployment registration authority to one public relay address.
 // Only PublicURL may enter a capability; the token is not session/STOP authority.
@@ -33,8 +37,11 @@ func (candidate Candidate) Validate() error {
 	for pair := range strings.SplitSeq(parsed.RawQuery, "&") {
 		key, _, _ := strings.Cut(pair, "=")
 		decoded, err := url.QueryUnescape(key)
-		if err != nil || decoded == v2.ShareRouteQuery {
+		if err != nil {
 			return ErrCandidate
+		}
+		if decoded == v2.ShareRouteQuery {
+			return errors.Join(ErrCandidate, ErrReservedRelayQuery)
 		}
 	}
 	// Dynamic authorization is acquired only for a registration attempt.
@@ -55,7 +62,7 @@ func PublicURLs(candidates []Candidate) ([]string, error) {
 		}
 		endpoint, _ := v2.NormalizeRelayEndpoint(candidate.PublicURL)
 		if seen[endpoint.Identity] {
-			return nil, ErrCandidate
+			return nil, errors.Join(ErrCandidate, ErrDuplicateRelayIdentity)
 		}
 		seen[endpoint.Identity] = true
 		urls = append(urls, candidate.PublicURL)

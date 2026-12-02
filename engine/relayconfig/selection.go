@@ -10,6 +10,18 @@ import (
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
+var (
+	// ErrDuplicateRelayIdentity reports that two selected relay URLs resolve
+	// to the same relay identity (for example, differing only by query parameters).
+	ErrDuplicateRelayIdentity = relayset.ErrDuplicateRelayIdentity
+	// ErrReservedRelayQuery reports that a relay URL includes the share_id
+	// query parameter reserved for per-share routing.
+	ErrReservedRelayQuery = relayset.ErrReservedRelayQuery
+	// ErrTooManyRelays reports that a share selected more than the maximum
+	// number of relay endpoints.
+	ErrTooManyRelays = fmt.Errorf("select at most %d relays", relayset.MaximumEndpoints)
+)
+
 func ShareIntent(config Config, override []string) (relayprofile.Intent, error) {
 	var candidates []relayprofile.Candidate
 	if len(override) > 0 || len(config.ActiveRelays) > 0 {
@@ -45,22 +57,22 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 		override = config.ActiveRelays
 	}
 	if len(override) == 0 {
-		return nil, ErrConfig
+		return nil, errors.Join(ErrConfig, relayprofile.ErrCandidatesRequired)
 	}
 	profiles := make(map[string]relayprofile.Candidate, len(saved))
 	for _, candidate := range saved {
-		endpoint, err := v2.NormalizeRelayEndpoint(candidate.PublicURL)
+		endpoint, err := validateRelayAddress(candidate.PublicURL)
 		if err != nil {
-			return nil, relayAddressError{cause: err}
+			return nil, err
 		}
 		profiles[endpoint.DialURL] = candidate
 	}
 	candidates := make([]relayprofile.Candidate, 0, len(override))
 	seen := make(map[string]bool, len(override))
 	for _, address := range override {
-		endpoint, err := v2.NormalizeRelayEndpoint(address)
+		endpoint, err := validateRelayAddress(address)
 		if err != nil {
-			return nil, relayAddressError{cause: err}
+			return nil, err
 		}
 		if seen[endpoint.DialURL] {
 			continue
@@ -72,10 +84,46 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 		profile.PublicURL = address
 		candidates = append(candidates, profile)
 	}
-	if _, err := relayprofile.PublicURLs(candidates); err != nil || len(candidates) > relayset.MaximumEndpoints {
+	if _, err := relayprofile.PublicURLs(candidates); err != nil {
+		if errors.Is(err, ErrDuplicateRelayIdentity) {
+			return nil, duplicateRelayIdentityError()
+		}
 		return nil, ErrConfig
 	}
+	if len(candidates) > relayset.MaximumEndpoints {
+		return nil, tooManyActiveRelaysError()
+	}
 	return candidates, nil
+}
+
+// validateRelayAddress normalizes a relay URL and rejects reserved share_id
+// query parameters under ErrRelayURL so single-address failures share one
+// taxonomy across SelectRelays, Config.Validate, and ReplaceIdentity.
+func validateRelayAddress(address string) (v2.RelayEndpoint, error) {
+	endpoint, err := v2.NormalizeRelayEndpoint(address)
+	if err != nil {
+		return v2.RelayEndpoint{}, relayAddressError{cause: err}
+	}
+	if err := (relayset.Candidate{PublicURL: address}).Validate(); errors.Is(err, ErrReservedRelayQuery) {
+		return v2.RelayEndpoint{}, relayAddressError{cause: ErrReservedRelayQuery}
+	}
+	return endpoint, nil
+}
+
+func duplicateRelayIdentityError() error {
+	return configDiagnosticError{
+		detail: ErrDuplicateRelayIdentity.Error(),
+		reason: ReasonDuplicateRelayIdentity,
+		cause:  ErrDuplicateRelayIdentity,
+	}
+}
+
+func tooManyActiveRelaysError() error {
+	return configDiagnosticError{
+		detail: ErrTooManyRelays.Error(),
+		reason: ReasonTooManyActiveRelays,
+		cause:  ErrTooManyRelays,
+	}
 }
 
 // RelayRouteGuidance applies to an observed HTTP failure. The same spelling can
@@ -94,12 +142,17 @@ type relayAddressError struct{ cause error }
 
 func (err relayAddressError) Error() string {
 	var detail string
-	if host, ok := errors.AsType[*networkendpoint.NumericHostError](err.cause); ok {
-		detail = fmt.Sprintf("host %q ends in a number; use a DNS name or a canonical IP address", host.Host)
-	} else if errors.Is(err.cause, v2.ErrRelayEndpointWhitespace) {
+	switch {
+	case errors.Is(err.cause, v2.ErrRelayEndpointWhitespace):
 		detail = "contains whitespace or invisible spacing; remove it from the address"
-	} else {
-		detail = "not an accepted relay address; use an absolute http, https, ws, or wss URL with a host and no user:password@ or #fragment"
+	case errors.Is(err.cause, ErrReservedRelayQuery):
+		detail = `cannot include reserved "` + v2.ShareRouteQuery + `" query parameter`
+	default:
+		if host, ok := errors.AsType[*networkendpoint.NumericHostError](err.cause); ok {
+			detail = fmt.Sprintf("host %q ends in a number; use a DNS name or a canonical IP address", host.Host)
+		} else {
+			detail = "not an accepted relay address; use an absolute http, https, ws, or wss URL with a host and no user:password@ or #fragment"
+		}
 	}
 	return ErrRelayURL.Error() + ": " + detail
 }
@@ -108,10 +161,14 @@ func (err relayAddressError) structuredReason() (FailureReason, string) {
 	if host, ok := errors.AsType[*networkendpoint.NumericHostError](err.cause); ok {
 		return ReasonRelayNumericHost, host.Host
 	}
-	if errors.Is(err.cause, v2.ErrRelayEndpointWhitespace) {
+	switch {
+	case errors.Is(err.cause, v2.ErrRelayEndpointWhitespace):
 		return ReasonRelayWhitespace, ""
+	case errors.Is(err.cause, ErrReservedRelayQuery):
+		return ReasonRelayReservedQuery, ""
+	default:
+		return ReasonRelayURLFormat, ""
 	}
-	return ReasonRelayURLFormat, ""
 }
 
 func (err relayAddressError) Is(target error) bool { return target == ErrRelayURL }

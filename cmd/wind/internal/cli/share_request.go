@@ -35,7 +35,7 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 			return nil
 		}
 		if len(relayURLs) >= relayprofile.MaximumEndpoints {
-			return command.OptionError("too many --relay endpoints")
+			return command.OptionError(relayconfig.ErrTooManyRelays.Error())
 		}
 		relayURLs = append(relayURLs, value)
 		return nil
@@ -90,16 +90,13 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 		a.writeCompleteLine("share: %s", err)
 		return shareRequest{}, requestParseUsageFailure
 	}
+	effective := saved
 	if *configuredOnly {
-		saved.ConfiguredOnly = true
+		effective.ConfiguredOnly = true
 	}
-	intent, err := relayconfig.ShareIntent(saved, relayURLs)
+	intent, err := relayconfig.ShareIntent(effective, relayURLs)
 	if err != nil {
-		if errors.Is(err, relayconfig.ErrRelayURL) {
-			a.writeCompleteLine("share: %s", err)
-		} else {
-			a.writeCompleteLine("share: %s", humanoutput.ConfigureRelaysGuidance)
-		}
+		a.writeCompleteLine("share: %s", shareRelaySelectionFailure(err, saved, *configuredOnly))
 		return shareRequest{}, requestParseUsageFailure
 	}
 	return shareRequest{
@@ -107,6 +104,45 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 		link:      shareLinkPresentation{frontURL: frontend, splitKey: *splitKey, browserTrace: *browserTrace},
 		chunkSize: blockSize, observation: observation,
 	}, requestParseReady
+}
+
+func shareRelaySelectionFailure(err error, saved relayconfig.Config, configuredOnlyFlag bool) string {
+	switch {
+	case errors.Is(err, relayconfig.ErrRelayURL):
+		return relayconfig.SafeValidationMessage(err)
+	case errors.Is(err, relayconfig.ErrDuplicateRelayIdentity):
+		return relayconfig.ErrDuplicateRelayIdentity.Error()
+	case errors.Is(err, relayconfig.ErrTooManyRelays):
+		return relayconfig.ErrTooManyRelays.Error()
+	case errors.Is(err, relayprofile.ErrCandidatesRequired):
+		return missingRelayCandidatesGuidance(saved, configuredOnlyFlag)
+	default:
+		return humanoutput.ConfigureRelaysGuidance
+	}
+}
+
+// missingRelayCandidatesGuidance points at the setting that actually blocks the
+// share. Saved relay settings need relay add or enable, not a config import
+// that would replace saved credentials, relay mode, and preferences.
+func missingRelayCandidatesGuidance(saved relayconfig.Config, configuredOnlyFlag bool) string {
+	var policy, alternatives string
+	switch {
+	case saved.ConfiguredOnly && configuredOnlyFlag:
+		policy = "relay mode is selected and --configured-relays-only is set"
+		alternatives = ", or pass --relay for this share"
+	case saved.ConfiguredOnly:
+		policy = "relay mode is selected"
+		alternatives = ", run " + command.Name + " relay mode automatic, or pass --relay for this share"
+	case configuredOnlyFlag:
+		policy = "--configured-relays-only uses only enabled saved relays"
+		alternatives = ", or pass --relay for this share"
+	default:
+		return humanoutput.ConfigureRelaysGuidance
+	}
+	if len(saved.Profiles) == 0 {
+		return policy + ", but no relay is saved; add one with " + command.Name + " relay add <url>" + alternatives
+	}
+	return policy + ", but no saved relay is enabled; check " + command.Name + " relay list and enable one with " + command.Name + " relay enable <url>" + alternatives
 }
 
 var errBlockSizeNotDecimal = errors.New("must be a decimal integer")

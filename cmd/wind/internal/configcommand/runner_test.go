@@ -342,3 +342,49 @@ func TestImportParseKeepsTerminatorAndInterleavedSemantics(t *testing.T) {
 		t.Fatalf("parse(import --help) = err=%v, want ErrHelp", err)
 	}
 }
+
+func TestImportReportsReservedQueryAndDuplicateRelayIdentity(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		input  string
+		want   []string
+		forbid string
+	}{
+		{
+			name:   "reserved share_id query",
+			input:  `{"profiles":[{"url":"https://a.example?share_id=1","access_key":"secret-token"}]}`,
+			want:   []string{"profiles[0].url", "invalid relay URL", "share_id"},
+			forbid: "secret-token",
+		},
+		{
+			name:   "duplicate relay identity",
+			input:  `{"profiles":[{"url":"https://a.example?x=1","access_key":"secret-token"},{"url":"https://a.example?x=2"}]}`,
+			want:   []string{"same relay identity"},
+			forbid: "secret-token",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var buffer bytes.Buffer
+			runner := Runner{
+				Input:  strings.NewReader(test.input),
+				Output: bufferLines{buffer: &buffer},
+				Save: func(relayconfig.Config) error {
+					t.Fatal("invalid configuration should not be saved")
+					return nil
+				},
+			}
+			if code := runner.Run(context.Background(), []string{"import", "-"}); code != command.ExitUsage {
+				t.Fatalf("exit=%v, want ExitUsage; output=%q", code, buffer.String())
+			}
+			output := buffer.String()
+			for _, want := range test.want {
+				if !strings.Contains(output, want) {
+					t.Errorf("output %q missing %q", output, want)
+				}
+			}
+			if strings.Contains(output, test.forbid) {
+				t.Errorf("output %q leaked %q", output, test.forbid)
+			}
+		})
+	}
+}

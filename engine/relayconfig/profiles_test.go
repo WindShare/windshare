@@ -125,3 +125,21 @@ func TestPreferenceEditUsesCanonicalCommunityNodesAction(t *testing.T) {
 		t.Fatal("non-canonical community alias was accepted")
 	}
 }
+
+func TestPreferencesHasEnabledRelayFollowsSavedSelection(t *testing.T) {
+	const address = "https://relay.example"
+	var c Config
+	if c.Preferences("").HasEnabledRelay() {
+		t.Fatal("empty preferences reported an enabled relay")
+	}
+	c, err := c.ReplaceIdentity(relayprofile.Candidate{PublicURL: address})
+	if err != nil || !c.Preferences("").HasEnabledRelay() {
+		t.Fatalf("new relay not enabled in preferences: %v", err)
+	}
+	if err := c.SetEnabled("HTTPS://RELAY.example:443/", false); err != nil || c.Preferences("").HasEnabledRelay() {
+		t.Fatalf("disabled relay still reported enabled in preferences: %v", err)
+	}
+	if err := c.RemoveRelay(address); err != nil || c.Preferences("").HasEnabledRelay() {
+		t.Fatalf("removed relay still reported enabled in preferences: %v", err)
+	}
+}

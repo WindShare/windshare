@@ -26,6 +26,12 @@ type Preferences struct {
 	AtCapacity      bool        `json:"at_capacity"`
 }
 
+// HasEnabledRelay reports whether at least one saved relay in the view is
+// enabled for new shares.
+func (p Preferences) HasEnabledRelay() bool {
+	return slices.ContainsFunc(p.Relays, func(relay RelayView) bool { return relay.Enabled })
+}
+
 const (
 	Automatic = "automatic"
 	Selected  = "selected"
@@ -103,6 +109,9 @@ func (c Config) RefreshMetadata(p relayprofile.Candidate) (Config, error) {
 func (c Config) CommunityEnabled() bool { return c.CommunityNodes == nil || *c.CommunityNodes }
 
 func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
+	if _, err := validateRelayAddress(p.PublicURL); err != nil {
+		return Config{}, err
+	}
 	if err := p.Validate(); err != nil {
 		return Config{}, err
 	}
