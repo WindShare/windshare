@@ -26,6 +26,12 @@ type Preferences struct {
 	AtCapacity      bool        `json:"at_capacity"`
 }
 
+// HasEnabledRelay reports whether at least one saved relay in the view is
+// enabled for new shares.
+func (p Preferences) HasEnabledRelay() bool {
+	return slices.ContainsFunc(p.Relays, func(relay RelayView) bool { return relay.Enabled })
+}
+
 const (
 	Automatic = "automatic"
 	Selected  = "selected"
@@ -74,12 +80,6 @@ func (c Config) Preferences(defaultFrontend string) Preferences {
 			ConsoleURL: p.ConsoleURL, OfferedFrontend: p.OfferedFrontend})
 	}
 	return view
-}
-
-// HasEnabledRelay reports whether a saved relay is selected for new shares.
-// Selected mode excludes the built-in network, so it cannot share without one.
-func (c Config) HasEnabledRelay() bool {
-	return slices.ContainsFunc(c.Profiles, func(p relayprofile.Candidate) bool { return c.enabledIndex(p.PublicURL) >= 0 })
 }
 
 // CredentialProfile updates only the secret for an existing endpoint. A manual

@@ -169,3 +169,16 @@ func TestFailureMessagesCoverClosedVocabulary(t *testing.T) {
 		}
 	}
 }
+
+func TestShareFailureGuidancePrefersRelayAddOverConfigImport(t *testing.T) {
+	t.Parallel()
+	for _, code := range []engine.FailureCode{engine.FailureNetworkUnavailable, engine.FailureAccountStorageError} {
+		got := commandFailureMessage(CommandShare, engine.Failure{Code: code})
+		if !strings.Contains(got, "wind relay add <url>") || !strings.Contains(got, "--relay") || strings.Contains(got, "config import") {
+			t.Errorf("CommandShare(%v) = %q", code, got)
+		}
+		if getGot := commandFailureMessage(CommandGet, engine.Failure{Code: code}); strings.Contains(getGot, "wind relay add") {
+			t.Errorf("CommandGet(%v) appended share relay advice: %q", code, getGot)
+		}
+	}
+}

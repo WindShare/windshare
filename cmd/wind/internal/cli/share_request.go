@@ -96,11 +96,7 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 	}
 	intent, err := relayconfig.ShareIntent(effective, relayURLs)
 	if err != nil {
-		if errors.Is(err, relayconfig.ErrRelayURL) {
-			a.writeCompleteLine("share: %s", err)
-		} else {
-			a.writeCompleteLine("share: %s", missingRelayCandidatesGuidance(saved, len(relayURLs) != 0, *configuredOnly))
-		}
+		a.writeCompleteLine("share: %s", shareRelaySelectionFailure(err, saved, *configuredOnly))
 		return shareRequest{}, requestParseUsageFailure
 	}
 	return shareRequest{
@@ -110,27 +106,42 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 	}, requestParseReady
 }
 
-// missingRelayCandidatesGuidance points at the setting that actually blocks the
-// share. Saved relay settings need relay add or enable, not a config import
-// that would replace saved credentials, relay mode and preferences.
-func missingRelayCandidatesGuidance(saved relayconfig.Config, relayOverride, configuredOnlyFlag bool) string {
-	// --relay ignores saved relays, so their state cannot explain the refusal.
-	if relayOverride || saved.HasEnabledRelay() {
+func shareRelaySelectionFailure(err error, saved relayconfig.Config, configuredOnlyFlag bool) string {
+	switch {
+	case errors.Is(err, relayconfig.ErrRelayURL),
+		errors.Is(err, relayconfig.ErrDuplicateRelayIdentity),
+		errors.Is(err, relayconfig.ErrReservedRelayQuery),
+		errors.Is(err, relayconfig.ErrTooManyRelays):
+		return err.Error()
+	case errors.Is(err, relayprofile.ErrCandidatesRequired):
+		return missingRelayCandidatesGuidance(saved, configuredOnlyFlag)
+	default:
 		return humanoutput.ConfigureRelaysGuidance
 	}
+}
+
+// missingRelayCandidatesGuidance points at the setting that actually blocks the
+// share. Saved relay settings need relay add or enable, not a config import
+// that would replace saved credentials, relay mode, and preferences.
+func missingRelayCandidatesGuidance(saved relayconfig.Config, configuredOnlyFlag bool) string {
 	var policy, alternatives string
 	switch {
+	case saved.ConfiguredOnly && configuredOnlyFlag:
+		policy = "relay mode is selected and --configured-relays-only is set"
+		alternatives = ", or pass --relay for this share"
 	case saved.ConfiguredOnly:
-		policy, alternatives = "relay mode is selected", ", run wind relay mode automatic, or pass --relay for this share"
+		policy = "relay mode is selected"
+		alternatives = ", run " + command.Name + " relay mode automatic, or pass --relay for this share"
 	case configuredOnlyFlag:
-		policy, alternatives = "--configured-relays-only uses only enabled saved relays", ", or pass --relay for this share"
+		policy = "--configured-relays-only uses only enabled saved relays"
+		alternatives = ", or pass --relay for this share"
 	default:
 		return humanoutput.ConfigureRelaysGuidance
 	}
 	if len(saved.Profiles) == 0 {
-		return policy + ", but no relay is saved; add one with wind relay add <url>" + alternatives
+		return policy + ", but no relay is saved; add one with " + command.Name + " relay add <url>" + alternatives
 	}
-	return policy + ", but no saved relay is enabled; enable one with wind relay enable <url>" + alternatives
+	return policy + ", but no saved relay is enabled; enable one with " + command.Name + " relay enable <url>" + alternatives
 }
 
 var errBlockSizeNotDecimal = errors.New("must be a decimal integer")

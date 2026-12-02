@@ -126,21 +126,20 @@ func TestPreferenceEditUsesCanonicalCommunityNodesAction(t *testing.T) {
 	}
 }
 
-func TestHasEnabledRelayFollowsSavedSelection(t *testing.T) {
+func TestPreferencesHasEnabledRelayFollowsSavedSelection(t *testing.T) {
 	const address = "https://relay.example"
 	var c Config
-	if c.HasEnabledRelay() {
-		t.Fatal("empty configuration reported an enabled relay")
+	if c.Preferences("").HasEnabledRelay() {
+		t.Fatal("empty preferences reported an enabled relay")
 	}
 	c, err := c.ReplaceIdentity(relayprofile.Candidate{PublicURL: address})
-	if err != nil || !c.HasEnabledRelay() {
-		t.Fatalf("new relay not enabled: %v", err)
+	if err != nil || !c.Preferences("").HasEnabledRelay() {
+		t.Fatalf("new relay not enabled in preferences: %v", err)
 	}
-	if err := c.SetEnabled("HTTPS://RELAY.example:443/", false); err != nil || c.HasEnabledRelay() {
-		t.Fatalf("disabled relay still reported enabled: %v", err)
+	if err := c.SetEnabled("HTTPS://RELAY.example:443/", false); err != nil || c.Preferences("").HasEnabledRelay() {
+		t.Fatalf("disabled relay still reported enabled in preferences: %v", err)
 	}
-	// Only saved profiles count; a stray active address cannot share without one.
-	if (Config{ActiveRelays: []string{address}}).HasEnabledRelay() {
-		t.Fatal("active address without a saved profile reported enabled")
+	if err := c.RemoveRelay(address); err != nil || c.Preferences("").HasEnabledRelay() {
+		t.Fatalf("removed relay still reported enabled in preferences: %v", err)
 	}
 }

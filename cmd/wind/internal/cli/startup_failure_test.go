@@ -15,31 +15,84 @@ import (
 
 func TestShareWithoutConfiguredCandidatesIsUsageFailure(t *testing.T) {
 	disabled := []relayprofile.Candidate{{PublicURL: "https://own.example", AccessKey: "private-access-key"}}
-	const (
-		importGuidance = "share: configure relay candidates with wind config import <file|->, or pass --relay for this share\n"
-		modeDisabled   = "share: relay mode is selected, but no saved relay is enabled; enable one with wind relay enable <url>, run wind relay mode automatic, or pass --relay for this share\n"
-		modeEmpty      = "share: relay mode is selected, but no relay is saved; add one with wind relay add <url>, run wind relay mode automatic, or pass --relay for this share\n"
-		flagDisabled   = "share: --configured-relays-only uses only enabled saved relays, but no saved relay is enabled; enable one with wind relay enable <url>, or pass --relay for this share\n"
-		flagEmpty      = "share: --configured-relays-only uses only enabled saved relays, but no relay is saved; add one with wind relay add <url>, or pass --relay for this share\n"
-	)
 	// Saved relay settings are repaired with relay add or enable: config import
-	// replaces credentials, relay mode and preferences those commands saved.
+	// replaces credentials, relay mode, and preferences those commands saved.
 	for _, test := range []struct {
-		name  string
-		saved relayconfig.Config
-		args  []string
-		want  string
+		name           string
+		saved          relayconfig.Config
+		args           []string
+		mustContain    []string
+		mustNotContain []string
 	}{
-		{"command policy without saved relays", relayconfig.Config{}, []string{"--configured-relays-only"}, flagEmpty},
-		{"saved policy without saved relays", relayconfig.Config{ConfiguredOnly: true}, nil, modeEmpty},
-		{"saved policy with only disabled relays", relayconfig.Config{ConfiguredOnly: true, Profiles: disabled}, nil, modeDisabled},
-		{"command policy with only disabled relays", relayconfig.Config{Profiles: disabled}, []string{"--configured-relays-only"}, flagDisabled},
-		{"saved and command policy", relayconfig.Config{ConfiguredOnly: true, Profiles: disabled}, []string{"--configured-relays-only"}, modeDisabled},
-		// --relay ignores saved relays, so a rejected override must not blame them.
-		{"rejected relay override", relayconfig.Config{Profiles: disabled},
-			[]string{"--relay", "http://a.example?x=1", "--relay", "http://a.example?x=2"}, importGuidance},
-		{"rejected relay override in selected mode", relayconfig.Config{ConfiguredOnly: true, Profiles: disabled},
-			[]string{"--configured-relays-only", "--relay", "http://a.example?x=1", "--relay", "http://a.example?x=2"}, importGuidance},
+		{
+			name:           "command policy without saved relays",
+			saved:          relayconfig.Config{},
+			args:           []string{"--configured-relays-only"},
+			mustContain:    []string{"--configured-relays-only", "no relay is saved", "wind relay add <url>", "--relay"},
+			mustNotContain: []string{"config import", "wind relay enable", "wind relay mode automatic"},
+		},
+		{
+			name:           "saved policy without saved relays",
+			saved:          relayconfig.Config{ConfiguredOnly: true},
+			mustContain:    []string{"relay mode is selected", "no relay is saved", "wind relay add <url>", "wind relay mode automatic", "--relay"},
+			mustNotContain: []string{"config import", "wind relay enable"},
+		},
+		{
+			name:           "saved policy with only disabled relays",
+			saved:          relayconfig.Config{ConfiguredOnly: true, Profiles: disabled},
+			mustContain:    []string{"relay mode is selected", "no saved relay is enabled", "wind relay enable <url>", "wind relay mode automatic", "--relay"},
+			mustNotContain: []string{"config import", "private-access-key"},
+		},
+		{
+			name:           "command policy with only disabled relays",
+			saved:          relayconfig.Config{Profiles: disabled},
+			args:           []string{"--configured-relays-only"},
+			mustContain:    []string{"--configured-relays-only", "no saved relay is enabled", "wind relay enable <url>", "--relay"},
+			mustNotContain: []string{"config import", "wind relay mode automatic", "private-access-key"},
+		},
+		{
+			name:           "saved and command policy with only disabled relays",
+			saved:          relayconfig.Config{ConfiguredOnly: true, Profiles: disabled},
+			args:           []string{"--configured-relays-only"},
+			mustContain:    []string{"relay mode is selected", "--configured-relays-only", "no saved relay is enabled", "wind relay enable <url>", "--relay"},
+			mustNotContain: []string{"config import", "wind relay mode automatic", "private-access-key"},
+		},
+		{
+			name:           "saved and command policy without saved relays",
+			saved:          relayconfig.Config{ConfiguredOnly: true},
+			args:           []string{"--configured-relays-only"},
+			mustContain:    []string{"relay mode is selected", "--configured-relays-only", "no relay is saved", "wind relay add <url>", "--relay"},
+			mustNotContain: []string{"config import", "wind relay enable", "wind relay mode automatic"},
+		},
+		// --relay ignores saved relays, so a rejected override reports the exact
+		// selection error instead of blaming saved state or telling the user to pass --relay.
+		{
+			name:           "rejected duplicate relay override",
+			saved:          relayconfig.Config{Profiles: disabled},
+			args:           []string{"--relay", "http://a.example?x=1", "--relay", "http://a.example?x=2"},
+			mustContain:    []string{"same relay identity"},
+			mustNotContain: []string{"config import", "pass --relay", "wind relay enable", "wind relay add"},
+		},
+		{
+			name:           "rejected duplicate relay override in selected mode",
+			saved:          relayconfig.Config{ConfiguredOnly: true, Profiles: disabled},
+			args:           []string{"--configured-relays-only", "--relay", "http://a.example?x=1", "--relay", "http://a.example?x=2"},
+			mustContain:    []string{"same relay identity"},
+			mustNotContain: []string{"config import", "pass --relay", "wind relay enable", "wind relay add"},
+		},
+		{
+			name:           "rejected reserved share_id query override",
+			saved:          relayconfig.Config{ConfiguredOnly: true, Profiles: disabled},
+			args:           []string{"--relay", "https://a.example?share_id=1"},
+			mustContain:    []string{"share_id"},
+			mustNotContain: []string{"config import", "pass --relay", "wind relay enable", "wind relay add"},
+		},
+		{
+			name:           "invalid active relay is not misclassified as missing saved relays",
+			saved:          relayconfig.Config{ConfiguredOnly: true, ActiveRelays: []string{"https://a.example?share_id=1"}},
+			mustContain:    []string{"share_id"},
+			mustNotContain: []string{"config import", "no relay is saved", "wind relay add"},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stdout, stderr := new(bytes.Buffer), new(bytes.Buffer)
@@ -47,8 +100,19 @@ func TestShareWithoutConfiguredCandidatesIsUsageFailure(t *testing.T) {
 				loadShareConfig: func() (relayconfig.Config, error) { return test.saved, nil }}
 			t.Cleanup(app.closeTerminalOutput)
 			code := app.Run(context.Background(), append([]string{"share", t.TempDir()}, test.args...))
-			if code != ExitUsage || stdout.Len() != 0 || stderr.String() != test.want {
-				t.Fatalf("exit=%d stdout=%q stderr=%q, want %q", code, stdout.String(), stderr.String(), test.want)
+			output := stderr.String()
+			if code != ExitUsage || stdout.Len() != 0 || !strings.HasPrefix(output, "share: ") {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout.String(), output)
+			}
+			for _, want := range test.mustContain {
+				if !strings.Contains(output, want) {
+					t.Errorf("stderr %q missing %q", output, want)
+				}
+			}
+			for _, forbid := range test.mustNotContain {
+				if strings.Contains(output, forbid) {
+					t.Errorf("stderr %q unexpectedly contained %q", output, forbid)
+				}
 			}
 		})
 	}

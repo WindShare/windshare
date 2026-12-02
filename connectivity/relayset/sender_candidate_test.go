@@ -24,12 +24,22 @@ func TestCandidateRejectsAmbiguousAddressesAndInvalidHeaderValues(t *testing.T) 
 		{PublicURL: "https://relay.example", Authorization: StaticKey("with spaces")},
 		{PublicURL: "https://relay.example", Authorization: StaticKey(strings.Repeat("x", MaxAccessKeyBytes+1))},
 	} {
-		if candidate.Validate() == nil {
-			t.Fatal("invalid candidate accepted")
+		if err := candidate.Validate(); !errors.Is(err, ErrCandidate) {
+			t.Fatalf("candidate %q error = %v, want ErrCandidate", candidate.PublicURL, err)
 		}
 	}
-	if _, err := PublicURLs([]Candidate{{PublicURL: "https://relay.example"}, {PublicURL: "wss://RELAY.example:443/"}}); err == nil {
-		t.Fatal("competing aliases accepted")
+	for _, raw := range []string{"https://relay.example?%73hare_id=preselected", "https://relay.example?share_id=x;another=y"} {
+		if err := (Candidate{PublicURL: raw}).Validate(); !errors.Is(err, ErrReservedRelayQuery) {
+			t.Fatalf("reserved query %q error = %v, want ErrReservedRelayQuery", raw, err)
+		}
+	}
+	for _, pair := range [][]Candidate{
+		{{PublicURL: "https://relay.example"}, {PublicURL: "wss://RELAY.example:443/"}},
+		{{PublicURL: "http://a.example?x=1"}, {PublicURL: "http://a.example?x=2"}},
+	} {
+		if _, err := PublicURLs(pair); !errors.Is(err, ErrCandidate) || !errors.Is(err, ErrDuplicateRelayIdentity) {
+			t.Fatalf("competing aliases %+v error = %v, want ErrDuplicateRelayIdentity", pair, err)
+		}
 	}
 	candidate := Candidate{PublicURL: "https://relay.example?region=one", Authorization: StaticKey("private-token")}
 	urls, err := PublicURLs([]Candidate{candidate})

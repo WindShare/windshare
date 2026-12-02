@@ -10,6 +10,18 @@ import (
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
+var (
+	// ErrDuplicateRelayIdentity reports that two selected relay URLs resolve
+	// to the same relay identity (for example, differing only by query parameters).
+	ErrDuplicateRelayIdentity = relayset.ErrDuplicateRelayIdentity
+	// ErrReservedRelayQuery reports that a relay URL includes the share_id
+	// query parameter reserved for per-share routing.
+	ErrReservedRelayQuery = relayset.ErrReservedRelayQuery
+	// ErrTooManyRelays reports that a share selected more than the maximum
+	// number of relay endpoints.
+	ErrTooManyRelays = fmt.Errorf("select at most %d relays", relayset.MaximumEndpoints)
+)
+
 func ShareIntent(config Config, override []string) (relayprofile.Intent, error) {
 	var candidates []relayprofile.Candidate
 	if len(override) > 0 || len(config.ActiveRelays) > 0 {
@@ -45,7 +57,7 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 		override = config.ActiveRelays
 	}
 	if len(override) == 0 {
-		return nil, ErrConfig
+		return nil, errors.Join(ErrConfig, relayprofile.ErrCandidatesRequired)
 	}
 	profiles := make(map[string]relayprofile.Candidate, len(saved))
 	for _, candidate := range saved {
@@ -72,10 +84,32 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 		profile.PublicURL = address
 		candidates = append(candidates, profile)
 	}
-	if _, err := relayprofile.PublicURLs(candidates); err != nil || len(candidates) > relayset.MaximumEndpoints {
-		return nil, ErrConfig
+	if _, err := relayprofile.PublicURLs(candidates); err != nil {
+		return nil, classifyRelaySelectionError(err)
+	}
+	if len(candidates) > relayset.MaximumEndpoints {
+		return nil, relaySelectionError{cause: ErrTooManyRelays}
 	}
 	return candidates, nil
+}
+
+// relaySelectionError preserves the specific relay-selection domain cause while
+// remaining classified as ErrConfig for callers that only check configuration errors.
+type relaySelectionError struct{ cause error }
+
+func (err relaySelectionError) Error() string        { return err.cause.Error() }
+func (err relaySelectionError) Is(target error) bool { return target == ErrConfig }
+func (err relaySelectionError) Unwrap() error        { return err.cause }
+
+func classifyRelaySelectionError(err error) error {
+	switch {
+	case errors.Is(err, ErrDuplicateRelayIdentity):
+		return relaySelectionError{cause: ErrDuplicateRelayIdentity}
+	case errors.Is(err, ErrReservedRelayQuery):
+		return relaySelectionError{cause: ErrReservedRelayQuery}
+	default:
+		return ErrConfig
+	}
 }
 
 // RelayRouteGuidance applies to an observed HTTP failure. The same spelling can
