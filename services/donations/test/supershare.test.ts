@@ -12,7 +12,7 @@ const publicOrigin = 'https://donate.ourworld.top'
 const proxy = '2001:db8:1::1'
 const input = { plan: 'month' as const, count: 1, max_uses: 2, expires_at: null, note: null }
 
-function environment() {
+function environment(overrides: Partial<DonationsEnv> = {}) {
   const { store, db } = createInMemoryWallStoreWithDb()
   const calls = vi.fn()
   const env: DonationsEnv = {
@@ -25,6 +25,7 @@ function environment() {
     DONATE_ADMIN_PASSWORD: randomBytes(24).toString('hex'),
     NOWPAYMENTS_API_KEY: 'test',
     NOWPAYMENTS_IPN_SECRET: 'test',
+    ...overrides,
   }
   function post(path: string, data: unknown, headers: Record<string, string> = {}) {
     return handleWorkerFetch(
@@ -281,5 +282,55 @@ describe('trusted ingress', () => {
     expect(blocked.headers.get('Retry-After')).toBe('5')
     expect((await redeem('2001:db8:3::2')).status).toBe(400)
     db.close()
+  })
+
+  it('normalizes DONATE_PUBLIC_ORIGIN for proxied admin login and mutations and blocks empty Origin bypasses', async () => {
+    const trailingSlash = environment({ DONATE_PUBLIC_ORIGIN: ` ${publicOrigin.toUpperCase()}/ ` })
+    try {
+      const loginRes = await trailingSlash.post('admin/login', { password: trailingSlash.env.DONATE_ADMIN_PASSWORD })
+      expect(loginRes.status).toBe(200)
+      const cookie = (loginRes.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+      const { csrfToken } = await loginRes.json() as { csrfToken: string }
+
+      const mutateRes = await trailingSlash.post('admin/supershare/codes', input, {
+        Cookie: cookie,
+        'X-CSRF-Token': csrfToken,
+      })
+      expect(mutateRes.status).toBe(201)
+    } finally {
+      trailingSlash.db.close()
+    }
+
+    const emptyPublic = environment({ DONATE_PUBLIC_ORIGIN: '' })
+    try {
+      const directLogin = await emptyPublic.post(
+        'admin/login',
+        { password: emptyPublic.env.DONATE_ADMIN_PASSWORD },
+        { Origin: origin },
+      )
+      expect(directLogin.status).toBe(200)
+      const cookie = (directLogin.headers.get('set-cookie') ?? '').split(';', 1)[0] ?? ''
+      const { csrfToken } = await directLogin.json() as { csrfToken: string }
+
+      for (const badOrigin of ['', '   ']) {
+        const loginBlocked = await emptyPublic.post(
+          'admin/login',
+          { password: emptyPublic.env.DONATE_ADMIN_PASSWORD },
+          { Origin: badOrigin },
+        )
+        expect(loginBlocked.status).toBe(403)
+        expect(await loginBlocked.json()).toEqual({ error: 'forbidden_origin' })
+
+        const mutateBlocked = await emptyPublic.post('admin/supershare/codes', input, {
+          Origin: badOrigin,
+          Cookie: cookie,
+          'X-CSRF-Token': csrfToken,
+        })
+        expect(mutateBlocked.status).toBe(403)
+        expect(await mutateBlocked.json()).toEqual({ error: 'forbidden_origin' })
+      }
+    } finally {
+      emptyPublic.db.close()
+    }
   })
 })

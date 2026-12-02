@@ -1,5 +1,5 @@
 import { ADMIN_CSP } from './admin/assets'
-import type { DonationWallRpc, DonationsEnv } from './env'
+import { normalizeHttpOrigin, type DonationWallRpc, type DonationsEnv } from './env'
 
 export const MAX_CRYPTO_INTENT_BODY_BYTES = 8 * 1024
 export const MAX_WEBHOOK_BODY_BYTES = 64 * 1024
@@ -121,9 +121,17 @@ export function parseCookie(header: string | null, name: string): string | null 
   return null
 }
 
-export function isSameOriginRequest(request: Request, expectedOrigin: string, publicOrigin?: string): boolean {
+export function isSameOriginRequest(
+  request: Request,
+  expectedOrigin: string,
+  publicOrigin?: string | null,
+): boolean {
   const origin = request.headers.get('Origin')?.trim()
-  return origin !== undefined && (origin === expectedOrigin || origin === publicOrigin)
+  if (origin === undefined || origin.length === 0) return false
+  const normalizedExpected = normalizeHttpOrigin(expectedOrigin)
+  if (normalizedExpected !== null && origin === normalizedExpected) return true
+  const normalizedPublic = normalizeHttpOrigin(publicOrigin)
+  return normalizedPublic !== null && origin === normalizedPublic
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {

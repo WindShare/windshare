@@ -9,14 +9,24 @@ import {
 } from '../http'
 import { constantTimeEqual } from '../verify'
 
+export function verifyAdminOriginGuard(
+  request: Request,
+  expectedOrigin: string,
+  env: DonationsEnv,
+): Response | null {
+  if (!isSameOriginRequest(request, expectedOrigin, env.DONATE_PUBLIC_ORIGIN)) {
+    return adminJsonResponse({ error: 'forbidden_origin' }, 403)
+  }
+  return null
+}
+
 export function verifyAdminMutationGuards(
   request: Request,
   env: DonationsEnv,
   expectedCsrf: string,
 ): Response | null {
-  if (!isSameOriginRequest(request, new URL(request.url).origin, env.DONATE_PUBLIC_ORIGIN)) {
-    return adminJsonResponse({ error: 'forbidden_origin' }, 403)
-  }
+  const originError = verifyAdminOriginGuard(request, new URL(request.url).origin, env)
+  if (originError !== null) return originError
   const csrfHeader = request.headers.get('X-CSRF-Token')
   if (csrfHeader === null || !constantTimeEqual(csrfHeader, expectedCsrf)) {
     return adminJsonResponse({ error: 'invalid_csrf_token' }, 403)

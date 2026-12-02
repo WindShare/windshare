@@ -4,7 +4,6 @@ import {
   ADMIN_COOKIE_NAME,
   adminJsonResponse,
   getDonationWallStub,
-  isSameOriginRequest,
   parseCookie,
 } from '../http'
 import {
@@ -53,7 +52,7 @@ import {
 } from '../webhooks/handlers'
 import { requestSource } from '../source'
 import { handleSuperShareAdmin } from '../supershare/admin-routes'
-import { readAdminJsonBody, verifyAdminMutationGuards } from './guards'
+import { readAdminJsonBody, verifyAdminMutationGuards, verifyAdminOriginGuard } from './guards'
 import { IDEMPOTENCY_KEY_HEADER } from '../idempotency'
 import { handleCreateManualDonation } from './manual'
 
@@ -139,9 +138,8 @@ async function handleAdminLogin(
   adminPassword: string,
   deps: RuntimeDeps,
 ): Promise<Response> {
-  if (!isSameOriginRequest(request, url.origin, env.DONATE_PUBLIC_ORIGIN)) {
-    return adminJsonResponse({ error: 'forbidden_origin' }, 403)
-  }
+  const originError = verifyAdminOriginGuard(request, url.origin, env)
+  if (originError !== null) return originError
 
   const parsedBody = await readAdminJsonBody(request)
   if (!parsedBody.ok) return parsedBody.response

@@ -1,11 +1,13 @@
 import { randomBytes } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import {
+  normalizeHttpOrigin,
   parseAllowedOrigins,
   resolveCryptoCheckoutApiKey,
   type DonationWallRpc,
   type DonationsEnv,
 } from '../src/env'
+import { isSameOriginRequest } from '../src/http'
 import {
   MIN_PUBLIC_CNY_MINOR,
   MIN_PUBLIC_USD_MINOR,
@@ -56,6 +58,29 @@ describe('donations worker scaffold', () => {
   it('parses valid allowed origins and ignores malformed entries', () => {
     const origins = parseAllowedOrigins('https://ws.ourworld.top/, https://windshare.cc, not-a-url')
     expect([...origins]).toEqual(['https://ws.ourworld.top', 'https://windshare.cc'])
+  })
+
+  it('normalizes http/https origins and rejects empty or non-http public origins in isSameOriginRequest', () => {
+    expect(normalizeHttpOrigin('  https://DONATE.OURWORLD.TOP:443/  ')).toBe('https://donate.ourworld.top')
+    expect(normalizeHttpOrigin('http://localhost:8787/')).toBe('http://localhost:8787')
+    for (const invalid of [undefined, null, '', '   ', 'null', 'not-a-url', 'javascript:alert(1)', 'file:///etc/hosts']) {
+      expect(normalizeHttpOrigin(invalid)).toBeNull()
+    }
+
+    const req = (origin?: string) => new Request('https://donate.windshare.cc/v1/admin/login', {
+      method: 'POST',
+      headers: origin === undefined ? {} : { Origin: origin },
+    })
+
+    expect(isSameOriginRequest(req('https://donate.windshare.cc'), 'https://donate.windshare.cc')).toBe(true)
+    expect(isSameOriginRequest(req('https://donate.ourworld.top'), 'https://donate.windshare.cc', ' https://DONATE.OURWORLD.TOP:443/ ')).toBe(true)
+    expect(isSameOriginRequest(req('http://localhost:8787'), 'https://donate.windshare.cc', 'http://localhost:8787/')).toBe(true)
+
+    expect(isSameOriginRequest(req(), 'https://donate.windshare.cc', 'https://donate.ourworld.top')).toBe(false)
+    expect(isSameOriginRequest(req(''), 'https://donate.windshare.cc', '')).toBe(false)
+    expect(isSameOriginRequest(req('   '), 'https://donate.windshare.cc', '')).toBe(false)
+    expect(isSameOriginRequest(req('null'), 'https://donate.windshare.cc', 'javascript:alert(1)')).toBe(false)
+    expect(isSameOriginRequest(req('https://donate.ourworld.top/'), 'https://donate.windshare.cc', 'https://donate.ourworld.top')).toBe(false)
   })
 
   it('sanitizes plain text without truncating and truncates explicitly when bounded', () => {
