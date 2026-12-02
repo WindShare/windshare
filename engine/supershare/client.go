@@ -7,9 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -20,14 +20,24 @@ import (
 type Plan string
 
 const (
-	Month          Plan = "month"
-	LongTerm       Plan = "long_term"
-	attemptTimeout      = 6 * time.Second
-	totalTimeout        = 2 * attemptTimeout
+	Month              Plan = "month"
+	LongTerm           Plan = "long_term"
+	maxAttempts             = 2
+	attemptTimeout          = 6 * time.Second
+	totalTimeout            = maxAttempts * attemptTimeout
+	serverRetryBackoff      = 250 * time.Millisecond
 	// Matches MAX_REDEEM_BYTES in services/donations/src/supershare/redeem.ts so
 	// oversized codes fail locally as ErrInvalidCode instead of HTTP 413 -> ErrUnavailable.
 	maxRequestBytes  = 1024
 	maxResponseBytes = 4096
+)
+
+type retryMode uint8
+
+const (
+	retryNone retryMode = iota
+	retryImmediate
+	retryAfterBackoff
 )
 
 var (
@@ -91,60 +101,105 @@ func (c *Client) Redeem(ctx context.Context, code, key string) (Plan, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range maxAttempts {
 		attemptCtx, end := context.WithTimeout(ctx, attemptTimeout)
 		plan, retry, err := c.attempt(attemptCtx, body, key)
 		end()
-		if !retry || ctx.Err() != nil {
+		if retry == retryNone || attempt == maxAttempts-1 || ctx.Err() != nil {
 			return plan, err
+		}
+		if retry == retryAfterBackoff && !waitBackoff(ctx, serverRetryBackoff) {
+			return "", ErrUnavailable
 		}
 	}
 	return "", ErrUnavailable
 }
 
-func (c *Client) attempt(ctx context.Context, body []byte, key string) (Plan, bool, error) {
+func (c *Client) attempt(ctx context.Context, body []byte, key string) (Plan, retryMode, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", false, ErrUnavailable
+		return "", retryNone, ErrUnavailable
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", key)
 	res, err := c.http.Do(req)
 	if err != nil {
-		return "", timeout(err), ErrUnavailable
+		return "", timeoutRetry(ctx, err), ErrUnavailable
 	}
 	defer res.Body.Close()
 	switch {
 	case res.StatusCode >= 500 && res.StatusCode < 600:
-		return "", true, ErrUnavailable
+		return "", retryAfterBackoff, ErrUnavailable
 	case res.StatusCode == http.StatusTooManyRequests:
-		return "", false, &RateLimited{RetryAfterSeconds: retryAfter(res.Header.Get("Retry-After"), time.Now())}
+		return "", retryNone, &RateLimited{RetryAfterSeconds: retryAfter(res.Header.Get("Retry-After"), time.Now())}
 	case res.StatusCode != http.StatusOK && res.StatusCode != http.StatusBadRequest:
-		return "", false, ErrUnavailable
+		return "", retryNone, ErrUnavailable
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
 	if err != nil {
-		return "", timeout(err), ErrUnavailable
+		return "", timeoutRetry(ctx, err), ErrUnavailable
 	}
 	var reply struct {
 		Plan  Plan   `json:"plan"`
 		Error string `json:"error"`
 	}
 	if len(raw) > maxResponseBytes || json.Unmarshal(raw, &reply) != nil {
-		return "", false, ErrUnavailable
+		return "", retryNone, ErrUnavailable
 	}
 	if res.StatusCode == http.StatusBadRequest && reply.Error == "supershare_code_invalid" {
-		return "", false, ErrInvalidCode
+		return "", retryNone, ErrInvalidCode
 	}
 	if res.StatusCode == http.StatusOK && (reply.Plan == Month || reply.Plan == LongTerm) {
-		return reply.Plan, false, nil
+		return reply.Plan, retryNone, nil
 	}
-	return "", false, ErrUnavailable
+	return "", retryNone, ErrUnavailable
 }
 
+func timeoutRetry(ctx context.Context, err error) retryMode {
+	if timeout(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return retryImmediate
+	}
+	return retryNone
+}
+
+// (*url.Error).Timeout only checks its direct inner error, so errors.AsType[net.Error]
+// stops at *url.Error and misses timeouts wrapped inside transport or fmt.Errorf layers.
 func timeout(err error) bool {
-	e, ok := errors.AsType[net.Error](err)
-	return ok && e.Timeout()
+	return errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrDeadlineExceeded) ||
+		hasTimeout(err)
+}
+
+func hasTimeout(err error) bool {
+	for err != nil {
+		if t, ok := err.(interface{ Timeout() bool }); ok && t.Timeout() {
+			return true
+		}
+		if next := errors.Unwrap(err); next != nil {
+			err = next
+			continue
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, child := range joined.Unwrap() {
+				if hasTimeout(child) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func waitBackoff(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func retryAfter(raw string, now time.Time) uint32 {
