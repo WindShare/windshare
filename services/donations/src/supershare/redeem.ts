@@ -1,12 +1,24 @@
 import type { DonationsEnv } from '../env'
 import { getDonationWallStub, hasMediaType, jsonResponse, parseJsonObject, readBoundedText } from '../http'
-import { IDEMPOTENCY_KEY_HEADER, parseOptionalIdempotencyKey } from '../idempotency'
+import { IDEMPOTENCY_KEY_HEADER } from '../idempotency'
 import { emit } from '../log'
 import { requestSource } from '../source'
 import { canonicalCode, hashCode, hashSource } from './code'
 
 const MAX_REDEEM_BYTES = 1024
 const NO_STORE = { 'Cache-Control': 'no-store' }
+// Public redemption uses Idempotency-Key as an unauthenticated replay token, so match the
+// desktop client's 16-byte hex nonce format instead of accepting short guessable strings.
+const REDEEM_IDEMPOTENCY_KEY_PATTERN = /^[0-9a-f]{32}$/i
+
+function parseOptionalRedeemIdempotencyKey(
+  raw: string | null,
+): { readonly ok: true; readonly value: string | null } | { readonly ok: false } {
+  if (raw === null) return { ok: true, value: null }
+  const trimmed = raw.trim()
+  if (!REDEEM_IDEMPOTENCY_KEY_PATTERN.test(trimmed)) return { ok: false }
+  return { ok: true, value: trimmed.toLowerCase() }
+}
 
 export async function handleRedeem(
   request: Request,
@@ -26,8 +38,11 @@ export async function handleRedeem(
     emit('warn', 'supershare_code_rejected', { reason: 'format', source_bucket: sourceBucket })
     return jsonResponse({ error: 'supershare_code_invalid' }, 400, NO_STORE)
   }
-  const key = parseOptionalIdempotencyKey(request.headers.get(IDEMPOTENCY_KEY_HEADER))
-  if (!key.ok) return jsonResponse({ error: 'invalid_idempotency_key' }, 400, NO_STORE)
+  const key = parseOptionalRedeemIdempotencyKey(request.headers.get(IDEMPOTENCY_KEY_HEADER))
+  if (!key.ok) {
+    emit('warn', 'supershare_code_rejected', { reason: 'invalid_idempotency_key', source_bucket: sourceBucket })
+    return jsonResponse({ error: 'invalid_idempotency_key' }, 400, NO_STORE)
+  }
   try {
     const result = await getDonationWallStub(env).redeemCode({
       sourceBucket,

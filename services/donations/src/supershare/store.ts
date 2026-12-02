@@ -59,9 +59,13 @@ function page<T>(rows: T[], cursor: (row: T) => string): CodePage<T> {
   }
 }
 
-function rejection(row: Row, now: number): string | null {
+function revocationReason(row: Row): string | null {
   if (row.batch_revoked) return 'batch_revoked'
   if (row.revoked) return 'code_revoked'
+  return null
+}
+
+function consumptionRejection(row: Row, now: number): string | null {
   if (row.expires_at !== null && Number(row.expires_at) <= now) return 'expired'
   return Number(row.used_count) >= Number(row.max_uses) ? 'exhausted' : null
 }
@@ -166,6 +170,17 @@ export class SuperShareStore implements SuperShareRpc {
     const changed = this.tx(() => {
       if (!firstRow(this.sql.exec(`SELECT id FROM ${table} WHERE id = ?`, id))) return false
       this.sql.exec(`UPDATE ${table} SET revoked = 1 WHERE id = ?`, id)
+      // Revocation immediately stops future /redeem responses; purge cached replay
+      // rows now so revoked codes do not hold dead replay state for 24 hours.
+      if (isBatch) {
+        this.sql.exec(
+          `DELETE FROM supershare_redemptions
+          WHERE code_id IN (SELECT id FROM supershare_codes WHERE batch_id = ?)`,
+          id,
+        )
+      } else {
+        this.sql.exec('DELETE FROM supershare_redemptions WHERE code_id = ?', id)
+      }
       return true
     })
     if (changed) emit('info', 'supershare_code_revoked', { target })
@@ -206,6 +221,9 @@ export class SuperShareStore implements SuperShareRpc {
       ),
     )
     if (!row) return { status: 'invalid', reason: 'unknown' }
+    // Check revocation before idempotent replay so revoking a code or batch takes effect immediately.
+    const revoked = revocationReason(row)
+    if (revoked !== null) return { status: 'invalid', reason: revoked }
     const replay =
       input.idempotencyKey === null
         ? null
@@ -218,7 +236,7 @@ export class SuperShareStore implements SuperShareRpc {
             ),
           )
     if (replay === null) {
-      const reason = rejection(row, input.now)
+      const reason = consumptionRejection(row, input.now)
       if (reason !== null) return { status: 'invalid', reason }
       this.consume(row, input)
     }

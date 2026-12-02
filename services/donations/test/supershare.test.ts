@@ -56,20 +56,22 @@ describe('SuperShare code and transaction semantics', () => {
     )
   })
 
-  it('replays exactly 24 hours, even across revocation, and evicts stale rows and buckets', () => {
+  it('replays across IP changes and expiry for 24 hours, and evicts stale rows and buckets', () => {
     const { db, store } = createInMemoryWallStoreWithDb()
     const s = store.supershare
-    const { batch, codes } = s.createCodes(input, now)
+    const { codes } = s.createCodes({ ...input, expires_at: now + 86401 }, now)
     const codeHash = hashCode(canonicalCode(codes[0])!)
-    const attempt = { now, codeHash, sourceBucket: hashSource('a'), idempotencyKey: 'a' }
+    const key = 'a'.repeat(32)
+    const attempt = { now, codeHash, sourceBucket: hashSource('a'), idempotencyKey: key }
     const success = { status: 'redeemed', plan: 'month' }
     expect(s.redeemCode(attempt)).toEqual(success)
-    expect(s.redeemCode({ ...attempt, now: now + 86399 })).toEqual(success)
+    expect(s.redeemCode({ ...attempt, now: now + 86399, sourceBucket: hashSource('b') })).toEqual(success)
     expect(s.listCodeBatches(null).items[0]?.total_used_count).toBe(1)
+    // After 24h, the same key consumes the second use and opens a fresh replay window across expiry.
     expect(s.redeemCode({ ...attempt, now: now + 86400 })).toEqual(success)
     expect(s.listCodeBatches(null).items[0]?.total_used_count).toBe(2)
-    s.revokeCodes({ batch_id: batch.id })
-    expect(s.redeemCode({ ...attempt, now: now + 86401 })).toEqual(success)
+    expect(s.redeemCode({ ...attempt, now: now + 86402, sourceBucket: hashSource('b') })).toEqual(success)
+    // Once the second replay window also expires, the expired code rejects and stale rows/buckets evict.
     expect(s.redeemCode({ ...attempt, now: now + 172800, sourceBucket: hashSource('b') }).status).toBe(
       'invalid',
     )
@@ -78,6 +80,53 @@ describe('SuperShare code and transaction semantics', () => {
       db.prepare('SELECT * FROM rate_limits WHERE bucket_key LIKE ?').all('%' + hashSource('a')),
     ).toHaveLength(0)
     db.close()
+  })
+
+  it('stops idempotent replay immediately upon code or batch revocation and purges cached rows', () => {
+    const { db, store } = createInMemoryWallStoreWithDb()
+    const s = store.supershare
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const { batch, codes } = s.createCodes({ ...input, count: 2 }, now)
+      const page = s.listBatchCodes(batch.id, 0)!
+      const [first, second] = page.items
+      const firstHash = hashCode(canonicalCode(codes[0])!)
+      const secondHash = hashCode(canonicalCode(codes[1])!)
+      const keyA = 'a'.repeat(32)
+      const keyB = 'b'.repeat(32)
+      expect(s.redeemCode({ now, codeHash: firstHash, sourceBucket: hashSource('a'), idempotencyKey: keyA })).toEqual({
+        status: 'redeemed',
+        plan: 'month',
+      })
+      expect(s.redeemCode({ now, codeHash: secondHash, sourceBucket: hashSource('a'), idempotencyKey: keyB })).toEqual({
+        status: 'redeemed',
+        plan: 'month',
+      })
+      expect(db.prepare('SELECT * FROM supershare_redemptions').all()).toHaveLength(2)
+
+      // Revoking one code purges only its replay row and immediately rejects retries with code_revoked.
+      expect(s.revokeCodes({ code_id: first!.id })).toBe(true)
+      expect(db.prepare('SELECT code_id FROM supershare_redemptions').all()).toEqual([{ code_id: second!.id }])
+      expect(
+        s.redeemCode({ now: now + 1, codeHash: firstHash, sourceBucket: hashSource('a'), idempotencyKey: keyA }),
+      ).toEqual({ status: 'invalid' })
+      expect(
+        s.redeemCode({ now: now + 1, codeHash: secondHash, sourceBucket: hashSource('b'), idempotencyKey: keyB }),
+      ).toEqual({ status: 'redeemed', plan: 'month' })
+
+      // Revoking the batch purges remaining replay rows and immediately rejects retries with batch_revoked.
+      expect(s.revokeCodes({ batch_id: batch.id })).toBe(true)
+      expect(db.prepare('SELECT * FROM supershare_redemptions').all()).toHaveLength(0)
+      expect(
+        s.redeemCode({ now: now + 2, codeHash: secondHash, sourceBucket: hashSource('b'), idempotencyKey: keyB }),
+      ).toEqual({ status: 'invalid' })
+
+      const reasons = warn.mock.calls.map(([line]) => (JSON.parse(String(line)) as { reason?: string }).reason)
+      expect(reasons).toEqual(['code_revoked', 'batch_revoked'])
+    } finally {
+      warn.mockRestore()
+      db.close()
+    }
   })
 
   it('orders pages by export sequence and stores only a hash and four-character suffix', () => {
@@ -143,23 +192,50 @@ describe('SuperShare code and transaction semantics', () => {
     }
   })
 
-  it('rejects malformed requests at the edge and maps storage failures to unavailable', async () => {
+  it('rejects malformed requests and non-hex replay keys at the edge without leaking them', async () => {
     const { store, db, calls, post } = environment()
-    const code = generateCode()
-    for (const data of [{ code: 'bad' }, { code, extra: true }, { code: [] }]) {
-      expect(await (await post('supershare/redeem', data)).json()).toEqual({ error: 'supershare_code_invalid' })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const code = generateCode()
+      for (const data of [{ code: 'bad' }, { code, extra: true }, { code: [] }]) {
+        expect(await (await post('supershare/redeem', data)).json()).toEqual({ error: 'supershare_code_invalid' })
+      }
+      for (const badKey of ['', '   ', '1', 'a', 'a,b', '0'.repeat(31), '0'.repeat(33), 'g'.repeat(32)]) {
+        const invalidRes = await post('supershare/redeem', { code }, { 'Idempotency-Key': badKey })
+        expect(invalidRes.status).toBe(400)
+        expect(await invalidRes.json()).toEqual({ error: 'invalid_idempotency_key' })
+      }
+      expect((await post('supershare/redeem', { code: 'a'.repeat(1025) })).status).toBe(413)
+      expect(calls).not.toHaveBeenCalled()
+      const warnLog = JSON.stringify(warn.mock.calls)
+      const warnReasons = warn.mock.calls.map(([line]) => (JSON.parse(String(line)) as { reason?: string }).reason)
+      expect(warnReasons).toContain('invalid_idempotency_key')
+      expect(warnLog).not.toContain('g'.repeat(32))
+
+      // Omitted Idempotency-Key stays allowed (no replay stored); 32-hex keys normalize to lowercase.
+      const { codes } = store.supershare.createCodes({ ...input, count: 2, max_uses: 1 }, now)
+      const omitted = await post('supershare/redeem', { code: codes[0]! })
+      expect(omitted.status).toBe(200)
+      expect(db.prepare('SELECT * FROM supershare_redemptions').all()).toHaveLength(0)
+
+      const upperKey = '0123456789ABCDEF0123456789ABCDEF'
+      const firstHex = await post('supershare/redeem', { code: codes[1]! }, { 'Idempotency-Key': ` ${upperKey} ` })
+      expect(firstHex.status).toBe(200)
+      const replayHex = await post('supershare/redeem', { code: codes[1]! }, { 'Idempotency-Key': upperKey.toLowerCase() })
+      expect(replayHex.status).toBe(200)
+      expect(store.supershare.listCodeBatches(null).items[0]?.total_used_count).toBe(2)
+
+      vi.spyOn(store.supershare, 'redeemCode').mockImplementation(() => {
+        throw new Error('overloaded')
+      })
+      const res = await post('supershare/redeem', { code })
+      expect(res.status).toBe(503)
+      expect(res.headers.get('Cache-Control')).toBe('no-store')
+      expect(await res.json()).toEqual({ error: 'service_unavailable' })
+    } finally {
+      warn.mockRestore()
+      db.close()
     }
-    expect((await post('supershare/redeem', { code }, { 'Idempotency-Key': 'a,b' })).status).toBe(400)
-    expect((await post('supershare/redeem', { code: 'a'.repeat(1025) })).status).toBe(413)
-    expect(calls).not.toHaveBeenCalled()
-    vi.spyOn(store.supershare, 'redeemCode').mockImplementation(() => {
-      throw new Error('overloaded')
-    })
-    const res = await post('supershare/redeem', { code })
-    expect(res.status).toBe(503)
-    expect(res.headers.get('Cache-Control')).toBe('no-store')
-    expect(await res.json()).toEqual({ error: 'service_unavailable' })
-    db.close()
   })
 })
 

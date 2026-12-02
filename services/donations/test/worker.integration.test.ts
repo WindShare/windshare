@@ -900,9 +900,13 @@ it('creates and revokes authenticated batches, serializing concurrent public red
   const redeem = (code: string, key: string) => mf.dispatchFetch(DONATE_ORIGIN + '/v1/supershare/redeem', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify({ code }),
   })
-  const same = await Promise.all(['a', 'a'].map(key => redeem(codes[0]!, key)))
+  const keyA = 'a'.repeat(32)
+  const keyB = 'b'.repeat(32)
+  const keyC = 'c'.repeat(32)
+  expect((await redeem(codes[0]!, 'a')).status).toBe(400)
+  const same = await Promise.all([keyA.toUpperCase(), keyA].map(key => redeem(codes[0]!, key)))
   for (const response of same) expect(await response.json()).toEqual({ plan: 'long_term' })
-  const different = await Promise.all(['b', 'c'].map(key => redeem(codes[0]!, key)))
+  const different = await Promise.all([keyB, keyC].map(key => redeem(codes[0]!, key)))
   expect(different.map(response => response.status).sort()).toEqual([200, 400])
   const batches = await (await get('batches')).json() as CodePage<CodeBatch>
   expect(batches.items[0]?.total_used_count).toBe(2)
@@ -913,8 +917,9 @@ it('creates and revokes authenticated batches, serializing concurrent public red
   expect(page.items[0]?.used_count).toBe(2)
   expect((await post('revoke', { code_id: page.items[1]!.id })).status).toBe(200)
   const invalid = { error: 'supershare_code_invalid' }
-  expect(await (await redeem(codes[1]!, 'a')).json()).toEqual(invalid)
+  expect(await (await redeem(codes[1]!, keyA)).json()).toEqual(invalid)
   expect((await post('revoke', { batch_id: batch.id })).status).toBe(200)
-  expect(await (await redeem(codes[2]!, 'a')).json()).toEqual(invalid)
-  expect(await (await redeem('bad', 'a')).json()).toEqual(invalid)
+  expect(await (await redeem(codes[0]!, keyA)).json()).toEqual(invalid)
+  expect(await (await redeem(codes[2]!, keyA)).json()).toEqual(invalid)
+  expect(await (await redeem('bad', keyA)).json()).toEqual(invalid)
 })
