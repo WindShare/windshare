@@ -184,7 +184,8 @@ async function handleAdminLogin(
     {
       authenticated: true,
       csrfToken: created.csrfToken,
-      expiresAt: created.expiresAt,
+      // Return a server-computed relative TTL so client expiry timers stay immune to clock skew.
+      expiresInSeconds: Math.max(0, created.expiresAt - nowSec),
       afdianSyncConfigured: Boolean(env.AFDIAN_TOKEN),
     },
     200,
@@ -638,7 +639,8 @@ async function dispatchAdminApi(
     return handleAdminLogin(request, env, url, adminPassword, deps)
   }
 
-  const session = await authenticateAdmin(request, env, adminPassword, deps.nowSec())
+  const nowSec = deps.nowSec()
+  const session = await authenticateAdmin(request, env, adminPassword, nowSec)
   if (session === null) {
     return adminJsonResponse({ error: 'unauthorized' }, 401)
   }
@@ -650,7 +652,7 @@ async function dispatchAdminApi(
     return adminJsonResponse({
       authenticated: true,
       csrfToken: session.csrfToken,
-      expiresAt: session.expiresAt,
+      expiresInSeconds: Math.max(0, session.expiresAt - nowSec),
       config,
       afdianSyncConfigured: Boolean(env.AFDIAN_TOKEN),
     })

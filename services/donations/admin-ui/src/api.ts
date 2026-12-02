@@ -49,7 +49,7 @@ export type AdminFetchFn = (path: string, init: AdminFetchInit) => Promise<Admin
 export interface SessionInfo {
   readonly authenticated: true
   readonly csrfToken: string
-  readonly expiresAt: number
+  readonly expiresInSeconds: number
   readonly config: DonationConfig
   readonly afdianSyncConfigured: boolean
 }
@@ -57,7 +57,7 @@ export interface SessionInfo {
 export interface LoginInfo {
   readonly authenticated: true
   readonly csrfToken: string
-  readonly expiresAt: number
+  readonly expiresInSeconds: number
   readonly afdianSyncConfigured: boolean
 }
 
@@ -191,7 +191,8 @@ function isLoginInfo(value: unknown): value is LoginInfo {
   return isPlainObject(value)
     && value.authenticated === true
     && isNonEmptyString(value.csrfToken)
-    && isFiniteNumber(value.expiresAt)
+    && isFiniteNumber(value.expiresInSeconds)
+    && value.expiresInSeconds >= 0
     && typeof value.afdianSyncConfigured === 'boolean'
 }
 

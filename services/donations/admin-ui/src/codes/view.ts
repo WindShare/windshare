@@ -1,8 +1,13 @@
-import type { CodeBatch, CodePage, CodePreview, CreatedCodes, RevokeTarget } from '../../../src/model'
+import type { CodeBatch, CodePage, CodePreview, CreatedCodes } from '../../../src/model'
+import { renderReadError } from '../chrome'
 import { h } from '../dom'
 import { formatDateTime } from '../format'
+import { getCopy } from '../locales'
 import type { Locale } from '../preferences'
 import { codeCopy, type CodeCopy } from './copy'
+import type { RevokeRequest } from './revoke-dialog'
+
+export type BatchLoadState = 'idle' | 'loading' | 'loaded' | 'failed'
 
 export interface BatchDetails {
   batchId: string
@@ -11,16 +16,29 @@ export interface BatchDetails {
 export interface BatchView {
   locale: Locale
   batches: CodePage<CodeBatch>
+  loadState: BatchLoadState
+  loadError: string | null
   details: BatchDetails | null
   busy: boolean
   toggle(id: string): void
   moreBatches(): void
   moreCodes(): void
-  revoke(target: RevokeTarget): void
+  retry(): void
+  revoke(request: RevokeRequest): void
 }
 
 function action(label: string, click: () => void, disabled = false): HTMLButtonElement {
   return h('button', { className: 'secondary', attrs: { type: 'button', disabled }, on: { click } }, label)
+}
+
+function dangerAction(
+  label: string,
+  click: () => void,
+  disabled = false,
+  extraClass = '',
+): HTMLButtonElement {
+  const className = extraClass ? `quiet danger-text ${extraClass}` : 'quiet danger-text'
+  return h('button', { className, attrs: { type: 'button', disabled }, on: { click } }, label)
 }
 
 function status(t: CodeCopy, b: CodeBatch): string {
@@ -39,10 +57,15 @@ function detailRows(t: CodeCopy, batch: CodeBatch, view: BatchView, page: CodePa
         { className: 'code-row' },
         h('small', null, '#' + c.seq),
         h('code', null, c.preview),
-        h('span', null, c.used_count + ' / ' + batch.max_uses),
+        h('span', { className: 'code-usage' }, c.used_count + ' / ' + batch.max_uses),
         c.revoked
-          ? h('span', null, t.revoked)
-          : action(t.revokeCode, () => view.revoke({ code_id: c.id }), view.busy || batch.revoked),
+          ? h('span', { className: 'code-row-action code-status' }, t.revoked)
+          : dangerAction(
+              t.revokeCode,
+              () => view.revoke({ kind: 'code', batch, code: c }),
+              view.busy || batch.revoked,
+              'code-row-action',
+            ),
       ),
     ),
     page.nextCursor === null ? null : action(t.more, view.moreCodes, view.busy),
@@ -58,6 +81,13 @@ function batchRow(batch: CodeBatch, view: BatchView): HTMLElement {
       : t.expires + ' · ' + formatDateTime(batch.expires_at, view.locale).label
   const open = action(details ? t.collapse : t.expand, () => view.toggle(batch.id), view.busy)
   open.setAttribute('aria-expanded', String(details !== null))
+  // Keep expired and exhausted items revocable: revocation also terminates 24h idempotent
+  // replays immediately, and client-side expiry checks can skew ahead of server time.
+  const revoke = dangerAction(
+    t.revokeBatch,
+    () => view.revoke({ kind: 'batch', batch }),
+    view.busy || batch.revoked,
+  )
   return h(
     'article',
     { className: 'code-batch' },
@@ -81,10 +111,20 @@ function batchRow(batch: CodeBatch, view: BatchView): HTMLElement {
       { className: 'code-actions' },
       h('span', null, t.used + ' ' + batch.total_used_count + ' / ' + batch.code_count * batch.max_uses),
       open,
-      action(t.revokeBatch, () => view.revoke({ batch_id: batch.id }), view.busy || batch.revoked),
+      revoke,
     ),
     details && detailRows(t, batch, view, details),
   )
+}
+
+function emptyListState(view: BatchView, t: CodeCopy): HTMLElement | null {
+  if (view.batches.items.length > 0) return null
+  if (view.loadState === 'failed' && view.loadError !== null) {
+    const message = view.loadError
+    return renderReadError(() => message, getCopy(view.locale), view.retry)
+  }
+  const loading = view.loadState === 'idle' || view.loadState === 'loading' || view.busy
+  return h('p', null, loading ? t.loading : t.empty)
 }
 
 export function batchList(view: BatchView): HTMLElement {
@@ -94,7 +134,7 @@ export function batchList(view: BatchView): HTMLElement {
     { className: 'code-panel', attrs: { 'aria-busy': String(view.busy) } },
     h('h2', null, t.batches),
     ...view.batches.items.map(batch => batchRow(batch, view)),
-    view.batches.items.length === 0 && h('p', null, view.busy ? t.loading : t.empty),
+    emptyListState(view, t),
     view.batches.nextCursor !== null && action(t.more, view.moreBatches, view.busy),
   )
 }

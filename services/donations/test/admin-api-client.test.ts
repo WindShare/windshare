@@ -10,6 +10,7 @@ import {
 import { getCopy } from '../admin-ui/src/locales'
 import type { DonationsEnv } from '../src/env'
 import {
+  ADMIN_SESSION_TTL_SECONDS,
   defaultDonationConfig,
   emptyVisibilityCounts,
   type DonationRecord,
@@ -169,7 +170,14 @@ describe('AdminApiClient response validation and transport semantics', () => {
     const login = await client.login(adminPassword)
     expect(login.ok).toBe(true)
     if (!login.ok) throw new Error('expected login to succeed')
+    expect(login.data.expiresInSeconds).toBe(ADMIN_SESSION_TTL_SECONDS)
     client.setCsrf(login.data.csrfToken)
+
+    now += 45
+    const session = await client.checkSession()
+    expect(session.ok).toBe(true)
+    if (!session.ok) throw new Error('expected session check to succeed')
+    expect(session.data.expiresInSeconds).toBe(ADMIN_SESSION_TTL_SECONDS - 45)
 
     const payload = makeManualPayload()
     const key = '550e8400-e29b-41d4-a716-446655440015'
@@ -276,14 +284,14 @@ describe('AdminApiClient response validation and transport semantics', () => {
       ['GET /v1/admin/session', {
         authenticated: true,
         csrfToken: 'csrf-1',
-        expiresAt: 1_700_043_200,
+        expiresInSeconds: ADMIN_SESSION_TTL_SECONDS,
         config: validConfig,
         afdianSyncConfigured: true,
       }],
       ['POST /v1/admin/login', {
         authenticated: true,
         csrfToken: 'csrf-2',
-        expiresAt: 1_700_043_200,
+        expiresInSeconds: ADMIN_SESSION_TTL_SECONDS,
         afdianSyncConfigured: false,
       }],
       ['POST /v1/admin/logout', { ok: true }],
@@ -323,6 +331,23 @@ describe('AdminApiClient response validation and transport semantics', () => {
       status: 200,
       json: async () => ({}),
     }))
+
+    const negativeTtlClient = new AdminApiClient(vi.fn(), async () => makeMockResponse({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        authenticated: true,
+        csrfToken: 'csrf-3',
+        expiresInSeconds: -1,
+        afdianSyncConfigured: false,
+      }),
+    }))
+    expect(await negativeTtlClient.login('pw')).toEqual({
+      ok: false,
+      status: 200,
+      error: 'invalid_response',
+      retryAfterSeconds: null,
+    })
 
     for (const result of [
       await malformedClient.checkSession(),

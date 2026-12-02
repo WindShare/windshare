@@ -1,20 +1,18 @@
 import {
-  defaultDonationConfig,
   emptyVisibilityCounts,
   type AdminConfigPatch,
-  type AdminDonationsFilter,
   type AdminVisibilityCommand,
-  type AdminVisibilityCounts,
   type DonationConfig,
   type DonationRecord,
 } from '../../src/model'
 import { AdminApiClient, formatApiError, type ManualDonationPayload } from './api'
 import {
+  createWorkspaceBar,
   renderMasthead,
   renderSessionWait,
-  renderWorkspaceBar,
   type FeedbackNotice,
-  type LocalizedText,
+  type WorkspaceBarHandle,
+  type WorkspaceBarOptions,
 } from './chrome'
 import {
   createDonationsView,
@@ -32,12 +30,8 @@ import { renderLoginView } from './login-view'
 import { openManualDonationDialog } from './manual-dialog'
 import {
   applyAppearance,
-  loadInitialAppearance,
-  loadInitialLocale,
   saveAppearance,
   saveLocale,
-  type Appearance,
-  type Locale,
 } from './preferences'
 import {
   buildConfigPatch,
@@ -47,90 +41,17 @@ import {
   type SettingsViewCallbacks,
   type SettingsViewHandle,
 } from './settings-view'
-
-type AuthPhase = 'checking' | 'signed_out' | 'signed_in'
-type ActiveTab = 'donations' | 'settings' | 'codes'
+import {
+  buildFilterPayload,
+  createInitialState,
+  parseTabFromHash,
+  type ActiveTab,
+  type AppState,
+  type AuthPhase,
+} from './state'
 
 const SEARCH_DEBOUNCE_MS = 260
-
-interface AppState {
-  locale: Locale
-  appearance: Appearance
-  phase: AuthPhase
-  activeTab: ActiveTab
-  sessionError: LocalizedText | null
-  loginBusy: boolean
-  loginFeedback: FeedbackNotice | null
-  signingOut: boolean
-  afdianSyncConfigured: boolean
-  config: DonationConfig
-  settingsDraft: SettingsDraft
-  settingsSaving: boolean
-  settingsFeedback: FeedbackNotice | null
-  counts: AdminVisibilityCounts
-  items: DonationRecord[]
-  nextCursor: string | null
-  visibilityFilter: VisibilityFilter
-  providerFilter: ProviderFilter
-  searchQuery: string
-  listLoading: boolean
-  loadingMore: boolean
-  syncingAfdian: boolean
-  loadError: LocalizedText | null
-  donationsNotice: FeedbackNotice | null
-  busyIds: Set<string>
-}
-
-function parseTabFromHash(): ActiveTab {
-  if (window.location.hash === '#codes') return 'codes'
-  return window.location.hash === '#settings' ? 'settings' : 'donations'
-}
-
-function createInitialState(): AppState {
-  const initialConfig = defaultDonationConfig()
-  return {
-    locale: loadInitialLocale(),
-    appearance: loadInitialAppearance(),
-    phase: 'checking',
-    activeTab: parseTabFromHash(),
-    sessionError: null,
-    loginBusy: false,
-    loginFeedback: null,
-    signingOut: false,
-    afdianSyncConfigured: true,
-    config: initialConfig,
-    settingsDraft: configToDraft(initialConfig),
-    settingsSaving: false,
-    settingsFeedback: null,
-    counts: emptyVisibilityCounts(),
-    items: [],
-    nextCursor: null,
-    visibilityFilter: 'all',
-    providerFilter: 'all',
-    searchQuery: '',
-    listLoading: false,
-    loadingMore: false,
-    syncingAfdian: false,
-    loadError: null,
-    donationsNotice: null,
-    busyIds: new Set<string>(),
-  }
-}
-
-function buildFilterPayload(state: AppState): AdminDonationsFilter | undefined {
-  const visibility = state.visibilityFilter === 'all' ? undefined : state.visibilityFilter
-  const provider = state.providerFilter === 'all' ? undefined : state.providerFilter
-  const trimmedQuery = state.searchQuery.trim()
-  const query = trimmedQuery.length > 0 ? trimmedQuery : undefined
-  if (visibility === undefined && provider === undefined && query === undefined) {
-    return undefined
-  }
-  return {
-    ...(visibility === undefined ? {} : { visibility }),
-    ...(provider === undefined ? {} : { provider }),
-    ...(query === undefined ? {} : { query }),
-  }
-}
+const MAX_SESSION_TIMER_MS = 2_147_483_647
 
 class DonationsAdminApp {
   private readonly state: AppState = createInitialState()
@@ -143,6 +64,7 @@ class DonationsAdminApp {
 
   private listAbort: AbortController | null = null
   private searchTimer: number | null = null
+  private workspaceBar: WorkspaceBarHandle | null = null
   private donationsView: DonationsViewHandle | null = null
   private codes: CodesWorkspace | null = null
   private expiryTimer: number | undefined
@@ -198,6 +120,7 @@ class DonationsAdminApp {
     this.state.busyIds.clear()
     this.state.loginBusy = false
     this.state.signingOut = false
+    this.state.settingsRefreshing = false
     this.state.loginFeedback = feedback
     this.render()
   }
@@ -231,6 +154,43 @@ class DonationsAdminApp {
     }
   }
 
+  private activeTabRefreshing(): boolean {
+    if (this.state.activeTab === 'codes') return this.codes?.refreshing === true
+    if (this.state.activeTab === 'settings') return this.state.settingsRefreshing
+    return this.state.listLoading
+  }
+
+  private activeTabRefreshDisabled(): boolean {
+    if (this.state.activeTab === 'codes') return this.codes?.busy === true
+    if (this.state.activeTab === 'settings') return this.state.settingsSaving
+    return this.state.syncingAfdian
+  }
+
+  private syncWorkspaceBar(): void {
+    if (this.state.phase !== 'signed_in') return
+    const options: WorkspaceBarOptions = {
+      activeTab: this.state.activeTab,
+      pendingCount: this.state.counts.pending_review,
+      settingsAttention:
+        this.state.config.moderationEnabled || this.state.config.cryptoCheckoutPaused,
+      afdianSyncConfigured: this.state.afdianSyncConfigured,
+      syncing: this.state.activeTab === 'donations' && this.state.syncingAfdian,
+      refreshing: this.activeTabRefreshing(),
+      refreshDisabled: this.activeTabRefreshDisabled(),
+      t: getCopy(this.state.locale),
+    }
+    if (this.workspaceBar === null) {
+      this.workspaceBar = createWorkspaceBar(options, {
+        onOpenManualDialog: () => this.openManualDialog(),
+        onSyncAfdian: () => void this.handleSyncAfdian(),
+        onRefresh: () => void this.refreshActiveTab(),
+      })
+      this.workspaceBarSlot.replaceChildren(this.workspaceBar.element)
+    } else {
+      this.workspaceBar.update(options)
+    }
+  }
+
   private renderMastheadAndChrome(): void {
     const t = getCopy(this.state.locale)
     document.documentElement.lang = this.state.locale
@@ -256,24 +216,7 @@ class DonationsAdminApp {
         onSignOut: () => void this.handleSignOut(),
       }),
     )
-
-    if (this.state.phase === 'signed_in') {
-      this.workspaceBarSlot.replaceChildren(
-        renderWorkspaceBar({
-          activeTab: this.state.activeTab,
-          pendingCount: this.state.counts.pending_review,
-          settingsAttention:
-            this.state.config.moderationEnabled || this.state.config.cryptoCheckoutPaused,
-          afdianSyncConfigured: this.state.afdianSyncConfigured,
-          syncing: this.state.activeTab === 'donations' && this.state.syncingAfdian,
-          refreshing: this.state.activeTab === 'codes' ? this.codes?.busy === true : this.state.listLoading,
-          t,
-          onOpenManualDialog: () => this.openManualDialog(),
-          onSyncAfdian: () => void this.handleSyncAfdian(),
-          onRefresh: () => void this.refreshActiveTab(),
-        }),
-      )
-    }
+    this.syncWorkspaceBar()
   }
 
   private renderSignedInWorkspace(): void {
@@ -298,10 +241,13 @@ class DonationsAdminApp {
     }
 
     if (this.state.activeTab === 'codes') {
-      this.codes ??= new CodesWorkspace(this.api.codes, this.state.locale, () => this.renderMastheadAndChrome())
+      this.codes ??= new CodesWorkspace(this.api.codes, this.state.locale, () => {
+        if (this.state.activeTab === 'codes') this.syncWorkspaceBar()
+      })
       if (this.mountedTab !== 'codes') this.workspaceViewSlot.replaceChildren(this.codes.element)
       this.mountedTab = 'codes'
       this.codes.show(this.state.locale)
+      this.syncWorkspaceBar()
       return
     }
 
@@ -514,12 +460,23 @@ class DonationsAdminApp {
     this.render()
   }
 
-  private trackSession(csrf: string, expiresAt: number): void {
+  private trackSession(csrf: string, expiresInSeconds: number): void {
     this.api.setCsrf(csrf)
+    // Schedule from server-relative TTL rather than comparing server expiresAt against client Date.now().
+    this.scheduleSessionExpiry(Math.max(0, Math.round(expiresInSeconds * 1000)))
+  }
+
+  private scheduleSessionExpiry(remainingMs: number): void {
     window.clearTimeout(this.expiryTimer)
+    const delayMs = Math.min(MAX_SESSION_TIMER_MS, remainingMs)
+    const nextRemainingMs = remainingMs - delayMs
     this.expiryTimer = window.setTimeout(() => {
+      if (nextRemainingMs > 0) {
+        this.scheduleSessionExpiry(nextRemainingMs)
+        return
+      }
       this.transitionToSignedOut({ kind: 'warning', format: t => t.sessionExpired })
-    }, Math.max(0, expiresAt * 1000 - Date.now()))
+    }, delayMs)
   }
 
   private async refreshActiveTab(): Promise<void> {
@@ -529,10 +486,24 @@ class DonationsAdminApp {
   }
 
   private async refreshSettings(): Promise<void> {
+    if (this.state.settingsRefreshing || this.state.settingsSaving) return
+    this.state.settingsRefreshing = true
+    this.state.settingsFeedback = null
+    this.render()
+
     const res = await this.api.checkSession()
-    if (res.ok) this.applyServerConfig(res.data.config)
-    else if (res.status === 401) this.transitionToSignedOut({ kind: 'warning', format: t => t.sessionExpired })
-    else this.state.settingsFeedback = { kind: 'error', format: t => formatApiError(res, t) }
+    this.state.settingsRefreshing = false
+    if (this.state.phase !== 'signed_in') return
+    if (res.ok) {
+      this.trackSession(res.data.csrfToken, res.data.expiresInSeconds)
+      this.state.afdianSyncConfigured = res.data.afdianSyncConfigured
+      this.applyServerConfig(res.data.config)
+    } else if (res.status === 401) {
+      this.transitionToSignedOut({ kind: 'warning', format: t => t.sessionExpired })
+      return
+    } else {
+      this.state.settingsFeedback = { kind: 'error', format: t => formatApiError(res, t) }
+    }
     this.render()
   }
 
@@ -554,7 +525,7 @@ class DonationsAdminApp {
       return
     }
 
-    this.trackSession(res.data.csrfToken, res.data.expiresAt)
+    this.trackSession(res.data.csrfToken, res.data.expiresInSeconds)
     this.state.afdianSyncConfigured = res.data.afdianSyncConfigured
     this.state.phase = 'signed_in'
     this.state.loginFeedback = null
@@ -580,7 +551,7 @@ class DonationsAdminApp {
 
     const res = await this.api.checkSession()
     if (res.ok) {
-      this.trackSession(res.data.csrfToken, res.data.expiresAt)
+      this.trackSession(res.data.csrfToken, res.data.expiresInSeconds)
       this.state.afdianSyncConfigured = res.data.afdianSyncConfigured
       this.state.config = res.data.config
       this.state.settingsDraft = configToDraft(res.data.config)

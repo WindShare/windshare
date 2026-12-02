@@ -149,107 +149,137 @@ export interface WorkspaceBarOptions {
   readonly afdianSyncConfigured: boolean
   readonly syncing: boolean
   readonly refreshing: boolean
+  readonly refreshDisabled?: boolean
   readonly t: CopyCatalog
+}
+
+export interface WorkspaceBarCallbacks {
   readonly onOpenManualDialog: () => void
   readonly onSyncAfdian: () => void
   readonly onRefresh: () => void
 }
 
-export function renderWorkspaceBar(options: WorkspaceBarOptions): HTMLElement {
-  const {
-    activeTab,
-    pendingCount,
-    settingsAttention,
-    afdianSyncConfigured,
-    syncing,
-    refreshing,
-    t,
-    onOpenManualDialog,
-    onSyncAfdian,
-    onRefresh,
-  } = options
+export interface WorkspaceBarHandle {
+  readonly element: HTMLElement
+  update(options: WorkspaceBarOptions): void
+}
 
-  const donationsLink = h(
-    'a',
-    {
-      attrs: {
-        href: '#donations',
-        'aria-current': activeTab === 'donations' ? 'page' : undefined,
-      },
-    },
-    icon('heart', 16),
-    t.navDonations,
-    pendingCount > 0 ? h('span', { className: 'nav-pill-count' }, String(pendingCount)) : null,
-  )
+function setCurrentPage(link: HTMLAnchorElement, active: boolean): void {
+  if (active) link.setAttribute('aria-current', 'page')
+  else link.removeAttribute('aria-current')
+}
 
-  const codesLink = h('a', { attrs: { href: '#codes', 'aria-current': activeTab === 'codes' ? 'page' : undefined } }, icon('ticket', 16), t.navCodes)
-  const settingsLink = h(
-    'a',
-    {
-      attrs: {
-        href: '#settings',
-        'aria-current': activeTab === 'settings' ? 'page' : undefined,
-      },
-    },
-    icon('sliders', 16),
-    t.navSettings,
-    settingsAttention ? h('span', { className: 'nav-dot', attrs: { 'aria-hidden': 'true' } }) : null,
-  )
-
-  const addBtn = h(
+function createActionButton(
+  className: string | undefined,
+  initialIcon: IconName,
+  onClick: () => void,
+): {
+  readonly button: HTMLButtonElement
+  readonly iconSlot: HTMLSpanElement
+  readonly text: HTMLSpanElement
+  setIcon(name: IconName): void
+} {
+  let activeIcon = initialIcon
+  const iconSlot = h('span', null, icon(initialIcon, 16))
+  const text = h('span', { className: 'action-text' })
+  const button = h(
     'button',
     {
-      title: t.addDonation,
-      attrs: {
-        type: 'button',
-        'aria-label': t.addDonation,
-      },
-      on: { click: onOpenManualDialog },
+      ...(className === undefined ? {} : { className }),
+      attrs: { type: 'button' },
+      on: { click: onClick },
     },
-    icon('plus', 16),
-    h('span', { className: 'action-text' }, t.addDonation),
+    iconSlot,
+    text,
   )
-
-  const syncTitle = afdianSyncConfigured ? t.syncAfdian : t.syncNotConfigured
-  const syncBtn = h(
-    'button',
-    {
-      className: 'secondary',
-      title: syncTitle,
-      attrs: {
-        type: 'button',
-        'aria-label': syncTitle,
-        disabled: !afdianSyncConfigured || syncing || refreshing,
-      },
-      on: { click: onSyncAfdian },
+  return {
+    button,
+    iconSlot,
+    text,
+    setIcon(name: IconName): void {
+      if (name === activeIcon) return
+      activeIcon = name
+      iconSlot.replaceChildren(icon(name, 16))
     },
-    icon(syncing ? 'loader' : 'sync', 16),
-    h('span', { className: 'action-text' }, syncing ? t.syncing : t.syncAfdian),
-  )
+  }
+}
 
-  const refreshLabel = refreshing ? t.refreshing : t.refresh
-  const refreshBtn = h(
-    'button',
-    {
-      className: 'quiet',
-      title: refreshLabel,
-      attrs: {
-        type: 'button',
-        'aria-label': refreshLabel,
-        disabled: refreshing || syncing,
-      },
-      on: { click: onRefresh },
-    },
-    icon(refreshing ? 'loader' : 'refresh', 16),
-    h('span', { className: 'action-text' }, refreshLabel),
-  )
+export function createWorkspaceBar(
+  initial: WorkspaceBarOptions,
+  callbacks: WorkspaceBarCallbacks,
+): WorkspaceBarHandle {
+  const donationsLabel = document.createTextNode('')
+  const pendingPill = h('span', { className: 'nav-pill-count' })
+  const donationsLink = h('a', { attrs: { href: '#donations' } }, icon('heart', 16), donationsLabel, pendingPill)
 
-  return h(
+  const codesLabel = document.createTextNode('')
+  const codesLink = h('a', { attrs: { href: '#codes' } }, icon('ticket', 16), codesLabel)
+
+  const settingsLabel = document.createTextNode('')
+  const attentionDot = h('span', { className: 'nav-dot', attrs: { 'aria-hidden': 'true' } })
+  const settingsLink = h('a', { attrs: { href: '#settings' } }, icon('sliders', 16), settingsLabel, attentionDot)
+
+  const nav = h('nav', { className: 'workspace-nav' }, donationsLink, codesLink, settingsLink)
+  const add = createActionButton(undefined, 'plus', callbacks.onOpenManualDialog)
+  const sync = createActionButton('secondary', 'sync', callbacks.onSyncAfdian)
+  const refresh = createActionButton('quiet', 'refresh', callbacks.onRefresh)
+
+  const element = h(
     'div',
     { className: 'workspace-bar' },
-    h('nav', { className: 'workspace-nav', attrs: { 'aria-label': t.navLabel } }, donationsLink, codesLink, settingsLink),
-    h('div', { className: 'workspace-actions' }, ...(activeTab === 'donations' ? [addBtn, syncBtn] : []), refreshBtn),
+    nav,
+    h('div', { className: 'workspace-actions' }, add.button, sync.button, refresh.button),
   )
+
+  const update = (options: WorkspaceBarOptions): void => {
+    const {
+      activeTab,
+      pendingCount,
+      settingsAttention,
+      afdianSyncConfigured,
+      syncing,
+      refreshing,
+      refreshDisabled,
+      t,
+    } = options
+    nav.setAttribute('aria-label', t.navLabel)
+
+    donationsLabel.nodeValue = t.navDonations
+    setCurrentPage(donationsLink, activeTab === 'donations')
+    pendingPill.textContent = String(pendingCount)
+    pendingPill.hidden = pendingCount <= 0
+
+    codesLabel.nodeValue = t.navCodes
+    setCurrentPage(codesLink, activeTab === 'codes')
+
+    settingsLabel.nodeValue = t.navSettings
+    setCurrentPage(settingsLink, activeTab === 'settings')
+    attentionDot.hidden = !settingsAttention
+
+    const onDonations = activeTab === 'donations'
+    add.button.hidden = !onDonations
+    add.button.title = t.addDonation
+    add.button.setAttribute('aria-label', t.addDonation)
+    add.text.textContent = t.addDonation
+
+    const syncTitle = afdianSyncConfigured ? t.syncAfdian : t.syncNotConfigured
+    sync.button.hidden = !onDonations
+    sync.button.title = syncTitle
+    sync.button.setAttribute('aria-label', syncTitle)
+    sync.button.disabled = !afdianSyncConfigured || syncing || refreshing
+    sync.setIcon(syncing ? 'loader' : 'sync')
+    sync.text.textContent = syncing ? t.syncing : t.syncAfdian
+
+    const refreshLabel = refreshing ? t.refreshing : t.refresh
+    refresh.button.title = refreshLabel
+    refresh.button.setAttribute('aria-label', refreshLabel)
+    refresh.button.disabled = refreshing || syncing || refreshDisabled === true
+    refresh.setIcon(refreshing ? 'loader' : 'refresh')
+    refresh.text.textContent = refreshLabel
+  }
+
+  update(initial)
+  return { element, update }
 }
 
 export function renderNotice(

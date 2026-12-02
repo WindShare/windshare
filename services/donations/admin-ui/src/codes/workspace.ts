@@ -1,12 +1,13 @@
 import type { BatchInput, CodeBatch, CodePage, CreatedCodes, RevokeTarget } from '../../../src/model'
 import { formatApiError, type ApiFailure, type ApiResult } from '../api'
-import { renderNotice } from '../chrome'
+import { renderNotice, renderReadError } from '../chrome'
 import { h } from '../dom'
 import { getCopy, type Locale } from '../locales'
 import type { CodeApi } from './api'
 import { codeCopy } from './copy'
 import { generationForm } from './form'
-import { batchList, generatedCodes, type BatchDetails, type GeneratedCodesView } from './view'
+import { openRevokeDialog, type RevokeRequest } from './revoke-dialog'
+import { batchList, generatedCodes, type BatchDetails, type BatchLoadState, type GeneratedCodesView } from './view'
 
 const HTTP_SERVER_ERROR_MIN = 500
 const QUIET_REFRESH_TIMEOUT_MS = 4000
@@ -39,10 +40,15 @@ export class CodesWorkspace {
   private batches: CodePage<CodeBatch> = { items: [], nextCursor: null }
   private details: BatchDetails | null = null
   private generatedPanel: ActiveGeneratedPanel | null = null
-  private error: WorkspaceError | null = null
+  private loadState: BatchLoadState = 'idle'
+  private loadError: ApiFailure | null = null
+  private actionError: WorkspaceError | null = null
+  private activeDialog: HTMLDialogElement | null = null
   private beforeUnloadAttached = false
-  private loaded = false
+  private lastChromeBusy = false
+  private lastChromeRefreshing = false
   busy = false
+  refreshing = false
 
   private readonly handleBeforeUnload = (event: BeforeUnloadEvent): void => {
     if (!this.hasUnsavedCodes()) return
@@ -68,17 +74,25 @@ export class CodesWorkspace {
       this.locale = locale
       this.render()
     }
-    if (!this.loaded) {
-      this.loaded = true
+    if (this.loadState === 'idle' || this.loadState === 'failed') {
       this.refresh()
     }
   }
 
   dispose(): void {
     this.session.abort()
+    this.closeActiveDialog()
     this.generatedPanel = null
+    this.busy = false
+    this.refreshing = false
     this.syncBeforeUnload()
     this.element.replaceChildren()
+  }
+
+  private closeActiveDialog(): void {
+    this.activeDialog?.close()
+    this.activeDialog?.remove()
+    this.activeDialog = null
   }
 
   private hasUnsavedCodes(): boolean {
@@ -126,32 +140,51 @@ export class CodesWorkspace {
   }
 
   // A response arriving after logout must never repopulate a future session's plaintext panel.
-  private read<T>(res: ApiResult<T> | null): T | null {
+  private readAction<T>(res: ApiResult<T> | null): T | null {
     if (this.session.signal.aborted || !res) return null
     if (res.ok) return res.data
-    this.error = { failure: res, checkBatches: false }
+    this.actionError = { failure: res, checkBatches: false }
     return null
   }
 
-  private async run(work: () => Promise<void>): Promise<void> {
+  private async run(work: () => Promise<void>, isRefresh = false): Promise<void> {
     if (this.busy || this.session.signal.aborted) return
     this.busy = true
-    this.error = null
+    this.refreshing = isRefresh
+    this.actionError = null
+    if (isRefresh) {
+      this.loadError = null
+      if (this.loadState !== 'loaded') this.loadState = 'loading'
+    } else if (this.loadState === 'loaded') {
+      this.loadError = null
+    }
     this.render()
     try {
       await work()
     } finally {
       this.busy = false
+      this.refreshing = false
       if (!this.session.signal.aborted) this.render()
     }
   }
 
   private async load(after: string | null): Promise<void> {
-    const page = this.read(await this.api.batches(after, this.session.signal))
-    if (!page) return
-    if (after !== null) page.items.unshift(...this.batches.items)
+    const res = await this.api.batches(after, this.session.signal)
+    if (this.session.signal.aborted || !res) return
+    if (!res.ok) {
+      if (after === null) {
+        this.loadError = res
+        if (this.loadState !== 'loaded') this.loadState = 'failed'
+      } else {
+        this.actionError = { failure: res, checkBatches: false }
+      }
+      return
+    }
+    if (after !== null) res.data.items.unshift(...this.batches.items)
     else this.details = null
-    this.batches = page
+    this.batches = res.data
+    this.loadState = 'loaded'
+    this.loadError = null
   }
 
   // After an uncertain generate failure (dropped response / 5xx / truncated JSON), try a bounded
@@ -166,6 +199,8 @@ export class CodesWorkspace {
       if (this.session.signal.aborted || !res || !res.ok) return
       this.details = null
       this.batches = res.data
+      this.loadState = 'loaded'
+      this.loadError = null
     } finally {
       window.clearTimeout(timer)
       this.session.signal.removeEventListener('abort', abort)
@@ -173,12 +208,12 @@ export class CodesWorkspace {
   }
 
   refresh(): void {
-    void this.run(() => this.load(null))
+    void this.run(() => this.load(null), true)
   }
 
   private loadDetails(id: string, after: string | null): void {
     void this.run(async () => {
-      const page = this.read(await this.api.codes(id, after, this.session.signal))
+      const page = this.readAction(await this.api.codes(id, after, this.session.signal))
       if (!page) return
       if (after !== null && this.details?.batchId === id) page.items.unshift(...this.details.page.items)
       this.details = { batchId: id, page }
@@ -196,7 +231,7 @@ export class CodesWorkspace {
         return
       }
       const uncertain = isUncertainMutationFailure(res)
-      this.error = { failure: res, checkBatches: uncertain }
+      this.actionError = { failure: res, checkBatches: uncertain }
       if (uncertain) {
         this.render()
         await this.refreshBatchesQuietly()
@@ -204,41 +239,84 @@ export class CodesWorkspace {
     })
   }
 
-  private revoke(target: RevokeTarget): void {
-    const copy = codeCopy(this.locale)
-    if (!window.confirm('batch_id' in target ? copy.confirmBatch : copy.confirmCode)) return
-    void this.run(async () => {
-      if (!this.read(await this.api.revoke(target, this.session.signal))) return
-      const item =
-        'batch_id' in target
-          ? this.batches.items.find(b => b.id === target.batch_id)
-          : this.details?.page.items.find(c => c.id === target.code_id)
-      if (item) item.revoked = true
+  private revoke(request: RevokeRequest): void {
+    if (this.busy || this.session.signal.aborted) return
+    this.closeActiveDialog()
+    this.activeDialog = openRevokeDialog({
+      request,
+      copy: codeCopy(this.locale),
+      t: getCopy(this.locale),
+      onConfirm: () => this.performRevoke(request),
+      onClose: () => {
+        this.activeDialog = null
+      },
     })
   }
 
-  private formatError(entry: WorkspaceError): string {
+  private async performRevoke(request: RevokeRequest): Promise<string | null> {
+    const target: RevokeTarget =
+      request.kind === 'batch' ? { batch_id: request.batch.id } : { code_id: request.code.id }
+    let errorMessage: string | null = null
+    await this.run(async () => {
+      const res = await this.api.revoke(target, this.session.signal)
+      if (this.session.signal.aborted || !res) return
+      if (!res.ok) {
+        errorMessage = this.formatFailure(res)
+        return
+      }
+      const item =
+        request.kind === 'batch'
+          ? this.batches.items.find(b => b.id === request.batch.id)
+          : this.details?.page.items.find(c => c.id === request.code.id)
+      if (item) item.revoked = true
+    })
+    return errorMessage
+  }
+
+  private formatFailure(failure: ApiFailure): string {
     const t = codeCopy(this.locale)
-    const base =
-      entry.failure.error === 'invalid_batch'
-        ? t.invalidBatch
-        : formatApiError(entry.failure, getCopy(this.locale))
+    return failure.error === 'invalid_batch'
+      ? t.invalidBatch
+      : formatApiError(failure, getCopy(this.locale))
+  }
+
+  private formatActionError(entry: WorkspaceError): string {
+    const t = codeCopy(this.locale)
+    const base = this.formatFailure(entry.failure)
     if (!entry.checkBatches) return base
     return `${base}${this.locale === 'en' ? ' ' : ''}${t.checkBatchesBeforeRetry}`
   }
 
+  private renderNoticeBanner(): HTMLElement | null {
+    const catalog = getCopy(this.locale)
+    if (this.actionError !== null) {
+      const entry = this.actionError
+      return renderNotice(
+        { kind: 'error', format: () => this.formatActionError(entry) },
+        catalog,
+        () => {
+          this.actionError = null
+          this.render()
+        },
+      )
+    }
+    if (this.loadState === 'loaded' && this.loadError !== null) {
+      const failure = this.loadError
+      return renderReadError(() => this.formatFailure(failure), catalog, () => this.refresh())
+    }
+    return null
+  }
+
+  private notifyChromeIfChanged(): void {
+    if (this.busy === this.lastChromeBusy && this.refreshing === this.lastChromeRefreshing) return
+    this.lastChromeBusy = this.busy
+    this.lastChromeRefreshing = this.refreshing
+    this.notify()
+  }
+
   private render(): void {
     this.form.button.disabled = this.busy
-    const noticeEntry = this.error
-    const notice =
-      noticeEntry &&
-      renderNotice(
-        {
-          kind: 'error',
-          format: () => this.formatError(noticeEntry),
-        },
-        getCopy(this.locale),
-      )
+    const notice = this.renderNoticeBanner()
     this.noticeSlot.replaceChildren(...(notice ? [notice] : []))
     this.noticeSlot.hidden = notice === null
 
@@ -248,6 +326,8 @@ export class CodesWorkspace {
         busy: this.busy,
         locale: this.locale,
         batches: this.batches,
+        loadState: this.loadState,
+        loadError: this.loadError === null ? null : this.formatFailure(this.loadError),
         details: this.details,
         toggle: id => {
           if (this.details?.batchId === id) {
@@ -259,9 +339,10 @@ export class CodesWorkspace {
         moreCodes: () => {
           if (this.details) this.loadDetails(this.details.batchId, this.details.page.nextCursor)
         },
-        revoke: target => this.revoke(target),
+        retry: () => this.refresh(),
+        revoke: request => this.revoke(request),
       }),
     )
-    this.notify()
+    this.notifyChromeIfChanged()
   }
 }

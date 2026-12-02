@@ -14,7 +14,7 @@
 
 .code-form {
   display: grid;
-  grid-template-columns: 1.3fr 1fr 1fr;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr);
   gap: 1rem;
   align-items: end;
 }
@@ -46,12 +46,25 @@
 .code-feedback.is-copied { color: var(--success-ink); }
 .code-feedback.is-error { color: var(--error-ink); }
 .code-done { margin-inline-start: auto; }
+.dialog-preview-meta { font-size: 0.8rem; color: var(--muted); }
+.dialog-warning { margin-top: 0.9rem; font-size: 0.9rem; color: var(--ink); }
+.dialog-error-slot:not(:empty) { margin-top: 0.85rem; }
+.revoke-code-id { display: inline-flex; align-items: baseline; gap: 0.5rem; }
 
 @media (max-width: 44rem) {
   .code-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .code-form label:first-child, .code-form label:nth-child(n+4), .code-form button { grid-column: 1 / -1; }
   .code-form button { justify-self: stretch; }
-  .code-row { display: grid; grid-template-columns: auto 1fr; }
+  .code-row {
+    display: grid;
+    grid-template-columns: minmax(2.5rem, auto) minmax(0, 1fr) auto;
+    align-items: center;
+    row-gap: 0.35rem;
+  }
+  .code-row > small { grid-column: 1; grid-row: 1; }
+  .code-row > code { grid-column: 2 / -1; grid-row: 1; margin-inline-end: 0; }
+  .code-usage { grid-column: 1 / 3; grid-row: 2; color: var(--muted); }
+  .code-row-action { grid-column: 3; grid-row: 2; justify-self: end; }
   .code-actions > span:first-child { flex-basis: 100%; }
   .workspace-nav a { padding-inline: 0.48rem; }
 }
