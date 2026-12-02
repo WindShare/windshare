@@ -52,6 +52,35 @@ func TestABIValuesAndHostOwnership(t *testing.T) {
 	}
 }
 
+func TestStartHostValidatesCompiledSuperShareOrigin(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("WINDSHARE_CONFIG_FILE", filepath.Join(t.TempDir(), "config.json"))
+	previousNetwork := loadNetwork
+	previousOrigin := superShareOrigin
+	t.Cleanup(func() {
+		loadNetwork = previousNetwork
+		superShareOrigin = previousOrigin
+	})
+	loadNetwork = func() (*networkconfig.Config, error) { return nil, nil }
+
+	// Keep startup fail-fast for invalid compiled-in origins so packaging checks
+	// reject misbuilt binaries even when callers bypass Cargo's build script.
+	superShareOrigin = "https://donate.ourworld.top/v1/supershare/redeem"
+	if failed := startHost(); failed.Error == "" || failed.Handle != 0 || failed.Endpoint != nil {
+		t.Fatalf("invalid compiled origin = %+v", failed)
+	}
+
+	superShareOrigin = ""
+	disabled := startHost()
+	if disabled.Error != "" || disabled.Handle == 0 || disabled.Endpoint == nil {
+		t.Fatalf("empty origin should disable redemption cleanly: %+v", disabled)
+	}
+	if stopped := stopHost(disabled.Handle); stopped.Error != "" {
+		t.Fatal(stopped.Error)
+	}
+}
+
 func TestDefaultBuiltInNetworkLoadsReleaseManifest(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.json")
 	t.Setenv("WINDSHARE_CONFIG_FILE", configPath)

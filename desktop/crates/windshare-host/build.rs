@@ -1,4 +1,59 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const SUPERSHARE_ORIGIN_ENV: &str = "WINDSHARE_SUPERSHARE_ORIGIN";
+
+fn resolve_supershare_origin(root: &Path) -> Option<String> {
+    let raw = env::var_os(SUPERSHARE_ORIGIN_ENV)?;
+    let origin = raw
+        .into_string()
+        .unwrap_or_else(|_| panic!("{SUPERSHARE_ORIGIN_ENV} must be valid UTF-8"));
+    if origin.is_empty() {
+        return Some(origin);
+    }
+    assert!(
+        !origin.contains('\0'),
+        "Invalid {SUPERSHARE_ORIGIN_ENV}: must not contain NUL bytes"
+    );
+    Some(validate_supershare_origin(root, &origin))
+}
+
+fn validate_supershare_origin(root: &Path, raw: &str) -> String {
+    // Delegate validation to Go's engine/supershare parser so build-time checks
+    // stay strictly aligned with runtime origin rules (including IDNA and IPv6)
+    // without adding Rust build-dependencies or duplicating URL logic.
+    let output = Command::new("go")
+        .current_dir(root)
+        .env("GOWORK", "off")
+        .env("GOTOOLCHAIN", "local")
+        .env("CGO_ENABLED", "0")
+        .env_remove("GOFLAGS")
+        .args(["run", "./cmd/windshare-host/internal/origincheck"])
+        .arg(raw)
+        .output()
+        .expect("Install Go to validate WINDSHARE_SUPERSHARE_ORIGIN");
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        panic!(
+            "Invalid {SUPERSHARE_ORIGIN_ENV} ({raw:?}): {detail}. \
+             Use an HTTPS origin such as \"https://donate.ourworld.top\", or empty \"\" to disable."
+        );
+    }
+    let canonical = String::from_utf8(output.stdout)
+        .expect("SuperShare origin validator emitted non-UTF-8 output");
+    let canonical = canonical.trim_end_matches(['\r', '\n']);
+    assert!(
+        !canonical.is_empty()
+            && !canonical.contains(char::is_whitespace)
+            && !canonical.contains(['\'', '"']),
+        "Unexpected canonical {SUPERSHARE_ORIGIN_ENV}: {canonical:?}"
+    );
+    canonical.to_owned()
+}
 
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
@@ -38,18 +93,14 @@ fn main() {
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("build output"));
     let library = output.join(name);
-    println!("cargo:rerun-if-env-changed=WINDSHARE_SUPERSHARE_URL");
+    println!("cargo:rerun-if-env-changed={SUPERSHARE_ORIGIN_ENV}");
     let mut go = Command::new("go");
     go.current_dir(root)
         .env("GOWORK", "off")
         .env("GOTOOLCHAIN", "local")
         .env("CGO_ENABLED", "1")
         .args(["build", "-trimpath", "-buildmode=c-shared"]);
-    if let Ok(origin) = env::var("WINDSHARE_SUPERSHARE_URL") {
-        assert!(
-            !origin.contains(char::is_whitespace) && !origin.contains(['\'', '"']),
-            "Invalid SuperShare origin"
-        );
+    if let Some(origin) = resolve_supershare_origin(root) {
         go.arg(format!("-ldflags=-X=main.superShareOrigin={origin}"));
     }
     let status = go

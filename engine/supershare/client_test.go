@@ -17,9 +17,45 @@ type transport func(*http.Request) (*http.Response, error)
 func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestServiceOrigin(t *testing.T) {
-	for _, raw := range []string{"http://example.com", "https:///bad", "https://example.com/sub", "https://a:b@example.com", "https://example.com?", "https://example.com#", "https:opaque", "https://example.com:99999"} {
+	for _, raw := range []string{
+		"http://example.com",
+		"http://127.0.0.1:8787",
+		"donate.ourworld.top",
+		"https://donate.ourworld.top/v1/supershare/redeem",
+		"https:///bad",
+		"https://example.com/sub",
+		"https://a:b@example.com",
+		"https://example.com?",
+		"https://example.com#",
+		"https:opaque",
+		"https://example.com:99999",
+		"https://example.com:0",
+		"https://example.com:",
+		"https://example.com\n",
+		"https://example.com\x07",
+		" ",
+		"-h",
+	} {
+		if _, err := ParseOrigin(raw); err == nil {
+			t.Errorf("ParseOrigin accepted %q", raw)
+		}
 		if _, err := NewClient(raw, nil); err == nil {
-			t.Errorf("accepted %q", raw)
+			t.Errorf("NewClient accepted %q", raw)
+		}
+	}
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"", ""},
+		{"https://donate.ourworld.top", "https://donate.ourworld.top"},
+		{"HTTPS://DONATE.ourworld.top:443/", "https://donate.ourworld.top"},
+		{"https://[::1]:8443/", "https://[::1]:8443"},
+		{"https://例子.测试/", "https://xn--fsqu00a.xn--0zwm56d"},
+	} {
+		got, err := ParseOrigin(tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("ParseOrigin(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
 		}
 	}
 	disabled, err := NewClient("", nil)

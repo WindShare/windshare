@@ -41,18 +41,31 @@ type Client struct {
 	http     *http.Client
 }
 
-// Empty release configuration disables redemption without affecting other desktop operations.
-func NewClient(origin string, transport http.RoundTripper) (*Client, error) {
+// ParseOrigin validates a SuperShare service origin and returns its canonical
+// ASCII HTTPS origin, or an empty string when redemption is disabled.
+func ParseOrigin(origin string) (string, error) {
 	if origin == "" {
-		return &Client{}, nil
+		return "", nil
 	}
 	u, err := url.Parse(origin)
 	if err != nil || u.Scheme != "https" || u.User != nil || (u.EscapedPath() != "" && u.EscapedPath() != "/") || strings.ContainsAny(origin, "?#") {
-		return nil, errors.New("SuperShare service must be an HTTPS origin")
+		return "", errors.New("SuperShare service must be an HTTPS origin")
 	}
 	base, err := urlhost.Origin(u)
 	if err != nil {
-		return nil, errors.New("invalid SuperShare service origin")
+		return "", errors.New("invalid SuperShare service origin")
+	}
+	return base, nil
+}
+
+// Empty release configuration disables redemption without affecting other desktop operations.
+func NewClient(origin string, transport http.RoundTripper) (*Client, error) {
+	base, err := ParseOrigin(origin)
+	if err != nil {
+		return nil, err
+	}
+	if base == "" {
+		return &Client{}, nil
 	}
 	// A redirect can forward the bearer code and its replay key to a different service.
 	return &Client{endpoint: base + "/v1/supershare/redeem", http: &http.Client{
