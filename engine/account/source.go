@@ -195,6 +195,26 @@ func (share *ShareAuthorization) beginOfficialUse() {
 }
 
 func (source *Source) ReserveRegistrationAuthorization() serviceauthority.RegistrationAuthorization {
+	return source.reserveRegistrationAuthorization(false)
+}
+
+// ReserveRecoveryAuthorization reserves authorization for a relay that already
+// admitted this share (generation > 0). Live relays remain the source of truth
+// for anonymous recovery so a cached negative descriptor cannot kill a live route.
+func (source *Source) ReserveRecoveryAuthorization() serviceauthority.RegistrationAuthorization {
+	return source.reserveRegistrationAuthorization(true)
+}
+
+// InvalidateAnonymous evicts a stale cached anonymous permission after a live
+// relay rejects anonymous admission during startup.
+func (source *Source) InvalidateAnonymous() {
+	if source == nil || source.share == nil || source.share.service == nil {
+		return
+	}
+	source.share.service.nodes.invalidateAnonymous(source.address)
+}
+
+func (source *Source) reserveRegistrationAuthorization(recovering bool) serviceauthority.RegistrationAuthorization {
 	if source == nil {
 		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady}
 	}
@@ -213,14 +233,15 @@ func (source *Source) ReserveRegistrationAuthorization() serviceauthority.Regist
 	case attributionClosed:
 		return deniedAuthorization("share authorization is closed")
 	case attributionAnonymous:
-		if service.nodes.policy(source.address, node) == nodeAnonymousDisallowed {
+		if !recovering && service.nodes.policy(source.address, node) == nodeAnonymousDisallowed {
 			return serviceauthority.RegistrationAuthorization{
 				State: serviceauthority.AdmissionAnonymousDisallowed,
 				Cause: errors.New("relay does not allow anonymous shares"),
 			}
 		}
-		// The relay enforces its current anonymous policy. A stale or uncached
-		// discovery result need not hold up recovery once the share is already anonymous.
+		// The relay enforces its current anonymous policy. Once a relay has already
+		// admitted this share (recovering) or when policy is uncached, let the live
+		// relay decide instead of blocking on local cache.
 		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Anonymous: true}
 	}
 	if share.loading != nil {

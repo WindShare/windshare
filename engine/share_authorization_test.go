@@ -122,7 +122,7 @@ func TestShareSnapshotTerminalAttributesOfficialAuthorizationAfterStandbyFallbac
 	}
 }
 
-func TestIsAnonymousShareDisallowed(t *testing.T) {
+func TestDescribeFailureRanksAuthorizationErrorsDeterministically(t *testing.T) {
 	anon := &relayset.RegistrationFailure{
 		URL:   "https://cn1.example",
 		Cause: &relayset.AuthorizationError{State: relayset.AuthorizationAnonymousDisallowed},
@@ -131,16 +131,20 @@ func TestIsAnonymousShareDisallowed(t *testing.T) {
 		URL:   "https://eu1.example",
 		Cause: &relayset.AuthorizationError{State: relayset.AuthorizationDenied},
 	}
-	if IsAnonymousShareDisallowed(nil) || IsAnonymousShareDisallowed(errors.New("boom")) || IsAnonymousShareDisallowed(denied) {
-		t.Fatal("non-anonymous-disallowed errors matched IsAnonymousShareDisallowed")
+	transient := &relayset.RegistrationFailure{
+		URL:   "https://us1.example",
+		Cause: &relayset.AuthorizationError{State: relayset.AuthorizationTemporaryFailure},
 	}
-	if !IsAnonymousShareDisallowed(anon) {
-		t.Fatal("wrapped AuthorizationAnonymousDisallowed did not match")
+	if f, ok := DescribeFailure(anon); !ok || f.Code != FailureRelayAnonymousDisallowed {
+		t.Fatalf("anon = (%+v, %v), want FailureRelayAnonymousDisallowed", f, ok)
 	}
-	if !IsAnonymousShareDisallowed(errors.Join(errors.New("other"), anon)) {
-		t.Fatal("joined AuthorizationAnonymousDisallowed did not match")
+	if f, ok := DescribeFailure(errors.Join(transient, anon)); !ok || f.Code != FailureRelayAnonymousDisallowed {
+		t.Fatalf("transient+anon = (%+v, %v), want FailureRelayAnonymousDisallowed", f, ok)
 	}
-	if IsAnonymousShareDisallowed(errors.Join(anon, denied)) {
-		t.Fatal("explicit account denial was masked by anonymous_disallowed")
+	if f, ok := DescribeFailure(errors.Join(anon, denied)); !ok || f.Code != FailureRelayAccessDenied {
+		t.Fatalf("anon+denied = (%+v, %v), want FailureRelayAccessDenied", f, ok)
+	}
+	if f, ok := DescribeFailure(errors.Join(denied, anon)); !ok || f.Code != FailureRelayAccessDenied {
+		t.Fatalf("denied+anon = (%+v, %v), want FailureRelayAccessDenied", f, ok)
 	}
 }

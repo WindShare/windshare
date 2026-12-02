@@ -108,13 +108,6 @@ func formatRelayAuthorization(event engine.RelayAuthorization, symbols Symbols) 
 }
 
 func formatRelayRecovery(event engine.RelayRecovery, symbols Symbols) terminalcanvas.Line {
-	if event.AnonymousRejected {
-		target := "relay"
-		if event.Origin.Valid() {
-			target = event.Origin.HostPort()
-		}
-		return statusLine(symbols.Relay, "Skipping "+target+": anonymous registration was rejected.", terminalcanvas.StyleDefault)
-	}
 	if event.Failure != nil && event.Failure.Code == engine.FailureRelayStopped {
 		return statusLine(symbols.Warning, failureReason(*event.Failure), terminalcanvas.StyleWarning)
 	}

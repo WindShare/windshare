@@ -47,6 +47,7 @@ const (
 	FailureRelayNotFound                 FailureCode = "relay_not_found"
 	FailureRelayStopped                  FailureCode = "relay_stopped"
 	FailureRelayAccessDenied             FailureCode = "relay_access_denied"
+	FailureRelayAnonymousDisallowed      FailureCode = "relay_anonymous_disallowed"
 	FailureRelayRouteNotFound            FailureCode = "relay_route_not_found"
 	FailureShareNotReady                 FailureCode = "share_not_ready"
 	FailureShareStopped                  FailureCode = "share_stopped"
@@ -245,10 +246,8 @@ func classifyTransportError(cause error) (Failure, bool) {
 			return f, true
 		}
 	}
-	if authErr, ok := errors.AsType[*relayset.AuthorizationError](cause); ok && authErr != nil {
-		if f, known := classifyAuthorizationState(authErr.State); known {
-			return f, true
-		}
+	if f, ok := classifyAuthorizationErrors(cause); ok {
+		return f, true
 	}
 	if blocked, ok := errors.AsType[*networkdirectory.UnavailableError](cause); ok && blocked != nil {
 		return Failure{Code: FailureNetworkUnavailable}, true
@@ -385,15 +384,42 @@ func classifyRelayError(relayErr *relayv2.RelayError) (Failure, bool) {
 	return f, true
 }
 
-func classifyAuthorizationState(state relayset.AuthorizationState) (Failure, bool) {
+func classifyAuthorizationErrors(cause error) (Failure, bool) {
+	var best Failure
+	var bestRank int
+	collectAuthorizationFailure(cause, &best, &bestRank)
+	return best, bestRank > 0
+}
+
+//nolint:errorlint // Walk every joined branch so explicit account denials always outrank anonymous-disallowed or transient waits regardless of join order.
+func collectAuthorizationFailure(err error, best *Failure, bestRank *int) {
+	if authErr, ok := err.(*relayset.AuthorizationError); ok && authErr != nil {
+		if f, rank := rankAuthorizationState(authErr.State); rank > *bestRank {
+			*best, *bestRank = f, rank
+		}
+		return
+	}
+	switch failure := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, cause := range failure.Unwrap() {
+			collectAuthorizationFailure(cause, best, bestRank)
+		}
+	case interface{ Unwrap() error }:
+		collectAuthorizationFailure(failure.Unwrap(), best, bestRank)
+	}
+}
+
+func rankAuthorizationState(state relayset.AuthorizationState) (Failure, int) {
 	switch state {
-	case relayset.AuthorizationDenied, relayset.AuthorizationUserActionRequired, relayset.AuthorizationAnonymousDisallowed:
-		return Failure{Code: FailureRelayAccessDenied}, true
+	case relayset.AuthorizationDenied, relayset.AuthorizationUserActionRequired:
+		return Failure{Code: FailureRelayAccessDenied}, 3
+	case relayset.AuthorizationAnonymousDisallowed:
+		return Failure{Code: FailureRelayAnonymousDisallowed}, 2
 	case relayset.AuthorizationPendingSetup, relayset.AuthorizationPendingAttribution,
 		relayset.AuthorizationExpired, relayset.AuthorizationTemporaryFailure:
-		return Failure{Code: FailureRelayUnavailable}, true
+		return Failure{Code: FailureRelayUnavailable}, 1
 	default:
-		return Failure{}, false
+		return Failure{}, 0
 	}
 }
 

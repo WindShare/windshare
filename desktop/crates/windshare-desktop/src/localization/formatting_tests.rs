@@ -121,6 +121,23 @@ fn share_error_from_failure_drops_empty_paths() {
         ShareError::from_failure(&empty_collision),
         ShareError::Message("collision fallback".into())
     );
+
+    let anon_disallowed = Failure {
+        code: "startup_failed".into(),
+        message: "raw fallback".into(),
+        engine_code: Some("relay_anonymous_disallowed".into()),
+        source_path: None,
+        selection_collision: None,
+        config_failure: None,
+    };
+    let parsed = ShareError::from_failure(&anon_disallowed);
+    assert_eq!(parsed, ShareError::RelayAnonymousDisallowed);
+    assert!(Language::English.share_error(&parsed).contains("anonymous"));
+    assert!(
+        Language::SimplifiedChinese
+            .share_error(&parsed)
+            .contains("匿名")
+    );
 }
 
 #[test]

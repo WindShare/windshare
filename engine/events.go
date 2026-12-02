@@ -160,7 +160,6 @@ type RelayRecovery struct {
 	Slow              bool
 	Resume            bool
 	Terminal          bool
-	AnonymousRejected bool
 	NextDelay         time.Duration
 	ProtocolSessionID [16]byte
 }
@@ -174,9 +173,6 @@ func (e RelayRecovery) DiagnosticRecord() diagnostics.Record {
 		"resume_registration":   diagnostics.Bool(e.Resume),
 		"terminal":              diagnostics.Bool(e.Terminal),
 		"next_delay_ms":         diagnostics.Millis(e.NextDelay),
-	}
-	if e.AnonymousRejected {
-		details["anonymous_rejected"] = diagnostics.Bool(true)
 	}
 	if e.WaitReason != "" {
 		details["wait_reason"] = diagnostics.Text(string(e.WaitReason))
@@ -581,11 +577,11 @@ func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 			return nil, false
 		}
 		var failure *Failure
-		// An anonymous-share exclusion is a route compatibility disposition rather
-		// than an authorization failure; leave Failure unset on the per-route event
-		// while aggregate startup errors still classify FailureRelayAccessDenied if
-		// no other route succeeds.
-		if attempt.Terminal && attempt.Authorization != relayset.AuthorizationAnonymousDisallowed {
+		// A startup anonymous-share exclusion (generation == 0) is a route
+		// compatibility disposition rather than a per-route failure; leave Failure
+		// unset on the event while aggregate startup errors still classify
+		// FailureRelayAnonymousDisallowed if no other route succeeds.
+		if attempt.Terminal && (attempt.Authorization != relayset.AuthorizationAnonymousDisallowed || attempt.Generation > 0) {
 			f, _ := DescribeFailure(attempt.Failure)
 			if !f.Valid() {
 				f = Failure{Code: FailureUnexpected}
@@ -595,6 +591,7 @@ func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 		return RelayAuthorization{
 			Origin:        origin,
 			Attempt:       attempt.Number,
+			Generation:    attempt.Generation,
 			State:         attempt.Authorization,
 			Terminal:      attempt.Terminal,
 			Failure:       failure,
@@ -615,13 +612,7 @@ func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 		return nil, false
 	}
 	var failure *Failure
-	var anonymousRejected bool
 	if state == RelayRecoveryFailed {
-		if authErr, ok := errors.AsType[*relayset.AuthorizationError](attempt.Failure); ok &&
-			attempt.Generation == 0 && attempt.Terminal &&
-			authErr.State == relayset.AuthorizationAnonymousDisallowed {
-			anonymousRejected = true
-		}
 		f, _ := DescribeFailure(attempt.Failure)
 		// A previously usable route remains eligible for recovery; treat a
 		// non-terminal 404 as transient unavailability rather than a route config error.
@@ -634,17 +625,16 @@ func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 		failure = &f
 	}
 	return RelayRecovery{
-		Origin:            origin,
-		Attempt:           attempt.Number,
-		State:             state,
-		Failure:           failure,
-		ShareInstance:     attempt.ShareInstance,
-		Generation:        attempt.Generation,
-		Slow:              attempt.Slow,
-		Resume:            attempt.Resume,
-		Terminal:          attempt.Terminal,
-		AnonymousRejected: anonymousRejected,
-		NextDelay:         attempt.NextDelay,
+		Origin:        origin,
+		Attempt:       attempt.Number,
+		State:         state,
+		Failure:       failure,
+		ShareInstance: attempt.ShareInstance,
+		Generation:    attempt.Generation,
+		Slow:          attempt.Slow,
+		Resume:        attempt.Resume,
+		Terminal:      attempt.Terminal,
+		NextDelay:     attempt.NextDelay,
 	}, true
 }
 

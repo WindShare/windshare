@@ -112,6 +112,7 @@ pub enum ShareError {
         first_path: String,
         second_path: String,
     },
+    RelayAnonymousDisallowed,
     Config(windshare_host::ConfigFailure),
     Message(String),
 }
@@ -160,6 +161,7 @@ impl ShareError {
                         second_path: collision.second_path.clone(),
                     },
                 ),
+            Some("relay_anonymous_disallowed") => Self::RelayAnonymousDisallowed,
             _ => Self::Message(failure.message.clone()),
         }
     }

@@ -42,6 +42,7 @@ type nodePolicyCache struct {
 	mu          sync.Mutex
 	policies    map[string]nodeState
 	pollers     map[string]*nodePoller
+	inFlight    map[string]chan struct{}
 }
 
 func newNodePolicyCache(
@@ -63,6 +64,7 @@ func newNodePolicyCache(
 		diagnostics: sink,
 		policies:    make(map[string]nodeState),
 		pollers:     make(map[string]*nodePoller),
+		inFlight:    make(map[string]chan struct{}),
 	}
 }
 
@@ -147,6 +149,17 @@ func (cache *nodePolicyCache) permitsAnonymous(address string, node Node) bool {
 	return cache.policy(address, node) == nodeAnonymousPermitted
 }
 
+// invalidateAnonymous evicts a stale positive anonymous policy after a live
+// relay rejects anonymous admission, so subsequent shares rediscover instead
+// of repeating failed anonymous dials until descriptor expiry.
+func (cache *nodePolicyCache) invalidateAnonymous(address string) {
+	cache.mu.Lock()
+	if state, ok := cache.policies[address]; ok && state.publicRelay == serviceauthority.RelayAnonymous {
+		delete(cache.policies, address)
+	}
+	cache.mu.Unlock()
+}
+
 func (cache *nodePolicyCache) pruneExpiredPoliciesLocked(now time.Time) {
 	for address, policy := range cache.policies {
 		if !policy.expires.After(now) {
@@ -203,8 +216,14 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 		cache.mu.Unlock()
 		return
 	}
+	done, acquired := cache.beginDiscover(ctx, address, poller, node)
+	if !acquired {
+		return
+	}
+	defer cache.endDiscover(address, done)
 	// Let an already-started discovery finish warming the signed policy cache
-	// even if attribution commits mid-flight; Service.Close still cancels it via cache.ctx.
+	// even if attribution commits mid-flight; Service.Close still cancels it via
+	// cache.ctx, while beginDiscover prevents overlapping fetches for the same node.
 	descriptor, err := cache.discover(cache.ctx, address, node.Key)
 	if err != nil {
 		return
@@ -212,8 +231,7 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 	changed := false
 	permits := false
 	cache.mu.Lock()
-	active := cache.pollers[address] == poller && ctx.Err() == nil
-	if cache.ctx.Err() == nil && (active || cache.pollers[address] == nil) {
+	if cache.ctx.Err() == nil {
 		now := cache.now()
 		before := cache.policies[address].permits(node.Key, now)
 		next := nodeState{
@@ -232,7 +250,7 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 		} else {
 			delete(cache.policies, address)
 		}
-		changed = active && before != permits
+		changed = cache.pollers[address] != nil && before != permits
 	}
 	cache.mu.Unlock()
 	// Notify after releasing cache.mu to preserve Service.mu -> nodePolicyCache.mu order.
@@ -249,6 +267,41 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 			cache.onChange()
 		}
 	}
+}
+
+func (cache *nodePolicyCache) beginDiscover(ctx context.Context, address string, poller *nodePoller, node Node) (chan struct{}, bool) {
+	for {
+		cache.mu.Lock()
+		if cache.pollers[address] != poller || ctx.Err() != nil {
+			cache.mu.Unlock()
+			return nil, false
+		}
+		wait := cache.inFlight[address]
+		if wait == nil {
+			done := make(chan struct{})
+			cache.inFlight[address] = done
+			cache.mu.Unlock()
+			return done, true
+		}
+		cache.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-wait:
+		}
+		if cache.policy(address, node) != nodeAnonymousUnknown {
+			return nil, false
+		}
+	}
+}
+
+func (cache *nodePolicyCache) endDiscover(address string, done chan struct{}) {
+	cache.mu.Lock()
+	if cache.inFlight[address] == done {
+		delete(cache.inFlight, address)
+	}
+	close(done)
+	cache.mu.Unlock()
 }
 
 func (cache *nodePolicyCache) discover(ctx context.Context, address string, key [32]byte) (serviceauthority.Descriptor, error) {

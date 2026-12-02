@@ -129,10 +129,6 @@ func rendererEvents(t *testing.T) []visibilityExpectation {
 		{"relay recovering", func(r *Renderer) {
 			r.RenderRelayRecovery(engine.RelayRecovery{Origin: origin, Attempt: 1, State: engine.RelayRecoveryStarted})
 		}, false, true, false, false},
-		{"relay recovery anonymous rejected", func(r *Renderer) {
-			denied := engine.Failure{Code: engine.FailureRelayAccessDenied}
-			r.RenderRelayRecovery(engine.RelayRecovery{Origin: origin, Attempt: 1, State: engine.RelayRecoveryFailed, Terminal: true, AnonymousRejected: true, Failure: &denied})
-		}, false, true, false, false},
 		{"content path", func(r *Renderer) { r.RenderContentPath(engine.ContentPathDirect) }, true, false, false, false},
 		{"fallback", func(r *Renderer) {
 			r.RenderFallback(engine.Fallback{From: engine.TransportWebRTC, To: engine.TransportRelay, Failure: engine.Failure{Code: engine.FailureDirectUnavailable}})

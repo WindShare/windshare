@@ -314,11 +314,21 @@ func (lifecycle *SenderLifecycle) anonymousAccessDenied(event *Attempt, authoriz
 	if lifecycle.generation != 0 || !authorization.Anonymous || !isRelayAccessDenied(dialErr) {
 		return nil
 	}
+	if invalidator, ok := lifecycle.config.Candidate.Authorization.(anonymousPolicyInvalidator); ok {
+		invalidator.InvalidateAnonymous()
+	}
 	authErr := &AuthorizationError{State: AuthorizationAnonymousDisallowed, Cause: dialErr}
-	// Close the in-progress dial attempt on AttemptFailed so AttemptStarted
-	// pairs cleanly in traces instead of jumping tracks to AttemptAuthorization.
-	event.State, event.Failure, event.Terminal = AttemptFailed, authErr, true
-	lifecycle.observeRecoveryAttempt(*event)
+	// Report startup anonymous exclusion uniformly on AttemptAuthorization so
+	// pre-dial cache hits and post-dial rejections share one event and trace semantics.
+	lifecycle.observeRecoveryAttempt(Attempt{
+		ShareInstance: lifecycle.config.Fresh.ShareInstance,
+		Number:        event.Number,
+		State:         AttemptAuthorization,
+		Generation:    lifecycle.generation,
+		Authorization: AuthorizationAnonymousDisallowed,
+		Failure:       authErr,
+		Terminal:      true,
+	})
 	lifecycle.setTerminalError(authErr)
 	return authErr
 }

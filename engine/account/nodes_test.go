@@ -697,5 +697,81 @@ func TestInFlightNodeDiscoveryWarmsPolicyCacheAfterAttributionCommit(t *testing.
 		if got := cnSecond.ReserveRegistrationAuthorization(); got.State != serviceauthority.AdmissionAnonymousDisallowed {
 			t.Fatalf("cn1 second auth = %+v, want anonymous_disallowed", got)
 		}
+		// Post-publication recovery bypasses the cached negative policy so live relays stay authoritative.
+		if got := cnSecond.ReserveRecoveryAuthorization(); got.State != serviceauthority.AdmissionReady || !got.Anonymous {
+			t.Fatalf("cn1 recovery auth = %+v, want ready anonymous", got)
+		}
+		// Invalidating a stale positive anonymous entry evicts eu1 while keeping cn1's account-only cache intact.
+		euSecond.InvalidateAnonymous()
+		cnSecond.InvalidateAnonymous()
+		if got := service.nodes.policy(euURL, Node{Key: euKey}); got != nodeAnonymousUnknown {
+			t.Fatalf("eu1 policy after InvalidateAnonymous = %v, want unknown", got)
+		}
+		if got := service.nodes.policy(cnURL, Node{Key: cnKey}); got != nodeAnonymousDisallowed {
+			t.Fatalf("cn1 policy after InvalidateAnonymous = %v, want nodeAnonymousDisallowed", got)
+		}
+	})
+}
+
+func TestNodePolicyCacheDeduplicatesOverlappingInFlightDiscovery(t *testing.T) {
+	cnPub, cnPriv, err := ed25519.GenerateKey(strings.NewReader(strings.Repeat("d", 64)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cnKey [32]byte
+	copy(cnKey[:], cnPub)
+
+	synctest.Test(t, func(t *testing.T) {
+		const cnURL = "https://cn1.example"
+		config, _ := accountFixture(t)
+		start := time.Now()
+		base := config.Now()
+		config.Now = func() time.Time { return base.Add(time.Since(start)) }
+		config.Store = &MemoryStore{}
+		config.ResolveNode = func(address string) (Node, bool) {
+			if address == cnURL {
+				return Node{Key: cnKey}, true
+			}
+			return Node{}, false
+		}
+		releaseCN := make(chan struct{})
+		var cnDiscoveries atomic.Int32
+		config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path != "/.well-known/windshare" {
+				return accountReply(t, http.StatusTooManyRequests, fault{
+					Kind: "rate_limited", RetryAfter: maxRateLimitSeconds,
+				}), nil
+			}
+			cnDiscoveries.Add(1)
+			select {
+			case <-releaseCN:
+			case <-request.Context().Done():
+				return nil, request.Context().Err()
+			}
+			body := signTestNodeDescriptor(t, cnPub, cnPriv, "wss://cn1.example/v2/ws", serviceauthority.RelayAuthenticated, config.Now())
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+		})
+		service := testService(t, config)
+
+		first := service.NewShareAuthorization(t.Context())
+		first.Source(cnURL).ReserveRegistrationAuthorization()
+		synctest.Wait()
+		// Close first share while its discovery is still in flight, then start a second share immediately.
+		first.Close()
+		second := service.NewShareAuthorization(t.Context())
+		defer second.Close()
+		second.Source(cnURL).ReserveRegistrationAuthorization()
+		synctest.Wait()
+		if got := cnDiscoveries.Load(); got != 1 {
+			t.Fatalf("overlapping discoveries = %d, want 1", got)
+		}
+		close(releaseCN)
+		synctest.Wait()
+		if got := cnDiscoveries.Load(); got != 1 {
+			t.Fatalf("discoveries after singleflight completion = %d, want 1", got)
+		}
+		if got := service.nodes.policy(cnURL, Node{Key: cnKey}); got != nodeAnonymousDisallowed {
+			t.Fatalf("cn1 cached policy = %v, want nodeAnonymousDisallowed", got)
+		}
 	})
 }

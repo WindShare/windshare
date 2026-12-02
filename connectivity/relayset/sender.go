@@ -52,6 +52,7 @@ type Sender struct {
 	startup               *startupFallback
 	cancelRoute           map[string]context.CancelFunc
 	stopping              bool
+	frozen                bool
 	observer              func(SenderStatus)
 	everReady             bool
 	firstReady            string
@@ -168,8 +169,12 @@ func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 }
 
 func (s *Sender) recordRegistrationFailureLocked(url string, err error) func() {
-	s.registrationErrors = append(s.registrationErrors, &RegistrationFailure{URL: url, Cause: err})
-	return s.transitionRegistrationLocked(url, routeRegistration{terminal: true}, isShareIncompatibleRouteError(err))
+	shareIncompatible := isShareIncompatibleRouteError(err)
+	notifyFallback, retired := s.transitionRegistrationLocked(url, routeRegistration{terminal: true}, shareIncompatible)
+	if !retired {
+		s.registrationErrors = append(s.registrationErrors, &RegistrationFailure{URL: url, Cause: err})
+	}
+	return notifyFallback
 }
 
 func (s *Sender) finishPendingLocked() {
@@ -231,6 +236,7 @@ func (s *Sender) Registrations() SenderRegistrations {
 func (s *Sender) FreezeRegistrations(keep func(string) bool) SenderRegistrations {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.frozen = true
 	var retired bool
 	if keep != nil {
 		for url, registration := range s.routes {

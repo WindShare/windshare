@@ -14,6 +14,14 @@ type AuthorizationSource interface {
 	ReserveRegistrationAuthorization() Authorization
 }
 
+type recoveryAuthorizationSource interface {
+	ReserveRecoveryAuthorization() Authorization
+}
+
+type anonymousPolicyInvalidator interface {
+	InvalidateAnonymous()
+}
+
 type AuthorizationState = serviceauthority.AdmissionState
 type Authorization = serviceauthority.RegistrationAuthorization
 
@@ -72,9 +80,14 @@ func validBearer(token string) bool {
 	return true
 }
 
-func (candidate Candidate) reserveAuthorization() Authorization {
+func (candidate Candidate) reserveAuthorization(recovering bool) Authorization {
 	if candidate.Authorization == nil {
 		return StaticKey("").ReserveRegistrationAuthorization()
+	}
+	if recovering {
+		if source, ok := candidate.Authorization.(recoveryAuthorizationSource); ok {
+			return source.ReserveRecoveryAuthorization()
+		}
 	}
 	return candidate.Authorization.ReserveRegistrationAuthorization()
 }
@@ -87,7 +100,7 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 			return permit, Authorization{}, err
 		}
 		// A candidate can wait for a slot longer than a ticket is valid.
-		authorization := lifecycle.config.Candidate.reserveAuthorization()
+		authorization := lifecycle.config.Candidate.reserveAuthorization(lifecycle.generation > 0)
 		if authorization.State == AuthorizationReady && validBearer(authorization.Bearer) {
 			if announced != 0 {
 				lifecycle.showAuthorizationWait(RegistrationPending)
@@ -113,20 +126,6 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 }
 
 func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, authorization Authorization) {
-	if authorization.State == AuthorizationAnonymousDisallowed && lifecycle.generation > 0 {
-		// Once this relay already admitted the share, a cached policy switch to
-		// account-only is a terminal recovery failure rather than a quiet startup skip.
-		authErr := &AuthorizationError{State: authorization.State, Cause: authorization.Cause}
-		lifecycle.observeRecoveryAttempt(Attempt{
-			ShareInstance: lifecycle.config.Fresh.ShareInstance,
-			Number:        attempt,
-			State:         AttemptFailed,
-			Generation:    lifecycle.generation,
-			Failure:       authErr,
-			Terminal:      true,
-		})
-		return
-	}
 	if authorization.State != AuthorizationAnonymousDisallowed {
 		state := RegistrationWaitingAuthorization
 		if authorization.State == AuthorizationUserActionRequired {
@@ -135,10 +134,15 @@ func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, autho
 		lifecycle.showAuthorizationWait(state)
 	}
 	terminal := authorization.State == AuthorizationDenied || authorization.State == AuthorizationAnonymousDisallowed
-	lifecycle.observeRecoveryAttempt(Attempt{ShareInstance: lifecycle.config.Fresh.ShareInstance,
-		Number: attempt, State: AttemptAuthorization, Authorization: authorization.State,
-		Failure:  &AuthorizationError{State: authorization.State, Cause: authorization.Cause},
-		Terminal: terminal})
+	lifecycle.observeRecoveryAttempt(Attempt{
+		ShareInstance: lifecycle.config.Fresh.ShareInstance,
+		Number:        attempt,
+		State:         AttemptAuthorization,
+		Generation:    lifecycle.generation,
+		Authorization: authorization.State,
+		Failure:       &AuthorizationError{State: authorization.State, Cause: authorization.Cause},
+		Terminal:      terminal,
+	})
 }
 
 func (lifecycle *SenderLifecycle) waitAuthorization(ctx context.Context, authorization Authorization) error {

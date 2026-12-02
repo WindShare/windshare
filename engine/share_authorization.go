@@ -11,13 +11,14 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
-// RelayAuthorization reports an official relay's admission wait before dialing
-// or its startup exclusion when it cannot join an anonymous share. Keeping
-// admission distinct from RelayRecovery prevents startup authorization states
-// from mimicking transport reconnect recovery.
+// RelayAuthorization reports an official relay's admission wait or its startup
+// exclusion when it cannot join an anonymous share. Keeping admission distinct
+// from RelayRecovery prevents startup authorization states from mimicking
+// transport reconnect recovery.
 type RelayAuthorization struct {
 	Origin        RelayOrigin
 	Attempt       uint32
+	Generation    uint64
 	State         serviceauthority.AdmissionState
 	Terminal      bool
 	Failure       *Failure
@@ -28,10 +29,11 @@ func (RelayAuthorization) EngineEvent() {}
 
 func (e RelayAuthorization) DiagnosticRecord() diagnostics.Record {
 	fields := diagnostics.Fields{
-		"relay_origin": e.Origin.diagnosticValue(),
-		"attempt":      diagnostics.Number(float64(e.Attempt)),
-		"state":        diagnostics.Text(e.State.Name()),
-		"terminal":     diagnostics.Bool(e.Terminal),
+		"relay_origin":          e.Origin.diagnosticValue(),
+		"attempt":               diagnostics.Number(float64(e.Attempt)),
+		"connection_generation": diagnostics.Uint(e.Generation),
+		"state":                 diagnostics.Text(e.State.Name()),
+		"terminal":              diagnostics.Bool(e.Terminal),
 	}
 	if e.ShareInstance != ([16]byte{}) {
 		fields["share_instance"] = diagnostics.Identity(e.ShareInstance[:])
@@ -99,33 +101,4 @@ func registrationDenied(cause error) bool {
 		return true
 	}
 	return false
-}
-
-// IsAnonymousShareDisallowed reports whether a startup failure resulted from
-// official relays rejecting anonymous admission rather than an account denial.
-func IsAnonymousShareDisallowed(cause error) bool {
-	var anonDisallowed, denied bool
-	collectAnonymousDisallowed(cause, &anonDisallowed, &denied)
-	return anonDisallowed && !denied
-}
-
-//nolint:errorlint // Walk every joined branch so sibling registration failures do not mask each other.
-func collectAnonymousDisallowed(err error, anonDisallowed, denied *bool) {
-	if auth, ok := err.(*relayset.AuthorizationError); ok {
-		switch auth.State {
-		case relayset.AuthorizationAnonymousDisallowed:
-			*anonDisallowed = true
-		case relayset.AuthorizationDenied:
-			*denied = true
-		}
-		return
-	}
-	switch failure := err.(type) {
-	case interface{ Unwrap() []error }:
-		for _, cause := range failure.Unwrap() {
-			collectAnonymousDisallowed(cause, anonDisallowed, denied)
-		}
-	case interface{ Unwrap() error }:
-		collectAnonymousDisallowed(failure.Unwrap(), anonDisallowed, denied)
-	}
 }

@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,7 +112,7 @@ func TestRelayAuthorizationTraceLevelsAndStartupFlushOrdering(t *testing.T) {
 	}
 }
 
-func TestReportDeniedAccountDetailSurfacesSanitizedReasonOnlyOnDeniedAccess(t *testing.T) {
+func TestStartupAuthorizationDetailSurfacesSanitizedReasonOnlyOnDeniedOfficialAccess(t *testing.T) {
 	store := &account.MemoryStore{}
 	if _, err := store.Update(t.Context(), func(record account.Record) (account.Record, error) {
 		record.Denial = "abuse\x1b[2Jhold"
@@ -139,31 +138,43 @@ func TestReportDeniedAccountDetailSurfacesSanitizedReasonOnlyOnDeniedAccess(t *t
 	app := &App{Stderr: &stderr, application: eng}
 	officialAuth := &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
 	selfHostedAuth := &engine.ShareAuthorization{Kind: engine.ShareSelfHostedAuthorization, RelayURL: "https://self.example"}
-	deniedErr := &relayset.AuthorizationError{State: relayset.AuthorizationDenied}
+	deniedFailure := engine.Failure{Code: engine.FailureRelayAccessDenied}
 
-	// Non-official authorizations and non-access-denied failures must stay silent.
-	app.reportStartupAuthorizationDetail(nil, deniedErr)
-	app.reportStartupAuthorizationDetail(selfHostedAuth, deniedErr)
-	app.reportStartupAuthorizationDetail(officialAuth, errors.New("dial timeout"))
-	if stderr.Len() != 0 {
-		t.Fatalf("non-official or non-access-denied wrote %q", stderr.String())
+	// Non-official authorizations and non-access-denied failures must yield no detail.
+	if got := app.startupAuthorizationDetail(nil, deniedFailure); got != "" {
+		t.Fatalf("nil auth detail = %q, want empty", got)
+	}
+	if got := app.startupAuthorizationDetail(selfHostedAuth, deniedFailure); got != "" {
+		t.Fatalf("self-hosted auth detail = %q, want empty", got)
+	}
+	if got := app.startupAuthorizationDetail(officialAuth, engine.Failure{Code: engine.FailureRelayUnavailable}); got != "" {
+		t.Fatalf("non-access-denied detail = %q, want empty", got)
 	}
 
-	app.reportStartupAuthorizationDetail(officialAuth, deniedErr)
+	detail := app.startupAuthorizationDetail(officialAuth, deniedFailure)
+	runtime, err := app.newCommandRuntime(commandShare, observationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.StageCommandFailureWithDetail(ExitNetwork, deniedFailure, detail)
+	runtime.Close()
 	out := stderr.String()
-	if !strings.Contains(out, "Official-service access denied:") || !strings.Contains(out, "abuse") || !strings.Contains(out, "hold") {
-		t.Fatalf("denied detail = %q, want sanitized denial reason", out)
+	if !strings.Contains(out, "Error: Official-service access denied:") || !strings.Contains(out, "abuse") || !strings.Contains(out, "hold") {
+		t.Fatalf("denied output = %q, want single styled sanitized denial error", out)
 	}
 	if strings.Contains(out, "\x1b[2J") {
-		t.Fatalf("denied detail leaked raw terminal control sequence: %q", out)
+		t.Fatalf("denied output leaked raw terminal control sequence: %q", out)
+	}
+	if strings.Contains(out, "Relay access was denied.") {
+		t.Fatalf("denied output duplicated generic relay-access-denied line: %q", out)
 	}
 }
 
-func TestReportStartupAuthorizationDetailGuidesAnonymousDisallowedUsers(t *testing.T) {
-	anonErr := &relayset.AuthorizationError{State: relayset.AuthorizationAnonymousDisallowed}
+func TestStartupAuthorizationDetailGuidesAnonymousDisallowedUsers(t *testing.T) {
+	anonFailure := engine.Failure{Code: engine.FailureRelayAnonymousDisallowed}
 	officialAuth := &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
 
-	t.Run("user without account gets registration guidance", func(t *testing.T) {
+	t.Run("user without account renders canonical registration guidance through humanoutput", func(t *testing.T) {
 		eng, err := engine.New(engine.Config{
 			Network: &networkconfig.Config{
 				Authority: &account.Config{
@@ -179,9 +190,15 @@ func TestReportStartupAuthorizationDetailGuidesAnonymousDisallowedUsers(t *testi
 		defer func() { _ = eng.Close(t.Context()) }()
 		var stderr bytes.Buffer
 		app := &App{Stderr: &stderr, application: eng}
-		app.reportStartupAuthorizationDetail(officialAuth, anonErr)
-		if got := stderr.String(); !strings.Contains(got, "wind account register") {
-			t.Fatalf("no-account anonymous_disallowed detail = %q, want registration guidance", got)
+		detail := app.startupAuthorizationDetail(officialAuth, anonFailure)
+		runtime, err := app.newCommandRuntime(commandShare, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runtime.StageCommandFailureWithDetail(ExitNetwork, anonFailure, detail)
+		runtime.Close()
+		if got := stderr.String(); !strings.Contains(got, "wind account register") || strings.Count(got, "Error:") != 1 {
+			t.Fatalf("no-account anonymous_disallowed output = %q, want single registration error", got)
 		}
 	})
 
@@ -212,10 +229,16 @@ func TestReportStartupAuthorizationDetailGuidesAnonymousDisallowedUsers(t *testi
 		defer func() { _ = eng.Close(t.Context()) }()
 		var stderr bytes.Buffer
 		app := &App{Stderr: &stderr, application: eng}
-		app.reportStartupAuthorizationDetail(officialAuth, anonErr)
+		detail := app.startupAuthorizationDetail(officialAuth, anonFailure)
+		runtime, err := app.newCommandRuntime(commandShare, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runtime.StageCommandFailureWithDetail(ExitNetwork, anonFailure, detail)
+		runtime.Close()
 		got := stderr.String()
 		if !strings.Contains(got, "wind account refresh") || strings.Contains(got, "wind account register") {
-			t.Fatalf("existing-account anonymous_disallowed detail = %q, want refresh guidance without register", got)
+			t.Fatalf("existing-account anonymous_disallowed output = %q, want refresh guidance without register", got)
 		}
 	})
 }

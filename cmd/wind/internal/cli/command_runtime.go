@@ -316,6 +316,10 @@ func (runtime *commandRuntime) failToStart(cause error) int {
 }
 
 func (runtime *commandRuntime) StageCommandFailure(exit int, failure engine.Failure) {
+	runtime.StageCommandFailureWithDetail(exit, failure, "")
+}
+
+func (runtime *commandRuntime) StageCommandFailureWithDetail(exit int, failure engine.Failure, detail string) {
 	if runtime == nil {
 		return
 	}
@@ -331,7 +335,7 @@ func (runtime *commandRuntime) StageCommandFailure(exit int, failure engine.Fail
 			Failure:  failure.DiagnosticValue(),
 		},
 		renderHuman: func(h *humanoutput.Renderer) {
-			h.RenderCommandFailed(commandKind, failure)
+			h.RenderCommandFailedWithDetail(commandKind, failure, detail)
 		},
 	})
 }

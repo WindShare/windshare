@@ -1,4 +1,4 @@
-use super::Language;
+use super::{Language, Text};
 use crate::model::ShareError;
 use std::{borrow::Cow, fmt::Write as _};
 
@@ -113,6 +113,9 @@ impl Language {
                 first_path,
                 second_path,
             } => self.selection_collision_error(first_path, second_path),
+            ShareError::RelayAnonymousDisallowed => {
+                self.text(Text::RelayAnonymousDisallowed).into()
+            }
             ShareError::Config(config) => self.config_failure_error(config),
             ShareError::Message(message) => message.clone(),
         }

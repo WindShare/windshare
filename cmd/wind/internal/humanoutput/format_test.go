@@ -69,6 +69,7 @@ func TestFailureMessagesCoverClosedVocabulary(t *testing.T) {
 		engine.FailureSelectionMissing, engine.FailureSelectionCollision, engine.FailurePublication,
 		engine.FailureAccountStorageError, engine.FailureRelayRejected, engine.FailureRelayUnavailable,
 		engine.FailureRelayNotFound, engine.FailureRelayStopped, engine.FailureRelayAccessDenied,
+		engine.FailureRelayAnonymousDisallowed,
 		engine.FailureRelayRouteNotFound, engine.FailureShareNotReady, engine.FailureShareStopped, engine.FailureDirectUnavailable,
 		engine.FailureDirectPolicy, engine.FailureDirectBusy, engine.FailureDirectAdmission,
 		engine.FailureSourceUnavailable, engine.FailureSourceChanged, engine.FailureSourceMissing,

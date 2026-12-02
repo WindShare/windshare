@@ -63,29 +63,35 @@ func (s *Sender) setRegistration(url string, registration routeRegistration) {
 }
 
 func (s *Sender) setRegistrationLocked(url string, registration routeRegistration) func() {
-	return s.transitionRegistrationLocked(url, registration, false)
+	notifyFallback, _ := s.transitionRegistrationLocked(url, registration, false)
+	return notifyFallback
 }
 
-func (s *Sender) transitionRegistrationLocked(url string, registration routeRegistration, retireIfOtherViable bool) func() {
+func (s *Sender) transitionRegistrationLocked(url string, registration routeRegistration, shareIncompatible bool) (func(), bool) {
 	if current, exists := s.routes[url]; !exists || current == registration || current.terminal {
-		return nil
+		return nil, false
 	}
 	s.routes[url] = registration
 	s.everReady = s.everReady || registration.state == RegistrationAvailable
-	notifyFallback := s.advanceStartupLocked(url, registration)
-	if retireIfOtherViable {
-		// Retire a share-incompatible route only while another non-terminal route
-		// remains active (or was just promoted); keep it terminal when no viable
-		// route remains so startup fails closed accurately.
-		if _, stillSelected := s.routes[url]; stillSelected && s.hasOtherNonTerminalRouteLocked(url) {
+	notifyFallback := s.advanceStartupLocked(url, registration, !shareIncompatible)
+	retired := false
+	// Only retire a share-incompatible route before publication freezes link
+	// candidates, and only while another non-terminal route remains active (or
+	// was just promoted). Once frozen, Total stays aligned with the published
+	// link and late incompatible routes remain terminal without shrinking counts.
+	if shareIncompatible && !s.frozen {
+		if _, stillSelected := s.routes[url]; !stillSelected {
+			retired = true
+		} else if s.hasOtherNonTerminalRouteLocked(url) {
 			s.retireRouteLocked(url)
 			if s.startup != nil {
 				s.startup.dropActive(url)
 			}
+			retired = true
 		}
 	}
 	s.notifyObserverLocked()
-	return notifyFallback
+	return notifyFallback, retired
 }
 
 func (s *Sender) hasOtherNonTerminalRouteLocked(excluded string) bool {

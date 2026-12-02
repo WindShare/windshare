@@ -38,18 +38,17 @@ type Renderer struct {
 	cellWidth    terminalcanvas.CellWidthFunc
 	verbose      bool
 
-	rate                      rateWindow
-	receiveOperation          receivecontract.OperationID
-	transferJob               transfer.TransferJobID
-	hasProgressIdentity       bool
-	redirectedDiscovery       transfer.DiscoveryStatus
-	hasRedirectedDiscovery    bool
-	lastProgress              transfer.ReceiveProgressSnapshot
-	hasLastProgress           bool
-	lastSharedAuthorization   serviceauthority.AdmissionState
-	sharedAuthResetOnRecovery bool
-	connectedOrigins          map[engine.RelayOrigin]bool
-	lastAvailabilityMessage   string
+	rate                    rateWindow
+	receiveOperation        receivecontract.OperationID
+	transferJob             transfer.TransferJobID
+	hasProgressIdentity     bool
+	redirectedDiscovery     transfer.DiscoveryStatus
+	hasRedirectedDiscovery  bool
+	lastProgress            transfer.ReceiveProgressSnapshot
+	hasLastProgress         bool
+	lastStartupAuth         serviceauthority.AdmissionState
+	lastRecoveryAuth        serviceauthority.AdmissionState
+	lastAvailabilityMessage string
 }
 
 func New(config Config) (*Renderer, error) {
@@ -73,9 +72,8 @@ func (renderer *Renderer) finish(lines ...terminalcanvas.Line) {
 	renderer.hasProgressIdentity = false
 	renderer.hasRedirectedDiscovery = false
 	renderer.hasLastProgress = false
-	renderer.lastSharedAuthorization = 0
-	renderer.sharedAuthResetOnRecovery = false
-	clear(renderer.connectedOrigins)
+	renderer.lastStartupAuth = 0
+	renderer.lastRecoveryAuth = 0
 	renderer.lastAvailabilityMessage = ""
 }
 
@@ -155,36 +153,31 @@ func (renderer *Renderer) suppressRelayAuthorizationLocked(event engine.RelayAut
 	if renderer.verbose {
 		return false
 	}
-	// Internal attribution coordination and anonymous-share node exclusions
+	// Startup internal attribution coordination and anonymous-share node exclusions
 	// are non-actionable for ordinary users; keep them in -v and --trace.
-	if isInternalRelayAuthorization(event.State) {
+	if isInternalRelayAuthorization(event.State) && event.Generation == 0 {
 		return true
 	}
 	// Shared official-service states are observed once per relay goroutine;
-	// suppress consecutive duplicates in default mode so startup and concurrent
-	// reconnects stay concise. Only an origin that already completed an earlier
-	// connection, after at least one relay succeeded since the last shared wait,
-	// opens a new recovery episode; slower startup siblings and co-failing
-	// siblings within the same outage stay deduplicated while other still-connected
-	// relays remain able to open later recovery episodes.
+	// deduplicate separately across initial startup (Generation == 0) and each
+	// post-connection recovery episode (Generation > 0, reset on recovery success).
 	if !isSharedOfficialAuthorization(event.State) {
 		return false
 	}
-	connected := renderer.connectedOrigins[event.Origin]
-	if connected && renderer.sharedAuthResetOnRecovery {
-		renderer.lastSharedAuthorization = 0
-		renderer.sharedAuthResetOnRecovery = false
+	if event.Generation == 0 {
+		if renderer.lastStartupAuth == event.State {
+			return true
+		}
+		renderer.lastStartupAuth = event.State
+		if event.State == serviceauthority.AdmissionDenied {
+			renderer.lastRecoveryAuth = event.State
+		}
+		return false
 	}
-	if renderer.lastSharedAuthorization == event.State {
+	if renderer.lastRecoveryAuth == event.State {
 		return true
 	}
-	renderer.lastSharedAuthorization = event.State
-	// Only a connected origin consumes the recovery-episode reset; an unconnected
-	// startup sibling emitting a different state must not swallow a connected
-	// relay's later recovery wait.
-	if connected {
-		renderer.sharedAuthResetOnRecovery = false
-	}
+	renderer.lastRecoveryAuth = event.State
 	return false
 }
 
@@ -209,15 +202,11 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery) {
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
-	if event.State == engine.RelayRecoverySucceeded && event.Origin.Valid() {
-		if renderer.connectedOrigins == nil {
-			renderer.connectedOrigins = make(map[engine.RelayOrigin]bool)
-		}
-		renderer.connectedOrigins[event.Origin] = true
-		renderer.sharedAuthResetOnRecovery = true
+	if event.State == engine.RelayRecoverySucceeded {
+		renderer.lastRecoveryAuth = 0
 	}
 	if !renderer.verbose {
-		if event.State == engine.RelayRecoveryStarted || event.AnonymousRejected {
+		if event.State == engine.RelayRecoveryStarted {
 			return
 		}
 		hasDetails := event.Generation > 0 || event.Slow || event.Resume || event.NextDelay > 0
@@ -427,12 +416,19 @@ const (
 )
 
 func (renderer *Renderer) RenderCommandFailed(command CommandKind, failure engine.Failure) {
+	renderer.RenderCommandFailedWithDetail(command, failure, "")
+}
+
+func (renderer *Renderer) RenderCommandFailedWithDetail(command CommandKind, failure engine.Failure, detail string) {
 	if renderer == nil {
 		return
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
 	message := commandFailureMessage(command, failure)
+	if detail != "" {
+		message = escapedDisplay(detail)
+	}
 	symbols := SelectSymbols(renderer.capabilities.Snapshot().Unicode)
 	renderer.finish(statusLine(symbols.Failure, "Error: "+message, terminalcanvas.StyleError))
 }
