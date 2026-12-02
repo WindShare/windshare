@@ -1,3 +1,5 @@
+mod build_overlay;
+
 use std::{
     env,
     path::{Path, PathBuf},
@@ -49,7 +51,8 @@ fn validate_supershare_origin(root: &Path, raw: &str) -> String {
     assert!(
         !canonical.is_empty()
             && !canonical.contains(char::is_whitespace)
-            && !canonical.contains(['\'', '"']),
+            && !canonical.contains(['\'', '"', '\\'])
+            && !canonical.chars().any(char::is_control),
         "Unexpected canonical {SUPERSHARE_ORIGIN_ENV}: {canonical:?}"
     );
     canonical.to_owned()
@@ -101,7 +104,20 @@ fn main() {
         .env("CGO_ENABLED", "1")
         .args(["build", "-trimpath", "-buildmode=c-shared"]);
     if let Some(origin) = resolve_supershare_origin(root) {
-        go.arg(format!("-ldflags=-X=main.superShareOrigin={origin}"));
+        if let Some(goflags) = env::var_os("GOFLAGS")
+            && goflags
+                .to_str()
+                .is_some_and(build_overlay::goflags_sets_overlay)
+        {
+            panic!(
+                "{SUPERSHARE_ORIGIN_ENV} injects a Go -overlay and cannot be combined with -overlay in GOFLAGS"
+            );
+        }
+        // Inject via an OUT_DIR overlay instead of `-ldflags=-X=...` so
+        // caller-supplied `-ldflags` in GOFLAGS (e.g. `-s -w` or hardening
+        // `-extldflags`) are preserved rather than silently overwritten.
+        let overlay = build_overlay::write_origin_overlay(&output, &origin);
+        go.arg("-overlay").arg(&overlay);
     }
     let status = go
         .arg("-o")
