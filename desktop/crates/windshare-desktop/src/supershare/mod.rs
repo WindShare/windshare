@@ -4,26 +4,30 @@ mod emblem;
 mod layout;
 mod offer;
 mod payments;
+mod redeem;
+mod redeem_flow;
 mod redemption;
 mod state;
 mod storage;
 mod visuals;
 
+use crate::live::HostStore;
 use crate::localization::{LanguageSettings, Text, language};
 use gpui::{
     AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription,
     Task, Window, prelude::*,
 };
 use payments::{Coin, Payment};
+use redeem_flow::RedeemFlow;
 use state::{
-    Action, Attempt, CONFIRM_DELAY, Confirmation, ENABLE_DELAY, ExpirationCheck, OFFLINE_CODE,
-    PREVIEW_CODE, Page, Plan, REDEEM_DELAY, Redemption, State,
+    Action, Attempt, CONFIRM_DELAY, Confirmation, ENABLE_DELAY, ExpirationCheck, Page, Plan, State,
 };
 use std::time::{Duration, SystemTime};
 use storage::Storage;
 use windshare_ui::{Button, Input, InputEvent};
 
 pub use backdrop::backdrop;
+pub use redeem::RedeemMode;
 pub use visuals::brand_mark;
 
 // Wake hourly while a 1-month activation is active so system sleep or wall-clock
@@ -38,7 +42,8 @@ enum Copied {
 }
 
 pub struct SuperShare {
-    preview: bool,
+    mode: RedeemMode,
+    redemption: RedeemFlow,
     storage: Storage,
     state: State,
     code: Entity<Input>,
@@ -60,8 +65,8 @@ pub struct StartSharing;
 impl EventEmitter<StartSharing> for SuperShare {}
 
 impl SuperShare {
-    pub fn new(window: &Window, preview: bool, cx: &mut Context<Self>) -> Self {
-        let storage = if preview {
+    pub fn new(window: &Window, mode: RedeemMode, cx: &mut Context<Self>) -> Self {
+        let storage = if mode.is_preview() {
             Storage::ephemeral()
         } else {
             Storage::local_install()
@@ -69,7 +74,7 @@ impl SuperShare {
         let state = State::with_activation(storage.load(SystemTime::now()));
         let label = language(cx).text(Text::SuperCode);
         let code = cx.new(|cx| Input::new(label, cx).placeholder(label));
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe_global_in::<LanguageSettings>(window, |this, _, cx| {
                 let label = language(cx).text(Text::SuperCode);
                 this.code
@@ -77,17 +82,23 @@ impl SuperShare {
                 cx.notify();
             }),
             cx.subscribe_in(&code, window, |this, _, event, window, cx| match event {
-                InputEvent::Submit => this.dispatch(Action::SubmitCode, window, cx),
-                InputEvent::Changed => {
-                    if let Page::Redeem { status, .. } = &mut this.state.page {
-                        *status = Redemption::Ready;
-                    }
+                InputEvent::Submit if this.redemption.can_edit(this.state) => {
+                    this.dispatch(Action::SubmitCode, window, cx);
+                }
+                InputEvent::Changed if this.redemption.can_edit(this.state) => {
+                    this.redemption
+                        .changed(this.code.read(cx).value(), this.state);
                     cx.notify();
                 }
+                _ => {}
             }),
         ];
+        if let RedeemMode::Native(host) = &mode {
+            subscriptions.push(HostStore::observe(host, cx, Self::host_changed));
+        }
         let mut this = Self {
-            preview,
+            mode,
+            redemption: RedeemFlow::default(),
             storage,
             state,
             code,
@@ -113,7 +124,7 @@ impl SuperShare {
         self.clear_copied();
         tracing::info!(
             event = "supershare.entered", session = std::process::id(),
-            enabled = self.state.enabled(), preview = self.preview, ?before, after = ?self.state,
+            enabled = self.state.enabled(), preview = self.mode.is_preview(), ?before, after = ?self.state,
         );
         cx.notify();
     }
@@ -167,7 +178,7 @@ impl SuperShare {
             effective_plan = activation.plan().code(),
             ?previous,
             ?activation,
-            preview = self.preview,
+            preview = self.mode.is_preview(),
         );
         self.storage.save(activation);
         self.schedule_expiration(cx);
@@ -187,7 +198,7 @@ impl SuperShare {
                 tracing::info!(
                     event = "supershare.expired",
                     session = std::process::id(),
-                    preview = self.preview,
+                    preview = self.mode.is_preview(),
                 );
                 cx.notify();
                 None
@@ -245,14 +256,13 @@ impl SuperShare {
                 self.state.page = Page::Offer(self.state.page.plan());
                 window.focus(&self.primary_focus, cx);
             }
-            Action::Redeem if self.preview && matches!(self.state.page, Page::Offer(_)) => {
+            Action::Redeem if matches!(self.state.page, Page::Offer(_)) => {
                 self.state.page = Page::Redeem {
                     plan: self.state.page.plan(),
-                    status: Redemption::Ready,
                 };
                 window.focus(&self.code.read(cx).focus_handle(cx), cx);
             }
-            Action::SubmitCode if self.preview => self.redeem(cx),
+            Action::SubmitCode => self.redeem(cx),
             Action::StartSharing if matches!(self.state.page, Page::ActivationComplete(_)) => {
                 cx.emit(StartSharing);
             }
@@ -260,7 +270,7 @@ impl SuperShare {
                 if let Page::Enabled { plan, payment } = self.state.page {
                     self.state.page = Page::Checkout {
                         plan,
-                        payment,
+                        payment: payment.unwrap_or_else(|| Payment::default_for(language(cx))),
                         confirmation: Confirmation::Ready,
                     };
                     window.focus(&self.primary_focus, cx);
@@ -270,7 +280,7 @@ impl SuperShare {
         }
         tracing::info!(
             event = "supershare.action", session = std::process::id(),
-            ?action, ?before, after = ?self.state, preview = self.preview,
+            ?action, ?before, after = ?self.state, preview = self.mode.is_preview(),
         );
         cx.notify();
     }
@@ -320,49 +330,6 @@ impl SuperShare {
         .detach();
     }
 
-    fn redeem(&mut self, cx: &Context<Self>) {
-        let Page::Redeem { plan, status } = self.state.page else {
-            return;
-        };
-        if matches!(status, Redemption::Checking { .. }) {
-            return;
-        }
-        let code = self.code.read(cx).value().trim().to_ascii_uppercase();
-        if code.is_empty() {
-            return;
-        }
-        self.sequence += 1;
-        let operation = self.sequence;
-        self.state.page = Page::Redeem {
-            plan,
-            status: Redemption::Checking { operation },
-        };
-        cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(REDEEM_DELAY).await;
-            let _ = view.update(cx, |this, cx| {
-                if !this.accept_completion(operation) {
-                    return;
-                }
-                // Fixed preview fixtures exercise UI outcomes without an official redemption service.
-                if code == PREVIEW_CODE {
-                    this.activate(Plan::LongTerm, Payment::default_for(language(cx)), cx);
-                } else {
-                    this.state.page = Page::Redeem {
-                        plan,
-                        status: if code == OFFLINE_CODE {
-                            Redemption::Unavailable
-                        } else {
-                            Redemption::Invalid
-                        },
-                    };
-                }
-                this.trace_completion(operation);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn accept_completion(&self, operation: usize) -> bool {
         let current = self.state.page.operation();
         if current == Some(operation) {
@@ -381,7 +348,7 @@ impl SuperShare {
     fn trace_completion(&self, operation: usize) {
         tracing::info!(
             event = "supershare.completed", session = std::process::id(),
-            operation, state = ?self.state, preview = self.preview, network = false,
+            operation, state = ?self.state, preview = self.mode.is_preview(), network = false,
         );
     }
 }
@@ -397,7 +364,9 @@ impl Render for SuperShare {
                 payment,
                 confirmation,
             } => self.checkout_page(theme, stage, plan, payment, confirmation, cx),
-            Page::Redeem { status, .. } => self.redemption_page(theme, status, cx),
+            Page::Redeem { .. } => {
+                self.redemption_page(theme, self.redemption.status(self.state), cx)
+            }
             Page::ActivationComplete(_) | Page::Enabled { .. } => {
                 self.enabled_page(theme, stage, window, cx)
             }

@@ -1,3 +1,4 @@
+import { SuperShareStore } from '../src/supershare/store'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import type { DonationWallRpc } from '../src/env'
 import type {
@@ -18,6 +19,8 @@ import {
   type WallStoreOptions,
 } from '../src/wall-store'
 
+type TestWallStore = WallStore & { readonly supershare: SuperShareStore }
+
 export type AsyncWallStub = {
   [K in Exclude<keyof DonationWallRpc, keyof Rpc.DurableObjectBranded>]: DonationWallRpc[K] extends (...args: infer P) => infer R
     ? (...args: P) => Promise<R>
@@ -32,7 +35,7 @@ export interface WallHarnessOptions {
 export function createWallStoreFromDb(
   db: DatabaseSync,
   options?: WallHarnessOptions,
-): WallStore {
+): TestWallStore {
   const sqlPort: SqlStoragePort = {
     exec(query: string, ...bindings: unknown[]): Iterable<Record<string, unknown>> {
       options?.onSqlExec?.(query, bindings)
@@ -65,20 +68,20 @@ export function createWallStoreFromDb(
       inTx = false
     }
   }
-  return new WallStore(sqlPort, runTx, options?.storeOptions)
+  return Object.assign(new WallStore(sqlPort, runTx, options?.storeOptions), { supershare: new SuperShareStore(sqlPort, runTx) })
 }
 
-export function createInMemoryWallStoreWithDb(): { readonly store: WallStore; readonly db: DatabaseSync } {
+export function createInMemoryWallStoreWithDb(): { readonly store: TestWallStore; readonly db: DatabaseSync } {
   const db = new DatabaseSync(':memory:')
   return { store: createWallStoreFromDb(db), db }
 }
 
-export function createInMemoryWallStore(): WallStore {
+export function createInMemoryWallStore(): TestWallStore {
   return createInMemoryWallStoreWithDb().store
 }
 
 export function createWallNamespaceFromStore(
-  store: WallStore,
+  store: TestWallStore,
   options?: {
     readonly onCall?: () => void
     readonly overrides?: Partial<AsyncWallStub>
@@ -88,6 +91,11 @@ export function createWallNamespaceFromStore(
     options?.onCall?.()
   }
   const baseStub: AsyncWallStub = {
+    createCodes: async (...args) => { track(); return store.supershare.createCodes(...args) },
+    listCodeBatches: async (...args) => { track(); return store.supershare.listCodeBatches(...args) },
+    listBatchCodes: async (...args) => { track(); return store.supershare.listBatchCodes(...args) },
+    revokeCodes: async (...args) => { track(); return store.supershare.revokeCodes(...args) },
+    redeemCode: async (...args) => { track(); return store.supershare.redeemCode(...args) },
     getPublicWall: async (ifNoneMatch: string | null) => {
       track()
       const snapshot = store.getPublicWallSnapshot()

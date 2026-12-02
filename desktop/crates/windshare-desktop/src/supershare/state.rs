@@ -69,7 +69,9 @@ impl Confirmation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Redemption {
     Ready,
-    Checking { operation: usize },
+    Checking,
+    AlreadyLongTerm,
+    RateLimited { retry_after_seconds: u32 },
     Invalid,
     Unavailable,
 }
@@ -115,9 +117,14 @@ impl Entitlement {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Activation {
-    pub entitlement: Entitlement,
-    pub payment: Payment,
+pub enum Activation {
+    Purchased {
+        entitlement: Entitlement,
+        payment: Payment,
+    },
+    Redeemed {
+        entitlement: Entitlement,
+    },
 }
 
 impl Activation {
@@ -127,20 +134,32 @@ impl Activation {
     }
 
     pub fn extend(existing: Option<Self>, plan: Plan, payment: Payment, now: SystemTime) -> Self {
-        let entitlement =
-            Entitlement::extend(existing.map(|current| current.entitlement), plan, now);
-        Self {
+        let entitlement = Entitlement::extend(existing.map(Self::entitlement), plan, now);
+        Self::Purchased {
             entitlement,
             payment,
         }
     }
 
     pub const fn plan(self) -> Plan {
-        self.entitlement.plan()
+        self.entitlement().plan()
+    }
+
+    pub const fn entitlement(self) -> Entitlement {
+        match self {
+            Self::Purchased { entitlement, .. } | Self::Redeemed { entitlement } => entitlement,
+        }
+    }
+
+    pub const fn payment(self) -> Option<Payment> {
+        match self {
+            Self::Purchased { payment, .. } => Some(payment),
+            Self::Redeemed { .. } => None,
+        }
     }
 
     pub fn is_active(self, now: SystemTime) -> bool {
-        self.entitlement.is_active(now)
+        self.entitlement().is_active(now)
     }
 }
 
@@ -167,21 +186,19 @@ impl State {
         self.activation
     }
 
-    pub const fn has_deadline(self) -> bool {
+    pub fn has_deadline(self) -> bool {
         matches!(
-            self.activation,
-            Some(Activation {
-                entitlement: Entitlement::Month { .. },
-                ..
-            })
+            self.activation.map(Activation::entitlement),
+            Some(Entitlement::Month { .. })
         )
     }
 
+    pub fn has_long_term(self) -> bool {
+        self.activation.map(Activation::plan) == Some(Plan::LongTerm)
+    }
+
     pub fn check_expiration(&mut self, now: SystemTime) -> ExpirationCheck {
-        let Some(Activation {
-            entitlement: Entitlement::Month { expires },
-            ..
-        }) = self.activation
+        let Some(Entitlement::Month { expires }) = self.activation.map(Activation::entitlement)
         else {
             return ExpirationCheck::NoDeadline;
         };
@@ -204,13 +221,23 @@ impl State {
         if let Some(activation) = self.activation {
             self.page = Page::Enabled {
                 plan: activation.plan(),
-                payment: activation.payment,
+                payment: activation.payment(),
             };
         }
     }
 
     pub fn enable(&mut self, plan: Plan, payment: Payment, now: SystemTime) -> Activation {
         let activation = Activation::extend(self.activation, plan, payment, now);
+        self.install(activation)
+    }
+
+    pub fn redeem(&mut self, plan: Plan, now: SystemTime) -> Activation {
+        let entitlement =
+            Entitlement::extend(self.activation.map(Activation::entitlement), plan, now);
+        self.install(Activation::Redeemed { entitlement })
+    }
+
+    const fn install(&mut self, activation: Activation) -> Activation {
         self.activation = Some(activation);
         self.page = Page::ActivationComplete(activation.plan());
         activation
@@ -227,12 +254,11 @@ pub enum Page {
     },
     Redeem {
         plan: Plan,
-        status: Redemption,
     },
     ActivationComplete(Plan),
     Enabled {
         plan: Plan,
-        payment: Payment,
+        payment: Option<Payment>,
     },
 }
 
@@ -258,29 +284,19 @@ impl Page {
             Self::Checkout {
                 confirmation: Confirmation::Checking { operation, .. },
                 ..
-            }
-            | Self::Redeem {
-                status: Redemption::Checking { operation },
-                ..
             } => Some(operation),
             _ => None,
         }
     }
 
     pub const fn cancel_pending(&mut self) {
-        match self {
-            Self::Checkout { confirmation, .. } => {
-                if let Confirmation::Checking { attempt, .. } = *confirmation {
-                    *confirmation = match attempt {
-                        Attempt::Initial => Confirmation::Ready,
-                        Attempt::Retry => Confirmation::Unconfirmed,
-                    };
-                }
-            }
-            Self::Redeem { status, .. } if matches!(status, Redemption::Checking { .. }) => {
-                *status = Redemption::Ready;
-            }
-            _ => {}
+        if let Self::Checkout { confirmation, .. } = self
+            && let Confirmation::Checking { attempt, .. } = *confirmation
+        {
+            *confirmation = match attempt {
+                Attempt::Initial => Confirmation::Ready,
+                Attempt::Retry => Confirmation::Unconfirmed,
+            };
         }
     }
 }

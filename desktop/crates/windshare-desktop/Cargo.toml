@@ -21,6 +21,7 @@ async-channel = "2.5.0"
 raw-window-handle = "0.6.2"
 windshare-host = { path = "../windshare-host" }
 tracing-appender = "0.2.5"
+getrandom = "0.4.3"
 dirs.workspace = true
 sys-locale.workspace = true
 tempfile.workspace = true

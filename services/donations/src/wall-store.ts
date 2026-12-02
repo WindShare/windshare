@@ -28,6 +28,8 @@ import {
   type PublicWallEntry,
   type WallVisibility,
 } from './model'
+import { firstRow, type SqlStoragePort } from './sqlite'
+import { consumeRateLimitInTx, type RateLimitDecision, type RateLimitScope } from './rate-limit'
 import { determineInitialVisibility } from './sanitize'
 import {
   PublicWallProjectionStore,
@@ -37,7 +39,6 @@ import {
   recordBatchPublicWallDelta,
   singleAddedPublicWallDelta,
   visibilityTransitionToPublicWallDelta,
-  type SqlStoragePort,
   type WallSnapshot,
 } from './wall-projection'
 import {
@@ -58,43 +59,11 @@ import {
 export { computePublicWallEtag, matchesIfNoneMatch, type SqlStoragePort, type WallSnapshot }
 
 const CLEANUP_BATCH_SIZE = 32
-const RATE_LIMIT_STALE_SECONDS = 3600
 // Keep parameterized IN-clause chunks well under SQLite's 999 bound parameter ceiling.
 const SQL_IN_BATCH_SIZE = 100
 
 export interface WallStoreOptions {
   readonly projectionFingerprint?: string
-}
-
-export type RateLimitScope = 'crypto' | 'admin_login'
-
-interface BucketPolicy {
-  readonly capacity: number
-  readonly windowSeconds: number
-}
-
-interface ScopeRateLimitPolicy {
-  readonly ip: BucketPolicy
-  readonly global?: BucketPolicy
-}
-
-const RATE_LIMIT_POLICIES: Readonly<Record<RateLimitScope, ScopeRateLimitPolicy>> = Object.freeze({
-  crypto: {
-    // Bound unauthenticated NOWPayments invoice creation and 7-day intent storage
-    // while leaving headroom for legitimate retries and shared-NAT donors.
-    ip: { capacity: 5, windowSeconds: 60 },
-    global: { capacity: 30, windowSeconds: 60 },
-  },
-  admin_login: {
-    // Omit a shared global bucket so unauthenticated callers cannot lock out the operator;
-    // distributed guessing is bounded by requiring a high-entropy DONATE_ADMIN_PASSWORD.
-    ip: { capacity: 5, windowSeconds: 300 },
-  },
-})
-
-export interface RateLimitDecision {
-  readonly allowed: boolean
-  readonly retryAfterSeconds: number
 }
 
 export type CreateIntentResult =
@@ -114,36 +83,6 @@ export type ModerateVisibilityResult =
 
 function generateUrlSafeId(byteLength: number): string {
   return randomBytes(byteLength).toString('base64url')
-}
-
-function firstRow(cursor: Iterable<Record<string, unknown>>): Record<string, unknown> | null {
-  for (const row of cursor) {
-    return row
-  }
-  return null
-}
-
-function evaluateBucket(
-  row: Record<string, unknown> | null,
-  policy: BucketPolicy,
-  nowSec: number,
-): { readonly available: number; readonly retryAfterSeconds: number } {
-  const refillPerSec = policy.capacity / policy.windowSeconds
-  let available = policy.capacity
-  if (row !== null) {
-    const prevTokens = Number(row.tokens)
-    const prevUpdated = Number(row.updated_at)
-    const elapsed = Math.max(0, nowSec - prevUpdated)
-    available = Math.min(policy.capacity, prevTokens + elapsed * refillPerSec)
-  }
-  if (available >= 1) {
-    return { available, retryAfterSeconds: 0 }
-  }
-  const deficit = 1 - available
-  return {
-    available,
-    retryAfterSeconds: Math.max(1, Math.ceil(deficit / refillPerSec)),
-  }
 }
 
 export class WallStore {
@@ -241,60 +180,8 @@ export class WallStore {
     return this.wallProjection.getSnapshot()
   }
 
-  private consumeRateLimitInTx(
-    scope: RateLimitScope,
-    clientIp: string,
-    nowSec: number,
-  ): RateLimitDecision {
-    const policy = RATE_LIMIT_POLICIES[scope]
-    const ipKey = `${scope}:ip:${clientIp}`
-    const globalKey = policy.global === undefined ? null : `${scope}:global`
-
-    this.sql.exec(
-      `DELETE FROM rate_limits WHERE bucket_key IN (
-        SELECT bucket_key FROM rate_limits WHERE updated_at <= ? LIMIT ?
-      )`,
-      nowSec - RATE_LIMIT_STALE_SECONDS,
-      CLEANUP_BATCH_SIZE,
-    )
-
-    const ipRow = firstRow(this.sql.exec(
-      'SELECT tokens, updated_at FROM rate_limits WHERE bucket_key = ?',
-      ipKey,
-    ))
-    const ipEval = evaluateBucket(ipRow, policy.ip, nowSec)
-
-    const globalEval = policy.global !== undefined && globalKey !== null
-      ? evaluateBucket(
-        firstRow(this.sql.exec(
-          'SELECT tokens, updated_at FROM rate_limits WHERE bucket_key = ?',
-          globalKey,
-        )),
-        policy.global,
-        nowSec,
-      )
-      : null
-
-    const retryAfterSeconds = Math.max(
-      ipEval.retryAfterSeconds,
-      globalEval?.retryAfterSeconds ?? 0,
-    )
-    if (retryAfterSeconds > 0) {
-      return { allowed: false, retryAfterSeconds }
-    }
-
-    const upsertSql = `INSERT INTO rate_limits (bucket_key, tokens, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(bucket_key) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at`
-    this.sql.exec(upsertSql, ipKey, ipEval.available - 1, nowSec)
-    if (globalKey !== null && globalEval !== null) {
-      this.sql.exec(upsertSql, globalKey, globalEval.available - 1, nowSec)
-    }
-    return { allowed: true, retryAfterSeconds: 0 }
-  }
-
   consumeRateLimit(scope: RateLimitScope, clientIp: string, nowSec: number): RateLimitDecision {
-    return this.runTx(() => this.consumeRateLimitInTx(scope, clientIp, nowSec))
+    return this.runTx(() => consumeRateLimitInTx(this.sql, scope, clientIp, nowSec))
   }
 
   createCryptoIntent(input: CreateCryptoIntentInput): CreateIntentResult {
@@ -303,7 +190,7 @@ export class WallStore {
       if (config.cryptoCheckoutPaused) {
         return { ok: false, code: 'crypto_checkout_paused' }
       }
-      const rateLimit = this.consumeRateLimitInTx('crypto', input.clientIp, input.nowSec)
+      const rateLimit = consumeRateLimitInTx(this.sql, 'crypto', input.clientIp, input.nowSec)
       if (!rateLimit.allowed) {
         return { ok: false, code: 'rate_limited', retryAfterSeconds: rateLimit.retryAfterSeconds }
       }

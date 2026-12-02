@@ -1,3 +1,5 @@
+import type { SuperShareRpc } from './supershare/model'
+import type { RateLimitDecision } from './rate-limit'
 import type {
   AdminConfigPatch,
   AdminDonationsCursor,
@@ -19,10 +21,9 @@ import type {
 import type {
   CreateIntentResult,
   ModerateVisibilityResult,
-  RateLimitDecision,
 } from './wall-store'
 
-export interface DonationWallRpc extends Rpc.DurableObjectBranded {
+export interface DonationWallRpc extends Rpc.DurableObjectBranded, SuperShareRpc {
   getPublicWall(ifNoneMatch: string | null): PublicWallReadResult
   createCryptoIntent(input: CreateCryptoIntentInput): CreateIntentResult
   getCryptoIntent(intentId: string, nowSec: number): CryptoCheckoutIntent | null
@@ -54,6 +55,8 @@ export interface DonationsEnv {
   readonly AFDIAN_USER_ID: string
   readonly ALLOWED_ORIGINS: string
   readonly DONATE_API_ORIGIN: string
+  readonly DONATE_PUBLIC_ORIGIN?: string
+  readonly TRUSTED_PROXY_IPS?: string
   readonly AFDIAN_TOKEN?: string
   readonly AFDIAN_WEBHOOK_SECRET?: string
   readonly KOFI_VERIFICATION_TOKEN?: string

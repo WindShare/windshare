@@ -9,7 +9,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const FORMAT_VERSION: &str = "v1";
+const FORMAT_VERSION: &str = "v2";
+const PURCHASE_FORMAT_V1: &str = "v1";
+const KEY_SOURCE: &str = "source";
 const APP_DIRECTORY: &str = "windshare";
 const DESKTOP_DIRECTORY: &str = "desktop";
 const STATE_FILE: &str = "supershare";
@@ -176,7 +178,7 @@ impl Storage {
 }
 
 fn format_activation(activation: Activation) -> String {
-    let expires = match activation.entitlement {
+    let expires = match activation.entitlement() {
         Entitlement::LongTerm => EXPIRES_NEVER.to_owned(),
         Entitlement::Month { expires } => expires
             .duration_since(UNIX_EPOCH)
@@ -184,24 +186,32 @@ fn format_activation(activation: Activation) -> String {
             .as_secs()
             .to_string(),
     };
+    let source = match activation {
+        Activation::Purchased { payment, .. } => {
+            format!("{KEY_SOURCE}=purchased\n{KEY_PAYMENT}={}", payment.code())
+        }
+        Activation::Redeemed { .. } => format!("{KEY_SOURCE}=redeemed"),
+    };
     format!(
-        "{FORMAT_VERSION}\n{KEY_PLAN}={}\n{KEY_PAYMENT}={}\n{KEY_EXPIRES}={expires}\n",
-        activation.plan().code(),
-        activation.payment.code(),
+        "{FORMAT_VERSION}\n{source}\n{KEY_PLAN}={}\n{KEY_EXPIRES}={expires}\n",
+        activation.plan().code()
     )
 }
 
 fn parse_activation(raw: &str) -> Option<Activation> {
     let mut lines = raw.lines().map(str::trim).filter(|line| !line.is_empty());
-    if lines.next()? != FORMAT_VERSION {
-        return None;
-    }
+    let mut source = match lines.next()? {
+        FORMAT_VERSION => None,
+        PURCHASE_FORMAT_V1 => Some("purchased"),
+        _ => return None,
+    };
     let mut plan = None;
     let mut payment = None;
     let mut expires_raw = None;
     for line in lines {
         let (key, value) = line.split_once('=')?;
         match key {
+            KEY_SOURCE => set_once(&mut source, value)?,
             KEY_PLAN => set_once(&mut plan, Plan::parse(value)?)?,
             KEY_PAYMENT => set_once(&mut payment, Payment::parse(value)?)?,
             KEY_EXPIRES => set_once(&mut expires_raw, value)?,
@@ -209,7 +219,6 @@ fn parse_activation(raw: &str) -> Option<Activation> {
         }
     }
     let plan = plan?;
-    let payment = payment?;
     let entitlement = match (plan, expires_raw?) {
         (Plan::LongTerm, EXPIRES_NEVER) => Entitlement::LongTerm,
         (Plan::Month, seconds) => {
@@ -220,10 +229,14 @@ fn parse_activation(raw: &str) -> Option<Activation> {
         }
         _ => return None,
     };
-    Some(Activation {
-        entitlement,
-        payment,
-    })
+    match (source?, payment) {
+        ("purchased", Some(payment)) => Some(Activation::Purchased {
+            entitlement,
+            payment,
+        }),
+        ("redeemed", None) => Some(Activation::Redeemed { entitlement }),
+        _ => None,
+    }
 }
 
 fn set_once<T>(slot: &mut Option<T>, value: T) -> Option<()> {

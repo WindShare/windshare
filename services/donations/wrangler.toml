@@ -8,6 +8,10 @@ workers_dev = false
 pattern = "donate.windshare.cc"
 custom_domain = true
 
+[[routes]]
+pattern = "donate.ourworld.top/*"
+zone_name = "windshare.cc"
+
 [[durable_objects.bindings]]
 name = "DONATION_WALL"
 class_name = "DonationWall"
@@ -19,12 +23,14 @@ new_sqlite_classes = ["DonationWall"]
 [vars]
 AFDIAN_USER_ID = "735de47ce57c11f1b2c95254001e7c00"
 ALLOWED_ORIGINS = "https://ws.ourworld.top,https://windshare.cc"
+DONATE_PUBLIC_ORIGIN = "https://donate.ourworld.top"
 DONATE_API_ORIGIN = "https://donate.windshare.cc"
 
 [observability]
 enabled = true
 
 # Required Cloudflare Secrets (configure via `wrangler secret put` or dashboard; never commit values):
+# - TRUSTED_PROXY_IPS (exact comma-separated reverse proxy egress addresses)
 # - AFDIAN_TOKEN
 # - AFDIAN_WEBHOOK_SECRET
 # - KOFI_VERIFICATION_TOKEN

@@ -16,10 +16,14 @@ import (
 	"github.com/windshare/windshare/engine/builtinnetwork"
 	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/supershare"
 	"github.com/windshare/windshare/host/desktop"
 )
 
 const abiVersion = 1
+
+// Release builders may set an independent origin or disable online redemption with -X.
+var superShareOrigin = "https://donate.ourworld.top"
 
 // loadNetwork keeps built-in release wiring at the shared-library entry point
 // while letting ABI lifecycle tests run without contacting live infrastructure.
@@ -67,7 +71,12 @@ func startHost() response {
 		result.Error = err.Error()
 		return result
 	}
-	host, err := desktop.Start(network)
+	redemption, err := supershare.NewClient(superShareOrigin, nil)
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	host, err := desktop.Start(network, redemption)
 	if err != nil {
 		result.Error = err.Error()
 		return result

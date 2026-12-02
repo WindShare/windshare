@@ -91,17 +91,15 @@ impl SuperShare {
                         .min_width(px(PURCHASE_BUTTON_WIDTH))
                         .focus_handle(&self.primary_focus),
                     )
-                    .when(self.preview, |el| {
-                        el.child(
-                            Self::button(
-                                "super-redeem-link",
-                                locale.text(Text::SuperRedeemLink),
-                                Action::Redeem,
-                                cx,
-                            )
-                            .style(ButtonStyle::Quiet),
+                    .child(
+                        Self::button(
+                            "super-redeem-link",
+                            locale.text(Text::SuperRedeemLink),
+                            Action::Redeem,
+                            cx,
                         )
-                    }),
+                        .style(ButtonStyle::Quiet),
+                    ),
             )
     }
 

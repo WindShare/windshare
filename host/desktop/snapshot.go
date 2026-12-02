@@ -17,7 +17,8 @@ var errEmptyShareURL = errors.New("share capability produced an empty URL")
 
 func (a *Application) snapshotLocked() Snapshot {
 	next := Snapshot{
-		SessionID: a.sessionID, Revision: a.snapshotValue.Revision,
+		SuperShareRedemption: a.redemption.view,
+		SessionID:            a.sessionID, Revision: a.snapshotValue.Revision,
 		Shares: make([]Share, 0, len(a.operations)), Setup: a.setup,
 		Preferences: a.preferences, Account: a.accountView, SenderTrace: a.deps.senderTrace.state(),
 	}
@@ -28,7 +29,7 @@ func (a *Application) snapshotLocked() Snapshot {
 		next.Shares = append(next.Shares, view)
 	}
 	slices.SortFunc(next.Shares, func(left, right Share) int { return cmp.Compare(left.OperationID, right.OperationID) })
-	if next.Revision != 0 && next.SenderTrace == a.snapshotValue.SenderTrace &&
+	if next.Revision != 0 && next.SuperShareRedemption == a.snapshotValue.SuperShareRedemption && next.SenderTrace == a.snapshotValue.SenderTrace &&
 		reflect.DeepEqual(next.Shares, a.snapshotValue.Shares) && reflect.DeepEqual(next.Setup, a.snapshotValue.Setup) &&
 		reflect.DeepEqual(next.Preferences, a.snapshotValue.Preferences) && accountViewEqual(next.Account, a.snapshotValue.Account) {
 		return a.snapshotValue

@@ -47,7 +47,7 @@ type Host struct {
 // Start boots the desktop host with an explicit network configuration.
 // Built-in release wiring belongs at the process entry point; a nil network
 // leaves the host running without compiled-in network infrastructure.
-func Start(network *networkconfig.Config) (*Host, error) {
+func Start(network *networkconfig.Config, redemption redemptionService) (*Host, error) {
 	var entropy [identityBytes]byte
 	if _, err := rand.Read(entropy[:]); err != nil {
 		return nil, err
@@ -105,6 +105,7 @@ func Start(network *networkconfig.Config) (*Host, error) {
 	}
 	setup := newNativeSetup(store, application)
 	deps := dependencies{
+		redemption:            redemption,
 		defaultFrontend:       defaultBuiltInFrontend(network),
 		networkUnavailability: application.NetworkUnavailability,
 		start: func(ctx context.Context, request engine.ShareRequest) (shareTask, error) {

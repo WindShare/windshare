@@ -1,3 +1,4 @@
+import { RATE_LIMIT_SCHEMA } from './rate-limit'
 import { createHash } from 'node:crypto'
 import {
   emptyVisibilityCounts,
@@ -61,13 +62,7 @@ export const WALL_SCHEMA_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires_at
     ON admin_sessions (expires_at)`,
-  `CREATE TABLE IF NOT EXISTS rate_limits (
-    bucket_key TEXT PRIMARY KEY,
-    tokens REAL NOT NULL,
-    updated_at INTEGER NOT NULL
-  )`,
-  `CREATE INDEX IF NOT EXISTS idx_rate_limits_updated_at
-    ON rate_limits (updated_at)`,
+  ...RATE_LIMIT_SCHEMA,
   `CREATE TABLE IF NOT EXISTS donation_config (
     singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
     min_public_cny_minor INTEGER NOT NULL,

@@ -143,7 +143,7 @@ export function renderMasthead(options: MastheadOptions): HTMLElement {
 }
 
 export interface WorkspaceBarOptions {
-  readonly activeTab: 'donations' | 'settings'
+  readonly activeTab: 'donations' | 'settings' | 'codes'
   readonly pendingCount: number
   readonly settingsAttention: boolean
   readonly afdianSyncConfigured: boolean
@@ -182,6 +182,7 @@ export function renderWorkspaceBar(options: WorkspaceBarOptions): HTMLElement {
     pendingCount > 0 ? h('span', { className: 'nav-pill-count' }, String(pendingCount)) : null,
   )
 
+  const codesLink = h('a', { attrs: { href: '#codes', 'aria-current': activeTab === 'codes' ? 'page' : undefined } }, icon('ticket', 16), t.navCodes)
   const settingsLink = h(
     'a',
     {
@@ -246,8 +247,8 @@ export function renderWorkspaceBar(options: WorkspaceBarOptions): HTMLElement {
   return h(
     'div',
     { className: 'workspace-bar' },
-    h('nav', { className: 'workspace-nav', attrs: { 'aria-label': t.navLabel } }, donationsLink, settingsLink),
-    h('div', { className: 'workspace-actions' }, addBtn, syncBtn, refreshBtn),
+    h('nav', { className: 'workspace-nav', attrs: { 'aria-label': t.navLabel } }, donationsLink, codesLink, settingsLink),
+    h('div', { className: 'workspace-actions' }, ...(activeTab === 'donations' ? [addBtn, syncBtn] : []), refreshBtn),
   )
 }
 

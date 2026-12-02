@@ -1,0 +1,136 @@
+package supershare
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestServiceOrigin(t *testing.T) {
+	for _, raw := range []string{"http://example.com", "https:///bad", "https://example.com/sub", "https://a:b@example.com", "https://example.com?", "https://example.com#", "https:opaque", "https://example.com:99999"} {
+		if _, err := NewClient(raw, nil); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+	disabled, err := NewClient("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = disabled.Redeem(t.Context(), "code", "key"); !errors.Is(err, ErrUnavailable) {
+		t.Fatal(err)
+	}
+}
+
+func TestRedemptionNeverFollowsRedirects(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, server.Client().Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.Redeem(t.Context(), "code", "key"); !errors.Is(err, ErrUnavailable) || hits.Load() != 1 {
+		t.Fatalf("hits=%d err=%v", hits.Load(), err)
+	}
+}
+
+func TestRetryUsesSameRequestAndIsBounded(t *testing.T) {
+	for _, kind := range []string{"timeout", "server", "persistent", "network", "cancel"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			client, err := NewClient("https://donate.example", transport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != `{"code":"example"}` || r.Method != "POST" || r.URL.Path != "/v1/supershare/redeem" || r.Header.Get("Idempotency-Key") != "same" || r.Header.Get("Authorization") != "" {
+					t.Fatal("unexpected request")
+				}
+				if _, ok := r.Context().Deadline(); !ok {
+					t.Fatal("missing deadline")
+				}
+				if calls == 1 || kind == "persistent" {
+					switch kind {
+					case "timeout":
+						return nil, context.DeadlineExceeded
+					case "network":
+						return nil, io.ErrUnexpectedEOF
+					case "cancel":
+						cancel()
+						return nil, context.DeadlineExceeded
+					default:
+						return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+					}
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"plan":"month"}`))}, nil
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := client.Redeem(ctx, "example", "same")
+			wantCalls := 2
+			if kind == "network" || kind == "cancel" {
+				wantCalls = 1
+			}
+			if calls != wantCalls {
+				t.Fatalf("calls=%d", calls)
+			}
+			if kind == "server" || kind == "timeout" {
+				if err != nil || plan != Month {
+					t.Fatalf("plan %v err %v", plan, err)
+				}
+			} else if !errors.Is(err, ErrUnavailable) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestResponseMapping(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		plan   Plan
+		err    error
+	}{
+		{200, `{"plan":"long_term"}`, LongTerm, nil},
+		{200, `{"plan":"unknown"}`, "", ErrUnavailable},
+		{200, `{"plan":"month"}` + strings.Repeat(" ", maxResponseBytes), "", ErrUnavailable},
+		{400, `{"error":"supershare_code_invalid"}`, "", ErrInvalidCode},
+		{400, `{"error":"invalid_source_address"}`, "", ErrUnavailable},
+		{429, "", "", &RateLimited{RetryAfterSeconds: 19}},
+	} {
+		client, err := NewClient("https://example.com", transport(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body)), Header: http.Header{"Retry-After": {"19"}}}, nil
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := client.Redeem(t.Context(), "code", "key")
+		if tc.status == 429 {
+			rate, ok := errors.AsType[*RateLimited](err)
+			if !ok || rate.RetryAfterSeconds != 19 {
+				t.Fatal(err)
+			}
+		} else if plan != tc.plan || !errors.Is(err, tc.err) {
+			t.Fatalf("status=%d plan=%v err=%v", tc.status, plan, err)
+		}
+	}
+	now := time.Now().UTC()
+	if retryAfter(now.Add(time.Minute).Format(http.TimeFormat), now) != 60 || retryAfter("-1", now) != 0 {
+		t.Fatal("invalid retry timing")
+	}
+}

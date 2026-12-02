@@ -130,6 +130,17 @@ impl HostStore {
             )
     }
 
+    pub fn redeem_supershare_code(
+        &mut self,
+        code: String,
+        key: String,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let id = self.controller.redeem_supershare_code(code, key);
+        self.refresh(cx);
+        id
+    }
+
     pub fn submit_account(
         &mut self,
         command: windshare_host::AccountCommand,

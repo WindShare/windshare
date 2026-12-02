@@ -48,6 +48,7 @@ type dependencies struct {
 	defaultFrontend       string
 	networkUnavailability func() *engine.NetworkUnavailableError
 	accounts              accountService
+	redemption            redemptionService
 	start                 func(context.Context, engine.ShareRequest) (shareTask, error)
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
@@ -120,8 +121,9 @@ type Application struct {
 	setup           SetupView
 	setupRequests   map[string]setupCommand
 	interruptSetup  context.CancelFunc
-	accountContext  context.Context
-	cancelAccount   context.CancelFunc
+	lifetime        context.Context
+	cancelLifetime  context.CancelFunc
+	redemption      redemptionReceipt
 	accountView     *AccountView
 	accountReloads  chan string
 	accountRequests map[string][32]byte
@@ -136,7 +138,7 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		setupRequests: make(map[string]setupCommand),
 	}
 	a.preferences = (relayconfig.Config{}).Preferences(deps.defaultFrontend)
-	a.accountContext, a.cancelAccount = context.WithCancel(context.Background())
+	a.lifetime, a.cancelLifetime = context.WithCancel(context.Background())
 	a.watchAccount()
 	return a
 }
@@ -177,6 +179,8 @@ func (a *Application) execute(request Request) Message {
 		err = a.setSenderTrace(request)
 	case "reload_account_selection":
 		err = a.requestAccountReload(request.ID)
+	case "redeem_supershare_code":
+		err = a.redeemSuperShare(request)
 	case "account":
 		err = a.accountCommand(request)
 	case "create":
@@ -225,7 +229,7 @@ func (a *Application) watchCommunityNotices(notices <-chan struct{}) {
 	a.readers.Go(func() {
 		for {
 			select {
-			case <-a.accountContext.Done():
+			case <-a.lifetime.Done():
 				return
 			case <-notices:
 				a.mu.Lock()
@@ -286,7 +290,7 @@ func (a *Application) cancel(id string) error {
 func (a *Application) close() error {
 	a.mu.Lock()
 	a.closing = true
-	a.cancelAccount()
+	a.cancelLifetime()
 	a.cancelSetupLocked()
 	for _, op := range a.operations {
 		if _, admitting := op.phase.(admission); admitting && op.cancel != nil {

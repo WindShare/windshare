@@ -185,11 +185,11 @@ func (a *Application) watchAccount() {
 			a.snapshotLocked()
 			a.mu.Unlock()
 			select {
-			case <-a.accountContext.Done():
+			case <-a.lifetime.Done():
 				return
 			case <-changed:
 			case requestID := <-a.accountReloads:
-				err := a.deps.accounts.ReloadSelection(a.accountContext)
+				err := a.deps.accounts.ReloadSelection(a.lifetime)
 				a.deps.log("host.account_selection_reload_completed", map[string]string{
 					"request_id": requestID, "error": errorText(err),
 				})
@@ -299,7 +299,7 @@ func (a *Application) accountCommand(request Request) error {
 	return nil
 }
 func (a *Application) runAccountCommand(input AccountInput) error {
-	service, ctx := a.deps.accounts, a.accountContext
+	service, ctx := a.deps.accounts, a.lifetime
 	switch input.Action {
 	case "register":
 		return service.Register(ctx)

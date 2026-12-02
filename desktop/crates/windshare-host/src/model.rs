@@ -9,6 +9,7 @@ use std::{
 pub struct Snapshot {
     pub session_id: String,
     pub revision: u64,
+    pub supershare_redemption: Option<crate::SuperShareRedemption>,
     pub shares: Vec<Share>,
     #[serde(default)]
     pub setup: Setup,
@@ -347,6 +348,7 @@ pub struct Model {
     pub operations: Vec<Operation>,
     pub command_error: Option<Failure>,
     pub account_request: crate::AccountRequest,
+    pub supershare_request: crate::SuperShareRequest,
     pub setup_request: crate::SetupRequest,
     pub sender_trace: SenderTrace,
     pub sender_trace_change: SenderTraceChange,
@@ -365,6 +367,7 @@ impl Default for Model {
             operations: Vec::new(),
             command_error: None,
             account_request: crate::AccountRequest::Idle,
+            supershare_request: crate::SuperShareRequest::default(),
             setup_request: crate::SetupRequest::Idle,
             sender_trace: SenderTrace::Unavailable,
             sender_trace_change: SenderTraceChange::Idle,
@@ -563,6 +566,8 @@ impl Model {
         self.preferences = snapshot.preferences;
         self.account = snapshot.account;
         self.sender_trace = snapshot.sender_trace;
+        self.supershare_request
+            .reconcile(snapshot.supershare_redemption);
         self.reconcile_account_request();
         self.reconcile_setup_request();
         // A full snapshot replaces accepted state, but cannot erase unsent local

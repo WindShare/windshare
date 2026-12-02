@@ -4,13 +4,14 @@ import { parseAllowedOrigins, resolveCryptoCheckoutApiKey, type DonationsEnv } f
 import {
   MAX_CRYPTO_INTENT_BODY_BYTES,
   adminSecurityHeaders,
-  getClientIp,
   getDonationWallStub,
   hasMediaType,
   jsonResponse,
   parseJsonObject,
   readBoundedText,
 } from './http'
+import { requestSource } from './source'
+import { handleRedeem } from './supershare/redeem'
 import { logCryptoIntentCreated, logCryptoInvoiceFailed } from './log'
 import {
   MAX_DISPLAY_NAME_CODEPOINTS,
@@ -118,6 +119,10 @@ function normalizeApiOrigin(raw: string): string {
   return new URL(raw).origin
 }
 
+function cryptoAmount(value: unknown): number | null {
+  return typeof value === 'string' || typeof value === 'number' ? parseCryptoUsdAmount(value) : null
+}
+
 async function handleCreateCryptoIntent(
   request: Request,
   env: DonationsEnv,
@@ -147,11 +152,7 @@ async function handleCreateCryptoIntent(
     return jsonResponse({ error: 'invalid_json' }, 400, cors)
   }
 
-  const rawAmount = parsed.amountUsd
-  if (typeof rawAmount !== 'string' && typeof rawAmount !== 'number') {
-    return jsonResponse({ error: 'invalid_amount' }, 400, cors)
-  }
-  const requestedUsdMinor = parseCryptoUsdAmount(rawAmount)
+  const requestedUsdMinor = cryptoAmount(parsed.amountUsd)
   if (requestedUsdMinor === null) {
     return jsonResponse({ error: 'invalid_amount' }, 400, cors)
   }
@@ -165,8 +166,10 @@ async function handleCreateCryptoIntent(
     MAX_MESSAGE_CODEPOINTS,
   )
 
+  const source = requestSource(request, env.TRUSTED_PROXY_IPS)
+  if (!source.ok) return jsonResponse({ error: source.error }, source.status, cors)
   const created = await getDonationWallStub(env).createCryptoIntent({
-    clientIp: getClientIp(request),
+    clientIp: source.key,
     displayName,
     message,
     requestedUsdMinor,
@@ -264,6 +267,8 @@ export async function handleWorkerFetch(
   if (method === 'POST' && pathname === '/v1/donations/crypto-intents') {
     return handleCreateCryptoIntent(request, env, runtime)
   }
+
+  if (method === 'POST' && pathname === '/v1/supershare/redeem') return handleRedeem(request, env, runtime.nowSec)
 
   const webhookResponse = await handleWebhookRoute(request, env, pathname, runtime)
   if (webhookResponse !== null) return webhookResponse

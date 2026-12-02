@@ -540,3 +540,55 @@ fn guest_setup_local_rejection_routes_to_setup_request_instead_of_command_error(
     ));
     assert!(controller.model().command_error.is_none());
 }
+
+#[test]
+fn redemption_reconciles_its_own_receipt_without_blocking_quit() {
+    let (controller, receiver) = controller();
+    let submit = || controller.redeem_supershare_code("private".into(), "opaque".into());
+    let id = submit().unwrap();
+    assert!(submit().is_none());
+    assert!(!controller.model().has_unfinished_work());
+    let command = receiver.try_recv().unwrap();
+    let wire = serde_json::to_value(&command).unwrap();
+    assert_eq!(wire["command"], "redeem_supershare_code");
+    assert_eq!(wire["supershare"]["idempotency_key"], "opaque");
+    let snapshot = |revision: u64, operation_id: &str| {
+        serde_json::from_value(serde_json::json!({
+            "revision": revision, "session_id":"session","shares":[],
+            "supershare_redemption":{"operation_id":operation_id,"state":"succeeded","plan":"month"}
+        }))
+        .unwrap()
+    };
+    controller.shared.update(|draft| {
+        draft.set_connection(Connection::Reconnecting("closed".into()));
+        draft.write().reconcile(snapshot(1, "previous"));
+        assert!(draft.read().supershare_request.result(&id).is_none());
+        draft.set_connection(Connection::Connected);
+        draft.write().reconcile(snapshot(2, &id));
+        draft.write().supershare_request.fail(&id);
+    });
+    assert_eq!(
+        controller.model().supershare_request.result(&id),
+        Some(RedemptionStatus::Succeeded {
+            plan: SuperSharePlan::Month
+        })
+    );
+    let next = submit().unwrap();
+    controller.shared.update(|draft| {
+        draft.write().reconcile(snapshot(3, &id));
+        draft.write().supershare_request.fail(&next);
+    });
+    assert_eq!(
+        controller.model().supershare_request.result(&next),
+        Some(RedemptionStatus::Unavailable)
+    );
+    let last = submit().unwrap();
+    controller
+        .shared
+        .update(|draft| draft.set_connection(Connection::Closed(Ok(()))));
+    assert_eq!(
+        controller.model().supershare_request.result(&last),
+        Some(RedemptionStatus::Unavailable)
+    );
+    assert!(submit().is_none());
+}

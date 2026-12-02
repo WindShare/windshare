@@ -295,7 +295,7 @@ func TestWatchCommunityNoticesIncrementsSnapshotAndStopsOnClose(t *testing.T) {
 		t.Fatalf("current snapshot CommunityNotice = %d, want 2", got)
 	}
 
-	// Closing must exit watchCommunityNotices cleanly via accountContext without closing notices.
+	// Closing must exit watchCommunityNotices cleanly via lifetime without closing notices.
 	done := make(chan error, 1)
 	go func() { done <- a.close() }()
 	select {

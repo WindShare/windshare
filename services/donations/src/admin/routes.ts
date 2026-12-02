@@ -2,15 +2,10 @@ import { randomBytes } from 'node:crypto'
 import { MIN_ADMIN_PASSWORD_LENGTH, resolveAdminPassword, type DonationsEnv } from '../env'
 import {
   ADMIN_COOKIE_NAME,
-  MAX_ADMIN_BODY_BYTES,
   adminJsonResponse,
-  getClientIp,
   getDonationWallStub,
-  hasMediaType,
   isSameOriginRequest,
   parseCookie,
-  parseJsonObject,
-  readBoundedText,
 } from '../http'
 import {
   logAdminAfdianSynced,
@@ -56,7 +51,11 @@ import {
   toAfdianCommitInput,
   type RuntimeDeps,
 } from '../webhooks/handlers'
-import { IDEMPOTENCY_KEY_HEADER, handleCreateManualDonation } from './manual'
+import { requestSource } from '../source'
+import { handleSuperShareAdmin } from '../supershare/admin-routes'
+import { readAdminJsonBody, verifyAdminMutationGuards } from './guards'
+import { IDEMPOTENCY_KEY_HEADER } from '../idempotency'
+import { handleCreateManualDonation } from './manual'
 
 const VISIBILITY_PATH_PREFIX = '/v1/admin/donations/'
 const VISIBILITY_PATH_SUFFIX = '/visibility'
@@ -133,38 +132,6 @@ async function authenticateAdmin(
   return { sessionHash, csrfToken: session.csrfToken, expiresAt: session.expiresAt }
 }
 
-function verifyAdminMutationGuards(
-  request: Request,
-  expectedOrigin: string,
-  expectedCsrf: string,
-): Response | null {
-  if (!isSameOriginRequest(request, expectedOrigin)) {
-    return adminJsonResponse({ error: 'forbidden_origin' }, 403)
-  }
-  const csrfHeader = request.headers.get('X-CSRF-Token')
-  if (csrfHeader === null || !constantTimeEqual(csrfHeader, expectedCsrf)) {
-    return adminJsonResponse({ error: 'invalid_csrf_token' }, 403)
-  }
-  return null
-}
-
-async function readAdminJsonBody(
-  request: Request,
-): Promise<{ readonly ok: true; readonly data: Record<string, unknown> } | { readonly ok: false; readonly response: Response }> {
-  if (!hasMediaType(request, 'application/json')) {
-    return { ok: false, response: adminJsonResponse({ error: 'unsupported_media_type' }, 400) }
-  }
-  const read = await readBoundedText(request, MAX_ADMIN_BODY_BYTES)
-  if (!read.ok) {
-    return { ok: false, response: adminJsonResponse({ error: 'body_too_large' }, 413) }
-  }
-  const data = parseJsonObject(read.text)
-  if (data === null) {
-    return { ok: false, response: adminJsonResponse({ error: 'invalid_json' }, 400) }
-  }
-  return { ok: true, data }
-}
-
 async function handleAdminLogin(
   request: Request,
   env: DonationsEnv,
@@ -172,7 +139,7 @@ async function handleAdminLogin(
   adminPassword: string,
   deps: RuntimeDeps,
 ): Promise<Response> {
-  if (!isSameOriginRequest(request, url.origin)) {
+  if (!isSameOriginRequest(request, url.origin, env.DONATE_PUBLIC_ORIGIN)) {
     return adminJsonResponse({ error: 'forbidden_origin' }, 403)
   }
 
@@ -183,7 +150,9 @@ async function handleAdminLogin(
   const nowSec = deps.nowSec()
   const stub = getDonationWallStub(env)
 
-  const limit = await stub.consumeAdminLoginRateLimit(getClientIp(request), nowSec)
+  const source = requestSource(request, env.TRUSTED_PROXY_IPS)
+  if (!source.ok) return adminJsonResponse({ error: source.error }, source.status)
+  const limit = await stub.consumeAdminLoginRateLimit(source.key, nowSec)
   if (!limit.allowed) {
     logAdminLogin({ ok: false, reason: 'rate_limited' })
     return adminJsonResponse(
@@ -588,7 +557,7 @@ async function handleAuthenticatedAdminMutation(
   session: AuthenticatedSession,
   deps: RuntimeDeps,
 ): Promise<Response | null> {
-  const guardError = verifyAdminMutationGuards(request, url.origin, session.csrfToken)
+  const guardError = verifyAdminMutationGuards(request, env, session.csrfToken)
   if (guardError !== null) return guardError
 
   const { method } = request
@@ -681,6 +650,8 @@ async function dispatchAdminApi(
   if (session === null) {
     return adminJsonResponse({ error: 'unauthorized' }, 401)
   }
+
+  if (pathname.startsWith('/v1/admin/supershare/')) return handleSuperShareAdmin(request, env, url, session.csrfToken, deps.nowSec)
 
   if (method === 'GET' && pathname === '/v1/admin/session') {
     const config = await getDonationWallStub(env).getAdminConfig()

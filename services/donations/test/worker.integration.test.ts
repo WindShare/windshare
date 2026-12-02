@@ -13,7 +13,7 @@ import {
 } from 'miniflare'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import type {
-  AdminDonationsPage,
+  AdminDonationsPage, CodeBatch, CodePage, CodePreview, CreatedCodes,
   DonationRecord,
   PublicWallResponse,
 } from '../src/model'
@@ -165,6 +165,7 @@ beforeEach(() => {
           ...SECRETS,
           ALLOWED_ORIGINS: `https://ws.ourworld.top,${ALLOWED_ORIGIN}`,
           DONATE_API_ORIGIN: DONATE_ORIGIN,
+          DONATE_PUBLIC_ORIGIN: 'https://donate.ourworld.top',
         },
         durableObjects: {
           DONATION_WALL: { className: 'DonationWall', useSQLite: true },
@@ -214,7 +215,7 @@ function postKofiWebhook(fields: Record<string, unknown>): Promise<DispatchRespo
   })
 }
 
-async function loginAdmin(clientIp = '198.51.100.5'): Promise<{
+async function loginAdmin(clientIp = '198.51.100.5', origin = DONATE_ORIGIN): Promise<{
   readonly response: DispatchResponse
   readonly setCookie: string
   readonly cookiePair: string
@@ -223,7 +224,7 @@ async function loginAdmin(clientIp = '198.51.100.5'): Promise<{
   const response = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/admin/login`, {
     method: 'POST',
     headers: {
-      Origin: DONATE_ORIGIN,
+      Origin: origin,
       'Content-Type': 'application/json',
       'CF-Connecting-IP': clientIp,
     },
@@ -877,4 +878,43 @@ describe('windshare-donations public wall ETag cache validation', () => {
       expect(cachedRes.headers.get('etag')).toBe(currentEtag)
     }
   })
+})
+
+it('creates and revokes authenticated batches, serializing concurrent public redemptions in SQLite', async () => {
+  const origin = 'https://donate.ourworld.top'
+  const root = DONATE_ORIGIN + '/v1/admin/supershare/'
+  const { cookiePair, data } = await loginAdmin(undefined, origin)
+  const headers = { Origin: origin, Cookie: cookiePair, 'Content-Type': 'application/json', 'X-CSRF-Token': data.csrfToken }
+  const post = (path: string, body: unknown, extra = {}) => mf.dispatchFetch(root + path, {
+    method: 'POST', headers: { ...headers, ...extra }, body: JSON.stringify(body),
+  })
+  const get = (path: string) => mf.dispatchFetch(root + path, { headers })
+  const input = { plan: 'long_term', count: 3, max_uses: 2 }
+  expect((await mf.dispatchFetch(root + 'batches')).status).toBe(401)
+  expect((await post('codes', input, { Origin: ALLOWED_ORIGIN })).status).toBe(403)
+  expect((await post('codes', input, { 'X-CSRF-Token': '' })).status).toBe(403)
+  for (const bad of [{ count: 101 }, { max_uses: 100001 }, { expires_at: 1 }, { plan: 'year' }, { note: 'x'.repeat(201) }]) {
+    expect((await post('codes', { ...input, ...bad })).status).toBe(400)
+  }
+  const { batch, codes } = await (await post('codes', input)).json() as CreatedCodes
+  const redeem = (code: string, key: string) => mf.dispatchFetch(DONATE_ORIGIN + '/v1/supershare/redeem', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key }, body: JSON.stringify({ code }),
+  })
+  const same = await Promise.all(['a', 'a'].map(key => redeem(codes[0]!, key)))
+  for (const response of same) expect(await response.json()).toEqual({ plan: 'long_term' })
+  const different = await Promise.all(['b', 'c'].map(key => redeem(codes[0]!, key)))
+  expect(different.map(response => response.status).sort()).toEqual([200, 400])
+  const batches = await (await get('batches')).json() as CodePage<CodeBatch>
+  expect(batches.items[0]?.total_used_count).toBe(2)
+  const detail = 'batches/' + batch.id + '/codes'
+  expect((await get('batches?after=bad')).status).toBe(400)
+  expect((await get(detail + '?after=bad')).status).toBe(400)
+  const page = await (await get(detail)).json() as CodePage<CodePreview>
+  expect(page.items[0]?.used_count).toBe(2)
+  expect((await post('revoke', { code_id: page.items[1]!.id })).status).toBe(200)
+  const invalid = { error: 'supershare_code_invalid' }
+  expect(await (await redeem(codes[1]!, 'a')).json()).toEqual(invalid)
+  expect((await post('revoke', { batch_id: batch.id })).status).toBe(200)
+  expect(await (await redeem(codes[2]!, 'a')).json()).toEqual(invalid)
+  expect(await (await redeem('bad', 'a')).json()).toEqual(invalid)
 })

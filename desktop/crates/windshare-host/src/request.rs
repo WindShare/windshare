@@ -19,6 +19,10 @@ pub enum Command {
         operation_id: String,
         account: crate::AccountCommand,
     },
+    RedeemSupershareCode {
+        operation_id: String,
+        supershare: crate::supershare::SuperShareInput,
+    },
     Create {
         operation_id: String,
         paths: Vec<String>,
@@ -132,6 +136,10 @@ impl Command {
                 fields.operation_id = Some(operation_id);
                 fields.action = Some(account.action());
                 "account"
+            }
+            Self::RedeemSupershareCode { operation_id, .. } => {
+                fields.operation_id = Some(operation_id);
+                "redeem_supershare_code"
             }
             Self::Create {
                 operation_id,

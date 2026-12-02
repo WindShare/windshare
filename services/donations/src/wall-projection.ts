@@ -1,3 +1,4 @@
+import { firstRow, type SqlStoragePort } from './sqlite'
 import { createHash } from 'node:crypto'
 import { logWallProjectionRebuilt, type WallProjectionRebuildReason } from './log'
 import {
@@ -34,9 +35,6 @@ const PROJECTION_FINGERPRINT_HEX_LENGTH = 16
 // Bump whenever PublicWallResponse or PublicWallEntry serialized JSON shape changes.
 export const PUBLIC_WALL_PROJECTION_SCHEMA_VERSION = 1
 
-export interface SqlStoragePort {
-  exec(query: string, ...bindings: unknown[]): Iterable<Record<string, unknown>>
-}
 
 export interface WallSnapshot {
   readonly version: number
@@ -101,13 +99,6 @@ interface ProjectionRowInspection {
   readonly currentWallVersion: number
   readonly mismatchReason: WallProjectionRebuildReason | null
   readonly row: Record<string, unknown>
-}
-
-function firstRow(cursor: Iterable<Record<string, unknown>>): Record<string, unknown> | null {
-  for (const row of cursor) {
-    return row
-  }
-  return null
 }
 
 export function computePublicWallProjectionFingerprint(

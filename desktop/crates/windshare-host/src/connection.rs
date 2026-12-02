@@ -338,6 +338,9 @@ fn apply_command_error(
                 draft.write().reject(&operation_id, error);
             }
         }
+        Some(Command::RedeemSupershareCode { operation_id, .. }) => {
+            draft.write().supershare_request.fail(&operation_id);
+        }
         Some(Command::Account { operation_id, .. }) => {
             if matches!(
                 &draft.read().account_request,

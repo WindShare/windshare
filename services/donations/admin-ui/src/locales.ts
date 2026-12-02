@@ -25,6 +25,7 @@ export interface CopyCatalog {
   readonly sessionExpired: string
   readonly navLabel: string
   readonly navDonations: string
+  readonly navCodes: string
   readonly navSettings: string
   readonly addDonation: string
   readonly syncAfdian: string
@@ -143,6 +144,7 @@ const en: CopyCatalog = {
   sessionExpired: 'Session expired. Sign in again to continue.',
   navLabel: 'Donations management',
   navDonations: 'Donations',
+  navCodes: 'Codes',
   navSettings: 'Settings',
   addDonation: 'Add donation',
   syncAfdian: 'Sync Afdian',
@@ -292,6 +294,7 @@ const zhCN: CopyCatalog = {
   sessionExpired: '登录会话已过期，请重新登录。',
   navLabel: '捐赠管理',
   navDonations: '捐赠记录',
+  navCodes: '兑换码',
   navSettings: '公开墙设置',
   addDonation: '录入赞助',
   syncAfdian: '同步爱发电',

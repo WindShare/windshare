@@ -28,7 +28,7 @@ export type WallProjectionRebuildReason =
   | 'corrupt_projection'
   | 'top_supporter_removed'
 
-function emit(level: 'info' | 'warn' | 'error', event: string, fields: Record<string, unknown>): void {
+export function emit(level: 'info' | 'warn' | 'error', event: string, fields: Record<string, unknown>): void {
   const line = JSON.stringify({ event, ...fields })
   if (level === 'error') {
     console.error(line)

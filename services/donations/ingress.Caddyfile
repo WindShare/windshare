@@ -1,0 +1,7 @@
+donate.ourworld.top {
+    tls /etc/windshare-network/tls/donate.ourworld.top/fullchain.pem /etc/windshare-network/tls/donate.ourworld.top/privkey.pem
+    reverse_proxy https://donate.windshare.cc {
+        header_up Host donate.windshare.cc
+        header_up X-Windshare-Source-Ip {remote_host}
+    }
+}

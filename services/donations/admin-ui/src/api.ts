@@ -11,6 +11,7 @@ import {
   type RestorableVisibility,
   type WallVisibility,
 } from '../../src/model'
+import { codeApi } from './codes/api'
 import type { CopyCatalog } from './locales'
 
 export interface ApiSuccess<T> {
@@ -269,6 +270,7 @@ export function formatApiError(failure: ApiFailure, t: CopyCatalog): string {
 }
 
 export class AdminApiClient {
+  readonly codes = codeApi((path, validate, options) => this.request(path, validate, { ...options, handleUnauthorized: true }))
   private csrfToken = ''
   private readonly onSessionExpired: () => void
   private readonly fetchFn: AdminFetchFn | undefined

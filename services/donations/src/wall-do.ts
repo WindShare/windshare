@@ -1,3 +1,6 @@
+import type { RateLimitDecision } from './rate-limit'
+import { SuperShareStore } from './supershare/store'
+import type { BatchCursor, BatchInput, RedeemInput, RevokeTarget } from './supershare/model'
 import { DurableObject } from 'cloudflare:workers'
 import type { DonationWallRpc, DonationsEnv } from './env'
 import type {
@@ -23,19 +26,26 @@ import {
   matchesIfNoneMatch,
   type CreateIntentResult,
   type ModerateVisibilityResult,
-  type RateLimitDecision,
 } from './wall-store'
 
 export class DonationWall extends DurableObject<DonationsEnv> implements DonationWallRpc {
   private readonly store: WallStore
+  private readonly supershare: SuperShareStore
 
   constructor(ctx: DurableObjectState, env: DonationsEnv) {
     super(ctx, env)
+    this.supershare = new SuperShareStore(ctx.storage.sql, fn => ctx.storage.transactionSync(fn))
     this.store = new WallStore(
       this.ctx.storage.sql,
       fn => this.ctx.storage.transactionSync(fn),
     )
   }
+
+  createCodes(input: BatchInput, now: number) { return this.supershare.createCodes(input, now) }
+  listCodeBatches(after: BatchCursor | null) { return this.supershare.listCodeBatches(after) }
+  listBatchCodes(batchId: string, after: number) { return this.supershare.listBatchCodes(batchId, after) }
+  revokeCodes(target: RevokeTarget) { return this.supershare.revokeCodes(target) }
+  redeemCode(input: RedeemInput) { return this.supershare.redeemCode(input) }
 
   getPublicWall(ifNoneMatch: string | null): PublicWallReadResult {
     const snapshot = this.store.getPublicWallSnapshot()

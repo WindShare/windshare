@@ -25,7 +25,7 @@ func TestHostReadinessAndJoinedShutdownAreIndependentOfConfiguration(t *testing.
 	missingConfig := filepath.Join(t.TempDir(), "missing-settings.json")
 	t.Setenv(relayconfig.ConfigFileEnvironment, missingConfig)
 	t.Setenv("WINDSHARE_TRACE", "1")
-	host, err := Start(nil)
+	host, err := Start(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestHostReadinessAndJoinedShutdownAreIndependentOfConfiguration(t *testing.
 		conn.Close()
 		t.Fatal("listener survived close")
 	}
-	host, err = Start(nil)
+	host, err = Start(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestHostRetainsSelectionWhenEngineCannotPlanNetwork(t *testing.T) {
 		},
 	}
 	t.Setenv("WINDSHARE_TRACE", "1")
-	host, err := Start(network)
+	host, err := Start(network, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestUnavailableLogStorageDoesNotPreventSharingHostStartup(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", blocked)
 	t.Setenv("XDG_CACHE_HOME", blocked)
 	t.Setenv(relayconfig.ConfigFileEnvironment, filepath.Join(t.TempDir(), "config.json"))
-	host, err := Start(nil)
+	host, err := Start(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestHostStartRoutesRelayEnrollmentThroughEngine(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(`{"profiles":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	host, err := Start(nil)
+	host, err := Start(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestHostRecordsDiagnosticStreamDropsOnClose(t *testing.T) {
 	t.Setenv(relayconfig.ConfigFileEnvironment, filepath.Join(root, "missing-settings.json"))
 	t.Setenv("WINDSHARE_TRACE", "1")
 
-	host, err := Start(nil)
+	host, err := Start(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

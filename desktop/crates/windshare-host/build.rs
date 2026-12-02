@@ -38,12 +38,22 @@ fn main() {
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("build output"));
     let library = output.join(name);
-    let status = Command::new("go")
-        .current_dir(root)
+    println!("cargo:rerun-if-env-changed=WINDSHARE_SUPERSHARE_URL");
+    let mut go = Command::new("go");
+    go.current_dir(root)
         .env("GOWORK", "off")
         .env("GOTOOLCHAIN", "local")
         .env("CGO_ENABLED", "1")
-        .args(["build", "-trimpath", "-buildmode=c-shared", "-o"])
+        .args(["build", "-trimpath", "-buildmode=c-shared"]);
+    if let Ok(origin) = env::var("WINDSHARE_SUPERSHARE_URL") {
+        assert!(
+            !origin.contains(char::is_whitespace) && !origin.contains(['\'', '"']),
+            "Invalid SuperShare origin"
+        );
+        go.arg(format!("-ldflags=-X=main.superShareOrigin={origin}"));
+    }
+    let status = go
+        .arg("-o")
         .arg(&library)
         .arg("./cmd/windshare-host")
         .status()

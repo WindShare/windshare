@@ -5,7 +5,7 @@ import {
   resolveAdminPassword,
   type DonationsEnv,
 } from '../src/env'
-import { getClientIp, normalizeClientIp } from '../src/http'
+import { normalizeClientIp, requestSource } from '../src/source'
 import { handleWorkerFetch } from '../src/router'
 import {
   createInMemoryWallStoreWithDb,
@@ -47,12 +47,12 @@ function loginRequest(password: string, clientIp: string): Request {
 describe('client IP normalization for rate-limit bucketing', () => {
   it('preserves IPv4, buckets IPv6 by /64 prefix, and unwraps IPv4-mapped IPv6 addresses', () => {
     expect(normalizeClientIp('203.0.113.42')).toBe('203.0.113.42')
-    expect(normalizeClientIp('   ')).toBe('unknown')
+    expect(normalizeClientIp('   ')).toBeNull()
 
     // Distinct host IDs and formatting variants inside the same /64 collapse to one bucket key.
     expect(normalizeClientIp('2001:db8:1:2::1')).toBe('2001:0db8:0001:0002::/64')
     expect(normalizeClientIp('2001:0DB8:0001:0002:abcd:ef01:2345:6789')).toBe('2001:0db8:0001:0002::/64')
-    expect(normalizeClientIp('2001:db8:1:2::ffff%eth0')).toBe('2001:0db8:0001:0002::/64')
+    expect(normalizeClientIp('2001:db8:1:2::ffff%eth0')).toBeNull()
     expect(normalizeClientIp('2001:db8:1:3::1')).toBe('2001:0db8:0001:0003::/64')
     expect(normalizeClientIp('::1')).toBe('0000:0000:0000:0000::/64')
     expect(normalizeClientIp('2001:db8::')).toBe('2001:0db8:0000:0000::/64')
@@ -61,14 +61,14 @@ describe('client IP normalization for rate-limit bucketing', () => {
     expect(normalizeClientIp('::ffff:192.0.2.128')).toBe('192.0.2.128')
     expect(normalizeClientIp('0:0:0:0:0:FFFF:c000:0280')).toBe('192.0.2.128')
 
-    // Malformed strings fall back deterministically without throwing.
-    expect(normalizeClientIp('2001:db8::1::2')).toBe('2001:db8::1::2')
-    expect(normalizeClientIp('1.2.3.4::1')).toBe('1.2.3.4::1')
+    // Only a single unscoped address can identify the peer.
+    expect(normalizeClientIp('2001:db8::1::2')).toBeNull()
+    expect(normalizeClientIp('1.2.3.4::1')).toBeNull()
 
-    expect(getClientIp(new Request(API_ORIGIN))).toBe('unknown')
-    expect(getClientIp(new Request(API_ORIGIN, {
+    expect(requestSource(new Request(API_ORIGIN))).toEqual({ ok: true, key: 'unknown' })
+    expect(requestSource(new Request(API_ORIGIN, {
       headers: { 'CF-Connecting-IP': '2001:db8:a:b::99' },
-    }))).toBe('2001:0db8:000a:000b::/64')
+    }))).toEqual({ ok: true, key: '2001:0db8:000a:000b::/64' })
   })
 })
 /* eslint-enable sonarjs/no-hardcoded-ip */

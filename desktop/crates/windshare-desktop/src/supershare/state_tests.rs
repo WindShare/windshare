@@ -26,9 +26,9 @@ fn month_after_long_term_preserves_long_term_and_updates_payment() {
         start + Duration::from_hours(10 * 24),
     );
 
-    assert_eq!(activation.entitlement, Entitlement::LongTerm);
+    assert_eq!(activation.entitlement(), Entitlement::LongTerm);
     assert_eq!(activation.plan(), Plan::LongTerm);
-    assert_eq!(activation.payment, Payment::WeChat);
+    assert_eq!(activation.payment(), Some(Payment::WeChat));
     assert!(!state.has_deadline());
     assert_eq!(state.page, Page::ActivationComplete(Plan::LongTerm));
 
@@ -37,7 +37,7 @@ fn month_after_long_term_preserves_long_term_and_updates_payment() {
         state.page,
         Page::Enabled {
             plan: Plan::LongTerm,
-            payment: Payment::WeChat,
+            payment: Some(Payment::WeChat),
         }
     );
     assert_eq!(
@@ -61,7 +61,7 @@ fn month_extends_from_remaining_deadline_when_still_active() {
 
     assert_eq!(
         extended,
-        Activation {
+        Activation::Purchased {
             entitlement: Entitlement::Month {
                 expires: start + MONTH_DURATION * 2,
             },
@@ -82,7 +82,7 @@ fn month_starts_from_now_when_existing_month_already_expired() {
     let renewed = state.enable(Plan::Month, Payment::WeChat, later);
 
     assert_eq!(
-        renewed.entitlement,
+        renewed.entitlement(),
         Entitlement::Month {
             expires: later + MONTH_DURATION,
         }
@@ -102,7 +102,7 @@ fn long_term_upgrades_active_month_entitlement() {
         start + Duration::from_hours(5 * 24),
     );
 
-    assert_eq!(upgraded.entitlement, Entitlement::LongTerm);
+    assert_eq!(upgraded.entitlement(), Entitlement::LongTerm);
     assert!(!state.has_deadline());
     assert_eq!(state.page, Page::ActivationComplete(Plan::LongTerm));
 }
@@ -113,9 +113,9 @@ fn month_overflow_promotes_to_long_term_without_panicking() {
     let max_time = max_system_time();
 
     let fresh = Activation::extend(None, Plan::Month, Payment::Alipay, max_time);
-    assert_eq!(fresh.entitlement, Entitlement::LongTerm);
+    assert_eq!(fresh.entitlement(), Entitlement::LongTerm);
 
-    let near_max = Activation {
+    let near_max = Activation::Purchased {
         entitlement: Entitlement::Month {
             expires: max_time - Duration::from_secs(1),
         },
@@ -124,7 +124,7 @@ fn month_overflow_promotes_to_long_term_without_panicking() {
     let extended = Activation::extend(Some(near_max), Plan::Month, Payment::WeChat, start);
     assert_eq!(
         extended,
-        Activation {
+        Activation::Purchased {
             entitlement: Entitlement::LongTerm,
             payment: Payment::WeChat,
         }

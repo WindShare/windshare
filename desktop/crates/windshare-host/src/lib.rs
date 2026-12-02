@@ -10,6 +10,7 @@ mod connection;
 mod model;
 mod request;
 mod setup;
+mod supershare;
 pub use config_failure::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
 };
@@ -18,6 +19,7 @@ pub use setup::{
     PreferenceEdit, RelayMode, RelayOperation, RelayPreferences, SavedRelay, Setup, SetupContext,
     SetupRecovery, SetupRequest, SetupRequestKind, SetupSettlement,
 };
+pub use supershare::{RedemptionStatus, SuperSharePlan, SuperShareRedemption, SuperShareRequest};
 
 #[cfg(test)]
 #[path = "lifecycle_tests.rs"]
@@ -79,6 +81,9 @@ impl ModelDraft<'_> {
 
     fn set_connection(&mut self, connection: Connection) {
         if self.read().connection != connection {
+            if matches!(connection, Connection::Closed(_)) {
+                self.write().supershare_request.close();
+            }
             self.write().connection = connection;
         }
     }

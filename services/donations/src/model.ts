@@ -12,7 +12,6 @@ export const MAX_MESSAGE_CODEPOINTS = 140
 export const MAX_HIDE_REASON_CODEPOINTS = 140
 export const MAX_ADMIN_SEARCH_CODEPOINTS = 64
 export const MAX_MANUAL_EXTERNAL_ID_CODEPOINTS = 96
-export const MAX_MANUAL_IDEMPOTENCY_KEY_LENGTH = 128
 export const MAX_FUTURE_SKEW_SECONDS = 60
 
 export const DONATION_PROVIDERS = ['afdian', 'kofi', 'nowpayments', 'direct'] as const
@@ -274,6 +273,9 @@ export function emptyVisibilityCounts(): AdminVisibilityCounts {
     private_donor: 0,
   }
 }
+
+export { MAX_CODES, MAX_USES, MAX_NOTE_LENGTH } from './supershare/model'
+export type { BatchInput, CodeBatch, CodePage, CodePreview, CreatedCodes, RevokeTarget, SuperSharePlan } from './supershare/model'
 
 export interface AdminSessionRecord {
   readonly csrfToken: string

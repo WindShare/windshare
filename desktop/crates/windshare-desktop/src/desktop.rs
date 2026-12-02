@@ -63,7 +63,11 @@ impl Desktop {
         });
         let link_input =
             cx.new(|cx| Input::new(locale.text(Text::ShareLink), cx).accent(Tone::Lavender));
-        let super_share = cx.new(|cx| crate::supershare::SuperShare::new(window, preview, cx));
+        let redeem_mode = match &runtime {
+            Runtime::Preview(_) => crate::supershare::RedeemMode::Preview,
+            Runtime::Native(session) => crate::supershare::RedeemMode::Native(session.host.clone()),
+        };
+        let super_share = cx.new(|cx| crate::supershare::SuperShare::new(window, redeem_mode, cx));
         let mut subscriptions = vec![
             cx.observe(&super_share, |_, _, cx| cx.notify()),
             cx.subscribe_in(&super_share, window, |this, _, _, window, cx| {

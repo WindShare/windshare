@@ -1,3 +1,4 @@
+import { parseOptionalIdempotencyKey } from '../idempotency'
 import type { DonationsEnv } from '../env'
 import { adminJsonResponse, getDonationWallStub } from '../http'
 import {
@@ -9,16 +10,12 @@ import {
   DONATION_PROVIDERS,
   MAX_DISPLAY_NAME_CODEPOINTS,
   MAX_MANUAL_EXTERNAL_ID_CODEPOINTS,
-  MAX_MANUAL_IDEMPOTENCY_KEY_LENGTH,
   MAX_MESSAGE_CODEPOINTS,
   type CreateManualDonationInput,
   type DonationProvider,
 } from '../model'
 import { parseFixedPointAmount, sanitizePlainText } from '../sanitize'
 import type { RuntimeDeps } from '../webhooks/handlers'
-
-export const IDEMPOTENCY_KEY_HEADER = 'Idempotency-Key'
-const MANUAL_IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]+$/
 
 export type ManualDonationParseResult =
   | { readonly ok: true; readonly input: CreateManualDonationInput }
@@ -65,21 +62,6 @@ function parseOptionalDonatedAt(
     return { ok: false }
   }
   return { ok: true, value: raw }
-}
-
-function parseOptionalIdempotencyKey(
-  raw: string | null,
-): { readonly ok: true; readonly value: string | null } | { readonly ok: false } {
-  if (raw === null) return { ok: true, value: null }
-  const trimmed = raw.trim()
-  if (
-    trimmed.length === 0
-    || trimmed.length > MAX_MANUAL_IDEMPOTENCY_KEY_LENGTH
-    || !MANUAL_IDEMPOTENCY_KEY_PATTERN.test(trimmed)
-  ) {
-    return { ok: false }
-  }
-  return { ok: true, value: trimmed }
 }
 
 export function parseManualDonationInput(

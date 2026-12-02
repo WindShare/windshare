@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { IDEMPOTENCY_KEY_HEADER, parseManualDonationInput } from '../src/admin/manual'
+import { IDEMPOTENCY_KEY_HEADER, MAX_IDEMPOTENCY_KEY_LENGTH } from '../src/idempotency'
+import { parseManualDonationInput } from '../src/admin/manual'
 import type { DonationsEnv } from '../src/env'
 import {
-  MAX_MANUAL_IDEMPOTENCY_KEY_LENGTH,
   type AdminVisibilityCounts,
   type DonationRecord,
 } from '../src/model'
@@ -49,7 +49,7 @@ describe('manual donation Idempotency-Key validation and WallStore invariants', 
       '   ',
       'has space',
       'bad/slash',
-      'a'.repeat(MAX_MANUAL_IDEMPOTENCY_KEY_LENGTH + 1),
+      'a'.repeat(MAX_IDEMPOTENCY_KEY_LENGTH + 1),
     ]) {
       expect(parseManualDonationInput({ amount: '20', currency: 'USD' }, invalidKey)).toEqual({
         ok: false,

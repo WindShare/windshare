@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { IDEMPOTENCY_KEY_HEADER } from '../src/admin/manual'
+import { IDEMPOTENCY_KEY_HEADER } from '../src/idempotency'
 import type { DonationsEnv } from '../src/env'
 import type { DonationRecord, PublicWallResponse } from '../src/model'
 import { handleWorkerFetch } from '../src/router'

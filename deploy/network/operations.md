@@ -51,6 +51,13 @@ records. Private keys and API credentials stay outside the checkout.
 
 For subsequent binary changes use the [host installer](#official-node-upgrades).
 
+For the independent donations Worker, provision `donate.ourworld.top` as a SaaS custom
+hostname with the same fallback. Issue and register its DNS-01 certificate on `cn1` as below,
+then import [the donations ingress](../../services/donations/ingress.Caddyfile). From
+`services/donations`, set the exact ingress egress addresses with `pnpm exec wrangler secret put TRUSTED_PROXY_IPS`.
+After certificate validation and Worker deployment, set the AliDNS mainland A record to
+`cn1` and the overseas CNAME to the SaaS fallback. Verify `/healthz` and `/admin#codes` on both lines.
+
 ## Certificate renewal
 
 Install pinned `acme.sh` 3.1.6 in `/opt/windshare-acme/3.1.6`, with private
@@ -63,7 +70,7 @@ scope is the DNS zone, not an individual TXT record. Store `Ali_Key` and `Ali_Se
 
 Issue each split-line host separately with
 `--server letsencrypt --dns dns_ali --keylength ec-256 -d <host>` (`ws.ourworld.top`,
-and `api.ourworld.top` on trusted mainland API ingress hosts), using the home/config
+`api.ourworld.top` on trusted mainland API ingress hosts, and `donate.ourworld.top` on `cn1`), using the home/config
 paths above. Install each host's full chain and key into
 `/etc/windshare-network/tls/<host>/{fullchain,privkey}.pem` (directories `0750`,
 files `0640`, `root:caddy`, or the Nginx group when using Nginx) so every DNS-01
