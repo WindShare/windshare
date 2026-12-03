@@ -163,11 +163,13 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 	}
 	app.writeCompleteLine("Relay mode: %s. Share website: %s", mode, front)
 	if receipt.ConfiguredOnly && len(receipt.ActiveRelays) == 0 {
-		app.writeCompleteLine("No saved relay is enabled, so shares cannot start in selected mode. Run %s relay enable %s or %s relay mode automatic.",
-			command.Name, relayURLCommandArg(receipt.RelayURL), command.Name)
+		app.writeCompleteLine("No saved relay is enabled, so shares cannot start in selected mode. Run %s or %s relay mode automatic.",
+			relayActionCommand("enable", relayURLCommandArg(receipt.RelayURL, hostShellIsWindows())), command.Name)
 	}
 	if receipt.OfferedFrontend != "" && receipt.OfferedFrontend != front {
-		app.writeCompleteLine("Use your receiver website: %s relay frontend %s", command.Name, receipt.OfferedFrontend)
+		if hint, ok := offeredFrontendHint(receipt.OfferedFrontend, hostShellIsWindows()); ok {
+			app.writeCompleteLine("%s", hint)
+		}
 	}
 	return ExitOK
 }
@@ -216,25 +218,44 @@ func relayCancelExitCode(err error) int {
 	return ExitFailure
 }
 
+func relayActionCommand(action string, target shellArgument) string {
+	return command.Name + " relay " + action + " " + string(target)
+}
+
+// offeredFrontendHint formats a remote-advertised receiver website as a
+// copy-paste command and suppresses the hint when the value cannot be quoted
+// safely for the host shell.
+func offeredFrontendHint(offered string, windows bool) (string, bool) {
+	target, ok := formatShellArgument(offered, windows)
+	if !ok {
+		return "", false
+	}
+	return "Use your receiver website: " + relayActionCommand("frontend", target), true
+}
+
 func (app *App) writeInterruptedRelaySetupHint(err error) {
 	var failure *relaysetup.SetupError
 	if !errors.As(err, &failure) {
 		return
 	}
-	recovery := failure.Recovery
+	app.writeCompleteLine("%s", interruptedRelaySetupHint(failure.Recovery, hostShellIsWindows()))
+}
+
+func interruptedRelaySetupHint(recovery relaysetup.Recovery, windows bool) string {
+	cancelCmd := relayActionCommand("cancel", relayURLCommandArg(recovery.RelayURL, windows))
 	switch recovery.Action {
 	case relaysetup.RecoveryRestart:
-		app.writeCompleteLine("No pending setup was recorded; run the same command to start again.")
+		return "No pending setup was recorded; run the same command to start again."
 	case relaysetup.RecoveryContinue:
-		app.writeCompleteLine("Setup was saved. Run the same command to continue, or %s relay cancel %s.", command.Name, recovery.RelayURL)
+		return "Setup was saved. Run the same command to continue, or cancel it with: " + cancelCmd
 	case relaysetup.RecoveryCancel:
-		app.writeCompleteLine("Cancel the saved setup with %s relay cancel %s, then run the same command again.", command.Name, recovery.RelayURL)
+		return "Run " + cancelCmd + " to cancel the saved setup, then run the same command again."
 	case relaysetup.RecoveryRetryCancel:
-		app.writeCompleteLine("Cancellation is unfinished; run %s relay cancel %s to finish it.", command.Name, recovery.RelayURL)
+		return "Cancellation is unfinished; run " + cancelCmd + " to finish it."
 	case relaysetup.RecoveryBlocked:
-		app.writeCompleteLine("Finish the pending setup for %s, or run %s relay cancel %s.", recovery.RelayURL, command.Name, recovery.RelayURL)
+		return "Finish the pending setup for " + recovery.RelayURL + ", or cancel it with: " + cancelCmd
 	default:
-		app.writeCompleteLine("Setup state could not be confirmed.")
+		return "Setup state could not be confirmed."
 	}
 }
 

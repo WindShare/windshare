@@ -57,9 +57,9 @@ func TestFormatShellPathRoundTripsThroughWindowsShells(t *testing.T) {
 			t.Skip("cmd.exe unavailable")
 		}
 		for _, path := range paths {
-			formatted, ok := formatShellPath(path, true)
+			formatted, ok := formatShellArgument(path, true)
 			if !ok {
-				t.Fatalf("formatShellPath(%q, true) fell back to placeholder", path)
+				t.Fatalf("formatShellArgument(%q, true) fell back to placeholder", path)
 			}
 			cmd := exec.CommandContext(context.Background(), comspec)
 			cmd.Env = env
@@ -88,9 +88,9 @@ func TestFormatShellPathRoundTripsThroughWindowsShells(t *testing.T) {
 			var script strings.Builder
 			script.WriteString("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n")
 			for _, path := range paths {
-				formatted, ok := formatShellPath(path, true)
+				formatted, ok := formatShellArgument(path, true)
 				if !ok {
-					t.Fatalf("formatShellPath(%q, true) fell back to placeholder", path)
+					t.Fatalf("formatShellArgument(%q, true) fell back to placeholder", path)
 				}
 				fmt.Fprintf(&script, "& '%s' '-test.run=^TestWindowsShellArgvHelper$' '--' -o %s --operation abc\n", strings.ReplaceAll(exe, "'", "''"), formatted)
 			}

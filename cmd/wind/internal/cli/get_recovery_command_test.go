@@ -53,12 +53,12 @@ func TestFormatShellPathPastesAsOneShellArgument(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			formatted, ok := formatShellPath(test.path, test.windows)
+			formatted, ok := formatShellArgument(test.path, test.windows)
 			if ok != test.wantOK {
-				t.Fatalf("formatShellPath(%q, %v) ok=%v, want %v (formatted=%q)", test.path, test.windows, ok, test.wantOK, formatted)
+				t.Fatalf("formatShellArgument(%q, %v) ok=%v, want %v (formatted=%q)", test.path, test.windows, ok, test.wantOK, formatted)
 			}
-			if ok && formatted != test.want {
-				t.Fatalf("formatShellPath(%q, %v) = %s, want %s", test.path, test.windows, formatted, test.want)
+			if ok && string(formatted) != test.want {
+				t.Fatalf("formatShellArgument(%q, %v) = %s, want %s", test.path, test.windows, formatted, test.want)
 			}
 			if got := string(recoveryOutputDirectoryArg(test.path, test.windows)); got != test.want {
 				t.Fatalf("recoveryOutputDirectoryArg(%q, %v) = %s, want %s", test.path, test.windows, got, test.want)
@@ -79,11 +79,11 @@ func TestFormatShellPathRoundTripsThroughPOSIXShell(t *testing.T) {
 	for _, path := range []string{
 		"/home/me/Downloads", "/home/me/My Downloads", "/tmp/it's $HOME;`x`&<y>|*?!", "/tmp/'''", `/tmp/a\b`, "/tmp/下载 文件", "/tmp/~user/{a,b}/[c]#d",
 	} {
-		quoted, ok := formatShellPath(path, false)
+		quoted, ok := formatShellArgument(path, false)
 		if !ok {
-			t.Fatalf("formatShellPath(%q, false) unexpectedly fell back to placeholder", path)
+			t.Fatalf("formatShellArgument(%q, false) unexpectedly fell back to placeholder", path)
 		}
-		output, err := exec.CommandContext(context.Background(), shell, "-c", "printf %s "+quoted).Output()
+		output, err := exec.CommandContext(context.Background(), shell, "-c", "printf %s "+string(quoted)).Output()
 		if err != nil || string(output) != path {
 			t.Fatalf("sh received %q (err=%v) for %s, want %q", output, err, quoted, path)
 		}
