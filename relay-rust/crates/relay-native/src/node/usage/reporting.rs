@@ -617,10 +617,16 @@ impl Reporter {
         domain: &[u8],
         request: &(impl Serialize + Sync),
     ) -> Result<(SignedReply, bool), AuthorityError> {
-        let signed = trust::sign(domain, &serde_json::to_vec(request)?, &self.signing_key);
-        if signed.len() > MAX_REPORT_BYTES {
-            return Err(AuthorityError::transient(anyhow!("oversized node request")));
+        let payload = serde_json::to_vec(request)?;
+        if payload
+            .len()
+            .saturating_add(ed25519_dalek::Signature::BYTE_SIZE)
+            > MAX_REPORT_BYTES
+        {
+            return Err(AuthorityError::rejected(anyhow!("oversized node request")));
         }
+        let signed = trust::sign(domain, &payload, &self.signing_key);
+        debug_assert!(signed.len() <= MAX_REPORT_BYTES);
         let mut response = self
             .client
             .post(format!(

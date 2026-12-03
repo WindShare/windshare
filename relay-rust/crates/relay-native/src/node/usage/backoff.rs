@@ -33,7 +33,8 @@ pub(super) enum FailureClass {
     RateLimited,
     /// HTTP 401/403 (unregistered, retired, or invalid node signature).
     Unauthorized,
-    /// Other HTTP 4xx (such as 400 `Fault::Invalid`, 404, or 413) unlikely to clear on immediate retry.
+    /// Deterministic client/payload rejection (HTTP 4xx such as 400/404/413, or local pre-send
+    /// request overflow) unlikely to clear on immediate retry.
     Rejected,
 }
 
@@ -79,6 +80,15 @@ impl AuthorityError {
     pub fn transient(source: impl Into<anyhow::Error>) -> Self {
         Self {
             class: FailureClass::Transient,
+            status: None,
+            retry_after: None,
+            source: source.into(),
+        }
+    }
+
+    pub fn rejected(source: impl Into<anyhow::Error>) -> Self {
+        Self {
+            class: FailureClass::Rejected,
             status: None,
             retry_after: None,
             source: source.into(),

@@ -13,6 +13,7 @@ use windshare_relay_access::{
 };
 
 const NEXT_USAGE_BATCH_SQL: &str = "SELECT slot,node,created_at,records,seq,batch_id FROM usage_outbox WHERE issuer=?1 ORDER BY slot LIMIT 1";
+pub const OVERSIZED_USAGE_BATCH_REASON: &str = "oversized_usage_batch";
 pub const USAGE_SEQUENCE_CONFLICT_REASON: &str = "usage_sequence_conflict";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -251,7 +252,7 @@ impl Database {
                 drop(connection);
                 return Ok(NextUsageBatch::Empty);
             };
-            match decode_outbox_row(row, issuer, node, acknowledged) {
+            match decode_outbox_row(row, issuer, node, acknowledged)? {
                 DecodedRow::Ready(pending) => {
                     drop(connection);
                     return Ok(NextUsageBatch::Ready(Box::new(pending)));
@@ -467,109 +468,131 @@ fn decode_outbox_row(
     issuer: Issuer,
     active_node: [u8; 32],
     acknowledged: u64,
-) -> DecodedRow {
+) -> Result<DecodedRow> {
     let (slot, node_bytes, raw_created_at, raw_records, raw_seq, raw_batch_id) = row;
     let Ok(batch_node): std::result::Result<[u8; 32], _> = node_bytes.try_into() else {
-        return DecodedRow::Quarantine {
+        return Ok(DecodedRow::Quarantine {
             slot,
             reason: "metadata_mismatch",
             batch_node: None,
-        };
+        });
     };
     if batch_node != active_node {
-        return DecodedRow::Quarantine {
+        return Ok(DecodedRow::Quarantine {
             slot,
             reason: "node_identity_mismatch",
             batch_node: Some(batch_node),
-        };
+        });
     }
     let Ok(created_at) = u64::try_from(raw_created_at) else {
-        return DecodedRow::Quarantine {
+        return Ok(DecodedRow::Quarantine {
             slot,
             reason: "invalid_usage_batch",
             batch_node: Some(batch_node),
-        };
+        });
     };
     let Ok(records) = serde_json::from_slice::<Vec<UsageRecord>>(&raw_records) else {
-        return DecodedRow::Quarantine {
+        return Ok(DecodedRow::Quarantine {
             slot,
             reason: "invalid_json",
             batch_node: Some(batch_node),
-        };
+        });
     };
     if !valid_usage_records(&records, created_at) {
-        return DecodedRow::Quarantine {
+        return Ok(DecodedRow::Quarantine {
             slot,
             reason: "invalid_usage_batch",
             batch_node: Some(batch_node),
-        };
+        });
     }
     match (raw_seq, raw_batch_id) {
-        (None, None) => DecodedRow::Unstamped(UnstampedRow {
-            slot,
-            created_at,
-            records,
-        }),
+        (None, None) => {
+            let next_seq = NonZeroU64::new(acknowledged.saturating_add(1).min(MAX_USAGE_SEQ))
+                .expect("positive sequence limit");
+            if !super::usage_batch::Budget::fits_unstamped(
+                issuer,
+                batch_node,
+                created_at,
+                next_seq,
+                raw_records.len(),
+                &records,
+            )? {
+                return Ok(DecodedRow::Quarantine {
+                    slot,
+                    reason: OVERSIZED_USAGE_BATCH_REASON,
+                    batch_node: Some(batch_node),
+                });
+            }
+            Ok(DecodedRow::Unstamped(UnstampedRow {
+                slot,
+                created_at,
+                records,
+            }))
+        }
         (Some(stored_seq), Some(id_bytes)) => {
             let Ok(parsed_seq) = u64::try_from(stored_seq) else {
-                return DecodedRow::Quarantine {
+                return Ok(DecodedRow::Quarantine {
                     slot,
                     reason: "metadata_mismatch",
                     batch_node: Some(batch_node),
-                };
+                });
             };
             let Some(seq) = NonZeroU64::new(parsed_seq).filter(|s| s.get() <= MAX_USAGE_SEQ) else {
-                return DecodedRow::Quarantine {
+                return Ok(DecodedRow::Quarantine {
                     slot,
                     reason: "metadata_mismatch",
                     batch_node: Some(batch_node),
-                };
+                });
             };
             let Ok(id): std::result::Result<[u8; 16], _> = id_bytes.try_into() else {
-                return DecodedRow::Quarantine {
+                return Ok(DecodedRow::Quarantine {
                     slot,
                     reason: "metadata_mismatch",
                     batch_node: Some(batch_node),
-                };
+                });
             };
             if id == [0; 16] {
-                return DecodedRow::Quarantine {
+                return Ok(DecodedRow::Quarantine {
                     slot,
                     reason: "metadata_mismatch",
                     batch_node: Some(batch_node),
-                };
+                });
             }
             if seq.get() < acknowledged {
-                return DecodedRow::Quarantine {
+                return Ok(DecodedRow::Quarantine {
                     slot,
                     reason: "usage_sequence_superseded",
                     batch_node: Some(batch_node),
-                };
+                });
             }
             if seq.get() > acknowledged.saturating_add(1) {
-                return DecodedRow::Quarantine {
+                return Ok(DecodedRow::Quarantine {
                     slot,
                     reason: "usage_sequence_gap",
                     batch_node: Some(batch_node),
-                };
+                });
             }
-            DecodedRow::Ready(PendingUsageBatch {
-                slot,
-                seq,
-                batch: Batch {
-                    id,
-                    node: batch_node,
-                    issuer,
-                    created_at,
-                    body: ReportBody::Usage { seq, records },
-                },
-            })
+            let batch = Batch {
+                id,
+                node: batch_node,
+                issuer,
+                created_at,
+                body: ReportBody::Usage { seq, records },
+            };
+            if !super::usage_batch::Budget::fits_stamped(&batch, raw_records.len())? {
+                return Ok(DecodedRow::Quarantine {
+                    slot,
+                    reason: OVERSIZED_USAGE_BATCH_REASON,
+                    batch_node: Some(batch_node),
+                });
+            }
+            Ok(DecodedRow::Ready(PendingUsageBatch { slot, seq, batch }))
         }
-        (Some(_), None) | (None, Some(_)) => DecodedRow::Quarantine {
+        (Some(_), None) | (None, Some(_)) => Ok(DecodedRow::Quarantine {
             slot,
             reason: "metadata_mismatch",
             batch_node: Some(batch_node),
-        },
+        }),
     }
 }
 

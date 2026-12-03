@@ -1,6 +1,8 @@
 use super::*;
-use crate::storage::node_control::NextUsageBatch;
-use windshare_relay_access::usage::UsageRecord;
+use crate::storage::node_control::{NextUsageBatch, OVERSIZED_USAGE_BATCH_REASON};
+use windshare_relay_access::usage::{
+    DayInterval, MAX_RECORD_INTERVALS, MAX_REPORT_BYTES, USAGE_DOMAIN, UsageRecord,
+};
 
 fn enqueue_batches(harness: &TestHarness, count: usize) {
     let node = harness.reporter.signing_key.verifying_key().to_bytes();
@@ -260,4 +262,91 @@ async fn usage_conflict_wakes_backed_off_status_heartbeat() {
             authority_recoveries: 1,
         }
     );
+}
+
+fn oversized_valid_records(wall_now: u64) -> Vec<UsageRecord> {
+    let intervals: Vec<_> = (0..u32::try_from(MAX_RECORD_INTERVALS).unwrap())
+        .map(|i| DayInterval(2 * i, 2 * i + 1))
+        .collect();
+    let day = (wall_now / DAY_SECONDS).saturating_sub(1);
+    let records: Vec<_> = (1u8..=12)
+        .map(|account| UsageRecord {
+            account: [account; 16],
+            day,
+            bytes: 128,
+            priority_intervals: intervals.clone(),
+        })
+        .collect();
+    assert!(records.iter().all(|record| record.valid(wall_now)));
+    assert!(serde_json::to_vec(&records).unwrap().len() > MAX_REPORT_BYTES);
+    records
+}
+
+#[tokio::test]
+async fn post_classifies_local_oversized_request_as_rejected_without_sending_http() {
+    let mock = MockAuthority::new(crate::node::now().unsigned_abs());
+    let harness = TestHarness::start(mock, true).await;
+    let node = harness.reporter.signing_key.verifying_key().to_bytes();
+    let oversized_batch = Batch {
+        id: [4; 16],
+        node,
+        issuer: harness.issuer,
+        created_at: harness.wall_now,
+        body: ReportBody::Usage {
+            seq: std::num::NonZeroU64::new(1).unwrap(),
+            records: oversized_valid_records(harness.wall_now),
+        },
+    };
+
+    let error = harness
+        .reporter
+        .post("/v1/node/usage", USAGE_DOMAIN, &oversized_batch)
+        .await
+        .unwrap_err();
+    assert_eq!(error.class, FailureClass::Rejected);
+    assert_eq!(error.status, None);
+    assert_eq!(error.retry_after, None);
+    assert_eq!(harness.state.lock().unwrap().events, Vec::<&str>::new());
+}
+
+#[tokio::test]
+async fn oversized_outbox_row_is_quarantined_and_does_not_deadlock_reporting_loop() {
+    let mock = MockAuthority::new(crate::node::now().unsigned_abs());
+    let harness = TestHarness::start(mock, true).await;
+    let node = harness.reporter.signing_key.verifying_key().to_bytes();
+
+    let oversized_json = serde_json::to_vec(&oversized_valid_records(harness.wall_now)).unwrap();
+    let sql = rusqlite::Connection::open(&harness.db_path).unwrap();
+    sql.execute(
+        "INSERT INTO usage_outbox (issuer,node,created_at,records,seq,batch_id)
+         VALUES(?1,?2,?3,?4,NULL,NULL)",
+        rusqlite::params![
+            harness.issuer.as_slice(),
+            node.as_slice(),
+            i64::try_from(harness.wall_now).unwrap(),
+            &oversized_json,
+        ],
+    )
+    .unwrap();
+    drop(sql);
+    enqueue_batches(&harness, 1);
+
+    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let mut schedule = harness.schedule();
+    harness.step(&mut schedule, &signals, 0).await;
+
+    assert_eq!(schedule.usage_attempts(), 0);
+    assert_eq!(schedule.next_usage(), None);
+    assert_eq!(harness.state.lock().unwrap().acknowledged_seq, 1);
+
+    let sql = rusqlite::Connection::open(&harness.db_path).unwrap();
+    let (reason, seq): (String, Option<i64>) = sql
+        .query_row(
+            "SELECT reason,seq FROM usage_outbox_quarantine",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(reason, OVERSIZED_USAGE_BATCH_REASON);
+    assert_eq!(seq, None);
 }

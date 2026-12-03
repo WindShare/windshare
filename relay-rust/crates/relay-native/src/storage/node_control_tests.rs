@@ -1,7 +1,10 @@
 use super::*;
 use crate::Endpoint;
 use std::path::Path;
-use windshare_relay_access::{entitlement::DAY_SECONDS, usage::UsageRecord};
+use windshare_relay_access::{
+    entitlement::DAY_SECONDS,
+    usage::{DayInterval, MAX_RECORD_INTERVALS, MAX_REPORT_BYTES, UsageRecord},
+};
 
 const ISSUER_A: Issuer = [1; 32];
 const ISSUER_B: Issuer = [2; 32];
@@ -301,4 +304,249 @@ fn quarantine_conflicting_usage_moves_matching_stamped_row_and_advances_cursor()
         serde_json::from_slice::<Vec<UsageRecord>>(&raw_records).unwrap(),
         conflicting
     );
+}
+
+fn oversized_valid_records(created_at: u64) -> Vec<UsageRecord> {
+    let intervals: Vec<_> = (0..u32::try_from(MAX_RECORD_INTERVALS).unwrap())
+        .map(|i| DayInterval(2 * i, 2 * i + 1))
+        .collect();
+    let records: Vec<_> = (1u8..=12)
+        .map(|account| UsageRecord {
+            account: [account; 16],
+            day: (created_at / DAY_SECONDS).saturating_sub(1),
+            bytes: 100,
+            priority_intervals: intervals.clone(),
+        })
+        .collect();
+    assert!(valid_usage_records(&records, created_at));
+    assert!(serde_json::to_vec(&records).unwrap().len() > MAX_REPORT_BYTES);
+    records
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct QuarantinedRow {
+    reason: String,
+    seq: Option<i64>,
+    batch_id: Option<Vec<u8>>,
+    records: Vec<u8>,
+}
+
+#[test]
+fn oversized_outbox_rows_are_quarantined_without_stamping_or_blocking_later_batches() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node.db");
+    let db = open(&path);
+    db.initialize_control(DAY_SECONDS).unwrap();
+    db.sync_usage_cursor(ISSUER_A, 0).unwrap();
+
+    let oversized = oversized_valid_records(DAY_SECONDS);
+    let oversized_json = serde_json::to_vec(&oversized).unwrap();
+    let created_at = i64::try_from(DAY_SECONDS).unwrap();
+    let stamped_id = [7u8; 16];
+
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.execute(
+        "INSERT INTO usage_outbox (issuer,node,created_at,records,seq,batch_id)
+         VALUES(?1,?2,?3,?4,NULL,NULL)",
+        params![
+            ISSUER_A.as_slice(),
+            NODE.as_slice(),
+            created_at,
+            &oversized_json
+        ],
+    )
+    .unwrap();
+    sql.execute(
+        "INSERT INTO usage_outbox (issuer,node,created_at,records,seq,batch_id)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            ISSUER_A.as_slice(),
+            NODE.as_slice(),
+            created_at,
+            &oversized_json,
+            1i64,
+            stamped_id.as_slice(),
+        ],
+    )
+    .unwrap();
+    drop(sql);
+
+    let follow_up = records(9, DAY_SECONDS + 60, 256);
+    db.enqueue_usage(
+        ISSUER_A,
+        NODE,
+        DAY_SECONDS + 60,
+        std::slice::from_ref(&follow_up),
+    )
+    .unwrap();
+
+    let NextUsageBatch::Ready(next) = db.next_usage_batch(ISSUER_A, NODE).unwrap() else {
+        panic!("expected valid follow-up batch after quarantining oversized rows");
+    };
+    assert_eq!(next.seq.get(), 1);
+    assert_eq!(
+        next.batch.body,
+        ReportBody::Usage {
+            seq: NonZeroU64::new(1).unwrap(),
+            records: follow_up,
+        }
+    );
+
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let mut statement = sql
+        .prepare("SELECT reason,seq,batch_id,records FROM usage_outbox_quarantine ORDER BY slot")
+        .unwrap();
+    let quarantined: Vec<QuarantinedRow> = statement
+        .query_map([], |row| {
+            Ok(QuarantinedRow {
+                reason: row.get(0)?,
+                seq: row.get(1)?,
+                batch_id: row.get(2)?,
+                records: row.get(3)?,
+            })
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        quarantined,
+        vec![
+            QuarantinedRow {
+                reason: OVERSIZED_USAGE_BATCH_REASON.to_owned(),
+                seq: None,
+                batch_id: None,
+                records: oversized_json.clone(),
+            },
+            QuarantinedRow {
+                reason: OVERSIZED_USAGE_BATCH_REASON.to_owned(),
+                seq: Some(1),
+                batch_id: Some(stamped_id.to_vec()),
+                records: oversized_json,
+            },
+        ]
+    );
+}
+
+#[test]
+fn boundary_stamped_and_non_compact_outbox_rows_within_wire_limit_are_not_quarantined() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node.db");
+    let db = open(&path);
+    db.initialize_control(DAY_SECONDS).unwrap();
+    db.sync_usage_cursor(ISSUER_A, 0).unwrap();
+
+    let created_at = DAY_SECONDS;
+    let id = [1u8; 16];
+    let seq = NonZeroU64::new(1).unwrap();
+    let full_intervals: Vec<_> = (0..u32::try_from(MAX_RECORD_INTERVALS).unwrap())
+        .map(|i| DayInterval(2 * i, 2 * i + 1))
+        .collect();
+    let day = (created_at / DAY_SECONDS).saturating_sub(1);
+    let mut boundary_records: Vec<_> = (1u8..=10)
+        .map(|account| UsageRecord {
+            account: [account; 16],
+            day,
+            bytes: 100,
+            priority_intervals: full_intervals.clone(),
+        })
+        .collect();
+    boundary_records.push(UsageRecord {
+        account: [11u8; 16],
+        day,
+        bytes: 100,
+        priority_intervals: Vec::new(),
+    });
+    let worst_case = crate::storage::usage_batch::Budget::new(ISSUER_A, NODE, created_at).unwrap();
+    let signed_len = |records: &[UsageRecord]| {
+        let batch = Batch {
+            id,
+            node: NODE,
+            issuer: ISSUER_A,
+            created_at,
+            body: ReportBody::Usage {
+                seq,
+                records: records.to_vec(),
+            },
+        };
+        serde_json::to_vec(&batch).unwrap().len() + ed25519_dalek::Signature::BYTE_SIZE
+    };
+    let (mut low, mut high) = (1usize, full_intervals.len());
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        boundary_records.last_mut().unwrap().priority_intervals = full_intervals[..mid].to_vec();
+        if signed_len(&boundary_records) <= MAX_REPORT_BYTES {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    boundary_records.last_mut().unwrap().priority_intervals = full_intervals[..low].to_vec();
+    let boundary_json = serde_json::to_vec(&boundary_records).unwrap();
+    assert!(valid_usage_records(&boundary_records, created_at));
+    assert!(signed_len(&boundary_records) <= MAX_REPORT_BYTES);
+    assert!(
+        !worst_case.fits(boundary_json.len()),
+        "expected boundary stamped row to sit between exact wire limit and worst-case Budget"
+    );
+
+    // Also seed an unstamped row whose raw BLOB has whitespace pushing raw_records.len() above
+    // MAX_REPORT_BYTES while its canonical JSON is tiny.
+    let compact_follow_up = records(8, DAY_SECONDS + 60, 512);
+    let mut padded_json = vec![b' '; MAX_REPORT_BYTES];
+    padded_json.extend_from_slice(&serde_json::to_vec(&compact_follow_up).unwrap());
+
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.execute(
+        "INSERT INTO usage_outbox (issuer,node,created_at,records,seq,batch_id)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            ISSUER_A.as_slice(),
+            NODE.as_slice(),
+            i64::try_from(created_at).unwrap(),
+            &boundary_json,
+            1i64,
+            id.as_slice(),
+        ],
+    )
+    .unwrap();
+    sql.execute(
+        "INSERT INTO usage_outbox (issuer,node,created_at,records,seq,batch_id)
+         VALUES(?1,?2,?3,?4,NULL,NULL)",
+        params![
+            ISSUER_A.as_slice(),
+            NODE.as_slice(),
+            i64::try_from(DAY_SECONDS + 60).unwrap(),
+            &padded_json,
+        ],
+    )
+    .unwrap();
+    drop(sql);
+
+    let NextUsageBatch::Ready(first) = db.next_usage_batch(ISSUER_A, NODE).unwrap() else {
+        panic!("expected boundary stamped batch to remain deliverable");
+    };
+    assert_eq!(first.seq, seq);
+    assert_eq!(first.batch.id, id);
+    db.acknowledge_usage(ISSUER_A, first.slot, first.seq.get())
+        .unwrap();
+
+    let NextUsageBatch::Ready(second) = db.next_usage_batch(ISSUER_A, NODE).unwrap() else {
+        panic!("expected non-compact unstamped batch to stamp cleanly");
+    };
+    assert_eq!(second.seq.get(), 2);
+    assert_eq!(
+        second.batch.body,
+        ReportBody::Usage {
+            seq: NonZeroU64::new(2).unwrap(),
+            records: compact_follow_up,
+        }
+    );
+
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let quarantined: i64 = sql
+        .query_row("SELECT COUNT(*) FROM usage_outbox_quarantine", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(quarantined, 0);
 }
