@@ -57,7 +57,8 @@ server {
         add_header Cache-Control "public, max-age=60";
         add_header X-Content-Type-Options nosniff;
     }
-    location ~ ^/downloads/\. {
+    # Block dotfiles at any depth under /downloads/ (matching Caddy's hide .*) so hidden files never get immutable headers.
+    location ~ ^/downloads/(?:.*/)?\. {
         return 404;
     }
     location /downloads/ {
