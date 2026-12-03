@@ -596,3 +596,73 @@ fn capped_non_preempting_governor_stays_disabled_and_skips_egress_attribution() 
     );
     assert!(evaluated);
 }
+
+#[test]
+fn publish_capacity_refreshes_owner_classes_before_granting_pending_frames() {
+    let principal_a = [1; 16];
+    let principal_b = [2; 16];
+    let access = Service::default();
+    access
+        .configure(Policy {
+            owner_principals: vec![principal_a],
+            ..Policy::default()
+        })
+        .unwrap();
+
+    let governor = Governor::new(access.clone(), Collector::default());
+    governor.publish_capacity(Some(100_000), None, None, false, || ());
+    governor.exhaust_initial_public_credit();
+
+    let window_a = Arc::<WriteWindow>::default();
+    let window_b = Arc::<WriteWindow>::default();
+    let mut state = governor.state.lock().unwrap();
+    let now = Instant::now();
+    let lane_a = state
+        .register(
+            Key([1; 12], [1; 16], 1),
+            Attribution::Credential {
+                principal: principal_a,
+                credential: [1; 16],
+            },
+            Class::Owner,
+            Arc::default(),
+            Arc::clone(&window_a),
+        )
+        .unwrap();
+    let lane_b = state
+        .register(
+            Key([2; 12], [1; 16], 1),
+            Attribution::Credential {
+                principal: principal_b,
+                credential: [2; 16],
+            },
+            Class::Priority,
+            Arc::default(),
+            Arc::clone(&window_b),
+        )
+        .unwrap();
+    state.offer(lane_a, std::iter::once(MAX_FRAME), now);
+    state.offer(lane_b, std::iter::once(MAX_FRAME), now);
+    drop(state);
+
+    let prepared = access
+        .prepare_policy(
+            Policy {
+                owner_principals: vec![principal_b],
+                ..Policy::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    governor.publish_capacity(Some(200_000), None, None, false, || {
+        let _ = access.publish_policy(None, Some(prepared));
+    });
+
+    let mut state = governor.state.lock().unwrap();
+    assert_eq!(state.lane_class(lane_a), Class::Priority);
+    assert_eq!(state.lane_class(lane_b), Class::Owner);
+    assert!(state.take(WriterId::from(window_b.as_ref())).is_some());
+    assert!(state.take(WriterId::from(window_a.as_ref())).is_none());
+    assert!(state.waiting());
+    drop(state);
+}

@@ -197,4 +197,9 @@ impl Episodes {
         }
         emitted
     }
+
+    #[cfg(test)]
+    pub(super) fn is_active(&self, account: AccountId) -> bool {
+        self.accounts.get(&account).is_some_and(|e| e.active)
+    }
 }

@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Notify, time::Instant};
-use windshare_relay_access::{Attribution, Principal, entitlement::Class};
+use windshare_relay_access::{AccountId, Attribution, Principal, entitlement::Class};
 use windshare_relay_core::{flow::FlowKey, sessions::SessionKey};
 
 const TICK: Duration = Duration::from_millis(5);
@@ -60,6 +60,13 @@ pub struct LaneLease {
     governor: Governor,
 }
 
+#[must_use]
+#[derive(Default)]
+struct ScheduleEffects {
+    emitted: Vec<(AccountId, u64)>,
+    reclassified: Vec<(Principal, Class, Class)>,
+}
+
 impl Governor {
     pub fn new(access: Service, usage: Collector) -> Self {
         Self {
@@ -92,30 +99,32 @@ impl Governor {
         );
         // A scheduler pass must see the new rate and its admission policy together.
         let result = publish_node();
-        let mut emitted = Vec::new();
-        if change.changed {
-            if change.governed {
-                emitted = state.grant_pending(
-                    None,
-                    now,
-                    self.usage
-                        .reporting_issuer()
-                        .map(|issuer| (issuer, Sample::now(now))),
-                );
+        let effects = if change.changed {
+            let effects = if change.governed {
+                self.schedule_locked(&mut state, None, Sample::now(now), |_| {})
             } else {
-                if self.usage.is_configured() {
-                    emitted = state.close_contention(Sample::now(now));
-                }
+                let emitted = if self.usage.is_configured() {
+                    state.close_contention(Sample::now(now))
+                } else {
+                    Vec::new()
+                };
                 state.reset();
-            }
+                ScheduleEffects {
+                    emitted,
+                    reclassified: Vec::new(),
+                }
+            };
             self.paced.store(change.governed, Ordering::Release);
             self.preempting.store(change.preempting, Ordering::Release);
             if state.waiting() {
                 self.wake.notify_one();
             }
-        }
+            effects
+        } else {
+            ScheduleEffects::default()
+        };
         drop(state);
-        self.collect(&emitted);
+        self.finish_schedule(effects);
         if change.changed {
             tracing::info!(
                 event = "governor_capacity_changed",
@@ -200,12 +209,12 @@ impl Governor {
         let sample = Sample::now(Instant::now());
         let preemption = state.pacing.observe_wire(&self.egress, sample.monotonic);
         let writer = WriterId::from(window);
-        let reclassified = state.refresh_classes(&self.access, sample.utc.as_secs());
         let was_waiting = state.waiting();
-        for (lane, sizes) in flows.clone() {
-            state.offer(lane.id, sizes, sample.monotonic);
-        }
-        let emitted = state.grant_pending(Some(writer), sample.monotonic, self.meter(sample));
+        let effects = self.schedule_locked(&mut state, Some(writer), sample, |state| {
+            for (lane, sizes) in flows.clone() {
+                state.offer(lane.id, sizes, sample.monotonic);
+            }
+        });
         let grant = state.take(writer).map(|(id, permit)| {
             (
                 flows
@@ -219,17 +228,39 @@ impl Governor {
             self.wake.notify_one();
         }
         drop(state);
-        self.collect(&emitted);
+        self.finish_schedule(effects);
         log_preemption(preemption);
-        log_reclassifications(reclassified);
         grant
+    }
+
+    // Refresh cached lane/scheduler classes before any caller demand updates or
+    // grants so policy and quota transitions never schedule or meter stale classes.
+    fn schedule_locked(
+        &self,
+        state: &mut State,
+        caller: Option<WriterId>,
+        sample: Sample,
+        before_grant: impl FnOnce(&mut State),
+    ) -> ScheduleEffects {
+        let reclassified = state.refresh_classes(&self.access, sample.utc.as_secs());
+        before_grant(state);
+        let emitted = state.grant_pending(caller, sample.monotonic, self.meter(sample));
+        ScheduleEffects {
+            emitted,
+            reclassified,
+        }
+    }
+
+    fn finish_schedule(&self, effects: ScheduleEffects) {
+        self.collect(&effects.emitted);
+        log_reclassifications(effects.reclassified);
     }
 
     fn meter(&self, sample: Sample) -> Option<(windshare_relay_access::Issuer, Sample)> {
         self.usage.reporting_issuer().map(|issuer| (issuer, sample))
     }
 
-    fn collect(&self, emitted: &[(windshare_relay_access::AccountId, u64)]) {
+    fn collect(&self, emitted: &[(AccountId, u64)]) {
         if !emitted.is_empty() {
             self.usage.record_priority(emitted);
         }
@@ -251,14 +282,12 @@ impl Governor {
     fn pump(&self) -> bool {
         let mut state = self.state.lock().expect("governor");
         let sample = Sample::now(Instant::now());
-        let reclassified = state.refresh_classes(&self.access, sample.utc.as_secs());
         let preemption = state.pacing.observe_wire(&self.egress, sample.monotonic);
-        let emitted = state.grant_pending(None, sample.monotonic, self.meter(sample));
+        let effects = self.schedule_locked(&mut state, None, sample, |_| {});
         let waiting = state.waiting();
         drop(state);
-        self.collect(&emitted);
+        self.finish_schedule(effects);
         log_preemption(preemption);
-        log_reclassifications(reclassified);
         waiting
     }
 }
@@ -293,22 +322,17 @@ impl Drop for LaneLease {
     fn drop(&mut self) {
         let mut state = self.governor.state.lock().expect("governor");
         let was_active = state.remove(self.id);
-        let emitted = if was_active {
+        let effects = if was_active && self.governor.usage.is_configured() {
+            // Only an active lane could hold a grant, scheduler demand, or
+            // contention vote. Re-evaluate remaining writers without
+            // disrupting unrelated episodes when an idle lane closes.
             self.governor
-                .usage
-                .reporting_issuer()
-                .map_or_else(Vec::new, |issuer| {
-                    // Only an active lane could hold a grant, scheduler demand, or
-                    // contention vote. Re-evaluate remaining writers without
-                    // disrupting unrelated episodes when an idle lane closes.
-                    let now = Instant::now();
-                    state.grant_pending(None, now, Some((issuer, Sample::now(now))))
-                })
+                .schedule_locked(&mut state, None, Sample::now(Instant::now()), |_| {})
         } else {
-            Vec::new()
+            ScheduleEffects::default()
         };
         drop(state);
-        self.governor.collect(&emitted);
+        self.governor.finish_schedule(effects);
     }
 }
 

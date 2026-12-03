@@ -380,6 +380,16 @@ impl State {
     }
 
     #[cfg(test)]
+    pub(super) fn lane_class(&self, id: u64) -> Class {
+        self.lanes[&id].class
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_episode_active(&self, account: AccountId) -> bool {
+        self.episodes.is_active(account)
+    }
+
+    #[cfg(test)]
     pub(super) fn assert_active_lanes_consistent(&self) {
         let expected: BTreeSet<u64> = self
             .lanes

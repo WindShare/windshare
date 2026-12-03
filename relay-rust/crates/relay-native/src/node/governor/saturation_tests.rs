@@ -643,3 +643,105 @@ fn resident_idle_lanes_stay_excluded_and_only_active_drop_reevaluates_contention
     drop(state);
     drop(priority_lease);
 }
+
+#[test]
+fn active_lane_drop_refreshes_entitlement_classes_before_granting_and_metering() {
+    let access = Service::default();
+    let now_sec = super::super::now().unsigned_abs();
+    let day = now_sec / DAY_SECONDS;
+    for (id, priority_seconds) in [(1, 600), (2, 0)] {
+        access.refresh(
+            ISSUER,
+            [id; 16],
+            Entitlement {
+                version: 1,
+                day,
+                valid_until: now_sec + 300,
+                remaining_bytes: 1_000_000,
+                remaining_priority_seconds: priority_seconds,
+            },
+            now_sec,
+        );
+    }
+    let usage = Collector::default();
+    usage.configure(ISSUER);
+    let governor = Governor::new(access.clone(), usage);
+    governor.publish_capacity(Some(10_000), None, None, false, || ());
+    governor.exhaust_initial_public_credit();
+
+    let start = Instant::now();
+    let mut state = governor.state.lock().unwrap();
+    let lane1 = state
+        .register(
+            Key([1; 12], [1; 16], 1),
+            account(1),
+            Class::Priority,
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+    let lane2 = state
+        .register(
+            Key([2; 12], [1; 16], 1),
+            account(2),
+            Class::Standard,
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+    let lane3 = state
+        .register(
+            Key([3; 12], [1; 16], 1),
+            Attribution::Anonymous,
+            Class::Lowest,
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+    state.refresh_classes(&access, now_sec);
+    for lane in [lane1, lane2, lane3] {
+        state.offer(lane, std::iter::repeat_n(MAX_FRAME, 2), start);
+    }
+    let _ = state.grant_pending(None, start, Some((ISSUER, Sample::now(start))));
+    assert!(state.is_episode_active([1; 16]));
+    assert!(!state.is_episode_active([2; 16]));
+    drop(state);
+
+    let lease1 = LaneLease {
+        id: lane1,
+        governor: governor.clone(),
+    };
+    let lease2 = LaneLease {
+        id: lane2,
+        governor: governor.clone(),
+    };
+    let lease3 = LaneLease {
+        id: lane3,
+        governor: governor.clone(),
+    };
+
+    for (id, priority_seconds) in [(1, 0), (2, 600)] {
+        assert!(access.refresh(
+            ISSUER,
+            [id; 16],
+            Entitlement {
+                version: 2,
+                day,
+                valid_until: now_sec + 300,
+                remaining_bytes: 1_000_000,
+                remaining_priority_seconds: priority_seconds,
+            },
+            now_sec,
+        ));
+    }
+
+    drop(lease3);
+
+    let state = governor.state.lock().unwrap();
+    assert_eq!(state.lane_class(lane1), Class::Standard);
+    assert_eq!(state.lane_class(lane2), Class::Priority);
+    assert!(!state.is_episode_active([1; 16]));
+    assert!(state.is_episode_active([2; 16]));
+    drop(state);
+    drop((lease1, lease2));
+}
