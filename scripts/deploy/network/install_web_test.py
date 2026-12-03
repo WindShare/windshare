@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import hashlib
 import io
 import os
@@ -12,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 if os.name == "posix":
     import fcntl
@@ -57,13 +59,91 @@ def load_extract_namespace() -> dict[str, object]:
     return namespace
 
 
-def make_archive(path: Path, entries: dict[str, bytes]) -> str:
-    with tarfile.open(path, "w:gz") as archive:
+def make_archive(path: Path, entries: dict[str, bytes], *, tar_format: int = tarfile.DEFAULT_FORMAT) -> str:
+    with tarfile.open(path, "w:gz", format=tar_format) as archive:
         for name, data in entries.items():
             info = tarfile.TarInfo(name)
             info.size = len(data)
             archive.addfile(info, io.BytesIO(data))
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def pad_tar_block(data: bytes) -> bytes:
+    remainder = len(data) % tarfile.BLOCKSIZE
+    return data if remainder == 0 else data + (b"\x00" * (tarfile.BLOCKSIZE - remainder))
+
+
+def encode_pax_record(key: str, value: str) -> bytes:
+    body = f" {key}={value}\n".encode("utf-8")
+    length = len(body) + 1
+    while len(str(length)) + len(body) != length:
+        length = len(str(length)) + len(body)
+    return f"{length}".encode("ascii") + body
+
+
+def write_gzipped_tar(path: Path, raw_tar: bytes) -> str:
+    compressed = gzip.compress(raw_tar, compresslevel=9)
+    path.write_bytes(compressed)
+    return hashlib.sha256(compressed).hexdigest()
+
+
+def build_header_bomb_tar(header_type: bytes, payload: bytes, *, declared_size: int | None = None) -> bytes:
+    header_name = (
+        "PaxHeaders/bomb"
+        if header_type in (tarfile.XHDTYPE, tarfile.XGLTYPE)
+        else "././@LongLink"
+    )
+    hdr = tarfile.TarInfo(header_name)
+    hdr.type = header_type
+    hdr.size = len(payload) if declared_size is None else declared_size
+    member = tarfile.TarInfo("web/index.html")
+    member.size = 4
+    return (
+        hdr.tobuf(tarfile.GNU_FORMAT)
+        + pad_tar_block(payload)
+        + member.tobuf(tarfile.GNU_FORMAT)
+        + pad_tar_block(b"html")
+        + (b"\x00" * (2 * tarfile.BLOCKSIZE))
+    )
+
+
+def build_pax_sparse_tar() -> bytes:
+    pax_payload = b"".join(
+        [
+            encode_pax_record("GNU.sparse.major", "1"),
+            encode_pax_record("GNU.sparse.minor", "0"),
+            encode_pax_record("GNU.sparse.name", "web/sparse.bin"),
+            encode_pax_record("GNU.sparse.realsize", "4096"),
+        ]
+    )
+    pax_hdr = tarfile.TarInfo("PaxHeaders/sparse")
+    pax_hdr.type = tarfile.XHDTYPE
+    pax_hdr.size = len(pax_payload)
+
+    sparse_map = pad_tar_block(b"1\n0\n0\n")
+    member = tarfile.TarInfo("web/GNUSparseFile.0/sparse.bin")
+    member.type = tarfile.REGTYPE
+    member.size = len(sparse_map)
+    return (
+        pax_hdr.tobuf(tarfile.GNU_FORMAT)
+        + pad_tar_block(pax_payload)
+        + member.tobuf(tarfile.GNU_FORMAT)
+        + sparse_map
+        + (b"\x00" * (2 * tarfile.BLOCKSIZE))
+    )
+
+
+def build_gnu_sparse_tar() -> bytes:
+    member = tarfile.TarInfo("web/sparse-gnu.bin")
+    member.type = tarfile.GNUTYPE_SPARSE
+    member.size = 0
+    raw = bytearray(member.tobuf(tarfile.GNU_FORMAT))
+    # Populate GNU sparse realsize (offset 483..495) and recompute header checksum.
+    raw[483:495] = f"{4096:011o}\x00".encode("ascii")
+    raw[148:156] = b"        "
+    checksum = sum(raw)
+    raw[148:156] = f"{checksum:06o}\x00 ".encode("ascii")
+    return bytes(raw) + (b"\x00" * (2 * tarfile.BLOCKSIZE))
 
 
 def release_dirname(tag_index: int, sha256: str) -> str:
@@ -121,6 +201,7 @@ class InstallWebTests(unittest.TestCase):
             self.assertFalse(r1.exists())
             self.assertTrue(r2.is_dir() and r3.is_dir() and r4.is_dir())
             self.assertEqual(list((root / "releases").glob(".artifact.*")), [])
+            self.assertEqual(list((root / "releases").glob(".tar.*")), [])
             # Independent regional downloads remain completely untouched by web deploys.
             self.assertEqual((downloads / "latest").read_text(encoding="utf-8"), "v0.1.3\n")
             self.assertEqual(
@@ -208,6 +289,7 @@ class InstallWebTests(unittest.TestCase):
             self.assertIn("Invalid archive descriptor", res_bad_fd.stderr.decode("utf-8", errors="replace"))
 
             self.assertEqual(list(root.glob(".artifact.*")), [])
+            self.assertEqual(list(root.glob(".tar.*")), [])
 
     def test_enforces_archive_size_extracted_size_and_member_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -285,6 +367,146 @@ class InstallWebTests(unittest.TestCase):
                 self.assertEqual(list(stage_many.iterdir()), [])
             finally:
                 os.close(many_fd)
+
+    def test_bounds_decompressed_stream_metadata_headers_sparse_files_and_decompresses_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def run_extract(ns: dict[str, object], archive_path: Path, digest: str, stage: Path) -> tuple[int, str]:
+                fd = os.open(archive_path, os.O_RDONLY)
+                try:
+                    stderr_buf = io.StringIO()
+                    with contextlib.redirect_stderr(stderr_buf):
+                        try:
+                            ns["main"]([str(fd), digest, str(stage)])
+                        except SystemExit as exc:
+                            return int(exc.code or 0), stderr_buf.getvalue()
+                    return 0, stderr_buf.getvalue()
+                finally:
+                    os.close(fd)
+
+            # Decompressed stream cap stops a PAX header gzip bomb before tarfile parses any headers.
+            pax_gzip_bomb = root / "pax-gzip-bomb.tar.gz"
+            pax_gzip_digest = write_gzipped_tar(
+                pax_gzip_bomb,
+                build_header_bomb_tar(tarfile.XHDTYPE, b"5 a=\n" * 20_000),
+            )
+            ns = load_extract_namespace()
+            ns["MAX_DECOMPRESSED_BYTES"] = 32 * 1024
+            tar_opened = False
+
+            def fail_if_tar_opened(*args, **kwargs):
+                nonlocal tar_opened
+                tar_opened = True
+                raise AssertionError("tarfile.open must not run when decompression exceeds MAX_DECOMPRESSED_BYTES")
+
+            with mock.patch.object(tarfile, "open", side_effect=fail_if_tar_opened):
+                stage_gzip_bomb = root / "stage-pax-gzip-bomb"
+                stage_gzip_bomb.mkdir()
+                code, err = run_extract(ns, pax_gzip_bomb, pax_gzip_digest, stage_gzip_bomb)
+            self.assertEqual(code, 1)
+            self.assertIn("exceeds maximum decompressed size", err)
+            self.assertFalse(tar_opened)
+            self.assertEqual(list(stage_gzip_bomb.iterdir()), [])
+
+            # Metadata read cap blocks PAX (x/g) and GNU longname (L) bombs — including lying
+            # header sizes — even when the decompressed tar stream fits within MAX_DECOMPRESSED_BYTES.
+            for label, raw_tar in [
+                ("pax-extended", build_header_bomb_tar(tarfile.XHDTYPE, b"5 a=\n" * 4000)),
+                ("pax-global", build_header_bomb_tar(tarfile.XGLTYPE, b"5 a=\n" * 4000)),
+                ("gnu-longname", build_header_bomb_tar(tarfile.GNUTYPE_LONGNAME, b"web/" + (b"a" * 20_000) + b"\x00")),
+                ("pax-lying-size", build_header_bomb_tar(tarfile.XHDTYPE, b"", declared_size=1024 * 1024 * 1024)),
+            ]:
+                archive_path = root / f"{label}.tar.gz"
+                digest = write_gzipped_tar(archive_path, raw_tar)
+                ns = load_extract_namespace()
+                ns["MAX_ARCHIVE_METADATA_BYTES"] = 4 * 1024
+                stage = root / f"stage-{label}"
+                stage.mkdir()
+                code, err = run_extract(ns, archive_path, digest, stage)
+                self.assertEqual(code, 1, label)
+                self.assertIn("exceeds maximum metadata size", err, label)
+                self.assertEqual(list(stage.iterdir()), [], label)
+
+            # Sparse members (PAX 1.0 and GNU sparse) are rejected even when small.
+            for label, raw_tar in [
+                ("pax-sparse", build_pax_sparse_tar()),
+                ("gnu-sparse", build_gnu_sparse_tar()),
+            ]:
+                archive_path = root / f"{label}.tar.gz"
+                digest = write_gzipped_tar(archive_path, raw_tar)
+                ns = load_extract_namespace()
+                stage = root / f"stage-{label}"
+                stage.mkdir()
+                code, err = run_extract(ns, archive_path, digest, stage)
+                self.assertEqual(code, 1, label)
+                self.assertIn("Unsafe web artifact", err, label)
+                self.assertEqual(list(stage.iterdir()), [], label)
+
+            # Non-gzip archive input fails cleanly without traceback.
+            plain_tar = root / "plain.tar"
+            with tarfile.open(plain_tar, "w:") as archive:
+                info = tarfile.TarInfo("web/index.html")
+                info.size = 4
+                archive.addfile(info, io.BytesIO(b"html"))
+            plain_digest = hashlib.sha256(plain_tar.read_bytes()).hexdigest()
+            ns = load_extract_namespace()
+            stage_plain = root / "stage-plain"
+            stage_plain.mkdir()
+            code, err = run_extract(ns, plain_tar, plain_digest, stage_plain)
+            self.assertEqual(code, 1)
+            self.assertIn("Invalid web artifact archive", err)
+            self.assertEqual(list(stage_plain.iterdir()), [])
+
+            # Legitimate PAX and GNU longname archives (>100-char paths) extract cleanly
+            # and decompress the gzip stream only once without seeking/rewinding.
+            long_relpath = f"web/assets/{'a' * 110}.js"
+            for label, tar_format in [("pax", tarfile.PAX_FORMAT), ("gnu", tarfile.GNU_FORMAT)]:
+                archive_path = root / f"valid-{label}.tar.gz"
+                entries = {
+                    "web/index.html": f"<html>{label}</html>".encode(),
+                    long_relpath: b"console.log('ok');\n" * 512,
+                }
+                digest = make_archive(archive_path, entries, tar_format=tar_format)
+                expected_tar_bytes = len(gzip.decompress(archive_path.read_bytes()))
+
+                ns = load_extract_namespace()
+                real_gzip_cls = gzip.GzipFile
+                gzip_opens = 0
+                gzip_seeks = 0
+                gzip_bytes_read = 0
+
+                class CountingGzipFile(real_gzip_cls):
+                    def __init__(self, *args, **kwargs):
+                        nonlocal gzip_opens
+                        gzip_opens += 1
+                        super().__init__(*args, **kwargs)
+
+                    def read(self, size=-1):
+                        nonlocal gzip_bytes_read
+                        chunk = super().read(size)
+                        gzip_bytes_read += len(chunk)
+                        return chunk
+
+                    def seek(self, offset, whence=io.SEEK_SET):
+                        nonlocal gzip_seeks
+                        gzip_seeks += 1
+                        return super().seek(offset, whence)
+
+                ns["gzip"] = type(sys)("counting_gzip")
+                ns["gzip"].GzipFile = CountingGzipFile
+                stage = root / f"stage-valid-{label}"
+                stage.mkdir()
+                code, err = run_extract(ns, archive_path, digest, stage)
+                self.assertEqual(code, 0, err)
+                self.assertEqual((stage / "web/index.html").read_bytes(), entries["web/index.html"])
+                self.assertEqual((stage / long_relpath).read_bytes(), entries[long_relpath])
+                self.assertEqual(gzip_opens, 1, label)
+                self.assertEqual(gzip_seeks, 0, label)
+                self.assertEqual(gzip_bytes_read, expected_tar_bytes, label)
+
+            self.assertEqual(list(root.glob(".artifact.*")), [])
+            self.assertEqual(list(root.glob(".tar.*")), [])
 
     def test_wrapper_rejects_legacy_three_arg_and_swapped_invocations(self):
         rev = "a" * 40

@@ -52,6 +52,7 @@ candidate=$(mktemp -d "$root/releases/.stage.XXXXXXXX")
 # into a root-owned unlinked temp file while computing SHA-256 so root never opens caller paths.
 exec 3<&0
 python3 - 3 "$expected" "$candidate" <<'PY'
+import gzip
 import hashlib
 import os
 import pathlib
@@ -65,6 +66,46 @@ COPY_CHUNK_BYTES = 1024 * 1024
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 256 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 4096
+MAX_ARCHIVE_METADATA_BYTES = 8 * 1024 * 1024
+# Keep tar-stream framing headroom (headers, 512-byte alignment, EOF blocks) separate from
+# MAX_EXTRACTED_BYTES while bounding gzip expansion before tarfile parses any headers.
+TAR_FRAMING_HEADROOM_BYTES = 16 * 1024 * 1024
+MAX_DECOMPRESSED_BYTES = MAX_EXTRACTED_BYTES + TAR_FRAMING_HEADROOM_BYTES
+
+
+class ArchiveMetadataLimitError(Exception):
+    pass
+
+
+class BoundedTarMetadataReader:
+    """Cap bytes tarfile can read during Pass 1 header scanning before extraction."""
+
+    def __init__(self, raw_file, max_metadata_bytes: int) -> None:
+        self._raw = raw_file
+        self._limit = max_metadata_bytes
+        self._remaining: int | None = max_metadata_bytes
+
+    def disable_limit(self) -> None:
+        self._remaining = None
+
+    def read(self, size: int = -1) -> bytes:
+        if self._remaining is not None and (size < 0 or size > self._remaining):
+            raise ArchiveMetadataLimitError(
+                f"Web artifact exceeds maximum metadata size ({self._limit} bytes)"
+            )
+        data = self._raw.read(size)
+        if self._remaining is not None:
+            self._remaining -= len(data)
+        return data
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        return self._raw.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._raw.tell()
+
+    def __getattr__(self, name: str):
+        return getattr(self._raw, name)
 
 
 def fail(message: str, code: int = 1) -> None:
@@ -109,17 +150,41 @@ def stage_and_verify_stream(archive_fd: int, expected_sha: str, staged_archive) 
         fail("Web artifact checksum mismatch")
 
 
-def extract_verified_archive(staged_archive, candidate_dir: pathlib.Path) -> None:
+def decompress_verified_archive(staged_archive, decompressed_tar) -> None:
     staged_archive.seek(0)
+    decompressed = 0
     try:
-        with tarfile.open(fileobj=staged_archive, mode="r:gz") as archive:
+        with gzip.GzipFile(fileobj=staged_archive, mode="rb") as reader:
+            while True:
+                remaining = MAX_DECOMPRESSED_BYTES - decompressed
+                chunk = reader.read(min(COPY_CHUNK_BYTES, remaining + 1))
+                if not chunk:
+                    break
+                decompressed += len(chunk)
+                if decompressed > MAX_DECOMPRESSED_BYTES:
+                    fail(f"Web artifact exceeds maximum decompressed size ({MAX_DECOMPRESSED_BYTES} bytes)")
+                decompressed_tar.write(chunk)
+    except (zlib.error, EOFError, OSError) as exc:
+        fail(f"Invalid web artifact archive: {exc}")
+
+
+def extract_verified_tar(decompressed_tar, candidate_dir: pathlib.Path) -> None:
+    decompressed_tar.seek(0)
+    bounded_reader = BoundedTarMetadataReader(decompressed_tar, MAX_ARCHIVE_METADATA_BYTES)
+    try:
+        with tarfile.open(fileobj=bounded_reader, mode="r:") as archive:
             members: list[tarfile.TarInfo] = []
             extracted_bytes = 0
             for member in archive:
                 if len(members) >= MAX_ARCHIVE_MEMBERS:
                     fail(f"Web artifact exceeds maximum member count ({MAX_ARCHIVE_MEMBERS})")
                 path = pathlib.PurePosixPath(member.name)
-                if path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir()):
+                if (
+                    path.is_absolute()
+                    or ".." in path.parts
+                    or member.issparse()
+                    or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
+                ):
                     fail("Unsafe web artifact")
                 if not path.parts or path.parts[0] != "web":
                     fail("Unexpected artifact root")
@@ -129,8 +194,13 @@ def extract_verified_archive(staged_archive, candidate_dir: pathlib.Path) -> Non
                 if extracted_bytes > MAX_EXTRACTED_BYTES:
                     fail(f"Web artifact exceeds maximum extracted size ({MAX_EXTRACTED_BYTES} bytes)")
                 members.append(member)
+            # Header scanning is complete and member sizes are bounded; allow extractall
+            # to stream validated file payloads via direct seek without re-decompressing gzip.
+            bounded_reader.disable_limit()
             archive.extractall(candidate_dir, members=members, filter="data")
-    except (tarfile.TarError, zlib.error, EOFError, OSError) as exc:
+    except ArchiveMetadataLimitError as exc:
+        fail(str(exc))
+    except (tarfile.TarError, EOFError, OSError) as exc:
         fail(f"Invalid web artifact archive: {exc}")
 
 
@@ -145,11 +215,14 @@ def main(argv: list[str]) -> None:
     if archive_fd < 0:
         fail(f"Invalid archive descriptor: {archive_fd_arg}", code=2)
     candidate_dir = pathlib.Path(candidate_arg)
-    # Keep the copied tarball unlinked under the root-owned releases parent so extraction reads
-    # only the verified copy and SIGKILL cannot leave an orphaned tarball behind.
-    with tempfile.TemporaryFile(dir=candidate_dir.parent, prefix=".artifact.") as staged_archive:
-        stage_and_verify_stream(archive_fd, expected_sha, staged_archive)
-        extract_verified_archive(staged_archive, candidate_dir)
+    # Keep intermediate archives unlinked under the root-owned releases parent so SIGKILL
+    # cannot leave orphans behind, and close the compressed copy before extraction so disk
+    # usage stays bounded to one uncompressed tar stream plus extracted files.
+    with tempfile.TemporaryFile(dir=candidate_dir.parent, prefix=".tar.") as decompressed_tar:
+        with tempfile.TemporaryFile(dir=candidate_dir.parent, prefix=".artifact.") as staged_archive:
+            stage_and_verify_stream(archive_fd, expected_sha, staged_archive)
+            decompress_verified_archive(staged_archive, decompressed_tar)
+        extract_verified_tar(decompressed_tar, candidate_dir)
 
 
 if __name__ == "__main__":
