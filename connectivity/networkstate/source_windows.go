@@ -16,6 +16,12 @@ import (
 const adapterBufferSize = 32 * 1024
 const adapterBufferLimit = 4 * 1024 * 1024
 
+// IANA/NDIS IF_TYPE_PROP_VIRTUAL is absent from golang.org/x/sys/windows;
+// modern Windows L3 tunnel drivers (Wintun, OpenVPN DCO) register under it
+// instead of IF_TYPE_TUNNEL so Windows Connection Manager does not treat them
+// as physical Ethernet.
+const ifTypePropVirtual uint32 = 53
+
 func (SystemSource) Snapshot(ctx context.Context) (State, error) {
 	if err := ctx.Err(); err != nil {
 		return State{}, err
@@ -94,7 +100,7 @@ func adapterClass(kind uint32) string {
 		class = "wifi"
 	case windows.IF_TYPE_ETHERNET_CSMACD:
 		class = "ethernet"
-	case windows.IF_TYPE_TUNNEL, windows.IF_TYPE_PPP:
+	case windows.IF_TYPE_TUNNEL, windows.IF_TYPE_PPP, ifTypePropVirtual:
 		class = "vpn"
 	}
 	return class

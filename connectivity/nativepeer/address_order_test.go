@@ -64,14 +64,18 @@ func TestAddressSelectionFiltersFakeIPAndPrioritizesRoutedPhysicalInterfaces(t *
 func TestAddressSelectionOrdersRoutedPhysicalAheadOfRoutedVPNAndByMetric(t *testing.T) {
 	inputs := []networkstate.Address{
 		{InterfaceIndex: 4, Class: "vpn", IP: netip.MustParseAddr("10.8.0.2")},
+		{InterfaceIndex: 4, Class: "vpn", IP: netip.MustParseAddr("fdfe:dcba:9876::1")},
 		{InterfaceIndex: 9, Class: "wifi", IP: netip.MustParseAddr("192.168.1.20")},
+		{InterfaceIndex: 9, Class: "wifi", IP: netip.MustParseAddr("240e:390::1")},
 		{InterfaceIndex: 11, Class: "ethernet", IP: netip.MustParseAddr("192.168.1.10")},
-		// Linux-style unknown class with a default route still ranks as a routed non-VPN uplink.
+		// Linux-style or cellular unknown class with a default route still ranks as a routed non-VPN uplink.
 		{InterfaceIndex: 7, Class: "unknown", IP: netip.MustParseAddr("2001:db8::7")},
 	}
 	routes := []networkstate.Route{
 		{InterfaceIndex: 4, Family: 4, Metric: 5},
+		{InterfaceIndex: 4, Family: 6, Metric: 0},
 		{InterfaceIndex: 9, Family: 4, Metric: 35},
+		{InterfaceIndex: 9, Family: 6, Metric: 286},
 		{InterfaceIndex: 11, Family: 4, Metric: 15},
 		{InterfaceIndex: 7, Family: 6, Metric: 20},
 	}
@@ -79,7 +83,9 @@ func TestAddressSelectionOrdersRoutedPhysicalAheadOfRoutedVPNAndByMetric(t *test
 		netip.MustParseAddr("192.168.1.10"),
 		netip.MustParseAddr("2001:db8::7"),
 		netip.MustParseAddr("192.168.1.20"),
+		netip.MustParseAddr("240e:390::1"),
 		netip.MustParseAddr("10.8.0.2"),
+		netip.MustParseAddr("fdfe:dcba:9876::1"),
 	}
 	if got := selectAddresses(inputs, routes); !slices.Equal(got, want) {
 		t.Fatalf("selectAddresses = %v, want %v", got, want)
