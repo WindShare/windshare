@@ -288,6 +288,8 @@ func TestMergeErrors(t *testing.T) {
 		{"坏裸链接", "https://ex.com/bad", testKey, link.ErrMalformedShareID},
 		{"自带密钥冲突", bare + "#" + otherKey, testKey, link.ErrKeyConflict},
 		{"自带 fragment 不可解", bare + "#!!!", testKey, link.ErrMalformedFragment},
+		{"self-mismatched embedded fragment with valid key", bare + "#" + otherShareKey, testKey, link.ErrKeyMismatch},
+		{"self-mismatched embedded fragment takes precedence over bad key", bare + "#" + otherShareKey, "!!!", link.ErrKeyMismatch},
 		{"key for another share", bare, otherShareKey, link.ErrKeyMismatch},
 		{"full link for another share", bare, otherShareFull, link.ErrKeyMismatch},
 		{"malformed url pasted as key", bare, "https://ex.com/bad#" + testKey, link.ErrMalformedFragment},
@@ -301,6 +303,12 @@ func TestMergeErrors(t *testing.T) {
 			}
 		})
 	}
+	t.Run("self-mismatched embedded fragment does not report key conflict", func(t *testing.T) {
+		_, err := link.Merge(bare+"#"+otherShareKey, testKey)
+		if !errors.Is(err, link.ErrKeyMismatch) || errors.Is(err, link.ErrKeyConflict) {
+			t.Fatalf("Merge(self-mismatched, validKey) = %v, want ErrKeyMismatch without ErrKeyConflict", err)
+		}
+	})
 	t.Run("invalid key-link does not leak outer error kinds or secret", func(t *testing.T) {
 		for _, pasted := range []string{
 			"https://ex.com/bad#" + testKey,

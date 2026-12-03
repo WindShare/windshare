@@ -190,6 +190,7 @@ func TestReceiveLinkDiagnosticsDistinguishKnownFailures(t *testing.T) {
 		name       string
 		args       []string
 		stdin      string
+		prompted   bool
 		diagnostic string
 	}{
 		{name: "malformed url", args: []string{"not-a-link"}, diagnostic: invalidCapabilityDiagnostic},
@@ -206,11 +207,11 @@ func TestReceiveLinkDiagnosticsDistinguishKnownFailures(t *testing.T) {
 		{name: "operation id pasted as --key stays invalid key", args: []string{bare, "--key", "31313131313131313131313131313131"}, diagnostic: invalidCapabilityKeyDiagnostic},
 		{name: "unrecognized suite in --key stays invalid key", args: []string{bare, "--key", unsupportedKey}, diagnostic: invalidCapabilityKeyDiagnostic},
 		{name: "malformed url pasted as --key stays invalid key", args: []string{bare, "--key", "https://bad-url"}, diagnostic: invalidCapabilityKeyDiagnostic},
-		{name: "word entered at key prompt stays invalid key", args: []string{bare}, stdin: "quit\n", diagnostic: invalidCapabilityKeyDiagnostic},
+		{name: "word entered at key prompt stays invalid key", args: []string{bare}, stdin: "quit\n", prompted: true, diagnostic: invalidCapabilityKeyDiagnostic},
 		{name: "key for another share via --key reports mismatch", args: []string{bare, "--key", otherShareKey}, diagnostic: mismatchedCapabilityKeyDiagnostic},
 		{name: "full link for another share via --key reports mismatch", args: []string{bare, "--key", otherShareFull}, diagnostic: mismatchedCapabilityKeyDiagnostic},
-		{name: "key for another share at prompt reports mismatch", args: []string{bare}, stdin: otherShareKey + "\n", diagnostic: mismatchedCapabilityKeyDiagnostic},
-		{name: "missing key", args: []string{bare}, stdin: "\n", diagnostic: missingCapabilityKeyDiagnostic},
+		{name: "key for another share at prompt reports mismatch", args: []string{bare}, stdin: otherShareKey + "\n", prompted: true, diagnostic: mismatchedCapabilityKeyDiagnostic},
+		{name: "missing key", args: []string{bare}, stdin: "\n", prompted: true, diagnostic: missingCapabilityKeyDiagnostic},
 	}
 	for _, command := range []receiveCommand{receiveGet, receiveResumeRetry} {
 		for _, test := range cases {
@@ -219,12 +220,17 @@ func TestReceiveLinkDiagnosticsDistinguishKnownFailures(t *testing.T) {
 				app := &App{Stderr: &stderr, Stdout: &bytes.Buffer{}, Stdin: strings.NewReader(test.stdin)}
 				_, outcome := app.parseReceiveRequest(context.Background(), command, test.args)
 				want := string(command) + ": " + test.diagnostic + "\n"
-				if outcome != requestParseUsageFailure || !strings.HasSuffix(stderr.String(), want) {
-					t.Fatalf("outcome=%d stderr=%q want suffix %q", outcome, stderr.String(), want)
+				got := stderr.String()
+				if test.prompted {
+					if outcome != requestParseUsageFailure || !strings.Contains(got, "enter the key string") || !strings.HasSuffix(got, want) {
+						t.Fatalf("outcome=%d stderr=%q want prompt and suffix %q", outcome, got, want)
+					}
+				} else if outcome != requestParseUsageFailure || got != want {
+					t.Fatalf("outcome=%d stderr=%q want exact %q", outcome, got, want)
 				}
 				for _, secret := range []string{key, otherKey, otherShareKey, unsupportedKey} {
-					if strings.Contains(stderr.String(), secret) {
-						t.Fatalf("diagnostic echoed rejected key material: %q", stderr.String())
+					if strings.Contains(got, secret) {
+						t.Fatalf("diagnostic echoed rejected key material: %q", got)
 					}
 				}
 			})

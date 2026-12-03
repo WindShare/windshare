@@ -202,11 +202,8 @@ func parseComplete(raw string) (Link, *url.URL, error) {
 	if u.Fragment == "" {
 		return Link{}, nil, ErrMissingFragment
 	}
-	l.Suite, l.ReadSecret, l.PKHash, err = decodeCanonicalKey(rawFragment(u))
+	l, err = attachEmbeddedKey(l, u)
 	if err != nil {
-		return Link{}, nil, err
-	}
-	if err := validateIdentityForSuite(l); err != nil {
 		return Link{}, nil, err
 	}
 	return l, u, nil
@@ -231,26 +228,45 @@ func Split(full string) (bare, key string, err error) {
 
 // Merge combines a capability URL with a separately supplied key. Key input may
 // include a leading '#' or be a complete link, but must match the URL's identity.
-// An embedded key must also agree; conflicting keys return ErrKeyConflict.
+// An embedded key is validated against the URL first and must agree with key;
+// conflicting keys return ErrKeyConflict.
 func Merge(bare, key string) (Link, error) {
 	l, u, err := parseBare(bare)
 	if err != nil {
 		return Link{}, err
 	}
-	suite, secret, pkHash, err := decodeCopiedKey(key)
-	if err != nil {
-		return Link{}, err
-	}
 	if u.Fragment != "" {
-		s2, sec2, hash2, err := decodeCanonicalKey(rawFragment(u))
+		// Validate the embedded fragment before inspecting the separate key so a
+		// corrupt or self-mismatched URL never reports ErrKeyConflict.
+		l, err = attachEmbeddedKey(l, u)
 		if err != nil {
 			return Link{}, err
 		}
-		if s2 != suite || !bytes.Equal(sec2, secret) || !bytes.Equal(hash2, pkHash) {
+		suite, secret, pkHash, err := decodeCopiedKey(key)
+		if err != nil {
+			return Link{}, err
+		}
+		if l.Suite != suite || !bytes.Equal(l.ReadSecret, secret) || !bytes.Equal(l.PKHash, pkHash) {
 			return Link{}, ErrKeyConflict
 		}
+		return l, nil
 	}
-	l.Suite, l.ReadSecret, l.PKHash = suite, secret, pkHash
+	l.Suite, l.ReadSecret, l.PKHash, err = decodeCopiedKey(key)
+	if err != nil {
+		return Link{}, err
+	}
+	if err := validateIdentityForSuite(l); err != nil {
+		return Link{}, err
+	}
+	return l, nil
+}
+
+func attachEmbeddedKey(l Link, u *url.URL) (Link, error) {
+	var err error
+	l.Suite, l.ReadSecret, l.PKHash, err = decodeCanonicalKey(rawFragment(u))
+	if err != nil {
+		return Link{}, err
+	}
 	if err := validateIdentityForSuite(l); err != nil {
 		return Link{}, err
 	}

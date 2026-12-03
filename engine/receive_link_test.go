@@ -50,6 +50,9 @@ func TestResolveReceiveLinkClassifiesRequiredUserActionAndRetainsCause(t *testin
 	}
 	const unsupportedSuite byte = 0x7f
 	unsupportedKey := base64.RawURLEncoding.EncodeToString([]byte{unsupportedSuite})
+	futurePayload := make([]byte, 1+link.ReadSecretBytes+link.PKHashBytes)
+	futurePayload[0] = link.SuiteSenderAuthenticated + 1
+	futureSuiteKey := base64.RawURLEncoding.EncodeToString(futurePayload)
 	for _, test := range []struct {
 		name  string
 		input engine.ReceiveLinkInput
@@ -121,7 +124,15 @@ func TestResolveReceiveLinkClassifiesRequiredUserActionAndRetainsCause(t *testin
 			kind: engine.ErrInvalidReceiveLink, cause: link.ErrUnknownSuite,
 		},
 		{
+			name: "full-width unrecognized suite in complete link stays invalid link", input: engine.ReceiveLinkInput{URL: bare + "#" + futureSuiteKey},
+			kind: engine.ErrInvalidReceiveLink, cause: link.ErrUnknownSuite,
+		},
+		{
 			name: "unrecognized suite in separate key stays invalid key", input: engine.ReceiveLinkInput{URL: bare, SeparateKey: unsupportedKey},
+			kind: engine.ErrInvalidReceiveKey, cause: link.ErrUnknownSuite,
+		},
+		{
+			name: "full-width unrecognized suite in separate key stays invalid key", input: engine.ReceiveLinkInput{URL: bare, SeparateKey: futureSuiteKey},
 			kind: engine.ErrInvalidReceiveKey, cause: link.ErrUnknownSuite,
 		},
 		{

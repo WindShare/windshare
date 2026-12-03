@@ -123,7 +123,7 @@ const (
 	missingCapabilityKeyDiagnostic     = "key string is required"
 	invalidCapabilityKeyDiagnostic     = "invalid key string"
 	mismatchedCapabilityKeyDiagnostic  = "key string does not match this link"
-	conflictingCapabilityKeyDiagnostic = "the link already includes a key that does not match --key"
+	conflictingCapabilityKeyDiagnostic = "link already includes a key that does not match --key"
 )
 
 // receiveLinkDiagnostic maps engine receive-link resolution failures to
