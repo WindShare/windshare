@@ -41,6 +41,15 @@ const owner = new DocumentOwner({
         ...(event.handoffResolution === undefined ? {} : { resolution: event.handoffResolution }),
       })
     }
+    if (event.transition === 'handoff-rejected' && inAppBrowser !== null) {
+      console.info({
+        event: 'in_app_browser_handoff_rejected',
+        app: inAppBrowser.app,
+        platform: inAppBrowser.platform,
+        intentId: event.intentId,
+        ...(event.handoffRejection === undefined ? {} : { reason: event.handoffRejection }),
+      })
+    }
     if (event.transition === 'failed') console.error({ event: 'document_runtime', ...event })
   },
 })

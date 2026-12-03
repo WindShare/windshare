@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { CryptoError } from '../../src/crypto/errors'
 import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import { syncHandoffLocation } from '../../src/document/in-app-browser'
 import { DocumentOwner, type DocumentRuntime } from '../../src/document/owner'
@@ -121,7 +122,7 @@ describe('document runtime ownership', () => {
     expect(countHandoffs(events)).toBe(handoffCountBefore)
 
     // Cross-origin links submitted from the portal still gate cleanly with copy-only handoff.
-    owner.submitKey('https://other.test/s/xyz#cross-secret')
+    expect(owner.submitKey('https://other.test/s/xyz#cross-secret')).toBe('accepted')
     expect(owner.getSnapshot().handoff).toEqual({
       browser,
       shareUrl: 'https://other.test/s/xyz#cross-secret',
@@ -156,9 +157,8 @@ describe('document runtime ownership', () => {
       record: event => events.push(event),
     })
 
-    owner.submitKey(`#${key.encoded}`)
+    expect(await owner.submitKey(`#${key.encoded}`)).toBe('accepted')
     const expectedUrl = `https://receiver.test/${key.shareId}?n=cn1#${key.encoded}`
-    await vi.waitFor(() => expect(owner.getSnapshot().handoff?.shareUrl).toBe(expectedUrl))
     expect(owner.getSnapshot()).toMatchObject({
       view: 'open-in-browser',
       runtime: null,
@@ -172,14 +172,60 @@ describe('document runtime ownership', () => {
     expect(JSON.stringify(events)).not.toContain(key.encoded)
     expect(load).not.toHaveBeenCalled()
 
-    // Malformed bare input still falls back to handoff instead of silently disappearing.
-    owner.submitKey('not-a-valid-key')
-    await vi.waitFor(() => expect(owner.getSnapshot().handoff?.shareUrl).toBe('https://receiver.test/?n=cn1#not-a-valid-key'))
+    // Clearing the share fragment returns to the portal before testing rejections.
+    owner.openLocation({ capabilityInput: null, pageUrl: 'https://receiver.test/?n=cn1' })
+    expect(owner.getSnapshot().view).toBe('portal')
+
+    // Donate URLs, fragmentless URLs, portal anchors, and bare '#' are rejected synchronously
+    // without touching window.location or entering handoff.
+    prepareHandoffUrl.mockClear()
+    expect(owner.submitKey('https://receiver.test/donate')).toBe('invalid')
+    expect(owner.submitKey('https://receiver.test/donate#secret-donate')).toBe('invalid')
+    expect(owner.submitKey('https://receiver.test/')).toBe('invalid')
+    expect(owner.submitKey('https://receiver.test/#features')).toBe('invalid')
+    expect(owner.submitKey('#')).toBe('invalid')
+    expect(owner.submitKey('#cli')).toBe('invalid')
+    expect(await owner.submitKey('not-a-valid-key')).toBe('invalid')
+    expect(prepareHandoffUrl).not.toHaveBeenCalled()
+    expect(owner.getSnapshot().view).toBe('portal')
+    expect(owner.getSnapshot().handoff).toBeNull()
     expect(events).toContainEqual(expect.objectContaining({
-      transition: 'handoff',
-      handoffResolution: 'fallback-bare-key',
+      transition: 'handoff-rejected',
+      handoffRejection: 'donate-route',
     }))
+    expect(events).toContainEqual(expect.objectContaining({
+      transition: 'handoff-rejected',
+      handoffRejection: 'empty-fragment',
+    }))
+    expect(events).toContainEqual(expect.objectContaining({
+      transition: 'handoff-rejected',
+      handoffRejection: 'malformed-key',
+    }))
+    expect(JSON.stringify(events)).not.toContain('secret-donate')
+    expect(JSON.stringify(events)).not.toContain('not-a-valid-key')
     await owner.dispose()
+
+    // Non-WebCrypto contexts (e.g. HTTP LAN split-key links) still fall back to fragment handoff.
+    const lanUrl = `http://192.168.1.10:8484/${key.shareId}`
+    const lanPrepare = vi.fn(() => true)
+    const lanOwner = new DocumentOwner({
+      pageUrl: lanUrl,
+      inAppBrowser: browser,
+      prepareHandoffUrl: lanPrepare,
+      buildBareKeyHandoffUrl: async () => {
+        throw new CryptoError('webcrypto-unavailable', 'WebCrypto is not available')
+      },
+      load,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+    expect(await lanOwner.submitKey(key.encoded)).toBe('accepted')
+    expect(lanOwner.getSnapshot()).toMatchObject({
+      view: 'open-in-browser',
+      handoff: { browser, shareUrl: `${lanUrl}#${key.encoded}`, canUseMenuHandoff: true },
+    })
+    expect(lanPrepare).toHaveBeenCalledWith(`${lanUrl}#${key.encoded}`)
+    await lanOwner.dispose()
 
     // A stale bare-key resolution superseded by clearing location or disposing must not commit.
     const pendingBare = deferred<string>()
@@ -193,10 +239,10 @@ describe('document runtime ownership', () => {
       acceptDiagnostics: vi.fn(),
       record: vi.fn(),
     })
-    guarded.submitKey(key.encoded)
+    const staleSubmission = guarded.submitKey(key.encoded)
     guarded.openLocation({ capabilityInput: null, pageUrl: 'https://receiver.test/' })
     pendingBare.resolve(`https://receiver.test/${key.shareId}#${key.encoded}`)
-    for (let turn = 0; turn < 6; turn++) await Promise.resolve()
+    expect(await staleSubmission).toBe('ignored')
     expect(guarded.getSnapshot().view).toBe('portal')
     expect(prepareStale).not.toHaveBeenCalled()
 
@@ -210,10 +256,10 @@ describe('document runtime ownership', () => {
       acceptDiagnostics: vi.fn(),
       record: vi.fn(),
     })
-    disposedOwner.submitKey(key.encoded)
+    const disposedSubmission = disposedOwner.submitKey(key.encoded)
     await disposedOwner.dispose()
     pendingBeforeDispose.resolve(`https://receiver.test/${key.shareId}#${key.encoded}`)
-    for (let turn = 0; turn < 6; turn++) await Promise.resolve()
+    expect(await disposedSubmission).toBe('ignored')
     expect(prepareStale).not.toHaveBeenCalled()
   })
 

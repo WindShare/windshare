@@ -53,6 +53,7 @@ export const zh: typeof en = {
   clipboardPasted: '已粘贴，点击「接收文件」即可继续。',
   clipboardEmpty: '剪贴板里还没有内容，请复制分享链接后重试。',
   clipboardUnavailable: '无法读取剪贴板，请直接在输入框中粘贴。',
+  invalidInput: '请输入有效的分享链接或密钥。',
   receive: '接收文件',
   privacy: '仅在你的浏览器中解密，中转无法读取文件。',
   shareTitle: '一行命令，分享整个文件夹。',

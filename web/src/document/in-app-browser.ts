@@ -1,3 +1,6 @@
+import { capabilityUrlRejection, type CapabilityUrlRejection } from '../ui/capability/location'
+import { isPortalFragment } from '../ui/portal/navigation'
+
 export type InAppBrowserApp = 'wechat' | 'qq'
 export type InAppBrowserPlatform = 'ios' | 'android' | 'desktop' | 'mobile'
 
@@ -45,28 +48,92 @@ export type ShareHandoffResolutionKind =
   | 'canonical-bare-key'
   | 'fallback-bare-key'
 
-export interface BareKeyShareHandoffResolution {
-  readonly shareUrl: string
-  readonly resolution: Exclude<ShareHandoffResolutionKind, 'direct-url'>
-}
+export type ShareHandoffRejectionReason =
+  | CapabilityUrlRejection
+  | 'invalid-url'
+  | 'malformed-key'
 
-export function parseDirectShareHandoffUrl(capabilityInput: string): string | null {
-  const trimmed = capabilityInput.trim()
+export type ShareHandoffInputClassification =
+  | Readonly<{ readonly kind: 'direct-url'; readonly shareUrl: string }>
+  | Readonly<{ readonly kind: 'bare-key'; readonly bareKeyInput: string }>
+  | Readonly<{ readonly kind: 'invalid'; readonly reason: ShareHandoffRejectionReason }>
+
+export type BareKeyShareHandoffResult =
+  | Readonly<{
+      readonly kind: 'resolved'
+      readonly shareUrl: string
+      readonly resolution: Exclude<ShareHandoffResolutionKind, 'direct-url'>
+    }>
+  | Readonly<{
+      readonly kind: 'invalid'
+      readonly reason: ShareHandoffRejectionReason
+    }>
+
+// Match CryptoError codes structurally so landing and direct-link handoff avoid static crypto imports.
+const MALFORMED_CAPABILITY_ERROR_CODES = new Set([
+  'malformed-key',
+  'malformed-link',
+  'malformed-share-id',
+  'missing-key',
+])
+
+function tryParseUrl(input: string): URL | null {
   try {
-    const parsed = new URL(trimmed)
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return trimmed
+    return new URL(input)
   } catch {
     return null
   }
-  return null
 }
 
-function fallbackBareKeyHandoffUrl(capabilityInput: string, pageUrl: string): string {
+function normalizeBareKeyInput(capabilityInput: string): string {
   const trimmed = capabilityInput.trim()
-  const normalizedKey = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed
-  const resolved = new URL(pageUrl)
+  return trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed
+}
+
+function validateShareHandoffUrl(url: URL): ShareHandoffRejectionReason | null {
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'invalid-url'
+  return capabilityUrlRejection(url)
+}
+
+function isMalformedCapabilityError(error: unknown): boolean {
+  return error instanceof Error
+    && error.name === 'CryptoError'
+    && 'code' in error
+    && typeof error.code === 'string'
+    && MALFORMED_CAPABILITY_ERROR_CODES.has(error.code)
+}
+
+export function classifyShareHandoffInput(capabilityInput: string): ShareHandoffInputClassification {
+  const trimmed = capabilityInput.trim()
+  if (trimmed.length === 0) return Object.freeze({ kind: 'invalid', reason: 'empty-fragment' })
+
+  const parsed = tryParseUrl(trimmed)
+  if (parsed !== null) {
+    const rejection = validateShareHandoffUrl(parsed)
+    if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
+    return Object.freeze({ kind: 'direct-url', shareUrl: trimmed })
+  }
+
+  // Malformed URL-like inputs (e.g. "https://[bad") must not fall through as bare capability keys.
+  if (trimmed.includes('://')) return Object.freeze({ kind: 'invalid', reason: 'invalid-url' })
+
+  const normalizedKey = normalizeBareKeyInput(trimmed)
+  if (normalizedKey.length === 0) return Object.freeze({ kind: 'invalid', reason: 'empty-fragment' })
+  if (isPortalFragment(`#${normalizedKey}`)) return Object.freeze({ kind: 'invalid', reason: 'portal-fragment' })
+  return Object.freeze({ kind: 'bare-key', bareKeyInput: trimmed })
+}
+
+function fallbackBareKeyHandoff(normalizedKey: string, pageUrl: string): BareKeyShareHandoffResult {
+  const resolved = tryParseUrl(pageUrl)
+  if (resolved === null) return Object.freeze({ kind: 'invalid', reason: 'invalid-url' })
   resolved.hash = normalizedKey
-  return resolved.href
+  const rejection = validateShareHandoffUrl(resolved)
+  if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
+  return Object.freeze({
+    kind: 'resolved',
+    shareUrl: resolved.href,
+    resolution: 'fallback-bare-key',
+  })
 }
 
 async function defaultBuildBareKeyHandoffUrl(bareKeyInput: string, pageUrl: string): Promise<string> {
@@ -79,30 +146,29 @@ export async function resolveBareKeyShareHandoff(
   capabilityInput: string,
   pageUrl: string,
   buildBareKeyUrl: BareKeyHandoffUrlBuilder = defaultBuildBareKeyHandoffUrl,
-): Promise<BareKeyShareHandoffResolution> {
+): Promise<BareKeyShareHandoffResult> {
+  const normalizedKey = normalizeBareKeyInput(capabilityInput)
+  if (normalizedKey.length === 0) return Object.freeze({ kind: 'invalid', reason: 'empty-fragment' })
+  if (isPortalFragment(`#${normalizedKey}`)) return Object.freeze({ kind: 'invalid', reason: 'portal-fragment' })
+
   try {
+    const shareUrl = await buildBareKeyUrl(capabilityInput, pageUrl)
+    const parsed = tryParseUrl(shareUrl)
+    const rejection = parsed === null ? 'invalid-url' : validateShareHandoffUrl(parsed)
+    if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
     return Object.freeze({
-      shareUrl: await buildBareKeyUrl(capabilityInput, pageUrl),
+      kind: 'resolved',
+      shareUrl,
       resolution: 'canonical-bare-key',
     })
-  } catch {
-    // Fall back to fragment handoff on malformed inputs or non-WebCrypto contexts so the
-    // external browser surfaces its authoritative error rather than silently dropping input.
-    return Object.freeze({
-      shareUrl: fallbackBareKeyHandoffUrl(capabilityInput, pageUrl),
-      resolution: 'fallback-bare-key',
-    })
+  } catch (error: unknown) {
+    if (isMalformedCapabilityError(error)) {
+      return Object.freeze({ kind: 'invalid', reason: 'malformed-key' })
+    }
+    // Preserve fragment handoff when WebCrypto or the crypto chunk is unavailable (e.g.
+    // HTTP LAN split-key links) so the external browser can still open a valid share URL.
+    return fallbackBareKeyHandoff(normalizedKey, pageUrl)
   }
-}
-
-export async function resolveShareHandoffUrl(
-  capabilityInput: string,
-  pageUrl: string,
-  buildBareKeyUrl: BareKeyHandoffUrlBuilder = defaultBuildBareKeyHandoffUrl,
-): Promise<string> {
-  const direct = parseDirectShareHandoffUrl(capabilityInput)
-  if (direct !== null) return direct
-  return (await resolveBareKeyShareHandoff(capabilityInput, pageUrl, buildBareKeyUrl)).shareUrl
 }
 
 /**
@@ -110,11 +176,12 @@ export async function resolveShareHandoffUrl(
  * "Open in Browser" menu carries the E2EE fragment into the external browser.
  */
 export function syncHandoffLocation(windowPort: LocationSyncPort, shareUrl: string): boolean {
-  if (windowPort.location.href === shareUrl) return true
+  const target = tryParseUrl(shareUrl)
+  if (target === null || validateShareHandoffUrl(target) !== null) return false
+  if (windowPort.location.href === target.href) return true
+  const current = tryParseUrl(windowPort.location.href)
+  if (current === null || target.origin !== current.origin) return false
   try {
-    const target = new URL(shareUrl)
-    const current = new URL(windowPort.location.href)
-    if (target.origin !== current.origin) return false
     windowPort.history.replaceState(windowPort.history.state, '', target.href)
     return windowPort.location.href === target.href
   } catch {

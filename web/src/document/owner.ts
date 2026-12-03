@@ -1,11 +1,13 @@
 import type { ComponentType } from 'react'
 import type { CapturedLocation } from '../ui/capability/location'
+import type { KeySubmissionOutcome } from '../ui/portal/commands'
 import {
-  parseDirectShareHandoffUrl,
+  classifyShareHandoffInput,
   resolveBareKeyShareHandoff,
   type BareKeyHandoffUrlBuilder,
   type ExternalBrowserHandoff,
   type InAppBrowser,
+  type ShareHandoffRejectionReason,
   type ShareHandoffResolutionKind,
 } from './in-app-browser'
 
@@ -51,8 +53,9 @@ export interface DocumentOwnerOptions {
   readonly record: (event: Readonly<{
     attempt: number
     intentId: number | null
-    transition: 'handoff' | 'loading' | 'ready' | 'failed' | 'disposed'
+    transition: 'handoff' | 'handoff-rejected' | 'loading' | 'ready' | 'failed' | 'disposed'
     handoffResolution?: ShareHandoffResolutionKind
+    handoffRejection?: ShareHandoffRejectionReason
     error?: unknown
   }>) => void
 }
@@ -87,24 +90,31 @@ export class DocumentOwner {
   readonly getSnapshot = (): DocumentSnapshot => this.#snapshot
 
   openLocation(location: CapturedLocation): void {
-    if (this.#state.kind === 'disposed') return
+    void this.#openLocation(location)
+  }
+
+  submitKey(input: string): KeySubmissionOutcome | Promise<KeySubmissionOutcome> {
+    if (this.#state.kind === 'disposed') return 'ignored'
+    const trimmed = input.trim()
+    if (trimmed.length === 0) return 'invalid'
+    return this.#openLocation({ capabilityInput: trimmed, pageUrl: this.#options.pageUrl })
+  }
+
+  #openLocation(location: CapturedLocation): KeySubmissionOutcome | Promise<KeySubmissionOutcome> {
+    if (this.#state.kind === 'disposed') return 'ignored'
     const inAppBrowser = this.#options.inAppBrowser ?? null
     if (inAppBrowser !== null) {
-      this.#openInAppHandoff(inAppBrowser, location)
-      return
+      return this.#openInAppHandoff(inAppBrowser, location)
     }
     this.#options.acceptDiagnostics(location)
-    if (location.capabilityInput === null) return
+    if (location.capabilityInput === null) return 'ignored'
     const intent = Object.freeze({ id: ++this.#intentId, location })
     if (this.#state.kind === 'ready') this.#state.runtime.openLocation(location)
     else if (this.#state.kind === 'loading') {
       this.#state = { ...this.#state, intent }
       this.#publish()
     } else this.#start(intent)
-  }
-
-  submitKey(input: string): void {
-    if (input.trim().length !== 0) this.openLocation({ capabilityInput: input.trim(), pageUrl: this.#options.pageUrl })
+    return 'accepted'
   }
 
   readonly setDownloadsOpen = (open: boolean): void => {
@@ -135,7 +145,10 @@ export class DocumentOwner {
     }
   }
 
-  #openInAppHandoff(browser: InAppBrowser, location: CapturedLocation): void {
+  #openInAppHandoff(
+    browser: InAppBrowser,
+    location: CapturedLocation,
+  ): KeySubmissionOutcome | Promise<KeySubmissionOutcome> {
     if (location.capabilityInput === null) {
       // Cancel any in-flight bare-key derivation without advancing the share intent counter.
       this.#pendingHandoffId = null
@@ -143,19 +156,24 @@ export class DocumentOwner {
         this.#state = { kind: 'unloaded' }
         this.#publish()
       }
-      return
+      return 'ignored'
     }
     const intent = Object.freeze({ id: ++this.#intentId, location })
-    const directUrl = parseDirectShareHandoffUrl(location.capabilityInput)
-    if (directUrl !== null) {
+    const classified = classifyShareHandoffInput(location.capabilityInput)
+    if (classified.kind === 'invalid') {
       this.#pendingHandoffId = null
-      this.#commitInAppHandoff(browser, intent, directUrl, 'direct-url')
-      return
+      this.#record('handoff-rejected', intent, { handoffRejection: classified.reason })
+      return 'invalid'
+    }
+    if (classified.kind === 'direct-url') {
+      this.#pendingHandoffId = null
+      this.#commitInAppHandoff(browser, intent, classified.shareUrl, 'direct-url')
+      return 'accepted'
     }
     // Keep full share-link opens synchronous (zero initial portal flash) and only
     // derive `/<shareId>` asynchronously when a bare key is submitted from ReceiveForm.
     this.#pendingHandoffId = intent.id
-    void this.#resolveBareKeyHandoff(browser, intent, location.capabilityInput, location.pageUrl)
+    return this.#resolveBareKeyHandoff(browser, intent, classified.bareKeyInput, location.pageUrl)
   }
 
   async #resolveBareKeyHandoff(
@@ -163,20 +181,26 @@ export class DocumentOwner {
     intent: OpenIntent,
     capabilityInput: string,
     pageUrl: string,
-  ): Promise<void> {
+  ): Promise<KeySubmissionOutcome> {
     try {
       const resolved = await resolveBareKeyShareHandoff(
         capabilityInput,
         pageUrl,
         this.#options.buildBareKeyHandoffUrl,
       )
-      if (this.#state.kind === 'disposed' || this.#pendingHandoffId !== intent.id) return
+      if (this.#state.kind === 'disposed' || this.#pendingHandoffId !== intent.id) return 'ignored'
       this.#pendingHandoffId = null
+      if (resolved.kind === 'invalid') {
+        this.#record('handoff-rejected', intent, { handoffRejection: resolved.reason })
+        return 'invalid'
+      }
       this.#commitInAppHandoff(browser, intent, resolved.shareUrl, resolved.resolution)
+      return 'accepted'
     } catch (error: unknown) {
-      if (this.#state.kind === 'disposed' || this.#pendingHandoffId !== intent.id) return
+      if (this.#state.kind === 'disposed' || this.#pendingHandoffId !== intent.id) return 'ignored'
       this.#pendingHandoffId = null
-      this.#record('failed', intent, error)
+      this.#record('failed', intent, { error })
+      return 'ignored'
     }
   }
 
@@ -201,7 +225,7 @@ export class DocumentOwner {
       previous.stop()
       void previous.runtime.dispose().catch(() => undefined)
     }
-    this.#record('handoff', intent, undefined, resolution)
+    this.#record('handoff', intent, { handoffResolution: resolution })
     this.#publish()
   }
 
@@ -234,7 +258,7 @@ export class DocumentOwner {
       const pending = this.#state
       if (pending.kind !== 'loading' || pending.attempt !== attempt) return
       this.#state = { kind: 'failed', attempt, intent: pending.intent }
-      this.#record('failed', pending.intent, error)
+      this.#record('failed', pending.intent, { error })
       this.#publish()
     })
     this.#state = { kind: 'loading', attempt, work, intent }
@@ -245,16 +269,20 @@ export class DocumentOwner {
   #record(
     transition: Parameters<DocumentOwnerOptions['record']>[0]['transition'],
     intent: OpenIntent | null,
-    error?: unknown,
-    handoffResolution?: ShareHandoffResolutionKind,
+    details?: Readonly<{
+      readonly error?: unknown
+      readonly handoffResolution?: ShareHandoffResolutionKind
+      readonly handoffRejection?: ShareHandoffRejectionReason
+    }>,
   ): void {
     try {
       this.#options.record({
         attempt: this.#attempt,
         intentId: intent?.id ?? null,
         transition,
-        ...(handoffResolution === undefined ? {} : { handoffResolution }),
-        ...(error === undefined ? {} : { error }),
+        ...(details?.handoffResolution === undefined ? {} : { handoffResolution: details.handoffResolution }),
+        ...(details?.handoffRejection === undefined ? {} : { handoffRejection: details.handoffRejection }),
+        ...(details?.error === undefined ? {} : { error: details.error }),
       })
     } catch {
       // Diagnostic delivery cannot prevent a captured intent from reaching its owner.

@@ -16,6 +16,8 @@
 .portal-key-input-wrapper { display: flex; align-items: center; padding: 5px 6px 5px 13px; border: 1px solid var(--portal-border-strong); border-radius: 8px; background: var(--portal-inset); transition: border-color 180ms, box-shadow 180ms; }
 .portal-key-input-wrapper > svg { color: var(--portal-dim); }
 .portal-key-input-wrapper:focus-within { border-color: var(--portal-accent); box-shadow: 0 0 0 3px var(--portal-focus-wash); }
+.portal-key-input-wrapper[data-invalid="true"] { border-color: var(--portal-error); }
+.portal-key-input-wrapper[data-invalid="true"]:focus-within { border-color: var(--portal-error); box-shadow: 0 0 0 3px color-mix(in srgb, var(--portal-error) 18%, transparent); }
 .portal-key-input { min-width: 0; width: 100%; flex: 1; padding: 9px; border: 0; border-radius: 3px; outline: 0; color: var(--portal-text); background: transparent; font-size: 13px; line-height: 1.5; }
 .portal-root .portal-key-input:focus-visible { outline: none; }
 .portal-key-input::placeholder { color: var(--portal-dim); }
@@ -23,7 +25,7 @@
 .portal-btn-paste:hover:not(:disabled) { color: var(--portal-text); background: var(--portal-hover); }
 .portal-btn-paste:disabled, .portal-btn-copy:disabled { cursor: wait; opacity: .6; }
 .portal-field-feedback { min-height: 18px; margin: 0; color: var(--portal-dim); font-size: 11px; line-height: 1.7; }
-.portal-field-feedback[data-state="empty"], .portal-field-feedback[data-state="unavailable"] { color: var(--portal-error); }
+.portal-field-feedback[data-state="empty"], .portal-field-feedback[data-state="unavailable"], .portal-field-feedback[data-state="invalid"] { color: var(--portal-error); }
 .portal-field-feedback[data-state="pasted"] { color: var(--portal-accent); }
 .portal-btn-primary { display: flex; align-items: center; justify-content: center; gap: 12px; min-height: 50px; width: 100%; padding: 12px 18px; border: 1px solid transparent; border-radius: 8px; background: var(--portal-accent); color: var(--portal-on-accent); font-size: 14px; font-weight: 650; cursor: pointer; transition: background-color 180ms, transform 180ms var(--portal-ease); }
 .portal-btn-primary svg { transition: transform 200ms var(--portal-ease); }

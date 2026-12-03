@@ -20,11 +20,19 @@ export interface LocationCaptureOptions {
 type LocationPort = Pick<Window, 'location' | 'history'>
 type LocationEventsPort = LocationPort & Pick<Window, 'addEventListener' | 'removeEventListener'>
 
+export type CapabilityUrlRejection = 'donate-route' | 'empty-fragment' | 'portal-fragment'
+
+/** Single source of truth separating share-capability URLs from reserved routes and portal anchors. */
+export function capabilityUrlRejection(url: URL): CapabilityUrlRejection | null {
+  if (isDonatePathname(url.pathname)) return 'donate-route'
+  if (url.hash.length <= 1) return 'empty-fragment'
+  if (isPortalFragment(url.hash)) return 'portal-fragment'
+  return null
+}
+
 export function inspectLocation(href: string): BrowserLocationCapture {
   const sanitized = new URL(href)
-  const skipsCapabilityCapture = isDonatePathname(sanitized.pathname) || isPortalFragment(sanitized.hash)
-  const capabilityInput = sanitized.hash.length > 1 && !skipsCapabilityCapture
-    ? href : null
+  const capabilityInput = capabilityUrlRejection(sanitized) === null ? href : null
   const diagnosticsRequested = requestsBrowserTrace(href)
   sanitized.searchParams.delete(TRACE_QUERY_PARAMETER)
   sanitized.hash = ''

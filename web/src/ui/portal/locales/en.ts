@@ -51,6 +51,7 @@ export const en = {
   clipboardPasted: 'Link pasted. Choose Receive files to continue.',
   clipboardEmpty: 'Your clipboard is empty. Copy a share link and try again.',
   clipboardUnavailable: 'Clipboard access is unavailable. Paste directly into the field.',
+  invalidInput: 'Enter a valid share link or key.',
   receive: 'Receive files',
   privacy: 'Decrypted in your browser. Relays cannot read your files.',
   shareTitle: 'One command. A whole folder.',

@@ -40,6 +40,7 @@ import { projectDraft, scopeSelection } from './draft/model'
 import { SelectionDraftScope } from './draft/scope'
 import { ReceiverExperienceObservability } from './experience/observability'
 import type { ReceiverSnapshot, ShareIdentity } from './model'
+import type { KeySubmissionOutcome } from './portal/commands'
 import { ReceiveOperationTransitions } from './operation-ownership/transitions'
 import { presentReceiveOutput } from './output'
 import { PreviewController } from './preview-controller'
@@ -203,11 +204,13 @@ export class ReceiverController {
     if (captured.capabilityInput !== null) this.#joins.open(captured.capabilityInput, captured.pageUrl).catch(() => undefined)
   }
 
-  submitKey(input: string): void {
-    if (this.#disposed || input.trim().length === 0) return
+  submitKey(input: string): KeySubmissionOutcome {
+    if (this.#disposed) return 'ignored'
+    if (input.trim().length === 0) return 'invalid'
     this.openLocation({ capabilityInput: input.trim(), pageUrl: this.#pageUrl })
     // The form clears its password field in this same stack before join can reject.
     this.#capabilityLifecycle.notify('key-cleared')
+    return 'accepted'
   }
 
   requestReconnect(): void {

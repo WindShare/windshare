@@ -6,10 +6,9 @@ import {
   parseSuite02CapabilityLink,
 } from '../../src/crypto/suite02-link'
 import {
+  classifyShareHandoffInput,
   detectInAppBrowser,
-  parseDirectShareHandoffUrl,
   resolveBareKeyShareHandoff,
-  resolveShareHandoffUrl,
   syncHandoffLocation,
 } from '../../src/document/in-app-browser'
 
@@ -85,18 +84,65 @@ describe('in-app browser detection and handoff URLs', () => {
     expect(detectInAppBrowser(userAgent)).toBeNull()
   })
 
-  it('passes full http(s) share links through synchronously without parsing non-http schemes as direct URLs', async () => {
-    const pageUrl = 'https://windshare.test/?r=https%3A%2F%2Frelay.test'
+  it('classifies direct share links, bare keys, and invalid inputs synchronously', () => {
     const fullLink = 'https://other.test/s/abc?r=https%3A%2F%2Fr1.test#secret-key'
-    const builder = vi.fn(async () => 'https://unexpected.invalid/')
 
-    expect(parseDirectShareHandoffUrl(`  ${fullLink}  `)).toBe(fullLink)
-    expect(parseDirectShareHandoffUrl('javascript:alert(1)')).toBeNull()
-    expect(parseDirectShareHandoffUrl('ftp://files.test/share#key')).toBeNull()
-    expect(parseDirectShareHandoffUrl('bare-key')).toBeNull()
-
-    expect(await resolveShareHandoffUrl(fullLink, pageUrl, builder)).toBe(fullLink)
-    expect(builder).not.toHaveBeenCalled()
+    expect(classifyShareHandoffInput(`  ${fullLink}  `)).toEqual({
+      kind: 'direct-url',
+      shareUrl: fullLink,
+    })
+    expect(classifyShareHandoffInput('https://windshare.test/donate')).toEqual({
+      kind: 'invalid',
+      reason: 'donate-route',
+    })
+    expect(classifyShareHandoffInput('https://windshare.test/donate/#secret-key')).toEqual({
+      kind: 'invalid',
+      reason: 'donate-route',
+    })
+    expect(classifyShareHandoffInput('https://windshare.test/')).toEqual({
+      kind: 'invalid',
+      reason: 'empty-fragment',
+    })
+    expect(classifyShareHandoffInput('https://windshare.test/#')).toEqual({
+      kind: 'invalid',
+      reason: 'empty-fragment',
+    })
+    expect(classifyShareHandoffInput('https://windshare.test/#features')).toEqual({
+      kind: 'invalid',
+      reason: 'portal-fragment',
+    })
+    expect(classifyShareHandoffInput('https://example.com/page')).toEqual({
+      kind: 'invalid',
+      reason: 'empty-fragment',
+    })
+    expect(classifyShareHandoffInput('javascript:alert(1)')).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(classifyShareHandoffInput('ftp://files.test/share#key')).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(classifyShareHandoffInput('https://[invalid-host#key')).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(classifyShareHandoffInput('#')).toEqual({
+      kind: 'invalid',
+      reason: 'empty-fragment',
+    })
+    expect(classifyShareHandoffInput('  #   ')).toEqual({
+      kind: 'invalid',
+      reason: 'empty-fragment',
+    })
+    expect(classifyShareHandoffInput('#cli')).toEqual({
+      kind: 'invalid',
+      reason: 'portal-fragment',
+    })
+    expect(classifyShareHandoffInput('  bare-key  ')).toEqual({
+      kind: 'bare-key',
+      bareKeyInput: 'bare-key',
+    })
   })
 
   it('expands bare Suite-02 capability keys into canonical share URLs accepted by external browsers', async () => {
@@ -161,9 +207,11 @@ describe('in-app browser detection and handoff URLs', () => {
     for (const item of cases) {
       const resolved = await resolveBareKeyShareHandoff(item.input, item.pageUrl)
       expect(resolved, item.label).toEqual({
+        kind: 'resolved',
         shareUrl: item.expected,
         resolution: 'canonical-bare-key',
       })
+      if (resolved.kind !== 'resolved') throw new Error(`Expected resolved handoff for ${item.label}`)
       const externalParsed = await capabilityFromInput(resolved.shareUrl, resolved.shareUrl)
       const normalParsed = await capabilityFromInput(item.input, item.pageUrl)
       expect(externalParsed, item.label).toEqual(normalParsed)
@@ -177,23 +225,33 @@ describe('in-app browser detection and handoff URLs', () => {
 
     const resolved = await resolveBareKeyShareHandoff(shareB.encoded, bareLinkA)
     expect(resolved).toEqual({
+      kind: 'resolved',
       shareUrl: `${bareLinkA}#${shareB.encoded}`,
       resolution: 'canonical-bare-key',
     })
+    if (resolved.kind !== 'resolved') throw new Error('Expected resolved handoff')
     await expect(parseSuite02CapabilityLink(resolved.shareUrl)).rejects.toMatchObject({
       code: 'malformed-share-id',
     })
   })
 
-  it('falls back cleanly on malformed keys or unavailable WebCrypto so external browser reports the error', async () => {
+  it('rejects malformed or empty bare keys while preserving fallback handoff when WebCrypto is unavailable', async () => {
     const pageUrl = 'https://windshare.test/?r=https%3A%2F%2Frelay.test'
+    expect(await resolveBareKeyShareHandoff('#', pageUrl)).toEqual({
+      kind: 'invalid',
+      reason: 'empty-fragment',
+    })
+    expect(await resolveBareKeyShareHandoff('#features', pageUrl)).toEqual({
+      kind: 'invalid',
+      reason: 'portal-fragment',
+    })
     expect(await resolveBareKeyShareHandoff('  malformed-key  ', pageUrl)).toEqual({
-      shareUrl: `${pageUrl}#malformed-key`,
-      resolution: 'fallback-bare-key',
+      kind: 'invalid',
+      reason: 'malformed-key',
     })
     expect(await resolveBareKeyShareHandoff('#malformed-key', pageUrl)).toEqual({
-      shareUrl: `${pageUrl}#malformed-key`,
-      resolution: 'fallback-bare-key',
+      kind: 'invalid',
+      reason: 'malformed-key',
     })
 
     const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(5), new Uint8Array(16).fill(6))
@@ -202,23 +260,36 @@ describe('in-app browser detection and handoff URLs', () => {
       throw new CryptoError('webcrypto-unavailable', 'WebCrypto is not available')
     })
     expect(await resolveBareKeyShareHandoff(key.encoded, splitBareUrl, unavailableCrypto)).toEqual({
+      kind: 'resolved',
       shareUrl: `${splitBareUrl}#${key.encoded}`,
       resolution: 'fallback-bare-key',
     })
+    expect(await resolveBareKeyShareHandoff(key.encoded, 'https://windshare.test/donate', unavailableCrypto)).toEqual({
+      kind: 'invalid',
+      reason: 'donate-route',
+    })
   })
 
-  it('syncs same-origin share URLs (including derived shareId paths) into location while rejecting cross-origin mutation', () => {
+  it('syncs valid same-origin share URLs into location while rejecting donate, fragmentless, portal, and cross-origin URLs', () => {
     const location = { href: 'https://windshare.test/' }
     const replaceState = vi.fn((_state: unknown, _unused: string, url: string | URL | null | undefined) => {
       location.href = String(url)
     })
     const port = { location, history: { state: { keep: 1 }, replaceState } } as unknown as Window
 
+    // Fragmentless current URL, /donate routes, and portal anchors must never sync or claim menu handoff.
+    expect(syncHandoffLocation(port, 'https://windshare.test/')).toBe(false)
+    expect(syncHandoffLocation(port, 'https://windshare.test/donate')).toBe(false)
+    expect(syncHandoffLocation(port, 'https://windshare.test/donate#secret')).toBe(false)
+    expect(syncHandoffLocation(port, 'https://windshare.test/#features')).toBe(false)
+    expect(location.href).toBe('https://windshare.test/')
+    expect(replaceState).not.toHaveBeenCalled()
+
     expect(syncHandoffLocation(port, 'https://windshare.test/AbCdEfGhIjKlMnOp#same-origin')).toBe(true)
     expect(location.href).toBe('https://windshare.test/AbCdEfGhIjKlMnOp#same-origin')
     expect(replaceState).toHaveBeenCalledTimes(1)
 
-    // Already matching location needs no redundant history mutation.
+    // Already matching valid share location needs no redundant history mutation.
     expect(syncHandoffLocation(port, 'https://windshare.test/AbCdEfGhIjKlMnOp#same-origin')).toBe(true)
     expect(replaceState).toHaveBeenCalledTimes(1)
 
