@@ -100,18 +100,27 @@ build_release=""
 build_commit=""
 build_dirty=""
 if command -v git >/dev/null 2>&1; then
+    run_repo_git() (
+        # Clear ambient Git overrides that take precedence over -C discovery.
+        unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+            GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+            GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM \
+            GIT_NAMESPACE GIT_PREFIX GIT_SUPER_PREFIX \
+            GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+        exec git -C "$repo_root" "$@"
+    )
     # Require the checkout root itself to be the Git toplevel so extracted source
     # archives nested inside an unrelated Git repo never inherit outer history.
-    git_top=$(git -C "$repo_root" rev-parse --show-toplevel 2>/dev/null || true)
-    if [ -n "$git_top" ] && [ "$(CDPATH='' cd -- "$git_top" && pwd -P)" = "$repo_root" ]; then
-        head_commit=$(git -C "$repo_root" rev-parse --verify HEAD 2>/dev/null || true)
+    git_top=$(run_repo_git rev-parse --show-toplevel 2>/dev/null || true)
+    if [ -n "$git_top" ] && [ "$(CDPATH='' cd -- "$git_top" 2>/dev/null && pwd -P)" = "$repo_root" ]; then
+        head_commit=$(run_repo_git rev-parse --verify HEAD 2>/dev/null || true)
         if printf '%s\n' "$head_commit" | grep -Eq '^[0-9a-f]{40}$'; then
-            if status_out=$(git -C "$repo_root" status --porcelain=v1 --untracked-files=all -- relay-rust deploy/wsrelay/Dockerfile 2>/dev/null); then
+            if status_out=$(run_repo_git status --porcelain=v1 --untracked-files=all -- relay-rust deploy/wsrelay/Dockerfile 2>/dev/null); then
                 if [ -n "$status_out" ]; then
                     build_dirty="true"
                 else
                     build_dirty="false"
-                    build_release=$(git -C "$repo_root" tag --points-at HEAD 2>/dev/null | python3 -c '
+                    build_release=$(run_repo_git tag --points-at HEAD 2>/dev/null | python3 -c '
 import re, sys
 tags = [
     tag for tag in (line.strip() for line in sys.stdin)
@@ -129,7 +138,7 @@ if len(tags) == 1:
                     # Scope untagged builds to the latest commit touching relay build
                     # inputs so unrelated monorepo commits keep Docker cache warm and
                     # avoid restarting a live relay container on rerun.
-                    relay_commit=$(git -C "$repo_root" log -n 1 --format=%H -- relay-rust deploy/wsrelay/Dockerfile 2>/dev/null || true)
+                    relay_commit=$(run_repo_git log -n 1 --format=%H -- relay-rust deploy/wsrelay/Dockerfile 2>/dev/null || true)
                     if printf '%s\n' "$relay_commit" | grep -Eq '^[0-9a-f]{40}$'; then
                         build_commit="$relay_commit"
                     else

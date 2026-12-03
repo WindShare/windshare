@@ -14,9 +14,19 @@ async function fetchStaticAsset(request, env, url, assetMethod = request.method)
   // Strip client conditional/Range headers so ASSETS cannot return 304
   // (misclassified as 404) or 206 partial slices to text rewriters.
   const asset = await env.ASSETS.fetch(new Request(new URL(url.pathname, url.origin), { method: assetMethod }));
+  if (asset.status === 404) {
+    await asset.body?.cancel();
+    return { response: new Response(null, { status: 404 }) };
+  }
+  if (asset.status !== 200) {
+    await asset.body?.cancel();
+    console.warn('frontend_asset_fetch_failed', { path: url.pathname, status: asset.status });
+    return { response: new Response(null, { status: 503, headers: { 'Cache-Control': 'no-store' } }) };
+  }
   const contentType = asset.headers.get('Content-Type') ?? '';
-  // Reject non-200 responses and SPA HTML fallback so missing installer or manifest endpoints never return HTML.
-  if (asset.status !== 200 || contentType.toLowerCase().includes('text/html')) {
+  // Reject SPA HTML fallback so missing installer or manifest endpoints never return HTML.
+  if (contentType.toLowerCase().includes('text/html')) {
+    await asset.body?.cancel();
     return { response: new Response(null, { status: 404 }) };
   }
   return { asset };
@@ -33,7 +43,14 @@ function staticAssetHeaders(contentType, cacheControl) {
 async function serveStaticAsset(request, env, url, contentType, cacheControl) {
   const { asset, response } = await fetchStaticAsset(request, env, url);
   if (response) return response;
-  return new Response(request.method === 'HEAD' ? null : asset.body, {
+  if (request.method === 'HEAD') {
+    await asset.body?.cancel();
+    return new Response(null, {
+      status: 200,
+      headers: staticAssetHeaders(contentType, cacheControl),
+    });
+  }
+  return new Response(asset.body, {
     status: 200,
     headers: staticAssetHeaders(contentType, cacheControl),
   });

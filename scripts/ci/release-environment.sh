@@ -39,8 +39,9 @@ windshare_prepare_release_go_environment() {
 
   # Explicit target knobs override the host defaults even with GOENV disabled.
   # Clearing them prevents a caller from silently turning native certification
-  # into a cross-build or changing the compiler experiment set.
-  unset GOOS GOARCH CGO_ENABLED GOEXPERIMENT
+  # into a cross-build, changing microarchitecture baselines, or altering the
+  # compiler experiment set.
+  unset GOOS GOARCH GOAMD64 GOARM64 CGO_ENABLED GOEXPERIMENT
   GOENV=off
   # Go normally makes downloaded module directories read-only. That protects a
   # shared long-lived cache, but this cache is private and disposable; retaining

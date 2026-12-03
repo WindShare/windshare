@@ -157,15 +157,25 @@ func TestAssetInputAndBuildEnvironment(t *testing.T) {
 		t.Fatal("version rejected")
 	}
 	t.Setenv("GOFLAGS", "-overlay=outside.json")
+	t.Setenv("GOENV", "alien")
 	t.Setenv("GOOS", "alien")
 	t.Setenv("GOARCH", "alien")
-	var gotGoflags, gotGOOS, gotGOARCH string
+	t.Setenv("GOAMD64", "v3")
+	t.Setenv("GOARM64", "v8.2")
+	t.Setenv("GOEXPERIMENT", "alien")
+	var gotGoflags, gotGOENV, gotGOOS, gotGOARCH string
 	for _, item := range buildEnvironment("darwin", "arm64") {
-		if strings.Contains(item, "outside.json") || strings.Contains(item, "alien") {
+		if strings.Contains(item, "outside.json") || strings.Contains(item, "alien") ||
+			strings.HasPrefix(strings.ToUpper(item), "GOAMD64=") ||
+			strings.HasPrefix(strings.ToUpper(item), "GOARM64=") ||
+			strings.HasPrefix(strings.ToUpper(item), "GOEXPERIMENT=") {
 			t.Fatal(item)
 		}
 		if value, ok := strings.CutPrefix(item, "GOFLAGS="); ok {
 			gotGoflags = value
+		}
+		if value, ok := strings.CutPrefix(item, "GOENV="); ok {
+			gotGOENV = value
 		}
 		if value, ok := strings.CutPrefix(item, "GOOS="); ok {
 			gotGOOS = value
@@ -174,8 +184,8 @@ func TestAssetInputAndBuildEnvironment(t *testing.T) {
 			gotGOARCH = value
 		}
 	}
-	if gotGoflags != "" || gotGOOS != "darwin" || gotGOARCH != "arm64" {
-		t.Fatalf("got GOFLAGS=%q GOOS=%q GOARCH=%q", gotGoflags, gotGOOS, gotGOARCH)
+	if gotGoflags != "" || gotGOENV != "off" || gotGOOS != "darwin" || gotGOARCH != "arm64" {
+		t.Fatalf("got GOFLAGS=%q GOENV=%q GOOS=%q GOARCH=%q", gotGoflags, gotGOENV, gotGOOS, gotGOARCH)
 	}
 	t.Setenv("GOFLAGS", "-overlay=outside.json -modcacherw -race")
 	gotGoflags = ""

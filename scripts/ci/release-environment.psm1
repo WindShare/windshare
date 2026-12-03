@@ -17,6 +17,8 @@ $script:ReleaseFixedEnvironment = [ordered]@{
 $script:ReleaseClearedEnvironment = @(
     'GOOS',
     'GOARCH',
+    'GOAMD64',
+    'GOARM64',
     'CGO_ENABLED',
     'GOEXPERIMENT'
 )

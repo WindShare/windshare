@@ -402,7 +402,7 @@ func buildEnvironment(goos, goarch string) []string {
 	for _, item := range os.Environ() {
 		key, value, _ := strings.Cut(item, "=")
 		switch strings.ToUpper(key) {
-		case "GOWORK", "CGO_ENABLED", "GOOS", "GOARCH":
+		case "GOWORK", "GOENV", "CGO_ENABLED", "GOOS", "GOARCH", "GOAMD64", "GOARM64", "GOEXPERIMENT":
 			continue
 		case "GOFLAGS":
 			// Release scripts pass -modcacherw so disposable module caches stay removable
@@ -417,5 +417,5 @@ func buildEnvironment(goos, goarch string) []string {
 		}
 		environment = append(environment, item)
 	}
-	return append(environment, "GOWORK=off", "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+goarch, "GOFLAGS="+goflags)
+	return append(environment, "GOWORK=off", "GOENV=off", "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+goarch, "GOFLAGS="+goflags)
 }

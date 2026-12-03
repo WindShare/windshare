@@ -493,7 +493,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: release-homebrew-${{ needs.release.outputs.version }}
+      group: release-homebrew
       cancel-in-progress: false
     steps:
       - name: Validate Homebrew tap configuration

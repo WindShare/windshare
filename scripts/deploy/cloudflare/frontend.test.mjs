@@ -671,3 +671,55 @@ test('release downloads metadata generator filters client packages from SHA256SU
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('frontend static asset handler cancels discarded bodies and surfaces ASSETS 5xx as 503', async t => {
+  const warnings = [];
+  t.mock.method(console, 'warn', (event, fields) => warnings.push({ event, ...fields }));
+
+  function trackedResponse(bodyText, init) {
+    let canceled = false;
+    const stream = new ReadableStream({
+      start(controller) {
+        if (bodyText) controller.enqueue(new TextEncoder().encode(bodyText));
+        controller.close();
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    return { response: new Response(stream, init), isCanceled: () => canceled };
+  }
+
+  const cases = [
+    { path: '/get-wind.sh', status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' }, body: '<html>spa</html>', wantStatus: 404 },
+    { path: '/downloads/latest', status: 404, headers: { 'Content-Type': 'text/plain' }, body: 'not found', wantStatus: 404 },
+    { path: '/get-wind.sh', status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' }, body: '<html>503</html>', wantStatus: 503 },
+    { path: '/downloads/latest', status: 500, headers: { 'Content-Type': 'text/plain' }, body: 'boom', wantStatus: 503 },
+    { path: '/downloads/manifest.json', status: 502, headers: { 'Content-Type': 'text/html' }, body: '<html>502</html>', wantStatus: 503 },
+  ];
+
+  for (const item of cases) {
+    const tracked = trackedResponse(item.body, { status: item.status, headers: item.headers });
+    const res = await worker.fetch(new Request(`https://windshare.cc${item.path}`), {
+      ASSETS: { fetch: async () => tracked.response },
+    });
+    assert.equal(res.status, item.wantStatus);
+    assert.equal(tracked.isCanceled(), true, `expected body cancel for ${item.path} (${item.status})`);
+    if (item.wantStatus === 503) {
+      assert.equal(res.headers.get('Cache-Control'), 'no-store');
+    }
+  }
+
+  assert.deepEqual(warnings, [
+    { event: 'frontend_asset_fetch_failed', path: '/get-wind.sh', status: 503 },
+    { event: 'frontend_asset_fetch_failed', path: '/downloads/latest', status: 500 },
+    { event: 'frontend_asset_fetch_failed', path: '/downloads/manifest.json', status: 502 },
+  ]);
+
+  const headTracked = trackedResponse('v0.1.9\n', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+  const headRes = await worker.fetch(new Request('https://windshare.cc/downloads/latest', { method: 'HEAD' }), {
+    ASSETS: { fetch: async () => headTracked.response },
+  });
+  assert.equal(headRes.status, 200);
+  assert.equal(headTracked.isCanceled(), true);
+});

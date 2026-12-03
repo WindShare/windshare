@@ -40,7 +40,7 @@ directory_mode() {
 release_environment_names=(
   GOMODCACHE GOCACHE GOPATH GOENV GOFLAGS GOTOOLCHAIN GOWORK
   GOPROXY GOSUMDB GOPRIVATE GONOSUMDB GONOPROXY GOINSECURE GOTELEMETRY
-  GOOS GOARCH CGO_ENABLED GOEXPERIMENT
+  GOOS GOARCH GOAMD64 GOARM64 CGO_ENABLED GOEXPERIMENT
 )
 
 snapshot_release_environment() {
@@ -79,7 +79,7 @@ export GOENV=caller GOFLAGS=-mod=vendor GOTOOLCHAIN=auto GOWORK=caller.work
 export GOPROXY=caller.invalid GOSUMDB=off GOPRIVATE=caller.invalid
 export GONOSUMDB=caller.invalid GONOPROXY=caller.invalid GOINSECURE=caller.invalid
 export GOTELEMETRY=local
-export GOOS=plan9 GOARCH=arm64 CGO_ENABLED=0 GOEXPERIMENT=callerexperiment
+export GOOS=plan9 GOARCH=arm64 GOAMD64=v3 GOARM64=v8.2 CGO_ENABLED=0 GOEXPERIMENT=callerexperiment
 
 windshare_prepare_release_go_environment "$fresh_root"
 
@@ -102,7 +102,7 @@ for empty_name in GOPRIVATE GONOSUMDB GONOPROXY GOINSECURE; do
   [ -z "${!empty_name}" ] || fail "$empty_name is not empty"
 done
 [ "$GOTELEMETRY" = off ] || fail "GOTELEMETRY is not off"
-for cleared_name in GOOS GOARCH CGO_ENABLED GOEXPERIMENT; do
+for cleared_name in GOOS GOARCH GOAMD64 GOARM64 CGO_ENABLED GOEXPERIMENT; do
   if declare -p "$cleared_name" >/dev/null 2>&1; then
     fail "$cleared_name still overrides the host toolchain"
   fi
