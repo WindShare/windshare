@@ -209,6 +209,9 @@ pub enum ReportResult {
     UsageReceived {
         acknowledged_seq: u64,
     },
+    UsageConflict {
+        acknowledged_seq: u64,
+    },
     Status {
         entitlements: Vec<AccountEntitlement>,
         restriction_version: u64,

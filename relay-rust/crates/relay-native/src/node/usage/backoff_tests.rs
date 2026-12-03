@@ -184,6 +184,7 @@ fn exponential_backoff_caps_honors_retry_after_and_applies_upward_jitter() {
 #[derive(Clone)]
 enum MockResponse {
     Ok,
+    Conflict(u64),
     Error(StatusCode, Option<&'static str>),
 }
 
@@ -284,8 +285,21 @@ impl MockAuthority {
             }
             ReportBody::Usage { seq, .. } => {
                 self.events.push("usage");
-                if let MockResponse::Error(status, retry_after) = self.usage_response {
-                    return (status, retry_after, Vec::new());
+                match self.usage_response {
+                    MockResponse::Error(status, retry_after) => {
+                        return (status, retry_after, Vec::new());
+                    }
+                    MockResponse::Conflict(acknowledged_seq) => {
+                        let payload = self.sign_reply(
+                            RESPONSE_DOMAIN,
+                            batch.id,
+                            batch.node,
+                            now,
+                            ReportResult::UsageConflict { acknowledged_seq },
+                        );
+                        return (StatusCode::OK, None, payload);
+                    }
+                    MockResponse::Ok => {}
                 }
                 self.acknowledged_seq = seq.get();
                 let payload = self.sign_reply(
@@ -484,6 +498,7 @@ struct TestHarness {
     wall_now: u64,
     t0: Instant,
     issuer: [u8; 32],
+    db_path: std::path::PathBuf,
     state: Arc<Mutex<MockAuthority>>,
     reporter: Reporter,
     store: Database,
@@ -497,6 +512,7 @@ impl TestHarness {
         let state = Arc::new(Mutex::new(mock));
         let (url, server) = spawn_mock_authority(Arc::clone(&state)).await;
         let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("backoff.db");
         let (reporter, store, attribution) = {
             let guard = state.lock().unwrap();
             build_reporter(directory.path(), &guard, url)
@@ -509,6 +525,7 @@ impl TestHarness {
             wall_now,
             t0: Instant::now(),
             issuer,
+            db_path,
             state,
             reporter,
             store,

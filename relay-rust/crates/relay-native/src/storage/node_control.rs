@@ -13,12 +13,19 @@ use windshare_relay_access::{
 };
 
 const NEXT_USAGE_BATCH_SQL: &str = "SELECT slot,node,created_at,records,seq,batch_id FROM usage_outbox WHERE issuer=?1 ORDER BY slot LIMIT 1";
+pub const USAGE_SEQUENCE_CONFLICT_REASON: &str = "usage_sequence_conflict";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingUsageBatch {
     pub slot: i64,
     pub seq: NonZeroU64,
     pub batch: Batch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UsageConflictOutcome {
+    pub quarantined: bool,
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -309,6 +316,51 @@ impl Database {
         transaction.commit()?;
         drop(connection);
         Ok(has_more)
+    }
+
+    /// Atomically quarantines a stamped head-of-line batch after a verified
+    /// authority `UsageConflict` reply and advances the local cursor so newer
+    /// queued batches can stamp at `acknowledged_seq + 1`.
+    pub(crate) fn quarantine_conflicting_usage(
+        &self,
+        issuer: Issuer,
+        slot: i64,
+        seq: NonZeroU64,
+    ) -> Result<UsageConflictOutcome> {
+        let seq_sql = i64::try_from(seq.get())?;
+        let mut connection = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| anyhow!("database lock"))?;
+        let transaction = connection.transaction()?;
+        // Guard the move with `seq=?3` so a stale conflict receipt cannot
+        // quarantine an unstamped or differently sequenced row.
+        let moved = transaction.execute(
+            "INSERT INTO usage_outbox_quarantine (slot,issuer,node,created_at,records,seq,batch_id,reason)
+             SELECT slot,issuer,node,created_at,records,seq,batch_id,?4 FROM usage_outbox
+             WHERE slot=?1 AND issuer=?2 AND seq=?3",
+            params![
+                slot,
+                issuer.as_slice(),
+                seq_sql,
+                USAGE_SEQUENCE_CONFLICT_REASON,
+            ],
+        )?;
+        if moved > 0 {
+            transaction.execute(
+                "DELETE FROM usage_outbox WHERE slot=?1 AND issuer=?2 AND seq=?3",
+                params![slot, issuer.as_slice(), seq_sql],
+            )?;
+        }
+        write_usage_cursor(&transaction, issuer, seq.get())?;
+        let has_more = has_pending_usage(&transaction, issuer)?;
+        transaction.commit()?;
+        drop(connection);
+        Ok(UsageConflictOutcome {
+            quarantined: moved > 0,
+            has_more,
+        })
     }
 }
 

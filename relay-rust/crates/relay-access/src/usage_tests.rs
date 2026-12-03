@@ -251,3 +251,16 @@ fn lookup_requires_bounded_sorted_distinct_accounts() {
         assert!(batch.valid());
     }
 }
+
+#[test]
+fn report_result_usage_conflict_round_trips_tagged_json() {
+    let conflict = ReportResult::UsageConflict {
+        acknowledged_seq: 6,
+    };
+    let encoded = serde_json::to_string(&conflict).unwrap();
+    assert_eq!(encoded, r#"{"kind":"usage_conflict","acknowledged_seq":6}"#);
+    assert_eq!(
+        serde_json::from_str::<ReportResult>(&encoded).unwrap(),
+        conflict
+    );
+}

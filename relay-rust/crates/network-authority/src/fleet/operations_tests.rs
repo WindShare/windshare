@@ -397,9 +397,16 @@ fn retired_usage_enforces_strict_cursor_without_touching_accounts() {
     assert_eq!(dup_acked[0]["fields"]["duplicate"], true);
     assert_eq!(auth.store.put_count, writes_before);
 
-    // Conflicting digest at the current cursor sequence must be rejected.
+    // Conflicting digest at the current cursor sequence returns a signed conflict without mutating storage.
     let conflict = usage_batch(&auth, &signing_key, session.account, 3, 1, day, 128);
-    let conflict_events = capture_events(|| assert_invalid(auth.usage(&conflict)));
+    let conflict_events = capture_events(|| {
+        assert_eq!(
+            reply(&mut auth, &conflict),
+            ReportResult::UsageConflict {
+                acknowledged_seq: 1,
+            }
+        );
+    });
     let conflicts = events_named(&conflict_events, "node_usage_sequence_conflict");
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0]["fields"]["acknowledged_seq"], 1);

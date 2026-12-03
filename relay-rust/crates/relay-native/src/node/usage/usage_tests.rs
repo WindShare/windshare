@@ -521,6 +521,10 @@ impl FakeAuthority {
                     ReportResult::UsageReceived {
                         acknowledged_seq: self.acknowledged_seq,
                     }
+                } else if seq.get() == self.acknowledged_seq {
+                    ReportResult::UsageConflict {
+                        acknowledged_seq: self.acknowledged_seq,
+                    }
                 } else if seq.get() == self.acknowledged_seq + 1 {
                     for record in records {
                         self.used_bytes = self.used_bytes.saturating_add(record.bytes);

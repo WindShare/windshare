@@ -209,6 +209,14 @@ test('the local Worker preserves account and node policy across signed reports a
     await usage({
       ...batch,
       id: [...randomBytes(16)],
+      body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 999 }] },
+    }),
+    { kind: 'usage_conflict', acknowledged_seq: 1 },
+  );
+  assert.deepEqual(
+    await usage({
+      ...batch,
+      id: [...randomBytes(16)],
       body: { kind: 'usage', seq: 2, records: [{ account: first.account, day: day - 1, bytes: 6789 }] },
     }),
     { kind: 'usage_received', acknowledged_seq: 2 },

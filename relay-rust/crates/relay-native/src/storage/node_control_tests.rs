@@ -211,3 +211,94 @@ fn superseded_stamped_batches_are_quarantined_without_blocking_newer_usage() {
     assert_eq!(reason, "usage_sequence_superseded");
     assert_eq!(seq, Some(6));
 }
+
+#[test]
+fn quarantine_conflicting_usage_moves_matching_stamped_row_and_advances_cursor() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node.db");
+    let db = open(&path);
+    db.initialize_control(DAY_SECONDS).unwrap();
+    db.sync_usage_cursor(ISSUER_A, 5).unwrap();
+
+    let conflicting = records(4, DAY_SECONDS, 100);
+    let follow_up = records(5, DAY_SECONDS + 60, 200);
+    db.enqueue_usage(
+        ISSUER_A,
+        NODE,
+        DAY_SECONDS,
+        std::slice::from_ref(&conflicting),
+    )
+    .unwrap();
+    db.enqueue_usage(
+        ISSUER_A,
+        NODE,
+        DAY_SECONDS + 60,
+        std::slice::from_ref(&follow_up),
+    )
+    .unwrap();
+
+    let NextUsageBatch::Ready(stamped) = db.next_usage_batch(ISSUER_A, NODE).unwrap() else {
+        panic!("expected stamped batch");
+    };
+    assert_eq!(stamped.seq.get(), 6);
+
+    // A mismatched sequence guard must leave the row untouched.
+    assert_eq!(
+        db.quarantine_conflicting_usage(ISSUER_A, stamped.slot, NonZeroU64::new(5).unwrap())
+            .unwrap(),
+        UsageConflictOutcome {
+            quarantined: false,
+            has_more: true,
+        }
+    );
+    assert_eq!(
+        db.next_usage_batch(ISSUER_A, NODE).unwrap(),
+        NextUsageBatch::Ready(stamped.clone())
+    );
+
+    // Matching sequence atomically quarantines the conflicting row and advances cursor to 6.
+    assert_eq!(
+        db.quarantine_conflicting_usage(ISSUER_A, stamped.slot, stamped.seq)
+            .unwrap(),
+        UsageConflictOutcome {
+            quarantined: true,
+            has_more: true,
+        }
+    );
+    // Re-running on an already-quarantined slot is idempotent.
+    assert_eq!(
+        db.quarantine_conflicting_usage(ISSUER_A, stamped.slot, stamped.seq)
+            .unwrap(),
+        UsageConflictOutcome {
+            quarantined: false,
+            has_more: true,
+        }
+    );
+
+    let NextUsageBatch::Ready(next) = db.next_usage_batch(ISSUER_A, NODE).unwrap() else {
+        panic!("expected follow-up batch stamped after conflict");
+    };
+    assert_eq!(next.seq.get(), 7);
+    assert_eq!(
+        next.batch.body,
+        ReportBody::Usage {
+            seq: NonZeroU64::new(7).unwrap(),
+            records: follow_up,
+        }
+    );
+
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let (reason, seq, raw_records): (String, Option<i64>, Vec<u8>) = sql
+        .query_row(
+            "SELECT reason,seq,records FROM usage_outbox_quarantine WHERE slot=?1",
+            [stamped.slot],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(reason, USAGE_SEQUENCE_CONFLICT_REASON);
+    assert_eq!(seq, Some(6));
+    assert_eq!(
+        serde_json::from_slice::<Vec<UsageRecord>>(&raw_records).unwrap(),
+        conflicting
+    );
+}

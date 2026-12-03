@@ -551,16 +551,23 @@ fn usage_cursor_bounds_storage_to_one_row_per_node_and_rejects_sequence_anomalie
     );
     let conflicting = usage_batch(&authority, &node, session.account, 4, 1, 2, 200);
     let events = observability::capture_events(|| {
-        let fault = authority
-            .usage(&conflicting)
-            .unwrap_err()
-            .downcast::<Fault>()
-            .unwrap();
-        assert!(matches!(fault, Fault::Invalid));
+        assert_eq!(
+            reply(&mut authority, &conflicting),
+            ReportResult::UsageConflict {
+                acknowledged_seq: 1,
+            }
+        );
     });
     assert_eq!(
         observability::events_named(&events, "node_usage_sequence_conflict").len(),
         1
+    );
+    // Original batch at seq=1 must still be recognized as an idempotent duplicate after a conflict.
+    assert_eq!(
+        reply(&mut authority, &first),
+        ReportResult::UsageReceived {
+            acknowledged_seq: 1,
+        }
     );
 
     let second = usage_batch(&authority, &node, session.account, 5, 2, 2, 250);

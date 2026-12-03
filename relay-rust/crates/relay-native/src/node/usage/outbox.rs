@@ -1,5 +1,5 @@
 use super::{Key, PendingUsage, Reporter, backoff::AuthorityError};
-use crate::storage::node_control::NextUsageBatch;
+use crate::storage::node_control::{NextUsageBatch, USAGE_SEQUENCE_CONFLICT_REASON};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use windshare_relay_access::usage::{
@@ -26,6 +26,7 @@ pub(super) enum BatchDelivery {
     Idle,
     WaitingForCursor,
     Acknowledged { has_more: bool },
+    QuarantinedConflict { has_more: bool },
 }
 
 impl Reporter {
@@ -220,35 +221,70 @@ impl Reporter {
                 NextUsageBatch::Empty => return Ok(BatchDelivery::Idle),
             };
         let (generation, reply, _) = self.report(&pending.batch).await?;
-        let ReportResult::UsageReceived { acknowledged_seq } = reply.result else {
-            return Err(AuthorityError::transient(anyhow::anyhow!(
-                "expected usage receipt"
-            )));
-        };
-        if acknowledged_seq != pending.seq.get() {
-            return Err(AuthorityError::transient(anyhow::anyhow!(
-                "unexpected usage acknowledgement"
-            )));
-        }
-        self.persist_generation(generation).await?;
-        let store = self.store.clone();
-        let slot = pending.slot;
-        let has_more = tokio::task::spawn_blocking(move || {
-            store.acknowledge_usage(issuer, slot, acknowledged_seq)
-        })
-        .await??;
         let record_count = match &pending.batch.body {
             ReportBody::Usage { records, .. } => records.len(),
             ReportBody::EntitlementLookup { .. } | ReportBody::Status { .. } => 0,
         };
-        tracing::info!(
-            event = "usage_batch_acknowledged",
-            batch = ?pending.batch.id,
-            node = ?pending.batch.node,
-            seq = pending.seq.get(),
-            records = record_count,
-            has_more,
-        );
-        Ok(BatchDelivery::Acknowledged { has_more })
+        match reply.result {
+            ReportResult::UsageReceived { acknowledged_seq } => {
+                if acknowledged_seq != pending.seq.get() {
+                    return Err(AuthorityError::transient(anyhow::anyhow!(
+                        "unexpected usage acknowledgement"
+                    )));
+                }
+                self.persist_generation(generation).await?;
+                let store = self.store.clone();
+                let slot = pending.slot;
+                let has_more = tokio::task::spawn_blocking(move || {
+                    store.acknowledge_usage(issuer, slot, acknowledged_seq)
+                })
+                .await??;
+                tracing::info!(
+                    event = "usage_batch_acknowledged",
+                    batch = ?pending.batch.id,
+                    node = ?pending.batch.node,
+                    seq = pending.seq.get(),
+                    records = record_count,
+                    has_more,
+                );
+                Ok(BatchDelivery::Acknowledged { has_more })
+            }
+            ReportResult::UsageConflict { acknowledged_seq } => {
+                if acknowledged_seq != pending.seq.get() {
+                    return Err(AuthorityError::transient(anyhow::anyhow!(
+                        "unexpected usage conflict acknowledgement"
+                    )));
+                }
+                self.persist_generation(generation).await?;
+                let store = self.store.clone();
+                let slot = pending.slot;
+                let seq = pending.seq;
+                let outcome = tokio::task::spawn_blocking(move || {
+                    store.quarantine_conflicting_usage(issuer, slot, seq)
+                })
+                .await??;
+                if outcome.quarantined {
+                    tracing::error!(
+                        event = "usage_batch_quarantined",
+                        slot = pending.slot,
+                        batch = ?pending.batch.id,
+                        ?issuer,
+                        batch_node = ?pending.batch.node,
+                        active_node = ?node,
+                        seq = pending.seq.get(),
+                        acknowledged_seq,
+                        records = record_count,
+                        reason = USAGE_SEQUENCE_CONFLICT_REASON,
+                        has_more = outcome.has_more,
+                    );
+                }
+                Ok(BatchDelivery::QuarantinedConflict {
+                    has_more: outcome.has_more,
+                })
+            }
+            ReportResult::Entitlements { .. } | ReportResult::Status { .. } => Err(
+                AuthorityError::transient(anyhow::anyhow!("expected usage receipt")),
+            ),
+        }
     }
 }

@@ -83,6 +83,7 @@ enum UsageOutcome {
     Idle,
     Failed,
     Delivered { wake_status: bool },
+    Quarantined { wake_status: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,6 +155,19 @@ impl ReportSchedule {
             deadline = deadline.min(usage);
         }
         self.lookup.due().map_or(deadline, |at| at.min(deadline))
+    }
+
+    fn finish_usage_reply(&mut self, finished_at: Instant, has_more: bool) -> bool {
+        self.usage_backoff.reset();
+        self.usage = if has_more {
+            UsageSchedule::Scheduled(finished_at + self.drain_interval)
+        } else {
+            UsageSchedule::Idle
+        };
+        // A verified signed usage reply proves authority reachability, so wake a
+        // backed-off status heartbeat promptly unless status failed with 4xx rejection.
+        self.status_backoff.is_active()
+            && self.status_backoff.last_failure() != Some(FailureClass::Rejected)
     }
 
     #[cfg(test)]
@@ -362,6 +376,10 @@ impl Reporter {
             || matches!(
                 usage_outcome,
                 UsageOutcome::Delivered { wake_status } if bootstrapped || wake_status
+            )
+            || matches!(
+                usage_outcome,
+                UsageOutcome::Quarantined { wake_status: true }
             );
         if run_status {
             self.attempt_status(schedule, signals, beat_start, housekeeping_due, clock)
@@ -472,20 +490,12 @@ impl Reporter {
                 );
                 UsageOutcome::Idle
             }
-            Ok(BatchDelivery::Acknowledged { has_more }) => {
-                let finished_at = clock.instant();
-                schedule.usage_backoff.reset();
-                schedule.usage = if has_more {
-                    UsageSchedule::Scheduled(finished_at + schedule.drain_interval)
-                } else {
-                    UsageSchedule::Idle
-                };
-                // Reaching the authority proves connectivity/auth recovered, so wake a
-                // backed-off status heartbeat promptly unless status failed with 4xx rejection.
-                let wake_status = schedule.status_backoff.is_active()
-                    && schedule.status_backoff.last_failure() != Some(FailureClass::Rejected);
-                UsageOutcome::Delivered { wake_status }
-            }
+            Ok(BatchDelivery::Acknowledged { has_more }) => UsageOutcome::Delivered {
+                wake_status: schedule.finish_usage_reply(clock.instant(), has_more),
+            },
+            Ok(BatchDelivery::QuarantinedConflict { has_more }) => UsageOutcome::Quarantined {
+                wake_status: schedule.finish_usage_reply(clock.instant(), has_more),
+            },
             Err(error) => {
                 let finished_at = clock.instant();
                 let delay = schedule

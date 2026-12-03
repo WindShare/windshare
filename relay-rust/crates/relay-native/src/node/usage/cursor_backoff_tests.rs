@@ -125,3 +125,139 @@ async fn beat_zero_status_cursor_advance_immediately_unblocks_stale_stamped_batc
         NextUsageBatch::Empty
     );
 }
+
+#[tokio::test]
+async fn usage_conflict_quarantines_head_batch_advances_cursor_and_drains_following_usage() {
+    let mut mock = MockAuthority::new(crate::node::now().unsigned_abs());
+    mock.acknowledged_seq = 6;
+    mock.usage_response = MockResponse::Conflict(6);
+    let harness = TestHarness::start(mock, false).await;
+
+    // Simulate a 1-batch-behind backup restore: local cursor is 5 while authority already
+    // acknowledged a different batch at seq=6, and local outbox has two unstamped batches.
+    harness.store.sync_usage_cursor(harness.issuer, 5).unwrap();
+    enqueue_batches(&harness, 2);
+
+    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let mut schedule = harness.schedule();
+
+    // Beat 0: first batch stamps seq=6, receives signed UsageConflict(6), quarantines it,
+    // advances local cursor to 6, and schedules the follow-up batch on the 10s drain cadence.
+    harness.step(&mut schedule, &signals, 0).await;
+    assert_eq!(schedule.usage_attempts(), 0);
+    assert_eq!(schedule.next_usage(), Some(harness.at(10)));
+    assert_eq!(schedule.next_status(), harness.at(60));
+    assert_eq!(
+        harness.state.lock().unwrap().events,
+        vec!["usage", "status"]
+    );
+
+    let sql = rusqlite::Connection::open(&harness.db_path).unwrap();
+    let (reason, seq): (String, Option<i64>) = sql
+        .query_row(
+            "SELECT reason,seq FROM usage_outbox_quarantine",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        reason,
+        crate::storage::node_control::USAGE_SEQUENCE_CONFLICT_REASON
+    );
+    assert_eq!(seq, Some(6));
+    drop(sql);
+
+    // t=10s: the second batch stamps seq=7 and drains cleanly without head-of-line deadlock.
+    harness.state.lock().unwrap().usage_response = MockResponse::Ok;
+    harness.step(&mut schedule, &signals, 10).await;
+    assert_eq!(schedule.next_usage(), None);
+    assert_eq!(harness.state.lock().unwrap().acknowledged_seq, 7);
+    let node = harness.reporter.signing_key.verifying_key().to_bytes();
+    assert_eq!(
+        harness
+            .store
+            .next_usage_batch(harness.issuer, node)
+            .unwrap(),
+        NextUsageBatch::Empty
+    );
+}
+
+#[tokio::test]
+async fn mismatched_usage_conflict_sequence_does_not_quarantine_or_advance_cursor() {
+    let mut mock = MockAuthority::new(crate::node::now().unsigned_abs());
+    mock.acknowledged_seq = 5;
+    mock.usage_response = MockResponse::Conflict(9);
+    let harness = TestHarness::start(mock, false).await;
+
+    harness.store.sync_usage_cursor(harness.issuer, 5).unwrap();
+    enqueue_batches(&harness, 1);
+
+    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let mut schedule = harness.schedule();
+
+    // Beat 0: seq=6 receives UsageConflict(9) -> treated as transient error, not quarantined.
+    harness.step(&mut schedule, &signals, 0).await;
+    assert_eq!(schedule.usage_attempts(), 1);
+    assert_eq!(schedule.next_usage(), Some(harness.at(10)));
+
+    let sql = rusqlite::Connection::open(&harness.db_path).unwrap();
+    let quarantined: i64 = sql
+        .query_row("SELECT COUNT(*) FROM usage_outbox_quarantine", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(quarantined, 0);
+    drop(sql);
+
+    let node = harness.reporter.signing_key.verifying_key().to_bytes();
+    let NextUsageBatch::Ready(still_queued) = harness
+        .store
+        .next_usage_batch(harness.issuer, node)
+        .unwrap()
+    else {
+        panic!("expected batch to remain queued after mismatched conflict seq");
+    };
+    assert_eq!(still_queued.seq.get(), 6);
+}
+
+#[tokio::test]
+async fn usage_conflict_wakes_backed_off_status_heartbeat() {
+    let mut mock = MockAuthority::new(crate::node::now().unsigned_abs());
+    mock.acknowledged_seq = 5;
+    mock.usage_response = MockResponse::Error(StatusCode::SERVICE_UNAVAILABLE, None);
+    mock.status_response = MockResponse::Error(StatusCode::SERVICE_UNAVAILABLE, None);
+    let harness = TestHarness::start(mock, false).await;
+
+    harness.store.sync_usage_cursor(harness.issuer, 5).unwrap();
+    enqueue_batches(&harness, 1);
+
+    let (signals, rx) = watch::channel(StatusSignal::default());
+    let mut schedule = harness.schedule();
+
+    // Beat 0: both usage (+10s) and status (+60s) back off on outage.
+    harness.step(&mut schedule, &signals, 0).await;
+    assert_eq!(schedule.next_usage(), Some(harness.at(10)));
+    assert_eq!(schedule.next_status(), harness.at(60));
+
+    // At t=10s authority recovers, returning signed UsageConflict(6) for the conflicting seq=6.
+    // Verified conflict proves reachability and immediately wakes the backed-off status heartbeat.
+    {
+        let mut guard = harness.state.lock().unwrap();
+        guard.acknowledged_seq = 6;
+        guard.usage_response = MockResponse::Conflict(6);
+        guard.status_response = MockResponse::Ok;
+        guard.restriction_version = 4;
+    }
+    harness.step(&mut schedule, &signals, 10).await;
+    assert_eq!(schedule.usage_attempts(), 0);
+    assert_eq!(schedule.status_attempts(), 0);
+    assert_eq!(schedule.next_usage(), None);
+    assert_eq!(schedule.next_status(), harness.at(70));
+    assert_eq!(
+        *rx.borrow(),
+        StatusSignal {
+            restriction_version: 4,
+            authority_recoveries: 1,
+        }
+    );
+}

@@ -593,3 +593,55 @@ async fn usage_flushed_while_status_backed_off_waits_for_cursor_without_dropping
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn lost_reply_duplicate_at_acknowledged_seq_completes_without_quarantine() {
+    use sha2::{Digest, Sha256};
+    use windshare_relay_access::{trust, usage::USAGE_DOMAIN};
+
+    let wall0 = crate::node::now().unsigned_abs();
+    let mut fake = FakeAuthority::new(wall0, 10 * MICRO_USAGE_FLUSH_BYTES, false);
+    fake.acknowledged_seq = 6;
+    let state = Arc::new(Mutex::new(fake));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, _) = cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    let node = reporter.signing_key.verifying_key().to_bytes();
+
+    // Stamp batch seq=6 locally, then simulate authority having already applied that exact signed
+    // payload before its HTTP 200 reply was lost and Status advanced the local cursor to 6.
+    store.sync_usage_cursor(issuer, 5).unwrap();
+    enqueue_batches(&store, &reporter, [9; 16], wall0, 1);
+    let NextUsageBatch::Ready(stamped) = store.next_usage_batch(issuer, node).unwrap() else {
+        panic!("expected stamped seq=6 batch");
+    };
+    let signed = trust::sign(
+        USAGE_DOMAIN,
+        &serde_json::to_vec(&stamped.batch).unwrap(),
+        &reporter.signing_key,
+    );
+    state.lock().unwrap().last_digest = Some(Sha256::digest(&signed).into());
+    store.sync_usage_cursor(issuer, 6).unwrap();
+
+    let t0 = Instant::now();
+    let clock = AdvancingClock::new(t0, wall0);
+    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let mut schedule = no_jitter_schedule(t0);
+
+    reporter.step_reports(&mut schedule, &signals, &clock).await;
+    assert_eq!(schedule.next_usage(), None);
+    assert_eq!(
+        store.next_usage_batch(issuer, node).unwrap(),
+        NextUsageBatch::Empty
+    );
+
+    let sql = rusqlite::Connection::open(dir.path().join("cycle.db")).unwrap();
+    let quarantined: i64 = sql
+        .query_row("SELECT COUNT(*) FROM usage_outbox_quarantine", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(quarantined, 0);
+    server.abort();
+}

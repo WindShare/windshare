@@ -36,6 +36,7 @@ struct UsageCursor {
 
 enum CursorTransition {
     Duplicate(u64),
+    Conflict(u64),
     Advance {
         cursor_key: String,
         cursor: UsageCursor,
@@ -44,7 +45,7 @@ enum CursorTransition {
 
 impl<R: Store, E: Environment> Authority<R, E> {
     /// # Errors
-    /// Refuses unauthenticated nodes, out-of-order or conflicting usage sequences, invalid records,
+    /// Refuses unauthenticated nodes, out-of-order usage sequences, invalid records,
     /// or storage failures.
     pub fn usage(&mut self, signed: &[u8]) -> Result<SignedReply> {
         let batch: Batch = parse_signed(signed)?;
@@ -97,16 +98,13 @@ impl<R: Store, E: Environment> Authority<R, E> {
                         }
                         .into());
                     }
-                    ReportBody::Usage { seq, records } => {
-                        let acknowledged_seq = self.acknowledge_retired_usage(
-                            batch.node,
-                            batch.id,
-                            *seq,
-                            records.len(),
-                            signed,
-                        )?;
-                        ReportResult::UsageReceived { acknowledged_seq }
-                    }
+                    ReportBody::Usage { seq, records } => self.acknowledge_retired_usage(
+                        batch.node,
+                        batch.id,
+                        *seq,
+                        records.len(),
+                        signed,
+                    )?,
                     ReportBody::Status { .. } => ReportResult::Status {
                         entitlements: vec![],
                         restriction_version: 0,
@@ -123,9 +121,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 self.entitlement_lookup(batch.node, batch.id, accounts, now)?
             }
             ReportBody::Usage { seq, records } => {
-                let acknowledged_seq =
-                    self.charge_usage(batch.node, batch.id, *seq, records, signed)?;
-                ReportResult::UsageReceived { acknowledged_seq }
+                self.charge_usage(batch.node, batch.id, *seq, records, signed)?
             }
             ReportBody::Status {
                 resident_accounts,
@@ -269,7 +265,10 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     acknowledged_seq = acknowledged,
                     retired,
                 );
-                return Err(Fault::Invalid.into());
+                // Return a signed conflict instead of unsigned 400 so the node can
+                // distinguish a diverged batch at `seq == acknowledged` from an
+                // idempotent retry and quarantine it without head-of-line deadlock.
+                return Ok(CursorTransition::Conflict(acknowledged));
             }
             return Ok(CursorTransition::Duplicate(acknowledged));
         }
@@ -309,12 +308,15 @@ impl<R: Store, E: Environment> Authority<R, E> {
         seq: NonZeroU64,
         records: usize,
         signed: &[u8],
-    ) -> Result<u64> {
+    ) -> Result<ReportResult> {
         // Share strict cursor validation with `charge_usage` so retired nodes
         // never receive signed acknowledgements ahead of persisted state, while
         // skipping account lookups and billing.
         let (acknowledged, duplicate) =
             match self.check_usage_cursor(node, batch_id, seq, signed, true)? {
+                CursorTransition::Conflict(acknowledged_seq) => {
+                    return Ok(ReportResult::UsageConflict { acknowledged_seq });
+                }
                 CursorTransition::Duplicate(acknowledged) => (acknowledged, true),
                 CursorTransition::Advance { cursor_key, cursor } => {
                     save(&mut self.store, &cursor_key, &cursor)?;
@@ -329,7 +331,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
             records,
             duplicate,
         );
-        Ok(acknowledged)
+        Ok(ReportResult::UsageReceived {
+            acknowledged_seq: acknowledged,
+        })
     }
 
     fn charge_usage(
@@ -339,9 +343,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
         seq: NonZeroU64,
         records: &[UsageRecord],
         signed: &[u8],
-    ) -> Result<u64> {
+    ) -> Result<ReportResult> {
         let (cursor_key, cursor) =
             match self.check_usage_cursor(node, batch_id, seq, signed, false)? {
+                CursorTransition::Conflict(acknowledged_seq) => {
+                    return Ok(ReportResult::UsageConflict { acknowledged_seq });
+                }
                 CursorTransition::Duplicate(acknowledged) => {
                     tracing::info!(
                         event = "node_usage_applied",
@@ -351,7 +358,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
                         records = records.len(),
                         duplicate = true,
                     );
-                    return Ok(acknowledged);
+                    return Ok(ReportResult::UsageReceived {
+                        acknowledged_seq: acknowledged,
+                    });
                 }
                 CursorTransition::Advance { cursor_key, cursor } => (cursor_key, cursor),
             };
@@ -417,7 +426,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
             records = records.len(),
             duplicate = false,
         );
-        Ok(cursor.seq)
+        Ok(ReportResult::UsageReceived {
+            acknowledged_seq: cursor.seq,
+        })
     }
 
     fn entitlement_lookup(
