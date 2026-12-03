@@ -2,7 +2,6 @@ package receive
 
 import (
 	"github.com/windshare/windshare/connectivity/relayset"
-	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/session/protocolsession"
 
@@ -27,10 +26,11 @@ const (
 	FailureRetainedOutputMissing
 	FailurePeerConfiguration
 	FailurePeerNegotiation
-	FailurePeerProtocol
+	FailurePeerSessionProtocol
 	FailurePeerSignaling
 	FailurePeerStopped
 	FailureShareStopped
+	FailureUnexpected
 )
 
 type ReceiverLocalStopReason uint8
@@ -63,11 +63,6 @@ type RelayConnected struct {
 type RecoveryObserved struct {
 	event
 	Value relayset.ReceiverRecoveryObservation
-}
-type PeerTerminated struct {
-	event
-	Value     v2peer.ReceiverTerminationTrace
-	LocalStop ReceiverLocalStopReason
 }
 type ProgressObserved struct {
 	event

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -247,6 +248,69 @@ func TestRelayDropSummaryIsRetainedAndNotDoubleCountedAtCompletion(t *testing.T)
 	if strings.Count(stderr.String(), "Trace is incomplete") != 1 || strings.Contains(strings.ToLower(stderr.String()), "unexpected") {
 		t.Fatalf("stderr=%q", stderr.String())
 	}
+}
+
+func TestReceiverTerminationStaysTraceOnlyUnlessVerbose(t *testing.T) {
+	timeoutRec := diagnostics.New("receiver_termination", diagnostics.Fields{
+		"disposition":           diagnostics.Text("fallback_allowed"),
+		"transition_provenance": diagnostics.Text("local_negotiation_timeout"),
+		"local_stop_reason":     diagnostics.Text("none"),
+	})
+	unavailableRec := diagnostics.New("receiver_termination", diagnostics.Fields{
+		"disposition":            diagnostics.Text("session_unavailable"),
+		"transition_provenance":  diagnostics.Text("runtime_stopping"),
+		"local_stop_reason":      diagnostics.Text("none"),
+		"retained_cause_classes": diagnostics.Array(diagnostics.Text("runtime_closed")),
+	})
+
+	t.Run("trace only records diagnostics without printing to stderr", func(t *testing.T) {
+		var stderr bytes.Buffer
+		recorder := newFakeUserTrace(diaglog.RunStatus{})
+		app := &App{
+			Stderr: &stderr,
+			openUserTrace: func(diaglog.Target, string, diaglog.RunOptions) (runTraceRecorder, error) {
+				return recorder, nil
+			},
+		}
+		runtime, err := app.newCommandRuntime(commandGet, testExactTraceOptions("trace.ndjson"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		runtime.diagnosticSink().Emit(timeoutRec)
+		runtime.diagnosticSink().Emit(unavailableRec)
+		runtime.Close()
+		if stderr.Len() != 0 {
+			t.Fatalf("trace-only stderr = %q, want empty", stderr.String())
+		}
+		count := 0
+		for _, rec := range recorder.recorded() {
+			if rec.Event == "receiver_termination" {
+				count++
+			}
+		}
+		if count != 2 {
+			t.Fatalf("recorded receiver_termination = %d, want 2", count)
+		}
+	})
+
+	t.Run("verbose prints actionable failure and keeps session_unavailable quiet", func(t *testing.T) {
+		var stderr bytes.Buffer
+		app := &App{Stderr: &stderr}
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{verbose: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runtime.diagnosticSink().Emit(timeoutRec)
+		runtime.diagnosticSink().Emit(unavailableRec)
+		runtime.Close()
+		out := stderr.String()
+		if !strings.Contains(out, "Peer connection attempt: negotiation timed out.") {
+			t.Fatalf("verbose stderr = %q, want peer timeout diagnostic", out)
+		}
+		if strings.Count(out, "Peer connection attempt:") != 1 {
+			t.Fatalf("verbose stderr emitted unexpected extra peer line: %q", out)
+		}
+	})
 }
 
 func newRuntimeTestProgress(t *testing.T) engine.TransferProgress {

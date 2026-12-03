@@ -348,6 +348,10 @@ func (renderer *Renderer) RenderDiagnostic(record diagnostics.Record) {
 	switch record.Name() {
 	case "peer_attempt":
 		renderer.insert(formatPeerAttempt(record, symbols))
+	case "receiver_termination":
+		if line, ok := formatReceiverTermination(record, symbols); ok {
+			renderer.insert(line)
+		}
 	case "protocol_operation":
 		if record.Payload().Get("stage").Text() == "receiver_failed" {
 			renderer.insert(formatProtocolOperationFailure(record, symbols))

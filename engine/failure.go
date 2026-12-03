@@ -52,7 +52,6 @@ const (
 	FailureShareNotReady                 FailureCode = "share_not_ready"
 	FailureShareStopped                  FailureCode = "share_stopped"
 	FailureDirectUnavailable             FailureCode = "direct_unavailable"
-	FailureDirectAdmission               FailureCode = "direct_admission"
 	FailureDirectPolicy                  FailureCode = "direct_policy"
 	FailureDirectBusy                    FailureCode = "direct_busy"
 	FailureSourceUnavailable             FailureCode = "source_unavailable"
@@ -546,10 +545,14 @@ func classifyReceiveCode(code receive.FailureCode) (FailureCode, bool) {
 	case receive.FailureRetainedOutputMissing:
 		return FailureRetainedOutputMissing, true
 	case receive.FailurePeerConfiguration, receive.FailurePeerNegotiation,
-		receive.FailurePeerProtocol, receive.FailurePeerSignaling, receive.FailurePeerStopped:
+		receive.FailurePeerSignaling, receive.FailurePeerStopped:
 		return FailureDirectUnavailable, true
+	case receive.FailurePeerSessionProtocol:
+		return FailureSessionFailed, true
 	case receive.FailureShareStopped:
 		return FailureShareStopped, true
+	case receive.FailureUnexpected:
+		return FailureUnexpected, true
 	default:
 		return "", false
 	}

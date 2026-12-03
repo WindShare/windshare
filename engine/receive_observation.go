@@ -18,10 +18,11 @@ const (
 	ReceiveFailureRetainedOutputMissing         = receive.FailureRetainedOutputMissing
 	ReceiveFailurePeerConfiguration             = receive.FailurePeerConfiguration
 	ReceiveFailurePeerNegotiation               = receive.FailurePeerNegotiation
-	ReceiveFailurePeerProtocol                  = receive.FailurePeerProtocol
+	ReceiveFailurePeerSessionProtocol           = receive.FailurePeerSessionProtocol
 	ReceiveFailurePeerSignaling                 = receive.FailurePeerSignaling
 	ReceiveFailurePeerStopped                   = receive.FailurePeerStopped
 	ReceiveFailureShareStopped                  = receive.FailureShareStopped
+	ReceiveFailureUnexpected                    = receive.FailureUnexpected
 
 	ReceiveLocalStopNone                  = receive.ReceiverLocalStopNone
 	ReceiveLocalStopCaller                = receive.ReceiverLocalStopCaller

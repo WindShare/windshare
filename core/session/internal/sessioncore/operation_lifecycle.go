@@ -127,7 +127,7 @@ func (table *operationTable) AdmitOutboundRequest(
 	}
 	table.mu.Lock()
 	defer table.mu.Unlock()
-	if table.terminal {
+	if table.terminal.Load() {
 		return protocolsession.Operation{}, 0, false, nil, protocolsession.ErrSessionTerminated
 	}
 	if err := protocolsession.ValidateKindDirection(protocolsession.DirectionReceiverToSender, message.Kind()); err != nil {
@@ -202,7 +202,7 @@ func (table *operationTable) AdmitOutboundContinuation(
 	}
 	table.mu.Lock()
 	defer table.mu.Unlock()
-	if table.terminal {
+	if table.terminal.Load() {
 		return protocolsession.OperationDrop, nil, protocolsession.ErrSessionTerminated
 	}
 	active := table.active[id]
@@ -276,7 +276,7 @@ func (table *operationTable) BeginOutboundResponse(
 	}
 	rec.sendMu.Lock()
 	table.mu.Lock()
-	if table.terminal {
+	if table.terminal.Load() {
 		table.mu.Unlock()
 		rec.sendMu.Unlock()
 		return nil, protocolsession.MarkNotSent(protocolsession.ErrSessionTerminated)
@@ -381,7 +381,7 @@ func (table *operationTable) CompleteOutboundResponse(
 		table.rollbackOutboundResponseLocked(lease, abandon)
 		return
 	}
-	if !final || table.terminal {
+	if !final || table.terminal.Load() {
 		return
 	}
 	if active := table.active[rec.id]; active == rec {
@@ -405,7 +405,7 @@ func (table *operationTable) rollbackOutboundResponseLocked(lease *outboundRespo
 	if lease.undoContinuation != nil {
 		lease.undoContinuation()
 	}
-	if abandon && !table.terminal {
+	if abandon && !table.terminal.Load() {
 		table.cancelRecordLocked(rec)
 	}
 }
@@ -444,7 +444,7 @@ func (table *operationTable) CancelOperation(id protocolsession.OperationID) (bo
 	}
 	table.mu.Lock()
 	defer table.mu.Unlock()
-	if table.terminal {
+	if table.terminal.Load() {
 		return false, nil
 	}
 	active := table.active[id]

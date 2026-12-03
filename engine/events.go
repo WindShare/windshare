@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
-	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/framechannel"
@@ -407,11 +406,6 @@ func translateWorkflowEvent(workflow string, envelope task.Observation, publish 
 			return true
 		}
 		return emit(translated)
-	case receive.PeerTerminated:
-		if f, ok := translatePeerTerminationWarning(value.Value); ok {
-			return emit(Warning{Failure: f})
-		}
-		return true
 	case receive.ProgressObserved:
 		return emit(TransferProgress{
 			Operation:           value.Operation,
@@ -532,38 +526,6 @@ func translateReceiveWarning(code receive.FailureCode, cause error) Failure {
 		return f
 	}
 	return Failure{Code: FailureUnexpected}
-}
-
-func translatePeerTerminationWarning(value v2peer.ReceiverTerminationTrace) (Failure, bool) {
-	for _, cause := range value.RetainedCauseClasses() {
-		if f, ok := classifyReceiverCauseClass(cause); ok {
-			return f, true
-		}
-	}
-	if value.PeerShutdownFailed() || value.ChannelDrainFailed() {
-		return Failure{Code: FailureDirectUnavailable}, true
-	}
-	return Failure{}, false
-}
-
-func classifyReceiverCauseClass(value v2peer.ReceiverCauseClass) (Failure, bool) {
-	switch value {
-	case v2peer.ReceiverCauseChannelAdmission:
-		return Failure{Code: FailureDirectAdmission}, true
-	case v2peer.ReceiverCauseDeadline:
-		return Failure{Code: FailureDeadline}, true
-	case v2peer.ReceiverCauseUnknown:
-		return Failure{Code: FailureUnexpected}, true
-	case v2peer.ReceiverCauseRuntimeClosed, v2peer.ReceiverCauseConfiguration,
-		v2peer.ReceiverCauseOperationMissing, v2peer.ReceiverCauseNegotiationTimeout,
-		v2peer.ReceiverCauseAdmissionTimeout, v2peer.ReceiverCauseCandidateLimit,
-		v2peer.ReceiverCauseEventCapacity, v2peer.ReceiverCauseNegotiation,
-		v2peer.ReceiverCauseProtocol, v2peer.ReceiverCausePeerShutdown,
-		v2peer.ReceiverCauseChannelDrain:
-		return Failure{Code: FailureDirectUnavailable}, true
-	default:
-		return Failure{}, false
-	}
 }
 
 func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {

@@ -28,7 +28,7 @@ func (runtime *Runtime) OpenPeerOperation(
 	maximumContinuations, hasContinuationLimit := call.ContinuationLimit()
 	if !hasContinuationLimit {
 		cleanupErr := runtime.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
-		if runtime.Lifetime().Err() != nil {
+		if runtime.Stopping() {
 			return nil, errors.Join(session.ErrRuntimeClosed, runtime.Err(), cleanupErr)
 		}
 		return nil, errors.Join(runtime.core.FailOperationAuthority(), cleanupErr)
@@ -41,7 +41,7 @@ func (runtime *Runtime) OpenPeerOperation(
 	}
 	if err := call.BindOperationObserver(peerOperationObserver{operation}); err != nil {
 		cleanupErr := runtime.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
-		if runtime.Lifetime().Err() != nil {
+		if runtime.Stopping() {
 			return nil, errors.Join(session.ErrRuntimeClosed, runtime.Err(), err, cleanupErr)
 		}
 		return nil, errors.Join(runtime.core.FailOperationAuthority(), err, cleanupErr)

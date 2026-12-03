@@ -58,10 +58,20 @@ const (
 )
 
 type Result struct {
-	Scope   protocolsession.PeerFailureRecoveryScope
-	Cause   error
-	Stopped bool
+	Scope      protocolsession.PeerFailureRecoveryScope
+	Cause      error
+	Stopped    bool
+	outcome    v2peer.ReceiverAttemptOutcome
+	hasOutcome bool
 }
+
+// AttemptOutcome returns the sealed v2peer attempt outcome when this result
+// settled from a completed peer attempt, preserving its authenticated
+// disposition and diagnostic metadata across the peerset boundary.
+func (r Result) AttemptOutcome() (v2peer.ReceiverAttemptOutcome, bool) {
+	return r.outcome, r.hasOutcome
+}
+
 type Config struct {
 	Budget *Budget
 	Clock  Clock

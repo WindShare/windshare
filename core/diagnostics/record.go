@@ -62,6 +62,10 @@ func (value Value) Get(key string) Value {
 	fields, _ := value.value.(Fields)
 	return fields[key]
 }
+func (value Value) Elements() []Value {
+	items, _ := value.value.([]Value)
+	return append([]Value(nil), items...)
+}
 
 type Scope struct {
 	EngineID string `json:"engine_id,omitempty"`

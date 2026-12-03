@@ -343,7 +343,7 @@ func (operation *PeerOperation) runtimeTerminalEvidence(
 	if runtime.Lifetime() == nil || runtime.Done() == nil {
 		return receiverPeerRuntimeEvidence(trigger), true
 	}
-	if runtime.Lifetime().Err() != nil {
+	if runtime.Stopping() {
 		return receiverPeerRuntimeEvidence(trigger), true
 	}
 	select {

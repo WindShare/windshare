@@ -301,8 +301,9 @@ const (
 )
 
 type receiverPeerMonitorOutcome struct {
-	disposition   receiverPeerDisposition
-	retainedCause error
+	disposition          receiverPeerDisposition
+	retainedCause        error
+	diagnosticsTruncated bool
 }
 
 type receiverPeerStarter interface {
@@ -351,13 +352,39 @@ func (adapter receiverPeerFactoryAdapter) CompleteObservations() v2peer.Receiver
 type receiverRuntimeCloser interface{ Close() }
 
 type receiverLocalStop struct {
-	mu     sync.Mutex
-	reason ReceiverLocalStopReason
+	recordMu     sync.Mutex
+	mu           sync.Mutex
+	reason       ReceiverLocalStopReason
+	beforeRecord func()
+}
+
+func (stop *receiverLocalStop) setBeforeRecord(fn func()) {
+	if stop == nil {
+		return
+	}
+	stop.mu.Lock()
+	stop.beforeRecord = fn
+	stop.mu.Unlock()
 }
 
 func (stop *receiverLocalStop) record(reason ReceiverLocalStopReason) {
 	if stop == nil || reason == ReceiverLocalStopNone {
 		return
+	}
+	stop.recordMu.Lock()
+	defer stop.recordMu.Unlock()
+	stop.mu.Lock()
+	if stop.reason != 0 {
+		stop.mu.Unlock()
+		return
+	}
+	before := stop.beforeRecord
+	stop.mu.Unlock()
+	if before != nil {
+		// Drain peer terminations already buffered before latching the stop
+		// reason so prior failures (such as the peer loss that triggers
+		// p2p-only shutdown) are not retroactively tagged with local_stop_reason.
+		before()
 	}
 	stop.mu.Lock()
 	if stop.reason == 0 {
@@ -515,18 +542,20 @@ func (a *runner) monitorReceiverPeer(
 			switch outcome.disposition {
 			case receiverPeerSessionUnsafe:
 				notifyReceiverPeer(observe, receiverPeerSessionFatal)
-				if err != nil {
-					observation.warning(err)
+				if outcome.diagnosticsTruncated {
+					// Truncated diagnostics fail conservative to unexpected rather
+					// than letting partial causes claim a specific failure code.
+					observation.emit(Warning{Code: FailureUnexpected, Cause: err})
 				} else {
-					observation.warningCode(FailurePeerProtocol)
+					observation.emit(Warning{Code: FailurePeerSessionProtocol, Cause: err})
 				}
 				runtime.Close()
 				return false
 			case receiverPeerSessionUnavailable:
+				// Runtime closure is owned and reported by transfer settlement
+				// (e.g. share stopped or session recovery). Keep user warnings
+				// quiet here while preserving full -trace diagnostics.
 				notifyReceiverPeer(observe, receiverPeerRuntimeTerminal)
-				if err != nil {
-					observation.warning(err)
-				}
 				return false
 			case receiverPeerLocalStop:
 				return true
@@ -560,14 +589,44 @@ func (a *receiverPeerSetAdapter) Lane() (session.LaneIdentity, bool) { return a.
 func (a *receiverPeerSetAdapter) Err() error                         { return a.path.Err() }
 func (a *receiverPeerSetAdapter) Close() error                       { return a.path.Close() }
 func (a *receiverPeerSetAdapter) Outcome() receiverPeerMonitorOutcome {
-	result := a.path.Result()
-	disposition := receiverPeerFallbackAllowed
+	return monitorOutcomeFromPeerSetResult(a.path.Result())
+}
+
+func monitorOutcomeFromPeerSetResult(result peerset.Result) receiverPeerMonitorOutcome {
 	if result.Stopped {
-		disposition = receiverPeerLocalStop
-	} else if result.Scope == protocolsession.PeerFailureSessionTerminal {
-		disposition = receiverPeerSessionUnsafe
+		return receiverPeerMonitorOutcome{
+			disposition:   receiverPeerLocalStop,
+			retainedCause: result.Cause,
+		}
 	}
-	return receiverPeerMonitorOutcome{disposition: disposition, retainedCause: result.Cause}
+	if attemptOutcome, ok := result.AttemptOutcome(); ok {
+		switch attemptOutcome.Disposition() {
+		case v2peer.ReceiverDispositionSessionUnavailable:
+			return receiverPeerMonitorOutcome{
+				disposition:          receiverPeerSessionUnavailable,
+				retainedCause:        result.Cause,
+				diagnosticsTruncated: attemptOutcome.DiagnosticsTruncated(),
+			}
+		case v2peer.ReceiverDispositionSessionUnsafe:
+			return receiverPeerMonitorOutcome{
+				disposition:          receiverPeerSessionUnsafe,
+				retainedCause:        result.Cause,
+				diagnosticsTruncated: attemptOutcome.DiagnosticsTruncated(),
+			}
+		}
+	}
+	if result.Scope == protocolsession.PeerFailureSessionTerminal {
+		// Fail closed to SessionUnsafe if a session-terminal result lacks a
+		// sealed attempt outcome proving SessionUnavailable.
+		return receiverPeerMonitorOutcome{
+			disposition:   receiverPeerSessionUnsafe,
+			retainedCause: result.Cause,
+		}
+	}
+	return receiverPeerMonitorOutcome{
+		disposition:   receiverPeerFallbackAllowed,
+		retainedCause: result.Cause,
+	}
 }
 func (adapter receiverPeerFactoryAdapter) startPeerSet(ctx context.Context, signaling v2peer.ReceiverSignaling, lanes v2peer.ReceiverLaneSession) (receiverPeerAttempt, error) {
 	demand := adapter.options.demand

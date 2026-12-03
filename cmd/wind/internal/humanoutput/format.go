@@ -224,8 +224,6 @@ func failureCause(failure engine.Failure) string {
 		return "The direct path was rejected by connection policy."
 	case engine.FailureDirectBusy:
 		return "A previous direct connection attempt is still finishing."
-	case engine.FailureDirectAdmission:
-		return "The direct channel could not be admitted."
 	case engine.FailureSourceUnavailable, engine.FailureSourceMissing, engine.FailureSourceAccessDenied,
 		engine.FailureSourceUnsupported, engine.FailureSourceCloudPlaceholder,
 		engine.FailureSourceOmitted, engine.FailureSourceChanged:

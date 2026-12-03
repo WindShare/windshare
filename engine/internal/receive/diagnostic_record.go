@@ -28,7 +28,6 @@ func (o getObservation) peerTerminated(v v2peer.ReceiverTerminationTrace, reason
 		record = record.Correlate(diagnostics.Fields{"protocol_session_id": diagnostics.Identity(o.session[:])})
 		o.control.Diagnostics.Emit(record)
 	}
-	o.emit(PeerTerminated{Value: v, LocalStop: reason})
 }
 func (v ReceiverLocalStopReason) DiagnosticName() string {
 	switch v {

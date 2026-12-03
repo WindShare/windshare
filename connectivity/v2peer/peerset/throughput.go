@@ -176,5 +176,6 @@ func (s *ReceiverSession) pathFinished(result Result) {
 		}
 	}
 	s.result = result
+	s.hasResult = true
 	s.cancel()
 }

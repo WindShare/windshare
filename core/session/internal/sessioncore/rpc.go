@@ -219,7 +219,7 @@ func (client *Requests) BeginCall(
 	if protocolsession.IsNotSent(err) {
 		call.recordProtocolTraceSend(sessionobs.SendStatusNotSent)
 		call.RecordTraceFailure(err)
-		runtimeClosed := client.runtime.ctx.Err() != nil
+		runtimeClosed := client.runtime.Stopping()
 		if runtimeClosed {
 			call.RecordTraceFailure(session.ErrRuntimeClosed)
 		}
@@ -228,7 +228,7 @@ func (client *Requests) BeginCall(
 	}
 	// Uncertain physical send: the operation remains admitted in operationTable.
 	call.recordProtocolTraceSend(sessionobs.SendStatusUncertain)
-	if ctx.Err() == nil && client.runtime.ctx.Err() == nil {
+	if ctx.Err() == nil && !client.runtime.Stopping() {
 		// Transport acceptance is ambiguous: peer may already own this exact
 		// operation. Retain the request so a migrated continuation can replay it
 		// ahead of dependent control messages on a replacement lane.
@@ -238,7 +238,7 @@ func (client *Requests) BeginCall(
 	cleanupErr := client.admitCancellation(call, contentflow.CancelReasonTimeout)
 	call.RecordTraceFailure(err)
 	call.RecordTraceCleanup(cleanupErr)
-	runtimeClosed := client.runtime.ctx.Err() != nil
+	runtimeClosed := client.runtime.Stopping()
 	if runtimeClosed {
 		call.RecordTraceFailure(session.ErrRuntimeClosed)
 	}
@@ -384,7 +384,7 @@ func (client *Requests) deliverContinuation(
 			// retention until laneWriter settles the in-flight frame.
 			return protocolsession.OperationDeliver, rpcUncertainDeliveryError(
 				client.runtime, errContinuationNotDelivered,
-				joinNonNilErrors(retryCause, sendErr), client.runtime.ctx.Err() != nil,
+				joinNonNilErrors(retryCause, sendErr), client.runtime.Stopping(),
 			)
 		}
 		if client.canRetryContinuation(ctx, attempt, sendErr) {
@@ -395,17 +395,17 @@ func (client *Requests) deliverContinuation(
 		lease.rollback()
 		return protocolsession.OperationDrop, protocolsession.MarkNotSent(rpcDeliveryError(
 			client.runtime, errContinuationNotDelivered,
-			joinNonNilErrors(retryCause, sendErr), client.runtime.ctx.Err() != nil,
+			joinNonNilErrors(retryCause, sendErr), client.runtime.Stopping(),
 		))
 	}
 	lease.rollback()
 	return protocolsession.OperationDrop, protocolsession.MarkNotSent(rpcDeliveryError(
-		client.runtime, errContinuationNotDelivered, retryCause, client.runtime.ctx.Err() != nil,
+		client.runtime, errContinuationNotDelivered, retryCause, client.runtime.Stopping(),
 	))
 }
 
 func (client *Requests) canRetryContinuation(ctx context.Context, attempt int, sendErr error) bool {
-	return attempt == 0 && ctx.Err() == nil && client.runtime.ctx.Err() == nil && retryableLaneFailure(sendErr)
+	return attempt == 0 && ctx.Err() == nil && !client.runtime.Stopping() && retryableLaneFailure(sendErr)
 }
 
 func (client *Requests) continuationLane(call *Call) (selectedLane, error) {
@@ -475,7 +475,7 @@ func (client *Requests) AwaitCall(
 				continue
 			default:
 			}
-			if client.runtime.Lifetime().Err() != nil {
+			if client.runtime.Stopping() {
 				call.RecordTraceFailure(session.ErrRuntimeClosed)
 				return protocolsession.Message{}, errors.Join(session.ErrRuntimeClosed, client.runtime.Err())
 			}
@@ -607,7 +607,7 @@ func (client *Requests) enqueueBestEffortCancel(call *Call, message protocolsess
 		if err == nil {
 			return
 		}
-		if attempt == 0 && client.runtime.ctx.Err() == nil && errors.Is(err, protocolsession.ErrWriterStopped) {
+		if attempt == 0 && !client.runtime.Stopping() && errors.Is(err, protocolsession.ErrWriterStopped) {
 			client.runtime.lanes.markSelectedClosing(selected)
 			continue
 		}
