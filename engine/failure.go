@@ -307,6 +307,8 @@ func classifyNetworkSentinelError(cause error) (Failure, bool) {
 	case errors.Is(cause, liveshare.ErrCapabilityMismatch):
 		// Receiver authentication also wraps this; name the key the user can
 		// fix instead of a generic session failure that suggests retrying.
+		// The first-join path in engine/internal/receive/transfer.go promotes
+		// the same sentinel to a usage failure so the CLI exits 2.
 		return Failure{Code: FailureCapabilityInvalid}, true
 	case errors.Is(cause, relayset.ErrReceiverShareChanged), errors.Is(cause, relayset.ErrReceiverAuthentication):
 		return Failure{Code: FailureSessionFailed}, true

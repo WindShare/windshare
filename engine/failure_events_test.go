@@ -200,6 +200,20 @@ func TestDescribeFailurePrecedenceAndFallthrough(t *testing.T) {
 			err:      errors.Join(context.Canceled, &relayv2.SocketError{}),
 			wantCode: FailureRelayUnavailable,
 		},
+		{
+			// A typo'd split key plus an unreachable extra relay keeps the
+			// outage as the final verdict (network / relay-unavailable), not
+			// capability_invalid. Matches the CLI mixed-case exit 3.
+			name: "key mismatch does not hide a concurrent relay outage",
+			err: errors.Join(
+				relayset.ErrReceiverUnavailable,
+				errors.Join(
+					errors.Join(relayset.ErrReceiverAuthentication, liveshare.ErrCapabilityMismatch),
+					&relayv2.WebSocketDialError{},
+				),
+			),
+			wantCode: FailureRelayUnavailable,
+		},
 	}
 
 	for _, tc := range cases {
