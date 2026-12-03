@@ -138,7 +138,6 @@ pub enum Action {
     NewShare,
     SelectFiles,
     SelectFolder,
-    ResetShare,
     Receive,
     DemoLink,
     OpenPreview,

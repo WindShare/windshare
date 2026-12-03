@@ -191,7 +191,7 @@ impl Desktop {
             } else {
                 ButtonStyle::Primary
             },
-            Action::ResetShare,
+            Action::NewShare,
             cx,
         );
         let control = Self::button(
@@ -265,17 +265,21 @@ impl Desktop {
                             )
                             .compact()
                         })
-                        .child(
-                            Self::button(
-                                "share-again",
-                                locale.text(Text::NewShare),
-                                Icon::Plus,
-                                ButtonStyle::Secondary,
-                                Action::ResetShare,
-                                cx,
+                        // While preparing, only Cancel belongs on the card; New share
+                        // starts a concurrent share without cancelling once a link exists.
+                        .when(ready, |el| {
+                            el.child(
+                                Self::button(
+                                    "share-again",
+                                    locale.text(Text::NewShare),
+                                    Icon::Plus,
+                                    ButtonStyle::Secondary,
+                                    Action::NewShare,
+                                    cx,
+                                )
+                                .compact(),
                             )
-                            .compact(),
-                        ),
+                        }),
                 )
             })
     }

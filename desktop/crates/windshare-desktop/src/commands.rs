@@ -71,7 +71,6 @@ impl Desktop {
                     self.choose_native(true, window, cx);
                 }
             }
-            Action::ResetShare => self.reset_share(window, cx),
             Action::DemoLink => {
                 self.link_input
                     .update(cx, |input, cx| input.set_value(DEMO_LINK, cx));
@@ -241,29 +240,6 @@ impl Desktop {
         } else {
             self.repeat_native_share(id, window, cx);
         }
-    }
-
-    fn reset_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.share_reveal_wakeup = None;
-        if let ShareFlow::Running(run) = self.share_flow {
-            if self.shares.iter().any(|share| {
-                share.id == run.share_id
-                    && matches!(
-                        share.state,
-                        ShareState::Preparing { .. }
-                            | ShareState::AwaitingAuthorization(_)
-                            | ShareState::AwaitingConfiguration { .. }
-                            | ShareState::AwaitingNetwork { .. }
-                    )
-            }) {
-                // Always allow returning to Choose; request_stop_share only marks
-                // Stopping when cancel actually queues.
-                let _ = self.request_stop_share(run.share_id, cx);
-            }
-            self.choose_return_sequence += 1;
-        }
-        self.share_flow = ShareFlow::Choose;
-        self.focus_task(window, cx);
     }
 
     fn copy_link(&mut self, id: usize, kind: LinkKind, cx: &mut Context<Self>) {

@@ -274,7 +274,7 @@ impl Desktop {
             locale.text(Text::Cancel),
             Icon::Close,
             ButtonStyle::Quiet,
-            Action::ResetShare,
+            Action::StopShare(share.id),
             cx,
         )));
         column().w_full().items_center().py(px(24.)).child(card)
