@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { EnvelopeSealer } from '../../src/session/envelope'
-import { encodeBody, encodeMessage, MESSAGE_KIND } from '../../src/session/message'
+import { decodeMessage, encodeBody, encodeMessage, MESSAGE_KIND } from '../../src/session/message'
 import { SESSION_SEND_TIMEOUT_MILLISECONDS, SessionWriter } from '../../src/session/writer'
 import { BackpressuredChannel, BINDING, deferred, KEY, openSent } from './v2-send-fixture'
 
@@ -165,5 +165,36 @@ describe('session writer delivery ownership', () => {
     expect(kinds.indexOf(MESSAGE_KIND.peerOffer)).toBeLessThan(kinds.indexOf(MESSAGE_KIND.peerCandidate))
     // After peer_offer drains, candidate yields ahead of the trailing requestBlocks burst.
     expect(kinds.indexOf(MESSAGE_KIND.peerCandidate)).toBeLessThan(kinds.lastIndexOf(MESSAGE_KIND.requestBlocks))
+  })
+
+  it('rejects sender-only terminal, data, and control frames without consuming a sequence', async () => {
+    const channel = new BackpressuredChannel()
+    const sendTerminalSpy = vi.spyOn(channel, 'sendTerminal')
+    const failure = vi.fn()
+    const writer = new SessionWriter(channel, new EnvelopeSealer(KEY, BINDING), { onFailure: failure })
+
+    const terminal = encodeMessage(
+      MESSAGE_KIND.sessionTerminal,
+      undefined,
+      encodeBody(new Map<number, unknown>([[0, 1], [1, 0x1001], [2, 'stopped']])),
+    )
+    const fragmentHeader = new Uint8Array(12)
+    fragmentHeader[0] = 1
+    fragmentHeader[1] = MESSAGE_KIND.blockFragment
+    fragmentHeader[11] = 1
+    const dataFragment = decodeMessage(fragmentHeader)
+    const peerAnswer = encodeMessage(MESSAGE_KIND.peerAnswer, 9n, encodeBody([]))
+
+    expect(() => writer.enqueue(terminal)).toThrowError(expect.objectContaining({ scope: 'session' }))
+    expect(() => writer.enqueue(dataFragment)).toThrowError(expect.objectContaining({ scope: 'session' }))
+    expect(() => writer.enqueue(peerAnswer)).toThrowError(expect.objectContaining({ scope: 'session' }))
+
+    channel.unblock()
+    await writer.send(message(42))
+    expect((await openSent(channel)).map(value => [value.sequence, value.message.operationId])).toEqual([
+      [0n, 42n],
+    ])
+    expect(sendTerminalSpy).not.toHaveBeenCalled()
+    expect(failure).not.toHaveBeenCalled()
   })
 })
