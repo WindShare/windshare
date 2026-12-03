@@ -16,6 +16,7 @@ export interface CopyCatalog {
   readonly signIn: string
   readonly signingIn: string
   readonly signOut: string
+  readonly confirmSignOutUnsavedCodes: string
   readonly password: string
   readonly showPassword: string
   readonly hidePassword: string
@@ -137,6 +138,7 @@ const en: CopyCatalog = {
   signIn: 'Sign in',
   signingIn: 'Signing in…',
   signOut: 'Sign out',
+  confirmSignOutUnsavedCodes: 'You have unsaved SuperShare codes that are shown only once. Sign out and discard them permanently?',
   password: 'Admin password',
   showPassword: 'Show password',
   hidePassword: 'Hide password',
@@ -289,6 +291,7 @@ const zhCN: CopyCatalog = {
   signIn: '登录',
   signingIn: '正在登录…',
   signOut: '退出登录',
+  confirmSignOutUnsavedCodes: '有尚未复制或导出的 SuperShare 兑换码，退出登录后将无法再次查看，确定退出？',
   password: '管理密码',
   showPassword: '显示密码',
   hidePassword: '隐藏密码',

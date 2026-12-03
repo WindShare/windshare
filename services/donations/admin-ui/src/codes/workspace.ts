@@ -107,7 +107,7 @@ export class CodesWorkspace {
     this.activeDialog = null
   }
 
-  private hasUnsavedCodes(): boolean {
+  hasUnsavedCodes(): boolean {
     return this.generatedPanel !== null && !this.generatedPanel.saved
   }
 
@@ -240,7 +240,13 @@ export class CodesWorkspace {
       if (res.ok) {
         this.form.resetBatchMetadata()
         this.showGenerated(res.data)
-        await this.load(null)
+        // Prepend the committed batch from the 201 response directly instead of issuing a
+        // follow-up GET /batches, avoiding both a 401 session-expiry race that would tear
+        // down the one-time plaintext panel and unnecessary resets of expanded/paged state.
+        this.batches = {
+          items: [res.data.batch, ...this.batches.items],
+          nextCursor: this.batches.nextCursor,
+        }
         return
       }
       const uncertain = isUncertainMutationFailure(res)
@@ -313,7 +319,10 @@ export class CodesWorkspace {
         },
       )
     }
-    if (this.loadState === 'loaded' && this.loadError !== null) {
+    // Empty failed lists render loadError inline via emptyListState; once rows exist (e.g.
+    // a newly generated batch prepended after an initial load failure) or the list was already
+    // loaded, surface loadError in the banner so Retry stays reachable without duplicate alerts.
+    if ((this.loadState === 'loaded' || this.batches.items.length > 0) && this.loadError !== null) {
       const failure = this.loadError
       return renderReadError(() => this.formatFailure(failure), catalog, () => this.refresh())
     }

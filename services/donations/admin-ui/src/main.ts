@@ -537,6 +537,12 @@ class DonationsAdminApp {
 
   private async handleSignOut(): Promise<void> {
     if (this.state.signingOut) return
+    if (
+      this.codes?.hasUnsavedCodes()
+      && !window.confirm(getCopy(this.state.locale).confirmSignOutUnsavedCodes)
+    ) {
+      return
+    }
     this.state.signingOut = true
     this.render()
     await this.api.logout()
