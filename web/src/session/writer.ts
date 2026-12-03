@@ -211,7 +211,9 @@ export class SessionWriter {
     }
     const normal = this.#controlNormal.shift()
     if (normal !== undefined) {
-      this.#normalControlBurst += 1
+      // Only accumulate fairness debt while background candidates are actually
+      // waiting so idle history never penalizes future normal controls.
+      this.#normalControlBurst = this.#controlBackground.length > 0 ? this.#normalControlBurst + 1 : 0
       return normal
     }
     this.#normalControlBurst = 0
@@ -223,6 +225,9 @@ export class SessionWriter {
     if (item.phase === 'queued') {
       const index = item.queue.indexOf(item)
       if (index >= 0) item.queue.splice(index, 1)
+      if (item.queue === this.#controlBackground && this.#controlBackground.length === 0) {
+        this.#normalControlBurst = 0
+      }
       item.phase = 'withdrawn'
       item.reject(reason)
       this.#trace(item, 'send_withdrawn')

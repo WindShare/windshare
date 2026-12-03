@@ -370,10 +370,17 @@ func (w *laneWriter) cancelQueuedOrLeaveInFlight(entry *writeEntry, cause error)
 			w.data = removeWriteEntry(w.data, entry)
 			w.dataUsage.frames--
 			w.dataUsage.bytes -= entry.frameSize
+			if len(w.data) == 0 {
+				w.controlBurst = 0
+				w.urgentControlBurst = 0
+			}
 		} else {
 			w.control[entry.priority] = removeWriteEntry(w.control[entry.priority], entry)
 			w.controlUsage[entry.priority].frames--
 			w.controlUsage[entry.priority].bytes -= entry.frameSize
+			if entry.priority == controlPriorityBackground && len(w.control[controlPriorityBackground]) == 0 {
+				w.normalControlBurst = 0
+			}
 		}
 		notSentErr := protocolsession.MarkNotSent(cause)
 		onDone := finishEntryLocked(entry, 0, notSentErr)

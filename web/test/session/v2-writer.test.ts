@@ -256,4 +256,123 @@ describe('session writer delivery ownership', () => {
     const kinds = (await openSent(channel)).map(value => value.message.kind)
     expect(kinds[1]).toBe(MESSAGE_KIND.turnControl)
   })
+
+  it('does not accumulate normal burst debt while no background candidates are waiting', async () => {
+    const channel = new BackpressuredChannel()
+    const pausedOnNinth = deferred<void>()
+    const writer = new SessionWriter(channel, new EnvelopeSealer(KEY, BINDING), {
+      onFailure: () => undefined,
+      observe: (msg, transition) => {
+        if (transition === 'send_sealing' && msg.operationId === 109n) {
+          channel.block()
+          pausedOnNinth.resolve()
+        }
+      },
+    })
+
+    const pending: Promise<void>[] = []
+    for (let i = 1; i <= 10; i += 1) {
+      pending.push(writer.send(encodeMessage(MESSAGE_KIND.requestBlocks, BigInt(100 + i), encodeBody([]))))
+    }
+    await channel.sending.promise
+    channel.unblock()
+    await pausedOnNinth.promise
+    await channel.sending.promise
+
+    // Normal frames 101..109 drained continuously with Background empty while
+    // frame 110 stayed queued; a freshly arriving candidate must not preempt 110.
+    pending.push(writer.send(encodeMessage(MESSAGE_KIND.peerCandidate, 50n, encodeBody([]))))
+    channel.unblock()
+    await Promise.all(pending)
+
+    const sent = await openSent(channel)
+    const tenthNormalIdx = sent.findIndex(v => v.message.operationId === 110n)
+    const candidateIdx = sent.findIndex(v => v.message.kind === MESSAGE_KIND.peerCandidate)
+    expect(tenthNormalIdx).toBeGreaterThan(-1)
+    expect(candidateIdx).toBeGreaterThan(tenthNormalIdx)
+  })
+
+  it('clears normal burst debt when waiting background candidates are withdrawn', async () => {
+    const channel = new BackpressuredChannel()
+    const pausedOnNinth = deferred<void>()
+    const writer = new SessionWriter(channel, new EnvelopeSealer(KEY, BINDING), {
+      onFailure: () => undefined,
+      observe: (msg, transition) => {
+        if (transition === 'send_sealing' && msg.operationId === 109n) {
+          channel.block()
+          pausedOnNinth.resolve()
+        }
+      },
+    })
+
+    const head = writer.send(encodeMessage(MESSAGE_KIND.requestBlocks, 101n, encodeBody([])))
+    await channel.sending.promise
+    const pending: Promise<void>[] = [head]
+    for (let i = 2; i <= 10; i += 1) {
+      pending.push(writer.send(encodeMessage(MESSAGE_KIND.requestBlocks, BigInt(100 + i), encodeBody([]))))
+    }
+    const staleCandidate = writer.enqueue(encodeMessage(MESSAGE_KIND.peerCandidate, 50n, encodeBody([])))
+    const reason = new Error('attempt cancelled')
+
+    channel.unblock()
+    await pausedOnNinth.promise
+    await channel.sending.promise
+
+    // Frames 102..109 drained 8 consecutive normal controls while staleCandidate waited.
+    expect(staleCandidate.cancel(reason)).toBe('withdrawn')
+    await expect(staleCandidate.completion).rejects.toBe(reason)
+
+    pending.push(writer.send(encodeMessage(MESSAGE_KIND.peerCandidate, 51n, encodeBody([]))))
+    channel.unblock()
+    await Promise.all(pending)
+
+    const sent = await openSent(channel)
+    const tenthNormalIdx = sent.findIndex(v => v.message.operationId === 110n)
+    const freshCandidateIdx = sent.findIndex(v => v.message.operationId === 51n)
+    expect(tenthNormalIdx).toBeGreaterThan(-1)
+    expect(freshCandidateIdx).toBeGreaterThan(tenthNormalIdx)
+  })
+
+  it('withdraws queued messages across urgent, normal, and background tiers for a canceled operation', async () => {
+    const channel = new BackpressuredChannel()
+    const writer = new SessionWriter(channel, new EnvelopeSealer(KEY, BINDING), { onFailure: () => undefined })
+    const head = writer.send(message(1))
+    await channel.sending.promise
+
+    const reason = new Error('operation cancelled across tiers')
+    const urgent = expect(writer.send(encodeMessage(MESSAGE_KIND.laneAttach, 7n, encodeBody([])))).rejects.toBe(reason)
+    const normal = expect(writer.send(encodeMessage(MESSAGE_KIND.requestBlocks, 7n, encodeBody([])))).rejects.toBe(reason)
+    const background = expect(writer.send(encodeMessage(MESSAGE_KIND.peerCandidate, 7n, encodeBody([])))).rejects.toBe(reason)
+    const cancellation = writer.send(encodeMessage(MESSAGE_KIND.cancel, 7n, encodeBody([1])))
+    const unrelated = writer.send(message(8))
+
+    writer.cancelPendingMessages(7n, reason)
+    await Promise.all([urgent, normal, background])
+
+    channel.unblock()
+    await Promise.all([head, cancellation, unrelated])
+    expect((await openSent(channel)).map(v => [v.message.kind, v.message.operationId])).toEqual([
+      [MESSAGE_KIND.listChildren, 1n],
+      [MESSAGE_KIND.cancel, 7n],
+      [MESSAGE_KIND.listChildren, 8n],
+    ])
+  })
+
+  it('fails queued messages across urgent, normal, and background tiers on send failure', async () => {
+    const channel = new BackpressuredChannel()
+    const failure = vi.fn()
+    const writer = new SessionWriter(channel, new EnvelopeSealer(KEY, BINDING), { onFailure: failure })
+    const physicalFailure = { scope: 'lane', cause: expect.objectContaining({ message: 'Channel closed' }) }
+
+    const head = expect(writer.send(message(1))).rejects.toMatchObject(physicalFailure)
+    await channel.sending.promise
+    const urgent = expect(writer.send(encodeMessage(MESSAGE_KIND.laneAttach, 2n, encodeBody([])))).rejects.toMatchObject(physicalFailure)
+    const normal = expect(writer.send(encodeMessage(MESSAGE_KIND.requestBlocks, 3n, encodeBody([])))).rejects.toMatchObject(physicalFailure)
+    const background = expect(writer.send(encodeMessage(MESSAGE_KIND.peerCandidate, 4n, encodeBody([])))).rejects.toMatchObject(physicalFailure)
+
+    await channel.close()
+    await Promise.all([head, urgent, normal, background])
+    expect(failure).toHaveBeenCalledOnce()
+    expect(channel.sent).toHaveLength(0)
+  })
 })
