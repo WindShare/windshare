@@ -4,19 +4,28 @@ use crate::supershare::{
     state::{Activation, Entitlement, ExpirationCheck, MONTH_DURATION, Plan, State},
 };
 use std::{
+    cell::RefCell,
     fs, io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Once,
     time::{Duration, UNIX_EPOCH},
 };
 use tracing_subscriber::fmt::MakeWriter;
 
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+thread_local! {
+    static CAPTURED_LOGS: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
 
-impl io::Write for LogBuffer {
+#[derive(Clone, Copy)]
+struct ThreadLocalLogWriter;
+
+impl io::Write for ThreadLocalLogWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        CAPTURED_LOGS.with(|slot| {
+            if let Some(buffer) = slot.borrow_mut().as_mut() {
+                buffer.extend_from_slice(buf);
+            }
+        });
         Ok(buf.len())
     }
 
@@ -25,23 +34,43 @@ impl io::Write for LogBuffer {
     }
 }
 
-impl<'a> MakeWriter<'a> for LogBuffer {
+impl<'a> MakeWriter<'a> for ThreadLocalLogWriter {
     type Writer = Self;
 
     fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
+        *self
+    }
+}
+
+struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURED_LOGS.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
     }
 }
 
 fn capture_logs(run: impl FnOnce()) -> String {
-    let buffer = LogBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(buffer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    tracing::subscriber::with_default(subscriber, run);
-    let bytes = buffer.0.lock().unwrap().clone();
+    // Install one process-wide subscriber so concurrent test threads cannot cache
+    // `Interest::never()` on storage callsites via `NoSubscriber` or race `with_default`.
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(ThreadLocalLogWriter)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
+    tracing::callsite::rebuild_interest_cache();
+    CAPTURED_LOGS.with(|slot| {
+        *slot.borrow_mut() = Some(Vec::new());
+    });
+    let _guard = CaptureGuard;
+    run();
+    let bytes = CAPTURED_LOGS.with(|slot| slot.borrow_mut().take().unwrap_or_default());
     String::from_utf8(bytes).unwrap()
 }
 
