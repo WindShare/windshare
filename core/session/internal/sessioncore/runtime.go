@@ -355,6 +355,10 @@ func (runtime *Runtime) Done() <-chan struct{} { return runtime.done }
 // Lifetime cancels when session authority ends, before finalizers close Done.
 func (runtime *Runtime) Lifetime() context.Context { return runtime.ctx }
 
+// Stopping reports whether session authority has entered shutdown, either via
+// lifecycle cancellation or because the operation table already reached its
+// terminal state (for example on inbound MessageSessionTerminal before lane
+// teardown finishes canceling Lifetime).
 func (runtime *Runtime) Stopping() bool {
 	if runtime == nil || runtime.ctx == nil {
 		return true
@@ -363,15 +367,8 @@ func (runtime *Runtime) Stopping() bool {
 	case <-runtime.ctx.Done():
 		return true
 	default:
-		return false
+		return runtime.operations != nil && runtime.operations.Terminated()
 	}
-}
-
-// OperationsTerminated reports whether the session's operation table has
-// entered its terminal state (for example on inbound MessageSessionTerminal
-// just before the runtime lifecycle context finishes canceling).
-func (runtime *Runtime) OperationsTerminated() bool {
-	return runtime == nil || runtime.operations == nil || runtime.operations.Terminated()
 }
 
 func (runtime *Runtime) ShareInstance() catalog.ShareInstance { return runtime.share }

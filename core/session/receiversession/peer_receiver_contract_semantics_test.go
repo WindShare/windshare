@@ -288,7 +288,7 @@ func TestReceiverPeerStoppingNormalizationPreservesUnrelatedFailures(t *testing.
 			t.Fatalf("OpenPeerOperation on terminated session = %v (notSent=%v), want NotSent(ErrRuntimeClosed)",
 				openErr, protocolsession.IsNotSent(openErr))
 		}
-		if inner, ok := protocolsession.UnwrapSendMarker(openErr); !ok || inner != session.ErrRuntimeClosed {
+		if errors.Unwrap(openErr) != session.ErrRuntimeClosed {
 			t.Fatalf("OpenPeerOperation on terminated session retained non-canonical error = %v", openErr)
 		}
 	})

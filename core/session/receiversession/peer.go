@@ -341,7 +341,7 @@ func (operation *PeerOperation) runtimeStopping() bool {
 	if runtime.Lifetime() == nil || runtime.Done() == nil {
 		return true
 	}
-	if runtime.Lifetime().Err() != nil {
+	if runtime.Stopping() {
 		return true
 	}
 	select {
@@ -352,29 +352,16 @@ func (operation *PeerOperation) runtimeStopping() bool {
 	}
 }
 
-func (operation *PeerOperation) operationsTerminated() bool {
-	if operation == nil || operation.rpc == nil {
-		return true
-	}
-	return operation.rpc.Runtime().OperationsTerminated()
-}
-
-func (operation *PeerOperation) runtimeErr() error {
-	if operation == nil || operation.rpc == nil || operation.rpc.Runtime() == nil {
-		return nil
-	}
-	return operation.rpc.Runtime().Err()
-}
-
 func (operation *PeerOperation) runtimeTerminalEvidence(
 	trigger error,
 ) (receiverPeerTerminalEvidence, bool) {
 	if !operation.runtimeStopping() {
 		return receiverPeerTerminalEvidence{}, false
 	}
-	return receiverPeerRuntimeEvidence(
-		sessioncore.NormalizePeerStoppingError(trigger, operation.runtimeErr()),
-	), true
+	if sessioncore.IsPureShutdownError(trigger) {
+		trigger = session.ErrRuntimeClosed
+	}
+	return receiverPeerRuntimeEvidence(trigger), true
 }
 
 func receiverPeerLocalEvidence(

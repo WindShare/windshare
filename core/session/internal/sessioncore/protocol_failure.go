@@ -3,7 +3,6 @@ package sessioncore
 import (
 	"context"
 	"errors"
-	"reflect"
 
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/session"
@@ -106,36 +105,55 @@ func rpcUncertainDeliveryError(runtime *Runtime, notDelivered error, cause error
 	return &rpcDeliveryWrapper{sentinel: notDelivered, cause: cause}
 }
 
-// NormalizePeerStoppingError collapses expected runtime-shutdown wakeups,
-// delivery wrappers, and cleanup errors whose leaves are exclusively
-// runtime-shutdown sentinels and runtimeErr into canonical
-// session.ErrRuntimeClosed, while preserving protocolsession send-evidence
-// markers (MarkSendUncertain / MarkNotSent). Unknown single-child wrappers,
-// semantic fault boundaries, context.Canceled, and unrelated sibling errors
-// are left untouched so real failures remain fail-closed.
-func NormalizePeerStoppingError(err, runtimeErr error) error {
-	if err == nil {
-		return nil
-	}
-	onlyShutdown, sawShutdown := classifyPeerStoppingError(err, runtimeErr, 0)
-	if !onlyShutdown || !sawShutdown {
-		return err
-	}
-	if protocolsession.IsSendUncertain(err) {
-		return protocolsession.MarkSendUncertain(session.ErrRuntimeClosed)
-	}
-	if protocolsession.IsNotSent(err) {
+func rpcNotSentError(
+	runtime *Runtime,
+	kind protocolsession.MessageKind,
+	notDelivered error,
+	cause error,
+	runtimeClosed bool,
+) error {
+	if isPeerSignalingKind(kind) && runtimeClosed && IsPureShutdownError(cause) {
 		return protocolsession.MarkNotSent(session.ErrRuntimeClosed)
 	}
-	return session.ErrRuntimeClosed
+	return protocolsession.MarkNotSent(rpcDeliveryError(runtime, notDelivered, cause, runtimeClosed))
 }
 
-func classifyPeerStoppingError(err, runtimeErr error, depth int) (onlyShutdown bool, sawShutdown bool) {
-	if err == nil || depth >= maxPeerStoppingErrorDepth {
-		return false, false
+func rpcUncertainError(
+	runtime *Runtime,
+	kind protocolsession.MessageKind,
+	notDelivered error,
+	cause error,
+	runtimeClosed bool,
+) error {
+	if isPeerSignalingKind(kind) && runtimeClosed && IsPureShutdownError(cause) {
+		return protocolsession.MarkSendUncertain(session.ErrRuntimeClosed)
 	}
-	if val := reflect.ValueOf(err); val.Kind() == reflect.Pointer && val.IsNil() {
-		return false, false
+	return rpcUncertainDeliveryError(runtime, notDelivered, cause, runtimeClosed)
+}
+
+func isPeerSignalingKind(kind protocolsession.MessageKind) bool {
+	return kind == protocolsession.MessagePeerOffer || kind == protocolsession.MessagePeerCandidate
+}
+
+func peerStoppingContinuationError(runtime *Runtime, kind protocolsession.MessageKind, err error) error {
+	if kind == protocolsession.MessagePeerCandidate && runtime.Stopping() && IsPureShutdownError(err) {
+		return session.ErrRuntimeClosed
+	}
+	return err
+}
+
+// IsPureShutdownError reports whether every leaf in err is an expected
+// runtime-shutdown sentinel (optionally wrapped in MarkNotSent or joined via
+// multi-error). Arbitrary single-child wrappers, semantic fault boundaries,
+// laneDeliveryError, context.Canceled, and unrelated siblings return false so
+// genuine failures fail closed.
+func IsPureShutdownError(err error) bool {
+	return isPureShutdownError(err, 0)
+}
+
+func isPureShutdownError(err error, depth int) bool {
+	if err == nil || depth >= maxPeerStoppingErrorDepth {
+		return false
 	}
 	// Pointer sentinels (*errors.errorString) never panic under == in Go even
 	// when err has an uncomparable dynamic type.
@@ -145,23 +163,20 @@ func classifyPeerStoppingError(err, runtimeErr error, depth int) (onlyShutdown b
 		protocolsession.ErrSessionTerminated,
 		protocolsession.ErrWriterStopped,
 		protocolsession.ErrWriterTerminal:
-		return true, true
+		return true
 	}
-	if runtimeErr != nil && isExactError(err, runtimeErr) {
-		return true, false
-	}
-	// Unwrap only internal delivery and send-evidence wrappers that sessioncore
-	// owns; arbitrary single-child wrappers fail closed.
-	if wrapper, ok := err.(*rpcDeliveryWrapper); ok { //nolint:errorlint // Exact wrapper inspection.
-		return classifyPeerStoppingError(wrapper.cause, runtimeErr, depth+1)
-	}
-	if inner, ok := protocolsession.UnwrapSendMarker(err); ok {
-		return classifyPeerStoppingError(inner, runtimeErr, depth+1)
+	// Peel only protocolsession's not-sent marker, matching terminal_delivery.go;
+	// arbitrary single-child wrappers fail closed.
+	if matcher, ok := err.(interface{ Is(error) bool }); ok && matcher.Is(protocolsession.ErrNotSent) {
+		if inner := errors.Unwrap(err); inner != nil {
+			return isPureShutdownError(inner, depth+1)
+		}
+		return false
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		children := multi.Unwrap()
 		if len(children) == 0 {
-			return false, false
+			return false
 		}
 		hasNonNil := false
 		for _, child := range children {
@@ -169,22 +184,13 @@ func classifyPeerStoppingError(err, runtimeErr error, depth int) (onlyShutdown b
 				continue
 			}
 			hasNonNil = true
-			childOnly, childSaw := classifyPeerStoppingError(child, runtimeErr, depth+1)
-			if !childOnly {
-				return false, false
+			if !isPureShutdownError(child, depth+1) {
+				return false
 			}
-			sawShutdown = sawShutdown || childSaw
 		}
-		return hasNonNil, sawShutdown
+		return hasNonNil
 	}
-	return false, false
-}
-
-func isExactError(err, target error) bool {
-	errVal, targetVal := reflect.ValueOf(err), reflect.ValueOf(target)
-	return errVal.IsValid() && targetVal.IsValid() &&
-		errVal.Type() == targetVal.Type() &&
-		errVal.Comparable() && errVal.Equal(targetVal)
+	return false
 }
 
 func (runtime *Runtime) failRPCOperationAuthority() error {

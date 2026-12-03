@@ -79,7 +79,8 @@ func (attempt *ReceiverAttempt) execute() receiverExecutionResult {
 		attempt.ctx,
 		completionDecision,
 	)
-	termination, teardown := execution.close(workflow.cause)
+	termination, teardown, canceledBeforeClose := execution.close(workflow.cause)
+	workflowContextCanceled = workflowContextCanceled || canceledBeforeClose
 	workflow.cause = joinReceiverResiduals([]error{workflow.cause, teardown.cause()})
 	return receiverExecutionResult{
 		workflow: workflow, workflowContextCanceled: workflowContextCanceled,
@@ -273,13 +274,17 @@ func (execution *receiverExecution) startWorkers() {
 
 func (execution *receiverExecution) close(
 	result error,
-) (ReceiverSignalingTermination, peerTransportTeardown) {
+) (ReceiverSignalingTermination, peerTransportTeardown, bool) {
 	execution.candidateWriter.Stop()
 	defer execution.candidateWriter.Close()
 	var termination ReceiverSignalingTermination
 	if execution.operation != nil {
 		termination = execution.operation.terminateExact()
 	}
+	// Capture whether attempt.ctx was already canceled externally before close
+	// cancels it so a concurrent parent stop during runtime shutdown does not
+	// turn PeerDiagnosticContextCanceled into an unknown failure.
+	canceledBeforeClose := execution.attempt.ctx.Err() != nil
 	// Terminate is the exact-object join barrier. Running it before outer context
 	// cancellation keeps that context from becoming a competing lifecycle signal
 	// and makes its returned cause include receive and cleanup failures.
@@ -295,7 +300,7 @@ func (execution *receiverExecution) close(
 	if execution.attempt.transport != nil {
 		teardown = execution.attempt.transport.teardownSnapshot()
 	}
-	return termination, teardown
+	return termination, teardown, canceledBeforeClose
 }
 
 func (execution *receiverExecution) runEvents() receiverWorkflowResult {

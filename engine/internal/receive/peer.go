@@ -301,9 +301,22 @@ const (
 )
 
 type receiverPeerMonitorOutcome struct {
-	disposition        receiverPeerDisposition
-	retainedCause      error
-	runtimeClosureOnly bool
+	disposition    receiverPeerDisposition
+	retainedCause  error
+	attemptOutcome *v2peer.ReceiverAttemptOutcome
+}
+
+func (outcome receiverPeerMonitorOutcome) warnsOnSessionUnavailable() bool {
+	if outcome.attemptOutcome == nil {
+		return outcome.retainedCause != nil
+	}
+	if outcome.attemptOutcome.DiagnosticsTruncated() {
+		return true
+	}
+	if isRuntimeClosureOnlyOutcome(*outcome.attemptOutcome) {
+		return false
+	}
+	return outcome.retainedCause != nil || len(outcome.attemptOutcome.RetainedCauseClasses()) > 0
 }
 
 type receiverPeerStarter interface {
@@ -516,11 +529,7 @@ func (a *runner) monitorReceiverPeer(
 			switch outcome.disposition {
 			case receiverPeerSessionUnsafe:
 				notifyReceiverPeer(observe, receiverPeerSessionFatal)
-				if err != nil {
-					observation.warning(err)
-				} else {
-					observation.warningCode(FailurePeerProtocol)
-				}
+				observation.peerWarning(outcome.attemptOutcome, err, FailurePeerProtocol)
 				runtime.Close()
 				return false
 			case receiverPeerSessionUnavailable:
@@ -528,8 +537,8 @@ func (a *runner) monitorReceiverPeer(
 				// Runtime closure is a consequence of the session's own terminal
 				// outcome, which transfer settlement already reports. Warn only
 				// when a secondary failure or truncated diagnostics accompanied it.
-				if err != nil && !outcome.runtimeClosureOnly {
-					observation.warning(err)
+				if outcome.warnsOnSessionUnavailable() {
+					observation.peerWarning(outcome.attemptOutcome, err, 0)
 				}
 				return false
 			case receiverPeerLocalStop:
@@ -575,17 +584,19 @@ func monitorOutcomeFromPeerSetResult(result peerset.Result) receiverPeerMonitorO
 		}
 	}
 	if attemptOutcome, ok := result.AttemptOutcome(); ok {
-		switch attemptOutcome.Disposition() {
+		sealed := attemptOutcome
+		switch sealed.Disposition() {
 		case v2peer.ReceiverDispositionSessionUnavailable:
 			return receiverPeerMonitorOutcome{
-				disposition:        receiverPeerSessionUnavailable,
-				retainedCause:      result.Cause,
-				runtimeClosureOnly: isRuntimeClosureOnlyOutcome(attemptOutcome),
+				disposition:    receiverPeerSessionUnavailable,
+				retainedCause:  result.Cause,
+				attemptOutcome: &sealed,
 			}
 		case v2peer.ReceiverDispositionSessionUnsafe:
 			return receiverPeerMonitorOutcome{
-				disposition:   receiverPeerSessionUnsafe,
-				retainedCause: result.Cause,
+				disposition:    receiverPeerSessionUnsafe,
+				retainedCause:  result.Cause,
+				attemptOutcome: &sealed,
 			}
 		}
 	}
@@ -608,7 +619,11 @@ func isRuntimeClosureOnlyOutcome(outcome v2peer.ReceiverAttemptOutcome) bool {
 		outcome.DiagnosticsTruncated() {
 		return false
 	}
-	for _, class := range outcome.RetainedCauseClasses() {
+	classes := outcome.RetainedCauseClasses()
+	if len(classes) == 0 {
+		return false
+	}
+	for _, class := range classes {
 		if class != v2peer.ReceiverCauseRuntimeClosed {
 			return false
 		}

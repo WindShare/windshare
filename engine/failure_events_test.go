@@ -730,3 +730,33 @@ func TestTranslatePeerTerminationWarningSkipsPureRuntimeClosureOnly(t *testing.T
 		})
 	}
 }
+
+func TestTranslateReceiveWarningUsesSealedPeerOutcome(t *testing.T) {
+	outcome := (*v2peer.ReceiverAttempt)(nil).Outcome()
+	// v2peer.ErrConfig is unknown to DescribeFailure (which would fall back to
+	// FailureUnexpected), so FailureDirectUnavailable proves translateReceiveWarning
+	// classifies via the sealed PeerOutcome.
+	if f, _ := DescribeFailure(outcome.RetainedCause()); f.Code != FailureUnexpected {
+		t.Fatalf("DescribeFailure(ErrConfig) = %+v, want FailureUnexpected baseline", f)
+	}
+	got := translateReceiveWarning(receive.Warning{
+		Cause:       outcome.RetainedCause(),
+		PeerOutcome: &outcome,
+	})
+	if got.Code != FailureDirectUnavailable {
+		t.Fatalf("translateReceiveWarning(with PeerOutcome) = %+v, want FailureDirectUnavailable", got)
+	}
+
+	if got, ok := translatePeerOutcomeWarning(stubPeerTermination{
+		disposition: v2peer.ReceiverDispositionSessionUnavailable,
+		causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCausePeerShutdown, v2peer.ReceiverCauseRuntimeClosed},
+	}); !ok || got.Code != FailureDirectUnavailable {
+		t.Fatalf("translatePeerOutcomeWarning(SessionUnavailable+PeerShutdown) = (%+v, %v), want FailureDirectUnavailable", got, ok)
+	}
+	if got, ok := translatePeerOutcomeWarning(stubPeerTermination{
+		disposition: v2peer.ReceiverDispositionSessionUnavailable,
+		causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed},
+	}); ok {
+		t.Fatalf("translatePeerOutcomeWarning(SessionUnavailable runtime_closed only) = (%+v, true), want suppressed", got)
+	}
+}

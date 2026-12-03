@@ -53,8 +53,9 @@ const (
 
 type Warning struct {
 	event
-	Code  FailureCode
-	Cause error
+	Code        FailureCode
+	Cause       error
+	PeerOutcome *v2peer.ReceiverAttemptOutcome
 }
 type RelayConnected struct {
 	event

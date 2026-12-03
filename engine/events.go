@@ -394,7 +394,7 @@ func translateWorkflowEvent(workflow string, envelope task.Observation, publish 
 	case share.SourceOmissionsObserved:
 		return emit(SourceOmissions{Summary: value.Summary})
 	case receive.Warning:
-		return emit(Warning{Failure: translateReceiveWarning(value.Code, value.Cause)})
+		return emit(Warning{Failure: translateReceiveWarning(value)})
 	case receive.RelayConnected:
 		origin, err := relayOriginFromEndpoint(value.Endpoint)
 		if err != nil {
@@ -425,7 +425,7 @@ func translateWorkflowEvent(workflow string, envelope task.Observation, publish 
 		return emit(Fallback{
 			From:    TransportWebRTC,
 			To:      TransportRelay,
-			Failure: translateReceiveWarning(value.Code, nil),
+			Failure: translateReceiveWarning(receive.Warning{Code: value.Code}),
 		})
 	case receive.LaneAdopted:
 		return emit(LaneAdopted{Session: value.Session, Lane: value.Lane, Transport: TransportWebRTC})
@@ -524,25 +524,37 @@ func translateContentPath(path receive.ContentPath) ContentPath {
 	}
 }
 
-func translateReceiveWarning(code receive.FailureCode, cause error) Failure {
-	if mapped, ok := classifyReceiveCode(code); ok {
+func translateReceiveWarning(value receive.Warning) Failure {
+	if mapped, ok := classifyReceiveCode(value.Code); ok {
 		return Failure{Code: mapped}
 	}
-	if f, ok := DescribeFailure(cause); ok {
+	// A sealed peer attempt outcome carries text-free diagnostic classes that
+	// DescribeFailure does not import; classify them through the shared peer
+	// warning rules so default and verbose/trace modes agree.
+	if value.PeerOutcome != nil {
+		if f, ok := translatePeerOutcomeWarning(*value.PeerOutcome); ok {
+			return f
+		}
+	}
+	if f, ok := DescribeFailure(value.Cause); ok {
 		return f
 	}
 	return Failure{Code: FailureUnexpected}
 }
 
-type peerTerminationSummary interface {
+type peerOutcomeSummary interface {
 	Disposition() v2peer.ReceiverAttemptDisposition
 	DiagnosticsTruncated() bool
 	RetainedCauseClasses() []v2peer.ReceiverCauseClass
+}
+
+type peerTerminationSummary interface {
+	peerOutcomeSummary
 	PeerShutdownFailed() bool
 	ChannelDrainFailed() bool
 }
 
-func translatePeerTerminationWarning(value peerTerminationSummary) (Failure, bool) {
+func translatePeerOutcomeWarning(value peerOutcomeSummary) (Failure, bool) {
 	runtimeUnavailable := value.Disposition() == v2peer.ReceiverDispositionSessionUnavailable
 	for _, cause := range value.RetainedCauseClasses() {
 		// Runtime closure under SessionUnavailable is a consequence of the
@@ -555,11 +567,18 @@ func translatePeerTerminationWarning(value peerTerminationSummary) (Failure, boo
 			return f, true
 		}
 	}
-	if value.PeerShutdownFailed() || value.ChannelDrainFailed() {
-		return Failure{Code: FailureDirectUnavailable}, true
-	}
 	if value.DiagnosticsTruncated() {
 		return Failure{Code: FailureUnexpected}, true
+	}
+	return Failure{}, false
+}
+
+func translatePeerTerminationWarning(value peerTerminationSummary) (Failure, bool) {
+	if f, ok := translatePeerOutcomeWarning(value); ok {
+		return f, true
+	}
+	if value.PeerShutdownFailed() || value.ChannelDrainFailed() {
+		return Failure{Code: FailureDirectUnavailable}, true
 	}
 	return Failure{}, false
 }

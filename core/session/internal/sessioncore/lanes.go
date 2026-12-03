@@ -280,6 +280,9 @@ func (lanes *runtimeLanes) run(lane *RuntimeLane) {
 	go func() { results <- laneRunResult{component: "writer", err: lane.writer.Run(lane.ctx)} }()
 	go func() { results <- laneRunResult{component: "pump", err: lanes.runPump(lane.ctx, lane)} }()
 	first := <-results
+	// Cancel runtime lifetime as soon as a fatal inbound pump result arrives
+	// instead of waiting for an in-flight lane writer send to unwind first.
+	lanes.terminateFatalPump(first)
 	lanes.markClosing(lane)
 	lane.cancel()
 	channel := lane.channel
@@ -416,7 +419,7 @@ func (lanes *runtimeLanes) rejectInboundLocally(cause error) error {
 	return cause
 }
 
-func (lanes *runtimeLanes) retireRun(lane *RuntimeLane, results ...laneRunResult) {
+func (lanes *runtimeLanes) terminateFatalPump(results ...laneRunResult) {
 	cause := fatalLaneError(results...)
 	if cause != nil && lanes.runtime.ctx.Err() == nil {
 		trigger := TerminationFailed
@@ -425,6 +428,10 @@ func (lanes *runtimeLanes) retireRun(lane *RuntimeLane, results ...laneRunResult
 		}
 		lanes.runtime.terminateWithFailure(trigger, cause, runtimeFailureSourceLanePump)
 	}
+}
+
+func (lanes *runtimeLanes) retireRun(lane *RuntimeLane, results ...laneRunResult) {
+	lanes.terminateFatalPump(results...)
 	lanes.retireLane(lane)
 }
 
@@ -547,7 +554,7 @@ func (lanes *runtimeLanes) selectLaneLocked(
 	preferred *session.LaneIdentity,
 	excluded map[session.LaneIdentity]struct{},
 ) (selectedLane, error) {
-	if lanes.stopping || lanes.runtime.ctx.Err() != nil {
+	if lanes.stopping || lanes.runtime.Stopping() {
 		return selectedLane{}, session.ErrRuntimeClosed
 	}
 	if preferred != nil {
@@ -587,7 +594,7 @@ func (lanes *runtimeLanes) selectRequestLane(
 	}
 	lanes.mu.Lock()
 	defer lanes.mu.Unlock()
-	if lanes.stopping || lanes.runtime.ctx.Err() != nil {
+	if lanes.stopping || lanes.runtime.Stopping() {
 		return selectedLane{}, nil, requestlane.Estimate{}, session.ErrRuntimeClosed
 	}
 	now := lanes.runtime.now()

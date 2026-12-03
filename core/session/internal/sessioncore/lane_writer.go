@@ -471,6 +471,19 @@ func (w *laneWriter) deliver(ctx context.Context, entry *writeEntry) error {
 		w.finishEntry(entry, framechannel.SendAccepted, nil)
 		return nil
 	}
+	// Non-terminal sends interrupted purely by lane-context cancellation (or
+	// pre-acceptance channel retirement during lane shutdown) reflect writer
+	// shutdown rather than a transport or caller-context failure.
+	if entry.class != writeClassTerminal &&
+		(isPureLaneContextCancellation(ctx.Err(), sendErr) ||
+			(ctx.Err() != nil && disposition == framechannel.SendRetired)) {
+		stoppedErr := protocolsession.ErrWriterStopped
+		if disposition != framechannel.SendAccepted {
+			stoppedErr = protocolsession.MarkNotSent(stoppedErr)
+		}
+		w.finishEntry(entry, disposition, stoppedErr)
+		return ctx.Err()
+	}
 	var wrapped error = &laneDeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.kind, sendErr)}
 	if disposition != framechannel.SendAccepted {
 		wrapped = protocolsession.MarkNotSent(wrapped)
@@ -510,9 +523,25 @@ func (w *laneWriter) sendFrame(
 	return w.channel.Send(ctx, frame)
 }
 
+func isPureLaneContextCancellation(ctxErr, sendErr error) bool {
+	if ctxErr != context.Canceled || sendErr == nil { //nolint:errorlint // Match only bare lane-ctx cancellation.
+		return false
+	}
+	if sendErr == context.Canceled { //nolint:errorlint // Match only bare lane-ctx cancellation.
+		return true
+	}
+	if errors.Is(sendErr, framechannel.ErrSendRejected) || errors.Is(sendErr, framechannel.ErrSendRetired) {
+		return errors.Unwrap(sendErr) == context.Canceled //nolint:errorlint // Only unwrap framechannel disposition around bare lane-ctx cancellation.
+	}
+	return false
+}
+
 func (w *laneWriter) stop(runErr error) {
 	cause := protocolsession.ErrWriterStopped
-	if runErr != nil {
+	// Lane-context cancellation stops the writer normally; omit bare
+	// context.Canceled so drained queued sends are not misattributed to caller
+	// cancellation, while retaining real transport delivery failures.
+	if runErr != nil && runErr != context.Canceled { //nolint:errorlint // Match only bare lane-ctx cancellation.
 		cause = errors.Join(protocolsession.ErrWriterStopped, runErr)
 	}
 	notSentCause := protocolsession.MarkNotSent(cause)
