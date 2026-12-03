@@ -327,3 +327,27 @@ func TestAllAdmissionStatesCoversEveryDefinedState(t *testing.T) {
 		t.Fatalf("AdmissionState(%d) named %q is missing from AllAdmissionStates()", extra, extra.Name())
 	}
 }
+
+func TestRegistrationReservationFinishOutcomes(t *testing.T) {
+	var nilReservation RegistrationReservation
+	if got := nilReservation.Finish(RegistrationNotSent); got != 0 || got.Name() != "" {
+		t.Fatalf("nil Finish = %v (%q), want zero unset", got, got.Name())
+	}
+	for _, tc := range []struct {
+		state ShareAttribution
+		name  string
+	}{
+		{ShareAttributionPending, "pending"},
+		{ShareAttributionAnonymous, "anonymous"},
+		{ShareAttributionAccount, "account"},
+		{ShareAttributionClosed, "closed"},
+	} {
+		if got := tc.state.Name(); got != tc.name {
+			t.Fatalf("ShareAttribution(%d).Name() = %q, want %q", tc.state, got, tc.name)
+		}
+		res := RegistrationReservation(func(RegistrationDelivery) ShareAttribution { return tc.state })
+		if got := res.Finish(RegistrationNotSent); got != tc.state {
+			t.Fatalf("Finish() = %v, want %v", got, tc.state)
+		}
+	}
+}

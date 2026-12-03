@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/core/serviceauthority"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
@@ -93,8 +96,12 @@ func TestAttributionAndCleanupUseDeliveryResultIndependentlyOfObservations(t *te
 			var deliveries []serviceauthority.RegistrationDelivery
 			config := newSenderRelayTestConfig(t, nil, dialer, nil)
 			config.Candidate.Authorization = authorizationFunc(func() Authorization {
-				return Authorization{State: AuthorizationReady, Reservation: func(delivery serviceauthority.RegistrationDelivery) {
+				return Authorization{State: AuthorizationReady, Reservation: func(delivery serviceauthority.RegistrationDelivery) serviceauthority.ShareAttribution {
 					deliveries = append(deliveries, delivery)
+					if delivery == serviceauthority.RegistrationNotSent {
+						return serviceauthority.ShareAttributionPending
+					}
+					return serviceauthority.ShareAttributionAccount
 				}}
 			})
 			lifecycle, err := NewSenderLifecycle(config)
@@ -127,13 +134,14 @@ func TestFreshAccessDeniedReleasesReservationAndSkipsCleanupStop(t *testing.T) {
 			return Authorization{
 				State:     AuthorizationReady,
 				Anonymous: true,
-				Reservation: func(delivery serviceauthority.RegistrationDelivery) {
+				Reservation: func(delivery serviceauthority.RegistrationDelivery) serviceauthority.ShareAttribution {
 					deliveries = append(deliveries, delivery)
 					if src.invalidated.Load() == 0 {
 						order = append(order, "finish_before_invalidate")
 					} else {
 						order = append(order, "finish_after_invalidate")
 					}
+					return serviceauthority.ShareAttributionAnonymous
 				},
 			}
 		},
@@ -216,5 +224,191 @@ func TestStartupResumeAfterAnonymousRegisterPreservesAnonymousAccessDenied(t *te
 	}
 	if excluded.Authorization != AuthorizationAnonymousDisallowed || !excluded.AfterDial || !excluded.Terminal {
 		t.Fatalf("excluded attempt = %+v, want terminal post-dial AuthorizationAnonymousDisallowed", excluded)
+	}
+}
+
+type trackingAttemptControl struct {
+	released       atomic.Int32
+	releasedFailed atomic.Int32
+}
+
+func (c *trackingAttemptControl) Begin(context.Context) (AttemptPermit, error) {
+	return &trackingAttemptPermit{control: c}, nil
+}
+
+func (*trackingAttemptControl) Unavailable() {}
+
+type trackingAttemptPermit struct {
+	control *trackingAttemptControl
+}
+
+func (*trackingAttemptPermit) Admit() bool { return true }
+
+func (p *trackingAttemptPermit) Release() { p.control.released.Add(1) }
+
+func (p *trackingAttemptPermit) ReleaseFailed() { p.control.releasedFailed.Add(1) }
+
+func TestFreshAnonymousAccessDeniedReauthorizesWhenReservationRollsBack(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	const ticket = "fresh-account-ticket"
+	var order []string
+	var src *trackingAnonymousSource
+	src = &trackingAnonymousSource{
+		reserve: func() Authorization {
+			if src.invalidated.Load() == 0 {
+				return Authorization{
+					State:     AuthorizationReady,
+					Anonymous: true,
+					Reservation: func(delivery serviceauthority.RegistrationDelivery) serviceauthority.ShareAttribution {
+						if delivery != serviceauthority.RegistrationNotSent {
+							t.Errorf("anonymous delivery = %v, want RegistrationNotSent", delivery)
+						}
+						if src.invalidated.Load() == 0 {
+							order = append(order, "finish_before_invalidate")
+						} else {
+							order = append(order, "finish_after_invalidate")
+						}
+						return serviceauthority.ShareAttributionPending
+					},
+				}
+			}
+			return Authorization{
+				State:  AuthorizationReady,
+				Bearer: ticket,
+				Reservation: func(delivery serviceauthority.RegistrationDelivery) serviceauthority.ShareAttribution {
+					if delivery != serviceauthority.RegistrationMayHaveBeenSent {
+						t.Errorf("account delivery = %v, want RegistrationMayHaveBeenSent", delivery)
+					}
+					return serviceauthority.ShareAttributionAccount
+				},
+			}
+		},
+	}
+	var dialModes []v2.RegistrationMode
+	var dialBearers []string
+	dialer := &senderRelayTestDialer{dial: func(_ context.Context, cfg relayv2.SenderConfig) (SenderConnection, error) {
+		dialModes = append(dialModes, cfg.Init.Mode)
+		authHeader := cfg.Dial.Header.Get("Authorization")
+		dialBearers = append(dialBearers, authHeader)
+		if authHeader == "" {
+			return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorAccessDenied}
+		}
+		return NewSenderConnection(blockingAcceptEndpoint()), nil
+	}}
+	clock := newSenderRelayTestClock()
+	clock.wait = func(context.Context, time.Duration, <-chan struct{}) error {
+		t.Error("reauthorization after stale anonymous refusal waited in retry backoff")
+		return errors.New("unexpected backoff wait")
+	}
+	attempts := &trackingAttemptControl{}
+	cfg := newSenderRelayTestConfig(t, nil, dialer, clock)
+	cfg.Candidate.Authorization = src
+	cfg.Attempts = attempts
+	var mu sync.Mutex
+	var observed []Attempt
+	cfg.ObserveAttempt = func(attempt Attempt) {
+		mu.Lock()
+		observed = append(observed, attempt)
+		mu.Unlock()
+	}
+	lifecycle, err := NewSenderLifecycle(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lifecycle.StopRecovery()
+	var regStates []RegistrationState
+	lifecycle.ObserveRegistration(func(state RegistrationState) {
+		mu.Lock()
+		regStates = append(regStates, state)
+		mu.Unlock()
+	})
+	if err := lifecycle.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady() = %v, want success after reauthorization", err)
+	}
+	if !slices.Equal(order, []string{"finish_after_invalidate"}) {
+		t.Fatalf("invalidation/reservation order = %v, want [finish_after_invalidate]", order)
+	}
+	if !slices.Equal(dialModes, []v2.RegistrationMode{v2.RegistrationFresh, v2.RegistrationFresh}) {
+		t.Fatalf("dial modes = %v, want [Fresh Fresh]", dialModes)
+	}
+	if !slices.Equal(dialBearers, []string{"", "Bearer " + ticket}) {
+		t.Fatalf("dial headers = %v, want [\"\" %q]", dialBearers, "Bearer "+ticket)
+	}
+	if attempts.releasedFailed.Load() != 0 || attempts.released.Load() != 2 {
+		t.Fatalf("permits released=%d releasedFailed=%d, want 2 and 0", attempts.released.Load(), attempts.releasedFailed.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if slices.Contains(regStates, RegistrationRetrying) {
+		t.Fatalf("registration states = %v, must not enter RegistrationRetrying on stale anonymous reauthorization", regStates)
+	}
+	for _, attempt := range observed {
+		if attempt.State == AttemptFailed {
+			t.Fatalf("unexpected AttemptFailed on stale anonymous reauthorization: %+v", attempt)
+		}
+		if attempt.State == AttemptAuthorization && attempt.Authorization == AuthorizationAnonymousDisallowed {
+			t.Fatalf("unexpected AuthorizationAnonymousDisallowed on rolled-back attempt: %+v", attempt)
+		}
+	}
+}
+
+func TestFreshAnonymousAccessDeniedReauthorizationDoesNotTriggerZoneSubstitute(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	const (
+		primaryURL    = "https://cn1.example"
+		substituteURL = "https://cn2.example"
+		ticket        = "account-ticket"
+	)
+	var substituteDialed atomic.Bool
+	var src *trackingAnonymousSource
+	src = &trackingAnonymousSource{
+		reserve: func() Authorization {
+			if src.invalidated.Load() == 0 {
+				return Authorization{
+					State:     AuthorizationReady,
+					Anonymous: true,
+					Reservation: func(serviceauthority.RegistrationDelivery) serviceauthority.ShareAttribution {
+						return serviceauthority.ShareAttributionPending
+					},
+				}
+			}
+			return Authorization{State: AuthorizationReady, Bearer: ticket}
+		},
+	}
+	plan := relayplan.Plan{
+		Network: []relayplan.Candidate{{URL: primaryURL, Source: relayplan.Official, Zone: "cn"}},
+		Standby: []relayplan.Candidate{{URL: substituteURL, Source: relayplan.Official, Zone: "cn"}},
+	}
+	set, err := NewPlannedSender(ctx, plan, func(_ context.Context, address string) (SenderEndpoint, error) {
+		dialer := &senderRelayTestDialer{dial: func(_ context.Context, cfg relayv2.SenderConfig) (SenderConnection, error) {
+			if address == substituteURL {
+				substituteDialed.Store(true)
+			}
+			if cfg.Dial.Header.Get("Authorization") == "" {
+				return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorAccessDenied}
+			}
+			return NewSenderConnection(blockingAcceptEndpoint()), nil
+		}}
+		cfg := newSenderRelayTestConfig(t, nil, dialer, nil)
+		cfg.Candidate.PublicURL = address
+		if address == primaryURL {
+			cfg.Candidate.Authorization = src
+		}
+		return NewSenderLifecycle(cfg)
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer set.StopRecovery()
+	if err := set.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady() = %v, want primary to recover with account ticket", err)
+	}
+	if set.ReadyRelayURL() != primaryURL {
+		t.Fatalf("ReadyRelayURL() = %q, want %q", set.ReadyRelayURL(), primaryURL)
+	}
+	if substituteDialed.Load() {
+		t.Fatal("stale anonymous reauthorization triggered zone_substitute")
 	}
 }

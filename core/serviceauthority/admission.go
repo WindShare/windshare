@@ -71,12 +71,40 @@ const (
 	RegistrationNotSent
 )
 
+// ShareAttribution reports the share-wide attribution state observed when
+// settling a RegistrationReservation. The zero value indicates that the attempt
+// did not hold a pending reservation (attribution was already fixed or absent).
+type ShareAttribution uint8
+
+const (
+	ShareAttributionPending ShareAttribution = iota + 1
+	ShareAttributionAnonymous
+	ShareAttributionAccount
+	ShareAttributionClosed
+)
+
+func (attribution ShareAttribution) Name() string {
+	switch attribution {
+	case ShareAttributionPending:
+		return "pending"
+	case ShareAttributionAnonymous:
+		return "anonymous"
+	case ShareAttributionAccount:
+		return "account"
+	case ShareAttributionClosed:
+		return "closed"
+	default:
+		return ""
+	}
+}
+
 // A RegistrationReservation pins attribution for one ready attempt. Settle it
 // with the dial result before applying any local cancellation or admission policy.
-type RegistrationReservation func(RegistrationDelivery)
+type RegistrationReservation func(RegistrationDelivery) ShareAttribution
 
-func (reservation RegistrationReservation) Finish(delivery RegistrationDelivery) {
-	if reservation != nil {
-		reservation(delivery)
+func (reservation RegistrationReservation) Finish(delivery RegistrationDelivery) ShareAttribution {
+	if reservation == nil {
+		return 0
 	}
+	return reservation(delivery)
 }

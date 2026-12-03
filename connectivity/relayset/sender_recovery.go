@@ -20,7 +20,10 @@ const (
 	senderRelayAttemptTimeout = 10 * time.Second
 )
 
-var errParked = errors.New("network registration parked")
+var (
+	errParked      = errors.New("network registration parked")
+	errReauthorize = errors.New("registration authorization invalidated")
+)
 
 type Clock interface {
 	Now() time.Time
@@ -108,6 +111,10 @@ func (lifecycle *SenderLifecycle) recoverRegistration(callerContext, recoveryCon
 			attempt = nextAttemptNumber(attempt)
 			continue
 		}
+		if errors.Is(dialErr, errReauthorize) {
+			attempt = nextAttemptNumber(attempt)
+			continue
+		}
 		if terminalErr := lifecycle.terminalDialFailure(&event, authorization, dialErr); terminalErr != nil {
 			return terminalErr
 		}
@@ -179,7 +186,7 @@ func releaseAttemptPermit(permit AttemptPermit, cause, dialErr error) {
 	if permit == nil {
 		return
 	}
-	if cause == nil && dialErr != nil && !errors.Is(dialErr, errParked) {
+	if cause == nil && dialErr != nil && !errors.Is(dialErr, errParked) && !errors.Is(dialErr, errReauthorize) {
 		permit.ReleaseFailed()
 		return
 	}
@@ -271,7 +278,7 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		}
 		attempt.ServerRetryAt = lifecycle.serverRetryAt
 	}
-	lifecycle.recordDialDelivery(recovery, resume, attempt, authorization, isAnonymousAttempt, err)
+	attribution := lifecycle.recordDialDelivery(recovery, resume, attempt, authorization, isAnonymousAttempt, err)
 	if err == nil {
 		err = dialContext.Err()
 	}
@@ -279,6 +286,14 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 	connection = lifecycle.trackObservationConnection(connection)
 	if cause := lifecycle.recoveryCause(caller, recovery); cause != nil {
 		err = cause
+	} else if lifecycle.shouldReauthorizeAnonymousRefusal(resume, isAnonymousAttempt, err, attribution) {
+		// Stale cached anonymous admission was refused before the share committed
+		// to anonymous attribution. Re-enter authorization with the evicted cache
+		// instead of retiring a relay that can still serve account registration.
+		lifecycle.startupAnonymous = false
+		slog.DebugContext(recovery, "relay_anonymous_refused_reauthorizing",
+			"share_instance_id", attempt.ShareInstance, "attempt", attempt.Number, "attribution", attribution.Name())
+		err = errReauthorize
 	}
 	if err == nil && !connection.valid() {
 		err = relayv2.ErrProtocol
@@ -305,7 +320,7 @@ func (lifecycle *SenderLifecycle) recordDialDelivery(
 	authorization Authorization,
 	isAnonymous bool,
 	err error,
-) {
+) serviceauthority.ShareAttribution {
 	// Delivery uncertainty survives later failures: a lost acknowledgement can
 	// leave a registration that must be resumed and permanently revoked on stop.
 	// An explicit protocol ErrorAccessDenied on fresh REGISTER proves the relay
@@ -323,11 +338,23 @@ func (lifecycle *SenderLifecycle) recordDialDelivery(
 		// pending attribution reservation so waking siblings cannot re-read it.
 		lifecycle.config.Candidate.Authorization.InvalidateAnonymous()
 	}
+	attribution := authorization.Reservation.Finish(delivery)
 	if authorization.Reservation != nil && delivery == serviceauthority.RegistrationNotSent {
 		slog.DebugContext(recovery, "share_attribution_attempt_unsent",
-			"share_instance_id", attempt.ShareInstance, "attempt", attempt.Number, "anonymous", authorization.Anonymous)
+			"share_instance_id", attempt.ShareInstance, "attempt", attempt.Number,
+			"anonymous", authorization.Anonymous, "attribution", attribution.Name())
 	}
-	authorization.Reservation.Finish(delivery)
+	return attribution
+}
+
+func (lifecycle *SenderLifecycle) shouldReauthorizeAnonymousRefusal(
+	resume bool,
+	isAnonymous bool,
+	err error,
+	attribution serviceauthority.ShareAttribution,
+) bool {
+	return lifecycle.generation == 0 && !resume && isAnonymous && isRelayAccessDenied(err) &&
+		attribution != 0 && attribution != serviceauthority.ShareAttributionAnonymous
 }
 
 func (lifecycle *SenderLifecycle) anonymousAccessDenied(event *Attempt, authorization Authorization, dialErr error) error {

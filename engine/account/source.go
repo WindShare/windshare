@@ -18,6 +18,19 @@ const (
 	attributionClosed
 )
 
+func (state shareAttribution) public() serviceauthority.ShareAttribution {
+	switch state {
+	case attributionAnonymous:
+		return serviceauthority.ShareAttributionAnonymous
+	case attributionAccount:
+		return serviceauthority.ShareAttributionAccount
+	case attributionClosed:
+		return serviceauthority.ShareAttributionClosed
+	default:
+		return serviceauthority.ShareAttributionPending
+	}
+}
+
 type attributionReservation struct {
 	identity           shareAttribution
 	inFlight           int
@@ -27,13 +40,14 @@ type attributionReservation struct {
 // ShareAuthorization owns the identity shared by all official relay registrations
 // in one share. Its state and credential references are guarded by Service.mu.
 type ShareAuthorization struct {
-	service      *Service
-	attribution  shareAttribution
-	reservation  *attributionReservation
-	credential   *credentialSession
-	nodes        map[string]struct{}
-	selectionErr error
-	loading      chan struct{}
+	service           *Service
+	attribution       shareAttribution
+	reservation       *attributionReservation
+	credential        *credentialSession
+	nodes             map[string]struct{}
+	anonymousRejected map[string]struct{}
+	selectionErr      error
+	loading           chan struct{}
 }
 
 // NewShareAuthorization binds the selected local credential before any official
@@ -135,6 +149,7 @@ func (share *ShareAuthorization) closeLocked() {
 	delete(service.unconfirmedShares, share)
 	delete(service.officialShares, share)
 	share.releaseNodesLocked()
+	clear(share.anonymousRejected)
 	share.releaseCredentialLocked()
 	service.refreshDemandChangedLocked()
 }
@@ -206,12 +221,28 @@ func (source *Source) ReserveRecoveryAuthorization() serviceauthority.Registrati
 }
 
 // InvalidateAnonymous evicts a stale cached anonymous permission after a live
-// relay rejects anonymous admission during startup.
+// relay rejects anonymous admission during startup and marks this relay
+// ineligible for anonymous admission for the remainder of this share.
 func (source *Source) InvalidateAnonymous() {
 	if source == nil || source.share == nil || source.share.service == nil {
 		return
 	}
-	source.share.service.nodes.invalidateAnonymous(source.address)
+	share := source.share
+	service := share.service
+	service.mu.Lock()
+	if share.attribution != attributionClosed {
+		if share.anonymousRejected == nil {
+			share.anonymousRejected = make(map[string]struct{})
+		}
+		share.anonymousRejected[source.address] = struct{}{}
+	}
+	service.nodes.invalidateAnonymous(source.address)
+	service.mu.Unlock()
+}
+
+func (share *ShareAuthorization) rejectedAnonymousLocked(address string) bool {
+	_, rejected := share.anonymousRejected[address]
+	return rejected
 }
 
 func (source *Source) reserveRegistrationAuthorization(recovering bool) serviceauthority.RegistrationAuthorization {
@@ -233,7 +264,7 @@ func (source *Source) reserveRegistrationAuthorization(recovering bool) servicea
 	case attributionClosed:
 		return deniedAuthorization("share authorization is closed")
 	case attributionAnonymous:
-		if !recovering && service.nodes.policy(source.address, node) == nodeAnonymousDisallowed {
+		if !recovering && (share.rejectedAnonymousLocked(source.address) || service.nodes.policy(source.address, node) == nodeAnonymousDisallowed) {
 			return serviceauthority.RegistrationAuthorization{
 				State: serviceauthority.AdmissionAnonymousDisallowed,
 				Cause: errors.New("relay does not allow anonymous shares"),
@@ -288,11 +319,11 @@ func (share *ShareAuthorization) reserveAttributionLocked(anonymous bool) servic
 	reservation := share.reservation
 	reservation.inFlight++
 	finished := false
-	return func(delivery serviceauthority.RegistrationDelivery) {
+	return func(delivery serviceauthority.RegistrationDelivery) serviceauthority.ShareAttribution {
 		service.mu.Lock()
 		defer service.mu.Unlock()
 		if finished || share.reservation != reservation {
-			return
+			return share.attribution.public()
 		}
 		finished = true
 		reservation.inFlight--
@@ -306,7 +337,7 @@ func (share *ShareAuthorization) reserveAttributionLocked(anonymous bool) servic
 					service.notifyLocked()
 				}
 			}
-			return
+			return share.attribution.public()
 		}
 
 		// An acknowledgement can be lost after admission. Keep later attempts
@@ -322,6 +353,7 @@ func (share *ShareAuthorization) reserveAttributionLocked(anonymous bool) servic
 			service.refreshDemandChangedLocked()
 			service.emitAnonymousFallback(fallback, service.state)
 		}
+		return share.attribution.public()
 	}
 }
 
@@ -409,13 +441,20 @@ func (source *Source) EligibleForShare() bool {
 	if share.attribution == attributionClosed {
 		return false
 	}
-	if share.attribution == attributionAnonymous && service.nodes.policy(source.address, node) == nodeAnonymousDisallowed {
+	if share.attribution == attributionAnonymous &&
+		(share.rejectedAnonymousLocked(source.address) || service.nodes.policy(source.address, node) == nodeAnonymousDisallowed) {
 		return false
 	}
 	return true
 }
 
 func (source *Source) permitsAnonymousLocked(node Node) bool {
+	// Never re-issue an anonymous attempt on a relay that already refused
+	// anonymous admission during this share; this prevents tight retry loops if
+	// a proxy serves a stale descriptor and ensures account fallback proceeds.
+	if source.share.rejectedAnonymousLocked(source.address) {
+		return false
+	}
 	if source.share.service.nodes.permitsAnonymous(source.address, node) {
 		return true
 	}

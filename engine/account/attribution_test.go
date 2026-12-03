@@ -5,8 +5,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,17 +159,20 @@ func TestFirstShareUsesNewTicketAfterStaleAnonymousAccessDenied(t *testing.T) {
 
 	dialedAnon := make(chan struct{}, 1)
 	releaseDeny := make(chan struct{})
+	var staleAnonAuthDials atomic.Int32
 	staleAnon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == "" {
 			select {
 			case dialedAnon <- struct{}{}:
 			default:
 			}
-		}
-		select {
-		case <-releaseDeny:
-		case <-ctx.Done():
-			return
+			select {
+			case <-releaseDeny:
+			case <-ctx.Done():
+				return
+			}
+		} else {
+			staleAnonAuthDials.Add(1)
 		}
 		serveTestAccountRegistration(t, ctx, w, r, ticket.Ticket)
 	}))
@@ -211,14 +218,390 @@ func TestFirstShareUsesNewTicketAfterStaleAnonymousAccessDenied(t *testing.T) {
 	}
 	close(releaseDeny)
 	if err := set.WaitReady(ctx); err != nil {
-		t.Fatalf("WaitReady() = %v, want account-only sibling to succeed after stale anonymous refusal", err)
-	}
-	if set.ReadyRelayURL() != accountOnly.URL {
-		t.Fatalf("ReadyRelayURL() = %q, want %q", set.ReadyRelayURL(), accountOnly.URL)
+		t.Fatalf("WaitReady() = %v, want account registration to succeed after stale anonymous refusal", err)
 	}
 	if got := service.nodes.policy(staleAnon.URL, Node{Key: [32]byte{1}}); got != nodeAnonymousUnknown {
 		t.Fatalf("stale anonymous cache policy = %v, want evicted (nodeAnonymousUnknown)", got)
 	}
+	// Both relays must join the account-bound share rather than retiring staleAnon.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		status := set.Status()
+		if status.Availability.Available == 2 && status.Availability.Total == 2 && status.Availability.Terminal == 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if status := set.Status(); status.Availability.Available != 2 || status.Availability.Total != 2 || status.Availability.Terminal != 0 {
+		t.Fatalf("status = %+v, want Available=2 Total=2 Terminal=0 (staleAnon must reauthorize with account ticket)", status)
+	}
+	if staleAnonAuthDials.Load() == 0 {
+		t.Fatal("staleAnon never retried with the installed account ticket")
+	}
+}
+
+func TestSoleRelayReauthorizesAfterStaleAnonymousAccessDenied(t *testing.T) {
+	t.Run("waits for account setup instead of failing and succeeds when ticket arrives", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		config, ticket := accountFixture(t)
+		service := testService(t, config)
+
+		var anonDials, authDials atomic.Int32
+		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "" {
+				anonDials.Add(1)
+			} else {
+				authDials.Add(1)
+			}
+			serveTestAccountRegistration(t, ctx, w, r, ticket.Ticket)
+		}))
+		t.Cleanup(relay.Close)
+
+		service.nodes.put(relay.URL, &nodeState{
+			key:         [32]byte{1},
+			publicRelay: serviceauthority.RelayAnonymous,
+			available:   true,
+			expires:     config.Now().Add(time.Hour),
+		})
+		share := service.NewShareAuthorization(ctx)
+		defer share.Close()
+		waitingSetup := make(chan struct{}, 1)
+		registration := testRegistrationConfig(t)
+		set, err := relayset.NewSender(ctx, []string{relay.URL}, func(_ context.Context, address string) (relayset.SenderEndpoint, error) {
+			candidate := registration
+			candidate.Candidate = relayset.Candidate{PublicURL: address, Authorization: &Source{share: share, address: address}}
+			candidate.ObserveAttempt = func(attempt relayset.Attempt) {
+				if attempt.State == relayset.AttemptAuthorization &&
+					(attempt.Authorization == relayset.AuthorizationPendingSetup || attempt.Authorization == relayset.AuthorizationTemporaryFailure) {
+					select {
+					case waitingSetup <- struct{}{}:
+					default:
+					}
+				}
+			}
+			return relayset.NewSenderLifecycle(candidate)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer set.StopRecovery()
+
+		select {
+		case <-waitingSetup:
+		case <-ctx.Done():
+			t.Fatalf("sole relay did not enter account-setup wait after stale anonymous refusal: %v", ctx.Err())
+		}
+		current, err := service.load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := service.install(ctx, current, ticket, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := set.WaitReady(ctx); err != nil {
+			t.Fatalf("WaitReady() = %v, want success after ticket installation", err)
+		}
+		if anonDials.Load() != 1 || authDials.Load() != 1 {
+			t.Fatalf("dials anon=%d auth=%d, want 1 and 1", anonDials.Load(), authDials.Load())
+		}
+	})
+
+	t.Run("does not loop anonymously when discovery still serves stale RelayAnonymous", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		pub, priv, err := ed25519.GenerateKey(strings.NewReader(strings.Repeat("a", 64)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var nodeKey [32]byte
+		copy(nodeKey[:], pub)
+
+		config, ticket := accountFixture(t)
+		var relayURL string
+		var anonDials, discoveries atomic.Int32
+		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "" {
+				anonDials.Add(1)
+			}
+			serveTestAccountRegistration(t, ctx, w, r, ticket.Ticket)
+		}))
+		t.Cleanup(relay.Close)
+		relayURL = relay.URL
+		endpoint, err := v2.NormalizeRelayEndpoint(relayURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.ResolveNode = func(address string) (Node, bool) {
+			if address == relayURL {
+				return Node{Key: nodeKey}, true
+			}
+			return Node{}, false
+		}
+		config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path == "/.well-known/windshare" {
+				discoveries.Add(1)
+				body := signTestNodeDescriptor(t, pub, priv, endpoint.IdentityURL, serviceauthority.RelayAnonymous, config.Now())
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+			}
+			return accountReply(t, http.StatusTooManyRequests, fault{
+				Kind: "rate_limited", RetryAfter: maxRateLimitSeconds,
+			}), nil
+		})
+		service := testService(t, config)
+		service.nodes.put(relayURL, &nodeState{
+			key:         nodeKey,
+			publicRelay: serviceauthority.RelayAnonymous,
+			available:   true,
+			expires:     config.Now().Add(time.Hour),
+		})
+
+		share := service.NewShareAuthorization(ctx)
+		defer share.Close()
+		source := share.Source(relayURL)
+		waiting := make(chan struct{}, 1)
+		registration := testRegistrationConfig(t)
+		set, err := relayset.NewSender(ctx, []string{relayURL}, func(_ context.Context, address string) (relayset.SenderEndpoint, error) {
+			candidate := registration
+			candidate.Candidate = relayset.Candidate{PublicURL: address, Authorization: source}
+			candidate.ObserveAttempt = func(attempt relayset.Attempt) {
+				if attempt.State == relayset.AttemptAuthorization &&
+					(attempt.Authorization == relayset.AuthorizationPendingSetup || attempt.Authorization == relayset.AuthorizationTemporaryFailure) {
+					select {
+					case waiting <- struct{}{}:
+					default:
+					}
+				}
+			}
+			return relayset.NewSenderLifecycle(candidate)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer set.StopRecovery()
+
+		select {
+		case <-waiting:
+		case <-ctx.Done():
+			t.Fatalf("relay did not settle into waiting authorization: %v", ctx.Err())
+		}
+		if anonDials.Load() != 1 {
+			t.Fatalf("anonymous dials = %d, want 1 (must not loop on stale descriptor)", anonDials.Load())
+		}
+		if discoveries.Load() != 0 {
+			t.Fatalf("discoveries after per-share refusal = %d, want 0", discoveries.Load())
+		}
+		current, err := service.load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := service.install(ctx, current, ticket, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := set.WaitReady(ctx); err != nil {
+			t.Fatalf("WaitReady() = %v, want account registration to succeed", err)
+		}
+	})
+}
+
+func TestStaleAnonymousSiblingRetiresCleanlyOnAnonymousCommitAndSurvivesRollback(t *testing.T) {
+	t.Run("sibling commits anonymous -> stale relay ineligible at freeze and never redials", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		config, ticket := accountFixture(t)
+		service := testService(t, config)
+
+		r0Dialed := make(chan struct{}, 1)
+		releaseR0 := make(chan struct{})
+		r0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case r0Dialed <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseR0:
+			case <-ctx.Done():
+				return
+			}
+			serveTestAnonymousRegistration(t, ctx, w, r)
+		}))
+		t.Cleanup(r0.Close)
+
+		var r1Dials atomic.Int32
+		r1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r1Dials.Add(1)
+			serveTestAccountRegistration(t, ctx, w, r, ticket.Ticket)
+		}))
+		t.Cleanup(r1.Close)
+
+		for _, addr := range []string{r0.URL, r1.URL} {
+			service.nodes.put(addr, &nodeState{
+				key:         [32]byte{1},
+				publicRelay: serviceauthority.RelayAnonymous,
+				available:   true,
+				expires:     config.Now().Add(time.Hour),
+			})
+		}
+		share := service.NewShareAuthorization(ctx)
+		defer share.Close()
+		sources := map[string]*Source{
+			r0.URL: {share: share, address: r0.URL},
+			r1.URL: {share: share, address: r1.URL},
+		}
+		r1PendingAttribution := make(chan struct{}, 1)
+		registration := testRegistrationConfig(t)
+		set, err := relayset.NewSender(ctx, []string{r0.URL, r1.URL}, func(_ context.Context, address string) (relayset.SenderEndpoint, error) {
+			candidate := registration
+			candidate.Candidate = relayset.Candidate{PublicURL: address, Authorization: sources[address]}
+			candidate.ObserveAttempt = func(attempt relayset.Attempt) {
+				if address == r1.URL && attempt.State == relayset.AttemptAuthorization &&
+					attempt.Authorization == relayset.AuthorizationPendingAttribution {
+					select {
+					case r1PendingAttribution <- struct{}{}:
+					default:
+					}
+				}
+			}
+			return relayset.NewSenderLifecycle(candidate)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer set.StopRecovery()
+
+		for _, stage := range []<-chan struct{}{r0Dialed, r1PendingAttribution} {
+			select {
+			case <-stage:
+			case <-ctx.Done():
+				t.Fatalf("did not reach r0 in-flight + r1 pending attribution: %v", ctx.Err())
+			}
+		}
+		// While attribution is still pending, r1 remains eligible for a potential account share.
+		if !sources[r1.URL].EligibleForShare() {
+			t.Fatal("r1 marked ineligible before attribution committed")
+		}
+
+		close(releaseR0)
+		if err := set.WaitReady(ctx); err != nil {
+			t.Fatalf("WaitReady() = %v, want r0 anonymous readiness", err)
+		}
+		if sources[r1.URL].EligibleForShare() {
+			t.Fatal("r1 remained eligible for share after r0 committed anonymous")
+		}
+		frozen := set.FreezeRegistrations(func(url string) bool {
+			return sources[url].EligibleForShare()
+		})
+		if !slices.Equal(frozen.Candidates, []string{r0.URL}) {
+			t.Fatalf("frozen candidates = %v, want [%s]", frozen.Candidates, r0.URL)
+		}
+		if status := set.Status(); status.Availability.Available != 1 || status.Availability.Total != 1 || status.Availability.Terminal != 0 {
+			t.Fatalf("status after freeze = %+v, want Available=1 Total=1 Terminal=0", status)
+		}
+		if got := sources[r1.URL].ReserveRegistrationAuthorization(); got.State != serviceauthority.AdmissionAnonymousDisallowed {
+			t.Fatalf("r1 authorization after anonymous commit = %+v, want anonymous_disallowed", got)
+		}
+		if r1Dials.Load() != 1 {
+			t.Fatalf("r1 dials = %d, want 1 (must not redial anonymously)", r1Dials.Load())
+		}
+		// Per-share refusal must stay scoped to this share so a later share can
+		// use r1 anonymously if its policy switches back.
+		service.nodes.put(r1.URL, &nodeState{
+			key:         [32]byte{1},
+			publicRelay: serviceauthority.RelayAnonymous,
+			available:   true,
+			expires:     config.Now().Add(time.Hour),
+		})
+		laterShare := service.NewShareAuthorization(ctx)
+		defer laterShare.Close()
+		laterAuth := (&Source{share: laterShare, address: r1.URL}).ReserveRegistrationAuthorization()
+		if laterAuth.State != serviceauthority.AdmissionReady || !laterAuth.Anonymous {
+			t.Fatalf("later share authorization on r1 = %+v, want ready anonymous", laterAuth)
+		}
+		laterAuth.Reservation.Finish(serviceauthority.RegistrationNotSent)
+	})
+
+	t.Run("sibling rolls back unsent -> stale relay wakes and succeeds with account ticket", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		config, ticket := accountFixture(t)
+		service := testService(t, config)
+
+		r0Dialed := make(chan struct{}, 1)
+		releaseR0 := make(chan struct{})
+		r0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "" {
+				select {
+				case r0Dialed <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseR0:
+				case <-ctx.Done():
+					return
+				}
+			}
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(r0.Close)
+
+		r1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serveTestAccountRegistration(t, ctx, w, r, ticket.Ticket)
+		}))
+		t.Cleanup(r1.Close)
+
+		for _, addr := range []string{r0.URL, r1.URL} {
+			service.nodes.put(addr, &nodeState{
+				key:         [32]byte{1},
+				publicRelay: serviceauthority.RelayAnonymous,
+				available:   true,
+				expires:     config.Now().Add(time.Hour),
+			})
+		}
+		share := service.NewShareAuthorization(ctx)
+		defer share.Close()
+		r1PendingAttribution := make(chan struct{}, 1)
+		registration := testRegistrationConfig(t)
+		set, err := relayset.NewSender(ctx, []string{r0.URL, r1.URL}, func(_ context.Context, address string) (relayset.SenderEndpoint, error) {
+			candidate := registration
+			candidate.Candidate = relayset.Candidate{PublicURL: address, Authorization: &Source{share: share, address: address}}
+			candidate.ObserveAttempt = func(attempt relayset.Attempt) {
+				if address == r1.URL && attempt.State == relayset.AttemptAuthorization &&
+					attempt.Authorization == relayset.AuthorizationPendingAttribution {
+					select {
+					case r1PendingAttribution <- struct{}{}:
+					default:
+					}
+				}
+			}
+			return relayset.NewSenderLifecycle(candidate)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer set.StopRecovery()
+
+		for _, stage := range []<-chan struct{}{r0Dialed, r1PendingAttribution} {
+			select {
+			case <-stage:
+			case <-ctx.Done():
+				t.Fatalf("did not reach r0 in-flight + r1 pending attribution: %v", ctx.Err())
+			}
+		}
+		current, err := service.load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := service.install(ctx, current, ticket, true); err != nil {
+			t.Fatal(err)
+		}
+		close(releaseR0)
+		if err := set.WaitReady(ctx); err != nil {
+			t.Fatalf("WaitReady() = %v, want r1 to succeed with account ticket after r0 rolled back", err)
+		}
+		if set.ReadyRelayURL() != r1.URL {
+			t.Fatalf("ReadyRelayURL() = %q, want %q", set.ReadyRelayURL(), r1.URL)
+		}
+	})
 }
 
 func TestAccountReservationNotSentReleasesTentativeCredential(t *testing.T) {
@@ -350,6 +733,16 @@ func testRegistrationConfig(t *testing.T) relayset.SenderLifecycleConfig {
 
 func serveTestAccountRegistration(t *testing.T, ctx context.Context, w http.ResponseWriter, r *http.Request, ticket string) {
 	t.Helper()
+	serveTestRegistration(t, ctx, w, r, "Bearer "+ticket)
+}
+
+func serveTestAnonymousRegistration(t *testing.T, ctx context.Context, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	serveTestRegistration(t, ctx, w, r, "")
+}
+
+func serveTestRegistration(t *testing.T, ctx context.Context, w http.ResponseWriter, r *http.Request, requiredAuth string) {
+	t.Helper()
 	socket, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		t.Error(err)
@@ -365,7 +758,7 @@ func serveTestAccountRegistration(t *testing.T, ctx context.Context, w http.Resp
 		t.Error(err)
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+ticket {
+	if requiredAuth != "" && r.Header.Get("Authorization") != requiredAuth {
 		denied, _ := (v2.ErrorFrame{Code: v2.ErrorAccessDenied}).MarshalBinary()
 		_ = socket.Write(ctx, websocket.MessageBinary, denied)
 		return
