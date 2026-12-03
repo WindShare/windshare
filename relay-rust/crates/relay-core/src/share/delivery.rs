@@ -40,6 +40,30 @@ impl<O: Observer> ShareRelay<O> {
             .filter(|flow| self.delivery_window(*flow, Counts::ZERO).is_some())
     }
 
+    /// Returns the published owner connection and how many of its active flows
+    /// have not yet emitted a mandatory settlement notice. Native hosts use this
+    /// to keep newcomer JOIN churn from exhausting the owner's control queue.
+    pub fn owner_control_obligation(
+        &self,
+        joiner: ConnectionRef,
+    ) -> Option<(ConnectionRef, usize)> {
+        if !self
+            .generations
+            .connection(&joiner)
+            .is_some_and(|connection| connection.phase() == ConnectionPhase::AwaitingFirstFrame)
+        {
+            return None;
+        }
+        let owner = self.lifecycle.session_owner()?.connection();
+        let pending_settlements = self.generations.ledger(&owner).map_or(0, |ledger| {
+            ledger
+                .flows()
+                .filter(|(_, phase)| *phase != crate::flow::Phase::Settling)
+                .count()
+        });
+        Some((owner, pending_settlements))
+    }
+
     pub(super) fn receive(
         &mut self,
         source: ConnectionRef,

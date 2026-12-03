@@ -329,13 +329,13 @@ async fn full_capacity_notice_budget_preserves_settlement_and_sibling_delivery()
 }
 
 #[tokio::test]
-async fn full_control_writer_defers_credit_and_readiness_resumes_without_double_grants() {
+async fn full_grant_writer_defers_credit_and_readiness_resumes_without_double_grants() {
     let mut host = published().await;
     let (mut receiver, session) = joined(&mut host, 3).await;
     let frame = opaque(session);
-    let controls = crate::config::CONTROL_QUEUE_FRAMES;
+    let grants = crate::config::GRANT_QUEUE_FRAMES;
     // Consuming the first envelope releases startup, not ordinary credit.
-    for index in 1..=controls + 2 {
+    for index in 1..=grants + 2 {
         host.tx
             .send(Event::Frame(connection(1), frame.clone()))
             .await
@@ -352,13 +352,13 @@ async fn full_control_writer_defers_credit_and_readiness_resumes_without_double_
             .unwrap();
     }
     // A later received frame proves the actor handled the last feedback while
-    // its source's control writer remained full, without a timing sleep.
+    // its source's grant writer remained full, without a timing sleep.
     host.tx
         .send(Event::Frame(connection(1), frame.clone()))
         .await
         .unwrap();
     assert_eq!(read(&mut receiver).await, frame);
-    for _ in 0..controls {
+    for _ in 0..grants {
         assert_eq!(&read(&mut host.sender).await[..4], b"WS2W");
     }
     assert!(host.sender.try_recv().is_err());
@@ -369,6 +369,59 @@ async fn full_control_writer_defers_credit_and_readiness_resumes_without_double_
     // These tiny envelopes have not exhausted their startup byte allowance.
     assert_eq!(u32::from_be_bytes(grant[20..24].try_into().unwrap()), 0);
     assert!(host.sender.try_recv().is_err());
+    drop(host);
+}
+
+#[tokio::test]
+async fn full_grant_budget_preserves_settlement_startup_grant_and_sibling_delivery() {
+    let mut host = published().await;
+    let (mut healthy, healthy_session) = joined(&mut host, 3).await;
+    let (retiring, retiring_session) = joined(&mut host, 4).await;
+    let healthy_frame = opaque(healthy_session);
+    let grants = crate::config::GRANT_QUEUE_FRAMES;
+    // Fill every replenishment grant slot on the shared sender without draining it.
+    for index in 1..=grants + 2 {
+        host.tx
+            .send(Event::Frame(connection(1), healthy_frame.clone()))
+            .await
+            .unwrap();
+        assert_eq!(read(&mut healthy).await, healthy_frame);
+        let consumed = DeliveryConsumed::new(
+            healthy_session,
+            Counts::new(index as u64, (index * healthy_frame.len()) as u64),
+        )
+        .unwrap();
+        host.tx
+            .send(Event::Control(connection(3), consumed.encode().to_vec()))
+            .await
+            .unwrap();
+    }
+    // Disconnect one sibling and admit a newcomer while sender grant slots are exhausted.
+    host.tx
+        .send(Event::Disconnected(connection(4)))
+        .await
+        .unwrap();
+    drop(retiring);
+    let (_newcomer, newcomer_session) = join(&host, 5).await;
+    host.tx
+        .send(Event::Frame(connection(1), healthy_frame.clone()))
+        .await
+        .unwrap();
+    assert_eq!(read(&mut healthy).await, healthy_frame);
+    for _ in 0..grants {
+        let frame = read(&mut host.sender).await;
+        assert_eq!(&frame[..4], b"WS2W");
+        assert_eq!(&frame[8..16], healthy_session.as_bytes());
+    }
+    let notice = SettlementNotice::decode(&read(&mut host.sender).await).unwrap();
+    assert_eq!(notice.session(), retiring_session);
+    let startup_grant = read(&mut host.sender).await;
+    assert_eq!(&startup_grant[..4], b"WS2W");
+    assert_eq!(&startup_grant[8..16], newcomer_session.as_bytes());
+    assert!(
+        host.attempts.try_recv().is_err(),
+        "full replenishment grant budget must not detach the shared sender"
+    );
     drop(host);
 }
 
@@ -487,6 +540,7 @@ impl SignedShare {
 struct DefaultCapacityShare {
     tx: mpsc::Sender<Event>,
     sender: Writer,
+    now: Arc<AtomicU64>,
     join_frame: Vec<u8>,
     _attempts: mpsc::UnboundedReceiver<Attempt>,
     task: tokio::task::AbortHandle,
@@ -513,8 +567,9 @@ impl DefaultCapacityShare {
             database: store.clone(),
             attempts: attempt_tx,
         };
+        let now = Arc::new(AtomicU64::new(1_700_000_000_000));
         let environment = Frozen {
-            now: Arc::new(AtomicU64::new(1_700_000_000_000)),
+            now: Arc::clone(&now),
             seeds: Arc::new(Mutex::new(VecDeque::from([ChallengeSeed::new(
                 [0x44; 16], [0x55; 32],
             )
@@ -566,6 +621,7 @@ impl DefaultCapacityShare {
         Self {
             tx,
             sender,
+            now,
             join_frame: signed.join_frame,
             _attempts: attempts,
             task,
@@ -743,5 +799,103 @@ async fn settling_receivers_do_not_block_replacement_admissions_on_shared_sender
         receivers.push((id, receiver, session));
     }
     drop(receivers);
+    drop(share);
+}
+
+#[tokio::test]
+async fn owner_control_backpressure_defers_newcomer_join_without_disconnecting_sender() {
+    use crate::config::{
+        CONTROL_QUEUE_FRAMES, OWNER_LIFECYCLE_CONTROL_RESERVE, SESSION_CONTROL_FRAMES,
+    };
+    use windshare_relay_core::error_frame::ErrorFrame;
+
+    let mut share = DefaultCapacityShare::start().await;
+    let (healthy_id, mut healthy, healthy_session) = share.join_and_idle(3).await;
+    // Drain any replenishment grants emitted for the healthy receiver.
+    while share.sender.try_recv().is_ok() {}
+    // Drive 0-byte JOIN+disconnect churn without draining the sender until
+    // fewer than (1 active settlement + 2 newcomer + 2 lifecycle reserve) slots remain.
+    let active_reserve = 1 + SESSION_CONTROL_FRAMES + OWNER_LIFECYCLE_CONTROL_RESERVE;
+    let churn_cycles = (CONTROL_QUEUE_FRAMES - active_reserve) / SESSION_CONTROL_FRAMES + 1;
+    for step in 0..churn_cycles {
+        // Stay within the 64-attempt burst + 100ms refill rate limiter.
+        if step > 0 && step % 32 == 0 {
+            share.now.fetch_add(4_000, Ordering::AcqRel);
+        }
+        let id = 10 + step as u64;
+        let (receiver, _session) = share.join(id).await;
+        share
+            .tx
+            .send(Event::Disconnected(connection(id)))
+            .await
+            .unwrap();
+        drop(receiver);
+        let (closed_tx, closed_rx) = oneshot::channel();
+        share
+            .tx
+            .send(Event::Closed(connection(id), closed_tx))
+            .await
+            .unwrap();
+        closed_rx.await.unwrap();
+    }
+    // The next newcomer must be deferred with retryable Admission backpressure
+    // instead of overflowing the shared sender's mandatory control queue.
+    let deferred_id = 1_000;
+    let (port, mut deferred, _) =
+        crate::connection::channel(connection(deferred_id), Runtime::default());
+    share
+        .tx
+        .send(Event::Connected(connection(deferred_id), Box::new(port)))
+        .await
+        .unwrap();
+    share
+        .tx
+        .send(Event::Control(
+            connection(deferred_id),
+            share.join_frame.clone(),
+        ))
+        .await
+        .unwrap();
+    let refusal = read(&mut deferred).await;
+    assert_eq!(
+        refusal,
+        ErrorFrame::Admission(crate::config::JOIN_BACKPRESSURE_RETRY).encode()
+    );
+    assert!(deferred.recv().await.is_none());
+
+    // The shared sender and healthy sibling must both remain alive, and retiring
+    // the healthy sibling must still fit its mandatory settlement on the sender.
+    let healthy_frame = opaque(healthy_session);
+    share
+        .tx
+        .send(Event::Frame(connection(1), healthy_frame.clone()))
+        .await
+        .unwrap();
+    assert_eq!(read(&mut healthy).await, healthy_frame);
+    share
+        .tx
+        .send(Event::Disconnected(connection(healthy_id)))
+        .await
+        .unwrap();
+    drop(healthy);
+    let (closed_tx, closed_rx) = oneshot::channel();
+    share
+        .tx
+        .send(Event::Closed(connection(healthy_id), closed_tx))
+        .await
+        .unwrap();
+    closed_rx.await.unwrap();
+    let mut saw_healthy_settlement = false;
+    while let Ok(frame) = share.sender.try_recv() {
+        if frame.starts_with(b"WS2N")
+            && SettlementNotice::decode(&frame).unwrap().session() == healthy_session
+        {
+            saw_healthy_settlement = true;
+        }
+    }
+    assert!(
+        saw_healthy_settlement,
+        "active sibling settlement must still fit within reserved owner control headroom"
+    );
     drop(share);
 }

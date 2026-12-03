@@ -426,7 +426,7 @@ fn queue_rejects_mismatched_payload_and_destination() {
 }
 
 #[tokio::test]
-async fn control_and_capacity_notice_budgets_are_independent_of_each_other_and_probes() {
+async fn control_grant_and_capacity_notice_budgets_are_independent_of_each_other_and_probes() {
     let (outbox, mut writer, _) = channel(connection(3), crate::node::Runtime::default());
     let notice = CapacityWait {
         session: RelaySessionId::new(1_u64.to_be_bytes()).unwrap(),
@@ -437,9 +437,19 @@ async fn control_and_capacity_notice_budgets_are_independent_of_each_other_and_p
         outbox.capacity_wait(notice).unwrap();
     }
     assert!(outbox.capacity_wait(notice).is_err());
+    assert!(outbox.grant_available());
+    assert_eq!(outbox.control_permits(), CONTROL_QUEUE_FRAMES);
+    for _ in 0..GRANT_QUEUE_FRAMES {
+        outbox.grant(vec![2]).unwrap();
+    }
+    assert!(!outbox.grant_available());
+    assert!(outbox.grant(vec![2]).is_err());
+    assert!(outbox.grant(vec![0; MAX_CONTROL_BYTES + 1]).is_err());
+    assert_eq!(outbox.control_permits(), CONTROL_QUEUE_FRAMES);
     for _ in 0..CONTROL_QUEUE_FRAMES {
         outbox.control(vec![1]).unwrap();
     }
+    assert_eq!(outbox.control_permits(), 0);
     assert!(outbox.control(vec![1]).is_err());
     assert!(outbox.control(vec![0; MAX_CONTROL_BYTES + 1]).is_err());
     outbox.probe(vec![1]).unwrap();
@@ -448,9 +458,17 @@ async fn control_and_capacity_notice_budgets_are_independent_of_each_other_and_p
     for _ in 0..CAPACITY_NOTICE_QUEUE_FRAMES {
         assert_eq!(writer.recv().await.unwrap(), notice.encode().unwrap());
     }
-    assert!(outbox.control(vec![1]).is_err());
+    assert!(!outbox.grant_available());
+    assert_eq!(outbox.control_permits(), 0);
     outbox.capacity_wait(notice).unwrap();
+    for _ in 0..GRANT_QUEUE_FRAMES {
+        assert_eq!(writer.recv().await.unwrap(), [2]);
+    }
+    assert!(outbox.grant_available());
+    assert_eq!(outbox.control_permits(), 0);
+    outbox.grant(vec![4]).unwrap();
     assert_eq!(writer.recv().await.unwrap(), [1]);
+    assert_eq!(outbox.control_permits(), 1);
     outbox.control(vec![3]).unwrap();
 }
 

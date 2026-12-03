@@ -52,7 +52,7 @@ impl<O: Observer> ShareLifecycle<O> {
         })
     }
 
-    pub(super) const fn session_owner(&self) -> Option<OwnershipId> {
+    pub(crate) const fn session_owner(&self) -> Option<OwnershipId> {
         match self.state {
             State::Published(published) => Some(published.owner),
             _ => None,

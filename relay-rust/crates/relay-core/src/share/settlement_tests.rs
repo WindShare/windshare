@@ -290,3 +290,44 @@ fn hibernated_wire_ack_after_deadline_cannot_reopen_a_closing_connection() {
         Some(Error::UnknownConnection)
     );
 }
+
+#[test]
+fn owner_control_obligation_tracks_unsettled_sender_flows_for_new_joiners() {
+    let fixture = Fixture::new();
+    let mut relay = fixture.relay();
+    assert_eq!(relay.owner_control_obligation(connection(9)), None);
+    let _ = fixture.register(&mut relay);
+    assert_eq!(relay.owner_control_obligation(connection(9)), None);
+    assert_eq!(
+        relay
+            .handle(Input::Connected(connection(9)), fixture.at)
+            .refusal,
+        None
+    );
+    assert_eq!(
+        relay.owner_control_obligation(connection(9)),
+        Some((connection(1), 0))
+    );
+    assert_eq!(relay.owner_control_obligation(connection(1)), None);
+
+    let (key, flows) = fixture.join(&mut relay, 2);
+    assert_eq!(relay.owner_control_obligation(key.receiver()), None);
+    assert_eq!(
+        relay.owner_control_obligation(connection(9)),
+        Some((key.sender(), 1))
+    );
+    submit_one(&mut relay, key, fixture.at);
+    cancel(&mut relay, key, fixture.at);
+    // Still Discarding on the sender until Input::Discarded emits WS2N.
+    assert_eq!(
+        relay.owner_control_obligation(connection(9)),
+        Some((key.sender(), 1))
+    );
+    let notices = discard(&mut relay, &flows, fixture.at);
+    assert_eq!(notices.len(), 2);
+    // Now Settling on the sender: its mandatory WS2N has already been emitted.
+    assert_eq!(
+        relay.owner_control_obligation(connection(9)),
+        Some((key.sender(), 0))
+    );
+}

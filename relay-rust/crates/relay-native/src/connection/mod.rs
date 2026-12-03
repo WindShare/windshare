@@ -5,7 +5,7 @@
 
 use crate::config::{
     CAPACITY_NOTICE_QUEUE_FRAMES, CONNECTION_DATA_BYTES, CONNECTION_DATA_FRAMES,
-    CONTROL_QUEUE_FRAMES, MAX_CONTROL_BYTES, SUBMITTED_DATA_FRAMES,
+    CONTROL_QUEUE_FRAMES, GRANT_QUEUE_FRAMES, MAX_CONTROL_BYTES, SUBMITTED_DATA_FRAMES,
 };
 use crate::node::{Runtime, access::Bearer};
 use anyhow::{Result, ensure};
@@ -56,6 +56,7 @@ pub struct Outbox {
     probe: watch::Sender<Option<Vec<u8>>>,
     closure: watch::Sender<Closure>,
     control_slots: Arc<Semaphore>,
+    grant_slots: Arc<Semaphore>,
     capacity_notice_slots: Arc<Semaphore>,
 }
 
@@ -63,7 +64,10 @@ pub fn channel(
     connection: ConnectionRef,
     node: Runtime,
 ) -> (Outbox, Writer, watch::Receiver<Closure>) {
-    let ordered_slots = CONTROL_QUEUE_FRAMES + CAPACITY_NOTICE_QUEUE_FRAMES + SUBMITTED_DATA_FRAMES;
+    let ordered_slots = CONTROL_QUEUE_FRAMES
+        + GRANT_QUEUE_FRAMES
+        + CAPACITY_NOTICE_QUEUE_FRAMES
+        + SUBMITTED_DATA_FRAMES;
     let (ordered, incoming) = mpsc::channel(ordered_slots);
     let (probe, probes) = watch::channel(None);
     let (closure, closing) = watch::channel(Closure::Open);
@@ -80,6 +84,7 @@ pub fn channel(
         probe,
         closure,
         control_slots: Arc::new(Semaphore::new(CONTROL_QUEUE_FRAMES)),
+        grant_slots: Arc::new(Semaphore::new(GRANT_QUEUE_FRAMES)),
         capacity_notice_slots: Arc::new(Semaphore::new(CAPACITY_NOTICE_QUEUE_FRAMES)),
     };
     (outbox, Writer::new(incoming, probes), closing)
@@ -198,8 +203,16 @@ impl Outbox {
         self.pending.capacity_updates(now)
     }
 
-    pub fn control_available(&self) -> bool {
-        self.control_slots.available_permits() != 0 && !self.ordered.is_closed()
+    pub fn grant_available(&self) -> bool {
+        self.grant_slots.available_permits() != 0 && !self.ordered.is_closed()
+    }
+
+    pub fn control_permits(&self) -> usize {
+        if self.ordered.is_closed() {
+            0
+        } else {
+            self.control_slots.available_permits()
+        }
     }
 
     pub fn control(&self, bytes: Vec<u8>) -> Result<()> {
@@ -208,6 +221,19 @@ impl Outbox {
             "oversized outgoing control"
         );
         let slot = Arc::clone(&self.control_slots).try_acquire_owned()?;
+        self.ordered
+            .try_send(writer::Frame::new(bytes, slot, None, None))?;
+        Ok(())
+    }
+
+    /// Replenishment grants are scheduled and deferrable, so their own budget
+    /// cannot crowd out mandatory startup grants or ordered settlements.
+    pub fn grant(&self, bytes: Vec<u8>) -> Result<()> {
+        ensure!(
+            bytes.len() <= MAX_CONTROL_BYTES,
+            "oversized outgoing delivery grant"
+        );
+        let slot = Arc::clone(&self.grant_slots).try_acquire_owned()?;
         self.ordered
             .try_send(writer::Frame::new(bytes, slot, None, None))?;
         Ok(())

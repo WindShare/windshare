@@ -4,9 +4,27 @@ use std::{net::IpAddr, time::Duration};
 use windshare_relay_core::{flow, identifiers::RelayIdentity, share};
 
 pub const MAILBOX_CAPACITY: usize = 32;
-pub const CONTROL_QUEUE_FRAMES: usize = 8;
+// Each session emits at most two mandatory controls to the shared sender over
+// its lifetime: one startup grant on JOIN and one ordered settlement on retire.
+pub const SESSION_CONTROL_FRAMES: usize = 2;
+// Connection-level handshake/terminal controls kept above active sessions on
+// the published owner so newcomer JOIN bursts cannot starve STOP or errors.
+pub const OWNER_LIFECYCLE_CONTROL_RESERVE: usize = 2;
+const CONNECTION_LIFECYCLE_CONTROL_FRAMES: usize = 8;
+// Mandatory protocol controls must hold full-share session churn without
+// starving startup grants or settlements on the shared sender connection.
+pub const CONTROL_QUEUE_FRAMES: usize =
+    CONNECTION_LIFECYCLE_CONTROL_FRAMES + SESSION_CONTROL_FRAMES * SHARE_MAX_SESSIONS;
+// Replenishment WS2W grants are scheduled by Windows and deferred on
+// backpressure, so their own bounded budget cannot exhaust mandatory controls.
+pub const GRANT_QUEUE_FRAMES: usize = 8;
 // Keep the existing advisory burst without using protocol control slots.
 pub const CAPACITY_NOTICE_QUEUE_FRAMES: usize = 8;
+pub const JOIN_BACKPRESSURE_RETRY: windshare_relay_core::error_frame::RetryAfter =
+    match windshare_relay_core::error_frame::RetryAfter::from_millis(250) {
+        Some(value) => value,
+        None => unreachable!(),
+    };
 // Connection-wide delivery bounds. Receivers' ToSender envelopes carry small
 // signaling and block-request messages rather than file payloads, so a
 // connection may hold more frames than full-sized frame bytes while bytes still
@@ -48,6 +66,10 @@ const _: () = assert!(
         && SHARE_MAX_RECEIVERS <= SHARE_MAX_SESSIONS as u64
         && SHARE_MAX_RECEIVERS <= CONNECTION_RETAINED_FLOWS as u64
         && CONNECTION_RETAINED_FLOWS <= CONNECTION_PENDING_FLOWS
+        && CONTROL_QUEUE_FRAMES
+            >= CONNECTION_LIFECYCLE_CONTROL_FRAMES + SESSION_CONTROL_FRAMES * SHARE_MAX_SESSIONS
+        && CONNECTION_LIFECYCLE_CONTROL_FRAMES >= OWNER_LIFECYCLE_CONTROL_RESERVE + 2
+        && GRANT_QUEUE_FRAMES > 0
 );
 const MAX_DATA_BYTES: usize =
     windshare_relay_core::sessions::OpaqueHeader::MAX_ENCODED_BYTES as usize;

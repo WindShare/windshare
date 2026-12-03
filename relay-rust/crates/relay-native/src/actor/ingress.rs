@@ -31,6 +31,11 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                         if let Some(reason) = self.control_access_refusal(kind) {
                             return self.refuse_connection_access(connection, kind, reason, now);
                         }
+                        if kind == FrameKind::Join
+                            && self.refuse_join_on_owner_control_backpressure(connection, now)?
+                        {
+                            return Ok(());
+                        }
                         input
                     }
                 };
@@ -126,6 +131,49 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                     .outputs,
             );
         }
+    }
+
+    fn refuse_join_on_owner_control_backpressure(
+        &mut self,
+        connection: ConnectionRef,
+        now: windshare_relay_core::clock::UnixMillis,
+    ) -> Result<bool> {
+        let Some((owner, pending_settlements)) = self.relay.owner_control_obligation(connection)
+        else {
+            return Ok(false);
+        };
+        // Keep headroom for every active session's eventual settlement plus
+        // this joiner's startup grant/settlement and owner lifecycle controls.
+        let required = pending_settlements
+            + crate::config::SESSION_CONTROL_FRAMES
+            + crate::config::OWNER_LIFECYCLE_CONTROL_RESERVE;
+        let available = self
+            .ports
+            .get(&owner)
+            .map_or(0, crate::connection::Outbox::control_permits);
+        if available >= required {
+            return Ok(false);
+        }
+        tracing::warn!(
+            event = "join_deferred_owner_control_backpressure",
+            share = ?self.identity.share,
+            ?connection,
+            ?owner,
+            pending_settlements,
+            available,
+            required
+        );
+        let error = windshare_relay_core::error_frame::ErrorFrame::Admission(
+            crate::config::JOIN_BACKPRESSURE_RETRY,
+        );
+        if let Some(port) = self.ports.remove(&connection)
+            && port.control(error.encode().to_vec()).is_ok()
+        {
+            port.finish();
+        }
+        let step = self.relay.handle(Input::Disconnected(connection), now);
+        self.outputs(step)?;
+        Ok(true)
     }
 
     pub(super) fn pump(&mut self, connection: ConnectionRef) -> Result<()> {

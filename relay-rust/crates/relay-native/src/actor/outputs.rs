@@ -10,29 +10,63 @@ use windshare_relay_core::{
     share::{Control, Input, Output, RelayStep, Work},
 };
 
+enum ScheduledOutput {
+    Protocol(Output),
+    ReplenishmentGrant {
+        connection: ConnectionRef,
+        grant: windshare_relay_core::flow::Grant,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ControlBudget {
+    Protocol,
+    ReplenishmentGrant,
+}
+
 impl<S: Persistence, E: Environment> Actor<S, E> {
     pub(super) fn outputs(&mut self, step: RelayStep) -> Result<()> {
-        let mut outputs: VecDeque<_> = step.outputs.into();
+        let mut outputs: VecDeque<_> = step
+            .outputs
+            .into_iter()
+            .map(ScheduledOutput::Protocol)
+            .collect();
         loop {
-            while let Some(output) = outputs.pop_front() {
-                if let Some(follow) = self.output(output)? {
+            while let Some(scheduled) = outputs.pop_front() {
+                let follow = match scheduled {
+                    ScheduledOutput::Protocol(output) => self.output(output)?,
+                    ScheduledOutput::ReplenishmentGrant { connection, grant } => self.send(
+                        connection,
+                        Control::Grant(grant),
+                        ControlBudget::ReplenishmentGrant,
+                    )?,
+                };
+                if let Some(follow) = follow {
                     // Evidence completes this command before the next one runs:
                     // discard must enqueue its ordered settlement before Close.
                     for output in follow.outputs.into_iter().rev() {
-                        outputs.push_front(output);
+                        outputs.push_front(ScheduledOutput::Protocol(output));
                     }
                 }
             }
             let Some((flow, credit)) = self.windows.next(&self.relay, |source| {
                 self.ports
                     .get(&source)
-                    .is_some_and(crate::connection::Outbox::control_available)
+                    .is_some_and(crate::connection::Outbox::grant_available)
             }) else {
                 return Ok(());
             };
             let now = self.environment.now();
             let step = self.relay.handle(Input::Grant { flow, credit }, now);
-            outputs.extend(step.outputs);
+            outputs.extend(step.outputs.into_iter().map(|output| match output {
+                Output::Send {
+                    connection,
+                    control: Control::Grant(grant),
+                } if grant.flow == flow => {
+                    ScheduledOutput::ReplenishmentGrant { connection, grant }
+                }
+                other => ScheduledOutput::Protocol(other),
+            }));
             if let Some(error) = step.refusal {
                 // An offer is advisory. Expiry or counter exhaustion retires only
                 // this admission; its shared sender and siblings must stay live.
@@ -47,7 +81,9 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                             },
                             now,
                         )
-                        .outputs,
+                        .outputs
+                        .into_iter()
+                        .map(ScheduledOutput::Protocol),
                 );
             }
         }
@@ -65,7 +101,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             Output::Send {
                 connection,
                 control,
-            } => self.send(connection, control)?,
+            } => self.send(connection, control, ControlBudget::Protocol)?,
             Output::Close(connection) => {
                 // Only an explicit kernel close drains ordered replies. Failure,
                 // overflow and actor teardown abort instead of retaining writers.
@@ -104,7 +140,13 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         })
     }
 
-    fn send(&mut self, connection: ConnectionRef, control: Control) -> Result<Option<RelayStep>> {
+    fn send(
+        &mut self,
+        connection: ConnectionRef,
+        control: Control,
+        budget: ControlBudget,
+    ) -> Result<Option<RelayStep>> {
+        let kind = control_kind(&control);
         let probe = matches!(control, Control::ProbeAck(_));
         let flow = if let Control::Grant(grant) = &control {
             if self
@@ -121,26 +163,34 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             None
         };
         let bytes = self.encode(control)?;
-        let sent = self.ports.get(&connection).is_some_and(|writer| {
-            if probe {
-                writer.probe(bytes)
-            } else {
-                writer.control(bytes)
+        let send_result = match (self.ports.get(&connection), budget) {
+            (Some(writer), _) if probe => writer.probe(bytes),
+            (Some(writer), ControlBudget::ReplenishmentGrant) => writer.grant(bytes),
+            (Some(writer), ControlBudget::Protocol) => writer.control(bytes),
+            (None, _) => Err(anyhow!("connection port unavailable")),
+        };
+        match send_result {
+            Ok(()) => {
+                if let Some(flow) = flow {
+                    self.windows.track(flow);
+                }
+                Ok(None)
             }
-            .is_ok()
-        });
-        if sent {
-            if let Some(flow) = flow {
-                self.windows.track(flow);
+            Err(error) => {
+                tracing::warn!(
+                    event = "control_writer_unavailable",
+                    share = ?self.identity.share,
+                    ?connection,
+                    control = kind,
+                    ?budget,
+                    %error
+                );
+                self.ports.remove(&connection);
+                Ok(Some(self.relay.handle(
+                    Input::Disconnected(connection),
+                    self.environment.now(),
+                )))
             }
-            Ok(None)
-        } else {
-            tracing::warn!(event = "control_writer_unavailable", share = ?self.identity.share, ?connection);
-            self.ports.remove(&connection);
-            Ok(Some(self.relay.handle(
-                Input::Disconnected(connection),
-                self.environment.now(),
-            )))
         }
     }
 
@@ -187,5 +237,18 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 encode_descriptor(session.wire_id(), descriptor)?
             }
         })
+    }
+}
+
+const fn control_kind(control: &Control) -> &'static str {
+    match control {
+        Control::Challenge(_) => "challenge",
+        Control::Error(_) => "error",
+        Control::Registered(_) => "registered",
+        Control::Descriptor { .. } => "descriptor",
+        Control::Grant(_) => "grant",
+        Control::ProbeAck(_) => "probe_ack",
+        Control::Settlement(_) => "settlement",
+        Control::Stopped(_) => "stopped",
     }
 }
