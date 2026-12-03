@@ -463,6 +463,207 @@ class InstallDownloadsTests(unittest.TestCase):
             self.assertEqual(sym_dir_res.returncode, 1)
             self.assertIn("lock directory must not be a symlink", sym_dir_res.stderr)
 
+    def test_resolves_invoking_credentials_for_sudo_setuid_and_direct_root(self):
+        ns = load_module_namespace()
+        resolve = ns["resolve_invoking_credentials"]
+        creds_cls = ns["InvokingCredentials"]
+
+        class FakePasswd:
+            def __init__(self, pw_name: str, pw_gid: int):
+                self.pw_name = pw_name
+                self.pw_gid = pw_gid
+
+        passwd_map = {1001: FakePasswd("deploy", 1001)}
+
+        def fake_lookup(uid: int):
+            if uid not in passwd_map:
+                raise KeyError(uid)
+            return passwd_map[uid]
+
+        # Non-root execution (e.g. unit tests) and direct root runs do not switch credentials.
+        self.assertIsNone(resolve(euid=1001, ruid=1001, rgid=1001, env={"SUDO_UID": "1001"}, lookup_passwd=fake_lookup))
+        self.assertIsNone(resolve(euid=0, ruid=0, rgid=0, env={}, lookup_passwd=fake_lookup))
+        self.assertIsNone(resolve(euid=0, ruid=0, rgid=0, env={"SUDO_UID": "0", "SUDO_GID": "0"}, lookup_passwd=fake_lookup))
+
+        # Sudo invocation from an unprivileged user resolves UID, GID, and passwd username.
+        self.assertEqual(
+            resolve(euid=0, ruid=0, rgid=0, env={"SUDO_UID": "1001", "SUDO_GID": "1002"}, lookup_passwd=fake_lookup),
+            creds_cls(uid=1001, gid=1002, username="deploy"),
+        )
+        # Missing SUDO_GID falls back to the user's passwd primary GID.
+        self.assertEqual(
+            resolve(euid=0, ruid=0, rgid=0, env={"SUDO_UID": "1001"}, lookup_passwd=fake_lookup),
+            creds_cls(uid=1001, gid=1001, username="deploy"),
+        )
+        # Numeric UID without a passwd entry still works when SUDO_GID is present.
+        self.assertEqual(
+            resolve(euid=0, ruid=0, rgid=0, env={"SUDO_UID": "2002", "SUDO_GID": "2002"}, lookup_passwd=fake_lookup),
+            creds_cls(uid=2002, gid=2002, username=None),
+        )
+        # Setuid non-root caller without SUDO_UID drops to ruid/rgid.
+        self.assertEqual(
+            resolve(euid=0, ruid=1001, rgid=1005, env={}, lookup_passwd=fake_lookup),
+            creds_cls(uid=1001, gid=1005, username="deploy"),
+        )
+
+        # Malformed or unresolvable sudo identity fails closed with exit code 2.
+        for bad_env in [
+            {"SUDO_UID": ""},
+            {"SUDO_UID": "-1"},
+            {"SUDO_UID": "deploy"},
+            {"SUDO_UID": "1001", "SUDO_GID": ""},
+            {"SUDO_UID": "1001", "SUDO_GID": "wheel"},
+            {"SUDO_UID": "2002"},
+        ]:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as exc:
+                resolve(euid=0, ruid=0, rgid=0, env=bad_env, lookup_passwd=fake_lookup)
+            self.assertEqual(exc.exception.code, 2, bad_env)
+
+    def test_as_invoking_user_drops_and_restores_credentials_in_safe_order(self):
+        ns = load_module_namespace()
+        as_invoking_user = ns["as_invoking_user"]
+        creds_cls = ns["InvokingCredentials"]
+
+        events: list[tuple] = []
+        ops = {
+            "geteuid": lambda: 0,
+            "getegid": lambda: 0,
+            "getgroups": lambda: [0],
+            "initgroups": lambda name, gid: events.append(("initgroups", name, gid)),
+            "setgroups": lambda groups: events.append(("setgroups", list(groups))),
+            "setegid": lambda gid: events.append(("setegid", gid)),
+            "seteuid": lambda uid: events.append(("seteuid", uid)),
+        }
+
+        # None credentials perform no syscalls.
+        with as_invoking_user(None, **ops):
+            events.append(("body",))
+        self.assertEqual(events, [("body",)])
+
+        # Named user uses initgroups -> setegid -> seteuid, then restores seteuid -> setegid -> setgroups.
+        events.clear()
+        with as_invoking_user(creds_cls(1001, 1002, "deploy"), **ops):
+            events.append(("body",))
+        self.assertEqual(
+            events,
+            [
+                ("initgroups", "deploy", 1002),
+                ("setegid", 1002),
+                ("seteuid", 1001),
+                ("body",),
+                ("seteuid", 0),
+                ("setegid", 0),
+                ("setgroups", [0]),
+            ],
+        )
+
+        # Numeric-only user uses setgroups([gid]) and still restores cleanly when body raises.
+        events.clear()
+        with self.assertRaises(SystemExit):
+            with as_invoking_user(creds_cls(2002, 2003, None), **ops):
+                events.append(("body",))
+                raise SystemExit(1)
+        self.assertEqual(
+            events,
+            [
+                ("setgroups", [2003]),
+                ("setegid", 2003),
+                ("seteuid", 2002),
+                ("body",),
+                ("seteuid", 0),
+                ("setegid", 0),
+                ("setgroups", [0]),
+            ],
+        )
+
+    def test_run_install_drops_privileges_for_stage_reads_only_and_keeps_activate_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads = root / "downloads"
+            downloads.mkdir()
+            incoming = root / "incoming"
+            stage = root / "stage"
+            stage.mkdir()
+            sums_sha = build_stage_bundle(
+                incoming,
+                "v0.2.0",
+                {
+                    "windshare-v0.2.0-linux-amd64.tar.gz": b"linux-bin",
+                    "windshare-desktop-v0.2.0-windows-amd64.msi": b"win-msi",
+                },
+            )
+
+            ns = load_module_namespace()
+            creds_cls = ns["InvokingCredentials"]
+            active_identity = ["root"]
+            recorded_opens: list[tuple[str, str]] = []
+
+            @contextlib.contextmanager
+            def tracking_as_invoking_user(creds):
+                if creds is None:
+                    yield
+                    return
+                previous = active_identity[0]
+                active_identity[0] = f"uid:{creds.uid}"
+                try:
+                    yield
+                finally:
+                    active_identity[0] = previous
+
+            orig_open_dir = ns["open_directory_no_follow"]
+            orig_open_file = ns["open_regular_stream_in_dir"]
+            orig_publish = ns["publish_version_dir"]
+
+            def wrapped_open_dir(path, label, *, error_code=1):
+                recorded_opens.append((f"dir:{label}", active_identity[0]))
+                return orig_open_dir(path, label, error_code=error_code)
+
+            def wrapped_open_file(dir_fd, filename, label):
+                recorded_opens.append((f"file:{filename}", active_identity[0]))
+                return orig_open_file(dir_fd, filename, label)
+
+            def wrapped_publish(staged_version, target_dir, stage_root):
+                recorded_opens.append(("publish", active_identity[0]))
+                return orig_publish(staged_version, target_dir, stage_root)
+
+            ns["as_invoking_user"] = tracking_as_invoking_user
+            ns["open_directory_no_follow"] = wrapped_open_dir
+            ns["open_regular_stream_in_dir"] = wrapped_open_file
+            ns["publish_version_dir"] = wrapped_publish
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ns["run_install"](
+                    downloads,
+                    stage,
+                    3,
+                    ["v0.2.0", str(incoming), sums_sha],
+                    invoking_creds=creds_cls(1001, 1001, "deploy"),
+                )
+            self.assertIn("event=downloads_installed version=v0.2.0 assets=2", out.getvalue())
+            self.assertEqual(
+                recorded_opens,
+                [
+                    ("dir:Staging directory", "uid:1001"),
+                    ("file:SHA256SUMS", "uid:1001"),
+                    ("file:windshare-desktop-v0.2.0-windows-amd64.msi", "uid:1001"),
+                    ("file:windshare-v0.2.0-linux-amd64.tar.gz", "uid:1001"),
+                    ("publish", "root"),
+                ],
+            )
+            self.assertEqual(active_identity[0], "root")
+
+            # Retained activation operates on root-owned /srv/windshare/downloads without dropping privileges.
+            recorded_opens.clear()
+            act_stage = root / "act-stage"
+            act_stage.mkdir()
+            act_out = io.StringIO()
+            with contextlib.redirect_stdout(act_out):
+                ns["run_activate"](downloads, act_stage, ["v0.2.0"])
+            self.assertIn("event=downloads_activated version=v0.2.0 assets=2", act_out.getvalue())
+            self.assertTrue(all(identity == "root" for _, identity in recorded_opens), recorded_opens)
+
 
 if __name__ == "__main__":
     unittest.main()

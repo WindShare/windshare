@@ -115,8 +115,9 @@ Install `scripts/deploy/network/install-web.sh` only on approved frontend hosts 
 `/usr/local/sbin/windshare-install-web`, and `scripts/deploy/network/install-downloads.sh`
 as `/usr/local/sbin/windshare-install-downloads`. Both require Python 3.12+, web-server
 read access to `/srv/windshare`, and a deployment SSH user allowed to invoke them via sudo.
-`windshare-install-web` deploys only static frontend assets under `/srv/windshare/releases`,
-atomically switches `current`, and retains three releases for rollback.
+`windshare-install-web` reads the verified frontend `.tar.gz` from stdin (`<revision> <sha256>`),
+deploys only static frontend assets under `/srv/windshare/releases`, atomically switches `current`,
+and retains three releases for rollback.
 `windshare-install-downloads` verifies full release checksums against `SHA256SUMS`,
 publishes `/srv/windshare/downloads/<version>/`, atomically updates `/downloads/manifest.json`
 and `/downloads/latest`, retains three versions, and supports `activate <vX.Y.Z>` rollback.

@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-artifact=${1:?artifact path required}
-expected=${2:?SHA-256 required}
-revision=${3:?40-character commit required}
-[[ $expected =~ ^[0-9a-f]{64}$ && $revision =~ ^[0-9a-f]{40}$ ]] || exit 2
-[[ $(id -u) == 0 ]] || exit 2
+if (( $# != 2 )); then
+    echo 'windshare-install-web: expected <40-char revision> <64-char sha256>, with the archive on stdin' >&2
+    exit 2
+fi
+revision=$1
+expected=$2
+[[ $revision =~ ^[0-9a-f]{40}$ && $expected =~ ^[0-9a-f]{64}$ ]] || {
+    echo 'windshare-install-web: expected <40-char revision> <64-char sha256>, with the archive on stdin' >&2
+    exit 2
+}
+[[ $(id -u) == 0 ]] || { echo 'windshare-install-web: root privileges required' >&2; exit 2; }
 readonly root=/srv/windshare
 readonly retain_releases=3
 readonly account=windshare-network
@@ -42,10 +48,10 @@ link=""
 trap 'rm -rf -- ${candidate:+"$candidate"} ${link:+"$link"}' EXIT
 candidate=$(mktemp -d "$root/releases/.stage.XXXXXXXX")
 
-# Ingest the unprivileged tarball through a pinned dir_fd + O_NOFOLLOW|O_NONBLOCK + fstat(S_ISREG)
-# into a root-owned unlinked temp file while computing SHA-256, then extract only the verified copy.
-python3 - "$artifact" "$expected" "$candidate" <<'PY'
-import errno
+# Stream the caller-opened archive from stdin (preserved on FD 3 across the heredoc)
+# into a root-owned unlinked temp file while computing SHA-256 so root never opens caller paths.
+exec 3<&0
+python3 - 3 "$expected" "$candidate" <<'PY'
 import hashlib
 import os
 import pathlib
@@ -59,7 +65,6 @@ COPY_CHUNK_BYTES = 1024 * 1024
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 256 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 4096
-O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
 def fail(message: str, code: int = 1) -> None:
@@ -67,67 +72,38 @@ def fail(message: str, code: int = 1) -> None:
     raise SystemExit(code)
 
 
-def open_directory_no_follow(path: pathlib.Path, label: str, *, error_code: int = 2) -> int:
-    # Pin the parent directory FD without following a leaf symlink or blocking on a swapped FIFO.
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | O_CLOEXEC
+def stage_and_verify_stream(archive_fd: int, expected_sha: str, staged_archive) -> None:
+    if os.isatty(archive_fd):
+        fail("Web artifact must be streamed on stdin, not a terminal", code=2)
     try:
-        return os.open(path, flags)
+        st = os.fstat(archive_fd)
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            fail(f"{label} must be a non-symlink directory: {path}", code=error_code)
-        if exc.errno == errno.ENOENT:
-            fail(f"{label} not found: {path}", code=error_code)
-        fail(f"Cannot open {label} {path}: {exc.strerror or exc}", code=error_code)
+        fail(f"Cannot inspect archive stream: {exc.strerror or exc}", code=2)
+    if stat.S_ISDIR(st.st_mode):
+        fail("Web artifact stream must not be a directory", code=2)
+    if stat.S_ISREG(st.st_mode) and st.st_size > MAX_ARCHIVE_BYTES:
+        fail(f"Web artifact exceeds maximum size ({MAX_ARCHIVE_BYTES} bytes)")
 
-
-def open_regular_stream_in_dir(dir_fd: int, filename: str, label: str, *, error_code: int = 2):
-    # Open relative to dir_fd without following symlinks or blocking on FIFOs/devices, then fstat.
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | O_CLOEXEC
+    digest = hashlib.sha256()
+    copied = 0
     try:
-        fd = os.open(filename, flags, dir_fd=dir_fd)
+        reader = os.fdopen(archive_fd, "rb", closefd=False)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            fail(f"{label} must not be a symlink: {filename}", code=error_code)
-        if exc.errno == errno.ENOENT:
-            fail(f"{label} not found: {filename}", code=error_code)
-        fail(f"Cannot open {label} {filename}: {exc.strerror or exc}", code=error_code)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            fail(f"Expected regular file for {label}: {filename}", code=error_code)
-        return os.fdopen(fd, "rb")
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def stage_and_verify_archive(artifact_arg: str, expected_sha: str, staged_archive) -> None:
-    if not artifact_arg or artifact_arg.endswith("/"):
-        fail("Artifact path must reference a regular file", code=2)
-    artifact_path = pathlib.Path(artifact_arg)
-    filename = artifact_path.name
-    if not filename or filename in (".", ".."):
-        fail("Artifact path must reference a regular file", code=2)
-
-    dir_fd = open_directory_no_follow(artifact_path.parent, "Artifact directory", error_code=2)
-    try:
-        with open_regular_stream_in_dir(dir_fd, filename, "Web artifact", error_code=2) as reader:
-            if os.fstat(reader.fileno()).st_size > MAX_ARCHIVE_BYTES:
-                fail(f"Web artifact exceeds maximum size ({MAX_ARCHIVE_BYTES} bytes)")
-            digest = hashlib.sha256()
-            copied = 0
-            while True:
-                remaining = MAX_ARCHIVE_BYTES - copied
+        fail(f"Cannot open archive stream: {exc.strerror or exc}", code=2)
+    with reader:
+        while True:
+            remaining = MAX_ARCHIVE_BYTES - copied
+            try:
                 chunk = reader.read(min(COPY_CHUNK_BYTES, remaining + 1))
-                if not chunk:
-                    break
-                copied += len(chunk)
-                if copied > MAX_ARCHIVE_BYTES:
-                    fail(f"Web artifact exceeds maximum size ({MAX_ARCHIVE_BYTES} bytes)")
-                digest.update(chunk)
-                staged_archive.write(chunk)
-    finally:
-        os.close(dir_fd)
+            except OSError as exc:
+                fail(f"Cannot read archive stream: {exc.strerror or exc}")
+            if not chunk:
+                break
+            copied += len(chunk)
+            if copied > MAX_ARCHIVE_BYTES:
+                fail(f"Web artifact exceeds maximum size ({MAX_ARCHIVE_BYTES} bytes)")
+            digest.update(chunk)
+            staged_archive.write(chunk)
 
     if digest.hexdigest() != expected_sha:
         fail("Web artifact checksum mismatch")
@@ -160,19 +136,26 @@ def extract_verified_archive(staged_archive, candidate_dir: pathlib.Path) -> Non
 
 def main(argv: list[str]) -> None:
     if len(argv) != 3:
-        fail("Expected <artifact> <expected_sha256> <candidate_dir>", code=2)
-    artifact_arg, expected_sha, candidate_arg = argv
+        fail("Expected <archive_fd> <expected_sha256> <candidate_dir>", code=2)
+    archive_fd_arg, expected_sha, candidate_arg = argv
+    try:
+        archive_fd = int(archive_fd_arg)
+    except ValueError:
+        fail(f"Invalid archive descriptor: {archive_fd_arg}", code=2)
+    if archive_fd < 0:
+        fail(f"Invalid archive descriptor: {archive_fd_arg}", code=2)
     candidate_dir = pathlib.Path(candidate_arg)
     # Keep the copied tarball unlinked under the root-owned releases parent so extraction reads
     # only the verified copy and SIGKILL cannot leave an orphaned tarball behind.
     with tempfile.TemporaryFile(dir=candidate_dir.parent, prefix=".artifact.") as staged_archive:
-        stage_and_verify_archive(artifact_arg, expected_sha, staged_archive)
+        stage_and_verify_stream(archive_fd, expected_sha, staged_archive)
         extract_verified_archive(staged_archive, candidate_dir)
 
 
 if __name__ == "__main__":
     main(sys.argv[1:])
 PY
+exec 3<&-
 # Unprovisioned builds deliberately omit the signed directory; ingress returns 503.
 # Release CI verifies directory trust before publishing a provisioned network.
 [[ -f $candidate/web/index.html ]] || exit 1

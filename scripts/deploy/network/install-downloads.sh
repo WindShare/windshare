@@ -42,11 +42,14 @@ trap 'rm -rf -- ${stage:+"$stage"}' EXIT
 stage=$(mktemp -d "$root/.downloads-stage.XXXXXXXX")
 
 python3 - "$mode" "$root/downloads" "$stage" "$retain_versions" "$@" <<'PY'
+import contextlib
+import dataclasses
 import errno
 import hashlib
 import json
 import os
 import pathlib
+import pwd
 import re
 import shutil
 import stat
@@ -68,6 +71,97 @@ O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 def fail(message: str, code: int = 1) -> None:
     print(f"windshare-install-downloads: {message}", file=sys.stderr)
     raise SystemExit(code)
+
+
+@dataclasses.dataclass(frozen=True)
+class InvokingCredentials:
+    uid: int
+    gid: int
+    username: str | None
+
+
+def _parse_non_negative_id(raw: str, name: str) -> int:
+    if not re.fullmatch(r"[0-9]+", raw):
+        fail(f"Invalid {name} environment value: {raw!r}", code=2)
+    return int(raw)
+
+
+def resolve_invoking_credentials(
+    *,
+    euid: int | None = None,
+    ruid: int | None = None,
+    rgid: int | None = None,
+    env=None,
+    lookup_passwd=pwd.getpwuid,
+) -> InvokingCredentials | None:
+    # Only drop privileges when running as root on behalf of a non-root caller (sudo/setuid).
+    # Direct root runs and non-root unit tests keep their existing identity.
+    effective_uid = os.geteuid() if euid is None else euid
+    if effective_uid != 0:
+        return None
+    environ = os.environ if env is None else env
+    raw_sudo_uid = environ.get("SUDO_UID")
+    if raw_sudo_uid is not None:
+        uid = _parse_non_negative_id(raw_sudo_uid, "SUDO_UID")
+        if uid == 0:
+            return None
+        raw_sudo_gid = environ.get("SUDO_GID")
+        if raw_sudo_gid is not None:
+            gid = _parse_non_negative_id(raw_sudo_gid, "SUDO_GID")
+            try:
+                username = lookup_passwd(uid).pw_name
+            except KeyError:
+                username = None
+            return InvokingCredentials(uid=uid, gid=gid, username=username)
+        try:
+            pw_entry = lookup_passwd(uid)
+        except KeyError:
+            fail(f"Cannot resolve primary GID for SUDO_UID={uid}", code=2)
+        return InvokingCredentials(uid=uid, gid=pw_entry.pw_gid, username=pw_entry.pw_name)
+
+    real_uid = os.getuid() if ruid is None else ruid
+    if real_uid == 0:
+        return None
+    real_gid = os.getgid() if rgid is None else rgid
+    try:
+        username = lookup_passwd(real_uid).pw_name
+    except KeyError:
+        username = None
+    return InvokingCredentials(uid=real_uid, gid=real_gid, username=username)
+
+
+@contextlib.contextmanager
+def as_invoking_user(
+    creds: InvokingCredentials | None,
+    *,
+    geteuid=os.geteuid,
+    getegid=os.getegid,
+    getgroups=os.getgroups,
+    initgroups=os.initgroups,
+    setgroups=os.setgroups,
+    setegid=os.setegid,
+    seteuid=os.seteuid,
+):
+    # Open untrusted staging directories and files under the caller's own UID/GID/groups
+    # so the kernel enforces DAC permissions and root cannot be used as a file-probe oracle.
+    if creds is None:
+        yield
+        return
+    saved_euid = geteuid()
+    saved_egid = getegid()
+    saved_groups = getgroups()
+    try:
+        if creds.username is not None:
+            initgroups(creds.username, creds.gid)
+        else:
+            setgroups([creds.gid])
+        setegid(creds.gid)
+        seteuid(creds.uid)
+        yield
+    finally:
+        seteuid(saved_euid)
+        setegid(saved_egid)
+        setgroups(saved_groups)
 
 
 def open_directory_no_follow(path: pathlib.Path, label: str, *, error_code: int = 1) -> int:
@@ -113,8 +207,11 @@ def _stream_regular_in_dir(
     max_file_bytes: int,
     max_remaining_total_bytes: int | None = None,
     dst: pathlib.Path | None = None,
+    invoking_creds: InvokingCredentials | None = None,
 ) -> tuple[str, int]:
-    with open_regular_stream_in_dir(dir_fd, filename, label) as reader:
+    with as_invoking_user(invoking_creds):
+        reader = open_regular_stream_in_dir(dir_fd, filename, label)
+    with reader:
         file_size = os.fstat(reader.fileno()).st_size
         if file_size > max_file_bytes:
             fail(f"{label} exceeds maximum size ({max_file_bytes} bytes): {filename}")
@@ -171,6 +268,7 @@ def copy_and_hash_regular_in_dir(
     label: str,
     max_file_bytes: int,
     max_remaining_total_bytes: int | None = None,
+    invoking_creds: InvokingCredentials | None = None,
 ) -> tuple[str, int]:
     return _stream_regular_in_dir(
         dir_fd,
@@ -179,6 +277,7 @@ def copy_and_hash_regular_in_dir(
         max_file_bytes=max_file_bytes,
         max_remaining_total_bytes=max_remaining_total_bytes,
         dst=dst,
+        invoking_creds=invoking_creds,
     )
 
 
@@ -303,7 +402,14 @@ def prune_versions(downloads_dir: pathlib.Path, active_version: str, retain: int
     return retained, removed
 
 
-def run_install(downloads_dir: pathlib.Path, stage_root: pathlib.Path, retain: int, args: list[str]) -> None:
+def run_install(
+    downloads_dir: pathlib.Path,
+    stage_root: pathlib.Path,
+    retain: int,
+    args: list[str],
+    *,
+    invoking_creds: InvokingCredentials | None = None,
+) -> None:
     if len(args) != 3:
         fail("install requires <vX.Y.Z> <stage_dir> <sums_sha256>", code=2)
     version, stage_dir_arg, expected_sums_sha = args
@@ -312,7 +418,8 @@ def run_install(downloads_dir: pathlib.Path, stage_root: pathlib.Path, retain: i
     if not SHA256_RE.match(expected_sums_sha):
         fail("Invalid SHA256SUMS digest", code=2)
 
-    src_dir_fd = open_directory_no_follow(pathlib.Path(stage_dir_arg), "Staging directory", error_code=2)
+    with as_invoking_user(invoking_creds):
+        src_dir_fd = open_directory_no_follow(pathlib.Path(stage_dir_arg), "Staging directory", error_code=2)
     try:
         staged_version = stage_root / version
         staged_version.mkdir(mode=0o755)
@@ -327,6 +434,7 @@ def run_install(downloads_dir: pathlib.Path, stage_root: pathlib.Path, retain: i
             staged_sums,
             label="SHA256SUMS",
             max_file_bytes=MAX_CHECKSUMS_BYTES,
+            invoking_creds=invoking_creds,
         )
         if actual_sums_sha != expected_sums_sha:
             fail(f"SHA256SUMS checksum mismatch (expected {expected_sums_sha}, got {actual_sums_sha})")
@@ -347,6 +455,7 @@ def run_install(downloads_dir: pathlib.Path, stage_root: pathlib.Path, retain: i
                 label="Asset",
                 max_file_bytes=MAX_ASSET_BYTES,
                 max_remaining_total_bytes=MAX_RELEASE_TOTAL_BYTES - total_bytes,
+                invoking_creds=invoking_creds,
             )
             total_bytes += copied
             if actual_sha != expected_sha:
@@ -410,7 +519,13 @@ def main(argv: list[str]) -> None:
     extra_args = argv[4:]
 
     if mode == "install":
-        run_install(downloads_dir, stage_root, retain, extra_args)
+        run_install(
+            downloads_dir,
+            stage_root,
+            retain,
+            extra_args,
+            invoking_creds=resolve_invoking_credentials(),
+        )
     elif mode == "activate":
         run_activate(downloads_dir, stage_root, extra_args)
     else:

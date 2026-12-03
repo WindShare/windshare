@@ -119,6 +119,7 @@ assert_contains "$official_network" '-o "ServerAliveInterval=$ssh_alive_interval
 assert_contains "$official_network" '-o "ServerAliveCountMax=$ssh_alive_count_max"'
 assert_contains "$official_network" 'if scp "${ssh_opts[@]}" official-web.tar.gz "$NODE_USER@$NODE_HOST:$candidate"; then'
 assert_contains "$official_network" 'ssh "${ssh_opts[@]}" "$NODE_USER@$NODE_HOST" \'
+assert_contains "$official_network" '"sudo /usr/local/sbin/windshare-install-web '\''$RELEASE_SHA'\'' '\''$digest'\'' < '\''$remote'\''"'
 assert_precedes "$official_network" 'Install the verified frontend artifact' \
   'Verify mainland frontend ingress'
 assert_contains "$official_network" 'probe "/get-wind.sh" "text/plain"'

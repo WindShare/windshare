@@ -264,8 +264,9 @@ jobs:
               "$NODE_ALIAS" "$scp_max_attempts" "$upload_status" >&2
             exit "$upload_status"
           fi
+          # Redirect the staged archive from the unprivileged remote shell so root never opens caller paths.
           ssh "${ssh_opts[@]}" "$NODE_USER@$NODE_HOST" \
-            "sudo /usr/local/sbin/windshare-install-web '$remote' '$digest' '$RELEASE_SHA'"
+            "sudo /usr/local/sbin/windshare-install-web '$RELEASE_SHA' '$digest' < '$remote'"
       - name: Verify mainland frontend ingress
         env:
           NODE_ALIAS: ${{ matrix.node }}

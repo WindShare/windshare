@@ -33,14 +33,22 @@ def load_embedded_python_blocks() -> tuple[str, str]:
 EXTRACT_BLOCK, PRUNE_BLOCK = load_embedded_python_blocks()
 
 
-def run_block(code: str, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-c", code, *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
+def run_block(
+    code: str,
+    *args: str,
+    input_bytes: bytes | None = None,
+    stdin_file=None,
+) -> subprocess.CompletedProcess[bytes]:
+    kwargs: dict[str, object] = {
+        "check": False,
+        "capture_output": True,
+        "timeout": 10,
+    }
+    if input_bytes is not None:
+        kwargs["input"] = input_bytes
+    elif stdin_file is not None:
+        kwargs["stdin"] = stdin_file
+    return subprocess.run([sys.executable, "-c", code, *args], **kwargs)
 
 
 def load_extract_namespace() -> dict[str, object]:
@@ -84,8 +92,8 @@ class InstallWebTests(unittest.TestCase):
         candidate = releases / f".stage-{tag_index}"
         candidate.mkdir()
 
-        extracted = run_block(EXTRACT_BLOCK, str(archive_path), digest, str(candidate))
-        self.assertEqual(extracted.returncode, 0, extracted.stderr)
+        extracted = run_block(EXTRACT_BLOCK, "0", digest, str(candidate), input_bytes=archive_path.read_bytes())
+        self.assertEqual(extracted.returncode, 0, extracted.stderr.decode("utf-8", errors="replace"))
 
         destination = releases / release_dirname(tag_index, digest)
         if not destination.exists():
@@ -93,8 +101,8 @@ class InstallWebTests(unittest.TestCase):
         os.utime(destination, ns=(mtime_ns, mtime_ns))
 
         pruned = run_block(PRUNE_BLOCK, str(releases), str(destination), str(retain))
-        self.assertEqual(pruned.returncode, 0, pruned.stderr)
-        return destination, int(pruned.stdout.strip())
+        self.assertEqual(pruned.returncode, 0, pruned.stderr.decode("utf-8", errors="replace"))
+        return destination, int(pruned.stdout.decode("utf-8").strip())
 
     def test_prunes_stale_web_releases_without_touching_downloads_mirror(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -139,76 +147,101 @@ class InstallWebTests(unittest.TestCase):
                 digest = make_archive(archive_path, entries)
                 candidate = root / f"stage-{label}"
                 candidate.mkdir()
-                result = run_block(EXTRACT_BLOCK, str(archive_path), digest, str(candidate))
+                result = run_block(EXTRACT_BLOCK, "0", digest, str(candidate), input_bytes=archive_path.read_bytes())
                 self.assertNotEqual(result.returncode, 0, label)
-                self.assertIn(expected_err, result.stderr)
+                self.assertIn(expected_err, result.stderr.decode("utf-8", errors="replace"))
 
-    def test_rejects_checksum_mismatch_symlinks_and_non_regular_inputs_without_blocking(self):
+    def test_rejects_checksum_mismatch_directory_tty_and_invalid_descriptors(self):
+        import pty
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             real_archive = root / "real.tar.gz"
             real_digest = make_archive(real_archive, {"web/index.html": b"<html/>"})
+            real_bytes = real_archive.read_bytes()
 
             # Checksum mismatch must fail before extracting anything.
             stage_bad_sha = root / "stage-bad-sha"
             stage_bad_sha.mkdir()
-            res_bad_sha = run_block(EXTRACT_BLOCK, str(real_archive), "0" * 64, str(stage_bad_sha))
+            res_bad_sha = run_block(EXTRACT_BLOCK, "0", "0" * 64, str(stage_bad_sha), input_bytes=real_bytes)
             self.assertEqual(res_bad_sha.returncode, 1)
-            self.assertIn("Web artifact checksum mismatch", res_bad_sha.stderr)
+            self.assertIn("Web artifact checksum mismatch", res_bad_sha.stderr.decode("utf-8", errors="replace"))
             self.assertEqual(list(stage_bad_sha.iterdir()), [])
 
-            # Symlinked artifact must be rejected via O_NOFOLLOW.
-            sym_archive = root / "sym.tar.gz"
-            os.symlink(real_archive, sym_archive)
-            stage_sym = root / "stage-sym"
-            stage_sym.mkdir()
-            res_sym = run_block(EXTRACT_BLOCK, str(sym_archive), real_digest, str(stage_sym))
-            self.assertEqual(res_sym.returncode, 2)
-            self.assertIn("must not be a symlink", res_sym.stderr)
-
-            # Symlinked parent directory must be rejected via O_DIRECTORY | O_NOFOLLOW.
+            # Directory FD passed as archive stream (as on FD 3 in install-web.sh) must be rejected.
             real_dir = root / "real-dir"
             real_dir.mkdir()
-            nested_archive = real_dir / "nested.tar.gz"
-            nested_digest = make_archive(nested_archive, {"web/index.html": b"<html/>"})
-            sym_dir = root / "sym-dir"
-            os.symlink(real_dir, sym_dir)
-            stage_sym_dir = root / "stage-sym-dir"
-            stage_sym_dir.mkdir()
-            res_sym_dir = run_block(EXTRACT_BLOCK, str(sym_dir / "nested.tar.gz"), nested_digest, str(stage_sym_dir))
-            self.assertEqual(res_sym_dir.returncode, 2)
-            self.assertIn("must be a non-symlink directory", res_sym_dir.stderr)
-
-            # Unopened FIFO must fail immediately via O_NONBLOCK + fstat(S_ISREG) instead of hanging.
-            fifo_path = root / "artifact.fifo"
-            os.mkfifo(fifo_path)
-            stage_fifo = root / "stage-fifo"
-            stage_fifo.mkdir()
-            res_fifo = run_block(EXTRACT_BLOCK, str(fifo_path), real_digest, str(stage_fifo))
-            self.assertEqual(res_fifo.returncode, 2)
-            self.assertIn("Expected regular file", res_fifo.stderr)
-
-            # Directory passed as artifact path must be rejected.
-            stage_dir_input = root / "stage-dir-input"
-            stage_dir_input.mkdir()
-            res_dir = run_block(EXTRACT_BLOCK, str(real_dir), real_digest, str(stage_dir_input))
+            stage_dir = root / "stage-dir"
+            stage_dir.mkdir()
+            dir_fd = os.open(real_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                res_dir = subprocess.run(
+                    [sys.executable, "-c", EXTRACT_BLOCK, str(dir_fd), real_digest, str(stage_dir)],
+                    input=b"",
+                    pass_fds=(dir_fd,),
+                    check=False,
+                    capture_output=True,
+                    timeout=10,
+                )
+            finally:
+                os.close(dir_fd)
             self.assertEqual(res_dir.returncode, 2)
-            self.assertIn("Expected regular file", res_dir.stderr)
+            self.assertIn("must not be a directory", res_dir.stderr.decode("utf-8", errors="replace"))
+
+            # Interactive TTY on stdin must fail fast instead of hanging waiting for EOF.
+            master_fd, slave_fd = pty.openpty()
+            try:
+                stage_tty = root / "stage-tty"
+                stage_tty.mkdir()
+                res_tty = run_block(EXTRACT_BLOCK, "0", real_digest, str(stage_tty), stdin_file=slave_fd)
+            finally:
+                os.close(slave_fd)
+                os.close(master_fd)
+            self.assertEqual(res_tty.returncode, 2)
+            self.assertIn("not a terminal", res_tty.stderr.decode("utf-8", errors="replace"))
+
+            # Invalid archive FD values fail cleanly with exit code 2.
+            stage_bad_fd = root / "stage-bad-fd"
+            stage_bad_fd.mkdir()
+            res_bad_fd = run_block(EXTRACT_BLOCK, "-1", real_digest, str(stage_bad_fd), input_bytes=b"")
+            self.assertEqual(res_bad_fd.returncode, 2)
+            self.assertIn("Invalid archive descriptor", res_bad_fd.stderr.decode("utf-8", errors="replace"))
 
             self.assertEqual(list(root.glob(".artifact.*")), [])
 
     def test_enforces_archive_size_extracted_size_and_member_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Production MAX_ARCHIVE_BYTES cap rejects an oversized sparse file without writing it out.
+            # Production MAX_ARCHIVE_BYTES cap rejects an oversized redirected sparse file without copying it.
             sparse_archive = root / "sparse.tar.gz"
             with sparse_archive.open("wb") as handle:
                 handle.truncate(64 * 1024 * 1024 + 1)
             stage_sparse = root / "stage-sparse"
             stage_sparse.mkdir()
-            res_sparse = run_block(EXTRACT_BLOCK, str(sparse_archive), "0" * 64, str(stage_sparse))
+            with sparse_archive.open("rb") as handle:
+                res_sparse = run_block(EXTRACT_BLOCK, "0", "0" * 64, str(stage_sparse), stdin_file=handle)
             self.assertEqual(res_sparse.returncode, 1)
-            self.assertIn("exceeds maximum size", res_sparse.stderr)
+            self.assertIn("exceeds maximum size", res_sparse.stderr.decode("utf-8", errors="replace"))
+
+            # Streaming pipe enforces MAX_ARCHIVE_BYTES even when fstat(pipe).st_size is 0.
+            ns = load_extract_namespace()
+            ns["MAX_ARCHIVE_BYTES"] = 32
+            read_fd, write_fd = os.pipe()
+            try:
+                os.write(write_fd, b"x" * 64)
+                os.close(write_fd)
+                write_fd = -1
+                stage_pipe = root / "stage-pipe"
+                stage_pipe.mkdir()
+                pipe_err = io.StringIO()
+                with contextlib.redirect_stderr(pipe_err), self.assertRaises(SystemExit) as pipe_exc:
+                    ns["main"]([str(read_fd), "0" * 64, str(stage_pipe)])
+                self.assertEqual(pipe_exc.exception.code, 1)
+                self.assertIn("exceeds maximum size", pipe_err.getvalue())
+            finally:
+                os.close(read_fd)
+                if write_fd >= 0:
+                    os.close(write_fd)
 
             # Extracted byte cap rejects a highly compressible payload (gzip bomb defense).
             ns = load_extract_namespace()
@@ -217,12 +250,16 @@ class InstallWebTests(unittest.TestCase):
             bomb_digest = make_archive(bomb_archive, {"web/index.html": b"\x00" * 4096})
             stage_bomb = root / "stage-bomb"
             stage_bomb.mkdir()
-            bomb_err = io.StringIO()
-            with contextlib.redirect_stderr(bomb_err), self.assertRaises(SystemExit) as bomb_exc:
-                ns["main"]([str(bomb_archive), bomb_digest, str(stage_bomb)])
-            self.assertEqual(bomb_exc.exception.code, 1)
-            self.assertIn("exceeds maximum extracted size", bomb_err.getvalue())
-            self.assertEqual(list(stage_bomb.iterdir()), [])
+            bomb_fd = os.open(bomb_archive, os.O_RDONLY)
+            try:
+                bomb_err = io.StringIO()
+                with contextlib.redirect_stderr(bomb_err), self.assertRaises(SystemExit) as bomb_exc:
+                    ns["main"]([str(bomb_fd), bomb_digest, str(stage_bomb)])
+                self.assertEqual(bomb_exc.exception.code, 1)
+                self.assertIn("exceeds maximum extracted size", bomb_err.getvalue())
+                self.assertEqual(list(stage_bomb.iterdir()), [])
+            finally:
+                os.close(bomb_fd)
 
             # Member count cap rejects archives with too many entries.
             ns = load_extract_namespace()
@@ -238,12 +275,35 @@ class InstallWebTests(unittest.TestCase):
             )
             stage_many = root / "stage-many"
             stage_many.mkdir()
-            many_err = io.StringIO()
-            with contextlib.redirect_stderr(many_err), self.assertRaises(SystemExit) as many_exc:
-                ns["main"]([str(many_archive), many_digest, str(stage_many)])
-            self.assertEqual(many_exc.exception.code, 1)
-            self.assertIn("exceeds maximum member count", many_err.getvalue())
-            self.assertEqual(list(stage_many.iterdir()), [])
+            many_fd = os.open(many_archive, os.O_RDONLY)
+            try:
+                many_err = io.StringIO()
+                with contextlib.redirect_stderr(many_err), self.assertRaises(SystemExit) as many_exc:
+                    ns["main"]([str(many_fd), many_digest, str(stage_many)])
+                self.assertEqual(many_exc.exception.code, 1)
+                self.assertIn("exceeds maximum member count", many_err.getvalue())
+                self.assertEqual(list(stage_many.iterdir()), [])
+            finally:
+                os.close(many_fd)
+
+    def test_wrapper_rejects_legacy_three_arg_and_swapped_invocations(self):
+        rev = "a" * 40
+        sha = "b" * 64
+        for args in [
+            [],
+            [rev],
+            ["/tmp/legacy.tar.gz", sha, rev],
+            [sha, rev],
+        ]:
+            res = subprocess.run(
+                ["bash", str(INSTALL_SCRIPT), *args],
+                input=b"",
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 2, args)
+            self.assertIn("with the archive on stdin", res.stderr.decode("utf-8", errors="replace"))
 
     def _prepare_shell_installer(
         self,
@@ -294,7 +354,7 @@ class InstallWebTests(unittest.TestCase):
         runuser_stub.write_text(
             "#!/usr/bin/env bash\n"
             "set -eu\n"
-            "[[ ! -e /proc/$$/fd/8 && ! -e /proc/$$/fd/9 ]]\n"
+            "[[ ! -e /proc/$$/fd/3 && ! -e /proc/$$/fd/8 && ! -e /proc/$$/fd/9 ]]\n"
             "[[ $1 == -u && $2 == windshare-network && $3 == -- ]]\n"
             f'printf "%s\\n" "$*" >> {shlex.quote(str(runuser_log))}\n',
             encoding="utf-8",
@@ -329,14 +389,19 @@ class InstallWebTests(unittest.TestCase):
             os.chmod(root, 0o755)
             os.chmod(directory, 0o755)
 
-            res1 = subprocess.run(
-                ["bash", str(script_copy), str(archive1), digest1, rev1],
-                env=env,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
+            def run_shell_install(archive_path: Path, rev: str, digest: str) -> subprocess.CompletedProcess[str]:
+                with archive_path.open("rb") as archive_stdin:
+                    return subprocess.run(
+                        ["bash", str(script_copy), rev, digest],
+                        stdin=archive_stdin,
+                        env=env,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+
+            res1 = run_shell_install(archive1, rev1, digest1)
             self.assertEqual(res1.returncode, 0, res1.stderr)
             self.assertIn(f"event=web_release_installed revision={rev1} sha256={digest1}", res1.stdout)
             self.assertTrue(runuser_log.is_file())
@@ -350,14 +415,7 @@ class InstallWebTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((root / "current/web/index.html").stat().st_mode), 0o644)
 
             lock_ino = lock_file.stat().st_ino
-            res2 = subprocess.run(
-                ["bash", str(script_copy), str(archive2), digest2, rev2],
-                env=env,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
+            res2 = run_shell_install(archive2, rev2, digest2)
             self.assertEqual(res2.returncode, 0, res2.stderr)
             self.assertEqual(lock_file.stat().st_ino, lock_ino)
             self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>v2</html>")
@@ -366,14 +424,7 @@ class InstallWebTests(unittest.TestCase):
             lock_fd = os.open(lock_file, os.O_RDWR | os.O_CLOEXEC)
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                busy = subprocess.run(
-                    ["bash", str(script_copy), str(archive3), digest3, rev3],
-                    env=env,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
+                busy = run_shell_install(archive3, rev3, digest3)
             finally:
                 os.close(lock_fd)
             self.assertEqual(busy.returncode, 75, busy.stderr)
@@ -385,14 +436,7 @@ class InstallWebTests(unittest.TestCase):
             dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             try:
                 fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                dir_busy = subprocess.run(
-                    ["bash", str(script_copy), str(archive3), digest3, rev3],
-                    env=env,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
+                dir_busy = run_shell_install(archive3, rev3, digest3)
             finally:
                 os.close(dir_fd)
             self.assertEqual(dir_busy.returncode, 75, dir_busy.stderr)
@@ -404,14 +448,7 @@ class InstallWebTests(unittest.TestCase):
             target_file.write_text("", encoding="utf-8")
             lock_file.unlink()
             os.symlink(target_file, lock_file)
-            sym_file_res = subprocess.run(
-                ["bash", str(script_copy), str(archive3), digest3, rev3],
-                env=env,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
+            sym_file_res = run_shell_install(archive3, rev3, digest3)
             self.assertEqual(sym_file_res.returncode, 1)
             self.assertIn("lock file must not be a symlink", sym_file_res.stderr)
 
@@ -419,14 +456,7 @@ class InstallWebTests(unittest.TestCase):
             target_dir = work / "target-lock-dir"
             target_dir.mkdir()
             os.symlink(target_dir, lock_dir)
-            sym_dir_res = subprocess.run(
-                ["bash", str(script_copy), str(archive3), digest3, rev3],
-                env=env,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
+            sym_dir_res = run_shell_install(archive3, rev3, digest3)
             self.assertEqual(sym_dir_res.returncode, 1)
             self.assertIn("lock directory must not be a symlink", sym_dir_res.stderr)
 
