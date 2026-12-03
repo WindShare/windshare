@@ -50,6 +50,10 @@ const RECEIVER_OUTBOUND_KINDS: ReadonlySet<MessageKind> = new Set([
   MESSAGE_KIND.turnControl,
 ])
 
+// Urgent headroom is reserved for small lane-admission and path/TURN controls
+// so an already-open P2P lane can attach immediately; peer_offer stays in
+// normal behind lane_attach (larger SDP for a speculative attempt) while
+// remaining ahead of trickle peer_candidate bursts via #hasPendingPeerHandshake.
 function classifyControlTier(kind: MessageKind): ControlTier {
   if (
     kind === MESSAGE_KIND.laneAttach ||

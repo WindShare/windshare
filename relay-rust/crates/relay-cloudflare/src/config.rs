@@ -32,7 +32,7 @@ const CONNECTION_DATA_FRAMES: u64 = 64;
 const CONNECTION_DATA_BYTES: u64 = 16 * MAX_DATA_BYTES;
 // ToReceiver carries bulk responses and file fragments on each receiver's own
 // dedicated ledger. 14 frames fills the ordinary pool left after the 2-frame
-// startup reserve inside the 16-frame byte budget (~918 KiB).
+// startup reserve inside the 16-frame byte budget (~896 KiB).
 pub const TO_RECEIVER_DELIVERY_WINDOW: Counts = Counts::new(14, 14 * MAX_DATA_BYTES);
 // Every receiver's ToSender flow shares the sender connection's ledger and
 // carries only small control/request envelopes. Sizing each flow to 8 frames

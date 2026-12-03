@@ -115,12 +115,13 @@ fn bidirectional_windows_survive_hibernation_without_sql_or_replay_credit() {
     let mut totals = [Counts::ZERO; 2];
     for batch in 0..12 {
         // Exercise a full-sized envelope on ToReceiver and the exact byte ceiling
-        // on ToSender (21 + (MAX_ENCODED_BYTES - 21) == MAX_ENCODED_BYTES) before consumption.
+        // on ToSender (MIN_ENCODED_BYTES + (MAX_ENCODED_BYTES - MIN_ENCODED_BYTES) == MAX_ENCODED_BYTES)
+        // before consumption.
         let steps = [
             [1, 1],
             [
-                OpaqueHeader::MAX_ENCODED_BYTES - 20,
-                OpaqueHeader::MAX_ENCODED_BYTES - 41,
+                MAX_OPAQUE_CIPHERTEXT_BYTES,
+                MAX_OPAQUE_CIPHERTEXT_BYTES - OpaqueHeader::MIN_ENCODED_BYTES,
             ],
         ];
         for step_sizes in steps {

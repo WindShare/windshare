@@ -28,6 +28,11 @@ const (
 	controlPriorityCount
 )
 
+// Urgent headroom is reserved for small lane-admission and path/TURN controls
+// so an already-open P2P lane can attach without queuing behind regular traffic.
+// peer_offer and peer_answer stay in normal behind lane_attach (larger SDP
+// payloads initiating a speculative attempt) while remaining ahead of trickle
+// peer_candidate bursts and shielded by hasPendingPeerHandshake.
 func classifyControlPriority(kind protocolsession.MessageKind) controlPriority {
 	switch kind {
 	case protocolsession.MessageLaneAttach,
@@ -51,7 +56,6 @@ const (
 
 type writeEntry struct {
 	class       writeClass
-	priority    controlPriority
 	kind        protocolsession.MessageKind
 	plaintext   []byte
 	frameSize   int
@@ -345,13 +349,14 @@ func (w *laneWriter) enqueue(
 		w.dataUsage.bytes += entry.frameSize
 		w.data = append(w.data, entry)
 	} else {
-		if !w.canAdmitControlLocked(entry.priority, entry.frameSize) {
+		tier := classifyControlPriority(entry.kind)
+		if !w.canAdmitControlLocked(tier, entry.frameSize) {
 			w.mu.Unlock()
 			return nil, protocolsession.MarkNotSent(protocolsession.ErrControlQueueFull)
 		}
-		w.controlUsage[entry.priority].frames++
-		w.controlUsage[entry.priority].bytes += entry.frameSize
-		w.control[entry.priority] = append(w.control[entry.priority], entry)
+		w.controlUsage[tier].frames++
+		w.controlUsage[tier].bytes += entry.frameSize
+		w.control[tier] = append(w.control[tier], entry)
 	}
 	w.mu.Unlock()
 	w.signal()
@@ -375,10 +380,11 @@ func (w *laneWriter) cancelQueuedOrLeaveInFlight(entry *writeEntry, cause error)
 				w.urgentControlBurst = 0
 			}
 		} else {
-			w.control[entry.priority] = removeWriteEntry(w.control[entry.priority], entry)
-			w.controlUsage[entry.priority].frames--
-			w.controlUsage[entry.priority].bytes -= entry.frameSize
-			if entry.priority == controlPriorityBackground && len(w.control[controlPriorityBackground]) == 0 {
+			tier := classifyControlPriority(entry.kind)
+			w.control[tier] = removeWriteEntry(w.control[tier], entry)
+			w.controlUsage[tier].frames--
+			w.controlUsage[tier].bytes -= entry.frameSize
+			if tier == controlPriorityBackground && len(w.control[controlPriorityBackground]) == 0 {
 				w.normalControlBurst = 0
 			}
 		}
@@ -697,7 +703,6 @@ func prepareWriteEntry(
 	}
 	return &writeEntry{
 		class:     class,
-		priority:  classifyControlPriority(message.Kind()),
 		kind:      message.Kind(),
 		plaintext: plaintext,
 		frameSize: frameSize,
