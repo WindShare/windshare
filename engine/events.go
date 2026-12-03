@@ -15,7 +15,6 @@ import (
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
-	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/receive"
 	"github.com/windshare/windshare/engine/internal/share"
@@ -520,27 +519,13 @@ func translateContentPath(path receive.ContentPath) ContentPath {
 }
 
 func translateReceiveWarning(code receive.FailureCode, cause error) Failure {
-	mapped, ok := classifyReceiveCode(code)
-	if !ok {
-		if f, ok := DescribeFailure(cause); ok {
-			return f
-		}
-		return Failure{Code: FailureUnexpected}
+	if mapped, ok := classifyReceiveCode(code); ok {
+		return Failure{Code: mapped}
 	}
-	if mapped == FailureSessionFailed {
-		if f, ok := describeBoundaryFailure(cause); ok && f.Code == FailureSessionFailed {
-			return f
-		}
+	if f, ok := DescribeFailure(cause); ok {
+		return f
 	}
-	return Failure{Code: mapped}
-}
-
-func describeBoundaryFailure(cause error) (Failure, bool) {
-	boundary, ok := errors.AsType[*transferfault.BoundaryError](cause)
-	if !ok || boundary == nil {
-		return Failure{}, false
-	}
-	return FailureFromFault(boundary.Fault())
+	return Failure{Code: FailureUnexpected}
 }
 
 func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {

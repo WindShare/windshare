@@ -283,6 +283,56 @@ func TestVerboseReceiverTerminationRendersOnlyActionablePeerFailures(t *testing.
 				"retained_cause_classes": diagnostics.Array(),
 			},
 		},
+		{
+			name: "non-local failure stays visible even if local_stop_reason raced with drain",
+			fields: diagnostics.Fields{
+				"local_generation":      diagnostics.Uint(2),
+				"disposition":           diagnostics.Text("fallback_allowed"),
+				"transition_provenance": diagnostics.Text("remote_operation_rejected"),
+				"local_stop_reason":     diagnostics.Text("output_admission"),
+			},
+			want: "! Peer connection attempt #2: rejected by sender.",
+		},
+		{
+			name: "remote retry renders without warning symbol",
+			fields: diagnostics.Fields{
+				"local_generation":      diagnostics.Uint(3),
+				"disposition":           diagnostics.Text("fallback_allowed"),
+				"transition_provenance": diagnostics.Text("remote_operation_retry"),
+				"local_stop_reason":     diagnostics.Text("none"),
+			},
+			want: "> Peer connection attempt #3: retry requested by sender.",
+		},
+		{
+			name: "peer shutdown failure under fallback_allowed renders specific reason over unknown",
+			fields: diagnostics.Fields{
+				"disposition":            diagnostics.Text("fallback_allowed"),
+				"transition_provenance":  diagnostics.Text("local_explicit_stop"),
+				"local_stop_reason":      diagnostics.Text("none"),
+				"retained_cause_classes": diagnostics.Array(diagnostics.Text("unknown"), diagnostics.Text("peer_shutdown")),
+			},
+			want: "! Peer connection attempt: peer shutdown failed.",
+		},
+		{
+			name: "channel drain flag without class under fallback_allowed still renders",
+			fields: diagnostics.Fields{
+				"disposition":           diagnostics.Text("fallback_allowed"),
+				"transition_provenance": diagnostics.Text("local_explicit_stop"),
+				"local_stop_reason":     diagnostics.Text("none"),
+				"channel_drain_failed":  diagnostics.Bool(true),
+			},
+			want: "! Peer connection attempt: channel drain failed.",
+		},
+		{
+			name: "future unmapped cause class falls back to readable text instead of disappearing",
+			fields: diagnostics.Fields{
+				"disposition":            diagnostics.Text("fallback_allowed"),
+				"transition_provenance":  diagnostics.Text("local_explicit_stop"),
+				"local_stop_reason":      diagnostics.Text("none"),
+				"retained_cause_classes": diagnostics.Array(diagnostics.Text("ice_failed")),
+			},
+			want: "! Peer connection attempt: ice failed.",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			record := diagnostics.New("receiver_termination", tc.fields)

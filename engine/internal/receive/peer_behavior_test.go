@@ -3,6 +3,7 @@ package receive
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -357,6 +358,65 @@ func TestPeerTerminationEmitsDiagnosticRecordWithoutUserWarning(t *testing.T) {
 		!payload.Get("peer_shutdown_failed").Bool() ||
 		payload.Get("local_stop_reason").Text() != "runtime_session_failure" {
 		t.Fatalf("receiver_termination payload = %+v, want session_unavailable + peer_shutdown_failed=true", payload)
+	}
+}
+
+type fakeTerminationObservationSource struct {
+	terminations chan v2peer.ReceiverTerminationTrace
+	diagnostics  chan v2peer.PeerDiagnosticObservation
+	closeOnce    sync.Once
+}
+
+func (s *fakeTerminationObservationSource) ReceiverTerminationObservations() <-chan v2peer.ReceiverTerminationTrace {
+	return s.terminations
+}
+
+func (s *fakeTerminationObservationSource) PeerDiagnostics() <-chan v2peer.PeerDiagnosticObservation {
+	return s.diagnostics
+}
+
+func (s *fakeTerminationObservationSource) CompleteObservations() v2peer.ReceiverObservationCompletion {
+	s.closeOnce.Do(func() {
+		close(s.terminations)
+		close(s.diagnostics)
+	})
+	return v2peer.ReceiverObservationCompletion{}
+}
+
+func TestLocalStopFlushesQueuedPeerTerminationsBeforeLatching(t *testing.T) {
+	stream, err := diagnostics.NewStream(8, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observation := newObservation(task.Control{
+		Diagnostics: stream.Sink(),
+	}, true, nil)
+	observation.session = protocolsession.ProtocolSessionID{9}
+	source := &fakeTerminationObservationSource{
+		terminations: make(chan v2peer.ReceiverTerminationTrace, 4),
+		diagnostics:  make(chan v2peer.PeerDiagnosticObservation),
+	}
+	stop := &receiverLocalStop{}
+	observation.registerReceiverFactory(source, stop)
+
+	// Buffer a termination that happened before local stop (for example the peer
+	// failure that triggers p2p-only shutdown), then immediately latch localStop.
+	source.terminations <- v2peer.ReceiverTerminationTrace{}
+	stop.record(ReceiverLocalStopOutputAdmission)
+	// Emit a subsequent termination caused after localStop latched.
+	source.terminations <- v2peer.ReceiverTerminationTrace{}
+
+	observation.complete()
+	stream.Close()
+
+	var reasons []string
+	for rec := range stream.Records() {
+		if rec.Name() == "receiver_termination" {
+			reasons = append(reasons, rec.Payload().Get("local_stop_reason").Text())
+		}
+	}
+	if len(reasons) != 2 || reasons[0] != "none" || reasons[1] != "output_admission" {
+		t.Fatalf("local_stop_reason sequence = %v, want [none output_admission]", reasons)
 	}
 }
 func TestReceiverPeerReadyDetachAndCloseJoin(t *testing.T) {

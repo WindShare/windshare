@@ -654,13 +654,6 @@ func TestTranslateReceiveWarningSessionUnsafeAndTruncation(t *testing.T) {
 			wantCode: FailureSessionFailed,
 		},
 		{
-			name:      "peer protocol with boundary error preserves session fault",
-			code:      receive.FailurePeerSessionProtocol,
-			cause:     boundaryErr,
-			wantCode:  FailureSessionFailed,
-			wantFault: sessionFault,
-		},
-		{
 			name:     "truncated diagnostics fail conservative to unexpected even with boundary error",
 			code:     receive.FailureUnexpected,
 			cause:    boundaryErr,

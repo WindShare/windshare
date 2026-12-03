@@ -252,7 +252,7 @@ func (o getObservation) registerReceiverFactory(source receiverObservationComple
 	if !o.detailed {
 		return
 	}
-	terminal := drain(source.ReceiverTerminationObservations(), func(v v2peer.ReceiverTerminationTrace) { o.peerTerminated(v, stop.snapshot()) })
+	terminal := drainWithLocalStop(source.ReceiverTerminationObservations(), stop, o.peerTerminated)
 	diagnostic := drain(source.PeerDiagnostics(), func(v v2peer.PeerDiagnosticObservation) { o.control.Diagnostics.Record(v) })
 	var completion v2peer.ReceiverObservationCompletion
 	o.register(ObservationPeerTermination, func() uint64 {
@@ -260,6 +260,54 @@ func (o getObservation) registerReceiverFactory(source receiverObservationComple
 		return completion.Terminations.Loss.CapacityDropped
 	}, terminal)
 	o.register(ObservationPeerDiagnostic, func() uint64 { return completion.Diagnostics.Loss.Total() }, diagnostic)
+}
+
+func drainWithLocalStop(
+	values <-chan v2peer.ReceiverTerminationTrace,
+	stop *receiverLocalStop,
+	emit func(v2peer.ReceiverTerminationTrace, ReceiverLocalStopReason),
+) <-chan struct{} {
+	done := make(chan struct{})
+	if values == nil {
+		close(done)
+		return done
+	}
+	flushReq := make(chan chan struct{})
+	stop.setBeforeRecord(func() {
+		ack := make(chan struct{})
+		select {
+		case flushReq <- ack:
+			<-ack
+		case <-done:
+		}
+	})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case v, ok := <-values:
+				if !ok {
+					return
+				}
+				emit(v, stop.snapshot())
+			case ack := <-flushReq:
+				for draining := true; draining; {
+					select {
+					case v, ok := <-values:
+						if !ok {
+							close(ack)
+							return
+						}
+						emit(v, stop.snapshot())
+					default:
+						draining = false
+					}
+				}
+				close(ack)
+			}
+		}
+	}()
+	return done
 }
 
 func (o getObservation) admission(decision receiverAdmissionDecision) {

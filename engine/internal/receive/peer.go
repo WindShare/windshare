@@ -352,13 +352,39 @@ func (adapter receiverPeerFactoryAdapter) CompleteObservations() v2peer.Receiver
 type receiverRuntimeCloser interface{ Close() }
 
 type receiverLocalStop struct {
-	mu     sync.Mutex
-	reason ReceiverLocalStopReason
+	recordMu     sync.Mutex
+	mu           sync.Mutex
+	reason       ReceiverLocalStopReason
+	beforeRecord func()
+}
+
+func (stop *receiverLocalStop) setBeforeRecord(fn func()) {
+	if stop == nil {
+		return
+	}
+	stop.mu.Lock()
+	stop.beforeRecord = fn
+	stop.mu.Unlock()
 }
 
 func (stop *receiverLocalStop) record(reason ReceiverLocalStopReason) {
 	if stop == nil || reason == ReceiverLocalStopNone {
 		return
+	}
+	stop.recordMu.Lock()
+	defer stop.recordMu.Unlock()
+	stop.mu.Lock()
+	if stop.reason != 0 {
+		stop.mu.Unlock()
+		return
+	}
+	before := stop.beforeRecord
+	stop.mu.Unlock()
+	if before != nil {
+		// Drain peer terminations already buffered before latching the stop
+		// reason so prior failures (such as the peer loss that triggers
+		// p2p-only shutdown) are not retroactively tagged with local_stop_reason.
+		before()
 	}
 	stop.mu.Lock()
 	if stop.reason == 0 {

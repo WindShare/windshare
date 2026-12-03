@@ -89,56 +89,97 @@ func formatReceiverTermination(record diagnostics.Record, symbols Symbols) (term
 	if disposition == "session_unavailable" {
 		return terminalcanvas.Line{}, false
 	}
+	prefix := "Peer connection attempt"
+	if generation := f.Get("local_generation").Text(); generation != "" && generation != "0" {
+		prefix += " #" + generation
+	}
 	if disposition == "session_unsafe" {
 		consequence := f.Get("consequence_provenance").Text()
-		message := "Peer connection attempt: session aborted."
+		message := prefix + ": session aborted."
 		if consequence != "" && consequence != "unbound" {
-			message = "Peer connection attempt: session aborted (" + strings.ReplaceAll(consequence, "_", " ") + ")."
+			message = prefix + ": session aborted (" + strings.ReplaceAll(consequence, "_", " ") + ")."
 		}
 		return statusLine(symbols.Warning, escapedDisplay(message), terminalcanvas.StyleWarning), true
 	}
-	// Suppress expected teardown once the transfer itself has begun stopping.
-	if localStop := f.Get("local_stop_reason").Text(); localStop != "" && localStop != "none" {
-		return terminalcanvas.Line{}, false
+	provenance := f.Get("transition_provenance").Text()
+	// Only suppress local-stop teardowns once the transfer itself has begun
+	// stopping; non-local failures (timeouts, remote rejections, signaling
+	// errors) remain visible even if diagnostic drain raced with shutdown.
+	if isReceiverLocalStopProvenance(provenance) {
+		if localStop := f.Get("local_stop_reason").Text(); localStop != "" && localStop != "none" {
+			return terminalcanvas.Line{}, false
+		}
 	}
-	reason, ok := receiverTerminationReason(f)
+	reason, warning, ok := receiverTerminationReason(f, provenance)
 	if !ok {
 		return terminalcanvas.Line{}, false
 	}
-	return statusLine(symbols.Warning, escapedDisplay("Peer connection attempt: "+reason), terminalcanvas.StyleWarning), true
+	symbol, style := symbols.Path, terminalcanvas.StyleMuted
+	if warning {
+		symbol, style = symbols.Warning, terminalcanvas.StyleWarning
+	}
+	return statusLine(symbol, escapedDisplay(prefix+": "+reason), style), true
 }
 
-func receiverTerminationReason(f diagnostics.Value) (string, bool) {
-	provenance := f.Get("transition_provenance").Text()
-	if provenance == "runtime_stopping" {
-		return "", false
-	}
+func isReceiverLocalStopProvenance(provenance string) bool {
+	return provenance == "local_explicit_stop" || provenance == "local_context_ended"
+}
+
+func receiverTerminationReason(f diagnostics.Value, provenance string) (string, bool, bool) {
 	switch provenance {
+	case "runtime_stopping":
+		return "", false, false
 	case "local_negotiation_timeout":
-		return "negotiation timed out.", true
+		return "negotiation timed out.", true, true
 	case "local_admission_timeout":
-		return "admission timed out.", true
+		return "admission timed out.", true, true
 	case "remote_operation_rejected":
-		return "rejected by sender.", true
+		return "rejected by sender.", true, true
 	case "remote_operation_retry":
-		return "retry requested by sender.", true
+		return "retry requested by sender.", false, true
 	case "remote_unknown_control", "remote_control_malformed":
-		return "invalid signaling control.", true
+		return "invalid signaling control.", true, true
 	case "local_operation_contract", "signaling_adapter_contract":
-		return "signaling failed.", true
+		return "signaling failed.", true, true
 	case "local_negotiation_failure":
-		if reason, ok := receiverCauseClassReason(f.Get("retained_cause_classes")); ok {
-			return reason, true
+		if reason, ok := receiverFailureDetail(f); ok {
+			return reason, true, true
 		}
-		return "negotiation failed.", true
+		return "negotiation failed.", true, true
+	case "", "unbound", "local_explicit_stop", "local_context_ended":
+		if reason, ok := receiverFailureDetail(f); ok {
+			return reason, true, true
+		}
+		return "", false, false
+	default:
+		if reason, ok := receiverFailureDetail(f); ok {
+			return reason, true, true
+		}
+		return strings.ReplaceAll(provenance, "_", " ") + ".", true, true
 	}
-	return receiverCauseClassReason(f.Get("retained_cause_classes"))
+}
+
+func receiverFailureDetail(f diagnostics.Value) (string, bool) {
+	if reason, ok := receiverCauseClassReason(f.Get("retained_cause_classes")); ok {
+		return reason, true
+	}
+	if f.Get("peer_shutdown_failed").Bool() {
+		return "peer shutdown failed.", true
+	}
+	if f.Get("channel_drain_failed").Bool() {
+		return "channel drain failed.", true
+	}
+	return "", false
 }
 
 func receiverCauseClassReason(classes diagnostics.Value) (string, bool) {
 	hasUnknown := false
+	firstUnmapped := ""
 	for _, element := range classes.Elements() {
-		switch element.Text() {
+		class := element.Text()
+		switch class {
+		case "", "runtime_closed":
+			continue
 		case "channel_admission":
 			return "channel admission failed.", true
 		case "negotiation_timeout":
@@ -159,9 +200,20 @@ func receiverCauseClassReason(classes diagnostics.Value) (string, bool) {
 			return "negotiation failed.", true
 		case "operation_missing":
 			return "signaling ended unexpectedly.", true
+		case "peer_shutdown":
+			return "peer shutdown failed.", true
+		case "channel_drain":
+			return "channel drain failed.", true
 		case "unknown":
 			hasUnknown = true
+		default:
+			if firstUnmapped == "" {
+				firstUnmapped = class
+			}
 		}
+	}
+	if firstUnmapped != "" {
+		return strings.ReplaceAll(firstUnmapped, "_", " ") + ".", true
 	}
 	if hasUnknown {
 		return "failed.", true
