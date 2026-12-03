@@ -633,6 +633,148 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		}
 	})
 
+	t.Run("ignores ambient CDPATH on relative --dir and preserves 0755 permissions under strict umask", func(t *testing.T) {
+		workDir := t.TempDir()
+		decoyRoot := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(decoyRoot, "relbin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		posixDecoyOut, err := exec.Command(shell, "-c", `CDPATH='' cd -- "$1" && pwd -P`, "_", filepath.ToSlash(decoyRoot)).Output()
+		if err != nil {
+			t.Fatalf("resolve POSIX decoy root: %v", err)
+		}
+		cdpath := strings.TrimSpace(string(posixDecoyOut)) + ":."
+
+		ctx, cancel := context.WithTimeout(context.Background(), installerTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, shell, "-c", `umask 0077; "$1" --dir relbin --base-url "$2" --version "$3"`,
+			"_", script, server.URL+"/download", version)
+		cmd.Dir = workDir
+		cmd.Env = baseEnv(t.TempDir(),
+			"WINDSHARE_OS=darwin",
+			"WINDSHARE_ARCH=arm64",
+			"WINDSHARE_NO_MODIFY_PATH=1",
+			"CDPATH="+cdpath,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("relative --dir install with CDPATH failed: %v\n%s", err, out)
+		}
+		installedPath := filepath.Join(workDir, "relbin", "wind")
+		assertInstallerFile(t, installedPath, wantBinary)
+		if _, err := os.Stat(filepath.Join(decoyRoot, "relbin", "wind")); !os.IsNotExist(err) {
+			t.Fatalf("CDPATH hijacked installation into decoy directory (err=%v)", err)
+		}
+		entries, err := os.ReadDir(filepath.Join(workDir, "relbin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "wind" {
+			t.Fatalf("unexpected files left in install dir: %v", entries)
+		}
+		if runtime.GOOS != "windows" {
+			info, err := os.Stat(installedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotMode := info.Mode().Perm(); gotMode != 0o755 {
+				t.Fatalf("installed binary mode = %04o, want 0755", gotMode)
+			}
+		}
+	})
+
+	t.Run("normalizes trailing slash in HOME and falls back to root profile_parent", func(t *testing.T) {
+		t.Run("trailing slash HOME", func(t *testing.T) {
+			home := t.TempDir()
+			env := baseEnv(home, "WINDSHARE_OS=darwin", "WINDSHARE_ARCH=arm64", "SHELL=/bin/zsh")
+			for i, entry := range env {
+				if strings.HasPrefix(entry, "HOME=") {
+					env[i] = entry + "/"
+				}
+			}
+			out, err := runScript(script, env, "--base-url", server.URL+"/download", "--version", version)
+			if err != nil {
+				t.Fatalf("trailing-slash HOME install failed: %v\n%s", err, out)
+			}
+			assertInstallerFile(t, filepath.Join(home, ".local", "bin", "wind"), wantBinary)
+			assertInstallerFile(t, filepath.Join(home, ".zshrc"), "export PATH=\"$HOME/.local/bin:$PATH\"\n")
+			if strings.Contains(out, "//.local/bin") {
+				t.Fatalf("unexpected double slash in output:\n%s", out)
+			}
+		})
+
+		// Exercise HOME=/ and ZDOTDIR=/ without touching the host root filesystem by
+		// intercepting root/empty mkdir targets through a test-local mkdir shim.
+		realMkdirOut, err := exec.Command(shell, "-c", "command -v mkdir").Output()
+		if err != nil {
+			t.Fatalf("locate mkdir in POSIX shell: %v", err)
+		}
+		realMkdir := strings.TrimSpace(string(realMkdirOut))
+		shimDir := t.TempDir()
+		shimScript := "#!/usr/bin/env sh\n" +
+			"for arg in \"$@\"; do last=\"$arg\"; done\n" +
+			"if [ \"$last\" = \"/\" ] || [ -z \"$last\" ] || [ \"$last\" = \"/.local/bin\" ] || [ \"$last\" = \"//.local/bin\" ]; then\n" +
+			"  printf '%s\\n' \"$last\" >> \"$MKDIR_LOG\"\n" +
+			"  exit 1\n" +
+			"fi\n" +
+			"exec \"" + realMkdir + "\" \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(shimDir, "mkdir"), []byte(shimScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		posixShimOut, err := exec.Command(shell, "-c", `CDPATH='' cd -- "$1" && pwd -P`, "_", filepath.ToSlash(shimDir)).Output()
+		if err != nil {
+			t.Fatalf("resolve POSIX shim dir: %v", err)
+		}
+		posixShimDir := strings.TrimSpace(string(posixShimOut))
+
+		t.Run("root ZDOTDIR profile_parent", func(t *testing.T) {
+			logFile := filepath.Join(shimDir, "mkdir.log")
+			dest := t.TempDir()
+			ctx, cancel := context.WithTimeout(context.Background(), installerTimeout)
+			defer cancel()
+			// Set HOME=/ inside the POSIX shell so Git for Windows sh.exe does not
+			// synthesize `//bin` (a slow UNC lookup) into PATH during startup.
+			cmd := exec.CommandContext(ctx, shell, "-c", `HOME=/ ZDOTDIR=/ PATH="$1:$PATH" "$2" --dir "$3" --base-url "$4" --version "$5"`,
+				"_", posixShimDir, script, filepath.ToSlash(dest), server.URL+"/download", version)
+			cmd.Env = baseEnv(t.TempDir(),
+				"SHELL=/bin/zsh",
+				"WINDSHARE_OS=darwin",
+				"WINDSHARE_ARCH=arm64",
+				"MKDIR_LOG="+filepath.ToSlash(logFile),
+			)
+			rootProfileOut, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("ZDOTDIR=/ install should degrade gracefully to PATH hint: %v\n%s", err, rootProfileOut)
+			}
+			assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
+			if !strings.Contains(string(rootProfileOut), "could not create /; skipping PATH update") {
+				t.Fatalf("expected profile_parent fallback to '/', got:\n%s", rootProfileOut)
+			}
+		})
+
+		t.Run("root HOME default install dir", func(t *testing.T) {
+			homeLog := filepath.Join(shimDir, "home-mkdir.log")
+			ctx, cancel := context.WithTimeout(context.Background(), installerTimeout)
+			defer cancel()
+			cmdHome := exec.CommandContext(ctx, shell, "-c", `HOME=/ PATH="$1:$PATH" "$2" --base-url "$3" --version "$4"`,
+				"_", posixShimDir, script, server.URL+"/download", version)
+			cmdHome.Env = baseEnv(t.TempDir(),
+				"WINDSHARE_OS=darwin",
+				"WINDSHARE_ARCH=arm64",
+				"WINDSHARE_NO_MODIFY_PATH=1",
+				"MKDIR_LOG="+filepath.ToSlash(homeLog),
+			)
+			_, _ = cmdHome.CombinedOutput()
+			loggedBytes, err := os.ReadFile(homeLog)
+			if err != nil {
+				t.Fatalf("expected HOME=/ mkdir interception log: %v", err)
+			}
+			if got := strings.TrimSpace(string(loggedBytes)); got != "/.local/bin" {
+				t.Fatalf("HOME=/ default install dir passed to mkdir = %q, want %q", got, "/.local/bin")
+			}
+		})
+	})
+
 	t.Run("rejects malformed version, leading zeroes, invalid opt-out, and unsupported platform", func(t *testing.T) {
 		dest := t.TempDir()
 		for _, bad := range []string{"../v0.2.1", "v01.2.1", "v0.02.1", "v0.2.01", "v1.2.3:4", "v1:2.3.4", "v1.2.3.4"} {

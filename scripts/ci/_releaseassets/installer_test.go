@@ -36,6 +36,63 @@ func TestInstallersSourceAuthority(t *testing.T) {
 	}
 }
 
+func TestPOSIXInstallerIgnoresCDPATH(t *testing.T) {
+	repository, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var posix installerPlatform
+	found := false
+	for _, platform := range availableInstallerPlatforms(t) {
+		if !platform.powershell {
+			posix = platform
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Skip("POSIX bash unavailable on this host")
+	}
+
+	root := t.TempDir()
+	source := filepath.Join(root, "bundle")
+	decoy := filepath.Join(root, "decoy")
+	content, err := os.ReadFile(filepath.Join(repository, filepath.FromSlash(posix.script)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeInstallerFixture(t, source, posix.script, string(content))
+	writeInstallerFixture(t, source, posix.binary, "EXPECTED_BUNDLE_BINARY")
+	// Plant matching relative paths under CDPATH to catch both directory hijacking
+	// and POSIX `cd` stdout newline corruption.
+	if err := os.MkdirAll(filepath.Join(decoy, "scripts", "install"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(decoy, "relbin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeInstallerFixture(t, decoy, posix.binary, "DECOY_BINARY")
+	posixDecoyOut, err := exec.Command(posix.shell, "-c", `CDPATH='' cd -- "$1" && pwd -P`, "_", filepath.ToSlash(decoy)).Output()
+	if err != nil {
+		t.Fatalf("resolve POSIX decoy root: %v", err)
+	}
+	cdpath := strings.TrimSpace(string(posixDecoyOut)) + ":."
+
+	ctx, cancel := context.WithTimeout(context.Background(), installerTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, posix.shell, posix.script, "relbin")
+	cmd.Dir = source
+	cmd.Env = append(buildEnvironment(runtime.GOOS, runtime.GOARCH), "CDPATH="+cdpath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("relative install.sh with CDPATH failed: %v\n%s", err, out)
+	}
+	assertInstallerFile(t, filepath.Join(source, "relbin", posix.binary), "EXPECTED_BUNDLE_BINARY")
+	if _, err := os.Stat(filepath.Join(decoy, "relbin", posix.binary)); !os.IsNotExist(err) {
+		t.Fatalf("CDPATH hijacked install.sh destination into decoy directory (err=%v)", err)
+	}
+}
+
 func testInstallerFixture(t *testing.T, repository string, platform installerPlatform, scenario, root string) {
 	t.Helper()
 	source := filepath.Join(root, "distribution with spaces")

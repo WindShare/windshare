@@ -1,6 +1,9 @@
 #!/usr/bin/env sh
 # Download, verify, and install a published WindShare CLI (`wind`) release archive.
 set -eu
+# Ignore interactive CDPATH search rules so relative `cd` calls stay anchored to
+# the working directory and never print matched paths into command substitutions.
+unset CDPATH
 
 # Hosted frontend mirrors stamp DEFAULT_DOWNLOAD_BASE so installs resolve
 # /latest and archives from that mirror without contacting GitHub; the
@@ -80,7 +83,7 @@ esac
 
 if [ -z "$INSTALL_DIR" ]; then
   [ -n "${HOME:-}" ] || fail "HOME is not set; pass --dir <directory>"
-  INSTALL_DIR="${HOME}/.local/bin"
+  INSTALL_DIR="${HOME%/}/.local/bin"
 fi
 
 command -v curl >/dev/null 2>&1 || fail "curl is required"
@@ -299,9 +302,12 @@ while [ "$REQUESTED_INSTALL_DIR" != "/" ] && [ "${REQUESTED_INSTALL_DIR%/}" != "
 done
 mkdir -p -- "$INSTALL_DIR"
 INSTALL_DIR="$(cd -- "$INSTALL_DIR" && pwd -P)"
-STAGED_TARGET="${INSTALL_DIR}/.wind.tmp.$$"
-install -m 0755 -- "$BINARY" "$STAGED_TARGET"
-mv -f -- "$STAGED_TARGET" "$INSTALL_DIR/wind"
+# Write into the mktemp-allocated file instead of re-creating via `install` so
+# unique O_EXCL ownership is preserved through atomic replacement.
+STAGED_TARGET="$(mktemp "${INSTALL_DIR%/}/.wind.tmp.XXXXXXXX")"
+cp -- "$BINARY" "$STAGED_TARGET"
+chmod 0755 -- "$STAGED_TARGET"
+mv -f -- "$STAGED_TARGET" "${INSTALL_DIR%/}/wind"
 STAGED_TARGET=""
 
 path_contains() {
@@ -449,6 +455,7 @@ configure_path() {
     return 0
   fi
   profile_parent="${PROFILE_FILE%/*}"
+  [ -n "$profile_parent" ] || profile_parent="/"
   if ! mkdir -p -- "$profile_parent" 2>/dev/null; then
     printf 'get-wind: warning: could not create %s; skipping PATH update\n' "$profile_parent" >&2
     print_path_hint "$dir"
@@ -473,7 +480,7 @@ configure_path() {
   printf 'Restart your terminal or run:\n  %s\n' "$ACTIVATE_CMD"
 }
 
-printf 'Installed %s/wind (%s, %s/%s).\n' "$INSTALL_DIR" "$VERSION" "$OS" "$ARCH"
+printf 'Installed %s/wind (%s, %s/%s).\n' "${INSTALL_DIR%/}" "$VERSION" "$OS" "$ARCH"
 if ! path_contains "$INSTALL_DIR" && ! path_contains "$REQUESTED_INSTALL_DIR"; then
   configure_path "$INSTALL_DIR"
 fi
