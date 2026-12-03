@@ -25,7 +25,7 @@ impl<O: Observer> Runtime<O> {
             // The kernel owns both routing and occupancy, including after hibernation.
             // No host credit counter or independently restored scheduler can refund debt.
             let offer = self.relay.delivery_flows().find_map(|flow| {
-                let regular = self.relay.delivery_regular_capacity(flow.destination());
+                let regular = self.relay.delivery_regular_capacity(flow.destination())?;
                 let target = config::delivery_window(flow.direction(), regular);
                 self.relay
                     .delivery_window(flow, target)

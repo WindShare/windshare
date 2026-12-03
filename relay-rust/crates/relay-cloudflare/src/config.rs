@@ -41,7 +41,8 @@ pub const TO_RECEIVER_DELIVERY_WINDOW: Counts = Counts::new(14, 14 * MAX_DATA_BY
 // the sender byte pool free for settling churn.
 pub const TO_SENDER_DELIVERY_WINDOW: Counts = Counts::new(8, MAX_DATA_BYTES);
 const _: () = assert!(
-    TO_SENDER_DELIVERY_WINDOW.frames > 0
+    MAX_RECEIVERS > 0
+        && TO_SENDER_DELIVERY_WINDOW.frames > 0
         && TO_SENDER_DELIVERY_WINDOW.encoded_bytes >= MAX_DATA_BYTES
         && TO_RECEIVER_DELIVERY_WINDOW.frames > 0
         && TO_RECEIVER_DELIVERY_WINDOW.encoded_bytes >= MAX_DATA_BYTES
@@ -147,17 +148,14 @@ pub const fn budget() -> AttachmentBudget {
         .expect("bounded binary attachment")
 }
 
-pub const fn delivery_window(direction: Direction, regular_capacity: Option<Counts>) -> Counts {
+pub const fn delivery_window(direction: Direction, regular_capacity: Counts) -> Counts {
     match direction {
         Direction::ToReceiver => TO_RECEIVER_DELIVERY_WINDOW,
         Direction::ToSender => {
-            let Some(regular) = regular_capacity else {
-                return TO_SENDER_DELIVERY_WINDOW;
-            };
             // Preserve equal access across all MAX_RECEIVERS business slots even
             // when a sender declares a smaller receive bound than the host cap,
             // while retaining at least one max-sized frame of byte headroom.
-            let fair_frames = regular.frames / MAX_RECEIVERS;
+            let fair_frames = regular_capacity.frames / MAX_RECEIVERS;
             let frames = if fair_frames < TO_SENDER_DELIVERY_WINDOW.frames {
                 if fair_frames > 0 { fair_frames } else { 1 }
             } else {

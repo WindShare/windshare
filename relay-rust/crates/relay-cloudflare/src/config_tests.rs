@@ -48,20 +48,44 @@ fn alarms_only_move_earlier_and_profile_fits_binary_attachments() {
     budget()
         .check(limits().retained_flows_per_connection)
         .unwrap();
+}
+
+#[test]
+fn delivery_window_clamps_to_sender_fair_share_across_boundaries() {
     let full_regular = Counts::new(
         CONNECTION_DATA_FRAMES - STARTUP_RESERVE_FRAMES,
         CONNECTION_DATA_BYTES - STARTUP_RESERVE_FRAMES * MAX_DATA_BYTES,
     );
-    let to_receiver = delivery_window(Direction::ToReceiver, Some(full_regular));
-    let to_sender = delivery_window(Direction::ToSender, Some(full_regular));
+    let to_receiver = delivery_window(Direction::ToReceiver, full_regular);
+    let to_sender = delivery_window(Direction::ToSender, full_regular);
     assert_eq!(to_receiver, TO_RECEIVER_DELIVERY_WINDOW);
     assert_eq!(to_sender, TO_SENDER_DELIVERY_WINDOW);
-    assert_eq!(
-        delivery_window(
-            Direction::ToSender,
-            Some(Counts::new(14, 14 * MAX_DATA_BYTES))
-        ),
-        Counts::new(2, MAX_DATA_BYTES)
-    );
     assert!(to_receiver.frames > to_sender.frames);
+    assert_eq!(
+        delivery_window(Direction::ToReceiver, Counts::new(1, MAX_DATA_BYTES)),
+        TO_RECEIVER_DELIVERY_WINDOW
+    );
+
+    let cap_threshold = TO_SENDER_DELIVERY_WINDOW.frames * MAX_RECEIVERS;
+    for (regular_frames, expected_frames) in [
+        (0, 1),
+        (1, 1),
+        (MAX_RECEIVERS - 1, 1),
+        (MAX_RECEIVERS, 1),
+        (2 * MAX_RECEIVERS - 1, 1),
+        (2 * MAX_RECEIVERS, 2),
+        (cap_threshold - 1, TO_SENDER_DELIVERY_WINDOW.frames - 1),
+        (cap_threshold, TO_SENDER_DELIVERY_WINDOW.frames),
+        (
+            cap_threshold + MAX_RECEIVERS,
+            TO_SENDER_DELIVERY_WINDOW.frames,
+        ),
+    ] {
+        let regular = Counts::new(regular_frames, regular_frames * MAX_DATA_BYTES);
+        assert_eq!(
+            delivery_window(Direction::ToSender, regular),
+            Counts::new(expected_frames, TO_SENDER_DELIVERY_WINDOW.encoded_bytes),
+            "regular_frames={regular_frames}"
+        );
+    }
 }
