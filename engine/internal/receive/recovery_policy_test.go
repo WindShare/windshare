@@ -553,6 +553,7 @@ func TestRetryAfterAuthenticatedOperationKeepsDescriptorAuthRetryable(t *testing
 		completed.FailureClass != task.FailureNetwork ||
 		completed.Value.Recovery.Reason != RecoveryTransferFailure ||
 		!completed.Value.Recovery.Retryable() ||
+		errors.Is(completed.Err, relayset.ErrReceiverDescriptorAuthentication) ||
 		(errors.As(completed.Err, &typed) && typed.Code == FailureCapabilityInvalid) {
 		t.Fatalf("retry after auth completed=%+v typed=%+v attempts=%d prompts=%d closes=%d",
 			completed, typed, attempts, prompts, authority.closes)

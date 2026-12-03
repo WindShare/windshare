@@ -52,7 +52,7 @@ func TestFailedRelayRecoveryRemainsAWarningWhenRedirected(t *testing.T) {
 		Failure: &failure,
 	}
 	harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
-	harness.renderer.RenderRelayRecovery(event)
+	harness.renderer.RenderRelayRecovery(event, false)
 	if output := harness.buffer.String(); !strings.Contains(output, "Relay recovery attempt 2 failed") {
 		t.Fatalf("redirected recovery warning = %q", output)
 	}
@@ -261,7 +261,7 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingSetup})
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionPendingAttribution})
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true})
-		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1}, true)
 		// Slower startup sibling (Generation == 0) after eu connected stays deduplicated.
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionPendingSetup})
 		// Connected relay recovery (Generation > 0) renders once for the new recovery episode.
@@ -281,8 +281,8 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 
 	t.Run("default mode deduplicates shared recovery wait across two connected relays", func(t *testing.T) {
 		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
-		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
-		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1}, true)
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1}, true)
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
 
@@ -294,11 +294,11 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 
 	t.Run("default mode reports staggered recovery waits for relays that stayed connected", func(t *testing.T) {
 		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
-		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
-		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1}, true)
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1}, true)
 		// eu drops, waits on account refresh, and recovers while cn stays connected.
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
-		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 2, State: engine.RelayRecoverySucceeded, Generation: 2})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 2, State: engine.RelayRecoverySucceeded, Generation: 2}, true)
 		// Later, cn disconnects for the first time and hits the same shared state; it must not be swallowed.
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
 
@@ -311,7 +311,7 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 	t.Run("unconnected startup sibling changing shared state does not clobber connected recovery wait", func(t *testing.T) {
 		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionPendingSetup})
-		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1}, true)
 		// Unconnected cn emits a different shared state during startup.
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionTemporaryFailure})
 		// Connected eu later drops and hits that same shared state; its recovery wait must still render.
@@ -327,7 +327,7 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 		deniedFailure := engine.Failure{Code: engine.FailureRelayAccessDenied}
 		for _, startupFirst := range []bool{true, false} {
 			harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
-			harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+			harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1}, true)
 			if startupFirst {
 				harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 1, Generation: 0, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
 				harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionDenied, Terminal: true, Failure: &deniedFailure})
@@ -346,11 +346,11 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 	t.Run("initial sibling connect does not reset active recovery wait deduplication", func(t *testing.T) {
 		us := engine.RelayOrigin{Scheme: "wss", Host: "us1.example", Port: 443}
 		harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
-		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
-		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: eu, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1}, true)
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: cn, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1}, true)
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: eu, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
 		// A third relay finishing its initial connection (Generation == 1, Resume == false) must not clear recovery dedup.
-		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: us, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1})
+		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{Origin: us, Attempt: 1, State: engine.RelayRecoverySucceeded, Generation: 1}, true)
 		harness.renderer.RenderRelayAuthorization(engine.RelayAuthorization{Origin: cn, Attempt: 2, Generation: 1, State: serviceauthority.AdmissionExpired})
 
 		out := harness.buffer.String()
@@ -396,4 +396,51 @@ func TestRendererAuthorizationVisibilityAndDeduplication(t *testing.T) {
 			t.Fatalf("verbose output omitted expected cn1 lines: %q", out)
 		}
 	})
+}
+
+func TestReceiverPreSessionTerminalRelayWarningStaysQuietInDefaultMode(t *testing.T) {
+	t.Parallel()
+	origin := engine.RelayOrigin{Scheme: "wss", Host: "relay.example", Port: 443}
+	sessionFailed := engine.Failure{Code: engine.FailureSessionFailed}
+	preSession := engine.RelayRecovery{
+		Origin:   origin,
+		Attempt:  1,
+		State:    engine.RelayRecoveryFailed,
+		Terminal: true,
+		Failure:  &sessionFailed,
+	}
+
+	quietReceiver := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+	quietReceiver.renderer.RenderRelayRecovery(preSession, false)
+	if out := quietReceiver.buffer.String(); out != "" {
+		t.Fatalf("default receiver pre-session terminal warning = %q, want empty", out)
+	}
+
+	verboseReceiver := newRenderHarness(t, terminalcanvas.Capabilities{}, true)
+	verboseReceiver.renderer.RenderRelayRecovery(preSession, false)
+	if out := verboseReceiver.buffer.String(); !strings.Contains(out, "Relay recovery needs attention: relay.example:443.") {
+		t.Fatalf("verbose receiver pre-session terminal warning = %q, want attention line", out)
+	}
+
+	postConnect := preSession
+	postConnect.Generation = 1
+	postConnectHarness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+	postConnectHarness.renderer.RenderRelayRecovery(postConnect, false)
+	if out := postConnectHarness.buffer.String(); !strings.Contains(out, "Relay recovery needs attention: relay.example:443.") {
+		t.Fatalf("post-connect receiver terminal warning = %q, want attention line", out)
+	}
+
+	activeSession := preSession
+	activeSession.ProtocolSessionID = [16]byte{1}
+	activeSessionHarness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+	activeSessionHarness.renderer.RenderRelayRecovery(activeSession, false)
+	if out := activeSessionHarness.buffer.String(); !strings.Contains(out, "Relay recovery needs attention: relay.example:443.") {
+		t.Fatalf("active-session receiver terminal warning = %q, want attention line", out)
+	}
+
+	senderHarness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+	senderHarness.renderer.RenderRelayRecovery(preSession, true)
+	if out := senderHarness.buffer.String(); !strings.Contains(out, "Relay recovery needs attention: relay.example:443.") {
+		t.Fatalf("sender startup terminal warning = %q, want attention line", out)
+	}
 }

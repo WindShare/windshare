@@ -2,7 +2,7 @@ import type { SingleFileDownloadOutcome } from '../../application/receive/contra
 import { ReplacementFileNotFoundError } from '../../application/browser-share/source-replacement'
 import { ReceiveBlockedError, SaveUnavailableError } from '../../application/receive/single-file'
 import { CryptoError } from '../../crypto/errors'
-import { isDescriptorAuthenticationFailure, isRelayAccessDenied } from '../../receiver/recovery-failure'
+import { InitialDescriptorAuthenticationError, isRelayAccessDenied } from '../../receiver/recovery-failure'
 import { FSARestoreTargetMissingError } from '../../output/model'
 import { catalogCapacityReason, isPermissionDeniedError, isSourceInvalidatedError } from '../../transfer/fault'
 import type { ReceiverFailure } from '../model'
@@ -90,7 +90,7 @@ export function outcomeFailure(
 
 export function joinFailure(error: unknown, detail: string): ReceiverFailure {
   if (isRelayAccessDenied(error)) return Object.freeze({ kind: 'relayAccessDenied', detail })
-  if (isDescriptorAuthenticationFailure(error)) return Object.freeze({ kind: 'invalidLink', detail })
+  if (error instanceof InitialDescriptorAuthenticationError) return Object.freeze({ kind: 'invalidLink', detail })
   if (!(error instanceof CryptoError)) return Object.freeze({ kind: 'open', detail })
   switch (error.code) {
     case 'malformed-key':

@@ -469,6 +469,7 @@ func TestReceiverRecoveryRequiresInitialDescriptorAuthFromEveryResolvedRoute(t *
 		resolveErr        error
 		alternateFailures []error
 		authenticated     bool
+		rejoin            bool
 		replace           bool
 		wantAggregate     bool
 	}{
@@ -481,6 +482,7 @@ func TestReceiverRecoveryRequiresInitialDescriptorAuthFromEveryResolvedRoute(t *
 		{name: "another route has non-auth malformed descriptor", additional: []string{alternate}, alternateFailures: []error{ErrReceiverAuthentication}},
 		{name: "incomplete alias discovery", additional: []string{alternate}, resolveErr: unresolved, alternateFailures: []error{descriptorAuthErr}},
 		{name: "already authenticated recovery never reports initial mismatch", authenticated: true},
+		{name: "rejoin for proven operation never reports initial mismatch", rejoin: true},
 		{name: "session replacement never reports initial mismatch", replace: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -515,9 +517,12 @@ func TestReceiverRecoveryRequiresInitialDescriptorAuthFromEveryResolvedRoute(t *
 				return nil, descriptorAuthErr
 			}
 			var set *Receiver
-			if test.replace {
+			switch {
+			case test.replace:
 				set, err = recovery.Replace(t.Context(), config)
-			} else {
+			case test.rejoin:
+				set, err = recovery.Rejoin(t.Context(), config)
+			default:
 				set, err = recovery.Join(t.Context(), config)
 			}
 			if set != nil || err == nil || errors.Is(err, ErrReceiverDescriptorAuthentication) != test.wantAggregate {

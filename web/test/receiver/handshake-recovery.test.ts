@@ -6,7 +6,12 @@ import { BrowserSessionFactory } from '../../src/receiver/session-factory'
 import { ReceiverReconnectSupervisor } from '../../src/receiver/supervisor'
 import { systemReconnectClock } from '../../src/receiver/recovery-clock'
 import type { ReceiverConnectionSnapshot } from '../../src/receiver/connection-state'
-import { isTerminalRecoveryFailure, recoveryBandwidthWait } from '../../src/receiver/recovery-failure'
+import {
+  InitialDescriptorAuthenticationError,
+  isDescriptorAuthenticationFailure,
+  isTerminalRecoveryFailure,
+  recoveryBandwidthWait,
+} from '../../src/receiver/recovery-failure'
 import { SessionHandshakeTimeoutError } from '../../src/session/runtime-types'
 import { SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS } from '../../src/session/runtime'
 import * as relayReceiver from '../../src/transport/relay/receiver'
@@ -355,5 +360,69 @@ describe('production browser handshake recovery', () => {
       expect(isTerminalRecoveryFailure(error)).toBe(true)
       expect(channels[0]!.state).toBe('closed')
     } finally { factory.close() }
+  })
+
+  it('promotes unproven initial descriptor auth failure but keeps later waves non-capability errors once a descriptor authenticated', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+    const { capability, descriptorObject } = await shareFixture()
+    const corrupted = descriptorObject.slice()
+    // Flip a byte inside the ciphertext/tag region (past the 8B header + 12B nonce)
+    // so envelope parsing succeeds and AES-GCM authentication fails.
+    corrupted[24] = corrupted[24]! ^ 0xff
+
+    const unprovenDial = vi.spyOn(relayReceiver, 'dialRelayReceiver').mockImplementation(async () => ({
+      endpoint: {} as RelayReceiverConnection['endpoint'],
+      relaySessionId: new Uint8Array(8),
+      descriptorObject: corrupted,
+      channel: new HandshakeChannel('silent'),
+      close: async () => undefined,
+    }))
+    const unprovenErr: unknown = await joinBrowserRelays(
+      ['relay-a', 'relay-b'], capability, new AbortController().signal,
+    ).catch((cause: unknown) => cause)
+    expect(unprovenDial).toHaveBeenCalledTimes(2)
+    expect(unprovenErr).toBeInstanceOf(InitialDescriptorAuthenticationError)
+    expect(isDescriptorAuthenticationFailure((unprovenErr as Error).cause)).toBe(true)
+    unprovenDial.mockRestore()
+
+    let attempt = 0
+    const wave0Closed = deferred<void>()
+    vi.spyOn(relayReceiver, 'dialRelayReceiver').mockImplementation(async () => {
+      attempt += 1
+      const channel = new HandshakeChannel('silent')
+      if (attempt === 1) {
+        // Wave 0 authenticates the descriptor, then the handshake drops transiently.
+        void channel.helloSent.promise.then(() => { channel.disconnect() })
+        return {
+          endpoint: {} as RelayReceiverConnection['endpoint'],
+          relaySessionId: new Uint8Array(8),
+          descriptorObject,
+          channel,
+          close: async () => { await channel.close(); wave0Closed.resolve() },
+        }
+      }
+      // Wave 1 serves a corrupted descriptor after the key was already proven.
+      return {
+        endpoint: {} as RelayReceiverConnection['endpoint'],
+        relaySessionId: new Uint8Array(8),
+        descriptorObject: corrupted,
+        channel,
+        close: () => channel.close(),
+      }
+    })
+    const outcome = joinBrowserRelays(['relay-a'], capability, new AbortController().signal, undefined, {
+      clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    )
+    await wave0Closed.promise
+    await vi.advanceTimersByTimeAsync(500)
+    const provenErr = await outcome
+    expect(attempt).toBe(2)
+    expect(provenErr).not.toBeInstanceOf(InitialDescriptorAuthenticationError)
+    expect(isDescriptorAuthenticationFailure(provenErr)).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
   })
 })

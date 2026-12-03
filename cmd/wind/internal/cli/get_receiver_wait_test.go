@@ -511,7 +511,9 @@ func TestGetDescriptorAuthSeparatesInitialKeyMismatchFromPostAuthReplacement(t *
 		}
 		code := app.Run(t.Context(), []string{"get", bare, "--key", badKey, "-o", output.RootPath, "--connectivity", "relay-only"})
 		got := errorsOutput.String()
-		if code != ExitUsage || !strings.Contains(got, "Error: The share link or key is invalid.") {
+		if code != ExitUsage || !strings.Contains(got, "Error: The share link or key is invalid.") ||
+			strings.Contains(got, "Relay recovery needs attention") ||
+			strings.Contains(got, "The transfer session failed.") {
 			t.Fatalf("initial mismatch exit=%d want=%d stderr=%q", code, ExitUsage, got)
 		}
 	})

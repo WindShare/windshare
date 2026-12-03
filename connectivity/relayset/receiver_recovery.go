@@ -116,11 +116,22 @@ func NewReceiverRecovery(options ReceiverRecoveryOptions) (*ReceiverRecovery, er
 // Join has a finite default window. An explicit caller wait limit also selects
 // how long the caller wants to wait before any usable share has been observed.
 func (recovery *ReceiverRecovery) Join(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
-	window := recovery.options.InitialWait
+	return recovery.open(ctx, config, recovery.joinWindow(), ErrReceiverUnavailable, true)
+}
+
+// Rejoin opens a fresh session for a capability that already authenticated in an
+// earlier attempt (for example, after an interactive pause retry). It keeps
+// Join's finite wait window and expiry, while never blaming the capability when
+// relay descriptors later fail AEAD authentication.
+func (recovery *ReceiverRecovery) Rejoin(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
+	return recovery.open(ctx, config, recovery.joinWindow(), ErrReceiverUnavailable, false)
+}
+
+func (recovery *ReceiverRecovery) joinWindow() time.Duration {
 	if recovery.options.WaitTimeout > 0 {
-		window = recovery.options.WaitTimeout
+		return recovery.options.WaitTimeout
 	}
-	return recovery.open(ctx, config, window, ErrReceiverUnavailable, true)
+	return recovery.options.InitialWait
 }
 
 // Replace waits through temporary outages until success, terminal rejection, or
@@ -277,7 +288,8 @@ func (recovery *ReceiverRecovery) allRelaysFailedDescriptorAuth(candidates []str
 		return false
 	}
 	for _, endpoint := range candidates {
-		if !errors.Is(recovery.routeLocked(endpoint).disabled, liveshare.ErrDescriptorAuthentication) {
+		route := recovery.routes[endpoint]
+		if route == nil || !errors.Is(route.disabled, liveshare.ErrDescriptorAuthentication) {
 			return false
 		}
 	}

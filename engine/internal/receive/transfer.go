@@ -85,7 +85,7 @@ type getReceiverRecovery struct {
 	observation getObservation
 }
 
-func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest, capabilityAuthenticated bool, observation getObservation) (*getReceiverSession, stepOutcome) {
+func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest, hasRetainedOperation bool, observation getObservation) (*getReceiverSession, stepOutcome) {
 	options := a.receiverRecoveryOptions
 	options.WaitTimeout = request.waitTimeout
 	options.Observe = observation.receiverRecovery
@@ -114,12 +114,16 @@ func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest
 			},
 		},
 	}
-	session, err := recovery.open(ctx, owner.Join)
+	connect := owner.Join
+	if hasRetainedOperation {
+		connect = owner.Rejoin
+	}
+	session, err := recovery.open(ctx, connect)
 	if err != nil {
-		if !capabilityAuthenticated && errors.Is(err, relayset.ErrReceiverDescriptorAuthentication) {
+		if errors.Is(err, relayset.ErrReceiverDescriptorAuthentication) {
 			// Every resolved route rejected an unproven capability at descriptor
 			// AEAD authentication. Settle both class and code here so usage exit
-			// code and failure vocabulary always stay aligned, while keeping
+			// code and failure vocabulary always stay aligned, while Rejoin keeps
 			// retries of already-opened operations on the retryable network path.
 			return nil, observation.failCode(stepInvalidRequest, FailureCapabilityInvalid, err)
 		}

@@ -199,7 +199,7 @@ func (renderer *Renderer) RenderRelayAuthorization(event engine.RelayAuthorizati
 	}
 }
 
-func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery) {
+func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery, isShare bool) {
 	if renderer == nil {
 		return
 	}
@@ -210,6 +210,15 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery) {
 	}
 	if !renderer.verbose {
 		if event.State == engine.RelayRecoveryStarted {
+			return
+		}
+		// Before a receiver establishes any session, per-relay terminal failures
+		// belong to initial join admission rather than relay recovery. Suppressing
+		// them in default mode avoids printing a contradictory "Relay recovery
+		// needs attention ... The transfer session failed." right before the
+		// authoritative share-wide error (such as invalid link/key).
+		if !isShare && event.State == engine.RelayRecoveryFailed && event.Terminal &&
+			event.Generation == 0 && !event.Resume && event.ProtocolSessionID == ([16]byte{}) {
 			return
 		}
 		hasDetails := event.Generation > 0 || event.Slow || event.Resume || event.NextDelay > 0

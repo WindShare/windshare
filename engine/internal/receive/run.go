@@ -45,8 +45,10 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 	active.output = *retained
 	active.output.contentReady = make(chan struct{})
 	active.output.paths = newReceiverContentPaths(observation)
-	capabilityAuthenticated := active.output.operation != nil && active.output.operation.Valid()
-	active.session, step = a.connectGetReceiver(ctx, input, capabilityAuthenticated, observation)
+	// A retained output operation proves this capability already authenticated in
+	// an earlier attempt of this receive run.
+	hasRetainedOperation := active.output.operation != nil && active.output.operation.Valid()
+	active.session, step = a.connectGetReceiver(ctx, input, hasRetainedOperation, observation)
 	if step != stepReady {
 		return
 	}

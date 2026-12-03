@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { SenderObjectError } from '../../src/crypto/sender-object'
+import { InitialDescriptorAuthenticationError } from '../../src/receiver/recovery-failure'
 import { RelayEndpointFailure } from '../../src/receiver/relay-selection/race'
 import { BrowserCapabilityIntake } from '../../src/ui/capability/intake'
 import { ReceiverController } from '../../src/ui/controller'
@@ -43,18 +44,23 @@ describe('capability presentation intake', () => {
     await controller.dispose()
   })
 
-  it('classifies initial-join descriptor authentication failure as invalidLink without blaming post-join errors', () => {
+  it('classifies unproven initial-join descriptor authentication failure as invalidLink without blaming post-join errors', () => {
     const auth = new SenderObjectError('authentication', 'descriptor ciphertext is invalid')
     const single = new RelayEndpointFailure('relay-a', auth)
     const allRelays = new AggregateError([single, new RelayEndpointFailure('relay-b', auth)])
+    const initialSingle = new InitialDescriptorAuthenticationError(single)
+    const initialAll = new InitialDescriptorAuthenticationError(allRelays)
     const mixed = new AggregateError([single, new Error('relay offline')])
     const malformed = new RelayEndpointFailure('relay-a', new SenderObjectError('malformed', 'truncated'))
 
-    expect(joinFailure(single, 'detail')).toEqual({ kind: 'invalidLink', detail: 'detail' })
-    expect(joinFailure(allRelays, 'detail')).toEqual({ kind: 'invalidLink', detail: 'detail' })
+    expect(joinFailure(initialSingle, 'detail')).toEqual({ kind: 'invalidLink', detail: 'detail' })
+    expect(joinFailure(initialAll, 'detail')).toEqual({ kind: 'invalidLink', detail: 'detail' })
+    // Raw descriptor AEAD failures without unproven initial-join promotion (e.g. after an earlier wave authenticated) stay open failures.
+    expect(joinFailure(single, 'detail')).toEqual({ kind: 'open', detail: 'detail' })
     expect(joinFailure(mixed, 'detail')).toEqual({ kind: 'open', detail: 'detail' })
     expect(joinFailure(malformed, 'detail')).toEqual({ kind: 'open', detail: 'detail' })
     // Post-join redials already authenticated the capability; keep them out of invalidLink.
     expect(mapReceiverFailure(single, () => 'detail')).toBe('detail')
+    expect(mapReceiverFailure(initialSingle, () => 'detail')).toBe('detail')
   })
 })

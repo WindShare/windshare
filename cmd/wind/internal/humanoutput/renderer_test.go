@@ -127,7 +127,7 @@ func rendererEvents(t *testing.T) []visibilityExpectation {
 			r.RenderRelayAuthorization(engine.RelayAuthorization{Origin: origin, Attempt: 1, State: serviceauthority.AdmissionAnonymousDisallowed, Terminal: true})
 		}, false, true, false, false},
 		{"relay recovering", func(r *Renderer) {
-			r.RenderRelayRecovery(engine.RelayRecovery{Origin: origin, Attempt: 1, State: engine.RelayRecoveryStarted})
+			r.RenderRelayRecovery(engine.RelayRecovery{Origin: origin, Attempt: 1, State: engine.RelayRecoveryStarted}, false)
 		}, false, true, false, false},
 		{"content path", func(r *Renderer) { r.RenderContentPath(engine.ContentPathDirect) }, true, false, false, false},
 		{"fallback", func(r *Renderer) {
