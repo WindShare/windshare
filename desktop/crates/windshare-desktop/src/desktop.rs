@@ -1,12 +1,9 @@
 use crate::localization::{LanguageSettings, Text, language};
 use crate::{
-    flow_state::{CopyFeedback, LinkFeedback, ReceiveFlow, ShareFlow},
+    flow_state::{CopyFeedback, LinkFeedback, ReceiveFlow, ShareFlow, Toast},
     layout::{FlowLayout, MAX_PAGE_WIDTH, page_gutter},
     live::Runtime,
-    model::{
-        Action, Filter, Overlay, Page, SettingsSection, Share, Transfer, demo_shares,
-        demo_transfers,
-    },
+    model::{Action, Filter, Page, SettingsSection, Share, Transfer, demo_shares, demo_transfers},
     motion::lerp,
     overlays::OverlayFrame,
     sharing::{IntroAnchors, LinkDisclosure},
@@ -22,6 +19,9 @@ use windshare_ui::{
     icon, row,
 };
 
+const TOAST_DURATION_SECS: u64 = 4;
+const ACTION_TOAST_DURATION_SECS: u64 = 5;
+
 pub struct Desktop {
     pub page: Page,
     pub settings_section: SettingsSection,
@@ -33,6 +33,7 @@ pub struct Desktop {
     pub search: Entity<Input>,
     pub link_input: Entity<Input>,
     pub share_flow: ShareFlow,
+    pub choose_return_sequence: usize,
     pub runtime: Runtime,
     pub network_ui: crate::network::NetworkSettingsState,
     pub community_notice: crate::network::CommunityNoticeState,
@@ -45,7 +46,7 @@ pub struct Desktop {
     pub operation_sequence: usize,
     pub overlays: Vec<OverlayFrame>,
     pub link_disclosure: LinkDisclosure,
-    pub toast: Option<(usize, Text)>,
+    pub toast: Option<Toast>,
     pub preview_transfer_details: bool,
     pub browser_trace: bool,
     pub dialog_sequence: usize,
@@ -135,6 +136,7 @@ impl Desktop {
             search,
             link_input,
             share_flow: ShareFlow::Choose,
+            choose_return_sequence: 0,
             community_notice: Self::initial_community_notice(&runtime, cx),
             runtime,
             network_ui: crate::network::NetworkSettingsState::default(),
@@ -189,6 +191,15 @@ impl Desktop {
     }
 
     pub fn notify(&mut self, message: Text, cx: &mut Context<Self>) {
+        self.notify_with_action(message, None, cx);
+    }
+
+    pub fn notify_with_action(
+        &mut self,
+        message: Text,
+        action: Option<(Text, Icon, Action)>,
+        cx: &mut Context<Self>,
+    ) {
         if !cx
             .global::<crate::preferences::NotificationsSettings>()
             .choice
@@ -198,15 +209,20 @@ impl Desktop {
         }
         self.toast_sequence += 1;
         let id = self.toast_sequence;
-        self.toast = Some((id, message));
+        let duration = Duration::from_secs(if action.is_some() {
+            ACTION_TOAST_DURATION_SECS
+        } else {
+            TOAST_DURATION_SECS
+        });
+        self.toast = Some(Toast {
+            id,
+            message,
+            action,
+        });
         cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(Duration::from_secs(4)).await;
+            cx.background_executor().timer(duration).await;
             let _ = view.update(cx, |this, cx| {
-                if this
-                    .toast
-                    .as_ref()
-                    .is_some_and(|(current, _)| *current == id)
-                {
+                if this.toast.is_some_and(|current| current.id == id) {
                     this.toast = None;
                     cx.notify();
                 }
@@ -214,98 +230,6 @@ impl Desktop {
         })
         .detach();
         cx.notify();
-    }
-    pub fn open_overlay(&mut self, overlay: Overlay, window: &mut Window, cx: &mut Context<Self>) {
-        let scope = cx.focus_handle();
-        let initial_focus = scope.clone();
-        self.open_scoped_overlay(overlay, scope, &initial_focus, None, window, cx);
-    }
-
-    pub fn open_scoped_overlay(
-        &mut self,
-        overlay: Overlay,
-        scope: FocusHandle,
-        initial_focus: &FocusHandle,
-        subscription: Option<Subscription>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.dialog_sequence += 1;
-        // Capture the caller's focus before moving focus into the new dialog so
-        // closing restores an existing control rather than the unmounted overlay.
-        let return_focus = window.focused(cx);
-        window.focus(initial_focus, cx);
-        tracing::info!(
-            event = "desktop.overlay_opened",
-            session = std::process::id(),
-            overlay = ?overlay,
-            has_return_focus = return_focus.is_some(),
-            depth = self.overlays.len() + 1,
-        );
-        self.overlays.push(OverlayFrame {
-            content: overlay,
-            return_focus,
-            scope,
-            sequence: self.dialog_sequence,
-            _subscription: subscription,
-        });
-    }
-
-    pub fn replace_top_overlay(
-        &mut self,
-        overlay: Overlay,
-        scope: FocusHandle,
-        initial_focus: &FocusHandle,
-        subscription: Option<Subscription>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(previous) = self.overlays.pop() else {
-            self.open_scoped_overlay(overlay, scope, initial_focus, subscription, window, cx);
-            return;
-        };
-        self.dialog_sequence += 1;
-        // Preserve the replaced overlay's return_focus so dismissing the new dialog
-        // returns to the caller beneath rather than the dropped modal.
-        window.focus(initial_focus, cx);
-        tracing::info!(
-            event = "desktop.overlay_replaced",
-            session = std::process::id(),
-            previous = ?previous.content,
-            overlay = ?overlay,
-            has_return_focus = previous.return_focus.is_some(),
-            depth = self.overlays.len() + 1,
-        );
-        self.overlays.push(OverlayFrame {
-            content: overlay,
-            return_focus: previous.return_focus,
-            scope,
-            sequence: self.dialog_sequence,
-            _subscription: subscription,
-        });
-        self.observe_account_overlay_dismissed(cx);
-    }
-
-    pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(frame) = self.overlays.pop() else {
-            return;
-        };
-        if matches!(frame.content, Overlay::SharingSetup(..)) && self.overlays.is_empty() {
-            self.observe_active_network_setup(cx);
-        }
-        self.observe_account_overlay_dismissed(cx);
-        let fallback = self
-            .overlays
-            .last()
-            .map_or(&self.focus, |frame| &frame.scope);
-        window.focus(frame.return_focus.as_ref().unwrap_or(fallback), cx);
-        tracing::info!(
-            event = "desktop.overlay_closed",
-            session = std::process::id(),
-            overlay = ?frame.content,
-            restored_focus = frame.return_focus.is_some(),
-            remaining = self.overlays.len(),
-        );
     }
     pub fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if !self.page_available(page) {
@@ -637,12 +561,68 @@ impl Desktop {
             _ => None,
         }
     }
+    fn toast_banner(theme: Theme, toast: Toast, cx: &Context<Self>) -> impl IntoElement {
+        let locale = language(cx);
+        let has_action = toast.action.is_some();
+        row()
+            .absolute()
+            .bottom(px(52.))
+            .right(px(32.))
+            .pl(px(if has_action { 18. } else { 20. }))
+            .pr(px(if has_action { 4. } else { 20. }))
+            .py(px(if has_action { 8. } else { 14. }))
+            .rounded(px(16.))
+            .bg(theme.notification_surface())
+            .border_1()
+            .border_color(theme.notification_border())
+            .shadow_sm()
+            .child(
+                row()
+                    .gap(px(10.))
+                    .child(icon(Icon::Check, 18.).text_color(theme.accent_text()))
+                    .child(
+                        theme
+                            .label(locale.text(toast.message), 15.)
+                            .text_color(theme.accent_text()),
+                    ),
+            )
+            .when_some(toast.action, |el, (label, symbol, action)| {
+                el.child(
+                    gpui::div()
+                        .ml(px(16.))
+                        .mr(px(2.))
+                        .w(px(1.))
+                        .h(px(16.))
+                        .bg(theme.notification_border()),
+                )
+                .child(
+                    Self::button(
+                        ("toast-action", toast.id),
+                        locale.text(label),
+                        symbol,
+                        ButtonStyle::Quiet,
+                        action,
+                        cx,
+                    )
+                    .compact(),
+                )
+            })
+            .with_animation(
+                ("toast", toast.id),
+                Animation::new(Duration::from_millis(if cx.reduce_motion() {
+                    1
+                } else {
+                    280
+                }))
+                .with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta).bottom(px(lerp(44., 52., delta))),
+            )
+    }
 }
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_account_view_visibility(window, cx);
         self.intro_anchors.begin_frame();
-        let locale = language(cx);
         let theme = Theme::current(window, cx);
         let compact = window.viewport_size().width < px(COMPACT_WIDTH);
         let pane = self.main_pane(window, cx);
@@ -681,37 +661,8 @@ impl Render for Desktop {
             .when(!self.overlays.is_empty(), |root| {
                 root.child(self.overlay_view(window, cx))
             })
-            .when_some(self.toast, |root, (id, text)| {
-                root.child(
-                    row()
-                        .absolute()
-                        .bottom(px(52.))
-                        .right(px(32.))
-                        .gap(px(12.))
-                        .px(px(22.))
-                        .py(px(16.))
-                        .rounded(px(16.))
-                        .bg(theme.notification_surface())
-                        .border_1()
-                        .border_color(theme.notification_border())
-                        .shadow_sm()
-                        .child(icon(Icon::Check, 18.).text_color(theme.accent_text()))
-                        .child(
-                            theme
-                                .label(locale.text(text), 16.)
-                                .text_color(theme.accent_text()),
-                        )
-                        .with_animation(
-                            ("toast", id),
-                            Animation::new(Duration::from_millis(if cx.reduce_motion() {
-                                1
-                            } else {
-                                280
-                            }))
-                            .with_easing(ease_out_quint()),
-                            |el, delta| el.opacity(delta).bottom(px(lerp(44., 52., delta))),
-                        ),
-                )
+            .when_some(self.toast, |root, toast| {
+                root.child(Self::toast_banner(theme, toast, cx))
             })
     }
 }

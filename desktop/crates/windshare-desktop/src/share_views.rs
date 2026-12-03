@@ -12,6 +12,7 @@ impl Desktop {
         let locale = language(cx);
         let id = share.id;
         let status = locale.text(share.status().0);
+        let tile_tone = share.visual_tone();
         let traced = share.is_traced(self.browser_trace);
         theme
             .card()
@@ -21,14 +22,14 @@ impl Desktop {
             .p(px(20.))
             .gap(px(12.))
             .cursor_pointer()
-            .hover(|s| s.border_color(share.tone.accent(theme)))
+            .hover(move |s| s.border_color(tile_tone.accent(theme)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.dispatch(Action::Detail(id), window, cx);
             }))
             .child(
                 row()
                     .justify_between()
-                    .child(theme.icon_tile(share.symbol, share.tone, 44.))
+                    .child(theme.icon_tile(share.symbol, tile_tone, 44.))
                     .child(
                         Self::button(
                             ("share-menu", id),
@@ -57,11 +58,7 @@ impl Desktop {
                     .child(
                         row()
                             .gap(px(6.))
-                            .child(theme.dot(if share.live() {
-                                Tone::Mint
-                            } else {
-                                Tone::Neutral
-                            }))
+                            .child(theme.dot(share.status().1))
                             .child(theme.caption(status)),
                     )
                     .child(
@@ -205,7 +202,7 @@ impl Desktop {
             .p(px(20.))
             .border_b_1()
             .border_color(theme.border())
-            .child(theme.icon_tile(share.symbol, share.tone, 40.))
+            .child(theme.icon_tile(share.symbol, share.visual_tone(), 40.))
             .child(
                 column()
                     .flex_1()

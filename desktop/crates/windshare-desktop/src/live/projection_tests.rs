@@ -58,28 +58,84 @@ fn update_share_freezes_anonymous_disallowed_account_presence_across_later_accou
     let operation = failed_anonymous_operation();
 
     let mut guest_share = empty_share();
-    update_share(&mut guest_share, &operation, false);
+    update_share(&mut guest_share, &operation, false, false);
     assert_eq!(
         guest_share.error(),
         Some(&ShareError::RelayAnonymousDisallowed { has_account: false })
     );
     // Signing in later must not rewrite the historical failure into a verification error.
-    update_share(&mut guest_share, &operation, true);
+    update_share(&mut guest_share, &operation, true, false);
     assert_eq!(
         guest_share.error(),
         Some(&ShareError::RelayAnonymousDisallowed { has_account: false })
     );
 
     let mut signed_in_share = empty_share();
-    update_share(&mut signed_in_share, &operation, true);
+    update_share(&mut signed_in_share, &operation, true, false);
     assert_eq!(
         signed_in_share.error(),
         Some(&ShareError::RelayAnonymousDisallowed { has_account: true })
     );
     // Signing out later must not rewrite the historical verification failure.
-    update_share(&mut signed_in_share, &operation, false);
+    update_share(&mut signed_in_share, &operation, false, false);
     assert_eq!(
         signed_in_share.error(),
         Some(&ShareError::RelayAnonymousDisallowed { has_account: true })
     );
+}
+
+#[test]
+fn update_share_preserves_stop_vs_cancel_intent_through_background_stopping() {
+    let live_operation = Operation {
+        id: "op-1".into(),
+        paths: Vec::new(),
+        state: OperationState::Accepted(Box::new(HostShare {
+            operation_id: "op-1".into(),
+            created_at_ms: 1_000,
+            selection: None,
+            omissions: None,
+            state: HostState::Sharing {
+                task_id: "engine:1".into(),
+                url: "https://windshare.top/s/abc#key".into(),
+                backup_url: None,
+                relay: None,
+            },
+        })),
+    };
+    let stopping_operation = Operation {
+        id: "op-1".into(),
+        paths: Vec::new(),
+        state: OperationState::Accepted(Box::new(HostShare {
+            operation_id: "op-1".into(),
+            created_at_ms: 1_000,
+            selection: None,
+            omissions: None,
+            state: HostState::Stopping {
+                task_id: Some("engine:1".into()),
+            },
+        })),
+    };
+
+    let mut live_share = empty_share();
+    update_share(&mut live_share, &live_operation, false, false);
+    assert!(live_share.live());
+    // Local stop fence hides live link immediately even before host snapshot updates.
+    update_share(&mut live_share, &live_operation, false, true);
+    assert!(matches!(
+        live_share.state,
+        ShareState::Stopping { cancelled: false }
+    ));
+    // Subsequent host Stopping snapshot preserves stopped (non-cancelled) intent.
+    update_share(&mut live_share, &stopping_operation, false, false);
+    assert!(matches!(
+        live_share.state,
+        ShareState::Stopping { cancelled: false }
+    ));
+
+    let mut preparing_share = empty_share();
+    update_share(&mut preparing_share, &stopping_operation, false, false);
+    assert!(matches!(
+        preparing_share.state,
+        ShareState::Stopping { cancelled: true }
+    ));
 }

@@ -284,15 +284,51 @@ impl Controller {
     }
 
     pub fn cancel(&self, operation_id: &str) {
-        self.command(Command::Cancel {
-            operation_id: operation_id.into(),
+        self.shared.update(|draft| {
+            // Keep the model lock while recording the local stop fence so a fast
+            // host reply or immediate window close observes the stopping intent.
+            let error = self
+                .enqueue(Command::Cancel {
+                    operation_id: operation_id.into(),
+                })
+                .err()
+                .map(Failure::from);
+            let queued = error.is_none();
+            draft.set_command_error(error);
+            if queued {
+                draft.write().mark_operation_stopping(operation_id);
+                tracing::info!(
+                    event = "desktop.share_cancel_queued",
+                    session_id = ?draft.read().session_id,
+                    operation_id = %operation_id,
+                );
+            }
         });
+        let _ = self.shared.wake.notify();
     }
 
     pub fn stop(&self, task_id: &str) {
-        self.command(Command::Stop {
-            task_id: task_id.into(),
+        self.shared.update(|draft| {
+            let operation_id = draft.read().operation_id_for_task(task_id);
+            let error = self
+                .enqueue(Command::Stop {
+                    task_id: task_id.into(),
+                })
+                .err()
+                .map(Failure::from);
+            let queued = error.is_none();
+            draft.set_command_error(error);
+            if queued && let Some(operation_id) = operation_id {
+                draft.write().mark_operation_stopping(&operation_id);
+                tracing::info!(
+                    event = "desktop.share_stop_queued",
+                    session_id = ?draft.read().session_id,
+                    operation_id = %operation_id,
+                    task_id = %task_id,
+                );
+            }
         });
+        let _ = self.shared.wake.notify();
     }
 
     pub fn refresh_preferences(&self) {

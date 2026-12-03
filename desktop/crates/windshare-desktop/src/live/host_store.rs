@@ -188,6 +188,16 @@ impl HostStore {
         self.refresh(cx);
         accepted
     }
+
+    pub fn stop_share(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        self.controller.stop(task_id);
+        self.refresh(cx);
+    }
+
+    pub fn cancel_share(&mut self, operation_id: &str, cx: &mut Context<Self>) {
+        self.controller.cancel(operation_id);
+        self.refresh(cx);
+    }
 }
 
 pub fn host_share_state<'a>(model: &'a Model, operation_id: &str) -> Option<&'a HostShareState> {

@@ -237,6 +237,8 @@ fn receive(shared: &Shared, pending: &mut BTreeMap<u64, Request>, text: &str) ->
 fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, message: Envelope) {
     let mut cancel_acknowledged = None;
     let mut guest_acknowledged = None;
+    let stop_acknowledged = message.error.is_none()
+        && matches!(command, Some(Command::Stop { .. } | Command::Cancel { .. }));
     if matches!(command, Some(Command::SetSenderTrace { .. })) {
         let next = if message.error.is_some() {
             SenderTraceChange::Failed
@@ -287,6 +289,9 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
                 cancel_acknowledged.as_deref(),
                 guest_acknowledged.as_deref(),
             );
+            if stop_acknowledged && !draft.read().stopping_operations.is_empty() {
+                draft.write().prune_stopping_operations();
+            }
         }
     }
 }
@@ -404,6 +409,20 @@ fn apply_command_error(
                     error,
                 };
             }
+        }
+        Some(Command::Cancel { operation_id }) => {
+            if draft.read().stopping_operations.contains(&operation_id) {
+                draft.write().clear_operation_stopping(&operation_id);
+            }
+            draft.set_command_error(Some(error));
+        }
+        Some(Command::Stop { task_id }) => {
+            if let Some(operation_id) = draft.read().operation_id_for_task(&task_id)
+                && draft.read().stopping_operations.contains(&operation_id)
+            {
+                draft.write().clear_operation_stopping(&operation_id);
+            }
+            draft.set_command_error(Some(error));
         }
         _ => draft.set_command_error(Some(error)),
     }

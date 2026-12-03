@@ -17,15 +17,18 @@ use crate::{
     layout::FlowLayout,
     localization::{Text, language},
     model::{Action, ShareState},
-    motion::{SpiritMood, SpiritScene, scaled_spirit},
+    motion::{SpiritMood, SpiritScene, lerp, scaled_spirit},
 };
-use gpui::{Div, Window, canvas, prelude::*, px};
-use std::rc::Rc;
-use windshare_ui::{Button, ButtonStyle, Icon, LARGE_BUTTON_HEIGHT, Theme, Tone, column, row};
+use gpui::{Animation, AnimationExt, Div, Window, canvas, ease_out_quint, prelude::*, px};
+use std::{rc::Rc, time::Duration};
+use windshare_ui::{
+    Button, ButtonStyle, Icon, LARGE_BUTTON_HEIGHT, MOTION_MS, Theme, Tone, column, row,
+};
 
 const SHARE_CHOICE_BUTTON_MIN_WIDTH: f32 = 160.;
 const SHARE_CHOICE_SECTION_GAP: f32 = 24.;
 const SHARE_CHOICE_TITLE_HEIGHT: f32 = 36.;
+const CHOOSE_RETURN_RISE: f32 = 8.;
 
 fn stage_height(layout: FlowLayout) -> f32 {
     layout.stage_height().max(
@@ -45,15 +48,34 @@ impl Desktop {
     ) -> gpui::AnyElement {
         let theme = Theme::current(window, cx);
         match self.share_flow {
-            ShareFlow::Choose => column()
-                .id("share-stage")
-                .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
-                    style.bg(Tone::Mint.surface(theme)).rounded(px(24.))
-                })
-                .min_h(px(stage_height(layout)))
-                .justify_center()
-                .child(self.choose_share(theme, layout, cx))
-                .into_any_element(),
+            ShareFlow::Choose => {
+                let stage = column()
+                    .id("share-stage")
+                    .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                        style.bg(Tone::Mint.surface(theme)).rounded(px(24.))
+                    })
+                    .min_h(px(stage_height(layout)))
+                    .justify_center()
+                    .child(self.choose_share(theme, layout, cx));
+                if self.choose_return_sequence > 0 && !cx.reduce_motion() {
+                    // A short rise-and-fade softens returning from a stopped share
+                    // without slowing down the user's next drag or click.
+                    stage
+                        .relative()
+                        .with_animation(
+                            ("choose-return", self.choose_return_sequence),
+                            Animation::new(Duration::from_millis(MOTION_MS))
+                                .with_easing(ease_out_quint()),
+                            |el, delta| {
+                                el.opacity(delta)
+                                    .top(px(lerp(CHOOSE_RETURN_RISE, 0., delta)))
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    stage.into_any_element()
+                }
+            }
             ShareFlow::Running(run) => {
                 let Some(share) = self.shares.iter().find(|share| share.id == run.share_id) else {
                     return column().into_any_element();
@@ -65,6 +87,10 @@ impl Desktop {
                     ShareState::AwaitingConfiguration { blocking, .. }
                     | ShareState::AwaitingNetwork { blocking, .. } => self
                         .blocked_share(theme, share, *blocking, cx)
+                        .into_any_element(),
+                    _ if share.finished() => self
+                        .share_settled(theme, share, layout, cx)
+                        .id("share-stage")
                         .into_any_element(),
                     _ => self
                         .share_result(theme, share, layout, Self::share_intro(run, cx), window, cx)

@@ -110,6 +110,49 @@ func TestCancelledRepeatCannotAdmitOnReplay(t *testing.T) {
 	}
 }
 
+func TestRepeatStoppingShareAdmitsImmediatelyWithoutWaitingForCleanup(t *testing.T) {
+	a, original, starts := fixture(t)
+	replacement := &fakeShare{
+		id: "engine:2", state: engine.ShareSnapshot{State: engine.TaskRunning},
+		events: make(chan engine.Observation, 1), changed: make(chan struct{}), done: make(chan struct{}),
+	}
+	a.deps.start = func(context.Context, engine.ShareRequest) (shareTask, error) {
+		if starts.Add(1) == 1 {
+			return original, nil
+		}
+		return replacement, nil
+	}
+	a.deps.close = func(context.Context) error {
+		original.finish()
+		replacement.finish()
+		return nil
+	}
+
+	a.execute(createRequest())
+	admitted(t, a)
+	if reply := a.execute(Request{Command: "stop", TaskID: string(original.ID())}); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	if state := a.snapshot().Shares[0].State; state != Stopping {
+		t.Fatalf("expected original share to be stopping, got %s", state)
+	}
+
+	repeatReq := Request{Command: "repeat", OperationID: "repeat:stopping", SourceOperationID: "operation"}
+	if reply := a.execute(repeatReq); reply.Error != nil {
+		t.Fatalf("repeat while stopping was rejected: %v", reply.Error)
+	}
+	repeated := awaitShare(t, a, repeatReq.OperationID, func(s Share) bool { return s.TaskID == string(replacement.ID()) })
+	if repeated.State != Preparing || starts.Load() != 2 {
+		t.Fatalf("repeat did not admit fresh task while original was stopping: %+v starts=%d", repeated, starts.Load())
+	}
+	// Idempotent replay stays valid both during Stopping and after Finished.
+	original.finish()
+	awaitShare(t, a, "operation", func(s Share) bool { return s.State == Finished })
+	if replay := a.execute(repeatReq); replay.Error != nil || starts.Load() != 2 {
+		t.Fatalf("replaying repeat after original finished altered admission: err=%v starts=%d", replay.Error, starts.Load())
+	}
+}
+
 type stubOfficialAccount struct {
 	mu        sync.Mutex
 	status    account.Snapshot

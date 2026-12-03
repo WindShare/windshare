@@ -106,8 +106,9 @@ impl Desktop {
             0
         };
         let has_account = super::projection::has_official_account(&model);
+        let locally_stopping = model.is_operation_stopping(&operation.id);
         let share = &mut self.shares[index];
-        super::projection::update_share(share, operation, has_account);
+        super::projection::update_share(share, operation, has_account, locally_stopping);
         let id = share.id;
         let perch = self.intro_anchors.perch.get();
         let animation = cx

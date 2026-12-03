@@ -1,4 +1,11 @@
-use crate::{ConfigFailure, Setup};
+mod share;
+pub use share::{
+    BlockingReason, Completion, CreationBlock, Failure, Outcome, RecoveryAction, RelayAvailability,
+    RelayStatus, SelectedRoot, Selection, SelectionCollision, Share, ShareAuthorization,
+    ShareState, SourceOmission, SourceOmissions, StopReason,
+};
+
+use crate::Setup;
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -35,260 +42,6 @@ pub enum SenderTraceChange {
     Idle,
     Applying,
     Failed,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct Share {
-    pub operation_id: String,
-    #[serde(default)]
-    pub created_at_ms: u64,
-    pub selection: Option<Selection>,
-    #[serde(default)]
-    pub omissions: Option<SourceOmissions>,
-    #[serde(flatten)]
-    pub state: ShareState,
-}
-
-impl Share {
-    pub const fn is_finished(&self) -> bool {
-        matches!(self.state, ShareState::Finished { .. })
-    }
-
-    pub const fn failure(&self) -> Option<&Failure> {
-        match &self.state {
-            ShareState::AwaitingConfiguration { error, .. }
-            | ShareState::AwaitingNetwork { error, .. }
-            | ShareState::Preparing { error, .. }
-            | ShareState::Finished { error, .. } => error.as_ref(),
-            ShareState::AwaitingAuthorization { .. }
-            | ShareState::Admitting
-            | ShareState::Sharing { .. }
-            | ShareState::Stopping { .. } => None,
-        }
-    }
-
-    pub fn error(&self) -> Option<&str> {
-        match &self.state {
-            ShareState::AwaitingConfiguration { error, .. }
-            | ShareState::AwaitingNetwork { error, .. }
-            | ShareState::Preparing { error, .. } => {
-                error.as_ref().map(|failure| failure.message.as_str())
-            }
-            ShareState::Finished { result, error, .. } => error
-                .as_ref()
-                .map(|failure| failure.message.as_str())
-                .or_else(|| {
-                    [&result.error, &result.cleanup_error]
-                        .into_iter()
-                        .find(|message| !message.is_empty())
-                        .map(String::as_str)
-                }),
-            ShareState::AwaitingAuthorization { .. }
-            | ShareState::Admitting
-            | ShareState::Sharing { .. }
-            | ShareState::Stopping { .. } => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ShareAuthorization {
-    SelfHosted { relay_url: String },
-    Official,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct RelayAvailability {
-    pub available: u32,
-    pub total: u32,
-    pub ever_ready: bool,
-    pub terminal: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RelayStatus {
-    Available,
-    Recovering,
-    Unavailable,
-}
-
-impl RelayAvailability {
-    pub const fn status(&self) -> RelayStatus {
-        if self.available > 0 {
-            RelayStatus::Available
-        } else if self.total > 0 && self.terminal == self.total {
-            RelayStatus::Unavailable
-        } else {
-            RelayStatus::Recovering
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum ShareState {
-    AwaitingAuthorization {
-        authorization: ShareAuthorization,
-    },
-    AwaitingConfiguration {
-        blocking: CreationBlock,
-        error: Option<Failure>,
-    },
-    AwaitingNetwork {
-        blocking: CreationBlock,
-        error: Option<Failure>,
-    },
-    Admitting,
-    Preparing {
-        task_id: String,
-        error: Option<Failure>,
-    },
-    Sharing {
-        task_id: String,
-        url: String,
-        #[serde(default)]
-        backup_url: Option<String>,
-        relay: Option<RelayAvailability>,
-    },
-    Stopping {
-        #[serde(default)]
-        task_id: Option<String>,
-    },
-    Finished {
-        result: Completion,
-        error: Option<Failure>,
-        authorization: Option<ShareAuthorization>,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-pub struct CreationBlock {
-    pub reason: BlockingReason,
-    pub recovery: RecoveryAction,
-    pub retry_at_ms: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BlockingReason {
-    SettingsUnavailable,
-    ConfigurationRequired,
-    FrontendRequired,
-    Unprovisioned,
-    InvalidNetworkConfiguration,
-    TrustStateUnreadable,
-    TrustStateInvalid,
-    TrustStateUnwritable,
-    DirectoryUnavailable,
-    NoRelayCandidates,
-    SelectedRelaysUnavailable,
-    AliasUnavailable,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryAction {
-    Retry,
-    Configure,
-    RepairSettings,
-    RepairTrustState,
-    ReplaceBuild,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct Completion {
-    pub outcome: Outcome,
-    pub stop_reason: StopReason,
-    #[serde(default)]
-    pub error: String,
-    #[serde(default)]
-    pub cleanup_error: String,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    Stopped,
-    Cancelled,
-    Failed,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum StopReason {
-    None,
-    Cancelled,
-    ShareStopped,
-    ApplicationClosed,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct Selection {
-    pub count: u64,
-    pub root: Option<SelectedRoot>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SelectedRoot {
-    File { name: String, file_size: u64 },
-    Directory { name: String },
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct SelectionCollision {
-    pub first_path: String,
-    pub second_path: String,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct SourceOmission {
-    pub name: String,
-    pub reason: String,
-    #[serde(default)]
-    pub detail: String,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct SourceOmissions {
-    pub count: u64,
-    #[serde(default)]
-    pub samples: Vec<SourceOmission>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct Failure {
-    pub code: String,
-    pub message: String,
-    #[serde(default)]
-    pub engine_code: Option<String>,
-    #[serde(default)]
-    pub source_path: Option<String>,
-    #[serde(default)]
-    pub selection_collision: Option<SelectionCollision>,
-    #[serde(default)]
-    pub config_failure: Option<Box<ConfigFailure>>,
-}
-
-impl Failure {
-    #[must_use]
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            engine_code: None,
-            source_path: None,
-            selection_collision: None,
-            config_failure: None,
-        }
-    }
-}
-
-impl From<String> for Failure {
-    fn from(message: String) -> Self {
-        Self::new("request_rejected", message)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,6 +99,8 @@ pub struct Model {
     pub log_directory: Option<PathBuf>,
     pub revision: u64,
     pub operations: Vec<Operation>,
+    /// Operation IDs with a queued stop/cancel not yet reflected by a host snapshot.
+    pub stopping_operations: HashSet<String>,
     pub command_error: Option<Failure>,
     pub account_request: crate::AccountRequest,
     pub supershare_request: crate::SuperShareRequest,
@@ -365,6 +120,7 @@ impl Default for Model {
             log_directory: None,
             revision: 0,
             operations: Vec::new(),
+            stopping_operations: HashSet::new(),
             command_error: None,
             account_request: crate::AccountRequest::Idle,
             supershare_request: crate::SuperShareRequest::default(),
@@ -470,18 +226,76 @@ impl Model {
             })
     }
 
+    pub fn is_operation_stopping(&self, operation_id: &str) -> bool {
+        self.stopping_operations.contains(operation_id)
+            || self
+                .operations
+                .iter()
+                .find(|operation| operation.id == operation_id)
+                .and_then(Operation::share)
+                .is_some_and(Share::is_stopping)
+    }
+
+    pub(crate) fn mark_operation_stopping(&mut self, operation_id: &str) {
+        if self
+            .operations
+            .iter()
+            .find(|operation| operation.id == operation_id)
+            .is_some_and(|operation| match &operation.state {
+                OperationState::Submitting => true,
+                OperationState::Accepted(share) => !share.is_ended(),
+                OperationState::Rejected(_) => false,
+            })
+        {
+            self.stopping_operations.insert(operation_id.to_owned());
+        }
+    }
+
+    pub(crate) fn clear_operation_stopping(&mut self, operation_id: &str) {
+        self.stopping_operations.remove(operation_id);
+    }
+
+    pub(crate) fn operation_id_for_task(&self, task_id: &str) -> Option<String> {
+        self.operations.iter().find_map(|operation| {
+            let share = operation.share()?;
+            let matches_task = match &share.state {
+                ShareState::Preparing { task_id: id, .. }
+                | ShareState::Sharing { task_id: id, .. }
+                | ShareState::Stopping { task_id: Some(id) } => id == task_id,
+                _ => false,
+            };
+            matches_task.then(|| operation.id.clone())
+        })
+    }
+
+    pub(crate) fn prune_stopping_operations(&mut self) {
+        let operations = &self.operations;
+        self.stopping_operations.retain(|operation_id| {
+            operations
+                .iter()
+                .find(|operation| operation.id == *operation_id)
+                .is_some_and(|operation| match &operation.state {
+                    OperationState::Submitting => true,
+                    OperationState::Accepted(share) => !share.is_ended(),
+                    OperationState::Rejected(_) => false,
+                })
+        });
+    }
+
     pub fn has_unfinished_work(&self) -> bool {
         self.account_busy()
             || self.setup_pending()
             || self.setup.unfinished()
-            || self
-                .operations
-                .iter()
-                .any(|operation| match &operation.state {
-                    OperationState::Submitting => true,
-                    OperationState::Accepted(share) => !share.is_finished(),
-                    OperationState::Rejected(_) => false,
-                })
+            || self.operations.iter().any(|operation| {
+                // Shares the user has already stopped only finish background relay
+                // deregistration, which host shutdown joins without confirmation.
+                !self.stopping_operations.contains(&operation.id)
+                    && match &operation.state {
+                        OperationState::Submitting => true,
+                        OperationState::Accepted(share) => !share.is_ended(),
+                        OperationState::Rejected(_) => false,
+                    }
+            })
     }
 
     pub(crate) fn matches_session(&self, snapshot: &Snapshot) -> bool {
@@ -612,9 +426,11 @@ impl Model {
         }
         // A snapshot may predate admission of queued creates. Keep those local
         // selections registered until their own reply or a newer snapshot arrives.
+        self.prune_stopping_operations();
     }
 
     pub fn reject(&mut self, operation_id: &str, error: Failure) {
+        self.stopping_operations.remove(operation_id);
         if let Some(operation) = self.operations.iter_mut().find(|op| op.id == operation_id) {
             operation.state = OperationState::Rejected(error);
         }

@@ -301,6 +301,16 @@ impl Desktop {
         if self.should_close_unblocked_account_overlay(previous_model, model, cx) {
             self.close_overlay(window, cx);
         }
+        // Close an enlarged QR overlay if its share stopped or failed externally so
+        // it never degrades into an "unavailable QR" placeholder.
+        if let Some(Overlay::ShareQr(share_id)) = self.overlays.last().map(|frame| &frame.content)
+            && !self
+                .shares
+                .iter()
+                .any(|share| share.id == *share_id && share.live())
+        {
+            self.close_overlay(window, cx);
+        }
         cx.notify();
     }
 
@@ -361,7 +371,8 @@ impl Desktop {
             };
             if let Some(operation) = operations.get(operation_id.as_str()) {
                 let was_ready = share.live_publication().is_some();
-                super::projection::update_share(share, operation, has_account);
+                let locally_stopping = model.is_operation_stopping(&operation.id);
+                super::projection::update_share(share, operation, has_account, locally_stopping);
                 if !was_ready && share.live_publication().is_some() {
                     tracing::info!(
                         event = "share.ready",
@@ -410,7 +421,7 @@ impl Desktop {
         })
     }
 
-    pub fn stop_native_share(&self, id: usize, cx: &App) {
+    pub fn stop_native_share(&self, id: usize, cx: &mut App) {
         let Runtime::Native(session) = &self.runtime else {
             return;
         };
@@ -423,22 +434,35 @@ impl Desktop {
         let ShareSource::Native { operation_id } = &share.source else {
             return;
         };
-        let store = session.host.read(cx);
-        let accepted = store
-            .model()
-            .operations
-            .iter()
-            .find(|op| &op.id == operation_id)
-            .and_then(windshare_host::Operation::share);
-        match accepted.map(|task| &task.state) {
-            Some(windshare_host::ShareState::Sharing { task_id, .. }) => {
-                store.controller().stop(task_id);
+        let operation_id = operation_id.clone();
+        let host = session.host.clone();
+        let task_to_stop = {
+            let store = host.read(cx);
+            let accepted = store
+                .model()
+                .operations
+                .iter()
+                .find(|op| op.id == operation_id)
+                .and_then(windshare_host::Operation::share);
+            match accepted.map(|task| &task.state) {
+                Some(windshare_host::ShareState::Sharing { task_id, .. }) => {
+                    Some(Some(task_id.clone()))
+                }
+                Some(
+                    windshare_host::ShareState::Stopping { .. }
+                    | windshare_host::ShareState::Finished { .. },
+                ) => None,
+                _ => Some(None),
             }
-            Some(
-                windshare_host::ShareState::Stopping { .. }
-                | windshare_host::ShareState::Finished { .. },
-            ) => {}
-            _ => store.controller().cancel(operation_id),
+        };
+        if let Some(task_id) = task_to_stop {
+            host.update(cx, |store, cx| {
+                if let Some(task_id) = task_id {
+                    store.stop_share(&task_id, cx);
+                } else {
+                    store.cancel_share(&operation_id, cx);
+                }
+            });
         }
     }
 }

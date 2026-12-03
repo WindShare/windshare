@@ -592,3 +592,67 @@ fn redemption_reconciles_its_own_receipt_without_blocking_quit() {
     );
     assert!(submit().is_none());
 }
+
+#[test]
+fn queued_stop_and_cancel_clear_unfinished_work_immediately_and_reconcile_cleanly() {
+    let (controller, receiver) = controller();
+    let live: Snapshot = serde_json::from_value(serde_json::json!({
+        "session_id": "session",
+        "revision": 1,
+        "shares": [{
+            "operation_id": "op:live",
+            "state": "sharing",
+            "task_id": "engine:1",
+            "url": "https://example.test/s/1#key"
+        }]
+    }))
+    .unwrap();
+    controller
+        .shared
+        .update(|draft| draft.write().reconcile(live));
+    assert!(controller.model().has_unfinished_work());
+
+    controller.stop("engine:1");
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        Command::Stop { task_id } if task_id == "engine:1"
+    ));
+    assert!(controller.model().is_operation_stopping("op:live"));
+    assert!(!controller.model().has_unfinished_work());
+
+    // A stale snapshot predating the stop command must not drop the local stop fence.
+    let stale: Snapshot = serde_json::from_value(serde_json::json!({
+        "session_id": "session",
+        "revision": 2,
+        "shares": [{
+            "operation_id": "op:live",
+            "state": "sharing",
+            "task_id": "engine:1",
+            "url": "https://example.test/s/1#key"
+        }]
+    }))
+    .unwrap();
+    controller
+        .shared
+        .update(|draft| draft.write().reconcile(stale));
+    assert!(controller.model().is_operation_stopping("op:live"));
+    assert!(!controller.model().has_unfinished_work());
+
+    // Once the host reports Stopping, the local fence is pruned while host state owns it.
+    let host_stopping: Snapshot = serde_json::from_value(serde_json::json!({
+        "session_id": "session",
+        "revision": 3,
+        "shares": [{
+            "operation_id": "op:live",
+            "state": "stopping",
+            "task_id": "engine:1"
+        }]
+    }))
+    .unwrap();
+    controller
+        .shared
+        .update(|draft| draft.write().reconcile(host_stopping));
+    assert!(controller.model().stopping_operations.is_empty());
+    assert!(controller.model().is_operation_stopping("op:live"));
+    assert!(!controller.model().has_unfinished_work());
+}

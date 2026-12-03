@@ -17,6 +17,7 @@ fn unfinished_work_includes_unacknowledged_creation_and_setup_cleanup() {
                 "operation_id": "selection", "state": "awaiting_configuration",
                 "blocking": { "reason": "configuration_required", "recovery": "configure" }
             }),
+            false,
             true,
         ),
         (
@@ -25,6 +26,7 @@ fn unfinished_work_includes_unacknowledged_creation_and_setup_cleanup() {
                 "operation_id": "selection", "state": "awaiting_network",
                 "blocking": { "reason": "directory_unavailable", "recovery": "retry" }
             }),
+            false,
             true,
         ),
         (
@@ -33,11 +35,13 @@ fn unfinished_work_includes_unacknowledged_creation_and_setup_cleanup() {
                 "operation_id": "selection", "state": "awaiting_authorization",
                 "authorization": { "kind": "official" }
             }),
+            false,
             true,
         ),
         (
             "admitting",
             serde_json::json!({ "operation_id": "selection", "state": "admitting" }),
+            false,
             true,
         ),
         (
@@ -45,6 +49,7 @@ fn unfinished_work_includes_unacknowledged_creation_and_setup_cleanup() {
             serde_json::json!({
                 "operation_id": "selection", "state": "preparing", "task_id": "engine:1"
             }),
+            false,
             true,
         ),
         (
@@ -53,12 +58,14 @@ fn unfinished_work_includes_unacknowledged_creation_and_setup_cleanup() {
                 "operation_id": "selection", "state": "sharing", "task_id": "engine:1",
                 "url": "https://example.test/s/1#key"
             }),
+            false,
             true,
         ),
         (
             "stopping",
             serde_json::json!({ "operation_id": "selection", "state": "stopping" }),
-            true,
+            false,
+            false,
         ),
         (
             "finished",
@@ -66,14 +73,15 @@ fn unfinished_work_includes_unacknowledged_creation_and_setup_cleanup() {
                 "operation_id": "selection", "state": "finished",
                 "result": { "outcome": "stopped", "stop_reason": "share_stopped" }
             }),
+            true,
             false,
         ),
     ];
-    for (state, payload, unfinished) in cases {
+    for (state, payload, finished, unfinished_work) in cases {
         let share: Share = serde_json::from_value(payload).unwrap();
-        assert_eq!(!share.is_finished(), unfinished, "{state}");
+        assert_eq!(share.is_finished(), finished, "{state}");
         model.operations[0].state = OperationState::Accepted(Box::new(share));
-        assert_eq!(model.has_unfinished_work(), unfinished, "{state}");
+        assert_eq!(model.has_unfinished_work(), unfinished_work, "{state}");
     }
     for state in ["running", "cancelling", "cancel_failed"] {
         model.setup = serde_json::from_value(serde_json::json!({

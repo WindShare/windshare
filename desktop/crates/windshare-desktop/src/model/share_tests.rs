@@ -229,3 +229,35 @@ fn non_configuration_states_have_no_configuration_recovery() {
         )
     ));
 }
+
+#[test]
+fn stopping_shares_present_as_ended_and_immediately_repeatable() {
+    let stopped = share_with(ShareState::Stopping { cancelled: false });
+    assert!(stopped.finished());
+    assert!(!stopped.has_link_stage());
+    assert!(!stopped.live());
+    assert!(matches!(
+        stopped.status(),
+        (Text::ShareStopped, Tone::Neutral)
+    ));
+    assert!(matches!(
+        stopped.control(),
+        (Text::ShareAgain, Icon::Refresh, Action::ShareAgain(7))
+    ));
+
+    let cancelled = share_with(ShareState::Stopping { cancelled: true });
+    assert!(cancelled.finished());
+    assert!(!cancelled.has_link_stage());
+    assert!(matches!(
+        cancelled.status(),
+        (Text::ShareCancelled, Tone::Neutral)
+    ));
+    assert!(matches!(
+        cancelled.control(),
+        (Text::ShareAgain, Icon::Refresh, Action::ShareAgain(7))
+    ));
+
+    let preparing = share_with(ShareState::Preparing { error: None });
+    assert!(!preparing.finished());
+    assert!(preparing.has_link_stage());
+}

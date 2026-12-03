@@ -13,13 +13,18 @@ use crate::{
     motion::ShareAnimation,
 };
 use gpui::{
-    AnimationExt, Div, SpringAnimation, SpringConfig, SpringPlayback, Window, div, prelude::*, px,
+    Animation, AnimationExt, Div, SpringAnimation, SpringConfig, SpringPlayback, Window, div,
+    ease_out_quint, prelude::*, px,
 };
-use windshare_ui::{ButtonStyle, COMPACT_BUTTON_HEIGHT, Icon, Theme, Tone, column, icon, row};
+use std::time::Duration;
+use windshare_ui::{
+    ButtonStyle, COMPACT_BUTTON_HEIGHT, Icon, MOTION_MS, Theme, Tone, column, icon, row,
+};
 
 const RESULT_SECTION_GAP: f32 = 24.;
 const RESULT_FILE_ICON_SIZE: f32 = 52.;
 const RESULT_TITLE_SIZE: f32 = 26.;
+const SETTLED_PANEL_WIDTH: f32 = 540.;
 // Critical damping lets readiness arrive softly without overshooting opacity.
 const READINESS_FADE: SpringConfig = SpringConfig::new(400., 40., 1.);
 
@@ -61,7 +66,7 @@ impl Desktop {
             .child(result_status_reveal(
                 theme, share, settled, pending, playback, locale,
             ))
-            .child(file_summary(theme, share, locale))
+            .child(file_summary(theme, share, Tone::Mint, locale))
             .when(revealed && share.has_notice(), |el| {
                 el.child(Self::share_notice(theme, share, cx))
             })
@@ -106,7 +111,13 @@ impl Desktop {
                             .child(Self::share_qr(theme, share.id, slot, traced, cx)),
                     ),
             )
-            .child(self.result_footer(theme, share, pending, cx));
+            .child(Self::result_footer(
+                theme,
+                share,
+                revealed,
+                link.is_some(),
+                cx,
+            ));
         // The result's natural height owns scrolling, including expanded links
         // and the stacked QR layout in a narrow window.
         column()
@@ -124,7 +135,104 @@ impl Desktop {
             .children(self.intro_layers(theme, intro, layout, cx))
     }
 
-    fn result_footer(&self, theme: Theme, share: &Share, pending: bool, cx: &Context<Self>) -> Div {
+    /// Compact single-column summary for shares that ended without an active link
+    /// (for example, a startup or source failure on the sharing page).
+    pub(super) fn share_settled(
+        &self,
+        theme: Theme,
+        share: &Share,
+        layout: FlowLayout,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let failed = matches!(share.state, ShareState::Failed { .. });
+        let card = theme
+            .card()
+            .w_full()
+            .max_w(px(SETTLED_PANEL_WIDTH))
+            .flex_shrink_0()
+            .p(px(layout.panel_padding()))
+            .gap(px(RESULT_SECTION_GAP))
+            .child(settled_status(theme, share, failed, locale))
+            .child(file_summary(theme, share, share.visual_tone(), locale))
+            .when(share.has_notice(), |el| {
+                el.child(Self::share_notice(theme, share, cx))
+            })
+            .child(self.settled_footer(theme, share, failed, cx))
+            .with_animation(
+                ("share-settled", share.id),
+                Animation::new(Duration::from_millis(if cx.reduce_motion() {
+                    1
+                } else {
+                    MOTION_MS
+                }))
+                .with_easing(ease_out_quint()),
+                gpui::Styled::opacity,
+            );
+        column()
+            .relative()
+            .w_full()
+            .min_h(px(stage_height(layout)))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .child(card)
+    }
+
+    fn settled_footer(&self, theme: Theme, share: &Share, failed: bool, cx: &Context<Self>) -> Div {
+        let locale = language(cx);
+        let (control_text, control_icon, control_action) = share.control();
+        let new_share = Self::button(
+            "settled-new-share",
+            locale.text(Text::NewShare),
+            Icon::Plus,
+            if failed {
+                ButtonStyle::Secondary
+            } else {
+                ButtonStyle::Primary
+            },
+            Action::ResetShare,
+            cx,
+        );
+        let control = Self::button(
+            "settled-control",
+            locale.text(control_text),
+            control_icon,
+            if failed {
+                ButtonStyle::Primary
+            } else {
+                ButtonStyle::Secondary
+            },
+            control_action,
+            cx,
+        );
+        row()
+            .justify_end()
+            .flex_wrap()
+            .gap(px(8.))
+            .pt(px(16.))
+            .border_t_1()
+            .border_color(theme.border())
+            .child(if failed {
+                row()
+                    .gap(px(8.))
+                    .child(new_share)
+                    .child(control.focus_handle(&self.primary_focus))
+            } else {
+                row()
+                    .gap(px(8.))
+                    .child(control)
+                    .child(new_share.focus_handle(&self.primary_focus))
+            })
+    }
+
+    fn result_footer(
+        theme: Theme,
+        share: &Share,
+        revealed: bool,
+        ready: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
         row()
             .justify_between()
@@ -137,28 +245,25 @@ impl Desktop {
                 row()
                     .min_h(px(COMPACT_BUTTON_HEIGHT))
                     .gap(px(7.))
-                    .opacity(if !pending && share.finished() { 0. } else { 1. })
+                    .opacity(if ready { 1. } else { 0. })
                     .child(icon(Icon::Monitor, 16.).text_color(theme.muted_text()))
                     .child(theme.caption(locale.text(Text::KeepOpenToReceive))),
             )
-            .when(!pending, |el| {
+            .when(revealed, |el| {
                 el.child(
                     row()
                         .gap(px(8.))
-                        .when(!self.runtime.is_preview(), |el| {
+                        .child({
                             let (text, symbol, action) = share.control();
-                            el.child(
-                                Self::button(
-                                    "result-control",
-                                    locale.text(text),
-                                    symbol,
-                                    ButtonStyle::Quiet,
-                                    action,
-                                    cx,
-                                )
-                                .compact()
-                                .disabled(matches!(share.state, ShareState::Stopping)),
+                            Self::button(
+                                "result-control",
+                                locale.text(text),
+                                symbol,
+                                ButtonStyle::Quiet,
+                                action,
+                                cx,
                             )
+                            .compact()
                         })
                         .child(
                             Self::button(
@@ -297,10 +402,23 @@ fn result_status(theme: Theme, share: &Share, state: ResultStatus, locale: Langu
         })
 }
 
-fn file_summary(theme: Theme, share: &Share, locale: Language) -> Div {
+fn settled_status(theme: Theme, share: &Share, failed: bool, locale: Language) -> Div {
+    let (status_text, status_tone) = share.status();
+    let color = status_tone.text(theme);
+    row()
+        .gap(px(7.))
+        .child(if failed {
+            icon(Icon::Alert, 16.).text_color(color).into_any_element()
+        } else {
+            theme.dot(status_tone).into_any_element()
+        })
+        .child(theme.caption(locale.text(status_text)).text_color(color))
+}
+
+fn file_summary(theme: Theme, share: &Share, tone: Tone, locale: Language) -> Div {
     row()
         .gap(px(16.))
-        .child(theme.icon_tile(share.symbol, Tone::Mint, RESULT_FILE_ICON_SIZE))
+        .child(theme.icon_tile(share.symbol, tone, RESULT_FILE_ICON_SIZE))
         .child(
             column()
                 .flex_1()

@@ -15,7 +15,20 @@ pub fn has_official_account(model: &Model) -> bool {
         .is_some_and(|view| !view.status.account.is_empty())
 }
 
-pub fn update_share(share: &mut Share, operation: &Operation, has_account: bool) {
+const fn stopping_cancelled(state: &ShareState) -> bool {
+    match state {
+        ShareState::Stopping { cancelled } => *cancelled,
+        ShareState::Live { .. } => false,
+        _ => true,
+    }
+}
+
+pub fn update_share(
+    share: &mut Share,
+    operation: &Operation,
+    has_account: bool,
+    locally_stopping: bool,
+) {
     // Freeze the account presence recorded when RelayAnonymousDisallowed was
     // first observed so later sign-ins or sign-outs never rewrite past failures.
     let frozen_has_account = match share.error() {
@@ -33,7 +46,13 @@ pub fn update_share(share: &mut Share, operation: &Operation, has_account: bool)
     match &operation.state {
         OperationState::Submitting => {
             share.omissions = None;
-            share.state = ShareState::Preparing { error: None };
+            share.state = if locally_stopping {
+                ShareState::Stopping {
+                    cancelled: stopping_cancelled(&share.state),
+                }
+            } else {
+                ShareState::Preparing { error: None }
+            };
         }
         OperationState::Rejected(_) => {
             share.omissions = None;
@@ -68,6 +87,12 @@ pub fn update_share(share: &mut Share, operation: &Operation, has_account: bool)
                     }
                     None => {}
                 }
+            }
+            if locally_stopping && !matches!(task.state, HostState::Finished { .. }) {
+                share.state = ShareState::Stopping {
+                    cancelled: stopping_cancelled(&share.state),
+                };
+                return;
             }
             match &task.state {
                 HostState::AwaitingAuthorization { authorization } => {
@@ -117,7 +142,9 @@ pub fn update_share(share: &mut Share, operation: &Operation, has_account: bool)
                     }
                 }
                 HostState::Stopping { .. } => {
-                    share.state = ShareState::Stopping;
+                    share.state = ShareState::Stopping {
+                        cancelled: stopping_cancelled(&share.state),
+                    };
                 }
                 HostState::Finished {
                     result,

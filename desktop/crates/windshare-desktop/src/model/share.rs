@@ -197,7 +197,11 @@ pub enum ShareState {
         publication: SharePublication,
         relay_status: Option<windshare_host::RelayStatus>,
     },
-    Stopping,
+    /// Stop or cancel has been requested and local serving is closed while
+    /// background relay deregistration completes.
+    Stopping {
+        cancelled: bool,
+    },
     Stopped {
         error: Option<ShareError>,
     },
@@ -249,7 +253,7 @@ impl Share {
             | ShareState::Failed { error, .. } => error.as_ref(),
             ShareState::AwaitingAuthorization(_)
             | ShareState::Live { .. }
-            | ShareState::Stopping => None,
+            | ShareState::Stopping { .. } => None,
         }
     }
 
@@ -285,10 +289,20 @@ impl Share {
         matches!(self.state, ShareState::Live { .. })
     }
 
+    pub const fn has_link_stage(&self) -> bool {
+        matches!(
+            self.state,
+            ShareState::Preparing { .. } | ShareState::Live { .. }
+        )
+    }
+
     pub const fn finished(&self) -> bool {
         matches!(
             self.state,
-            ShareState::Stopped { .. } | ShareState::Cancelled { .. } | ShareState::Failed { .. }
+            ShareState::Stopping { .. }
+                | ShareState::Stopped { .. }
+                | ShareState::Cancelled { .. }
+                | ShareState::Failed { .. }
         )
     }
 
@@ -316,6 +330,16 @@ impl Share {
             .map_or_else(|| contents.clone(), |size| format!("{contents} · {size}"))
     }
 
+    pub const fn visual_tone(&self) -> Tone {
+        match self.state {
+            ShareState::Failed { .. } => Tone::Rose,
+            ShareState::Stopping { .. }
+            | ShareState::Stopped { .. }
+            | ShareState::Cancelled { .. } => Tone::Neutral,
+            _ => self.tone,
+        }
+    }
+
     pub const fn status(&self) -> (Text, Tone) {
         match self.state {
             ShareState::AwaitingAuthorization(_) => (Text::AuthorizationRequired, Tone::Peach),
@@ -323,9 +347,12 @@ impl Share {
             ShareState::AwaitingNetwork { .. } => (Text::NetworkUnavailable, Tone::Peach),
             ShareState::Preparing { .. } => (Text::PreparingLink, Tone::Peach),
             ShareState::Live { .. } => (Text::Sharing, Tone::Mint),
-            ShareState::Stopping => (Text::StoppingShare, Tone::Peach),
-            ShareState::Stopped { .. } => (Text::ShareStopped, Tone::Neutral),
-            ShareState::Cancelled { .. } => (Text::ShareCancelled, Tone::Neutral),
+            ShareState::Stopping { cancelled: false } | ShareState::Stopped { .. } => {
+                (Text::ShareStopped, Tone::Neutral)
+            }
+            ShareState::Stopping { cancelled: true } | ShareState::Cancelled { .. } => {
+                (Text::ShareCancelled, Tone::Neutral)
+            }
             ShareState::Failed { .. } => (Text::ShareFailed, Tone::Rose),
         }
     }
@@ -382,8 +409,8 @@ impl Share {
             ),
             ShareState::Preparing { .. } => (Text::Cancel, Icon::Close, Action::StopShare(self.id)),
             ShareState::Live { .. } => (Text::StopSharing, Icon::Close, Action::StopShare(self.id)),
-            ShareState::Stopping => (Text::StoppingShare, Icon::Close, Action::StopShare(self.id)),
-            ShareState::Stopped { .. }
+            ShareState::Stopping { .. }
+            | ShareState::Stopped { .. }
             | ShareState::Cancelled { .. }
             | ShareState::Failed {
                 authorization: None,

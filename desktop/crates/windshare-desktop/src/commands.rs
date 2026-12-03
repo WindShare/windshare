@@ -6,10 +6,11 @@ use crate::{
         ReceiveFlow, SampleBundle, ShareFlow,
     },
     model::{Action, Overlay, Page, ShareState, TransferState},
-    sharing::{LinkKind, SharePublication},
+    sharing::{LinkDisclosure, LinkKind, SharePublication},
 };
 use gpui::{BorrowAppContext, ClipboardItem, Context, Focusable, Window};
 use std::time::Duration;
+use windshare_ui::Icon;
 
 const DEMO_LINK: &str = "https://windshare.example/s/kyoto-weekend";
 
@@ -48,6 +49,9 @@ impl Desktop {
             Action::Navigate(page) => self.navigate(page, window, cx),
             Action::NewShare => {
                 self.share_reveal_wakeup = None;
+                if matches!(self.share_flow, ShareFlow::Running(_)) {
+                    self.choose_return_sequence += 1;
+                }
                 self.share_flow = ShareFlow::Choose;
                 self.navigate(Page::Share, window, cx);
             }
@@ -99,7 +103,7 @@ impl Desktop {
             Action::SetSenderTrace(enabled) => self.set_sender_trace(enabled, cx),
             Action::OpenLogs => self.open_logs(cx),
             Action::EnlargeQr(id) => self.enlarge_qr(id, window, cx),
-            Action::StopShare(id) => self.stop_share(id, cx),
+            Action::StopShare(id) => self.stop_share(id, window, cx),
             Action::ShareAgain(id) => self.share_again(id, window, cx),
             Action::ConfigureShare(id) => self.configure_share(id, window, cx),
             Action::OpenAccount => self.open_account(window, cx),
@@ -145,27 +149,89 @@ impl Desktop {
         }
     }
 
-    fn stop_share(&mut self, id: usize, cx: &gpui::App) {
+    fn request_stop_share(&mut self, id: usize, cx: &mut Context<Self>) -> Option<bool> {
+        let was_live = {
+            let share = self.shares.iter().find(|share| share.id == id)?;
+            if share.finished() {
+                return None;
+            }
+            share.live()
+        };
         if self.runtime.is_preview() {
             if let Some(share) = self.shares.iter_mut().find(|share| share.id == id) {
-                share.state = match share.state {
-                    ShareState::Preparing { .. } => ShareState::Cancelled { error: None },
-                    ShareState::Live { .. } => ShareState::Stopped { error: None },
-                    _ => return,
+                share.state = if was_live {
+                    ShareState::Stopped { error: None }
+                } else {
+                    ShareState::Cancelled { error: None }
                 };
             }
         } else {
             self.stop_native_share(id, cx);
+            if let Some(share) = self.shares.iter_mut().find(|share| share.id == id) {
+                share.state = ShareState::Stopping {
+                    cancelled: !was_live,
+                };
+            }
+        }
+        Some(was_live)
+    }
+
+    fn stop_share(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(was_live) = self.request_stop_share(id, cx) else {
+            return;
+        };
+        let returned_to_choose = matches!(
+            self.share_flow,
+            ShareFlow::Running(run) if run.share_id == id
+        );
+        if returned_to_choose {
+            self.share_reveal_wakeup = None;
+            self.share_flow = ShareFlow::Choose;
+            self.choose_return_sequence += 1;
+        }
+        let mut closed_overlays = 0usize;
+        while matches!(
+            self.overlays.last().map(|frame| &frame.content),
+            Some(Overlay::Detail(share_id) | Overlay::ShareQr(share_id)) if *share_id == id
+        ) {
+            self.close_overlay(window, cx);
+            closed_overlays += 1;
+        }
+        if returned_to_choose && self.page == Page::Share && self.overlays.is_empty() {
+            self.focus_task(window, cx);
+        }
+        tracing::info!(
+            event = "share.stop_requested",
+            session = std::process::id(),
+            share_id = id,
+            was_live,
+            returned_to_choose,
+            closed_overlays,
+            preview = self.runtime.is_preview(),
+        );
+        if was_live {
+            self.notify_with_action(
+                Text::SharingStoppedToast,
+                Some((Text::ShareAgain, Icon::Refresh, Action::ShareAgain(id))),
+                cx,
+            );
+        } else {
+            self.notify(Text::ShareCancelledToast, cx);
         }
     }
 
     fn share_again(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.toast = None;
         if self.runtime.is_preview() {
             if let Some(share) = self.shares.iter_mut().find(|share| share.id == id) {
                 share.state = ShareState::Live {
                     publication: SharePublication::preview(id),
                     relay_status: None,
                 };
+                let run = self.share_run(id, cx);
+                self.link_disclosure = LinkDisclosure::Summary;
+                self.navigate(Page::Share, window, cx);
+                self.present_share(run, window, cx);
             }
         } else {
             self.repeat_native_share(id, window, cx);
@@ -174,8 +240,8 @@ impl Desktop {
 
     fn reset_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.share_reveal_wakeup = None;
-        if let ShareFlow::Running(run) = self.share_flow
-            && self.shares.iter().any(|share| {
+        if let ShareFlow::Running(run) = self.share_flow {
+            if self.shares.iter().any(|share| {
                 share.id == run.share_id
                     && matches!(
                         share.state,
@@ -184,9 +250,10 @@ impl Desktop {
                             | ShareState::AwaitingConfiguration { .. }
                             | ShareState::AwaitingNetwork { .. }
                     )
-            })
-        {
-            self.stop_share(run.share_id, cx);
+            }) {
+                self.request_stop_share(run.share_id, cx);
+            }
+            self.choose_return_sequence += 1;
         }
         self.share_flow = ShareFlow::Choose;
         self.focus_task(window, cx);
