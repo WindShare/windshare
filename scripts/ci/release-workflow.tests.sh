@@ -127,6 +127,8 @@ assert_contains "$official_network" 'probe "/downloads/latest" "text/plain"'
 assert_contains "$official_network" 'probe "/downloads/manifest.json" "application/json"'
 assert_contains "$official_network" 'probe "/downloads/${mirrored_version}/SHA256SUMS" ""'
 assert_contains "$official_network" 'probe "/.well-known/windshare-network" "application/json"'
+assert_contains "$official_network" 'sudo /usr/local/sbin/windshare-install-downloads install %s <stage_dir> <sums_sha256>'
+assert_not_contains "$official_network" 'sync-downloads'
 assert_contains "$linux_gate" 'package|package-relay)'
 assert_contains "$weekly" 'release.ps1 -Version v0.0.0 -CommitSHA $env:GITHUB_SHA -NativeProfile windows-ntfs -Mode verify'
 [ "$(grep -Ec '^[[:space:]]+contents:[[:space:]]+write[[:space:]]*$' "$workflow")" -eq 1 ] ||

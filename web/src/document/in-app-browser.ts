@@ -22,13 +22,19 @@ const WECHAT_PATTERN = /MicroMessenger\//i
 const QQ_IN_APP_PATTERN = /\bQQ\//i
 const IOS_PATTERN = /iPhone|iPad|iPod/i
 const ANDROID_PATTERN = /Android/i
-const DESKTOP_PATTERN = /WindowsWechat|MacWechat|UnifiedPC(?:Windows|Mac)Wechat|Windows NT|Macintosh/i
+const DESKTOP_PATTERN = /WindowsWechat|MacWechat|UnifiedPC(?:Windows|Mac)Wechat|Windows NT/i
+const MACINTOSH_PATTERN = /Macintosh/i
+const MOBILE_WEBKIT_PATTERN = /\bMobile\//i
 const MOBILE_LINUX_PATTERN = /Mobile|OpenHarmony|HarmonyOS/i
 
 function detectPlatform(userAgent: string): InAppBrowserPlatform {
   if (IOS_PATTERN.test(userAgent)) return 'ios'
   if (ANDROID_PATTERN.test(userAgent)) return 'android'
   if (DESKTOP_PATTERN.test(userAgent)) return 'desktop'
+  // iPadOS 13+ WKWebView desktop mode reports Macintosh alongside Mobile/... without iPad.
+  if (MACINTOSH_PATTERN.test(userAgent)) {
+    return MOBILE_WEBKIT_PATTERN.test(userAgent) ? 'ios' : 'desktop'
+  }
   if (/Linux/i.test(userAgent) && !MOBILE_LINUX_PATTERN.test(userAgent)) return 'desktop'
   return 'mobile'
 }

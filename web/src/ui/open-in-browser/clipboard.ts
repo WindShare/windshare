@@ -1,6 +1,9 @@
 /**
- * Copy text using the async Clipboard API when available, falling back to a
- * temporary read-only textarea for restricted in-app WebViews.
+ * Prefer the standard async Clipboard API on HTTPS origins so modern WebViews
+ * avoid deprecated DOM selection hacks. Keep `copyViaSelection` for non-HTTPS
+ * origins (where it runs synchronously before any `await`) and Chromium
+ * WebViews whose transient activation survives fast rejections; if WebKit drops
+ * the gesture after an async rejection, the caller shows a manual input fallback.
  */
 export async function copyShareUrl(url: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
@@ -8,7 +11,7 @@ export async function copyShareUrl(url: string): Promise<boolean> {
       await navigator.clipboard.writeText(url)
       return true
     } catch {
-      // Restricted WebViews often reject navigator.clipboard outside narrow gestures.
+      // Fall through to legacy selection copy; callers expose a manual input if WebKit drops the gesture.
     }
   }
   return copyViaSelection(url)

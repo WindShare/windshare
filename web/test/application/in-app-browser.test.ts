@@ -30,6 +30,21 @@ describe('in-app browser detection and handoff URLs', () => {
       { app: 'wechat', platform: 'ios' },
     ],
     [
+      'iPadOS 13+ desktop-mode WeChat',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.48(0x1800302c) NetType/WIFI Language/zh_CN',
+      { app: 'wechat', platform: 'ios' },
+    ],
+    [
+      'iPadOS 13+ desktop-mode QQ',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 QQ/9.0.50.612 V1_IPH_SQ_9.0.50',
+      { app: 'qq', platform: 'ios' },
+    ],
+    [
+      'macOS generic desktop WeChat without MacWechat token',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36 MicroMessenger/4.0.0',
+      { app: 'wechat', platform: 'desktop' },
+    ],
+    [
       'HarmonyOS WeChat',
       'Mozilla/5.0 (Phone; OpenHarmony 5.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 MicroMessenger/8.0.50',
       { app: 'wechat', platform: 'mobile' },

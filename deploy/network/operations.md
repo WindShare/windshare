@@ -175,7 +175,8 @@ networks in both zones. Record access ISP, endpoints, loss, throughput, registra
 success, and first-join success through the final admitted pair. Keep
 `global_pair_covers_mainland=false` until that pair has measured coverage.
 
-On real iOS and Android devices, record WeChat/QQ versions and results for preview,
-single-file saving, streamed ZIP, and WebRTC. The receiver currently gives those
-embedded browsers a system-browser hint; it does not assert an unmeasured support
-matrix or block preview. Keep the same link origin when testing resume.
+On real iOS, iPadOS, and Android devices, record WeChat/QQ versions and verify the
+upfront external-browser guide: direct share links should preserve the `#fragment`
+through the app's native "Open in Browser" handoff and copy-link fallback, while
+preview, file saving, streamed ZIP, WebRTC, and same-origin resume are verified in
+the system browser.
