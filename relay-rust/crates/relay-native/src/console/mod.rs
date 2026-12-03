@@ -222,8 +222,8 @@ impl Console {
             Outcome::Reply(reply) => reply,
             Outcome::ViewContribution(runtime) => Reply::ok(runtime.contribution_view()?),
             Outcome::UpdateContribution(runtime, changes) => {
-                let updated = runtime.update_contribution(changes, i64::try_from(now / 1_000)?)?;
-                Reply::ok(serde_json::to_value(updated)?)
+                let policy = runtime.update_contribution(changes, i64::try_from(now / 1_000)?)?;
+                Reply::ok(json!({ "policy": policy }))
             }
         };
         tracing::debug!(

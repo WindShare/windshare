@@ -96,21 +96,20 @@ impl Database {
         generations: &[Generation],
         contribution: Option<ContributionPolicy>,
         prepare_access: impl FnOnce(Vec<AuthorityState>) -> Result<T>,
-    ) -> Result<(T, bool)> {
+    ) -> Result<T> {
         if budgets.is_empty() && generations.is_empty() && contribution.is_none() {
-            return Ok((prepare_access(Vec::new())?, false));
+            return prepare_access(Vec::new());
         }
         self.budget_transaction(budgets, |transaction| {
-            let disabled = contribution
-                .map(|policy| super::contribution::write(transaction, policy))
-                .transpose()?
-                .unwrap_or(false);
+            if let Some(policy) = contribution {
+                super::contribution::write(transaction, policy)?;
+            }
             let authorities = generations
                 .iter()
                 .map(|&generation| save_authority(transaction, generation.into()))
                 .collect::<Result<_>>()?;
             // Rejecting the prepared trust cache must roll back billing periods and contribution.
-            Ok((prepare_access(authorities)?, disabled))
+            prepare_access(authorities)
         })
     }
 

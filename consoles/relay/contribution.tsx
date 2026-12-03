@@ -118,16 +118,14 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
     }
     saveAction.clearFeedback()
     void toggleAction.run(async () => {
-      const updated = await api.updateContribution({ enabled: true })
-      onPolicySaved(updated.policy)
+      onPolicySaved(await api.updateContribution({ enabled: true }))
       setEdits({})
       return message(relayCopy, 'contributionEnabled')
     })
   }
 
   async function confirmDisable() {
-    const updated = await api.updateContribution({ enabled: false })
-    onPolicySaved(updated.policy)
+    onPolicySaved(await api.updateContribution({ enabled: false }))
     setEdits({})
     toggleAction.clearFeedback()
     saveAction.clearFeedback()
@@ -157,8 +155,7 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
         void saveAction.run(async () => {
           const changes = parseContributionChanges(edits)
           if (!changes) throw new MessageError(message(relayCopy, 'invalidValues'))
-          const updated = await api.updateContribution(changes)
-          onPolicySaved(updated.policy)
+          onPolicySaved(await api.updateContribution(changes))
           setEdits({})
           return message(relayCopy, 'limitsSaved')
         })

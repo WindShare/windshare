@@ -167,12 +167,6 @@ impl PolicyChanges {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-pub struct Update {
-    pub policy: Policy,
-    pub disabled_notice: bool,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct NodeBounds {
     ceiling: Ceiling,

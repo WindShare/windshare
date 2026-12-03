@@ -49,14 +49,15 @@ impl Runtime {
         &self,
         changes: super::contribution::PolicyChanges,
         timestamp: i64,
-    ) -> Result<super::contribution::Update> {
+    ) -> Result<super::contribution::Policy> {
         changes.validate()?;
         let local = self
             .local_contribution
             .get()
             .ok_or_else(|| anyhow!("local contribution policy is unavailable"))?;
         let writer = self.lock_control()?;
-        let policy = changes.apply_to(local.policy()?);
+        let previous = local.policy()?;
+        let policy = changes.apply_to(previous);
         policy.validate()?;
         let mut settings = self
             .state
@@ -72,13 +73,13 @@ impl Runtime {
         let effective_daily_bytes = settings.contribution.daily_bytes;
         let effective_bytes_per_second = settings.contribution.bytes_per_second;
         let generations = settings.validate()?;
-        let disabled_notice =
-            self.commit_settings(settings, &generations, Some(policy), timestamp)?;
+        self.commit_settings(settings, &generations, Some(policy), timestamp)?;
         drop(writer);
         tracing::info!(
             event = "contribution_policy_changed",
             timestamp,
             ?changes,
+            previous_enabled = previous.enabled,
             enabled = policy.enabled,
             daily_bytes = policy.daily_bytes,
             effective_daily_bytes,
@@ -86,12 +87,8 @@ impl Runtime {
             public_bytes_per_second = policy.bytes_per_second,
             effective_bytes_per_second,
             host_uplink = policy.host_uplink,
-            disabled_notice,
         );
-        Ok(super::contribution::Update {
-            policy,
-            disabled_notice,
-        })
+        Ok(policy)
     }
 
     #[cfg(test)]
@@ -99,9 +96,9 @@ impl Runtime {
         &self,
         policy: super::contribution::Policy,
         timestamp: i64,
-    ) -> Result<bool> {
-        self.update_contribution(policy.into(), timestamp)
-            .map(|updated| updated.disabled_notice)
+    ) -> Result<()> {
+        self.update_contribution(policy.into(), timestamp)?;
+        Ok(())
     }
 
     // The caller holds the control writer until publication, so quota reservations
@@ -121,8 +118,7 @@ impl Runtime {
             settings.contribution.daily_bytes = settings.ceiling.daily_bytes;
             settings.access.public_connections = settings.ceiling.connections.unwrap_or(usize::MAX);
         }
-        self.commit_settings(settings, generations, None, timestamp)?;
-        Ok(())
+        self.commit_settings(settings, generations, None, timestamp)
     }
 
     fn commit_settings(
@@ -131,7 +127,7 @@ impl Runtime {
         generations: &[Generation],
         contribution: Option<super::contribution::Policy>,
         timestamp: i64,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         ensure!(
             self.reporting_authority
                 .get()
@@ -169,14 +165,11 @@ impl Runtime {
                 .map(|policy| self.access.prepare_policy(policy, records))
                 .transpose()
         };
-        let (access, disabled) = match store {
+        let access = match store {
             Some(store) => store
                 .persist_node_settings(budgets, generations, contribution, prepare_access)
                 .context("persisting node settings")?,
-            None => (
-                prepare_access(generations.iter().copied().map(Into::into).collect())?,
-                false,
-            ),
+            None => prepare_access(generations.iter().copied().map(Into::into).collect())?,
         };
 
         self.publish_settings(
@@ -188,7 +181,7 @@ impl Runtime {
             },
             timestamp,
         );
-        Ok(disabled)
+        Ok(())
     }
 
     fn publish_settings(&self, prepared: PreparedSettings<'_>, timestamp: i64) {

@@ -364,13 +364,13 @@ fn headless_contribution_is_durable_and_independent_of_the_host_uplink() {
         ..Policy::default()
     };
     let changes = node.access.changes();
-    assert!(node.set_contribution(policy, now()).unwrap());
+    node.set_contribution(policy, now()).unwrap();
     assert!(changes.has_changed().unwrap());
     assert_eq!(
         describe(&node, &endpoint)["public_relay"]["state"],
         "disabled"
     );
-    assert!(!node.set_contribution(policy, now()).unwrap());
+    node.set_contribution(policy, now()).unwrap();
     drop(node);
     let node = open();
     assert_eq!(
@@ -385,18 +385,15 @@ fn headless_contribution_is_durable_and_independent_of_the_host_uplink() {
         assert_eq!(state.settings.contribution.bytes_per_second, None);
         assert_eq!(state.settings.host_uplink, None);
     }
-    assert!(
-        !node
-            .set_contribution(
-                Policy {
-                    enabled: true,
-                    daily_bytes: Some(0),
-                    ..policy
-                },
-                now(),
-            )
-            .unwrap()
-    );
+    node.set_contribution(
+        Policy {
+            enabled: true,
+            daily_bytes: Some(0),
+            ..policy
+        },
+        now(),
+    )
+    .unwrap();
     assert_eq!(
         describe(&node, &endpoint)["public_capacity_bytes_per_second"],
         2_000_000
@@ -445,7 +442,7 @@ fn contribution_updates_apply_synchronously_even_when_config_file_is_broken() {
         connections: 32,
         host_uplink: Some(25_000_000),
     };
-    assert!(node.set_contribution(updated, now()).unwrap());
+    node.set_contribution(updated, now()).unwrap();
     let descriptor = describe(&node, &endpoint);
     assert_eq!(descriptor["public_relay"]["state"], "disabled");
     assert_eq!(descriptor["public_capacity_bytes_per_second"], 5_000_000);
@@ -507,19 +504,17 @@ fn disabling_contribution_clears_community_caps_when_no_static_ceiling_is_config
     let node = Runtime::default();
     node.configure(Settings::default(), store).unwrap();
     assert!(node.access.public_connections() < usize::MAX);
-    assert!(
-        node.set_contribution(
-            Policy {
-                enabled: false,
-                daily_bytes: Some(0),
-                bytes_per_second: Some(1_000_000),
-                connections: 4,
-                host_uplink: Some(10_000_000),
-            },
-            now(),
-        )
-        .unwrap()
-    );
+    node.set_contribution(
+        Policy {
+            enabled: false,
+            daily_bytes: Some(0),
+            bytes_per_second: Some(1_000_000),
+            connections: 4,
+            host_uplink: Some(10_000_000),
+        },
+        now(),
+    )
+    .unwrap();
     assert_eq!(node.access.public_connections(), usize::MAX);
     let state = node.state.lock().unwrap();
     assert_eq!(state.settings.contribution.daily_bytes, None);
@@ -699,20 +694,25 @@ fn capped_authority_and_non_contributing_nodes_keep_preemption_disabled() {
     assert_eq!(self_hosted.governor.capacity(), Some(5_000_000));
 
     let events = capture_events(|| {
-        assert!(
-            self_hosted
-                .set_contribution(
-                    Policy {
-                        enabled: false,
-                        ..Policy::default()
-                    },
-                    now(),
-                )
-                .unwrap()
-        );
+        self_hosted
+            .set_contribution(
+                Policy {
+                    enabled: false,
+                    ..Policy::default()
+                },
+                now(),
+            )
+            .unwrap();
     });
     assert_eq!(self_hosted.governor.preemption_mode(), "disabled");
     assert_eq!(self_hosted.governor.capacity(), Some(5_000_000));
+    let policy_event = events
+        .iter()
+        .find(|entry| entry["fields"]["event"] == "contribution_policy_changed")
+        .expect("contribution_policy_changed event");
+    assert_eq!(policy_event["fields"]["previous_enabled"], true);
+    assert_eq!(policy_event["fields"]["enabled"], false);
+    assert!(policy_event["fields"].get("disabled_notice").is_none());
     let capacity_event = events
         .iter()
         .find(|entry| entry["fields"]["event"] == "governor_capacity_changed")

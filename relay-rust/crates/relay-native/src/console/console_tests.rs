@@ -733,10 +733,7 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
     });
     let updated = call(Method::POST, &explicit, 20_000);
     assert_eq!(updated.status, StatusCode::OK);
-    assert_eq!(
-        updated.body,
-        json!({"policy": explicit, "disabled_notice": false})
-    );
+    assert_eq!(updated.body, json!({"policy": explicit}));
     assert_eq!(
         call(Method::GET, &json!({}), 20_000).body["policy"],
         explicit
@@ -759,10 +756,7 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
         "host_uplink": 10_000_000,
     });
     assert_eq!(patched.status, StatusCode::OK);
-    assert_eq!(
-        patched.body,
-        json!({"policy": expected_after_patch, "disabled_notice": false})
-    );
+    assert_eq!(patched.body, json!({"policy": expected_after_patch}));
     assert_eq!(
         call(Method::GET, &json!({}), 25_000).body["policy"],
         expected_after_patch
@@ -787,17 +781,21 @@ fn contribution_endpoints_validate_and_persist_policy_updates() {
         "host_uplink": u64::MAX,
     });
     assert_eq!(disabled.status, StatusCode::OK);
-    assert_eq!(
-        disabled.body,
-        json!({"policy": expected_disabled, "disabled_notice": true})
-    );
+    assert_eq!(disabled.body, json!({"policy": expected_disabled}));
     let reenabled = call(Method::POST, &json!({"enabled": true}), 32_000);
     assert_eq!(reenabled.status, StatusCode::OK);
-    assert_eq!(reenabled.body["disabled_notice"], false);
-    assert_eq!(reenabled.body["policy"]["enabled"], true);
-    assert_eq!(reenabled.body["policy"]["daily_bytes"], i64::MAX as u64);
-    assert_eq!(reenabled.body["policy"]["bytes_per_second"], u64::MAX);
-    assert_eq!(reenabled.body["policy"]["connections"], 10);
+    assert_eq!(
+        reenabled.body,
+        json!({
+            "policy": {
+                "enabled": true,
+                "daily_bytes": i64::MAX as u64,
+                "bytes_per_second": u64::MAX,
+                "connections": 10,
+                "host_uplink": u64::MAX,
+            }
+        })
+    );
 }
 
 #[test]

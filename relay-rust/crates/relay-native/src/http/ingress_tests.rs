@@ -572,9 +572,18 @@ async fn console_contribution_post_updates_discovery_synchronously_without_retai
     );
     let receipt: serde_json::Value =
         serde_json::from_str(update_response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    assert_eq!(receipt["disabled_notice"], true);
-    assert_eq!(receipt["policy"]["enabled"], false);
-    assert_eq!(receipt["policy"]["daily_bytes"], 1_048_576);
+    assert_eq!(
+        receipt,
+        serde_json::json!({
+            "policy": {
+                "enabled": false,
+                "daily_bytes": 1_048_576,
+                "bytes_per_second": 2_000_000,
+                "connections": 64,
+                "host_uplink": 20_000_000,
+            }
+        })
+    );
 
     // Without running Runtime::maintain, discovery must reflect the update immediately.
     let (discovery_response, _) = exchange(
