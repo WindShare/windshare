@@ -485,50 +485,46 @@ describe('browser offer lifecycle', () => {
     expect(established.peer.closeCalls).toBe(1)
   })
 
-  it('treats post-Open protocol violations as fatal and prunes local candidate overflow', async () => {
+  it('treats post-Open protocol violations as fatal', async () => {
     const duplicate = negotiationFixture()
     const duplicateChannel = await openChannel(duplicate)
     duplicate.route.push(answerSignal())
     await duplicateChannel.done
     expect(duplicate.peer.closeCalls).toBe(1)
+  })
 
+  it('prunes local candidate overflow before Open without closing negotiation', async () => {
     const overflow = negotiationFixture(1)
-    const overflowChannel = await openChannel(overflow)
+    const facts: PeerProviderFact[] = []
+    const observer: PeerOfferAttemptObserver = {
+      offerCreated() {}, offerSent() {}, answerReceived() {}, dataChannelOpened() {},
+      providerFact: (fact) => { facts.push(fact) },
+    }
+    const opening = overflow.factory.offer(overflow.route, overflow.signal, observer)
+    await settle()
     overflow.peer.emitCandidate('candidate:5005 1 UDP 2113937151 192.0.2.1 5005 typ host')
     overflow.peer.emitCandidate('candidate:5006 1 UDP 2113937151 192.0.2.1 5006 typ host')
     await settle()
+    expect(overflow.route.sent.filter((message) => (
+      message.kind === SIGNAL_KIND_CANDIDATE
+    ))).toEqual([
+      expect.objectContaining({
+        payload: expect.objectContaining({
+          candidate: 'candidate:5005 1 UDP 2113937151 192.0.2.1 5005 typ host',
+        }),
+      }),
+    ])
+    expect(
+      facts
+        .filter((fact) => fact.kind === 'candidate')
+        .map((fact) => fact.disposition),
+    ).toEqual(['accepted', 'budget'])
+
+    await establish(overflow)
+    const overflowChannel = await opening
     expect(overflowChannel.state).toBe('open')
     expect(overflow.peer.closeCalls).toBe(0)
     await overflowChannel.close()
-  })
-
-  it('keeps Open P2P alive when a late candidate cannot use relay signaling', async () => {
-    const fixture = negotiationFixture()
-    const channel = await openChannel(fixture)
-    fixture.route.failSends(new Error('relay signaling lost'))
-    fixture.peer.emitCandidate('candidate:5007 1 UDP 2113937151 192.0.2.1 5007 typ host')
-    await settle()
-
-    expect(channel.state).toBe('open')
-    expect(fixture.peer.closeCalls).toBe(0)
-    await channel.close()
-  })
-
-  it('reconciles native Open before a same-turn signaling write failure', async () => {
-    const fixture = negotiationFixture()
-    const opening = fixture.factory.offer(fixture.route, fixture.signal)
-    await settle()
-    fixture.route.push(answerSignal())
-    await settle()
-    fixture.route.failSends(new Error('same-turn relay loss'))
-
-    fixture.peer.raw.open()
-    fixture.peer.emitCandidate('candidate:5008 1 UDP 2113937151 192.0.2.1 5008 typ host')
-    const channel = await opening
-    await settle()
-    expect(channel.state).toBe('open')
-    expect(fixture.peer.closeCalls).toBe(0)
-    await channel.close()
   })
 
   it('fails typed on invalid browser and signaling boundaries', async () => {
@@ -567,6 +563,53 @@ describe('browser offer lifecycle', () => {
 })
 
 describe('browser candidate signaling isolation', () => {
+  it('keeps an open DataChannel alive and disables signaling when a pre-publish candidate send fails', async () => {
+    const fixture = negotiationFixture()
+    fixture.peer.ice.select(null)
+    const opening = fixture.factory.offer(fixture.route, fixture.signal)
+    await settle()
+    fixture.route.push(answerSignal())
+    await settle()
+    fixture.peer.raw.open()
+    await settle()
+
+    fixture.route.failSends(new Error('relay signaling lost'))
+    fixture.peer.emitCandidate('candidate:5007 1 UDP 2113937151 192.0.2.1 5007 typ host')
+    await settle()
+
+    expect(fixture.route.failedSendCalls).toBe(1)
+    expect(fixture.route.cancelCalls).toBe(1)
+    expect(fixture.peer.closeCalls).toBe(0)
+
+    fixture.peer.emitCandidate('candidate:5013 1 UDP 2113937151 192.0.2.1 5013 typ host')
+    await settle()
+    expect(fixture.route.failedSendCalls).toBe(1)
+
+    fixture.peer.ice.select('host')
+    const channel = await opening
+    expect(channel.state).toBe('open')
+    expect(fixture.peer.closeCalls).toBe(0)
+    await channel.close()
+  })
+
+  it('reconciles native Open before a same-turn signaling write failure', async () => {
+    const fixture = negotiationFixture()
+    const opening = fixture.factory.offer(fixture.route, fixture.signal)
+    await settle()
+    fixture.route.push(answerSignal())
+    await settle()
+    fixture.route.failSends(new Error('same-turn relay loss'))
+
+    fixture.peer.raw.open()
+    fixture.peer.emitCandidate('candidate:5008 1 UDP 2113937151 192.0.2.1 5008 typ host')
+    const channel = await opening
+    await settle()
+    expect(fixture.route.failedSendCalls).toBe(1)
+    expect(channel.state).toBe('open')
+    expect(fixture.peer.closeCalls).toBe(0)
+    await channel.close()
+  })
+
   it('publishes the open channel while candidate signaling remains blocked', async () => {
     const fixture = negotiationFixture()
     const opening = fixture.factory.offer(fixture.route, fixture.signal)
@@ -838,6 +881,7 @@ class ControlledRoute implements SignalingRoute {
   readonly sendSignals: AbortSignal[] = []
   sendOperation: Promise<void> | undefined
   cancelCalls = 0
+  failedSendCalls = 0
   #controller!: ReadableStreamDefaultController<ConnectivitySignal>
   #sendFailure: unknown
 
@@ -855,6 +899,7 @@ class ControlledRoute implements SignalingRoute {
   send(signal: ConnectivitySignal, abort?: AbortSignal): Promise<void> {
     abort?.throwIfAborted()
     if (this.#sendFailure !== undefined) {
+      this.failedSendCalls += 1
       return Promise.reject(this.#sendFailure)
     }
     this.sent.push(structuredClone(signal))
