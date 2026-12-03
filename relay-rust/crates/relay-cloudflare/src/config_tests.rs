@@ -48,4 +48,20 @@ fn alarms_only_move_earlier_and_profile_fits_binary_attachments() {
     budget()
         .check(limits().retained_flows_per_connection)
         .unwrap();
+    let full_regular = Counts::new(
+        CONNECTION_DATA_FRAMES - STARTUP_RESERVE_FRAMES,
+        CONNECTION_DATA_BYTES - STARTUP_RESERVE_FRAMES * MAX_DATA_BYTES,
+    );
+    let to_receiver = delivery_window(Direction::ToReceiver, Some(full_regular));
+    let to_sender = delivery_window(Direction::ToSender, Some(full_regular));
+    assert_eq!(to_receiver, TO_RECEIVER_DELIVERY_WINDOW);
+    assert_eq!(to_sender, TO_SENDER_DELIVERY_WINDOW);
+    assert_eq!(
+        delivery_window(
+            Direction::ToSender,
+            Some(Counts::new(14, 14 * MAX_DATA_BYTES))
+        ),
+        Counts::new(2, MAX_DATA_BYTES)
+    );
+    assert!(to_receiver.frames > to_sender.frames);
 }

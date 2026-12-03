@@ -105,23 +105,40 @@ fn bidirectional_windows_survive_hibernation_without_sql_or_replay_credit() {
     let session = join(&mut host, &mut runtime, &f, 2);
     let mut writes = (host.writes, host.image_writes);
     let initial = [grants(&host, 1, session), grants(&host, 2, session)];
-    let mut total = Counts::ZERO;
+    assert_eq!(initial[0], config::TO_RECEIVER_DELIVERY_WINDOW);
+    // The signed fixture declares 16 sender receive frames (14 ordinary), so
+    // fair sharing across 7 business receivers clamps ToSender to 2 frames.
+    assert_eq!(
+        initial[1],
+        Counts::new(2, u64::from(OpaqueHeader::MAX_ENCODED_BYTES))
+    );
+    let mut totals = [Counts::ZERO; 2];
     for batch in 0..12 {
-        for size in [1, OpaqueHeader::MAX_ENCODED_BYTES - 20] {
-            for source in [2, 1] {
+        // Exercise a full-sized envelope on ToReceiver and the exact byte ceiling
+        // on ToSender (21 + (MAX_ENCODED_BYTES - 21) == MAX_ENCODED_BYTES) before consumption.
+        let steps = [
+            [1, 1],
+            [
+                OpaqueHeader::MAX_ENCODED_BYTES - 20,
+                OpaqueHeader::MAX_ENCODED_BYTES - 41,
+            ],
+        ];
+        for step_sizes in steps {
+            for (index, source) in [1_u64, 2_u64].into_iter().enumerate() {
                 let destination = if source == 1 { 2 } else { 1 };
+                let size = step_sizes[index];
                 let bytes = opaque(session, size);
                 let before = host.sent.len();
                 forward(&mut host, &mut runtime, source, session, size);
                 assert!(host.sent[before..].contains(&(connection(destination), bytes)));
+                totals[index].frames += 1;
+                totals[index].encoded_bytes += u64::from(size + 20);
             }
-            total.frames += 1;
-            total.encoded_bytes += u64::from(size + 20);
-            if total.frames == 1 {
+            if totals[0].frames == 1 {
                 admit(&mut host, &mut runtime, &f, session);
             }
         }
-        // Both complete envelopes still occupy the full window before consumption.
+        // Unconsumed envelopes still occupy the window before consumption feedback.
         let before = [grants(&host, 1, session), grants(&host, 2, session)];
         assert_eq!((host.writes, host.image_writes), writes);
         drop(runtime);
@@ -132,21 +149,21 @@ fn bidirectional_windows_survive_hibernation_without_sql_or_replay_credit() {
             [grants(&host, 1, session), grants(&host, 2, session)],
             before
         );
-        for destination in [1, 2] {
-            consume(&mut host, &mut runtime, destination, session, total);
+        for (index, destination) in [2_u64, 1_u64].into_iter().enumerate() {
+            consume(&mut host, &mut runtime, destination, session, totals[index]);
         }
         let after = [grants(&host, 1, session), grants(&host, 2, session)];
         for (index, count) in after.iter().enumerate() {
             assert_eq!(
                 *count,
                 Counts::new(
-                    initial[index].frames + total.frames,
-                    initial[index].encoded_bytes + total.encoded_bytes
+                    initial[index].frames + totals[index].frames,
+                    initial[index].encoded_bytes + totals[index].encoded_bytes
                 )
             );
         }
-        for destination in [1, 2] {
-            consume(&mut host, &mut runtime, destination, session, total);
+        for (index, destination) in [2_u64, 1_u64].into_iter().enumerate() {
+            consume(&mut host, &mut runtime, destination, session, totals[index]);
         }
         assert_eq!(
             [grants(&host, 1, session), grants(&host, 2, session)],
@@ -352,7 +369,8 @@ fn malformed_or_overcredit_payloads_never_forward() {
         host.registered(&mut runtime, &f);
         let session = join(&mut host, &mut runtime, &f, 2);
         if !oversized {
-            for _ in 0..config::delivery_window().frames {
+            let granted = grants(&host, 2, session);
+            for _ in 0..granted.frames {
                 forward(&mut host, &mut runtime, 2, session, 1);
             }
         }

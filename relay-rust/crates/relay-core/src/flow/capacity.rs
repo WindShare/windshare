@@ -82,6 +82,15 @@ impl<O: Observer> ConnectionLedger<O> {
         self.receive_capacity
     }
 
+    /// Effective ordinary delivery pool after clamping to the peer's handshake
+    /// declaration and subtracting the protected startup reserve.
+    pub const fn regular_capacity(&self) -> Option<Counts> {
+        if self.receive_capacity.is_none() {
+            return None;
+        }
+        Some(self.capacity_pools().regular)
+    }
+
     /// Additional ordinary credit needed to maintain a host-selected outstanding
     /// window. This is an advisory view, never a reservation or forwarding permit.
     pub fn window_credit(&self, flow: super::FlowKey, target: Counts) -> Option<Counts> {

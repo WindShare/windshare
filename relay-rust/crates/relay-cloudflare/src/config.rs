@@ -5,7 +5,7 @@ use std::time::Duration;
 use windshare_relay_core::{
     flow::{self, Counts},
     identifiers::{RelayIdentity, ShareId},
-    sessions::OpaqueHeader,
+    sessions::{Direction, OpaqueHeader},
     share::{AttachmentBudget, Limits, RetirementPolicy},
 };
 
@@ -22,10 +22,37 @@ const CONNECTION_ATTEMPTS: windshare_relay_core::share::AttemptRate =
 const RETAINED_FLOWS: usize = 32;
 const ATTACHMENT_BYTES: usize = 16_384;
 const ATTACHMENT_ENVELOPE_BYTES: usize = 512;
-const CONNECTION_FRAMES: u64 = 16;
-// Two envelopes permit batched feedback while seven receivers share the sender's
-// ordinary fourteen-frame pool. Startup capacity remains independently reserved.
-const SESSION_WINDOW_FRAMES: u64 = 2;
+const MAX_DATA_BYTES: u64 = OpaqueHeader::MAX_ENCODED_BYTES as u64;
+const STARTUP_RESERVE_FRAMES: u64 = 2;
+const MAX_RECEIVERS: u64 = MAX_BUSINESS_CONNECTIONS as u64 - 1;
+// Connection-wide delivery bounds. Receivers' ToSender envelopes carry small
+// signaling and request messages rather than bulk fragments, so frames can
+// exceed full-sized frame bytes while bytes keep Cloudflare's ~1 MiB ceiling.
+const CONNECTION_DATA_FRAMES: u64 = 64;
+const CONNECTION_DATA_BYTES: u64 = 16 * MAX_DATA_BYTES;
+// ToReceiver carries bulk responses and file fragments on each receiver's own
+// dedicated ledger. 14 frames fills the ordinary pool left after the 2-frame
+// startup reserve inside the 16-frame byte budget (~918 KiB).
+pub const TO_RECEIVER_DELIVERY_WINDOW: Counts = Counts::new(14, 14 * MAX_DATA_BYTES);
+// Every receiver's ToSender flow shares the sender connection's ledger and
+// carries only small control/request envelopes. Sizing each flow to 8 frames
+// and 1 full frame of bytes lets all 7 business receivers hold their full
+// window concurrently (7 * 8 = 56 <= 62 ordinary frames) while leaving half
+// the sender byte pool free for settling churn.
+pub const TO_SENDER_DELIVERY_WINDOW: Counts = Counts::new(8, MAX_DATA_BYTES);
+const _: () = assert!(
+    TO_SENDER_DELIVERY_WINDOW.frames > 0
+        && TO_SENDER_DELIVERY_WINDOW.encoded_bytes >= MAX_DATA_BYTES
+        && TO_RECEIVER_DELIVERY_WINDOW.frames > 0
+        && TO_RECEIVER_DELIVERY_WINDOW.encoded_bytes >= MAX_DATA_BYTES
+        && TO_SENDER_DELIVERY_WINDOW.frames * MAX_RECEIVERS
+            <= CONNECTION_DATA_FRAMES - STARTUP_RESERVE_FRAMES
+        && TO_SENDER_DELIVERY_WINDOW.encoded_bytes * MAX_RECEIVERS
+            <= CONNECTION_DATA_BYTES - STARTUP_RESERVE_FRAMES * MAX_DATA_BYTES
+        && TO_RECEIVER_DELIVERY_WINDOW.frames <= CONNECTION_DATA_FRAMES - STARTUP_RESERVE_FRAMES
+        && TO_RECEIVER_DELIVERY_WINDOW.encoded_bytes
+            <= CONNECTION_DATA_BYTES - STARTUP_RESERVE_FRAMES * MAX_DATA_BYTES
+);
 const SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_IDENTITY_DOMAIN: &[u8] = b"windshare/v2 relay-identity\0";
 
@@ -92,8 +119,7 @@ impl Route {
 }
 
 pub fn limits() -> Limits {
-    let capacity =
-        |frames| Counts::new(frames, frames * u64::from(OpaqueHeader::MAX_ENCODED_BYTES));
+    let capacity = |frames| Counts::new(frames, frames * MAX_DATA_BYTES);
     Limits {
         business_connections: MAX_BUSINESS_CONNECTIONS,
         handshakes: windshare_relay_core::share::HandshakeLimits {
@@ -107,8 +133,8 @@ pub fn limits() -> Limits {
         // physical write-loop exit.
         retirement: RetirementPolicy::AfterDiscard,
         delivery: flow::Limits::new(
-            capacity(CONNECTION_FRAMES),
-            capacity(2),
+            Counts::new(CONNECTION_DATA_FRAMES, CONNECTION_DATA_BYTES),
+            capacity(STARTUP_RESERVE_FRAMES),
             capacity(1),
             SETTLEMENT_TIMEOUT,
         )
@@ -121,11 +147,25 @@ pub const fn budget() -> AttachmentBudget {
         .expect("bounded binary attachment")
 }
 
-pub const fn delivery_window() -> Counts {
-    Counts::new(
-        SESSION_WINDOW_FRAMES,
-        SESSION_WINDOW_FRAMES * OpaqueHeader::MAX_ENCODED_BYTES as u64,
-    )
+pub const fn delivery_window(direction: Direction, regular_capacity: Option<Counts>) -> Counts {
+    match direction {
+        Direction::ToReceiver => TO_RECEIVER_DELIVERY_WINDOW,
+        Direction::ToSender => {
+            let Some(regular) = regular_capacity else {
+                return TO_SENDER_DELIVERY_WINDOW;
+            };
+            // Preserve equal access across all MAX_RECEIVERS business slots even
+            // when a sender declares a smaller receive bound than the host cap,
+            // while retaining at least one max-sized frame of byte headroom.
+            let fair_frames = regular.frames / MAX_RECEIVERS;
+            let frames = if fair_frames < TO_SENDER_DELIVERY_WINDOW.frames {
+                if fair_frames > 0 { fair_frames } else { 1 }
+            } else {
+                TO_SENDER_DELIVERY_WINDOW.frames
+            };
+            Counts::new(frames, TO_SENDER_DELIVERY_WINDOW.encoded_bytes)
+        }
+    }
 }
 
 /// Keep an earlier alarm: moving a deadline later must not cause a storage write.

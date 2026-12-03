@@ -19,6 +19,12 @@ impl<O: Observer> ShareRelay<O> {
             .map(crate::flow::ConnectionLedger::usage)
     }
 
+    /// Effective ordinary delivery pool for this connection generation, after
+    /// clamping to its handshake declaration and reserving startup capacity.
+    pub fn delivery_regular_capacity(&self, connection: ConnectionRef) -> Option<Counts> {
+        self.generations.ledger(&connection)?.regular_capacity()
+    }
+
     /// Read-only replenishment offer for a host-selected outstanding window.
     /// Grants, queued payloads and unconsumed submissions all occupy the window;
     /// duplicate feedback therefore cannot create additional credit. Hosts must
