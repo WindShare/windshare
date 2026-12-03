@@ -76,17 +76,25 @@ export class CodesWorkspace {
     )
   }
 
-  show(locale: Locale): void {
-    if (locale !== this.locale) {
-      const nextCopy = codeCopy(locale)
-      this.heading.textContent = nextCopy.title
-      this.formHeading.textContent = nextCopy.newBatch
-      this.form.localize(nextCopy)
-      this.generatedPanel?.view.localize(nextCopy)
-      this.locale = locale
-      this.render()
+  setLocale(locale: Locale): void {
+    if (locale === this.locale) return
+    const nextCopy = codeCopy(locale)
+    this.heading.textContent = nextCopy.title
+    this.formHeading.textContent = nextCopy.newBatch
+    this.form.localize(nextCopy)
+    this.generatedPanel?.view.localize(nextCopy)
+    this.locale = locale
+    this.render()
+  }
+
+  onEnter(): void {
+    if (this.loadState === 'idle') {
+      this.refresh()
+      return
     }
-    if (this.loadState === 'idle' || this.loadState === 'failed') {
+    // Retry a previously failed initial load on tab re-entry, unless unsaved one-time plaintext
+    // codes are currently displayed where an automatic GET /batches could race with a 401 expiry.
+    if (this.loadState === 'failed' && !this.hasUnsavedCodes()) {
       this.refresh()
     }
   }

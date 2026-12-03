@@ -244,10 +244,13 @@ class DonationsAdminApp {
       this.codes ??= new CodesWorkspace(this.api.codes, this.state.locale, () => {
         if (this.state.activeTab === 'codes') this.syncWorkspaceBar()
       })
-      if (this.mountedTab !== 'codes') this.workspaceViewSlot.replaceChildren(this.codes.element)
-      this.mountedTab = 'codes'
-      this.codes.show(this.state.locale)
-      this.syncWorkspaceBar()
+      this.codes.setLocale(this.state.locale)
+      if (this.mountedTab !== 'codes') {
+        this.workspaceViewSlot.replaceChildren(this.codes.element)
+        this.mountedTab = 'codes'
+        this.codes.onEnter()
+        this.syncWorkspaceBar()
+      }
       return
     }
 
