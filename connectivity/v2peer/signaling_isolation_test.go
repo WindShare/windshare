@@ -3,6 +3,7 @@ package v2peer
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -15,8 +16,10 @@ import (
 
 type blockedCandidateSession struct {
 	*testPeerSession
-	started chan struct{}
-	release chan struct{}
+	started    chan struct{}
+	canceled   chan struct{}
+	release    chan struct{}
+	candidates chan []byte
 }
 
 func (session *blockedCandidateSession) SendPeerControl(
@@ -26,11 +29,27 @@ func (session *blockedCandidateSession) SendPeerControl(
 	body []byte,
 ) (protocolsession.OperationDisposition, error) {
 	if kind == protocolsession.MessagePeerCandidate {
-		close(session.started)
-		select {
-		case <-ctx.Done():
-			return protocolsession.OperationDrop, context.Cause(ctx)
-		case <-session.release:
+		if session.candidates != nil {
+			session.candidates <- body
+		}
+		if session.started != nil {
+			select {
+			case <-session.started:
+			default:
+				close(session.started)
+			}
+			select {
+			case <-ctx.Done():
+				if session.canceled != nil {
+					select {
+					case <-session.canceled:
+					default:
+						close(session.canceled)
+					}
+				}
+				return protocolsession.OperationDrop, context.Cause(ctx)
+			case <-session.release:
+			}
 		}
 	}
 	return session.testPeerSession.SendPeerControl(ctx, op, kind, body)
@@ -38,14 +57,28 @@ func (session *blockedCandidateSession) SendPeerControl(
 
 type blockedCandidateOperation struct {
 	*receiverTestOperation
-	started chan struct{}
-	release chan struct{}
+	sendCalls atomic.Int32
+	started   chan struct{}
+	canceled  chan struct{}
+	release   chan struct{}
 }
 
 func (operation *blockedCandidateOperation) SendCandidate(ctx context.Context, body []byte) (protocolsession.OperationDisposition, error) {
-	close(operation.started)
+	operation.sendCalls.Add(1)
+	select {
+	case <-operation.started:
+	default:
+		close(operation.started)
+	}
 	select {
 	case <-ctx.Done():
+		if operation.canceled != nil {
+			select {
+			case <-operation.canceled:
+			default:
+				close(operation.canceled)
+			}
+		}
 		return protocolsession.OperationDrop, context.Cause(ctx)
 	case <-operation.release:
 		return operation.receiverTestOperation.SendCandidate(ctx, body)
@@ -53,11 +86,15 @@ func (operation *blockedCandidateOperation) SendCandidate(ctx context.Context, b
 }
 
 func TestReceiverAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
+	synctest.Test(t, testReceiverAdmissionProgressesWhileCandidateSendIsBlocked)
+}
+
+func testReceiverAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
 	var operation *blockedCandidateOperation
 	harness := newReceiverHarness(t, func(config *ReceiverFactoryConfig, signaling *receiverTestSignaling) {
 		operation = &blockedCandidateOperation{
 			receiverTestOperation: signaling.operation.(*receiverTestOperation),
-			started:               make(chan struct{}), release: make(chan struct{}),
+			started:               make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{}),
 		}
 		signaling.open = func(context.Context, ReceiverSignalingOperationBinding, []byte) (ReceiverSignalingOperation, error) {
 			return operation, nil
@@ -77,6 +114,15 @@ func TestReceiverAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
 	})
 	receiveTest(t, operation.started)
 	harness.openAndAwaitLane(t)
+	receiveTest(t, operation.canceled)
+	harness.peer.emitCandidate(&pion.ICECandidate{
+		Foundation: "2", Priority: 1, Address: "10.0.0.9", Port: 43001,
+		Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1,
+	})
+	synctest.Wait()
+	if got := operation.sendCalls.Load(); got != 1 {
+		t.Fatalf("post-open local candidate invoked SendCandidate: calls = %d, want 1", got)
+	}
 }
 
 func TestSenderAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
@@ -89,7 +135,9 @@ func testSenderAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
 	session := &blockedCandidateSession{
 		testPeerSession: newTestPeerSession(131),
 		started:         make(chan struct{}),
+		canceled:        make(chan struct{}),
 		release:         make(chan struct{}),
+		candidates:      make(chan []byte, 4),
 	}
 	factory := mustTestFactory(t, Config{
 		PeerConnections: PeerConnectionFactoryFunc(func(pion.Configuration) (PeerConnection, error) {
@@ -125,13 +173,25 @@ func testSenderAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
 		Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1,
 	})
 	receiveTest(t, session.started)
-	// An already-open direct channel must not inherit relay backpressure from
-	// optional candidate discovery. Leave that send blocked through admission.
+	receiveTest(t, session.candidates)
+	// DataChannel Open must cancel in-flight local candidate trickle and drop
+	// any subsequent local candidates so they cannot crowd lane admission.
 	peer.emitDataChannel(&pion.DataChannel{})
+	receiveTest(t, session.canceled)
 	if admitted := receiveTest(t, session.admissions); admitted != channel {
 		t.Fatal("admission did not receive the open direct channel")
 	}
 	assertPeerState(t, attempt.attached)
+	peer.emitCandidate(&pion.ICECandidate{
+		Foundation: "2", Priority: 1, Address: "10.0.0.9", Port: 43001,
+		Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1,
+	})
+	synctest.Wait()
+	select {
+	case body := <-session.candidates:
+		t.Fatalf("unexpected post-open local candidate sent over relay: %d bytes", len(body))
+	default:
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), peerTestTimeout)
 	defer cancel()
 	if err := attempt.cancelOperation(ctx); err != nil {

@@ -185,6 +185,7 @@ class OfferNegotiation {
   #readerTask: Promise<void> | undefined
   #openedChannel = false
   #signalingAvailable = true
+  #localCandidatesStopped = false
   readonly #localCandidateFingerprints = new Set<string>()
   readonly #candidateStop = new AbortController()
   #candidateTask: Promise<void> = Promise.resolve()
@@ -253,6 +254,7 @@ class OfferNegotiation {
       this.#events.push({ type: 'channel-done' })
     })
 
+    let openFailure: PeerOwnerFailure | undefined
     try {
       if (callerSignal.aborted) {
         aborted()
@@ -268,8 +270,7 @@ class OfferNegotiation {
       await this.#createAndSendOffer(operationSignal)
       await this.#processEvents(operationSignal)
     } catch (error) {
-      const failure = this.#recordOwnerFailure(error)
-      this.#opened.reject(failure.reason)
+      openFailure = this.#recordOwnerFailure(error)
     } finally {
       callerSignal.removeEventListener('abort', aborted)
       this.#peer.removeEventListener('icecandidate', this.#onIceCandidate)
@@ -296,6 +297,9 @@ class OfferNegotiation {
         // violates the reader-release contract during teardown.
       }
       await this.#channel.close().catch(() => undefined)
+      if (openFailure !== undefined) {
+        this.#opened.reject(openFailure.reason)
+      }
       this.#settled.resolve(undefined)
     }
   }
@@ -367,7 +371,7 @@ class OfferNegotiation {
       return 'continue'
     }
     if (event.type === 'local-candidate') {
-      if (this.#signalingAvailable) {
+      if (this.#signalingAvailable && !this.#localCandidatesStopped) {
         this.#queueCandidate(event.candidate, signal)
       }
       return 'continue'
@@ -386,6 +390,10 @@ class OfferNegotiation {
     if (this.#path.current !== undefined && this.#path.current !== this.#expected) throw new PeerNegotiationError('Selected ICE route does not match the offer purpose')
     if (!this.#openedChannel && this.#channel.state === 'open' && this.#path.current === this.#expected) {
       this.#openedChannel = true
+      // Stop local trickle candidates immediately so they do not queue ahead of
+      // lane_attach on the relay lane, while keeping the peer_offer operation
+      // open until authenticated lane admission completes.
+      this.#stopLocalCandidates()
       this.#observe((observer) => observer.dataChannelOpened(() => this.#candidateCounts()))
       this.#opened.resolve(this.#ownedChannel)
     }
@@ -419,7 +427,7 @@ class OfferNegotiation {
     // must not keep answer, Open, or teardown events behind an outbound send.
     const signal = AbortSignal.any([parent, this.#candidateStop.signal])
     this.#candidateTask = this.#candidateTask.then(async () => {
-      if (!this.#signalingAvailable || signal.aborted) return
+      if (!this.#signalingAvailable || this.#localCandidatesStopped || signal.aborted) return
       await this.#sendCandidate(candidate, signal)
     }).catch((reason: unknown) => {
       if (!this.#candidateStop.signal.aborted) this.#interrupt(reason)
@@ -450,12 +458,20 @@ class OfferNegotiation {
     }
   }
 
+  #stopLocalCandidates(): void {
+    if (this.#localCandidatesStopped) {
+      return
+    }
+    this.#localCandidatesStopped = true
+    this.#candidateStop.abort()
+  }
+
   #disableSignaling(): void {
     if (!this.#signalingAvailable) {
       return
     }
     this.#signalingAvailable = false
-    this.#candidateStop.abort()
+    this.#stopLocalCandidates()
     this.#reader?.cancel().catch(() => undefined)
   }
 
@@ -518,6 +534,7 @@ class OfferNegotiation {
       // Pion reports the same end-of-candidates marker as nil, so both adapters
       // keep gathering completion local instead of consuming wire candidate quota.
       if (candidate === undefined) return
+      if (this.#localCandidatesStopped) return
       const decision = this.#candidateBudget.accept(candidate.candidate ?? '')
       this.#fact(candidateFact(candidate.candidate ?? '', decision.reason))
       if (!decision.accepted) return

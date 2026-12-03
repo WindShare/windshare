@@ -1185,6 +1185,8 @@ describe('v2 receiver immediate dual-path policy', () => {
     await turn()
     expect(lanes.laneIds()).toEqual([1, 2])
     await turn()
+    expect(offers.routeCloseCalls).toBe(1)
+    expect(offers.peerCloseCalls).toBe(0)
 
     session.detach(2)
     await waitForMicrotaskCondition(

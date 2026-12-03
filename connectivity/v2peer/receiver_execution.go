@@ -122,13 +122,14 @@ type receiverExecution struct {
 	attachmentDone         chan struct{}
 	attachmentTerminalOwns bool
 
-	answerSeen       bool
-	channelOpened    bool
-	attachStarted    bool
-	candidateWriter  *candidatewriter.Writer
-	localCandidates  int
-	remoteCandidates int
-	queuedCandidates []v2signal.Candidate
+	answerSeen             bool
+	channelOpened          bool
+	attachStarted          bool
+	localCandidatesStopped bool
+	candidateWriter        *candidatewriter.Writer
+	localCandidates        int
+	remoteCandidates       int
+	queuedCandidates       []v2signal.Candidate
 }
 
 func newReceiverExecution(attempt *ReceiverAttempt) *receiverExecution {
@@ -377,10 +378,10 @@ func (execution *receiverExecution) settleAttemptEvent(
 func (execution *receiverExecution) handleEvent(event receiverEvent) (bool, receiverWorkflowResult) {
 	switch event.kind {
 	case receiverCandidateDelivered:
-		if delivery := event.delivery; delivery.Err != nil {
-			return false, receiverWorkflowDiagnostic(delivery.Err)
-		} else if delivery.Delivered {
+		if delivery := event.delivery; delivery.Delivered {
 			execution.localCandidates++
+		} else if delivery.Err != nil && !execution.localCandidatesStopped {
+			return false, receiverWorkflowDiagnostic(delivery.Err)
 		}
 		return false, receiverWorkflowResult{}
 	case receiverLocalCandidate:
@@ -415,7 +416,18 @@ func (execution *receiverExecution) handleEvent(event receiverEvent) (bool, rece
 	}
 }
 
+func (execution *receiverExecution) stopLocalCandidates() {
+	if execution.localCandidatesStopped {
+		return
+	}
+	execution.localCandidatesStopped = true
+	execution.candidateWriter.Stop()
+}
+
 func (execution *receiverExecution) sendLocalCandidate(candidate v2signal.Candidate) error {
+	if execution.localCandidatesStopped {
+		return nil
+	}
 	body, err := v2signal.EncodeCandidate(candidate)
 	if err != nil {
 		return err
@@ -493,6 +505,7 @@ func (execution *receiverExecution) startAttachment() error {
 	}
 	execution.channelOpened = true
 	execution.attachStarted = true
+	execution.stopLocalCandidates()
 	execution.attempt.phaseContext = phaseContext
 	execution.children.Go(func() {
 		grant, err := execution.attempt.lanes.RequestLane(phaseContext, 0)

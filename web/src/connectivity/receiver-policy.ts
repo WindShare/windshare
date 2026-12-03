@@ -146,6 +146,7 @@ interface InstalledPeer {
   readonly laneEpoch: number
   readonly peer: PeerChannel
   readonly route: SessionSignalingRoute
+  routeCloseTask?: Promise<void>
   closeTask?: Promise<void>
   unsubscribePathRoute?: () => void
 }
@@ -519,6 +520,12 @@ export class ReceiverConnectivity {
     if (pathRoute !== expected || !this.#admit(candidate.laneId, candidate.laneEpoch, pathRoute)) return false
     const installed: InstalledPeer = { ...candidate }
     this.#installedPeers.set(encodeBase64Url(candidate.peerPathId.copyBytes()), installed)
+    // Signaling is no longer needed once the lane is authenticated and installed;
+    // retire the peer_offer operation promptly on both endpoints instead of
+    // leaving it open until the peer lane detaches.
+    installed.routeCloseTask = Promise.resolve()
+      .then(() => candidate.route.close())
+      .catch(() => undefined)
     const unsubscribe = candidate.peer.subscribePathRoute?.((nextRoute) => {
       if (nextRoute === pathRoute || this.#lifetime.signal.aborted) return
       // Route class is authenticated lane metadata. Retiring the old lane
@@ -580,7 +587,7 @@ export class ReceiverConnectivity {
       // Record retirement before transport cleanup can finish the receive stream.
       retirement ?? this.#session.retireLane(installed.laneId, installed.laneEpoch),
       Promise.resolve().then(() => installed.peer.close()),
-      Promise.resolve().then(() => installed.route.close()),
+      installed.routeCloseTask ?? Promise.resolve().then(() => installed.route.close()),
     ]).then(() => {
       this.#peerCleanupTasks.delete(installed)
     })

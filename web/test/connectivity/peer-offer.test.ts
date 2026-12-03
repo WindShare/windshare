@@ -304,7 +304,8 @@ describe('browser offer lifecycle', () => {
 
   it('dedupes browser candidate callback replays before quota and event admission', async () => {
     const fixture = negotiationFixture(1)
-    const channel = await openChannel(fixture)
+    const opening = fixture.factory.offer(fixture.route, fixture.signal)
+    await settle()
 
     for (let index = 0; index < LOCAL_CANDIDATE_REPLAY_STRESS_COUNT; index += 1) {
       if (index % 2 === 0) fixture.peer.emitCandidate('candidate:5003 1 UDP 2113937151 192.0.2.1 5003 typ host')
@@ -324,13 +325,16 @@ describe('browser offer lifecycle', () => {
         },
       },
     ])
-    expect(channel.state).toBe('open')
     expect(fixture.peer.closeCalls).toBe(0)
 
     fixture.peer.emitCandidate('candidate:5004 1 UDP 2113937151 192.0.2.1 5004 typ host')
     await settle()
-    expect(channel.state).toBe('open')
     expect(fixture.route.sent.filter((message) => message.kind === SIGNAL_KIND_CANDIDATE)).toHaveLength(1)
+
+    await establish(fixture)
+    const channel = await opening
+    expect(channel.state).toBe('open')
+    expect(fixture.peer.closeCalls).toBe(0)
     await channel.close()
   })
 
@@ -647,7 +651,8 @@ describe('browser peer route readiness', () => {
 describe('browser ICE gathering completion', () => {
   it('treats Firefox end-of-candidates as completion rather than a wire candidate', async () => {
     const fixture = negotiationFixture(1)
-    const channel = await openChannel(fixture)
+    const opening = fixture.factory.offer(fixture.route, fixture.signal)
+    await settle()
 
     fixture.peer.emitEndOfCandidates()
     fixture.peer.emitCandidate('candidate:5009 1 UDP 2113937151 192.0.2.1 5009 typ host')
@@ -660,8 +665,40 @@ describe('browser ICE gathering completion', () => {
         payload: expect.objectContaining({ candidate: 'candidate:5009 1 UDP 2113937151 192.0.2.1 5009 typ host' }),
       }),
     ])
+    await establish(fixture)
+    const channel = await opening
     expect(channel.state).toBe('open')
     expect(fixture.peer.closeCalls).toBe(0)
+    await channel.close()
+  })
+
+  it('stops local candidate emission and aborts in-flight candidate send on DataChannel Open', async () => {
+    const fixture = negotiationFixture()
+    const opening = fixture.factory.offer(fixture.route, fixture.signal)
+    await settle()
+    fixture.route.push(answerSignal())
+    await settle()
+
+    fixture.route.sendOperation = neverSettles()
+    fixture.peer.emitCandidate('candidate:5011 1 UDP 2113937151 192.0.2.1 5011 typ host')
+    await settle()
+    const inflightSignal = fixture.route.sendSignals.at(-1)
+    expect(inflightSignal?.aborted).toBe(false)
+
+    fixture.peer.raw.open()
+    const channel = await opening
+    expect(channel.state).toBe('open')
+    expect(fixture.peer.closeCalls).toBe(0)
+    // Open stops outbound local trickle candidates without canceling the peer_offer
+    // operation prematurely before authenticated lane admission finishes.
+    expect(fixture.route.cancelCalls).toBe(0)
+    expect(inflightSignal?.aborted).toBe(true)
+
+    fixture.peer.emitCandidate('candidate:5012 1 UDP 2113937151 192.0.2.1 5012 typ host')
+    await settle()
+    expect(fixture.route.sent.filter((message) => (
+      message.kind === SIGNAL_KIND_CANDIDATE
+    ))).toHaveLength(1)
     await channel.close()
   })
 })
@@ -686,14 +723,9 @@ async function beginFatalWait(
     await settle()
     return { phase: 'opening', fixture, opening }
   }
-
-  const channel = await openChannel(fixture)
-  if (waitKind === 'ICE') {
-    fixture.peer.addCandidateOperation = neverSettles()
-    fixture.route.push(candidateSignal('pending-ICE'))
+  if (waitKind === 'signaling') {
+    const opening = fixture.factory.offer(fixture.route, fixture.signal)
     await settle()
-    expect(fixture.peer.addedCandidates.at(-1)).toEqual({ candidate: 'pending-ICE' })
-  } else {
     fixture.route.sendOperation = neverSettles()
     fixture.peer.emitCandidate('candidate:5010 1 UDP 2113937151 192.0.2.1 5010 typ host')
     await settle()
@@ -701,7 +733,14 @@ async function beginFatalWait(
       kind: SIGNAL_KIND_CANDIDATE,
       payload: { candidate: 'candidate:5010 1 UDP 2113937151 192.0.2.1 5010 typ host' },
     })
+    return { phase: 'opening', fixture, opening }
   }
+
+  const channel = await openChannel(fixture)
+  fixture.peer.addCandidateOperation = neverSettles()
+  fixture.route.push(candidateSignal('pending-ICE'))
+  await settle()
+  expect(fixture.peer.addedCandidates.at(-1)).toEqual({ candidate: 'pending-ICE' })
 
   fixture.peer.raw.receiveText(TERMINAL_INTENT_CONTROL)
   let closeSettled = false

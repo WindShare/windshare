@@ -277,17 +277,18 @@ type attemptExecution struct {
 	peer    PeerConnection
 	channel PeerDataChannel
 
-	children          sync.WaitGroup
-	phaseContext      context.Context
-	transport         *ownedPeerDataChannel
-	transportFailure  peerChannelFailure
-	openTransition    <-chan struct{}
-	candidateWriter   *candidatewriter.Writer
-	localCandidates   int
-	remoteCandidates  int
-	signaling         bool
-	operationCanceled bool
-	terminalAuthority bool
+	children               sync.WaitGroup
+	phaseContext           context.Context
+	transport              *ownedPeerDataChannel
+	transportFailure       peerChannelFailure
+	openTransition         <-chan struct{}
+	candidateWriter        *candidatewriter.Writer
+	localCandidates        int
+	remoteCandidates       int
+	localCandidatesStopped bool
+	signaling              bool
+	operationCanceled      bool
+	terminalAuthority      bool
 }
 
 func newAttemptExecution(
@@ -469,12 +470,16 @@ func (execution *attemptExecution) handleEvent(event attemptEvent) (bool, error)
 			return true, event.err
 		}
 		execution.phaseContext = event.admissionContext
+		execution.stopLocalCandidates()
 		execution.attempt.recorder.dataChannelOpened(execution.candidateCounts())
 		return false, nil
 	case attemptAdmission:
 		owned, admitted, err := execution.acceptAdmission(event)
 		if !owned {
 			return false, nil
+		}
+		if admitted {
+			execution.stopLocalCandidates()
 		}
 		execution.terminalAuthority = !admitted
 		return !admitted, err
@@ -524,8 +529,19 @@ func (execution *attemptExecution) addRemoteCandidate(
 	return nil
 }
 
+// Once the DataChannel opens, ICE has already established a working pair.
+// Stopping local candidate emission prevents tail candidates from competing
+// with lane_attach or catalog responses over a constrained relay lane.
+func (execution *attemptExecution) stopLocalCandidates() {
+	if execution.localCandidatesStopped {
+		return
+	}
+	execution.localCandidatesStopped = true
+	execution.candidateWriter.Stop()
+}
+
 func (execution *attemptExecution) sendLocalCandidate(candidate v2signal.Candidate) error {
-	if !execution.signaling {
+	if !execution.signaling || execution.localCandidatesStopped {
 		return nil
 	}
 	body, err := v2signal.EncodeCandidate(candidate)
@@ -543,14 +559,16 @@ func (execution *attemptExecution) acceptCandidateDelivery(delivery candidatewri
 	if !execution.signaling {
 		return nil
 	}
-	if delivery.Err != nil {
-		return delivery.Err
-	}
 	if delivery.Delivered {
 		execution.localCandidates++
 		execution.attempt.recorder.recordCandidateCounts(execution.candidateCounts())
 	}
-	return nil
+	if execution.localCandidatesStopped {
+		// Stopping the candidate writer on DataChannel Open cancels any
+		// in-flight candidate send; local shutdown is not a peer failure.
+		return nil
+	}
+	return delivery.Err
 }
 
 func (execution *attemptExecution) channelClosed(channelErr error) error {
