@@ -59,14 +59,18 @@ const (
 	// 8 KiB per session and cover >65 seconds at 1,000 operations/sec.
 	OperationReplayWindow = 65536
 
-	ControlQueueFrameLimit    = 256
-	ControlQueueByteLimit     = 4 * 1024 * 1024
-	DataQueueFrameLimit       = 1024
-	DataQueueByteLimit        = 64 * 1024 * 1024
-	MaximumControlBurst       = 8
-	RouterControlQueueLimit   = 256
-	RouterDataQueueLimit      = 1024
-	RouterMaximumControlBurst = 8
+	ControlQueueFrameLimit           = 256
+	ControlQueueByteLimit            = 4 * 1024 * 1024
+	UrgentControlQueueFrameLimit     = 32
+	UrgentControlQueueByteLimit      = 512 * 1024
+	BackgroundControlQueueFrameLimit = 64
+	BackgroundControlQueueByteLimit  = 1024 * 1024
+	DataQueueFrameLimit              = 1024
+	DataQueueByteLimit               = 64 * 1024 * 1024
+	MaximumControlBurst              = 8
+	RouterControlQueueLimit          = 256
+	RouterDataQueueLimit             = 1024
+	RouterMaximumControlBurst        = 8
 )
 
 var (

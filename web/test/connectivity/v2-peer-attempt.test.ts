@@ -13,6 +13,7 @@ import {
   LaneAdmissionTransportError,
   LaneInstallationError,
   OperationRetryError,
+  SessionRuntimeError,
   type ReceiverSessionRuntime,
 } from '../../src/session/runtime'
 import { classifyPeerAttemptFailure } from '../../src/connectivity/peer-failure'
@@ -68,6 +69,7 @@ class FakeSession {
   readonly ids = new Set([1])
   isClosed = false
   grantGate: Promise<void> | undefined
+  grantFailure: unknown
   adoptGate: Promise<void> | undefined
   installationGate: Promise<void> | undefined
   adoptFailure: unknown
@@ -100,6 +102,7 @@ class FakeSession {
     options: { readonly signal?: AbortSignal },
   ) {
     await optionalGate(this.grantGate, options.signal)
+    if (this.grantFailure !== undefined) throw this.grantFailure
     return this.grant
   }
 
@@ -567,6 +570,27 @@ describe('browser peer attempt phase executor', () => {
       reason: 'local-contract',
     })
     expect(session.isClosed).toBe(false)
+  })
+
+  it('classifies lane-scoped requestLaneGrant failures as retryable admission transport loss', async () => {
+    const { executor, offers, session } = fixture()
+    const peer = new CountingPeer()
+    session.grantFailure = new SessionRuntimeError('lane', 'Session writer queue is full')
+    const attempt = executor.createAttempt(attemptContext())
+    offers.opened.resolve(peer)
+
+    const result = await attempt.result
+    expect(result).toEqual({
+      type: 'failed',
+      failure: { kind: 'local-transient', phase: 'admission', reason: 'transport-loss' },
+    })
+    if (result.type !== 'failed') throw new Error('expected failed attempt result')
+    expect(classifyPeerAttemptFailure(result.failure)).toEqual({
+      type: 'retry-attempt',
+      reason: 'local-transient',
+    })
+    expect(session.isClosed).toBe(false)
+    expect(peer.closes).toBe(1)
   })
 })
 

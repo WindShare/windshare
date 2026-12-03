@@ -615,6 +615,18 @@ func (client *Requests) enqueueBestEffortCancel(call *Call, message protocolsess
 	}
 }
 
+// IsTransientLaneSendError reports whether an outbound send failed due to
+// per-lane queue backpressure, lane unavailability, or transport delivery loss
+// rather than a local protocol or configuration contract violation.
+func IsTransientLaneSendError(err error) bool {
+	if err == nil ||
+		errors.Is(err, protocolsession.ErrWriterTerminal) ||
+		errors.Is(err, protocolsession.ErrSessionTerminated) {
+		return false
+	}
+	return errors.Is(err, ErrLaneUnavailable) || retryableLaneFailure(err)
+}
+
 func retryableLaneFailure(err error) bool {
 	if errors.Is(err, protocolsession.ErrWriterTerminal) ||
 		errors.Is(err, protocolsession.ErrSessionTerminated) {

@@ -3,6 +3,8 @@ import { MESSAGE_KIND, type MessageKind, type SessionMessage } from './message'
 import { SessionRuntimeError } from './runtime-types'
 
 export const SESSION_CONTROL_QUEUE = 256
+export const SESSION_URGENT_CONTROL_QUEUE = 32
+export const SESSION_BACKGROUND_CONTROL_QUEUE = 64
 export const SESSION_SEND_TIMEOUT_MILLISECONDS = 30_000
 const CONTROL_NORMAL_BURST_LIMIT = 8
 
@@ -96,7 +98,7 @@ export class SessionWriter {
     if (message.data || !RECEIVER_OUTBOUND_KINDS.has(message.kind)) {
       throw new SessionRuntimeError('session', 'Receiver session writer only sends receiver control messages')
     }
-    if (this.#controlQueuedCount() >= SESSION_CONTROL_QUEUE) {
+    if (!this.#hasQueueCapacity(message.kind)) {
       throw new SessionRuntimeError('lane', 'Session writer queue is full')
     }
     const queue = this.#targetQueue(message.kind)
@@ -166,6 +168,19 @@ export class SessionWriter {
     if (tier === 'urgent') return this.#controlUrgent
     if (tier === 'background') return this.#controlBackground
     return this.#controlNormal
+  }
+
+  #hasQueueCapacity(kind: MessageKind): boolean {
+    // Urgent controls keep dedicated headroom independent of normal/background
+    // saturation; background candidates stay sub-capped within the regular pool.
+    const tier = classifyControlTier(kind)
+    if (tier === 'urgent') return this.#controlUrgent.length < SESSION_URGENT_CONTROL_QUEUE
+    const regularCount = this.#controlNormal.length + this.#controlBackground.length
+    if (tier === 'background') {
+      return this.#controlBackground.length < SESSION_BACKGROUND_CONTROL_QUEUE &&
+        regularCount < SESSION_CONTROL_QUEUE
+    }
+    return regularCount < SESSION_CONTROL_QUEUE
   }
 
   #controlQueuedCount(): number {

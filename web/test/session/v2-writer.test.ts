@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { EnvelopeSealer } from '../../src/session/envelope'
 import { decodeMessage, encodeBody, encodeMessage, MESSAGE_KIND } from '../../src/session/message'
-import { SESSION_SEND_TIMEOUT_MILLISECONDS, SessionWriter } from '../../src/session/writer'
+import {
+  SESSION_BACKGROUND_CONTROL_QUEUE,
+  SESSION_CONTROL_QUEUE,
+  SESSION_SEND_TIMEOUT_MILLISECONDS,
+  SESSION_URGENT_CONTROL_QUEUE,
+  SessionWriter,
+} from '../../src/session/writer'
 import { BackpressuredChannel, BINDING, deferred, KEY, openSent } from './v2-send-fixture'
 
 afterEach(() => vi.useRealTimers())
@@ -196,5 +202,58 @@ describe('session writer delivery ownership', () => {
     ])
     expect(sendTerminalSpy).not.toHaveBeenCalled()
     expect(failure).not.toHaveBeenCalled()
+  })
+
+  it('reserves urgent capacity when normal controls fill the queue', async () => {
+    const channel = new BackpressuredChannel()
+    const writer = new SessionWriter(channel, new EnvelopeSealer(KEY, BINDING), { onFailure: () => undefined })
+    const head = writer.send(message(1))
+    await channel.sending.promise
+
+    const pending: Promise<void>[] = []
+    for (let i = 0; i < SESSION_CONTROL_QUEUE; i += 1) {
+      pending.push(writer.send(message(10 + i)))
+    }
+    expect(() => writer.enqueue(message(999))).toThrow('Session writer queue is full')
+    expect(() => writer.enqueue(encodeMessage(MESSAGE_KIND.peerCandidate, 10n, encodeBody([]))))
+      .toThrow('Session writer queue is full')
+
+    for (let i = 0; i < SESSION_URGENT_CONTROL_QUEUE; i += 1) {
+      pending.push(writer.send(encodeMessage(MESSAGE_KIND.laneAttach, BigInt(1_000 + i), encodeBody([]))))
+    }
+    expect(() => writer.enqueue(encodeMessage(MESSAGE_KIND.peerPathControl, undefined, encodeBody([]))))
+      .toThrow('Session writer queue is full')
+
+    channel.unblock()
+    await Promise.all([head, ...pending])
+    const kinds = (await openSent(channel)).map(value => value.message.kind)
+    expect(kinds[1]).toBe(MESSAGE_KIND.laneAttach)
+  })
+
+  it('caps background candidates below the control limit so normal and urgent controls keep headroom', async () => {
+    const channel = new BackpressuredChannel()
+    const writer = new SessionWriter(channel, new EnvelopeSealer(KEY, BINDING), { onFailure: () => undefined })
+    const head = writer.send(message(1))
+    await channel.sending.promise
+
+    const pending: Promise<void>[] = []
+    for (let i = 0; i < SESSION_BACKGROUND_CONTROL_QUEUE; i += 1) {
+      pending.push(writer.send(encodeMessage(MESSAGE_KIND.peerCandidate, 10n, encodeBody([]))))
+    }
+    expect(() => writer.enqueue(encodeMessage(MESSAGE_KIND.peerCandidate, 10n, encodeBody([]))))
+      .toThrow('Session writer queue is full')
+
+    const remainingNormal = SESSION_CONTROL_QUEUE - SESSION_BACKGROUND_CONTROL_QUEUE
+    for (let i = 0; i < remainingNormal; i += 1) {
+      pending.push(writer.send(message(100 + i)))
+    }
+    expect(() => writer.enqueue(message(999))).toThrow('Session writer queue is full')
+
+    pending.push(writer.send(encodeMessage(MESSAGE_KIND.turnControl, undefined, encodeBody([]))))
+
+    channel.unblock()
+    await Promise.all([head, ...pending])
+    const kinds = (await openSent(channel)).map(value => value.message.kind)
+    expect(kinds[1]).toBe(MESSAGE_KIND.turnControl)
   })
 })

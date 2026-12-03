@@ -155,7 +155,7 @@ func TestLaneWriterCancelQueuedVsInFlightPreservesAEADMonotonicity(t *testing.T)
 	// Wait until second entry is queued.
 	for {
 		writer.mu.Lock()
-		queued := writer.controlUsage.frames
+		queued := writer.queuedControlFramesLocked()
 		writer.mu.Unlock()
 		if queued == 1 {
 			break
@@ -662,6 +662,181 @@ func TestLaneWriterUrgentFloodYieldsSingleDataFrameAndIgnoresIdleHistory(t *test
 		second := writer.popNext()
 		if second == nil || second.kind != protocolsession.MessageBlockFragment {
 			t.Fatalf("second pop = %v, want MessageBlockFragment", second)
+		}
+	})
+}
+
+func TestLaneWriterAdmissionIsolationAcrossControlTiers(t *testing.T) {
+	t.Run("normal frame saturation preserves urgent reserve", func(t *testing.T) {
+		base, peer := newMemoryChannelPair()
+		defer base.Close()
+		defer peer.Close()
+
+		writer, err := newLaneWriter(base, &testPassThroughSealer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range protocolsession.ControlQueueFrameLimit {
+			msg := newTestLaneWriterMessage(t, protocolsession.MessageListChildren, byte(i%200+1), []byte{0xa0})
+			if err := writer.EnqueueControl(msg, nil); err != nil {
+				t.Fatalf("enqueue normal %d: %v", i, err)
+			}
+		}
+		overflowNormal := newTestLaneWriterMessage(t, protocolsession.MessageListChildren, 201, []byte{0xa0})
+		if err := writer.EnqueueControl(overflowNormal, nil); !errors.Is(err, protocolsession.ErrControlQueueFull) || !protocolsession.IsNotSent(err) {
+			t.Fatalf("overflow normal err=%v, want MarkNotSent(ErrControlQueueFull)", err)
+		}
+		overflowBackground := newTestLaneWriterMessage(t, protocolsession.MessagePeerCandidate, 202, []byte{0xa0})
+		if err := writer.EnqueueControl(overflowBackground, nil); !errors.Is(err, protocolsession.ErrControlQueueFull) || !protocolsession.IsNotSent(err) {
+			t.Fatalf("overflow background err=%v, want MarkNotSent(ErrControlQueueFull)", err)
+		}
+		for i := range protocolsession.UrgentControlQueueFrameLimit {
+			msg := newTestLaneWriterMessage(t, protocolsession.MessageLaneAttach, byte(i%200+1), []byte{0xa0})
+			if err := writer.EnqueueControl(msg, nil); err != nil {
+				t.Fatalf("enqueue urgent %d under normal saturation: %v", i, err)
+			}
+		}
+		overflowUrgent := newTestLaneWriterMessage(t, protocolsession.MessagePeerPathControl, 0, []byte{0xa0})
+		if err := writer.EnqueueControl(overflowUrgent, nil); !errors.Is(err, protocolsession.ErrControlQueueFull) || !protocolsession.IsNotSent(err) {
+			t.Fatalf("overflow urgent err=%v, want MarkNotSent(ErrControlQueueFull)", err)
+		}
+		popped := writer.popNext()
+		if popped == nil || popped.kind != protocolsession.MessageLaneAttach {
+			t.Fatalf("first pop = %v, want MessageLaneAttach", popped)
+		}
+		if err := writer.EnqueueControl(overflowUrgent, nil); err != nil {
+			t.Fatalf("urgent enqueue after draining one urgent slot: %v", err)
+		}
+	})
+
+	t.Run("normal byte saturation preserves urgent byte reserve", func(t *testing.T) {
+		base, peer := newMemoryChannelPair()
+		defer base.Close()
+		defer peer.Close()
+
+		writer, err := newLaneWriter(base, &testPassThroughSealer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := protocolsession.EncodeBody(make([]byte, 60*1024))
+		if err != nil {
+			t.Fatal(err)
+		}
+		largeNormal := newTestLaneWriterMessage(t, protocolsession.MessageCatalogResult, 1, payload)
+		admitted := 0
+		for {
+			err := writer.EnqueueControl(largeNormal, nil)
+			if err == nil {
+				admitted++
+				continue
+			}
+			if !errors.Is(err, protocolsession.ErrControlQueueFull) {
+				t.Fatalf("fill normal byte budget err=%v, want ErrControlQueueFull", err)
+			}
+			break
+		}
+		if admitted == 0 || admitted >= protocolsession.ControlQueueFrameLimit {
+			t.Fatalf("admitted=%d large normal frames, expected byte-bound saturation below %d frames",
+				admitted, protocolsession.ControlQueueFrameLimit)
+		}
+		urgent := newTestLaneWriterMessage(t, protocolsession.MessageLaneAttach, 2, []byte{0xa0})
+		if err := writer.EnqueueControl(urgent, nil); err != nil {
+			t.Fatalf("urgent control rejected under normal byte saturation: %v", err)
+		}
+	})
+
+	t.Run("background sub-cap prevents candidates from starving normal or urgent", func(t *testing.T) {
+		base, peer := newMemoryChannelPair()
+		defer base.Close()
+		defer peer.Close()
+
+		writer, err := newLaneWriter(base, &testPassThroughSealer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range protocolsession.BackgroundControlQueueFrameLimit {
+			msg := newTestLaneWriterMessage(t, protocolsession.MessagePeerCandidate, byte(i%200+1), []byte{0xa0})
+			if err := writer.EnqueueControl(msg, nil); err != nil {
+				t.Fatalf("enqueue background %d: %v", i, err)
+			}
+		}
+		extraCandidate := newTestLaneWriterMessage(t, protocolsession.MessagePeerCandidate, 201, []byte{0xa0})
+		if err := writer.EnqueueControl(extraCandidate, nil); !errors.Is(err, protocolsession.ErrControlQueueFull) {
+			t.Fatalf("background overflow err=%v, want ErrControlQueueFull", err)
+		}
+		remainingNormal := protocolsession.ControlQueueFrameLimit - protocolsession.BackgroundControlQueueFrameLimit
+		for i := range remainingNormal {
+			msg := newTestLaneWriterMessage(t, protocolsession.MessageRequestBlocks, byte(i%200+1), []byte{0xa0})
+			if err := writer.EnqueueControl(msg, nil); err != nil {
+				t.Fatalf("enqueue normal %d after background cap: %v", i, err)
+			}
+		}
+		extraNormal := newTestLaneWriterMessage(t, protocolsession.MessageRequestBlocks, 202, []byte{0xa0})
+		if err := writer.EnqueueControl(extraNormal, nil); !errors.Is(err, protocolsession.ErrControlQueueFull) {
+			t.Fatalf("normal overflow err=%v, want ErrControlQueueFull", err)
+		}
+		urgent := newTestLaneWriterMessage(t, protocolsession.MessageTURNControl, 0, []byte{0xa0})
+		if err := writer.EnqueueControl(urgent, nil); err != nil {
+			t.Fatalf("urgent control rejected after background+normal saturation: %v", err)
+		}
+	})
+
+	t.Run("withdrawing a queued urgent frame restores urgent capacity", func(t *testing.T) {
+		base, peer := newMemoryChannelPair()
+		defer base.Close()
+		defer peer.Close()
+		blocking := &blockingRuntimeLaneChannel{
+			memoryChannel: base, started: make(chan struct{}), release: make(chan struct{}),
+		}
+		writer, err := newLaneWriter(blocking, &testPassThroughSealer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runCtx, stopRun := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- writer.Run(runCtx) }()
+		defer func() {
+			stopRun()
+			close(blocking.release)
+			<-runDone
+		}()
+
+		// Park the writer on one in-flight frame.
+		if err := writer.EnqueueControl(newTestLaneWriterMessage(t, protocolsession.MessageListChildren, 1, []byte{0xa0}), nil); err != nil {
+			t.Fatal(err)
+		}
+		<-blocking.started
+
+		// Fill Urgent to cap - 1, then queue one cancelable Urgent SendControl.
+		for i := range protocolsession.UrgentControlQueueFrameLimit - 1 {
+			if err := writer.EnqueueControl(newTestLaneWriterMessage(t, protocolsession.MessageLaneAttach, byte(i+1), []byte{0xa0}), nil); err != nil {
+				t.Fatalf("enqueue urgent %d: %v", i, err)
+			}
+		}
+		urgentCtx, cancelUrgent := context.WithCancel(context.Background())
+		urgentErrCh := make(chan error, 1)
+		go func() {
+			urgentErrCh <- writer.SendControl(urgentCtx, newTestLaneWriterMessage(t, protocolsession.MessageLaneAttach, 99, []byte{0xa0}), nil)
+		}()
+		for {
+			writer.mu.Lock()
+			urgentQueued := writer.controlUsage[controlPriorityUrgent].frames
+			writer.mu.Unlock()
+			if urgentQueued == protocolsession.UrgentControlQueueFrameLimit {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		probe := newTestLaneWriterMessage(t, protocolsession.MessagePeerPathControl, 0, []byte{0xa0})
+		if err := writer.EnqueueControl(probe, nil); !errors.Is(err, protocolsession.ErrControlQueueFull) {
+			t.Fatalf("urgent probe while full err=%v, want ErrControlQueueFull", err)
+		}
+		cancelUrgent()
+		if err := <-urgentErrCh; !errors.Is(err, context.Canceled) || !protocolsession.IsNotSent(err) {
+			t.Fatalf("canceled queued urgent err=%v, want MarkNotSent(context.Canceled)", err)
+		}
+		if err := writer.EnqueueControl(probe, nil); err != nil {
+			t.Fatalf("urgent enqueue after withdrawal failed: %v", err)
 		}
 	})
 }

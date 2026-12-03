@@ -108,7 +108,7 @@ type laneWriter struct {
 	terminal           *writeEntry
 	control            [controlPriorityCount][]*writeEntry
 	data               []*writeEntry
-	controlUsage       laneQueueUsage
+	controlUsage       [controlPriorityCount]laneQueueUsage
 	dataUsage          laneQueueUsage
 	controlBurst       int
 	urgentControlBurst int
@@ -269,7 +269,7 @@ func (w *laneWriter) EnqueueTerminal(
 	drainedData := w.data
 	w.control = [controlPriorityCount][]*writeEntry{}
 	w.data = nil
-	w.controlUsage = laneQueueUsage{}
+	w.controlUsage = [controlPriorityCount]laneQueueUsage{}
 	w.dataUsage = laneQueueUsage{}
 	w.controlBurst = 0
 	w.urgentControlBurst = 0
@@ -345,13 +345,12 @@ func (w *laneWriter) enqueue(
 		w.dataUsage.bytes += entry.frameSize
 		w.data = append(w.data, entry)
 	} else {
-		if w.controlUsage.frames >= protocolsession.ControlQueueFrameLimit ||
-			entry.frameSize > protocolsession.ControlQueueByteLimit-w.controlUsage.bytes {
+		if !w.canAdmitControlLocked(entry.priority, entry.frameSize) {
 			w.mu.Unlock()
 			return nil, protocolsession.MarkNotSent(protocolsession.ErrControlQueueFull)
 		}
-		w.controlUsage.frames++
-		w.controlUsage.bytes += entry.frameSize
+		w.controlUsage[entry.priority].frames++
+		w.controlUsage[entry.priority].bytes += entry.frameSize
 		w.control[entry.priority] = append(w.control[entry.priority], entry)
 	}
 	w.mu.Unlock()
@@ -373,8 +372,8 @@ func (w *laneWriter) cancelQueuedOrLeaveInFlight(entry *writeEntry, cause error)
 			w.dataUsage.bytes -= entry.frameSize
 		} else {
 			w.control[entry.priority] = removeWriteEntry(w.control[entry.priority], entry)
-			w.controlUsage.frames--
-			w.controlUsage.bytes -= entry.frameSize
+			w.controlUsage[entry.priority].frames--
+			w.controlUsage[entry.priority].bytes -= entry.frameSize
 		}
 		notSentErr := protocolsession.MarkNotSent(cause)
 		onDone := finishEntryLocked(entry, 0, notSentErr)
@@ -470,8 +469,8 @@ func (w *laneWriter) popControlTierLocked(tier controlPriority) *writeEntry {
 		return nil
 	}
 	w.control[tier] = queue
-	w.controlUsage.frames--
-	w.controlUsage.bytes -= entry.frameSize
+	w.controlUsage[tier].frames--
+	w.controlUsage[tier].bytes -= entry.frameSize
 	// Only accumulate fairness debt while the lower-priority queue is actually
 	// waiting so idle history never penalizes future controls.
 	if len(w.data) > 0 {
@@ -618,7 +617,7 @@ func (w *laneWriter) stop(runErr error) {
 	w.control = [controlPriorityCount][]*writeEntry{}
 	w.data = nil
 	w.terminal = nil
-	w.controlUsage = laneQueueUsage{}
+	w.controlUsage = [controlPriorityCount]laneQueueUsage{}
 	w.dataUsage = laneQueueUsage{}
 	w.controlBurst = 0
 	w.urgentControlBurst = 0
@@ -708,6 +707,35 @@ func hasPendingPeerHandshake(queue []*writeEntry) bool {
 		}
 	}
 	return false
+}
+
+func (w *laneWriter) canAdmitControlLocked(tier controlPriority, frameSize int) bool {
+	// Urgent controls own dedicated headroom so regular/background congestion
+	// can never reject lane admission or path maintenance. Background controls
+	// stay sub-capped within the regular pool so trickle candidates cannot fill
+	// all normal request/response slots.
+	if tier == controlPriorityUrgent {
+		urgent := w.controlUsage[controlPriorityUrgent]
+		return urgent.frames < protocolsession.UrgentControlQueueFrameLimit &&
+			frameSize <= protocolsession.UrgentControlQueueByteLimit-urgent.bytes
+	}
+	background := w.controlUsage[controlPriorityBackground]
+	if tier == controlPriorityBackground &&
+		(background.frames >= protocolsession.BackgroundControlQueueFrameLimit ||
+			frameSize > protocolsession.BackgroundControlQueueByteLimit-background.bytes) {
+		return false
+	}
+	normal := w.controlUsage[controlPriorityNormal]
+	return normal.frames+background.frames < protocolsession.ControlQueueFrameLimit &&
+		frameSize <= protocolsession.ControlQueueByteLimit-(normal.bytes+background.bytes)
+}
+
+func (w *laneWriter) queuedControlFramesLocked() int {
+	total := 0
+	for _, usage := range w.controlUsage {
+		total += usage.frames
+	}
+	return total
 }
 
 func countControlEntries(queues [controlPriorityCount][]*writeEntry) int {

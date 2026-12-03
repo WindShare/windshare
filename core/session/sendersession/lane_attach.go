@@ -136,7 +136,18 @@ func (handler *laneGrantHandler) process(
 	// Delivered and uncertain sends both permit peer ownership; only a proven
 	// pre-wire failure leaves the grant exclusively owned by this handler.
 	retainGrant = err == nil || evidence != protocolsession.SendNotSent
-	if errors.Is(err, protocolsession.ErrOperationSuppressed) {
+	if err == nil || errors.Is(err, protocolsession.ErrOperationSuppressed) {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Terminal transitions and transient per-lane backpressure/delivery failures
+	// end only this grant attempt (with pre-wire grants already revoked above)
+	// instead of terminating an otherwise live protocol session.
+	if errors.Is(err, protocolsession.ErrWriterTerminal) ||
+		errors.Is(err, protocolsession.ErrSessionTerminated) ||
+		sessioncore.IsTransientLaneSendError(err) {
 		return nil
 	}
 	return err

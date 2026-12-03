@@ -263,7 +263,17 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     signal: AbortSignal,
   ): Promise<PhaseWorkSettlement<{ readonly laneId: number; readonly laneEpoch: number }>> {
     route.throwIfAttemptFailed()
-    const grant = await this.#session.requestLaneGrant(0, { signal })
+    let grant: LaneGrant
+    try {
+      grant = await this.#session.requestLaneGrant(0, { signal })
+    } catch (cause) {
+      // Lane-scoped send/queue failures during grant request reflect transient
+      // carrier pressure rather than a fatal local contract violation.
+      if (!signal.aborted && cause instanceof SessionRuntimeError && cause.scope === 'lane') {
+        throw new LaneAdmissionTransportError('Lane grant delivery failed', { cause })
+      }
+      throw cause
+    }
     const grantOperationId = createProtocolOperationIdentity(grant.grantOperationId)
     const laneIdentity = Object.freeze({ laneId: grant.laneId, laneEpoch: grant.laneEpoch })
     route.grantRequested(grantOperationId, grant.laneId)
