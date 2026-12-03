@@ -302,7 +302,7 @@ func newAttemptExecution(
 		if err == nil && disposition == protocolsession.OperationDrop {
 			err = errCandidateDropped
 		}
-		return disposition == protocolsession.OperationDeliver, err
+		return err == nil && disposition == protocolsession.OperationDeliver, err
 	})
 	return execution
 }
@@ -559,7 +559,7 @@ func (execution *attemptExecution) acceptCandidateDelivery(delivery candidatewri
 	if !execution.signaling {
 		return nil
 	}
-	if delivery.Delivered {
+	if delivery.Delivered && delivery.Err == nil {
 		execution.localCandidates++
 		execution.attempt.recorder.recordCandidateCounts(execution.candidateCounts())
 	}

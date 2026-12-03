@@ -2,6 +2,7 @@ package v2peer
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session/protocolsession"
+	sendersession "github.com/windshare/windshare/core/session/sendersession"
 )
 
 type blockedCandidateSession struct {
@@ -200,4 +202,179 @@ func testSenderAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
 	if channel.State() != framechannel.Open {
 		t.Fatal("retiring blocked signaling closed the admitted channel")
 	}
+}
+
+type uncertainCandidateOperation struct {
+	*receiverTestOperation
+	err       error
+	sendCalls atomic.Int32
+}
+
+func (operation *uncertainCandidateOperation) SendCandidate(
+	context.Context,
+	[]byte,
+) (protocolsession.OperationDisposition, error) {
+	operation.sendCalls.Add(1)
+	// Mirrors sessioncore.Requests.SendContinuation on uncertain delivery:
+	// the continuation remains retained (OperationDeliver) alongside a non-nil error.
+	return protocolsession.OperationDeliver, operation.err
+}
+
+func TestReceiverFailsFastOnUncertainCandidateDeliveryBeforeOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		uncertainErr := protocolsession.MarkSendUncertain(errors.New("lane transport failed mid-write"))
+		var operation *uncertainCandidateOperation
+		harness := newReceiverHarness(t, func(_ *ReceiverFactoryConfig, signaling *receiverTestSignaling) {
+			operation = &uncertainCandidateOperation{
+				receiverTestOperation: signaling.operation.(*receiverTestOperation),
+				err:                   uncertainErr,
+			}
+			signaling.open = func(context.Context, ReceiverSignalingOperationBinding, []byte) (ReceiverSignalingOperation, error) {
+				return operation, nil
+			}
+		})
+		t.Cleanup(func() {
+			_ = harness.attempt.Close()
+		})
+
+		harness.answer(t)
+		harness.peer.emitCandidate(&pion.ICECandidate{
+			Foundation: "1", Priority: 1, Address: "10.0.0.8", Port: 43000,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1,
+		})
+		synctest.Wait()
+
+		select {
+		case <-harness.attempt.Done():
+		default:
+			t.Fatal("receiver attempt stalled after uncertain SendCandidate failure before Open")
+		}
+		if err := harness.attempt.Err(); !errors.Is(err, uncertainErr) {
+			t.Fatalf("receiver attempt err = %v, want %v", err, uncertainErr)
+		}
+		if got := operation.sendCalls.Load(); got != 1 {
+			t.Fatalf("SendCandidate calls = %d, want 1", got)
+		}
+	})
+}
+
+type uncertainCancelCandidateSession struct {
+	*testPeerSession
+	started          chan struct{}
+	canceled         chan struct{}
+	releaseAdmission chan struct{}
+}
+
+func (session *uncertainCancelCandidateSession) AdmitPeerChannel(
+	ctx context.Context,
+	channel protocolsession.FrameChannel,
+	control sendersession.PeerAdmissionControl,
+) (sendersession.PeerAdmissionResult, error) {
+	select {
+	case <-session.releaseAdmission:
+	case <-ctx.Done():
+		_ = channel.Close()
+		return sendersession.PeerAdmissionResult{
+			Disposition:      sendersession.PeerAdmissionSilentClose,
+			ResponseDelivery: sendersession.PeerResponseNotAttempted,
+			LaneAttachment:   sendersession.PeerLaneAttachmentNotAttempted,
+		}, ctx.Err()
+	}
+	return session.testPeerSession.AdmitPeerChannel(ctx, channel, control)
+}
+
+func (session *uncertainCancelCandidateSession) SendPeerControl(
+	ctx context.Context,
+	op protocolsession.Operation,
+	kind protocolsession.MessageKind,
+	body []byte,
+) (protocolsession.OperationDisposition, error) {
+	if kind == protocolsession.MessagePeerCandidate {
+		select {
+		case <-session.started:
+		default:
+			close(session.started)
+		}
+		<-ctx.Done()
+		select {
+		case <-session.canceled:
+		default:
+			close(session.canceled)
+		}
+		return protocolsession.OperationDeliver, protocolsession.MarkSendUncertain(context.Cause(ctx))
+	}
+	return session.testPeerSession.SendPeerControl(ctx, op, kind, body)
+}
+
+func TestSenderUncertainCandidateCancelAfterOpenDoesNotCountAsEmitted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer := newTestPeerConnection()
+		channel := newTestPeerChannel()
+		session := &uncertainCancelCandidateSession{
+			testPeerSession:  newTestPeerSession(135),
+			started:          make(chan struct{}),
+			canceled:         make(chan struct{}),
+			releaseAdmission: make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		releaseAdmission := func() { releaseOnce.Do(func() { close(session.releaseAdmission) }) }
+		collector := &senderObservationCollector{}
+		factory := mustTestFactoryWithSenderCollector(t, collector, Config{
+			PeerConnections: PeerConnectionFactoryFunc(func(pion.Configuration) (PeerConnection, error) {
+				return peer, nil
+			}),
+			DataChannels: DataChannelAdapterFunc(func(*pion.DataChannel) (PeerDataChannel, error) {
+				return channel, nil
+			}),
+		})
+		binding := testBinding(136)
+		attempt := newPeerAttempt(peerAttemptConfig{
+			factory: factory, session: session, operation: testPeerOperation(testOperationID(137)),
+			offer:  v2signal.Offer{Binding: binding, SDP: "v=0\r\ns=receiver\r\n"},
+			onDone: func(*peerAttempt, error) {},
+		})
+		var work sync.WaitGroup
+		work.Add(1)
+		attempt.start(context.Background(), &work, turnsession.OfferGrant{})
+		t.Cleanup(func() {
+			releaseAdmission()
+			attempt.stop(context.Canceled)
+			_ = channel.Close()
+			receiveTest(t, attempt.done)
+			work.Wait()
+			select {
+			case owner := <-session.ownedAdmissions:
+				_ = owner.Close()
+			default:
+			}
+		})
+
+		receiveTest(t, session.controls)
+		peer.emitCandidate(&pion.ICECandidate{
+			Foundation: "1", Priority: 1, Address: "10.0.0.8", Port: 43000,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1,
+		})
+		receiveTest(t, session.started)
+
+		peer.emitDataChannel(&pion.DataChannel{})
+		receiveTest(t, session.canceled)
+		// Wait for acceptCandidateDelivery to process the canceled uncertain result
+		// before admission snapshots the final SenderCandidateCounts.
+		synctest.Wait()
+		releaseAdmission()
+		if admitted := receiveTest(t, session.admissions); admitted != channel {
+			t.Fatal("admission did not receive the open direct channel")
+		}
+		assertPeerState(t, attempt.attached)
+		synctest.Wait()
+
+		observations := collector.forAttempt(binding.AttemptID)
+		if !senderAttemptReachedTerminal(observations, SenderAttemptAdmitted) {
+			t.Fatalf("expected SenderAttemptAdmitted, got %v", attemptObservationStages(observations))
+		}
+		last := observations[len(observations)-1]
+		if last.CandidateCounts == nil || last.CandidateCounts.LocalEmitted != 0 {
+			t.Fatalf("canceled uncertain candidate counted as LocalEmitted: %+v", last.CandidateCounts)
+		}
+	})
 }

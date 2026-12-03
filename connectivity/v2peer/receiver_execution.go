@@ -127,7 +127,6 @@ type receiverExecution struct {
 	attachStarted          bool
 	localCandidatesStopped bool
 	candidateWriter        *candidatewriter.Writer
-	localCandidates        int
 	remoteCandidates       int
 	queuedCandidates       []v2signal.Candidate
 }
@@ -139,7 +138,7 @@ func newReceiverExecution(attempt *ReceiverAttempt) *receiverExecution {
 	}
 	execution.candidateWriter = candidatewriter.New(attempt.ctx, attempt.factory.maxCandidates, func(ctx context.Context, body []byte) (bool, error) {
 		disposition, err := execution.operation.operation.SendCandidate(ctx, body)
-		return disposition == protocolsession.OperationDeliver, err
+		return err == nil && disposition == protocolsession.OperationDeliver, err
 	})
 	return execution
 }
@@ -378,10 +377,8 @@ func (execution *receiverExecution) settleAttemptEvent(
 func (execution *receiverExecution) handleEvent(event receiverEvent) (bool, receiverWorkflowResult) {
 	switch event.kind {
 	case receiverCandidateDelivered:
-		if delivery := event.delivery; delivery.Delivered {
-			execution.localCandidates++
-		} else if delivery.Err != nil && !execution.localCandidatesStopped {
-			return false, receiverWorkflowDiagnostic(delivery.Err)
+		if event.delivery.Err != nil && !execution.localCandidatesStopped {
+			return false, receiverWorkflowDiagnostic(event.delivery.Err)
 		}
 		return false, receiverWorkflowResult{}
 	case receiverLocalCandidate:

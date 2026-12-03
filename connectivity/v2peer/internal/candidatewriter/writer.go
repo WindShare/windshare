@@ -10,6 +10,8 @@ import (
 
 var ErrLimit = errors.New("candidate writer: attempt candidate limit exceeded")
 
+// Result reports the outcome of one queued candidate send.
+// Delivered is true only when Send completed with a nil error and confirmed delivery.
 type Result struct {
 	Delivered bool
 	Err       error
@@ -93,8 +95,9 @@ func (writer *Writer) run() {
 			}
 			delivered, err := writer.send(writer.ctx, body)
 			// One result per admitted body fits the lifetime quota. Preserve a
-			// racing failure without blocking shutdown on the owner's inbox.
-			writer.results <- Result{Delivered: delivered, Err: err}
+			// racing failure without blocking shutdown on the owner's inbox, and
+			// never report a failed or uncertain send as delivered.
+			writer.results <- Result{Delivered: err == nil && delivered, Err: err}
 			if err != nil {
 				return
 			}

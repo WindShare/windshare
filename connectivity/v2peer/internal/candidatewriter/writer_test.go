@@ -128,3 +128,27 @@ func TestWriterWithoutCandidatesClosesWithoutStartingIO(t *testing.T) {
 	})
 	writer.Close()
 }
+
+func TestWriterNeverMarksFailedSendAsDelivered(t *testing.T) {
+	cause := errors.New("uncertain relay write failure")
+	entered := make(chan struct{}, 2)
+	writer := New(context.Background(), 2, func(context.Context, []byte) (bool, error) {
+		entered <- struct{}{}
+		return true, cause
+	})
+	defer writer.Close()
+	if err := writer.Enqueue([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	await(t, entered)
+	if result := await(t, writer.Results()); result.Delivered || !errors.Is(result.Err, cause) {
+		t.Fatalf("uncertain failure reported Delivered=%v Err=%v, want Delivered=false and cause", result.Delivered, result.Err)
+	}
+	if err := writer.Enqueue([]byte{2}); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	if len(entered) != 0 {
+		t.Fatal("failed signaling started a later send")
+	}
+}
