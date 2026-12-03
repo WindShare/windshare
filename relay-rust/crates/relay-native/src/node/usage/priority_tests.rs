@@ -614,3 +614,98 @@ async fn lookup_transient_failure_retries_and_unauthorized_disables_without_requ
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn beat_zero_status_refreshes_durable_restored_shares_before_actor_residency() {
+    use crate::node::{
+        Settings,
+        access::{Policy, TrustedIssuer},
+    };
+    use crate::storage::Persistence;
+    use crate::test_support::Fixture;
+    use windshare_relay_access::entitlement::Class;
+
+    let now = crate::node::now().unsigned_abs();
+    let state = Arc::new(Mutex::new(FakeAuthority::new(now, 1024, false)));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let fixture = Fixture::new();
+    let identity = fixture.identity();
+    let (issuer, certificate) = {
+        let authority = state.lock().unwrap();
+        (
+            authority.root.verifying_key().to_bytes(),
+            authority.certificate.clone(),
+        )
+    };
+    let account = [42; 16];
+    let attribution = Attribution::Account {
+        issuer,
+        account,
+        credential: [43; 16],
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let db_path = directory.path().join("restart.sqlite");
+    let previous = Database::open(&db_path, identity.relay).unwrap();
+    previous
+        .execute(identity.share, &fixture.publish_work(attribution))
+        .unwrap()
+        .unwrap();
+    drop(previous);
+
+    // Reopen and index recoverable records without calling `node.access.restore` yet,
+    // reproducing Beat 0 Status firing before spawned recovery actors finish loading.
+    let store = Database::open(&db_path, identity.relay).unwrap();
+    assert_eq!(
+        store
+            .recoverable_records(crate::config::MAX_RESIDENT_SHARES)
+            .unwrap()
+            .len(),
+        1
+    );
+    let settings = Settings {
+        access: Policy {
+            trusted_issuers: vec![TrustedIssuer {
+                root: URL_SAFE_NO_PAD.encode(issuer),
+                certificate,
+            }],
+            ..Policy::default()
+        },
+        ..Settings::default()
+    };
+    let node = Runtime::new(settings, store.clone()).unwrap();
+    assert_eq!(
+        node.access.class(attribution, now),
+        (Class::Lowest, Some(Allowance::Stale))
+    );
+    let reporter = Reporter::new(
+        node.clone(),
+        store,
+        Identity::generate().unwrap().key(),
+        Authority {
+            url,
+            issuer: URL_SAFE_NO_PAD.encode(issuer),
+        },
+        None,
+    )
+    .unwrap();
+
+    reporter.refresh().await.unwrap();
+    assert_eq!(
+        node.access.class(attribution, now),
+        (Class::Priority, Some(Allowance::Available))
+    );
+    let last_status = state.lock().unwrap().last_status.clone().unwrap();
+    assert!(last_status.valid());
+    let ReportBody::Status {
+        resident_accounts,
+        load,
+        ..
+    } = last_status.body
+    else {
+        panic!("expected status report");
+    };
+    assert_eq!(resident_accounts, vec![account]);
+    assert_eq!(load.resident_shares, 1);
+    server.abort();
+}

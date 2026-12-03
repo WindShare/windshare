@@ -17,10 +17,10 @@ pub use policy::{Policy, TrustedIssuer};
 use quota::Quotas;
 pub(crate) use quota::{AccountKey, Quota, QuotaBalance};
 pub(crate) use residency::Residency;
-use windshare_relay_access::usage::{Admission, NodePolicy};
+use windshare_relay_access::usage::{Admission, NodePolicy, STATUS_BATCH_ENTRIES};
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU64, Ordering},
@@ -33,6 +33,13 @@ use windshare_relay_access::{
     restrictions::Restrictions,
 };
 use windshare_relay_core::identifiers::ShareId;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReportedStatus {
+    pub applied_policy_version: u64,
+    pub resident_shares: u64,
+    pub resident_accounts: Vec<AccountId>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum NodeAdmission {
@@ -106,23 +113,50 @@ impl Service {
         self.read().admission() == NodeAdmission::Accepting
     }
 
-    pub fn reported_policy(
+    // Derive `resident_shares` and `resident_accounts` from one merged durable +
+    // in-memory inventory so Beat 0 and actor rebuilds refresh restored shares'
+    // entitlements while preserving `Batch::valid` bounds.
+    pub(crate) fn reported_status(
         &self,
         issuer: Issuer,
         mut durable: BTreeMap<ShareId, Attribution>,
-    ) -> (u64, u64) {
+    ) -> ReportedStatus {
         let state = self.read();
         for (&share, &(attribution, _)) in &state.residents {
             durable.entry(share).or_insert(attribution);
         }
-        let resident_shares = durable.len() as u64;
-        let version = state
+        let applied_policy_version = state
             .authorities
             .policies
             .get(&issuer)
             .map_or(0, |p| p.version);
         drop(state);
-        (version, resident_shares)
+        let resident_shares = durable.len() as u64;
+        let accounts: BTreeSet<_> = durable
+            .into_values()
+            .filter_map(|attribution| match attribution {
+                Attribution::Account {
+                    issuer: account_issuer,
+                    account,
+                    ..
+                } if account_issuer == issuer && account != [0; 16] => Some(account),
+                _ => None,
+            })
+            .collect();
+        if accounts.len() > STATUS_BATCH_ENTRIES {
+            tracing::warn!(
+                event = "status_resident_accounts_truncated",
+                ?issuer,
+                total = accounts.len(),
+                limit = STATUS_BATCH_ENTRIES,
+            );
+        }
+        let resident_accounts = accounts.into_iter().take(STATUS_BATCH_ENTRIES).collect();
+        ReportedStatus {
+            applied_policy_version,
+            resident_shares,
+            resident_accounts,
+        }
     }
 
     pub fn anonymous(&self) -> bool {
@@ -243,24 +277,6 @@ impl Service {
 
     pub fn share_restricted(&self, share: ShareId) -> bool {
         self.read().share_restricted(share)
-    }
-
-    pub fn resident_accounts(&self) -> Vec<(Issuer, AccountId)> {
-        let state = self.read();
-        let accounts = state
-            .residents
-            .values()
-            .filter_map(|(attribution, _)| match attribution {
-                Attribution::Account {
-                    issuer, account, ..
-                } => Some((*issuer, *account)),
-                _ => None,
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        drop(state);
-        accounts
     }
 }
 

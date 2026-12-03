@@ -755,3 +755,139 @@ fn class_revision_tracks_quota_and_owner_policy_mutations() {
         (Class::Lowest, Some(Allowance::Stale))
     );
 }
+
+#[test]
+fn reported_status_unifies_durable_and_live_residents_with_batch_cap() {
+    use windshare_relay_access::usage::{Admission, NodePolicy, STATUS_BATCH_ENTRIES};
+
+    let (service, ticket, _key, generation, _policy) = identity();
+    let issuer = generation.issuer;
+    let foreign_issuer = [99; 32];
+    service
+        .apply_authority(AuthorityState {
+            generation,
+            policy: Some(NodePolicy {
+                version: 7,
+                admission: Admission::Accepting,
+                anonymous: true,
+            }),
+        })
+        .unwrap();
+
+    let account = |id: u16| {
+        let mut bytes = [0u8; 16];
+        bytes[14..].copy_from_slice(&id.to_be_bytes());
+        bytes
+    };
+    let share_from = |id: u16| {
+        let mut bytes = [0u8; 12];
+        bytes[10..].copy_from_slice(&id.to_be_bytes());
+        ShareId::new(bytes).unwrap()
+    };
+
+    let live_only = service
+        .restore(
+            share_from(1),
+            Attribution::Account {
+                issuer,
+                account: account(20),
+                credential: [1; 16],
+            },
+        )
+        .unwrap();
+    let shared_attr = Attribution::Account {
+        issuer,
+        account: account(10),
+        credential: [2; 16],
+    };
+    let overlap = service.restore(share_from(2), shared_attr).unwrap();
+
+    let durable = BTreeMap::from([
+        (share_from(2), shared_attr),
+        (
+            share_from(3),
+            Attribution::Account {
+                issuer,
+                account: account(5),
+                credential: [3; 16],
+            },
+        ),
+        (
+            share_from(4),
+            Attribution::Account {
+                issuer,
+                account: account(5),
+                credential: [4; 16],
+            },
+        ),
+        (
+            share_from(5),
+            Attribution::Account {
+                issuer: foreign_issuer,
+                account: account(1),
+                credential: [5; 16],
+            },
+        ),
+        (share_from(6), Attribution::Anonymous),
+        (
+            share_from(7),
+            Attribution::Credential {
+                principal: [7; 16],
+                credential: [7; 16],
+            },
+        ),
+        (
+            share_from(8),
+            Attribution::Account {
+                issuer,
+                account: [0; 16],
+                credential: [8; 16],
+            },
+        ),
+    ]);
+
+    let status = service.reported_status(issuer, durable);
+    assert_eq!(status.applied_policy_version, 7);
+    assert_eq!(status.resident_shares, 8);
+    assert_eq!(
+        status.resident_accounts,
+        vec![account(5), account(10), account(20)]
+    );
+
+    drop((live_only, overlap));
+
+    let extra_live = service
+        .restore(share_from(u16::MAX), ticket.attribution())
+        .unwrap();
+    let overflow_durable: BTreeMap<_, _> = (1..=u16::try_from(STATUS_BATCH_ENTRIES + 2).unwrap())
+        .map(|i| {
+            (
+                share_from(i),
+                Attribution::Account {
+                    issuer,
+                    account: account(i),
+                    credential: [1; 16],
+                },
+            )
+        })
+        .collect();
+    let mut capped = None;
+    let events = crate::test_support::capture_events(|| {
+        capped = Some(service.reported_status(issuer, overflow_durable));
+    });
+    let capped = capped.unwrap();
+    assert_eq!(capped.resident_shares, (STATUS_BATCH_ENTRIES + 3) as u64);
+    assert_eq!(capped.resident_accounts.len(), STATUS_BATCH_ENTRIES);
+    assert!(
+        capped
+            .resident_accounts
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+    );
+    assert!(
+        events
+            .iter()
+            .any(|entry| entry["fields"]["event"] == "status_resident_accounts_truncated")
+    );
+    drop(extra_live);
+}

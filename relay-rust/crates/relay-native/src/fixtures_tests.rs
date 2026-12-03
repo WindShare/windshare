@@ -97,7 +97,39 @@ impl Fixture {
         ));
         vec![publication.operation, stopping.operation, stopped.operation]
     }
+    pub fn publish_work(&self, attribution: windshare_relay_core::access::Attribution) -> Storage {
+        let (mut relay, _) =
+            ShareRelay::restore(self.identity(), limits(), None, Trace, self.now(false)).unwrap();
+        self.begin_with(&mut relay, false, attribution);
+        let _ = relay.handle(
+            Input::Control {
+                connection: connection(1),
+                frame: &self.bytes("registerProofB64"),
+            },
+            self.now(false),
+        );
+        work(relay.handle(
+            Input::Control {
+                connection: connection(1),
+                frame: &self.bytes("descriptorUploadB64"),
+            },
+            self.now(false),
+        ))
+        .operation
+    }
     pub fn begin(&self, relay: &mut ShareRelay<Trace>, stop: bool) {
+        self.begin_with(
+            relay,
+            stop,
+            windshare_relay_core::access::Attribution::Anonymous,
+        );
+    }
+    fn begin_with(
+        &self,
+        relay: &mut ShareRelay<Trace>,
+        stop: bool,
+        attribution: windshare_relay_core::access::Attribution,
+    ) {
         let connection = connection(if stop { 2 } else { 1 });
         let now = self.now(stop);
         let _ = relay.handle(Input::Connected(connection), now);
@@ -116,9 +148,7 @@ impl Fixture {
                 windshare_relay_core::access::RegistrationRequest::from_frame(connection, &init)
                     .unwrap()
                     .resolve(
-                        windshare_relay_core::access::RegistrationDecision::Granted(
-                            windshare_relay_core::access::Attribution::Anonymous,
-                        ),
+                        windshare_relay_core::access::RegistrationDecision::Granted(attribution),
                         now,
                     ),
             )

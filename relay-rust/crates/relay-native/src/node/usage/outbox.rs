@@ -30,24 +30,27 @@ pub(super) enum BatchDelivery {
 }
 
 impl Reporter {
-    fn status_batch(&self, resident_accounts: Vec<[u8; 16]>, created_at: u64) -> Result<Batch> {
+    fn status_batch(
+        &self,
+        issuer: windshare_relay_access::Issuer,
+        created_at: u64,
+    ) -> Result<Batch> {
         let load = self.node.snapshot();
-        let issuer = self.authority.issuer()?;
-        let (applied_policy_version, resident_shares) = self
+        let status = self
             .node
             .access
-            .reported_policy(issuer, self.store.resident_inventory());
+            .reported_status(issuer, self.store.resident_inventory());
         Ok(Batch {
             id: super::super::identity::random()?,
             issuer,
             node: self.signing_key.verifying_key().to_bytes(),
             created_at,
             body: ReportBody::Status {
-                resident_accounts,
+                resident_accounts: status.resident_accounts,
                 build: self.build.clone(),
                 load: Load {
-                    applied_policy_version,
-                    resident_shares,
+                    applied_policy_version: status.applied_policy_version,
+                    resident_shares: status.resident_shares,
                     relay_budget: self
                         .node
                         .state
@@ -152,15 +155,15 @@ impl Reporter {
 
     pub(super) async fn refresh(&self) -> Result<StatusRefresh, AuthorityError> {
         let issuer = self.authority.issuer()?;
-        let accounts: Vec<_> = self
-            .node
-            .access
-            .resident_accounts()
-            .into_iter()
-            .filter_map(|(i, a)| (i == issuer).then_some(a))
-            .collect();
-        let batch = self.status_batch(accounts.clone(), super::super::now().unsigned_abs())?;
+        let batch = self.status_batch(issuer, super::super::now().unsigned_abs())?;
         let (generation, reply, login) = self.report(&batch).await?;
+        let ReportBody::Status {
+            resident_accounts: accounts,
+            ..
+        } = &batch.body
+        else {
+            unreachable!("status_batch always builds ReportBody::Status");
+        };
         let ReportResult::Status {
             entitlements,
             restriction_version,
@@ -173,7 +176,7 @@ impl Reporter {
             )));
         };
         if policy.version == 0
-            || !super::lookup::valid_entitlements(&entitlements, &accounts, reply.issued_at)
+            || !super::lookup::valid_entitlements(&entitlements, accounts, reply.issued_at)
         {
             return Err(AuthorityError::transient(anyhow::anyhow!(
                 "invalid node status"
