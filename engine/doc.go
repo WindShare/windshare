@@ -3,8 +3,9 @@
 // source or output, cancellation, and final settlement.
 //
 // ResolveReceiveLink accepts a URL and optional separate key before task admission.
-// Clients handle ErrReceiveKeyRequired with their own input UI; link validation
-// and key-conflict decisions are shared by native and RPC callers.
+// Clients handle ErrReceiveKeyRequired with their own input UI; link validation,
+// separate-key validation, identity matching, and key-conflict decisions are
+// shared by native and RPC callers.
 //
 // StartShare and StartReceive return tasks whose bounded observation streams
 // never control execution. Wait returns the durable final result only after the

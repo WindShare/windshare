@@ -15,35 +15,51 @@ type ReceiveLinkInput struct {
 }
 
 var (
-	ErrInvalidReceiveLink      = errors.New("invalid receive link")
-	ErrReceiveKeyRequired      = errors.New("receive link requires a key")
-	ErrReceiveKeyConflict      = errors.New("receive link keys conflict")
-	ErrUnsupportedReceiveSuite = errors.New("unsupported receive link suite")
+	ErrInvalidReceiveLink = errors.New("invalid receive link")
+	ErrReceiveKeyRequired = errors.New("receive link requires a key")
+	ErrInvalidReceiveKey  = errors.New("invalid receive key")
+	ErrReceiveKeyMismatch = errors.New("receive key does not match link")
+	ErrReceiveKeyConflict = errors.New("receive link keys conflict")
 )
 
 // ResolveReceiveLink performs no I/O: clients can ask for a missing key before
-// creating a task or acquiring output authority. Protocol causes remain
-// available through errors.Is for diagnostics.
+// creating a task or acquiring output authority. Failures are classified by
+// which user input requires correction while keeping protocol causes available
+// through errors.Is for diagnostics.
+//
+// link.ErrUnknownSuite is intentionally classified as an invalid link or key
+// rather than an unsupported version: capability fragments carry an unframed
+// single-byte suite tag without a magic header or checksum, so mistyped
+// base64url inputs (ordinary words, share IDs, or leading-character typos)
+// decode to unrecognized leading bytes and would misreport a version mismatch.
 func ResolveReceiveLink(input ReceiveLinkInput) (link.Link, error) {
-	var capability link.Link
-	var err error
-	if input.SeparateKey != "" {
-		capability, err = link.Merge(input.URL, input.SeparateKey)
-	} else {
-		capability, err = link.Parse(input.URL)
+	capability, urlErr := link.Parse(input.URL)
+	if input.SeparateKey == "" {
+		if urlErr == nil {
+			return capability, nil
+		}
+		if errors.Is(urlErr, link.ErrMissingFragment) {
+			return link.Link{}, fmt.Errorf("%w: %w", ErrReceiveKeyRequired, urlErr)
+		}
+		return link.Link{}, fmt.Errorf("%w: %w", ErrInvalidReceiveLink, urlErr)
 	}
+
+	// Validate the URL before merging SeparateKey so a broken URL or corrupt
+	// embedded fragment is never misattributed to the separately supplied key.
+	if urlErr != nil && !errors.Is(urlErr, link.ErrMissingFragment) {
+		return link.Link{}, fmt.Errorf("%w: %w", ErrInvalidReceiveLink, urlErr)
+	}
+
+	capability, err := link.Merge(input.URL, input.SeparateKey)
 	if err == nil {
 		return capability, nil
 	}
-
-	kind := ErrInvalidReceiveLink
 	switch {
-	case errors.Is(err, link.ErrMissingFragment):
-		kind = ErrReceiveKeyRequired
 	case errors.Is(err, link.ErrKeyConflict):
-		kind = ErrReceiveKeyConflict
-	case errors.Is(err, link.ErrUnknownSuite):
-		kind = ErrUnsupportedReceiveSuite
+		return link.Link{}, fmt.Errorf("%w: %w", ErrReceiveKeyConflict, err)
+	case errors.Is(err, link.ErrKeyMismatch):
+		return link.Link{}, fmt.Errorf("%w: %w", ErrReceiveKeyMismatch, err)
+	default:
+		return link.Link{}, fmt.Errorf("%w: %w", ErrInvalidReceiveKey, err)
 	}
-	return link.Link{}, fmt.Errorf("%w: %w", kind, err)
 }
