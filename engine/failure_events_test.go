@@ -16,6 +16,7 @@ import (
 	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/core/session"
@@ -99,6 +100,7 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 		{"receiver unavailable", relayset.ErrReceiverUnavailable, FailureRelayNotFound},
 		{"share stopped", relayset.ErrReceiverShareStopped, FailureShareStopped},
 		{"receiver auth", relayset.ErrReceiverAuthentication, FailureSessionFailed},
+		{"receiver key mismatch", errors.Join(relayset.ErrReceiverAuthentication, liveshare.ErrCapabilityMismatch), FailureCapabilityInvalid},
 		{"relay protocol", relayv2.ErrProtocol, FailureRelayUnavailable},
 		{"webrtc closed", wsrtc.ErrChannelClosed, FailureDirectUnavailable},
 		{"output busy", output.ErrBusy, FailureOutputBusy},

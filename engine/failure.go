@@ -12,6 +12,7 @@ import (
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
@@ -303,6 +304,10 @@ func classifyNetworkSentinelError(cause error) (Failure, bool) {
 		return Failure{Code: FailureNetworkUnavailable}, true
 	case errors.Is(cause, relayset.ErrReceiverUnavailable):
 		return Failure{Code: FailureRelayNotFound}, true
+	case errors.Is(cause, liveshare.ErrCapabilityMismatch):
+		// Receiver authentication also wraps this; name the key the user can
+		// fix instead of a generic session failure that suggests retrying.
+		return Failure{Code: FailureCapabilityInvalid}, true
 	case errors.Is(cause, relayset.ErrReceiverShareChanged), errors.Is(cause, relayset.ErrReceiverAuthentication):
 		return Failure{Code: FailureSessionFailed}, true
 	case errors.Is(cause, relayv2.ErrFrameBounds), errors.Is(cause, relayv2.ErrProtocol),

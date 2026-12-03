@@ -116,7 +116,13 @@ func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest
 	}
 	session, err := recovery.open(ctx, owner.Join)
 	if err != nil {
-		return nil, observation.fail(stepNetworkFailure, err)
+		step := stepNetworkFailure
+		if errors.Is(err, liveshare.ErrCapabilityMismatch) {
+			// Retrying cannot help a key that never opened the descriptor; align
+			// with keys rejected during link parsing instead of a network outage.
+			step = stepInvalidRequest
+		}
+		return nil, observation.fail(step, err)
 	}
 	return session, stepReady
 }

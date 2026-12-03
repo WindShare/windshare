@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"sync/atomic"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/senderobject"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 )
@@ -93,9 +96,55 @@ func TestReceiveRejectsAndClosesInjectedConnectionBeforeChannelUse(t *testing.T)
 	}
 }
 
-type facadeReceiveConnection struct{ closed atomic.Bool }
+// A separately typed key that keeps link syntax valid can only be rejected once
+// the relay-served descriptor fails to open. That is a correctable request, so it
+// must not read as a session or network failure that invites a retry.
+func TestReceiveReportsDescriptorKeyMismatchAsInvalidCapability(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability, err := link.NewSenderAuthenticated(bytes.Repeat([]byte{1}, link.ReadSecretBytes), publicKey, []string{"https://relay.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shareIDRaw, err := base64.RawURLEncoding.Strict().DecodeString(capability.ShareID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The sender sealed under a different read secret, as when the receiver
+	// mistypes the key or pastes the key of another share by the same sender.
+	descriptor, err := senderobject.SealDescriptor(capability.PKHash, shareIDRaw, bytes.Repeat([]byte{9}, sha256.Size),
+		privateKey, bytes.Repeat([]byte{3}, senderobject.NonceBytes), []byte("descriptor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection := &facadeReceiveConnection{descriptor: descriptor}
+	application := newTestEngine(t, Config{Receive: ReceiveDependencies{ReceiverDial: func(context.Context, ReceiveDialRequest) (ReceiveConnection, error) { return connection, nil }}})
+	current, err := application.StartReceive(t.Context(), ReceiveRequest{Capability: capability, Connectivity: ConnectivityRelayOnly, Output: OutputFactoryFunc(func(OutputConfig) (OutputAuthority, error) { return admissionOutput{}, nil })})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := current.Wait(t.Context())
+	described, _ := DescribeFailure(result.Err)
+	if err != nil || result.Outcome != OutcomeFailed || result.FailureClass != FailureUsage ||
+		described.Code != FailureCapabilityInvalid || !connection.closed.Load() {
+		t.Fatalf("key mismatch outcome=%v class=%v failure=%+v wait=%v closed=%v",
+			result.Outcome, result.FailureClass, described, err, connection.closed.Load())
+	}
+}
 
-func (*facadeReceiveConnection) Descriptor() []byte { return []byte("invalid descriptor") }
+type facadeReceiveConnection struct {
+	closed     atomic.Bool
+	descriptor []byte
+}
+
+func (connection *facadeReceiveConnection) Descriptor() []byte {
+	if connection.descriptor != nil {
+		return connection.descriptor
+	}
+	return []byte("invalid descriptor")
+}
 func (*facadeReceiveConnection) Channel() protocolsession.FrameChannel {
 	panic("unauthenticated channel used")
 }

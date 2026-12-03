@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/internal/keyderiv"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/observationstream"
+	"github.com/windshare/windshare/core/senderobject"
 	"github.com/windshare/windshare/core/session/catalogflow"
 	"github.com/windshare/windshare/core/session/contentflow"
 
@@ -24,6 +25,13 @@ import (
 )
 
 var errReceiverClosed = errors.New("live share receiver is closed")
+
+// ErrCapabilityMismatch reports that the share descriptor did not authenticate
+// under the capability's read secret. The share ID and pkHash bind the relay
+// route, but nothing public commits to the read secret, so a mistyped or
+// mismatched separately-entered key first surfaces here rather than at link
+// parsing. A relay that serves a corrupted descriptor is indistinguishable.
+var ErrCapabilityMismatch = errors.New("live share descriptor does not open with this capability")
 
 type ReceiverConfig struct {
 	Capacity                          *ReceiveCapacity
@@ -70,6 +78,9 @@ func PrepareReceiver(config ReceiverConfig) (*PreparedReceiver, error) {
 		config.DescriptorObject, capability.PKHash, shareIDRaw, descriptorKey,
 	)
 	clear(descriptorKey)
+	if errors.Is(err, senderobject.ErrAuth) {
+		return nil, errors.Join(ErrCapabilityMismatch, err)
+	}
 	if err != nil {
 		return nil, err
 	}
