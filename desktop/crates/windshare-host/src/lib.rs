@@ -122,6 +122,73 @@ impl Shared {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopKind {
+    /// Stopping a share that has already published a live link.
+    Stop,
+    /// Cancelling a share before it reaches `ShareState::Sharing`.
+    Cancel,
+}
+
+impl StopKind {
+    pub const fn is_cancel(self) -> bool {
+        matches!(self, Self::Cancel)
+    }
+
+    pub const fn is_stop(self) -> bool {
+        matches!(self, Self::Stop)
+    }
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// The stop or cancel command was queued and the local stop fence installed.
+    Queued(StopKind),
+    /// The operation is unknown, rejected, already stopping, or already finished.
+    AlreadyEnded,
+    /// The command could not be queued (closing, queue full, or disconnected).
+    Failed,
+}
+
+fn stop_plan(model: &Model, operation_id: &str) -> Option<(StopKind, Option<String>, Command)> {
+    if model.is_operation_stopping(operation_id) {
+        return None;
+    }
+    let operation = model.operations.iter().find(|op| op.id == operation_id)?;
+    match &operation.state {
+        OperationState::Submitting => Some((
+            StopKind::Cancel,
+            None,
+            Command::Cancel {
+                operation_id: operation_id.into(),
+            },
+        )),
+        OperationState::Rejected(_) => None,
+        OperationState::Accepted(share) => match &share.state {
+            ShareState::Sharing { task_id, .. } => Some((
+                StopKind::Stop,
+                Some(task_id.clone()),
+                Command::Stop {
+                    task_id: task_id.clone(),
+                },
+            )),
+            ShareState::Stopping { .. } | ShareState::Finished { .. } => None,
+            ShareState::AwaitingAuthorization { .. }
+            | ShareState::AwaitingConfiguration { .. }
+            | ShareState::AwaitingNetwork { .. }
+            | ShareState::Admitting
+            | ShareState::Preparing { .. } => Some((
+                StopKind::Cancel,
+                None,
+                Command::Cancel {
+                    operation_id: operation_id.into(),
+                },
+            )),
+        },
+    }
+}
+
 pub(crate) enum EnqueueError {
     Closing,
     Invalid(String),
@@ -283,52 +350,64 @@ impl Controller {
         queued.then_some(id)
     }
 
-    pub fn cancel(&self, operation_id: &str) {
+    /// Atomically stops or cancels an active share operation under the model lock.
+    ///
+    /// Inspects the authoritative model state to choose between `Command::Stop`
+    /// (for a live `Sharing` task) and `Command::Cancel` (for earlier active
+    /// phases), installs the local stop fence only when enqueue succeeds, and
+    /// returns the typed outcome so callers never commit optimistic UI teardown
+    /// on skipped or failed stops.
+    pub fn stop_operation(&self, operation_id: &str) -> StopOutcome {
+        let mut outcome = StopOutcome::AlreadyEnded;
+        let mut wake = false;
         self.shared.update(|draft| {
+            let model = draft.read();
+            let Some((kind, task_id, command)) = stop_plan(model, operation_id) else {
+                tracing::debug!(
+                    event = "desktop.share_stop_ignored",
+                    session_id = ?model.session_id,
+                    operation_id = %operation_id,
+                    locally_stopping = model.is_operation_stopping(operation_id),
+                );
+                return;
+            };
             // Keep the model lock while recording the local stop fence so a fast
             // host reply or immediate window close observes the stopping intent.
-            let error = self
-                .enqueue(Command::Cancel {
-                    operation_id: operation_id.into(),
-                })
-                .err()
-                .map(Failure::from);
-            let queued = error.is_none();
-            draft.set_command_error(error);
-            if queued {
-                draft.write().mark_operation_stopping(operation_id);
-                tracing::info!(
-                    event = "desktop.share_cancel_queued",
-                    session_id = ?draft.read().session_id,
-                    operation_id = %operation_id,
-                );
+            match self.enqueue_command(command) {
+                Ok(()) => {
+                    wake = true;
+                    draft.set_command_error(None);
+                    draft.write().mark_operation_stopping(operation_id);
+                    outcome = StopOutcome::Queued(kind);
+                    tracing::info!(
+                        event = match kind {
+                            StopKind::Stop => "desktop.share_stop_queued",
+                            StopKind::Cancel => "desktop.share_cancel_queued",
+                        },
+                        session_id = ?draft.read().session_id,
+                        operation_id = %operation_id,
+                        task_id = task_id.as_deref(),
+                    );
+                }
+                Err(error) => {
+                    let reason = error.reason();
+                    tracing::warn!(
+                        event = "desktop.share_stop_enqueue_failed",
+                        session_id = ?draft.read().session_id,
+                        operation_id = %operation_id,
+                        task_id = task_id.as_deref(),
+                        ?kind,
+                        reason,
+                    );
+                    draft.set_command_error(Some(Failure::from(error.into_message())));
+                    outcome = StopOutcome::Failed;
+                }
             }
         });
-        let _ = self.shared.wake.notify();
-    }
-
-    pub fn stop(&self, task_id: &str) {
-        self.shared.update(|draft| {
-            let operation_id = draft.read().operation_id_for_task(task_id);
-            let error = self
-                .enqueue(Command::Stop {
-                    task_id: task_id.into(),
-                })
-                .err()
-                .map(Failure::from);
-            let queued = error.is_none();
-            draft.set_command_error(error);
-            if queued && let Some(operation_id) = operation_id {
-                draft.write().mark_operation_stopping(&operation_id);
-                tracing::info!(
-                    event = "desktop.share_stop_queued",
-                    session_id = ?draft.read().session_id,
-                    operation_id = %operation_id,
-                    task_id = %task_id,
-                );
-            }
-        });
-        let _ = self.shared.wake.notify();
+        if wake {
+            let _ = self.shared.wake.notify();
+        }
+        outcome
     }
 
     pub fn refresh_preferences(&self) {

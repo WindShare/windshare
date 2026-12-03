@@ -10,6 +10,7 @@ use crate::{
 };
 use gpui::{BorrowAppContext, ClipboardItem, Context, Focusable, Window};
 use std::time::Duration;
+use windshare_host::{StopKind, StopOutcome};
 use windshare_ui::Icon;
 
 const DEMO_LINK: &str = "https://windshare.example/s/kyoto-weekend";
@@ -149,35 +150,40 @@ impl Desktop {
         }
     }
 
-    fn request_stop_share(&mut self, id: usize, cx: &mut Context<Self>) -> Option<bool> {
-        let was_live = {
-            let share = self.shares.iter().find(|share| share.id == id)?;
-            if share.finished() {
-                return None;
-            }
-            share.live()
+    fn request_stop_share(&mut self, id: usize, cx: &mut Context<Self>) -> StopOutcome {
+        let Some(share) = self.shares.iter().find(|share| share.id == id) else {
+            return StopOutcome::AlreadyEnded;
         };
-        if self.runtime.is_preview() {
-            if let Some(share) = self.shares.iter_mut().find(|share| share.id == id) {
-                share.state = if was_live {
-                    ShareState::Stopped { error: None }
-                } else {
-                    ShareState::Cancelled { error: None }
-                };
-            }
-        } else {
-            self.stop_native_share(id, cx);
-            if let Some(share) = self.shares.iter_mut().find(|share| share.id == id) {
-                share.state = ShareState::Stopping {
-                    cancelled: !was_live,
-                };
-            }
+        if share.finished() {
+            return StopOutcome::AlreadyEnded;
         }
-        Some(was_live)
+        if self.runtime.is_preview() {
+            let kind = if share.live() {
+                StopKind::Stop
+            } else {
+                StopKind::Cancel
+            };
+            if let Some(share) = self.shares.iter_mut().find(|share| share.id == id) {
+                share.state = match kind {
+                    StopKind::Stop => ShareState::Stopped { error: None },
+                    StopKind::Cancel => ShareState::Cancelled { error: None },
+                };
+            }
+            return StopOutcome::Queued(kind);
+        }
+        let outcome = self.stop_native_share(id, cx);
+        if let StopOutcome::Queued(kind) = outcome
+            && let Some(share) = self.shares.iter_mut().find(|share| share.id == id)
+        {
+            share.state = ShareState::Stopping {
+                cancelled: kind.is_cancel(),
+            };
+        }
+        outcome
     }
 
     fn stop_share(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(was_live) = self.request_stop_share(id, cx) else {
+        let StopOutcome::Queued(kind) = self.request_stop_share(id, cx) else {
             return;
         };
         let returned_to_choose = matches!(
@@ -204,19 +210,18 @@ impl Desktop {
             event = "share.stop_requested",
             session = std::process::id(),
             share_id = id,
-            was_live,
+            ?kind,
             returned_to_choose,
             closed_overlays,
             preview = self.runtime.is_preview(),
         );
-        if was_live {
-            self.notify_with_action(
+        match kind {
+            StopKind::Stop => self.notify_with_action(
                 Text::SharingStoppedToast,
                 Some((Text::ShareAgain, Icon::Refresh, Action::ShareAgain(id))),
                 cx,
-            );
-        } else {
-            self.notify(Text::ShareCancelledToast, cx);
+            ),
+            StopKind::Cancel => self.notify(Text::ShareCancelledToast, cx),
         }
     }
 
@@ -251,7 +256,9 @@ impl Desktop {
                             | ShareState::AwaitingNetwork { .. }
                     )
             }) {
-                self.request_stop_share(run.share_id, cx);
+                // Always allow returning to Choose; request_stop_share only marks
+                // Stopping when cancel actually queues.
+                let _ = self.request_stop_share(run.share_id, cx);
             }
             self.choose_return_sequence += 1;
         }

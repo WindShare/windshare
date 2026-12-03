@@ -1,6 +1,6 @@
 use gpui::{Context, Entity, Subscription, Window};
 use std::sync::Arc;
-use windshare_host::{Connection, Controller, Model, ShareState as HostShareState};
+use windshare_host::{Connection, Controller, Model, ShareState as HostShareState, StopOutcome};
 
 #[cfg(test)]
 #[path = "host_store_tests.rs"]
@@ -189,14 +189,10 @@ impl HostStore {
         accepted
     }
 
-    pub fn stop_share(&mut self, task_id: &str, cx: &mut Context<Self>) {
-        self.controller.stop(task_id);
+    pub fn stop_operation(&mut self, operation_id: &str, cx: &mut Context<Self>) -> StopOutcome {
+        let outcome = self.controller.stop_operation(operation_id);
         self.refresh(cx);
-    }
-
-    pub fn cancel_share(&mut self, operation_id: &str, cx: &mut Context<Self>) {
-        self.controller.cancel(operation_id);
-        self.refresh(cx);
+        outcome
     }
 }
 

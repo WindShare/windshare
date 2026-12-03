@@ -612,13 +612,23 @@ fn queued_stop_and_cancel_clear_unfinished_work_immediately_and_reconcile_cleanl
         .update(|draft| draft.write().reconcile(live));
     assert!(controller.model().has_unfinished_work());
 
-    controller.stop("engine:1");
+    assert_eq!(
+        controller.stop_operation("op:live"),
+        StopOutcome::Queued(StopKind::Stop)
+    );
     assert!(matches!(
         receiver.try_recv().unwrap(),
         Command::Stop { task_id } if task_id == "engine:1"
     ));
     assert!(controller.model().is_operation_stopping("op:live"));
     assert!(!controller.model().has_unfinished_work());
+
+    // A duplicate stop while already locally stopping is ignored without re-enqueuing.
+    assert_eq!(
+        controller.stop_operation("op:live"),
+        StopOutcome::AlreadyEnded
+    );
+    assert!(receiver.try_recv().is_err());
 
     // A stale snapshot predating the stop command must not drop the local stop fence.
     let stale: Snapshot = serde_json::from_value(serde_json::json!({
@@ -655,4 +665,171 @@ fn queued_stop_and_cancel_clear_unfinished_work_immediately_and_reconcile_cleanl
     assert!(controller.model().stopping_operations.is_empty());
     assert!(controller.model().is_operation_stopping("op:live"));
     assert!(!controller.model().has_unfinished_work());
+}
+
+#[test]
+fn stop_operation_routes_pre_live_states_to_cancel_and_skips_ended_operations() {
+    let (controller, receiver) = controller();
+    let submitting = controller.create(intent("submitting.txt")).unwrap();
+    let _ = receiver.try_recv().unwrap();
+    assert_eq!(
+        controller.stop_operation(&submitting),
+        StopOutcome::Queued(StopKind::Cancel)
+    );
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        Command::Cancel { operation_id } if operation_id == submitting
+    ));
+    assert!(controller.model().is_operation_stopping(&submitting));
+
+    let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+        "session_id": "session",
+        "revision": 1,
+        "shares": [
+            {
+                "operation_id": "op:auth",
+                "state": "awaiting_authorization",
+                "authorization": { "kind": "official" }
+            },
+            {
+                "operation_id": "op:config",
+                "state": "awaiting_configuration",
+                "blocking": { "reason": "configuration_required", "recovery": "configure" }
+            },
+            {
+                "operation_id": "op:network",
+                "state": "awaiting_network",
+                "blocking": { "reason": "directory_unavailable", "recovery": "retry" }
+            },
+            { "operation_id": "op:admit", "state": "admitting" },
+            { "operation_id": "op:prep", "state": "preparing", "task_id": "engine:prep" },
+            { "operation_id": "op:stopping", "state": "stopping", "task_id": "engine:stop" },
+            {
+                "operation_id": "op:finished",
+                "state": "finished",
+                "result": { "outcome": "failed", "stop_reason": "none" }
+            }
+        ]
+    }))
+    .unwrap();
+    controller.shared.update(|draft| {
+        let model = draft.write();
+        model.reconcile(snapshot);
+        model.operations.push(Operation {
+            id: "op:rejected".into(),
+            paths: Vec::new(),
+            state: OperationState::Rejected(Failure::new("submission_failed", "invalid")),
+        });
+    });
+
+    for op_id in ["op:auth", "op:config", "op:network", "op:admit", "op:prep"] {
+        assert_eq!(
+            controller.stop_operation(op_id),
+            StopOutcome::Queued(StopKind::Cancel),
+            "{op_id}"
+        );
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Command::Cancel { operation_id } if operation_id == op_id
+        ));
+        assert!(controller.model().is_operation_stopping(op_id), "{op_id}");
+    }
+
+    for op_id in ["op:stopping", "op:finished", "op:rejected", "op:missing"] {
+        assert_eq!(
+            controller.stop_operation(op_id),
+            StopOutcome::AlreadyEnded,
+            "{op_id}"
+        );
+        assert!(receiver.try_recv().is_err(), "{op_id}");
+    }
+    assert!(controller.model().command_error.is_none());
+}
+
+#[test]
+fn stop_operation_reports_enqueue_failure_without_installing_stop_fence() {
+    let (controller, receiver) = controller();
+    let live: Snapshot = serde_json::from_value(serde_json::json!({
+        "session_id": "session",
+        "revision": 1,
+        "shares": [{
+            "operation_id": "op:live",
+            "state": "sharing",
+            "task_id": "engine:1",
+            "url": "https://example.test/s/1#key"
+        }]
+    }))
+    .unwrap();
+    controller
+        .shared
+        .update(|draft| draft.write().reconcile(live));
+
+    // Saturate the bounded command queue to force QueueFull on stop_operation.
+    for _ in 0..COMMAND_QUEUE_CAPACITY {
+        controller.refresh_preferences();
+    }
+    assert_eq!(controller.stop_operation("op:live"), StopOutcome::Failed);
+    let after_first = controller.model();
+    assert!(after_first.command_error.is_some());
+    assert!(!after_first.is_operation_stopping("op:live"));
+    assert!(after_first.has_unfinished_work());
+
+    // A repeated identical enqueue failure keeps the same Arc<Model> pointer yet
+    // still returns Failed so callers never strand the share in Stopping.
+    assert_eq!(controller.stop_operation("op:live"), StopOutcome::Failed);
+    let after_second = controller.model();
+    assert!(Arc::ptr_eq(&after_first, &after_second));
+    assert!(!after_second.is_operation_stopping("op:live"));
+    assert!(after_second.has_unfinished_work());
+
+    // Draining the queue lets a subsequent retry succeed and clears command_error.
+    while receiver.try_recv().is_ok() {}
+    assert_eq!(
+        controller.stop_operation("op:live"),
+        StopOutcome::Queued(StopKind::Stop)
+    );
+    assert!(controller.model().command_error.is_none());
+    assert!(controller.model().is_operation_stopping("op:live"));
+}
+
+#[test]
+fn stop_operation_fails_cleanly_when_closing_or_disconnected() {
+    let (closing_controller, _receiver) = controller();
+    let live = || -> Snapshot {
+        serde_json::from_value(serde_json::json!({
+            "session_id": "session",
+            "revision": 1,
+            "shares": [{
+                "operation_id": "op:live",
+                "state": "sharing",
+                "task_id": "engine:1",
+                "url": "https://example.test/s/1#key"
+            }]
+        }))
+        .unwrap()
+    };
+    closing_controller
+        .shared
+        .update(|draft| draft.write().reconcile(live()));
+    closing_controller.begin_shutdown();
+    assert_eq!(
+        closing_controller.stop_operation("op:live"),
+        StopOutcome::Failed
+    );
+    assert!(!closing_controller.model().is_operation_stopping("op:live"));
+
+    let (disconnected_controller, receiver) = controller();
+    disconnected_controller
+        .shared
+        .update(|draft| draft.write().reconcile(live()));
+    drop(receiver);
+    assert_eq!(
+        disconnected_controller.stop_operation("op:live"),
+        StopOutcome::Failed
+    );
+    assert!(
+        !disconnected_controller
+            .model()
+            .is_operation_stopping("op:live")
+    );
 }

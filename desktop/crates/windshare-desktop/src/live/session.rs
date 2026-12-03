@@ -14,6 +14,7 @@ use std::{
 use windshare_host::{
     AccountProfile, AccountState, AccountStatus, AccountView, Allowance, Connection, Controller,
     Model, Nickname, RelayMode, RelayPreferences, SavedRelay, ShareState as HostShareState,
+    StopOutcome,
 };
 
 pub const PREVIEW_DEFAULT_FRONTEND: &str = "https://windshare.top";
@@ -421,49 +422,29 @@ impl Desktop {
         })
     }
 
-    pub fn stop_native_share(&self, id: usize, cx: &mut App) {
+    pub fn stop_native_share(&self, id: usize, cx: &mut App) -> StopOutcome {
         let Runtime::Native(session) = &self.runtime else {
-            return;
+            return StopOutcome::AlreadyEnded;
         };
         if matches!(session.quit_state, QuitState::Exiting) {
-            return;
+            // Shutdown already closes all shares; skip enqueue so a late click
+            // never flashes a closing error banner during window teardown.
+            tracing::debug!(
+                event = "desktop.share_stop_ignored_exiting",
+                session = std::process::id(),
+                share_id = id,
+            );
+            return StopOutcome::AlreadyEnded;
         }
         let Some(share) = self.shares.iter().find(|share| share.id == id) else {
-            return;
+            return StopOutcome::AlreadyEnded;
         };
         let ShareSource::Native { operation_id } = &share.source else {
-            return;
+            return StopOutcome::AlreadyEnded;
         };
-        let operation_id = operation_id.clone();
-        let host = session.host.clone();
-        let task_to_stop = {
-            let store = host.read(cx);
-            let accepted = store
-                .model()
-                .operations
-                .iter()
-                .find(|op| op.id == operation_id)
-                .and_then(windshare_host::Operation::share);
-            match accepted.map(|task| &task.state) {
-                Some(windshare_host::ShareState::Sharing { task_id, .. }) => {
-                    Some(Some(task_id.clone()))
-                }
-                Some(
-                    windshare_host::ShareState::Stopping { .. }
-                    | windshare_host::ShareState::Finished { .. },
-                ) => None,
-                _ => Some(None),
-            }
-        };
-        if let Some(task_id) = task_to_stop {
-            host.update(cx, |store, cx| {
-                if let Some(task_id) = task_id {
-                    store.stop_share(&task_id, cx);
-                } else {
-                    store.cancel_share(&operation_id, cx);
-                }
-            });
-        }
+        session
+            .host
+            .update(cx, |store, cx| store.stop_operation(operation_id, cx))
     }
 }
 
