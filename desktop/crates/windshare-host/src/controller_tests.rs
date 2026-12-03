@@ -618,7 +618,10 @@ fn queued_stop_and_cancel_clear_unfinished_work_immediately_and_reconcile_cleanl
     );
     assert!(matches!(
         receiver.try_recv().unwrap(),
-        Command::Stop { task_id } if task_id == "engine:1"
+        Command::Stop {
+            operation_id,
+            task_id,
+        } if operation_id == "op:live" && task_id == "engine:1"
     ));
     assert!(controller.model().is_operation_stopping("op:live"));
     assert!(!controller.model().has_unfinished_work());

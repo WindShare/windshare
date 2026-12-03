@@ -160,3 +160,23 @@ fn redeem_command_projects_only_diagnostic_fields() {
     assert_eq!(wire["supershare"]["code"], CODE);
     assert_eq!(wire["supershare"]["idempotency_key"], KEY);
 }
+
+#[test]
+fn stop_command_logs_operation_id_without_changing_wire_contract() {
+    let command = Command::Stop {
+        operation_id: "op:live".into(),
+        task_id: "engine:1".into(),
+    };
+    let fields = command.log_fields();
+    assert_eq!(fields.command, "stop");
+    assert_eq!(fields.operation_id, Some("op:live"));
+    assert_eq!(fields.task_id, Some("engine:1"));
+    let wire = serde_json::to_value(&command).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({
+            "command": "stop",
+            "task_id": "engine:1",
+        })
+    );
+}

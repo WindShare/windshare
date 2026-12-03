@@ -170,6 +170,7 @@ fn stop_plan(model: &Model, operation_id: &str) -> Option<(StopKind, Option<Stri
                 StopKind::Stop,
                 Some(task_id.clone()),
                 Command::Stop {
+                    operation_id: operation_id.into(),
                     task_id: task_id.clone(),
                 },
             )),

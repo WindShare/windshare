@@ -255,19 +255,6 @@ impl Model {
         self.stopping_operations.remove(operation_id);
     }
 
-    pub(crate) fn operation_id_for_task(&self, task_id: &str) -> Option<String> {
-        self.operations.iter().find_map(|operation| {
-            let share = operation.share()?;
-            let matches_task = match &share.state {
-                ShareState::Preparing { task_id: id, .. }
-                | ShareState::Sharing { task_id: id, .. }
-                | ShareState::Stopping { task_id: Some(id) } => id == task_id,
-                _ => false,
-            };
-            matches_task.then(|| operation.id.clone())
-        })
-    }
-
     pub(crate) fn prune_stopping_operations(&mut self) {
         let operations = &self.operations;
         self.stopping_operations.retain(|operation_id| {

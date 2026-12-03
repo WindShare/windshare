@@ -35,6 +35,10 @@ pub enum Command {
         operation_id: String,
     },
     Stop {
+        /// Retained locally to release the stop fence and correlate logs
+        /// without altering the host's task-scoped wire contract.
+        #[serde(skip_serializing)]
+        operation_id: String,
         task_id: String,
     },
     Configure {
@@ -161,7 +165,11 @@ impl Command {
                 fields.operation_id = Some(operation_id);
                 "cancel"
             }
-            Self::Stop { task_id } => {
+            Self::Stop {
+                operation_id,
+                task_id,
+            } => {
+                fields.operation_id = Some(operation_id);
                 fields.task_id = Some(task_id);
                 "stop"
             }

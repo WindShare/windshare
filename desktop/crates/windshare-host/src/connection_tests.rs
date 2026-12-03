@@ -806,3 +806,92 @@ fn supershare_pre_admission_snapshot_keeps_pending_until_settled() {
         })
     );
 }
+
+#[test]
+fn rejected_stop_and_cancel_clear_stop_fence_without_task_lookup() {
+    use crate::{StopKind, StopOutcome, supershare::tests::test_controller};
+
+    let (controller, receiver) = test_controller();
+    let mut pending = BTreeMap::new();
+    let deliver = |pending: &mut BTreeMap<u64, Request>, payload: serde_json::Value| {
+        receive(&controller.shared, pending, &payload.to_string()).unwrap();
+    };
+    deliver(
+        &mut pending,
+        serde_json::json!({
+            "version": 1,
+            "snapshot": {
+                "session_id": "session-1", "revision": 1,
+                "shares": [{
+                    "operation_id": "op:live", "state": "sharing",
+                    "task_id": "engine:1", "url": "https://example.test/s/1#key"
+                }]
+            }
+        }),
+    );
+
+    assert_eq!(
+        controller.stop_operation("op:live"),
+        StopOutcome::Queued(StopKind::Stop)
+    );
+    pending.insert(
+        1,
+        Request {
+            id: "1".into(),
+            command: receiver.try_recv().unwrap(),
+        },
+    );
+    assert!(controller.model().is_operation_stopping("op:live"));
+    assert!(!controller.model().has_unfinished_work());
+
+    // Drop task_id via a non-ended transition before Stop's error reply arrives.
+    deliver(
+        &mut pending,
+        serde_json::json!({
+            "version": 1,
+            "snapshot": {
+                "session_id": "session-1", "revision": 2,
+                "shares": [{
+                    "operation_id": "op:live", "state": "awaiting_network",
+                    "blocking": { "reason": "selected_relays_unavailable", "recovery": "retry" }
+                }]
+            }
+        }),
+    );
+    assert!(controller.model().is_operation_stopping("op:live"));
+
+    for (id, expected_kind, message) in [
+        (1_u64, None, "share task not found"),
+        (2_u64, Some(StopKind::Cancel), "cancel failed"),
+    ] {
+        if let Some(kind) = expected_kind {
+            assert_eq!(
+                controller.stop_operation("op:live"),
+                StopOutcome::Queued(kind)
+            );
+            pending.insert(
+                id,
+                Request {
+                    id: id.to_string(),
+                    command: receiver.try_recv().unwrap(),
+                },
+            );
+            assert!(controller.model().is_operation_stopping("op:live"));
+        }
+        deliver(
+            &mut pending,
+            serde_json::json!({
+                "version": 1, "id": id.to_string(),
+                "error": { "code": "request_rejected", "message": message }
+            }),
+        );
+        let model = controller.model();
+        assert!(!model.is_operation_stopping("op:live"));
+        assert!(model.stopping_operations.is_empty());
+        assert!(model.has_unfinished_work());
+        assert_eq!(
+            model.command_error.as_ref().map(|e| e.message.as_str()),
+            Some(message)
+        );
+    }
+}

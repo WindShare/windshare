@@ -411,21 +411,38 @@ fn apply_command_error(
             }
         }
         Some(Command::Cancel { operation_id }) => {
-            if draft.read().stopping_operations.contains(&operation_id) {
-                draft.write().clear_operation_stopping(&operation_id);
-            }
+            clear_rejected_stop_fence(draft, &operation_id, None, &error);
             draft.set_command_error(Some(error));
         }
-        Some(Command::Stop { task_id }) => {
-            if let Some(operation_id) = draft.read().operation_id_for_task(&task_id)
-                && draft.read().stopping_operations.contains(&operation_id)
-            {
-                draft.write().clear_operation_stopping(&operation_id);
-            }
+        Some(Command::Stop {
+            operation_id,
+            task_id,
+        }) => {
+            clear_rejected_stop_fence(draft, &operation_id, Some(&task_id), &error);
             draft.set_command_error(Some(error));
         }
         _ => draft.set_command_error(Some(error)),
     }
+}
+
+fn clear_rejected_stop_fence(
+    draft: &mut crate::ModelDraft<'_>,
+    operation_id: &str,
+    task_id: Option<&str>,
+    error: &crate::Failure,
+) {
+    let cleared_fence = draft.read().stopping_operations.contains(operation_id);
+    if cleared_fence {
+        draft.write().clear_operation_stopping(operation_id);
+    }
+    tracing::warn!(
+        event = "desktop.share_stop_rejected",
+        session_id = ?draft.read().session_id,
+        %operation_id,
+        task_id,
+        error_code = %error.code,
+        cleared_fence,
+    );
 }
 
 fn sanitize_redemption_rejection<'a>(
