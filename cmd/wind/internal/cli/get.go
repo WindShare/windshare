@@ -275,6 +275,15 @@ func (a *App) resolveLink(ctx context.Context, raw, keyString string) (link.Link
 	if !errors.Is(err, engine.ErrReceiveKeyRequired) {
 		return capability, err
 	}
+	if err := ctx.Err(); err != nil {
+		return link.Link{}, err
+	}
+	// Guard Stdin before prompting or constructing bufio.NewReader(nil), which
+	// would otherwise dereference a nil reader inside commandinput.Read's worker
+	// goroutine where caller recover() cannot intercept it.
+	if a.Stdin == nil {
+		return link.Link{}, fmt.Errorf("%w: %w", engine.ErrReceiveKeyRequired, commandinput.ErrInputUnavailable)
+	}
 	a.stderrLines().WriteLines("Link has no key; enter the key string: ")
 	line, readErr := commandinput.ReadLine(ctx, bufio.NewReader(a.Stdin))
 	// Use the same trimming as --key and the browser key box.

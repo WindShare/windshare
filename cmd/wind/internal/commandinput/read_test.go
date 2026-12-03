@@ -94,3 +94,23 @@ func TestReadDeadlineUnblocksInput(t *testing.T) {
 		}
 	})
 }
+
+func TestReadAndReadLineRejectNilInputWithoutSpawning(t *testing.T) {
+	for _, ctx := range []context.Context{context.Background(), t.Context()} {
+		if value, err := Read[string](ctx, nil); value != "" || !errors.Is(err, ErrInputUnavailable) {
+			t.Fatalf("Read(nil) value=%q err=%v, want %v", value, err, ErrInputUnavailable)
+		}
+		if line, err := ReadLine(ctx, nil); line != "" || !errors.Is(err, ErrInputUnavailable) {
+			t.Fatalf("ReadLine(nil) line=%q err=%v, want %v", line, err, ErrInputUnavailable)
+		}
+	}
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if value, err := Read[string](cancelled, nil); value != "" || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Read(nil) value=%q err=%v, want context.Canceled", value, err)
+	}
+	if line, err := ReadLine(cancelled, nil); line != "" || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ReadLine(nil) line=%q err=%v, want context.Canceled", line, err)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
@@ -448,6 +449,60 @@ func TestGetCapabilityInputStaysLocalAndUnambiguous(t *testing.T) {
 		app, _, _ := newSemanticTestApp(strings.NewReader(""))
 		if _, err := app.resolveLink(context.Background(), bare, ""); !errors.Is(err, io.EOF) {
 			t.Fatalf("error=%v want wrapped EOF", err)
+		}
+	})
+
+	t.Run("nil stdin fails cleanly without prompting", func(t *testing.T) {
+		app, _, stderr := newSemanticTestApp(nil)
+		_, err := app.resolveLink(t.Context(), bare, "")
+		if !errors.Is(err, engine.ErrReceiveKeyRequired) || !errors.Is(err, commandinput.ErrInputUnavailable) {
+			t.Fatalf("error=%v want ErrReceiveKeyRequired wrapping ErrInputUnavailable", err)
+		}
+		if errors.Is(err, io.EOF) {
+			t.Fatalf("nil stdin unexpectedly wrapped io.EOF: %v", err)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("nil stdin unexpectedly prompted: %q", stderr.String())
+		}
+
+		for _, tc := range []struct {
+			args       []string
+			wantStderr string
+		}{
+			{args: []string{"get", bare}, wantStderr: "get: " + missingCapabilityKeyDiagnostic + "\n"},
+			{args: []string{"resume", "retry", bare}, wantStderr: "resume retry: " + missingCapabilityKeyDiagnostic + "\n"},
+		} {
+			cmdApp, _, cmdStderr := newSemanticTestApp(nil)
+			if code := cmdApp.Run(t.Context(), tc.args); code != ExitUsage {
+				t.Fatalf("%v returned %d, want %d (stderr=%q)", tc.args, code, ExitUsage, cmdStderr.String())
+			}
+			if cmdStderr.String() != tc.wantStderr {
+				t.Fatalf("%v stderr=%q, want %q", tc.args, cmdStderr.String(), tc.wantStderr)
+			}
+		}
+
+		if code := (&App{}).Run(t.Context(), []string{"get", bare}); code != ExitUsage {
+			t.Fatalf("zero-value App get returned %d, want %d", code, ExitUsage)
+		}
+	})
+
+	t.Run("cancelled context skips interactive key prompt", func(t *testing.T) {
+		cancelled, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, stdin := range []io.Reader{nil, strings.NewReader(keyString + "\n")} {
+			app, _, stderr := newSemanticTestApp(stdin)
+			if _, err := app.resolveLink(cancelled, bare, ""); !errors.Is(err, context.Canceled) {
+				t.Fatalf("stdin=%T err=%v, want context.Canceled", stdin, err)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("stdin=%T cancelled resolveLink prompted: %q", stdin, stderr.String())
+			}
+			if code := app.Run(cancelled, []string{"get", bare}); code != ExitFailure {
+				t.Fatalf("stdin=%T cancelled get returned %d, want %d", stdin, code, ExitFailure)
+			}
+			if stderr.String() != "get: cancelled\n" {
+				t.Fatalf("stdin=%T stderr=%q, want %q", stdin, stderr.String(), "get: cancelled\n")
+			}
 		}
 	})
 

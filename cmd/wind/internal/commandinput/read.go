@@ -4,7 +4,12 @@ package commandinput
 import (
 	"bufio"
 	"context"
+	"errors"
 )
+
+// ErrInputUnavailable reports that a command input operation was invoked
+// without a reader or read callback.
+var ErrInputUnavailable = errors.New("input reader is unavailable")
 
 // Read waits for one input operation without letting a terminal, pipe, or file
 // delay command cancellation. The operation must own its buffers and only return
@@ -18,6 +23,9 @@ func Read[T any](ctx context.Context, read func() (T, error)) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, err
+	}
+	if read == nil {
+		return zero, ErrInputUnavailable
 	}
 	if ctx.Done() == nil {
 		return read()
@@ -44,6 +52,16 @@ func Read[T any](ctx context.Context, read func() (T, error)) (T, error) {
 	}
 }
 
+// ReadLine reads one newline-delimited line from reader while honoring ctx
+// cancellation. Callers own wrapping a non-nil io.Reader (and reusing one
+// *bufio.Reader across multi-line prompts) because bufio.Reader keeps its
+// underlying reader unexported.
 func ReadLine(ctx context.Context, reader *bufio.Reader) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if reader == nil {
+		return "", ErrInputUnavailable
+	}
 	return Read(ctx, func() (string, error) { return reader.ReadString('\n') })
 }
