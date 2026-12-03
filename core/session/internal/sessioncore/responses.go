@@ -144,7 +144,11 @@ func (outbound *Responses) executeResponse(
 
 	outcome := outbound.tryResponseLanes(ctx, lease, message, isData)
 	deliveredOrUncertain := outcome.delivered || outcome.uncertain
-	abandon := !deliveredOrUncertain && (final || (ctx != nil && ctx.Err() != nil) || runtime.ctx.Err() != nil)
+	// Caller context cancellation aborts only this send call; non-final sends
+	// (e.g. trickle ICE candidates stopped on DataChannel open, phase-timed
+	// peer answers, or drift-canceled block fragments) must leave the operation
+	// active so follow-up OperationError or inbound Cancel can settle it.
+	abandon := !deliveredOrUncertain && (final || runtime.ctx.Err() != nil)
 	runtime.operations.CompleteOutboundResponse(lease, message, final, deliveredOrUncertain, abandon)
 	lease.releaseInFlight(deliveredOrUncertain)
 
