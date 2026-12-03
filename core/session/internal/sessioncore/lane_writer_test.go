@@ -155,7 +155,7 @@ func TestLaneWriterCancelQueuedVsInFlightPreservesAEADMonotonicity(t *testing.T)
 	// Wait until second entry is queued.
 	for {
 		writer.mu.Lock()
-		queued := len(writer.control)
+		queued := writer.controlUsage.frames
 		writer.mu.Unlock()
 		if queued == 1 {
 			break
@@ -280,4 +280,181 @@ func TestLaneWriterTerminalPreemptsQueuedAndRejectsSubsequentSends(t *testing.T)
 		}
 	})
 	wg.Wait()
+}
+
+func TestLaneWriterControlPriorityTiersAndHandshakeOrdering(t *testing.T) {
+	base, peer := newMemoryChannelPair()
+	defer base.Close()
+	defer peer.Close()
+
+	writer, err := newLaneWriter(base, &testPassThroughSealer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Enqueue background ICE candidates first, then normal catalog/handshake
+	// frames, then urgent lane_attach / peer_path_control.
+	for i := range 3 {
+		if err := writer.EnqueueControl(
+			newTestLaneWriterMessage(t, protocolsession.MessagePeerCandidate, byte(10+i), []byte{0xa0}),
+			nil,
+		); err != nil {
+			t.Fatalf("enqueue candidate %d: %v", i, err)
+		}
+	}
+	if err := writer.EnqueueControl(
+		newTestLaneWriterMessage(t, protocolsession.MessageCatalogResult, 20, []byte{0xa0}),
+		nil,
+	); err != nil {
+		t.Fatalf("enqueue catalog result: %v", err)
+	}
+	if err := writer.EnqueueControl(
+		newTestLaneWriterMessage(t, protocolsession.MessagePeerAnswer, 21, []byte{0xa0}),
+		nil,
+	); err != nil {
+		t.Fatalf("enqueue peer answer: %v", err)
+	}
+	if err := writer.EnqueueControl(
+		newTestLaneWriterMessage(t, protocolsession.MessageLaneAttach, 22, []byte{0xa0}),
+		nil,
+	); err != nil {
+		t.Fatalf("enqueue lane attach: %v", err)
+	}
+	if err := writer.EnqueueControl(
+		newTestLaneWriterMessage(t, protocolsession.MessagePeerPathControl, 0, []byte{0xa0}),
+		nil,
+	); err != nil {
+		t.Fatalf("enqueue peer path control: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- writer.Run(ctx) }()
+
+	want := []protocolsession.MessageKind{
+		protocolsession.MessageLaneAttach,
+		protocolsession.MessagePeerPathControl,
+		protocolsession.MessageCatalogResult,
+		protocolsession.MessagePeerAnswer,
+		protocolsession.MessagePeerCandidate,
+		protocolsession.MessagePeerCandidate,
+		protocolsession.MessagePeerCandidate,
+	}
+	for i, wantKind := range want {
+		select {
+		case frame := <-peer.Recv():
+			msg, decErr := protocolsession.DecodeMessage(frame)
+			if decErr != nil {
+				t.Fatal(decErr)
+			}
+			if msg.Kind() != wantKind {
+				t.Fatalf("slot %d = kind %d, want %d", i, msg.Kind(), wantKind)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for frame %d", i)
+		}
+	}
+	cancel()
+	<-done
+}
+
+func TestLaneWriterNormalControlYieldsToBackgroundWithoutOvertakingPeerHandshake(t *testing.T) {
+	t.Run("yields after burst of normal requests", func(t *testing.T) {
+		base, peer := newMemoryChannelPair()
+		defer base.Close()
+		defer peer.Close()
+
+		writer, err := newLaneWriter(base, &testPassThroughSealer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range protocolsession.MaximumControlBurst + 2 {
+			if err := writer.EnqueueControl(
+				newTestLaneWriterMessage(t, protocolsession.MessageRequestBlocks, byte(1+i), []byte{0xa0}),
+				nil,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.EnqueueControl(
+			newTestLaneWriterMessage(t, protocolsession.MessagePeerCandidate, 99, []byte{0xa0}),
+			nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- writer.Run(ctx) }()
+
+		var got []protocolsession.MessageKind
+		for range protocolsession.MaximumControlBurst + 3 {
+			frame := <-peer.Recv()
+			msg, decErr := protocolsession.DecodeMessage(frame)
+			if decErr != nil {
+				t.Fatal(decErr)
+			}
+			got = append(got, msg.Kind())
+		}
+		if got[protocolsession.MaximumControlBurst] != protocolsession.MessagePeerCandidate {
+			t.Fatalf("slot %d = kind %d, want MessagePeerCandidate after normal burst", protocolsession.MaximumControlBurst, got[protocolsession.MaximumControlBurst])
+		}
+		cancel()
+		<-done
+	})
+
+	t.Run("does not let candidate overtake queued peer offer", func(t *testing.T) {
+		base, peer := newMemoryChannelPair()
+		defer base.Close()
+		defer peer.Close()
+
+		writer, err := newLaneWriter(base, &testPassThroughSealer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range protocolsession.MaximumControlBurst {
+			if err := writer.EnqueueControl(
+				newTestLaneWriterMessage(t, protocolsession.MessageRequestBlocks, byte(1+i), []byte{0xa0}),
+				nil,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.EnqueueControl(
+			newTestLaneWriterMessage(t, protocolsession.MessagePeerOffer, 50, []byte{0xa0}),
+			nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.EnqueueControl(
+			newTestLaneWriterMessage(t, protocolsession.MessagePeerCandidate, 50, []byte{0xa0}),
+			nil,
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- writer.Run(ctx) }()
+
+		offerIdx, candidateIdx := -1, -1
+		for i := range protocolsession.MaximumControlBurst + 2 {
+			frame := <-peer.Recv()
+			msg, decErr := protocolsession.DecodeMessage(frame)
+			if decErr != nil {
+				t.Fatal(decErr)
+			}
+			if msg.Kind() == protocolsession.MessagePeerOffer {
+				offerIdx = i
+			}
+			if msg.Kind() == protocolsession.MessagePeerCandidate {
+				candidateIdx = i
+			}
+		}
+		if offerIdx < 0 || candidateIdx < 0 || offerIdx >= candidateIdx {
+			t.Fatalf("peer_offer idx=%d, peer_candidate idx=%d: candidate overtook offer", offerIdx, candidateIdx)
+		}
+		cancel()
+		<-done
+	})
 }

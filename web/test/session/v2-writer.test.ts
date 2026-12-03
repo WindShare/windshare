@@ -117,4 +117,53 @@ describe('session writer delivery ownership', () => {
     expect(failure).toHaveBeenCalledOnce()
     expect(channel.sent).toHaveLength(0)
   })
+
+  it('orders urgent controls ahead of normal requests and trickle candidates last', async () => {
+    const channel = new BackpressuredChannel()
+    const writer = new SessionWriter(channel, new EnvelopeSealer(KEY, BINDING), { onFailure: () => undefined })
+    const head = writer.send(message(1))
+    await channel.sending.promise
+
+    const pending = [
+      writer.send(encodeMessage(MESSAGE_KIND.peerCandidate, 10n, encodeBody([]))),
+      writer.send(encodeMessage(MESSAGE_KIND.peerCandidate, 10n, encodeBody([]))),
+      writer.send(encodeMessage(MESSAGE_KIND.listChildren, 20n, encodeBody([]))),
+      writer.send(encodeMessage(MESSAGE_KIND.peerOffer, 21n, encodeBody([]))),
+      writer.send(encodeMessage(MESSAGE_KIND.laneAttach, 22n, encodeBody([]))),
+      writer.send(encodeMessage(MESSAGE_KIND.peerPathControl, undefined, encodeBody([]))),
+    ]
+    channel.unblock()
+    await Promise.all([head, ...pending])
+    expect((await openSent(channel)).map(value => value.message.kind)).toEqual([
+      MESSAGE_KIND.listChildren,
+      MESSAGE_KIND.laneAttach,
+      MESSAGE_KIND.peerPathControl,
+      MESSAGE_KIND.listChildren,
+      MESSAGE_KIND.peerOffer,
+      MESSAGE_KIND.peerCandidate,
+      MESSAGE_KIND.peerCandidate,
+    ])
+  })
+
+  it('bounds normal control bursts for waiting candidates without overtaking peer_offer', async () => {
+    const channel = new BackpressuredChannel()
+    const writer = new SessionWriter(channel, new EnvelopeSealer(KEY, BINDING), { onFailure: () => undefined })
+    const head = writer.send(message(1))
+    await channel.sending.promise
+
+    const pending: Promise<void>[] = []
+    for (let i = 0; i < 8; i += 1) {
+      pending.push(writer.send(encodeMessage(MESSAGE_KIND.requestBlocks, BigInt(100 + i), encodeBody([]))))
+    }
+    pending.push(writer.send(encodeMessage(MESSAGE_KIND.peerOffer, 50n, encodeBody([]))))
+    pending.push(writer.send(encodeMessage(MESSAGE_KIND.peerCandidate, 50n, encodeBody([]))))
+    pending.push(writer.send(encodeMessage(MESSAGE_KIND.requestBlocks, 200n, encodeBody([]))))
+
+    channel.unblock()
+    await Promise.all([head, ...pending])
+    const kinds = (await openSent(channel)).map(value => value.message.kind)
+    expect(kinds.indexOf(MESSAGE_KIND.peerOffer)).toBeLessThan(kinds.indexOf(MESSAGE_KIND.peerCandidate))
+    // After peer_offer drains, candidate yields ahead of the trailing requestBlocks burst.
+    expect(kinds.indexOf(MESSAGE_KIND.peerCandidate)).toBeLessThan(kinds.lastIndexOf(MESSAGE_KIND.requestBlocks))
+  })
 })

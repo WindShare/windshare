@@ -19,6 +19,28 @@ const (
 	writeClassTerminal
 )
 
+type controlPriority uint8
+
+const (
+	controlPriorityUrgent controlPriority = iota
+	controlPriorityNormal
+	controlPriorityBackground
+	controlPriorityCount
+)
+
+func classifyControlPriority(kind protocolsession.MessageKind) controlPriority {
+	switch kind {
+	case protocolsession.MessageLaneAttach,
+		protocolsession.MessagePeerPathControl,
+		protocolsession.MessageTURNControl:
+		return controlPriorityUrgent
+	case protocolsession.MessagePeerCandidate:
+		return controlPriorityBackground
+	default:
+		return controlPriorityNormal
+	}
+}
+
 type writePhase uint8
 
 const (
@@ -29,6 +51,7 @@ const (
 
 type writeEntry struct {
 	class       writeClass
+	priority    controlPriority
 	kind        protocolsession.MessageKind
 	plaintext   []byte
 	frameSize   int
@@ -67,7 +90,8 @@ type envelopeSealer interface {
 }
 
 // laneWriter serializes AEAD sealing and FrameChannel writes for one lane with
-// strict priority (terminal > control > data) and bounded burst fairness.
+// strict priority (terminal > urgent control > normal control > background
+// control > data) and bounded burst fairness.
 // Physical sends always execute on the lane's lifetime context so caller
 // cancellation can withdraw queued frames cleanly without ever aborting an
 // already-sealed AEAD sequence number.
@@ -78,16 +102,17 @@ type laneWriter struct {
 	done    chan struct{}
 	started atomic.Bool
 
-	mu           sync.Mutex
-	state        writerState
-	runErr       error
-	terminal     *writeEntry
-	control      []*writeEntry
-	data         []*writeEntry
-	controlUsage laneQueueUsage
-	dataUsage    laneQueueUsage
-	controlBurst int
-	dataBurst    int
+	mu                 sync.Mutex
+	state              writerState
+	runErr             error
+	terminal           *writeEntry
+	control            [controlPriorityCount][]*writeEntry
+	data               []*writeEntry
+	controlUsage       laneQueueUsage
+	dataUsage          laneQueueUsage
+	controlBurst       int
+	normalControlBurst int
+	dataBurst          int
 }
 
 func newLaneWriter(
@@ -242,14 +267,15 @@ func (w *laneWriter) EnqueueTerminal(
 	w.state = writerTerminalAccepted
 	drainedControl := w.control
 	drainedData := w.data
-	w.control = nil
+	w.control = [controlPriorityCount][]*writeEntry{}
 	w.data = nil
 	w.controlUsage = laneQueueUsage{}
 	w.dataUsage = laneQueueUsage{}
+	w.normalControlBurst = 0
 	w.terminal = entry
 	terminalErr := protocolsession.MarkNotSent(protocolsession.ErrWriterTerminal)
-	callbacks := make([]func(bool), 0, len(drainedControl)+len(drainedData))
-	callbacks = finishEntriesLocked(callbacks, drainedControl, 0, terminalErr)
+	callbacks := make([]func(bool), 0, countControlEntries(drainedControl)+len(drainedData))
+	callbacks = finishControlEntriesLocked(callbacks, drainedControl, 0, terminalErr)
 	callbacks = finishEntriesLocked(callbacks, drainedData, 0, terminalErr)
 	w.mu.Unlock()
 	for _, fn := range callbacks {
@@ -324,7 +350,7 @@ func (w *laneWriter) enqueue(
 		}
 		w.controlUsage.frames++
 		w.controlUsage.bytes += entry.frameSize
-		w.control = append(w.control, entry)
+		w.control[entry.priority] = append(w.control[entry.priority], entry)
 	}
 	w.mu.Unlock()
 	w.signal()
@@ -344,7 +370,7 @@ func (w *laneWriter) cancelQueuedOrLeaveInFlight(entry *writeEntry, cause error)
 			w.dataUsage.frames--
 			w.dataUsage.bytes -= entry.frameSize
 		} else {
-			w.control = removeWriteEntry(w.control, entry)
+			w.control[entry.priority] = removeWriteEntry(w.control[entry.priority], entry)
 			w.controlUsage.frames--
 			w.controlUsage.bytes -= entry.frameSize
 		}
@@ -402,22 +428,48 @@ func (w *laneWriter) popNext() *writeEntry {
 		entry.phase = writeInFlight
 		return entry
 	}
-	popControl := func() *writeEntry {
-		if len(w.control) == 0 {
+	popControlTier := func(tier controlPriority) *writeEntry {
+		queue := w.control[tier]
+		if len(queue) == 0 {
 			return nil
 		}
-		entry := w.control[0]
-		w.control[0] = nil
-		w.control = w.control[1:]
-		if len(w.control) == 0 {
-			w.control = nil
+		entry := queue[0]
+		queue[0] = nil
+		queue = queue[1:]
+		if len(queue) == 0 {
+			queue = nil
 		}
+		w.control[tier] = queue
 		w.controlUsage.frames--
 		w.controlUsage.bytes -= entry.frameSize
 		w.dataBurst = 0
 		w.controlBurst++
+		switch tier {
+		case controlPriorityNormal:
+			w.normalControlBurst++
+		case controlPriorityBackground:
+			w.normalControlBurst = 0
+		}
 		entry.phase = writeInFlight
 		return entry
+	}
+	popControl := func() *writeEntry {
+		if entry := popControlTier(controlPriorityUrgent); entry != nil {
+			return entry
+		}
+		// Bound consecutive normal control frames when trickle ICE candidates wait
+		// so heavy block-request traffic cannot starve P2P recovery, while never
+		// letting a candidate overtake a queued peer_offer or peer_answer.
+		if w.normalControlBurst >= protocolsession.MaximumControlBurst &&
+			len(w.control[controlPriorityBackground]) > 0 &&
+			!hasPendingPeerHandshake(w.control[controlPriorityNormal]) {
+			return popControlTier(controlPriorityBackground)
+		}
+		if entry := popControlTier(controlPriorityNormal); entry != nil {
+			return entry
+		}
+		w.normalControlBurst = 0
+		return popControlTier(controlPriorityBackground)
 	}
 	popData := func() *writeEntry {
 		if len(w.data) == 0 {
@@ -549,13 +601,14 @@ func (w *laneWriter) stop(runErr error) {
 	drainedControl := w.control
 	drainedData := w.data
 	drainedTerminal := w.terminal
-	w.control = nil
+	w.control = [controlPriorityCount][]*writeEntry{}
 	w.data = nil
 	w.terminal = nil
 	w.controlUsage = laneQueueUsage{}
 	w.dataUsage = laneQueueUsage{}
-	callbacks := make([]func(bool), 0, len(drainedControl)+len(drainedData)+1)
-	callbacks = finishEntriesLocked(callbacks, drainedControl, 0, notSentCause)
+	w.normalControlBurst = 0
+	callbacks := make([]func(bool), 0, countControlEntries(drainedControl)+len(drainedData)+1)
+	callbacks = finishControlEntriesLocked(callbacks, drainedControl, 0, notSentCause)
 	callbacks = finishEntriesLocked(callbacks, drainedData, 0, notSentCause)
 	if drainedTerminal != nil {
 		if fn := finishEntryLocked(drainedTerminal, 0, notSentCause); fn != nil {
@@ -622,6 +675,7 @@ func prepareWriteEntry(
 	}
 	return &writeEntry{
 		class:     class,
+		priority:  classifyControlPriority(message.Kind()),
 		kind:      message.Kind(),
 		plaintext: plaintext,
 		frameSize: frameSize,
@@ -629,6 +683,35 @@ func prepareWriteEntry(
 		done:      make(chan struct{}),
 		phase:     writeQueued,
 	}, nil
+}
+
+func hasPendingPeerHandshake(queue []*writeEntry) bool {
+	for _, entry := range queue {
+		if entry.kind == protocolsession.MessagePeerOffer || entry.kind == protocolsession.MessagePeerAnswer {
+			return true
+		}
+	}
+	return false
+}
+
+func countControlEntries(queues [controlPriorityCount][]*writeEntry) int {
+	total := 0
+	for _, queue := range queues {
+		total += len(queue)
+	}
+	return total
+}
+
+func finishControlEntriesLocked(
+	callbacks []func(bool),
+	queues [controlPriorityCount][]*writeEntry,
+	disposition framechannel.SendDisposition,
+	err error,
+) []func(bool) {
+	for _, queue := range queues {
+		callbacks = finishEntriesLocked(callbacks, queue, disposition, err)
+	}
+	return callbacks
 }
 
 func removeWriteEntry(queue []*writeEntry, target *writeEntry) []*writeEntry {

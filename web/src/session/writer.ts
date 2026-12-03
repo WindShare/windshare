@@ -1,12 +1,14 @@
 import type { FrameChannel } from '../contracts/channel'
-import { MESSAGE_KIND, type SessionMessage } from './message'
+import { MESSAGE_KIND, type MessageKind, type SessionMessage } from './message'
 import { SessionRuntimeError } from './runtime-types'
 
 export const SESSION_CONTROL_QUEUE = 256
 export const SESSION_DATA_QUEUE = 32
 export const SESSION_SEND_TIMEOUT_MILLISECONDS = 30_000
+const CONTROL_NORMAL_BURST_LIMIT = 8
 
 type OutboundPriority = 'control' | 'data' | 'terminal'
+type ControlTier = 'urgent' | 'normal' | 'background'
 type OutboundPhase = 'queued' | 'sealing' | 'sending' | 'sent' | 'withdrawn' | 'failed'
 export type SendTransition =
   | 'send_queued' | 'send_sealing' | 'send_sending' | 'send_completed'
@@ -25,10 +27,25 @@ export interface OutboundSend {
 interface OutboundItem {
   readonly message: SessionMessage
   readonly priority: OutboundPriority
+  readonly queue: OutboundItem[]
   readonly resolve: () => void
   readonly reject: (reason: unknown) => void
   phase: OutboundPhase
   abandoned: boolean
+}
+
+function classifyControlTier(kind: MessageKind): ControlTier {
+  if (
+    kind === MESSAGE_KIND.laneAttach ||
+    kind === MESSAGE_KIND.peerPathControl ||
+    kind === MESSAGE_KIND.turnControl
+  ) {
+    return 'urgent'
+  }
+  if (kind === MESSAGE_KIND.peerCandidate) {
+    return 'background'
+  }
+  return 'normal'
 }
 
 /** Owns ordered delivery independently of the lifetime of each caller. */
@@ -37,11 +54,15 @@ export class SessionWriter {
   readonly #sealer: EnvelopeSealer
   readonly #onFailure: (reason: unknown) => void
   readonly #observe: ((message: SessionMessage, transition: SendTransition, failure?: unknown) => void) | undefined
-  readonly #control: OutboundItem[] = []
+  readonly #terminalQueue: OutboundItem[] = []
+  readonly #controlUrgent: OutboundItem[] = []
+  readonly #controlNormal: OutboundItem[] = []
+  readonly #controlBackground: OutboundItem[] = []
   readonly #data: OutboundItem[] = []
   readonly #lifetime = new AbortController()
   #active: OutboundItem | undefined
   #deliveryTimer: ReturnType<typeof setTimeout> | undefined
+  #normalControlBurst = 0
   #running = false
   #terminal = false
 
@@ -60,22 +81,23 @@ export class SessionWriter {
     if (this.#terminal) {
       throw new SessionRuntimeError('session', 'Writer accepted its terminal')
     }
-    const queue = priority === 'data' ? this.#data : this.#control
+    const queue = this.#targetQueue(message.kind, priority)
+    const count = priority === 'data' ? this.#data.length : this.#controlQueuedCount()
     const limit = priority === 'data' ? SESSION_DATA_QUEUE : SESSION_CONTROL_QUEUE
-    if (queue.length >= limit) {
+    if (count >= limit) {
       throw new SessionRuntimeError('lane', 'Session writer queue is full')
     }
     if (priority === 'terminal') this.#terminal = true
     let item!: OutboundItem
     const completion = new Promise<void>((resolve, reject) => {
-      item = { message, priority, resolve, reject, phase: 'queued', abandoned: false }
+      item = { message, priority, queue, resolve, reject, phase: 'queued', abandoned: false }
       queue.push(item)
     })
     this.#trace(item, 'send_queued')
     this.#run()
     return {
       completion,
-      cancel: reason => this.#cancel(item, queue, reason),
+      cancel: reason => this.#cancel(item, reason),
     }
   }
 
@@ -96,12 +118,18 @@ export class SessionWriter {
   }
 
   cancelPendingMessages(operationId: bigint, reason: unknown): void {
-    const items = [...this.#control, ...this.#data]
+    const items = [
+      ...this.#terminalQueue,
+      ...this.#controlUrgent,
+      ...this.#controlNormal,
+      ...this.#controlBackground,
+      ...this.#data,
+    ]
     if (this.#active !== undefined) items.unshift(this.#active)
     for (const item of items) {
       if (item.message.kind !== MESSAGE_KIND.cancel &&
           item.message.operationId === operationId) {
-        this.#cancel(item, item.priority === 'data' ? this.#data : this.#control, reason)
+        this.#cancel(item, reason)
       }
     }
   }
@@ -110,7 +138,14 @@ export class SessionWriter {
     if (this.#lifetime.signal.aborted) return
     this.#lifetime.abort(reason)
     clearTimeout(this.#deliveryTimer)
-    const items = [...this.#control.splice(0), ...this.#data.splice(0)]
+    this.#normalControlBurst = 0
+    const items = [
+      ...this.#terminalQueue.splice(0),
+      ...this.#controlUrgent.splice(0),
+      ...this.#controlNormal.splice(0),
+      ...this.#controlBackground.splice(0),
+      ...this.#data.splice(0),
+    ]
     if (this.#active !== undefined) items.unshift(this.#active)
     for (const item of items) {
       item.phase = 'failed'
@@ -119,10 +154,65 @@ export class SessionWriter {
     }
   }
 
-  #cancel(item: OutboundItem, queue: OutboundItem[], reason: unknown): 'withdrawn' | 'committed' {
+  #targetQueue(kind: MessageKind, priority: OutboundPriority): OutboundItem[] {
+    if (priority === 'data') return this.#data
+    if (priority === 'terminal') return this.#terminalQueue
+    const tier = classifyControlTier(kind)
+    if (tier === 'urgent') return this.#controlUrgent
+    if (tier === 'background') return this.#controlBackground
+    return this.#controlNormal
+  }
+
+  #controlQueuedCount(): number {
+    return (
+      this.#terminalQueue.length +
+      this.#controlUrgent.length +
+      this.#controlNormal.length +
+      this.#controlBackground.length
+    )
+  }
+
+  #hasQueuedWork(): boolean {
+    return this.#controlQueuedCount() > 0 || this.#data.length > 0
+  }
+
+  #hasPendingPeerHandshake(): boolean {
+    return this.#controlNormal.some(item => (
+      item.message.kind === MESSAGE_KIND.peerOffer ||
+      item.message.kind === MESSAGE_KIND.peerAnswer
+    ))
+  }
+
+  #popNext(): OutboundItem | undefined {
+    const terminal = this.#terminalQueue.shift()
+    if (terminal !== undefined) return terminal
+    const urgent = this.#controlUrgent.shift()
+    if (urgent !== undefined) return urgent
+    // Bound consecutive normal control frames when trickle ICE candidates wait
+    // so heavy request bursts cannot starve P2P recovery, while never letting
+    // a candidate overtake a queued peer_offer or peer_answer.
+    if (
+      this.#normalControlBurst >= CONTROL_NORMAL_BURST_LIMIT &&
+      this.#controlBackground.length > 0 &&
+      !this.#hasPendingPeerHandshake()
+    ) {
+      this.#normalControlBurst = 0
+      return this.#controlBackground.shift()
+    }
+    const normal = this.#controlNormal.shift()
+    if (normal !== undefined) {
+      this.#normalControlBurst += 1
+      return normal
+    }
+    this.#normalControlBurst = 0
+    return this.#controlBackground.shift() ?? this.#data.shift()
+  }
+
+  #cancel(item: OutboundItem, reason: unknown): 'withdrawn' | 'committed' {
     if (item.phase === 'withdrawn') return 'withdrawn'
     if (item.phase === 'queued') {
-      queue.splice(queue.indexOf(item), 1)
+      const index = item.queue.indexOf(item)
+      if (index >= 0) item.queue.splice(index, 1)
       item.phase = 'withdrawn'
       if (item.priority === 'terminal') this.#terminal = false
       item.reject(reason)
@@ -144,13 +234,13 @@ export class SessionWriter {
     this.#running = true
     this.#drain().finally(() => {
       this.#running = false
-      if (this.#control.length > 0 || this.#data.length > 0) this.#run()
+      if (this.#hasQueuedWork()) this.#run()
     }).catch(() => undefined)
   }
 
   async #drain(): Promise<void> {
     while (!this.#lifetime.signal.aborted) {
-      const item = this.#control.shift() ?? this.#data.shift()
+      const item = this.#popNext()
       if (item === undefined) return
       this.#active = item
       item.phase = 'sealing'

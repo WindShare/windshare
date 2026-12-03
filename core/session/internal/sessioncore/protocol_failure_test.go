@@ -410,7 +410,7 @@ func TestLaneWriterStopOmitsBareLaneCancellationFromDrainedEntries(t *testing.T)
 		}()
 		for {
 			writer.mu.Lock()
-			queued := len(writer.control)
+			queued := writer.controlUsage.frames
 			writer.mu.Unlock()
 			if queued == 1 {
 				break
@@ -508,7 +508,7 @@ func TestLaneWriterStopOmitsBareLaneCancellationFromDrainedEntries(t *testing.T)
 		}()
 		for {
 			writer.mu.Lock()
-			queued := len(writer.control)
+			queued := writer.controlUsage.frames
 			writer.mu.Unlock()
 			if queued == 1 {
 				break
