@@ -47,3 +47,23 @@ func TestNormalizeRejectsErasedDomainsAndInvalidALabels(t *testing.T) {
 		})
 	}
 }
+
+func TestEndsInNumberMatchesWHATWGRule(t *testing.T) {
+	for _, host := range []string{
+		"127.1", "127.1.", "2130706433", "192.0.2.1", "192.0.2.1.", "192.0.2.256",
+		"0177.0.0.1", "127.0.0.01", "0x7f.0.0.1", "0x7f000001", "0x", "0X", "0x.",
+		"relay.123", "relay.123.", "relay.08", "relay.0x10", "relay.0X1f", "relay.0x",
+	} {
+		if !urlhost.EndsInNumber(host) {
+			t.Errorf("EndsInNumber(%q) = false, want true", host)
+		}
+	}
+	for _, host := range []string{
+		"", ".", "..", "192.0.2.1..", "ws.example", "ws.example.", "my_host.local",
+		"localhost", "123.example", "relay123", "relay.0x1g", "relay.x10", "0xg", "relay.1e3", "relay.0x0x1",
+	} {
+		if urlhost.EndsInNumber(host) {
+			t.Errorf("EndsInNumber(%q) = true, want false", host)
+		}
+	}
+}

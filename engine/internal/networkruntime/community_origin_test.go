@@ -57,6 +57,11 @@ func TestFrontendOriginMatchesBrowserSerialization(t *testing.T) {
 		"https://ex。com/":                  "https://ex.com",
 		"https://文件.example./":             "https://xn--5nqy36c.example.",
 		"https://xn--test.example/":        "",
+		"http://127.1/":                    "",
+		"http://2130706433/":               "",
+		"http://192.0.2.1./":               "",
+		"https://relay.123/":               "",
+		"https://192.0.2.256/":             "",
 		"https://ws.example:0/":            "",
 		"wss://ws.example/":                "",
 		"ftp://ws.example/":                "",
@@ -129,6 +134,10 @@ func TestPlanRejectsInvalidFrontendBeforeLatchingCommunityOrigin(t *testing.T) {
 		"https://ws<example>.com",
 		"https://ws]example.com",
 		"https://ws%25example.com",
+		"http://127.1",
+		"http://192.0.2.1.",
+		"https://relay.123",
+		"https://192.0.2.256",
 	} {
 		if _, err := r.Plan(t.Context(), relayprofile.Plan(nil), invalid); !errors.Is(err, relayconfig.ErrFrontURL) {
 			t.Fatalf("Plan(%q) err = %v, want ErrFrontURL", invalid, err)

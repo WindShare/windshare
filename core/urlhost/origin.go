@@ -17,9 +17,11 @@ const (
 var ErrInvalidOrigin = errors.New("invalid URL origin")
 
 // Origin returns the canonical ASCII origin ("scheme://host[:port]") for an
-// HTTP(S) or WebSocket URL, matching browser origin serialization: lowercase
-// scheme and ASCII host, IDNA Punycode for Unicode domains, WHATWG IPv6
-// formatting, and default ports (80/443) omitted. It does not mutate u.
+// HTTP(S) or WebSocket URL, matching browser and relay ASCII origin rules:
+// lowercase scheme and ASCII host, IDNA Punycode for Unicode domains, WHATWG
+// IPv6 formatting, canonical IPv4 literals only (rejecting non-canonical IPv4
+// and numeric-ending hosts that WHATWG parsers rewrite or reject), and default
+// ports (80/443) omitted. It does not mutate u.
 func Origin(u *url.URL) (string, error) {
 	if u == nil || u.Opaque != "" || u.Host == "" || strings.HasSuffix(u.Host, ":") {
 		return "", ErrInvalidOrigin
@@ -77,7 +79,7 @@ func normalizeOriginHost(hostname string, bracketed bool) (string, error) {
 		}
 		return ip.String(), nil
 	}
-	if bracketed || hostname == "" || strings.ContainsFunc(hostname, isForbiddenHostRune) {
+	if bracketed || hostname == "" || strings.ContainsFunc(hostname, isForbiddenHostRune) || EndsInNumber(hostname) {
 		return "", ErrInvalidOrigin
 	}
 	return strings.ToLower(hostname), nil

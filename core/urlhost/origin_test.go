@@ -38,6 +38,10 @@ func TestOriginMatchesBrowserASCIISerializationWithoutMutatingURL(t *testing.T) 
 		{"https://ex。com/", "https://ex.com"},
 		{"https://文件.example./", "https://xn--5nqy36c.example."},
 		{"https://WS.EXAMPLE./", "https://ws.example."},
+		{"http://my_host.local:8080/app", "http://my_host.local:8080"},
+		{"https://123.example/app", "https://123.example"},
+		{"https://relay123/app", "https://relay123"},
+		{"https://relay.0x1g/app", "https://relay.0x1g"},
 		{"https://user:pass@WS.Example:443/private?token=secret#frag", "https://ws.example"},
 	} {
 		t.Run(test.input, func(t *testing.T) {
@@ -80,6 +84,19 @@ func TestOriginRejectsUnsupportedSchemesAndMalformedAuthorities(t *testing.T) {
 		"http://[192.0.2.1]:8080",
 		"https://[ws.example]",
 		"https://[fe80::1%25eth0]",
+		"http://127.1",
+		"http://127.1:8080",
+		"http://2130706433",
+		"http://192.0.2.1.",
+		"http://0177.0.0.1",
+		"http://127.0.0.01",
+		"http://0x7f.0.0.1",
+		"https://relay.123",
+		"https://relay.123.",
+		"https://192.0.2.256",
+		"https://relay.0x10",
+		"https://0x",
+		"http://\uff11\uff12\uff17\u3002\uff11",
 	} {
 		t.Run(raw, func(t *testing.T) {
 			parsed, err := url.Parse(raw)

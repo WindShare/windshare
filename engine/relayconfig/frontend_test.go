@@ -34,6 +34,8 @@ func TestFrontendValidationPreservesWebsiteAddress(t *testing.T) {
 		"", "front.example", "/app", "//front.example", "wss://front.example", "https:///app",
 		"https://\u00ad", "https://a\u200db.com", "https://xn--test.example", "https://\u00fc.com\uff1a8080",
 		"http://[192.0.2.1]:8080", "https://[ws.example]", "https://[fe80::1%25eth0]", "https://[fe80::1%25eth0]:8080",
+		"http://127.1", "http://2130706433", "http://192.0.2.1.", "http://0177.0.0.1", "http://0x7f.0.0.1",
+		"https://relay.123", "https://192.0.2.256", "https://relay.0x10",
 		"https://ws%20example.com", "https://ws%25example.com", "https://ws<example>.com", "https://ws]example.com",
 		"https://user:password@front.example", "https://front.example?route=other", "https://front.example?",
 		"https://front.example#key", "https://front.example#", " https://front.example", "https://front.example/has space",
@@ -124,6 +126,11 @@ func TestFrontendValidationClassifiesHostAndPortReasons(t *testing.T) {
 		{"https://ws<example>.com", ReasonFrontendInvalidHost},
 		{"https://ws]example.com", ReasonFrontendInvalidHost},
 		{"https://ws%25example.com", ReasonFrontendInvalidHost},
+		{"http://127.1", ReasonFrontendInvalidHost},
+		{"http://2130706433", ReasonFrontendInvalidHost},
+		{"http://192.0.2.1.", ReasonFrontendInvalidHost},
+		{"https://relay.123", ReasonFrontendInvalidHost},
+		{"https://192.0.2.256", ReasonFrontendInvalidHost},
 	} {
 		t.Run(test.raw, func(t *testing.T) {
 			err := ValidateFrontURL(test.raw)

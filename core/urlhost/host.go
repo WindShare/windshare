@@ -14,6 +14,7 @@ var ErrInvalidHost = errors.New("invalid URL host")
 
 const (
 	punycodePrefix            = "xn--"
+	hexNumberPrefix           = "0x"
 	forbiddenDomainCodePoints = " #/:<>?@[\\]^|%"
 )
 
@@ -93,4 +94,39 @@ func needsIDNA(host string) bool {
 		}
 	}
 	return false
+}
+
+// EndsInNumber applies the WHATWG URL host rule: a host whose last label
+// (ignoring a single trailing dot) is a decimal or 0x-prefixed hex number is
+// parsed as IPv4 by browsers and Rust's url crate, so they either rewrite it
+// (127.1 -> 127.0.0.1, 0x7f.0.0.1 -> 127.0.0.1, 192.0.2.1. -> 192.0.2.1) or
+// reject it (relay.123, 192.0.2.256). Go would instead treat it as a DNS name
+// under an identity no other runtime produces. Callers should handle canonical
+// IPv4 literals before applying this check.
+func EndsInNumber(hostname string) bool {
+	name := strings.TrimSuffix(hostname, ".")
+	last := name[strings.LastIndexByte(name, '.')+1:]
+	if last == "" {
+		return false
+	}
+	if len(last) >= len(hexNumberPrefix) && strings.EqualFold(last[:len(hexNumberPrefix)], hexNumberPrefix) {
+		digits := last[len(hexNumberPrefix):]
+		for index := range len(digits) {
+			if !isASCIIHex(digits[index]) {
+				return false
+			}
+		}
+		return true
+	}
+	for index := range len(last) {
+		if last[index] < '0' || last[index] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIHex(character byte) bool {
+	return character >= '0' && character <= '9' || character >= 'a' && character <= 'f' ||
+		character >= 'A' && character <= 'F'
 }
