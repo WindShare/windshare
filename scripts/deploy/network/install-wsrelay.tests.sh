@@ -435,4 +435,41 @@ stderr=$(install_node 3 2>&1)
 [[ ! -e $WS_TEST_ROOT/releases/$orphan_stage ]]
 [[ $(find "$WS_TEST_ROOT/releases" -mindepth 1 -maxdepth 1 -name '.incoming.*' | wc -l) == 0 ]]
 [[ $(find "$WS_TEST_ROOT" -mindepth 1 -maxdepth 1 -name '.switch.*' | wc -l) == 0 ]]
+
+# Lock hardening: private root lock directory, preserved lock inode, bounded busy exit, and symlink rejection.
+reset_host
+install_node 2
+[[ -d $WS_TEST_ROOT/.locks && ! -L $WS_TEST_ROOT/.locks ]]
+[[ -f $WS_TEST_ROOT/.locks/install.lock && ! -L $WS_TEST_ROOT/.locks/install.lock ]]
+if [[ $(uname -s) == Linux ]]; then
+    [[ $(stat -c %a "$WS_TEST_ROOT") == 755 ]]
+    [[ $(stat -c %a "$WS_TEST_ROOT/.locks") == 700 ]]
+    [[ $(stat -c %a "$WS_TEST_ROOT/.locks/install.lock") == 600 ]]
+fi
+lock_ino=$(stat -c %i "$WS_TEST_ROOT/.locks/install.lock")
+install_node 3
+[[ $(stat -c %i "$WS_TEST_ROOT/.locks/install.lock") == "$lock_ino" ]]
+
+sed -e 's|^readonly lock_wait_secs=.*|readonly lock_wait_secs=1|' "$work/install" > "$work/install-fast-lock"
+exec 7>>"$WS_TEST_ROOT/.locks/install.lock"
+flock -x 7
+busy_rc=0
+busy_stderr=$(bash "$work/install-fast-lock" "$(revision 4)" "$digest" < "$work/wsrelay" 7>&- 2>&1) || busy_rc=$?
+exec 7>&-
+[[ $busy_rc == 75 ]]
+[[ $busy_stderr == *"event=wsrelay_install revision=$(revision 4) result=lock_busy"* ]]
+[[ $(selected) == "$(revision 3)" && ! -d $WS_TEST_ROOT/releases/$(revision 4) ]]
+
+reset_host
+mkdir -p "$WS_TEST_ROOT" "$work/lock-dir-target"
+ln -s "$work/lock-dir-target" "$WS_TEST_ROOT/.locks"
+stderr=$(fails install_node 1 2>&1)
+[[ $stderr == *"lock directory must not be a symlink"* ]]
+rm -- "$WS_TEST_ROOT/.locks"
+mkdir -p "$WS_TEST_ROOT/.locks"
+touch "$work/lock-file-target"
+ln -s "$work/lock-file-target" "$WS_TEST_ROOT/.locks/install.lock"
+stderr=$(fails install_node 1 2>&1)
+[[ $stderr == *"lock file must not be a symlink"* ]]
+
 echo "wsrelay install, preflight, rollback and retention passed"

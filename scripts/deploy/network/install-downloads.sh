@@ -7,9 +7,33 @@ shift
 
 readonly root=/srv/windshare
 readonly retain_versions=3
-install -d -m 0755 "$root/downloads"
-exec 9>/run/lock/windshare-downloads.lock
-flock 9
+readonly lock_dir="$root/.locks"
+readonly lock_file="$lock_dir/downloads.lock"
+readonly lock_wait_secs=60
+readonly busy_exit_code=75
+install -d -m 0755 "$root" "$root/downloads"
+# Keep the deploy lock in a root-private directory so local non-root users
+# cannot pre-create it under fs.protected_regular or hold flock(LOCK_EX) via O_RDONLY.
+if [[ -L "$lock_dir" ]]; then
+    echo "windshare-install-downloads: lock directory must not be a symlink: $lock_dir" >&2
+    exit 1
+fi
+old_umask=$(umask)
+umask 077
+mkdir -p "$lock_dir"
+chmod 0700 "$lock_dir"
+if [[ -L "$lock_file" ]]; then
+    umask "$old_umask"
+    echo "windshare-install-downloads: lock file must not be a symlink: $lock_file" >&2
+    exit 1
+fi
+exec 9>>"$lock_file"
+umask "$old_umask"
+chmod 0600 "$lock_file"
+if ! flock -w "$lock_wait_secs" 9; then
+    printf 'event=downloads_lock_busy lock=%s wait_secs=%s\n' "$lock_file" "$lock_wait_secs" >&2
+    exit "$busy_exit_code"
+fi
 
 stage=""
 trap 'rm -rf -- ${stage:+"$stage"}' EXIT

@@ -4,11 +4,19 @@ import io
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+
+if os.name == "posix":
+    import fcntl
+else:
+    fcntl = None
 
 
 INSTALL_SCRIPT = Path(__file__).resolve().with_name("install-web.sh")
@@ -236,6 +244,191 @@ class InstallWebTests(unittest.TestCase):
             self.assertEqual(many_exc.exception.code, 1)
             self.assertIn("exceeds maximum member count", many_err.getvalue())
             self.assertEqual(list(stage_many.iterdir()), [])
+
+    def _prepare_shell_installer(
+        self,
+        work: Path,
+        root: Path,
+        *,
+        lock_wait_secs: int = 1,
+        directory_lock_wait_secs: int = 1,
+    ) -> tuple[Path, dict[str, str], Path]:
+        script_text = INSTALL_SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("/run/lock/", script_text)
+        self.assertIn('readonly lock_dir="$root/.locks"', script_text)
+        self.assertIn("readonly lock_wait_secs=30", script_text)
+        self.assertIn("readonly directory_lock_wait_secs=30", script_text)
+        self.assertIn("readonly busy_exit_code=75", script_text)
+
+        rewritten = re.sub(
+            r"^readonly root=.*$",
+            lambda _: f"readonly root={shlex.quote(str(root))}",
+            script_text,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        rewritten = re.sub(
+            r"^readonly lock_wait_secs=.*$",
+            f"readonly lock_wait_secs={lock_wait_secs}",
+            rewritten,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        rewritten = re.sub(
+            r"^readonly directory_lock_wait_secs=.*$",
+            f"readonly directory_lock_wait_secs={directory_lock_wait_secs}",
+            rewritten,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        script_copy = work / "install-web.sh"
+        script_copy.write_text(rewritten, encoding="utf-8")
+
+        mock_bin = work / "bin"
+        mock_bin.mkdir(exist_ok=True)
+        runuser_log = work / "runuser.log"
+        id_stub = mock_bin / "id"
+        id_stub.write_text("#!/usr/bin/env bash\n[[ $1 == -u ]] && echo 0\n", encoding="utf-8")
+        id_stub.chmod(0o755)
+        runuser_stub = mock_bin / "runuser"
+        runuser_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -eu\n"
+            "[[ ! -e /proc/$$/fd/8 && ! -e /proc/$$/fd/9 ]]\n"
+            "[[ $1 == -u && $2 == windshare-network && $3 == -- ]]\n"
+            f'printf "%s\\n" "$*" >> {shlex.quote(str(runuser_log))}\n',
+            encoding="utf-8",
+        )
+        runuser_stub.chmod(0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+        return script_copy, env, runuser_log
+
+    def test_shell_wrapper_enforces_private_lock_perms_inode_and_bounded_busy_exits(self):
+        if sys.platform != "linux" and (shutil.which("bash") is None or shutil.which("flock") is None):
+            self.skipTest("bash and flock are required for shell wrapper lock tests")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "srv"
+            script_copy, env, runuser_log = self._prepare_shell_installer(work, root)
+
+            archive1 = work / "web-1.tar.gz"
+            digest1 = make_archive(archive1, {"web/index.html": b"<html>v1</html>"})
+            rev1 = f"{1:040x}"
+            archive2 = work / "web-2.tar.gz"
+            digest2 = make_archive(archive2, {"web/index.html": b"<html>v2</html>"})
+            rev2 = f"{2:040x}"
+            archive3 = work / "web-3.tar.gz"
+            digest3 = make_archive(archive3, {"web/index.html": b"<html>v3</html>"})
+            rev3 = f"{3:040x}"
+
+            directory = root / "directory"
+            directory.mkdir(parents=True)
+            os.chmod(root, 0o755)
+            os.chmod(directory, 0o755)
+
+            res1 = subprocess.run(
+                ["bash", str(script_copy), str(archive1), digest1, rev1],
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertIn(f"event=web_release_installed revision={rev1} sha256={digest1}", res1.stdout)
+            self.assertTrue(runuser_log.is_file())
+            self.assertIn("network-sign mirror --local-only", runuser_log.read_text(encoding="utf-8"))
+
+            lock_dir = root / ".locks"
+            lock_file = lock_dir / "web.lock"
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(lock_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(lock_file.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((root / "current/web/index.html").stat().st_mode), 0o644)
+
+            lock_ino = lock_file.stat().st_ino
+            res2 = subprocess.run(
+                ["bash", str(script_copy), str(archive2), digest2, rev2],
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(lock_file.stat().st_ino, lock_ino)
+            self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>v2</html>")
+
+            # Contended deploy lock returns EX_TEMPFAIL (75) without mutating current or leaving staging dirs.
+            lock_fd = os.open(lock_file, os.O_RDWR | os.O_CLOEXEC)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                busy = subprocess.run(
+                    ["bash", str(script_copy), str(archive3), digest3, rev3],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                os.close(lock_fd)
+            self.assertEqual(busy.returncode, 75, busy.stderr)
+            self.assertIn("event=web_release_lock_busy", busy.stderr)
+            self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>v2</html>")
+            self.assertEqual(list((root / "releases").glob(".stage.*")), [])
+
+            # Contended directory mirror lock returns EX_TEMPFAIL (75) without switching current.
+            dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                dir_busy = subprocess.run(
+                    ["bash", str(script_copy), str(archive3), digest3, rev3],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                os.close(dir_fd)
+            self.assertEqual(dir_busy.returncode, 75, dir_busy.stderr)
+            self.assertIn("event=web_directory_lock_busy", dir_busy.stderr)
+            self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>v2</html>")
+
+            # Symlinks at the lock file or lock directory fail closed.
+            target_file = work / "target-lock"
+            target_file.write_text("", encoding="utf-8")
+            lock_file.unlink()
+            os.symlink(target_file, lock_file)
+            sym_file_res = subprocess.run(
+                ["bash", str(script_copy), str(archive3), digest3, rev3],
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(sym_file_res.returncode, 1)
+            self.assertIn("lock file must not be a symlink", sym_file_res.stderr)
+
+            shutil.rmtree(lock_dir)
+            target_dir = work / "target-lock-dir"
+            target_dir.mkdir()
+            os.symlink(target_dir, lock_dir)
+            sym_dir_res = subprocess.run(
+                ["bash", str(script_copy), str(archive3), digest3, rev3],
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(sym_dir_res.returncode, 1)
+            self.assertIn("lock directory must not be a symlink", sym_dir_res.stderr)
 
 
 if __name__ == "__main__":

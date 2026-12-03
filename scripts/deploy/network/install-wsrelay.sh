@@ -7,6 +7,7 @@ readonly account=windshare-network
 readonly health_url=http://127.0.0.1:8484/healthz
 readonly health_attempts=10
 readonly retain_releases=3
+readonly lock_wait_secs=2
 readonly busy=75
 readonly stage_prefix=.incoming
 readonly switch_prefix=.switch
@@ -19,11 +20,31 @@ die() { echo "wsrelay installation: $*" >&2; exit 1; }
 readonly revision=$1 digest=$2
 log() { printf 'event=wsrelay_install revision=%s result=%s\n' "$revision" "$1" >&2; }
 
-install -d -m 0755 "$root/releases"
+install -d -m 0755 "$root" "$root/releases"
 releases=$(realpath -e "$root/releases")
 readonly release="$releases/$revision" current="$root/current" last_healthy="$root/last-healthy"
-exec 9>"$root/.install.lock"
-flock -w 2 9 || exit "$busy"
+readonly lock_dir="$root/.locks"
+readonly lock_file="$lock_dir/install.lock"
+# Keep the install lock in a root-private directory so local non-root users
+# cannot hold flock(LOCK_EX) via O_RDONLY against a world-readable lock file.
+if [[ -L "$lock_dir" ]]; then
+    die "lock directory must not be a symlink: $lock_dir"
+fi
+old_umask=$(umask)
+umask 077
+mkdir -p "$lock_dir"
+chmod 0700 "$lock_dir"
+if [[ -L "$lock_file" ]]; then
+    umask "$old_umask"
+    die "lock file must not be a symlink: $lock_file"
+fi
+exec 9>>"$lock_file"
+umask "$old_umask"
+chmod 0600 "$lock_file"
+if ! flock -w "$lock_wait_secs" 9; then
+    log lock_busy
+    exit "$busy"
+fi
 
 resolve_release_link() {
     local link=$1 label=$2 target

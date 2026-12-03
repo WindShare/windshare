@@ -5,10 +5,18 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+
+if os.name == "posix":
+    import fcntl
+else:
+    fcntl = None
 
 
 INSTALL_SCRIPT = Path(__file__).resolve().with_name("install-downloads.sh")
@@ -312,6 +320,148 @@ class InstallDownloadsTests(unittest.TestCase):
                 ns["main"](["install", str(downloads), str(stage_many), "3", "v0.1.9", str(many_in), many_sha])
             self.assertEqual(many_exc.exception.code, 1)
             self.assertIn("Too many client download entries", many_err.getvalue())
+
+    def _prepare_shell_installer(self, work: Path, root: Path, *, lock_wait_secs: int = 1) -> tuple[Path, dict[str, str]]:
+        script_text = INSTALL_SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("/run/lock/", script_text)
+        self.assertIn('readonly lock_dir="$root/.locks"', script_text)
+        self.assertIn("readonly lock_wait_secs=60", script_text)
+        self.assertIn("readonly busy_exit_code=75", script_text)
+
+        rewritten = re.sub(
+            r"^readonly root=.*$",
+            lambda _: f"readonly root={shlex.quote(str(root))}",
+            script_text,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        rewritten = re.sub(
+            r"^readonly lock_wait_secs=.*$",
+            f"readonly lock_wait_secs={lock_wait_secs}",
+            rewritten,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        script_copy = work / "install-downloads.sh"
+        script_copy.write_text(rewritten, encoding="utf-8")
+
+        mock_bin = work / "bin"
+        mock_bin.mkdir(exist_ok=True)
+        id_stub = mock_bin / "id"
+        id_stub.write_text("#!/usr/bin/env bash\n[[ $1 == -u ]] && echo 0\n", encoding="utf-8")
+        id_stub.chmod(0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+        return script_copy, env
+
+    def test_shell_wrapper_enforces_private_lock_perms_inode_and_bounded_busy_exits(self):
+        if sys.platform != "linux" and (shutil.which("bash") is None or shutil.which("flock") is None):
+            self.skipTest("bash and flock are required for shell wrapper lock tests")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "srv"
+            script_copy, env = self._prepare_shell_installer(work, root)
+
+            incoming_18 = work / "in-v0.1.8"
+            sums_18 = build_stage_bundle(
+                incoming_18,
+                "v0.1.8",
+                {"windshare-v0.1.8-linux-amd64.tar.gz": b"bin-018"},
+            )
+            incoming_19 = work / "in-v0.1.9"
+            sums_19 = build_stage_bundle(
+                incoming_19,
+                "v0.1.9",
+                {"windshare-v0.1.9-linux-amd64.tar.gz": b"bin-019"},
+            )
+
+            res1 = subprocess.run(
+                ["bash", str(script_copy), "install", "v0.1.8", str(incoming_18), sums_18],
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertIn("event=downloads_installed version=v0.1.8", res1.stdout)
+
+            lock_dir = root / ".locks"
+            lock_file = lock_dir / "downloads.lock"
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(lock_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(lock_file.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((root / "downloads/latest").stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE((root / "downloads/manifest.json").stat().st_mode), 0o644)
+            self.assertEqual(
+                stat.S_IMODE((root / "downloads/v0.1.8/windshare-v0.1.8-linux-amd64.tar.gz").stat().st_mode),
+                0o644,
+            )
+
+            lock_ino = lock_file.stat().st_ino
+            res_act = subprocess.run(
+                ["bash", str(script_copy), "activate", "v0.1.8"],
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_act.returncode, 0, res_act.stderr)
+            self.assertEqual(lock_file.stat().st_ino, lock_ino)
+
+            # Contended lock returns EX_TEMPFAIL (75) without mutating live pointers or leaving staging dirs.
+            lock_fd = os.open(lock_file, os.O_RDWR | os.O_CLOEXEC)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                busy = subprocess.run(
+                    ["bash", str(script_copy), "install", "v0.1.9", str(incoming_19), sums_19],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            finally:
+                os.close(lock_fd)
+            self.assertEqual(busy.returncode, 75, busy.stderr)
+            self.assertIn("event=downloads_lock_busy", busy.stderr)
+            self.assertEqual((root / "downloads/latest").read_text(encoding="utf-8"), "v0.1.8\n")
+            self.assertFalse((root / "downloads/v0.1.9").exists())
+            self.assertEqual(list(root.glob(".downloads-stage.*")), [])
+
+            # Symlinks at the lock file or lock directory fail closed.
+            target_file = work / "target-lock"
+            target_file.write_text("", encoding="utf-8")
+            lock_file.unlink()
+            os.symlink(target_file, lock_file)
+            sym_file_res = subprocess.run(
+                ["bash", str(script_copy), "activate", "v0.1.8"],
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(sym_file_res.returncode, 1)
+            self.assertIn("lock file must not be a symlink", sym_file_res.stderr)
+
+            shutil.rmtree(lock_dir)
+            target_dir = work / "target-lock-dir"
+            target_dir.mkdir()
+            os.symlink(target_dir, lock_dir)
+            sym_dir_res = subprocess.run(
+                ["bash", str(script_copy), "activate", "v0.1.8"],
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(sym_dir_res.returncode, 1)
+            self.assertIn("lock directory must not be a symlink", sym_dir_res.stderr)
 
 
 if __name__ == "__main__":
