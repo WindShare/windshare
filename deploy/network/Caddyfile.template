@@ -60,21 +60,32 @@ ws.ourworld.top {
             respond 404
         }
     }
+    # Defer immutable headers until file_server writes a response so 404 and other file_server errors never inherit 1-year caching.
     handle_path /downloads/* {
         root * /srv/windshare/downloads
-        header Cache-Control "public, max-age=31536000, immutable"
+        header {
+            Cache-Control "public, max-age=31536000, immutable"
+            defer
+        }
         file_server {
             hide .*
         }
     }
     handle /assets/* {
-        header Cache-Control "public, max-age=31536000, immutable"
+        header {
+            Cache-Control "public, max-age=31536000, immutable"
+            defer
+        }
         file_server
     }
     handle {
         try_files {path} /index.html
         header Cache-Control no-cache
         file_server
+    }
+    # Explicitly mark file_server errors uncacheable to prevent heuristic negative caching by proxies or CDNs.
+    handle_errors {
+        header Cache-Control "no-store"
     }
     log
 }
