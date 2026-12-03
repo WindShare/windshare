@@ -10,15 +10,15 @@ use crate::{
 };
 use gpui::{App, Context, Window};
 use windshare_host::{
-    Model, Operation, OperationState, PreferenceEdit, RelayOperation, SelectedRoot, Setup,
-    SetupSettlement, ShareState as HostShareState,
+    Model, Operation, PreferenceEdit, RelayOperation, SelectedRoot, Setup, SetupSettlement,
+    ShareState as HostShareState,
 };
 use windshare_ui::Icon;
 
 pub struct ShareDisplay {
     pub name: String,
     pub symbol: Icon,
-    pub finished: bool,
+    pub ended: bool,
     pub live: bool,
 }
 
@@ -31,7 +31,7 @@ impl SetupDialog {
         if !self.is_preview()
             && (self.selection_disabled(cx)
                 || self.pending(cx)
-                || self.share_finished(cx)
+                || self.share_ended(cx)
                 || !self.setup(cx).can_configure(self.operation_id()))
         {
             return;
@@ -86,7 +86,7 @@ impl SetupDialog {
         if self.pending(cx)
             || self.setup(cx).unfinished()
             || self.selection_disabled(cx)
-            || self.share_finished(cx)
+            || self.share_ended(cx)
         {
             return;
         }
@@ -103,7 +103,7 @@ impl SetupDialog {
     }
 
     pub(super) fn switch_share_relay(&self, relay_url: &str, cx: &mut Context<Self>) {
-        if self.share_finished(cx) {
+        if self.share_ended(cx) {
             return;
         }
         if let SetupSource::Native { host, operation_id } = &self.source
@@ -118,7 +118,7 @@ impl SetupDialog {
     }
 
     pub(super) fn use_saved_settings(&self, cx: &App) {
-        if self.share_finished(cx) {
+        if self.share_ended(cx) {
             return;
         }
         if let SetupSource::Native { host, operation_id } = &self.source
@@ -274,9 +274,10 @@ impl SetupDialog {
             }
             DialogCloseAction::CloseWithoutToast => {
                 tracing::info!(
-                    event = "desktop.setup_dialog_closed_for_finished_share",
+                    event = "desktop.setup_dialog_closed_for_ended_share",
                     session = std::process::id(),
                     operation_id = %op_id,
+                    stopping = model.is_operation_stopping(&op_id),
                 );
                 cx.emit(SetupDialogEvent::Close);
                 return;
@@ -326,19 +327,6 @@ pub(super) enum DialogCloseAction {
     CloseWithoutToast,
 }
 
-pub(super) fn operation_finished(model: &Model, operation_id: &str) -> bool {
-    !operation_id.is_empty()
-        && model
-            .operations
-            .iter()
-            .find(|op| op.id == operation_id)
-            .is_some_and(|op| match &op.state {
-                OperationState::Submitting => false,
-                OperationState::Rejected(_) => true,
-                OperationState::Accepted(share) => share.is_finished(),
-            })
-}
-
 pub(super) fn dialog_close_action(
     target: SharingSetupTarget,
     previous: &Model,
@@ -355,8 +343,8 @@ pub(super) fn dialog_close_action(
             }
         }
         SharingSetupTarget::RecoverShare(_) | SharingSetupTarget::SwitchRelay(_) => {
-            if operation_finished(current, operation_id) {
-                // A share-scoped modal cannot configure a terminal operation; close
+            if current.is_operation_ended(operation_id) {
+                // A share-scoped modal cannot configure an ended operation; close
                 // without a setup toast so the underlying share outcome is visible.
                 return DialogCloseAction::CloseWithoutToast;
             }
@@ -435,7 +423,11 @@ fn operation_name(operation: &Operation) -> String {
     }
 }
 
-pub(super) fn operation_display(operation: &Operation) -> ShareDisplay {
+pub(super) fn operation_display(model: &Model, operation_id: &str) -> Option<ShareDisplay> {
+    if operation_id.is_empty() {
+        return None;
+    }
+    let operation = model.operations.iter().find(|op| op.id == operation_id)?;
     let symbol = match operation
         .share()
         .and_then(|share| share.selection.as_ref())
@@ -444,18 +436,15 @@ pub(super) fn operation_display(operation: &Operation) -> ShareDisplay {
         Some(SelectedRoot::File { .. }) => Icon::File,
         _ => Icon::Folder,
     };
-    let (finished, live) = match &operation.state {
-        OperationState::Submitting => (false, false),
-        OperationState::Rejected(_) => (true, false),
-        OperationState::Accepted(share) => (
-            share.is_finished(),
-            matches!(share.state, HostShareState::Sharing { .. }),
-        ),
-    };
-    ShareDisplay {
+    let ended = model.is_operation_ended(operation_id);
+    let live = !ended
+        && operation
+            .share()
+            .is_some_and(|share| matches!(share.state, HostShareState::Sharing { .. }));
+    Some(ShareDisplay {
         name: operation_name(operation),
         symbol,
-        finished,
+        ended,
         live,
-    }
+    })
 }

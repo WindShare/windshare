@@ -1,7 +1,7 @@
 use super::{
     CommunityNoticeState, NetworkSettingsState, SettingsSetupBanner,
     dialog_host::{
-        DialogCloseAction, dialog_close_action, operation_finished, other_running_for_model,
+        DialogCloseAction, dialog_close_action, operation_display, other_running_for_model,
     },
     relay_removed_toast, settings_setup_banner, settings_visible_setup,
 };
@@ -346,35 +346,67 @@ fn finished_state(outcome: Outcome) -> ShareState {
 }
 
 #[test]
-fn operation_finished_distinguishes_active_and_terminal_operations() {
-    let model = Model {
+fn operation_display_reflects_ended_and_live_states_consistently() {
+    let mut model = Model {
         operations: vec![
             Operation {
                 id: "op:submitting".into(),
-                paths: Vec::new(),
+                paths: vec!["notes.txt".into()],
                 state: OperationState::Submitting,
             },
             Operation {
                 id: "op:rejected".into(),
-                paths: Vec::new(),
+                paths: vec!["bad.txt".into()],
                 state: OperationState::Rejected(failure("bad selection")),
             },
             operation_with_state("op:blocked", blocked_state()),
+            operation_with_state(
+                "op:sharing",
+                ShareState::Sharing {
+                    task_id: "task:1".into(),
+                    url: "https://example.test/s/1#key".into(),
+                    backup_url: None,
+                    relay: None,
+                },
+            ),
+            operation_with_state("op:stopping", ShareState::Stopping { task_id: None }),
             operation_with_state("op:finished", finished_state(Outcome::Cancelled)),
         ],
         ..Model::default()
     };
 
-    assert!(!operation_finished(&model, ""));
-    assert!(!operation_finished(&model, "op:missing"));
-    assert!(!operation_finished(&model, "op:submitting"));
-    assert!(!operation_finished(&model, "op:blocked"));
-    assert!(operation_finished(&model, "op:rejected"));
-    assert!(operation_finished(&model, "op:finished"));
+    assert!(operation_display(&model, "").is_none());
+    assert!(operation_display(&model, "op:missing").is_none());
+
+    let submitting = operation_display(&model, "op:submitting").unwrap();
+    assert!(!submitting.ended && !submitting.live);
+
+    let blocked = operation_display(&model, "op:blocked").unwrap();
+    assert!(!blocked.ended && !blocked.live);
+
+    let sharing = operation_display(&model, "op:sharing").unwrap();
+    assert!(!sharing.ended && sharing.live);
+
+    let stopping = operation_display(&model, "op:stopping").unwrap();
+    assert!(stopping.ended && !stopping.live);
+
+    let rejected = operation_display(&model, "op:rejected").unwrap();
+    assert!(rejected.ended && !rejected.live);
+
+    let finished = operation_display(&model, "op:finished").unwrap();
+    assert!(finished.ended && !finished.live);
+
+    // Local stop fence marks active operations ended and clears live immediately.
+    model.stopping_operations.insert("op:blocked".into());
+    model.stopping_operations.insert("op:sharing".into());
+    let fenced_blocked = operation_display(&model, "op:blocked").unwrap();
+    assert!(fenced_blocked.ended && !fenced_blocked.live);
+    let fenced_sharing = operation_display(&model, "op:sharing").unwrap();
+    assert!(fenced_sharing.ended && !fenced_sharing.live);
 }
 
 #[test]
-fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_finishes() {
+fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
     let blocked = Model {
         operations: vec![operation_with_state("op:1", blocked_state())],
         ..Model::default()
@@ -420,6 +452,40 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_finishes
         DialogCloseAction::CompleteWithToast
     );
 
+    let share_stopping = Model {
+        operations: vec![operation_with_state(
+            "op:1",
+            ShareState::Stopping {
+                task_id: Some("task:1".into()),
+            },
+        )],
+        ..Model::default()
+    };
+    let mut locally_stopping = blocked.clone();
+    locally_stopping.stopping_operations.insert("op:1".into());
+    for ended_model in [&share_stopping, &locally_stopping] {
+        assert_eq!(
+            dialog_close_action(
+                SharingSetupTarget::RecoverShare(1),
+                &blocked,
+                ended_model,
+                "op:1",
+                false,
+            ),
+            DialogCloseAction::CloseWithoutToast
+        );
+        assert_eq!(
+            dialog_close_action(
+                SharingSetupTarget::SwitchRelay(1),
+                &blocked,
+                ended_model,
+                "op:1",
+                false,
+            ),
+            DialogCloseAction::CloseWithoutToast
+        );
+    }
+
     let share_cancelled = Model {
         operations: vec![operation_with_state(
             "op:1",
@@ -448,8 +514,8 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_finishes
         DialogCloseAction::CloseWithoutToast
     );
 
-    // Even if an authorization setup finishes in the same snapshot as a terminal share
-    // failure, closing without a green setup toast exposes the share failure cleanly.
+    // Even if an authorization setup finishes in the same snapshot as a share
+    // stopping or failing, closing without a green setup toast exposes the share outcome.
     let awaiting_auth = Model {
         operations: vec![operation_with_state(
             "op:1",
@@ -465,24 +531,30 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_finishes
     auth_ctx.operation_id = "op:1".into();
     auth_ctx.relay_operation = Some(RelayOperation::AuthorizeDevice);
     auth_ctx.relay_saved = true;
-    let auth_done_share_failed = Model {
-        operations: vec![operation_with_state(
-            "op:1",
-            finished_state(Outcome::Failed),
-        )],
-        setup: Setup::Finished { context: auth_ctx },
-        ..Model::default()
-    };
-    assert_eq!(
-        dialog_close_action(
-            SharingSetupTarget::RecoverShare(1),
-            &awaiting_auth,
-            &auth_done_share_failed,
-            "op:1",
-            true,
-        ),
-        DialogCloseAction::CloseWithoutToast
-    );
+    for ended_state in [
+        ShareState::Stopping {
+            task_id: Some("task:1".into()),
+        },
+        finished_state(Outcome::Failed),
+    ] {
+        let auth_done_share_ended = Model {
+            operations: vec![operation_with_state("op:1", ended_state)],
+            setup: Setup::Finished {
+                context: auth_ctx.clone(),
+            },
+            ..Model::default()
+        };
+        assert_eq!(
+            dialog_close_action(
+                SharingSetupTarget::RecoverShare(1),
+                &awaiting_auth,
+                &auth_done_share_ended,
+                "op:1",
+                true,
+            ),
+            DialogCloseAction::CloseWithoutToast
+        );
+    }
 
     // Global Defaults target closes on setup finish and ignores share state.
     assert_eq!(

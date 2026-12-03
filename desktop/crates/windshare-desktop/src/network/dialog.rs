@@ -1,8 +1,8 @@
 use super::{
     SetupPage,
     dialog_host::{
-        OtherRunningSetup, ShareDisplay, operation_display, operation_finished,
-        other_running_for_model, setup_shows_progress,
+        OtherRunningSetup, ShareDisplay, operation_display, other_running_for_model,
+        setup_shows_progress,
     },
 };
 use crate::{
@@ -189,10 +189,10 @@ impl SetupDialog {
         }
     }
 
-    pub(super) fn share_finished(&self, cx: &App) -> bool {
+    pub(super) fn share_ended(&self, cx: &App) -> bool {
         match &self.source {
             SetupSource::Native { host, operation_id } => {
-                operation_finished(host.read(cx).model(), operation_id)
+                host.read(cx).model().is_operation_ended(operation_id)
             }
             SetupSource::Preview { .. } => false,
         }
@@ -202,7 +202,7 @@ impl SetupDialog {
         self.pending(cx)
             || self.selection_disabled(cx)
             || self.setup(cx).unfinished()
-            || self.share_finished(cx)
+            || self.share_ended(cx)
     }
 
     pub(super) fn cancel_disabled(&self, cx: &App) -> bool {
@@ -239,16 +239,7 @@ impl SetupDialog {
         let SetupSource::Native { host, operation_id } = &self.source else {
             return None;
         };
-        if operation_id.is_empty() {
-            return None;
-        }
-        let op = host
-            .read(cx)
-            .model()
-            .operations
-            .iter()
-            .find(|op| &op.id == operation_id)?;
-        Some(operation_display(op))
+        operation_display(host.read(cx).model(), operation_id)
     }
 
     pub(super) fn other_running_setup(&self, cx: &App) -> Option<OtherRunningSetup> {

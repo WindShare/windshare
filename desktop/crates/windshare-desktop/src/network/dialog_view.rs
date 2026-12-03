@@ -32,7 +32,7 @@ impl Render for SetupDialog {
                 cx,
             );
         }
-        let locked = self.pending(cx) || self.selection_disabled(cx) || self.share_finished(cx);
+        let locked = self.pending(cx) || self.selection_disabled(cx) || self.share_ended(cx);
         let busy = self.busy(cx);
         let switch_share = match self.target {
             SharingSetupTarget::SwitchRelay(id) => Some(id),
@@ -131,7 +131,7 @@ impl SetupDialog {
         panel
             .child(self.relay_preferences_panel(theme, switch_share, prefs_busy, cx))
             .when(
-                share.is_some_and(|share| switch_share.is_none() && !share.finished && !share.live),
+                share.is_some_and(|share| switch_share.is_none() && !share.ended && !share.live),
                 |panel| {
                     panel.child(
                         Button::new(

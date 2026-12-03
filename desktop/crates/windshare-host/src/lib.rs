@@ -152,7 +152,7 @@ pub enum StopOutcome {
 }
 
 fn stop_plan(model: &Model, operation_id: &str) -> Option<(StopKind, Option<String>, Command)> {
-    if model.is_operation_stopping(operation_id) {
+    if model.is_operation_ended(operation_id) {
         return None;
     }
     let operation = model.operations.iter().find(|op| op.id == operation_id)?;

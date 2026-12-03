@@ -90,6 +90,16 @@ impl Operation {
             OperationState::Submitting => None,
         }
     }
+
+    /// True once the host has rejected the operation or a stop/cancel has taken
+    /// effect on the accepted share (either tearing down or settled).
+    pub const fn is_ended(&self) -> bool {
+        match &self.state {
+            OperationState::Submitting => false,
+            OperationState::Accepted(share) => share.is_ended(),
+            OperationState::Rejected(_) => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,16 +246,28 @@ impl Model {
                 .is_some_and(Share::is_stopping)
     }
 
+    fn operation_ended(&self, operation: &Operation) -> bool {
+        operation.is_ended() || self.stopping_operations.contains(&operation.id)
+    }
+
+    /// True when `operation_id` names a known operation that is rejected,
+    /// locally fenced as stopping, or already in `Stopping`/`Finished`.
+    /// Empty or unknown IDs return `false` so unscoped callers stay active.
+    pub fn is_operation_ended(&self, operation_id: &str) -> bool {
+        !operation_id.is_empty()
+            && self
+                .operations
+                .iter()
+                .find(|operation| operation.id == operation_id)
+                .is_some_and(|operation| self.operation_ended(operation))
+    }
+
     pub(crate) fn mark_operation_stopping(&mut self, operation_id: &str) {
         if self
             .operations
             .iter()
             .find(|operation| operation.id == operation_id)
-            .is_some_and(|operation| match &operation.state {
-                OperationState::Submitting => true,
-                OperationState::Accepted(share) => !share.is_ended(),
-                OperationState::Rejected(_) => false,
-            })
+            .is_some_and(|operation| !operation.is_ended())
         {
             self.stopping_operations.insert(operation_id.to_owned());
         }
@@ -261,11 +283,7 @@ impl Model {
             operations
                 .iter()
                 .find(|operation| operation.id == *operation_id)
-                .is_some_and(|operation| match &operation.state {
-                    OperationState::Submitting => true,
-                    OperationState::Accepted(share) => !share.is_ended(),
-                    OperationState::Rejected(_) => false,
-                })
+                .is_some_and(|operation| !operation.is_ended())
         });
     }
 
@@ -276,12 +294,7 @@ impl Model {
             || self.operations.iter().any(|operation| {
                 // Shares the user has already stopped only finish background relay
                 // deregistration, which host shutdown joins without confirmation.
-                !self.stopping_operations.contains(&operation.id)
-                    && match &operation.state {
-                        OperationState::Submitting => true,
-                        OperationState::Accepted(share) => !share.is_ended(),
-                        OperationState::Rejected(_) => false,
-                    }
+                !self.operation_ended(operation)
             })
     }
 

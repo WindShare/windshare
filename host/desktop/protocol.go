@@ -72,6 +72,12 @@ const (
 	Finished              ShareState = "finished"
 )
 
+// ended reports whether stop or cancel has taken effect on the share (either
+// tearing down remote relays in the background or fully settled).
+func (s ShareState) ended() bool {
+	return s == Stopping || s == Finished
+}
+
 type Share struct {
 	OperationID   string                     `json:"operation_id"`
 	TaskID        string                     `json:"task_id,omitempty"`

@@ -14,10 +14,6 @@ pub struct Share {
 }
 
 impl Share {
-    pub const fn is_finished(&self) -> bool {
-        matches!(self.state, ShareState::Finished { .. })
-    }
-
     pub const fn is_stopping(&self) -> bool {
         matches!(self.state, ShareState::Stopping { .. })
     }

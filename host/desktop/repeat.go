@@ -17,7 +17,7 @@ func (a *Application) repeat(request Request) error {
 	// Stopping shares have already sealed local admission and only finish
 	// background relay deregistration. A repeat creates a fresh share identity,
 	// so it never conflicts with the retiring task.
-	if view.State != Finished && view.State != Stopping {
+	if !view.State.ended() {
 		return errors.New("stop the existing share before sharing again")
 	}
 	op, err := a.registerOperation(request.OperationID, source.paths, source.explicitRelays, source.id)

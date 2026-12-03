@@ -267,11 +267,17 @@ func TestShareScopedSetupCancellationPreservesBlockedShareForRetry(t *testing.T)
 	}
 }
 
-func TestConfigureRejectsFinishedRunningShare(t *testing.T) {
+func TestConfigureRejectsEndedRunningShare(t *testing.T) {
 	a, task, _ := fixture(t)
 	a.execute(createRequest())
 	admitted(t, a)
 	task.StopShare()
+	awaitShare(t, a, "operation", func(s Share) bool { return s.State == Stopping })
+
+	if reply := a.execute(setupRequest()); reply.Error == nil || reply.Error.Message != "creation operation has finished" {
+		t.Fatalf("expected stopping operation rejection, got: %+v", reply.Error)
+	}
+
 	task.finish()
 	awaitShare(t, a, "operation", func(s Share) bool { return s.State == Finished })
 

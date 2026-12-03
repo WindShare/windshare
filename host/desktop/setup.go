@@ -112,7 +112,7 @@ func (a *Application) configure(request Request) error {
 		if !ok {
 			return errors.New("creation operation not found")
 		}
-		if a.reconcileAndProjectLocked(op).State == Finished {
+		if a.reconcileAndProjectLocked(op).State.ended() {
 			return errors.New("creation operation has finished")
 		}
 	}
