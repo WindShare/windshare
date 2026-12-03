@@ -8,6 +8,7 @@ import {
 import {
   createOfficialDownloadsStore,
   OFFICIAL_DOWNLOADS_MANIFEST_PATH,
+  type OfficialDownloadsFailureDetail,
 } from '../../src/ui/portal/console/official-downloads'
 import {
   buildQuickInstallCommand,
@@ -183,6 +184,16 @@ describe('runtime release downloads manifest parsing', () => {
   })
 })
 
+function validManifestResponse(): Response {
+  return new Response(JSON.stringify({
+    version: 'v0.1.9',
+    files: ['windshare-v0.1.9-windows-amd64.zip'],
+  }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+  })
+}
+
 describe('official downloads runtime store', () => {
   it('stays disabled without fetching on self-hosted and local builds', async () => {
     let calls = 0
@@ -194,7 +205,8 @@ describe('official downloads runtime store', () => {
       },
     })
     expect(store.getSnapshot()).toEqual({ status: 'disabled' })
-    await store.ensureLoaded()
+    await store.prefetch()
+    await store.load()
     expect(calls).toBe(0)
     expect(store.getSnapshot()).toEqual({ status: 'disabled' })
   })
@@ -207,21 +219,16 @@ describe('official downloads runtime store', () => {
       fetchImpl: async input => {
         calls += 1
         seenUrls.push(String(input))
-        return new Response(JSON.stringify({
-          version: 'v0.1.9',
-          files: ['windshare-v0.1.9-windows-amd64.zip'],
-        }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        })
+        return validManifestResponse()
       },
     })
     const snapshots: string[] = []
     const unsubscribe = store.subscribe(() => snapshots.push(store.getSnapshot().status))
 
     expect(store.getSnapshot()).toEqual({ status: 'idle' })
-    await Promise.all([store.ensureLoaded(), store.ensureLoaded()])
-    await store.ensureLoaded()
+    await Promise.all([store.prefetch(), store.load(), store.prefetch()])
+    await store.load()
+    await store.prefetch()
     unsubscribe()
 
     expect(calls).toBe(1)
@@ -242,7 +249,7 @@ describe('official downloads runtime store', () => {
     })
   })
 
-  it('degrades cleanly to unavailable on 404, SPA HTML fallback, bad JSON, invalid payload, or network failure', async () => {
+  it('latches permanent failures (404, SPA HTML fallback, bad JSON, invalid payload) without retrying on explicit load', async () => {
     const cases: readonly { readonly response: () => Promise<Response>; readonly expectedReason: string }[] = [
       { response: async () => new Response(null, { status: 404 }), expectedReason: 'http_404' },
       {
@@ -266,25 +273,210 @@ describe('official downloads runtime store', () => {
         }),
         expectedReason: 'invalid_manifest',
       },
+    ]
+
+    for (const testCase of cases) {
+      let calls = 0
+      const details: OfficialDownloadsFailureDetail[] = []
+      const store = createOfficialDownloadsStore({
+        enabled: true,
+        fetchImpl: () => {
+          calls += 1
+          return testCase.response()
+        },
+        onUnavailable: (_reason, detail) => details.push(detail),
+      })
+      await store.prefetch()
+      await store.load()
+      await store.load()
+      expect(calls).toBe(1)
+      expect(store.getSnapshot()).toEqual({ status: 'unavailable' })
+      expect(details).toEqual([{
+        reason: testCase.expectedReason,
+        transient: false,
+        trigger: 'prefetch',
+        retryable: false,
+      }])
+    }
+  })
+
+  it('recovers on explicit load after a speculative prefetch transient failure without retrying on repeat prefetch', async () => {
+    const transientCases: readonly {
+      readonly fail: (init?: RequestInit) => Promise<Response>
+      readonly expectedReason: string
+    }[] = [
       {
-        response: async () => {
+        fail: async () => {
           throw new TypeError('offline')
         },
         expectedReason: 'TypeError',
       },
+      {
+        fail: async () => new Response(null, { status: 503 }),
+        expectedReason: 'http_503',
+      },
+      {
+        fail: async () => new Response(null, { status: 429 }),
+        expectedReason: 'http_429',
+      },
+      {
+        fail: async () => new Response(null, { status: 408 }),
+        expectedReason: 'http_408',
+      },
     ]
 
-    for (const testCase of cases) {
-      const reasons: string[] = []
+    for (const testCase of transientCases) {
+      let calls = 0
+      const details: OfficialDownloadsFailureDetail[] = []
       const store = createOfficialDownloadsStore({
         enabled: true,
-        fetchImpl: () => testCase.response(),
-        onUnavailable: reason => reasons.push(reason),
+        fetchImpl: (_input, init) => {
+          calls += 1
+          return calls === 1 ? testCase.fail(init) : Promise.resolve(validManifestResponse())
+        },
+        onUnavailable: (_reason, detail) => details.push(detail),
       })
-      await store.ensureLoaded()
+
+      await store.prefetch()
       expect(store.getSnapshot()).toEqual({ status: 'unavailable' })
-      expect(reasons).toEqual([testCase.expectedReason])
+      expect(details).toEqual([{
+        reason: testCase.expectedReason,
+        transient: true,
+        trigger: 'prefetch',
+        retryable: true,
+      }])
+
+      // Repeat speculative hover/focus must not retry or spam requests.
+      await store.prefetch()
+      expect(calls).toBe(1)
+      expect(store.getSnapshot()).toEqual({ status: 'unavailable' })
+
+      // Explicit tab activation retries and transitions to ready.
+      await store.load()
+      expect(calls).toBe(2)
+      expect(store.getSnapshot().status).toBe('ready')
+
+      // Once ready, subsequent loads reuse the cached manifest.
+      await store.load()
+      expect(calls).toBe(2)
     }
+  })
+
+  it('classifies body-read timeout as timeout and mid-body stream disconnect as transient network error', async () => {
+    let timeoutCalls = 0
+    const timeoutDetails: OfficialDownloadsFailureDetail[] = []
+    const timeoutStore = createOfficialDownloadsStore({
+      enabled: true,
+      timeoutMs: 10,
+      fetchImpl: async (_input, init) => {
+        timeoutCalls += 1
+        if (timeoutCalls > 1) return validManifestResponse()
+        const signal = init?.signal
+        const headers = new Headers({ 'Content-Type': 'application/json' })
+        return {
+          ok: true,
+          status: 200,
+          headers,
+          json: () => new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted.', 'AbortError'))
+            }, { once: true })
+          }),
+        } as unknown as Response
+      },
+      onUnavailable: (_reason, detail) => timeoutDetails.push(detail),
+    })
+
+    await timeoutStore.prefetch()
+    expect(timeoutStore.getSnapshot()).toEqual({ status: 'unavailable' })
+    expect(timeoutDetails).toEqual([{
+      reason: 'timeout',
+      transient: true,
+      trigger: 'prefetch',
+      retryable: true,
+    }])
+
+    await timeoutStore.load()
+    expect(timeoutCalls).toBe(2)
+    expect(timeoutStore.getSnapshot().status).toBe('ready')
+
+    let streamCalls = 0
+    const streamDetails: OfficialDownloadsFailureDetail[] = []
+    const streamStore = createOfficialDownloadsStore({
+      enabled: true,
+      fetchImpl: async () => {
+        streamCalls += 1
+        if (streamCalls > 1) return validManifestResponse()
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'Content-Type': 'application/json' }),
+          json: async () => {
+            throw new TypeError('network stream interrupted')
+          },
+        } as unknown as Response
+      },
+      onUnavailable: (_reason, detail) => streamDetails.push(detail),
+    })
+
+    await streamStore.prefetch()
+    expect(streamDetails).toEqual([{
+      reason: 'TypeError',
+      transient: true,
+      trigger: 'prefetch',
+      retryable: true,
+    }])
+    await streamStore.load()
+    expect(streamCalls).toBe(2)
+    expect(streamStore.getSnapshot().status).toBe('ready')
+  })
+
+  it('bounds transient retries on explicit activation and latches unavailable once exhausted', async () => {
+    let calls = 0
+    const details: OfficialDownloadsFailureDetail[] = []
+    const store = createOfficialDownloadsStore({
+      enabled: true,
+      maxTransientRetries: 2,
+      fetchImpl: async () => {
+        calls += 1
+        return new Response(null, { status: 503 })
+      },
+      onUnavailable: (_reason, detail) => details.push(detail),
+    })
+
+    await store.prefetch()
+    await store.prefetch()
+    await store.load()
+    await store.load()
+    await store.load()
+    await store.prefetch()
+
+    expect(calls).toBe(3)
+    expect(store.getSnapshot()).toEqual({ status: 'unavailable' })
+    expect(details).toEqual([
+      { reason: 'http_503', transient: true, trigger: 'prefetch', retryable: true },
+      { reason: 'http_503', transient: true, trigger: 'load', retryable: true },
+      { reason: 'http_503', transient: true, trigger: 'load', retryable: false },
+    ])
+
+    let singleShotCalls = 0
+    const singleShotDetails: OfficialDownloadsFailureDetail[] = []
+    const singleShotStore = createOfficialDownloadsStore({
+      enabled: true,
+      maxTransientRetries: 0,
+      fetchImpl: async () => {
+        singleShotCalls += 1
+        return new Response(null, { status: 503 })
+      },
+      onUnavailable: (_reason, detail) => singleShotDetails.push(detail),
+    })
+
+    await singleShotStore.prefetch()
+    await singleShotStore.load()
+    expect(singleShotCalls).toBe(1)
+    expect(singleShotDetails).toEqual([
+      { reason: 'http_503', transient: true, trigger: 'prefetch', retryable: false },
+    ])
   })
 })
 

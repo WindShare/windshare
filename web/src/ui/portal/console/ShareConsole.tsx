@@ -5,7 +5,7 @@ import { usePortalCopy } from '../locales/use-portal-copy'
 import { ReceiveForm } from './ReceiveForm'
 import { ClientDownloads } from './ClientDownloads'
 import { ShareGuide } from './ShareGuide'
-import { prefetchOfficialDownloads } from './official-downloads'
+import { loadOfficialDownloads, prefetchOfficialDownloads } from './official-downloads'
 import { buildQuickInstallCommand, detectVisitorEnvironment } from './release-downloads'
 import { CONSOLE_TABS, type PortalTab } from './tabs'
 
@@ -24,9 +24,11 @@ export function ShareConsole({ controller, activeTab, onTabChange }: {
   // Defer fetching /downloads/manifest.json until the visitor actually intends to
   // inspect downloads (or CLI downloads on Windows) so homepage receive traffic
   // makes zero extra requests and consumes zero Cloudflare Worker invocations.
+  // Explicit tab activation uses loadOfficialDownloads so a prior transient
+  // hover/focus failure can recover instead of permanently locking fallback mode.
   useEffect(() => {
     if (tabNeedsReleaseManifest(activeTab, hasUnixQuickInstall)) {
-      prefetchOfficialDownloads()
+      loadOfficialDownloads()
     }
   }, [activeTab, hasUnixQuickInstall])
 
