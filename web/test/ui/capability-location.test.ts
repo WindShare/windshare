@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import { captureLocation, observeLocation } from '../../src/ui/capability/location'
+import {
+  captureLocation,
+  inspectLocation,
+  observeExternalHandoffLocation,
+  observeLocation,
+} from '../../src/ui/capability/location'
 import { PORTAL_SECTIONS } from '../../src/ui/portal/navigation'
 
 describe('document capability intake', () => {
@@ -89,6 +94,40 @@ describe('document capability intake', () => {
     const captured = captureLocation(port, { onSecurityMilestone: () => { throw new Error('observer failed') } })
     expect(captured.capabilityInput).not.toBeNull()
     expect(new URL(port.location.href).hash).toBe('')
+  })
+
+  it('preserves share fragments and trace params during external browser handoff inspection', () => {
+    const input = 'https://receiver.invalid/s/share?trace=1#keep-for-system-browser'
+    const port = locationPort(input)
+    const inspected = inspectLocation(port.location.href)
+    expect(inspected).toEqual({
+      capabilityInput: input,
+      pageUrl: 'https://receiver.invalid/s/share',
+      diagnosticsRequested: true,
+    })
+    expect(port.location.href).toBe(input)
+    expect(port.history.replaceState).not.toHaveBeenCalled()
+
+    const accepted = vi.fn()
+    const close = observeExternalHandoffLocation(port, accepted)
+    port.location.href = 'https://receiver.invalid/s/share#second-key'
+    port.dispatchEvent(new Event('hashchange'))
+    expect(accepted).toHaveBeenLastCalledWith({
+      capabilityInput: 'https://receiver.invalid/s/share#second-key',
+      pageUrl: 'https://receiver.invalid/s/share',
+      diagnosticsRequested: false,
+    })
+    expect(port.location.href).toBe('https://receiver.invalid/s/share#second-key')
+    expect(port.history.replaceState).not.toHaveBeenCalled()
+
+    port.location.href = 'https://receiver.invalid/'
+    port.dispatchEvent(new Event('hashchange'))
+    expect(accepted).toHaveBeenLastCalledWith({
+      capabilityInput: null,
+      pageUrl: 'https://receiver.invalid/',
+      diagnosticsRequested: false,
+    })
+    close()
   })
 })
 

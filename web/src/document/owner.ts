@@ -1,5 +1,10 @@
 import type { ComponentType } from 'react'
 import type { CapturedLocation } from '../ui/capability/location'
+import {
+  resolveShareHandoffUrl,
+  type ExternalBrowserHandoff,
+  type InAppBrowser,
+} from './in-app-browser'
 
 export interface DocumentRuntime {
   readonly View: ComponentType
@@ -18,24 +23,37 @@ export interface DocumentRuntime {
 interface OpenIntent { readonly id: number; readonly location: CapturedLocation }
 type RuntimeState =
   | { readonly kind: 'unloaded' }
+  | { readonly kind: 'handoff'; readonly handoff: ExternalBrowserHandoff }
   | { readonly kind: 'loading'; readonly attempt: number; readonly work: Promise<void>; readonly intent: OpenIntent | null }
   | { readonly kind: 'ready'; readonly runtime: DocumentRuntime; readonly stop: () => void }
   | { readonly kind: 'failed'; readonly attempt: number; readonly intent: OpenIntent | null }
   | { readonly kind: 'disposed' }
 
 export interface DocumentSnapshot {
-  readonly view: 'portal' | 'opening' | 'receiver'
+  readonly view: 'portal' | 'opening' | 'receiver' | 'open-in-browser'
   readonly loading: boolean
   readonly failed: boolean
   readonly downloadsOpen: boolean
   readonly runtime: DocumentRuntime | null
+  readonly handoff: ExternalBrowserHandoff | null
 }
 
 export interface DocumentOwnerOptions {
   readonly pageUrl: string
+  readonly inAppBrowser?: InAppBrowser | null
+  readonly prepareHandoffUrl?: (shareUrl: string) => boolean
   readonly load: () => Promise<() => DocumentRuntime>
   readonly acceptDiagnostics: (location: CapturedLocation) => void
-  readonly record: (event: Readonly<{ attempt: number; intentId: number | null; transition: 'loading' | 'ready' | 'failed' | 'disposed'; error?: unknown }>) => void
+  readonly record: (event: Readonly<{ attempt: number; intentId: number | null; transition: 'handoff' | 'loading' | 'ready' | 'failed' | 'disposed'; error?: unknown }>) => void
+}
+
+function sameHandoff(a: ExternalBrowserHandoff | null, b: ExternalBrowserHandoff | null): boolean {
+  if (a === b) return true
+  if (a === null || b === null) return false
+  return a.shareUrl === b.shareUrl
+    && a.canUseMenuHandoff === b.canUseMenuHandoff
+    && a.browser.app === b.browser.app
+    && a.browser.platform === b.browser.platform
 }
 
 /** One document owns loading and pending intent across React remounts and bfcache. */
@@ -47,7 +65,7 @@ export class DocumentOwner {
   #intentId = 0
   #downloadsOpen = false
   #snapshot: DocumentSnapshot = Object.freeze({
-    view: 'portal', loading: false, failed: false, downloadsOpen: false, runtime: null,
+    view: 'portal', loading: false, failed: false, downloadsOpen: false, runtime: null, handoff: null,
   })
 
   constructor(options: DocumentOwnerOptions) { this.#options = options }
@@ -59,6 +77,11 @@ export class DocumentOwner {
 
   openLocation(location: CapturedLocation): void {
     if (this.#state.kind === 'disposed') return
+    const inAppBrowser = this.#options.inAppBrowser ?? null
+    if (inAppBrowser !== null) {
+      this.#openInAppHandoff(inAppBrowser, location)
+      return
+    }
     this.#options.acceptDiagnostics(location)
     if (location.capabilityInput === null) return
     const intent = Object.freeze({ id: ++this.#intentId, location })
@@ -98,6 +121,29 @@ export class DocumentOwner {
       previous.stop()
       await previous.runtime.dispose()
     }
+  }
+
+  #openInAppHandoff(browser: InAppBrowser, location: CapturedLocation): void {
+    if (location.capabilityInput === null) {
+      if (this.#state.kind === 'handoff') {
+        this.#state = { kind: 'unloaded' }
+        this.#publish()
+      }
+      return
+    }
+    const previous = this.#state
+    const intent = Object.freeze({ id: ++this.#intentId, location })
+    const shareUrl = resolveShareHandoffUrl(location.capabilityInput, location.pageUrl)
+    const canUseMenuHandoff = this.#options.prepareHandoffUrl?.(shareUrl) ?? false
+    const handoff: ExternalBrowserHandoff = Object.freeze({ browser, shareUrl, canUseMenuHandoff })
+    this.#downloadsOpen = false
+    this.#state = { kind: 'handoff', handoff }
+    if (previous.kind === 'ready') {
+      previous.stop()
+      void previous.runtime.dispose().catch(() => undefined)
+    }
+    this.#record('handoff', intent)
+    this.#publish()
   }
 
   #start(intent: OpenIntent | null): void {
@@ -147,14 +193,23 @@ export class DocumentOwner {
     const state = this.#state
     if (state.kind === 'disposed') return
     const runtime = state.kind === 'ready' ? state.runtime : null
+    const handoff = state.kind === 'handoff' ? state.handoff : null
     let view: DocumentSnapshot['view'] = 'portal'
-    if ((state.kind === 'loading' || state.kind === 'failed') && state.intent !== null) view = 'opening'
-    if (runtime?.surface.getSnapshot()) view = 'receiver'
+    if (state.kind === 'handoff') view = 'open-in-browser'
+    else if ((state.kind === 'loading' || state.kind === 'failed') && state.intent !== null) view = 'opening'
+    else if (runtime?.surface.getSnapshot()) view = 'receiver'
     const next: DocumentSnapshot = Object.freeze({
       view, loading: state.kind === 'loading', failed: state.kind === 'failed',
-      downloadsOpen: this.#downloadsOpen, runtime,
+      downloadsOpen: this.#downloadsOpen, runtime, handoff,
     })
-    if (Object.keys(next).every(key => next[key as keyof DocumentSnapshot] === this.#snapshot[key as keyof DocumentSnapshot])) return
+    if (
+      next.view === this.#snapshot.view
+      && next.loading === this.#snapshot.loading
+      && next.failed === this.#snapshot.failed
+      && next.downloadsOpen === this.#snapshot.downloadsOpen
+      && next.runtime === this.#snapshot.runtime
+      && sameHandoff(next.handoff, this.#snapshot.handoff)
+    ) return
     this.#snapshot = next
     for (const listener of this.#listeners) listener()
   }

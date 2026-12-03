@@ -7,7 +7,6 @@ import { downloadScopeLabel } from '../experience/share-presentation'
 import { dismissedTaskKey, isDismissibleWorkspaceTask, resolveWorkspaceTaskLayout } from '../experience/retained-match'
 import { presentSavingActions } from '../saving'
 import { SavingControls } from '../saving/SavingControls'
-import { InAppBrowserHint } from '../saving/InAppBrowserHint'
 import { DetailSheet } from '../controls/DetailSheet'
 import type { TaskDetailSection } from '../tasks'
 import { TaskCard, TaskDetails, type TaskViewActions } from '../tasks/TaskView'
@@ -125,7 +124,6 @@ export function ReceiverActivity({ controller, openDownloads, dismissedTaskKeys,
   const actionLabel = repeatRemoteLabel ? t.downloadAgain : downloadScopeLabel(share, snapshot.draft, t)
   const bannerLabel = banner === null ? null : retainedBannerLabel(banner, t)
   return <>
-    {hasContent && <InAppBrowserHint />}
     {banner !== null && <div className="continuation-suggestion">
       <span>{bannerLabel}</span>
       <button type="button" onClick={() => actions.perform(banner.action)}>{banner.action.label}</button>

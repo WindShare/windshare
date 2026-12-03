@@ -8,6 +8,7 @@ import { RouteErrorBoundary } from './ui/controls/RouteErrorBoundary'
 import { PortalIcon } from './ui/portal/PortalIcon'
 import { usePortalCopy } from './ui/portal/locales/use-portal-copy'
 import { isDonatePathname } from './ui/donate/route'
+import { OpenInBrowserView } from './ui/open-in-browser/OpenInBrowserView'
 import type { DocumentOwner, DocumentSnapshot } from './document/owner'
 import './document/document.css'
 
@@ -23,6 +24,9 @@ export default function App({ owner }: { readonly owner: DocumentOwner }) {
     >
       <Suspense fallback={null}><DonatePage /></Suspense>
     </RouteErrorBoundary>
+  }
+  if (snapshot.view === 'open-in-browser' && snapshot.handoff !== null) {
+    return <OpenInBrowserView handoff={snapshot.handoff} />
   }
   if (snapshot.view === 'receiver' && snapshot.runtime !== null) return <snapshot.runtime.View />
   if (snapshot.view === 'opening') return <main className="document-opening">

@@ -1,30 +1,47 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { captureLocation, observeLocation } from './ui/capability/location'
+import {
+  captureLocation,
+  inspectLocation,
+  observeExternalHandoffLocation,
+  observeLocation,
+} from './ui/capability/location'
 import { initializeBrowserPreferences } from './ui/preferences/browser'
 import { BrowserCapabilityIntake } from './ui/capability/intake'
 import { createDocumentDiagnostics } from './document/diagnostics'
+import { detectInAppBrowser, syncHandoffLocation } from './document/in-app-browser'
 import { DocumentOwner } from './document/owner'
 import { DiagnosticsProvider } from './ui/diagnostics/DiagnosticsProvider'
 import App from './App'
 import './index.css'
 
-// Capture precedes imports of the receiver and all fallible storage discovery.
-const initial = captureLocation(window)
+const inAppBrowser = detectInAppBrowser(window.navigator.userAgent)
+// Normal browsers consume and erase the capability before touching fallible storage.
+// Restricted in-app browsers keep window.location intact so native "Open in Browser" carries the fragment.
+const initial = inAppBrowser === null
+  ? captureLocation(window)
+  : inspectLocation(window.location.href)
 initializeBrowserPreferences()
 const diagnostics = createDocumentDiagnostics(window, initial.pageUrl)
 const intake = new BrowserCapabilityIntake(() => diagnostics.runtime.enableFromLink())
 const owner = new DocumentOwner({
   pageUrl: initial.pageUrl,
+  inAppBrowser,
+  prepareHandoffUrl: shareUrl => syncHandoffLocation(window, shareUrl),
   load: () => import('./document/receiver-runtime').then(module => () =>
     module.createReceiverRuntime(window, diagnostics, initial.pageUrl)),
   acceptDiagnostics: location => intake.accept(location),
   record: event => {
     performance.mark(`windshare:startup:${event.attempt}:${event.transition}`)
+    if (event.transition === 'handoff' && inAppBrowser !== null) {
+      console.info({ event: 'in_app_browser_handoff', app: inAppBrowser.app, platform: inAppBrowser.platform })
+    }
     if (event.transition === 'failed') console.error({ event: 'document_runtime', ...event })
   },
 })
-const stopLocation = observeLocation(window, location => owner.openLocation(location))
+const stopLocation = inAppBrowser === null
+  ? observeLocation(window, location => owner.openLocation(location))
+  : observeExternalHandoffLocation(window, location => owner.openLocation(location))
 owner.openLocation(initial)
 window.addEventListener('pagehide', event => {
   if (event.persisted) return

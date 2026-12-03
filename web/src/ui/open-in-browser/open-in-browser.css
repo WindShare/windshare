@@ -1,0 +1,481 @@
+/*
+ * Explicit light/dark custom properties avoid relying solely on CSS light-dark(),
+ * which older Android WeChat XWeb (<123) and iOS WKWebView (<17.5) drop as invalid.
+ */
+.open-browser-page {
+  --guide-bg: #f8f9f3;
+  --guide-surface: #ffffff;
+  --guide-inset: #f3f6ef;
+  --guide-wash: #e7f2e4;
+  --guide-hover: #edf5ea;
+  --guide-border: #d9e4d7;
+  --guide-border-soft: #e6ede4;
+  --guide-border-strong: #b4c8b6;
+  --guide-ink: #173f35;
+  --guide-muted: #526c5e;
+  --guide-dim: #687f73;
+  --guide-accent: #2e7555;
+  --guide-accent-hover: #245f46;
+  --guide-on-accent: #fffef7;
+  --guide-secondary-bg: #eef5ec;
+  --guide-secondary-hover: #e3efe0;
+  --guide-secondary-border: #c5d9c6;
+  --guide-copied-bg: #e3f3e8;
+  --guide-copied-border: #6cb08c;
+  --guide-copied-ink: #1b593d;
+  --guide-success-bg: #1f6b47;
+  --guide-chip-shadow: 0 1px 2px rgba(23, 63, 53, 0.06);
+  --guide-shadow: 0 1px 2px rgba(23, 63, 53, 0.04), 0 14px 36px -14px rgba(23, 63, 53, 0.1);
+  --guide-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: env(safe-area-inset-top, 0px) clamp(16px, 4vw, 28px) calc(16px + env(safe-area-inset-bottom, 0px));
+  background: var(--guide-bg);
+  color: var(--guide-ink);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-appearance="light"]) .open-browser-page {
+    --guide-bg: #0d1915;
+    --guide-surface: #15261e;
+    --guide-inset: #101e18;
+    --guide-wash: #1f3729;
+    --guide-hover: #223b2c;
+    --guide-border: #2c4335;
+    --guide-border-soft: #213429;
+    --guide-border-strong: #466651;
+    --guide-ink: #edf6ee;
+    --guide-muted: #a6bcb0;
+    --guide-dim: #849f90;
+    --guide-accent: #9ce8c4;
+    --guide-accent-hover: #b4f1d3;
+    --guide-on-accent: #103227;
+    --guide-secondary-bg: #1d3527;
+    --guide-secondary-hover: #244231;
+    --guide-secondary-border: #365743;
+    --guide-copied-bg: #1b3b2b;
+    --guide-copied-border: #55a47d;
+    --guide-copied-ink: #a6efd0;
+    --guide-success-bg: #8bd6ac;
+    --guide-chip-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+    --guide-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 16px 38px -12px rgba(0, 0, 0, 0.44);
+  }
+}
+
+:root[data-appearance="dark"] .open-browser-page {
+  --guide-bg: #0d1915;
+  --guide-surface: #15261e;
+  --guide-inset: #101e18;
+  --guide-wash: #1f3729;
+  --guide-hover: #223b2c;
+  --guide-border: #2c4335;
+  --guide-border-soft: #213429;
+  --guide-border-strong: #466651;
+  --guide-ink: #edf6ee;
+  --guide-muted: #a6bcb0;
+  --guide-dim: #849f90;
+  --guide-accent: #9ce8c4;
+  --guide-accent-hover: #b4f1d3;
+  --guide-on-accent: #103227;
+  --guide-secondary-bg: #1d3527;
+  --guide-secondary-hover: #244231;
+  --guide-secondary-border: #365743;
+  --guide-copied-bg: #1b3b2b;
+  --guide-copied-border: #55a47d;
+  --guide-copied-ink: #a6efd0;
+  --guide-success-bg: #8bd6ac;
+  --guide-chip-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --guide-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 16px 38px -12px rgba(0, 0, 0, 0.44);
+}
+
+.open-browser-page :where(a, button, select, input):focus-visible {
+  outline: 2px solid var(--guide-accent);
+  outline-offset: 3px;
+}
+
+.open-browser-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding-top: 8px;
+  min-height: 54px;
+}
+
+.open-browser-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding-top: 6px;
+  color: var(--guide-ink);
+  text-decoration: none;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.open-browser-cue {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 4px;
+  color: var(--guide-accent);
+  user-select: none;
+  pointer-events: none;
+}
+
+.open-browser-cue-label {
+  margin-bottom: 6px;
+  color: var(--guide-accent);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.open-browser-arrow {
+  flex-shrink: 0;
+  animation: open-browser-nudge 2.4s ease-in-out infinite;
+}
+
+@keyframes open-browser-nudge {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
+}
+
+.open-browser-main {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 0 40px;
+}
+
+.open-browser-card {
+  width: 100%;
+  max-width: 420px;
+  padding: 28px 24px 24px;
+  border: 1px solid var(--guide-border);
+  border-radius: 18px;
+  background: var(--guide-surface);
+  box-shadow: var(--guide-shadow);
+  animation: open-browser-enter 220ms var(--guide-ease);
+}
+
+@keyframes open-browser-enter {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+
+.open-browser-card-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.open-browser-emblem {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  margin-bottom: 18px;
+  border: 1px solid var(--guide-border-soft);
+  border-radius: 13px;
+  background: var(--guide-wash);
+  color: var(--guide-accent);
+}
+
+.open-browser-card h1 {
+  margin: 0;
+  font-size: clamp(1.375rem, 5vw, 1.625rem);
+  font-weight: 620;
+  line-height: 1.25;
+  letter-spacing: -0.03em;
+  color: var(--guide-ink);
+}
+
+.open-browser-reason {
+  margin: 8px 0 0;
+  color: var(--guide-muted);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.open-browser-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 22px 0 0;
+  padding: 4px 16px;
+  list-style: none;
+  border: 1px solid var(--guide-border-soft);
+  border-radius: 13px;
+  background: var(--guide-inset);
+}
+
+.open-browser-step {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--guide-ink);
+}
+
+.open-browser-step + .open-browser-step {
+  border-top: 1px solid var(--guide-border-soft);
+}
+
+.open-browser-step-num {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--guide-wash);
+  color: var(--guide-accent);
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.open-browser-step-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.open-browser-dots-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--guide-border);
+  border-radius: 7px;
+  background: var(--guide-surface);
+  box-shadow: var(--guide-chip-shadow);
+  color: var(--guide-ink);
+  vertical-align: middle;
+}
+
+.open-browser-target-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px 3px 8px;
+  border: 1px solid var(--guide-border);
+  border-radius: 8px;
+  background: var(--guide-surface);
+  box-shadow: var(--guide-chip-shadow);
+  color: var(--guide-accent);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.open-browser-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.open-browser-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 48px;
+  padding: 12px 18px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: var(--guide-accent);
+  color: var(--guide-on-accent);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 160ms var(--guide-ease), border-color 160ms var(--guide-ease), color 160ms var(--guide-ease), transform 120ms var(--guide-ease);
+}
+
+.open-browser-copy-btn[data-variant="secondary"]:not([data-state="copied"]) {
+  border-color: var(--guide-secondary-border);
+  background: var(--guide-secondary-bg);
+  color: var(--guide-ink);
+}
+
+.open-browser-copy-btn[data-variant="secondary"]:not([data-state="copied"]) svg {
+  color: var(--guide-accent);
+}
+
+.open-browser-copy-btn:not([data-state="copied"]):hover {
+  background: var(--guide-accent-hover);
+}
+
+.open-browser-copy-btn[data-variant="secondary"]:not([data-state="copied"]):hover {
+  background: var(--guide-secondary-hover);
+  border-color: var(--guide-border-strong);
+}
+
+.open-browser-copy-btn:active {
+  transform: translateY(1px);
+}
+
+.open-browser-copy-btn[data-state="copied"] {
+  border-color: transparent;
+  background: var(--guide-success-bg);
+  color: var(--guide-on-accent);
+}
+
+.open-browser-copy-btn[data-variant="secondary"][data-state="copied"] {
+  border-color: var(--guide-copied-border);
+  background: var(--guide-copied-bg);
+  color: var(--guide-copied-ink);
+}
+
+.open-browser-copy-btn[data-state="copied"] svg {
+  color: currentColor;
+}
+
+.open-browser-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.open-browser-fallback-hint {
+  margin: 0;
+  color: var(--guide-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.open-browser-fallback-input {
+  width: 100%;
+  min-height: 42px;
+  padding: 9px 12px;
+  border: 1px solid var(--guide-border-strong);
+  border-radius: 9px;
+  background: var(--guide-inset);
+  color: var(--guide-ink);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 13px;
+}
+
+.open-browser-footer {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  max-width: 960px;
+  margin-inline: auto;
+  padding-top: 4px;
+}
+
+.open-browser-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.open-browser-lang-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  color: var(--guide-dim);
+}
+
+.open-browser-lang {
+  appearance: none;
+  min-height: 36px;
+  padding: 6px 26px 6px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--guide-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 150ms, color 150ms, border-color 150ms;
+}
+
+.open-browser-lang:hover {
+  background: var(--guide-hover);
+  color: var(--guide-ink);
+}
+
+.open-browser-lang option {
+  background: var(--guide-surface);
+  color: var(--guide-ink);
+}
+
+.open-browser-lang-wrap > svg {
+  position: absolute;
+  right: 8px;
+  pointer-events: none;
+}
+
+.open-browser-theme-btn {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--guide-muted);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 150ms, color 150ms;
+}
+
+.open-browser-theme-btn:hover {
+  background: var(--guide-hover);
+  color: var(--guide-ink);
+}
+
+@media (max-width: 480px) {
+  .open-browser-header {
+    padding-top: 8px;
+  }
+
+  .open-browser-main {
+    padding: 8px 0 36px;
+  }
+
+  .open-browser-card {
+    padding: 24px 20px 20px;
+  }
+
+  /* Keep iOS WKWebView from zooming if the user focuses the fallback link box or language select. */
+  .open-browser-fallback-input {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .open-browser-arrow,
+  .open-browser-card {
+    animation: none !important;
+  }
+
+  .open-browser-copy-btn,
+  .open-browser-lang,
+  .open-browser-theme-btn {
+    transition: none !important;
+  }
+}

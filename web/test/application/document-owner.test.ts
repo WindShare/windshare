@@ -74,4 +74,52 @@ describe('document runtime ownership', () => {
     owner.openLocation(location('another'))
     expect(create).not.toHaveBeenCalled()
   })
+
+  it('short-circuits share links in restricted in-app browsers without loading receiver runtime', async () => {
+    const load = vi.fn(() => Promise.resolve(() => runtime()))
+    const acceptDiagnostics = vi.fn()
+    const events: unknown[] = []
+    const browser = { app: 'wechat', platform: 'android' } as const
+    const owner = new DocumentOwner({
+      pageUrl: 'https://receiver.test/',
+      inAppBrowser: browser,
+      prepareHandoffUrl: url => url.startsWith('https://receiver.test/'),
+      load,
+      acceptDiagnostics,
+      record: event => events.push(event),
+    })
+
+    owner.openLocation({ capabilityInput: null, pageUrl: 'https://receiver.test/' })
+    expect(owner.getSnapshot().view).toBe('portal')
+    expect(load).not.toHaveBeenCalled()
+
+    const shareUrl = 'https://receiver.test/s/abc#secret-fragment'
+    owner.openLocation({ capabilityInput: shareUrl, pageUrl: 'https://receiver.test/s/abc', diagnosticsRequested: true })
+    expect(owner.getSnapshot()).toMatchObject({
+      view: 'open-in-browser',
+      loading: false,
+      failed: false,
+      runtime: null,
+      handoff: { browser, shareUrl, canUseMenuHandoff: true },
+    })
+    expect(load).not.toHaveBeenCalled()
+    expect(acceptDiagnostics).not.toHaveBeenCalled()
+    expect(events).toContainEqual(expect.objectContaining({ attempt: 0, intentId: 1, transition: 'handoff' }))
+    expect(JSON.stringify(events)).not.toContain('secret-fragment')
+
+    // Cross-origin links submitted from the portal still gate cleanly with copy-only handoff.
+    owner.submitKey('https://other.test/s/xyz#cross-secret')
+    expect(owner.getSnapshot().handoff).toEqual({
+      browser,
+      shareUrl: 'https://other.test/s/xyz#cross-secret',
+      canUseMenuHandoff: false,
+    })
+    expect(load).not.toHaveBeenCalled()
+
+    // Clearing the share fragment returns to the portal without touching receiver runtime.
+    owner.openLocation({ capabilityInput: null, pageUrl: 'https://receiver.test/' })
+    expect(owner.getSnapshot().view).toBe('portal')
+    expect(owner.getSnapshot().handoff).toBeNull()
+    await owner.dispose()
+  })
 })
