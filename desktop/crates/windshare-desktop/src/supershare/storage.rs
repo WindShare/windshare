@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use windshare_activation::InstallChannel;
 
 const FORMAT_VERSION: &str = "v2";
 const KEY_SOURCE: &str = "source";
@@ -16,7 +17,6 @@ const SOURCE_REDEEMED: &str = "redeemed";
 const APP_DIRECTORY: &str = "windshare";
 const DESKTOP_DIRECTORY: &str = "desktop";
 const STATE_FILE: &str = "supershare";
-const DEFAULT_CHANNEL: &str = "development";
 const KEY_PLAN: &str = "plan";
 const KEY_PAYMENT: &str = "payment";
 const KEY_EXPIRES: &str = "expires";
@@ -40,16 +40,15 @@ impl Storage {
         // Keep SuperShare activation scoped to the local install channel (separate from
         // roaming sharing settings) so development and release installs stay isolated and
         // uninstallation cleanly resets SuperShare without deleting user relay configs.
-        let channel = option_env!("WINDSHARE_INSTALL_CHANNEL").unwrap_or(DEFAULT_CHANNEL);
-        Self::from_local_dir(dirs::data_local_dir(), channel)
+        Self::from_local_dir(dirs::data_local_dir(), InstallChannel::current())
     }
 
-    fn from_local_dir(directory: Option<PathBuf>, channel: &str) -> Self {
+    fn from_local_dir(directory: Option<PathBuf>, channel: InstallChannel) -> Self {
         let Some(directory) = directory else {
             tracing::warn!(
                 event = "supershare.storage_unavailable",
                 session = std::process::id(),
-                channel,
+                channel = channel.as_str(),
                 reason = UNAVAILABLE_REASON,
             );
             return Self::Unavailable;
@@ -58,7 +57,7 @@ impl Storage {
             directory
                 .join(APP_DIRECTORY)
                 .join(DESKTOP_DIRECTORY)
-                .join(channel)
+                .join(channel.as_str())
                 .join(STATE_FILE),
         )
     }

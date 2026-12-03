@@ -11,6 +11,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 use tracing_subscriber::fmt::MakeWriter;
+use windshare_activation::InstallChannel;
 
 thread_local! {
     static CAPTURED_LOGS: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
@@ -320,15 +321,24 @@ fn reordered_keys_and_crlf_records_load_cleanly() {
 #[test]
 fn local_dir_resolves_channel_scoped_file_storage() {
     let base = PathBuf::from("local-data");
-    let storage = Storage::from_local_dir(Some(base.clone()), "release");
+    for (channel, segment) in [
+        (InstallChannel::Development, "development"),
+        (InstallChannel::Release, "release"),
+    ] {
+        let storage = Storage::from_local_dir(Some(base.clone()), channel);
+        assert_eq!(
+            storage,
+            Storage::File(
+                base.join("windshare")
+                    .join("desktop")
+                    .join(segment)
+                    .join("supershare")
+            )
+        );
+    }
     assert_eq!(
-        storage,
-        Storage::File(
-            base.join("windshare")
-                .join("desktop")
-                .join("release")
-                .join("supershare")
-        )
+        Storage::local_install(),
+        Storage::from_local_dir(dirs::data_local_dir(), InstallChannel::current())
     );
 }
 
@@ -338,7 +348,7 @@ fn missing_local_dir_degrades_to_unavailable_with_warnings() {
     let activation = Activation::new(Plan::LongTerm, Payment::Kofi, now);
 
     let logs = capture_logs(|| {
-        let storage = Storage::from_local_dir(None, "release");
+        let storage = Storage::from_local_dir(None, InstallChannel::Release);
         assert_eq!(storage, Storage::Unavailable);
         assert_eq!(storage.load(now), None);
         storage.save(activation);

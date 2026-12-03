@@ -1,0 +1,62 @@
+use std::fmt;
+
+const DEVELOPMENT: &str = "development";
+const RELEASE: &str = "release";
+const INVALID_CHANNEL_MESSAGE: &str =
+    "WINDSHARE_INSTALL_CHANNEL must be \"development\" or \"release\" when set";
+
+/// Installation channel compiled into the desktop binaries, IPC scope, and Explorer shell.
+///
+/// Mirrors the `development | release` contract enforced by `desktop/install/identity.mjs`
+/// and `desktop/install/lifetime.ps1` so direct Cargo builds cannot diverge from packaged installs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstallChannel {
+    Development,
+    Release,
+}
+
+impl InstallChannel {
+    // Evaluate unconditionally at compile time so an empty or unknown
+    // WINDSHARE_INSTALL_CHANNEL fails every build target rather than baking
+    // inconsistent paths, IPC scopes, or COM CLSIDs into binaries.
+    const CURRENT: Self = match Self::from_env(option_env!("WINDSHARE_INSTALL_CHANNEL")) {
+        Ok(channel) => channel,
+        Err(message) => panic!("{}", message),
+    };
+
+    pub const fn current() -> Self {
+        Self::CURRENT
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Development => DEVELOPMENT,
+            Self::Release => RELEASE,
+        }
+    }
+
+    const fn from_env(raw: Option<&str>) -> Result<Self, &'static str> {
+        match raw {
+            None => Ok(Self::Development),
+            Some(value) => Self::parse(value),
+        }
+    }
+
+    const fn parse(raw: &str) -> Result<Self, &'static str> {
+        match raw.as_bytes() {
+            b"development" => Ok(Self::Development),
+            b"release" => Ok(Self::Release),
+            _ => Err(INVALID_CHANNEL_MESSAGE),
+        }
+    }
+}
+
+impl fmt::Display for InstallChannel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+#[path = "channel_tests.rs"]
+mod tests;

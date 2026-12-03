@@ -22,13 +22,16 @@ impl Scope {
     /// # Errors
     /// Returns a failure to identify the current logon session.
     pub fn current() -> anyhow::Result<Self> {
-        let channel = option_env!("WINDSHARE_INSTALL_CHANNEL").unwrap_or("development");
-        Self::named(channel)
+        Self::for_channel(crate::InstallChannel::current())
     }
 
-    pub(super) fn named(channel: &str) -> anyhow::Result<Self> {
+    pub(super) fn for_channel(channel: crate::InstallChannel) -> anyhow::Result<Self> {
+        Self::named(channel.as_str())
+    }
+
+    pub(super) fn named(namespace: &str) -> anyhow::Result<Self> {
         let sid = logon_sid()?;
-        let name = format!("WindShare.{channel}.{sid}");
+        let name = format!("WindShare.{namespace}.{sid}");
         Ok(Self {
             pipe: format!(r"\\.\pipe\{name}.owner"),
             mutex: format!(r"Local\{name}"),

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Activation, IntentId, Phase, Reply, Request};
+use crate::{Activation, InstallChannel, IntentId, Phase, Reply, Request};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -7,6 +7,16 @@ use std::{
 
 fn isolated_scope() -> Scope {
     Scope::named(&uuid::Uuid::new_v4().to_string()).unwrap()
+}
+
+#[test]
+fn channel_scopes_keep_development_and_release_isolated() {
+    let development = Scope::for_channel(InstallChannel::Development).unwrap();
+    let release = Scope::for_channel(InstallChannel::Release).unwrap();
+    assert_eq!(development.sid, release.sid);
+    assert_ne!(development.pipe, release.pipe);
+    assert!(development.pipe.contains(".development."));
+    assert!(release.pipe.contains(".release."));
 }
 
 #[test]
