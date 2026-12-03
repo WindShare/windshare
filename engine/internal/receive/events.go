@@ -19,6 +19,7 @@ type FailureCode uint8
 
 const (
 	FailureInvalidInput FailureCode = iota + 1
+	FailureCapabilityInvalid
 	FailureOutputContract
 	FailureOutputOperationAlreadyRunning
 	FailureOutputNeedsAttention

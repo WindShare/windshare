@@ -17,6 +17,26 @@ export function isRelayAccessDenied(error: unknown): boolean {
   return error instanceof RelayReceiverError && error.relayError?.code === RELAY_ERROR.accessDenied
 }
 
+/**
+ * Reports that every resolved relay rejected an unproven initial join at
+ * descriptor AEAD authentication. Once any descriptor authenticates during
+ * initial join, subsequent AEAD failures stay ordinary open/session errors.
+ */
+export class InitialDescriptorAuthenticationError extends Error {
+  constructor(cause: unknown) {
+    super('All relay endpoints rejected initial descriptor authentication', { cause })
+    this.name = 'InitialDescriptorAuthenticationError'
+  }
+}
+
+export function isDescriptorAuthenticationFailure(error: unknown): boolean {
+  if (error instanceof RelayEndpointFailure) return isDescriptorAuthenticationFailure(error.cause)
+  if (error instanceof AggregateError) {
+    return error.errors.length > 0 && error.errors.every(isDescriptorAuthenticationFailure)
+  }
+  return error instanceof SenderObjectError && error.kind === 'authentication'
+}
+
 export function isTerminalRecoveryFailure(error: unknown): boolean {
   if (error instanceof RelayEndpointFailure) return isTerminalRecoveryFailure(error.cause)
   if (error instanceof AggregateError) {

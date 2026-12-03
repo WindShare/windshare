@@ -1,18 +1,27 @@
 package receive
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/liveshare"
+	"github.com/windshare/windshare/core/senderobject"
+	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 func TestInvalidSelectionPreservesProgressWithoutOfferingSameRequestRetry(t *testing.T) {
@@ -475,3 +484,89 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 		}
 	})
 }
+
+func TestRetryAfterAuthenticatedOperationKeepsDescriptorAuthRetryable(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability, err := link.NewSenderAuthenticated(
+		bytes.Repeat([]byte{1}, link.ReadSecretBytes),
+		publicKey,
+		[]string{"https://relay.example"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shareIDRaw, err := base64.RawURLEncoding.Strict().DecodeString(capability.ShareID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptedDescriptor, err := senderobject.SealDescriptor(
+		capability.PKHash,
+		shareIDRaw,
+		bytes.Repeat([]byte{9}, sha256.Size),
+		privateKey,
+		bytes.Repeat([]byte{3}, senderobject.NonceBytes),
+		[]byte("descriptor"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capacity, err := liveshare.NewReceiveCapacity(liveshare.ReceiveCapacityLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, authority := recoveryTestPreparation(t)
+	attempts, prompts := 0, 0
+	request := Request{
+		Capability:   capability,
+		Connectivity: ConnectivityRelayOnly,
+		OnPause: func(_ context.Context, pause Pause) (RecoveryAction, error) {
+			prompts++
+			if !pause.Allows(RecoveryRetry) || !pause.Allows(RecoveryDiscard) ||
+				pause.Recovery.Reason != RecoveryTransferFailure {
+				t.Fatalf("prompt %d lost retryable recovery: %+v", prompts, pause)
+			}
+			if prompts == 1 {
+				return RecoveryRetry, nil
+			}
+			return RecoveryExit, nil
+		},
+	}
+	deps := Dependencies{
+		Capacity: capacity,
+		ReceiverDial: func(context.Context, relayv2.ReceiverConfig) (relayset.ReceiverConnection, error) {
+			return &corruptedDescriptorConnection{descriptor: corruptedDescriptor}, nil
+		},
+	}
+	completed := runOperation(t.Context(), request, deps, func(ctx context.Context, input preparedRequest, deps Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		attempts++
+		if attempts == 1 {
+			*retained = prepared
+			return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, nil)
+		}
+		return runAttempt(ctx, input, deps, retained)
+	})
+	var typed Failure
+	if attempts != 2 || prompts != 2 || authority.closes != 1 ||
+		completed.FailureClass != task.FailureNetwork ||
+		completed.Value.Recovery.Reason != RecoveryTransferFailure ||
+		!completed.Value.Recovery.Retryable() ||
+		errors.Is(completed.Err, relayset.ErrReceiverDescriptorAuthentication) ||
+		(errors.As(completed.Err, &typed) && typed.Code == FailureCapabilityInvalid) {
+		t.Fatalf("retry after auth completed=%+v typed=%+v attempts=%d prompts=%d closes=%d",
+			completed, typed, attempts, prompts, authority.closes)
+	}
+}
+
+type corruptedDescriptorConnection struct{ descriptor []byte }
+
+func (*corruptedDescriptorConnection) Endpoint() v2.RelayEndpoint { return v2.RelayEndpoint{} }
+func (c *corruptedDescriptorConnection) Descriptor() []byte       { return c.descriptor }
+func (*corruptedDescriptorConnection) Channel() protocolsession.FrameChannel {
+	panic("unauthenticated channel used")
+}
+func (*corruptedDescriptorConnection) Done() <-chan struct{} { return nil }
+func (*corruptedDescriptorConnection) Err() error            { return nil }
+func (*corruptedDescriptorConnection) Close() error          { return nil }

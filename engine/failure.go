@@ -225,6 +225,9 @@ func classifyDomainError(cause error) (Failure, bool) {
 // ErrReceiverUnavailable intentionally stays below transport errors so initial
 // join outages keep specific relay diagnostics (unavailability, RetryAfter,
 // route hints) instead of collapsing every network failure into not-found.
+// ErrReceiverDescriptorAuthentication is likewise omitted here: receive settles
+// FailureCapabilityInvalid atomically with FailureUsage/RecoveryInvalidRequest
+// on unproven initial joins, keeping class, recovery reason, and code aligned.
 func classifyRecoveryOutcome(cause error) (Failure, bool) {
 	switch {
 	case errors.Is(cause, relayset.ErrReceiverShareStopped):
@@ -536,6 +539,8 @@ func classifyReceiveCode(code receive.FailureCode) (FailureCode, bool) {
 	switch code {
 	case receive.FailureInvalidInput:
 		return FailureInvalidInput, true
+	case receive.FailureCapabilityInvalid:
+		return FailureCapabilityInvalid, true
 	case receive.FailureOutputContract, receive.FailureOutputOwnership:
 		return FailureOutputFailed, true
 	case receive.FailureOutputOperationAlreadyRunning:

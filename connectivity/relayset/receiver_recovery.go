@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/framechannel"
+	"github.com/windshare/windshare/core/liveshare"
 
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
@@ -28,6 +29,11 @@ var (
 	ErrReceiverWaitExpired  = errors.New("receiver connection waiting deadline expired")
 	ErrReceiverShareChanged = errors.New("receiver authenticated share descriptor changed")
 	ErrReceiverShareStopped = errors.New("all relay routes for the share are stopped")
+	// ErrReceiverDescriptorAuthentication reports that every resolved relay route
+	// rejected an unproven initial join at descriptor AEAD authentication. Once
+	// any descriptor has authenticated, subsequent failures remain per-endpoint
+	// ErrReceiverAuthentication errors.
+	ErrReceiverDescriptorAuthentication = errors.New("all relay routes failed initial descriptor authentication")
 )
 
 type ReceiverRecoveryPhase string
@@ -110,20 +116,31 @@ func NewReceiverRecovery(options ReceiverRecoveryOptions) (*ReceiverRecovery, er
 // Join has a finite default window. An explicit caller wait limit also selects
 // how long the caller wants to wait before any usable share has been observed.
 func (recovery *ReceiverRecovery) Join(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
-	window := recovery.options.InitialWait
+	return recovery.open(ctx, config, recovery.joinWindow(), ErrReceiverUnavailable, true)
+}
+
+// Rejoin opens a fresh session for a capability that already authenticated in an
+// earlier attempt (for example, after an interactive pause retry). It keeps
+// Join's finite wait window and expiry, while never blaming the capability when
+// relay descriptors later fail AEAD authentication.
+func (recovery *ReceiverRecovery) Rejoin(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
+	return recovery.open(ctx, config, recovery.joinWindow(), ErrReceiverUnavailable, false)
+}
+
+func (recovery *ReceiverRecovery) joinWindow() time.Duration {
 	if recovery.options.WaitTimeout > 0 {
-		window = recovery.options.WaitTimeout
+		return recovery.options.WaitTimeout
 	}
-	return recovery.open(ctx, config, window, ErrReceiverUnavailable)
+	return recovery.options.InitialWait
 }
 
 // Replace waits through temporary outages until success, terminal rejection, or
 // caller cancellation. The unchanged continuation owns the transfer and output.
 func (recovery *ReceiverRecovery) Replace(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
-	return recovery.open(ctx, config, recovery.options.WaitTimeout, ErrReceiverWaitExpired)
+	return recovery.open(ctx, config, recovery.options.WaitTimeout, ErrReceiverWaitExpired, false)
 }
 
-func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfig, window time.Duration, expiry error) (*Receiver, error) {
+func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfig, window time.Duration, expiry error, initial bool) (*Receiver, error) {
 	if ctx == nil {
 		return nil, errors.New("receiver recovery requires caller lifetime")
 	}
@@ -146,7 +163,7 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 		if waitCtx.Err() != nil || (window > 0 && !recovery.options.Clock.Now().Before(started.Add(window))) {
 			return nil, errors.Join(expiry, last)
 		}
-		set, err := recovery.joinOnce(ctx, waitCtx, &config)
+		set, err := recovery.joinOnce(ctx, waitCtx, &config, initial)
 		if err == nil {
 			return set, nil
 		}
@@ -154,7 +171,7 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if errors.Is(err, ErrReceiverShareStopped) {
+		if isShareWideJoinTerminal(err) {
 			return nil, err
 		}
 		if _, joined := errors.AsType[*ReceiverJoinFailure](err); !joined {
@@ -181,6 +198,10 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 	}
 }
 
+func isShareWideJoinTerminal(err error) bool {
+	return errors.Is(err, ErrReceiverShareStopped) || errors.Is(err, ErrReceiverDescriptorAuthentication)
+}
+
 func (recovery *ReceiverRecovery) joinWaitContext(ctx context.Context, window time.Duration) (context.Context, context.CancelFunc) {
 	if window > 0 {
 		return recovery.options.TimeoutContext(ctx, window)
@@ -188,17 +209,24 @@ func (recovery *ReceiverRecovery) joinWaitContext(ctx context.Context, window ti
 	return context.WithCancel(ctx)
 }
 
-func (recovery *ReceiverRecovery) joinOnce(ctx, waitCtx context.Context, config *ReceiverConfig) (*Receiver, error) {
+func (recovery *ReceiverRecovery) joinOnce(ctx, waitCtx context.Context, config *ReceiverConfig, initial bool) (*Receiver, error) {
 	// A successful session borrows the caller lifetime, never the waiting
 	// deadline. Failed candidates are joined before another one is created.
 	set, err := NewReceiver(ctx, *config)
 	if err != nil {
+		if initial && config.ResolveEndpoints == nil && !config.incompleteCandidates &&
+			recovery.allRelaysFailedDescriptorAuth(config.Receiver.Capability.Relays) {
+			return nil, errors.Join(ErrReceiverDescriptorAuthentication, err)
+		}
 		return nil, err
 	}
 	if _, _, err = set.WaitReady(waitCtx); err != nil {
 		set.Close()
 		if set.AllRelaysStopped() {
 			return nil, errors.Join(ErrReceiverShareStopped, err)
+		}
+		if initial && set.allRelaysFailedDescriptorAuth() {
+			return nil, errors.Join(ErrReceiverDescriptorAuthentication, err)
 		}
 		// Keep the first bounded expansion across recovery waves. Its omissions
 		// still matter when deciding whether every route rejected the share.
@@ -249,6 +277,23 @@ func (recovery *ReceiverRecovery) allRelaysStopped(candidates []string) bool {
 		}
 	}
 	return len(candidates) != 0 && recovery.terminal == nil
+}
+
+func (recovery *ReceiverRecovery) allRelaysFailedDescriptorAuth(candidates []string) bool {
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
+	// Once any descriptor authenticated under this capability, later AEAD
+	// failures prove relay corruption or drift rather than an invalid key.
+	if len(candidates) == 0 || recovery.descriptor != nil || recovery.terminal != nil {
+		return false
+	}
+	for _, endpoint := range candidates {
+		route := recovery.routes[endpoint]
+		if route == nil || !errors.Is(route.disabled, liveshare.ErrDescriptorAuthentication) {
+			return false
+		}
+	}
+	return true
 }
 
 func (recovery *ReceiverRecovery) validateDescriptor(object []byte) error {

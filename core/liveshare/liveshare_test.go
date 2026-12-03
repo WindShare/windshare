@@ -110,6 +110,33 @@ func TestPrepareReceiverRejectsSuite01(t *testing.T) {
 	}
 }
 
+// Nothing public commits to the read secret, so a mistyped separate key passes
+// link parsing and first fails when the descriptor does not authenticate.
+func TestPrepareReceiverReportsDescriptorAuthenticationFailure(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "file.bin"), []byte("live content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sender, err := PrepareSender(context.Background(), SenderConfig{CatalogBudget: testCatalogBudget(), CacheBudget: testCacheBudget(),
+		RevisionCapacity: newTestRevisionCapacity(t),
+		Source:           testFileSource([]string{root}), Relays: []string{"ws://127.0.0.1:8484"}, ChunkSize: catalog.MinChunkSize,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	descriptor := sender.Registration().Descriptor
+	mistyped := sender.Capability()
+	mistyped.ReadSecret[0] ^= 0xff
+	if _, err := PrepareReceiver(ReceiverConfig{Capacity: testReceiveCapacity(t), Capability: mistyped, DescriptorObject: descriptor}); !errors.Is(err, ErrDescriptorAuthentication) {
+		t.Fatalf("mistyped read secret error = %v, want ErrDescriptorAuthentication", err)
+	}
+	// A structurally invalid relay object is not a ciphertext authentication failure.
+	if _, err := PrepareReceiver(ReceiverConfig{Capacity: testReceiveCapacity(t), Capability: sender.Capability(), DescriptorObject: []byte{1}}); err == nil || errors.Is(err, ErrDescriptorAuthentication) {
+		t.Fatalf("malformed descriptor error = %v, want a non-auth failure", err)
+	}
+}
+
 func TestLiveShareFacadeTransfersProgressiveDirectoryToDurableOutput(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "tree")
 	if err := os.MkdirAll(filepath.Join(root, "nested"), 0o700); err != nil {

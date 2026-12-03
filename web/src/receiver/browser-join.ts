@@ -10,6 +10,7 @@ import type { RelayCandidateSource } from './relay-selection/candidates'
 import { runInitialJoin, type InitialJoinOptions } from './initial-join'
 import type { InitialJoinAttempt } from './connection-attempt/initial'
 import { emitRelayDelivery, emitRelayHeartbeat, observeRecovery } from './recovery-observation'
+import { InitialDescriptorAuthenticationError, isDescriptorAuthenticationFailure } from './recovery-failure'
 
 export interface BrowserRelayJoin extends ProtocolGenerationCore {
   readonly descriptor: ShareDescriptor
@@ -24,6 +25,7 @@ export function joinBrowserRelays(
   options: InitialJoinOptions = {},
 ): Promise<BrowserRelayJoin> {
   const relayRecovery = new RelayRecovery(relayBases, options.clock)
+  let descriptorAuthenticated = false
   return runInitialJoin({
     ...options, signal, close, relayRecovery,
     observe: observation => {
@@ -33,6 +35,13 @@ export function joinBrowserRelays(
     connect: attempt => relayRecovery.race(attempt.signal,
       (relayBase, relaySignal) => connect(relayBase, relaySignal, attempt), close,
       { explicit: attempt.explicitRetry }),
+  }).catch((error: unknown) => {
+    // Only promote all-relay descriptor AEAD failure while the capability is
+    // still unproven; an earlier wave opening a descriptor proves the key.
+    if (!descriptorAuthenticated && isDescriptorAuthenticationFailure(error)) {
+      throw new InitialDescriptorAuthenticationError(error)
+    }
+    throw error
   })
 
   async function connect(relayBase: string, attemptSignal: AbortSignal, attempt: InitialJoinAttempt): Promise<BrowserRelayJoin> {
@@ -57,6 +66,7 @@ export function joinBrowserRelays(
             correlation: session === undefined ? {} : { protocolSessionId: session.protocolSessionIdentity },
           }),
         })
+        descriptorAuthenticated = true
         attemptSignal.throwIfAborted()
         const untrack = attempt.trackHandshake(relayBase, relay.channel, attemptSignal)
         try {

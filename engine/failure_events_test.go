@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/core/session"
@@ -71,6 +72,7 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 		{"receive local unknown", receive.Failure{Local: receive.LocalOwnedObjectUnknown}, FailureOwnedObjectUnknown},
 		{"receive local collision", receive.Failure{Local: receive.LocalDestinationCollision}, FailureDestinationCollision},
 		{"receive code", receive.Failure{Code: receive.FailureOutputOperationAlreadyRunning}, FailureOutputOperationAlreadyRunning},
+		{"receive capability invalid", receive.Failure{Code: receive.FailureCapabilityInvalid}, FailureCapabilityInvalid},
 		{"receive wrapped", receive.Failure{Cause: context.DeadlineExceeded}, FailureDeadline},
 		{"sealed output", sealedOutput, FailureCheckpointFailed},
 		{"sealed close without fault", sealedCloseNoFault, FailureOutputFailed},
@@ -98,6 +100,7 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 		{"receiver unavailable", relayset.ErrReceiverUnavailable, FailureRelayNotFound},
 		{"share stopped", relayset.ErrReceiverShareStopped, FailureShareStopped},
 		{"receiver auth", relayset.ErrReceiverAuthentication, FailureSessionFailed},
+		{"per-endpoint descriptor auth stays session failed", errors.Join(relayset.ErrReceiverAuthentication, liveshare.ErrDescriptorAuthentication), FailureSessionFailed},
 		{"relay protocol", relayv2.ErrProtocol, FailureRelayUnavailable},
 		{"webrtc closed", wsrtc.ErrChannelClosed, FailureDirectUnavailable},
 		{"output busy", output.ErrBusy, FailureOutputBusy},
@@ -197,6 +200,19 @@ func TestDescribeFailurePrecedenceAndFallthrough(t *testing.T) {
 			err:      errors.Join(context.Canceled, &relayv2.SocketError{}),
 			wantCode: FailureRelayUnavailable,
 		},
+		{
+			// A per-endpoint descriptor auth failure plus an unreachable extra
+			// relay keeps the outage as the final verdict (relay_unavailable).
+			name: "descriptor auth does not hide a concurrent relay outage",
+			err: errors.Join(
+				relayset.ErrReceiverUnavailable,
+				errors.Join(
+					errors.Join(relayset.ErrReceiverAuthentication, liveshare.ErrDescriptorAuthentication),
+					&relayv2.WebSocketDialError{},
+				),
+			),
+			wantCode: FailureRelayUnavailable,
+		},
 	}
 
 	for _, tc := range cases {
@@ -271,6 +287,15 @@ func TestDescribeFailureProjectsSessionReplacementCauseWithSafetyGuards(t *testi
 				ReplacementCause: receive.Failure{Code: receive.FailurePeerNegotiation},
 			},
 			wantCode:  FailureDirectUnavailable,
+			wantFault: sessionTransport,
+		},
+		{
+			name: "replacement descriptor auth stays session failed rather than invalid capability",
+			failure: receive.Failure{
+				Fault:            sessionTransport,
+				ReplacementCause: errors.Join(relayset.ErrReceiverAuthentication, liveshare.ErrDescriptorAuthentication),
+			},
+			wantCode:  FailureSessionFailed,
 			wantFault: sessionTransport,
 		},
 		{

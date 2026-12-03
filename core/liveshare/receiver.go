@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/internal/keyderiv"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/observationstream"
+	"github.com/windshare/windshare/core/senderobject"
 	"github.com/windshare/windshare/core/session/catalogflow"
 	"github.com/windshare/windshare/core/session/contentflow"
 
@@ -24,6 +25,13 @@ import (
 )
 
 var errReceiverClosed = errors.New("live share receiver is closed")
+
+// ErrDescriptorAuthentication reports that the descriptor object failed AEAD
+// authentication under the key derived from the capability's read secret.
+// PrepareReceiver is stateless, so callers with session-lifecycle context
+// decide whether this reflects an unproven mistyped key or a corrupted relay
+// descriptor on an already-authenticated share.
+var ErrDescriptorAuthentication = errors.New("live share descriptor failed authentication")
 
 type ReceiverConfig struct {
 	Capacity                          *ReceiveCapacity
@@ -70,6 +78,9 @@ func PrepareReceiver(config ReceiverConfig) (*PreparedReceiver, error) {
 		config.DescriptorObject, capability.PKHash, shareIDRaw, descriptorKey,
 	)
 	clear(descriptorKey)
+	if errors.Is(err, senderobject.ErrAuth) {
+		return nil, errors.Join(ErrDescriptorAuthentication, err)
+	}
 	if err != nil {
 		return nil, err
 	}

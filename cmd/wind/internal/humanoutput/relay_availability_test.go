@@ -24,7 +24,7 @@ func TestDefaultRelayOutputDistinguishesJoinAvailabilityAndShowsRecovery(t *test
 		harness.renderer.RenderRelayRecovery(engine.RelayRecovery{
 			Origin: origin, Attempt: 70, State: state,
 			Generation: 2, Slow: true, Resume: true, NextDelay: time.Second,
-		})
+		}, true)
 	}
 	output := harness.buffer.String()
 	for _, expected := range []string{"before publishing the link", "1 of 2 relays", "Healthy direct transfers can continue", "all relays need attention", "retrying automatically", "Relay connection restored: relay.example:443"} {

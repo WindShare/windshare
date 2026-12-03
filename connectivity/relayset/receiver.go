@@ -200,6 +200,11 @@ func (receiver *Receiver) AllRelaysStopped() bool {
 	return !incomplete && receiver.config.recovery.allRelaysStopped(candidates)
 }
 
+func (receiver *Receiver) allRelaysFailedDescriptorAuth() bool {
+	candidates, incomplete := receiver.candidateSnapshot()
+	return !incomplete && receiver.config.recovery.allRelaysFailedDescriptorAuth(candidates)
+}
+
 func (receiver *Receiver) Close() {
 	if receiver == nil {
 		return

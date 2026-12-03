@@ -220,7 +220,7 @@ func (runtime *commandRuntime) ObserveEngine(obs engine.Observation) {
 	case engine.RelayConnected:
 		runtime.human.RenderRelayConnected(isShare)
 	case engine.RelayRecovery:
-		runtime.human.RenderRelayRecovery(value)
+		runtime.human.RenderRelayRecovery(value, isShare)
 	case engine.SourceOmissions:
 		runtime.human.RenderSourceOmissions(value.Summary)
 	case engine.ContentPathSelected:
