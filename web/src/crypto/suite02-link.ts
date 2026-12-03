@@ -69,26 +69,30 @@ export async function decodeSuite02CapabilityKey(
   runtime: CryptoRuntime = defaultCryptoRuntime(),
 ): Promise<Suite02CapabilityKey> {
   const raw = decodeBase64Url(encoded)
-  if (
-    encoded.length !== SUITE02_KEY_CHARACTERS ||
-    raw?.byteLength !== SUITE02_KEY_BYTES ||
-    raw[0] !== SUITE02
-  ) {
-    throw new CryptoError(
-      'malformed-key',
-      'Suite-02 capability key must be 44 canonical unpadded base64url characters',
-    )
+  try {
+    if (
+      encoded.length !== SUITE02_KEY_CHARACTERS ||
+      raw?.byteLength !== SUITE02_KEY_BYTES ||
+      raw[0] !== SUITE02
+    ) {
+      throw new CryptoError(
+        'malformed-key',
+        'Suite-02 capability key must be 44 canonical unpadded base64url characters',
+      )
+    }
+    const readSecret = raw.slice(1, 1 + SUITE02_READ_SECRET_BYTES)
+    const pkHash = raw.slice(1 + SUITE02_READ_SECRET_BYTES)
+    const share = await shareIdentity(pkHash, runtime)
+    return Object.freeze({
+      suite: SUITE02,
+      readSecret,
+      pkHash,
+      shareIdRaw: share.raw,
+      shareId: share.text,
+    })
+  } finally {
+    raw?.fill(0)
   }
-  const readSecret = raw.slice(1, 1 + SUITE02_READ_SECRET_BYTES)
-  const pkHash = raw.slice(1 + SUITE02_READ_SECRET_BYTES)
-  const share = await shareIdentity(pkHash, runtime)
-  return Object.freeze({
-    suite: SUITE02,
-    readSecret,
-    pkHash,
-    shareIdRaw: share.raw,
-    shareId: share.text,
-  })
 }
 
 export async function encodeSuite02CapabilityKey(
@@ -129,6 +133,60 @@ export function capabilityNodeAliases(url: URL): readonly string[] {
     throw new CryptoError('malformed-link', 'Invalid relay hints')
   }
   return Object.freeze(aliases)
+}
+
+function isValidSuite02ShareIdSegment(segment: string): boolean {
+  return (
+    segment.length === SUITE02_SHARE_ID_CHARACTERS &&
+    decodeBase64Url(segment)?.byteLength === SUITE02_SHARE_ID_BYTES
+  )
+}
+
+function safeDecodePathSegment(rawSegment: string): string {
+  try {
+    return decodeURIComponent(rawSegment)
+  } catch {
+    return ''
+  }
+}
+
+function resolveBareKeyPathname(pathname: string, shareId: string): string {
+  const hasTrailingSlash = pathname.endsWith('/')
+  let trimmed = pathname
+  while (trimmed.endsWith('/')) trimmed = trimmed.slice(0, -1)
+  const segment = safeDecodePathSegment(trimmed.slice(trimmed.lastIndexOf('/') + 1))
+  // Keep an already-present matching shareId (split-key bare link) and do not
+  // silently replace a different explicit bare-link shareId with another share.
+  if (segment === shareId || (!hasTrailingSlash && isValidSuite02ShareIdSegment(segment))) {
+    return pathname
+  }
+  return `${trimmed}/${shareId}`
+}
+
+/**
+ * Expand a bare Suite-02 capability key against `pageUrl` into a canonical share URL
+ * without exposing `readSecret`. Preserves subpath prefixes, `?r=`/`?n=` hints, and
+ * any explicit bare-link `/<shareId>` segment already present on `pageUrl`.
+ */
+export async function buildSuite02BareKeyUrl(
+  bareKeyInput: string,
+  pageUrl: string,
+  runtime: CryptoRuntime = defaultCryptoRuntime(),
+): Promise<string> {
+  const trimmed = bareKeyInput.trim()
+  // A copied leading '#' is an input convenience, not part of the key format.
+  const normalizedKey = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed
+  const capability = await decodeSuite02CapabilityKey(normalizedKey, runtime)
+  let shareId: string
+  try {
+    shareId = capability.shareId
+  } finally {
+    capability.readSecret.fill(0)
+  }
+  const resolved = new URL(pageUrl)
+  resolved.pathname = resolveBareKeyPathname(resolved.pathname, shareId)
+  resolved.hash = normalizedKey
+  return resolved.href
 }
 
 export async function parseSuite02CapabilityLink(

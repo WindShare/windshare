@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import { DocumentOwner, type DocumentRuntime } from '../../src/document/owner'
 
 function deferred<T>() {
@@ -104,7 +105,12 @@ describe('document runtime ownership', () => {
     })
     expect(load).not.toHaveBeenCalled()
     expect(acceptDiagnostics).not.toHaveBeenCalled()
-    expect(events).toContainEqual(expect.objectContaining({ attempt: 0, intentId: 1, transition: 'handoff' }))
+    expect(events).toContainEqual(expect.objectContaining({
+      attempt: 0,
+      intentId: 1,
+      transition: 'handoff',
+      handoffResolution: 'direct-url',
+    }))
     expect(JSON.stringify(events)).not.toContain('secret-fragment')
 
     // Cross-origin links submitted from the portal still gate cleanly with copy-only handoff.
@@ -121,5 +127,81 @@ describe('document runtime ownership', () => {
     expect(owner.getSnapshot().view).toBe('portal')
     expect(owner.getSnapshot().handoff).toBeNull()
     await owner.dispose()
+  })
+
+  it('derives canonical shareId URLs for bare keys in restricted in-app browsers and drops stale async resolutions', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(11), new Uint8Array(16).fill(22))
+    const browser = { app: 'wechat', platform: 'ios' } as const
+    const load = vi.fn(() => Promise.resolve(() => runtime()))
+    const prepareHandoffUrl = vi.fn((url: string) => url.startsWith('https://receiver.test/'))
+    const events: unknown[] = []
+    const owner = new DocumentOwner({
+      pageUrl: 'https://receiver.test/?n=cn1',
+      inAppBrowser: browser,
+      prepareHandoffUrl,
+      load,
+      acceptDiagnostics: vi.fn(),
+      record: event => events.push(event),
+    })
+
+    owner.submitKey(`#${key.encoded}`)
+    const expectedUrl = `https://receiver.test/${key.shareId}?n=cn1#${key.encoded}`
+    await vi.waitFor(() => expect(owner.getSnapshot().handoff?.shareUrl).toBe(expectedUrl))
+    expect(owner.getSnapshot()).toMatchObject({
+      view: 'open-in-browser',
+      runtime: null,
+      handoff: { browser, shareUrl: expectedUrl, canUseMenuHandoff: true },
+    })
+    expect(prepareHandoffUrl).toHaveBeenCalledWith(expectedUrl)
+    expect(events).toContainEqual(expect.objectContaining({
+      transition: 'handoff',
+      handoffResolution: 'canonical-bare-key',
+    }))
+    expect(JSON.stringify(events)).not.toContain(key.encoded)
+    expect(load).not.toHaveBeenCalled()
+
+    // Malformed bare input still falls back to handoff instead of silently disappearing.
+    owner.submitKey('not-a-valid-key')
+    await vi.waitFor(() => expect(owner.getSnapshot().handoff?.shareUrl).toBe('https://receiver.test/?n=cn1#not-a-valid-key'))
+    expect(events).toContainEqual(expect.objectContaining({
+      transition: 'handoff',
+      handoffResolution: 'fallback-bare-key',
+    }))
+    await owner.dispose()
+
+    // A stale bare-key resolution superseded by clearing location or disposing must not commit.
+    const pendingBare = deferred<string>()
+    const prepareStale = vi.fn(() => true)
+    const guarded = new DocumentOwner({
+      pageUrl: 'https://receiver.test/',
+      inAppBrowser: browser,
+      prepareHandoffUrl: prepareStale,
+      buildBareKeyHandoffUrl: () => pendingBare.promise,
+      load,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+    guarded.submitKey(key.encoded)
+    guarded.openLocation({ capabilityInput: null, pageUrl: 'https://receiver.test/' })
+    pendingBare.resolve(`https://receiver.test/${key.shareId}#${key.encoded}`)
+    for (let turn = 0; turn < 6; turn++) await Promise.resolve()
+    expect(guarded.getSnapshot().view).toBe('portal')
+    expect(prepareStale).not.toHaveBeenCalled()
+
+    const pendingBeforeDispose = deferred<string>()
+    const disposedOwner = new DocumentOwner({
+      pageUrl: 'https://receiver.test/',
+      inAppBrowser: browser,
+      prepareHandoffUrl: prepareStale,
+      buildBareKeyHandoffUrl: () => pendingBeforeDispose.promise,
+      load,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+    disposedOwner.submitKey(key.encoded)
+    await disposedOwner.dispose()
+    pendingBeforeDispose.resolve(`https://receiver.test/${key.shareId}#${key.encoded}`)
+    for (let turn = 0; turn < 6; turn++) await Promise.resolve()
+    expect(prepareStale).not.toHaveBeenCalled()
   })
 })

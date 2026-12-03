@@ -34,7 +34,12 @@ const owner = new DocumentOwner({
   record: event => {
     performance.mark(`windshare:startup:${event.attempt}:${event.transition}`)
     if (event.transition === 'handoff' && inAppBrowser !== null) {
-      console.info({ event: 'in_app_browser_handoff', app: inAppBrowser.app, platform: inAppBrowser.platform })
+      console.info({
+        event: 'in_app_browser_handoff',
+        app: inAppBrowser.app,
+        platform: inAppBrowser.platform,
+        ...(event.handoffResolution === undefined ? {} : { resolution: event.handoffResolution }),
+      })
     }
     if (event.transition === 'failed') console.error({ event: 'document_runtime', ...event })
   },

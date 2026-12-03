@@ -1,6 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
+import { capabilityFromInput } from '../../src/application/browser-share/capability-input'
+import { CryptoError } from '../../src/crypto/errors'
+import {
+  encodeSuite02CapabilityKey,
+  parseSuite02CapabilityLink,
+} from '../../src/crypto/suite02-link'
 import {
   detectInAppBrowser,
+  parseDirectShareHandoffUrl,
+  resolveBareKeyShareHandoff,
   resolveShareHandoffUrl,
   syncHandoffLocation,
 } from '../../src/document/in-app-browser'
@@ -77,32 +85,146 @@ describe('in-app browser detection and handoff URLs', () => {
     expect(detectInAppBrowser(userAgent)).toBeNull()
   })
 
-  it('preserves full http(s) share links and expands bare capability keys against pageUrl', () => {
+  it('passes full http(s) share links through synchronously without parsing non-http schemes as direct URLs', async () => {
     const pageUrl = 'https://windshare.test/?r=https%3A%2F%2Frelay.test'
     const fullLink = 'https://other.test/s/abc?r=https%3A%2F%2Fr1.test#secret-key'
-    expect(resolveShareHandoffUrl(fullLink, pageUrl)).toBe(fullLink)
-    expect(resolveShareHandoffUrl('  secret-key  ', pageUrl)).toBe(`${pageUrl}#secret-key`)
-    expect(resolveShareHandoffUrl('#secret-key', pageUrl)).toBe(`${pageUrl}#secret-key`)
+    const builder = vi.fn(async () => 'https://unexpected.invalid/')
+
+    expect(parseDirectShareHandoffUrl(`  ${fullLink}  `)).toBe(fullLink)
+    expect(parseDirectShareHandoffUrl('javascript:alert(1)')).toBeNull()
+    expect(parseDirectShareHandoffUrl('ftp://files.test/share#key')).toBeNull()
+    expect(parseDirectShareHandoffUrl('bare-key')).toBeNull()
+
+    expect(await resolveShareHandoffUrl(fullLink, pageUrl, builder)).toBe(fullLink)
+    expect(builder).not.toHaveBeenCalled()
   })
 
-  it('syncs same-origin share URLs into location while rejecting cross-origin mutation', () => {
+  it('expands bare Suite-02 capability keys into canonical share URLs accepted by external browsers', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(7), new Uint8Array(16).fill(9))
+    const cases = [
+      {
+        label: 'root path',
+        pageUrl: 'https://windshare.test/',
+        input: `  ${key.encoded}  `,
+        expected: `https://windshare.test/${key.shareId}#${key.encoded}`,
+      },
+      {
+        label: 'root path with leading # and relay hint',
+        pageUrl: 'https://windshare.test/?r=https%3A%2F%2Frelay.test',
+        input: ` # ${key.encoded} `,
+        expected: `https://windshare.test/${key.shareId}?r=https%3A%2F%2Frelay.test#${key.encoded}`,
+      },
+      {
+        label: 'root path with node alias hint and copied BOM/space',
+        pageUrl: 'https://windshare.test/?n=cn1',
+        input: `\ufeff${key.encoded}\u3000`,
+        expected: `https://windshare.test/${key.shareId}?n=cn1#${key.encoded}`,
+      },
+      {
+        label: 'subpath deployment with trailing slash',
+        pageUrl: 'https://windshare.test/app/',
+        input: key.encoded,
+        expected: `https://windshare.test/app/${key.shareId}#${key.encoded}`,
+      },
+      {
+        label: 'subpath deployment without trailing slash',
+        pageUrl: 'https://windshare.test/app',
+        input: key.encoded,
+        expected: `https://windshare.test/app/${key.shareId}#${key.encoded}`,
+      },
+      {
+        label: '16-char subpath directory with trailing slash',
+        pageUrl: 'https://windshare.test/my-windshare-app/',
+        input: key.encoded,
+        expected: `https://windshare.test/my-windshare-app/${key.shareId}#${key.encoded}`,
+      },
+      {
+        label: 'existing split-key bare link with matching shareId',
+        pageUrl: `https://windshare.test/${key.shareId}?n=cn1`,
+        input: key.encoded,
+        expected: `https://windshare.test/${key.shareId}?n=cn1#${key.encoded}`,
+      },
+      {
+        label: 'existing subpath split-key bare link with matching shareId',
+        pageUrl: `https://windshare.test/app/${key.shareId}?r=https%3A%2F%2Frelay.test`,
+        input: key.encoded,
+        expected: `https://windshare.test/app/${key.shareId}?r=https%3A%2F%2Frelay.test#${key.encoded}`,
+      },
+      {
+        label: 'existing matching shareId with trailing slash',
+        pageUrl: `https://windshare.test/${key.shareId}/?n=cn1`,
+        input: key.encoded,
+        expected: `https://windshare.test/${key.shareId}/?n=cn1#${key.encoded}`,
+      },
+    ]
+
+    for (const item of cases) {
+      const resolved = await resolveBareKeyShareHandoff(item.input, item.pageUrl)
+      expect(resolved, item.label).toEqual({
+        shareUrl: item.expected,
+        resolution: 'canonical-bare-key',
+      })
+      const externalParsed = await capabilityFromInput(resolved.shareUrl, resolved.shareUrl)
+      const normalParsed = await capabilityFromInput(item.input, item.pageUrl)
+      expect(externalParsed, item.label).toEqual(normalParsed)
+    }
+  })
+
+  it('preserves an explicit mismatched bare-link shareId rather than silently substituting shares', async () => {
+    const shareA = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(1), new Uint8Array(16).fill(2))
+    const shareB = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(3), new Uint8Array(16).fill(4))
+    const bareLinkA = `https://windshare.test/${shareA.shareId}?n=cn1`
+
+    const resolved = await resolveBareKeyShareHandoff(shareB.encoded, bareLinkA)
+    expect(resolved).toEqual({
+      shareUrl: `${bareLinkA}#${shareB.encoded}`,
+      resolution: 'canonical-bare-key',
+    })
+    await expect(parseSuite02CapabilityLink(resolved.shareUrl)).rejects.toMatchObject({
+      code: 'malformed-share-id',
+    })
+  })
+
+  it('falls back cleanly on malformed keys or unavailable WebCrypto so external browser reports the error', async () => {
+    const pageUrl = 'https://windshare.test/?r=https%3A%2F%2Frelay.test'
+    expect(await resolveBareKeyShareHandoff('  malformed-key  ', pageUrl)).toEqual({
+      shareUrl: `${pageUrl}#malformed-key`,
+      resolution: 'fallback-bare-key',
+    })
+    expect(await resolveBareKeyShareHandoff('#malformed-key', pageUrl)).toEqual({
+      shareUrl: `${pageUrl}#malformed-key`,
+      resolution: 'fallback-bare-key',
+    })
+
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(5), new Uint8Array(16).fill(6))
+    const splitBareUrl = `http://192.168.1.10:8484/${key.shareId}`
+    const unavailableCrypto = vi.fn(async () => {
+      throw new CryptoError('webcrypto-unavailable', 'WebCrypto is not available')
+    })
+    expect(await resolveBareKeyShareHandoff(key.encoded, splitBareUrl, unavailableCrypto)).toEqual({
+      shareUrl: `${splitBareUrl}#${key.encoded}`,
+      resolution: 'fallback-bare-key',
+    })
+  })
+
+  it('syncs same-origin share URLs (including derived shareId paths) into location while rejecting cross-origin mutation', () => {
     const location = { href: 'https://windshare.test/' }
     const replaceState = vi.fn((_state: unknown, _unused: string, url: string | URL | null | undefined) => {
       location.href = String(url)
     })
     const port = { location, history: { state: { keep: 1 }, replaceState } } as unknown as Window
 
-    expect(syncHandoffLocation(port, 'https://windshare.test/#same-origin')).toBe(true)
-    expect(location.href).toBe('https://windshare.test/#same-origin')
+    expect(syncHandoffLocation(port, 'https://windshare.test/AbCdEfGhIjKlMnOp#same-origin')).toBe(true)
+    expect(location.href).toBe('https://windshare.test/AbCdEfGhIjKlMnOp#same-origin')
     expect(replaceState).toHaveBeenCalledTimes(1)
 
     // Already matching location needs no redundant history mutation.
-    expect(syncHandoffLocation(port, 'https://windshare.test/#same-origin')).toBe(true)
+    expect(syncHandoffLocation(port, 'https://windshare.test/AbCdEfGhIjKlMnOp#same-origin')).toBe(true)
     expect(replaceState).toHaveBeenCalledTimes(1)
 
     // Cross-origin URLs cannot use the host menu and must not touch history.
-    expect(syncHandoffLocation(port, 'https://other-relay.test/#cross-origin')).toBe(false)
-    expect(location.href).toBe('https://windshare.test/#same-origin')
+    expect(syncHandoffLocation(port, 'https://other-relay.test/AbCdEfGhIjKlMnOp#cross-origin')).toBe(false)
+    expect(location.href).toBe('https://windshare.test/AbCdEfGhIjKlMnOp#same-origin')
     expect(replaceState).toHaveBeenCalledTimes(1)
   })
 })

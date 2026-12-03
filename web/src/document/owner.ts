@@ -1,9 +1,12 @@
 import type { ComponentType } from 'react'
 import type { CapturedLocation } from '../ui/capability/location'
 import {
-  resolveShareHandoffUrl,
+  parseDirectShareHandoffUrl,
+  resolveBareKeyShareHandoff,
+  type BareKeyHandoffUrlBuilder,
   type ExternalBrowserHandoff,
   type InAppBrowser,
+  type ShareHandoffResolutionKind,
 } from './in-app-browser'
 
 export interface DocumentRuntime {
@@ -42,9 +45,16 @@ export interface DocumentOwnerOptions {
   readonly pageUrl: string
   readonly inAppBrowser?: InAppBrowser | null
   readonly prepareHandoffUrl?: (shareUrl: string) => boolean
+  readonly buildBareKeyHandoffUrl?: BareKeyHandoffUrlBuilder
   readonly load: () => Promise<() => DocumentRuntime>
   readonly acceptDiagnostics: (location: CapturedLocation) => void
-  readonly record: (event: Readonly<{ attempt: number; intentId: number | null; transition: 'handoff' | 'loading' | 'ready' | 'failed' | 'disposed'; error?: unknown }>) => void
+  readonly record: (event: Readonly<{
+    attempt: number
+    intentId: number | null
+    transition: 'handoff' | 'loading' | 'ready' | 'failed' | 'disposed'
+    handoffResolution?: ShareHandoffResolutionKind
+    error?: unknown
+  }>) => void
 }
 
 function sameHandoff(a: ExternalBrowserHandoff | null, b: ExternalBrowserHandoff | null): boolean {
@@ -63,6 +73,7 @@ export class DocumentOwner {
   #state: RuntimeState = { kind: 'unloaded' }
   #attempt = 0
   #intentId = 0
+  #pendingHandoffId: number | null = null
   #downloadsOpen = false
   #snapshot: DocumentSnapshot = Object.freeze({
     view: 'portal', loading: false, failed: false, downloadsOpen: false, runtime: null, handoff: null,
@@ -114,6 +125,7 @@ export class DocumentOwner {
   async dispose(): Promise<void> {
     const previous = this.#state
     if (previous.kind === 'disposed') return
+    this.#pendingHandoffId = null
     this.#state = { kind: 'disposed' }
     this.#listeners.clear()
     this.#record('disposed', null)
@@ -125,15 +137,56 @@ export class DocumentOwner {
 
   #openInAppHandoff(browser: InAppBrowser, location: CapturedLocation): void {
     if (location.capabilityInput === null) {
+      // Cancel any in-flight bare-key derivation without advancing the share intent counter.
+      this.#pendingHandoffId = null
       if (this.#state.kind === 'handoff') {
         this.#state = { kind: 'unloaded' }
         this.#publish()
       }
       return
     }
-    const previous = this.#state
     const intent = Object.freeze({ id: ++this.#intentId, location })
-    const shareUrl = resolveShareHandoffUrl(location.capabilityInput, location.pageUrl)
+    const directUrl = parseDirectShareHandoffUrl(location.capabilityInput)
+    if (directUrl !== null) {
+      this.#pendingHandoffId = null
+      this.#commitInAppHandoff(browser, intent, directUrl, 'direct-url')
+      return
+    }
+    // Keep full share-link opens synchronous (zero initial portal flash) and only
+    // derive `/<shareId>` asynchronously when a bare key is submitted from ReceiveForm.
+    this.#pendingHandoffId = intent.id
+    void this.#resolveBareKeyHandoff(browser, intent, location.capabilityInput, location.pageUrl)
+  }
+
+  async #resolveBareKeyHandoff(
+    browser: InAppBrowser,
+    intent: OpenIntent,
+    capabilityInput: string,
+    pageUrl: string,
+  ): Promise<void> {
+    try {
+      const resolved = await resolveBareKeyShareHandoff(
+        capabilityInput,
+        pageUrl,
+        this.#options.buildBareKeyHandoffUrl,
+      )
+      if (this.#state.kind === 'disposed' || this.#pendingHandoffId !== intent.id) return
+      this.#pendingHandoffId = null
+      this.#commitInAppHandoff(browser, intent, resolved.shareUrl, resolved.resolution)
+    } catch (error: unknown) {
+      if (this.#state.kind === 'disposed' || this.#pendingHandoffId !== intent.id) return
+      this.#pendingHandoffId = null
+      this.#record('failed', intent, error)
+    }
+  }
+
+  #commitInAppHandoff(
+    browser: InAppBrowser,
+    intent: OpenIntent,
+    shareUrl: string,
+    resolution: ShareHandoffResolutionKind,
+  ): void {
+    const previous = this.#state
     const canUseMenuHandoff = this.#options.prepareHandoffUrl?.(shareUrl) ?? false
     const handoff: ExternalBrowserHandoff = Object.freeze({ browser, shareUrl, canUseMenuHandoff })
     this.#downloadsOpen = false
@@ -142,7 +195,7 @@ export class DocumentOwner {
       previous.stop()
       void previous.runtime.dispose().catch(() => undefined)
     }
-    this.#record('handoff', intent)
+    this.#record('handoff', intent, undefined, resolution)
     this.#publish()
   }
 
@@ -183,8 +236,21 @@ export class DocumentOwner {
     this.#publish()
   }
 
-  #record(transition: Parameters<DocumentOwnerOptions['record']>[0]['transition'], intent: OpenIntent | null, error?: unknown): void {
-    try { this.#options.record({ attempt: this.#attempt, intentId: intent?.id ?? null, transition, ...(error === undefined ? {} : { error }) }) } catch {
+  #record(
+    transition: Parameters<DocumentOwnerOptions['record']>[0]['transition'],
+    intent: OpenIntent | null,
+    error?: unknown,
+    handoffResolution?: ShareHandoffResolutionKind,
+  ): void {
+    try {
+      this.#options.record({
+        attempt: this.#attempt,
+        intentId: intent?.id ?? null,
+        transition,
+        ...(handoffResolution === undefined ? {} : { handoffResolution }),
+        ...(error === undefined ? {} : { error }),
+      })
+    } catch {
       // Diagnostic delivery cannot prevent a captured intent from reaching its owner.
     }
   }

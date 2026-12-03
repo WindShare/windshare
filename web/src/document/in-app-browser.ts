@@ -38,18 +38,71 @@ export function detectInAppBrowser(userAgent: string): InAppBrowser | null {
   return Object.freeze({ app, platform: detectPlatform(userAgent) })
 }
 
-export function resolveShareHandoffUrl(capabilityInput: string, pageUrl: string): string {
+export type BareKeyHandoffUrlBuilder = (bareKeyInput: string, pageUrl: string) => Promise<string>
+
+export type ShareHandoffResolutionKind =
+  | 'direct-url'
+  | 'canonical-bare-key'
+  | 'fallback-bare-key'
+
+export interface BareKeyShareHandoffResolution {
+  readonly shareUrl: string
+  readonly resolution: Exclude<ShareHandoffResolutionKind, 'direct-url'>
+}
+
+export function parseDirectShareHandoffUrl(capabilityInput: string): string | null {
   const trimmed = capabilityInput.trim()
   try {
     const parsed = new URL(trimmed)
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return trimmed
   } catch {
-    // Bare capability keys resolve against the current document origin and relay hints.
+    return null
   }
-  const normalizedKey = trimmed.replace(/^#/, '').trim()
+  return null
+}
+
+function fallbackBareKeyHandoffUrl(capabilityInput: string, pageUrl: string): string {
+  const trimmed = capabilityInput.trim()
+  const normalizedKey = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed
   const resolved = new URL(pageUrl)
   resolved.hash = normalizedKey
   return resolved.href
+}
+
+async function defaultBuildBareKeyHandoffUrl(bareKeyInput: string, pageUrl: string): Promise<string> {
+  // Load Suite-02 link derivation on demand so landing and direct-link handoff stay out of crypto chunks.
+  const { buildSuite02BareKeyUrl } = await import('../crypto/suite02-link')
+  return buildSuite02BareKeyUrl(bareKeyInput, pageUrl)
+}
+
+export async function resolveBareKeyShareHandoff(
+  capabilityInput: string,
+  pageUrl: string,
+  buildBareKeyUrl: BareKeyHandoffUrlBuilder = defaultBuildBareKeyHandoffUrl,
+): Promise<BareKeyShareHandoffResolution> {
+  try {
+    return Object.freeze({
+      shareUrl: await buildBareKeyUrl(capabilityInput, pageUrl),
+      resolution: 'canonical-bare-key',
+    })
+  } catch {
+    // Fall back to fragment handoff on malformed inputs or non-WebCrypto contexts so the
+    // external browser surfaces its authoritative error rather than silently dropping input.
+    return Object.freeze({
+      shareUrl: fallbackBareKeyHandoffUrl(capabilityInput, pageUrl),
+      resolution: 'fallback-bare-key',
+    })
+  }
+}
+
+export async function resolveShareHandoffUrl(
+  capabilityInput: string,
+  pageUrl: string,
+  buildBareKeyUrl: BareKeyHandoffUrlBuilder = defaultBuildBareKeyHandoffUrl,
+): Promise<string> {
+  const direct = parseDirectShareHandoffUrl(capabilityInput)
+  if (direct !== null) return direct
+  return (await resolveBareKeyShareHandoff(capabilityInput, pageUrl, buildBareKeyUrl)).shareUrl
 }
 
 /**
