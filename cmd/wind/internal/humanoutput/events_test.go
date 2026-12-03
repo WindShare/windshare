@@ -192,6 +192,120 @@ func TestUnknownDiagnosticsRemainQuietAndProviderTextCannotControlTerminal(t *te
 	}
 }
 
+func TestVerboseReceiverTerminationRendersOnlyActionablePeerFailures(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		fields diagnostics.Fields
+		want   string
+	}{
+		{
+			name: "negotiation timeout renders in verbose",
+			fields: diagnostics.Fields{
+				"disposition":           diagnostics.Text("fallback_allowed"),
+				"transition_provenance": diagnostics.Text("local_negotiation_timeout"),
+				"local_stop_reason":     diagnostics.Text("none"),
+			},
+			want: "Peer connection attempt: negotiation timed out.",
+		},
+		{
+			name: "admission timeout renders in verbose",
+			fields: diagnostics.Fields{
+				"disposition":           diagnostics.Text("fallback_allowed"),
+				"transition_provenance": diagnostics.Text("local_admission_timeout"),
+				"local_stop_reason":     diagnostics.Text("none"),
+			},
+			want: "Peer connection attempt: admission timed out.",
+		},
+		{
+			name: "remote rejection renders in verbose",
+			fields: diagnostics.Fields{
+				"disposition":           diagnostics.Text("fallback_allowed"),
+				"transition_provenance": diagnostics.Text("remote_operation_rejected"),
+				"local_stop_reason":     diagnostics.Text("none"),
+			},
+			want: "Peer connection attempt: rejected by sender.",
+		},
+		{
+			name: "channel admission cause under local explicit stop renders specific cause over unknown",
+			fields: diagnostics.Fields{
+				"disposition":            diagnostics.Text("fallback_allowed"),
+				"transition_provenance":  diagnostics.Text("local_explicit_stop"),
+				"local_stop_reason":      diagnostics.Text("none"),
+				"retained_cause_classes": diagnostics.Array(diagnostics.Text("unknown"), diagnostics.Text("channel_admission")),
+			},
+			want: "Peer connection attempt: channel admission failed.",
+		},
+		{
+			name: "unknown ICE failure under active transfer renders generic failure",
+			fields: diagnostics.Fields{
+				"disposition":            diagnostics.Text("fallback_allowed"),
+				"transition_provenance":  diagnostics.Text("local_explicit_stop"),
+				"local_stop_reason":      diagnostics.Text("none"),
+				"retained_cause_classes": diagnostics.Array(diagnostics.Text("unknown")),
+			},
+			want: "Peer connection attempt: failed.",
+		},
+		{
+			name: "session unsafe renders consequence provenance",
+			fields: diagnostics.Fields{
+				"disposition":            diagnostics.Text("session_unsafe"),
+				"consequence_provenance": diagnostics.Text("remote_session_rejected"),
+				"local_stop_reason":      diagnostics.Text("runtime_session_failure"),
+			},
+			want: "Peer connection attempt: session aborted (remote session rejected).",
+		},
+		{
+			name: "session unavailable stays quiet even with teardown failures",
+			fields: diagnostics.Fields{
+				"disposition":            diagnostics.Text("session_unavailable"),
+				"transition_provenance":  diagnostics.Text("runtime_stopping"),
+				"local_stop_reason":      diagnostics.Text("none"),
+				"peer_shutdown_failed":   diagnostics.Bool(true),
+				"retained_cause_classes": diagnostics.Array(diagnostics.Text("runtime_closed"), diagnostics.Text("peer_shutdown")),
+			},
+		},
+		{
+			name: "normal completion teardown stays quiet",
+			fields: diagnostics.Fields{
+				"disposition":            diagnostics.Text("fallback_allowed"),
+				"transition_provenance":  diagnostics.Text("local_explicit_stop"),
+				"local_stop_reason":      diagnostics.Text("normal_completion"),
+				"retained_cause_classes": diagnostics.Array(diagnostics.Text("channel_admission")),
+			},
+		},
+		{
+			name: "clean prewarm or exploration retirement without failure causes stays quiet",
+			fields: diagnostics.Fields{
+				"disposition":            diagnostics.Text("fallback_allowed"),
+				"transition_provenance":  diagnostics.Text("local_explicit_stop"),
+				"local_stop_reason":      diagnostics.Text("none"),
+				"retained_cause_classes": diagnostics.Array(),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := diagnostics.New("receiver_termination", tc.fields)
+			verbose := newRenderHarness(t, terminalcanvas.Capabilities{}, true)
+			verbose.renderer.RenderDiagnostic(record)
+			got := verbose.buffer.String()
+			if tc.want == "" {
+				if got != "" {
+					t.Fatalf("verbose output = %q, want empty", got)
+				}
+			} else if !strings.Contains(got, tc.want) {
+				t.Fatalf("verbose output = %q, want substring %q", got, tc.want)
+			}
+
+			quiet := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+			quiet.renderer.RenderDiagnostic(record)
+			if quiet.buffer.Len() != 0 {
+				t.Fatalf("non-verbose mode rendered receiver_termination: %q", quiet.buffer.String())
+			}
+		})
+	}
+}
+
 func TestAuthorizationStatesAreExhaustivelyFormattedWithoutAttemptCounters(t *testing.T) {
 	t.Parallel()
 	origin := engine.RelayOrigin{Scheme: "wss", Host: "relay.example", Port: 443}

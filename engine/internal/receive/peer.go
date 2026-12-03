@@ -521,7 +521,7 @@ func (a *runner) monitorReceiverPeer(
 					// than letting partial causes claim a specific failure code.
 					observation.emit(Warning{Code: FailureUnexpected, Cause: err})
 				} else {
-					observation.emit(Warning{Code: FailurePeerProtocol, Cause: err})
+					observation.emit(Warning{Code: FailurePeerSessionProtocol, Cause: err})
 				}
 				runtime.Close()
 				return false

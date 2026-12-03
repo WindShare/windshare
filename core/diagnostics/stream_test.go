@@ -99,6 +99,15 @@ func TestValuesRemainJSONAndBoundDiagnosticText(t *testing.T) {
 	if !strings.Contains(string(encoded), `"empty":[]`) {
 		t.Fatalf("empty collection became null: %s", encoded)
 	}
+	arr := Array(Text("alpha"), Text("beta"))
+	elems := arr.Elements()
+	if len(elems) != 2 || elems[0].Text() != "alpha" || elems[1].Text() != "beta" {
+		t.Fatalf("Elements() = %+v", elems)
+	}
+	elems[0] = Text("mutated")
+	if arr.Elements()[0].Text() != "alpha" {
+		t.Fatal("Elements() aliased backing array")
+	}
 }
 
 func TestControlledSinkTogglesWithoutReenablingCapturedSinks(t *testing.T) {

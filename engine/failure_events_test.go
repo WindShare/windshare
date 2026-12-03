@@ -644,18 +644,18 @@ func TestTranslateReceiveWarningSessionUnsafeAndTruncation(t *testing.T) {
 	}{
 		{
 			name:     "peer protocol with raw error maps to session failed",
-			code:     receive.FailurePeerProtocol,
+			code:     receive.FailurePeerSessionProtocol,
 			cause:    protocolsession.ErrAuthenticatedOperationViolation,
 			wantCode: FailureSessionFailed,
 		},
 		{
 			name:     "peer protocol without cause maps to session failed",
-			code:     receive.FailurePeerProtocol,
+			code:     receive.FailurePeerSessionProtocol,
 			wantCode: FailureSessionFailed,
 		},
 		{
 			name:      "peer protocol with boundary error preserves session fault",
-			code:      receive.FailurePeerProtocol,
+			code:      receive.FailurePeerSessionProtocol,
 			cause:     boundaryErr,
 			wantCode:  FailureSessionFailed,
 			wantFault: sessionFault,

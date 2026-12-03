@@ -204,7 +204,7 @@ func TestPeerSetResultPreservesSessionUnavailableVsUnsafeMonitorBehavior(t *test
 			wantSignal:  receiverPeerSessionFatal,
 			wantCloses:  1,
 			wantWarning: true,
-			wantCode:    FailurePeerProtocol,
+			wantCode:    FailurePeerSessionProtocol,
 			wantCause:   boundaryRuntimeClosed,
 		},
 		{
@@ -228,7 +228,7 @@ func TestPeerSetResultPreservesSessionUnavailableVsUnsafeMonitorBehavior(t *test
 			wantSignal:  receiverPeerSessionFatal,
 			wantCloses:  1,
 			wantWarning: true,
-			wantCode:    FailurePeerProtocol,
+			wantCode:    FailurePeerSessionProtocol,
 		},
 		{
 			name: "session terminal without sealed outcome fails closed to session unsafe",
@@ -239,7 +239,7 @@ func TestPeerSetResultPreservesSessionUnavailableVsUnsafeMonitorBehavior(t *test
 			wantSignal:  receiverPeerSessionFatal,
 			wantCloses:  1,
 			wantWarning: true,
-			wantCode:    FailurePeerProtocol,
+			wantCode:    FailurePeerSessionProtocol,
 			wantCause:   shutdownErr,
 		},
 		{

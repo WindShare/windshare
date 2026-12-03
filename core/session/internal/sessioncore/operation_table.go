@@ -203,8 +203,7 @@ type operationTable struct {
 	tombstones      map[protocolsession.OperationID]operationTombstone
 	tombstoneHead   *operationRecord
 	tombstoneTail   *operationRecord
-	terminal        bool
-	terminalAtomic  atomic.Bool
+	terminal        atomic.Bool
 	peerSlots       map[uint8]*retiredPeerSlot
 	capacityChanged chan struct{}
 }
@@ -308,7 +307,7 @@ func (table *operationTable) currentRecordLocked(id protocolsession.OperationID)
 func (table *operationTable) hasCurrentID(id protocolsession.OperationID) (bool, bool) {
 	table.mu.Lock()
 	defer table.mu.Unlock()
-	if table.terminal {
+	if table.terminal.Load() {
 		return false, true
 	}
 	return table.currentRecordLocked(id) != nil || table.seen.classify(id) != operationReplayFresh, false
@@ -346,7 +345,7 @@ func (table *operationTable) WaitForCapacity(ctx context.Context, observe func()
 func (table *operationTable) capacity() (operationCapacity, error) {
 	table.mu.Lock()
 	defer table.mu.Unlock()
-	if table.terminal {
+	if table.terminal.Load() {
 		return operationCapacity{}, protocolsession.ErrSessionTerminated
 	}
 	if len(table.active) < table.limits.MaxActive {
@@ -444,11 +443,10 @@ func (table *operationTable) TerminateLocal() error {
 	}
 	table.mu.Lock()
 	defer table.mu.Unlock()
-	if table.terminal {
+	if table.terminal.Load() {
 		return protocolsession.ErrSessionTerminated
 	}
-	table.terminal = true
-	table.terminalAtomic.Store(true)
+	table.terminal.Store(true)
 	clear(table.active)
 	table.clearTombstonesLocked()
 	table.notifyCapacityLocked()
@@ -459,7 +457,7 @@ func (table *operationTable) Terminated() bool {
 	if table == nil {
 		return true
 	}
-	return table.terminalAtomic.Load()
+	return table.terminal.Load()
 }
 
 func (table *operationTable) ActiveCount() int {
@@ -512,7 +510,7 @@ func (table *operationTable) observeLocked(
 	lane session.LaneIdentity,
 	message protocolsession.Message,
 ) (protocolsession.OperationDisposition, *operationRecord, func(), error) {
-	if table.terminal {
+	if table.terminal.Load() {
 		return protocolsession.OperationDrop, nil, nil, nil
 	}
 	if err := protocolsession.ValidateKindDirection(direction, message.Kind()); err != nil {
@@ -522,8 +520,7 @@ func (table *operationTable) observeLocked(
 		return protocolsession.OperationDeliver, nil, nil, nil
 	}
 	if message.Kind() == protocolsession.MessageSessionTerminal {
-		table.terminal = true
-		table.terminalAtomic.Store(true)
+		table.terminal.Store(true)
 		clear(table.active)
 		table.clearTombstonesLocked()
 		table.notifyCapacityLocked()

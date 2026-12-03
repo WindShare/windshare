@@ -158,6 +158,21 @@ func rendererEvents(t *testing.T) []visibilityExpectation {
 		{"peer attempt", func(r *Renderer) {
 			r.RenderDiagnostic(diagnostics.New("peer_attempt", diagnostics.Fields{"stage": diagnostics.Text("started")}))
 		}, false, true, false, false},
+		{"receiver termination failure", func(r *Renderer) {
+			r.RenderDiagnostic(diagnostics.New("receiver_termination", diagnostics.Fields{
+				"disposition":           diagnostics.Text("fallback_allowed"),
+				"transition_provenance": diagnostics.Text("local_negotiation_timeout"),
+				"local_stop_reason":     diagnostics.Text("none"),
+			}))
+		}, false, true, false, false},
+		{"receiver termination session unavailable", func(r *Renderer) {
+			r.RenderDiagnostic(diagnostics.New("receiver_termination", diagnostics.Fields{
+				"disposition":            diagnostics.Text("session_unavailable"),
+				"transition_provenance":  diagnostics.Text("runtime_stopping"),
+				"local_stop_reason":      diagnostics.Text("none"),
+				"retained_cause_classes": diagnostics.Array(diagnostics.Text("runtime_closed")),
+			}))
+		}, false, false, false, false},
 		{"transfer lifecycle", func(r *Renderer) { r.RenderDiagnostic(diagnostics.New("transfer_lifecycle", nil)) }, false, false, false, false},
 		{"filesystem output", func(r *Renderer) { r.RenderDiagnostic(diagnostics.New("filesystem_output", nil)) }, false, false, false, false},
 		{"sender terminal send", func(r *Renderer) { r.RenderDiagnostic(diagnostics.New("sender_terminal_send_observed", nil)) }, false, false, false, false},

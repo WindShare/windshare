@@ -26,7 +26,7 @@ const (
 	FailureRetainedOutputMissing
 	FailurePeerConfiguration
 	FailurePeerNegotiation
-	FailurePeerProtocol
+	FailurePeerSessionProtocol
 	FailurePeerSignaling
 	FailurePeerStopped
 	FailureShareStopped
