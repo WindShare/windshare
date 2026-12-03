@@ -63,7 +63,6 @@ const (
 	ControlQueueByteLimit     = 4 * 1024 * 1024
 	DataQueueFrameLimit       = 1024
 	DataQueueByteLimit        = 64 * 1024 * 1024
-	MaximumDataBurst          = 8
 	MaximumControlBurst       = 8
 	RouterControlQueueLimit   = 256
 	RouterDataQueueLimit      = 1024

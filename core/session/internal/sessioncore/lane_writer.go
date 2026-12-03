@@ -111,8 +111,8 @@ type laneWriter struct {
 	controlUsage       laneQueueUsage
 	dataUsage          laneQueueUsage
 	controlBurst       int
+	urgentControlBurst int
 	normalControlBurst int
-	dataBurst          int
 }
 
 func newLaneWriter(
@@ -271,6 +271,8 @@ func (w *laneWriter) EnqueueTerminal(
 	w.data = nil
 	w.controlUsage = laneQueueUsage{}
 	w.dataUsage = laneQueueUsage{}
+	w.controlBurst = 0
+	w.urgentControlBurst = 0
 	w.normalControlBurst = 0
 	w.terminal = entry
 	terminalErr := protocolsession.MarkNotSent(protocolsession.ErrWriterTerminal)
@@ -428,86 +430,98 @@ func (w *laneWriter) popNext() *writeEntry {
 		entry.phase = writeInFlight
 		return entry
 	}
-	popControlTier := func(tier controlPriority) *writeEntry {
-		queue := w.control[tier]
-		if len(queue) == 0 {
-			return nil
+	// Urgent controls bypass lower-tier controlBurst accounting and never wait
+	// behind multi-frame data bursts, yielding a single data frame only after
+	// their own full burst while data is queued.
+	if len(w.control[controlPriorityUrgent]) > 0 {
+		if w.urgentControlBurst >= protocolsession.MaximumControlBurst {
+			if entry := w.popDataLocked(); entry != nil {
+				return entry
+			}
 		}
-		entry := queue[0]
-		queue[0] = nil
-		queue = queue[1:]
-		if len(queue) == 0 {
-			queue = nil
-		}
-		w.control[tier] = queue
-		w.controlUsage.frames--
-		w.controlUsage.bytes -= entry.frameSize
-		w.dataBurst = 0
-		w.controlBurst++
-		switch tier {
-		case controlPriorityNormal:
-			w.normalControlBurst++
-		case controlPriorityBackground:
-			w.normalControlBurst = 0
-		}
-		entry.phase = writeInFlight
-		return entry
-	}
-	popControl := func() *writeEntry {
-		if entry := popControlTier(controlPriorityUrgent); entry != nil {
-			return entry
-		}
-		// Bound consecutive normal control frames when trickle ICE candidates wait
-		// so heavy block-request traffic cannot starve P2P recovery, while never
-		// letting a candidate overtake a queued peer_offer or peer_answer.
-		if w.normalControlBurst >= protocolsession.MaximumControlBurst &&
-			len(w.control[controlPriorityBackground]) > 0 &&
-			!hasPendingPeerHandshake(w.control[controlPriorityNormal]) {
-			return popControlTier(controlPriorityBackground)
-		}
-		if entry := popControlTier(controlPriorityNormal); entry != nil {
-			return entry
-		}
-		w.normalControlBurst = 0
-		return popControlTier(controlPriorityBackground)
-	}
-	popData := func() *writeEntry {
-		if len(w.data) == 0 {
-			return nil
-		}
-		entry := w.data[0]
-		w.data[0] = nil
-		w.data = w.data[1:]
-		if len(w.data) == 0 {
-			w.data = nil
-		}
-		w.dataUsage.frames--
-		w.dataUsage.bytes -= entry.frameSize
-		w.dataBurst++
-		w.controlBurst = 0
-		entry.phase = writeInFlight
-		return entry
+		return w.popControlTierLocked(controlPriorityUrgent)
 	}
 	if w.controlBurst >= protocolsession.MaximumControlBurst {
-		if entry := popData(); entry != nil {
+		if entry := w.popDataLocked(); entry != nil {
 			return entry
 		}
 	}
-	if w.dataBurst == 0 || w.dataBurst >= protocolsession.MaximumDataBurst {
-		if entry := popControl(); entry != nil {
-			return entry
-		}
-		w.dataBurst = 0
+	// Bound consecutive normal control frames when trickle ICE candidates wait
+	// so heavy block-request traffic cannot starve P2P recovery, while never
+	// letting a candidate overtake a queued peer_offer or peer_answer.
+	if w.normalControlBurst >= protocolsession.MaximumControlBurst &&
+		len(w.control[controlPriorityBackground]) > 0 &&
+		!hasPendingPeerHandshake(w.control[controlPriorityNormal]) {
+		return w.popControlTierLocked(controlPriorityBackground)
 	}
-	if w.dataBurst > 0 {
-		if entry := popData(); entry != nil {
-			return entry
-		}
-	}
-	if entry := popControl(); entry != nil {
+	if entry := w.popControlTierLocked(controlPriorityNormal); entry != nil {
 		return entry
 	}
-	return popData()
+	w.normalControlBurst = 0
+	if entry := w.popControlTierLocked(controlPriorityBackground); entry != nil {
+		return entry
+	}
+	return w.popDataLocked()
+}
+
+func (w *laneWriter) popControlTierLocked(tier controlPriority) *writeEntry {
+	entry, queue := shiftWriteEntry(w.control[tier])
+	if entry == nil {
+		return nil
+	}
+	w.control[tier] = queue
+	w.controlUsage.frames--
+	w.controlUsage.bytes -= entry.frameSize
+	// Only accumulate fairness debt while the lower-priority queue is actually
+	// waiting so idle history never penalizes future controls.
+	if len(w.data) > 0 {
+		w.controlBurst++
+		if tier == controlPriorityUrgent {
+			w.urgentControlBurst++
+		}
+	} else {
+		w.controlBurst = 0
+		w.urgentControlBurst = 0
+	}
+	switch tier {
+	case controlPriorityNormal:
+		if len(w.control[controlPriorityBackground]) > 0 {
+			w.normalControlBurst++
+		} else {
+			w.normalControlBurst = 0
+		}
+	case controlPriorityBackground:
+		w.normalControlBurst = 0
+	}
+	entry.phase = writeInFlight
+	return entry
+}
+
+func (w *laneWriter) popDataLocked() *writeEntry {
+	entry, queue := shiftWriteEntry(w.data)
+	if entry == nil {
+		return nil
+	}
+	w.data = queue
+	w.dataUsage.frames--
+	w.dataUsage.bytes -= entry.frameSize
+	w.controlBurst = 0
+	w.urgentControlBurst = 0
+	entry.phase = writeInFlight
+	return entry
+}
+
+func shiftWriteEntry(queue []*writeEntry) (*writeEntry, []*writeEntry) {
+	if len(queue) == 0 {
+		return nil, nil
+	}
+	entry := queue[0]
+	queue[0] = nil
+	queue = queue[1:]
+	if len(queue) == 0 {
+		queue = nil
+	}
+	return entry, queue
 }
 
 func (w *laneWriter) deliver(ctx context.Context, entry *writeEntry) error {
@@ -606,6 +620,8 @@ func (w *laneWriter) stop(runErr error) {
 	w.terminal = nil
 	w.controlUsage = laneQueueUsage{}
 	w.dataUsage = laneQueueUsage{}
+	w.controlBurst = 0
+	w.urgentControlBurst = 0
 	w.normalControlBurst = 0
 	callbacks := make([]func(bool), 0, countControlEntries(drainedControl)+len(drainedData)+1)
 	callbacks = finishControlEntriesLocked(callbacks, drainedControl, 0, notSentCause)
