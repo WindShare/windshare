@@ -19,6 +19,12 @@ const APPEARANCE_LABELS = {
 
 type CopyStatus = 'idle' | 'copied' | 'failed'
 
+interface CopyFeedback {
+  readonly shareUrl: string
+  readonly status: Exclude<CopyStatus, 'idle'>
+  readonly attempt: number
+}
+
 function CompassIcon({ size = 22 }: { readonly size?: number }) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
     stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -89,23 +95,38 @@ function FooterControls() {
 export function OpenInBrowserView({ handoff }: { readonly handoff: ExternalBrowserHandoff }) {
   const t = useCopy(openInBrowserCopy)
   const shell = useCopy(shellCopy)
-  const [copyStatus, setCopyStatus] = useState<CopyStatus>('idle')
+  const [feedback, setFeedback] = useState<CopyFeedback | null>(null)
+  const copyAttemptRef = useRef(0)
   const fallbackInputRef = useRef<HTMLInputElement>(null)
   const { browser, shareUrl, canUseMenuHandoff } = handoff
 
-  useEffect(() => {
-    if (copyStatus !== 'copied') return
-    const timer = window.setTimeout(() => setCopyStatus('idle'), COPY_FEEDBACK_MS)
-    return () => window.clearTimeout(timer)
-  }, [copyStatus])
+  const activeFeedback = feedback?.shareUrl === shareUrl ? feedback : null
+  const copyStatus: CopyStatus = activeFeedback?.status ?? 'idle'
+
+  useEffect(() => () => {
+    // Invalidate in-flight copy completions and drop stale feedback when the target URL changes or unmounts.
+    copyAttemptRef.current += 1
+    setFeedback(null)
+  }, [shareUrl])
 
   useEffect(() => {
-    if (copyStatus === 'failed') fallbackInputRef.current?.select()
-  }, [copyStatus])
+    if (activeFeedback?.status !== 'copied') return
+    const timer = window.setTimeout(() => {
+      setFeedback(current => current === activeFeedback ? null : current)
+    }, COPY_FEEDBACK_MS)
+    return () => window.clearTimeout(timer)
+  }, [activeFeedback])
+
+  useEffect(() => {
+    if (activeFeedback?.status === 'failed') fallbackInputRef.current?.select()
+  }, [activeFeedback])
 
   const handleCopy = async () => {
-    const ok = await copyShareUrl(shareUrl)
-    setCopyStatus(ok ? 'copied' : 'failed')
+    const attempt = ++copyAttemptRef.current
+    const targetUrl = shareUrl
+    const ok = await copyShareUrl(targetUrl)
+    if (attempt !== copyAttemptRef.current) return
+    setFeedback({ shareUrl: targetUrl, status: ok ? 'copied' : 'failed', attempt })
   }
 
   const stepOnePrefix = t.stepOnePrefix(browser.platform)
