@@ -417,9 +417,12 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
 
   // A transactionSync failure at commit must surface as 503 rather than returning 200
   // for an uncommitted write on both fleet and standard DO routes.
+  const resetSqlWrites = () => authority.fetch('https://authority/__test/sql-writes/reset', { method: 'POST' });
+  const sqlWrites = async () => (await authority.fetch('https://authority/__test/sql-writes')).json();
   const drainedNode = (
     await call('/v1/admin/nodes/' + enrollment.node_key, undefined, { method: 'GET', adminAuth: true })
   ).value;
+  await resetSqlWrites();
   await authority.fetch('https://authority/__test/tx-commit-fail', {
     method: 'POST',
     body: JSON.stringify({ count: 1 }),
@@ -430,6 +433,11 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     expected_policy_version: drainedNode.version,
     action: { kind: 'activate' },
   }, { adminAuth: true, status: 503 });
+  const fleetRollbackWrites = await sqlWrites();
+  assert.ok(
+    fleetRollbackWrites.queries > 0 && fleetRollbackWrites.rowsWritten > 0,
+    `expected fleet mutation write before rollback, got ${JSON.stringify(fleetRollbackWrites)}`,
+  );
   assert.deepEqual(
     (await call('/v1/admin/nodes/' + enrollment.node_key, undefined, { method: 'GET', adminAuth: true })).value,
     drainedNode,
@@ -438,11 +446,17 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal((await directory()).kv_sync_pending, false);
   assert.equal(await getAlarm(), null);
 
+  await resetSqlWrites();
   await authority.fetch('https://authority/__test/tx-commit-fail', {
     method: 'POST',
     body: JSON.stringify({ count: 1 }),
   });
-  await call('/v1/admin/settings', { registration: 'open' }, { method: 'PATCH', adminAuth: true, status: 503 });
+  await call('/v1/admin/settings', { registration: 'automatic' }, { method: 'PATCH', adminAuth: true, status: 503 });
+  const settingsRollbackWrites = await sqlWrites();
+  assert.ok(
+    settingsRollbackWrites.queries > 0 && settingsRollbackWrites.rowsWritten > 0,
+    `expected settings mutation write before rollback, got ${JSON.stringify(settingsRollbackWrites)}`,
+  );
   const stillPow = (
     await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 428 })
   ).value;
