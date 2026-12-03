@@ -56,12 +56,20 @@ export function captureLocation(
   return inspected
 }
 
-function subscribeLocationEvents(windowPort: LocationEventsPort, onChange: () => void): () => void {
-  windowPort.addEventListener('hashchange', onChange)
-  windowPort.addEventListener('pageshow', onChange)
+function subscribeLocationEvents(
+  windowPort: LocationEventsPort,
+  onHashChange: () => void,
+  onPersistedPageShow: () => void,
+): () => void {
+  const onPageShow = (event: PageTransitionEvent) => {
+    // Initial non-persisted pageshow fires after startup has already handled the document URL.
+    if (event.persisted) onPersistedPageShow()
+  }
+  windowPort.addEventListener('hashchange', onHashChange)
+  windowPort.addEventListener('pageshow', onPageShow)
   return () => {
-    windowPort.removeEventListener('hashchange', onChange)
-    windowPort.removeEventListener('pageshow', onChange)
+    windowPort.removeEventListener('hashchange', onHashChange)
+    windowPort.removeEventListener('pageshow', onPageShow)
   }
 }
 
@@ -70,11 +78,12 @@ export function observeLocation(
   windowPort: LocationEventsPort,
   accept: (captured: BrowserLocationCapture) => void,
 ): () => void {
-  return subscribeLocationEvents(windowPort, () => {
+  const capture = () => {
     // Queued hashchange events may describe a URL already replaced by a newer link.
     const captured = captureLocation(windowPort)
     if (captured.capabilityInput !== null || captured.diagnosticsRequested) accept(captured)
-  })
+  }
+  return subscribeLocationEvents(windowPort, capture, capture)
 }
 
 /** Observe share-link changes without erasing fragments needed by an external browser handoff. */
@@ -82,7 +91,29 @@ export function observeExternalHandoffLocation(
   windowPort: LocationEventsPort,
   accept: (inspected: BrowserLocationCapture) => void,
 ): () => void {
-  return subscribeLocationEvents(windowPort, () => {
-    accept(inspectLocation(windowPort.location.href))
-  })
+  let persistedHiddenHref: string | null = null
+  const onPageHide = (event: PageTransitionEvent) => {
+    if (event.persisted) persistedHiddenHref = windowPort.location.href
+  }
+  const stopLocationEvents = subscribeLocationEvents(
+    windowPort,
+    () => {
+      persistedHiddenHref = null
+      accept(inspectLocation(windowPort.location.href))
+    },
+    () => {
+      const hiddenHref = persistedHiddenHref
+      persistedHiddenHref = null
+      const href = windowPort.location.href
+      // Restoring the frozen URL from bfcache is not a navigation; re-inspecting it would
+      // discard a cross-origin submitKey handoff whose location stayed on the portal.
+      if (hiddenHref !== null && href === hiddenHref) return
+      accept(inspectLocation(href))
+    },
+  )
+  windowPort.addEventListener('pagehide', onPageHide)
+  return () => {
+    windowPort.removeEventListener('pagehide', onPageHide)
+    stopLocationEvents()
+  }
 }

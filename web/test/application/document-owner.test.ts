@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
+import { syncHandoffLocation } from '../../src/document/in-app-browser'
 import { DocumentOwner, type DocumentRuntime } from '../../src/document/owner'
+import { inspectLocation, observeExternalHandoffLocation } from '../../src/ui/capability/location'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -113,6 +115,11 @@ describe('document runtime ownership', () => {
     }))
     expect(JSON.stringify(events)).not.toContain('secret-fragment')
 
+    // Re-opening the already-active handoff URL is idempotent and must not duplicate telemetry.
+    const handoffCountBefore = countHandoffs(events)
+    owner.openLocation({ capabilityInput: shareUrl, pageUrl: 'https://receiver.test/s/abc' })
+    expect(countHandoffs(events)).toBe(handoffCountBefore)
+
     // Cross-origin links submitted from the portal still gate cleanly with copy-only handoff.
     owner.submitKey('https://other.test/s/xyz#cross-secret')
     expect(owner.getSnapshot().handoff).toEqual({
@@ -120,12 +127,17 @@ describe('document runtime ownership', () => {
       shareUrl: 'https://other.test/s/xyz#cross-secret',
       canUseMenuHandoff: false,
     })
+    expect(countHandoffs(events)).toBe(handoffCountBefore + 1)
     expect(load).not.toHaveBeenCalled()
 
     // Clearing the share fragment returns to the portal without touching receiver runtime.
     owner.openLocation({ capabilityInput: null, pageUrl: 'https://receiver.test/' })
     expect(owner.getSnapshot().view).toBe('portal')
     expect(owner.getSnapshot().handoff).toBeNull()
+
+    // Re-entering a share after returning to the portal records a fresh handoff transition.
+    owner.openLocation({ capabilityInput: shareUrl, pageUrl: 'https://receiver.test/s/abc' })
+    expect(countHandoffs(events)).toBe(handoffCountBefore + 2)
     await owner.dispose()
   })
 
@@ -204,4 +216,109 @@ describe('document runtime ownership', () => {
     for (let turn = 0; turn < 6; turn++) await Promise.resolve()
     expect(prepareStale).not.toHaveBeenCalled()
   })
+
+  it('preserves cross-origin and in-flight bare-key handoffs across pageshow without duplicating startup telemetry', async () => {
+    const browser = { app: 'wechat', platform: 'android' } as const
+
+    // Direct-link startup followed by initial non-persisted pageshow and bfcache round-trip records once.
+    const directPort = createWindowPort('https://receiver.test/s/abc#direct-secret')
+    const directEvents: unknown[] = []
+    const directOwner = new DocumentOwner({
+      pageUrl: 'https://receiver.test/s/abc',
+      inAppBrowser: browser,
+      prepareHandoffUrl: shareUrl => syncHandoffLocation(directPort, shareUrl),
+      load: vi.fn(() => Promise.resolve(() => runtime())),
+      acceptDiagnostics: vi.fn(),
+      record: event => directEvents.push(event),
+    })
+    const stopDirect = observeExternalHandoffLocation(directPort, captured => directOwner.openLocation(captured))
+    directOwner.openLocation(inspectLocation(directPort.location.href))
+    directPort.dispatchEvent(pageTransition('pageshow', false))
+    directPort.dispatchEvent(pageTransition('pagehide', true))
+    directPort.dispatchEvent(pageTransition('pageshow', true))
+    expect(countHandoffs(directEvents)).toBe(1)
+    stopDirect()
+    await directOwner.dispose()
+
+    // Portal startup: cross-origin submitKey survives initial pageshow and bfcache restore,
+    // in-flight bare-key submitKey survives initial pageshow, and hashchange back to '/' still exits handoff.
+    const portalPort = createWindowPort('https://receiver.test/')
+    const portalEvents: unknown[] = []
+    const pendingBare = deferred<string>()
+    const portalOwner = new DocumentOwner({
+      pageUrl: 'https://receiver.test/',
+      inAppBrowser: browser,
+      prepareHandoffUrl: shareUrl => syncHandoffLocation(portalPort, shareUrl),
+      buildBareKeyHandoffUrl: () => pendingBare.promise,
+      load: vi.fn(() => Promise.resolve(() => runtime())),
+      acceptDiagnostics: vi.fn(),
+      record: event => portalEvents.push(event),
+    })
+    const stopPortal = observeExternalHandoffLocation(portalPort, captured => portalOwner.openLocation(captured))
+    portalOwner.openLocation(inspectLocation(portalPort.location.href))
+
+    portalOwner.submitKey('https://other.test/s/xyz#cross-secret')
+    expect(portalPort.location.href).toBe('https://receiver.test/')
+    portalPort.dispatchEvent(pageTransition('pageshow', false))
+    portalPort.dispatchEvent(pageTransition('pagehide', true))
+    portalPort.dispatchEvent(pageTransition('pageshow', true))
+    expect(portalOwner.getSnapshot()).toMatchObject({
+      view: 'open-in-browser',
+      handoff: {
+        browser,
+        shareUrl: 'https://other.test/s/xyz#cross-secret',
+        canUseMenuHandoff: false,
+      },
+    })
+    expect(countHandoffs(portalEvents)).toBe(1)
+
+    // In-flight bare-key derivation must not be cancelled by a late non-persisted pageshow.
+    portalOwner.submitKey('bare-key-input')
+    portalPort.dispatchEvent(pageTransition('pageshow', false))
+    pendingBare.resolve('https://receiver.test/AbCdEfGhIjKlMnOp#bare-key-input')
+    await vi.waitFor(() => expect(portalOwner.getSnapshot().handoff?.shareUrl).toBe('https://receiver.test/AbCdEfGhIjKlMnOp#bare-key-input'))
+    expect(portalPort.location.href).toBe('https://receiver.test/AbCdEfGhIjKlMnOp#bare-key-input')
+    expect(countHandoffs(portalEvents)).toBe(2)
+
+    // Bfcache restore on the replaceState-updated URL does not duplicate telemetry.
+    portalPort.dispatchEvent(pageTransition('pagehide', true))
+    portalPort.dispatchEvent(pageTransition('pageshow', true))
+    expect(countHandoffs(portalEvents)).toBe(2)
+
+    // Navigating back to '/' via hashchange still exits handoff to the portal.
+    portalPort.location.href = 'https://receiver.test/'
+    portalPort.dispatchEvent(new Event('hashchange'))
+    expect(portalOwner.getSnapshot().view).toBe('portal')
+    expect(portalOwner.getSnapshot().handoff).toBeNull()
+
+    stopPortal()
+    await portalOwner.dispose()
+  })
 })
+
+function countHandoffs(events: readonly unknown[]): number {
+  return events.filter(
+    event => typeof event === 'object' && event !== null && 'transition' in event && event.transition === 'handoff',
+  ).length
+}
+
+function pageTransition(type: 'pagehide' | 'pageshow', persisted: boolean): Event {
+  return Object.assign(new Event(type), { persisted })
+}
+
+function createWindowPort(href: string) {
+  const events = new EventTarget()
+  const location = { href }
+  return {
+    location,
+    history: {
+      state: null,
+      replaceState: (_state: unknown, _unused: string, url: string | URL | null | undefined) => {
+        location.href = String(url)
+      },
+    },
+    addEventListener: events.addEventListener.bind(events) as Window['addEventListener'],
+    removeEventListener: events.removeEventListener.bind(events) as Window['removeEventListener'],
+    dispatchEvent: events.dispatchEvent.bind(events),
+  } as unknown as Window
+}

@@ -3,6 +3,7 @@ import { openApplication, reloadApplication } from './application/navigation'
 
 const EMPTY_SHARE_PATH = '/s/AAAAAAAAAAAAAAAA'
 const INVALID_SHARE_LINK = `${EMPTY_SHARE_PATH}#invalid-key`
+const WECHAT_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.48'
 
 test('same-document share navigation reaches the receiver and consumes its fragment', async ({ page }) => {
   await openApplication(page, EMPTY_SHARE_PATH)
@@ -53,4 +54,21 @@ test('a persisted page retains its location listener', async ({ page }) => {
   expect(await openApplication(page, INVALID_SHARE_LINK)).toBeNull()
   await expect(page.locator('.share-workspace')).toBeVisible()
   await expect.poll(() => new URL(page.url()).hash).toBe('')
+})
+
+test.describe('in-app browser handoff lifecycle', () => {
+  test.use({ userAgent: WECHAT_USER_AGENT })
+
+  test('startup pageshow and unchanged bfcache restore do not duplicate handoff transitions', async ({ page }) => {
+    await openApplication(page, INVALID_SHARE_LINK)
+    await page.evaluate(() => new Promise<void>(resolve => { setTimeout(resolve, 0) }))
+    expect(new URL(page.url()).hash).toBe('#invalid-key')
+    expect(await page.evaluate(() => performance.getEntriesByName('windshare:startup:0:handoff').length)).toBe(1)
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    })
+    expect(await page.evaluate(() => performance.getEntriesByName('windshare:startup:0:handoff').length)).toBe(1)
+  })
 })

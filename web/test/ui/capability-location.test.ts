@@ -42,18 +42,21 @@ describe('document capability intake', () => {
     expect(accepted).toHaveBeenCalledTimes(1)
   })
 
-  it('captures a restored page location and ignores empty fragments', () => {
+  it('captures a persisted bfcache page location while ignoring non-persisted pageshow and empty fragments', () => {
     const port = locationPort('https://receiver.invalid/s/share')
     const accepted = vi.fn()
     const close = observeLocation(port, accepted)
     port.dispatchEvent(new Event('hashchange'))
     expect(accepted).not.toHaveBeenCalled()
     port.location.href += '#restored-key'
-    port.dispatchEvent(new Event('pageshow'))
+    port.dispatchEvent(pageTransitionEvent('pageshow', false))
+    expect(accepted).not.toHaveBeenCalled()
+    expect(port.location.href).toBe('https://receiver.invalid/s/share#restored-key')
+    port.dispatchEvent(pageTransitionEvent('pageshow', true))
     expect(accepted).toHaveBeenCalledTimes(1)
     close()
     port.location.href += '#closed'
-    port.dispatchEvent(new Event('pageshow'))
+    port.dispatchEvent(pageTransitionEvent('pageshow', true))
     expect(accepted).toHaveBeenCalledTimes(1)
   })
 
@@ -129,7 +132,61 @@ describe('document capability intake', () => {
     })
     close()
   })
+
+  it('ignores non-persisted and unchanged bfcache pageshow while preserving hashchange after replaceState', () => {
+    const port = locationPort('https://receiver.invalid/')
+    const accepted = vi.fn()
+    const close = observeExternalHandoffLocation(port, accepted)
+
+    // Initial load pageshow (persisted: false) must neither duplicate startup nor wipe a cross-origin handoff.
+    port.dispatchEvent(pageTransitionEvent('pageshow', false))
+    expect(accepted).not.toHaveBeenCalled()
+
+    // Restoring the exact frozen URL from bfcache (e.g. portal '/' during a cross-origin submitKey handoff) is a no-op.
+    port.dispatchEvent(pageTransitionEvent('pagehide', true))
+    port.dispatchEvent(pageTransitionEvent('pageshow', true))
+    expect(accepted).not.toHaveBeenCalled()
+
+    // Same-origin submitKey mutates location via replaceState without firing hashchange.
+    port.history.replaceState(port.history.state, '', 'https://receiver.invalid/s/share#synced-key')
+
+    // A bfcache round-trip on the replaceState-updated URL must not emit a duplicate handoff inspection.
+    port.dispatchEvent(pageTransitionEvent('pagehide', true))
+    port.dispatchEvent(pageTransitionEvent('pageshow', true))
+    expect(accepted).not.toHaveBeenCalled()
+
+    // Clearing the fragment back to the initial '/' after replaceState must still notify via hashchange.
+    port.location.href = 'https://receiver.invalid/'
+    port.dispatchEvent(new Event('hashchange'))
+    expect(accepted).toHaveBeenCalledTimes(1)
+    expect(accepted).toHaveBeenLastCalledWith({
+      capabilityInput: null,
+      pageUrl: 'https://receiver.invalid/',
+      diagnosticsRequested: false,
+    })
+
+    // A bfcache restore that lands on a different URL than the frozen one still notifies.
+    port.dispatchEvent(pageTransitionEvent('pagehide', true))
+    port.location.href = 'https://receiver.invalid/s/share#restored-from-bfcache'
+    port.dispatchEvent(pageTransitionEvent('pageshow', true))
+    expect(accepted).toHaveBeenCalledTimes(2)
+    expect(accepted).toHaveBeenLastCalledWith({
+      capabilityInput: 'https://receiver.invalid/s/share#restored-from-bfcache',
+      pageUrl: 'https://receiver.invalid/s/share',
+      diagnosticsRequested: false,
+    })
+
+    close()
+    port.dispatchEvent(pageTransitionEvent('pagehide', true))
+    port.location.href = 'https://receiver.invalid/s/share#after-close'
+    port.dispatchEvent(pageTransitionEvent('pageshow', true))
+    expect(accepted).toHaveBeenCalledTimes(2)
+  })
 })
+
+function pageTransitionEvent(type: 'pagehide' | 'pageshow', persisted: boolean): Event {
+  return Object.assign(new Event(type), { persisted })
+}
 
 function locationPort(href: string) {
   const events = new EventTarget()

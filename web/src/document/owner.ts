@@ -189,6 +189,12 @@ export class DocumentOwner {
     const previous = this.#state
     const canUseMenuHandoff = this.#options.prepareHandoffUrl?.(shareUrl) ?? false
     const handoff: ExternalBrowserHandoff = Object.freeze({ browser, shareUrl, canUseMenuHandoff })
+    if (previous.kind === 'handoff' && sameHandoff(previous.handoff, handoff)) {
+      // Redundant location re-inspections for the active handoff are not new transitions.
+      this.#downloadsOpen = false
+      this.#publish()
+      return
+    }
     this.#downloadsOpen = false
     this.#state = { kind: 'handoff', handoff }
     if (previous.kind === 'ready') {
