@@ -91,3 +91,49 @@ func TestAddressSelectionOrdersRoutedPhysicalAheadOfRoutedVPNAndByMetric(t *test
 		t.Fatalf("selectAddresses = %v, want %v", got, want)
 	}
 }
+
+func TestAddressSelectionNormalizesMappedIPv4AndIgnoresInvalidRouteIndex(t *testing.T) {
+	mappedV4 := netip.MustParseAddr("::ffff:192.168.1.10")
+	inputs := []networkstate.Address{
+		// Unindexed address must not inherit an ECMP/invalid route with InterfaceIndex 0.
+		{InterfaceIndex: 0, Class: "unknown", IP: netip.MustParseAddr("10.0.0.5")},
+		// IPv4-mapped IPv6 must be normalized to IPv4 and matched to the IPv4 route.
+		{InterfaceIndex: 6, Class: "wifi", IP: mappedV4},
+		{InterfaceIndex: 6, Class: "wifi", IP: netip.MustParseAddr("240e:390::6")},
+	}
+	routes := []networkstate.Route{
+		{InterfaceIndex: 0, Family: 4, Metric: 0},
+		{InterfaceIndex: -1, Family: 6, Metric: 0},
+		{InterfaceIndex: 6, Family: 4, Metric: 25},
+	}
+	got := selectAddresses(inputs, routes)
+	want := []netip.Addr{
+		netip.MustParseAddr("192.168.1.10"),
+		netip.MustParseAddr("240e:390::6"),
+		netip.MustParseAddr("10.0.0.5"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("selectAddresses = %v, want %v", got, want)
+	}
+	if !got[0].Is4() || got[0].Is4In6() {
+		t.Fatalf("expected unmapped IPv4 at index 0, got %v (is4=%v is4in6=%v)", got[0], got[0].Is4(), got[0].Is4In6())
+	}
+}
+
+func TestAddressSelectionDeprioritizesUnroutedVPNWithoutDroppingIt(t *testing.T) {
+	// Mirrors macOS / source_other.go where OS routes are unavailable and utun*
+	// interfaces are classified as "vpn" via FlagPointToPoint.
+	inputs := []networkstate.Address{
+		{InterfaceIndex: 4, Class: "vpn", IP: netip.MustParseAddr("100.80.102.46")},
+		{InterfaceIndex: 4, Class: "vpn", IP: netip.MustParseAddr("fd7a:115c:a1e0::1")},
+		{InterfaceIndex: 14, Class: "unknown", IP: netip.MustParseAddr("192.168.1.20")},
+	}
+	want := []netip.Addr{
+		netip.MustParseAddr("192.168.1.20"),
+		netip.MustParseAddr("100.80.102.46"),
+		netip.MustParseAddr("fd7a:115c:a1e0::1"),
+	}
+	if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
+		t.Fatalf("selectAddresses = %v, want %v", got, want)
+	}
+}

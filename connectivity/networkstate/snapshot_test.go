@@ -78,6 +78,43 @@ func TestIPv6SuitabilityAndLifetimes(t *testing.T) {
 	}
 }
 
+func TestNormalizeDropsRoutesWithoutValidInterfaceOrFamily(t *testing.T) {
+	now := time.Unix(1000, 0)
+	state := State{
+		Addresses: []Address{
+			address("2606:4700::1", 0),
+			address("2606:4700::2", 2),
+			address("192.168.1.10", 2),
+		},
+		Routes: []Route{
+			{InterfaceIndex: 0, Family: 6, Metric: 1},
+			{InterfaceIndex: -1, Family: 4, Metric: 1},
+			{InterfaceIndex: 2, Family: 0, Metric: 1},
+			{InterfaceIndex: 2, Family: 4, Gateway: netip.MustParseAddr("::ffff:192.168.1.1"), Metric: 10},
+			{InterfaceIndex: 2, Family: 6, Metric: 20},
+		},
+	}
+	observer := Observer{}
+	snapshot, changed := observer.Observe(state, now)
+	if !changed {
+		t.Fatal("expected initial snapshot")
+	}
+	wantRoutes := []Route{
+		{InterfaceIndex: 2, Family: 4, Gateway: netip.MustParseAddr("192.168.1.1"), Metric: 10},
+		{InterfaceIndex: 2, Family: 6, Metric: 20},
+	}
+	if got := snapshot.Routes(); !slices.Equal(got, wantRoutes) {
+		t.Fatalf("normalized routes = %+v, want %+v", got, wantRoutes)
+	}
+	wantIPs := []netip.Addr{
+		netip.MustParseAddr("192.168.1.10"),
+		netip.MustParseAddr("2606:4700::2"),
+	}
+	if got := snapshot.LocalAddresses(); !slices.Equal(got, wantIPs) {
+		t.Fatalf("normalized addresses = %v, want %v", got, wantIPs)
+	}
+}
+
 type fakeSource struct {
 	state State
 	err   error

@@ -41,7 +41,6 @@ type addressBucketKey struct {
 
 type addressBucketInfo struct {
 	key       addressBucketKey
-	tier      int
 	metric    uint32
 	classRank int
 }
@@ -63,20 +62,28 @@ func selectAddresses(addresses []networkstate.Address, routes []networkstate.Rou
 }
 
 func filterEligibleAddresses(addresses []networkstate.Address) []networkstate.Address {
-	filtered := slices.Clone(addresses)
+	if len(addresses) == 0 {
+		return nil
+	}
 	// RFC 8445 §5.1.1.1 forbids loopback host candidates, and forbids IPv6
 	// link-local host candidates when mDNS hiding is inactive (pionpeer uses
 	// MulticastDNSModeQueryOnly, where Pion suppresses IPv6 link-local candidates).
 	// RFC 2544 Fake-IP TUN addresses are also excluded to avoid dead sockets and
 	// wasted candidate traffic; overlay VPNs (Tailscale/WireGuard), RFC 1918,
 	// and IPv6 ULA remain eligible and are only deprioritized behind routed NICs.
-	return slices.DeleteFunc(filtered, func(a networkstate.Address) bool {
+	filtered := make([]networkstate.Address, 0, len(addresses))
+	for _, a := range addresses {
 		ip := a.IP.Unmap()
-		return !ip.IsValid() ||
+		if !ip.IsValid() ||
 			ip.IsLoopback() ||
 			(ip.Is6() && ip.IsLinkLocalUnicast()) ||
-			benchmarkFakeIPPrefix.Contains(ip)
-	})
+			benchmarkFakeIPPrefix.Contains(ip) {
+			continue
+		}
+		a.IP = ip
+		filtered = append(filtered, a)
+	}
+	return filtered
 }
 
 func indexDefaultRoutes(routes []networkstate.Route) routeMetricIndex {
@@ -85,7 +92,7 @@ func indexDefaultRoutes(routes []networkstate.Route) routeMetricIndex {
 		byInterface: make(map[int]uint32, len(routes)),
 	}
 	for _, route := range routes {
-		if route.Family != 4 && route.Family != 6 {
+		if route.InterfaceIndex <= 0 || (route.Family != 4 && route.Family != 6) {
 			continue
 		}
 		fk := [2]int{route.InterfaceIndex, route.Family}
@@ -139,7 +146,6 @@ func orderAddressBuckets(
 		tier, metric := classifyBucket(k.index, family, classRank, routes)
 		tierFamilies[tier][familySlot] = append(tierFamilies[tier][familySlot], addressBucketInfo{
 			key:       k,
-			tier:      tier,
 			metric:    metric,
 			classRank: classRank,
 		})

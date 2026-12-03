@@ -80,7 +80,7 @@ func linuxAddresses(messages []syscall.NetlinkMessage, interfaces []net.Interfac
 }
 
 func linuxAddress(iface net.Interface, flags uint32, attrs []syscall.NetlinkRouteAttr, now time.Time) Address {
-	address := Address{InterfaceIndex: iface.Index, InterfaceName: iface.Name, Class: linuxInterfaceClass(iface.Flags)}
+	address := Address{InterfaceIndex: iface.Index, InterfaceName: iface.Name, Class: interfaceClassFromFlags(iface.Flags)}
 	for _, attr := range attrs {
 		switch attr.Attr.Type {
 		case syscall.IFA_ADDRESS:
@@ -106,24 +106,27 @@ func linuxAddress(iface net.Interface, flags uint32, attrs []syscall.NetlinkRout
 	return address
 }
 
-func linuxInterfaceClass(flags net.Flags) string {
-	if flags&net.FlagPointToPoint != 0 {
-		return "vpn"
-	}
-	return "unknown"
-}
-
 func linuxRoutes(messages []syscall.NetlinkMessage) ([]Route, error) {
 	var routes []Route
 	for _, message := range messages {
 		if message.Header.Type != syscall.RTM_NEWROUTE || len(message.Data) < syscall.SizeofRtMsg || message.Data[1] != 0 || message.Data[7] != syscall.RTN_UNICAST {
 			continue
 		}
+		family := message.Data[0]
+		if family != syscall.AF_INET && family != syscall.AF_INET6 {
+			continue
+		}
 		attrs, err := syscall.ParseNetlinkRouteAttr(&message)
 		if err != nil {
 			return nil, err
 		}
-		routes = append(routes, linuxRoute(message.Data[0], attrs))
+		route := linuxRoute(family, attrs)
+		// ECMP (RTA_MULTIPATH) and nexthop-group (RTA_NH_ID) routes omit top-level
+		// RTA_OIF; drop routes without a valid egress interface index.
+		if route.InterfaceIndex <= 0 {
+			continue
+		}
+		routes = append(routes, route)
 	}
 	return routes, nil
 }

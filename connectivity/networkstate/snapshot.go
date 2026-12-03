@@ -46,7 +46,10 @@ func (s Snapshot) LocalAddresses() []netip.Addr {
 	return out
 }
 func normalize(state State, now time.Time) State {
-	result := State{ResumeSequence: state.ResumeSequence}
+	result := State{
+		ResumeSequence: state.ResumeSequence,
+		Routes:         normalizeRoutes(state.Routes),
+	}
 	for _, a := range state.Addresses {
 		a.IP = a.IP.Unmap()
 		if !a.IP.IsValid() || a.IP.IsUnspecified() || a.IP.IsLoopback() || a.IP.IsMulticast() || a.Tentative || a.Deprecated || (!a.ValidUntil.IsZero() && !now.Before(a.ValidUntil)) || (!a.PreferredUntil.IsZero() && !now.Before(a.PreferredUntil)) {
@@ -54,7 +57,7 @@ func normalize(state State, now time.Time) State {
 		}
 		if a.IP.Is6() && a.IP.IsGlobalUnicast() && !a.IP.IsPrivate() {
 			routed := false
-			for _, route := range state.Routes {
+			for _, route := range result.Routes {
 				if route.Family == 6 && route.InterfaceIndex == a.InterfaceIndex {
 					routed = true
 					break
@@ -73,8 +76,27 @@ func normalize(state State, now time.Time) State {
 		return a.IP.Compare(b.IP)
 	})
 	result.Addresses = slices.Compact(result.Addresses)
-	result.Routes = slices.Clone(state.Routes)
-	slices.SortFunc(result.Routes, func(a, b Route) int {
+	return result
+}
+
+func normalizeRoutes(routes []Route) []Route {
+	if len(routes) == 0 {
+		return nil
+	}
+	normalized := make([]Route, 0, len(routes))
+	for _, route := range routes {
+		// Routes without a valid egress interface or IP family (such as Linux
+		// ECMP routes without RTA_OIF) cannot bind addresses or gateways.
+		if route.InterfaceIndex <= 0 || (route.Family != 4 && route.Family != 6) {
+			continue
+		}
+		route.Gateway = route.Gateway.Unmap()
+		normalized = append(normalized, route)
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	slices.SortFunc(normalized, func(a, b Route) int {
 		if n := cmp.Compare(a.Family, b.Family); n != 0 {
 			return n
 		}
@@ -86,8 +108,7 @@ func normalize(state State, now time.Time) State {
 		}
 		return a.Gateway.Compare(b.Gateway)
 	})
-	result.Routes = slices.Compact(result.Routes)
-	return result
+	return slices.Compact(normalized)
 }
 
 // Lifetimes count down in OS snapshots; only suitability transitions invalidate
