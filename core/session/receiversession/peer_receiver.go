@@ -29,10 +29,7 @@ func (runtime *Runtime) OpenPeerOperation(
 	if !hasContinuationLimit {
 		cleanupErr := runtime.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
 		if runtime.Stopping() {
-			if cleanupErr == nil || sessioncore.IsPureShutdownError(cleanupErr) {
-				return nil, session.ErrRuntimeClosed
-			}
-			return nil, errors.Join(session.ErrRuntimeClosed, cleanupErr)
+			return nil, errors.Join(session.ErrRuntimeClosed, runtime.Err(), cleanupErr)
 		}
 		return nil, errors.Join(runtime.core.FailOperationAuthority(), cleanupErr)
 	}
@@ -45,10 +42,7 @@ func (runtime *Runtime) OpenPeerOperation(
 	if err := call.BindOperationObserver(peerOperationObserver{operation}); err != nil {
 		cleanupErr := runtime.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
 		if runtime.Stopping() {
-			if sessioncore.IsPureShutdownError(err) && (cleanupErr == nil || sessioncore.IsPureShutdownError(cleanupErr)) {
-				return nil, session.ErrRuntimeClosed
-			}
-			return nil, errors.Join(session.ErrRuntimeClosed, err, cleanupErr)
+			return nil, errors.Join(session.ErrRuntimeClosed, runtime.Err(), err, cleanupErr)
 		}
 		return nil, errors.Join(runtime.core.FailOperationAuthority(), err, cleanupErr)
 	}
@@ -337,16 +331,13 @@ func (operation *PeerOperation) claimTerminal(
 func (operation *PeerOperation) completeTerminalCleanup(cause error) {
 	operation.mu.Lock()
 	if !operation.terminalPublished {
-		if runtimeEvidence, stopping := operation.runtimeTerminalEvidence(nil); stopping {
-			if sessioncore.IsPureShutdownError(cause) {
-				cause = session.ErrRuntimeClosed
-			}
-			operation.mergeTerminalEvidenceLocked(runtimeEvidence)
-		}
 		operation.terminalDiagnostics.append(receiverPeerDiagnosticForCause(
 			cause,
 			PeerDiagnosticCleanupFailed,
 		))
+		if runtimeEvidence, stopping := operation.runtimeTerminalEvidence(nil); stopping {
+			operation.mergeTerminalEvidenceLocked(runtimeEvidence)
+		}
 	}
 	operation.terminalCleanupDone = true
 	operation.publishTerminalLocked()
@@ -488,10 +479,7 @@ func validReceiverPeerConsequence(consequence receiverPeerTerminalConsequence) b
 }
 
 func (operation *PeerOperation) activeCall() (*sessioncore.Call, error) {
-	// Check runtime stopping before operation.closed so a candidate send racing
-	// with claimTerminal during runtime shutdown reports ErrRuntimeClosed rather
-	// than ErrOperationMissing into workflow diagnostics.
-	if operation.runtimeStopping() {
+	if operation == nil || operation.rpc == nil || operation.rpc.Runtime() == nil {
 		return nil, session.ErrRuntimeClosed
 	}
 	operation.mu.Lock()

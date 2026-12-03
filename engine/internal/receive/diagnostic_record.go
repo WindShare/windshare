@@ -28,26 +28,6 @@ func (o getObservation) peerTerminated(v v2peer.ReceiverTerminationTrace, reason
 		record = record.Correlate(diagnostics.Fields{"protocol_session_id": diagnostics.Identity(o.session[:])})
 		o.control.Diagnostics.Emit(record)
 	}
-	if d := v.Disposition(); d == v2peer.ReceiverDispositionSessionUnsafe || d == v2peer.ReceiverDispositionSessionUnavailable {
-		if !peerTerminationHasWarning(v) || !o.claimPeerWarningGeneration(v.LocalGeneration()) {
-			return
-		}
-	}
-	o.emit(PeerTerminated{Value: v, LocalStop: reason})
-}
-
-func peerTerminationHasWarning(v v2peer.ReceiverTerminationTrace) bool {
-	if v.DiagnosticsTruncated() || v.PeerShutdownFailed() || v.ChannelDrainFailed() {
-		return true
-	}
-	runtimeUnavailable := v.Disposition() == v2peer.ReceiverDispositionSessionUnavailable
-	for _, cause := range v.RetainedCauseClasses() {
-		if runtimeUnavailable && cause == v2peer.ReceiverCauseRuntimeClosed {
-			continue
-		}
-		return true
-	}
-	return false
 }
 func (v ReceiverLocalStopReason) DiagnosticName() string {
 	switch v {

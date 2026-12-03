@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
-	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/networkendpoint"
@@ -395,7 +394,6 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 	run("receive", receive.ContentPathObserved{Path: receive.ContentPathDirectAndRelay})
 	run("receive", receive.FallbackObserved{Code: receive.FailurePeerNegotiation})
 	run("receive", receive.LaneAdopted{Session: protocolsession.ProtocolSessionID{3}, Lane: session.LaneIdentity{ID: 1, Epoch: 2}})
-	run("receive", receive.PeerTerminated{Value: v2peer.ReceiverTerminationTrace{}})
 	run("receive", receive.ProgressObserved{
 		Operation: receivecontract.OperationID{4}, Job: transfer.TransferJobID{5},
 		Value: transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
@@ -630,133 +628,65 @@ func TestDescribeFailureProjectsDestinationBindingAndRedactsPath(t *testing.T) {
 	}
 }
 
-type stubPeerTermination struct {
-	disposition  v2peer.ReceiverAttemptDisposition
-	truncated    bool
-	causes       []v2peer.ReceiverCauseClass
-	shutdownFail bool
-	drainFail    bool
-}
+func TestTranslateReceiveWarningSessionUnsafeAndTruncation(t *testing.T) {
+	sessionFault, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionProtocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundaryErr := transferfault.Wrap(sessionFault, protocolsession.ErrInvalidOperationFailure)
 
-func (s stubPeerTermination) Disposition() v2peer.ReceiverAttemptDisposition { return s.disposition }
-func (s stubPeerTermination) DiagnosticsTruncated() bool                     { return s.truncated }
-func (s stubPeerTermination) RetainedCauseClasses() []v2peer.ReceiverCauseClass {
-	return s.causes
-}
-func (s stubPeerTermination) PeerShutdownFailed() bool { return s.shutdownFail }
-func (s stubPeerTermination) ChannelDrainFailed() bool { return s.drainFail }
-
-func TestTranslatePeerTerminationWarningSkipsPureRuntimeClosureOnly(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		trace    stubPeerTermination
-		wantWarn bool
-		wantCode FailureCode
+		name      string
+		code      receive.FailureCode
+		cause     error
+		wantCode  FailureCode
+		wantFault transferfault.Fault
 	}{
 		{
-			name: "session unavailable runtime closed only suppresses warning",
-			trace: stubPeerTermination{
-				disposition: v2peer.ReceiverDispositionSessionUnavailable,
-				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed},
-			},
-			wantWarn: false,
+			name:     "peer protocol with raw error maps to session failed",
+			code:     receive.FailurePeerProtocol,
+			cause:    protocolsession.ErrAuthenticatedOperationViolation,
+			wantCode: FailureSessionFailed,
 		},
 		{
-			name: "session unavailable with truncated diagnostics keeps unexpected warning",
-			trace: stubPeerTermination{
-				disposition: v2peer.ReceiverDispositionSessionUnavailable,
-				truncated:   true,
-				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed},
-			},
-			wantWarn: true,
+			name:     "peer protocol without cause maps to session failed",
+			code:     receive.FailurePeerProtocol,
+			wantCode: FailureSessionFailed,
+		},
+		{
+			name:      "peer protocol with boundary error preserves session fault",
+			code:      receive.FailurePeerProtocol,
+			cause:     boundaryErr,
+			wantCode:  FailureSessionFailed,
+			wantFault: sessionFault,
+		},
+		{
+			name:     "truncated diagnostics fail conservative to unexpected even with boundary error",
+			code:     receive.FailureUnexpected,
+			cause:    boundaryErr,
 			wantCode: FailureUnexpected,
 		},
 		{
-			name: "session unavailable with truncated diagnostics and unknown cause reports unexpected instead of runtime closed",
-			trace: stubPeerTermination{
-				disposition: v2peer.ReceiverDispositionSessionUnavailable,
-				truncated:   true,
-				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed, v2peer.ReceiverCauseUnknown},
-			},
-			wantWarn: true,
-			wantCode: FailureUnexpected,
-		},
-		{
-			name: "session unavailable with secondary unknown cause surfaces unexpected instead of runtime closed",
-			trace: stubPeerTermination{
-				disposition: v2peer.ReceiverDispositionSessionUnavailable,
-				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed, v2peer.ReceiverCauseUnknown},
-			},
-			wantWarn: true,
-			wantCode: FailureUnexpected,
-		},
-		{
-			name: "session unavailable with peer shutdown failure still warns",
-			trace: stubPeerTermination{
-				disposition:  v2peer.ReceiverDispositionSessionUnavailable,
-				causes:       []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed},
-				shutdownFail: true,
-			},
-			wantWarn: true,
+			name:     "peer negotiation still maps to direct unavailable",
+			code:     receive.FailurePeerNegotiation,
+			cause:    errors.New("ice failed"),
 			wantCode: FailureDirectUnavailable,
 		},
 		{
-			name: "session unsafe with runtime closed still warns",
-			trace: stubPeerTermination{
-				disposition: v2peer.ReceiverDispositionSessionUnsafe,
-				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed},
-			},
-			wantWarn: true,
-			wantCode: FailureDirectUnavailable,
-		},
-		{
-			name: "fallback allowed with negotiation timeout still warns",
-			trace: stubPeerTermination{
-				disposition: v2peer.ReceiverDispositionFallbackAllowed,
-				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseNegotiationTimeout},
-			},
-			wantWarn: true,
-			wantCode: FailureDirectUnavailable,
+			name:      "unclassified warning falls through to DescribeFailure",
+			cause:     boundaryErr,
+			wantCode:  FailureSessionFailed,
+			wantFault: sessionFault,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := translatePeerTerminationWarning(tc.trace)
-			if ok != tc.wantWarn {
-				t.Fatalf("translatePeerTerminationWarning() = (%+v, %v), want warn=%v", got, ok, tc.wantWarn)
+			got := translateReceiveWarning(tc.code, tc.cause)
+			if got.Code != tc.wantCode {
+				t.Fatalf("translateReceiveWarning(%v, %v).Code = %q, want %q", tc.code, tc.cause, got.Code, tc.wantCode)
 			}
-			if tc.wantWarn && got.Code != tc.wantCode {
-				t.Fatalf("translatePeerTerminationWarning().Code = %q, want %q", got.Code, tc.wantCode)
+			if tc.wantFault.Valid() && got.Fault != tc.wantFault {
+				t.Fatalf("translateReceiveWarning(%v, %v).Fault = %+v, want %+v", tc.code, tc.cause, got.Fault, tc.wantFault)
 			}
 		})
-	}
-}
-
-func TestTranslateReceiveWarningUsesSealedPeerOutcome(t *testing.T) {
-	outcome := (*v2peer.ReceiverAttempt)(nil).Outcome()
-	// v2peer.ErrConfig is unknown to DescribeFailure (which would fall back to
-	// FailureUnexpected), so FailureDirectUnavailable proves translateReceiveWarning
-	// classifies via the sealed PeerOutcome.
-	if f, _ := DescribeFailure(outcome.RetainedCause()); f.Code != FailureUnexpected {
-		t.Fatalf("DescribeFailure(ErrConfig) = %+v, want FailureUnexpected baseline", f)
-	}
-	got := translateReceiveWarning(receive.Warning{
-		Cause:       outcome.RetainedCause(),
-		PeerOutcome: &outcome,
-	})
-	if got.Code != FailureDirectUnavailable {
-		t.Fatalf("translateReceiveWarning(with PeerOutcome) = %+v, want FailureDirectUnavailable", got)
-	}
-
-	if got, ok := translatePeerOutcomeWarning(stubPeerTermination{
-		disposition: v2peer.ReceiverDispositionSessionUnavailable,
-		causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCausePeerShutdown, v2peer.ReceiverCauseRuntimeClosed},
-	}); !ok || got.Code != FailureDirectUnavailable {
-		t.Fatalf("translatePeerOutcomeWarning(SessionUnavailable+PeerShutdown) = (%+v, %v), want FailureDirectUnavailable", got, ok)
-	}
-	if got, ok := translatePeerOutcomeWarning(stubPeerTermination{
-		disposition: v2peer.ReceiverDispositionSessionUnavailable,
-		causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed},
-	}); ok {
-		t.Fatalf("translatePeerOutcomeWarning(SessionUnavailable runtime_closed only) = (%+v, true), want suppressed", got)
 	}
 }

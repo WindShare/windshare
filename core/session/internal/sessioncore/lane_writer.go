@@ -471,12 +471,9 @@ func (w *laneWriter) deliver(ctx context.Context, entry *writeEntry) error {
 		w.finishEntry(entry, framechannel.SendAccepted, nil)
 		return nil
 	}
-	// Non-terminal sends interrupted purely by lane-context cancellation (or
-	// pre-acceptance channel retirement during lane shutdown) reflect writer
-	// shutdown rather than a transport or caller-context failure.
-	if entry.class != writeClassTerminal &&
-		(isPureLaneContextCancellation(ctx.Err(), sendErr) ||
-			(ctx.Err() != nil && disposition == framechannel.SendRetired)) {
+	// Non-terminal sends interrupted purely by lane-context cancellation reflect
+	// writer shutdown rather than a transport or caller-context failure.
+	if entry.class != writeClassTerminal && isPureLaneContextCancellation(ctx.Err(), sendErr) {
 		stoppedErr := protocolsession.ErrWriterStopped
 		if disposition != framechannel.SendAccepted {
 			stoppedErr = protocolsession.MarkNotSent(stoppedErr)

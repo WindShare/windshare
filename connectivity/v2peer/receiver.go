@@ -538,11 +538,6 @@ func (attempt *ReceiverAttempt) run() {
 		terminalPolicy.operationMissing = ReceiverBenignLocalOperationMissing
 	case ReceiverTerminalRemote:
 		terminalPolicy.operationMissing = ReceiverBenignRemoteOperationMissing
-	case ReceiverTerminalRuntime:
-		// If attempt.ctx was externally canceled while the runtime was stopping,
-		// Receive may wake on ctx.Done() before runtime.Done() closes and retain
-		// PeerDiagnosticContextCanceled alongside RuntimeClosed.
-		terminalPolicy.contextCanceled = executionResult.workflowContextCanceled
 	}
 	workflowClassified := classifyReceiverCause(executionResult.workflow.cause, workflowPolicy)
 	terminalClassified := classifyReceiverCause(terminalDiagnostics, terminalPolicy)

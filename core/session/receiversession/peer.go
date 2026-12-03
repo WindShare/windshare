@@ -333,35 +333,25 @@ func (operation *PeerOperation) classifyReceiveError(
 	return receiverPeerLocalEvidence(PeerProvenanceLocalOperationContract, err)
 }
 
-func (operation *PeerOperation) runtimeStopping() bool {
-	if operation == nil || operation.rpc == nil || operation.rpc.Runtime() == nil {
-		return true
-	}
-	runtime := operation.rpc.Runtime()
-	if runtime.Lifetime() == nil || runtime.Done() == nil {
-		return true
-	}
-	if runtime.Stopping() {
-		return true
-	}
-	select {
-	case <-runtime.Done():
-		return true
-	default:
-		return false
-	}
-}
-
 func (operation *PeerOperation) runtimeTerminalEvidence(
 	trigger error,
 ) (receiverPeerTerminalEvidence, bool) {
-	if !operation.runtimeStopping() {
+	if operation == nil || operation.rpc == nil || operation.rpc.Runtime() == nil {
+		return receiverPeerRuntimeEvidence(trigger), true
+	}
+	runtime := operation.rpc.Runtime()
+	if runtime.Lifetime() == nil || runtime.Done() == nil {
+		return receiverPeerRuntimeEvidence(trigger), true
+	}
+	if runtime.Stopping() {
+		return receiverPeerRuntimeEvidence(trigger), true
+	}
+	select {
+	case <-runtime.Done():
+		return receiverPeerRuntimeEvidence(trigger), true
+	default:
 		return receiverPeerTerminalEvidence{}, false
 	}
-	if sessioncore.IsPureShutdownError(trigger) {
-		trigger = session.ErrRuntimeClosed
-	}
-	return receiverPeerRuntimeEvidence(trigger), true
 }
 
 func receiverPeerLocalEvidence(

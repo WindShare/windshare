@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
-	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/framechannel"
@@ -16,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/receive"
 	"github.com/windshare/windshare/engine/internal/share"
@@ -394,7 +394,7 @@ func translateWorkflowEvent(workflow string, envelope task.Observation, publish 
 	case share.SourceOmissionsObserved:
 		return emit(SourceOmissions{Summary: value.Summary})
 	case receive.Warning:
-		return emit(Warning{Failure: translateReceiveWarning(value)})
+		return emit(Warning{Failure: translateReceiveWarning(value.Code, value.Cause)})
 	case receive.RelayConnected:
 		origin, err := relayOriginFromEndpoint(value.Endpoint)
 		if err != nil {
@@ -407,11 +407,6 @@ func translateWorkflowEvent(workflow string, envelope task.Observation, publish 
 			return true
 		}
 		return emit(translated)
-	case receive.PeerTerminated:
-		if f, ok := translatePeerTerminationWarning(value.Value); ok {
-			return emit(Warning{Failure: f})
-		}
-		return true
 	case receive.ProgressObserved:
 		return emit(TransferProgress{
 			Operation:           value.Operation,
@@ -425,7 +420,7 @@ func translateWorkflowEvent(workflow string, envelope task.Observation, publish 
 		return emit(Fallback{
 			From:    TransportWebRTC,
 			To:      TransportRelay,
-			Failure: translateReceiveWarning(receive.Warning{Code: value.Code}),
+			Failure: translateReceiveWarning(value.Code, nil),
 		})
 	case receive.LaneAdopted:
 		return emit(LaneAdopted{Session: value.Session, Lane: value.Lane, Transport: TransportWebRTC})
@@ -524,83 +519,28 @@ func translateContentPath(path receive.ContentPath) ContentPath {
 	}
 }
 
-func translateReceiveWarning(value receive.Warning) Failure {
-	if mapped, ok := classifyReceiveCode(value.Code); ok {
-		return Failure{Code: mapped}
+func translateReceiveWarning(code receive.FailureCode, cause error) Failure {
+	mapped, ok := classifyReceiveCode(code)
+	if !ok {
+		if f, ok := DescribeFailure(cause); ok {
+			return f
+		}
+		return Failure{Code: FailureUnexpected}
 	}
-	// A sealed peer attempt outcome carries text-free diagnostic classes that
-	// DescribeFailure does not import; classify them through the shared peer
-	// warning rules so default and verbose/trace modes agree.
-	if value.PeerOutcome != nil {
-		if f, ok := translatePeerOutcomeWarning(*value.PeerOutcome); ok {
+	if mapped == FailureSessionFailed {
+		if f, ok := describeBoundaryFailure(cause); ok && f.Code == FailureSessionFailed {
 			return f
 		}
 	}
-	if f, ok := DescribeFailure(value.Cause); ok {
-		return f
-	}
-	return Failure{Code: FailureUnexpected}
+	return Failure{Code: mapped}
 }
 
-type peerOutcomeSummary interface {
-	Disposition() v2peer.ReceiverAttemptDisposition
-	DiagnosticsTruncated() bool
-	RetainedCauseClasses() []v2peer.ReceiverCauseClass
-}
-
-type peerTerminationSummary interface {
-	peerOutcomeSummary
-	PeerShutdownFailed() bool
-	ChannelDrainFailed() bool
-}
-
-func translatePeerOutcomeWarning(value peerOutcomeSummary) (Failure, bool) {
-	runtimeUnavailable := value.Disposition() == v2peer.ReceiverDispositionSessionUnavailable
-	for _, cause := range value.RetainedCauseClasses() {
-		// Runtime closure under SessionUnavailable is a consequence of the
-		// session stopping (already reported by transfer settlement), not an
-		// independent direct-path failure.
-		if runtimeUnavailable && cause == v2peer.ReceiverCauseRuntimeClosed {
-			continue
-		}
-		if f, ok := classifyReceiverCauseClass(cause); ok {
-			return f, true
-		}
-	}
-	if value.DiagnosticsTruncated() {
-		return Failure{Code: FailureUnexpected}, true
-	}
-	return Failure{}, false
-}
-
-func translatePeerTerminationWarning(value peerTerminationSummary) (Failure, bool) {
-	if f, ok := translatePeerOutcomeWarning(value); ok {
-		return f, true
-	}
-	if value.PeerShutdownFailed() || value.ChannelDrainFailed() {
-		return Failure{Code: FailureDirectUnavailable}, true
-	}
-	return Failure{}, false
-}
-
-func classifyReceiverCauseClass(value v2peer.ReceiverCauseClass) (Failure, bool) {
-	switch value {
-	case v2peer.ReceiverCauseChannelAdmission:
-		return Failure{Code: FailureDirectAdmission}, true
-	case v2peer.ReceiverCauseDeadline:
-		return Failure{Code: FailureDeadline}, true
-	case v2peer.ReceiverCauseUnknown:
-		return Failure{Code: FailureUnexpected}, true
-	case v2peer.ReceiverCauseRuntimeClosed, v2peer.ReceiverCauseConfiguration,
-		v2peer.ReceiverCauseOperationMissing, v2peer.ReceiverCauseNegotiationTimeout,
-		v2peer.ReceiverCauseAdmissionTimeout, v2peer.ReceiverCauseCandidateLimit,
-		v2peer.ReceiverCauseEventCapacity, v2peer.ReceiverCauseNegotiation,
-		v2peer.ReceiverCauseProtocol, v2peer.ReceiverCausePeerShutdown,
-		v2peer.ReceiverCauseChannelDrain:
-		return Failure{Code: FailureDirectUnavailable}, true
-	default:
+func describeBoundaryFailure(cause error) (Failure, bool) {
+	boundary, ok := errors.AsType[*transferfault.BoundaryError](cause)
+	if !ok || boundary == nil {
 		return Failure{}, false
 	}
+	return FailureFromFault(boundary.Fault())
 }
 
 func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {

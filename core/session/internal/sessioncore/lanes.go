@@ -382,7 +382,7 @@ func (lanes *runtimeLanes) respondBelowReplayWindow(preferred session.LaneIdenti
 		selected.writer != nil && selected.writer.EnqueueControl(reply, nil) == nil {
 		target = selected.identity
 		status = sessionobs.SendStatusConfirmed
-	} else if lanes.runtime.ctx.Err() == nil {
+	} else if !lanes.runtime.Stopping() {
 		for _, fallback := range lanes.snapshot() {
 			if fallback.identity == preferred || fallback.writer == nil {
 				continue

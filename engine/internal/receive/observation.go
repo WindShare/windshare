@@ -32,19 +32,18 @@ type observedSource struct {
 	kind     ObservationSource
 }
 type observationState struct {
-	control               task.Control
-	detailed              bool
-	metrics               *downloadmetrics.Metrics
-	mu                    sync.Mutex
-	sources               []observedSource
-	relays                map[v2.RelayIdentity]observedSource
-	warnedPeerGenerations map[uint64]struct{}
-	protocol              observationstream.Producer[sessionobs.ProtocolObservation]
-	failure               error
-	localFailure          LocalFailure
-	failureCode           FailureCode
-	destination           string
-	cleanupError          error
+	control      task.Control
+	detailed     bool
+	metrics      *downloadmetrics.Metrics
+	mu           sync.Mutex
+	sources      []observedSource
+	relays       map[v2.RelayIdentity]observedSource
+	protocol     observationstream.Producer[sessionobs.ProtocolObservation]
+	failure      error
+	localFailure LocalFailure
+	failureCode  FailureCode
+	destination  string
+	cleanupError error
 }
 type getObservation struct {
 	*observationState
@@ -104,7 +103,6 @@ func (o getObservation) completeGeneration() {
 		settled = append(settled, source)
 	}
 	o.relays = nil
-	o.warnedPeerGenerations = nil
 	o.mu.Unlock()
 	for _, source := range settled {
 		loss := source.complete()
@@ -120,7 +118,6 @@ func (o getObservation) complete() {
 	}
 	o.relays = nil
 	o.sources = nil
-	o.warnedPeerGenerations = nil
 	o.mu.Unlock()
 	for _, source := range sources {
 		loss := source.complete()
@@ -169,47 +166,7 @@ func (o getObservation) warning(cause error) {
 		o.emit(Warning{Cause: cause})
 	}
 }
-func (o getObservation) warningCode(code FailureCode) { o.emit(Warning{Code: code}) }
-
-// claimPeerWarningGeneration deduplicates user-facing warnings for the same
-// session-terminal peer attempt across monitorReceiverPeer and PeerTerminated
-// while keeping full diagnostic trace emission intact.
-func (o getObservation) claimPeerWarningGeneration(generation uint64) bool {
-	if generation == 0 || o.observationState == nil {
-		return true
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.warnedPeerGenerations == nil {
-		o.warnedPeerGenerations = make(map[uint64]struct{})
-	}
-	if _, exists := o.warnedPeerGenerations[generation]; exists {
-		return false
-	}
-	o.warnedPeerGenerations[generation] = struct{}{}
-	return true
-}
-
-func (o getObservation) peerWarning(outcome *v2peer.ReceiverAttemptOutcome, cause error, fallbackCode FailureCode) {
-	if outcome != nil {
-		if !o.claimPeerWarningGeneration(outcome.LocalGeneration()) {
-			return
-		}
-		code := FailureCode(0)
-		if cause == nil && !outcome.DiagnosticsTruncated() && len(outcome.RetainedCauseClasses()) == 0 {
-			code = fallbackCode
-		}
-		o.emit(Warning{Code: code, Cause: cause, PeerOutcome: outcome})
-		return
-	}
-	if cause != nil {
-		o.warning(cause)
-		return
-	}
-	if fallbackCode != 0 {
-		o.warningCode(fallbackCode)
-	}
-}
+func (o getObservation) warningCode(code FailureCode)      { o.emit(Warning{Code: code}) }
 func (o getObservation) relayConnected(v v2.RelayEndpoint) { o.emit(RelayConnected{Endpoint: v}) }
 func (o getObservation) receiverRecovery(v relayset.ReceiverRecoveryObservation) {
 	o.emit(RecoveryObserved{Value: v})

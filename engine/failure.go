@@ -546,10 +546,14 @@ func classifyReceiveCode(code receive.FailureCode) (FailureCode, bool) {
 	case receive.FailureRetainedOutputMissing:
 		return FailureRetainedOutputMissing, true
 	case receive.FailurePeerConfiguration, receive.FailurePeerNegotiation,
-		receive.FailurePeerProtocol, receive.FailurePeerSignaling, receive.FailurePeerStopped:
+		receive.FailurePeerSignaling, receive.FailurePeerStopped:
 		return FailureDirectUnavailable, true
+	case receive.FailurePeerProtocol:
+		return FailureSessionFailed, true
 	case receive.FailureShareStopped:
 		return FailureShareStopped, true
+	case receive.FailureUnexpected:
+		return FailureUnexpected, true
 	default:
 		return "", false
 	}

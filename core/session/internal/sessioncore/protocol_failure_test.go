@@ -3,7 +3,6 @@ package sessioncore
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -12,7 +11,6 @@ import (
 	"github.com/windshare/windshare/core/session"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
-	transferfault "github.com/windshare/windshare/core/transfer/fault"
 )
 
 func TestProtocolErrorTracingLeavesDisabledInboundHotPathUnbound(t *testing.T) {
@@ -28,99 +26,6 @@ func TestProtocolErrorTracingLeavesDisabledInboundHotPathUnbound(t *testing.T) {
 	}
 	if runtime.protocolOperationTracingEnabled() {
 		t.Fatal("disabled trace unexpectedly enabled")
-	}
-}
-
-func TestIsPureShutdownError(t *testing.T) {
-	t.Run("accepts shutdown sentinels, MarkNotSent, and nested joins", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			err  error
-		}{
-			{"runtime closed", session.ErrRuntimeClosed},
-			{"operation missing", session.ErrOperationMissing},
-			{"session terminated", protocolsession.ErrSessionTerminated},
-			{"writer stopped", protocolsession.ErrWriterStopped},
-			{"writer terminal", protocolsession.ErrWriterTerminal},
-			{"marked not sent", protocolsession.MarkNotSent(protocolsession.ErrWriterStopped)},
-			{"join with nil", errors.Join(session.ErrRuntimeClosed, nil)},
-			{"nested join", errors.Join(errors.Join(session.ErrOperationMissing, protocolsession.MarkNotSent(protocolsession.ErrSessionTerminated)), session.ErrRuntimeClosed)},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				if !IsPureShutdownError(tc.err) {
-					t.Fatalf("IsPureShutdownError(%v) = false, want true", tc.err)
-				}
-			})
-		}
-	})
-
-	t.Run("fails closed on semantic boundaries, unknown wrappers, and unrelated causes", func(t *testing.T) {
-		sessionFault, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionProtocol)
-		if err != nil {
-			t.Fatal(err)
-		}
-		boundaryErr := transferfault.Wrap(sessionFault, session.ErrRuntimeClosed)
-		customWrapped := fmt.Errorf("custom wrapper must not be stripped: %w", session.ErrRuntimeClosed)
-		laneErr := protocolsession.MarkNotSent(&laneDeliveryError{err: errors.New("write failed")})
-		unrelatedJoin := errors.Join(session.ErrRuntimeClosed, errors.New("other error"))
-
-		for _, tc := range []struct {
-			name string
-			err  error
-		}{
-			{"nil", nil},
-			{"bare ErrNotSent", protocolsession.ErrNotSent},
-			{"boundary error", boundaryErr},
-			{"marked boundary error", protocolsession.MarkNotSent(boundaryErr)},
-			{"arbitrary single wrapper", customWrapped},
-			{"lane delivery error", laneErr},
-			{"unrelated sibling", unrelatedJoin},
-			{"empty multi-error", emptyErrorTree{}},
-			{"context canceled", context.Canceled},
-			{"marked context canceled", protocolsession.MarkNotSent(context.Canceled)},
-			{"rpc delivery wrapper", &rpcDeliveryWrapper{sentinel: errRequestNotDelivered, cause: session.ErrRuntimeClosed}},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				if IsPureShutdownError(tc.err) {
-					t.Fatalf("IsPureShutdownError(%v) = true, want false", tc.err)
-				}
-			})
-		}
-
-		deep := error(session.ErrRuntimeClosed)
-		for range maxPeerStoppingErrorDepth + 4 {
-			deep = errors.Join(deep, session.ErrRuntimeClosed)
-		}
-		if IsPureShutdownError(deep) {
-			t.Fatal("IsPureShutdownError accepted error exceeding depth limit")
-		}
-	})
-}
-
-func TestRPCPeerStoppingErrorsNormalizeAtProducer(t *testing.T) {
-	runtimeErr := fmt.Errorf("pump failed: %w", errors.New("peer stopped"))
-	runtime := &Runtime{err: runtimeErr}
-
-	notSent := rpcNotSentError(runtime, protocolsession.MessagePeerOffer, errRequestNotDelivered, protocolsession.MarkNotSent(protocolsession.ErrWriterStopped), true)
-	if !errors.Is(notSent, session.ErrRuntimeClosed) || !protocolsession.IsNotSent(notSent) || errors.Unwrap(notSent) != session.ErrRuntimeClosed {
-		t.Fatalf("peer not-sent stopping error = %v (unwrap=%v notSent=%v), want MarkNotSent(ErrRuntimeClosed)",
-			notSent, errors.Unwrap(notSent), protocolsession.IsNotSent(notSent))
-	}
-
-	uncertain := rpcUncertainError(runtime, protocolsession.MessagePeerCandidate, errContinuationNotDelivered, protocolsession.ErrWriterTerminal, true)
-	if !errors.Is(uncertain, session.ErrRuntimeClosed) || protocolsession.IsNotSent(uncertain) || errors.Unwrap(uncertain) != session.ErrRuntimeClosed {
-		t.Fatalf("peer uncertain stopping error = %v (unwrap=%v notSent=%v), want MarkSendUncertain(ErrRuntimeClosed)",
-			uncertain, errors.Unwrap(uncertain), protocolsession.IsNotSent(uncertain))
-	}
-
-	nonPeer := rpcNotSentError(runtime, protocolsession.MessageListChildren, errRequestNotDelivered, protocolsession.MarkNotSent(protocolsession.ErrWriterStopped), true)
-	if !errors.Is(nonPeer, errRequestNotDelivered) || !errors.Is(nonPeer, runtimeErr) {
-		t.Fatalf("non-peer stopping error lost delivery/runtime context: %v", nonPeer)
-	}
-
-	laneFailure := rpcNotSentError(runtime, protocolsession.MessagePeerCandidate, errContinuationNotDelivered, protocolsession.MarkNotSent(&laneDeliveryError{err: errors.New("write failed")}), true)
-	if !errors.Is(laneFailure, errContinuationNotDelivered) {
-		t.Fatalf("peer lane delivery failure was stripped: %v", laneFailure)
 	}
 }
 
@@ -288,19 +193,19 @@ func TestLaneWriterStopOmitsBareLaneCancellationFromDrainedEntries(t *testing.T)
 		}
 		gotFirst := <-firstErr
 		if !errors.Is(gotFirst, protocolsession.ErrWriterStopped) || protocolsession.IsNotSent(gotFirst) ||
-			errors.Is(gotFirst, context.Canceled) || !IsPureShutdownError(gotFirst) {
-			t.Fatalf("in-flight send on lane cancel = %v (notSent=%v pure=%v), want unmarked ErrWriterStopped",
-				gotFirst, protocolsession.IsNotSent(gotFirst), IsPureShutdownError(gotFirst))
+			errors.Is(gotFirst, context.Canceled) {
+			t.Fatalf("in-flight send on lane cancel = %v (notSent=%v), want unmarked ErrWriterStopped without context.Canceled",
+				gotFirst, protocolsession.IsNotSent(gotFirst))
 		}
 		gotQueued := <-queuedErr
 		if !errors.Is(gotQueued, protocolsession.ErrWriterStopped) || !protocolsession.IsNotSent(gotQueued) ||
-			errors.Is(gotQueued, context.Canceled) || !IsPureShutdownError(gotQueued) {
-			t.Fatalf("drained queued send on lane cancel = %v (notSent=%v pure=%v), want MarkNotSent(ErrWriterStopped) without context.Canceled",
-				gotQueued, protocolsession.IsNotSent(gotQueued), IsPureShutdownError(gotQueued))
+			errors.Is(gotQueued, context.Canceled) {
+			t.Fatalf("drained queued send on lane cancel = %v (notSent=%v), want MarkNotSent(ErrWriterStopped) without context.Canceled",
+				gotQueued, protocolsession.IsNotSent(gotQueued))
 		}
 	})
 
-	t.Run("SendRetired during lane shutdown yields MarkNotSent ErrWriterStopped", func(t *testing.T) {
+	t.Run("SendRetired wrapping transport cause stays preserved even during lane cancel", func(t *testing.T) {
 		base, peer := newMemoryChannelPair()
 		t.Cleanup(func() {
 			_ = base.Close()
@@ -328,13 +233,13 @@ func TestLaneWriterStopOmitsBareLaneCancellationFromDrainedEntries(t *testing.T)
 		}()
 		<-ch.started
 		cancelLane()
-		if err := <-runDone; !errors.Is(err, context.Canceled) {
-			t.Fatalf("writer.Run err = %v, want context.Canceled", err)
+		if err := <-runDone; !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("writer.Run err = %v, want io.ErrClosedPipe", err)
 		}
 		got := <-firstErr
-		if !errors.Is(got, protocolsession.ErrWriterStopped) || !protocolsession.IsNotSent(got) || !IsPureShutdownError(got) {
-			t.Fatalf("SendRetired during lane shutdown = %v (notSent=%v pure=%v), want MarkNotSent(ErrWriterStopped)",
-				got, protocolsession.IsNotSent(got), IsPureShutdownError(got))
+		if !errors.Is(got, io.ErrClosedPipe) || !protocolsession.IsNotSent(got) {
+			t.Fatalf("SendRetired transport cause = %v (notSent=%v), want MarkNotSent with io.ErrClosedPipe",
+				got, protocolsession.IsNotSent(got))
 		}
 	})
 
@@ -382,10 +287,10 @@ func TestLaneWriterStopOmitsBareLaneCancellationFromDrainedEntries(t *testing.T)
 		<-runDone
 		gotFirst := <-firstErr
 		gotQueued := <-queuedErr
-		if !errors.Is(gotFirst, io.ErrClosedPipe) || IsPureShutdownError(gotFirst) {
+		if !errors.Is(gotFirst, io.ErrClosedPipe) {
 			t.Fatalf("in-flight real transport failure = %v, want io.ErrClosedPipe", gotFirst)
 		}
-		if !errors.Is(gotQueued, io.ErrClosedPipe) || !protocolsession.IsNotSent(gotQueued) || IsPureShutdownError(gotQueued) {
+		if !errors.Is(gotQueued, io.ErrClosedPipe) || !protocolsession.IsNotSent(gotQueued) {
 			t.Fatalf("drained real transport failure = %v, want MarkNotSent with io.ErrClosedPipe", gotQueued)
 		}
 	})

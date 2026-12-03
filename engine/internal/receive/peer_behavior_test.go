@@ -12,6 +12,7 @@ import (
 	"github.com/windshare/windshare/connectivity/nativepeer"
 	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2peer/peerset"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -34,7 +35,7 @@ func TestReceiverPeerDispositionOwnsSessionClosure(t *testing.T) {
 		warning     bool
 	}{
 		{"path failure", receiverPeerFallbackAllowed, receiverPeerFailed, 0, false, false},
-		{"session unavailable", receiverPeerSessionUnavailable, receiverPeerRuntimeTerminal, 0, false, true},
+		{"session unavailable", receiverPeerSessionUnavailable, receiverPeerRuntimeTerminal, 0, false, false},
 		{"session unsafe", receiverPeerSessionUnsafe, receiverPeerSessionFatal, 1, false, true},
 		{"local stop with residue", receiverPeerLocalStop, 0, 0, true, false},
 	} {
@@ -158,20 +159,16 @@ func TestPeerSetResultPreservesSessionUnavailableVsUnsafeMonitorBehavior(t *test
 	cleanUnavailable := stoppingRuntimePeerSetResult(t, nil)
 	cleanMonitorOutcome := monitorOutcomeFromPeerSetResult(cleanUnavailable)
 	if cleanMonitorOutcome.disposition != receiverPeerSessionUnavailable ||
-		cleanMonitorOutcome.attemptOutcome == nil ||
-		cleanMonitorOutcome.warnsOnSessionUnavailable() ||
-		!isRuntimeClosureOnlyOutcome(*cleanMonitorOutcome.attemptOutcome) ||
+		cleanMonitorOutcome.diagnosticsTruncated ||
 		!errors.Is(cleanMonitorOutcome.retainedCause, session.ErrRuntimeClosed) {
-		t.Fatalf("clean unavailable outcome = %+v, want SessionUnavailable runtime-closed-only preserving ErrRuntimeClosed", cleanMonitorOutcome)
-	}
-	if isRuntimeClosureOnlyOutcome(v2peer.ReceiverAttemptOutcome{}) {
-		t.Fatal("empty outcome was treated as runtime-closure-only")
+		t.Fatalf("clean unavailable outcome = %+v, want SessionUnavailable preserving ErrRuntimeClosed", cleanMonitorOutcome)
 	}
 
 	secondaryUnavailable := stoppingRuntimePeerSetResult(t, shutdownErr)
 	secondaryMonitorOutcome := monitorOutcomeFromPeerSetResult(secondaryUnavailable)
-	if secondaryMonitorOutcome.attemptOutcome == nil || !secondaryMonitorOutcome.warnsOnSessionUnavailable() {
-		t.Fatalf("secondary unavailable outcome = %+v, want sealed outcome with warning", secondaryMonitorOutcome)
+	if secondaryMonitorOutcome.disposition != receiverPeerSessionUnavailable ||
+		!errors.Is(secondaryMonitorOutcome.retainedCause, shutdownErr) {
+		t.Fatalf("secondary unavailable outcome = %+v, want SessionUnavailable retaining teardown error", secondaryMonitorOutcome)
 	}
 
 	for _, test := range []struct {
@@ -185,22 +182,21 @@ func TestPeerSetResultPreservesSessionUnavailableVsUnsafeMonitorBehavior(t *test
 		wantCause   error
 	}{
 		{
-			name:        "runtime stopping with runtime-closed only emits no warning and does not close runtime",
+			name:        "runtime stopping emits no warning and does not close runtime",
 			outcome:     cleanMonitorOutcome,
 			wantSignal:  receiverPeerRuntimeTerminal,
 			wantCloses:  0,
 			wantWarning: false,
 		},
 		{
-			name:        "runtime stopping with secondary teardown failure warns without closing runtime",
+			name:        "runtime stopping with secondary teardown failure stays quiet to users without closing runtime",
 			outcome:     secondaryMonitorOutcome,
 			wantSignal:  receiverPeerRuntimeTerminal,
 			wantCloses:  0,
-			wantWarning: true,
-			wantCause:   shutdownErr,
+			wantWarning: false,
 		},
 		{
-			name: "session unsafe wrapping runtime closed still warns and closes runtime",
+			name: "session unsafe wrapping boundary error warns with peer protocol code and closes runtime",
 			outcome: receiverPeerMonitorOutcome{
 				disposition:   receiverPeerSessionUnsafe,
 				retainedCause: boundaryRuntimeClosed,
@@ -208,6 +204,20 @@ func TestPeerSetResultPreservesSessionUnavailableVsUnsafeMonitorBehavior(t *test
 			wantSignal:  receiverPeerSessionFatal,
 			wantCloses:  1,
 			wantWarning: true,
+			wantCode:    FailurePeerProtocol,
+			wantCause:   boundaryRuntimeClosed,
+		},
+		{
+			name: "session unsafe with truncated diagnostics warns conservatively with FailureUnexpected",
+			outcome: receiverPeerMonitorOutcome{
+				disposition:          receiverPeerSessionUnsafe,
+				retainedCause:        boundaryRuntimeClosed,
+				diagnosticsTruncated: true,
+			},
+			wantSignal:  receiverPeerSessionFatal,
+			wantCloses:  1,
+			wantWarning: true,
+			wantCode:    FailureUnexpected,
 			wantCause:   boundaryRuntimeClosed,
 		},
 		{
@@ -229,6 +239,7 @@ func TestPeerSetResultPreservesSessionUnavailableVsUnsafeMonitorBehavior(t *test
 			wantSignal:  receiverPeerSessionFatal,
 			wantCloses:  1,
 			wantWarning: true,
+			wantCode:    FailurePeerProtocol,
 			wantCause:   shutdownErr,
 		},
 		{
@@ -280,83 +291,72 @@ func TestPeerSetResultPreservesSessionUnavailableVsUnsafeMonitorBehavior(t *test
 			if test.wantCause != nil && !errors.Is(warning.Cause, test.wantCause) {
 				t.Fatalf("warning.Cause=%v, want %v", warning.Cause, test.wantCause)
 			}
-			if test.outcome.attemptOutcome != nil && warning.PeerOutcome == nil {
-				t.Fatalf("warning omitted sealed PeerOutcome for %+v", test.outcome)
-			}
 		})
 	}
 }
 
-func TestPeerTerminationAndMonitorDeduplicateSessionTerminalWarnings(t *testing.T) {
+func TestPeerTerminationEmitsDiagnosticRecordWithoutUserWarning(t *testing.T) {
 	shutdownErr := errors.New("peer shutdown failed")
-	for _, monitorFirst := range []bool{true, false} {
-		name := "peerTerminated before monitor"
-		if monitorFirst {
-			name = "monitor before peerTerminated"
-		}
-		t.Run(name, func(t *testing.T) {
-			factory, err := v2peer.NewReceiverFactory(v2peer.ReceiverFactoryConfig{
-				Native: &nativepeer.NativePeerConnectivity{},
-				PeerConnections: v2peer.ReceiverPeerConnectionFactoryFunc(func(pion.Configuration) (v2peer.ReceiverPeerConnection, error) {
-					return &fakeTestPeerConnection{closeErr: shutdownErr}, nil
-				}),
-				DataChannels: v2peer.DataChannelAdapterFunc(func(*pion.DataChannel) (v2peer.PeerDataChannel, error) {
-					return &fakeTestPeerChannel{opened: make(chan struct{}), done: make(chan struct{})}, nil
-				}),
-				ReceiverTerminationObservationCapacity: 1,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			signaling, err := v2peer.NewRuntimeReceiverSignaling(&receiversession.Runtime{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			receiverSession, err := peerset.OpenReceiverSession(t.Context(), peerset.Config{}, peerset.ReceiverConfig{
-				Factory:   factory,
-				Signaling: signaling,
-				Lanes:     fakeTestPeerLanes{},
-				Demand:    peerset.ContentDemand,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			<-receiverSession.Done()
-			trace := <-factory.ReceiverTerminationObservations()
-			outcome := monitorOutcomeFromPeerSetResult(receiverSession.Result())
+	factory, err := v2peer.NewReceiverFactory(v2peer.ReceiverFactoryConfig{
+		Native: &nativepeer.NativePeerConnectivity{},
+		PeerConnections: v2peer.ReceiverPeerConnectionFactoryFunc(func(pion.Configuration) (v2peer.ReceiverPeerConnection, error) {
+			return &fakeTestPeerConnection{closeErr: shutdownErr}, nil
+		}),
+		DataChannels: v2peer.DataChannelAdapterFunc(func(*pion.DataChannel) (v2peer.PeerDataChannel, error) {
+			return &fakeTestPeerChannel{opened: make(chan struct{}), done: make(chan struct{})}, nil
+		}),
+		ReceiverTerminationObservationCapacity: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signaling, err := v2peer.NewRuntimeReceiverSignaling(&receiversession.Runtime{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiverSession, err := peerset.OpenReceiverSession(t.Context(), peerset.Config{}, peerset.ReceiverConfig{
+		Factory:   factory,
+		Signaling: signaling,
+		Lanes:     fakeTestPeerLanes{},
+		Demand:    peerset.ContentDemand,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-receiverSession.Done()
+	trace := <-factory.ReceiverTerminationObservations()
 
-			var emitted []task.Event
-			observation := newObservation(task.Control{
-				Emit: func(event task.Event) bool {
-					emitted = append(emitted, event)
-					return true
-				},
-			}, true, nil)
+	stream, err := diagnostics.NewStream(8, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var emitted []task.Event
+	observation := newObservation(task.Control{
+		Emit: func(event task.Event) bool {
+			emitted = append(emitted, event)
+			return true
+		},
+		Diagnostics: stream.Sink(),
+	}, true, nil)
+	observation.session = protocolsession.ProtocolSessionID{7}
+	observation.peerTerminated(trace, ReceiverLocalStopRuntimeSessionFailure)
+	stream.Close()
 
-			runMonitor := func() {
-				attempt := newCLIReceiverPeerAttempt()
-				attempt.finishOutcome(outcome)
-				(&runner{}).monitorReceiverPeer(attempt, &testRuntimeCloser{}, protocolsession.ProtocolSessionID{1}, observation, nil)
-			}
-			if monitorFirst {
-				runMonitor()
-				observation.peerTerminated(trace, ReceiverLocalStopRuntimeSessionFailure)
-			} else {
-				observation.peerTerminated(trace, ReceiverLocalStopRuntimeSessionFailure)
-				runMonitor()
-			}
-
-			warningCount := 0
-			for _, ev := range emitted {
-				switch ev.(type) {
-				case Warning, PeerTerminated:
-					warningCount++
-				}
-			}
-			if warningCount != 1 {
-				t.Fatalf("emitted warning-bearing events = %d (%#v), want exactly 1", warningCount, emitted)
-			}
-		})
+	if len(emitted) != 0 {
+		t.Fatalf("peerTerminated emitted user task events %#v, want none", emitted)
+	}
+	var records []diagnostics.Record
+	for rec := range stream.Records() {
+		records = append(records, rec)
+	}
+	if len(records) != 1 || records[0].Name() != "receiver_termination" {
+		t.Fatalf("diagnostic records = %+v, want single receiver_termination record", records)
+	}
+	payload := records[0].Payload()
+	if payload.Get("disposition").Text() != string(v2peer.ReceiverDispositionSessionUnavailable) ||
+		!payload.Get("peer_shutdown_failed").Bool() ||
+		payload.Get("local_stop_reason").Text() != "runtime_session_failure" {
+		t.Fatalf("receiver_termination payload = %+v, want session_unavailable + peer_shutdown_failed=true", payload)
 	}
 }
 func TestReceiverPeerReadyDetachAndCloseJoin(t *testing.T) {

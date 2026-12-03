@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -203,6 +204,7 @@ type operationTable struct {
 	tombstoneHead   *operationRecord
 	tombstoneTail   *operationRecord
 	terminal        bool
+	terminalAtomic  atomic.Bool
 	peerSlots       map[uint8]*retiredPeerSlot
 	capacityChanged chan struct{}
 }
@@ -446,6 +448,7 @@ func (table *operationTable) TerminateLocal() error {
 		return protocolsession.ErrSessionTerminated
 	}
 	table.terminal = true
+	table.terminalAtomic.Store(true)
 	clear(table.active)
 	table.clearTombstonesLocked()
 	table.notifyCapacityLocked()
@@ -456,9 +459,7 @@ func (table *operationTable) Terminated() bool {
 	if table == nil {
 		return true
 	}
-	table.mu.Lock()
-	defer table.mu.Unlock()
-	return table.terminal
+	return table.terminalAtomic.Load()
 }
 
 func (table *operationTable) ActiveCount() int {
@@ -522,6 +523,7 @@ func (table *operationTable) observeLocked(
 	}
 	if message.Kind() == protocolsession.MessageSessionTerminal {
 		table.terminal = true
+		table.terminalAtomic.Store(true)
 		clear(table.active)
 		table.clearTombstonesLocked()
 		table.notifyCapacityLocked()
