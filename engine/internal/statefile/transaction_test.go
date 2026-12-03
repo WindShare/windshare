@@ -298,3 +298,65 @@ func TestReadDoesNotEscalateOnInvalidPathStatError(t *testing.T) {
 		t.Fatalf("PathError.Path = %q, want %q (must not fall through to .lock or expose commit.json)", pathErr.Path, badPath)
 	}
 }
+
+func TestRecoverFailsClosedOnNonRegularAndStatError(t *testing.T) {
+	t.Run("directory commit log reports ErrCorruptCommit without modifying settings", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := Write(t.Context(), path, []byte("original")); err != nil {
+			t.Fatal(err)
+		}
+		commitPath := filepath.Join(StateDirectory(path), commitName)
+		if err := os.MkdirAll(commitPath, privateDirectoryMode); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := ReadSettings(t.Context(), path)
+		if !errors.Is(err, ErrCorruptCommit) {
+			t.Fatalf("ReadSettings() err = %v, want ErrCorruptCommit", err)
+		}
+		pathErr, ok := errors.AsType[*fs.PathError](err)
+		if !ok || pathErr.Path != commitPath {
+			t.Fatalf("ReadSettings() path error = %#v, want Path=%q", pathErr, commitPath)
+		}
+		err = Transact(t.Context(), path, func(*Transaction) error {
+			t.Fatal("callback ran despite non-regular commit directory")
+			return nil
+		})
+		if !errors.Is(err, ErrCorruptCommit) {
+			t.Fatalf("Transact() err = %v, want ErrCorruptCommit", err)
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil || string(data) != "original" {
+			t.Fatalf("settings = (%q, %v), want original", data, readErr)
+		}
+	})
+
+	t.Run("stat failure fails closed without applying or removing commit", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := Write(t.Context(), path, []byte("original")); err != nil {
+			t.Fatal(err)
+		}
+		changes := []mutation{{Name: Settings, Data: []byte("updated")}, {Name: CommunityEligibility, Data: []byte("{}")}}
+		commitData, _ := json.Marshal(changes)
+		commitPath := filepath.Join(StateDirectory(path), commitName)
+		if err := Write(t.Context(), commitPath, commitData); err != nil {
+			t.Fatal(err)
+		}
+
+		statFailure := &fs.PathError{Op: "stat", Path: commitPath, Err: fs.ErrInvalid}
+		tx := &Transaction{path: path}
+		err := tx.recoverWith(t.Context(), func(string) (*os.File, error) {
+			return nil, statFailure
+		})
+		if !errors.Is(err, statFailure) || errors.Is(err, ErrCorruptCommit) {
+			t.Fatalf("recoverWith() err = %v, want exact stat failure (not ErrCorruptCommit)", err)
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil || string(data) != "original" {
+			t.Fatalf("settings mutated after stat failure: (%q, %v)", data, readErr)
+		}
+		if _, statErr := os.Stat(commitPath); statErr != nil {
+			t.Fatalf("commit log disappeared after stat failure: %v", statErr)
+		}
+	})
+}

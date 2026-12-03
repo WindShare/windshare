@@ -130,21 +130,14 @@ func (tx *Transaction) Read(name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	file, err := os.Open(path)
+	file, err := OpenRegular(path)
 	if err != nil {
-		if parentNotDirectory(path) {
+		if !errors.Is(err, ErrNotRegularFile) && parentNotDirectory(path) {
 			return nil, &fs.PathError{Op: "read", Path: path, Err: ErrParentNotDirectory}
 		}
 		return nil, err
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, &fs.PathError{Op: "read", Path: path, Err: ErrNotRegularFile}
-	}
 	data, err := io.ReadAll(io.LimitReader(file, maximumCommitBytes+1))
 	if err != nil {
 		return nil, err
@@ -250,20 +243,24 @@ func (tx *Transaction) commit(ctx context.Context) error {
 }
 
 func (tx *Transaction) recover(ctx context.Context) error {
+	return tx.recoverWith(ctx, OpenRegular)
+}
+
+func (tx *Transaction) recoverWith(ctx context.Context, open func(string) (*os.File, error)) error {
 	path := filepath.Join(StateDirectory(tx.path), commitName)
-	file, err := os.Open(path)
+	file, err := open(path)
 	if errors.Is(err, os.ErrNotExist) || isNotDirError(err) {
 		// When only the .state sidecar path is a non-directory on Unix, no
 		// pending commit exists; match Windows so sidecar accesses report
 		// ErrParentNotDirectory on the path they actually touch.
 		return nil
 	}
+	if errors.Is(err, ErrNotRegularFile) {
+		slog.Debug("local_state_recovery_rejected", "settings_path", tx.path, "commit_path", path, "reason", "not_regular_file")
+		return &fs.PathError{Op: "read", Path: path, Err: ErrCorruptCommit}
+	}
 	if err != nil {
 		return err
-	}
-	if info, statErr := file.Stat(); statErr == nil && !info.Mode().IsRegular() {
-		_ = file.Close()
-		return &fs.PathError{Op: "read", Path: path, Err: ErrCorruptCommit}
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maximumCommitBytes+1))
 	_ = file.Close()

@@ -86,21 +86,17 @@ func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, e
 }
 
 func readRecord(path string) ([]byte, error) {
-	file, err := os.Open(path)
+	file, err := statefile.OpenRegular(path)
 	if err != nil {
+		if errors.Is(err, statefile.ErrNotRegularFile) {
+			return nil, fmt.Errorf("%w: account state must be a regular file", ErrUnreadableState)
+		}
 		if errors.Is(err, os.ErrPermission) {
 			return nil, fmt.Errorf("%w: %w", ErrUnreadableState, err)
 		}
 		return nil, err
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: account state must be a regular file", ErrUnreadableState)
-	}
 	const maximumRecordBytes = 16 << 10
 	data, err := io.ReadAll(io.LimitReader(file, maximumRecordBytes+1))
 	if err != nil {

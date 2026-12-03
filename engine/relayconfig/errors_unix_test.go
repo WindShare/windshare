@@ -3,12 +3,14 @@
 package relayconfig
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/engine/internal/statefile"
+	"golang.org/x/sys/unix"
 )
 
 func TestUnixLoadDiagnosticsPreserveRootCauseWithoutExposingLock(t *testing.T) {
@@ -78,4 +80,42 @@ func TestUnixLoadDiagnosticsPreserveRootCauseWithoutExposingLock(t *testing.T) {
 			t.Fatalf("Load() error leaked internal lock path: %q", got)
 		}
 	})
+}
+
+func TestUnixLoadRejectsFIFOWithoutBlockingAndAllowsSymlink(t *testing.T) {
+	dir := t.TempDir()
+
+	fifo := filepath.Join(dir, "fifo.json")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(ConfigFileEnvironment, fifo)
+	_, err := Load()
+	if !errors.Is(err, statefile.ErrNotRegularFile) {
+		t.Fatalf("Load(FIFO) err = %v, want statefile.ErrNotRegularFile", err)
+	}
+	desc, ok := DescribeError(err)
+	if !ok || desc.Op != OpLoad || desc.Kind != FailureNotRegularFile || desc.Origin != OriginEnvironment {
+		t.Fatalf("DescribeError(FIFO) = (%+v, %v), want OpLoad FailureNotRegularFile OriginEnvironment", desc, ok)
+	}
+	if desc.TargetPath() != fifo || desc.UserPath() != fifo {
+		t.Fatalf("FIFO paths = target:%q user:%q, want %q", desc.TargetPath(), desc.UserPath(), fifo)
+	}
+
+	target := filepath.Join(dir, "real-config.json")
+	if err := os.WriteFile(target, []byte(`{"profiles":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "symlink-config.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(ConfigFileEnvironment, link)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load(symlink) err = %v, want nil", err)
+	}
+	if len(cfg.Profiles) != 0 {
+		t.Fatalf("Load(symlink) profiles = %+v, want empty", cfg.Profiles)
+	}
 }
