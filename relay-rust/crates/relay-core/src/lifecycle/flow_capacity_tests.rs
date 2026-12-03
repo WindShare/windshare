@@ -343,3 +343,90 @@ fn startup_and_regular_charges_follow_fifo_prefixes_across_varying_frame_sizes()
     assert_eq!(ledger.startup_used(), Counts::ZERO);
     assert_eq!(ledger.regular_used(), Counts::ZERO);
 }
+
+#[test]
+fn regular_capacity_reports_undeclared_clamping_and_small_declaration_floor() {
+    let fixture = Fixture::new();
+    let destination = connection(1, 1);
+    let undeclared = ConnectionLedger::new(
+        fixture.relay(),
+        destination,
+        limits(),
+        2,
+        FlowTrace::default(),
+    )
+    .unwrap();
+    assert_eq!(undeclared.regular_capacity(), None);
+
+    // `limits()` has total = 8, startup_reserve = 2, startup_grant = 1.
+    let cases = [
+        (Counts::new(256, 16 << 20), counts(6)),
+        (
+            Counts::new(256, 5 * MAX_FRAME),
+            Counts::new(6, 3 * MAX_FRAME),
+        ),
+        (counts(4), counts(2)),
+        (counts(2), counts(1)),
+        (counts(1), counts(1)),
+        (Counts::new(1, 1), Counts::new(1, 1)),
+    ];
+    for (declared, expected) in cases {
+        let mut ledger = ConnectionLedger::new(
+            fixture.relay(),
+            destination,
+            limits(),
+            2,
+            FlowTrace::default(),
+        )
+        .unwrap();
+        ledger
+            .declare_capacity(
+                flow::ReceiveCapacity::new(declared.frames, declared.encoded_bytes).unwrap(),
+                fixture.at,
+            )
+            .unwrap();
+        assert_eq!(ledger.regular_capacity(), Some(expected), "{declared:?}");
+    }
+}
+
+#[cfg(feature = "hibernation")]
+#[test]
+fn regular_capacity_survives_hibernation_restore() {
+    let fixture = Fixture::new();
+    let destination = connection(1, 1);
+    let undeclared = ConnectionLedger::new(
+        fixture.relay(),
+        destination,
+        limits(),
+        2,
+        FlowTrace::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        restore_ledger(&fixture, destination, &undeclared).regular_capacity(),
+        None
+    );
+
+    for (declared, expected) in [
+        (Counts::new(256, 16 << 20), counts(6)),
+        (counts(4), counts(2)),
+        (counts(1), counts(1)),
+    ] {
+        let mut ledger = ConnectionLedger::new(
+            fixture.relay(),
+            destination,
+            limits(),
+            2,
+            FlowTrace::default(),
+        )
+        .unwrap();
+        ledger
+            .declare_capacity(
+                flow::ReceiveCapacity::new(declared.frames, declared.encoded_bytes).unwrap(),
+                fixture.at,
+            )
+            .unwrap();
+        let restored = restore_ledger(&fixture, destination, &ledger);
+        assert_eq!(restored.regular_capacity(), Some(expected), "{declared:?}");
+    }
+}

@@ -282,3 +282,91 @@ fn grants_match_shared_wire_layout_and_check_increment_widths() {
         assert!(crate::flow::Grant { flow, credit }.encode().is_err());
     }
 }
+
+#[test]
+fn delivery_regular_capacity_reflects_lifecycle_clamping_and_small_declarations() {
+    let fixture = Fixture::new();
+    let mut relay = fixture.relay();
+    assert_eq!(relay.delivery_regular_capacity(connection(99)), None);
+    let _ = relay.handle(Input::Connected(connection(1)), fixture.at);
+    assert_eq!(relay.delivery_regular_capacity(connection(1)), None);
+    fixture.prepare_stop(&mut relay);
+    assert_eq!(relay.delivery_regular_capacity(connection(99)), None);
+
+    // `Fixture::limits()` has total = 16, startup_reserve = 8, startup_grant = 1.
+    let mut relay = fixture.relay();
+    fixture.register(&mut relay);
+    assert_eq!(
+        relay.delivery_regular_capacity(connection(1)),
+        Some(Counts::new(8, 8 * MAX_FRAME))
+    );
+    let cases = [
+        (2, Counts::new(256, 16 << 20), Counts::new(8, 8 * MAX_FRAME)),
+        (
+            3,
+            Counts::new(10, 10 * MAX_FRAME),
+            Counts::new(2, 2 * MAX_FRAME),
+        ),
+        (4, Counts::new(5, 5 * MAX_FRAME), Counts::new(1, MAX_FRAME)),
+        (5, Counts::new(1, MAX_FRAME), Counts::new(1, MAX_FRAME)),
+    ];
+    for (receiver, declared, expected) in cases {
+        let step = join_capacity(&fixture, &mut relay, receiver, declared);
+        assert_eq!(grants(&step).len(), 2, "receiver {receiver}");
+        assert_eq!(
+            relay.delivery_regular_capacity(connection(receiver)),
+            Some(expected),
+            "receiver {receiver}"
+        );
+    }
+}
+
+#[cfg(feature = "hibernation")]
+#[test]
+fn hibernation_preserves_delivery_regular_capacity() {
+    let fixture = Fixture::new();
+    let mut relay = fixture.relay();
+    let stored = fixture.register(&mut relay);
+    let cases = [
+        (2, Counts::new(256, 16 << 20), Counts::new(8, 8 * MAX_FRAME)),
+        (
+            3,
+            Counts::new(10, 10 * MAX_FRAME),
+            Counts::new(2, 2 * MAX_FRAME),
+        ),
+        (4, Counts::new(1, MAX_FRAME), Counts::new(1, MAX_FRAME)),
+    ];
+    for (receiver, declared, _) in cases {
+        assert_eq!(
+            grants(&join_capacity(&fixture, &mut relay, receiver, declared)).len(),
+            2
+        );
+    }
+    let snapshots = snapshot_all(&relay);
+    let (restored, step) = Relay::restore_hibernated(
+        fixture.identity(2),
+        Fixture::limits(),
+        &Hibernated {
+            record: Some(stored),
+            last_session: relay.last_session(),
+            surviving: &[connection(1), connection(2), connection(3), connection(4)],
+            connections: &snapshots,
+        },
+        Trace::default(),
+        fixture.at,
+    )
+    .unwrap();
+    assert!(step.outputs.is_empty());
+    assert_eq!(
+        restored.delivery_regular_capacity(connection(1)),
+        Some(Counts::new(8, 8 * MAX_FRAME))
+    );
+    for (receiver, _, expected) in cases {
+        assert_eq!(
+            restored.delivery_regular_capacity(connection(receiver)),
+            Some(expected),
+            "receiver {receiver}"
+        );
+    }
+    assert_eq!(restored.delivery_regular_capacity(connection(99)), None);
+}

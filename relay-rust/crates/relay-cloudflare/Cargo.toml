@@ -29,5 +29,8 @@ js-sys = "0.3"
 wasm-bindgen = "0.2"
 getrandom = { version = "0.4", features = ["wasm_js"] }
 
+[dev-dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false }
+
 [lints]
 workspace = true
