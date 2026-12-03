@@ -104,8 +104,7 @@ func rpcUncertainDeliveryError(runtime *Runtime, notDelivered error, cause error
 }
 
 func (runtime *Runtime) failRPCOperationAuthority() error {
-	_ = runtime.operations.TerminateLocal()
-	runtime.terminateRuntimeFailed(errRPCOperationAuthority)
+	_ = runtime.terminateOperationsWithFailure(TerminationFailed, errRPCOperationAuthority, runtimeFailureSourceRuntime)
 	return errRPCOperationAuthority
 }
 
@@ -114,8 +113,7 @@ func (runtime *Runtime) reconcileLocalCancel(id protocolsession.OperationID) (bo
 	if err == nil {
 		return transitioned, nil
 	}
-	_ = runtime.operations.TerminateLocal()
-	runtime.terminateRuntimeFailed(err)
+	_ = runtime.terminateOperationsWithFailure(TerminationFailed, err, runtimeFailureSourceRuntime)
 	return false, err
 }
 

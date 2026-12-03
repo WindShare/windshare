@@ -1,6 +1,9 @@
 package sessioncore
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -126,4 +129,99 @@ func (runtime *Runtime) terminateWithFailure(cause TerminationCause, err error, 
 		claim.failure = diagnosticerror.Capture(err, string(source))
 	}
 	claim.Publish()
+}
+
+// terminateOperationsWithFailure commits termination authority, error, and
+// lifecycle cancellation before sealing operationTable so concurrent callers
+// cannot observe Stopping() or ErrSessionTerminated while Err() or Lifetime()
+// is still unset.
+func (runtime *Runtime) terminateOperationsWithFailure(
+	cause TerminationCause,
+	err error,
+	source FailureSource,
+) error {
+	if runtime == nil {
+		return nil
+	}
+	claim := runtime.claimTermination(cause)
+	if err != nil {
+		runtime.RecordError(err)
+	}
+	runtime.cancelContext()
+	termErr := runtime.operations.TerminateLocal()
+	if claim.runtime != nil && runtime.terminationObserver != nil {
+		claim.failure = diagnosticerror.Capture(err, string(source))
+	}
+	claim.Publish()
+	return termErr
+}
+
+// terminateOperationsIfLive commits a pump-originated terminal cause only while
+// runtime lifetime is still open, avoiding teardown noise after Close() while
+// still sealing operationTable.
+func (runtime *Runtime) terminateOperationsIfLive(
+	cause TerminationCause,
+	err error,
+	source FailureSource,
+) error {
+	if runtime == nil {
+		return nil
+	}
+	if runtime.ctx != nil && runtime.ctx.Err() == nil {
+		return runtime.terminateOperationsWithFailure(cause, err, source)
+	}
+	return runtime.operations.TerminateLocal()
+}
+
+func (lanes *runtimeLanes) acceptSessionTerminal(message protocolsession.Message) error {
+	if lanes.runtime.operations.Terminated() {
+		return nil
+	}
+	direction, err := lanes.runtime.role.InboundDirection()
+	if err == nil {
+		err = protocolsession.ValidateKindDirection(direction, message.Kind())
+	}
+	if err != nil {
+		return lanes.rejectInboundLocally(fmt.Errorf("%w: %w", protocolsession.ErrInboundRejected, err))
+	}
+	peerErr := protocolsession.NewPeerSessionTerminalError(message)
+	_ = lanes.runtime.terminateOperationsIfLive(
+		TerminationPeerTerminal, formatPumpError(peerErr), runtimeFailureSourceLanePump,
+	)
+	return peerErr
+}
+
+func (lanes *runtimeLanes) rejectInboundLocally(cause error) error {
+	termErr := lanes.runtime.terminateOperationsIfLive(
+		TerminationFailed, formatPumpError(cause), runtimeFailureSourceLanePump,
+	)
+	if termErr != nil && !errors.Is(termErr, protocolsession.ErrSessionTerminated) {
+		return errors.Join(cause, fmt.Errorf("terminate rejected protocol session: %w", termErr))
+	}
+	return cause
+}
+
+func (lanes *runtimeLanes) terminateFatalPump(results ...laneRunResult) {
+	cause := fatalLaneError(results...)
+	if cause != nil && lanes.runtime.ctx.Err() == nil {
+		trigger := TerminationFailed
+		if errors.Is(cause, protocolsession.ErrPeerSessionTerminal) {
+			trigger = TerminationPeerTerminal
+		}
+		lanes.runtime.terminateWithFailure(trigger, cause, runtimeFailureSourceLanePump)
+	}
+}
+
+func formatPumpError(err error) error {
+	return fmt.Errorf("pump failed: %w", err)
+}
+
+func fatalLaneError(results ...laneRunResult) error {
+	for _, result := range results {
+		if result.component != "pump" || result.err == nil || errors.Is(result.err, context.Canceled) {
+			continue
+		}
+		return formatPumpError(result.err)
+	}
+	return nil
 }

@@ -345,12 +345,12 @@ func (lanes *runtimeLanes) acceptFrame(lane *RuntimeLane, frame framechannel.Fra
 		}
 		return lanes.rejectInboundLocally(cause)
 	}
+	if message.Kind() == protocolsession.MessageSessionTerminal {
+		return lanes.acceptSessionTerminal(message)
+	}
 	disposition, err := lanes.runtime.inbound.RouteInbound(lane.identity, message)
 	if err != nil {
 		return lanes.rejectInboundLocally(fmt.Errorf("%w: %w", protocolsession.ErrInboundRejected, err))
-	}
-	if disposition == protocolsession.OperationSessionTerminal {
-		return protocolsession.NewPeerSessionTerminalError(message)
 	}
 	if disposition == protocolsession.OperationBelowReplayWindow {
 		lanes.respondBelowReplayWindow(lane.identity, message)
@@ -411,38 +411,9 @@ func (lanes *runtimeLanes) respondBelowReplayWindow(preferred session.LaneIdenti
 	}
 }
 
-func (lanes *runtimeLanes) rejectInboundLocally(cause error) error {
-	if err := lanes.runtime.operations.TerminateLocal(); err != nil &&
-		!errors.Is(err, protocolsession.ErrSessionTerminated) {
-		return errors.Join(cause, fmt.Errorf("terminate rejected protocol session: %w", err))
-	}
-	return cause
-}
-
-func (lanes *runtimeLanes) terminateFatalPump(results ...laneRunResult) {
-	cause := fatalLaneError(results...)
-	if cause != nil && lanes.runtime.ctx.Err() == nil {
-		trigger := TerminationFailed
-		if errors.Is(cause, protocolsession.ErrPeerSessionTerminal) {
-			trigger = TerminationPeerTerminal
-		}
-		lanes.runtime.terminateWithFailure(trigger, cause, runtimeFailureSourceLanePump)
-	}
-}
-
 func (lanes *runtimeLanes) retireRun(lane *RuntimeLane, results ...laneRunResult) {
 	lanes.terminateFatalPump(results...)
 	lanes.retireLane(lane)
-}
-
-func fatalLaneError(results ...laneRunResult) error {
-	for _, result := range results {
-		if result.component != "pump" || result.err == nil || errors.Is(result.err, context.Canceled) {
-			continue
-		}
-		return fmt.Errorf("%s failed: %w", result.component, result.err)
-	}
-	return nil
 }
 
 func (lanes *runtimeLanes) finishLane(lane *RuntimeLane) {
