@@ -635,9 +635,13 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 
 	t.Run("rejects malformed version, leading zeroes, invalid opt-out, and unsupported platform", func(t *testing.T) {
 		dest := t.TempDir()
-		for _, bad := range []string{"../v0.2.1", "v01.2.1", "v0.02.1", "v0.2.01"} {
-			if _, err := runInstaller(t, dest, nil, "--version", bad); err == nil {
+		for _, bad := range []string{"../v0.2.1", "v01.2.1", "v0.02.1", "v0.2.01", "v1.2.3:4", "v1:2.3.4", "v1.2.3.4"} {
+			out, err := runInstaller(t, dest, nil, "--version", bad)
+			if err == nil {
 				t.Fatalf("accepted invalid version %q", bad)
+			}
+			if !strings.Contains(out, "invalid version") {
+				t.Fatalf("expected invalid version error for %q, got:\n%s", bad, out)
 			}
 		}
 		if _, err := runInstaller(t, dest, []string{"WINDSHARE_NO_MODIFY_PATH=maybe"}, "--version", version); err == nil {

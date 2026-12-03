@@ -137,21 +137,16 @@ validate_repo() {
 
 is_valid_version() {
   case "$1" in
-    v[0-9]*.[0-9]*.[0-9]*)
+    v*.*.*)
       # Confirm canonical vX.Y.Z without leading zeroes, matching release-ref.sh.
       rest="${1#v}"
       major="${rest%%.*}"
       tail="${rest#*.}"
       minor="${tail%%.*}"
       patch="${tail#*.}"
-      case "$major:$minor:$patch" in
-        *[!0-9:]*|*:*:*.|:*|*:*:|*::*) return 1 ;;
-      esac
       for part in "$major" "$minor" "$patch"; do
-        [ -n "$part" ] || return 1
         case "$part" in
-          0) ;;
-          0*) return 1 ;;
+          ""|*[!0-9]*|0?*) return 1 ;;
         esac
       done
       return 0
