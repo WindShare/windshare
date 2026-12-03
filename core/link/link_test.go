@@ -123,6 +123,11 @@ func TestParseErrors(t *testing.T) {
 		{"retired suite 0x01", base + "#" + rawB64(append([]byte{0x01}, testSecret...)), link.ErrUnknownSuite},
 		{"unknown suite 0x00", base + "#" + rawB64(append([]byte{0x00}, testSecret...)), link.ErrUnknownSuite},
 		{
+			"key does not match shareId",
+			"https://ex.com/" + rawB64(bytes.Repeat([]byte{0xff}, link.SenderAuthenticatedShareIDBytes)) + "#" + testKey,
+			link.ErrKeyMismatch,
+		},
+		{
 			"retired shareId width",
 			"https://ex.com/" + rawB64(bytes.Repeat([]byte{1}, retiredShareIDBytes)) + "#" + testKey,
 			link.ErrMalformedShareID,
@@ -257,6 +262,18 @@ func TestMergeErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	otherSharePublicKey := ed25519.NewKeyFromSeed(
+		bytes.Repeat([]byte{0x24}, ed25519.SeedSize),
+	).Public().(ed25519.PublicKey)
+	otherShareCapability, err := link.NewSenderAuthenticated(testSecret, otherSharePublicKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherShareKey := mustKeyString(otherShareCapability)
+	otherShareFull, err := otherShareCapability.URL("https://windshare.top")
+	if err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		name    string
 		bare    string
@@ -271,6 +288,10 @@ func TestMergeErrors(t *testing.T) {
 		{"坏裸链接", "https://ex.com/bad", testKey, link.ErrMalformedShareID},
 		{"自带密钥冲突", bare + "#" + otherKey, testKey, link.ErrKeyConflict},
 		{"自带 fragment 不可解", bare + "#!!!", testKey, link.ErrMalformedFragment},
+		{"key for another share", bare, otherShareKey, link.ErrKeyMismatch},
+		{"full link for another share", bare, otherShareFull, link.ErrKeyMismatch},
+		{"malformed url pasted as key", bare, "https://ex.com/bad#" + testKey, link.ErrMalformedFragment},
+		{"self-mismatched url pasted as key", bare, "https://windshare.top/" + otherShareCapability.ShareID + "#" + testKey, link.ErrMalformedFragment},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -280,6 +301,22 @@ func TestMergeErrors(t *testing.T) {
 			}
 		})
 	}
+	t.Run("invalid key-link does not leak outer error kinds or secret", func(t *testing.T) {
+		for _, pasted := range []string{
+			"https://ex.com/bad#" + testKey,
+			"https://windshare.top/" + otherShareCapability.ShareID + "#" + testKey,
+			"https://ex.com/%zz#" + testKey,
+		} {
+			_, err := link.Merge(bare, pasted)
+			if !errors.Is(err, link.ErrMalformedFragment) ||
+				errors.Is(err, link.ErrMalformedLink) ||
+				errors.Is(err, link.ErrMalformedShareID) ||
+				errors.Is(err, link.ErrKeyMismatch) ||
+				strings.Contains(err.Error(), testKey) {
+				t.Fatalf("Merge(bare, %q) = %v, want isolated ErrMalformedFragment without secret", pasted, err)
+			}
+		}
+	})
 	// 完整链接粘到两处且一致 → 宽容接受。
 	t.Run("自带密钥一致", func(t *testing.T) {
 		got, err := link.Merge(bare+"#"+testKey, testKey)
@@ -385,14 +422,14 @@ func TestSenderAuthenticatedLinkMatchesFrozenIdentityVector(t *testing.T) {
 
 	tampered := got
 	tampered.ShareID = rawB64(bytes.Repeat([]byte{0xff}, link.SenderAuthenticatedShareIDBytes))
-	if _, err := tampered.URL("https://windshare.example"); !errors.Is(err, link.ErrMalformedShareID) {
+	if _, err := tampered.URL("https://windshare.example"); !errors.Is(err, link.ErrKeyMismatch) {
 		t.Fatalf("identity substitution error = %v", err)
 	}
 	badKey := append([]byte(nil), got.PKHash...)
 	badKey[0] ^= 1
 	tampered = got
 	tampered.PKHash = badKey
-	if _, err := tampered.URL("https://windshare.example"); !errors.Is(err, link.ErrMalformedShareID) {
+	if _, err := tampered.URL("https://windshare.example"); !errors.Is(err, link.ErrKeyMismatch) {
 		t.Fatalf("pkHash substitution error = %v", err)
 	}
 }

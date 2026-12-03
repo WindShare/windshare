@@ -55,6 +55,10 @@ var (
 	// ErrKeyConflict:裸链接自带密钥且与另行提供的密钥串不一致时,静默偏袒
 	// 任何一方都可能让用户拿错密钥解错分享,必须报错让用户裁决。
 	ErrKeyConflict = errors.New("link: embedded key and separately supplied key do not match")
+
+	// ErrKeyMismatch distinguishes a well-formed key whose sender-identity hash
+	// does not derive the link's shareId from a syntactically malformed shareId.
+	ErrKeyMismatch = errors.New("link: key does not match shareId")
 )
 
 // Link 是能力链接的语义结构(§6.3)。
@@ -407,12 +411,15 @@ func validateIdentityForSuite(l Link) error {
 	if l.Suite != SuiteSenderAuthenticated {
 		return fmt.Errorf("%w(suite 0x%02x)", ErrUnknownSuite, l.Suite)
 	}
-	if len(raw) != SenderAuthenticatedShareIDBytes || len(l.PKHash) != PKHashBytes {
+	if len(raw) != SenderAuthenticatedShareIDBytes {
 		return fmt.Errorf("%w:%q", ErrMalformedShareID, l.ShareID)
+	}
+	if len(l.PKHash) != PKHashBytes {
+		return fmt.Errorf("%w: pkHash must be %d bytes, got %d", ErrMalformedFragment, PKHashBytes, len(l.PKHash))
 	}
 	expected, err := ShareIDForSenderKeyHash(l.PKHash)
 	if err != nil || !constantTimeStringEqual(expected, l.ShareID) {
-		return fmt.Errorf("%w:%q", ErrMalformedShareID, l.ShareID)
+		return ErrKeyMismatch
 	}
 	return nil
 }
@@ -427,18 +434,29 @@ func constantTimeStringEqual(left, right string) bool {
 // text is a key payload.
 func decodeCopiedKey(s string) (suite byte, secret, pkHash []byte, err error) {
 	s = TrimCopiedText(s)
-	if strings.Contains(s, "://") {
-		capability, parseErr := Parse(s)
-		if errors.Is(parseErr, ErrMissingFragment) {
-			// A link without a key is not a key; asking for one again would loop.
-			return 0, nil, nil, fmt.Errorf("%w: key link has no fragment", ErrMalformedFragment)
-		}
-		if parseErr != nil {
-			return 0, nil, nil, parseErr
-		}
-		return capability.Suite, capability.ReadSecret, capability.PKHash, nil
+	if !strings.Contains(s, "://") {
+		return decodeCanonicalKey(TrimCopiedText(strings.TrimPrefix(s, "#")))
 	}
-	return decodeCanonicalKey(TrimCopiedText(strings.TrimPrefix(s, "#")))
+	capability, parseErr := Parse(s)
+	if parseErr != nil {
+		return 0, nil, nil, classifyCopiedKeyLinkError(parseErr)
+	}
+	return capability.Suite, capability.ReadSecret, capability.PKHash, nil
+}
+
+func classifyCopiedKeyLinkError(parseErr error) error {
+	switch {
+	case errors.Is(parseErr, ErrMissingFragment):
+		// A link without a key is not a key; asking for one again would loop.
+		return fmt.Errorf("%w: key link has no fragment", ErrMalformedFragment)
+	case errors.Is(parseErr, ErrUnknownSuite), errors.Is(parseErr, ErrMalformedFragment):
+		return parseErr
+	default:
+		// Keep URL, shareId, or self-identity failures inside a pasted key-link
+		// classified as a malformed key so Merge callers never mistake them for
+		// a broken outer link or a valid key belonging to another share.
+		return fmt.Errorf("%w: invalid key link", ErrMalformedFragment)
+	}
 }
 
 // A URL fragment is already a payload, not another pasted input. Extracting a

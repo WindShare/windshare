@@ -43,6 +43,11 @@ func TestResolveReceiveLinkClassifiesRequiredUserActionAndRetainsCause(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	otherShare, otherBare, otherShareKey := receiveLinkFixtureWithSeed(t, 0x24)
+	otherShareFull, err := otherShare.URL("https://app.example")
+	if err != nil {
+		t.Fatal(err)
+	}
 	const unsupportedSuite byte = 0x7f
 	unsupportedKey := base64.RawURLEncoding.EncodeToString([]byte{unsupportedSuite})
 	for _, test := range []struct {
@@ -64,7 +69,19 @@ func TestResolveReceiveLinkClassifiesRequiredUserActionAndRetainsCause(t *testin
 			kind: engine.ErrInvalidReceiveLink, cause: link.ErrMalformedLink,
 		},
 		{
+			name: "corrupt embedded fragment blames link even with valid key", input: engine.ReceiveLinkInput{URL: bare + "#!!!", SeparateKey: key},
+			kind: engine.ErrInvalidReceiveLink, cause: link.ErrMalformedFragment,
+		},
+		{
+			name: "self-mismatched complete link blames link even with valid key", input: engine.ReceiveLinkInput{URL: bare + "#" + otherShareKey, SeparateKey: key},
+			kind: engine.ErrInvalidReceiveLink, cause: link.ErrKeyMismatch,
+		},
+		{
 			name: "conflicting keys require correction", input: engine.ReceiveLinkInput{URL: bare + "#" + key, SeparateKey: conflictingKey},
+			kind: engine.ErrReceiveKeyConflict, cause: link.ErrKeyConflict,
+		},
+		{
+			name: "conflicting key from another share on complete link", input: engine.ReceiveLinkInput{URL: bare + "#" + key, SeparateKey: otherShareKey},
 			kind: engine.ErrReceiveKeyConflict, cause: link.ErrKeyConflict,
 		},
 		{
@@ -73,15 +90,43 @@ func TestResolveReceiveLinkClassifiesRequiredUserActionAndRetainsCause(t *testin
 		},
 		{
 			name: "explicit malformed key cannot be ignored", input: engine.ReceiveLinkInput{URL: bare + "#" + key, SeparateKey: "!!!"},
-			kind: engine.ErrInvalidReceiveLink, cause: link.ErrMalformedFragment,
+			kind: engine.ErrInvalidReceiveKey, cause: link.ErrMalformedFragment,
 		},
 		{
-			name: "unsupported complete link", input: engine.ReceiveLinkInput{URL: bare + "#" + unsupportedKey},
-			kind: engine.ErrUnsupportedReceiveSuite, cause: link.ErrUnknownSuite,
+			name: "malformed separate key on bare link", input: engine.ReceiveLinkInput{URL: bare, SeparateKey: "!!!"},
+			kind: engine.ErrInvalidReceiveKey, cause: link.ErrMalformedFragment,
 		},
 		{
-			name: "unsupported separate key", input: engine.ReceiveLinkInput{URL: bare, SeparateKey: unsupportedKey},
-			kind: engine.ErrUnsupportedReceiveSuite, cause: link.ErrUnknownSuite,
+			name: "bare link pasted as separate key", input: engine.ReceiveLinkInput{URL: bare, SeparateKey: bare},
+			kind: engine.ErrInvalidReceiveKey, cause: link.ErrMalformedFragment,
+		},
+		{
+			name: "malformed URL pasted as separate key", input: engine.ReceiveLinkInput{URL: bare, SeparateKey: "https://bad-url"},
+			kind: engine.ErrInvalidReceiveKey, cause: link.ErrMalformedFragment,
+		},
+		{
+			name: "self-mismatched URL pasted as separate key", input: engine.ReceiveLinkInput{URL: bare, SeparateKey: otherBare + "#" + key},
+			kind: engine.ErrInvalidReceiveKey, cause: link.ErrMalformedFragment,
+		},
+		{
+			name: "separate key for another share reports mismatch", input: engine.ReceiveLinkInput{URL: bare, SeparateKey: otherShareKey},
+			kind: engine.ErrReceiveKeyMismatch, cause: link.ErrKeyMismatch,
+		},
+		{
+			name: "complete link for another share pasted as separate key reports mismatch", input: engine.ReceiveLinkInput{URL: bare, SeparateKey: otherShareFull},
+			kind: engine.ErrReceiveKeyMismatch, cause: link.ErrKeyMismatch,
+		},
+		{
+			name: "unrecognized suite in complete link stays invalid link", input: engine.ReceiveLinkInput{URL: bare + "#" + unsupportedKey},
+			kind: engine.ErrInvalidReceiveLink, cause: link.ErrUnknownSuite,
+		},
+		{
+			name: "unrecognized suite in separate key stays invalid key", input: engine.ReceiveLinkInput{URL: bare, SeparateKey: unsupportedKey},
+			kind: engine.ErrInvalidReceiveKey, cause: link.ErrUnknownSuite,
+		},
+		{
+			name: "ordinary base64-shaped word in separate key stays invalid key", input: engine.ReceiveLinkInput{URL: bare, SeparateKey: "wrongkey"},
+			kind: engine.ErrInvalidReceiveKey, cause: link.ErrUnknownSuite,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -98,9 +143,14 @@ func TestResolveReceiveLinkClassifiesRequiredUserActionAndRetainsCause(t *testin
 
 func receiveLinkFixture(t *testing.T) (link.Link, string, string) {
 	t.Helper()
+	return receiveLinkFixtureWithSeed(t, 2)
+}
+
+func receiveLinkFixtureWithSeed(t *testing.T, publicKeyFill byte) (link.Link, string, string) {
+	t.Helper()
 	capability, err := link.NewSenderAuthenticated(
 		bytes.Repeat([]byte{1}, link.ReadSecretBytes),
-		ed25519.PublicKey(bytes.Repeat([]byte{2}, ed25519.PublicKeySize)),
+		ed25519.PublicKey(bytes.Repeat([]byte{publicKeyFill}, ed25519.PublicKeySize)),
 		[]string{"https://relay.example"},
 	)
 	if err != nil {

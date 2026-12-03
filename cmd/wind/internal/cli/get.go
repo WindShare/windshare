@@ -119,9 +119,29 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 }
 
 const (
-	invalidCapabilityDiagnostic    = "invalid capability link"
-	missingCapabilityKeyDiagnostic = "key string is required"
+	invalidCapabilityDiagnostic        = "invalid capability link"
+	missingCapabilityKeyDiagnostic     = "key string is required"
+	invalidCapabilityKeyDiagnostic     = "invalid key string"
+	mismatchedCapabilityKeyDiagnostic  = "key string does not match this link"
+	conflictingCapabilityKeyDiagnostic = "the link already includes a key that does not match --key"
 )
+
+// receiveLinkDiagnostic maps engine receive-link resolution failures to
+// user-facing copy without echoing rejected links or key material.
+func receiveLinkDiagnostic(err error) string {
+	switch {
+	case errors.Is(err, engine.ErrReceiveKeyRequired):
+		return missingCapabilityKeyDiagnostic
+	case errors.Is(err, engine.ErrInvalidReceiveKey):
+		return invalidCapabilityKeyDiagnostic
+	case errors.Is(err, engine.ErrReceiveKeyMismatch):
+		return mismatchedCapabilityKeyDiagnostic
+	case errors.Is(err, engine.ErrReceiveKeyConflict):
+		return conflictingCapabilityKeyDiagnostic
+	default:
+		return invalidCapabilityDiagnostic
+	}
+}
 
 func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args []string) (receiveRequest, requestParseOutcome) {
 	name := string(cmd)
@@ -210,11 +230,7 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 		return receiveRequest{}, requestParseCancelled
 	}
 	if err != nil {
-		if errors.Is(err, engine.ErrReceiveKeyRequired) {
-			a.writeCompleteLine("%s: %s", name, missingCapabilityKeyDiagnostic)
-		} else {
-			a.writeCompleteLine("%s: %s", name, invalidCapabilityDiagnostic)
-		}
+		a.writeCompleteLine("%s: %s", name, receiveLinkDiagnostic(err))
 		return receiveRequest{}, requestParseUsageFailure
 	}
 	if redownload {

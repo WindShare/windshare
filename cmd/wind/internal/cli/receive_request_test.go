@@ -3,12 +3,15 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
 
 	"github.com/windshare/windshare/engine"
@@ -140,5 +143,107 @@ func TestReceiveRecoveryInputCannotChooseUnavailableActions(t *testing.T) {
 	pause.Actions = append(pause.Actions, engine.ReceiveRecoveryRetry)
 	if action, allowed := parseReceiveRecoveryAction(pause, "retry"); !allowed || action != engine.ReceiveRecoveryRetry {
 		t.Fatal("retry remained unavailable after the engine enabled it")
+	}
+}
+
+func TestReceiveLinkDiagnosticsDistinguishKnownFailures(t *testing.T) {
+	capability := newSemanticCapability(t)
+	full, err := capability.URL("https://relay.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare, key, err := link.Split(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflicting := capability
+	conflicting.ReadSecret = append([]byte(nil), capability.ReadSecret...)
+	conflicting.ReadSecret[0] ^= 0xff
+	otherKey, err := conflicting.KeyString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherSharePublicKey := ed25519.NewKeyFromSeed(
+		bytes.Repeat([]byte{0x24}, ed25519.SeedSize),
+	).Public().(ed25519.PublicKey)
+	otherShare, err := link.NewSenderAuthenticated(
+		bytes.Repeat([]byte{0xa5}, link.ReadSecretBytes),
+		otherSharePublicKey,
+		[]string{"https://relay.example"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherShareFull, err := otherShare.URL("https://relay.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherShareKey, err := link.Split(otherShareFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsupportedPayload := make([]byte, 1+link.ReadSecretBytes+link.PKHashBytes)
+	unsupportedPayload[0] = link.SuiteSenderAuthenticated + 1
+	unsupportedKey := base64.RawURLEncoding.EncodeToString(unsupportedPayload)
+
+	cases := []struct {
+		name       string
+		args       []string
+		stdin      string
+		diagnostic string
+	}{
+		{name: "malformed url", args: []string{"not-a-link"}, diagnostic: invalidCapabilityDiagnostic},
+		{name: "malformed fragment in complete link stays link error", args: []string{bare + "#!!!"}, diagnostic: invalidCapabilityDiagnostic},
+		{name: "ordinary anchor in complete link stays link error", args: []string{bare + "#home"}, diagnostic: invalidCapabilityDiagnostic},
+		{name: "unrecognized suite in complete link stays link error", args: []string{bare + "#" + unsupportedKey}, diagnostic: invalidCapabilityDiagnostic},
+		{name: "mismatched fragment in complete link stays link error", args: []string{bare + "#" + otherShareKey}, diagnostic: invalidCapabilityDiagnostic},
+		{name: "corrupt fragment with valid --key blames link", args: []string{bare + "#!!!", "--key", key}, diagnostic: invalidCapabilityDiagnostic},
+		{name: "conflicting --key", args: []string{full, "--key", otherKey}, diagnostic: conflictingCapabilityKeyDiagnostic},
+		{name: "conflicting --key from another share", args: []string{full, "--key", otherShareKey}, diagnostic: conflictingCapabilityKeyDiagnostic},
+		{name: "malformed --key", args: []string{bare, "--key", "!!!"}, diagnostic: invalidCapabilityKeyDiagnostic},
+		{name: "plain word --key stays invalid key", args: []string{bare, "--key", "wrongkey"}, diagnostic: invalidCapabilityKeyDiagnostic},
+		{name: "share id pasted as --key stays invalid key", args: []string{bare, "--key", capability.ShareID}, diagnostic: invalidCapabilityKeyDiagnostic},
+		{name: "operation id pasted as --key stays invalid key", args: []string{bare, "--key", "31313131313131313131313131313131"}, diagnostic: invalidCapabilityKeyDiagnostic},
+		{name: "unrecognized suite in --key stays invalid key", args: []string{bare, "--key", unsupportedKey}, diagnostic: invalidCapabilityKeyDiagnostic},
+		{name: "malformed url pasted as --key stays invalid key", args: []string{bare, "--key", "https://bad-url"}, diagnostic: invalidCapabilityKeyDiagnostic},
+		{name: "word entered at key prompt stays invalid key", args: []string{bare}, stdin: "quit\n", diagnostic: invalidCapabilityKeyDiagnostic},
+		{name: "key for another share via --key reports mismatch", args: []string{bare, "--key", otherShareKey}, diagnostic: mismatchedCapabilityKeyDiagnostic},
+		{name: "full link for another share via --key reports mismatch", args: []string{bare, "--key", otherShareFull}, diagnostic: mismatchedCapabilityKeyDiagnostic},
+		{name: "key for another share at prompt reports mismatch", args: []string{bare}, stdin: otherShareKey + "\n", diagnostic: mismatchedCapabilityKeyDiagnostic},
+		{name: "missing key", args: []string{bare}, stdin: "\n", diagnostic: missingCapabilityKeyDiagnostic},
+	}
+	for _, command := range []receiveCommand{receiveGet, receiveResumeRetry} {
+		for _, test := range cases {
+			t.Run(string(command)+"/"+test.name, func(t *testing.T) {
+				var stderr bytes.Buffer
+				app := &App{Stderr: &stderr, Stdout: &bytes.Buffer{}, Stdin: strings.NewReader(test.stdin)}
+				_, outcome := app.parseReceiveRequest(context.Background(), command, test.args)
+				want := string(command) + ": " + test.diagnostic + "\n"
+				if outcome != requestParseUsageFailure || !strings.HasSuffix(stderr.String(), want) {
+					t.Fatalf("outcome=%d stderr=%q want suffix %q", outcome, stderr.String(), want)
+				}
+				for _, secret := range []string{key, otherKey, otherShareKey, unsupportedKey} {
+					if strings.Contains(stderr.String(), secret) {
+						t.Fatalf("diagnostic echoed rejected key material: %q", stderr.String())
+					}
+				}
+			})
+		}
+		for _, valid := range []struct {
+			name string
+			args []string
+		}{
+			{name: "valid complete link", args: []string{full}},
+			{name: "valid bare link with --key", args: []string{bare, "--key", key}},
+		} {
+			t.Run(string(command)+"/"+valid.name, func(t *testing.T) {
+				var stderr bytes.Buffer
+				app := &App{Stderr: &stderr, Stdout: &bytes.Buffer{}, Stdin: strings.NewReader("")}
+				request, outcome := app.parseReceiveRequest(context.Background(), command, valid.args)
+				if outcome != requestParseReady || request.link.ShareID != capability.ShareID || stderr.Len() != 0 {
+					t.Fatalf("outcome=%d share=%q stderr=%q", outcome, request.link.ShareID, stderr.String())
+				}
+			})
+		}
 	}
 }
