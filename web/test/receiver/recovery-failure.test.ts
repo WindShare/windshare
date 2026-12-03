@@ -12,6 +12,7 @@ import { BlockInactivityTimeoutError } from '../../src/content/scheduling/block-
 import { BandwidthWaitError } from '../../src/contracts/capacity'
 import {
   earliestRecoveryRetry,
+  isDescriptorAuthenticationFailure,
   isLaneRecoveryFailure,
   isShareRecoveryFailure,
   isTerminalRecoveryFailure,
@@ -123,5 +124,19 @@ describe('receiver failure scope', () => {
     expect(isRecoverableTransferInterruption(retry)).toBe(true)
     expect(isTerminalRecoveryFailure(retry)).toBe(false)
     expect(isShareRecoveryFailure(retry)).toBe(false)
+  })
+
+  it('requires every failed endpoint to fail descriptor authentication', () => {
+    const auth = new SenderObjectError('authentication', 'descriptor ciphertext is invalid')
+    const relayA = new RelayEndpointFailure('relay-a', auth)
+    const relayB = new RelayEndpointFailure('relay-b', auth)
+    expect(isDescriptorAuthenticationFailure(auth)).toBe(true)
+    expect(isDescriptorAuthenticationFailure(relayA)).toBe(true)
+    expect(isDescriptorAuthenticationFailure(new AggregateError([relayA, relayB]))).toBe(true)
+    expect(isDescriptorAuthenticationFailure(new AggregateError([]))).toBe(false)
+    expect(isDescriptorAuthenticationFailure(new SenderObjectError('malformed', 'truncated'))).toBe(false)
+    expect(isDescriptorAuthenticationFailure(new SenderObjectError('signature', 'invalid sig'))).toBe(false)
+    expect(isDescriptorAuthenticationFailure(new AggregateError([relayA, relayFailure(RELAY_ERROR.accessDenied)]))).toBe(false)
+    expect(isDescriptorAuthenticationFailure(new AggregateError([relayA, new Error('offline')]))).toBe(false)
   })
 })

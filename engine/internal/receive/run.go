@@ -45,7 +45,8 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 	active.output = *retained
 	active.output.contentReady = make(chan struct{})
 	active.output.paths = newReceiverContentPaths(observation)
-	active.session, step = a.connectGetReceiver(ctx, input, observation)
+	capabilityAuthenticated := active.output.operation != nil && active.output.operation.Valid()
+	active.session, step = a.connectGetReceiver(ctx, input, capabilityAuthenticated, observation)
 	if step != stepReady {
 		return
 	}

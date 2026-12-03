@@ -11,6 +11,7 @@ type ReceiveContentPath = receive.ContentPath
 
 const (
 	ReceiveFailureInvalidInput                  = receive.FailureInvalidInput
+	ReceiveFailureCapabilityInvalid             = receive.FailureCapabilityInvalid
 	ReceiveFailureOutputContract                = receive.FailureOutputContract
 	ReceiveFailureOutputOperationAlreadyRunning = receive.FailureOutputOperationAlreadyRunning
 	ReceiveFailureOutputNeedsAttention          = receive.FailureOutputNeedsAttention

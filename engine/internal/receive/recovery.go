@@ -267,7 +267,7 @@ func recoveryReason(class task.FailureClass, failure Failure, result transfer.Jo
 	if failure.Local == LocalSourceOmitted {
 		return RecoverySourceOmitted
 	}
-	if class == task.FailureUsage || failure.Code == FailureInvalidInput {
+	if class == task.FailureUsage || failure.Code == FailureInvalidInput || failure.Code == FailureCapabilityInvalid {
 		return RecoveryInvalidRequest
 	}
 	switch failure.Code {

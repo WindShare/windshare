@@ -26,12 +26,12 @@ import (
 
 var errReceiverClosed = errors.New("live share receiver is closed")
 
-// ErrCapabilityMismatch reports that the share descriptor did not authenticate
-// under the capability's read secret. The share ID and pkHash bind the relay
-// route, but nothing public commits to the read secret, so a mistyped or
-// mismatched separately-entered key first surfaces here rather than at link
-// parsing. A relay that serves a corrupted descriptor is indistinguishable.
-var ErrCapabilityMismatch = errors.New("live share descriptor does not open with this capability")
+// ErrDescriptorAuthentication reports that the descriptor object failed AEAD
+// authentication under the key derived from the capability's read secret.
+// PrepareReceiver is stateless, so callers with session-lifecycle context
+// decide whether this reflects an unproven mistyped key or a corrupted relay
+// descriptor on an already-authenticated share.
+var ErrDescriptorAuthentication = errors.New("live share descriptor failed authentication")
 
 type ReceiverConfig struct {
 	Capacity                          *ReceiveCapacity
@@ -79,7 +79,7 @@ func PrepareReceiver(config ReceiverConfig) (*PreparedReceiver, error) {
 	)
 	clear(descriptorKey)
 	if errors.Is(err, senderobject.ErrAuth) {
-		return nil, errors.Join(ErrCapabilityMismatch, err)
+		return nil, errors.Join(ErrDescriptorAuthentication, err)
 	}
 	if err != nil {
 		return nil, err

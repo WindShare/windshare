@@ -457,3 +457,72 @@ func TestReceiverHardDeadlineOnlyBindsItsEndpointAcrossJoins(t *testing.T) {
 		t.Fatalf("replacement=%v elapsed=%s dials=%d", err, clock.Now().Sub(start), busy.Load())
 	}
 }
+
+func TestReceiverRecoveryRequiresInitialDescriptorAuthFromEveryResolvedRoute(t *testing.T) {
+	const known = "https://known.example"
+	const alternate = "https://alternate.example"
+	unresolved := errors.New("one relay alias is unresolved")
+	descriptorAuthErr := errors.Join(ErrReceiverAuthentication, liveshare.ErrDescriptorAuthentication)
+	for _, test := range []struct {
+		name              string
+		additional        []string
+		resolveErr        error
+		alternateFailures []error
+		authenticated     bool
+		replace           bool
+		wantAggregate     bool
+	}{
+		{name: "single route fails initial descriptor auth", wantAggregate: true},
+		{name: "every resolved route fails initial descriptor auth", additional: []string{alternate}, alternateFailures: []error{descriptorAuthErr}, wantAggregate: true},
+		{name: "transient alternate later fails descriptor auth", additional: []string{alternate}, alternateFailures: []error{&relayv2.RelayError{Code: v2.ErrorNotFound}, descriptorAuthErr}, wantAggregate: true},
+		{name: "another route stays unavailable", additional: []string{alternate}, alternateFailures: []error{&relayv2.RelayError{Code: v2.ErrorNotFound}}},
+		{name: "another route denies access", additional: []string{alternate}, alternateFailures: []error{&relayv2.RelayError{Code: v2.ErrorAccessDenied}}},
+		{name: "another route is stopped", additional: []string{alternate}, alternateFailures: []error{&relayv2.RelayError{Code: v2.ErrorStopped}}},
+		{name: "another route has non-auth malformed descriptor", additional: []string{alternate}, alternateFailures: []error{ErrReceiverAuthentication}},
+		{name: "incomplete alias discovery", additional: []string{alternate}, resolveErr: unresolved, alternateFailures: []error{descriptorAuthErr}},
+		{name: "already authenticated recovery never reports initial mismatch", authenticated: true},
+		{name: "session replacement never reports initial mismatch", replace: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := &receiverFakeClock{now: time.Unix(1, 0)}
+			recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{
+				Clock: clock, WaitTimeout: time.Second,
+				Jitter: func(delay time.Duration) time.Duration { return delay },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.authenticated {
+				if err := recovery.validateDescriptor([]byte("authenticated-descriptor")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var alternateDials atomic.Int32
+			config := receiverUnavailableConfig(known)
+			if len(test.additional) != 0 || test.resolveErr != nil {
+				config.ResolveEndpoints = func(context.Context) ([]string, error) {
+					return test.additional, test.resolveErr
+				}
+			}
+			config.Dial = func(_ context.Context, dial relayv2.ReceiverConfig) (ReceiverConnection, error) {
+				if dial.RelayBaseURL == alternate {
+					index := int(alternateDials.Add(1)) - 1
+					if index >= len(test.alternateFailures) {
+						index = len(test.alternateFailures) - 1
+					}
+					return nil, test.alternateFailures[index]
+				}
+				return nil, descriptorAuthErr
+			}
+			var set *Receiver
+			if test.replace {
+				set, err = recovery.Replace(t.Context(), config)
+			} else {
+				set, err = recovery.Join(t.Context(), config)
+			}
+			if set != nil || err == nil || errors.Is(err, ErrReceiverDescriptorAuthentication) != test.wantAggregate {
+				t.Fatalf("set=%v err=%v, want ErrReceiverDescriptorAuthentication=%t", set, err, test.wantAggregate)
+			}
+		})
+	}
+}

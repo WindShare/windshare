@@ -85,7 +85,7 @@ type getReceiverRecovery struct {
 	observation getObservation
 }
 
-func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest, observation getObservation) (*getReceiverSession, stepOutcome) {
+func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest, capabilityAuthenticated bool, observation getObservation) (*getReceiverSession, stepOutcome) {
 	options := a.receiverRecoveryOptions
 	options.WaitTimeout = request.waitTimeout
 	options.Observe = observation.receiverRecovery
@@ -116,14 +116,14 @@ func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest
 	}
 	session, err := recovery.open(ctx, owner.Join)
 	if err != nil {
-		step := stepNetworkFailure
-		if errors.Is(err, liveshare.ErrCapabilityMismatch) {
-			// Retrying cannot help a key that never opened the descriptor; align
-			// with keys rejected during link parsing instead of a network outage.
-			// Keep this in sync with classifyNetworkSentinelError in engine/failure.go.
-			step = stepInvalidRequest
+		if !capabilityAuthenticated && errors.Is(err, relayset.ErrReceiverDescriptorAuthentication) {
+			// Every resolved route rejected an unproven capability at descriptor
+			// AEAD authentication. Settle both class and code here so usage exit
+			// code and failure vocabulary always stay aligned, while keeping
+			// retries of already-opened operations on the retryable network path.
+			return nil, observation.failCode(stepInvalidRequest, FailureCapabilityInvalid, err)
 		}
-		return nil, observation.fail(step, err)
+		return nil, observation.fail(stepNetworkFailure, err)
 	}
 	return session, stepReady
 }

@@ -486,3 +486,91 @@ func (c *inMemoryReceiveConnection) Channel() protocolsession.FrameChannel { ret
 func (c *inMemoryReceiveConnection) Done() <-chan struct{}                 { return c.channel.pipe.done }
 func (c *inMemoryReceiveConnection) Err() error                            { return nil }
 func (c *inMemoryReceiveConnection) Close() error                          { return c.channel.Close() }
+
+func TestGetDescriptorAuthSeparatesInitialKeyMismatchFromPostAuthReplacement(t *testing.T) {
+	t.Run("initial join mistyped split key exits usage with invalid capability", func(t *testing.T) {
+		sender, _ := newInMemoryGetSender(t)
+		mistyped := sender.Capability()
+		mistyped.ReadSecret = bytes.Clone(mistyped.ReadSecret)
+		mistyped.ReadSecret[0] ^= 0xff
+		bare, badKey, err := mistyped.SplitURL("https://app.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		output := testoutputroot.New(t)
+		errorsOutput := &lockedTestBuffer{}
+		app := &App{
+			Stdout: &lockedTestBuffer{}, Stderr: errorsOutput, Stdin: strings.NewReader(""),
+			receiverDial: func(context.Context, engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
+				_, receiverWire := newTestFramePipe()
+				return &inMemoryReceiveConnection{
+					descriptor: sender.Registration().Descriptor,
+					channel:    receiverWire,
+				}, nil
+			},
+		}
+		code := app.Run(t.Context(), []string{"get", bare, "--key", badKey, "-o", output.RootPath, "--connectivity", "relay-only"})
+		got := errorsOutput.String()
+		if code != ExitUsage || !strings.Contains(got, "Error: The share link or key is invalid.") {
+			t.Fatalf("initial mismatch exit=%d want=%d stderr=%q", code, ExitUsage, got)
+		}
+	})
+
+	t.Run("mid-transfer replacement corrupted descriptor stays retryable session failure", func(t *testing.T) {
+		sender, factory := newInMemoryGetSender(t)
+		encoded, err := sender.Capability().URL("https://app.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrupted := bytes.Clone(sender.Registration().Descriptor)
+		// Flip a byte inside the ciphertext/tag region (past the 8B header + 12B nonce)
+		// so envelope parsing succeeds and AES-GCM authentication fails.
+		corrupted[24] ^= 0xff
+
+		clock := &getRecoveryClock{}
+		output := testoutputroot.New(t)
+		errorsOutput := &lockedTestBuffer{}
+		var dials atomic.Int32
+		var accepted sync.WaitGroup
+		t.Cleanup(accepted.Wait)
+
+		app := &App{
+			Stdout: &lockedTestBuffer{}, Stderr: errorsOutput, Stdin: strings.NewReader(""),
+			receiverRecoveryOptions: engine.ReceiveRecoverySettings{
+				Clock:  clock,
+				Jitter: func(delay time.Duration) time.Duration { return delay },
+			},
+			receiverDial: func(ctx context.Context, _ engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
+				if dials.Add(1) > 1 {
+					_, receiverWire := newTestFramePipe()
+					return &inMemoryReceiveConnection{descriptor: corrupted, channel: receiverWire}, nil
+				}
+				senderWire, receiverWire := newTestFramePipe()
+				dropWire := &dropAfterSendChannel{
+					Channel:         senderWire,
+					closePeer:       receiverWire.Close,
+					dropAfterFrames: 4,
+				}
+				accepted.Go(func() {
+					if runtime, acceptErr := factory.Accept(ctx, dropWire); acceptErr == nil && runtime != nil {
+						<-runtime.Done()
+						runtime.Close()
+					}
+				})
+				return &inMemoryReceiveConnection{
+					descriptor: sender.Registration().Descriptor,
+					channel:    receiverWire,
+				}, nil
+			},
+		}
+
+		code := app.Run(t.Context(), []string{"get", encoded, "-o", output.RootPath, "--connectivity", "relay-only"})
+		got := errorsOutput.String()
+		if code != ExitNetwork || dials.Load() != 2 ||
+			!strings.Contains(got, "Reason: The transfer session failed.") ||
+			!strings.Contains(got, "Retry with wind resume retry") ||
+			strings.Contains(got, "The share link or key is invalid.") {
+			t.Fatalf("replacement corrupted descriptor exit=%d dials=%d stderr=%q", code, dials.Load(), got)
+		}
+	})
+}
