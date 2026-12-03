@@ -22,6 +22,7 @@ type ReceiverSession struct {
 	work        sync.WaitGroup
 	direct      *Path
 	result      Result
+	hasResult   bool
 	closed      bool
 	ready, done chan struct{}
 	readyOnce   sync.Once
@@ -63,7 +64,7 @@ func OpenReceiverSession(parent context.Context, config Config, receiver Receive
 		<-ctx.Done()
 		s.mu.Lock()
 		s.closed = true
-		if s.result.Scope == "" && s.result.Disposition == "" && s.result.Cause == nil {
+		if !s.hasResult {
 			s.result.Stopped = true
 		}
 		s.mu.Unlock()

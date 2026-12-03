@@ -367,6 +367,13 @@ func (runtime *Runtime) Stopping() bool {
 	}
 }
 
+// OperationsTerminated reports whether the session's operation table has
+// entered its terminal state (for example on inbound MessageSessionTerminal
+// just before the runtime lifecycle context finishes canceling).
+func (runtime *Runtime) OperationsTerminated() bool {
+	return runtime == nil || runtime.operations == nil || runtime.operations.Terminated()
+}
+
 func (runtime *Runtime) ShareInstance() catalog.ShareInstance { return runtime.share }
 
 func (runtime *Runtime) Now() time.Time { return runtime.now() }

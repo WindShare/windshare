@@ -208,7 +208,32 @@ func TestSendEvidenceAndUncertainErrorClosure(t *testing.T) {
 	}
 
 	bare := MarkSendUncertain(ErrNotSent)
-	if bare == nil || IsNotSent(bare) {
-		t.Fatalf("MarkSendUncertain(ErrNotSent) = %v, IsNotSent=%v", bare, IsNotSent(bare))
+	if bare == nil || IsNotSent(bare) || !IsSendUncertain(bare) {
+		t.Fatalf("MarkSendUncertain(ErrNotSent) = %v, IsNotSent=%v IsSendUncertain=%v", bare, IsNotSent(bare), IsSendUncertain(bare))
+	}
+
+	if IsSendUncertain(markedNotSent) || IsSendUncertain(notSentCause) {
+		t.Fatalf("non-uncertain errors reported IsSendUncertain=true")
+	}
+	if inner, ok := UnwrapSendMarker(markedNotSent); !ok || inner != notSentCause {
+		t.Fatalf("UnwrapSendMarker(notSent) = (%v, %v), want (%v, true)", inner, ok, notSentCause)
+	}
+	uncertainWrapped := MarkSendUncertain(uncertainCause)
+	if !IsSendUncertain(uncertainWrapped) {
+		t.Fatalf("IsSendUncertain(uncertainWrapped) = false, want true")
+	}
+	if inner, ok := UnwrapSendMarker(uncertainWrapped); !ok || inner != uncertainCause {
+		t.Fatalf("UnwrapSendMarker(uncertain) = (%v, %v), want (%v, true)", inner, ok, uncertainCause)
+	}
+	if _, ok := UnwrapSendMarker(notSentCause); ok {
+		t.Fatal("UnwrapSendMarker unwrapped bare error")
+	}
+	var typedNilNotSent *notSentError
+	var typedNilUncertain *uncertainSendError
+	if _, ok := UnwrapSendMarker(typedNilNotSent); ok {
+		t.Fatal("UnwrapSendMarker unwrapped typed-nil notSentError")
+	}
+	if _, ok := UnwrapSendMarker(typedNilUncertain); ok {
+		t.Fatal("UnwrapSendMarker unwrapped typed-nil uncertainSendError")
 	}
 }

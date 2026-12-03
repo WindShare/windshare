@@ -23,13 +23,19 @@ func (runtime *Runtime) OpenPeerOperation(
 	}
 	call, err := runtime.rpc.Begin(ctx, protocolsession.MessagePeerOffer, offer)
 	if err != nil {
+		if runtime.Stopping() || runtime.core.OperationsTerminated() {
+			return nil, sessioncore.NormalizePeerStoppingError(err, runtime.Err())
+		}
 		return nil, err
 	}
 	maximumContinuations, hasContinuationLimit := call.ContinuationLimit()
 	if !hasContinuationLimit {
 		cleanupErr := runtime.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
 		if runtime.Lifetime().Err() != nil {
-			return nil, errors.Join(session.ErrRuntimeClosed, runtime.Err(), cleanupErr)
+			return nil, sessioncore.NormalizePeerStoppingError(
+				errors.Join(session.ErrRuntimeClosed, runtime.Err(), cleanupErr),
+				runtime.Err(),
+			)
 		}
 		return nil, errors.Join(runtime.core.FailOperationAuthority(), cleanupErr)
 	}
@@ -42,7 +48,10 @@ func (runtime *Runtime) OpenPeerOperation(
 	if err := call.BindOperationObserver(peerOperationObserver{operation}); err != nil {
 		cleanupErr := runtime.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
 		if runtime.Lifetime().Err() != nil {
-			return nil, errors.Join(session.ErrRuntimeClosed, runtime.Err(), err, cleanupErr)
+			return nil, sessioncore.NormalizePeerStoppingError(
+				errors.Join(session.ErrRuntimeClosed, runtime.Err(), err, cleanupErr),
+				runtime.Err(),
+			)
 		}
 		return nil, errors.Join(runtime.core.FailOperationAuthority(), err, cleanupErr)
 	}
@@ -132,8 +141,8 @@ func (operation *PeerOperation) SendCandidate(
 		ctx = context.Background()
 	}
 	disposition, err := operation.rpc.SendContinuation(ctx, call, protocolsession.MessagePeerCandidate, body)
-	if err != nil && operation.runtimeStopping() && isExactReceiverPeerCause(err, session.ErrOperationMissing) {
-		return disposition, session.ErrRuntimeClosed
+	if err != nil && (operation.runtimeStopping() || operation.operationsTerminated()) {
+		return disposition, sessioncore.NormalizePeerStoppingError(err, operation.runtimeErr())
 	}
 	return disposition, err
 }
@@ -336,7 +345,7 @@ func (operation *PeerOperation) completeTerminalCleanup(cause error) {
 	operation.mu.Lock()
 	if !operation.terminalPublished {
 		if runtimeEvidence, stopping := operation.runtimeTerminalEvidence(nil); stopping {
-			cause = normalizeRuntimeCloseTrigger(cause, operation.runtimeErr())
+			cause = sessioncore.NormalizePeerStoppingError(cause, operation.runtimeErr())
 			operation.mergeTerminalEvidenceLocked(runtimeEvidence)
 		}
 		operation.terminalDiagnostics.append(receiverPeerDiagnosticForCause(
@@ -484,6 +493,9 @@ func validReceiverPeerConsequence(consequence receiverPeerTerminalConsequence) b
 }
 
 func (operation *PeerOperation) activeCall() (*sessioncore.Call, error) {
+	// Check runtime stopping before operation.closed so a candidate send racing
+	// with claimTerminal during runtime shutdown reports ErrRuntimeClosed rather
+	// than ErrOperationMissing into workflow diagnostics.
 	if operation.runtimeStopping() {
 		return nil, session.ErrRuntimeClosed
 	}

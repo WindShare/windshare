@@ -199,6 +199,32 @@ func IsNotSent(err error) bool {
 	return errors.Is(err, ErrNotSent) || errors.Is(err, ErrOperationSuppressed)
 }
 
+// IsSendUncertain reports whether err carries an uncertain-send marker proving
+// that at least one transport write may have been accepted.
+func IsSendUncertain(err error) bool {
+	_, uncertain := errors.AsType[*uncertainSendError](err)
+	return uncertain
+}
+
+// UnwrapSendMarker strips one protocolsession send-evidence wrapper without
+// recursing into arbitrary caller-defined error wrappers.
+func UnwrapSendMarker(err error) (error, bool) {
+	switch marker := err.(type) { //nolint:errorlint // Inspect one wrapper node at a time.
+	case *notSentError:
+		if marker == nil {
+			return nil, false
+		}
+		return marker.cause, true
+	case *uncertainSendError:
+		if marker == nil {
+			return nil, false
+		}
+		return marker.cause, true
+	default:
+		return nil, false
+	}
+}
+
 // FrameChannel is defined where it is consumed. Retaining the parent Frame and
 // ChannelState types keeps transport adapters wire-neutral.
 type FrameChannel interface {

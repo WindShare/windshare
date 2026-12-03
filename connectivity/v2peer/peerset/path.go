@@ -394,11 +394,11 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		case <-attempt.Done():
 			outcome := attempt.Outcome()
 			return Result{
-				Scope:             outcome.RecoveryScope(),
-				Disposition:       outcome.Disposition(),
-				RuntimeClosedOnly: outcome.RuntimeClosedOnly(),
-				Cause:             outcome.RetainedCause(),
-				Stopped:           outcome.LocallyCanceled() && p.ctx.Err() != nil,
+				Scope:      outcome.RecoveryScope(),
+				Cause:      outcome.RetainedCause(),
+				Stopped:    outcome.LocallyCanceled() && p.ctx.Err() != nil,
+				outcome:    outcome,
+				hasOutcome: true,
 			}, progress
 		}
 	}

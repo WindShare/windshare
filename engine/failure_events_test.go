@@ -662,14 +662,24 @@ func TestTranslatePeerTerminationWarningSkipsPureRuntimeClosureOnly(t *testing.T
 			wantWarn: false,
 		},
 		{
-			name: "session unavailable with truncated diagnostics keeps warning",
+			name: "session unavailable with truncated diagnostics keeps unexpected warning",
 			trace: stubPeerTermination{
 				disposition: v2peer.ReceiverDispositionSessionUnavailable,
 				truncated:   true,
 				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed},
 			},
 			wantWarn: true,
-			wantCode: FailureDirectUnavailable,
+			wantCode: FailureUnexpected,
+		},
+		{
+			name: "session unavailable with truncated diagnostics and unknown cause reports unexpected instead of runtime closed",
+			trace: stubPeerTermination{
+				disposition: v2peer.ReceiverDispositionSessionUnavailable,
+				truncated:   true,
+				causes:      []v2peer.ReceiverCauseClass{v2peer.ReceiverCauseRuntimeClosed, v2peer.ReceiverCauseUnknown},
+			},
+			wantWarn: true,
+			wantCode: FailureUnexpected,
 		},
 		{
 			name: "session unavailable with secondary unknown cause surfaces unexpected instead of runtime closed",

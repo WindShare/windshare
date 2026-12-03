@@ -592,41 +592,42 @@ func TestOpenReceiverSessionPreservesUnavailableDispositionOnStoppingRuntime(t *
 	receive(t, receiverSession.Done())
 
 	result := receiverSession.Result()
+	outcome, hasOutcome := result.AttemptOutcome()
+	classes := outcome.RetainedCauseClasses()
 	if result.Stopped ||
 		result.Scope != protocolsession.PeerFailureSessionTerminal ||
-		result.Disposition != v2peer.ReceiverDispositionSessionUnavailable ||
-		!result.RuntimeClosedOnly ||
+		!hasOutcome ||
+		outcome.Disposition() != v2peer.ReceiverDispositionSessionUnavailable ||
+		outcome.DiagnosticsTruncated() ||
+		len(classes) != 1 || classes[0] != v2peer.ReceiverCauseRuntimeClosed ||
 		!errors.Is(result.Cause, session.ErrRuntimeClosed) {
-		t.Fatalf("stopping runtime result = %+v, want session-terminal unavailable runtime-closed-only", result)
+		t.Fatalf("stopping runtime result = %+v (hasOutcome=%v disposition=%v classes=%v), want sealed session-unavailable runtime-closed-only",
+			result, hasOutcome, outcome.Disposition(), classes)
 	}
 }
 
 func TestReceiverSessionRetainsNilCauseSessionTerminalResultWithoutMarkingStopped(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan struct{})
-	s := &ReceiverSession{ctx: ctx, cancel: cancel, done: done}
-	go func() {
-		<-ctx.Done()
-		s.mu.Lock()
-		s.closed = true
-		if s.result.Scope == "" && s.result.Disposition == "" && s.result.Cause == nil {
-			s.result.Stopped = true
-		}
-		s.mu.Unlock()
-		close(s.done)
-	}()
-
-	s.pathFinished(Result{
-		Scope:       protocolsession.PeerFailureSessionTerminal,
-		Disposition: v2peer.ReceiverDispositionSessionUnsafe,
+	clock := newClock()
+	factory := newTestReceiverFactory(t, clock)
+	controls := &fakePathControls{sent: make(chan []byte, 32)}
+	receiverSession, err := OpenReceiverSession(t.Context(), Config{Clock: clock}, ReceiverConfig{
+		Factory:   factory,
+		Signaling: blockingReceiverSignaling{},
+		Lanes: &fakeReceiverLanes{
+			fakePathControls: controls,
+			sessionID:        protocolsession.ProtocolSessionID{19},
+		},
+		Demand: ContentDemand,
 	})
-	receive(t, done)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	result := s.Result()
-	if result.Stopped ||
-		result.Scope != protocolsession.PeerFailureSessionTerminal ||
-		result.Disposition != v2peer.ReceiverDispositionSessionUnsafe {
-		t.Fatalf("nil-cause session-unsafe result = %+v, want Stopped=false SessionUnsafe", result)
+	receiverSession.pathFinished(Result{Scope: protocolsession.PeerFailureSessionTerminal})
+	receive(t, receiverSession.Done())
+
+	result := receiverSession.Result()
+	if result.Stopped || result.Scope != protocolsession.PeerFailureSessionTerminal || result.Cause != nil {
+		t.Fatalf("nil-cause session-terminal result = %+v, want Stopped=false SessionTerminal", result)
 	}
 }

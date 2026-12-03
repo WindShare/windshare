@@ -352,6 +352,13 @@ func (operation *PeerOperation) runtimeStopping() bool {
 	}
 }
 
+func (operation *PeerOperation) operationsTerminated() bool {
+	if operation == nil || operation.rpc == nil {
+		return true
+	}
+	return operation.rpc.Runtime().OperationsTerminated()
+}
+
 func (operation *PeerOperation) runtimeErr() error {
 	if operation == nil || operation.rpc == nil || operation.rpc.Runtime() == nil {
 		return nil
@@ -365,43 +372,9 @@ func (operation *PeerOperation) runtimeTerminalEvidence(
 	if !operation.runtimeStopping() {
 		return receiverPeerTerminalEvidence{}, false
 	}
-	return receiverPeerRuntimeEvidence(normalizeRuntimeCloseTrigger(trigger, operation.runtimeErr())), true
-}
-
-// normalizeRuntimeCloseTrigger maps expected runtime-shutdown wakeups and
-// cleanup errors — session.ErrOperationMissing from rpc.Close() finalization or
-// errors.Join(session.ErrRuntimeClosed, runtime.Err()) from AwaitPeer — to
-// canonical session.ErrRuntimeClosed so peer diagnostics do not misclassify a
-// session stop as an opaque or operation-missing peer failure.
-func normalizeRuntimeCloseTrigger(trigger, runtimeErr error) error {
-	if isExactReceiverPeerCause(trigger, session.ErrRuntimeClosed) ||
-		isExactReceiverPeerCause(trigger, session.ErrOperationMissing) {
-		return session.ErrRuntimeClosed
-	}
-	multi, ok := trigger.(interface{ Unwrap() []error })
-	if !ok {
-		return trigger
-	}
-	children := multi.Unwrap()
-	if len(children) == 0 {
-		return trigger
-	}
-	sawShutdownCause := false
-	for _, child := range children {
-		if isExactReceiverPeerCause(child, session.ErrRuntimeClosed) ||
-			isExactReceiverPeerCause(child, session.ErrOperationMissing) {
-			sawShutdownCause = true
-			continue
-		}
-		if runtimeErr != nil && isExactReceiverPeerCause(child, runtimeErr) {
-			continue
-		}
-		return trigger
-	}
-	if sawShutdownCause {
-		return session.ErrRuntimeClosed
-	}
-	return trigger
+	return receiverPeerRuntimeEvidence(
+		sessioncore.NormalizePeerStoppingError(trigger, operation.runtimeErr()),
+	), true
 }
 
 func receiverPeerLocalEvidence(

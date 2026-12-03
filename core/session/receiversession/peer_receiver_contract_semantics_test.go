@@ -224,28 +224,8 @@ func TestReceiverPeerTerminalPublicationContainsControlAndCleanupRaces(t *testin
 	}
 }
 
-func TestNormalizeRuntimeCloseTriggerStripsOnlyRuntimeOwnedError(t *testing.T) {
-	runtimeErr := errors.New("pump failed: peer stopped")
+func TestReceiverPeerStoppingNormalizationPreservesUnrelatedFailures(t *testing.T) {
 	unrelated := errors.New("unexpected peer error")
-
-	joinedRuntime := errors.Join(session.ErrRuntimeClosed, runtimeErr)
-	if got := normalizeRuntimeCloseTrigger(joinedRuntime, runtimeErr); got != session.ErrRuntimeClosed {
-		t.Fatalf("normalizeRuntimeCloseTrigger(runtime join) = %v, want %v", got, session.ErrRuntimeClosed)
-	}
-	if got := normalizeRuntimeCloseTrigger(session.ErrOperationMissing, runtimeErr); got != session.ErrRuntimeClosed {
-		t.Fatalf("normalizeRuntimeCloseTrigger(operation missing) = %v, want %v", got, session.ErrRuntimeClosed)
-	}
-	joinedMissing := errors.Join(session.ErrOperationMissing, session.ErrOperationMissing)
-	if got := normalizeRuntimeCloseTrigger(joinedMissing, runtimeErr); got != session.ErrRuntimeClosed {
-		t.Fatalf("normalizeRuntimeCloseTrigger(joined operation missing) = %v, want %v", got, session.ErrRuntimeClosed)
-	}
-	joinedUnrelated := errors.Join(session.ErrRuntimeClosed, unrelated)
-	if got := normalizeRuntimeCloseTrigger(joinedUnrelated, runtimeErr); got != joinedUnrelated {
-		t.Fatalf("normalizeRuntimeCloseTrigger(unrelated join) = %v, want original", got)
-	}
-	if got := normalizeRuntimeCloseTrigger(context.Canceled, runtimeErr); got != context.Canceled {
-		t.Fatalf("normalizeRuntimeCloseTrigger(context.Canceled) = %v, want context.Canceled", got)
-	}
 
 	t.Run("cleanup normalizes operation missing on stopping runtime without hiding unrelated failure", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -256,6 +236,11 @@ func TestNormalizeRuntimeCloseTriggerStripsOnlyRuntimeOwnedError(t *testing.T) {
 			{
 				name:     "operation missing collapses to runtime closed",
 				cause:    session.ErrOperationMissing,
+				wantCode: []PeerDiagnosticCode{PeerDiagnosticRuntimeClosed},
+			},
+			{
+				name:     "nested cleanup join collapses to runtime closed",
+				cause:    errors.Join(errors.Join(session.ErrOperationMissing, session.ErrOperationMissing), session.ErrRuntimeClosed),
 				wantCode: []PeerDiagnosticCode{PeerDiagnosticRuntimeClosed},
 			},
 			{
@@ -285,6 +270,26 @@ func TestNormalizeRuntimeCloseTriggerStripsOnlyRuntimeOwnedError(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("SendCandidate and OpenPeerOperation normalize terminated session errors to ErrRuntimeClosed", func(t *testing.T) {
+		fixture := newReceiverPeerTerminalFixture(t)
+		fixture.runtime.FailProtocol(errors.New("sender stopped share"))
+
+		_, sendErr := fixture.operation.SendCandidate(context.Background(), []byte{0xf6})
+		if sendErr != session.ErrRuntimeClosed {
+			t.Fatalf("SendCandidate on terminated session = %v, want canonical %v", sendErr, session.ErrRuntimeClosed)
+		}
+
+		receiver := &Runtime{core: fixture.runtime, lifecycle: fixture.runtime, rpc: fixture.operation.rpc}
+		_, openErr := receiver.OpenPeerOperation(context.Background(), []byte{0xf6})
+		if !errors.Is(openErr, session.ErrRuntimeClosed) || !protocolsession.IsNotSent(openErr) {
+			t.Fatalf("OpenPeerOperation on terminated session = %v (notSent=%v), want NotSent(ErrRuntimeClosed)",
+				openErr, protocolsession.IsNotSent(openErr))
+		}
+		if inner, ok := protocolsession.UnwrapSendMarker(openErr); !ok || inner != session.ErrRuntimeClosed {
+			t.Fatalf("OpenPeerOperation on terminated session retained non-canonical error = %v", openErr)
 		}
 	})
 }

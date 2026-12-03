@@ -3,12 +3,11 @@ package v2peer
 import (
 	"context"
 	"errors"
-	"reflect"
+
+	"github.com/windshare/windshare/core/session/protocolsession"
 
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/protocolsession"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
-	transferfault "github.com/windshare/windshare/core/transfer/fault"
 )
 
 type receiverSignalingOperationToken struct{ marker byte }
@@ -214,7 +213,6 @@ func (signaling *RuntimeReceiverSignaling) OpenPeerOperation(
 			// Runtime lifecycle is structural producer evidence. Seal it here so
 			// neither adapter error graphs nor bounded diagnostics control admission.
 			decision = receiverUnavailableDecision()
-			err = normalizeRuntimeStoppingError(err, signaling.runtime.Err())
 		} else if ctx != nil && ctx.Err() != nil {
 			decision = receiverOperationDecision(
 				ReceiverTerminalLocal,
@@ -223,72 +221,10 @@ func (signaling *RuntimeReceiverSignaling) OpenPeerOperation(
 		}
 		return nil, newReceiverSignalingOpenFailure(binding, decision, err)
 	}
-	return runtimeReceiverOperation{runtime: signaling.runtime, operation: operation, binding: binding}, nil
-}
-
-// normalizeRuntimeStoppingError collapses runtime-stop delivery wrappers whose
-// leaves are exclusively runtime-shutdown sentinels and runtime.Err() into
-// canonical session.ErrRuntimeClosed (preserving NotSent), so peer diagnostics
-// do not report the runtime's own terminal error as an unknown peer failure.
-func normalizeRuntimeStoppingError(err, runtimeErr error) error {
-	if !errors.Is(err, session.ErrRuntimeClosed) || !isRuntimeShutdownOnlyError(err, runtimeErr, 0) {
-		return err
-	}
-	if protocolsession.IsNotSent(err) {
-		return protocolsession.MarkNotSent(session.ErrRuntimeClosed)
-	}
-	return session.ErrRuntimeClosed
-}
-
-func isRuntimeShutdownOnlyError(err, runtimeErr error, depth int) bool {
-	if err == nil || depth >= maxReceiverErrorDepth {
-		return false
-	}
-	if val := reflect.ValueOf(err); val.Kind() == reflect.Pointer && val.IsNil() {
-		return false
-	}
-	if _, boundary := err.(*transferfault.BoundaryError); boundary { //nolint:errorlint // Stop at semantic fault boundaries before Unwrap.
-		return false
-	}
-	if isExactRuntimeShutdownLeaf(err, runtimeErr) {
-		return true
-	}
-	if multi, ok := err.(interface{ Unwrap() []error }); ok {
-		children := multi.Unwrap()
-		if len(children) == 0 {
-			return false
-		}
-		for _, child := range children {
-			if !isRuntimeShutdownOnlyError(child, runtimeErr, depth+1) {
-				return false
-			}
-		}
-		return true
-	}
-	if single, ok := err.(interface{ Unwrap() error }); ok {
-		return isRuntimeShutdownOnlyError(single.Unwrap(), runtimeErr, depth+1)
-	}
-	return false
-}
-
-func isExactRuntimeShutdownLeaf(err, runtimeErr error) bool {
-	// Pointer sentinels (*errors.errorString) never panic under == in Go even
-	// when err has an uncomparable dynamic type.
-	switch err { //nolint:errorlint // Match exact node during bounded Unwrap traversal.
-	case session.ErrRuntimeClosed, protocolsession.ErrSessionTerminated, protocolsession.ErrWriterStopped:
-		return true
-	}
-	if runtimeErr == nil {
-		return false
-	}
-	errVal, runtimeVal := reflect.ValueOf(err), reflect.ValueOf(runtimeErr)
-	return errVal.IsValid() && runtimeVal.IsValid() &&
-		errVal.Type() == runtimeVal.Type() &&
-		errVal.Comparable() && errVal.Equal(runtimeVal)
+	return runtimeReceiverOperation{operation: operation, binding: binding}, nil
 }
 
 type runtimeReceiverOperation struct {
-	runtime   *receiversession.Runtime
 	operation *receiversession.PeerOperation
 	binding   ReceiverSignalingOperationBinding
 }
@@ -305,11 +241,7 @@ func (operation runtimeReceiverOperation) SendCandidate(
 	ctx context.Context,
 	body []byte,
 ) (protocolsession.OperationDisposition, error) {
-	disposition, err := operation.operation.SendCandidate(ctx, body)
-	if err != nil && operation.runtime != nil && operation.runtime.Stopping() {
-		err = normalizeRuntimeStoppingError(err, operation.runtime.Err())
-	}
-	return disposition, err
+	return operation.operation.SendCandidate(ctx, body)
 }
 
 func (operation runtimeReceiverOperation) Receive(ctx context.Context) ReceiverSignalingReceiveResult {

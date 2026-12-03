@@ -548,7 +548,7 @@ func translatePeerTerminationWarning(value peerTerminationSummary) (Failure, boo
 		// Runtime closure under SessionUnavailable is a consequence of the
 		// session stopping (already reported by transfer settlement), not an
 		// independent direct-path failure.
-		if runtimeUnavailable && cause == v2peer.ReceiverCauseRuntimeClosed && !value.DiagnosticsTruncated() {
+		if runtimeUnavailable && cause == v2peer.ReceiverCauseRuntimeClosed {
 			continue
 		}
 		if f, ok := classifyReceiverCauseClass(cause); ok {
@@ -557,6 +557,9 @@ func translatePeerTerminationWarning(value peerTerminationSummary) (Failure, boo
 	}
 	if value.PeerShutdownFailed() || value.ChannelDrainFailed() {
 		return Failure{Code: FailureDirectUnavailable}, true
+	}
+	if value.DiagnosticsTruncated() {
+		return Failure{Code: FailureUnexpected}, true
 	}
 	return Failure{}, false
 }
