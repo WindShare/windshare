@@ -43,25 +43,25 @@ func TestAddressAllocationKeepsFamiliesAndInterfacesWithinSocketLimit(t *testing
 	ipv6 := netip.MustParseAddr("2001:4860::1")
 	other := netip.MustParseAddr("192.168.1.2")
 	addresses = append(addresses, networkstate.Address{InterfaceIndex: 1, IP: ipv6}, networkstate.Address{InterfaceIndex: 2, IP: other}, networkstate.Address{})
-	chosen := selectAddresses(addresses)
+	chosen := selectAddresses(addresses, nil)
 	if len(chosen) != socketauthority.MaxAddressesPerPath || !slices.Contains(chosen, ipv6) || !slices.Contains(chosen, other) {
 		t.Fatal(chosen)
 	}
-	if len(selectAddresses(nil)) != 0 {
+	if len(selectAddresses(nil, nil)) != 0 {
 		t.Fatal("empty allocation")
 	}
 	loopbackOnly := []networkstate.Address{
 		{InterfaceIndex: 1, IP: netip.MustParseAddr("127.0.0.1")},
 		{InterfaceIndex: 1, IP: netip.MustParseAddr("::1")},
 	}
-	if got := selectAddresses(loopbackOnly); len(got) != 0 {
+	if got := selectAddresses(loopbackOnly, nil); len(got) != 0 {
 		t.Fatalf("loopback addresses selected: %v", got)
 	}
 	mixed := append([]networkstate.Address{
 		{InterfaceIndex: 2, IP: netip.MustParseAddr("192.168.1.10")},
 		{InterfaceIndex: 3, IP: netip.MustParseAddr("10.0.0.10")},
 	}, loopbackOnly...)
-	if got := selectAddresses(mixed); !slices.Equal(got, []netip.Addr{
+	if got := selectAddresses(mixed, nil); !slices.Equal(got, []netip.Addr{
 		netip.MustParseAddr("192.168.1.10"),
 		netip.MustParseAddr("10.0.0.10"),
 	}) {
@@ -98,7 +98,7 @@ func TestLinkLocalIPv6ExcludedFromAddressAndSTUNSelection(t *testing.T) {
 		{InterfaceIndex: 3, IP: netip.MustParseAddr("fd00::1")},
 		{InterfaceIndex: 3, IP: netip.MustParseAddr("2001:4860::1")},
 		{InterfaceIndex: 4, IP: netip.MustParseAddr("192.168.1.10")},
-	})
+	}, nil)
 	want := []netip.Addr{
 		netip.MustParseAddr("169.254.1.2"),
 		netip.MustParseAddr("2001:4860::1"),
