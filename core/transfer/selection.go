@@ -3,6 +3,8 @@ package transfer
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -307,6 +309,30 @@ func (r SelectionRules) missingTargetsError(
 }
 
 func (r SelectionRules) HasSelection() bool { return r.hasSelection }
+
+// Equal reports whether two valid selection rule sets express identical semantics.
+func (r SelectionRules) Equal(other SelectionRules) bool {
+	if !r.valid || !other.valid || r.mode != other.mode || r.defaultSelected != other.defaultSelected {
+		return false
+	}
+	switch r.mode {
+	case SelectionByCatalogPath:
+		return slices.Equal(r.pathTargets, other.pathTargets)
+	case SelectionByNodeID:
+		return maps.Equal(r.directories, other.directories) && maps.Equal(r.files, other.files)
+	default:
+		return false
+	}
+}
+
+// SinglePathTarget returns the sole canonical catalog path when the selection
+// targets exactly one catalog path.
+func (r SelectionRules) SinglePathTarget() (string, bool) {
+	if !r.valid || r.mode != SelectionByCatalogPath || len(r.pathTargets) != 1 {
+		return "", false
+	}
+	return r.pathTargets[0], true
+}
 
 func (r SelectionRules) requiresOpaqueSelectionSearch() bool {
 	// Node IDs reveal no trustworthy ancestry. A selected override below an

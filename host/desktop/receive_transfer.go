@@ -27,6 +27,12 @@ type receiveTaskHandle interface {
 	Cancel()
 }
 
+type receiveRestartRequest struct {
+	sessionID    string
+	capability   link.Link
+	connectivity engine.ConnectivityPolicy
+}
+
 type receiveTransferRecord struct {
 	id                    string
 	sessionID             string
@@ -35,6 +41,7 @@ type receiveTransferRecord struct {
 	connectivity          engine.ConnectivityPolicy
 	only                  []string
 	selection             *transfer.SelectionRules
+	selectionRules        transfer.SelectionRules
 	displayName           string
 	displayKind           string
 	destinationRoot       string
@@ -70,6 +77,7 @@ type receiveTransferRecord struct {
 	admitCancel     context.CancelFunc
 	task            receiveTaskHandle
 	attachedSession *receiveSessionRecord
+	restartOnSettle *receiveRestartRequest
 }
 
 func (tr *receiveTransferRecord) running() bool {
@@ -86,9 +94,6 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	if _, exists := a.receives[request.OperationID]; exists {
 		return errors.New("receive operation_id already exists")
 	}
-	if len(a.receives) >= maximumOperations {
-		return errors.New("application operation limit reached")
-	}
 	if request.Receive == nil {
 		return errors.New("receive payload is required")
 	}
@@ -104,6 +109,7 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	if err != nil {
 		return requestError{code: "invalid_destination", err: err}
 	}
+	absDest = filepath.Clean(absDest)
 
 	sessionRec, capability, connectivity, err := a.resolveDownloadSourceLocked(input)
 	if err != nil {
@@ -114,12 +120,22 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	if err != nil {
 		return requestError{code: "invalid_selection", err: err}
 	}
+	rules := canonicalReceiveSelection(only, selection)
 
-	name, kind := resolveReceiveDisplayMeta(input, sessionRec, only)
 	var shareInstance catalog.ShareInstance
 	if sessionRec != nil {
 		shareInstance = sessionRec.shareInstance
 	}
+	if handled, dedupErr := a.deduplicateReceiveDownloadLocked(
+		request.OperationID, input.SessionID, sessionRec, shareInstance, capability, connectivity, absDest, rules,
+	); handled {
+		return dedupErr
+	}
+	if len(a.receives) >= maximumOperations {
+		return errors.New("application operation limit reached")
+	}
+
+	name, kind := resolveReceiveDisplayMeta(input, sessionRec, only)
 	tr := &receiveTransferRecord{
 		id:              request.OperationID,
 		sessionID:       input.SessionID,
@@ -128,6 +144,7 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 		connectivity:    connectivity,
 		only:            only,
 		selection:       selection,
+		selectionRules:  rules,
 		displayName:     name,
 		displayKind:     kind,
 		destinationRoot: absDest,
@@ -148,6 +165,7 @@ func (a *Application) receivePauseLocked(request Request) error {
 		return errors.New("receive transfer is not active")
 	}
 	tr.pauseRequested = true
+	tr.restartOnSettle = nil
 	tr.state = ReceiveTransferPausing
 	tr.bytesPerSecond = 0
 	if tr.admitCancel != nil {
@@ -402,6 +420,12 @@ func (a *Application) launchReceiveTransferLocked(
 				tr.err = engineFailure("receive_failed", startErr)
 			}
 			tr.canRetry = true
+			if pending := tr.restartOnSettle; pending != nil {
+				tr.restartOnSettle = nil
+				if !a.closing {
+					a.restartReceiveTransferLocked(tr, pending.sessionID, pending.capability, pending.connectivity)
+				}
+			}
 			a.snapshotLocked()
 			a.mu.Unlock()
 			return
@@ -458,6 +482,7 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 	}
 	if !snap.Operation.IsZero() {
 		tr.receiveOpID = snap.Operation
+		a.evictSupersededReceiveOpLocked(tr)
 	}
 	if snap.Destination != "" {
 		tr.destination = snap.Destination
@@ -547,6 +572,12 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		tr.canRetry = rec.Retryable() || (!tr.hasRetainedCheckpoint && !rec.NeedsNewLink())
 	}
 	a.scheduleRetainedRefreshLocked()
+	if pending := tr.restartOnSettle; pending != nil {
+		tr.restartOnSettle = nil
+		if !a.closing && tr.state != ReceiveTransferCompleted && !rec.NeedsNewLink() && tr.canRetry {
+			a.restartReceiveTransferLocked(tr, pending.sessionID, pending.capability, pending.connectivity)
+		}
+	}
 }
 
 func (a *Application) detachTransferSessionLocked(tr *receiveTransferRecord) {

@@ -239,3 +239,64 @@ func TestReceiveProgressCounterSaturationIsAbsorbing(t *testing.T) {
 		t.Fatalf("saturation was not absorbing: %+v", progress)
 	}
 }
+
+func TestSelectionRulesEqualAndSinglePathTarget(t *testing.T) {
+	allA, err := NewSelectionRules(true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allB, err := NewSelectionRules(true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	singlePath, err := NewPathSelectionRules([]string{"docs/readme.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiPathA, err := NewPathSelectionRules([]string{"b.txt", "a.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiPathB, err := NewPathSelectionRules([]string{"a.txt", "b.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirID := transferID[catalog.DirectoryID](250)
+	fileID := transferID[catalog.FileID](251)
+	nodesA, err := NewSelectionRules(false, []SelectionOverride{
+		{DirectoryID: dirID, Selected: true},
+		{FileID: fileID, Selected: false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodesB, err := NewSelectionRules(false, []SelectionOverride{
+		{FileID: fileID, Selected: false},
+		{DirectoryID: dirID, Selected: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if (SelectionRules{}).Equal(SelectionRules{}) {
+		t.Fatal("zero SelectionRules must not compare equal")
+	}
+	if !allA.Equal(allB) || allA.Equal(singlePath) {
+		t.Fatal("unexpected whole-share equality")
+	}
+	if !multiPathA.Equal(multiPathB) || multiPathA.Equal(singlePath) {
+		t.Fatal("unexpected catalog-path equality")
+	}
+	if !nodesA.Equal(nodesB) || nodesA.Equal(allA) {
+		t.Fatal("unexpected node-override equality")
+	}
+	if target, ok := singlePath.SinglePathTarget(); !ok || target != "docs/readme.md" {
+		t.Fatalf("SinglePathTarget = (%q, %v), want (docs/readme.md, true)", target, ok)
+	}
+	if _, ok := multiPathA.SinglePathTarget(); ok {
+		t.Fatal("multi-path selection must not report a single path target")
+	}
+	if _, ok := allA.SinglePathTarget(); ok {
+		t.Fatal("whole-share selection must not report a single path target")
+	}
+}

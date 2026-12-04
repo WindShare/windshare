@@ -118,6 +118,13 @@ impl ReceiveSession {
             )
     }
 
+    pub const fn can_browse(&self) -> bool {
+        matches!(
+            self.state,
+            ReceiveSessionState::Connected | ReceiveSessionState::Reconnecting
+        )
+    }
+
     pub const fn can_download(&self) -> bool {
         matches!(
             self.state,
@@ -223,6 +230,8 @@ pub struct ReceiveTransfer {
     pub name: String,
     #[serde(default)]
     pub kind: ReceiveTransferKind,
+    #[serde(default)]
+    pub target_path: String,
     #[serde(default)]
     pub destination: String,
     pub destination_root: String,

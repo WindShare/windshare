@@ -252,6 +252,11 @@ fn receive_commands_never_log_urls_keys_or_paths() {
         nodes_wire["receive"]["exclude_file_ids"],
         serde_json::json!(["1112131415161718191a1b1c1d1e1f20"])
     );
+}
+
+#[test]
+fn receive_recovery_and_maintenance_commands_log_safely() {
+    const SECRET_DEST: &str = "C:/Users/Alice/PrivateFolder";
 
     let refresh = Command::ReceiveRefreshRetained {
         receive: crate::model::ReceiveWireInput {

@@ -46,6 +46,7 @@ fn transfer(
         attention: String::new(),
         name: format!("{op_id}.bin"),
         kind: ReceiveTransferKind::File,
+        target_path: String::new(),
         destination: String::new(),
         destination_root: "/tmp".into(),
         destination_adjusted: false,
@@ -180,4 +181,23 @@ fn guided_resume_prioritizes_requested_operation_over_larger_checkpoint() {
         matching_resumable_transfers(&model, &session("inst-a"), Some("ret-small"), |_| false);
     assert_eq!(banner[0].operation_id, "ret-small");
     assert_eq!(banner[1].operation_id, "ret-large");
+}
+
+#[test]
+fn stopped_session_hides_resumable_banner() {
+    let model = Model {
+        receives: vec![transfer(
+            "paused-1",
+            "inst-a",
+            ReceiveTransferState::Paused,
+            false,
+        )],
+        ..Model::default()
+    };
+    let mut stopped = session("inst-a");
+    stopped.state = ReceiveSessionState::Stopped;
+    assert_eq!(
+        matching_resumable_transfers(&model, &stopped, None, |_| false).len(),
+        0
+    );
 }

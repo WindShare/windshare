@@ -2,7 +2,7 @@ use super::{
     preview_controller::{ActiveReceivePreview, PreviewContent},
     preview_model::preview_position,
     preview_view::{fitted_preview_size, image_can_zoom_actual, preview_meta_caption},
-    state::EntryTransferBadge,
+    state::{EntryTransferBadge, transfer_to_entry_badge},
 };
 use crate::{
     desktop::Desktop,
@@ -14,7 +14,6 @@ use gpui::{App, Context, Div, ObjectFit, Window, div, img, prelude::*, px};
 use std::sync::Arc;
 use windshare_host::{
     Model, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveSession, ReceiveTransferKind,
-    ReceiveTransferState,
 };
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
@@ -169,7 +168,7 @@ impl Desktop {
                 text, truncated, ..
             } => Self::preview_text_box(
                 theme,
-                "lightbox-preview-text",
+                ("lightbox-preview-text", preview.generation),
                 text,
                 *truncated,
                 stage_h,
@@ -301,20 +300,13 @@ impl Desktop {
         session: Option<&ReceiveSession>,
         preview: &ActiveReceivePreview,
     ) -> Option<EntryTransferBadge> {
+        let session = session?;
         if preview.inline {
-            let transfer = session.and_then(|s| self.find_inline_single_file_transfer(model, s))?;
-            return if transfer.is_active() {
-                Some(EntryTransferBadge::Downloading)
-            } else if transfer.state == ReceiveTransferState::Completed {
-                Some(EntryTransferBadge::Downloaded {
-                    reveal_target: transfer.reveal_target().to_owned(),
-                })
-            } else {
-                None
-            };
+            let transfer = self.find_inline_single_file_transfer(model, session)?;
+            return transfer_to_entry_badge(transfer);
         }
         self.receive_ui
-            .entry_transfer_badge(model, &preview.canonical_path)
+            .entry_transfer_badge(model, session, &preview.canonical_path)
     }
 
     fn lightbox_primary_action(
@@ -331,6 +323,24 @@ impl Desktop {
                 .compact()
                 .on_press(cx.listener(move |this, (), _, cx| {
                     this.reveal_received_path(&reveal_target, cx);
+                }));
+        }
+        if let Some(EntryTransferBadge::Paused { operation_id }) = badge {
+            let can_resume = session.is_some_and(ReceiveSession::can_download);
+            let inline_origin = preview.inline;
+            let canonical_path = preview.canonical_path.clone();
+            return Button::new("preview-resume", locale.text(Text::Resume))
+                .icon(Icon::Play)
+                .style(ButtonStyle::Primary)
+                .compact()
+                .disabled(!can_resume)
+                .on_press(cx.listener(move |this, (), window, cx| {
+                    if inline_origin {
+                        this.resume_retained_from_stage(&operation_id, true, cx);
+                        this.close_receive_preview_overlay_if_open(window, cx);
+                    } else {
+                        this.resume_entry_transfer(&operation_id, &canonical_path, cx);
+                    }
                 }));
         }
         let downloading = matches!(badge, Some(EntryTransferBadge::Downloading));

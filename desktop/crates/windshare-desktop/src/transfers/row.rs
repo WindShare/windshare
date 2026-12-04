@@ -2,7 +2,10 @@ use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
     model::{Action, Transfer, TransferState},
-    receiving::{PendingResumeTarget, file_icon_for_name, short_folder_name},
+    receiving::{
+        LONG_NAME_TOOLTIP_COLUMNS, PendingResumeTarget, display_width_columns, file_icon_for_name,
+        short_folder_name,
+    },
 };
 use gpui::{Div, div, prelude::*, px};
 use windshare_host::{
@@ -51,13 +54,19 @@ impl Desktop {
                         row()
                             .justify_between()
                             .gap(px(12.))
-                            .child(
+                            .child({
+                                let long_name = display_width_columns(&display_name)
+                                    > LONG_NAME_TOOLTIP_COLUMNS;
                                 theme
-                                    .heading(display_name, 16.)
+                                    .heading(display_name.clone(), 16.)
+                                    .id(("rx-transfer-name", index))
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate(),
-                            )
+                                    .truncate()
+                                    .when(long_name, |node| {
+                                        node.tooltip(text_tooltip(display_name))
+                                    })
+                            })
                             .child(
                                 row()
                                     .gap(px(8.))

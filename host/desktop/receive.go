@@ -269,6 +269,9 @@ func (a *Application) receiveBrowseLocked(request Request) error {
 	if rec.handle == nil || rec.syntheticRoot.IsZero() {
 		return errors.New("receive session is not connected")
 	}
+	if rec.state == ReceiveSessionStopped || rec.state == ReceiveSessionFailed {
+		return errors.New("receive session is no longer active")
+	}
 
 	if input.Retry && rec.failedBrowse != nil {
 		a.startBrowseLocked(rec, rec.failedBrowse.clone(), true)
@@ -430,7 +433,8 @@ func (a *Application) startBrowseLocked(rec *receiveSessionRecord, target browse
 		page, err := handle.ListDirectoryPage(browseCtx, pending.directoryID, pending.pageIndex, forceRefresh)
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if rec.closed || !rec.stageActive || rec.browseSeq != seq {
+		if rec.closed || !rec.stageActive || rec.browseSeq != seq ||
+			rec.state == ReceiveSessionStopped || rec.state == ReceiveSessionFailed {
 			return
 		}
 		rec.loadingPage = false
@@ -589,12 +593,7 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 	case engine.ReceiveSessionReconnecting:
 		rec.state = ReceiveSessionReconnecting
 	case engine.ReceiveSessionStopped:
-		rec.state = ReceiveSessionStopped
-		rec.loadingPage = false
-		rec.loadingTarget = nil
-		if snap.Error != nil {
-			rec.err = engineFailure("share_stopped", snap.Error)
-		}
+		a.markReceiveSessionStoppedLocked(rec, snap.Error)
 	case engine.ReceiveSessionFailed:
 		rec.state = ReceiveSessionFailed
 		rec.loadingPage = false
@@ -615,11 +614,27 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 		rec.loadingPage = false
 		rec.loadingTarget = nil
 		if snap.ShareStopped {
-			rec.state = ReceiveSessionStopped
+			a.markReceiveSessionStoppedLocked(rec, nil)
 		} else if snap.Error != nil && !isCancellationError(snap.Error) {
 			rec.state = ReceiveSessionFailed
 			rec.err = engineFailure("receive_session_failed", snap.Error)
 		}
+	}
+}
+
+func (a *Application) markReceiveSessionStoppedLocked(rec *receiveSessionRecord, stopErr error) {
+	rec.state = ReceiveSessionStopped
+	rec.loadingPage = false
+	rec.loadingTarget = nil
+	rec.scanDiscoveredEntries = nil
+	rec.pageError = nil
+	rec.failedBrowse = nil
+	if rec.browseCancel != nil {
+		rec.browseCancel()
+		rec.browseCancel = nil
+	}
+	if stopErr != nil {
+		rec.err = engineFailure("share_stopped", stopErr)
 	}
 }
 

@@ -148,6 +148,7 @@ type ReceiveView struct {
 	Attention            string                   `json:"attention,omitempty"`
 	Name                 string                   `json:"name"`
 	Kind                 string                   `json:"kind"`
+	TargetPath           string                   `json:"target_path,omitempty"`
 	Destination          string                   `json:"destination,omitempty"`
 	DestinationRoot      string                   `json:"destination_root"`
 	DestinationAdjusted  bool                     `json:"destination_adjusted,omitempty"`

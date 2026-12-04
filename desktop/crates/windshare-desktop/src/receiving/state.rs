@@ -6,8 +6,8 @@ use std::{
     path::Path,
 };
 use windshare_host::{
-    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveTransfer,
-    ReceiveTransferKind, ReceiveTransferState,
+    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveSession,
+    ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
 };
 use windshare_ui::{Icon, Input, Tone};
 
@@ -16,6 +16,10 @@ use windshare_ui::{Icon, Input, Tone};
 mod tests;
 
 pub const MAX_SELECTION_RULE_OVERRIDES: usize = 4_096;
+/// Latin-column display width threshold above which truncated item names show a full-name tooltip.
+pub const LONG_NAME_TOOLTIP_COLUMNS: usize = 20;
+/// Latin-column display width threshold above which truncated headings/dialog titles show a tooltip.
+pub const LONG_TITLE_TOOLTIP_COLUMNS: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntrySelectionState {
@@ -50,7 +54,55 @@ pub struct BuiltSelection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryTransferBadge {
     Downloading,
+    Paused { operation_id: String },
     Downloaded { reveal_target: String },
+}
+
+pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransferBadge> {
+    if transfer.is_active() {
+        Some(EntryTransferBadge::Downloading)
+    } else if transfer.state == ReceiveTransferState::Paused && transfer.can_resume {
+        Some(EntryTransferBadge::Paused {
+            operation_id: transfer.operation_id.clone(),
+        })
+    } else if transfer.state == ReceiveTransferState::Completed {
+        Some(EntryTransferBadge::Downloaded {
+            reveal_target: transfer.reveal_target().to_owned(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Derives an entry's transfer badge directly from host-authoritative transfers so
+/// state survives link reopens, cross-restart checkpoints, and host-side dedup.
+pub fn host_entry_transfer_badge(
+    model: &Model,
+    session: &ReceiveSession,
+    canonical_path: &str,
+) -> Option<EntryTransferBadge> {
+    if session.share_instance.is_empty() || canonical_path.is_empty() {
+        return None;
+    }
+    let mut paused: Option<&ReceiveTransfer> = None;
+    let mut completed: Option<&ReceiveTransfer> = None;
+    for transfer in &model.receives {
+        if transfer.share_instance != session.share_instance
+            || transfer.target_path != canonical_path
+        {
+            continue;
+        }
+        if transfer.is_active() {
+            return Some(EntryTransferBadge::Downloading);
+        }
+        if paused.is_none() && transfer.state == ReceiveTransferState::Paused && transfer.can_resume
+        {
+            paused = Some(transfer);
+        } else if completed.is_none() && transfer.state == ReceiveTransferState::Completed {
+            completed = Some(transfer);
+        }
+    }
+    paused.or(completed).and_then(transfer_to_entry_badge)
 }
 
 #[derive(Clone, Debug)]
@@ -345,11 +397,6 @@ impl SelectionState {
     }
 }
 
-struct EntryTransferTrack {
-    operation_id: String,
-    launched_revision: u64,
-}
-
 /// Pure in-memory context when the user clicks "Open link" from a cross-restart
 /// unfinished transfer. Never persisted and never stores links or read keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,7 +428,9 @@ pub struct ReceiveUiState {
     pub resume_focus: FocusHandle,
     session_id: String,
     selection: SelectionState,
-    entry_transfers: HashMap<String, EntryTransferTrack>,
+    /// Single-revision optimistic guard preventing duplicate clicks before the host
+    /// emits the snapshot confirming the queued download or resume.
+    pending_entry_downloads: HashMap<String, u64>,
     dismissed_dock_ops: HashSet<String>,
     pub pending_resume: Option<PendingResumeTarget>,
     pending_resume_focused_session: Option<String>,
@@ -404,7 +453,7 @@ impl ReceiveUiState {
             resume_focus: cx.focus_handle(),
             session_id: String::new(),
             selection: SelectionState::default(),
-            entry_transfers: HashMap::new(),
+            pending_entry_downloads: HashMap::new(),
             dismissed_dock_ops: HashSet::new(),
             pending_resume: None,
             pending_resume_focused_session: None,
@@ -492,7 +541,7 @@ impl ReceiveUiState {
             self.session_id.clear();
             self.session_id.push_str(next);
             self.selection.clear();
-            self.entry_transfers.clear();
+            self.pending_entry_downloads.clear();
             self.dismissed_dock_ops.clear();
             self.inline_transfer_op = None;
             self.auto_preview_attempted = None;
@@ -507,6 +556,18 @@ impl ReceiveUiState {
 
     pub fn undismiss_dock_transfer(&mut self, operation_id: &str) {
         self.dismissed_dock_ops.remove(operation_id);
+    }
+
+    pub fn undismiss_active_dock_transfers(&mut self, model: &Model) {
+        if self.dismissed_dock_ops.is_empty() {
+            return;
+        }
+        self.dismissed_dock_ops.retain(|op_id| {
+            !model
+                .receives
+                .iter()
+                .any(|transfer| transfer.operation_id == *op_id && transfer.is_active())
+        });
     }
 
     pub fn is_dock_transfer_dismissed(&self, operation_id: &str) -> bool {
@@ -553,54 +614,40 @@ impl ReceiveUiState {
         self.selection.build_selection()
     }
 
-    pub fn record_entry_transfer(
-        &mut self,
-        canonical_path: String,
-        operation_id: String,
-        launched_revision: u64,
-    ) {
-        self.entry_transfers.insert(
-            canonical_path,
-            EntryTransferTrack {
-                operation_id,
-                launched_revision,
-            },
-        );
+    pub fn mark_entry_download_pending(&mut self, canonical_path: String, launched_revision: u64) {
+        self.pending_entry_downloads
+            .insert(canonical_path, launched_revision);
+    }
+
+    pub fn prune_pending_entry_downloads(&mut self, current_revision: u64) {
+        self.pending_entry_downloads
+            .retain(|_, launched_revision| *launched_revision == current_revision);
     }
 
     pub fn entry_transfer_badge(
         &self,
         model: &Model,
+        session: &ReceiveSession,
         canonical_path: &str,
     ) -> Option<EntryTransferBadge> {
-        let track = self.entry_transfers.get(canonical_path)?;
-        model
-            .receives
-            .iter()
-            .find(|item| item.operation_id == track.operation_id)
-            .map_or_else(
-                || {
-                    // Keep quick-download disabled between queueing the command and the first host snapshot.
-                    (model.revision == track.launched_revision)
-                        .then_some(EntryTransferBadge::Downloading)
-                },
-                |transfer| {
-                    if transfer.is_active() {
-                        Some(EntryTransferBadge::Downloading)
-                    } else if transfer.state == ReceiveTransferState::Completed {
-                        Some(EntryTransferBadge::Downloaded {
-                            reveal_target: transfer.reveal_target().to_owned(),
-                        })
-                    } else {
-                        None
-                    }
-                },
-            )
+        if self
+            .pending_entry_downloads
+            .get(canonical_path)
+            .is_some_and(|launched_revision| *launched_revision == model.revision)
+        {
+            return Some(EntryTransferBadge::Downloading);
+        }
+        host_entry_transfer_badge(model, session, canonical_path)
     }
 
-    pub fn is_entry_downloading(&self, model: &Model, canonical_path: &str) -> bool {
+    pub fn is_entry_downloading(
+        &self,
+        model: &Model,
+        session: &ReceiveSession,
+        canonical_path: &str,
+    ) -> bool {
         matches!(
-            self.entry_transfer_badge(model, canonical_path),
+            self.entry_transfer_badge(model, session, canonical_path),
             Some(EntryTransferBadge::Downloading)
         )
     }

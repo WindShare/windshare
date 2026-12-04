@@ -4,11 +4,13 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
@@ -298,6 +300,7 @@ func (a *Application) promoteRetainedTransferLocked(
 		capability:            sessionRec.capability,
 		connectivity:          connectivity,
 		selection:             &selectionCopy,
+		selectionRules:        selectionCopy,
 		displayName:           name,
 		displayKind:           ret.displayKind(),
 		destinationRoot:       ret.root,
@@ -378,6 +381,11 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 	if !ret.shareInstance.IsZero() {
 		view.ShareInstance = encodeIdentity(ret.shareInstance[:])
 	}
+	if ret.selection != nil {
+		if target, ok := ret.selection.SinglePathTarget(); ok {
+			view.TargetPath = target
+		}
+	}
 	if len(ret.blockedItems) > 0 {
 		limit := min(len(ret.blockedItems), maxReceiveItemFailureViews)
 		items := make([]ReceiveItemFailureView, 0, limit)
@@ -448,4 +456,152 @@ func isMissingRetainedRootError(err error) bool {
 	described, ok := engine.DescribeFailure(err)
 	return ok && described.Code == engine.FailureDestinationBinding &&
 		described.DestinationBinding == engine.DestinationBindingNotFound
+}
+
+// deduplicateReceiveDownloadLocked enforces single ownership per logical
+// (shareInstance, destinationRoot, selection) target so re-triggering an active,
+// pausing, paused, or retained download never forks a conflicting record.
+func (a *Application) deduplicateReceiveDownloadLocked(
+	requestOpID, sessionID string,
+	sessionRec *receiveSessionRecord,
+	shareInstance catalog.ShareInstance,
+	capability link.Link,
+	connectivity engine.ConnectivityPolicy,
+	absDest string,
+	rules transfer.SelectionRules,
+) (bool, error) {
+	if shareInstance.IsZero() {
+		return false, nil
+	}
+	if existing := a.findMatchingReceiveLocked(shareInstance, absDest, rules); existing != nil {
+		switch {
+		case existing.running() && !existing.pauseRequested:
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "already_running", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
+			})
+			return true, nil
+		case existing.running() && existing.pauseRequested:
+			existing.restartOnSettle = &receiveRestartRequest{sessionID: sessionID, capability: capability, connectivity: connectivity}
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "queued_after_pause", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
+			})
+			return true, nil
+		case existing.discarding:
+			return true, errors.New("receive transfer is busy")
+		case existing.canRetry && !existing.shareStopped && !existing.needsNewLink:
+			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "resumed_existing", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
+			})
+			return true, nil
+		case !existing.hasRetainedCheckpoint && !existing.shareStopped:
+			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "restarted_failed", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
+			})
+			return true, nil
+		default:
+			return true, requestError{
+				code: "receive_requires_attention",
+				err:  errors.New("unfinished download requires redownload or discard before starting again"),
+			}
+		}
+	}
+	if sessionRec == nil {
+		return false, nil
+	}
+	for _, ret := range a.retainedOps {
+		if ret.shareInstance == shareInstance && sameDestinationRoot(ret.root, absDest) &&
+			ret.selection != nil && ret.selection.Equal(rules) &&
+			!ret.running && !ret.discarding &&
+			(ret.state == recovery.OperationIncomplete || ret.state == recovery.OperationResumable) {
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "promoted_retained", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
+			})
+			return true, a.promoteRetainedTransferLocked(ret, connectivity, true)
+		}
+	}
+	return false, nil
+}
+
+func (a *Application) findMatchingReceiveLocked(
+	shareInstance catalog.ShareInstance,
+	absDest string,
+	rules transfer.SelectionRules,
+) *receiveTransferRecord {
+	var idleMatch *receiveTransferRecord
+	for _, tr := range a.receives {
+		if tr.state == ReceiveTransferCompleted || tr.shareInstance != shareInstance ||
+			!sameDestinationRoot(tr.destinationRoot, absDest) || !tr.selectionRules.Equal(rules) {
+			continue
+		}
+		if tr.running() || tr.discarding {
+			return tr
+		}
+		if idleMatch == nil || tr.createdAt.After(idleMatch.createdAt) {
+			idleMatch = tr
+		}
+	}
+	return idleMatch
+}
+
+func (a *Application) restartReceiveTransferLocked(
+	tr *receiveTransferRecord,
+	sessionID string,
+	capability link.Link,
+	connectivity engine.ConnectivityPolicy,
+) {
+	tr.capability = capability
+	tr.connectivity = connectivity
+	tr.createdAt = time.Now()
+	if sessionID != "" {
+		tr.sessionID = sessionID
+	}
+	admission := engine.ReceiveCreateOrResume
+	if tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() {
+		admission = engine.ReceiveResumeExisting
+	}
+	candidate := a.findAttachableSessionLocked(tr.sessionID, tr.shareInstance, tr.connectivity)
+	if candidate != nil {
+		tr.sessionID = candidate.id
+	}
+	a.resetReceiveForRestartLocked(tr)
+	a.launchReceiveTransferLocked(tr, admission, candidate)
+}
+
+func (a *Application) evictSupersededReceiveOpLocked(owner *receiveTransferRecord) {
+	for id, other := range a.receives {
+		if other == owner || other.running() || other.discarding || other.state == ReceiveTransferCompleted {
+			continue
+		}
+		if !other.receiveOpID.IsZero() && other.receiveOpID == owner.receiveOpID &&
+			sameDestinationRoot(other.destinationRoot, owner.destinationRoot) {
+			delete(a.receives, id)
+			a.deps.log("host.receive_operation_reclaimed", map[string]any{
+				"owner_operation_id":   owner.id,
+				"evicted_operation_id": id,
+				"receive_operation_id": encodeIdentity(owner.receiveOpID[:]),
+			})
+		}
+	}
+}
+
+func canonicalReceiveSelection(only []string, selection *transfer.SelectionRules) transfer.SelectionRules {
+	if selection != nil {
+		return *selection
+	}
+	if len(only) > 0 {
+		rules, _ := transfer.NewPathSelectionRules(only)
+		return rules
+	}
+	rules, _ := transfer.NewSelectionRules(true, nil)
+	return rules
+}
+
+func sameDestinationRoot(left, right string) bool {
+	l, r := filepath.Clean(left), filepath.Clean(right)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(l, r)
+	}
+	return l == r
 }

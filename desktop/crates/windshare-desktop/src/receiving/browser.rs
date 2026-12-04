@@ -1,6 +1,8 @@
 use super::{
     preview_model::can_preview_entry,
-    state::{EntrySelectionState, content_path_text, display_width_columns},
+    state::{
+        EntrySelectionState, LONG_TITLE_TOOLTIP_COLUMNS, content_path_text, display_width_columns,
+    },
     transfer_dock::{matching_resumable_transfers, select_share_transfer_dock},
 };
 use crate::{
@@ -69,7 +71,15 @@ impl Desktop {
         let show_inline_loading = session.loading_page
             && session.scan_discovered_entries.is_none()
             && !session.entries.is_empty();
+        let show_inline_scan = session
+            .scan_discovered_entries
+            .filter(|_| !session.entries.is_empty());
+        let show_inline_error = session
+            .page_error
+            .as_ref()
+            .filter(|_| !session.entries.is_empty());
         let show_reconnecting = session.state == ReceiveSessionState::Reconnecting;
+        let show_stopped = session.state == ReceiveSessionState::Stopped;
 
         column()
             .flex_1()
@@ -96,6 +106,9 @@ impl Desktop {
                     .when(show_reconnecting, |col| {
                         col.child(Self::session_reconnecting_banner(theme, cx))
                     })
+                    .when(show_stopped, |col| {
+                        col.child(Self::session_stopped_banner(theme, cx))
+                    })
                     .when_some(mismatch, |col, target| {
                         col.child(Self::resume_mismatch_banner(theme, target, cx))
                     })
@@ -110,7 +123,7 @@ impl Desktop {
                         ),
                         gpui::ParentElement::child,
                     )
-                    .when_some(session.scan_discovered_entries, |col, count| {
+                    .when_some(show_inline_scan, |col, count| {
                         col.child(Self::explorer_loading_strip(
                             theme,
                             locale.scanning_entries(count),
@@ -124,7 +137,7 @@ impl Desktop {
                             cx.reduce_motion(),
                         ))
                     })
-                    .when_some(session.page_error.as_ref(), |col, error| {
+                    .when_some(show_inline_error, |col, error| {
                         col.child(Self::explorer_page_error(theme, session, error, cx))
                     }),
             )
@@ -136,6 +149,18 @@ impl Desktop {
                 col.child(Self::explorer_transfer_dock(theme, active_dock, cx))
             })
             .child(self.explorer_footer(theme, session, cx))
+    }
+
+    pub(super) fn session_stopped_banner(theme: Theme, cx: &Context<Self>) -> Div {
+        let locale = language(cx);
+        row()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(8.))
+            .rounded(px(12.))
+            .bg(theme.inset())
+            .child(icon(Icon::Alert, 15.).text_color(theme.muted_text()))
+            .child(theme.caption(locale.text(Text::ShareEndedDetail)))
     }
 
     pub(super) fn session_reconnecting_banner(theme: Theme, cx: &Context<Self>) -> Div {
@@ -214,7 +239,7 @@ impl Desktop {
                     .min_w_0()
                     .gap(px(10.))
                     .when_some(title, |el, heading| {
-                        let long = display_width_columns(&heading) > 24;
+                        let long = display_width_columns(&heading) > LONG_TITLE_TOOLTIP_COLUMNS;
                         el.child(
                             theme
                                 .heading(heading.clone(), 20.)
@@ -282,6 +307,7 @@ impl Desktop {
             .receive_ui
             .page_selection_state(&session.entries, scope.ancestry);
         let summary = self.receive_ui.selection_summary();
+        let can_select = session.can_download();
         let entries = session.entries.clone();
         let parent_ancestry = scope.ancestry.to_vec();
         let actions_width = if scope.has_previewable_entry {
@@ -305,12 +331,15 @@ impl Desktop {
                     .aria_label(locale.text(Text::SelectPage))
                     .aria_selected(page_state == EntrySelectionState::Selected)
                     .flex_shrink_0()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.receive_ui.toggle_page(&entries, &parent_ancestry);
-                        cx.notify();
-                    }))
+                    .when(can_select, |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.receive_ui.toggle_page(&entries, &parent_ancestry);
+                                cx.notify();
+                            }))
+                    })
+                    .when(!can_select, |el| el.opacity(0.45))
                     .child(Self::checkbox_box(theme, page_state)),
             )
             .child(
@@ -362,6 +391,7 @@ impl Desktop {
 
     fn explorer_breadcrumbs(theme: Theme, session: &ReceiveSession, cx: &Context<Self>) -> Div {
         let locale = language(cx);
+        let can_browse = session.can_browse();
         let last_idx = session.breadcrumbs.len().saturating_sub(1);
         let parent_idx = session.breadcrumbs.len().saturating_sub(2);
         let parent_session = session.session_id.clone();
@@ -374,7 +404,7 @@ impl Desktop {
                     .style(ButtonStyle::Ghost)
                     .compact()
                     .tooltip(locale.text(Text::ParentFolder))
-                    .disabled(session.loading_page)
+                    .disabled(!can_browse || session.loading_page)
                     .on_press(cx.listener(move |this, (), window, cx| {
                         this.browse_native_breadcrumb(
                             parent_session.clone(),
@@ -406,7 +436,7 @@ impl Desktop {
                                 Button::new(("crumb", index), label)
                                     .compact()
                                     .style(ButtonStyle::Ghost)
-                                    .disabled(current || session.loading_page)
+                                    .disabled(current || !can_browse || session.loading_page)
                                     .on_press(cx.listener(move |this, (), window, cx| {
                                         this.browse_native_breadcrumb(
                                             session_id.clone(),
@@ -453,6 +483,7 @@ impl Desktop {
                     .icon(Icon::Refresh)
                     .style(ButtonStyle::Secondary)
                     .compact()
+                    .disabled(!session.can_browse())
                     .on_press(cx.listener(move |this, (), _, cx| {
                         this.retry_native_browse(session_id.clone(), cx);
                     })),
@@ -465,6 +496,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
+        let can_browse = session.can_browse();
         let prev_session = session.session_id.clone();
         let next_session = session.session_id.clone();
         let prev_page = session.page_index.saturating_sub(1);
@@ -478,7 +510,7 @@ impl Desktop {
                     .style(ButtonStyle::Ghost)
                     .compact()
                     .tooltip(locale.text(Text::PreviousPage))
-                    .disabled(session.page_index == 0 || session.loading_page)
+                    .disabled(!can_browse || session.page_index == 0 || session.loading_page)
                     .on_press(cx.listener(move |this, (), window, cx| {
                         this.browse_native_page(prev_session.clone(), prev_page, false, window, cx);
                     })),
@@ -494,7 +526,7 @@ impl Desktop {
                     .style(ButtonStyle::Ghost)
                     .compact()
                     .tooltip(locale.text(Text::NextPage))
-                    .disabled(!session.has_more || session.loading_page)
+                    .disabled(!can_browse || !session.has_more || session.loading_page)
                     .on_press(cx.listener(move |this, (), window, cx| {
                         this.browse_native_page(next_session.clone(), next_page, false, window, cx);
                     })),

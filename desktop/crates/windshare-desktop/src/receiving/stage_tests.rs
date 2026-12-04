@@ -97,3 +97,13 @@ fn stopped_session_routes_to_terminal_only_when_empty() {
         NativeReceiveStage::LinkEntry { needs_key: false }
     );
 }
+
+#[test]
+fn session_can_browse_only_while_connected_or_reconnecting() {
+    assert!(base_session(ReceiveSessionState::Connected).can_browse());
+    assert!(base_session(ReceiveSessionState::Reconnecting).can_browse());
+    assert!(!base_session(ReceiveSessionState::Stopped).can_browse());
+    assert!(!base_session(ReceiveSessionState::Failed).can_browse());
+    assert!(!base_session(ReceiveSessionState::Connecting).can_browse());
+    assert!(!base_session(ReceiveSessionState::NeedsKey).can_browse());
+}

@@ -1,7 +1,10 @@
 use super::{
     browser::{ACTION_BUTTON_GAP, ExplorerScope, ICON_ACTION_WIDTH, SIZE_COLUMN_WIDTH},
     preview_model::can_preview_entry,
-    state::{EntrySelectionState, EntryTransferBadge, display_width_columns, file_icon_for_name},
+    state::{
+        EntrySelectionState, EntryTransferBadge, LONG_NAME_TOOLTIP_COLUMNS, display_width_columns,
+        file_icon_for_name,
+    },
 };
 use crate::{
     desktop::Desktop,
@@ -51,11 +54,53 @@ impl Desktop {
         let locale = language(cx);
         let session = scope.session;
         if session.entries.is_empty() {
-            let label = if session.loading_page {
-                locale.loading_named_folder(&session.loading_directory_name)
-            } else {
-                locale.text(Text::EmptyFolder).to_owned()
-            };
+            if session.loading_page {
+                let label = session.scan_discovered_entries.map_or_else(
+                    || locale.loading_named_folder(&session.loading_directory_name),
+                    |count| locale.scanning_entries(count),
+                );
+                return column()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.))
+                    .py(px(40.))
+                    .child(theme.icon_tile(Icon::Folder, Tone::Neutral, 48.))
+                    .child(theme.caption(label))
+                    .child(
+                        div().w(px(180.)).child(
+                            theme.indeterminate_progress(Tone::Lavender, cx.reduce_motion()),
+                        ),
+                    );
+            }
+            if let Some(error) = session.page_error.as_ref() {
+                let session_id = session.session_id.clone();
+                let detail = locale.failure_message(error);
+                return column()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.))
+                    .px(px(24.))
+                    .py(px(40.))
+                    .child(theme.icon_tile(Icon::Alert, Tone::Rose, 48.))
+                    .child(theme.heading(locale.text(Text::DirectoryLoadFailed), 16.))
+                    .when(!detail.is_empty(), |col| {
+                        col.child(theme.caption(detail).text_center().max_w(px(420.)))
+                    })
+                    .child(
+                        Button::new("retry-empty-browse-page", locale.text(Text::Retry))
+                            .icon(Icon::Refresh)
+                            .style(ButtonStyle::Secondary)
+                            .compact()
+                            .disabled(!session.can_browse())
+                            .on_press(cx.listener(move |this, (), _, cx| {
+                                this.retry_native_browse(session_id.clone(), cx);
+                            })),
+                    );
+            }
             return column()
                 .flex_1()
                 .min_h_0()
@@ -64,14 +109,7 @@ impl Desktop {
                 .gap(px(12.))
                 .py(px(40.))
                 .child(theme.icon_tile(Icon::Folder, Tone::Neutral, 48.))
-                .child(theme.caption(label))
-                .when(session.loading_page, |col| {
-                    col.child(
-                        div().w(px(180.)).child(
-                            theme.indeterminate_progress(Tone::Lavender, cx.reduce_motion()),
-                        ),
-                    )
-                });
+                .child(theme.caption(locale.text(Text::EmptyFolder)));
         }
 
         let scroll_id = gpui::SharedString::from(format!(
@@ -125,14 +163,17 @@ impl Desktop {
         };
         let display_name = Language::safe_display_name(&entry.name);
         let size_label = entry.size.map(Language::format_bytes);
-        let transfer_badge = self
-            .receive_ui
-            .entry_transfer_badge(model, &entry.canonical_path);
+        let transfer_badge =
+            self.receive_ui
+                .entry_transfer_badge(model, session, &entry.canonical_path);
         let row_badge = transfer_badge.as_ref().map(|badge| match badge {
             EntryTransferBadge::Downloading => (Text::DownloadingBadge, Tone::Lavender),
+            EntryTransferBadge::Paused { .. } => (Text::Paused, Tone::Neutral),
             EntryTransferBadge::Downloaded { .. } => (Text::DownloadedBadge, Tone::Mint),
         });
 
+        let can_browse = session.can_browse();
+        let can_select = session.can_download();
         let toggle_entry = entry.clone();
         let toggle_ancestry = ancestry.to_vec();
         let checkbox = div()
@@ -141,13 +182,16 @@ impl Desktop {
             .aria_label(display_name.clone())
             .aria_selected(selection_state == EntrySelectionState::Selected)
             .flex_shrink_0()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.receive_ui
-                    .toggle_entry(&toggle_entry, &toggle_ancestry);
-                cx.notify();
-            }))
+            .when(can_select, |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.receive_ui
+                            .toggle_entry(&toggle_entry, &toggle_ancestry);
+                        cx.notify();
+                    }))
+            })
+            .when(!can_select, |el| el.opacity(0.45))
             .child(Self::checkbox_box(theme, selection_state));
 
         let session_id_open = session.session_id.clone();
@@ -165,7 +209,7 @@ impl Desktop {
             .min_w_0()
             .gap(px(12.))
             .py(px(2.))
-            .when(is_dir && !session.loading_page, |el| {
+            .when(is_dir && can_browse && !session.loading_page, |el| {
                 el.cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.browse_native_directory(
@@ -191,7 +235,7 @@ impl Desktop {
                         );
                     }))
             })
-            .when(!is_dir && (!previewable || selecting), |el| {
+            .when(!is_dir && can_select && (!previewable || selecting), |el| {
                 el.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.receive_ui
@@ -206,7 +250,8 @@ impl Desktop {
                     .min_w_0()
                     .gap(px(6.))
                     .child({
-                        let long_name = display_width_columns(&display_name) > 24;
+                        let long_name =
+                            display_width_columns(&display_name) > LONG_NAME_TOOLTIP_COLUMNS;
                         theme
                             .label(display_name.clone(), 15.)
                             .id(("rx-name", index))
@@ -220,7 +265,11 @@ impl Desktop {
                             .when(long_name, |node| node.tooltip(text_tooltip(display_name)))
                     })
                     .when(is_dir, |el| {
-                        el.child(icon(Icon::Chevron, 14.).text_color(theme.muted_text()))
+                        el.child(
+                            icon(Icon::Chevron, 14.)
+                                .text_color(theme.muted_text())
+                                .when(!can_browse, |chevron| chevron.opacity(0.4)),
+                        )
                     }),
             )
             .when_some(row_badge, |el, (label, badge_tone)| {
@@ -303,6 +352,19 @@ impl Desktop {
                 .tooltip(locale.text(Text::OpenFolder))
                 .on_press(cx.listener(move |this, (), _, cx| {
                     this.reveal_received_path(&target, cx);
+                }));
+        }
+        if let Some(EntryTransferBadge::Paused { operation_id }) = transfer_badge {
+            let resume_op = operation_id.clone();
+            let resume_path = entry.canonical_path.clone();
+            return Button::new(("rx-resume-entry", index), "")
+                .icon(Icon::Play)
+                .style(ButtonStyle::Ghost)
+                .compact()
+                .disabled(!session.can_download())
+                .tooltip(locale.text(Text::Resume))
+                .on_press(cx.listener(move |this, (), _, cx| {
+                    this.resume_entry_transfer(&resume_op, &resume_path, cx);
                 }));
         }
         let entry_downloading = matches!(transfer_badge, Some(EntryTransferBadge::Downloading));

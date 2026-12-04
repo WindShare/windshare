@@ -3,6 +3,7 @@ use crate::{
     desktop::Desktop,
     model::{Action, Overlay},
     motion::{SpiritMood, spirit_scene},
+    receiving::{LONG_TITLE_TOOLTIP_COLUMNS, display_width_columns},
     sharing::{detail_width, enlarged_qr_side},
 };
 use gpui::{
@@ -10,7 +11,7 @@ use gpui::{
     ease_out_quint, prelude::*, px,
 };
 use std::time::Duration;
-use windshare_ui::{ButtonStyle, Icon, MOTION_MS, Theme, Tone, column, row};
+use windshare_ui::{ButtonStyle, Icon, MOTION_MS, Theme, Tone, column, row, text_tooltip};
 
 pub const OVERLAY_MARGIN: f32 = 40.;
 pub const OVERLAY_PADDING: f32 = 30.;
@@ -232,11 +233,19 @@ impl Desktop {
                             .flex_1()
                             .min_w_0()
                             .gap(px(4.))
-                            .child(
+                            .child({
+                                let long_title =
+                                    display_width_columns(&title) > LONG_TITLE_TOOLTIP_COLUMNS;
                                 theme
-                                    .heading(title, if is_preview_lightbox { 20. } else { 26. })
-                                    .truncate(),
-                            )
+                                    .heading(
+                                        title.clone(),
+                                        if is_preview_lightbox { 20. } else { 26. },
+                                    )
+                                    .id(("dialog-title", frame.sequence))
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(long_title, |node| node.tooltip(text_tooltip(title)))
+                            })
                             .when_some(subtitle, |col, meta| col.child(theme.caption(meta))),
                     )
                     .child(

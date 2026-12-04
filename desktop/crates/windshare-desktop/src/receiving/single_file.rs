@@ -248,12 +248,17 @@ impl Desktop {
         let show_reconnecting = session.state == ReceiveSessionState::Reconnecting
             && !inline_transfer
                 .is_some_and(|transfer| transfer.state == ReceiveTransferState::Reconnecting);
+        let show_stopped =
+            session.state == ReceiveSessionState::Stopped && inline_transfer.is_none();
 
         column()
             .gap(px(if showing_media_stage { 14. } else { 22. }))
             .child(Self::native_session_topbar(theme, session, None, false, cx))
             .when(show_reconnecting, |col| {
                 col.child(Self::session_reconnecting_banner(theme, cx))
+            })
+            .when(show_stopped, |col| {
+                col.child(Self::session_stopped_banner(theme, cx))
             })
             .when_some(mismatch, |col, target| {
                 col.child(Self::resume_mismatch_banner(theme, target, cx))

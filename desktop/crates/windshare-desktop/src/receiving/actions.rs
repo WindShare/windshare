@@ -133,6 +133,9 @@ impl Desktop {
         let session_changed = self
             .receive_ui
             .sync_session(curr_session.map(|s| s.session_id.as_str()));
+        self.receive_ui
+            .prune_pending_entry_downloads(current.revision);
+        self.receive_ui.undismiss_active_dock_transfers(current);
         let location_changed = prev_session.map(|s| (&s.current_directory, s.page_index))
             != curr_session.map(|s| (&s.current_directory, s.page_index));
         let session_unavailable = curr_session.is_none_or(|s| {
@@ -141,6 +144,9 @@ impl Desktop {
                 ReceiveSessionState::Stopped | ReceiveSessionState::Failed
             )
         });
+        if session_unavailable {
+            self.receive_ui.clear_selection();
+        }
         if session_changed || location_changed || session_unavailable {
             self.receive_ui.clear_preview(Some(window), cx);
             self.close_receive_preview_overlay_if_open(window, cx);
@@ -332,8 +338,8 @@ impl Desktop {
             false,
             cx,
         );
-        if let (Some(path), Some(op_id)) = (single_path, op_id) {
-            self.receive_ui.record_entry_transfer(path, op_id, revision);
+        if let (Some(path), Some(_)) = (single_path, op_id) {
+            self.receive_ui.mark_entry_download_pending(path, revision);
         }
     }
 
@@ -357,10 +363,24 @@ impl Desktop {
             false,
             cx,
         );
-        if let Some(op_id) = op_id {
+        if op_id.is_some() {
             self.receive_ui
-                .record_entry_transfer(canonical_path, op_id, revision);
+                .mark_entry_download_pending(canonical_path, revision);
         }
+    }
+
+    pub(super) fn resume_entry_transfer(
+        &mut self,
+        operation_id: &str,
+        canonical_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = self.native_host_revision(cx);
+        self.receive_ui
+            .mark_entry_download_pending(canonical_path.to_owned(), revision);
+        self.receive_ui.undismiss_dock_transfer(operation_id);
+        self.resume_native_receive(operation_id, cx);
+        cx.notify();
     }
 
     pub(super) fn resume_retained_from_stage(
@@ -529,6 +549,8 @@ impl Desktop {
         };
         let session_id = session.session_id.clone();
         let state = session.state;
+        let can_browse = session.can_browse();
+        let can_select = session.can_download();
         let loading = session.loading_page;
         let breadcrumbs_len = session.breadcrumbs.len();
         let page_index = session.page_index;
@@ -549,7 +571,7 @@ impl Desktop {
                 && !key.modifiers.shift
                 && key.key == "left")
         {
-            if breadcrumbs_len > 1 && !loading {
+            if can_browse && breadcrumbs_len > 1 && !loading {
                 self.browse_native_breadcrumb(session_id, breadcrumbs_len - 2, window, cx);
                 return true;
             }
@@ -563,7 +585,7 @@ impl Desktop {
             return false;
         }
         if command && key.key == "a" {
-            if !entries.is_empty() {
+            if can_select && !entries.is_empty() {
                 self.receive_ui.select_page(&entries, &ancestry);
                 cx.notify();
                 return true;

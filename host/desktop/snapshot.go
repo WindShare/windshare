@@ -324,12 +324,16 @@ func reasonName(value engine.StopReason) StopReason {
 }
 
 func (a *Application) projectReceivesLocked() []ReceiveView {
-	views := make([]ReceiveView, 0, len(a.receives)+len(a.retainedOps))
-	ownedOps := make(map[receivecontract.OperationID]struct{}, len(a.receives))
+	// Refresh running tasks first so receiveOpID ownership reclamation removes
+	// any superseded record before views are projected.
 	for _, tr := range a.receives {
 		if tr.task != nil {
 			a.applyReceiveTaskSnapshotLocked(tr, tr.task, tr.task.Snapshot())
 		}
+	}
+	views := make([]ReceiveView, 0, len(a.receives)+len(a.retainedOps))
+	ownedOps := make(map[receivecontract.OperationID]struct{}, len(a.receives))
+	for _, tr := range a.receives {
 		if !tr.receiveOpID.IsZero() {
 			ownedOps[tr.receiveOpID] = struct{}{}
 		}
@@ -401,6 +405,9 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	}
 	if !tr.shareInstance.IsZero() {
 		view.ShareInstance = encodeIdentity(tr.shareInstance[:])
+	}
+	if target, ok := tr.selectionRules.SinglePathTarget(); ok {
+		view.TargetPath = target
 	}
 	if tr.contentPath != "" {
 		view.ContentPath = string(tr.contentPath)

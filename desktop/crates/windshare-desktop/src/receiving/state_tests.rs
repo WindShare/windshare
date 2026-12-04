@@ -1,10 +1,11 @@
 use super::{
-    EntrySelectionState, SelectionState, SelectionSummary, content_path_text, file_icon_for_name,
-    short_folder_name,
+    EntrySelectionState, EntryTransferBadge, SelectionState, SelectionSummary, content_path_text,
+    file_icon_for_name, host_entry_transfer_badge, short_folder_name,
 };
 use crate::localization::Text;
 use windshare_host::{
-    ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveTransferKind,
+    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveSession,
+    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
 };
 use windshare_ui::{Icon, Tone};
 
@@ -267,4 +268,141 @@ fn selection_summary_reports_exact_size_only_for_pure_file_selections() {
     // Adding a folder makes total size unknown until recursive discovery.
     selection.toggle(&dir, &root);
     assert_eq!(selection.summary().selected_file_bytes, None);
+}
+
+#[test]
+fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_paused_and_completed()
+{
+    let session = ReceiveSession {
+        session_id: "rs:1".into(),
+        state: ReceiveSessionState::Connected,
+        share_id: "share-1".into(),
+        connectivity: None,
+        share_instance: "inst-a".into(),
+        synthetic_root: "root".into(),
+        content_path: None,
+        breadcrumbs: Vec::new(),
+        current_directory: "root".into(),
+        page_index: 0,
+        has_more: false,
+        loading_page: false,
+        root_loaded: true,
+        loading_directory_name: String::new(),
+        scan_discovered_entries: None,
+        omitted_count: 0,
+        entries: Vec::new(),
+        single_file: None,
+        page_error: None,
+        error: None,
+    };
+    let make =
+        |op_id: &str, share: &str, target: &str, state: ReceiveTransferState, can_resume: bool| {
+            ReceiveTransfer {
+                operation_id: op_id.into(),
+                receive_operation_id: String::new(),
+                session_id: "rs:1".into(),
+                share_instance: share.into(),
+                retained: false,
+                needs_link: false,
+                external_running: false,
+                attention: String::new(),
+                name: "file.bin".into(),
+                kind: ReceiveTransferKind::File,
+                target_path: target.into(),
+                destination: "/tmp/file.bin".into(),
+                destination_root: "/tmp".into(),
+                destination_adjusted: false,
+                created_at_ms: 0,
+                state,
+                content_path: None,
+                discovered_files: 1,
+                discovered_bytes: 100,
+                published_files: 0,
+                published_bytes: 0,
+                completed_bytes: 0,
+                restart_reusable_bytes: 0,
+                bytes_per_second: 0,
+                discovery_complete: true,
+                counters_exact: true,
+                source_omitted_entries: 0,
+                share_stopped: false,
+                has_source_drift: false,
+                can_pause: state.is_active(),
+                can_resume,
+                can_redownload: false,
+                can_discard: false,
+                can_dismiss: !state.is_active(),
+                error: None,
+                item_failures: Vec::new(),
+                omitted_item_failures: 0,
+                name_adjustments_count: 0,
+            }
+        };
+
+    let model = Model {
+        receives: vec![
+            make(
+                "done-a",
+                "inst-a",
+                "docs/a.txt",
+                ReceiveTransferState::Completed,
+                false,
+            ),
+            make(
+                "paused-a",
+                "inst-a",
+                "docs/a.txt",
+                ReceiveTransferState::Paused,
+                true,
+            ),
+            make(
+                "paused-nonretry",
+                "inst-a",
+                "docs/nonretry.txt",
+                ReceiveTransferState::Paused,
+                false,
+            ),
+            make(
+                "active-b",
+                "inst-a",
+                "docs/b.txt",
+                ReceiveTransferState::Downloading,
+                false,
+            ),
+            make(
+                "done-b",
+                "inst-a",
+                "docs/b.txt",
+                ReceiveTransferState::Completed,
+                false,
+            ),
+            make(
+                "other-share",
+                "inst-other",
+                "docs/c.txt",
+                ReceiveTransferState::Downloading,
+                false,
+            ),
+        ],
+        ..Model::default()
+    };
+
+    assert_eq!(
+        host_entry_transfer_badge(&model, &session, "docs/a.txt"),
+        Some(EntryTransferBadge::Paused {
+            operation_id: "paused-a".into()
+        })
+    );
+    assert_eq!(
+        host_entry_transfer_badge(&model, &session, "docs/nonretry.txt"),
+        None
+    );
+    assert_eq!(
+        host_entry_transfer_badge(&model, &session, "docs/b.txt"),
+        Some(EntryTransferBadge::Downloading)
+    );
+    assert_eq!(
+        host_entry_transfer_badge(&model, &session, "docs/c.txt"),
+        None
+    );
 }

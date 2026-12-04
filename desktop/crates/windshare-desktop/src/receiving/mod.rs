@@ -15,7 +15,8 @@ mod transfer_dock;
 mod stage_tests;
 
 pub use state::{
-    PendingResumeTarget, ReceiveUiState, content_path_text, file_icon_for_name, short_folder_name,
+    LONG_NAME_TOOLTIP_COLUMNS, LONG_TITLE_TOOLTIP_COLUMNS, PendingResumeTarget, ReceiveUiState,
+    content_path_text, display_width_columns, file_icon_for_name, short_folder_name,
 };
 
 use crate::{
@@ -230,7 +231,7 @@ impl Desktop {
             }
             NativeReceiveStage::Terminal { stopped } => receive_session.map_or_else(
                 || self.native_link_entry(theme, model, false, layout, cx),
-                |session| Self::native_session_terminal_view(theme, session, stopped, layout, cx),
+                |session| self.native_session_terminal_view(theme, session, stopped, layout, cx),
             ),
             NativeReceiveStage::Explorer => receive_session.map_or_else(
                 || self.native_link_entry(theme, model, false, layout, cx),
@@ -290,7 +291,7 @@ impl Desktop {
             .or_else(|| {
                 model.receives.iter().find(|transfer| {
                     !transfer.retained
-                        && transfer.can_resume
+                        && (transfer.can_resume || transfer.can_redownload)
                         && transfer.share_instance == session.share_instance
                 })
             })
@@ -309,9 +310,16 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> bool {
         match &self.runtime {
-            Runtime::Native(session) => self
-                .receive_ui
-                .is_entry_downloading(session.model(cx), canonical_path),
+            Runtime::Native(session) => {
+                let model = session.model(cx);
+                model
+                    .receive_session
+                    .as_ref()
+                    .is_some_and(|receive_session| {
+                        self.receive_ui
+                            .is_entry_downloading(model, receive_session, canonical_path)
+                    })
+            }
             Runtime::Preview(_) => false,
         }
     }
@@ -600,6 +608,7 @@ impl Desktop {
     }
 
     fn native_session_terminal_view(
+        &self,
         theme: Theme,
         session: &ReceiveSession,
         stopped: bool,
@@ -619,6 +628,20 @@ impl Desktop {
                 .error
                 .as_ref()
                 .map_or_else(String::new, |error| locale.failure_message(error))
+        };
+
+        let another_link = Self::button(
+            "terminal-another-link",
+            locale.text(Text::AnotherLink),
+            Icon::Link,
+            ButtonStyle::Secondary,
+            Action::ResetReceive,
+            cx,
+        );
+        let another_link = if stopped {
+            another_link.focus_handle(&self.primary_focus)
+        } else {
+            another_link
         };
 
         theme
@@ -646,23 +669,19 @@ impl Desktop {
                     .gap(px(12.))
                     .pt(px(6.))
                     .when(!stopped, |el| {
-                        el.child(Self::button(
-                            "retry-open-link",
-                            locale.text(Text::Retry),
-                            Icon::Refresh,
-                            ButtonStyle::Primary,
-                            Action::OpenPreview,
-                            cx,
-                        ))
+                        el.child(
+                            Self::button(
+                                "retry-open-link",
+                                locale.text(Text::Retry),
+                                Icon::Refresh,
+                                ButtonStyle::Primary,
+                                Action::OpenPreview,
+                                cx,
+                            )
+                            .focus_handle(&self.primary_focus),
+                        )
                     })
-                    .child(Self::button(
-                        "terminal-another-link",
-                        locale.text(Text::AnotherLink),
-                        Icon::Link,
-                        ButtonStyle::Secondary,
-                        Action::ResetReceive,
-                        cx,
-                    )),
+                    .child(another_link),
             )
     }
 }

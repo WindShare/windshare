@@ -20,6 +20,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         attention: String::new(),
         name: format!("{op_id}.bin"),
         kind: ReceiveTransferKind::File,
+        target_path: String::new(),
         destination: String::new(),
         destination_root: "C:/Downloads".into(),
         destination_adjusted: false,

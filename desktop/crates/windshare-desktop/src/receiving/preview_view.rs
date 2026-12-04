@@ -4,7 +4,7 @@ use crate::{
     layout::FlowLayout,
     localization::{Language, Text, language},
 };
-use gpui::{Context, Div, ObjectFit, SharedString, div, img, prelude::*, px};
+use gpui::{Context, Div, ElementId, ObjectFit, SharedString, div, img, prelude::*, px};
 use std::sync::Arc;
 use windshare_host::{ReceiveEntry, ReceivePreviewMode, ReceiveSession};
 use windshare_ui::{Button, ButtonStyle, Icon, MONO_FONT, Theme, Tone, column, icon, row};
@@ -122,7 +122,7 @@ impl Desktop {
                 .gap(px(8.))
                 .child(Self::preview_text_box(
                     theme,
-                    "inline-preview-text",
+                    ("inline-preview-text", preview.generation),
                     text,
                     *truncated,
                     max_text_h,
@@ -259,7 +259,7 @@ impl Desktop {
 
     pub(super) fn preview_text_box(
         theme: Theme,
-        id: &'static str,
+        id: impl Into<ElementId>,
         text: &SharedString,
         truncated: bool,
         max_h: f32,

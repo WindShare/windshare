@@ -1,4 +1,4 @@
-use super::state::file_icon_for_name;
+use super::state::{LONG_NAME_TOOLTIP_COLUMNS, display_width_columns, file_icon_for_name};
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
@@ -9,7 +9,7 @@ use windshare_host::{
     Model, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
 };
-use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row};
+use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row, text_tooltip};
 
 #[cfg(test)]
 #[path = "transfer_dock_tests.rs"]
@@ -42,7 +42,7 @@ pub(super) fn matching_resumable_transfers<'a>(
     preferred_op_id: Option<&str>,
     is_excluded: impl Fn(&str) -> bool,
 ) -> Vec<&'a ReceiveTransfer> {
-    if session.share_instance.is_empty() {
+    if session.share_instance.is_empty() || !session.can_download() {
         return Vec::new();
     }
     let mut matched: Vec<&'a ReceiveTransfer> = model
@@ -155,14 +155,20 @@ impl Desktop {
                             .min_w_0()
                             .gap(px(10.))
                             .child(theme.icon_tile(symbol, tone, 30.))
-                            .child(
+                            .child({
+                                let long_name = display_width_columns(&display_name)
+                                    > LONG_NAME_TOOLTIP_COLUMNS;
                                 theme
-                                    .label(display_name, 14.)
+                                    .label(display_name.clone(), 14.)
+                                    .id("dock-transfer-name")
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate(),
-                            ),
+                                    .truncate()
+                                    .when(long_name, |node| {
+                                        node.tooltip(text_tooltip(display_name))
+                                    })
+                            }),
                     )
                     .child(
                         row()
