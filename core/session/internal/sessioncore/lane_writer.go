@@ -742,14 +742,6 @@ func (w *laneWriter) canAdmitControlLocked(tier controlPriority, frameSize int) 
 		frameSize <= protocolsession.RegularControlQueueByteLimit-(normal.bytes+background.bytes)
 }
 
-func (w *laneWriter) queuedControlFramesLocked() int {
-	total := 0
-	for _, usage := range w.controlUsage {
-		total += usage.frames
-	}
-	return total
-}
-
 func countControlEntries(queues [controlPriorityCount][]*writeEntry) int {
 	total := 0
 	for _, queue := range queues {

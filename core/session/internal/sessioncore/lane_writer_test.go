@@ -22,6 +22,14 @@ func (s *testPassThroughSealer) Seal(plaintext []byte) (protocolsession.SealedEn
 	return protocolsession.SealedEnvelope{Sequence: n, Frame: append([]byte(nil), plaintext...)}, nil
 }
 
+func (w *laneWriter) queuedControlFramesLocked() int {
+	total := 0
+	for _, usage := range w.controlUsage {
+		total += usage.frames
+	}
+	return total
+}
+
 func newTestLaneWriterMessage(t *testing.T, kind protocolsession.MessageKind, opByte byte, body []byte) protocolsession.Message {
 	t.Helper()
 	if kind == protocolsession.MessageBlockFragment {
