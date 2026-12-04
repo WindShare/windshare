@@ -236,37 +236,12 @@ func (operation *PeerOperation) terminateFromReceive(
 // instead. Every caller observes the same accumulated cause after in-flight
 // Receive and exact-call cleanup complete.
 func (operation *PeerOperation) Terminate(ctx context.Context) PeerTermination {
-	if operation == nil {
-		return PeerTermination{}
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if done, started := operation.startedTerminal(); started {
-		return operation.awaitTerminal(done)
-	}
-	evidence := newReceiverPeerTerminalEvidence(
-		PeerTerminalAuthorityLocal,
-		PeerProvenanceLocalExplicitStop,
-		PeerTerminalOperationOnly,
-	)
-	if runtimeEvidence, stopping := operation.runtimeTerminalEvidence(nil); stopping {
-		evidence = runtimeEvidence
-	}
-	result := operation.terminateWithoutReceive(evidence, func(call *sessioncore.Call) error {
-		if operation.rpc == nil || operation.rpc.Runtime() == nil {
-			if call != nil {
-				call.Close()
-			}
-			return nil
-		}
-		if evidence.transition.authority == PeerTerminalAuthorityLocal {
-			return operation.cancelExact(ctx, call)
-		}
-		return operation.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+	return operation.terminateLocal(PeerProvenanceLocalExplicitStop, func(call *sessioncore.Call) error {
+		return operation.cancelExact(ctx, call)
 	})
-	termination, _ := result.Termination()
-	return termination
 }
 
 // RetireAdmitted retires the peer_offer signaling operation once the data lane
@@ -275,6 +250,15 @@ func (operation *PeerOperation) Terminate(ctx context.Context) PeerTermination {
 // delay P2P/TURN readiness, while still joining any in-flight Receive or raced
 // authenticated fault on this exact operation.
 func (operation *PeerOperation) RetireAdmitted() PeerTermination {
+	return operation.terminateLocal(PeerProvenanceLocalAdmitted, func(call *sessioncore.Call) error {
+		return operation.rpc.CancelAndEnd(call, contentflow.CancelReasonAdmitted)
+	})
+}
+
+func (operation *PeerOperation) terminateLocal(
+	provenance PeerTerminalProvenance,
+	localCleanup func(*sessioncore.Call) error,
+) PeerTermination {
 	if operation == nil {
 		return PeerTermination{}
 	}
@@ -283,7 +267,7 @@ func (operation *PeerOperation) RetireAdmitted() PeerTermination {
 	}
 	evidence := newReceiverPeerTerminalEvidence(
 		PeerTerminalAuthorityLocal,
-		PeerProvenanceLocalAdmitted,
+		provenance,
 		PeerTerminalOperationOnly,
 	)
 	if runtimeEvidence, stopping := operation.runtimeTerminalEvidence(nil); stopping {
@@ -296,8 +280,8 @@ func (operation *PeerOperation) RetireAdmitted() PeerTermination {
 			}
 			return nil
 		}
-		if evidence.transition.authority == PeerTerminalAuthorityLocal {
-			return operation.rpc.CancelAndEnd(call, contentflow.CancelReasonAdmitted)
+		if evidence.transition.authority == PeerTerminalAuthorityLocal && localCleanup != nil {
+			return localCleanup(call)
 		}
 		return operation.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
 	})
