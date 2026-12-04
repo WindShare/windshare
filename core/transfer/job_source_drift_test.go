@@ -65,11 +65,19 @@ func TestTransferJobOnlySourceChangedFilesMatchesRuntimeOutcomes(t *testing.T) {
 	if !pureOpenDrift.OnlySourceChangedFiles() {
 		t.Fatalf("pure open-time source drift returned false: %+v", pureOpenDrift)
 	}
+	assertFileOutcomeCounts(t, "pure open-time drift", pureOpenDrift, 1, 0)
+
+	permanentSiblingFailure := runScenario(t, sourcePermanentFailure(errors.New("unreadable")), nil)
+	if permanentSiblingFailure.OnlySourceChangedFiles() {
+		t.Fatalf("mixed drift with permanent sibling failure returned true: %+v", permanentSiblingFailure)
+	}
+	assertFileOutcomeCounts(t, "drift plus permanent open failure", permanentSiblingFailure, 2, 0)
 
 	mixedSiblingFailure := runScenario(t, sourceUnavailableFailure(errors.New("busy")), nil)
 	if mixedSiblingFailure.OnlySourceChangedFiles() {
 		t.Fatalf("mixed drift with transient sibling failure returned true: %+v", mixedSiblingFailure)
 	}
+	assertFileOutcomeCounts(t, "drift plus retryable open failure", mixedSiblingFailure, 2, 0)
 
 	// Mid-transfer revision invalidation retires only the changed file and still
 	// satisfies OnlySourceChangedFiles when all other discovered files publish.
@@ -120,6 +128,25 @@ func TestTransferJobOnlySourceChangedFilesMatchesRuntimeOutcomes(t *testing.T) {
 	if !invResult.OnlySourceChangedFiles() {
 		t.Fatalf("pure mid-transfer invalidation returned false: %+v", invResult)
 	}
+	assertFileOutcomeCounts(t, "mid-transfer invalidation", invResult, 1, 0)
+}
+
+// assertFileOutcomeCounts checks that every isolated file failure is reflected
+// in FileOutcomeSummary, whether it failed before output admission or retired
+// after admission.
+func assertFileOutcomeCounts(t *testing.T, name string, result JobResult, wantFailed, wantPaused uint64) {
+	t.Helper()
+	outcomes := result.Progress.FileOutcomes
+	wantListed := wantFailed + wantPaused
+	if outcomes.FailedFiles != wantFailed || outcomes.PausedFiles != wantPaused ||
+		uint64(len(result.Files)) != wantListed || outcomes.DownloadedFiles != 1 {
+		t.Fatalf("%s: FailedFiles=%d PausedFiles=%d listed=%d DownloadedFiles=%d, want %d failed, %d paused, %d listed, 1 downloaded",
+			name, outcomes.FailedFiles, outcomes.PausedFiles, len(result.Files), outcomes.DownloadedFiles,
+			wantFailed, wantPaused, wantListed)
+	}
+	if !result.Progress.CountersExact {
+		t.Fatalf("%s: counters became inexact", name)
+	}
 }
 
 func TestOnlySourceChangedFilesRequiresEveryInvariant(t *testing.T) {
@@ -135,7 +162,7 @@ func TestOnlySourceChangedFilesRequiresEveryInvariant(t *testing.T) {
 			Progress: ReceiveProgressSnapshot{
 				Discovery: DiscoveryComplete, CountersExact: true,
 				DiscoveredFiles: 2, PublishedFiles: 1,
-				FileOutcomes: FileOutcomeSummary{DownloadedFiles: 1},
+				FileOutcomes: FileOutcomeSummary{DownloadedFiles: 1, FailedFiles: 1},
 			},
 		}
 	}

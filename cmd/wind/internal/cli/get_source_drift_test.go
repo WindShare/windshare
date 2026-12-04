@@ -34,7 +34,7 @@ func sourceDriftJob(t *testing.T) transfer.JobResult {
 		Files: []transfer.FileJobFailure{{Path: "e/b.txt", Stage: transfer.FailureRevisionOpen, Fault: drift}},
 		Progress: transfer.ReceiveProgressSnapshot{
 			Discovery: transfer.DiscoveryComplete, CountersExact: true, DiscoveredFiles: 2, PublishedFiles: 1,
-			RestartReusableBytes: 4096, FileOutcomes: transfer.FileOutcomeSummary{DownloadedFiles: 1},
+			RestartReusableBytes: 4096, FileOutcomes: transfer.FileOutcomeSummary{DownloadedFiles: 1, FailedFiles: 1},
 		},
 	}
 }
@@ -94,6 +94,8 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 			"wind resume list",
 			"Download stopped",
 			"because the source changed",
+			"1 downloaded",
+			"1 failed",
 		}, []string{"wind resume retry", "Saved partials", "finished partially"})
 	})
 
@@ -106,6 +108,8 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 			"new link",
 			"Download stopped",
 			"because the source changed",
+			"1 downloaded",
+			"1 failed",
 		}, []string{"wind resume", "finished partially"})
 	})
 

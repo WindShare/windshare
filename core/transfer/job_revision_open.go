@@ -8,6 +8,10 @@ import (
 	"github.com/windshare/windshare/core/transfer/revisionwait"
 )
 
+// openSelectedRevision opens and validates a file revision. When it returns a
+// non-nil error alongside a non-zero OpenedRevision.Handle, the caller owns
+// releasing that handle (via rejectFileAdmission) so outcome counters and
+// lifecycle traces update before revision cleanup runs.
 func (r *jobRun) openSelectedRevision(ctx context.Context, plan plannedFile) (OpenedRevision, FailureStage, error) {
 	attempt := revisionOpenAttempt{run: r, plan: plan}
 	for {
@@ -19,7 +23,7 @@ func (r *jobRun) openSelectedRevision(ctx context.Context, plan plannedFile) (Op
 			if retry {
 				continue
 			}
-			return OpenedRevision{}, FailureRevisionOpen, err
+			return OpenedRevision{Handle: opened.Handle}, FailureRevisionOpen, err
 		}
 		attempt.finishWait(ctx, rawOpenErr)
 		return r.admitOpenedRevision(ctx, plan, opened, rawOpenErr)
@@ -44,7 +48,7 @@ func (attempt *revisionOpenAttempt) waitForCapacity(
 	opened OpenedRevision,
 	signal *revisionwait.CapacitySignal,
 ) (bool, error) {
-	superseded, err := attempt.checkCapacityContract(ctx, beforeSession, opened, signal)
+	superseded, err := attempt.checkCapacityContract(beforeSession, opened, signal)
 	if err != nil {
 		attempt.stopWait()
 		return false, err
@@ -64,16 +68,15 @@ func (attempt *revisionOpenAttempt) waitForCapacity(
 }
 
 func (attempt *revisionOpenAttempt) checkCapacityContract(
-	ctx context.Context,
 	beforeSession protocolsession.ProtocolSessionID,
 	opened OpenedRevision,
 	signal *revisionwait.CapacitySignal,
 ) (bool, error) {
 	run := attempt.run
 	if !opened.Handle.IsZero() {
-		// A capacity denial cannot grant a capability. Retiring it first keeps a
-		// broken adapter from leaking sender capacity while the job fails closed.
-		run.releaseRevision(ctx, attempt.plan, opened.Handle)
+		// A capacity denial cannot grant a capability; openSelectedRevision returns
+		// the handle so admission rejection retires it after recording diagnostics
+		// and any fallback settlement.
 		return false, fault.DependencyContract(ErrRevisionIdentity)
 	}
 	if run.job.revisionWait == nil {
@@ -149,14 +152,10 @@ func (r *jobRun) admitOpenedRevision(
 	ctx context.Context, plan plannedFile, opened OpenedRevision, rawOpenErr error,
 ) (OpenedRevision, FailureStage, error) {
 	if err := normalizeSourceBoundary(ctx, rawOpenErr); err != nil {
-		if !opened.Handle.IsZero() {
-			r.releaseRevision(ctx, plan, opened.Handle)
-		}
-		return OpenedRevision{}, FailureRevisionOpen, err
+		return OpenedRevision{Handle: opened.Handle}, FailureRevisionOpen, err
 	}
 	if err := validateOpenedPlanFile(r.job.share, plan.file, plan.expectedSize, plan.modified, opened); err != nil {
-		r.releaseRevision(ctx, plan, opened.Handle)
-		return OpenedRevision{}, FailureRevisionIdentity, normalizeSourceBoundary(ctx, err)
+		return OpenedRevision{Handle: opened.Handle}, FailureRevisionIdentity, normalizeSourceBoundary(ctx, err)
 	}
 	return opened, 0, nil
 }
