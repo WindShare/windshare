@@ -1,0 +1,267 @@
+use super::{
+    EntryTransferBadge, find_inline_single_file_transfer, host_entry_transfer_badge,
+    reconcile_inline_single_file_op, transfer_to_entry_badge,
+};
+use windshare_host::{
+    Failure, Model, ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveSessionState,
+    ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+};
+
+fn single_file_session(share_instance: &str, state: ReceiveSessionState) -> ReceiveSession {
+    ReceiveSession {
+        session_id: "rs:1".into(),
+        state,
+        share_id: "share-1".into(),
+        connectivity: None,
+        share_instance: share_instance.into(),
+        synthetic_root: "root".into(),
+        content_path: None,
+        breadcrumbs: Vec::new(),
+        current_directory: "root".into(),
+        page_index: 0,
+        has_more: false,
+        loading_page: false,
+        root_loaded: true,
+        loading_directory_name: String::new(),
+        scan_discovered_entries: None,
+        omitted_count: 0,
+        entries: Vec::new(),
+        single_file: Some(ReceiveEntry {
+            kind: ReceiveEntryKind::File,
+            node_id: "f1".into(),
+            name: "video.mp4".into(),
+            canonical_path: "video.mp4".into(),
+            size: Some(4_096),
+            modified_at_ms: None,
+        }),
+        page_error: None,
+        error: None,
+    }
+}
+
+fn transfer(
+    op_id: &str,
+    share: &str,
+    target: &str,
+    state: ReceiveTransferState,
+) -> ReceiveTransfer {
+    ReceiveTransfer {
+        operation_id: op_id.into(),
+        receive_operation_id: String::new(),
+        session_id: "rs:1".into(),
+        share_instance: share.into(),
+        retained: false,
+        needs_link: false,
+        external_running: false,
+        attention: String::new(),
+        name: "video.mp4".into(),
+        kind: ReceiveTransferKind::File,
+        target_path: target.into(),
+        destination: "/tmp/video.mp4".into(),
+        destination_root: "/tmp".into(),
+        destination_adjusted: false,
+        created_at_ms: 0,
+        state,
+        content_path: None,
+        discovered_files: 1,
+        discovered_bytes: 4_096,
+        published_files: 0,
+        published_bytes: 0,
+        completed_bytes: 0,
+        restart_reusable_bytes: 0,
+        bytes_per_second: 0,
+        discovery_complete: true,
+        counters_exact: true,
+        source_omitted_entries: 0,
+        share_stopped: false,
+        has_source_drift: false,
+        can_pause: state.is_active(),
+        can_resume: false,
+        can_redownload: false,
+        can_discard: false,
+        can_dismiss: !state.is_active(),
+        error: None,
+        item_failures: Vec::new(),
+        omitted_item_failures: 0,
+        name_adjustments_count: 0,
+    }
+}
+
+#[test]
+fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_stopped() {
+    let mut conflict = transfer(
+        "dl-conflict",
+        "inst-a",
+        "a.bin",
+        ReceiveTransferState::Failed,
+    );
+    conflict.can_redownload = true;
+    conflict.error = Some(Failure {
+        code: "receive_failed".into(),
+        message: "conflict".into(),
+        engine_code: Some("checkpoint_revision_conflict".into()),
+        destination_binding: None,
+        retry_after_ms: None,
+        source_path: None,
+        selection_collision: None,
+        config_failure: None,
+    });
+    assert_eq!(
+        transfer_to_entry_badge(&conflict),
+        Some(EntryTransferBadge::NeedsRedownload {
+            operation_id: "dl-conflict".into(),
+        })
+    );
+
+    let mut paused_conflict =
+        transfer("dl-paused", "inst-a", "b.bin", ReceiveTransferState::Paused);
+    paused_conflict.can_resume = false;
+    paused_conflict.can_redownload = true;
+    assert_eq!(
+        transfer_to_entry_badge(&paused_conflict),
+        Some(EntryTransferBadge::NeedsRedownload {
+            operation_id: "dl-paused".into(),
+        })
+    );
+
+    let mut cancelled = transfer(
+        "dl-cancel",
+        "inst-a",
+        "c.bin",
+        ReceiveTransferState::Cancelled,
+    );
+    cancelled.can_redownload = true;
+    assert_eq!(transfer_to_entry_badge(&cancelled), None);
+
+    let mut stopped = transfer(
+        "dl-stopped",
+        "inst-a",
+        "d.bin",
+        ReceiveTransferState::Paused,
+    );
+    stopped.share_stopped = true;
+    assert_eq!(transfer_to_entry_badge(&stopped), None);
+
+    let session = single_file_session("inst-a", ReceiveSessionState::Connected);
+    let model = Model {
+        receives: vec![
+            transfer(
+                "dl-done",
+                "inst-a",
+                "a.bin",
+                ReceiveTransferState::Completed,
+            ),
+            conflict,
+        ],
+        ..Model::default()
+    };
+    assert_eq!(
+        host_entry_transfer_badge(&model, &session, "a.bin"),
+        Some(EntryTransferBadge::NeedsRedownload {
+            operation_id: "dl-conflict".into(),
+        })
+    );
+}
+
+#[test]
+fn reconcile_inline_single_file_op_latches_reopen_dedup_and_completion() {
+    let session = single_file_session("inst-a", ReceiveSessionState::Connected);
+
+    // 1. Reopening a single-file link while a transfer is active latches its op ID,
+    // and keeps it latched once it completes on a later snapshot.
+    let active = transfer(
+        "dl-1",
+        "inst-a",
+        "video.mp4",
+        ReceiveTransferState::Downloading,
+    );
+    let active_model = Model {
+        receive_session: Some(session.clone()),
+        receives: vec![active],
+        ..Model::default()
+    };
+    let latched = reconcile_inline_single_file_op(None, &Model::default(), &active_model);
+    assert_eq!(latched.as_deref(), Some("dl-1"));
+
+    let completed = transfer(
+        "dl-1",
+        "inst-a",
+        "video.mp4",
+        ReceiveTransferState::Completed,
+    );
+    let completed_model = Model {
+        receive_session: Some(session.clone()),
+        receives: vec![completed],
+        ..Model::default()
+    };
+    assert_eq!(
+        reconcile_inline_single_file_op(latched.as_deref(), &active_model, &completed_model)
+            .as_deref(),
+        Some("dl-1")
+    );
+    assert_eq!(
+        find_inline_single_file_transfer(latched.as_deref(), &completed_model, &session)
+            .map(|t| t.operation_id.as_str()),
+        Some("dl-1")
+    );
+
+    // 2. Host deduplicating a new client op ID into an existing op that completes in one tick
+    // still latches the host op ID so inline UI stays on Completed and toast is suppressed.
+    let paused = transfer(
+        "retained:abc",
+        "inst-a",
+        "video.mp4",
+        ReceiveTransferState::Paused,
+    );
+    let prev_paused = Model {
+        receive_session: Some(session.clone()),
+        receives: vec![paused],
+        ..Model::default()
+    };
+    let fast_done = Model {
+        receive_session: Some(session.clone()),
+        receives: vec![transfer(
+            "retained:abc",
+            "inst-a",
+            "video.mp4",
+            ReceiveTransferState::Completed,
+        )],
+        ..Model::default()
+    };
+    assert_eq!(
+        reconcile_inline_single_file_op(Some("receive-99"), &prev_paused, &fast_done).as_deref(),
+        Some("retained:abc")
+    );
+
+    // 3. Reopening a link for a share that was already completed earlier does NOT attach stale history.
+    assert_eq!(
+        reconcile_inline_single_file_op(None, &completed_model, &completed_model),
+        None
+    );
+
+    // 4. Stopped paused transfer stays attached inline instead of disappearing when recovery flags clear.
+    let mut stopped_paused = transfer("dl-p", "inst-a", "video.mp4", ReceiveTransferState::Paused);
+    stopped_paused.share_stopped = true;
+    let stopped_session = single_file_session("inst-a", ReceiveSessionState::Stopped);
+    let stopped_model = Model {
+        receive_session: Some(stopped_session.clone()),
+        receives: vec![stopped_paused],
+        ..Model::default()
+    };
+    assert_eq!(
+        find_inline_single_file_transfer(None, &stopped_model, &stopped_session)
+            .map(|t| t.operation_id.as_str()),
+        Some("dl-p")
+    );
+
+    // 5. Discarding a bound transfer clears the stale op ID cleanly.
+    let empty_model = Model {
+        receive_session: Some(session),
+        receives: Vec::new(),
+        ..Model::default()
+    };
+    assert_eq!(
+        reconcile_inline_single_file_op(Some("dl-p"), &stopped_model, &empty_model),
+        None
+    );
+}

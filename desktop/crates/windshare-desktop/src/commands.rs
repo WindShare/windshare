@@ -87,7 +87,8 @@ impl Desktop {
                 let pasted = cx
                     .read_from_clipboard()
                     .and_then(|item| item.text())
-                    .filter(|text| !text.trim().is_empty());
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty());
                 if let Some(text) = pasted {
                     self.link_input
                         .update(cx, |input, cx| input.set_value(text, cx));
@@ -101,7 +102,8 @@ impl Desktop {
                 let pasted = cx
                     .read_from_clipboard()
                     .and_then(|item| item.text())
-                    .filter(|text| !text.trim().is_empty());
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty());
                 if let Some(text) = pasted {
                     self.receive_ui
                         .key_input

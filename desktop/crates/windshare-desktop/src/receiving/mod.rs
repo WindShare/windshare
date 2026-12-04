@@ -8,6 +8,7 @@ mod preview_model;
 mod preview_view;
 mod single_file;
 mod state;
+mod transfer_binding;
 mod transfer_dock;
 
 #[cfg(test)]
@@ -227,7 +228,7 @@ impl Desktop {
                 self.native_link_entry(theme, model, needs_key, layout, cx)
             }
             NativeReceiveStage::Connecting { reconnecting } => {
-                self.native_connecting_view(theme, reconnecting, layout, cx)
+                self.native_connecting_view(theme, receive_session, reconnecting, layout, cx)
             }
             NativeReceiveStage::Terminal { stopped } => receive_session.map_or_else(
                 || self.native_link_entry(theme, model, false, layout, cx),
@@ -266,35 +267,11 @@ impl Desktop {
         model: &'a Model,
         session: &ReceiveSession,
     ) -> Option<&'a ReceiveTransfer> {
-        if let Some(op_id) = self.receive_ui.inline_transfer_op.as_deref()
-            && let Some(transfer) = model
-                .receives
-                .iter()
-                .find(|transfer| transfer.operation_id == op_id)
-        {
-            return Some(transfer);
-        }
-        if session.share_instance.is_empty() {
-            return None;
-        }
-        // Re-attach an active or in-session resumable transfer for this share so
-        // reopening the same single-file link restores inline progress instead of
-        // colliding with an already-running operation.
-        model
-            .receives
-            .iter()
-            .find(|transfer| {
-                transfer.is_active()
-                    && !transfer.retained
-                    && transfer.share_instance == session.share_instance
-            })
-            .or_else(|| {
-                model.receives.iter().find(|transfer| {
-                    !transfer.retained
-                        && (transfer.can_resume || transfer.can_redownload)
-                        && transfer.share_instance == session.share_instance
-                })
-            })
+        state::find_inline_single_file_transfer(
+            self.receive_ui.inline_transfer_op.as_deref(),
+            model,
+            session,
+        )
     }
 
     pub(super) fn native_host_revision(&self, cx: &Context<Self>) -> u64 {
@@ -563,19 +540,27 @@ impl Desktop {
     fn native_connecting_view(
         &self,
         theme: Theme,
+        session: Option<&ReceiveSession>,
         reconnecting: bool,
         layout: FlowLayout,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let (title, detail, tone) = if reconnecting {
-            (
-                Text::Reconnecting,
-                Text::ReconnectingSenderDetail,
-                Tone::Peach,
-            )
+        let (title, tone) = if reconnecting {
+            (Text::Reconnecting, Tone::Peach)
         } else {
-            (Text::OpeningShare, Text::ConnectingSecurely, Tone::Lavender)
+            (Text::OpeningShare, Tone::Lavender)
+        };
+        let detail = if reconnecting {
+            locale.text(Text::ReconnectingSenderDetail).to_owned()
+        } else if let Some(count) = session.and_then(|s| s.scan_discovered_entries) {
+            locale.scanning_entries(count)
+        } else if session
+            .is_some_and(|s| s.state == ReceiveSessionState::Connected && s.loading_page)
+        {
+            locale.text(Text::LoadingFolder).to_owned()
+        } else {
+            locale.text(Text::ConnectingSecurely).to_owned()
         };
         column()
             .items_center()
@@ -588,10 +573,11 @@ impl Desktop {
                 cx.reduce_motion(),
             ))
             .child(theme.heading(locale.text(title), 26.))
+            .child(theme.label(detail, 16.).text_color(theme.muted_text()))
             .child(
-                theme
-                    .label(locale.text(detail), 16.)
-                    .text_color(theme.muted_text()),
+                div()
+                    .w(px(220.))
+                    .child(theme.indeterminate_progress(tone, cx.reduce_motion())),
             )
             .child(
                 Self::button(

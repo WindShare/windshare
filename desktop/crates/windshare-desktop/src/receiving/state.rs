@@ -1,4 +1,8 @@
 use super::preview_controller::{ActiveReceivePreview, drop_preview_image};
+pub use super::transfer_binding::{
+    EntryTransferBadge, find_inline_single_file_transfer, host_entry_transfer_badge,
+    reconcile_inline_single_file_op, transfer_to_entry_badge,
+};
 use crate::localization::{Language, Text};
 use gpui::{App, AppContext, Context, Entity, FocusHandle, Window};
 use std::{
@@ -7,7 +11,7 @@ use std::{
 };
 use windshare_host::{
     Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveSession,
-    ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    ReceiveTransfer, ReceiveTransferKind,
 };
 use windshare_ui::{Icon, Input, Tone};
 
@@ -49,60 +53,6 @@ pub struct BuiltSelection {
     pub display_name: Option<String>,
     pub display_kind: Option<ReceiveTransferKind>,
     pub single_canonical_path: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EntryTransferBadge {
-    Downloading,
-    Paused { operation_id: String },
-    Downloaded { reveal_target: String },
-}
-
-pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransferBadge> {
-    if transfer.is_active() {
-        Some(EntryTransferBadge::Downloading)
-    } else if transfer.state == ReceiveTransferState::Paused && transfer.can_resume {
-        Some(EntryTransferBadge::Paused {
-            operation_id: transfer.operation_id.clone(),
-        })
-    } else if transfer.state == ReceiveTransferState::Completed {
-        Some(EntryTransferBadge::Downloaded {
-            reveal_target: transfer.reveal_target().to_owned(),
-        })
-    } else {
-        None
-    }
-}
-
-/// Derives an entry's transfer badge directly from host-authoritative transfers so
-/// state survives link reopens, cross-restart checkpoints, and host-side dedup.
-pub fn host_entry_transfer_badge(
-    model: &Model,
-    session: &ReceiveSession,
-    canonical_path: &str,
-) -> Option<EntryTransferBadge> {
-    if session.share_instance.is_empty() || canonical_path.is_empty() {
-        return None;
-    }
-    let mut paused: Option<&ReceiveTransfer> = None;
-    let mut completed: Option<&ReceiveTransfer> = None;
-    for transfer in &model.receives {
-        if transfer.share_instance != session.share_instance
-            || transfer.target_path != canonical_path
-        {
-            continue;
-        }
-        if transfer.is_active() {
-            return Some(EntryTransferBadge::Downloading);
-        }
-        if paused.is_none() && transfer.state == ReceiveTransferState::Paused && transfer.can_resume
-        {
-            paused = Some(transfer);
-        } else if completed.is_none() && transfer.state == ReceiveTransferState::Completed {
-            completed = Some(transfer);
-        }
-    }
-    paused.or(completed).and_then(transfer_to_entry_badge)
 }
 
 #[derive(Clone, Debug)]
@@ -533,6 +483,11 @@ impl ReceiveUiState {
                 cx,
             );
         });
+    }
+
+    pub fn reconcile_inline_transfer_op(&mut self, previous: &Model, current: &Model) {
+        self.inline_transfer_op =
+            reconcile_inline_single_file_op(self.inline_transfer_op.as_deref(), previous, current);
     }
 
     pub fn sync_session(&mut self, session_id: Option<&str>) -> bool {

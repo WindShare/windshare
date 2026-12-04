@@ -136,6 +136,8 @@ impl Desktop {
         self.receive_ui
             .prune_pending_entry_downloads(current.revision);
         self.receive_ui.undismiss_active_dock_transfers(current);
+        self.receive_ui
+            .reconcile_inline_transfer_op(previous, current);
         let location_changed = prev_session.map(|s| (&s.current_directory, s.page_index))
             != curr_session.map(|s| (&s.current_directory, s.page_index));
         let session_unavailable = curr_session.is_none_or(|s| {
@@ -380,6 +382,20 @@ impl Desktop {
             .mark_entry_download_pending(canonical_path.to_owned(), revision);
         self.receive_ui.undismiss_dock_transfer(operation_id);
         self.resume_native_receive(operation_id, cx);
+        cx.notify();
+    }
+
+    pub(super) fn redownload_entry_transfer(
+        &mut self,
+        operation_id: &str,
+        canonical_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = self.native_host_revision(cx);
+        self.receive_ui
+            .mark_entry_download_pending(canonical_path.to_owned(), revision);
+        self.receive_ui.undismiss_dock_transfer(operation_id);
+        self.redownload_native_receive(operation_id, cx);
         cx.notify();
     }
 

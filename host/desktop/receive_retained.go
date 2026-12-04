@@ -250,6 +250,48 @@ func (a *Application) findAttachableSessionLocked(
 	return nil
 }
 
+func (a *Application) isShareInstanceStoppedLocked(instance catalog.ShareInstance) bool {
+	if instance.IsZero() {
+		return false
+	}
+	_, stopped := a.stoppedShareInstances[instance]
+	return stopped
+}
+
+// markShareInstanceStoppedLocked promotes share termination to a ShareInstance-wide
+// authority so paused, failed, settling, and cross-restart retained transfers for
+// the same share never offer doomed resume or re-open actions.
+func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInstance) {
+	if instance.IsZero() {
+		return
+	}
+	if _, already := a.stoppedShareInstances[instance]; !already {
+		a.stoppedShareInstances[instance] = struct{}{}
+		a.deps.log("host.receive_share_instance_stopped", map[string]any{
+			"share_instance": encodeIdentity(instance[:]),
+		})
+	}
+	for _, tr := range a.receives {
+		if tr.shareInstance != instance || tr.state == ReceiveTransferCompleted {
+			continue
+		}
+		tr.restartOnSettle = nil
+		if tr.running() {
+			continue
+		}
+		tr.shareStopped = true
+		tr.canRetry = false
+	}
+}
+
+func isShareStoppedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	described, ok := engine.DescribeFailure(err)
+	return ok && described.Code == engine.FailureShareStopped
+}
+
 func (a *Application) promoteRetainedTransferLocked(
 	ret *retainedReceiveRecord,
 	overrideConn engine.ConnectivityPolicy,
@@ -257,6 +299,12 @@ func (a *Application) promoteRetainedTransferLocked(
 ) error {
 	if ret.running || ret.discarding {
 		return errors.New("receive transfer is busy")
+	}
+	if ret.state == recovery.OperationShareStopped || a.isShareInstanceStoppedLocked(ret.shareInstance) {
+		return requestError{
+			code: "share_stopped",
+			err:  errors.New("share has ended"),
+		}
 	}
 	if ret.state != recovery.OperationIncomplete && ret.state != recovery.OperationResumable {
 		return errors.New("retained receive transfer cannot be resumed")
@@ -401,6 +449,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		}
 	}
 
+	shareStopped := a.isShareInstanceStoppedLocked(ret.shareInstance)
 	switch {
 	case ret.running:
 		view.State = ReceiveTransferDownloading
@@ -412,14 +461,20 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 	case ret.state == recovery.OperationCleanupPending:
 		view.State = ReceiveTransferFailed
 		view.Attention = "cleanup_pending"
+		view.ShareStopped = shareStopped
 		view.CanDiscard = !ret.discarding
 	case ret.state == recovery.OperationNeedsAttention:
 		view.State = ReceiveTransferFailed
 		view.Attention = string(ret.attention)
+		view.ShareStopped = shareStopped
 		view.CanDiscard = !ret.discarding
 	default:
 		view.State = ReceiveTransferPaused
 		view.CanDiscard = !ret.discarding
+		if shareStopped {
+			view.ShareStopped = true
+			break
+		}
 		if ret.selection != nil && ret.selection.HasSelection() && !ret.shareInstance.IsZero() {
 			if matching := a.findAttachableSessionByInstanceLocked(ret.shareInstance); matching != nil {
 				view.SessionID = matching.id
@@ -488,13 +543,18 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 			return true, nil
 		case existing.discarding:
 			return true, errors.New("receive transfer is busy")
-		case existing.canRetry && !existing.shareStopped && !existing.needsNewLink:
+		case existing.shareStopped || a.isShareInstanceStoppedLocked(shareInstance):
+			return true, requestError{
+				code: "share_stopped",
+				err:  errors.New("share has ended"),
+			}
+		case existing.canRetry && !existing.needsNewLink:
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "resumed_existing", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
 			return true, nil
-		case !existing.hasRetainedCheckpoint && !existing.shareStopped:
+		case !existing.hasRetainedCheckpoint:
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "restarted_failed", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,

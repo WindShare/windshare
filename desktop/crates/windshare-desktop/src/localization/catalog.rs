@@ -406,6 +406,7 @@ messages! {
     Refresh => ("Refresh", "刷新"),
     DownloadingBadge => ("Downloading", "下载中"),
     DownloadedBadge => ("Downloaded", "已下载"),
+    RedownloadBadge => ("Redownload", "需重新下载"),
     ClearSelection => ("Clear", "清空选择"),
     EmptyFolder => ("This folder is empty", "此文件夹为空"),
     LoadingFolder => ("Loading folder…", "正在加载文件夹…"),

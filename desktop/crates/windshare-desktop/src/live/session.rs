@@ -363,8 +363,13 @@ impl Desktop {
                 continue;
             }
             let viewing_inline = self.page == Page::Receive
-                && self.receive_ui.inline_transfer_op.as_deref()
-                    == Some(transfer.operation_id.as_str());
+                && self.overlays.is_empty()
+                && current.receive_session.as_ref().is_some_and(|session| {
+                    session.single_file.is_some()
+                        && self
+                            .find_inline_single_file_transfer(current, session)
+                            .is_some_and(|inline| inline.operation_id == transfer.operation_id)
+                });
             let viewing_receive_dock = self.page == Page::Receive
                 && self.overlays.is_empty()
                 && current.receive_session.as_ref().is_some_and(|session| {

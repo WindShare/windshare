@@ -195,8 +195,11 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if tr.running() || tr.discarding {
 		return errors.New("receive transfer is busy")
 	}
-	if tr.shareStopped || tr.needsNewLink {
-		return errors.New("receive transfer cannot be resumed because the share ended")
+	if tr.shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) || tr.needsNewLink {
+		return requestError{
+			code: "share_stopped",
+			err:  errors.New("receive transfer cannot be resumed because the share ended"),
+		}
 	}
 	if tr.state == ReceiveTransferCompleted {
 		return errors.New("receive transfer is already completed")
@@ -235,8 +238,8 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	if tr.running() || tr.discarding {
 		return errors.New("receive transfer is busy")
 	}
-	if tr.shareStopped {
-		return errors.New("share has ended")
+	if tr.shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
+		return requestError{code: "share_stopped", err: errors.New("share has ended")}
 	}
 	if hasOverride {
 		tr.connectivity = overrideConn
@@ -262,6 +265,18 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 				a.removeRetainedByOpIDLocked(oldOpID)
 			} else {
 				a.scheduleRetainedRefreshLocked()
+			}
+			if tr.shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
+				tr.shareStopped = true
+				tr.canRetry = false
+				tr.state = ReceiveTransferFailed
+				tr.err = &Failure{
+					Code:       "share_stopped",
+					EngineCode: string(engine.FailureShareStopped),
+					Message:    "share has ended",
+				}
+				a.snapshotLocked()
+				return
 			}
 			a.startFreshRedownloadLocked(tr)
 			a.snapshotLocked()
@@ -408,6 +423,11 @@ func (a *Application) launchReceiveTransferLocked(
 		tr.admitCancel = nil
 		if startErr != nil {
 			a.detachTransferSessionLocked(tr)
+			if isShareStoppedError(startErr) {
+				a.markShareInstanceStoppedLocked(tr.shareInstance)
+			}
+			shareStopped := a.isShareInstanceStoppedLocked(tr.shareInstance) || isShareStoppedError(startErr)
+			tr.shareStopped = shareStopped
 			switch {
 			case tr.pauseRequested && !a.closing:
 				tr.state = ReceiveTransferPaused
@@ -419,10 +439,10 @@ func (a *Application) launchReceiveTransferLocked(
 				tr.state = ReceiveTransferFailed
 				tr.err = engineFailure("receive_failed", startErr)
 			}
-			tr.canRetry = true
+			tr.canRetry = !shareStopped
 			if pending := tr.restartOnSettle; pending != nil {
 				tr.restartOnSettle = nil
-				if !a.closing {
+				if !a.closing && !shareStopped {
 					a.restartReceiveTransferLocked(tr, pending.sessionID, pending.capability, pending.connectivity)
 				}
 			}
@@ -532,7 +552,11 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	a.detachTransferSessionLocked(tr)
 
 	rec := result.Value.Recovery
-	tr.shareStopped = rec.ShareStopped()
+	if rec.ShareStopped() {
+		a.markShareInstanceStoppedLocked(tr.shareInstance)
+	}
+	shareStopped := rec.ShareStopped() || a.isShareInstanceStoppedLocked(tr.shareInstance)
+	tr.shareStopped = shareStopped
 	tr.hasSourceDrift = rec.HasSourceDrift
 	tr.needsNewLink = rec.NeedsNewLink()
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
@@ -551,30 +575,30 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		tr.err = nil
 		tr.itemFailures = nil
 		tr.omittedItemFailures = 0
-		tr.canRetry = !rec.NeedsNewLink()
+		tr.canRetry = !shareStopped && !rec.NeedsNewLink()
 	case result.Outcome == engine.OutcomeCancelled:
 		tr.state = ReceiveTransferCancelled
 		tr.err = nil
 		tr.itemFailures = nil
 		tr.omittedItemFailures = 0
-		tr.canRetry = !rec.NeedsNewLink()
+		tr.canRetry = !shareStopped && !rec.NeedsNewLink()
 	case result.Outcome == engine.OutcomePaused:
 		tr.state = ReceiveTransferPaused
 		tr.err = receiveTerminalFailure(result)
-		tr.canRetry = rec.Retryable()
+		tr.canRetry = !shareStopped && rec.Retryable()
 	case result.Outcome == engine.OutcomePartial:
 		tr.state = ReceiveTransferPartial
 		tr.err = receiveTerminalFailure(result)
-		tr.canRetry = rec.Retryable()
+		tr.canRetry = !shareStopped && rec.Retryable()
 	default:
 		tr.state = ReceiveTransferFailed
 		tr.err = receiveTerminalFailure(result)
-		tr.canRetry = rec.Retryable() || (!tr.hasRetainedCheckpoint && !rec.NeedsNewLink())
+		tr.canRetry = !shareStopped && (rec.Retryable() || (!tr.hasRetainedCheckpoint && !rec.NeedsNewLink()))
 	}
 	a.scheduleRetainedRefreshLocked()
 	if pending := tr.restartOnSettle; pending != nil {
 		tr.restartOnSettle = nil
-		if !a.closing && tr.state != ReceiveTransferCompleted && !rec.NeedsNewLink() && tr.canRetry {
+		if !a.closing && tr.state != ReceiveTransferCompleted && !shareStopped && !rec.NeedsNewLink() && tr.canRetry {
 			a.restartReceiveTransferLocked(tr, pending.sessionID, pending.capability, pending.connectivity)
 		}
 	}
@@ -638,6 +662,9 @@ func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receive
 		rec := a.receiveSessions[input.SessionID]
 		if rec == nil || !rec.hasCapability {
 			return nil, link.Link{}, 0, errors.New("receive session not found")
+		}
+		if rec.state == ReceiveSessionStopped || a.isShareInstanceStoppedLocked(rec.shareInstance) {
+			return nil, link.Link{}, 0, requestError{code: "share_stopped", err: errors.New("share has ended")}
 		}
 		connectivity := rec.connectivity
 		if strings.TrimSpace(input.Connectivity) != "" {

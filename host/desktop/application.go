@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
@@ -133,24 +134,28 @@ type Application struct {
 	accountView       *AccountView
 	accountReloads    chan string
 	accountRequests   map[string][32]byte
-	receiveStage      *receiveSessionRecord
-	receiveSessions   map[string]*receiveSessionRecord
-	receiveSessionSeq uint64
-	receives          map[string]*receiveTransferRecord
-	retainedRoot      string
-	retainedScanSeq   uint64
-	retainedOps       []*retainedReceiveRecord
+	receiveStage          *receiveSessionRecord
+	receiveSessions       map[string]*receiveSessionRecord
+	receiveSessionSeq     uint64
+	receives              map[string]*receiveTransferRecord
+	stoppedShareInstances map[catalog.ShareInstance]struct{}
+	retainedRoot          string
+	retainedScanSeq       uint64
+	retainedOps           []*retainedReceiveRecord
 }
 
 func newApplication(sessionID string, deps dependencies) *Application {
 	a := &Application{
-		accountRequests: make(map[string][32]byte),
-		sessionID:       sessionID, operations: make(map[string]*operation), deps: deps,
-		subscribers:     make(map[*subscription]struct{}),
-		setup:           SetupView{State: "idle"},
-		setupRequests:   make(map[string]setupCommand),
-		receiveSessions: make(map[string]*receiveSessionRecord),
-		receives:        make(map[string]*receiveTransferRecord),
+		accountRequests:       make(map[string][32]byte),
+		sessionID:             sessionID,
+		operations:            make(map[string]*operation),
+		deps:                  deps,
+		subscribers:           make(map[*subscription]struct{}),
+		setup:                 SetupView{State: "idle"},
+		setupRequests:         make(map[string]setupCommand),
+		receiveSessions:       make(map[string]*receiveSessionRecord),
+		receives:              make(map[string]*receiveTransferRecord),
+		stoppedShareInstances: make(map[catalog.ShareInstance]struct{}),
 	}
 	a.preferences = (relayconfig.Config{}).Preferences(deps.defaultFrontend)
 	a.lifetime, a.cancelLifetime = context.WithCancel(context.Background())

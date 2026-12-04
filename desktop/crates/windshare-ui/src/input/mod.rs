@@ -2,6 +2,18 @@ mod editing;
 mod paint;
 mod purpose;
 
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod tests;
+
+fn sanitize_single_line(raw: String) -> String {
+    if raw.contains(['\r', '\n']) {
+        raw.replace(['\r', '\n'], " ")
+    } else {
+        raw
+    }
+}
+
 use crate::{INPUT_FONT_SIZE, INPUT_LINE_HEIGHT, Theme, Tone};
 use gpui::{
     App, Bounds, ClipboardItem, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
@@ -85,7 +97,9 @@ impl Input {
         &self.value
     }
     pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
-        self.value = value.into();
+        // Single-line inputs must never retain CR/LF control characters regardless of
+        // whether text arrived via keyboard paste (`replace`) or programmatic set.
+        self.value = sanitize_single_line(value.into());
         self.cursor = self.value.len();
         self.anchor = self.cursor;
         self.marked = None;

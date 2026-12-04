@@ -343,6 +343,25 @@ impl Desktop {
                     }
                 }));
         }
+        if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = badge {
+            let can_redownload = session.is_some_and(ReceiveSession::can_download);
+            let inline_origin = preview.inline;
+            let canonical_path = preview.canonical_path.clone();
+            return Button::new("preview-redownload", locale.text(Text::Redownload))
+                .icon(Icon::Refresh)
+                .style(ButtonStyle::Primary)
+                .compact()
+                .disabled(!can_redownload)
+                .on_press(cx.listener(move |this, (), window, cx| {
+                    if inline_origin {
+                        this.receive_ui.inline_transfer_op = Some(operation_id.clone());
+                        this.redownload_native_receive(&operation_id, cx);
+                        this.close_receive_preview_overlay_if_open(window, cx);
+                    } else {
+                        this.redownload_entry_transfer(&operation_id, &canonical_path, cx);
+                    }
+                }));
+        }
         let downloading = matches!(badge, Some(EntryTransferBadge::Downloading));
         let can_download = session.is_some_and(ReceiveSession::can_download) && !downloading;
         let session_id = preview.session_id.clone();

@@ -169,6 +169,7 @@ impl Desktop {
         let row_badge = transfer_badge.as_ref().map(|badge| match badge {
             EntryTransferBadge::Downloading => (Text::DownloadingBadge, Tone::Lavender),
             EntryTransferBadge::Paused { .. } => (Text::Paused, Tone::Neutral),
+            EntryTransferBadge::NeedsRedownload { .. } => (Text::RedownloadBadge, Tone::Peach),
             EntryTransferBadge::Downloaded { .. } => (Text::DownloadedBadge, Tone::Mint),
         });
 
@@ -365,6 +366,19 @@ impl Desktop {
                 .tooltip(locale.text(Text::Resume))
                 .on_press(cx.listener(move |this, (), _, cx| {
                     this.resume_entry_transfer(&resume_op, &resume_path, cx);
+                }));
+        }
+        if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = transfer_badge {
+            let redl_op = operation_id.clone();
+            let redl_path = entry.canonical_path.clone();
+            return Button::new(("rx-redownload-entry", index), "")
+                .icon(Icon::Refresh)
+                .style(ButtonStyle::Ghost)
+                .compact()
+                .disabled(!session.can_download())
+                .tooltip(locale.text(Text::Redownload))
+                .on_press(cx.listener(move |this, (), _, cx| {
+                    this.redownload_entry_transfer(&redl_op, &redl_path, cx);
                 }));
         }
         let entry_downloading = matches!(transfer_badge, Some(EntryTransferBadge::Downloading));

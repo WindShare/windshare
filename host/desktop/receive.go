@@ -636,6 +636,7 @@ func (a *Application) markReceiveSessionStoppedLocked(rec *receiveSessionRecord,
 	if stopErr != nil {
 		rec.err = engineFailure("share_stopped", stopErr)
 	}
+	a.markShareInstanceStoppedLocked(rec.shareInstance)
 }
 
 func (a *Application) receiveDiagnosticsSink() diagnostics.Sink {

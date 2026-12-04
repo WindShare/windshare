@@ -2,6 +2,10 @@ use super::Language;
 use std::fmt::Write as _;
 use windshare_host::Failure;
 
+#[cfg(test)]
+#[path = "engine_failure_tests.rs"]
+mod tests;
+
 const MIN_HUMAN_RETRY_AFTER_MS: i64 = 1_000;
 
 impl Language {
@@ -90,6 +94,18 @@ impl Language {
             }
             (Self::SimplifiedChinese, "receive_session_required") => {
                 Some("请先重新打开分享链接，再继续此下载。")
+            }
+            (Self::English, "receive_requires_attention") => Some(
+                "This unfinished download cannot be resumed. Choose Download again or discard its partial data.",
+            ),
+            (Self::SimplifiedChinese, "receive_requires_attention") => {
+                Some("该未完成下载无法继续续传，请点击「重新下载」或先清除未完成数据。")
+            }
+            (Self::English, "share_stopped") => {
+                Some("The sender stopped sharing. Ask for a new link.")
+            }
+            (Self::SimplifiedChinese, "share_stopped") => {
+                Some("分享者已停止分享，请向对方索取新链接。")
             }
             (Self::English, "discard_cleanup_pending") => Some(
                 "Some temporary files are still in use. Close apps using them and try clearing again.",
