@@ -2,15 +2,35 @@ package relayconfig
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/windshare/windshare/engine/relayprofile"
 )
+
+// A reader that fails (for example a directory passed as the import file) is
+// an unreadable source, not an invalid document.
+func TestDecodeKeepsReadFailuresDistinctFromInvalidConfiguration(t *testing.T) {
+	readFailure := errors.New("read failure")
+	for name, reader := range map[string]io.Reader{
+		"immediate":  iotest.ErrReader(readFailure),
+		"after data": io.MultiReader(strings.NewReader(`{"profiles":[`), iotest.ErrReader(readFailure)),
+	} {
+		_, err := Decode(reader)
+		if !errors.Is(err, readFailure) || errors.Is(err, ErrConfig) {
+			t.Fatalf("%s: read failure result=%v", name, err)
+		}
+		if _, ok := ValidationDiagnostic(err); ok {
+			t.Fatalf("%s: read failure produced a validation diagnostic", name)
+		}
+	}
+}
 
 func TestDecodeRejectsIncompleteAmbiguousAndOversizedConfiguration(t *testing.T) {
 	for _, input := range []string{
