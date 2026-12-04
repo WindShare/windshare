@@ -10,6 +10,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine"
@@ -109,6 +110,49 @@ func TestRelayAuthorizationTraceLevelsAndStartupFlushOrdering(t *testing.T) {
 	}
 	if len(authLevels) != 2 || authLevels[0] != "info" || authLevels[1] != "warn" {
 		t.Fatalf("relay_authorization trace levels = %v, want [info warn]", authLevels)
+	}
+}
+
+func TestReceiverSupersededRecoveryRecordsInfoTraceWithoutDefaultOutput(t *testing.T) {
+	var stderr bytes.Buffer
+	trace := newFakeUserTrace(diaglog.RunStatus{})
+	app := &App{
+		Stderr: &stderr,
+		terminalCapabilities: terminalcanvas.CapabilityProviderFunc(func() terminalcanvas.Capabilities {
+			return terminalcanvas.Capabilities{Interactive: true}
+		}),
+		openUserTrace: func(diaglog.Target, string, diaglog.RunOptions) (runTraceRecorder, error) {
+			return trace, nil
+		},
+	}
+	runtime, err := app.newCommandRuntime(commandGet, testExactTraceOptions("get.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayB := engine.RelayOrigin{Scheme: "wss", Host: "relay-b.example", Port: 443}
+	runtime.ObserveEngine(engine.Observation{Event: engine.RelayRecovery{
+		Origin:            relayB,
+		Attempt:           1,
+		State:             engine.RelayRecoverySuperseded,
+		ProtocolSessionID: [16]byte{7},
+	}})
+	runtime.Close()
+
+	if out := stderr.String(); out != "" {
+		t.Fatalf("default get stderr = %q, want empty for superseded handshake", out)
+	}
+	var got []diaglog.RunRecord
+	for _, record := range trace.recorded() {
+		if record.Event == "relay_recovering" {
+			got = append(got, record)
+		}
+	}
+	if len(got) != 1 || got[0].Level != "info" {
+		t.Fatalf("relay_recovering records = %+v, want 1 info record", got)
+	}
+	payload, ok := got[0].Payload.(diagnostics.Value)
+	if !ok || payload.Get("state").Text() != "superseded" || payload.Get("failure").Present() {
+		t.Fatalf("relay_recovering payload = %+v, want state=superseded without failure", got[0].Payload)
 	}
 }
 

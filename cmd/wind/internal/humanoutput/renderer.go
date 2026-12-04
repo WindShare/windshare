@@ -209,7 +209,7 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery, isShar
 		renderer.lastRecoveryAuth = 0
 	}
 	if !renderer.verbose {
-		if event.State == engine.RelayRecoveryStarted {
+		if event.State == engine.RelayRecoveryStarted || event.State == engine.RelayRecoverySuperseded {
 			return
 		}
 		// Before a receiver establishes any session, per-relay terminal failures

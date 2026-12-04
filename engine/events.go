@@ -104,10 +104,11 @@ const (
 type RelayRecoveryState string
 
 const (
-	RelayRecoveryStarted   RelayRecoveryState = "started"
-	RelayRecoverySucceeded RelayRecoveryState = "succeeded"
-	RelayRecoveryFailed    RelayRecoveryState = "failed"
-	RelayRecoveryWaiting   RelayRecoveryState = "waiting"
+	RelayRecoveryStarted    RelayRecoveryState = "started"
+	RelayRecoverySucceeded  RelayRecoveryState = "succeeded"
+	RelayRecoveryFailed     RelayRecoveryState = "failed"
+	RelayRecoveryWaiting    RelayRecoveryState = "waiting"
+	RelayRecoverySuperseded RelayRecoveryState = "superseded"
 )
 
 type RelayWaitReason string
@@ -613,12 +614,14 @@ func translateReceiverRecovery(value relayset.ReceiverRecoveryObservation) (Rela
 	case relayset.ReceiverRecoveryConnecting:
 		state = RelayRecoveryStarted
 	case relayset.ReceiverRecoveryConnected:
-		if value.Attempt == 1 {
+		if !value.Recovered {
 			return RelayRecovery{}, false
 		}
 		state = RelayRecoverySucceeded
 	case relayset.ReceiverRecoveryWaiting:
 		state = RelayRecoveryWaiting
+	case relayset.ReceiverRecoverySuperseded:
+		state = RelayRecoverySuperseded
 	case relayset.ReceiverRecoveryRetrying, relayset.ReceiverRecoveryTerminal:
 		state = RelayRecoveryFailed
 		f, _ := DescribeFailure(value.Err)
