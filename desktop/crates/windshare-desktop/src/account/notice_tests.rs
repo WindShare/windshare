@@ -30,7 +30,7 @@ fn share(state: ShareState) -> Share {
         name: "archive.tar".into(),
         contents: ShareContents::Selected(1),
         size: None,
-        age: ShareAge::JustNow,
+        age: ShareAge::JUST_NOW,
         tone: Tone::Mint,
         symbol: Icon::File,
         omissions: None,

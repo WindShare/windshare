@@ -3,6 +3,7 @@ pub use share::{ConfigurationRecovery, Share, ShareError, ShareSource, ShareStat
 
 use crate::localization::{Language, LanguageChoice, Text};
 use crate::sharing::{LinkKind, SharePublication};
+use std::time::{Duration, SystemTime};
 use windshare_ui::{Icon, Tone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,7 +181,7 @@ pub fn demo_shares() -> Vec<Share> {
             name: "品牌设计素材".into(),
             contents: ShareContents::Files(24),
             size: Some("128 MB".into()),
-            age: ShareAge::JustNow,
+            age: ShareAge::JUST_NOW,
             tone: Tone::Lavender,
             symbol: Icon::Folder,
             omissions: None,
@@ -195,7 +196,7 @@ pub fn demo_shares() -> Vec<Share> {
             name: "京都的周末".into(),
             contents: ShareContents::Photos(86),
             size: Some("1.4 GB".into()),
-            age: ShareAge::MinutesAgo(12),
+            age: ShareAge::Elapsed(Duration::from_mins(12)),
             tone: Tone::Peach,
             symbol: Icon::Image,
             omissions: None,
@@ -283,19 +284,23 @@ impl ShareContents {
 }
 #[derive(Clone, Copy)]
 pub enum ShareAge {
-    CreatedAt(std::time::SystemTime),
-    JustNow,
-    MinutesAgo(u32),
+    CreatedAt(SystemTime),
+    Elapsed(Duration),
     Yesterday,
 }
 impl ShareAge {
+    pub const JUST_NOW: Self = Self::Elapsed(Duration::ZERO);
+
     pub fn description(self, language: Language) -> String {
+        self.description_at(SystemTime::now(), language)
+    }
+
+    fn description_at(self, now: SystemTime, language: Language) -> String {
         match self {
-            Self::CreatedAt(at) => language.relative_age(at.elapsed().unwrap_or_default()),
-            Self::JustNow => language.text(Text::JustNow).to_owned(),
-            Self::MinutesAgo(minutes) => {
-                language.relative_age(std::time::Duration::from_mins(u64::from(minutes)))
+            Self::CreatedAt(at) => {
+                language.relative_age(now.duration_since(at).unwrap_or_default())
             }
+            Self::Elapsed(elapsed) => language.relative_age(elapsed),
             Self::Yesterday => language.text(Text::Yesterday).to_owned(),
         }
     }

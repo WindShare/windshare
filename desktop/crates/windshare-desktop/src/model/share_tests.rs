@@ -25,7 +25,7 @@ fn share_with(state: ShareState) -> Share {
         name: "release.tar.gz".into(),
         contents: ShareContents::Selected(1),
         size: Some("4.2 MiB".into()),
-        age: ShareAge::JustNow,
+        age: ShareAge::JUST_NOW,
         tone: Tone::Mint,
         symbol: Icon::File,
         omissions: None,
@@ -263,43 +263,48 @@ fn stopping_shares_present_as_ended_and_immediately_repeatable() {
 }
 
 #[test]
-fn share_age_description_delegates_created_and_minutes_variants() {
+fn share_age_description_delegates_created_and_elapsed_variants() {
     use std::time::{Duration, SystemTime};
 
-    assert_eq!(ShareAge::JustNow.description(Language::English), "just now");
+    let now = SystemTime::UNIX_EPOCH + Duration::from_hours(48);
+
+    assert_eq!(
+        ShareAge::JUST_NOW.description(Language::English),
+        "just now"
+    );
     assert_eq!(
         ShareAge::Yesterday.description(Language::SimplifiedChinese),
         "昨天"
     );
     assert_eq!(
-        ShareAge::MinutesAgo(0).description(Language::English),
+        ShareAge::Elapsed(Duration::ZERO).description(Language::English),
         "just now"
     );
     assert_eq!(
-        ShareAge::MinutesAgo(12).description(Language::English),
+        ShareAge::Elapsed(Duration::from_mins(12)).description(Language::English),
         "12 minutes ago"
     );
     assert_eq!(
-        ShareAge::MinutesAgo(60).description(Language::English),
+        ShareAge::Elapsed(Duration::from_hours(1)).description(Language::English),
         "1 hour ago"
     );
     assert_eq!(
-        ShareAge::MinutesAgo(24 * 60).description(Language::SimplifiedChinese),
+        ShareAge::Elapsed(Duration::from_hours(24)).description(Language::SimplifiedChinese),
         "1 天前"
     );
 
-    let future = SystemTime::now() + Duration::from_hours(1);
+    let future = now + Duration::from_hours(1);
     assert_eq!(
-        ShareAge::CreatedAt(future).description(Language::English),
+        ShareAge::CreatedAt(future).description_at(now, Language::English),
         "just now"
     );
-    let two_hours_ago = SystemTime::now() - Duration::from_mins(125);
+    let two_hours_ago = now - Duration::from_mins(125);
     assert_eq!(
-        ShareAge::CreatedAt(two_hours_ago).description(Language::English),
+        ShareAge::CreatedAt(two_hours_ago).description_at(now, Language::English),
         "2 hours ago"
     );
     assert_eq!(
-        ShareAge::CreatedAt(two_hours_ago).description(Language::SimplifiedChinese),
+        ShareAge::CreatedAt(two_hours_ago).description_at(now, Language::SimplifiedChinese),
         "2 小时前"
     );
 }
