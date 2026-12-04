@@ -28,7 +28,6 @@ import {
 import type { ConnectivityTraceSource } from './diagnostics'
 import {
   createPeerPathIdentity,
-  SessionSignalingRoute,
 } from './session-signaling'
 import {
   type PeerCandidatePublication,
@@ -145,8 +144,6 @@ interface InstalledPeer {
   readonly laneId: number
   readonly laneEpoch: number
   readonly peer: PeerChannel
-  readonly route: SessionSignalingRoute
-  routeCloseTask?: Promise<void>
   closeTask?: Promise<void>
   unsubscribePathRoute?: () => void
 }
@@ -176,6 +173,7 @@ export class ReceiverConnectivity {
   readonly #laneEpochs = new Map<number, number>()
   readonly #activations = new Map<number, ActiveConnectivity>()
   readonly #peerCleanupTasks = new Map<InstalledPeer, Promise<void>>()
+  readonly #signalingCleanupTasks = new Set<Promise<void>>()
   readonly #unsubscribeLaneChanges: () => void
   readonly #slots = new PeerSlotPool()
   readonly #peers = new PeerSet(this.#slots)
@@ -216,6 +214,7 @@ export class ReceiverConnectivity {
         tabAdmission: this.#peerRecoveryOptions.turnTabAdmission ?? browserTurnTabAdmission(),
         admissionReceiver: this.#peerRecoveryOptions.budget ?? this, turnGrant: grant,
         publish: candidate => this.#publishPeer(candidate, 'turn'),
+        trackSignalingCleanup: task => this.#trackSignalingCleanup(task),
         ...(this.#randomBytes === undefined ? {} : { randomBytes: this.#randomBytes }),
         ...(this.#connectivityTrace === undefined ? {} : { trace: this.#connectivityTrace }),
       }).createAttempt({ ...ordinal, protocolSessionId: this.#protocolSessionId, peerPathId: identity, purpose: 'turn-relay',
@@ -328,6 +327,7 @@ export class ReceiverConnectivity {
       this.#joinPeerCleanup(),
       this.#throughputTask, this.#turn.reset(),
     ])
+    await this.#joinPeerCleanup()
   }
 
   #activatePeerRecovery(): PeerRecoveryActivation | undefined {
@@ -367,6 +367,7 @@ export class ReceiverConnectivity {
       peerPathIdentity,
       clock,
       publish: (candidate) => this.#publishPeer(candidate),
+      trackSignalingCleanup: (task) => this.#trackSignalingCleanup(task),
       ...(this.#randomBytes === undefined ? {} : { randomBytes: this.#randomBytes }),
       ...(this.#connectivityTrace === undefined ? {} : { trace: this.#connectivityTrace }),
     })
@@ -520,12 +521,6 @@ export class ReceiverConnectivity {
     if (pathRoute !== expected || !this.#admit(candidate.laneId, candidate.laneEpoch, pathRoute)) return false
     const installed: InstalledPeer = { ...candidate }
     this.#installedPeers.set(encodeBase64Url(candidate.peerPathId.copyBytes()), installed)
-    // Signaling is no longer needed once the lane is authenticated and installed;
-    // retire the peer_offer operation promptly on both endpoints instead of
-    // leaving it open until the peer lane detaches.
-    installed.routeCloseTask = Promise.resolve()
-      .then(() => candidate.route.close())
-      .catch(() => undefined)
     const unsubscribe = candidate.peer.subscribePathRoute?.((nextRoute) => {
       if (nextRoute === pathRoute || this.#lifetime.signal.aborted) return
       // Route class is authenticated lane metadata. Retiring the old lane
@@ -587,7 +582,6 @@ export class ReceiverConnectivity {
       // Record retirement before transport cleanup can finish the receive stream.
       retirement ?? this.#session.retireLane(installed.laneId, installed.laneEpoch),
       Promise.resolve().then(() => installed.peer.close()),
-      installed.routeCloseTask ?? Promise.resolve().then(() => installed.route.close()),
     ]).then(() => {
       this.#peerCleanupTasks.delete(installed)
     })
@@ -596,9 +590,19 @@ export class ReceiverConnectivity {
     return closeTask
   }
 
+  #trackSignalingCleanup(task: Promise<void>): void {
+    const tracked = task.catch(() => undefined).finally(() => {
+      this.#signalingCleanupTasks.delete(tracked)
+    })
+    this.#signalingCleanupTasks.add(tracked)
+  }
+
   async #joinPeerCleanup(): Promise<void> {
-    while (this.#peerCleanupTasks.size > 0) {
-      await Promise.allSettled([...this.#peerCleanupTasks.values()])
+    while (this.#peerCleanupTasks.size > 0 || this.#signalingCleanupTasks.size > 0) {
+      await Promise.allSettled([
+        ...this.#peerCleanupTasks.values(),
+        ...this.#signalingCleanupTasks,
+      ])
     }
   }
 

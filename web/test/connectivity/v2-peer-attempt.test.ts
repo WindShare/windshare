@@ -68,6 +68,10 @@ class FakeSession {
   })
   readonly ids = new Set([1])
   isClosed = false
+  cancelCalls = 0
+  cancelGate: Promise<void> | undefined
+  cancelFailure: unknown
+  onCancelOperation: (() => void) | undefined
   grantGate: Promise<void> | undefined
   grantFailure: unknown
   adoptGate: Promise<void> | undefined
@@ -89,7 +93,12 @@ class FakeSession {
     }
   }
 
-  async cancelOperation(): Promise<void> {}
+  async cancelOperation(): Promise<void> {
+    this.cancelCalls += 1
+    this.onCancelOperation?.()
+    await this.cancelGate
+    if (this.cancelFailure !== undefined) throw this.cancelFailure
+  }
 
   async sendOperationMessage(): Promise<void> {}
 
@@ -223,7 +232,10 @@ class CountingPeer implements PeerChannel {
   }
 }
 
-function fixture(tabAdmission?: PeerTabAdmission) {
+function fixture(
+  tabAdmission?: PeerTabAdmission,
+  trackSignalingCleanup?: (task: Promise<void>) => void,
+) {
   const session = new FakeSession()
   const offers = new ControlledOffers()
   const clock = new ManualClock()
@@ -239,6 +251,7 @@ function fixture(tabAdmission?: PeerTabAdmission) {
     clock,
     randomBytes: (length) => new Uint8Array(length).fill(randomSeed++),
     publish,
+    ...(trackSignalingCleanup === undefined ? {} : { trackSignalingCleanup }),
     trace: { current: (event) => diagnostics.push(event) },
   })
   return { clock, diagnostics, executor, offers, publications, publish, session }
@@ -591,6 +604,64 @@ describe('browser peer attempt phase executor', () => {
     })
     expect(session.isClosed).toBe(false)
     expect(peer.closes).toBe(1)
+  })
+})
+
+describe('admitted peer signaling retirement', () => {
+  it('records admitted before retiring signaling non-blockingly and tracks shutdown cleanup', async () => {
+    const cleanupTasks: Promise<void>[] = []
+    const { diagnostics, executor, offers, publications, session } = fixture(
+      undefined,
+      (task) => cleanupTasks.push(task),
+    )
+    const cancelGate = deferred<void>()
+    let admittedRecordedBeforeCancel = false
+    session.cancelGate = cancelGate.promise
+    session.onCancelOperation = () => {
+      admittedRecordedBeforeCancel = diagnostics.some(
+        (event) => event.eventName === 'peer_attempt' && event.stage === 'admitted',
+      )
+    }
+
+    const peer = new CountingPeer()
+    const attempt = executor.createAttempt(attemptContext())
+    offers.opened.resolve(peer)
+
+    await expect(attempt.result).resolves.toEqual({
+      type: 'admitted',
+      lane: { laneId: 2, laneEpoch: 1 },
+    })
+    expect(admittedRecordedBeforeCancel).toBe(true)
+    expect(session.cancelCalls).toBe(1)
+    expect(publications).toHaveLength(1)
+    expect(Object.hasOwn(publications[0] as object, 'route')).toBe(false)
+    expect(cleanupTasks).toHaveLength(1)
+
+    let cleanupSettled = false
+    const joined = cleanupTasks[0]!.then(() => { cleanupSettled = true })
+    await turns()
+    expect(cleanupSettled).toBe(false)
+
+    cancelGate.resolve()
+    await joined
+    expect(cleanupSettled).toBe(true)
+  })
+
+  it('keeps admission successful if signaling retirement or cleanup tracking fails', async () => {
+    const { executor, offers, session } = fixture(undefined, () => {
+      throw new Error('synthetic cleanup tracker failure')
+    })
+    session.cancelFailure = new Error('synthetic cancel failure')
+    const peer = new CountingPeer()
+    const attempt = executor.createAttempt(attemptContext())
+    offers.opened.resolve(peer)
+
+    await expect(attempt.result).resolves.toEqual({
+      type: 'admitted',
+      lane: { laneId: 2, laneEpoch: 1 },
+    })
+    expect(session.cancelCalls).toBe(1)
+    expect(peer.closes).toBe(0)
   })
 })
 

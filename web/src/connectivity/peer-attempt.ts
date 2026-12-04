@@ -52,7 +52,6 @@ export interface PeerCandidatePublication {
   readonly peerPathId: PeerPathIdentity
   readonly attemptId: PeerAttemptIdentity
   readonly peer: PeerChannel
-  readonly route: SessionSignalingRoute
   readonly laneId: number
   readonly laneEpoch: number
 }
@@ -68,6 +67,7 @@ export interface BrowserPeerAttemptExecutorOptions {
   readonly peerPathIdentity: Uint8Array
   readonly clock: PeerRecoveryClock
   readonly publish: PeerCandidatePublisher
+  readonly trackSignalingCleanup?: (task: Promise<void>) => void
   readonly randomBytes?: (length: number) => Uint8Array
   readonly trace?: ConnectivityTraceSource
 }
@@ -129,6 +129,7 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
   readonly #peerPathIdentity: Uint8Array<ArrayBuffer>
   readonly #clock: PeerRecoveryClock
   readonly #publish: PeerCandidatePublisher
+  readonly #trackSignalingCleanup: ((task: Promise<void>) => void) | undefined
   readonly #randomBytes: ((length: number) => Uint8Array) | undefined
   readonly #trace: ConnectivityTraceSource | undefined
   readonly #tabAdmission: PeerTabAdmission
@@ -145,6 +146,7 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     this.#peerPathIdentity = options.peerPathIdentity.slice()
     this.#clock = options.clock
     this.#publish = options.publish
+    this.#trackSignalingCleanup = options.trackSignalingCleanup
     this.#randomBytes = options.randomBytes
     this.#trace = options.trace
     this.#tabAdmission = options.tabAdmission ?? browserPeerTabAdmission()
@@ -312,7 +314,6 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
         peerPathId: context.peerPathId,
         attemptId: createPeerAttemptIdentity(route.binding.attemptId),
         peer,
-        route,
         laneId: grant.laneId,
         laneEpoch: grant.laneEpoch,
       })
@@ -324,6 +325,7 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     }
     resources.peerOwner = { kind: 'published' }
     route.grantMilestone('admitted', grantOperationId, laneIdentity)
+    this.#retireAdmittedRoute(route)
     return completedPhase(laneIdentity, 'authenticated-admission')
   }
 
@@ -438,6 +440,22 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     result: PeerAttemptResult,
   ): void {
     if (route !== undefined && result.type === 'failed') route.failAttempt(result.failure)
+  }
+
+  #retireAdmittedRoute(route: SessionSignalingRoute): void {
+    // Signaling is no longer needed once the lane is admitted and traced;
+    // retire peer_offer without blocking attempt settlement or permit release.
+    let closeTask: Promise<void>
+    try {
+      closeTask = Promise.resolve(route.close()).catch(() => undefined)
+    } catch {
+      closeTask = Promise.resolve()
+    }
+    try {
+      this.#trackSignalingCleanup?.(closeTask)
+    } catch {
+      // Shutdown tracking cannot revoke an already-admitted lane.
+    }
   }
 
 }
