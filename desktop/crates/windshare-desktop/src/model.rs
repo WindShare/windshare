@@ -289,35 +289,17 @@ pub enum ShareAge {
     Yesterday,
 }
 impl ShareAge {
-    fn describe_elapsed(elapsed: std::time::Duration, language: Language) -> String {
-        let minutes = elapsed.as_secs() / 60;
-        let hours = minutes / 60;
-        let days = hours / 24;
-        let count = |units: u64| u32::try_from(units).unwrap_or(u32::MAX);
-        if minutes == 0 {
-            language.text(Text::JustNow).into()
-        } else if hours == 0 {
-            language.minutes_ago(count(minutes))
-        } else if days == 0 {
-            language.hours_ago(count(hours))
-        } else {
-            language.days_ago(count(days))
-        }
-    }
     pub fn description(self, language: Language) -> String {
         match self {
-            Self::CreatedAt(at) => {
-                Self::describe_elapsed(at.elapsed().unwrap_or_default(), language)
-            }
+            Self::CreatedAt(at) => language.relative_age(at.elapsed().unwrap_or_default()),
             Self::JustNow => language.text(Text::JustNow).to_owned(),
-            Self::MinutesAgo(minutes) => language.minutes_ago(minutes),
+            Self::MinutesAgo(minutes) => {
+                language.relative_age(std::time::Duration::from_mins(u64::from(minutes)))
+            }
             Self::Yesterday => language.text(Text::Yesterday).to_owned(),
         }
     }
 }
-#[cfg(test)]
-#[path = "model/age_tests.rs"]
-mod age_tests;
 #[derive(Clone, Copy)]
 pub enum TransferPeer {
     From(&'static str),

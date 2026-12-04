@@ -1,6 +1,6 @@
 use super::{Language, Text};
 use crate::model::ShareError;
-use std::{borrow::Cow, fmt::Write as _};
+use std::{borrow::Cow, fmt::Write as _, time::Duration};
 
 #[cfg(test)]
 #[path = "formatting_tests.rs"]
@@ -9,6 +9,7 @@ mod tests;
 const MAX_OMISSION_PREVIEW_ITEMS: usize = 2;
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
+const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 
 const fn is_unsafe_display_char(ch: char) -> bool {
     // Control chars, Unicode line/paragraph separators (U+2028..=U+2029), and
@@ -397,27 +398,23 @@ impl Language {
         }
     }
 
-    pub fn minutes_ago(self, minutes: u32) -> String {
-        match self {
-            Self::English => format!(
-                "{minutes} {} ago",
-                if minutes == 1 { "minute" } else { "minutes" }
-            ),
-            Self::SimplifiedChinese => format!("{minutes} 分钟前"),
+    pub fn relative_age(self, elapsed: Duration) -> String {
+        let seconds = elapsed.as_secs();
+        if seconds < SECONDS_PER_MINUTE {
+            self.text(Text::JustNow).to_owned()
+        } else if seconds < SECONDS_PER_HOUR {
+            self.format_ago(seconds / SECONDS_PER_MINUTE, "minute", "minutes", "分钟前")
+        } else if seconds < SECONDS_PER_DAY {
+            self.format_ago(seconds / SECONDS_PER_HOUR, "hour", "hours", "小时前")
+        } else {
+            self.format_ago(seconds / SECONDS_PER_DAY, "day", "days", "天前")
         }
     }
 
-    pub fn hours_ago(self, hours: u32) -> String {
+    fn format_ago(self, count: u64, singular: &str, plural: &str, chinese_suffix: &str) -> String {
         match self {
-            Self::English => format!("{hours} {} ago", if hours == 1 { "hour" } else { "hours" }),
-            Self::SimplifiedChinese => format!("{hours} 小时前"),
-        }
-    }
-
-    pub fn days_ago(self, days: u32) -> String {
-        match self {
-            Self::English => format!("{days} {} ago", if days == 1 { "day" } else { "days" }),
-            Self::SimplifiedChinese => format!("{days} 天前"),
+            Self::English => format!("{count} {} ago", if count == 1 { singular } else { plural }),
+            Self::SimplifiedChinese => format!("{count} {chinese_suffix}"),
         }
     }
 

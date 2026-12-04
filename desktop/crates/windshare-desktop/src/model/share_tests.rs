@@ -261,3 +261,45 @@ fn stopping_shares_present_as_ended_and_immediately_repeatable() {
     assert!(!preparing.finished());
     assert!(preparing.has_link_stage());
 }
+
+#[test]
+fn share_age_description_delegates_created_and_minutes_variants() {
+    use std::time::{Duration, SystemTime};
+
+    assert_eq!(ShareAge::JustNow.description(Language::English), "just now");
+    assert_eq!(
+        ShareAge::Yesterday.description(Language::SimplifiedChinese),
+        "昨天"
+    );
+    assert_eq!(
+        ShareAge::MinutesAgo(0).description(Language::English),
+        "just now"
+    );
+    assert_eq!(
+        ShareAge::MinutesAgo(12).description(Language::English),
+        "12 minutes ago"
+    );
+    assert_eq!(
+        ShareAge::MinutesAgo(60).description(Language::English),
+        "1 hour ago"
+    );
+    assert_eq!(
+        ShareAge::MinutesAgo(24 * 60).description(Language::SimplifiedChinese),
+        "1 天前"
+    );
+
+    let future = SystemTime::now() + Duration::from_hours(1);
+    assert_eq!(
+        ShareAge::CreatedAt(future).description(Language::English),
+        "just now"
+    );
+    let two_hours_ago = SystemTime::now() - Duration::from_mins(125);
+    assert_eq!(
+        ShareAge::CreatedAt(two_hours_ago).description(Language::English),
+        "2 hours ago"
+    );
+    assert_eq!(
+        ShareAge::CreatedAt(two_hours_ago).description(Language::SimplifiedChinese),
+        "2 小时前"
+    );
+}
