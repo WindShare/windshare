@@ -413,6 +413,10 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 	run("share", share.SourceOmissionsObserved{Summary: catalog.SourceOmissions{Count: 1, Samples: []catalog.SourceOmission{{Reason: catalog.SourceOmissionSymbolicLink}}}})
 	run("receive", receive.RelayConnected{Endpoint: endpoint})
 	run("receive", receive.RecoveryObserved{Value: relayset.ReceiverRecoveryObservation{
+		Endpoint: "https://relay.example:8443", Attempt: 1, Phase: relayset.ReceiverRecoverySuperseded,
+		ProtocolSessionID: [16]byte{2},
+	}})
+	run("receive", receive.RecoveryObserved{Value: relayset.ReceiverRecoveryObservation{
 		Endpoint: "https://relay.example:8443", Attempt: 2, Phase: relayset.ReceiverRecoveryRetrying,
 		Err: errors.New("down"), ProtocolSessionID: [16]byte{2},
 	}})
@@ -424,8 +428,18 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 		Value: transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 	})
 
-	if len(emitted) != 14 {
-		t.Fatalf("emitted=%d, want 14", len(emitted))
+	if len(emitted) != 15 {
+		t.Fatalf("emitted=%d, want 15", len(emitted))
+	}
+	superseded, ok := emitted[9].(RelayRecovery)
+	if !ok || superseded.State != RelayRecoverySuperseded || superseded.Attempt != 1 || superseded.Failure != nil || superseded.Terminal || superseded.ProtocolSessionID != ([16]byte{2}) {
+		t.Fatalf("emitted[9] = %#v, want non-failure RelayRecoverySuperseded correlated to session", emitted[9])
+	}
+	if rec := superseded.DiagnosticRecord(); rec.Name() != "relay_recovering" ||
+		rec.Payload().Get("state").Text() != "superseded" ||
+		rec.Payload().Get("failure").Present() ||
+		!rec.Correlation().Get("protocol_session_id").Present() {
+		t.Fatalf("superseded diagnostic = %+v, want state=superseded without failure and with protocol_session_id", rec)
 	}
 	authWaiting, ok := emitted[1].(RelayAuthorization)
 	if !ok || authWaiting.State != serviceauthority.AdmissionPendingAttribution || authWaiting.Terminal || authWaiting.Failure != nil {

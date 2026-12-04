@@ -43,6 +43,11 @@ func (failure *ReceiverJoinFailure) RetryEndpoints() []string {
 	return append([]string(nil), failure.retryEndpoints...)
 }
 
+// errInitialHandshakeSuperseded reports that another relay published the
+// session while this endpoint was racing its initial handshake. The endpoint
+// itself is healthy and transitions to demand-driven lane attachment.
+var errInitialHandshakeSuperseded = errors.New("initial relay handshake superseded")
+
 func receiverEndpointRetryable(err error) bool {
 	if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok {
 		if code, ok := boundary.Fault().SessionCode(); ok && code == transferfault.SessionProtocol {
@@ -103,6 +108,8 @@ type ReceiverConfig struct {
 type Receiver struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
+	initialCtx       context.Context
+	cancelInitial    context.CancelCauseFunc
 	config           ReceiverConfig
 	shareID          v2.ShareID
 	mu               sync.Mutex
@@ -166,7 +173,17 @@ func NewReceiver(ctx context.Context, config ReceiverConfig) (*Receiver, error) 
 		return nil, err
 	}
 	lifetime, cancel := context.WithCancel(ctx)
-	receiver := &Receiver{ctx: lifetime, cancel: cancel, config: config, shareID: share, remaining: len(eligible), ready: make(chan struct{})}
+	initialCtx, cancelInitial := context.WithCancelCause(lifetime)
+	receiver := &Receiver{
+		ctx:           lifetime,
+		cancel:        cancel,
+		initialCtx:    initialCtx,
+		cancelInitial: cancelInitial,
+		config:        config,
+		shareID:       share,
+		remaining:     len(eligible),
+		ready:         make(chan struct{}),
+	}
 	receiver.candidates = append([]string(nil), candidates...)
 	receiver.incomplete = config.ResolveEndpoints != nil || config.incompleteCandidates
 	if config.ResolveEndpoints != nil {
@@ -210,6 +227,9 @@ func (receiver *Receiver) Close() {
 		return
 	}
 	receiver.closeOnce.Do(func() {
+		if receiver.cancelInitial != nil {
+			receiver.cancelInitial(nil)
+		}
 		receiver.cancel()
 		receiver.mu.Lock()
 		runtime := receiver.runtime
@@ -245,14 +265,15 @@ func (receiver *Receiver) run(url string) {
 	var lane admittedLane
 	recovery := receiver.config.recovery
 	started := receiver.config.Clock.Now()
-	for failures := uint32(0); receiver.attemptError(receiver.ctx) == nil; failures++ {
+	for failures := uint32(0); receiver.attemptError(receiver.ctx) == nil; {
 		if !initial {
 			if err := receiver.waitForDemand(receiver.ctx); err != nil {
 				return
 			}
 		}
 		attempt, connection, err := receiver.tryEndpoint(url, &lane)
-		if !receiverEndpointRetryable(err) {
+		superseded := errors.Is(err, errInitialHandshakeSuperseded)
+		if !superseded && !receiverEndpointRetryable(err) {
 			// Publish the terminal reason before ready releases the join owner,
 			// whose cleanup may cancel this worker immediately.
 			recovery.observe(url, attempt, ReceiverRecoveryTerminal, 0, receiver.current(), err)
@@ -262,42 +283,63 @@ func (receiver *Receiver) run(url string) {
 			initial = false
 		}
 		if err == nil {
-			recovery.observe(url, attempt, ReceiverRecoveryConnected, 0, receiver.current(), nil)
-			receiver.waitLane(lane)
-			err = retiredLaneError(connection)
-			recovery.recordFailure(url, err)
-			if !receiverEndpointRetryable(err) {
-				recovery.observe(url, attempt, ReceiverRecoveryTerminal, 0, receiver.current(), err)
-			}
+			err = receiver.serveConnectedLane(url, attempt, connection, lane)
 			started = receiver.config.Clock.Now()
 			failures = 0
 		}
 		if connection != nil {
 			_ = connection.Close()
 		}
-		// Initial failure is coordinated by the share's first-join owner. Once
-		// another relay wins, this endpoint can attach without replacing it.
-		select {
-		case <-receiver.ctx.Done():
+		runtime := receiver.waitForReadyRuntime()
+		if runtime == nil {
 			return
-		case <-receiver.ready:
 		}
-		runtime := receiver.current()
-		if receiver.ctx.Err() != nil {
-			return
+		if superseded {
+			// Losing the initial race is not a failure of this route: close the
+			// attempt as superseded, leave failure backoff unpoisoned, and wait
+			// for transfer demand before attaching a secondary lane.
+			recovery.observe(url, attempt, ReceiverRecoverySuperseded, 0, runtime, nil)
+			started = receiver.config.Clock.Now()
+			failures = 0
+			continue
 		}
 		if !receiverEndpointRetryable(err) {
 			return
 		}
-		if runtimeEnding(runtime) {
-			return
-		}
 		delay, phase := recovery.localRetryDelay(started, failures, err)
 		delay = recovery.scheduleEndpointRetry(url, phase, delay, runtime, err)
+		failures++
 		if err := receiver.config.Clock.Wait(receiver.ctx, delay); err != nil {
 			return
 		}
 	}
+}
+
+func (receiver *Receiver) serveConnectedLane(url string, attempt uint32, connection ReceiverConnection, lane admittedLane) error {
+	recovery := receiver.config.recovery
+	recovery.observe(url, attempt, ReceiverRecoveryConnected, 0, receiver.current(), nil)
+	receiver.waitLane(lane)
+	err := retiredLaneError(connection)
+	recovery.recordFailure(url, err)
+	if !receiverEndpointRetryable(err) {
+		recovery.observe(url, attempt, ReceiverRecoveryTerminal, 0, receiver.current(), err)
+	}
+	return err
+}
+
+// Initial failure is coordinated by the share's first-join owner. Once another
+// relay publishes a usable runtime, siblings can attach without replacing it.
+func (receiver *Receiver) waitForReadyRuntime() *receiversession.Runtime {
+	select {
+	case <-receiver.ctx.Done():
+		return nil
+	case <-receiver.ready:
+	}
+	runtime := receiver.current()
+	if receiver.ctx.Err() != nil || runtimeEnding(runtime) {
+		return nil
+	}
+	return runtime
 }
 
 func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (uint32, ReceiverConnection, error) {
@@ -314,7 +356,9 @@ func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (uint32, R
 	ctx, cancel := recovery.options.TimeoutContext(receiver.ctx, receiverAttemptTimeout)
 	connection, err := receiver.connectAttempt(ctx, url, lane)
 	cancel()
-	recovery.recordFailure(url, err)
+	if !errors.Is(err, errInitialHandshakeSuperseded) {
+		recovery.recordFailure(url, err)
+	}
 	return attempt, connection, err
 }
 
@@ -424,11 +468,39 @@ func (receiver *Receiver) dial(ctx context.Context, url string) (ReceiverConnect
 	return receiver.config.Dial(ctx, relayv2.ReceiverConfig{RelayBaseURL: url, ShareID: receiver.shareID, Dial: receiver.config.DialOptions})
 }
 
+func (receiver *Receiver) initialRaceWon(ctx context.Context) bool {
+	return receiver.initialCtx != nil &&
+		errors.Is(context.Cause(receiver.initialCtx), errInitialHandshakeSuperseded) &&
+		ctx.Err() == nil && receiver.ctx.Err() == nil &&
+		receiver.current() != nil
+}
+
+func (receiver *Receiver) initialHandshakeContext(ctx context.Context) (context.Context, func()) {
+	if receiver.initialCtx == nil {
+		return ctx, func() {}
+	}
+	handshakeCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(receiver.initialCtx, cancel)
+	return handshakeCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (receiver *Receiver) connectInitial(ctx context.Context, prepared *liveshare.PreparedReceiver, connection ReceiverConnection, lane *admittedLane) error {
+	if receiver.initialRaceWon(ctx) {
+		prepared.Close()
+		return errInitialHandshakeSuperseded
+	}
 	channel := connection.Channel()
-	candidate, connectErr := prepared.Connect(ctx, channel, transferlanes.RouteRelay)
+	handshakeCtx, stopHandshake := receiver.initialHandshakeContext(ctx)
+	candidate, connectErr := prepared.Connect(handshakeCtx, channel, transferlanes.RouteRelay)
+	stopHandshake()
 	if connectErr != nil {
 		prepared.Close()
+		if receiver.initialRaceWon(ctx) && errors.Is(connectErr, context.Canceled) {
+			return errInitialHandshakeSuperseded
+		}
 		return framechannel.ClassifyDeadline(channel, connectErr)
 	}
 	if err := receiver.publishInitial(ctx, candidate, prepared, connection, lane); err != nil {
@@ -443,6 +515,14 @@ func (receiver *Receiver) connectInitial(ctx context.Context, prepared *liveshar
 }
 
 func (receiver *Receiver) publishInitial(ctx context.Context, candidate *receiversession.Runtime, prepared *liveshare.PreparedReceiver, connection ReceiverConnection, lane *admittedLane) error {
+	published := false
+	defer func() {
+		// Cancel sibling initial handshakes after releasing publication locks so
+		// losing endpoints abort promptly without waiting for a wasted round-trip.
+		if published && receiver.cancelInitial != nil {
+			receiver.cancelInitial(errInitialHandshakeSuperseded)
+		}
+	}()
 	// An authenticated contradiction can race a still-running handshake. Hold
 	// identity authority through publication so rejection either prevents this
 	// generation or observes and terminates the published runtime.
@@ -463,7 +543,7 @@ func (receiver *Receiver) publishInitial(ctx context.Context, candidate *receive
 	if receiver.runtime != nil {
 		// A completed loser owns a distinct transcript. Its channel cannot be
 		// reassigned to the winner, so the endpoint redials before attachment.
-		return errors.New("initial relay handshake superseded")
+		return errInitialHandshakeSuperseded
 	}
 	var identity session.LaneIdentity
 	identity.ID, identity.Epoch = candidate.LaneIdentity()
@@ -481,6 +561,7 @@ func (receiver *Receiver) publishInitial(ctx context.Context, candidate *receive
 	lane.done = done
 	receiver.failure = nil
 	close(receiver.ready)
+	published = true
 	return nil
 }
 func (receiver *Receiver) finishInitial(url string, err error) {

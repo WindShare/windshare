@@ -43,6 +43,7 @@ const (
 	ReceiverRecoveryRetrying   ReceiverRecoveryPhase = "retrying"
 	ReceiverRecoveryWaiting    ReceiverRecoveryPhase = "waiting"
 	ReceiverRecoveryConnected  ReceiverRecoveryPhase = "connected"
+	ReceiverRecoverySuperseded ReceiverRecoveryPhase = "superseded"
 	ReceiverRecoveryTerminal   ReceiverRecoveryPhase = "terminal"
 )
 
