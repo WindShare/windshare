@@ -263,20 +263,50 @@ impl Desktop {
 
     pub fn statusbar(&self, theme: Theme, cx: &Context<Self>) -> Div {
         let locale = language(cx);
+        let active_receives = self.active_receive_summary(cx);
         row()
             .h(px(STATUSBAR_HEIGHT))
             .flex_shrink_0()
+            .justify_between()
             .px(px(28.))
-            .gap(px(8.))
-            .child(theme.dot(if self.runtime.is_preview() {
-                Tone::Peach
-            } else {
-                Tone::Mint
-            }))
+            .gap(px(12.))
             .child(
-                theme
-                    .label(locale.text(self.runtime.status(cx)), 12.)
-                    .text_color(theme.muted_text()),
+                row()
+                    .gap(px(8.))
+                    .child(theme.dot(if self.runtime.is_preview() {
+                        Tone::Peach
+                    } else {
+                        Tone::Mint
+                    }))
+                    .child(
+                        theme
+                            .label(locale.text(self.runtime.status(cx)), 12.)
+                            .text_color(theme.muted_text()),
+                    ),
             )
+            .when_some(active_receives, |el, summary| {
+                let label = locale.receiving_statusbar(summary.count, summary.bytes_per_second);
+                el.child(
+                    row()
+                        .id("statusbar-active-receives")
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .gap(px(6.))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.inset()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch(Action::Navigate(Page::Transfers), window, cx);
+                        }))
+                        .child(theme.dot(Tone::Lavender))
+                        .child(
+                            theme
+                                .label(label, 12.)
+                                .text_color(Tone::Lavender.text(theme)),
+                        ),
+                )
+            })
     }
 }

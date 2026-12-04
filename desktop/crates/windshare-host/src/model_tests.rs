@@ -940,3 +940,117 @@ fn receive_progress_waits_for_complete_discovery_and_excludes_external_running()
     assert!(model.receives[0].is_active());
     assert!(!model.receives[1].is_active());
 }
+
+#[test]
+fn receive_recovery_intent_and_reveal_eligibility() {
+    use crate::{ReceiveItemFailure, ReceiveRecoveryIntent};
+
+    let snap: Snapshot = serde_json::from_value(serde_json::json!({
+        "session_id": "sess-1",
+        "revision": 1,
+        "shares": [],
+        "receives": [
+            {
+                "operation_id": "rx-conflict-failed",
+                "name": "doc.pdf",
+                "kind": "file",
+                "destination_root": "C:/Downloads",
+                "state": "failed",
+                "can_resume": true,
+                "can_redownload": true,
+                "error": {
+                    "code": "receive_failed",
+                    "engine_code": "checkpoint_revision_conflict",
+                    "message": "conflict"
+                }
+            },
+            {
+                "operation_id": "rx-conflict-partial",
+                "name": "folder",
+                "kind": "directory",
+                "destination_root": "C:/Downloads",
+                "state": "partial",
+                "published_files": 3,
+                "can_resume": true,
+                "can_redownload": true,
+                "item_failures": [{ "path": "a.txt", "kind": "revision-conflict" }]
+            },
+            {
+                "operation_id": "rx-drift-partial",
+                "name": "photos",
+                "kind": "directory",
+                "destination_root": "C:/Downloads",
+                "state": "partial",
+                "published_files": 2,
+                "has_source_drift": true,
+                "can_resume": true,
+                "can_redownload": true
+            },
+            {
+                "operation_id": "rx-paused-folder",
+                "name": "archive",
+                "kind": "directory",
+                "destination_root": "C:/Downloads",
+                "state": "paused",
+                "published_files": 4,
+                "can_resume": true,
+                "can_redownload": true
+            },
+            {
+                "operation_id": "rx-paused-single",
+                "name": "big.iso",
+                "kind": "file",
+                "destination_root": "C:/Downloads",
+                "state": "paused",
+                "published_files": 0,
+                "needs_link": true
+            },
+            {
+                "operation_id": "rx-done",
+                "name": "done.zip",
+                "kind": "file",
+                "destination_root": "C:/Downloads",
+                "state": "completed",
+                "published_files": 1,
+                "can_dismiss": true
+            }
+        ]
+    }))
+    .unwrap();
+
+    let mut model = Model::default();
+    model.reconcile(snap);
+    let r = &model.receives;
+    assert_eq!(r[0].recovery_intent(), ReceiveRecoveryIntent::Redownload);
+    assert!(!r[0].can_reveal_output());
+
+    assert_eq!(
+        r[1].recovery_intent(),
+        ReceiveRecoveryIntent::RedownloadOrRetry
+    );
+    assert_eq!(
+        r[1].item_failures,
+        vec![ReceiveItemFailure {
+            path: "a.txt".into(),
+            kind: "revision-conflict".into(),
+        }]
+    );
+    assert!(r[1].can_reveal_output());
+
+    assert_eq!(
+        r[2].recovery_intent(),
+        ReceiveRecoveryIntent::RetryOrRedownload
+    );
+    assert!(r[2].has_details());
+    assert!(r[2].can_reveal_output());
+
+    assert_eq!(r[3].recovery_intent(), ReceiveRecoveryIntent::Resume);
+    assert!(r[3].can_reveal_output());
+
+    assert_eq!(r[4].recovery_intent(), ReceiveRecoveryIntent::OpenLink);
+    assert!(!r[4].can_reveal_output());
+
+    assert_eq!(r[5].recovery_intent(), ReceiveRecoveryIntent::None);
+    assert!(r[5].can_reveal_output());
+    assert!(r[5].is_clearable_completed());
+}

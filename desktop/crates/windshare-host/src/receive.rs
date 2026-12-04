@@ -153,6 +153,10 @@ impl Controller {
         })
     }
 
+    pub fn receive_clear_completed(&self) -> bool {
+        self.command(Command::ReceiveClearCompleted)
+    }
+
     pub fn receive_refresh_retained(&self, destination: String) -> bool {
         let wire = ReceiveWireInput {
             destination,

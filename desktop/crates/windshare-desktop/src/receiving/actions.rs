@@ -1,4 +1,4 @@
-use super::preview_model::file_preview_capability;
+use super::{preview_model::file_preview_capability, state::PendingResumeTarget};
 use crate::{
     desktop::Desktop,
     live::Runtime,
@@ -71,6 +71,25 @@ impl Desktop {
                 store.receive_close_session(cx);
             });
         }
+    }
+
+    pub fn open_receive_for_resume(
+        &mut self,
+        target: PendingResumeTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        tracing::info!(
+            event = "desktop.receive_guided_resume_started",
+            session = std::process::id(),
+            operation_id = %target.operation_id,
+        );
+        self.navigate(Page::Receive, window, cx);
+        if !self.runtime.is_preview() {
+            self.reset_native_receive(window, cx);
+            self.receive_ui.set_pending_resume(target);
+        }
+        cx.notify();
     }
 
     pub fn reset_native_receive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -157,6 +176,32 @@ impl Desktop {
         {
             let key_focus = self.receive_ui.key_input.read(cx).focus_handle(cx);
             window.focus(&key_focus, cx);
+        }
+
+        // Clear guided resume context once its target is gone, active, or completed,
+        // and focus the resume action once when the matching share connects.
+        if let Some(target) = self.receive_ui.pending_resume.clone() {
+            let still_waiting = current.receives.iter().any(|transfer| {
+                transfer.operation_id == target.operation_id
+                    && !transfer.is_active()
+                    && transfer.state != windshare_host::ReceiveTransferState::Completed
+            });
+            if !still_waiting {
+                self.receive_ui.clear_pending_resume();
+            } else if self.page == Page::Receive
+                && let Some(session) = curr_session
+                && session.state == ReceiveSessionState::Connected
+                && !target.share_instance.is_empty()
+                && session.share_instance == target.share_instance
+                && current.receives.iter().any(|transfer| {
+                    transfer.operation_id == target.operation_id && transfer.can_resume
+                })
+                && self
+                    .receive_ui
+                    .mark_pending_resume_focused(&session.session_id)
+            {
+                window.focus(&self.receive_ui.resume_focus, cx);
+            }
         }
     }
 
@@ -324,6 +369,7 @@ impl Desktop {
         inline: bool,
         cx: &mut Context<Self>,
     ) {
+        self.receive_ui.clear_pending_resume_for(operation_id);
         self.resume_native_receive(operation_id, cx);
         if inline {
             self.receive_ui.inline_transfer_op = Some(operation_id.to_owned());
@@ -393,7 +439,8 @@ impl Desktop {
         }
     }
 
-    pub fn resume_native_receive(&self, operation_id: &str, cx: &mut Context<Self>) {
+    pub fn resume_native_receive(&mut self, operation_id: &str, cx: &mut Context<Self>) {
+        self.receive_ui.clear_pending_resume_for(operation_id);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| store.receive_resume(operation_id, cx));
@@ -408,7 +455,7 @@ impl Desktop {
     }
 
     pub fn confirm_discard_native_receive(
-        &self,
+        &mut self,
         operation_id: &str,
         has_saved_data: bool,
         window: &mut Window,
@@ -440,7 +487,8 @@ impl Desktop {
         .detach();
     }
 
-    pub fn discard_native_receive(&self, operation_id: &str, cx: &mut Context<Self>) {
+    pub fn discard_native_receive(&mut self, operation_id: &str, cx: &mut Context<Self>) {
+        self.receive_ui.clear_pending_resume_for(operation_id);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| store.receive_discard(operation_id, cx));
@@ -451,6 +499,13 @@ impl Desktop {
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| store.receive_dismiss(operation_id, cx));
+        }
+    }
+
+    pub fn clear_completed_native_receives(&self, cx: &mut Context<Self>) {
+        if let Runtime::Native(session) = &self.runtime {
+            let host = session.host.clone();
+            host.update(cx, crate::live::HostStore::receive_clear_completed);
         }
     }
 

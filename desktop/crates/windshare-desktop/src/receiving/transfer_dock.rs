@@ -6,7 +6,8 @@ use crate::{
 };
 use gpui::{Div, FontWeight, prelude::*, px};
 use windshare_host::{
-    Model, ReceiveSession, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    Model, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
 };
 use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row};
 
@@ -33,6 +34,36 @@ const fn dock_priority(transfer: &ReceiveTransfer) -> u8 {
     } else {
         3
     }
+}
+
+pub(super) fn matching_resumable_transfers<'a>(
+    model: &'a Model,
+    session: &ReceiveSession,
+    preferred_op_id: Option<&str>,
+    is_excluded: impl Fn(&str) -> bool,
+) -> Vec<&'a ReceiveTransfer> {
+    if session.share_instance.is_empty() {
+        return Vec::new();
+    }
+    let mut matched: Vec<&'a ReceiveTransfer> = model
+        .receives
+        .iter()
+        .filter(|transfer| {
+            !transfer.is_active()
+                && transfer.can_resume
+                && transfer.share_instance == session.share_instance
+                && !is_excluded(&transfer.operation_id)
+        })
+        .collect();
+    matched.sort_by(|left, right| {
+        let left_pref = preferred_op_id == Some(left.operation_id.as_str());
+        let right_pref = preferred_op_id == Some(right.operation_id.as_str());
+        right_pref
+            .cmp(&left_pref)
+            .then_with(|| right.completed_bytes.cmp(&left.completed_bytes))
+            .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
+    });
+    matched
 }
 
 pub(super) fn select_share_transfer_dock<'a>(
@@ -182,69 +213,41 @@ impl Desktop {
         let op_id = transfer.operation_id.clone();
         let mut actions = row().gap(px(4.)).flex_shrink_0();
 
-        if transfer.state == ReceiveTransferState::Completed {
+        if transfer.can_reveal_output() {
             let target = transfer.reveal_target().to_owned();
-            actions = actions.child(
+            let button = if transfer.state == ReceiveTransferState::Completed {
                 Button::new("dock-open-folder", locale.text(Text::OpenFolder))
                     .icon(Icon::Folder)
                     .style(ButtonStyle::Secondary)
                     .compact()
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.reveal_received_path(&target, cx);
-                    })),
-            );
-        }
-        if transfer.can_pause {
-            let pause_id = op_id.clone();
-            actions = actions.child(
-                Button::new("dock-pause", "")
-                    .icon(Icon::Pause)
-                    .style(ButtonStyle::Ghost)
-                    .compact()
-                    .tooltip(locale.text(Text::PauseTransfer))
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.pause_native_receive(&pause_id, cx);
-                    })),
-            );
-        } else if transfer.state == ReceiveTransferState::Pausing {
-            actions = actions.child(
-                Button::new("dock-pausing", "")
-                    .icon(Icon::Pause)
-                    .style(ButtonStyle::Ghost)
-                    .compact()
-                    .disabled(true)
-                    .tooltip(locale.text(Text::Pausing)),
-            );
-        }
-        if transfer.can_resume {
-            let resume_id = op_id.clone();
-            let label = if transfer.state == ReceiveTransferState::Paused {
-                Text::Resume
             } else {
-                Text::Retry
+                Button::new("dock-open-folder", "")
+                    .icon(Icon::Folder)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .tooltip(locale.text(Text::OpenFolder))
+            };
+            actions = actions.child(button.on_press(cx.listener(move |this, (), _, cx| {
+                this.reveal_received_path(&target, cx);
+            })));
+        }
+        actions = Self::append_dock_pause_and_recovery(actions, transfer, cx);
+        if transfer.can_discard {
+            let discard_id = op_id.clone();
+            let has_saved = transfer.has_saved_partial_data();
+            let tip = if transfer.attention == "cleanup_pending" {
+                Text::RetryCleanup
+            } else {
+                Text::DiscardPartial
             };
             actions = actions.child(
-                Button::new("dock-resume", locale.text(label))
-                    .icon(Icon::Play)
-                    .style(if transfer.state == ReceiveTransferState::Paused {
-                        ButtonStyle::Secondary
-                    } else {
-                        ButtonStyle::Primary
-                    })
+                Button::new("dock-discard", "")
+                    .icon(Icon::Trash)
+                    .style(ButtonStyle::Ghost)
                     .compact()
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.resume_native_receive(&resume_id, cx);
-                    })),
-            );
-        } else if transfer.can_redownload {
-            let redl_id = op_id.clone();
-            actions = actions.child(
-                Button::new("dock-redownload", locale.text(Text::Redownload))
-                    .icon(Icon::Refresh)
-                    .style(ButtonStyle::Secondary)
-                    .compact()
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.redownload_native_receive(&redl_id, cx);
+                    .tooltip(locale.text(tip))
+                    .on_press(cx.listener(move |this, (), window, cx| {
+                        this.confirm_discard_native_receive(&discard_id, has_saved, window, cx);
                     })),
             );
         }
@@ -287,6 +290,120 @@ impl Desktop {
                         cx.notify();
                     })),
             );
+        }
+        actions
+    }
+
+    fn append_dock_pause_and_recovery(
+        mut actions: Div,
+        transfer: &ReceiveTransfer,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let op_id = transfer.operation_id.clone();
+        if transfer.can_pause {
+            let pause_id = op_id.clone();
+            actions = actions.child(
+                Button::new("dock-pause", "")
+                    .icon(Icon::Pause)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .tooltip(locale.text(Text::PauseTransfer))
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.pause_native_receive(&pause_id, cx);
+                    })),
+            );
+        } else if transfer.state == ReceiveTransferState::Pausing {
+            actions = actions.child(
+                Button::new("dock-pausing", "")
+                    .icon(Icon::Pause)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .disabled(true)
+                    .tooltip(locale.text(Text::Pausing)),
+            );
+        }
+        match transfer.recovery_intent() {
+            ReceiveRecoveryIntent::None | ReceiveRecoveryIntent::OpenLink => {}
+            ReceiveRecoveryIntent::Resume => {
+                actions = actions.child(
+                    Button::new("dock-resume", locale.text(Text::Resume))
+                        .icon(Icon::Play)
+                        .style(ButtonStyle::Secondary)
+                        .compact()
+                        .on_press(cx.listener(move |this, (), _, cx| {
+                            this.resume_native_receive(&op_id, cx);
+                        })),
+                );
+            }
+            ReceiveRecoveryIntent::Retry => {
+                actions = actions.child(
+                    Button::new("dock-resume", locale.text(Text::Retry))
+                        .icon(Icon::Play)
+                        .style(ButtonStyle::Primary)
+                        .compact()
+                        .on_press(cx.listener(move |this, (), _, cx| {
+                            this.resume_native_receive(&op_id, cx);
+                        })),
+                );
+            }
+            ReceiveRecoveryIntent::Redownload => {
+                actions = actions.child(
+                    Button::new("dock-redownload", locale.text(Text::Redownload))
+                        .icon(Icon::Refresh)
+                        .style(ButtonStyle::Secondary)
+                        .compact()
+                        .on_press(cx.listener(move |this, (), _, cx| {
+                            this.redownload_native_receive(&op_id, cx);
+                        })),
+                );
+            }
+            ReceiveRecoveryIntent::RetryOrRedownload => {
+                let redl_id = op_id.clone();
+                actions = actions
+                    .child(
+                        Button::new("dock-resume", locale.text(Text::Retry))
+                            .icon(Icon::Play)
+                            .style(ButtonStyle::Primary)
+                            .compact()
+                            .on_press(cx.listener(move |this, (), _, cx| {
+                                this.resume_native_receive(&op_id, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("dock-redownload", "")
+                            .icon(Icon::Refresh)
+                            .style(ButtonStyle::Ghost)
+                            .compact()
+                            .tooltip(locale.text(Text::Redownload))
+                            .on_press(cx.listener(move |this, (), _, cx| {
+                                this.redownload_native_receive(&redl_id, cx);
+                            })),
+                    );
+            }
+            ReceiveRecoveryIntent::RedownloadOrRetry => {
+                let retry_id = op_id.clone();
+                actions = actions
+                    .child(
+                        Button::new("dock-redownload", locale.text(Text::Redownload))
+                            .icon(Icon::Refresh)
+                            .style(ButtonStyle::Primary)
+                            .compact()
+                            .on_press(cx.listener(move |this, (), _, cx| {
+                                this.redownload_native_receive(&op_id, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("dock-resume", "")
+                            .icon(Icon::Play)
+                            .style(ButtonStyle::Ghost)
+                            .compact()
+                            .tooltip(locale.text(Text::Retry))
+                            .on_press(cx.listener(move |this, (), _, cx| {
+                                this.resume_native_receive(&retry_id, cx);
+                            })),
+                    );
+            }
         }
         actions
     }

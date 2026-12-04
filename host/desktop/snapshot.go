@@ -342,12 +342,30 @@ func (a *Application) projectReceivesLocked() []ReceiveView {
 		views = append(views, a.projectRetainedViewLocked(ret))
 	}
 	slices.SortFunc(views, func(left, right ReceiveView) int {
+		if c := cmp.Compare(receiveViewOrderTier(left), receiveViewOrderTier(right)); c != 0 {
+			return c
+		}
 		if c := cmp.Compare(right.CreatedAt, left.CreatedAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(right.CompletedBytes, left.CompletedBytes); c != 0 {
 			return c
 		}
 		return cmp.Compare(left.OperationID, right.OperationID)
 	})
 	return views
+}
+
+// Order active transfers first, actionable/retained items second, and completed
+// history last so cross-restart records (CreatedAt == 0) never sink below history.
+func receiveViewOrderTier(view ReceiveView) int {
+	if view.State.active() && !view.ExternalRunning {
+		return 0
+	}
+	if view.State == ReceiveTransferCompleted {
+		return 2
+	}
+	return 1
 }
 
 func projectReceiveView(tr *receiveTransferRecord) ReceiveView {

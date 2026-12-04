@@ -1,0 +1,231 @@
+use super::{Language, Text, formatting::sanitize_display_text};
+
+impl Language {
+    pub fn save_to_folder(self, folder_name: &str) -> String {
+        let name = sanitize_display_text(folder_name);
+        match self {
+            Self::English => format!("Save to {name}"),
+            Self::SimplifiedChinese => format!("保存到 {name}"),
+        }
+    }
+
+    pub fn save_folder_tooltip(self, full_path: &str) -> String {
+        let trimmed = full_path.trim();
+        if trimmed.is_empty() {
+            return self.text(Text::ChooseSaveFolder).to_owned();
+        }
+        let path = sanitize_display_text(trimmed);
+        format!("{} · {path}", self.text(Text::ChooseSaveFolder))
+    }
+
+    pub fn selection_summary(self, folders: usize, files: usize, excluded: usize) -> String {
+        let mut parts = Vec::new();
+        if folders > 0 {
+            parts.push(match self {
+                Self::English => format!(
+                    "{folders} {}",
+                    if folders == 1 { "folder" } else { "folders" }
+                ),
+                Self::SimplifiedChinese => format!("{folders} 个文件夹"),
+            });
+        }
+        if files > 0 {
+            parts.push(self.files(files));
+        }
+        if excluded > 0 {
+            parts.push(match self {
+                Self::English => format!("{excluded} excluded"),
+                Self::SimplifiedChinese => format!("排除 {excluded} 项"),
+            });
+        }
+        parts.join(" · ")
+    }
+
+    pub fn receive_selection_action(self, folders: usize, files: usize, excluded: usize) -> String {
+        let total = folders + files;
+        if excluded == 0 {
+            return match self {
+                Self::English => format!("Receive {total} selected"),
+                Self::SimplifiedChinese => format!("接收已选 {total} 项"),
+            };
+        }
+        let target = match (self, folders, files) {
+            (Self::English, 1, 0) => "1 folder".to_owned(),
+            (Self::English, n, 0) => format!("{n} folders"),
+            (Self::English, 0, n) => self.files(n),
+            (Self::English, _, _) => format!("{total} items"),
+            (Self::SimplifiedChinese, n, 0) => format!("{n} 个文件夹"),
+            (Self::SimplifiedChinese, 0, n) => self.files(n),
+            (Self::SimplifiedChinese, _, _) => format!("已选 {total} 项"),
+        };
+        match self {
+            Self::English => format!("Receive {target} ({excluded} excluded)"),
+            Self::SimplifiedChinese => format!("接收 {target}（排除 {excluded} 项）"),
+        }
+    }
+
+    pub fn loading_named_folder(self, folder_name: &str) -> String {
+        let name = sanitize_display_text(folder_name);
+        if name.is_empty() {
+            return self.text(Text::LoadingFolder).to_owned();
+        }
+        match self {
+            Self::English => format!("Loading {name}…"),
+            Self::SimplifiedChinese => format!("正在加载 {name}…"),
+        }
+    }
+
+    pub fn unfinished_downloads_found(self, count: usize) -> String {
+        if count <= 1 {
+            return self.text(Text::UnfinishedDownloadFound).to_owned();
+        }
+        match self {
+            Self::English => format!("{count} unfinished downloads found"),
+            Self::SimplifiedChinese => format!("发现 {count} 个未完成的下载"),
+        }
+    }
+
+    pub fn scanning_entries(self, count: u64) -> String {
+        match self {
+            Self::English => format!("Scanning folder ({count} items)…"),
+            Self::SimplifiedChinese => format!("正在扫描文件夹（已发现 {count} 项）…"),
+        }
+    }
+
+    pub fn omitted_entries_note(self, count: u64) -> String {
+        match self {
+            Self::English => format!(
+                "{count} {} could not be shared by the sender",
+                if count == 1 { "item" } else { "items" }
+            ),
+            Self::SimplifiedChinese => format!("发送端跳过了 {count} 个无法分享的项目"),
+        }
+    }
+
+    pub fn page_label(self, page_index: u32) -> String {
+        let page = page_index + 1;
+        match self {
+            Self::English => format!("Page {page}"),
+            Self::SimplifiedChinese => format!("第 {page} 页"),
+        }
+    }
+
+    pub fn files_progress(self, published: u64, discovered: u64) -> String {
+        match self {
+            Self::English => format!("{published} / {discovered} files"),
+            Self::SimplifiedChinese => format!("{published} / {discovered} 个文件"),
+        }
+    }
+
+    pub fn discovering_files_progress(self, published: u64, discovered: u64) -> String {
+        match self {
+            Self::English => format!("{published} / {discovered}+ files"),
+            Self::SimplifiedChinese => format!("{published} / {discovered}+ 个文件"),
+        }
+    }
+
+    pub fn saved_bytes_label(self, bytes: u64) -> String {
+        let formatted = Self::format_bytes(bytes);
+        match self {
+            Self::English => format!("{formatted} saved"),
+            Self::SimplifiedChinese => format!("已保存 {formatted}"),
+        }
+    }
+
+    pub fn name_adjustments_note(self, count: u64) -> String {
+        match self {
+            Self::English => format!(
+                "{count} {} saved with compatible names",
+                if count == 1 { "item" } else { "items" }
+            ),
+            Self::SimplifiedChinese => format!("{count} 项已自动调整为兼容名称"),
+        }
+    }
+
+    pub fn receive_open_error(self, error: &windshare_host::Failure) -> String {
+        match error.code.as_str() {
+            "invalid_receive_link" => self.text(Text::InvalidReceiveLink).to_owned(),
+            "invalid_receive_key" => self.text(Text::InvalidReceiveKey).to_owned(),
+            "receive_key_mismatch" => self.text(Text::ReceiveKeyMismatch).to_owned(),
+            "receive_key_conflict" => self.text(Text::ReceiveKeyConflict).to_owned(),
+            _ => self.failure_message(error),
+        }
+    }
+
+    pub fn pending_resume_hint(self, count: usize) -> String {
+        match self {
+            Self::English => {
+                if count <= 1 {
+                    "1 unfinished download waiting · paste its link to resume".into()
+                } else {
+                    format!("{count} unfinished downloads waiting · paste a link to resume")
+                }
+            }
+            Self::SimplifiedChinese => format!("有 {count} 个未完成的下载，粘贴原链接即可继续"),
+        }
+    }
+
+    pub fn more_transfers_badge(self, extra: usize) -> String {
+        match self {
+            Self::English => format!("+{extra} more"),
+            Self::SimplifiedChinese => format!("另有 {extra} 项"),
+        }
+    }
+
+    pub fn transfer_filter_label(label: &str, count: usize) -> String {
+        if count > 0 {
+            format!("{label} {count}")
+        } else {
+            label.to_owned()
+        }
+    }
+
+    pub fn transfer_section_heading(title: &str, count: usize) -> String {
+        format!("{title} · {count}")
+    }
+
+    pub fn receiving_statusbar(self, count: usize, bytes_per_second: u64) -> String {
+        if bytes_per_second > 0 {
+            let speed = Self::format_speed(bytes_per_second);
+            return match (self, count) {
+                (Self::English, 1) => format!("Receiving · {speed}"),
+                (Self::English, n) => format!("Receiving · {n} items · {speed}"),
+                (Self::SimplifiedChinese, 1) => format!("接收中 · {speed}"),
+                (Self::SimplifiedChinese, n) => format!("接收中 · {n} 项 · {speed}"),
+            };
+        }
+        match (self, count) {
+            (Self::English, 1) => "Receiving · 1 item".into(),
+            (Self::English, n) => format!("Receiving · {n} items"),
+            (Self::SimplifiedChinese, n) => format!("接收中 · {n} 项"),
+        }
+    }
+
+    pub fn resume_guide_banner(self, name: &str, saved_bytes: u64) -> String {
+        let safe = sanitize_display_text(name);
+        if saved_bytes > 0 {
+            let saved = Self::format_bytes(saved_bytes);
+            match self {
+                Self::English => format!("Paste the link for “{safe}” ({saved} saved)"),
+                Self::SimplifiedChinese => format!("粘贴链接以继续「{safe}」（已保存 {saved}）"),
+            }
+        } else {
+            match self {
+                Self::English => format!("Paste the link for “{safe}” to resume"),
+                Self::SimplifiedChinese => format!("粘贴链接以继续「{safe}」"),
+            }
+        }
+    }
+
+    pub fn resume_mismatch_notice(self, name: &str) -> String {
+        let safe = sanitize_display_text(name);
+        match self {
+            Self::English => {
+                format!("This link doesn’t match “{safe}”. You can still browse normally.")
+            }
+            Self::SimplifiedChinese => {
+                format!("此链接与待续传的「{safe}」不匹配，仍可正常浏览当前分享。")
+            }
+        }
+    }
+}

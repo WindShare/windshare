@@ -1,12 +1,12 @@
 use super::preview_controller::{ActiveReceivePreview, drop_preview_image};
 use crate::localization::{Language, Text};
-use gpui::{App, AppContext, Context, Entity, Window};
+use gpui::{App, AppContext, Context, Entity, FocusHandle, Window};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
 };
 use windshare_host::{
-    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection,
+    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveTransfer,
     ReceiveTransferKind, ReceiveTransferState,
 };
 use windshare_ui::{Icon, Input, Tone};
@@ -326,12 +326,41 @@ struct EntryTransferTrack {
     launched_revision: u64,
 }
 
+/// Pure in-memory context when the user clicks "Open link" from a cross-restart
+/// unfinished transfer. Never persisted and never stores links or read keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingResumeTarget {
+    pub operation_id: String,
+    pub name: String,
+    pub saved_bytes: u64,
+    pub share_instance: String,
+}
+
+impl PendingResumeTarget {
+    pub fn from_transfer(transfer: &ReceiveTransfer, locale: Language) -> Self {
+        let name = if transfer.name.is_empty() {
+            locale.text(Text::UnfinishedDownloadFallback).to_owned()
+        } else {
+            transfer.name.clone()
+        };
+        Self {
+            operation_id: transfer.operation_id.clone(),
+            name,
+            saved_bytes: transfer.completed_bytes,
+            share_instance: transfer.share_instance.clone(),
+        }
+    }
+}
+
 pub struct ReceiveUiState {
     pub key_input: Entity<Input>,
+    pub resume_focus: FocusHandle,
     session_id: String,
     selection: SelectionState,
     entry_transfers: HashMap<String, EntryTransferTrack>,
     dismissed_dock_ops: HashSet<String>,
+    pub pending_resume: Option<PendingResumeTarget>,
+    pending_resume_focused_session: Option<String>,
     pub inline_transfer_op: Option<String>,
     pub active_preview: Option<ActiveReceivePreview>,
     preview_generation: u64,
@@ -348,15 +377,46 @@ impl ReceiveUiState {
         });
         Self {
             key_input,
+            resume_focus: cx.focus_handle(),
             session_id: String::new(),
             selection: SelectionState::default(),
             entry_transfers: HashMap::new(),
             dismissed_dock_ops: HashSet::new(),
+            pending_resume: None,
+            pending_resume_focused_session: None,
             inline_transfer_op: None,
             active_preview: None,
             preview_generation: 0,
             auto_preview_attempted: None,
         }
+    }
+
+    pub fn set_pending_resume(&mut self, target: PendingResumeTarget) {
+        self.pending_resume = Some(target);
+        self.pending_resume_focused_session = None;
+    }
+
+    pub fn clear_pending_resume(&mut self) {
+        self.pending_resume = None;
+        self.pending_resume_focused_session = None;
+    }
+
+    pub fn clear_pending_resume_for(&mut self, operation_id: &str) {
+        if self
+            .pending_resume
+            .as_ref()
+            .is_some_and(|target| target.operation_id == operation_id)
+        {
+            self.clear_pending_resume();
+        }
+    }
+
+    pub fn mark_pending_resume_focused(&mut self, session_id: &str) -> bool {
+        if self.pending_resume_focused_session.as_deref() == Some(session_id) {
+            return false;
+        }
+        self.pending_resume_focused_session = Some(session_id.to_owned());
+        true
     }
 
     pub const fn next_preview_generation(&mut self) -> u64 {

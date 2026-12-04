@@ -242,6 +242,8 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 		return true, a.receiveDiscardLocked(request)
 	case "receive_dismiss":
 		return true, a.receiveDismissLocked(request)
+	case "receive_clear_completed":
+		return true, a.receiveClearCompletedLocked()
 	case "receive_refresh_retained":
 		return true, a.receiveRefreshRetainedLocked(request)
 	default:

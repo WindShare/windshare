@@ -262,4 +262,10 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     let refresh_fields = refresh.log_fields();
     assert_eq!(refresh_fields.command, "receive_refresh_retained");
     assert!(!format!("{refresh_fields:?}").contains(SECRET_DEST));
+
+    let clear = Command::ReceiveClearCompleted;
+    let clear_fields = clear.log_fields();
+    assert_eq!(clear_fields.command, "receive_clear_completed");
+    let clear_wire = serde_json::to_value(&clear).unwrap();
+    assert_eq!(clear_wire["command"], "receive_clear_completed");
 }

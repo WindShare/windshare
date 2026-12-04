@@ -27,6 +27,7 @@ pub struct Desktop {
     pub settings_section: SettingsSection,
     pub super_share: Entity<crate::supershare::SuperShare>,
     pub filter: Filter,
+    pub transfer_filter: crate::transfers::TransferFilter,
     pub shares: Vec<Share>,
     pub transfers: Vec<Transfer>,
     pub grid: bool,
@@ -156,6 +157,7 @@ impl Desktop {
             settings_section: SettingsSection::General,
             super_share,
             filter: Filter::All,
+            transfer_filter: crate::transfers::TransferFilter::All,
             shares: if preview { demo_shares() } else { Vec::new() },
             transfers: if preview {
                 demo_transfers()
@@ -392,9 +394,8 @@ impl Desktop {
         let compact = window.viewport_size().width < px(COMPACT_WIDTH);
         match self.page {
             Page::Share => column().child(self.sharing_page(layout, window, cx)),
-            Page::Receive | Page::Settings => column(),
+            Page::Receive | Page::Settings | Page::Transfers => column(),
             Page::Shares => self.shares_page(theme, compact, cx),
-            Page::Transfers => self.transfers_page(theme, cx),
             Page::Components => Self::components_page(theme, cx),
             Page::SuperShare => column().child(self.super_share.clone()),
         }
@@ -406,6 +407,7 @@ impl Desktop {
         let body = match self.page {
             Page::SuperShare => column().flex_1().min_h_0().child(self.super_share.clone()),
             Page::Receive => self.receive_workspace_page(window, cx),
+            Page::Transfers => self.transfers_workspace_page(window, cx),
             Page::Settings => self.settings_workspace_page(window, cx),
             _ => self.workspace_page(window, cx),
         };

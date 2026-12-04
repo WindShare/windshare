@@ -1,6 +1,8 @@
 use super::{
-    preview_controller::PreviewContent, preview_model::file_preview_capability,
-    state::file_icon_for_name,
+    preview_controller::PreviewContent,
+    preview_model::file_preview_capability,
+    state::{PendingResumeTarget, file_icon_for_name},
+    transfer_dock::matching_resumable_transfers,
 };
 use crate::{
     desktop::Desktop,
@@ -9,53 +11,76 @@ use crate::{
     model::{Action, Page},
     motion::reveal,
 };
-use gpui::{Div, prelude::*, px};
+use gpui::{Div, FocusHandle, prelude::*, px};
 use std::fmt::Write as _;
 use windshare_host::{
-    Model, ReceiveEntry, ReceivePreviewMode, ReceiveSelection, ReceiveSession, ReceiveTransfer,
-    ReceiveTransferKind, ReceiveTransferState,
+    Model, ReceiveEntry, ReceivePreviewMode, ReceiveRecoveryIntent, ReceiveSelection,
+    ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
 };
 use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, icon, row};
 
 impl Desktop {
-    pub(super) fn matching_resumable_transfers<'a>(
-        model: &'a Model,
+    pub(super) fn pending_resume_mismatch(
+        &self,
         session: &ReceiveSession,
-    ) -> Vec<&'a ReceiveTransfer> {
-        Self::matching_resumable_transfers_excluding(model, session, &[])
+    ) -> Option<&PendingResumeTarget> {
+        let target = self.receive_ui.pending_resume.as_ref()?;
+        (session.state == ReceiveSessionState::Connected
+            && !session.share_instance.is_empty()
+            && !target.share_instance.is_empty()
+            && session.share_instance != target.share_instance)
+            .then_some(target)
     }
 
-    pub(super) fn matching_resumable_transfers_excluding<'a>(
-        model: &'a Model,
-        session: &ReceiveSession,
-        excluded_operation_ids: &[&str],
-    ) -> Vec<&'a ReceiveTransfer> {
-        if session.share_instance.is_empty() {
-            return Vec::new();
-        }
-        let mut matched: Vec<&'a ReceiveTransfer> = model
-            .receives
-            .iter()
-            .filter(|transfer| {
-                !transfer.is_active()
-                    && transfer.can_resume
-                    && transfer.share_instance == session.share_instance
-                    && !excluded_operation_ids.contains(&transfer.operation_id.as_str())
-            })
-            .collect();
-        matched.sort_by(|left, right| {
-            right
-                .completed_bytes
-                .cmp(&left.completed_bytes)
-                .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
-        });
-        matched
+    pub(super) fn resume_mismatch_banner(
+        theme: Theme,
+        target: &PendingResumeTarget,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let message = locale.resume_mismatch_notice(&target.name);
+        row()
+            .justify_between()
+            .gap(px(10.))
+            .pl(px(14.))
+            .pr(px(6.))
+            .py(px(6.))
+            .rounded(px(12.))
+            .bg(Tone::Peach.surface(theme))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(icon(Icon::Alert, 15.).text_color(Tone::Peach.text(theme)))
+                    .child(
+                        theme
+                            .label(message, 14.)
+                            .text_color(Tone::Peach.text(theme))
+                            .flex_1()
+                            .min_w_0(),
+                    ),
+            )
+            .child(
+                Button::new("dismiss-resume-mismatch", "")
+                    .icon(Icon::Close)
+                    .style(ButtonStyle::Quiet)
+                    .compact()
+                    .tooltip(locale.text(Text::Dismiss))
+                    .on_press(cx.listener(|this, (), _, cx| {
+                        this.receive_ui.clear_pending_resume();
+                        cx.notify();
+                    })),
+            )
     }
 
     pub(super) fn retained_resume_banner(
         theme: Theme,
         transfers: &[&ReceiveTransfer],
         inline: bool,
+        highlighted: bool,
+        resume_focus: Option<&FocusHandle>,
         cx: &Context<Self>,
     ) -> Option<Div> {
         let first = transfers.first().copied()?;
@@ -80,6 +105,17 @@ impl Desktop {
             let _ = write!(subtitle, " (+{extra})");
         }
         let heading = locale.unfinished_downloads_found(transfers.len());
+        let mut resume_btn =
+            Button::new("resume-retained-stage", locale.text(Text::ResumeDownload))
+                .icon(Icon::Play)
+                .style(ButtonStyle::Primary)
+                .compact()
+                .on_press(cx.listener(move |this, (), _, cx| {
+                    this.resume_retained_from_stage(&op_id, inline, cx);
+                }));
+        if let Some(handle) = resume_focus {
+            resume_btn = resume_btn.focus_handle(handle);
+        }
         Some(
             row()
                 .justify_between()
@@ -89,6 +125,9 @@ impl Desktop {
                 .py(px(12.))
                 .rounded(px(14.))
                 .bg(Tone::Lavender.surface(theme))
+                .when(highlighted, |el| {
+                    el.border_1().border_color(Tone::Lavender.accent(theme))
+                })
                 .child(
                     row()
                         .gap(px(10.))
@@ -124,15 +163,7 @@ impl Desktop {
                                 .compact(),
                             )
                         })
-                        .child(
-                            Button::new("resume-retained-stage", locale.text(Text::ResumeDownload))
-                                .icon(Icon::Play)
-                                .style(ButtonStyle::Primary)
-                                .compact()
-                                .on_press(cx.listener(move |this, (), _, cx| {
-                                    this.resume_retained_from_stage(&op_id, inline, cx);
-                                })),
-                        ),
+                        .child(resume_btn),
                 ),
         )
     }
@@ -151,11 +182,19 @@ impl Desktop {
         let (symbol, tone) = file_icon_for_name(&entry.name);
         let display_name = Language::safe_display_name(&entry.name);
         let size_label = entry.size.map_or_default(Language::format_bytes);
+        let preferred_op = self
+            .receive_ui
+            .pending_resume
+            .as_ref()
+            .map(|target| target.operation_id.as_str());
         let retained = if inline_transfer.is_none() {
-            Self::matching_resumable_transfers(model, session)
+            matching_resumable_transfers(model, session, preferred_op, |_| false)
         } else {
             Vec::new()
         };
+        let guided_match = preferred_op
+            .is_some_and(|op| retained.first().is_some_and(|item| item.operation_id == op));
+        let mismatch = self.pending_resume_mismatch(session);
         let active_preview = self.receive_ui.active_preview.as_ref().filter(|preview| {
             preview.inline && preview.matches_file(&session.session_id, &entry.node_id)
         });
@@ -211,8 +250,18 @@ impl Desktop {
         column()
             .gap(px(if showing_media_stage { 14. } else { 22. }))
             .child(Self::native_session_topbar(theme, session, None, false, cx))
+            .when_some(mismatch, |col, target| {
+                col.child(Self::resume_mismatch_banner(theme, target, cx))
+            })
             .when_some(
-                Self::retained_resume_banner(theme, &retained, true, cx),
+                Self::retained_resume_banner(
+                    theme,
+                    &retained,
+                    true,
+                    guided_match,
+                    guided_match.then_some(&self.receive_ui.resume_focus),
+                    cx,
+                ),
                 gpui::ParentElement::child,
             )
             .child(reveal(hero, "native-single-file", cx.reduce_motion()))
@@ -391,31 +440,83 @@ impl Desktop {
                     .disabled(true),
             );
         }
-        if transfer.can_resume {
-            let resume_id = op_id.clone();
-            let label = if transfer.state == ReceiveTransferState::Paused {
-                Text::Resume
-            } else {
-                Text::Retry
-            };
-            actions = actions.child(
-                Button::new("inline-resume", locale.text(label))
-                    .icon(Icon::Play)
-                    .style(ButtonStyle::Primary)
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.resume_native_receive(&resume_id, cx);
-                    })),
-            );
-        } else if transfer.can_redownload {
-            let redl_id = op_id.clone();
-            actions = actions.child(
-                Button::new("inline-redownload", locale.text(Text::Redownload))
-                    .icon(Icon::Refresh)
-                    .style(ButtonStyle::Primary)
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.redownload_native_receive(&redl_id, cx);
-                    })),
-            );
+        match transfer.recovery_intent() {
+            ReceiveRecoveryIntent::None | ReceiveRecoveryIntent::OpenLink => {}
+            ReceiveRecoveryIntent::Resume => {
+                let resume_id = op_id.clone();
+                actions = actions.child(
+                    Button::new("inline-resume", locale.text(Text::Resume))
+                        .icon(Icon::Play)
+                        .style(ButtonStyle::Primary)
+                        .on_press(cx.listener(move |this, (), _, cx| {
+                            this.resume_native_receive(&resume_id, cx);
+                        })),
+                );
+            }
+            ReceiveRecoveryIntent::Retry => {
+                let resume_id = op_id.clone();
+                actions = actions.child(
+                    Button::new("inline-resume", locale.text(Text::Retry))
+                        .icon(Icon::Play)
+                        .style(ButtonStyle::Primary)
+                        .on_press(cx.listener(move |this, (), _, cx| {
+                            this.resume_native_receive(&resume_id, cx);
+                        })),
+                );
+            }
+            ReceiveRecoveryIntent::Redownload => {
+                let redl_id = op_id.clone();
+                actions = actions.child(
+                    Button::new("inline-redownload", locale.text(Text::Redownload))
+                        .icon(Icon::Refresh)
+                        .style(ButtonStyle::Primary)
+                        .on_press(cx.listener(move |this, (), _, cx| {
+                            this.redownload_native_receive(&redl_id, cx);
+                        })),
+                );
+            }
+            ReceiveRecoveryIntent::RetryOrRedownload => {
+                let resume_id = op_id.clone();
+                let redl_id = op_id.clone();
+                actions = actions
+                    .child(
+                        Button::new("inline-resume", locale.text(Text::Retry))
+                            .icon(Icon::Play)
+                            .style(ButtonStyle::Primary)
+                            .on_press(cx.listener(move |this, (), _, cx| {
+                                this.resume_native_receive(&resume_id, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("inline-redownload", locale.text(Text::Redownload))
+                            .icon(Icon::Refresh)
+                            .style(ButtonStyle::Secondary)
+                            .on_press(cx.listener(move |this, (), _, cx| {
+                                this.redownload_native_receive(&redl_id, cx);
+                            })),
+                    );
+            }
+            ReceiveRecoveryIntent::RedownloadOrRetry => {
+                let redl_id = op_id.clone();
+                let retry_id = op_id.clone();
+                actions = actions
+                    .child(
+                        Button::new("inline-redownload", locale.text(Text::Redownload))
+                            .icon(Icon::Refresh)
+                            .style(ButtonStyle::Primary)
+                            .on_press(cx.listener(move |this, (), _, cx| {
+                                this.redownload_native_receive(&redl_id, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("inline-resume", locale.text(Text::Retry))
+                            .icon(Icon::Play)
+                            .style(ButtonStyle::Secondary)
+                            .on_press(cx.listener(move |this, (), _, cx| {
+                                this.resume_native_receive(&retry_id, cx);
+                            })),
+                    );
+            }
         }
         if transfer.can_discard {
             let has_saved = transfer.has_saved_partial_data();

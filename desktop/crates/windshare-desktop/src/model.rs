@@ -138,6 +138,8 @@ impl SharingSetupTarget {
 pub enum Action {
     Navigate(Page),
     Filter(Filter),
+    TransferFilter(crate::transfers::TransferFilter),
+    ClearCompletedTransfers,
     NewShare,
     SelectFiles,
     SelectFolder,
@@ -178,7 +180,6 @@ pub enum Action {
     ResetSaveDirectory,
     SetReceiveConnectivity(crate::preferences::ReceiveConnectivityPreference),
     RevealLastReceived,
-    OpenReceiveLinkEntry,
     Toast(Text),
 }
 pub fn demo_shares() -> Vec<Share> {

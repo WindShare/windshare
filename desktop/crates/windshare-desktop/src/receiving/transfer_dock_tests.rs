@@ -1,4 +1,4 @@
-use super::select_share_transfer_dock;
+use super::{matching_resumable_transfers, select_share_transfer_dock};
 use windshare_host::{
     Model, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
@@ -139,4 +139,45 @@ fn dock_hides_dismissed_completed_transfers_but_keeps_active_ones_visible() {
 
     model.receives.pop();
     assert!(select_share_transfer_dock(&model, &session("inst-a"), |op| op == "done-1").is_none());
+}
+
+#[test]
+fn dismissing_paused_dock_item_does_not_rebound_into_resume_banner() {
+    let model = Model {
+        receives: vec![
+            transfer("paused-1", "inst-a", ReceiveTransferState::Paused, false),
+            transfer("retained-1", "inst-a", ReceiveTransferState::Paused, true),
+        ],
+        ..Model::default()
+    };
+    let s = session("inst-a");
+    let dismissed = |op: &str| op == "paused-1";
+    let dock = select_share_transfer_dock(&model, &s, dismissed);
+    assert!(dock.is_none());
+
+    let excluded_ops: &[&str] = dock
+        .as_ref()
+        .map_or(&[], |item| item.represented_ops.as_slice());
+    let banner = matching_resumable_transfers(&model, &s, None, |op| {
+        excluded_ops.contains(&op) || dismissed(op)
+    });
+    assert_eq!(banner.len(), 1);
+    assert_eq!(banner[0].operation_id, "retained-1");
+}
+
+#[test]
+fn guided_resume_prioritizes_requested_operation_over_larger_checkpoint() {
+    let mut small = transfer("ret-small", "inst-a", ReceiveTransferState::Paused, true);
+    small.completed_bytes = 500;
+    let mut large = transfer("ret-large", "inst-a", ReceiveTransferState::Paused, true);
+    large.completed_bytes = 9_000;
+    let model = Model {
+        receives: vec![large, small],
+        ..Model::default()
+    };
+
+    let banner =
+        matching_resumable_transfers(&model, &session("inst-a"), Some("ret-small"), |_| false);
+    assert_eq!(banner[0].operation_id, "ret-small");
+    assert_eq!(banner[1].operation_id, "ret-large");
 }

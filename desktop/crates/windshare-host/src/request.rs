@@ -87,6 +87,7 @@ pub enum Command {
     ReceiveDismiss {
         operation_id: String,
     },
+    ReceiveClearCompleted,
     ReceiveRefreshRetained {
         receive: crate::model::ReceiveWireInput,
     },
@@ -281,6 +282,7 @@ impl Command {
                 fields.operation_id = Some(operation_id);
                 "receive_dismiss"
             }
+            Self::ReceiveClearCompleted => "receive_clear_completed",
             Self::ReceiveRefreshRetained { .. } => {
                 // Never log the local download directory path.
                 "receive_refresh_retained"

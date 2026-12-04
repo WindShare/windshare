@@ -799,6 +799,9 @@ func TestReceiveRedownloadDiscardsReplacedRetainedOperation(t *testing.T) {
 					Value: engine.ReceiveResult{
 						Operation:   oldOpID,
 						Destination: filepath.Join(req.Destination, "file.bin"),
+						ItemFailures: engine.ReceiveItemFailures{
+							Files: []engine.ReceiveFileFailure{{Path: "file.bin", Kind: engine.ReceiveFileFailureInterrupted}},
+						},
 						Recovery: engine.ReceiveRecoveryOutcome{
 							Retention: engine.ReceiveRetentionCheckpoints,
 							Reason:    engine.ReceiveRecoveryTransferFailure,
@@ -840,6 +843,9 @@ func TestReceiveRedownloadDiscardsReplacedRetainedOperation(t *testing.T) {
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPaused && s.Receives[0].CanRedownload
 	})
+	if paused := app.snapshot().Receives[0]; len(paused.ItemFailures) != 0 || paused.OmittedItemFailures != 0 {
+		t.Fatalf("user-requested pause must not surface interrupted item failures: %+v", paused.ItemFailures)
+	}
 	if res := app.execute(Request{ID: "3", Command: "receive_redownload", OperationID: "rd-1"}); res.Error != nil {
 		t.Fatalf("redownload failed: %+v", res.Error)
 	}
@@ -853,5 +859,114 @@ func TestReceiveRedownloadDiscardsReplacedRetainedOperation(t *testing.T) {
 	mu.Unlock()
 	if got != "start,discard_old,redownload" {
 		t.Fatalf("expected discard before redownload, got %q", got)
+	}
+}
+
+func TestReceiveClearCompletedAndPriorityOrdering(t *testing.T) {
+	now := time.Now()
+	var retainedSmall, retainedLarge, pausedOpID receivecontract.OperationID
+	retainedSmall[0] = 0x11
+	retainedLarge[0] = 0x22
+	pausedOpID[0] = 0x33
+
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	app.mu.Lock()
+	app.receives["done-old"] = &receiveTransferRecord{
+		id:          "done-old",
+		displayName: "old.zip",
+		displayKind: "file",
+		createdAt:   now.Add(-2 * time.Minute),
+		state:       ReceiveTransferCompleted,
+	}
+	app.receives["done-new"] = &receiveTransferRecord{
+		id:          "done-new",
+		displayName: "new.zip",
+		displayKind: "file",
+		createdAt:   now,
+		state:       ReceiveTransferCompleted,
+	}
+	app.receives["active-1"] = &receiveTransferRecord{
+		id:          "active-1",
+		displayName: "movie.mkv",
+		displayKind: "file",
+		createdAt:   now.Add(-5 * time.Minute),
+		state:       ReceiveTransferDownloading,
+	}
+	app.receives["paused-1"] = &receiveTransferRecord{
+		id:                    "paused-1",
+		displayName:           "photos",
+		displayKind:           "directory",
+		createdAt:             now.Add(-1 * time.Minute),
+		receiveOpID:           pausedOpID,
+		hasRetainedCheckpoint: true,
+		state:                 ReceiveTransferPaused,
+	}
+	app.retainedOps = []*retainedReceiveRecord{
+		{
+			root:            "/tmp",
+			opID:            retainedSmall,
+			state:           recovery.OperationResumable,
+			destinationName: "small.bin",
+			entryKind:       recovery.OperationKindFile,
+			stagedBytes:     1_000,
+		},
+		{
+			root:            "/tmp",
+			opID:            retainedLarge,
+			state:           recovery.OperationResumable,
+			destinationName: "large.bin",
+			entryKind:       recovery.OperationKindFile,
+			stagedBytes:     9_000,
+		},
+	}
+	app.mu.Unlock()
+
+	snap := app.snapshot()
+	gotIDs := make([]string, 0, len(snap.Receives))
+	for _, view := range snap.Receives {
+		gotIDs = append(gotIDs, view.OperationID)
+	}
+	wantOrder := []string{
+		"active-1",
+		"paused-1",
+		retainedViewID(retainedLarge),
+		retainedViewID(retainedSmall),
+		"done-new",
+		"done-old",
+	}
+	if strings.Join(gotIDs, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("unexpected receive order:\n got: %v\nwant: %v", gotIDs, wantOrder)
+	}
+
+	res := app.execute(Request{ID: "clear-1", Command: "receive_clear_completed"})
+	if res.Error != nil || res.Snapshot == nil {
+		t.Fatalf("receive_clear_completed failed: %+v", res.Error)
+	}
+	remaining := make([]string, 0, len(res.Snapshot.Receives))
+	for _, view := range res.Snapshot.Receives {
+		remaining = append(remaining, view.OperationID)
+	}
+	wantRemaining := []string{
+		"active-1",
+		"paused-1",
+		retainedViewID(retainedLarge),
+		retainedViewID(retainedSmall),
+	}
+	if strings.Join(remaining, ",") != strings.Join(wantRemaining, ",") {
+		t.Fatalf("unexpected remaining receives after clear:\n got: %v\nwant: %v", remaining, wantRemaining)
+	}
+
+	// Clearing again with zero completed transfers stays a clean idempotent no-op.
+	beforeRev := res.Snapshot.Revision
+	res2 := app.execute(Request{ID: "clear-2", Command: "receive_clear_completed"})
+	if res2.Error != nil || res2.Snapshot == nil || res2.Snapshot.Revision != beforeRev {
+		t.Fatalf("expected idempotent no-op clear, got err=%+v rev=%d want=%d", res2.Error, res2.Snapshot.Revision, beforeRev)
 	}
 }

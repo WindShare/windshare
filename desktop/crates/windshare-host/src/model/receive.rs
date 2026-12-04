@@ -277,9 +277,33 @@ pub struct ReceiveTransfer {
     pub name_adjustments_count: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveRecoveryIntent {
+    None,
+    Resume,
+    Retry,
+    Redownload,
+    /// Mixed source-drift outcome where retrying can finish remaining unchanged files
+    /// and redownloading restarts from scratch.
+    RetryOrRedownload,
+    /// Partial transfer with checkpoint revision conflict where redownloading is the
+    /// primary remediation while retrying remains available for unchanged files.
+    RedownloadOrRetry,
+    OpenLink,
+}
+
 impl ReceiveTransfer {
     pub const fn is_active(&self) -> bool {
         self.state.is_active() && !self.external_running
+    }
+
+    pub const fn is_clearable_completed(&self) -> bool {
+        matches!(self.state, ReceiveTransferState::Completed) && self.can_dismiss
+    }
+
+    pub const fn can_reveal_output(&self) -> bool {
+        matches!(self.state, ReceiveTransferState::Completed)
+            || (!self.is_active() && !self.external_running && self.published_files > 0)
     }
 
     pub const fn has_saved_partial_data(&self) -> bool {
@@ -302,8 +326,64 @@ impl ReceiveTransfer {
             || self.name_adjustments_count > 0
             || self.source_omitted_entries > 0
             || self.destination_adjusted
+            || self.has_source_drift
             || self.error.is_some()
             || !self.attention.is_empty()
+    }
+
+    pub fn has_checkpoint_conflict(&self) -> bool {
+        let error_conflict = self
+            .error
+            .as_ref()
+            .and_then(|err| err.engine_code.as_deref())
+            .is_some_and(|code| {
+                matches!(
+                    code,
+                    "checkpoint_revision_conflict"
+                        | "checkpoint_invalid"
+                        | "checkpoint_failed"
+                        | "retained_output_missing"
+                )
+            });
+        error_conflict
+            || self.item_failures.iter().any(|item| {
+                matches!(
+                    item.kind.as_str(),
+                    "revision-conflict" | "checkpoint-invalid"
+                )
+            })
+    }
+
+    pub fn recovery_intent(&self) -> ReceiveRecoveryIntent {
+        if self.is_active()
+            || self.external_running
+            || self.state == ReceiveTransferState::Completed
+        {
+            return ReceiveRecoveryIntent::None;
+        }
+        if self.has_checkpoint_conflict() && self.can_redownload {
+            if self.can_resume && self.state == ReceiveTransferState::Partial {
+                return ReceiveRecoveryIntent::RedownloadOrRetry;
+            }
+            return ReceiveRecoveryIntent::Redownload;
+        }
+        if self.has_source_drift && self.can_resume && self.can_redownload {
+            return ReceiveRecoveryIntent::RetryOrRedownload;
+        }
+        if self.can_resume {
+            return if self.state == ReceiveTransferState::Paused {
+                ReceiveRecoveryIntent::Resume
+            } else {
+                ReceiveRecoveryIntent::Retry
+            };
+        }
+        if self.needs_link {
+            return ReceiveRecoveryIntent::OpenLink;
+        }
+        if self.can_redownload {
+            return ReceiveRecoveryIntent::Redownload;
+        }
+        ReceiveRecoveryIntent::None
     }
 
     pub fn reveal_target(&self) -> &str {

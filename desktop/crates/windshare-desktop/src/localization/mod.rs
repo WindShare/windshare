@@ -3,6 +3,7 @@ mod config_failure;
 mod engine_failure;
 mod formatting;
 mod preferences;
+mod receive;
 mod view;
 
 pub use catalog::Text;

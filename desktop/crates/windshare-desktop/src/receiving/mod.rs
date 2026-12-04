@@ -9,7 +9,9 @@ mod single_file;
 mod state;
 mod transfer_dock;
 
-pub use state::{ReceiveUiState, content_path_text, file_icon_for_name, short_folder_name};
+pub use state::{
+    PendingResumeTarget, ReceiveUiState, content_path_text, file_icon_for_name, short_folder_name,
+};
 
 use crate::{
     desktop::Desktop,
@@ -23,7 +25,7 @@ use crate::{
 use gpui::{Animation, AnimationExt, Context, Div, Window, div, ease_out_quint, prelude::*, px};
 use std::time::Duration;
 use windshare_host::{Model, ReceiveSession, ReceiveSessionState, ReceiveTransfer};
-use windshare_ui::{ButtonStyle, COMPACT_WIDTH, Icon, Theme, Tone, column, icon, row};
+use windshare_ui::{Button, ButtonStyle, COMPACT_WIDTH, Icon, Theme, Tone, column, icon, row};
 
 const LINK_BAR_MAX_WIDTH: f32 = 680.;
 const SINGLE_FILE_CARD_MAX_WIDTH: f32 = 760.;
@@ -298,11 +300,16 @@ impl Desktop {
             || self.runtime.selection_disabled(cx)
             || link_empty
             || key_empty;
-        let pending_resume_count = model
-            .receives
-            .iter()
-            .filter(|transfer| transfer.needs_link && !transfer.is_active())
-            .count();
+        let pending_resume = self.receive_ui.pending_resume.as_ref();
+        let pending_resume_count = if pending_resume.is_some() {
+            0
+        } else {
+            model
+                .receives
+                .iter()
+                .filter(|transfer| transfer.needs_link && !transfer.is_active())
+                .count()
+        };
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice;
 
         column()
@@ -326,6 +333,9 @@ impl Desktop {
                     .w_full()
                     .max_w(px(LINK_BAR_MAX_WIDTH))
                     .gap(px(12.))
+                    .when_some(pending_resume, |col, target| {
+                        col.child(Self::pending_resume_guide_strip(theme, target, cx))
+                    })
                     .child(self.receive_link_action_row(!needs_key, disabled, cx))
                     .when(needs_key, |col| {
                         col.child(
@@ -382,6 +392,49 @@ impl Desktop {
             .when_some(
                 Self::receive_entry_context_hints(theme, pending_resume_count, connectivity, cx),
                 gpui::ParentElement::child,
+            )
+    }
+
+    fn pending_resume_guide_strip(
+        theme: Theme,
+        target: &PendingResumeTarget,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let label = locale.resume_guide_banner(&target.name, target.saved_bytes);
+        row()
+            .justify_between()
+            .gap(px(10.))
+            .pl(px(14.))
+            .pr(px(6.))
+            .py(px(6.))
+            .rounded(px(12.))
+            .bg(Tone::Lavender.surface(theme))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(icon(Icon::Play, 15.).text_color(Tone::Lavender.text(theme)))
+                    .child(
+                        theme
+                            .label(label, 14.)
+                            .text_color(Tone::Lavender.text(theme))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    ),
+            )
+            .child(
+                Button::new("dismiss-resume-guide", "")
+                    .icon(Icon::Close)
+                    .style(ButtonStyle::Quiet)
+                    .compact()
+                    .tooltip(locale.text(Text::Dismiss))
+                    .on_press(cx.listener(|this, (), _, cx| {
+                        this.receive_ui.clear_pending_resume();
+                        cx.notify();
+                    })),
             )
     }
 

@@ -23,7 +23,7 @@ mod share_views;
 mod sharing;
 mod shell;
 mod supershare;
-mod transfer_views;
+mod transfers;
 
 use desktop::Desktop;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};

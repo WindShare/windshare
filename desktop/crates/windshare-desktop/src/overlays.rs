@@ -189,7 +189,7 @@ impl Desktop {
             Overlay::Help => (
                 locale.text(Text::About).into(),
                 DEFAULT_OVERLAY_WIDTH,
-                Self::about_preview(theme, cx).into_any_element(),
+                self.about_dialog(theme, cx).into_any_element(),
             ),
             Overlay::ReceivePreview => (
                 self.receive_preview_overlay_title(cx).into(),
@@ -279,7 +279,7 @@ impl Desktop {
             )
     }
 
-    fn about_preview(theme: Theme, cx: &Context<Self>) -> Div {
+    fn about_dialog(&self, theme: Theme, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         column()
             .gap(px(20.))
@@ -298,13 +298,14 @@ impl Desktop {
                     .line_height(px(28.))
                     .text_center(),
             )
-            .child(theme.separator())
-            .child(
-                theme
-                    .caption(locale.text(Text::AboutPreview))
-                    .text_center()
-                    .line_height(px(24.)),
-            )
+            .when(self.runtime.is_preview(), |col| {
+                col.child(theme.separator()).child(
+                    theme
+                        .caption(locale.text(Text::AboutPreview))
+                        .text_center()
+                        .line_height(px(24.)),
+                )
+            })
             .child(Self::button(
                 "about-done",
                 locale.text(Text::GotIt),

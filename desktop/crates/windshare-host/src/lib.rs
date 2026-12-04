@@ -47,10 +47,10 @@ pub use model::{
     BlockingReason, Completion, Connection, CreationBlock, Failure, Model, Operation,
     OperationState, Outcome, ReceiveBreadcrumb, ReceiveBrowseInput, ReceiveConnectivity,
     ReceiveContentPath, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure,
-    ReceiveOpenInput, ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
-    ReceiveTransferKind, ReceiveTransferState, RecoveryAction, RelayAvailability, RelayStatus,
-    SelectedRoot, Selection, SelectionCollision, SenderTrace, SenderTraceChange, Share, ShareState,
-    Snapshot, SourceOmission, SourceOmissions, StopReason,
+    ReceiveOpenInput, ReceiveRecoveryIntent, ReceiveSelection, ReceiveSession, ReceiveSessionState,
+    ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState, RecoveryAction, RelayAvailability,
+    RelayStatus, SelectedRoot, Selection, SelectionCollision, SenderTrace, SenderTraceChange,
+    Share, ShareState, Snapshot, SourceOmission, SourceOmissions, StopReason,
 };
 pub use preview::{
     PreviewCancelToken, ReceivePreviewData, ReceivePreviewError, ReceivePreviewImageFormat,

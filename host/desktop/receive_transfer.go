@@ -317,6 +317,15 @@ func (a *Application) receiveDismissLocked(request Request) error {
 	return nil
 }
 
+func (a *Application) receiveClearCompletedLocked() error {
+	for id, tr := range a.receives {
+		if tr.state == ReceiveTransferCompleted && !tr.running() && !tr.discarding && !tr.hasRetainedCheckpoint {
+			delete(a.receives, id)
+		}
+	}
+	return nil
+}
+
 func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
 	tr.pauseRequested = false
 	tr.err = nil
@@ -475,8 +484,11 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 		return
 	}
 
+	a.settleReceiveTaskLocked(tr, snap.Result)
+}
+
+func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result *engine.TaskResult[engine.ReceiveResult]) {
 	// Terminal settlement: detach from session exactly once and freeze terminal flags.
-	result := snap.Result
 	tr.task = nil
 	tr.bytesPerSecond = 0
 	a.detachTransferSessionLocked(tr)
@@ -499,10 +511,14 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 	case tr.pauseRequested:
 		tr.state = ReceiveTransferPaused
 		tr.err = nil
+		tr.itemFailures = nil
+		tr.omittedItemFailures = 0
 		tr.canRetry = !rec.NeedsNewLink()
 	case result.Outcome == engine.OutcomeCancelled:
 		tr.state = ReceiveTransferCancelled
 		tr.err = nil
+		tr.itemFailures = nil
+		tr.omittedItemFailures = 0
 		tr.canRetry = !rec.NeedsNewLink()
 	case result.Outcome == engine.OutcomePaused:
 		tr.state = ReceiveTransferPaused

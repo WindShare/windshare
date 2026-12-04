@@ -124,6 +124,8 @@ impl Desktop {
                 }
             }
             Action::Filter(filter) => self.filter = filter,
+            Action::TransferFilter(filter) => self.transfer_filter = filter,
+            Action::ClearCompletedTransfers => self.clear_completed_native_receives(cx),
             Action::ToggleGrid => self.grid = !self.grid,
             Action::Detail(id) => self.open_overlay(Overlay::Detail(id), window, cx),
             Action::Help => self.open_overlay(Overlay::Help, window, cx),
@@ -178,12 +180,6 @@ impl Desktop {
                     self.reveal_received_path(&target, cx);
                 } else {
                     self.navigate(Page::Transfers, window, cx);
-                }
-            }
-            Action::OpenReceiveLinkEntry => {
-                self.navigate(Page::Receive, window, cx);
-                if !self.runtime.is_preview() {
-                    self.reset_native_receive(window, cx);
                 }
             }
             Action::Toast(message) => self.notify(message, cx),

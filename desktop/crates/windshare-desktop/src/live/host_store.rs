@@ -266,6 +266,12 @@ impl HostStore {
         queued
     }
 
+    pub fn receive_clear_completed(&mut self, cx: &mut Context<Self>) -> bool {
+        let queued = self.controller.receive_clear_completed();
+        self.refresh(cx);
+        queued
+    }
+
     pub fn receive_refresh_retained(
         &mut self,
         destination: String,

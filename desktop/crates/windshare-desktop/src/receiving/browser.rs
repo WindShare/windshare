@@ -1,7 +1,7 @@
 use super::{
     preview_model::can_preview_entry,
     state::{EntrySelectionState, content_path_text},
-    transfer_dock::select_share_transfer_dock,
+    transfer_dock::{matching_resumable_transfers, select_share_transfer_dock},
 };
 use crate::{
     desktop::Desktop,
@@ -44,7 +44,19 @@ impl Desktop {
         let excluded_ops: &[&str] = dock
             .as_ref()
             .map_or(&[], |item| item.represented_ops.as_slice());
-        let retained = Self::matching_resumable_transfers_excluding(model, session, excluded_ops);
+        let preferred_op = self
+            .receive_ui
+            .pending_resume
+            .as_ref()
+            .map(|target| target.operation_id.as_str());
+        // Exclude both dock-represented and dock-dismissed transfers so hiding a paused
+        // summary from the bottom dock never rebounds it into the top resume banner.
+        let retained = matching_resumable_transfers(model, session, preferred_op, |op_id| {
+            excluded_ops.contains(&op_id) || self.receive_ui.is_dock_transfer_dismissed(op_id)
+        });
+        let guided_match = preferred_op
+            .is_some_and(|op| retained.first().is_some_and(|item| item.operation_id == op));
+        let mismatch = self.pending_resume_mismatch(session);
         let ancestry = session.ancestry_ids();
         let has_previewable_entry =
             session.can_download() && session.entries.iter().any(can_preview_entry);
@@ -84,8 +96,18 @@ impl Desktop {
                     .when(show_reconnecting, |col| {
                         col.child(Self::explorer_reconnecting_banner(theme, cx))
                     })
+                    .when_some(mismatch, |col, target| {
+                        col.child(Self::resume_mismatch_banner(theme, target, cx))
+                    })
                     .when_some(
-                        Self::retained_resume_banner(theme, &retained, false, cx),
+                        Self::retained_resume_banner(
+                            theme,
+                            &retained,
+                            false,
+                            guided_match,
+                            guided_match.then_some(&self.receive_ui.resume_focus),
+                            cx,
+                        ),
                         gpui::ParentElement::child,
                     )
                     .when_some(session.scan_discovered_entries, |col, count| {
