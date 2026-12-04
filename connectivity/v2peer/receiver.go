@@ -443,6 +443,10 @@ func (attempt *ReceiverAttempt) Outcome() ReceiverAttemptOutcome {
 	return attempt.outcome
 }
 
+// Close stops an unsettled attempt and waits for Done. If admitted retirement
+// has already committed (whether racing Close or after Done), Close joins
+// non-blocking signaling retirement and never detaches an admitted Lane;
+// callers abandoning the link must check Lane after Close and call DetachLane.
 func (attempt *ReceiverAttempt) Close() error {
 	if attempt == nil {
 		return nil
