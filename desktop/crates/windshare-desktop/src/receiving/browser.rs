@@ -1,5 +1,6 @@
-use super::state::{
-    EntrySelectionState, EntryTransferBadge, content_path_text, file_icon_for_name,
+use super::{
+    preview_model::can_preview_entry,
+    state::{EntrySelectionState, EntryTransferBadge, content_path_text, file_icon_for_name},
 };
 use crate::{
     desktop::Desktop,
@@ -144,11 +145,12 @@ impl Desktop {
                                 .compact()
                                 .disabled(!can_refresh)
                                 .tooltip(locale.text(Text::Refresh))
-                                .on_press(cx.listener(move |this, (), _, cx| {
+                                .on_press(cx.listener(move |this, (), window, cx| {
                                     this.browse_native_page(
                                         session_id.clone(),
                                         page_index,
                                         true,
+                                        window,
                                         cx,
                                     );
                                 })),
@@ -270,10 +272,11 @@ impl Desktop {
                                     .compact()
                                     .style(ButtonStyle::Ghost)
                                     .disabled(current || session.loading_page)
-                                    .on_press(cx.listener(move |this, (), _, cx| {
+                                    .on_press(cx.listener(move |this, (), window, cx| {
                                         this.browse_native_breadcrumb(
                                             session_id.clone(),
                                             index,
+                                            window,
                                             cx,
                                         );
                                     })),
@@ -344,15 +347,13 @@ impl Desktop {
                 .child(theme.caption(label));
         }
 
+        let has_previewable_entry =
+            session.can_download() && session.entries.iter().any(can_preview_entry);
         column()
             .when(session.loading_page, |el| el.opacity(0.6))
-            .children(
-                session
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .map(|(index, entry)| self.explorer_entry_row(theme, scope, index, entry, cx)),
-            )
+            .children(session.entries.iter().enumerate().map(|(index, entry)| {
+                self.explorer_entry_row(theme, scope, index, entry, has_previewable_entry, cx)
+            }))
     }
 
     fn explorer_entry_row(
@@ -361,6 +362,7 @@ impl Desktop {
         scope: &ExplorerScope<'_>,
         index: usize,
         entry: &ReceiveEntry,
+        reserve_preview_column: bool,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
@@ -403,6 +405,10 @@ impl Desktop {
         let session_id_open = session.session_id.clone();
         let dir_id = entry.node_id.clone();
         let dir_name = entry.name.clone();
+        let previewable = can_preview_entry(entry) && session.can_download();
+        let selecting = !self.receive_ui.selection_summary().is_empty();
+        let preview_session_row = session.session_id.clone();
+        let preview_entry_row = entry.clone();
         let file_toggle_entry = entry.clone();
         let file_toggle_ancestry = ancestry.to_vec();
         let middle = row()
@@ -413,16 +419,31 @@ impl Desktop {
             .py(px(4.))
             .when(is_dir && !session.loading_page, |el| {
                 el.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.browse_native_directory(
                             session_id_open.clone(),
                             dir_id.clone(),
                             dir_name.clone(),
+                            window,
                             cx,
                         );
                     }))
             })
-            .when(!is_dir, |el| {
+            .when(!is_dir && previewable && !selecting, |el| {
+                // When no batch selection is active, clicking a previewable file
+                // opens its lightbox directly; once selection starts, clicking any
+                // file row toggles selection so batch picking never triggers modals.
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_receive_preview_lightbox(
+                            preview_session_row.clone(),
+                            &preview_entry_row,
+                            window,
+                            cx,
+                        );
+                    }))
+            })
+            .when(!is_dir && (!previewable || selecting), |el| {
                 el.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.receive_ui
@@ -451,8 +472,10 @@ impl Desktop {
                 el.child(icon(Icon::Chevron, 16.).text_color(theme.muted_text()))
             });
 
+        let preview_session_btn = session.session_id.clone();
+        let preview_entry_btn = entry.clone();
         row()
-            .gap(px(12.))
+            .gap(px(10.))
             .px(px(8.))
             .py(px(8.))
             .rounded(px(10.))
@@ -461,6 +484,27 @@ impl Desktop {
             .hover(|style| style.bg(theme.inset()))
             .child(checkbox)
             .child(middle)
+            .when(previewable, |el| {
+                el.child(
+                    Button::new(("rx-preview", index), "")
+                        .icon(Icon::Eye)
+                        .style(ButtonStyle::Ghost)
+                        .compact()
+                        .tooltip(locale.text(Text::Preview))
+                        .on_press(cx.listener(move |this, (), window, cx| {
+                            this.open_receive_preview_lightbox(
+                                preview_session_btn.clone(),
+                                &preview_entry_btn,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .when(!previewable && reserve_preview_column, |el| {
+                // Keep the file size column aligned across previewable and non-previewable rows.
+                el.child(div().w(px(34.)).flex_shrink_0())
+            })
             .child(Self::explorer_entry_quick_download(
                 session,
                 index,
@@ -530,8 +574,8 @@ impl Desktop {
                     .style(ButtonStyle::Ghost)
                     .compact()
                     .disabled(session.page_index == 0 || session.loading_page)
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.browse_native_page(prev_session.clone(), prev_page, false, cx);
+                    .on_press(cx.listener(move |this, (), window, cx| {
+                        this.browse_native_page(prev_session.clone(), prev_page, false, window, cx);
                     })),
             )
             .child(theme.caption(locale.page_label(session.page_index)))
@@ -541,8 +585,8 @@ impl Desktop {
                     .style(ButtonStyle::Ghost)
                     .compact()
                     .disabled(!session.has_more || session.loading_page)
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.browse_native_page(next_session.clone(), next_page, false, cx);
+                    .on_press(cx.listener(move |this, (), window, cx| {
+                        this.browse_native_page(next_session.clone(), next_page, false, window, cx);
                     })),
             )
     }

@@ -1,6 +1,9 @@
 mod actions;
 mod browser;
 mod preview;
+mod preview_controller;
+mod preview_model;
+mod preview_view;
 mod single_file;
 mod state;
 

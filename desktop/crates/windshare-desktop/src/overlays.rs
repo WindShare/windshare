@@ -100,6 +100,15 @@ impl Desktop {
         let Some(frame) = self.overlays.pop() else {
             return;
         };
+        if matches!(frame.content, Overlay::ReceivePreview)
+            && self
+                .receive_ui
+                .active_preview
+                .as_ref()
+                .is_some_and(|preview| !preview.inline)
+        {
+            self.receive_ui.clear_preview(Some(window), cx);
+        }
         if matches!(frame.content, Overlay::SharingSetup(..)) && self.overlays.is_empty() {
             self.observe_active_network_setup(cx);
         }
@@ -141,11 +150,11 @@ impl Desktop {
     ) -> impl IntoElement {
         let locale = language(cx);
         let theme = Theme::current(window, cx);
-        let (title, width, content): (&str, f32, AnyElement) = match &frame.content {
+        let (title, width, content): (gpui::SharedString, f32, AnyElement) = match &frame.content {
             Overlay::Detail(id) => {
                 let share = self.shares.iter().find(|share| share.id == *id);
                 (
-                    locale.text(Text::ShareDetails),
+                    locale.text(Text::ShareDetails).into(),
                     detail_width(share, window),
                     self.share_detail(theme, *id, window, cx).into_any_element(),
                 )
@@ -158,7 +167,7 @@ impl Desktop {
                     locale.text(Text::ScanToReceive)
                 };
                 (
-                    title,
+                    title.into(),
                     share.map_or(DEFAULT_OVERLAY_WIDTH, |share| {
                         OVERLAY_PADDING
                             .mul_add(2., enlarged_qr_side(share, self.browser_trace, window))
@@ -168,32 +177,47 @@ impl Desktop {
                 )
             }
             Overlay::SharingSetup(_, dialog) => (
-                locale.text(dialog.read(cx).title()),
+                locale.text(dialog.read(cx).title()).into(),
                 DEFAULT_OVERLAY_WIDTH,
                 dialog.clone().into_any_element(),
             ),
             Overlay::Account(dialog) => (
-                locale.text(dialog.read(cx).title(cx)),
+                locale.text(dialog.read(cx).title(cx)).into(),
                 DEFAULT_OVERLAY_WIDTH,
                 dialog.clone().into_any_element(),
             ),
             Overlay::Help => (
-                locale.text(Text::About),
+                locale.text(Text::About).into(),
                 DEFAULT_OVERLAY_WIDTH,
                 Self::about_preview(theme, cx).into_any_element(),
             ),
+            Overlay::ReceivePreview => (
+                self.receive_preview_overlay_title(cx).into(),
+                Self::receive_preview_overlay_width(window),
+                self.receive_preview_lightbox(theme, window, cx)
+                    .into_any_element(),
+            ),
+        };
+        let is_preview_lightbox = matches!(frame.content, Overlay::ReceivePreview);
+        let subtitle = if is_preview_lightbox {
+            self.receive_preview_overlay_subtitle()
+        } else {
+            None
         };
         let modal = theme
             .card()
             .id(("dialog", frame.sequence))
             .role(Role::Dialog)
-            .aria_label(title)
+            .aria_label(title.clone())
             .w(px(width))
             .max_w(window.viewport_size().width - px(OVERLAY_MARGIN * 2.))
             .max_h(window.viewport_size().height - px(OVERLAY_MARGIN * 2.))
             .p(px(OVERLAY_PADDING))
-            .gap(px(26.))
-            .overflow_y_scroll()
+            .gap(px(if is_preview_lightbox { 16. } else { 26. }))
+            .when(
+                !is_preview_lightbox,
+                gpui::StatefulInteractiveElement::overflow_y_scroll,
+            )
             .shadow_sm()
             .track_focus(&frame.scope)
             .tab_group()
@@ -201,8 +225,20 @@ impl Desktop {
             .child(
                 row()
                     .justify_between()
+                    .items_start()
                     .gap(px(20.))
-                    .child(theme.heading(title, 26.))
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(
+                                theme
+                                    .heading(title, if is_preview_lightbox { 20. } else { 26. })
+                                    .truncate(),
+                            )
+                            .when_some(subtitle, |col, meta| col.child(theme.caption(meta))),
+                    )
                     .child(
                         Self::button(
                             "dialog-close",

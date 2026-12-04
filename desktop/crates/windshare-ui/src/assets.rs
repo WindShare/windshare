@@ -31,6 +31,9 @@ impl AssetSource for Assets {
             "chevron-down" => r#"<path d="m5 9 7 7 7-7"/>"#,
             "chevron-up" => r#"<path d="m5 15 7-7 7 7"/>"#,
             "expand" => r#"<path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5"/>"#,
+            "eye" => {
+                r#"<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>"#
+            }
             "link" => {
                 r#"<path d="m9 15 6-6M11 7l3-3a4.243 4.243 0 0 1 6 6l-3 3M7 11l-3 3a4.243 4.243 0 0 0 6 6l3-3"/>"#
             }

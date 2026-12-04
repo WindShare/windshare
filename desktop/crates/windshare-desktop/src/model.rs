@@ -100,6 +100,7 @@ pub enum Overlay {
         gpui::Entity<crate::network::SetupDialog>,
     ),
     Account(gpui::Entity<crate::account::AccountDialog>),
+    ReceivePreview,
 }
 
 impl std::fmt::Debug for Overlay {
@@ -112,6 +113,7 @@ impl std::fmt::Debug for Overlay {
                 formatter.debug_tuple("SharingSetup").field(target).finish()
             }
             Self::Account(_) => formatter.write_str("Account"),
+            Self::ReceivePreview => formatter.write_str("ReceivePreview"),
         }
     }
 }

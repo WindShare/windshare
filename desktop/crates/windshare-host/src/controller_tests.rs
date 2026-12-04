@@ -8,6 +8,7 @@ fn controller() -> (Controller, mpsc::Receiver<Command>) {
         Controller {
             shared: Arc::new(Shared {
                 model: Mutex::new(Arc::new(Model::default())),
+                endpoint: Mutex::new(None),
                 closing: AtomicBool::new(false),
                 account_view_visible: AtomicBool::new(false),
                 updates,

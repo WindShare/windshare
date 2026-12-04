@@ -74,6 +74,7 @@ fn connect(endpoint: &Endpoint) -> Result<WebSocket<TcpStream>> {
 
 pub fn run(shared: &Shared, commands: &Receiver<Command>) -> Result<()> {
     let host = Host::start().context("start local engine host")?;
+    *shared.endpoint.lock().expect("endpoint lock") = Some(host.endpoint.clone());
     tracing::info!(event = "desktop.host_started", session_id = %host.endpoint.session_id,
         log_directory = %host.endpoint.log_directory);
     shared.update(|draft| {
@@ -108,6 +109,7 @@ pub fn run(shared: &Shared, commands: &Receiver<Command>) -> Result<()> {
             .wake
             .wait(&mut polling::Events::new(), Some(RETRY_INTERVAL))?;
     }
+    *shared.endpoint.lock().expect("endpoint lock") = None;
     shared.update(|draft| draft.set_connection(Connection::Closing));
     let session_id = host.endpoint.session_id.clone();
     let started = Instant::now();

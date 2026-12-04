@@ -9,30 +9,37 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/windshare/windshare/engine"
 )
 
 const (
-	maximumClients      = 8
-	maximumMessageBytes = 256 * 1024
-	refreshInterval     = 5 * time.Second
-	writeTimeout        = 2 * time.Second
+	maximumClients           = 8
+	maximumConcurrentPreview = 4
+	maximumMessageBytes      = 256 * 1024
+	refreshInterval          = 5 * time.Second
+	writeTimeout             = 2 * time.Second
 )
 
 type server struct {
-	app         *Application
-	token       string
-	address     string
-	http        *http.Server
-	listener    net.Listener
-	mu          sync.Mutex
-	connections map[*websocket.Conn]struct{}
-	closing     bool
-	workers     sync.WaitGroup
-	done        chan struct{}
+	app          *Application
+	token        string
+	address      string
+	ctx          context.Context
+	cancel       context.CancelFunc
+	previewSlots chan struct{}
+	http         *http.Server
+	listener     net.Listener
+	mu           sync.Mutex
+	connections  map[*websocket.Conn]struct{}
+	closing      bool
+	workers      sync.WaitGroup
+	done         chan struct{}
 }
 
 func listen(app *Application, token string) (*server, error) {
@@ -40,9 +47,23 @@ func listen(app *Application, token string) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &server{app: app, token: token, address: listener.Addr().String(), listener: listener,
-		connections: make(map[*websocket.Conn]struct{}), done: make(chan struct{})}
-	s.http = &http.Server{Handler: http.HandlerFunc(s.serve), ReadHeaderTimeout: writeTimeout}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &server{
+		app:          app,
+		token:        token,
+		address:      listener.Addr().String(),
+		ctx:          ctx,
+		cancel:       cancel,
+		previewSlots: make(chan struct{}, maximumConcurrentPreview),
+		listener:     listener,
+		connections:  make(map[*websocket.Conn]struct{}),
+		done:         make(chan struct{}),
+	}
+	s.http = &http.Server{
+		Handler:           http.HandlerFunc(s.serve),
+		ReadHeaderTimeout: writeTimeout,
+		BaseContext:       func(net.Listener) context.Context { return s.ctx },
+	}
 	go func() {
 		defer close(s.done)
 		if err := s.http.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -53,14 +74,28 @@ func listen(app *Application, token string) (*server, error) {
 }
 
 func (s *server) serve(w http.ResponseWriter, r *http.Request) {
-	// Native clients use an Authorization header. Browser-origin handshakes and
-	// alternate Host values are rejected before upgrading, including loopback DNS rebinding.
-	if r.Method != http.MethodGet || r.URL.Path != "/control" || r.URL.RawQuery != "" ||
-		r.Host != s.address || r.Header.Get("Origin") != "" ||
+	// Native clients use an Authorization header. Browser-origin requests and
+	// alternate Host values are rejected on every route, including loopback DNS rebinding.
+	if r.Method != http.MethodGet || r.Host != s.address || r.Header.Get("Origin") != "" ||
 		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.token)) != 1 {
 		http.Error(w, "unauthorized local control request", http.StatusUnauthorized)
 		return
 	}
+	switch r.URL.Path {
+	case "/control":
+		if r.URL.RawQuery != "" {
+			http.Error(w, "unauthorized local control request", http.StatusUnauthorized)
+			return
+		}
+		s.serveControl(w, r)
+	case "/receive/preview":
+		s.serveReceivePreview(w, r)
+	default:
+		http.Error(w, "unauthorized local control request", http.StatusUnauthorized)
+	}
+}
+
+func (s *server) serveControl(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if s.closing || len(s.connections) >= maximumClients {
 		s.mu.Unlock()
@@ -83,6 +118,189 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 		s.workers.Done()
 	}()
 	s.control(conn)
+}
+
+func (s *server) serveReceivePreview(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		writePreviewError(w, http.StatusServiceUnavailable, failure("preview_session_unavailable", engine.ErrClosed))
+		return
+	}
+	s.workers.Add(1)
+	s.mu.Unlock()
+	defer s.workers.Done()
+
+	select {
+	case s.previewSlots <- struct{}{}:
+		defer func() { <-s.previewSlots }()
+	case <-r.Context().Done():
+		return
+	}
+
+	req, sessionID, err := parsePreviewRequest(r)
+	if err != nil {
+		writePreviewError(w, http.StatusBadRequest, failure("invalid_preview_request", err))
+		return
+	}
+	handle, stageCtx, err := s.app.resolveReceivePreviewSession(sessionID)
+	if err != nil {
+		writePreviewError(w, http.StatusConflict, failure("preview_session_unavailable", err))
+		return
+	}
+
+	previewCtx, cancelPreview := context.WithCancel(r.Context())
+	defer cancelPreview()
+	stopOnStageDetach := context.AfterFunc(stageCtx, cancelPreview)
+	defer stopOnStageDetach()
+
+	var (
+		headersSent  bool
+		expectedBody uint64
+		writtenBody  uint64
+		resolvedMeta engine.FilePreviewMeta
+	)
+	streamErr := handle.StreamFilePreview(previewCtx, req, func(meta engine.FilePreviewMeta) (io.Writer, error) {
+		headersSent = true
+		expectedBody = meta.PayloadSize
+		resolvedMeta = meta
+		headers := w.Header()
+		headers.Set("Content-Type", meta.MIMEType)
+		headers.Set("Content-Length", strconv.FormatUint(meta.PayloadSize, 10))
+		headers.Set("Cache-Control", "no-store")
+		headers.Set("X-WindShare-Preview-Kind", string(meta.Kind))
+		headers.Set("X-WindShare-Preview-File-Size", strconv.FormatUint(meta.FileSize, 10))
+		if meta.Kind == engine.FilePreviewImage {
+			headers.Set("X-WindShare-Preview-Width", strconv.FormatUint(uint64(meta.Width), 10))
+			headers.Set("X-WindShare-Preview-Height", strconv.FormatUint(uint64(meta.Height), 10))
+		} else {
+			headers.Set("X-WindShare-Preview-Truncated", strconv.FormatBool(meta.Truncated))
+		}
+		w.WriteHeader(http.StatusOK)
+		return &countingWriter{w: w, written: &writtenBody}, nil
+	})
+	if streamErr != nil {
+		status, payload := classifyPreviewHTTPError(streamErr)
+		if !errors.Is(streamErr, context.Canceled) {
+			s.app.deps.log("host.receive_preview_failed", map[string]any{
+				"session_id":   sessionID,
+				"mode":         string(req.Mode),
+				"headers_sent": headersSent,
+				"error_code":   payload.Code,
+				"engine_code":  payload.EngineCode,
+				"error":        payload.Message,
+			})
+		}
+		if !headersSent {
+			writePreviewError(w, status, payload)
+			return
+		}
+		if writtenBody < expectedBody {
+			// Abort mid-stream HTTP/1.1 transfer cleanly so the client observes
+			// truncation instead of accepting an incomplete preview body.
+			panic(http.ErrAbortHandler)
+		}
+		return
+	}
+	s.app.deps.log("host.receive_preview_completed", map[string]any{
+		"session_id":    sessionID,
+		"mode":          string(req.Mode),
+		"kind":          string(resolvedMeta.Kind),
+		"mime_type":     resolvedMeta.MIMEType,
+		"payload_bytes": resolvedMeta.PayloadSize,
+		"truncated":     resolvedMeta.Truncated,
+	})
+}
+
+type countingWriter struct {
+	w       io.Writer
+	written *uint64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	if n > 0 {
+		*c.written += uint64(n)
+	}
+	return n, err
+}
+
+func parsePreviewRequest(r *http.Request) (engine.FilePreviewRequest, string, error) {
+	q := r.URL.Query()
+	sessionID := strings.TrimSpace(q.Get("session_id"))
+	if sessionID == "" {
+		return engine.FilePreviewRequest{}, "", errors.New("session_id is required")
+	}
+	fileID, err := decodeFileID(q.Get("file_id"))
+	if err != nil {
+		return engine.FilePreviewRequest{}, "", err
+	}
+	var expectedSize *uint64
+	if rawSize := strings.TrimSpace(q.Get("expected_size")); rawSize != "" {
+		parsed, parseErr := strconv.ParseUint(rawSize, 10, 64)
+		if parseErr != nil {
+			return engine.FilePreviewRequest{}, "", errors.New("invalid expected_size")
+		}
+		expectedSize = &parsed
+	}
+	var mode engine.FilePreviewMode
+	switch strings.TrimSpace(q.Get("mode")) {
+	case "", "manual":
+		mode = engine.FilePreviewManual
+	case "auto":
+		mode = engine.FilePreviewAutoPhoto
+	default:
+		return engine.FilePreviewRequest{}, "", errors.New("unsupported preview mode")
+	}
+	allowText := mode == engine.FilePreviewManual
+	if rawText := strings.TrimSpace(q.Get("allow_text")); rawText != "" {
+		switch rawText {
+		case "1", "true":
+			allowText = true
+		case "0", "false":
+			allowText = false
+		default:
+			return engine.FilePreviewRequest{}, "", errors.New("invalid allow_text")
+		}
+	}
+	return engine.FilePreviewRequest{
+		FileID:       fileID,
+		ExpectedSize: expectedSize,
+		Mode:         mode,
+		AllowText:    allowText,
+	}, sessionID, nil
+}
+
+func classifyPreviewHTTPError(err error) (int, *Failure) {
+	switch {
+	case errors.Is(err, engine.ErrPreviewAutoDeferred):
+		return http.StatusConflict, failure("preview_deferred", err)
+	case errors.Is(err, engine.ErrPreviewRevisionChanged):
+		return http.StatusConflict, failure("preview_revision_changed", err)
+	case errors.Is(err, engine.ErrPreviewTooLarge):
+		return http.StatusRequestEntityTooLarge, failure("preview_too_large", err)
+	case errors.Is(err, engine.ErrPreviewUnsupported):
+		return http.StatusUnsupportedMediaType, failure("preview_unsupported", err)
+	case errors.Is(err, engine.ErrPreviewCorrupt):
+		return http.StatusUnprocessableEntity, failure("preview_corrupt", err)
+	case errors.Is(err, engine.ErrClosed):
+		return http.StatusServiceUnavailable, failure("preview_session_unavailable", err)
+	default:
+		return http.StatusBadGateway, engineFailure("preview_failed", err)
+	}
+}
+
+func writePreviewError(w http.ResponseWriter, status int, payload *Failure) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		http.Error(w, payload.Message, status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
 }
 
 func readRequests(ctx context.Context, conn *websocket.Conn, requests chan<- Request) {
@@ -184,6 +402,7 @@ func writeMessage(ctx context.Context, conn *websocket.Conn, message Message) bo
 func (s *server) close() {
 	s.mu.Lock()
 	s.closing = true
+	s.cancel()
 	for conn := range s.connections {
 		_ = conn.CloseNow()
 	}

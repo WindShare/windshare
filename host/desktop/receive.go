@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -28,6 +29,7 @@ type receiveSessionHandle interface {
 	Done() <-chan struct{}
 	Observations() <-chan engine.Observation
 	ListDirectoryPage(ctx context.Context, directory catalog.DirectoryID, pageIndex uint32, forceRefresh bool) (engine.ReceiveDirectoryPage, error)
+	StreamFilePreview(ctx context.Context, request engine.FilePreviewRequest, onReady func(engine.FilePreviewMeta) (io.Writer, error)) error
 	Close()
 }
 
@@ -46,6 +48,9 @@ func (a *engineReceiveSessionAdapter) Observations() <-chan engine.Observation {
 }
 func (a *engineReceiveSessionAdapter) ListDirectoryPage(ctx context.Context, directory catalog.DirectoryID, pageIndex uint32, forceRefresh bool) (engine.ReceiveDirectoryPage, error) {
 	return a.session.ListDirectoryPage(ctx, directory, pageIndex, forceRefresh)
+}
+func (a *engineReceiveSessionAdapter) StreamFilePreview(ctx context.Context, request engine.FilePreviewRequest, onReady func(engine.FilePreviewMeta) (io.Writer, error)) error {
+	return a.session.StreamFilePreview(ctx, request, onReady)
 }
 func (a *engineReceiveSessionAdapter) Close() { a.session.Close() }
 
@@ -97,6 +102,8 @@ type receiveSessionRecord struct {
 	err                   *Failure
 
 	stageActive     bool
+	stageCtx        context.Context
+	stageCancel     context.CancelFunc
 	activeTransfers int
 	closed          bool
 	handle          receiveSessionHandle
@@ -166,6 +173,7 @@ func (a *Application) receiveOpenLocked(request Request) error {
 
 	a.detachReceiveStageLocked()
 	id := a.nextReceiveSessionIDLocked()
+	stageCtx, stageCancel := context.WithCancel(a.lifetime)
 	openCtx, openCancel := context.WithCancel(a.lifetime)
 	rec := &receiveSessionRecord{
 		id:            id,
@@ -174,6 +182,8 @@ func (a *Application) receiveOpenLocked(request Request) error {
 		hasCapability: true,
 		connectivity:  connectivity,
 		stageActive:   true,
+		stageCtx:      stageCtx,
+		stageCancel:   stageCancel,
 		openCancel:    openCancel,
 	}
 	a.receiveSessions[id] = rec
@@ -341,6 +351,10 @@ func (a *Application) detachReceiveStageLocked() {
 	}
 	a.receiveStage = nil
 	rec.stageActive = false
+	if rec.stageCancel != nil {
+		rec.stageCancel()
+		rec.stageCancel = nil
+	}
 	if rec.browseCancel != nil {
 		rec.browseCancel()
 		rec.browseCancel = nil
@@ -348,6 +362,24 @@ func (a *Application) detachReceiveStageLocked() {
 	rec.loadingPage = false
 	rec.loadingTarget = nil
 	a.releaseReceiveSessionIfUnusedLocked(rec)
+}
+
+func (a *Application) resolveReceivePreviewSession(sessionID string) (receiveSessionHandle, context.Context, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closing {
+		return nil, nil, engine.ErrClosed
+	}
+	var rec *receiveSessionRecord
+	if sessionID != "" {
+		rec = a.receiveSessions[sessionID]
+	} else {
+		rec = a.receiveStage
+	}
+	if rec == nil || !rec.stageActive || !rec.attachable() || rec.stageCtx == nil {
+		return nil, nil, errors.New("receive session is unavailable for preview")
+	}
+	return rec.handle, rec.stageCtx, nil
 }
 
 func (a *Application) releaseReceiveSessionIfUnusedLocked(rec *receiveSessionRecord) {

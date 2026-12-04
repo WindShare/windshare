@@ -1,5 +1,6 @@
+use super::preview_controller::{ActiveReceivePreview, drop_preview_image};
 use crate::localization::{Language, Text};
-use gpui::{AppContext, Context, Entity};
+use gpui::{App, AppContext, Context, Entity, Window};
 use std::{collections::HashMap, path::Path};
 use windshare_host::{
     Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection,
@@ -328,6 +329,9 @@ pub struct ReceiveUiState {
     selection: SelectionState,
     entry_transfers: HashMap<String, EntryTransferTrack>,
     pub inline_transfer_op: Option<String>,
+    pub active_preview: Option<ActiveReceivePreview>,
+    preview_generation: u64,
+    auto_preview_attempted: Option<(String, String)>,
 }
 
 impl ReceiveUiState {
@@ -343,6 +347,42 @@ impl ReceiveUiState {
             selection: SelectionState::default(),
             entry_transfers: HashMap::new(),
             inline_transfer_op: None,
+            active_preview: None,
+            preview_generation: 0,
+            auto_preview_attempted: None,
+        }
+    }
+
+    pub const fn next_preview_generation(&mut self) -> u64 {
+        self.preview_generation += 1;
+        self.preview_generation
+    }
+
+    pub fn mark_auto_preview_attempted(&mut self, session_id: &str, file_id: &str) -> bool {
+        if self
+            .auto_preview_attempted
+            .as_ref()
+            .is_some_and(|(sid, fid)| sid == session_id && fid == file_id)
+        {
+            return false;
+        }
+        self.auto_preview_attempted = Some((session_id.to_owned(), file_id.to_owned()));
+        true
+    }
+
+    pub fn clear_preview(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        if let Some(previous) = self.active_preview.take() {
+            drop_preview_image(&previous, window, cx);
+        }
+    }
+
+    pub fn cancel_loading_preview(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        if self
+            .active_preview
+            .as_ref()
+            .is_some_and(ActiveReceivePreview::is_loading)
+        {
+            self.clear_preview(window, cx);
         }
     }
 
@@ -356,7 +396,7 @@ impl ReceiveUiState {
         });
     }
 
-    pub fn sync_session(&mut self, session_id: Option<&str>) {
+    pub fn sync_session(&mut self, session_id: Option<&str>) -> bool {
         let next = session_id.unwrap_or_default();
         if self.session_id != next {
             self.session_id.clear();
@@ -364,7 +404,10 @@ impl ReceiveUiState {
             self.selection.clear();
             self.entry_transfers.clear();
             self.inline_transfer_op = None;
+            self.auto_preview_attempted = None;
+            return true;
         }
+        false
     }
 
     pub fn clear_selection(&mut self) {

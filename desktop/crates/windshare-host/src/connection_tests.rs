@@ -11,6 +11,7 @@ fn pending_create() -> (Shared, BTreeMap<u64, Request>) {
     });
     let shared = Shared {
         model: Mutex::new(Arc::new(model)),
+        endpoint: Mutex::new(None),
         closing: AtomicBool::new(false),
         account_view_visible: AtomicBool::new(false),
         updates: async_channel::bounded(1).0,
@@ -264,6 +265,7 @@ fn cancel_setup_same_revision_reply_settles_against_authoritative_setup() {
     for (label, setup_json, expected) in cases {
         let shared = Shared {
             model: Mutex::new(Arc::new(Model::default())),
+            endpoint: Mutex::new(None),
             closing: AtomicBool::new(false),
             account_view_visible: AtomicBool::new(false),
             updates: async_channel::bounded(1).0,
@@ -507,6 +509,7 @@ fn guest_setup_pending_clears_when_approval_clears_or_setup_is_superseded() {
 fn guest_setup_same_revision_reply_clears_pending_state() {
     let shared = Shared {
         model: Mutex::new(Arc::new(Model::default())),
+        endpoint: Mutex::new(None),
         closing: AtomicBool::new(false),
         account_view_visible: AtomicBool::new(false),
         updates: async_channel::bounded(1).0,

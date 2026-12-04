@@ -12,6 +12,7 @@ fn shared() -> Arc<Shared> {
             session_id: Some("fixture".into()),
             ..Model::default()
         })),
+        endpoint: Mutex::new(None),
         closing: AtomicBool::new(false),
         account_view_visible: AtomicBool::new(false),
         updates: async_channel::bounded(1).0,

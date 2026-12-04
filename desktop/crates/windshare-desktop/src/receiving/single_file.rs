@@ -1,4 +1,7 @@
-use super::state::file_icon_for_name;
+use super::{
+    preview_controller::PreviewContent, preview_model::file_preview_capability,
+    state::file_icon_for_name,
+};
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
@@ -8,8 +11,8 @@ use crate::{
 use gpui::{Div, prelude::*, px};
 use std::fmt::Write as _;
 use windshare_host::{
-    Model, ReceiveEntry, ReceiveSelection, ReceiveSession, ReceiveTransfer, ReceiveTransferKind,
-    ReceiveTransferState,
+    Model, ReceiveEntry, ReceivePreviewMode, ReceiveSelection, ReceiveSession, ReceiveTransfer,
+    ReceiveTransferKind, ReceiveTransferState,
 };
 use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, icon, row};
 
@@ -141,34 +144,77 @@ impl Desktop {
         } else {
             Vec::new()
         };
+        let active_preview = self.receive_ui.active_preview.as_ref().filter(|preview| {
+            preview.inline && preview.matches_file(&session.session_id, &entry.node_id)
+        });
+        let showing_media_stage = active_preview.is_some_and(|preview| {
+            matches!(
+                preview.content,
+                PreviewContent::Image { .. }
+                    | PreviewContent::Text { .. }
+                    | PreviewContent::Failed { .. }
+                    | PreviewContent::Loading { automatic: false }
+            )
+        });
+        let can_manual_preview = active_preview.is_none()
+            && session.can_download()
+            && file_preview_capability(&entry.name, entry.size).is_supported();
+
+        let hero = if let Some(preview) = active_preview.filter(|_| showing_media_stage) {
+            column()
+                .items_center()
+                .gap(px(10.))
+                .py(px(2.))
+                .child(
+                    theme
+                        .heading(display_name, 21.)
+                        .text_center()
+                        .max_w(px(620.)),
+                )
+                .child(Self::inline_single_file_preview(
+                    theme, session, entry, preview, cx,
+                ))
+        } else {
+            column()
+                .items_center()
+                .gap(px(16.))
+                .py(px(12.))
+                .child(theme.icon_tile(symbol, tone, 64.))
+                .child(
+                    theme
+                        .heading(display_name, 24.)
+                        .text_center()
+                        .max_w(px(620.)),
+                )
+                .when(!size_label.is_empty(), |col| {
+                    col.child(theme.caption(size_label))
+                })
+                .when_some(active_preview, |col, preview| {
+                    col.child(Self::inline_single_file_preview(
+                        theme, session, entry, preview, cx,
+                    ))
+                })
+        };
 
         column()
-            .gap(px(22.))
+            .gap(px(if showing_media_stage { 14. } else { 22. }))
             .child(Self::native_session_topbar(theme, session, None, false, cx))
             .when_some(
                 Self::retained_resume_banner(theme, &retained, true, cx),
                 gpui::ParentElement::child,
             )
-            .child(reveal(
-                column()
-                    .items_center()
-                    .gap(px(16.))
-                    .py(px(12.))
-                    .child(theme.icon_tile(symbol, tone, 64.))
-                    .child(
-                        theme
-                            .heading(display_name, 24.)
-                            .text_center()
-                            .max_w(px(620.)),
-                    )
-                    .when(!size_label.is_empty(), |col| {
-                        col.child(theme.caption(size_label))
-                    }),
-                "native-single-file",
-                cx.reduce_motion(),
-            ))
+            .child(reveal(hero, "native-single-file", cx.reduce_motion()))
             .child(inline_transfer.map_or_else(
-                || self.single_file_download_controls(theme, session, entry, cx),
+                || {
+                    self.single_file_download_controls(
+                        theme,
+                        session,
+                        entry,
+                        can_manual_preview,
+                        showing_media_stage,
+                        cx,
+                    )
+                },
                 |transfer| Self::inline_single_file_transfer(theme, transfer, cx),
             ))
     }
@@ -178,35 +224,62 @@ impl Desktop {
         _theme: Theme,
         session: &ReceiveSession,
         entry: &ReceiveEntry,
+        can_manual_preview: bool,
+        compact_stack: bool,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
         let session_id = session.session_id.clone();
+        let preview_session_id = session.session_id.clone();
+        let preview_entry = entry.clone();
         let canonical = entry.canonical_path.clone();
         let display_name = entry.name.clone();
         let enabled = session.can_download();
 
         column()
             .items_center()
-            .gap(px(16.))
+            .gap(px(if compact_stack { 10. } else { 16. }))
             .child(Self::save_folder_pill("single-save-folder", cx))
             .child(
-                Button::new("receive-single-file", locale.text(Text::ReceiveFile))
-                    .icon(Icon::Download)
-                    .style(ButtonStyle::Primary)
-                    .large()
-                    .disabled(!enabled)
-                    .focus_handle(&self.primary_focus)
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.start_native_receive_download(
-                            session_id.clone(),
-                            ReceiveSelection::Paths(vec![canonical.clone()]),
-                            Some(display_name.clone()),
-                            Some(ReceiveTransferKind::File),
-                            true,
-                            cx,
-                        );
-                    })),
+                row()
+                    .justify_center()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .when(can_manual_preview, |el| {
+                        el.child(
+                            Button::new("preview-single-file", locale.text(Text::Preview))
+                                .icon(Icon::Eye)
+                                .style(ButtonStyle::Secondary)
+                                .large()
+                                .on_press(cx.listener(move |this, (), window, cx| {
+                                    this.start_single_file_preview(
+                                        preview_session_id.clone(),
+                                        &preview_entry,
+                                        ReceivePreviewMode::Manual,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("receive-single-file", locale.text(Text::ReceiveFile))
+                            .icon(Icon::Download)
+                            .style(ButtonStyle::Primary)
+                            .large()
+                            .disabled(!enabled)
+                            .focus_handle(&self.primary_focus)
+                            .on_press(cx.listener(move |this, (), _, cx| {
+                                this.start_native_receive_download(
+                                    session_id.clone(),
+                                    ReceiveSelection::Paths(vec![canonical.clone()]),
+                                    Some(display_name.clone()),
+                                    Some(ReceiveTransferKind::File),
+                                    true,
+                                    cx,
+                                );
+                            })),
+                    ),
             )
     }
 

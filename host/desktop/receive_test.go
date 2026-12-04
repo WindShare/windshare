@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -77,6 +78,10 @@ func (f *fakeReceiveSession) ListDirectoryPage(_ context.Context, dir catalog.Di
 	page.DirectoryID = dir
 	page.PageIndex = pageIndex
 	return page, nil
+}
+
+func (f *fakeReceiveSession) StreamFilePreview(_ context.Context, _ engine.FilePreviewRequest, _ func(engine.FilePreviewMeta) (io.Writer, error)) error {
+	return engine.ErrPreviewUnsupported
 }
 
 func (f *fakeReceiveSession) Close() {

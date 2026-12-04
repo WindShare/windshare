@@ -278,6 +278,7 @@ impl Desktop {
             self.refresh_retained_receives(cx);
         }
         self.page = page;
+        self.clear_modal_receive_preview_on_navigate(window, cx);
         self.overlays.clear();
         self.network_ui.clear_transient();
         self.sync_account_settings_route(cx);
@@ -368,6 +369,8 @@ impl Desktop {
         } else if key.key == "escape" && !self.overlays.is_empty() {
             self.close_overlay(window, cx);
             cx.notify();
+        } else if self.handle_receive_preview_key(key, window, cx) {
+            cx.stop_propagation();
         } else if key.modifiers.control && key.key == "n" {
             self.dispatch(Action::NewShare, window, cx);
         } else if key.modifiers.control && key.key == "k" && self.overlays.is_empty() {

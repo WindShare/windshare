@@ -1,0 +1,344 @@
+package receive
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/content"
+	"github.com/windshare/windshare/core/session/receivercontinuation"
+	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/engine/internal/preview"
+)
+
+const (
+	previewStreamChunkBytes uint64 = 1 << 20
+	previewReleaseTimeout          = 2 * time.Second
+)
+
+type FilePreviewKind string
+
+const (
+	FilePreviewImage FilePreviewKind = "image"
+	FilePreviewText  FilePreviewKind = "text"
+)
+
+type FilePreviewMode string
+
+const (
+	FilePreviewManual    FilePreviewMode = "manual"
+	FilePreviewAutoPhoto FilePreviewMode = "auto"
+)
+
+type FilePreviewRequest struct {
+	FileID       catalog.FileID
+	ExpectedSize *uint64
+	Mode         FilePreviewMode
+	AllowText    bool
+}
+
+type FilePreviewMeta struct {
+	Kind        FilePreviewKind
+	MIMEType    string
+	FileSize    uint64
+	PayloadSize uint64
+	Width       uint32
+	Height      uint32
+	Truncated   bool
+}
+
+var (
+	ErrPreviewUnsupported     = preview.ErrUnsupportedFormat
+	ErrPreviewTooLarge        = preview.ErrTooLarge
+	ErrPreviewRevisionChanged = preview.ErrRevisionChanged
+	ErrPreviewAutoDeferred    = preview.ErrAutoDeferred
+	ErrPreviewCorrupt         = preview.ErrCorrupt
+)
+
+// StreamFilePreview opens a bounded preview of one remote file on this session,
+// validates untrusted image/GIF/text headers before calling onReady, streams the
+// verified bytes to the returned writer, and always releases both the remote
+// revision handle and session content lease before returning.
+func (s *Session) StreamFilePreview(
+	ctx context.Context,
+	request FilePreviewRequest,
+	onReady func(FilePreviewMeta) (io.Writer, error),
+) error {
+	if ctx == nil || request.FileID.IsZero() || onReady == nil {
+		return errInvalidRequest
+	}
+	mode := request.Mode
+	if mode == "" {
+		mode = FilePreviewManual
+	}
+	if mode != FilePreviewManual && mode != FilePreviewAutoPhoto {
+		return errInvalidRequest
+	}
+
+	lease, err := s.AcquireContent(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer lease.Release()
+
+	opCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopSession := context.AfterFunc(lease.Context(), cancel)
+	defer stopSession()
+
+	cont := lease.Continuation()
+	opened, err := cont.OpenRevision(opCtx, request.FileID)
+	if err != nil {
+		return classifyPreviewError(err)
+	}
+	defer func() {
+		releaseCtx, releaseCancel := context.WithTimeout(lease.Context(), previewReleaseTimeout)
+		defer releaseCancel()
+		_ = cont.ReleaseRevision(releaseCtx, opened.Handle)
+	}()
+
+	descriptor := opened.Descriptor
+	exactSize := descriptor.ExactSize()
+	if request.ExpectedSize != nil && *request.ExpectedSize != exactSize {
+		return fmt.Errorf("%w: expected %d bytes, remote reports %d", ErrPreviewRevisionChanged, *request.ExpectedSize, exactSize)
+	}
+
+	readSpan := func(offset, length uint64) ([]byte, error) {
+		data, readErr := readPreviewRange(opCtx, cont, opened.Handle, descriptor, offset, length)
+		if readErr != nil {
+			return nil, classifyPreviewError(readErr)
+		}
+		lease.ObserveContent(opCtx)
+		return data, nil
+	}
+
+	if exactSize == 0 {
+		return streamTextPreview(mode, request.AllowText, nil, 0, onReady)
+	}
+
+	initialLen := min(exactSize, preview.HeaderWindowBytes)
+	initial, err := readSpan(0, initialLen)
+	if err != nil {
+		return err
+	}
+
+	header, isImage, err := preview.SniffImageHeader(initial, exactSize, readSpan)
+	if err != nil {
+		if mode == FilePreviewAutoPhoto {
+			return fmt.Errorf("%w: %w", ErrPreviewAutoDeferred, err)
+		}
+		return err
+	}
+	if isImage {
+		return streamImagePreview(mode, header, exactSize, initial, readSpan, onReady)
+	}
+
+	if mode == FilePreviewAutoPhoto {
+		return fmt.Errorf("%w: file is not a previewable still photo", ErrPreviewAutoDeferred)
+	}
+	if !request.AllowText {
+		return fmt.Errorf("%w: file is not a supported image", ErrPreviewUnsupported)
+	}
+
+	prefix := initial
+	targetTextLen := min(exactSize, preview.MaxTextBytes)
+	if uint64(len(prefix)) < targetTextLen {
+		rest, restErr := readSpan(uint64(len(prefix)), targetTextLen-uint64(len(prefix)))
+		if restErr != nil {
+			return restErr
+		}
+		combined := make([]byte, len(prefix)+len(rest))
+		copy(combined, prefix)
+		copy(combined[len(prefix):], rest)
+		prefix = combined
+	}
+	return streamTextPreview(mode, request.AllowText, prefix, exactSize, onReady)
+}
+
+func streamImagePreview(
+	mode FilePreviewMode,
+	header preview.ImageHeader,
+	exactSize uint64,
+	initial []byte,
+	readSpan preview.WindowReader,
+	onReady func(FilePreviewMeta) (io.Writer, error),
+) error {
+	if mode == FilePreviewAutoPhoto {
+		if err := preview.RequireAutoPhoto(header, exactSize); err != nil {
+			return err
+		}
+	}
+
+	meta := FilePreviewMeta{
+		Kind:        FilePreviewImage,
+		MIMEType:    header.MIMEType,
+		FileSize:    exactSize,
+		PayloadSize: exactSize,
+		Width:       header.Width,
+		Height:      header.Height,
+	}
+
+	// Validate full GIF block framing before advertising HTTP 200 so multi-frame
+	// memory bombs are rejected deterministically before GPUI decodes frames.
+	if header.MIMEType == "image/gif" {
+		return streamGifPreview(header, meta, initial, readSpan, onReady)
+	}
+
+	writer, err := onReady(meta)
+	if err != nil {
+		return err
+	}
+	if err := writeAll(writer, initial); err != nil {
+		return err
+	}
+	for offset := uint64(len(initial)); offset < exactSize; {
+		chunkLen := min(previewStreamChunkBytes, exactSize-offset)
+		chunk, readErr := readSpan(offset, chunkLen)
+		if readErr != nil {
+			return readErr
+		}
+		if writeErr := writeAll(writer, chunk); writeErr != nil {
+			return writeErr
+		}
+		offset += uint64(len(chunk))
+	}
+	return nil
+}
+
+func streamGifPreview(
+	header preview.ImageHeader,
+	meta FilePreviewMeta,
+	initial []byte,
+	readSpan preview.WindowReader,
+	onReady func(FilePreviewMeta) (io.Writer, error),
+) error {
+	full := initial
+	if uint64(len(full)) < meta.FileSize {
+		rest, err := readSpan(uint64(len(full)), meta.FileSize-uint64(len(full)))
+		if err != nil {
+			return err
+		}
+		full = make([]byte, meta.FileSize)
+		copy(full, initial)
+		copy(full[len(initial):], rest)
+	}
+	if err := preview.ValidateGifPayload(full, header); err != nil {
+		return err
+	}
+	writer, err := onReady(meta)
+	if err != nil {
+		return err
+	}
+	return writeAll(writer, full)
+}
+
+func streamTextPreview(
+	mode FilePreviewMode,
+	allowText bool,
+	raw []byte,
+	exactSize uint64,
+	onReady func(FilePreviewMeta) (io.Writer, error),
+) error {
+	if mode == FilePreviewAutoPhoto {
+		return fmt.Errorf("%w: automatic preview is restricted to still photos", ErrPreviewAutoDeferred)
+	}
+	if !allowText {
+		return fmt.Errorf("%w: text preview not requested", ErrPreviewUnsupported)
+	}
+	validated, err := preview.ValidateText(raw, exactSize)
+	if err != nil {
+		return err
+	}
+	writer, err := onReady(FilePreviewMeta{
+		Kind:        FilePreviewText,
+		MIMEType:    preview.TextMIMEType,
+		FileSize:    exactSize,
+		PayloadSize: uint64(len(validated.Bytes)),
+		Truncated:   validated.Truncated,
+	})
+	if err != nil {
+		return err
+	}
+	if len(validated.Bytes) == 0 {
+		return nil
+	}
+	return writeAll(writer, validated.Bytes)
+}
+
+func readPreviewRange(
+	ctx context.Context,
+	cont *receivercontinuation.Session,
+	handle transfer.RevisionHandle,
+	descriptor content.FileRevisionDescriptor,
+	offset, length uint64,
+) ([]byte, error) {
+	if length == 0 {
+		return nil, nil
+	}
+	end := offset + length
+	if end < offset || end > descriptor.ExactSize() {
+		return nil, errInvalidRequest
+	}
+	sink := &rangeBufferSink{
+		base: offset,
+		buf:  make([]byte, length),
+	}
+	if err := cont.ReadRange(ctx, handle, descriptor, content.Range{Offset: offset, End: end}, sink); err != nil {
+		return nil, err
+	}
+	return sink.buf, nil
+}
+
+type rangeBufferSink struct {
+	mu   sync.Mutex
+	base uint64
+	buf  []byte
+}
+
+func (s *rangeBufferSink) WriteRange(ctx context.Context, offset uint64, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	if offset < s.base {
+		return transfer.ErrBlockIdentity
+	}
+	rel := offset - s.base
+	if rel > uint64(len(s.buf)) || uint64(len(data)) > uint64(len(s.buf))-rel {
+		return transfer.ErrBlockIdentity
+	}
+	s.mu.Lock()
+	copy(s.buf[rel:rel+uint64(len(data))], data)
+	s.mu.Unlock()
+	return nil
+}
+
+func classifyPreviewError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*content.RevisionReopenedError](err); ok {
+		return fmt.Errorf("%w: %w", ErrPreviewRevisionChanged, err)
+	}
+	return err
+}
+
+func writeAll(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
+}

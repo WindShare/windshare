@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"io"
 	"time"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -114,6 +115,26 @@ type ReceiveCatalogScanProgress = receive.CatalogScanProgress
 type ReceiveSessionResult = receive.SessionResult
 type ReceiveDirectoryPage = receive.DirectoryPage
 
+type FilePreviewKind = receive.FilePreviewKind
+type FilePreviewMode = receive.FilePreviewMode
+type FilePreviewRequest = receive.FilePreviewRequest
+type FilePreviewMeta = receive.FilePreviewMeta
+
+const (
+	FilePreviewImage     = receive.FilePreviewImage
+	FilePreviewText      = receive.FilePreviewText
+	FilePreviewManual    = receive.FilePreviewManual
+	FilePreviewAutoPhoto = receive.FilePreviewAutoPhoto
+)
+
+var (
+	ErrPreviewUnsupported     = receive.ErrPreviewUnsupported
+	ErrPreviewTooLarge        = receive.ErrPreviewTooLarge
+	ErrPreviewRevisionChanged = receive.ErrPreviewRevisionChanged
+	ErrPreviewAutoDeferred    = receive.ErrPreviewAutoDeferred
+	ErrPreviewCorrupt         = receive.ErrPreviewCorrupt
+)
+
 type ReceiveSessionRequest struct {
 	Capability   link.Link
 	Connectivity ConnectivityPolicy
@@ -220,6 +241,14 @@ func (session *ReceiveSession) ListDirectoryPage(
 	forceRefresh bool,
 ) (ReceiveDirectoryPage, error) {
 	return session.internal.ListDirectoryPage(ctx, directory, pageIndex, forceRefresh)
+}
+
+func (session *ReceiveSession) StreamFilePreview(
+	ctx context.Context,
+	request FilePreviewRequest,
+	onReady func(FilePreviewMeta) (io.Writer, error),
+) error {
+	return session.internal.StreamFilePreview(ctx, request, onReady)
 }
 
 func (session *ReceiveSession) Close() {

@@ -1,3 +1,4 @@
+use super::preview_model::file_preview_capability;
 use crate::{
     desktop::Desktop,
     live::Runtime,
@@ -8,8 +9,8 @@ use crate::{
 use gpui::{Context, Focusable, PromptButton, PromptLevel, Window};
 use std::path::Path;
 use windshare_host::{
-    Model, ReceiveBrowseInput, ReceiveDownloadInput, ReceiveOpenInput, ReceiveSelection,
-    ReceiveSessionState, ReceiveTransferKind,
+    Model, ReceiveBrowseInput, ReceiveDownloadInput, ReceiveOpenInput, ReceivePreviewMode,
+    ReceiveSelection, ReceiveSessionState, ReceiveTransferKind,
 };
 use windshare_ui::Icon;
 
@@ -43,7 +44,9 @@ impl Desktop {
                 store.receive_close_session(cx);
             });
         }
-        self.receive_ui.sync_session(None);
+        self.receive_ui.clear_preview(Some(window), cx);
+        self.close_receive_preview_overlay_if_open(window, cx);
+        let _ = self.receive_ui.sync_session(None);
         self.link_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.receive_ui
@@ -69,10 +72,47 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prev_state = previous.receive_session.as_ref().map(|s| s.state);
+        let prev_session = previous.receive_session.as_ref();
+        let prev_state = prev_session.map(|s| s.state);
         let curr_session = current.receive_session.as_ref();
-        self.receive_ui
+        let session_changed = self
+            .receive_ui
             .sync_session(curr_session.map(|s| s.session_id.as_str()));
+        let location_changed = prev_session.map(|s| (&s.current_directory, s.page_index))
+            != curr_session.map(|s| (&s.current_directory, s.page_index));
+        let session_unavailable = curr_session.is_none_or(|s| {
+            matches!(
+                s.state,
+                ReceiveSessionState::Stopped | ReceiveSessionState::Failed
+            )
+        });
+        if session_changed || location_changed || session_unavailable {
+            self.receive_ui.clear_preview(Some(window), cx);
+            self.close_receive_preview_overlay_if_open(window, cx);
+        }
+
+        // Speculatively preview small still single-photo shares (<= 4 MiB) once on load,
+        // yielding immediately if an inline download is already active or started.
+        if let Some(session) = curr_session
+            && session.state == ReceiveSessionState::Connected
+            && let Some(single) = session.single_file.as_ref()
+            && self.receive_ui.active_preview.is_none()
+            && self
+                .find_inline_single_file_transfer(current, session)
+                .is_none()
+            && file_preview_capability(&single.name, single.size).is_auto_photo()
+            && self
+                .receive_ui
+                .mark_auto_preview_attempted(&session.session_id, &single.node_id)
+        {
+            self.start_single_file_preview(
+                session.session_id.clone(),
+                single,
+                ReceivePreviewMode::AutoPhoto,
+                window,
+                cx,
+            );
+        }
 
         // Focus the separate decryption key field automatically when the host asks for it.
         if self.page == Page::Receive
@@ -85,12 +125,15 @@ impl Desktop {
     }
 
     pub(super) fn browse_native_directory(
-        &self,
+        &mut self,
         session_id: String,
         directory_id: String,
         name: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.receive_ui.clear_preview(Some(window), cx);
+        self.close_receive_preview_overlay_if_open(window, cx);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| {
@@ -108,11 +151,14 @@ impl Desktop {
     }
 
     pub(super) fn browse_native_breadcrumb(
-        &self,
+        &mut self,
         session_id: String,
         breadcrumb_index: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.receive_ui.clear_preview(Some(window), cx);
+        self.close_receive_preview_overlay_if_open(window, cx);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| {
@@ -129,12 +175,15 @@ impl Desktop {
     }
 
     pub(super) fn browse_native_page(
-        &self,
+        &mut self,
         session_id: String,
         page_index: u32,
         force_refresh: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.receive_ui.clear_preview(Some(window), cx);
+        self.close_receive_preview_overlay_if_open(window, cx);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| {
@@ -265,6 +314,9 @@ impl Desktop {
         inline: bool,
         cx: &mut Context<Self>,
     ) -> Option<String> {
+        // Yield any in-flight speculative preview so the user's explicit download
+        // immediately gets full P2P and relay priority; already-decoded images stay visible.
+        self.receive_ui.cancel_loading_preview(None, cx);
         let destination = cx.global::<DownloadDirectorySettings>().display_path();
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         let Runtime::Native(session) = &self.runtime else {

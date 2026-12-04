@@ -8,6 +8,7 @@ mod admission;
 mod config_failure;
 mod connection;
 mod model;
+mod preview;
 mod receive;
 mod request;
 mod setup;
@@ -51,6 +52,10 @@ pub use model::{
     SelectedRoot, Selection, SelectionCollision, SenderTrace, SenderTraceChange, Share, ShareState,
     Snapshot, SourceOmission, SourceOmissions, StopReason,
 };
+pub use preview::{
+    PreviewCancelToken, ReceivePreviewData, ReceivePreviewError, ReceivePreviewImageFormat,
+    ReceivePreviewMode, ReceivePreviewRequest,
+};
 
 use request::Command;
 use std::{
@@ -67,6 +72,7 @@ const MAXIMUM_OPERATIONS: usize = 1024;
 
 struct Shared {
     model: Mutex<Arc<Model>>,
+    endpoint: Mutex<Option<abi::Endpoint>>,
     closing: AtomicBool,
     account_view_visible: AtomicBool,
     updates: async_channel::Sender<()>,
@@ -240,6 +246,7 @@ impl Controller {
         let (updates, receiver_updates) = async_channel::bounded(1);
         let shared = Arc::new(Shared {
             model: Mutex::new(Arc::new(Model::default())),
+            endpoint: Mutex::new(None),
             closing: AtomicBool::new(false),
             account_view_visible: AtomicBool::new(false),
             updates,

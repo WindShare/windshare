@@ -118,6 +118,7 @@ pub fn test_controller() -> (Controller, mpsc::Receiver<Command>) {
     };
     let shared = Arc::new(Shared {
         model: Mutex::new(Arc::new(model)),
+        endpoint: Mutex::new(None),
         closing: AtomicBool::new(false),
         account_view_visible: AtomicBool::new(false),
         updates,

@@ -535,6 +535,10 @@ func (a *Application) detachTransferSessionLocked(tr *receiveTransferRecord) {
 func (a *Application) closeReceiveLocked() {
 	for _, rec := range a.receiveSessions {
 		rec.stageActive = false
+		if rec.stageCancel != nil {
+			rec.stageCancel()
+			rec.stageCancel = nil
+		}
 		if rec.browseCancel != nil {
 			rec.browseCancel()
 			rec.browseCancel = nil
