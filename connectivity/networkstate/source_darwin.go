@@ -4,43 +4,15 @@ package networkstate
 
 import (
 	"context"
-	"encoding/binary"
-	"errors"
 	"net"
 	"net/netip"
-	"runtime"
 	"strconv"
-	"syscall"
-	"time"
-	"unsafe"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
 )
 
 const (
-	// Darwin netinet6/in6_var.h defines struct in6_ifreq as 16-byte ifr_name plus
-	// a 272-byte union (largest member: struct icmp6_ifstat = 34 * uint64), giving
-	// sizeof(struct in6_ifreq) == 288 (0x120) on 64-bit Darwin (amd64/arm64).
-	darwinIn6IfreqSize        = 288
-	darwinIn6IfreqPayloadSize = darwinIn6IfreqSize - unix.IFNAMSIZ
-	darwinSockaddrIn6Size     = 28
-
-	// _IOWR('i', 73, struct in6_ifreq) and _IOWR('i', 81, struct in6_ifreq) on
-	// 64-bit Darwin; x/sys/unix does not export IPv6-specific netinet6 ioctls.
-	darwinSIOCGIFAFLAGIN6     uint = 0xc1206949
-	darwinSIOCGIFALIFETIMEIN6 uint = 0xc1206951
-
-	// Darwin netinet6/in6_var.h IPv6 interface address state flags (IN6_IFF_*).
-	darwinIn6IFFAnycast    uint32 = 0x0001
-	darwinIn6IFFTentative  uint32 = 0x0002
-	darwinIn6IFFDuplicated uint32 = 0x0004
-	darwinIn6IFFDetached   uint32 = 0x0008
-	darwinIn6IFFDeprecated uint32 = 0x0010
-
-	// Darwin netinet6/nd6.h ND6_INFINITE_LIFETIME.
-	darwinIn6InfiniteLifetime uint32 = ^uint32(0)
-
 	// Darwin net/if.h IFRTYPE_FUNCTIONAL_* values returned by SIOCGIFFUNCTIONALTYPE.
 	darwinFunctionalTypeUnknown       uint32 = 0
 	darwinFunctionalTypeWired         uint32 = 2
@@ -49,6 +21,7 @@ const (
 	darwinFunctionalTypeCellular      uint32 = 5
 	darwinFunctionalTypeIntCoproc     uint32 = 6
 	darwinFunctionalTypeCompanionLink uint32 = 7
+	darwinFunctionalTypeManagement    uint32 = 8
 
 	// BSD routing entries carry no numeric metric comparable to Linux/Windows.
 	// Rank global default routes ahead of interface-scoped (RTF_IFSCOPE) defaults
@@ -67,42 +40,16 @@ const (
 		unix.RTF_DEAD
 )
 
-// macOS installs interface-scoped IPv6 placeholder default routes pointing to
-// the zero-IID link-local prefix (fe80::%utunN, UGcIg) on idle system utun
-// interfaces. Exclude these synthetic placeholders so dormant utun churn does
-// not perturb Snapshot.Routes or promote unrouted VPN overlays ahead of LANs.
-var darwinLinkLocalPlaceholderGateway = netip.MustParseAddr("fe80::")
-
-// darwinIfreq matches Darwin's 32-byte struct ifreq (net/if.h) for
-// SIOCGIFFUNCTIONALTYPE.
-type darwinIfreq struct {
-	Name           [unix.IFNAMSIZ]byte
-	FunctionalType uint32
-	_              [12]byte
-}
-
-// darwinIn6Ifreq matches Darwin's 288-byte struct in6_ifreq (netinet6/in6_var.h)
-// on 64-bit Darwin. The zero-sized uint64 field enforces 8-byte struct alignment
-// matching C's union layout without adding tail padding.
-type darwinIn6Ifreq struct {
-	Name [unix.IFNAMSIZ]byte
-	_    [0]uint64
-	Data [darwinIn6IfreqPayloadSize]byte
-}
+// RFC 4291 §2.6.1 link-local subnet-router anycast (zero interface ID). macOS
+// installs synthetic IPv6 placeholder routes targeting fe80::%utunN (UGcIg) on
+// idle system tunnels; it is never a unicast default router address.
+var darwinLinkLocalAnycastGateway = netip.MustParseAddr("fe80::")
 
 type darwinInterface struct {
 	index int
 	name  string
 	flags net.Flags
 	class string
-}
-
-type darwinIPv6Meta struct {
-	anycast        bool
-	tentative      bool
-	deprecated     bool
-	preferredUntil time.Time
-	validUntil     time.Time
 }
 
 type darwinRouteKey struct {
@@ -236,7 +183,8 @@ func darwinInterfaceClass(flags net.Flags, ifType int, functionalType uint32) st
 		return ClassEthernet
 	case darwinFunctionalTypeWiFiInfra:
 		return ClassWiFi
-	case darwinFunctionalTypeWiFiAWDL, darwinFunctionalTypeIntCoproc, darwinFunctionalTypeCompanionLink:
+	case darwinFunctionalTypeWiFiAWDL, darwinFunctionalTypeIntCoproc,
+		darwinFunctionalTypeCompanionLink, darwinFunctionalTypeManagement:
 		return ClassVirtual
 	default:
 		// Cellular (IFT_CELLULAR / IFRTYPE_FUNCTIONAL_CELLULAR) and unknown
@@ -272,7 +220,7 @@ func darwinAddresses(
 		}
 		if ip.Is6() && probeIPv6 != nil && iface.name != "" {
 			meta, exists := probeIPv6(iface.name, ip)
-			if !exists || meta.anycast {
+			if !exists || meta.anycast || meta.clat46 {
 				continue
 			}
 			addr.Tentative = meta.tentative
@@ -311,14 +259,21 @@ func darwinRoutes(messages []route.Message, interfaces map[int]darwinInterface) 
 		if !ok {
 			continue
 		}
-		index, gateway := darwinRouteTarget(rm, family)
-		if index <= 0 || isDarwinPlaceholderScopedRoute(rm.Flags, gateway) {
+		index, rawGateway := darwinRouteTarget(rm, family)
+		if index <= 0 {
 			continue
 		}
+		var iface darwinInterface
 		if interfaces != nil {
-			if _, active := interfaces[index]; !active {
+			var active bool
+			iface, active = interfaces[index]
+			if !active {
 				continue
 			}
+		}
+		gateway, eligible := darwinNormalizeRouteGateway(rm.Flags, iface, rawGateway)
+		if !eligible {
+			continue
 		}
 		metric := darwinRouteMetricGlobal
 		if rm.Flags&unix.RTF_IFSCOPE != 0 {
@@ -340,6 +295,28 @@ func darwinRoutes(messages []route.Message, interfaces map[int]darwinInterface) 
 		})
 	}
 	return routes
+}
+
+// darwinNormalizeRouteGateway distinguishes genuine default egress routes from
+// macOS synthetic placeholder routes (fe80::%utunN, UGcIg) and interface-scoped
+// or broadcast-interface on-link cloning routes (e.g., default link#N UCSIg on
+// bridge100 from container/VM hypervisors or Internet Sharing).
+func darwinNormalizeRouteGateway(flags int, iface darwinInterface, gateway netip.Addr) (netip.Addr, bool) {
+	hasUnicastGateway := flags&unix.RTF_GATEWAY != 0 &&
+		gateway.IsValid() &&
+		gateway.WithZone("") != darwinLinkLocalAnycastGateway
+	if hasUnicastGateway {
+		return gateway, true
+	}
+	// Interface-routed /0 defaults without a unicast next hop (including global
+	// utun routes carrying LinkAddr or the fe80:: zero-IID placeholder) are only
+	// eligible as non-scoped global tunnel defaults.
+	scoped := flags&unix.RTF_IFSCOPE != 0
+	isTunnel := iface.flags&net.FlagPointToPoint != 0 || iface.class == ClassVPN
+	if !scoped && isTunnel {
+		return netip.Addr{}, true
+	}
+	return netip.Addr{}, false
 }
 
 func darwinDefaultRouteFamily(addrs []route.Addr) (int, bool) {
@@ -429,148 +406,3 @@ func darwinAddressZone(ip netip.Addr, index int) netip.Addr {
 	}
 	return ip
 }
-
-func isDarwinPlaceholderScopedRoute(flags int, gateway netip.Addr) bool {
-	return flags&unix.RTF_IFSCOPE != 0 &&
-		gateway.IsValid() &&
-		gateway.WithZone("") == darwinLinkLocalPlaceholderGateway
-}
-
-func prepareDarwinIn6Ifreq(ifName string, ip netip.Addr) darwinIn6Ifreq {
-	var req darwinIn6Ifreq
-	copy(req.Name[:unix.IFNAMSIZ-1], ifName)
-	// Leave sin6_scope_id and bytes [2:4] of link-local sin6_addr zero so XNU's
-	// in6_control resolves the interface scope directly from ifr_name.
-	req.Data[0] = darwinSockaddrIn6Size
-	req.Data[1] = unix.AF_INET6
-	addr16 := ip.As16()
-	copy(req.Data[8:24], addr16[:])
-	return req
-}
-
-func parseDarwinIn6Flags(req *darwinIn6Ifreq) uint32 {
-	return binary.NativeEndian.Uint32(req.Data[0:4])
-}
-
-func parseDarwinIn6Lifetime(req *darwinIn6Ifreq) (preferredUntil, validUntil time.Time) {
-	expire := int64(binary.NativeEndian.Uint64(req.Data[0:8]))
-	preferred := int64(binary.NativeEndian.Uint64(req.Data[8:16]))
-	vltime := binary.NativeEndian.Uint32(req.Data[16:20])
-	pltime := binary.NativeEndian.Uint32(req.Data[20:24])
-	return darwinLifetime(preferred, pltime), darwinLifetime(expire, vltime)
-}
-
-func darwinLifetime(expire int64, lifetime uint32) time.Time {
-	if lifetime == darwinIn6InfiniteLifetime || expire <= 0 {
-		return time.Time{}
-	}
-	return time.Unix(expire, 0)
-}
-
-type darwinSocketProber struct {
-	ifFD int
-	v6FD int
-}
-
-func newDarwinSocketProber() *darwinSocketProber {
-	if fd, err := openDarwinSocket(unix.AF_INET6); err == nil {
-		return &darwinSocketProber{ifFD: fd, v6FD: fd}
-	}
-	if fd, err := openDarwinSocket(unix.AF_INET); err == nil {
-		return &darwinSocketProber{ifFD: fd, v6FD: -1}
-	}
-	return &darwinSocketProber{ifFD: -1, v6FD: -1}
-}
-
-func openDarwinSocket(family int) (int, error) {
-	syscall.ForkLock.RLock()
-	fd, err := unix.Socket(family, unix.SOCK_DGRAM, 0)
-	if err == nil {
-		unix.CloseOnExec(fd)
-	}
-	syscall.ForkLock.RUnlock()
-	return fd, err
-}
-
-func (p *darwinSocketProber) Close() {
-	if p == nil {
-		return
-	}
-	if p.ifFD >= 0 {
-		_ = unix.Close(p.ifFD)
-	}
-	if p.v6FD >= 0 && p.v6FD != p.ifFD {
-		_ = unix.Close(p.v6FD)
-	}
-	p.ifFD = -1
-	p.v6FD = -1
-}
-
-func (p *darwinSocketProber) functionalType(ifName string) (uint32, bool) {
-	if p == nil || p.ifFD < 0 || ifName == "" {
-		return darwinFunctionalTypeUnknown, false
-	}
-	var req darwinIfreq
-	copy(req.Name[:unix.IFNAMSIZ-1], ifName)
-	if err := darwinIoctl(p.ifFD, unix.SIOCGIFFUNCTIONALTYPE, unsafe.Pointer(&req)); err != nil {
-		return darwinFunctionalTypeUnknown, false
-	}
-	return req.FunctionalType, true
-}
-
-func (p *darwinSocketProber) ipv6Meta(ifName string, ip netip.Addr) (darwinIPv6Meta, bool) {
-	if p == nil || p.v6FD < 0 || ifName == "" || !ip.Is6() {
-		return darwinIPv6Meta{}, true
-	}
-	var meta darwinIPv6Meta
-	flagsReq := prepareDarwinIn6Ifreq(ifName, ip)
-	if err := darwinIoctl(p.v6FD, darwinSIOCGIFAFLAGIN6, unsafe.Pointer(&flagsReq)); err != nil {
-		if isDarwinVanishedAddrErr(err) {
-			return darwinIPv6Meta{}, false
-		}
-	} else {
-		flags := parseDarwinIn6Flags(&flagsReq)
-		meta.anycast = flags&darwinIn6IFFAnycast != 0
-		meta.tentative = flags&(darwinIn6IFFTentative|darwinIn6IFFDuplicated) != 0
-		meta.deprecated = flags&(darwinIn6IFFDeprecated|darwinIn6IFFDetached) != 0
-		if meta.anycast {
-			return meta, true
-		}
-	}
-
-	lifetimeReq := prepareDarwinIn6Ifreq(ifName, ip)
-	if err := darwinIoctl(p.v6FD, darwinSIOCGIFALIFETIMEIN6, unsafe.Pointer(&lifetimeReq)); err != nil {
-		if isDarwinVanishedAddrErr(err) {
-			return darwinIPv6Meta{}, false
-		}
-		return meta, true
-	}
-	meta.preferredUntil, meta.validUntil = parseDarwinIn6Lifetime(&lifetimeReq)
-	return meta, true
-}
-
-func isDarwinVanishedAddrErr(err error) bool {
-	return errors.Is(err, unix.EADDRNOTAVAIL) || errors.Is(err, unix.ENXIO)
-}
-
-func darwinIoctl(fd int, req uint, arg unsafe.Pointer) error {
-	_, _, errno := darwinLibSystemCall(ioctlAddress, uintptr(fd), uintptr(req), uintptr(arg))
-	runtime.KeepAlive(arg)
-	if errno != 0 {
-		return errno
-	}
-	return nil
-}
-
-// x/sys/unix does not expose a generic pointer ioctl on Darwin (needed for
-// SIOCGIFFUNCTIONALTYPE, SIOCGIFAFLAG_IN6, and SIOCGIFALIFETIME_IN6). Calling
-// libSystem's ioctl through syscall.syscall preserves Darwin arm64 vararg ABI
-// handling without requiring CGO.
-//
-//go:linkname darwinLibSystemCall syscall.syscall
-//go:uintptrescapes
-func darwinLibSystemCall(fn, a1, a2, a3 uintptr) (r1, r2 uintptr, errno syscall.Errno)
-
-var ioctlAddress uintptr
-
-//go:cgo_import_dynamic windshare_networkstate_ioctl ioctl "/usr/lib/libSystem.B.dylib"
