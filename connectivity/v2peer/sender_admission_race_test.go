@@ -84,7 +84,6 @@ func TestSuccessfulAdmissionWinsEveryCompetingTerminalBoundary(t *testing.T) {
 	for _, test := range []struct {
 		name          string
 		start         func(*admissionBoundaryHarness) <-chan admissionBoundaryResult
-		closeAfterWin bool
 		lifetimeStops bool
 		wantDone      bool
 		wantErr       error
@@ -114,8 +113,7 @@ func TestSuccessfulAdmissionWinsEveryCompetingTerminalBoundary(t *testing.T) {
 				harness.expireAdmission()
 				return result
 			},
-			closeAfterWin: true,
-			wantDone:      true,
+			wantDone: true,
 		},
 		{
 			name: "connection failure",
@@ -139,8 +137,7 @@ func TestSuccessfulAdmissionWinsEveryCompetingTerminalBoundary(t *testing.T) {
 				harness.attempt.push(attemptEvent{kind: attemptOperationCanceled})
 				return result
 			},
-			closeAfterWin: true,
-			wantDone:      true,
+			wantDone: true,
 		},
 		{
 			name: "candidate failure outside the terminal allow-list",
@@ -171,15 +168,13 @@ func TestSuccessfulAdmissionWinsEveryCompetingTerminalBoundary(t *testing.T) {
 				receiveTest(t, harness.session.contextCanceled)
 				close(harness.session.release)
 				receiveTest(t, harness.admissionDone)
-				assertPeerState(t, func() bool { return harness.attempt.attached() })
+				actual := receiveTest(t, result)
+				if !harness.attempt.admitted() {
+					t.Fatal("winning admission did not settle as admitted")
+				}
 				if stopped := harness.execution.ctx.Err() != nil; stopped != test.lifetimeStops {
 					t.Fatalf("attempt lifetime stopped=%t, want %t", stopped, test.lifetimeStops)
 				}
-				if test.closeAfterWin {
-					harness.attempt.push(attemptEvent{kind: attemptChannelDone})
-				}
-
-				actual := receiveTest(t, result)
 				matchesError := errors.Is(actual.err, test.wantErr) ||
 					(test.alternateErr != nil && errors.Is(actual.err, test.alternateErr))
 				if actual.done != test.wantDone || !matchesError {
@@ -241,7 +236,7 @@ func TestAuthenticatedLaneRejectionWinsAdmissionTimeout(t *testing.T) {
 	if errors.Is(actual, ErrPeerAdmissionTimeout) {
 		t.Fatalf("admission timeout hid authenticated rejection: %v", actual)
 	}
-	if harness.attempt.attached() {
+	if harness.attempt.admitted() {
 		t.Fatal("rejected admission published a lane")
 	}
 	peer := harness.execution.peer.(*testPeerConnection)

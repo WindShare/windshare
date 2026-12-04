@@ -826,6 +826,8 @@ func (*verticalPeerHandler) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
+func (*verticalPeerHandler) Close() {}
+
 func (store *verticalContentStore) OpenRevisions(
 	_ context.Context,
 	requests []content.OpenRevisionRequest,

@@ -581,12 +581,29 @@ type ownedPeerDataChannel struct {
 
 	mu       sync.Mutex
 	consumed bool
+	closed   bool
+	onClosed func()
 	once     sync.Once
 	teardown peerTransportTeardown
 }
 
 func newOwnedPeerDataChannel(peer peerCloseOwner, channel PeerDataChannel) *ownedPeerDataChannel {
 	return &ownedPeerDataChannel{PeerDataChannel: channel, peer: peer}
+}
+
+// setOnClosed registers a one-shot callback invoked after physical transport
+// teardown finishes. It returns false if Close has already completed.
+func (owner *ownedPeerDataChannel) setOnClosed(fn func()) bool {
+	if owner == nil || fn == nil {
+		return false
+	}
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if owner.closed {
+		return false
+	}
+	owner.onClosed = fn
+	return true
 }
 
 func (owner *ownedPeerDataChannel) consume() bool {
@@ -626,7 +643,13 @@ func (owner *ownedPeerDataChannel) Close() error {
 		teardown := teardownPeerTransport(owner.peer, owner.PeerDataChannel)
 		owner.mu.Lock()
 		owner.teardown = teardown
+		owner.closed = true
+		onClosed := owner.onClosed
+		owner.onClosed = nil
 		owner.mu.Unlock()
+		if onClosed != nil {
+			onClosed()
+		}
 	})
 	return owner.teardownSnapshot().cause()
 }

@@ -404,6 +404,7 @@ func (noopSenderPeer) RetireSignaling(context.Context, protocolsession.Operation
 	return nil
 }
 func (noopSenderPeer) Run(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+func (noopSenderPeer) Close()                        {}
 
 type testFramePipe struct {
 	mu     sync.Mutex

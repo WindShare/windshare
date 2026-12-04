@@ -147,6 +147,8 @@ func (*countingPeerCancelHandler) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
+func (*countingPeerCancelHandler) Close() {}
+
 func TestCancelMuxRoutesStormToOnlyTheExactOperationOwner(t *testing.T) {
 	catalog := &countingCancelHandler{}
 	contentHandler := &countingCancelHandler{}

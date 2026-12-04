@@ -96,6 +96,7 @@ func (relaysetPeer) RetireSignaling(context.Context, protocolsession.Operation) 
 	return nil
 }
 func (relaysetPeer) Run(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+func (relaysetPeer) Close()                        {}
 
 type relaysetAdmission struct {
 	Endpoint string                    `json:"endpoint"`

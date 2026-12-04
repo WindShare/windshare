@@ -455,7 +455,7 @@ func TestSenderHandlerRetainsBindingAcrossCompletionAndCancelUntilExpiry(t *test
 	operationKey := op.ID()
 	handler.mu.Lock()
 	handler.attempts[operationKey] = attempt
-	handler.paths[binding.PeerPathID] = senderPathAttempts{current: attempt}
+	handler.inFlight[binding.PeerPathID] = attempt
 	if claim := handler.claimEvidenceLocked(operationKey, binding); !claim.acquired {
 		handler.mu.Unlock()
 		t.Fatalf("installed attempt evidence claim = %#v", claim)
@@ -851,12 +851,11 @@ func testSenderHandlerCancellationKeepsAnAdmittedLaneUntilPhysicalClose(t *testi
 	peer.emitDataChannel(&pion.DataChannel{})
 	receiveTest(t, session.admissions)
 	admittedOwner := receiveTest(t, session.ownedAdmissions)
-	var attempt *peerAttempt
 	assertPeerState(t, func() bool {
 		handler.mu.Lock()
-		attempt = handler.attempts[operationKey]
-		handler.mu.Unlock()
-		return attempt != nil && attempt.attached()
+		defer handler.mu.Unlock()
+		_, retired := handler.retiredOperations[operationKey]
+		return handler.attempts[operationKey] == nil && len(handler.inFlight) == 0 && retired
 	})
 	if err := handler.Cancel(ctx, op); err != nil {
 		t.Fatalf("cancel attached operation: %v", err)

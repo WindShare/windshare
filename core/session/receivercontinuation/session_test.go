@@ -138,6 +138,7 @@ func (peer) RetireSignaling(context.Context, protocolsession.Operation) error {
 	return nil
 }
 func (peer) Run(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+func (peer) Close()                        {}
 
 type pipe struct {
 	mu     sync.Mutex

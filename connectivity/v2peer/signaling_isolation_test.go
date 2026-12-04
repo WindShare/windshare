@@ -183,7 +183,10 @@ func testSenderAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
 	if admitted := receiveTest(t, session.admissions); admitted != channel {
 		t.Fatal("admission did not receive the open direct channel")
 	}
-	assertPeerState(t, attempt.attached)
+	receiveTest(t, attempt.done)
+	if !attempt.admitted() {
+		t.Fatal("sender attempt exited without recording admission")
+	}
 	peer.emitCandidate(&pion.ICECandidate{
 		Foundation: "2", Priority: 1, Address: "10.0.0.9", Port: 43001,
 		Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1,
@@ -365,7 +368,10 @@ func TestSenderUncertainCandidateCancelAfterOpenDoesNotCountAsEmitted(t *testing
 		if admitted := receiveTest(t, session.admissions); admitted != channel {
 			t.Fatal("admission did not receive the open direct channel")
 		}
-		assertPeerState(t, attempt.attached)
+		receiveTest(t, attempt.done)
+		if !attempt.admitted() {
+			t.Fatal("sender attempt exited without recording admission")
+		}
 		synctest.Wait()
 
 		observations := collector.forAttempt(binding.AttemptID)

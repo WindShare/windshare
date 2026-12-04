@@ -125,12 +125,11 @@ func TestSenderAdmittedCancelDuringPendingAdmissionDoesNotAbortLane(t *testing.T
 		}
 
 		close(session.releaseAdmission)
-		var attempt *peerAttempt
 		assertPeerState(t, func() bool {
 			handler.mu.Lock()
-			attempt = handler.attempts[op.ID()]
-			handler.mu.Unlock()
-			return attempt != nil && attempt.attached()
+			defer handler.mu.Unlock()
+			_, retired := handler.retiredOperations[op.ID()]
+			return handler.attempts[op.ID()] == nil && len(handler.inFlight) == 0 && retired
 		})
 		if channel.State() != framechannel.Open {
 			t.Fatalf("admitted channel closed after RetireSignaling: %v", channel.State())
@@ -146,17 +145,12 @@ func TestSenderAdmittedCancelDuringPendingAdmissionDoesNotAbortLane(t *testing.T
 		default:
 		}
 
-		// Later post-admission transport failure exits cleanly without
-		// mislabeling the disconnect as an admission failure.
+		// Later post-admission transport failure closes the admitted lane
+		// without mislabeling the disconnect as an admission failure.
 		transportErr := errors.New("post-admission network reset")
 		channel.Fail(transportErr)
 		_ = admittedOwner.Close()
-		receiveTest(t, attempt.done)
-		assertPeerState(t, func() bool {
-			handler.mu.Lock()
-			defer handler.mu.Unlock()
-			return handler.attempts[op.ID()] == nil
-		})
+		receiveTest(t, peer.closed)
 		observed := collector.forAttempt(binding.AttemptID)
 		if len(observed) == 0 || observed[len(observed)-1].Stage != SenderAttemptAdmitted {
 			t.Fatalf("sender attempt terminal observations = %+v, want terminal SenderAttemptAdmitted", observed)
@@ -194,7 +188,7 @@ func TestSenderPrematureAdmittedCancelBeforeAdmissionAbortsAttempt(t *testing.T)
 		assertPeerState(t, func() bool {
 			handler.mu.Lock()
 			defer handler.mu.Unlock()
-			return handler.attempts[op.ID()] == nil && len(handler.paths) == 0
+			return handler.attempts[op.ID()] == nil && len(handler.inFlight) == 0 && len(handler.turnPaths) == 0
 		})
 	})
 }
@@ -237,7 +231,7 @@ func TestSenderPrematureAdmittedCancelAfterOpenBeforeLaneHelloAbortsAttempt(t *t
 		assertPeerState(t, func() bool {
 			handler.mu.Lock()
 			defer handler.mu.Unlock()
-			return handler.attempts[op.ID()] == nil && len(handler.paths) == 0
+			return handler.attempts[op.ID()] == nil && len(handler.inFlight) == 0 && len(handler.turnPaths) == 0
 		})
 		observed := collector.forAttempt(binding.AttemptID)
 		if len(observed) == 0 {

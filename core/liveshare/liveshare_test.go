@@ -298,6 +298,7 @@ func (testSenderPeerHandler) Run(ctx context.Context) error {
 	<-ctx.Done()
 	return ctx.Err()
 }
+func (testSenderPeerHandler) Close() {}
 
 func testRuntimeFactoryConfig(terminal sendersession.TerminalConnectivity) RuntimeFactoryConfig {
 	return RuntimeFactoryConfig{

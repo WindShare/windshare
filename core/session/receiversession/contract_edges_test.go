@@ -659,6 +659,8 @@ func (*trackedSenderPeerHandler) RetireSignaling(
 	return nil
 }
 
+func (*trackedSenderPeerHandler) Close() {}
+
 func (handler *trackedSenderPeerHandler) Run(ctx context.Context) error {
 	<-ctx.Done()
 	handler.mu.Lock()

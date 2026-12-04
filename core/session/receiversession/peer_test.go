@@ -81,6 +81,8 @@ func (inertSenderPeerHandler) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
+func (inertSenderPeerHandler) Close() {}
+
 func inertSenderPeerFactory() sendersession.PeerHandlerFactory {
 	return sendersession.PeerHandlerFactoryFunc(func(sendersession.PeerSession) (sendersession.PeerHandler, error) {
 		return inertSenderPeerHandler{}, nil

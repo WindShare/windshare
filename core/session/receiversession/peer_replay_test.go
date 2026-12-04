@@ -507,6 +507,8 @@ func (*peerReplayHandler) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
+func (*peerReplayHandler) Close() {}
+
 func connectPeerReplayPair(
 	t *testing.T,
 	senderFactory *sendersession.Factory,

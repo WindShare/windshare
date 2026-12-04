@@ -380,6 +380,10 @@ func (factory *Factory) acceptClient(
 	if err != nil || peerHandler == nil {
 		return nil, errors.Join(session.ErrRuntimeConfig, err)
 	}
+	if err := wire.AddFinalizer(peerHandler.Close); err != nil {
+		peerHandler.Close()
+		return nil, err
+	}
 	if err := registerSenderHandlers(wire, catalogHandler, contentHandler, laneHandler, peerHandler); err != nil {
 		return nil, err
 	}

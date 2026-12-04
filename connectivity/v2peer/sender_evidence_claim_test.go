@@ -325,7 +325,7 @@ func testSenderDistinctBindingRejectionIsNotSuppressedByActiveOperation(t *testi
 	handler.mu.Lock()
 	attempt := &peerAttempt{config: peerAttemptConfig{offer: v2signal.Offer{Binding: activeBinding}}}
 	handler.attempts[operation.ID()] = attempt
-	handler.paths[activeBinding.PeerPathID] = senderPathAttempts{current: attempt}
+	handler.inFlight[activeBinding.PeerPathID] = attempt
 	if claim := handler.claimEvidenceLocked(operation.ID(), activeBinding); !claim.acquired {
 		handler.mu.Unlock()
 		t.Fatalf("active evidence claim = %#v", claim)

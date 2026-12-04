@@ -259,7 +259,8 @@ func (factory *Factory) NewSenderPeerHandler(
 		turn:    turnsession.NewSender(turngrant.Trace{Sink: factory.trace, Session: session.ProtocolSessionID()}, factory.turnProvider, factory.now),
 		factory: factory, session: session, events: make(chan handlerEvent, capacity),
 		attempts:          make(map[protocolsession.OperationID]*peerAttempt),
-		paths:             make(map[v2signal.PeerPathID]senderPathAttempts),
+		inFlight:          make(map[v2signal.PeerPathID]*peerAttempt),
+		turnPaths:         make(map[v2signal.PeerPathID]senderTURNPath),
 		evidenceAuthority: newSenderEvidenceAuthority(factory.maxPeerPaths),
 		retiredOperations: make(map[protocolsession.OperationID]retiredBinding),
 		retiredBindings:   make(map[v2signal.Binding]retiredBinding),
@@ -369,9 +370,10 @@ type senderHandler struct {
 	closed  bool
 	ingress sync.WaitGroup
 
-	mu       sync.Mutex
-	attempts map[protocolsession.OperationID]*peerAttempt
-	paths    map[v2signal.PeerPathID]senderPathAttempts
+	mu        sync.Mutex
+	attempts  map[protocolsession.OperationID]*peerAttempt
+	inFlight  map[v2signal.PeerPathID]*peerAttempt
+	turnPaths map[v2signal.PeerPathID]senderTURNPath
 	// Evidence identity is scoped to the ProtocolSession, while replay
 	// tombstones intentionally expire. Keeping these authorities separate is
 	// what makes one (session,path,attempt,side) stream terminal exactly once.
@@ -382,6 +384,7 @@ type senderHandler struct {
 	stopping           bool
 	runtimeContext     context.Context
 	work               sync.WaitGroup
+	closeSessionOnce   sync.Once
 }
 
 type retiredBinding struct {

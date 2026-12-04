@@ -77,6 +77,7 @@ func (memoryRelayPeer) RetireSignaling(context.Context, protocolsession.Operatio
 	return nil
 }
 func (memoryRelayPeer) Run(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+func (memoryRelayPeer) Close()                        {}
 
 type memoryPipe struct {
 	mu     sync.Mutex
