@@ -253,9 +253,6 @@ export class ReceiverSessionRuntime {
         throw error
       }
     }
-    if (message.kind === MESSAGE_KIND.operationError) {
-      throw new SessionRuntimeError('lane', 'Sender rejected the lane grant request')
-    }
     if (message.kind !== MESSAGE_KIND.laneAttach) {
       throw new SessionRuntimeError('session', 'Lane grant operation received an invalid response')
     }

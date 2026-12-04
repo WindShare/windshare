@@ -390,6 +390,38 @@ describe('receiver runtime caller-owned lane admission', () => {
       await runtime.close()
     }
   })
+
+  it('closes the session with a session-scoped error when operationError answers requestLaneGrant', async () => {
+    const { runtime, initialChannel } = runtimeFixture()
+    try {
+      const errorBody = encodeCanonicalCbor(new Map<number, unknown>([
+        [0, 1],
+        [1, 2],
+        [2, 0x2001],
+        [3, false],
+        [4, null],
+        [5, 'unexpected error'],
+      ]))
+      vi.spyOn(EnvelopeOpener.prototype, 'open').mockResolvedValueOnce({
+        sequence: 0n,
+        plaintext: encodeMessage(MESSAGE_KIND.operationError, 1n, errorBody).plaintext,
+      })
+
+      const pendingGrant = runtime.requestLaneGrant(0)
+      const rejection = expect(pendingGrant).rejects.toMatchObject({
+        name: 'SessionRuntimeError',
+        scope: 'session',
+      })
+      await vi.waitFor(() => expect(initialChannel.sent).toHaveLength(1))
+      initialChannel.receive(new Uint8Array())
+
+      await rejection
+      expect(runtime.isClosed).toBe(true)
+    } finally {
+      vi.restoreAllMocks()
+      await runtime.close()
+    }
+  })
 })
 
 function runtimeFixture(
