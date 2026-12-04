@@ -397,11 +397,8 @@ func (p *Path) awaitAttemptAdmission(
 		case <-p.ctx.Done():
 			return session.LaneIdentity{}, Result{Stopped: true}, false
 		case <-p.wake:
-			if cause := p.consumeRestart(); cause != nil {
-				return session.LaneIdentity{}, Result{Cause: cause}, false
-			}
-			if p.currentDemand() == NoDemand {
-				return session.LaneIdentity{}, Result{Stopped: true}, false
+			if interrupted, ok := p.consumeAdmissionInterruption(); ok {
+				return session.LaneIdentity{}, interrupted, false
 			}
 		case <-deadline:
 			// The enclosing attempt cap never resets when the provider advances stages.
@@ -411,10 +408,10 @@ func (p *Path) awaitAttemptAdmission(
 			outcome := attempt.Outcome()
 			if lane, admitted := attempt.Lane(); admitted && outcome.Admitted() {
 				// Re-check path liveness when <-done wins a select race against
-				// owner shutdown; executeStart's defer detaches the lane without
-				// publishing Ready or direct_path_admitted on a closing path.
-				if p.ctx.Err() != nil || p.currentDemand() == NoDemand {
-					return session.LaneIdentity{}, Result{Stopped: true}, false
+				// owner shutdown, retirement, or network replacement so executeStart's
+				// defer detaches the lane without publishing Ready or direct_path_admitted.
+				if interrupted, ok := p.consumeAdmissionInterruption(); ok {
+					return session.LaneIdentity{}, interrupted, false
 				}
 				stopTimer()
 				settle()
@@ -423,6 +420,26 @@ func (p *Path) awaitAttemptAdmission(
 			return session.LaneIdentity{}, resultFromAttemptOutcome(outcome, p.ctx.Err() != nil), false
 		}
 	}
+}
+
+func (p *Path) consumeAdmissionInterruption() (Result, bool) {
+	p.mu.Lock()
+	demand := p.demand
+	retired := p.retired
+	cause := p.restartCause
+	p.restartCause = nil
+	p.mu.Unlock()
+	if p.ctx.Err() != nil || demand == NoDemand {
+		return Result{Stopped: true}, true
+	}
+	// Check Native.Retired outside p.mu to match stopReason's lock ordering.
+	if retired || (p.config.Native != nil && p.config.Native.Retired([16]byte(p.key.session), p.key.path)) {
+		return Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrPathTerminal}, true
+	}
+	if cause != nil {
+		return Result{Cause: cause}, true
+	}
+	return Result{}, false
 }
 
 func (p *Path) superviseAdmittedLane(
