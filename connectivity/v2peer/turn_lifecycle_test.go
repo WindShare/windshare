@@ -16,6 +16,7 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 	coreSession "github.com/windshare/windshare/core/session"
 	p "github.com/windshare/windshare/core/session/protocolsession"
+	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	"github.com/windshare/windshare/core/session/turngrant"
 	"github.com/windshare/windshare/core/transfer/lanes"
 )
@@ -133,11 +134,15 @@ func TestReceiverTURNPermitEndsAtAuthenticatedAttachment(t *testing.T) {
 		give := receiveTest(t, last)
 		defer give()
 		for _, h := range pending {
+			receiveTest(t, h.attempt.Done())
+			if !h.attempt.Outcome().Admitted() {
+				t.Fatalf("installed attempt outcome = %+v, want admitted", h.attempt.Outcome())
+			}
 			select {
-			case <-h.attempt.Done():
-				t.Fatal("reusing all four permits ended an installed lane's signaling")
 			case <-h.channel.Done():
 				t.Fatal("reusing all four permits closed an installed channel")
+			case <-h.peer.closed:
+				t.Fatal("reusing all four permits closed an installed PeerConnection")
 			default:
 			}
 		}
@@ -420,7 +425,7 @@ func TestTURNNegotiationCancelAndTimeoutUnblockTeardownAndReleasePermits(t *test
 							t.Fatalf("sender TURN dial cause = %v, want ErrPeerNegotiationTimeout", context.Cause(dialCtx))
 						}
 					} else {
-						if err := handler.Cancel(ctx, op); err != nil {
+						if err := handler.Cancel(ctx, op, sendersession.PeerCancelAborted); err != nil {
 							t.Fatalf("handler Cancel: %v", err)
 						}
 						synctest.Wait()

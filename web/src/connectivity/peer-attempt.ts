@@ -447,7 +447,7 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     // retire peer_offer without blocking attempt settlement or permit release.
     let closeTask: Promise<void>
     try {
-      closeTask = Promise.resolve(route.close()).catch(() => undefined)
+      closeTask = Promise.resolve(route.retireAdmitted()).catch(() => undefined)
     } catch {
       closeTask = Promise.resolve()
     }

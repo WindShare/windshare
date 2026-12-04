@@ -102,7 +102,7 @@ func TestAssemblerEnforcesFrozenOperationBudgetIndependentlyOfSessionBudget(t *t
 }
 
 func TestCancelReasonCodecFreezesTheReceiverIntentDomain(t *testing.T) {
-	for reason := CancelReasonUser; reason <= CancelReasonLaneRace; reason++ {
+	for reason := CancelReasonUser; reason <= CancelReasonAdmitted; reason++ {
 		encoded, err := EncodeCancelReason(reason)
 		if err != nil {
 			t.Fatal(err)
@@ -112,7 +112,7 @@ func TestCancelReasonCodecFreezesTheReceiverIntentDomain(t *testing.T) {
 			t.Fatalf("reason %d decoded=%d err=%v", reason, decoded, err)
 		}
 	}
-	for _, reason := range []CancelReason{0, CancelReasonLaneRace + 1} {
+	for _, reason := range []CancelReason{0, CancelReasonAdmitted + 1} {
 		if _, err := EncodeCancelReason(reason); !errors.Is(err, ErrInvalidCancelRequest) {
 			t.Fatalf("invalid reason %d encode error=%v", reason, err)
 		}
@@ -120,7 +120,7 @@ func TestCancelReasonCodecFreezesTheReceiverIntentDomain(t *testing.T) {
 	for _, encoded := range [][]byte{
 		{0x80},
 		{0x81, 0x00},
-		{0x81, 0x06},
+		{0x81, 0x07},
 		{0x81, 0x18, 0x01},
 	} {
 		if _, err := DecodeCancelReason(encoded); err == nil {

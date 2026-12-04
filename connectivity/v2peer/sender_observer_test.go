@@ -507,7 +507,7 @@ func TestSenderAttemptObservationClassifiesCancellationAndRuntimeStop(t *testing
 						t.Fatalf("runtime stop = %v", err)
 					}
 				} else {
-					if err := handler.Cancel(ctx, op); err != nil {
+					if err := handler.Cancel(ctx, op, sendersession.PeerCancelAborted); err != nil {
 						t.Fatalf("cancel operation: %v", err)
 					}
 					stopSenderTestRuntime(t, cancel, runDone)
@@ -581,7 +581,7 @@ func testSenderAttemptObservationRejectsCapacityWithCompleteAttemptStream(t *tes
 	if repeated := collector.forAttempt(rejectedBinding.AttemptID); len(repeated) != 2 {
 		t.Fatalf("repeated rejection restarted evidence stream: %#v", repeated)
 	}
-	if err := handler.Cancel(ctx, firstOp); err != nil {
+	if err := handler.Cancel(ctx, firstOp, sendersession.PeerCancelAborted); err != nil {
 		t.Fatalf("cancel first operation: %v", err)
 	}
 	stopSenderTestRuntime(t, cancel, runDone)

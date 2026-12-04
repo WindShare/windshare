@@ -9,6 +9,7 @@ export const OPERATION_CANCEL_REASON = Object.freeze({
   outputAbort: 3,
   timeout: 4,
   laneRace: 5,
+  admitted: 6,
 } as const)
 
 export type OperationCancelReason =

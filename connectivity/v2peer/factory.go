@@ -356,6 +356,7 @@ type handlerEvent struct {
 	candidate    v2signal.Candidate
 	offerBinding *v2signal.Binding
 	rejection    *peerOperationRejection
+	cancelReason sendersession.PeerCancelReason
 	completed    chan error
 }
 
@@ -467,6 +468,7 @@ func (handler *senderHandler) beginIngress() bool {
 func (handler *senderHandler) Cancel(
 	ctx context.Context,
 	op protocolsession.Operation,
+	reason sendersession.PeerCancelReason,
 ) error {
 	if op.ID().IsZero() {
 		return errors.Join(ErrProtocol, protocolsession.ErrInvalidOperationID)
@@ -479,7 +481,7 @@ func (handler *senderHandler) Cancel(
 	}
 	completed := make(chan error, 1)
 	if err := handler.enqueueCancellation(ctx, handlerEvent{
-		kind: handlerCancel, op: op, completed: completed,
+		kind: handlerCancel, op: op, cancelReason: reason, completed: completed,
 	}); err != nil {
 		return err
 	}
@@ -579,7 +581,7 @@ func (handler *senderHandler) handleRunEvent(ctx context.Context, event handlerE
 	case handlerReject:
 		rejected = event.rejection
 	case handlerCancel:
-		err = handler.cancelAttempt(ctx, event.op.ID())
+		err = handler.cancelAttempt(ctx, event.op.ID(), event.cancelReason)
 	default:
 		return ErrProtocol
 	}

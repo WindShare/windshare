@@ -32,6 +32,9 @@ type contentOwnerReceiverLanes struct {
 }
 
 func (*contentOwnerReceiverLanes) DetachLane(session.LaneIdentity) bool { return false }
+func (*contentOwnerReceiverLanes) UsableLaneDone(session.LaneIdentity) (<-chan struct{}, bool) {
+	return nil, false
+}
 
 // immediateSampleClock fires throughput sample timers synchronously so any
 // erroneously launched runContentControl(nil) goroutine panics deterministically.

@@ -143,7 +143,7 @@ func DecodeLeaseRequest(encoded []byte) (content.LeaseID, error) {
 }
 
 func EncodeCancelReason(reason CancelReason) ([]byte, error) {
-	if reason < CancelReasonUser || reason > CancelReasonLaneRace {
+	if reason < CancelReasonUser || reason > CancelReasonAdmitted {
 		return nil, ErrInvalidCancelRequest
 	}
 	return bodyEncMode.Marshal([]any{uint64(reason)})
@@ -155,7 +155,7 @@ func DecodeCancelReason(encoded []byte) (CancelReason, error) {
 		return 0, ErrInvalidCancelRequest
 	}
 	raw, err := decodeUint(fields[0])
-	if err != nil || raw < uint64(CancelReasonUser) || raw > uint64(CancelReasonLaneRace) {
+	if err != nil || raw < uint64(CancelReasonUser) || raw > uint64(CancelReasonAdmitted) {
 		return 0, ErrInvalidCancelRequest
 	}
 	reason := CancelReason(raw)

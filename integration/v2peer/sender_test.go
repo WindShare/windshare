@@ -449,6 +449,11 @@ func (ingress *integrationPeerIngress) Route(
 		ingress.mu.Unlock()
 		return protocolsession.OperationDeliver, ingress.handler.HandleMessage(ctx, op, message)
 	case protocolsession.MessageCancel:
+		reason, err := contentflow.DecodeCancelReason(message.Body())
+		if err != nil {
+			ingress.mu.Unlock()
+			return protocolsession.OperationDrop, err
+		}
 		rec := ingress.records[operationID]
 		if rec == nil {
 			rec = &integrationPeerRecord{id: operationID}
@@ -458,7 +463,11 @@ func (ingress *integrationPeerIngress) Route(
 		}
 		op := protocolsession.NewOperation(rec.id, ingress)
 		ingress.mu.Unlock()
-		return protocolsession.OperationDeliver, ingress.handler.Cancel(ctx, op)
+		peerReason := sendersession.PeerCancelAborted
+		if reason == contentflow.CancelReasonAdmitted {
+			peerReason = sendersession.PeerCancelAdmitted
+		}
+		return protocolsession.OperationDeliver, ingress.handler.Cancel(ctx, op, peerReason)
 	default:
 		ingress.mu.Unlock()
 		return protocolsession.OperationDrop, protocolsession.ErrUnexpectedOperation
@@ -483,7 +492,15 @@ func (ingress *integrationPeerIngress) Cancel(
 	ctx context.Context,
 	operationID protocolsession.OperationID,
 ) error {
-	body, err := contentflow.EncodeCancelReason(contentflow.CancelReasonSuperseded)
+	return ingress.CancelWithReason(ctx, operationID, contentflow.CancelReasonSuperseded)
+}
+
+func (ingress *integrationPeerIngress) CancelWithReason(
+	ctx context.Context,
+	operationID protocolsession.OperationID,
+	reason contentflow.CancelReason,
+) error {
+	body, err := contentflow.EncodeCancelReason(reason)
 	if err != nil {
 		return err
 	}

@@ -144,11 +144,20 @@ func (operation *loopbackSignalingOp) Receive(ctx context.Context) v2peer.Receiv
 	}
 }
 
+func (operation *loopbackSignalingOp) RetireAdmitted() v2peer.ReceiverSignalingTermination {
+	operation.once.Do(func() {
+		close(operation.closed)
+		operation.bridge.tracker.cancel(operation.op.ID())
+		_ = operation.bridge.handler.Cancel(context.Background(), operation.op, sendersession.PeerCancelAdmitted)
+	})
+	return v2peer.NewReceiverSignalingAdmittedTermination(operation.binding)
+}
+
 func (operation *loopbackSignalingOp) Terminate(ctx context.Context) v2peer.ReceiverSignalingTermination {
 	operation.once.Do(func() {
 		close(operation.closed)
 		operation.bridge.tracker.cancel(operation.op.ID())
-		_ = operation.bridge.handler.Cancel(ctx, operation.op)
+		_ = operation.bridge.handler.Cancel(ctx, operation.op, sendersession.PeerCancelAborted)
 	})
 	return v2peer.NewReceiverSignalingLocalTermination(operation.binding, nil)
 }

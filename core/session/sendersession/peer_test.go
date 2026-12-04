@@ -11,7 +11,7 @@ func (inertSenderPeerHandler) HandleMessage(context.Context, protocolsession.Ope
 	return nil
 }
 
-func (inertSenderPeerHandler) Cancel(context.Context, protocolsession.Operation) error {
+func (inertSenderPeerHandler) Cancel(context.Context, protocolsession.Operation, PeerCancelReason) error {
 	return nil
 }
 

@@ -29,6 +29,7 @@ type ReceiverSignalingOperation interface {
 	MaximumContinuations() (int, bool)
 	SendCandidate(context.Context, []byte) (protocolsession.OperationDisposition, error)
 	Receive(context.Context) ReceiverSignalingReceiveResult
+	RetireAdmitted() ReceiverSignalingTermination
 	Terminate(context.Context) ReceiverSignalingTermination
 }
 
@@ -113,6 +114,21 @@ func NewReceiverSignalingLocalTermination(
 			ReceiverProvenanceLocalExplicitStop,
 		),
 		diagnostics: cause,
+	}
+}
+
+// NewReceiverSignalingAdmittedTermination supports consumer-side test adapters
+// retiring peer_offer after authenticated lane installation.
+func NewReceiverSignalingAdmittedTermination(
+	binding ReceiverSignalingOperationBinding,
+) ReceiverSignalingTermination {
+	if !binding.valid() {
+		return ReceiverSignalingTermination{}
+	}
+	return ReceiverSignalingTermination{
+		operationToken: binding.token,
+		valid:          true,
+		decision:       receiverAdmittedDecision(),
 	}
 }
 
@@ -257,6 +273,14 @@ func (operation runtimeReceiverOperation) Receive(ctx context.Context) ReceiverS
 	return NewReceiverSignalingTerminationResult(receiverSignalingAdapterFailure(operation.binding, nil))
 }
 
+func (operation runtimeReceiverOperation) RetireAdmitted() ReceiverSignalingTermination {
+	return receiverSignalingTerminationFromCore(
+		operation.binding,
+		operation.operation,
+		operation.operation.RetireAdmitted(),
+	)
+}
+
 func (operation runtimeReceiverOperation) Terminate(
 	ctx context.Context,
 ) ReceiverSignalingTermination {
@@ -328,6 +352,10 @@ func receiverDecisionFromCoreTermination(
 	if !ownerOK || !transitionOK || !consequenceOK || !dispositionOK {
 		return receiverAttemptDecision{}, false
 	}
+	if disposition == ReceiverDispositionFallbackAllowed &&
+		consequence == ReceiverProvenanceLocalAdmitted {
+		disposition = ReceiverDispositionAdmitted
+	}
 	return receiverAttemptDecision{
 		transitionOwner: owner, transitionProvenance: transition,
 		disposition: disposition, consequenceProvenance: consequence,
@@ -370,6 +398,8 @@ func receiverProvenanceFromCore(
 	switch provenance {
 	case receiversession.PeerProvenanceLocalExplicitStop:
 		return ReceiverProvenanceLocalExplicitStop, true
+	case receiversession.PeerProvenanceLocalAdmitted:
+		return ReceiverProvenanceLocalAdmitted, true
 	case receiversession.PeerProvenanceLocalContextEnded:
 		return ReceiverProvenanceLocalContextEnded, true
 	case receiversession.PeerProvenanceLocalOperationContract:

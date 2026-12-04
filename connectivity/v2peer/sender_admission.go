@@ -72,6 +72,13 @@ func (attempt *peerAttempt) authenticatedSettlementBegan() bool {
 	return attempt.admissionResult.admission.SettlementBegan
 }
 
+func (attempt *peerAttempt) admissionStarted() bool {
+	attempt.admissionMu.Lock()
+	defer attempt.admissionMu.Unlock()
+	return attempt.admissionPhase == attemptAdmissionPending ||
+		attempt.admissionPhase == attemptAdmissionResolved
+}
+
 func (attempt *peerAttempt) admissionAtTerminal(cause error) (attemptEvent, bool) {
 	attempt.admissionMu.Lock()
 	switch attempt.admissionPhase {

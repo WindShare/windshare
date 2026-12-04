@@ -563,7 +563,7 @@ func testSenderHandlerCapacityFailureEndsOnlyRejectedOperation(t *testing.T) {
 	default:
 	}
 
-	if err := handler.Cancel(ctx, firstOp); err != nil {
+	if err := handler.Cancel(ctx, firstOp, sendersession.PeerCancelAborted); err != nil {
 		t.Fatalf("cancel first attempt: %v", err)
 	}
 	assertPeerState(t, func() bool {
@@ -586,7 +586,7 @@ func testSenderHandlerCapacityFailureEndsOnlyRejectedOperation(t *testing.T) {
 	if err != nil || freshAnswerControl.operation != freshOperation || freshAnswer.Binding != freshBinding {
 		t.Fatalf("fresh answer after capacity failure = %#v/%#v, %v", freshAnswerControl, freshAnswer, err)
 	}
-	if err := handler.Cancel(ctx, freshOp); err != nil {
+	if err := handler.Cancel(ctx, freshOp, sendersession.PeerCancelAborted); err != nil {
 		t.Fatalf("cancel fresh attempt: %v", err)
 	}
 	cancel()
@@ -858,7 +858,7 @@ func testSenderHandlerCancellationKeepsAnAdmittedLaneUntilPhysicalClose(t *testi
 		handler.mu.Unlock()
 		return attempt != nil && attempt.attached()
 	})
-	if err := handler.Cancel(ctx, op); err != nil {
+	if err := handler.Cancel(ctx, op, sendersession.PeerCancelAborted); err != nil {
 		t.Fatalf("cancel attached operation: %v", err)
 	}
 	select {

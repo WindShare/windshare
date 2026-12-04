@@ -87,6 +87,10 @@ func (operation *receiverScriptedTerminalOperation) Receive(
 	return NewReceiverSignalingTerminationResult(operation.receiveTerminal(binding))
 }
 
+func (operation *receiverScriptedTerminalOperation) RetireAdmitted() ReceiverSignalingTermination {
+	return operation.Terminate(context.Background())
+}
+
 func (operation *receiverScriptedTerminalOperation) Terminate(
 	context.Context,
 ) ReceiverSignalingTermination {

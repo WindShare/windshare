@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/socketauthority"
+	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -288,7 +290,7 @@ func (p *Path) awaitContentDemand() *Result {
 	}
 }
 
-func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity time.Duration, refund func(time.Duration)) (Result, attemptProgress) {
+func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity time.Duration, refund func(time.Duration)) (result Result, progress attemptProgress) {
 	started := p.owner.config.Clock.Now()
 	child, cancel := context.WithCancel(p.ctx)
 	defer cancel()
@@ -302,6 +304,11 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		}
 	}
 	defer settle()
+	watchdogStop := make(chan struct{})
+	stopWatchdog := sync.OnceFunc(func() {
+		close(watchdogStop)
+		timer.Stop()
+	})
 	deadlineExpired := make(chan time.Time)
 	watchdogDone := make(chan struct{})
 	go func() {
@@ -310,10 +317,11 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		case <-timer.C():
 			cancel()
 			close(deadlineExpired)
+		case <-watchdogStop:
 		case <-child.Done():
 		}
 	}()
-	defer func() { cancel(); <-watchdogDone }()
+	defer func() { stopWatchdog(); cancel(); <-watchdogDone }()
 	attempt, err := start(child, binding)
 	if child.Err() != nil {
 		p.closeAttempt(attempt)
@@ -334,12 +342,82 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		p.current = nil
 		p.binding = v2signal.Binding{}
 		p.lane = session.LaneIdentity{}
+		p.laneDone = nil
 		p.restartCause = nil
 		p.mu.Unlock()
 		p.closeAttempt(attempt)
+		// Joining attempt.Close() can surface a raced session-terminal outcome
+		// (e.g. SessionUnsafe during post-admission retirement) that lost the
+		// select race against laneDone or wake.
+		if result.Scope != protocolsession.PeerFailureSessionTerminal {
+			outcome := attempt.Outcome()
+			if outcome.RequiresSessionClose() || (!result.Stopped && isSessionTerminalOutcome(outcome)) {
+				result = resultFromAttemptOutcome(outcome, p.ctx.Err() != nil)
+			}
+		}
 	}()
+	admittedLane, attemptDone, terminal, admitted := p.awaitAttemptAdmission(
+		attempt, cancel, deadlineExpired, stopWatchdog, settle,
+	)
+	if !admitted {
+		return terminal, attemptStarted
+	}
+	return p.superviseAdmittedLane(attempt, admittedLane, attemptDone), attemptAdmitted
+}
+
+func (p *Path) awaitAttemptAdmission(
+	attempt Attempt,
+	cancel context.CancelFunc,
+	deadlineExpired <-chan time.Time,
+	stopWatchdog func(),
+	settle func(),
+) (session.LaneIdentity, <-chan struct{}, Result, bool) {
 	ready := attempt.Ready()
-	deadline := (<-chan time.Time)(deadlineExpired)
+	done := attempt.Done()
+	for {
+		select {
+		case <-p.ctx.Done():
+			return session.LaneIdentity{}, nil, Result{Stopped: true}, false
+		case <-p.wake:
+			if cause := p.consumeRestart(); cause != nil {
+				return session.LaneIdentity{}, nil, Result{Cause: cause}, false
+			}
+			if p.currentDemand() == NoDemand {
+				return session.LaneIdentity{}, nil, Result{Stopped: true}, false
+			}
+		case <-deadlineExpired:
+			// The enclosing attempt cap never resets when the provider advances stages.
+			cancel()
+			return session.LaneIdentity{}, nil, Result{Cause: context.DeadlineExceeded}, false
+		case <-ready:
+			stopWatchdog()
+			settle()
+			lane, _ := attempt.Lane()
+			return lane, done, Result{}, true
+		case <-done:
+			outcome := attempt.Outcome()
+			// A negotiation attempt retires peer_offer and closes Done immediately
+			// after closing Ready; handle the Ready+Done race as admission.
+			if lane, admitted := attempt.Lane(); admitted && outcome.Admitted() {
+				stopWatchdog()
+				settle()
+				return lane, nil, Result{}, true
+			}
+			return session.LaneIdentity{}, nil, resultFromAttemptOutcome(outcome, p.ctx.Err() != nil), false
+		}
+	}
+}
+
+func (p *Path) superviseAdmittedLane(
+	attempt Attempt,
+	lane session.LaneIdentity,
+	attemptDone <-chan struct{},
+) Result {
+	laneDone, nextAttemptDone, early, ok := p.beginLaneSupervision(attempt, lane, attemptDone)
+	if !ok {
+		return early
+	}
+	attemptDone = nextAttemptDone
 	var retention Timer
 	var retainUntil <-chan time.Time
 	defer func() {
@@ -347,60 +425,116 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 			retention.Stop()
 		}
 	}()
-	progress := attemptStarted
+	if p.currentDemand() == BrowseDemand {
+		retention = p.owner.config.Clock.NewTimer(PrewarmRetention)
+		retainUntil = retention.C()
+	}
 	for {
 		select {
 		case <-p.ctx.Done():
-			return Result{Stopped: true}, progress
+			return Result{Stopped: true}
 		case <-p.wake:
-			if cause := p.consumeRestart(); cause != nil {
-				return Result{Cause: cause}, progress
+			if result, done := p.handleSupervisionWake(&retention, &retainUntil); done {
+				return result
 			}
-			switch p.currentDemand() {
-			case NoDemand:
-				return Result{Stopped: true}, progress
-			case ContentDemand:
-				if retention != nil {
-					retention.Stop()
-					retainUntil = nil
-				}
-			}
-		case <-deadline:
-			// The enclosing attempt cap never resets when the provider advances stages.
-			cancel()
-			return Result{Cause: context.DeadlineExceeded}, progress
 		case <-retainUntil:
 			if p.currentDemand() != ContentDemand {
-				return Result{}, progress
+				return Result{}
 			}
 			retainUntil = nil
-		case <-ready:
-			ready = nil
-			progress = attemptAdmitted
-			p.deferred.settle(false, 0)
-			p.deferred = nil
-			deadline = nil
-			timer.Stop()
-			settle()
-			p.mu.Lock()
-			p.lane, _ = attempt.Lane()
-			p.mu.Unlock()
-			p.readyOnce.Do(func() { close(p.ready) })
-			p.resourceDemand(true)
-			if p.currentDemand() == BrowseDemand {
-				retention = p.owner.config.Clock.NewTimer(PrewarmRetention)
-				retainUntil = retention.C()
+		case <-attemptDone:
+			attemptDone = nil
+			if result, done := p.handleSupervisionAttemptDone(attempt); done {
+				return result
 			}
-		case <-attempt.Done():
-			outcome := attempt.Outcome()
-			return Result{
-				Scope:      outcome.RecoveryScope(),
-				Cause:      outcome.RetainedCause(),
-				Stopped:    outcome.LocallyCanceled() && p.ctx.Err() != nil,
-				outcome:    outcome,
-				hasOutcome: true,
-			}, progress
+		case <-laneDone:
+			return p.handleSupervisionLaneDone(attempt)
 		}
+	}
+}
+
+func (p *Path) beginLaneSupervision(
+	attempt Attempt,
+	lane session.LaneIdentity,
+	attemptDone <-chan struct{},
+) (<-chan struct{}, <-chan struct{}, Result, bool) {
+	p.deferred.settle(false, 0)
+	p.deferred = nil
+	var laneDone <-chan struct{}
+	if p.config.Content != nil {
+		done, usable := p.config.Content.UsableLaneDone(lane)
+		if !usable || signalled(done) {
+			// The lane retired before supervision began; executeStart's defer
+			// joins attempt.Close() and surfaces any raced session-terminal outcome.
+			return nil, nil, Result{}, false
+		}
+		laneDone = done
+	} else {
+		// Unit tests without a ContentLaneOwner use attempt.Done() as the
+		// synthetic lane liveness channel.
+		laneDone = attempt.Done()
+		attemptDone = nil
+	}
+	p.mu.Lock()
+	p.lane = lane
+	p.laneDone = laneDone
+	if attemptDone == nil && p.config.Content != nil && p.current == attempt {
+		p.current = nil
+	}
+	p.mu.Unlock()
+	p.readyOnce.Do(func() { close(p.ready) })
+	p.resourceDemand(true)
+	return laneDone, attemptDone, Result{}, true
+}
+
+func (p *Path) handleSupervisionWake(retention *Timer, retainUntil *<-chan time.Time) (Result, bool) {
+	if cause := p.consumeRestart(); cause != nil {
+		return Result{Cause: cause}, true
+	}
+	switch p.currentDemand() {
+	case NoDemand:
+		return Result{Stopped: true}, true
+	case ContentDemand:
+		if *retention != nil {
+			(*retention).Stop()
+			*retainUntil = nil
+		}
+	}
+	return Result{}, false
+}
+
+func (p *Path) handleSupervisionAttemptDone(attempt Attempt) (Result, bool) {
+	p.mu.Lock()
+	if p.current == attempt {
+		p.current = nil
+	}
+	p.mu.Unlock()
+	if outcome := attempt.Outcome(); isSessionTerminalOutcome(outcome) {
+		return resultFromAttemptOutcome(outcome, p.ctx.Err() != nil), true
+	}
+	return Result{}, false
+}
+
+func (p *Path) handleSupervisionLaneDone(attempt Attempt) Result {
+	if p.config.Content == nil {
+		return resultFromAttemptOutcome(attempt.Outcome(), p.ctx.Err() != nil)
+	}
+	return Result{}
+}
+
+func isSessionTerminalOutcome(outcome v2peer.ReceiverAttemptOutcome) bool {
+	disposition := outcome.Disposition()
+	return disposition == v2peer.ReceiverDispositionSessionUnsafe ||
+		disposition == v2peer.ReceiverDispositionSessionUnavailable
+}
+
+func resultFromAttemptOutcome(outcome v2peer.ReceiverAttemptOutcome, ctxDone bool) Result {
+	return Result{
+		Scope:      outcome.RecoveryScope(),
+		Cause:      outcome.RetainedCause(),
+		Stopped:    outcome.LocallyCanceled() && ctxDone,
+		outcome:    outcome,
+		hasOutcome: true,
 	}
 }
 

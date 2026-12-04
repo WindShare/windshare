@@ -244,3 +244,51 @@ func TestReceiverPeerOperationRetryYieldsToStrongerSeverity(t *testing.T) {
 		t.Fatalf("unsafe consequence trace = (%v, %v), want protocol failure", stage, cause)
 	}
 }
+
+func TestReceiverPeerProtocolTraceRetireAdmittedWakesReceiveAndPreservesFaults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fixture, recorder := newReceiverPeerProtocolTraceFixture(t)
+		received := make(chan PeerReceiveResult, 1)
+		go func() { received <- fixture.operation.Receive(context.Background()) }()
+		synctest.Wait()
+		terminal := fixture.operation.RetireAdmitted()
+		requireReceiverPeerTermination(t, <-received)
+		if !fixture.operation.OwnsTermination(terminal) ||
+			terminal.Authority() != PeerTerminalAuthorityLocal ||
+			terminal.TransitionProvenance() != PeerProvenanceLocalAdmitted ||
+			terminal.Severity() != PeerTerminalOperationOnly ||
+			terminal.ConsequenceProvenance() != PeerProvenanceLocalAdmitted {
+			t.Fatalf("admitted retirement terminal = %+v", terminal)
+		}
+		assertReceiverPeerProtocolTrace(
+			t, fixture, recorder,
+			sessionobs.ProtocolOperationReceiverEnded,
+			sessionobs.ProtocolOperationCauseAdmitted,
+		)
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		fixture, recorder := newReceiverPeerProtocolTraceFixture(t)
+		call, terminal, err := fixture.operation.beginReceive()
+		if err != nil || terminal != nil {
+			t.Fatalf("begin receive: %v %+v", err, terminal)
+		}
+		retired := make(chan PeerTermination, 1)
+		go func() { retired <- fixture.operation.RetireAdmitted() }()
+		synctest.Wait()
+		result := fixture.operation.terminateFromReceive(call, newReceiverPeerTerminalEvidence(
+			PeerTerminalAuthorityRemote, PeerProvenanceRemoteAnswerConflict,
+			PeerTerminalSessionUnsafe, receiverPeerDiagnostic(PeerDiagnosticRemoteAnswerConflict)))
+		joined := requireReceiverPeerTermination(t, result)
+		if joined.Severity() != PeerTerminalSessionUnsafe ||
+			joined.ConsequenceProvenance() != PeerProvenanceRemoteAnswerConflict {
+			t.Fatalf("raced unsafe fault lost during admitted retirement: %+v", joined)
+		}
+		<-retired
+		assertReceiverPeerProtocolTrace(
+			t, fixture, recorder,
+			sessionobs.ProtocolOperationReceiverFailed,
+			sessionobs.ProtocolOperationCauseProtocolFailure,
+		)
+	})
+}

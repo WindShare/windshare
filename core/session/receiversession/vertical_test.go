@@ -809,6 +809,7 @@ func (handler *verticalPeerHandler) HandleMessage(
 func (handler *verticalPeerHandler) Cancel(
 	_ context.Context,
 	op protocolsession.Operation,
+	_ sendersession.PeerCancelReason,
 ) error {
 	handler.canceled <- op.ID()
 	return nil

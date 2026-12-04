@@ -37,6 +37,8 @@ type receiverTestOperation struct {
 	channel              *receiverTestChannel
 	cancelOnce           sync.Once
 	cancelCalls          atomic.Int32
+	retireAdmittedCalls  atomic.Int32
+	retireAdmittedCause  error
 	terminationMu        sync.Mutex
 	termination          ReceiverSignalingTermination
 	binding              ReceiverSignalingOperationBinding
@@ -98,6 +100,11 @@ func (operation *receiverTestOperation) Receive(ctx context.Context) ReceiverSig
 	case control := <-operation.controls:
 		return NewReceiverSignalingControlResult(control)
 	}
+}
+
+func (operation *receiverTestOperation) RetireAdmitted() ReceiverSignalingTermination {
+	operation.retireAdmittedCalls.Add(1)
+	return operation.finishTerminationWithDecision(receiverAdmittedDecision(), operation.retireAdmittedCause)
 }
 
 func (operation *receiverTestOperation) Terminate(
@@ -645,18 +652,28 @@ func TestReceiverAttemptNegotiatesTricklesAndAttachesOneLane(t *testing.T) {
 	if lane, ok := harness.attempt.Lane(); !ok || lane != harness.lanes.lane {
 		t.Fatalf("attached lane = %+v, %v", lane, ok)
 	}
-	select {
-	case <-harness.operation.cancelled:
-		t.Fatal("signaling operation ended before its peer path detached")
-	default:
+	receiveTest(t, harness.attempt.Done())
+	receiveTest(t, harness.operation.cancelled)
+	if calls := harness.operation.retireAdmittedCalls.Load(); calls != 1 {
+		t.Fatalf("admitted signaling retirement calls = %d, want 1", calls)
+	}
+	if state := receiveTest(t, harness.operation.cancelState); state != framechannel.Open {
+		t.Fatalf("admitted retirement closed physical transport before lane detachment: %v", state)
+	}
+	outcome := harness.attempt.Outcome()
+	if !outcome.Admitted() || outcome.Disposition() != ReceiverDispositionAdmitted ||
+		outcome.TransitionProvenance() != ReceiverProvenanceLocalAdmitted ||
+		outcome.RetainedCause() != nil || harness.attempt.Err() != nil {
+		t.Fatalf("admitted attempt outcome = %+v err = %v", outcome, harness.attempt.Err())
 	}
 	if err := harness.attempt.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if state := receiveTest(t, harness.operation.cancelState); state != framechannel.Open {
-		t.Fatalf("explicit shutdown canceled signaling after physical close: %v", state)
+	select {
+	case <-harness.peer.closed:
+		t.Fatal("closing exited admitted attempt closed the lane-owned PeerConnection")
+	default:
 	}
-	receiveTest(t, harness.operation.cancelled)
 	if err := harness.admittedOwner.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -838,8 +855,12 @@ func TestReceiverAttemptAcceptsAlignedLowerCandidateLimit(t *testing.T) {
 func TestReceiverAttemptPhysicalLossCancelsSignalingWithoutEndingParent(t *testing.T) {
 	parent := t.Context()
 	harness := newReceiverHarnessWithContext(t, parent, nil)
+	release := make(chan struct{})
+	harness.lanes.requestRelease = release
+	defer close(release)
 	harness.answer(t)
-	harness.openAndAwaitLane(t)
+	harness.channel.open()
+	receiveTest(t, harness.lanes.requested)
 	if err := harness.channel.Close(); err != nil {
 		t.Fatal(err)
 	}

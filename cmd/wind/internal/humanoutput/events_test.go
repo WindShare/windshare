@@ -284,6 +284,16 @@ func TestVerboseReceiverTerminationRendersOnlyActionablePeerFailures(t *testing.
 			},
 		},
 		{
+			name: "admitted signaling retirement stays quiet",
+			fields: diagnostics.Fields{
+				"disposition":            diagnostics.Text("admitted"),
+				"transition_provenance":  diagnostics.Text("local_admitted"),
+				"consequence_provenance": diagnostics.Text("local_admitted"),
+				"local_stop_reason":      diagnostics.Text("none"),
+				"retained_cause_classes": diagnostics.Array(),
+			},
+		},
+		{
 			name: "non-local failure stays visible even if local_stop_reason raced with drain",
 			fields: diagnostics.Fields{
 				"local_generation":      diagnostics.Uint(2),

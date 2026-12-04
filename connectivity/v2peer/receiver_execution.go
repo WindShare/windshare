@@ -74,13 +74,17 @@ func (attempt *ReceiverAttempt) execute() receiverExecutionResult {
 	if execution.operation == nil && attempt.ctx.Err() != nil {
 		completionDecision = attempt.preOperationCompletionDecision(context.Cause(attempt.ctx))
 	}
-	workflow, workflowContextCanceled = receiverWorkflowCompletion(
-		workflow,
-		attempt.ctx,
-		completionDecision,
-	)
+	if !execution.admitted {
+		workflow, workflowContextCanceled = receiverWorkflowCompletion(
+			workflow,
+			attempt.ctx,
+			completionDecision,
+		)
+	}
 	termination, teardown := execution.close(workflow.cause)
-	workflow.cause = joinReceiverResiduals([]error{workflow.cause, teardown.cause()})
+	if !execution.admitted {
+		workflow.cause = joinReceiverResiduals([]error{workflow.cause, teardown.cause()})
+	}
 	return receiverExecutionResult{
 		workflow: workflow, workflowContextCanceled: workflowContextCanceled,
 		termination: termination, teardown: teardown,
@@ -125,6 +129,7 @@ type receiverExecution struct {
 	answerSeen             bool
 	channelOpened          bool
 	attachStarted          bool
+	admitted               bool
 	localCandidatesStopped bool
 	candidateWriter        *candidatewriter.Writer
 	remoteCandidates       int
@@ -278,7 +283,11 @@ func (execution *receiverExecution) close(
 	defer execution.candidateWriter.Close()
 	var termination ReceiverSignalingTermination
 	if execution.operation != nil {
-		termination = execution.operation.terminateExact()
+		if execution.admitted {
+			termination = execution.operation.retireAdmittedExact()
+		} else {
+			termination = execution.operation.terminateExact()
+		}
 	}
 	// Terminate is the exact-object join barrier. Running it before outer context
 	// cancellation keeps that context from becoming a competing lifecycle signal
@@ -320,10 +329,7 @@ func (execution *receiverExecution) runEvents() receiverWorkflowResult {
 
 func (execution *receiverExecution) settleAttemptContext() (bool, receiverWorkflowResult) {
 	cause := context.Cause(execution.attempt.ctx)
-	if owned, admitted, result := execution.settleAttachmentAtTerminal(cause); owned {
-		if admitted && execution.attempt.ctx.Err() == nil {
-			return false, receiverWorkflowResult{}
-		}
+	if owned, _, result := execution.settleAttachmentAtTerminal(cause); owned {
 		return true, result
 	}
 	return true, receiverWorkflowResult{cause: cause}
@@ -345,10 +351,7 @@ func (execution *receiverExecution) handlePhaseExpiration(
 	if !expired && !settling {
 		return false, receiverWorkflowResult{}
 	}
-	if owned, admitted, result := execution.settleAttachmentAtTerminal(expiration.cause); owned {
-		if admitted && execution.attempt.ctx.Err() == nil {
-			return false, receiverWorkflowResult{}
-		}
+	if owned, _, result := execution.settleAttachmentAtTerminal(expiration.cause); owned {
 		return true, result
 	}
 	return true, receiverPreOperationFailure(
@@ -369,6 +372,10 @@ func (execution *receiverExecution) settleAttemptEvent(
 		return true, result
 	}
 	if owned, _, settled := execution.settleAttachmentAtTerminal(result.cause); owned {
+		if result.decision.disposition == ReceiverDispositionSessionUnsafe {
+			settled.decision = mergeReceiverAttemptDecisions(settled.decision, result.decision)
+			settled.cause = joinReceiverResiduals([]error{settled.cause, result.cause})
+		}
 		return true, settled
 	}
 	return true, result
@@ -400,12 +407,12 @@ func (execution *receiverExecution) handleEvent(event receiverEvent) (bool, rece
 	case receiverChannelDone:
 		return true, receiverWorkflowResult{cause: execution.channelClosed(event.err)}
 	case receiverAttached:
-		settled, admitted, result := execution.finishAttachment(event)
+		settled, _, result := execution.finishAttachment(event)
 		if !settled {
 			return false, receiverWorkflowResult{}
 		}
-		execution.attachmentTerminalOwns = !admitted
-		return !admitted, result
+		execution.attachmentTerminalOwns = true
+		return true, result
 	case receiverUnexpectedDataChannel:
 		return true, receiverWorkflowResult{cause: errors.Join(errChannelAdmission, event.err)}
 	default:
@@ -552,13 +559,15 @@ func (execution *receiverExecution) finishAttachment(
 		}
 		return true, false, result
 	}
-	// The lane now owns the transport. Late signaling may still outlive this negotiation.
+	// The lane now owns the transport. Retire peer_offer and exit this attempt
+	// so post-admission lane supervision stays decoupled from signaling.
+	execution.admitted = true
 	execution.attempt.releaseTURN()
 	execution.attempt.resultMu.Lock()
 	execution.attempt.lane = event.admission.Lane
 	execution.attempt.resultMu.Unlock()
 	close(execution.attempt.ready)
-	return true, true, receiverWorkflowResult{}
+	return true, true, receiverWorkflowResult{decision: receiverAdmittedDecision()}
 }
 
 func (execution *receiverExecution) settleAttachmentAtTerminal(

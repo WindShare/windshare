@@ -11,7 +11,7 @@ export interface OperationRequestTrace {
   readonly blocks?: Readonly<{ firstIndex: bigint; count: number }>
 }
 
-export type CancellationTraceReason = 'user' | 'superseded' | 'output_abort' | 'timeout' | 'lane_race'
+export type CancellationTraceReason = 'user' | 'superseded' | 'output_abort' | 'timeout' | 'lane_race' | 'admitted'
 
 export function cancellationTraceReason(reason: OperationCancelReason): CancellationTraceReason {
   switch (reason) {
@@ -20,6 +20,7 @@ export function cancellationTraceReason(reason: OperationCancelReason): Cancella
     case OPERATION_CANCEL_REASON.outputAbort: return 'output_abort'
     case OPERATION_CANCEL_REASON.timeout: return 'timeout'
     case OPERATION_CANCEL_REASON.laneRace: return 'lane_race'
+    case OPERATION_CANCEL_REASON.admitted: return 'admitted'
   }
 }
 

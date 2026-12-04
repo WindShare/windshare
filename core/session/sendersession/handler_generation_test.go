@@ -123,14 +123,18 @@ func (handler *countingCancelHandler) HandleMessage(context.Context, protocolses
 	return nil
 }
 
-type countingPeerCancelHandler struct{ cancels atomic.Int32 }
+type countingPeerCancelHandler struct {
+	cancels    atomic.Int32
+	lastReason atomic.Uint32
+}
 
 func (*countingPeerCancelHandler) HandleMessage(context.Context, protocolsession.Operation, protocolsession.Message) error {
 	return nil
 }
 
-func (handler *countingPeerCancelHandler) Cancel(context.Context, protocolsession.Operation) error {
+func (handler *countingPeerCancelHandler) Cancel(_ context.Context, _ protocolsession.Operation, reason PeerCancelReason) error {
 	handler.cancels.Add(1)
+	handler.lastReason.Store(uint32(reason))
 	return nil
 }
 
@@ -168,6 +172,24 @@ func TestCancelMuxRoutesStormToOnlyTheExactOperationOwner(t *testing.T) {
 	if contentHandler.calls.Load() != 64 || catalog.calls.Load() != 1 || peer.cancels.Load() != 1 {
 		t.Fatalf("cross-domain cancel routing content=%d catalog=%d peer=%d",
 			contentHandler.calls.Load(), catalog.calls.Load(), peer.cancels.Load())
+	}
+	if PeerCancelReason(peer.lastReason.Load()) != PeerCancelAborted {
+		t.Fatalf("superseded cancel reason = %d, want PeerCancelAborted", peer.lastReason.Load())
+	}
+	admittedBody, err := contentflow.EncodeCancelReason(contentflow.CancelReasonAdmitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admittedID := protocolsession.OperationID(68)
+	admittedOp := state.admit(admittedID, protocolsession.MessagePeerOffer)
+	state.cancel(admittedOp.ID())
+	admittedCancel := operationMessageForTest(t, protocolsession.MessageCancel, admittedID, admittedBody)
+	if err := mux.HandleMessage(context.Background(), admittedOp, admittedCancel); err != nil {
+		t.Fatal(err)
+	}
+	if peer.cancels.Load() != 2 || PeerCancelReason(peer.lastReason.Load()) != PeerCancelAdmitted {
+		t.Fatalf("admitted cancel routing count=%d reason=%d, want 2 PeerCancelAdmitted",
+			peer.cancels.Load(), peer.lastReason.Load())
 	}
 }
 

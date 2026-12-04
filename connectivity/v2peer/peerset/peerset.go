@@ -92,6 +92,7 @@ type PeerPathControlSession interface {
 type ContentLaneOwner interface {
 	LaneSet() *transferlanes.Set
 	DetachLane(session.LaneIdentity) bool
+	UsableLaneDone(session.LaneIdentity) (<-chan struct{}, bool)
 }
 
 type PathConfig struct {
@@ -228,6 +229,7 @@ type Path struct {
 	current           Attempt
 	binding           v2signal.Binding
 	lane              session.LaneIdentity
+	laneDone          <-chan struct{}
 	result            Result
 	wake              chan struct{}
 	done, ready       chan struct{}
@@ -274,15 +276,13 @@ func (p *Path) Done() <-chan struct{}  { return p.done }
 func (p *Path) Lane() (session.LaneIdentity, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.current == nil || p.lane.ID == 0 {
+	if p.lane.ID == 0 || p.laneDone == nil {
 		return session.LaneIdentity{}, false
 	}
-	select {
-	case <-p.current.Done():
+	if signalled(p.laneDone) {
 		return session.LaneIdentity{}, false
-	default:
-		return p.lane, true
 	}
+	return p.lane, true
 }
 func (p *Path) Result() Result { p.mu.Lock(); defer p.mu.Unlock(); return p.result }
 func (p *Path) Err() error     { return p.Result().Cause }

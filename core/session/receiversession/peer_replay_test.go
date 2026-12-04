@@ -490,6 +490,7 @@ func (handler *peerReplayHandler) HandleMessage(
 func (handler *peerReplayHandler) Cancel(
 	_ context.Context,
 	op protocolsession.Operation,
+	_ sendersession.PeerCancelReason,
 ) error {
 	handler.cancels <- op.ID()
 	return nil

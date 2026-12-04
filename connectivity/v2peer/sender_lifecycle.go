@@ -12,6 +12,7 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
+	sendersession "github.com/windshare/windshare/core/session/sendersession"
 )
 
 func (handler *senderHandler) runSessionControls(ctx context.Context) func() {
@@ -230,13 +231,14 @@ func (handler *senderHandler) acceptCandidate(
 func (handler *senderHandler) cancelAttempt(
 	ctx context.Context,
 	operation protocolsession.OperationID,
+	reason sendersession.PeerCancelReason,
 ) error {
 	handler.mu.Lock()
 	handler.expireRetiredLocked(handler.factory.now())
 	attempt := handler.attempts[operation]
 	handler.mu.Unlock()
 	if attempt != nil {
-		return attempt.cancelOperation(ctx)
+		return attempt.cancelOperation(ctx, reason)
 	}
 	return nil
 }

@@ -42,11 +42,39 @@ func (attempt *recoveringAttempt) Close() error {
 	return nil
 }
 
-type recoveryLaneOwner struct{ lanes *transferlanes.Set }
+type recoveryLaneOwner struct {
+	lanes *transferlanes.Set
+	mu    sync.Mutex
+	done  map[session.LaneIdentity]chan struct{}
+}
 
-func (owner recoveryLaneOwner) LaneSet() *transferlanes.Set { return owner.lanes }
-func (owner recoveryLaneOwner) DetachLane(identity session.LaneIdentity) bool {
+func newRecoveryLaneOwner(lanes *transferlanes.Set) *recoveryLaneOwner {
+	return &recoveryLaneOwner{
+		lanes: lanes,
+		done:  make(map[session.LaneIdentity]chan struct{}),
+	}
+}
+
+func (owner *recoveryLaneOwner) LaneSet() *transferlanes.Set { return owner.lanes }
+func (owner *recoveryLaneOwner) DetachLane(identity session.LaneIdentity) bool {
+	owner.mu.Lock()
+	if ch, ok := owner.done[identity]; ok {
+		delete(owner.done, identity)
+		close(ch)
+	}
+	owner.mu.Unlock()
 	return owner.lanes.Remove(transferlanes.Identity(identity))
+}
+
+func (owner *recoveryLaneOwner) UsableLaneDone(identity session.LaneIdentity) (<-chan struct{}, bool) {
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	ch, ok := owner.done[identity]
+	if !ok {
+		ch = make(chan struct{})
+		owner.done[identity] = ch
+	}
+	return ch, true
 }
 
 type recoveryBlockSource func(context.Context, transferlanes.Demand) (records.BlockRecord, error)
@@ -61,7 +89,7 @@ func TestAttemptClosureRetiresAdmissionThatWonCancellationRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lanes.Close()
-	path := &Path{config: PathConfig{Content: recoveryLaneOwner{lanes}}}
+	path := &Path{config: PathConfig{Content: newRecoveryLaneOwner(lanes)}}
 	attempt := &recoveringAttempt{fakeAttempt: newAttempt()}
 	attempt.onClose = func() {
 		attempt.identity = session.LaneIdentity{ID: 2, Epoch: 1}
@@ -109,7 +137,7 @@ func TestExhaustedContentRecoversWithoutThroughputGrowth(t *testing.T) {
 		}
 		bindings := make(chan v2signal.Binding, 3)
 		var path *Path
-		path, err = owner.Open(context.Background(), PathConfig{SessionID: sessionID, Demand: ContentDemand, Content: recoveryLaneOwner{lanes},
+		path, err = owner.Open(context.Background(), PathConfig{SessionID: sessionID, Demand: ContentDemand, Content: newRecoveryLaneOwner(lanes),
 			Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
 				if binding.AttemptSequence > 1 && lanes.Len() != 0 {
 					t.Error("replacement began before retiring the admitted data transport")

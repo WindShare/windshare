@@ -47,6 +47,7 @@ const (
 	CancelReasonOutputAbort
 	CancelReasonTimeout
 	CancelReasonLaneRace
+	CancelReasonAdmitted
 )
 
 var (

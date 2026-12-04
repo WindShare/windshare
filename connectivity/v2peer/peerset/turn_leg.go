@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	diag "github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session"
@@ -84,59 +85,87 @@ func (m *turnManager) start(now time.Time, l *turnLeg, g p.TURNGrant) {
 		return
 	}
 	binding := v2signal.Binding{Purpose: v2signal.TURNRelay, PeerPathID: *path, PeerSlot: ordinal.Slot, AttemptID: attempt, AttemptSequence: ordinal.Sequence}
-	go func() {
-		defer close(l.done)
-		reason := "negotiation_failed"
-		defer func() {
-			if l.stalledClose.Load() {
-				reason = turnReasonContentStalled
-			}
-			m.tracePath("turn_path_closed", g, binding, l.lane, reason)
-		}()
-		a, err := m.negotiate(ctx, binding, g)
-		if err != nil {
-			return
+	go m.runLeg(ctx, l, g, binding)
+}
+
+func (m *turnManager) runLeg(ctx context.Context, l *turnLeg, g p.TURNGrant, binding v2signal.Binding) {
+	defer close(l.done)
+	reason := "negotiation_failed"
+	defer func() {
+		if l.stalledClose.Load() {
+			reason = turnReasonContentStalled
 		}
-		defer a.Close()
-		select {
-		case <-a.Done():
-		case <-a.Ready():
-		case <-ctx.Done():
-		}
-		// Join the single negotiation before checking for a racing authenticated attachment.
-		if ctx.Err() != nil {
-			_ = a.Close()
-		}
-		lane, ok := a.Lane()
-		if ok {
-			defer m.runtime.DetachLane(lane)
-		}
-		if ctx.Err() != nil {
-			reason = "owner_closed"
-			return
-		}
-		if !ok {
-			return
-		}
-		done, usable := m.runtime.UsableLaneDone(lane)
-		if !usable || signalled(done) {
-			reason = turnReasonLaneLost
-			return
-		}
-		if ctx.Err() != nil {
-			reason = "owner_closed"
-			return
-		}
-		l.lane = lane
-		close(l.ready)
-		m.tracePath("turn_path_admitted", g, binding, lane, "")
-		select {
-		case <-ctx.Done():
-			reason = "owner_closed"
-		case <-done:
-			reason = turnReasonLaneLost
-		}
+		m.tracePath("turn_path_closed", g, binding, l.lane, reason)
 	}()
+	a, err := m.negotiate(ctx, binding, g)
+	if err != nil {
+		return
+	}
+	defer a.Close()
+	select {
+	case <-a.Done():
+	case <-a.Ready():
+	case <-ctx.Done():
+	}
+	// Join the single negotiation before checking for a racing authenticated attachment.
+	if ctx.Err() != nil {
+		_ = a.Close()
+	}
+	lane, ok := a.Lane()
+	if ok {
+		defer m.runtime.DetachLane(lane)
+	}
+	if ctx.Err() != nil {
+		reason = "owner_closed"
+		return
+	}
+	if signalled(a.Done()) {
+		if outcome := a.Outcome(); outcome.RequiresSessionClose() {
+			m.abortUnsafeSession(outcome)
+			reason = "session_unsafe"
+			return
+		}
+	}
+	if !ok {
+		return
+	}
+	done, usable := m.runtime.UsableLaneDone(lane)
+	if !usable || signalled(done) {
+		reason = turnReasonLaneLost
+		return
+	}
+	if ctx.Err() != nil {
+		reason = "owner_closed"
+		return
+	}
+	l.lane = lane
+	close(l.ready)
+	m.tracePath("turn_path_admitted", g, binding, lane, "")
+	reason = m.superviseLeg(ctx, a, done)
+}
+
+func (m *turnManager) superviseLeg(ctx context.Context, a Attempt, laneDone <-chan struct{}) string {
+	attemptDone := a.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return "owner_closed"
+		case <-laneDone:
+			return turnReasonLaneLost
+		case <-attemptDone:
+			attemptDone = nil
+			if outcome := a.Outcome(); outcome.RequiresSessionClose() {
+				m.abortUnsafeSession(outcome)
+				return "session_unsafe"
+			}
+		}
+	}
+}
+
+func (m *turnManager) abortUnsafeSession(outcome v2peer.ReceiverAttemptOutcome) {
+	if m.owner != nil && m.owner.cancel != nil {
+		m.owner.pathFinished(resultFromAttemptOutcome(outcome, m.owner.ctx.Err() != nil))
+	}
 }
 
 func (m *turnManager) tracePath(event string, grant p.TURNGrant, binding v2signal.Binding, lane session.LaneIdentity, reason string) {

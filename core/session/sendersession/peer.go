@@ -104,12 +104,21 @@ type PeerSession interface {
 	SendTURNControl(context.Context, []byte) error
 }
 
+// PeerCancelReason distinguishes pre-admission cancellation from post-admission
+// signaling route retirement on a peer_offer operation.
+type PeerCancelReason uint8
+
+const (
+	PeerCancelAborted PeerCancelReason = iota
+	PeerCancelAdmitted
+)
+
 // PeerHandler owns provider policy, SDP/ICE interpretation, and physical
 // PeerConnection lifetime outside core. Run must synchronously close all owned
 // attempts before returning so ProtocolSession termination cannot leak peers.
 type PeerHandler interface {
 	protocolsession.MessageHandler
-	Cancel(context.Context, protocolsession.Operation) error
+	Cancel(context.Context, protocolsession.Operation, PeerCancelReason) error
 	Run(context.Context) error
 }
 

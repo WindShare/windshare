@@ -89,8 +89,10 @@ type relaysetPeer struct{}
 func (relaysetPeer) HandleMessage(context.Context, protocolsession.Operation, protocolsession.Message) error {
 	return nil
 }
-func (relaysetPeer) Cancel(context.Context, protocolsession.Operation) error { return nil }
-func (relaysetPeer) Run(ctx context.Context) error                           { <-ctx.Done(); return ctx.Err() }
+func (relaysetPeer) Cancel(context.Context, protocolsession.Operation, sendersession.PeerCancelReason) error {
+	return nil
+}
+func (relaysetPeer) Run(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 
 type relaysetAdmission struct {
 	Endpoint string                    `json:"endpoint"`

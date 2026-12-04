@@ -639,6 +639,7 @@ func (handler *trackedSenderPeerHandler) HandleMessage(
 func (handler *trackedSenderPeerHandler) Cancel(
 	_ context.Context,
 	op protocolsession.Operation,
+	_ sendersession.PeerCancelReason,
 ) error {
 	operationID := op.ID()
 	handler.mu.Lock()

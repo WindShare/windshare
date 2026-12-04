@@ -269,6 +269,42 @@ func (operation *PeerOperation) Terminate(ctx context.Context) PeerTermination {
 	return termination
 }
 
+// RetireAdmitted retires the peer_offer signaling operation once the data lane
+// is authenticated and installed. Retirement is non-blocking on the wire
+// (best-effort CANCEL with CancelReasonAdmitted) so relay backpressure cannot
+// delay P2P/TURN readiness, while still joining any in-flight Receive or raced
+// authenticated fault on this exact operation.
+func (operation *PeerOperation) RetireAdmitted() PeerTermination {
+	if operation == nil {
+		return PeerTermination{}
+	}
+	if done, started := operation.startedTerminal(); started {
+		return operation.awaitTerminal(done)
+	}
+	evidence := newReceiverPeerTerminalEvidence(
+		PeerTerminalAuthorityLocal,
+		PeerProvenanceLocalAdmitted,
+		PeerTerminalOperationOnly,
+	)
+	if runtimeEvidence, stopping := operation.runtimeTerminalEvidence(nil); stopping {
+		evidence = runtimeEvidence
+	}
+	result := operation.terminateWithoutReceive(evidence, func(call *sessioncore.Call) error {
+		if operation.rpc == nil || operation.rpc.Runtime() == nil {
+			if call != nil {
+				call.Close()
+			}
+			return nil
+		}
+		if evidence.transition.authority == PeerTerminalAuthorityLocal {
+			return operation.rpc.CancelAndEnd(call, contentflow.CancelReasonAdmitted)
+		}
+		return operation.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+	})
+	termination, _ := result.Termination()
+	return termination
+}
+
 func (operation *PeerOperation) terminateWithoutReceive(
 	evidence receiverPeerTerminalEvidence,
 	cleanup func(*sessioncore.Call) error,
@@ -430,6 +466,7 @@ func validReceiverPeerTransition(transition receiverPeerTerminalTransition) bool
 	case PeerTerminalAuthorityLocal:
 		switch transition.provenance {
 		case PeerProvenanceLocalExplicitStop,
+			PeerProvenanceLocalAdmitted,
 			PeerProvenanceLocalContextEnded,
 			PeerProvenanceLocalOperationContract:
 			return true
@@ -458,6 +495,7 @@ func validReceiverPeerConsequence(consequence receiverPeerTerminalConsequence) b
 	case PeerTerminalOperationOnly:
 		switch consequence.provenance {
 		case PeerProvenanceLocalExplicitStop,
+			PeerProvenanceLocalAdmitted,
 			PeerProvenanceLocalContextEnded,
 			PeerProvenanceLocalOperationContract,
 			PeerProvenanceRemoteOperationRejected,
