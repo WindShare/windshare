@@ -22,6 +22,11 @@ type recoveryWave struct {
 
 const MappingOpportunityDelay = 10 * time.Second
 
+// errLaneLost records peerset-level lane loss without coupling transport
+// diagnostics into Path.Result(); non-retrying paths exit with a non-nil Cause
+// instead of an ambiguous zero Result.
+var errLaneLost = errors.New("admitted peer lane lost")
+
 type attemptProgress uint8
 
 const (
@@ -465,7 +470,7 @@ func (p *Path) superviseAdmittedLane(
 				return result, closeReason
 			}
 		case <-laneDone:
-			return Result{}, directReasonLaneLost
+			return Result{Cause: errLaneLost}, directReasonLaneLost
 		}
 	}
 }
@@ -485,7 +490,7 @@ func (p *Path) beginLaneSupervision(
 	if !usable || signalled(laneDone) {
 		// The lane retired before supervision began; executeStart's defer
 		// joins attempt.Close() and surfaces any raced session-terminal outcome.
-		return nil, Result{}, directReasonLaneLost, false
+		return nil, Result{Cause: errLaneLost}, directReasonLaneLost, false
 	}
 	p.mu.Lock()
 	p.lane = lane

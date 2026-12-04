@@ -3,9 +3,12 @@ package peerset
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/windshare/windshare/connectivity/v2signal"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
@@ -69,4 +72,131 @@ func TestAutoRetainsSessionAfterLastDirectPathTerminates(t *testing.T) {
 		}
 		cancel()
 	}
+}
+
+func TestExplorationAdmittedExitDistinguishesLaneLossFromLocalStop(t *testing.T) {
+	admittedOutcome := runStubReceiverAttemptOutcome(t, false)
+	if !admittedOutcome.Admitted() {
+		t.Fatalf("stub admitted outcome = %+v, want Admitted", admittedOutcome)
+	}
+
+	t.Run("lane lost during supervision", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sessionID := protocolsession.ProtocolSessionID{71}
+			lanes := newSupervisionLaneOwner(t, sessionID)
+			owner, err := newTestPeerSet(t, Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lane := session.LaneIdentity{ID: 51, Epoch: 1}
+			var starts atomic.Int32
+			path, err := owner.Open(t.Context(), PathConfig{
+				SessionID: sessionID,
+				Demand:    ContentDemand,
+				Purpose:   v2signal.ThroughputExploration,
+				Content:   lanes,
+				Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
+					starts.Add(1)
+					lanes.attach(lane)
+					attempt := newSelfExitingAttempt(lane, admittedOutcome)
+					close(attempt.ready)
+					_ = attempt.Close()
+					return attempt, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			<-path.Ready()
+			lanes.lose(lane)
+			<-path.Done()
+
+			result := path.Result()
+			if result.Stopped || result.Scope != "" || !errors.Is(result.Cause, errLaneLost) || !errors.Is(path.Err(), errLaneLost) {
+				t.Fatalf("lane-lost exploration result = %+v (Err=%v), want Stopped=false Scope=\"\" Cause=errLaneLost", result, path.Err())
+			}
+			if got := starts.Load(); got != 1 {
+				t.Fatalf("exploration starts = %d, want 1", got)
+			}
+		})
+	})
+
+	t.Run("lane already lost before supervision begins", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sessionID := protocolsession.ProtocolSessionID{72}
+			lanes := newSupervisionLaneOwner(t, sessionID)
+			owner, err := newTestPeerSet(t, Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lane := session.LaneIdentity{ID: 52, Epoch: 1}
+			var starts atomic.Int32
+			path, err := owner.Open(t.Context(), PathConfig{
+				SessionID: sessionID,
+				Demand:    ContentDemand,
+				Purpose:   v2signal.ThroughputExploration,
+				Content:   lanes,
+				Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
+					starts.Add(1)
+					attempt := newSelfExitingAttempt(lane, admittedOutcome)
+					close(attempt.ready)
+					_ = attempt.Close()
+					return attempt, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			<-path.Done()
+
+			result := path.Result()
+			if result.Stopped || result.Scope != "" || !errors.Is(result.Cause, errLaneLost) || !errors.Is(path.Err(), errLaneLost) {
+				t.Fatalf("early lane-lost exploration result = %+v (Err=%v), want Stopped=false Scope=\"\" Cause=errLaneLost", result, path.Err())
+			}
+			if got := starts.Load(); got != 1 {
+				t.Fatalf("exploration starts = %d, want 1", got)
+			}
+		})
+	})
+
+	t.Run("local stop stays stopped with nil cause", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sessionID := protocolsession.ProtocolSessionID{73}
+			lanes := newSupervisionLaneOwner(t, sessionID)
+			owner, err := newTestPeerSet(t, Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lane := session.LaneIdentity{ID: 53, Epoch: 1}
+			path, err := owner.Open(t.Context(), PathConfig{
+				SessionID: sessionID,
+				Demand:    ContentDemand,
+				Purpose:   v2signal.ThroughputExploration,
+				Content:   lanes,
+				Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
+					lanes.attach(lane)
+					attempt := newSelfExitingAttempt(lane, admittedOutcome)
+					close(attempt.ready)
+					_ = attempt.Close()
+					return attempt, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			<-path.Ready()
+			if err := path.SetDemand(NoDemand); err != nil {
+				t.Fatal(err)
+			}
+			<-path.Done()
+
+			result := path.Result()
+			if !result.Stopped || result.Scope != "" || result.Cause != nil || path.Err() != nil {
+				t.Fatalf("locally stopped exploration result = %+v (Err=%v), want Stopped=true Scope=\"\" Cause=nil", result, path.Err())
+			}
+		})
+	})
 }
