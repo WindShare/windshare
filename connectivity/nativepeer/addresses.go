@@ -20,14 +20,16 @@ var (
 const (
 	interfaceClassPhysical = 0
 	interfaceClassUnknown  = 1
-	interfaceClassVPN      = 2
+	interfaceClassVirtual  = 2
+	interfaceClassVPN      = 3
 
 	bucketTierRoutedNonVPN            = 0
 	bucketTierCrossFamilyRoutedNonVPN = 1
 	bucketTierRoutedVPN               = 2
 	bucketTierUnroutedOther           = 3
 	bucketTierUnroutedVPN             = 4
-	bucketTierCount                   = 5
+	bucketTierUnroutedVirtual         = 5
+	bucketTierCount                   = 6
 
 	addressScopeGlobal    = 0
 	addressScopePrivate   = 1
@@ -51,8 +53,8 @@ type routeMetricIndex struct {
 }
 
 // Allocation is bounded before opening sockets. Interfaces are prioritized by
-// default-route presence and VPN-vs-non-VPN class while round-robin
-// interface/family buckets still retain IPv6 and overlay interfaces when one
+// default-route presence and non-VPN/VPN/virtual class while round-robin
+// interface/family buckets still retain IPv6 and secondary interfaces when one
 // interface has many IPs.
 func selectAddresses(addresses []networkstate.Address, routes []networkstate.Route) []netip.Addr {
 	eligible := filterEligibleAddresses(addresses)
@@ -130,8 +132,9 @@ func groupAddressBuckets(
 }
 
 // Partition buckets by priority tier and interleave IPv4/IPv6 within each tier
-// so non-VPN default-route uplinks always lead both families without letting
-// an unrouted overlay in one family jump ahead of a routed uplink in the other.
+// so non-VPN default-route uplinks lead both families, unrouted non-virtual
+// LANs precede overlay VPNs, and host-local virtual switches cannot starve
+// overlays out of MaxAddressesPerPath.
 func orderAddressBuckets(
 	groups map[addressBucketKey][]netip.Addr,
 	bucketClass map[addressBucketKey]int,
@@ -206,9 +209,11 @@ func interleaveBucketAddresses(
 
 func interfaceClassRank(class string) int {
 	switch class {
-	case "ethernet", "wifi":
+	case networkstate.ClassEthernet, networkstate.ClassWiFi:
 		return interfaceClassPhysical
-	case "vpn":
+	case networkstate.ClassVirtual:
+		return interfaceClassVirtual
+	case networkstate.ClassVPN:
 		return interfaceClassVPN
 	default:
 		return interfaceClassUnknown
@@ -237,6 +242,9 @@ func classifyBucket(
 	}
 	if hasAnyRoute {
 		return bucketTierCrossFamilyRoutedNonVPN, anyMetric
+	}
+	if classRank == interfaceClassVirtual {
+		return bucketTierUnroutedVirtual, 0
 	}
 	return bucketTierUnroutedOther, 0
 }

@@ -20,7 +20,65 @@ const adapterBufferLimit = 4 * 1024 * 1024
 // modern Windows L3 tunnel drivers (Wintun, OpenVPN DCO) register under it
 // instead of IF_TYPE_TUNNEL so Windows Connection Manager does not treat them
 // as physical Ethernet.
-const ifTypePropVirtual uint32 = 53
+const (
+	ifTypePropVirtual   uint32 = 53
+	ifMaxStringSize            = 256
+	ifMaxPhysAddressLen        = 32
+	ifFlagHardware      uint8  = 1 << 0
+)
+
+var (
+	iphlpapiDLL     = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetIfEntry2 = iphlpapiDLL.NewProc("GetIfEntry2")
+)
+
+// mibIfRow2 mirrors Windows MIB_IF_ROW2 (netioapi.h) with explicit padding so
+// field offsets match the Windows ABI across amd64, arm64, and 386.
+type mibIfRow2 struct {
+	InterfaceLuid               uint64
+	InterfaceIndex              uint32
+	InterfaceGuid               windows.GUID
+	Alias                       [ifMaxStringSize + 1]uint16
+	Description                 [ifMaxStringSize + 1]uint16
+	PhysicalAddressLength       uint32
+	PhysicalAddress             [ifMaxPhysAddressLen]byte
+	PermanentPhysicalAddress    [ifMaxPhysAddressLen]byte
+	Mtu                         uint32
+	Type                        uint32
+	TunnelType                  uint32
+	MediaType                   uint32
+	PhysicalMediumType          uint32
+	AccessType                  uint32
+	DirectionType               uint32
+	InterfaceAndOperStatusFlags uint8
+	_                           [3]byte
+	OperStatus                  uint32
+	AdminStatus                 uint32
+	MediaConnectState           uint32
+	NetworkGuid                 windows.GUID
+	ConnectionType              uint32
+	_                           uint32
+	TransmitLinkSpeed           uint64
+	ReceiveLinkSpeed            uint64
+	InOctets                    uint64
+	InUcastPkts                 uint64
+	InNUcastPkts                uint64
+	InDiscards                  uint64
+	InErrors                    uint64
+	InUnknownProtos             uint64
+	InUcastOctets               uint64
+	InMulticastOctets           uint64
+	InBroadcastOctets           uint64
+	OutOctets                   uint64
+	OutUcastPkts                uint64
+	OutNUcastPkts               uint64
+	OutDiscards                 uint64
+	OutErrors                   uint64
+	OutUcastOctets              uint64
+	OutMulticastOctets          uint64
+	OutBroadcastOctets          uint64
+	OutQLen                     uint64
+}
 
 func (SystemSource) Snapshot(ctx context.Context) (State, error) {
 	if err := ctx.Err(); err != nil {
@@ -48,7 +106,7 @@ func (SystemSource) Snapshot(ctx context.Context) (State, error) {
 		if adapter.OperStatus != windows.IfOperStatusUp || adapter.IfType == windows.IF_TYPE_SOFTWARE_LOOPBACK {
 			continue
 		}
-		class := adapterClass(adapter.IfType)
+		class := classifyWindowsAdapter(adapter)
 		metrics[[2]int{int(adapter.IfIndex), 4}] = adapter.Ipv4Metric
 		metrics[[2]int{int(adapter.Ipv6IfIndex), 6}] = adapter.Ipv6Metric
 		for unicast := adapter.FirstUnicastAddress; unicast != nil; unicast = unicast.Next {
@@ -93,17 +151,67 @@ func lifetimeUntil(now time.Time, seconds uint32) time.Time {
 	return now.Add(time.Duration(seconds) * time.Second)
 }
 
-func adapterClass(kind uint32) string {
-	class := "unknown"
-	switch kind {
-	case windows.IF_TYPE_IEEE80211:
-		class = "wifi"
-	case windows.IF_TYPE_ETHERNET_CSMACD:
-		class = "ethernet"
-	case windows.IF_TYPE_TUNNEL, windows.IF_TYPE_PPP, ifTypePropVirtual:
-		class = "vpn"
+func classifyWindowsAdapter(adapter *windows.IpAdapterAddresses) string {
+	hardware := true
+	if adapterNeedsHardwareProbe(adapter.IfType) {
+		ifIndex := adapter.IfIndex
+		if ifIndex == 0 {
+			ifIndex = adapter.Ipv6IfIndex
+		}
+		hardware = adapterIsHardware(adapter.Luid, ifIndex)
 	}
-	return class
+	return adapterClass(adapter.IfType, hardware)
+}
+
+func adapterNeedsHardwareProbe(kind uint32) bool {
+	switch kind {
+	case windows.IF_TYPE_TUNNEL, windows.IF_TYPE_PPP, ifTypePropVirtual, windows.IF_TYPE_IEEE80211:
+		return false
+	default:
+		return true
+	}
+}
+
+// adapterIsHardware queries NDIS HardwareInterface via GetIfEntry2 so Hyper-V,
+// WSL, Docker, and VMware virtual switches are separated from physical NICs.
+// Probe errors fail open (true) to avoid demoting a physical adapter.
+func adapterIsHardware(luid uint64, ifIndex uint32) bool {
+	if luid == 0 && ifIndex == 0 {
+		return true
+	}
+	if err := procGetIfEntry2.Find(); err != nil {
+		return true
+	}
+	var row mibIfRow2
+	if luid != 0 {
+		row.InterfaceLuid = luid
+	} else {
+		row.InterfaceIndex = ifIndex
+	}
+	ret, _, _ := procGetIfEntry2.Call(uintptr(unsafe.Pointer(&row)))
+	if ret != 0 {
+		return true
+	}
+	return row.InterfaceAndOperStatusFlags&ifFlagHardware != 0
+}
+
+func adapterClass(kind uint32, hardware bool) string {
+	switch kind {
+	case windows.IF_TYPE_TUNNEL, windows.IF_TYPE_PPP, ifTypePropVirtual:
+		return ClassVPN
+	case windows.IF_TYPE_IEEE80211:
+		return ClassWiFi
+	case windows.IF_TYPE_ETHERNET_CSMACD:
+		if !hardware {
+			return ClassVirtual
+		}
+		return ClassEthernet
+	default:
+		if !hardware {
+			return ClassVirtual
+		}
+		return ClassUnknown
+	}
 }
 
 func defaultRoutes(metrics map[[2]int]uint32) ([]Route, error) {

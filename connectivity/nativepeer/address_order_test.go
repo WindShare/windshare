@@ -1,11 +1,13 @@
 package nativepeer
 
 import (
+	"fmt"
 	"net/netip"
 	"slices"
 	"testing"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
 func TestAddressSelectionInterleavesInterfacesBeforeExtraAddresses(t *testing.T) {
@@ -32,16 +34,18 @@ func TestAddressSelectionFiltersFakeIPAndPrioritizesRoutedPhysicalInterfaces(t *
 		// Proxy Fake-IP TUN (RFC 2544 198.18.0.0/15) must be dropped even with low metric/index.
 		{InterfaceIndex: 2, Class: "vpn", IP: netip.MustParseAddr("198.18.0.1")},
 		{InterfaceIndex: 2, Class: "vpn", IP: netip.MustParseAddr("198.19.255.254")},
-		// Unrouted Hyper-V / WSL virtual switch with low InterfaceIndex stays eligible after routed NICs.
-		{InterfaceIndex: 3, Class: "ethernet", IP: netip.MustParseAddr("172.31.192.1")},
-		// Unrouted Tailscale overlay VPN stays eligible last so mesh P2P still works.
-		{InterfaceIndex: 5, Class: "vpn", IP: netip.MustParseAddr("100.80.102.46")},
-		{InterfaceIndex: 5, Class: "vpn", IP: netip.MustParseAddr("fd7a:115c:a1e0::1")},
+		// Unrouted Hyper-V / WSL virtual switch with low InterfaceIndex stays eligible behind overlay VPNs.
+		{InterfaceIndex: 3, Class: networkstate.ClassVirtual, IP: netip.MustParseAddr("172.31.192.1")},
+		// Unrouted direct physical Ethernet LAN stays ahead of overlay VPNs and virtual switches.
+		{InterfaceIndex: 4, Class: networkstate.ClassEthernet, IP: netip.MustParseAddr("10.10.0.1")},
+		// Unrouted Tailscale overlay VPN leads virtual switches so mesh P2P works even with many bridges.
+		{InterfaceIndex: 5, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("100.80.102.46")},
+		{InterfaceIndex: 5, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("fd7a:115c:a1e0::1")},
 		// Physical Wi-Fi with higher InterfaceIndex and default routes leads both families,
 		// with global IPv6 ordered ahead of its ULA on the same interface.
-		{InterfaceIndex: 12, Class: "wifi", IP: netip.MustParseAddr("fdfe::1")},
-		{InterfaceIndex: 12, Class: "wifi", IP: netip.MustParseAddr("240e:390::1")},
-		{InterfaceIndex: 12, Class: "wifi", IP: netip.MustParseAddr("192.168.1.10")},
+		{InterfaceIndex: 12, Class: networkstate.ClassWiFi, IP: netip.MustParseAddr("fdfe::1")},
+		{InterfaceIndex: 12, Class: networkstate.ClassWiFi, IP: netip.MustParseAddr("240e:390::1")},
+		{InterfaceIndex: 12, Class: networkstate.ClassWiFi, IP: netip.MustParseAddr("192.168.1.10")},
 	}
 	routes := []networkstate.Route{
 		{InterfaceIndex: 2, Family: 4, Metric: 5},
@@ -51,9 +55,10 @@ func TestAddressSelectionFiltersFakeIPAndPrioritizesRoutedPhysicalInterfaces(t *
 	want := []netip.Addr{
 		netip.MustParseAddr("192.168.1.10"),
 		netip.MustParseAddr("240e:390::1"),
-		netip.MustParseAddr("172.31.192.1"),
+		netip.MustParseAddr("10.10.0.1"),
 		netip.MustParseAddr("100.80.102.46"),
 		netip.MustParseAddr("fd7a:115c:a1e0::1"),
+		netip.MustParseAddr("172.31.192.1"),
 		netip.MustParseAddr("fdfe::1"),
 	}
 	if got := selectAddresses(inputs, routes); !slices.Equal(got, want) {
@@ -136,4 +141,105 @@ func TestAddressSelectionDeprioritizesUnroutedVPNWithoutDroppingIt(t *testing.T)
 	if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
 		t.Fatalf("selectAddresses = %v, want %v", got, want)
 	}
+}
+
+func TestAddressSelectionPreventsVirtualBridgesFromEvictingOverlayVPN(t *testing.T) {
+	inputs := []networkstate.Address{
+		{InterfaceIndex: 2, Class: networkstate.ClassUnknown, IP: netip.MustParseAddr("192.168.1.10")},
+		{InterfaceIndex: 2, Class: networkstate.ClassUnknown, IP: netip.MustParseAddr("240e:390::10")},
+	}
+	// Simulate 20 Docker/Hyper-V/WSL virtual bridges with lower InterfaceIndex than overlays.
+	for i := 0; i < 20; i++ {
+		inputs = append(inputs, networkstate.Address{
+			InterfaceIndex: 3 + i,
+			Class:          networkstate.ClassVirtual,
+			IP:             netip.MustParseAddr(fmt.Sprintf("172.%d.0.1", 17+i)),
+		})
+	}
+	tailscaleV4 := netip.MustParseAddr("100.80.102.46")
+	tailscaleV6 := netip.MustParseAddr("fd7a:115c:a1e0::1")
+	wireguardV4 := netip.MustParseAddr("10.100.0.2")
+	inputs = append(inputs,
+		networkstate.Address{InterfaceIndex: 30, Class: networkstate.ClassVPN, IP: tailscaleV4},
+		networkstate.Address{InterfaceIndex: 30, Class: networkstate.ClassVPN, IP: tailscaleV6},
+		networkstate.Address{InterfaceIndex: 31, Class: networkstate.ClassVPN, IP: wireguardV4},
+	)
+	routes := []networkstate.Route{
+		{InterfaceIndex: 2, Family: 4, Metric: 100},
+		{InterfaceIndex: 2, Family: 6, Metric: 100},
+	}
+
+	got := selectAddresses(inputs, routes)
+	if len(got) != socketauthority.MaxAddressesPerPath {
+		t.Fatalf("len(selectAddresses) = %d, want %d", len(got), socketauthority.MaxAddressesPerPath)
+	}
+	wantPrefix := []netip.Addr{
+		netip.MustParseAddr("192.168.1.10"),
+		netip.MustParseAddr("240e:390::10"),
+		tailscaleV4,
+		tailscaleV6,
+		wireguardV4,
+	}
+	if !slices.Equal(got[:len(wantPrefix)], wantPrefix) {
+		t.Fatalf("prefix = %v, want %v (full=%v)", got[:len(wantPrefix)], wantPrefix, got)
+	}
+}
+
+func TestAddressSelectionPreservesRoutedVirtualBridgeAndOfflineOrVPNEscapedLAN(t *testing.T) {
+	t.Run("routed-bridge-uplink-leads", func(t *testing.T) {
+		// Linux KVM/Proxmox hosts often place their primary default route on br0.
+		inputs := []networkstate.Address{
+			{InterfaceIndex: 2, Class: networkstate.ClassVirtual, IP: netip.MustParseAddr("192.168.1.2")},
+			{InterfaceIndex: 3, Class: networkstate.ClassVirtual, IP: netip.MustParseAddr("172.17.0.1")},
+			{InterfaceIndex: 4, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("100.80.102.46")},
+		}
+		routes := []networkstate.Route{
+			{InterfaceIndex: 2, Family: 4, Metric: 50},
+		}
+		want := []netip.Addr{
+			netip.MustParseAddr("192.168.1.2"),
+			netip.MustParseAddr("100.80.102.46"),
+			netip.MustParseAddr("172.17.0.1"),
+		}
+		if got := selectAddresses(inputs, routes); !slices.Equal(got, want) {
+			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("offline-lan-orders-physical-then-vpn-then-virtual", func(t *testing.T) {
+		inputs := []networkstate.Address{
+			{InterfaceIndex: 2, Class: networkstate.ClassVirtual, IP: netip.MustParseAddr("172.17.0.1")},
+			{InterfaceIndex: 3, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("100.80.102.46")},
+			{InterfaceIndex: 4, Class: networkstate.ClassEthernet, IP: netip.MustParseAddr("10.0.0.2")},
+		}
+		want := []netip.Addr{
+			netip.MustParseAddr("10.0.0.2"),
+			netip.MustParseAddr("100.80.102.46"),
+			netip.MustParseAddr("172.17.0.1"),
+		}
+		if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
+			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("full-tunnel-vpn-keeps-unrouted-physical-lan-ahead-of-unrouted-vpn", func(t *testing.T) {
+		inputs := []networkstate.Address{
+			{InterfaceIndex: 2, Class: networkstate.ClassVirtual, IP: netip.MustParseAddr("172.17.0.1")},
+			{InterfaceIndex: 3, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("10.8.0.2")},
+			{InterfaceIndex: 4, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("100.80.102.46")},
+			{InterfaceIndex: 5, Class: networkstate.ClassEthernet, IP: netip.MustParseAddr("192.168.1.50")},
+		}
+		routes := []networkstate.Route{
+			{InterfaceIndex: 3, Family: 4, Metric: 1},
+		}
+		want := []netip.Addr{
+			netip.MustParseAddr("10.8.0.2"),
+			netip.MustParseAddr("192.168.1.50"),
+			netip.MustParseAddr("100.80.102.46"),
+			netip.MustParseAddr("172.17.0.1"),
+		}
+		if got := selectAddresses(inputs, routes); !slices.Equal(got, want) {
+			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		}
+	})
 }

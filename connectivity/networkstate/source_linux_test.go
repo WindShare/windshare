@@ -4,9 +4,11 @@ package networkstate
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func testNetlinkRouteMessage(family byte, attrs ...[]byte) syscall.NetlinkMessage {
@@ -73,5 +75,140 @@ func TestLinuxRoutesSkipsMissingOIFAndUnsupportedFamilies(t *testing.T) {
 	}}
 	if len(got) != len(want) || got[0] != want[0] {
 		t.Fatalf("linuxRoutes = %+v, want %+v", got, want)
+	}
+}
+
+func testNetlinkLinkMessage(index int32, attrs ...[]byte) syscall.NetlinkMessage {
+	data := make([]byte, syscall.SizeofIfInfomsg)
+	binary.NativeEndian.PutUint32(data[4:8], uint32(index))
+	for _, attr := range attrs {
+		data = append(data, attr...)
+	}
+	return syscall.NetlinkMessage{
+		Header: syscall.NlMsghdr{
+			Type: syscall.RTM_NEWLINK,
+			Len:  uint32(syscall.NLMSG_HDRLEN + len(data)),
+		},
+		Data: data,
+	}
+}
+
+func testNetlinkAddrMessage(index uint32, ip []byte) syscall.NetlinkMessage {
+	data := make([]byte, syscall.SizeofIfAddrmsg)
+	if len(ip) == 4 {
+		data[0] = syscall.AF_INET
+	} else {
+		data[0] = syscall.AF_INET6
+	}
+	binary.NativeEndian.PutUint32(data[4:8], index)
+	data = append(data, testNetlinkAttrBytes(syscall.IFA_LOCAL, ip)...)
+	return syscall.NetlinkMessage{
+		Header: syscall.NlMsghdr{
+			Type: syscall.RTM_NEWADDR,
+			Len:  uint32(syscall.NLMSG_HDRLEN + len(data)),
+		},
+		Data: data,
+	}
+}
+
+func TestLinuxLinkKindsExtractsNestedInfoKind(t *testing.T) {
+	const nlaFNested uint16 = 1 << 15
+	const infoSlaveKind uint16 = 4
+
+	bridgeInfo := append(
+		testNetlinkAttrBytes(infoSlaveKind, []byte("bridge\x00")),
+		testNetlinkAttrBytes(linuxInfoKindAttr, []byte("bridge\x00"))...,
+	)
+	wgInfo := testNetlinkAttrBytes(linuxInfoKindAttr, []byte("wireguard\x00"))
+	// Unpadded tail attribute inside nested IFLA_LINKINFO must parse without slicing past len.
+	unpaddedDummy := make([]byte, 4+len("dummy"))
+	binary.NativeEndian.PutUint16(unpaddedDummy[0:2], uint16(len(unpaddedDummy)))
+	binary.NativeEndian.PutUint16(unpaddedDummy[2:4], linuxInfoKindAttr)
+	copy(unpaddedDummy[4:], "dummy")
+
+	messages := []syscall.NetlinkMessage{
+		// Invalid interface index is ignored.
+		testNetlinkLinkMessage(0, testNetlinkAttrBytes(syscall.IFLA_LINKINFO, bridgeInfo)),
+		// Physical NIC omits IFLA_LINKINFO.
+		testNetlinkLinkMessage(2),
+		// Docker bridge with NLA_F_NESTED bit set and preceding nested attribute.
+		testNetlinkLinkMessage(3, testNetlinkAttrBytes(syscall.IFLA_LINKINFO|nlaFNested, bridgeInfo)),
+		// WireGuard interface without NLA_F_NESTED bit.
+		testNetlinkLinkMessage(4, testNetlinkAttrBytes(syscall.IFLA_LINKINFO, wgInfo)),
+		// Kubernetes IPVS dummy interface with unpadded tail.
+		testNetlinkLinkMessage(5, testNetlinkAttrBytes(syscall.IFLA_LINKINFO, unpaddedDummy)),
+	}
+
+	got, err := linuxLinkKinds(messages)
+	if err != nil {
+		t.Fatalf("linuxLinkKinds error: %v", err)
+	}
+	if _, exists := got[2]; exists {
+		t.Fatalf("physical NIC should not have a link kind, got %q", got[2])
+	}
+	if got[3] != "bridge" || got[4] != "wireguard" || got[5] != "dummy" || len(got) != 3 {
+		t.Fatalf("linuxLinkKinds = %+v, want {3:bridge 4:wireguard 5:dummy}", got)
+	}
+}
+
+func TestLinuxInterfaceClass(t *testing.T) {
+	broadcast := net.FlagUp | net.FlagRunning | net.FlagBroadcast | net.FlagMulticast
+	ptp := net.FlagUp | net.FlagRunning | net.FlagPointToPoint | net.FlagMulticast
+
+	tests := []struct {
+		name  string
+		flags net.Flags
+		kind  string
+		want  string
+	}{
+		{name: "physical-nic", flags: broadcast, kind: "", want: ClassUnknown},
+		{name: "vlan-on-physical-nic", flags: broadcast, kind: "vlan", want: ClassUnknown},
+		{name: "bond-nic", flags: broadcast, kind: "bond", want: ClassUnknown},
+		{name: "team-nic", flags: broadcast, kind: "team", want: ClassUnknown},
+		{name: "docker-bridge", flags: broadcast, kind: "bridge", want: ClassVirtual},
+		{name: "container-veth", flags: broadcast, kind: "veth", want: ClassVirtual},
+		{name: "k8s-ipvs-dummy", flags: broadcast, kind: "dummy", want: ClassVirtual},
+		{name: "ovs-switch", flags: broadcast, kind: "openvswitch", want: ClassVirtual},
+		{name: "tailscale-ptp-tun", flags: ptp, kind: "tun", want: ClassVPN},
+		{name: "wireguard-ptp", flags: ptp, kind: "wireguard", want: ClassVPN},
+		{name: "zerotier-tap-without-ptp", flags: broadcast, kind: "tun", want: ClassVPN},
+		{name: "ppp-without-kind", flags: ptp, kind: "", want: ClassVPN},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := linuxInterfaceClass(tc.flags, tc.kind); got != tc.want {
+				t.Fatalf("linuxInterfaceClass(%v, %q) = %q, want %q", tc.flags, tc.kind, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLinuxAddressesClassifiesVirtualBridgesAndOverlays(t *testing.T) {
+	broadcast := net.FlagUp | net.FlagRunning | net.FlagBroadcast | net.FlagMulticast
+	ptp := net.FlagUp | net.FlagRunning | net.FlagPointToPoint | net.FlagMulticast
+	interfaces := []net.Interface{
+		{Index: 2, Name: "eth0", Flags: broadcast},
+		{Index: 3, Name: "br-compose", Flags: broadcast},
+		{Index: 4, Name: "tailscale0", Flags: ptp},
+	}
+	linkKinds := map[int]string{
+		3: "bridge",
+		4: "tun",
+	}
+	messages := []syscall.NetlinkMessage{
+		testNetlinkAddrMessage(2, []byte{192, 168, 1, 10}),
+		testNetlinkAddrMessage(3, []byte{172, 18, 0, 1}),
+		testNetlinkAddrMessage(4, []byte{100, 80, 102, 46}),
+	}
+	got, err := linuxAddresses(messages, interfaces, linkKinds, time.Unix(1000, 0))
+	if err != nil {
+		t.Fatalf("linuxAddresses error: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d addresses, want 3: %+v", len(got), got)
+	}
+	if got[0].Class != ClassUnknown || got[1].Class != ClassVirtual || got[2].Class != ClassVPN {
+		t.Fatalf("classes = [%s %s %s], want [%s %s %s]", got[0].Class, got[1].Class, got[2].Class, ClassUnknown, ClassVirtual, ClassVPN)
 	}
 }

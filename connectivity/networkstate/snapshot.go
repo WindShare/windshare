@@ -8,6 +8,14 @@ import (
 	"time"
 )
 
+const (
+	ClassEthernet = "ethernet"
+	ClassWiFi     = "wifi"
+	ClassVPN      = "vpn"
+	ClassVirtual  = "virtual"
+	ClassUnknown  = "unknown"
+)
+
 type Address struct {
 	IP             netip.Addr
 	InterfaceIndex int
