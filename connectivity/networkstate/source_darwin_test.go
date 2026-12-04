@@ -269,6 +269,26 @@ func TestDarwinRoutes(t *testing.T) {
 				unix.RTAX_NETMASK: v6Zero,
 			},
 		},
+		// Real interface-scoped IPv6 default on secondary en5 is kept with Metric 1.
+		&route.RouteMessage{
+			Index: 5,
+			Flags: unix.RTF_UP | unix.RTF_GATEWAY | unix.RTF_IFSCOPE,
+			Addrs: []route.Addr{
+				unix.RTAX_DST:     v6Zero,
+				unix.RTAX_GATEWAY: &route.Inet6Addr{IP: netip.MustParseAddr("fe80::2").As16()},
+				unix.RTAX_NETMASK: v6Zero,
+			},
+		},
+		// macOS placeholder scoped IPv6 route on idle utun (fe80::%utun4) is skipped.
+		&route.RouteMessage{
+			Index: 14,
+			Flags: unix.RTF_UP | unix.RTF_GATEWAY | unix.RTF_CLONING | unix.RTF_IFSCOPE,
+			Addrs: []route.Addr{
+				unix.RTAX_DST:     v6Zero,
+				unix.RTAX_GATEWAY: &route.Inet6Addr{IP: netip.MustParseAddr("fe80::").As16(), ZoneID: 14},
+				unix.RTAX_NETMASK: v6Zero,
+			},
+		},
 		// Direct interface-routed VPN default (no RTF_GATEWAY; index via LinkAddr).
 		&route.RouteMessage{
 			Index: 0,
@@ -341,6 +361,7 @@ func TestDarwinRoutes(t *testing.T) {
 		{InterfaceIndex: 4, Gateway: netip.MustParseAddr("192.168.1.1"), Family: 4, Metric: darwinRouteMetricGlobal},
 		{InterfaceIndex: 5, Gateway: netip.MustParseAddr("10.0.0.1"), Family: 4, Metric: darwinRouteMetricScoped},
 		{InterfaceIndex: 4, Gateway: netip.MustParseAddr("fe80::1%4"), Family: 6, Metric: darwinRouteMetricGlobal},
+		{InterfaceIndex: 5, Gateway: netip.MustParseAddr("fe80::2%5"), Family: 6, Metric: darwinRouteMetricScoped},
 		{InterfaceIndex: 14, Family: 4, Metric: darwinRouteMetricGlobal},
 	}
 	if !slices.Equal(got, want) {

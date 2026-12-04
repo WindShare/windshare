@@ -67,6 +67,12 @@ const (
 		unix.RTF_DEAD
 )
 
+// macOS installs interface-scoped IPv6 placeholder default routes pointing to
+// the zero-IID link-local prefix (fe80::%utunN, UGcIg) on idle system utun
+// interfaces. Exclude these synthetic placeholders so dormant utun churn does
+// not perturb Snapshot.Routes or promote unrouted VPN overlays ahead of LANs.
+var darwinLinkLocalPlaceholderGateway = netip.MustParseAddr("fe80::")
+
 // darwinIfreq matches Darwin's 32-byte struct ifreq (net/if.h) for
 // SIOCGIFFUNCTIONALTYPE.
 type darwinIfreq struct {
@@ -306,7 +312,7 @@ func darwinRoutes(messages []route.Message, interfaces map[int]darwinInterface) 
 			continue
 		}
 		index, gateway := darwinRouteTarget(rm, family)
-		if index <= 0 {
+		if index <= 0 || isDarwinPlaceholderScopedRoute(rm.Flags, gateway) {
 			continue
 		}
 		if interfaces != nil {
@@ -422,6 +428,12 @@ func darwinAddressZone(ip netip.Addr, index int) netip.Addr {
 		return ip.WithZone(strconv.Itoa(index))
 	}
 	return ip
+}
+
+func isDarwinPlaceholderScopedRoute(flags int, gateway netip.Addr) bool {
+	return flags&unix.RTF_IFSCOPE != 0 &&
+		gateway.IsValid() &&
+		gateway.WithZone("") == darwinLinkLocalPlaceholderGateway
 }
 
 func prepareDarwinIn6Ifreq(ifName string, ip netip.Addr) darwinIn6Ifreq {
