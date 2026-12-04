@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/internal/sessioncore"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -27,7 +26,7 @@ func (runtime *Runtime) OpenPeerOperation(
 	}
 	maximumContinuations, hasContinuationLimit := call.ContinuationLimit()
 	if !hasContinuationLimit {
-		cleanupErr := runtime.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+		cleanupErr := runtime.rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
 		if runtime.Stopping() {
 			return nil, errors.Join(session.ErrRuntimeClosed, runtime.Err(), cleanupErr)
 		}
@@ -40,7 +39,7 @@ func (runtime *Runtime) OpenPeerOperation(
 		terminalDone: make(chan struct{}),
 	}
 	if err := call.BindOperationObserver(peerOperationObserver{operation}); err != nil {
-		cleanupErr := runtime.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+		cleanupErr := runtime.rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
 		if runtime.Stopping() {
 			return nil, errors.Join(session.ErrRuntimeClosed, runtime.Err(), err, cleanupErr)
 		}
@@ -63,7 +62,7 @@ func (operation *PeerOperation) observeAuthenticatedOperationViolation(
 	// Notification runs before the pump begins generic session shutdown. Exact
 	// cleanup therefore wakes an admitted Receive while the unsafe consequence is
 	// already fixed at this operation's mutex linearization point.
-	cleanupErr := operation.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+	cleanupErr := operation.rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
 	operation.completeTerminalCleanup(cleanupErr)
 }
 
@@ -149,7 +148,7 @@ func (operation *PeerOperation) Receive(ctx context.Context) PeerReceiveResult {
 				beginErr,
 			),
 			func(call *sessioncore.Call) error {
-				return operation.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+				return operation.rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
 			},
 		)
 	}
@@ -224,7 +223,7 @@ func (operation *PeerOperation) terminateFromReceive(
 ) PeerReceiveResult {
 	call, claimed, done := operation.claimTerminal(evidence)
 	if claimed {
-		cleanupErr := operation.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+		cleanupErr := operation.rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
 		operation.completeTerminalCleanup(cleanupErr)
 	}
 	operation.endReceive()
@@ -251,7 +250,7 @@ func (operation *PeerOperation) Terminate(ctx context.Context) PeerTermination {
 // authenticated fault on this exact operation.
 func (operation *PeerOperation) RetireAdmitted() PeerTermination {
 	return operation.terminateLocal(PeerProvenanceLocalAdmitted, func(call *sessioncore.Call) error {
-		return operation.rpc.CancelAndEnd(call, contentflow.CancelReasonAdmitted)
+		return operation.rpc.CancelAndEnd(call, protocolsession.CancelReasonAdmitted)
 	})
 }
 
@@ -283,7 +282,7 @@ func (operation *PeerOperation) terminateLocal(
 		if evidence.transition.authority == PeerTerminalAuthorityLocal && localCleanup != nil {
 			return localCleanup(call)
 		}
-		return operation.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+		return operation.rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
 	})
 	termination, _ := result.Termination()
 	return termination
@@ -308,12 +307,12 @@ func (operation *PeerOperation) cancelExact(ctx context.Context, call *sessionco
 	if call == nil {
 		return nil
 	}
-	body, err := contentflow.EncodeCancelReason(contentflow.CancelReasonSuperseded)
+	body, err := protocolsession.EncodeCancelReason(protocolsession.CancelReasonSuperseded)
 	if err == nil {
 		_, err = operation.rpc.SendContinuation(ctx, call, protocolsession.MessageCancel, body)
 	}
 	if err != nil {
-		return errors.Join(err, operation.rpc.CancelAndEnd(call, contentflow.CancelReasonSuperseded))
+		return errors.Join(err, operation.rpc.CancelAndEnd(call, protocolsession.CancelReasonSuperseded))
 	}
 	operation.rpc.End(call)
 	return nil

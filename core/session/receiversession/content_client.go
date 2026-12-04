@@ -350,7 +350,7 @@ func (client *receiverRevisionClient) renew(ctx context.Context, leaseID content
 			return contentflow.RemoteLease{}, err
 		}
 		message, err := client.rpc.Await(ctx, call)
-		_ = client.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+		_ = client.rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
 		if errors.Is(err, sessioncore.ErrOperationRetry) && attempt < maxOperationWindowRetries && client.rpc.Runtime().HasUsableLanes() {
 			continue
 		}
@@ -488,9 +488,9 @@ func (lane *receiverBlockLane) beginBlockOperation(
 
 func (operation *receiverBlockOperation) finish(ctx context.Context, receiveErr error) error {
 	operation.call.RecordTraceFailure(receiveErr)
-	reason := contentflow.CancelReasonOutputAbort
+	reason := protocolsession.CancelReasonOutputAbort
 	if transferlanes.AttemptSuperseded(ctx) {
-		reason = contentflow.CancelReasonSuperseded
+		reason = protocolsession.CancelReasonSuperseded
 	}
 	cleanupErr := operation.retire(reason)
 	stage := sessionobs.ProtocolOperationReceiverCompleted
@@ -512,7 +512,7 @@ func (operation *receiverBlockOperation) finishProtocolTrace(ctx context.Context
 	operation.terminal.Finish(operation.lane.rpc.Runtime(), outcome)
 }
 
-func (operation *receiverBlockOperation) retire(reason contentflow.CancelReason) error {
+func (operation *receiverBlockOperation) retire(reason protocolsession.CancelReason) error {
 	if operation.retired {
 		return nil
 	}
@@ -567,22 +567,22 @@ func (operation *receiverBlockOperation) receive(
 
 func (operation *receiverBlockOperation) receiveFailure(cause error) (records.BlockRecord, error) {
 	if errors.Is(cause, sessioncore.ErrOperationRetry) {
-		return operation.rescheduleAfterRetirement(cause, contentflow.CancelReasonLaneRace, transferlanes.NewDemandRetryableAfterRetirement)
+		return operation.rescheduleAfterRetirement(cause, protocolsession.CancelReasonLaneRace, transferlanes.NewDemandRetryableAfterRetirement)
 	}
 	if !errors.Is(cause, contentflow.ErrFragmentInactivity) && !errors.Is(cause, contentflow.ErrBlockResponseInactivity) {
 		return records.BlockRecord{}, cause
 	}
 	cause = operation.lane.rpc.Runtime().ClassifyLaneWait(operation.lane.identity, cause)
-	return operation.reassignAfterRetirement(cause, contentflow.CancelReasonTimeout)
+	return operation.reassignAfterRetirement(cause, protocolsession.CancelReasonTimeout)
 }
 
-func (operation *receiverBlockOperation) reassignAfterRetirement(cause error, reason contentflow.CancelReason) (records.BlockRecord, error) {
+func (operation *receiverBlockOperation) reassignAfterRetirement(cause error, reason protocolsession.CancelReason) (records.BlockRecord, error) {
 	return operation.rescheduleAfterRetirement(cause, reason, transferlanes.NewDemandReassignableAfterRetirement)
 }
 
 func (operation *receiverBlockOperation) rescheduleAfterRetirement(
 	cause error,
-	reason contentflow.CancelReason,
+	reason protocolsession.CancelReason,
 	wrap func(error) error,
 ) (records.BlockRecord, error) {
 	boundaryErr := blockTransportBoundary(cause)

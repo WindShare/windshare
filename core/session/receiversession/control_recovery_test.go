@@ -11,7 +11,6 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/content/records"
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/internal/sessioncore"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
@@ -214,7 +213,7 @@ func (c *retryInjectingRequestClient) AwaitCall(ctx context.Context, call *sessi
 	return c.requestClient.AwaitCall(ctx, call, cancelOnContext)
 }
 
-func (c *retryInjectingRequestClient) CancelAndEnd(call *sessioncore.Call, reason contentflow.CancelReason) error {
+func (c *retryInjectingRequestClient) CancelAndEnd(call *sessioncore.Call, reason protocolsession.CancelReason) error {
 	return c.requestClient.CancelAndEnd(call, reason)
 }
 

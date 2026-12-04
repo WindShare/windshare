@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"testing"
 	"testing/synctest"
@@ -249,7 +248,7 @@ func TestRPCAdmitCancellationRejectsInvalidAuthority(t *testing.T) {
 	t.Cleanup(runtime.AbortBeforeStart)
 	rpc := NewRequests(runtime)
 	for _, call := range []*Call{nil, {}, {id: protocolsession.OperationID(85)}} {
-		if err := rpc.admitCancellation(call, contentflow.CancelReasonTimeout); !errors.Is(err, session.ErrOperationMissing) {
+		if err := rpc.admitCancellation(call, protocolsession.CancelReasonTimeout); !errors.Is(err, session.ErrOperationMissing) {
 			t.Fatalf("invalid cancellation authority error = %v", err)
 		}
 	}

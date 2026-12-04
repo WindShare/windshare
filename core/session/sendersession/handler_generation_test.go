@@ -9,7 +9,6 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/session/catalogflow"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/internal/sessioncore"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -155,7 +154,7 @@ func TestCancelMuxRoutesStormToOnlyTheExactOperationOwner(t *testing.T) {
 	peer := &countingPeerCancelHandler{}
 	mux := cancelMux{catalog: catalog, content: contentHandler, peer: peer}
 	state := newStubOperationState()
-	cancelBody, _ := contentflow.EncodeCancelReason(contentflow.CancelReasonSuperseded)
+	cancelBody, _ := protocolsession.EncodeCancelReason(protocolsession.CancelReasonSuperseded)
 	routeCancel := func(seed byte, requestKind protocolsession.MessageKind) {
 		operationID := protocolsession.OperationID(seed)
 		op := state.admit(operationID, requestKind)
@@ -182,7 +181,7 @@ func TestCancelMuxRoutesStormToOnlyTheExactOperationOwner(t *testing.T) {
 	if peer.retires.Load() != 0 {
 		t.Fatalf("superseded cancel routed to RetireSignaling: retires=%d", peer.retires.Load())
 	}
-	admittedBody, err := contentflow.EncodeCancelReason(contentflow.CancelReasonAdmitted)
+	admittedBody, err := protocolsession.EncodeCancelReason(protocolsession.CancelReasonAdmitted)
 	if err != nil {
 		t.Fatal(err)
 	}

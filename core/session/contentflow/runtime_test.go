@@ -716,7 +716,7 @@ func TestSenderHandlerDispatchesWithoutOwningRouterOrWriter(t *testing.T) {
 	}
 	invalidCancel, _ := protocolsession.EncodeBody([]any{uint64(0)})
 	id77 := protocolsession.OperationID(77)
-	if err := handler.HandleMessage(context.Background(), state.admit(id77, protocolsession.MessageOpenRevisions), operationMessage(t, protocolsession.MessageCancel, id77, invalidCancel)); !errors.Is(err, ErrInvalidCancelRequest) {
+	if err := handler.HandleMessage(context.Background(), state.admit(id77, protocolsession.MessageOpenRevisions), operationMessage(t, protocolsession.MessageCancel, id77, invalidCancel)); !errors.Is(err, protocolsession.ErrInvalidCancelRequest) {
 		t.Fatalf("invalid cancel reason error=%v", err)
 	}
 	cancel()

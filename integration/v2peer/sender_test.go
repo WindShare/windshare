@@ -15,7 +15,6 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/catalog"
 	framechannel "github.com/windshare/windshare/core/framechannel"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/protocolsession"
 
 	"github.com/windshare/windshare/core/session"
@@ -449,7 +448,7 @@ func (ingress *integrationPeerIngress) Route(
 		ingress.mu.Unlock()
 		return protocolsession.OperationDeliver, ingress.handler.HandleMessage(ctx, op, message)
 	case protocolsession.MessageCancel:
-		reason, err := contentflow.DecodeCancelReason(message.Body())
+		reason, err := protocolsession.DecodeCancelReason(message.Body())
 		if err != nil {
 			ingress.mu.Unlock()
 			return protocolsession.OperationDrop, err
@@ -463,7 +462,7 @@ func (ingress *integrationPeerIngress) Route(
 		}
 		op := protocolsession.NewOperation(rec.id, ingress)
 		ingress.mu.Unlock()
-		if reason == contentflow.CancelReasonAdmitted {
+		if reason == protocolsession.CancelReasonAdmitted {
 			return protocolsession.OperationDeliver, ingress.handler.RetireSignaling(ctx, op)
 		}
 		return protocolsession.OperationDeliver, ingress.handler.Cancel(ctx, op)
@@ -491,15 +490,15 @@ func (ingress *integrationPeerIngress) Cancel(
 	ctx context.Context,
 	operationID protocolsession.OperationID,
 ) error {
-	return ingress.CancelWithReason(ctx, operationID, contentflow.CancelReasonSuperseded)
+	return ingress.CancelWithReason(ctx, operationID, protocolsession.CancelReasonSuperseded)
 }
 
 func (ingress *integrationPeerIngress) CancelWithReason(
 	ctx context.Context,
 	operationID protocolsession.OperationID,
-	reason contentflow.CancelReason,
+	reason protocolsession.CancelReason,
 ) error {
-	body, err := contentflow.EncodeCancelReason(reason)
+	body, err := protocolsession.EncodeCancelReason(reason)
 	if err != nil {
 		return err
 	}

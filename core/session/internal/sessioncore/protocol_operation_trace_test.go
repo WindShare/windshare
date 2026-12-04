@@ -113,7 +113,7 @@ func testProtocolOperationTraceExplainsDeliveredReleaseLeaseDeadline(t *testing.
 	if _, err := rpc.Await(ctx, call); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("release lease wait error = %v", err)
 	}
-	_ = rpc.CancelAndEnd(call, contentflow.CancelReasonTimeout)
+	_ = rpc.CancelAndEnd(call, protocolsession.CancelReasonTimeout)
 
 	events := recorder.snapshot()
 	if len(events) != 1 {

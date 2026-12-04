@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/internal/sessioncore"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -32,7 +31,7 @@ func runControlRequest[T any](
 			return zero, err
 		}
 		value, receiveErr := receive(call)
-		cleanupErr := rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+		cleanupErr := rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
 		if errors.Is(receiveErr, sessioncore.ErrOperationRetry) {
 			if cleanupErr != nil {
 				return zero, errors.Join(receiveErr, cleanupErr)

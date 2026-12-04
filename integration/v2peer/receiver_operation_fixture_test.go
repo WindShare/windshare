@@ -8,7 +8,6 @@ import (
 
 	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2signal"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
@@ -103,7 +102,7 @@ func (operation *receiverIntegrationOperation) RetireAdmitted() v2peer.ReceiverS
 		context.Background(),
 		nil,
 		true,
-		contentflow.CancelReasonAdmitted,
+		protocolsession.CancelReasonAdmitted,
 		func(binding v2peer.ReceiverSignalingOperationBinding, _ error) v2peer.ReceiverSignalingTermination {
 			return v2peer.NewReceiverSignalingAdmittedTermination(binding)
 		},
@@ -134,7 +133,7 @@ func (operation *receiverIntegrationOperation) finish(
 		ctx,
 		cause,
 		cancelExact,
-		contentflow.CancelReasonSuperseded,
+		protocolsession.CancelReasonSuperseded,
 		newTermination,
 	)
 }
@@ -143,7 +142,7 @@ func (operation *receiverIntegrationOperation) finishWithReason(
 	ctx context.Context,
 	cause error,
 	cancelExact bool,
-	reason contentflow.CancelReason,
+	reason protocolsession.CancelReason,
 	newTermination func(
 		v2peer.ReceiverSignalingOperationBinding,
 		error,

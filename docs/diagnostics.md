@@ -36,7 +36,8 @@ Correlate events across the session using:
 - `protocol_operation` & `protocol_response_send_returned`: Operation lifecycle, lane selection, and send attempts.
 - `protocol_error_received`: Authenticated protocol errors (`scope`, `code`, `retryable`, `retry_after_ms`).
 - `sender_session_terminated`: Session shutdown reason, failing component (`source`), error cause chain (`nodes`), and stack trace (`capture_stack`).
-- `peer_attempt`: WebRTC / ICE attempts and disconnect causes; admitted attempts carry the actual `route` (`direct`). Earlier stages do not claim a route.
+- `peer_attempt`: WebRTC / ICE negotiation and admission stages; admitted attempts carry the actual `route` (`direct` or `turn`). Earlier stages do not claim a route.
+- `direct_path_admitted` & `direct_path_closed`: Post-admission direct lane supervision and close reasons, correlated by `peer_path_id`, `peer_attempt_id`, `lane_id`, and `lane_epoch` (TURN paths emit `turn_path_admitted` / `turn_path_closed`).
 - `relay_availability`: Current ready, configured, and terminal relay counts plus whether any relay was previously ready; separate from active download paths.
 - `relay_authorization`: Per-relay official admission waits, denials, and anonymous-share exclusions across startup and recovery (`connection_generation`, `state`, `terminal`, optional `after_dial`/`duration_ms`/`failure`).
 - `relay_recovering`: Per-relay attempt state and failure; sender details include connection generation, fast/slow waiting, resume/publication mode, terminal disposition, and next delay.
@@ -50,9 +51,9 @@ Correlate events across the session using:
 Unknown diagnostic names or attributes are preserved, never treated as contract errors. Diagnostic export is an evolving debugging format, separate from the product/RPC contract.
 
 Receiver peer and block operations publish their terminal `protocol_operation` after receive and cleanup join.
-Content race losers report `receiver_ended / superseded`; peer stops may retain `canceled` or `operation_closed`.
+Content race losers report `receiver_ended / superseded`; post-admission peer signaling retirement reports `receiver_ended / admitted`, and peer stops may retain `canceled` or `operation_closed`.
 These ordinary ends produce no failure warning. Real protocol or cleanup faults remain `receiver_failed`,
-even during a local stop. For peer stops, correlate with `receiver_termination.local_stop_reason`.
+even during a local stop. For peer terminations, correlate with `receiver_termination.disposition` (`admitted`) or `local_stop_reason`.
 
 ## Desktop Diagnostics
 

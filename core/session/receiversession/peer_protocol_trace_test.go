@@ -3,7 +3,6 @@ package receiversession
 import (
 	"context"
 	"errors"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/internal/sessioncore"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -122,7 +121,7 @@ func TestReceiverPeerProtocolTraceRetainsTerminalFailures(t *testing.T) {
 			result := fixture.operation.terminateWithoutReceive(
 				receiverPeerLocalEvidence(PeerProvenanceLocalContextEnded, context.Canceled),
 				func(call *sessioncore.Call) error {
-					err := fixture.operation.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+					err := fixture.operation.rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
 					return errors.Join(err, context.Canceled, errors.New("cleanup failed"))
 				})
 			requireReceiverPeerTermination(t, result)

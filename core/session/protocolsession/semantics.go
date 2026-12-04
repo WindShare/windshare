@@ -354,3 +354,46 @@ func DecodeOperationRetry(encoded []byte) (OperationRetryReason, error) {
 	}
 	return reason, nil
 }
+
+// CancelReason identifies the receiver's intent when ending an operation with
+// MessageCancel. It belongs to the protocol-session boundary because catalog,
+// content, lane-attach, and peer signaling operations share MessageCancel.
+type CancelReason uint8
+
+const (
+	CancelReasonUser CancelReason = iota + 1
+	CancelReasonSuperseded
+	CancelReasonOutputAbort
+	CancelReasonTimeout
+	CancelReasonLaneRace
+	CancelReasonAdmitted
+)
+
+var ErrInvalidCancelRequest = errors.New("cancel request body is invalid")
+
+func EncodeCancelReason(reason CancelReason) ([]byte, error) {
+	if reason < CancelReasonUser || reason > CancelReasonAdmitted {
+		return nil, ErrInvalidCancelRequest
+	}
+	return EncodeBody([]any{uint64(reason)})
+}
+
+func DecodeCancelReason(encoded []byte) (CancelReason, error) {
+	if err := validateCanonicalBody(encoded); err != nil {
+		return 0, errors.Join(ErrInvalidCancelRequest, err)
+	}
+	var fields []any
+	if err := messageDecMode.Unmarshal(encoded, &fields); err != nil || len(fields) != 1 {
+		return 0, ErrInvalidCancelRequest
+	}
+	raw, ok := fields[0].(uint64)
+	if !ok || raw < uint64(CancelReasonUser) || raw > uint64(CancelReasonAdmitted) {
+		return 0, ErrInvalidCancelRequest
+	}
+	reason := CancelReason(raw)
+	canonical, err := EncodeCancelReason(reason)
+	if err != nil || !bytes.Equal(canonical, encoded) {
+		return 0, errors.Join(ErrInvalidCancelRequest, err)
+	}
+	return reason, nil
+}

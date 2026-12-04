@@ -231,7 +231,7 @@ func TestQueuedCandidateCancelPreservesPeerOperationForErrorAndCancel(t *testing
 				t.Fatal("queued candidate cancel tombstoned peer_offer before inbound cancel")
 			}
 
-			cancelBody, err := contentflow.EncodeCancelReason(contentflow.CancelReasonSuperseded)
+			cancelBody, err := protocolsession.EncodeCancelReason(protocolsession.CancelReasonSuperseded)
 			if err != nil {
 				t.Fatal(err)
 			}

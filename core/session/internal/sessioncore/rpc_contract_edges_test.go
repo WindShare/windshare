@@ -11,7 +11,6 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/contentflow"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -82,11 +81,11 @@ func TestRPCClientBoundsLifecycleAndCancellation(t *testing.T) {
 	if err := receiver.rpc.Register(); err == nil {
 		t.Fatal("duplicate router registration was accepted")
 	}
-	if err := receiver.rpc.admitCancellation(nil, contentflow.CancelReasonUser); !errors.Is(err, session.ErrOperationMissing) {
+	if err := receiver.rpc.admitCancellation(nil, protocolsession.CancelReasonUser); !errors.Is(err, session.ErrOperationMissing) {
 		t.Fatalf("nil cancellation call error = %v", err)
 	}
 	if err := receiver.rpc.admitCancellation(
-		&Call{id: missingID}, contentflow.CancelReason(0),
+		&Call{id: missingID}, protocolsession.CancelReason(0),
 	); !errors.Is(err, session.ErrOperationMissing) {
 		t.Fatalf("missing cancellation authority error = %v", err)
 	}

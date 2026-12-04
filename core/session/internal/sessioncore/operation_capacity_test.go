@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/contentflow"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -48,7 +47,7 @@ func TestRPCWaitsForActiveCapacityAndProceedsWithoutTombstoneBlocking(t *testing
 			t.Fatalf("active capacity did not wait: %v", result.err)
 		default:
 		}
-		if err := client.CancelAndEnd(first, contentflow.CancelReasonOutputAbort); err != nil {
+		if err := client.CancelAndEnd(first, protocolsession.CancelReasonOutputAbort); err != nil {
 			t.Fatal(err)
 		}
 		result := <-second
@@ -65,7 +64,7 @@ func TestRPCWaitsForActiveCapacityAndProceedsWithoutTombstoneBlocking(t *testing
 			t.Fatalf("cancelled capacity wait = %v (notSent=%v cause=%d), want NotSent Canceled",
 				cancelled.err, protocolsession.IsNotSent(cancelled.err), protocolOperationCause(cancelled.err))
 		}
-		if err := client.CancelAndEnd(result.call, contentflow.CancelReasonOutputAbort); err != nil {
+		if err := client.CancelAndEnd(result.call, protocolsession.CancelReasonOutputAbort); err != nil {
 			t.Fatal(err)
 		}
 		// Exceeding MaxRecentTombstones must NOT block or sleep; oldest unpinned tombstone evicts FIFO.
@@ -73,7 +72,7 @@ func TestRPCWaitsForActiveCapacityAndProceedsWithoutTombstoneBlocking(t *testing
 		if err != nil {
 			t.Fatalf("fourth begin after tombstone cap: %v", err)
 		}
-		if err := client.CancelAndEnd(fourth, contentflow.CancelReasonOutputAbort); err != nil {
+		if err := client.CancelAndEnd(fourth, protocolsession.CancelReasonOutputAbort); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -135,7 +134,7 @@ func TestBeginCallDeliveryErrorsPreserveEvidenceAndSingleChildWrapping(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = client.CancelAndEnd(first, contentflow.CancelReasonOutputAbort) }()
+			defer func() { _ = client.CancelAndEnd(first, protocolsession.CancelReasonOutputAbort) }()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			defer cancel()

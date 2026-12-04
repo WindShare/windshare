@@ -255,7 +255,7 @@ func TestCancelOnOneLaneStopsOperationStartedOnAnotherLane(t *testing.T) {
 	if !receiver.DetachLane(first) {
 		t.Fatal("request lane did not detach")
 	}
-	if err := receiver.rpc.CancelAndEnd(call, contentflow.CancelReasonLaneRace); err != nil {
+	if err := receiver.rpc.CancelAndEnd(call, protocolsession.CancelReasonLaneRace); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := receiver.core.LaneDone(second); !ok {
