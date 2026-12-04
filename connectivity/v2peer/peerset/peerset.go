@@ -224,7 +224,6 @@ type Path struct {
 	mu                sync.Mutex
 	demand            Demand
 	slot              *peerslot.Lease
-	current           Attempt
 	binding           v2signal.Binding
 	lane              session.LaneIdentity
 	laneDone          <-chan struct{}

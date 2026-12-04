@@ -31,6 +31,12 @@ func TestReceiverAttemptPostAdmissionRetirementFailureDoesNotRevokeAdmission(t *
 	if harness.channel.State() != framechannel.Open {
 		t.Fatalf("retirement error closed admitted channel: %v", harness.channel.State())
 	}
+	harness.attempt.inboxMu.Lock()
+	eventsCleared := harness.attempt.events == nil
+	harness.attempt.inboxMu.Unlock()
+	if !eventsCleared {
+		t.Fatal("retired attempt retained its buffered events channel")
+	}
 	diagnostic := receiveTest(t, harness.factory.PeerDiagnostics())
 	if diagnostic.Category != PeerDiagnosticReceiverTermination ||
 		diagnostic.Reason != PeerDiagnosticCleanupResidue || diagnostic.Count != 1 {

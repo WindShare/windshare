@@ -102,6 +102,9 @@ func (m *turnManager) runLeg(ctx context.Context, l *turnLeg, g p.TURNGrant, bin
 		return
 	}
 	defer func() {
+		if a == nil {
+			return
+		}
 		_ = a.Close()
 		// Joining a.Close() can surface a raced SessionUnsafe outcome that lost
 		// a select race against ctx.Done() or laneDone, or occurred on an early exit.
@@ -127,11 +130,14 @@ func (m *turnManager) runLeg(ctx context.Context, l *turnLeg, g p.TURNGrant, bin
 		reason = turnReasonOwnerClosed
 		return
 	}
+	var attemptDone <-chan struct{}
 	if signalled(a.Done()) {
-		if outcome := a.Outcome(); outcome.RequiresSessionClose() {
+		if m.checkRetiredLegAttempt(&a) {
 			reason = turnReasonSessionUnsafe
 			return
 		}
+	} else {
+		attemptDone = a.Done()
 	}
 	if !ok {
 		return
@@ -148,11 +154,15 @@ func (m *turnManager) runLeg(ctx context.Context, l *turnLeg, g p.TURNGrant, bin
 	l.lane = lane
 	close(l.ready)
 	m.tracePath("turn_path_admitted", g, binding, lane, "")
-	reason = m.superviseLeg(ctx, a, done)
+	reason = m.superviseLeg(ctx, &a, attemptDone, done)
 }
 
-func (m *turnManager) superviseLeg(ctx context.Context, a Attempt, laneDone <-chan struct{}) string {
-	attemptDone := a.Done()
+func (m *turnManager) superviseLeg(
+	ctx context.Context,
+	pendingAttempt *Attempt,
+	attemptDone <-chan struct{},
+	laneDone <-chan struct{},
+) string {
 	for {
 		select {
 		case <-ctx.Done():
@@ -161,11 +171,25 @@ func (m *turnManager) superviseLeg(ctx context.Context, a Attempt, laneDone <-ch
 			return turnReasonLaneLost
 		case <-attemptDone:
 			attemptDone = nil
-			if outcome := a.Outcome(); outcome.RequiresSessionClose() {
+			if m.checkRetiredLegAttempt(pendingAttempt) {
 				return turnReasonSessionUnsafe
 			}
 		}
 	}
+}
+
+func (m *turnManager) checkRetiredLegAttempt(pendingAttempt *Attempt) bool {
+	attempt := *pendingAttempt
+	if attempt == nil {
+		return false
+	}
+	if attempt.Outcome().RequiresSessionClose() {
+		// Leave pendingAttempt intact so runLeg's defer aborts the session in
+		// one canonical place after detaching the lane.
+		return true
+	}
+	*pendingAttempt = nil
+	return false
 }
 
 func (m *turnManager) abortUnsafeSession(outcome v2peer.ReceiverAttemptOutcome) {

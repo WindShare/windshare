@@ -666,6 +666,7 @@ func (attempt *ReceiverAttempt) closeInbox() {
 		select {
 		case <-attempt.events:
 		default:
+			attempt.events = nil
 			return
 		}
 	}

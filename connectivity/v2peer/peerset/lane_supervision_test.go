@@ -3,11 +3,13 @@ package peerset
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+	"weak"
 
 	pion "github.com/pion/webrtc/v4"
 	"github.com/windshare/windshare/connectivity/nativepeer"
@@ -17,6 +19,7 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 	framechannel "github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/peerslot"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
@@ -49,12 +52,28 @@ func (a *selfExitingAttempt) Close() error {
 }
 
 type supervisionStubPeer struct {
-	local *pion.SessionDescription
+	mu            sync.Mutex
+	local         *pion.SessionDescription
+	onCandidate   func(*pion.ICECandidate)
+	onState       func(pion.PeerConnectionState)
+	onDataChannel func(*pion.DataChannel)
 }
 
-func (*supervisionStubPeer) OnICECandidate(func(*pion.ICECandidate))                {}
-func (*supervisionStubPeer) OnConnectionStateChange(func(pion.PeerConnectionState)) {}
-func (*supervisionStubPeer) OnDataChannel(func(*pion.DataChannel))                  {}
+func (p *supervisionStubPeer) OnICECandidate(fn func(*pion.ICECandidate)) {
+	p.mu.Lock()
+	p.onCandidate = fn
+	p.mu.Unlock()
+}
+func (p *supervisionStubPeer) OnConnectionStateChange(fn func(pion.PeerConnectionState)) {
+	p.mu.Lock()
+	p.onState = fn
+	p.mu.Unlock()
+}
+func (p *supervisionStubPeer) OnDataChannel(fn func(*pion.DataChannel)) {
+	p.mu.Lock()
+	p.onDataChannel = fn
+	p.mu.Unlock()
+}
 func (*supervisionStubPeer) CreateDataChannel(string, *pion.DataChannelInit) (*pion.DataChannel, error) {
 	return &pion.DataChannel{}, nil
 }
@@ -111,12 +130,13 @@ func (c supervisionStubControl) Kind() protocolsession.MessageKind { return c.ki
 func (c supervisionStubControl) Body() []byte                      { return c.body }
 
 type supervisionStubOp struct {
-	binding  v2peer.ReceiverSignalingOperationBinding
-	controls chan v2peer.ReceiverControl
-	done     chan struct{}
-	once     sync.Once
-	mu       sync.Mutex
-	terminal v2peer.ReceiverSignalingTermination
+	binding       v2peer.ReceiverSignalingOperationBinding
+	controls      chan v2peer.ReceiverControl
+	done          chan struct{}
+	releaseRetire <-chan struct{}
+	once          sync.Once
+	mu            sync.Mutex
+	terminal      v2peer.ReceiverSignalingTermination
 }
 
 func (*supervisionStubOp) OperationID() protocolsession.OperationID {
@@ -142,6 +162,9 @@ func (o *supervisionStubOp) Receive(ctx context.Context) v2peer.ReceiverSignalin
 	}
 }
 func (o *supervisionStubOp) RetireAdmitted() v2peer.ReceiverSignalingTermination {
+	if o.releaseRetire != nil {
+		<-o.releaseRetire
+	}
 	o.once.Do(func() {
 		o.mu.Lock()
 		o.terminal = v2peer.NewReceiverSignalingAdmittedTermination(o.binding)
@@ -166,6 +189,7 @@ func (o *supervisionStubOp) Terminate(context.Context) v2peer.ReceiverSignalingT
 
 type supervisionStubSignaling struct {
 	mismatchAnswer bool
+	releaseRetire  <-chan struct{}
 }
 
 func (s supervisionStubSignaling) OpenPeerOperation(
@@ -186,16 +210,18 @@ func (s supervisionStubSignaling) OpenPeerOperation(
 		return nil, err
 	}
 	op := &supervisionStubOp{
-		binding:  binding,
-		controls: make(chan v2peer.ReceiverControl, 1),
-		done:     make(chan struct{}),
+		binding:       binding,
+		controls:      make(chan v2peer.ReceiverControl, 1),
+		done:          make(chan struct{}),
+		releaseRetire: s.releaseRetire,
 	}
 	op.controls <- supervisionStubControl{kind: protocolsession.MessagePeerAnswer, body: answerBody}
 	return op, nil
 }
 
 type supervisionStubLanes struct {
-	lane session.LaneIdentity
+	lane     session.LaneIdentity
+	onAttach func(session.LaneIdentity, protocolsession.FrameChannel)
 }
 
 func (l supervisionStubLanes) RequestLane(context.Context, uint32) (protocolsession.LaneGrant, error) {
@@ -206,9 +232,12 @@ func (l supervisionStubLanes) RequestLane(context.Context, uint32) (protocolsess
 func (l supervisionStubLanes) AttachLane(
 	_ context.Context,
 	grant protocolsession.LaneGrant,
-	_ protocolsession.FrameChannel,
+	channel protocolsession.FrameChannel,
 	_ transferlanes.Route,
 ) (receiversession.LaneAdmissionResult, error) {
+	if l.onAttach != nil {
+		l.onAttach(l.lane, channel)
+	}
 	return receiversession.LaneAdmissionResult{
 		GrantOperationID: grant.OperationID,
 		Lane:             l.lane,
@@ -550,4 +579,236 @@ func TestPathSupervisionFailsClosedWithoutContentOwner(t *testing.T) {
 			t.Fatalf("starts without Content = %d, want 1 (no spin retry)", got)
 		}
 	})
+}
+
+func newSupervisionStubReceiverFactory(t *testing.T) *v2peer.ReceiverFactory {
+	t.Helper()
+	clock := newClock()
+	native := newTestNative(t, nativepeer.Config{
+		Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+		Now:          clock.Now,
+		Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+	})
+	t.Cleanup(func() { _ = native.Close(context.Background()) })
+	factory, err := v2peer.NewReceiverFactory(v2peer.ReceiverFactoryConfig{
+		Native: native,
+		PeerConnections: v2peer.ReceiverPeerConnectionFactoryFunc(func(pion.Configuration) (v2peer.ReceiverPeerConnection, error) {
+			return &supervisionStubPeer{}, nil
+		}),
+		DataChannels: v2peer.DataChannelAdapterFunc(func(*pion.DataChannel) (v2peer.PeerDataChannel, error) {
+			return newSupervisionStubChannel(true), nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return factory
+}
+
+func assertWeakAttemptCollected(t *testing.T, weakAttempt weak.Pointer[v2peer.ReceiverAttempt]) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		runtime.GC()
+		if weakAttempt.Value() == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ReceiverAttempt remained reachable while supervising admitted lane")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestPathReleasesReceiverAttemptMemoryAfterAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		retireAfterRdy bool
+	}{
+		{name: "retired during lane supervision", retireAfterRdy: true},
+		{name: "retired before supervision begins", retireAfterRdy: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory := newSupervisionStubReceiverFactory(t)
+			sessionID := protocolsession.ProtocolSessionID{61}
+			lanes := newSupervisionLaneOwner(t, sessionID)
+			owner, err := New(Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lane := session.LaneIdentity{ID: 11, Epoch: 1}
+			var releaseRetire chan struct{}
+			if tc.retireAfterRdy {
+				releaseRetire = make(chan struct{})
+			}
+			var admittedTransport protocolsession.FrameChannel
+			var transportMu sync.Mutex
+			weakCh := make(chan weak.Pointer[v2peer.ReceiverAttempt], 1)
+			doneCh := make(chan (<-chan struct{}), 1)
+			path, err := owner.Open(t.Context(), PathConfig{
+				SessionID: sessionID,
+				Demand:    ContentDemand,
+				Content:   lanes,
+				Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
+					attempt, startErr := factory.StartBinding(
+						ctx,
+						supervisionStubSignaling{releaseRetire: releaseRetire},
+						supervisionStubLanes{
+							lane: lane,
+							onAttach: func(id session.LaneIdentity, channel protocolsession.FrameChannel) {
+								lanes.attach(id)
+								transportMu.Lock()
+								admittedTransport = channel
+								transportMu.Unlock()
+							},
+						},
+						binding,
+					)
+					if startErr != nil {
+						return nil, startErr
+					}
+					if !tc.retireAfterRdy {
+						<-attempt.Done()
+					}
+					weakCh <- weak.Make(attempt)
+					doneCh <- attempt.Done()
+					return attempt, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer path.Close()
+
+			<-path.Ready()
+			weakAttempt := <-weakCh
+			attemptDone := <-doneCh
+			if releaseRetire != nil {
+				close(releaseRetire)
+			}
+			<-attemptDone
+			attemptDone = nil
+
+			assertWeakAttemptCollected(t, weakAttempt)
+
+			active, ok := path.Lane()
+			if !ok || active != lane {
+				t.Fatalf("admitted lane after ReceiverAttempt GC = %+v, %v", active, ok)
+			}
+			transportMu.Lock()
+			keptTransport := admittedTransport
+			transportMu.Unlock()
+			if keptTransport == nil {
+				t.Fatal("expected admitted transport to stay live")
+			}
+			runtime.KeepAlive(keptTransport)
+
+			_ = path.Close()
+			if _, usable := lanes.UsableLaneDone(lane); usable {
+				t.Fatal("closing path did not detach admitted lane after releasing ReceiverAttempt")
+			}
+		})
+	}
+}
+
+func TestTURNLegReleasesReceiverAttemptMemoryAfterAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		retireAfterRdy bool
+	}{
+		{name: "retired during leg supervision", retireAfterRdy: true},
+		{name: "retired before leg supervision begins", retireAfterRdy: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory := newSupervisionStubReceiverFactory(t)
+			owner, err := New(Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			receiver := &ReceiverSession{owner: owner, ctx: ctx, cancel: cancel}
+			runtimeStub := &turnTestRuntime{
+				lanes:    make(map[session.LaneIdentity]*turnTestLane),
+				requests: make(chan protocolsession.TURNDemand, 4),
+			}
+			manager := newTURNManager(receiver, runtimeStub, nil)
+			lane := session.LaneIdentity{ID: 12, Epoch: 1}
+			var releaseRetire chan struct{}
+			if tc.retireAfterRdy {
+				releaseRetire = make(chan struct{})
+			}
+			var admittedTransport protocolsession.FrameChannel
+			var transportMu sync.Mutex
+			weakCh := make(chan weak.Pointer[v2peer.ReceiverAttempt], 1)
+			doneCh := make(chan (<-chan struct{}), 1)
+			manager.negotiate = func(ctx context.Context, binding v2signal.Binding, _ protocolsession.TURNGrant) (Attempt, error) {
+				binding.Purpose = v2signal.InitialConnectivity
+				attempt, startErr := factory.StartBinding(
+					ctx,
+					supervisionStubSignaling{releaseRetire: releaseRetire},
+					supervisionStubLanes{
+						lane: lane,
+						onAttach: func(id session.LaneIdentity, channel protocolsession.FrameChannel) {
+							runtimeStub.attach(id)
+							transportMu.Lock()
+							admittedTransport = channel
+							transportMu.Unlock()
+						},
+					},
+					binding,
+				)
+				if startErr != nil {
+					return nil, startErr
+				}
+				if !tc.retireAfterRdy {
+					<-attempt.Done()
+				}
+				weakCh <- weak.Make(attempt)
+				doneCh <- attempt.Done()
+				return attempt, nil
+			}
+			var slots peerslot.Pool
+			lease, err := slots.Acquire()
+			if err != nil {
+				t.Fatal(err)
+			}
+			leg := &turnLeg{slot: lease}
+			defer leg.close()
+
+			grant := protocolsession.TURNGrant{
+				ServiceID:  "home",
+				GrantID:    protocolsession.TURNGrantID{1},
+				ValidForMS: 60_000,
+			}
+			manager.start(time.Now(), leg, grant)
+
+			<-leg.ready
+			weakAttempt := <-weakCh
+			attemptDone := <-doneCh
+			if releaseRetire != nil {
+				close(releaseRetire)
+			}
+			<-attemptDone
+			attemptDone = nil
+
+			assertWeakAttemptCollected(t, weakAttempt)
+
+			if _, usable := runtimeStub.UsableLaneDone(lane); !usable {
+				t.Fatal("TURN lane became unusable after ReceiverAttempt GC")
+			}
+			transportMu.Lock()
+			keptTransport := admittedTransport
+			transportMu.Unlock()
+			if keptTransport == nil {
+				t.Fatal("expected admitted TURN transport to stay live")
+			}
+			runtime.KeepAlive(keptTransport)
+
+			leg.retire()
+			if _, usable := runtimeStub.UsableLaneDone(lane); usable {
+				t.Fatal("retiring TURN leg did not detach admitted lane after releasing ReceiverAttempt")
+			}
+		})
+	}
 }
