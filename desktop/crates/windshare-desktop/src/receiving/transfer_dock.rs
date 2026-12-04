@@ -1,0 +1,293 @@
+use super::state::file_icon_for_name;
+use crate::{
+    desktop::Desktop,
+    localization::{Language, Text, language},
+    model::{Action, Page},
+};
+use gpui::{Div, FontWeight, prelude::*, px};
+use windshare_host::{
+    Model, ReceiveSession, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+};
+use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row};
+
+#[cfg(test)]
+#[path = "transfer_dock_tests.rs"]
+mod tests;
+
+pub(super) struct ShareTransferDock<'a> {
+    pub primary: &'a ReceiveTransfer,
+    pub extra_count: usize,
+    pub represented_ops: Vec<&'a str>,
+}
+
+const fn dock_priority(transfer: &ReceiveTransfer) -> u8 {
+    if transfer.is_active() {
+        0
+    } else if matches!(
+        transfer.state,
+        ReceiveTransferState::Failed | ReceiveTransferState::Partial
+    ) {
+        1
+    } else if matches!(transfer.state, ReceiveTransferState::Paused) {
+        2
+    } else {
+        3
+    }
+}
+
+pub(super) fn select_share_transfer_dock<'a>(
+    model: &'a Model,
+    session: &ReceiveSession,
+    is_dismissed: impl Fn(&str) -> bool,
+) -> Option<ShareTransferDock<'a>> {
+    if session.share_instance.is_empty() {
+        return None;
+    }
+    let mut matched: Vec<&'a ReceiveTransfer> = model
+        .receives
+        .iter()
+        .filter(|transfer| {
+            !transfer.retained
+                && transfer.share_instance == session.share_instance
+                && transfer.state != ReceiveTransferState::Cancelled
+                && (transfer.is_active() || !is_dismissed(&transfer.operation_id))
+        })
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    // Preserve host newest-first ordering within each urgency tier so active and
+    // failed transfers always surface above already-completed downloads.
+    matched.sort_by_key(|transfer| dock_priority(transfer));
+    let represented_ops = matched
+        .iter()
+        .map(|transfer| transfer.operation_id.as_str())
+        .collect();
+    Some(ShareTransferDock {
+        primary: matched[0],
+        extra_count: matched.len().saturating_sub(1),
+        represented_ops,
+    })
+}
+
+fn dock_icon_and_tone(transfer: &ReceiveTransfer) -> (Icon, Tone) {
+    let symbol = match transfer.kind {
+        ReceiveTransferKind::File => file_icon_for_name(&transfer.name).0,
+        ReceiveTransferKind::Directory => Icon::Folder,
+        ReceiveTransferKind::Selection => Icon::Download,
+    };
+    let tone = match transfer.state {
+        ReceiveTransferState::Completed => Tone::Mint,
+        ReceiveTransferState::Failed => Tone::Rose,
+        ReceiveTransferState::Partial | ReceiveTransferState::Reconnecting => Tone::Peach,
+        ReceiveTransferState::Paused | ReceiveTransferState::Cancelled => Tone::Neutral,
+        _ => Tone::Lavender,
+    };
+    (symbol, tone)
+}
+
+impl Desktop {
+    pub(super) fn explorer_transfer_dock(
+        theme: Theme,
+        dock: &ShareTransferDock<'_>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let transfer = dock.primary;
+        let (symbol, tone) = dock_icon_and_tone(transfer);
+        let display_name = if transfer.name.is_empty() {
+            locale.text(Text::UnfinishedDownloadFallback).to_owned()
+        } else {
+            Language::safe_display_name(&transfer.name)
+        };
+        let fraction = transfer.progress_fraction();
+        let percent = fraction.map(|ratio| format!("{:.0}%", (ratio * 100.0).trunc()));
+        let show_indeterminate = fraction.is_none() && transfer.is_active();
+        let metrics = Self::transfer_metrics_summary(transfer, locale);
+        let error_caption = Self::transfer_error_caption(theme, transfer, locale);
+
+        let card = column()
+            .px(px(14.))
+            .py(px(11.))
+            .gap(px(8.))
+            .rounded(px(14.))
+            .bg(theme.inset())
+            .border_1()
+            .border_color(theme.border())
+            .child(
+                row()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(10.))
+                            .child(theme.icon_tile(symbol, tone, 30.))
+                            .child(
+                                theme
+                                    .label(display_name, 14.)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .flex_shrink_0()
+                            .when_some(percent, |el, pct| {
+                                el.child(
+                                    theme
+                                        .label(pct, 13.)
+                                        .font_family(FONT)
+                                        .text_color(tone.text(theme)),
+                                )
+                            })
+                            .child(Self::dock_transfer_actions(transfer, dock.extra_count, cx)),
+                    ),
+            )
+            .when_some(fraction, |col, ratio| {
+                col.child(theme.progress(ratio, tone))
+            })
+            .when(show_indeterminate, |col| {
+                col.child(theme.indeterminate_progress(tone, cx.reduce_motion()))
+            })
+            .child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(Self::transfer_status_and_route(theme, transfer, locale))
+                    .when(!metrics.is_empty(), |el| el.child(theme.caption(metrics))),
+            )
+            .when_some(error_caption, gpui::ParentElement::child);
+
+        column()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(theme.border())
+            .px(px(16.))
+            .py(px(10.))
+            .child(card)
+    }
+
+    fn dock_transfer_actions(
+        transfer: &ReceiveTransfer,
+        extra_count: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let op_id = transfer.operation_id.clone();
+        let mut actions = row().gap(px(4.)).flex_shrink_0();
+
+        if transfer.state == ReceiveTransferState::Completed {
+            let target = transfer.reveal_target().to_owned();
+            actions = actions.child(
+                Button::new("dock-open-folder", locale.text(Text::OpenFolder))
+                    .icon(Icon::Folder)
+                    .style(ButtonStyle::Secondary)
+                    .compact()
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.reveal_received_path(&target, cx);
+                    })),
+            );
+        }
+        if transfer.can_pause {
+            let pause_id = op_id.clone();
+            actions = actions.child(
+                Button::new("dock-pause", "")
+                    .icon(Icon::Pause)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .tooltip(locale.text(Text::PauseTransfer))
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.pause_native_receive(&pause_id, cx);
+                    })),
+            );
+        } else if transfer.state == ReceiveTransferState::Pausing {
+            actions = actions.child(
+                Button::new("dock-pausing", "")
+                    .icon(Icon::Pause)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .disabled(true)
+                    .tooltip(locale.text(Text::Pausing)),
+            );
+        }
+        if transfer.can_resume {
+            let resume_id = op_id.clone();
+            let label = if transfer.state == ReceiveTransferState::Paused {
+                Text::Resume
+            } else {
+                Text::Retry
+            };
+            actions = actions.child(
+                Button::new("dock-resume", locale.text(label))
+                    .icon(Icon::Play)
+                    .style(if transfer.state == ReceiveTransferState::Paused {
+                        ButtonStyle::Secondary
+                    } else {
+                        ButtonStyle::Primary
+                    })
+                    .compact()
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.resume_native_receive(&resume_id, cx);
+                    })),
+            );
+        } else if transfer.can_redownload {
+            let redl_id = op_id.clone();
+            actions = actions.child(
+                Button::new("dock-redownload", locale.text(Text::Redownload))
+                    .icon(Icon::Refresh)
+                    .style(ButtonStyle::Secondary)
+                    .compact()
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.redownload_native_receive(&redl_id, cx);
+                    })),
+            );
+        }
+        if extra_count > 0 {
+            actions = actions.child(
+                Self::button(
+                    "dock-more-transfers",
+                    locale.more_transfers_badge(extra_count),
+                    Icon::Activity,
+                    ButtonStyle::Ghost,
+                    Action::Navigate(Page::Transfers),
+                    cx,
+                )
+                .compact(),
+            );
+        } else {
+            actions = actions.child(
+                Self::button(
+                    "dock-view-transfers",
+                    "",
+                    Icon::Activity,
+                    ButtonStyle::Ghost,
+                    Action::Navigate(Page::Transfers),
+                    cx,
+                )
+                .compact()
+                .tooltip(locale.text(Text::ViewTransfers)),
+            );
+        }
+        if !transfer.is_active() {
+            let dismiss_id = op_id;
+            actions = actions.child(
+                Button::new("dock-hide", "")
+                    .icon(Icon::Close)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .tooltip(locale.text(Text::HideTransferSummary))
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.receive_ui.dismiss_dock_transfer(&dismiss_id);
+                        cx.notify();
+                    })),
+            );
+        }
+        actions
+    }
+}

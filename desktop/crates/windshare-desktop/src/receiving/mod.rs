@@ -1,99 +1,142 @@
 mod actions;
 mod browser;
+mod browser_rows;
 mod preview;
 mod preview_controller;
 mod preview_model;
 mod preview_view;
 mod single_file;
 mod state;
+mod transfer_dock;
 
 pub use state::{ReceiveUiState, content_path_text, file_icon_for_name, short_folder_name};
 
 use crate::{
     desktop::Desktop,
-    layout::{FlowLayout, RECEIVE_STAGE_HEIGHT},
+    layout::{FlowLayout, MAX_PAGE_WIDTH, page_gutter},
     live::Runtime,
     localization::{Text, language},
-    model::Action,
-    motion::{SpiritMood, reassurance, scaled_spirit},
+    model::{Action, Page, SettingsSection},
+    motion::{SpiritMood, scaled_spirit},
+    preferences::{ReceiveConnectivityPreference, ReceiveConnectivitySettings},
 };
-use gpui::{Context, Div, FontWeight, div, prelude::*, px};
+use gpui::{Animation, AnimationExt, Context, Div, Window, div, ease_out_quint, prelude::*, px};
+use std::time::Duration;
 use windshare_host::{Model, ReceiveSession, ReceiveSessionState, ReceiveTransfer};
-use windshare_ui::{ButtonStyle, Icon, Theme, Tone, column, row};
+use windshare_ui::{ButtonStyle, COMPACT_WIDTH, Icon, Theme, Tone, column, icon, row};
+
+const LINK_BAR_MAX_WIDTH: f32 = 680.;
+const SINGLE_FILE_CARD_MAX_WIDTH: f32 = 760.;
+const TERMINAL_CARD_MAX_WIDTH: f32 = 540.;
+const RECEIVE_TITLE_HEIGHT: f32 = 36.;
 
 impl Desktop {
-    pub fn receiving_page(&self, theme: Theme, layout: FlowLayout, cx: &Context<Self>) -> Div {
-        let locale = language(cx);
+    pub fn receive_workspace_page(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let theme = Theme::current(window, cx);
+        let compact = window.viewport_size().width < px(COMPACT_WIDTH);
+        let layout = FlowLayout::for_window(window);
+        let gutter = px(page_gutter(compact));
+        let notices = self.workspace_notices(theme, self.workspace_rendered_config_failure(cx), cx);
+
+        if let Some((model, session)) = self.active_native_explorer_session(cx) {
+            return column()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .px(gutter)
+                .pt(px(if compact { 12. } else { 18. }))
+                .pb(px(if compact { 16. } else { 20. }))
+                .child(
+                    column()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .max_w(px(MAX_PAGE_WIDTH))
+                        .gap(px(12.))
+                        .children(notices)
+                        .child(
+                            theme
+                                .card()
+                                .flex_1()
+                                .min_h_0()
+                                .rounded(px(22.))
+                                .overflow_hidden()
+                                .child(self.native_explorer_view(theme, model, session, cx)),
+                        ),
+                );
+        }
+
         let content = if self.runtime.is_preview() {
             self.preview_receiving_content(theme, layout, cx)
         } else {
             self.native_receiving_content(theme, layout, cx)
         };
-        column()
-            .gap(px(22.))
-            .child(
-                theme
-                    .card()
-                    .rounded(px(24.))
-                    .p(px(layout.panel_padding()))
-                    .child(
-                        column()
-                            .min_h(px(RECEIVE_STAGE_HEIGHT))
-                            .justify_center()
-                            .child(content),
-                    ),
-            )
-            .child(
-                row()
-                    .justify_center()
-                    .flex_wrap()
-                    .gap(px(24.))
-                    .child(reassurance(
-                        theme,
-                        Icon::Shield,
-                        locale.text(Text::PrivateFiles),
-                    ))
-                    .child(reassurance(
-                        theme,
-                        Icon::Download,
-                        locale.text(Text::InspectBeforeReceive),
-                    )),
-            )
+        let animated = content.with_animation(
+            ("page-enter", Page::Receive as usize),
+            Animation::new(Duration::from_millis(if cx.reduce_motion() {
+                1
+            } else {
+                260
+            }))
+            .with_easing(ease_out_quint()),
+            gpui::Styled::opacity,
+        );
+
+        column().flex_1().min_h_0().child(
+            column()
+                .id(("page-scroll", Page::Receive as usize))
+                .overflow_y_scroll()
+                .items_center()
+                .flex_1()
+                .min_h_0()
+                .px(gutter)
+                .pt(px(layout.page_top()))
+                .pb(px(32.))
+                .child(
+                    column()
+                        .w_full()
+                        .max_w(px(MAX_PAGE_WIDTH))
+                        .flex_1()
+                        .justify_center()
+                        .gap(px(20.))
+                        .children(notices)
+                        .child(animated),
+                ),
+        )
     }
 
-    pub(super) fn receive_link_hero(theme: Theme, cx: &Context<Self>) -> Div {
-        let locale = language(cx);
-        row()
-            .gap(px(20.))
-            .justify_between()
-            .child(
-                column()
-                    .gap(px(12.))
-                    .flex_1()
-                    .child(
-                        theme
-                            .heading(locale.text(Text::StartWithLink), 27.)
-                            .line_height(px(36.)),
-                    )
-                    .child(
-                        theme
-                            .label(locale.text(Text::PasteLinkDetail), 16.)
-                            .line_height(px(26.))
-                            .text_color(theme.muted_text()),
-                    ),
-            )
-            .child(scaled_spirit(
-                "receive-link-spirit",
-                SpiritMood::Idle,
-                Tone::Lavender,
-                0.58,
-                cx.reduce_motion(),
-            ))
+    fn active_native_explorer_session<'a>(
+        &'a self,
+        cx: &'a Context<Self>,
+    ) -> Option<(&'a Model, &'a ReceiveSession)> {
+        let Runtime::Native(session_runtime) = &self.runtime else {
+            return None;
+        };
+        let model = session_runtime.model(cx);
+        let session = model.receive_session.as_ref()?;
+        if session.single_file.is_some() {
+            return None;
+        }
+        let browsing = match session.state {
+            ReceiveSessionState::Connected => session.root_loaded || session.page_error.is_some(),
+            ReceiveSessionState::Reconnecting => true,
+            ReceiveSessionState::Stopped => !session.entries.is_empty(),
+            ReceiveSessionState::NeedsKey
+            | ReceiveSessionState::Connecting
+            | ReceiveSessionState::Failed => false,
+        };
+        browsing.then_some((model.as_ref(), session))
     }
 
-    pub(super) fn receive_link_input_row(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn receive_link_action_row(
+        &self,
+        include_submit: bool,
+        submit_disabled: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
         row()
+            .w_full()
             .gap(px(10.))
             .child(div().flex_1().min_w_0().child(self.link_input.clone()))
             .child(
@@ -107,6 +150,21 @@ impl Desktop {
                 )
                 .large(),
             )
+            .when(include_submit, |el| {
+                el.child(
+                    Self::button(
+                        "open-link",
+                        locale.text(Text::OpenShare),
+                        Icon::Arrow,
+                        ButtonStyle::Tinted(Tone::Lavender),
+                        Action::OpenPreview,
+                        cx,
+                    )
+                    .large()
+                    .disabled(submit_disabled)
+                    .focus_handle(&self.primary_focus),
+                )
+            })
     }
 
     fn native_receiving_content(
@@ -120,18 +178,18 @@ impl Desktop {
         };
         let model = session_runtime.model(cx);
         let Some(receive_session) = model.receive_session.as_ref() else {
-            return self.native_link_entry(theme, model, false, cx);
+            return self.native_link_entry(theme, model, false, layout, cx);
         };
         match receive_session.state {
-            ReceiveSessionState::NeedsKey => self.native_link_entry(theme, model, true, cx),
+            ReceiveSessionState::NeedsKey => self.native_link_entry(theme, model, true, layout, cx),
             ReceiveSessionState::Connecting => self.native_connecting_view(theme, layout, cx),
             ReceiveSessionState::Failed => {
-                Self::native_session_terminal_view(theme, receive_session, false, cx)
+                Self::native_session_terminal_view(theme, receive_session, false, layout, cx)
             }
             ReceiveSessionState::Stopped
                 if receive_session.entries.is_empty() && receive_session.single_file.is_none() =>
             {
-                Self::native_session_terminal_view(theme, receive_session, true, cx)
+                Self::native_session_terminal_view(theme, receive_session, true, layout, cx)
             }
             ReceiveSessionState::Connected
                 if !receive_session.root_loaded && receive_session.page_error.is_none() =>
@@ -144,7 +202,22 @@ impl Desktop {
                 || self.native_explorer_view(theme, model, receive_session, cx),
                 |single| {
                     let inline = self.find_inline_single_file_transfer(model, receive_session);
-                    self.native_single_file_view(theme, model, receive_session, single, inline, cx)
+                    theme
+                        .card()
+                        .w_full()
+                        .max_w(px(SINGLE_FILE_CARD_MAX_WIDTH))
+                        .mx_auto()
+                        .rounded(px(22.))
+                        .p(px(layout.panel_padding()))
+                        .child(self.native_single_file_view(
+                            theme,
+                            model,
+                            receive_session,
+                            single,
+                            inline,
+                            layout,
+                            cx,
+                        ))
                 },
             ),
         }
@@ -211,6 +284,7 @@ impl Desktop {
         theme: Theme,
         model: &Model,
         needs_key: bool,
+        layout: FlowLayout,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
@@ -218,35 +292,82 @@ impl Desktop {
             .receive_open_error
             .as_ref()
             .map(|failure| locale.receive_open_error(failure));
-        let disabled = model.receive_open_pending || self.runtime.selection_disabled(cx);
+        let link_empty = self.link_input.read(cx).value().trim().is_empty();
+        let key_empty = needs_key && self.receive_ui.key_input.read(cx).value().trim().is_empty();
+        let disabled = model.receive_open_pending
+            || self.runtime.selection_disabled(cx)
+            || link_empty
+            || key_empty;
+        let pending_resume_count = model
+            .receives
+            .iter()
+            .filter(|transfer| transfer.needs_link && !transfer.is_active())
+            .count();
+        let connectivity = cx.global::<ReceiveConnectivitySettings>().choice;
 
         column()
-            .gap(px(24.))
             .w_full()
-            .max_w(px(700.))
-            .mx_auto()
-            .child(Self::receive_link_hero(theme, cx))
+            .items_center()
+            .child(scaled_spirit(
+                "receive-link-spirit",
+                SpiritMood::Idle,
+                Tone::Lavender,
+                layout.scene_scale(),
+                cx.reduce_motion(),
+            ))
+            .child(
+                theme
+                    .heading(locale.text(Text::StartWithLink), 26.)
+                    .line_height(px(RECEIVE_TITLE_HEIGHT))
+                    .mb(px(24.)),
+            )
             .child(
                 column()
-                    .gap(px(14.))
-                    .child(
-                        theme
-                            .label(locale.text(Text::ShareLink), 16.)
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(self.receive_link_input_row(cx))
+                    .w_full()
+                    .max_w(px(LINK_BAR_MAX_WIDTH))
+                    .gap(px(12.))
+                    .child(self.receive_link_action_row(!needs_key, disabled, cx))
                     .when(needs_key, |col| {
                         col.child(
                             column()
                                 .gap(px(8.))
                                 .pt(px(4.))
+                                .child(theme.caption(locale.text(Text::DecryptionKeyPrompt)))
                                 .child(
-                                    theme
-                                        .label(locale.text(Text::DecryptionKey), 15.)
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(self.receive_ui.key_input.clone())
-                                .child(theme.caption(locale.text(Text::DecryptionKeyPrompt))),
+                                    row()
+                                        .w_full()
+                                        .gap(px(10.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(self.receive_ui.key_input.clone()),
+                                        )
+                                        .child(
+                                            Self::button(
+                                                "paste-key",
+                                                locale.text(Text::Paste),
+                                                Icon::Copy,
+                                                ButtonStyle::Secondary,
+                                                Action::PasteKey,
+                                                cx,
+                                            )
+                                            .large(),
+                                        )
+                                        .child(
+                                            Self::button(
+                                                "open-link",
+                                                locale.text(Text::OpenShare),
+                                                Icon::Arrow,
+                                                ButtonStyle::Tinted(Tone::Lavender),
+                                                Action::OpenPreview,
+                                                cx,
+                                            )
+                                            .large()
+                                            .disabled(disabled)
+                                            .focus_handle(&self.primary_focus),
+                                        ),
+                                ),
                         )
                     })
                     .when_some(error_text, |col, message| {
@@ -256,28 +377,80 @@ impl Desktop {
                                 .line_height(px(22.))
                                 .text_color(Tone::Rose.text(theme)),
                         )
-                    })
-                    .child(
+                    }),
+            )
+            .when_some(
+                Self::receive_entry_context_hints(theme, pending_resume_count, connectivity, cx),
+                gpui::ParentElement::child,
+            )
+    }
+
+    fn receive_entry_context_hints(
+        theme: Theme,
+        pending_resume_count: usize,
+        connectivity: ReceiveConnectivityPreference,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let non_default_mode = match connectivity {
+            ReceiveConnectivityPreference::Auto => None,
+            ReceiveConnectivityPreference::P2pOnly => Some(Text::ReceiveConnectionP2pOnly),
+            ReceiveConnectivityPreference::RelayOnly => Some(Text::ReceiveConnectionRelayOnly),
+        };
+        if pending_resume_count == 0 && non_default_mode.is_none() {
+            return None;
+        }
+        let locale = language(cx);
+        Some(
+            row()
+                .flex_wrap()
+                .justify_center()
+                .gap(px(10.))
+                .pt(px(20.))
+                .when_some(non_default_mode, |el, mode_text| {
+                    el.child(
                         Self::button(
-                            "open-link",
-                            locale.text(Text::OpenShare),
-                            Icon::Arrow,
-                            ButtonStyle::Tinted(Tone::Lavender),
-                            Action::OpenPreview,
+                            "receive-connectivity-hint",
+                            locale.text(mode_text),
+                            Icon::Sliders,
+                            ButtonStyle::Quiet,
+                            Action::SettingsSection(SettingsSection::Network),
                             cx,
                         )
-                        .large()
-                        .disabled(disabled)
-                        .focus_handle(&self.primary_focus),
-                    ),
-            )
+                        .compact(),
+                    )
+                })
+                .when(pending_resume_count > 0, |el| {
+                    el.child(
+                        row()
+                            .gap(px(8.))
+                            .pl(px(12.))
+                            .pr(px(4.))
+                            .py(px(2.))
+                            .rounded(px(10.))
+                            .bg(theme.inset())
+                            .child(icon(Icon::Activity, 15.).text_color(Tone::Lavender.text(theme)))
+                            .child(theme.caption(locale.pending_resume_hint(pending_resume_count)))
+                            .child(
+                                Self::button(
+                                    "entry-view-transfers",
+                                    locale.text(Text::ViewTransfers),
+                                    Icon::Arrow,
+                                    ButtonStyle::Quiet,
+                                    Action::Navigate(Page::Transfers),
+                                    cx,
+                                )
+                                .compact(),
+                            ),
+                    )
+                }),
+        )
     }
 
     fn native_connecting_view(&self, theme: Theme, layout: FlowLayout, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         column()
             .items_center()
-            .gap(px(20.))
+            .gap(px(18.))
             .child(scaled_spirit(
                 "receive-connecting-spirit",
                 SpiritMood::Receiving,
@@ -309,6 +482,7 @@ impl Desktop {
         theme: Theme,
         session: &ReceiveSession,
         stopped: bool,
+        layout: FlowLayout,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
@@ -326,10 +500,15 @@ impl Desktop {
                 .map_or_else(String::new, |error| locale.failure_message(error))
         };
 
-        column()
+        theme
+            .card()
+            .w_full()
+            .max_w(px(TERMINAL_CARD_MAX_WIDTH))
+            .mx_auto()
+            .rounded(px(22.))
+            .p(px(layout.panel_padding()))
             .items_center()
             .gap(px(16.))
-            .py(px(16.))
             .child(theme.icon_tile(Icon::Alert, tone, 56.))
             .child(theme.heading(locale.text(title), 24.))
             .when(!detail.is_empty(), |col| {
@@ -338,7 +517,7 @@ impl Desktop {
                         .label(detail, 15.)
                         .text_color(theme.muted_text())
                         .text_center()
-                        .max_w(px(520.)),
+                        .max_w(px(460.)),
                 )
             })
             .child(

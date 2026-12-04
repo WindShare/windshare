@@ -358,9 +358,21 @@ impl Desktop {
             let viewing_inline = self.page == Page::Receive
                 && self.receive_ui.inline_transfer_op.as_deref()
                     == Some(transfer.operation_id.as_str());
+            let viewing_receive_dock = self.page == Page::Receive
+                && self.overlays.is_empty()
+                && current.receive_session.as_ref().is_some_and(|session| {
+                    session.single_file.is_none()
+                        && !session.share_instance.is_empty()
+                        && session.share_instance == transfer.share_instance
+                        && !transfer.retained
+                        && !self
+                            .receive_ui
+                            .is_dock_transfer_dismissed(&transfer.operation_id)
+                });
+            let handled_in_page = viewing_inline || viewing_receive_dock;
             if transfer.state == windshare_host::ReceiveTransferState::Completed {
                 self.last_completed_receive_path = Some(transfer.reveal_target().to_owned());
-                if self.page != Page::Transfers && !viewing_inline {
+                if self.page != Page::Transfers && !handled_in_page {
                     self.notify_with_action(
                         Text::DownloadCompletedToast,
                         Some((
@@ -376,7 +388,7 @@ impl Desktop {
                 windshare_host::ReceiveTransferState::Failed
                     | windshare_host::ReceiveTransferState::Partial
             ) && self.page != Page::Transfers
-                && !viewing_inline
+                && !handled_in_page
             {
                 let message = if transfer.state == windshare_host::ReceiveTransferState::Partial {
                     Text::DownloadPartialToast

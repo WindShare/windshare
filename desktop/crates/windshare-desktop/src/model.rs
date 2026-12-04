@@ -145,6 +145,7 @@ pub enum Action {
     DemoLink,
     OpenPreview,
     PasteLink,
+    PasteKey,
     SavePreview,
     ResetReceive,
     Detail(usize),

@@ -17,12 +17,27 @@ use windshare_ui::Icon;
 impl Desktop {
     pub fn open_native_receive_link(&self, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.link_input.read(cx).value().trim().to_owned();
+        if url.is_empty() {
+            let focus = self.link_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            return;
+        }
         let key_value = self.receive_ui.key_input.read(cx).value().trim().to_owned();
         let separate_key = (!key_value.is_empty()).then_some(key_value);
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         let Runtime::Native(session) = &self.runtime else {
             return;
         };
+        let needs_key = session
+            .model(cx)
+            .receive_session
+            .as_ref()
+            .is_some_and(|s| s.state == ReceiveSessionState::NeedsKey);
+        if needs_key && separate_key.is_none() {
+            let focus = self.receive_ui.key_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            return;
+        }
         let host = session.host.clone();
         host.update(cx, |store, cx| {
             store.receive_open(
@@ -35,6 +50,27 @@ impl Desktop {
             );
         });
         self.focus_task(window, cx);
+    }
+
+    pub fn on_receive_link_edited(&self, cx: &mut Context<Self>) {
+        self.clear_native_receive_open_error(cx);
+        if !self.receive_ui.key_input.read(cx).value().is_empty() {
+            self.receive_ui
+                .key_input
+                .update(cx, |input, cx| input.set_value("", cx));
+        }
+        if let Runtime::Native(session) = &self.runtime
+            && session
+                .model(cx)
+                .receive_session
+                .as_ref()
+                .is_some_and(|s| s.state == ReceiveSessionState::NeedsKey)
+        {
+            let host = session.host.clone();
+            host.update(cx, |store, cx| {
+                store.receive_close_session(cx);
+            });
+        }
     }
 
     pub fn reset_native_receive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -292,15 +328,7 @@ impl Desktop {
         if inline {
             self.receive_ui.inline_transfer_op = Some(operation_id.to_owned());
         } else {
-            self.notify_with_action(
-                Text::DownloadStartedToast,
-                Some((
-                    Text::ViewTransfers,
-                    Icon::Activity,
-                    Action::Navigate(Page::Transfers),
-                )),
-                cx,
-            );
+            self.receive_ui.undismiss_dock_transfer(operation_id);
         }
         cx.notify();
     }
@@ -340,15 +368,18 @@ impl Desktop {
             if inline {
                 self.receive_ui.inline_transfer_op = Some(op_id.clone());
             } else {
-                self.notify_with_action(
-                    Text::DownloadStartedToast,
-                    Some((
-                        Text::ViewTransfers,
-                        Icon::Activity,
-                        Action::Navigate(Page::Transfers),
-                    )),
-                    cx,
-                );
+                self.receive_ui.undismiss_dock_transfer(op_id);
+                if self.page != Page::Receive {
+                    self.notify_with_action(
+                        Text::DownloadStartedToast,
+                        Some((
+                            Text::ViewTransfers,
+                            Icon::Activity,
+                            Action::Navigate(Page::Transfers),
+                        )),
+                        cx,
+                    );
+                }
             }
             cx.notify();
         }

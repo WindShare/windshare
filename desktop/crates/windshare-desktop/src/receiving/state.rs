@@ -1,7 +1,10 @@
 use super::preview_controller::{ActiveReceivePreview, drop_preview_image};
 use crate::localization::{Language, Text};
 use gpui::{App, AppContext, Context, Entity, Window};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 use windshare_host::{
     Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection,
     ReceiveTransferKind, ReceiveTransferState,
@@ -328,6 +331,7 @@ pub struct ReceiveUiState {
     session_id: String,
     selection: SelectionState,
     entry_transfers: HashMap<String, EntryTransferTrack>,
+    dismissed_dock_ops: HashSet<String>,
     pub inline_transfer_op: Option<String>,
     pub active_preview: Option<ActiveReceivePreview>,
     preview_generation: u64,
@@ -340,12 +344,14 @@ impl ReceiveUiState {
             Input::new(locale.text(Text::DecryptionKey), cx)
                 .placeholder(locale.text(Text::DecryptionKeyPlaceholder))
                 .accent(Tone::Lavender)
+                .password()
         });
         Self {
             key_input,
             session_id: String::new(),
             selection: SelectionState::default(),
             entry_transfers: HashMap::new(),
+            dismissed_dock_ops: HashSet::new(),
             inline_transfer_op: None,
             active_preview: None,
             preview_generation: 0,
@@ -403,11 +409,24 @@ impl ReceiveUiState {
             self.session_id.push_str(next);
             self.selection.clear();
             self.entry_transfers.clear();
+            self.dismissed_dock_ops.clear();
             self.inline_transfer_op = None;
             self.auto_preview_attempted = None;
             return true;
         }
         false
+    }
+
+    pub fn dismiss_dock_transfer(&mut self, operation_id: &str) {
+        self.dismissed_dock_ops.insert(operation_id.to_owned());
+    }
+
+    pub fn undismiss_dock_transfer(&mut self, operation_id: &str) {
+        self.dismissed_dock_ops.remove(operation_id);
+    }
+
+    pub fn is_dock_transfer_dismissed(&self, operation_id: &str) -> bool {
+        self.dismissed_dock_ops.contains(operation_id)
     }
 
     pub fn clear_selection(&mut self) {

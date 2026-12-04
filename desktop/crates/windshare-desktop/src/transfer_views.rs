@@ -93,6 +93,7 @@ impl Desktop {
             && (transfer.is_active()
                 || transfer.state == ReceiveTransferState::Completed
                 || transfer.state == ReceiveTransferState::Paused);
+        let show_indeterminate = fraction.is_none() && transfer.is_active();
         let metrics = Self::transfer_metrics_summary(transfer, locale);
         let expanded = self.expanded_transfer_id.as_deref() == Some(transfer.operation_id.as_str());
 
@@ -130,6 +131,9 @@ impl Desktop {
                         col.when_some(fraction, |inner, ratio| {
                             inner.child(theme.progress(ratio, tone))
                         })
+                    })
+                    .when(show_indeterminate, |col| {
+                        col.child(theme.indeterminate_progress(tone, cx.reduce_motion()))
                     })
                     .child(
                         row()
@@ -639,7 +643,7 @@ fn native_transfer_icon(transfer: &ReceiveTransfer) -> (Icon, Tone) {
     let tone = match transfer.state {
         ReceiveTransferState::Completed => Tone::Mint,
         ReceiveTransferState::Failed => Tone::Rose,
-        ReceiveTransferState::Partial => Tone::Peach,
+        ReceiveTransferState::Partial | ReceiveTransferState::Reconnecting => Tone::Peach,
         ReceiveTransferState::Paused | ReceiveTransferState::Cancelled => Tone::Neutral,
         _ if transfer.external_running => Tone::Neutral,
         _ => Tone::Lavender,

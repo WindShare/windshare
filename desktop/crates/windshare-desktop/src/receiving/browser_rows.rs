@@ -1,0 +1,329 @@
+use super::{
+    browser::{ACTION_BUTTON_GAP, ExplorerScope, ICON_ACTION_WIDTH, SIZE_COLUMN_WIDTH},
+    preview_model::can_preview_entry,
+    state::{EntrySelectionState, EntryTransferBadge, file_icon_for_name},
+};
+use crate::{
+    desktop::Desktop,
+    localization::{Language, Text, language},
+};
+use gpui::{Div, FontWeight, Role, div, prelude::*, px};
+use windshare_host::{ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveTransferKind};
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
+
+impl Desktop {
+    pub(super) fn checkbox_box(theme: Theme, state: EntrySelectionState) -> Div {
+        let active = state != EntrySelectionState::Unselected;
+        let accent = Tone::Lavender.accent(theme);
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(20.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if active {
+                accent
+            } else {
+                Tone::Neutral.accent(theme)
+            })
+            .bg(if active { accent } else { theme.surface() })
+            .when(state == EntrySelectionState::Selected, |el| {
+                el.child(icon(Icon::Check, 13.).text_color(theme.surface()))
+            })
+            .when(state == EntrySelectionState::Mixed, |el| {
+                el.child(
+                    div()
+                        .w(px(10.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(theme.surface()),
+                )
+            })
+    }
+
+    pub(super) fn explorer_entry_list(
+        &self,
+        theme: Theme,
+        scope: &ExplorerScope<'_>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let session = scope.session;
+        if session.entries.is_empty() {
+            let label = if session.loading_page {
+                locale.loading_named_folder(&session.loading_directory_name)
+            } else {
+                locale.text(Text::EmptyFolder).to_owned()
+            };
+            return column()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .py(px(40.))
+                .child(theme.icon_tile(Icon::Folder, Tone::Neutral, 48.))
+                .child(theme.caption(label))
+                .when(session.loading_page, |col| {
+                    col.child(
+                        div().w(px(180.)).child(
+                            theme.indeterminate_progress(Tone::Lavender, cx.reduce_motion()),
+                        ),
+                    )
+                });
+        }
+
+        let scroll_id = gpui::SharedString::from(format!(
+            "rx-list:{}:{}:{}",
+            session.session_id, session.current_directory, session.page_index
+        ));
+        column().flex_1().min_h_0().child(
+            column()
+                .id(scroll_id)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(10.))
+                .py(px(8.))
+                .gap(px(2.))
+                .when(session.loading_page, |el| el.opacity(0.6))
+                .children(
+                    session.entries.iter().enumerate().map(|(index, entry)| {
+                        self.explorer_entry_row(theme, scope, index, entry, cx)
+                    }),
+                )
+                .when(session.omitted_count > 0, |col| {
+                    col.child(
+                        div().px(px(10.)).pt(px(10.)).pb(px(4.)).child(
+                            theme.caption(locale.omitted_entries_note(session.omitted_count)),
+                        ),
+                    )
+                }),
+        )
+    }
+
+    fn explorer_entry_row(
+        &self,
+        theme: Theme,
+        scope: &ExplorerScope<'_>,
+        index: usize,
+        entry: &ReceiveEntry,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let session = scope.session;
+        let model = scope.model;
+        let ancestry = scope.ancestry;
+        let is_dir = entry.kind == ReceiveEntryKind::Directory;
+        let selection_state = self.receive_ui.entry_selection_state(entry, ancestry);
+        let highlighted = selection_state != EntrySelectionState::Unselected;
+        let (symbol, tone) = if is_dir {
+            (Icon::Folder, Tone::Peach)
+        } else {
+            file_icon_for_name(&entry.name)
+        };
+        let display_name = Language::safe_display_name(&entry.name);
+        let size_label = entry.size.map(Language::format_bytes);
+        let transfer_badge = self
+            .receive_ui
+            .entry_transfer_badge(model, &entry.canonical_path);
+        let entry_downloading = transfer_badge == Some(EntryTransferBadge::Downloading);
+        let row_badge = transfer_badge.map(|badge| match badge {
+            EntryTransferBadge::Downloading => (Text::DownloadingBadge, Tone::Lavender),
+            EntryTransferBadge::Downloaded => (Text::DownloadedBadge, Tone::Mint),
+        });
+
+        let toggle_entry = entry.clone();
+        let toggle_ancestry = ancestry.to_vec();
+        let checkbox = div()
+            .id(("rx-check", index))
+            .role(Role::CheckBox)
+            .aria_label(display_name.clone())
+            .aria_selected(selection_state == EntrySelectionState::Selected)
+            .flex_shrink_0()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.receive_ui
+                    .toggle_entry(&toggle_entry, &toggle_ancestry);
+                cx.notify();
+            }))
+            .child(Self::checkbox_box(theme, selection_state));
+
+        let session_id_open = session.session_id.clone();
+        let dir_id = entry.node_id.clone();
+        let dir_name = entry.name.clone();
+        let previewable = can_preview_entry(entry) && session.can_download();
+        let selecting = !self.receive_ui.selection_summary().is_empty();
+        let preview_session_row = session.session_id.clone();
+        let preview_entry_row = entry.clone();
+        let file_toggle_entry = entry.clone();
+        let file_toggle_ancestry = ancestry.to_vec();
+        let middle = row()
+            .id(("rx-entry", index))
+            .flex_1()
+            .min_w_0()
+            .gap(px(12.))
+            .py(px(2.))
+            .when(is_dir && !session.loading_page, |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.browse_native_directory(
+                            session_id_open.clone(),
+                            dir_id.clone(),
+                            dir_name.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+            })
+            .when(!is_dir && previewable && !selecting, |el| {
+                // When no batch selection is active, clicking a previewable file
+                // opens its lightbox directly; once selection starts, clicking any
+                // file row toggles selection so batch picking never triggers modals.
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_receive_preview_lightbox(
+                            preview_session_row.clone(),
+                            &preview_entry_row,
+                            window,
+                            cx,
+                        );
+                    }))
+            })
+            .when(!is_dir && (!previewable || selecting), |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.receive_ui
+                            .toggle_entry(&file_toggle_entry, &file_toggle_ancestry);
+                        cx.notify();
+                    }))
+            })
+            .child(theme.icon_tile(symbol, tone, 34.))
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(
+                        theme
+                            .label(display_name, 15.)
+                            .font_weight(if is_dir {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .when(is_dir, |el| {
+                        el.child(icon(Icon::Chevron, 14.).text_color(theme.muted_text()))
+                    }),
+            )
+            .when_some(row_badge, |el, (label, badge_tone)| {
+                el.child(theme.badge(locale.text(label), badge_tone))
+            })
+            .child(
+                div()
+                    .w(px(SIZE_COLUMN_WIDTH))
+                    .flex()
+                    .justify_end()
+                    .flex_shrink_0()
+                    .when_some(size_label, |el, size| el.child(theme.caption(size))),
+            );
+
+        let preview_session_btn = session.session_id.clone();
+        let preview_entry_btn = entry.clone();
+        let actions = row()
+            .gap(px(ACTION_BUTTON_GAP))
+            .justify_end()
+            .flex_shrink_0()
+            .when(previewable, |el| {
+                el.child(
+                    Button::new(("rx-preview", index), "")
+                        .icon(Icon::Eye)
+                        .style(ButtonStyle::Ghost)
+                        .compact()
+                        .tooltip(locale.text(Text::Preview))
+                        .on_press(cx.listener(move |this, (), window, cx| {
+                            this.open_receive_preview_lightbox(
+                                preview_session_btn.clone(),
+                                &preview_entry_btn,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .when(!previewable && scope.has_previewable_entry, |el| {
+                el.child(div().w(px(ICON_ACTION_WIDTH)).flex_shrink_0())
+            })
+            .child(Self::explorer_entry_quick_download(
+                session,
+                index,
+                entry,
+                entry_downloading,
+                cx,
+            ));
+
+        row()
+            .gap(px(12.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(10.))
+            .when(highlighted, |el| {
+                el.bg(Tone::Lavender.surface(theme))
+                    .hover(move |style| style.bg(Tone::Lavender.surface(theme)))
+            })
+            .when(!highlighted, |el| {
+                el.hover(move |style| style.bg(theme.inset()))
+            })
+            .child(checkbox)
+            .child(middle)
+            .child(actions)
+    }
+
+    fn explorer_entry_quick_download(
+        session: &ReceiveSession,
+        index: usize,
+        entry: &ReceiveEntry,
+        entry_downloading: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let locale = language(cx);
+        let is_dir = entry.kind == ReceiveEntryKind::Directory;
+        let session_id = session.session_id.clone();
+        let quick_path = entry.canonical_path.clone();
+        let quick_name = entry.name.clone();
+        let quick_kind = if is_dir {
+            ReceiveTransferKind::Directory
+        } else {
+            ReceiveTransferKind::File
+        };
+        let quick_tip = if entry_downloading {
+            Text::DownloadingBadge
+        } else if is_dir {
+            Text::DownloadThisFolder
+        } else {
+            Text::DownloadFile
+        };
+        let can_download = session.can_download() && !entry_downloading;
+
+        Button::new(("rx-quick-dl", index), "")
+            .icon(Icon::Download)
+            .style(ButtonStyle::Ghost)
+            .compact()
+            .disabled(!can_download)
+            .tooltip(locale.text(quick_tip))
+            .on_press(cx.listener(move |this, (), _, cx| {
+                this.start_entry_quick_download(
+                    session_id.clone(),
+                    quick_path.clone(),
+                    quick_name.clone(),
+                    quick_kind,
+                    cx,
+                );
+            }))
+    }
+}

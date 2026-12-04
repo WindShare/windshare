@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     desktop::Desktop,
+    layout::FlowLayout,
     live::Runtime,
     localization::{Language, Text, language},
     overlays::{OVERLAY_MARGIN, OVERLAY_PADDING},
@@ -17,9 +18,11 @@ use windshare_host::{
 };
 use windshare_ui::{Button, ButtonStyle, Icon, MONO_FONT, Theme, Tone, column, icon, row};
 
-const INLINE_IMAGE_MAX_W: f32 = 560.;
-const INLINE_IMAGE_MAX_H: f32 = 250.;
-const INLINE_TEXT_MAX_H: f32 = 240.;
+const INLINE_IMAGE_MAX_W: f32 = 620.;
+const INLINE_IMAGE_MAX_H_ROOMY: f32 = 340.;
+const INLINE_IMAGE_MAX_H_COMPACT: f32 = 250.;
+const INLINE_TEXT_MAX_H_ROOMY: f32 = 300.;
+const INLINE_TEXT_MAX_H_COMPACT: f32 = 220.;
 const LIGHTBOX_MAX_WIDTH: f32 = 900.;
 const LIGHTBOX_CHROME_HEIGHT: f32 = 240.;
 const LIGHTBOX_MIN_STAGE_HEIGHT: f32 = 240.;
@@ -79,10 +82,15 @@ impl Desktop {
         session: &ReceiveSession,
         entry: &ReceiveEntry,
         preview: &ActiveReceivePreview,
+        layout: FlowLayout,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
         let meta = preview_meta_caption(preview);
+        let (max_img_h, max_text_h) = match layout {
+            FlowLayout::Roomy => (INLINE_IMAGE_MAX_H_ROOMY, INLINE_TEXT_MAX_H_ROOMY),
+            FlowLayout::Compact => (INLINE_IMAGE_MAX_H_COMPACT, INLINE_TEXT_MAX_H_COMPACT),
+        };
         match &preview.content {
             PreviewContent::Loading { automatic } => {
                 Self::inline_preview_loading(theme, *automatic, locale, cx)
@@ -94,7 +102,7 @@ impl Desktop {
                 ..
             } => {
                 let (fit_w, fit_h) =
-                    fitted_preview_size(*width, *height, INLINE_IMAGE_MAX_W, INLINE_IMAGE_MAX_H);
+                    fitted_preview_size(*width, *height, INLINE_IMAGE_MAX_W, max_img_h);
                 let bar_width = (fit_w + 22.).max(360.);
                 column()
                     .w_full()
@@ -138,7 +146,7 @@ impl Desktop {
                     "inline-preview-text",
                     text,
                     *truncated,
-                    INLINE_TEXT_MAX_H,
+                    max_text_h,
                     locale,
                 ))
                 .child(Self::inline_preview_bar(
@@ -156,16 +164,12 @@ impl Desktop {
         locale: Language,
         cx: &Context<Self>,
     ) -> Div {
-        let mut bar = row()
+        let mut header = row()
             .gap(px(10.))
-            .px(px(14.))
-            .py(px(10.))
-            .rounded(px(12.))
-            .bg(theme.inset())
             .child(icon(Icon::Eye, 15.).text_color(Tone::Lavender.text(theme)))
             .child(theme.caption(locale.text(Text::LoadingPreview)));
         if !automatic {
-            bar = bar.child(
+            header = header.child(
                 Button::new("cancel-inline-preview", locale.text(Text::Cancel))
                     .style(ButtonStyle::Ghost)
                     .compact()
@@ -174,7 +178,16 @@ impl Desktop {
                     })),
             );
         }
-        bar
+        column()
+            .w_full()
+            .max_w(px(360.))
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(12.))
+            .bg(theme.inset())
+            .child(header)
+            .child(theme.indeterminate_progress(Tone::Lavender, cx.reduce_motion()))
     }
 
     fn inline_preview_bar(
@@ -269,7 +282,12 @@ impl Desktop {
                 .rounded(px(16.))
                 .bg(theme.inset())
                 .child(icon(Icon::Eye, 26.).text_color(Tone::Lavender.text(theme)))
-                .child(theme.caption(locale.text(Text::LoadingPreview))),
+                .child(theme.caption(locale.text(Text::LoadingPreview)))
+                .child(
+                    div()
+                        .w(px(220.))
+                        .child(theme.indeterminate_progress(Tone::Lavender, cx.reduce_motion())),
+                ),
             PreviewContent::Image {
                 image,
                 width,

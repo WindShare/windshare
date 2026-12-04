@@ -100,6 +100,21 @@ impl Theme {
                 tone.accent(self),
             ))
     }
+    pub fn indeterminate_progress(self, tone: Tone, reduced_motion: bool) -> Div {
+        const HEIGHT: f32 = 5.;
+        div()
+            .relative()
+            .h(px(HEIGHT))
+            .w_full()
+            .rounded_full()
+            .bg(tone.surface(self))
+            .overflow_hidden()
+            .child(crate::surface::indeterminate_progress_fill(
+                px(HEIGHT / 2.),
+                tone.accent(self),
+                reduced_motion,
+            ))
+    }
     pub fn separator(self) -> Div {
         div().w_full().h(px(1.)).bg(self.border()).flex_shrink_0()
     }

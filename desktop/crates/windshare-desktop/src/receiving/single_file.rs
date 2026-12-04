@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     desktop::Desktop,
+    layout::FlowLayout,
     localization::{Language, Text, language},
     model::{Action, Page},
     motion::reveal,
@@ -21,6 +22,14 @@ impl Desktop {
         model: &'a Model,
         session: &ReceiveSession,
     ) -> Vec<&'a ReceiveTransfer> {
+        Self::matching_resumable_transfers_excluding(model, session, &[])
+    }
+
+    pub(super) fn matching_resumable_transfers_excluding<'a>(
+        model: &'a Model,
+        session: &ReceiveSession,
+        excluded_operation_ids: &[&str],
+    ) -> Vec<&'a ReceiveTransfer> {
         if session.share_instance.is_empty() {
             return Vec::new();
         }
@@ -31,6 +40,7 @@ impl Desktop {
                 !transfer.is_active()
                     && transfer.can_resume
                     && transfer.share_instance == session.share_instance
+                    && !excluded_operation_ids.contains(&transfer.operation_id.as_str())
             })
             .collect();
         matched.sort_by(|left, right| {
@@ -127,6 +137,7 @@ impl Desktop {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn native_single_file_view(
         &self,
         theme: Theme,
@@ -134,6 +145,7 @@ impl Desktop {
         session: &ReceiveSession,
         entry: &ReceiveEntry,
         inline_transfer: Option<&ReceiveTransfer>,
+        layout: FlowLayout,
         cx: &Context<Self>,
     ) -> Div {
         let (symbol, tone) = file_icon_for_name(&entry.name);
@@ -172,7 +184,7 @@ impl Desktop {
                         .max_w(px(620.)),
                 )
                 .child(Self::inline_single_file_preview(
-                    theme, session, entry, preview, cx,
+                    theme, session, entry, preview, layout, cx,
                 ))
         } else {
             column()
@@ -191,7 +203,7 @@ impl Desktop {
                 })
                 .when_some(active_preview, |col, preview| {
                     col.child(Self::inline_single_file_preview(
-                        theme, session, entry, preview, cx,
+                        theme, session, entry, preview, layout, cx,
                     ))
                 })
         };
@@ -293,11 +305,12 @@ impl Desktop {
         let bar_tone = match transfer.state {
             ReceiveTransferState::Completed => Tone::Mint,
             ReceiveTransferState::Failed => Tone::Rose,
-            ReceiveTransferState::Partial => Tone::Peach,
+            ReceiveTransferState::Partial | ReceiveTransferState::Reconnecting => Tone::Peach,
             ReceiveTransferState::Paused | ReceiveTransferState::Cancelled => Tone::Neutral,
             _ => Tone::Lavender,
         };
         let percent = fraction.map(|ratio| format!("{:.0}%", (ratio * 100.0).trunc()));
+        let show_indeterminate = fraction.is_none() && transfer.is_active();
         let metrics = Self::transfer_metrics_summary(transfer, locale);
 
         column()
@@ -321,6 +334,9 @@ impl Desktop {
             )
             .when_some(fraction, |col, ratio| {
                 col.child(theme.progress(ratio, bar_tone))
+            })
+            .when(show_indeterminate, |col| {
+                col.child(theme.indeterminate_progress(bar_tone, cx.reduce_motion()))
             })
             .when(!metrics.is_empty(), |col| col.child(theme.caption(metrics)))
             .when_some(

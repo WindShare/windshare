@@ -6,9 +6,13 @@ use crate::{
     model::Action,
     motion::{SpiritMood, lerp, reveal, scaled_spirit},
 };
-use gpui::{Animation, AnimationExt, Div, FontWeight, div, prelude::*, px, relative};
+use gpui::{Animation, AnimationExt, Div, div, prelude::*, px, relative};
 use std::time::Duration;
 use windshare_ui::{ButtonStyle, Icon, Theme, Tone, column, icon, row};
+
+const PREVIEW_LINK_BAR_MAX_WIDTH: f32 = 680.;
+const PREVIEW_FILES_CARD_MAX_WIDTH: f32 = 720.;
+const PREVIEW_TITLE_HEIGHT: f32 = 36.;
 
 fn preview_link_feedback(theme: Theme, feedback: LinkFeedback, locale: Language) -> Option<Div> {
     let message = match feedback {
@@ -31,9 +35,11 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         match self.receive_flow {
-            ReceiveFlow::Link { feedback } => self.preview_receive_link(theme, feedback, cx),
+            ReceiveFlow::Link { feedback } => {
+                self.preview_receive_link(theme, feedback, layout, cx)
+            }
             ReceiveFlow::Opening { .. } => self.preview_opening_link(theme, layout, cx),
-            ReceiveFlow::Files => self.preview_receive_files(theme, cx),
+            ReceiveFlow::Files => self.preview_receive_files(theme, layout, cx),
             ReceiveFlow::Saving { operation } => {
                 self.preview_receiving_files(theme, operation, layout, cx)
             }
@@ -45,50 +51,47 @@ impl Desktop {
         &self,
         theme: Theme,
         feedback: LinkFeedback,
+        layout: FlowLayout,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
+        let link_empty = self.link_input.read(cx).value().trim().is_empty();
         column()
-            .gap(px(24.))
             .w_full()
-            .max_w(px(700.))
-            .mx_auto()
-            .child(Self::receive_link_hero(theme, cx))
+            .items_center()
+            .child(scaled_spirit(
+                "receive-link-spirit",
+                SpiritMood::Idle,
+                Tone::Lavender,
+                layout.scene_scale(),
+                cx.reduce_motion(),
+            ))
+            .child(
+                theme
+                    .heading(locale.text(Text::StartWithLink), 26.)
+                    .line_height(px(PREVIEW_TITLE_HEIGHT))
+                    .mb(px(24.)),
+            )
             .child(
                 column()
+                    .w_full()
+                    .max_w(px(PREVIEW_LINK_BAR_MAX_WIDTH))
                     .gap(px(12.))
-                    .child(
-                        theme
-                            .label(locale.text(Text::ShareLink), 16.)
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(self.receive_link_input_row(cx))
-                    .children(preview_link_feedback(theme, feedback, locale))
-                    .child(
-                        Self::button(
-                            "open-link",
-                            locale.text(Text::OpenShare),
-                            Icon::Arrow,
-                            ButtonStyle::Tinted(Tone::Lavender),
-                            Action::OpenPreview,
-                            cx,
-                        )
-                        .large()
-                        .focus_handle(&self.primary_focus),
-                    ),
+                    .child(self.receive_link_action_row(true, link_empty, cx))
+                    .children(preview_link_feedback(theme, feedback, locale)),
             )
             .child(
                 row()
-                    .justify_between()
-                    .gap(px(16.))
-                    .pt(px(4.))
+                    .justify_center()
+                    .gap(px(10.))
+                    .pt(px(20.))
                     .child(theme.caption(locale.text(Text::NoLink)))
                     .child(
                         Self::button(
                             "demo-link",
                             locale.text(Text::TrySample),
                             Icon::Spark,
-                            ButtonStyle::Ghost,
+                            ButtonStyle::Quiet,
                             Action::DemoLink,
                             cx,
                         )
@@ -101,7 +104,7 @@ impl Desktop {
         let locale = language(cx);
         column()
             .items_center()
-            .gap(px(20.))
+            .gap(px(18.))
             .child(scaled_spirit(
                 "receive-opening-spirit",
                 SpiritMood::Receiving,
@@ -129,19 +132,25 @@ impl Desktop {
             )
     }
 
-    fn preview_receive_files(&self, theme: Theme, cx: &Context<Self>) -> Div {
+    fn preview_receive_files(&self, theme: Theme, layout: FlowLayout, cx: &Context<Self>) -> Div {
         let locale = language(cx);
-        column()
+        theme
+            .card()
+            .w_full()
+            .max_w(px(PREVIEW_FILES_CARD_MAX_WIDTH))
+            .mx_auto()
+            .rounded(px(22.))
+            .p(px(layout.panel_padding()))
             .gap(px(16.))
             .child(reveal(
                 row()
                     .gap(px(16.))
-                    .child(theme.icon_tile(Icon::Folder, Tone::Peach, 56.))
+                    .child(theme.icon_tile(Icon::Folder, Tone::Peach, 52.))
                     .child(
                         column()
-                            .gap(px(6.))
+                            .gap(px(4.))
                             .flex_1()
-                            .child(theme.heading(SampleBundle::Photos.name(), 24.))
+                            .child(theme.heading(SampleBundle::Photos.name(), 22.))
                             .child(theme.caption(locale.received_from(
                                 "Alex",
                                 &format!(
@@ -156,57 +165,77 @@ impl Desktop {
                 cx.reduce_motion(),
             ))
             .child(
-                column().children(RECEIVED_FILES.into_iter().enumerate().map(
-                    |(index, (name, size, symbol))| {
-                        row()
-                            .gap(px(14.))
-                            .py(px(12.))
-                            .border_t_1()
-                            .border_color(theme.border())
-                            .child(theme.icon_tile(
-                                symbol,
-                                if index == 2 {
-                                    Tone::Lavender
-                                } else {
-                                    Tone::Peach
-                                },
-                                38.,
-                            ))
-                            .child(theme.label(name, 16.).flex_1())
-                            .child(theme.caption(size))
-                    },
-                )),
+                column()
+                    .gap(px(2.))
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(theme.border())
+                    .children(RECEIVED_FILES.into_iter().enumerate().map(
+                        |(index, (name, size, symbol))| {
+                            row()
+                                .gap(px(12.))
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(10.))
+                                .hover(move |style| style.bg(theme.inset()))
+                                .child(theme.icon_tile(
+                                    symbol,
+                                    if index == 2 {
+                                        Tone::Lavender
+                                    } else {
+                                        Tone::Peach
+                                    },
+                                    34.,
+                                ))
+                                .child(theme.label(name, 15.).flex_1())
+                                .child(theme.caption(size))
+                        },
+                    )),
             )
             .child(
                 row()
-                    .gap(px(8.))
-                    .child(icon(Icon::Folder, 17.).text_color(theme.muted_text()))
-                    .child(theme.caption(locale.save_to_downloads(SampleBundle::Photos.name()))),
-            )
-            .child(
-                Self::button(
-                    "save-files",
-                    locale.receive_files(RECEIVED_FILES.len()),
-                    Icon::Download,
-                    ButtonStyle::Primary,
-                    Action::SavePreview,
-                    cx,
-                )
-                .large()
-                .focus_handle(&self.primary_focus),
-            )
-            .child(
-                row().justify_center().child(
-                    Self::button(
-                        "receive-other",
-                        locale.text(Text::AnotherLink),
-                        Icon::Link,
-                        ButtonStyle::Ghost,
-                        Action::ResetReceive,
-                        cx,
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(12.))
+                    .pt(px(14.))
+                    .border_t_1()
+                    .border_color(theme.border())
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(icon(Icon::Folder, 17.).text_color(theme.muted_text()))
+                            .child(
+                                theme
+                                    .caption(locale.save_to_downloads(SampleBundle::Photos.name())),
+                            ),
                     )
-                    .compact(),
-                ),
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                Self::button(
+                                    "receive-other",
+                                    locale.text(Text::AnotherLink),
+                                    Icon::Link,
+                                    ButtonStyle::Ghost,
+                                    Action::ResetReceive,
+                                    cx,
+                                )
+                                .compact(),
+                            )
+                            .child(
+                                Self::button(
+                                    "save-files",
+                                    locale.receive_files(RECEIVED_FILES.len()),
+                                    Icon::Download,
+                                    ButtonStyle::Primary,
+                                    Action::SavePreview,
+                                    cx,
+                                )
+                                .large()
+                                .focus_handle(&self.primary_focus),
+                            ),
+                    ),
             )
     }
 

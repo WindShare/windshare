@@ -84,12 +84,32 @@ impl Desktop {
                 }
             }
             Action::PasteLink => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let pasted = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .filter(|text| !text.trim().is_empty());
+                if let Some(text) = pasted {
                     self.link_input
                         .update(cx, |input, cx| input.set_value(text, cx));
-                    self.clear_native_receive_open_error(cx);
+                } else {
+                    self.notify(Text::ClipboardEmpty, cx);
                 }
                 let focus = self.link_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            Action::PasteKey => {
+                let pasted = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .filter(|text| !text.trim().is_empty());
+                if let Some(text) = pasted {
+                    self.receive_ui
+                        .key_input
+                        .update(cx, |input, cx| input.set_value(text, cx));
+                } else {
+                    self.notify(Text::ClipboardEmpty, cx);
+                }
+                let focus = self.receive_ui.key_input.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
             }
             Action::SavePreview => self.save_preview(window, cx),
@@ -358,6 +378,9 @@ impl Desktop {
             return;
         }
         let link = self.link_input.read(cx).value().trim();
+        if link.is_empty() {
+            return;
+        }
         if !link.starts_with("https://") || !link.contains("/s/") {
             self.receive_flow = ReceiveFlow::Link {
                 feedback: LinkFeedback::Invalid,

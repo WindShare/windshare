@@ -65,8 +65,11 @@ impl Desktop {
             Input::new(locale.text(Text::SearchShares), cx)
                 .placeholder(locale.text(Text::SearchShares))
         });
-        let link_input =
-            cx.new(|cx| Input::new(locale.text(Text::ShareLink), cx).accent(Tone::Lavender));
+        let link_input = cx.new(|cx| {
+            Input::new(locale.text(Text::ShareLink), cx)
+                .placeholder(locale.text(Text::ShareLinkPlaceholder))
+                .accent(Tone::Lavender)
+        });
         let receive_ui = crate::receiving::ReceiveUiState::new(locale, cx);
         let key_input = receive_ui.key_input.clone();
         let redeem_mode = match &runtime {
@@ -90,7 +93,11 @@ impl Desktop {
                     );
                 });
                 this.link_input.update(cx, |input, cx| {
-                    input.set_labels(locale.text(Text::ShareLink), "", cx);
+                    input.set_labels(
+                        locale.text(Text::ShareLink),
+                        locale.text(Text::ShareLinkPlaceholder),
+                        cx,
+                    );
                 });
                 this.receive_ui.update_labels(locale, cx);
                 cx.notify();
@@ -112,7 +119,7 @@ impl Desktop {
                     ) {
                         this.receive_flow = ReceiveFlow::default();
                     }
-                    this.clear_native_receive_open_error(cx);
+                    this.on_receive_link_edited(cx);
                     cx.notify();
                 }
             }),
@@ -385,10 +392,9 @@ impl Desktop {
         let compact = window.viewport_size().width < px(COMPACT_WIDTH);
         match self.page {
             Page::Share => column().child(self.sharing_page(layout, window, cx)),
-            Page::Receive => self.receiving_page(theme, layout, cx),
+            Page::Receive | Page::Settings => column(),
             Page::Shares => self.shares_page(theme, compact, cx),
             Page::Transfers => self.transfers_page(theme, cx),
-            Page::Settings => column(),
             Page::Components => Self::components_page(theme, cx),
             Page::SuperShare => column().child(self.super_share.clone()),
         }
@@ -399,6 +405,7 @@ impl Desktop {
         // A showcase owns its layout; workspace gutters must not crop its visual canvas.
         let body = match self.page {
             Page::SuperShare => column().flex_1().min_h_0().child(self.super_share.clone()),
+            Page::Receive => self.receive_workspace_page(window, cx),
             Page::Settings => self.settings_workspace_page(window, cx),
             _ => self.workspace_page(window, cx),
         };
@@ -458,24 +465,11 @@ impl Desktop {
                             .max_w(px(MAX_PAGE_WIDTH))
                             .flex_shrink_0()
                             .gap(px(16.))
-                            .when_some(self.runtime.setup_cancellation_error(cx), |el, error| {
-                                el.child(self.setup_cancellation_notice(theme, &error, cx))
-                            })
-                            .when_some(self.community_paused_notice(theme, cx), |el, notice| {
-                                el.child(notice)
-                            })
-                            .when_some(self.account_notice(theme, cx), |el, notice| {
-                                el.child(notice)
-                            })
-                            .when_some(
-                                self.runtime
-                                    .notice(self.settings_rendered_config_failure(active, cx), cx),
-                                |el, error| {
-                                    el.child(theme.card().p(px(18.)).child(
-                                        theme.label(error, 15.).text_color(Tone::Rose.text(theme)),
-                                    ))
-                                },
-                            )
+                            .children(self.workspace_notices(
+                                theme,
+                                self.settings_rendered_config_failure(active, cx),
+                                cx,
+                            ))
                             .child(self.settings_section_body(theme, active, compact, cx)),
                     ),
             )
@@ -526,27 +520,41 @@ impl Desktop {
                         .when(self.page != Page::Share, |el| {
                             el.child(self.page_heading(theme, compact, cx))
                         })
-                        .when_some(self.runtime.setup_cancellation_error(cx), |el, error| {
-                            el.child(self.setup_cancellation_notice(theme, &error, cx))
-                        })
-                        .when_some(self.community_paused_notice(theme, cx), |el, notice| {
-                            el.child(notice)
-                        })
-                        .when_some(self.account_notice(theme, cx), |el, notice| {
-                            el.child(notice)
-                        })
-                        .when_some(
-                            self.runtime
-                                .notice(self.workspace_rendered_config_failure(cx), cx),
-                            |el, error| {
-                                el.child(theme.card().p(px(18.)).child(
-                                    theme.label(error, 15.).text_color(Tone::Rose.text(theme)),
-                                ))
-                            },
-                        )
+                        .children(self.workspace_notices(
+                            theme,
+                            self.workspace_rendered_config_failure(cx),
+                            cx,
+                        ))
                         .child(content),
                 ),
         )
+    }
+
+    pub(crate) fn workspace_notices(
+        &self,
+        theme: Theme,
+        rendered_config: Option<&windshare_host::ConfigFailure>,
+        cx: &Context<Self>,
+    ) -> Vec<gpui::Div> {
+        let mut notices = Vec::new();
+        if let Some(error) = self.runtime.setup_cancellation_error(cx) {
+            notices.push(self.setup_cancellation_notice(theme, &error, cx));
+        }
+        if let Some(notice) = self.community_paused_notice(theme, cx) {
+            notices.push(notice);
+        }
+        if let Some(notice) = self.account_notice(theme, cx) {
+            notices.push(notice);
+        }
+        if let Some(error) = self.runtime.notice(rendered_config, cx) {
+            notices.push(
+                theme
+                    .card()
+                    .p(px(18.))
+                    .child(theme.label(error, 15.).text_color(Tone::Rose.text(theme))),
+            );
+        }
+        notices
     }
 
     fn settings_rendered_config_failure<'a>(
@@ -563,7 +571,7 @@ impl Desktop {
         self.account_notice_config_failure(cx)
     }
 
-    fn workspace_rendered_config_failure<'a>(
+    pub(crate) fn workspace_rendered_config_failure<'a>(
         &'a self,
         cx: &'a App,
     ) -> Option<&'a windshare_host::ConfigFailure> {

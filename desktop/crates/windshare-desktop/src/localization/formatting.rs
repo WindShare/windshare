@@ -651,4 +651,24 @@ impl Language {
     pub fn safe_display_name(raw: &str) -> String {
         sanitize_display_text(raw).into_owned()
     }
+
+    pub fn pending_resume_hint(self, count: usize) -> String {
+        match self {
+            Self::English => {
+                if count <= 1 {
+                    "1 unfinished download waiting · paste its link to resume".into()
+                } else {
+                    format!("{count} unfinished downloads waiting · paste a link to resume")
+                }
+            }
+            Self::SimplifiedChinese => format!("有 {count} 个未完成的下载，粘贴原链接即可继续"),
+        }
+    }
+
+    pub fn more_transfers_badge(self, extra: usize) -> String {
+        match self {
+            Self::English => format!("+{extra} more"),
+            Self::SimplifiedChinese => format!("另有 {extra} 项"),
+        }
+    }
 }

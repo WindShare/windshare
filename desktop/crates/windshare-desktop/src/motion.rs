@@ -14,7 +14,7 @@ use gpui::{
     canvas, div, ease_out_quint, point, prelude::*, px,
 };
 use std::time::Duration;
-use windshare_ui::{Icon, Theme, Tone, icon, row};
+use windshare_ui::Tone;
 
 const SCENE_WIDTH: f32 = 340.;
 const SCENE_HEIGHT: f32 = 250.;
@@ -155,13 +155,6 @@ impl RenderOnce for SpiritScene {
 
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     (b - a).mul_add(t, a)
-}
-
-pub fn reassurance(theme: Theme, symbol: Icon, text: &'static str) -> Div {
-    row()
-        .gap(px(7.))
-        .child(icon(symbol, 16.).text_color(theme.muted_text()))
-        .child(theme.caption(text))
 }
 
 pub fn reveal(content: Div, id: impl Into<ElementId>, still: bool) -> AnyElement {

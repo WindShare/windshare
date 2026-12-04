@@ -21,7 +21,6 @@ pub fn task_width(window: &Window) -> f32 {
 }
 
 const SHORT_WINDOW_HEIGHT: f32 = 800.;
-pub const RECEIVE_STAGE_HEIGHT: f32 = 430.;
 
 #[derive(Clone, Copy)]
 pub enum FlowLayout {
