@@ -441,16 +441,22 @@ impl Desktop {
 
     pub fn resume_native_receive(&mut self, operation_id: &str, cx: &mut Context<Self>) {
         self.receive_ui.clear_pending_resume_for(operation_id);
+        let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
-            host.update(cx, |store, cx| store.receive_resume(operation_id, cx));
+            host.update(cx, |store, cx| {
+                store.receive_resume(operation_id, Some(connectivity), cx);
+            });
         }
     }
 
     pub fn redownload_native_receive(&self, operation_id: &str, cx: &mut Context<Self>) {
+        let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
-            host.update(cx, |store, cx| store.receive_redownload(operation_id, cx));
+            host.update(cx, |store, cx| {
+                store.receive_redownload(operation_id, Some(connectivity), cx);
+            });
         }
     }
 
@@ -507,6 +513,69 @@ impl Desktop {
             let host = session.host.clone();
             host.update(cx, crate::live::HostStore::receive_clear_completed);
         }
+    }
+
+    pub(crate) fn handle_receive_explorer_key(
+        &mut self,
+        key: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.page != Page::Receive || !self.overlays.is_empty() {
+            return false;
+        }
+        let Some((_, session)) = self.active_native_explorer_session(cx) else {
+            return false;
+        };
+        let session_id = session.session_id.clone();
+        let state = session.state;
+        let loading = session.loading_page;
+        let breadcrumbs_len = session.breadcrumbs.len();
+        let page_index = session.page_index;
+        let entries = session.entries.clone();
+        let ancestry = session.ancestry_ids();
+        let no_mods = !key.modifiers.control
+            && !key.modifiers.alt
+            && !key.modifiers.platform
+            && !key.modifiers.shift;
+        let command = (key.modifiers.control || key.modifiers.platform)
+            && !key.modifiers.alt
+            && !key.modifiers.shift;
+
+        if (no_mods && key.key == "backspace")
+            || (key.modifiers.alt
+                && !key.modifiers.control
+                && !key.modifiers.platform
+                && !key.modifiers.shift
+                && key.key == "left")
+        {
+            if breadcrumbs_len > 1 && !loading {
+                self.browse_native_breadcrumb(session_id, breadcrumbs_len - 2, window, cx);
+                return true;
+            }
+            return false;
+        }
+        if (no_mods && key.key == "f5") || (command && key.key == "r") {
+            if state == ReceiveSessionState::Connected && !loading {
+                self.browse_native_page(session_id, page_index, true, window, cx);
+                return true;
+            }
+            return false;
+        }
+        if command && key.key == "a" {
+            if !entries.is_empty() {
+                self.receive_ui.select_page(&entries, &ancestry);
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        if no_mods && key.key == "escape" && !self.receive_ui.selection_summary().is_empty() {
+            self.receive_ui.clear_selection();
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     pub fn reveal_received_path(&mut self, target: &str, cx: &mut Context<Self>) {

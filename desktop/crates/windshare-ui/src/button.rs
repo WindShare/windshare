@@ -310,6 +310,7 @@ impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(window, cx);
         div()
+            .max_w(px(480.))
             .px_3()
             .py_2()
             .rounded_lg()

@@ -837,3 +837,13 @@ fn stop_operation_fails_cleanly_when_closing_or_disconnected() {
             .is_operation_stopping("op:live")
     );
 }
+
+#[test]
+fn clear_command_error_resets_retained_failure() {
+    let (controller, receiver) = controller();
+    drop(receiver);
+    assert!(!controller.receive_clear_completed());
+    assert!(controller.model().command_error.is_some());
+    controller.clear_command_error();
+    assert!(controller.model().command_error.is_none());
+}

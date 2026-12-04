@@ -163,10 +163,14 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if a.closing {
 		return engine.ErrClosed
 	}
+	overrideConn, hasOverride, err := parseOptionalConnectivity(request.Receive)
+	if err != nil {
+		return err
+	}
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
 		if ret := a.findRetainedByViewIDLocked(request.OperationID); ret != nil {
-			return a.promoteRetainedTransferLocked(ret)
+			return a.promoteRetainedTransferLocked(ret, overrideConn, hasOverride)
 		}
 		return errors.New("receive transfer not found")
 	}
@@ -179,16 +183,19 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if tr.state == ReceiveTransferCompleted {
 		return errors.New("receive transfer is already completed")
 	}
+	if !tr.canRetry {
+		return errors.New("receive transfer cannot be resumed")
+	}
+	if hasOverride {
+		tr.connectivity = overrideConn
+	}
 	admission := engine.ReceiveCreateOrResume
 	if tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() {
 		admission = engine.ReceiveResumeExisting
 	}
-	candidate := a.receiveSessions[tr.sessionID]
-	if candidate == nil || !candidate.attachable() {
-		if matching := a.findAttachableSessionByInstanceLocked(tr.shareInstance); matching != nil {
-			candidate = matching
-			tr.sessionID = matching.id
-		}
+	candidate := a.findAttachableSessionLocked(tr.sessionID, tr.shareInstance, tr.connectivity)
+	if candidate != nil {
+		tr.sessionID = candidate.id
 	}
 	a.resetReceiveForRestartLocked(tr)
 	a.launchReceiveTransferLocked(tr, admission, candidate)
@@ -199,6 +206,10 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	if a.closing {
 		return engine.ErrClosed
 	}
+	overrideConn, hasOverride, err := parseOptionalConnectivity(request.Receive)
+	if err != nil {
+		return err
+	}
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
 		return errors.New("receive transfer not found")
@@ -208,6 +219,9 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	}
 	if tr.shareStopped {
 		return errors.New("share has ended")
+	}
+	if hasOverride {
+		tr.connectivity = overrideConn
 	}
 	oldOpID := tr.receiveOpID
 	oldRoot := tr.destinationRoot
@@ -248,12 +262,9 @@ func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
 	tr.publishedFiles = 0
 	tr.publishedBytes = 0
 	a.resetReceiveForRestartLocked(tr)
-	candidate := a.receiveSessions[tr.sessionID]
-	if candidate == nil || !candidate.attachable() {
-		if matching := a.findAttachableSessionByInstanceLocked(tr.shareInstance); matching != nil {
-			candidate = matching
-			tr.sessionID = matching.id
-		}
+	candidate := a.findAttachableSessionLocked(tr.sessionID, tr.shareInstance, tr.connectivity)
+	if candidate != nil {
+		tr.sessionID = candidate.id
 	}
 	a.launchReceiveTransferLocked(tr, engine.ReceiveRedownload, candidate)
 }
@@ -344,7 +355,9 @@ func (a *Application) launchReceiveTransferLocked(
 ) {
 	var attached *receiveSessionRecord
 	var sessionHandle receiveSessionHandle
-	if candidateSession != nil && candidateSession.attachable() {
+	// Only reuse an open session when its connectivity policy matches the transfer;
+	// attached transfers lease the session's existing transport and ignore per-request policy.
+	if candidateSession != nil && candidateSession.attachable() && candidateSession.connectivity == tr.connectivity {
 		attached = candidateSession
 		sessionHandle = candidateSession.handle
 		attached.activeTransfers++
@@ -576,6 +589,17 @@ func (a *Application) closeReceiveLocked() {
 			tr.task.Cancel()
 		}
 	}
+}
+
+func parseOptionalConnectivity(input *ReceiveInput) (engine.ConnectivityPolicy, bool, error) {
+	if input == nil || strings.TrimSpace(input.Connectivity) == "" {
+		return 0, false, nil
+	}
+	parsed, err := parseConnectivityOrDefault(input.Connectivity)
+	if err != nil {
+		return 0, false, requestError{code: "invalid_connectivity", err: err}
+	}
+	return parsed, true, nil
 }
 
 func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receiveSessionRecord, link.Link, engine.ConnectivityPolicy, error) {

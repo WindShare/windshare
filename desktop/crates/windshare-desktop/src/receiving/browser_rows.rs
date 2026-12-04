@@ -1,7 +1,7 @@
 use super::{
     browser::{ACTION_BUTTON_GAP, ExplorerScope, ICON_ACTION_WIDTH, SIZE_COLUMN_WIDTH},
     preview_model::can_preview_entry,
-    state::{EntrySelectionState, EntryTransferBadge, file_icon_for_name},
+    state::{EntrySelectionState, EntryTransferBadge, display_width_columns, file_icon_for_name},
 };
 use crate::{
     desktop::Desktop,
@@ -9,7 +9,7 @@ use crate::{
 };
 use gpui::{Div, FontWeight, Role, div, prelude::*, px};
 use windshare_host::{ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveTransferKind};
-use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row, text_tooltip};
 
 impl Desktop {
     pub(super) fn checkbox_box(theme: Theme, state: EntrySelectionState) -> Div {
@@ -128,10 +128,9 @@ impl Desktop {
         let transfer_badge = self
             .receive_ui
             .entry_transfer_badge(model, &entry.canonical_path);
-        let entry_downloading = transfer_badge == Some(EntryTransferBadge::Downloading);
-        let row_badge = transfer_badge.map(|badge| match badge {
+        let row_badge = transfer_badge.as_ref().map(|badge| match badge {
             EntryTransferBadge::Downloading => (Text::DownloadingBadge, Tone::Lavender),
-            EntryTransferBadge::Downloaded => (Text::DownloadedBadge, Tone::Mint),
+            EntryTransferBadge::Downloaded { .. } => (Text::DownloadedBadge, Tone::Mint),
         });
 
         let toggle_entry = entry.clone();
@@ -206,17 +205,20 @@ impl Desktop {
                     .flex_1()
                     .min_w_0()
                     .gap(px(6.))
-                    .child(
+                    .child({
+                        let long_name = display_width_columns(&display_name) > 24;
                         theme
-                            .label(display_name, 15.)
+                            .label(display_name.clone(), 15.)
+                            .id(("rx-name", index))
                             .font_weight(if is_dir {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
                             })
                             .min_w_0()
-                            .truncate(),
-                    )
+                            .truncate()
+                            .when(long_name, |node| node.tooltip(text_tooltip(display_name)))
+                    })
                     .when(is_dir, |el| {
                         el.child(icon(Icon::Chevron, 14.).text_color(theme.muted_text()))
                     }),
@@ -259,11 +261,11 @@ impl Desktop {
             .when(!previewable && scope.has_previewable_entry, |el| {
                 el.child(div().w(px(ICON_ACTION_WIDTH)).flex_shrink_0())
             })
-            .child(Self::explorer_entry_quick_download(
+            .child(Self::explorer_entry_trailing_action(
                 session,
                 index,
                 entry,
-                entry_downloading,
+                transfer_badge.as_ref(),
                 cx,
             ));
 
@@ -284,14 +286,26 @@ impl Desktop {
             .child(actions)
     }
 
-    fn explorer_entry_quick_download(
+    fn explorer_entry_trailing_action(
         session: &ReceiveSession,
         index: usize,
         entry: &ReceiveEntry,
-        entry_downloading: bool,
+        transfer_badge: Option<&EntryTransferBadge>,
         cx: &Context<Self>,
     ) -> Button {
         let locale = language(cx);
+        if let Some(EntryTransferBadge::Downloaded { reveal_target }) = transfer_badge {
+            let target = reveal_target.clone();
+            return Button::new(("rx-reveal-entry", index), "")
+                .icon(Icon::Folder)
+                .style(ButtonStyle::Ghost)
+                .compact()
+                .tooltip(locale.text(Text::OpenFolder))
+                .on_press(cx.listener(move |this, (), _, cx| {
+                    this.reveal_received_path(&target, cx);
+                }));
+        }
+        let entry_downloading = matches!(transfer_badge, Some(EntryTransferBadge::Downloading));
         let is_dir = entry.kind == ReceiveEntryKind::Directory;
         let session_id = session.session_id.clone();
         let quick_path = entry.canonical_path.clone();

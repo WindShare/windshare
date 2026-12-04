@@ -268,4 +268,30 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     assert_eq!(clear_fields.command, "receive_clear_completed");
     let clear_wire = serde_json::to_value(&clear).unwrap();
     assert_eq!(clear_wire["command"], "receive_clear_completed");
+
+    let resume = Command::ReceiveResume {
+        operation_id: "receive:7".into(),
+        receive: Some(crate::model::ReceiveWireInput {
+            connectivity: Some(crate::ReceiveConnectivity::RelayOnly),
+            ..Default::default()
+        }),
+    };
+    let resume_fields = resume.log_fields();
+    assert_eq!(resume_fields.command, "receive_resume");
+    assert_eq!(resume_fields.action, Some("relay-only"));
+    let resume_wire = serde_json::to_value(&resume).unwrap();
+    assert_eq!(resume_wire["receive"]["connectivity"], "relay-only");
+
+    let redownload = Command::ReceiveRedownload {
+        operation_id: "receive:7".into(),
+        receive: Some(crate::model::ReceiveWireInput {
+            connectivity: Some(crate::ReceiveConnectivity::P2pOnly),
+            ..Default::default()
+        }),
+    };
+    let redownload_fields = redownload.log_fields();
+    assert_eq!(redownload_fields.command, "receive_redownload");
+    assert_eq!(redownload_fields.action, Some("p2p-only"));
+    let redownload_wire = serde_json::to_value(&redownload).unwrap();
+    assert_eq!(redownload_wire["receive"]["connectivity"], "p2p-only");
 }

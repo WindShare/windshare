@@ -172,6 +172,15 @@ impl Desktop {
                 crate::preferences::reset_download_directory(cx);
                 self.refresh_retained_receives(cx);
             }
+            Action::RetrySaveDirectory => {
+                crate::preferences::retry_download_directory_save(cx);
+            }
+            Action::OpenDownloadDirectory => {
+                let path = cx
+                    .global::<crate::preferences::DownloadDirectorySettings>()
+                    .display_path();
+                self.reveal_received_path(&path, cx);
+            }
             Action::SetReceiveConnectivity(choice) => {
                 crate::preferences::select_receive_connectivity(choice, cx);
             }

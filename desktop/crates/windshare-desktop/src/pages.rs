@@ -6,9 +6,9 @@ use crate::{
         DownloadDirectorySettings, NotificationsPreference, NotificationsSettings, Persistence,
     },
 };
-use gpui::{Animation, AnimationExt, Div, ease_out_quint, prelude::*, px};
+use gpui::{Animation, AnimationExt, Div, div, ease_out_quint, prelude::*, px};
 use std::time::Duration;
-use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row, text_tooltip};
 
 const TAB_TRANSITION_MS: u64 = 180;
 
@@ -203,49 +203,98 @@ impl Desktop {
         let locale = language(cx);
         let has_custom = settings.custom.is_some();
         let display_path = Language::safe_display_name(&settings.display_path());
-        row()
-            .gap(px(18.))
+        column()
             .py(px(24.))
+            .gap(px(12.))
             .border_t_1()
             .border_color(theme.border())
-            .child(theme.icon_tile(Icon::Folder, Tone::Lavender, 44.))
-            .child(
-                column()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(7.))
-                    .child(theme.heading(locale.text(Text::DownloadFolder), 17.))
-                    .child(theme.caption(display_path).truncate()),
-            )
             .child(
                 row()
-                    .gap(px(8.))
-                    .flex_shrink_0()
-                    .when(has_custom, |el| {
-                        el.child(
+                    .gap(px(18.))
+                    .child(theme.icon_tile(Icon::Folder, Tone::Lavender, 44.))
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(7.))
+                            .child(theme.heading(locale.text(Text::DownloadFolder), 17.))
+                            .child(
+                                div()
+                                    .id("download-folder-path")
+                                    .min_w_0()
+                                    .tooltip(text_tooltip(display_path.clone()))
+                                    .child(theme.caption(display_path).truncate()),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .flex_shrink_0()
+                            .child(
+                                Self::button(
+                                    "open-download-folder",
+                                    "",
+                                    Icon::External,
+                                    ButtonStyle::Ghost,
+                                    Action::OpenDownloadDirectory,
+                                    cx,
+                                )
+                                .compact()
+                                .tooltip(locale.text(Text::OpenDownloadFolder)),
+                            )
+                            .when(has_custom, |el| {
+                                el.child(
+                                    Self::button(
+                                        "reset-download-folder",
+                                        locale.text(Text::ResetDefault),
+                                        Icon::Refresh,
+                                        ButtonStyle::Ghost,
+                                        Action::ResetSaveDirectory,
+                                        cx,
+                                    )
+                                    .compact(),
+                                )
+                            })
+                            .child(
+                                Self::button(
+                                    "change-download-folder",
+                                    locale.text(Text::ChangeFolder),
+                                    Icon::Folder,
+                                    ButtonStyle::Secondary,
+                                    Action::ChooseSaveDirectory,
+                                    cx,
+                                )
+                                .compact(),
+                            ),
+                    ),
+            )
+            .when(settings.persistence != Persistence::Saved, |el| {
+                let message = match settings.persistence {
+                    Persistence::LoadFailed => Text::DownloadFolderLoadFailed,
+                    _ => Text::DownloadFolderSaveFailed,
+                };
+                el.child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(12.))
+                        .child(
+                            theme
+                                .caption(locale.text(message))
+                                .text_color(Tone::Rose.text(theme)),
+                        )
+                        .child(
                             Self::button(
-                                "reset-download-folder",
-                                locale.text(Text::ResetDefault),
-                                Icon::Refresh,
-                                ButtonStyle::Ghost,
-                                Action::ResetSaveDirectory,
+                                "retry-download-folder",
+                                locale.text(Text::RetrySave),
+                                Icon::Settings,
+                                ButtonStyle::Secondary,
+                                Action::RetrySaveDirectory,
                                 cx,
                             )
                             .compact(),
-                        )
-                    })
-                    .child(
-                        Self::button(
-                            "change-download-folder",
-                            locale.text(Text::ChangeFolder),
-                            Icon::Folder,
-                            ButtonStyle::Secondary,
-                            Action::ChooseSaveDirectory,
-                            cx,
-                        )
-                        .compact(),
-                    ),
-            )
+                        ),
+                )
+            })
     }
 
     fn transfer_details_setting(&self, theme: Theme, cx: &Context<Self>) -> Div {

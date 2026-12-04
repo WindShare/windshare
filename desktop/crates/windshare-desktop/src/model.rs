@@ -178,6 +178,8 @@ pub enum Action {
     SetShareAnimation(crate::motion::ShareAnimation),
     ChooseSaveDirectory,
     ResetSaveDirectory,
+    RetrySaveDirectory,
+    OpenDownloadDirectory,
     SetReceiveConnectivity(crate::preferences::ReceiveConnectivityPreference),
     RevealLastReceived,
     Toast(Text),

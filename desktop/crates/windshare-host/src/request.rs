@@ -77,9 +77,13 @@ pub enum Command {
     },
     ReceiveResume {
         operation_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        receive: Option<crate::model::ReceiveWireInput>,
     },
     ReceiveRedownload {
         operation_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        receive: Option<crate::model::ReceiveWireInput>,
     },
     ReceiveDiscard {
         operation_id: String,
@@ -266,12 +270,26 @@ impl Command {
                 fields.operation_id = Some(operation_id);
                 "receive_pause"
             }
-            Self::ReceiveResume { operation_id } => {
+            Self::ReceiveResume {
+                operation_id,
+                receive,
+            } => {
                 fields.operation_id = Some(operation_id);
+                fields.action = receive
+                    .as_ref()
+                    .and_then(|input| input.connectivity)
+                    .map(crate::ReceiveConnectivity::as_str);
                 "receive_resume"
             }
-            Self::ReceiveRedownload { operation_id } => {
+            Self::ReceiveRedownload {
+                operation_id,
+                receive,
+            } => {
                 fields.operation_id = Some(operation_id);
+                fields.action = receive
+                    .as_ref()
+                    .and_then(|input| input.connectivity)
+                    .map(crate::ReceiveConnectivity::as_str);
                 "receive_redownload"
             }
             Self::ReceiveDiscard { operation_id } => {

@@ -22,6 +22,7 @@ pub struct Toast {
 pub enum CopyTarget {
     ShareLink { share_id: usize, kind: LinkKind },
     AccountUid,
+    ReceivePreviewText { generation: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -48,6 +49,16 @@ impl CopyFeedback {
                 target: CopyTarget::AccountUid,
                 ..
             }
+        )
+    }
+
+    pub const fn is_preview_text(self, target_generation: u64) -> bool {
+        matches!(
+            self,
+            Self::Copied {
+                target: CopyTarget::ReceivePreviewText { generation },
+                ..
+            } if generation == target_generation
         )
     }
 }

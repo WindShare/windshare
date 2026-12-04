@@ -378,7 +378,9 @@ impl Desktop {
         } else if key.key == "escape" && !self.overlays.is_empty() {
             self.close_overlay(window, cx);
             cx.notify();
-        } else if self.handle_receive_preview_key(key, window, cx) {
+        } else if self.handle_receive_preview_key(key, window, cx)
+            || self.handle_receive_explorer_key(key, window, cx)
+        {
             cx.stop_propagation();
         } else if key.modifiers.control && key.key == "n" {
             self.dispatch(Action::NewShare, window, cx);
@@ -548,13 +550,8 @@ impl Desktop {
         if let Some(notice) = self.account_notice(theme, cx) {
             notices.push(notice);
         }
-        if let Some(error) = self.runtime.notice(rendered_config, cx) {
-            notices.push(
-                theme
-                    .card()
-                    .p(px(18.))
-                    .child(theme.label(error, 15.).text_color(Tone::Rose.text(theme))),
-            );
+        if let Some(notice) = self.runtime.notice(rendered_config, cx) {
+            notices.push(Self::runtime_notice_card(theme, notice, cx));
         }
         notices
     }

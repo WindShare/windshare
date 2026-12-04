@@ -227,6 +227,37 @@ pub fn sanitize_preview_text(raw: &str) -> SanitizedPreviewText {
     }
 }
 
+/// Normalizes line endings and strips unsafe control/BiDi characters for clipboard
+/// copy without inserting artificial soft-wraps or expanding tabs.
+pub fn sanitize_copy_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_RENDERED_TEXT_BYTES));
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if out.len() >= MAX_RENDERED_TEXT_BYTES {
+            break;
+        }
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                ) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreviewPosition {
     pub index: usize,

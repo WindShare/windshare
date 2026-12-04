@@ -49,7 +49,7 @@ export const saving = {
   storageFull: 'Not enough browser storage for this selection. Free space or select fewer items.',
   tooLarge: 'This selection is too large for direct browser download.',
   cannotSave: 'This browser cannot save the selected items.',
-  desktopGuidance: 'Too large for browser saving. Install WindShare and run wind get with this share link.',
+  desktopGuidance: 'Too large for browser saving. Open this share link in the WindShare desktop app or run wind get.',
   recommended: 'Recommended',
   downloadAction: 'Download action',
   cancel: 'Cancel',

@@ -226,7 +226,33 @@ func (a *Application) findAttachableSessionByInstanceLocked(instance catalog.Sha
 	return nil
 }
 
-func (a *Application) promoteRetainedTransferLocked(ret *retainedReceiveRecord) error {
+func (a *Application) findAttachableSessionLocked(
+	sessionID string,
+	instance catalog.ShareInstance,
+	connectivity engine.ConnectivityPolicy,
+) *receiveSessionRecord {
+	if candidate := a.receiveSessions[sessionID]; candidate != nil && candidate.attachable() && candidate.connectivity == connectivity {
+		return candidate
+	}
+	if instance.IsZero() {
+		return nil
+	}
+	if a.receiveStage != nil && a.receiveStage.attachable() && a.receiveStage.shareInstance == instance && a.receiveStage.connectivity == connectivity {
+		return a.receiveStage
+	}
+	for _, rec := range a.receiveSessions {
+		if rec.attachable() && rec.shareInstance == instance && rec.connectivity == connectivity {
+			return rec
+		}
+	}
+	return nil
+}
+
+func (a *Application) promoteRetainedTransferLocked(
+	ret *retainedReceiveRecord,
+	overrideConn engine.ConnectivityPolicy,
+	hasOverride bool,
+) error {
 	if ret.running || ret.discarding {
 		return errors.New("receive transfer is busy")
 	}
@@ -249,6 +275,15 @@ func (a *Application) promoteRetainedTransferLocked(ret *retainedReceiveRecord) 
 	if len(a.receives) >= maximumOperations {
 		return errors.New("application operation limit reached")
 	}
+	connectivity := sessionRec.connectivity
+	if hasOverride {
+		connectivity = overrideConn
+	}
+	attachCandidate := a.findAttachableSessionLocked(sessionRec.id, ret.shareInstance, connectivity)
+	sessionID := sessionRec.id
+	if attachCandidate != nil {
+		sessionID = attachCandidate.id
+	}
 	selectionCopy := *ret.selection
 	name := ret.destinationName
 	if name == "" {
@@ -258,10 +293,10 @@ func (a *Application) promoteRetainedTransferLocked(ret *retainedReceiveRecord) 
 	knownTotal := ret.knownTotalBytes()
 	tr := &receiveTransferRecord{
 		id:                    ret.viewID(),
-		sessionID:             sessionRec.id,
+		sessionID:             sessionID,
 		shareInstance:         ret.shareInstance,
 		capability:            sessionRec.capability,
-		connectivity:          sessionRec.connectivity,
+		connectivity:          connectivity,
 		selection:             &selectionCopy,
 		displayName:           name,
 		displayKind:           ret.displayKind(),
@@ -279,7 +314,7 @@ func (a *Application) promoteRetainedTransferLocked(ret *retainedReceiveRecord) 
 		state:                 ReceiveTransferPreparing,
 	}
 	a.receives[tr.id] = tr
-	a.launchReceiveTransferLocked(tr, engine.ReceiveResumeExisting, sessionRec)
+	a.launchReceiveTransferLocked(tr, engine.ReceiveResumeExisting, attachCandidate)
 	return nil
 }
 

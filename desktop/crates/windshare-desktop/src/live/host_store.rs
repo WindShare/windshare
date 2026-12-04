@@ -205,6 +205,11 @@ impl HostStore {
         queued
     }
 
+    pub fn clear_command_error(&mut self, cx: &mut Context<Self>) {
+        self.controller.clear_command_error();
+        self.refresh(cx);
+    }
+
     pub fn clear_receive_open_error(&mut self, cx: &mut Context<Self>) {
         self.controller.clear_receive_open_error();
         self.refresh(cx);
@@ -242,14 +247,26 @@ impl HostStore {
         queued
     }
 
-    pub fn receive_resume(&mut self, operation_id: &str, cx: &mut Context<Self>) -> bool {
-        let queued = self.controller.receive_resume(operation_id);
+    pub fn receive_resume(
+        &mut self,
+        operation_id: &str,
+        connectivity: Option<windshare_host::ReceiveConnectivity>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let queued = self.controller.receive_resume(operation_id, connectivity);
         self.refresh(cx);
         queued
     }
 
-    pub fn receive_redownload(&mut self, operation_id: &str, cx: &mut Context<Self>) -> bool {
-        let queued = self.controller.receive_redownload(operation_id);
+    pub fn receive_redownload(
+        &mut self,
+        operation_id: &str,
+        connectivity: Option<windshare_host::ReceiveConnectivity>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let queued = self
+            .controller
+            .receive_redownload(operation_id, connectivity);
         self.refresh(cx);
         queued
     }

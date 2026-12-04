@@ -95,6 +95,10 @@ impl DownloadDirectorySettings {
 
     pub fn reset_to_default(&mut self) {
         self.custom = None;
+        self.retry_save();
+    }
+
+    pub fn retry_save(&mut self) {
         self.persistence = match self.save() {
             Ok(()) => Persistence::Saved,
             Err(error) => {
@@ -161,4 +165,8 @@ pub fn select_download_directory(directory: PathBuf, cx: &mut App) {
 
 pub fn reset_download_directory(cx: &mut App) {
     cx.update_global::<DownloadDirectorySettings, _>(|settings, _| settings.reset_to_default());
+}
+
+pub fn retry_download_directory_save(cx: &mut App) {
+    cx.update_global::<DownloadDirectorySettings, _>(|settings, _| settings.retry_save());
 }

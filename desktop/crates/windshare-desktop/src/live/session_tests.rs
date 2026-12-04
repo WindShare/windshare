@@ -1,4 +1,4 @@
-use super::select_runtime_notice;
+use super::{RuntimeNotice, select_runtime_notice};
 use crate::localization::Language;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigPathOrigin, Connection, Failure,
@@ -81,7 +81,10 @@ fn select_runtime_notice_suppresses_only_matching_config_failure() {
             Some(&empty_env),
             Language::English,
         ),
-        Some("local failure".into())
+        Some(RuntimeNotice {
+            message: "local failure".into(),
+            dismissible: true,
+        })
     );
 
     assert_eq!(
@@ -92,6 +95,9 @@ fn select_runtime_notice_suppresses_only_matching_config_failure() {
             Some(&empty_env),
             Language::English,
         ),
-        Some("host closed".into())
+        Some(RuntimeNotice {
+            message: "host closed".into(),
+            dismissible: false,
+        })
     );
 }

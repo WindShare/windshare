@@ -411,12 +411,9 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	case ReceiveTransferPausing:
 	case ReceiveTransferCompleted:
 		view.CanDismiss = true
-	case ReceiveTransferPaused:
-		view.CanResume = !tr.shareStopped && !tr.needsNewLink && !tr.discarding
-		view.CanRedownload = !tr.shareStopped && !tr.discarding
-		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
-		view.CanDismiss = !tr.discarding && !tr.hasRetainedCheckpoint
 	default:
+		// Paused (including non-retryable OutcomePaused), partial, failed, and
+		// cancelled transfers share the same retryability and retention rules.
 		view.CanResume = tr.canRetry && !tr.shareStopped && !tr.needsNewLink && !tr.discarding
 		view.CanRedownload = !tr.shareStopped && !tr.discarding
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding

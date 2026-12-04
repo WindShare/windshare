@@ -129,15 +129,31 @@ impl Controller {
         })
     }
 
-    pub fn receive_resume(&self, operation_id: &str) -> bool {
+    pub fn receive_resume(
+        &self,
+        operation_id: &str,
+        connectivity: Option<crate::ReceiveConnectivity>,
+    ) -> bool {
         self.command(Command::ReceiveResume {
             operation_id: operation_id.into(),
+            receive: connectivity.map(|choice| ReceiveWireInput {
+                connectivity: Some(choice),
+                ..Default::default()
+            }),
         })
     }
 
-    pub fn receive_redownload(&self, operation_id: &str) -> bool {
+    pub fn receive_redownload(
+        &self,
+        operation_id: &str,
+        connectivity: Option<crate::ReceiveConnectivity>,
+    ) -> bool {
         self.command(Command::ReceiveRedownload {
             operation_id: operation_id.into(),
+            receive: connectivity.map(|choice| ReceiveWireInput {
+                connectivity: Some(choice),
+                ..Default::default()
+            }),
         })
     }
 

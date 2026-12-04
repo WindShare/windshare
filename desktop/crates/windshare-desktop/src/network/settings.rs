@@ -9,7 +9,7 @@ use crate::{
     live::Runtime,
     localization::{Text, language},
     model::{Action, Overlay},
-    preferences::{ReceiveConnectivityPreference, ReceiveConnectivitySettings},
+    preferences::{Persistence, ReceiveConnectivityPreference, ReceiveConnectivitySettings},
 };
 use gpui::{Context, Div, ElementId, FontWeight, prelude::*, px};
 use std::collections::BTreeSet;
@@ -85,7 +85,8 @@ impl Desktop {
 
     fn receive_connectivity_card(theme: Theme, cx: &Context<Self>) -> Div {
         let locale = language(cx);
-        let selected_choice = cx.global::<ReceiveConnectivitySettings>().choice;
+        let settings = cx.global::<ReceiveConnectivitySettings>();
+        let selected_choice = settings.choice;
         theme
             .card()
             .px(px(CARD_PADDING_X))
@@ -128,6 +129,33 @@ impl Desktop {
                         }),
                 ),
             )
+            .when(settings.persistence != Persistence::Saved, |card| {
+                let message = match settings.persistence {
+                    Persistence::LoadFailed => Text::ReceiveConnectionLoadFailed,
+                    _ => Text::ReceiveConnectionSaveFailed,
+                };
+                card.child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(12.))
+                        .child(
+                            theme
+                                .caption(locale.text(message))
+                                .text_color(Tone::Rose.text(theme)),
+                        )
+                        .child(
+                            Self::button(
+                                "retry-receive-connectivity",
+                                locale.text(Text::RetrySave),
+                                Icon::Settings,
+                                ButtonStyle::Secondary,
+                                Action::SetReceiveConnectivity(selected_choice),
+                                cx,
+                            )
+                            .compact(),
+                        ),
+                )
+            })
     }
 
     fn preference_button(

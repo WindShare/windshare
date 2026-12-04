@@ -172,6 +172,7 @@ fn selection_state_supports_exclusion_re_inclusion_and_three_state_propagation()
             folders: 1,
             files: 1,
             excluded: 2,
+            selected_file_bytes: None,
         }
     );
 
@@ -198,6 +199,7 @@ fn selection_state_supports_exclusion_re_inclusion_and_three_state_propagation()
             folders: 1,
             files: 0,
             excluded: 0,
+            selected_file_bytes: None,
         }
     );
     assert_eq!(
@@ -238,4 +240,31 @@ fn toggle_page_handles_partial_and_inherited_folder_pages() {
         EntrySelectionState::Selected
     );
     assert_eq!(selection.summary().excluded, 0);
+}
+
+#[test]
+fn selection_summary_reports_exact_size_only_for_pure_file_selections() {
+    let mut selection = SelectionState::default();
+    let root = vec!["root".to_owned()];
+    let f1 = file_entry("f1", "a.bin", "a.bin");
+    let f2 = file_entry("f2", "b.bin", "b.bin");
+    let dir = dir_entry("d1", "sub", "sub");
+
+    selection.select_page(&[f1.clone(), f2.clone()], &root);
+    assert_eq!(
+        selection.summary(),
+        SelectionSummary {
+            folders: 0,
+            files: 2,
+            excluded: 0,
+            selected_file_bytes: Some(256),
+        }
+    );
+    // Repeated select_page (Ctrl+A) stays idempotent instead of clearing.
+    selection.select_page(&[f1, f2], &root);
+    assert_eq!(selection.summary().files, 2);
+
+    // Adding a folder makes total size unknown until recursive discovery.
+    selection.toggle(&dir, &root);
+    assert_eq!(selection.summary().selected_file_bytes, None);
 }

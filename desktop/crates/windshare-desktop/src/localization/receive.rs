@@ -18,7 +18,13 @@ impl Language {
         format!("{} · {path}", self.text(Text::ChooseSaveFolder))
     }
 
-    pub fn selection_summary(self, folders: usize, files: usize, excluded: usize) -> String {
+    pub fn selection_summary(
+        self,
+        folders: usize,
+        files: usize,
+        excluded: usize,
+        selected_file_bytes: Option<u64>,
+    ) -> String {
         let mut parts = Vec::new();
         if folders > 0 {
             parts.push(match self {
@@ -38,7 +44,23 @@ impl Language {
                 Self::SimplifiedChinese => format!("排除 {excluded} 项"),
             });
         }
+        if let Some(bytes) = selected_file_bytes {
+            parts.push(Self::format_bytes(bytes));
+        }
         parts.join(" · ")
+    }
+
+    pub fn directory_item_count(self, count: usize, paginated: bool) -> String {
+        if paginated {
+            return match self {
+                Self::English => format!("{count} on page"),
+                Self::SimplifiedChinese => format!("本页 {count} 项"),
+            };
+        }
+        match self {
+            Self::English => format!("{count} {}", if count == 1 { "item" } else { "items" }),
+            Self::SimplifiedChinese => format!("{count} 项"),
+        }
     }
 
     pub fn receive_selection_action(self, folders: usize, files: usize, excluded: usize) -> String {

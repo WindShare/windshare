@@ -9,7 +9,8 @@ mod view;
 
 pub use appearance::{AppearanceSettings, select_appearance};
 pub use download_directory::{
-    DownloadDirectorySettings, reset_download_directory, select_download_directory,
+    DownloadDirectorySettings, reset_download_directory, retry_download_directory_save,
+    select_download_directory,
 };
 pub use notifications::{NotificationsPreference, NotificationsSettings, select_notifications};
 pub use receive_connectivity::{

@@ -3,11 +3,16 @@ mod browser;
 mod browser_rows;
 mod preview;
 mod preview_controller;
+mod preview_lightbox;
 mod preview_model;
 mod preview_view;
 mod single_file;
 mod state;
 mod transfer_dock;
+
+#[cfg(test)]
+#[path = "stage_tests.rs"]
+mod stage_tests;
 
 pub use state::{
     PendingResumeTarget, ReceiveUiState, content_path_text, file_icon_for_name, short_folder_name,
@@ -31,6 +36,52 @@ const LINK_BAR_MAX_WIDTH: f32 = 680.;
 const SINGLE_FILE_CARD_MAX_WIDTH: f32 = 760.;
 const TERMINAL_CARD_MAX_WIDTH: f32 = 540.;
 const RECEIVE_TITLE_HEIGHT: f32 = 36.;
+
+/// Single source of truth for routing the Receive workspace across session lifecycle
+/// states so the explorer-shell wrapper and inner stage view can never drift apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeReceiveStage {
+    LinkEntry { needs_key: bool },
+    Connecting { reconnecting: bool },
+    SingleFile,
+    Explorer,
+    Terminal { stopped: bool },
+}
+
+fn classify_native_receive_stage(session: Option<&ReceiveSession>) -> NativeReceiveStage {
+    let Some(session) = session else {
+        return NativeReceiveStage::LinkEntry { needs_key: false };
+    };
+    let has_browse_data =
+        session.root_loaded || session.page_error.is_some() || !session.entries.is_empty();
+    match session.state {
+        ReceiveSessionState::NeedsKey => NativeReceiveStage::LinkEntry { needs_key: true },
+        ReceiveSessionState::Connecting => NativeReceiveStage::Connecting {
+            reconnecting: false,
+        },
+        ReceiveSessionState::Failed => NativeReceiveStage::Terminal { stopped: false },
+        ReceiveSessionState::Stopped => {
+            if session.single_file.is_some() {
+                NativeReceiveStage::SingleFile
+            } else if !session.entries.is_empty() {
+                NativeReceiveStage::Explorer
+            } else {
+                NativeReceiveStage::Terminal { stopped: true }
+            }
+        }
+        ReceiveSessionState::Connected | ReceiveSessionState::Reconnecting => {
+            if session.single_file.is_some() {
+                NativeReceiveStage::SingleFile
+            } else if has_browse_data {
+                NativeReceiveStage::Explorer
+            } else {
+                NativeReceiveStage::Connecting {
+                    reconnecting: session.state == ReceiveSessionState::Reconnecting,
+                }
+            }
+        }
+    }
+}
 
 impl Desktop {
     pub fn receive_workspace_page(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -107,7 +158,7 @@ impl Desktop {
         )
     }
 
-    fn active_native_explorer_session<'a>(
+    pub(super) fn active_native_explorer_session<'a>(
         &'a self,
         cx: &'a Context<Self>,
     ) -> Option<(&'a Model, &'a ReceiveSession)> {
@@ -116,18 +167,8 @@ impl Desktop {
         };
         let model = session_runtime.model(cx);
         let session = model.receive_session.as_ref()?;
-        if session.single_file.is_some() {
-            return None;
-        }
-        let browsing = match session.state {
-            ReceiveSessionState::Connected => session.root_loaded || session.page_error.is_some(),
-            ReceiveSessionState::Reconnecting => true,
-            ReceiveSessionState::Stopped => !session.entries.is_empty(),
-            ReceiveSessionState::NeedsKey
-            | ReceiveSessionState::Connecting
-            | ReceiveSessionState::Failed => false,
-        };
-        browsing.then_some((model.as_ref(), session))
+        (classify_native_receive_stage(Some(session)) == NativeReceiveStage::Explorer)
+            .then_some((model.as_ref(), session))
     }
 
     pub(super) fn receive_link_action_row(
@@ -179,53 +220,47 @@ impl Desktop {
             return column();
         };
         let model = session_runtime.model(cx);
-        let Some(receive_session) = model.receive_session.as_ref() else {
-            return self.native_link_entry(theme, model, false, layout, cx);
-        };
-        match receive_session.state {
-            ReceiveSessionState::NeedsKey => self.native_link_entry(theme, model, true, layout, cx),
-            ReceiveSessionState::Connecting => self.native_connecting_view(theme, layout, cx),
-            ReceiveSessionState::Failed => {
-                Self::native_session_terminal_view(theme, receive_session, false, layout, cx)
+        let receive_session = model.receive_session.as_ref();
+        match classify_native_receive_stage(receive_session) {
+            NativeReceiveStage::LinkEntry { needs_key } => {
+                self.native_link_entry(theme, model, needs_key, layout, cx)
             }
-            ReceiveSessionState::Stopped
-                if receive_session.entries.is_empty() && receive_session.single_file.is_none() =>
-            {
-                Self::native_session_terminal_view(theme, receive_session, true, layout, cx)
+            NativeReceiveStage::Connecting { reconnecting } => {
+                self.native_connecting_view(theme, reconnecting, layout, cx)
             }
-            ReceiveSessionState::Connected
-                if !receive_session.root_loaded && receive_session.page_error.is_none() =>
-            {
-                self.native_connecting_view(theme, layout, cx)
-            }
-            ReceiveSessionState::Connected
-            | ReceiveSessionState::Reconnecting
-            | ReceiveSessionState::Stopped => receive_session.single_file.as_ref().map_or_else(
-                || self.native_explorer_view(theme, model, receive_session, cx),
-                |single| {
-                    let inline = self.find_inline_single_file_transfer(model, receive_session);
-                    theme
-                        .card()
-                        .w_full()
-                        .max_w(px(SINGLE_FILE_CARD_MAX_WIDTH))
-                        .mx_auto()
-                        .rounded(px(22.))
-                        .p(px(layout.panel_padding()))
-                        .child(self.native_single_file_view(
-                            theme,
-                            model,
-                            receive_session,
-                            single,
-                            inline,
-                            layout,
-                            cx,
-                        ))
-                },
+            NativeReceiveStage::Terminal { stopped } => receive_session.map_or_else(
+                || self.native_link_entry(theme, model, false, layout, cx),
+                |session| Self::native_session_terminal_view(theme, session, stopped, layout, cx),
             ),
+            NativeReceiveStage::Explorer => receive_session.map_or_else(
+                || self.native_link_entry(theme, model, false, layout, cx),
+                |session| self.native_explorer_view(theme, model, session, cx),
+            ),
+            NativeReceiveStage::SingleFile => {
+                let Some(session) = receive_session else {
+                    return self.native_link_entry(theme, model, false, layout, cx);
+                };
+                let Some(single) = session.single_file.as_ref() else {
+                    return self.native_explorer_view(theme, model, session, cx);
+                };
+                let inline = self.find_inline_single_file_transfer(model, session);
+                theme
+                    .card()
+                    .w_full()
+                    .max_w(px(SINGLE_FILE_CARD_MAX_WIDTH))
+                    .mx_auto()
+                    .rounded(px(22.))
+                    .p(px(layout.panel_padding()))
+                    .child(
+                        self.native_single_file_view(
+                            theme, model, session, single, inline, layout, cx,
+                        ),
+                    )
+            }
         }
     }
 
-    fn find_inline_single_file_transfer<'a>(
+    pub(super) fn find_inline_single_file_transfer<'a>(
         &self,
         model: &'a Model,
         session: &ReceiveSession,
@@ -342,7 +377,25 @@ impl Desktop {
                             column()
                                 .gap(px(8.))
                                 .pt(px(4.))
-                                .child(theme.caption(locale.text(Text::DecryptionKeyPrompt)))
+                                .child(
+                                    row()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            theme.caption(locale.text(Text::DecryptionKeyPrompt)),
+                                        )
+                                        .child(
+                                            Self::button(
+                                                "cancel-needs-key",
+                                                locale.text(Text::Cancel),
+                                                Icon::Close,
+                                                ButtonStyle::Quiet,
+                                                Action::ResetReceive,
+                                                cx,
+                                            )
+                                            .compact(),
+                                        ),
+                                )
                                 .child(
                                     row()
                                         .w_full()
@@ -499,22 +552,37 @@ impl Desktop {
         )
     }
 
-    fn native_connecting_view(&self, theme: Theme, layout: FlowLayout, cx: &Context<Self>) -> Div {
+    fn native_connecting_view(
+        &self,
+        theme: Theme,
+        reconnecting: bool,
+        layout: FlowLayout,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
+        let (title, detail, tone) = if reconnecting {
+            (
+                Text::Reconnecting,
+                Text::ReconnectingSenderDetail,
+                Tone::Peach,
+            )
+        } else {
+            (Text::OpeningShare, Text::ConnectingSecurely, Tone::Lavender)
+        };
         column()
             .items_center()
             .gap(px(18.))
             .child(scaled_spirit(
                 "receive-connecting-spirit",
                 SpiritMood::Receiving,
-                Tone::Lavender,
+                tone,
                 layout.scene_scale(),
                 cx.reduce_motion(),
             ))
-            .child(theme.heading(locale.text(Text::OpeningShare), 26.))
+            .child(theme.heading(locale.text(title), 26.))
             .child(
                 theme
-                    .label(locale.text(Text::ConnectingSecurely), 16.)
+                    .label(locale.text(detail), 16.)
                     .text_color(theme.muted_text()),
             )
             .child(

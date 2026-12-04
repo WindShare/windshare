@@ -72,6 +72,9 @@ fn sanitizes_and_soft_wraps_minified_text_safely() {
             .lines()
             .all(|line| line.chars().count() <= MAX_DISPLAY_LINE_CHARS)
     );
+    // Clipboard copy text preserves tabs and long single lines without soft-wrapping.
+    assert_eq!(sanitize_copy_text(raw), "line1\n\tindentedhidden\n");
+    assert_eq!(sanitize_copy_text(&minified), minified);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use super::{
     preview_model::can_preview_entry,
-    state::{EntrySelectionState, content_path_text},
+    state::{EntrySelectionState, content_path_text, display_width_columns},
     transfer_dock::{matching_resumable_transfers, select_share_transfer_dock},
 };
 use crate::{
@@ -10,8 +10,8 @@ use crate::{
     preferences::DownloadDirectorySettings,
 };
 use gpui::{Div, Role, div, prelude::*, px};
-use windshare_host::{Model, ReceiveSession, ReceiveSessionState};
-use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
+use windshare_host::{Model, ReceiveConnectivity, ReceiveSession, ReceiveSessionState};
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row, text_tooltip};
 
 /// Compact icon-only `Button` width: 9px padding each side + 18px icon + 2px border.
 pub(super) const ICON_ACTION_WIDTH: f32 = 38.;
@@ -94,7 +94,7 @@ impl Desktop {
                         col.child(Self::explorer_breadcrumbs(theme, session, cx))
                     })
                     .when(show_reconnecting, |col| {
-                        col.child(Self::explorer_reconnecting_banner(theme, cx))
+                        col.child(Self::session_reconnecting_banner(theme, cx))
                     })
                     .when_some(mismatch, |col, target| {
                         col.child(Self::resume_mismatch_banner(theme, target, cx))
@@ -138,7 +138,7 @@ impl Desktop {
             .child(self.explorer_footer(theme, session, cx))
     }
 
-    fn explorer_reconnecting_banner(theme: Theme, cx: &Context<Self>) -> Div {
+    pub(super) fn session_reconnecting_banner(theme: Theme, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         column()
             .gap(px(8.))
@@ -195,23 +195,42 @@ impl Desktop {
             && matches!(session.state, ReceiveSessionState::Connected)
             && !session.loading_page;
 
+        let policy_or_route = match session.connectivity {
+            Some(ReceiveConnectivity::RelayOnly) => {
+                Some((Text::ReceiveConnectionRelayOnly, Tone::Neutral))
+            }
+            Some(ReceiveConnectivity::P2pOnly) => {
+                Some((Text::ReceiveConnectionP2pOnly, Tone::Mint))
+            }
+            _ => session.content_path.map(content_path_text),
+        };
+
         row()
             .justify_between()
-            .flex_wrap()
             .gap(px(12.))
             .child(
                 row()
                     .flex_1()
                     .min_w_0()
                     .gap(px(10.))
-                    .flex_wrap()
                     .when_some(title, |el, heading| {
-                        el.child(theme.heading(heading, 20.).min_w_0().truncate())
+                        let long = display_width_columns(&heading) > 24;
+                        el.child(
+                            theme
+                                .heading(heading.clone(), 20.)
+                                .id("rx-session-title")
+                                .min_w_0()
+                                .truncate()
+                                .when(long, |node| node.tooltip(text_tooltip(heading))),
+                        )
                     })
-                    .child(theme.badge(locale.text(status_text), status_tone))
-                    .when_some(session.content_path, |el, path| {
-                        let (label, tone) = content_path_text(path);
-                        el.child(theme.badge(locale.text(label), tone))
+                    .child(
+                        theme
+                            .badge(locale.text(status_text), status_tone)
+                            .flex_shrink_0(),
+                    )
+                    .when_some(policy_or_route, |el, (label, tone)| {
+                        el.child(theme.badge(locale.text(label), tone).flex_shrink_0())
                     }),
             )
             .child(
@@ -304,6 +323,12 @@ impl Desktop {
                             .label(locale.text(Text::ColumnName), 13.)
                             .text_color(theme.muted_text()),
                     )
+                    .when(summary.is_empty(), |el| {
+                        el.child(theme.caption(locale.directory_item_count(
+                            session.entries.len(),
+                            session.page_index > 0 || session.has_more,
+                        )))
+                    })
                     .when(!summary.is_empty(), |el| {
                         el.child(
                             theme
@@ -312,6 +337,7 @@ impl Desktop {
                                         summary.folders,
                                         summary.files,
                                         summary.excluded,
+                                        summary.selected_file_bytes,
                                     ),
                                     13.,
                                 )
@@ -337,9 +363,27 @@ impl Desktop {
     fn explorer_breadcrumbs(theme: Theme, session: &ReceiveSession, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         let last_idx = session.breadcrumbs.len().saturating_sub(1);
+        let parent_idx = session.breadcrumbs.len().saturating_sub(2);
+        let parent_session = session.session_id.clone();
         row()
             .flex_wrap()
             .gap(px(2.))
+            .child(
+                Button::new("rx-parent-dir", "")
+                    .icon(Icon::ArrowLeft)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .tooltip(locale.text(Text::ParentFolder))
+                    .disabled(session.loading_page)
+                    .on_press(cx.listener(move |this, (), window, cx| {
+                        this.browse_native_breadcrumb(
+                            parent_session.clone(),
+                            parent_idx,
+                            window,
+                            cx,
+                        );
+                    })),
+            )
             .children(
                 session
                     .breadcrumbs

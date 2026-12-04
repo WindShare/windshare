@@ -29,6 +29,8 @@ pub struct SelectionSummary {
     pub folders: usize,
     pub files: usize,
     pub excluded: usize,
+    /// Exact total size only when the selection consists purely of files with known sizes.
+    pub selected_file_bytes: Option<u64>,
 }
 
 impl SelectionSummary {
@@ -45,10 +47,10 @@ pub struct BuiltSelection {
     pub single_canonical_path: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryTransferBadge {
     Downloading,
-    Downloaded,
+    Downloaded { reveal_target: String },
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +59,7 @@ struct SelectionOverride {
     node_id: String,
     canonical_path: String,
     name: String,
+    size: Option<u64>,
     selected: bool,
     /// Authenticated directory IDs from the share's top breadcrumb down to
     /// this entry's parent (excluding this entry's own node ID).
@@ -165,6 +168,7 @@ impl SelectionState {
                 node_id: entry.node_id.clone(),
                 canonical_path: entry.canonical_path.clone(),
                 name: entry.name.clone(),
+                size: entry.size,
                 selected,
                 parent_ancestry: parent_ancestry.to_vec(),
             },
@@ -216,6 +220,12 @@ impl SelectionState {
         }
     }
 
+    pub fn select_page(&mut self, entries: &[ReceiveEntry], parent_ancestry: &[String]) {
+        for entry in entries {
+            let _ = self.set(entry, parent_ancestry, true);
+        }
+    }
+
     pub fn summary(&self) -> SelectionSummary {
         let mut summary = SelectionSummary::default();
         for rule in self.directories.values() {
@@ -225,12 +235,26 @@ impl SelectionState {
                 summary.excluded += 1;
             }
         }
+        let mut file_bytes = 0_u64;
+        let mut all_file_sizes_known = true;
         for rule in self.files.values() {
             if rule.selected {
                 summary.files += 1;
+                if let Some(size) = rule.size {
+                    file_bytes = file_bytes.saturating_add(size);
+                } else {
+                    all_file_sizes_known = false;
+                }
             } else {
                 summary.excluded += 1;
             }
+        }
+        if summary.folders == 0
+            && summary.excluded == 0
+            && summary.files > 0
+            && all_file_sizes_known
+        {
+            summary.selected_file_bytes = Some(file_bytes);
         }
         summary
     }
@@ -501,6 +525,10 @@ impl ReceiveUiState {
         self.selection.toggle_page(entries, parent_ancestry);
     }
 
+    pub fn select_page(&mut self, entries: &[ReceiveEntry], parent_ancestry: &[String]) {
+        self.selection.select_page(entries, parent_ancestry);
+    }
+
     pub fn entry_selection_state(
         &self,
         entry: &ReceiveEntry,
@@ -560,7 +588,9 @@ impl ReceiveUiState {
                     if transfer.is_active() {
                         Some(EntryTransferBadge::Downloading)
                     } else if transfer.state == ReceiveTransferState::Completed {
-                        Some(EntryTransferBadge::Downloaded)
+                        Some(EntryTransferBadge::Downloaded {
+                            reveal_target: transfer.reveal_target().to_owned(),
+                        })
                     } else {
                         None
                     }
@@ -569,8 +599,19 @@ impl ReceiveUiState {
     }
 
     pub fn is_entry_downloading(&self, model: &Model, canonical_path: &str) -> bool {
-        self.entry_transfer_badge(model, canonical_path) == Some(EntryTransferBadge::Downloading)
+        matches!(
+            self.entry_transfer_badge(model, canonical_path),
+            Some(EntryTransferBadge::Downloading)
+        )
     }
+}
+
+/// Estimates display width in Latin-column units (non-ASCII counts as 2) to decide
+/// whether a truncated filename or folder heading benefits from a full-name tooltip.
+pub fn display_width_columns(text: &str) -> usize {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum()
 }
 
 pub fn file_icon_for_name(name: &str) -> (Icon, Tone) {

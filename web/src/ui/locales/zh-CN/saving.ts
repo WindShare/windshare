@@ -51,7 +51,7 @@ export const saving: typeof English = {
   storageFull: '浏览器空间不足，请释放空间或减少所选项目。',
   tooLarge: '所选内容过大，无法通过浏览器直接下载。',
   cannotSave: '当前浏览器无法保存所选项目。',
-  desktopGuidance: '内容过大，无法通过浏览器保存。请安装 WindShare，再使用 wind get 和此分享链接下载。',
+  desktopGuidance: '内容过大，无法通过浏览器保存。请使用 WindShare 桌面端打开此链接，或通过 wind get 下载。',
   recommended: '推荐',
   downloadAction: '下载操作',
   cancel: '取消',

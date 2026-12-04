@@ -308,6 +308,10 @@ impl Controller {
         queued
     }
 
+    pub fn clear_command_error(&self) {
+        self.shared.update(|draft| draft.set_command_error(None));
+    }
+
     fn operation_id(&self, kind: &str) -> String {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         format!("{kind}:{sequence}")

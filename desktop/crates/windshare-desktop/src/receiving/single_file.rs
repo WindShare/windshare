@@ -222,9 +222,7 @@ impl Desktop {
                         .text_center()
                         .max_w(px(620.)),
                 )
-                .child(Self::inline_single_file_preview(
-                    theme, session, entry, preview, layout, cx,
-                ))
+                .child(self.inline_single_file_preview(theme, session, entry, preview, layout, cx))
         } else {
             column()
                 .items_center()
@@ -241,15 +239,22 @@ impl Desktop {
                     col.child(theme.caption(size_label))
                 })
                 .when_some(active_preview, |col, preview| {
-                    col.child(Self::inline_single_file_preview(
-                        theme, session, entry, preview, layout, cx,
-                    ))
+                    col.child(
+                        self.inline_single_file_preview(theme, session, entry, preview, layout, cx),
+                    )
                 })
         };
+
+        let show_reconnecting = session.state == ReceiveSessionState::Reconnecting
+            && !inline_transfer
+                .is_some_and(|transfer| transfer.state == ReceiveTransferState::Reconnecting);
 
         column()
             .gap(px(if showing_media_stage { 14. } else { 22. }))
             .child(Self::native_session_topbar(theme, session, None, false, cx))
+            .when(show_reconnecting, |col| {
+                col.child(Self::session_reconnecting_banner(theme, cx))
+            })
             .when_some(mismatch, |col, target| {
                 col.child(Self::resume_mismatch_banner(theme, target, cx))
             })

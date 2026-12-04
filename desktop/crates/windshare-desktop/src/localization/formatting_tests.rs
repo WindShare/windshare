@@ -498,12 +498,24 @@ fn engine_receive_failures_localize_without_leaking_raw_internal_codes() {
 #[test]
 fn receive_selection_and_loading_formatters_render_en_and_zh() {
     assert_eq!(
-        Language::English.selection_summary(1, 2, 1),
+        Language::English.selection_summary(1, 2, 1, None),
         "1 folder · 2 files · 1 excluded"
     );
     assert_eq!(
-        Language::SimplifiedChinese.selection_summary(1, 2, 1),
+        Language::SimplifiedChinese.selection_summary(1, 2, 1, None),
         "1 个文件夹 · 2 个文件 · 排除 1 项"
+    );
+    assert_eq!(
+        Language::English.selection_summary(0, 2, 0, Some(2_048)),
+        "2 files · 2.0 KB"
+    );
+    assert_eq!(
+        Language::SimplifiedChinese.directory_item_count(12, false),
+        "12 项"
+    );
+    assert_eq!(
+        Language::English.directory_item_count(256, true),
+        "256 on page"
     );
     assert_eq!(
         Language::English.receive_selection_action(1, 0, 2),

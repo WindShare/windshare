@@ -5,7 +5,7 @@ use crate::{
     localization::{Text, language},
     model::{Overlay, Page, ShareSource},
 };
-use gpui::{App, AppContext, Context, Entity, Subscription, Window};
+use gpui::{App, AppContext, Context, Div, Entity, Subscription, Window, prelude::*, px};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -16,6 +16,7 @@ use windshare_host::{
     Model, Nickname, RelayMode, RelayPreferences, SavedRelay, ShareState as HostShareState,
     StopOutcome,
 };
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, row};
 
 pub const PREVIEW_DEFAULT_FRONTEND: &str = "https://windshare.top";
 const PREVIEW_REMAINING_BYTES: u64 = 1_932_735_283;
@@ -38,6 +39,12 @@ fn share_operation_id(shares: &[crate::model::Share], id: usize) -> Option<&str>
                 None
             }
         })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeNotice {
+    pub message: String,
+    pub dismissible: bool,
 }
 
 pub enum Runtime {
@@ -167,7 +174,7 @@ impl Runtime {
         &self,
         rendered_config: Option<&windshare_host::ConfigFailure>,
         cx: &App,
-    ) -> Option<String> {
+    ) -> Option<RuntimeNotice> {
         let Self::Native(session) = self else {
             return None;
         };
@@ -515,6 +522,47 @@ impl Desktop {
         })
     }
 
+    pub(crate) fn dismiss_runtime_notice(&mut self, cx: &mut Context<Self>) {
+        if let Runtime::Native(session) = &mut self.runtime {
+            session.error = None;
+            let host = session.host.clone();
+            host.update(cx, HostStore::clear_command_error);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn runtime_notice_card(
+        theme: Theme,
+        notice: RuntimeNotice,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        theme.card().px(px(18.)).py(px(14.)).child(
+            row()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    theme
+                        .label(notice.message, 15.)
+                        .text_color(Tone::Rose.text(theme))
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .when(notice.dismissible, |el| {
+                    el.child(
+                        Button::new("dismiss-runtime-notice", "")
+                            .icon(Icon::Close)
+                            .style(ButtonStyle::Ghost)
+                            .compact()
+                            .tooltip(locale.text(Text::CloseNotice))
+                            .on_press(cx.listener(|this, (), _, cx| {
+                                this.dismiss_runtime_notice(cx);
+                            })),
+                    )
+                }),
+        )
+    }
+
     pub fn stop_native_share(&self, id: usize, cx: &mut App) -> StopOutcome {
         let Runtime::Native(session) = &self.runtime else {
             return StopOutcome::AlreadyEnded;
@@ -547,9 +595,12 @@ fn select_runtime_notice(
     connection: &Connection,
     rendered_config: Option<&windshare_host::ConfigFailure>,
     locale: crate::localization::Language,
-) -> Option<String> {
+) -> Option<RuntimeNotice> {
     if let Some(error) = session_error {
-        return Some(error.to_owned());
+        return Some(RuntimeNotice {
+            message: error.to_owned(),
+            dismissible: true,
+        });
     }
     if let Some(error) = command_error {
         // Suppress the global command banner when the active page card already
@@ -558,11 +609,17 @@ fn select_runtime_notice(
         let duplicated =
             rendered_config.is_some() && error.config_failure.as_deref() == rendered_config;
         if !duplicated {
-            return Some(locale.failure_message(error));
+            return Some(RuntimeNotice {
+                message: locale.failure_message(error),
+                dismissible: true,
+            });
         }
     }
     if let Connection::Closed(Err(error)) = connection {
-        Some(error.clone())
+        Some(RuntimeNotice {
+            message: error.clone(),
+            dismissible: false,
+        })
     } else {
         None
     }

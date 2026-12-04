@@ -1,14 +1,17 @@
 use super::preview_model::{
     AUTO_PREVIEW_TIMEOUT_MS, adjacent_preview_entry, file_preview_capability,
-    oriented_dimensions_match, sanitize_preview_text,
+    oriented_dimensions_match, sanitize_copy_text, sanitize_preview_text,
 };
 use crate::{
     desktop::Desktop,
+    flow_state::{CopyFeedback, CopyTarget},
     live::Runtime,
     localization::{Language, Text},
     model::Overlay,
 };
-use gpui::{App, Context, Image, ImageFormat, RenderImage, SharedString, SvgRenderer, Window};
+use gpui::{
+    App, ClipboardItem, Context, Image, ImageFormat, RenderImage, SharedString, SvgRenderer, Window,
+};
 use std::{sync::Arc, time::Duration};
 use windshare_host::{
     Failure, PreviewCancelToken, ReceiveEntry, ReceivePreviewData, ReceivePreviewError,
@@ -60,6 +63,7 @@ pub enum PreviewContent {
     },
     Text {
         text: SharedString,
+        copy_text: SharedString,
         file_size: u64,
         truncated: bool,
     },
@@ -75,6 +79,7 @@ pub struct ActiveReceivePreview {
     pub name: String,
     pub expected_size: Option<u64>,
     pub inline: bool,
+    pub actual_size: bool,
     pub generation: u64,
     pub content: PreviewContent,
     _cancel: CancelOnDrop,
@@ -118,6 +123,7 @@ enum DecodedPreview {
     },
     Text {
         text: SharedString,
+        copy_text: SharedString,
         file_size: u64,
         truncated: bool,
     },
@@ -158,9 +164,11 @@ fn fetch_and_decode_preview(
             truncated,
             text,
         }) => {
+            let copy_text = sanitize_copy_text(&text);
             let clean = sanitize_preview_text(&text);
             FetchOutcome::Ready(DecodedPreview::Text {
                 text: SharedString::from(clean.text),
+                copy_text: SharedString::from(copy_text),
                 file_size,
                 truncated,
             })
@@ -245,14 +253,56 @@ impl Desktop {
     }
 
     pub fn expand_inline_receive_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.receive_ui.active_preview.is_none() {
+        let Some(active) = self.receive_ui.active_preview.as_mut() else {
             return;
-        }
+        };
+        active.actual_size = false;
         if !matches!(
             self.overlays.last().map(|frame| &frame.content),
             Some(Overlay::ReceivePreview)
         ) {
             self.open_overlay(Overlay::ReceivePreview, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn copy_active_preview_text(&mut self, cx: &mut Context<Self>) {
+        let Some((generation, copy_text)) =
+            self.receive_ui.active_preview.as_ref().and_then(|active| {
+                if let PreviewContent::Text { copy_text, .. } = &active.content
+                    && !copy_text.is_empty()
+                {
+                    Some((active.generation, copy_text.to_string()))
+                } else {
+                    None
+                }
+            })
+        else {
+            return;
+        };
+        let bytes = copy_text.len();
+        cx.write_to_clipboard(ClipboardItem::new_string(copy_text));
+        let revision = self.next_operation();
+        self.copy_feedback = CopyFeedback::Copied {
+            target: CopyTarget::ReceivePreviewText { generation },
+            revision,
+        };
+        tracing::info!(
+            event = "desktop.receive_preview_text_copied",
+            session = std::process::id(),
+            generation,
+            bytes,
+        );
+        Self::schedule_copy_feedback_reset(revision, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_receive_preview_zoom(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.receive_ui.active_preview.as_mut() else {
+            return;
+        };
+        if matches!(active.content, PreviewContent::Image { .. }) {
+            active.actual_size = !active.actual_size;
             cx.notify();
         }
     }
@@ -394,6 +444,7 @@ impl Desktop {
             name: entry.name.clone(),
             expected_size: entry.size,
             inline,
+            actual_size: false,
             generation,
             content: PreviewContent::Loading { automatic },
             _cancel: CancelOnDrop(cancel),
@@ -440,12 +491,14 @@ impl Desktop {
             }
             FetchOutcome::Ready(DecodedPreview::Text {
                 text,
+                copy_text,
                 file_size,
                 truncated,
             }) => {
                 if let Some(active) = self.receive_ui.active_preview.as_mut() {
                     active.content = PreviewContent::Text {
                         text,
+                        copy_text,
                         file_size,
                         truncated,
                     };
@@ -503,8 +556,23 @@ impl Desktop {
             self.overlays.last().map(|frame| &frame.content),
             Some(Overlay::ReceivePreview)
         );
-        if !on_preview
-            || key.modifiers.control
+        if !on_preview {
+            return false;
+        }
+        let command = (key.modifiers.control || key.modifiers.platform)
+            && !key.modifiers.alt
+            && !key.modifiers.shift;
+        if command && key.key == "c" {
+            let has_text = self.receive_ui.active_preview.as_ref().is_some_and(|p| {
+                matches!(&p.content, PreviewContent::Text { copy_text, .. } if !copy_text.is_empty())
+            });
+            if has_text {
+                self.copy_active_preview_text(cx);
+                return true;
+            }
+            return false;
+        }
+        if key.modifiers.control
             || key.modifiers.alt
             || key.modifiers.platform
             || key.modifiers.shift
