@@ -52,16 +52,20 @@ type routeMetricIndex struct {
 	byInterface map[int]uint32
 }
 
-// Allocation is bounded before opening sockets. Interfaces are prioritized by
-// default-route presence and non-VPN/VPN/virtual class while round-robin
-// interface/family buckets still retain IPv6 and secondary interfaces when one
-// interface has many IPs.
+type orderedAddressBuckets struct {
+	primary  []addressBucketKey
+	fallback []addressBucketKey
+}
+
+// Allocation is bounded before opening sockets. Routed, LAN, and VPN buckets
+// interleave across interface/family so one multi-IP NIC cannot starve IPv6 or
+// overlays; unrouted host-local virtual switches only consume leftover slots.
 func selectAddresses(addresses []networkstate.Address, routes []networkstate.Route) []netip.Addr {
 	eligible := filterEligibleAddresses(addresses)
 	routeMetrics := indexDefaultRoutes(routes)
 	groups, bucketClass := groupAddressBuckets(eligible)
-	buckets := orderAddressBuckets(groups, bucketClass, routeMetrics)
-	return interleaveBucketAddresses(buckets, groups, len(eligible))
+	ordered := orderAddressBuckets(groups, bucketClass, routeMetrics)
+	return interleaveBucketAddresses(ordered, groups, len(eligible))
 }
 
 func filterEligibleAddresses(addresses []networkstate.Address) []networkstate.Address {
@@ -132,14 +136,14 @@ func groupAddressBuckets(
 }
 
 // Partition buckets by priority tier and interleave IPv4/IPv6 within each tier
-// so non-VPN default-route uplinks lead both families, unrouted non-virtual
-// LANs precede overlay VPNs, and host-local virtual switches cannot starve
-// overlays out of MaxAddressesPerPath.
+// so non-VPN default-route uplinks lead both families and unrouted non-virtual
+// LANs precede overlay VPNs. Unrouted virtual switches stay in a fallback phase
+// so host-local bridges cannot outrank or evict extra IPs on real/VPN NICs.
 func orderAddressBuckets(
 	groups map[addressBucketKey][]netip.Addr,
 	bucketClass map[addressBucketKey]int,
 	routes routeMetricIndex,
-) []addressBucketKey {
+) orderedAddressBuckets {
 	var tierFamilies [bucketTierCount][2][]addressBucketInfo
 	for k := range groups {
 		family, familySlot := 4, 0
@@ -154,23 +158,27 @@ func orderAddressBuckets(
 			classRank: classRank,
 		})
 	}
-	var buckets []addressBucketKey
+	var ordered orderedAddressBuckets
 	for tier := range bucketTierCount {
 		for familySlot := range 2 {
 			slices.SortFunc(tierFamilies[tier][familySlot], compareBucketInfo)
+		}
+		target := &ordered.primary
+		if tier == bucketTierUnroutedVirtual {
+			target = &ordered.fallback
 		}
 		v4 := tierFamilies[tier][0]
 		v6 := tierFamilies[tier][1]
 		for i := 0; i < max(len(v4), len(v6)); i++ {
 			if i < len(v4) {
-				buckets = append(buckets, v4[i].key)
+				*target = append(*target, v4[i].key)
 			}
 			if i < len(v6) {
-				buckets = append(buckets, v6[i].key)
+				*target = append(*target, v6[i].key)
 			}
 		}
 	}
-	return buckets
+	return ordered
 }
 
 func compareBucketInfo(a, b addressBucketInfo) int {
@@ -184,19 +192,32 @@ func compareBucketInfo(a, b addressBucketInfo) int {
 }
 
 func interleaveBucketAddresses(
-	buckets []addressBucketKey,
+	ordered orderedAddressBuckets,
 	groups map[addressBucketKey][]netip.Addr,
 	total int,
 ) []netip.Addr {
 	result := make([]netip.Addr, 0, min(total, socketauthority.MaxAddressesPerPath))
-	for round := 0; len(result) < socketauthority.MaxAddressesPerPath; round++ {
+	result = appendInterleavedBuckets(result, ordered.primary, groups, socketauthority.MaxAddressesPerPath)
+	return appendInterleavedBuckets(result, ordered.fallback, groups, socketauthority.MaxAddressesPerPath)
+}
+
+func appendInterleavedBuckets(
+	result []netip.Addr,
+	buckets []addressBucketKey,
+	groups map[addressBucketKey][]netip.Addr,
+	limit int,
+) []netip.Addr {
+	if len(buckets) == 0 || len(result) >= limit {
+		return result
+	}
+	for round := 0; len(result) < limit; round++ {
 		added := false
 		for _, key := range buckets {
 			if round < len(groups[key]) {
 				result = append(result, groups[key][round])
 				added = true
 			}
-			if len(result) == socketauthority.MaxAddressesPerPath {
+			if len(result) == limit {
 				return result
 			}
 		}

@@ -58,8 +58,8 @@ func TestAddressSelectionFiltersFakeIPAndPrioritizesRoutedPhysicalInterfaces(t *
 		netip.MustParseAddr("10.10.0.1"),
 		netip.MustParseAddr("100.80.102.46"),
 		netip.MustParseAddr("fd7a:115c:a1e0::1"),
-		netip.MustParseAddr("172.31.192.1"),
 		netip.MustParseAddr("fdfe::1"),
+		netip.MustParseAddr("172.31.192.1"),
 	}
 	if got := selectAddresses(inputs, routes); !slices.Equal(got, want) {
 		t.Fatalf("selectAddresses = %v, want %v", got, want)
@@ -183,6 +183,89 @@ func TestAddressSelectionPreventsVirtualBridgesFromEvictingOverlayVPN(t *testing
 	if !slices.Equal(got[:len(wantPrefix)], wantPrefix) {
 		t.Fatalf("prefix = %v, want %v (full=%v)", got[:len(wantPrefix)], wantPrefix, got)
 	}
+}
+
+func TestAddressSelectionKeepsSecondaryPrimaryIPsAheadOfVirtualBridges(t *testing.T) {
+	t.Run("secondary-primary-ips-survive-many-virtual-bridges", func(t *testing.T) {
+		inputs := []networkstate.Address{
+			// Routed physical NIC with multiple IPv4 subnets and dual GUA + ULA IPv6.
+			{InterfaceIndex: 25, Class: networkstate.ClassWiFi, IP: netip.MustParseAddr("192.168.1.10")},
+			{InterfaceIndex: 25, Class: networkstate.ClassWiFi, IP: netip.MustParseAddr("10.0.0.5")},
+			{InterfaceIndex: 25, Class: networkstate.ClassWiFi, IP: netip.MustParseAddr("fdfe::1")},
+			{InterfaceIndex: 25, Class: networkstate.ClassWiFi, IP: netip.MustParseAddr("240e:390::2")},
+			{InterfaceIndex: 25, Class: networkstate.ClassWiFi, IP: netip.MustParseAddr("240e:390::1")},
+			// Overlay VPN still gets Round 0 ahead of the physical NIC's Round 1+ extras.
+			{InterfaceIndex: 30, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("100.80.102.46")},
+			{InterfaceIndex: 30, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("fd7a:115c:a1e0::1")},
+		}
+		for i := 0; i < 20; i++ {
+			inputs = append(inputs, networkstate.Address{
+				InterfaceIndex: 2 + i,
+				Class:          networkstate.ClassVirtual,
+				IP:             netip.MustParseAddr(fmt.Sprintf("172.%d.0.1", 17+i)),
+			})
+		}
+		routes := []networkstate.Route{
+			{InterfaceIndex: 25, Family: 4, Metric: 25},
+			{InterfaceIndex: 25, Family: 6, Metric: 25},
+		}
+
+		got := selectAddresses(inputs, routes)
+		if len(got) != socketauthority.MaxAddressesPerPath {
+			t.Fatalf("len(selectAddresses) = %d, want %d", len(got), socketauthority.MaxAddressesPerPath)
+		}
+		wantPrefix := []netip.Addr{
+			// Phase 1 Round 0: routed Wi-Fi v4/v6 + overlay VPN v4/v6.
+			netip.MustParseAddr("10.0.0.5"),
+			netip.MustParseAddr("240e:390::1"),
+			netip.MustParseAddr("100.80.102.46"),
+			netip.MustParseAddr("fd7a:115c:a1e0::1"),
+			// Phase 1 Round 1 & 2: remaining routed Wi-Fi IPs before any Tier 5 bridge.
+			netip.MustParseAddr("192.168.1.10"),
+			netip.MustParseAddr("240e:390::2"),
+			netip.MustParseAddr("fdfe::1"),
+			// Phase 2 fallback: unrouted virtual bridges fill remaining slots.
+			netip.MustParseAddr("172.17.0.1"),
+		}
+		if !slices.Equal(got[:len(wantPrefix)], wantPrefix) {
+			t.Fatalf("prefix = %v, want %v (full=%v)", got[:len(wantPrefix)], wantPrefix, got)
+		}
+	})
+
+	t.Run("virtual-only-host-still-uses-fallback-pool", func(t *testing.T) {
+		inputs := []networkstate.Address{
+			{InterfaceIndex: 3, Class: networkstate.ClassVirtual, IP: netip.MustParseAddr("172.17.0.1")},
+			{InterfaceIndex: 4, Class: networkstate.ClassVirtual, IP: netip.MustParseAddr("172.18.0.1")},
+		}
+		want := []netip.Addr{
+			netip.MustParseAddr("172.17.0.1"),
+			netip.MustParseAddr("172.18.0.1"),
+		}
+		if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
+			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("saturated-primary-pool-excludes-unrouted-virtual-fallback", func(t *testing.T) {
+		inputs := []networkstate.Address{
+			{InterfaceIndex: 2, Class: networkstate.ClassVirtual, IP: netip.MustParseAddr("172.17.0.1")},
+		}
+		for i := 1; i <= socketauthority.MaxAddressesPerPath; i++ {
+			inputs = append(inputs, networkstate.Address{
+				InterfaceIndex: 10,
+				Class:          networkstate.ClassEthernet,
+				IP:             netip.MustParseAddr(fmt.Sprintf("192.168.1.%d", i)),
+			})
+		}
+		routes := []networkstate.Route{{InterfaceIndex: 10, Family: 4, Metric: 15}}
+		got := selectAddresses(inputs, routes)
+		if len(got) != socketauthority.MaxAddressesPerPath {
+			t.Fatalf("len(selectAddresses) = %d, want %d", len(got), socketauthority.MaxAddressesPerPath)
+		}
+		if slices.Contains(got, netip.MustParseAddr("172.17.0.1")) {
+			t.Fatalf("unrouted virtual address entered saturated primary pool: %v", got)
+		}
+	})
 }
 
 func TestAddressSelectionPreservesRoutedVirtualBridgeAndOfflineOrVPNEscapedLAN(t *testing.T) {
