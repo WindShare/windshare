@@ -407,6 +407,20 @@ impl Language {
         }
     }
 
+    pub fn hours_ago(self, hours: u32) -> String {
+        match self {
+            Self::English => format!("{hours} {} ago", if hours == 1 { "hour" } else { "hours" }),
+            Self::SimplifiedChinese => format!("{hours} 小时前"),
+        }
+    }
+
+    pub fn days_ago(self, days: u32) -> String {
+        match self {
+            Self::English => format!("{days} {} ago", if days == 1 { "day" } else { "days" }),
+            Self::SimplifiedChinese => format!("{days} 天前"),
+        }
+    }
+
     pub fn created(self, age: &str) -> String {
         match self {
             Self::English => format!("Created {age}"),
