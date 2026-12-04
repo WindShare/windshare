@@ -119,6 +119,8 @@ type RevisionCleanupFailure struct {
 // FileOutcomeSummary is the bounded command-facing projection of typed file
 // settlements. It intentionally carries counts rather than paths or checkpoint
 // facts so consumers can report provenance without retaining a second manifest.
+// FailedFiles also counts files that failed before output admission and so
+// never produced a settlement (for example, a revision that would not open).
 type FileOutcomeSummary struct {
 	DownloadedFiles          uint64
 	ResumedFiles             uint64

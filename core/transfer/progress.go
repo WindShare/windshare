@@ -248,6 +248,20 @@ func (tracker *receiveProgressTracker) acceptFileSettlementLocked(settlement Fil
 	tracker.publishLocked()
 }
 
+// acceptUnadmittedFileFailure counts a file that failed before output
+// admission (for example, its revision could not be opened because the source
+// changed or became unreadable). Such a file has no settlement to project, but
+// it is a terminal failure for this run, exactly like a retired transaction.
+func (tracker *receiveProgressTracker) acceptUnadmittedFileFailure() {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	outcomes := &tracker.snapshot.FileOutcomes
+	outcomes.FailedFiles, tracker.snapshot.CountersExact = saturatingAdd(
+		outcomes.FailedFiles, 1, tracker.snapshot.CountersExact,
+	)
+	tracker.publishLocked()
+}
+
 func (tracker *receiveProgressTracker) acceptHistoricalDelivery(delivery HistoricalDelivery, discoveredSize uint64) {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()

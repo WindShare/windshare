@@ -336,6 +336,12 @@ func (r *jobRun) rejectFileAdmission(plan plannedFile, retry *fileRevisionRetry,
 	if policy.jobTerminal() || policy.outputRequiresJobPause(r.output.Capabilities()) {
 		return err
 	}
+	if retry == nil {
+		// The job continues past this file, so it is terminal for this run even
+		// though no output transaction exists to settle. Count it beside its
+		// diagnostic so the summary agrees with the listed failures.
+		r.job.progress.acceptUnadmittedFileFailure()
+	}
 	return nil
 }
 

@@ -65,11 +65,13 @@ func TestTransferJobOnlySourceChangedFilesMatchesRuntimeOutcomes(t *testing.T) {
 	if !pureOpenDrift.OnlySourceChangedFiles() {
 		t.Fatalf("pure open-time source drift returned false: %+v", pureOpenDrift)
 	}
+	assertFailedFileOutcomes(t, "pure open-time drift", pureOpenDrift, 1)
 
 	mixedSiblingFailure := runScenario(t, sourceUnavailableFailure(errors.New("busy")), nil)
 	if mixedSiblingFailure.OnlySourceChangedFiles() {
 		t.Fatalf("mixed drift with transient sibling failure returned true: %+v", mixedSiblingFailure)
 	}
+	assertFailedFileOutcomes(t, "mixed open-time failures", mixedSiblingFailure, 2)
 
 	// Mid-transfer revision invalidation retires only the changed file and still
 	// satisfies OnlySourceChangedFiles when all other discovered files publish.
@@ -119,6 +121,21 @@ func TestTransferJobOnlySourceChangedFilesMatchesRuntimeOutcomes(t *testing.T) {
 	invResult := invJob.Run(context.Background())
 	if !invResult.OnlySourceChangedFiles() {
 		t.Fatalf("pure mid-transfer invalidation returned false: %+v", invResult)
+	}
+	assertFailedFileOutcomes(t, "mid-transfer invalidation", invResult, 1)
+}
+
+// assertFailedFileOutcomes checks that every listed file failure is also
+// counted, whether it failed before output admission or after.
+func assertFailedFileOutcomes(t *testing.T, name string, result JobResult, want uint64) {
+	t.Helper()
+	outcomes := result.Progress.FileOutcomes
+	if outcomes.FailedFiles != want || uint64(len(result.Files)) != want || outcomes.DownloadedFiles != 1 {
+		t.Fatalf("%s: FailedFiles=%d listed=%d DownloadedFiles=%d, want %d failed, %d listed, 1 downloaded",
+			name, outcomes.FailedFiles, len(result.Files), outcomes.DownloadedFiles, want, want)
+	}
+	if !result.Progress.CountersExact {
+		t.Fatalf("%s: counters became inexact", name)
 	}
 }
 
