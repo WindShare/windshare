@@ -67,6 +67,12 @@ impl Windows {
             for _ in 0..flows.len() {
                 let flow = flows.pop_front().expect("bounded flow rotation");
                 flows.push_back(flow);
+                // Keep the fixed ToSender window rather than statically dividing
+                // delivery_regular_capacity() by SHARE_MAX_RECEIVERS (31): default
+                // 256-frame senders already fit 31 * 8 <= 254, while dividing by 31
+                // would collapse <= 63-frame declarations to 1-frame stop-and-wait
+                // even with a single receiver. The kernel ledger still enforces all
+                // declared bounds and startup reserves.
                 let target = match flow.direction() {
                     Direction::ToSender => TO_SENDER_DELIVERY_WINDOW,
                     Direction::ToReceiver => TO_RECEIVER_DELIVERY_WINDOW,

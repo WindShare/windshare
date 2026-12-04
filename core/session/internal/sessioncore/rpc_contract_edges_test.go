@@ -245,7 +245,7 @@ func saturateLaneControlQueue(t *testing.T, lane *RuntimeLane, blocker *blocking
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for lane writer to block on transport")
 	}
-	for i := range protocolsession.ControlQueueFrameLimit {
+	for i := range protocolsession.RegularControlQueueFrameLimit {
 		if err := lane.writer.EnqueueControl(filler, nil); err != nil {
 			t.Fatalf("fill control queue slot %d: %v", i, err)
 		}

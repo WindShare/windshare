@@ -2,7 +2,10 @@ import type { FrameChannel } from '../contracts/channel'
 import { MESSAGE_KIND, type MessageKind, type SessionMessage } from './message'
 import { SessionRuntimeError } from './runtime-types'
 
-export const SESSION_CONTROL_QUEUE = 256
+// Outbound receiver control admission splits into a shared regular pool
+// (normal + background, with background sub-capped inside it) and a dedicated
+// urgent pool outside it (total max 256 + 32 = 288 queued frames).
+export const SESSION_REGULAR_CONTROL_QUEUE = 256
 export const SESSION_URGENT_CONTROL_QUEUE = 32
 export const SESSION_BACKGROUND_CONTROL_QUEUE = 64
 export const SESSION_SEND_TIMEOUT_MILLISECONDS = 30_000
@@ -182,9 +185,9 @@ export class SessionWriter {
     const regularCount = this.#controlNormal.length + this.#controlBackground.length
     if (tier === 'background') {
       return this.#controlBackground.length < SESSION_BACKGROUND_CONTROL_QUEUE &&
-        regularCount < SESSION_CONTROL_QUEUE
+        regularCount < SESSION_REGULAR_CONTROL_QUEUE
     }
-    return regularCount < SESSION_CONTROL_QUEUE
+    return regularCount < SESSION_REGULAR_CONTROL_QUEUE
   }
 
   #controlQueuedCount(): number {

@@ -59,8 +59,14 @@ const (
 	// 8 KiB per session and cover >65 seconds at 1,000 operations/sec.
 	OperationReplayWindow = 65536
 
-	ControlQueueFrameLimit           = 256
-	ControlQueueByteLimit            = 4 * 1024 * 1024
+	// Outbound lane control admission splits into two independent pools:
+	//   - Regular pool (normal + background), capped at RegularControlQueue*,
+	//     with BackgroundControlQueue* sub-capped inside it so trickle candidates
+	//     cannot starve normal requests/responses.
+	//   - Urgent pool (UrgentControlQueue*), reserved outside the regular pool so
+	//     regular saturation never rejects lane admission or path/TURN controls.
+	RegularControlQueueFrameLimit    = 256
+	RegularControlQueueByteLimit     = 4 * 1024 * 1024
 	UrgentControlQueueFrameLimit     = 32
 	UrgentControlQueueByteLimit      = 512 * 1024
 	BackgroundControlQueueFrameLimit = 64
@@ -69,6 +75,7 @@ const (
 	DataQueueByteLimit               = 64 * 1024 * 1024
 	MaximumControlBurst              = 8
 	RouterControlQueueLimit          = 256
+	RouterControlQueueByteLimit      = 4 * 1024 * 1024
 	RouterDataQueueLimit             = 1024
 	RouterMaximumControlBurst        = 8
 )

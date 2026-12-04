@@ -22,12 +22,12 @@ const (
 	interfaceClassUnknown  = 1
 	interfaceClassVPN      = 2
 
-	bucketTierRoutedPhysical            = 0
-	bucketTierCrossFamilyRoutedPhysical = 1
-	bucketTierRoutedVPN                 = 2
-	bucketTierUnroutedOther             = 3
-	bucketTierUnroutedVPN               = 4
-	bucketTierCount                     = 5
+	bucketTierRoutedNonVPN            = 0
+	bucketTierCrossFamilyRoutedNonVPN = 1
+	bucketTierRoutedVPN               = 2
+	bucketTierUnroutedOther           = 3
+	bucketTierUnroutedVPN             = 4
+	bucketTierCount                   = 5
 
 	addressScopeGlobal    = 0
 	addressScopePrivate   = 1
@@ -51,8 +51,9 @@ type routeMetricIndex struct {
 }
 
 // Allocation is bounded before opening sockets. Interfaces are prioritized by
-// default-route and physical-vs-VPN status while round-robin interface/family
-// buckets still retain IPv6 and overlay interfaces when one interface has many IPs.
+// default-route presence and VPN-vs-non-VPN class while round-robin
+// interface/family buckets still retain IPv6 and overlay interfaces when one
+// interface has many IPs.
 func selectAddresses(addresses []networkstate.Address, routes []networkstate.Route) []netip.Addr {
 	eligible := filterEligibleAddresses(addresses)
 	routeMetrics := indexDefaultRoutes(routes)
@@ -129,7 +130,7 @@ func groupAddressBuckets(
 }
 
 // Partition buckets by priority tier and interleave IPv4/IPv6 within each tier
-// so physical default-route uplinks always lead both families without letting
+// so non-VPN default-route uplinks always lead both families without letting
 // an unrouted overlay in one family jump ahead of a routed uplink in the other.
 func orderAddressBuckets(
 	groups map[addressBucketKey][]netip.Addr,
@@ -232,10 +233,10 @@ func classifyBucket(
 		return bucketTierUnroutedVPN, 0
 	}
 	if hasFamilyRoute {
-		return bucketTierRoutedPhysical, fMetric
+		return bucketTierRoutedNonVPN, fMetric
 	}
 	if hasAnyRoute {
-		return bucketTierCrossFamilyRoutedPhysical, anyMetric
+		return bucketTierCrossFamilyRoutedNonVPN, anyMetric
 	}
 	return bucketTierUnroutedOther, 0
 }

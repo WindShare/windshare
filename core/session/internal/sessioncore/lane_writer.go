@@ -738,8 +738,8 @@ func (w *laneWriter) canAdmitControlLocked(tier controlPriority, frameSize int) 
 		return false
 	}
 	normal := w.controlUsage[controlPriorityNormal]
-	return normal.frames+background.frames < protocolsession.ControlQueueFrameLimit &&
-		frameSize <= protocolsession.ControlQueueByteLimit-(normal.bytes+background.bytes)
+	return normal.frames+background.frames < protocolsession.RegularControlQueueFrameLimit &&
+		frameSize <= protocolsession.RegularControlQueueByteLimit-(normal.bytes+background.bytes)
 }
 
 func (w *laneWriter) queuedControlFramesLocked() int {

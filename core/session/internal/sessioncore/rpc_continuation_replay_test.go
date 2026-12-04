@@ -851,7 +851,7 @@ func TestRPCCancelOnReplacementLaneDoesNotReplayCancelledRequest(t *testing.T) {
 		if fillErr != nil {
 			t.Fatal(fillErr)
 		}
-		for i := range protocolsession.ControlQueueFrameLimit - 1 {
+		for i := range protocolsession.RegularControlQueueFrameLimit - 1 {
 			if eqErr := fixture.replacement.writer.EnqueueControl(filler, nil); eqErr != nil {
 				t.Fatalf("fill control queue slot %d: %v", i, eqErr)
 			}
@@ -863,7 +863,7 @@ func TestRPCCancelOnReplacementLaneDoesNotReplayCancelledRequest(t *testing.T) {
 		startContinuationReplayWriter(t, fixture.replacement.writer)
 
 		var lastMsg protocolsession.Message
-		for i := range protocolsession.ControlQueueFrameLimit {
+		for i := range protocolsession.RegularControlQueueFrameLimit {
 			select {
 			case frame := <-fixture.replacementPeer.Recv():
 				opened, openErr := fixture.replacementEnvelope.Open(frame)

@@ -530,10 +530,10 @@ func (q *inboundQueue) deferInboundLocked(
 	}
 	bodyLen := len(message.Body())
 	if message.Kind() == protocolsession.MessageCancel {
-		if bodyLen > protocolsession.ControlQueueByteLimit-q.deferredCancelBytes {
+		if bodyLen > protocolsession.RouterControlQueueByteLimit-q.deferredCancelBytes {
 			return protocolsession.OperationDrop, protocolsession.ErrRouterControlFull
 		}
-	} else if bodyLen > protocolsession.ControlQueueByteLimit-q.deferredBytes {
+	} else if bodyLen > protocolsession.RouterControlQueueByteLimit-q.deferredBytes {
 		return protocolsession.OperationDrop, protocolsession.ErrRouterControlFull
 	}
 	if len(pending) == 0 {

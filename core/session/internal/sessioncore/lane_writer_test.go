@@ -801,7 +801,7 @@ func TestLaneWriterAdmissionIsolationAcrossControlTiers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for i := range protocolsession.ControlQueueFrameLimit {
+		for i := range protocolsession.RegularControlQueueFrameLimit {
 			msg := newTestLaneWriterMessage(t, protocolsession.MessageListChildren, byte(i%200+1), []byte{0xa0})
 			if err := writer.EnqueueControl(msg, nil); err != nil {
 				t.Fatalf("enqueue normal %d: %v", i, err)
@@ -860,9 +860,9 @@ func TestLaneWriterAdmissionIsolationAcrossControlTiers(t *testing.T) {
 			}
 			break
 		}
-		if admitted == 0 || admitted >= protocolsession.ControlQueueFrameLimit {
+		if admitted == 0 || admitted >= protocolsession.RegularControlQueueFrameLimit {
 			t.Fatalf("admitted=%d large normal frames, expected byte-bound saturation below %d frames",
-				admitted, protocolsession.ControlQueueFrameLimit)
+				admitted, protocolsession.RegularControlQueueFrameLimit)
 		}
 		urgent := newTestLaneWriterMessage(t, protocolsession.MessageLaneAttach, 2, []byte{0xa0})
 		if err := writer.EnqueueControl(urgent, nil); err != nil {
@@ -889,7 +889,7 @@ func TestLaneWriterAdmissionIsolationAcrossControlTiers(t *testing.T) {
 		if err := writer.EnqueueControl(extraCandidate, nil); !errors.Is(err, protocolsession.ErrControlQueueFull) {
 			t.Fatalf("background overflow err=%v, want ErrControlQueueFull", err)
 		}
-		remainingNormal := protocolsession.ControlQueueFrameLimit - protocolsession.BackgroundControlQueueFrameLimit
+		remainingNormal := protocolsession.RegularControlQueueFrameLimit - protocolsession.BackgroundControlQueueFrameLimit
 		for i := range remainingNormal {
 			msg := newTestLaneWriterMessage(t, protocolsession.MessageRequestBlocks, byte(i%200+1), []byte{0xa0})
 			if err := writer.EnqueueControl(msg, nil); err != nil {

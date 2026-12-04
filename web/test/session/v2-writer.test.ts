@@ -3,7 +3,7 @@ import { EnvelopeSealer } from '../../src/session/envelope'
 import { decodeMessage, encodeBody, encodeMessage, MESSAGE_KIND } from '../../src/session/message'
 import {
   SESSION_BACKGROUND_CONTROL_QUEUE,
-  SESSION_CONTROL_QUEUE,
+  SESSION_REGULAR_CONTROL_QUEUE,
   SESSION_SEND_TIMEOUT_MILLISECONDS,
   SESSION_URGENT_CONTROL_QUEUE,
   SessionWriter,
@@ -211,7 +211,7 @@ describe('session writer delivery ownership', () => {
     await channel.sending.promise
 
     const pending: Promise<void>[] = []
-    for (let i = 0; i < SESSION_CONTROL_QUEUE; i += 1) {
+    for (let i = 0; i < SESSION_REGULAR_CONTROL_QUEUE; i += 1) {
       pending.push(writer.send(message(10 + i)))
     }
     expect(() => writer.enqueue(message(999))).toThrow('Session writer queue is full')
@@ -243,7 +243,7 @@ describe('session writer delivery ownership', () => {
     expect(() => writer.enqueue(encodeMessage(MESSAGE_KIND.peerCandidate, 10n, encodeBody([]))))
       .toThrow('Session writer queue is full')
 
-    const remainingNormal = SESSION_CONTROL_QUEUE - SESSION_BACKGROUND_CONTROL_QUEUE
+    const remainingNormal = SESSION_REGULAR_CONTROL_QUEUE - SESSION_BACKGROUND_CONTROL_QUEUE
     for (let i = 0; i < remainingNormal; i += 1) {
       pending.push(writer.send(message(100 + i)))
     }
