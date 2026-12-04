@@ -442,6 +442,45 @@ func TestDarwinRoutes(t *testing.T) {
 				unix.RTAX_NETMASK: v4Zero,
 			},
 		},
+		// Loopback and multicast gateways on active interfaces (including global
+		// tunnels) are never valid default routers and must not fall back to
+		// interface-routed tunnel defaults.
+		&route.RouteMessage{
+			Index: 4,
+			Flags: unix.RTF_UP | unix.RTF_GATEWAY | unix.RTF_IFSCOPE,
+			Addrs: []route.Addr{
+				unix.RTAX_DST:     v4Zero,
+				unix.RTAX_GATEWAY: &route.Inet4Addr{IP: [4]byte{127, 0, 0, 1}},
+				unix.RTAX_NETMASK: v4Zero,
+			},
+		},
+		&route.RouteMessage{
+			Index: 4,
+			Flags: unix.RTF_UP | unix.RTF_GATEWAY,
+			Addrs: []route.Addr{
+				unix.RTAX_DST:     v6Zero,
+				unix.RTAX_GATEWAY: &route.Inet6Addr{IP: netip.MustParseAddr("::1").As16()},
+				unix.RTAX_NETMASK: v6Zero,
+			},
+		},
+		&route.RouteMessage{
+			Index: 14,
+			Flags: unix.RTF_UP | unix.RTF_GATEWAY,
+			Addrs: []route.Addr{
+				unix.RTAX_DST:     v4Zero,
+				unix.RTAX_GATEWAY: &route.Inet4Addr{IP: [4]byte{127, 0, 0, 1}},
+				unix.RTAX_NETMASK: v4Zero,
+			},
+		},
+		&route.RouteMessage{
+			Index: 4,
+			Flags: unix.RTF_UP | unix.RTF_GATEWAY,
+			Addrs: []route.Addr{
+				unix.RTAX_DST:     v4Zero,
+				unix.RTAX_GATEWAY: &route.Inet4Addr{IP: [4]byte{224, 0, 0, 1}},
+				unix.RTAX_NETMASK: v4Zero,
+			},
+		},
 	}
 
 	got := darwinRoutes(messages, active)
@@ -456,6 +495,9 @@ func TestDarwinRoutes(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("darwinRoutes = %+v, want %+v", got, want)
+	}
+	if got := darwinRoutes(messages, nil); len(got) != 0 {
+		t.Fatalf("darwinRoutes(messages, nil) = %+v, want empty", got)
 	}
 }
 
@@ -628,6 +670,7 @@ func TestDarwinSystemSourceSnapshotLive(t *testing.T) {
 	}
 
 	ipv6IoctlVerified := 0
+	functionalIoctlVerified := 0
 	probedFunctional := make(map[string]bool)
 	for _, addr := range state.Addresses {
 		t.Logf("addr iface=%s(%d) class=%s ip=%s tentative=%t deprecated=%t pref=%v valid=%v",
@@ -645,7 +688,7 @@ func TestDarwinSystemSourceSnapshotLive(t *testing.T) {
 			t.Fatalf("link-local IPv6 zone = %q, want %q (%+v)", addr.IP.Zone(), strconv.Itoa(addr.InterfaceIndex), addr)
 		}
 		// Explicitly verify libSystem ioctls succeed on live kernel addresses so
-		// ABI/struct drift cannot be masked by ipv6Meta's fail-open fallback.
+		// ABI/struct drift cannot be masked by fail-open fallbacks.
 		if addr.IP.Is6() {
 			_, flagsErr := prober.queryIPv6Flags(addr.InterfaceName, addr.IP)
 			if flagsErr != nil && !isDarwinVanishedAddrErr(flagsErr) {
@@ -659,15 +702,22 @@ func TestDarwinSystemSourceSnapshotLive(t *testing.T) {
 				ipv6IoctlVerified++
 			}
 		}
-		if !probedFunctional[addr.InterfaceName] && (addr.Class == ClassEthernet || addr.Class == ClassWiFi) {
-			if _, err := prober.queryFunctionalType(addr.InterfaceName); err != nil && !isDarwinVanishedAddrErr(err) {
+		if !probedFunctional[addr.InterfaceName] {
+			probedFunctional[addr.InterfaceName] = true
+			_, err := prober.queryFunctionalType(addr.InterfaceName)
+			if err != nil && !isDarwinVanishedAddrErr(err) {
 				t.Fatalf("SIOCGIFFUNCTIONALTYPE(%s) error: %v", addr.InterfaceName, err)
 			}
-			probedFunctional[addr.InterfaceName] = true
+			if err == nil {
+				functionalIoctlVerified++
+			}
 		}
 	}
 	if ipv6IoctlVerified == 0 {
 		t.Fatal("expected at least one live IPv6 address to verify SIOCGIFAFLAG_IN6 and SIOCGIFALIFETIME_IN6")
+	}
+	if functionalIoctlVerified == 0 {
+		t.Fatal("expected at least one live interface to verify SIOCGIFFUNCTIONALTYPE")
 	}
 
 	for _, r := range state.Routes {

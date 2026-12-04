@@ -186,9 +186,11 @@ func darwinInterfaceClass(flags net.Flags, ifType int, functionalType uint32) st
 	case darwinFunctionalTypeWiFiAWDL, darwinFunctionalTypeIntCoproc,
 		darwinFunctionalTypeCompanionLink, darwinFunctionalTypeManagement:
 		return ClassVirtual
+	case darwinFunctionalTypeCellular:
+		// Cellular uplinks stay outside "vpn" and "virtual" so routed WWAN
+		// uplinks remain in the primary non-VPN routed tier.
+		return ClassUnknown
 	default:
-		// Cellular (IFT_CELLULAR / IFRTYPE_FUNCTIONAL_CELLULAR) and unknown
-		// mediums stay outside "vpn" and "virtual" so routed uplinks stay primary.
 		return ClassUnknown
 	}
 }
@@ -263,13 +265,9 @@ func darwinRoutes(messages []route.Message, interfaces map[int]darwinInterface) 
 		if index <= 0 {
 			continue
 		}
-		var iface darwinInterface
-		if interfaces != nil {
-			var active bool
-			iface, active = interfaces[index]
-			if !active {
-				continue
-			}
+		iface, active := interfaces[index]
+		if !active {
+			continue
 		}
 		gateway, eligible := darwinNormalizeRouteGateway(rm.Flags, iface, rawGateway)
 		if !eligible {
@@ -302,6 +300,9 @@ func darwinRoutes(messages []route.Message, interfaces map[int]darwinInterface) 
 // or broadcast-interface on-link cloning routes (e.g., default link#N UCSIg on
 // bridge100 from container/VM hypervisors or Internet Sharing).
 func darwinNormalizeRouteGateway(flags int, iface darwinInterface, gateway netip.Addr) (netip.Addr, bool) {
+	if gateway.IsValid() && (gateway.IsLoopback() || gateway.IsMulticast()) {
+		return netip.Addr{}, false
+	}
 	hasUnicastGateway := flags&unix.RTF_GATEWAY != 0 &&
 		gateway.IsValid() &&
 		gateway.WithZone("") != darwinLinkLocalAnycastGateway
