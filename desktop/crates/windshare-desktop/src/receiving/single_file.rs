@@ -6,6 +6,7 @@ use crate::{
     motion::reveal,
 };
 use gpui::{Div, prelude::*, px};
+use std::fmt::Write as _;
 use windshare_host::{
     Model, ReceiveEntry, ReceiveSelection, ReceiveSession, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
@@ -13,22 +14,29 @@ use windshare_host::{
 use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, icon, row};
 
 impl Desktop {
-    pub(super) fn matching_retained_transfers<'a>(
+    pub(super) fn matching_resumable_transfers<'a>(
         model: &'a Model,
         session: &ReceiveSession,
     ) -> Vec<&'a ReceiveTransfer> {
         if session.share_instance.is_empty() {
             return Vec::new();
         }
-        model
+        let mut matched: Vec<&'a ReceiveTransfer> = model
             .receives
             .iter()
             .filter(|transfer| {
-                transfer.retained
+                !transfer.is_active()
                     && transfer.can_resume
                     && transfer.share_instance == session.share_instance
             })
-            .collect()
+            .collect();
+        matched.sort_by(|left, right| {
+            right
+                .completed_bytes
+                .cmp(&left.completed_bytes)
+                .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
+        });
+        matched
     }
 
     pub(super) fn retained_resume_banner(
@@ -39,6 +47,7 @@ impl Desktop {
     ) -> Option<Div> {
         let first = transfers.first().copied()?;
         let locale = language(cx);
+        let extra = transfers.len().saturating_sub(1);
         let name = if first.name.is_empty() {
             locale.text(Text::UnfinishedDownloadFallback).to_owned()
         } else {
@@ -50,10 +59,14 @@ impl Desktop {
             None
         };
         let op_id = first.operation_id.clone();
-        let subtitle = match saved {
+        let mut subtitle = match saved {
             Some(saved_text) => format!("{name} · {saved_text}"),
             None => name,
         };
+        if extra > 0 {
+            let _ = write!(subtitle, " (+{extra})");
+        }
+        let heading = locale.unfinished_downloads_found(transfers.len());
         Some(
             row()
                 .justify_between()
@@ -76,20 +89,37 @@ impl Desktop {
                                 .gap(px(2.))
                                 .child(
                                     theme
-                                        .label(locale.text(Text::UnfinishedDownloadFound), 14.)
+                                        .label(heading, 14.)
                                         .text_color(Tone::Lavender.text(theme)),
                                 )
                                 .child(theme.caption(subtitle).truncate()),
                         ),
                 )
                 .child(
-                    Button::new("resume-retained-stage", locale.text(Text::ResumeDownload))
-                        .icon(Icon::Play)
-                        .style(ButtonStyle::Primary)
-                        .compact()
-                        .on_press(cx.listener(move |this, (), _, cx| {
-                            this.resume_retained_from_stage(&op_id, inline, cx);
-                        })),
+                    row()
+                        .gap(px(8.))
+                        .when(extra > 0, |el| {
+                            el.child(
+                                Self::button(
+                                    "view-all-retained-stage",
+                                    locale.text(Text::ViewAll),
+                                    Icon::Activity,
+                                    ButtonStyle::Ghost,
+                                    Action::Navigate(Page::Transfers),
+                                    cx,
+                                )
+                                .compact(),
+                            )
+                        })
+                        .child(
+                            Button::new("resume-retained-stage", locale.text(Text::ResumeDownload))
+                                .icon(Icon::Play)
+                                .style(ButtonStyle::Primary)
+                                .compact()
+                                .on_press(cx.listener(move |this, (), _, cx| {
+                                    this.resume_retained_from_stage(&op_id, inline, cx);
+                                })),
+                        ),
                 ),
         )
     }
@@ -107,7 +137,7 @@ impl Desktop {
         let display_name = Language::safe_display_name(&entry.name);
         let size_label = entry.size.map_or_default(Language::format_bytes);
         let retained = if inline_transfer.is_none() {
-            Self::matching_retained_transfers(model, session)
+            Self::matching_resumable_transfers(model, session)
         } else {
             Vec::new()
         };

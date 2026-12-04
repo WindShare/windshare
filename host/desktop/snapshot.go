@@ -5,7 +5,9 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
@@ -441,4 +443,143 @@ func projectReceiveItemFailures(failures engine.ReceiveItemFailures) ([]ReceiveI
 		}
 	}
 	return projected, omitted
+}
+
+func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
+	rec := a.receiveStage
+	if rec == nil || !rec.stageActive {
+		return nil
+	}
+	view := &ReceiveSessionView{
+		SessionID:    rec.id,
+		State:        rec.state,
+		Connectivity: rec.connectivity.String(),
+		PageIndex:    rec.pageIndex,
+		HasMore:      rec.hasMore,
+		LoadingPage:  rec.loadingPage,
+		RootLoaded:   rec.rootLoaded,
+		OmittedCount: rec.omittedCount,
+		PageError:    cloneFailure(rec.pageError),
+		Error:        cloneFailure(rec.err),
+		Breadcrumbs:  append([]ReceiveBreadcrumb(nil), rec.breadcrumbs...),
+		Entries:      cloneReceiveEntries(rec.entries),
+		SingleFile:   cloneReceiveEntry(rec.singleFile),
+	}
+	if rec.loadingPage && rec.loadingTarget != nil {
+		view.LoadingDirectoryName = rec.loadingTarget.directoryName()
+	}
+	if rec.hasCapability {
+		view.ShareID = rec.capability.ShareID
+	}
+	if !rec.shareInstance.IsZero() {
+		view.ShareInstance = encodeIdentity(rec.shareInstance[:])
+	}
+	if !rec.syntheticRoot.IsZero() {
+		view.SyntheticRoot = encodeIdentity(rec.syntheticRoot[:])
+	}
+	if !rec.currentDirectory.IsZero() {
+		view.CurrentDirectory = encodeIdentity(rec.currentDirectory[:])
+	}
+	if rec.contentPath != "" {
+		view.ContentPath = string(rec.contentPath)
+	}
+	if rec.scanDiscoveredEntries != nil {
+		count := *rec.scanDiscoveredEntries
+		view.ScanDiscoveredEntries = &count
+	}
+	return view
+}
+
+func projectDirectoryEntries(breadcrumbs []ReceiveBreadcrumb, entries []catalog.Entry) []ReceiveEntryView {
+	prefix := canonicalPrefix(breadcrumbs)
+	projected := make([]ReceiveEntryView, 0, len(entries))
+	for _, entry := range entries {
+		nodeID := entry.NodeID()
+		canonical := entry.Name()
+		if prefix != "" {
+			canonical = prefix + "/" + canonical
+		}
+		item := ReceiveEntryView{
+			NodeID:        encodeIdentity(nodeID[:]),
+			Name:          entry.Name(),
+			CanonicalPath: canonical,
+		}
+		switch entry.Kind() {
+		case catalog.NodeKindFile:
+			item.Kind = "file"
+			size := entry.ExpectedSize()
+			item.Size = &size
+		case catalog.NodeKindDirectory:
+			item.Kind = "directory"
+		default:
+			continue
+		}
+		if modified := entry.ModifiedTime(); modified.Present() {
+			ms := modified.Seconds()*1000 + int64(modified.Nanoseconds()/1_000_000)
+			item.ModifiedAtMs = &ms
+		}
+		projected = append(projected, item)
+	}
+	return projected
+}
+
+func canonicalPrefix(breadcrumbs []ReceiveBreadcrumb) string {
+	parts := make([]string, 0, len(breadcrumbs))
+	for _, crumb := range breadcrumbs {
+		if crumb.Name != "" {
+			parts = append(parts, crumb.Name)
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+func detectSingleFileShare(
+	syntheticRoot catalog.DirectoryID,
+	breadcrumbs []ReceiveBreadcrumb,
+	page engine.ReceiveDirectoryPage,
+	entries []ReceiveEntryView,
+) *ReceiveEntryView {
+	if page.DirectoryID != syntheticRoot || len(breadcrumbs) != 1 || breadcrumbs[0].Name != "" ||
+		page.PageIndex != 0 || page.HasMore || page.OmittedCount != 0 || len(entries) != 1 {
+		return nil
+	}
+	if entries[0].Kind != "file" {
+		return nil
+	}
+	return cloneReceiveEntry(&entries[0])
+}
+
+func cloneFailure(value *Failure) *Failure {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
+
+func cloneReceiveEntry(value *ReceiveEntryView) *ReceiveEntryView {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	if value.Size != nil {
+		size := *value.Size
+		copied.Size = &size
+	}
+	if value.ModifiedAtMs != nil {
+		ms := *value.ModifiedAtMs
+		copied.ModifiedAtMs = &ms
+	}
+	return &copied
+}
+
+func cloneReceiveEntries(entries []ReceiveEntryView) []ReceiveEntryView {
+	if len(entries) == 0 {
+		return nil
+	}
+	result := make([]ReceiveEntryView, len(entries))
+	for i := range entries {
+		result[i] = *cloneReceiveEntry(&entries[i])
+	}
+	return result
 }

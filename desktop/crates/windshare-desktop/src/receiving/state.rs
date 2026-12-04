@@ -1,113 +1,332 @@
 use crate::localization::{Language, Text};
 use gpui::{AppContext, Context, Entity};
-use std::{
-    collections::{BTreeMap, HashMap},
-    path::Path,
+use std::{collections::HashMap, path::Path};
+use windshare_host::{
+    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection,
+    ReceiveTransferKind, ReceiveTransferState,
 };
-use windshare_host::{ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveTransferKind};
 use windshare_ui::{Icon, Input, Tone};
 
 #[cfg(test)]
 #[path = "state_tests.rs"]
 mod tests;
 
+pub const MAX_SELECTION_RULE_OVERRIDES: usize = 4_096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntrySelectionState {
+    Unselected,
+    Mixed,
+    Selected,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectionSummary {
+    pub folders: usize,
+    pub files: usize,
+    pub excluded: usize,
+}
+
+impl SelectionSummary {
+    pub const fn is_empty(self) -> bool {
+        self.folders == 0 && self.files == 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltSelection {
+    pub selection: ReceiveSelection,
+    pub display_name: Option<String>,
+    pub display_kind: Option<ReceiveTransferKind>,
+    pub single_canonical_path: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryTransferBadge {
+    Downloading,
+    Downloaded,
+}
+
+#[derive(Clone, Debug)]
+struct SelectionOverride {
+    kind: ReceiveEntryKind,
+    node_id: String,
+    canonical_path: String,
+    name: String,
+    selected: bool,
+    /// Authenticated directory IDs from the share's top breadcrumb down to
+    /// this entry's parent (excluding this entry's own node ID).
+    parent_ancestry: Vec<String>,
+}
+
+/// Hierarchical 3-state selection model mirroring `core/transfer.SelectionRules`.
+///
+/// Every stored override strictly flips the value inherited from its nearest
+/// ancestor directory override (defaulting to unselected). Pure positive
+/// selections emit `ReceiveSelection::Paths` to avoid opaque full-tree probes;
+/// selections with exclusions emit `ReceiveSelection::Nodes`.
 #[derive(Default)]
 pub struct SelectionState {
-    items: BTreeMap<String, ReceiveEntryKind>,
+    directories: HashMap<String, SelectionOverride>,
+    files: HashMap<String, SelectionOverride>,
 }
 
 impl SelectionState {
     pub fn clear(&mut self) {
-        self.items.clear();
+        self.directories.clear();
+        self.files.clear();
     }
 
-    pub fn is_covered_by_ancestor(&self, canonical_path: &str) -> bool {
-        let mut remainder = canonical_path;
-        while let Some((parent, _)) = remainder.rsplit_once('/') {
-            if self.items.get(parent) == Some(&ReceiveEntryKind::Directory) {
-                return true;
+    pub fn explicit_rule_count(&self) -> usize {
+        self.directories.len() + self.files.len()
+    }
+
+    fn inherited_selected(&self, parent_ancestry: &[String]) -> bool {
+        for ancestor_id in parent_ancestry.iter().rev() {
+            if let Some(rule) = self.directories.get(ancestor_id) {
+                return rule.selected;
             }
-            remainder = parent;
         }
         false
     }
 
-    pub fn is_selected(&self, canonical_path: &str) -> bool {
-        self.items.contains_key(canonical_path) || self.is_covered_by_ancestor(canonical_path)
+    fn effective_selected(&self, entry: &ReceiveEntry, parent_ancestry: &[String]) -> bool {
+        let map = match entry.kind {
+            ReceiveEntryKind::Directory => &self.directories,
+            ReceiveEntryKind::File => &self.files,
+        };
+        if let Some(rule) = map.get(&entry.node_id) {
+            return rule.selected;
+        }
+        self.inherited_selected(parent_ancestry)
     }
 
-    pub fn toggle(&mut self, canonical_path: &str, kind: ReceiveEntryKind) {
-        if self.is_covered_by_ancestor(canonical_path) {
-            return;
+    pub fn entry_state(
+        &self,
+        entry: &ReceiveEntry,
+        parent_ancestry: &[String],
+    ) -> EntrySelectionState {
+        let selected = self.effective_selected(entry, parent_ancestry);
+        if entry.kind == ReceiveEntryKind::File {
+            return if selected {
+                EntrySelectionState::Selected
+            } else {
+                EntrySelectionState::Unselected
+            };
         }
-        if self.items.remove(canonical_path).is_some() {
-            return;
+        let has_opposite_descendant =
+            self.directories
+                .values()
+                .chain(self.files.values())
+                .any(|rule| {
+                    rule.node_id != entry.node_id
+                        && rule.selected != selected
+                        && rule.parent_ancestry.iter().any(|id| id == &entry.node_id)
+                });
+        if has_opposite_descendant {
+            EntrySelectionState::Mixed
+        } else if selected {
+            EntrySelectionState::Selected
+        } else {
+            EntrySelectionState::Unselected
         }
-        if kind == ReceiveEntryKind::Directory {
-            let prefix = format!("{canonical_path}/");
-            self.items.retain(|path, _| !path.starts_with(&prefix));
-        }
-        self.items.insert(canonical_path.to_owned(), kind);
     }
 
-    pub fn toggle_page(&mut self, entries: &[ReceiveEntry]) {
-        let selectable: Vec<&ReceiveEntry> = entries
-            .iter()
-            .filter(|entry| !self.is_covered_by_ancestor(&entry.canonical_path))
+    pub fn set(
+        &mut self,
+        entry: &ReceiveEntry,
+        parent_ancestry: &[String],
+        selected: bool,
+    ) -> bool {
+        if entry.kind == ReceiveEntryKind::Directory {
+            self.clear_descendant_overrides(&entry.node_id);
+        }
+        let inherited = self.inherited_selected(parent_ancestry);
+        let at_limit = self.explicit_rule_count() >= MAX_SELECTION_RULE_OVERRIDES;
+        let map = match entry.kind {
+            ReceiveEntryKind::Directory => &mut self.directories,
+            ReceiveEntryKind::File => &mut self.files,
+        };
+        if selected == inherited {
+            map.remove(&entry.node_id);
+            return true;
+        }
+        if !map.contains_key(&entry.node_id) && at_limit {
+            return false;
+        }
+        map.insert(
+            entry.node_id.clone(),
+            SelectionOverride {
+                kind: entry.kind,
+                node_id: entry.node_id.clone(),
+                canonical_path: entry.canonical_path.clone(),
+                name: entry.name.clone(),
+                selected,
+                parent_ancestry: parent_ancestry.to_vec(),
+            },
+        );
+        true
+    }
+
+    pub fn toggle(&mut self, entry: &ReceiveEntry, parent_ancestry: &[String]) -> bool {
+        let target = self.entry_state(entry, parent_ancestry) != EntrySelectionState::Selected;
+        self.set(entry, parent_ancestry, target)
+    }
+
+    pub fn page_state(
+        &self,
+        entries: &[ReceiveEntry],
+        parent_ancestry: &[String],
+    ) -> EntrySelectionState {
+        if entries.is_empty() {
+            return EntrySelectionState::Unselected;
+        }
+        let mut selected_count = 0usize;
+        let mut has_any = false;
+        for entry in entries {
+            match self.entry_state(entry, parent_ancestry) {
+                EntrySelectionState::Selected => {
+                    selected_count += 1;
+                    has_any = true;
+                }
+                EntrySelectionState::Mixed => has_any = true,
+                EntrySelectionState::Unselected => {}
+            }
+        }
+        if selected_count == entries.len() {
+            EntrySelectionState::Selected
+        } else if has_any {
+            EntrySelectionState::Mixed
+        } else {
+            EntrySelectionState::Unselected
+        }
+    }
+
+    pub fn toggle_page(&mut self, entries: &[ReceiveEntry], parent_ancestry: &[String]) {
+        if entries.is_empty() {
+            return;
+        }
+        let target = self.page_state(entries, parent_ancestry) != EntrySelectionState::Selected;
+        for entry in entries {
+            let _ = self.set(entry, parent_ancestry, target);
+        }
+    }
+
+    pub fn summary(&self) -> SelectionSummary {
+        let mut summary = SelectionSummary::default();
+        for rule in self.directories.values() {
+            if rule.selected {
+                summary.folders += 1;
+            } else {
+                summary.excluded += 1;
+            }
+        }
+        for rule in self.files.values() {
+            if rule.selected {
+                summary.files += 1;
+            } else {
+                summary.excluded += 1;
+            }
+        }
+        summary
+    }
+
+    pub fn build_selection(&self) -> Option<BuiltSelection> {
+        let summary = self.summary();
+        if summary.is_empty() {
+            return None;
+        }
+        let mut included: Vec<&SelectionOverride> = self
+            .directories
+            .values()
+            .chain(self.files.values())
+            .filter(|rule| rule.selected)
             .collect();
-        if selectable.is_empty() {
-            return;
-        }
-        let all_checked = selectable
-            .iter()
-            .all(|entry| self.items.contains_key(&entry.canonical_path));
-        if all_checked {
-            for entry in selectable {
-                self.items.remove(&entry.canonical_path);
-            }
-            return;
-        }
-        for entry in selectable {
-            if entry.kind == ReceiveEntryKind::Directory {
-                let prefix = format!("{}/", entry.canonical_path);
-                self.items.retain(|path, _| !path.starts_with(&prefix));
-            }
-            self.items.insert(entry.canonical_path.clone(), entry.kind);
-        }
-    }
+        included.sort_by(|left, right| left.canonical_path.cmp(&right.canonical_path));
 
-    pub fn all_page_selected(&self, entries: &[ReceiveEntry]) -> bool {
-        !entries.is_empty()
-            && entries
-                .iter()
-                .all(|entry| self.is_selected(&entry.canonical_path))
-    }
-
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    pub fn paths(&self) -> Vec<String> {
-        self.items.keys().cloned().collect()
-    }
-
-    pub fn transfer_kind(&self) -> Option<ReceiveTransferKind> {
-        match self.items.len() {
-            0 => None,
-            1 => self.items.values().next().map(|kind| match kind {
+        let (display_name, display_kind) = if included.len() == 1 {
+            let only = included[0];
+            let kind = match only.kind {
                 ReceiveEntryKind::File => ReceiveTransferKind::File,
                 ReceiveEntryKind::Directory => ReceiveTransferKind::Directory,
-            }),
-            _ => Some(ReceiveTransferKind::Selection),
+            };
+            (Some(only.name.clone()), Some(kind))
+        } else {
+            let label = format!("{} (+{})", included[0].name, included.len() - 1);
+            (Some(label), Some(ReceiveTransferKind::Selection))
+        };
+
+        if summary.excluded == 0 {
+            let paths: Vec<String> = included
+                .iter()
+                .map(|rule| rule.canonical_path.clone())
+                .collect();
+            let single_canonical_path = (paths.len() == 1).then(|| paths[0].clone());
+            return Some(BuiltSelection {
+                selection: ReceiveSelection::Paths(paths),
+                display_name,
+                display_kind,
+                single_canonical_path,
+            });
         }
+
+        let mut include_directory_ids = Vec::new();
+        let mut exclude_directory_ids = Vec::new();
+        for rule in self.directories.values() {
+            if rule.selected {
+                include_directory_ids.push(rule.node_id.clone());
+            } else {
+                exclude_directory_ids.push(rule.node_id.clone());
+            }
+        }
+        let mut include_file_ids = Vec::new();
+        let mut exclude_file_ids = Vec::new();
+        for rule in self.files.values() {
+            if rule.selected {
+                include_file_ids.push(rule.node_id.clone());
+            } else {
+                exclude_file_ids.push(rule.node_id.clone());
+            }
+        }
+        include_directory_ids.sort();
+        include_file_ids.sort();
+        exclude_directory_ids.sort();
+        exclude_file_ids.sort();
+
+        Some(BuiltSelection {
+            selection: ReceiveSelection::Nodes {
+                default_selected: false,
+                include_directory_ids,
+                include_file_ids,
+                exclude_directory_ids,
+                exclude_file_ids,
+            },
+            display_name,
+            display_kind,
+            single_canonical_path: None,
+        })
     }
+
+    fn clear_descendant_overrides(&mut self, directory_id: &str) {
+        self.directories.retain(|_, rule| {
+            rule.node_id == directory_id
+                || !rule.parent_ancestry.iter().any(|id| id == directory_id)
+        });
+        self.files
+            .retain(|_, rule| !rule.parent_ancestry.iter().any(|id| id == directory_id));
+    }
+}
+
+struct EntryTransferTrack {
+    operation_id: String,
+    launched_revision: u64,
 }
 
 pub struct ReceiveUiState {
     pub key_input: Entity<Input>,
     session_id: String,
     selection: SelectionState,
-    entry_transfers: HashMap<String, String>,
+    entry_transfers: HashMap<String, EntryTransferTrack>,
     pub inline_transfer_op: Option<String>,
 }
 
@@ -152,44 +371,83 @@ impl ReceiveUiState {
         self.selection.clear();
     }
 
-    pub fn toggle_entry(&mut self, canonical_path: &str, kind: ReceiveEntryKind) {
-        self.selection.toggle(canonical_path, kind);
+    pub fn toggle_entry(&mut self, entry: &ReceiveEntry, parent_ancestry: &[String]) {
+        let _ = self.selection.toggle(entry, parent_ancestry);
     }
 
-    pub fn toggle_page(&mut self, entries: &[ReceiveEntry]) {
-        self.selection.toggle_page(entries);
+    pub fn toggle_page(&mut self, entries: &[ReceiveEntry], parent_ancestry: &[String]) {
+        self.selection.toggle_page(entries, parent_ancestry);
     }
 
-    pub fn all_page_selected(&self, entries: &[ReceiveEntry]) -> bool {
-        self.selection.all_page_selected(entries)
+    pub fn entry_selection_state(
+        &self,
+        entry: &ReceiveEntry,
+        parent_ancestry: &[String],
+    ) -> EntrySelectionState {
+        self.selection.entry_state(entry, parent_ancestry)
     }
 
-    pub fn is_covered_by_ancestor(&self, canonical_path: &str) -> bool {
-        self.selection.is_covered_by_ancestor(canonical_path)
+    pub fn page_selection_state(
+        &self,
+        entries: &[ReceiveEntry],
+        parent_ancestry: &[String],
+    ) -> EntrySelectionState {
+        self.selection.page_state(entries, parent_ancestry)
     }
 
-    pub fn is_selected(&self, canonical_path: &str) -> bool {
-        self.selection.is_selected(canonical_path)
+    pub fn selection_summary(&self) -> SelectionSummary {
+        self.selection.summary()
     }
 
-    pub fn selected_count(&self) -> usize {
-        self.selection.len()
+    pub fn build_selection(&self) -> Option<BuiltSelection> {
+        self.selection.build_selection()
     }
 
-    pub fn selected_paths(&self) -> Vec<String> {
-        self.selection.paths()
+    pub fn record_entry_transfer(
+        &mut self,
+        canonical_path: String,
+        operation_id: String,
+        launched_revision: u64,
+    ) {
+        self.entry_transfers.insert(
+            canonical_path,
+            EntryTransferTrack {
+                operation_id,
+                launched_revision,
+            },
+        );
     }
 
-    pub fn selection_kind(&self) -> Option<ReceiveTransferKind> {
-        self.selection.transfer_kind()
+    pub fn entry_transfer_badge(
+        &self,
+        model: &Model,
+        canonical_path: &str,
+    ) -> Option<EntryTransferBadge> {
+        let track = self.entry_transfers.get(canonical_path)?;
+        model
+            .receives
+            .iter()
+            .find(|item| item.operation_id == track.operation_id)
+            .map_or_else(
+                || {
+                    // Keep quick-download disabled between queueing the command and the first host snapshot.
+                    (model.revision == track.launched_revision)
+                        .then_some(EntryTransferBadge::Downloading)
+                },
+                |transfer| {
+                    if transfer.is_active() {
+                        Some(EntryTransferBadge::Downloading)
+                    } else if transfer.state == ReceiveTransferState::Completed {
+                        Some(EntryTransferBadge::Downloaded)
+                    } else {
+                        None
+                    }
+                },
+            )
     }
 
-    pub fn record_entry_transfer(&mut self, canonical_path: String, op_id: String) {
-        self.entry_transfers.insert(canonical_path, op_id);
-    }
-
-    pub fn entry_transfer_op(&self, canonical_path: &str) -> Option<&str> {
-        self.entry_transfers.get(canonical_path).map(String::as_str)
+    pub fn is_entry_downloading(&self, model: &Model, canonical_path: &str) -> bool {
+        self.entry_transfer_badge(model, canonical_path) == Some(EntryTransferBadge::Downloading)
     }
 }
 
@@ -199,12 +457,25 @@ pub fn file_icon_for_name(name: &str) -> (Icon, Tone) {
         .and_then(|value| value.to_str())
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
-        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "heic" | "avif") => {
-            (Icon::Image, Tone::Peach)
+        Some(
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "heic" | "avif" | "ico"
+            | "tif" | "tiff",
+        ) => (Icon::Image, Tone::Peach),
+        Some("mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "wmv" | "flv" | "mpg" | "mpeg") => {
+            (Icon::Video, Tone::Rose)
         }
-        Some("mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus") => {
+        Some("mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" | "wma" | "aiff") => {
             (Icon::Music, Tone::Lavender)
         }
+        Some(
+            "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "xz" | "zst" | "bz2" | "iso" | "dmg",
+        ) => (Icon::Archive, Tone::Peach),
+        Some(
+            "pdf" | "md" | "txt" | "rtf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "csv"
+            | "json" | "yaml" | "yml" | "toml" | "xml" | "html" | "css" | "js" | "ts" | "tsx"
+            | "jsx" | "rs" | "go" | "py" | "java" | "c" | "cpp" | "h" | "sh" | "ps1" | "sql"
+            | "log",
+        ) => (Icon::FileText, Tone::Mint),
         _ => (Icon::File, Tone::Blue),
     }
 }

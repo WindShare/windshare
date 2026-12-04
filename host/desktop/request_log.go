@@ -17,6 +17,7 @@ type requestResultLog struct {
 	SessionID         string `json:"session_id,omitempty"`
 	SelectionMode     string `json:"selection_mode,omitempty"`
 	PathCount         int    `json:"path_count,omitempty"`
+	NodeOverrideCount int    `json:"node_override_count,omitempty"`
 	RelayOrigin       string `json:"relay_origin,omitempty"`
 	FrontendOrigin    string `json:"frontend_origin,omitempty"`
 	Accepted          bool   `json:"accepted"`
@@ -66,6 +67,10 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 			fields.SessionID = request.Receive.SessionID
 			fields.SelectionMode = request.Receive.SelectionMode
 			fields.PathCount = len(request.Receive.Paths)
+			fields.NodeOverrideCount = len(request.Receive.IncludeDirectoryIDs) +
+				len(request.Receive.IncludeFileIDs) +
+				len(request.Receive.ExcludeDirectoryIDs) +
+				len(request.Receive.ExcludeFileIDs)
 		}
 	}
 	a.deps.log("host.request_result", fields)
@@ -80,6 +85,7 @@ func (a *Application) logReceiveSessionState(view *ReceiveSessionView) {
 		"session_id":   view.SessionID,
 		"state":        view.State,
 		"loading_page": view.LoadingPage,
+		"root_loaded":  view.RootLoaded,
 		"page_index":   view.PageIndex,
 		"entry_count":  len(view.Entries),
 	}

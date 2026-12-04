@@ -505,10 +505,79 @@ impl Language {
         }
     }
 
-    pub fn receive_selected(self, count: usize) -> String {
+    pub fn save_folder_tooltip(self, full_path: &str) -> String {
+        let trimmed = full_path.trim();
+        if trimmed.is_empty() {
+            return self.text(Text::ChooseSaveFolder).to_owned();
+        }
+        let path = sanitize_display_text(trimmed);
+        format!("{} · {path}", self.text(Text::ChooseSaveFolder))
+    }
+
+    pub fn selection_summary(self, folders: usize, files: usize, excluded: usize) -> String {
+        let mut parts = Vec::new();
+        if folders > 0 {
+            parts.push(match self {
+                Self::English => format!(
+                    "{folders} {}",
+                    if folders == 1 { "folder" } else { "folders" }
+                ),
+                Self::SimplifiedChinese => format!("{folders} 个文件夹"),
+            });
+        }
+        if files > 0 {
+            parts.push(self.files(files));
+        }
+        if excluded > 0 {
+            parts.push(match self {
+                Self::English => format!("{excluded} excluded"),
+                Self::SimplifiedChinese => format!("排除 {excluded} 项"),
+            });
+        }
+        parts.join(" · ")
+    }
+
+    pub fn receive_selection_action(self, folders: usize, files: usize, excluded: usize) -> String {
+        let total = folders + files;
+        if excluded == 0 {
+            return match self {
+                Self::English => format!("Receive {total} selected"),
+                Self::SimplifiedChinese => format!("接收已选 {total} 项"),
+            };
+        }
+        let target = match (self, folders, files) {
+            (Self::English, 1, 0) => "1 folder".to_owned(),
+            (Self::English, n, 0) => format!("{n} folders"),
+            (Self::English, 0, n) => self.files(n),
+            (Self::English, _, _) => format!("{total} items"),
+            (Self::SimplifiedChinese, n, 0) => format!("{n} 个文件夹"),
+            (Self::SimplifiedChinese, 0, n) => self.files(n),
+            (Self::SimplifiedChinese, _, _) => format!("已选 {total} 项"),
+        };
         match self {
-            Self::English => format!("Receive {count} selected"),
-            Self::SimplifiedChinese => format!("接收已选 {count} 项"),
+            Self::English => format!("Receive {target} ({excluded} excluded)"),
+            Self::SimplifiedChinese => format!("接收 {target}（排除 {excluded} 项）"),
+        }
+    }
+
+    pub fn loading_named_folder(self, folder_name: &str) -> String {
+        let name = sanitize_display_text(folder_name);
+        if name.is_empty() {
+            return self.text(Text::LoadingFolder).to_owned();
+        }
+        match self {
+            Self::English => format!("Loading {name}…"),
+            Self::SimplifiedChinese => format!("正在加载 {name}…"),
+        }
+    }
+
+    pub fn unfinished_downloads_found(self, count: usize) -> String {
+        if count <= 1 {
+            return self.text(Text::UnfinishedDownloadFound).to_owned();
+        }
+        match self {
+            Self::English => format!("{count} unfinished downloads found"),
+            Self::SimplifiedChinese => format!("发现 {count} 个未完成的下载"),
         }
     }
 

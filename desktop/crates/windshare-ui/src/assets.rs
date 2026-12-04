@@ -63,6 +63,13 @@ impl AssetSource for Assets {
             "pause" => r#"<path d="M8 5v14M16 5v14"/>"#,
             "play" => r#"<path d="m8 4 12 8-12 8Z"/>"#,
             "file" => r#"<path d="M5 2h9l5 5v15H5Zm9 0v6h5M8 13h8M8 17h6"/>"#,
+            "file-text" => r#"<path d="M5 2h9l5 5v15H5Zm9 0v6h5M8 10h4M8 14h8M8 18h6"/>"#,
+            "archive" => {
+                r#"<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4"/>"#
+            }
+            "video" => {
+                r#"<rect x="2" y="5" width="15" height="14" rx="2"/><path d="m17 10 5-3v10l-5-3Z"/>"#
+            }
             "image" => {
                 r#"<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="m3 17 6-6 4 4 3-3 5 5"/>"#
             }

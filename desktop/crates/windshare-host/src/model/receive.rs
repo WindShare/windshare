@@ -92,6 +92,10 @@ pub struct ReceiveSession {
     #[serde(default)]
     pub loading_page: bool,
     #[serde(default)]
+    pub root_loaded: bool,
+    #[serde(default)]
+    pub loading_directory_name: String,
+    #[serde(default)]
     pub scan_discovered_entries: Option<u64>,
     #[serde(default)]
     pub omitted_count: u64,
@@ -119,6 +123,44 @@ impl ReceiveSession {
             self.state,
             ReceiveSessionState::Connected | ReceiveSessionState::Reconnecting
         )
+    }
+
+    pub const fn is_in_subdirectory(&self) -> bool {
+        self.breadcrumbs.len() > 1
+    }
+
+    pub fn current_directory_name(&self) -> Option<&str> {
+        self.breadcrumbs
+            .last()
+            .map(|crumb| crumb.name.as_str())
+            .filter(|name| !name.is_empty())
+    }
+
+    pub fn current_canonical_path(&self) -> Option<String> {
+        let parts: Vec<&str> = self
+            .breadcrumbs
+            .iter()
+            .map(|crumb| crumb.name.as_str())
+            .filter(|name| !name.is_empty())
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("/"))
+    }
+
+    pub fn ancestry_ids(&self) -> Vec<String> {
+        if !self.breadcrumbs.is_empty() {
+            return self
+                .breadcrumbs
+                .iter()
+                .map(|crumb| crumb.directory_id.clone())
+                .collect();
+        }
+        if !self.current_directory.is_empty() {
+            return vec![self.current_directory.clone()];
+        }
+        if !self.synthetic_root.is_empty() {
+            return vec![self.synthetic_root.clone()];
+        }
+        Vec::new()
     }
 }
 
@@ -292,9 +334,12 @@ impl ReceiveTransfer {
 pub enum ReceiveSelection {
     All,
     Paths(Vec<String>),
-    ExcludeNodes {
-        directory_ids: Vec<String>,
-        file_ids: Vec<String>,
+    Nodes {
+        default_selected: bool,
+        include_directory_ids: Vec<String>,
+        include_file_ids: Vec<String>,
+        exclude_directory_ids: Vec<String>,
+        exclude_file_ids: Vec<String>,
     },
 }
 
@@ -303,7 +348,7 @@ impl ReceiveSelection {
         match self {
             Self::All => "all",
             Self::Paths(_) => "paths",
-            Self::ExcludeNodes { .. } => "exclude_nodes",
+            Self::Nodes { .. } => "nodes",
         }
     }
 }
@@ -323,6 +368,7 @@ pub struct ReceiveBrowseInput {
     pub breadcrumb_index: Option<usize>,
     pub page_index: u32,
     pub force_refresh: bool,
+    pub retry: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -355,12 +401,20 @@ pub struct ReceiveWireInput {
     pub page_index: u32,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub force_refresh: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub destination: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub selection_mode: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub default_selected: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub include_directory_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub include_file_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude_directory_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

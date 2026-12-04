@@ -299,7 +299,7 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 	// Drain initial snapshot.
 	readUntil(func(s Snapshot) bool { return s.SessionID == "e2e-session" })
 
-	// 1. Open share link over WebSocket control channel.
+	// 1. Open share link over WebSocket control channel: single-folder "bundle" auto-enters as root breadcrumb.
 	if writeErr := wsjson.Write(ctx, conn, Request{
 		ID:      "1",
 		Command: "receive_open",
@@ -308,42 +308,33 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 		t.Fatal(writeErr)
 	}
 
-	rootSnap := readUntil(func(s Snapshot) bool {
-		return s.ReceiveSession != nil && s.ReceiveSession.State == ReceiveSessionConnected && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Entries) == 1
-	})
-	rootFolder := rootSnap.ReceiveSession.Entries[0]
-	if rootFolder.Kind != "directory" || rootFolder.Name != "bundle" {
-		t.Fatalf("expected shared root folder 'bundle', got %+v", rootFolder)
-	}
-
-	// 2. Browse into "bundle", then into nested "docs" folder.
-	if writeErr := wsjson.Write(ctx, conn, Request{
-		ID:      "2",
-		Command: "receive_browse",
-		Receive: &ReceiveInput{
-			SessionID:   rootSnap.ReceiveSession.SessionID,
-			DirectoryID: rootFolder.NodeID,
-			Name:        rootFolder.Name,
-		},
-	}); writeErr != nil {
-		t.Fatal(writeErr)
-	}
 	innerSnap := readUntil(func(s Snapshot) bool {
-		return s.ReceiveSession != nil && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Breadcrumbs) == 2 && len(s.ReceiveSession.Entries) == 2
+		return s.ReceiveSession != nil && s.ReceiveSession.State == ReceiveSessionConnected &&
+			s.ReceiveSession.RootLoaded && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Entries) == 2
 	})
+	if len(innerSnap.ReceiveSession.Breadcrumbs) != 1 || innerSnap.ReceiveSession.Breadcrumbs[0].Name != "bundle" {
+		t.Fatalf("expected auto-entered single-folder breadcrumb 'bundle', got %+v", innerSnap.ReceiveSession.Breadcrumbs)
+	}
 
-	var docsEntry ReceiveEntryView
+	var docsEntry, notesEntry ReceiveEntryView
 	for _, entry := range innerSnap.ReceiveSession.Entries {
-		if entry.Name == "docs" && entry.Kind == "directory" {
+		switch {
+		case entry.Name == "docs" && entry.Kind == "directory":
 			docsEntry = entry
+		case entry.Name == "notes.txt" && entry.Kind == "file":
+			notesEntry = entry
 		}
 	}
-	if docsEntry.NodeID == "" {
-		t.Fatalf("docs folder missing from entries: %+v", innerSnap.ReceiveSession.Entries)
+	if docsEntry.NodeID == "" || notesEntry.NodeID == "" {
+		t.Fatalf("expected docs folder and notes.txt inside bundle, got %+v", innerSnap.ReceiveSession.Entries)
+	}
+	if notesEntry.CanonicalPath != "bundle/notes.txt" {
+		t.Fatalf("expected canonical path bundle/notes.txt, got %q", notesEntry.CanonicalPath)
 	}
 
+	// 2. Browse into nested "docs" folder.
 	if writeErr := wsjson.Write(ctx, conn, Request{
-		ID:      "3",
+		ID:      "2",
 		Command: "receive_browse",
 		Receive: &ReceiveInput{
 			SessionID:   innerSnap.ReceiveSession.SessionID,
@@ -354,7 +345,7 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 		t.Fatal(writeErr)
 	}
 	docsSnap := readUntil(func(s Snapshot) bool {
-		return s.ReceiveSession != nil && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Breadcrumbs) == 3 && len(s.ReceiveSession.Entries) == 1
+		return s.ReceiveSession != nil && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Breadcrumbs) == 2 && len(s.ReceiveSession.Entries) == 1
 	})
 	guideEntry := docsSnap.ReceiveSession.Entries[0]
 	if guideEntry.Name != "guide.txt" || guideEntry.Kind != "file" || guideEntry.CanonicalPath != "bundle/docs/guide.txt" {
@@ -364,7 +355,7 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 	// 3. Download single nested file by its canonical path on the SAME session (zero extra dial!).
 	destRoot := t.TempDir()
 	if writeErr := wsjson.Write(ctx, conn, Request{
-		ID:          "4",
+		ID:          "3",
 		Command:     "receive_download",
 		OperationID: "rx-e2e-1",
 		Receive: &ReceiveInput{
@@ -393,8 +384,55 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 	if string(gotBytes) != string(expectedGuide) {
 		t.Fatalf("downloaded bytes mismatch: got %q, want %q", gotBytes, expectedGuide)
 	}
+
+	// 4. Download whole "bundle" folder via nodes selection while excluding "notes.txt".
+	excludeDest := t.TempDir()
+	if writeErr := wsjson.Write(ctx, conn, Request{
+		ID:          "4",
+		Command:     "receive_download",
+		OperationID: "rx-e2e-nodes",
+		Receive: &ReceiveInput{
+			SessionID:           docsSnap.ReceiveSession.SessionID,
+			Destination:         excludeDest,
+			SelectionMode:       "nodes",
+			DefaultSelected:     false,
+			IncludeDirectoryIDs: []string{innerSnap.ReceiveSession.Breadcrumbs[0].DirectoryID},
+			ExcludeFileIDs:      []string{notesEntry.NodeID},
+			DisplayName:         "bundle",
+			DisplayKind:         "directory",
+		},
+	}); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	nodesSnap := readUntil(func(s Snapshot) bool {
+		for _, item := range s.Receives {
+			if item.OperationID == "rx-e2e-nodes" && item.State == ReceiveTransferCompleted {
+				return true
+			}
+		}
+		return false
+	})
+	var nodesRx ReceiveView
+	for _, item := range nodesSnap.Receives {
+		if item.OperationID == "rx-e2e-nodes" {
+			nodesRx = item
+		}
+	}
+	if nodesRx.PublishedFiles != 1 {
+		t.Fatalf("expected 1 file after excluding notes.txt, got %+v", nodesRx)
+	}
+	gotGuide, err := os.ReadFile(filepath.Join(nodesRx.Destination, "docs", "guide.txt"))
+	if err != nil {
+		t.Fatalf("expected non-excluded docs/guide.txt: %v", err)
+	}
+	if string(gotGuide) != string(expectedGuide) {
+		t.Fatalf("guide.txt payload mismatch: got %q, want %q", gotGuide, expectedGuide)
+	}
+	if _, err := os.Stat(filepath.Join(nodesRx.Destination, "notes.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("excluded notes.txt should not exist: %v", err)
+	}
 	if dialCount.Load() != 1 {
-		t.Fatalf("expected zero-rehandshake single dial for browse + attached download, got %d", dialCount.Load())
+		t.Fatalf("expected zero-rehandshake single dial for browse + attached downloads, got %d", dialCount.Load())
 	}
 }
 

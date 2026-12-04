@@ -215,11 +215,43 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     };
     let dl_fields = download.log_fields();
     assert_eq!(dl_fields.command, "receive_download");
+    assert_eq!(dl_fields.action, Some("paths"));
     assert_eq!(dl_fields.operation_id, Some("receive:7"));
     assert_eq!(dl_fields.path_count, Some(1));
     let dl_log = format!("{dl_fields:?}");
     assert!(!dl_log.contains(SECRET_DEST));
     assert!(!dl_log.contains(SECRET_FILE));
+
+    let nodes_download = Command::ReceiveDownload {
+        operation_id: "receive:8".into(),
+        receive: crate::model::ReceiveWireInput {
+            session_id: "rs:1".into(),
+            destination: SECRET_DEST.into(),
+            selection_mode: "nodes".into(),
+            include_directory_ids: vec!["0102030405060708090a0b0c0d0e0f10".into()],
+            exclude_file_ids: vec!["1112131415161718191a1b1c1d1e1f20".into()],
+            display_name: SECRET_FILE.into(),
+            ..Default::default()
+        },
+    };
+    let nodes_fields = nodes_download.log_fields();
+    assert_eq!(nodes_fields.command, "receive_download");
+    assert_eq!(nodes_fields.action, Some("nodes"));
+    assert_eq!(nodes_fields.path_count, Some(2));
+    let nodes_log = format!("{nodes_fields:?}");
+    assert!(!nodes_log.contains(SECRET_DEST));
+    assert!(!nodes_log.contains(SECRET_FILE));
+    assert!(!nodes_log.contains("01020304"));
+    let nodes_wire = serde_json::to_value(&nodes_download).unwrap();
+    assert_eq!(nodes_wire["receive"]["selection_mode"], "nodes");
+    assert_eq!(
+        nodes_wire["receive"]["include_directory_ids"],
+        serde_json::json!(["0102030405060708090a0b0c0d0e0f10"])
+    );
+    assert_eq!(
+        nodes_wire["receive"]["exclude_file_ids"],
+        serde_json::json!(["1112131415161718191a1b1c1d1e1f20"])
+    );
 
     let refresh = Command::ReceiveRefreshRetained {
         receive: crate::model::ReceiveWireInput {

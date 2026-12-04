@@ -1,4 +1,6 @@
-use super::state::{content_path_text, file_icon_for_name};
+use super::state::{
+    EntrySelectionState, EntryTransferBadge, content_path_text, file_icon_for_name,
+};
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
@@ -7,10 +9,15 @@ use crate::{
 };
 use gpui::{Div, FontWeight, Role, div, prelude::*, px};
 use windshare_host::{
-    Model, ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveSessionState,
-    ReceiveTransferKind, ReceiveTransferState,
+    Model, ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveSessionState, ReceiveTransferKind,
 };
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
+
+struct ExplorerScope<'a> {
+    model: &'a Model,
+    session: &'a ReceiveSession,
+    ancestry: &'a [String],
+}
 
 impl Desktop {
     pub(super) fn native_explorer_view(
@@ -21,19 +28,27 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let root_title = if session.breadcrumbs.len() <= 1 && session.entries.len() == 1 {
-            Language::safe_display_name(&session.entries[0].name)
-        } else {
-            locale.text(Text::SharedFiles).to_owned()
+        let title = session.current_directory_name().map_or_else(
+            || locale.text(Text::SharedFiles).to_owned(),
+            Language::safe_display_name,
+        );
+        let retained = Self::matching_resumable_transfers(model, session);
+        let ancestry = session.ancestry_ids();
+        let scope = ExplorerScope {
+            model,
+            session,
+            ancestry: &ancestry,
         };
-        let retained = Self::matching_retained_transfers(model, session);
+        let show_inline_loading = session.loading_page
+            && session.scan_discovered_entries.is_none()
+            && !session.entries.is_empty();
 
         column()
             .gap(px(14.))
             .child(Self::native_session_topbar(
                 theme,
                 session,
-                Some(root_title),
+                Some(title),
                 true,
                 cx,
             ))
@@ -45,24 +60,24 @@ impl Desktop {
                 col.child(Self::explorer_breadcrumbs(theme, session, cx))
             })
             .when_some(session.scan_discovered_entries, |col, count| {
-                col.child(
-                    row()
-                        .gap(px(10.))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(12.))
-                        .bg(theme.inset())
-                        .child(icon(Icon::Refresh, 15.).text_color(Tone::Lavender.text(theme)))
-                        .child(theme.caption(locale.scanning_entries(count))),
-                )
+                col.child(Self::explorer_loading_strip(
+                    theme,
+                    locale.scanning_entries(count),
+                ))
+            })
+            .when(show_inline_loading, |col| {
+                col.child(Self::explorer_loading_strip(
+                    theme,
+                    locale.loading_named_folder(&session.loading_directory_name),
+                ))
             })
             .when_some(session.page_error.as_ref(), |col, error| {
                 col.child(Self::explorer_page_error(theme, session, error, cx))
             })
             .when(!session.entries.is_empty(), |col| {
-                col.child(self.explorer_list_header(theme, session, cx))
+                col.child(self.explorer_list_header(theme, &scope, cx))
             })
-            .child(self.explorer_entry_list(theme, model, session, cx))
+            .child(self.explorer_entry_list(theme, &scope, cx))
             .when(session.page_index > 0 || session.has_more, |col| {
                 col.child(Self::explorer_pagination(theme, session, cx))
             })
@@ -70,6 +85,17 @@ impl Desktop {
                 col.child(theme.caption(locale.omitted_entries_note(session.omitted_count)))
             })
             .child(self.explorer_footer(theme, session, cx))
+    }
+
+    fn explorer_loading_strip(theme: Theme, label: String) -> Div {
+        row()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(12.))
+            .bg(theme.inset())
+            .child(icon(Icon::Refresh, 15.).text_color(Tone::Lavender.text(theme)))
+            .child(theme.caption(label))
     }
 
     pub(super) fn native_session_topbar(
@@ -145,37 +171,53 @@ impl Desktop {
     fn explorer_list_header(
         &self,
         theme: Theme,
-        session: &ReceiveSession,
+        scope: &ExplorerScope<'_>,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let all_selected = self.receive_ui.all_page_selected(&session.entries);
+        let session = scope.session;
+        let page_state = self
+            .receive_ui
+            .page_selection_state(&session.entries, scope.ancestry);
+        let summary = self.receive_ui.selection_summary();
         let entries = session.entries.clone();
-        row().gap(px(10.)).px(px(8.)).py(px(2.)).child(
-            div()
-                .id("rx-select-page")
-                .role(Role::CheckBox)
-                .aria_selected(all_selected)
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.receive_ui.toggle_page(&entries);
-                    cx.notify();
-                }))
-                .child(Self::checkbox_box(theme, all_selected, false))
-                .child(theme.caption(locale.text(Text::SelectPage))),
-        )
+        let parent_ancestry = scope.ancestry.to_vec();
+
+        row()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(10.))
+            .px(px(8.))
+            .py(px(2.))
+            .child(
+                div()
+                    .id("rx-select-page")
+                    .role(Role::CheckBox)
+                    .aria_selected(page_state == EntrySelectionState::Selected)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.receive_ui.toggle_page(&entries, &parent_ancestry);
+                        cx.notify();
+                    }))
+                    .child(Self::checkbox_box(theme, page_state))
+                    .child(theme.caption(locale.text(Text::SelectPage))),
+            )
+            .when(!summary.is_empty(), |el| {
+                el.child(theme.caption(locale.selection_summary(
+                    summary.folders,
+                    summary.files,
+                    summary.excluded,
+                )))
+            })
     }
 
-    fn checkbox_box(theme: Theme, selected: bool, inherited: bool) -> Div {
-        let accent = if inherited {
-            Tone::Lavender.accent(theme).opacity(0.55)
-        } else {
-            Tone::Lavender.accent(theme)
-        };
+    fn checkbox_box(theme: Theme, state: EntrySelectionState) -> Div {
+        let active = state != EntrySelectionState::Unselected;
+        let accent = Tone::Lavender.accent(theme);
         div()
             .flex()
             .items_center()
@@ -183,10 +225,19 @@ impl Desktop {
             .size(px(20.))
             .rounded(px(6.))
             .border_1()
-            .border_color(if selected { accent } else { theme.border() })
-            .bg(if selected { accent } else { theme.surface() })
-            .when(selected, |el| {
+            .border_color(if active { accent } else { theme.border() })
+            .bg(if active { accent } else { theme.surface() })
+            .when(state == EntrySelectionState::Selected, |el| {
                 el.child(icon(Icon::Check, 13.).text_color(theme.surface()))
+            })
+            .when(state == EntrySelectionState::Mixed, |el| {
+                el.child(
+                    div()
+                        .w(px(10.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(theme.surface()),
+                )
             })
     }
 
@@ -202,7 +253,7 @@ impl Desktop {
                     .iter()
                     .enumerate()
                     .map(|(index, crumb)| {
-                        let label = if index == 0 || crumb.name.is_empty() {
+                        let label = if crumb.name.is_empty() {
                             locale.text(Text::SharedFiles).to_owned()
                         } else {
                             Language::safe_display_name(&crumb.name)
@@ -239,7 +290,6 @@ impl Desktop {
     ) -> Div {
         let locale = language(cx);
         let session_id = session.session_id.clone();
-        let page_index = session.page_index;
         row()
             .justify_between()
             .gap(px(12.))
@@ -266,7 +316,7 @@ impl Desktop {
                     .style(ButtonStyle::Secondary)
                     .compact()
                     .on_press(cx.listener(move |this, (), _, cx| {
-                        this.browse_native_page(session_id.clone(), page_index, true, cx);
+                        this.retry_native_browse(session_id.clone(), cx);
                     })),
             )
     }
@@ -274,16 +324,16 @@ impl Desktop {
     fn explorer_entry_list(
         &self,
         theme: Theme,
-        model: &Model,
-        session: &ReceiveSession,
+        scope: &ExplorerScope<'_>,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
+        let session = scope.session;
         if session.entries.is_empty() {
             let label = if session.loading_page {
-                locale.text(Text::OpeningShare)
+                locale.loading_named_folder(&session.loading_directory_name)
             } else {
-                locale.text(Text::EmptyFolder)
+                locale.text(Text::EmptyFolder).to_owned()
             };
             return column()
                 .items_center()
@@ -294,43 +344,31 @@ impl Desktop {
                 .child(theme.caption(label));
         }
 
-        column().children(
-            session.entries.iter().enumerate().map(|(index, entry)| {
-                self.explorer_entry_row(theme, model, session, index, entry, cx)
-            }),
-        )
-    }
-
-    fn entry_status_badge(&self, model: &Model, canonical_path: &str) -> Option<(Text, Tone)> {
-        let op_id = self.receive_ui.entry_transfer_op(canonical_path)?;
-        let transfer = model
-            .receives
-            .iter()
-            .find(|item| item.operation_id == op_id)?;
-        if transfer.is_active() {
-            Some((Text::DownloadingBadge, Tone::Lavender))
-        } else if transfer.state == ReceiveTransferState::Completed {
-            Some((Text::DownloadedBadge, Tone::Mint))
-        } else {
-            None
-        }
+        column()
+            .when(session.loading_page, |el| el.opacity(0.6))
+            .children(
+                session
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| self.explorer_entry_row(theme, scope, index, entry, cx)),
+            )
     }
 
     fn explorer_entry_row(
         &self,
         theme: Theme,
-        model: &Model,
-        session: &ReceiveSession,
+        scope: &ExplorerScope<'_>,
         index: usize,
         entry: &ReceiveEntry,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
+        let session = scope.session;
+        let model = scope.model;
+        let ancestry = scope.ancestry;
         let is_dir = entry.kind == ReceiveEntryKind::Directory;
-        let inherited = self
-            .receive_ui
-            .is_covered_by_ancestor(&entry.canonical_path);
-        let selected = self.receive_ui.is_selected(&entry.canonical_path);
+        let selection_state = self.receive_ui.entry_selection_state(entry, ancestry);
         let (symbol, tone) = if is_dir {
             (Icon::Folder, Tone::Peach)
         } else {
@@ -338,27 +376,35 @@ impl Desktop {
         };
         let display_name = Language::safe_display_name(&entry.name);
         let size_label = entry.size.map(Language::format_bytes);
-        let row_badge = self.entry_status_badge(model, &entry.canonical_path);
+        let transfer_badge = self
+            .receive_ui
+            .entry_transfer_badge(model, &entry.canonical_path);
+        let entry_downloading = transfer_badge == Some(EntryTransferBadge::Downloading);
+        let row_badge = transfer_badge.map(|badge| match badge {
+            EntryTransferBadge::Downloading => (Text::DownloadingBadge, Tone::Lavender),
+            EntryTransferBadge::Downloaded => (Text::DownloadedBadge, Tone::Mint),
+        });
 
-        let toggle_path = entry.canonical_path.clone();
-        let entry_kind = entry.kind;
+        let toggle_entry = entry.clone();
+        let toggle_ancestry = ancestry.to_vec();
         let checkbox = div()
             .id(("rx-check", index))
             .role(Role::CheckBox)
-            .aria_selected(selected)
-            .when(!inherited, |el| {
-                el.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.receive_ui.toggle_entry(&toggle_path, entry_kind);
-                        cx.notify();
-                    }))
-            })
-            .child(Self::checkbox_box(theme, selected, inherited));
+            .aria_selected(selection_state == EntrySelectionState::Selected)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.receive_ui
+                    .toggle_entry(&toggle_entry, &toggle_ancestry);
+                cx.notify();
+            }))
+            .child(Self::checkbox_box(theme, selection_state));
 
         let session_id_open = session.session_id.clone();
         let dir_id = entry.node_id.clone();
         let dir_name = entry.name.clone();
+        let file_toggle_entry = entry.clone();
+        let file_toggle_ancestry = ancestry.to_vec();
         let middle = row()
             .id(("rx-entry", index))
             .flex_1()
@@ -374,6 +420,14 @@ impl Desktop {
                             dir_name.clone(),
                             cx,
                         );
+                    }))
+            })
+            .when(!is_dir, |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.receive_ui
+                            .toggle_entry(&file_toggle_entry, &file_toggle_ancestry);
+                        cx.notify();
                     }))
             })
             .child(theme.icon_tile(symbol, tone, 34.))
@@ -397,21 +451,6 @@ impl Desktop {
                 el.child(icon(Icon::Chevron, 16.).text_color(theme.muted_text()))
             });
 
-        let session_id_dl = session.session_id.clone();
-        let quick_path = entry.canonical_path.clone();
-        let quick_name = entry.name.clone();
-        let quick_kind = if is_dir {
-            ReceiveTransferKind::Directory
-        } else {
-            ReceiveTransferKind::File
-        };
-        let quick_tip = if is_dir {
-            Text::DownloadThisFolder
-        } else {
-            Text::DownloadFile
-        };
-        let can_download = session.can_download();
-
         row()
             .gap(px(12.))
             .px(px(8.))
@@ -422,23 +461,56 @@ impl Desktop {
             .hover(|style| style.bg(theme.inset()))
             .child(checkbox)
             .child(middle)
-            .child(
-                Button::new(("rx-quick-dl", index), "")
-                    .icon(Icon::Download)
-                    .style(ButtonStyle::Ghost)
-                    .compact()
-                    .disabled(!can_download)
-                    .tooltip(locale.text(quick_tip))
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.start_entry_quick_download(
-                            session_id_dl.clone(),
-                            quick_path.clone(),
-                            quick_name.clone(),
-                            quick_kind,
-                            cx,
-                        );
-                    })),
-            )
+            .child(Self::explorer_entry_quick_download(
+                session,
+                index,
+                entry,
+                entry_downloading,
+                cx,
+            ))
+    }
+
+    fn explorer_entry_quick_download(
+        session: &ReceiveSession,
+        index: usize,
+        entry: &ReceiveEntry,
+        entry_downloading: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let locale = language(cx);
+        let is_dir = entry.kind == ReceiveEntryKind::Directory;
+        let session_id = session.session_id.clone();
+        let quick_path = entry.canonical_path.clone();
+        let quick_name = entry.name.clone();
+        let quick_kind = if is_dir {
+            ReceiveTransferKind::Directory
+        } else {
+            ReceiveTransferKind::File
+        };
+        let quick_tip = if entry_downloading {
+            Text::DownloadingBadge
+        } else if is_dir {
+            Text::DownloadThisFolder
+        } else {
+            Text::DownloadFile
+        };
+        let can_download = session.can_download() && !entry_downloading;
+
+        Button::new(("rx-quick-dl", index), "")
+            .icon(Icon::Download)
+            .style(ButtonStyle::Ghost)
+            .compact()
+            .disabled(!can_download)
+            .tooltip(locale.text(quick_tip))
+            .on_press(cx.listener(move |this, (), _, cx| {
+                this.start_entry_quick_download(
+                    session_id.clone(),
+                    quick_path.clone(),
+                    quick_name.clone(),
+                    quick_kind,
+                    cx,
+                );
+            }))
     }
 
     fn explorer_pagination(theme: Theme, session: &ReceiveSession, cx: &Context<Self>) -> Div {
@@ -477,12 +549,19 @@ impl Desktop {
 
     fn explorer_footer(&self, theme: Theme, session: &ReceiveSession, cx: &Context<Self>) -> Div {
         let locale = language(cx);
-        let selected_count = self.receive_ui.selected_count();
+        let summary = self.receive_ui.selection_summary();
         let session_id = session.session_id.clone();
         let can_download = session.can_download();
+        let in_subdir = session.is_in_subdirectory();
+        let scope_path = in_subdir
+            .then(|| session.current_canonical_path())
+            .flatten();
+        let scope_name = session.current_directory_name().map(str::to_owned);
 
-        let primary_label = if selected_count > 0 {
-            locale.receive_selected(selected_count)
+        let primary_label = if !summary.is_empty() {
+            locale.receive_selection_action(summary.folders, summary.files, summary.excluded)
+        } else if in_subdir {
+            locale.text(Text::ReceiveCurrentFolder).to_owned()
         } else {
             locale.text(Text::ReceiveAll).to_owned()
         };
@@ -498,7 +577,7 @@ impl Desktop {
             .child(
                 row()
                     .gap(px(10.))
-                    .when(selected_count > 0, |el| {
+                    .when(!summary.is_empty(), |el| {
                         el.child(
                             Button::new("clear-rx-selection", locale.text(Text::ClearSelection))
                                 .style(ButtonStyle::Ghost)
@@ -517,7 +596,12 @@ impl Desktop {
                             .disabled(!can_download)
                             .focus_handle(&self.primary_focus)
                             .on_press(cx.listener(move |this, (), _, cx| {
-                                this.download_explorer_selection(session_id.clone(), cx);
+                                this.download_explorer_selection(
+                                    session_id.clone(),
+                                    scope_path.clone(),
+                                    scope_name.clone(),
+                                    cx,
+                                );
                             })),
                     ),
             )
@@ -525,7 +609,9 @@ impl Desktop {
 
     pub(super) fn save_folder_pill(id: &'static str, cx: &Context<Self>) -> Button {
         let locale = language(cx);
-        let folder = cx.global::<DownloadDirectorySettings>().display_name();
+        let settings = cx.global::<DownloadDirectorySettings>();
+        let folder = settings.display_name();
+        let tooltip = locale.save_folder_tooltip(&settings.display_path());
         Self::button(
             id,
             locale.save_to_folder(&folder),
@@ -535,6 +621,6 @@ impl Desktop {
             cx,
         )
         .compact()
-        .tooltip(locale.text(Text::ChooseSaveFolder))
+        .tooltip(tooltip)
     }
 }

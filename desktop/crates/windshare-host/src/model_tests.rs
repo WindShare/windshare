@@ -814,6 +814,8 @@ fn reconcile_receive_snapshot_and_unfinished_work() {
             "page_index": 0,
             "has_more": false,
             "loading_page": false,
+            "root_loaded": true,
+            "loading_directory_name": "",
             "entries": [{
                 "kind": "file",
                 "node_id": "1112131415161718191a1b1c1d1e1f20",
@@ -858,6 +860,16 @@ fn reconcile_receive_snapshot_and_unfinished_work() {
     assert_eq!(
         model.receive_session.as_ref().unwrap().state,
         crate::ReceiveSessionState::Connected
+    );
+    assert!(model.receive_session.as_ref().unwrap().root_loaded);
+    assert!(!model.receive_session.as_ref().unwrap().is_in_subdirectory());
+    assert_eq!(
+        model
+            .receive_session
+            .as_ref()
+            .unwrap()
+            .current_canonical_path(),
+        None
     );
     assert_eq!(
         model.receives[0].content_path,

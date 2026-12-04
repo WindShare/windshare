@@ -16,12 +16,7 @@ import (
 	"github.com/windshare/windshare/engine/recovery"
 )
 
-const (
-	receiveSelectionAll          = "all"
-	receiveSelectionPaths        = "paths"
-	receiveSelectionExcludeNodes = "exclude_nodes"
-	maxReceiveItemFailureViews   = 8
-)
+const maxReceiveItemFailureViews = 8
 
 type receiveTaskHandle interface {
 	ID() engine.TaskID
@@ -593,45 +588,6 @@ func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receive
 	return nil, capability, connectivity, nil
 }
 
-func buildReceiveSelection(input *ReceiveInput) ([]string, *transfer.SelectionRules, error) {
-	mode := strings.TrimSpace(input.SelectionMode)
-	switch mode {
-	case "", receiveSelectionAll:
-		return nil, nil, nil
-	case receiveSelectionPaths:
-		if len(input.Paths) == 0 {
-			return nil, nil, errors.New("paths selection requires at least one path")
-		}
-		if _, err := transfer.NewPathSelectionRules(input.Paths); err != nil {
-			return nil, nil, err
-		}
-		return append([]string(nil), input.Paths...), nil, nil
-	case receiveSelectionExcludeNodes:
-		overrides := make([]transfer.SelectionOverride, 0, len(input.ExcludeDirectoryIDs)+len(input.ExcludeFileIDs))
-		for _, rawDir := range input.ExcludeDirectoryIDs {
-			id, err := decodeDirectoryID(rawDir)
-			if err != nil {
-				return nil, nil, err
-			}
-			overrides = append(overrides, transfer.SelectionOverride{DirectoryID: id, Selected: false})
-		}
-		for _, rawFile := range input.ExcludeFileIDs {
-			id, err := decodeFileID(rawFile)
-			if err != nil {
-				return nil, nil, err
-			}
-			overrides = append(overrides, transfer.SelectionOverride{FileID: id, Selected: false})
-		}
-		rules, err := transfer.NewSelectionRules(true, overrides)
-		if err != nil {
-			return nil, nil, err
-		}
-		return nil, &rules, nil
-	default:
-		return nil, nil, errors.New("unsupported selection_mode")
-	}
-}
-
 func resolveReceiveDisplayMeta(input *ReceiveInput, rec *receiveSessionRecord, only []string) (name, kind string) {
 	name = strings.TrimSpace(input.DisplayName)
 	kind = strings.TrimSpace(input.DisplayKind)
@@ -643,6 +599,8 @@ func resolveReceiveDisplayMeta(input *ReceiveInput, rec *receiveSessionRecord, o
 			name = path.Base(only[0])
 		case rec != nil && rec.singleFile != nil:
 			name = rec.singleFile.Name
+		case rec != nil && len(rec.breadcrumbs) == 1 && rec.breadcrumbs[0].Name != "":
+			name = rec.breadcrumbs[0].Name
 		case rec != nil && len(rec.breadcrumbs) == 1 && len(rec.entries) == 1:
 			name = rec.entries[0].Name
 		default:
@@ -651,6 +609,8 @@ func resolveReceiveDisplayMeta(input *ReceiveInput, rec *receiveSessionRecord, o
 	}
 	if kind == "" {
 		switch {
+		case strings.TrimSpace(input.SelectionMode) == receiveSelectionNodes:
+			kind = "selection"
 		case len(only) > 1:
 			kind = "selection"
 		case len(only) == 1:

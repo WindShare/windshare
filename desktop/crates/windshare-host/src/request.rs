@@ -244,7 +244,21 @@ impl Command {
             } => {
                 // Never log destination paths, share URLs, or selected file names.
                 fields.operation_id = Some(operation_id);
-                fields.path_count = (!receive.paths.is_empty()).then_some(receive.paths.len());
+                fields.action = match receive.selection_mode.as_str() {
+                    "all" => Some("all"),
+                    "paths" => Some("paths"),
+                    "nodes" => Some("nodes"),
+                    _ => None,
+                };
+                let count = if receive.paths.is_empty() {
+                    receive.include_directory_ids.len()
+                        + receive.include_file_ids.len()
+                        + receive.exclude_directory_ids.len()
+                        + receive.exclude_file_ids.len()
+                } else {
+                    receive.paths.len()
+                };
+                fields.path_count = (count > 0).then_some(count);
                 "receive_download"
             }
             Self::ReceivePause { operation_id } => {

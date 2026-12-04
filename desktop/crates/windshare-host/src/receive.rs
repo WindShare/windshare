@@ -49,6 +49,7 @@ impl Controller {
             breadcrumb_index: input.breadcrumb_index,
             page_index: input.page_index,
             force_refresh: input.force_refresh,
+            retry: input.retry,
             ..Default::default()
         };
         self.command(Command::ReceiveBrowse { receive: wire })
@@ -66,19 +67,48 @@ impl Controller {
     pub fn receive_download(&self, input: ReceiveDownloadInput) -> Option<String> {
         let operation_id = self.operation_id("receive");
         let selection_mode = input.selection.mode_name().to_owned();
-        let (paths, exclude_directory_ids, exclude_file_ids) = match input.selection {
-            ReceiveSelection::All => (Vec::new(), Vec::new(), Vec::new()),
-            ReceiveSelection::Paths(paths) => (paths, Vec::new(), Vec::new()),
-            ReceiveSelection::ExcludeNodes {
-                directory_ids,
-                file_ids,
-            } => (Vec::new(), directory_ids, file_ids),
+        let (
+            default_selected,
+            paths,
+            include_directory_ids,
+            include_file_ids,
+            exclude_directory_ids,
+            exclude_file_ids,
+        ) = match input.selection {
+            ReceiveSelection::All => (
+                false,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            ReceiveSelection::Paths(paths) => {
+                (false, paths, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            }
+            ReceiveSelection::Nodes {
+                default_selected,
+                include_directory_ids,
+                include_file_ids,
+                exclude_directory_ids,
+                exclude_file_ids,
+            } => (
+                default_selected,
+                Vec::new(),
+                include_directory_ids,
+                include_file_ids,
+                exclude_directory_ids,
+                exclude_file_ids,
+            ),
         };
         let wire = ReceiveWireInput {
             session_id: input.session_id,
             destination: input.destination,
             selection_mode,
+            default_selected,
             paths,
+            include_directory_ids,
+            include_file_ids,
             exclude_directory_ids,
             exclude_file_ids,
             display_name: input.display_name.unwrap_or_default(),

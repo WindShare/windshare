@@ -494,3 +494,39 @@ fn engine_receive_failures_localize_without_leaking_raw_internal_codes() {
             .contains("15 秒")
     );
 }
+
+#[test]
+fn receive_selection_and_loading_formatters_render_en_and_zh() {
+    assert_eq!(
+        Language::English.selection_summary(1, 2, 1),
+        "1 folder · 2 files · 1 excluded"
+    );
+    assert_eq!(
+        Language::SimplifiedChinese.selection_summary(1, 2, 1),
+        "1 个文件夹 · 2 个文件 · 排除 1 项"
+    );
+    assert_eq!(
+        Language::English.receive_selection_action(1, 0, 2),
+        "Receive 1 folder (2 excluded)"
+    );
+    assert_eq!(
+        Language::SimplifiedChinese.receive_selection_action(1, 0, 2),
+        "接收 1 个文件夹（排除 2 项）"
+    );
+    assert_eq!(
+        Language::English.loading_named_folder("Photos"),
+        "Loading Photos…"
+    );
+    assert_eq!(
+        Language::SimplifiedChinese.loading_named_folder(""),
+        "正在加载文件夹…"
+    );
+    assert_eq!(
+        Language::English.unfinished_downloads_found(3),
+        "3 unfinished downloads found"
+    );
+    assert_eq!(
+        Language::SimplifiedChinese.save_folder_tooltip(r"C:\Downloads"),
+        r"选择保存位置 · C:\Downloads"
+    );
+}

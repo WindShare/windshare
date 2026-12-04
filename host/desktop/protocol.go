@@ -4,7 +4,9 @@ package desktop
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 
+	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -39,9 +41,13 @@ type ReceiveInput struct {
 	BreadcrumbIndex     *int     `json:"breadcrumb_index,omitempty"`
 	PageIndex           uint32   `json:"page_index,omitempty"`
 	ForceRefresh        bool     `json:"force_refresh,omitempty"`
+	Retry               bool     `json:"retry,omitempty"`
 	Destination         string   `json:"destination,omitempty"`
 	SelectionMode       string   `json:"selection_mode,omitempty"`
+	DefaultSelected     bool     `json:"default_selected,omitempty"`
 	Paths               []string `json:"paths,omitempty"`
+	IncludeDirectoryIDs []string `json:"include_directory_ids,omitempty"`
+	IncludeFileIDs      []string `json:"include_file_ids,omitempty"`
 	ExcludeDirectoryIDs []string `json:"exclude_directory_ids,omitempty"`
 	ExcludeFileIDs      []string `json:"exclude_file_ids,omitempty"`
 	DisplayName         string   `json:"display_name,omitempty"`
@@ -86,6 +92,8 @@ type ReceiveSessionView struct {
 	PageIndex             uint32              `json:"page_index"`
 	HasMore               bool                `json:"has_more"`
 	LoadingPage           bool                `json:"loading_page"`
+	RootLoaded            bool                `json:"root_loaded,omitempty"`
+	LoadingDirectoryName  string              `json:"loading_directory_name,omitempty"`
 	ScanDiscoveredEntries *uint64             `json:"scan_discovered_entries,omitempty"`
 	OmittedCount          uint64              `json:"omitted_count,omitempty"`
 	Entries               []ReceiveEntryView  `json:"entries,omitempty"`
@@ -389,3 +397,77 @@ func engineFailure(code string, err error) *Failure {
 	return result
 }
 func (m Message) bytes() ([]byte, error) { return json.Marshal(m) }
+
+const (
+	receiveSelectionAll   = "all"
+	receiveSelectionPaths = "paths"
+	receiveSelectionNodes = "nodes"
+)
+
+func buildReceiveSelection(input *ReceiveInput) ([]string, *transfer.SelectionRules, error) {
+	mode := strings.TrimSpace(input.SelectionMode)
+	switch mode {
+	case "", receiveSelectionAll:
+		return nil, nil, nil
+	case receiveSelectionPaths:
+		if len(input.Paths) == 0 {
+			return nil, nil, errors.New("paths selection requires at least one path")
+		}
+		if _, err := transfer.NewPathSelectionRules(input.Paths); err != nil {
+			return nil, nil, err
+		}
+		return append([]string(nil), input.Paths...), nil, nil
+	case receiveSelectionNodes:
+		overrides, err := decodeNodeSelectionOverrides(input)
+		if err != nil {
+			return nil, nil, err
+		}
+		rules, err := transfer.NewSelectionRules(input.DefaultSelected, overrides)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !rules.HasSelection() {
+			return nil, nil, errors.New("nodes selection must select at least one item")
+		}
+		return nil, &rules, nil
+	default:
+		return nil, nil, errors.New("unsupported selection_mode")
+	}
+}
+
+func decodeNodeSelectionOverrides(input *ReceiveInput) ([]transfer.SelectionOverride, error) {
+	total := len(input.IncludeDirectoryIDs) + len(input.IncludeFileIDs) +
+		len(input.ExcludeDirectoryIDs) + len(input.ExcludeFileIDs)
+	overrides := make([]transfer.SelectionOverride, 0, total)
+	for _, group := range []struct {
+		ids      []string
+		selected bool
+	}{
+		{input.IncludeDirectoryIDs, true},
+		{input.ExcludeDirectoryIDs, false},
+	} {
+		for _, raw := range group.ids {
+			id, err := decodeDirectoryID(raw)
+			if err != nil {
+				return nil, err
+			}
+			overrides = append(overrides, transfer.SelectionOverride{DirectoryID: id, Selected: group.selected})
+		}
+	}
+	for _, group := range []struct {
+		ids      []string
+		selected bool
+	}{
+		{input.IncludeFileIDs, true},
+		{input.ExcludeFileIDs, false},
+	} {
+		for _, raw := range group.ids {
+			id, err := decodeFileID(raw)
+			if err != nil {
+				return nil, err
+			}
+			overrides = append(overrides, transfer.SelectionOverride{FileID: id, Selected: group.selected})
+		}
+	}
+	return overrides, nil
+}
