@@ -61,6 +61,32 @@ pub enum Command {
         operation_id: String,
         relay_url: String,
     },
+    ReceiveOpen {
+        receive: crate::model::ReceiveWireInput,
+    },
+    ReceiveBrowse {
+        receive: crate::model::ReceiveWireInput,
+    },
+    ReceiveCloseSession,
+    ReceiveDownload {
+        operation_id: String,
+        receive: crate::model::ReceiveWireInput,
+    },
+    ReceivePause {
+        operation_id: String,
+    },
+    ReceiveResume {
+        operation_id: String,
+    },
+    ReceiveRedownload {
+        operation_id: String,
+    },
+    ReceiveDiscard {
+        operation_id: String,
+    },
+    ReceiveDismiss {
+        operation_id: String,
+    },
 }
 
 #[derive(Default, Serialize)]
@@ -201,6 +227,42 @@ impl Command {
             Self::SwitchRelay { operation_id, .. } => {
                 fields.operation_id = Some(operation_id);
                 "switch_relay"
+            }
+            Self::ReceiveOpen { receive } => {
+                // Never log share URLs or decryption keys.
+                fields.action = receive.connectivity.map(crate::ReceiveConnectivity::as_str);
+                "receive_open"
+            }
+            Self::ReceiveBrowse { .. } => "receive_browse",
+            Self::ReceiveCloseSession => "receive_close_session",
+            Self::ReceiveDownload {
+                operation_id,
+                receive,
+            } => {
+                // Never log destination paths, share URLs, or selected file names.
+                fields.operation_id = Some(operation_id);
+                fields.path_count = (!receive.paths.is_empty()).then_some(receive.paths.len());
+                "receive_download"
+            }
+            Self::ReceivePause { operation_id } => {
+                fields.operation_id = Some(operation_id);
+                "receive_pause"
+            }
+            Self::ReceiveResume { operation_id } => {
+                fields.operation_id = Some(operation_id);
+                "receive_resume"
+            }
+            Self::ReceiveRedownload { operation_id } => {
+                fields.operation_id = Some(operation_id);
+                "receive_redownload"
+            }
+            Self::ReceiveDiscard { operation_id } => {
+                fields.operation_id = Some(operation_id);
+                "receive_discard"
+            }
+            Self::ReceiveDismiss { operation_id } => {
+                fields.operation_id = Some(operation_id);
+                "receive_dismiss"
             }
         };
         CommandLog { command, ..fields }

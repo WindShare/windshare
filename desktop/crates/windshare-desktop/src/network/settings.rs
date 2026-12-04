@@ -8,7 +8,8 @@ use crate::{
     desktop::Desktop,
     live::Runtime,
     localization::{Text, language},
-    model::Overlay,
+    model::{Action, Overlay},
+    preferences::{ReceiveConnectivityPreference, ReceiveConnectivitySettings},
 };
 use gpui::{Context, Div, ElementId, FontWeight, prelude::*, px};
 use std::collections::BTreeSet;
@@ -79,6 +80,54 @@ impl Desktop {
             .child(Self::relay_mode_card(theme, prefs, compact, busy, cx))
             .child(self.custom_relays_card(theme, prefs, busy, cx))
             .child(Self::receiver_site_card(theme, prefs, busy, cx))
+            .child(Self::receive_connectivity_card(theme, cx))
+    }
+
+    fn receive_connectivity_card(theme: Theme, cx: &Context<Self>) -> Div {
+        let locale = language(cx);
+        let selected_choice = cx.global::<ReceiveConnectivitySettings>().choice;
+        theme
+            .card()
+            .px(px(CARD_PADDING_X))
+            .py(px(CARD_PADDING_Y))
+            .gap(px(14.))
+            .child(
+                row()
+                    .gap(px(12.))
+                    .child(theme.icon_tile(Icon::Download, Tone::Lavender, CARD_ICON_SIZE))
+                    .child(theme.heading(locale.text(Text::ReceiveConnection), 17.)),
+            )
+            .child(
+                row().flex_wrap().gap(px(10.)).children(
+                    ReceiveConnectivityPreference::ALL
+                        .into_iter()
+                        .map(|choice| {
+                            let selected = selected_choice == choice;
+                            let label = match choice {
+                                ReceiveConnectivityPreference::Auto => Text::ReceiveConnectionAuto,
+                                ReceiveConnectivityPreference::P2pOnly => {
+                                    Text::ReceiveConnectionP2pOnly
+                                }
+                                ReceiveConnectivityPreference::RelayOnly => {
+                                    Text::ReceiveConnectionRelayOnly
+                                }
+                            };
+                            Self::button(
+                                ("receive-conn", choice as usize),
+                                locale.text(label),
+                                if selected { Icon::Check } else { Icon::Globe },
+                                if selected {
+                                    ButtonStyle::Tinted(Tone::Lavender)
+                                } else {
+                                    ButtonStyle::Secondary
+                                },
+                                Action::SetReceiveConnectivity(choice),
+                                cx,
+                            )
+                            .compact()
+                        }),
+                ),
+            )
     }
 
     fn preference_button(

@@ -400,13 +400,18 @@ func TestTransferJobRejectsInvalidAdmissionAndRevisionIdentityTransitions(t *tes
 			file: selected, artifactPath: artifactPath,
 			expectedSize: entry.ExpectedSize(), modified: entry.ModifiedTime(),
 		}
-		_, stage, err := run.openSelectedRevision(context.Background(), plan)
-		if stage != FailureRevisionIdentity ||
-			fault.FaultOf(err) != mustSourceFault(fault.ScopeFileLocal, fault.SourceRevisionChanged) ||
+		if err := run.transferPlannedFile(context.Background(), plan); err != nil {
+			t.Fatalf("isolated revision-identity rejection returned job error %v", err)
+		}
+		if len(run.files) != 1 ||
+			run.files[0].Stage != FailureRevisionIdentity ||
+			run.files[0].Fault != mustSourceFault(fault.ScopeFileLocal, fault.SourceRevisionChanged) ||
+			run.job.Progress().FileOutcomes.FailedFiles != 1 ||
 			len(run.revisionCleanupFailures) != 1 ||
 			run.revisionCleanupFailures[0].Fault != mustSessionFault(fault.ScopeSessionTerminal, fault.SessionProtocol) ||
 			len(revisions.released) != 1 || revisions.released[0] != lease {
-			t.Fatalf("rejected revision stage=%v error=%v released=%v", stage, err, revisions.released)
+			t.Fatalf("rejected revision files=%+v progress=%+v cleanup=%+v released=%v",
+				run.files, run.job.Progress(), run.revisionCleanupFailures, revisions.released)
 		}
 	})
 }

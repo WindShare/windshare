@@ -76,21 +76,32 @@ impl Desktop {
                     .update(cx, |input, cx| input.set_value(DEMO_LINK, cx));
                 self.open_preview(window, cx);
             }
-            Action::OpenPreview => self.open_preview(window, cx),
+            Action::OpenPreview => {
+                if self.runtime.is_preview() {
+                    self.open_preview(window, cx);
+                } else {
+                    self.open_native_receive_link(window, cx);
+                }
+            }
             Action::PasteLink => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     self.link_input
                         .update(cx, |input, cx| input.set_value(text, cx));
+                    self.clear_native_receive_open_error(cx);
                 }
                 let focus = self.link_input.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
             }
             Action::SavePreview => self.save_preview(window, cx),
             Action::ResetReceive => {
-                self.receive_flow = ReceiveFlow::default();
-                self.link_input
-                    .update(cx, |input, cx| input.set_value("", cx));
-                self.focus_task(window, cx);
+                if self.runtime.is_preview() {
+                    self.receive_flow = ReceiveFlow::default();
+                    self.link_input
+                        .update(cx, |input, cx| input.set_value("", cx));
+                    self.focus_task(window, cx);
+                } else {
+                    self.reset_native_receive(window, cx);
+                }
             }
             Action::Filter(filter) => self.filter = filter,
             Action::ToggleGrid => self.grid = !self.grid,
@@ -133,6 +144,13 @@ impl Desktop {
             }
             Action::SetLanguage(choice) => {
                 cx.update_global::<LanguageSettings, _>(|settings, _| settings.select(choice));
+            }
+            Action::ChooseSaveDirectory => self.choose_save_directory(window, cx),
+            Action::ResetSaveDirectory => {
+                crate::preferences::reset_download_directory(cx);
+            }
+            Action::SetReceiveConnectivity(choice) => {
+                crate::preferences::select_receive_connectivity(choice, cx);
             }
             Action::Toast(message) => self.notify(message, cx),
         }

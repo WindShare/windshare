@@ -6,8 +6,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
+	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
@@ -50,6 +52,9 @@ type dependencies struct {
 	accounts              accountService
 	redemption            RedemptionService
 	start                 func(context.Context, engine.ShareRequest) (shareTask, error)
+	openReceiveSession    func(context.Context, engine.ReceiveSessionRequest) (receiveSessionHandle, error)
+	startReceive          func(context.Context, engine.ReceiveRequest, receiveSessionHandle) (receiveTaskHandle, error)
+	discardReceive        func(context.Context, string, receivecontract.OperationID) (recovery.DiscardReport, error)
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
 	setup                 func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error)
@@ -107,35 +112,41 @@ type operation struct {
 // Application owns intents independently of connections, navigation and startup.
 // Only committed state is observed; slow admission and setup never hold mu.
 type Application struct {
-	mu              sync.Mutex
-	sessionID       string
-	snapshotValue   Snapshot
-	operations      map[string]*operation
-	deps            dependencies
-	closing         bool
-	work            sync.WaitGroup
-	readers         sync.WaitGroup
-	subscribers     map[*subscription]struct{}
-	preferences     relayconfig.Preferences
-	communityNotice uint64
-	setup           SetupView
-	setupRequests   map[string]setupCommand
-	interruptSetup  context.CancelFunc
-	lifetime        context.Context
-	cancelLifetime  context.CancelFunc
-	redemption      redemptionReceipt
-	accountView     *AccountView
-	accountReloads  chan string
-	accountRequests map[string][32]byte
+	mu                sync.Mutex
+	sessionID         string
+	snapshotValue     Snapshot
+	operations        map[string]*operation
+	deps              dependencies
+	closing           bool
+	work              sync.WaitGroup
+	readers           sync.WaitGroup
+	subscribers       map[*subscription]struct{}
+	preferences       relayconfig.Preferences
+	communityNotice   uint64
+	setup             SetupView
+	setupRequests     map[string]setupCommand
+	interruptSetup    context.CancelFunc
+	lifetime          context.Context
+	cancelLifetime    context.CancelFunc
+	redemption        redemptionReceipt
+	accountView       *AccountView
+	accountReloads    chan string
+	accountRequests   map[string][32]byte
+	receiveStage      *receiveSessionRecord
+	receiveSessions   map[string]*receiveSessionRecord
+	receiveSessionSeq uint64
+	receives          map[string]*receiveTransferRecord
 }
 
 func newApplication(sessionID string, deps dependencies) *Application {
 	a := &Application{
 		accountRequests: make(map[string][32]byte),
 		sessionID:       sessionID, operations: make(map[string]*operation), deps: deps,
-		subscribers:   make(map[*subscription]struct{}),
-		setup:         SetupView{State: "idle"},
-		setupRequests: make(map[string]setupCommand),
+		subscribers:     make(map[*subscription]struct{}),
+		setup:           SetupView{State: "idle"},
+		setupRequests:   make(map[string]setupCommand),
+		receiveSessions: make(map[string]*receiveSessionRecord),
+		receives:        make(map[string]*receiveTransferRecord),
 	}
 	a.preferences = (relayconfig.Config{}).Preferences(deps.defaultFrontend)
 	a.lifetime, a.cancelLifetime = context.WithCancel(context.Background())
@@ -209,11 +220,19 @@ func (a *Application) execute(request Request) Message {
 			err = errors.New("creation operation not found")
 		}
 	default:
-		err = errors.New("unknown host command")
+		var handled bool
+		handled, err = a.dispatchReceiveCommandLocked(request)
+		if !handled {
+			err = errors.New("unknown host command")
+		}
 	}
 	reply := Message{Version: ProtocolVersion, ID: request.ID}
 	if err != nil {
-		reply.Error = failure("request_rejected", err)
+		if reqErr, ok := errors.AsType[requestError](err); ok {
+			reply.Error = failure(reqErr.code, reqErr.err)
+		} else {
+			reply.Error = failure("request_rejected", err)
+		}
 	}
 	if request.Command != "list" && request.Command != "query" {
 		a.logRequestResult(request, reply.Error)
@@ -292,6 +311,7 @@ func (a *Application) close() error {
 	a.closing = true
 	a.cancelLifetime()
 	a.cancelSetupLocked()
+	a.closeReceiveLocked()
 	for _, op := range a.operations {
 		if _, admitting := op.phase.(admission); admitting && op.cancel != nil {
 			op.cancel()

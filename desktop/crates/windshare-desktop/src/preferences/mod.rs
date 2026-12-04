@@ -1,12 +1,20 @@
 mod appearance;
 mod diagnostics;
+mod download_directory;
 mod notifications;
+mod receive_connectivity;
 mod share_animation;
 mod share_animation_view;
 mod view;
 
 pub use appearance::{AppearanceSettings, select_appearance};
+pub use download_directory::{
+    DownloadDirectorySettings, reset_download_directory, select_download_directory,
+};
 pub use notifications::{NotificationsPreference, NotificationsSettings, select_notifications};
+pub use receive_connectivity::{
+    ReceiveConnectivityPreference, ReceiveConnectivitySettings, select_receive_connectivity,
+};
 pub use share_animation::{ShareAnimationSettings, select_share_animation};
 
 use std::{
@@ -148,6 +156,8 @@ pub fn init(cx: &mut gpui::App) {
     cx.set_global(appearance);
     cx.set_global(ShareAnimationSettings::load());
     cx.set_global(NotificationsSettings::load());
+    cx.set_global(DownloadDirectorySettings::load());
+    cx.set_global(ReceiveConnectivitySettings::load());
 }
 
 #[cfg(test)]

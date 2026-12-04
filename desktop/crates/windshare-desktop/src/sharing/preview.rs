@@ -27,7 +27,7 @@ impl Desktop {
                 name: bundle.name().into(),
                 contents: bundle.contents(),
                 size: Some(bundle.size().into()),
-                age: ShareAge::JustNow,
+                age: ShareAge::JUST_NOW,
                 tone: bundle.tone(),
                 symbol: bundle.icon(),
                 omissions: None,

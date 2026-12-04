@@ -1,4 +1,12 @@
+mod receive;
 mod share;
+pub use receive::ReceiveWireInput;
+pub use receive::{
+    ReceiveBreadcrumb, ReceiveBrowseInput, ReceiveConnectivity, ReceiveContentPath,
+    ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure, ReceiveOpenInput,
+    ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
+};
 pub use share::{
     BlockingReason, Completion, CreationBlock, Failure, Outcome, RecoveryAction, RelayAvailability,
     RelayStatus, SelectedRoot, Selection, SelectionCollision, Share, ShareAuthorization,
@@ -25,6 +33,10 @@ pub struct Snapshot {
     pub account: Option<crate::AccountView>,
     #[serde(default)]
     pub sender_trace: SenderTrace,
+    #[serde(default)]
+    pub receive_session: Option<ReceiveSession>,
+    #[serde(default)]
+    pub receives: Vec<ReceiveTransfer>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -120,6 +132,10 @@ pub struct Model {
     pub setup: Setup,
     pub preferences: crate::RelayPreferences,
     pub account: Option<crate::AccountView>,
+    pub receive_session: Option<ReceiveSession>,
+    pub receives: Vec<ReceiveTransfer>,
+    pub receive_open_pending: bool,
+    pub receive_open_error: Option<Failure>,
 }
 
 impl Default for Model {
@@ -140,6 +156,10 @@ impl Default for Model {
             setup: Setup::Idle,
             preferences: crate::RelayPreferences::default(),
             account: None,
+            receive_session: None,
+            receives: Vec::new(),
+            receive_open_pending: false,
+            receive_open_error: None,
         }
     }
 }
@@ -287,15 +307,24 @@ impl Model {
         });
     }
 
+    pub fn has_active_shares(&self) -> bool {
+        self.operations.iter().any(|operation| {
+            // Shares the user has already stopped only finish background relay
+            // deregistration, which host shutdown joins without confirmation.
+            !self.operation_ended(operation)
+        })
+    }
+
+    pub fn has_active_receives(&self) -> bool {
+        self.receives.iter().any(ReceiveTransfer::is_active)
+    }
+
     pub fn has_unfinished_work(&self) -> bool {
         self.account_busy()
             || self.setup_pending()
             || self.setup.unfinished()
-            || self.operations.iter().any(|operation| {
-                // Shares the user has already stopped only finish background relay
-                // deregistration, which host shutdown joins without confirmation.
-                !self.operation_ended(operation)
-            })
+            || self.has_active_shares()
+            || self.has_active_receives()
     }
 
     pub(crate) fn matches_session(&self, snapshot: &Snapshot) -> bool {
@@ -380,6 +409,8 @@ impl Model {
         self.preferences = snapshot.preferences;
         self.account = snapshot.account;
         self.sender_trace = snapshot.sender_trace;
+        self.receive_session = snapshot.receive_session;
+        self.receives = snapshot.receives;
         self.supershare_request
             .reconcile(snapshot.supershare_redemption);
         self.reconcile_account_request();

@@ -1,0 +1,340 @@
+use crate::Failure;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum ReceiveConnectivity {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "relay-only")]
+    RelayOnly,
+    #[serde(rename = "p2p-only")]
+    P2pOnly,
+}
+
+impl ReceiveConnectivity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::RelayOnly => "relay-only",
+            Self::P2pOnly => "p2p-only",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveContentPath {
+    Relay,
+    Direct,
+    DirectAndRelay,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveSessionState {
+    NeedsKey,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Stopped,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveEntryKind {
+    File,
+    Directory,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ReceiveBreadcrumb {
+    pub directory_id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ReceiveEntry {
+    pub kind: ReceiveEntryKind,
+    pub node_id: String,
+    pub name: String,
+    pub canonical_path: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub modified_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ReceiveSession {
+    pub session_id: String,
+    pub state: ReceiveSessionState,
+    #[serde(default)]
+    pub share_id: String,
+    #[serde(default)]
+    pub connectivity: Option<ReceiveConnectivity>,
+    #[serde(default)]
+    pub share_instance: String,
+    #[serde(default)]
+    pub synthetic_root: String,
+    #[serde(default)]
+    pub content_path: Option<ReceiveContentPath>,
+    #[serde(default)]
+    pub breadcrumbs: Vec<ReceiveBreadcrumb>,
+    #[serde(default)]
+    pub current_directory: String,
+    #[serde(default)]
+    pub page_index: u32,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub loading_page: bool,
+    #[serde(default)]
+    pub scan_discovered_entries: Option<u64>,
+    #[serde(default)]
+    pub omitted_count: u64,
+    #[serde(default)]
+    pub entries: Vec<ReceiveEntry>,
+    #[serde(default)]
+    pub single_file: Option<ReceiveEntry>,
+    #[serde(default)]
+    pub page_error: Option<Failure>,
+    #[serde(default)]
+    pub error: Option<Failure>,
+}
+
+impl ReceiveSession {
+    pub const fn is_busy(&self) -> bool {
+        self.loading_page
+            || matches!(
+                self.state,
+                ReceiveSessionState::Connecting | ReceiveSessionState::Reconnecting
+            )
+    }
+
+    pub const fn can_download(&self) -> bool {
+        matches!(
+            self.state,
+            ReceiveSessionState::Connected | ReceiveSessionState::Reconnecting
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveTransferState {
+    Preparing,
+    Downloading,
+    Reconnecting,
+    Pausing,
+    Paused,
+    Completed,
+    Partial,
+    Failed,
+    Cancelled,
+}
+
+impl ReceiveTransferState {
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Preparing | Self::Downloading | Self::Reconnecting | Self::Pausing
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveTransferKind {
+    File,
+    #[default]
+    Directory,
+    Selection,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ReceiveItemFailure {
+    pub path: String,
+    pub kind: String,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ReceiveTransfer {
+    pub operation_id: String,
+    #[serde(default)]
+    pub receive_operation_id: String,
+    #[serde(default)]
+    pub session_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: ReceiveTransferKind,
+    #[serde(default)]
+    pub destination: String,
+    pub destination_root: String,
+    #[serde(default)]
+    pub destination_adjusted: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    pub state: ReceiveTransferState,
+    #[serde(default)]
+    pub content_path: Option<ReceiveContentPath>,
+    #[serde(default)]
+    pub discovered_files: u64,
+    #[serde(default)]
+    pub discovered_bytes: u64,
+    #[serde(default)]
+    pub published_files: u64,
+    #[serde(default)]
+    pub published_bytes: u64,
+    #[serde(default)]
+    pub completed_bytes: u64,
+    #[serde(default)]
+    pub restart_reusable_bytes: u64,
+    #[serde(default)]
+    pub bytes_per_second: u64,
+    #[serde(default)]
+    pub discovery_complete: bool,
+    #[serde(default)]
+    pub counters_exact: bool,
+    #[serde(default)]
+    pub source_omitted_entries: u64,
+    #[serde(default)]
+    pub share_stopped: bool,
+    #[serde(default)]
+    pub has_source_drift: bool,
+    #[serde(default)]
+    pub can_pause: bool,
+    #[serde(default)]
+    pub can_resume: bool,
+    #[serde(default)]
+    pub can_redownload: bool,
+    #[serde(default)]
+    pub can_discard: bool,
+    #[serde(default)]
+    pub can_dismiss: bool,
+    #[serde(default)]
+    pub error: Option<Failure>,
+    #[serde(default)]
+    pub item_failures: Vec<ReceiveItemFailure>,
+    #[serde(default)]
+    pub omitted_item_failures: u64,
+    #[serde(default)]
+    pub name_adjustments_count: u64,
+}
+
+impl ReceiveTransfer {
+    pub const fn is_active(&self) -> bool {
+        self.state.is_active()
+    }
+
+    pub fn reveal_target(&self) -> &str {
+        if self.destination.is_empty() {
+            &self.destination_root
+        } else {
+            &self.destination
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub fn progress_fraction(&self) -> Option<f32> {
+        if self.state == ReceiveTransferState::Completed {
+            return Some(1.0);
+        }
+        if self.discovered_bytes == 0 {
+            return None;
+        }
+        let ratio = (self.completed_bytes as f64 / self.discovered_bytes as f64).clamp(0.0, 1.0);
+        Some(ratio as f32)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReceiveSelection {
+    All,
+    Paths(Vec<String>),
+    ExcludeNodes {
+        directory_ids: Vec<String>,
+        file_ids: Vec<String>,
+    },
+}
+
+impl ReceiveSelection {
+    pub const fn mode_name(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Paths(_) => "paths",
+            Self::ExcludeNodes { .. } => "exclude_nodes",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ReceiveOpenInput {
+    pub url: String,
+    pub separate_key: Option<String>,
+    pub connectivity: ReceiveConnectivity,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReceiveBrowseInput {
+    pub session_id: String,
+    pub directory_id: Option<String>,
+    pub name: Option<String>,
+    pub breadcrumb_index: Option<usize>,
+    pub page_index: u32,
+    pub force_refresh: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReceiveDownloadInput {
+    pub session_id: String,
+    pub destination: String,
+    pub selection: ReceiveSelection,
+    pub display_name: Option<String>,
+    pub display_kind: Option<ReceiveTransferKind>,
+    pub connectivity: Option<ReceiveConnectivity>,
+}
+
+#[derive(Default, Serialize)]
+pub struct ReceiveWireInput {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub separate_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connectivity: Option<ReceiveConnectivity>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub directory_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub breadcrumb_index: Option<usize>,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub page_index: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub force_refresh: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub destination: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub selection_mode: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_directory_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_file_ids: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_kind: Option<ReceiveTransferKind>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}

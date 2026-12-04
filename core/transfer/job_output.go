@@ -30,7 +30,6 @@ func (r *jobRun) settleFailedFile(
 	settlement, rawSettlementErr := transaction.Retire(settleContext)
 	settlementErr := normalizeOutputBoundary(settleContext, rawSettlementErr)
 	cancel()
-	r.releaseRevision(ctx, plan, opened.Handle)
 	failure := FileJobFailure{
 		FileID: plan.file, Path: plan.failurePath(), Stage: stage, Cause: cause,
 		Settlement: settlement, SettlementFailure: settlementErr,
@@ -47,6 +46,7 @@ func (r *jobRun) settleFailedFile(
 	}
 	r.recordFileFailure(failure)
 	r.traceFileSettlement(plan, settlement, settlementErr)
+	r.releaseRevision(ctx, plan, opened.Handle)
 	if settlementErr != nil {
 		r.settlementFailure = fault.Merge(r.settlementFailure, settlementErr)
 		return cause
@@ -67,7 +67,6 @@ func (r *jobRun) pauseFailedFile(
 	isolatedOutputFailure := policy.outputCanContinueAfterFileSettlement(r.output.Capabilities())
 	isolatedSourceFailure := policy.sourceFileLocal() && !policy.jobTerminal()
 	settlement, settlementErr := r.pauseFileTransaction(ctx, transaction, progress)
-	r.releaseRevision(ctx, plan, opened.Handle)
 	if settlementErr == nil {
 		r.job.progress.acceptFileSettlement(settlement, plan.expectedSize)
 	}
@@ -76,6 +75,7 @@ func (r *jobRun) pauseFailedFile(
 		Settlement: settlement, SettlementFailure: settlementErr,
 	})
 	r.traceFileSettlement(plan, settlement, settlementErr)
+	r.releaseRevision(ctx, plan, opened.Handle)
 	if settlementErr != nil {
 		r.settlementFailure = fault.Merge(r.settlementFailure, settlementErr)
 		return fault.JoinErrors(cause, settlementErr)
@@ -124,12 +124,12 @@ func (r *jobRun) commitTransferredFile(
 	cancel()
 	if settlementErr != nil {
 		r.settlementFailure = fault.Merge(r.settlementFailure, settlementErr)
-		r.releaseRevision(ctx, plan, opened.Handle)
 		r.recordFileFailure(FileJobFailure{
 			FileID: plan.file, Path: plan.failurePath(), Stage: FailureFileOutput,
 			Cause: settlementErr, Settlement: settlement, SettlementFailure: settlementErr,
 		})
 		r.traceFileSettlement(plan, settlement, settlementErr)
+		r.releaseRevision(ctx, plan, opened.Handle)
 		// Commit is the transaction's terminal publication operation. Once its
 		// settlement cannot be proven, no sibling or directory finalization may
 		// advance the same job namespace before PauseTree takes ownership.
@@ -167,13 +167,13 @@ func (r *jobRun) rejectCommitSettlement(
 	settlement FileSettlement,
 ) error {
 	contractFailure := outputContractFault(nil)
-	r.releaseRevision(ctx, plan, opened.Handle)
 	r.settlementFailure = fault.Merge(r.settlementFailure, contractFailure)
 	r.recordFileFailure(FileJobFailure{
 		FileID: plan.file, Path: plan.failurePath(), Stage: FailureFileOutput, Cause: contractFailure,
 		Settlement: settlement, SettlementFailure: contractFailure,
 	})
 	r.traceFileSettlement(plan, settlement, contractFailure)
+	r.releaseRevision(ctx, plan, opened.Handle)
 	return contractFailure
 }
 
@@ -540,13 +540,7 @@ func (r *jobRun) skipDeliveredFile(ctx context.Context, plan plannedFile) (bool,
 		err = outputContractFault(ErrOutputContract)
 	}
 	if err != nil {
-		r.recordFileFailure(FileJobFailure{FileID: plan.file, Path: plan.failurePath(), Stage: FailureFileOutput, Cause: err})
-		r.traceFileLifecycle(TransferFileAdmitted, plan, err)
-		policy := lifecyclePolicyFor(err)
-		if policy.jobTerminal() || policy.outputRequiresJobPause(r.output.Capabilities()) {
-			return true, err
-		}
-		return true, nil
+		return true, r.rejectFileAdmission(ctx, plan, RevisionHandle{}, nil, FailureFileOutput, err)
 	}
 	if !found {
 		return false, nil

@@ -40,24 +40,46 @@ impl Desktop {
         let generation = session.application.generation();
         // Read application ownership, including queued selections and setup,
         // rather than the currently visible page or a possibly stale projection.
-        if !session.controller(cx).model().has_unfinished_work() {
+        let model = session.controller(cx).model();
+        if !model.has_unfinished_work() {
             self.quit(generation, window, cx);
             return;
         }
+        let has_shares = model.has_active_shares();
+        let has_receives = model.has_active_receives();
         session.quit_state = QuitState::Confirming;
         let epoch = session.interaction_epoch;
         tracing::info!(
             event = "desktop.quit_confirmation_opened",
-            session = std::process::id()
+            session = std::process::id(),
+            has_shares,
+            has_receives,
         );
         let locale = language(cx);
+        let (title, detail, confirm_label) = match (has_shares, has_receives) {
+            (false, true) => (
+                Text::QuitWithReceives,
+                Text::QuitWithReceivesDetail,
+                Text::QuitAndPauseReceives,
+            ),
+            (true, true) => (
+                Text::QuitWithShares,
+                Text::QuitWithBothDetail,
+                Text::QuitNow,
+            ),
+            _ => (
+                Text::QuitWithShares,
+                Text::QuitWithSharesDetail,
+                Text::QuitAndStopShares,
+            ),
+        };
         let answer = window.prompt(
             PromptLevel::Warning,
-            locale.text(Text::QuitWithShares),
-            Some(locale.text(Text::QuitWithSharesDetail)),
+            locale.text(title),
+            Some(locale.text(detail)),
             &[
                 PromptButton::Cancel(locale.text(Text::KeepRunning).into()),
-                PromptButton::Other(locale.text(Text::QuitAndStopShares).into()),
+                PromptButton::Other(locale.text(confirm_label).into()),
             ],
             cx,
         );

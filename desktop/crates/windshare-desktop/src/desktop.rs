@@ -41,6 +41,7 @@ pub struct Desktop {
     pub share_reveal_wakeup: Option<gpui::Task<()>>,
     pub intro_anchors: IntroAnchors,
     pub receive_flow: ReceiveFlow,
+    pub receive_ui: crate::receiving::ReceiveUiState,
     pub copy_feedback: CopyFeedback,
     pub primary_focus: FocusHandle,
     pub operation_sequence: usize,
@@ -64,6 +65,8 @@ impl Desktop {
         });
         let link_input =
             cx.new(|cx| Input::new(locale.text(Text::ShareLink), cx).accent(Tone::Lavender));
+        let receive_ui = crate::receiving::ReceiveUiState::new(locale, cx);
+        let key_input = receive_ui.key_input.clone();
         let redeem_mode = match &runtime {
             Runtime::Preview(_) => crate::supershare::RedeemMode::Preview,
             Runtime::Native(session) => crate::supershare::RedeemMode::Native(session.host.clone()),
@@ -87,6 +90,7 @@ impl Desktop {
                 this.link_input.update(cx, |input, cx| {
                     input.set_labels(locale.text(Text::ShareLink), "", cx);
                 });
+                this.receive_ui.update_labels(locale, cx);
                 cx.notify();
             }),
             cx.subscribe(&search, |this, _, _, cx| {
@@ -97,13 +101,24 @@ impl Desktop {
             cx.subscribe_in(&link_input, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Submit) {
                     this.dispatch(Action::OpenPreview, window, cx);
-                } else if matches!(
-                    this.receive_flow,
-                    ReceiveFlow::Link {
-                        feedback: LinkFeedback::Invalid
+                } else {
+                    if matches!(
+                        this.receive_flow,
+                        ReceiveFlow::Link {
+                            feedback: LinkFeedback::Invalid
+                        }
+                    ) {
+                        this.receive_flow = ReceiveFlow::default();
                     }
-                ) {
-                    this.receive_flow = ReceiveFlow::default();
+                    this.clear_native_receive_open_error(cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&key_input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::Submit) {
+                    this.dispatch(Action::OpenPreview, window, cx);
+                } else {
+                    this.clear_native_receive_open_error(cx);
                     cx.notify();
                 }
             }),
@@ -144,6 +159,7 @@ impl Desktop {
             share_reveal_wakeup: None,
             intro_anchors: IntroAnchors::default(),
             receive_flow: ReceiveFlow::default(),
+            receive_ui,
             copy_feedback: CopyFeedback::Idle,
             primary_focus,
             operation_sequence: if preview { 3 } else { 0 },
@@ -306,10 +322,22 @@ impl Desktop {
     }
     pub fn focus_task(&self, window: &mut Window, cx: &mut App) {
         let focus = match self.page {
-            Page::Receive if matches!(self.receive_flow, ReceiveFlow::Link { .. }) => {
-                self.link_input.read(cx).focus_handle(cx)
-            }
-            Page::Share | Page::Receive => self.primary_focus.clone(),
+            Page::Receive => match &self.runtime {
+                Runtime::Preview(_) if matches!(self.receive_flow, ReceiveFlow::Link { .. }) => {
+                    self.link_input.read(cx).focus_handle(cx)
+                }
+                Runtime::Native(session) => {
+                    match session.model(cx).receive_session.as_ref().map(|s| s.state) {
+                        None => self.link_input.read(cx).focus_handle(cx),
+                        Some(windshare_host::ReceiveSessionState::NeedsKey) => {
+                            self.receive_ui.key_input.read(cx).focus_handle(cx)
+                        }
+                        _ => self.primary_focus.clone(),
+                    }
+                }
+                Runtime::Preview(_) => self.primary_focus.clone(),
+            },
+            Page::Share => self.primary_focus.clone(),
             Page::SuperShare => self.super_share.read(cx).focus_handle(cx),
             _ => self.focus.clone(),
         };

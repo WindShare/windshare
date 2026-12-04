@@ -40,7 +40,9 @@ type Request struct {
 	Admission    OutputAdmission
 	OperationID  receivecontract.OperationID
 	Capability   link.Link
+	Session      *Session
 	Only         []string
+	Selection    *transfer.SelectionRules
 	Connectivity ConnectivityPolicy
 	WaitTimeout  time.Duration
 	Output       OutputFactory
@@ -79,6 +81,7 @@ type Dependencies struct {
 	SleepInhibitor   SleepInhibitor
 	Control          task.Control
 	Clock            Clock
+	Tracker          *Tracker
 	ReceiverDial     func(context.Context, relayv2.ReceiverConfig) (relayset.ReceiverConnection, error)
 	Recovery         relayset.ReceiverRecoveryOptions
 	PeerFactory      func() (PeerStarter, error)
@@ -109,6 +112,7 @@ type preparedRequest struct {
 	outDir       string
 	selection    transfer.SelectionRules
 	link         link.Link
+	session      *Session
 	connectivity receiverConnectivityPlan
 	waitTimeout  time.Duration
 	output       OutputFactory
@@ -120,17 +124,29 @@ func prepareRequest(request Request) (preparedRequest, error) {
 	if request.Capability.Suite != link.SuiteSenderAuthenticated || request.WaitTimeout < 0 || request.Admission > OutputRedownload || !request.OperationID.IsZero() && request.Admission != OutputResumeExisting {
 		return preparedRequest{}, errInvalidRequest
 	}
+	if request.Selection != nil && len(request.Only) != 0 {
+		return preparedRequest{}, errInvalidRequest
+	}
 	connectivity, err := request.Connectivity.receiverPlan()
 	if err != nil {
 		return preparedRequest{}, err
 	}
-	rules, err := selectionRules(request.Only)
-	if err != nil {
-		return preparedRequest{}, err
+	var rules transfer.SelectionRules
+	if request.Selection != nil {
+		rules = *request.Selection
+		if !rules.HasSelection() {
+			return preparedRequest{}, transfer.ErrInvalidSelectionRules
+		}
+	} else {
+		rules, err = selectionRules(request.Only)
+		if err != nil {
+			return preparedRequest{}, err
+		}
 	}
 	return preparedRequest{
 		admission: request.Admission, operationID: request.OperationID,
 		outDir: request.Destination, selection: rules, link: request.Capability,
+		session:      request.Session,
 		connectivity: connectivity, waitTimeout: request.WaitTimeout, output: request.Output,
 	}, nil
 }

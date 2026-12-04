@@ -2,15 +2,15 @@ use crate::localization::{Language, Text, language};
 use crate::{
     desktop::Desktop,
     flow_state::{LinkFeedback, RECEIVE_SAVE_MS, RECEIVED_FILES, ReceiveFlow, SampleBundle},
-    layout::{FlowLayout, RECEIVE_STAGE_HEIGHT},
+    layout::FlowLayout,
     model::Action,
-    motion::{SpiritMood, lerp, reassurance, reveal, scaled_spirit},
+    motion::{SpiritMood, lerp, reveal, scaled_spirit},
 };
 use gpui::{Animation, AnimationExt, Div, FontWeight, div, prelude::*, px, relative};
 use std::time::Duration;
 use windshare_ui::{ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
-fn link_feedback(theme: Theme, feedback: LinkFeedback, locale: Language) -> Option<Div> {
+fn preview_link_feedback(theme: Theme, feedback: LinkFeedback, locale: Language) -> Option<Div> {
     let message = match feedback {
         LinkFeedback::None => return None,
         LinkFeedback::Invalid => locale.text(Text::InvalidLink),
@@ -24,82 +24,36 @@ fn link_feedback(theme: Theme, feedback: LinkFeedback, locale: Language) -> Opti
 }
 
 impl Desktop {
-    pub fn receiving_page(&self, theme: Theme, layout: FlowLayout, cx: &Context<Self>) -> Div {
-        let locale = language(cx);
-        let content = match self.receive_flow {
-            ReceiveFlow::Link { feedback } => self.receive_link(theme, feedback, cx),
-            ReceiveFlow::Opening { .. } => self.opening_link(theme, layout, cx),
-            ReceiveFlow::Files => self.receive_files(theme, cx),
-            ReceiveFlow::Saving { operation } => self.receiving_files(theme, operation, layout, cx),
-            ReceiveFlow::Saved => self.receive_complete(theme, layout, cx),
-        };
-        column()
-            .gap(px(22.))
-            .child(
-                theme
-                    .card()
-                    .rounded(px(24.))
-                    .p(px(layout.panel_padding()))
-                    .child(
-                        column()
-                            .min_h(px(RECEIVE_STAGE_HEIGHT))
-                            .justify_center()
-                            .child(content),
-                    ),
-            )
-            .child(
-                row()
-                    .justify_center()
-                    .flex_wrap()
-                    .gap(px(24.))
-                    .child(reassurance(
-                        theme,
-                        Icon::Shield,
-                        locale.text(Text::PrivateFiles),
-                    ))
-                    .child(reassurance(
-                        theme,
-                        Icon::Download,
-                        locale.text(Text::InspectBeforeReceive),
-                    )),
-            )
+    pub(super) fn preview_receiving_content(
+        &self,
+        theme: Theme,
+        layout: FlowLayout,
+        cx: &Context<Self>,
+    ) -> Div {
+        match self.receive_flow {
+            ReceiveFlow::Link { feedback } => self.preview_receive_link(theme, feedback, cx),
+            ReceiveFlow::Opening { .. } => self.preview_opening_link(theme, layout, cx),
+            ReceiveFlow::Files => self.preview_receive_files(theme, cx),
+            ReceiveFlow::Saving { operation } => {
+                self.preview_receiving_files(theme, operation, layout, cx)
+            }
+            ReceiveFlow::Saved => self.preview_receive_complete(theme, layout, cx),
+        }
     }
 
-    fn receive_link(&self, theme: Theme, feedback: LinkFeedback, cx: &Context<Self>) -> Div {
+    fn preview_receive_link(
+        &self,
+        theme: Theme,
+        feedback: LinkFeedback,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
         column()
             .gap(px(24.))
             .w_full()
             .max_w(px(700.))
             .mx_auto()
-            .child(
-                row()
-                    .gap(px(20.))
-                    .justify_between()
-                    .child(
-                        column()
-                            .gap(px(12.))
-                            .flex_1()
-                            .child(
-                                theme
-                                    .heading(locale.text(Text::StartWithLink), 27.)
-                                    .line_height(px(36.)),
-                            )
-                            .child(
-                                theme
-                                    .label(locale.text(Text::PasteLinkDetail), 16.)
-                                    .line_height(px(26.))
-                                    .text_color(theme.muted_text()),
-                            ),
-                    )
-                    .child(scaled_spirit(
-                        "receive-link-spirit",
-                        SpiritMood::Idle,
-                        Tone::Lavender,
-                        0.58,
-                        cx.reduce_motion(),
-                    )),
-            )
+            .child(Self::receive_link_hero(theme, cx))
             .child(
                 column()
                     .gap(px(12.))
@@ -108,23 +62,8 @@ impl Desktop {
                             .label(locale.text(Text::ShareLink), 16.)
                             .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .child(
-                        row()
-                            .gap(px(10.))
-                            .child(div().flex_1().min_w_0().child(self.link_input.clone()))
-                            .child(
-                                Self::button(
-                                    "paste-link",
-                                    locale.text(Text::Paste),
-                                    Icon::Copy,
-                                    ButtonStyle::Secondary,
-                                    Action::PasteLink,
-                                    cx,
-                                )
-                                .large(),
-                            ),
-                    )
-                    .children(link_feedback(theme, feedback, locale))
+                    .child(self.receive_link_input_row(cx))
+                    .children(preview_link_feedback(theme, feedback, locale))
                     .child(
                         Self::button(
                             "open-link",
@@ -158,7 +97,7 @@ impl Desktop {
             )
     }
 
-    fn opening_link(&self, theme: Theme, layout: FlowLayout, cx: &Context<Self>) -> Div {
+    fn preview_opening_link(&self, theme: Theme, layout: FlowLayout, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         column()
             .items_center()
@@ -190,7 +129,7 @@ impl Desktop {
             )
     }
 
-    fn receive_files(&self, theme: Theme, cx: &Context<Self>) -> Div {
+    fn preview_receive_files(&self, theme: Theme, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         column()
             .gap(px(16.))
@@ -271,7 +210,7 @@ impl Desktop {
             )
     }
 
-    fn receiving_files(
+    fn preview_receiving_files(
         &self,
         theme: Theme,
         operation: usize,
@@ -352,7 +291,12 @@ impl Desktop {
             )
     }
 
-    fn receive_complete(&self, theme: Theme, layout: FlowLayout, cx: &Context<Self>) -> Div {
+    fn preview_receive_complete(
+        &self,
+        theme: Theme,
+        layout: FlowLayout,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
         column()
             .items_center()

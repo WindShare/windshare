@@ -25,6 +25,9 @@ const (
 )
 
 func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, retained *getOutputPreparation) (completed task.Completion[Result]) {
+	if input.session != nil {
+		return runAttachedAttempt(ctx, input, deps, retained)
+	}
 	a := &runner{receiverRecoveryOptions: deps.Recovery, receiverPeerFactory: deps.PeerFactory, receiverDial: deps.ReceiverDial, getOutputFactory: input.output, control: deps.Control, clock: deps.Clock}
 	a.receiveCapacity = deps.Capacity
 	a.connectivityCapacity = deps.Connectivity
@@ -32,7 +35,11 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 	startedAt := a.clock.Now()
 	metrics := downloadmetrics.Prepare(a.clock.Now)
 	observation := newObservation(deps.Control, deps.Control.Diagnostics.Enabled(), metrics)
-	active := &receiveOperation{runner: a, input: input, observation: observation, metrics: metrics}
+	observation.tracker = deps.Tracker
+	active := &receiveOperation{runner: a, input: input, observation: observation, metrics: metrics, tracker: deps.Tracker}
+	if deps.Tracker != nil {
+		deps.Tracker.SetPhase(PhasePreparing)
+	}
 	var settlement *SettlementInput
 	step := stepReady
 	defer func() { completed = active.settleAttempt(ctx, settlement, step, startedAt) }()
@@ -79,6 +86,14 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 	step = prepareStep
 	if step != stepReady {
 		return
+	}
+	if deps.Tracker != nil {
+		deps.Tracker.SetTransferIdentity(
+			prepared.job.ReceiveIntent().OperationID(),
+			prepared.job.JobID(),
+			prepared.destination,
+			prepared.destinationAdjusted,
+		)
 	}
 	active.demandContent()
 	result := runWithSleepInhibition(deps.SleepInhibitor, deps.Control.Diagnostics, func() transfer.JobResult {
@@ -191,12 +206,163 @@ func emitReceiveSleepInhibit(sink diagnostics.Sink, transition, detailKey, detai
 	sink.Emit(diagnostics.New("receive_sleep_inhibit", fields))
 }
 
+func runAttachedAttempt(
+	ctx context.Context,
+	input preparedRequest,
+	deps Dependencies,
+	retained *getOutputPreparation,
+) (completed task.Completion[Result]) {
+	a := &runner{
+		getOutputFactory: input.output,
+		control:          deps.Control,
+		clock:            deps.Clock,
+	}
+	startedAt := a.clock.Now()
+	observation := newObservation(deps.Control, deps.Control.Diagnostics.Enabled(), nil)
+	observation.tracker = deps.Tracker
+	if deps.Tracker != nil {
+		deps.Tracker.SetPhase(PhasePreparing)
+	}
+	var lease *ContentLease
+	var settlement *SettlementInput
+	step := stepReady
+	defer func() {
+		completed = finishAttachedAttempt(ctx, a, input, startedAt, lease, observation, settlement, step)
+	}()
+
+	if retained.authority == nil {
+		*retained, step = a.prepareGetOutput(ctx, input, observation)
+		if step != stepReady {
+			return
+		}
+	}
+	outputPrep := *retained
+	outputPrep.contentReady = make(chan struct{})
+	outputPrep.paths = newReceiverContentPaths(observation)
+
+	var err error
+	lease, err = input.session.AcquireContent(ctx, deps.Tracker)
+	if err != nil {
+		if ctx.Err() != nil {
+			step = observation.fail(stepLocalFailure, ctx.Err())
+		} else {
+			step = observation.fail(stepNetworkFailure, err)
+		}
+		return
+	}
+	observation.metrics = lease.Metrics()
+	lease.BindPaths(outputPrep.paths)
+
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+	stopOnSessionClose := context.AfterFunc(lease.Context(), cancelAttempt)
+	defer stopOnSessionClose()
+
+	continuation := lease.Continuation()
+	runtime := continuation.Runtime()
+	if runtime == nil {
+		step = observation.fail(stepNetworkFailure, ErrSessionUnavailable)
+		return
+	}
+	observation.session = runtime.ProtocolSessionID()
+	observation.paths = outputPrep.paths
+
+	job, operation, destination, adjusted, code := a.buildGetTransferJob(
+		attemptCtx, runtime, outputPrep, input.selection, observation, continuation,
+	)
+	if code != stepReady {
+		step = code
+		return
+	}
+	outputPrep.paths.setTransfer(job.ReceiveIntent().OperationID(), job.JobID())
+	if deps.Tracker != nil {
+		deps.Tracker.SetTransferIdentity(
+			job.ReceiveIntent().OperationID(),
+			job.JobID(),
+			destination,
+			adjusted,
+		)
+	}
+	result := runWithSleepInhibition(deps.SleepInhibitor, deps.Control.Diagnostics, func() transfer.JobResult {
+		return a.runTransferJob(attemptCtx, job, observation, func(observeCtx context.Context) {
+			if path := lease.ObserveContent(observeCtx); path != 0 && deps.Tracker != nil {
+				deps.Tracker.SetContentPath(path)
+			}
+		})
+	})
+	admissionErr, runtimeErr, connectionErr, replacementErr, _, _ := lease.SettlementErrors()
+	var nameAdjustments NameAdjustmentSummary
+	if operation.Control != nil {
+		nameAdjustments = operation.Control.NameAdjustments()
+	}
+	settlement = &SettlementInput{
+		Result:              result,
+		AdmissionError:      admissionErr,
+		RuntimeError:        runtimeErr,
+		ConnectionError:     connectionErr,
+		ReplacementError:    replacementErr,
+		ContextError:        ctx.Err(),
+		Destination:         destination,
+		DestinationAdjusted: adjusted,
+		NameAdjustments:     nameAdjustments,
+		Operation:           job.ReceiveIntent().OperationID(),
+		Job:                 job.JobID(),
+	}
+	return
+}
+
+func finishAttachedAttempt(
+	ctx context.Context,
+	a *runner,
+	input preparedRequest,
+	startedAt time.Time,
+	lease *ContentLease,
+	observation getObservation,
+	settlement *SettlementInput,
+	step stepOutcome,
+) task.Completion[Result] {
+	var peerStop, relayStop error
+	if lease != nil {
+		_, _, _, _, peerStop, relayStop = lease.SettlementErrors()
+		lease.Release()
+	}
+	observation.complete()
+	elapsed := max(a.clock.Now().Sub(startedAt), 0)
+	connectivity := input.session.MetricsSnapshot(true)
+	if settlement != nil {
+		if peerStop != nil {
+			settlement.RuntimeError = peerStop
+		}
+		if relayStop != nil {
+			settlement.ConnectionError = errors.Join(settlement.ConnectionError, relayStop)
+		}
+		settlement.Elapsed = elapsed
+		settlement.Connectivity = connectivity
+		settled, err := Settle(*settlement)
+		if err != nil {
+			return task.Completion[Result]{
+				Outcome:      task.OutcomeFailed,
+				FailureClass: task.FailureLocal,
+				Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
+			}
+		}
+		return settled
+	}
+	failure := observation.failureSnapshot()
+	failure.Cause = errors.Join(failure.Cause, peerStop, relayStop)
+	completed := settlePreparationFailure(step, failure, ctx.Err(), nil)
+	completed.Value.Destination = input.outDir
+	completed.Value.Elapsed = elapsed
+	completed.Value.Connectivity = connectivity
+	return completed
+}
+
 func (a *runner) runTransferJob(ctx context.Context, job *transfer.TransferJob, observation getObservation, observeContent func(context.Context)) transfer.JobResult {
 	snapshots := job.ProgressSnapshots()
 	result := make(chan transfer.JobResult, 1)
 	go func() { result <- job.Run(ctx) }()
 	operation, jobID := job.ReceiveIntent().OperationID(), job.JobID()
-	observation.progress(operation, jobID, job.Progress())
+	observation.progress(a.clock.Now(), operation, jobID, job.Progress(), true)
 	ticker := a.clock.NewTicker(getProgressInterval)
 	defer ticker.Stop()
 	for {
@@ -209,9 +375,9 @@ func (a *runner) runTransferJob(ctx context.Context, job *transfer.TransferJob, 
 					}
 				}
 			}
-			observation.progress(operation, jobID, completed.Progress)
+			observation.progress(a.clock.Now(), operation, jobID, completed.Progress, true)
 			return completed
-		case _, ok := <-snapshots:
+		case snap, ok := <-snapshots:
 			if !ok {
 				snapshots = nil
 				continue
@@ -219,8 +385,15 @@ func (a *runner) runTransferJob(ctx context.Context, job *transfer.TransferJob, 
 			if observeContent != nil {
 				observeContent(ctx)
 			}
+			if observation.tracker != nil {
+				var conn downloadmetrics.Snapshot
+				if observation.metrics != nil {
+					conn = observation.metrics.Snapshot(false)
+				}
+				observation.tracker.UpdateProgress(a.clock.Now(), snap, conn, false)
+			}
 		case <-ticker.C():
-			observation.progress(operation, jobID, job.Progress())
+			observation.progress(a.clock.Now(), operation, jobID, job.Progress(), false)
 		}
 	}
 }

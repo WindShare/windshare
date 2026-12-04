@@ -290,6 +290,10 @@ func classifySentinelError(cause error) (Failure, bool) {
 		return f, true
 	}
 	switch {
+	case errors.Is(cause, receive.ErrSessionClosed):
+		return Failure{Code: FailureCanceled}, true
+	case errors.Is(cause, receive.ErrSessionUnavailable):
+		return Failure{Code: FailureSessionFailed}, true
 	case errors.Is(cause, output.ErrBusy):
 		return Failure{Code: FailureOutputBusy}, true
 	case errors.Is(cause, output.ErrShareStopped):

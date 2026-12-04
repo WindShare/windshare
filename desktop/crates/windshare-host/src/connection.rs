@@ -250,6 +250,10 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
         }
     } else if let Some(error) = message.error {
         apply_command_error(draft, command, error);
+    } else if matches!(command, Some(Command::ReceiveOpen { .. })) {
+        let model = draft.write();
+        model.receive_open_pending = false;
+        model.receive_open_error = None;
     } else if let Some(Command::CancelSetup { setup_id }) = &command
         && let crate::SetupRequest::Pending {
             id,
@@ -420,6 +424,11 @@ fn apply_command_error(
         }) => {
             clear_rejected_stop_fence(draft, &operation_id, Some(&task_id), &error);
             draft.set_command_error(Some(error));
+        }
+        Some(Command::ReceiveOpen { .. }) => {
+            let model = draft.write();
+            model.receive_open_pending = false;
+            model.receive_open_error = Some(error);
         }
         _ => draft.set_command_error(Some(error)),
     }

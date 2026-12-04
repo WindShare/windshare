@@ -45,7 +45,7 @@ fn empty_share() -> Share {
         name: "notes.txt".into(),
         contents: ShareContents::Selected(1),
         size: None,
-        age: ShareAge::JustNow,
+        age: ShareAge::JUST_NOW,
         tone: Tone::Mint,
         symbol: Icon::File,
         omissions: None,

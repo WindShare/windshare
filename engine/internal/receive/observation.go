@@ -3,6 +3,7 @@ package receive
 import (
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
 
@@ -49,6 +50,7 @@ type getObservation struct {
 	*observationState
 	session protocolsession.ProtocolSessionID
 	paths   *receiverContentPaths
+	tracker *Tracker
 }
 
 func newObservation(control task.Control, detailed bool, metrics *downloadmetrics.Metrics) getObservation {
@@ -186,15 +188,23 @@ func (o getObservation) laneSettlementObservationCapacity() transferlanes.Settle
 	}
 	return 0
 }
-func (o getObservation) progress(operation receivecontract.OperationID, job transfer.TransferJobID, v transfer.ReceiveProgressSnapshot) {
+func (o getObservation) progress(now time.Time, operation receivecontract.OperationID, job transfer.TransferJobID, v transfer.ReceiveProgressSnapshot, forceNotify bool) {
 	value := ProgressObserved{Operation: operation, Job: job, Value: v}
 	if o.metrics != nil {
 		value.Connectivity = o.metrics.Snapshot(false)
 	}
+	if o.tracker != nil {
+		o.tracker.UpdateProgress(now, v, value.Connectivity, forceNotify)
+	}
 	o.emit(value)
 }
-func (o getObservation) contentPath(path ContentPath) { o.emit(ContentPathObserved{Path: path}) }
-func (o getObservation) fallback(code FailureCode)    { o.emit(FallbackObserved{Code: code}) }
+func (o getObservation) contentPath(path ContentPath) {
+	if o.tracker != nil {
+		o.tracker.SetContentPath(path)
+	}
+	o.emit(ContentPathObserved{Path: path})
+}
+func (o getObservation) fallback(code FailureCode) { o.emit(FallbackObserved{Code: code}) }
 func (o getObservation) laneAdopted(session protocolsession.ProtocolSessionID, lane session.LaneIdentity) {
 	o.emit(LaneAdopted{Session: session, Lane: lane})
 }

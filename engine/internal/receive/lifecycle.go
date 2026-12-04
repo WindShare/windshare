@@ -23,6 +23,7 @@ type receiveOperation struct {
 	output       getOutputPreparation
 	observation  getObservation
 	metrics      *downloadmetrics.Metrics
+	tracker      *Tracker
 	options      receiverPeerOptions
 	continuation *receivercontinuation.Session
 
@@ -70,6 +71,9 @@ func (g *receiveOperation) close() error {
 }
 
 func (g *receiveOperation) replace(ctx context.Context, _ *receiversession.Runtime) (*receiversession.Runtime, error) {
+	if g.tracker != nil {
+		g.tracker.SetPhase(PhaseReconnecting)
+	}
 	g.mu.Lock()
 	oldSession, oldExecution := g.session, g.execution
 	g.mu.Unlock()
@@ -107,6 +111,9 @@ func (g *receiveOperation) replace(ctx context.Context, _ *receiversession.Runti
 	generation := GenerationChanged{Previous: oldSession.runtime.ProtocolSessionID(), Current: next.runtime.ProtocolSessionID()}
 	generation.Operation, generation.Job = g.output.paths.transferIdentity()
 	g.observation.emit(generation)
+	if g.tracker != nil {
+		g.tracker.SetPhase(PhaseRunning)
+	}
 	return next.runtime, nil
 }
 

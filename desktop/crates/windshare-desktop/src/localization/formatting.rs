@@ -1,6 +1,6 @@
 use super::{Language, Text};
 use crate::model::ShareError;
-use std::{borrow::Cow, fmt::Write as _};
+use std::{borrow::Cow, fmt::Write as _, time::Duration};
 
 #[cfg(test)]
 #[path = "formatting_tests.rs"]
@@ -9,6 +9,7 @@ mod tests;
 const MAX_OMISSION_PREVIEW_ITEMS: usize = 2;
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
+const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 
 const fn is_unsafe_display_char(ch: char) -> bool {
     // Control chars, Unicode line/paragraph separators (U+2028..=U+2029), and
@@ -397,13 +398,23 @@ impl Language {
         }
     }
 
-    pub fn minutes_ago(self, minutes: u32) -> String {
+    pub fn relative_age(self, elapsed: Duration) -> String {
+        let seconds = elapsed.as_secs();
+        if seconds < SECONDS_PER_MINUTE {
+            self.text(Text::JustNow).to_owned()
+        } else if seconds < SECONDS_PER_HOUR {
+            self.format_ago(seconds / SECONDS_PER_MINUTE, "minute", "minutes", "分钟前")
+        } else if seconds < SECONDS_PER_DAY {
+            self.format_ago(seconds / SECONDS_PER_HOUR, "hour", "hours", "小时前")
+        } else {
+            self.format_ago(seconds / SECONDS_PER_DAY, "day", "days", "天前")
+        }
+    }
+
+    fn format_ago(self, count: u64, singular: &str, plural: &str, chinese_suffix: &str) -> String {
         match self {
-            Self::English => format!(
-                "{minutes} {} ago",
-                if minutes == 1 { "minute" } else { "minutes" }
-            ),
-            Self::SimplifiedChinese => format!("{minutes} 分钟前"),
+            Self::English => format!("{count} {} ago", if count == 1 { singular } else { plural }),
+            Self::SimplifiedChinese => format!("{count} {chinese_suffix}"),
         }
     }
 
@@ -448,5 +459,102 @@ impl Language {
             Self::English => format!("{mbps:.1} MB/s · {remaining_seconds} s left"),
             Self::SimplifiedChinese => format!("{mbps:.1} MB/s · 剩余 {remaining_seconds} 秒"),
         }
+    }
+
+    pub fn format_bytes(bytes: u64) -> String {
+        const KIB: f64 = 1024.0;
+        const MIB: f64 = KIB * 1024.0;
+        const GIB: f64 = MIB * 1024.0;
+        const TIB: f64 = GIB * 1024.0;
+        #[allow(clippy::cast_precision_loss)]
+        let value = bytes as f64;
+        if bytes < 1024 {
+            format!("{bytes} B")
+        } else if value < MIB {
+            format!("{:.1} KB", value / KIB)
+        } else if value < GIB {
+            format!("{:.1} MB", value / MIB)
+        } else if value < TIB {
+            format!("{:.2} GB", value / GIB)
+        } else {
+            format!("{:.2} TB", value / TIB)
+        }
+    }
+
+    pub fn format_speed(bytes_per_second: u64) -> String {
+        format!("{}/s", Self::format_bytes(bytes_per_second))
+    }
+
+    pub fn format_eta(self, remaining_bytes: u64, bytes_per_second: u64) -> Option<String> {
+        if remaining_bytes == 0 || bytes_per_second == 0 {
+            return None;
+        }
+        let seconds = remaining_bytes.div_ceil(bytes_per_second);
+        let duration = self.priority_time(seconds);
+        Some(match self {
+            Self::English => format!("{duration} left"),
+            Self::SimplifiedChinese => format!("剩余 {duration}"),
+        })
+    }
+
+    pub fn save_to_folder(self, folder_name: &str) -> String {
+        let name = sanitize_display_text(folder_name);
+        match self {
+            Self::English => format!("Save to {name}"),
+            Self::SimplifiedChinese => format!("保存到 {name}"),
+        }
+    }
+
+    pub fn receive_selected(self, count: usize) -> String {
+        match self {
+            Self::English => format!("Receive {count} selected"),
+            Self::SimplifiedChinese => format!("接收已选 {count} 项"),
+        }
+    }
+
+    pub fn scanning_entries(self, count: u64) -> String {
+        match self {
+            Self::English => format!("Scanning folder ({count} items)…"),
+            Self::SimplifiedChinese => format!("正在扫描文件夹（已发现 {count} 项）…"),
+        }
+    }
+
+    pub fn omitted_entries_note(self, count: u64) -> String {
+        match self {
+            Self::English => format!(
+                "{count} {} could not be shared by the sender",
+                if count == 1 { "item" } else { "items" }
+            ),
+            Self::SimplifiedChinese => format!("发送端跳过了 {count} 个无法分享的项目"),
+        }
+    }
+
+    pub fn page_label(self, page_index: u32) -> String {
+        let page = page_index + 1;
+        match self {
+            Self::English => format!("Page {page}"),
+            Self::SimplifiedChinese => format!("第 {page} 页"),
+        }
+    }
+
+    pub fn files_progress(self, published: u64, discovered: u64) -> String {
+        match self {
+            Self::English => format!("{published} / {discovered} files"),
+            Self::SimplifiedChinese => format!("{published} / {discovered} 个文件"),
+        }
+    }
+
+    pub fn receive_open_error(self, error: &windshare_host::Failure) -> String {
+        match error.code.as_str() {
+            "invalid_receive_link" => self.text(Text::InvalidReceiveLink).to_owned(),
+            "invalid_receive_key" => self.text(Text::InvalidReceiveKey).to_owned(),
+            "receive_key_mismatch" => self.text(Text::ReceiveKeyMismatch).to_owned(),
+            "receive_key_conflict" => self.text(Text::ReceiveKeyConflict).to_owned(),
+            _ => self.failure_message(error),
+        }
+    }
+
+    pub fn safe_display_name(raw: &str) -> String {
+        sanitize_display_text(raw).into_owned()
     }
 }

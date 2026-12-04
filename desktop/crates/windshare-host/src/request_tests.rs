@@ -180,3 +180,44 @@ fn stop_command_logs_operation_id_without_changing_wire_contract() {
         })
     );
 }
+
+#[test]
+fn receive_commands_never_log_urls_keys_or_paths() {
+    const SECRET_URL: &str = "https://share.example/s/abc#SECRET_FRAGMENT_VALUE";
+    const SECRET_KEY: &str = "SEPARATE_KEY_VALUE";
+    const SECRET_DEST: &str = "C:/Users/Alice/PrivateFolder";
+    const SECRET_FILE: &str = "tax-return-2026.pdf";
+
+    let open = Command::ReceiveOpen {
+        receive: crate::model::ReceiveWireInput {
+            url: SECRET_URL.into(),
+            separate_key: SECRET_KEY.into(),
+            connectivity: Some(crate::ReceiveConnectivity::RelayOnly),
+            ..Default::default()
+        },
+    };
+    let open_log = format!("{:?}", open.log_fields());
+    assert!(!open_log.contains(SECRET_URL));
+    assert!(!open_log.contains(SECRET_KEY));
+    let open_wire = serde_json::to_value(&open).unwrap();
+    assert_eq!(open_wire["command"], "receive_open");
+    assert_eq!(open_wire["receive"]["connectivity"], "relay-only");
+
+    let download = Command::ReceiveDownload {
+        operation_id: "receive:7".into(),
+        receive: crate::model::ReceiveWireInput {
+            session_id: "rs:1".into(),
+            destination: SECRET_DEST.into(),
+            selection_mode: "paths".into(),
+            paths: vec![SECRET_FILE.into()],
+            ..Default::default()
+        },
+    };
+    let dl_fields = download.log_fields();
+    assert_eq!(dl_fields.command, "receive_download");
+    assert_eq!(dl_fields.operation_id, Some("receive:7"));
+    assert_eq!(dl_fields.path_count, Some(1));
+    let dl_log = format!("{dl_fields:?}");
+    assert!(!dl_log.contains(SECRET_DEST));
+    assert!(!dl_log.contains(SECRET_FILE));
+}

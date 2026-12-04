@@ -25,7 +25,7 @@ fn share_with(state: ShareState) -> Share {
         name: "release.tar.gz".into(),
         contents: ShareContents::Selected(1),
         size: Some("4.2 MiB".into()),
-        age: ShareAge::JustNow,
+        age: ShareAge::JUST_NOW,
         tone: Tone::Mint,
         symbol: Icon::File,
         omissions: None,
@@ -260,4 +260,51 @@ fn stopping_shares_present_as_ended_and_immediately_repeatable() {
     let preparing = share_with(ShareState::Preparing { error: None });
     assert!(!preparing.finished());
     assert!(preparing.has_link_stage());
+}
+
+#[test]
+fn share_age_description_delegates_created_and_elapsed_variants() {
+    use std::time::{Duration, SystemTime};
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_hours(48);
+
+    assert_eq!(
+        ShareAge::JUST_NOW.description(Language::English),
+        "just now"
+    );
+    assert_eq!(
+        ShareAge::Yesterday.description(Language::SimplifiedChinese),
+        "昨天"
+    );
+    assert_eq!(
+        ShareAge::Elapsed(Duration::ZERO).description(Language::English),
+        "just now"
+    );
+    assert_eq!(
+        ShareAge::Elapsed(Duration::from_mins(12)).description(Language::English),
+        "12 minutes ago"
+    );
+    assert_eq!(
+        ShareAge::Elapsed(Duration::from_hours(1)).description(Language::English),
+        "1 hour ago"
+    );
+    assert_eq!(
+        ShareAge::Elapsed(Duration::from_hours(24)).description(Language::SimplifiedChinese),
+        "1 天前"
+    );
+
+    let future = now + Duration::from_hours(1);
+    assert_eq!(
+        ShareAge::CreatedAt(future).description_at(now, Language::English),
+        "just now"
+    );
+    let two_hours_ago = now - Duration::from_mins(125);
+    assert_eq!(
+        ShareAge::CreatedAt(two_hours_ago).description_at(now, Language::English),
+        "2 hours ago"
+    );
+    assert_eq!(
+        ShareAge::CreatedAt(two_hours_ago).description_at(now, Language::SimplifiedChinese),
+        "2 小时前"
+    );
 }

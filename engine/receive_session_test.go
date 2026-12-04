@@ -1,0 +1,348 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/windshare/windshare/adapters/filesystem"
+	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/framechannel"
+	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/liveshare"
+	"github.com/windshare/windshare/core/session/protocolsession"
+	sendersession "github.com/windshare/windshare/core/session/sendersession"
+	"github.com/windshare/windshare/core/transfer"
+)
+
+type pipeFrameChannel struct {
+	send   chan framechannel.Frame
+	recv   chan framechannel.Frame
+	done   chan struct{}
+	once   sync.Once
+	closed chan struct{}
+}
+
+func newFramePipe() (*pipeFrameChannel, *pipeFrameChannel) {
+	aToB := make(chan framechannel.Frame, 64)
+	bToA := make(chan framechannel.Frame, 64)
+	doneA := make(chan struct{})
+	doneB := make(chan struct{})
+	a := &pipeFrameChannel{send: aToB, recv: bToA, done: doneA, closed: doneB}
+	b := &pipeFrameChannel{send: bToA, recv: aToB, done: doneB, closed: doneA}
+	return a, b
+}
+
+func (p *pipeFrameChannel) Send(ctx context.Context, frame framechannel.Frame) error {
+	copied := append(framechannel.Frame(nil), frame...)
+	select {
+	case <-p.done:
+		return errors.New("pipe closed")
+	case <-p.closed:
+		return errors.New("peer closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	case p.send <- copied:
+		return nil
+	}
+}
+
+func (p *pipeFrameChannel) SendTerminal(ctx context.Context, frame framechannel.Frame) error {
+	return p.Send(ctx, frame)
+}
+
+func (p *pipeFrameChannel) Recv() <-chan framechannel.Frame { return p.recv }
+func (p *pipeFrameChannel) Done() <-chan struct{}           { return p.done }
+func (p *pipeFrameChannel) Err() error                      { return nil }
+func (p *pipeFrameChannel) State() framechannel.ChannelState {
+	select {
+	case <-p.done:
+		return framechannel.Closed
+	default:
+		return framechannel.Open
+	}
+}
+func (p *pipeFrameChannel) Close() error {
+	p.once.Do(func() {
+		close(p.done)
+		close(p.send)
+	})
+	return nil
+}
+
+type inMemoryReceiveConn struct {
+	descriptor []byte
+	channel    *pipeFrameChannel
+	done       chan struct{}
+	once       sync.Once
+}
+
+func (c *inMemoryReceiveConn) Descriptor() []byte                    { return c.descriptor }
+func (c *inMemoryReceiveConn) Channel() protocolsession.FrameChannel { return c.channel }
+func (c *inMemoryReceiveConn) Done() <-chan struct{}                 { return c.done }
+func (c *inMemoryReceiveConn) Err() error                            { return nil }
+func (c *inMemoryReceiveConn) Close() error {
+	c.once.Do(func() {
+		close(c.done)
+		_ = c.channel.Close()
+	})
+	return nil
+}
+
+type noopTerminalConnectivity struct{}
+
+func (noopTerminalConnectivity) StopRecovery()                 {}
+func (noopTerminalConnectivity) Cleanup(context.Context) error { return nil }
+
+type noopPeerHandler struct{}
+
+func (noopPeerHandler) HandleMessage(context.Context, protocolsession.Operation, protocolsession.Message) error {
+	return nil
+}
+func (noopPeerHandler) Cancel(context.Context, protocolsession.Operation) error { return nil }
+func (noopPeerHandler) RetireSignaling(context.Context, protocolsession.Operation) error {
+	return nil
+}
+func (noopPeerHandler) Run(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+func (noopPeerHandler) Close() {}
+
+func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
+	ctx := t.Context()
+	srcRoot := t.TempDir()
+	albumDir := filepath.Join(srcRoot, "album")
+	if err := os.MkdirAll(albumDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	alphaContent := bytes.Repeat([]byte("alpha-data-"), 512)
+	betaContent := bytes.Repeat([]byte("beta-data-"), 512)
+	if err := os.WriteFile(filepath.Join(albumDir, "alpha.txt"), alphaContent, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(albumDir, "beta.txt"), betaContent, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const relayURL = "ws://memory.relay.example:8080"
+	senderEngine := newTestEngine(t, Config{})
+	prepared, err := liveshare.PrepareSender(ctx, liveshare.SenderConfig{
+		Source:           filesystem.ShareSource([]string{albumDir}),
+		Relays:           []string{relayURL},
+		RevisionCapacity: senderEngine.revisions,
+		CatalogBudget:    senderEngine.catalog,
+		CacheBudget:      senderEngine.cache,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := prepared.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := prepared.AuthorizeRegistration(); err != nil {
+		t.Fatal(err)
+	}
+	factory, err := prepared.NewRuntimeFactory(liveshare.RuntimeFactoryConfig{
+		TerminalConnectivity: noopTerminalConnectivity{},
+		PeerHandlers: sendersession.PeerHandlerFactoryFunc(func(sendersession.PeerSession) (sendersession.PeerHandler, error) {
+			return noopPeerHandler{}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stoppedMu sync.Mutex
+	shareStopped := false
+	stopSender := func() {
+		stoppedMu.Lock()
+		if shareStopped {
+			stoppedMu.Unlock()
+			return
+		}
+		shareStopped = true
+		stoppedMu.Unlock()
+		_ = factory.Stop(context.Background(), "share stopped")
+	}
+	t.Cleanup(stopSender)
+
+	dialCount := 0
+	var dialMu sync.Mutex
+	receiverEngine := newTestEngine(t, Config{
+		Receive: ReceiveDependencies{
+			ReceiverDial: func(dialCtx context.Context, _ ReceiveDialRequest) (ReceiveConnection, error) {
+				dialMu.Lock()
+				dialCount++
+				dialMu.Unlock()
+				stoppedMu.Lock()
+				stopped := shareStopped
+				stoppedMu.Unlock()
+				if stopped {
+					return nil, errors.New("stopped")
+				}
+				senderCh, receiverCh := newFramePipe()
+				go func() {
+					if _, admitErr := factory.AdmitChannel(ctx, senderCh); admitErr != nil {
+						_ = senderCh.Close()
+					}
+				}()
+				return &inMemoryReceiveConn{
+					descriptor: prepared.Registration().Descriptor,
+					channel:    receiverCh,
+					done:       make(chan struct{}),
+				}, nil
+			},
+		},
+	})
+
+	capability := prepared.Capability()
+	session, err := receiverEngine.OpenReceiveSession(ctx, ReceiveSessionRequest{
+		Capability:   capability,
+		Connectivity: ConnectivityRelayOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	for {
+		changes := session.Changes()
+		snap := session.Snapshot()
+		if snap.State == ReceiveSessionConnected {
+			if snap.ShareInstance.IsZero() || snap.SyntheticRoot.IsZero() {
+				t.Fatalf("connected snapshot missing identities: %+v", snap)
+			}
+			break
+		}
+		if snap.State == ReceiveSessionFailed || snap.State == ReceiveSessionStopped || snap.State == ReceiveSessionClosed {
+			t.Fatalf("session failed before connect: %+v", snap)
+		}
+		select {
+		case <-changes:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for receive session connect: %+v", snap)
+		}
+	}
+
+	rootPage, err := session.ListDirectoryPage(ctx, catalog.DirectoryID{}, 0, false)
+	if err != nil {
+		t.Fatalf("list root = %v", err)
+	}
+	if rootPage.HasMore || len(rootPage.Entries) != 1 || rootPage.Entries[0].Name() != "album" {
+		t.Fatalf("root page = %+v", rootPage)
+	}
+	albumID, ok := rootPage.Entries[0].DirectoryID()
+	if !ok {
+		t.Fatalf("expected directory entry, got %+v", rootPage.Entries[0])
+	}
+
+	albumPage, err := session.ListDirectoryPage(ctx, albumID, 0, false)
+	if err != nil {
+		t.Fatalf("list album = %v", err)
+	}
+	if albumPage.HasMore || len(albumPage.Entries) != 2 {
+		t.Fatalf("album page = %+v", albumPage)
+	}
+	if albumPage.Entries[0].Name() != "alpha.txt" || albumPage.Entries[1].Name() != "beta.txt" {
+		t.Fatalf("unexpected album entries: %q, %q", albumPage.Entries[0].Name(), albumPage.Entries[1].Name())
+	}
+
+	// Second call hits bounded browse cache without error.
+	cachedPage, err := session.ListDirectoryPage(ctx, albumID, 0, false)
+	if err != nil || len(cachedPage.Entries) != 2 {
+		t.Fatalf("cached album page = %+v, %v", cachedPage, err)
+	}
+
+	// Download only alpha.txt attached to the live session (zero re-dial!).
+	destSingle := t.TempDir()
+	singleTask, err := receiverEngine.StartReceive(ctx, ReceiveRequest{
+		Capability:   capability,
+		Session:      session,
+		Only:         []string{"album/alpha.txt"},
+		Connectivity: ConnectivityRelayOnly,
+		Output:       filesystem.FilesystemOutput{RootPath: destSingle, CreateRoot: true},
+		Destination:  destSingle,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleRes, err := singleTask.Wait(ctx)
+	if err != nil || singleRes.Outcome != OutcomeSuccess {
+		t.Fatalf("single-file download = %+v, %v", singleRes, err)
+	}
+	gotAlpha, err := os.ReadFile(filepath.Join(destSingle, "alpha.txt"))
+	if err != nil || !bytes.Equal(gotAlpha, alphaContent) {
+		t.Fatalf("downloaded alpha mismatch: err=%v len=%d", err, len(gotAlpha))
+	}
+	snapSingle := singleTask.Snapshot()
+	if snapSingle.Phase != ReceiveFinished || snapSingle.Result == nil || snapSingle.Progress.PublishedFiles != 1 {
+		t.Fatalf("terminal single snapshot = %+v", snapSingle)
+	}
+
+	// Download whole share with exclusion of beta.txt using SelectionByNodeID (zero opaque search!).
+	betaID, _ := albumPage.Entries[1].FileID()
+	excludeRules, err := transfer.NewSelectionRules(true, []transfer.SelectionOverride{
+		{FileID: betaID, Selected: false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destExcluded := t.TempDir()
+	excludedTask, err := receiverEngine.StartReceive(ctx, ReceiveRequest{
+		Capability:   capability,
+		Session:      session,
+		Selection:    &excludeRules,
+		Connectivity: ConnectivityRelayOnly,
+		Output:       filesystem.FilesystemOutput{RootPath: destExcluded, CreateRoot: true},
+		Destination:  destExcluded,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	excludedRes, err := excludedTask.Wait(ctx)
+	if err != nil || excludedRes.Outcome != OutcomeSuccess {
+		t.Fatalf("excluded download = %+v, %v", excludedRes, err)
+	}
+	if _, err := os.Stat(filepath.Join(excludedRes.Value.Destination, "alpha.txt")); err != nil {
+		t.Fatalf("expected alpha.txt in excluded download destination %q: %v", excludedRes.Value.Destination, err)
+	}
+	if _, err := os.Stat(filepath.Join(excludedRes.Value.Destination, "beta.txt")); !os.IsNotExist(err) {
+		t.Fatalf("beta.txt should have been excluded from %q, stat err = %v", excludedRes.Value.Destination, err)
+	}
+
+	// Verify zero redundant relay dials occurred across browse + 2 downloads!
+	dialMu.Lock()
+	totalDials := dialCount
+	dialMu.Unlock()
+	if totalDials != 1 {
+		t.Fatalf("expected 1 shared relay dial across browse + 2 downloads, got %d", totalDials)
+	}
+
+	// Verify share stop cleanly transitions session to ReceiveSessionStopped.
+	stopSender()
+	select {
+	case <-session.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("session did not stop after sender stopped: %+v", session.Snapshot())
+	}
+	if finalSnap := session.Snapshot(); finalSnap.State != ReceiveSessionStopped || !finalSnap.ShareStopped {
+		t.Fatalf("expected ReceiveSessionStopped, got %+v", finalSnap)
+	}
+}
+
+func TestOpenReceiveSessionRejectsInvalidLink(t *testing.T) {
+	application := newTestEngine(t, Config{})
+	if _, err := application.OpenReceiveSession(t.Context(), ReceiveSessionRequest{
+		Capability:   link.Link{},
+		Connectivity: ConnectivityAuto,
+	}); err == nil {
+		t.Fatal("expected error for invalid capability")
+	}
+}

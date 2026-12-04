@@ -298,6 +298,7 @@ func TestTransferJobSeparatesOutputFailureFromRevisionCleanup(t *testing.T) {
 	result := job.Run(context.Background())
 	if result.Outcome != DirectTreeOutcomePartial || result.TerminationCause != nil ||
 		len(result.Files) != 1 || result.Files[0].Fault != mustOutputFault(fault.ScopeFileLocal, fault.OutputStateIO) ||
+		result.Progress.FileOutcomes != (FileOutcomeSummary{FailedFiles: 1}) || !result.Progress.CountersExact ||
 		len(result.RevisionCleanupFailures) != 1 ||
 		result.RevisionCleanupFailures[0].Fault != mustSessionFault(fault.ScopeSessionTerminal, fault.SessionProtocol) ||
 		output.pauseCalls != 0 || output.completeCalls != 1 {

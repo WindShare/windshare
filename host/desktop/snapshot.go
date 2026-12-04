@@ -21,6 +21,8 @@ func (a *Application) snapshotLocked() Snapshot {
 		SessionID:            a.sessionID, Revision: a.snapshotValue.Revision,
 		Shares: make([]Share, 0, len(a.operations)), Setup: a.setup,
 		Preferences: a.preferences, Account: a.accountView, SenderTrace: a.deps.senderTrace.state(),
+		ReceiveSession: a.projectReceiveStageLocked(),
+		Receives:       a.projectReceivesLocked(),
 	}
 	next.Preferences.CommunityNotice = a.communityNotice
 	for _, op := range a.operations {
@@ -31,7 +33,8 @@ func (a *Application) snapshotLocked() Snapshot {
 	slices.SortFunc(next.Shares, func(left, right Share) int { return cmp.Compare(left.OperationID, right.OperationID) })
 	if next.Revision != 0 && next.SuperShareRedemption == a.snapshotValue.SuperShareRedemption && next.SenderTrace == a.snapshotValue.SenderTrace &&
 		reflect.DeepEqual(next.Shares, a.snapshotValue.Shares) && reflect.DeepEqual(next.Setup, a.snapshotValue.Setup) &&
-		reflect.DeepEqual(next.Preferences, a.snapshotValue.Preferences) && accountViewEqual(next.Account, a.snapshotValue.Account) {
+		reflect.DeepEqual(next.Preferences, a.snapshotValue.Preferences) && accountViewEqual(next.Account, a.snapshotValue.Account) &&
+		reflect.DeepEqual(next.ReceiveSession, a.snapshotValue.ReceiveSession) && reflect.DeepEqual(next.Receives, a.snapshotValue.Receives) {
 		return a.snapshotValue
 	}
 	next.Revision++
@@ -44,6 +47,18 @@ func (a *Application) snapshotLocked() Snapshot {
 	for _, view := range next.Shares {
 		if before, ok := previous[view.OperationID]; !ok || !reflect.DeepEqual(view, *before) {
 			a.logShareState(view)
+		}
+	}
+	if !reflect.DeepEqual(next.ReceiveSession, a.snapshotValue.ReceiveSession) {
+		a.logReceiveSessionState(next.ReceiveSession)
+	}
+	prevReceives := make(map[string]*ReceiveView, len(a.snapshotValue.Receives))
+	for i := range a.snapshotValue.Receives {
+		prevReceives[a.snapshotValue.Receives[i].OperationID] = &a.snapshotValue.Receives[i]
+	}
+	for _, view := range next.Receives {
+		if before, ok := prevReceives[view.OperationID]; !ok || before.State != view.State || before.ContentPath != view.ContentPath || !reflect.DeepEqual(before.Error, view.Error) {
+			a.logReceiveState(view)
 		}
 	}
 	a.snapshotValue = next
@@ -303,4 +318,113 @@ func reasonName(value engine.StopReason) StopReason {
 	default:
 		return NoStopReason
 	}
+}
+
+func (a *Application) projectReceivesLocked() []ReceiveView {
+	views := make([]ReceiveView, 0, len(a.receives))
+	for _, tr := range a.receives {
+		if tr.task != nil {
+			a.applyReceiveTaskSnapshotLocked(tr, tr.task, tr.task.Snapshot())
+		}
+		views = append(views, projectReceiveView(tr))
+	}
+	slices.SortFunc(views, func(left, right ReceiveView) int {
+		if c := cmp.Compare(right.CreatedAt, left.CreatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(left.OperationID, right.OperationID)
+	})
+	return views
+}
+
+func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
+	view := ReceiveView{
+		OperationID:          tr.id,
+		SessionID:            tr.sessionID,
+		Name:                 tr.displayName,
+		Kind:                 tr.displayKind,
+		Destination:          tr.destination,
+		DestinationRoot:      tr.destinationRoot,
+		DestinationAdjusted:  tr.destinationAdjusted,
+		CreatedAt:            tr.createdAt.UnixMilli(),
+		State:                tr.state,
+		DiscoveredFiles:      tr.discoveredFiles,
+		DiscoveredBytes:      tr.discoveredBytes,
+		PublishedFiles:       tr.publishedFiles,
+		PublishedBytes:       tr.publishedBytes,
+		CompletedBytes:       tr.completedBytes,
+		RestartReusableBytes: tr.restartReusableBytes,
+		BytesPerSecond:       tr.bytesPerSecond,
+		DiscoveryComplete:    tr.discoveryComplete,
+		CountersExact:        tr.countersExact,
+		SourceOmittedEntries: tr.sourceOmittedEntries,
+		ShareStopped:         tr.shareStopped,
+		HasSourceDrift:       tr.hasSourceDrift,
+		Error:                cloneFailure(tr.err),
+		ItemFailures:         append([]ReceiveItemFailureView(nil), tr.itemFailures...),
+		OmittedItemFailures:  tr.omittedItemFailures,
+		NameAdjustmentsCount: tr.nameAdjustmentsCount,
+	}
+	if !tr.receiveOpID.IsZero() {
+		view.ReceiveOperationID = encodeIdentity(tr.receiveOpID[:])
+	}
+	if tr.contentPath != "" {
+		view.ContentPath = string(tr.contentPath)
+	}
+	switch tr.state {
+	case ReceiveTransferPreparing, ReceiveTransferDownloading, ReceiveTransferReconnecting:
+		view.CanPause = true
+	case ReceiveTransferPausing:
+	case ReceiveTransferCompleted:
+		view.CanDismiss = true
+	case ReceiveTransferPaused:
+		view.CanResume = !tr.shareStopped && !tr.needsNewLink && !tr.discarding
+		view.CanRedownload = !tr.shareStopped && !tr.discarding
+		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
+		view.CanDismiss = !tr.discarding
+	default:
+		view.CanResume = tr.canRetry && !tr.shareStopped && !tr.needsNewLink && !tr.discarding
+		view.CanRedownload = !tr.shareStopped && !tr.discarding
+		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
+		view.CanDismiss = !tr.discarding
+	}
+	return view
+}
+
+func receiveTerminalFailure(result *engine.TaskResult[engine.ReceiveResult]) *Failure {
+	if result == nil {
+		return nil
+	}
+	if result.Err != nil {
+		return engineFailure("receive_failed", result.Err)
+	}
+	if result.CleanupError != nil {
+		return engineFailure("receive_failed", result.CleanupError)
+	}
+	return nil
+}
+
+func projectReceiveItemFailures(failures engine.ReceiveItemFailures) ([]ReceiveItemFailureView, uint64) {
+	total := len(failures.Files) + len(failures.Directories)
+	if total == 0 {
+		return nil, failures.Omitted
+	}
+	limit := min(total, maxReceiveItemFailureViews)
+	projected := make([]ReceiveItemFailureView, 0, limit)
+	omitted := failures.Omitted
+	for _, f := range failures.Files {
+		if len(projected) < limit {
+			projected = append(projected, ReceiveItemFailureView{Path: f.Path, Kind: string(f.Kind)})
+		} else {
+			omitted++
+		}
+	}
+	for _, d := range failures.Directories {
+		if len(projected) < limit {
+			projected = append(projected, ReceiveItemFailureView{Path: d.Path, Kind: string(d.Kind)})
+		} else {
+			omitted++
+		}
+	}
+	return projected, omitted
 }

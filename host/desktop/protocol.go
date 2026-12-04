@@ -26,6 +26,142 @@ type Request struct {
 	Account            *AccountInput    `json:"account,omitempty"`
 	AccountViewVisible *bool            `json:"account_view_visible,omitempty"`
 	SenderTrace        *bool            `json:"sender_trace,omitempty"`
+	Receive            *ReceiveInput    `json:"receive,omitempty"`
+}
+
+type ReceiveInput struct {
+	URL                 string   `json:"url,omitempty"`
+	SeparateKey         string   `json:"separate_key,omitempty"`
+	Connectivity        string   `json:"connectivity,omitempty"`
+	SessionID           string   `json:"session_id,omitempty"`
+	DirectoryID         string   `json:"directory_id,omitempty"`
+	Name                string   `json:"name,omitempty"`
+	BreadcrumbIndex     *int     `json:"breadcrumb_index,omitempty"`
+	PageIndex           uint32   `json:"page_index,omitempty"`
+	ForceRefresh        bool     `json:"force_refresh,omitempty"`
+	Destination         string   `json:"destination,omitempty"`
+	SelectionMode       string   `json:"selection_mode,omitempty"`
+	Paths               []string `json:"paths,omitempty"`
+	ExcludeDirectoryIDs []string `json:"exclude_directory_ids,omitempty"`
+	ExcludeFileIDs      []string `json:"exclude_file_ids,omitempty"`
+	DisplayName         string   `json:"display_name,omitempty"`
+	DisplayKind         string   `json:"display_kind,omitempty"`
+}
+
+type ReceiveSessionState string
+
+const (
+	ReceiveSessionNeedsKey     ReceiveSessionState = "needs_key"
+	ReceiveSessionConnecting   ReceiveSessionState = "connecting"
+	ReceiveSessionConnected    ReceiveSessionState = "connected"
+	ReceiveSessionReconnecting ReceiveSessionState = "reconnecting"
+	ReceiveSessionStopped      ReceiveSessionState = "stopped"
+	ReceiveSessionFailed       ReceiveSessionState = "failed"
+)
+
+type ReceiveBreadcrumb struct {
+	DirectoryID string `json:"directory_id"`
+	Name        string `json:"name"`
+}
+
+type ReceiveEntryView struct {
+	Kind          string  `json:"kind"`
+	NodeID        string  `json:"node_id"`
+	Name          string  `json:"name"`
+	CanonicalPath string  `json:"canonical_path"`
+	Size          *uint64 `json:"size,omitempty"`
+	ModifiedAtMs  *int64  `json:"modified_at_ms,omitempty"`
+}
+
+type ReceiveSessionView struct {
+	SessionID             string              `json:"session_id"`
+	State                 ReceiveSessionState `json:"state"`
+	ShareID               string              `json:"share_id,omitempty"`
+	Connectivity          string              `json:"connectivity,omitempty"`
+	ShareInstance         string              `json:"share_instance,omitempty"`
+	SyntheticRoot         string              `json:"synthetic_root,omitempty"`
+	ContentPath           string              `json:"content_path,omitempty"`
+	Breadcrumbs           []ReceiveBreadcrumb `json:"breadcrumbs,omitempty"`
+	CurrentDirectory      string              `json:"current_directory,omitempty"`
+	PageIndex             uint32              `json:"page_index"`
+	HasMore               bool                `json:"has_more"`
+	LoadingPage           bool                `json:"loading_page"`
+	ScanDiscoveredEntries *uint64             `json:"scan_discovered_entries,omitempty"`
+	OmittedCount          uint64              `json:"omitted_count,omitempty"`
+	Entries               []ReceiveEntryView  `json:"entries,omitempty"`
+	SingleFile            *ReceiveEntryView   `json:"single_file,omitempty"`
+	PageError             *Failure            `json:"page_error,omitempty"`
+	Error                 *Failure            `json:"error,omitempty"`
+}
+
+func (v *ReceiveSessionView) busy() bool {
+	if v == nil {
+		return false
+	}
+	return v.LoadingPage || v.State == ReceiveSessionConnecting || v.State == ReceiveSessionReconnecting
+}
+
+type ReceiveTransferState string
+
+const (
+	ReceiveTransferPreparing    ReceiveTransferState = "preparing"
+	ReceiveTransferDownloading  ReceiveTransferState = "downloading"
+	ReceiveTransferReconnecting ReceiveTransferState = "reconnecting"
+	ReceiveTransferPausing      ReceiveTransferState = "pausing"
+	ReceiveTransferPaused       ReceiveTransferState = "paused"
+	ReceiveTransferCompleted    ReceiveTransferState = "completed"
+	ReceiveTransferPartial      ReceiveTransferState = "partial"
+	ReceiveTransferFailed       ReceiveTransferState = "failed"
+	ReceiveTransferCancelled    ReceiveTransferState = "cancelled"
+)
+
+func (s ReceiveTransferState) active() bool {
+	switch s {
+	case ReceiveTransferPreparing, ReceiveTransferDownloading, ReceiveTransferReconnecting, ReceiveTransferPausing:
+		return true
+	default:
+		return false
+	}
+}
+
+type ReceiveItemFailureView struct {
+	Path string `json:"path"`
+	Kind string `json:"kind"`
+}
+
+type ReceiveView struct {
+	OperationID          string                   `json:"operation_id"`
+	ReceiveOperationID   string                   `json:"receive_operation_id,omitempty"`
+	SessionID            string                   `json:"session_id,omitempty"`
+	Name                 string                   `json:"name"`
+	Kind                 string                   `json:"kind"`
+	Destination          string                   `json:"destination,omitempty"`
+	DestinationRoot      string                   `json:"destination_root"`
+	DestinationAdjusted  bool                     `json:"destination_adjusted,omitempty"`
+	CreatedAt            int64                    `json:"created_at_ms"`
+	State                ReceiveTransferState     `json:"state"`
+	ContentPath          string                   `json:"content_path,omitempty"`
+	DiscoveredFiles      uint64                   `json:"discovered_files"`
+	DiscoveredBytes      uint64                   `json:"discovered_bytes"`
+	PublishedFiles       uint64                   `json:"published_files"`
+	PublishedBytes       uint64                   `json:"published_bytes"`
+	CompletedBytes       uint64                   `json:"completed_bytes"`
+	RestartReusableBytes uint64                   `json:"restart_reusable_bytes,omitempty"`
+	BytesPerSecond       uint64                   `json:"bytes_per_second"`
+	DiscoveryComplete    bool                     `json:"discovery_complete"`
+	CountersExact        bool                     `json:"counters_exact"`
+	SourceOmittedEntries uint64                   `json:"source_omitted_entries,omitempty"`
+	ShareStopped         bool                     `json:"share_stopped,omitempty"`
+	HasSourceDrift       bool                     `json:"has_source_drift,omitempty"`
+	CanPause             bool                     `json:"can_pause"`
+	CanResume            bool                     `json:"can_resume"`
+	CanRedownload        bool                     `json:"can_redownload"`
+	CanDiscard           bool                     `json:"can_discard"`
+	CanDismiss           bool                     `json:"can_dismiss"`
+	Error                *Failure                 `json:"error,omitempty"`
+	ItemFailures         []ReceiveItemFailureView `json:"item_failures,omitempty"`
+	OmittedItemFailures  uint64                   `json:"omitted_item_failures,omitempty"`
+	NameAdjustmentsCount uint64                   `json:"name_adjustments_count,omitempty"`
 }
 
 type ConfigFailure struct {
@@ -153,10 +289,12 @@ type Snapshot struct {
 	Setup                SetupView               `json:"setup"`
 	SenderTrace          SenderTraceState        `json:"sender_trace"`
 	Account              *AccountView            `json:"account,omitempty"`
+	ReceiveSession       *ReceiveSessionView     `json:"receive_session,omitempty"`
+	Receives             []ReceiveView           `json:"receives"`
 }
 
 func (s Snapshot) active() bool {
-	if s.Setup.busy() || s.Account.busy() || (s.SuperShareRedemption != nil && s.SuperShareRedemption.State == redemptionRunning) {
+	if s.Setup.busy() || s.Account.busy() || s.ReceiveSession.busy() || (s.SuperShareRedemption != nil && s.SuperShareRedemption.State == redemptionRunning) {
 		return true
 	}
 	for _, share := range s.Shares {
@@ -167,6 +305,11 @@ func (s Snapshot) active() bool {
 				return true
 			}
 		default:
+			return true
+		}
+	}
+	for _, receive := range s.Receives {
+		if receive.State.active() {
 			return true
 		}
 	}

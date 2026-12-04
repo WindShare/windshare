@@ -81,7 +81,9 @@ type ReceiveRequest struct {
 	Admission    ReceiveOutputAdmission
 	OperationID  receivecontract.OperationID
 	Capability   link.Link
+	Session      *ReceiveSession
 	Only         []string
+	Selection    *transfer.SelectionRules
 	Connectivity ConnectivityPolicy
 	WaitTimeout  time.Duration
 	Output       OutputFactory
@@ -149,25 +151,39 @@ const (
 var ErrInvalidConnectivityPolicy = receive.ErrInvalidConnectivityPolicy
 var ErrInvalidReceiveResult = receive.ErrInvalidResult
 
-type ReceiveTask struct{ *Task[ReceiveResult] }
+type ReceiveTask struct {
+	*Task[ReceiveResult]
+	tracker *receive.Tracker
+}
 
 func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) (*ReceiveTask, error) {
 	// Admission transfers value ownership before asynchronous work can outlive its caller.
-	capability := request.Capability
-	capability.ReadSecret = append([]byte(nil), capability.ReadSecret...)
-	capability.PKHash = append([]byte(nil), capability.PKHash...)
-	capability.Relays = append([]string(nil), capability.Relays...)
-	capability.NodeAliases = append([]string(nil), capability.NodeAliases...)
-	known, expand, resolveErr := engine.network.Resolve(capability)
-	if resolveErr != nil {
-		return nil, resolveErr
+	capability := cloneLink(request.Capability)
+	var expand func(context.Context) ([]string, error)
+	if request.Session == nil {
+		known, resolveExpand, resolveErr := engine.network.Resolve(capability)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		capability.Relays = known
+		expand = resolveExpand
 	}
-	capability.Relays = known
+	var selection *transfer.SelectionRules
+	if request.Selection != nil {
+		copied := *request.Selection
+		selection = &copied
+	}
+	var session *receive.Session
+	if request.Session != nil {
+		session = request.Session.internal
+	}
 	internalRequest := receive.Request{
 		Admission:    request.Admission,
 		OperationID:  request.OperationID,
 		Capability:   capability,
+		Session:      session,
 		Only:         append([]string(nil), request.Only...),
+		Selection:    selection,
 		Connectivity: request.Connectivity,
 		WaitTimeout:  request.WaitTimeout,
 		Output:       request.Output,
@@ -180,6 +196,7 @@ func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) 
 			return onPause(ctx, projectReceivePause(paused))
 		}
 	}
+	tracker := receive.NewTracker(request.Destination)
 	injected := engine.config.Receive
 	dependencies := receive.Dependencies{
 		Clock: injected.Clock, ReceiverDial: receiveDial(injected.ReceiverDial),
@@ -189,6 +206,7 @@ func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) 
 		ResolveEndpoints: expand,
 		ICEPool:          engine.network.ICEPool,
 		SleepInhibitor:   engine.config.SleepInhibitor,
+		Tracker:          tracker,
 	}
 	current, err := startWorkflow(engine, ctx, "receive", internalRequest.Diagnostics, func(ctx context.Context, control task.Control) task.Completion[receive.Result] {
 		dependencies.Control = control
@@ -198,7 +216,15 @@ func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) 
 	if err != nil {
 		return nil, err
 	}
-	return &ReceiveTask{Task: current}, nil
+	return &ReceiveTask{Task: current, tracker: tracker}, nil
+}
+
+func cloneLink(value link.Link) link.Link {
+	value.ReadSecret = append([]byte(nil), value.ReadSecret...)
+	value.PKHash = append([]byte(nil), value.PKHash...)
+	value.Relays = append([]string(nil), value.Relays...)
+	value.NodeAliases = append([]string(nil), value.NodeAliases...)
+	return value
 }
 
 func projectReceivePause(paused receive.Pause) ReceivePause {

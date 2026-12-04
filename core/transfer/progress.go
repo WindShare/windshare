@@ -248,6 +248,20 @@ func (tracker *receiveProgressTracker) acceptFileSettlementLocked(settlement Fil
 	tracker.publishLocked()
 }
 
+// acceptUnadmittedFileFailure records an isolated file failure that concluded
+// before output admission (so no FileSettlement exists) while the job continues
+// past the file.
+func (tracker *receiveProgressTracker) acceptUnadmittedFileFailure() {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	outcomes := &tracker.snapshot.FileOutcomes
+	outcomes.FailedFiles, tracker.snapshot.CountersExact = saturatingAdd(
+		outcomes.FailedFiles, 1, tracker.snapshot.CountersExact,
+	)
+	tracker.validateExactLocked()
+	tracker.publishLocked()
+}
+
 func (tracker *receiveProgressTracker) acceptHistoricalDelivery(delivery HistoricalDelivery, discoveredSize uint64) {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
