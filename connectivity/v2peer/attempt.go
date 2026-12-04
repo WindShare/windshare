@@ -351,6 +351,7 @@ type attemptExecution struct {
 	transport              *ownedPeerDataChannel
 	callbackSink           *senderCallbackSink
 	openTransition         <-chan struct{}
+	cancelCandidates       context.CancelFunc
 	candidateWriter        *candidatewriter.Writer
 	localCandidates        int
 	remoteCandidates       int
@@ -365,11 +366,13 @@ func newAttemptExecution(
 	ctx context.Context,
 	peer PeerConnection,
 ) *attemptExecution {
+	candidateContext, cancelCandidates := context.WithCancel(ctx)
 	execution := &attemptExecution{
 		attempt: attempt, ctx: ctx, peer: peer,
 		callbackSink: attempt.ensureCallbackSink(), signaling: true,
+		cancelCandidates: cancelCandidates,
 	}
-	execution.candidateWriter = candidatewriter.New(ctx, attempt.config.factory.maxCandidates, func(ctx context.Context, body []byte) (bool, error) {
+	execution.candidateWriter = candidatewriter.New(candidateContext, attempt.config.factory.maxCandidates, func(ctx context.Context, body []byte) (bool, error) {
 		disposition, err := attempt.config.session.SendPeerControl(ctx, attempt.config.operation, protocolsession.MessagePeerCandidate, body)
 		if err == nil && disposition == protocolsession.OperationDrop {
 			err = errCandidateDropped
@@ -459,6 +462,9 @@ func (execution *attemptExecution) negotiate() error {
 }
 
 func (execution *attemptExecution) close(result error) error {
+	if execution.cancelCandidates != nil {
+		execution.cancelCandidates()
+	}
 	execution.candidateWriter.Stop()
 	defer execution.candidateWriter.Close()
 	execution.callbackSink.detach()
@@ -611,22 +617,41 @@ func (execution *attemptExecution) stopLocalCandidates() {
 		return
 	}
 	execution.localCandidatesStopped = true
+	if execution.cancelCandidates != nil {
+		execution.cancelCandidates()
+	}
 	execution.candidateWriter.Stop()
 }
 
-func (execution *attemptExecution) sendLocalCandidate(candidate v2signal.Candidate) error {
+func (execution *attemptExecution) localCandidatesClosed() bool {
 	if !execution.signaling || execution.localCandidatesStopped {
+		return true
+	}
+	if execution.attempt.admissionBegan() {
+		execution.stopLocalCandidates()
+		return true
+	}
+	return false
+}
+
+func (execution *attemptExecution) sendLocalCandidate(candidate v2signal.Candidate) error {
+	if execution.localCandidatesClosed() {
 		return nil
 	}
 	body, err := v2signal.EncodeCandidate(candidate)
 	if err != nil {
 		return err
 	}
-	if err := execution.candidateWriter.Enqueue(body); errors.Is(err, candidatewriter.ErrLimit) {
-		return errCandidateLimit
-	} else {
+	if err := execution.candidateWriter.Enqueue(body); err != nil {
+		if errors.Is(err, candidatewriter.ErrLimit) {
+			return errCandidateLimit
+		}
+		if execution.localCandidatesClosed() {
+			return nil
+		}
 		return err
 	}
+	return nil
 }
 
 func (execution *attemptExecution) acceptCandidateDelivery(delivery candidatewriter.Result) error {
@@ -637,9 +662,10 @@ func (execution *attemptExecution) acceptCandidateDelivery(delivery candidatewri
 		execution.localCandidates++
 		execution.attempt.recorder.recordCandidateCounts(execution.candidateCounts())
 	}
-	if execution.localCandidatesStopped {
-		// Stopping the candidate writer on DataChannel Open cancels any
-		// in-flight candidate send; local shutdown is not a peer failure.
+	if execution.localCandidatesClosed() {
+		// Once DataChannel Open enters admission (or local emission stops),
+		// stopping the candidate writer or a racing RetireSignaling drop is not
+		// a peer failure and must not cancel the admission context.
 		return nil
 	}
 	return delivery.Err

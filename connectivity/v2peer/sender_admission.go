@@ -67,6 +67,10 @@ func (attempt *peerAttempt) resolveAdmission(
 	}
 }
 
+func (attempt *peerAttempt) admissionBegan() bool {
+	return attempt.phases.admissionBegan()
+}
+
 func (attempt *peerAttempt) authenticatedSettlementBegan() bool {
 	return attempt.phases.authenticatedSettlementBegan()
 }
@@ -250,7 +254,9 @@ func (execution *attemptExecution) startDataChannel(channel PeerDataChannel) err
 	openTransition := make(chan struct{})
 	execution.openTransition = openTransition
 	execution.children.Go(func() {
-		execution.attempt.awaitOpenAndAdmit(execution.ctx, execution.transport, openTransition)
+		execution.attempt.awaitOpenAndAdmit(
+			execution.ctx, execution.transport, openTransition, execution.cancelCandidates,
+		)
 	})
 	return nil
 }
@@ -361,6 +367,7 @@ func (attempt *peerAttempt) awaitOpenAndAdmit(
 	ctx context.Context,
 	channel *ownedPeerDataChannel,
 	openTransition chan<- struct{},
+	stopLocalCandidates context.CancelFunc,
 ) {
 	// Every exit path must release handlePhaseExpiration's reconciliation barrier
 	// even if ctx cancels before Opened completes and Opened fires concurrently.
@@ -391,6 +398,11 @@ func (attempt *peerAttempt) awaitOpenAndAdmit(
 	admissionContext, admitted := attempt.beginAdmission(phaseContext)
 	if !admitted {
 		return
+	}
+	// Cancel candidate signaling as soon as admission owns the attempt so an
+	// in-flight tail candidate cannot outlive negotiation or compete on relay.
+	if stopLocalCandidates != nil {
+		stopLocalCandidates()
 	}
 	finishOpenTransition()
 	// One goroutine owns Open and admission publication, so the public phase

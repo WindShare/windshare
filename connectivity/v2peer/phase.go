@@ -169,6 +169,7 @@ type peerPhaseLifecycle struct {
 	negotiationBudget time.Duration
 	admissionBudget   time.Duration
 	state             peerPhaseState
+	enteredAdmission  bool
 	settlementBegan   bool
 	generation        uint64
 	deadline          *peerPhaseDeadline
@@ -280,6 +281,7 @@ func (lifecycle *peerPhaseLifecycle) beginAdmission(
 		return nil, false, err
 	}
 	lifecycle.state = peerPhaseAdmissionWaiting
+	lifecycle.enteredAdmission = true
 	return ctx, true, nil
 }
 
@@ -439,6 +441,18 @@ func (lifecycle *peerPhaseLifecycle) admitted() bool {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	return lifecycle.state == peerPhaseAdmitted
+}
+
+// admissionBegan is monotonic once DataChannel Open advances the lifecycle out
+// of negotiation: local ICE candidate emission ends at that boundary even when
+// the event loop handles a racing candidate event before attemptDataChannelOpen.
+func (lifecycle *peerPhaseLifecycle) admissionBegan() bool {
+	if lifecycle == nil {
+		return false
+	}
+	lifecycle.mu.Lock()
+	defer lifecycle.mu.Unlock()
+	return lifecycle.enteredAdmission
 }
 
 // authenticatedSettlementBegan is monotonic once BeginAuthenticatedSettlement

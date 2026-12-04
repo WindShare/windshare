@@ -308,7 +308,7 @@ func newAdmissionBoundaryHarnessWithRejection(
 	admissionDone := make(chan struct{})
 	go func() {
 		defer close(admissionDone)
-		attempt.awaitOpenAndAdmit(executionContext, transport, openTransition)
+		attempt.awaitOpenAndAdmit(executionContext, transport, openTransition, execution.cancelCandidates)
 	}()
 	receiveTest(t, session.entered)
 	expireAdmission := func() {
