@@ -90,9 +90,9 @@ func (m *turnManager) start(now time.Time, l *turnLeg, g p.TURNGrant) {
 
 func (m *turnManager) runLeg(ctx context.Context, l *turnLeg, g p.TURNGrant, binding v2signal.Binding) {
 	defer close(l.done)
-	reason := "negotiation_failed"
+	reason := turnReasonNegotiationFailed
 	defer func() {
-		if l.stalledClose.Load() {
+		if l.stalledClose.Load() && reason != turnReasonSessionUnsafe {
 			reason = turnReasonContentStalled
 		}
 		m.tracePath("turn_path_closed", g, binding, l.lane, reason)
@@ -101,7 +101,15 @@ func (m *turnManager) runLeg(ctx context.Context, l *turnLeg, g p.TURNGrant, bin
 	if err != nil {
 		return
 	}
-	defer a.Close()
+	defer func() {
+		_ = a.Close()
+		// Joining a.Close() can surface a raced SessionUnsafe outcome that lost
+		// a select race against ctx.Done() or laneDone, or occurred on an early exit.
+		if outcome := a.Outcome(); outcome.RequiresSessionClose() {
+			reason = turnReasonSessionUnsafe
+			m.abortUnsafeSession(outcome)
+		}
+	}()
 	select {
 	case <-a.Done():
 	case <-a.Ready():
@@ -116,13 +124,12 @@ func (m *turnManager) runLeg(ctx context.Context, l *turnLeg, g p.TURNGrant, bin
 		defer m.runtime.DetachLane(lane)
 	}
 	if ctx.Err() != nil {
-		reason = "owner_closed"
+		reason = turnReasonOwnerClosed
 		return
 	}
 	if signalled(a.Done()) {
 		if outcome := a.Outcome(); outcome.RequiresSessionClose() {
-			m.abortUnsafeSession(outcome)
-			reason = "session_unsafe"
+			reason = turnReasonSessionUnsafe
 			return
 		}
 	}
@@ -135,7 +142,7 @@ func (m *turnManager) runLeg(ctx context.Context, l *turnLeg, g p.TURNGrant, bin
 		return
 	}
 	if ctx.Err() != nil {
-		reason = "owner_closed"
+		reason = turnReasonOwnerClosed
 		return
 	}
 	l.lane = lane
@@ -149,14 +156,13 @@ func (m *turnManager) superviseLeg(ctx context.Context, a Attempt, laneDone <-ch
 	for {
 		select {
 		case <-ctx.Done():
-			return "owner_closed"
+			return turnReasonOwnerClosed
 		case <-laneDone:
 			return turnReasonLaneLost
 		case <-attemptDone:
 			attemptDone = nil
 			if outcome := a.Outcome(); outcome.RequiresSessionClose() {
-				m.abortUnsafeSession(outcome)
-				return "session_unsafe"
+				return turnReasonSessionUnsafe
 			}
 		}
 	}

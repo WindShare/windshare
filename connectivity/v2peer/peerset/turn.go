@@ -22,6 +22,9 @@ const (
 	turnReasonContentStalled    = "content_stalled"
 	turnReasonCredentialRefresh = "credential_refresh"
 	turnReasonLaneLost          = "lane_lost"
+	turnReasonNegotiationFailed = "negotiation_failed"
+	turnReasonOwnerClosed       = "owner_closed"
+	turnReasonSessionUnsafe     = "session_unsafe"
 )
 
 var turnBackoff = [...]time.Duration{2 * time.Second, 10 * time.Second, 30 * time.Second}
