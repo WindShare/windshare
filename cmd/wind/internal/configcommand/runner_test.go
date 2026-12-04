@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -101,6 +103,52 @@ func TestImportFailureDoesNotSaveOrExposePrivateInput(t *testing.T) {
 				t.Fatalf("result=%v saves=%d", result, saves)
 			}
 			assertPrivateOutput(t, output.String())
+		})
+	}
+}
+
+// A source that opens but cannot be read is reported as unreadable, not as a
+// configuration the user must rewrite.
+func TestImportReportsUnreadableSourceInsteadOfInvalidConfiguration(t *testing.T) {
+	directory := t.TempDir()
+	for _, scenario := range []struct {
+		name  string
+		input io.Reader
+		args  []string
+	}{
+		{name: "directory argument", args: []string{"import", directory, "-v"}},
+		{name: "failing stdin", input: iotest.ErrReader(errors.New("secret-canary")), args: []string{"import", "-", "-v"}},
+		{name: "stdin failing after data", input: io.MultiReader(strings.NewReader(`{"profiles":[`), iotest.ErrReader(errors.New("secret-canary"))), args: []string{"import", "-", "-v"}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			if scenario.input == nil {
+				if _, err := os.ReadFile(directory); err == nil {
+					t.Skip("this platform reads directories as files")
+				}
+			}
+			var output bytes.Buffer
+			saves := 0
+			runner := Runner{
+				Input: scenario.input, Output: bufferLines{buffer: &output},
+				TraceHandler: slog.NewJSONHandler(&output, nil),
+				Save: func(relayconfig.Config) error {
+					saves++
+					return nil
+				},
+			}
+			if result := runner.Run(context.Background(), scenario.args); result != command.ExitFailure || saves != 0 {
+				t.Fatalf("result=%v saves=%d output=%s", result, saves, output.String())
+			}
+			text := output.String()
+			if !strings.Contains(text, "config import: cannot read the input file or stdin; saved configuration was not changed") ||
+				strings.Contains(text, "invalid sharing configuration") {
+				t.Fatalf("unreadable source reported as invalid configuration: %s", text)
+			}
+			if !strings.Contains(text, `"stage":"read","reason":"source_unreadable"`) {
+				t.Fatalf("unreadable source trace lost its read-stage reason: %s", text)
+			}
+			assertPrivateOutput(t, text)
+			assertImportTrace(t, text, []string{"started", "failed"})
 		})
 	}
 }

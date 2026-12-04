@@ -114,7 +114,10 @@ func decodeSaved(path string, origin PathOrigin, data []byte) (Config, error) {
 func Decode(reader io.Reader) (Config, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, maxConfigBytes+1))
 	if err != nil {
-		return Config{}, ErrConfig
+		// A failed read (a directory, an I/O error) says nothing about the
+		// document, so keep it distinct from ErrConfig: callers report an
+		// unreadable source rather than asking the user to fix valid content.
+		return Config{}, fmt.Errorf("read configuration: %w", err)
 	}
 	if len(data) > maxConfigBytes {
 		return Config{}, configDiagnosticError{detail: maxConfigSizeDetail, reasonArg: strconv.Itoa(maxConfigKiB)}
