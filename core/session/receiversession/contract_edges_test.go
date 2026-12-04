@@ -652,6 +652,15 @@ func (handler *trackedSenderPeerHandler) Cancel(
 	return nil
 }
 
+func (*trackedSenderPeerHandler) RetireSignaling(
+	context.Context,
+	protocolsession.Operation,
+) error {
+	return nil
+}
+
+func (*trackedSenderPeerHandler) Close() {}
+
 func (handler *trackedSenderPeerHandler) Run(ctx context.Context) error {
 	<-ctx.Done()
 	handler.mu.Lock()

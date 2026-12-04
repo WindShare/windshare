@@ -18,6 +18,7 @@ func TestProtocolOperationCauseIsLifecycle(t *testing.T) {
 		{ProtocolOperationCauseOperationClosed, true},
 		{ProtocolOperationCauseProtocolFailure, false},
 		{ProtocolOperationCauseSuperseded, true},
+		{ProtocolOperationCauseAdmitted, true},
 		{unknownProtocolOperationCause, false},
 	} {
 		t.Run(test.cause.DiagnosticName(), func(t *testing.T) {
@@ -45,6 +46,7 @@ func TestProtocolOperationCauseMerge(t *testing.T) {
 		{"fault replaces cancellation", ProtocolOperationCauseCanceled, ProtocolOperationCauseProtocolFailure, ProtocolOperationCauseProtocolFailure},
 		{"runtime failure replaces closure", ProtocolOperationCauseOperationClosed, ProtocolOperationCauseRuntimeClosed, ProtocolOperationCauseRuntimeClosed},
 		{"writer failure replaces supersession", ProtocolOperationCauseSuperseded, ProtocolOperationCauseWriterStopped, ProtocolOperationCauseWriterStopped},
+		{"fault replaces admitted retirement", ProtocolOperationCauseAdmitted, ProtocolOperationCauseProtocolFailure, ProtocolOperationCauseProtocolFailure},
 		{"cancellation preserves failure", ProtocolOperationCauseProtocolFailure, ProtocolOperationCauseCanceled, ProtocolOperationCauseProtocolFailure},
 		{"closure preserves failure", ProtocolOperationCauseRuntimeClosed, ProtocolOperationCauseOperationClosed, ProtocolOperationCauseRuntimeClosed},
 		{"first failure wins", ProtocolOperationCauseDeadline, ProtocolOperationCauseProtocolFailure, ProtocolOperationCauseDeadline},

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/framechannel"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
@@ -65,7 +64,7 @@ func TestRPCBeginPublishesAuthorityAfterFastResponseWasAlreadyDispatched(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort) }()
+	defer func() { _ = rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort) }()
 	select {
 	case <-dispatched:
 	default:
@@ -177,7 +176,7 @@ func testRPCFinalWinsCleanupPreservesFingerprintAndRejectsStaleReuse(t *testing.
 	if _, err := runtime.operations.ObserveInbound(protocolsession.DirectionSenderToReceiver, runtime.initial, final); err != nil {
 		t.Fatal(err)
 	}
-	if err := rpc.admitCancellation(call, contentflow.CancelReasonOutputAbort); err != nil {
+	if err := rpc.admitCancellation(call, protocolsession.CancelReasonOutputAbort); err != nil {
 		t.Fatalf("final-wins cleanup: %v", err)
 	}
 	if physicalSends.Load() != 1 {
@@ -214,7 +213,7 @@ func testRPCFinalWinsCleanupPreservesFingerprintAndRejectsStaleReuse(t *testing.
 	if !secondOp.IsActive() {
 		t.Fatal("second operation was not active")
 	}
-	if err := rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort); err != nil {
+	if err := rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort); err != nil {
 		t.Fatalf("stale operation cleanup: %v", err)
 	}
 	if !secondOp.IsActive() || runtime.operations.ActiveCount() != 1 || physicalSends.Load() != 2 {
@@ -298,7 +297,7 @@ func testRPCQueuedStaleResponseCannotAffectSubsequentOperation(t *testing.T) {
 	if opA.Same(opB) || !opB.IsActive() {
 		t.Fatalf("operation B authority A=%d B=%d", opA.ID(), opB.ID())
 	}
-	if err := rpc.CancelAndEnd(callA, contentflow.CancelReasonOutputAbort); err != nil {
+	if err := rpc.CancelAndEnd(callA, protocolsession.CancelReasonOutputAbort); err != nil {
 		t.Fatalf("operation A cleanup after B admission: %v", err)
 	}
 	select {

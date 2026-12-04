@@ -82,6 +82,7 @@ func receiverAttachmentSettlement(
 ) (receiverAdmissionSettlement, error) {
 	identityMatches := admission.GrantOperationID == grant.OperationID &&
 		admission.Lane == (session.LaneIdentity{ID: grant.LaneID, Epoch: grant.LaneEpoch}) &&
+		admission.Lane.ID != 0 && admission.Lane.Epoch != 0 &&
 		!admission.GrantOperationID.IsZero()
 	noRejection := admission.Rejection == (protocolsession.LaneRejection{})
 	switch admission.Disposition {

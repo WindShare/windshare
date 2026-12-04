@@ -98,6 +98,14 @@ func (operation *receiverBoundSignalingOperation) recordAdapterFailure(cause err
 }
 
 func (operation *receiverBoundSignalingOperation) terminateExact() ReceiverSignalingTermination {
+	return operation.endExact(false)
+}
+
+func (operation *receiverBoundSignalingOperation) retireAdmittedExact() ReceiverSignalingTermination {
+	return operation.endExact(true)
+}
+
+func (operation *receiverBoundSignalingOperation) endExact(admitted bool) ReceiverSignalingTermination {
 	if operation == nil || operation.operation == nil {
 		return ReceiverSignalingTermination{}
 	}
@@ -106,14 +114,20 @@ func (operation *receiverBoundSignalingOperation) terminateExact() ReceiverSigna
 		operation.terminationRequested = true
 		operation.terminationMu.Unlock()
 
-		ctx, cancel := context.WithTimeout(context.Background(), failureDeliveryTimeout)
-		termination := operation.operation.Terminate(ctx)
-		cancel()
+		var termination ReceiverSignalingTermination
+		if admitted {
+			termination = operation.operation.RetireAdmitted()
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), failureDeliveryTimeout)
+			termination = operation.operation.Terminate(ctx)
+			cancel()
+		}
 
 		operation.terminationMu.Lock()
-		// Terminate is a join input, not replacement authority. Waiting for an
-		// already-running Receive before publication prevents scheduler order from
-		// hiding a stronger exact-operation consequence that Receive already proved.
+		// Terminate/RetireAdmitted is a join input, not replacement authority.
+		// Waiting for an already-running Receive before publication prevents
+		// scheduler order from hiding a stronger exact-operation consequence
+		// that Receive already proved.
 		operation.mergeTerminationLocked(termination)
 		operation.terminationCallDone = true
 		operation.publishTerminationLocked()
@@ -201,10 +215,21 @@ func (attempt *ReceiverAttempt) bindOperation(
 	return !shutdownRequested
 }
 
+func (attempt *ReceiverAttempt) beginAdmittedRetirement() bool {
+	attempt.signalingMu.Lock()
+	defer attempt.signalingMu.Unlock()
+	if attempt.shutdownRequested || attempt.ctx.Err() != nil {
+		return false
+	}
+	attempt.signalingAdmitted = true
+	return true
+}
+
 func (attempt *ReceiverAttempt) requestShutdown() {
 	attempt.signalingMu.Lock()
 	attempt.shutdownRequested = true
 	operation := attempt.operation
+	admitted := attempt.signalingAdmitted
 	if operation == nil && attempt.shutdownDecision.transitionOwner == "" {
 		attempt.shutdownDecision = receiverOperationDecision(
 			ReceiverTerminalLocal,
@@ -216,9 +241,19 @@ func (attempt *ReceiverAttempt) requestShutdown() {
 		attempt.cancel(context.Canceled)
 		return
 	}
-	termination := operation.terminateExact()
+	var termination ReceiverSignalingTermination
+	if admitted {
+		// Once admitted retirement has begun, Close joins the non-blocking
+		// RetireAdmitted instead of racing Terminate's synchronous cancellation.
+		termination = operation.retireAdmittedExact()
+	} else {
+		termination = operation.terminateExact()
+	}
 	if !termination.ownedBy(operation.binding) {
 		attempt.cancel(ErrProtocol)
+		return
+	}
+	if admitted {
 		return
 	}
 	switch termination.decision.transitionOwner {

@@ -345,7 +345,7 @@ func TestUnsettledCallerCancelDoesNotMigrateOrTerminateSession(t *testing.T) {
 	sendDone := make(chan error, 1)
 	go func() { sendDone <- outbound.SendFragment(sendContext, op, fragments[0]) }()
 	<-blockedChannel.started
-	cancelBody, _ := contentflow.EncodeCancelReason(contentflow.CancelReasonLaneRace)
+	cancelBody, _ := protocolsession.EncodeCancelReason(protocolsession.CancelReasonLaneRace)
 	cancelMessage, _ := protocolsession.NewMessage(protocolsession.MessageCancel, &operationID, cancelBody)
 	if disposition, err := runtime.inbound.RouteInbound(fallbackIdentity, cancelMessage); err != nil || disposition != protocolsession.OperationDeliver {
 		t.Fatalf("inbound cancel disposition=%d error=%v", disposition, err)

@@ -144,6 +144,15 @@ func (operation *loopbackSignalingOp) Receive(ctx context.Context) v2peer.Receiv
 	}
 }
 
+func (operation *loopbackSignalingOp) RetireAdmitted() v2peer.ReceiverSignalingTermination {
+	operation.once.Do(func() {
+		close(operation.closed)
+		operation.bridge.tracker.cancel(operation.op.ID())
+		_ = operation.bridge.handler.RetireSignaling(context.Background(), operation.op)
+	})
+	return v2peer.NewReceiverSignalingAdmittedTermination(operation.binding)
+}
+
 func (operation *loopbackSignalingOp) Terminate(ctx context.Context) v2peer.ReceiverSignalingTermination {
 	operation.once.Do(func() {
 		close(operation.closed)
@@ -286,6 +295,7 @@ func (noopReceiverLanes) AttachLane(
 ) (receiversession.LaneAdmissionResult, error) {
 	return receiversession.LaneAdmissionResult{}, errors.New("unused in negotiation test")
 }
+func (noopReceiverLanes) DetachLane(session.LaneIdentity) bool { return false }
 
 func TestSameEngineFullLoadTURNNegotiationCompletesWithoutDeadlock(t *testing.T) {
 	capacity := newTestCapacity(t)

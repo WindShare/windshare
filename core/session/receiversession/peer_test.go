@@ -72,10 +72,16 @@ func (inertSenderPeerHandler) Cancel(context.Context, protocolsession.Operation)
 	return nil
 }
 
+func (inertSenderPeerHandler) RetireSignaling(context.Context, protocolsession.Operation) error {
+	return nil
+}
+
 func (inertSenderPeerHandler) Run(ctx context.Context) error {
 	<-ctx.Done()
 	return ctx.Err()
 }
+
+func (inertSenderPeerHandler) Close() {}
 
 func inertSenderPeerFactory() sendersession.PeerHandlerFactory {
 	return sendersession.PeerHandlerFactoryFunc(func(sendersession.PeerSession) (sendersession.PeerHandler, error) {

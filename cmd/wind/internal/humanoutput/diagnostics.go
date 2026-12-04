@@ -84,9 +84,9 @@ func formatProtocolOperationFailure(record diagnostics.Record, symbols Symbols) 
 func formatReceiverTermination(record diagnostics.Record, symbols Symbols) (terminalcanvas.Line, bool) {
 	f := record.Payload()
 	disposition := f.Get("disposition").Text()
-	// Runtime shutdown is owned and reported by transfer settlement; keep -v
-	// free of peer-teardown noise when the share stops or the session recovers.
-	if disposition == "session_unavailable" {
+	// Runtime shutdown and clean post-admission retirement are not warnings;
+	// keep -v free of teardown noise during normal lifecycle transitions.
+	if disposition == "session_unavailable" || disposition == "admitted" {
 		return terminalcanvas.Line{}, false
 	}
 	prefix := "Peer connection attempt"
@@ -127,7 +127,7 @@ func isReceiverLocalStopProvenance(provenance string) bool {
 
 func receiverTerminationReason(f diagnostics.Value, provenance string) (string, bool, bool) {
 	switch provenance {
-	case "runtime_stopping":
+	case "runtime_stopping", "local_admitted":
 		return "", false, false
 	case "local_negotiation_timeout":
 		return "negotiation timed out.", true, true

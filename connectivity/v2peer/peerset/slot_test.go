@@ -33,7 +33,7 @@ func TestPhysicalPathReplacementPreservesSessionContinuationContract(t *testing.
 		started := make(chan admitted, 1)
 		path, err := owner.Open(t.Context(), PathConfig{
 			SessionID: protocolsession.ProtocolSessionID{1}, Demand: ContentDemand,
-			Budget: NewBudget(clock.Now()),
+			Budget: NewBudget(clock.Now()), Content: newTestLaneOwner(),
 			Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
 				body, err := v2signal.EncodeOffer(v2signal.Offer{Binding: binding, SDP: "v=0"})
 				if err != nil {
@@ -57,7 +57,7 @@ func TestPhysicalPathReplacementPreservesSessionContinuationContract(t *testing.
 				issuedThrough[peerBinding.PeerSlot] = peerBinding.AttemptSequence
 				started <- admitted{binding}
 				attempt := newAttempt()
-				close(attempt.ready)
+				attempt.admit()
 				return attempt, nil
 			},
 		})

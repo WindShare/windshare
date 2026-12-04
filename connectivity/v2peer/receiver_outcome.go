@@ -21,6 +21,7 @@ type ReceiverAttemptDisposition string
 
 const (
 	ReceiverDispositionFallbackAllowed    ReceiverAttemptDisposition = "fallback_allowed"
+	ReceiverDispositionAdmitted           ReceiverAttemptDisposition = "admitted"
 	ReceiverDispositionSessionUnavailable ReceiverAttemptDisposition = "session_unavailable"
 	ReceiverDispositionSessionUnsafe      ReceiverAttemptDisposition = "session_unsafe"
 )
@@ -30,6 +31,7 @@ type ReceiverTerminalProvenance string
 const (
 	ReceiverProvenanceUnbound                               ReceiverTerminalProvenance = "unbound"
 	ReceiverProvenanceLocalExplicitStop                     ReceiverTerminalProvenance = "local_explicit_stop"
+	ReceiverProvenanceLocalAdmitted                         ReceiverTerminalProvenance = "local_admitted"
 	ReceiverProvenanceLocalContextEnded                     ReceiverTerminalProvenance = "local_context_ended"
 	ReceiverProvenanceLocalNegotiationFailure               ReceiverTerminalProvenance = "local_negotiation_failure"
 	ReceiverProvenanceLocalNegotiationTimeout               ReceiverTerminalProvenance = "local_negotiation_timeout"
@@ -88,6 +90,15 @@ func receiverUnsafeConsequence(provenance ReceiverTerminalProvenance) receiverAt
 	}
 }
 
+func receiverAdmittedDecision() receiverAttemptDecision {
+	return receiverAttemptDecision{
+		transitionOwner:       ReceiverTerminalLocal,
+		transitionProvenance:  ReceiverProvenanceLocalAdmitted,
+		disposition:           ReceiverDispositionAdmitted,
+		consequenceProvenance: ReceiverProvenanceLocalAdmitted,
+	}
+}
+
 func receiverUnavailableDecision() receiverAttemptDecision {
 	return receiverAttemptDecision{
 		transitionOwner:       ReceiverTerminalRuntime,
@@ -102,6 +113,7 @@ func validReceiverBoundDecision(decision receiverAttemptDecision) bool {
 	case ReceiverTerminalLocal:
 		switch decision.transitionProvenance {
 		case ReceiverProvenanceLocalExplicitStop,
+			ReceiverProvenanceLocalAdmitted,
 			ReceiverProvenanceLocalContextEnded,
 			ReceiverProvenanceLocalNegotiationFailure,
 			ReceiverProvenanceLocalNegotiationTimeout,
@@ -150,6 +162,8 @@ func validReceiverBoundDecision(decision receiverAttemptDecision) bool {
 			ReceiverProvenanceRemoteControlMalformed:
 			return true
 		}
+	case ReceiverDispositionAdmitted:
+		return decision.consequenceProvenance == ReceiverProvenanceLocalAdmitted
 	case ReceiverDispositionSessionUnavailable:
 		return decision.consequenceProvenance == ReceiverProvenanceRuntimeStopping
 	case ReceiverDispositionSessionUnsafe:
@@ -197,6 +211,10 @@ func strongerReceiverDisposition(
 	case ReceiverDispositionSessionUnsafe:
 		return current != ReceiverDispositionSessionUnsafe
 	case ReceiverDispositionSessionUnavailable:
+		return current == "" ||
+			current == ReceiverDispositionFallbackAllowed ||
+			current == ReceiverDispositionAdmitted
+	case ReceiverDispositionAdmitted:
 		return current == "" || current == ReceiverDispositionFallbackAllowed
 	case ReceiverDispositionFallbackAllowed:
 		return current == ""
@@ -275,6 +293,10 @@ func (m receiverTerminalMetadata) ConsequenceProvenance() ReceiverTerminalProven
 }
 
 func (m receiverTerminalMetadata) DiagnosticsTruncated() bool { return m.diagnosticsTruncated }
+
+func (m receiverTerminalMetadata) Admitted() bool {
+	return m.Disposition() == ReceiverDispositionAdmitted
+}
 
 func (m receiverTerminalMetadata) RequiresSessionClose() bool {
 	return m.Disposition() == ReceiverDispositionSessionUnsafe

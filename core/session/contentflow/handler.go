@@ -123,7 +123,7 @@ func (h *SenderHandler) HandleMessage(
 		return ErrOperationIdentity
 	}
 	if kind == protocolsession.MessageCancel {
-		if _, err := DecodeCancelReason(message.Body()); err != nil {
+		if _, err := protocolsession.DecodeCancelReason(message.Body()); err != nil {
 			return err
 		}
 		if !op.IsCurrent() {

@@ -12,6 +12,7 @@ import (
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2signal"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
@@ -70,6 +71,11 @@ func (l *fakeReceiverLanes) RequestLane(ctx context.Context, _ uint32) (protocol
 func (l *fakeReceiverLanes) AttachLane(ctx context.Context, _ protocolsession.LaneGrant, _ protocolsession.FrameChannel, _ transferlanes.Route) (receiversession.LaneAdmissionResult, error) {
 	<-ctx.Done()
 	return receiversession.LaneAdmissionResult{}, ctx.Err()
+}
+func (*fakeReceiverLanes) LaneSet() *transferlanes.Set          { return nil }
+func (*fakeReceiverLanes) DetachLane(session.LaneIdentity) bool { return false }
+func (*fakeReceiverLanes) UsableLaneDone(session.LaneIdentity) (<-chan struct{}, bool) {
+	return nil, false
 }
 
 type blockingReceiverSignaling struct{}
@@ -165,7 +171,7 @@ func TestNativeMappingReservationFeedsFreshAttemptWithoutResettingUnitBudget(t *
 	native := newTestNative(t, nativepeer.Config{Monitor: networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond), Now: clock.Now, Reachability: reachability.New(reachability.Config{Now: clock.Now})})
 	defer native.Close(context.Background())
 	attempts := make(chan *fakeAttempt, 4)
-	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, Native: native, StopAfterWave: true, Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, Native: native, StopAfterWave: true, Content: newTestLaneOwner(), Start: func(context.Context, v2signal.Binding) (Attempt, error) {
 		a := newAttempt()
 		attempts <- a
 		return a, nil
@@ -188,7 +194,7 @@ func TestNativeMappingReservationFeedsFreshAttemptWithoutResettingUnitBudget(t *
 	}
 	timer.fire(clock.Now())
 	second := receive(t, attempts)
-	close(second.ready)
+	second.admit()
 	receive(t, path.Ready())
 	path.mu.Lock()
 	path.mappingPending = true

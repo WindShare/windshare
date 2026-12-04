@@ -5,7 +5,7 @@ import { snapshotOperationRequest } from '../../src/session/operation-diagnostic
 import { OperationRouter } from '../../src/session/operation-router'
 import { encodeBody, encodeMessage, MESSAGE_KIND } from '../../src/session/message'
 import { createProtocolSessionIdentity } from '../../src/session/identities'
-import { OPERATION_CANCEL_REASON } from '../../src/session/runtime-types'
+import { OPERATION_CANCEL_REASON, PeerSignalingRetired } from '../../src/session/runtime-types'
 import { projectProtocolTraceEvent } from '../../src/application/diagnostics/receive-trace'
 import type { ProtocolTraceEvent } from '../../src/session/diagnostics'
 import { id, openSent, runtimeFixture } from './v2-send-fixture'
@@ -125,6 +125,30 @@ describe('retired block-request diagnostics', () => {
         MESSAGE_KIND.requestBlocks, MESSAGE_KIND.cancel, MESSAGE_KIND.listChildren,
       ])
       expect(sent[1]!.message.body).toEqual(encodeBody([OPERATION_CANCEL_REASON.laneRace]))
+      for (const event of events) expect(() => JSON.stringify(projectProtocolTraceEvent(event))).not.toThrow()
+    } finally { await runtime.close() }
+  })
+
+  it('encodes and traces admitted peer_offer signaling retirement reason', async () => {
+    const { runtime, channel, events } = runtimeFixture()
+    try {
+      channel.unblock()
+      const offerBody = encodeBody([5, id(4), id(5), 1n, 0, 0, 'v=0\r\n', null])
+      const peerOffer = await runtime.beginOperation(MESSAGE_KIND.peerOffer, offerBody)
+      await runtime.cancelOperation(peerOffer, {
+        protocolReason: OPERATION_CANCEL_REASON.admitted,
+        cause: new PeerSignalingRetired(),
+      })
+      const sent = await openSent(channel)
+      expect(sent.map(item => item.message.kind)).toEqual([
+        MESSAGE_KIND.peerOffer, MESSAGE_KIND.cancel,
+      ])
+      expect(sent[1]!.message.body).toEqual(encodeBody([OPERATION_CANCEL_REASON.admitted]))
+      expect(events).toContainEqual(expect.objectContaining({
+        transition: 'cancelled',
+        requestKind: 'peer_offer',
+        cancellationReason: 'admitted',
+      }))
       for (const event of events) expect(() => JSON.stringify(projectProtocolTraceEvent(event))).not.toThrow()
     } finally { await runtime.close() }
   })

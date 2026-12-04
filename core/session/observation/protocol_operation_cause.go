@@ -18,6 +18,7 @@ const (
 	ProtocolOperationCauseProtocolFailure
 	ProtocolOperationCauseSuperseded
 	ProtocolOperationCauseReplayWindow
+	ProtocolOperationCauseAdmitted
 )
 
 // IsLifecycle identifies causes that alone cannot establish an operation fault.
@@ -25,7 +26,8 @@ const (
 // A normal end still requires the terminal owner's evidence.
 func (cause ProtocolOperationCause) IsLifecycle() bool {
 	return cause == ProtocolOperationCauseNone || cause == ProtocolOperationCauseCanceled ||
-		cause == ProtocolOperationCauseOperationClosed || cause == ProtocolOperationCauseSuperseded
+		cause == ProtocolOperationCauseOperationClosed || cause == ProtocolOperationCauseSuperseded ||
+		cause == ProtocolOperationCauseAdmitted
 }
 
 // Merge prefers failure evidence over lifecycle causes so cancellation cannot
@@ -61,6 +63,8 @@ func (value ProtocolOperationCause) DiagnosticName() string {
 		return "superseded"
 	case ProtocolOperationCauseReplayWindow:
 		return "replay_window"
+	case ProtocolOperationCauseAdmitted:
+		return "admitted"
 	default:
 		return "unknown_" + strconv.FormatUint(uint64(value), 10)
 	}

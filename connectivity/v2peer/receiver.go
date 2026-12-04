@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/turnsession"
@@ -60,6 +61,7 @@ type ReceiverLaneSession interface {
 		protocolsession.FrameChannel,
 		transferlanes.Route,
 	) (receiversession.LaneAdmissionResult, error)
+	DetachLane(session.LaneIdentity) bool
 }
 
 const (
@@ -217,7 +219,6 @@ type ReceiverAttempt struct {
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
 	done    chan struct{}
-	ready   chan struct{}
 	inboxMu sync.Mutex
 	closed  bool
 
@@ -228,11 +229,33 @@ type ReceiverAttempt struct {
 
 	signalingMu       sync.Mutex
 	operation         *receiverBoundSignalingOperation
+	signalingAdmitted bool
 	shutdownRequested bool
 	shutdownDecision  receiverAttemptDecision
 	phases            *peerPhaseLifecycle
 	phaseContext      context.Context
 	transport         *ownedPeerDataChannel
+	callbackSink      *receiverCallbackSink
+}
+
+var errUnexpectedSenderDataChannel = errors.New("sender created an unauthorized peer DataChannel")
+
+// receiverCallbackSink decouples long-lived PeerConnection callbacks from the
+// negotiation attempt so exiting after admission releases ReceiverAttempt memory.
+type receiverCallbackSink struct {
+	attempt atomic.Pointer[ReceiverAttempt]
+}
+
+func (sink *receiverCallbackSink) push(event receiverEvent) {
+	if attempt := sink.attempt.Load(); attempt != nil {
+		attempt.push(event)
+	}
+}
+
+func (sink *receiverCallbackSink) detach() {
+	if sink != nil {
+		sink.attempt.Store(nil)
+	}
 }
 
 // Start borrows a session-owned slot; the caller retains it until the attempt
@@ -331,13 +354,15 @@ func (factory *ReceiverFactory) startBinding(parent context.Context, signaling R
 		return fail(errors.Join(errChannelAdmission, err), peer, raw)
 	}
 	transport := newOwnedPeerDataChannel(peer, channel)
+	sink := &receiverCallbackSink{}
 	attempt := &ReceiverAttempt{
 		factory: factory, signaling: signaling, lanes: lanes, peer: peer, turnGrantID: grantID, releaseTURN: release,
 		channel: transport, transport: transport, binding: binding,
 		events: make(chan receiverEvent, factory.maxCandidates*2+attemptEventReserve),
-		ctx:    ctx, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{}),
-		phases: phases, phaseContext: phaseContext,
+		ctx:    ctx, cancel: cancel, done: make(chan struct{}),
+		phases: phases, phaseContext: phaseContext, callbackSink: sink,
 	}
+	sink.attempt.Store(attempt)
 	attempt.registerCallbacks()
 	go attempt.run()
 	return attempt, nil
@@ -375,9 +400,11 @@ func readReceiverSignalID[T ~[v2signal.IdentityBytes]byte](source io.Reader) (T,
 	return T{}, ErrConfig
 }
 
-func (attempt *ReceiverAttempt) Ready() <-chan struct{} { return attempt.ready }
-func (attempt *ReceiverAttempt) Done() <-chan struct{}  { return attempt.done }
+// Done closes once negotiation, admission, non-blocking signaling retirement,
+// and any failed-admission lane rollback have settled into a final Outcome.
+func (attempt *ReceiverAttempt) Done() <-chan struct{} { return attempt.done }
 
+// Lane returns the admitted lane identity iff the attempt settled as Admitted.
 func (attempt *ReceiverAttempt) Lane() (session.LaneIdentity, bool) {
 	if attempt == nil {
 		return session.LaneIdentity{}, false
@@ -416,6 +443,10 @@ func (attempt *ReceiverAttempt) Outcome() ReceiverAttemptOutcome {
 	return attempt.outcome
 }
 
+// Close stops an unsettled attempt and waits for Done. If admitted retirement
+// has already committed (whether racing Close or after Done), Close joins
+// non-blocking signaling retirement and never detaches an admitted Lane;
+// callers abandoning the link must check Lane after Close and call DetachLane.
 func (attempt *ReceiverAttempt) Close() error {
 	if attempt == nil {
 		return nil
@@ -453,15 +484,18 @@ type receiverEvent struct {
 func (attempt *ReceiverAttempt) registerCallbacks() {
 	observePeerICE(attempt.peer, attempt.phases)
 	accept := candidateAdmission(attempt.peer, attempt.factory.maxCandidates)
+	sink := attempt.callbackSink
+	binding := attempt.binding
+	transport := attempt.channel
 	attempt.peer.OnICECandidate(func(candidate *pion.ICECandidate) {
 		if !accept(candidate) {
 			return
 		}
 		value := candidate.ToJSON()
-		attempt.push(receiverEvent{
+		sink.push(receiverEvent{
 			kind: receiverLocalCandidate,
 			candidate: v2signal.Candidate{
-				Binding: attempt.binding, Candidate: value.Candidate,
+				Binding: binding, Candidate: value.Candidate,
 				SDPMid: value.SDPMid, SDPMLineIndex: value.SDPMLineIndex,
 				UsernameFragment: value.UsernameFragment,
 			},
@@ -469,8 +503,8 @@ func (attempt *ReceiverAttempt) registerCallbacks() {
 	})
 	attempt.peer.OnConnectionStateChange(func(state pion.PeerConnectionState) {
 		if state == pion.PeerConnectionStateFailed {
-			attempt.channel.Fail(errPeerConnectionFailed)
-			attempt.push(receiverEvent{
+			transport.Fail(errPeerConnectionFailed)
+			sink.push(receiverEvent{
 				kind: receiverConnectionFailed, err: errPeerConnectionFailed,
 			})
 		}
@@ -479,9 +513,14 @@ func (attempt *ReceiverAttempt) registerCallbacks() {
 		if channel != nil {
 			_ = channel.Close()
 		}
-		attempt.push(receiverEvent{
+		// Fail the admitted transport directly so an unauthorized extra DataChannel
+		// still tears down the lane after this negotiation attempt has exited.
+		// Wrap ErrPeerProtocol so webrtc_lifecycle classifies the violation as
+		// peer_protocol rather than a generic transport error.
+		transport.Fail(errors.Join(transportwebrtc.ErrPeerProtocol, errChannelAdmission, errUnexpectedSenderDataChannel))
+		sink.push(receiverEvent{
 			kind: receiverUnexpectedDataChannel,
-			err:  errors.New("sender created an unauthorized peer DataChannel"),
+			err:  errUnexpectedSenderDataChannel,
 		})
 	})
 }
@@ -564,6 +603,23 @@ func (attempt *ReceiverAttempt) run() {
 	diagnosticsTruncated := terminalDiagnosticsTruncated || !classified.complete
 	retainedCause := classified.retained
 	cause := receiverClassifiedCause(classified)
+	classes := classified.classes
+	if decision.disposition == ReceiverDispositionAdmitted {
+		// Post-admission signaling retirement residue cannot revoke or fail an
+		// already-installed lane; preserve observability via the diagnostic counter.
+		if retainedCause != nil || diagnosticsTruncated {
+			if attempt.factory != nil {
+				attempt.factory.diagnostics.report(
+					PeerDiagnosticReceiverTermination,
+					PeerDiagnosticCleanupResidue,
+				)
+			}
+		}
+		retainedCause = nil
+		cause = nil
+		classes = nil
+		diagnosticsTruncated = false
+	}
 	attempt.cancel(cause)
 	outcome := newReceiverAttemptOutcome(
 		operationID,
@@ -572,10 +628,19 @@ func (attempt *ReceiverAttempt) run() {
 		cause,
 		retainedCause,
 		classified.benign,
-		classified.classes,
+		classes,
 		diagnosticsTruncated,
 	)
+	var admittedLane session.LaneIdentity
+	if outcome.Admitted() {
+		admittedLane = executionResult.installedLane
+	} else if executionResult.installedLane.ID != 0 {
+		// Roll back an installed lane when a raced session-terminal fault or
+		// cancellation prevents publishing an admitted outcome.
+		attempt.lanes.DetachLane(executionResult.installedLane)
+	}
 	attempt.resultMu.Lock()
+	attempt.lane = admittedLane
 	attempt.result = outcome.RetainedCause()
 	attempt.outcome = outcome
 	attempt.resultMu.Unlock()
@@ -608,6 +673,7 @@ func cloneReceiverTerminationTrace(trace ReceiverTerminationTrace) ReceiverTermi
 }
 
 func (attempt *ReceiverAttempt) closeInbox() {
+	attempt.callbackSink.detach()
 	attempt.inboxMu.Lock()
 	defer attempt.inboxMu.Unlock()
 	if attempt.closed {
@@ -618,6 +684,7 @@ func (attempt *ReceiverAttempt) closeInbox() {
 		select {
 		case <-attempt.events:
 		default:
+			attempt.events = nil
 			return
 		}
 	}

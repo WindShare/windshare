@@ -133,11 +133,15 @@ func TestReceiverTURNPermitEndsAtAuthenticatedAttachment(t *testing.T) {
 		give := receiveTest(t, last)
 		defer give()
 		for _, h := range pending {
+			receiveTest(t, h.attempt.Done())
+			if !h.attempt.Outcome().Admitted() {
+				t.Fatalf("installed attempt outcome = %+v, want admitted", h.attempt.Outcome())
+			}
 			select {
-			case <-h.attempt.Done():
-				t.Fatal("reusing all four permits ended an installed lane's signaling")
 			case <-h.channel.Done():
 				t.Fatal("reusing all four permits closed an installed channel")
+			case <-h.peer.closed:
+				t.Fatal("reusing all four permits closed an installed PeerConnection")
 			default:
 			}
 		}

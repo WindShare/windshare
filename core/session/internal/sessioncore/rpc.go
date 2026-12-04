@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/contentflow"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/session/requestlane"
@@ -235,7 +234,7 @@ func (client *Requests) BeginCall(
 		call.setRequestReplay(message)
 		return nil
 	}
-	cleanupErr := client.admitCancellation(call, contentflow.CancelReasonTimeout)
+	cleanupErr := client.admitCancellation(call, protocolsession.CancelReasonTimeout)
 	call.RecordTraceFailure(err)
 	call.RecordTraceCleanup(cleanupErr)
 	runtimeClosed := client.runtime.Stopping()
@@ -457,7 +456,7 @@ func (client *Requests) AwaitCall(
 			if !cancelOnContext {
 				return protocolsession.Message{}, ctx.Err()
 			}
-			cleanupErr := client.admitCancellation(call, contentflow.CancelReasonTimeout)
+			cleanupErr := client.admitCancellation(call, protocolsession.CancelReasonTimeout)
 			call.RecordTraceCleanup(cleanupErr)
 			return protocolsession.Message{}, errors.Join(ctx.Err(), cleanupErr)
 		case <-client.runtime.Done():
@@ -545,7 +544,7 @@ func (client *Requests) Close() {
 	}
 }
 
-func (client *Requests) CancelAndEnd(call *Call, reason contentflow.CancelReason) error {
+func (client *Requests) CancelAndEnd(call *Call, reason protocolsession.CancelReason) error {
 	if call == nil {
 		return nil
 	}
@@ -557,7 +556,7 @@ func (client *Requests) CancelAndEnd(call *Call, reason contentflow.CancelReason
 
 func (client *Requests) admitCancellation(
 	call *Call,
-	reason contentflow.CancelReason,
+	reason protocolsession.CancelReason,
 ) error {
 	if client == nil || client.runtime == nil {
 		return session.ErrRuntimeClosed
@@ -573,7 +572,7 @@ func (client *Requests) admitCancellation(
 	if !transitioned {
 		return reconcileErr
 	}
-	body, err := contentflow.EncodeCancelReason(reason)
+	body, err := protocolsession.EncodeCancelReason(reason)
 	if err != nil {
 		return errors.Join(err, reconcileErr)
 	}

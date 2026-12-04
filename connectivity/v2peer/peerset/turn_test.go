@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	diag "github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session"
@@ -88,17 +89,56 @@ func (r *turnTestRuntime) RetireLaneIfCovered(id session.LaneIdentity, successor
 
 type testTURNAttempt struct {
 	*fakeAttempt
-	binding    v2signal.Binding
-	grant      p.TURNGrant
-	lane       session.LaneIdentity
-	beforeLane func()
+	binding      v2signal.Binding
+	grant        p.TURNGrant
+	lane         session.LaneIdentity
+	forceLane    bool
+	beforeLane   func()
+	outcomeMu    sync.Mutex
+	outcome      v2peer.ReceiverAttemptOutcome
+	closeOutcome v2peer.ReceiverAttemptOutcome
+}
+
+func (a *testTURNAttempt) admit() {
+	a.once.Do(func() {
+		a.outcomeMu.Lock()
+		a.outcome = cachedAdmittedOutcome
+		a.outcomeMu.Unlock()
+		a.admitted.Store(true)
+		close(a.done)
+	})
 }
 
 func (a *testTURNAttempt) Lane() (session.LaneIdentity, bool) {
 	if a.beforeLane != nil {
 		a.beforeLane()
 	}
-	return a.lane, signalled(a.ready)
+	if a.forceLane {
+		return a.lane, a.lane.ID != 0
+	}
+	return a.lane, a.admitted.Load()
+}
+
+func (a *testTURNAttempt) Outcome() v2peer.ReceiverAttemptOutcome {
+	a.outcomeMu.Lock()
+	defer a.outcomeMu.Unlock()
+	return a.outcome
+}
+
+func (a *testTURNAttempt) Close() error {
+	a.once.Do(func() {
+		a.outcomeMu.Lock()
+		a.outcome = a.closeOutcome
+		a.outcomeMu.Unlock()
+		close(a.done)
+	})
+	return nil
+}
+
+func (a *testTURNAttempt) setCloseOutcome(outcome v2peer.ReceiverAttemptOutcome) {
+	a.outcomeMu.Lock()
+	a.closeOutcome = outcome
+	a.outcomeMu.Unlock()
 }
 
 type turnFixture struct {
@@ -140,7 +180,7 @@ func (f *turnFixture) start(refresh bool) *testTURNAttempt {
 }
 func (f *turnFixture) admit(a *testTURNAttempt) {
 	f.runtime.attach(a.lane)
-	close(a.ready)
+	a.admit()
 	synctest.Wait()
 }
 func (f *turnFixture) step(elapsed time.Duration, demand lanes.SchedulingDemand, failed ...lanes.Identity) {
@@ -467,6 +507,128 @@ func TestStalledLastTURNChannelDetachesWhenRecoveryBlocked(t *testing.T) {
 			}
 			if _, exists := f.manager.services["home"]; exists {
 				t.Fatal("disabled TURN left uncovered stalled service active")
+			}
+		})
+	})
+}
+
+func newTURNUnsafeFixture(t *testing.T) (*turnFixture, *diag.Stream) {
+	t.Helper()
+	f := newTURNFixture(t)
+	f.manager.owner.cancel = f.cancel
+	stream, err := diag.NewStream(8, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.manager.trace.Sink = stream.Sink()
+	return f, stream
+}
+
+func assertTURNSessionUnsafeAborted(t *testing.T, f *turnFixture, stream *diag.Stream) {
+	t.Helper()
+	if f.manager.owner.ctx.Err() == nil {
+		t.Fatal("session ctx remained active after SessionUnsafe TURN outcome")
+	}
+	result := f.manager.owner.Result()
+	outcome, hasOutcome := result.AttemptOutcome()
+	if result.Scope != p.PeerFailureSessionTerminal || !hasOutcome || !outcome.RequiresSessionClose() {
+		t.Fatalf("session result = %+v outcome = %+v (has=%v), want SessionUnsafe", result, outcome, hasOutcome)
+	}
+	stream.Close()
+	var sawClosed bool
+	for record := range stream.Records() {
+		if record.Name() == "turn_path_closed" {
+			sawClosed = true
+			if got := record.Payload().Get("reason").Text(); got != turnReasonSessionUnsafe {
+				t.Fatalf("turn_path_closed reason = %q, want %q", got, turnReasonSessionUnsafe)
+			}
+		}
+	}
+	if !sawClosed {
+		t.Fatal("missing turn_path_closed trace record")
+	}
+}
+
+func TestTURNLegExitPathsSurfaceRacedSessionUnsafe(t *testing.T) {
+	unsafeOutcome := runStubReceiverAttemptOutcome(t, true)
+	if !unsafeOutcome.RequiresSessionClose() {
+		t.Fatalf("stub unsafe outcome = %+v, want RequiresSessionClose", unsafeOutcome)
+	}
+
+	t.Run("single leg retirement during negotiation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f, stream := newTURNUnsafeFixture(t)
+			leg := f.start(false)
+			leg.setCloseOutcome(unsafeOutcome)
+			// Retire only this leg (as in credential refresh or stall replacement) while the session ctx stays alive.
+			f.manager.services["home"].current.retire()
+			assertTURNSessionUnsafeAborted(t, f, stream)
+		})
+	})
+
+	t.Run("attempt settles SessionUnsafe directly", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f, stream := newTURNUnsafeFixture(t)
+			leg := f.start(false)
+			leg.setCloseOutcome(unsafeOutcome)
+			_ = leg.Close()
+			current := f.manager.services["home"].current
+			<-current.done
+			if signalled(current.ready) {
+				t.Fatal("SessionUnsafe TURN leg published ready signal")
+			}
+			assertTURNSessionUnsafeAborted(t, f, stream)
+		})
+	})
+}
+
+func TestTURNLegSessionUnavailableDoesNotPublishReadyOrLaneLost(t *testing.T) {
+	unavailableOutcome := cachedUnavailableOutcome
+	if unavailableOutcome.Disposition() != v2peer.ReceiverDispositionSessionUnavailable {
+		t.Fatalf("stub unavailable outcome = %+v, want SessionUnavailable", unavailableOutcome)
+	}
+
+	t.Run("non-admitted outcome with lingering lane never publishes ready", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f, stream := newTURNUnsafeFixture(t)
+			leg := f.start(false)
+			f.runtime.attach(leg.lane)
+			// Even if a custom Attempt stub exposes a lane despite a SessionUnavailable
+			// outcome, turnLeg must reject it via outcome.Admitted(), detach the lane,
+			// and never emit turn_path_admitted or lane_lost.
+			leg.forceLane = true
+			leg.setCloseOutcome(unavailableOutcome)
+			_ = leg.Close()
+
+			current := f.manager.services["home"].current
+			<-current.done
+			if signalled(current.ready) {
+				t.Fatal("SessionUnavailable TURN leg published ready signal")
+			}
+			f.runtime.mu.Lock()
+			_, stillAttached := f.runtime.lanes[leg.lane]
+			f.runtime.mu.Unlock()
+			if stillAttached {
+				t.Fatal("SessionUnavailable TURN lane remained attached")
+			}
+			if f.manager.owner.ctx.Err() != nil {
+				t.Fatal("SessionUnavailable unexpectedly aborted owner session as SessionUnsafe")
+			}
+			stream.Close()
+			var sawClosed bool
+			for record := range stream.Records() {
+				if record.Name() == "turn_path_admitted" {
+					t.Fatal("SessionUnavailable TURN leg emitted turn_path_admitted")
+				}
+				if record.Name() == "turn_path_closed" {
+					sawClosed = true
+					if got := record.Payload().Get("reason").Text(); got != turnReasonSessionUnavailable {
+						t.Fatalf("turn_path_closed reason = %q, want %q", got, turnReasonSessionUnavailable)
+					}
+				}
+			}
+			if !sawClosed {
+				t.Fatal("missing turn_path_closed trace record")
 			}
 		})
 	})

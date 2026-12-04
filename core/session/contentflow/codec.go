@@ -142,30 +142,6 @@ func DecodeLeaseRequest(encoded []byte) (content.LeaseID, error) {
 	return lease, nil
 }
 
-func EncodeCancelReason(reason CancelReason) ([]byte, error) {
-	if reason < CancelReasonUser || reason > CancelReasonLaneRace {
-		return nil, ErrInvalidCancelRequest
-	}
-	return bodyEncMode.Marshal([]any{uint64(reason)})
-}
-
-func DecodeCancelReason(encoded []byte) (CancelReason, error) {
-	var fields []cbor.RawMessage
-	if err := bodyDecMode.Unmarshal(encoded, &fields); err != nil || len(fields) != 1 {
-		return 0, ErrInvalidCancelRequest
-	}
-	raw, err := decodeUint(fields[0])
-	if err != nil || raw < uint64(CancelReasonUser) || raw > uint64(CancelReasonLaneRace) {
-		return 0, ErrInvalidCancelRequest
-	}
-	reason := CancelReason(raw)
-	canonical, _ := EncodeCancelReason(reason)
-	if !bytes.Equal(canonical, encoded) {
-		return 0, ErrNonCanonicalBody
-	}
-	return reason, nil
-}
-
 func EncodeOpenResults(results OpenResults) ([]byte, error) {
 	validated, err := NewOpenResults(results.Items())
 	if err != nil {

@@ -9,7 +9,6 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/session/catalogflow"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/internal/sessioncore"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -123,14 +122,22 @@ func (handler *countingCancelHandler) HandleMessage(context.Context, protocolses
 	return nil
 }
 
-type countingPeerCancelHandler struct{ cancels atomic.Int32 }
+type countingPeerCancelHandler struct {
+	cancels atomic.Int32
+	retires atomic.Int32
+}
 
 func (*countingPeerCancelHandler) HandleMessage(context.Context, protocolsession.Operation, protocolsession.Message) error {
 	return nil
 }
 
-func (handler *countingPeerCancelHandler) Cancel(context.Context, protocolsession.Operation) error {
+func (handler *countingPeerCancelHandler) Cancel(_ context.Context, _ protocolsession.Operation) error {
 	handler.cancels.Add(1)
+	return nil
+}
+
+func (handler *countingPeerCancelHandler) RetireSignaling(_ context.Context, _ protocolsession.Operation) error {
+	handler.retires.Add(1)
 	return nil
 }
 
@@ -139,13 +146,15 @@ func (*countingPeerCancelHandler) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
+func (*countingPeerCancelHandler) Close() {}
+
 func TestCancelMuxRoutesStormToOnlyTheExactOperationOwner(t *testing.T) {
 	catalog := &countingCancelHandler{}
 	contentHandler := &countingCancelHandler{}
 	peer := &countingPeerCancelHandler{}
 	mux := cancelMux{catalog: catalog, content: contentHandler, peer: peer}
 	state := newStubOperationState()
-	cancelBody, _ := contentflow.EncodeCancelReason(contentflow.CancelReasonSuperseded)
+	cancelBody, _ := protocolsession.EncodeCancelReason(protocolsession.CancelReasonSuperseded)
 	routeCancel := func(seed byte, requestKind protocolsession.MessageKind) {
 		operationID := protocolsession.OperationID(seed)
 		op := state.admit(operationID, requestKind)
@@ -168,6 +177,24 @@ func TestCancelMuxRoutesStormToOnlyTheExactOperationOwner(t *testing.T) {
 	if contentHandler.calls.Load() != 64 || catalog.calls.Load() != 1 || peer.cancels.Load() != 1 {
 		t.Fatalf("cross-domain cancel routing content=%d catalog=%d peer=%d",
 			contentHandler.calls.Load(), catalog.calls.Load(), peer.cancels.Load())
+	}
+	if peer.retires.Load() != 0 {
+		t.Fatalf("superseded cancel routed to RetireSignaling: retires=%d", peer.retires.Load())
+	}
+	admittedBody, err := protocolsession.EncodeCancelReason(protocolsession.CancelReasonAdmitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admittedID := protocolsession.OperationID(68)
+	admittedOp := state.admit(admittedID, protocolsession.MessagePeerOffer)
+	state.cancel(admittedOp.ID())
+	admittedCancel := operationMessageForTest(t, protocolsession.MessageCancel, admittedID, admittedBody)
+	if err := mux.HandleMessage(context.Background(), admittedOp, admittedCancel); err != nil {
+		t.Fatal(err)
+	}
+	if peer.cancels.Load() != 1 || peer.retires.Load() != 1 {
+		t.Fatalf("admitted cancel routing cancels=%d retires=%d, want 1 1",
+			peer.cancels.Load(), peer.retires.Load())
 	}
 }
 

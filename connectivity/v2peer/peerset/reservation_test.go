@@ -41,7 +41,7 @@ func TestAttemptCapCancelsSynchronousProviderStartup(t *testing.T) {
 	clock := newClock()
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	entered := make(chan struct{}, 2)
-	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, StopAfterWave: true, Start: func(ctx context.Context, _ v2signal.Binding) (Attempt, error) {
+	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, StopAfterWave: true, Content: newTestLaneOwner(), Start: func(ctx context.Context, _ v2signal.Binding) (Attempt, error) {
 		entered <- struct{}{}
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -72,7 +72,7 @@ func TestMappingRetryUsesRemainingWaveForNativeChecking(t *testing.T) {
 	clock := newClock()
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	attempts := make(chan *fakeAttempt, 3)
-	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, StopAfterWave: true, Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, StopAfterWave: true, Content: newTestLaneOwner(), Start: func(context.Context, v2signal.Binding) (Attempt, error) {
 		a := newAttempt()
 		attempts <- a
 		return a, nil

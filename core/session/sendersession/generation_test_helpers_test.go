@@ -4,7 +4,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
@@ -85,7 +84,7 @@ func operationMessageForTest(
 
 func validCancelBody(t *testing.T) []byte {
 	t.Helper()
-	body, err := contentflow.EncodeCancelReason(contentflow.CancelReasonOutputAbort)
+	body, err := protocolsession.EncodeCancelReason(protocolsession.CancelReasonOutputAbort)
 	if err != nil {
 		t.Fatal(err)
 	}

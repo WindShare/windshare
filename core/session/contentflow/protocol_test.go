@@ -101,34 +101,6 @@ func TestAssemblerEnforcesFrozenOperationBudgetIndependentlyOfSessionBudget(t *t
 	}
 }
 
-func TestCancelReasonCodecFreezesTheReceiverIntentDomain(t *testing.T) {
-	for reason := CancelReasonUser; reason <= CancelReasonLaneRace; reason++ {
-		encoded, err := EncodeCancelReason(reason)
-		if err != nil {
-			t.Fatal(err)
-		}
-		decoded, err := DecodeCancelReason(encoded)
-		if err != nil || decoded != reason {
-			t.Fatalf("reason %d decoded=%d err=%v", reason, decoded, err)
-		}
-	}
-	for _, reason := range []CancelReason{0, CancelReasonLaneRace + 1} {
-		if _, err := EncodeCancelReason(reason); !errors.Is(err, ErrInvalidCancelRequest) {
-			t.Fatalf("invalid reason %d encode error=%v", reason, err)
-		}
-	}
-	for _, encoded := range [][]byte{
-		{0x80},
-		{0x81, 0x00},
-		{0x81, 0x06},
-		{0x81, 0x18, 0x01},
-	} {
-		if _, err := DecodeCancelReason(encoded); err == nil {
-			t.Fatalf("invalid cancel body %x accepted", encoded)
-		}
-	}
-}
-
 func TestFragmentRoundTripOutOfOrderDuplicateAndLate(t *testing.T) {
 	operation := protocolsession.OperationID(4)
 	object := make([]byte, MaxFragmentPayloadBytes*2+17)

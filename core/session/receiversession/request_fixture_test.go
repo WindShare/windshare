@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/internal/sessioncore"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -88,7 +87,7 @@ func (client *trackedRequestClient) End(call *sessioncore.Call) {
 	client.Requests.End(call)
 	client.forget(call)
 }
-func (client *trackedRequestClient) CancelAndEnd(call *sessioncore.Call, reason contentflow.CancelReason) error {
+func (client *trackedRequestClient) CancelAndEnd(call *sessioncore.Call, reason protocolsession.CancelReason) error {
 	if client.cancelGate != nil {
 		<-client.cancelGate
 	}

@@ -58,8 +58,9 @@ func TestRepeatedMappingAndRemoteNetworkNoticesSpendOnlyCurrentWave(t *testing.T
 func TestExpiredPrewarmDormantOwnerTakesContentWithoutAnotherSpeculativeAttempt(t *testing.T) {
 	clock := newClock()
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
+	lanes := newTestLaneOwner()
 	attempts := make(chan *fakeAttempt, 3)
-	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Content: lanes, Start: func(context.Context, v2signal.Binding) (Attempt, error) {
 		a := newAttempt()
 		attempts <- a
 		return a, nil
@@ -70,12 +71,17 @@ func TestExpiredPrewarmDormantOwnerTakesContentWithoutAnotherSpeculativeAttempt(
 	defer path.Close()
 	first := receive(t, attempts)
 	nextTimer(t, clock, DefaultAttemptBudget)
-	close(first.ready)
+	first.admit()
 	receive(t, path.Ready())
+	lane, ok := path.Lane()
+	if !ok {
+		t.Fatal("prewarm lane unavailable")
+	}
+	laneDone, _ := lanes.UsableLaneDone(lane)
 	retention := nextTimer(t, clock, PrewarmRetention)
 	clock.advance(PrewarmRetention)
 	retention.fire(clock.Now())
-	receive(t, first.Done())
+	receive(t, laneDone)
 	select {
 	case <-attempts:
 		t.Fatal("browse retried")

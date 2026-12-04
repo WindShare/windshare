@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/internal/sessioncore"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -22,7 +21,7 @@ type requestClient interface {
 	Await(context.Context, *sessioncore.Call) (protocolsession.Message, error)
 	AwaitPeer(context.Context, *sessioncore.Call) (protocolsession.Message, error)
 	AwaitCall(context.Context, *sessioncore.Call, bool) (protocolsession.Message, error)
-	CancelAndEnd(*sessioncore.Call, contentflow.CancelReason) error
+	CancelAndEnd(*sessioncore.Call, protocolsession.CancelReason) error
 	End(*sessioncore.Call)
 	SendContinuation(context.Context, *sessioncore.Call, protocolsession.MessageKind, []byte) (protocolsession.OperationDisposition, error)
 }

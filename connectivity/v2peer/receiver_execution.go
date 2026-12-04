@@ -10,6 +10,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/v2peer/internal/candidatewriter"
 	"github.com/windshare/windshare/connectivity/v2signal"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
@@ -20,6 +21,7 @@ type receiverExecutionResult struct {
 	workflowContextCanceled bool
 	termination             ReceiverSignalingTermination
 	teardown                peerTransportTeardown
+	installedLane           session.LaneIdentity
 	localGeneration         uint64
 }
 
@@ -74,16 +76,23 @@ func (attempt *ReceiverAttempt) execute() receiverExecutionResult {
 	if execution.operation == nil && attempt.ctx.Err() != nil {
 		completionDecision = attempt.preOperationCompletionDecision(context.Cause(attempt.ctx))
 	}
-	workflow, workflowContextCanceled = receiverWorkflowCompletion(
-		workflow,
-		attempt.ctx,
-		completionDecision,
-	)
-	termination, teardown := execution.close(workflow.cause)
-	workflow.cause = joinReceiverResiduals([]error{workflow.cause, teardown.cause()})
+	retireAdmitted := execution.installedLane.ID != 0 &&
+		workflow.decision.disposition == ReceiverDispositionAdmitted
+	if !retireAdmitted {
+		workflow, workflowContextCanceled = receiverWorkflowCompletion(
+			workflow,
+			attempt.ctx,
+			completionDecision,
+		)
+	}
+	termination, teardown := execution.close(workflow.cause, retireAdmitted)
+	if execution.installedLane.ID == 0 {
+		workflow.cause = joinReceiverResiduals([]error{workflow.cause, teardown.cause()})
+	}
 	return receiverExecutionResult{
 		workflow: workflow, workflowContextCanceled: workflowContextCanceled,
 		termination: termination, teardown: teardown,
+		installedLane:   execution.installedLane,
 		localGeneration: execution.binding.localGeneration,
 	}
 }
@@ -117,6 +126,7 @@ type receiverExecution struct {
 	operation              *receiverBoundSignalingOperation
 	binding                ReceiverSignalingOperationBinding
 	children               sync.WaitGroup
+	cancelReceive          context.CancelFunc
 	attachmentMu           sync.Mutex
 	attachmentResult       receiverEvent
 	attachmentDone         chan struct{}
@@ -125,6 +135,7 @@ type receiverExecution struct {
 	answerSeen             bool
 	channelOpened          bool
 	attachStarted          bool
+	installedLane          session.LaneIdentity
 	localCandidatesStopped bool
 	candidateWriter        *candidatewriter.Writer
 	remoteCandidates       int
@@ -233,11 +244,16 @@ func (execution *receiverExecution) classifySignalingOpenFailure(err error) rece
 }
 
 func (execution *receiverExecution) startWorkers() {
+	// Isolate Receive from parent cancellation so exact signaling termination
+	// (RetireAdmitted vs Terminate) remains the sole lifecycle barrier; parent
+	// cancellation still wakes runEvents directly via attempt.ctx.
+	receiveCtx, cancelReceive := context.WithCancel(context.WithoutCancel(execution.attempt.ctx))
+	execution.cancelReceive = cancelReceive
 	execution.children.Add(2)
 	go func() {
 		defer execution.children.Done()
 		for {
-			result := execution.operation.receive(execution.attempt.ctx)
+			result := execution.operation.receive(receiveCtx)
 			if termination, ok := result.Termination(); ok {
 				execution.attempt.push(receiverEvent{
 					kind: receiverSignalingTerminated, terminal: termination,
@@ -273,16 +289,24 @@ func (execution *receiverExecution) startWorkers() {
 
 func (execution *receiverExecution) close(
 	result error,
+	retireAdmitted bool,
 ) (ReceiverSignalingTermination, peerTransportTeardown) {
 	execution.candidateWriter.Stop()
 	defer execution.candidateWriter.Close()
 	var termination ReceiverSignalingTermination
 	if execution.operation != nil {
-		termination = execution.operation.terminateExact()
+		if retireAdmitted {
+			termination = execution.operation.retireAdmittedExact()
+		} else {
+			termination = execution.operation.terminateExact()
+		}
 	}
 	// Terminate is the exact-object join barrier. Running it before outer context
 	// cancellation keeps that context from becoming a competing lifecycle signal
 	// and makes its returned cause include receive and cleanup failures.
+	if execution.cancelReceive != nil {
+		execution.cancelReceive()
+	}
 	execution.attempt.cancel(result)
 	execution.attempt.phases.terminate(result)
 	var teardown peerTransportTeardown
@@ -320,9 +344,9 @@ func (execution *receiverExecution) runEvents() receiverWorkflowResult {
 
 func (execution *receiverExecution) settleAttemptContext() (bool, receiverWorkflowResult) {
 	cause := context.Cause(execution.attempt.ctx)
-	if owned, admitted, result := execution.settleAttachmentAtTerminal(cause); owned {
-		if admitted && execution.attempt.ctx.Err() == nil {
-			return false, receiverWorkflowResult{}
+	if owned, _, result := execution.settleAttachmentAtTerminal(cause, false); owned {
+		if result.cause == nil {
+			result.cause = cause
 		}
 		return true, result
 	}
@@ -345,10 +369,7 @@ func (execution *receiverExecution) handlePhaseExpiration(
 	if !expired && !settling {
 		return false, receiverWorkflowResult{}
 	}
-	if owned, admitted, result := execution.settleAttachmentAtTerminal(expiration.cause); owned {
-		if admitted && execution.attempt.ctx.Err() == nil {
-			return false, receiverWorkflowResult{}
-		}
+	if owned, _, result := execution.settleAttachmentAtTerminal(expiration.cause, true); owned {
 		return true, result
 	}
 	return true, receiverPreOperationFailure(
@@ -368,10 +389,35 @@ func (execution *receiverExecution) settleAttemptEvent(
 		execution.attachmentTerminalOwns = false
 		return true, result
 	}
-	if owned, _, settled := execution.settleAttachmentAtTerminal(result.cause); owned {
+	// Do not retire signaling as admitted when a competing session-terminal
+	// fault has already been observed while AttachLane settled.
+	allowAdmit := !execution.isSessionTerminalEvent(event, result)
+	if owned, _, settled := execution.settleAttachmentAtTerminal(result.cause, allowAdmit); owned {
+		if result.decision.disposition == ReceiverDispositionSessionUnsafe {
+			settled.decision = mergeReceiverAttemptDecisions(settled.decision, result.decision)
+			settled.cause = joinReceiverResiduals([]error{settled.cause, result.cause})
+		}
 		return true, settled
 	}
 	return true, result
+}
+
+func (execution *receiverExecution) isSessionTerminalEvent(
+	event receiverEvent,
+	result receiverWorkflowResult,
+) bool {
+	if result.decision.disposition == ReceiverDispositionSessionUnsafe ||
+		result.decision.disposition == ReceiverDispositionSessionUnavailable {
+		return true
+	}
+	if event.kind == receiverSignalingTerminated &&
+		execution.operation != nil &&
+		event.terminal.ownedBy(execution.operation.binding) {
+		disposition := event.terminal.decision.disposition
+		return disposition == ReceiverDispositionSessionUnsafe ||
+			disposition == ReceiverDispositionSessionUnavailable
+	}
+	return false
 }
 
 func (execution *receiverExecution) handleEvent(event receiverEvent) (bool, receiverWorkflowResult) {
@@ -400,12 +446,12 @@ func (execution *receiverExecution) handleEvent(event receiverEvent) (bool, rece
 	case receiverChannelDone:
 		return true, receiverWorkflowResult{cause: execution.channelClosed(event.err)}
 	case receiverAttached:
-		settled, admitted, result := execution.finishAttachment(event)
+		settled, _, result := execution.finishAttachment(event, true)
 		if !settled {
 			return false, receiverWorkflowResult{}
 		}
-		execution.attachmentTerminalOwns = !admitted
-		return !admitted, result
+		execution.attachmentTerminalOwns = true
+		return true, result
 	case receiverUnexpectedDataChannel:
 		return true, receiverWorkflowResult{cause: errors.Join(errChannelAdmission, event.err)}
 	default:
@@ -536,6 +582,7 @@ func (execution *receiverExecution) resolveAttachment(event receiverEvent) {
 
 func (execution *receiverExecution) finishAttachment(
 	event receiverEvent,
+	allowAdmit bool,
 ) (bool, bool, receiverWorkflowResult) {
 	settlement, err := receiverAttachmentSettlement(event.grant, event.admission, event.err)
 	admitted := settlement == receiverAdmissionInstalled
@@ -552,17 +599,20 @@ func (execution *receiverExecution) finishAttachment(
 		}
 		return true, false, result
 	}
-	// The lane now owns the transport. Late signaling may still outlive this negotiation.
+	// The lane now owns the transport. Keep its identity private to execution
+	// until RetireAdmitted settles so run() publishes attempt.lane iff the final
+	// merged outcome is Admitted, and rolls back via DetachLane otherwise.
+	execution.installedLane = event.admission.Lane
 	execution.attempt.releaseTURN()
-	execution.attempt.resultMu.Lock()
-	execution.attempt.lane = event.admission.Lane
-	execution.attempt.resultMu.Unlock()
-	close(execution.attempt.ready)
-	return true, true, receiverWorkflowResult{}
+	if !allowAdmit || !execution.attempt.beginAdmittedRetirement() {
+		return true, true, receiverWorkflowResult{}
+	}
+	return true, true, receiverWorkflowResult{decision: receiverAdmittedDecision()}
 }
 
 func (execution *receiverExecution) settleAttachmentAtTerminal(
 	cause error,
+	allowAdmit bool,
 ) (bool, bool, receiverWorkflowResult) {
 	if !execution.attachStarted {
 		execution.attempt.phases.terminate(cause)
@@ -573,7 +623,7 @@ func (execution *receiverExecution) settleAttachmentAtTerminal(
 	execution.attachmentMu.Lock()
 	event := execution.attachmentResult
 	execution.attachmentMu.Unlock()
-	settled, admitted, result := execution.finishAttachment(event)
+	settled, admitted, result := execution.finishAttachment(event, allowAdmit)
 	return settled, admitted, result
 }
 

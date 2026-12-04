@@ -397,8 +397,14 @@ type noopSenderPeer struct{}
 func (noopSenderPeer) HandleMessage(context.Context, protocolsession.Operation, protocolsession.Message) error {
 	return nil
 }
-func (noopSenderPeer) Cancel(context.Context, protocolsession.Operation) error { return nil }
-func (noopSenderPeer) Run(ctx context.Context) error                           { <-ctx.Done(); return ctx.Err() }
+func (noopSenderPeer) Cancel(context.Context, protocolsession.Operation) error {
+	return nil
+}
+func (noopSenderPeer) RetireSignaling(context.Context, protocolsession.Operation) error {
+	return nil
+}
+func (noopSenderPeer) Run(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+func (noopSenderPeer) Close()                        {}
 
 type testFramePipe struct {
 	mu     sync.Mutex

@@ -495,10 +495,19 @@ func (handler *peerReplayHandler) Cancel(
 	return nil
 }
 
+func (*peerReplayHandler) RetireSignaling(
+	context.Context,
+	protocolsession.Operation,
+) error {
+	return nil
+}
+
 func (*peerReplayHandler) Run(ctx context.Context) error {
 	<-ctx.Done()
 	return ctx.Err()
 }
+
+func (*peerReplayHandler) Close() {}
 
 func connectPeerReplayPair(
 	t *testing.T,

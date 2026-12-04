@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/connectivity/nativepeer"
 	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2signal"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session/peerslot"
 	"github.com/windshare/windshare/core/session/protocolsession"
 
@@ -34,7 +35,6 @@ func (t systemTimer) C() <-chan time.Time          { return t.Timer.C }
 func (t systemTimer) Stop()                        { t.Timer.Stop() }
 
 type Attempt interface {
-	Ready() <-chan struct{}
 	Done() <-chan struct{}
 	Lane() (session.LaneIdentity, bool)
 	Outcome() v2peer.ReceiverAttemptOutcome
@@ -92,10 +92,12 @@ type PeerPathControlSession interface {
 type ContentLaneOwner interface {
 	LaneSet() *transferlanes.Set
 	DetachLane(session.LaneIdentity) bool
+	UsableLaneDone(session.LaneIdentity) (<-chan struct{}, bool)
 }
 
 type PathConfig struct {
 	attemptBudget time.Duration
+	Trace         diagnostics.Sink
 	Purpose       v2signal.ConnectionPurpose
 	Budget        *Budget
 	Native        *nativepeer.NativePeerConnectivity
@@ -153,7 +155,7 @@ func New(config Config) (*PeerSet, error) {
 	return &PeerSet{config: config, paths: make(map[pathKey]*Path), prewarmed: make(map[protocolsession.ProtocolSessionID]bool), slots: make(map[protocolsession.ProtocolSessionID]*peerslot.Pool)}, nil
 }
 func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
-	if ctx == nil || (config.Start == nil && config.Prepare == nil) || config.Demand > ContentDemand || config.Purpose > v2signal.ThroughputExploration {
+	if ctx == nil || (config.Start == nil && config.Prepare == nil) || config.Content == nil || config.Demand > ContentDemand || config.Purpose > v2signal.ThroughputExploration {
 		return nil, ErrConfig
 	}
 	s.mu.Lock()
@@ -187,14 +189,12 @@ func (s *PeerSet) Open(ctx context.Context, config PathConfig) (*Path, error) {
 		config.StopAfterWave = true
 	}
 	var supply *transferlanes.RouteSupply
-	if config.Content != nil {
-		if laneSet := config.Content.LaneSet(); laneSet != nil {
-			supply, err = laneSet.ExpectRoute(transferlanes.RouteDirect)
-			if err != nil {
-				cancel()
-				slot.Close()
-				return nil, err
-			}
+	if laneSet := config.Content.LaneSet(); laneSet != nil {
+		supply, err = laneSet.ExpectRoute(transferlanes.RouteDirect)
+		if err != nil {
+			cancel()
+			slot.Close()
+			return nil, err
 		}
 	}
 	s.sequence++
@@ -225,9 +225,9 @@ type Path struct {
 	mu                sync.Mutex
 	demand            Demand
 	slot              *peerslot.Lease
-	current           Attempt
 	binding           v2signal.Binding
 	lane              session.LaneIdentity
+	laneDone          <-chan struct{}
 	result            Result
 	wake              chan struct{}
 	done, ready       chan struct{}
@@ -274,15 +274,13 @@ func (p *Path) Done() <-chan struct{}  { return p.done }
 func (p *Path) Lane() (session.LaneIdentity, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.current == nil || p.lane.ID == 0 {
+	if p.lane.ID == 0 || p.laneDone == nil {
 		return session.LaneIdentity{}, false
 	}
-	select {
-	case <-p.current.Done():
+	if signalled(p.laneDone) {
 		return session.LaneIdentity{}, false
-	default:
-		return p.lane, true
 	}
+	return p.lane, true
 }
 func (p *Path) Result() Result { p.mu.Lock(); defer p.mu.Unlock(); return p.result }
 func (p *Path) Err() error     { return p.Result().Cause }

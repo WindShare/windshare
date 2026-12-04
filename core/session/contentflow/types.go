@@ -39,21 +39,10 @@ const (
 	BlockCodeCancelled        uint16 = 0x4006
 )
 
-type CancelReason uint8
-
-const (
-	CancelReasonUser CancelReason = iota + 1
-	CancelReasonSuperseded
-	CancelReasonOutputAbort
-	CancelReasonTimeout
-	CancelReasonLaneRace
-)
-
 var (
 	ErrInvalidOpenRequest     = errors.New("content open request is invalid")
 	ErrInvalidBlockRequest    = errors.New("content block request is invalid")
 	ErrInvalidLeaseRequest    = errors.New("content lease request is invalid")
-	ErrInvalidCancelRequest   = errors.New("content cancel request is invalid")
 	ErrInvalidOpenResults     = errors.New("content open results are invalid")
 	ErrInvalidOperationResult = errors.New("content operation result is invalid")
 	ErrLeaseNotOwned          = errors.New("content lease is not owned by this protocol session")

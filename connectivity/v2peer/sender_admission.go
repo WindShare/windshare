@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/session"
 	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
+	transportwebrtc "github.com/windshare/windshare/transport/webrtc"
 )
 
 type attemptAdmissionPhase uint8
@@ -66,10 +67,12 @@ func (attempt *peerAttempt) resolveAdmission(
 	}
 }
 
+func (attempt *peerAttempt) admissionBegan() bool {
+	return attempt.phases.admissionBegan()
+}
+
 func (attempt *peerAttempt) authenticatedSettlementBegan() bool {
-	attempt.admissionMu.Lock()
-	defer attempt.admissionMu.Unlock()
-	return attempt.admissionResult.admission.SettlementBegan
+	return attempt.phases.authenticatedSettlementBegan()
 }
 
 func (attempt *peerAttempt) admissionAtTerminal(cause error) (attemptEvent, bool) {
@@ -175,36 +178,48 @@ func recoverOfferBinding(encoded []byte) (v2signal.Binding, bool) {
 }
 
 func (attempt *peerAttempt) receiveDataChannel(raw *pion.DataChannel) {
+	attempt.ensureCallbackSink().receiveDataChannel(raw)
+}
+
+func (sink *senderCallbackSink) receiveDataChannel(raw *pion.DataChannel) {
 	if raw == nil {
-		attempt.push(attemptEvent{
+		sink.push(attemptEvent{
 			kind: attemptDataChannel,
 			err:  errors.Join(errChannelAdmission, errors.New("peer delivered a nil DataChannel")),
 		})
 		return
 	}
-	if attempt.dataChannelReceived.Swap(true) {
+	if sink.dataChannelReceived.Swap(true) {
 		// Reject before Pion starts this channel's read loop. Wrapping a duplicate
 		// could let an unauthenticated terminal intent make graceful Close wait.
+		// Fail the admitted transport directly so an unauthorized extra DataChannel
+		// still tears down the lane after this negotiation attempt has exited.
 		_ = raw.Close()
-		attempt.push(attemptEvent{
-			kind: attemptDataChannel,
-			err:  errors.Join(errChannelAdmission, errors.New("peer created more than one DataChannel")),
-		})
+		err := errors.Join(transportwebrtc.ErrPeerProtocol, errChannelAdmission, errDuplicatePeerDataChannel)
+		if sink.transportFailure != nil {
+			sink.transportFailure.fail(err)
+		}
+		sink.push(attemptEvent{kind: attemptDataChannel, err: err})
+		return
+	}
+	if sink.dataChannels == nil {
+		_ = raw.Close()
+		sink.push(attemptEvent{kind: attemptDataChannel, err: errors.Join(errChannelAdmission, ErrConfig)})
 		return
 	}
 	// Pion starts the read loop when OnDataChannel returns. Install callbacks
 	// within that barrier so an immediate LaneHello survives delayed dispatch.
-	channel, err := attempt.config.factory.dataChannels.WrapDataChannel(raw)
+	channel, err := sink.dataChannels.WrapDataChannel(raw)
 	if err != nil || channel == nil {
 		if channel != nil {
 			_ = channel.Close()
 		} else {
 			_ = raw.Close()
 		}
-		attempt.push(attemptEvent{kind: attemptDataChannel, err: errors.Join(errChannelAdmission, err)})
+		sink.push(attemptEvent{kind: attemptDataChannel, err: errors.Join(errChannelAdmission, err)})
 		return
 	}
-	attempt.push(attemptEvent{kind: attemptDataChannel, channel: channel})
+	sink.push(attemptEvent{kind: attemptDataChannel, channel: channel})
 }
 
 // The attempt has already shut down the peer before abandoning queued channels.
@@ -235,20 +250,14 @@ func (execution *attemptExecution) startDataChannel(channel PeerDataChannel) err
 	}
 	execution.transport = newOwnedPeerDataChannel(execution.peer, channel)
 	execution.channel = execution.transport
-	execution.transportFailure.bind(execution.transport)
+	execution.callbackSink.transportFailure.bind(execution.transport)
 	openTransition := make(chan struct{})
 	execution.openTransition = openTransition
-	admissionEventsComplete := make(chan struct{})
-	execution.children.Add(2)
-	go func() {
-		defer execution.children.Done()
-		defer close(admissionEventsComplete)
-		execution.attempt.awaitOpenAndAdmit(execution.ctx, execution.transport, openTransition)
-	}()
-	go func() {
-		defer execution.children.Done()
-		execution.attempt.watchChannel(execution.transport, admissionEventsComplete)
-	}()
+	execution.children.Go(func() {
+		execution.attempt.awaitOpenAndAdmit(
+			execution.ctx, execution.transport, openTransition, execution.cancelCandidates,
+		)
+	})
 	return nil
 }
 
@@ -305,7 +314,6 @@ func (execution *attemptExecution) acceptAdmission(
 			event.err,
 		)
 	}
-	execution.attempt.installedLane.Store(&result.Lane)
 	direct := true
 	if source, ok := execution.peer.(interface {
 		SelectedPair() (pionpeer.PairFacts, bool)
@@ -318,6 +326,18 @@ func (execution *attemptExecution) acceptAdmission(
 	if execution.attempt.binding().Purpose == v2signal.TURNRelay {
 		route = transferlanes.RouteTURN
 		execution.attempt.releaseTURN()
+		if onAdmitted := execution.attempt.config.onTURNAdmitted; onAdmitted != nil {
+			onAdmitted(
+				execution.attempt.binding().PeerPathID,
+				senderActiveTURNLane{
+					lane:      result.Lane,
+					peerSlot:  execution.attempt.binding().PeerSlot,
+					serviceID: execution.attempt.config.turnServiceID,
+					grantID:   execution.attempt.config.offer.TURNGrantID,
+				},
+				execution.transport,
+			)
+		}
 	} else {
 		execution.attempt.config.factory.native.SetAdmitted([16]byte(execution.attempt.config.session.ProtocolSessionID()), execution.attempt.binding().PeerPathID, direct)
 	}
@@ -333,8 +353,12 @@ func (execution *attemptExecution) acceptAdmission(
 	)
 	if old := execution.attempt.config.replacesTURN; old != nil {
 		// Core atomically verifies the successor before retiring the exact old epoch.
-		// Its transport drain belongs to this attempt's join, outside the signaling loop.
-		execution.children.Go(func() { execution.attempt.config.session.RetireReplacedLane(*old, result.Lane) })
+		// Hand the blocking drain off to the handler so this attempt can exit immediately.
+		if retire := execution.attempt.config.retireReplacedTURN; retire != nil {
+			retire(*old, result.Lane)
+		} else {
+			execution.children.Go(func() { execution.attempt.config.session.RetireReplacedLane(*old, result.Lane) })
+		}
 	}
 	return true, true, nil
 }
@@ -343,12 +367,23 @@ func (attempt *peerAttempt) awaitOpenAndAdmit(
 	ctx context.Context,
 	channel *ownedPeerDataChannel,
 	openTransition chan<- struct{},
+	stopLocalCandidates context.CancelFunc,
 ) {
 	// Every exit path must release handlePhaseExpiration's reconciliation barrier
 	// even if ctx cancels before Opened completes and Opened fires concurrently.
 	finishOpenTransition := sync.OnceFunc(func() { close(openTransition) })
 	defer finishOpenTransition()
 	if !awaitDataChannelOpen(ctx, channel) {
+		if ctx.Err() == nil {
+			attempt.push(attemptEvent{
+				kind: attemptDataChannelOpen,
+				err: errors.Join(
+					errChannelAdmission,
+					channel.Err(),
+					errors.New("peer DataChannel closed before open"),
+				),
+			})
+		}
 		return
 	}
 	phaseContext, transitioned, err := attempt.phases.beginAdmission(ctx)
@@ -363,6 +398,11 @@ func (attempt *peerAttempt) awaitOpenAndAdmit(
 	admissionContext, admitted := attempt.beginAdmission(phaseContext)
 	if !admitted {
 		return
+	}
+	// Cancel candidate signaling as soon as admission owns the attempt so an
+	// in-flight tail candidate cannot outlive negotiation or compete on relay.
+	if stopLocalCandidates != nil {
+		stopLocalCandidates()
 	}
 	finishOpenTransition()
 	// One goroutine owns Open and admission publication, so the public phase
@@ -417,16 +457,4 @@ func awaitDataChannelOpen(ctx context.Context, channel PeerDataChannel) bool {
 	default:
 		return false
 	}
-}
-
-func (attempt *peerAttempt) watchChannel(
-	channel PeerDataChannel,
-	admissionEventsComplete <-chan struct{},
-) {
-	<-channel.Done()
-	// Admission owns the terminal decision once it returns a lane. Serializing
-	// Done behind its queued result prevents a fast normal close from overtaking
-	// the authoritative admission event in the attempt inbox.
-	<-admissionEventsComplete
-	attempt.push(attemptEvent{kind: attemptChannelDone, err: channel.Err()})
 }

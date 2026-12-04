@@ -148,3 +148,34 @@ func TestOperationRetryCodecRejectsInvalidReason(t *testing.T) {
 		t.Fatalf("unknown decode reason err = %v", err)
 	}
 }
+
+func TestCancelReasonCodecFreezesTheReceiverIntentDomain(t *testing.T) {
+	for reason := CancelReasonUser; reason <= CancelReasonAdmitted; reason++ {
+		encoded, err := EncodeCancelReason(reason)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := DecodeCancelReason(encoded)
+		if err != nil || decoded != reason {
+			t.Fatalf("reason %d decoded=%d err=%v", reason, decoded, err)
+		}
+	}
+	for _, reason := range []CancelReason{0, CancelReasonAdmitted + 1} {
+		if _, err := EncodeCancelReason(reason); !errors.Is(err, ErrInvalidCancelRequest) {
+			t.Fatalf("invalid reason %d encode error=%v", reason, err)
+		}
+	}
+	for _, encoded := range [][]byte{
+		{0x80},
+		{0x81, 0x00},
+		{0x81, 0x07},
+		{0x81, 0x18, 0x01},
+	} {
+		if _, err := DecodeCancelReason(encoded); !errors.Is(err, ErrInvalidCancelRequest) {
+			t.Fatalf("invalid cancel body %x err=%v, want %v", encoded, err, ErrInvalidCancelRequest)
+		}
+	}
+	if _, err := DecodeCancelReason([]byte{0x81, 0x18, 0x01}); !errors.Is(err, ErrNonCanonicalMessage) {
+		t.Fatalf("non-canonical cancel body err=%v, want %v", err, ErrNonCanonicalMessage)
+	}
+}

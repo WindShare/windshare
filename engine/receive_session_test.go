@@ -105,10 +105,14 @@ func (noopPeerHandler) HandleMessage(context.Context, protocolsession.Operation,
 	return nil
 }
 func (noopPeerHandler) Cancel(context.Context, protocolsession.Operation) error { return nil }
+func (noopPeerHandler) RetireSignaling(context.Context, protocolsession.Operation) error {
+	return nil
+}
 func (noopPeerHandler) Run(ctx context.Context) error {
 	<-ctx.Done()
 	return nil
 }
+func (noopPeerHandler) Close() {}
 
 func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 	ctx := t.Context()

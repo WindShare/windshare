@@ -195,7 +195,7 @@ func annotateReceiverDecisionDiagnostics(
 	decision receiverAttemptDecision,
 ) receiverCauseClassification {
 	switch decision.disposition {
-	case "", ReceiverDispositionFallbackAllowed, ReceiverDispositionSessionUnavailable:
+	case "", ReceiverDispositionFallbackAllowed, ReceiverDispositionAdmitted, ReceiverDispositionSessionUnavailable:
 		return classification
 	case ReceiverDispositionSessionUnsafe:
 		classification.classes = append([]ReceiverCauseClass{ReceiverCauseProtocol}, classification.classes...)

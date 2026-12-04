@@ -3,17 +3,131 @@ package peerset
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	pion "github.com/pion/webrtc/v4"
+	"github.com/windshare/windshare/connectivity/nativepeer"
+	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/reachability"
+	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/session/peerslot"
 	"github.com/windshare/windshare/core/session/protocolsession"
 
 	"github.com/windshare/windshare/core/session"
+	receiversession "github.com/windshare/windshare/core/session/receiversession"
+	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
+
+var (
+	cachedAdmittedOutcome    v2peer.ReceiverAttemptOutcome
+	cachedUnsafeOutcome      v2peer.ReceiverAttemptOutcome
+	cachedUnavailableOutcome v2peer.ReceiverAttemptOutcome
+)
+
+func TestMain(m *testing.M) {
+	cachedAdmittedOutcome = buildStubReceiverAttemptOutcome(false)
+	cachedUnsafeOutcome = buildStubReceiverAttemptOutcome(true)
+	cachedUnavailableOutcome = buildUnavailableReceiverAttemptOutcome()
+	os.Exit(m.Run())
+}
+
+func newStubNativeForTestMain(clock *testClock) (*nativepeer.NativePeerConnectivity, func()) {
+	sockets := socketauthority.New(socketauthority.Config{})
+	native, err := nativepeer.New(nativepeer.Config{
+		Admission:    nativepeer.NewAdmission(nativepeer.AdmissionClock{}),
+		Sockets:      sockets,
+		Monitor:      networkstate.NewMonitor(fakeNetwork{}, time.Nanosecond),
+		Now:          clock.Now,
+		Reachability: reachability.New(reachability.Config{Now: clock.Now}),
+	})
+	if err != nil {
+		panic(err)
+	}
+	return native, func() {
+		_ = native.Close(context.Background())
+		_ = sockets.Close()
+	}
+}
+
+func buildUnavailableReceiverAttemptOutcome() v2peer.ReceiverAttemptOutcome {
+	clock := newClock()
+	native, cleanup := newStubNativeForTestMain(clock)
+	defer cleanup()
+	factory, err := v2peer.NewReceiverFactory(v2peer.ReceiverFactoryConfig{
+		Native: native,
+		PeerConnections: v2peer.ReceiverPeerConnectionFactoryFunc(func(pion.Configuration) (v2peer.ReceiverPeerConnection, error) {
+			return &supervisionStubPeer{}, nil
+		}),
+		DataChannels: v2peer.DataChannelAdapterFunc(func(*pion.DataChannel) (v2peer.PeerDataChannel, error) {
+			return newSupervisionStubChannel(false), nil
+		}),
+	})
+	if err != nil {
+		panic(err)
+	}
+	signaling, err := v2peer.NewRuntimeReceiverSignaling(&receiversession.Runtime{})
+	if err != nil {
+		panic(err)
+	}
+	binding := v2signal.Binding{
+		PeerPathID:      v2signal.PeerPathID{1},
+		AttemptID:       v2signal.AttemptID{3},
+		AttemptSequence: 1,
+		Purpose:         v2signal.InitialConnectivity,
+	}
+	attempt, err := factory.StartBinding(
+		context.Background(),
+		signaling,
+		supervisionStubLanes{lane: session.LaneIdentity{ID: 5, Epoch: 1}},
+		binding,
+	)
+	if err != nil {
+		panic(err)
+	}
+	<-attempt.Done()
+	return attempt.Outcome()
+}
+
+func buildStubReceiverAttemptOutcome(mismatchAnswer bool) v2peer.ReceiverAttemptOutcome {
+	clock := newClock()
+	native, cleanup := newStubNativeForTestMain(clock)
+	defer cleanup()
+	factory, err := v2peer.NewReceiverFactory(v2peer.ReceiverFactoryConfig{
+		Native: native,
+		PeerConnections: v2peer.ReceiverPeerConnectionFactoryFunc(func(pion.Configuration) (v2peer.ReceiverPeerConnection, error) {
+			return &supervisionStubPeer{}, nil
+		}),
+		DataChannels: v2peer.DataChannelAdapterFunc(func(*pion.DataChannel) (v2peer.PeerDataChannel, error) {
+			return newSupervisionStubChannel(!mismatchAnswer), nil
+		}),
+	})
+	if err != nil {
+		panic(err)
+	}
+	binding := v2signal.Binding{
+		PeerPathID:      v2signal.PeerPathID{1},
+		AttemptID:       v2signal.AttemptID{2},
+		AttemptSequence: 1,
+		Purpose:         v2signal.InitialConnectivity,
+	}
+	attempt, err := factory.StartBinding(
+		context.Background(),
+		supervisionStubSignaling{mismatchAnswer: mismatchAnswer},
+		supervisionStubLanes{lane: session.LaneIdentity{ID: 5, Epoch: 1}},
+		binding,
+	)
+	if err != nil {
+		panic(err)
+	}
+	<-attempt.Done()
+	return attempt.Outcome()
+}
 
 type testTimer struct {
 	ch       chan time.Time
@@ -70,21 +184,66 @@ func nextTimer(t *testing.T, c *testClock, d time.Duration) *testTimer {
 }
 
 type fakeAttempt struct {
-	ready, done chan struct{}
-	once        sync.Once
+	done     chan struct{}
+	once     sync.Once
+	admitted atomic.Bool
 }
 
 func newAttempt() *fakeAttempt {
-	return &fakeAttempt{ready: make(chan struct{}), done: make(chan struct{})}
+	return &fakeAttempt{done: make(chan struct{})}
 }
-func (a *fakeAttempt) Ready() <-chan struct{} { return a.ready }
-func (a *fakeAttempt) Done() <-chan struct{}  { return a.done }
+func (a *fakeAttempt) admit() {
+	a.admitted.Store(true)
+	a.once.Do(func() { close(a.done) })
+}
+func (a *fakeAttempt) Done() <-chan struct{} { return a.done }
 func (a *fakeAttempt) Lane() (session.LaneIdentity, bool) {
+	if !a.admitted.Load() {
+		return session.LaneIdentity{}, false
+	}
 	return session.LaneIdentity{ID: 2, Epoch: 1}, true
 }
-func (a *fakeAttempt) Outcome() v2peer.ReceiverAttemptOutcome { return v2peer.ReceiverAttemptOutcome{} }
-func (a *fakeAttempt) Err() error                             { return nil }
-func (a *fakeAttempt) Close() error                           { a.once.Do(func() { close(a.done) }); return nil }
+func (a *fakeAttempt) Outcome() v2peer.ReceiverAttemptOutcome {
+	if a.admitted.Load() {
+		return cachedAdmittedOutcome
+	}
+	return v2peer.ReceiverAttemptOutcome{}
+}
+func (a *fakeAttempt) Err() error   { return nil }
+func (a *fakeAttempt) Close() error { a.once.Do(func() { close(a.done) }); return nil }
+
+type testLaneOwner struct {
+	mu   sync.Mutex
+	done map[session.LaneIdentity]chan struct{}
+}
+
+func newTestLaneOwner() *testLaneOwner {
+	return &testLaneOwner{done: make(map[session.LaneIdentity]chan struct{})}
+}
+
+func (*testLaneOwner) LaneSet() *transferlanes.Set { return nil }
+
+func (o *testLaneOwner) UsableLaneDone(lane session.LaneIdentity) (<-chan struct{}, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	ch, ok := o.done[lane]
+	if !ok {
+		ch = make(chan struct{})
+		o.done[lane] = ch
+	}
+	return ch, true
+}
+
+func (o *testLaneOwner) DetachLane(lane session.LaneIdentity) bool {
+	o.mu.Lock()
+	ch, ok := o.done[lane]
+	if ok {
+		delete(o.done, lane)
+		close(ch)
+	}
+	o.mu.Unlock()
+	return ok
+}
 
 func TestBudgetReplenishesAcrossGenerationsWithoutReset(t *testing.T) {
 	now := time.Unix(10, 0)
@@ -139,7 +298,7 @@ func TestPrewarmContentTakeoverRetainsSameAttemptAndReleasesOnDemandEnd(t *testi
 	clock := newClock()
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	attempts := make(chan *fakeAttempt, 2)
-	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Content: newTestLaneOwner(), Start: func(context.Context, v2signal.Binding) (Attempt, error) {
 		attempt := newAttempt()
 		attempts <- attempt
 		return attempt, nil
@@ -149,7 +308,7 @@ func TestPrewarmContentTakeoverRetainsSameAttemptAndReleasesOnDemandEnd(t *testi
 	}
 	attempt := receive(t, attempts)
 	nextTimer(t, clock, DefaultAttemptBudget)
-	close(attempt.ready)
+	attempt.admit()
 	receive(t, path.Ready())
 	hold := nextTimer(t, clock, PrewarmRetention)
 	if err := path.SetDemand(ContentDemand); err != nil {
@@ -185,18 +344,24 @@ func TestPrewarmContentTakeoverRetainsSameAttemptAndReleasesOnDemandEnd(t *testi
 func TestPrewarmHasOneAttemptAndBoundedRetention(t *testing.T) {
 	clock := newClock()
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
+	lanes := newTestLaneOwner()
 	attempt := newAttempt()
-	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Start: func(context.Context, v2signal.Binding) (Attempt, error) { return attempt, nil }})
+	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Content: lanes, Start: func(context.Context, v2signal.Binding) (Attempt, error) { return attempt, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer path.Close()
 	nextTimer(t, clock, DefaultAttemptBudget)
-	close(attempt.ready)
+	attempt.admit()
 	receive(t, path.Ready())
+	lane, ok := path.Lane()
+	if !ok {
+		t.Fatal("admitted lane unavailable")
+	}
+	laneDone, _ := lanes.UsableLaneDone(lane)
 	nextTimer(t, clock, PrewarmRetention).fire(clock.Now())
-	receive(t, attempt.Done())
-	if _, err = owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+	receive(t, laneDone)
+	if _, err = owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Content: newTestLaneOwner(), Start: func(context.Context, v2signal.Binding) (Attempt, error) {
 		t.Fatal("second prewarm started")
 		return nil, nil
 	}}); err == nil {
@@ -209,7 +374,7 @@ func TestRetryAdvancesIdentityAndWaveCannotTruncateICEOpportunity(t *testing.T) 
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	bindings := make(chan v2signal.Binding, 4)
 	attempts := make(chan *fakeAttempt, 4)
-	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, StopAfterWave: true, Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
+	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, StopAfterWave: true, Content: newTestLaneOwner(), Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
 		bindings <- binding
 		a := newAttempt()
 		attempts <- a
@@ -254,7 +419,7 @@ func TestPathIdentityAndCapacityAreIndependent(t *testing.T) {
 	paths := make([]*Path, 0, MaximumPaths)
 	for i := range MaximumPaths {
 		session[0] = byte(i/peerslot.Count + 1)
-		path, err := owner.Open(context.Background(), PathConfig{SessionID: session, PeerPathID: v2signal.PeerPathID{byte(i + 1)}, Demand: ContentDemand, Start: start})
+		path, err := owner.Open(context.Background(), PathConfig{SessionID: session, PeerPathID: v2signal.PeerPathID{byte(i + 1)}, Demand: ContentDemand, Content: newTestLaneOwner(), Start: start})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -265,7 +430,7 @@ func TestPathIdentityAndCapacityAreIndependent(t *testing.T) {
 	for range int(ActiveTimePerWindow / DefaultAttemptBudget) {
 		receive(t, started)
 	}
-	if _, err := owner.Open(context.Background(), PathConfig{Start: start}); err == nil {
+	if _, err := owner.Open(context.Background(), PathConfig{Content: newTestLaneOwner(), Start: start}); err == nil {
 		t.Fatal("unbounded paths")
 	}
 	for _, path := range paths {

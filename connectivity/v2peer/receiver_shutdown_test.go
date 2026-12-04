@@ -244,6 +244,23 @@ func (operation *exactReceiverTestOperation) Receive(ctx context.Context) Receiv
 	}
 }
 
+func (operation *exactReceiverTestOperation) RetireAdmitted() ReceiverSignalingTermination {
+	operation.terminateCalls.Add(1)
+	operation.terminateOnce.Do(func() {
+		operation.finishTerminationWithDecision(
+			receiverAdmittedDecision(),
+			operation.terminateCause,
+		)
+		close(operation.terminateWake)
+	})
+	select {
+	case <-operation.receiveEntered:
+		<-operation.receiveReturned
+	default:
+	}
+	return operation.terminationResult()
+}
+
 func (operation *exactReceiverTestOperation) Terminate(
 	context.Context,
 ) ReceiverSignalingTermination {

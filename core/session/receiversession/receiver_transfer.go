@@ -523,7 +523,7 @@ func (operation *receiverBlockOperation) complete(message protocolsession.Messag
 			// another authenticated carrier can overtake or outlive old fragments.
 			// Retire this exact operation before requesting the missing block anew.
 			operation.call.RecordTraceCause(sessionobs.ProtocolOperationCauseLaneUnavailable)
-			return operation.reassignAfterRetirement(sessioncore.ErrLaneUnavailable, contentflow.CancelReasonOutputAbort)
+			return operation.reassignAfterRetirement(sessioncore.ErrLaneUnavailable, protocolsession.CancelReasonOutputAbort)
 		}
 		return operation.rejectCompletion(session.ErrOperationMissing)
 	}

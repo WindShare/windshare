@@ -288,11 +288,17 @@ type testSenderPeerHandler struct{}
 func (testSenderPeerHandler) HandleMessage(context.Context, protocolsession.Operation, protocolsession.Message) error {
 	return nil
 }
-func (testSenderPeerHandler) Cancel(context.Context, protocolsession.Operation) error { return nil }
+func (testSenderPeerHandler) Cancel(context.Context, protocolsession.Operation) error {
+	return nil
+}
+func (testSenderPeerHandler) RetireSignaling(context.Context, protocolsession.Operation) error {
+	return nil
+}
 func (testSenderPeerHandler) Run(ctx context.Context) error {
 	<-ctx.Done()
 	return ctx.Err()
 }
+func (testSenderPeerHandler) Close() {}
 
 func testRuntimeFactoryConfig(terminal sendersession.TerminalConnectivity) RuntimeFactoryConfig {
 	return RuntimeFactoryConfig{

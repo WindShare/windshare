@@ -169,6 +169,8 @@ type peerPhaseLifecycle struct {
 	negotiationBudget time.Duration
 	admissionBudget   time.Duration
 	state             peerPhaseState
+	enteredAdmission  bool
+	settlementBegan   bool
 	generation        uint64
 	deadline          *peerPhaseDeadline
 	resourceDeadline  *peerPhaseDeadline
@@ -279,6 +281,7 @@ func (lifecycle *peerPhaseLifecycle) beginAdmission(
 		return nil, false, err
 	}
 	lifecycle.state = peerPhaseAdmissionWaiting
+	lifecycle.enteredAdmission = true
 	return ctx, true, nil
 }
 
@@ -289,6 +292,7 @@ func (lifecycle *peerPhaseLifecycle) beginAuthenticatedSettlement() bool {
 		return false
 	}
 	lifecycle.state = peerPhaseAdmissionSettling
+	lifecycle.settlementBegan = true
 	return true
 }
 
@@ -439,6 +443,31 @@ func (lifecycle *peerPhaseLifecycle) admitted() bool {
 	return lifecycle.state == peerPhaseAdmitted
 }
 
+// admissionBegan is monotonic once DataChannel Open advances the lifecycle out
+// of negotiation: local ICE candidate emission ends at that boundary even when
+// the event loop handles a racing candidate event before attemptDataChannelOpen.
+func (lifecycle *peerPhaseLifecycle) admissionBegan() bool {
+	if lifecycle == nil {
+		return false
+	}
+	lifecycle.mu.Lock()
+	defer lifecycle.mu.Unlock()
+	return lifecycle.enteredAdmission
+}
+
+// authenticatedSettlementBegan is monotonic once BeginAuthenticatedSettlement
+// succeeds: a legitimate receiver can only observe LaneAccept after this gate,
+// and keeping it true through post-settlement failure avoids misclassifying a
+// raced RetireSignaling as an abort.
+func (lifecycle *peerPhaseLifecycle) authenticatedSettlementBegan() bool {
+	if lifecycle == nil {
+		return false
+	}
+	lifecycle.mu.Lock()
+	defer lifecycle.mu.Unlock()
+	return lifecycle.settlementBegan
+}
+
 // expiredNegotiationPhase reports the active negotiation stage whose deadline
 // fired when negotiation fails before entering the attempt event loop.
 func (lifecycle *peerPhaseLifecycle) expiredNegotiationPhase() (PeerAttemptPhase, bool) {
@@ -566,12 +595,29 @@ type ownedPeerDataChannel struct {
 
 	mu       sync.Mutex
 	consumed bool
+	closed   bool
+	onClosed func()
 	once     sync.Once
 	teardown peerTransportTeardown
 }
 
 func newOwnedPeerDataChannel(peer peerCloseOwner, channel PeerDataChannel) *ownedPeerDataChannel {
 	return &ownedPeerDataChannel{PeerDataChannel: channel, peer: peer}
+}
+
+// setOnClosed registers a one-shot callback invoked after physical transport
+// teardown finishes. It returns false if Close has already completed.
+func (owner *ownedPeerDataChannel) setOnClosed(fn func()) bool {
+	if owner == nil || fn == nil {
+		return false
+	}
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if owner.closed {
+		return false
+	}
+	owner.onClosed = fn
+	return true
 }
 
 func (owner *ownedPeerDataChannel) consume() bool {
@@ -611,7 +657,13 @@ func (owner *ownedPeerDataChannel) Close() error {
 		teardown := teardownPeerTransport(owner.peer, owner.PeerDataChannel)
 		owner.mu.Lock()
 		owner.teardown = teardown
+		owner.closed = true
+		onClosed := owner.onClosed
+		owner.onClosed = nil
 		owner.mu.Unlock()
+		if onClosed != nil {
+			onClosed()
+		}
 	})
 	return owner.teardownSnapshot().cause()
 }

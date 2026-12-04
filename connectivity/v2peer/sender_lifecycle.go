@@ -36,25 +36,31 @@ func (handler *senderHandler) runSessionControls(ctx context.Context) func() {
 	}
 }
 
-// A renewal can reach the sender over another lane before the old TURN transport
-// closes. Both exact operations stay routable and joinable during that overlap.
-type senderPathAttempts struct {
-	current, previous *peerAttempt
+// A TURN renewal can overlap a still-open predecessor lane on the same path.
+// Track only the lightweight lane replacement state independently of peerAttempt
+// so admitted attempts can exit immediately without keeping goroutines alive.
+type senderActiveTURNLane struct {
+	lane      session.LaneIdentity
+	peerSlot  uint8
+	serviceID string
+	grantID   protocolsession.TURNGrantID
 }
 
-func (path senderPathAttempts) contains(binding v2signal.Binding) bool {
-	return path.current != nil && path.current.binding() == binding ||
-		path.previous != nil && path.previous.binding() == binding
+type senderTURNPath struct {
+	current, draining *senderActiveTURNLane
 }
 
-func (path senderPathAttempts) renewalPredecessor(offer v2signal.Offer, serviceID string) *session.LaneIdentity {
-	old := path.current
-	if path.previous != nil || old.binding().Purpose != v2signal.TURNRelay || offer.Binding.Purpose != v2signal.TURNRelay ||
-		old.binding().PeerSlot != offer.Binding.PeerSlot || old.config.turnServiceID != serviceID ||
-		old.config.offer.TURNGrantID == offer.TURNGrantID {
-		return nil
+func (path senderTURNPath) renewalPredecessor(offer v2signal.Offer, serviceID string) (*session.LaneIdentity, bool) {
+	if path.current == nil {
+		return nil, true
 	}
-	return old.installedLane.Load()
+	if path.draining != nil || offer.Binding.Purpose != v2signal.TURNRelay ||
+		path.current.peerSlot != offer.Binding.PeerSlot || path.current.serviceID != serviceID ||
+		path.current.grantID == offer.TURNGrantID {
+		return nil, false
+	}
+	lane := path.current.lane
+	return &lane, true
 }
 
 func (handler *senderHandler) claimRejectedOffer(
@@ -67,7 +73,8 @@ func (handler *senderHandler) claimRejectedOffer(
 	handler.mu.Lock()
 	defer handler.mu.Unlock()
 	handler.expireRetiredLocked(handler.factory.now())
-	activeBinding := handler.paths[binding.PeerPathID].contains(binding)
+	active := handler.inFlight[binding.PeerPathID]
+	activeBinding := active != nil && active.binding() == binding
 	claim := handler.claimEvidenceLocked(operation, binding)
 	if activeBinding {
 		// An active recorder owns this identity. Reserving a missing claim repairs
@@ -153,13 +160,17 @@ func (handler *senderHandler) startAttempt(
 	}
 	var previousLane *session.LaneIdentity
 	pathID := offer.Binding.PeerPathID
-	path, occupied := handler.paths[pathID]
-	if occupied {
-		previousLane = path.renewalPredecessor(offer, grant.ServiceID())
-		if previousLane == nil {
+	if _, negotiating := handler.inFlight[pathID]; negotiating {
+		return ErrAttemptCapacity
+	}
+	if turnPath, hasTURN := handler.turnPaths[pathID]; hasTURN {
+		var ok bool
+		previousLane, ok = turnPath.renewalPredecessor(offer, grant.ServiceID())
+		if !ok {
 			return ErrAttemptCapacity
 		}
-	} else if len(handler.paths) >= SenderMaxActivePeerAttemptsPerSession {
+	}
+	if len(handler.inFlight) >= SenderMaxActivePeerAttemptsPerSession {
 		return ErrAttemptCapacity
 	}
 	// Detailed retired operations are dispensable once the path boundary has
@@ -178,7 +189,9 @@ func (handler *senderHandler) startAttempt(
 	attempt := newPeerAttempt(peerAttemptConfig{
 		factory: handler.factory, session: handler.session,
 		operation: op, offer: offer,
-		onDone: handler.attemptDone, turnServiceID: grant.ServiceID(), replacesTURN: previousLane,
+		onTURNAdmitted:     handler.recordAdmittedTURN,
+		retireReplacedTURN: handler.scheduleRetireReplacedLane,
+		onDone:             handler.attemptDone, turnServiceID: grant.ServiceID(), replacesTURN: previousLane,
 	})
 	claim := handler.claimEvidenceLocked(operation, offer.Binding)
 	if claim.capacity {
@@ -192,7 +205,7 @@ func (handler *senderHandler) startAttempt(
 		return errors.Join(ErrProtocol, v2signal.ErrSignalBinding)
 	}
 	handler.attempts[operation] = attempt
-	handler.paths[pathID] = senderPathAttempts{current: attempt, previous: path.current}
+	handler.inFlight[pathID] = attempt
 	handler.work.Add(1)
 	attempt.start(ctx, &handler.work, grant)
 	return nil
@@ -231,14 +244,98 @@ func (handler *senderHandler) cancelAttempt(
 	ctx context.Context,
 	operation protocolsession.OperationID,
 ) error {
+	if attempt := handler.lookupAttempt(operation); attempt != nil {
+		return attempt.cancelOperation(ctx)
+	}
+	return nil
+}
+
+func (handler *senderHandler) retireAttemptSignaling(
+	ctx context.Context,
+	operation protocolsession.OperationID,
+) error {
+	if attempt := handler.lookupAttempt(operation); attempt != nil {
+		return attempt.retireSignaling(ctx)
+	}
+	return nil
+}
+
+func (handler *senderHandler) lookupAttempt(
+	operation protocolsession.OperationID,
+) *peerAttempt {
 	handler.mu.Lock()
 	handler.expireRetiredLocked(handler.factory.now())
 	attempt := handler.attempts[operation]
 	handler.mu.Unlock()
-	if attempt != nil {
-		return attempt.cancelOperation(ctx)
+	return attempt
+}
+
+func (handler *senderHandler) recordAdmittedTURN(
+	pathID v2signal.PeerPathID,
+	entry senderActiveTURNLane,
+	transport *ownedPeerDataChannel,
+) {
+	handler.mu.Lock()
+	if handler.stopping {
+		handler.mu.Unlock()
+		return
 	}
-	return nil
+	if !transport.setOnClosed(func() {
+		handler.turnLaneClosed(pathID, entry.lane)
+	}) {
+		handler.mu.Unlock()
+		return
+	}
+	path := handler.turnPaths[pathID]
+	path.draining = path.current
+	copied := entry
+	path.current = &copied
+	handler.turnPaths[pathID] = path
+	handler.mu.Unlock()
+}
+
+func (handler *senderHandler) turnLaneClosed(
+	pathID v2signal.PeerPathID,
+	lane session.LaneIdentity,
+) {
+	handler.mu.Lock()
+	defer handler.mu.Unlock()
+	path, exists := handler.turnPaths[pathID]
+	if !exists {
+		return
+	}
+	switch {
+	case path.current != nil && path.current.lane == lane:
+		path.current = path.draining
+		path.draining = nil
+	case path.draining != nil && path.draining.lane == lane:
+		path.draining = nil
+	default:
+		return
+	}
+	if path.current == nil {
+		delete(handler.turnPaths, pathID)
+	} else {
+		handler.turnPaths[pathID] = path
+	}
+}
+
+func (handler *senderHandler) scheduleRetireReplacedLane(
+	previous, successor session.LaneIdentity,
+) {
+	handler.mu.Lock()
+	if handler.stopping {
+		handler.mu.Unlock()
+		return
+	}
+	// Caller is an active attempt still counted in handler.work, so adding to
+	// handler.work here cannot race with stopAll's work.Wait().
+	handler.work.Add(1)
+	handler.mu.Unlock()
+	go func() {
+		defer handler.work.Done()
+		handler.session.RetireReplacedLane(previous, successor)
+	}()
 }
 
 func (handler *senderHandler) attemptDone(attempt *peerAttempt, result error) {
@@ -247,15 +344,8 @@ func (handler *senderHandler) attemptDone(attempt *peerAttempt, result error) {
 	handler.mu.Lock()
 	if handler.attempts[operation] == attempt {
 		delete(handler.attempts, operation)
-		path := handler.paths[binding.PeerPathID]
-		if path.current == attempt {
-			path.current = path.previous
-		}
-		path.previous = nil
-		if path.current == nil {
-			delete(handler.paths, binding.PeerPathID)
-		} else {
-			handler.paths[binding.PeerPathID] = path
+		if handler.inFlight[binding.PeerPathID] == attempt {
+			delete(handler.inFlight, binding.PeerPathID)
 		}
 		if !handler.stopping {
 			retired := retiredBinding{
@@ -303,15 +393,26 @@ func (handler *senderHandler) stopAll() {
 	}
 	handler.ingress.Wait()
 	handler.work.Wait()
-	handler.factory.native.CloseSession([16]byte(handler.session.ProtocolSessionID()))
 	handler.mu.Lock()
 	clear(handler.attempts)
-	clear(handler.paths)
+	clear(handler.inFlight)
+	clear(handler.turnPaths)
 	handler.evidenceAuthority.reset()
 	clear(handler.retiredOperations)
 	clear(handler.retiredBindings)
 	handler.replayBlockedUntil = time.Time{}
 	handler.mu.Unlock()
+}
+
+// Close releases session-scoped native connectivity resources after core has
+// shut down every admitted lane.
+func (handler *senderHandler) Close() {
+	if handler == nil {
+		return
+	}
+	handler.closeSessionOnce.Do(func() {
+		handler.factory.native.CloseSession([16]byte(handler.session.ProtocolSessionID()))
+	})
 }
 
 func (handler *senderHandler) closeInbox() {

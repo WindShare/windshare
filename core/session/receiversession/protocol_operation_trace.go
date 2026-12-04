@@ -9,6 +9,7 @@ func receiverPeerProtocolOutcome(termination PeerTermination, cause sessionobs.P
 	localStop := termination.Authority() == PeerTerminalAuthorityLocal &&
 		termination.Severity() == PeerTerminalOperationOnly &&
 		(termination.ConsequenceProvenance() == PeerProvenanceLocalExplicitStop ||
+			termination.ConsequenceProvenance() == PeerProvenanceLocalAdmitted ||
 			termination.ConsequenceProvenance() == PeerProvenanceLocalContextEnded)
 	if !localStop {
 		failure := sessionobs.ProtocolOperationCauseProtocolFailure
@@ -19,6 +20,8 @@ func receiverPeerProtocolOutcome(termination PeerTermination, cause sessionobs.P
 			failure = sessionobs.ProtocolOperationCauseReplayWindow
 		}
 		cause = cause.Merge(failure)
+	} else if termination.ConsequenceProvenance() == PeerProvenanceLocalAdmitted {
+		cause = cause.Merge(sessionobs.ProtocolOperationCauseAdmitted)
 	}
 	for _, diagnostic := range termination.diagnostics.components[:termination.diagnostics.count] {
 		component := sessionobs.ProtocolOperationCauseProtocolFailure

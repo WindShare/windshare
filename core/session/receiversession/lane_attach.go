@@ -5,7 +5,6 @@ import (
 	"errors"
 
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/internal/sessioncore"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -29,7 +28,7 @@ func (runtime *Runtime) RequestLane(
 			return protocolsession.LaneGrant{}, err
 		}
 		message, err := runtime.rpc.Await(ctx, call)
-		_ = runtime.rpc.CancelAndEnd(call, contentflow.CancelReasonOutputAbort)
+		_ = runtime.rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
 		if errors.Is(err, sessioncore.ErrOperationRetry) && attempt < maxOperationWindowRetries && runtime.rpc.Runtime().HasUsableLanes() {
 			continue
 		}

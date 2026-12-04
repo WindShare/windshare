@@ -19,6 +19,8 @@ import {
 } from '../session/identities'
 import {
   OPERATION_CANCEL_REASON,
+  type OperationCancelReason,
+  PeerSignalingRetired,
   SessionRuntimeError,
 } from '../session/runtime-types'
 import type { PeerOfferAttemptObserver } from './peer-offer'
@@ -200,16 +202,24 @@ export class SessionSignalingRoute implements SignalingRoute, PeerOfferAttemptOb
     this.#attempt.failed(failure)
   }
 
-  async close(
+  close(
     cause: unknown = new DOMException('Peer signaling route closed', 'AbortError'),
   ): Promise<void> {
+    return this.#end(cause, OPERATION_CANCEL_REASON.superseded)
+  }
+
+  retireAdmitted(): Promise<void> {
+    return this.#end(new PeerSignalingRetired(), OPERATION_CANCEL_REASON.admitted)
+  }
+
+  async #end(cause: unknown, protocolReason: OperationCancelReason): Promise<void> {
     if (this.#closed) return
     this.#closed = true
     const operation = this.#operation
     this.#operation = undefined
     if (operation !== undefined) {
       await this.#session.cancelOperation(operation, {
-        protocolReason: OPERATION_CANCEL_REASON.superseded,
+        protocolReason,
         cause,
       }).catch(() => undefined)
     }

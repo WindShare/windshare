@@ -74,7 +74,8 @@ func testSenderTURNRenewal(t *testing.T, cancelFirst bool) {
 		return oldOwner.Close() == nil
 	}
 	handler, ctx, stop, finished := startSenderTestRuntime(t, factory, session)
-	defer stopSenderTestRuntime(t, stop, finished)
+	stopRuntime := sync.OnceFunc(func() { stopSenderTestRuntime(t, stop, finished) })
+	defer stopRuntime()
 	defer finishDrain()
 	synctest.Wait()
 
@@ -125,14 +126,28 @@ func testSenderTURNRenewal(t *testing.T, cancelFirst bool) {
 	offer(current, refreshed.GrantID, false) // a still-negotiating predecessor owns the path
 	oldOwner = attach(oldPeer)
 	defer oldOwner.Close()
-	for i := 1; i < SenderMaxActivePeerAttemptsPerSession; i++ {
+	assertPeerState(t, func() bool {
+		handler.mu.Lock()
+		defer handler.mu.Unlock()
+		return handler.attempts[old.ID()] == nil && len(handler.inFlight) == 0 && len(handler.turnPaths) == 1
+	})
+	var directOps []p.Operation
+	for i := 0; i < SenderMaxActivePeerAttemptsPerSession; i++ {
 		direct := testBinding(byte(60 + i))
 		direct.PeerSlot = uint8(i)
-		offer(direct, p.TURNGrantID{}, true)
+		directOps = append(directOps, offer(direct, p.TURNGrantID{}, true))
 	}
-	offer(testBinding(85), p.TURNGrantID{}, false) // an unrelated ninth path still exceeds the session budget
+	offer(testBinding(85), p.TURNGrantID{}, false) // a ninth concurrent negotiation exceeds the session budget
+	if err := handler.Cancel(ctx, directOps[0]); err != nil {
+		t.Fatal(err)
+	}
+	assertPeerState(t, func() bool {
+		handler.mu.Lock()
+		defer handler.mu.Unlock()
+		return len(handler.inFlight) == SenderMaxActivePeerAttemptsPerSession-1
+	})
 	if cancelFirst {
-		if err := handler.Cancel(ctx, old); err != nil {
+		if err := handler.RetireSignaling(ctx, old); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -171,15 +186,6 @@ func testSenderTURNRenewal(t *testing.T, cancelFirst bool) {
 			t.Fatal(err)
 		}
 	}
-	newOwner := attach(newPeer)
-	defer newOwner.Close()
-	if exact := receiveTest(t, retired); exact != [2]coreSession.LaneIdentity{oldLane, newLane} {
-		t.Fatalf("retired wrong predecessor or successor: %v", exact)
-	}
-
-	third := grants("home")[0]
-	later := nextBinding(current)
-	offer(later, third.GrantID, false) // at most one previous transport can still be draining
 	candidate := v2signal.Candidate{Binding: current, Candidate: "candidate:successor"}
 	body, err := v2signal.EncodeCandidate(candidate)
 	if err != nil {
@@ -191,6 +197,27 @@ func testSenderTURNRenewal(t *testing.T, cancelFirst bool) {
 	if got := receiveTest(t, newPeer.added); got.Candidate != candidate.Candidate {
 		t.Fatalf("successor got %q", got.Candidate)
 	}
+	newOwner := attach(newPeer)
+	defer newOwner.Close()
+	if exact := receiveTest(t, retired); exact != [2]coreSession.LaneIdentity{oldLane, newLane} {
+		t.Fatalf("retired wrong predecessor or successor: %v", exact)
+	}
+
+	third := grants("home")[0]
+	later := nextBinding(current)
+	offer(later, third.GrantID, false) // at most one previous transport can still be draining
+	// Late candidates arriving after admission are retired cleanly without failing the operation.
+	if err := handler.HandleMessage(ctx, successor, testMessage(t, p.MessagePeerCandidate, successor.ID(), body)); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+	select {
+	case got := <-newPeer.added:
+		t.Fatalf("post-admission candidate reached Pion: %+v", got)
+	case failure := <-session.failures:
+		t.Fatalf("post-admission candidate emitted failure: %+v", failure)
+	default:
+	}
 	finishDrain()
 	receiveTest(t, oldPeer.closed)
 	synctest.Wait()
@@ -200,9 +227,11 @@ func testSenderTURNRenewal(t *testing.T, cancelFirst bool) {
 	offer(replay, third.GrantID, false)
 	offer(nextBinding(later), third.GrantID, true)
 	unattached := receiveTest(t, opened)
-	stop()
-	synctest.Wait()
-	if len(finished) != 0 || newPeer.closeCalls.Load() != 0 || unattached.closeCalls.Load() != 1 {
-		t.Fatal("sender shutdown lost ownership of a pending attempt or the installed lane's drain")
+	// Stopping the handler closes pending negotiations immediately without
+	// blocking on or closing admitted lanes owned by core.
+	stopRuntime()
+	if newPeer.closeCalls.Load() != 0 || unattached.closeCalls.Load() != 1 {
+		t.Fatalf("sender shutdown closes newPeer=%d unattached=%d, want 0 and 1",
+			newPeer.closeCalls.Load(), unattached.closeCalls.Load())
 	}
 }

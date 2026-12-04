@@ -259,7 +259,8 @@ func (factory *Factory) NewSenderPeerHandler(
 		turn:    turnsession.NewSender(turngrant.Trace{Sink: factory.trace, Session: session.ProtocolSessionID()}, factory.turnProvider, factory.now),
 		factory: factory, session: session, events: make(chan handlerEvent, capacity),
 		attempts:          make(map[protocolsession.OperationID]*peerAttempt),
-		paths:             make(map[v2signal.PeerPathID]senderPathAttempts),
+		inFlight:          make(map[v2signal.PeerPathID]*peerAttempt),
+		turnPaths:         make(map[v2signal.PeerPathID]senderTURNPath),
 		evidenceAuthority: newSenderEvidenceAuthority(factory.maxPeerPaths),
 		retiredOperations: make(map[protocolsession.OperationID]retiredBinding),
 		retiredBindings:   make(map[v2signal.Binding]retiredBinding),
@@ -347,6 +348,7 @@ const (
 	handlerCandidate
 	handlerReject
 	handlerCancel
+	handlerRetireSignaling
 )
 
 type handlerEvent struct {
@@ -368,9 +370,10 @@ type senderHandler struct {
 	closed  bool
 	ingress sync.WaitGroup
 
-	mu       sync.Mutex
-	attempts map[protocolsession.OperationID]*peerAttempt
-	paths    map[v2signal.PeerPathID]senderPathAttempts
+	mu        sync.Mutex
+	attempts  map[protocolsession.OperationID]*peerAttempt
+	inFlight  map[v2signal.PeerPathID]*peerAttempt
+	turnPaths map[v2signal.PeerPathID]senderTURNPath
 	// Evidence identity is scoped to the ProtocolSession, while replay
 	// tombstones intentionally expire. Keeping these authorities separate is
 	// what makes one (session,path,attempt,side) stream terminal exactly once.
@@ -381,6 +384,7 @@ type senderHandler struct {
 	stopping           bool
 	runtimeContext     context.Context
 	work               sync.WaitGroup
+	closeSessionOnce   sync.Once
 }
 
 type retiredBinding struct {
@@ -468,6 +472,21 @@ func (handler *senderHandler) Cancel(
 	ctx context.Context,
 	op protocolsession.Operation,
 ) error {
+	return handler.dispatchOperationLifecycle(ctx, op, handlerCancel)
+}
+
+func (handler *senderHandler) RetireSignaling(
+	ctx context.Context,
+	op protocolsession.Operation,
+) error {
+	return handler.dispatchOperationLifecycle(ctx, op, handlerRetireSignaling)
+}
+
+func (handler *senderHandler) dispatchOperationLifecycle(
+	ctx context.Context,
+	op protocolsession.Operation,
+	kind handlerEventKind,
+) error {
 	if op.ID().IsZero() {
 		return errors.Join(ErrProtocol, protocolsession.ErrInvalidOperationID)
 	}
@@ -479,7 +498,7 @@ func (handler *senderHandler) Cancel(
 	}
 	completed := make(chan error, 1)
 	if err := handler.enqueueCancellation(ctx, handlerEvent{
-		kind: handlerCancel, op: op, completed: completed,
+		kind: kind, op: op, completed: completed,
 	}); err != nil {
 		return err
 	}
@@ -552,7 +571,7 @@ func (handler *senderHandler) Run(ctx context.Context) error {
 }
 
 func (handler *senderHandler) handleRunEvent(ctx context.Context, event handlerEvent) error {
-	if event.kind != handlerCancel && !event.op.IsZero() && !event.op.IsActive() {
+	if event.kind != handlerCancel && event.kind != handlerRetireSignaling && !event.op.IsZero() && !event.op.IsActive() {
 		terminalErr := handler.terminalizeUnstartedOffer(event, handler.unstartedOfferFailure())
 		if event.completed != nil {
 			event.completed <- nil
@@ -580,6 +599,8 @@ func (handler *senderHandler) handleRunEvent(ctx context.Context, event handlerE
 		rejected = event.rejection
 	case handlerCancel:
 		err = handler.cancelAttempt(ctx, event.op.ID())
+	case handlerRetireSignaling:
+		err = handler.retireAttemptSignaling(ctx, event.op.ID())
 	default:
 		return ErrProtocol
 	}

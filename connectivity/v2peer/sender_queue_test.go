@@ -70,6 +70,12 @@ type handshakeOperation struct {
 	sender *peerAttempt
 }
 
+func (o *handshakeOperation) RetireAdmitted() ReceiverSignalingTermination {
+	terminal := o.receiverTestOperation.RetireAdmitted()
+	_ = o.sender.retireSignaling(context.Background())
+	return terminal
+}
+
 func (o *handshakeOperation) Terminate(ctx context.Context) ReceiverSignalingTermination {
 	terminal := o.receiverTestOperation.Terminate(ctx)
 	_ = o.sender.cancelOperation(ctx)

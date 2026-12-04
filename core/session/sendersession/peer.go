@@ -104,13 +104,22 @@ type PeerSession interface {
 	SendTURNControl(context.Context, []byte) error
 }
 
-// PeerHandler owns provider policy, SDP/ICE interpretation, and physical
-// PeerConnection lifetime outside core. Run must synchronously close all owned
-// attempts before returning so ProtocolSession termination cannot leak peers.
+// PeerHandler owns provider policy, SDP/ICE interpretation, and pre-admission
+// PeerConnection negotiation outside core. Cancel aborts an in-flight attempt
+// and its pre-admission work. RetireSignaling reports that the peer claims the
+// lane was admitted and retired the peer_offer signaling route; implementations
+// must verify local authenticated settlement before keeping the attempt alive
+// and otherwise treat premature retirement as Cancel. Run must synchronously
+// close all in-flight (unadmitted) attempts before returning so ProtocolSession
+// termination cannot leak pending peers, without blocking on already-admitted
+// lanes owned by core. Close releases session-scoped native connectivity
+// resources after core has shut down every admitted lane.
 type PeerHandler interface {
 	protocolsession.MessageHandler
 	Cancel(context.Context, protocolsession.Operation) error
+	RetireSignaling(context.Context, protocolsession.Operation) error
 	Run(context.Context) error
+	Close()
 }
 
 // PeerHandlerFactory creates one isolated signaling owner per

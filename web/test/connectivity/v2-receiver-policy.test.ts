@@ -666,18 +666,18 @@ describe('v2 receiver immediate dual-path policy', () => {
     await turn()
     expect(lanes.laneIds()).toEqual([1, 2])
     await turn()
-    expect(offers.routeCloseCalls).toBe(1)
+    expect(offers.routeRetireCalls).toBe(1)
     expect(offers.peerCloseCalls).toBe(0)
 
     session.detach(2)
     await waitForMicrotaskCondition(
       'detached peer cleanup and supervisor recovery',
-      () => offers.peerCloseCalls === 1 && offers.routeCloseCalls === 1 && offers.calls === 2,
+      () => offers.peerCloseCalls === 1 && offers.routeRetireCalls === 1 && offers.calls === 2,
     )
     session.detach(2)
     await turn()
     expect(offers.peerCloseCalls).toBe(1)
-    expect(offers.routeCloseCalls).toBe(1)
+    expect(offers.routeRetireCalls).toBe(1)
 
     expect(lanes.laneIds()).toEqual([1])
     await expect(lanes.fetch(
@@ -693,17 +693,17 @@ describe('v2 receiver immediate dual-path policy', () => {
     await turn()
     expect(shutdownSettled).toBe(false)
     expect(offers.peerCloseCalls).toBe(1)
-    expect(offers.routeCloseCalls).toBe(1)
+    expect(offers.routeRetireCalls).toBe(1)
 
     offers.releasePeerClose()
     await turn()
     expect(shutdownSettled).toBe(false)
 
-    offers.releaseRouteClose()
+    offers.releaseRouteRetire()
     await shutdown
     expect(shutdownSettled).toBe(true)
     expect(offers.peerCloseCalls).toBe(1)
-    expect(offers.routeCloseCalls).toBe(1)
+    expect(offers.routeRetireCalls).toBe(1)
   })
 
   it('keeps relay and the ProtocolSession usable through wave and session exhaustion', async () => {

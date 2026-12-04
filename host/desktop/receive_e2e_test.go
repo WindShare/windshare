@@ -134,10 +134,14 @@ func (e2eNoopPeerHandler) HandleMessage(context.Context, protocolsession.Operati
 	return nil
 }
 func (e2eNoopPeerHandler) Cancel(context.Context, protocolsession.Operation) error { return nil }
+func (e2eNoopPeerHandler) RetireSignaling(context.Context, protocolsession.Operation) error {
+	return nil
+}
 func (e2eNoopPeerHandler) Run(ctx context.Context) error {
 	<-ctx.Done()
 	return nil
 }
+func (e2eNoopPeerHandler) Close() {}
 
 func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

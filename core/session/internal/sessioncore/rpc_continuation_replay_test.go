@@ -13,7 +13,6 @@ import (
 
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
@@ -785,7 +784,7 @@ func TestRPCContinuationCancelInFlightPreAcceptanceFailureReleasesPin(t *testing
 }
 
 func TestRPCCancelOnReplacementLaneDoesNotReplayCancelledRequest(t *testing.T) {
-	cancelBody, err := contentflow.EncodeCancelReason(contentflow.CancelReasonOutputAbort)
+	cancelBody, err := protocolsession.EncodeCancelReason(protocolsession.CancelReasonOutputAbort)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -822,7 +821,7 @@ func TestRPCCancelOnReplacementLaneDoesNotReplayCancelledRequest(t *testing.T) {
 		stopWriterBeforeAdmission(t, fixture.preferred.writer)
 		startContinuationReplayWriter(t, fixture.replacement.writer)
 
-		if cancelErr := fixture.rpc.CancelAndEnd(fixture.call, contentflow.CancelReasonOutputAbort); cancelErr != nil {
+		if cancelErr := fixture.rpc.CancelAndEnd(fixture.call, protocolsession.CancelReasonOutputAbort); cancelErr != nil {
 			t.Fatalf("CancelAndEnd: %v", cancelErr)
 		}
 		assertSingleCancelOnly(t, fixture)
@@ -857,7 +856,7 @@ func TestRPCCancelOnReplacementLaneDoesNotReplayCancelledRequest(t *testing.T) {
 			}
 		}
 
-		if cancelErr := fixture.rpc.CancelAndEnd(fixture.call, contentflow.CancelReasonOutputAbort); cancelErr != nil {
+		if cancelErr := fixture.rpc.CancelAndEnd(fixture.call, protocolsession.CancelReasonOutputAbort); cancelErr != nil {
 			t.Fatalf("CancelAndEnd with 1 queue slot left: %v", cancelErr)
 		}
 		startContinuationReplayWriter(t, fixture.replacement.writer)

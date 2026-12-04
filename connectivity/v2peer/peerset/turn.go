@@ -19,9 +19,13 @@ const (
 	grantResponseTimeout = 8 * time.Second
 	turnSettlingPeriod   = 2 * time.Second
 
-	turnReasonContentStalled    = "content_stalled"
-	turnReasonCredentialRefresh = "credential_refresh"
-	turnReasonLaneLost          = "lane_lost"
+	turnReasonContentStalled     = "content_stalled"
+	turnReasonCredentialRefresh  = "credential_refresh"
+	turnReasonLaneLost           = "lane_lost"
+	turnReasonNegotiationFailed  = "negotiation_failed"
+	turnReasonOwnerClosed        = "owner_closed"
+	turnReasonSessionUnavailable = "session_unavailable"
+	turnReasonSessionUnsafe      = "session_unsafe"
 )
 
 var turnBackoff = [...]time.Duration{2 * time.Second, 10 * time.Second, 30 * time.Second}

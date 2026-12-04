@@ -628,7 +628,7 @@ func monitorOutcomeFromPeerSetResult(result peerset.Result) receiverPeerMonitorO
 		retainedCause: result.Cause,
 	}
 }
-func (adapter receiverPeerFactoryAdapter) startPeerSet(ctx context.Context, signaling v2peer.ReceiverSignaling, lanes v2peer.ReceiverLaneSession) (receiverPeerAttempt, error) {
+func (adapter receiverPeerFactoryAdapter) startPeerSet(ctx context.Context, signaling v2peer.ReceiverSignaling, lanes peerset.ReceiverLaneSession) (receiverPeerAttempt, error) {
 	demand := adapter.options.demand
 	if demand == peerset.NoDemand {
 		demand = peerset.ContentDemand

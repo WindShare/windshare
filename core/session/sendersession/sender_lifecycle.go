@@ -28,7 +28,8 @@ func (mux cancelMux) HandleMessage(
 	if !ok {
 		return session.ErrRuntimeConfig
 	}
-	if _, err := contentflow.DecodeCancelReason(message.Body()); err != nil {
+	reason, err := protocolsession.DecodeCancelReason(message.Body())
+	if err != nil {
 		return err
 	}
 	if op.IsZero() || op.ID() != operationID {
@@ -47,6 +48,9 @@ func (mux cancelMux) HandleMessage(
 		protocolsession.MessageReleaseLease, protocolsession.MessageRequestBlocks:
 		return mux.content.HandleMessage(ctx, op, message)
 	case protocolsession.MessagePeerOffer:
+		if reason == protocolsession.CancelReasonAdmitted {
+			return mux.peer.RetireSignaling(ctx, op)
+		}
 		return mux.peer.Cancel(ctx, op)
 	case protocolsession.MessageLaneAttach:
 		return nil

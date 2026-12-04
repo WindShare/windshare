@@ -9,6 +9,7 @@ export const OPERATION_CANCEL_REASON = Object.freeze({
   outputAbort: 3,
   timeout: 4,
   laneRace: 5,
+  admitted: 6,
 } as const)
 
 export type OperationCancelReason =
@@ -21,6 +22,14 @@ export class OperationCancellationError extends Error {
   constructor(protocolReason: OperationCancelReason, message: string) {
     super(message)
     this.protocolReason = protocolReason
+  }
+}
+
+/** Non-failure retirement reason when peer_offer signaling ends after lane admission. */
+export class PeerSignalingRetired extends OperationCancellationError {
+  constructor(message = 'Peer lane admitted') {
+    super(OPERATION_CANCEL_REASON.admitted, message)
+    this.name = 'PeerSignalingRetired'
   }
 }
 

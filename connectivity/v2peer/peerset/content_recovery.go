@@ -33,7 +33,7 @@ func (s *ReceiverSession) recoverContentDemand(lanes *transferlanes.Set) []trans
 
 func (p *Path) recoverContentGeneration(identity transferlanes.Identity) bool {
 	p.mu.Lock()
-	if p.ctx.Err() != nil || p.demand != ContentDemand || p.current == nil ||
+	if p.ctx.Err() != nil || p.demand != ContentDemand || p.laneDone == nil ||
 		p.lane.ID != identity.ID || p.lane.Epoch != identity.Epoch || p.restartCause != nil {
 		p.mu.Unlock()
 		return false

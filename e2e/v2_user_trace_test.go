@@ -106,7 +106,7 @@ func assertV5ProducerFactsPrecedeCommandResult(t *testing.T, component string, r
 	}
 	for index := terminal + 1; index < len(records); index++ {
 		switch event := records[index].Event; event {
-		case "engine_task_observed", "relay_lifecycle", "webrtc_lifecycle", "peer_attempt", "receiver_termination", "lane_settlement":
+		case "engine_task_observed", "relay_lifecycle", "webrtc_lifecycle", "peer_attempt", "receiver_termination", "direct_path_admitted", "direct_path_closed", "lane_settlement":
 			t.Fatalf("%s user trace emitted %s after its command result", component, event)
 		}
 	}
@@ -425,6 +425,12 @@ func validateV5DiagnosticRecord(t *testing.T, record v5TraceRecord) {
 			record.Correlation.LaneID == nil || record.Correlation.LaneEpoch == nil {
 			t.Fatalf("%s lacks protocol session and lane correlation", record.Event)
 		}
+	case "direct_path_admitted", "direct_path_closed":
+		if record.Correlation == nil || record.Correlation.ProtocolSessionID == "" ||
+			record.Correlation.PeerPathID == "" || record.Correlation.PeerAttemptID == "" ||
+			record.Correlation.LaneID == nil || record.Correlation.LaneEpoch == nil {
+			t.Fatalf("%s lacks protocol session, peer path, attempt, or lane correlation", record.Event)
+		}
 	case "protocol_operation", "sender_content_decision", "protocol_response_send_not_started", "protocol_response_send_returned", "protocol_send_attempt_settled", "protocol_error_received":
 		if record.Correlation == nil || record.Correlation.ProtocolSessionID == "" ||
 			record.Correlation.ProtocolOperationID == "" {
@@ -650,7 +656,8 @@ func assertV2UserTraceProductDiagnostics(t *testing.T, process *v2Process, recei
 		case "lane_adopted":
 			laneAdoptions++
 		case "receiver_termination":
-			if v5TraceStringField(t, record.Payload, "local_stop_reason") == "normal_completion" {
+			if v5TraceStringField(t, record.Payload, "disposition") == "admitted" ||
+				v5TraceStringField(t, record.Payload, "local_stop_reason") == "normal_completion" {
 				receiverCompleted = true
 			}
 		case "fallback":
@@ -680,6 +687,15 @@ func assertV2UserTraceTransportDiagnostics(
 	records, _ := readV5UserTrace(t, process.userTracePath, process.userTraceCommand)
 	delivered := false
 	receiverCompleted := false
+	directAdmitted := make(map[string]struct{})
+	directClosed := make(map[string]struct{})
+	var deliveredLane string
+	laneKey := func(c *v5TraceCorrelation) string {
+		if c == nil || c.LaneID == nil || c.LaneEpoch == nil {
+			return ""
+		}
+		return fmt.Sprintf("%s/%d/%d", c.ProtocolSessionID, *c.LaneID, *c.LaneEpoch)
+	}
 	for _, record := range records {
 		switch record.Event {
 		case "lane_settlement":
@@ -687,9 +703,17 @@ func assertV2UserTraceTransportDiagnostics(
 				v5TraceDecimalField(t, record.Payload, "delivered_blocks") > 0 &&
 				v5TraceDecimalField(t, record.Payload, "delivered_bytes") > 0 {
 				delivered = true
+				deliveredLane = laneKey(record.Correlation)
+			}
+		case "direct_path_admitted":
+			directAdmitted[laneKey(record.Correlation)] = struct{}{}
+		case "direct_path_closed":
+			if v5TraceStringField(t, record.Payload, "reason") == "owner_closed" {
+				directClosed[laneKey(record.Correlation)] = struct{}{}
 			}
 		case "receiver_termination":
-			if v5TraceStringField(t, record.Payload, "local_stop_reason") == "normal_completion" {
+			if v5TraceStringField(t, record.Payload, "disposition") == "admitted" ||
+				v5TraceStringField(t, record.Payload, "local_stop_reason") == "normal_completion" {
 				receiverCompleted = true
 			}
 		case "fallback":
@@ -699,8 +723,16 @@ func assertV2UserTraceTransportDiagnostics(
 	if !delivered {
 		t.Fatalf("user trace omitted authenticated %s lane delivery", wantRoute)
 	}
-	if requireReceiverTermination && !receiverCompleted {
-		t.Fatal("direct transfer trace omitted normal receiver termination")
+	if requireReceiverTermination {
+		if !receiverCompleted {
+			t.Fatal("direct transfer trace omitted admitted or completed receiver termination")
+		}
+		if _, ok := directAdmitted[deliveredLane]; !ok {
+			t.Fatalf("direct transfer trace omitted direct_path_admitted for lane %q", deliveredLane)
+		}
+		if _, ok := directClosed[deliveredLane]; !ok {
+			t.Fatalf("direct transfer trace omitted direct_path_closed(owner_closed) for lane %q", deliveredLane)
+		}
 	}
 }
 

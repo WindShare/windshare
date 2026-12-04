@@ -47,6 +47,7 @@ type PeerTerminalProvenance uint16
 const (
 	receiverPeerTerminalProvenanceInvalid PeerTerminalProvenance = iota
 	PeerProvenanceLocalExplicitStop
+	PeerProvenanceLocalAdmitted
 	PeerProvenanceLocalContextEnded
 	PeerProvenanceLocalOperationContract
 	PeerProvenanceRemoteOperationRejected

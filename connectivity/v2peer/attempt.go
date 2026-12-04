@@ -36,10 +36,11 @@ const (
 )
 
 var (
-	errCandidateLimit   = errors.New("ICE candidate limit exceeded")
-	errChannelAdmission = errors.New("peer DataChannel admission failed")
-	errAnswerDropped    = errors.New("peer answer operation was retired before delivery")
-	errCandidateDropped = errors.New("peer candidate operation was retired before delivery")
+	errCandidateLimit           = errors.New("ICE candidate limit exceeded")
+	errChannelAdmission         = errors.New("peer DataChannel admission failed")
+	errDuplicatePeerDataChannel = errors.New("peer created more than one DataChannel")
+	errAnswerDropped            = errors.New("peer answer operation was retired before delivery")
+	errCandidateDropped         = errors.New("peer candidate operation was retired before delivery")
 )
 
 type peerOperationRejection struct {
@@ -52,13 +53,15 @@ func (rejection *peerOperationRejection) Error() string { return rejection.messa
 func (rejection *peerOperationRejection) Unwrap() error { return rejection.cause }
 
 type peerAttemptConfig struct {
-	turnServiceID string
-	replacesTURN  *session.LaneIdentity
-	factory       *Factory
-	session       sendersession.PeerSession
-	operation     protocolsession.Operation
-	offer         v2signal.Offer
-	onDone        func(*peerAttempt, error)
+	turnServiceID      string
+	replacesTURN       *session.LaneIdentity
+	factory            *Factory
+	session            sendersession.PeerSession
+	operation          protocolsession.Operation
+	offer              v2signal.Offer
+	onTURNAdmitted     func(v2signal.PeerPathID, senderActiveTURNLane, *ownedPeerDataChannel)
+	retireReplacedTURN func(session.LaneIdentity, session.LaneIdentity)
+	onDone             func(*peerAttempt, error)
 }
 
 type attemptEventKind uint8
@@ -69,9 +72,9 @@ const (
 	attemptDataChannel
 	attemptDataChannelOpen
 	attemptAdmission
-	attemptChannelDone
 	attemptConnectionFailed
 	attemptOperationCanceled
+	attemptSignalingRetired
 )
 
 type attemptEvent struct {
@@ -85,6 +88,35 @@ type attemptEvent struct {
 	admissionContext context.Context
 }
 
+// senderCallbackSink decouples long-lived PeerConnection callbacks from the
+// negotiation attempt so exiting after admission releases peerAttempt memory
+// while post-admission ICE/protocol failures still retire the admitted channel.
+type senderCallbackSink struct {
+	attempt             atomic.Pointer[peerAttempt]
+	dataChannelReceived atomic.Bool
+	dataChannels        DataChannelAdapter
+	transportFailure    *peerChannelFailure
+}
+
+func (sink *senderCallbackSink) push(event attemptEvent) {
+	if attempt := sink.attempt.Load(); attempt != nil {
+		attempt.push(event)
+		return
+	}
+	if event.channel != nil {
+		_ = event.channel.Close()
+	}
+	if event.completed != nil {
+		close(event.completed)
+	}
+}
+
+func (sink *senderCallbackSink) detach() {
+	if sink != nil {
+		sink.attempt.Store(nil)
+	}
+}
+
 type peerAttempt struct {
 	releaseTURN func()
 	config      peerAttemptConfig
@@ -95,10 +127,12 @@ type peerAttempt struct {
 
 	cancelMu                 sync.Mutex
 	cancel                   context.CancelCauseFunc
-	installedLane            atomic.Pointer[session.LaneIdentity]
-	dataChannelReceived      atomic.Bool
 	operationCancelRequested atomic.Bool
+	signalingRetired         atomic.Bool
 	done                     chan struct{}
+
+	callbackSinkInit sync.Once
+	callbackSink     *senderCallbackSink
 
 	phases          *peerPhaseLifecycle
 	admissionMu     sync.Mutex
@@ -109,7 +143,7 @@ type peerAttempt struct {
 }
 
 func newPeerAttempt(config peerAttemptConfig) *peerAttempt {
-	return &peerAttempt{
+	attempt := &peerAttempt{
 		config: config,
 		recorder: newSenderAttemptRecorder(
 			config.factory, config.session.ProtocolSessionID(), config.offer.Binding, config.operation.ID(),
@@ -122,11 +156,31 @@ func newPeerAttempt(config peerAttemptConfig) *peerAttempt {
 			config.factory.admissionBudget,
 		),
 	}
+	attempt.ensureCallbackSink()
+	return attempt
+}
+
+func (attempt *peerAttempt) ensureCallbackSink() *senderCallbackSink {
+	attempt.callbackSinkInit.Do(func() {
+		var adapter DataChannelAdapter
+		if attempt.config.factory != nil {
+			adapter = attempt.config.factory.dataChannels
+		}
+		sink := &senderCallbackSink{
+			dataChannels:     adapter,
+			transportFailure: &peerChannelFailure{},
+		}
+		sink.attempt.Store(attempt)
+		attempt.callbackSink = sink
+	})
+	return attempt.callbackSink
 }
 
 func (attempt *peerAttempt) binding() v2signal.Binding { return attempt.config.offer.Binding }
 
-func (attempt *peerAttempt) attached() bool { return attempt.installedLane.Load() != nil }
+func (attempt *peerAttempt) admitted() bool {
+	return attempt.phases != nil && attempt.phases.admitted()
+}
 
 func (attempt *peerAttempt) operationID() protocolsession.OperationID {
 	return attempt.config.operation.ID()
@@ -141,9 +195,9 @@ func (attempt *peerAttempt) start(parent context.Context, work *sync.WaitGroup, 
 		defer work.Done()
 		result := attempt.run(ctx, grant)
 		attempt.closeInbox()
-		close(attempt.done)
 		cancel(result)
 		attempt.config.onDone(attempt, result)
+		close(attempt.done)
 	}()
 }
 
@@ -185,8 +239,22 @@ func (attempt *peerAttempt) cancelOperation(ctx context.Context) error {
 	// exists. Admitted lanes still use the existing settlement arbitration.
 	attempt.operationCancelRequested.Store(true)
 	attempt.phases.cancelBeforeAdmission(context.Canceled)
+	return attempt.pushAndAwait(ctx, attemptOperationCanceled)
+}
+
+func (attempt *peerAttempt) retireSignaling(ctx context.Context) error {
+	if !attempt.authenticatedSettlementBegan() {
+		// A legitimate receiver cannot observe LaneAccept before the sender
+		// authenticates LaneHello and begins settlement; treat an earlier
+		// retirement claim as a normal cancellation.
+		return attempt.cancelOperation(ctx)
+	}
+	return attempt.pushAndAwait(ctx, attemptSignalingRetired)
+}
+
+func (attempt *peerAttempt) pushAndAwait(ctx context.Context, kind attemptEventKind) error {
 	completed := make(chan struct{})
-	attempt.push(attemptEvent{kind: attemptOperationCanceled, completed: completed})
+	attempt.push(attemptEvent{kind: kind, completed: completed})
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -228,6 +296,7 @@ func (attempt *peerAttempt) push(event attemptEvent) {
 }
 
 func (attempt *peerAttempt) closeInbox() {
+	attempt.ensureCallbackSink().detach()
 	attempt.inboxMu.Lock()
 	if attempt.closed {
 		attempt.inboxMu.Unlock()
@@ -267,7 +336,7 @@ func (attempt *peerAttempt) finish(
 	return attempt.deliverFailure(
 		ctx,
 		result,
-		operationCanceled || errors.Is(primary, errAnswerDropped) || errors.Is(primary, errCandidateDropped),
+		operationCanceled || attempt.signalingRetired.Load() || errors.Is(primary, errAnswerDropped) || errors.Is(primary, errCandidateDropped),
 	)
 }
 
@@ -280,8 +349,9 @@ type attemptExecution struct {
 	children               sync.WaitGroup
 	phaseContext           context.Context
 	transport              *ownedPeerDataChannel
-	transportFailure       peerChannelFailure
+	callbackSink           *senderCallbackSink
 	openTransition         <-chan struct{}
+	cancelCandidates       context.CancelFunc
 	candidateWriter        *candidatewriter.Writer
 	localCandidates        int
 	remoteCandidates       int
@@ -296,8 +366,13 @@ func newAttemptExecution(
 	ctx context.Context,
 	peer PeerConnection,
 ) *attemptExecution {
-	execution := &attemptExecution{attempt: attempt, ctx: ctx, peer: peer, signaling: true}
-	execution.candidateWriter = candidatewriter.New(ctx, attempt.config.factory.maxCandidates, func(ctx context.Context, body []byte) (bool, error) {
+	candidateContext, cancelCandidates := context.WithCancel(ctx)
+	execution := &attemptExecution{
+		attempt: attempt, ctx: ctx, peer: peer,
+		callbackSink: attempt.ensureCallbackSink(), signaling: true,
+		cancelCandidates: cancelCandidates,
+	}
+	execution.candidateWriter = candidatewriter.New(candidateContext, attempt.config.factory.maxCandidates, func(ctx context.Context, body []byte) (bool, error) {
 		disposition, err := attempt.config.session.SendPeerControl(ctx, attempt.config.operation, protocolsession.MessagePeerCandidate, body)
 		if err == nil && disposition == protocolsession.OperationDrop {
 			err = errCandidateDropped
@@ -310,15 +385,18 @@ func newAttemptExecution(
 func (execution *attemptExecution) registerCallbacks() {
 	observePeerICE(execution.peer, execution.attempt.phases)
 	accept := candidateAdmission(execution.peer, execution.attempt.config.factory.maxCandidates)
+	sink := execution.callbackSink
+	binding := execution.attempt.binding()
+	transportFailure := sink.transportFailure
 	execution.peer.OnICECandidate(func(candidate *pion.ICECandidate) {
 		if !accept(candidate) {
 			return
 		}
 		value := candidate.ToJSON()
-		execution.attempt.push(attemptEvent{
+		sink.push(attemptEvent{
 			kind: attemptLocalCandidate,
 			candidate: v2signal.Candidate{
-				Binding: execution.attempt.binding(), Candidate: value.Candidate,
+				Binding: binding, Candidate: value.Candidate,
 				SDPMid: value.SDPMid, SDPMLineIndex: value.SDPMLineIndex,
 				UsernameFragment: value.UsernameFragment,
 			},
@@ -326,13 +404,13 @@ func (execution *attemptExecution) registerCallbacks() {
 	})
 	execution.peer.OnConnectionStateChange(func(state pion.PeerConnectionState) {
 		if state == pion.PeerConnectionStateFailed {
-			execution.transportFailure.fail(errPeerConnectionFailed)
-			execution.attempt.push(attemptEvent{
+			transportFailure.fail(errPeerConnectionFailed)
+			sink.push(attemptEvent{
 				kind: attemptConnectionFailed, err: errPeerConnectionFailed,
 			})
 		}
 	})
-	execution.peer.OnDataChannel(execution.attempt.receiveDataChannel)
+	execution.peer.OnDataChannel(sink.receiveDataChannel)
 }
 
 func (execution *attemptExecution) negotiate() error {
@@ -384,8 +462,12 @@ func (execution *attemptExecution) negotiate() error {
 }
 
 func (execution *attemptExecution) close(result error) error {
+	if execution.cancelCandidates != nil {
+		execution.cancelCandidates()
+	}
 	execution.candidateWriter.Stop()
 	defer execution.candidateWriter.Close()
+	execution.callbackSink.detach()
 	execution.attempt.stop(result)
 	execution.attempt.phases.terminate(result)
 	var teardown peerTransportTeardown
@@ -395,7 +477,7 @@ func (execution *attemptExecution) close(result error) error {
 		_ = execution.transport.closeIfUnconsumed()
 	}
 	execution.children.Wait()
-	if execution.transport != nil {
+	if execution.transport != nil && !execution.attempt.admitted() {
 		teardown = execution.transport.teardownSnapshot()
 	}
 	return teardown.cause()
@@ -448,8 +530,8 @@ func (execution *attemptExecution) settleLoopTermination(cause error) (bool, err
 	if !owned {
 		return true, cause
 	}
-	if admitted && execution.ctx.Err() == nil {
-		return false, nil
+	if admitted {
+		return true, nil
 	}
 	return true, admissionErr
 }
@@ -474,21 +556,19 @@ func (execution *attemptExecution) handleEvent(event attemptEvent) (bool, error)
 		execution.attempt.recorder.dataChannelOpened(execution.candidateCounts())
 		return false, nil
 	case attemptAdmission:
-		owned, admitted, err := execution.acceptAdmission(event)
+		owned, _, err := execution.acceptAdmission(event)
 		if !owned {
 			return false, nil
 		}
-		if admitted {
-			execution.stopLocalCandidates()
-		}
-		execution.terminalAuthority = !admitted
-		return !admitted, err
-	case attemptChannelDone:
-		return true, execution.channelClosed(event.err)
+		execution.stopLocalCandidates()
+		execution.terminalAuthority = true
+		return true, err
 	case attemptConnectionFailed:
 		return true, event.err
 	case attemptOperationCanceled:
 		return execution.cancelOperation(event)
+	case attemptSignalingRetired:
+		return execution.retireSignaling(event)
 	default:
 		return true, ErrProtocol
 	}
@@ -537,22 +617,41 @@ func (execution *attemptExecution) stopLocalCandidates() {
 		return
 	}
 	execution.localCandidatesStopped = true
+	if execution.cancelCandidates != nil {
+		execution.cancelCandidates()
+	}
 	execution.candidateWriter.Stop()
 }
 
-func (execution *attemptExecution) sendLocalCandidate(candidate v2signal.Candidate) error {
+func (execution *attemptExecution) localCandidatesClosed() bool {
 	if !execution.signaling || execution.localCandidatesStopped {
+		return true
+	}
+	if execution.attempt.admissionBegan() {
+		execution.stopLocalCandidates()
+		return true
+	}
+	return false
+}
+
+func (execution *attemptExecution) sendLocalCandidate(candidate v2signal.Candidate) error {
+	if execution.localCandidatesClosed() {
 		return nil
 	}
 	body, err := v2signal.EncodeCandidate(candidate)
 	if err != nil {
 		return err
 	}
-	if err := execution.candidateWriter.Enqueue(body); errors.Is(err, candidatewriter.ErrLimit) {
-		return errCandidateLimit
-	} else {
+	if err := execution.candidateWriter.Enqueue(body); err != nil {
+		if errors.Is(err, candidatewriter.ErrLimit) {
+			return errCandidateLimit
+		}
+		if execution.localCandidatesClosed() {
+			return nil
+		}
 		return err
 	}
+	return nil
 }
 
 func (execution *attemptExecution) acceptCandidateDelivery(delivery candidatewriter.Result) error {
@@ -563,26 +662,13 @@ func (execution *attemptExecution) acceptCandidateDelivery(delivery candidatewri
 		execution.localCandidates++
 		execution.attempt.recorder.recordCandidateCounts(execution.candidateCounts())
 	}
-	if execution.localCandidatesStopped {
-		// Stopping the candidate writer on DataChannel Open cancels any
-		// in-flight candidate send; local shutdown is not a peer failure.
+	if execution.localCandidatesClosed() {
+		// Once DataChannel Open enters admission (or local emission stops),
+		// stopping the candidate writer or a racing RetireSignaling drop is not
+		// a peer failure and must not cancel the admission context.
 		return nil
 	}
 	return delivery.Err
-}
-
-func (execution *attemptExecution) channelClosed(channelErr error) error {
-	if execution.operationCanceled {
-		return nil
-	}
-	if execution.attempt.attached() && channelErr == nil {
-		return nil
-	}
-	return errors.Join(
-		errChannelAdmission,
-		channelErr,
-		errors.New("peer channel closed before operation cancellation"),
-	)
 }
 
 func (execution *attemptExecution) candidateCounts() SenderCandidateCounts {
@@ -591,18 +677,37 @@ func (execution *attemptExecution) candidateCounts() SenderCandidateCounts {
 	}
 }
 
-func (execution *attemptExecution) cancelOperation(event attemptEvent) (bool, error) {
-	execution.operationCanceled = true
+func (execution *attemptExecution) retireSignaling(event attemptEvent) (bool, error) {
+	if !execution.attempt.authenticatedSettlementBegan() {
+		return execution.cancelOperation(event)
+	}
 	execution.signaling = false
-	execution.candidateWriter.Stop()
+	execution.stopLocalCandidates()
 	if event.completed != nil {
 		close(event.completed)
 	}
+	// Receiver retired peer_offer after observing LaneAccept. Keep the
+	// in-flight admission settlement intact without aborting admission.
+	execution.attempt.signalingRetired.Store(true)
+	return false, nil
+}
+
+func (execution *attemptExecution) cancelOperation(event attemptEvent) (bool, error) {
+	execution.signaling = false
+	execution.stopLocalCandidates()
+	if event.completed != nil {
+		close(event.completed)
+	}
+	execution.operationCanceled = true
 	owned, admitted, admissionErr := execution.settleAdmissionAtTerminal(context.Canceled)
 	if owned {
-		return !admitted, admissionErr
+		execution.terminalAuthority = true
+		if admitted {
+			return true, nil
+		}
+		return true, admissionErr
 	}
-	return !execution.attempt.attached(), nil
+	return true, nil
 }
 
 func candidateInit(candidate v2signal.Candidate) pion.ICECandidateInit {

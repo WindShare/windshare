@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	diag "github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session"
@@ -84,59 +85,89 @@ func (m *turnManager) start(now time.Time, l *turnLeg, g p.TURNGrant) {
 		return
 	}
 	binding := v2signal.Binding{Purpose: v2signal.TURNRelay, PeerPathID: *path, PeerSlot: ordinal.Slot, AttemptID: attempt, AttemptSequence: ordinal.Sequence}
-	go func() {
-		defer close(l.done)
-		reason := "negotiation_failed"
-		defer func() {
-			if l.stalledClose.Load() {
-				reason = turnReasonContentStalled
-			}
-			m.tracePath("turn_path_closed", g, binding, l.lane, reason)
-		}()
-		a, err := m.negotiate(ctx, binding, g)
-		if err != nil {
-			return
+	go m.runLeg(ctx, l, g, binding)
+}
+
+func (m *turnManager) runLeg(ctx context.Context, l *turnLeg, g p.TURNGrant, binding v2signal.Binding) {
+	defer close(l.done)
+	reason := turnReasonNegotiationFailed
+	defer func() {
+		if l.stalledClose.Load() && reason != turnReasonSessionUnsafe {
+			reason = turnReasonContentStalled
 		}
-		defer a.Close()
-		select {
-		case <-a.Done():
-		case <-a.Ready():
-		case <-ctx.Done():
-		}
-		// Join the single negotiation before checking for a racing authenticated attachment.
-		if ctx.Err() != nil {
+		m.tracePath("turn_path_closed", g, binding, l.lane, reason)
+	}()
+	a, err := m.negotiate(ctx, binding, g)
+	if err != nil {
+		return
+	}
+	var lane session.LaneIdentity
+	defer func() {
+		if a != nil {
 			_ = a.Close()
-		}
-		lane, ok := a.Lane()
-		if ok {
-			defer m.runtime.DetachLane(lane)
-		}
-		if ctx.Err() != nil {
-			reason = "owner_closed"
-			return
-		}
-		if !ok {
-			return
-		}
-		done, usable := m.runtime.UsableLaneDone(lane)
-		if !usable || signalled(done) {
-			reason = turnReasonLaneLost
-			return
-		}
-		if ctx.Err() != nil {
-			reason = "owner_closed"
-			return
-		}
-		l.lane = lane
-		close(l.ready)
-		m.tracePath("turn_path_admitted", g, binding, lane, "")
-		select {
-		case <-ctx.Done():
-			reason = "owner_closed"
-		case <-done:
-			reason = turnReasonLaneLost
+			if admittedLane, ok := a.Lane(); ok {
+				m.runtime.DetachLane(admittedLane)
+			}
+			// Joining a.Close() can surface a raced SessionUnsafe outcome that lost
+			// a select race against ctx.Done() or occurred on an early exit.
+			if outcome := a.Outcome(); outcome.RequiresSessionClose() {
+				reason = turnReasonSessionUnsafe
+				m.abortUnsafeSession(outcome)
+			}
+		} else if lane.ID != 0 {
+			m.runtime.DetachLane(lane)
 		}
 	}()
+	select {
+	case <-a.Done():
+	case <-ctx.Done():
+		reason = turnReasonOwnerClosed
+		return
+	}
+	outcome := a.Outcome()
+	if outcome.RequiresSessionClose() {
+		reason = turnReasonSessionUnsafe
+		return
+	}
+	admittedLane, ok := a.Lane()
+	if !ok || !outcome.Admitted() {
+		if outcome.Disposition() == v2peer.ReceiverDispositionSessionUnavailable {
+			reason = turnReasonSessionUnavailable
+		}
+		return
+	}
+	// The attempt has already retired signaling and confirmed an admitted outcome;
+	// drop it before long-lived lane supervision so ReceiverAttempt can be reclaimed.
+	a = nil
+	lane = admittedLane
+	if ctx.Err() != nil {
+		reason = turnReasonOwnerClosed
+		return
+	}
+	done, usable := m.runtime.UsableLaneDone(lane)
+	if !usable || signalled(done) {
+		reason = turnReasonLaneLost
+		return
+	}
+	l.lane = lane
+	close(l.ready)
+	m.tracePath("turn_path_admitted", g, binding, lane, "")
+	reason = m.superviseLeg(ctx, done)
+}
+
+func (m *turnManager) superviseLeg(ctx context.Context, laneDone <-chan struct{}) string {
+	select {
+	case <-ctx.Done():
+		return turnReasonOwnerClosed
+	case <-laneDone:
+		return turnReasonLaneLost
+	}
+}
+
+func (m *turnManager) abortUnsafeSession(outcome v2peer.ReceiverAttemptOutcome) {
+	if m.owner != nil && m.owner.cancel != nil {
+		m.owner.pathFinished(resultFromAttemptOutcome(outcome, m.owner.ctx.Err() != nil))
+	}
 }
 
 func (m *turnManager) tracePath(event string, grant p.TURNGrant, binding v2signal.Binding, lane session.LaneIdentity, reason string) {

@@ -27,12 +27,6 @@ type laneSetReceiverLanes struct {
 
 func (l *laneSetReceiverLanes) LaneSet() *transferlanes.Set { return l.laneSet }
 
-type contentOwnerReceiverLanes struct {
-	*laneSetReceiverLanes
-}
-
-func (*contentOwnerReceiverLanes) DetachLane(session.LaneIdentity) bool { return false }
-
 // immediateSampleClock fires throughput sample timers synchronously so any
 // erroneously launched runContentControl(nil) goroutine panics deterministically.
 type immediateSampleClock struct {
@@ -69,64 +63,36 @@ func newTestReceiverFactory(t *testing.T, clock Clock) *v2peer.ReceiverFactory {
 func TestOpenReceiverSessionRejectsNilParent(t *testing.T) {
 	factory := newTestReceiverFactory(t, newClock())
 	var nilCtx context.Context
-	if _, err := OpenReceiverSession(nilCtx, Config{}, ReceiverConfig{Factory: factory}); !errors.Is(err, ErrConfig) {
+	if _, err := OpenReceiverSession(nilCtx, Config{}, ReceiverConfig{Factory: factory, Lanes: &fakeReceiverLanes{}}); !errors.Is(err, ErrConfig) {
 		t.Fatalf("OpenReceiverSession(nil) err = %v, want %v", err, ErrConfig)
 	}
 }
 
 func TestOpenReceiverSessionSkipsNilLaneSet(t *testing.T) {
-	cases := []struct {
-		name  string
-		lanes func(*fakePathControls) v2peer.ReceiverLaneSession
-	}{
-		{
-			name: "lane set owner",
-			lanes: func(controls *fakePathControls) v2peer.ReceiverLaneSession {
-				return &laneSetReceiverLanes{
-					fakeReceiverLanes: &fakeReceiverLanes{
-						fakePathControls: controls,
-						sessionID:        protocolsession.ProtocolSessionID{11},
-					},
-				}
+	clock := &immediateSampleClock{testClock: newClock()}
+	factory := newTestReceiverFactory(t, clock)
+	controls := &fakePathControls{sent: make(chan []byte, 32)}
+	receiverSession, err := OpenReceiverSession(t.Context(), Config{Clock: clock}, ReceiverConfig{
+		Factory:   factory,
+		Signaling: blockingReceiverSignaling{},
+		Lanes: &laneSetReceiverLanes{
+			fakeReceiverLanes: &fakeReceiverLanes{
+				fakePathControls: controls,
+				sessionID:        protocolsession.ProtocolSessionID{11},
 			},
 		},
-		{
-			name: "content lane owner",
-			lanes: func(controls *fakePathControls) v2peer.ReceiverLaneSession {
-				return &contentOwnerReceiverLanes{
-					laneSetReceiverLanes: &laneSetReceiverLanes{
-						fakeReceiverLanes: &fakeReceiverLanes{
-							fakePathControls: controls,
-							sessionID:        protocolsession.ProtocolSessionID{12},
-						},
-					},
-				}
-			},
-		},
+		Demand: ContentDemand,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			clock := &immediateSampleClock{testClock: newClock()}
-			factory := newTestReceiverFactory(t, clock)
-			controls := &fakePathControls{sent: make(chan []byte, 32)}
-			receiverSession, err := OpenReceiverSession(t.Context(), Config{Clock: clock}, ReceiverConfig{
-				Factory:   factory,
-				Signaling: blockingReceiverSignaling{},
-				Lanes:     tc.lanes(controls),
-				Demand:    ContentDemand,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			// Wait for the path maintenance goroutine to emit initial demand before closing.
-			receive(t, controls.sent)
-			if err := receiverSession.Close(); err != nil {
-				t.Fatalf("Close() err = %v", err)
-			}
-			if got := clock.sampleTimers.Load(); got != 0 {
-				t.Fatalf("content control started with nil LaneSet: sampleTimers=%d", got)
-			}
-		})
+	// Wait for the path maintenance goroutine to emit initial demand before closing.
+	receive(t, controls.sent)
+	if err := receiverSession.Close(); err != nil {
+		t.Fatalf("Close() err = %v", err)
+	}
+	if got := clock.sampleTimers.Load(); got != 0 {
+		t.Fatalf("content control started with nil LaneSet: sampleTimers=%d", got)
 	}
 }
 
@@ -144,14 +110,12 @@ func TestOpenReceiverSessionEndsWithoutTURNRuntimeWhenLaneSetAllowsTURN(t *testi
 	defer laneSet.Close()
 
 	controls := &fakePathControls{sent: make(chan []byte, 32)}
-	lanes := &contentOwnerReceiverLanes{
-		laneSetReceiverLanes: &laneSetReceiverLanes{
-			fakeReceiverLanes: &fakeReceiverLanes{
-				fakePathControls: controls,
-				sessionID:        sessionID,
-			},
-			laneSet: laneSet,
+	lanes := &laneSetReceiverLanes{
+		fakeReceiverLanes: &fakeReceiverLanes{
+			fakePathControls: controls,
+			sessionID:        sessionID,
 		},
+		laneSet: laneSet,
 	}
 	receiverSession, err := OpenReceiverSession(t.Context(), Config{Clock: clock}, ReceiverConfig{
 		Factory:   factory,
@@ -460,6 +424,7 @@ func TestPathSetDemandDoesNotResurrectOrphanedNativePathDuringOrAfterClose(t *te
 			Demand:     demand,
 			Native:     native,
 			Controls:   controls,
+			Content:    newTestLaneOwner(),
 			Start: func(ctx context.Context, _ v2signal.Binding) (Attempt, error) {
 				select {
 				case attemptStarted <- struct{}{}:
@@ -534,6 +499,7 @@ func TestPathSetDemandContentWhileActiveNotifiesNativeMaintenance(t *testing.T) 
 		Demand:     BrowseDemand,
 		Native:     native,
 		Controls:   controls,
+		Content:    newTestLaneOwner(),
 		Start: func(ctx context.Context, _ v2signal.Binding) (Attempt, error) {
 			attempt := newAttempt()
 			attemptStarted <- struct{}{}

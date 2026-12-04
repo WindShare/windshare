@@ -192,7 +192,7 @@ func TestSenderStagedEstablishingReconcilesOpenedChannelBeforeTimeout(t *testing
 		admitDone := make(chan struct{})
 		go func() {
 			defer close(admitDone)
-			attempt.awaitOpenAndAdmit(ctx, transport, openTransition)
+			attempt.awaitOpenAndAdmit(ctx, transport, openTransition, execution.cancelCandidates)
 		}()
 		result := receiveTest(t, handled)
 		if result.terminal || result.err != nil {
@@ -245,7 +245,7 @@ func TestSenderOpenTransitionUnblocksWhenContextCancelsBeforeConcurrentOpen(t *t
 		admitDone := make(chan struct{})
 		go func() {
 			defer close(admitDone)
-			attempt.awaitOpenAndAdmit(ctx, transport, openTransition)
+			attempt.awaitOpenAndAdmit(ctx, transport, openTransition, execution.cancelCandidates)
 		}()
 		synctest.Wait()
 		cancel(context.Canceled)
@@ -295,7 +295,7 @@ func TestReceiverStagedEstablishingReconcilesOpenedChannelBeforeTimeout(t *testi
 			releaseTURN: func() {}, factory: factory, lanes: lanes, peer: peer,
 			channel: transport, transport: transport, binding: testBinding(145),
 			events: make(chan receiverEvent, 8), ctx: ctx, cancel: cancel,
-			done: make(chan struct{}), ready: make(chan struct{}),
+			done:   make(chan struct{}),
 			phases: phases, phaseContext: phaseContext,
 		}
 		execution := newReceiverExecution(attempt)

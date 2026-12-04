@@ -814,10 +814,19 @@ func (handler *verticalPeerHandler) Cancel(
 	return nil
 }
 
+func (*verticalPeerHandler) RetireSignaling(
+	context.Context,
+	protocolsession.Operation,
+) error {
+	return nil
+}
+
 func (*verticalPeerHandler) Run(ctx context.Context) error {
 	<-ctx.Done()
 	return ctx.Err()
 }
+
+func (*verticalPeerHandler) Close() {}
 
 func (store *verticalContentStore) OpenRevisions(
 	_ context.Context,

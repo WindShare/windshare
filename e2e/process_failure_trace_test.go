@@ -38,6 +38,7 @@ func (process *v2Process) logFailureTrace(t *testing.T) {
 		switch record.Event {
 		case "protocol_operation", "protocol_response_send_returned",
 			"sender_session_terminated", "receiver_termination",
+			"direct_path_admitted", "direct_path_closed",
 			"lane_adopted", "lane_settlement", "relay_lifecycle",
 			"transfer_lifecycle", "transfer_settled", "trace_summary":
 			tail[count%len(tail)] = scanner.Text()

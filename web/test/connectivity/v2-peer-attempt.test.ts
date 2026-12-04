@@ -16,6 +16,11 @@ import {
   SessionRuntimeError,
   type ReceiverSessionRuntime,
 } from '../../src/session/runtime'
+import {
+  OPERATION_CANCEL_REASON,
+  type OperationCancelReason,
+  PeerSignalingRetired,
+} from '../../src/session/runtime-types'
 import { classifyPeerAttemptFailure } from '../../src/connectivity/peer-failure'
 import {
   createPeerPathIdentityValue,
@@ -69,6 +74,8 @@ class FakeSession {
   readonly ids = new Set([1])
   isClosed = false
   cancelCalls = 0
+  cancelReasons: OperationCancelReason[] = []
+  cancelCauses: unknown[] = []
   cancelGate: Promise<void> | undefined
   cancelFailure: unknown
   onCancelOperation: (() => void) | undefined
@@ -93,8 +100,15 @@ class FakeSession {
     }
   }
 
-  async cancelOperation(): Promise<void> {
+  async cancelOperation(
+    _operation?: unknown,
+    cancellation?: { readonly protocolReason: OperationCancelReason; readonly cause?: unknown },
+  ): Promise<void> {
     this.cancelCalls += 1
+    if (cancellation !== undefined) {
+      this.cancelReasons.push(cancellation.protocolReason)
+      this.cancelCauses.push(cancellation.cause)
+    }
     this.onCancelOperation?.()
     await this.cancelGate
     if (this.cancelFailure !== undefined) throw this.cancelFailure
@@ -633,6 +647,9 @@ describe('admitted peer signaling retirement', () => {
     })
     expect(admittedRecordedBeforeCancel).toBe(true)
     expect(session.cancelCalls).toBe(1)
+    expect(session.cancelReasons).toEqual([OPERATION_CANCEL_REASON.admitted])
+    expect(session.cancelCauses).toHaveLength(1)
+    expect(session.cancelCauses[0]).toBeInstanceOf(PeerSignalingRetired)
     expect(publications).toHaveLength(1)
     expect(Object.hasOwn(publications[0] as object, 'route')).toBe(false)
     expect(cleanupTasks).toHaveLength(1)
@@ -661,6 +678,7 @@ describe('admitted peer signaling retirement', () => {
       lane: { laneId: 2, laneEpoch: 1 },
     })
     expect(session.cancelCalls).toBe(1)
+    expect(session.cancelReasons).toEqual([OPERATION_CANCEL_REASON.admitted])
     expect(peer.closes).toBe(0)
   })
 })

@@ -70,8 +70,14 @@ type memoryRelayPeer struct{}
 func (memoryRelayPeer) HandleMessage(context.Context, protocolsession.Operation, protocolsession.Message) error {
 	return nil
 }
-func (memoryRelayPeer) Cancel(context.Context, protocolsession.Operation) error { return nil }
-func (memoryRelayPeer) Run(ctx context.Context) error                           { <-ctx.Done(); return ctx.Err() }
+func (memoryRelayPeer) Cancel(context.Context, protocolsession.Operation) error {
+	return nil
+}
+func (memoryRelayPeer) RetireSignaling(context.Context, protocolsession.Operation) error {
+	return nil
+}
+func (memoryRelayPeer) Run(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+func (memoryRelayPeer) Close()                        {}
 
 type memoryPipe struct {
 	mu     sync.Mutex
