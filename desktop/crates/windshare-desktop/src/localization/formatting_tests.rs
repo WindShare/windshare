@@ -361,3 +361,68 @@ fn priority_time_formats_hours_minutes_and_seconds() {
         assert_eq!(Language::SimplifiedChinese.priority_time(seconds), chinese);
     }
 }
+
+#[test]
+fn relative_age_formats_units_and_boundaries() {
+    for (elapsed, english, chinese) in [
+        (Duration::ZERO, "just now", "刚刚"),
+        (
+            Duration::from_secs(SECONDS_PER_MINUTE - 1),
+            "just now",
+            "刚刚",
+        ),
+        (
+            Duration::from_secs(SECONDS_PER_MINUTE),
+            "1 minute ago",
+            "1 分钟前",
+        ),
+        (
+            Duration::from_secs(2 * SECONDS_PER_MINUTE),
+            "2 minutes ago",
+            "2 分钟前",
+        ),
+        (
+            Duration::from_secs(SECONDS_PER_HOUR - 1),
+            "59 minutes ago",
+            "59 分钟前",
+        ),
+        (
+            Duration::from_secs(SECONDS_PER_HOUR),
+            "1 hour ago",
+            "1 小时前",
+        ),
+        (
+            Duration::from_secs(2 * SECONDS_PER_HOUR),
+            "2 hours ago",
+            "2 小时前",
+        ),
+        (
+            Duration::from_secs(SECONDS_PER_DAY - 1),
+            "23 hours ago",
+            "23 小时前",
+        ),
+        (Duration::from_secs(SECONDS_PER_DAY), "1 day ago", "1 天前"),
+        (
+            Duration::from_secs(3 * SECONDS_PER_DAY),
+            "3 days ago",
+            "3 天前",
+        ),
+    ] {
+        assert_eq!(Language::English.relative_age(elapsed), english);
+        assert_eq!(Language::SimplifiedChinese.relative_age(elapsed), chinese);
+    }
+}
+
+#[test]
+fn relative_age_handles_maximum_durations_without_overflow() {
+    let max_days = u64::MAX / SECONDS_PER_DAY;
+    let expected_en = format!("{max_days} days ago");
+    let expected_zh = format!("{max_days} 天前");
+    for elapsed in [Duration::from_secs(u64::MAX), Duration::MAX] {
+        assert_eq!(Language::English.relative_age(elapsed), expected_en);
+        assert_eq!(
+            Language::SimplifiedChinese.relative_age(elapsed),
+            expected_zh
+        );
+    }
+}
