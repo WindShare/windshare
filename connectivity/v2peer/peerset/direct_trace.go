@@ -3,7 +3,6 @@ package peerset
 import (
 	"errors"
 
-	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	diag "github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session"
@@ -14,15 +13,13 @@ const (
 	directEventAdmitted = "direct_path_admitted"
 	directEventClosed   = "direct_path_closed"
 
-	directReasonContentStalled     = "content_stalled"
-	directReasonLaneLost           = "lane_lost"
-	directReasonNetworkChanged     = "network_changed"
-	directReasonOwnerClosed        = "owner_closed"
-	directReasonPathRetired        = "path_retired"
-	directReasonPrewarmExpired     = "prewarm_expired"
-	directReasonRestartRequested   = "restart_requested"
-	directReasonSessionUnavailable = "session_unavailable"
-	directReasonSessionUnsafe      = "session_unsafe"
+	directReasonContentStalled   = "content_stalled"
+	directReasonLaneLost         = "lane_lost"
+	directReasonNetworkChanged   = "network_changed"
+	directReasonOwnerClosed      = "owner_closed"
+	directReasonPathRetired      = "path_retired"
+	directReasonPrewarmExpired   = "prewarm_expired"
+	directReasonRestartRequested = "restart_requested"
 )
 
 // traceDirectPath links direct path recovery identities with session lane
@@ -75,27 +72,4 @@ func (p *Path) directRestartReason(cause error) string {
 	default:
 		return directReasonRestartRequested
 	}
-}
-
-func directOutcomeCloseReason(outcome v2peer.ReceiverAttemptOutcome) string {
-	if outcome.RequiresSessionClose() {
-		return directReasonSessionUnsafe
-	}
-	return directReasonSessionUnavailable
-}
-
-func reconcileDirectCloseReason(result Result, reason string) string {
-	outcome, ok := result.AttemptOutcome()
-	if !ok {
-		return reason
-	}
-	switch outcome.Disposition() {
-	case v2peer.ReceiverDispositionSessionUnsafe:
-		return directReasonSessionUnsafe
-	case v2peer.ReceiverDispositionSessionUnavailable:
-		if !result.Stopped {
-			return directReasonSessionUnavailable
-		}
-	}
-	return reason
 }

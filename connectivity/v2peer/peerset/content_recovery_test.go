@@ -29,7 +29,7 @@ type recoveringAttempt struct {
 }
 
 func (attempt *recoveringAttempt) Lane() (session.LaneIdentity, bool) {
-	return attempt.identity, attempt.identity.ID != 0
+	return attempt.identity, attempt.admitted.Load() && attempt.identity.ID != 0
 }
 
 func (attempt *recoveringAttempt) Close() error {
@@ -43,9 +43,10 @@ func (attempt *recoveringAttempt) Close() error {
 }
 
 type recoveryLaneOwner struct {
-	lanes *transferlanes.Set
-	mu    sync.Mutex
-	done  map[session.LaneIdentity]chan struct{}
+	lanes    *transferlanes.Set
+	mu       sync.Mutex
+	done     map[session.LaneIdentity]chan struct{}
+	onDetach func(session.LaneIdentity)
 }
 
 func newRecoveryLaneOwner(lanes *transferlanes.Set) *recoveryLaneOwner {
@@ -57,6 +58,9 @@ func newRecoveryLaneOwner(lanes *transferlanes.Set) *recoveryLaneOwner {
 
 func (owner *recoveryLaneOwner) LaneSet() *transferlanes.Set { return owner.lanes }
 func (owner *recoveryLaneOwner) DetachLane(identity session.LaneIdentity) bool {
+	if owner.onDetach != nil {
+		owner.onDetach(identity)
+	}
 	owner.mu.Lock()
 	if ch, ok := owner.done[identity]; ok {
 		delete(owner.done, identity)
@@ -93,6 +97,7 @@ func TestAttemptClosureRetiresAdmissionThatWonCancellationRace(t *testing.T) {
 	attempt := &recoveringAttempt{fakeAttempt: newAttempt()}
 	attempt.onClose = func() {
 		attempt.identity = session.LaneIdentity{ID: 2, Epoch: 1}
+		attempt.admitted.Store(true)
 		err := lanes.Add(transferlanes.Identity(attempt.identity), transferlanes.RouteDirect,
 			recoveryBlockSource(func(context.Context, transferlanes.Demand) (records.BlockRecord, error) {
 				t.Error("late admission served content after its owner stopped")
@@ -137,18 +142,19 @@ func TestExhaustedContentRecoversWithoutThroughputGrowth(t *testing.T) {
 		}
 		bindings := make(chan v2signal.Binding, 3)
 		var path *Path
-		path, err = owner.Open(context.Background(), PathConfig{SessionID: sessionID, Demand: ContentDemand, Content: newRecoveryLaneOwner(lanes),
+		laneOwner := newRecoveryLaneOwner(lanes)
+		laneOwner.onDetach = func(identity session.LaneIdentity) {
+			if path != nil && path.recoverContentGeneration(transferlanes.Identity(identity)) {
+				t.Error("closing generation retained recovery authority")
+			}
+		}
+		path, err = owner.Open(context.Background(), PathConfig{SessionID: sessionID, Demand: ContentDemand, Content: laneOwner,
 			Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
 				if binding.AttemptSequence > 1 && lanes.Len() != 0 {
 					t.Error("replacement began before retiring the admitted data transport")
 				}
 				identity := session.LaneIdentity{ID: 2, Epoch: uint32(binding.AttemptSequence)}
 				attempt := &recoveringAttempt{fakeAttempt: newAttempt(), identity: identity}
-				attempt.onClose = func() {
-					if path.recoverContentGeneration(transferlanes.Identity(identity)) {
-						t.Error("closing generation retained recovery authority")
-					}
-				}
 				source := recoveryBlockSource(func(context.Context, transferlanes.Demand) (records.BlockRecord, error) {
 					if identity.Epoch == 1 {
 						value, _ := fault.NewSession(fault.ScopeOutputPause, fault.SessionTransport)
@@ -160,7 +166,7 @@ func TestExhaustedContentRecoversWithoutThroughputGrowth(t *testing.T) {
 				if err := lanes.Add(transferlanes.Identity(identity), transferlanes.RouteDirect, source); err != nil {
 					return nil, err
 				}
-				close(attempt.ready)
+				attempt.admit()
 				bindings <- binding
 				return attempt, nil
 			},
@@ -291,7 +297,7 @@ func TestExhaustedTURNContentRecoversAcrossRouteBlockedFetch(t *testing.T) {
 			if err := laneSet.Add(transferlanes.Identity(a.lane), transferlanes.RouteTURN, source); err != nil {
 				t.Fatal(err)
 			}
-			close(a.ready)
+			a.admit()
 			synctest.Wait()
 		}
 

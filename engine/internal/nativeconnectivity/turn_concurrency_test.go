@@ -295,6 +295,7 @@ func (noopReceiverLanes) AttachLane(
 ) (receiversession.LaneAdmissionResult, error) {
 	return receiversession.LaneAdmissionResult{}, errors.New("unused in negotiation test")
 }
+func (noopReceiverLanes) DetachLane(session.LaneIdentity) bool { return false }
 
 func TestSameEngineFullLoadTURNNegotiationCompletesWithoutDeadlock(t *testing.T) {
 	capacity := newTestCapacity(t)

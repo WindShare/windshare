@@ -295,7 +295,7 @@ func TestReceiverStagedEstablishingReconcilesOpenedChannelBeforeTimeout(t *testi
 			releaseTURN: func() {}, factory: factory, lanes: lanes, peer: peer,
 			channel: transport, transport: transport, binding: testBinding(145),
 			events: make(chan receiverEvent, 8), ctx: ctx, cancel: cancel,
-			done: make(chan struct{}), ready: make(chan struct{}),
+			done:   make(chan struct{}),
 			phases: phases, phaseContext: phaseContext,
 		}
 		execution := newReceiverExecution(attempt)

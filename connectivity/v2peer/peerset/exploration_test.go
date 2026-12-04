@@ -99,7 +99,6 @@ func TestExplorationAdmittedExitDistinguishesLaneLossFromLocalStop(t *testing.T)
 					starts.Add(1)
 					lanes.attach(lane)
 					attempt := newSelfExitingAttempt(lane, admittedOutcome)
-					close(attempt.ready)
 					_ = attempt.Close()
 					return attempt, nil
 				},
@@ -140,7 +139,6 @@ func TestExplorationAdmittedExitDistinguishesLaneLossFromLocalStop(t *testing.T)
 				Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
 					starts.Add(1)
 					attempt := newSelfExitingAttempt(lane, admittedOutcome)
-					close(attempt.ready)
 					_ = attempt.Close()
 					return attempt, nil
 				},
@@ -178,7 +176,6 @@ func TestExplorationAdmittedExitDistinguishesLaneLossFromLocalStop(t *testing.T)
 				Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
 					lanes.attach(lane)
 					attempt := newSelfExitingAttempt(lane, admittedOutcome)
-					close(attempt.ready)
 					_ = attempt.Close()
 					return attempt, nil
 				},

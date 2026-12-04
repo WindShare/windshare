@@ -61,6 +61,7 @@ type ReceiverLaneSession interface {
 		protocolsession.FrameChannel,
 		transferlanes.Route,
 	) (receiversession.LaneAdmissionResult, error)
+	DetachLane(session.LaneIdentity) bool
 }
 
 const (
@@ -218,7 +219,6 @@ type ReceiverAttempt struct {
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
 	done    chan struct{}
-	ready   chan struct{}
 	inboxMu sync.Mutex
 	closed  bool
 
@@ -359,7 +359,7 @@ func (factory *ReceiverFactory) startBinding(parent context.Context, signaling R
 		factory: factory, signaling: signaling, lanes: lanes, peer: peer, turnGrantID: grantID, releaseTURN: release,
 		channel: transport, transport: transport, binding: binding,
 		events: make(chan receiverEvent, factory.maxCandidates*2+attemptEventReserve),
-		ctx:    ctx, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{}),
+		ctx:    ctx, cancel: cancel, done: make(chan struct{}),
 		phases: phases, phaseContext: phaseContext, callbackSink: sink,
 	}
 	sink.attempt.Store(attempt)
@@ -400,9 +400,11 @@ func readReceiverSignalID[T ~[v2signal.IdentityBytes]byte](source io.Reader) (T,
 	return T{}, ErrConfig
 }
 
-func (attempt *ReceiverAttempt) Ready() <-chan struct{} { return attempt.ready }
-func (attempt *ReceiverAttempt) Done() <-chan struct{}  { return attempt.done }
+// Done closes once negotiation, admission, non-blocking signaling retirement,
+// and any failed-admission lane rollback have settled into a final Outcome.
+func (attempt *ReceiverAttempt) Done() <-chan struct{} { return attempt.done }
 
+// Lane returns the admitted lane identity iff the attempt settled as Admitted.
 func (attempt *ReceiverAttempt) Lane() (session.LaneIdentity, bool) {
 	if attempt == nil {
 		return session.LaneIdentity{}, false
@@ -625,7 +627,16 @@ func (attempt *ReceiverAttempt) run() {
 		classes,
 		diagnosticsTruncated,
 	)
+	var admittedLane session.LaneIdentity
+	if outcome.Admitted() {
+		admittedLane = executionResult.installedLane
+	} else if executionResult.installedLane.ID != 0 {
+		// Roll back an installed lane when a raced session-terminal fault or
+		// cancellation prevents publishing an admitted outcome.
+		attempt.lanes.DetachLane(executionResult.installedLane)
+	}
 	attempt.resultMu.Lock()
+	attempt.lane = admittedLane
 	attempt.result = outcome.RetainedCause()
 	attempt.outcome = outcome
 	attempt.resultMu.Unlock()

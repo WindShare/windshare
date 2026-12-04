@@ -300,6 +300,8 @@ func (lanes receiverIntegrationLanes) AttachLane(
 	}
 }
 
+func (receiverIntegrationLanes) DetachLane(session.LaneIdentity) bool { return false }
+
 type receiverControlledLanes struct {
 	lane           session.LaneIdentity
 	grantOperation protocolsession.OperationID
@@ -394,6 +396,8 @@ func (lanes receiverControlledLanes) AttachLane(
 	transferred = true
 	return receiverInstalledLaneAdmission(grant.OperationID, lanes.lane), nil
 }
+
+func (receiverControlledLanes) DetachLane(session.LaneIdentity) bool { return false }
 
 func receiverUnverifiedLaneAdmission() receiversession.LaneAdmissionResult {
 	return receiversession.LaneAdmissionResult{
@@ -518,7 +522,6 @@ func TestV2PeerReceiverAndSenderFactoriesInteroperateOverRealPion(t *testing.T) 
 	})
 
 	select {
-	case <-attempt.Ready():
 	case <-attempt.Done():
 		if !attempt.Outcome().Admitted() {
 			failIntegrationPhase(
@@ -942,7 +945,10 @@ func TestV2PeerRealPionPhaseGatesPreserveExpiryAndReplacement(t *testing.T) {
 		secondOutcome.result.LaneAttachment != sendersession.PeerLaneAttached {
 		t.Fatalf("replacement sender admission = %#v, error=%v", secondOutcome.result, secondOutcome.err)
 	}
-	receiveIntegrationSignal(t, "replacement receiver readiness", secondAttempt.Ready())
+	receiveIntegrationSignal(t, "replacement receiver settlement", secondAttempt.Done())
+	if !secondAttempt.Outcome().Admitted() {
+		t.Fatalf("replacement attempt outcome = %+v, want Admitted", secondAttempt.Outcome())
+	}
 	if attached, ok := secondAttempt.Lane(); !ok || attached != secondLane {
 		t.Fatalf("replacement lane = %#v, %t, want %#v", attached, ok, secondLane)
 	}

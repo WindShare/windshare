@@ -92,17 +92,31 @@ type testTURNAttempt struct {
 	binding      v2signal.Binding
 	grant        p.TURNGrant
 	lane         session.LaneIdentity
+	forceLane    bool
 	beforeLane   func()
 	outcomeMu    sync.Mutex
 	outcome      v2peer.ReceiverAttemptOutcome
 	closeOutcome v2peer.ReceiverAttemptOutcome
 }
 
+func (a *testTURNAttempt) admit() {
+	a.once.Do(func() {
+		a.outcomeMu.Lock()
+		a.outcome = cachedAdmittedOutcome
+		a.outcomeMu.Unlock()
+		a.admitted.Store(true)
+		close(a.done)
+	})
+}
+
 func (a *testTURNAttempt) Lane() (session.LaneIdentity, bool) {
 	if a.beforeLane != nil {
 		a.beforeLane()
 	}
-	return a.lane, signalled(a.ready)
+	if a.forceLane {
+		return a.lane, a.lane.ID != 0
+	}
+	return a.lane, a.admitted.Load()
 }
 
 func (a *testTURNAttempt) Outcome() v2peer.ReceiverAttemptOutcome {
@@ -166,7 +180,7 @@ func (f *turnFixture) start(refresh bool) *testTURNAttempt {
 }
 func (f *turnFixture) admit(a *testTURNAttempt) {
 	f.runtime.attach(a.lane)
-	close(a.ready)
+	a.admit()
 	synctest.Wait()
 }
 func (f *turnFixture) step(elapsed time.Duration, demand lanes.SchedulingDemand, failed ...lanes.Identity) {
@@ -552,78 +566,70 @@ func TestTURNLegExitPathsSurfaceRacedSessionUnsafe(t *testing.T) {
 		})
 	})
 
-	t.Run("unusable lane before supervision", func(t *testing.T) {
+	t.Run("attempt settles SessionUnsafe directly", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			f, stream := newTURNUnsafeFixture(t)
 			leg := f.start(false)
 			leg.setCloseOutcome(unsafeOutcome)
-			leg.beforeLane = func() {
-				f.runtime.markClosing(leg.lane)
-			}
-			f.admit(leg)
+			_ = leg.Close()
 			current := f.manager.services["home"].current
 			<-current.done
 			if signalled(current.ready) {
-				t.Fatal("unusable TURN leg published ready signal")
+				t.Fatal("SessionUnsafe TURN leg published ready signal")
+			}
+			assertTURNSessionUnsafeAborted(t, f, stream)
+		})
+	})
+}
+
+func TestTURNLegSessionUnavailableDoesNotPublishReadyOrLaneLost(t *testing.T) {
+	unavailableOutcome := cachedUnavailableOutcome
+	if unavailableOutcome.Disposition() != v2peer.ReceiverDispositionSessionUnavailable {
+		t.Fatalf("stub unavailable outcome = %+v, want SessionUnavailable", unavailableOutcome)
+	}
+
+	t.Run("non-admitted outcome with lingering lane never publishes ready", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f, stream := newTURNUnsafeFixture(t)
+			leg := f.start(false)
+			f.runtime.attach(leg.lane)
+			// Even if a custom Attempt stub exposes a lane despite a SessionUnavailable
+			// outcome, turnLeg must reject it via outcome.Admitted(), detach the lane,
+			// and never emit turn_path_admitted or lane_lost.
+			leg.forceLane = true
+			leg.setCloseOutcome(unavailableOutcome)
+			_ = leg.Close()
+
+			current := f.manager.services["home"].current
+			<-current.done
+			if signalled(current.ready) {
+				t.Fatal("SessionUnavailable TURN leg published ready signal")
 			}
 			f.runtime.mu.Lock()
 			_, stillAttached := f.runtime.lanes[leg.lane]
 			f.runtime.mu.Unlock()
 			if stillAttached {
-				t.Fatal("session-unsafe TURN lane remained attached")
+				t.Fatal("SessionUnavailable TURN lane remained attached")
 			}
-			assertTURNSessionUnsafeAborted(t, f, stream)
-		})
-	})
-
-	t.Run("superviseLeg laneDone wins race before attempt close", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			f, stream := newTURNUnsafeFixture(t)
-			leg := f.start(false)
-			leg.setCloseOutcome(unsafeOutcome)
-			f.admit(leg)
-			current := f.manager.services["home"].current
-			<-current.ready
-
-			f.runtime.DetachLane(leg.lane)
-			<-current.done
-			assertTURNSessionUnsafeAborted(t, f, stream)
-		})
-	})
-
-	t.Run("superviseLeg stalled retirement wins race and preserves session_unsafe reason", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			f, stream := newTURNUnsafeFixture(t)
-			leg := f.start(false)
-			leg.setCloseOutcome(unsafeOutcome)
-			f.admit(leg)
-			current := f.manager.services["home"].current
-			<-current.ready
-
-			current.stalledClose.Store(true)
-			current.retire()
-			if _, usable := f.runtime.UsableLaneDone(leg.lane); usable {
-				t.Fatal("session-unsafe TURN lane remained attached after stalled retirement")
+			if f.manager.owner.ctx.Err() != nil {
+				t.Fatal("SessionUnavailable unexpectedly aborted owner session as SessionUnsafe")
 			}
-			assertTURNSessionUnsafeAborted(t, f, stream)
-		})
-	})
-
-	t.Run("superviseLeg attemptDone aborts live leg on late SessionUnsafe", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			f, stream := newTURNUnsafeFixture(t)
-			leg := f.start(false)
-			leg.setCloseOutcome(unsafeOutcome)
-			f.admit(leg)
-			current := f.manager.services["home"].current
-			<-current.ready
-
-			_ = leg.Close()
-			<-current.done
-			if _, usable := f.runtime.UsableLaneDone(leg.lane); usable {
-				t.Fatal("session-unsafe TURN lane remained attached after attemptDone")
+			stream.Close()
+			var sawClosed bool
+			for record := range stream.Records() {
+				if record.Name() == "turn_path_admitted" {
+					t.Fatal("SessionUnavailable TURN leg emitted turn_path_admitted")
+				}
+				if record.Name() == "turn_path_closed" {
+					sawClosed = true
+					if got := record.Payload().Get("reason").Text(); got != turnReasonSessionUnavailable {
+						t.Fatalf("turn_path_closed reason = %q, want %q", got, turnReasonSessionUnavailable)
+					}
+				}
 			}
-			assertTURNSessionUnsafeAborted(t, f, stream)
+			if !sawClosed {
+				t.Fatal("missing turn_path_closed trace record")
+			}
 		})
 	})
 }

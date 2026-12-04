@@ -215,10 +215,14 @@ func (attempt *ReceiverAttempt) bindOperation(
 	return !shutdownRequested
 }
 
-func (attempt *ReceiverAttempt) markSignalingAdmitted() {
+func (attempt *ReceiverAttempt) beginAdmittedRetirement() bool {
 	attempt.signalingMu.Lock()
+	defer attempt.signalingMu.Unlock()
+	if attempt.shutdownRequested || attempt.ctx.Err() != nil {
+		return false
+	}
 	attempt.signalingAdmitted = true
-	attempt.signalingMu.Unlock()
+	return true
 }
 
 func (attempt *ReceiverAttempt) requestShutdown() {
@@ -239,8 +243,8 @@ func (attempt *ReceiverAttempt) requestShutdown() {
 	}
 	var termination ReceiverSignalingTermination
 	if admitted {
-		// Once Ready is published, Close only joins the non-blocking admitted
-		// retirement instead of racing Terminate's synchronous cancellation.
+		// Once admitted retirement has begun, Close joins the non-blocking
+		// RetireAdmitted instead of racing Terminate's synchronous cancellation.
 		termination = operation.retireAdmittedExact()
 	} else {
 		termination = operation.terminateExact()

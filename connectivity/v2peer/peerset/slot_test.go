@@ -57,7 +57,7 @@ func TestPhysicalPathReplacementPreservesSessionContinuationContract(t *testing.
 				issuedThrough[peerBinding.PeerSlot] = peerBinding.AttemptSequence
 				started <- admitted{binding}
 				attempt := newAttempt()
-				close(attempt.ready)
+				attempt.admit()
 				return attempt, nil
 			},
 		})

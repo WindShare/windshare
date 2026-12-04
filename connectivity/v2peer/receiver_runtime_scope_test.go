@@ -317,10 +317,8 @@ func TestReceiverRuntimeCrossScopeOperationErrorIsRemoteSessionUnsafe(t *testing
 	if len(outcome.BenignComponents()) != 0 {
 		t.Fatalf("receiver benign components=%v", outcome.BenignComponents())
 	}
-	select {
-	case <-receiverAttempt.Ready():
-		t.Fatal("cross-scope failure published a ready peer lane")
-	default:
+	if outcome.Admitted() {
+		t.Fatalf("cross-scope failure reported admitted outcome=%+v", outcome)
 	}
 	if lane, ok := receiverAttempt.Lane(); ok || lane != (session.LaneIdentity{}) {
 		t.Fatalf("cross-scope failure adopted lane=%+v present=%t", lane, ok)

@@ -3,11 +3,13 @@ package v2peer
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	pion "github.com/pion/webrtc/v4"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	framechannel "github.com/windshare/windshare/core/framechannel"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	transportwebrtc "github.com/windshare/windshare/transport/webrtc"
@@ -32,6 +34,9 @@ func TestReceiverAttemptPostAdmissionRetirementFailureDoesNotRevokeAdmission(t *
 	}
 	if lane, ok := harness.attempt.Lane(); !ok || lane != harness.lanes.lane {
 		t.Fatalf("admitted lane = %+v, %v", lane, ok)
+	}
+	if detached := harness.lanes.detachedLanes(); len(detached) != 0 {
+		t.Fatalf("admitted lane unexpectedly detached: %+v", detached)
 	}
 	if harness.channel.State() != framechannel.Open {
 		t.Fatalf("retirement error closed admitted channel: %v", harness.channel.State())
@@ -61,8 +66,22 @@ func TestReceiverAttemptPreservesRacedSessionUnsafeDuringAdmittedRetirement(t *t
 	operation.remoteError <- errors.New("conflicting authenticated continuation")
 	receiveTest(t, operation.remoteTerminal)
 
-	harness.openAndAwaitLane(t)
+	harness.channel.open()
+	receiveTest(t, harness.lanes.requested)
+	receiveTest(t, harness.lanes.attachments)
+	harness.admittedOwner = receiveTest(t, harness.lanes.ownedAttachments)
 	defer harness.admittedOwner.Close()
+
+	// Admission must not publish Lane() or close Done() before RetireAdmitted
+	// joins Receive and confirms no SessionUnsafe fault raced.
+	select {
+	case <-harness.attempt.Done():
+		t.Fatal("attempt closed Done before RetireAdmitted joined in-flight Receive")
+	default:
+	}
+	if lane, ok := harness.attempt.Lane(); ok {
+		t.Fatalf("attempt published Lane()=%+v before RetireAdmitted settled", lane)
+	}
 
 	operation.releaseRemoteError()
 	receiveTest(t, harness.attempt.Done())
@@ -70,8 +89,15 @@ func TestReceiverAttemptPreservesRacedSessionUnsafeDuringAdmittedRetirement(t *t
 	outcome := harness.attempt.Outcome()
 	if outcome.Disposition() != ReceiverDispositionSessionUnsafe ||
 		!outcome.RequiresSessionClose() ||
+		outcome.Admitted() ||
 		outcome.ConsequenceProvenance() != ReceiverProvenanceAuthenticatedContinuationViolation {
 		t.Fatalf("raced unsafe outcome = %+v, want SessionUnsafe continuation violation", outcome)
+	}
+	if lane, ok := harness.attempt.Lane(); ok {
+		t.Fatalf("SessionUnsafe attempt exposed Lane()=%+v, want none", lane)
+	}
+	if detached := harness.lanes.detachedLanes(); !slices.Equal(detached, []session.LaneIdentity{harness.lanes.lane}) {
+		t.Fatalf("raced SessionUnsafe detached lanes = %+v, want [%+v]", detached, harness.lanes.lane)
 	}
 }
 
@@ -120,13 +146,15 @@ func TestReceiverAttemptPostAdmissionPeerFailureAndUnauthorizedDataChannelFailLa
 	})
 }
 
-func TestReceiverAttemptCloseAfterReadyUsesNonBlockingRetireAdmitted(t *testing.T) {
+func TestReceiverAttemptCloseAfterAdmittedRetirementUsesNonBlockingRetireAdmitted(t *testing.T) {
 	t.Run("requestShutdown observes signalingAdmitted before execution close", func(t *testing.T) {
 		harness := newReceiverHarness(t, nil)
 		harness.answer(t)
 
-		// Exercise the exact post-Ready / pre-execution.close window directly.
-		harness.attempt.markSignalingAdmitted()
+		// Exercise the exact post-beginAdmittedRetirement / pre-execution.close window directly.
+		if !harness.attempt.beginAdmittedRetirement() {
+			t.Fatal("beginAdmittedRetirement = false, want true")
+		}
 		harness.attempt.requestShutdown()
 
 		if calls := harness.operation.retireAdmittedCalls.Load(); calls != 1 {
@@ -138,14 +166,14 @@ func TestReceiverAttemptCloseAfterReadyUsesNonBlockingRetireAdmitted(t *testing.
 		receiveTest(t, harness.attempt.Done())
 	})
 
-	t.Run("concurrent Close immediately on Ready never calls Terminate", func(t *testing.T) {
+	t.Run("concurrent Close immediately on Done never calls Terminate or detaches lane", func(t *testing.T) {
 		for iter := range 16 {
 			harness := newReceiverHarness(t, nil)
 			harness.answer(t)
 
 			closeErr := make(chan error, 1)
 			go func() {
-				<-harness.attempt.Ready()
+				<-harness.attempt.Done()
 				closeErr <- harness.attempt.Close()
 			}()
 
@@ -153,7 +181,7 @@ func TestReceiverAttemptCloseAfterReadyUsesNonBlockingRetireAdmitted(t *testing.
 			defer harness.admittedOwner.Close()
 
 			if err := receiveTest(t, closeErr); err != nil {
-				t.Fatalf("iter %d: Close after Ready err = %v", iter, err)
+				t.Fatalf("iter %d: Close after Done err = %v", iter, err)
 			}
 			if calls := harness.operation.retireAdmittedCalls.Load(); calls != 1 {
 				t.Fatalf("iter %d: RetireAdmitted calls = %d, want 1", iter, calls)
@@ -164,11 +192,14 @@ func TestReceiverAttemptCloseAfterReadyUsesNonBlockingRetireAdmitted(t *testing.
 			if !harness.attempt.Outcome().Admitted() {
 				t.Fatalf("iter %d: outcome = %+v, want Admitted", iter, harness.attempt.Outcome())
 			}
+			if detached := harness.lanes.detachedLanes(); len(detached) != 0 {
+				t.Fatalf("iter %d: Close after admitted Done detached lane: %+v", iter, detached)
+			}
 		}
 	})
 }
 
-func TestReceiverAttemptSessionUnsafeDuringAttachLaneDoesNotRetireAsAdmitted(t *testing.T) {
+func TestReceiverAttemptSessionTerminalDuringAttachLaneRollsBackInstalledLane(t *testing.T) {
 	t.Run("v2peer control violation", func(t *testing.T) {
 		harness := newReceiverHarness(t, nil)
 		attachEntered := make(chan struct{})
@@ -227,17 +258,15 @@ func TestReceiverAttemptSessionUnsafeDuringAttachLaneDoesNotRetireAsAdmitted(t *
 		if calls := harness.operation.cancelCalls.Load(); calls != 1 {
 			t.Fatalf("Terminate calls on SessionUnsafe = %d, want 1", calls)
 		}
-		select {
-		case <-harness.attempt.Ready():
-			t.Fatal("Ready closed despite competing SessionUnsafe fault")
-		default:
+		if lane, ok := harness.attempt.Lane(); ok {
+			t.Fatalf("SessionUnsafe attempt exposed Lane()=%+v, want none", lane)
 		}
-		if lane, ok := harness.attempt.Lane(); !ok || lane != harness.lanes.lane {
-			t.Fatalf("installed lane for caller DetachLane = %+v, %v, want %+v", lane, ok, harness.lanes.lane)
+		if detached := harness.lanes.detachedLanes(); !slices.Equal(detached, []session.LaneIdentity{harness.lanes.lane}) {
+			t.Fatalf("SessionUnsafe detached lanes = %+v, want [%+v]", detached, harness.lanes.lane)
 		}
 	})
 
-	t.Run("core signaling termination violation", func(t *testing.T) {
+	t.Run("core signaling SessionUnsafe termination", func(t *testing.T) {
 		harness, operation := newReceiverShutdownHarness(t, false)
 		operation.remoteDecision = receiverAttemptDecision{
 			transitionOwner:       ReceiverTerminalRemote,
@@ -282,13 +311,152 @@ func TestReceiverAttemptSessionUnsafeDuringAttachLaneDoesNotRetireAsAdmitted(t *
 			outcome.ConsequenceProvenance() != ReceiverProvenanceAuthenticatedContinuationViolation {
 			t.Fatalf("core unsafe attach outcome = %+v, want remote SessionUnsafe continuation violation", outcome)
 		}
-		select {
-		case <-harness.attempt.Ready():
-			t.Fatal("Ready closed despite core SessionUnsafe termination")
-		default:
+		if lane, ok := harness.attempt.Lane(); ok {
+			t.Fatalf("core SessionUnsafe attempt exposed Lane()=%+v, want none", lane)
 		}
-		if lane, ok := harness.attempt.Lane(); !ok || lane != harness.lanes.lane {
-			t.Fatalf("installed lane for caller DetachLane = %+v, %v, want %+v", lane, ok, harness.lanes.lane)
+		if detached := harness.lanes.detachedLanes(); !slices.Equal(detached, []session.LaneIdentity{harness.lanes.lane}) {
+			t.Fatalf("core SessionUnsafe detached lanes = %+v, want [%+v]", detached, harness.lanes.lane)
 		}
 	})
+
+	t.Run("core signaling SessionUnavailable termination", func(t *testing.T) {
+		harness, operation := newReceiverShutdownHarness(t, false)
+		operation.remoteDecision = receiverUnavailableDecision()
+		attachEntered := make(chan struct{})
+		var owned protocolsession.FrameChannel
+		harness.lanes.attach = func(
+			ctx context.Context,
+			grant protocolsession.LaneGrant,
+			channel protocolsession.FrameChannel,
+		) (receiversession.LaneAdmissionResult, error) {
+			owned = channel
+			close(attachEntered)
+			<-ctx.Done()
+			return receiversession.LaneAdmissionResult{
+				GrantOperationID: grant.OperationID,
+				Lane:             harness.lanes.lane,
+				Disposition:      receiversession.LaneAdmissionAccepted,
+				LaneInstallation: receiversession.LaneInstalled,
+			}, nil
+		}
+		harness.answer(t)
+		harness.channel.open()
+		receiveTest(t, harness.lanes.requested)
+		receiveTest(t, attachEntered)
+
+		operation.remoteError <- errors.New("runtime stopping")
+		receiveTest(t, harness.attempt.Done())
+		if owned != nil {
+			defer owned.Close()
+		}
+
+		outcome := harness.attempt.Outcome()
+		if outcome.Disposition() != ReceiverDispositionSessionUnavailable ||
+			outcome.Admitted() ||
+			outcome.RequiresSessionClose() {
+			t.Fatalf("core unavailable attach outcome = %+v, want SessionUnavailable", outcome)
+		}
+		if lane, ok := harness.attempt.Lane(); ok {
+			t.Fatalf("core SessionUnavailable attempt exposed Lane()=%+v, want none", lane)
+		}
+		if detached := harness.lanes.detachedLanes(); !slices.Equal(detached, []session.LaneIdentity{harness.lanes.lane}) {
+			t.Fatalf("core SessionUnavailable detached lanes = %+v, want [%+v]", detached, harness.lanes.lane)
+		}
+	})
+}
+
+func TestReceiverAttemptCallerCloseDuringAttachLaneRollsBackInstalledLane(t *testing.T) {
+	harness := newReceiverHarness(t, nil)
+	attachEntered := make(chan struct{})
+	var owned protocolsession.FrameChannel
+	harness.lanes.attach = func(
+		ctx context.Context,
+		grant protocolsession.LaneGrant,
+		channel protocolsession.FrameChannel,
+	) (receiversession.LaneAdmissionResult, error) {
+		owned = channel
+		close(attachEntered)
+		<-ctx.Done()
+		return receiversession.LaneAdmissionResult{
+			GrantOperationID: grant.OperationID,
+			Lane:             harness.lanes.lane,
+			Disposition:      receiversession.LaneAdmissionAccepted,
+			LaneInstallation: receiversession.LaneInstalled,
+		}, nil
+	}
+	harness.answer(t)
+	harness.channel.open()
+	receiveTest(t, harness.lanes.requested)
+	receiveTest(t, attachEntered)
+
+	if err := harness.attempt.Close(); err != nil {
+		t.Fatalf("Close during AttachLane err = %v, want nil", err)
+	}
+	if owned != nil {
+		defer owned.Close()
+	}
+
+	outcome := harness.attempt.Outcome()
+	if outcome.Admitted() || !outcome.LocallyCanceled() {
+		t.Fatalf("canceled attach outcome = %+v, want locally canceled non-admitted", outcome)
+	}
+	if lane, ok := harness.attempt.Lane(); ok {
+		t.Fatalf("canceled attempt exposed Lane()=%+v, want none", lane)
+	}
+	if calls := harness.operation.retireAdmittedCalls.Load(); calls != 0 {
+		t.Fatalf("RetireAdmitted calls on caller close = %d, want 0", calls)
+	}
+	if detached := harness.lanes.detachedLanes(); !slices.Equal(detached, []session.LaneIdentity{harness.lanes.lane}) {
+		t.Fatalf("canceled attach detached lanes = %+v, want [%+v]", detached, harness.lanes.lane)
+	}
+}
+
+func TestReceiverAttemptAuthenticatedLaneWinsInternalAdmissionTimeout(t *testing.T) {
+	timers := newRecordingReceiverPhaseTimerSource()
+	harness := newReceiverHarness(t, func(config *ReceiverFactoryConfig, _ *receiverTestSignaling) {
+		config.PhaseTimers = timers
+	})
+	attachEntered := make(chan struct{})
+	var owned protocolsession.FrameChannel
+	harness.lanes.attach = func(
+		ctx context.Context,
+		grant protocolsession.LaneGrant,
+		channel protocolsession.FrameChannel,
+	) (receiversession.LaneAdmissionResult, error) {
+		owned = channel
+		close(attachEntered)
+		<-ctx.Done()
+		return receiversession.LaneAdmissionResult{
+			GrantOperationID: grant.OperationID,
+			Lane:             harness.lanes.lane,
+			Disposition:      receiversession.LaneAdmissionAccepted,
+			LaneInstallation: receiversession.LaneInstalled,
+		}, nil
+	}
+	receiveTest(t, timers.created) // negotiation
+	harness.answer(t)
+	harness.channel.open()
+	receiveTest(t, harness.lanes.requested)
+	admissionTimer := receiveTest(t, timers.created)
+	receiveTest(t, attachEntered)
+
+	admissionTimer.timer.Fire()
+	receiveTest(t, harness.attempt.Done())
+	if owned != nil {
+		defer owned.Close()
+	}
+
+	outcome := harness.attempt.Outcome()
+	if !outcome.Admitted() || outcome.RetainedCause() != nil {
+		t.Fatalf("timeout-raced installed lane outcome = %+v, want Admitted", outcome)
+	}
+	if lane, ok := harness.attempt.Lane(); !ok || lane != harness.lanes.lane {
+		t.Fatalf("timeout-raced installed lane = %+v, %v, want %+v", lane, ok, harness.lanes.lane)
+	}
+	if calls := harness.operation.retireAdmittedCalls.Load(); calls != 1 {
+		t.Fatalf("RetireAdmitted calls = %d, want 1", calls)
+	}
+	if detached := harness.lanes.detachedLanes(); len(detached) != 0 {
+		t.Fatalf("admitted lane unexpectedly detached on internal timeout race: %+v", detached)
+	}
 }

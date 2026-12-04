@@ -311,8 +311,8 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	defer settle()
 	deadline := timer.C()
 	// Guard only the synchronous start call with a background watchdog. Once
-	// start returns, awaitAttemptAdmission arbitrates deadline vs ready directly
-	// so selecting ready never leaves child canceled behind its back.
+	// start returns, awaitAttemptAdmission arbitrates deadline vs Done directly
+	// so admitting a lane never leaves child canceled behind its back.
 	startDone := make(chan struct{})
 	watchdogDone := make(chan struct{})
 	stopStartWatchdog := sync.OnceFunc(func() {
@@ -356,8 +356,7 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		if attempt != nil {
 			p.closeAttempt(attempt)
 			// Joining attempt.Close() can surface a raced session-terminal outcome
-			// (e.g. SessionUnsafe during post-admission retirement) that lost the
-			// select race against laneDone or wake.
+			// that lost a select race against deadline, wake, or owner cancellation.
 			if result.Scope != protocolsession.PeerFailureSessionTerminal {
 				outcome := attempt.Outcome()
 				if outcome.RequiresSessionClose() || (!result.Stopped && isSessionTerminalOutcome(outcome)) {
@@ -368,22 +367,20 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 			p.config.Content.DetachLane(admittedLane)
 		}
 		if closeReason != "" {
-			p.traceDirectPath(directEventClosed, binding, admittedLane, reconcileDirectCloseReason(result, closeReason))
+			p.traceDirectPath(directEventClosed, binding, admittedLane, closeReason)
 		}
 	}()
-	lane, attemptDone, terminal, admitted := p.awaitAttemptAdmission(
+	lane, terminal, admitted := p.awaitAttemptAdmission(
 		attempt, cancel, deadline, timer.Stop, settle,
 	)
 	if !admitted {
 		return terminal, attemptStarted
 	}
+	// The attempt has already retired signaling and confirmed an admitted outcome;
+	// drop it before long-lived lane supervision so ReceiverAttempt can be reclaimed.
+	attempt = nil
 	admittedLane = lane
-	if attemptDone == nil {
-		// The attempt already retired with an admitted outcome; drop it before
-		// long-lived lane supervision so ReceiverAttempt memory can be reclaimed.
-		attempt = nil
-	}
-	result, closeReason = p.superviseAdmittedLane(&attempt, binding, admittedLane, attemptDone)
+	result, closeReason = p.superviseAdmittedLane(binding, admittedLane)
 	return result, attemptAdmitted
 }
 
@@ -393,48 +390,38 @@ func (p *Path) awaitAttemptAdmission(
 	deadline <-chan time.Time,
 	stopTimer func(),
 	settle func(),
-) (session.LaneIdentity, <-chan struct{}, Result, bool) {
-	ready := attempt.Ready()
+) (session.LaneIdentity, Result, bool) {
 	done := attempt.Done()
 	for {
 		select {
 		case <-p.ctx.Done():
-			return session.LaneIdentity{}, nil, Result{Stopped: true}, false
+			return session.LaneIdentity{}, Result{Stopped: true}, false
 		case <-p.wake:
 			if cause := p.consumeRestart(); cause != nil {
-				return session.LaneIdentity{}, nil, Result{Cause: cause}, false
+				return session.LaneIdentity{}, Result{Cause: cause}, false
 			}
 			if p.currentDemand() == NoDemand {
-				return session.LaneIdentity{}, nil, Result{Stopped: true}, false
+				return session.LaneIdentity{}, Result{Stopped: true}, false
 			}
 		case <-deadline:
 			// The enclosing attempt cap never resets when the provider advances stages.
 			cancel()
-			return session.LaneIdentity{}, nil, Result{Cause: context.DeadlineExceeded}, false
-		case <-ready:
-			stopTimer()
-			settle()
-			lane, _ := attempt.Lane()
-			return lane, done, Result{}, true
+			return session.LaneIdentity{}, Result{Cause: context.DeadlineExceeded}, false
 		case <-done:
 			outcome := attempt.Outcome()
-			// A negotiation attempt retires peer_offer and closes Done immediately
-			// after closing Ready; handle the Ready+Done race as admission.
 			if lane, admitted := attempt.Lane(); admitted && outcome.Admitted() {
 				stopTimer()
 				settle()
-				return lane, nil, Result{}, true
+				return lane, Result{}, true
 			}
-			return session.LaneIdentity{}, nil, resultFromAttemptOutcome(outcome, p.ctx.Err() != nil), false
+			return session.LaneIdentity{}, resultFromAttemptOutcome(outcome, p.ctx.Err() != nil), false
 		}
 	}
 }
 
 func (p *Path) superviseAdmittedLane(
-	pendingAttempt *Attempt,
 	binding v2signal.Binding,
 	lane session.LaneIdentity,
-	attemptDone <-chan struct{},
 ) (Result, string) {
 	laneDone, early, reason, ok := p.beginLaneSupervision(binding, lane)
 	if !ok {
@@ -464,11 +451,6 @@ func (p *Path) superviseAdmittedLane(
 				return Result{}, directReasonPrewarmExpired
 			}
 			retainUntil = nil
-		case <-attemptDone:
-			attemptDone = nil
-			if result, closeReason, done := p.handleSupervisionAttemptDone(pendingAttempt); done {
-				return result, closeReason
-			}
 		case <-laneDone:
 			return Result{Cause: errLaneLost}, directReasonLaneLost
 		}
@@ -481,8 +463,8 @@ func (p *Path) beginLaneSupervision(
 ) (<-chan struct{}, Result, string, bool) {
 	p.deferred.settle(false, 0)
 	p.deferred = nil
-	// Admitted negotiation attempts close Done() immediately; lane liveness
-	// must come exclusively from the session lane owner rather than Attempt.Done().
+	// Admitted negotiation attempts retire before Done(); lane liveness
+	// comes exclusively from the session lane owner.
 	if p.config.Content == nil {
 		return nil, Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrConfig}, "", false
 	}
@@ -492,8 +474,6 @@ func (p *Path) beginLaneSupervision(
 	p.traceDirectPath(directEventAdmitted, binding, lane, "")
 	laneDone, usable := p.config.Content.UsableLaneDone(lane)
 	if !usable || signalled(laneDone) {
-		// The lane retired before supervision began; executeStart's defer
-		// joins attempt.Close() and surfaces any raced session-terminal outcome.
 		return nil, Result{Cause: errLaneLost}, directReasonLaneLost, false
 	}
 	p.mu.Lock()
@@ -521,18 +501,6 @@ func (p *Path) handleSupervisionWake(retention *Timer, retainUntil *<-chan time.
 	return Result{}, "", false
 }
 
-func (p *Path) handleSupervisionAttemptDone(pendingAttempt *Attempt) (Result, string, bool) {
-	attempt := *pendingAttempt
-	*pendingAttempt = nil
-	if attempt == nil {
-		return Result{}, "", false
-	}
-	if outcome := attempt.Outcome(); isSessionTerminalOutcome(outcome) {
-		return resultFromAttemptOutcome(outcome, p.ctx.Err() != nil), directOutcomeCloseReason(outcome), true
-	}
-	return Result{}, "", false
-}
-
 func isSessionTerminalOutcome(outcome v2peer.ReceiverAttemptOutcome) bool {
 	disposition := outcome.Disposition()
 	return disposition == v2peer.ReceiverDispositionSessionUnsafe ||
@@ -553,14 +521,10 @@ func (p *Path) closeAttempt(attempt Attempt) {
 	if attempt == nil {
 		return
 	}
-	initial, admitted := attempt.Lane()
-	if admitted && p.config.Content != nil {
-		p.config.Content.DetachLane(initial)
-	}
 	_ = attempt.Close()
-	// Close joins attachment as well as negotiation. Admission can win the
-	// cancellation race after the first snapshot, transferring a final lane.
-	if final, attached := attempt.Lane(); attached && (!admitted || final != initial) && p.config.Content != nil {
-		p.config.Content.DetachLane(final)
+	// Close joins settlement; if admission won the cancellation race before
+	// closing, detach the transferred lane before discarding the attempt.
+	if lane, admitted := attempt.Lane(); admitted && p.config.Content != nil {
+		p.config.Content.DetachLane(lane)
 	}
 }

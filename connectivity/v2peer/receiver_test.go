@@ -449,6 +449,8 @@ func (channel *receiverTestChannel) finish(cause error) {
 }
 
 type receiverTestLanes struct {
+	mu               sync.Mutex
+	detached         []session.LaneIdentity
 	requested        chan uint32
 	attachments      chan protocolsession.FrameChannel
 	ownedAttachments chan protocolsession.FrameChannel
@@ -515,6 +517,19 @@ func (lanes *receiverTestLanes) AttachLane(
 		Disposition:      receiversession.LaneAdmissionAccepted,
 		LaneInstallation: receiversession.LaneInstalled,
 	}, lanes.err
+}
+
+func (lanes *receiverTestLanes) DetachLane(lane session.LaneIdentity) bool {
+	lanes.mu.Lock()
+	lanes.detached = append(lanes.detached, lane)
+	lanes.mu.Unlock()
+	return true
+}
+
+func (lanes *receiverTestLanes) detachedLanes() []session.LaneIdentity {
+	lanes.mu.Lock()
+	defer lanes.mu.Unlock()
+	return append([]session.LaneIdentity(nil), lanes.detached...)
 }
 
 func receiverObservedChannel(channel protocolsession.FrameChannel) protocolsession.FrameChannel {
@@ -611,9 +626,13 @@ func (harness *receiverHarness) openAndAwaitLane(t *testing.T) {
 	}
 	harness.admittedOwner = receiveTest(t, harness.lanes.ownedAttachments)
 	select {
-	case <-harness.attempt.Ready():
+	case <-harness.attempt.Done():
 	case <-time.After(peerTestTimeout):
-		t.Fatal("receiver peer lane did not become ready")
+		t.Fatal("receiver peer attempt did not settle")
+	}
+	if !harness.attempt.Outcome().Admitted() {
+		t.Fatalf("receiver peer attempt settled without admission: outcome=%+v err=%v",
+			harness.attempt.Outcome(), harness.attempt.Err())
 	}
 }
 

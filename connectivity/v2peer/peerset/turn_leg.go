@@ -101,45 +101,47 @@ func (m *turnManager) runLeg(ctx context.Context, l *turnLeg, g p.TURNGrant, bin
 	if err != nil {
 		return
 	}
+	var lane session.LaneIdentity
 	defer func() {
-		if a == nil {
-			return
-		}
-		_ = a.Close()
-		// Joining a.Close() can surface a raced SessionUnsafe outcome that lost
-		// a select race against ctx.Done() or laneDone, or occurred on an early exit.
-		if outcome := a.Outcome(); outcome.RequiresSessionClose() {
-			reason = turnReasonSessionUnsafe
-			m.abortUnsafeSession(outcome)
+		if a != nil {
+			_ = a.Close()
+			if admittedLane, ok := a.Lane(); ok {
+				m.runtime.DetachLane(admittedLane)
+			}
+			// Joining a.Close() can surface a raced SessionUnsafe outcome that lost
+			// a select race against ctx.Done() or occurred on an early exit.
+			if outcome := a.Outcome(); outcome.RequiresSessionClose() {
+				reason = turnReasonSessionUnsafe
+				m.abortUnsafeSession(outcome)
+			}
+		} else if lane.ID != 0 {
+			m.runtime.DetachLane(lane)
 		}
 	}()
 	select {
 	case <-a.Done():
-	case <-a.Ready():
 	case <-ctx.Done():
-	}
-	// Join the single negotiation before checking for a racing authenticated attachment.
-	if ctx.Err() != nil {
-		_ = a.Close()
-	}
-	lane, ok := a.Lane()
-	if ok {
-		defer m.runtime.DetachLane(lane)
-	}
-	if ctx.Err() != nil {
 		reason = turnReasonOwnerClosed
 		return
 	}
-	var attemptDone <-chan struct{}
-	if signalled(a.Done()) {
-		if m.checkRetiredLegAttempt(&a) {
-			reason = turnReasonSessionUnsafe
-			return
-		}
-	} else {
-		attemptDone = a.Done()
+	outcome := a.Outcome()
+	if outcome.RequiresSessionClose() {
+		reason = turnReasonSessionUnsafe
+		return
 	}
-	if !ok {
+	admittedLane, ok := a.Lane()
+	if !ok || !outcome.Admitted() {
+		if outcome.Disposition() == v2peer.ReceiverDispositionSessionUnavailable {
+			reason = turnReasonSessionUnavailable
+		}
+		return
+	}
+	// The attempt has already retired signaling and confirmed an admitted outcome;
+	// drop it before long-lived lane supervision so ReceiverAttempt can be reclaimed.
+	a = nil
+	lane = admittedLane
+	if ctx.Err() != nil {
+		reason = turnReasonOwnerClosed
 		return
 	}
 	done, usable := m.runtime.UsableLaneDone(lane)
@@ -147,49 +149,19 @@ func (m *turnManager) runLeg(ctx context.Context, l *turnLeg, g p.TURNGrant, bin
 		reason = turnReasonLaneLost
 		return
 	}
-	if ctx.Err() != nil {
-		reason = turnReasonOwnerClosed
-		return
-	}
 	l.lane = lane
 	close(l.ready)
 	m.tracePath("turn_path_admitted", g, binding, lane, "")
-	reason = m.superviseLeg(ctx, &a, attemptDone, done)
+	reason = m.superviseLeg(ctx, done)
 }
 
-func (m *turnManager) superviseLeg(
-	ctx context.Context,
-	pendingAttempt *Attempt,
-	attemptDone <-chan struct{},
-	laneDone <-chan struct{},
-) string {
-	for {
-		select {
-		case <-ctx.Done():
-			return turnReasonOwnerClosed
-		case <-laneDone:
-			return turnReasonLaneLost
-		case <-attemptDone:
-			attemptDone = nil
-			if m.checkRetiredLegAttempt(pendingAttempt) {
-				return turnReasonSessionUnsafe
-			}
-		}
+func (m *turnManager) superviseLeg(ctx context.Context, laneDone <-chan struct{}) string {
+	select {
+	case <-ctx.Done():
+		return turnReasonOwnerClosed
+	case <-laneDone:
+		return turnReasonLaneLost
 	}
-}
-
-func (m *turnManager) checkRetiredLegAttempt(pendingAttempt *Attempt) bool {
-	attempt := *pendingAttempt
-	if attempt == nil {
-		return false
-	}
-	if attempt.Outcome().RequiresSessionClose() {
-		// Leave pendingAttempt intact so runLeg's defer aborts the session in
-		// one canonical place after detaching the lane.
-		return true
-	}
-	*pendingAttempt = nil
-	return false
 }
 
 func (m *turnManager) abortUnsafeSession(outcome v2peer.ReceiverAttemptOutcome) {

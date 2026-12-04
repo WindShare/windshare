@@ -93,7 +93,6 @@ func TestDirectPathTraceCorrelatesAdmissionAndLaneLoss(t *testing.T) {
 				}
 				lanes.attach(lane)
 				attempt := newSelfExitingAttempt(lane, admittedOutcome)
-				close(attempt.ready)
 				_ = attempt.Close()
 				if n == 2 {
 					close(secondReady)
@@ -177,7 +176,6 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 				Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
 					lanes.attach(lane)
 					attempt := newSelfExitingAttempt(lane, admittedOutcome)
-					close(attempt.ready)
 					_ = attempt.Close()
 					return attempt, nil
 				},
@@ -223,7 +221,6 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 				Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
 					lanes.attach(lane)
 					attempt := newSelfExitingAttempt(lane, admittedOutcome)
-					close(attempt.ready)
 					_ = attempt.Close()
 					return attempt, nil
 				},
@@ -285,7 +282,6 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 						Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
 							lanes.attach(lane)
 							attempt := newSelfExitingAttempt(lane, admittedOutcome)
-							close(attempt.ready)
 							_ = attempt.Close()
 							return attempt, nil
 						},
@@ -335,7 +331,6 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 					bindings <- binding
 					// Lane retired before beginLaneSupervision checks UsableLaneDone.
 					attempt := newSelfExitingAttempt(lane, admittedOutcome)
-					close(attempt.ready)
 					_ = attempt.Close()
 					return attempt, nil
 				},
@@ -365,7 +360,7 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 		})
 	})
 
-	t.Run("raced session unsafe overrides early lane loss", func(t *testing.T) {
+	t.Run("session unsafe attempt emits no direct path traces", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			sessionID := protocolsession.ProtocolSessionID{45}
 			lanes := newSupervisionLaneOwner(t, sessionID)
@@ -377,19 +372,14 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			lane := session.LaneIdentity{ID: 24, Epoch: 1}
-			bindings := make(chan v2signal.Binding, 1)
 			path, err := owner.Open(t.Context(), PathConfig{
 				Trace:     stream.Sink(),
 				SessionID: sessionID,
 				Demand:    ContentDemand,
 				Content:   lanes,
-				Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
-					bindings <- binding
-					// Lane already retired before supervision begins, while pending
-					// attempt surfaces SessionUnsafe only when joined in defer.
-					attempt := newSelfExitingAttempt(lane, unsafeOutcome)
-					close(attempt.ready)
+				Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
+					attempt := newSelfExitingAttempt(session.LaneIdentity{}, unsafeOutcome)
+					_ = attempt.Close()
 					return attempt, nil
 				},
 			})
@@ -397,22 +387,19 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 				t.Fatal(err)
 			}
 			<-path.Done()
-			binding := <-bindings
 
 			if signalled(path.Ready()) {
-				t.Fatal("raced early lane loss closed path.Ready() for a dead lane")
+				t.Fatal("session unsafe attempt closed path.Ready()")
 			}
 
-			records := collectDirectTraceRecords(stream)
-			if len(records) != 2 ||
-				records[0].Name() != directEventAdmitted ||
-				records[0].Payload().Get("reason").Present() ||
-				records[1].Name() != directEventClosed ||
-				records[1].Payload().Get("reason").Text() != directReasonSessionUnsafe {
-				t.Fatalf("raced session_unsafe traces = %+v", records)
+			result := path.Result()
+			outcome, hasOutcome := result.AttemptOutcome()
+			if result.Scope != protocolsession.PeerFailureSessionTerminal || !hasOutcome || !outcome.RequiresSessionClose() {
+				t.Fatalf("session_unsafe path result = %+v outcome=%+v (has=%v)", result, outcome, hasOutcome)
 			}
-			assertDirectTraceCorrelation(t, records[0], sessionID, binding, lane)
-			assertDirectTraceCorrelation(t, records[1], sessionID, binding, lane)
+			if records := collectDirectTraceRecords(stream); len(records) != 0 {
+				t.Fatalf("unadmitted session_unsafe path emitted traces: %+v", records)
+			}
 		})
 	})
 }
@@ -458,6 +445,10 @@ type directTraceReceiverLanes struct {
 
 func (l *directTraceReceiverLanes) ProtocolSessionID() protocolsession.ProtocolSessionID {
 	return l.sessionID
+}
+
+func (l *directTraceReceiverLanes) DetachLane(lane session.LaneIdentity) bool {
+	return l.supervisionLaneOwner.DetachLane(lane)
 }
 
 func TestOpenReceiverSessionForwardsTraceToDirectPath(t *testing.T) {

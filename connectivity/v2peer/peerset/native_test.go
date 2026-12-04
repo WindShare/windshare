@@ -194,7 +194,7 @@ func TestNativeMappingReservationFeedsFreshAttemptWithoutResettingUnitBudget(t *
 	}
 	timer.fire(clock.Now())
 	second := receive(t, attempts)
-	close(second.ready)
+	second.admit()
 	receive(t, path.Ready())
 	path.mu.Lock()
 	path.mappingPending = true

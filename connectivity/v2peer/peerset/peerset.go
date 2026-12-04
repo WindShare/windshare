@@ -35,7 +35,6 @@ func (t systemTimer) C() <-chan time.Time          { return t.Timer.C }
 func (t systemTimer) Stop()                        { t.Timer.Stop() }
 
 type Attempt interface {
-	Ready() <-chan struct{}
 	Done() <-chan struct{}
 	Lane() (session.LaneIdentity, bool)
 	Outcome() v2peer.ReceiverAttemptOutcome
