@@ -304,25 +304,28 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		}
 	}
 	defer settle()
-	watchdogStop := make(chan struct{})
-	stopWatchdog := sync.OnceFunc(func() {
-		close(watchdogStop)
-		timer.Stop()
-	})
-	deadlineExpired := make(chan time.Time)
+	deadline := timer.C()
+	// Guard only the synchronous start call with a background watchdog. Once
+	// start returns, awaitAttemptAdmission arbitrates deadline vs ready directly
+	// so selecting ready never leaves child canceled behind its back.
+	startDone := make(chan struct{})
 	watchdogDone := make(chan struct{})
+	stopStartWatchdog := sync.OnceFunc(func() {
+		close(startDone)
+		<-watchdogDone
+	})
 	go func() {
 		defer close(watchdogDone)
 		select {
-		case <-timer.C():
+		case <-deadline:
 			cancel()
-			close(deadlineExpired)
-		case <-watchdogStop:
+		case <-startDone:
 		case <-child.Done():
 		}
 	}()
-	defer func() { stopWatchdog(); cancel(); <-watchdogDone }()
+	defer stopStartWatchdog()
 	attempt, err := start(child, binding)
+	stopStartWatchdog()
 	if child.Err() != nil {
 		p.closeAttempt(attempt)
 		return Result{Cause: context.DeadlineExceeded, Stopped: p.ctx.Err() != nil}, attemptStarted
@@ -362,7 +365,7 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		}
 	}()
 	lane, attemptDone, terminal, admitted := p.awaitAttemptAdmission(
-		attempt, cancel, deadlineExpired, stopWatchdog, settle,
+		attempt, cancel, deadline, timer.Stop, settle,
 	)
 	if !admitted {
 		return terminal, attemptStarted
@@ -379,8 +382,8 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 func (p *Path) awaitAttemptAdmission(
 	attempt Attempt,
 	cancel context.CancelFunc,
-	deadlineExpired <-chan time.Time,
-	stopWatchdog func(),
+	deadline <-chan time.Time,
+	stopTimer func(),
 	settle func(),
 ) (session.LaneIdentity, <-chan struct{}, Result, bool) {
 	ready := attempt.Ready()
@@ -396,12 +399,12 @@ func (p *Path) awaitAttemptAdmission(
 			if p.currentDemand() == NoDemand {
 				return session.LaneIdentity{}, nil, Result{Stopped: true}, false
 			}
-		case <-deadlineExpired:
+		case <-deadline:
 			// The enclosing attempt cap never resets when the provider advances stages.
 			cancel()
 			return session.LaneIdentity{}, nil, Result{Cause: context.DeadlineExceeded}, false
 		case <-ready:
-			stopWatchdog()
+			stopTimer()
 			settle()
 			lane, _ := attempt.Lane()
 			return lane, done, Result{}, true
@@ -410,7 +413,7 @@ func (p *Path) awaitAttemptAdmission(
 			// A negotiation attempt retires peer_offer and closes Done immediately
 			// after closing Ready; handle the Ready+Done race as admission.
 			if lane, admitted := attempt.Lane(); admitted && outcome.Admitted() {
-				stopWatchdog()
+				stopTimer()
 				settle()
 				return lane, nil, Result{}, true
 			}

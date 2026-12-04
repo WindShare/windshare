@@ -229,6 +229,7 @@ type ReceiverAttempt struct {
 
 	signalingMu       sync.Mutex
 	operation         *receiverBoundSignalingOperation
+	signalingAdmitted bool
 	shutdownRequested bool
 	shutdownDecision  receiverAttemptDecision
 	phases            *peerPhaseLifecycle

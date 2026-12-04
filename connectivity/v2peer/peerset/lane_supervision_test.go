@@ -812,3 +812,76 @@ func TestTURNLegReleasesReceiverAttemptMemoryAfterAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestPathAdmissionDoesNotCancelAttemptContextWhenDeadlineRacesReady(t *testing.T) {
+	admittedOutcome := runStubReceiverAttemptOutcome(t, false)
+	synctest.Test(t, func(t *testing.T) {
+		var admittedWins, deadlineWins int
+		for iter := range 32 {
+			clock := newClock()
+			sessionID := protocolsession.ProtocolSessionID{byte(90 + iter)}
+			lanes := newSupervisionLaneOwner(t, sessionID)
+			owner, err := newTestPeerSet(t, Config{Clock: clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lane := session.LaneIdentity{ID: 12, Epoch: 1}
+			started := make(chan struct{})
+			var attemptCtx context.Context
+			var attempt *selfExitingAttempt
+			path, err := owner.Open(t.Context(), PathConfig{
+				SessionID:     sessionID,
+				Demand:        ContentDemand,
+				StopAfterWave: true,
+				Content:       lanes,
+				Start: func(ctx context.Context, _ v2signal.Binding) (Attempt, error) {
+					attemptCtx = ctx
+					lanes.attach(lane)
+					attempt = newSelfExitingAttempt(lane, admittedOutcome)
+					close(started)
+					return attempt, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attemptTimer := nextTimer(t, clock, DefaultAttemptBudget)
+			<-started
+			synctest.Wait()
+
+			// Fire both Ready and the enclosing attempt deadline simultaneously.
+			// Whichever branch wins awaitAttemptAdmission must stay consistent:
+			// admitting the lane must never leave attemptCtx canceled.
+			close(attempt.ready)
+			attemptTimer.fire(clock.Now())
+			synctest.Wait()
+
+			select {
+			case <-path.Ready():
+				admittedWins++
+				if err := attemptCtx.Err(); err != nil {
+					_ = path.Close()
+					t.Fatalf("iter %d: Path admitted lane while attempt context was already canceled: %v", iter, err)
+				}
+				if active, ok := path.Lane(); !ok || active != lane {
+					_ = path.Close()
+					t.Fatalf("iter %d: active lane = %+v, %v, want %+v", iter, active, ok, lane)
+				}
+			default:
+				deadlineWins++
+				if attemptCtx.Err() == nil {
+					_ = path.Close()
+					t.Fatalf("iter %d: deadline won without canceling attempt context", iter)
+				}
+				if _, usable := lanes.UsableLaneDone(lane); usable {
+					_ = path.Close()
+					t.Fatalf("iter %d: deadline loss left lane attached", iter)
+				}
+			}
+			_ = path.Close()
+		}
+		if admittedWins == 0 && deadlineWins == 0 {
+			t.Fatal("no race iterations completed")
+		}
+	})
+}

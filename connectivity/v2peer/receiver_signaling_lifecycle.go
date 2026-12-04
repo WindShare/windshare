@@ -215,10 +215,17 @@ func (attempt *ReceiverAttempt) bindOperation(
 	return !shutdownRequested
 }
 
+func (attempt *ReceiverAttempt) markSignalingAdmitted() {
+	attempt.signalingMu.Lock()
+	attempt.signalingAdmitted = true
+	attempt.signalingMu.Unlock()
+}
+
 func (attempt *ReceiverAttempt) requestShutdown() {
 	attempt.signalingMu.Lock()
 	attempt.shutdownRequested = true
 	operation := attempt.operation
+	admitted := attempt.signalingAdmitted
 	if operation == nil && attempt.shutdownDecision.transitionOwner == "" {
 		attempt.shutdownDecision = receiverOperationDecision(
 			ReceiverTerminalLocal,
@@ -230,9 +237,19 @@ func (attempt *ReceiverAttempt) requestShutdown() {
 		attempt.cancel(context.Canceled)
 		return
 	}
-	termination := operation.terminateExact()
+	var termination ReceiverSignalingTermination
+	if admitted {
+		// Once Ready is published, Close only joins the non-blocking admitted
+		// retirement instead of racing Terminate's synchronous cancellation.
+		termination = operation.retireAdmittedExact()
+	} else {
+		termination = operation.terminateExact()
+	}
 	if !termination.ownedBy(operation.binding) {
 		attempt.cancel(ErrProtocol)
+		return
+	}
+	if admitted {
 		return
 	}
 	switch termination.decision.transitionOwner {
