@@ -11,8 +11,13 @@ func sessionDependencyViolations(scope graphScope, importer string, imports []st
 	const session = coreImportPath + "/session"
 	sender, receiver := session+"/sendersession", session+"/receiversession"
 	kernel := session + "/internal/sessioncore"
+	laneWriter := session + "/internal/lanewriter"
 	var forbidden []string
 	switch {
+	case inPathFamily(importer, laneWriter):
+		// Lane writer is a role-neutral transport serializer; it must not pull in
+		// kernel orchestration, signing keys, or application services.
+		forbidden = []string{"crypto/ed25519", kernel, sender, receiver, session + "/receivercontinuation", coreImportPath + "/transfer", coreImportPath + "/liveshare"}
 	case inPathFamily(importer, kernel):
 		// Signing keys belong to the role owner; the kernel accepts preparation capability.
 		forbidden = []string{"crypto/ed25519", sender, receiver, session + "/receivercontinuation", coreImportPath + "/transfer", coreImportPath + "/liveshare"}
@@ -21,7 +26,7 @@ func sessionDependencyViolations(scope graphScope, importer string, imports []st
 	case inPathFamily(importer, receiver):
 		forbidden = []string{sender, coreImportPath + "/liveshare"}
 	case inPathFamily(importer, session+"/observation") || importer == session:
-		forbidden = []string{sender, receiver, kernel, session + "/receivercontinuation", coreImportPath + "/transfer", coreImportPath + "/liveshare"}
+		forbidden = []string{sender, receiver, kernel, laneWriter, session + "/receivercontinuation", coreImportPath + "/transfer", coreImportPath + "/liveshare"}
 	}
 	var violations []string
 	for _, dependency := range imports {

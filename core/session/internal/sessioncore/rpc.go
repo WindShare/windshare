@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/internal/lanewriter"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/session/requestlane"
@@ -380,7 +381,7 @@ func (client *Requests) deliverContinuation(
 		}
 		if !protocolsession.IsNotSent(sendErr) {
 			// Uncertain send: keep continuation recorded while attemptPin holds
-			// retention until laneWriter settles the in-flight frame.
+			// retention until lanewriter.Writer settles the in-flight frame.
 			return protocolsession.OperationDeliver, rpcUncertainDeliveryError(
 				client.runtime, errContinuationNotDelivered,
 				joinNonNilErrors(retryCause, sendErr), client.runtime.Stopping(),
@@ -631,7 +632,7 @@ func retryableLaneFailure(err error) bool {
 		errors.Is(err, protocolsession.ErrSessionTerminated) {
 		return false
 	}
-	var deliveryErr *laneDeliveryError
+	var deliveryErr *lanewriter.DeliveryError
 	return errors.Is(err, protocolsession.ErrWriterStopped) ||
 		errors.Is(err, protocolsession.ErrControlQueueFull) ||
 		errors.Is(err, protocolsession.ErrDataQueueFull) ||

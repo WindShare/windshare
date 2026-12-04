@@ -9,6 +9,7 @@ import (
 
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/internal/lanewriter"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/session/requestlane"
@@ -23,7 +24,7 @@ type RuntimeLane struct {
 	requests  *requestlane.Lane
 	identity  session.LaneIdentity
 	channel   protocolsession.FrameChannel
-	writer    *laneWriter
+	writer    *lanewriter.Writer
 	validator protocolsession.InboundMessageValidator
 	sealer    *protocolsession.EnvelopeSealer
 	opener    *protocolsession.EnvelopeOpener
@@ -47,7 +48,7 @@ type RuntimeLane struct {
 type selectedLane struct {
 	identity session.LaneIdentity
 	channel  protocolsession.FrameChannel
-	writer   *laneWriter
+	writer   *lanewriter.Writer
 	retired  <-chan struct{}
 	done     <-chan struct{}
 }
@@ -234,7 +235,7 @@ func (lanes *runtimeLanes) build(
 		sealer.Destroy()
 		return nil, err
 	}
-	writer, err := newLaneWriter(channel, sealer)
+	writer, err := lanewriter.New(channel, sealer)
 	if err != nil {
 		sealer.Destroy()
 		opener.Destroy()
