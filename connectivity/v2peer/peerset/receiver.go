@@ -47,7 +47,7 @@ func (owner *PeerSet) openDirect(ctx context.Context, receiver ReceiverConfig) (
 	if session, ok := receiver.Lanes.(PeerPathControlSender); ok {
 		controls = session
 	}
-	pathConfig := PathConfig{Purpose: receiver.Purpose, SessionID: sessionID, Demand: receiver.Demand, StopAfterWave: receiver.StopAfterWave,
+	pathConfig := PathConfig{Trace: receiver.Trace, Purpose: receiver.Purpose, SessionID: sessionID, Demand: receiver.Demand, StopAfterWave: receiver.StopAfterWave,
 		Native: receiver.Factory.NativeConnectivity(), Controls: controls, Content: receiver.Lanes,
 		attemptBudget: receiver.Factory.AttemptBudget(nativepeer.PermitLifetime),
 		Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {

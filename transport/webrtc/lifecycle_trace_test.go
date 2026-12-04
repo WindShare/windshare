@@ -322,3 +322,35 @@ func TestWebRTCLifecycleCauseOrderingKeepsRetirementClosed(t *testing.T) {
 		t.Fatalf("retirement cause = %q", got)
 	}
 }
+
+func TestWebRTCLifecycleFailPreservesPeerProtocolCause(t *testing.T) {
+	fake := newFakeDataChannel(pion.DataChannelStateOpen)
+	channel, err := newChannelWithRuntime(fake, defaultFlowControl, channelRuntime{
+		lifecycleObservationCapacity: DefaultLifecycleObservationCapacity,
+	})
+	if err != nil {
+		t.Fatalf("construct channel: %v", err)
+	}
+	channel.Fail(errors.Join(ErrPeerProtocol, errors.New("unauthorized extra datachannel")))
+	<-channel.Done()
+	_ = channel.Close()
+
+	var pending, closed bool
+	for trace := range channel.LifecycleTrace() {
+		switch trace.Transition {
+		case LifecycleTransitionTerminationPending:
+			pending = true
+			if trace.Cause != LifecycleCausePeerProtocol {
+				t.Fatalf("termination_pending cause = %q, want %q", trace.Cause, LifecycleCausePeerProtocol)
+			}
+		case LifecycleTransitionClosedFailed:
+			closed = true
+			if trace.Cause != LifecycleCausePeerProtocol {
+				t.Fatalf("closed_failed cause = %q, want %q", trace.Cause, LifecycleCausePeerProtocol)
+			}
+		}
+	}
+	if !pending || !closed {
+		t.Fatalf("expected termination_pending and closed_failed traces, got pending=%t closed=%t", pending, closed)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	framechannel "github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
+	transportwebrtc "github.com/windshare/windshare/transport/webrtc"
 )
 
 func TestReceiverAttemptPostAdmissionRetirementFailureDoesNotRevokeAdmission(t *testing.T) {
@@ -111,7 +112,8 @@ func TestReceiverAttemptPostAdmissionPeerFailureAndUnauthorizedDataChannelFailLa
 		harness.peer.emitUnexpectedDataChannel(nil)
 
 		receiveTest(t, harness.channel.Done())
-		if !errors.Is(harness.channel.Err(), errChannelAdmission) ||
+		if !errors.Is(harness.channel.Err(), transportwebrtc.ErrPeerProtocol) ||
+			!errors.Is(harness.channel.Err(), errChannelAdmission) ||
 			!errors.Is(harness.channel.Err(), errUnexpectedSenderDataChannel) {
 			t.Fatalf("post-admission unexpected datachannel err = %v", harness.channel.Err())
 		}

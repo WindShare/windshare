@@ -338,6 +338,7 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 	p.mu.Unlock()
 	p.resourceDemand(false)
 	var admittedLane session.LaneIdentity
+	var closeReason string
 	defer func() {
 		p.mu.Lock()
 		// Revoke recovery authority before joining the old provider. A late
@@ -358,10 +359,11 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 					result = resultFromAttemptOutcome(outcome, p.ctx.Err() != nil)
 				}
 			}
-			return
-		}
-		if admittedLane.ID != 0 && p.config.Content != nil {
+		} else if admittedLane.ID != 0 && p.config.Content != nil {
 			p.config.Content.DetachLane(admittedLane)
+		}
+		if closeReason != "" {
+			p.traceDirectPath(directEventClosed, binding, admittedLane, reconcileDirectCloseReason(result, closeReason))
 		}
 	}()
 	lane, attemptDone, terminal, admitted := p.awaitAttemptAdmission(
@@ -376,7 +378,8 @@ func (p *Path) executeStart(start Starter, binding v2signal.Binding, opportunity
 		// long-lived lane supervision so ReceiverAttempt memory can be reclaimed.
 		attempt = nil
 	}
-	return p.superviseAdmittedLane(&attempt, admittedLane, attemptDone), attemptAdmitted
+	result, closeReason = p.superviseAdmittedLane(&attempt, binding, admittedLane, attemptDone)
+	return result, attemptAdmitted
 }
 
 func (p *Path) awaitAttemptAdmission(
@@ -424,12 +427,13 @@ func (p *Path) awaitAttemptAdmission(
 
 func (p *Path) superviseAdmittedLane(
 	pendingAttempt *Attempt,
+	binding v2signal.Binding,
 	lane session.LaneIdentity,
 	attemptDone <-chan struct{},
-) Result {
-	laneDone, early, ok := p.beginLaneSupervision(lane)
+) (Result, string) {
+	laneDone, early, reason, ok := p.beginLaneSupervision(binding, lane)
 	if !ok {
-		return early
+		return early, reason
 	}
 	var retention Timer
 	var retainUntil <-chan time.Time
@@ -445,78 +449,80 @@ func (p *Path) superviseAdmittedLane(
 	for {
 		select {
 		case <-p.ctx.Done():
-			return Result{Stopped: true}
+			return Result{Stopped: true}, directReasonOwnerClosed
 		case <-p.wake:
-			if result, done := p.handleSupervisionWake(&retention, &retainUntil); done {
-				return result
+			if result, closeReason, done := p.handleSupervisionWake(&retention, &retainUntil); done {
+				return result, closeReason
 			}
 		case <-retainUntil:
 			if p.currentDemand() != ContentDemand {
-				return Result{}
+				return Result{}, directReasonPrewarmExpired
 			}
 			retainUntil = nil
 		case <-attemptDone:
 			attemptDone = nil
-			if result, done := p.handleSupervisionAttemptDone(pendingAttempt); done {
-				return result
+			if result, closeReason, done := p.handleSupervisionAttemptDone(pendingAttempt); done {
+				return result, closeReason
 			}
 		case <-laneDone:
-			return Result{}
+			return Result{}, directReasonLaneLost
 		}
 	}
 }
 
 func (p *Path) beginLaneSupervision(
+	binding v2signal.Binding,
 	lane session.LaneIdentity,
-) (<-chan struct{}, Result, bool) {
+) (<-chan struct{}, Result, string, bool) {
 	p.deferred.settle(false, 0)
 	p.deferred = nil
 	// Admitted negotiation attempts close Done() immediately; lane liveness
 	// must come exclusively from the session lane owner rather than Attempt.Done().
 	if p.config.Content == nil {
-		return nil, Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrConfig}, false
+		return nil, Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrConfig}, "", false
 	}
 	laneDone, usable := p.config.Content.UsableLaneDone(lane)
 	if !usable || signalled(laneDone) {
 		// The lane retired before supervision began; executeStart's defer
 		// joins attempt.Close() and surfaces any raced session-terminal outcome.
-		return nil, Result{}, false
+		return nil, Result{}, directReasonLaneLost, false
 	}
 	p.mu.Lock()
 	p.lane = lane
 	p.laneDone = laneDone
 	p.mu.Unlock()
+	p.traceDirectPath(directEventAdmitted, binding, lane, "")
 	p.readyOnce.Do(func() { close(p.ready) })
 	p.resourceDemand(true)
-	return laneDone, Result{}, true
+	return laneDone, Result{}, "", true
 }
 
-func (p *Path) handleSupervisionWake(retention *Timer, retainUntil *<-chan time.Time) (Result, bool) {
+func (p *Path) handleSupervisionWake(retention *Timer, retainUntil *<-chan time.Time) (Result, string, bool) {
 	if cause := p.consumeRestart(); cause != nil {
-		return Result{Cause: cause}, true
+		return Result{Cause: cause}, p.directRestartReason(cause), true
 	}
 	switch p.currentDemand() {
 	case NoDemand:
-		return Result{Stopped: true}, true
+		return Result{Stopped: true}, directReasonOwnerClosed, true
 	case ContentDemand:
 		if *retention != nil {
 			(*retention).Stop()
 			*retainUntil = nil
 		}
 	}
-	return Result{}, false
+	return Result{}, "", false
 }
 
-func (p *Path) handleSupervisionAttemptDone(pendingAttempt *Attempt) (Result, bool) {
+func (p *Path) handleSupervisionAttemptDone(pendingAttempt *Attempt) (Result, string, bool) {
 	attempt := *pendingAttempt
 	*pendingAttempt = nil
 	if attempt == nil {
-		return Result{}, false
+		return Result{}, "", false
 	}
 	if outcome := attempt.Outcome(); isSessionTerminalOutcome(outcome) {
-		return resultFromAttemptOutcome(outcome, p.ctx.Err() != nil), true
+		return resultFromAttemptOutcome(outcome, p.ctx.Err() != nil), directOutcomeCloseReason(outcome), true
 	}
-	return Result{}, false
+	return Result{}, "", false
 }
 
 func isSessionTerminalOutcome(outcome v2peer.ReceiverAttemptOutcome) bool {

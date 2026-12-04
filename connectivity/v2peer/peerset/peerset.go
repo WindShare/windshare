@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/connectivity/nativepeer"
 	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2signal"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session/peerslot"
 	"github.com/windshare/windshare/core/session/protocolsession"
 
@@ -97,6 +98,7 @@ type ContentLaneOwner interface {
 
 type PathConfig struct {
 	attemptBudget time.Duration
+	Trace         diagnostics.Sink
 	Purpose       v2signal.ConnectionPurpose
 	Budget        *Budget
 	Native        *nativepeer.NativePeerConnectivity

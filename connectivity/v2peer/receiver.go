@@ -509,7 +509,9 @@ func (attempt *ReceiverAttempt) registerCallbacks() {
 		}
 		// Fail the admitted transport directly so an unauthorized extra DataChannel
 		// still tears down the lane after this negotiation attempt has exited.
-		transport.Fail(errors.Join(errChannelAdmission, errUnexpectedSenderDataChannel))
+		// Wrap ErrPeerProtocol so webrtc_lifecycle classifies the violation as
+		// peer_protocol rather than a generic transport error.
+		transport.Fail(errors.Join(transportwebrtc.ErrPeerProtocol, errChannelAdmission, errUnexpectedSenderDataChannel))
 		sink.push(receiverEvent{
 			kind: receiverUnexpectedDataChannel,
 			err:  errUnexpectedSenderDataChannel,
