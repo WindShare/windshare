@@ -475,6 +475,23 @@ func (policy lifecyclePolicy) shouldRetire() bool {
 	return ok
 }
 
+// unadmittedFileOutcome classifies an isolated pre-admission failure where the
+// job continues past the file. Permanent or source-changed source faults cannot
+// succeed by retrying this link and count as failed; transient source and
+// file-local output faults remain retryable and count as paused, matching the
+// settlement kind produced once an output transaction is open.
+func (policy lifecyclePolicy) unadmittedFileOutcome() unadmittedFileOutcome {
+	if policy.sourceFileLocal() {
+		if code, ok := policy.value.SourceCode(); ok {
+			switch code {
+			case fault.SourcePermanent, fault.SourceRevisionChanged, fault.SourceRevisionInvalidated:
+				return unadmittedFileFailed
+			}
+		}
+	}
+	return unadmittedFilePaused
+}
+
 func (r *jobRun) traceFileSettlement(plan plannedFile, settlement FileSettlement, failure error) {
 	_, itemBlockReason, _ := settlement.ItemBlock()
 	r.job.trace(TransferLifecycleTrace{
@@ -540,13 +557,7 @@ func (r *jobRun) skipDeliveredFile(ctx context.Context, plan plannedFile) (bool,
 		err = outputContractFault(ErrOutputContract)
 	}
 	if err != nil {
-		r.recordFileFailure(FileJobFailure{FileID: plan.file, Path: plan.failurePath(), Stage: FailureFileOutput, Cause: err})
-		r.traceFileLifecycle(TransferFileAdmitted, plan, err)
-		policy := lifecyclePolicyFor(err)
-		if policy.jobTerminal() || policy.outputRequiresJobPause(r.output.Capabilities()) {
-			return true, err
-		}
-		return true, nil
+		return true, r.rejectFileAdmission(plan, nil, FailureFileOutput, err)
 	}
 	if !found {
 		return false, nil

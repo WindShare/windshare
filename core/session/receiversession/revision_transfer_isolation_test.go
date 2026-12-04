@@ -561,8 +561,9 @@ func runContentTransferIsolationCase(
 				output, result.Files[0].Settlement)
 		}
 	default:
-		if output.filePauses != 0 || output.fileRetirements != 0 || hasCheckpoint {
-			t.Fatalf("revision-open failure unexpectedly settled a file transaction: %+v", output)
+		if output.filePauses != 0 || output.fileRetirements != 0 || hasCheckpoint ||
+			result.Progress.FileOutcomes.FailedFiles != 1 || result.Progress.FileOutcomes.PausedFiles != 0 {
+			t.Fatalf("revision-open failure outcome mismatch: output=%+v progress=%+v", output, result.Progress)
 		}
 	}
 	if failAtOpen {

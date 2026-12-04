@@ -225,14 +225,22 @@ func TestTransferJobStopsAfterConsecutiveStalledReopens(t *testing.T) {
 	result := job.Run(context.Background())
 	revisions.assertAllReleased(t)
 	var decisions []string
+	var settledPaused uint64
+	var sawSettled bool
 	for _, rec := range drainTestDiagnostics(stream) {
-		if rec.Payload().Get("stage").Text() == TransferFileRevisionReadmission.DiagnosticName() {
-			decisions = append(decisions, rec.Payload().Get("revision_readmission").Get("decision").Text())
+		payload := rec.Payload()
+		switch payload.Get("stage").Text() {
+		case TransferFileRevisionReadmission.DiagnosticName():
+			decisions = append(decisions, payload.Get("revision_readmission").Get("decision").Text())
+		case TransferFileSettled.DiagnosticName():
+			sawSettled = true
+			settledPaused = payload.Get("progress").Get("file_outcomes").Get("paused_files").Uint()
 		}
 	}
 	if result.Outcome != DirectTreeOutcomePartial || len(result.Files) != 1 ||
-		result.Files[0].Settlement.Kind() != FilePaused || result.Progress.VerifiedBytes != window {
-		t.Fatalf("result=%+v decisions=%v", result, decisions)
+		result.Files[0].Settlement.Kind() != FilePaused || result.Progress.VerifiedBytes != window ||
+		!sawSettled || settledPaused != 1 {
+		t.Fatalf("result=%+v decisions=%v sawSettled=%t settledPaused=%d", result, decisions, sawSettled, settledPaused)
 	}
 	wantDecisions := []string{"readmit", "readmitted", "readmit", "readmitted", "retry-limit"}
 	if !slices.Equal(decisions, wantDecisions) {

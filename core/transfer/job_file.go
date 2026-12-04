@@ -57,9 +57,9 @@ func (r *jobRun) transferFileAttempt(
 	start, err := r.output.BeginFile(ctx, file)
 	err = normalizeOutputBoundary(ctx, err)
 	if err != nil {
-		r.traceFileLifecycle(TransferFileAdmitted, plan, err)
+		err = r.rejectFileAdmission(plan, retry, FailureFileOutput, err)
 		r.releaseRevision(ctx, plan, opened.Handle)
-		return nil, r.rejectFileAdmission(plan, retry, FailureFileOutput, err)
+		return nil, err
 	}
 	if settlement, immediate := start.ImmediateSettlement(); immediate {
 		return nil, r.admitImmediateSettlement(ctx, plan, opened, target, settlement, retry)
@@ -305,6 +305,9 @@ func (r *jobRun) settleReopenedRevision(
 		}, nil
 	}
 
+	if err == nil {
+		r.job.progress.acceptFileSettlement(settlement, plan.expectedSize)
+	}
 	r.recordFileFailure(FileJobFailure{
 		FileID: plan.file, Path: plan.failurePath(), Stage: FailureBlockTransfer, Cause: cause,
 		Settlement: settlement, SettlementFailure: err,
@@ -314,7 +317,6 @@ func (r *jobRun) settleReopenedRevision(
 		r.settlementFailure = fault.Merge(r.settlementFailure, err)
 		return nil, fault.JoinErrors(cause, err)
 	}
-	r.job.progress.acceptFileSettlement(settlement, plan.expectedSize)
 	if lifecyclePolicyFor(cause).jobTerminal() {
 		return nil, cause
 	}
@@ -323,24 +325,26 @@ func (r *jobRun) settleReopenedRevision(
 
 func (r *jobRun) rejectFileAdmission(plan plannedFile, retry *fileRevisionRetry, stage FailureStage, err error) error {
 	policy := lifecyclePolicyFor(err)
+	stopsJob := policy.jobTerminal() || policy.outputRequiresJobPause(r.output.Capabilities())
 	failure := FileJobFailure{FileID: plan.file, Path: plan.failurePath(), Stage: stage, Cause: err}
 	if retry != nil {
 		failure.Settlement = retry.settlement
 		r.job.progress.acceptFileSettlement(retry.settlement, plan.expectedSize)
-		r.traceFileRevisionRetry(plan, retry.reopened, "admission-failed", retry.progress.persistedBytes, 0, retry.started)
-		r.traceFileSettlement(plan, retry.settlement, nil)
+	} else if !stopsJob {
+		// Update run-level outcome counters before emitting the admission failure
+		// trace so progress snapshots and per-file diagnostics stay synchronized.
+		r.job.progress.acceptUnadmittedFileOutcome(policy.unadmittedFileOutcome())
 	}
 	if retry != nil || !policy.jobTerminal() || stage == FailureFileOutput {
 		r.recordFileFailure(failure)
 	}
-	if policy.jobTerminal() || policy.outputRequiresJobPause(r.output.Capabilities()) {
-		return err
+	r.traceFileLifecycle(TransferFileAdmitted, plan, err)
+	if retry != nil {
+		r.traceFileRevisionRetry(plan, retry.reopened, "admission-failed", retry.progress.persistedBytes, 0, retry.started)
+		r.traceFileSettlement(plan, retry.settlement, nil)
 	}
-	if retry == nil {
-		// The job continues past this file, so it is terminal for this run even
-		// though no output transaction exists to settle. Count it beside its
-		// diagnostic so the summary agrees with the listed failures.
-		r.job.progress.acceptUnadmittedFileFailure()
+	if stopsJob {
+		return err
 	}
 	return nil
 }

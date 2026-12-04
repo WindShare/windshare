@@ -248,17 +248,33 @@ func (tracker *receiveProgressTracker) acceptFileSettlementLocked(settlement Fil
 	tracker.publishLocked()
 }
 
-// acceptUnadmittedFileFailure counts a file that failed before output
-// admission (for example, its revision could not be opened because the source
-// changed or became unreadable). Such a file has no settlement to project, but
-// it is a terminal failure for this run, exactly like a retired transaction.
-func (tracker *receiveProgressTracker) acceptUnadmittedFileFailure() {
+type unadmittedFileOutcome uint8
+
+const (
+	unadmittedFilePaused unadmittedFileOutcome = iota + 1
+	unadmittedFileFailed
+)
+
+// acceptUnadmittedFileOutcome records an isolated file failure that concluded
+// before output admission (so no FileSettlement exists) while the job continues
+// past the file.
+func (tracker *receiveProgressTracker) acceptUnadmittedFileOutcome(outcome unadmittedFileOutcome) {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
 	outcomes := &tracker.snapshot.FileOutcomes
-	outcomes.FailedFiles, tracker.snapshot.CountersExact = saturatingAdd(
-		outcomes.FailedFiles, 1, tracker.snapshot.CountersExact,
-	)
+	switch outcome {
+	case unadmittedFileFailed:
+		outcomes.FailedFiles, tracker.snapshot.CountersExact = saturatingAdd(
+			outcomes.FailedFiles, 1, tracker.snapshot.CountersExact,
+		)
+	case unadmittedFilePaused:
+		outcomes.PausedFiles, tracker.snapshot.CountersExact = saturatingAdd(
+			outcomes.PausedFiles, 1, tracker.snapshot.CountersExact,
+		)
+	default:
+		tracker.snapshot.CountersExact = false
+	}
+	tracker.validateExactLocked()
 	tracker.publishLocked()
 }
 
