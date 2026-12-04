@@ -432,8 +432,8 @@ func TestGetCapabilityInputStaysLocalAndUnambiguous(t *testing.T) {
 			if (promptErr == nil) != test.accepted || (flagErr == nil) != test.accepted {
 				t.Fatalf("entered %q: prompt=%v --key=%v, want accepted=%v", test.entered, promptErr, flagErr, test.accepted)
 			}
-			if !test.accepted && !errors.Is(promptErr, engine.ErrInvalidReceiveLink) {
-				t.Fatalf("entered %q: prompt=%v, want invalid link", test.entered, promptErr)
+			if !test.accepted && (!errors.Is(promptErr, engine.ErrInvalidReceiveKey) || !errors.Is(flagErr, engine.ErrInvalidReceiveKey)) {
+				t.Fatalf("entered %q: prompt=%v --key=%v, want invalid key", test.entered, promptErr, flagErr)
 			}
 		}
 	})
