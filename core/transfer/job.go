@@ -117,16 +117,17 @@ type RevisionCleanupFailure struct {
 }
 
 // FileOutcomeSummary is the bounded command-facing projection of per-file run
-// outcomes, covering output settlements, skipped historical deliveries, and
+// outcomes across output settlements, skipped historical deliveries, and
 // isolated pre-admission failures where the job continues past a file. It
 // intentionally carries counts rather than paths or checkpoint facts so
 // consumers can report provenance without retaining a second manifest.
 //
-// FailedFiles counts terminal file failures that cannot be completed by
-// retrying the same link (retired output transactions and unadmitted
-// permanent or source-changed failures). PausedFiles counts retryable
-// unfinished file outcomes (paused output transactions and unadmitted
-// isolated source-unavailable or file-local output failures).
+// PausedFiles counts files whose output transaction paused (FilePaused,
+// including readmitted files falling back to their prior paused settlement).
+// FailedFiles counts files that failed without publishing or pausing an output
+// transaction: retired output transactions (FileFailed) and isolated
+// pre-admission failures where the job continues past the file. Pre-admission
+// errors that stop or pause the job leave the file uncounted.
 type FileOutcomeSummary struct {
 	DownloadedFiles          uint64
 	ResumedFiles             uint64

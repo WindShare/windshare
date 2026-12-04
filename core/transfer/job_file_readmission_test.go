@@ -225,22 +225,26 @@ func TestTransferJobStopsAfterConsecutiveStalledReopens(t *testing.T) {
 	result := job.Run(context.Background())
 	revisions.assertAllReleased(t)
 	var decisions []string
-	var settledPaused uint64
-	var sawSettled bool
-	for _, rec := range drainTestDiagnostics(stream) {
+	settledIdx, lastCleanupIdx := -1, -1
+	var settledPaused, cleanupPaused uint64
+	for i, rec := range drainTestDiagnostics(stream) {
 		payload := rec.Payload()
 		switch payload.Get("stage").Text() {
 		case TransferFileRevisionReadmission.DiagnosticName():
 			decisions = append(decisions, payload.Get("revision_readmission").Get("decision").Text())
 		case TransferFileSettled.DiagnosticName():
-			sawSettled = true
+			settledIdx = i
 			settledPaused = payload.Get("progress").Get("file_outcomes").Get("paused_files").Uint()
+		case TransferRevisionCleanupSettled.DiagnosticName():
+			lastCleanupIdx = i
+			cleanupPaused = payload.Get("progress").Get("file_outcomes").Get("paused_files").Uint()
 		}
 	}
 	if result.Outcome != DirectTreeOutcomePartial || len(result.Files) != 1 ||
 		result.Files[0].Settlement.Kind() != FilePaused || result.Progress.VerifiedBytes != window ||
-		!sawSettled || settledPaused != 1 {
-		t.Fatalf("result=%+v decisions=%v sawSettled=%t settledPaused=%d", result, decisions, sawSettled, settledPaused)
+		settledIdx < 0 || settledPaused != 1 || lastCleanupIdx <= settledIdx || cleanupPaused != 1 {
+		t.Fatalf("result=%+v decisions=%v settledIdx=%d settledPaused=%d lastCleanupIdx=%d cleanupPaused=%d",
+			result, decisions, settledIdx, settledPaused, lastCleanupIdx, cleanupPaused)
 	}
 	wantDecisions := []string{"readmit", "readmitted", "readmit", "readmitted", "retry-limit"}
 	if !slices.Equal(decisions, wantDecisions) {

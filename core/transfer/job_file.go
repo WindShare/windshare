@@ -296,9 +296,9 @@ func (r *jobRun) settleReopenedRevision(
 		}
 	}
 	r.traceFileRevisionRetry(plan, reopened, decision, progress.persistedBytes, 0, started)
-	// Every attempt owns and releases its own immutable RevisionHandle.
-	r.releaseRevision(ctx, plan, opened.Handle)
 	if err == nil && settlement.Kind() == FilePaused && decision == "readmit" {
+		// Every attempt owns and releases its own immutable RevisionHandle before readmission.
+		r.releaseRevision(ctx, plan, opened.Handle)
 		return &fileRevisionRetry{
 			reopened: reopened, progress: *progress, settlement: settlement, started: started,
 			stalledReopens: nextStalled,
@@ -313,6 +313,7 @@ func (r *jobRun) settleReopenedRevision(
 		Settlement: settlement, SettlementFailure: err,
 	})
 	r.traceFileSettlement(plan, settlement, err)
+	r.releaseRevision(ctx, plan, opened.Handle)
 	if err != nil {
 		r.settlementFailure = fault.Merge(r.settlementFailure, err)
 		return nil, fault.JoinErrors(cause, err)
@@ -331,14 +332,18 @@ func (r *jobRun) rejectFileAdmission(plan plannedFile, retry *fileRevisionRetry,
 		failure.Settlement = retry.settlement
 		r.job.progress.acceptFileSettlement(retry.settlement, plan.expectedSize)
 	} else if !stopsJob {
-		// Update run-level outcome counters before emitting the admission failure
-		// trace so progress snapshots and per-file diagnostics stay synchronized.
-		r.job.progress.acceptUnadmittedFileOutcome(policy.unadmittedFileOutcome())
+		// Update run-level outcome counters before emitting lifecycle traces so
+		// progress snapshots and per-file diagnostics stay synchronized.
+		r.job.progress.acceptUnadmittedFileFailure()
 	}
 	if retry != nil || !policy.jobTerminal() || stage == FailureFileOutput {
 		r.recordFileFailure(failure)
 	}
-	r.traceFileLifecycle(TransferFileAdmitted, plan, err)
+	// TransferFileAdmitted belongs strictly to output admission (LookupDelivery /
+	// BeginFile); revision-open failures never reached output admission.
+	if stage == FailureFileOutput {
+		r.traceFileLifecycle(TransferFileAdmitted, plan, err)
+	}
 	if retry != nil {
 		r.traceFileRevisionRetry(plan, retry.reopened, "admission-failed", retry.progress.persistedBytes, 0, retry.started)
 		r.traceFileSettlement(plan, retry.settlement, nil)

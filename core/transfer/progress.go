@@ -248,32 +248,16 @@ func (tracker *receiveProgressTracker) acceptFileSettlementLocked(settlement Fil
 	tracker.publishLocked()
 }
 
-type unadmittedFileOutcome uint8
-
-const (
-	unadmittedFilePaused unadmittedFileOutcome = iota + 1
-	unadmittedFileFailed
-)
-
-// acceptUnadmittedFileOutcome records an isolated file failure that concluded
+// acceptUnadmittedFileFailure records an isolated file failure that concluded
 // before output admission (so no FileSettlement exists) while the job continues
 // past the file.
-func (tracker *receiveProgressTracker) acceptUnadmittedFileOutcome(outcome unadmittedFileOutcome) {
+func (tracker *receiveProgressTracker) acceptUnadmittedFileFailure() {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
 	outcomes := &tracker.snapshot.FileOutcomes
-	switch outcome {
-	case unadmittedFileFailed:
-		outcomes.FailedFiles, tracker.snapshot.CountersExact = saturatingAdd(
-			outcomes.FailedFiles, 1, tracker.snapshot.CountersExact,
-		)
-	case unadmittedFilePaused:
-		outcomes.PausedFiles, tracker.snapshot.CountersExact = saturatingAdd(
-			outcomes.PausedFiles, 1, tracker.snapshot.CountersExact,
-		)
-	default:
-		tracker.snapshot.CountersExact = false
-	}
+	outcomes.FailedFiles, tracker.snapshot.CountersExact = saturatingAdd(
+		outcomes.FailedFiles, 1, tracker.snapshot.CountersExact,
+	)
 	tracker.validateExactLocked()
 	tracker.publishLocked()
 }

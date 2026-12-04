@@ -30,7 +30,6 @@ func (r *jobRun) settleFailedFile(
 	settlement, rawSettlementErr := transaction.Retire(settleContext)
 	settlementErr := normalizeOutputBoundary(settleContext, rawSettlementErr)
 	cancel()
-	r.releaseRevision(ctx, plan, opened.Handle)
 	failure := FileJobFailure{
 		FileID: plan.file, Path: plan.failurePath(), Stage: stage, Cause: cause,
 		Settlement: settlement, SettlementFailure: settlementErr,
@@ -47,6 +46,7 @@ func (r *jobRun) settleFailedFile(
 	}
 	r.recordFileFailure(failure)
 	r.traceFileSettlement(plan, settlement, settlementErr)
+	r.releaseRevision(ctx, plan, opened.Handle)
 	if settlementErr != nil {
 		r.settlementFailure = fault.Merge(r.settlementFailure, settlementErr)
 		return cause
@@ -67,7 +67,6 @@ func (r *jobRun) pauseFailedFile(
 	isolatedOutputFailure := policy.outputCanContinueAfterFileSettlement(r.output.Capabilities())
 	isolatedSourceFailure := policy.sourceFileLocal() && !policy.jobTerminal()
 	settlement, settlementErr := r.pauseFileTransaction(ctx, transaction, progress)
-	r.releaseRevision(ctx, plan, opened.Handle)
 	if settlementErr == nil {
 		r.job.progress.acceptFileSettlement(settlement, plan.expectedSize)
 	}
@@ -76,6 +75,7 @@ func (r *jobRun) pauseFailedFile(
 		Settlement: settlement, SettlementFailure: settlementErr,
 	})
 	r.traceFileSettlement(plan, settlement, settlementErr)
+	r.releaseRevision(ctx, plan, opened.Handle)
 	if settlementErr != nil {
 		r.settlementFailure = fault.Merge(r.settlementFailure, settlementErr)
 		return fault.JoinErrors(cause, settlementErr)
@@ -473,23 +473,6 @@ func (policy lifecyclePolicy) directoryDiscovery() bool {
 func (policy lifecyclePolicy) shouldRetire() bool {
 	_, ok := fault.RetirementFor(policy.value)
 	return ok
-}
-
-// unadmittedFileOutcome classifies an isolated pre-admission failure where the
-// job continues past the file. Permanent or source-changed source faults cannot
-// succeed by retrying this link and count as failed; transient source and
-// file-local output faults remain retryable and count as paused, matching the
-// settlement kind produced once an output transaction is open.
-func (policy lifecyclePolicy) unadmittedFileOutcome() unadmittedFileOutcome {
-	if policy.sourceFileLocal() {
-		if code, ok := policy.value.SourceCode(); ok {
-			switch code {
-			case fault.SourcePermanent, fault.SourceRevisionChanged, fault.SourceRevisionInvalidated:
-				return unadmittedFileFailed
-			}
-		}
-	}
-	return unadmittedFilePaused
 }
 
 func (r *jobRun) traceFileSettlement(plan plannedFile, settlement FileSettlement, failure error) {
