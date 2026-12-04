@@ -149,7 +149,7 @@ func TestAddressSelectionPreventsVirtualBridgesFromEvictingOverlayVPN(t *testing
 		{InterfaceIndex: 2, Class: networkstate.ClassUnknown, IP: netip.MustParseAddr("240e:390::10")},
 	}
 	// Simulate 20 Docker/Hyper-V/WSL virtual bridges with lower InterfaceIndex than overlays.
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		inputs = append(inputs, networkstate.Address{
 			InterfaceIndex: 3 + i,
 			Class:          networkstate.ClassVirtual,
@@ -198,7 +198,7 @@ func TestAddressSelectionKeepsSecondaryPrimaryIPsAheadOfVirtualBridges(t *testin
 			{InterfaceIndex: 30, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("100.80.102.46")},
 			{InterfaceIndex: 30, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("fd7a:115c:a1e0::1")},
 		}
-		for i := 0; i < 20; i++ {
+		for i := range 20 {
 			inputs = append(inputs, networkstate.Address{
 				InterfaceIndex: 2 + i,
 				Class:          networkstate.ClassVirtual,
