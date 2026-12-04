@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	pion "github.com/pion/webrtc/v4"
 	"github.com/windshare/windshare/connectivity/v2signal"
@@ -458,5 +460,177 @@ func TestReceiverAttemptAuthenticatedLaneWinsInternalAdmissionTimeout(t *testing
 	}
 	if detached := harness.lanes.detachedLanes(); len(detached) != 0 {
 		t.Fatalf("admitted lane unexpectedly detached on internal timeout race: %+v", detached)
+	}
+}
+
+type parentCancelOnRetireOperation struct {
+	*exactReceiverTestOperation
+	retireEntered          chan struct{}
+	releaseRetire          chan struct{}
+	receiveContextCanceled atomic.Bool
+}
+
+func (operation *parentCancelOnRetireOperation) Receive(ctx context.Context) ReceiverSignalingReceiveResult {
+	operation.receiveOnce.Do(func() { close(operation.receiveEntered) })
+	select {
+	case <-ctx.Done():
+		operation.receiveContextCanceled.Store(true)
+		termination := operation.finishTerminationWithDecision(
+			receiverOperationDecision(ReceiverTerminalLocal, ReceiverProvenanceLocalContextEnded),
+			ctx.Err(),
+		)
+		operation.markReceiveReturned()
+		return receiverTestTerminalResult(termination)
+	case <-operation.terminateWake:
+		operation.markReceiveReturned()
+		return receiverTestTerminalResult(operation.terminationResult())
+	case control := <-operation.controls:
+		return NewReceiverSignalingControlResult(control)
+	}
+}
+
+func (operation *parentCancelOnRetireOperation) RetireAdmitted() ReceiverSignalingTermination {
+	close(operation.retireEntered)
+	<-operation.releaseRetire
+	return operation.exactReceiverTestOperation.RetireAdmitted()
+}
+
+func TestReceiverAttemptParentCancelAfterAdmittedRetirementStillRetiresAdmitted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancelParent := context.WithCancel(t.Context())
+		defer cancelParent()
+
+		retireEntered := make(chan struct{})
+		releaseRetire := make(chan struct{})
+		var operation *parentCancelOnRetireOperation
+		harness := newReceiverHarnessWithContext(t, parent, func(config *ReceiverFactoryConfig, signaling *receiverTestSignaling) {
+			config.PhaseTimers = newRecordingReceiverPhaseTimerSource()
+			operation = &parentCancelOnRetireOperation{
+				exactReceiverTestOperation: newExactReceiverTestOperation(
+					signaling.operation.(*receiverTestOperation),
+					false,
+				),
+				retireEntered: retireEntered,
+				releaseRetire: releaseRetire,
+			}
+			signaling.operation = operation
+		})
+		receiveTest(t, operation.receiveEntered)
+		harness.answer(t)
+
+		harness.channel.open()
+		receiveTest(t, harness.lanes.requested)
+		receiveTest(t, harness.lanes.attachments)
+		harness.admittedOwner = receiveTest(t, harness.lanes.ownedAttachments)
+		defer harness.admittedOwner.Close()
+
+		// Once beginAdmittedRetirement has committed and RetireAdmitted is
+		// entered, canceling parent must not wake Receive into LocalContextEnded
+		// before RetireAdmitted seals LocalAdmitted.
+		<-retireEntered
+		cancelParent()
+		synctest.Wait()
+		close(releaseRetire)
+
+		<-harness.attempt.Done()
+		if operation.receiveContextCanceled.Load() {
+			t.Fatal("parent cancellation woke Receive while admitted retirement was in progress")
+		}
+		outcome := harness.attempt.Outcome()
+		if !outcome.Admitted() ||
+			outcome.Disposition() != ReceiverDispositionAdmitted ||
+			outcome.TransitionProvenance() != ReceiverProvenanceLocalAdmitted ||
+			outcome.RetainedCause() != nil {
+			t.Fatalf("admitted retirement outcome after parent cancel = %+v, want LocalAdmitted", outcome)
+		}
+		if lane, ok := harness.attempt.Lane(); !ok || lane != harness.lanes.lane {
+			t.Fatalf("admitted lane after parent cancel = %+v, %v, want %+v", lane, ok, harness.lanes.lane)
+		}
+		if detached := harness.lanes.detachedLanes(); len(detached) != 0 {
+			t.Fatalf("admitted lane unexpectedly detached: %+v", detached)
+		}
+	})
+}
+
+func TestReceiverAttemptContextFailureDuringAttachLaneRetainsCauseAndRollsBackLane(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantCause error
+		wantClass ReceiverCauseClass
+		trigger   func(*receiverHarness, context.CancelCauseFunc)
+	}{
+		{
+			name:      "event capacity overflow",
+			wantCause: ErrEventCapacity,
+			wantClass: ReceiverCauseEventCapacity,
+			trigger: func(harness *receiverHarness, _ context.CancelCauseFunc) {
+				harness.attempt.cancel(ErrEventCapacity)
+			},
+		},
+		{
+			name:      "parent deadline exceeded",
+			wantCause: context.DeadlineExceeded,
+			wantClass: ReceiverCauseDeadline,
+			trigger: func(_ *receiverHarness, cancelParent context.CancelCauseFunc) {
+				cancelParent(context.DeadlineExceeded)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, cancelParent := context.WithCancelCause(context.Background())
+			defer cancelParent(nil)
+
+			harness := newReceiverHarnessWithContext(t, parent, nil)
+			attachEntered := make(chan struct{})
+			var owned protocolsession.FrameChannel
+			harness.lanes.attach = func(
+				ctx context.Context,
+				grant protocolsession.LaneGrant,
+				channel protocolsession.FrameChannel,
+			) (receiversession.LaneAdmissionResult, error) {
+				owned = channel
+				close(attachEntered)
+				<-ctx.Done()
+				return receiversession.LaneAdmissionResult{
+					GrantOperationID: grant.OperationID,
+					Lane:             harness.lanes.lane,
+					Disposition:      receiversession.LaneAdmissionAccepted,
+					LaneInstallation: receiversession.LaneInstalled,
+				}, nil
+			}
+			harness.answer(t)
+			harness.channel.open()
+			receiveTest(t, harness.lanes.requested)
+			receiveTest(t, attachEntered)
+
+			tc.trigger(harness, cancelParent)
+			receiveTest(t, harness.attempt.Done())
+			if owned != nil {
+				defer owned.Close()
+			}
+
+			outcome := harness.attempt.Outcome()
+			if outcome.Admitted() {
+				t.Fatalf("canceled attach outcome = %+v, want non-admitted", outcome)
+			}
+			if !errors.Is(outcome.RetainedCause(), tc.wantCause) ||
+				!errors.Is(harness.attempt.Err(), tc.wantCause) ||
+				!outcome.HasRetainedCauseClass(tc.wantClass) {
+				t.Fatalf("retained cause = %v classes = %v, want %v (%s)",
+					outcome.RetainedCause(), outcome.RetainedCauseClasses(), tc.wantCause, tc.wantClass)
+			}
+			if lane, ok := harness.attempt.Lane(); ok {
+				t.Fatalf("failed attach exposed Lane()=%+v, want none", lane)
+			}
+			if calls := harness.operation.retireAdmittedCalls.Load(); calls != 0 {
+				t.Fatalf("RetireAdmitted calls = %d, want 0", calls)
+			}
+			if calls := harness.operation.cancelCalls.Load(); calls != 1 {
+				t.Fatalf("Terminate calls = %d, want 1", calls)
+			}
+			if detached := harness.lanes.detachedLanes(); !slices.Equal(detached, []session.LaneIdentity{harness.lanes.lane}) {
+				t.Fatalf("detached lanes = %+v, want [%+v]", detached, harness.lanes.lane)
+			}
+		})
 	}
 }

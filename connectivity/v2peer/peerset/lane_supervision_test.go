@@ -17,6 +17,7 @@ import (
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/connectivity/v2signal"
+	diag "github.com/windshare/windshare/core/diagnostics"
 	framechannel "github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/peerslot"
@@ -795,5 +796,114 @@ func TestPathAdmissionDoesNotCancelAttemptContextWhenDeadlineRacesDone(t *testin
 		if admittedWins == 0 && deadlineWins == 0 {
 			t.Fatal("no race iterations completed")
 		}
+	})
+}
+
+func TestPathDoesNotPublishReadyWhenClosedAsAdmittedAttemptFinishes(t *testing.T) {
+	admittedOutcome := runStubReceiverAttemptOutcome(t, false)
+	t.Run("awaitAttemptAdmission rechecks canceled context and cleared demand on Done", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			stop func(context.CancelFunc, *Path)
+		}{
+			{
+				name: "context canceled",
+				stop: func(cancel context.CancelFunc, _ *Path) { cancel() },
+			},
+			{
+				name: "demand cleared",
+				stop: func(_ context.CancelFunc, path *Path) { _ = path.SetDemand(NoDemand) },
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for iter := range 64 {
+					sessionID := protocolsession.ProtocolSessionID{byte(130 + iter)}
+					lanes := newSupervisionLaneOwner(t, sessionID)
+					lane := session.LaneIdentity{ID: 15, Epoch: 1}
+					lanes.attach(lane)
+					attempt := newSelfExitingAttempt(lane, admittedOutcome)
+					_ = attempt.Close()
+
+					ctx, cancel := context.WithCancel(t.Context())
+					path := &Path{
+						ctx:    ctx,
+						cancel: cancel,
+						demand: ContentDemand,
+						config: PathConfig{Demand: ContentDemand, Content: lanes},
+						wake:   make(chan struct{}, 1),
+						done:   make(chan struct{}),
+						ready:  make(chan struct{}),
+					}
+					tc.stop(cancel, path)
+
+					// Both <-done and owner shutdown are already ready before select.
+					_, result, admitted := path.awaitAttemptAdmission(attempt, func() {}, nil, func() {}, func() {})
+					cancel()
+					if admitted || !result.Stopped {
+						t.Fatalf("iter %d: awaitAttemptAdmission = (admitted=%v, result=%+v), want (false, Stopped=true)",
+							iter, admitted, result)
+					}
+					path.closeAttempt(attempt)
+					if _, usable := lanes.UsableLaneDone(lane); usable {
+						t.Fatalf("iter %d: closeAttempt left admitted lane attached", iter)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("path run with cleared demand and pre-admitted attempt emits no ready or trace", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			for iter := range 32 {
+				sessionID := protocolsession.ProtocolSessionID{byte(196 + iter)}
+				lanes := newSupervisionLaneOwner(t, sessionID)
+				stream, err := diag.NewStream(16, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				owner, err := newTestPeerSet(t, Config{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				lane := session.LaneIdentity{ID: 16, Epoch: 1}
+				var pathRef atomic.Pointer[Path]
+				readyToStart := make(chan struct{})
+				path, err := owner.Open(t.Context(), PathConfig{
+					Trace:     stream.Sink(),
+					SessionID: sessionID,
+					Demand:    ContentDemand,
+					Content:   lanes,
+					Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
+						<-readyToStart
+						lanes.attach(lane)
+						attempt := newSelfExitingAttempt(lane, admittedOutcome)
+						_ = attempt.Close()
+						_ = pathRef.Load().SetDemand(NoDemand)
+						return attempt, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pathRef.Store(path)
+				close(readyToStart)
+				<-path.Done()
+
+				select {
+				case <-path.Ready():
+					t.Fatalf("iter %d: stopped Path published Ready", iter)
+				default:
+				}
+				if _, usable := lanes.UsableLaneDone(lane); usable {
+					t.Fatalf("iter %d: stopped Path left admitted lane attached", iter)
+				}
+				if result := path.Result(); !result.Stopped {
+					t.Fatalf("iter %d: stopped Path result = %+v, want Stopped=true", iter, result)
+				}
+				if records := collectDirectTraceRecords(stream); len(records) != 0 {
+					t.Fatalf("iter %d: stopped Path emitted %d direct trace records, want 0", iter, len(records))
+				}
+			}
+		})
 	})
 }

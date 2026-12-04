@@ -126,6 +126,7 @@ type receiverExecution struct {
 	operation              *receiverBoundSignalingOperation
 	binding                ReceiverSignalingOperationBinding
 	children               sync.WaitGroup
+	cancelReceive          context.CancelFunc
 	attachmentMu           sync.Mutex
 	attachmentResult       receiverEvent
 	attachmentDone         chan struct{}
@@ -243,11 +244,16 @@ func (execution *receiverExecution) classifySignalingOpenFailure(err error) rece
 }
 
 func (execution *receiverExecution) startWorkers() {
+	// Isolate Receive from parent cancellation so exact signaling termination
+	// (RetireAdmitted vs Terminate) remains the sole lifecycle barrier; parent
+	// cancellation still wakes runEvents directly via attempt.ctx.
+	receiveCtx, cancelReceive := context.WithCancel(context.WithoutCancel(execution.attempt.ctx))
+	execution.cancelReceive = cancelReceive
 	execution.children.Add(2)
 	go func() {
 		defer execution.children.Done()
 		for {
-			result := execution.operation.receive(execution.attempt.ctx)
+			result := execution.operation.receive(receiveCtx)
 			if termination, ok := result.Termination(); ok {
 				execution.attempt.push(receiverEvent{
 					kind: receiverSignalingTerminated, terminal: termination,
@@ -298,6 +304,9 @@ func (execution *receiverExecution) close(
 	// Terminate is the exact-object join barrier. Running it before outer context
 	// cancellation keeps that context from becoming a competing lifecycle signal
 	// and makes its returned cause include receive and cleanup failures.
+	if execution.cancelReceive != nil {
+		execution.cancelReceive()
+	}
 	execution.attempt.cancel(result)
 	execution.attempt.phases.terminate(result)
 	var teardown peerTransportTeardown

@@ -410,6 +410,12 @@ func (p *Path) awaitAttemptAdmission(
 		case <-done:
 			outcome := attempt.Outcome()
 			if lane, admitted := attempt.Lane(); admitted && outcome.Admitted() {
+				// Re-check path liveness when <-done wins a select race against
+				// owner shutdown; executeStart's defer detaches the lane without
+				// publishing Ready or direct_path_admitted on a closing path.
+				if p.ctx.Err() != nil || p.currentDemand() == NoDemand {
+					return session.LaneIdentity{}, Result{Stopped: true}, false
+				}
 				stopTimer()
 				settle()
 				return lane, Result{}, true
