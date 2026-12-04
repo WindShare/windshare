@@ -463,11 +463,9 @@ func TestOpenReceiverSessionForwardsTraceToDirectPath(t *testing.T) {
 		lane := session.LaneIdentity{ID: 31, Epoch: 1}
 		runtimeStub := &directTraceReceiverLanes{
 			supervisionLaneOwner: lanes,
-			supervisionStubLanes: supervisionStubLanes{
-				lane: lane,
-				onAttach: func(id session.LaneIdentity, _ protocolsession.FrameChannel) {
-					lanes.attach(id)
-				},
+			lane:                 lane,
+			onAttach: func(id session.LaneIdentity, _ protocolsession.FrameChannel) {
+				lanes.attach(id)
 			},
 			sessionID: sessionID,
 		}

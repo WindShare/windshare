@@ -132,7 +132,7 @@ func testSenderTURNRenewal(t *testing.T, cancelFirst bool) {
 		return handler.attempts[old.ID()] == nil && len(handler.inFlight) == 0 && len(handler.turnPaths) == 1
 	})
 	var directOps []p.Operation
-	for i := 0; i < SenderMaxActivePeerAttemptsPerSession; i++ {
+	for i := range SenderMaxActivePeerAttemptsPerSession {
 		direct := testBinding(byte(60 + i))
 		direct.PeerSlot = uint8(i)
 		directOps = append(directOps, offer(direct, p.TURNGrantID{}, true))
