@@ -10,9 +10,10 @@ import (
 )
 
 var (
-	// RFC 2544 benchmarking space is overwhelmingly used on desktop hosts by
-	// local proxy Fake-IP TUN adapters that never accept inbound ICE checks.
-	benchmarkFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	// RFC 2544 benchmarking space is non-global; on VPN/TUN interfaces it is
+	// overwhelmingly used by local proxy Fake-IP adapters that never accept
+	// inbound ICE checks.
+	benchmarkAddressPrefix = netip.MustParsePrefix("198.18.0.0/15")
 	// RFC 6598 shared address space (CGNAT / mesh VPN overlays like Tailscale).
 	sharedAddressPrefix = netip.MustParsePrefix("100.64.0.0/10")
 )
@@ -75,22 +76,29 @@ func filterEligibleAddresses(addresses []networkstate.Address) []networkstate.Ad
 	// RFC 8445 §5.1.1.1 forbids loopback host candidates, and forbids IPv6
 	// link-local host candidates when mDNS hiding is inactive (pionpeer uses
 	// MulticastDNSModeQueryOnly, where Pion suppresses IPv6 link-local candidates).
-	// RFC 2544 Fake-IP TUN addresses are also excluded to avoid dead sockets and
-	// wasted candidate traffic; overlay VPNs (Tailscale/WireGuard), RFC 1918,
-	// and IPv6 ULA remain eligible and are only deprioritized behind routed NICs.
+	// Local proxy Fake-IP TUN addresses are also excluded to avoid dead sockets
+	// and wasted candidate traffic; physical/non-VPN RFC 2544 networks, overlay
+	// VPNs (Tailscale/WireGuard), RFC 1918, and IPv6 ULA remain eligible.
 	filtered := make([]networkstate.Address, 0, len(addresses))
 	for _, a := range addresses {
 		ip := a.IP.Unmap()
 		if !ip.IsValid() ||
 			ip.IsLoopback() ||
 			(ip.Is6() && ip.IsLinkLocalUnicast()) ||
-			benchmarkFakeIPPrefix.Contains(ip) {
+			isFakeIPTunnelAddress(a.Class, ip) {
 			continue
 		}
 		a.IP = ip
 		filtered = append(filtered, a)
 	}
 	return filtered
+}
+
+// isFakeIPTunnelAddress scopes the RFC 2544 Fake-IP heuristic to VPN/TUN
+// interfaces (Windows Wintun, Linux tun, macOS utun) so physical or bridged
+// networks reusing 198.18.0.0/15 for isolated LANs or labs remain reachable.
+func isFakeIPTunnelAddress(class string, ip netip.Addr) bool {
+	return class == networkstate.ClassVPN && benchmarkAddressPrefix.Contains(ip.Unmap())
 }
 
 func indexDefaultRoutes(routes []networkstate.Route) routeMetricIndex {
@@ -127,7 +135,7 @@ func groupAddressBuckets(
 		groups[k] = append(groups[k], address.IP)
 	}
 	// Within a single interface/family bucket, emit global unicast addresses
-	// before ULA/RFC 1918/CGNAT and IPv4 link-local addresses.
+	// before ULA/RFC 1918/CGNAT/RFC 2544 and IPv4 link-local addresses.
 	for k, ips := range groups {
 		slices.SortFunc(ips, compareBucketIPs)
 		groups[k] = ips
@@ -282,7 +290,7 @@ func addressScopeRank(ip netip.Addr) int {
 	if ip.IsLinkLocalUnicast() {
 		return addressScopeLinkLocal
 	}
-	if ip.IsPrivate() || sharedAddressPrefix.Contains(ip) {
+	if ip.IsPrivate() || sharedAddressPrefix.Contains(ip) || benchmarkAddressPrefix.Contains(ip) {
 		return addressScopePrivate
 	}
 	return addressScopeGlobal

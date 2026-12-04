@@ -326,3 +326,56 @@ func TestAddressSelectionPreservesRoutedVirtualBridgeAndOfflineOrVPNEscapedLAN(t
 		}
 	})
 }
+
+func TestAddressSelectionScopesFakeIPFilterToVPNAndRanksRFC2544AsNonGlobal(t *testing.T) {
+	t.Run("retains-non-vpn-rfc2544-and-drops-vpn-fake-ip", func(t *testing.T) {
+		inputs := []networkstate.Address{
+			{InterfaceIndex: 2, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("198.18.0.1")},
+			{InterfaceIndex: 2, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("::ffff:198.18.0.5")},
+			{InterfaceIndex: 3, Class: networkstate.ClassEthernet, IP: netip.MustParseAddr("198.18.10.2")},
+			{InterfaceIndex: 4, Class: networkstate.ClassWiFi, IP: netip.MustParseAddr("198.19.10.3")},
+			{InterfaceIndex: 5, Class: networkstate.ClassUnknown, IP: netip.MustParseAddr("198.18.20.4")},
+			{InterfaceIndex: 6, Class: networkstate.ClassVirtual, IP: netip.MustParseAddr("198.18.30.5")},
+		}
+		routes := []networkstate.Route{
+			{InterfaceIndex: 2, Family: 4, Metric: 1},
+			{InterfaceIndex: 3, Family: 4, Metric: 20},
+		}
+		want := []netip.Addr{
+			netip.MustParseAddr("198.18.10.2"),
+			netip.MustParseAddr("198.19.10.3"),
+			netip.MustParseAddr("198.18.20.4"),
+			netip.MustParseAddr("198.18.30.5"),
+		}
+		if got := selectAddresses(inputs, routes); !slices.Equal(got, want) {
+			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("retains-sole-physical-rfc2544-address", func(t *testing.T) {
+		only := netip.MustParseAddr("198.18.0.10")
+		inputs := []networkstate.Address{
+			{InterfaceIndex: 3, Class: networkstate.ClassEthernet, IP: only},
+		}
+		want := []netip.Addr{only}
+		if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
+			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("ranks-rfc2544-behind-global-and-ahead-of-link-local", func(t *testing.T) {
+		inputs := []networkstate.Address{
+			{InterfaceIndex: 3, Class: networkstate.ClassEthernet, IP: netip.MustParseAddr("169.254.1.2")},
+			{InterfaceIndex: 3, Class: networkstate.ClassEthernet, IP: netip.MustParseAddr("198.18.0.10")},
+			{InterfaceIndex: 3, Class: networkstate.ClassEthernet, IP: netip.MustParseAddr("203.0.113.10")},
+		}
+		want := []netip.Addr{
+			netip.MustParseAddr("203.0.113.10"),
+			netip.MustParseAddr("198.18.0.10"),
+			netip.MustParseAddr("169.254.1.2"),
+		}
+		if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
+			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		}
+	})
+}
