@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/adapters/filesystem"
@@ -21,11 +22,13 @@ import (
 )
 
 type pipeFrameChannel struct {
-	send   chan framechannel.Frame
-	recv   chan framechannel.Frame
-	done   chan struct{}
-	once   sync.Once
-	closed chan struct{}
+	sendMu     sync.RWMutex
+	sendClosed bool
+	send       chan framechannel.Frame
+	recv       chan framechannel.Frame
+	done       chan struct{}
+	once       sync.Once
+	closed     chan struct{}
 }
 
 func newFramePipe() (*pipeFrameChannel, *pipeFrameChannel) {
@@ -40,6 +43,20 @@ func newFramePipe() (*pipeFrameChannel, *pipeFrameChannel) {
 
 func (p *pipeFrameChannel) Send(ctx context.Context, frame framechannel.Frame) error {
 	copied := append(framechannel.Frame(nil), frame...)
+	p.sendMu.RLock()
+	defer p.sendMu.RUnlock()
+	if p.sendClosed {
+		return errors.New("pipe closed")
+	}
+	select {
+	case <-p.done:
+		return errors.New("pipe closed")
+	case <-p.closed:
+		return errors.New("peer closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
 	select {
 	case <-p.done:
 		return errors.New("pipe closed")
@@ -69,8 +86,13 @@ func (p *pipeFrameChannel) State() framechannel.ChannelState {
 }
 func (p *pipeFrameChannel) Close() error {
 	p.once.Do(func() {
+		// Signal done first so senders blocked on a full send channel exit and
+		// release sendMu.RLock before close(p.send) runs under sendMu.Lock.
 		close(p.done)
+		p.sendMu.Lock()
+		p.sendClosed = true
 		close(p.send)
+		p.sendMu.Unlock()
 	})
 	return nil
 }
@@ -345,4 +367,52 @@ func TestOpenReceiveSessionRejectsInvalidLink(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error for invalid capability")
 	}
+}
+
+func TestPipeFrameChannelConcurrentSendClose(t *testing.T) {
+	ctx := t.Context()
+	for range 32 {
+		a, b := newFramePipe()
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for range 32 {
+					if err := a.Send(ctx, framechannel.Frame("frame")); err != nil {
+						return
+					}
+				}
+			})
+		}
+		wg.Go(func() {
+			_ = a.Close()
+		})
+		wg.Wait()
+		for range b.Recv() {
+		}
+		_ = b.Close()
+	}
+
+	// Closing a full pipe must unblock a waiting sender without deadlocking.
+	synctest.Test(t, func(t *testing.T) {
+		a, b := newFramePipe()
+		for range cap(a.send) {
+			if err := a.Send(t.Context(), framechannel.Frame("fill")); err != nil {
+				t.Fatalf("fill send: %v", err)
+			}
+		}
+		sendErr := make(chan error, 1)
+		go func() {
+			sendErr <- a.Send(t.Context(), framechannel.Frame("blocked"))
+		}()
+		synctest.Wait()
+		if err := a.Close(); err != nil {
+			t.Fatalf("close full pipe: %v", err)
+		}
+		if err := <-sendErr; err == nil {
+			t.Fatal("expected error for send blocked on closed pipe")
+		}
+		for range b.Recv() {
+		}
+		_ = b.Close()
+	})
 }
