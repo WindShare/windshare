@@ -131,7 +131,10 @@ type peer struct{}
 func (peer) HandleMessage(context.Context, protocolsession.Operation, protocolsession.Message) error {
 	return nil
 }
-func (peer) Cancel(context.Context, protocolsession.Operation, sendersession.PeerCancelReason) error {
+func (peer) Cancel(context.Context, protocolsession.Operation) error {
+	return nil
+}
+func (peer) RetireSignaling(context.Context, protocolsession.Operation) error {
 	return nil
 }
 func (peer) Run(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }

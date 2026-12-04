@@ -347,6 +347,7 @@ const (
 	handlerCandidate
 	handlerReject
 	handlerCancel
+	handlerRetireSignaling
 )
 
 type handlerEvent struct {
@@ -356,7 +357,6 @@ type handlerEvent struct {
 	candidate    v2signal.Candidate
 	offerBinding *v2signal.Binding
 	rejection    *peerOperationRejection
-	cancelReason sendersession.PeerCancelReason
 	completed    chan error
 }
 
@@ -468,7 +468,21 @@ func (handler *senderHandler) beginIngress() bool {
 func (handler *senderHandler) Cancel(
 	ctx context.Context,
 	op protocolsession.Operation,
-	reason sendersession.PeerCancelReason,
+) error {
+	return handler.dispatchOperationLifecycle(ctx, op, handlerCancel)
+}
+
+func (handler *senderHandler) RetireSignaling(
+	ctx context.Context,
+	op protocolsession.Operation,
+) error {
+	return handler.dispatchOperationLifecycle(ctx, op, handlerRetireSignaling)
+}
+
+func (handler *senderHandler) dispatchOperationLifecycle(
+	ctx context.Context,
+	op protocolsession.Operation,
+	kind handlerEventKind,
 ) error {
 	if op.ID().IsZero() {
 		return errors.Join(ErrProtocol, protocolsession.ErrInvalidOperationID)
@@ -481,7 +495,7 @@ func (handler *senderHandler) Cancel(
 	}
 	completed := make(chan error, 1)
 	if err := handler.enqueueCancellation(ctx, handlerEvent{
-		kind: handlerCancel, op: op, cancelReason: reason, completed: completed,
+		kind: kind, op: op, completed: completed,
 	}); err != nil {
 		return err
 	}
@@ -554,7 +568,7 @@ func (handler *senderHandler) Run(ctx context.Context) error {
 }
 
 func (handler *senderHandler) handleRunEvent(ctx context.Context, event handlerEvent) error {
-	if event.kind != handlerCancel && !event.op.IsZero() && !event.op.IsActive() {
+	if event.kind != handlerCancel && event.kind != handlerRetireSignaling && !event.op.IsZero() && !event.op.IsActive() {
 		terminalErr := handler.terminalizeUnstartedOffer(event, handler.unstartedOfferFailure())
 		if event.completed != nil {
 			event.completed <- nil
@@ -581,7 +595,9 @@ func (handler *senderHandler) handleRunEvent(ctx context.Context, event handlerE
 	case handlerReject:
 		rejected = event.rejection
 	case handlerCancel:
-		err = handler.cancelAttempt(ctx, event.op.ID(), event.cancelReason)
+		err = handler.cancelAttempt(ctx, event.op.ID())
+	case handlerRetireSignaling:
+		err = handler.retireAttemptSignaling(ctx, event.op.ID())
 	default:
 		return ErrProtocol
 	}

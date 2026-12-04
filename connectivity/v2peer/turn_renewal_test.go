@@ -14,7 +14,6 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 	coreSession "github.com/windshare/windshare/core/session"
 	p "github.com/windshare/windshare/core/session/protocolsession"
-	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	"github.com/windshare/windshare/core/session/turngrant"
 )
 
@@ -133,7 +132,7 @@ func testSenderTURNRenewal(t *testing.T, cancelFirst bool) {
 	}
 	offer(testBinding(85), p.TURNGrantID{}, false) // an unrelated ninth path still exceeds the session budget
 	if cancelFirst {
-		if err := handler.Cancel(ctx, old, sendersession.PeerCancelAdmitted); err != nil {
+		if err := handler.RetireSignaling(ctx, old); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -168,7 +167,7 @@ func testSenderTURNRenewal(t *testing.T, cancelFirst bool) {
 	successor := offer(current, refreshed.GrantID, true)
 	newPeer := receiveTest(t, opened)
 	if !cancelFirst {
-		if err := handler.Cancel(ctx, old, sendersession.PeerCancelAborted); err != nil {
+		if err := handler.Cancel(ctx, old); err != nil {
 			t.Fatal(err)
 		}
 	}

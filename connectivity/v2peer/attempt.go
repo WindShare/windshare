@@ -72,6 +72,7 @@ const (
 	attemptChannelDone
 	attemptConnectionFailed
 	attemptOperationCanceled
+	attemptSignalingRetired
 )
 
 type attemptEvent struct {
@@ -80,7 +81,6 @@ type attemptEvent struct {
 	channel          PeerDataChannel
 	lane             session.LaneIdentity
 	admission        sendersession.PeerAdmissionResult
-	cancelReason     sendersession.PeerCancelReason
 	err              error
 	completed        chan struct{}
 	admissionContext context.Context
@@ -182,26 +182,27 @@ func (attempt *peerAttempt) remoteCandidate(
 	return true, nil
 }
 
-func (attempt *peerAttempt) cancelOperation(
-	ctx context.Context,
-	reason sendersession.PeerCancelReason,
-) error {
-	if reason == sendersession.PeerCancelAdmitted && !attempt.authenticatedSettlementBegan() {
+func (attempt *peerAttempt) cancelOperation(ctx context.Context) error {
+	// Cancellation must wake capacity/preparation I/O before the event loop
+	// exists. Admitted lanes still use the existing settlement arbitration.
+	attempt.operationCancelRequested.Store(true)
+	attempt.phases.cancelBeforeAdmission(context.Canceled)
+	return attempt.pushAndAwait(ctx, attemptOperationCanceled)
+}
+
+func (attempt *peerAttempt) retireSignaling(ctx context.Context) error {
+	if !attempt.authenticatedSettlementBegan() {
 		// A legitimate receiver cannot observe LaneAccept before the sender
 		// authenticates LaneHello and begins settlement; treat an earlier
-		// admitted-cancel as a normal abort.
-		reason = sendersession.PeerCancelAborted
+		// retirement claim as a normal cancellation.
+		return attempt.cancelOperation(ctx)
 	}
-	if reason != sendersession.PeerCancelAdmitted {
-		// Cancellation must wake capacity/preparation I/O before the event loop
-		// exists. Admitted lanes still use the existing settlement arbitration.
-		attempt.operationCancelRequested.Store(true)
-		attempt.phases.cancelBeforeAdmission(context.Canceled)
-	}
+	return attempt.pushAndAwait(ctx, attemptSignalingRetired)
+}
+
+func (attempt *peerAttempt) pushAndAwait(ctx context.Context, kind attemptEventKind) error {
 	completed := make(chan struct{})
-	attempt.push(attemptEvent{
-		kind: attemptOperationCanceled, cancelReason: reason, completed: completed,
-	})
+	attempt.push(attemptEvent{kind: kind, completed: completed})
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -504,6 +505,8 @@ func (execution *attemptExecution) handleEvent(event attemptEvent) (bool, error)
 		return true, event.err
 	case attemptOperationCanceled:
 		return execution.cancelOperation(event)
+	case attemptSignalingRetired:
+		return execution.retireSignaling(event)
 	default:
 		return true, ErrProtocol
 	}
@@ -606,17 +609,26 @@ func (execution *attemptExecution) candidateCounts() SenderCandidateCounts {
 	}
 }
 
-func (execution *attemptExecution) cancelOperation(event attemptEvent) (bool, error) {
+func (execution *attemptExecution) retireSignaling(event attemptEvent) (bool, error) {
+	if !execution.attempt.authenticatedSettlementBegan() {
+		return execution.cancelOperation(event)
+	}
 	execution.signaling = false
 	execution.stopLocalCandidates()
 	if event.completed != nil {
 		close(event.completed)
 	}
-	if event.cancelReason == sendersession.PeerCancelAdmitted && execution.attempt.authenticatedSettlementBegan() {
-		// Receiver retired peer_offer after observing LaneAccept. Keep the
-		// in-flight or installed lane intact without aborting admission.
-		execution.attempt.signalingRetired.Store(true)
-		return false, nil
+	// Receiver retired peer_offer after observing LaneAccept. Keep the
+	// in-flight or installed lane intact without aborting admission.
+	execution.attempt.signalingRetired.Store(true)
+	return false, nil
+}
+
+func (execution *attemptExecution) cancelOperation(event attemptEvent) (bool, error) {
+	execution.signaling = false
+	execution.stopLocalCandidates()
+	if event.completed != nil {
+		close(event.completed)
 	}
 	execution.operationCanceled = true
 	owned, admitted, admissionErr := execution.settleAdmissionAtTerminal(context.Canceled)

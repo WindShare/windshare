@@ -89,7 +89,10 @@ type relaysetPeer struct{}
 func (relaysetPeer) HandleMessage(context.Context, protocolsession.Operation, protocolsession.Message) error {
 	return nil
 }
-func (relaysetPeer) Cancel(context.Context, protocolsession.Operation, sendersession.PeerCancelReason) error {
+func (relaysetPeer) Cancel(context.Context, protocolsession.Operation) error {
+	return nil
+}
+func (relaysetPeer) RetireSignaling(context.Context, protocolsession.Operation) error {
 	return nil
 }
 func (relaysetPeer) Run(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }

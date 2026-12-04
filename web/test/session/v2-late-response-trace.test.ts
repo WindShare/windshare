@@ -5,7 +5,7 @@ import { snapshotOperationRequest } from '../../src/session/operation-diagnostic
 import { OperationRouter } from '../../src/session/operation-router'
 import { encodeBody, encodeMessage, MESSAGE_KIND } from '../../src/session/message'
 import { createProtocolSessionIdentity } from '../../src/session/identities'
-import { OPERATION_CANCEL_REASON } from '../../src/session/runtime-types'
+import { OPERATION_CANCEL_REASON, PeerSignalingRetired } from '../../src/session/runtime-types'
 import { projectProtocolTraceEvent } from '../../src/application/diagnostics/receive-trace'
 import type { ProtocolTraceEvent } from '../../src/session/diagnostics'
 import { id, openSent, runtimeFixture } from './v2-send-fixture'
@@ -137,7 +137,7 @@ describe('retired block-request diagnostics', () => {
       const peerOffer = await runtime.beginOperation(MESSAGE_KIND.peerOffer, offerBody)
       await runtime.cancelOperation(peerOffer, {
         protocolReason: OPERATION_CANCEL_REASON.admitted,
-        cause: new DOMException('Peer lane admitted', 'AbortError'),
+        cause: new PeerSignalingRetired(),
       })
       const sent = await openSent(channel)
       expect(sent.map(item => item.message.kind)).toEqual([

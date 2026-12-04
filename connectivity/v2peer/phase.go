@@ -444,7 +444,7 @@ func (lifecycle *peerPhaseLifecycle) admitted() bool {
 // authenticatedSettlementBegan is monotonic once BeginAuthenticatedSettlement
 // succeeds: a legitimate receiver can only observe LaneAccept after this gate,
 // and keeping it true through post-settlement failure avoids misclassifying a
-// raced PeerCancelAdmitted as an abort.
+// raced RetireSignaling as an abort.
 func (lifecycle *peerPhaseLifecycle) authenticatedSettlementBegan() bool {
 	if lifecycle == nil {
 		return false

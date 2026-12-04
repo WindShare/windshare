@@ -48,11 +48,10 @@ func (mux cancelMux) HandleMessage(
 		protocolsession.MessageReleaseLease, protocolsession.MessageRequestBlocks:
 		return mux.content.HandleMessage(ctx, op, message)
 	case protocolsession.MessagePeerOffer:
-		peerReason := PeerCancelAborted
 		if reason == contentflow.CancelReasonAdmitted {
-			peerReason = PeerCancelAdmitted
+			return mux.peer.RetireSignaling(ctx, op)
 		}
-		return mux.peer.Cancel(ctx, op, peerReason)
+		return mux.peer.Cancel(ctx, op)
 	case protocolsession.MessageLaneAttach:
 		return nil
 	default:

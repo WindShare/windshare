@@ -258,9 +258,9 @@ export class SuccessfulOffers implements OfferChannelFactory {
 export class GatedDetachedPeerCleanupOffers implements OfferChannelFactory {
   calls = 0
   peerCloseCalls = 0
-  routeCloseCalls = 0
+  routeRetireCalls = 0
   readonly #peerCloseGate = deferred<void>()
-  readonly #routeCloseGate = deferred<void>()
+  readonly #routeRetireGate = deferred<void>()
 
   async offer(
     route: Parameters<OfferChannelFactory['offer']>[0],
@@ -274,11 +274,11 @@ export class GatedDetachedPeerCleanupOffers implements OfferChannelFactory {
     if (!(route instanceof SessionSignalingRoute)) {
       throw new Error('Expected the receiver connectivity signaling route')
     }
-    const closeRoute = route.close.bind(route)
-    route.close = async (cause?: unknown) => {
-      this.routeCloseCalls += 1
-      await this.#routeCloseGate.promise
-      await closeRoute(cause)
+    const retireRoute = route.retireAdmitted.bind(route)
+    route.retireAdmitted = async () => {
+      this.routeRetireCalls += 1
+      await this.#routeRetireGate.promise
+      await retireRoute()
     }
     return {
       ...fakePeer(),
@@ -293,8 +293,8 @@ export class GatedDetachedPeerCleanupOffers implements OfferChannelFactory {
     this.#peerCloseGate.resolve()
   }
 
-  releaseRouteClose(): void {
-    this.#routeCloseGate.resolve()
+  releaseRouteRetire(): void {
+    this.#routeRetireGate.resolve()
   }
 }
 

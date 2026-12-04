@@ -25,6 +25,14 @@ export class OperationCancellationError extends Error {
   }
 }
 
+/** Non-failure retirement reason when peer_offer signaling ends after lane admission. */
+export class PeerSignalingRetired extends OperationCancellationError {
+  constructor(message = 'Peer lane admitted') {
+    super(OPERATION_CANCEL_REASON.admitted, message)
+    this.name = 'PeerSignalingRetired'
+  }
+}
+
 export interface OperationCancellation {
   readonly protocolReason: OperationCancelReason
   readonly blockWait?: BlockWaitTrace

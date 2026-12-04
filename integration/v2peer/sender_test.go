@@ -463,11 +463,10 @@ func (ingress *integrationPeerIngress) Route(
 		}
 		op := protocolsession.NewOperation(rec.id, ingress)
 		ingress.mu.Unlock()
-		peerReason := sendersession.PeerCancelAborted
 		if reason == contentflow.CancelReasonAdmitted {
-			peerReason = sendersession.PeerCancelAdmitted
+			return protocolsession.OperationDeliver, ingress.handler.RetireSignaling(ctx, op)
 		}
-		return protocolsession.OperationDeliver, ingress.handler.Cancel(ctx, op, peerReason)
+		return protocolsession.OperationDeliver, ingress.handler.Cancel(ctx, op)
 	default:
 		ingress.mu.Unlock()
 		return protocolsession.OperationDrop, protocolsession.ErrUnexpectedOperation

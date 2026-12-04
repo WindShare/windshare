@@ -20,6 +20,7 @@ import {
 import {
   OPERATION_CANCEL_REASON,
   type OperationCancelReason,
+  PeerSignalingRetired,
   SessionRuntimeError,
 } from '../session/runtime-types'
 import type { PeerOfferAttemptObserver } from './peer-offer'
@@ -201,10 +202,17 @@ export class SessionSignalingRoute implements SignalingRoute, PeerOfferAttemptOb
     this.#attempt.failed(failure)
   }
 
-  async close(
+  close(
     cause: unknown = new DOMException('Peer signaling route closed', 'AbortError'),
-    protocolReason: OperationCancelReason = OPERATION_CANCEL_REASON.superseded,
   ): Promise<void> {
+    return this.#end(cause, OPERATION_CANCEL_REASON.superseded)
+  }
+
+  retireAdmitted(): Promise<void> {
+    return this.#end(new PeerSignalingRetired(), OPERATION_CANCEL_REASON.admitted)
+  }
+
+  async #end(cause: unknown, protocolReason: OperationCancelReason): Promise<void> {
     if (this.#closed) return
     this.#closed = true
     const operation = this.#operation
@@ -220,13 +228,6 @@ export class SessionSignalingRoute implements SignalingRoute, PeerOfferAttemptOb
     } catch {
       // A consumer-originated cancellation already owns stream settlement.
     }
-  }
-
-  retireAdmitted(): Promise<void> {
-    return this.close(
-      new DOMException('Peer lane admitted', 'AbortError'),
-      OPERATION_CANCEL_REASON.admitted,
-    )
   }
 
   async #startOffer(payload: unknown, signal?: AbortSignal): Promise<void> {

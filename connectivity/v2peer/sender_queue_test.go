@@ -17,7 +17,6 @@ import (
 	"github.com/windshare/windshare/connectivity/turnsession"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/session/protocolsession"
-	sendersession "github.com/windshare/windshare/core/session/sendersession"
 )
 
 type handshakeClock struct {
@@ -73,13 +72,13 @@ type handshakeOperation struct {
 
 func (o *handshakeOperation) RetireAdmitted() ReceiverSignalingTermination {
 	terminal := o.receiverTestOperation.RetireAdmitted()
-	_ = o.sender.cancelOperation(context.Background(), sendersession.PeerCancelAdmitted)
+	_ = o.sender.retireSignaling(context.Background())
 	return terminal
 }
 
 func (o *handshakeOperation) Terminate(ctx context.Context) ReceiverSignalingTermination {
 	terminal := o.receiverTestOperation.Terminate(ctx)
-	_ = o.sender.cancelOperation(ctx, sendersession.PeerCancelAborted)
+	_ = o.sender.cancelOperation(ctx)
 	return terminal
 }
 

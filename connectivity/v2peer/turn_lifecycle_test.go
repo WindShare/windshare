@@ -16,7 +16,6 @@ import (
 	"github.com/windshare/windshare/connectivity/v2signal"
 	coreSession "github.com/windshare/windshare/core/session"
 	p "github.com/windshare/windshare/core/session/protocolsession"
-	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	"github.com/windshare/windshare/core/session/turngrant"
 	"github.com/windshare/windshare/core/transfer/lanes"
 )
@@ -425,7 +424,7 @@ func TestTURNNegotiationCancelAndTimeoutUnblockTeardownAndReleasePermits(t *test
 							t.Fatalf("sender TURN dial cause = %v, want ErrPeerNegotiationTimeout", context.Cause(dialCtx))
 						}
 					} else {
-						if err := handler.Cancel(ctx, op, sendersession.PeerCancelAborted); err != nil {
+						if err := handler.Cancel(ctx, op); err != nil {
 							t.Fatalf("handler Cancel: %v", err)
 						}
 						synctest.Wait()

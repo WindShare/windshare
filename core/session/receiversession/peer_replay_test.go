@@ -490,9 +490,15 @@ func (handler *peerReplayHandler) HandleMessage(
 func (handler *peerReplayHandler) Cancel(
 	_ context.Context,
 	op protocolsession.Operation,
-	_ sendersession.PeerCancelReason,
 ) error {
 	handler.cancels <- op.ID()
+	return nil
+}
+
+func (*peerReplayHandler) RetireSignaling(
+	context.Context,
+	protocolsession.Operation,
+) error {
 	return nil
 }
 

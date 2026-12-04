@@ -196,7 +196,7 @@ func testSenderAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), peerTestTimeout)
 	defer cancel()
-	if err := attempt.cancelOperation(ctx, sendersession.PeerCancelAdmitted); err != nil {
+	if err := attempt.retireSignaling(ctx); err != nil {
 		t.Fatalf("signaling retirement waited on the blocked candidate: %v", err)
 	}
 	if channel.State() != framechannel.Open {

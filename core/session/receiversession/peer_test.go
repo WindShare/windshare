@@ -68,7 +68,11 @@ func (inertSenderPeerHandler) HandleMessage(context.Context, protocolsession.Ope
 	return nil
 }
 
-func (inertSenderPeerHandler) Cancel(context.Context, protocolsession.Operation, sendersession.PeerCancelReason) error {
+func (inertSenderPeerHandler) Cancel(context.Context, protocolsession.Operation) error {
+	return nil
+}
+
+func (inertSenderPeerHandler) RetireSignaling(context.Context, protocolsession.Operation) error {
 	return nil
 }
 

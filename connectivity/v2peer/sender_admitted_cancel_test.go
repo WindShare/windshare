@@ -116,12 +116,12 @@ func TestSenderAdmittedCancelDuringPendingAdmissionDoesNotAbortLane(t *testing.T
 
 		// Simulate low-RTT LAN race: receiver receives LaneAccept and retires
 		// peer_offer with CancelReasonAdmitted before sender finishes AdmitPeerChannel.
-		if err := handler.Cancel(ctx, op, sendersession.PeerCancelAdmitted); err != nil {
-			t.Fatalf("admitted cancel during pending admission: %v", err)
+		if err := handler.RetireSignaling(ctx, op); err != nil {
+			t.Fatalf("retire signaling during pending admission: %v", err)
 		}
 		synctest.Wait()
 		if admissionCtx.Err() != nil {
-			t.Fatalf("PeerCancelAdmitted canceled in-flight admission context: %v", admissionCtx.Err())
+			t.Fatalf("RetireSignaling canceled in-flight admission context: %v", admissionCtx.Err())
 		}
 
 		close(session.releaseAdmission)
@@ -133,16 +133,16 @@ func TestSenderAdmittedCancelDuringPendingAdmissionDoesNotAbortLane(t *testing.T
 			return attempt != nil && attempt.attached()
 		})
 		if channel.State() != framechannel.Open {
-			t.Fatalf("admitted channel closed after PeerCancelAdmitted: %v", channel.State())
+			t.Fatalf("admitted channel closed after RetireSignaling: %v", channel.State())
 		}
 		select {
 		case <-peer.closed:
-			t.Fatal("PeerCancelAdmitted closed admitted PeerConnection")
+			t.Fatal("RetireSignaling closed admitted PeerConnection")
 		default:
 		}
 		select {
 		case failure := <-session.failures:
-			t.Fatalf("PeerCancelAdmitted emitted operation failure: %+v", failure)
+			t.Fatalf("RetireSignaling emitted operation failure: %+v", failure)
 		default:
 		}
 
@@ -185,10 +185,10 @@ func TestSenderPrematureAdmittedCancelBeforeAdmissionAbortsAttempt(t *testing.T)
 		receiveTest(t, peer.remote)
 		receiveTest(t, session.controls)
 
-		// No DataChannel has opened yet, so PeerCancelAdmitted cannot reflect a
+		// No DataChannel has opened yet, so RetireSignaling cannot reflect a
 		// legitimate LaneAccept and must abort the attempt instead of pinning it.
-		if err := handler.Cancel(ctx, op, sendersession.PeerCancelAdmitted); err != nil {
-			t.Fatalf("premature admitted cancel: %v", err)
+		if err := handler.RetireSignaling(ctx, op); err != nil {
+			t.Fatalf("premature retire signaling: %v", err)
 		}
 		receiveTest(t, peer.closed)
 		assertPeerState(t, func() bool {
@@ -227,10 +227,10 @@ func TestSenderPrematureAdmittedCancelAfterOpenBeforeLaneHelloAbortsAttempt(t *t
 		admissionCtx := receiveTest(t, session.waiting)
 
 		// DataChannel is open (peerPhaseAdmissionWaiting), but LaneHello has
-		// not been authenticated yet, so PeerCancelAdmitted must abort
+		// not been authenticated yet, so RetireSignaling must abort
 		// immediately instead of pinning the attempt until admission timeout.
-		if err := handler.Cancel(ctx, op, sendersession.PeerCancelAdmitted); err != nil {
-			t.Fatalf("premature admitted cancel while waiting for LaneHello: %v", err)
+		if err := handler.RetireSignaling(ctx, op); err != nil {
+			t.Fatalf("premature retire signaling while waiting for LaneHello: %v", err)
 		}
 		receiveTest(t, admissionCtx.Done())
 		receiveTest(t, peer.closed)
@@ -300,12 +300,12 @@ func TestSenderAdmittedCancelAfterSettlementFailurePreservesAdmissionFailure(t *
 			t.Fatal("settle post-settlement failure failed")
 		}
 
-		// A legitimate PeerCancelAdmitted racing with finish after local lane
-		// installation fails must not downgrade into PeerCancelAborted and
+		// A legitimate RetireSignaling racing with finish after local lane
+		// installation fails must not downgrade into Cancel and
 		// misclassify the admission failure as offer_canceled.
 		cancelDone := make(chan error, 1)
 		go func() {
-			cancelDone <- attempt.cancelOperation(ctx, sendersession.PeerCancelAdmitted)
+			cancelDone <- attempt.retireSignaling(ctx)
 		}()
 		synctest.Wait()
 
