@@ -168,6 +168,16 @@ pub struct ReceiveTransfer {
     pub receive_operation_id: String,
     #[serde(default)]
     pub session_id: String,
+    #[serde(default)]
+    pub share_instance: String,
+    #[serde(default)]
+    pub retained: bool,
+    #[serde(default)]
+    pub needs_link: bool,
+    #[serde(default)]
+    pub external_running: bool,
+    #[serde(default)]
+    pub attention: String,
     pub name: String,
     #[serde(default)]
     pub kind: ReceiveTransferKind,
@@ -227,7 +237,31 @@ pub struct ReceiveTransfer {
 
 impl ReceiveTransfer {
     pub const fn is_active(&self) -> bool {
-        self.state.is_active()
+        self.state.is_active() && !self.external_running
+    }
+
+    pub const fn has_saved_partial_data(&self) -> bool {
+        self.can_discard
+            && (self.restart_reusable_bytes > 0
+                || self.completed_bytes > 0
+                || self.published_files > 0)
+    }
+
+    pub const fn needs_attention(&self) -> bool {
+        !self.attention.is_empty()
+            || matches!(
+                self.state,
+                ReceiveTransferState::Failed | ReceiveTransferState::Partial
+            )
+    }
+
+    pub const fn has_details(&self) -> bool {
+        !self.item_failures.is_empty()
+            || self.name_adjustments_count > 0
+            || self.source_omitted_entries > 0
+            || self.destination_adjusted
+            || self.error.is_some()
+            || !self.attention.is_empty()
     }
 
     pub fn reveal_target(&self) -> &str {
@@ -243,7 +277,10 @@ impl ReceiveTransfer {
         if self.state == ReceiveTransferState::Completed {
             return Some(1.0);
         }
-        if self.discovered_bytes == 0 {
+        // Progressive folder discovery grows discovered_bytes as subdirectories
+        // are scanned; suppress percentages until the total is settled so the
+        // bar and ETA never jump backwards.
+        if !self.discovery_complete || self.discovered_bytes == 0 {
             return None;
         }
         let ratio = (self.completed_bytes as f64 / self.discovered_bytes as f64).clamp(0.0, 1.0);

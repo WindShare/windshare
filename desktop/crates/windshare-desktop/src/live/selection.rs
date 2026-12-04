@@ -182,6 +182,7 @@ impl Desktop {
                     && let Some(folder) = paths.into_iter().next()
                 {
                     crate::preferences::select_download_directory(folder, cx);
+                    this.refresh_retained_receives(cx);
                 }
                 cx.notify();
             });

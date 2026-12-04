@@ -893,3 +893,38 @@ fn reconcile_receive_snapshot_and_unfinished_work() {
     assert_eq!(model.receives[0].reveal_target(), "C:/Downloads/clip.mp4");
     assert_eq!(model.receives[0].progress_fraction(), Some(1.0));
 }
+
+#[test]
+fn receive_progress_waits_for_complete_discovery_and_excludes_external_running() {
+    let snap: Snapshot = serde_json::from_value(serde_json::json!({
+        "session_id": "sess-1",
+        "revision": 1,
+        "shares": [],
+        "receives": [{
+            "operation_id": "receive:discovering",
+            "name": "photos",
+            "kind": "directory",
+            "destination_root": "C:/Downloads",
+            "state": "downloading",
+            "discovered_files": 12,
+            "discovered_bytes": 10_000,
+            "completed_bytes": 5_000,
+            "discovery_complete": false,
+            "can_pause": true
+        }, {
+            "operation_id": "retained:abc",
+            "name": "cli-job",
+            "kind": "file",
+            "destination_root": "C:/Downloads",
+            "state": "downloading",
+            "retained": true,
+            "external_running": true
+        }]
+    }))
+    .unwrap();
+    let mut model = Model::default();
+    model.reconcile(snap);
+    assert_eq!(model.receives[0].progress_fraction(), None);
+    assert!(model.receives[0].is_active());
+    assert!(!model.receives[1].is_active());
+}

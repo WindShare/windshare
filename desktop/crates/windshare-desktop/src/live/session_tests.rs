@@ -22,6 +22,8 @@ fn failure_with(config: ConfigFailure) -> Failure {
         code: "settings_unavailable".into(),
         message: "raw".into(),
         engine_code: None,
+        destination_binding: None,
+        retry_after_ms: None,
         source_path: None,
         selection_collision: None,
         config_failure: Some(Box::new(config)),

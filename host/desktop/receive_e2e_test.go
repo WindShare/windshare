@@ -1,11 +1,13 @@
 package desktop
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,11 +30,15 @@ import (
 )
 
 type e2eFramePipe struct {
-	send   chan framechannel.Frame
-	recv   chan framechannel.Frame
-	done   chan struct{}
-	once   sync.Once
-	closed chan struct{}
+	send         chan framechannel.Frame
+	recv         chan framechannel.Frame
+	done         chan struct{}
+	once         sync.Once
+	closed       chan struct{}
+	stallAtBytes int64
+	sentBytes    atomic.Int64
+	stalledOnce  sync.Once
+	stalled      chan struct{}
 }
 
 func newE2EFramePair() (*e2eFramePipe, *e2eFramePipe) {
@@ -46,6 +52,21 @@ func newE2EFramePair() (*e2eFramePipe, *e2eFramePipe) {
 }
 
 func (p *e2eFramePipe) Send(ctx context.Context, frame framechannel.Frame) error {
+	if p.stallAtBytes > 0 && p.sentBytes.Add(int64(len(frame))) >= p.stallAtBytes {
+		p.stalledOnce.Do(func() {
+			if p.stalled != nil {
+				close(p.stalled)
+			}
+		})
+		select {
+		case <-p.done:
+			return errors.New("pipe closed")
+		case <-p.closed:
+			return errors.New("peer closed")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	copied := append(framechannel.Frame(nil), frame...)
 	select {
 	case <-p.done:
@@ -370,5 +391,220 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 	}
 	if dialCount.Load() != 1 {
 		t.Fatalf("expected zero-rehandshake single dial for browse + attached download, got %d", dialCount.Load())
+	}
+}
+
+func TestHostDesktopReceiveCrossRestartPartialResume(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sourceRoot := t.TempDir()
+	sharedDir := filepath.Join(sourceRoot, "bundle")
+	subDir := filepath.Join(sharedDir, "docs")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	expectedGuide := bytes.Repeat([]byte("WindShare-CrossRestart-Chunk-0123456789!"), 40_000) // ~1.6 MB
+	if err := os.WriteFile(filepath.Join(subDir, "guide.bin"), expectedGuide, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedDir, "skipped.txt"), []byte("must not download"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	catalogBudget, err := catalog.NewBudgetAccount("e2e-restart-sender", catalog.DefaultProcessBudgetLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheBudget, err := contentflow.NewProcessCacheBudget(contentflow.DefaultProcessBlockCacheBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revisions, err := content.NewHandlePool(content.HandlePoolConfig{
+		Limits:     content.DefaultProcessCapacityLimits(),
+		RetryAfter: content.DefaultCapacityRetryAfter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prepared, err := liveshare.PrepareSender(ctx, liveshare.SenderConfig{
+		Source:           filesystem.ShareSource([]string{sharedDir}),
+		Relays:           []string{"ws://memory.relay.example:8080"},
+		RevisionCapacity: revisions,
+		CatalogBudget:    catalogBudget,
+		CacheBudget:      cacheBudget,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = prepared.Close() })
+	if err := prepared.AuthorizeRegistration(); err != nil {
+		t.Fatal(err)
+	}
+	factory, err := prepared.NewRuntimeFactory(liveshare.RuntimeFactoryConfig{
+		TerminalConnectivity: e2eNoopTerminal{},
+		PeerHandlers: sendersession.PeerHandlerFactoryFunc(func(sendersession.PeerSession) (sendersession.PeerHandler, error) {
+			return e2eNoopPeerHandler{}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = factory.Stop(context.Background(), "test done") })
+
+	shareURL, err := prepared.Capability().URL("https://front.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	destRoot := t.TempDir()
+	buildHost := func(sessionName string, stallBytes int64, stalled chan struct{}) *Application {
+		eng, engErr := engine.New(engine.Config{
+			Receive: engine.ReceiveDependencies{
+				ReceiverDial: func(_ context.Context, _ engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
+					senderCh, receiverCh := newE2EFramePair()
+					senderCh.stallAtBytes = stallBytes
+					senderCh.stalled = stalled
+					go func() {
+						if _, admitErr := factory.AdmitChannel(ctx, senderCh); admitErr != nil {
+							_ = senderCh.Close()
+						}
+					}()
+					return &e2eReceiveConn{
+						descriptor: prepared.Registration().Descriptor,
+						channel:    receiverCh,
+						done:       make(chan struct{}),
+					}, nil
+				},
+			},
+		})
+		if engErr != nil {
+			t.Fatal(engErr)
+		}
+		return newApplication(sessionName, dependencies{
+			defaultFrontend: "https://front.example",
+			load:            func() (relayconfig.Config, error) { return configured(), nil },
+			close:           eng.Close,
+			log:             func(string, any) {},
+			openReceiveSession: func(ctx context.Context, req engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
+				s, openErr := eng.OpenReceiveSession(ctx, req)
+				if openErr != nil {
+					return nil, openErr
+				}
+				return &engineReceiveSessionAdapter{session: s}, nil
+			},
+			startReceive: func(ctx context.Context, req engine.ReceiveRequest, handle receiveSessionHandle) (receiveTaskHandle, error) {
+				if adapter, ok := handle.(*engineReceiveSessionAdapter); ok && adapter != nil {
+					req.Session = adapter.session
+				}
+				req.Output = filesystem.FilesystemOutput{RootPath: req.Destination, CreateRoot: true}
+				return eng.StartReceive(ctx, req)
+			},
+			listRetainedReceives: func(ctx context.Context, root string) (recovery.Snapshot, error) {
+				return filesystem.Recovery(root).List(ctx)
+			},
+			discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+				return filesystem.Recovery(root).Discard(ctx, id)
+			},
+		})
+	}
+
+	// Process 1: start a partial-selection download, pause mid-transfer, then shut down.
+	stalled := make(chan struct{})
+	app1 := buildHost("run-1", 600_000, stalled)
+	if res := app1.execute(Request{
+		ID:      "1",
+		Command: "receive_open",
+		Receive: &ReceiveInput{URL: shareURL, Connectivity: "relay-only"},
+	}); res.Error != nil {
+		t.Fatalf("app1 open: %+v", res.Error)
+	}
+	open1 := waitSnapshotCondition(t, app1, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.State == ReceiveSessionConnected
+	})
+	if res := app1.execute(Request{
+		ID:          "2",
+		Command:     "receive_download",
+		OperationID: "partial-1",
+		Receive: &ReceiveInput{
+			SessionID:     open1.ReceiveSession.SessionID,
+			Destination:   destRoot,
+			SelectionMode: "paths",
+			Paths:         []string{"bundle/docs/guide.bin"},
+			DisplayName:   "guide.bin",
+			DisplayKind:   "file",
+		},
+	}); res.Error != nil {
+		t.Fatalf("app1 download: %+v", res.Error)
+	}
+	select {
+	case <-stalled:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for partial download to stall mid-transfer")
+	}
+	if res := app1.execute(Request{ID: "3", Command: "receive_pause", OperationID: "partial-1"}); res.Error != nil {
+		t.Fatalf("app1 pause: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app1, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPaused && s.Receives[0].CanDiscard && !s.Receives[0].CanDismiss
+	})
+	if err := app1.close(); err != nil {
+		t.Fatalf("app1 close: %v", err)
+	}
+
+	// Process 2 (fresh host simulating app restart): scan retained ops, open link, resume without re-selecting!
+	app2 := buildHost("run-2", 0, nil)
+	t.Cleanup(func() {
+		if closeErr := app2.close(); closeErr != nil {
+			t.Errorf("app2 close: %v", closeErr)
+		}
+	})
+	if res := app2.execute(Request{
+		ID:      "1",
+		Command: "receive_refresh_retained",
+		Receive: &ReceiveInput{Destination: destRoot},
+	}); res.Error != nil {
+		t.Fatalf("app2 refresh retained: %+v", res.Error)
+	}
+	retainedSnap := waitSnapshotCondition(t, app2, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].Retained && s.Receives[0].NeedsLink
+	})
+	ret := retainedSnap.Receives[0]
+	if !strings.HasPrefix(ret.OperationID, retainedViewIDPrefix) || ret.CanResume || !ret.CanDiscard || ret.CanDismiss {
+		t.Fatalf("unexpected retained state before link open: %+v", ret)
+	}
+
+	if res := app2.execute(Request{
+		ID:      "2",
+		Command: "receive_open",
+		Receive: &ReceiveInput{URL: shareURL, Connectivity: "relay-only"},
+	}); res.Error != nil {
+		t.Fatalf("app2 open link: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app2, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == ret.OperationID && s.Receives[0].CanResume && !s.Receives[0].NeedsLink
+	})
+
+	if res := app2.execute(Request{ID: "3", Command: "receive_resume", OperationID: ret.OperationID}); res.Error != nil {
+		t.Fatalf("app2 resume retained: %+v", res.Error)
+	}
+	doneSnap := waitSnapshotCondition(t, app2, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferCompleted
+	})
+	completed := doneSnap.Receives[0]
+	gotBytes, err := os.ReadFile(completed.Destination)
+	if err != nil {
+		t.Fatalf("read resumed destination %q: %v", completed.Destination, err)
+	}
+	if !bytes.Equal(gotBytes, expectedGuide) {
+		t.Fatalf("resumed file mismatch: got %d bytes, want %d bytes", len(gotBytes), len(expectedGuide))
+	}
+	if _, err := os.Stat(filepath.Join(destRoot, "skipped.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unselected sibling file should not exist: %v", err)
+	}
+	after, err := filesystem.Recovery(destRoot).List(ctx)
+	if err != nil || len(after.Operations) != 0 {
+		t.Fatalf("expected clean .windshare-tmp after resumed completion, got (%+v, %v)", after, err)
 	}
 }

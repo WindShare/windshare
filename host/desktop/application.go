@@ -54,6 +54,7 @@ type dependencies struct {
 	start                 func(context.Context, engine.ShareRequest) (shareTask, error)
 	openReceiveSession    func(context.Context, engine.ReceiveSessionRequest) (receiveSessionHandle, error)
 	startReceive          func(context.Context, engine.ReceiveRequest, receiveSessionHandle) (receiveTaskHandle, error)
+	listRetainedReceives  func(context.Context, string) (recovery.Snapshot, error)
 	discardReceive        func(context.Context, string, receivecontract.OperationID) (recovery.DiscardReport, error)
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
@@ -136,6 +137,9 @@ type Application struct {
 	receiveSessions   map[string]*receiveSessionRecord
 	receiveSessionSeq uint64
 	receives          map[string]*receiveTransferRecord
+	retainedRoot      string
+	retainedScanSeq   uint64
+	retainedOps       []*retainedReceiveRecord
 }
 
 func newApplication(sessionID string, deps dependencies) *Application {

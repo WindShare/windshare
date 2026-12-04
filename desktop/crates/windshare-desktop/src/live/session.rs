@@ -293,6 +293,12 @@ impl Desktop {
         self.network_ui.prune_expanded(&model.preferences);
         self.project_native_shares(model);
         self.sync_native_receive_state(previous_model, model, window, cx);
+        if previous_model.connection != Connection::Connected
+            && model.connection == Connection::Connected
+        {
+            self.refresh_retained_receives(cx);
+        }
+        self.notify_receive_transitions(previous_model, model, cx);
         let notice = model.preferences.community_notice;
         if self.community_notice.observe(notice) {
             tracing::info!(
@@ -319,6 +325,75 @@ impl Desktop {
             self.close_overlay(window, cx);
         }
         cx.notify();
+    }
+
+    pub fn refresh_retained_receives(&self, cx: &mut Context<Self>) {
+        let Runtime::Native(session) = &self.runtime else {
+            return;
+        };
+        let destination = cx
+            .global::<crate::preferences::DownloadDirectorySettings>()
+            .display_path();
+        let host = session.host.clone();
+        host.update(cx, |store, cx| {
+            store.receive_refresh_retained(destination, cx);
+        });
+    }
+
+    fn notify_receive_transitions(
+        &mut self,
+        previous: &Model,
+        current: &Model,
+        cx: &mut Context<Self>,
+    ) {
+        for transfer in &current.receives {
+            let was_active = previous
+                .receives
+                .iter()
+                .find(|old| old.operation_id == transfer.operation_id)
+                .is_some_and(windshare_host::ReceiveTransfer::is_active);
+            if !was_active || transfer.is_active() {
+                continue;
+            }
+            let viewing_inline = self.page == Page::Receive
+                && self.receive_ui.inline_transfer_op.as_deref()
+                    == Some(transfer.operation_id.as_str());
+            if transfer.state == windshare_host::ReceiveTransferState::Completed {
+                self.last_completed_receive_path = Some(transfer.reveal_target().to_owned());
+                if self.page != Page::Transfers && !viewing_inline {
+                    self.notify_with_action(
+                        Text::DownloadCompletedToast,
+                        Some((
+                            Text::OpenFolder,
+                            windshare_ui::Icon::Folder,
+                            crate::model::Action::RevealLastReceived,
+                        )),
+                        cx,
+                    );
+                }
+            } else if matches!(
+                transfer.state,
+                windshare_host::ReceiveTransferState::Failed
+                    | windshare_host::ReceiveTransferState::Partial
+            ) && self.page != Page::Transfers
+                && !viewing_inline
+            {
+                let message = if transfer.state == windshare_host::ReceiveTransferState::Partial {
+                    Text::DownloadPartialToast
+                } else {
+                    Text::DownloadFailedToast
+                };
+                self.notify_with_action(
+                    message,
+                    Some((
+                        Text::ViewTransfers,
+                        windshare_ui::Icon::Activity,
+                        crate::model::Action::Navigate(Page::Transfers),
+                    )),
+                    cx,
+                );
+            }
+        }
     }
 
     fn should_close_unblocked_account_overlay(

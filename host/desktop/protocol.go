@@ -133,6 +133,11 @@ type ReceiveView struct {
 	OperationID          string                   `json:"operation_id"`
 	ReceiveOperationID   string                   `json:"receive_operation_id,omitempty"`
 	SessionID            string                   `json:"session_id,omitempty"`
+	ShareInstance        string                   `json:"share_instance,omitempty"`
+	Retained             bool                     `json:"retained,omitempty"`
+	NeedsLink            bool                     `json:"needs_link,omitempty"`
+	ExternalRunning      bool                     `json:"external_running,omitempty"`
+	Attention            string                   `json:"attention,omitempty"`
 	Name                 string                   `json:"name"`
 	Kind                 string                   `json:"kind"`
 	Destination          string                   `json:"destination,omitempty"`
@@ -179,6 +184,8 @@ type Failure struct {
 	Code               string                     `json:"code"`
 	Message            string                     `json:"message"`
 	EngineCode         string                     `json:"engine_code,omitempty"`
+	DestinationBinding string                     `json:"destination_binding,omitempty"`
+	RetryAfterMs       int64                      `json:"retry_after_ms,omitempty"`
 	SourcePath         string                     `json:"source_path,omitempty"`
 	SelectionCollision *engine.SelectionCollision `json:"selection_collision,omitempty"`
 	ConfigFailure      *ConfigFailure             `json:"config_failure,omitempty"`
@@ -309,7 +316,7 @@ func (s Snapshot) active() bool {
 		}
 	}
 	for _, receive := range s.Receives {
-		if receive.State.active() {
+		if receive.State.active() && !receive.ExternalRunning {
 			return true
 		}
 	}
@@ -367,6 +374,12 @@ func engineFailure(code string, err error) *Failure {
 	result := failure(code, err)
 	if described, ok := engine.DescribeFailure(err); ok && described.Valid() {
 		result.EngineCode = string(described.Code)
+		if described.Code == engine.FailureDestinationBinding && described.DestinationBinding.Valid() {
+			result.DestinationBinding = described.DestinationBinding.String()
+		}
+		if described.RetryAfter > 0 {
+			result.RetryAfterMs = described.RetryAfter.Milliseconds()
+		}
 		result.SourcePath = described.SourcePath
 		if described.SelectionCollision != nil {
 			collision := *described.SelectionCollision

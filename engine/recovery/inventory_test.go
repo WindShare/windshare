@@ -239,3 +239,30 @@ func TestSnapshotAndReportCopiesProtectBlockedEvidence(t *testing.T) {
 		t.Fatal("report retained mutable provider evidence")
 	}
 }
+
+func TestSnapshotCloneIsolatesRetainedMetadata(t *testing.T) {
+	operation := testResumeOperation("5", OperationResumable)
+	operation.Retained = &RetainedMetadata{
+		DestinationName: "archive",
+		PhysicalName:    "archive",
+		EntryKind:       OperationKindDirectory,
+		StagedBytes:     4096,
+	}
+	authority := &recoveryTestAuthority{snapshot: Snapshot{Operations: []Operation{operation}}}
+	inventory, err := Inspect(context.Background(), authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := inventory.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Operations[0].Retained.DestinationName = "mutated"
+	second, err := inventory.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Operations[0].Retained.DestinationName != "archive" {
+		t.Fatalf("retained metadata was mutable: %+v", second.Operations[0].Retained)
+	}
+}

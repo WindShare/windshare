@@ -148,9 +148,23 @@ impl Desktop {
             Action::ChooseSaveDirectory => self.choose_save_directory(window, cx),
             Action::ResetSaveDirectory => {
                 crate::preferences::reset_download_directory(cx);
+                self.refresh_retained_receives(cx);
             }
             Action::SetReceiveConnectivity(choice) => {
                 crate::preferences::select_receive_connectivity(choice, cx);
+            }
+            Action::RevealLastReceived => {
+                if let Some(target) = self.last_completed_receive_path.clone() {
+                    self.reveal_received_path(&target, cx);
+                } else {
+                    self.navigate(Page::Transfers, window, cx);
+                }
+            }
+            Action::OpenReceiveLinkEntry => {
+                self.navigate(Page::Receive, window, cx);
+                if !self.runtime.is_preview() {
+                    self.reset_native_receive(window, cx);
+                }
             }
             Action::Toast(message) => self.notify(message, cx),
         }

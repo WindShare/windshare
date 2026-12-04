@@ -140,6 +140,9 @@ func Start(network *networkconfig.Config, redemption RedemptionService) (*Host, 
 			}
 			return task, nil
 		},
+		listRetainedReceives: func(ctx context.Context, root string) (recovery.Snapshot, error) {
+			return filesystem.Recovery(root).List(ctx)
+		},
 		discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
 			return filesystem.Recovery(root).Discard(ctx, id)
 		},

@@ -635,3 +635,37 @@ func buildNativeMaterializationFile(
 	}
 	return file
 }
+
+func TestFilesystemResumeInventoryProjectsSafeRetainedMetadataAndProgress(t *testing.T) {
+	ctx := context.Background()
+	root := newResumeCertifiedOutputTestRoot(t)
+	authority, _, intent, _ := openRunningConflictedNativeOperation(t, ctx, root, 9)
+	if err := authority.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	inventory, err := recovery.Inspect(ctx, Recovery(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := inventory.Snapshot()
+	if err != nil || len(snapshot.Operations) != 1 {
+		t.Fatalf("snapshot=(%+v, %v)", snapshot, err)
+	}
+	op := snapshot.Operations[0]
+	if op.Retained == nil {
+		t.Fatalf("expected retained metadata on %+v", op)
+	}
+	res, ok := intent.MaterializationPlan().DestinationReservation()
+	if !ok {
+		t.Fatal("missing destination reservation")
+	}
+	if op.Retained.ShareInstance != intent.ShareInstance() ||
+		op.Retained.DestinationName != res.LogicalReservedName() ||
+		op.Retained.PhysicalName != res.PhysicalName() ||
+		op.Retained.EntryKind != recovery.OperationKindDirectory ||
+		op.Retained.Selection == nil || !op.Retained.Selection.HasSelection() ||
+		op.Retained.PartialFiles != 1 || op.Retained.StagedBytes != 4 || op.Retained.PartialTotalBytes != 8 {
+		t.Fatalf("unexpected retained metadata: %+v", op.Retained)
+	}
+}

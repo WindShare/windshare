@@ -11,10 +11,11 @@ const MAX_PORT: u16 = 65535;
 
 impl Language {
     pub fn failure_message(self, failure: &Failure) -> String {
-        failure.config_failure.as_deref().map_or_else(
-            || failure.message.clone(),
-            |config| self.config_failure_error(config),
-        )
+        if let Some(config) = failure.config_failure.as_deref() {
+            return self.config_failure_error(config);
+        }
+        self.engine_failure_message(failure)
+            .unwrap_or_else(|| failure.message.clone())
     }
 
     pub fn config_failure_error(self, error: &ConfigFailure) -> String {

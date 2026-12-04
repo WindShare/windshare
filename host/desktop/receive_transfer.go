@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -34,6 +35,7 @@ type receiveTaskHandle interface {
 type receiveTransferRecord struct {
 	id                    string
 	sessionID             string
+	shareInstance         catalog.ShareInstance
 	capability            link.Link
 	connectivity          engine.ConnectivityPolicy
 	only                  []string
@@ -119,9 +121,14 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	}
 
 	name, kind := resolveReceiveDisplayMeta(input, sessionRec, only)
+	var shareInstance catalog.ShareInstance
+	if sessionRec != nil {
+		shareInstance = sessionRec.shareInstance
+	}
 	tr := &receiveTransferRecord{
 		id:              request.OperationID,
 		sessionID:       input.SessionID,
+		shareInstance:   shareInstance,
 		capability:      capability,
 		connectivity:    connectivity,
 		only:            only,
@@ -163,6 +170,9 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	}
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
+		if ret := a.findRetainedByViewIDLocked(request.OperationID); ret != nil {
+			return a.promoteRetainedTransferLocked(ret)
+		}
 		return errors.New("receive transfer not found")
 	}
 	if tr.running() || tr.discarding {
@@ -178,8 +188,15 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() {
 		admission = engine.ReceiveResumeExisting
 	}
+	candidate := a.receiveSessions[tr.sessionID]
+	if candidate == nil || !candidate.attachable() {
+		if matching := a.findAttachableSessionByInstanceLocked(tr.shareInstance); matching != nil {
+			candidate = matching
+			tr.sessionID = matching.id
+		}
+	}
 	a.resetReceiveForRestartLocked(tr)
-	a.launchReceiveTransferLocked(tr, admission, a.receiveSessions[tr.sessionID])
+	a.launchReceiveTransferLocked(tr, admission, candidate)
 	return nil
 }
 
@@ -197,6 +214,38 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	if tr.shareStopped {
 		return errors.New("share has ended")
 	}
+	oldOpID := tr.receiveOpID
+	oldRoot := tr.destinationRoot
+	needsDiscard := tr.hasRetainedCheckpoint && !oldOpID.IsZero() && a.deps.discardReceive != nil
+	if needsDiscard {
+		// Retire the replaced unresumable scratch operation before starting a
+		// fresh redownload so temporary files are never silently stranded.
+		tr.discarding = true
+		tr.err = nil
+		tr.state = ReceiveTransferPreparing
+		a.work.Go(func() {
+			report, discardErr := a.deps.discardReceive(a.lifetime, oldRoot, oldOpID)
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			tr.discarding = false
+			if a.closing || a.receives[tr.id] != tr {
+				return
+			}
+			if discardErr == nil && report.Status == recovery.Discarded {
+				a.removeRetainedByOpIDLocked(oldOpID)
+			} else {
+				a.scheduleRetainedRefreshLocked()
+			}
+			a.startFreshRedownloadLocked(tr)
+			a.snapshotLocked()
+		})
+		return nil
+	}
+	a.startFreshRedownloadLocked(tr)
+	return nil
+}
+
+func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
 	tr.receiveOpID = receivecontract.OperationID{}
 	tr.hasRetainedCheckpoint = false
 	tr.restartReusableBytes = 0
@@ -204,8 +253,14 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	tr.publishedFiles = 0
 	tr.publishedBytes = 0
 	a.resetReceiveForRestartLocked(tr)
-	a.launchReceiveTransferLocked(tr, engine.ReceiveRedownload, a.receiveSessions[tr.sessionID])
-	return nil
+	candidate := a.receiveSessions[tr.sessionID]
+	if candidate == nil || !candidate.attachable() {
+		if matching := a.findAttachableSessionByInstanceLocked(tr.shareInstance); matching != nil {
+			candidate = matching
+			tr.sessionID = matching.id
+		}
+	}
+	a.launchReceiveTransferLocked(tr, engine.ReceiveRedownload, candidate)
 }
 
 func (a *Application) receiveDiscardLocked(request Request) error {
@@ -214,6 +269,9 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 	}
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
+		if ret := a.findRetainedByViewIDLocked(request.OperationID); ret != nil {
+			return a.discardRetainedLocked(ret)
+		}
 		return errors.New("receive transfer not found")
 	}
 	if tr.running() || tr.discarding {
@@ -234,14 +292,16 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		tr.discarding = false
-		if err != nil {
+		switch {
+		case err != nil:
 			tr.err = engineFailure("discard_failed", err)
-		} else if report.Status == recovery.Discarded {
-			tr.hasRetainedCheckpoint = false
-			tr.receiveOpID = receivecontract.OperationID{}
-			tr.restartReusableBytes = 0
-			tr.canRetry = false
+		case report.Status == recovery.Discarded:
+			a.removeRetainedByOpIDLocked(opID)
+			delete(a.receives, tr.id)
+		default:
+			tr.err = discardReportFailure(report)
 		}
+		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
 	})
 	return nil
@@ -254,6 +314,9 @@ func (a *Application) receiveDismissLocked(request Request) error {
 	}
 	if tr.running() || tr.discarding {
 		return errors.New("active receive transfer cannot be dismissed")
+	}
+	if tr.hasRetainedCheckpoint {
+		return errors.New("transfer with retained partial data must be discarded instead of dismissed")
 	}
 	delete(a.receives, tr.id)
 	return nil
@@ -459,6 +522,7 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 		tr.err = receiveTerminalFailure(result)
 		tr.canRetry = rec.Retryable() || (!tr.hasRetainedCheckpoint && !rec.NeedsNewLink())
 	}
+	a.scheduleRetainedRefreshLocked()
 }
 
 func (a *Application) detachTransferSessionLocked(tr *receiveTransferRecord) {

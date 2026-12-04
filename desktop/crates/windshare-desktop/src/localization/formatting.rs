@@ -544,6 +544,31 @@ impl Language {
         }
     }
 
+    pub fn discovering_files_progress(self, published: u64, discovered: u64) -> String {
+        match self {
+            Self::English => format!("{published} / {discovered}+ files"),
+            Self::SimplifiedChinese => format!("{published} / {discovered}+ 个文件"),
+        }
+    }
+
+    pub fn saved_bytes_label(self, bytes: u64) -> String {
+        let formatted = Self::format_bytes(bytes);
+        match self {
+            Self::English => format!("{formatted} saved"),
+            Self::SimplifiedChinese => format!("已保存 {formatted}"),
+        }
+    }
+
+    pub fn name_adjustments_note(self, count: u64) -> String {
+        match self {
+            Self::English => format!(
+                "{count} {} saved with compatible names",
+                if count == 1 { "item" } else { "items" }
+            ),
+            Self::SimplifiedChinese => format!("{count} 项已自动调整为兼容名称"),
+        }
+    }
+
     pub fn receive_open_error(self, error: &windshare_host::Failure) -> String {
         match error.code.as_str() {
             "invalid_receive_link" => self.text(Text::InvalidReceiveLink).to_owned(),

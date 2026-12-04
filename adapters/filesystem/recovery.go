@@ -100,6 +100,7 @@ func projectRecoverySummary(summary osfs.RecoverySummary) (recovery.Operation, e
 		State:     state,
 		Attention: attention,
 		Running:   summary.Busy(),
+		Retained:  projectRetainedMetadata(summary),
 	}
 	for _, item := range summary.Items() {
 		if item.State() != osfs.RecoveryItemBlocked {
@@ -229,4 +230,38 @@ func projectBlockedReason(reason osfs.RecoveryItemBlockReason) (recovery.Blocked
 	default:
 		return 0, recovery.ErrContract
 	}
+}
+
+func projectRetainedMetadata(summary osfs.RecoverySummary) *recovery.RetainedMetadata {
+	rules, hasSelection := summary.SelectionRules()
+	hasMetadata := !summary.ShareInstance().IsZero() ||
+		summary.DestinationName() != "" ||
+		summary.PhysicalName() != "" ||
+		hasSelection ||
+		summary.PublishedFiles() > 0 ||
+		summary.PartialFiles() > 0 ||
+		summary.StagedBytes() > 0
+	if !hasMetadata {
+		return nil
+	}
+	meta := &recovery.RetainedMetadata{
+		ShareInstance:     summary.ShareInstance(),
+		DestinationName:   summary.DestinationName(),
+		PhysicalName:      summary.PhysicalName(),
+		PublishedFiles:    summary.PublishedFiles(),
+		PublishedBytes:    summary.PublishedBytes(),
+		PartialFiles:      summary.PartialFiles(),
+		StagedBytes:       summary.StagedBytes(),
+		PartialTotalBytes: summary.PartialTotalBytes(),
+	}
+	switch summary.EntryKind() {
+	case osfs.RecoveryEntryKindSingleFile:
+		meta.EntryKind = recovery.OperationKindFile
+	case osfs.RecoveryEntryKindResultRoot:
+		meta.EntryKind = recovery.OperationKindDirectory
+	}
+	if hasSelection {
+		meta.Selection = &rules
+	}
+	return meta
 }

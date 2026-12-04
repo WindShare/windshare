@@ -60,7 +60,7 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 				fields.FrontendOrigin = endpointOrigin(request.Setup.FrontURL)
 			}
 		}
-	case "receive_open", "receive_browse", "receive_download":
+	case "receive_open", "receive_browse", "receive_download", "receive_refresh_retained":
 		if request.Receive != nil {
 			// Never log user-supplied URLs, separate keys, destination paths, or filenames.
 			fields.SessionID = request.Receive.SessionID

@@ -97,6 +97,8 @@ fn share_error_from_failure_drops_empty_paths() {
         code: "startup_failed".into(),
         message: "raw fallback".into(),
         engine_code: Some("source_cloud_placeholder".into()),
+        destination_binding: None,
+        retry_after_ms: None,
         source_path: Some(String::new()),
         selection_collision: None,
         config_failure: None,
@@ -110,6 +112,8 @@ fn share_error_from_failure_drops_empty_paths() {
         code: "startup_failed".into(),
         message: "collision fallback".into(),
         engine_code: Some("selection_collision".into()),
+        destination_binding: None,
+        retry_after_ms: None,
         source_path: None,
         selection_collision: Some(SelectionCollision {
             first_path: String::new(),
@@ -126,6 +130,8 @@ fn share_error_from_failure_drops_empty_paths() {
         code: "startup_failed".into(),
         message: "raw fallback".into(),
         engine_code: Some("relay_anonymous_disallowed".into()),
+        destination_binding: None,
+        retry_after_ms: None,
         source_path: None,
         selection_collision: None,
         config_failure: None,
@@ -164,6 +170,8 @@ fn config_failure_localizes_load_and_save_operations() {
         code: "settings_unavailable".into(),
         message: "raw".into(),
         engine_code: None,
+        destination_binding: None,
+        retry_after_ms: None,
         source_path: None,
         selection_collision: None,
         config_failure: Some(Box::new(ConfigFailure {
@@ -443,5 +451,46 @@ fn byte_speed_and_eta_formatting_is_readable() {
     assert_eq!(
         Language::SimplifiedChinese.format_eta(120, 2).as_deref(),
         Some("剩余 1 分钟")
+    );
+}
+
+#[test]
+fn engine_receive_failures_localize_without_leaking_raw_internal_codes() {
+    let no_space = Failure {
+        code: "receive_failed".into(),
+        message: "receive failure code 10".into(),
+        engine_code: Some("destination_binding_failed".into()),
+        destination_binding: Some("no-space".into()),
+        retry_after_ms: None,
+        source_path: None,
+        selection_collision: None,
+        config_failure: None,
+    };
+    let en = Language::English.failure_message(&no_space);
+    let zh = Language::SimplifiedChinese.failure_message(&no_space);
+    assert!(en.contains("Not enough disk space"));
+    assert!(!en.contains("receive failure code"));
+    assert!(zh.contains("磁盘空间不足"));
+    assert!(!zh.contains("receive failure code"));
+
+    let share_not_ready = Failure {
+        code: "receive_session_failed".into(),
+        message: "raw".into(),
+        engine_code: Some("share_not_ready".into()),
+        destination_binding: None,
+        retry_after_ms: Some(15_000),
+        source_path: None,
+        selection_collision: None,
+        config_failure: None,
+    };
+    assert!(
+        Language::English
+            .failure_message(&share_not_ready)
+            .contains("15s")
+    );
+    assert!(
+        Language::SimplifiedChinese
+            .failure_message(&share_not_ready)
+            .contains("15 秒")
     );
 }

@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/windshare/windshare/core/liveshare"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -321,12 +322,22 @@ func reasonName(value engine.StopReason) StopReason {
 }
 
 func (a *Application) projectReceivesLocked() []ReceiveView {
-	views := make([]ReceiveView, 0, len(a.receives))
+	views := make([]ReceiveView, 0, len(a.receives)+len(a.retainedOps))
+	ownedOps := make(map[receivecontract.OperationID]struct{}, len(a.receives))
 	for _, tr := range a.receives {
 		if tr.task != nil {
 			a.applyReceiveTaskSnapshotLocked(tr, tr.task, tr.task.Snapshot())
 		}
+		if !tr.receiveOpID.IsZero() {
+			ownedOps[tr.receiveOpID] = struct{}{}
+		}
 		views = append(views, projectReceiveView(tr))
+	}
+	for _, ret := range a.retainedOps {
+		if _, owned := ownedOps[ret.opID]; owned {
+			continue
+		}
+		views = append(views, a.projectRetainedViewLocked(ret))
 	}
 	slices.SortFunc(views, func(left, right ReceiveView) int {
 		if c := cmp.Compare(right.CreatedAt, left.CreatedAt); c != 0 {
@@ -368,12 +379,15 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	if !tr.receiveOpID.IsZero() {
 		view.ReceiveOperationID = encodeIdentity(tr.receiveOpID[:])
 	}
+	if !tr.shareInstance.IsZero() {
+		view.ShareInstance = encodeIdentity(tr.shareInstance[:])
+	}
 	if tr.contentPath != "" {
 		view.ContentPath = string(tr.contentPath)
 	}
 	switch tr.state {
 	case ReceiveTransferPreparing, ReceiveTransferDownloading, ReceiveTransferReconnecting:
-		view.CanPause = true
+		view.CanPause = !tr.discarding
 	case ReceiveTransferPausing:
 	case ReceiveTransferCompleted:
 		view.CanDismiss = true
@@ -381,12 +395,12 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		view.CanResume = !tr.shareStopped && !tr.needsNewLink && !tr.discarding
 		view.CanRedownload = !tr.shareStopped && !tr.discarding
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
-		view.CanDismiss = !tr.discarding
+		view.CanDismiss = !tr.discarding && !tr.hasRetainedCheckpoint
 	default:
 		view.CanResume = tr.canRetry && !tr.shareStopped && !tr.needsNewLink && !tr.discarding
 		view.CanRedownload = !tr.shareStopped && !tr.discarding
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
-		view.CanDismiss = !tr.discarding
+		view.CanDismiss = !tr.discarding && !tr.hasRetainedCheckpoint
 	}
 	return view
 }

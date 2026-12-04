@@ -4,7 +4,7 @@ use crate::{
     desktop::Desktop,
     model::{Action, Page},
 };
-use gpui::{Div, Role, Window, div, point, prelude::*, px};
+use gpui::{App, Div, Role, Window, div, point, prelude::*, px};
 use windshare_ui::{
     Button, ButtonStyle, FONT, Icon, SIDEBAR_COMPACT_WIDTH, SIDEBAR_WIDTH, Theme, Tone, column,
     row, toggle_window_maximize, window_drag_area,
@@ -139,7 +139,7 @@ impl Desktop {
                 column()
                     .gap(px(8.))
                     .child(self.navigation(Page::Shares, Icon::Folder, cx))
-                    .child(self.navigation(Page::Transfers, Icon::Activity, cx)),
+                    .child(self.transfers_navigation(theme, cx)),
             )
             .child(div().flex_1().min_h(px(40.)))
             .child(self.navigation(Page::Settings, Icon::Settings, cx))
@@ -159,6 +159,49 @@ impl Desktop {
                 .full_width()
                 .align_start(),
             )
+    }
+
+    fn transfers_navigation(&self, theme: Theme, cx: &Context<Self>) -> Div {
+        let badge = self.transfers_sidebar_badge(cx);
+        div()
+            .relative()
+            .w_full()
+            .child(self.navigation(Page::Transfers, Icon::Activity, cx))
+            .when_some(badge, |el, (count, tone)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(12.))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(theme.badge(count.to_string(), tone)),
+                )
+            })
+    }
+
+    fn transfers_sidebar_badge(&self, cx: &App) -> Option<(usize, Tone)> {
+        let crate::live::Runtime::Native(session) = &self.runtime else {
+            return None;
+        };
+        let receives = &session.model(cx).receives;
+        let active = receives.iter().filter(|item| item.is_active()).count();
+        if active > 0 {
+            return Some((active, Tone::Lavender));
+        }
+        let attention = receives
+            .iter()
+            .filter(|item| item.needs_attention())
+            .count();
+        if attention > 0 {
+            return Some((attention, Tone::Rose));
+        }
+        let retained_paused = receives
+            .iter()
+            .filter(|item| item.retained && item.needs_link)
+            .count();
+        (retained_paused > 0).then_some((retained_paused, Tone::Neutral))
     }
 
     fn navigation(&self, page: Page, symbol: Icon, cx: &Context<Self>) -> Button {

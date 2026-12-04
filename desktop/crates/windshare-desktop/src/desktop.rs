@@ -42,6 +42,8 @@ pub struct Desktop {
     pub intro_anchors: IntroAnchors,
     pub receive_flow: ReceiveFlow,
     pub receive_ui: crate::receiving::ReceiveUiState,
+    pub expanded_transfer_id: Option<String>,
+    pub last_completed_receive_path: Option<String>,
     pub copy_feedback: CopyFeedback,
     pub primary_focus: FocusHandle,
     pub operation_sequence: usize,
@@ -130,6 +132,12 @@ impl Desktop {
         if let Runtime::Native(session) = &runtime {
             subscriptions.push(Self::observe_runtime(&session.host, window, cx));
             Self::observe_activations(session.application.clone(), window, cx);
+            if session.model(cx).connection == windshare_host::Connection::Connected {
+                let destination = cx
+                    .global::<crate::preferences::DownloadDirectorySettings>()
+                    .display_path();
+                session.controller(cx).receive_refresh_retained(destination);
+            }
             let view = cx.entity().downgrade();
             // Visibility can change while the window is no longer drawing frames.
             subscriptions.push(window.observe_window_visibility(move |_, window, cx| {
@@ -160,6 +168,8 @@ impl Desktop {
             intro_anchors: IntroAnchors::default(),
             receive_flow: ReceiveFlow::default(),
             receive_ui,
+            expanded_transfer_id: None,
+            last_completed_receive_path: None,
             copy_feedback: CopyFeedback::Idle,
             primary_focus,
             operation_sequence: if preview { 3 } else { 0 },
@@ -263,6 +273,9 @@ impl Desktop {
                 self.settings_section = SettingsSection::General;
             }
             self.refresh_settings_section(cx);
+        }
+        if matches!(page, Page::Receive | Page::Transfers) {
+            self.refresh_retained_receives(cx);
         }
         self.page = page;
         self.overlays.clear();

@@ -15,6 +15,7 @@ type (
 	RecoveryOperationState  = output.RecoveryOperationState
 	RecoveryItemState       = output.RecoveryItemState
 	RecoveryItemBlockReason = output.RecoveryItemBlockReason
+	RecoveryEntryKind       = output.RecoveryEntryKind
 	RecoveryClosedReason    = output.AttentionReason
 )
 
@@ -40,6 +41,10 @@ const (
 	RecoveryItemBlockCheckpointInvalid  = output.RecoveryItemBlockCheckpointInvalid
 	RecoveryItemBlockOwnedObjectUnknown = output.RecoveryItemBlockOwnedObjectUnknown
 	RecoveryItemBlockRevisionConflict   = output.RecoveryItemBlockRevisionConflict
+
+	RecoveryEntryKindUnknown    = output.RecoveryEntryKindUnknown
+	RecoveryEntryKindSingleFile = output.RecoveryEntryKindSingleFile
+	RecoveryEntryKindResultRoot = output.RecoveryEntryKindResultRoot
 
 	RecoveryReasonNone                 = output.AttentionNone
 	RecoveryReasonDestinationOwnership = output.AttentionDestination

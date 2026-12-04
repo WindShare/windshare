@@ -220,4 +220,14 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     let dl_log = format!("{dl_fields:?}");
     assert!(!dl_log.contains(SECRET_DEST));
     assert!(!dl_log.contains(SECRET_FILE));
+
+    let refresh = Command::ReceiveRefreshRetained {
+        receive: crate::model::ReceiveWireInput {
+            destination: SECRET_DEST.into(),
+            ..Default::default()
+        },
+    };
+    let refresh_fields = refresh.log_fields();
+    assert_eq!(refresh_fields.command, "receive_refresh_retained");
+    assert!(!format!("{refresh_fields:?}").contains(SECRET_DEST));
 }

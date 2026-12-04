@@ -174,6 +174,8 @@ pub enum Action {
     ChooseSaveDirectory,
     ResetSaveDirectory,
     SetReceiveConnectivity(crate::preferences::ReceiveConnectivityPreference),
+    RevealLastReceived,
+    OpenReceiveLinkEntry,
     Toast(Text),
 }
 pub fn demo_shares() -> Vec<Share> {

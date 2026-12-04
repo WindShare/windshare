@@ -265,6 +265,16 @@ impl HostStore {
         self.refresh(cx);
         queued
     }
+
+    pub fn receive_refresh_retained(
+        &mut self,
+        destination: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let queued = self.controller.receive_refresh_retained(destination);
+        self.refresh(cx);
+        queued
+    }
 }
 
 pub fn host_share_state<'a>(model: &'a Model, operation_id: &str) -> Option<&'a HostShareState> {

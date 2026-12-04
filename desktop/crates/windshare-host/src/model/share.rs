@@ -237,6 +237,10 @@ pub struct Failure {
     #[serde(default)]
     pub engine_code: Option<String>,
     #[serde(default)]
+    pub destination_binding: Option<String>,
+    #[serde(default)]
+    pub retry_after_ms: Option<i64>,
+    #[serde(default)]
     pub source_path: Option<String>,
     #[serde(default)]
     pub selection_collision: Option<SelectionCollision>,
@@ -251,6 +255,8 @@ impl Failure {
             code: code.into(),
             message: message.into(),
             engine_code: None,
+            destination_binding: None,
+            retry_after_ms: None,
             source_path: None,
             selection_collision: None,
             config_failure: None,

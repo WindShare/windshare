@@ -2,228 +2,21 @@ use super::state::{content_path_text, file_icon_for_name};
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
-    model::{Action, Page},
-    motion::reveal,
+    model::Action,
     preferences::DownloadDirectorySettings,
 };
 use gpui::{Div, FontWeight, Role, div, prelude::*, px};
 use windshare_host::{
-    ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveSession, ReceiveSessionState,
-    ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    Model, ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveSessionState,
+    ReceiveTransferKind, ReceiveTransferState,
 };
-use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, icon, row};
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
 impl Desktop {
-    pub(super) fn native_single_file_view(
-        &self,
-        theme: Theme,
-        session: &ReceiveSession,
-        entry: &ReceiveEntry,
-        inline_transfer: Option<&ReceiveTransfer>,
-        cx: &Context<Self>,
-    ) -> Div {
-        let (symbol, tone) = file_icon_for_name(&entry.name);
-        let display_name = Language::safe_display_name(&entry.name);
-        let size_label = entry.size.map_or_default(Language::format_bytes);
-
-        column()
-            .gap(px(22.))
-            .child(Self::native_session_topbar(theme, session, None, cx))
-            .child(reveal(
-                column()
-                    .items_center()
-                    .gap(px(16.))
-                    .py(px(12.))
-                    .child(theme.icon_tile(symbol, tone, 64.))
-                    .child(
-                        theme
-                            .heading(display_name, 24.)
-                            .text_center()
-                            .max_w(px(620.)),
-                    )
-                    .when(!size_label.is_empty(), |col| {
-                        col.child(theme.caption(size_label))
-                    }),
-                "native-single-file",
-                cx.reduce_motion(),
-            ))
-            .child(inline_transfer.map_or_else(
-                || self.single_file_download_controls(theme, session, entry, cx),
-                |transfer| Self::inline_single_file_transfer(theme, transfer, cx),
-            ))
-    }
-
-    fn single_file_download_controls(
-        &self,
-        _theme: Theme,
-        session: &ReceiveSession,
-        entry: &ReceiveEntry,
-        cx: &Context<Self>,
-    ) -> Div {
-        let locale = language(cx);
-        let session_id = session.session_id.clone();
-        let canonical = entry.canonical_path.clone();
-        let display_name = entry.name.clone();
-        let enabled = session.can_download();
-
-        column()
-            .items_center()
-            .gap(px(16.))
-            .child(Self::save_folder_pill("single-save-folder", cx))
-            .child(
-                Button::new("receive-single-file", locale.text(Text::ReceiveFile))
-                    .icon(Icon::Download)
-                    .style(ButtonStyle::Primary)
-                    .large()
-                    .disabled(!enabled)
-                    .focus_handle(&self.primary_focus)
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.start_native_receive_download(
-                            session_id.clone(),
-                            ReceiveSelection::Paths(vec![canonical.clone()]),
-                            Some(display_name.clone()),
-                            Some(ReceiveTransferKind::File),
-                            true,
-                            cx,
-                        );
-                    })),
-            )
-    }
-
-    fn inline_single_file_transfer(
-        theme: Theme,
-        transfer: &ReceiveTransfer,
-        cx: &Context<Self>,
-    ) -> Div {
-        let locale = language(cx);
-        let fraction = transfer.progress_fraction().unwrap_or(0.0);
-        let bar_tone = match transfer.state {
-            ReceiveTransferState::Completed => Tone::Mint,
-            ReceiveTransferState::Failed => Tone::Rose,
-            ReceiveTransferState::Partial => Tone::Peach,
-            ReceiveTransferState::Paused | ReceiveTransferState::Cancelled => Tone::Neutral,
-            _ => Tone::Lavender,
-        };
-        let percent = transfer
-            .progress_fraction()
-            .map(|ratio| format!("{:.0}%", (ratio * 100.0).trunc()));
-        let metrics = Self::transfer_metrics_summary(transfer, locale);
-
-        column()
-            .w_full()
-            .max_w(px(520.))
-            .mx_auto()
-            .gap(px(14.))
-            .child(
-                row()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(Self::transfer_status_and_route(theme, transfer, locale))
-                    .when_some(percent, |el, pct| {
-                        el.child(
-                            theme
-                                .label(pct, 15.)
-                                .font_family(FONT)
-                                .text_color(bar_tone.text(theme)),
-                        )
-                    }),
-            )
-            .child(theme.progress(fraction, bar_tone))
-            .when(!metrics.is_empty(), |col| col.child(theme.caption(metrics)))
-            .when_some(
-                Self::transfer_error_caption(theme, transfer, locale),
-                gpui::ParentElement::child,
-            )
-            .child(Self::inline_transfer_actions(transfer, cx))
-    }
-
-    fn inline_transfer_actions(transfer: &ReceiveTransfer, cx: &Context<Self>) -> Div {
-        let locale = language(cx);
-        let op_id = transfer.operation_id.clone();
-        let target = transfer.reveal_target().to_owned();
-        let mut actions = row().justify_center().flex_wrap().gap(px(10.)).pt(px(4.));
-
-        if transfer.state == ReceiveTransferState::Completed {
-            actions = actions
-                .child(
-                    Button::new("inline-open-folder", locale.text(Text::OpenFolder))
-                        .icon(Icon::Folder)
-                        .style(ButtonStyle::Primary)
-                        .large()
-                        .on_press(cx.listener(move |this, (), _, cx| {
-                            this.reveal_received_path(&target, cx);
-                        })),
-                )
-                .child(Self::button(
-                    "inline-view-transfers",
-                    locale.text(Text::ViewTransfers),
-                    Icon::Activity,
-                    ButtonStyle::Ghost,
-                    Action::Navigate(Page::Transfers),
-                    cx,
-                ));
-            return actions;
-        }
-        if transfer.can_pause {
-            let pause_id = op_id.clone();
-            actions = actions.child(
-                Button::new("inline-pause", locale.text(Text::Pause))
-                    .icon(Icon::Pause)
-                    .style(ButtonStyle::Secondary)
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.pause_native_receive(&pause_id, cx);
-                    })),
-            );
-        } else if transfer.state == ReceiveTransferState::Pausing {
-            actions = actions.child(
-                Button::new("inline-pausing", locale.text(Text::Pausing))
-                    .icon(Icon::Pause)
-                    .style(ButtonStyle::Secondary)
-                    .disabled(true),
-            );
-        }
-        if transfer.can_resume {
-            let resume_id = op_id.clone();
-            let label = if transfer.state == ReceiveTransferState::Paused {
-                Text::Resume
-            } else {
-                Text::Retry
-            };
-            actions = actions.child(
-                Button::new("inline-resume", locale.text(label))
-                    .icon(Icon::Play)
-                    .style(ButtonStyle::Primary)
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.resume_native_receive(&resume_id, cx);
-                    })),
-            );
-        } else if transfer.can_redownload {
-            let redl_id = op_id.clone();
-            actions = actions.child(
-                Button::new("inline-redownload", locale.text(Text::Redownload))
-                    .icon(Icon::Refresh)
-                    .style(ButtonStyle::Primary)
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.redownload_native_receive(&redl_id, cx);
-                    })),
-            );
-        }
-        if transfer.can_discard {
-            actions = actions.child(
-                Button::new("inline-discard", locale.text(Text::DiscardPartial))
-                    .icon(Icon::Trash)
-                    .style(ButtonStyle::Ghost)
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.discard_native_receive(&op_id, cx);
-                    })),
-            );
-        }
-        actions
-    }
-
     pub(super) fn native_explorer_view(
         &self,
         theme: Theme,
+        model: &Model,
         session: &ReceiveSession,
         cx: &Context<Self>,
     ) -> Div {
@@ -233,6 +26,7 @@ impl Desktop {
         } else {
             locale.text(Text::SharedFiles).to_owned()
         };
+        let retained = Self::matching_retained_transfers(model, session);
 
         column()
             .gap(px(14.))
@@ -240,8 +34,13 @@ impl Desktop {
                 theme,
                 session,
                 Some(root_title),
+                true,
                 cx,
             ))
+            .when_some(
+                Self::retained_resume_banner(theme, &retained, false, cx),
+                gpui::ParentElement::child,
+            )
             .when(session.breadcrumbs.len() > 1, |col| {
                 col.child(Self::explorer_breadcrumbs(theme, session, cx))
             })
@@ -260,7 +59,10 @@ impl Desktop {
             .when_some(session.page_error.as_ref(), |col, error| {
                 col.child(Self::explorer_page_error(theme, session, error, cx))
             })
-            .child(self.explorer_entry_list(theme, session, cx))
+            .when(!session.entries.is_empty(), |col| {
+                col.child(self.explorer_list_header(theme, session, cx))
+            })
+            .child(self.explorer_entry_list(theme, model, session, cx))
             .when(session.page_index > 0 || session.has_more, |col| {
                 col.child(Self::explorer_pagination(theme, session, cx))
             })
@@ -270,10 +72,11 @@ impl Desktop {
             .child(self.explorer_footer(theme, session, cx))
     }
 
-    fn native_session_topbar(
+    pub(super) fn native_session_topbar(
         theme: Theme,
         session: &ReceiveSession,
         title: Option<String>,
+        allow_refresh: bool,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
@@ -283,6 +86,12 @@ impl Desktop {
             ReceiveSessionState::Stopped => (Text::ShareEnded, Tone::Neutral),
             _ => (Text::ConnectingSecurely, Tone::Lavender),
         };
+        let session_id = session.session_id.clone();
+        let page_index = session.page_index;
+        let can_refresh = allow_refresh
+            && matches!(session.state, ReceiveSessionState::Connected)
+            && !session.loading_page;
+
         row()
             .justify_between()
             .flex_wrap()
@@ -299,16 +108,86 @@ impl Desktop {
                     }),
             )
             .child(
-                Self::button(
-                    "receive-another-link",
-                    locale.text(Text::AnotherLink),
-                    Icon::Link,
-                    ButtonStyle::Ghost,
-                    Action::ResetReceive,
-                    cx,
-                )
-                .compact(),
+                row()
+                    .gap(px(6.))
+                    .when(allow_refresh, |el| {
+                        el.child(
+                            Button::new("refresh-receive-page", "")
+                                .icon(Icon::Refresh)
+                                .style(ButtonStyle::Ghost)
+                                .compact()
+                                .disabled(!can_refresh)
+                                .tooltip(locale.text(Text::Refresh))
+                                .on_press(cx.listener(move |this, (), _, cx| {
+                                    this.browse_native_page(
+                                        session_id.clone(),
+                                        page_index,
+                                        true,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+                    .child(
+                        Self::button(
+                            "receive-another-link",
+                            locale.text(Text::AnotherLink),
+                            Icon::Link,
+                            ButtonStyle::Ghost,
+                            Action::ResetReceive,
+                            cx,
+                        )
+                        .compact(),
+                    ),
             )
+    }
+
+    fn explorer_list_header(
+        &self,
+        theme: Theme,
+        session: &ReceiveSession,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let all_selected = self.receive_ui.all_page_selected(&session.entries);
+        let entries = session.entries.clone();
+        row().gap(px(10.)).px(px(8.)).py(px(2.)).child(
+            div()
+                .id("rx-select-page")
+                .role(Role::CheckBox)
+                .aria_selected(all_selected)
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.receive_ui.toggle_page(&entries);
+                    cx.notify();
+                }))
+                .child(Self::checkbox_box(theme, all_selected, false))
+                .child(theme.caption(locale.text(Text::SelectPage))),
+        )
+    }
+
+    fn checkbox_box(theme: Theme, selected: bool, inherited: bool) -> Div {
+        let accent = if inherited {
+            Tone::Lavender.accent(theme).opacity(0.55)
+        } else {
+            Tone::Lavender.accent(theme)
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(20.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if selected { accent } else { theme.border() })
+            .bg(if selected { accent } else { theme.surface() })
+            .when(selected, |el| {
+                el.child(icon(Icon::Check, 13.).text_color(theme.surface()))
+            })
     }
 
     fn explorer_breadcrumbs(theme: Theme, session: &ReceiveSession, cx: &Context<Self>) -> Div {
@@ -395,6 +274,7 @@ impl Desktop {
     fn explorer_entry_list(
         &self,
         theme: Theme,
+        model: &Model,
         session: &ReceiveSession,
         cx: &Context<Self>,
     ) -> Div {
@@ -415,17 +295,31 @@ impl Desktop {
         }
 
         column().children(
-            session
-                .entries
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| self.explorer_entry_row(theme, session, index, entry, cx)),
+            session.entries.iter().enumerate().map(|(index, entry)| {
+                self.explorer_entry_row(theme, model, session, index, entry, cx)
+            }),
         )
+    }
+
+    fn entry_status_badge(&self, model: &Model, canonical_path: &str) -> Option<(Text, Tone)> {
+        let op_id = self.receive_ui.entry_transfer_op(canonical_path)?;
+        let transfer = model
+            .receives
+            .iter()
+            .find(|item| item.operation_id == op_id)?;
+        if transfer.is_active() {
+            Some((Text::DownloadingBadge, Tone::Lavender))
+        } else if transfer.state == ReceiveTransferState::Completed {
+            Some((Text::DownloadedBadge, Tone::Mint))
+        } else {
+            None
+        }
     }
 
     fn explorer_entry_row(
         &self,
         theme: Theme,
+        model: &Model,
         session: &ReceiveSession,
         index: usize,
         entry: &ReceiveEntry,
@@ -433,6 +327,9 @@ impl Desktop {
     ) -> Div {
         let locale = language(cx);
         let is_dir = entry.kind == ReceiveEntryKind::Directory;
+        let inherited = self
+            .receive_ui
+            .is_covered_by_ancestor(&entry.canonical_path);
         let selected = self.receive_ui.is_selected(&entry.canonical_path);
         let (symbol, tone) = if is_dir {
             (Icon::Folder, Tone::Peach)
@@ -441,37 +338,23 @@ impl Desktop {
         };
         let display_name = Language::safe_display_name(&entry.name);
         let size_label = entry.size.map(Language::format_bytes);
+        let row_badge = self.entry_status_badge(model, &entry.canonical_path);
 
         let toggle_path = entry.canonical_path.clone();
+        let entry_kind = entry.kind;
         let checkbox = div()
             .id(("rx-check", index))
             .role(Role::CheckBox)
             .aria_selected(selected)
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(20.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(if selected {
-                Tone::Lavender.accent(theme)
-            } else {
-                theme.border()
+            .when(!inherited, |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.receive_ui.toggle_entry(&toggle_path, entry_kind);
+                        cx.notify();
+                    }))
             })
-            .bg(if selected {
-                Tone::Lavender.accent(theme)
-            } else {
-                theme.surface()
-            })
-            .cursor_pointer()
-            .when(selected, |el| {
-                el.child(icon(Icon::Check, 13.).text_color(theme.surface()))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.receive_ui.toggle_path(&toggle_path);
-                cx.notify();
-            }));
+            .child(Self::checkbox_box(theme, selected, inherited));
 
         let session_id_open = session.session_id.clone();
         let dir_id = entry.node_id.clone();
@@ -506,6 +389,9 @@ impl Desktop {
                     .min_w_0()
                     .truncate(),
             )
+            .when_some(row_badge, |el, (label, badge_tone)| {
+                el.child(theme.badge(locale.text(label), badge_tone))
+            })
             .when_some(size_label, |el, size| el.child(theme.caption(size)))
             .when(is_dir, |el| {
                 el.child(icon(Icon::Chevron, 16.).text_color(theme.muted_text()))
@@ -514,6 +400,16 @@ impl Desktop {
         let session_id_dl = session.session_id.clone();
         let quick_path = entry.canonical_path.clone();
         let quick_name = entry.name.clone();
+        let quick_kind = if is_dir {
+            ReceiveTransferKind::Directory
+        } else {
+            ReceiveTransferKind::File
+        };
+        let quick_tip = if is_dir {
+            Text::DownloadThisFolder
+        } else {
+            Text::DownloadFile
+        };
         let can_download = session.can_download();
 
         row()
@@ -526,26 +422,23 @@ impl Desktop {
             .hover(|style| style.bg(theme.inset()))
             .child(checkbox)
             .child(middle)
-            .when(!is_dir, |el| {
-                el.child(
-                    Button::new(("rx-quick-dl", index), "")
-                        .icon(Icon::Download)
-                        .style(ButtonStyle::Ghost)
-                        .compact()
-                        .disabled(!can_download)
-                        .tooltip(locale.text(Text::DownloadFile))
-                        .on_press(cx.listener(move |this, (), _, cx| {
-                            this.start_native_receive_download(
-                                session_id_dl.clone(),
-                                ReceiveSelection::Paths(vec![quick_path.clone()]),
-                                Some(quick_name.clone()),
-                                Some(ReceiveTransferKind::File),
-                                false,
-                                cx,
-                            );
-                        })),
-                )
-            })
+            .child(
+                Button::new(("rx-quick-dl", index), "")
+                    .icon(Icon::Download)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .disabled(!can_download)
+                    .tooltip(locale.text(quick_tip))
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.start_entry_quick_download(
+                            session_id_dl.clone(),
+                            quick_path.clone(),
+                            quick_name.clone(),
+                            quick_kind,
+                            cx,
+                        );
+                    })),
+            )
     }
 
     fn explorer_pagination(theme: Theme, session: &ReceiveSession, cx: &Context<Self>) -> Div {

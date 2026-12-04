@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/output"
@@ -99,12 +100,52 @@ func (item BlockedItem) Valid() bool {
 	return err == nil && canonical == item.ArtifactPath && item.ArtifactPath != ""
 }
 
+type OperationKind uint8
+
+const (
+	OperationKindUnknown OperationKind = iota
+	OperationKindFile
+	OperationKindDirectory
+)
+
+func (kind OperationKind) Valid() bool {
+	return kind <= OperationKindDirectory
+}
+
+// RetainedMetadata projects privacy-safe intent and progress facts already
+// stored in the receiver's local journal (never read keys or share links).
+type RetainedMetadata struct {
+	ShareInstance     catalog.ShareInstance
+	DestinationName   string
+	PhysicalName      string
+	EntryKind         OperationKind
+	Selection         *transfer.SelectionRules
+	PublishedFiles    uint64
+	PublishedBytes    uint64
+	PartialFiles      uint64
+	StagedBytes       uint64
+	PartialTotalBytes uint64
+}
+
+func (m *RetainedMetadata) Clone() *RetainedMetadata {
+	if m == nil {
+		return nil
+	}
+	copied := *m
+	if m.Selection != nil {
+		rules := *m.Selection
+		copied.Selection = &rules
+	}
+	return &copied
+}
+
 type Operation struct {
 	ID           receivecontract.OperationID
 	State        OperationState
 	Attention    AttentionReason
 	Running      bool
 	BlockedItems []BlockedItem
+	Retained     *RetainedMetadata
 }
 
 func (operation Operation) Valid() bool {
@@ -113,6 +154,9 @@ func (operation Operation) Valid() bool {
 		return false
 	}
 	if operation.Running && len(operation.BlockedItems) != 0 {
+		return false
+	}
+	if operation.Retained != nil && !operation.Retained.EntryKind.Valid() {
 		return false
 	}
 	for _, item := range operation.BlockedItems {
@@ -156,6 +200,7 @@ func (snapshot Snapshot) Clone() Snapshot {
 	}
 	for index := range cloned.Operations {
 		cloned.Operations[index].BlockedItems = slices.Clone(cloned.Operations[index].BlockedItems)
+		cloned.Operations[index].Retained = cloned.Operations[index].Retained.Clone()
 	}
 	return cloned
 }

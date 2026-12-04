@@ -208,6 +208,8 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 		return true, a.receiveDiscardLocked(request)
 	case "receive_dismiss":
 		return true, a.receiveDismissLocked(request)
+	case "receive_refresh_retained":
+		return true, a.receiveRefreshRetainedLocked(request)
 	default:
 		return false, nil
 	}
@@ -456,6 +458,7 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 		if rec.stageActive && !rec.rootLoaded && !rec.syntheticRoot.IsZero() {
 			rec.rootLoaded = true
 			a.startBrowseLocked(rec, rec.syntheticRoot, 0, false)
+			a.scheduleRetainedRefreshLocked()
 		}
 	case engine.ReceiveSessionReconnecting:
 		rec.state = ReceiveSessionReconnecting
@@ -471,7 +474,14 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 		if snap.Error != nil {
 			rec.err = engineFailure("receive_session_failed", snap.Error)
 		} else if snap.Failure != nil {
-			rec.err = &Failure{Code: "receive_session_failed", EngineCode: string(snap.Failure.Code), Message: string(snap.Failure.Code)}
+			f := &Failure{Code: "receive_session_failed", EngineCode: string(snap.Failure.Code), Message: string(snap.Failure.Code)}
+			if snap.Failure.Code == engine.FailureDestinationBinding && snap.Failure.DestinationBinding.Valid() {
+				f.DestinationBinding = snap.Failure.DestinationBinding.String()
+			}
+			if snap.Failure.RetryAfter > 0 {
+				f.RetryAfterMs = snap.Failure.RetryAfter.Milliseconds()
+			}
+			rec.err = f
 		}
 	case engine.ReceiveSessionClosed:
 		rec.loadingPage = false

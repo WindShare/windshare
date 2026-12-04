@@ -1,6 +1,6 @@
-use super::{content_path_text, file_icon_for_name, short_folder_name};
+use super::{SelectionState, content_path_text, file_icon_for_name, short_folder_name};
 use crate::localization::Text;
-use windshare_host::ReceiveContentPath;
+use windshare_host::{ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveTransferKind};
 use windshare_ui::{Icon, Tone};
 
 #[test]
@@ -39,4 +39,55 @@ fn content_path_maps_all_routes() {
 fn short_folder_name_extracts_leaf_and_sanitizes() {
     assert_eq!(short_folder_name(r"C:\Users\Alice\Downloads"), "Downloads");
     assert_eq!(short_folder_name("/home/alice/Saved"), "Saved");
+}
+
+#[test]
+fn selection_state_inherits_ancestors_prunes_descendants_and_tracks_folder_kind() {
+    let mut selection = SelectionState::default();
+    selection.toggle("photos/2026/a.jpg", ReceiveEntryKind::File);
+    assert_eq!(selection.transfer_kind(), Some(ReceiveTransferKind::File));
+
+    // Selecting a parent folder prunes redundant descendants and reports Directory kind.
+    selection.toggle("photos", ReceiveEntryKind::Directory);
+    assert_eq!(selection.paths(), vec!["photos"]);
+    assert_eq!(
+        selection.transfer_kind(),
+        Some(ReceiveTransferKind::Directory)
+    );
+    assert!(selection.is_selected("photos/2026/a.jpg"));
+    assert!(selection.is_covered_by_ancestor("photos/2026/a.jpg"));
+    assert!(!selection.is_selected("photos-extra/b.jpg"));
+
+    // Toggling an ancestor-covered child keeps the parent selection consistent.
+    selection.toggle("photos/2026/a.jpg", ReceiveEntryKind::File);
+    assert_eq!(selection.paths(), vec!["photos"]);
+
+    let page = vec![
+        ReceiveEntry {
+            kind: ReceiveEntryKind::Directory,
+            node_id: "d1".into(),
+            name: "docs".into(),
+            canonical_path: "docs".into(),
+            size: None,
+            modified_at_ms: None,
+        },
+        ReceiveEntry {
+            kind: ReceiveEntryKind::File,
+            node_id: "f1".into(),
+            name: "readme.md".into(),
+            canonical_path: "readme.md".into(),
+            size: Some(42),
+            modified_at_ms: None,
+        },
+    ];
+    selection.toggle_page(&page);
+    assert!(selection.all_page_selected(&page));
+    assert_eq!(
+        selection.transfer_kind(),
+        Some(ReceiveTransferKind::Selection)
+    );
+
+    selection.toggle_page(&page);
+    assert!(!selection.all_page_selected(&page));
+    assert_eq!(selection.paths(), vec!["photos"]);
 }

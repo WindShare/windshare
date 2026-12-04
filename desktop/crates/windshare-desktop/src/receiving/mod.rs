@@ -1,5 +1,6 @@
 mod browser;
 mod preview;
+mod single_file;
 mod state;
 
 pub use state::{ReceiveUiState, content_path_text, file_icon_for_name, short_folder_name};
@@ -13,7 +14,9 @@ use crate::{
     motion::{SpiritMood, reassurance, scaled_spirit},
     preferences::{DownloadDirectorySettings, ReceiveConnectivitySettings},
 };
-use gpui::{Context, Div, Focusable, FontWeight, Window, div, prelude::*, px};
+use gpui::{
+    Context, Div, Focusable, FontWeight, PromptButton, PromptLevel, Window, div, prelude::*, px,
+};
 use std::path::Path;
 use windshare_host::{
     Model, ReceiveBrowseInput, ReceiveDownloadInput, ReceiveOpenInput, ReceiveSelection,
@@ -134,10 +137,10 @@ impl Desktop {
             ReceiveSessionState::Connected
             | ReceiveSessionState::Reconnecting
             | ReceiveSessionState::Stopped => receive_session.single_file.as_ref().map_or_else(
-                || self.native_explorer_view(theme, receive_session, cx),
+                || self.native_explorer_view(theme, model, receive_session, cx),
                 |single| {
                     let inline = self.find_inline_single_file_transfer(model);
-                    self.native_single_file_view(theme, receive_session, single, inline, cx)
+                    self.native_single_file_view(theme, model, receive_session, single, inline, cx)
                 },
             ),
         }
@@ -457,6 +460,8 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let paths = self.receive_ui.selected_paths();
+        let selected_kind = self.receive_ui.selection_kind();
+        let single_path = (paths.len() == 1).then(|| paths[0].clone());
         let (selection, display_name, display_kind) = if paths.is_empty() {
             (ReceiveSelection::All, None, None)
         } else if paths.len() == 1 {
@@ -464,7 +469,7 @@ impl Desktop {
             (
                 ReceiveSelection::Paths(paths),
                 name,
-                Some(ReceiveTransferKind::File),
+                selected_kind.or(Some(ReceiveTransferKind::File)),
             )
         } else {
             let count = paths.len();
@@ -477,7 +482,7 @@ impl Desktop {
             )
         };
         self.receive_ui.clear_selection();
-        self.start_native_receive_download(
+        let op_id = self.start_native_receive_download(
             session_id,
             selection,
             display_name,
@@ -485,6 +490,53 @@ impl Desktop {
             false,
             cx,
         );
+        if let (Some(path), Some(op_id)) = (single_path, op_id) {
+            self.receive_ui.record_entry_transfer(path, op_id);
+        }
+    }
+
+    pub(super) fn start_entry_quick_download(
+        &mut self,
+        session_id: String,
+        canonical_path: String,
+        display_name: String,
+        kind: ReceiveTransferKind,
+        cx: &mut Context<Self>,
+    ) {
+        let op_id = self.start_native_receive_download(
+            session_id,
+            ReceiveSelection::Paths(vec![canonical_path.clone()]),
+            Some(display_name),
+            Some(kind),
+            false,
+            cx,
+        );
+        if let Some(op_id) = op_id {
+            self.receive_ui.record_entry_transfer(canonical_path, op_id);
+        }
+    }
+
+    pub(super) fn resume_retained_from_stage(
+        &mut self,
+        operation_id: &str,
+        inline: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.resume_native_receive(operation_id, cx);
+        if inline {
+            self.receive_ui.inline_transfer_op = Some(operation_id.to_owned());
+        } else {
+            self.notify_with_action(
+                Text::DownloadStartedToast,
+                Some((
+                    Text::ViewTransfers,
+                    Icon::Activity,
+                    Action::Navigate(Page::Transfers),
+                )),
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     pub(super) fn start_native_receive_download(
@@ -495,11 +547,11 @@ impl Desktop {
         display_kind: Option<ReceiveTransferKind>,
         inline: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
         let destination = cx.global::<DownloadDirectorySettings>().display_path();
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         let Runtime::Native(session) = &self.runtime else {
-            return;
+            return None;
         };
         let host = session.host.clone();
         let op_id = host.update(cx, |store, cx| {
@@ -515,9 +567,9 @@ impl Desktop {
                 cx,
             )
         });
-        if let Some(op_id) = op_id {
+        if let Some(ref op_id) = op_id {
             if inline {
-                self.receive_ui.inline_transfer_op = Some(op_id);
+                self.receive_ui.inline_transfer_op = Some(op_id.clone());
             } else {
                 self.notify_with_action(
                     Text::DownloadStartedToast,
@@ -531,6 +583,7 @@ impl Desktop {
             }
             cx.notify();
         }
+        op_id
     }
 
     pub fn pause_native_receive(&self, operation_id: &str, cx: &mut Context<Self>) {
@@ -552,6 +605,39 @@ impl Desktop {
             let host = session.host.clone();
             host.update(cx, |store, cx| store.receive_redownload(operation_id, cx));
         }
+    }
+
+    pub fn confirm_discard_native_receive(
+        &self,
+        operation_id: &str,
+        has_saved_data: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !has_saved_data {
+            self.discard_native_receive(operation_id, cx);
+            return;
+        }
+        let locale = language(cx);
+        let op_id = operation_id.to_owned();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            locale.text(Text::DiscardConfirmTitle),
+            Some(locale.text(Text::DiscardConfirmDetail)),
+            &[
+                PromptButton::Cancel(locale.text(Text::Cancel).into()),
+                PromptButton::Other(locale.text(Text::DiscardConfirmAction).into()),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            if answer.await == Ok(1) {
+                let _ = view.update(cx, |this, cx| {
+                    this.discard_native_receive(&op_id, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn discard_native_receive(&self, operation_id: &str, cx: &mut Context<Self>) {

@@ -122,4 +122,12 @@ impl Controller {
             operation_id: operation_id.into(),
         })
     }
+
+    pub fn receive_refresh_retained(&self, destination: String) -> bool {
+        let wire = ReceiveWireInput {
+            destination,
+            ..Default::default()
+        };
+        self.command(Command::ReceiveRefreshRetained { receive: wire })
+    }
 }

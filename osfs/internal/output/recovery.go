@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
@@ -65,25 +66,58 @@ func (i RecoveryItem) Reference() string                    { return i.reference
 func (i RecoveryItem) State() RecoveryItemState             { return i.state }
 func (i RecoveryItem) BlockReason() RecoveryItemBlockReason { return i.blockReason }
 
+type RecoveryEntryKind uint8
+
+const (
+	RecoveryEntryKindUnknown RecoveryEntryKind = iota
+	RecoveryEntryKindSingleFile
+	RecoveryEntryKindResultRoot
+)
+
 type RecoverySummary struct {
-	valid           bool
-	operationID     receivecontract.OperationID
-	intentDigest    transfer.ReceiveIntentDigest
-	stateGeneration uint64
-	state           RecoveryOperationState
-	attention       AttentionReason
-	busy            bool
-	items           []RecoveryItem
+	valid             bool
+	operationID       receivecontract.OperationID
+	intentDigest      transfer.ReceiveIntentDigest
+	shareInstance     catalog.ShareInstance
+	destinationName   string
+	physicalName      string
+	entryKind         RecoveryEntryKind
+	selection         *transfer.SelectionRules
+	publishedFiles    uint64
+	publishedBytes    uint64
+	partialFiles      uint64
+	stagedBytes       uint64
+	partialTotalBytes uint64
+	stateGeneration   uint64
+	state             RecoveryOperationState
+	attention         AttentionReason
+	busy              bool
+	items             []RecoveryItem
 }
 
 func (s RecoverySummary) Valid() bool                                       { return s.valid }
 func (s RecoverySummary) OperationID() receivecontract.OperationID          { return s.operationID }
 func (s RecoverySummary) ReceiveIntentDigest() transfer.ReceiveIntentDigest { return s.intentDigest }
-func (s RecoverySummary) StateGeneration() uint64                           { return s.stateGeneration }
-func (s RecoverySummary) State() RecoveryOperationState                     { return s.state }
-func (s RecoverySummary) NeedsAttentionReason() AttentionReason             { return s.attention }
-func (s RecoverySummary) Busy() bool                                        { return s.busy }
-func (s RecoverySummary) Items() []RecoveryItem                             { return slices.Clone(s.items) }
+func (s RecoverySummary) ShareInstance() catalog.ShareInstance              { return s.shareInstance }
+func (s RecoverySummary) DestinationName() string                           { return s.destinationName }
+func (s RecoverySummary) PhysicalName() string                              { return s.physicalName }
+func (s RecoverySummary) EntryKind() RecoveryEntryKind                      { return s.entryKind }
+func (s RecoverySummary) SelectionRules() (transfer.SelectionRules, bool) {
+	if s.selection == nil {
+		return transfer.SelectionRules{}, false
+	}
+	return *s.selection, true
+}
+func (s RecoverySummary) PublishedFiles() uint64                { return s.publishedFiles }
+func (s RecoverySummary) PublishedBytes() uint64                { return s.publishedBytes }
+func (s RecoverySummary) PartialFiles() uint64                  { return s.partialFiles }
+func (s RecoverySummary) StagedBytes() uint64                   { return s.stagedBytes }
+func (s RecoverySummary) PartialTotalBytes() uint64             { return s.partialTotalBytes }
+func (s RecoverySummary) StateGeneration() uint64               { return s.stateGeneration }
+func (s RecoverySummary) State() RecoveryOperationState         { return s.state }
+func (s RecoverySummary) NeedsAttentionReason() AttentionReason { return s.attention }
+func (s RecoverySummary) Busy() bool                            { return s.busy }
+func (s RecoverySummary) Items() []RecoveryItem                 { return slices.Clone(s.items) }
 
 type RecoveryInventory struct {
 	status         RecoveryListStatus
@@ -192,7 +226,7 @@ func inspectOperationDir(opID receivecontract.OperationID, opDir *Dir) (Recovery
 			return RecoverySummary{}, false
 		}
 		if errors.Is(lockErr, ErrNamespaceLockBusy) {
-			return RecoverySummary{
+			summary := RecoverySummary{
 				valid:           true,
 				operationID:     opID,
 				intentDigest:    header.Intent.Digest(),
@@ -200,16 +234,20 @@ func inspectOperationDir(opID receivecontract.OperationID, opDir *Dir) (Recovery
 				state:           RecoveryOperationIncomplete,
 				attention:       AttentionNone,
 				busy:            true,
-			}, true
+			}
+			populateSummaryIntent(&summary, header.Intent)
+			return summary, true
 		}
-		return RecoverySummary{
+		summary := RecoverySummary{
 			valid:           true,
 			operationID:     opID,
 			intentDigest:    header.Intent.Digest(),
 			stateGeneration: initialStateGeneration,
 			state:           RecoveryOperationNeedsAttention,
 			attention:       AttentionLease,
-		}, true
+		}
+		populateSummaryIntent(&summary, header.Intent)
+		return summary, true
 	}
 	if lock != nil {
 		_ = lock.Close()
@@ -247,14 +285,16 @@ func inspectOperationDir(opID receivecontract.OperationID, opDir *Dir) (Recovery
 		if attention != AttentionNone && attention != AttentionCleanup {
 			attention = AttentionCleanup
 		}
-		return RecoverySummary{
+		summary := RecoverySummary{
 			valid:           true,
 			operationID:     opID,
 			intentDigest:    meta.Intent.Digest(),
 			stateGeneration: meta.StateGen,
 			state:           RecoveryOperationCleanupPending,
 			attention:       attention,
-		}, true
+		}
+		populateSummaryIntent(&summary, meta.Intent)
+		return summary, true
 	}
 
 	items, hasResumable := projectJournalRecoveryItems(state)
@@ -276,7 +316,7 @@ func inspectOperationDir(opID receivecontract.OperationID, opDir *Dir) (Recovery
 		}
 	}
 
-	return RecoverySummary{
+	summary := RecoverySummary{
 		valid:           true,
 		operationID:     opID,
 		intentDigest:    meta.Intent.Digest(),
@@ -284,7 +324,58 @@ func inspectOperationDir(opID receivecontract.OperationID, opDir *Dir) (Recovery
 		state:           opState,
 		attention:       attention,
 		items:           items,
-	}, true
+	}
+	populateSummaryIntent(&summary, meta.Intent)
+	populateSummaryProgress(&summary, state)
+	return summary, true
+}
+
+func populateSummaryIntent(summary *RecoverySummary, intent transfer.ReceiveIntent) {
+	if intent.IsZero() {
+		return
+	}
+	summary.shareInstance = intent.ShareInstance()
+	rules := intent.SelectionRules()
+	if rules.HasSelection() {
+		summary.selection = &rules
+	}
+	if res, ok := intent.MaterializationPlan().DestinationReservation(); ok && !res.IsZero() {
+		summary.destinationName = res.LogicalReservedName()
+		summary.physicalName = res.PhysicalName()
+		switch res.EntryKind() {
+		case receivecontract.ContainerEntrySingleFile:
+			summary.entryKind = RecoveryEntryKindSingleFile
+		case receivecontract.ContainerEntryResultRoot:
+			summary.entryKind = RecoveryEntryKindResultRoot
+		}
+	}
+}
+
+func populateSummaryProgress(summary *RecoverySummary, state journalState) {
+	summary.publishedFiles = uint64(len(state.delivered))
+	for _, entry := range state.delivered {
+		summary.publishedBytes = saturatingAddUint64(summary.publishedBytes, entry.ExactSize)
+	}
+	summary.partialFiles = uint64(len(state.partials) + len(state.publishing))
+	for _, entry := range state.partials {
+		summary.partialTotalBytes = saturatingAddUint64(summary.partialTotalBytes, entry.ExactSize)
+		for _, r := range entry.Ranges {
+			if r.End > r.Offset {
+				summary.stagedBytes = saturatingAddUint64(summary.stagedBytes, r.Length())
+			}
+		}
+	}
+	for _, entry := range state.publishing {
+		summary.partialTotalBytes = saturatingAddUint64(summary.partialTotalBytes, entry.ExactSize)
+		summary.stagedBytes = saturatingAddUint64(summary.stagedBytes, entry.ExactSize)
+	}
+}
+
+func saturatingAddUint64(left, right uint64) uint64 {
+	if right > ^uint64(0)-left {
+		return ^uint64(0)
+	}
+	return left + right
 }
 
 func projectJournalRecoveryItems(state journalState) ([]RecoveryItem, bool) {
