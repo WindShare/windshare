@@ -126,8 +126,8 @@ func TestAddressSelectionNormalizesMappedIPv4AndIgnoresInvalidRouteIndex(t *test
 }
 
 func TestAddressSelectionDeprioritizesUnroutedVPNWithoutDroppingIt(t *testing.T) {
-	// Mirrors macOS / source_other.go where OS routes are unavailable and utun*
-	// interfaces are classified as "vpn" via FlagPointToPoint.
+	// Mirrors unsupported platforms (source_other.go) where OS routes are
+	// unavailable and point-to-point tunnel interfaces are classified as "vpn".
 	inputs := []networkstate.Address{
 		{InterfaceIndex: 4, Class: "vpn", IP: netip.MustParseAddr("100.80.102.46")},
 		{InterfaceIndex: 4, Class: "vpn", IP: netip.MustParseAddr("fd7a:115c:a1e0::1")},
