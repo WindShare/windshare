@@ -124,12 +124,12 @@ func (r *jobRun) commitTransferredFile(
 	cancel()
 	if settlementErr != nil {
 		r.settlementFailure = fault.Merge(r.settlementFailure, settlementErr)
-		r.releaseRevision(ctx, plan, opened.Handle)
 		r.recordFileFailure(FileJobFailure{
 			FileID: plan.file, Path: plan.failurePath(), Stage: FailureFileOutput,
 			Cause: settlementErr, Settlement: settlement, SettlementFailure: settlementErr,
 		})
 		r.traceFileSettlement(plan, settlement, settlementErr)
+		r.releaseRevision(ctx, plan, opened.Handle)
 		// Commit is the transaction's terminal publication operation. Once its
 		// settlement cannot be proven, no sibling or directory finalization may
 		// advance the same job namespace before PauseTree takes ownership.
@@ -167,13 +167,13 @@ func (r *jobRun) rejectCommitSettlement(
 	settlement FileSettlement,
 ) error {
 	contractFailure := outputContractFault(nil)
-	r.releaseRevision(ctx, plan, opened.Handle)
 	r.settlementFailure = fault.Merge(r.settlementFailure, contractFailure)
 	r.recordFileFailure(FileJobFailure{
 		FileID: plan.file, Path: plan.failurePath(), Stage: FailureFileOutput, Cause: contractFailure,
 		Settlement: settlement, SettlementFailure: contractFailure,
 	})
 	r.traceFileSettlement(plan, settlement, contractFailure)
+	r.releaseRevision(ctx, plan, opened.Handle)
 	return contractFailure
 }
 
@@ -540,7 +540,7 @@ func (r *jobRun) skipDeliveredFile(ctx context.Context, plan plannedFile) (bool,
 		err = outputContractFault(ErrOutputContract)
 	}
 	if err != nil {
-		return true, r.rejectFileAdmission(plan, nil, FailureFileOutput, err)
+		return true, r.rejectFileAdmission(ctx, plan, RevisionHandle{}, nil, FailureFileOutput, err)
 	}
 	if !found {
 		return false, nil

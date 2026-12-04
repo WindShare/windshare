@@ -17,7 +17,7 @@ func (r *jobRun) transferPlannedFile(ctx context.Context, plan plannedFile) erro
 	var retry *fileRevisionRetry
 	for {
 		if err != nil {
-			return r.rejectFileAdmission(plan, retry, stage, err)
+			return r.rejectFileAdmission(ctx, plan, opened.Handle, retry, stage, err)
 		}
 		retry, err = r.transferFileAttempt(ctx, plan, opened, retry)
 		if retry == nil {
@@ -32,13 +32,12 @@ func (r *jobRun) openReadmittedRevision(
 ) (OpenedRevision, FailureStage, error) {
 	opened, stage, err := r.openSelectedRevision(ctx, plan)
 	if err != nil {
-		return OpenedRevision{}, stage, err
+		return opened, stage, err
 	}
 	reopened := content.NewRevisionReopenedError(retry.reopened.Previous(), opened.Descriptor)
 	retry.reopened = reopened
 	if !reopened.Comparison().AllowsReuse() {
-		r.releaseRevision(ctx, plan, opened.Handle)
-		return OpenedRevision{}, FailureRevisionOpen, normalizeSourceBoundary(ctx, reopened)
+		return OpenedRevision{Handle: opened.Handle}, FailureRevisionOpen, normalizeSourceBoundary(ctx, reopened)
 	}
 	return opened, 0, nil
 }
@@ -57,9 +56,7 @@ func (r *jobRun) transferFileAttempt(
 	start, err := r.output.BeginFile(ctx, file)
 	err = normalizeOutputBoundary(ctx, err)
 	if err != nil {
-		err = r.rejectFileAdmission(plan, retry, FailureFileOutput, err)
-		r.releaseRevision(ctx, plan, opened.Handle)
-		return nil, err
+		return nil, r.rejectFileAdmission(ctx, plan, opened.Handle, retry, FailureFileOutput, err)
 	}
 	if settlement, immediate := start.ImmediateSettlement(); immediate {
 		return nil, r.admitImmediateSettlement(ctx, plan, opened, target, settlement, retry)
@@ -163,10 +160,10 @@ func (r *jobRun) rejectUnstartedFile(
 	opened OpenedRevision,
 	cause error,
 ) error {
-	r.releaseRevision(ctx, plan, opened.Handle)
 	r.recordFileFailure(FileJobFailure{
 		FileID: plan.file, Path: plan.failurePath(), Stage: FailureFileOutput, Cause: cause,
 	})
+	r.releaseRevision(ctx, plan, opened.Handle)
 	return cause
 }
 
@@ -177,13 +174,13 @@ func (r *jobRun) rejectImmediateSettlement(
 	settlement FileSettlement,
 	cause error,
 ) error {
-	r.releaseRevision(ctx, plan, opened.Handle)
 	r.settlementFailure = fault.Merge(r.settlementFailure, cause)
 	r.recordFileFailure(FileJobFailure{
 		FileID: plan.file, Path: plan.failurePath(), Stage: FailureFileOutput, Cause: cause,
 		Settlement: settlement, SettlementFailure: cause,
 	})
 	r.traceFileSettlement(plan, settlement, cause)
+	r.releaseRevision(ctx, plan, opened.Handle)
 	return cause
 }
 
@@ -324,7 +321,9 @@ func (r *jobRun) settleReopenedRevision(
 	return nil, nil
 }
 
-func (r *jobRun) rejectFileAdmission(plan plannedFile, retry *fileRevisionRetry, stage FailureStage, err error) error {
+func (r *jobRun) rejectFileAdmission(
+	ctx context.Context, plan plannedFile, lease RevisionHandle, retry *fileRevisionRetry, stage FailureStage, err error,
+) error {
 	policy := lifecyclePolicyFor(err)
 	stopsJob := policy.jobTerminal() || policy.outputRequiresJobPause(r.output.Capabilities())
 	failure := FileJobFailure{FileID: plan.file, Path: plan.failurePath(), Stage: stage, Cause: err}
@@ -347,6 +346,9 @@ func (r *jobRun) rejectFileAdmission(plan plannedFile, retry *fileRevisionRetry,
 	if retry != nil {
 		r.traceFileRevisionRetry(plan, retry.reopened, "admission-failed", retry.progress.persistedBytes, 0, retry.started)
 		r.traceFileSettlement(plan, retry.settlement, nil)
+	}
+	if !lease.IsZero() {
+		r.releaseRevision(ctx, plan, lease)
 	}
 	if stopsJob {
 		return err

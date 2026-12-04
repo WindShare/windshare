@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -53,6 +54,7 @@ func TestTransferJobUnadmittedFileOutcomesAndTraceOrder(t *testing.T) {
 	tests := []struct {
 		name                string
 		openErr             error
+		openSizeMismatch    bool
 		beginErr            error
 		lookupErr           error
 		noIsolation         bool
@@ -68,6 +70,13 @@ func TestTransferJobUnadmittedFileOutcomesAndTraceOrder(t *testing.T) {
 			openErr:        sourceChangedFailure(errors.New("stale")),
 			wantOutcome:    DirectTreeOutcomePartial,
 			wantDownloaded: 1, wantFailed: 1, wantListed: 1,
+		},
+		{
+			name:             "open revision identity mismatch counts as failed before cleanup trace",
+			openSizeMismatch: true,
+			wantOutcome:      DirectTreeOutcomePartial,
+			wantDownloaded:   1, wantFailed: 1, wantListed: 1,
+			expectCleanupAfter: true,
 		},
 		{
 			name:           "open revision invalidated counts as failed without file_admitted trace",
@@ -162,7 +171,11 @@ func TestTransferJobUnadmittedFileOutcomesAndTraceOrder(t *testing.T) {
 			if test.openErr != nil {
 				revisions.failures[target] = test.openErr
 			} else {
-				targetOpen, openErr := NewOpenedRevision(transferID[RevisionHandle](seed+3), jobDescriptor(t, share, target, seed+4, chunk))
+				openedSize := chunk
+				if test.openSizeMismatch {
+					openedSize = 2 * chunk
+				}
+				targetOpen, openErr := NewOpenedRevision(transferID[RevisionHandle](seed+3), jobDescriptor(t, share, target, seed+4, openedSize))
 				if openErr != nil {
 					t.Fatal(openErr)
 				}
@@ -364,8 +377,11 @@ func TestTransferJobReadmissionFailureTracePreservesAdmissionBoundary(t *testing
 	for _, tc := range []struct {
 		name               string
 		failOpenOnSecond   bool
+		mismatchSizeSecond bool
+		mismatchMetaSecond bool
 		failBeginOnSecond  bool
 		wantFailedAdmitted int
+		expectCleanupAfter bool
 	}{
 		{
 			name:               "reopen open failure does not emit bogus file_admitted",
@@ -373,9 +389,22 @@ func TestTransferJobReadmissionFailureTracePreservesAdmissionBoundary(t *testing
 			wantFailedAdmitted: 0,
 		},
 		{
+			name:               "reopen revision identity mismatch settles paused before cleanup",
+			mismatchSizeSecond: true,
+			wantFailedAdmitted: 0,
+			expectCleanupAfter: true,
+		},
+		{
+			name:               "reopen comparison mismatch settles paused before cleanup",
+			mismatchMetaSecond: true,
+			wantFailedAdmitted: 0,
+			expectCleanupAfter: true,
+		},
+		{
 			name:               "reopen begin failure emits failed file_admitted before cleanup",
 			failBeginOnSecond:  true,
 			wantFailedAdmitted: 1,
+			expectCleanupAfter: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -383,8 +412,19 @@ func TestTransferJobReadmissionFailureTracePreservesAdmissionBoundary(t *testing
 			root := transferID[catalog.DirectoryID](0xf2)
 			file := transferID[catalog.FileID](0xf3)
 			descriptors := metadataRevisionDescriptors(t, share, file, size, 31, 32)
+			openSequence := slices.Clone(descriptors)
+			if tc.mismatchSizeSecond {
+				openSequence[1] = jobDescriptor(t, share, file, 33, size+window)
+			}
+			if tc.mismatchMetaSecond {
+				otherMeta, metaErr := content.SourceMetadataFromBytes(slices.Repeat([]byte{0x8b}, 32))
+				if metaErr != nil {
+					t.Fatal(metaErr)
+				}
+				openSequence[1] = content.BindRevisionMetadata(jobDescriptor(t, share, file, 34, size), otherMeta)
+			}
 			baseRevisions := newSequencedRevisionClient(map[catalog.FileID][]content.FileRevisionDescriptor{
-				file: descriptors,
+				file: openSequence,
 			})
 			var revisions RevisionClient = baseRevisions
 			if tc.failOpenOnSecond {
@@ -436,7 +476,7 @@ func TestTransferJobReadmissionFailureTracePreservesAdmissionBoundary(t *testing
 				t.Fatalf("result=%+v, want paused settlement", result)
 			}
 			failedAdmitted := 0
-			settledIdx, lastCleanupIdx := -1, -1
+			admissionFailedIdx, settledIdx, lastCleanupIdx := -1, -1, -1
 			var settledPaused, cleanupPaused uint64
 			for i, rec := range drainTestDiagnostics(stream) {
 				payload := rec.Payload()
@@ -449,6 +489,13 @@ func TestTransferJobReadmissionFailureTracePreservesAdmissionBoundary(t *testing
 							t.Fatalf("failed file_admitted had stale paused_files=%d", tracedOutcomes.Get("paused_files").Uint())
 						}
 					}
+				case TransferFileRevisionReadmission.DiagnosticName():
+					if payload.Get("revision_readmission").Get("decision").Text() == "admission-failed" {
+						admissionFailedIdx = i
+						if tracedOutcomes.Get("paused_files").Uint() != 1 {
+							t.Fatalf("admission-failed trace had stale paused_files=%d", tracedOutcomes.Get("paused_files").Uint())
+						}
+					}
 				case TransferFileSettled.DiagnosticName():
 					settledIdx = i
 					settledPaused = tracedOutcomes.Get("paused_files").Uint()
@@ -457,13 +504,71 @@ func TestTransferJobReadmissionFailureTracePreservesAdmissionBoundary(t *testing
 					cleanupPaused = tracedOutcomes.Get("paused_files").Uint()
 				}
 			}
-			if failedAdmitted != tc.wantFailedAdmitted || settledIdx < 0 || settledPaused != 1 {
-				t.Fatalf("failedAdmitted=%d (want %d) settledIdx=%d settledPaused=%d",
-					failedAdmitted, tc.wantFailedAdmitted, settledIdx, settledPaused)
+			if failedAdmitted != tc.wantFailedAdmitted || admissionFailedIdx < 0 ||
+				settledIdx <= admissionFailedIdx || settledPaused != 1 {
+				t.Fatalf("failedAdmitted=%d (want %d) admissionFailedIdx=%d settledIdx=%d settledPaused=%d",
+					failedAdmitted, tc.wantFailedAdmitted, admissionFailedIdx, settledIdx, settledPaused)
 			}
-			if tc.failBeginOnSecond && (lastCleanupIdx <= settledIdx || cleanupPaused != 1) {
-				t.Fatalf("reopen begin cleanup order mismatch: settledIdx=%d lastCleanupIdx=%d cleanupPaused=%d",
+			if tc.expectCleanupAfter && (lastCleanupIdx <= settledIdx || cleanupPaused != 1) {
+				t.Fatalf("reopen cleanup order mismatch: settledIdx=%d lastCleanupIdx=%d cleanupPaused=%d",
 					settledIdx, lastCleanupIdx, cleanupPaused)
+			}
+		})
+	}
+}
+
+func TestTransferJobSettlementFailureOrdersSettledBeforeRevisionCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*jobOutput)
+	}{
+		{
+			name: "commit error traces file_settled before revision cleanup",
+			configure: func(output *jobOutput) {
+				output.transactionScript.commitErr = outputFailure(fault.ScopeOutputPause, fault.OutputStateIO, errors.New("commit failed"))
+			},
+		},
+		{
+			name: "invalid commit settlement traces file_settled before revision cleanup",
+			configure: func(output *jobOutput) {
+				invalid := FileSettlement{}
+				output.transactionScript.commitResult = &invalid
+			},
+		},
+		{
+			name: "invalid immediate start traces file_settled before revision cleanup",
+			configure: func(output *jobOutput) {
+				output.nilTransaction = true
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			share := transferID[catalog.ShareInstance](0xc1)
+			output := newJobOutput(share)
+			tc.configure(output)
+			revisions := &jobRevisionClient{}
+			stream := newTestDiagnosticsStream(t)
+			job, _ := branchJob(t, output, revisions, scriptedRangeReader{})
+			job.diagnostics = stream.Sink()
+			result := job.Run(context.Background())
+			if result.Outcome != DirectTreeOutcomePaused || result.SettlementFailure == nil || len(revisions.released) != 1 {
+				t.Fatalf("result=%+v released=%v", result, revisions.released)
+			}
+			settledIdx, cleanupIdx := -1, -1
+			var settledFailed bool
+			for i, rec := range drainTestDiagnostics(stream) {
+				payload := rec.Payload()
+				switch payload.Get("stage").Text() {
+				case TransferFileSettled.DiagnosticName():
+					settledIdx = i
+					settledFailed = payload.Get("failed").Bool()
+				case TransferRevisionCleanupSettled.DiagnosticName():
+					cleanupIdx = i
+				}
+			}
+			if settledIdx < 0 || !settledFailed || cleanupIdx <= settledIdx {
+				t.Fatalf("settledIdx=%d settledFailed=%t cleanupIdx=%d, want failed file_settled before revision_cleanup_settled",
+					settledIdx, settledFailed, cleanupIdx)
 			}
 		})
 	}
