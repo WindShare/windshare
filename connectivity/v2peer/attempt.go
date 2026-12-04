@@ -186,9 +186,10 @@ func (attempt *peerAttempt) cancelOperation(
 	ctx context.Context,
 	reason sendersession.PeerCancelReason,
 ) error {
-	if reason == sendersession.PeerCancelAdmitted && !attempt.admissionStarted() {
+	if reason == sendersession.PeerCancelAdmitted && !attempt.authenticatedSettlementBegan() {
 		// A legitimate receiver cannot observe LaneAccept before the sender
-		// begins admission; treat an earlier admitted-cancel as a normal abort.
+		// authenticates LaneHello and begins settlement; treat an earlier
+		// admitted-cancel as a normal abort.
 		reason = sendersession.PeerCancelAborted
 	}
 	if reason != sendersession.PeerCancelAdmitted {
@@ -611,7 +612,7 @@ func (execution *attemptExecution) cancelOperation(event attemptEvent) (bool, er
 	if event.completed != nil {
 		close(event.completed)
 	}
-	if event.cancelReason == sendersession.PeerCancelAdmitted && execution.attempt.admissionStarted() {
+	if event.cancelReason == sendersession.PeerCancelAdmitted && execution.attempt.authenticatedSettlementBegan() {
 		// Receiver retired peer_offer after observing LaneAccept. Keep the
 		// in-flight or installed lane intact without aborting admission.
 		execution.attempt.signalingRetired.Store(true)

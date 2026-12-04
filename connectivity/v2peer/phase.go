@@ -169,6 +169,7 @@ type peerPhaseLifecycle struct {
 	negotiationBudget time.Duration
 	admissionBudget   time.Duration
 	state             peerPhaseState
+	settlementBegan   bool
 	generation        uint64
 	deadline          *peerPhaseDeadline
 	resourceDeadline  *peerPhaseDeadline
@@ -289,6 +290,7 @@ func (lifecycle *peerPhaseLifecycle) beginAuthenticatedSettlement() bool {
 		return false
 	}
 	lifecycle.state = peerPhaseAdmissionSettling
+	lifecycle.settlementBegan = true
 	return true
 }
 
@@ -437,6 +439,19 @@ func (lifecycle *peerPhaseLifecycle) admitted() bool {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	return lifecycle.state == peerPhaseAdmitted
+}
+
+// authenticatedSettlementBegan is monotonic once BeginAuthenticatedSettlement
+// succeeds: a legitimate receiver can only observe LaneAccept after this gate,
+// and keeping it true through post-settlement failure avoids misclassifying a
+// raced PeerCancelAdmitted as an abort.
+func (lifecycle *peerPhaseLifecycle) authenticatedSettlementBegan() bool {
+	if lifecycle == nil {
+		return false
+	}
+	lifecycle.mu.Lock()
+	defer lifecycle.mu.Unlock()
+	return lifecycle.settlementBegan
 }
 
 // expiredNegotiationPhase reports the active negotiation stage whose deadline
