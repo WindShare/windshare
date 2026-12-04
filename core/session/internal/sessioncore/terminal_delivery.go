@@ -7,6 +7,7 @@ import (
 
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/internal/lanewriter"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -75,11 +76,11 @@ func (outbound *Responses) sendTerminalMessage(
 	}
 	type pendingTerminal struct {
 		lane session.LaneIdentity
-		send *terminalSend
+		send *lanewriter.TerminalSend
 	}
 	type settledTerminal struct {
 		lane   session.LaneIdentity
-		result terminalSendResult
+		result lanewriter.TerminalSendResult
 	}
 	pending := make([]pendingTerminal, 0, len(lanes))
 	var combined error
@@ -121,24 +122,24 @@ func (outbound *Responses) sendTerminalMessage(
 		outbound.observeTerminal(TerminalSendObservation{
 			ProtocolSessionID:    outbound.runtime.sessionID,
 			Lane:                 item.lane,
-			Settled:              result.settled,
+			Settled:              result.Settled,
 			Outcome:              outcome,
-			TransportDisposition: result.disposition,
+			TransportDisposition: result.Disposition,
 			NaturallyRetired:     naturallyRetired,
 		})
 		if naturallyRetired {
 			continue
 		}
-		if result.err == nil && outcome == sessionobs.SenderTerminalSendOutcomeDelivered {
+		if result.Err == nil && outcome == sessionobs.SenderTerminalSendOutcomeDelivered {
 			delivered = true
 		}
-		if result.err != nil &&
+		if result.Err != nil &&
 			(outcome == sessionobs.SenderTerminalSendOutcomeDelivered ||
 				(outcome == sessionobs.SenderTerminalSendOutcomeDropped &&
-					!isNaturalTerminalDropError(result.err))) {
-			hardAdmissionError = errors.Join(hardAdmissionError, result.err)
+					!isNaturalTerminalDropError(result.Err))) {
+			hardAdmissionError = errors.Join(hardAdmissionError, result.Err)
 		}
-		combined = errors.Join(combined, result.err)
+		combined = errors.Join(combined, result.Err)
 	}
 	if delivered {
 		return errors.Join(callerContext.Err(), hardAdmissionError)
@@ -146,36 +147,36 @@ func (outbound *Responses) sendTerminalMessage(
 	return errors.Join(combined, callerContext.Err())
 }
 
-func terminalOutcome(result terminalSendResult) sessionobs.SenderTerminalSendOutcome {
-	if !result.settled {
+func terminalOutcome(result lanewriter.TerminalSendResult) sessionobs.SenderTerminalSendOutcome {
+	if !result.Settled {
 		return sessionobs.SenderTerminalSendOutcomeUnknown
 	}
-	if result.err == nil {
+	if result.Err == nil {
 		return sessionobs.SenderTerminalSendOutcomeDelivered
 	}
-	if protocolsession.IsNotSent(result.err) || result.disposition != framechannel.SendAccepted {
+	if protocolsession.IsNotSent(result.Err) || result.Disposition != framechannel.SendAccepted {
 		return sessionobs.SenderTerminalSendOutcomeDropped
 	}
 	return sessionobs.SenderTerminalSendOutcomeUnknown
 }
 
 func terminalResultNaturallyRetired(
-	result terminalSendResult,
+	result lanewriter.TerminalSendResult,
 	outcome sessionobs.SenderTerminalSendOutcome,
 	noUsableReplacement bool,
 ) bool {
-	if result.disposition == framechannel.SendRetired {
+	if result.Disposition == framechannel.SendRetired {
 		return true
 	}
-	if !noUsableReplacement || !result.settled ||
-		outcome != sessionobs.SenderTerminalSendOutcomeDropped || result.err == nil {
+	if !noUsableReplacement || !result.Settled ||
+		outcome != sessionobs.SenderTerminalSendOutcomeDropped || result.Err == nil {
 		return false
 	}
-	switch result.disposition {
+	switch result.Disposition {
 	case 0:
-		return isNaturalTerminalDropError(result.err)
+		return isNaturalTerminalDropError(result.Err)
 	case framechannel.SendRejected:
-		return errorTreeContainsOnly(result.err, context.Canceled, protocolsession.ErrNotSent)
+		return errorTreeContainsOnly(result.Err, context.Canceled, protocolsession.ErrNotSent)
 	default:
 		return false
 	}

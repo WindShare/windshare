@@ -528,8 +528,8 @@ func TestTerminalFanoutQueuedResponsePreservesLifetimeAcrossSiblingRetirement(t 
 			}
 
 			close(laneAChannel.precedingRelease)
-			if res := terminalSend.Await(context.Background()); res.err != nil {
-				t.Fatalf("laneA terminal delivery failed: %v", res.err)
+			if res := terminalSend.Await(context.Background()); res.Err != nil {
+				t.Fatalf("laneA terminal delivery failed: %v", res.Err)
 			}
 			if laneAChannel.delivered.Load() != 1 {
 				t.Fatalf("laneA terminal deliveries = %d, want 1", laneAChannel.delivered.Load())
@@ -653,8 +653,8 @@ func TestTerminalFanoutProtectsDeliveringLaneFromReplacementRetirement(t *testin
 			}
 
 			close(deliveringChannel.terminalRelease)
-			if res := terminalSend.Await(context.Background()); res.err != nil {
-				t.Fatalf("delivering lane terminal send failed: %v", res.err)
+			if res := terminalSend.Await(context.Background()); res.Err != nil {
+				t.Fatalf("delivering lane terminal send failed: %v", res.Err)
 			}
 			if deliveringChannel.delivered.Load() != 1 {
 				t.Fatalf("delivering terminal count = %d, want 1", deliveringChannel.delivered.Load())

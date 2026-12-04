@@ -19,6 +19,13 @@ func TestSessionDependenciesFollowOwnership(t *testing.T) {
 		{session + "/sendersession", session + "/internal/sessioncore", false},
 		{session + "/receiversession", coreImportPath + "/transfer", false},
 		{session + "/internal/sessioncore", session + "/protocolsession", false},
+		{session + "/internal/sessioncore", session + "/internal/lanewriter", false},
+		{session + "/internal/lanewriter", session + "/internal/sessioncore", true},
+		{session + "/internal/lanewriter", session + "/receiversession", true},
+		{session + "/internal/lanewriter", "crypto/ed25519", true},
+		{session + "/internal/lanewriter", session + "/protocolsession", false},
+		{session + "/observation", session + "/internal/lanewriter", true},
+		{session, session + "/internal/lanewriter", true},
 	} {
 		t.Run(test.from+" to "+test.to, func(t *testing.T) {
 			if found := sessionDependencyViolations(productionScope, test.from, []string{test.to}); (len(found) > 0) != test.forbidden {

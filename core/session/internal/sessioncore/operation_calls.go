@@ -8,6 +8,7 @@ import (
 	"github.com/windshare/windshare/core/observationstream"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/contentflow"
+	"github.com/windshare/windshare/core/session/internal/lanewriter"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/session/requestlane"
@@ -346,7 +347,7 @@ func (call *Call) setRequestReplay(request protocolsession.Message) {
 	call.stateMu.Unlock()
 }
 
-func (call *Call) queueRequestReplay(writer *laneWriter) error {
+func (call *Call) queueRequestReplay(writer *lanewriter.Writer) error {
 	call.stateMu.Lock()
 	defer call.stateMu.Unlock()
 	if call.closed {

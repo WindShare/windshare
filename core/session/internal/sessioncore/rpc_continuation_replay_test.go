@@ -13,6 +13,7 @@ import (
 
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/internal/lanewriter"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
@@ -65,7 +66,7 @@ func TestRPCContinuationRetriesStaleDrainedPreadmissionDropAcrossLane(t *testing
 func TestRPCContinuationRetriesClaimedPretransportFailureAcrossLane(t *testing.T) {
 	fixture := newContinuationReplayFixture(t, 104)
 	pretransportErr := errors.New("candidate seal failed")
-	failingWriter, err := newLaneWriter(
+	failingWriter, err := lanewriter.New(
 		fixture.preferred.channel,
 		continuationFailingSealer{err: pretransportErr},
 	)
@@ -283,7 +284,7 @@ func TestRPCContinuationQueuedCancelPreservesNotSentAndSingleChildLeaf(t *testin
 		defer releaseOnce.Do(func() { close(releaseSend) })
 
 		// Park the preferred writer on an unrelated in-flight request so the
-		// continuation queues in laneWriter without blocking on acquireCandidateSend.
+		// continuation queues in lanewriter.Writer without blocking on acquireCandidateSend.
 		parkCall, parkMsg, err := fixture.rpc.PrepareCall(context.Background(), protocolsession.MessageListChildren, []byte{0xa1, 0x00, 0x01})
 		if err != nil {
 			t.Fatal(err)
@@ -428,10 +429,10 @@ func newContinuationReplayFixtureWithOptions(
 
 func (fixture *continuationReplayFixture) replacePreferredWriter(
 	t *testing.T,
-	sealer envelopeSealer,
+	sealer lanewriter.EnvelopeSealer,
 ) {
 	t.Helper()
-	writer, err := newLaneWriter(fixture.preferred.channel, sealer)
+	writer, err := lanewriter.New(fixture.preferred.channel, sealer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -562,7 +563,7 @@ func (ctx *continuationAwaitBarrier) Done() <-chan struct{} {
 	return ctx.Context.Done()
 }
 
-func stopWriterBeforeAdmission(t *testing.T, writer *laneWriter) {
+func stopWriterBeforeAdmission(t *testing.T, writer *lanewriter.Writer) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -598,7 +599,7 @@ func TestRPCContinuationMixedNotSentThenUncertainClearsNotSentEvidence(t *testin
 		FrameChannel: fixture.preferred.channel,
 		err:          framechannel.RejectSend(pretransportErr),
 	}
-	preferredWriter, err := newLaneWriter(preferredCh, fixture.runtime.lanes.active[fixture.preferred.identity.ID].sealer)
+	preferredWriter, err := lanewriter.New(preferredCh, fixture.runtime.lanes.active[fixture.preferred.identity.ID].sealer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +610,7 @@ func TestRPCContinuationMixedNotSentThenUncertainClearsNotSentEvidence(t *testin
 		succeedFirst: 1,
 		err:          uncertainErr,
 	}
-	replacementWriter, err := newLaneWriter(replacementCh, fixture.runtime.lanes.active[fixture.replacement.identity.ID].sealer)
+	replacementWriter, err := lanewriter.New(replacementCh, fixture.runtime.lanes.active[fixture.replacement.identity.ID].sealer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -688,7 +689,7 @@ func TestRPCContinuationCancelInFlightPreAcceptanceFailureReleasesPin(t *testing
 				preferredLane := fixture.runtime.lanes.active[fixture.preferred.identity.ID]
 				sealer := preferredLane.sealer
 				fixture.runtime.lanes.mu.Unlock()
-				writer, err := newLaneWriter(blockingCh, sealer)
+				writer, err := lanewriter.New(blockingCh, sealer)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -888,7 +889,7 @@ func TestRPCCancelOnReplacementLaneDoesNotReplayCancelledRequest(t *testing.T) {
 	})
 }
 
-func startContinuationReplayWriter(t *testing.T, writer *laneWriter) {
+func startContinuationReplayWriter(t *testing.T, writer *lanewriter.Writer) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

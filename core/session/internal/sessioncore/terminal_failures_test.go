@@ -3,11 +3,12 @@ package sessioncore
 import (
 	"context"
 	"errors"
-	"github.com/windshare/windshare/core/session"
-
-	"github.com/windshare/windshare/core/session/protocolsession"
 	"testing"
 	"time"
+
+	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/internal/lanewriter"
+	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
 type failingTerminalSealer struct{ err error }
@@ -46,7 +47,7 @@ func TestDeliveredTerminalPreservesCallerAndHardAdmissionFailures(t *testing.T) 
 		outbound := &Responses{runtime: sender}
 		failedChannel := newMemoryChannel(t)
 		sealErr := errors.New("terminal seal failed")
-		failedWriter, err := newLaneWriter(
+		failedWriter, err := lanewriter.New(
 			failedChannel,
 			failingTerminalSealer{err: sealErr},
 		)
