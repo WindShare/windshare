@@ -11,12 +11,20 @@ import (
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
+// ReceiverLaneSession supplies both negotiation-time lane admission and
+// post-admission lane ownership so direct paths always supervise admitted
+// lanes through the session rather than negotiation attempt lifetimes.
+type ReceiverLaneSession interface {
+	v2peer.ReceiverLaneSession
+	ContentLaneOwner
+}
+
 type ReceiverConfig struct {
 	Trace         diagnostics.Sink
 	Purpose       v2signal.ConnectionPurpose
 	Factory       *v2peer.ReceiverFactory
 	Signaling     v2peer.ReceiverSignaling
-	Lanes         v2peer.ReceiverLaneSession
+	Lanes         ReceiverLaneSession
 	Demand        Demand
 	StopAfterWave bool
 }
@@ -31,20 +39,20 @@ func receiverSessionID(lanes v2peer.ReceiverLaneSession) protocolsession.Protoco
 }
 
 func (owner *PeerSet) openDirect(ctx context.Context, receiver ReceiverConfig) (*Path, error) {
+	if receiver.Factory == nil || receiver.Lanes == nil {
+		return nil, ErrConfig
+	}
 	sessionID := receiverSessionID(receiver.Lanes)
 	var controls PeerPathControlSender
 	if session, ok := receiver.Lanes.(PeerPathControlSender); ok {
 		controls = session
 	}
 	pathConfig := PathConfig{Purpose: receiver.Purpose, SessionID: sessionID, Demand: receiver.Demand, StopAfterWave: receiver.StopAfterWave,
-		Native: receiver.Factory.NativeConnectivity(), Controls: controls,
+		Native: receiver.Factory.NativeConnectivity(), Controls: controls, Content: receiver.Lanes,
 		attemptBudget: receiver.Factory.AttemptBudget(nativepeer.PermitLifetime),
 		Start: func(ctx context.Context, binding v2signal.Binding) (Attempt, error) {
 			return receiver.Factory.StartBinding(ctx, receiver.Signaling, receiver.Lanes, binding)
 		},
-	}
-	if lanes, ok := receiver.Lanes.(ContentLaneOwner); ok {
-		pathConfig.Content = lanes
 	}
 	if receiver.Purpose == v2signal.ThroughputExploration {
 		pathConfig.Budget = NewBudget(owner.config.Clock.Now())

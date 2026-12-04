@@ -448,7 +448,7 @@ func (p *Path) superviseAdmittedLane(
 				return result
 			}
 		case <-laneDone:
-			return p.handleSupervisionLaneDone(attempt)
+			return Result{}
 		}
 	}
 }
@@ -460,25 +460,21 @@ func (p *Path) beginLaneSupervision(
 ) (<-chan struct{}, <-chan struct{}, Result, bool) {
 	p.deferred.settle(false, 0)
 	p.deferred = nil
-	var laneDone <-chan struct{}
-	if p.config.Content != nil {
-		done, usable := p.config.Content.UsableLaneDone(lane)
-		if !usable || signalled(done) {
-			// The lane retired before supervision began; executeStart's defer
-			// joins attempt.Close() and surfaces any raced session-terminal outcome.
-			return nil, nil, Result{}, false
-		}
-		laneDone = done
-	} else {
-		// Unit tests without a ContentLaneOwner use attempt.Done() as the
-		// synthetic lane liveness channel.
-		laneDone = attempt.Done()
-		attemptDone = nil
+	// Admitted negotiation attempts close Done() immediately; lane liveness
+	// must come exclusively from the session lane owner rather than Attempt.Done().
+	if p.config.Content == nil {
+		return nil, nil, Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrConfig}, false
+	}
+	laneDone, usable := p.config.Content.UsableLaneDone(lane)
+	if !usable || signalled(laneDone) {
+		// The lane retired before supervision began; executeStart's defer
+		// joins attempt.Close() and surfaces any raced session-terminal outcome.
+		return nil, nil, Result{}, false
 	}
 	p.mu.Lock()
 	p.lane = lane
 	p.laneDone = laneDone
-	if attemptDone == nil && p.config.Content != nil && p.current == attempt {
+	if attemptDone == nil && p.current == attempt {
 		p.current = nil
 	}
 	p.mu.Unlock()
@@ -513,13 +509,6 @@ func (p *Path) handleSupervisionAttemptDone(attempt Attempt) (Result, bool) {
 		return resultFromAttemptOutcome(outcome, p.ctx.Err() != nil), true
 	}
 	return Result{}, false
-}
-
-func (p *Path) handleSupervisionLaneDone(attempt Attempt) Result {
-	if p.config.Content == nil {
-		return resultFromAttemptOutcome(attempt.Outcome(), p.ctx.Err() != nil)
-	}
-	return Result{}
 }
 
 func isSessionTerminalOutcome(outcome v2peer.ReceiverAttemptOutcome) bool {

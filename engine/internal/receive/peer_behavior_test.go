@@ -117,6 +117,11 @@ func (fakeTestPeerLanes) AttachLane(ctx context.Context, _ protocolsession.LaneG
 	<-ctx.Done()
 	return receiversession.LaneAdmissionResult{}, ctx.Err()
 }
+func (fakeTestPeerLanes) LaneSet() *transferlanes.Set          { return nil }
+func (fakeTestPeerLanes) DetachLane(session.LaneIdentity) bool { return false }
+func (fakeTestPeerLanes) UsableLaneDone(session.LaneIdentity) (<-chan struct{}, bool) {
+	return nil, false
+}
 
 func stoppingRuntimePeerSetResult(t *testing.T, peerCloseErr error) peerset.Result {
 	t.Helper()

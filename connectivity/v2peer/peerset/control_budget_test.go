@@ -59,7 +59,7 @@ func TestExpiredPrewarmDormantOwnerTakesContentWithoutAnotherSpeculativeAttempt(
 	clock := newClock()
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	attempts := make(chan *fakeAttempt, 3)
-	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Content: newTestLaneOwner(), Start: func(context.Context, v2signal.Binding) (Attempt, error) {
 		a := newAttempt()
 		attempts <- a
 		return a, nil

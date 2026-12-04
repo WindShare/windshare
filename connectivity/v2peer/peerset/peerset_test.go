@@ -13,6 +13,7 @@ import (
 	"github.com/windshare/windshare/core/session/protocolsession"
 
 	"github.com/windshare/windshare/core/session"
+	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
 type testTimer struct {
@@ -80,11 +81,47 @@ func newAttempt() *fakeAttempt {
 func (a *fakeAttempt) Ready() <-chan struct{} { return a.ready }
 func (a *fakeAttempt) Done() <-chan struct{}  { return a.done }
 func (a *fakeAttempt) Lane() (session.LaneIdentity, bool) {
+	if !signalled(a.ready) {
+		return session.LaneIdentity{}, false
+	}
 	return session.LaneIdentity{ID: 2, Epoch: 1}, true
 }
 func (a *fakeAttempt) Outcome() v2peer.ReceiverAttemptOutcome { return v2peer.ReceiverAttemptOutcome{} }
 func (a *fakeAttempt) Err() error                             { return nil }
 func (a *fakeAttempt) Close() error                           { a.once.Do(func() { close(a.done) }); return nil }
+
+type testLaneOwner struct {
+	mu   sync.Mutex
+	done map[session.LaneIdentity]chan struct{}
+}
+
+func newTestLaneOwner() *testLaneOwner {
+	return &testLaneOwner{done: make(map[session.LaneIdentity]chan struct{})}
+}
+
+func (*testLaneOwner) LaneSet() *transferlanes.Set { return nil }
+
+func (o *testLaneOwner) UsableLaneDone(lane session.LaneIdentity) (<-chan struct{}, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	ch, ok := o.done[lane]
+	if !ok {
+		ch = make(chan struct{})
+		o.done[lane] = ch
+	}
+	return ch, true
+}
+
+func (o *testLaneOwner) DetachLane(lane session.LaneIdentity) bool {
+	o.mu.Lock()
+	ch, ok := o.done[lane]
+	if ok {
+		delete(o.done, lane)
+		close(ch)
+	}
+	o.mu.Unlock()
+	return ok
+}
 
 func TestBudgetReplenishesAcrossGenerationsWithoutReset(t *testing.T) {
 	now := time.Unix(10, 0)
@@ -139,7 +176,7 @@ func TestPrewarmContentTakeoverRetainsSameAttemptAndReleasesOnDemandEnd(t *testi
 	clock := newClock()
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	attempts := make(chan *fakeAttempt, 2)
-	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Content: newTestLaneOwner(), Start: func(context.Context, v2signal.Binding) (Attempt, error) {
 		attempt := newAttempt()
 		attempts <- attempt
 		return attempt, nil
@@ -186,7 +223,7 @@ func TestPrewarmHasOneAttemptAndBoundedRetention(t *testing.T) {
 	clock := newClock()
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	attempt := newAttempt()
-	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Start: func(context.Context, v2signal.Binding) (Attempt, error) { return attempt, nil }})
+	path, err := owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Content: newTestLaneOwner(), Start: func(context.Context, v2signal.Binding) (Attempt, error) { return attempt, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +233,7 @@ func TestPrewarmHasOneAttemptAndBoundedRetention(t *testing.T) {
 	receive(t, path.Ready())
 	nextTimer(t, clock, PrewarmRetention).fire(clock.Now())
 	receive(t, attempt.Done())
-	if _, err = owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+	if _, err = owner.Open(context.Background(), PathConfig{Demand: BrowseDemand, Content: newTestLaneOwner(), Start: func(context.Context, v2signal.Binding) (Attempt, error) {
 		t.Fatal("second prewarm started")
 		return nil, nil
 	}}); err == nil {
@@ -209,7 +246,7 @@ func TestRetryAdvancesIdentityAndWaveCannotTruncateICEOpportunity(t *testing.T) 
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	bindings := make(chan v2signal.Binding, 4)
 	attempts := make(chan *fakeAttempt, 4)
-	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, StopAfterWave: true, Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
+	path, err := owner.Open(context.Background(), PathConfig{Demand: ContentDemand, StopAfterWave: true, Content: newTestLaneOwner(), Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
 		bindings <- binding
 		a := newAttempt()
 		attempts <- a
@@ -254,7 +291,7 @@ func TestPathIdentityAndCapacityAreIndependent(t *testing.T) {
 	paths := make([]*Path, 0, MaximumPaths)
 	for i := range MaximumPaths {
 		session[0] = byte(i/peerslot.Count + 1)
-		path, err := owner.Open(context.Background(), PathConfig{SessionID: session, PeerPathID: v2signal.PeerPathID{byte(i + 1)}, Demand: ContentDemand, Start: start})
+		path, err := owner.Open(context.Background(), PathConfig{SessionID: session, PeerPathID: v2signal.PeerPathID{byte(i + 1)}, Demand: ContentDemand, Content: newTestLaneOwner(), Start: start})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -265,7 +302,7 @@ func TestPathIdentityAndCapacityAreIndependent(t *testing.T) {
 	for range int(ActiveTimePerWindow / DefaultAttemptBudget) {
 		receive(t, started)
 	}
-	if _, err := owner.Open(context.Background(), PathConfig{Start: start}); err == nil {
+	if _, err := owner.Open(context.Background(), PathConfig{Content: newTestLaneOwner(), Start: start}); err == nil {
 		t.Fatal("unbounded paths")
 	}
 	for _, path := range paths {

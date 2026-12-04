@@ -30,15 +30,12 @@ type ReceiverSession struct {
 
 func OpenReceiverSession(parent context.Context, config Config, receiver ReceiverConfig) (*ReceiverSession, error) {
 	owner, err := New(config)
-	if err != nil || parent == nil || receiver.Factory == nil {
+	if err != nil || parent == nil || receiver.Factory == nil || receiver.Lanes == nil {
 		return nil, ErrConfig
 	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &ReceiverSession{owner: owner, config: receiver, ctx: ctx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{})}
-	var laneSet *transferlanes.Set
-	if lanes, ok := receiver.Lanes.(interface{ LaneSet() *transferlanes.Set }); ok {
-		laneSet = lanes.LaneSet()
-	}
+	laneSet := receiver.Lanes.LaneSet()
 	if laneSet != nil && laneSet.AllowsRoute(transferlanes.RouteTURN) {
 		if controls, ok := receiver.Lanes.(turnRuntime); ok {
 			s.turn = newTURNManager(s, controls, laneSet)

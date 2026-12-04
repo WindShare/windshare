@@ -14,7 +14,7 @@ func TestExplorationUsesOneAttemptAndLeavesRecoveryBudgetUntouched(t *testing.T)
 	owner, _ := newTestPeerSet(t, Config{Clock: clock})
 	before := owner.config.Budget.attempts
 	calls := make(chan v2signal.Binding, 2)
-	path, err := owner.Open(t.Context(), PathConfig{Demand: ContentDemand, Purpose: v2signal.ThroughputExploration,
+	path, err := owner.Open(t.Context(), PathConfig{Demand: ContentDemand, Purpose: v2signal.ThroughputExploration, Content: newTestLaneOwner(),
 		Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
 			calls <- binding
 			return nil, errors.New("optional unavailable")

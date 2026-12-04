@@ -2,6 +2,7 @@ package peerset
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -467,6 +468,86 @@ func TestPathTearsDownSessionWhenExitedAttemptRecordsSessionUnsafe(t *testing.T)
 		}
 		if _, usable := lanes.UsableLaneDone(lane); usable {
 			t.Fatal("session-unsafe outcome did not detach the admitted lane")
+		}
+	})
+}
+
+func TestPeerSetOpenRejectsNilContent(t *testing.T) {
+	owner, err := newTestPeerSet(t, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var starts atomic.Int32
+	_, err = owner.Open(t.Context(), PathConfig{
+		Demand: ContentDemand,
+		Start: func(context.Context, v2signal.Binding) (Attempt, error) {
+			starts.Add(1)
+			return newAttempt(), nil
+		},
+	})
+	if !errors.Is(err, ErrConfig) {
+		t.Fatalf("Open(Content=nil) err = %v, want %v", err, ErrConfig)
+	}
+	if starts.Load() != 0 {
+		t.Fatalf("Open(Content=nil) started %d attempts, want 0", starts.Load())
+	}
+}
+
+func TestOpenReceiverSessionRejectsNilLanes(t *testing.T) {
+	factory := newTestReceiverFactory(t, newClock())
+	_, err := OpenReceiverSession(t.Context(), Config{}, ReceiverConfig{
+		Factory:   factory,
+		Signaling: blockingReceiverSignaling{},
+		Demand:    ContentDemand,
+	})
+	if !errors.Is(err, ErrConfig) {
+		t.Fatalf("OpenReceiverSession(Lanes=nil) err = %v, want %v", err, ErrConfig)
+	}
+}
+
+func TestPathSupervisionFailsClosedWithoutContentOwner(t *testing.T) {
+	admittedOutcome := runStubReceiverAttemptOutcome(t, false)
+	if !admittedOutcome.Admitted() {
+		t.Fatalf("stub admitted outcome = %+v, want Admitted", admittedOutcome)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		owner, err := newTestPeerSet(t, Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var starts atomic.Int32
+		path := &Path{
+			owner:  owner,
+			slot:   testPeerSlot(t),
+			key:    pathKey{session: protocolsession.ProtocolSessionID{34}, path: v2signal.PeerPathID{1}},
+			ctx:    ctx,
+			cancel: cancel,
+			demand: ContentDemand,
+			config: PathConfig{
+				Demand: ContentDemand,
+				Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
+					starts.Add(1)
+					attempt := newSelfExitingAttempt(session.LaneIdentity{ID: 7, Epoch: 1}, admittedOutcome)
+					close(attempt.ready)
+					_ = attempt.Close()
+					return attempt, nil
+				},
+			},
+			wake:            make(chan struct{}, 1),
+			resourceChanges: make(chan struct{}, 1),
+			done:            make(chan struct{}),
+			ready:           make(chan struct{}),
+		}
+		go path.run()
+		<-path.Done()
+		result := path.Result()
+		if result.Scope != protocolsession.PeerFailurePathTerminal || !errors.Is(result.Cause, ErrConfig) {
+			t.Fatalf("path result without Content = %+v, want PathTerminal + ErrConfig", result)
+		}
+		if got := starts.Load(); got != 1 {
+			t.Fatalf("starts without Content = %d, want 1 (no spin retry)", got)
 		}
 	})
 }
