@@ -311,6 +311,60 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 		}
 	})
 
+	t.Run("early lane loss pairs admitted and closed without publishing ready", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sessionID := protocolsession.ProtocolSessionID{48}
+			lanes := newSupervisionLaneOwner(t, sessionID)
+			stream, err := diag.NewStream(8, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, err := newTestPeerSet(t, Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lane := session.LaneIdentity{ID: 25, Epoch: 1}
+			bindings := make(chan v2signal.Binding, 1)
+			path, err := owner.Open(t.Context(), PathConfig{
+				Trace:     stream.Sink(),
+				SessionID: sessionID,
+				Purpose:   v2signal.ThroughputExploration,
+				Demand:    ContentDemand,
+				Content:   lanes,
+				Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
+					bindings <- binding
+					// Lane retired before beginLaneSupervision checks UsableLaneDone.
+					attempt := newSelfExitingAttempt(lane, admittedOutcome)
+					close(attempt.ready)
+					_ = attempt.Close()
+					return attempt, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-path.Done()
+			binding := <-bindings
+
+			if signalled(path.Ready()) {
+				t.Fatal("early lane loss closed path.Ready() for a dead lane")
+			}
+
+			records := collectDirectTraceRecords(stream)
+			if len(records) != 2 ||
+				records[0].Name() != directEventAdmitted ||
+				records[0].Payload().Get("purpose").Text() != "throughput" ||
+				records[0].Payload().Get("attempt_sequence").Uint() != 1 ||
+				records[0].Payload().Get("reason").Present() ||
+				records[1].Name() != directEventClosed ||
+				records[1].Payload().Get("reason").Text() != directReasonLaneLost {
+				t.Fatalf("early lane_lost traces = %+v", records)
+			}
+			assertDirectTraceCorrelation(t, records[0], sessionID, binding, lane)
+			assertDirectTraceCorrelation(t, records[1], sessionID, binding, lane)
+		})
+	})
+
 	t.Run("raced session unsafe overrides early lane loss", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			sessionID := protocolsession.ProtocolSessionID{45}
@@ -324,12 +378,14 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 				t.Fatal(err)
 			}
 			lane := session.LaneIdentity{ID: 24, Epoch: 1}
+			bindings := make(chan v2signal.Binding, 1)
 			path, err := owner.Open(t.Context(), PathConfig{
 				Trace:     stream.Sink(),
 				SessionID: sessionID,
 				Demand:    ContentDemand,
 				Content:   lanes,
-				Start: func(_ context.Context, _ v2signal.Binding) (Attempt, error) {
+				Start: func(_ context.Context, binding v2signal.Binding) (Attempt, error) {
+					bindings <- binding
 					// Lane already retired before supervision begins, while pending
 					// attempt surfaces SessionUnsafe only when joined in defer.
 					attempt := newSelfExitingAttempt(lane, unsafeOutcome)
@@ -341,16 +397,22 @@ func TestDirectPathTraceRecordsSupervisionCloseReasons(t *testing.T) {
 				t.Fatal(err)
 			}
 			<-path.Done()
+			binding := <-bindings
+
+			if signalled(path.Ready()) {
+				t.Fatal("raced early lane loss closed path.Ready() for a dead lane")
+			}
 
 			records := collectDirectTraceRecords(stream)
-			if len(records) != 1 ||
-				records[0].Name() != directEventClosed ||
-				records[0].Payload().Get("reason").Text() != directReasonSessionUnsafe {
+			if len(records) != 2 ||
+				records[0].Name() != directEventAdmitted ||
+				records[0].Payload().Get("reason").Present() ||
+				records[1].Name() != directEventClosed ||
+				records[1].Payload().Get("reason").Text() != directReasonSessionUnsafe {
 				t.Fatalf("raced session_unsafe traces = %+v", records)
 			}
-			if got := records[0].Correlation().Get("lane_id").Text(); got != "24" {
-				t.Fatalf("raced session_unsafe lane_id = %q, want 24", got)
-			}
+			assertDirectTraceCorrelation(t, records[0], sessionID, binding, lane)
+			assertDirectTraceCorrelation(t, records[1], sessionID, binding, lane)
 		})
 	})
 }

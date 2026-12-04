@@ -486,6 +486,10 @@ func (p *Path) beginLaneSupervision(
 	if p.config.Content == nil {
 		return nil, Result{Scope: protocolsession.PeerFailurePathTerminal, Cause: ErrConfig}, "", false
 	}
+	// The attempt has already installed the lane into the session; record
+	// admission before checking liveness so early lane retirement still pairs
+	// direct_path_admitted with direct_path_closed without publishing a dead lane.
+	p.traceDirectPath(directEventAdmitted, binding, lane, "")
 	laneDone, usable := p.config.Content.UsableLaneDone(lane)
 	if !usable || signalled(laneDone) {
 		// The lane retired before supervision began; executeStart's defer
@@ -496,7 +500,6 @@ func (p *Path) beginLaneSupervision(
 	p.lane = lane
 	p.laneDone = laneDone
 	p.mu.Unlock()
-	p.traceDirectPath(directEventAdmitted, binding, lane, "")
 	p.readyOnce.Do(func() { close(p.ready) })
 	p.resourceDemand(true)
 	return laneDone, Result{}, "", true
