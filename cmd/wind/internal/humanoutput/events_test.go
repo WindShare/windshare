@@ -608,3 +608,30 @@ func TestReceiverPreSessionTerminalRelayWarningStaysQuietInDefaultMode(t *testin
 		t.Fatalf("sender startup terminal warning = %q, want attention line", out)
 	}
 }
+
+func TestReceiverSupersededInitialHandshakeRendering(t *testing.T) {
+	t.Parallel()
+	origin := engine.RelayOrigin{Scheme: "wss", Host: "relay-b.example", Port: 443}
+	superseded := engine.RelayRecovery{
+		Origin:            origin,
+		Attempt:           1,
+		State:             engine.RelayRecoverySuperseded,
+		ProtocolSessionID: [16]byte{1},
+	}
+
+	quiet := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+	quiet.renderer.RenderRelayRecovery(superseded, false)
+	if out := quiet.buffer.String(); out != "" {
+		t.Fatalf("default mode rendered superseded handshake: %q, want empty", out)
+	}
+
+	verbose := newRenderHarness(t, terminalcanvas.Capabilities{}, true)
+	verbose.renderer.RenderRelayRecovery(superseded, false)
+	out := verbose.buffer.String()
+	if !strings.Contains(out, "relay-b.example:443") || !strings.Contains(out, "superseded") {
+		t.Fatalf("verbose output = %q, want neutral superseded line with relay host", out)
+	}
+	if strings.Contains(out, "failed") || strings.Contains(out, "unexpected") || strings.Contains(out, "!") {
+		t.Fatalf("verbose output rendered superseded handshake as failure/warning: %q", out)
+	}
+}

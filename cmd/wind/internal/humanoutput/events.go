@@ -125,6 +125,13 @@ func formatRelayRecovery(event engine.RelayRecovery, symbols Symbols) terminalca
 		return statusLine(symbols.Relay, "Relay bandwidth is busy; your download will resume automatically.", terminalcanvas.StyleDefault)
 	}
 	relay := event.Origin.HostPort()
+	if event.State == engine.RelayRecoverySuperseded {
+		message := "Relay initial handshake superseded."
+		if relay != "" {
+			message = "Relay initial handshake superseded: " + relay + "."
+		}
+		return statusLine(symbols.Relay, message, terminalcanvas.StyleDefault)
+	}
 	message := "Relay recovery attempt " + strconv.FormatUint(uint64(event.Attempt), 10) + " " + string(event.State) + "."
 	hasDetails := event.Generation > 0 || event.Slow || event.Resume || event.Terminal || event.NextDelay > 0
 	if hasDetails {
