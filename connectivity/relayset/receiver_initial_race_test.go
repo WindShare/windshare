@@ -382,8 +382,8 @@ func TestReceiverSupersededRelayAttachesOnDemandWithUnpoisonedBackoff(t *testing
 		if !errors.As(retryObs[0].Err, &relayErr) || relayErr.Code != v2.ErrorNotFound {
 			t.Fatalf("relayB retrying err = %v, want ErrorNotFound", retryObs[0].Err)
 		}
-		if len(connectedObs) != 1 || connectedObs[0].Attempt != 3 || connectedObs[0].ConnectionGeneration != 1 {
-			t.Fatalf("relayB connected observations = %+v, want 1 observation with attempt=3 generation=1", connectedObs)
+		if len(connectedObs) != 1 || connectedObs[0].Attempt != 3 || connectedObs[0].ConnectionGeneration != 1 || !connectedObs[0].Recovered {
+			t.Fatalf("relayB connected observations = %+v, want 1 recovered observation with attempt=3 generation=1", connectedObs)
 		}
 	})
 }
@@ -530,5 +530,324 @@ func TestReceiverInitialTerminalFailureIsNotMaskedAsSuperseded(t *testing.T) {
 		if err != nil || len(eligible) != 1 || eligible[0] != relayA {
 			t.Fatalf("eligible endpoints = %v (err=%v), want [%s] only", eligible, err, relayA)
 		}
+	})
+}
+
+// A superseded relay that later attaches cleanly on demand (without any prior
+// failure) must report Recovered=false so downstream observers do not treat a
+// healthy first attachment as a failure recovery.
+func TestReceiverSupersededCleanOnDemandAttachIsNotRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const relayA = "http://127.0.0.1:18096"
+		const relayB = "http://127.0.0.1:18097"
+		sender, factory := newInMemoryLiveSender(t, relayA, relayB)
+
+		var obsMu sync.Mutex
+		var observations []ReceiverRecoveryObservation
+		recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{
+			Jitter: func(delay time.Duration) time.Duration { return delay },
+			Observe: func(obs ReceiverRecoveryObservation) {
+				obsMu.Lock()
+				observations = append(observations, obs)
+				obsMu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		relayBHelloSent := make(chan struct{})
+		var relayBHelloOnce sync.Once
+		var relayBDials atomic.Int32
+		var senderDone sync.WaitGroup
+
+		admitOnSender := func(senderEnd *memoryPipeEnd) {
+			senderDone.Go(func() {
+				admission, admitErr := factory.AdmitChannel(context.Background(), senderEnd)
+				if admitErr != nil {
+					_ = senderEnd.Close()
+					return
+				}
+				if admission.Session != nil {
+					<-admission.Session.Done()
+					admission.Session.Close()
+				}
+			})
+		}
+
+		set, err := recovery.Join(context.Background(), ReceiverConfig{
+			Receiver: liveshare.ReceiverConfig{
+				Capacity:   testReceiveCapacity(t),
+				Capability: sender.Capability(),
+			},
+			Dial: func(ctx context.Context, cfg relayv2.ReceiverConfig) (ReceiverConnection, error) {
+				endpoint, err := v2.NormalizeRelayEndpoint(cfg.RelayBaseURL)
+				if err != nil {
+					return nil, err
+				}
+				senderEnd, receiverEnd := newMemoryPipe()
+				switch cfg.RelayBaseURL {
+				case relayA:
+					select {
+					case <-relayBHelloSent:
+					case <-ctx.Done():
+						_ = senderEnd.Close()
+						_ = receiverEnd.Close()
+						return nil, ctx.Err()
+					}
+					admitOnSender(senderEnd)
+				case relayB:
+					if relayBDials.Add(1) == 1 {
+						senderDone.Go(func() {
+							if _, ok := <-senderEnd.Recv(); ok {
+								relayBHelloOnce.Do(func() { close(relayBHelloSent) })
+							}
+							for range senderEnd.Recv() {
+							}
+							_ = senderEnd.Close()
+						})
+					} else {
+						admitOnSender(senderEnd)
+					}
+				default:
+					_ = senderEnd.Close()
+					_ = receiverEnd.Close()
+					return nil, errors.New("unexpected relay endpoint")
+				}
+				return &stagedCloseReceiverConnection{
+					descriptor: sender.Registration().Descriptor,
+					channel:    receiverEnd,
+					endpoint:   endpoint,
+					done:       make(chan struct{}),
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			set.Close()
+			senderDone.Wait()
+		}()
+
+		runtime, _, err := set.WaitReady(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		stopDemand := startTestNetworkDemand(t, runtime.LaneSet())
+		defer stopDemand()
+
+		time.Sleep(receiverRetryDelay)
+		synctest.Wait()
+		if got := runtime.AttachedLanes(); got != 2 {
+			t.Fatalf("attached lanes = %d, want 2", got)
+		}
+
+		obsMu.Lock()
+		var connectedObs []ReceiverRecoveryObservation
+		for _, obs := range observations {
+			if obs.Endpoint != relayB {
+				continue
+			}
+			if obs.Phase == ReceiverRecoveryRetrying || obs.Phase == ReceiverRecoveryWaiting {
+				t.Errorf("clean superseded relay emitted retry observation: %+v", obs)
+			}
+			if obs.Phase == ReceiverRecoveryConnected {
+				connectedObs = append(connectedObs, obs)
+			}
+		}
+		obsMu.Unlock()
+
+		if len(connectedObs) != 1 || connectedObs[0].Attempt != 2 || connectedObs[0].ConnectionGeneration != 1 || connectedObs[0].Recovered {
+			t.Fatalf("relayB connected observations = %+v, want 1 non-recovery observation with attempt=2 generation=1", connectedObs)
+		}
+	})
+}
+
+type scriptedCancelChannel struct {
+	*memoryPipeEnd
+	onSend func(ctx context.Context) error
+}
+
+func (c *scriptedCancelChannel) Send(ctx context.Context, _ framechannel.Frame) error {
+	return c.onSend(ctx)
+}
+
+// handshakeCtx locks its first cancel cause: an attempt timeout expiring after
+// supersession must not demote supersession into a failure, and an attempt
+// timeout expiring before supersession must not be masked as superseded.
+func TestReceiverInitialHandshakeCancelCausePrecedence(t *testing.T) {
+	const relayURL = "http://127.0.0.1:18098"
+	endpoint, err := v2.NormalizeRelayEndpoint(relayURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepare := func(t *testing.T, sender *liveshare.PreparedSender) *liveshare.PreparedReceiver {
+		t.Helper()
+		cfg := liveshare.ReceiverConfig{
+			Capacity:         testReceiveCapacity(t),
+			Capability:       sender.Capability(),
+			DescriptorObject: sender.Registration().Descriptor,
+		}
+		prepared, err := liveshare.PrepareReceiver(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return prepared
+	}
+
+	t.Run("superseded before attempt timeout remains superseded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sender, _ := newInMemoryLiveSender(t, relayURL)
+			lifetime, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			initialCtx, cancelInitial := context.WithCancelCause(lifetime)
+			defer cancelInitial(nil)
+			receiver := &Receiver{
+				ctx:           lifetime,
+				cancel:        cancel,
+				initialCtx:    initialCtx,
+				cancelInitial: cancelInitial,
+				ready:         make(chan struct{}),
+			}
+			attemptCtx, cancelAttempt := context.WithTimeout(lifetime, receiverAttemptTimeout)
+			defer cancelAttempt()
+
+			_, receiverEnd := newMemoryPipe()
+			defer func() { _ = receiverEnd.Close() }()
+			conn := &customChannelReceiverConnection{
+				stagedCloseReceiverConnection: &stagedCloseReceiverConnection{
+					descriptor: sender.Registration().Descriptor,
+					channel:    receiverEnd,
+					endpoint:   endpoint,
+					done:       make(chan struct{}),
+				},
+				customChannel: &scriptedCancelChannel{
+					memoryPipeEnd: receiverEnd,
+					onSend: func(handshakeCtx context.Context) error {
+						cancelInitial(errInitialHandshakeSuperseded)
+						<-handshakeCtx.Done()
+						// Expire the attempt deadline after supersession before Connect returns.
+						time.Sleep(receiverAttemptTimeout)
+						return handshakeCtx.Err()
+					},
+				},
+			}
+			var lane admittedLane
+			err := receiver.connectInitial(attemptCtx, prepare(t, sender), conn, &lane)
+			if !errors.Is(err, errInitialHandshakeSuperseded) {
+				t.Fatalf("connectInitial err = %v, want %v", err, errInitialHandshakeSuperseded)
+			}
+		})
+	})
+
+	t.Run("attempt timeout before superseded remains deadline exceeded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sender, _ := newInMemoryLiveSender(t, relayURL)
+			lifetime, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			initialCtx, cancelInitial := context.WithCancelCause(lifetime)
+			defer cancelInitial(nil)
+			receiver := &Receiver{
+				ctx:           lifetime,
+				cancel:        cancel,
+				initialCtx:    initialCtx,
+				cancelInitial: cancelInitial,
+				ready:         make(chan struct{}),
+			}
+			attemptCtx, cancelAttempt := context.WithTimeout(lifetime, receiverAttemptTimeout)
+			defer cancelAttempt()
+
+			_, receiverEnd := newMemoryPipe()
+			defer func() { _ = receiverEnd.Close() }()
+			conn := &customChannelReceiverConnection{
+				stagedCloseReceiverConnection: &stagedCloseReceiverConnection{
+					descriptor: sender.Registration().Descriptor,
+					channel:    receiverEnd,
+					endpoint:   endpoint,
+					done:       make(chan struct{}),
+				},
+				customChannel: &scriptedCancelChannel{
+					memoryPipeEnd: receiverEnd,
+					onSend: func(handshakeCtx context.Context) error {
+						time.Sleep(receiverAttemptTimeout)
+						<-handshakeCtx.Done()
+						cancelInitial(errInitialHandshakeSuperseded)
+						return handshakeCtx.Err()
+					},
+				},
+			}
+			var lane admittedLane
+			err := receiver.connectInitial(attemptCtx, prepare(t, sender), conn, &lane)
+			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errInitialHandshakeSuperseded) {
+				t.Fatalf("connectInitial err = %v, want DeadlineExceeded (not superseded)", err)
+			}
+		})
+	})
+
+	t.Run("clean channel before ClientHello attaches directly when runtime is published", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sender, factory := newInMemoryLiveSender(t, relayURL)
+			var senderDone sync.WaitGroup
+			admitOnSender := func(senderEnd *memoryPipeEnd) {
+				senderDone.Go(func() {
+					admission, admitErr := factory.AdmitChannel(context.Background(), senderEnd)
+					if admitErr != nil {
+						_ = senderEnd.Close()
+						return
+					}
+					if admission.Session != nil {
+						<-admission.Session.Done()
+						admission.Session.Close()
+					}
+				})
+			}
+
+			firstSenderEnd, firstReceiverEnd := newMemoryPipe()
+			admitOnSender(firstSenderEnd)
+			firstPrepared := prepare(t, sender)
+			runtime, err := firstPrepared.Connect(context.Background(), firstReceiverEnd, transferlanes.RouteRelay)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				runtime.Close()
+				firstPrepared.Close()
+				_ = firstReceiverEnd.Close()
+				senderDone.Wait()
+			}()
+
+			lifetime, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			initialCtx, cancelInitial := context.WithCancelCause(lifetime)
+			cancelInitial(errInitialHandshakeSuperseded)
+			receiver := &Receiver{
+				ctx:           lifetime,
+				cancel:        cancel,
+				initialCtx:    initialCtx,
+				cancelInitial: cancelInitial,
+				runtime:       runtime,
+				ready:         make(chan struct{}),
+			}
+
+			secondSenderEnd, secondReceiverEnd := newMemoryPipe()
+			admitOnSender(secondSenderEnd)
+			defer func() { _ = secondReceiverEnd.Close() }()
+			conn := &stagedCloseReceiverConnection{
+				descriptor: sender.Registration().Descriptor,
+				channel:    secondReceiverEnd,
+				endpoint:   endpoint,
+				done:       make(chan struct{}),
+			}
+			var lane admittedLane
+			if err := receiver.connectInitial(lifetime, prepare(t, sender), conn, &lane); err != nil {
+				t.Fatalf("connectInitial with published runtime err = %v, want direct lane attach", err)
+			}
+			if got := runtime.AttachedLanes(); got != 2 {
+				t.Fatalf("attached lanes = %d, want 2", got)
+			}
+		})
 	})
 }

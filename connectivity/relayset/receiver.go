@@ -400,6 +400,10 @@ func (receiver *Receiver) admit(ctx context.Context, connection ReceiverConnecti
 	if runtime == nil {
 		return receiver.connectInitial(ctx, prepared, connection, lane)
 	}
+	return receiver.attachLane(ctx, runtime, prepared, connection, lane)
+}
+
+func (receiver *Receiver) attachLane(ctx context.Context, runtime *receiversession.Runtime, prepared *liveshare.PreparedReceiver, connection ReceiverConnection, lane *admittedLane) error {
 	defer prepared.Close()
 	if prepared.Descriptor().ShareInstance() != runtime.Descriptor().ShareInstance() || prepared.Descriptor().SyntheticRoot() != runtime.Descriptor().SyntheticRoot() {
 		return ErrReceiverAuthentication
@@ -468,37 +472,40 @@ func (receiver *Receiver) dial(ctx context.Context, url string) (ReceiverConnect
 	return receiver.config.Dial(ctx, relayv2.ReceiverConfig{RelayBaseURL: url, ShareID: receiver.shareID, Dial: receiver.config.DialOptions})
 }
 
-func (receiver *Receiver) initialRaceWon(ctx context.Context) bool {
-	return receiver.initialCtx != nil &&
-		errors.Is(context.Cause(receiver.initialCtx), errInitialHandshakeSuperseded) &&
-		ctx.Err() == nil && receiver.ctx.Err() == nil &&
-		receiver.current() != nil
-}
-
 func (receiver *Receiver) initialHandshakeContext(ctx context.Context) (context.Context, func()) {
 	if receiver.initialCtx == nil {
 		return ctx, func() {}
 	}
-	handshakeCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(receiver.initialCtx, cancel)
+	handshakeCtx, cancel := context.WithCancelCause(ctx)
+	if receiver.initialCtx.Err() != nil {
+		cancel(context.Cause(receiver.initialCtx))
+		return handshakeCtx, func() { cancel(nil) }
+	}
+	stop := context.AfterFunc(receiver.initialCtx, func() {
+		cancel(context.Cause(receiver.initialCtx))
+	})
 	return handshakeCtx, func() {
 		stop()
-		cancel()
+		cancel(nil)
 	}
 }
 
 func (receiver *Receiver) connectInitial(ctx context.Context, prepared *liveshare.PreparedReceiver, connection ReceiverConnection, lane *admittedLane) error {
-	if receiver.initialRaceWon(ctx) {
-		prepared.Close()
-		return errInitialHandshakeSuperseded
+	// Before ClientHello is sent, the dialed channel still has a clean transcript
+	// and can attach directly to a runtime published right after admit checked it.
+	if runtime := receiver.current(); runtime != nil {
+		return receiver.attachLane(ctx, runtime, prepared, connection, lane)
 	}
 	channel := connection.Channel()
 	handshakeCtx, stopHandshake := receiver.initialHandshakeContext(ctx)
 	candidate, connectErr := prepared.Connect(handshakeCtx, channel, transferlanes.RouteRelay)
+	// Read the locked cancel cause before stopHandshake cancels handshakeCtx so a
+	// subsequent attempt-timeout expiry cannot mask an earlier supersession.
+	superseded := errors.Is(context.Cause(handshakeCtx), errInitialHandshakeSuperseded)
 	stopHandshake()
 	if connectErr != nil {
 		prepared.Close()
-		if receiver.initialRaceWon(ctx) && errors.Is(connectErr, context.Canceled) {
+		if superseded && errors.Is(connectErr, context.Canceled) && receiver.ctx.Err() == nil {
 			return errInitialHandshakeSuperseded
 		}
 		return framechannel.ClassifyDeadline(channel, connectErr)

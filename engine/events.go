@@ -614,7 +614,7 @@ func translateReceiverRecovery(value relayset.ReceiverRecoveryObservation) (Rela
 	case relayset.ReceiverRecoveryConnecting:
 		state = RelayRecoveryStarted
 	case relayset.ReceiverRecoveryConnected:
-		if value.Attempt == 1 {
+		if !value.Recovered {
 			return RelayRecovery{}, false
 		}
 		state = RelayRecoverySucceeded

@@ -66,6 +66,7 @@ type ReceiverRecoveryObservation struct {
 	Delay                time.Duration
 	ProtocolSessionID    [16]byte
 	ConnectionGeneration uint64
+	Recovered            bool
 	Err                  error
 }
 
@@ -80,6 +81,7 @@ type ReceiverRecovery struct {
 type endpointRecovery struct {
 	attempts   uint32
 	generation uint64
+	failed     bool
 	disabled   error
 	backoff    endpointBackoff
 }
@@ -321,6 +323,7 @@ func (recovery *ReceiverRecovery) recordFailure(endpoint string, err error) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
 	route := recovery.routeLocked(endpoint)
+	route.failed = true
 	if !receiverEndpointRetryable(err) {
 		route.disabled = err
 		return
@@ -377,8 +380,13 @@ func (recovery *ReceiverRecovery) scheduleEndpointRetry(endpoint string, phase R
 func (recovery *ReceiverRecovery) observe(endpoint string, attempt uint32, phase ReceiverRecoveryPhase, delay time.Duration, runtime *receiversession.Runtime, err error) {
 	recovery.mu.Lock()
 	route := recovery.routeLocked(endpoint)
+	recovered := false
 	if phase == ReceiverRecoveryConnected {
 		route.generation++
+		// Only connections following a prior failure or earlier generation are
+		// recoveries; a clean first attach after initial supersession is not.
+		recovered = route.generation > 1 || route.failed
+		route.failed = false
 	}
 	generation := route.generation
 	recovery.mu.Unlock()
@@ -386,7 +394,7 @@ func (recovery *ReceiverRecovery) observe(endpoint string, attempt uint32, phase
 		return
 	}
 	observation := ReceiverRecoveryObservation{Endpoint: endpoint, Attempt: attempt, Phase: phase, Delay: delay,
-		ConnectionGeneration: generation, Err: err}
+		ConnectionGeneration: generation, Recovered: recovered, Err: err}
 	if runtime != nil {
 		observation.ProtocolSessionID = [16]byte(runtime.ProtocolSessionID())
 	}

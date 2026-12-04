@@ -722,3 +722,63 @@ func TestTranslateReceiveWarningSessionUnsafeAndTruncation(t *testing.T) {
 		})
 	}
 }
+
+func TestTranslateReceiverRecoveryRequiresRecoveredForConnected(t *testing.T) {
+	t.Parallel()
+	const endpoint = "https://relay.example:8443"
+	sessionID := [16]byte{9}
+	for _, tc := range []struct {
+		name         string
+		obs          relayset.ReceiverRecoveryObservation
+		wantRelevant bool
+		wantGen      uint64
+	}{
+		{
+			name: "initial attempt connect is suppressed",
+			obs: relayset.ReceiverRecoveryObservation{
+				Endpoint: endpoint, Attempt: 1, Phase: relayset.ReceiverRecoveryConnected,
+				ConnectionGeneration: 1, Recovered: false, ProtocolSessionID: sessionID,
+			},
+			wantRelevant: false,
+		},
+		{
+			name: "clean on-demand connect after supersession is suppressed",
+			obs: relayset.ReceiverRecoveryObservation{
+				Endpoint: endpoint, Attempt: 2, Phase: relayset.ReceiverRecoveryConnected,
+				ConnectionGeneration: 1, Recovered: false, ProtocolSessionID: sessionID,
+			},
+			wantRelevant: false,
+		},
+		{
+			name: "first connect after transient failure emits succeeded",
+			obs: relayset.ReceiverRecoveryObservation{
+				Endpoint: endpoint, Attempt: 3, Phase: relayset.ReceiverRecoveryConnected,
+				ConnectionGeneration: 1, Recovered: true, ProtocolSessionID: sessionID,
+			},
+			wantRelevant: true,
+			wantGen:      1,
+		},
+		{
+			name: "reconnect on later generation emits succeeded",
+			obs: relayset.ReceiverRecoveryObservation{
+				Endpoint: endpoint, Attempt: 2, Phase: relayset.ReceiverRecoveryConnected,
+				ConnectionGeneration: 2, Recovered: true, ProtocolSessionID: sessionID,
+			},
+			wantRelevant: true,
+			wantGen:      2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, relevant := translateReceiverRecovery(tc.obs)
+			if relevant != tc.wantRelevant {
+				t.Fatalf("translateReceiverRecovery(%+v) relevant=%v, want %v (got=%+v)", tc.obs, relevant, tc.wantRelevant, got)
+			}
+			if !tc.wantRelevant {
+				return
+			}
+			if got.State != RelayRecoverySucceeded || got.Generation != tc.wantGen || got.Attempt != tc.obs.Attempt || got.ProtocolSessionID != sessionID {
+				t.Fatalf("translateReceiverRecovery(%+v) = %+v, want succeeded generation=%d attempt=%d", tc.obs, got, tc.wantGen, tc.obs.Attempt)
+			}
+		})
+	}
+}
