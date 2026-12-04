@@ -98,6 +98,8 @@ fn snapshot(revision: u64, shares: Vec<Share>) -> Snapshot {
         account: None,
         supershare_redemption: None,
         sender_trace: crate::SenderTrace::Off,
+        receive_session: None,
+        receives: Vec::new(),
     }
 }
 
@@ -153,6 +155,8 @@ fn snapshots_cannot_move_backwards_or_cross_host_sessions() {
         account: None,
         supershare_redemption: None,
         sender_trace: crate::SenderTrace::Off,
+        receive_session: None,
+        receives: Vec::new(),
     });
     assert_eq!(model.revision, 5);
     assert_eq!(model.operations[0].share().unwrap().state, stopping("one"));
@@ -792,4 +796,100 @@ fn can_cancel_setup_enforces_state_and_pending_request_ownership() {
     };
     assert!(!model.can_cancel_setup("setup:5"));
     assert!(!model.can_cancel_current_setup());
+}
+
+#[test]
+fn reconcile_receive_snapshot_and_unfinished_work() {
+    let payload: Snapshot = serde_json::from_value(serde_json::json!({
+        "session_id": "sess-1",
+        "revision": 1,
+        "shares": [],
+        "receive_session": {
+            "session_id": "rs:1",
+            "state": "connected",
+            "share_id": "share123",
+            "connectivity": "auto",
+            "synthetic_root": "0102030405060708090a0b0c0d0e0f10",
+            "breadcrumbs": [{ "directory_id": "0102030405060708090a0b0c0d0e0f10", "name": "" }],
+            "page_index": 0,
+            "has_more": false,
+            "loading_page": false,
+            "entries": [{
+                "kind": "file",
+                "node_id": "1112131415161718191a1b1c1d1e1f20",
+                "name": "clip.mp4",
+                "canonical_path": "clip.mp4",
+                "size": 1024
+            }],
+            "single_file": {
+                "kind": "file",
+                "node_id": "1112131415161718191a1b1c1d1e1f20",
+                "name": "clip.mp4",
+                "canonical_path": "clip.mp4",
+                "size": 1024
+            }
+        },
+        "receives": [{
+            "operation_id": "receive:1",
+            "session_id": "rs:1",
+            "name": "clip.mp4",
+            "kind": "file",
+            "destination_root": "C:/Downloads",
+            "created_at_ms": 1_700_000_000_000_i64,
+            "state": "downloading",
+            "content_path": "direct",
+            "discovered_files": 1,
+            "discovered_bytes": 1024,
+            "published_files": 0,
+            "published_bytes": 0,
+            "completed_bytes": 512,
+            "bytes_per_second": 256,
+            "discovery_complete": true,
+            "counters_exact": true,
+            "can_pause": true
+        }]
+    }))
+    .unwrap();
+
+    let mut model = Model::default();
+    model.reconcile(payload);
+    assert!(model.has_active_receives());
+    assert!(model.has_unfinished_work());
+    assert_eq!(
+        model.receive_session.as_ref().unwrap().state,
+        crate::ReceiveSessionState::Connected
+    );
+    assert_eq!(
+        model.receives[0].content_path,
+        Some(crate::ReceiveContentPath::Direct)
+    );
+    assert_eq!(model.receives[0].progress_fraction(), Some(0.5));
+
+    let done: Snapshot = serde_json::from_value(serde_json::json!({
+        "session_id": "sess-1",
+        "revision": 2,
+        "shares": [],
+        "receives": [{
+            "operation_id": "receive:1",
+            "name": "clip.mp4",
+            "kind": "file",
+            "destination": "C:/Downloads/clip.mp4",
+            "destination_root": "C:/Downloads",
+            "state": "completed",
+            "discovered_files": 1,
+            "discovered_bytes": 1024,
+            "published_files": 1,
+            "published_bytes": 1024,
+            "completed_bytes": 1024,
+            "discovery_complete": true,
+            "counters_exact": true,
+            "can_dismiss": true
+        }]
+    }))
+    .unwrap();
+    model.reconcile(done);
+    assert!(!model.has_active_receives());
+    assert!(!model.has_unfinished_work());
+    assert_eq!(model.receives[0].reveal_target(), "C:/Downloads/clip.mp4");
+    assert_eq!(model.receives[0].progress_fraction(), Some(1.0));
 }

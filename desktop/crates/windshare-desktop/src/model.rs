@@ -171,6 +171,9 @@ pub enum Action {
     SetLanguage(LanguageChoice),
     SetAppearance(windshare_ui::ThemePreference),
     SetShareAnimation(crate::motion::ShareAnimation),
+    ChooseSaveDirectory,
+    ResetSaveDirectory,
+    SetReceiveConnectivity(crate::preferences::ReceiveConnectivityPreference),
     Toast(Text),
 }
 pub fn demo_shares() -> Vec<Share> {

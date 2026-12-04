@@ -2,7 +2,9 @@ use crate::localization::{Language, Text, language};
 use crate::{
     desktop::Desktop,
     model::{Action, Page, SettingsSection},
-    preferences::{NotificationsPreference, NotificationsSettings, Persistence},
+    preferences::{
+        DownloadDirectorySettings, NotificationsPreference, NotificationsSettings, Persistence,
+    },
 };
 use gpui::{Animation, AnimationExt, Div, ease_out_quint, prelude::*, px};
 use std::time::Duration;
@@ -125,6 +127,7 @@ impl Desktop {
                     .child(theme.heading(locale.text(Text::InterfaceExperience), 22.))
                     .child(Self::share_animation_setting(theme, cx))
                     .child(Self::notifications_setting(theme, cx))
+                    .child(Self::download_folder_setting(theme, cx))
                     .when(self.runtime.is_preview(), |el| {
                         el.child(self.transfer_details_setting(theme, cx))
                     }),
@@ -193,6 +196,56 @@ impl Desktop {
                         ),
                 )
             })
+    }
+
+    fn download_folder_setting(theme: Theme, cx: &Context<Self>) -> Div {
+        let settings = cx.global::<DownloadDirectorySettings>();
+        let locale = language(cx);
+        let has_custom = settings.custom.is_some();
+        let display_path = Language::safe_display_name(&settings.display_path());
+        row()
+            .gap(px(18.))
+            .py(px(24.))
+            .border_t_1()
+            .border_color(theme.border())
+            .child(theme.icon_tile(Icon::Folder, Tone::Lavender, 44.))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(7.))
+                    .child(theme.heading(locale.text(Text::DownloadFolder), 17.))
+                    .child(theme.caption(display_path).truncate()),
+            )
+            .child(
+                row()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .when(has_custom, |el| {
+                        el.child(
+                            Self::button(
+                                "reset-download-folder",
+                                locale.text(Text::ResetDefault),
+                                Icon::Refresh,
+                                ButtonStyle::Ghost,
+                                Action::ResetSaveDirectory,
+                                cx,
+                            )
+                            .compact(),
+                        )
+                    })
+                    .child(
+                        Self::button(
+                            "change-download-folder",
+                            locale.text(Text::ChangeFolder),
+                            Icon::Folder,
+                            ButtonStyle::Secondary,
+                            Action::ChooseSaveDirectory,
+                            cx,
+                        )
+                        .compact(),
+                    ),
+            )
     }
 
     fn transfer_details_setting(&self, theme: Theme, cx: &Context<Self>) -> Div {

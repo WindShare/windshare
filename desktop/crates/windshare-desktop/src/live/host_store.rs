@@ -194,6 +194,77 @@ impl HostStore {
         self.refresh(cx);
         outcome
     }
+
+    pub fn receive_open(
+        &mut self,
+        input: windshare_host::ReceiveOpenInput,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let queued = self.controller.receive_open(input);
+        self.refresh(cx);
+        queued
+    }
+
+    pub fn clear_receive_open_error(&mut self, cx: &mut Context<Self>) {
+        self.controller.clear_receive_open_error();
+        self.refresh(cx);
+    }
+
+    pub fn receive_browse(
+        &mut self,
+        input: windshare_host::ReceiveBrowseInput,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let queued = self.controller.receive_browse(input);
+        self.refresh(cx);
+        queued
+    }
+
+    pub fn receive_close_session(&mut self, cx: &mut Context<Self>) -> bool {
+        let queued = self.controller.receive_close_session();
+        self.refresh(cx);
+        queued
+    }
+
+    pub fn receive_download(
+        &mut self,
+        input: windshare_host::ReceiveDownloadInput,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let op = self.controller.receive_download(input);
+        self.refresh(cx);
+        op
+    }
+
+    pub fn receive_pause(&mut self, operation_id: &str, cx: &mut Context<Self>) -> bool {
+        let queued = self.controller.receive_pause(operation_id);
+        self.refresh(cx);
+        queued
+    }
+
+    pub fn receive_resume(&mut self, operation_id: &str, cx: &mut Context<Self>) -> bool {
+        let queued = self.controller.receive_resume(operation_id);
+        self.refresh(cx);
+        queued
+    }
+
+    pub fn receive_redownload(&mut self, operation_id: &str, cx: &mut Context<Self>) -> bool {
+        let queued = self.controller.receive_redownload(operation_id);
+        self.refresh(cx);
+        queued
+    }
+
+    pub fn receive_discard(&mut self, operation_id: &str, cx: &mut Context<Self>) -> bool {
+        let queued = self.controller.receive_discard(operation_id);
+        self.refresh(cx);
+        queued
+    }
+
+    pub fn receive_dismiss(&mut self, operation_id: &str, cx: &mut Context<Self>) -> bool {
+        let queued = self.controller.receive_dismiss(operation_id);
+        self.refresh(cx);
+        queued
+    }
 }
 
 pub fn host_share_state<'a>(model: &'a Model, operation_id: &str) -> Option<&'a HostShareState> {

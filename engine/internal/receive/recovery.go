@@ -127,6 +127,12 @@ type attemptRunner func(context.Context, preparedRequest, Dependencies, *getOutp
 func runOperation(ctx context.Context, request Request, deps Dependencies, attempt attemptRunner) (completed task.Completion[Result]) {
 	deps = deps.normalized()
 	deps.Control.Diagnostics = request.Diagnostics
+	if deps.Tracker != nil {
+		deps.Tracker.BindNotify(deps.Control.StateChanged)
+		defer func() {
+			deps.Tracker.Finish(completed.Value)
+		}()
+	}
 	startedAt := deps.Clock.Now()
 	input, err := prepareRequest(request)
 	if err != nil {

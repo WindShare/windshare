@@ -1,0 +1,601 @@
+package desktop
+
+import (
+	"context"
+	"errors"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/recovery"
+)
+
+const (
+	receiveSelectionAll          = "all"
+	receiveSelectionPaths        = "paths"
+	receiveSelectionExcludeNodes = "exclude_nodes"
+	maxReceiveItemFailureViews   = 8
+)
+
+type receiveTaskHandle interface {
+	ID() engine.TaskID
+	Snapshot() engine.ReceiveSnapshot
+	Changes() <-chan struct{}
+	Done() <-chan struct{}
+	Observations() <-chan engine.Observation
+	Cancel()
+}
+
+type receiveTransferRecord struct {
+	id                    string
+	sessionID             string
+	capability            link.Link
+	connectivity          engine.ConnectivityPolicy
+	only                  []string
+	selection             *transfer.SelectionRules
+	displayName           string
+	displayKind           string
+	destinationRoot       string
+	destination           string
+	destinationAdjusted   bool
+	createdAt             time.Time
+	receiveOpID           receivecontract.OperationID
+	state                 ReceiveTransferState
+	contentPath           engine.ContentPath
+	discoveredFiles       uint64
+	discoveredBytes       uint64
+	publishedFiles        uint64
+	publishedBytes        uint64
+	completedBytes        uint64
+	restartReusableBytes  uint64
+	bytesPerSecond        uint64
+	discoveryComplete     bool
+	countersExact         bool
+	sourceOmittedEntries  uint64
+	shareStopped          bool
+	hasSourceDrift        bool
+	needsNewLink          bool
+	canRetry              bool
+	hasRetainedCheckpoint bool
+	discarding            bool
+	pauseRequested        bool
+	err                   *Failure
+	itemFailures          []ReceiveItemFailureView
+	omittedItemFailures   uint64
+	nameAdjustmentsCount  uint64
+
+	admitting       bool
+	admitCancel     context.CancelFunc
+	task            receiveTaskHandle
+	attachedSession *receiveSessionRecord
+}
+
+func (tr *receiveTransferRecord) running() bool {
+	return tr.admitting || tr.task != nil
+}
+
+func (a *Application) receiveDownloadLocked(request Request) error {
+	if a.closing {
+		return engine.ErrClosed
+	}
+	if !validOperation(request.OperationID) {
+		return errors.New("operation_id must contain 1–128 bytes")
+	}
+	if _, exists := a.receives[request.OperationID]; exists {
+		return errors.New("receive operation_id already exists")
+	}
+	if len(a.receives) >= maximumOperations {
+		return errors.New("application operation limit reached")
+	}
+	if request.Receive == nil {
+		return errors.New("receive payload is required")
+	}
+	if a.deps.startReceive == nil {
+		return errors.New("receive is unavailable in this host")
+	}
+	input := request.Receive
+	dest := strings.TrimSpace(input.Destination)
+	if dest == "" {
+		return requestError{code: "invalid_destination", err: errors.New("destination folder is required")}
+	}
+	absDest, err := filepath.Abs(dest)
+	if err != nil {
+		return requestError{code: "invalid_destination", err: err}
+	}
+
+	sessionRec, capability, connectivity, err := a.resolveDownloadSourceLocked(input)
+	if err != nil {
+		return err
+	}
+
+	only, selection, err := buildReceiveSelection(input)
+	if err != nil {
+		return requestError{code: "invalid_selection", err: err}
+	}
+
+	name, kind := resolveReceiveDisplayMeta(input, sessionRec, only)
+	tr := &receiveTransferRecord{
+		id:              request.OperationID,
+		sessionID:       input.SessionID,
+		capability:      capability,
+		connectivity:    connectivity,
+		only:            only,
+		selection:       selection,
+		displayName:     name,
+		displayKind:     kind,
+		destinationRoot: absDest,
+		createdAt:       time.Now(),
+		state:           ReceiveTransferPreparing,
+	}
+	a.receives[tr.id] = tr
+	a.launchReceiveTransferLocked(tr, engine.ReceiveCreateOrResume, sessionRec)
+	return nil
+}
+
+func (a *Application) receivePauseLocked(request Request) error {
+	tr, ok := a.receives[request.OperationID]
+	if !ok {
+		return errors.New("receive transfer not found")
+	}
+	if !tr.running() {
+		return errors.New("receive transfer is not active")
+	}
+	tr.pauseRequested = true
+	tr.state = ReceiveTransferPausing
+	tr.bytesPerSecond = 0
+	if tr.admitCancel != nil {
+		tr.admitCancel()
+	}
+	if tr.task != nil {
+		tr.task.Cancel()
+	}
+	return nil
+}
+
+func (a *Application) receiveResumeLocked(request Request) error {
+	if a.closing {
+		return engine.ErrClosed
+	}
+	tr, ok := a.receives[request.OperationID]
+	if !ok {
+		return errors.New("receive transfer not found")
+	}
+	if tr.running() || tr.discarding {
+		return errors.New("receive transfer is busy")
+	}
+	if tr.shareStopped || tr.needsNewLink {
+		return errors.New("receive transfer cannot be resumed because the share ended")
+	}
+	if tr.state == ReceiveTransferCompleted {
+		return errors.New("receive transfer is already completed")
+	}
+	admission := engine.ReceiveCreateOrResume
+	if tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() {
+		admission = engine.ReceiveResumeExisting
+	}
+	a.resetReceiveForRestartLocked(tr)
+	a.launchReceiveTransferLocked(tr, admission, a.receiveSessions[tr.sessionID])
+	return nil
+}
+
+func (a *Application) receiveRedownloadLocked(request Request) error {
+	if a.closing {
+		return engine.ErrClosed
+	}
+	tr, ok := a.receives[request.OperationID]
+	if !ok {
+		return errors.New("receive transfer not found")
+	}
+	if tr.running() || tr.discarding {
+		return errors.New("receive transfer is busy")
+	}
+	if tr.shareStopped {
+		return errors.New("share has ended")
+	}
+	tr.receiveOpID = receivecontract.OperationID{}
+	tr.hasRetainedCheckpoint = false
+	tr.restartReusableBytes = 0
+	tr.completedBytes = 0
+	tr.publishedFiles = 0
+	tr.publishedBytes = 0
+	a.resetReceiveForRestartLocked(tr)
+	a.launchReceiveTransferLocked(tr, engine.ReceiveRedownload, a.receiveSessions[tr.sessionID])
+	return nil
+}
+
+func (a *Application) receiveDiscardLocked(request Request) error {
+	if a.closing {
+		return engine.ErrClosed
+	}
+	tr, ok := a.receives[request.OperationID]
+	if !ok {
+		return errors.New("receive transfer not found")
+	}
+	if tr.running() || tr.discarding {
+		return errors.New("receive transfer is busy")
+	}
+	if !tr.hasRetainedCheckpoint || tr.receiveOpID.IsZero() {
+		return errors.New("receive transfer has no retained partial data to discard")
+	}
+	if a.deps.discardReceive == nil {
+		return errors.New("receive discard is unavailable in this host")
+	}
+	tr.discarding = true
+	tr.err = nil
+	root := tr.destinationRoot
+	opID := tr.receiveOpID
+	a.work.Go(func() {
+		report, err := a.deps.discardReceive(a.lifetime, root, opID)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		tr.discarding = false
+		if err != nil {
+			tr.err = engineFailure("discard_failed", err)
+		} else if report.Status == recovery.Discarded {
+			tr.hasRetainedCheckpoint = false
+			tr.receiveOpID = receivecontract.OperationID{}
+			tr.restartReusableBytes = 0
+			tr.canRetry = false
+		}
+		a.snapshotLocked()
+	})
+	return nil
+}
+
+func (a *Application) receiveDismissLocked(request Request) error {
+	tr, ok := a.receives[request.OperationID]
+	if !ok {
+		return errors.New("receive transfer not found")
+	}
+	if tr.running() || tr.discarding {
+		return errors.New("active receive transfer cannot be dismissed")
+	}
+	delete(a.receives, tr.id)
+	return nil
+}
+
+func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
+	tr.pauseRequested = false
+	tr.err = nil
+	tr.itemFailures = nil
+	tr.omittedItemFailures = 0
+	tr.bytesPerSecond = 0
+	tr.hasSourceDrift = false
+	tr.needsNewLink = false
+	tr.state = ReceiveTransferPreparing
+}
+
+func (a *Application) launchReceiveTransferLocked(
+	tr *receiveTransferRecord,
+	admission engine.ReceiveOutputAdmission,
+	candidateSession *receiveSessionRecord,
+) {
+	var attached *receiveSessionRecord
+	var sessionHandle receiveSessionHandle
+	if candidateSession != nil && candidateSession.attachable() {
+		attached = candidateSession
+		sessionHandle = candidateSession.handle
+		attached.activeTransfers++
+	}
+	admitCtx, admitCancel := context.WithCancel(a.lifetime)
+	tr.admitting = true
+	tr.admitCancel = admitCancel
+	tr.attachedSession = attached
+
+	req := engine.ReceiveRequest{
+		Admission:    admission,
+		Capability:   tr.capability,
+		Only:         append([]string(nil), tr.only...),
+		Connectivity: tr.connectivity,
+		Destination:  tr.destinationRoot,
+		Diagnostics:  a.receiveDiagnosticsSink(),
+	}
+	if admission == engine.ReceiveResumeExisting {
+		req.OperationID = tr.receiveOpID
+	}
+	if tr.selection != nil {
+		copied := *tr.selection
+		req.Selection = &copied
+	}
+
+	a.work.Go(func() {
+		taskHandle, startErr := a.deps.startReceive(admitCtx, req, sessionHandle)
+		a.mu.Lock()
+		tr.admitting = false
+		tr.admitCancel = nil
+		if startErr != nil {
+			a.detachTransferSessionLocked(tr)
+			switch {
+			case tr.pauseRequested && !a.closing:
+				tr.state = ReceiveTransferPaused
+				tr.err = nil
+			case isCancellationError(startErr) || a.closing:
+				tr.state = ReceiveTransferCancelled
+				tr.err = nil
+			default:
+				tr.state = ReceiveTransferFailed
+				tr.err = engineFailure("receive_failed", startErr)
+			}
+			tr.canRetry = true
+			a.snapshotLocked()
+			a.mu.Unlock()
+			return
+		}
+		tr.task = taskHandle
+		if a.closing || tr.pauseRequested {
+			taskHandle.Cancel()
+		}
+		a.readers.Add(1)
+		go a.observeReceiveTask(tr, taskHandle)
+		a.snapshotLocked()
+		a.mu.Unlock()
+	})
+}
+
+func (a *Application) observeReceiveTask(tr *receiveTransferRecord, handle receiveTaskHandle) {
+	defer a.readers.Done()
+	events := handle.Observations()
+	changed := handle.Changes()
+	snap := handle.Snapshot()
+	a.mu.Lock()
+	a.applyReceiveTaskSnapshotLocked(tr, handle, snap)
+	a.snapshotLocked()
+	a.mu.Unlock()
+
+	for snap.Result == nil || events != nil {
+		if snap.Result != nil {
+			changed = nil
+		}
+		select {
+		case <-changed:
+			changed = handle.Changes()
+			snap = handle.Snapshot()
+			a.mu.Lock()
+			a.applyReceiveTaskSnapshotLocked(tr, handle, snap)
+			a.snapshotLocked()
+			a.mu.Unlock()
+		case record, ok := <-events:
+			if !ok {
+				events = nil
+			} else {
+				a.logObservation(tr.id, record)
+			}
+		}
+	}
+	if a.deps.addDropped != nil && snap.Result != nil {
+		a.deps.addDropped(snap.Result.Observations.CapacityDropped)
+	}
+}
+
+func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, handle receiveTaskHandle, snap engine.ReceiveSnapshot) {
+	if tr.task != handle {
+		return
+	}
+	if !snap.Operation.IsZero() {
+		tr.receiveOpID = snap.Operation
+	}
+	if snap.Destination != "" {
+		tr.destination = snap.Destination
+		tr.destinationAdjusted = snap.DestinationAdjusted
+	}
+	if snap.ContentPath != "" {
+		tr.contentPath = snap.ContentPath
+	}
+	p := snap.Progress
+	tr.discoveredFiles = p.DiscoveredFiles
+	tr.discoveredBytes = p.DiscoveredBytes
+	tr.publishedFiles = p.PublishedFiles
+	tr.publishedBytes = p.PublishedBytes
+	tr.completedBytes = p.CompletedBytes()
+	tr.restartReusableBytes = p.RestartReusableBytes
+	tr.discoveryComplete = p.Discovery == transfer.DiscoveryComplete
+	tr.countersExact = p.CountersExact
+	tr.sourceOmittedEntries = p.SourceOmittedEntries
+
+	if snap.Result == nil {
+		tr.bytesPerSecond = snap.BytesPerSecond
+		if tr.pauseRequested {
+			tr.state = ReceiveTransferPausing
+			tr.bytesPerSecond = 0
+			return
+		}
+		switch snap.Phase {
+		case engine.ReceiveRunning:
+			tr.state = ReceiveTransferDownloading
+		case engine.ReceiveReconnecting:
+			tr.state = ReceiveTransferReconnecting
+		case engine.ReceiveStopping:
+			tr.state = ReceiveTransferPausing
+		default:
+			tr.state = ReceiveTransferPreparing
+		}
+		return
+	}
+
+	// Terminal settlement: detach from session exactly once and freeze terminal flags.
+	result := snap.Result
+	tr.task = nil
+	tr.bytesPerSecond = 0
+	a.detachTransferSessionLocked(tr)
+
+	rec := result.Value.Recovery
+	tr.shareStopped = rec.ShareStopped()
+	tr.hasSourceDrift = rec.HasSourceDrift
+	tr.needsNewLink = rec.NeedsNewLink()
+	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
+	tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && rec.Retention == engine.ReceiveRetentionCheckpoints
+	tr.itemFailures, tr.omittedItemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
+
+	switch {
+	case result.Outcome == engine.OutcomeSuccess:
+		tr.state = ReceiveTransferCompleted
+		tr.err = nil
+		tr.canRetry = false
+		tr.hasRetainedCheckpoint = false
+		tr.restartReusableBytes = 0
+	case tr.pauseRequested:
+		tr.state = ReceiveTransferPaused
+		tr.err = nil
+		tr.canRetry = !rec.NeedsNewLink()
+	case result.Outcome == engine.OutcomeCancelled:
+		tr.state = ReceiveTransferCancelled
+		tr.err = nil
+		tr.canRetry = !rec.NeedsNewLink()
+	case result.Outcome == engine.OutcomePaused:
+		tr.state = ReceiveTransferPaused
+		tr.err = receiveTerminalFailure(result)
+		tr.canRetry = rec.Retryable()
+	case result.Outcome == engine.OutcomePartial:
+		tr.state = ReceiveTransferPartial
+		tr.err = receiveTerminalFailure(result)
+		tr.canRetry = rec.Retryable()
+	default:
+		tr.state = ReceiveTransferFailed
+		tr.err = receiveTerminalFailure(result)
+		tr.canRetry = rec.Retryable() || (!tr.hasRetainedCheckpoint && !rec.NeedsNewLink())
+	}
+}
+
+func (a *Application) detachTransferSessionLocked(tr *receiveTransferRecord) {
+	rec := tr.attachedSession
+	if rec == nil {
+		return
+	}
+	tr.attachedSession = nil
+	if rec.activeTransfers > 0 {
+		rec.activeTransfers--
+	}
+	a.releaseReceiveSessionIfUnusedLocked(rec)
+}
+
+func (a *Application) closeReceiveLocked() {
+	for _, rec := range a.receiveSessions {
+		rec.stageActive = false
+		if rec.browseCancel != nil {
+			rec.browseCancel()
+			rec.browseCancel = nil
+		}
+		if rec.openCancel != nil {
+			rec.openCancel()
+			rec.openCancel = nil
+		}
+		if rec.handle != nil {
+			rec.handle.Close()
+		}
+	}
+	a.receiveStage = nil
+	for _, tr := range a.receives {
+		if tr.admitCancel != nil {
+			tr.admitCancel()
+		}
+		if tr.task != nil {
+			tr.task.Cancel()
+		}
+	}
+}
+
+func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receiveSessionRecord, link.Link, engine.ConnectivityPolicy, error) {
+	if input.SessionID != "" {
+		rec := a.receiveSessions[input.SessionID]
+		if rec == nil || !rec.hasCapability {
+			return nil, link.Link{}, 0, errors.New("receive session not found")
+		}
+		connectivity := rec.connectivity
+		if strings.TrimSpace(input.Connectivity) != "" {
+			parsed, err := parseConnectivityOrDefault(input.Connectivity)
+			if err != nil {
+				return nil, link.Link{}, 0, requestError{code: "invalid_connectivity", err: err}
+			}
+			connectivity = parsed
+		}
+		return rec, rec.capability, connectivity, nil
+	}
+	connectivity, err := parseConnectivityOrDefault(input.Connectivity)
+	if err != nil {
+		return nil, link.Link{}, 0, requestError{code: "invalid_connectivity", err: err}
+	}
+	capability, err := engine.ResolveReceiveLink(engine.ReceiveLinkInput{
+		URL:         strings.TrimSpace(input.URL),
+		SeparateKey: strings.TrimSpace(input.SeparateKey),
+	})
+	if err != nil {
+		return nil, link.Link{}, 0, classifyReceiveLinkError(err)
+	}
+	return nil, capability, connectivity, nil
+}
+
+func buildReceiveSelection(input *ReceiveInput) ([]string, *transfer.SelectionRules, error) {
+	mode := strings.TrimSpace(input.SelectionMode)
+	switch mode {
+	case "", receiveSelectionAll:
+		return nil, nil, nil
+	case receiveSelectionPaths:
+		if len(input.Paths) == 0 {
+			return nil, nil, errors.New("paths selection requires at least one path")
+		}
+		if _, err := transfer.NewPathSelectionRules(input.Paths); err != nil {
+			return nil, nil, err
+		}
+		return append([]string(nil), input.Paths...), nil, nil
+	case receiveSelectionExcludeNodes:
+		overrides := make([]transfer.SelectionOverride, 0, len(input.ExcludeDirectoryIDs)+len(input.ExcludeFileIDs))
+		for _, rawDir := range input.ExcludeDirectoryIDs {
+			id, err := decodeDirectoryID(rawDir)
+			if err != nil {
+				return nil, nil, err
+			}
+			overrides = append(overrides, transfer.SelectionOverride{DirectoryID: id, Selected: false})
+		}
+		for _, rawFile := range input.ExcludeFileIDs {
+			id, err := decodeFileID(rawFile)
+			if err != nil {
+				return nil, nil, err
+			}
+			overrides = append(overrides, transfer.SelectionOverride{FileID: id, Selected: false})
+		}
+		rules, err := transfer.NewSelectionRules(true, overrides)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, &rules, nil
+	default:
+		return nil, nil, errors.New("unsupported selection_mode")
+	}
+}
+
+func resolveReceiveDisplayMeta(input *ReceiveInput, rec *receiveSessionRecord, only []string) (name, kind string) {
+	name = strings.TrimSpace(input.DisplayName)
+	kind = strings.TrimSpace(input.DisplayKind)
+	if name == "" {
+		switch {
+		case len(only) == 1:
+			name = path.Base(only[0])
+		case len(only) > 1:
+			name = path.Base(only[0])
+		case rec != nil && rec.singleFile != nil:
+			name = rec.singleFile.Name
+		case rec != nil && len(rec.breadcrumbs) == 1 && len(rec.entries) == 1:
+			name = rec.entries[0].Name
+		default:
+			name = "Shared files"
+		}
+	}
+	if kind == "" {
+		switch {
+		case len(only) > 1:
+			kind = "selection"
+		case len(only) == 1:
+			kind = "file"
+		case rec != nil && rec.singleFile != nil:
+			kind = "file"
+		default:
+			kind = "directory"
+		}
+	}
+	return name, kind
+}

@@ -426,3 +426,22 @@ fn relative_age_handles_maximum_durations_without_overflow() {
         );
     }
 }
+
+#[test]
+fn byte_speed_and_eta_formatting_is_readable() {
+    assert_eq!(Language::format_bytes(0), "0 B");
+    assert_eq!(Language::format_bytes(512), "512 B");
+    assert_eq!(Language::format_bytes(1536), "1.5 KB");
+    assert_eq!(Language::format_bytes(12 * 1024 * 1024), "12.0 MB");
+    assert_eq!(Language::format_speed(2 * 1024 * 1024), "2.0 MB/s");
+    assert_eq!(Language::English.format_eta(0, 100), None);
+    assert_eq!(Language::English.format_eta(100, 0), None);
+    assert_eq!(
+        Language::English.format_eta(125, 10).as_deref(),
+        Some("13s left")
+    );
+    assert_eq!(
+        Language::SimplifiedChinese.format_eta(120, 2).as_deref(),
+        Some("剩余 1 分钟")
+    );
+}

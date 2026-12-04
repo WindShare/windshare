@@ -236,7 +236,12 @@ impl Desktop {
         self.runtime.is_preview()
             || matches!(
                 page,
-                Page::Share | Page::Shares | Page::Settings | Page::SuperShare
+                Page::Share
+                    | Page::Receive
+                    | Page::Shares
+                    | Page::Transfers
+                    | Page::Settings
+                    | Page::SuperShare
             )
     }
 
@@ -287,6 +292,7 @@ impl Desktop {
         }
         self.network_ui.prune_expanded(&model.preferences);
         self.project_native_shares(model);
+        self.sync_native_receive_state(previous_model, model, window, cx);
         let notice = model.preferences.community_notice;
         if self.community_notice.observe(notice) {
             tracing::info!(

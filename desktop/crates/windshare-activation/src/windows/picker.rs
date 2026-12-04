@@ -20,6 +20,13 @@ use windows::{
     core::{Interface, PCWSTR},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickerMode {
+    ShareFiles,
+    ShareFolders,
+    SaveDirectory,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub id: crate::IntentId,
@@ -38,7 +45,7 @@ impl Picker {
     /// The worker panics if its dialog state mutex is poisoned.
     pub fn start(
         owner: isize,
-        folders: bool,
+        mode: PickerMode,
         title: String,
     ) -> std::io::Result<(Self, async_channel::Receiver<PickerResult>)> {
         let state = Arc::new(Mutex::new(State::default()));
@@ -47,8 +54,8 @@ impl Picker {
         std::thread::Builder::new()
             .name("windshare-picker".into())
             .spawn(move || {
-                let result = choose(owner, folders, &title, &dialog_state)
-                    .map_err(|error| error.to_string());
+                let result =
+                    choose(owner, mode, &title, &dialog_state).map_err(|error| error.to_string());
                 dialog_state.lock().expect("picker state").window = None;
                 let _ = sender.send_blocking(result);
             })?;
@@ -78,7 +85,7 @@ impl Drop for Picker {
 
 fn choose(
     owner: isize,
-    folders: bool,
+    mode: PickerMode,
     title: &str,
     state: &Arc<Mutex<State>>,
 ) -> anyhow::Result<Option<Vec<PathBuf>>> {
@@ -91,10 +98,13 @@ fn choose(
     let title = wide(title);
     // SAFETY: the dialog and cancellation window remain alive through Show.
     unsafe {
-        let mut options = FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT;
-        if folders {
-            options |= FOS_PICKFOLDERS;
-        }
+        let options = match mode {
+            PickerMode::ShareFiles => FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT,
+            PickerMode::ShareFolders => {
+                FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_PICKFOLDERS
+            }
+            PickerMode::SaveDirectory => FOS_FORCEFILESYSTEM | FOS_PICKFOLDERS,
+        };
         dialog.SetOptions(options)?;
         dialog.SetTitle(PCWSTR(title.as_ptr()))?;
         if state.lock().expect("picker state").cancelled {

@@ -86,6 +86,16 @@ type getReceiverRecovery struct {
 }
 
 func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest, hasRetainedOperation bool, observation getObservation) (*getReceiverSession, stepOutcome) {
+	return a.connectGetReceiverWithProgress(ctx, request, hasRetainedOperation, observation, nil)
+}
+
+func (a *runner) connectGetReceiverWithProgress(
+	ctx context.Context,
+	request preparedRequest,
+	hasRetainedOperation bool,
+	observation getObservation,
+	catalogProgress receiversession.CatalogScanProgressObserver,
+) (*getReceiverSession, stepOutcome) {
 	options := a.receiverRecoveryOptions
 	options.WaitTimeout = request.waitTimeout
 	options.Observe = observation.receiverRecovery
@@ -100,9 +110,12 @@ func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest
 			ResolveEndpoints: a.resolveEndpoints,
 			Dial:             a.receiverDial,
 			Receiver: liveshare.ReceiverConfig{
-				Capacity:   a.receiveCapacity,
-				Capability: request.link, ContentRoutePolicy: receiverRoutePolicy(request.connectivity),
-				PeerControls: v2signal.ReceiverControlValidator{}, ProtocolObservations: observation.protocolObservations(),
+				Capacity:                          a.receiveCapacity,
+				Capability:                        request.link,
+				ContentRoutePolicy:                receiverRoutePolicy(request.connectivity),
+				CatalogProgress:                   catalogProgress,
+				PeerControls:                      v2signal.ReceiverControlValidator{},
+				ProtocolObservations:              observation.protocolObservations(),
 				LaneSettlementObservationCapacity: observation.laneSettlementObservationCapacity(),
 			},
 			DialOptions: relayv2.DialOptions{LifecycleObservationCapacity: observation.relayObservationCapacity()},

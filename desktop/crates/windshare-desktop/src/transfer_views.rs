@@ -1,13 +1,345 @@
-use crate::localization::{Text, language};
 use crate::{
     desktop::Desktop,
+    live::Runtime,
+    localization::{Language, Text, language},
     model::{Action, Transfer, TransferState},
+    motion::{SpiritMood, scaled_spirit},
+    receiving::{content_path_text, file_icon_for_name, short_folder_name},
 };
 use gpui::{Div, prelude::*, px};
-use windshare_ui::{ButtonStyle, FONT, Icon, Theme, Tone, column, row};
+use std::fmt::Write as _;
+use windshare_host::{ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState};
+use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row};
+
+const MAX_ITEM_FAILURE_HINTS: usize = 2;
 
 impl Desktop {
     pub fn transfers_page(&self, theme: Theme, cx: &Context<Self>) -> Div {
+        if self.runtime.is_preview() {
+            return self.preview_transfers_page(theme, cx);
+        }
+        self.native_transfers_page(theme, cx)
+    }
+
+    fn native_transfers_page(&self, theme: Theme, cx: &Context<Self>) -> Div {
+        let locale = language(cx);
+        let Runtime::Native(session) = &self.runtime else {
+            return column();
+        };
+        let receives = &session.model(cx).receives;
+        if receives.is_empty() {
+            return theme
+                .card()
+                .rounded(px(24.))
+                .p(px(44.))
+                .items_center()
+                .gap(px(18.))
+                .child(scaled_spirit(
+                    "empty-transfers-spirit",
+                    SpiritMood::Idle,
+                    Tone::Lavender,
+                    0.72,
+                    cx.reduce_motion(),
+                ))
+                .child(theme.heading(locale.text(Text::NoTransfers), 22.))
+                .child(
+                    Self::button(
+                        "empty-receive-action",
+                        locale.text(Text::ReceiveFilesAction),
+                        Icon::Download,
+                        ButtonStyle::Tinted(Tone::Lavender),
+                        Action::Receive,
+                        cx,
+                    )
+                    .large(),
+                );
+        }
+
+        let active = receives.iter().filter(|item| item.is_active()).count();
+        theme
+            .card()
+            .p(px(28.))
+            .gap(px(22.))
+            .child(theme.section_header(
+                locale.text(Text::FileTransfers),
+                &locale.active_transfers(active),
+            ))
+            .children(receives.iter().enumerate().map(|(index, transfer)| {
+                column()
+                    .gap(px(22.))
+                    .child(Self::native_transfer_row(theme, index, transfer, cx))
+                    .when(index + 1 < receives.len(), |el| el.child(theme.separator()))
+            }))
+    }
+
+    fn native_transfer_row(
+        theme: Theme,
+        index: usize,
+        transfer: &ReceiveTransfer,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let (symbol, tone) = native_transfer_icon(transfer);
+        let display_name = Language::safe_display_name(&transfer.name);
+        let folder_label = locale.save_to_folder(&short_folder_name(&transfer.destination_root));
+        let percent = transfer
+            .progress_fraction()
+            .map(|ratio| format!("{:.0}%", (ratio * 100.0).trunc()));
+        let fraction = transfer.progress_fraction().unwrap_or(0.0);
+        let show_bar = transfer.is_active()
+            || transfer.state == ReceiveTransferState::Completed
+            || (transfer.state == ReceiveTransferState::Paused && transfer.discovered_bytes > 0);
+        let metrics = Self::transfer_metrics_summary(transfer, locale);
+
+        row()
+            .gap(px(18.))
+            .items_start()
+            .child(theme.icon_tile(symbol, tone, 48.))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(10.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(theme.heading(display_name, 17.).truncate())
+                                    .child(theme.caption(folder_label)),
+                            )
+                            .when_some(percent, |el, pct| {
+                                el.child(
+                                    theme
+                                        .label(pct, 15.)
+                                        .font_family(FONT)
+                                        .text_color(tone.text(theme)),
+                                )
+                            }),
+                    )
+                    .when(show_bar, |col| col.child(theme.progress(fraction, tone)))
+                    .child(
+                        row()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(10.))
+                            .child(Self::transfer_status_and_route(theme, transfer, locale))
+                            .when(!metrics.is_empty(), |el| el.child(theme.caption(metrics))),
+                    )
+                    .when_some(
+                        Self::transfer_error_caption(theme, transfer, locale),
+                        gpui::ParentElement::child,
+                    ),
+            )
+            .child(Self::native_transfer_actions(index, transfer, cx))
+    }
+
+    fn native_transfer_actions(
+        index: usize,
+        transfer: &ReceiveTransfer,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let op_id = transfer.operation_id.clone();
+        let mut actions = row().gap(px(6.)).flex_shrink_0();
+
+        if transfer.state == ReceiveTransferState::Completed {
+            let target = transfer.reveal_target().to_owned();
+            actions = actions.child(
+                Button::new(("rx-open", index), locale.text(Text::OpenFolder))
+                    .icon(Icon::Folder)
+                    .style(ButtonStyle::Secondary)
+                    .compact()
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.reveal_received_path(&target, cx);
+                    })),
+            );
+        }
+        if transfer.can_pause {
+            let pause_id = op_id.clone();
+            actions = actions.child(
+                Button::new(("rx-pause", index), "")
+                    .icon(Icon::Pause)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .tooltip(locale.text(Text::PauseTransfer))
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.pause_native_receive(&pause_id, cx);
+                    })),
+            );
+        } else if transfer.state == ReceiveTransferState::Pausing {
+            actions = actions.child(
+                Button::new(("rx-pausing", index), "")
+                    .icon(Icon::Pause)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .disabled(true)
+                    .tooltip(locale.text(Text::Pausing)),
+            );
+        }
+        if transfer.can_resume {
+            let resume_id = op_id.clone();
+            let (label, tip) = if transfer.state == ReceiveTransferState::Paused {
+                (Text::Resume, Text::ResumeTransfer)
+            } else {
+                (Text::Retry, Text::Retry)
+            };
+            actions = actions.child(
+                Button::new(("rx-resume", index), locale.text(label))
+                    .icon(Icon::Play)
+                    .style(ButtonStyle::Secondary)
+                    .compact()
+                    .tooltip(locale.text(tip))
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.resume_native_receive(&resume_id, cx);
+                    })),
+            );
+        } else if transfer.can_redownload {
+            let redl_id = op_id.clone();
+            actions = actions.child(
+                Button::new(("rx-redownload", index), locale.text(Text::Redownload))
+                    .icon(Icon::Refresh)
+                    .style(ButtonStyle::Secondary)
+                    .compact()
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.redownload_native_receive(&redl_id, cx);
+                    })),
+            );
+        }
+        if transfer.can_discard {
+            let discard_id = op_id.clone();
+            actions = actions.child(
+                Button::new(("rx-discard", index), "")
+                    .icon(Icon::Trash)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .tooltip(locale.text(Text::DiscardPartial))
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.discard_native_receive(&discard_id, cx);
+                    })),
+            );
+        }
+        if transfer.can_dismiss {
+            actions = actions.child(
+                Button::new(("rx-dismiss", index), "")
+                    .icon(Icon::Close)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .tooltip(locale.text(Text::Dismiss))
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.dismiss_native_receive(&op_id, cx);
+                    })),
+            );
+        }
+        actions
+    }
+
+    pub(crate) fn transfer_status_and_route(
+        theme: Theme,
+        transfer: &ReceiveTransfer,
+        locale: Language,
+    ) -> Div {
+        let status_text = match transfer.state {
+            ReceiveTransferState::Preparing => Text::PreparingDownload,
+            ReceiveTransferState::Downloading => Text::Transferring,
+            ReceiveTransferState::Reconnecting => Text::Reconnecting,
+            ReceiveTransferState::Pausing => Text::Pausing,
+            ReceiveTransferState::Paused => Text::Paused,
+            ReceiveTransferState::Completed => Text::Complete,
+            ReceiveTransferState::Partial => Text::PartialTransfer,
+            ReceiveTransferState::Failed => Text::TransferFailed,
+            ReceiveTransferState::Cancelled => Text::TransferCancelled,
+        };
+        let show_route = transfer.is_active();
+        row()
+            .gap(px(8.))
+            .flex_wrap()
+            .child(theme.caption(locale.text(status_text)))
+            .when(show_route, |el| {
+                el.when_some(transfer.content_path, |inner, path| {
+                    let (label, tone) = content_path_text(path);
+                    inner.child(theme.badge(locale.text(label), tone))
+                })
+            })
+            .when(transfer.share_stopped && !transfer.is_active(), |el| {
+                el.child(theme.badge(locale.text(Text::ShareEnded), Tone::Neutral))
+            })
+    }
+
+    pub(crate) fn transfer_metrics_summary(transfer: &ReceiveTransfer, locale: Language) -> String {
+        let mut parts = Vec::new();
+        if transfer.discovered_bytes > 0 {
+            if transfer.state == ReceiveTransferState::Completed {
+                parts.push(Language::format_bytes(transfer.discovered_bytes));
+            } else {
+                parts.push(format!(
+                    "{} / {}",
+                    Language::format_bytes(transfer.completed_bytes),
+                    Language::format_bytes(transfer.discovered_bytes)
+                ));
+            }
+        } else if transfer.completed_bytes > 0 {
+            parts.push(Language::format_bytes(transfer.completed_bytes));
+        }
+        if transfer.discovered_files > 1 {
+            parts.push(locale.files_progress(transfer.published_files, transfer.discovered_files));
+        }
+        if transfer.state == ReceiveTransferState::Downloading && transfer.bytes_per_second > 0 {
+            parts.push(Language::format_speed(transfer.bytes_per_second));
+            let remaining = transfer
+                .discovered_bytes
+                .saturating_sub(transfer.completed_bytes);
+            if let Some(eta) = locale.format_eta(remaining, transfer.bytes_per_second) {
+                parts.push(eta);
+            }
+        }
+        parts.join(" · ")
+    }
+
+    pub(crate) fn transfer_error_caption(
+        theme: Theme,
+        transfer: &ReceiveTransfer,
+        locale: Language,
+    ) -> Option<Div> {
+        let mut lines = Vec::new();
+        if let Some(error) = transfer.error.as_ref() {
+            lines.push(locale.failure_message(error));
+        } else if transfer.has_source_drift {
+            lines.push(locale.text(Text::SourceDriftHint).to_owned());
+        }
+        if !transfer.item_failures.is_empty() {
+            let names: Vec<String> = transfer
+                .item_failures
+                .iter()
+                .take(MAX_ITEM_FAILURE_HINTS)
+                .map(|item| Language::safe_display_name(&item.path))
+                .collect();
+            let mut summary = names.join(", ");
+            let extra = transfer
+                .item_failures
+                .len()
+                .saturating_sub(MAX_ITEM_FAILURE_HINTS) as u64
+                + transfer.omitted_item_failures;
+            if extra > 0 {
+                let _ = write!(summary, " (+{extra})");
+            }
+            lines.push(summary);
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        Some(
+            theme
+                .caption(lines.join(" · "))
+                .text_color(Tone::Rose.text(theme)),
+        )
+    }
+
+    fn preview_transfers_page(&self, theme: Theme, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         let active = self
             .transfers
@@ -25,14 +357,14 @@ impl Desktop {
             .children(self.transfers.iter().enumerate().map(|(index, transfer)| {
                 column()
                     .gap(px(24.))
-                    .child(self.transfer_row(theme, index, transfer, cx))
+                    .child(self.preview_transfer_row(theme, index, transfer, cx))
                     .when(index + 1 < self.transfers.len(), |el| {
                         el.child(theme.separator())
                     })
             }))
     }
 
-    fn transfer_row(
+    fn preview_transfer_row(
         &self,
         theme: Theme,
         index: usize,
@@ -120,4 +452,20 @@ impl Desktop {
                 }),
             )
     }
+}
+
+fn native_transfer_icon(transfer: &ReceiveTransfer) -> (Icon, Tone) {
+    let symbol = match transfer.kind {
+        ReceiveTransferKind::File => file_icon_for_name(&transfer.name).0,
+        ReceiveTransferKind::Directory => Icon::Folder,
+        ReceiveTransferKind::Selection => Icon::Download,
+    };
+    let tone = match transfer.state {
+        ReceiveTransferState::Completed => Tone::Mint,
+        ReceiveTransferState::Failed => Tone::Rose,
+        ReceiveTransferState::Partial => Tone::Peach,
+        ReceiveTransferState::Paused | ReceiveTransferState::Cancelled => Tone::Neutral,
+        _ => Tone::Lavender,
+    };
+    (symbol, tone)
 }

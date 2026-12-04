@@ -14,6 +14,8 @@ type requestResultLog struct {
 	SourceOperationID string `json:"source_operation_id,omitempty"`
 	TaskID            string `json:"task_id,omitempty"`
 	SetupID           string `json:"setup_id,omitempty"`
+	SessionID         string `json:"session_id,omitempty"`
+	SelectionMode     string `json:"selection_mode,omitempty"`
 	PathCount         int    `json:"path_count,omitempty"`
 	RelayOrigin       string `json:"relay_origin,omitempty"`
 	FrontendOrigin    string `json:"frontend_origin,omitempty"`
@@ -58,8 +60,61 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 				fields.FrontendOrigin = endpointOrigin(request.Setup.FrontURL)
 			}
 		}
+	case "receive_open", "receive_browse", "receive_download":
+		if request.Receive != nil {
+			// Never log user-supplied URLs, separate keys, destination paths, or filenames.
+			fields.SessionID = request.Receive.SessionID
+			fields.SelectionMode = request.Receive.SelectionMode
+			fields.PathCount = len(request.Receive.Paths)
+		}
 	}
 	a.deps.log("host.request_result", fields)
+}
+
+func (a *Application) logReceiveSessionState(view *ReceiveSessionView) {
+	if view == nil {
+		a.deps.log("host.receive_session_state", map[string]any{"state": "cleared"})
+		return
+	}
+	fields := map[string]any{
+		"session_id":   view.SessionID,
+		"state":        view.State,
+		"loading_page": view.LoadingPage,
+		"page_index":   view.PageIndex,
+		"entry_count":  len(view.Entries),
+	}
+	if view.ContentPath != "" {
+		fields["content_path"] = view.ContentPath
+	}
+	if view.Error != nil {
+		fields["error_code"] = view.Error.Code
+		if view.Error.EngineCode != "" {
+			fields["engine_error_code"] = view.Error.EngineCode
+		}
+	}
+	if view.PageError != nil {
+		fields["page_error_code"] = view.PageError.Code
+	}
+	a.deps.log("host.receive_session_state", fields)
+}
+
+func (a *Application) logReceiveState(view ReceiveView) {
+	fields := map[string]any{
+		"operation_id":         view.OperationID,
+		"receive_operation_id": view.ReceiveOperationID,
+		"session_id":           view.SessionID,
+		"state":                view.State,
+		"content_path":         view.ContentPath,
+		"discovered_files":     view.DiscoveredFiles,
+		"published_files":      view.PublishedFiles,
+	}
+	if view.Error != nil {
+		fields["error_code"] = view.Error.Code
+		if view.Error.EngineCode != "" {
+			fields["engine_error_code"] = view.Error.EngineCode
+		}
+	}
+	a.deps.log("host.receive_state", fields)
 }
 
 func (a *Application) logShareState(share Share) {

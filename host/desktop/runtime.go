@@ -9,9 +9,12 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
 	"github.com/windshare/windshare/internal/diaglog"
@@ -116,6 +119,29 @@ func Start(network *networkconfig.Config, redemption RedemptionService) (*Host, 
 				return nil, err
 			}
 			return task, nil
+		},
+		openReceiveSession: func(ctx context.Context, request engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
+			session, err := application.OpenReceiveSession(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			return &engineReceiveSessionAdapter{session: session}, nil
+		},
+		startReceive: func(ctx context.Context, request engine.ReceiveRequest, sessionHandle receiveSessionHandle) (receiveTaskHandle, error) {
+			if adapter, ok := sessionHandle.(*engineReceiveSessionAdapter); ok && adapter != nil {
+				request.Session = adapter.session
+			}
+			if request.Output == nil {
+				request.Output = filesystem.FilesystemOutput{RootPath: request.Destination, CreateRoot: true}
+			}
+			task, err := application.StartReceive(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			return task, nil
+		},
+		discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			return filesystem.Recovery(root).Discard(ctx, id)
 		},
 		close: application.Close, load: relayconfig.Load, log: log.Record, addDropped: log.AddDropped,
 		setup:       setup.run,

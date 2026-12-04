@@ -61,6 +61,39 @@ fn notifications_default_to_enabled_and_survive_restart() {
 }
 
 #[test]
+fn receive_connectivity_defaults_to_auto_and_survives_restart() {
+    assert_eq!(
+        ReceiveConnectivityPreference::default(),
+        ReceiveConnectivityPreference::Auto
+    );
+    assert_round_trip(&ReceiveConnectivityPreference::ALL);
+}
+
+#[test]
+fn download_directory_persists_custom_path_and_resets_cleanly() {
+    let directory = tempfile::tempdir().unwrap();
+    let pref_path = directory.path().join("desktop").join("download_directory");
+    let custom_dir = directory.path().join("SavedFiles");
+
+    let mut settings = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
+    assert_eq!(settings.custom, None);
+    assert_eq!(settings.persistence, Persistence::Saved);
+
+    settings.select(custom_dir.clone());
+    assert_eq!(settings.persistence, Persistence::Saved);
+    assert_eq!(settings.effective_path(), custom_dir);
+    assert_eq!(settings.display_name(), "SavedFiles");
+
+    let reopened = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
+    assert_eq!(reopened.custom, Some(custom_dir));
+
+    settings.reset_to_default();
+    assert_eq!(settings.persistence, Persistence::Saved);
+    assert_eq!(settings.custom, None);
+    assert!(!pref_path.exists());
+}
+
+#[test]
 fn appearance_and_language_save_independently() {
     let directory = tempfile::tempdir().unwrap();
     let language_path = directory.path().join(LanguageChoice::KEY);

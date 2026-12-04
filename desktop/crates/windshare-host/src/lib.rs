@@ -8,6 +8,7 @@ mod admission;
 mod config_failure;
 mod connection;
 mod model;
+mod receive;
 mod request;
 mod setup;
 mod supershare;
@@ -43,9 +44,12 @@ pub fn check_host() -> anyhow::Result<()> {
 
 pub use model::{
     BlockingReason, Completion, Connection, CreationBlock, Failure, Model, Operation,
-    OperationState, Outcome, RecoveryAction, RelayAvailability, RelayStatus, SelectedRoot,
-    Selection, SelectionCollision, SenderTrace, SenderTraceChange, Share, ShareState, Snapshot,
-    SourceOmission, SourceOmissions, StopReason,
+    OperationState, Outcome, ReceiveBreadcrumb, ReceiveBrowseInput, ReceiveConnectivity,
+    ReceiveContentPath, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure,
+    ReceiveOpenInput, ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
+    ReceiveTransferKind, ReceiveTransferState, RecoveryAction, RelayAvailability, RelayStatus,
+    SelectedRoot, Selection, SelectionCollision, SenderTrace, SenderTraceChange, Share, ShareState,
+    Snapshot, SourceOmission, SourceOmissions, StopReason,
 };
 
 use request::Command;

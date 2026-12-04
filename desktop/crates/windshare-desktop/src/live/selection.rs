@@ -53,7 +53,12 @@ impl Desktop {
                     Text::ChooseFiles
                 })
                 .to_owned();
-            match windshare_activation::windows::picker::Picker::start(owner, folders, title) {
+            let mode = if folders {
+                windshare_activation::windows::picker::PickerMode::ShareFolders
+            } else {
+                windshare_activation::windows::picker::PickerMode::ShareFiles
+            };
+            match windshare_activation::windows::picker::Picker::start(owner, mode, title) {
                 Ok((picker, receiver)) => {
                     session.picker = Some(picker);
                     receiver
@@ -96,6 +101,87 @@ impl Desktop {
                     Ok(_) => tracing::info!(event = "desktop.selection_cancelled"),
 
                     Err(error) => session.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn choose_save_directory(&mut self, window: &Window, cx: &Context<Self>) {
+        if self.runtime.selection_disabled(cx) {
+            return;
+        }
+        if let Runtime::Native(session) = &mut self.runtime {
+            if session.picking {
+                return;
+            }
+            session.picking = true;
+            session.error = None;
+        }
+        let title = language(cx).text(Text::ChooseSaveFolder).to_owned();
+        #[cfg(not(windows))]
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(title.into()),
+        });
+        #[cfg(windows)]
+        let selection = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let owner = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+                Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+                _ => 0,
+            };
+            match windshare_activation::windows::picker::Picker::start(
+                owner,
+                windshare_activation::windows::picker::PickerMode::SaveDirectory,
+                title,
+            ) {
+                Ok((picker, receiver)) => {
+                    if let Runtime::Native(session) = &mut self.runtime {
+                        session.picker = Some(picker);
+                    }
+                    receiver
+                }
+                Err(error) => {
+                    if let Runtime::Native(session) = &mut self.runtime {
+                        session.picking = false;
+                        session.error = Some(error.to_string());
+                    }
+                    return;
+                }
+            }
+        };
+        tracing::info!(event = "desktop.save_directory_picker_opened");
+        cx.spawn_in(window, async move |view, cx| {
+            #[cfg(not(windows))]
+            let result = selection
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|value| value.map_err(|error| error.to_string()));
+            #[cfg(windows)]
+            let result = selection
+                .recv()
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(std::convert::identity);
+            let _ = view.update_in(cx, |this, _, cx| {
+                if let Runtime::Native(session) = &mut this.runtime {
+                    session.picking = false;
+                    #[cfg(windows)]
+                    {
+                        session.picker = None;
+                    }
+                    if let Err(error) = &result {
+                        session.error = Some(error.clone());
+                    }
+                }
+                if let Ok(Some(paths)) = result
+                    && let Some(folder) = paths.into_iter().next()
+                {
+                    crate::preferences::select_download_directory(folder, cx);
                 }
                 cx.notify();
             });
