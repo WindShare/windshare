@@ -101,9 +101,36 @@ func (meter *Meter) consume(page catalog.CatalogPage) BudgetLimit {
 	}
 }
 
+// PageRetention controls optional in-memory page buffering during
+// ReadTerminalGeneration. Retention is orthogonal to Meter: exceeding a
+// retention limit releases buffered pages and continues streaming validation
+// without failing the walk.
+type PageRetention struct {
+	retainSinglePage bool
+	multiPageBytes   uint64
+}
+
 // NoPageRetention disables in-memory page buffering for callers that consume
 // entries solely through the ReadTerminalGeneration visitor callback.
-const NoPageRetention uint64 = 0
+func NoPageRetention() PageRetention {
+	return PageRetention{}
+}
+
+// RetainSinglePage buffers single-page terminal generations without retaining
+// multi-page generations.
+func RetainSinglePage() PageRetention {
+	return PageRetention{retainSinglePage: true}
+}
+
+// RetainSingleOrMultiPageWithin buffers every single-page terminal generation
+// and buffers multi-page generations whose estimated metadata bytes fit within
+// maxMultiPageBytes.
+func RetainSingleOrMultiPageWithin(maxMultiPageBytes uint64) PageRetention {
+	return PageRetention{
+		retainSinglePage: true,
+		multiPageBytes:   maxMultiPageBytes,
+	}
+}
 
 // TerminalGeneration is usable proof only when Validated is true. Source
 // exclusions do not invalidate the authenticated catalog or its terminal page.
@@ -155,16 +182,15 @@ func (generation TerminalGeneration) RetainedPageBytes() uint64 {
 // ReadTerminalGeneration validates one forward-only generation against its
 // expected authenticated scope. visit must only update disposable, bounded
 // reducer state: entries remain provisional until this function returns a
-// complete generation. retainBytes bounds optional in-memory page buffering for
-// subsequent replay and is orthogonal to meter: exceeding retainBytes drops the
-// buffered pages and continues streaming validation without failing the walk.
+// complete generation. retention configures optional in-memory page buffering
+// for subsequent replay and is orthogonal to meter.
 func ReadTerminalGeneration(
 	ctx context.Context,
 	cursor catalog.DirectoryPageCursor,
 	expectedShare catalog.ShareInstance,
 	expectedDirectory catalog.DirectoryID,
 	meter *Meter,
-	retainBytes uint64,
+	retention PageRetention,
 	visit func(catalog.Entry) error,
 ) (result TerminalGeneration, resultErr error) {
 	if ctx == nil || cursor == nil || expectedShare.IsZero() || expectedDirectory.IsZero() ||
@@ -177,7 +203,7 @@ func ReadTerminalGeneration(
 
 	var validator catalog.DirectoryGenerationValidator
 	commitments := make([]catalog.PageCommitment, 0, 1)
-	retained := newRetainedPageBuffer(retainBytes)
+	retained := newRetainedPageBuffer(retention)
 	for {
 		page, ok, err := cursor.Next(ctx)
 		if err != nil {
@@ -203,16 +229,16 @@ func ReadTerminalGeneration(
 }
 
 type retainedPageBuffer struct {
-	limit    uint64
+	policy   PageRetention
 	bytes    uint64
 	pages    []catalog.CatalogPage
 	exceeded bool
 }
 
-func newRetainedPageBuffer(limit uint64) retainedPageBuffer {
+func newRetainedPageBuffer(policy PageRetention) retainedPageBuffer {
 	return retainedPageBuffer{
-		limit:    limit,
-		exceeded: limit == 0,
+		policy:   policy,
+		exceeded: !policy.retainSinglePage && policy.multiPageBytes == 0,
 	}
 }
 
@@ -221,16 +247,31 @@ func (buffer *retainedPageBuffer) record(page catalog.CatalogPage) {
 		return
 	}
 	pageBytes := page.EstimatedMemoryBytes()
-	if pageBytes == 0 || pageBytes > buffer.limit-buffer.bytes {
-		// Release already-buffered pages as soon as retention exceeds the
-		// caller's budget so oversized directories stream in O(1) page memory.
-		buffer.exceeded = true
-		buffer.pages = nil
-		buffer.bytes = 0
+	if pageBytes == 0 {
+		buffer.drop()
+		return
+	}
+	if len(buffer.pages) == 0 {
+		// Hold page 0 provisionally so single-page generations can always reuse it;
+		// if a second page arrives, multiPageBytes decides whether to keep
+		// buffering or drop immediately to O(1) streaming memory.
+		buffer.pages = append(buffer.pages, page)
+		buffer.bytes = pageBytes
+		return
+	}
+	if buffer.bytes > buffer.policy.multiPageBytes ||
+		pageBytes > buffer.policy.multiPageBytes-buffer.bytes {
+		buffer.drop()
 		return
 	}
 	buffer.pages = append(buffer.pages, page)
 	buffer.bytes += pageBytes
+}
+
+func (buffer *retainedPageBuffer) drop() {
+	buffer.exceeded = true
+	buffer.pages = nil
+	buffer.bytes = 0
 }
 
 func (buffer *retainedPageBuffer) finish(pageCount int) *terminalGenerationPages {

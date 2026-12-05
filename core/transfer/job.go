@@ -30,11 +30,12 @@ const (
 	DefaultGenerationReplayPages = catalog.MaxDirectoryEntries
 	defaultGenerationReplayBytes = 256 << 20
 	MaximumGenerationReplayPages = catalog.MaxDirectoryEntries
-	// DefaultGenerationReplayCacheBytes bounds authenticated catalog pages kept
-	// in memory across the active directory recursion stack, matching the
-	// receiver session prefetch cap so ordinary multi-page directories replay
-	// without reopening network cursors while deep or huge trees stay bounded.
-	DefaultGenerationReplayCacheBytes uint64 = 1 << 20
+	// defaultMultiPageReplayCacheBytes bounds authenticated multi-page catalog
+	// generations retained across the active directory recursion stack.
+	// Single-page generations always reuse page 0 without consuming this budget
+	// because streaming replay already holds one page per active stack frame;
+	// oversized multi-page generations fall back to commitment-verified streaming.
+	defaultMultiPageReplayCacheBytes uint64 = 1 << 20
 )
 
 var (
@@ -256,27 +257,27 @@ type TransferJobConfig struct {
 }
 
 type TransferJob struct {
-	share              catalog.ShareInstance
-	root               catalog.DirectoryID
-	rules              SelectionRules
-	intent             ReceiveIntent
-	jobID              TransferJobID
-	session            SessionIdentity
-	selectionSpec      SelectionSpec
-	catalog            CatalogReader
-	revisions          RevisionClient
-	blocks             RangeReader
-	outputAuthority    DirectTreeMaterializer
-	settlementTimeout  time.Duration
-	queueCapacity      int
-	replayPageCapacity int
-	replayCacheBytes   uint64
-	catalogWalkLimits  catalogwalk.Limits
-	projector          ordinaryoutput.ArtifactPathProjector
-	coordinates        directTreeCoordinateProjector
-	diagnostics        diagnostics.Sink
-	revisionWait       *revisionwait.Waiter
-	progress           receiveProgressTracker
+	share                     catalog.ShareInstance
+	root                      catalog.DirectoryID
+	rules                     SelectionRules
+	intent                    ReceiveIntent
+	jobID                     TransferJobID
+	session                   SessionIdentity
+	selectionSpec             SelectionSpec
+	catalog                   CatalogReader
+	revisions                 RevisionClient
+	blocks                    RangeReader
+	outputAuthority           DirectTreeMaterializer
+	settlementTimeout         time.Duration
+	queueCapacity             int
+	replayPageCapacity        int
+	multiPageReplayCacheBytes uint64
+	catalogWalkLimits         catalogwalk.Limits
+	projector                 ordinaryoutput.ArtifactPathProjector
+	coordinates               directTreeCoordinateProjector
+	diagnostics               diagnostics.Sink
+	revisionWait              *revisionwait.Waiter
+	progress                  receiveProgressTracker
 
 	mu      sync.Mutex
 	started bool
@@ -338,8 +339,8 @@ func NewTransferJob(config TransferJobConfig) (*TransferJob, error) {
 		catalog:       config.Catalog, revisions: config.Revisions, blocks: config.Blocks,
 		outputAuthority:   config.Materializer,
 		settlementTimeout: timeout, queueCapacity: queueCapacity, replayPageCapacity: replayPageCapacity,
-		replayCacheBytes:  DefaultGenerationReplayCacheBytes,
-		catalogWalkLimits: walkLimits, projector: projector, coordinates: coordinates,
+		multiPageReplayCacheBytes: defaultMultiPageReplayCacheBytes,
+		catalogWalkLimits:         walkLimits, projector: projector, coordinates: coordinates,
 		diagnostics: config.Diagnostics, revisionWait: revisionWait, progress: newReceiveProgressTracker(),
 	}, nil
 }

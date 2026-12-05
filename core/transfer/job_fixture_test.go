@@ -357,7 +357,7 @@ func newTestTransferJob(t *testing.T, config testTransferJobConfig) (*TransferJo
 	}
 	job, err := NewTransferJob(config.production())
 	if err == nil && config.ReplayCacheBytes != nil {
-		job.replayCacheBytes = *config.ReplayCacheBytes
+		job.multiPageReplayCacheBytes = *config.ReplayCacheBytes
 	}
 	return job, err
 }

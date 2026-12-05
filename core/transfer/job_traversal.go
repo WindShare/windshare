@@ -296,7 +296,7 @@ func newJobRun(job *TransferJob, callerCtx context.Context) (*jobRun, error) {
 		matchedFiles:           make(map[catalog.FileID]struct{}),
 		unmatchedOpaqueTargets: job.rules.selectedOpaqueTargetCount(),
 		activeDirectories:      make(map[catalog.DirectoryID]struct{}),
-		replayCacheRemaining:   job.replayCacheBytes,
+		replayCacheRemaining:   job.multiPageReplayCacheBytes,
 		nodeLedger:             ledger,
 	}
 	if job.rules.requiresOpaqueSelectionSearch() {

@@ -9,11 +9,12 @@ import (
 )
 
 // replayGeneration turns terminal catalog evidence into bounded work.
-// Generations that fit within the shared active-stack replay budget replay
-// directly from already-authenticated pages without extra network round-trips;
-// larger generations reopen a streaming cursor and verify each page commitment
-// so oversized directories remain O(1) pages in memory. Empty phases proven
-// absent during the terminal walk are skipped in both paths.
+// Single-page generations and multi-page generations that fit within the shared
+// active-stack budget replay directly from already-authenticated pages without
+// extra network round-trips; oversized multi-page generations reopen a streaming
+// cursor and verify each page commitment so large directories stay O(1) pages
+// in memory. Empty phases proven absent during the terminal walk are skipped in
+// both paths.
 func (discovery *incrementalDirectoryDiscovery) replayGeneration(
 	ctx context.Context,
 	admission DirectoryAdmission,
@@ -29,7 +30,7 @@ func (discovery *incrementalDirectoryDiscovery) replayGeneration(
 	selectedSubtree := discovery.request.selected || discovery.selection.files != 0
 	if discovery.selection.files != 0 {
 		phaseSelected, err := discovery.replayGenerationPhase(
-			ctx, admission, materialization, replayGenerationFiles,
+			ctx, admission, materialization, replayGenerationFiles, !discovery.descendantDiscoveryPending,
 		)
 		if err != nil {
 			return false, err
@@ -38,7 +39,7 @@ func (discovery *incrementalDirectoryDiscovery) replayGeneration(
 	}
 	if discovery.descendantDiscoveryPending {
 		phaseSelected, err := discovery.replayGenerationPhase(
-			ctx, admission, materialization, replayGenerationDirectories,
+			ctx, admission, materialization, replayGenerationDirectories, true,
 		)
 		if err != nil {
 			return false, err
@@ -54,7 +55,7 @@ func (discovery *incrementalDirectoryDiscovery) replayOpaqueSelectionProbe(
 	selectedSubtree := discovery.opaqueSelectionFound
 	if discovery.descendantDiscoveryPending && !discovery.run.allOpaqueSelectionTargetsMatched() {
 		phaseSelected, err := discovery.replayGenerationPhase(
-			ctx, DirectoryAdmission{}, MaterializedDirectoryClaim{}, replayGenerationDirectories,
+			ctx, DirectoryAdmission{}, MaterializedDirectoryClaim{}, replayGenerationDirectories, true,
 		)
 		if err != nil {
 			return false, err
@@ -89,9 +90,10 @@ func (discovery *incrementalDirectoryDiscovery) replayGenerationPhase(
 	admission DirectoryAdmission,
 	materialization MaterializedDirectoryClaim,
 	phase generationReplayPhase,
+	finalPhase bool,
 ) (selected bool, resultErr error) {
 	if len(discovery.retainedPages) != 0 {
-		return discovery.replayRetainedPages(ctx, admission, materialization, phase)
+		return discovery.replayRetainedPages(ctx, admission, materialization, phase, finalPhase)
 	}
 	cursor, rawOpenErr := discovery.run.job.catalog.OpenDirectoryPages(ctx, discovery.request.directory)
 	err := normalizeCatalogBoundary(ctx, rawOpenErr)
@@ -138,21 +140,30 @@ func (discovery *incrementalDirectoryDiscovery) replayRetainedPages(
 	admission DirectoryAdmission,
 	materialization MaterializedDirectoryClaim,
 	phase generationReplayPhase,
+	finalPhase bool,
 ) (bool, error) {
+	if finalPhase {
+		defer discovery.releaseRetainedPages()
+	}
+	if phase == replayGenerationDirectories && len(discovery.retainedPages) > 1 {
+		// Reclaim pages without discoverable subdirectories before descending
+		// into early children so file-only trailing pages cannot starve descendants.
+		discovery.releasePagesWithoutDiscoverableDirectories()
+	}
 	selectedSubtree := false
-	// Free each page as soon as its final replay pass finishes so later
-	// subdirectories on the same directory share the reclaimed stack budget.
-	releaseAfterPage := phase == replayGenerationDirectories || !discovery.descendantDiscoveryPending
 	for index := range discovery.retainedPages {
 		if err := context.Cause(ctx); err != nil {
 			return false, fault.FromCancellation(ctx, err)
 		}
 		page := discovery.retainedPages[index]
+		if page.ShareInstance().IsZero() {
+			continue
+		}
 		pageSelected, err := discovery.replayPage(ctx, page, admission, materialization, phase)
 		if err != nil {
 			return false, err
 		}
-		if releaseAfterPage {
+		if finalPhase {
 			discovery.releaseRetainedPage(index)
 		}
 		selectedSubtree = selectedSubtree || pageSelected
@@ -162,6 +173,42 @@ func (discovery *incrementalDirectoryDiscovery) replayRetainedPages(
 		}
 	}
 	return selectedSubtree, nil
+}
+
+func (discovery *incrementalDirectoryDiscovery) releasePagesWithoutDiscoverableDirectories() {
+	for index, page := range discovery.retainedPages {
+		if page.ShareInstance().IsZero() {
+			continue
+		}
+		if !discovery.pageHasDiscoverableDirectory(page) {
+			discovery.releaseRetainedPage(index)
+		}
+	}
+}
+
+func (discovery *incrementalDirectoryDiscovery) pageHasDiscoverableDirectory(page catalog.CatalogPage) bool {
+	for entryIndex := 0; entryIndex < page.EntryCount(); entryIndex++ {
+		entry, exists := page.Entry(uint32(entryIndex))
+		if !exists {
+			continue
+		}
+		directory, isDirectory := entry.DirectoryID()
+		if !isDirectory {
+			continue
+		}
+		path, err := appendOutputPath(discovery.request.path, entry.Name())
+		if err != nil {
+			// Preserve malformed entries so replayPage surfaces the integrity fault.
+			return true
+		}
+		selected := discovery.run.job.rules.DirectorySelectedAt(
+			directory, path, discovery.request.selected,
+		)
+		if discovery.childNeedsDiscovery(directory, path, selected) {
+			return true
+		}
+	}
+	return false
 }
 
 func (discovery *incrementalDirectoryDiscovery) matchesReplayPage(

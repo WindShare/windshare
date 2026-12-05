@@ -218,7 +218,7 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 		discovery.run.job.share,
 		discovery.request.directory,
 		meter,
-		discovery.run.replayCacheRemaining,
+		catalogwalk.RetainSingleOrMultiPageWithin(discovery.run.replayCacheRemaining),
 		discovery.acceptEntry,
 	)
 	if err != nil {
@@ -264,6 +264,13 @@ func (discovery *incrementalDirectoryDiscovery) adoptRetainedPages(result catalo
 	if !ok {
 		return
 	}
+	if len(pages) == 1 {
+		// Single-page generations match streaming replay's O(1) per-frame page
+		// footprint, so they reuse page 0 without debiting or starving the
+		// shared multi-page active-stack budget.
+		discovery.retainedPages = pages
+		return
+	}
 	bytes := result.RetainedPageBytes()
 	if bytes == 0 || bytes > discovery.run.replayCacheRemaining {
 		return
@@ -281,10 +288,12 @@ func (discovery *incrementalDirectoryDiscovery) releaseRetainedPage(index int) {
 	if page.ShareInstance().IsZero() {
 		return
 	}
-	pageBytes := min(page.EstimatedMemoryBytes(), discovery.retainedPageBytes)
 	discovery.retainedPages[index] = catalog.CatalogPage{}
-	discovery.retainedPageBytes -= pageBytes
-	discovery.run.replayCacheRemaining += pageBytes
+	if discovery.retainedPageBytes != 0 {
+		pageBytes := min(page.EstimatedMemoryBytes(), discovery.retainedPageBytes)
+		discovery.retainedPageBytes -= pageBytes
+		discovery.run.replayCacheRemaining += pageBytes
+	}
 }
 
 func (discovery *incrementalDirectoryDiscovery) releaseRetainedPages() {

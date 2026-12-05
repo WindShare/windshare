@@ -322,9 +322,10 @@ func TestTransferJobReleasesReplayCacheBudgetOnIsolatedAdmissionFailure(t *testi
 		jobEntry(t, fileA, "h1.bin", 1),
 		jobEntry(t, fileB, "h2.bin", 1),
 	)
-	// Budget fits root plus one multi-page child at a time. If a-denied leaked
-	// its retained pages on admission failure, b-healthy would fall back to 2 opens.
-	budget := snapshotRetainedBytes(rootSnapshot) + max(snapshotRetainedBytes(failedSnapshot), snapshotRetainedBytes(healthySnapshot))
+	// Budget fits exactly one multi-page child at a time (single-page root does
+	// not debit the multi-page stack budget). If a-denied leaked its retained
+	// pages on admission failure, b-healthy would fall back to 2 opens.
+	budget := max(snapshotRetainedBytes(failedSnapshot), snapshotRetainedBytes(healthySnapshot))
 	output := newJobOutput(share)
 	output.directoryAdmission = func(
 		directory AuthenticatedSourceDirectory,
@@ -367,6 +368,145 @@ func TestTransferJobReleasesReplayCacheBudgetOnIsolatedAdmissionFailure(t *testi
 	if source.loadCount(failedDir) != 1 || source.loadCount(healthyDir) != 1 {
 		t.Fatalf("loads after admission failure: failed=%d healthy=%d, want 1 and 1",
 			source.loadCount(failedDir), source.loadCount(healthyDir))
+	}
+}
+
+func TestTransferJobSinglePageDescendantsNeverStarveUnderMultiPageBudget(t *testing.T) {
+	share := transferID[catalog.ShareInstance](0xc1)
+	root := transferID[catalog.DirectoryID](0xc2)
+	earlyDir := transferID[catalog.DirectoryID](0xc3)
+	nestedDir := transferID[catalog.DirectoryID](0xc4)
+	lateDir := transferID[catalog.DirectoryID](0xc5)
+	earlyFile := transferID[catalog.FileID](0xc6)
+	nestedFile := transferID[catalog.FileID](0xc7)
+	lateFile := transferID[catalog.FileID](0xc8)
+
+	// Root holds two multi-page directory pages so both stay live while
+	// descending into a-dir on page 0. Setting budget to root's exact size
+	// leaves 0 bytes in the shared multi-page budget throughout a-dir's subtree.
+	rootSnapshot := multiPageJobSnapshot(
+		t, share, root, 1,
+		jobDirectoryEntry(t, earlyDir, "a-dir"),
+		jobDirectoryEntry(t, lateDir, "z-dir"),
+	)
+	earlySnapshot := jobSnapshot(
+		t, share, earlyDir, 2,
+		jobEntry(t, earlyFile, "early.bin", 1),
+		jobDirectoryEntry(t, nestedDir, "nested"),
+	)
+	nestedSnapshot := jobSnapshot(
+		t, share, nestedDir, 3,
+		jobEntry(t, nestedFile, "nested.bin", 1),
+	)
+	lateSnapshot := jobSnapshot(
+		t, share, lateDir, 4,
+		jobEntry(t, lateFile, "late.bin", 1),
+	)
+	revisions := &jobRevisionClient{
+		opened: map[catalog.FileID]OpenedRevision{
+			earlyFile:  mustTestRevision(t, share, earlyFile, 1, 1),
+			nestedFile: mustTestRevision(t, share, nestedFile, 2, 1),
+			lateFile:   mustTestRevision(t, share, lateFile, 3, 1),
+		},
+		failures: make(map[catalog.FileID]error),
+	}
+	source := &countingJobCatalog{
+		snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{
+			root:      rootSnapshot,
+			earlyDir:  earlySnapshot,
+			nestedDir: nestedSnapshot,
+			lateDir:   lateSnapshot,
+		},
+		loads: make(map[catalog.DirectoryID]int),
+	}
+	rules, _ := NewSelectionRules(true, nil)
+	budget := snapshotRetainedBytes(rootSnapshot)
+	job, err := newTestTransferJob(t, testTransferJobConfig{
+		ShareInstance: share, SyntheticRoot: root, Rules: rules,
+		ReplayCacheBytes: new(budget),
+		Catalog:          source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result := job.Run(context.Background())
+	if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 3 {
+		t.Fatalf("result=%+v", result)
+	}
+	if source.loadCount(root) != 1 || source.loadCount(earlyDir) != 1 ||
+		source.loadCount(nestedDir) != 1 || source.loadCount(lateDir) != 1 {
+		t.Fatalf("loads with saturated multi-page budget: root=%d early=%d nested=%d late=%d, want 1/1/1/1",
+			source.loadCount(root), source.loadCount(earlyDir), source.loadCount(nestedDir), source.loadCount(lateDir))
+	}
+}
+
+func TestTransferJobReclaimsFileOnlyPagesBeforeDirectoryReplay(t *testing.T) {
+	share := transferID[catalog.ShareInstance](0xd1)
+	root := transferID[catalog.DirectoryID](0xd2)
+	earlyDir := transferID[catalog.DirectoryID](0xd3)
+	rootFileA := transferID[catalog.FileID](0xd4)
+	rootFileB := transferID[catalog.FileID](0xd5)
+	childFileA := transferID[catalog.FileID](0xd6)
+	childFileB := transferID[catalog.FileID](0xd7)
+
+	// Page 0 of root holds a-dir; pages 1 and 2 hold only files. Reclaiming
+	// pages 1 and 2 before directory replay frees enough active-stack budget for
+	// multi-page a-dir to stay cached even though root+a-dir exceeds budget.
+	rootSnapshot := multiPageJobSnapshot(
+		t, share, root, 1,
+		jobDirectoryEntry(t, earlyDir, "a-dir"),
+		jobEntry(t, rootFileA, "m-file.bin", 1),
+		jobEntry(t, rootFileB, "z-file.bin", 1),
+	)
+	childSnapshot := multiPageJobSnapshot(
+		t, share, earlyDir, 2,
+		jobEntry(t, childFileA, "c1.bin", 1),
+		jobEntry(t, childFileB, "c2.bin", 1),
+	)
+	rootPages := rootSnapshot.Pages()
+	budget := max(snapshotRetainedBytes(rootSnapshot), rootPages[0].EstimatedMemoryBytes()+snapshotRetainedBytes(childSnapshot))
+	if budget >= snapshotRetainedBytes(rootSnapshot)+snapshotRetainedBytes(childSnapshot) {
+		t.Fatalf("test fixture did not require reclaiming file-only pages: budget=%d root=%d child=%d",
+			budget, snapshotRetainedBytes(rootSnapshot), snapshotRetainedBytes(childSnapshot))
+	}
+	revisions := &jobRevisionClient{
+		opened: map[catalog.FileID]OpenedRevision{
+			rootFileA:  mustTestRevision(t, share, rootFileA, 1, 1),
+			rootFileB:  mustTestRevision(t, share, rootFileB, 2, 1),
+			childFileA: mustTestRevision(t, share, childFileA, 3, 1),
+			childFileB: mustTestRevision(t, share, childFileB, 4, 1),
+		},
+		failures: make(map[catalog.FileID]error),
+	}
+	source := &countingJobCatalog{
+		snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{
+			root:     rootSnapshot,
+			earlyDir: childSnapshot,
+		},
+		loads: make(map[catalog.DirectoryID]int),
+	}
+	rules, _ := NewSelectionRules(true, nil)
+	job, err := newTestTransferJob(t, testTransferJobConfig{
+		ShareInstance: share, SyntheticRoot: root, Rules: rules,
+		ReplayCacheBytes: new(budget),
+		Catalog:          source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result := job.Run(context.Background())
+	if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 4 {
+		t.Fatalf("result=%+v", result)
+	}
+	if source.loadCount(root) != 1 || source.loadCount(earlyDir) != 1 {
+		t.Fatalf("loads after reclaiming file-only pages: root=%d a-dir=%d, want 1 and 1",
+			source.loadCount(root), source.loadCount(earlyDir))
+	}
+	wantOrder := []catalog.FileID{rootFileA, rootFileB, childFileA, childFileB}
+	if !slices.Equal(revisions.order, wantOrder) {
+		t.Fatalf("revision order=%v, want %v", revisions.order, wantOrder)
 	}
 }
 
