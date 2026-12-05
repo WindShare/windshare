@@ -65,17 +65,14 @@ import type { SessionKeys } from './transcript'
 
 const MAXIMUM_OPERATION_WINDOW_RETRIES = 3
 
-export { SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS } from './lane-admission'
-
 export {
+  SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS,
   LaneAdmissionRejectedError,
   LaneAdmissionTransportError,
   LaneInstallationError,
-} from './lane-admission'
-export type {
-  LaneAdmissionResult,
-  LaneAdoptionOptions,
-  LaneGrantRequestOptions,
+  type LaneAdmissionResult,
+  type LaneAdoptionOptions,
+  type LaneGrantRequestOptions,
 } from './lane-admission'
 export * from './lane-runtime'
 export * from './operation-router'
@@ -84,7 +81,6 @@ export * from './runtime-types'
 export class ReceiverSessionRuntime {
   readonly descriptor: ShareDescriptor
   readonly keys: SessionKeys
-  readonly preloadedRootPage: CatalogPage | undefined
   readonly protocolSessionIdentity: ProtocolSessionIdentity
   readonly receiverInstanceId: Uint8Array<ArrayBuffer>
   readonly #router: OperationRouter
@@ -97,6 +93,7 @@ export class ReceiverSessionRuntime {
   readonly #laneListeners = new Set<(change: LaneChange) => void>()
   readonly #connectivityCleanup: () => void | Promise<void>
   readonly #protocolTrace: ProtocolTraceSource | undefined
+  #preloadedRootPage: CatalogPage | undefined
   #closed = false
   #closeTask: Promise<void> | undefined
 
@@ -104,7 +101,7 @@ export class ReceiverSessionRuntime {
     const { keys, receiverInstanceId, reader, preloadedRootPage } = established
     this.descriptor = options.descriptor
     this.keys = keys
-    this.preloadedRootPage = preloadedRootPage
+    this.#preloadedRootPage = preloadedRootPage
     this.protocolSessionIdentity = createProtocolSessionIdentity(keys.protocolSessionId)
     this.receiverInstanceId = receiverInstanceId.slice()
     this.#router = new OperationRouter(
@@ -125,35 +122,38 @@ export class ReceiverSessionRuntime {
     return establishReceiver(options, (established) => new ReceiverSessionRuntime(options, established))
   }
 
+  /**
+   * Transfers single-use ownership of the authenticated synthetic-root page
+   * delivered in ServerHello so the runtime does not retain a duplicate copy
+   * after CatalogClient commits it to the page store.
+   */
+  takePreloadedRootPage(): CatalogPage | undefined {
+    const page = this.#preloadedRootPage
+    this.#preloadedRootPage = undefined
+    return page
+  }
+
   classifyCapacityWait(laneId: number, cause: unknown, laneEpoch?: number): unknown {
     const lane = this.#lanes.get(laneId)
     if (lane === undefined || (laneEpoch !== undefined && lane.epoch !== laneEpoch)) return cause
     return lane.classifyCapacityWait(cause)
   }
 
-  get initialLaneId(): number {
-    return this.keys.initialLaneId
-  }
-
-  get isClosed(): boolean {
-    return this.#closed
-  }
+  get initialLaneId(): number { return this.keys.initialLaneId }
+  get isClosed(): boolean { return this.#closed }
+  get hasAttachedLanes(): boolean { return this.#lanes.size > 0 }
 
   availableLaneIds(): readonly number[] {
     return Object.freeze([...this.#lanes.values()].filter(lane => lane.available).map(lane => lane.id))
   }
 
-  laneEpoch(laneId: number): number | undefined {
-    return this.#lanes.get(laneId)?.epoch
-  }
+  laneEpoch(laneId: number): number | undefined { return this.#lanes.get(laneId)?.epoch }
 
   probeLiveness(options?: ChannelLivenessProbeOptions): void {
     for (const lane of this.#lanes.values()) {
       if (lane.available) lane.probeLiveness(options)
     }
   }
-
-  get hasAttachedLanes(): boolean { return this.#lanes.size > 0 }
 
   operationCorrelation(operation: SessionOperation): ProtocolCorrelation {
     const laneId = this.#operationLanes.get(operation as OperationQueue)
@@ -564,6 +564,7 @@ export class ReceiverSessionRuntime {
 
   async #close(): Promise<void> {
     this.#closed = true
+    this.#preloadedRootPage = undefined
     this.#router.terminate(new SessionRuntimeError('session', 'Receiver session closed'))
     await Promise.allSettled([...this.#ownedLanes].map((lane) => lane.close('session_closed')))
     this.#lanes.clear()

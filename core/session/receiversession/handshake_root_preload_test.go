@@ -1,9 +1,11 @@
 package receiversession
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -39,8 +41,12 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	}
 
 	var rootCatalogRequests atomic.Int32
+	rootPreload, err := protocolsession.NewPreloadedRootCatalog(rootPayload.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
 	senderConfig := fixture.senderConfig
-	senderConfig.RootCatalogPreload = rootPayload.Bytes()
+	senderConfig.RootCatalogPreload = rootPreload
 	senderConfig.Catalog = sendersession.CatalogFactoryFunc(func() (*catalogflow.AddressedSenderService, error) {
 		return catalogflow.NewAddressedSenderService(fixture.share, countingRootPageSource{
 			root:    fixture.syntheticRoot,
@@ -52,8 +58,14 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	receiverConfig := fixture.receiverConfig
+	receiverConfig.RequestRootPreload = true
+	receiverFactory, err := NewFactory(receiverConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	sender, receiver := connectVerticalPair(t, senderFactory, fixture.receiverFactory)
+	sender, receiver := connectVerticalPair(t, senderFactory, receiverFactory)
 	defer sender.Close()
 	defer receiver.Close()
 
@@ -122,6 +134,189 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	if got := rootCatalogRequests.Load(); got != 1 {
 		t.Fatalf("after OpenDirectoryPagesLive, syntheticRoot RPC count = %d, want 1", got)
 	}
+
+	// BeginClose immediately releases the retained preloaded root reference.
+	receiver.BeginClose()
+	if _, ok := receiver.PreloadedRootPage(); ok {
+		t.Fatal("PreloadedRootPage still returned true after BeginClose")
+	}
+}
+
+func TestHandshakeRootPreloadOptOutAndUnsolicitedRejection(t *testing.T) {
+	fixture := newVerticalFixture(t)
+	close(fixture.scanGate)
+
+	entry, err := catalog.NewDirectoryEntry(fixture.directoryID, "folder", catalog.ModifiedTime{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rootPayload, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+		ShareInstance: fixture.share,
+		DirectoryID:   fixture.syntheticRoot,
+		Generation:    id16[catalog.DirectoryGeneration](12),
+		PageIndex:     0,
+		PageCount:     1,
+		Entries:       []catalog.Entry{entry},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPreload, err := protocolsession.NewPreloadedRootCatalog(rootPayload.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("opt_out_omits_preload_and_keeps_177_byte_server_hello", func(t *testing.T) {
+		var rootCatalogRequests atomic.Int32
+		senderConfig := fixture.senderConfig
+		senderConfig.RootCatalogPreload = rootPreload
+		senderConfig.Catalog = sendersession.CatalogFactoryFunc(func() (*catalogflow.AddressedSenderService, error) {
+			return catalogflow.NewAddressedSenderService(fixture.share, countingRootPageSource{
+				root:    fixture.syntheticRoot,
+				payload: rootPayload,
+				counter: &rootCatalogRequests,
+			})
+		})
+		senderFactory, err := sendersession.NewFactory(senderConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiverConfig := fixture.receiverConfig
+		receiverConfig.RequestRootPreload = false
+		receiverFactory, err := NewFactory(receiverConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rawServer, rawClient := newMemoryChannelPair()
+		serverCh := &firstFrameRecordingChannel{Channel: rawServer}
+		clientCh := &firstFrameRecordingChannel{Channel: rawClient}
+		defer serverCh.Close()
+		defer clientCh.Close()
+
+		accepted := make(chan struct {
+			rt  *sendersession.Runtime
+			err error
+		}, 1)
+		go func() {
+			rt, acceptErr := senderFactory.Accept(t.Context(), serverCh)
+			accepted <- struct {
+				rt  *sendersession.Runtime
+				err error
+			}{rt, acceptErr}
+		}()
+
+		receiver, err := receiverFactory.Connect(t.Context(), clientCh, transferlanes.RouteRelay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer receiver.Close()
+		serverRes := <-accepted
+		if serverRes.err != nil {
+			t.Fatal(serverRes.err)
+		}
+		defer serverRes.rt.Close()
+
+		clientHello := clientCh.firstFrame()
+		serverHello := serverCh.firstFrame()
+		if len(clientHello) != protocolsession.ClientHelloSize || clientHello[5] != 0 {
+			t.Fatalf("ClientHello len=%d flags=%#x, want len=%d flags=0",
+				len(clientHello), clientHello[5], protocolsession.ClientHelloSize)
+		}
+		if len(serverHello) != protocolsession.ServerHelloHeaderSize {
+			t.Fatalf("ServerHello len=%d, want header-only %d when receiver opted out",
+				len(serverHello), protocolsession.ServerHelloHeaderSize)
+		}
+		if _, ok := receiver.PreloadedRootPage(); ok {
+			t.Fatal("opted-out receiver unexpectedly populated PreloadedRootPage")
+		}
+		snap, err := receiver.Catalog().LoadDirectory(t.Context(), fixture.syntheticRoot)
+		if err != nil || snap.EntryCount() != 1 {
+			t.Fatalf("live fallback LoadDirectory = (%d, %v)", snap.EntryCount(), err)
+		}
+		if got := rootCatalogRequests.Load(); got != 1 {
+			t.Fatalf("opted-out syntheticRoot RPC count = %d, want 1", got)
+		}
+	})
+
+	t.Run("unsolicited_preload_fails_closed", func(t *testing.T) {
+		serverCh, clientCh := newMemoryChannelPair()
+		defer serverCh.Close()
+		defer clientCh.Close()
+
+		served := make(chan error, 1)
+		go func() {
+			serve := func() error {
+				encoded := <-serverCh.Recv()
+				sender := fixture.senderConfig
+				replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
+				clientHello, err := replay.AcceptClientHello(encoded, sender.ShareInstance, sender.SessionAuthKey)
+				if err != nil {
+					return err
+				}
+				senderPriv, err := ecdh.X25519().NewPrivateKey(make([]byte, protocolsession.X25519KeyBytes))
+				if err != nil {
+					return err
+				}
+				serverHello, keys, err := protocolsession.SealServerHello(
+					clientHello,
+					make([]byte, protocolsession.HandshakeNonceBytes),
+					senderPriv,
+					1,
+					sender.SenderPrivateKey,
+					sender.SessionAuthKey,
+					protocolsession.PreloadedRootCatalog{},
+				)
+				if err != nil {
+					return err
+				}
+				keys.Destroy()
+				// Append unsolicited preload bytes beyond the 177-byte header even though ClientHello had flags=0.
+				unsolicited := append(serverHello.Encoded(), make([]byte, 32)...)
+				return serverCh.Send(t.Context(), framechannel.Frame(unsolicited))
+			}
+			served <- serve()
+		}()
+
+		receiverConfig := fixture.receiverConfig
+		receiverConfig.RequestRootPreload = false
+		receiverFactory, err := NewFactory(receiverConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = receiverFactory.Connect(t.Context(), clientCh, transferlanes.RouteRelay)
+		if serveErr := <-served; serveErr != nil {
+			t.Fatal(serveErr)
+		}
+		var boundary *transferfault.BoundaryError
+		if !errors.Is(err, protocolsession.ErrServerHelloMalformed) || !errors.As(err, &boundary) {
+			t.Fatalf("Connect error = %v, want ErrServerHelloMalformed wrapped in BoundaryError", err)
+		}
+		if code, ok := boundary.Fault().SessionCode(); !ok || code != transferfault.SessionProtocol {
+			t.Fatalf("fault = %v, want SessionProtocol", boundary.Fault())
+		}
+	})
+}
+
+type firstFrameRecordingChannel struct {
+	framechannel.Channel
+	mu    sync.Mutex
+	first []byte
+}
+
+func (c *firstFrameRecordingChannel) Send(ctx context.Context, frame framechannel.Frame) error {
+	c.mu.Lock()
+	if c.first == nil {
+		c.first = bytes.Clone(frame)
+	}
+	c.mu.Unlock()
+	return c.Channel.Send(ctx, frame)
+}
+
+func (c *firstFrameRecordingChannel) firstFrame() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return bytes.Clone(c.first)
 }
 
 func TestReceiverHandshakeRejectsAdversarialRootPreload(t *testing.T) {
@@ -226,6 +421,10 @@ func TestReceiverHandshakeRejectsAdversarialRootPreload(t *testing.T) {
 					if err != nil {
 						return err
 					}
+					preload, err := protocolsession.NewPreloadedRootCatalog(tc.preload)
+					if err != nil {
+						return err
+					}
 					serverHello, keys, err := protocolsession.SealServerHello(
 						clientHello,
 						make([]byte, protocolsession.HandshakeNonceBytes),
@@ -233,7 +432,7 @@ func TestReceiverHandshakeRejectsAdversarialRootPreload(t *testing.T) {
 						1,
 						sender.SenderPrivateKey,
 						sender.SessionAuthKey,
-						tc.preload,
+						preload,
 					)
 					if err != nil {
 						return err
@@ -248,7 +447,13 @@ func TestReceiverHandshakeRejectsAdversarialRootPreload(t *testing.T) {
 				served <- serve()
 			}()
 
-			_, err := fixture.receiverFactory.Connect(t.Context(), clientCh, transferlanes.RouteRelay)
+			receiverConfig := fixture.receiverConfig
+			receiverConfig.RequestRootPreload = true
+			receiverFactory, err := NewFactory(receiverConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = receiverFactory.Connect(t.Context(), clientCh, transferlanes.RouteRelay)
 			if serveErr := <-served; serveErr != nil {
 				t.Fatal(serveErr)
 			}

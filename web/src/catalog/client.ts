@@ -20,6 +20,7 @@ import {
   type CommittedDirectory,
 } from './page-store'
 import { CatalogPageSlotPool, runBoundedPagePipeline } from './page-pipeline'
+import { validateCatalogPageOrder } from './root-preload'
 
 // Byte-limited pages need not be full; every nonterminal page still owns an entry.
 export const MAXIMUM_DIRECTORY_PAGES = CATALOG_DIRECTORY_ENTRIES
@@ -124,10 +125,15 @@ export class CatalogClient {
   /**
    * Commits an already-authenticated single-page synthetic root delivered in
    * ServerHello so initial root browsing and single-folder entry skip the
-   * first LIST_CHILDREN round trip.
+   * first LIST_CHILDREN round trip. Refuses to overwrite an already-committed
+   * or in-flight root directory.
    */
-  async admitPreloadedRootPage(page: CatalogPage): Promise<CommittedDirectory> {
+  async admitPreloadedRootPage(
+    page: CatalogPage,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<CommittedDirectory> {
     this.#requireOpen()
+    options.signal?.throwIfAborted()
     const directoryIdText = this.#descriptor.syntheticRootId
     if (
       !equalBytes(page.shareInstance, this.#descriptor.shareInstance) ||
@@ -140,16 +146,26 @@ export class CatalogClient {
         new CatalogClientError('Preloaded synthetic-root page does not match share identity'),
       )
     }
+    if (
+      this.#inflight.has(directoryIdText) ||
+      (await this.#store.loadDirectory(directoryIdText)) !== undefined
+    ) {
+      throw new CatalogClientError('Preloaded synthetic-root directory is already loaded or in progress')
+    }
+    this.#requireOpen()
+    options.signal?.throwIfAborted()
+    const signal = options.signal ?? new AbortController().signal
     await this.#store.begin(directoryIdText)
     try {
       try {
+        signal.throwIfAborted()
         if (page.encodedBytes > MAXIMUM_CATALOG_SPOOL_BYTES) {
           throw new CatalogProtocolViolation(
             new CatalogClientError('Catalog payload exceeded its spool admission'),
           )
         }
         const validated = this.#validatePage(page, page.generation, 1, new Uint8Array(32), undefined, 0)
-        await this.#stageAuthenticatedPage(page, new AbortController().signal)
+        await this.#stageAuthenticatedPage(page, signal)
         const committed = Object.freeze({
           directoryIdText,
           generationText: page.generationText,
@@ -160,6 +176,7 @@ export class CatalogClient {
           omittedCount: page.omittedCount,
           terminalCommitment: page.objectCommitment.slice(),
         })
+        signal.throwIfAborted()
         await this.#store.commit(committed)
         return committed
       } catch (error) {
@@ -488,7 +505,7 @@ export class CatalogClient {
     }
     let nextName: Uint8Array<ArrayBuffer> | undefined
     try {
-      nextName = validatePageOrder(page.entries, previousName)
+      nextName = validateCatalogPageOrder(page.entries, previousName)
     } catch (error) {
       throw new CatalogProtocolViolation(error)
     }
@@ -579,30 +596,6 @@ function identityText(value: Uint8Array, label: string): string {
     throw new TypeError(`${label} must be a nonzero 16-byte identity`)
   }
   return encodeBase64Url(value)
-}
-
-function validatePageOrder(
-  entries: readonly CatalogEntry[],
-  previous: Uint8Array<ArrayBuffer> | undefined,
-): Uint8Array<ArrayBuffer> | undefined {
-  let last = previous
-  for (const entry of entries) {
-    const encoded = new TextEncoder().encode(entry.name)
-    if (last !== undefined && compareBytes(last, encoded) >= 0) {
-      throw new CatalogClientError('Catalog entries are not in strict canonical-name order')
-    }
-    last = encoded
-  }
-  return last
-}
-
-function compareBytes(left: Uint8Array, right: Uint8Array): number {
-  const length = Math.min(left.byteLength, right.byteLength)
-  for (let index = 0; index < length; index += 1) {
-    const difference = (left[index] ?? 0) - (right[index] ?? 0)
-    if (difference !== 0) return difference
-  }
-  return left.byteLength - right.byteLength
 }
 
 function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {

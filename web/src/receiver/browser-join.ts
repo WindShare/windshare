@@ -74,6 +74,7 @@ export function joinBrowserRelays(
             descriptor,
             readSecret: ownedCapability.readSecret,
             initialChannel: relay.channel,
+            requestRootPreload: true,
             signal: attemptSignal,
             ...(protocolTrace === undefined ? {} : { protocolTrace }),
           })

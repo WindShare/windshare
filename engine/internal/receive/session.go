@@ -269,16 +269,7 @@ func (s *Session) activateInitialSession(
 	}
 	continuation.BindDownloadMetrics(metrics)
 	if rootPage, ok := initial.runtime.PreloadedRootPage(); ok {
-		_, _ = s.browse.CommitFetch(
-			s.lifetime,
-			nil,
-			[]catalog.CatalogPage{rootPage},
-			rootPage,
-			nil,
-			1,
-			nil,
-			receiversession.MaxPrefetchedDirectoryBytes,
-		)
+		s.browse.SeedPage(rootPage)
 	}
 
 	descriptor := initial.runtime.Descriptor()

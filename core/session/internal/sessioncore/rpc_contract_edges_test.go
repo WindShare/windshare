@@ -121,6 +121,7 @@ func newTestSenderSessionKeys(t *testing.T, seed byte) (catalog.ShareInstance, p
 	client, err := protocolsession.NewClientHello(
 		share, id16[protocolsession.ReceiverInstanceID](seed+3),
 		bytes.Repeat([]byte{seed + 4}, protocolsession.HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey,
+		protocolsession.ClientHelloFlagsNone,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -138,14 +139,10 @@ func newTestSenderSessionKeys(t *testing.T, seed byte) (catalog.ShareInstance, p
 		t.Fatal(err)
 	}
 	signingKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed + 6}, ed25519.SeedSize))
-	server, err := protocolsession.NewServerHello(
+	_, keys, err := protocolsession.SealServerHello(
 		client, bytes.Repeat([]byte{seed + 7}, protocolsession.HandshakeNonceBytes),
-		senderPrivate.PublicKey(), 1, signingKey,
+		senderPrivate, 1, signingKey, authKey, protocolsession.PreloadedRootCatalog{},
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keys, err := protocolsession.DeriveSenderSession(senderPrivate, authKey, client, server)
 	if err != nil {
 		t.Fatal(err)
 	}

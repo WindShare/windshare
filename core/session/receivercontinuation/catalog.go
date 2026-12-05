@@ -10,6 +10,20 @@ import (
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 )
 
+type cursorOpenPolicy uint8
+
+const (
+	// cursorOpenCached serves transfer discovery: consume-once prefetch ->
+	// immutable handshake root preload -> live session cursor.
+	cursorOpenCached cursorOpenPolicy = iota
+	// cursorOpenShapeProbe serves output shape resolution: immutable handshake
+	// root preload -> live on-demand cursor that records completed generations
+	// for the immediately following TransferJob without consuming prior prefetch.
+	cursorOpenShapeProbe
+	// cursorOpenLive always queries the live sender (e.g. browse & forceRefresh).
+	cursorOpenLive
+)
+
 // OpenDirectoryPages opens a directory page cursor configured for mode.
 func (s *Session) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
 	if ctx != nil && ctx.Err() != nil {
@@ -18,16 +32,17 @@ func (s *Session) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID
 	if !mode.Valid() {
 		return nil, catalogflow.ErrInvalidRequest
 	}
-	return s.openDirectoryPages(ctx, id, false, false, mode)
+	return s.openDirectoryPages(ctx, id, cursorOpenCached, mode)
 }
 
 // OpenDirectoryPagesLive bypasses any consume-once transfer prefetch entry and
-// opens a pull-on-demand forward-only cursor directly on the live session.
+// handshake preload to open a pull-on-demand forward-only cursor directly on the
+// live session.
 func (s *Session) OpenDirectoryPagesLive(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return s.openDirectoryPages(ctx, id, true, false, catalog.PageReadOnDemand)
+	return s.openDirectoryPages(ctx, id, cursorOpenLive, catalog.PageReadOnDemand)
 }
 
 type continuationShapeCatalog struct {
@@ -35,15 +50,15 @@ type continuationShapeCatalog struct {
 }
 
 func (c continuationShapeCatalog) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
-	return c.session.openDirectoryPages(ctx, id, true, true, catalog.PageReadOnDemand)
+	return c.session.openDirectoryPages(ctx, id, cursorOpenShapeProbe, catalog.PageReadOnDemand)
 }
 
-func (s *Session) openDirectoryPages(ctx context.Context, id catalog.DirectoryID, live, recordPrefetch bool, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
+func (s *Session) openDirectoryPages(ctx context.Context, id catalog.DirectoryID, policy cursorOpenPolicy, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
 	cursor := &directoryCursor{
 		owner:          s,
 		directory:      id,
-		live:           live,
-		recordPrefetch: recordPrefetch,
+		policy:         policy,
+		recordPrefetch: policy == cursorOpenShapeProbe,
 		mode:           mode,
 	}
 	if err := cursor.open(ctx); err != nil {
@@ -61,7 +76,7 @@ type directoryCursor struct {
 	count           uint32
 	commitment      catalog.PageCommitment
 	closed          bool
-	live            bool
+	policy          cursorOpenPolicy
 	recordPrefetch  bool
 	prefetchAborted bool
 	prefetchPages   []catalog.CatalogPage
@@ -75,9 +90,18 @@ func (c *directoryCursor) open(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if c.live {
+		switch c.policy {
+		case cursorOpenLive:
 			c.cursor, err = dependencies.OpenDirectoryPagesLive(ctx, c.directory)
-		} else {
+		case cursorOpenShapeProbe:
+			var fromPreload bool
+			c.cursor, fromPreload, err = dependencies.OpenDirectoryPagesForShape(ctx, c.directory)
+			if err == nil && fromPreload {
+				// Handshake-preloaded synthetic roots remain available to TransferJob
+				// directly on the runtime, so skip duplicating them into one-shot prefetch.
+				c.recordPrefetch = false
+			}
+		default:
 			c.cursor, err = dependencies.OpenDirectoryPages(ctx, c.directory, c.mode)
 		}
 		if err == nil {

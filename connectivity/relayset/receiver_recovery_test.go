@@ -1,6 +1,7 @@
 package relayset
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -529,5 +531,129 @@ func TestReceiverRecoveryRequiresInitialDescriptorAuthFromEveryResolvedRoute(t *
 				t.Fatalf("set=%v err=%v, want ErrReceiverDescriptorAuthentication=%t", set, err, test.wantAggregate)
 			}
 		})
+	}
+}
+
+type capturingHelloChannel struct {
+	*memoryPipeEnd
+	mu         sync.Mutex
+	firstFrame []byte
+}
+
+func (c *capturingHelloChannel) Send(ctx context.Context, frame framechannel.Frame) error {
+	c.mu.Lock()
+	if c.firstFrame == nil {
+		c.firstFrame = bytes.Clone(frame)
+	}
+	c.mu.Unlock()
+	return c.memoryPipeEnd.Send(ctx, frame)
+}
+
+func (c *capturingHelloChannel) clientHello() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return bytes.Clone(c.firstFrame)
+}
+
+func TestReceiverRecoveryJoinRequestsPreloadAndReplaceOmitsPreload(t *testing.T) {
+	const relayURL = "http://127.0.0.1:18099"
+	sender, factory := newInMemoryLiveSender(t, relayURL)
+	endpoint, err := v2.NormalizeRelayEndpoint(relayURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{
+		Jitter: func(delay time.Duration) time.Duration { return delay },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var senderDone sync.WaitGroup
+	var mu sync.Mutex
+	var captured []*capturingHelloChannel
+	cfg := ReceiverConfig{
+		Receiver: liveshare.ReceiverConfig{
+			Capacity:           testReceiveCapacity(t),
+			Capability:         sender.Capability(),
+			RequestRootPreload: true,
+		},
+		Dial: func(context.Context, relayv2.ReceiverConfig) (ReceiverConnection, error) {
+			senderEnd, receiverEnd := newMemoryPipe()
+			ch := &capturingHelloChannel{memoryPipeEnd: receiverEnd}
+			mu.Lock()
+			captured = append(captured, ch)
+			mu.Unlock()
+			senderDone.Go(func() {
+				admission, admitErr := factory.AdmitChannel(context.Background(), senderEnd)
+				if admitErr != nil {
+					_ = senderEnd.Close()
+					return
+				}
+				if admission.Session != nil {
+					<-admission.Session.Done()
+					admission.Session.Close()
+				}
+			})
+			return &customChannelReceiverConnection{
+				stagedCloseReceiverConnection: &stagedCloseReceiverConnection{
+					descriptor: sender.Registration().Descriptor,
+					channel:    receiverEnd,
+					endpoint:   endpoint,
+					done:       make(chan struct{}),
+				},
+				customChannel: ch,
+			}, nil
+		},
+	}
+
+	initialSet, err := recovery.Join(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	initialRT, _, err := initialSet.WaitReady(t.Context())
+	if err != nil {
+		initialSet.Close()
+		t.Fatalf("Join WaitReady: %v", err)
+	}
+	if _, ok := initialRT.PreloadedRootPage(); !ok {
+		initialSet.Close()
+		t.Fatal("Join runtime did not receive handshake-preloaded root page")
+	}
+	initialSet.Close()
+
+	// Replace with the same config (still setting RequestRootPreload=true) must
+	// clear the flag on the wire so reconnects stay header-only.
+	replacedSet, err := recovery.Replace(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("Replace: %v", err)
+	}
+	replacedRT, _, err := replacedSet.WaitReady(t.Context())
+	if err != nil {
+		replacedSet.Close()
+		t.Fatalf("Replace WaitReady: %v", err)
+	}
+	if _, ok := replacedRT.PreloadedRootPage(); ok {
+		replacedSet.Close()
+		t.Fatal("Replace runtime unexpectedly received handshake-preloaded root page")
+	}
+	replacedSet.Close()
+	senderDone.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 2 {
+		t.Fatalf("captured handshakes = %d, want 2", len(captured))
+	}
+	joinHello := captured[0].clientHello()
+	replaceHello := captured[1].clientHello()
+	if len(joinHello) != protocolsession.ClientHelloSize ||
+		joinHello[5] != byte(protocolsession.ClientHelloFlagRequestRootPreload) {
+		t.Fatalf("Join ClientHello len=%d flags=%#x, want len=%d flags=%#x",
+			len(joinHello), joinHello[5], protocolsession.ClientHelloSize, protocolsession.ClientHelloFlagRequestRootPreload)
+	}
+	if len(replaceHello) != protocolsession.ClientHelloSize || replaceHello[5] != 0 {
+		t.Fatalf("Replace ClientHello len=%d flags=%#x, want len=%d flags=0",
+			len(replaceHello), replaceHello[5], protocolsession.ClientHelloSize)
 	}
 }

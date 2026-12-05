@@ -19,13 +19,17 @@ func TestSealServerHelloWithRootPreloadRoundTripAndAdversarialEdges(t *testing.T
 	verifier := checkedSender(t, signingKey.Public().(ed25519.PublicKey))
 	senderNonce := sequentialBytes(0x71, HandshakeNonceBytes)
 
-	client, err := NewClientHello(share, receiver, sequentialBytes(0x81, HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey)
+	client, err := NewClientHello(share, receiver, sequentialBytes(0x81, HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey, ClientHelloFlagRequestRootPreload)
 	if err != nil {
 		t.Fatalf("build client hello: %v", err)
 	}
 	admitted := admitBuiltClient(t, client, share, authKey)
 
-	preload := sequentialBytes(0x30, 128)
+	preloadBytes := sequentialBytes(0x30, 128)
+	preload, err := NewPreloadedRootCatalog(preloadBytes)
+	if err != nil {
+		t.Fatalf("build preloaded root: %v", err)
+	}
 	server, senderKeys, err := SealServerHello(admitted, senderNonce, senderPrivate, 3, signingKey, authKey, preload)
 	if err != nil {
 		t.Fatalf("seal server hello with preload: %v", err)
@@ -35,11 +39,8 @@ func TestSealServerHelloWithRootPreloadRoundTripAndAdversarialEdges(t *testing.T
 	if !server.HasRootPreload() {
 		t.Fatal("sealed server hello did not retain root preload")
 	}
-	if len(server.Encoded()) != ServerHelloSize+len(preload)+HandshakeRootPreloadTagBytes {
-		t.Fatalf("encoded length = %d, want %d", len(server.Encoded()), ServerHelloSize+len(preload)+HandshakeRootPreloadTagBytes)
-	}
-	if _, err := DeriveSenderSession(senderPrivate, authKey, admitted, server); !errors.Is(err, ErrHandshakeInput) {
-		t.Fatalf("DeriveSenderSession accepted server hello with root preload: %v", err)
+	if len(server.Encoded()) != ServerHelloHeaderSize+len(preloadBytes)+HandshakeRootPreloadTagBytes {
+		t.Fatalf("encoded length = %d, want %d", len(server.Encoded()), ServerHelloHeaderSize+len(preloadBytes)+HandshakeRootPreloadTagBytes)
 	}
 
 	parsed, err := ParseServerHello(server.Encoded(), client, verifier)
@@ -54,8 +55,9 @@ func TestSealServerHelloWithRootPreloadRoundTripAndAdversarialEdges(t *testing.T
 		t.Fatalf("derive receiver session with preload: %v", err)
 	}
 	defer receiverKeys.Destroy()
+	defer openedPreload.Destroy()
 
-	assertBytes(t, "root preload", openedPreload, preload)
+	assertBytes(t, "root preload", openedPreload.Bytes(), preloadBytes)
 	if !receiverKeys.ProtocolSessionID().Equal(senderKeys.ProtocolSessionID()) ||
 		!receiverKeys.TranscriptHash().Equal(senderKeys.TranscriptHash()) ||
 		!receiverKeys.ReceiverToSender().Equal(senderKeys.ReceiverToSender()) ||
@@ -71,11 +73,30 @@ func TestSealServerHelloWithRootPreloadRoundTripAndAdversarialEdges(t *testing.T
 		t.Fatalf("parse tampered ciphertext frame: %v", err)
 	}
 	badKeys, badPreload, err := DeriveReceiverSession(receiverPrivate, authKey, client, parsedTampered)
-	if !errors.Is(err, ErrServerHelloPreloadAuth) || badPreload != nil {
-		t.Fatalf("tampered preload = (%v, %v), want ErrServerHelloPreloadAuth", badPreload, err)
+	if !errors.Is(err, ErrServerHelloPreloadAuth) || badPreload.Present() {
+		t.Fatalf("tampered preload = (%v, %v), want ErrServerHelloPreloadAuth", badPreload.Present(), err)
 	}
 	if !badKeys.ReceiverToSender().Equal(TrafficKey{}) || !badKeys.SenderToReceiver().Equal(TrafficKey{}) {
 		t.Fatal("failed preload auth returned live traffic keys")
+	}
+
+	// Unsolicited preload must be rejected both at sender sealing time and receiver parsing time.
+	noPreloadClient, err := NewClientHello(share, receiver, sequentialBytes(0x82, HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey, ClientHelloFlagsNone)
+	if err != nil {
+		t.Fatalf("build opt-out client hello: %v", err)
+	}
+	admittedNoPreload := admitBuiltClient(t, noPreloadClient, share, authKey)
+	if _, _, err := SealServerHello(admittedNoPreload, senderNonce, senderPrivate, 3, signingKey, authKey, preload); !errors.Is(err, ErrHandshakeInput) {
+		t.Fatalf("SealServerHello accepted unsolicited preload: %v", err)
+	}
+	unsolicitedLen := uint32(len(preloadBytes) + HandshakeRootPreloadTagBytes)
+	unsolicitedHeader, err := buildServerHello(admittedNoPreload, senderNonce, senderPrivate.PublicKey(), 3, unsolicitedLen, signingKey)
+	if err != nil {
+		t.Fatalf("build unsolicited header: %v", err)
+	}
+	unsolicitedFrame := append(unsolicitedHeader.SignedHeader(), make([]byte, unsolicitedLen)...)
+	if _, err := ParseServerHello(unsolicitedFrame, noPreloadClient, verifier); !errors.Is(err, ErrServerHelloMalformed) {
+		t.Fatalf("ParseServerHello accepted unsolicited preload: %v", err)
 	}
 
 	// Stripping ciphertext or appending trailing bytes must fail framing validation.
@@ -96,27 +117,34 @@ func TestSealServerHelloWithRootPreloadRoundTripAndAdversarialEdges(t *testing.T
 
 	// Reject impossible signed rootPreloadCiphertextLength values (1..16 and > max).
 	for _, invalidLen := range []uint32{1, HandshakeRootPreloadTagBytes, MaxHandshakeRootPreloadCiphertextBytes + 1} {
-		raw := make([]byte, ServerHelloSize+int(invalidLen))
+		raw := make([]byte, ServerHelloHeaderSize+int(invalidLen))
 		copy(raw[:ServerHelloBodySize], server.Body())
 		binary.BigEndian.PutUint32(raw[ServerHelloBodySize-4:ServerHelloBodySize], invalidLen)
 		digest := sha256.Sum256(raw[:ServerHelloBodySize])
 		sig := ed25519.Sign(signingKey, append([]byte(serverHelloDomain), digest[:]...))
-		copy(raw[ServerHelloBodySize:ServerHelloSize], sig)
+		copy(raw[ServerHelloBodySize:ServerHelloHeaderSize], sig)
 		if _, err := ParseServerHello(raw, client, verifier); !errors.Is(err, ErrServerHelloMalformed) {
 			t.Fatalf("invalid preload length %d: got %v, want ErrServerHelloMalformed", invalidLen, err)
 		}
 	}
 
-	// Reject oversized preload and unadmitted client at sealing time.
-	if _, _, err := SealServerHello(admitted, senderNonce, senderPrivate, 3, signingKey, authKey, make([]byte, MaxHandshakeRootPreloadBytes+1)); !errors.Is(err, ErrHandshakeInput) {
-		t.Fatalf("oversized preload: got %v", err)
+	// Reject empty/oversized preload construction and unadmitted client at sealing time.
+	if _, err := NewPreloadedRootCatalog(nil); !errors.Is(err, ErrHandshakeInput) {
+		t.Fatalf("empty preload constructor: got %v", err)
+	}
+	if _, err := NewPreloadedRootCatalog(make([]byte, MaxHandshakeRootPreloadBytes+1)); !errors.Is(err, ErrHandshakeInput) {
+		t.Fatalf("oversized preload constructor: got %v", err)
 	}
 	if _, _, err := SealServerHello(client, senderNonce, senderPrivate, 3, signingKey, authKey, preload); !errors.Is(err, ErrClientHelloReplay) {
 		t.Fatalf("unadmitted client: got %v", err)
 	}
 
-	// Exact 16 KiB boundary succeeds, and empty preload seals as absent (177B).
-	maxPreload := bytes.Repeat([]byte{0x5a}, MaxHandshakeRootPreloadBytes)
+	// Exact 16 KiB boundary succeeds, and zero PreloadedRootCatalog seals as absent (177B).
+	maxPreloadBytes := bytes.Repeat([]byte{0x5a}, MaxHandshakeRootPreloadBytes)
+	maxPreload, err := NewPreloadedRootCatalog(maxPreloadBytes)
+	if err != nil {
+		t.Fatalf("build max preload: %v", err)
+	}
 	maxServer, maxSenderKeys, err := SealServerHello(admitted, senderNonce, senderPrivate, 3, signingKey, authKey, maxPreload)
 	if err != nil {
 		t.Fatalf("seal max preload: %v", err)
@@ -131,14 +159,18 @@ func TestSealServerHelloWithRootPreloadRoundTripAndAdversarialEdges(t *testing.T
 		t.Fatalf("open max preload: %v", err)
 	}
 	defer maxReceiverKeys.Destroy()
-	assertBytes(t, "max root preload", openedMax, maxPreload)
+	assertBytes(t, "max root preload", openedMax.Bytes(), maxPreloadBytes)
+	openedMax.Destroy()
+	if openedMax.Present() {
+		t.Fatal("Destroy did not clear preloaded root catalog")
+	}
 
-	noPreloadServer, noPreloadKeys, err := SealServerHello(admitted, senderNonce, senderPrivate, 3, signingKey, authKey, nil)
+	noPreloadServer, noPreloadKeys, err := SealServerHello(admitted, senderNonce, senderPrivate, 3, signingKey, authKey, PreloadedRootCatalog{})
 	if err != nil {
 		t.Fatalf("seal empty preload: %v", err)
 	}
 	defer noPreloadKeys.Destroy()
-	if noPreloadServer.HasRootPreload() || len(noPreloadServer.Encoded()) != ServerHelloSize {
+	if noPreloadServer.HasRootPreload() || len(noPreloadServer.Encoded()) != ServerHelloHeaderSize {
 		t.Fatalf("empty preload server hello: hasPreload=%v len=%d", noPreloadServer.HasRootPreload(), len(noPreloadServer.Encoded()))
 	}
 }
@@ -172,7 +204,7 @@ func TestRootPreloadTranscriptMatchesGoldenSessionVector(t *testing.T) {
 
 	clientEncoded := decodeB64(t, vector.ClientHelloB64)
 	sessionAuthKey := decodeB64(t, vector.SessionAuthKeyB64)
-	share := mustShare(t, clientEncoded[5:5+16])
+	share := mustShare(t, clientEncoded[6:6+16])
 	replayGuard, err := NewClientHelloReplayGuard(8, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -180,6 +212,9 @@ func TestRootPreloadTranscriptMatchesGoldenSessionVector(t *testing.T) {
 	client, err := replayGuard.AcceptClientHello(clientEncoded, share, sessionAuthKey)
 	if err != nil {
 		t.Fatalf("accept client hello: %v", err)
+	}
+	if !client.RequestsRootPreload() {
+		t.Fatal("preload vector ClientHello did not set RequestRootPreload flag")
 	}
 
 	senderVerificationKey := vectorSenderVerificationKey(t)
@@ -210,7 +245,7 @@ func TestRootPreloadTranscriptMatchesGoldenSessionVector(t *testing.T) {
 	assertBytes(t, "transcript hash", receiverKeys.TranscriptHash().Bytes(), decodeB64(t, vector.TranscriptHashB64))
 	assertBytes(t, "receiver-to-sender key", receiverKeys.ReceiverToSender().Bytes(), decodeB64(t, vector.ReceiverToSenderKeyB64))
 	assertBytes(t, "sender-to-receiver key", receiverKeys.SenderToReceiver().Bytes(), decodeB64(t, vector.SenderToReceiverKeyB64))
-	assertBytes(t, "root preload plaintext", openedPreload, decodeB64(t, vector.RootPreloadPlaintextB64))
+	assertBytes(t, "root preload plaintext", openedPreload.Bytes(), decodeB64(t, vector.RootPreloadPlaintextB64))
 	assertBytes(
 		t,
 		"root preload AAD",
@@ -222,6 +257,10 @@ func TestRootPreloadTranscriptMatchesGoldenSessionVector(t *testing.T) {
 	senderSeed := sequentialBytes(0x20, ed25519.SeedSize)
 	senderSigningKey := ed25519.NewKeyFromSeed(senderSeed)
 	senderPrivate := newX25519Private(t, decodeB64(t, vector.SenderPrivateB64))
+	vectorPreload, err := NewPreloadedRootCatalog(decodeB64(t, vector.RootPreloadPlaintextB64))
+	if err != nil {
+		t.Fatalf("build vector preload: %v", err)
+	}
 	sealed, senderKeys, err := SealServerHello(
 		client,
 		parsed.SenderNonce(),
@@ -229,7 +268,7 @@ func TestRootPreloadTranscriptMatchesGoldenSessionVector(t *testing.T) {
 		vector.InitialLaneID,
 		senderSigningKey,
 		sessionAuthKey,
-		decodeB64(t, vector.RootPreloadPlaintextB64),
+		vectorPreload,
 	)
 	if err != nil {
 		t.Fatalf("seal server hello against vector: %v", err)

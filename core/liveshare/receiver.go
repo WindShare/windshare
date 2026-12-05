@@ -38,6 +38,7 @@ type ReceiverConfig struct {
 	ContentRoutePolicy                transferlanes.ContentRoutePolicy
 	Capability                        link.Link
 	DescriptorObject                  []byte
+	RequestRootPreload                bool
 	Random                            io.Reader
 	CatalogProgress                   receiversession.CatalogScanProgressObserver
 	PeerControls                      receiversession.PeerSemantics
@@ -105,7 +106,8 @@ func PrepareReceiver(config ReceiverConfig) (*PreparedReceiver, error) {
 	factory, err := receiversession.NewFactory(receiversession.FactoryConfig{
 		ContentRoutePolicy: config.ContentRoutePolicy,
 		Descriptor:         descriptor, SessionAuthKey: authKey, Sender: sender,
-		CatalogVerifier: catalogflow.CatalogPayloadDecoder{}, RecordDecoder: records.Decoder{ShareInstance: descriptor.ShareInstance()},
+		RequestRootPreload: config.RequestRootPreload,
+		CatalogVerifier:    catalogflow.CatalogPayloadDecoder{}, RecordDecoder: records.Decoder{ShareInstance: descriptor.ShareInstance()},
 		ReassemblyProcess: config.Capacity.reassembly, ReassemblyShare: shareReassembly, PlaintextProcess: config.Capacity.plaintext,
 		Random: config.Random, CatalogProgress: config.CatalogProgress, PeerControls: config.PeerControls,
 		ProtocolObservations:              config.ProtocolObservations,

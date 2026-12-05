@@ -137,7 +137,9 @@ export async function establishReceiver<T>(
   const deadline = deadlineSignal(options.signal, SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS,
     new SessionHandshakeTimeoutError(SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS))
   const handshakeOptions: ReceiverHandshakeOptions = {
-    descriptor: options.descriptor, readSecret: options.readSecret,
+    descriptor: options.descriptor,
+    readSecret: options.readSecret,
+    ...(options.requestRootPreload === undefined ? {} : { requestRootPreload: options.requestRootPreload }),
     ...(options.randomBytes === undefined ? {} : { randomBytes: options.randomBytes }),
   }
   let handshake: ReceiverHandshake | undefined
@@ -149,11 +151,19 @@ export async function establishReceiver<T>(
     reader = options.initialChannel.frames.getReader()
     await options.initialChannel.send(handshake.clientHello, deadline.signal)
     const response = await readLaneAdmission(reader, deadline.signal)
-    keys = await handshake.acceptServerHello(response)
-    deadline.signal.throwIfAborted()
-    const preloadedRootPage = keys.preloadedRootCatalog === undefined
-      ? undefined
-      : await decodePreloadedRootPage(keys.preloadedRootCatalog, options.descriptor)
+    const accepted = await handshake.acceptServerHello(response)
+    keys = accepted.keys
+    let preloadedRootPage: CatalogPage | undefined
+    try {
+      deadline.signal.throwIfAborted()
+      preloadedRootPage = accepted.preloadedRootCatalog === undefined
+        ? undefined
+        : await decodePreloadedRootPage(accepted.preloadedRootCatalog, options.descriptor)
+    } finally {
+      // Wipe raw decrypted catalog bytes immediately after admission so neither
+      // SessionKeys nor the long-lived runtime retains a second copy.
+      accepted.preloadedRootCatalog?.fill(0)
+    }
     deadline.signal.throwIfAborted()
     return install({
       keys,

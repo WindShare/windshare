@@ -337,17 +337,8 @@ func TestSessionBrowseCommitBoundaryRegressions(t *testing.T) {
 		var root catalog.DirectoryID
 		root[0] = 0x99
 		preloaded := makeTestCatalogPage(t, root, 0, "photos", true)
-		if _, err := s.browse.CommitFetch(
-			s.lifetime,
-			nil,
-			[]catalog.CatalogPage{preloaded},
-			preloaded,
-			nil,
-			1,
-			nil,
-			preloaded.EstimatedMemoryBytes()*2,
-		); err != nil {
-			t.Fatalf("seed browse cache: %v", err)
+		if !s.browse.SeedPage(preloaded) {
+			t.Fatal("seed browse cache returned false")
 		}
 
 		refreshed := makeTestCatalogPage(t, root, 0, "photos-refreshed", true)

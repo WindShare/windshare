@@ -25,6 +25,40 @@ const (
 	handshakeRootCatalogAADDomain = handshakeRootCatalogLabel + "\x00"
 )
 
+// PreloadedRootCatalog carries an optional canonical single-page synthetic-root
+// CatalogPage payload exchanged during the v4 handshake. Its zero value
+// represents an absent preload.
+type PreloadedRootCatalog struct {
+	payload []byte
+}
+
+// NewPreloadedRootCatalog validates and clones a canonical single-page
+// synthetic-root CatalogPage payload within MaxHandshakeRootPreloadBytes.
+func NewPreloadedRootCatalog(payload []byte) (PreloadedRootCatalog, error) {
+	if len(payload) == 0 || len(payload) > MaxHandshakeRootPreloadBytes {
+		return PreloadedRootCatalog{}, ErrHandshakeInput
+	}
+	return PreloadedRootCatalog{payload: append([]byte(nil), payload...)}, nil
+}
+
+func (p PreloadedRootCatalog) Present() bool { return len(p.payload) > 0 }
+func (p PreloadedRootCatalog) Len() int      { return len(p.payload) }
+
+func (p PreloadedRootCatalog) Bytes() []byte {
+	if len(p.payload) == 0 {
+		return nil
+	}
+	return append([]byte(nil), p.payload...)
+}
+
+func (p *PreloadedRootCatalog) Destroy() {
+	if p == nil {
+		return
+	}
+	clear(p.payload)
+	p.payload = nil
+}
+
 // SealServerHello atomically signs ServerHello with the exact root-preload
 // ciphertext length, derives session keys, and encrypts the optional single-page
 // synthetic-root preload under a dedicated single-use key derived from the
@@ -36,7 +70,7 @@ func SealServerHello(
 	initialLaneID uint32,
 	senderSigningKey ed25519.PrivateKey,
 	sessionAuthKey []byte,
-	rootPreload []byte,
+	rootPreload PreloadedRootCatalog,
 ) (ServerHello, SessionKeys, error) {
 	if !client.valid {
 		return ServerHello{}, SessionKeys{}, ErrHandshakeInput
@@ -44,7 +78,10 @@ func SealServerHello(
 	if !client.admitted {
 		return ServerHello{}, SessionKeys{}, ErrClientHelloReplay
 	}
-	if len(rootPreload) > MaxHandshakeRootPreloadBytes {
+	if len(rootPreload.payload) > MaxHandshakeRootPreloadBytes {
+		return ServerHello{}, SessionKeys{}, ErrHandshakeInput
+	}
+	if rootPreload.Present() && !client.RequestsRootPreload() {
 		return ServerHello{}, SessionKeys{}, ErrHandshakeInput
 	}
 	private, err := normalizeX25519Private(senderPrivate)
@@ -52,8 +89,8 @@ func SealServerHello(
 		return ServerHello{}, SessionKeys{}, err
 	}
 	var ciphertextLen uint32
-	if len(rootPreload) > 0 {
-		ciphertextLen = uint32(len(rootPreload) + HandshakeRootPreloadTagBytes)
+	if rootPreload.Present() {
+		ciphertextLen = uint32(len(rootPreload.payload) + HandshakeRootPreloadTagBytes)
 	}
 	hello, err := buildServerHello(client, senderNonce, private.PublicKey(), initialLaneID, ciphertextLen, senderSigningKey)
 	if err != nil {
@@ -66,10 +103,10 @@ func SealServerHello(
 		return ServerHello{}, SessionKeys{}, err
 	}
 	defer clear(handshakeSecret)
-	if len(rootPreload) == 0 {
+	if !rootPreload.Present() {
 		return hello, keys, nil
 	}
-	ciphertext, err := sealHandshakeRootPreload(handshakeSecret, client.share, keys.id, keys.transcriptHash, rootPreload)
+	ciphertext, err := sealHandshakeRootPreload(handshakeSecret, client.share, keys.id, keys.transcriptHash, rootPreload.payload)
 	if err != nil {
 		keys.Destroy()
 		return ServerHello{}, SessionKeys{}, err

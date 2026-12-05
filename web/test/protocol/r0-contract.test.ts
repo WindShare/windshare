@@ -346,6 +346,9 @@ it('binds encrypted synthetic-root preload in ServerHello', () => {
     'sender-authenticated-x25519-transcript-with-root-preload',
   )
   const senderPublicKey = ed25519Public(bytes(identity.senderPublicKeyB64))
+  const preloadClientHello = bytes(preload.clientHelloB64)
+  expect(preloadClientHello).toHaveLength(134)
+  expect(preloadClientHello[5]).toBe(1)
   const header = concat(bytes(preload.serverBodyB64), bytes(preload.serverSignatureB64))
   expect(header).toEqual(bytes(preload.serverHelloHeaderB64))
   expect(
@@ -470,9 +473,10 @@ describe('R0 relay and ProtocolSession contract', () => {
     )
 
     expect(clientProof).toEqual(bytes(transcript.clientProofB64))
-    expect(concat(bytes(transcript.clientBodyB64), clientProof)).toEqual(
-      bytes(transcript.clientHelloB64),
-    )
+    const baseClientHello = bytes(transcript.clientHelloB64)
+    expect(baseClientHello).toHaveLength(134)
+    expect(baseClientHello[5]).toBe(0)
+    expect(concat(bytes(transcript.clientBodyB64), clientProof)).toEqual(baseClientHello)
     expect(
       verify(null, serverPreimage, senderPublicKey, bytes(transcript.serverSignatureB64)),
     ).toBe(true)

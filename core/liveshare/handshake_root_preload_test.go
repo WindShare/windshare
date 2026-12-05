@@ -34,9 +34,10 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 		t.Cleanup(func() { _ = sender.Close() })
 
 		receiver, err := PrepareReceiver(ReceiverConfig{
-			Capacity:         testReceiveCapacity(t),
-			Capability:       sender.Capability(),
-			DescriptorObject: sender.Registration().Descriptor,
+			Capacity:           testReceiveCapacity(t),
+			Capability:         sender.Capability(),
+			DescriptorObject:   sender.Registration().Descriptor,
+			RequestRootPreload: true,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -103,9 +104,10 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 		t.Cleanup(func() { _ = sender.Close() })
 
 		receiver, err := PrepareReceiver(ReceiverConfig{
-			Capacity:         testReceiveCapacity(t),
-			Capability:       sender.Capability(),
-			DescriptorObject: sender.Registration().Descriptor,
+			Capacity:           testReceiveCapacity(t),
+			Capability:         sender.Capability(),
+			DescriptorObject:   sender.Registration().Descriptor,
+			RequestRootPreload: true,
 		})
 		if err != nil {
 			t.Fatal(err)

@@ -10,13 +10,14 @@ import { deriveSuite02SessionAuthKey } from '../crypto/suite02-key-derivation'
 import { type CryptoRuntime, defaultCryptoRuntime } from '../crypto/webcrypto'
 import type { ShareDescriptor } from '../catalog/records'
 
-export const CLIENT_HELLO_BYTES = 133
-export const SERVER_HELLO_BYTES = 177
+export const CLIENT_HELLO_BYTES = 134
+export const SERVER_HELLO_HEADER_BYTES = 177
+export const CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD = 1 << 0
 export const MAX_HANDSHAKE_ROOT_PRELOAD_BYTES = 16 << 10
 export const HANDSHAKE_NONCE_BYTES = 32
 export const TRAFFIC_KEY_BYTES = 32
 
-const SERVER_HELLO_BODY_BYTES = SERVER_HELLO_BYTES - 64
+const SERVER_HELLO_BODY_BYTES = SERVER_HELLO_HEADER_BYTES - 64
 const HANDSHAKE_ROOT_PRELOAD_TAG_BYTES = 16
 const MAX_HANDSHAKE_ROOT_PRELOAD_CIPHERTEXT_BYTES =
   MAX_HANDSHAKE_ROOT_PRELOAD_BYTES + HANDSHAKE_ROOT_PRELOAD_TAG_BYTES
@@ -35,10 +36,15 @@ const RECEIVER_TRAFFIC_LABEL = 'windshare/v2 traffic/receiver-to-sender'
 const SENDER_TRAFFIC_LABEL = 'windshare/v2 traffic/sender-to-receiver'
 const EMPTY_SALT = new Uint8Array(0)
 
+export interface AcceptedServerHello {
+  readonly keys: SessionKeys
+  readonly preloadedRootCatalog?: Uint8Array<ArrayBuffer>
+}
+
 export interface ReceiverHandshake {
   readonly clientHello: Uint8Array<ArrayBuffer>
   readonly receiverInstanceId: Uint8Array<ArrayBuffer>
-  acceptServerHello(encoded: Uint8Array): Promise<SessionKeys>
+  acceptServerHello(encoded: Uint8Array): Promise<AcceptedServerHello>
   discard(): void
 }
 
@@ -49,12 +55,12 @@ export interface SessionKeys {
   readonly senderToReceiverKey: Uint8Array<ArrayBuffer>
   readonly initialLaneId: number
   readonly initialLaneEpoch: 0
-  readonly preloadedRootCatalog?: Uint8Array<ArrayBuffer>
 }
 
 export interface ReceiverHandshakeOptions {
   readonly descriptor: ShareDescriptor
   readonly readSecret: Uint8Array
+  readonly requestRootPreload?: boolean
   readonly randomBytes?: (length: number) => Uint8Array
   readonly runtime?: CryptoRuntime
 }
@@ -89,11 +95,13 @@ export async function createReceiverHandshake(
     throw new TranscriptError('X25519 key agreement is unavailable for suite-02', { cause })
   }
   const receiverPublic = keyAgreement.publicKey
+  const requestRootPreload = options.requestRootPreload === true
+  const clientHelloFlags = requestRootPreload ? CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD : 0
   let clientHello: Uint8Array<ArrayBuffer>
   try {
     const body = concatBytes([
       CLIENT_HELLO_MAGIC,
-      Uint8Array.of(SESSION_WIRE_VERSION),
+      Uint8Array.of(SESSION_WIRE_VERSION, clientHelloFlags),
       options.descriptor.shareInstance,
       receiverInstanceId,
       receiverNonce,
@@ -129,6 +137,7 @@ export async function createReceiverHandshake(
         return await acceptServerHello(
           encoded,
           clientHello,
+          requestRootPreload,
           keyAgreement,
           sessionAuthKey,
           options.descriptor.shareInstance,
@@ -146,12 +155,13 @@ export async function createReceiverHandshake(
 async function acceptServerHello(
   encoded: Uint8Array,
   clientHello: Uint8Array,
+  requestRootPreload: boolean,
   keyAgreement: X25519KeyAgreement,
   sessionAuthKey: Uint8Array,
   shareInstance: Uint8Array,
   sender: Ed25519Verifier,
   runtime: CryptoRuntime,
-): Promise<SessionKeys> {
+): Promise<AcceptedServerHello> {
   if (
     encoded.byteLength < 5 ||
     !equalBytes(encoded.subarray(0, 4), SERVER_HELLO_MAGIC)
@@ -161,17 +171,20 @@ async function acceptServerHello(
   if (encoded[4] !== SESSION_WIRE_VERSION) {
     throw new TranscriptError('ServerHello wire version is unsupported')
   }
-  if (encoded.byteLength < SERVER_HELLO_BYTES) {
+  if (encoded.byteLength < SERVER_HELLO_HEADER_BYTES) {
     throw new TranscriptError('ServerHello has an invalid header or length')
   }
   const body = encoded.subarray(0, SERVER_HELLO_BODY_BYTES)
   const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
   const rootPreloadLength = view.getUint32(109, false)
+  if (rootPreloadLength !== 0 && !requestRootPreload) {
+    throw new TranscriptError('ServerHello carried an unsolicited root preload')
+  }
   if (
     (rootPreloadLength !== 0 &&
       (rootPreloadLength <= HANDSHAKE_ROOT_PRELOAD_TAG_BYTES ||
         rootPreloadLength > MAX_HANDSHAKE_ROOT_PRELOAD_CIPHERTEXT_BYTES)) ||
-    encoded.byteLength !== SERVER_HELLO_BYTES + rootPreloadLength
+    encoded.byteLength !== SERVER_HELLO_HEADER_BYTES + rootPreloadLength
   ) {
     throw new TranscriptError('ServerHello root preload length is invalid')
   }
@@ -184,7 +197,7 @@ async function acceptServerHello(
   try {
     signatureValid = await sender.verify(
       signaturePreimage,
-      encoded.subarray(body.length, SERVER_HELLO_BYTES),
+      encoded.subarray(body.length, SERVER_HELLO_HEADER_BYTES),
     )
   } catch (cause) {
     throw new TranscriptError('Unable to verify ServerHello signature', { cause })
@@ -206,7 +219,7 @@ async function acceptServerHello(
   let receiverToSenderKey: Uint8Array<ArrayBuffer> | undefined
   let senderToReceiverKey: Uint8Array<ArrayBuffer> | undefined
   try {
-    const signedHeader = encoded.subarray(0, SERVER_HELLO_BYTES)
+    const signedHeader = encoded.subarray(0, SERVER_HELLO_HEADER_BYTES)
     const transcriptHash = await sha256(concatBytes([clientHello, signedHeader]), runtime)
     const protocolSessionId = (await sha256(
       concatBytes([PROTOCOL_SESSION_DOMAIN, transcriptHash]),
@@ -237,16 +250,19 @@ async function acceptServerHello(
           shareInstance,
           protocolSessionId,
           transcriptHash,
-          encoded.subarray(SERVER_HELLO_BYTES),
+          encoded.subarray(SERVER_HELLO_HEADER_BYTES),
           runtime,
         )
-    return Object.freeze({
+    const keys: SessionKeys = Object.freeze({
       protocolSessionId,
       transcriptHash,
       receiverToSenderKey,
       senderToReceiverKey,
       initialLaneId,
       initialLaneEpoch: 0,
+    })
+    return Object.freeze({
+      keys,
       ...(preloadedRootCatalog === undefined ? {} : { preloadedRootCatalog }),
     })
   } catch (error) {

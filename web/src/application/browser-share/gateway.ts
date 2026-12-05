@@ -380,8 +380,12 @@ export class BrowserReceiverGateway {
         store,
         storageIdentity: recoveryIdentity,
       })
-      if (session.preloadedRootPage !== undefined) {
-        await catalog.admitPreloadedRootPage(session.preloadedRootPage)
+      const preloadedRootPage = session.takePreloadedRootPage()
+      if (preloadedRootPage !== undefined) {
+        await catalog.admitPreloadedRootPage(
+          preloadedRootPage,
+          signal === undefined ? {} : { signal },
+        )
       }
       signal?.throwIfAborted()
       return new JoinedBrowserShare({

@@ -106,7 +106,7 @@ type FactoryConfig struct {
 	ShareInstance           catalog.ShareInstance
 	SessionAuthKey          []byte
 	SenderPrivateKey        ed25519.PrivateKey
-	RootCatalogPreload      []byte
+	RootCatalogPreload      protocolsession.PreloadedRootCatalog
 	Catalog                 CatalogFactory
 	Content                 ContentFactory
 	Peers                   PeerHandlerFactory
@@ -127,7 +127,7 @@ type Factory struct {
 	share                catalog.ShareInstance
 	authKey              []byte
 	privateKey           ed25519.PrivateKey
-	rootCatalogPreload   []byte
+	rootCatalogPreload   protocolsession.PreloadedRootCatalog
 	catalog              CatalogFactory
 	content              ContentFactory
 	peers                PeerHandlerFactory
@@ -155,7 +155,7 @@ var defaultLaneSequence atomic.Uint32
 func NewFactory(config FactoryConfig) (*Factory, error) {
 	if config.ShareInstance.IsZero() || len(config.SessionAuthKey) != protocolsession.SessionAuthKeyBytes ||
 		len(config.SenderPrivateKey) != ed25519.PrivateKeySize ||
-		len(config.RootCatalogPreload) > protocolsession.MaxHandshakeRootPreloadBytes ||
+		config.RootCatalogPreload.Len() > protocolsession.MaxHandshakeRootPreloadBytes ||
 		config.Catalog == nil || config.Content == nil ||
 		config.Peers == nil ||
 		config.TerminalConnectivity == nil || config.TerminalTimeout < 0 {
@@ -184,9 +184,13 @@ func NewFactory(config FactoryConfig) (*Factory, error) {
 			}
 		})
 	}
-	var rootPreload []byte
-	if len(config.RootCatalogPreload) > 0 {
-		rootPreload = append([]byte(nil), config.RootCatalogPreload...)
+	var rootPreload protocolsession.PreloadedRootCatalog
+	if config.RootCatalogPreload.Present() {
+		var err error
+		rootPreload, err = protocolsession.NewPreloadedRootCatalog(config.RootCatalogPreload.Bytes())
+		if err != nil {
+			return nil, session.ErrRuntimeConfig
+		}
 	}
 	return &Factory{
 		share: config.ShareInstance, authKey: append([]byte(nil), config.SessionAuthKey...),
@@ -442,8 +446,12 @@ func (factory *Factory) completeSenderHandshake(
 	if err != nil || laneID == 0 {
 		return protocolsession.SessionKeys{}, 0, errors.Join(session.ErrHandshake, err)
 	}
+	var rootPreload protocolsession.PreloadedRootCatalog
+	if client.RequestsRootPreload() {
+		rootPreload = factory.rootCatalogPreload
+	}
 	server, keys, err := protocolsession.SealServerHello(
-		client, senderNonce, senderPrivate, laneID, factory.privateKey, factory.authKey, factory.rootCatalogPreload,
+		client, senderNonce, senderPrivate, laneID, factory.privateKey, factory.authKey, rootPreload,
 	)
 	if err != nil {
 		return protocolsession.SessionKeys{}, 0, errors.Join(session.ErrHandshake, err)

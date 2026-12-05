@@ -18,9 +18,11 @@ import type { FrameChannel } from '../../src/contracts/channel'
 import { CborError } from '../../src/protocol/cbor'
 import { ReceiverSessionRuntime } from '../../src/session/runtime'
 import {
+  CLIENT_HELLO_BYTES,
+  CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD,
   createReceiverHandshake,
   MAX_HANDSHAKE_ROOT_PRELOAD_BYTES,
-  SERVER_HELLO_BYTES,
+  SERVER_HELLO_HEADER_BYTES,
   TranscriptError,
 } from '../../src/session/transcript'
 import { SESSION_WIRE_VERSION } from '../../src/session/version'
@@ -114,7 +116,7 @@ function sealServerHelloFrame(
   const header = Uint8Array.from(Buffer.concat([body, signature]))
   if (preloadPlaintext === undefined) return header
 
-  const receiverPublic = clientHello.subarray(69, 101)
+  const receiverPublic = clientHello.subarray(70, 102)
   const shared = diffieHellman({
     privateKey: senderX25519Private,
     publicKey: createPublicKey({
@@ -224,17 +226,23 @@ describe('handshake synthetic-root preload', () => {
     const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
     const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
 
-    const channel = new OneShotHandshakeChannel((clientHello) =>
-      sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
-    )
+    const channel = new OneShotHandshakeChannel((clientHello) => {
+      expect(clientHello.byteLength).toBe(CLIENT_HELLO_BYTES)
+      expect(clientHello[5]).toBe(CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD)
+      return sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor)
+    })
     const runtime = await ReceiverSessionRuntime.connect({
       descriptor,
       readSecret,
       initialChannel: channel,
+      requestRootPreload: true,
     })
     try {
-      expect(runtime.preloadedRootPage).toBeDefined()
-      expect(runtime.preloadedRootPage?.entries.map((entry) => entry.name)).toEqual([
+      expect('preloadedRootCatalog' in runtime.keys).toBe(false)
+      const preloadedRoot = runtime.takePreloadedRootPage()
+      expect(preloadedRoot).toBeDefined()
+      expect(runtime.takePreloadedRootPage()).toBeUndefined()
+      expect(preloadedRoot?.entries.map((entry) => entry.name)).toEqual([
         'photos',
         'readme.txt',
       ])
@@ -249,7 +257,11 @@ describe('handshake synthetic-root preload', () => {
         store,
       })
       try {
-        await catalog.admitPreloadedRootPage(runtime.preloadedRootPage!)
+        await catalog.admitPreloadedRootPage(preloadedRoot!)
+        // Re-admitting after commit must fail instead of silently wiping the committed root.
+        await expect(catalog.admitPreloadedRootPage(preloadedRoot!)).rejects.toThrow(
+          CatalogClientError,
+        )
         const committed = await catalog.loadDirectory(descriptor.syntheticRoot)
         const page0 = await catalog.page(committed, 0)
         expect(page0.entries.map((entry) => entry.name)).toEqual(['photos', 'readme.txt'])
@@ -262,6 +274,23 @@ describe('handshake synthetic-root preload', () => {
     }
   })
 
+  it('omits root-preload flag by default and rejects unsolicited preloads', async () => {
+    const { descriptor, readSecret } = await openFixtureDescriptor()
+    const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
+    const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
+
+    const hs = await createReceiverHandshake({ descriptor, readSecret })
+    expect(hs.clientHello.byteLength).toBe(CLIENT_HELLO_BYTES)
+    expect(hs.clientHello[5]).toBe(0)
+    const unsolicited = sealServerHelloFrame(
+      hs.clientHello,
+      descriptor.shareInstance,
+      sessionAuthKey,
+      rootPreloadCbor,
+    )
+    await expect(hs.acceptServerHello(unsolicited)).rejects.toThrow(/unsolicited/i)
+  })
+
   it('rejects tampered ciphertext, legacy v3 frames, and invalid preload lengths in acceptServerHello', async () => {
     const { descriptor, readSecret } = await openFixtureDescriptor()
     const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
@@ -269,7 +298,7 @@ describe('handshake synthetic-root preload', () => {
 
     // Tampered ciphertext fails closed with TranscriptError.
     {
-      const hs = await createReceiverHandshake({ descriptor, readSecret })
+      const hs = await createReceiverHandshake({ descriptor, readSecret, requestRootPreload: true })
       const frame = sealServerHelloFrame(
         hs.clientHello,
         descriptor.shareInstance,
@@ -282,7 +311,7 @@ describe('handshake synthetic-root preload', () => {
 
     // Legacy v3 173-byte frame reports unsupported wire version.
     {
-      const hs = await createReceiverHandshake({ descriptor, readSecret })
+      const hs = await createReceiverHandshake({ descriptor, readSecret, requestRootPreload: true })
       const legacyV3 = new Uint8Array(173)
       legacyV3.set(Buffer.from('WS2S'), 0)
       legacyV3[4] = 3
@@ -293,7 +322,7 @@ describe('handshake synthetic-root preload', () => {
 
     // Impossible declared lengths (1..16 or > max) fail closed.
     for (const invalidLen of [1, 16, MAX_HANDSHAKE_ROOT_PRELOAD_BYTES + 17]) {
-      const hs = await createReceiverHandshake({ descriptor, readSecret })
+      const hs = await createReceiverHandshake({ descriptor, readSecret, requestRootPreload: true })
       const header = sealServerHelloFrame(
         hs.clientHello,
         descriptor.shareInstance,
@@ -301,7 +330,7 @@ describe('handshake synthetic-root preload', () => {
         undefined,
         { declaredPreloadLength: invalidLen },
       )
-      const padded = new Uint8Array(SERVER_HELLO_BYTES + invalidLen)
+      const padded = new Uint8Array(SERVER_HELLO_HEADER_BYTES + invalidLen)
       padded.set(header, 0)
       await expect(hs.acceptServerHello(padded)).rejects.toThrow(TranscriptError)
     }
@@ -375,9 +404,46 @@ describe('handshake synthetic-root preload', () => {
           descriptor,
           readSecret,
           initialChannel: channel,
+          requestRootPreload: true,
         }),
       ).rejects.toThrow(CborError)
       expect(channel.state).toBe('closed')
+    }
+  })
+
+  it('clears an unconsumed preloaded root page on runtime close and honors AbortSignal on admitPreloadedRootPage', async () => {
+    const { descriptor, readSecret } = await openFixtureDescriptor()
+    const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
+    const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
+
+    const channel = new OneShotHandshakeChannel((clientHello) =>
+      sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
+    )
+    const runtime = await ReceiverSessionRuntime.connect({
+      descriptor,
+      readSecret,
+      initialChannel: channel,
+      requestRootPreload: true,
+    })
+    await runtime.close()
+    expect(runtime.takePreloadedRootPage()).toBeUndefined()
+
+    const validRootPage = await decodePreloadedRootPage(rootPreloadCbor, descriptor)
+    const store = new MemoryCatalogPageStore()
+    const catalog = new CatalogClient({
+      descriptor,
+      operations: { fetchPage: async () => new Uint8Array() },
+      store,
+    })
+    try {
+      const aborted = new AbortController()
+      aborted.abort(new DOMException('cancelled', 'AbortError'))
+      await expect(
+        catalog.admitPreloadedRootPage(validRootPage, { signal: aborted.signal }),
+      ).rejects.toMatchObject({ name: 'AbortError' })
+      expect(await store.loadDirectory(descriptor.syntheticRootId)).toBeUndefined()
+    } finally {
+      catalog.close()
     }
   })
 

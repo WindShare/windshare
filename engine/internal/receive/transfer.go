@@ -112,6 +112,7 @@ func (a *runner) connectGetReceiverWithProgress(
 			Receiver: liveshare.ReceiverConfig{
 				Capacity:                          a.receiveCapacity,
 				Capability:                        request.link,
+				RequestRootPreload:                true,
 				ContentRoutePolicy:                receiverRoutePolicy(request.connectivity),
 				CatalogProgress:                   catalogProgress,
 				PeerControls:                      v2signal.ReceiverControlValidator{},

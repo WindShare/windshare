@@ -369,6 +369,7 @@ func newUnstartedRuntimeWithContinuations(
 	client, err := protocolsession.NewClientHello(
 		share, id16[protocolsession.ReceiverInstanceID](94),
 		bytes.Repeat([]byte{95}, protocolsession.HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey,
+		protocolsession.ClientHelloFlagsNone,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -386,17 +387,16 @@ func newUnstartedRuntimeWithContinuations(
 		t.Fatal(err)
 	}
 	signingKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{97}, ed25519.SeedSize))
-	server, err := protocolsession.NewServerHello(
+	server, senderKeys, err := protocolsession.SealServerHello(
 		client, bytes.Repeat([]byte{98}, protocolsession.HandshakeNonceBytes),
-		senderPrivate.PublicKey(), 1, signingKey,
+		senderPrivate, 1, signingKey, authKey, protocolsession.PreloadedRootCatalog{},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var keys protocolsession.SessionKeys
-	if role == protocolsession.RoleSender {
-		keys, err = protocolsession.DeriveSenderSession(senderPrivate, authKey, client, server)
-	} else {
+	keys := senderKeys
+	if role != protocolsession.RoleSender {
+		senderKeys.Destroy()
 		keys, _, err = protocolsession.DeriveReceiverSession(receiverPrivate, authKey, client, server)
 	}
 	if err != nil {

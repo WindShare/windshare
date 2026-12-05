@@ -14,6 +14,7 @@ import {
 } from '../../src/receiver/recovery-failure'
 import { SessionHandshakeTimeoutError } from '../../src/session/runtime-types'
 import { SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS } from '../../src/session/runtime'
+import { CLIENT_HELLO_BYTES, CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD } from '../../src/session/transcript'
 import * as relayReceiver from '../../src/transport/relay/receiver'
 import type { RelayReceiverConnection } from '../../src/transport/relay/receiver'
 import { decodeDescriptorDelivery, RELAY_ERROR } from '../../src/transport/relay/protocol'
@@ -51,6 +52,8 @@ class HandshakeChannel implements FrameChannel {
     this.#response = response
     this.frames = new ReadableStream({ start: controller => { this.#controller = controller } })
   }
+
+  get clientHello(): Uint8Array { return this.#clientHello }
 
   async send(clientHello: Uint8Array, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted()
@@ -424,5 +427,30 @@ describe('production browser handshake recovery', () => {
     expect(provenErr).not.toBeInstanceOf(InitialDescriptorAuthenticationError)
     expect(isDescriptorAuthenticationFailure(provenErr)).toBe(true)
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('requests root preload during initial join and omits it during reconnect replacement', async () => {
+    const initialChannel = new HandshakeChannel('valid')
+    const initial = await initialJoinFixture({ 'https://relay.example': initialChannel })
+    const joined = await initial.task
+    try {
+      expect(initialChannel.clientHello.byteLength).toBe(CLIENT_HELLO_BYTES)
+      expect(initialChannel.clientHello[5]).toBe(CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD)
+    } finally {
+      await joined.session.close()
+      await joined.relay.close()
+    }
+
+    const { factory, channels } = await factoryFixture()
+    const fresh = await factory.connectFresh(new AbortController().signal)
+    try {
+      expect(channels).toHaveLength(1)
+      expect(channels[0]!.clientHello.byteLength).toBe(CLIENT_HELLO_BYTES)
+      expect(channels[0]!.clientHello[5]).toBe(0)
+    } finally {
+      await fresh.session.close()
+      await fresh.relay.close()
+      factory.close()
+    }
   })
 })

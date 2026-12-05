@@ -140,6 +140,9 @@ func (recovery *ReceiverRecovery) joinWindow() time.Duration {
 // Replace waits through temporary outages until success, terminal rejection, or
 // caller cancellation. The unchanged continuation owns the transfer and output.
 func (recovery *ReceiverRecovery) Replace(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
+	// Replacement sessions belong to an already-bootstrapped receiver; omit root
+	// preload so reconnects stay minimal and do not bias handshake RTT sampling.
+	config.Receiver.RequestRootPreload = false
 	return recovery.open(ctx, config, recovery.options.WaitTimeout, ErrReceiverWaitExpired, false)
 }
 

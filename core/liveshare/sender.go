@@ -85,7 +85,7 @@ type PreparedSender struct {
 	descriptor         catalog.ShareDescriptor
 	descriptorObject   []byte
 	committedRoot      catalog.CommittedRoot
-	rootCatalogPreload []byte
+	rootCatalogPreload protocolsession.PreloadedRootCatalog
 	privateKey         ed25519.PrivateKey
 	shareIDRaw         []byte
 	pkHash             []byte
@@ -125,7 +125,7 @@ type senderCatalog struct {
 	descriptor         catalog.ShareDescriptor
 	descriptorObject   []byte
 	committedRoot      catalog.CommittedRoot
-	rootCatalogPreload []byte
+	rootCatalogPreload protocolsession.PreloadedRootCatalog
 }
 
 func PrepareSender(ctx context.Context, config SenderConfig) (*PreparedSender, error) {
@@ -334,20 +334,20 @@ func extractHandshakeRootPreload(
 	ctx context.Context,
 	store *catalog.CatalogStore,
 	syntheticRoot catalog.DirectoryID,
-) ([]byte, error) {
+) (protocolsession.PreloadedRootCatalog, error) {
 	committedDir, found, err := store.Directory(ctx, syntheticRoot)
 	if err != nil || !found || committedDir.PageCount() != 1 {
-		return nil, err
+		return protocolsession.PreloadedRootCatalog{}, err
 	}
 	payload, found, err := store.PagePayload(ctx, syntheticRoot, committedDir.Generation(), 0)
 	if err != nil || !found {
-		return nil, err
+		return protocolsession.PreloadedRootCatalog{}, err
 	}
 	raw := payload.Bytes()
 	if len(raw) == 0 || len(raw) > protocolsession.MaxHandshakeRootPreloadBytes {
-		return nil, nil
+		return protocolsession.PreloadedRootCatalog{}, nil
 	}
-	return raw, nil
+	return protocolsession.NewPreloadedRootCatalog(raw)
 }
 
 func sealPreparedDescriptor(

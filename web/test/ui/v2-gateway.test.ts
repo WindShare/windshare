@@ -62,6 +62,7 @@ vi.mock('../../src/session/runtime', () => ({
       captured.sessionOptions.push(options)
       return {
         initialLaneId: 7,
+        takePreloadedRootPage: () => undefined,
         close: async () => undefined,
       }
     }
@@ -145,6 +146,7 @@ describe('v2 browser gateway connectivity injection', () => {
     expect(options?.nativePeerUsable).toBe(nativePeerUsable)
     expect(options?.connectivityTrace).toBe(connectivityTrace)
     expect(captured.sessionOptions.at(-1)?.protocolTrace).toBe(protocolTrace)
+    expect(captured.sessionOptions.at(-1)?.requestRootPreload).toBe(true)
     expect(captured.factoryOptions.at(-1)?.protocolTrace).toBe(protocolTrace)
     expect(options?.onBlockDispatched).toBe(onBlockDispatched)
     expect(options?.onBlockFetched).toBe(onBlockFetched)

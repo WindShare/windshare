@@ -111,10 +111,13 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
     let session: ReceiverSessionRuntime | undefined
     const relay = await this.#dialValidatedRelay(relayBase, signal, () => session)
     try {
+      // Replacement sessions reuse the already-populated catalog store, so
+      // omitting root preload keeps reconnect handshakes minimal.
       session = await this.#connectSession({
         descriptor: this.#descriptor,
         readSecret: this.#capability.readSecret,
         initialChannel: relay.channel,
+        requestRootPreload: false,
         signal,
         ...(this.#protocolTrace === undefined ? {} : { protocolTrace: this.#protocolTrace }),
       })

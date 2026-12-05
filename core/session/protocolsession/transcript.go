@@ -19,18 +19,31 @@ import (
 
 const (
 	// The signed hello binds the online message contract independently of links.
-	WireVersion          = byte(4)
-	HandshakeNonceBytes  = 32
-	X25519KeyBytes       = 32
-	SessionAuthKeyBytes  = sha256.Size
-	TrafficKeyBytes      = sha256.Size
-	TranscriptHashBytes  = sha256.Size
-	ClientHelloBodySize  = 4 + 1 + catalog.IdentityBytes + IdentityBytes + HandshakeNonceBytes + X25519KeyBytes
-	ClientHelloSize      = ClientHelloBodySize + sha256.Size
-	ServerHelloBodySize  = 4 + 1 + sha256.Size + HandshakeNonceBytes + X25519KeyBytes + 4 + 4 + 4
-	ServerHelloSize      = ServerHelloBodySize + ed25519.SignatureSize
-	ClientHelloReplayTTL = 5 * time.Minute
+	WireVersion           = byte(4)
+	HandshakeNonceBytes   = 32
+	X25519KeyBytes        = 32
+	SessionAuthKeyBytes   = sha256.Size
+	TrafficKeyBytes       = sha256.Size
+	TranscriptHashBytes   = sha256.Size
+	ClientHelloBodySize   = 4 + 1 + 1 + catalog.IdentityBytes + IdentityBytes + HandshakeNonceBytes + X25519KeyBytes
+	ClientHelloSize       = ClientHelloBodySize + sha256.Size
+	ServerHelloBodySize   = 4 + 1 + sha256.Size + HandshakeNonceBytes + X25519KeyBytes + 4 + 4 + 4
+	ServerHelloHeaderSize = ServerHelloBodySize + ed25519.SignatureSize
+	ClientHelloReplayTTL  = 5 * time.Minute
 )
+
+// ClientHelloFlags advertises receiver-requested handshake options in ClientHello.
+// Unknown bits are rejected fail-closed so future flags cannot be silently ignored.
+type ClientHelloFlags uint8
+
+const (
+	ClientHelloFlagsNone              ClientHelloFlags = 0
+	ClientHelloFlagRequestRootPreload ClientHelloFlags = 1 << 0
+	clientHelloKnownFlags                              = ClientHelloFlagRequestRootPreload
+)
+
+func (f ClientHelloFlags) Valid() bool               { return f&^clientHelloKnownFlags == 0 }
+func (f ClientHelloFlags) RequestsRootPreload() bool { return f&ClientHelloFlagRequestRootPreload != 0 }
 
 const (
 	clientHelloMagic             = "WS2C"
@@ -105,6 +118,7 @@ func (k *TrafficKey) Destroy() {
 
 type ClientHello struct {
 	encoded        [ClientHelloSize]byte
+	flags          ClientHelloFlags
 	share          catalog.ShareInstance
 	receiver       ReceiverInstanceID
 	receiverNonce  [HandshakeNonceBytes]byte
@@ -199,8 +213,9 @@ func NewClientHello(
 	receiverNonce []byte,
 	receiverPublic *ecdh.PublicKey,
 	sessionAuthKey []byte,
+	flags ClientHelloFlags,
 ) (ClientHello, error) {
-	if share.IsZero() || receiver.IsZero() || len(receiverNonce) != HandshakeNonceBytes {
+	if share.IsZero() || receiver.IsZero() || len(receiverNonce) != HandshakeNonceBytes || !flags.Valid() {
 		return ClientHello{}, ErrHandshakeInput
 	}
 	public, err := normalizeX25519Public(receiverPublic)
@@ -214,6 +229,7 @@ func NewClientHello(
 	body := make([]byte, 0, ClientHelloBodySize)
 	body = append(body, clientHelloMagic...)
 	body = append(body, WireVersion)
+	body = append(body, byte(flags))
 	body = append(body, share.Bytes()...)
 	body = append(body, receiver[:]...)
 	body = append(body, receiverNonce...)
@@ -223,6 +239,7 @@ func NewClientHello(
 	var hello ClientHello
 	copy(hello.encoded[:ClientHelloBodySize], body)
 	copy(hello.encoded[ClientHelloBodySize:], proof)
+	hello.flags = flags
 	hello.share = share
 	hello.receiver = receiver
 	copy(hello.receiverNonce[:], receiverNonce)
@@ -232,14 +249,19 @@ func NewClientHello(
 }
 
 func parseClientHello(encoded []byte, expectedShare catalog.ShareInstance, sessionAuthKey []byte) (ClientHello, error) {
-	if len(encoded) != ClientHelloSize {
+	if len(encoded) < len(clientHelloMagic)+1 {
 		return ClientHello{}, fmt.Errorf("%w: got %d bytes", ErrClientHelloMalformed, len(encoded))
 	}
 	if string(encoded[:len(clientHelloMagic)]) != clientHelloMagic {
 		return ClientHello{}, ErrClientHelloMalformed
 	}
+	// Check wire version before full body width so peers on older ClientHello
+	// layouts fail cleanly with ErrUnsupportedVersion.
 	if encoded[len(clientHelloMagic)] != WireVersion {
 		return ClientHello{}, ErrUnsupportedVersion
+	}
+	if len(encoded) != ClientHelloSize {
+		return ClientHello{}, fmt.Errorf("%w: got %d bytes", ErrClientHelloMalformed, len(encoded))
 	}
 	if expectedShare.IsZero() {
 		return ClientHello{}, ErrHandshakeInput
@@ -248,7 +270,13 @@ func parseClientHello(encoded []byte, expectedShare catalog.ShareInstance, sessi
 		return ClientHello{}, err
 	}
 
-	shareOffset := len(clientHelloMagic) + 1
+	flagsOffset := len(clientHelloMagic) + 1
+	flags := ClientHelloFlags(encoded[flagsOffset])
+	if !flags.Valid() {
+		return ClientHello{}, ErrClientHelloMalformed
+	}
+
+	shareOffset := flagsOffset + 1
 	share, err := catalog.ShareInstanceFromBytes(encoded[shareOffset : shareOffset+catalog.IdentityBytes])
 	if err != nil {
 		return ClientHello{}, fmt.Errorf("%w: %w", ErrClientHelloMalformed, err)
@@ -275,6 +303,7 @@ func parseClientHello(encoded []byte, expectedShare catalog.ShareInstance, sessi
 
 	var hello ClientHello
 	copy(hello.encoded[:], encoded)
+	hello.flags = flags
 	hello.share = share
 	hello.receiver = receiver
 	copy(hello.receiverNonce[:], encoded[nonceOffset:publicOffset])
@@ -285,29 +314,21 @@ func parseClientHello(encoded []byte, expectedShare catalog.ShareInstance, sessi
 
 func (h ClientHello) Encoded() []byte                        { return append([]byte(nil), h.encoded[:]...) }
 func (h ClientHello) Body() []byte                           { return append([]byte(nil), h.encoded[:ClientHelloBodySize]...) }
+func (h ClientHello) Flags() ClientHelloFlags                { return h.flags }
+func (h ClientHello) RequestsRootPreload() bool              { return h.flags.RequestsRootPreload() }
 func (h ClientHello) ShareInstance() catalog.ShareInstance   { return h.share }
 func (h ClientHello) ReceiverInstanceID() ReceiverInstanceID { return h.receiver }
 func (h ClientHello) ReceiverNonce() []byte                  { return append([]byte(nil), h.receiverNonce[:]...) }
 func (h ClientHello) ReceiverPublicKey() *ecdh.PublicKey     { return h.receiverPublic }
 
 type ServerHello struct {
-	encoded               [ServerHelloSize]byte
+	encoded               [ServerHelloHeaderSize]byte
 	rootPreloadCiphertext []byte
 	clientDigest          [sha256.Size]byte
 	senderNonce           [HandshakeNonceBytes]byte
 	senderPublic          *ecdh.PublicKey
 	initialLaneID         uint32
 	valid                 bool
-}
-
-func NewServerHello(
-	client ClientHello,
-	senderNonce []byte,
-	senderPublic *ecdh.PublicKey,
-	initialLaneID uint32,
-	senderSigningKey ed25519.PrivateKey,
-) (ServerHello, error) {
-	return buildServerHello(client, senderNonce, senderPublic, initialLaneID, 0, senderSigningKey)
 }
 
 func buildServerHello(
@@ -366,7 +387,7 @@ func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Ver
 	if encoded[len(serverHelloMagic)] != WireVersion {
 		return ServerHello{}, ErrUnsupportedVersion
 	}
-	if len(encoded) < ServerHelloSize {
+	if len(encoded) < ServerHelloHeaderSize {
 		return ServerHello{}, fmt.Errorf("%w: got %d bytes", ErrServerHelloMalformed, len(encoded))
 	}
 
@@ -384,14 +405,17 @@ func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Ver
 	if !validRootPreloadCiphertextLength(rootPreloadLen) {
 		return ServerHello{}, ErrServerHelloMalformed
 	}
-	if uint64(len(encoded)) != uint64(ServerHelloSize)+uint64(rootPreloadLen) {
+	if rootPreloadLen > 0 && !client.RequestsRootPreload() {
+		return ServerHello{}, ErrServerHelloMalformed
+	}
+	if uint64(len(encoded)) != uint64(ServerHelloHeaderSize)+uint64(rootPreloadLen) {
 		return ServerHello{}, fmt.Errorf("%w: got %d bytes", ErrServerHelloMalformed, len(encoded))
 	}
 
 	body := encoded[:ServerHelloBodySize]
 	bodyDigest := sha256.Sum256(body)
 	preimage := append([]byte(serverHelloDomain), bodyDigest[:]...)
-	if !sender.Verify(preimage, encoded[ServerHelloBodySize:ServerHelloSize]) {
+	if !sender.Verify(preimage, encoded[ServerHelloBodySize:ServerHelloHeaderSize]) {
 		return ServerHello{}, ErrServerHelloSignature
 	}
 
@@ -406,9 +430,9 @@ func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Ver
 	}
 
 	var hello ServerHello
-	copy(hello.encoded[:], encoded[:ServerHelloSize])
+	copy(hello.encoded[:], encoded[:ServerHelloHeaderSize])
 	if rootPreloadLen > 0 {
-		hello.rootPreloadCiphertext = append([]byte(nil), encoded[ServerHelloSize:]...)
+		hello.rootPreloadCiphertext = append([]byte(nil), encoded[ServerHelloHeaderSize:]...)
 	}
 	hello.clientDigest = clientDigest
 	copy(hello.senderNonce[:], encoded[nonceOffset:publicOffset])
@@ -419,7 +443,7 @@ func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Ver
 }
 
 func (h ServerHello) Encoded() []byte {
-	encoded := make([]byte, 0, ServerHelloSize+len(h.rootPreloadCiphertext))
+	encoded := make([]byte, 0, ServerHelloHeaderSize+len(h.rootPreloadCiphertext))
 	encoded = append(encoded, h.encoded[:]...)
 	return append(encoded, h.rootPreloadCiphertext...)
 }
@@ -450,44 +474,28 @@ func DeriveReceiverSession(
 	sessionAuthKey []byte,
 	client ClientHello,
 	server ServerHello,
-) (SessionKeys, []byte, error) {
+) (SessionKeys, PreloadedRootCatalog, error) {
+	if server.HasRootPreload() && !client.RequestsRootPreload() {
+		return SessionKeys{}, PreloadedRootCatalog{}, ErrHandshakeInput
+	}
 	keys, handshakeSecret, err := deriveSessionWithSecret(
 		receiverPrivate, client.receiverPublic, server.senderPublic, sessionAuthKey, client, server,
 	)
 	if err != nil {
-		return SessionKeys{}, nil, err
+		return SessionKeys{}, PreloadedRootCatalog{}, err
 	}
 	defer clear(handshakeSecret)
 	if !server.HasRootPreload() {
-		return keys, nil, nil
+		return keys, PreloadedRootCatalog{}, nil
 	}
 	plaintext, err := openHandshakeRootPreload(
 		handshakeSecret, client.share, keys.id, keys.transcriptHash, server.rootPreloadCiphertext,
 	)
 	if err != nil {
 		keys.Destroy()
-		return SessionKeys{}, nil, err
+		return SessionKeys{}, PreloadedRootCatalog{}, err
 	}
-	return keys, plaintext, nil
-}
-
-func DeriveSenderSession(
-	senderPrivate *ecdh.PrivateKey,
-	sessionAuthKey []byte,
-	client ClientHello,
-	server ServerHello,
-) (SessionKeys, error) {
-	if !client.admitted {
-		return SessionKeys{}, ErrClientHelloReplay
-	}
-	if server.HasRootPreload() {
-		return SessionKeys{}, ErrHandshakeInput
-	}
-	keys, handshakeSecret, err := deriveSessionWithSecret(
-		senderPrivate, server.senderPublic, client.receiverPublic, sessionAuthKey, client, server,
-	)
-	clear(handshakeSecret)
-	return keys, err
+	return keys, PreloadedRootCatalog{payload: plaintext}, nil
 }
 
 func (k SessionKeys) ProtocolSessionID() ProtocolSessionID { return k.id }
@@ -538,7 +546,7 @@ func deriveSessionWithSecret(
 	}
 	defer clear(shared)
 
-	transcriptInput := make([]byte, 0, ClientHelloSize+ServerHelloSize)
+	transcriptInput := make([]byte, 0, ClientHelloSize+ServerHelloHeaderSize)
 	transcriptInput = append(transcriptInput, client.encoded[:]...)
 	transcriptInput = append(transcriptInput, server.encoded[:]...)
 	transcriptDigest := sha256.Sum256(transcriptInput)

@@ -424,7 +424,7 @@ func sessionCases(t *testing.T, f *fixture, descriptor []byte) []any {
 	}
 	sessionAuth := derive(t, f.readSecret, labelSessionAuth, f.shareInstance)
 	clientBody := slices.Concat(
-		[]byte("WS2C"), []byte{sessionWireVersion}, f.shareInstance, f.receiverID,
+		[]byte("WS2C"), []byte{sessionWireVersion, byte(protocolsession.ClientHelloFlagsNone)}, f.shareInstance, f.receiverID,
 		fixed(0x91, 32), receiverKey.PublicKey().Bytes(),
 	)
 	clientProof := hmacSHA256(sessionAuth, slices.Concat([]byte(domainClientHello), hash(clientBody)))
@@ -450,15 +450,21 @@ func sessionCases(t *testing.T, f *fixture, descriptor []byte) []any {
 	r2s := derive(t, handshake, labelTrafficR2S, transcriptHash)
 	s2r := derive(t, handshake, labelTrafficS2R, transcriptHash)
 
+	preloadClientBody := slices.Concat(
+		[]byte("WS2C"), []byte{sessionWireVersion, byte(protocolsession.ClientHelloFlagRequestRootPreload)}, f.shareInstance, f.receiverID,
+		fixed(0x91, 32), receiverKey.PublicKey().Bytes(),
+	)
+	preloadClientProof := hmacSHA256(sessionAuth, slices.Concat([]byte(domainClientHello), hash(preloadClientBody)))
+	preloadClientHello := slices.Concat(preloadClientBody, preloadClientProof)
 	rootPreloadPlain := canonicalCatalogPage(t, f)
 	rootPreloadCiphertextLen := uint32(len(rootPreloadPlain) + 16)
 	preloadServerBody := slices.Concat(
-		[]byte("WS2S"), []byte{sessionWireVersion}, hash(clientHello), fixed(0x71, 32),
+		[]byte("WS2S"), []byte{sessionWireVersion}, hash(preloadClientHello), fixed(0x71, 32),
 		senderKey.PublicKey().Bytes(), u32(laneID), u32(0), u32(rootPreloadCiphertextLen),
 	)
 	preloadServerSignature := ed25519.Sign(f.edPrivate, slices.Concat([]byte(domainServerHello), hash(preloadServerBody)))
 	preloadServerHeader := slices.Concat(preloadServerBody, preloadServerSignature)
-	preloadTranscriptHash := hash(slices.Concat(clientHello, preloadServerHeader))
+	preloadTranscriptHash := hash(slices.Concat(preloadClientHello, preloadServerHeader))
 	preloadProtocolSessionID := first(hash(slices.Concat([]byte(domainProtocolSession), preloadTranscriptHash)), 16)
 	preloadHandshakeInfo := string(slices.Concat([]byte(domainHandshake), []byte{0}, preloadTranscriptHash))
 	preloadHandshake, err := hkdf.Key(sha256.New, shared, sessionAuth, preloadHandshakeInfo, 32)
@@ -706,7 +712,7 @@ func sessionCases(t *testing.T, f *fixture, descriptor []byte) []any {
 			"name":               "sender-authenticated-x25519-transcript-with-root-preload",
 			"receiverPrivateB64": b64(receiverPrivate), "receiverPublicB64": b64(receiverKey.PublicKey().Bytes()),
 			"senderPrivateB64": b64(senderPrivate), "senderPublicB64": b64(senderKey.PublicKey().Bytes()),
-			"sessionAuthKeyB64": b64(sessionAuth), "clientHelloB64": b64(clientHello),
+			"sessionAuthKeyB64": b64(sessionAuth), "clientHelloB64": b64(preloadClientHello),
 			"serverBodyB64": b64(preloadServerBody), "serverSignatureB64": b64(preloadServerSignature),
 			"serverHelloHeaderB64": b64(preloadServerHeader), "serverHelloFrameB64": b64(preloadServerFrame),
 			"transcriptHashB64": b64(preloadTranscriptHash), "protocolSessionIdB64": b64(preloadProtocolSessionID),

@@ -1,7 +1,6 @@
 import { CborError } from '../protocol/cbor'
 import { catalogNameCollisionKey } from './path-policy'
 import {
-  CATALOG_DIRECTORY_ENTRIES,
   decodeCatalogPayload,
   MAX_CATALOG_PAYLOAD_BYTES,
   type CatalogEntry,
@@ -10,6 +9,26 @@ import {
 } from './records'
 
 const TEXT_ENCODER = new TextEncoder()
+
+/**
+ * Validates strict UTF-8 byte order for a single catalog page, optionally
+ * continuing from the last entry name of the preceding page. Shared between
+ * handshake root-preload admission and live LIST_CHILDREN validation.
+ */
+export function validateCatalogPageOrder(
+  entries: readonly CatalogEntry[],
+  previous?: Uint8Array<ArrayBuffer>,
+): Uint8Array<ArrayBuffer> | undefined {
+  let last = previous
+  for (const entry of entries) {
+    const encoded = TEXT_ENCODER.encode(entry.name)
+    if (last !== undefined && compareBytes(last, encoded) >= 0) {
+      throw new CborError('Catalog entries are not in strict canonical-name order')
+    }
+    last = encoded
+  }
+  return last
+}
 
 /**
  * Authenticates the optional single-page synthetic-root payload carried in
@@ -39,26 +58,18 @@ export async function decodePreloadedRootPage(
   ) {
     throw new CborError('Preloaded synthetic-root payload must be a single terminal page')
   }
-  if (page.entries.length > CATALOG_DIRECTORY_ENTRIES) {
-    throw new CborError('Preloaded synthetic-root page exceeds its entry limit')
-  }
   validateRootEntries(page.entries, descriptor.syntheticRootId)
   return page
 }
 
 function validateRootEntries(entries: readonly CatalogEntry[], syntheticRootId: string): void {
-  let previousName: Uint8Array | undefined
+  validateCatalogPageOrder(entries)
   const seenNodes = new Set<string>()
   const seenCollisionKeys = new Set<string>()
   for (const entry of entries) {
     if (entry.idText === syntheticRootId) {
       throw new CborError('Preloaded synthetic-root entry reuses the synthetic-root identity')
     }
-    const encodedName = TEXT_ENCODER.encode(entry.name)
-    if (previousName !== undefined && compareBytes(previousName, encodedName) >= 0) {
-      throw new CborError('Preloaded synthetic-root entries are not in strict canonical-name order')
-    }
-    previousName = encodedName
     if (seenNodes.has(entry.idText)) {
       throw new CborError('Preloaded synthetic-root page contains duplicate node identities')
     }
