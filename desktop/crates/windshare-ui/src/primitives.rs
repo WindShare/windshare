@@ -1,7 +1,8 @@
 use crate::{Icon, RADIUS, Theme, Tone, icon, typography::ControlText};
 use gpui::{
-    Div, ElementId, FontWeight, Pixels, Point, Role, SharedString, Size, Stateful, Svg, Toggled,
-    Transformation, div, prelude::*, px, size, svg,
+    Div, ElementId, FontWeight, Pixels, Point, Role, SharedString, Size, Stateful,
+    StatefulInteractiveElement, StyleRefinement, Styled, Svg, Toggled, Transformation, Window, div,
+    prelude::*, px, size, svg,
 };
 
 pub fn vector_sprite(
@@ -30,6 +31,32 @@ pub fn row() -> Div {
 pub fn column() -> Div {
     div().flex().flex_col()
 }
+
+/// Applies hover styling on a stateful element and clears stale hover highlights if the
+/// element mounted or scrolled under a stationary pointer before the pointer moved away.
+///
+/// `gpui-pre 0.3.11` only notifies views on `.hover(...)` transitions for elements with
+/// an `ElementId` (stateless `Div`s silently skip hover invalidation) and does not sync
+/// `.hover(...)`'s internal state during paint. Constraining this to stateful elements
+/// prevents stateless hover bugs at compile time, while comparing against the render-time
+/// pointer position avoids redundant redraws when content scrolls past a stationary cursor.
+pub trait StatefulHover: StatefulInteractiveElement + Styled + Sized {
+    #[must_use]
+    fn hover_tracked(
+        self,
+        window: &Window,
+        hover: impl FnOnce(StyleRefinement) -> StyleRefinement,
+    ) -> Self {
+        let rendered_at = window.mouse_position();
+        self.hover(hover).on_hover(move |&hovered, window, _| {
+            if !hovered && (window.mouse_position() != rendered_at || !window.is_window_hovered()) {
+                window.refresh();
+            }
+        })
+    }
+}
+
+impl<E: StatefulInteractiveElement + Styled> StatefulHover for E {}
 
 impl Theme {
     pub fn label(self, text: impl Into<SharedString>, size: f32) -> Div {

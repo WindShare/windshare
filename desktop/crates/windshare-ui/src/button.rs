@@ -1,4 +1,4 @@
-use crate::{Icon, Theme, Tone, icon, typography::ControlText};
+use crate::{Icon, StatefulHover, Theme, Tone, icon, typography::ControlText};
 use gpui::{
     AnyElement, App, AppContext, ElementId, FocusHandle, Pixels, Role, SharedString, Window, div,
     prelude::*, px,
@@ -265,7 +265,9 @@ impl RenderOnce for Button {
                     .focusable()
                     .when_some(self.focus, |el, handle| el.track_focus(&handle))
                     .tab_index(0)
-                    .hover(move |s| s.bg(colors.hover).text_color(colors.hover_foreground))
+                    .hover_tracked(window, move |s| {
+                        s.bg(colors.hover).text_color(colors.hover_foreground)
+                    })
                     .active(|s| s.opacity(0.75))
                     .focus_visible(|s| s.border_color(colors.focus).shadow_sm())
                     // GPUI maps Enter/Space release to a click for focused elements.

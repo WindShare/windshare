@@ -1,7 +1,8 @@
 use super::{
     preview_model::can_preview_entry,
     state::{
-        EntrySelectionState, LONG_TITLE_TOOLTIP_COLUMNS, content_path_text, display_width_columns,
+        EntrySelectionState, EntryTransferBadge, LONG_TITLE_TOOLTIP_COLUMNS, SelectionSummary,
+        content_path_text, display_width_columns, host_entry_transfer_badges,
     },
     transfer_dock::{
         CompletedScopeMatch, completed_scope_match, matching_resumable_transfers,
@@ -14,7 +15,8 @@ use crate::{
     model::Action,
     preferences::DownloadDirectorySettings,
 };
-use gpui::{Div, Role, div, prelude::*, px};
+use gpui::{Div, Role, Window, div, prelude::*, px};
+use std::collections::HashMap;
 use windshare_host::{
     BrowseLoading, Model, ReceiveConnectivity, ReceiveSession, ReceiveSessionState,
 };
@@ -26,9 +28,11 @@ pub(super) const ACTION_BUTTON_GAP: f32 = 4.;
 pub(super) const SIZE_COLUMN_WIDTH: f32 = 88.;
 
 pub(super) struct ExplorerScope<'a> {
-    pub model: &'a Model,
+    pub model_revision: u64,
     pub session: &'a ReceiveSession,
     pub ancestry: &'a [String],
+    pub selection_summary: SelectionSummary,
+    pub host_badges: HashMap<&'a str, EntryTransferBadge>,
     pub has_previewable_entry: bool,
     pub inline_loading: Option<&'a BrowseLoading>,
 }
@@ -46,6 +50,7 @@ impl Desktop {
         theme: Theme,
         model: &Model,
         session: &ReceiveSession,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
@@ -79,14 +84,16 @@ impl Desktop {
             .browse_loading
             .as_ref()
             .filter(|_| self.receive_ui.browse_loading_visible() && !session.entries.is_empty());
+        let summary = self.receive_ui.selection_summary();
         let scope = ExplorerScope {
-            model,
+            model_revision: model.revision,
             session,
             ancestry: &ancestry,
+            selection_summary: summary,
+            host_badges: host_entry_transfer_badges(model, session),
             has_previewable_entry,
             inline_loading,
         };
-        let summary = self.receive_ui.selection_summary();
         let in_subdir = session.is_in_subdirectory();
         let scope_path = in_subdir
             .then(|| session.current_canonical_path())
@@ -173,7 +180,7 @@ impl Desktop {
             .when(!session.entries.is_empty(), |col| {
                 col.child(self.explorer_list_header(theme, &scope, cx))
             })
-            .child(self.explorer_entry_list(theme, &scope, cx))
+            .child(self.explorer_entry_list(theme, &scope, window, cx))
             .when_some(dock.as_ref(), |col, active_dock| {
                 col.child(Self::explorer_transfer_dock(
                     theme,
@@ -324,7 +331,7 @@ impl Desktop {
         let page_state = self
             .receive_ui
             .page_selection_state(&session.entries, scope.ancestry);
-        let summary = self.receive_ui.selection_summary();
+        let summary = scope.selection_summary;
         let can_select = session.can_download();
         let entries = session.entries.clone();
         let parent_ancestry = scope.ancestry.to_vec();

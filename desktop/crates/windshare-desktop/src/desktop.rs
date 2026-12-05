@@ -397,7 +397,7 @@ impl Desktop {
         match self.page {
             Page::Share => column().child(self.sharing_page(layout, window, cx)),
             Page::Receive | Page::Settings | Page::Transfers => column(),
-            Page::Shares => self.shares_page(theme, compact, cx),
+            Page::Shares => self.shares_page(theme, compact, window, cx),
             Page::Components => Self::components_page(theme, cx),
             Page::SuperShare => column().child(self.super_share.clone()),
         }

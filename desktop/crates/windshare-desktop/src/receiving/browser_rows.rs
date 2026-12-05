@@ -10,9 +10,11 @@ use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
 };
-use gpui::{Div, FontWeight, Role, div, prelude::*, px};
+use gpui::{Div, FontWeight, Role, Stateful, Window, div, prelude::*, px};
 use windshare_host::{ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveTransferKind};
-use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row, text_tooltip};
+use windshare_ui::{
+    Button, ButtonStyle, Icon, StatefulHover, Theme, Tone, column, icon, row, text_tooltip,
+};
 
 impl Desktop {
     pub(super) fn checkbox_box(theme: Theme, state: EntrySelectionState) -> Div {
@@ -49,6 +51,7 @@ impl Desktop {
         &self,
         theme: Theme,
         scope: &ExplorerScope<'_>,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
@@ -122,11 +125,9 @@ impl Desktop {
                 .py(px(8.))
                 .gap(px(2.))
                 .when(scope.inline_loading.is_some(), |el| el.opacity(0.6))
-                .children(
-                    session.entries.iter().enumerate().map(|(index, entry)| {
-                        self.explorer_entry_row(theme, scope, index, entry, cx)
-                    }),
-                )
+                .children(session.entries.iter().enumerate().map(|(index, entry)| {
+                    self.explorer_entry_row(theme, scope, index, entry, window, cx)
+                }))
                 .when(session.omitted_count > 0, |col| {
                     col.child(
                         div().px(px(10.)).pt(px(10.)).pb(px(4.)).child(
@@ -143,11 +144,11 @@ impl Desktop {
         scope: &ExplorerScope<'_>,
         index: usize,
         entry: &ReceiveEntry,
+        window: &Window,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let locale = language(cx);
         let session = scope.session;
-        let model = scope.model;
         let ancestry = scope.ancestry;
         let is_dir = entry.kind == ReceiveEntryKind::Directory;
         let selection_state = self.receive_ui.entry_selection_state(entry, ancestry);
@@ -159,10 +160,12 @@ impl Desktop {
         };
         let display_name = Language::safe_display_name(&entry.name);
         let size_label = entry.size.map(Language::format_bytes);
-        let transfer_badge =
-            self.receive_ui
-                .entry_transfer_badge(model, session, &entry.canonical_path);
-        let row_badge = transfer_badge.as_ref().map(|badge| match badge {
+        let transfer_badge = self.receive_ui.resolve_entry_transfer_badge(
+            scope.model_revision,
+            &scope.host_badges,
+            &entry.canonical_path,
+        );
+        let row_badge = transfer_badge.map(|badge| match badge {
             EntryTransferBadge::Downloading => (Text::DownloadingBadge, Tone::Lavender),
             EntryTransferBadge::Paused { .. } => (Text::Paused, Tone::Neutral),
             EntryTransferBadge::NeedsRedownload { .. } => (Text::RedownloadBadge, Tone::Peach),
@@ -171,8 +174,6 @@ impl Desktop {
 
         let can_browse = session.can_browse();
         let can_select = session.can_download();
-        let toggle_entry = entry.clone();
-        let toggle_ancestry = ancestry.to_vec();
         let checkbox = div()
             .id(("rx-check", index))
             .role(Role::CheckBox)
@@ -180,6 +181,8 @@ impl Desktop {
             .aria_selected(selection_state == EntrySelectionState::Selected)
             .flex_shrink_0()
             .when(can_select, |el| {
+                let toggle_entry = entry.clone();
+                let toggle_ancestry = ancestry.to_vec();
                 el.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -191,15 +194,8 @@ impl Desktop {
             .when(!can_select, |el| el.opacity(0.45))
             .child(Self::checkbox_box(theme, selection_state));
 
-        let session_id_open = session.session_id.clone();
-        let dir_id = entry.node_id.clone();
-        let dir_name = entry.name.clone();
         let previewable = can_preview_entry(entry) && session.can_download();
-        let selecting = !self.receive_ui.selection_summary().is_empty();
-        let preview_session_row = session.session_id.clone();
-        let preview_entry_row = entry.clone();
-        let file_toggle_entry = entry.clone();
-        let file_toggle_ancestry = ancestry.to_vec();
+        let selecting = !scope.selection_summary.is_empty();
         let middle = row()
             .id(("rx-entry", index))
             .flex_1()
@@ -207,6 +203,9 @@ impl Desktop {
             .gap(px(12.))
             .py(px(2.))
             .when(is_dir && can_browse && !session.is_loading_page(), |el| {
+                let session_id_open = session.session_id.clone();
+                let dir_id = entry.node_id.clone();
+                let dir_name = entry.name.clone();
                 el.cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.browse_native_directory(
@@ -222,6 +221,8 @@ impl Desktop {
                 // When no batch selection is active, clicking a previewable file
                 // opens its lightbox directly; once selection starts, clicking any
                 // file row toggles selection so batch picking never triggers modals.
+                let preview_session_row = session.session_id.clone();
+                let preview_entry_row = entry.clone();
                 el.cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_receive_preview_lightbox(
@@ -233,6 +234,8 @@ impl Desktop {
                     }))
             })
             .when(!is_dir && can_select && (!previewable || selecting), |el| {
+                let file_toggle_entry = entry.clone();
+                let file_toggle_ancestry = ancestry.to_vec();
                 el.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.receive_ui
@@ -281,13 +284,13 @@ impl Desktop {
                     .when_some(size_label, |el, size| el.child(theme.caption(size))),
             );
 
-        let preview_session_btn = session.session_id.clone();
-        let preview_entry_btn = entry.clone();
         let actions = row()
             .gap(px(ACTION_BUTTON_GAP))
             .justify_end()
             .flex_shrink_0()
             .when(previewable, |el| {
+                let preview_session_btn = session.session_id.clone();
+                let preview_entry_btn = entry.clone();
                 el.child(
                     Button::new(("rx-preview", index), "")
                         .icon(Icon::Eye)
@@ -311,21 +314,25 @@ impl Desktop {
                 session,
                 index,
                 entry,
-                transfer_badge.as_ref(),
+                transfer_badge,
                 cx,
             ));
 
         row()
+            .id(("rx-row", index))
             .gap(px(12.))
             .px(px(10.))
             .py(px(6.))
             .rounded(px(10.))
-            .when(highlighted, |el| {
-                el.bg(Tone::Lavender.surface(theme))
-                    .hover(move |style| style.bg(Tone::Lavender.surface(theme)))
-            })
-            .when(!highlighted, |el| {
-                el.hover(move |style| style.bg(theme.inset()))
+            .when(highlighted, |el| el.bg(Tone::Lavender.surface(theme)))
+            // Register hover unconditionally on a stateful row so selection changes
+            // never leave stale hover highlights behind.
+            .hover_tracked(window, move |style| {
+                if highlighted {
+                    style.bg(Tone::Lavender.surface(theme))
+                } else {
+                    style.bg(theme.inset())
+                }
             })
             .child(checkbox)
             .child(middle)

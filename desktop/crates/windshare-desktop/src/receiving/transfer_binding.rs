@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use windshare_host::{
     Model, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer, ReceiveTransferState,
 };
@@ -40,6 +41,23 @@ pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransf
     }
 }
 
+const fn badge_priority(badge: &EntryTransferBadge) -> u8 {
+    match badge {
+        EntryTransferBadge::Downloading => 0,
+        EntryTransferBadge::Paused { .. } | EntryTransferBadge::NeedsRedownload { .. } => 1,
+        EntryTransferBadge::Downloaded { .. } => 2,
+    }
+}
+
+fn merge_entry_badge(current: &mut Option<EntryTransferBadge>, candidate: EntryTransferBadge) {
+    if current
+        .as_ref()
+        .is_none_or(|existing| badge_priority(&candidate) < badge_priority(existing))
+    {
+        *current = Some(candidate);
+    }
+}
+
 /// Derives an entry's transfer badge directly from host-authoritative transfers so
 /// state survives link reopens, cross-restart checkpoints, and host-side dedup.
 pub fn host_entry_transfer_badge(
@@ -50,29 +68,52 @@ pub fn host_entry_transfer_badge(
     if session.share_instance.is_empty() || canonical_path.is_empty() {
         return None;
     }
-    let mut actionable: Option<EntryTransferBadge> = None;
-    let mut completed: Option<EntryTransferBadge> = None;
+    let mut best: Option<EntryTransferBadge> = None;
     for transfer in &model.receives {
         if transfer.share_instance != session.share_instance
             || transfer.target_path != canonical_path
         {
             continue;
         }
-        match transfer_to_entry_badge(transfer) {
-            Some(EntryTransferBadge::Downloading) => return Some(EntryTransferBadge::Downloading),
-            Some(
-                badge @ (EntryTransferBadge::Paused { .. }
-                | EntryTransferBadge::NeedsRedownload { .. }),
-            ) if actionable.is_none() => {
-                actionable = Some(badge);
+        if let Some(badge) = transfer_to_entry_badge(transfer) {
+            if matches!(badge, EntryTransferBadge::Downloading) {
+                return Some(badge);
             }
-            Some(badge @ EntryTransferBadge::Downloaded { .. }) if completed.is_none() => {
-                completed = Some(badge);
-            }
-            _ => {}
+            merge_entry_badge(&mut best, badge);
         }
     }
-    actionable.or(completed)
+    best
+}
+
+/// Builds a single-pass `canonical_path -> EntryTransferBadge` index for the active
+/// share instance so rendering `N` explorer rows stays O(N + M) instead of O(N * M).
+pub fn host_entry_transfer_badges<'a>(
+    model: &'a Model,
+    session: &ReceiveSession,
+) -> HashMap<&'a str, EntryTransferBadge> {
+    if session.share_instance.is_empty() || model.receives.is_empty() {
+        return HashMap::new();
+    }
+    let mut badges: HashMap<&'a str, EntryTransferBadge> = HashMap::new();
+    for transfer in &model.receives {
+        if transfer.share_instance != session.share_instance || transfer.target_path.is_empty() {
+            continue;
+        }
+        let Some(candidate) = transfer_to_entry_badge(transfer) else {
+            continue;
+        };
+        let path = transfer.target_path.as_str();
+        match badges.get_mut(path) {
+            Some(existing) if badge_priority(&candidate) < badge_priority(existing) => {
+                *existing = candidate;
+            }
+            Some(_) => {}
+            None => {
+                badges.insert(path, candidate);
+            }
+        }
+    }
+    badges
 }
 
 /// Resolves the transfer shown inline on the single-file receive stage.

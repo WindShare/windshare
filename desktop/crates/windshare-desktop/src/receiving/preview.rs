@@ -6,9 +6,9 @@ use crate::{
     model::Action,
     motion::{SpiritMood, lerp, reveal, scaled_spirit},
 };
-use gpui::{Animation, AnimationExt, Div, div, prelude::*, px, relative};
+use gpui::{Animation, AnimationExt, Div, Window, div, prelude::*, px, relative};
 use std::time::Duration;
-use windshare_ui::{ButtonStyle, Icon, Theme, Tone, column, icon, row};
+use windshare_ui::{ButtonStyle, Icon, StatefulHover, Theme, Tone, column, icon, row};
 
 const PREVIEW_LINK_BAR_MAX_WIDTH: f32 = 680.;
 const PREVIEW_FILES_CARD_MAX_WIDTH: f32 = 720.;
@@ -32,6 +32,7 @@ impl Desktop {
         &self,
         theme: Theme,
         layout: FlowLayout,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         match self.receive_flow {
@@ -39,7 +40,7 @@ impl Desktop {
                 self.preview_receive_link(theme, feedback, layout, cx)
             }
             ReceiveFlow::Opening { .. } => self.preview_opening_link(theme, layout, cx),
-            ReceiveFlow::Files => self.preview_receive_files(theme, layout, cx),
+            ReceiveFlow::Files => self.preview_receive_files(theme, layout, window, cx),
             ReceiveFlow::Saving { operation } => {
                 self.preview_receiving_files(theme, operation, layout, cx)
             }
@@ -132,7 +133,13 @@ impl Desktop {
             )
     }
 
-    fn preview_receive_files(&self, theme: Theme, layout: FlowLayout, cx: &Context<Self>) -> Div {
+    fn preview_receive_files(
+        &self,
+        theme: Theme,
+        layout: FlowLayout,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
         theme
             .card()
@@ -173,11 +180,12 @@ impl Desktop {
                     .children(RECEIVED_FILES.into_iter().enumerate().map(
                         |(index, (name, size, symbol))| {
                             row()
+                                .id(("preview-rx-row", index))
                                 .gap(px(12.))
                                 .px(px(10.))
                                 .py(px(8.))
                                 .rounded(px(10.))
-                                .hover(move |style| style.bg(theme.inset()))
+                                .hover_tracked(window, move |style| style.bg(theme.inset()))
                                 .child(theme.icon_tile(
                                     symbol,
                                     if index == 2 {

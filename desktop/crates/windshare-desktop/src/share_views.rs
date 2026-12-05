@@ -4,11 +4,17 @@ use crate::{
     model::{Action, Filter, Share},
     sharing::LinkKind,
 };
-use gpui::{Div, Stateful, div, prelude::*, px};
-use windshare_ui::{ButtonStyle, Icon, Theme, Tone, column, row};
+use gpui::{Div, Stateful, Window, div, prelude::*, px};
+use windshare_ui::{ButtonStyle, Icon, StatefulHover, Theme, Tone, column, row};
 
 impl Desktop {
-    pub fn share_card(&self, theme: Theme, share: &Share, cx: &Context<Self>) -> Stateful<Div> {
+    pub fn share_card(
+        &self,
+        theme: Theme,
+        share: &Share,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let locale = language(cx);
         let id = share.id;
         let status = locale.text(share.status().0);
@@ -22,7 +28,7 @@ impl Desktop {
             .p(px(20.))
             .gap(px(12.))
             .cursor_pointer()
-            .hover(move |s| s.border_color(tile_tone.accent(theme)))
+            .hover_tracked(window, move |s| s.border_color(tile_tone.accent(theme)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.dispatch(Action::Detail(id), window, cx);
             }))
@@ -94,7 +100,13 @@ impl Desktop {
             })
             .collect()
     }
-    pub fn shares_page(&self, theme: Theme, compact: bool, cx: &Context<Self>) -> Div {
+    pub fn shares_page(
+        &self,
+        theme: Theme,
+        compact: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
         let shares = self.visible_shares(cx);
         let count = shares.len();
@@ -139,7 +151,7 @@ impl Desktop {
                 el.children(shares.chunks(columns).map(|chunk| {
                     let mut cards = row().gap(px(18.)).items_stretch();
                     for share in chunk {
-                        cards = cards.child(self.share_card(theme, share, cx));
+                        cards = cards.child(self.share_card(theme, share, window, cx));
                     }
                     for _ in chunk.len()..columns {
                         cards = cards.child(div().flex_1());

@@ -1,6 +1,6 @@
 use super::{
     EntryTransferBadge, find_inline_single_file_transfer, host_entry_transfer_badge,
-    reconcile_inline_single_file_op, transfer_to_entry_badge,
+    host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
 };
 use windshare_host::{
     Failure, Model, ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveSessionState,
@@ -158,6 +158,59 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
         Some(EntryTransferBadge::NeedsRedownload {
             operation_id: "dl-conflict".into(),
         })
+    );
+    let indexed = host_entry_transfer_badges(&model, &session);
+    assert_eq!(
+        indexed.get("a.bin"),
+        Some(&EntryTransferBadge::NeedsRedownload {
+            operation_id: "dl-conflict".into(),
+        })
+    );
+}
+
+#[test]
+fn host_entry_transfer_badges_preserves_priority_and_share_scope() {
+    let session = single_file_session("inst-a", ReceiveSessionState::Connected);
+    let mut paused = transfer("dl-paused", "inst-a", "a.bin", ReceiveTransferState::Paused);
+    paused.can_resume = true;
+    let model = Model {
+        receives: vec![
+            transfer(
+                "dl-done",
+                "inst-a",
+                "a.bin",
+                ReceiveTransferState::Completed,
+            ),
+            paused,
+            transfer(
+                "dl-active",
+                "inst-a",
+                "a.bin",
+                ReceiveTransferState::Downloading,
+            ),
+            transfer(
+                "dl-other-share",
+                "inst-b",
+                "b.bin",
+                ReceiveTransferState::Downloading,
+            ),
+            transfer(
+                "dl-whole-share",
+                "inst-a",
+                "",
+                ReceiveTransferState::Completed,
+            ),
+        ],
+        ..Model::default()
+    };
+
+    let indexed = host_entry_transfer_badges(&model, &session);
+    assert_eq!(indexed.len(), 1);
+    assert_eq!(indexed.get("a.bin"), Some(&EntryTransferBadge::Downloading));
+    assert_eq!(indexed.get("b.bin"), None);
+    assert_eq!(
+        indexed.get("a.bin").cloned(),
+        host_entry_transfer_badge(&model, &session, "a.bin")
     );
 }
 

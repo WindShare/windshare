@@ -116,15 +116,17 @@ impl Desktop {
                                 .min_h_0()
                                 .rounded(px(22.))
                                 .overflow_hidden()
-                                .child(self.native_explorer_view(theme, model, session, cx)),
+                                .child(
+                                    self.native_explorer_view(theme, model, session, window, cx),
+                                ),
                         ),
                 );
         }
 
         let content = if self.runtime.is_preview() {
-            self.preview_receiving_content(theme, layout, cx)
+            self.preview_receiving_content(theme, layout, window, cx)
         } else {
-            self.native_receiving_content(theme, layout, cx)
+            self.native_receiving_content(theme, layout, window, cx)
         };
         let animated = content.with_animation(
             ("page-enter", Page::Receive as usize),
@@ -216,6 +218,7 @@ impl Desktop {
         &self,
         theme: Theme,
         layout: FlowLayout,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let Runtime::Native(session_runtime) = &self.runtime else {
@@ -236,14 +239,14 @@ impl Desktop {
             ),
             NativeReceiveStage::Explorer => receive_session.map_or_else(
                 || self.native_link_entry(theme, model, false, layout, cx),
-                |session| self.native_explorer_view(theme, model, session, cx),
+                |session| self.native_explorer_view(theme, model, session, window, cx),
             ),
             NativeReceiveStage::SingleFile => {
                 let Some(session) = receive_session else {
                     return self.native_link_entry(theme, model, false, layout, cx);
                 };
                 let Some(single) = session.single_file.as_ref() else {
-                    return self.native_explorer_view(theme, model, session, cx);
+                    return self.native_explorer_view(theme, model, session, window, cx);
                 };
                 let inline = self.find_inline_single_file_transfer(model, session);
                 theme

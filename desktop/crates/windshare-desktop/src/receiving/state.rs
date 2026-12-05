@@ -1,7 +1,7 @@
 use super::preview_controller::{ActiveReceivePreview, drop_preview_image};
 pub use super::transfer_binding::{
     EntryTransferBadge, find_inline_single_file_transfer, host_entry_transfer_badge,
-    reconcile_inline_single_file_op, transfer_to_entry_badge,
+    host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
 };
 use crate::localization::{Language, Text};
 use gpui::{App, AppContext, Context, Entity, FocusHandle, Task, Window};
@@ -603,6 +603,23 @@ impl ReceiveUiState {
     pub fn prune_pending_entry_downloads(&mut self, current_revision: u64) {
         self.pending_entry_downloads
             .retain(|_, launched_revision| *launched_revision == current_revision);
+    }
+
+    pub fn resolve_entry_transfer_badge<'a>(
+        &self,
+        model_revision: u64,
+        host_badges: &'a HashMap<&'a str, EntryTransferBadge>,
+        canonical_path: &str,
+    ) -> Option<&'a EntryTransferBadge> {
+        static DOWNLOADING: EntryTransferBadge = EntryTransferBadge::Downloading;
+        if self
+            .pending_entry_downloads
+            .get(canonical_path)
+            .is_some_and(|launched_revision| *launched_revision == model_revision)
+        {
+            return Some(&DOWNLOADING);
+        }
+        host_badges.get(canonical_path)
     }
 
     pub fn entry_transfer_badge(
