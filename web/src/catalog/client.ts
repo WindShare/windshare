@@ -99,7 +99,10 @@ export class CatalogClient {
     const committed = await this.#runtime.store.loadDirectory(directoryIdText)
     this.#runtime.requireOpen()
     options.signal?.throwIfAborted()
-    if (committed !== undefined) return committed
+    if (committed !== undefined) {
+      this.#browse.deleteDirectory(directoryIdText)
+      return committed
+    }
     const explicitRetry = options.explicitRetry ?? false
     const cachedFailure = await this.#runtime.store.loadFailure(directoryIdText)
     this.#runtime.requireOpen()
@@ -254,7 +257,10 @@ export class CatalogClient {
       // capability-scoped directory lock.
       const committed = await this.#runtime.store.loadDirectory(directoryIdText)
       signal.throwIfAborted()
-      if (committed !== undefined) return committed
+      if (committed !== undefined) {
+        this.#browse.deleteDirectory(directoryIdText)
+        return committed
+      }
       const cachedFailure = await this.#runtime.store.loadFailure(directoryIdText)
       signal.throwIfAborted()
       if (cachedFailure !== undefined) this.#runtime.admitRetry(cachedFailure, explicitRetry)

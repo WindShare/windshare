@@ -678,3 +678,258 @@ describe('browse cursor handoff, protocol invariants, and failure lifecycle', ()
     fixture.close()
   })
 })
+
+describe('browse directory invalidation boundary', () => {
+  it('prevents an in-flight prefetch from resurrecting browse cache or stealing a cursor slot after loadDirectory commits', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirA = signedCatalogIdentity(0x51)
+    const dirB = signedCatalogIdentity(0x52)
+    const pagesA = await buildPages(fixture, dirA, signedCatalogIdentity(0x61), 3, { entrySeedBase: 0x10 })
+    const pagesB = await buildPages(fixture, dirB, signedCatalogIdentity(0x62), 3, { entrySeedBase: 0x40 })
+    const prefetchStarted = deferred<void>()
+    const releasePrefetch = deferred<void>()
+    let page1RequestsA = 0
+    const fetchedB: number[] = []
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      // Single cursor slot proves a resurrected dirA cursor would evict dirB's parked cursor.
+      browseCacheLimits: { maxDirs: 4, maxBytes: 64 * 1024, maxCursors: 1 },
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === dirB[0]) {
+            fetchedB.push(request.pageIndex)
+            return pagesB[request.pageIndex]!.object
+          }
+          if (request.pageIndex === 1) {
+            page1RequestsA += 1
+            if (page1RequestsA === 1) {
+              prefetchStarted.resolve()
+              await releasePrefetch.promise
+            }
+          }
+          return pagesA[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      await client.browsePage(dirA, 0)
+      const inFlightPrefetch = client.prefetchPage(dirA, 1)
+      await prefetchStarted.promise
+
+      // Commit dirA via loadDirectory while prefetchPage(dirA, 1) is still in flight.
+      const committedA = await client.loadDirectory(dirA)
+      expect(committedA.pageCount).toBe(3)
+      expect(client.cachedBrowsePages(dirA)).toEqual([])
+
+      // Park dirB's cursor in the sole global cursor slot, then let stale dirA prefetch settle.
+      await client.browsePage(dirB, 0)
+      releasePrefetch.resolve()
+      await inFlightPrefetch
+
+      expect(client.peekCachedBrowsePage(dirA, 1)).toBeUndefined()
+      expect(client.cachedBrowsePages(dirA)).toEqual([])
+
+      // Advancing dirB to page 1 must reuse its parked cursor without rewinding to page 0.
+      const pageB1 = await client.browsePage(dirB, 1)
+      expect(pageB1.pageIndex).toBe(1)
+      expect(fetchedB).toEqual([0, 1])
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('keeps an adopted primary browse alive across loadDirectory commit without resurrecting dirA or disturbing dirB', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirA = signedCatalogIdentity(0x53)
+    const dirB = signedCatalogIdentity(0x54)
+    const pagesA = await buildPages(fixture, dirA, signedCatalogIdentity(0x63), 3, { entrySeedBase: 0x20 })
+    const pagesB = await buildPages(fixture, dirB, signedCatalogIdentity(0x64), 3, { entrySeedBase: 0x50 })
+    const prefetchA1Started = deferred<void>()
+    const releasePrefetchA1 = deferred<void>()
+    const browseB0Started = deferred<void>()
+    const releaseBrowseB0 = deferred<void>()
+    let page1RequestsA = 0
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === dirB[0]) {
+            if (request.pageIndex === 0) {
+              browseB0Started.resolve()
+              await releaseBrowseB0.promise
+            }
+            return pagesB[request.pageIndex]!.object
+          }
+          if (request.pageIndex === 1) {
+            page1RequestsA += 1
+            if (page1RequestsA === 1) {
+              prefetchA1Started.resolve()
+              await releasePrefetchA1.promise
+            }
+          }
+          return pagesA[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      await client.browsePage(dirA, 0)
+      const prefetchA1 = client.prefetchPage(dirA, 1)
+      await prefetchA1Started.promise
+
+      // Primary browse adopts the in-flight prefetch while an unrelated dirB browse is also in flight.
+      const primaryA1 = client.browsePage(dirA, 1)
+      const primaryB0 = client.browsePage(dirB, 0)
+      await browseB0Started.promise
+
+      await client.loadDirectory(dirA)
+
+      releasePrefetchA1.resolve()
+      releaseBrowseB0.resolve()
+      const [pageA1, pageB0] = await Promise.all([primaryA1, primaryB0])
+      await prefetchA1
+
+      expect(pageA1.pageIndex).toBe(1)
+      expect(pageB0.pageIndex).toBe(0)
+      expect(client.cachedBrowsePages(dirA)).toEqual([])
+      expect(client.peekCachedBrowsePage(dirB, 0)?.pageIndex).toBe(0)
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('prevents a stale prefetch from bypassing a persisted DirectoryFailureError and allows subsequent explicit retries to cache', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0x55)
+    const gen2 = signedCatalogIdentity(0x66)
+    const gen2Text = encodeBase64Url(gen2)
+    const pagesGen1 = await buildPages(fixture, dirId, signedCatalogIdentity(0x65), 3, { entrySeedBase: 0x30 })
+    const pagesGen2 = await buildPages(fixture, dirId, gen2, 3, { entrySeedBase: 0x70 })
+    const failureObject = encodeRetryableFailure(
+      fixture.descriptor.shareInstance,
+      dirId,
+      signedCatalogIdentity(0xab),
+      500n,
+    )
+    let nowMs = 1_000
+    let page0Phase: 'gen1' | 'fail' | 'gen2' = 'gen1'
+    const prefetchStarted = deferred<void>()
+    const releasePrefetch = deferred<void>()
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      now: () => nowMs,
+      operations: {
+        fetchPage: async (request) => {
+          if (request.pageIndex === 0) {
+            if (page0Phase === 'gen1') return pagesGen1[0]!.object
+            if (page0Phase === 'fail') return failureObject
+            return pagesGen2[0]!.object
+          }
+          if (request.pageIndex === 1 && page0Phase !== 'gen2') {
+            prefetchStarted.resolve()
+            await releasePrefetch.promise
+            return pagesGen1[1]!.object
+          }
+          return pagesGen2[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      await client.browsePage(dirId, 0)
+      const stalePrefetch = client.prefetchPage(dirId, 1)
+      await prefetchStarted.promise
+
+      // An explicit-retry loadDirectory bypasses the browse prefix and observes an authenticated failure.
+      page0Phase = 'fail'
+      await expect(client.loadDirectory(dirId, { explicitRetry: true })).rejects.toBeInstanceOf(DirectoryFailureError)
+
+      releasePrefetch.resolve()
+      await stalePrefetch
+
+      expect(client.cachedBrowsePages(dirId)).toEqual([])
+      await expect(client.browsePage(dirId, 1)).rejects.toBeInstanceOf(DirectoryFailureError)
+
+      // After backoff, a fresh explicit retry started after invalidation must cache normally.
+      nowMs = 2_000
+      page0Phase = 'gen2'
+      const retried0 = await client.browsePage(dirId, 0, { explicitRetry: true })
+      expect(retried0.generationText).toBe(gen2Text)
+      expect(client.peekCachedBrowsePage(dirId, 0)?.generationText).toBe(gen2Text)
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('re-checks committed store instead of launching a stale fetch when loadDirectory commits mid-lookup', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0x56)
+    const dirIdText = encodeBase64Url(dirId)
+    const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x67), 3)
+    const innerStore = new MemoryCatalogPageStore()
+    const loadFailurePaused = deferred<void>()
+    const releaseLoadFailure = deferred<void>()
+    let interceptBrowseLoadFailure = false
+    const fetchedIndices: number[] = []
+
+    const store: CatalogPageStore = {
+      loadDirectory: (id) => innerStore.loadDirectory(id),
+      loadFailure: async (id) => {
+        if (interceptBrowseLoadFailure && id === dirIdText) {
+          interceptBrowseLoadFailure = false
+          loadFailurePaused.resolve()
+          await releaseLoadFailure.promise
+        }
+        return innerStore.loadFailure(id)
+      },
+      loadPage: (dir, idx) => innerStore.loadPage(dir, idx),
+      begin: (id) => innerStore.begin(id),
+      stage: (page) => innerStore.stage(page),
+      commit: (dir) => innerStore.commit(dir),
+      storeFailure: (cached) => innerStore.storeFailure(cached),
+      clearFailure: (id) => innerStore.clearFailure(id),
+      abort: (id) => innerStore.abort(id),
+      close: () => innerStore.close(),
+    }
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store,
+      operations: {
+        fetchPage: async (request) => {
+          fetchedIndices.push(request.pageIndex)
+          return pages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      interceptBrowseLoadFailure = true
+      const browsePage1 = client.browsePage(dirId, 1)
+      await loadFailurePaused.promise
+
+      // Commit the directory while browsePage(dirId, 1) is suspended before advancing.
+      await client.loadDirectory(dirId)
+      expect(fetchedIndices).toEqual([0, 1, 2])
+
+      releaseLoadFailure.resolve()
+      const page1 = await browsePage1
+      expect(page1.pageIndex).toBe(1)
+      expect(fetchedIndices).toEqual([0, 1, 2])
+      expect(client.cachedBrowsePages(dirId)).toEqual([])
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+})

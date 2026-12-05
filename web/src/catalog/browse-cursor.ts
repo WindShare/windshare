@@ -19,16 +19,36 @@ import type { CatalogClientRuntime } from './runtime'
 
 interface BrowseStepFlight {
   readonly key: string
+  readonly directoryIdText: string
   readonly controller: AbortController
   readonly promise: Promise<CatalogPage>
   waiters: number
+  invalidated: boolean
+}
+
+interface DirectoryInvalidationFence {
+  readonly directoryIdText: string
+  invalidated: boolean
 }
 
 interface AdvanceStepOptions {
   readonly signal: AbortSignal | undefined
   readonly speculative: boolean
   readonly clearFailureOnPage0: boolean
+  readonly fence: DirectoryInvalidationFence
 }
+
+type BeforeAdvanceOutcome =
+  | { readonly kind: 'hit'; readonly page: CatalogPage }
+  | { readonly kind: 'miss'; readonly clearFailureOnPage0: boolean }
+
+type RecheckBeforeStepOutcome =
+  | { readonly kind: 'done'; readonly page: CatalogPage | undefined }
+  | {
+      readonly kind: 'continue'
+      readonly validator: DirectoryPageChainValidator | undefined
+      readonly clearFailureOnPage0: boolean
+    }
 
 type AdvanceStepResult =
   | { readonly outcome: 'page'; readonly page: CatalogPage; readonly validator: DirectoryPageChainValidator | undefined }
@@ -44,8 +64,10 @@ export class CatalogBrowseCoordinator {
   readonly #cache: CatalogBrowseCache
   /** Joinable, non-aborted active flights keyed by `${directoryIdText}#${pageIndex}`. */
   readonly #flights = new Map<string, BrowseStepFlight>()
-  /** All unsettled step promises, including aborted flights detached from #flights. */
-  readonly #pendingCleanup = new Set<Promise<unknown>>()
+  /** All unsettled step flights, including aborted or invalidated flights detached from #flights. */
+  readonly #pendingFlights = new Set<BrowseStepFlight>()
+  /** Active browse/prefetch scopes indexed by directory for O(1) per-directory invalidation. */
+  readonly #invalidationFences = new Map<string, Set<DirectoryInvalidationFence>>()
   #activeSpeculativeFetches = 0
 
   constructor(runtime: CatalogClientRuntime, limits?: CatalogBrowseCacheLimits) {
@@ -67,18 +89,41 @@ export class CatalogBrowseCoordinator {
 
   deleteDirectory(directoryIdText: string): void {
     this.#cache.delete(directoryIdText)
+    // Mark every active scope and unsettled flight for this directory as invalidated
+    // without aborting in-flight primary browse waiters, so late settlements return
+    // cleanly to their callers while never resurrecting cleared browse cache state.
+    const fences = this.#invalidationFences.get(directoryIdText)
+    if (fences !== undefined) {
+      for (const fence of fences) {
+        fence.invalidated = true
+      }
+    }
+    for (const flight of this.#pendingFlights) {
+      if (flight.directoryIdText !== directoryIdText) continue
+      flight.invalidated = true
+      if (this.#flights.get(flight.key) === flight) {
+        this.#flights.delete(flight.key)
+      }
+    }
   }
 
   abortAndCollectPending(reason: unknown): readonly Promise<unknown>[] {
-    const flights = [...this.#flights.values()]
     this.#flights.clear()
-    for (const flight of flights) {
+    for (const fences of this.#invalidationFences.values()) {
+      for (const fence of fences) {
+        fence.invalidated = true
+      }
+    }
+    const pending: Promise<unknown>[] = []
+    for (const flight of this.#pendingFlights) {
+      flight.invalidated = true
       if (!flight.controller.signal.aborted) {
         flight.controller.abort(reason)
       }
+      pending.push(flight.promise)
     }
     this.#cache.clear()
-    return [...this.#pendingCleanup]
+    return pending
   }
 
   async browsePage(
@@ -87,24 +132,45 @@ export class CatalogBrowseCoordinator {
     pageIndex: number,
     options: CatalogRequestOptions = {},
   ): Promise<CatalogPage> {
-    const fastHit = await this.#tryCachedPage(directoryIdText, pageIndex, options.signal)
-    if (fastHit !== undefined) return fastHit
-
     const explicitRetry = options.explicitRetry ?? false
-    const cachedFailure = await this.#runtime.store.loadFailure(directoryIdText)
-    this.#runtime.requireOpen()
-    options.signal?.throwIfAborted()
-    if (cachedFailure !== undefined) this.#runtime.admitRetry(cachedFailure, explicitRetry)
+    const fence = this.#openFence(directoryIdText)
+    try {
+      const fastHit = await this.#tryCachedPage(directoryIdText, pageIndex, options.signal)
+      if (fastHit !== undefined) return fastHit
 
-    const result = await this.#advanceToPage(directoryId, directoryIdText, pageIndex, {
-      signal: options.signal,
-      speculative: false,
-      clearFailureOnPage0: cachedFailure !== undefined,
-    })
-    if (result === undefined) {
-      throw new CatalogClientError('Primary catalog browse page did not complete')
+      let clearFailureOnPage0 = false
+      if (!fence.invalidated) {
+        const cachedFailure = await this.#runtime.store.loadFailure(directoryIdText)
+        this.#runtime.requireOpen()
+        options.signal?.throwIfAborted()
+        if (cachedFailure !== undefined) this.#runtime.admitRetry(cachedFailure, explicitRetry)
+        clearFailureOnPage0 = cachedFailure !== undefined
+      }
+      if (fence.invalidated) {
+        const resolved = await this.#resolveBeforeAdvance(
+          directoryIdText,
+          pageIndex,
+          explicitRetry,
+          options.signal,
+          fence,
+        )
+        if (resolved.kind === 'hit') return resolved.page
+        clearFailureOnPage0 = resolved.clearFailureOnPage0
+      }
+
+      const result = await this.#advanceToPage(directoryId, directoryIdText, pageIndex, {
+        signal: options.signal,
+        speculative: false,
+        clearFailureOnPage0,
+        fence,
+      })
+      if (result === undefined) {
+        throw new CatalogClientError('Primary catalog browse page did not complete')
+      }
+      return result
+    } finally {
+      this.#closeFence(fence)
     }
-    return result
   }
 
   async prefetchPage(
@@ -114,19 +180,46 @@ export class CatalogBrowseCoordinator {
     signal: AbortSignal | undefined,
   ): Promise<void> {
     if (this.#runtime.closed || signal?.aborted) return
+    const fence = this.#openFence(directoryIdText)
     try {
       const fastHit = await this.#tryCachedPage(directoryIdText, pageIndex, signal)
-      if (fastHit !== undefined) return
+      if (fastHit !== undefined || fence.invalidated) return
       const cachedFailure = await this.#runtime.store.loadFailure(directoryIdText)
-      if (cachedFailure !== undefined || this.#runtime.closed || signal?.aborted) return
+      if (cachedFailure !== undefined || fence.invalidated || this.#runtime.closed || signal?.aborted) return
       await this.#advanceToPage(directoryId, directoryIdText, pageIndex, {
         signal,
         speculative: true,
         clearFailureOnPage0: false,
+        fence,
       })
     } catch {
       // Speculative prefetch never surfaces transient failures to the active view;
       // authenticated protocol violations already invoke failProtocol before rejecting.
+    } finally {
+      this.#closeFence(fence)
+    }
+  }
+
+  async #resolveBeforeAdvance(
+    directoryIdText: string,
+    pageIndex: number,
+    explicitRetry: boolean,
+    signal: AbortSignal | undefined,
+    fence: DirectoryInvalidationFence,
+  ): Promise<BeforeAdvanceOutcome> {
+    for (;;) {
+      fence.invalidated = false
+      const fastHit = await this.#tryCachedPage(directoryIdText, pageIndex, signal)
+      if (fastHit !== undefined) return { kind: 'hit', page: fastHit }
+      if (fence.invalidated) continue
+
+      const cachedFailure = await this.#runtime.store.loadFailure(directoryIdText)
+      this.#runtime.requireOpen()
+      signal?.throwIfAborted()
+      if (cachedFailure !== undefined) this.#runtime.admitRetry(cachedFailure, explicitRetry)
+      if (fence.invalidated) continue
+
+      return { kind: 'miss', clearFailureOnPage0: cachedFailure !== undefined }
     }
   }
 
@@ -153,13 +246,22 @@ export class CatalogBrowseCoordinator {
     options: AdvanceStepOptions,
   ): Promise<CatalogPage | undefined> {
     let localValidator: DirectoryPageChainValidator | undefined
+    let clearFailureOnPage0 = options.clearFailureOnPage0
     let checkCache = false
     for (;;) {
       this.#runtime.requireOpen()
       options.signal?.throwIfAborted()
       if (checkCache) {
-        const fastHit = await this.#tryCachedPage(directoryIdText, targetPageIndex, options.signal)
-        if (fastHit !== undefined) return fastHit
+        const recheck = await this.#recheckBeforeStep(
+          directoryIdText,
+          targetPageIndex,
+          localValidator,
+          clearFailureOnPage0,
+          options,
+        )
+        if (recheck.kind === 'done') return recheck.page
+        localValidator = recheck.validator
+        clearFailureOnPage0 = recheck.clearFailureOnPage0
       }
       checkCache = true
 
@@ -175,17 +277,50 @@ export class CatalogBrowseCoordinator {
         directoryIdText,
         targetPageIndex,
         localValidator,
-        options,
+        { ...options, clearFailureOnPage0 },
       )
       localValidator = step.validator
-      if (step.outcome === 'skip') return undefined
-      if (step.page.pageIndex === targetPageIndex) {
-        return step.page
-      }
-      if (targetPageIndex >= step.page.pageCount) {
-        throw new RangeError('Catalog page index is outside the directory')
+      const completion = this.#completeAdvanceStep(step, targetPageIndex)
+      if (completion.done) return completion.page
+    }
+  }
+
+  #completeAdvanceStep(
+    step: AdvanceStepResult,
+    targetPageIndex: number,
+  ): { readonly done: true; readonly page: CatalogPage | undefined } | { readonly done: false } {
+    if (step.outcome === 'skip') return { done: true, page: undefined }
+    if (step.page.pageIndex === targetPageIndex) return { done: true, page: step.page }
+    if (targetPageIndex >= step.page.pageCount) {
+      throw new RangeError('Catalog page index is outside the directory')
+    }
+    return { done: false }
+  }
+
+  async #recheckBeforeStep(
+    directoryIdText: string,
+    targetPageIndex: number,
+    validator: DirectoryPageChainValidator | undefined,
+    clearFailureOnPage0: boolean,
+    options: AdvanceStepOptions,
+  ): Promise<RecheckBeforeStepOutcome> {
+    if (!options.fence.invalidated) {
+      const fastHit = await this.#tryCachedPage(directoryIdText, targetPageIndex, options.signal)
+      if (fastHit !== undefined) return { kind: 'done', page: fastHit }
+      if (!options.fence.invalidated) {
+        return { kind: 'continue', validator, clearFailureOnPage0 }
       }
     }
+    if (options.speculative) return { kind: 'done', page: undefined }
+    const resolved = await this.#resolveBeforeAdvance(
+      directoryIdText,
+      targetPageIndex,
+      false,
+      options.signal,
+      options.fence,
+    )
+    if (resolved.kind === 'hit') return { kind: 'done', page: resolved.page }
+    return { kind: 'continue', validator: undefined, clearFailureOnPage0: resolved.clearFailureOnPage0 }
   }
 
   async #advanceOneStep(
@@ -263,8 +398,28 @@ export class CatalogBrowseCoordinator {
 
   #activeFlight(directoryIdText: string, pageIndex: number): BrowseStepFlight | undefined {
     const flight = this.#flights.get(flightKey(directoryIdText, pageIndex))
-    if (flight === undefined || flight.controller.signal.aborted) return undefined
+    if (flight === undefined || flight.invalidated || flight.controller.signal.aborted) return undefined
     return flight
+  }
+
+  #openFence(directoryIdText: string): DirectoryInvalidationFence {
+    const fence: DirectoryInvalidationFence = { directoryIdText, invalidated: false }
+    let fences = this.#invalidationFences.get(directoryIdText)
+    if (fences === undefined) {
+      fences = new Set()
+      this.#invalidationFences.set(directoryIdText, fences)
+    }
+    fences.add(fence)
+    return fence
+  }
+
+  #closeFence(fence: DirectoryInvalidationFence): void {
+    const fences = this.#invalidationFences.get(fence.directoryIdText)
+    if (fences === undefined) return
+    fences.delete(fence)
+    if (fences.size === 0) {
+      this.#invalidationFences.delete(fence.directoryIdText)
+    }
   }
 
   async #runStep(
@@ -283,12 +438,16 @@ export class CatalogBrowseCoordinator {
     const controller = new AbortController()
     const flight: BrowseStepFlight = {
       key,
+      directoryIdText,
       controller,
       promise: Promise.resolve() as unknown as Promise<CatalogPage>,
       waiters: 0,
+      invalidated: false,
     }
+    this.#pendingFlights.add(flight)
     const promise = this.#executeStep(
       directoryIdText,
+      flight,
       request,
       validator,
       options.clearFailureOnPage0,
@@ -298,13 +457,14 @@ export class CatalogBrowseCoordinator {
       if (this.#flights.get(key) === flight) {
         this.#flights.delete(key)
       }
-      this.#pendingCleanup.delete(promise)
+      this.#pendingFlights.delete(flight)
     })
     // Prevent unhandled rejections if the sole waiter aborts before rejection settles.
     promise.catch(() => undefined)
-    this.#pendingCleanup.add(promise)
     const activeFlight: BrowseStepFlight = Object.assign(flight, { promise })
-    this.#flights.set(key, activeFlight)
+    if (!activeFlight.invalidated) {
+      this.#flights.set(key, activeFlight)
+    }
     return this.#awaitFlight(activeFlight, options.signal)
   }
 
@@ -326,6 +486,7 @@ export class CatalogBrowseCoordinator {
 
   async #executeStep(
     directoryIdText: string,
+    flight: BrowseStepFlight,
     request: CatalogPageRequest,
     validator: DirectoryPageChainValidator,
     clearFailureOnPage0: boolean,
@@ -336,19 +497,19 @@ export class CatalogBrowseCoordinator {
       signal.throwIfAborted()
       const page = this.#unwrapOpenedPage(request, opened)
       validator.accept(page)
-      if (!this.#runtime.closed) {
+      if (!this.#runtime.closed && !flight.invalidated) {
         // Clear any superseded failure in the backing store before caching the
         // page so a storage error cannot leave browse cache and store diverged.
         if (request.pageIndex === 0 && clearFailureOnPage0) {
           await this.#runtime.clearSupersededFailure(directoryIdText)
         }
-        if (!this.#runtime.closed) {
+        if (!this.#runtime.closed && !flight.invalidated) {
           this.#cache.recordPage(page, validator)
         }
       }
       return page
     } catch (error) {
-      return this.#handleStepError(directoryIdText, error)
+      return this.#handleStepError(directoryIdText, flight, error)
     }
   }
 
@@ -360,17 +521,21 @@ export class CatalogBrowseCoordinator {
     throw new DirectoryFailureError(opened.failure)
   }
 
-  async #handleStepError(directoryIdText: string, error: unknown): Promise<never> {
+  async #handleStepError(
+    directoryIdText: string,
+    flight: BrowseStepFlight,
+    error: unknown,
+  ): Promise<never> {
     if (error instanceof CatalogPageValidationError) {
-      this.#cache.delete(directoryIdText)
+      this.deleteDirectory(directoryIdText)
       return await this.#runtime.failProtocol(new CatalogClientError(error.message, { cause: error }))
     }
     if (error instanceof CatalogProtocolViolation) {
-      this.#cache.delete(directoryIdText)
+      this.deleteDirectory(directoryIdText)
       return await this.#runtime.failProtocol(error.reason)
     }
-    if (error instanceof DirectoryFailureError) {
-      this.#cache.delete(directoryIdText)
+    if (error instanceof DirectoryFailureError && !flight.invalidated) {
+      this.deleteDirectory(directoryIdText)
       await this.#runtime.persistBrowseFailure(directoryIdText, error.failure, error)
     }
     throw error
