@@ -293,6 +293,26 @@ fn invalid_name_and_filesystem_root_failures_require_new_selection_and_reveal_of
         (Text::NewShare, Icon::Plus, Action::NewShare)
     ));
 
+    for error in [
+        ShareError::SelectionCollision {
+            first_path: r"C:\a\report.pdf".into(),
+            second_path: r"D:\b\Report.pdf".into(),
+        },
+        ShareError::SourceUnsupported {
+            path: Some("/tmp/loop-link".into()),
+        },
+    ] {
+        let non_retryable = share_with(ShareState::Failed {
+            error: Some(error),
+            authorization: None,
+        });
+        assert!(non_retryable.requires_new_selection());
+        assert!(matches!(
+            non_retryable.control(),
+            (Text::NewShare, Icon::Plus, Action::NewShare)
+        ));
+    }
+
     let flag = "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
     let mut unavailable = share_with(ShareState::Failed {
         error: Some(ShareError::SourceUnavailable {

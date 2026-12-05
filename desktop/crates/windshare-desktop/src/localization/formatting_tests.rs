@@ -48,72 +48,56 @@ fn sanitize_display_text_borrows_safe_names_and_escapes_controls_and_bidi() {
 }
 
 #[test]
-fn catalog_rejected_format_table_matches_go_path_policy() {
+fn catalog_rejected_format_table_matches_shared_path_policy_vector() {
     use super::super::display_text::is_catalog_rejected_format_char;
 
-    let policy_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../core/catalog/path_policy.go");
-    let source = std::fs::read_to_string(&policy_path)
-        .unwrap_or_else(|err| panic!("read {}: {err}", policy_path.display()));
-    let marker = "var formatCharacterRanges = [...]struct";
-    let start = source
-        .find(marker)
-        .expect("formatCharacterRanges marker in core/catalog/path_policy.go");
-    let rest = &source[start..];
-    let body_start = rest.find('{').expect("struct opening brace");
-    let table_start = rest[body_start..]
-        .find("}{")
-        .map(|offset| body_start + offset + 2)
-        .expect("range table opening brace");
-    let table_end = rest[table_start..]
-        .find("\n}")
-        .map(|offset| table_start + offset)
-        .expect("range table closing brace");
-    let mut go_ranges: Vec<(u32, u32)> = Vec::new();
-    for line in rest[table_start..table_end].lines() {
-        let trimmed = line.trim();
-        let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix("},")) else {
-            continue;
-        };
-        let mut parts = inner.split(',').map(str::trim);
-        let first = u32::from_str_radix(
-            parts
-                .next()
-                .expect("range start")
-                .strip_prefix("0x")
-                .expect("hex"),
-            16,
-        )
-        .expect("parse range start");
-        let last = u32::from_str_radix(
-            parts
-                .next()
-                .expect("range end")
-                .strip_prefix("0x")
-                .expect("hex"),
-            16,
-        )
-        .expect("parse range end");
-        go_ranges.push((first, last));
-    }
+    let raw = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../core/testvectors/path-policy.json"
+    ));
+    let doc: serde_json::Value =
+        serde_json::from_str(raw).expect("decode core/testvectors/path-policy.json");
+    let cases = doc["cases"]
+        .as_array()
+        .expect("cases array in path-policy.json");
+    let ranges_case = cases
+        .iter()
+        .find(|case| case["name"].as_str() == Some("rejected-format-ranges"))
+        .expect("rejected-format-ranges case in path-policy.json");
+    let parse_scalar = |raw: &str| {
+        let hex = raw
+            .strip_prefix("U+")
+            .unwrap_or_else(|| panic!("invalid scalar notation {raw:?}"));
+        u32::from_str_radix(hex, 16).unwrap_or_else(|err| panic!("parse scalar {raw:?}: {err}"))
+    };
+    let vector_ranges: Vec<(u32, u32)> = ranges_case["rejectedFormatRanges"]
+        .as_array()
+        .expect("rejectedFormatRanges array")
+        .iter()
+        .map(|pair| {
+            let pair = pair.as_array().expect("range pair");
+            assert_eq!(pair.len(), 2, "range pair must have 2 bounds");
+            let first = parse_scalar(pair[0].as_str().expect("range start"));
+            let last = parse_scalar(pair[1].as_str().expect("range end"));
+            assert!(first <= last, "inverted range {first:#X}..={last:#X}");
+            (first, last)
+        })
+        .collect();
     assert!(
-        !go_ranges.is_empty(),
-        "parsed zero ranges from core/catalog/path_policy.go"
+        !vector_ranges.is_empty(),
+        "rejectedFormatRanges in path-policy.json must not be empty"
     );
 
-    let go_rejects = |ch: char| {
-        if matches!(ch, '\u{00AD}' | '\u{200C}' | '\u{200D}') {
-            return false;
-        }
+    let vector_rejects = |ch: char| {
         let scalar = u32::from(ch);
-        go_ranges
+        vector_ranges
             .iter()
             .any(|&(first, last)| scalar >= first && scalar <= last)
     };
     for ch in '\0'..=char::MAX {
         assert_eq!(
             is_catalog_rejected_format_char(ch),
-            go_rejects(ch),
+            vector_rejects(ch),
             "mismatch at U+{:04X}",
             u32::from(ch)
         );
@@ -748,4 +732,52 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
             && notice.contains("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
         "omissions notice = {notice:?}"
     );
+}
+
+#[test]
+fn invalid_name_error_preserves_posix_backslashes_and_omits_relative_dots() {
+    for (raw_path, expected_name) in [
+        (r"/tmp/dir/a\b.txt", r"a\b.txt"),
+        (r"/tmp/dir/foo\", r"foo\"),
+        (r"/tmp/dir/foo\/", r"foo\"),
+        (r"dir/a\b.txt", r"a\b.txt"),
+        (r"a\b.txt", r"a\b.txt"),
+        (r"\", r"\"),
+    ] {
+        let error = ShareError::SourceInvalidName {
+            path: Some(raw_path.into()),
+            detail: Some(SourceInvalidName::PathSeparator),
+        };
+        let en = Language::English.share_error(&error);
+        let zh = Language::SimplifiedChinese.share_error(&error);
+        assert!(
+            en.starts_with(&format!(
+                "The name “{expected_name}” contains a slash or backslash."
+            )),
+            "path {raw_path:?} EN = {en:?}"
+        );
+        assert!(
+            zh.starts_with(&format!("名称“{expected_name}”包含斜杠或反斜杠。")),
+            "path {raw_path:?} ZH = {zh:?}"
+        );
+    }
+
+    for relative in [".", "..", "/tmp/."] {
+        let error = ShareError::SourceInvalidName {
+            path: Some(relative.into()),
+            detail: Some(SourceInvalidName::ControlOrFormat {
+                code_point: Some("U+200B".into()),
+            }),
+        };
+        let en = Language::English.share_error(&error);
+        let zh = Language::SimplifiedChinese.share_error(&error);
+        assert!(
+            en.starts_with("This item’s name contains") && en.contains("U+200B"),
+            "relative {relative:?} EN = {en:?}"
+        );
+        assert!(
+            zh.starts_with("所选项目的名称包含") && zh.contains("U+200B"),
+            "relative {relative:?} ZH = {zh:?}"
+        );
+    }
 }

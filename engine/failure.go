@@ -124,7 +124,7 @@ func (detail SourceInvalidName) Valid() bool {
 }
 
 func (detail SourceInvalidName) CodePoint() string {
-	if !detail.HasCharacter {
+	if detail.Reason != InvalidNameControlOrFormat || !detail.HasCharacter {
 		return ""
 	}
 	return fmt.Sprintf("%U", detail.Character)
@@ -399,13 +399,15 @@ func classifySelectionInvalidName(cause error) (Failure, bool) {
 		return Failure{}, false
 	}
 	if invalid, ok := errors.AsType[*catalog.InvalidNameError](cause); ok && invalid != nil {
-		detail := SourceInvalidName{Reason: invalid.Reason}
-		if invalid.Reason == catalog.InvalidNameControlOrFormat && invalid.HasCharacter {
-			detail.Character = invalid.Character
-			detail.HasCharacter = true
-		}
-		if !detail.Valid() {
-			detail = SourceInvalidName{}
+		var detail SourceInvalidName
+		if invalid.Reason.Valid() {
+			detail.Reason = invalid.Reason
+			if invalid.Reason == catalog.InvalidNameControlOrFormat &&
+				invalid.HasCharacter &&
+				catalog.IsRejectedControlOrFormat(invalid.Character) {
+				detail.Character = invalid.Character
+				detail.HasCharacter = true
+			}
 		}
 		return Failure{Code: FailureSourceInvalidName, SourceInvalidName: detail}, true
 	}

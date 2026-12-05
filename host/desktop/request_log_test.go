@@ -131,6 +131,19 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 			},
 		},
 	})
+	a.logShareState(Share{
+		OperationID: "share-invalid-name", State: Finished,
+		Error: &Failure{
+			Code:       "startup_failed",
+			EngineCode: "source_invalid_name",
+			Message:    "private-invalid-name-message-fixture",
+			SourcePath: `C:\Users\secret\private-invalid-name-fixture` + "\u200b.pdf",
+			SourceInvalidName: &SourceInvalidName{
+				Reason:    "control_or_format",
+				CodePoint: "U+200B",
+			},
+		},
+	})
 	if err := log.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -147,6 +160,7 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 		key, password, redeemCode, redeemKey, "password-fixture", "private-path", "query-fixture", "fragment-fixture",
 		"share-key-fixture", "backup-key-fixture", "private-file-fixture",
 		"private-error-message-fixture", "private-source-fixture",
+		"private-invalid-name-message-fixture", "private-invalid-name-fixture",
 		"collision-first-fixture", "collision-second-fixture",
 		"private-omitted-fixture", "private-omission-detail-fixture",
 	} {
@@ -163,6 +177,7 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 		{`"event":"host.supershare_redeem_completed"`, `"operation_id":"supershare:1"`, `"state":"succeeded"`, `"plan":"month"`},
 		{`"event":"host.setup_completed"`, `"setup_id":"relay-setup"`, `"state":"failed"`, `"error_code":"setup_failed"`},
 		{`"event":"host.share_state"`, `"operation_id":"share-fixture"`, `"state":"sharing"`, `"engine_error_code":"selection_collision"`, `"omitted_count":3`},
+		{`"event":"host.share_state"`, `"operation_id":"share-invalid-name"`, `"state":"finished"`, `"engine_error_code":"source_invalid_name"`, `"invalid_name_reason":"control_or_format"`, `"invalid_name_code_point":"U+200B"`},
 	} {
 		found := false
 		for line := range strings.SplitSeq(body, "\n") {

@@ -181,7 +181,9 @@ impl Language {
     ) -> String {
         use windshare_host::SourceInvalidName;
 
-        let name = path.and_then(invalid_catalog_item_display_name);
+        let backslash_may_be_in_name = matches!(detail, Some(SourceInvalidName::PathSeparator));
+        let name =
+            path.and_then(|path| invalid_catalog_item_display_name(path, backslash_may_be_in_name));
         if matches!(detail, Some(SourceInvalidName::EmptyOrRelative)) {
             return match self {
                 Self::English => {

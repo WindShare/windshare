@@ -130,16 +130,7 @@ func (a *Application) logShareState(share Share) {
 		"operation_id": share.OperationID, "task_id": share.TaskID,
 		"state": share.State, "blocking": share.Blocking,
 	}
-	if share.Error != nil {
-		fields["error_code"] = share.Error.Code
-		if share.Error.EngineCode != "" {
-			fields["engine_error_code"] = share.Error.EngineCode
-		}
-		if share.Error.ConfigFailure != nil {
-			fields["config_error_op"] = share.Error.ConfigFailure.Operation
-			fields["config_error_kind"] = share.Error.ConfigFailure.Kind
-		}
-	}
+	addShareErrorLogFields(fields, share.Error)
 	if share.Omissions != nil && share.Omissions.Count > 0 {
 		fields["omitted_count"] = share.Omissions.Count
 	}
@@ -148,6 +139,28 @@ func (a *Application) logShareState(share Share) {
 		fields["stop_reason"] = share.Result.StopReason
 	}
 	a.deps.log("host.share_state", fields)
+}
+
+func addShareErrorLogFields(fields map[string]any, failure *Failure) {
+	if failure == nil {
+		return
+	}
+	fields["error_code"] = failure.Code
+	if failure.EngineCode != "" {
+		fields["engine_error_code"] = failure.EngineCode
+	}
+	if invalid := failure.SourceInvalidName; invalid != nil {
+		if invalid.Reason != "" {
+			fields["invalid_name_reason"] = invalid.Reason
+		}
+		if invalid.CodePoint != "" {
+			fields["invalid_name_code_point"] = invalid.CodePoint
+		}
+	}
+	if failure.ConfigFailure != nil {
+		fields["config_error_op"] = failure.ConfigFailure.Operation
+		fields["config_error_kind"] = failure.ConfigFailure.Kind
+	}
 }
 
 func (a *Application) logSetupResult(event string) {

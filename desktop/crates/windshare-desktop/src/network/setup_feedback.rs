@@ -1,7 +1,7 @@
 use crate::{
     desktop::Desktop,
     live::Runtime,
-    localization::{Text, language},
+    localization::{Language, Text, language},
 };
 use gpui::{App, Context, Div, prelude::*, px};
 use windshare_host::Setup;
@@ -27,7 +27,7 @@ pub(super) fn setup_return_panel(
         .gap(px(12.))
         .child(theme.caption(locale.text(progress)))
         .when_some(original_share_name, |view, name| {
-            view.child(theme.label(name.to_owned(), 16.))
+            view.child(theme.label(Language::safe_display_name(name), 16.))
         })
         .child(return_button)
 }

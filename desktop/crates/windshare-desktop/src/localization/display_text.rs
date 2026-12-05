@@ -14,7 +14,7 @@ const fn is_unsafe_display_char(ch: char) -> bool {
 /// (excluding textual joiners `U+200C`/`U+200D` and soft hyphen `U+00AD`).
 /// Kept scoped to invalid-catalog-name and omission displays so general UI text
 /// (such as local save folders with emoji subdivision flag tags `U+E0020..=U+E007F`)
-/// stays intact. Parity with `core/catalog/path_policy.go` is unit-tested.
+/// stays intact. Parity with `core/testvectors/path-policy.json` is unit-tested.
 pub(super) const fn is_catalog_rejected_format_char(ch: char) -> bool {
     matches!(
         ch,
@@ -73,20 +73,48 @@ pub(super) fn sanitize_invalid_catalog_name(text: &str) -> Cow<'_, str> {
     sanitize_display_text_with(text, is_invalid_catalog_display_char)
 }
 
-fn item_display_name_with(path: &str, sanitize: fn(&str) -> Cow<'_, str>) -> Option<Cow<'_, str>> {
-    path.trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|name| !name.is_empty())
-        .map(sanitize)
+fn is_windows_style_path(path: &str) -> bool {
+    if path.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+// POSIX filenames may legally contain backslashes (the real-world trigger for
+// `SourceInvalidName::PathSeparator`), so only treat `\` as a path separator
+// for Windows-style paths or non-separator relative paths without `/`.
+fn should_split_backslash(path: &str, backslash_may_be_in_name: bool) -> bool {
+    if path.starts_with('/') {
+        return false;
+    }
+    if is_windows_style_path(path) {
+        return true;
+    }
+    !backslash_may_be_in_name && !path.contains('/')
+}
+
+fn leaf_component(path: &str, split_backslash: bool) -> Option<&str> {
+    let leaf = if split_backslash {
+        path.trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+    } else {
+        path.trim_end_matches('/').rsplit('/').next()
+    };
+    leaf.filter(|name| !name.is_empty() && !matches!(*name, "." | ".."))
 }
 
 pub(super) fn item_display_name(path: &str) -> Option<Cow<'_, str>> {
-    item_display_name_with(path, sanitize_display_text)
+    leaf_component(path, should_split_backslash(path, false)).map(sanitize_display_text)
 }
 
-pub(super) fn invalid_catalog_item_display_name(path: &str) -> Option<Cow<'_, str>> {
-    item_display_name_with(path, sanitize_invalid_catalog_name)
+pub(super) fn invalid_catalog_item_display_name(
+    path: &str,
+    backslash_may_be_in_name: bool,
+) -> Option<Cow<'_, str>> {
+    leaf_component(path, should_split_backslash(path, backslash_may_be_in_name))
+        .map(sanitize_invalid_catalog_name)
 }
 
 pub(super) fn filesystem_root_display_label(path: &str) -> Option<Cow<'_, str>> {

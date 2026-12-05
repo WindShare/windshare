@@ -185,6 +185,18 @@ impl ShareError {
     pub fn message(&self, locale: Language) -> String {
         locale.share_error(self)
     }
+
+    /// True when retrying the exact same selected path(s) cannot succeed even
+    /// after following the error guidance (renaming or selecting different items).
+    pub const fn requires_new_selection(&self) -> bool {
+        matches!(
+            self,
+            Self::SourceInvalidName { .. }
+                | Self::SourceFilesystemRoot { .. }
+                | Self::SelectionCollision { .. }
+                | Self::SourceUnsupported { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -347,13 +359,11 @@ impl Share {
 
     pub const fn requires_new_selection(&self) -> bool {
         matches!(
-            self.state,
+            &self.state,
             ShareState::Failed {
-                error: Some(
-                    ShareError::SourceInvalidName { .. } | ShareError::SourceFilesystemRoot { .. }
-                ),
+                error: Some(error),
                 authorization: None,
-            }
+            } if error.requires_new_selection()
         )
     }
 
@@ -444,13 +454,9 @@ impl Share {
             ShareState::Preparing { .. } => (Text::Cancel, Icon::Close, Action::StopShare(self.id)),
             ShareState::Live { .. } => (Text::StopSharing, Icon::Close, Action::StopShare(self.id)),
             ShareState::Failed {
-                error:
-                    Some(
-                        ShareError::SourceInvalidName { .. }
-                        | ShareError::SourceFilesystemRoot { .. },
-                    ),
+                error: Some(error),
                 authorization: None,
-            } => (Text::NewShare, Icon::Plus, Action::NewShare),
+            } if error.requires_new_selection() => (Text::NewShare, Icon::Plus, Action::NewShare),
             ShareState::Stopping { .. }
             | ShareState::Stopped { .. }
             | ShareState::Cancelled { .. }

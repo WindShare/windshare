@@ -6495,6 +6495,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "raw-window-handle",
+ "serde_json",
  "sys-locale",
  "tempfile",
  "tracing",

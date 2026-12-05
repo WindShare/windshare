@@ -510,6 +510,17 @@ func TestInvalidNameAndFilesystemRootSelectionFailuresPreserveContext(t *testing
 	if !ok || !nulChar.Valid() || nulChar.SourceInvalidName.CodePoint() != "U+0000" {
 		t.Fatalf("explicit NUL character did not preserve U+0000: (%+v, %v)", nulChar, ok)
 	}
+	unrejectedChar, ok := DescribeFailure(&catalog.SelectionError{
+		Label: "notes.txt",
+		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: 'a', HasCharacter: true},
+	})
+	if !ok || !unrejectedChar.Valid() || unrejectedChar.SourceInvalidName.Reason != InvalidNameControlOrFormat ||
+		unrejectedChar.SourceInvalidName.HasCharacter || unrejectedChar.SourceInvalidName.CodePoint() != "" {
+		t.Fatalf("unrejected character dropped valid reason or leaked code point: (%+v, %v)", unrejectedChar, ok)
+	}
+	if got := (SourceInvalidName{Reason: InvalidNameTooLong, Character: '\u200b', HasCharacter: true}).CodePoint(); got != "" {
+		t.Fatalf("non-control reason emitted code point %q", got)
+	}
 
 	rootFailure, ok := DescribeFailure(&catalog.SelectionError{
 		Label: `D:\`,
