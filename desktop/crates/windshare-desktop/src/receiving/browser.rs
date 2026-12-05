@@ -1,8 +1,8 @@
 use super::{
-    preview_model::can_preview_entry,
+    browser_table as table,
     state::{
-        EntrySelectionState, EntryTransferBadge, LONG_TITLE_TOOLTIP_COLUMNS, SelectionSummary,
-        content_path_text, display_width_columns, host_entry_transfer_badges,
+        EntryTransferBadge, LONG_TITLE_TOOLTIP_COLUMNS, SelectionSummary, content_path_text,
+        display_width_columns, host_entry_transfer_badges,
     },
     transfer_dock::{
         CompletedScopeMatch, completed_scope_match, matching_resumable_transfers,
@@ -15,17 +15,12 @@ use crate::{
     model::Action,
     preferences::DownloadDirectorySettings,
 };
-use gpui::{Div, Role, Window, div, prelude::*, px};
+use gpui::{Div, Window, div, prelude::*, px};
 use std::collections::HashMap;
 use windshare_host::{
     BrowseLoading, Model, ReceiveConnectivity, ReceiveSession, ReceiveSessionState,
 };
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row, text_tooltip};
-
-/// Compact icon-only `Button` width: 9px padding each side + 18px icon + 2px border.
-pub(super) const ICON_ACTION_WIDTH: f32 = 38.;
-pub(super) const ACTION_BUTTON_GAP: f32 = 4.;
-pub(super) const SIZE_COLUMN_WIDTH: f32 = 88.;
 
 pub(super) struct ExplorerScope<'a> {
     pub model_revision: u64,
@@ -33,7 +28,6 @@ pub(super) struct ExplorerScope<'a> {
     pub ancestry: &'a [String],
     pub selection_summary: SelectionSummary,
     pub host_badges: HashMap<&'a str, EntryTransferBadge>,
-    pub has_previewable_entry: bool,
     pub inline_loading: Option<&'a BrowseLoading>,
 }
 
@@ -78,8 +72,6 @@ impl Desktop {
             .is_some_and(|op| retained.first().is_some_and(|item| item.operation_id == op));
         let mismatch = self.pending_resume_mismatch(session);
         let ancestry = session.ancestry_ids();
-        let has_previewable_entry =
-            session.can_download() && session.entries.iter().any(can_preview_entry);
         let inline_loading = session
             .browse_loading
             .as_ref()
@@ -91,7 +83,6 @@ impl Desktop {
             ancestry: &ancestry,
             selection_summary: summary,
             host_badges: host_entry_transfer_badges(model, session),
-            has_previewable_entry,
             inline_loading,
         };
         let in_subdir = session.is_in_subdirectory();
@@ -127,19 +118,11 @@ impl Desktop {
                 column()
                     .relative()
                     .flex_shrink_0()
-                    .px(px(22.))
+                    .px(px(table::GUTTER))
                     .pt(px(18.))
-                    .pb(px(12.))
+                    .pb(px(10.))
                     .gap(px(10.))
-                    .border_b_1()
-                    .border_color(theme.border())
-                    .child(Self::native_session_topbar(
-                        theme,
-                        session,
-                        Some(title),
-                        true,
-                        cx,
-                    ))
+                    .child(Self::native_session_topbar(theme, session, Some(title), cx))
                     .when(session.breadcrumbs.len() > 1, |col| {
                         col.child(Self::explorer_breadcrumbs(theme, session, cx))
                     })
@@ -178,7 +161,7 @@ impl Desktop {
                     }),
             )
             .when(!session.entries.is_empty(), |col| {
-                col.child(self.explorer_list_header(theme, &scope, cx))
+                col.child(self.explorer_list_header(theme, &scope, window, cx))
             })
             .child(self.explorer_entry_list(theme, &scope, window, cx))
             .when_some(dock.as_ref(), |col, active_dock| {
@@ -229,7 +212,6 @@ impl Desktop {
         theme: Theme,
         session: &ReceiveSession,
         title: Option<String>,
-        allow_refresh: bool,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
@@ -241,9 +223,9 @@ impl Desktop {
         };
         let session_id = session.session_id.clone();
         let page_index = session.page_index;
-        let can_refresh = allow_refresh
-            && matches!(session.state, ReceiveSessionState::Connected)
-            && !session.is_loading_page();
+        let directory = title.is_some();
+        let can_refresh =
+            matches!(session.state, ReceiveSessionState::Connected) && !session.is_loading_page();
 
         let policy_or_route = match session.connectivity {
             Some(ReceiveConnectivity::RelayOnly) => {
@@ -255,39 +237,69 @@ impl Desktop {
             _ => session.content_path.map(content_path_text),
         };
 
+        let metadata = row()
+            .flex_wrap()
+            .gap(px(7.))
+            .child(theme.dot(status_tone))
+            .child(
+                theme
+                    .label(locale.text(status_text), table::META_SIZE)
+                    .text_color(theme.muted_text()),
+            )
+            .when(directory && !session.entries.is_empty(), |el| {
+                let count = locale.directory_item_count(
+                    session.entries.len(),
+                    session.page_index > 0 || session.has_more,
+                );
+                el.child(
+                    theme
+                        .label("·", table::META_SIZE)
+                        .text_color(theme.muted_text()),
+                )
+                .child(
+                    theme
+                        .label(count, table::META_SIZE)
+                        .text_color(theme.muted_text()),
+                )
+            })
+            .when_some(policy_or_route, |el, (label, tone)| {
+                el.child(
+                    theme
+                        .label("·", table::META_SIZE)
+                        .text_color(theme.muted_text()),
+                )
+                .child(
+                    theme
+                        .label(locale.text(label), table::META_SIZE)
+                        .text_color(tone.text(theme)),
+                )
+            });
         row()
             .justify_between()
             .gap(px(12.))
             .child(
-                row()
+                column()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(10.))
+                    .gap(px(3.))
                     .when_some(title, |el, heading| {
                         let long = display_width_columns(&heading) > LONG_TITLE_TOOLTIP_COLUMNS;
                         el.child(
                             theme
-                                .heading(heading.clone(), 20.)
+                                .heading(heading.clone(), 23.)
                                 .id("rx-session-title")
                                 .min_w_0()
                                 .truncate()
                                 .when(long, |node| node.tooltip(text_tooltip(heading))),
                         )
                     })
-                    .child(
-                        theme
-                            .badge(locale.text(status_text), status_tone)
-                            .flex_shrink_0(),
-                    )
-                    .when_some(policy_or_route, |el, (label, tone)| {
-                        el.child(theme.badge(locale.text(label), tone).flex_shrink_0())
-                    }),
+                    .child(metadata),
             )
             .child(
                 row()
                     .gap(px(6.))
                     .flex_shrink_0()
-                    .when(allow_refresh, |el| {
+                    .when(directory, |el| {
                         el.child(
                             Button::new("refresh-receive-page", "")
                                 .icon(Icon::Refresh)
@@ -318,110 +330,6 @@ impl Desktop {
                         .compact(),
                     ),
             )
-    }
-
-    fn explorer_list_header(
-        &self,
-        theme: Theme,
-        scope: &ExplorerScope<'_>,
-        cx: &Context<Self>,
-    ) -> Div {
-        let locale = language(cx);
-        let session = scope.session;
-        let page_state = self
-            .receive_ui
-            .page_selection_state(&session.entries, scope.ancestry);
-        let summary = scope.selection_summary;
-        let can_select = session.can_download();
-        let entries = session.entries.clone();
-        let parent_ancestry = scope.ancestry.to_vec();
-        let actions_width = if scope.has_previewable_entry {
-            ICON_ACTION_WIDTH.mul_add(2., ACTION_BUTTON_GAP)
-        } else {
-            ICON_ACTION_WIDTH
-        };
-
-        row()
-            .flex_shrink_0()
-            .gap(px(12.))
-            .px(px(20.))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(theme.border())
-            .bg(theme.inset().opacity(0.45))
-            .child(
-                div()
-                    .id("rx-select-page")
-                    .role(Role::CheckBox)
-                    .aria_label(locale.text(Text::SelectPage))
-                    .aria_selected(page_state == EntrySelectionState::Selected)
-                    .flex_shrink_0()
-                    .when(can_select, |el| {
-                        el.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.receive_ui.toggle_page(&entries, &parent_ancestry);
-                                cx.notify();
-                            }))
-                    })
-                    .when(!can_select, |el| el.opacity(0.45))
-                    .child(Self::checkbox_box(theme, page_state)),
-            )
-            .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(10.))
-                    .child(
-                        theme
-                            .label(locale.text(Text::ColumnName), 13.)
-                            .text_color(theme.muted_text()),
-                    )
-                    .when_some(scope.inline_loading, |el, loading| {
-                        el.child(
-                            theme
-                                .label(locale.browse_loading_label(loading), 13.)
-                                .text_color(Tone::Lavender.text(theme)),
-                        )
-                    })
-                    .when(scope.inline_loading.is_none() && summary.is_empty(), |el| {
-                        el.child(theme.caption(locale.directory_item_count(
-                            session.entries.len(),
-                            session.page_index > 0 || session.has_more,
-                        )))
-                    })
-                    .when(
-                        scope.inline_loading.is_none() && !summary.is_empty(),
-                        |el| {
-                            el.child(
-                                theme
-                                    .label(
-                                        locale.selection_summary(
-                                            summary.folders,
-                                            summary.files,
-                                            summary.excluded,
-                                            summary.selected_file_bytes,
-                                        ),
-                                        13.,
-                                    )
-                                    .text_color(Tone::Lavender.text(theme)),
-                            )
-                        },
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(SIZE_COLUMN_WIDTH))
-                    .flex()
-                    .justify_end()
-                    .flex_shrink_0()
-                    .child(
-                        theme
-                            .label(locale.text(Text::ColumnSize), 13.)
-                            .text_color(theme.muted_text()),
-                    ),
-            )
-            .child(div().w(px(actions_width)).flex_shrink_0())
     }
 
     fn explorer_breadcrumbs(theme: Theme, session: &ReceiveSession, cx: &Context<Self>) -> Div {
@@ -587,7 +495,7 @@ impl Desktop {
             (
                 locale.receive_selection_action(summary.folders, summary.files, summary.excluded),
                 Icon::Download,
-                ButtonStyle::Primary,
+                ButtonStyle::Accent,
             )
         } else if footer.completed_scope == CompletedScopeMatch::ExactScope {
             (
@@ -599,7 +507,7 @@ impl Desktop {
             let style = if footer.completed_scope == CompletedScopeMatch::WholeShare {
                 ButtonStyle::Secondary
             } else {
-                ButtonStyle::Primary
+                ButtonStyle::Accent
             };
             (
                 locale.text(Text::ReceiveCurrentFolder).to_owned(),
@@ -610,7 +518,7 @@ impl Desktop {
             (
                 locale.text(Text::ReceiveAll).to_owned(),
                 Icon::Download,
-                ButtonStyle::Primary,
+                ButtonStyle::Accent,
             )
         };
 
@@ -619,17 +527,20 @@ impl Desktop {
             .justify_between()
             .flex_wrap()
             .gap(px(12.))
-            .px(px(22.))
-            .py(px(14.))
+            .px(px(table::GUTTER))
+            .py(px(12.))
             .border_t_1()
             .border_color(theme.border())
             .bg(theme.surface())
-            .child(Self::save_folder_pill("explorer-save-folder", cx))
+            .child(Self::save_folder_picker("explorer-save-folder", cx))
             .when(has_pagination, |el| {
                 el.child(Self::explorer_pagination_inline(theme, session, cx))
             })
             .child(
                 row()
+                    .max_w_full()
+                    .flex_wrap()
+                    .justify_end()
                     .gap(px(8.))
                     .when(!summary.is_empty(), |el| {
                         el.child(
@@ -646,7 +557,7 @@ impl Desktop {
                         Button::new("receive-primary-action", primary_label)
                             .icon(primary_icon)
                             .style(primary_style)
-                            .large()
+                            .toolbar()
                             .disabled(!can_download)
                             .focus_handle(&self.primary_focus)
                             .on_press(cx.listener(move |this, (), _, cx| {
@@ -661,20 +572,24 @@ impl Desktop {
             )
     }
 
-    pub(super) fn save_folder_pill(id: &'static str, cx: &Context<Self>) -> Button {
+    pub(super) fn save_folder_picker(id: &'static str, cx: &Context<Self>) -> Div {
+        const MAX_PICKER_WIDTH: f32 = 240.;
         let locale = language(cx);
         let settings = cx.global::<DownloadDirectorySettings>();
         let folder = settings.display_name();
         let tooltip = locale.save_folder_tooltip(&settings.display_path());
-        Self::button(
-            id,
-            locale.save_to_folder(&folder),
-            Icon::Folder,
-            ButtonStyle::Secondary,
-            Action::ChooseSaveDirectory,
-            cx,
+        row().min_w_0().max_w(px(MAX_PICKER_WIDTH)).child(
+            Self::button(
+                id,
+                locale.save_to_folder(&folder),
+                Icon::Folder,
+                ButtonStyle::Quiet,
+                Action::ChooseSaveDirectory,
+                cx,
+            )
+            .toolbar()
+            .trailing_icon(Icon::ChevronDown)
+            .tooltip(tooltip),
         )
-        .compact()
-        .tooltip(tooltip)
     }
 }

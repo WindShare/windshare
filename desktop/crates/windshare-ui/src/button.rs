@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 pub const LARGE_BUTTON_HEIGHT: f32 = 54.;
 const REGULAR_BUTTON_HEIGHT: f32 = 44.;
+const TOOLBAR_BUTTON_HEIGHT: f32 = 38.;
 pub const COMPACT_BUTTON_HEIGHT: f32 = 36.;
 const QUIET_HOVER_OPACITY: f32 = 0.08;
 
@@ -20,6 +21,7 @@ enum ButtonAlignment {
 #[derive(Clone, Copy)]
 enum ButtonSize {
     Small,
+    Toolbar,
     Regular,
     Large,
 }
@@ -34,6 +36,7 @@ enum ButtonLeading {
 #[derive(Clone, Copy, Default)]
 pub enum ButtonStyle {
     Primary,
+    Accent,
     Contrast,
     #[default]
     Secondary,
@@ -63,6 +66,14 @@ impl ButtonStyle {
                 hover_foreground: theme.action_text(),
                 border: theme.action_surface(),
                 focus: theme.action_text(),
+            },
+            Self::Accent => ButtonColors {
+                background: theme.accent_text(),
+                foreground: theme.surface(),
+                hover: theme.accent_text().blend(theme.text().opacity(0.18)),
+                hover_foreground: theme.surface(),
+                border: theme.accent_text(),
+                focus: theme.surface(),
             },
             Self::Contrast => ButtonColors {
                 background: theme.text(),
@@ -131,6 +142,7 @@ pub struct Button {
     id: ElementId,
     label: SharedString,
     leading: Option<ButtonLeading>,
+    trailing: Option<Icon>,
     style: ButtonStyle,
     handler: Option<PressHandler>,
     size: ButtonSize,
@@ -148,6 +160,7 @@ impl Button {
             id: id.into(),
             label: label.into(),
             leading: None,
+            trailing: None,
             style: ButtonStyle::default(),
             handler: None,
             size: ButtonSize::Regular,
@@ -161,6 +174,10 @@ impl Button {
     }
     pub fn icon(mut self, icon: Icon) -> Self {
         self.leading = Some(ButtonLeading::Icon(icon));
+        self
+    }
+    pub const fn trailing_icon(mut self, icon: Icon) -> Self {
+        self.trailing = Some(icon);
         self
     }
     pub fn leading(mut self, element: impl IntoElement) -> Self {
@@ -191,6 +208,10 @@ impl Button {
         self.size = ButtonSize::Large;
         self
     }
+    pub const fn toolbar(mut self) -> Self {
+        self.size = ButtonSize::Toolbar;
+        self
+    }
     pub const fn compact(mut self) -> Self {
         self.size = ButtonSize::Small;
         self
@@ -215,6 +236,12 @@ impl RenderOnce for Button {
         let colors = self.style.colors(theme);
         let handler = self.handler;
         let empty = self.label.is_empty();
+        let toolbar = matches!(self.size, ButtonSize::Toolbar);
+        let padding = match (empty, toolbar, self.style) {
+            (true, _, _) => 9.,
+            (false, true, ButtonStyle::Quiet) => 3.,
+            _ => 16.,
+        };
         let accessible_label = if empty {
             self.tooltip.clone().unwrap_or_else(|| {
                 match &self.leading {
@@ -236,6 +263,7 @@ impl RenderOnce for Button {
             .gap(px(8.))
             .h(px(match self.size {
                 ButtonSize::Small => COMPACT_BUTTON_HEIGHT,
+                ButtonSize::Toolbar => TOOLBAR_BUTTON_HEIGHT,
                 ButtonSize::Regular => REGULAR_BUTTON_HEIGHT,
                 ButtonSize::Large => LARGE_BUTTON_HEIGHT,
             }))
@@ -244,16 +272,17 @@ impl RenderOnce for Button {
             .when(matches!(self.alignment, ButtonAlignment::Start), |el| {
                 el.justify_start()
             })
-            .px(px(if empty { 9. } else { 16. }))
+            .px(px(padding))
+            .when(toolbar, |el| el.max_w_full().min_w_0())
             .flex_shrink_0()
-            .rounded(px(10.))
+            .rounded(px(if toolbar { 8. } else { 10. }))
             .border_1()
             .border_color(colors.border)
             .bg(colors.background)
             .text_color(colors.foreground)
             .map(|element| {
                 match self.size {
-                    ButtonSize::Small => ControlText::Compact,
+                    ButtonSize::Small | ButtonSize::Toolbar => ControlText::Compact,
                     ButtonSize::Regular => ControlText::Regular,
                     ButtonSize::Large => ControlText::Large,
                 }
@@ -296,7 +325,16 @@ impl RenderOnce for Button {
                 ),
                 ButtonLeading::Element(element) => el.child(element),
             })
-            .when(!empty, |el| el.child(self.label))
+            .when(!empty, |el| {
+                if toolbar {
+                    el.child(div().min_w_0().truncate().child(self.label))
+                } else {
+                    el.child(self.label)
+                }
+            })
+            .when_some(self.trailing, |el, symbol| {
+                el.child(icon(symbol, 12.).text_color(colors.foreground))
+            })
     }
 }
 

@@ -1,6 +1,7 @@
 mod actions;
 mod browser;
 mod browser_rows;
+mod browser_table;
 mod preview;
 mod preview_controller;
 mod preview_lightbox;
@@ -114,7 +115,7 @@ impl Desktop {
                                 .card()
                                 .flex_1()
                                 .min_h_0()
-                                .rounded(px(22.))
+                                .rounded(px(14.))
                                 .overflow_hidden()
                                 .child(
                                     self.native_explorer_view(theme, model, session, window, cx),

@@ -255,7 +255,7 @@ impl Desktop {
 
         column()
             .gap(px(if showing_media_stage { 14. } else { 22. }))
-            .child(Self::native_session_topbar(theme, session, None, false, cx))
+            .child(Self::native_session_topbar(theme, session, None, cx))
             .when(show_reconnecting, |col| {
                 col.child(Self::session_reconnecting_banner(theme, cx))
             })
@@ -312,7 +312,7 @@ impl Desktop {
         column()
             .items_center()
             .gap(px(if compact_stack { 10. } else { 16. }))
-            .child(Self::save_folder_pill("single-save-folder", cx))
+            .child(Self::save_folder_picker("single-save-folder", cx))
             .child(
                 row()
                     .justify_center()

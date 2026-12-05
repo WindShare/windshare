@@ -1,5 +1,6 @@
 use super::{
-    browser::{ACTION_BUTTON_GAP, ExplorerScope, ICON_ACTION_WIDTH, SIZE_COLUMN_WIDTH},
+    browser::ExplorerScope,
+    browser_table as table,
     preview_model::can_preview_entry,
     state::{
         EntrySelectionState, EntryTransferBadge, LONG_NAME_TOOLTIP_COLUMNS, display_width_columns,
@@ -16,37 +17,29 @@ use windshare_ui::{
     Button, ButtonStyle, Icon, StatefulHover, Theme, Tone, column, icon, row, text_tooltip,
 };
 
-impl Desktop {
-    pub(super) fn checkbox_box(theme: Theme, state: EntrySelectionState) -> Div {
-        let active = state != EntrySelectionState::Unselected;
-        let accent = Tone::Lavender.accent(theme);
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(20.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(if active {
-                accent
-            } else {
-                Tone::Neutral.accent(theme)
-            })
-            .bg(if active { accent } else { theme.surface() })
-            .when(state == EntrySelectionState::Selected, |el| {
-                el.child(icon(Icon::Check, 13.).text_color(theme.surface()))
-            })
-            .when(state == EntrySelectionState::Mixed, |el| {
-                el.child(
-                    div()
-                        .w(px(10.))
-                        .h(px(2.))
-                        .rounded_full()
-                        .bg(theme.surface()),
-                )
-            })
-    }
+enum OpenEntry {
+    Directory { id: String, name: String },
+    Preview(ReceiveEntry),
+}
 
+impl OpenEntry {
+    fn for_entry(entry: &ReceiveEntry, session: &ReceiveSession) -> Option<Self> {
+        match entry.kind {
+            ReceiveEntryKind::Directory if session.can_browse() && !session.is_loading_page() => {
+                Some(Self::Directory {
+                    id: entry.node_id.clone(),
+                    name: entry.name.clone(),
+                })
+            }
+            ReceiveEntryKind::File if session.can_download() && can_preview_entry(entry) => {
+                Some(Self::Preview(entry.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Desktop {
     pub(super) fn explorer_entry_list(
         &self,
         theme: Theme,
@@ -121,9 +114,8 @@ impl Desktop {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px(px(10.))
-                .py(px(8.))
-                .gap(px(2.))
+                .px(px(table::LIST_INSET))
+                .pb(px(8.))
                 .when(scope.inline_loading.is_some(), |el| el.opacity(0.6))
                 .children(session.entries.iter().enumerate().map(|(index, entry)| {
                     self.explorer_entry_row(theme, scope, index, entry, window, cx)
@@ -146,197 +138,142 @@ impl Desktop {
         entry: &ReceiveEntry,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let locale = language(cx);
+    ) -> Div {
         let session = scope.session;
-        let ancestry = scope.ancestry;
-        let is_dir = entry.kind == ReceiveEntryKind::Directory;
-        let selection_state = self.receive_ui.entry_selection_state(entry, ancestry);
-        let highlighted = selection_state != EntrySelectionState::Unselected;
-        let (symbol, tone) = if is_dir {
-            (Icon::Folder, Tone::Peach)
-        } else {
-            file_icon_for_name(&entry.name)
-        };
+        let state = self.receive_ui.entry_selection_state(entry, scope.ancestry);
         let display_name = Language::safe_display_name(&entry.name);
-        let size_label = entry.size.map(Language::format_bytes);
-        let transfer_badge = self.receive_ui.resolve_entry_transfer_badge(
+        let check = table::selection_control(
+            theme,
+            ("rx-check", index),
+            display_name.clone(),
+            state,
+            window,
+            session.can_download().then(|| {
+                let entry = entry.clone();
+                let ancestry = scope.ancestry.to_vec();
+                cx.listener(move |this, _, _, cx| {
+                    this.receive_ui.toggle_entry(&entry, &ancestry);
+                    cx.notify();
+                })
+            }),
+        );
+        let badge = self.receive_ui.resolve_entry_transfer_badge(
             scope.model_revision,
             &scope.host_badges,
             &entry.canonical_path,
         );
-        let row_badge = transfer_badge.map(|badge| match badge {
-            EntryTransferBadge::Downloading => (Text::DownloadingBadge, Tone::Lavender),
-            EntryTransferBadge::Paused { .. } => (Text::Paused, Tone::Neutral),
-            EntryTransferBadge::NeedsRedownload { .. } => (Text::RedownloadBadge, Tone::Peach),
-            EntryTransferBadge::Downloaded { .. } => (Text::DownloadedBadge, Tone::Mint),
-        });
+        let name =
+            Self::explorer_entry_name(theme, session, index, entry, display_name, window, cx);
+        let name_cell = row()
+            .gap(px(table::NAME_GAP))
+            .child(name)
+            .when_some(badge, |el, badge| {
+                let (label, tone) = match badge {
+                    EntryTransferBadge::Downloading => (Text::DownloadingBadge, Tone::Lavender),
+                    EntryTransferBadge::Paused { .. } => (Text::Paused, Tone::Neutral),
+                    EntryTransferBadge::NeedsRedownload { .. } => {
+                        (Text::RedownloadBadge, Tone::Peach)
+                    }
+                    EntryTransferBadge::Downloaded { .. } => (Text::DownloadedBadge, Tone::Mint),
+                };
+                el.child(div().flex_1())
+                    .child(theme.badge(language(cx).text(label), tone))
+            });
+        let size = entry
+            .size
+            .map_or_else(|| "—".to_owned(), Language::format_bytes);
+        table::columns(
+            check,
+            name_cell,
+            theme
+                .label(size, table::META_SIZE)
+                .text_color(theme.muted_text()),
+            Self::explorer_entry_trailing_action(session, index, entry, badge, cx),
+        )
+        .h(px(table::ROW_HEIGHT))
+        .border_b_1()
+        .border_color(theme.border().opacity(0.55))
+        .when(state != EntrySelectionState::Unselected, |el| {
+            el.bg(Tone::Mint.surface(theme))
+        })
+    }
 
-        let can_browse = session.can_browse();
-        let can_select = session.can_download();
-        let checkbox = div()
-            .id(("rx-check", index))
-            .role(Role::CheckBox)
-            .aria_label(display_name.clone())
-            .aria_selected(selection_state == EntrySelectionState::Selected)
-            .flex_shrink_0()
-            .when(can_select, |el| {
-                let toggle_entry = entry.clone();
-                let toggle_ancestry = ancestry.to_vec();
-                el.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.receive_ui
-                            .toggle_entry(&toggle_entry, &toggle_ancestry);
-                        cx.notify();
-                    }))
-            })
-            .when(!can_select, |el| el.opacity(0.45))
-            .child(Self::checkbox_box(theme, selection_state));
-
-        let previewable = can_preview_entry(entry) && session.can_download();
-        let selecting = !scope.selection_summary.is_empty();
-        let middle = row()
-            .id(("rx-entry", index))
-            .flex_1()
+    fn explorer_entry_name(
+        theme: Theme,
+        session: &ReceiveSession,
+        index: usize,
+        entry: &ReceiveEntry,
+        display_name: String,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let is_dir = entry.kind == ReceiveEntryKind::Directory;
+        let action = OpenEntry::for_entry(entry, session);
+        let (symbol, ink) = if is_dir {
+            (Icon::Folder, Tone::Peach.text(theme))
+        } else {
+            (file_icon_for_name(&entry.name).0, theme.muted_text())
+        };
+        let long = display_width_columns(&display_name) > LONG_NAME_TOOLTIP_COLUMNS;
+        let previewable = matches!(action, Some(OpenEntry::Preview(_)));
+        let label = if previewable {
+            format!("{} · {display_name}", language(cx).text(Text::Preview))
+        } else {
+            display_name.clone()
+        };
+        let tooltip = (long || previewable).then(|| label.clone());
+        // The flexible name column owns the remaining whitespace. Only its content-sized
+        // child opens an entry, so moving across the size or gaps never activates a file.
+        row()
+            .id(("rx-name", index))
             .min_w_0()
-            .gap(px(12.))
-            .py(px(2.))
-            .when(is_dir && can_browse && !session.is_loading_page(), |el| {
-                let session_id_open = session.session_id.clone();
-                let dir_id = entry.node_id.clone();
-                let dir_name = entry.name.clone();
-                el.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.browse_native_directory(
-                            session_id_open.clone(),
-                            dir_id.clone(),
-                            dir_name.clone(),
+            .h(px(36.))
+            .rounded(px(4.))
+            .gap(px(table::NAME_GAP))
+            .text_size(px(14.))
+            .font_weight(if is_dir {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if action.is_some() {
+                theme.accent_text()
+            } else {
+                theme.text()
+            })
+            .child(icon(symbol, table::ICON_SIZE).text_color(ink))
+            .child(div().min_w_0().truncate().child(display_name))
+            .when(is_dir, |el| {
+                el.child(icon(Icon::Chevron, 12.).text_color(theme.muted_text()))
+            })
+            .when_some(tooltip, |el, hint| el.tooltip(text_tooltip(hint)))
+            .when_some(action, |el, action| {
+                let session_id = session.session_id.clone();
+                el.role(Role::Link)
+                    .aria_label(label)
+                    .focusable()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .hover_tracked(window, |style| style.underline().text_color(theme.text()))
+                    .focus_visible(|style| style.underline().bg(theme.inset()))
+                    .on_click(cx.listener(move |this, _, window, cx| match &action {
+                        OpenEntry::Directory { id, name } => this.browse_native_directory(
+                            session_id.clone(),
+                            id.clone(),
+                            name.clone(),
                             window,
                             cx,
-                        );
-                    }))
-            })
-            .when(!is_dir && previewable && !selecting, |el| {
-                // When no batch selection is active, clicking a previewable file
-                // opens its lightbox directly; once selection starts, clicking any
-                // file row toggles selection so batch picking never triggers modals.
-                let preview_session_row = session.session_id.clone();
-                let preview_entry_row = entry.clone();
-                el.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_receive_preview_lightbox(
-                            preview_session_row.clone(),
-                            &preview_entry_row,
-                            window,
-                            cx,
-                        );
-                    }))
-            })
-            .when(!is_dir && can_select && (!previewable || selecting), |el| {
-                let file_toggle_entry = entry.clone();
-                let file_toggle_ancestry = ancestry.to_vec();
-                el.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.receive_ui
-                            .toggle_entry(&file_toggle_entry, &file_toggle_ancestry);
-                        cx.notify();
-                    }))
-            })
-            .child(theme.icon_tile(symbol, tone, 34.))
-            .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(6.))
-                    .child({
-                        let long_name =
-                            display_width_columns(&display_name) > LONG_NAME_TOOLTIP_COLUMNS;
-                        theme
-                            .label(display_name.clone(), 15.)
-                            .id(("rx-name", index))
-                            .font_weight(if is_dir {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .min_w_0()
-                            .truncate()
-                            .when(long_name, |node| node.tooltip(text_tooltip(display_name)))
-                    })
-                    .when(is_dir, |el| {
-                        el.child(
-                            icon(Icon::Chevron, 14.)
-                                .text_color(theme.muted_text())
-                                .when(!can_browse, |chevron| chevron.opacity(0.4)),
-                        )
-                    }),
-            )
-            .when_some(row_badge, |el, (label, badge_tone)| {
-                el.child(theme.badge(locale.text(label), badge_tone))
-            })
-            .child(
-                div()
-                    .w(px(SIZE_COLUMN_WIDTH))
-                    .flex()
-                    .justify_end()
-                    .flex_shrink_0()
-                    .when_some(size_label, |el, size| el.child(theme.caption(size))),
-            );
-
-        let actions = row()
-            .gap(px(ACTION_BUTTON_GAP))
-            .justify_end()
-            .flex_shrink_0()
-            .when(previewable, |el| {
-                let preview_session_btn = session.session_id.clone();
-                let preview_entry_btn = entry.clone();
-                el.child(
-                    Button::new(("rx-preview", index), "")
-                        .icon(Icon::Eye)
-                        .style(ButtonStyle::Ghost)
-                        .compact()
-                        .tooltip(locale.text(Text::Preview))
-                        .on_press(cx.listener(move |this, (), window, cx| {
+                        ),
+                        OpenEntry::Preview(file) => {
                             this.open_receive_preview_lightbox(
-                                preview_session_btn.clone(),
-                                &preview_entry_btn,
+                                session_id.clone(),
+                                file,
                                 window,
                                 cx,
                             );
-                        })),
-                )
+                        }
+                    }))
             })
-            .when(!previewable && scope.has_previewable_entry, |el| {
-                el.child(div().w(px(ICON_ACTION_WIDTH)).flex_shrink_0())
-            })
-            .child(Self::explorer_entry_trailing_action(
-                session,
-                index,
-                entry,
-                transfer_badge,
-                cx,
-            ));
-
-        row()
-            .id(("rx-row", index))
-            .gap(px(12.))
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(10.))
-            .when(highlighted, |el| el.bg(Tone::Lavender.surface(theme)))
-            // Register hover unconditionally on a stateful row so selection changes
-            // never leave stale hover highlights behind.
-            .hover_tracked(window, move |style| {
-                if highlighted {
-                    style.bg(Tone::Lavender.surface(theme))
-                } else {
-                    style.bg(theme.inset())
-                }
-            })
-            .child(checkbox)
-            .child(middle)
-            .child(actions)
     }
 
     fn explorer_entry_trailing_action(
