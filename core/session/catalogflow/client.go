@@ -38,12 +38,13 @@ type ClientConfig struct {
 	// sender's per-session scan/catalog worker budget:
 	//   1. Directory-level fail-fast admission for LoadDirectory, AcquireDirectory,
 	//      and direct cursor fetches (PageReadOnDemand and PageReadContinuous page 0).
-	//   2. Pipeline page-fetch concurrency in pageSlotPool (up to MaxConcurrentLoads
-	//      workers, with speculative lookahead capped at MaxConcurrentLoads - 1 when > 2).
-	//      Awaited pipeline head pages wait for a slot (honoring context cancellation)
-	//      rather than failing with ErrClientBudget or spawning unbounded fetches,
-	//      while directory-admitted direct/page-0 fetches count toward the pool
-	//      without blocking behind pipeline workers.
+	//   2. Cursor pipeline page-fetch concurrency in pageSlotPool (up to
+	//      MaxConcurrentLoads workers, with speculative lookahead capped at
+	//      MaxConcurrentLoads - 1 when > 2). Awaited pipeline head pages wait for
+	//      a slot (honoring context cancellation) rather than failing with
+	//      ErrClientBudget or spawning unbounded fetches, while directory-admitted
+	//      direct/page-0 fetches count toward the pool without blocking behind
+	//      pipeline workers.
 	MaxConcurrentLoads      int
 	MaxLeaseClaims          int
 	MaxDirectoryLeaseClaims int
@@ -105,7 +106,7 @@ type Client struct {
 	maxDirectoryLeaseClaims int
 	loads                   sync.WaitGroup
 	activeCursorFetches     int
-	pageSlots               *pageSlotPool
+	pageSlots               pageSlotPool
 	cursorFetchCancels      map[*pageCursor]context.CancelFunc
 	pipelineCancels         map[*pagePipeline]context.CancelFunc
 	stopped                 bool
@@ -183,6 +184,10 @@ func NewClient(config ClientConfig) (*Client, error) {
 	}, nil
 }
 
+// LoadDirectory fetches and caches a complete directory snapshot serially
+// within MaxCacheBytes. Callers scanning multi-page directories without caching
+// the full snapshot in memory should use OpenDirectoryPages with
+// catalog.PageReadContinuous instead.
 func (c *Client) LoadDirectory(ctx context.Context, directory catalog.DirectoryID) (catalog.DirectorySnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return catalog.DirectorySnapshot{}, err
@@ -463,42 +468,6 @@ func (c *Client) fetchGeneration(ctx context.Context, directory catalog.Director
 		return catalog.DirectorySnapshot{}, 0, err
 	}
 	var bytesUsed uint64
-	request, requestErr := assembler.NextRequest()
-	if requestErr != nil {
-		return catalog.DirectorySnapshot{}, bytesUsed, requestErr
-	}
-	verified, fetchErr := c.fetchVerifiedPageForLoad(ctx, request, &bytesUsed)
-	if fetchErr != nil {
-		return catalog.DirectorySnapshot{}, bytesUsed, fetchErr
-	}
-	status, acceptErr := assembler.Accept(verified)
-	if acceptErr != nil {
-		return catalog.DirectorySnapshot{}, bytesUsed, acceptErr
-	}
-	if status == GenerationCommitted {
-		snapshot, ok := assembler.Snapshot()
-		if !ok {
-			return catalog.DirectorySnapshot{}, bytesUsed, errors.New("catalog assembler reported commit without a snapshot")
-		}
-		return snapshot, bytesUsed, nil
-	}
-	page0 := verified.Page
-	if page0.PageCount() > c.maxPages {
-		return catalog.DirectorySnapshot{}, bytesUsed, ErrClientBudget
-	}
-	// Page 0 is already accepted; <= 2 total pages leaves at most one remaining
-	// page with no concurrent overlap, so avoid allocating a pagePipeline.
-	if c.maxConcurrent <= 1 || page0.PageCount() <= 2 {
-		return c.fetchRemainingSerial(ctx, assembler, bytesUsed)
-	}
-	return c.fetchRemainingPipelined(ctx, assembler, directory, page0, bytesUsed)
-}
-
-func (c *Client) fetchRemainingSerial(
-	ctx context.Context,
-	assembler *Assembler,
-	bytesUsed uint64,
-) (catalog.DirectorySnapshot, uint64, error) {
 	for {
 		request, requestErr := assembler.NextRequest()
 		if requestErr != nil {
@@ -519,40 +488,12 @@ func (c *Client) fetchRemainingSerial(
 			}
 			return snapshot, bytesUsed, nil
 		}
-	}
-}
-
-func (c *Client) fetchRemainingPipelined(
-	ctx context.Context,
-	assembler *Assembler,
-	directory catalog.DirectoryID,
-	page0 catalog.CatalogPage,
-	bytesUsed uint64,
-) (catalog.DirectorySnapshot, uint64, error) {
-	pipeline, err := c.startLoadPipeline(ctx, directory, page0.Generation(), page0.PageCount()-1)
-	if err != nil {
-		return catalog.DirectorySnapshot{}, bytesUsed, err
-	}
-	for expected := uint32(1); expected < page0.PageCount(); expected++ {
-		verified, takeErr := pipeline.take(ctx)
-		if takeErr != nil {
-			return catalog.DirectorySnapshot{}, bytesUsed + pipeline.stopAndWait(), takeErr
+		// Reject directories whose declared page count exceeds maxPages on page 0
+		// instead of fetching pages that can never commit.
+		if request.PageIndex() == 0 && verified.Page.PageCount() > c.maxPages {
+			return catalog.DirectorySnapshot{}, bytesUsed, ErrClientBudget
 		}
-		status, acceptErr := assembler.Accept(verified)
-		if acceptErr != nil {
-			return catalog.DirectorySnapshot{}, bytesUsed + pipeline.stopAndWait(), acceptErr
-		}
-		if status == GenerationCommitted {
-			bytesUsed += pipeline.stopAndWait()
-			snapshot, ok := assembler.Snapshot()
-			if !ok {
-				return catalog.DirectorySnapshot{}, bytesUsed, errors.New("catalog assembler reported commit without a snapshot")
-			}
-			return snapshot, bytesUsed, nil
-		}
-		pipeline.pump(false)
 	}
-	return catalog.DirectorySnapshot{}, bytesUsed + pipeline.stopAndWait(), errors.New("catalog assembler finished without commit")
 }
 
 func (c *Client) fetchVerifiedPageForLoad(
@@ -560,8 +501,8 @@ func (c *Client) fetchVerifiedPageForLoad(
 	request ListRequest,
 	bytesUsed *uint64,
 ) (VerifiedObject, error) {
-	c.pageSlots.acquireDirect()
-	defer c.pageSlots.release()
+	c.acquireDirectPageSlot()
+	defer c.releasePageSlot()
 
 	verified, charged, err := c.fetchAndVerifyPage(ctx, c.transport, c.verifier, request, true)
 	*bytesUsed += charged

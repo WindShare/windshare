@@ -27,6 +27,8 @@ func speculativePageLimit(maxConcurrent int) int {
 
 // pageSlotPool is the shared page-fetch concurrency pool for one Client,
 // decoupled from directory-level admission (inflight + activeCursorFetches).
+// All mutable state is owned by Client and guarded by Client.mu (no independent
+// mutex), keeping the package lock hierarchy to two levels: p.mu -> c.mu.
 //
 // Three admission paths separate directory-gated direct fetches from pipeline
 // work without failing concurrent pipelines with ErrClientBudget:
@@ -41,24 +43,21 @@ func speculativePageLimit(maxConcurrent int) int {
 //     slot whenever limit > 2) and yields whenever any primary pipeline head
 //     is waiting so speculative refills never starve waiting directories even
 //     at limit == 2.
-//
-// Lock order: p.mu -> c.mu -> pageSlotPool.mu (leaf lock, never reverse).
 type pageSlotPool struct {
 	limit            int
 	speculativeLimit int
 
-	mu             sync.Mutex
 	active         int
 	primaryWaiters int
 	wake           chan struct{}
 	closed         bool
 }
 
-func newPageSlotPool(limit int) *pageSlotPool {
+func newPageSlotPool(limit int) pageSlotPool {
 	if limit < 1 {
 		limit = 1
 	}
-	return &pageSlotPool{
+	return pageSlotPool{
 		limit:            limit,
 		speculativeLimit: speculativePageLimit(limit),
 		wake:             make(chan struct{}),
@@ -70,16 +69,12 @@ func (p *pageSlotPool) speculativeCap() int {
 }
 
 func (p *pageSlotPool) acquireDirect() {
-	p.mu.Lock()
 	if !p.closed {
 		p.active++
 	}
-	p.mu.Unlock()
 }
 
 func (p *pageSlotPool) tryAcquirePrimary() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed || p.active >= p.limit {
 		return false
 	}
@@ -88,8 +83,6 @@ func (p *pageSlotPool) tryAcquirePrimary() bool {
 }
 
 func (p *pageSlotPool) tryAcquireSpeculative() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed || p.primaryWaiters > 0 || p.active >= p.speculativeLimit {
 		return false
 	}
@@ -98,50 +91,38 @@ func (p *pageSlotPool) tryAcquireSpeculative() bool {
 }
 
 func (p *pageSlotPool) beginPrimaryWait() {
-	p.mu.Lock()
 	if !p.closed {
 		p.primaryWaiters++
 	}
-	p.mu.Unlock()
 }
 
 func (p *pageSlotPool) endPrimaryWait() {
-	p.mu.Lock()
 	if !p.closed && p.primaryWaiters > 0 {
 		p.primaryWaiters--
 		if p.primaryWaiters == 0 && p.active < p.speculativeLimit {
-			p.wakeLocked()
+			p.broadcastWake()
 		}
 	}
-	p.mu.Unlock()
 }
 
 func (p *pageSlotPool) release() {
-	p.mu.Lock()
 	if !p.closed && p.active > 0 {
 		p.active--
-		p.wakeLocked()
+		p.broadcastWake()
 	}
-	p.mu.Unlock()
 }
 
 func (p *pageSlotPool) wakeChan() <-chan struct{} {
-	p.mu.Lock()
-	ch := p.wake
-	p.mu.Unlock()
-	return ch
+	return p.wake
 }
 
 func (p *pageSlotPool) wakeAll() {
-	p.mu.Lock()
 	if !p.closed {
-		p.wakeLocked()
+		p.broadcastWake()
 	}
-	p.mu.Unlock()
 }
 
 func (p *pageSlotPool) close() {
-	p.mu.Lock()
 	if !p.closed {
 		p.closed = true
 		p.active = 0
@@ -150,24 +131,9 @@ func (p *pageSlotPool) close() {
 			close(p.wake)
 		}
 	}
-	p.mu.Unlock()
 }
 
-func (p *pageSlotPool) activeCount() int {
-	p.mu.Lock()
-	n := p.active
-	p.mu.Unlock()
-	return n
-}
-
-func (p *pageSlotPool) primaryWaiterCount() int {
-	p.mu.Lock()
-	n := p.primaryWaiters
-	p.mu.Unlock()
-	return n
-}
-
-func (p *pageSlotPool) wakeLocked() {
+func (p *pageSlotPool) broadcastWake() {
 	if p.wake != nil {
 		close(p.wake)
 		p.wake = make(chan struct{})
@@ -179,22 +145,23 @@ type pipelineOutcome struct {
 	err      error
 }
 
-// pagePipeline fetches catalog pages 1..maxPageIndex ahead within a bounded
-// sliding window while sharing the client's pageSlotPool across concurrent
-// directories. Idle pipelines do not pin Client.activeCursorFetches.
-// Lock order: p.mu -> c.mu -> pageSlotPool.mu (never reverse).
+// pagePipeline fetches continuation pages 1..maxPageIndex ahead for a
+// PageReadContinuous cursor within a bounded sliding window while sharing the
+// client's pageSlotPool across concurrent directories. Pages are streamed
+// without reserving Client.inflightBytes, stop() is non-blocking (Client.Close
+// joins remaining workers via Client.loads), and idle pipelines never pin
+// Client.activeCursorFetches.
+// Lock order: p.mu -> c.mu (never reverse).
 type pagePipeline struct {
-	client             *Client
-	directory          catalog.DirectoryID
-	generation         catalog.DirectoryGeneration
-	maxPageIndex       uint32
-	window             int
-	trackInflightBytes bool
+	client       *Client
+	directory    catalog.DirectoryID
+	generation   catalog.DirectoryGeneration
+	maxPageIndex uint32
+	window       int
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	notify chan struct{}
-	wg     sync.WaitGroup
 
 	mu               sync.Mutex
 	nextDeliver      uint32
@@ -203,27 +170,9 @@ type pagePipeline struct {
 	ready            map[uint32]pipelineOutcome
 	hasFailure       bool
 	firstFailurePage uint32
-	bytesUsed        uint64
 	pumpErr          error
 	stopped          bool
 	released         bool
-}
-
-func (c *Client) startLoadPipeline(
-	ctx context.Context,
-	directory catalog.DirectoryID,
-	generation catalog.DirectoryGeneration,
-	maxPageIndex uint32,
-) (*pagePipeline, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.stopped {
-		return nil, ErrClientClosed
-	}
-	pipeCtx, pipeCancel := context.WithCancel(ctx)
-	pipeline := newPagePipeline(c, pipeCtx, pipeCancel, directory, generation, maxPageIndex, true)
-	c.pipelineCancels[pipeline] = pipeCancel
-	return pipeline, nil
 }
 
 func (c *Client) startCursorPipeline(
@@ -237,35 +186,22 @@ func (c *Client) startCursorPipeline(
 		return nil
 	}
 	pipeCtx, pipeCancel := context.WithCancel(context.Background())
-	pipeline := newPagePipeline(c, pipeCtx, pipeCancel, directory, generation, maxPageIndex, false)
+	window := min(c.pageSlots.speculativeCap(), int(maxPageIndex))
+	pipeline := &pagePipeline{
+		client:       c,
+		directory:    directory,
+		generation:   generation,
+		maxPageIndex: maxPageIndex,
+		window:       window,
+		ctx:          pipeCtx,
+		cancel:       pipeCancel,
+		notify:       make(chan struct{}, 1),
+		nextDeliver:  1,
+		nextDispatch: 1,
+		ready:        make(map[uint32]pipelineOutcome, window),
+	}
 	c.pipelineCancels[pipeline] = pipeCancel
 	return pipeline
-}
-
-func newPagePipeline(
-	c *Client,
-	ctx context.Context,
-	cancel context.CancelFunc,
-	directory catalog.DirectoryID,
-	generation catalog.DirectoryGeneration,
-	maxPageIndex uint32,
-	trackInflightBytes bool,
-) *pagePipeline {
-	window := min(c.pageSlots.speculativeCap(), int(maxPageIndex))
-	return &pagePipeline{
-		client:             c,
-		directory:          directory,
-		generation:         generation,
-		maxPageIndex:       maxPageIndex,
-		window:             window,
-		trackInflightBytes: trackInflightBytes,
-		ctx:                ctx,
-		cancel:             cancel,
-		notify:             make(chan struct{}, 1),
-		nextDeliver:        1,
-		nextDispatch:       1,
-		ready:              make(map[uint32]pipelineOutcome, window),
-	}
 }
 
 func (p *pagePipeline) tryPopReady(ctx context.Context) (VerifiedObject, bool, error) {
@@ -304,7 +240,7 @@ func (p *pagePipeline) take(ctx context.Context) (VerifiedObject, error) {
 	waitingPrimary := false
 	defer func() {
 		if waitingPrimary {
-			p.client.pageSlots.endPrimaryWait()
+			p.client.endPrimaryPageWait()
 		}
 	}()
 
@@ -315,15 +251,15 @@ func (p *pagePipeline) take(ctx context.Context) (VerifiedObject, error) {
 			return verified, err
 		}
 
-		wake := p.client.pageSlots.wakeChan()
+		wake := p.client.pageSlotWakeChan()
 		waitKind := p.pump(true)
 		if waitKind == pumpWaitPrimary {
 			if !waitingPrimary {
-				p.client.pageSlots.beginPrimaryWait()
+				p.client.beginPrimaryPageWait()
 				waitingPrimary = true
 			}
 		} else if waitingPrimary {
-			p.client.pageSlots.endPrimaryWait()
+			p.client.endPrimaryPageWait()
 			waitingPrimary = false
 		}
 
@@ -383,7 +319,6 @@ func (p *pagePipeline) pump(demandHead bool) pumpWait {
 		}
 		p.nextDispatch++
 		p.dirInFlight++
-		p.wg.Add(1)
 		go p.runWorker(idx, transport, verifier)
 	}
 	return pumpIdle
@@ -391,14 +326,12 @@ func (p *pagePipeline) pump(demandHead bool) pumpWait {
 
 func (p *pagePipeline) runWorker(index uint32, transport PageTransport, verifier ObjectVerifier) {
 	defer p.client.loads.Done()
-	defer p.wg.Done()
 
-	verified, charged, err := p.fetchOne(index, transport, verifier)
+	verified, err := p.fetchOne(index, transport, verifier)
 
 	// Record local completion state before releasing the shared slot so any
 	// consumer woken by pageSlots sees updated dirInFlight, ready, and failure bounds.
 	p.mu.Lock()
-	p.bytesUsed += charged
 	p.dirInFlight--
 	if !p.stopped {
 		p.ready[index] = pipelineOutcome{verified: verified, err: err}
@@ -409,7 +342,7 @@ func (p *pagePipeline) runWorker(index uint32, transport PageTransport, verifier
 	}
 	p.mu.Unlock()
 
-	p.client.pageSlots.release()
+	p.client.releasePageSlot()
 	p.signalNotify()
 }
 
@@ -417,13 +350,14 @@ func (p *pagePipeline) fetchOne(
 	index uint32,
 	transport PageTransport,
 	verifier ObjectVerifier,
-) (VerifiedObject, uint64, error) {
+) (VerifiedObject, error) {
 	generation := p.generation
 	request, err := NewListRequest(p.directory, &generation, index)
 	if err != nil {
-		return VerifiedObject{}, 0, err
+		return VerifiedObject{}, err
 	}
-	return p.client.fetchAndVerifyPage(p.ctx, transport, verifier, request, p.trackInflightBytes)
+	verified, _, err := p.client.fetchAndVerifyPage(p.ctx, transport, verifier, request, false)
+	return verified, err
 }
 
 func (p *pagePipeline) signalNotify() {
@@ -452,13 +386,35 @@ func (p *pagePipeline) stop() {
 	}
 }
 
-func (p *pagePipeline) stopAndWait() uint64 {
-	p.stop()
-	p.wg.Wait()
-	p.mu.Lock()
-	total := p.bytesUsed
-	p.mu.Unlock()
-	return total
+func (c *Client) acquireDirectPageSlot() {
+	c.mu.Lock()
+	c.pageSlots.acquireDirect()
+	c.mu.Unlock()
+}
+
+func (c *Client) releasePageSlot() {
+	c.mu.Lock()
+	c.pageSlots.release()
+	c.mu.Unlock()
+}
+
+func (c *Client) pageSlotWakeChan() <-chan struct{} {
+	c.mu.Lock()
+	ch := c.pageSlots.wakeChan()
+	c.mu.Unlock()
+	return ch
+}
+
+func (c *Client) beginPrimaryPageWait() {
+	c.mu.Lock()
+	c.pageSlots.beginPrimaryWait()
+	c.mu.Unlock()
+}
+
+func (c *Client) endPrimaryPageWait() {
+	c.mu.Lock()
+	c.pageSlots.endPrimaryWait()
+	c.mu.Unlock()
 }
 
 func (c *Client) admitPipelineWorker(isHead bool) (PageTransport, ObjectVerifier, bool, error) {

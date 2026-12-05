@@ -318,8 +318,8 @@ func (c *Client) endCursorFetch(cursor *pageCursor) {
 			c.activeCursorFetches--
 		}
 		delete(c.cursorFetchCancels, cursor)
+		c.pageSlots.release()
 	}
 	c.mu.Unlock()
-	c.pageSlots.release()
 	c.loads.Done()
 }

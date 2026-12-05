@@ -55,92 +55,13 @@ func multiPageSnapshot(
 	return snapshot
 }
 
-func TestLoadDirectoryPipelinesMultiPageDirectoryWithinBoundedWindow(t *testing.T) {
-	instance := shareInstance(t, 120)
-	directory := directoryID(t, 121)
-	snapshot := multiPageSnapshot(t, instance, directory, 122, 8)
-	pages := snapshot.Pages()
-	codec := newMemoryObjectCodec()
-
-	var currentInflight atomic.Int32
-	var peakInflight atomic.Int32
-	firstWaveReady := make(chan struct{})
-	releaseFirstWave := make(chan struct{})
-	var firstWaveCount atomic.Int32
-	var firstWaveOnce sync.Once
-
-	transport := PageTransportFunc(func(ctx context.Context, request ListRequest) ([]byte, error) {
-		n := currentInflight.Add(1)
-		for {
-			prev := peakInflight.Load()
-			if n <= prev || peakInflight.CompareAndSwap(prev, n) {
-				break
-			}
-		}
-		defer currentInflight.Add(-1)
-
-		idx := request.PageIndex()
-		if idx >= 1 && idx <= 3 {
-			if firstWaveCount.Add(1) == 3 {
-				firstWaveOnce.Do(func() { close(firstWaveReady) })
-			}
-			select {
-			case <-releaseFirstWave:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		return codec.LoadPagePayload(ctx, pages[idx])
-	})
-
-	client, err := NewClient(ClientConfig{
-		ShareInstance:      instance,
-		Transport:          transport,
-		Verifier:           codec,
-		MaxConcurrentLoads: 4,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-
-	type result struct {
-		snapshot catalog.DirectorySnapshot
-		err      error
-	}
-	done := make(chan result, 1)
-	go func() {
-		loaded, loadErr := client.LoadDirectory(context.Background(), directory)
-		done <- result{snapshot: loaded, err: loadErr}
-	}()
-
-	select {
-	case <-firstWaveReady:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for 3 concurrent pipelined fetches, peak=%d", peakInflight.Load())
-	}
-	close(releaseFirstWave)
-
-	res := <-done
-	if res.err != nil {
-		t.Fatalf("LoadDirectory failed: %v", res.err)
-	}
-	if peakInflight.Load() != 3 {
-		t.Fatalf("peak concurrent page fetches = %d, want 3", peakInflight.Load())
-	}
-	if len(res.snapshot.Pages()) != 8 || res.snapshot.EntryCount() != 8 {
-		t.Fatalf("loaded snapshot pages=%d entries=%d, want 8/8", len(res.snapshot.Pages()), res.snapshot.EntryCount())
-	}
-	client.mu.Lock()
-	remainingInflightBytes := client.inflightBytes
-	client.mu.Unlock()
-	remainingActivePages := client.pageSlots.activeCount()
-	if remainingInflightBytes != 0 || remainingActivePages != 0 {
-		t.Fatalf("residual accounting inflightBytes=%d activeSlots=%d", remainingInflightBytes, remainingActivePages)
-	}
+func clientPageSlotCounts(c *Client) (active, primaryWaiters int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pageSlots.active, c.pageSlots.primaryWaiters
 }
 
-func TestLoadDirectoryPipelineCancelsSiblingsAndReleasesInflightBytesOnConflict(t *testing.T) {
+func TestCursorPipelineCancelsSiblingsOnPageConflict(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		buildBad1 func(t *testing.T, pages []catalog.CatalogPage) catalog.CatalogPage
@@ -231,12 +152,15 @@ func TestLoadDirectoryPipelineCancelsSiblingsAndReleasesInflightBytesOnConflict(
 			}
 			defer client.Close()
 
-			loadErrCh := make(chan error, 1)
-			go func() {
-				_, loadErr := client.LoadDirectory(context.Background(), directory)
-				loadErrCh <- loadErr
-			}()
+			cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadContinuous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cursor.Close()
 
+			if _, ok, err := cursor.Next(context.Background()); err != nil || !ok {
+				t.Fatalf("page 0 = (%v, %v)", ok, err)
+			}
 			select {
 			case <-siblingsStarted:
 			case <-time.After(2 * time.Second):
@@ -244,26 +168,18 @@ func TestLoadDirectoryPipelineCancelsSiblingsAndReleasesInflightBytesOnConflict(
 			}
 			close(releasePage1)
 
-			select {
-			case err := <-loadErrCh:
-				if !errors.Is(err, ErrPageConflict) {
-					t.Fatalf("LoadDirectory error = %v, want ErrPageConflict", err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("LoadDirectory did not return after conflict")
+			if _, _, err := cursor.Next(context.Background()); !errors.Is(err, ErrPageConflict) {
+				t.Fatalf("cursor.Next(page 1) error = %v, want ErrPageConflict", err)
 			}
 			select {
 			case <-siblingsCancelled:
 			case <-time.After(2 * time.Second):
 				t.Fatalf("cancelled siblings = %d, want 2", cancelledCount.Load())
 			}
-			client.mu.Lock()
-			remainingBytes := client.inflightBytes
-			client.mu.Unlock()
-			remainingActive := client.pageSlots.activeCount()
-			if remainingBytes != 0 || remainingActive != 0 {
-				t.Fatalf("residual accounting inflightBytes=%d activeSlots=%d", remainingBytes, remainingActive)
-			}
+			waitForCondition(t, 2*time.Second, "cancelled siblings to release page slots", func() bool {
+				active, waiters := clientPageSlotCounts(client)
+				return active == 0 && waiters == 0
+			})
 		})
 	}
 }
@@ -651,6 +567,8 @@ func TestPipelineDoesNotDispatchPastFailedPage(t *testing.T) {
 	codec := newMemoryObjectCodec()
 
 	releasePage1 := make(chan struct{})
+	page1Started := make(chan struct{})
+	page3Started := make(chan struct{})
 	page2Failed := make(chan struct{})
 	boom := errors.New("page 2 transport error")
 
@@ -669,11 +587,16 @@ func TestPipelineDoesNotDispatchPastFailedPage(t *testing.T) {
 			case 0:
 				return codec.LoadPagePayload(ctx, pages[0])
 			case 1:
+				close(page1Started)
 				<-releasePage1
 				return codec.LoadPagePayload(ctx, pages[1])
 			case 2:
 				close(page2Failed)
 				return nil, boom
+			case 3:
+				close(page3Started)
+				<-ctx.Done()
+				return nil, ctx.Err()
 			default:
 				<-ctx.Done()
 				return nil, ctx.Err()
@@ -686,26 +609,40 @@ func TestPipelineDoesNotDispatchPastFailedPage(t *testing.T) {
 	}
 	defer client.Close()
 
-	done := make(chan error, 1)
-	go func() {
-		_, loadErr := client.LoadDirectory(context.Background(), directory)
-		done <- loadErr
-	}()
-
-	select {
-	case <-page2Failed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("page 2 did not fail in time")
+	cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadContinuous)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer cursor.Close()
+
+	if got, ok, err := cursor.Next(context.Background()); err != nil || !ok || got.PageIndex() != 0 {
+		t.Fatalf("page 0 = (%d, %v, %v)", got.PageIndex(), ok, err)
+	}
+	for name, ch := range map[string]chan struct{}{
+		"page 1 start": page1Started,
+		"page 2 fail":  page2Failed,
+		"page 3 start": page3Started,
+	} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s", name)
+		}
+	}
+	// Wait until worker 2 records firstFailurePage and releases its slot so the
+	// post-page-1 refill observes free speculative capacity and relies solely on
+	// the failure bound.
+	waitForCondition(t, 2*time.Second, "failed page 2 worker to record failure and release slot", func() bool {
+		active, _ := clientPageSlotCounts(client)
+		return active == 2
+	})
 	close(releasePage1)
 
-	select {
-	case err := <-done:
-		if !errors.Is(err, boom) {
-			t.Fatalf("LoadDirectory error = %v, want %v", err, boom)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("LoadDirectory did not settle")
+	if got, ok, err := cursor.Next(context.Background()); err != nil || !ok || got.PageIndex() != 1 {
+		t.Fatalf("page 1 = (%d, %v, %v)", got.PageIndex(), ok, err)
+	}
+	if _, _, err := cursor.Next(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("page 2 error = %v, want %v", err, boom)
 	}
 
 	mu.Lock()
@@ -780,14 +717,14 @@ func TestPageSlotPoolTwoTierAdmissionAndShutdown(t *testing.T) {
 	// behind pipeline workers and keep pipeline admissions paused until active
 	// drops back below their thresholds.
 	pool.acquireDirect()
-	if got := pool.activeCount(); got != 5 {
-		t.Fatalf("activeCount after 3 speculative + 1 primary + 1 direct = %d, want 5", got)
+	if got := pool.active; got != 5 {
+		t.Fatalf("active after 3 speculative + 1 primary + 1 direct = %d, want 5", got)
 	}
 	if pool.tryAcquireSpeculative() {
-		t.Fatal("speculative slot admitted while activeCount exceeds speculativeCap")
+		t.Fatal("speculative slot admitted while active exceeds speculativeCap")
 	}
 	if pool.tryAcquirePrimary() {
-		t.Fatal("primary slot admitted while activeCount exceeds limit")
+		t.Fatal("primary slot admitted while active exceeds limit")
 	}
 
 	wakeBefore := pool.wakeChan()
@@ -798,25 +735,25 @@ func TestPageSlotPoolTwoTierAdmissionAndShutdown(t *testing.T) {
 		t.Fatal("release did not broadcast wake channel")
 	}
 	if pool.tryAcquireSpeculative() {
-		t.Fatal("speculative slot admitted at activeCount=4")
+		t.Fatal("speculative slot admitted at active=4")
 	}
 	if pool.tryAcquirePrimary() {
-		t.Fatal("primary slot admitted at activeCount=4")
+		t.Fatal("primary slot admitted at active=4")
 	}
 
 	pool.release()
 	pool.release()
-	if got := pool.activeCount(); got != 2 {
-		t.Fatalf("activeCount after 3 releases = %d, want 2", got)
+	if got := pool.active; got != 2 {
+		t.Fatalf("active after 3 releases = %d, want 2", got)
 	}
 	// While a primary waiter is queued, speculative lookahead must yield even
-	// though activeCount is below speculativeCap.
+	// though active is below speculativeCap.
 	pool.beginPrimaryWait()
 	if pool.tryAcquireSpeculative() {
 		t.Fatal("speculative slot admitted while a primary waiter is queued")
 	}
 	if !pool.tryAcquirePrimary() {
-		t.Fatal("primary slot denied while activeCount=2 < limit=4")
+		t.Fatal("primary slot denied while active=2 < limit=4")
 	}
 	pool.release()
 	wakeAfterPrimary := pool.wakeChan()
@@ -832,8 +769,8 @@ func TestPageSlotPoolTwoTierAdmissionAndShutdown(t *testing.T) {
 
 	pool.close()
 	pool.close()
-	if got := pool.activeCount(); got != 0 || pool.primaryWaiterCount() != 0 {
-		t.Fatalf("state after close = active:%d primaryWaiters:%d, want 0/0", got, pool.primaryWaiterCount())
+	if pool.active != 0 || pool.primaryWaiters != 0 {
+		t.Fatalf("state after close = active:%d primaryWaiters:%d, want 0/0", pool.active, pool.primaryWaiters)
 	}
 	if pool.tryAcquireSpeculative() {
 		t.Fatal("closed pool admitted speculative slot")
@@ -842,7 +779,7 @@ func TestPageSlotPoolTwoTierAdmissionAndShutdown(t *testing.T) {
 		t.Fatal("closed pool admitted primary slot")
 	}
 	pool.acquireDirect()
-	if got := pool.activeCount(); got != 0 {
+	if got := pool.active; got != 0 {
 		t.Fatalf("closed pool admitted direct slot: active=%d", got)
 	}
 	select {
@@ -852,31 +789,33 @@ func TestPageSlotPoolTwoTierAdmissionAndShutdown(t *testing.T) {
 	}
 }
 
-func TestTwoPageDirectorySkipsLoadPipelineButKeepsCursorLookahead(t *testing.T) {
+func TestLoadDirectoryFetchesSeriallyWhileContinuousCursorPipelines(t *testing.T) {
 	instance := shareInstance(t, 200)
 	directory := directoryID(t, 201)
-	want := twoPageSnapshot(t, instance, directory, 202, "alpha.txt", "beta.txt")
-	pages := want.Pages()
 	codec := newMemoryObjectCodec()
 
-	t.Run("LoadDirectory fetches page 1 serially without allocating a pipeline", func(t *testing.T) {
+	t.Run("LoadDirectory fetches multi-page directory serially without allocating a pipeline", func(t *testing.T) {
+		want := multiPageSnapshot(t, instance, directory, 202, 6)
+		pages := want.Pages()
 		var client *Client
-		var page1Pipelines int
-		var page1ActiveSlots int
-		var page1Observed atomic.Bool
+		var currentInflight, peakInflight, maxPipelines, maxActiveSlots, observedPages atomic.Int32
 
 		var err error
 		client, err = NewClient(ClientConfig{
 			ShareInstance:      instance,
 			MaxConcurrentLoads: 4,
 			Transport: PageTransportFunc(func(ctx context.Context, request ListRequest) ([]byte, error) {
-				if request.PageIndex() == 1 {
-					client.mu.Lock()
-					page1Pipelines = len(client.pipelineCancels)
-					client.mu.Unlock()
-					page1ActiveSlots = client.pageSlots.activeCount()
-					page1Observed.Store(true)
-				}
+				n := currentInflight.Add(1)
+				recordAtomicPeak(&peakInflight, n)
+				defer currentInflight.Add(-1)
+
+				client.mu.Lock()
+				pipelines := int32(len(client.pipelineCancels))
+				active := int32(client.pageSlots.active)
+				client.mu.Unlock()
+				recordAtomicPeak(&maxPipelines, pipelines)
+				recordAtomicPeak(&maxActiveSlots, active)
+				observedPages.Add(1)
 				return codec.LoadPagePayload(ctx, pages[request.PageIndex()])
 			}),
 			Verifier: codec,
@@ -894,25 +833,25 @@ func TestTwoPageDirectorySkipsLoadPipelineButKeepsCursorLookahead(t *testing.T) 
 			t.Fatalf("loaded snapshot mismatch: got %d pages/%d entries, want %d/%d",
 				len(got.Pages()), got.EntryCount(), len(want.Pages()), want.EntryCount())
 		}
-		if !page1Observed.Load() {
-			t.Fatal("page 1 fetch was not observed")
+		if observedPages.Load() != 6 || peakInflight.Load() != 1 {
+			t.Fatalf("observedPages=%d peakInflight=%d, want 6/1", observedPages.Load(), peakInflight.Load())
 		}
-		if page1Pipelines != 0 {
-			t.Fatalf("active load pipelines during 2-page fetch = %d, want 0", page1Pipelines)
-		}
-		if page1ActiveSlots != 1 {
-			t.Fatalf("active page slots during 2-page fetch = %d, want 1", page1ActiveSlots)
+		if maxPipelines.Load() != 0 || maxActiveSlots.Load() != 1 {
+			t.Fatalf("maxPipelines=%d maxActiveSlots=%d, want 0/1", maxPipelines.Load(), maxActiveSlots.Load())
 		}
 		client.mu.Lock()
 		remainingInflight := client.inflightBytes
 		client.mu.Unlock()
-		if remainingInflight != 0 || client.pageSlots.activeCount() != 0 {
-			t.Fatalf("residual accounting inflightBytes=%d activeSlots=%d",
-				remainingInflight, client.pageSlots.activeCount())
+		remainingActive, remainingWaiters := clientPageSlotCounts(client)
+		if remainingInflight != 0 || remainingActive != 0 || remainingWaiters != 0 {
+			t.Fatalf("residual accounting inflightBytes=%d activeSlots=%d primaryWaiters=%d",
+				remainingInflight, remainingActive, remainingWaiters)
 		}
 	})
 
 	t.Run("OpenDirectoryPages(PageReadContinuous) still pipelines page 1 while caller processes page 0", func(t *testing.T) {
+		want := twoPageSnapshot(t, instance, directory, 203, "alpha.txt", "beta.txt")
+		pages := want.Pages()
 		page1Started := make(chan struct{})
 		releasePage1 := make(chan struct{})
 
@@ -1057,7 +996,7 @@ func TestPageCursorCloseIsNonBlockingWhilePipelineDrains(t *testing.T) {
 
 	release()
 	client.Close()
-	if active := client.pageSlots.activeCount(); active != 0 {
-		t.Fatalf("residual activeSlots after Client.Close() = %d, want 0", active)
+	if active, waiters := clientPageSlotCounts(client); active != 0 || waiters != 0 {
+		t.Fatalf("residual slot state after Client.Close() active=%d primaryWaiters=%d, want 0/0", active, waiters)
 	}
 }

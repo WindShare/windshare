@@ -27,8 +27,8 @@ func (c *Client) Stop() {
 	for _, cancel := range c.pipelineCancels {
 		pipelineCancels = append(pipelineCancels, cancel)
 	}
-	c.mu.Unlock()
 	c.pageSlots.wakeAll()
+	c.mu.Unlock()
 	for _, call := range calls {
 		call.cancel()
 	}

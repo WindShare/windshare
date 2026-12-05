@@ -125,7 +125,8 @@ func TestConcurrentContinuousCursorsStayBoundedWithoutBudgetFailure(t *testing.T
 	// Four cursors hold the 4 active pipeline slots (or wait on their own in-flight
 	// workers); at least 4 remaining cursors must wait cleanly as primary waiters.
 	waitForCondition(t, 2*time.Second, "concurrent continuous cursors to queue as primary waiters", func() bool {
-		return client.pageSlots.primaryWaiterCount() >= cursorCount-maxConcurrent
+		_, waiters := clientPageSlotCounts(client)
+		return waiters >= cursorCount-maxConcurrent
 	})
 	if peak := peakPageInflight.Load(); peak != maxConcurrent {
 		t.Fatalf("peak concurrent pipeline fetches while gated = %d, want %d", peak, maxConcurrent)
@@ -140,7 +141,7 @@ func TestConcurrentContinuousCursorsStayBoundedWithoutBudgetFailure(t *testing.T
 	if peak := peakPageInflight.Load(); peak != maxConcurrent {
 		t.Fatalf("overall peak concurrent pipeline fetches = %d, want %d", peak, maxConcurrent)
 	}
-	if active, waiters := client.pageSlots.activeCount(), client.pageSlots.primaryWaiterCount(); active != 0 || waiters != 0 {
+	if active, waiters := clientPageSlotCounts(client); active != 0 || waiters != 0 {
 		t.Fatalf("residual pool state active=%d primaryWaiters=%d, want 0/0", active, waiters)
 	}
 }
@@ -255,7 +256,8 @@ func TestPrimaryPipelineWaitersNotStarvedAtMaxConcurrentTwo(t *testing.T) {
 		bPage1Done <- nil
 	}()
 	waitForCondition(t, 2*time.Second, "dirB to register as primary waiter", func() bool {
-		return client.pageSlots.primaryWaiterCount() == 1
+		_, waiters := clientPageSlotCounts(client)
+		return waiters == 1
 	})
 
 	// Free one slot from dirA and immediately trigger dirA's opportunistic refill.
@@ -289,7 +291,7 @@ func TestPrimaryPipelineWaitersNotStarvedAtMaxConcurrentTwo(t *testing.T) {
 	if peak := peakPipelineInflight.Load(); peak > 2 {
 		t.Fatalf("peak pipeline inflight at MaxConcurrentLoads=2 = %d, want <= 2", peak)
 	}
-	if active, waiters := client.pageSlots.activeCount(), client.pageSlots.primaryWaiterCount(); active != 0 || waiters != 0 {
+	if active, waiters := clientPageSlotCounts(client); active != 0 || waiters != 0 {
 		t.Fatalf("residual pool state active=%d primaryWaiters=%d, want 0/0", active, waiters)
 	}
 }
@@ -404,7 +406,8 @@ func TestStalledContinuousCursorCloseBoundsStrandedPipelineWorkers(t *testing.T)
 			done <- nextErr
 		}()
 		waitForCondition(t, 2*time.Second, "stalled iteration to wait for primary slot", func() bool {
-			return client.pageSlots.primaryWaiterCount() == 1
+			_, waiters := clientPageSlotCounts(client)
+			return waiters == 1
 		})
 		iterCancel()
 		if err := <-done; !errors.Is(err, context.Canceled) {
@@ -418,7 +421,7 @@ func TestStalledContinuousCursorCloseBoundsStrandedPipelineWorkers(t *testing.T)
 	if got := launchedPageWorkers.Load(); got != maxConcurrent {
 		t.Fatalf("stranded pipeline workers across %d stalled iterations = %d, want %d", iterations, got, maxConcurrent)
 	}
-	if waiters := client.pageSlots.primaryWaiterCount(); waiters != 0 {
+	if _, waiters := clientPageSlotCounts(client); waiters != 0 {
 		t.Fatalf("residual primaryWaiters = %d, want 0", waiters)
 	}
 
@@ -438,7 +441,7 @@ func TestStalledContinuousCursorCloseBoundsStrandedPipelineWorkers(t *testing.T)
 
 	release()
 	client.Close()
-	if active, waiters := client.pageSlots.activeCount(), client.pageSlots.primaryWaiterCount(); active != 0 || waiters != 0 {
+	if active, waiters := clientPageSlotCounts(client); active != 0 || waiters != 0 {
 		t.Fatalf("residual pool state after Client.Close() active=%d primaryWaiters=%d, want 0/0", active, waiters)
 	}
 }
@@ -555,13 +558,14 @@ func TestCancelledPrimaryWaiterResumesSpeculativeLookahead(t *testing.T) {
 		cDone <- nextErr
 	}()
 	waitForCondition(t, 2*time.Second, "dirC to wait as primary", func() bool {
-		return client.pageSlots.primaryWaiterCount() == 1
+		_, waiters := clientPageSlotCounts(client)
+		return waiters == 1
 	})
 	cancelC()
 	if err := <-cDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("dirC cancelled Next = %v, want context.Canceled", err)
 	}
-	if waiters := client.pageSlots.primaryWaiterCount(); waiters != 0 {
+	if _, waiters := clientPageSlotCounts(client); waiters != 0 {
 		t.Fatalf("primaryWaiters after cancel = %d, want 0", waiters)
 	}
 
@@ -569,7 +573,8 @@ func TestCancelledPrimaryWaiterResumesSpeculativeLookahead(t *testing.T) {
 	// Wait until both released workers drop active slots below speculativeLimit=3
 	// before popping page 1 so the refill check observes the freed capacity.
 	waitForCondition(t, 2*time.Second, "dirA pages 1 and 2 to release slots", func() bool {
-		return client.pageSlots.activeCount() == 2
+		active, _ := clientPageSlotCounts(client)
+		return active == 2
 	})
 	if got, ok, err := cursorA.Next(context.Background()); err != nil || !ok || got.PageIndex() != 1 {
 		t.Fatalf("dirA page 1 = (%d, %v, %v)", got.PageIndex(), ok, err)
@@ -589,7 +594,7 @@ func TestCancelledPrimaryWaiterResumesSpeculativeLookahead(t *testing.T) {
 			t.Fatalf("dirA page %d = (%d, %v, %v)", want, got.PageIndex(), ok, err)
 		}
 	}
-	if active, waiters := client.pageSlots.activeCount(), client.pageSlots.primaryWaiterCount(); active != 0 || waiters != 0 {
+	if active, waiters := clientPageSlotCounts(client); active != 0 || waiters != 0 {
 		t.Fatalf("residual pool state active=%d primaryWaiters=%d, want 0/0", active, waiters)
 	}
 }
