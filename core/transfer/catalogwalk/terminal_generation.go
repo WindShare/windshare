@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/windshare/windshare/core/catalog"
 )
@@ -101,18 +102,44 @@ func (meter *Meter) consume(page catalog.CatalogPage) BudgetLimit {
 	}
 }
 
+// PageRetentionState describes the cumulative generation footprint offered to
+// a WalkRequest.RetainPages predicate before buffering a validated page.
+type PageRetentionState struct {
+	Pages    uint32
+	Bytes    uint64
+	Terminal bool
+}
+
+// WalkRequest configures one forward-only authenticated generation walk.
+// RetainPages is optional: leaving it nil disables in-memory page buffering.
+// When provided, returning false immediately releases any buffered pages and
+// continues streaming validation in O(1) page memory without failing the walk.
+type WalkRequest struct {
+	Cursor            catalog.DirectoryPageCursor
+	ExpectedShare     catalog.ShareInstance
+	ExpectedDirectory catalog.DirectoryID
+	Meter             *Meter
+	RetainPages       func(PageRetentionState) bool
+	Visit             func(catalog.Entry) error
+}
+
 // TerminalGeneration is usable proof only when Validated is true. Source
 // exclusions do not invalidate the authenticated catalog or its terminal page.
 type TerminalGeneration struct {
 	Directory   catalog.CommittedDirectory
 	commitments *terminalGenerationCommitments
-	singlePage  *catalog.CatalogPage
+	pages       *terminalGenerationPages
 	Validated   bool
 	Exhausted   BudgetLimit
 }
 
 type terminalGenerationCommitments struct {
 	values []catalog.PageCommitment
+}
+
+type terminalGenerationPages struct {
+	values []catalog.CatalogPage
+	bytes  uint64
 }
 
 // PageCommitments returns the authenticated chain needed to replay the same
@@ -124,69 +151,126 @@ func (generation TerminalGeneration) PageCommitments() []catalog.PageCommitment 
 	return append([]catalog.PageCommitment(nil), generation.commitments.values...)
 }
 
-// SinglePage returns the already-authenticated page when the terminal
-// generation consists of a single page, allowing callers to replay entries in
-// memory without reopening a network cursor.
-func (generation TerminalGeneration) SinglePage() (catalog.CatalogPage, bool) {
-	if !generation.Validated || generation.singlePage == nil {
-		return catalog.CatalogPage{}, false
+// RetainedPages returns the already-authenticated pages when the caller's
+// retention predicate accepted the entire terminal generation, allowing callers
+// to replay entries in memory without reopening a network cursor.
+func (generation TerminalGeneration) RetainedPages() ([]catalog.CatalogPage, bool) {
+	if !generation.Validated || generation.pages == nil || len(generation.pages.values) == 0 {
+		return nil, false
 	}
-	return *generation.singlePage, true
+	return append([]catalog.CatalogPage(nil), generation.pages.values...), true
+}
+
+// RetainedPageBytes reports the total estimated metadata bytes of RetainedPages.
+func (generation TerminalGeneration) RetainedPageBytes() uint64 {
+	if !generation.Validated || generation.pages == nil {
+		return 0
+	}
+	return generation.pages.bytes
 }
 
 // ReadTerminalGeneration validates one forward-only generation against its
-// expected authenticated scope. visit must only update disposable, bounded
-// reducer state: entries remain provisional until this function returns a
-// complete generation.
+// expected authenticated scope. request.Visit must only update disposable,
+// bounded reducer state: entries remain provisional until this function returns
+// a complete generation. Optional page retention via request.RetainPages is
+// orthogonal to request.Meter.
 func ReadTerminalGeneration(
 	ctx context.Context,
-	cursor catalog.DirectoryPageCursor,
-	expectedShare catalog.ShareInstance,
-	expectedDirectory catalog.DirectoryID,
-	meter *Meter,
-	visit func(catalog.Entry) error,
+	request WalkRequest,
 ) (result TerminalGeneration, resultErr error) {
-	if ctx == nil || cursor == nil || expectedShare.IsZero() || expectedDirectory.IsZero() ||
-		meter == nil || visit == nil {
+	if ctx == nil || request.Cursor == nil || request.ExpectedShare.IsZero() ||
+		request.ExpectedDirectory.IsZero() || request.Meter == nil || request.Visit == nil {
 		return TerminalGeneration{}, ErrInvalidTerminalGenerationWalk
 	}
 	defer func() {
-		resultErr = terminalCursorCloseError(resultErr, cursor.Close())
+		resultErr = terminalCursorCloseError(resultErr, request.Cursor.Close())
 	}()
 
 	var validator catalog.DirectoryGenerationValidator
 	commitments := make([]catalog.PageCommitment, 0, 1)
-	var firstPage catalog.CatalogPage
-	hasFirstPage := false
+	retained := newRetainedPageBuffer(request.RetainPages)
 	for {
-		page, ok, err := cursor.Next(ctx)
+		page, ok, err := request.Cursor.Next(ctx)
 		if err != nil {
 			return TerminalGeneration{}, err
 		}
 		if !ok {
 			return finishTerminalGeneration(
-				&validator, expectedShare, expectedDirectory, commitments, firstPage, hasFirstPage,
+				&validator, request.ExpectedShare, request.ExpectedDirectory, commitments, &retained,
 			)
 		}
-		if err := acceptTerminalPage(&validator, page, expectedShare, expectedDirectory); err != nil {
+		if err := acceptTerminalPage(
+			&validator, page, request.ExpectedShare, request.ExpectedDirectory,
+		); err != nil {
 			return TerminalGeneration{}, err
 		}
-		if limit := meter.consume(page); limit != BudgetWithinLimits {
+		if limit := request.Meter.consume(page); limit != BudgetWithinLimits {
 			return TerminalGeneration{Exhausted: limit}, nil
 		}
-		if len(commitments) == 0 {
-			firstPage = page
-			hasFirstPage = true
-		} else if hasFirstPage {
-			// Release page 0 immediately on multi-page directories so streaming
-			// walks stay O(1) pages in memory.
-			firstPage = catalog.CatalogPage{}
-			hasFirstPage = false
-		}
+		retained.record(page)
 		commitments = append(commitments, page.Commitment())
-		if err := visitTerminalPageEntries(ctx, page, visit); err != nil {
+		if err := visitTerminalPageEntries(ctx, page, request.Visit); err != nil {
 			return TerminalGeneration{}, err
 		}
+	}
+}
+
+type retainedPageBuffer struct {
+	retain  func(PageRetentionState) bool
+	bytes   uint64
+	pages   []catalog.CatalogPage
+	dropped bool
+}
+
+func newRetainedPageBuffer(retain func(PageRetentionState) bool) retainedPageBuffer {
+	return retainedPageBuffer{
+		retain:  retain,
+		dropped: retain == nil,
+	}
+}
+
+func (buffer *retainedPageBuffer) record(page catalog.CatalogPage) {
+	if buffer.dropped {
+		return
+	}
+	pageBytes := page.EstimatedMemoryBytes()
+	if pageBytes == 0 || pageBytes > ^uint64(0)-buffer.bytes {
+		buffer.drop()
+		return
+	}
+	nextBytes := buffer.bytes + pageBytes
+	state := PageRetentionState{
+		Pages:    uint32(len(buffer.pages) + 1),
+		Bytes:    nextBytes,
+		Terminal: page.Terminal(),
+	}
+	if !buffer.retain(state) {
+		buffer.drop()
+		return
+	}
+	buffer.pages = append(buffer.pages, page)
+	buffer.bytes = nextBytes
+}
+
+func (buffer *retainedPageBuffer) drop() {
+	buffer.dropped = true
+	buffer.pages = nil
+	buffer.bytes = 0
+}
+
+func (buffer *retainedPageBuffer) finish(pageCount int) *terminalGenerationPages {
+	if buffer.dropped || len(buffer.pages) == 0 || len(buffer.pages) != pageCount {
+		return nil
+	}
+	// Transfer ownership from the walk-local buffer without an extra slice copy;
+	// RetainedPages still returns a defensive clone to callers.
+	pages := slices.Clip(buffer.pages)
+	bytes := buffer.bytes
+	buffer.pages = nil
+	buffer.bytes = 0
+	return &terminalGenerationPages{
+		values: pages,
+		bytes:  bytes,
 	}
 }
 
@@ -205,8 +289,7 @@ func finishTerminalGeneration(
 	expectedShare catalog.ShareInstance,
 	expectedDirectory catalog.DirectoryID,
 	commitments []catalog.PageCommitment,
-	firstPage catalog.CatalogPage,
-	hasFirstPage bool,
+	retained *retainedPageBuffer,
 ) (TerminalGeneration, error) {
 	committed, err := validator.Finish()
 	if err != nil {
@@ -215,18 +298,13 @@ func finishTerminalGeneration(
 	if committed.ShareInstance() != expectedShare || committed.DirectoryID() != expectedDirectory {
 		return TerminalGeneration{}, ErrTerminalGenerationIntegrity
 	}
-	var singlePage *catalog.CatalogPage
-	if hasFirstPage && len(commitments) == 1 {
-		pageCopy := firstPage
-		singlePage = &pageCopy
-	}
 	return TerminalGeneration{
 		Directory: committed,
 		commitments: &terminalGenerationCommitments{
-			values: append([]catalog.PageCommitment(nil), commitments...),
+			values: slices.Clip(commitments),
 		},
-		singlePage: singlePage,
-		Validated:  true,
+		pages:     retained.finish(len(commitments)),
+		Validated: true,
 	}, nil
 }
 

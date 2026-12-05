@@ -434,7 +434,8 @@ func TestTransferJobQueueBackpressuresGenerationReplay(t *testing.T) {
 	rules, _ := NewSelectionRules(true, nil)
 	job, err := newTestTransferJob(t, testTransferJobConfig{
 		ShareInstance: share, SyntheticRoot: root, Rules: rules,
-		FileQueueCapacity: 1, Catalog: source, Revisions: revisions, Blocks: blocks, Materializer: newJobOutput(share),
+		FileQueueCapacity: 1, MultiPageReplayCacheBytes: new(uint64(0)),
+		Catalog: source, Revisions: revisions, Blocks: blocks, Materializer: newJobOutput(share),
 	})
 	if err != nil {
 		t.Fatal(err)

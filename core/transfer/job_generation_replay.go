@@ -8,21 +8,58 @@ import (
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 )
 
-// replayGeneration turns terminal catalog evidence into bounded work. Single-page
-// generations replay directly from the already-authenticated page without extra
-// network round-trips; multi-page generations reopen a streaming cursor and verify
-// each page commitment so large directories remain O(1) pages in memory.
+func (discovery *incrementalDirectoryDiscovery) needsFileReplay() bool {
+	return discovery.request.mode != incrementalDiscoveryOpaqueProbe &&
+		discovery.selection.files != 0
+}
+
+func (discovery *incrementalDirectoryDiscovery) needsDirectoryReplay() bool {
+	if !discovery.descendantDiscoveryPending {
+		return false
+	}
+	if discovery.request.mode == incrementalDiscoveryOpaqueProbe {
+		return !discovery.run.allOpaqueSelectionTargetsMatched()
+	}
+	return true
+}
+
+func (discovery *incrementalDirectoryDiscovery) needsReplay() bool {
+	return discovery.needsFileReplay() || discovery.needsDirectoryReplay()
+}
+
+// replayGeneration turns terminal catalog evidence into bounded work.
+// Single-page generations and multi-page generations that fit within the shared
+// active-stack budget replay directly from already-authenticated pages without
+// extra network round-trips; oversized multi-page generations reopen a streaming
+// cursor and verify each page commitment so large directories stay O(1) pages
+// in memory. Empty phases proven absent during the terminal walk are skipped in
+// both paths.
 func (discovery *incrementalDirectoryDiscovery) replayGeneration(
 	ctx context.Context,
 	admission DirectoryAdmission,
 	materialization MaterializedDirectoryClaim,
 ) (bool, error) {
+	defer discovery.releaseRetainedPages()
+	if err := context.Cause(ctx); err != nil {
+		return false, fault.FromCancellation(ctx, err)
+	}
 	if discovery.request.mode == incrementalDiscoveryOpaqueProbe {
 		return discovery.replayOpaqueSelectionProbe(ctx)
 	}
 	selectedSubtree := discovery.request.selected || discovery.selection.files != 0
-	for _, phase := range [...]generationReplayPhase{replayGenerationFiles, replayGenerationDirectories} {
-		phaseSelected, err := discovery.replayGenerationPhase(ctx, admission, materialization, phase)
+	if discovery.needsFileReplay() {
+		phaseSelected, err := discovery.replayGenerationPhase(
+			ctx, admission, materialization, replayGenerationFiles,
+		)
+		if err != nil {
+			return false, err
+		}
+		selectedSubtree = selectedSubtree || phaseSelected
+	}
+	if discovery.needsDirectoryReplay() {
+		phaseSelected, err := discovery.replayGenerationPhase(
+			ctx, admission, materialization, replayGenerationDirectories,
+		)
 		if err != nil {
 			return false, err
 		}
@@ -35,7 +72,7 @@ func (discovery *incrementalDirectoryDiscovery) replayOpaqueSelectionProbe(
 	ctx context.Context,
 ) (bool, error) {
 	selectedSubtree := discovery.opaqueSelectionFound
-	if !discovery.run.allOpaqueSelectionTargetsMatched() {
+	if discovery.needsDirectoryReplay() {
 		phaseSelected, err := discovery.replayGenerationPhase(
 			ctx, DirectoryAdmission{}, MaterializedDirectoryClaim{}, replayGenerationDirectories,
 		)
@@ -73,11 +110,8 @@ func (discovery *incrementalDirectoryDiscovery) replayGenerationPhase(
 	materialization MaterializedDirectoryClaim,
 	phase generationReplayPhase,
 ) (selected bool, resultErr error) {
-	if discovery.hasSinglePage {
-		if err := context.Cause(ctx); err != nil {
-			return false, fault.FromCancellation(ctx, err)
-		}
-		return discovery.replayPage(ctx, discovery.singlePage, admission, materialization, phase)
+	if len(discovery.retainedPages) != 0 {
+		return discovery.replayRetainedPages(ctx, admission, materialization, phase)
 	}
 	cursor, rawOpenErr := discovery.run.job.catalog.OpenDirectoryPages(ctx, discovery.request.directory)
 	err := normalizeCatalogBoundary(ctx, rawOpenErr)
@@ -117,6 +151,127 @@ func (discovery *incrementalDirectoryDiscovery) replayGenerationPhase(
 		}
 	}
 	return selectedSubtree, nil
+}
+
+type retainedChildDirectory struct {
+	directory catalog.DirectoryID
+	name      string
+	modified  catalog.ModifiedTime
+}
+
+func retainedChildDirectoryMemoryBytes(child retainedChildDirectory) uint64 {
+	return uint64(catalog.CatalogEntryMemoryOverhead + catalog.CatalogNameMemoryOverhead + len(child.name))
+}
+
+// joinValidatedChildPath joins an already-canonical parent path with a catalog
+// entry name that already passed appendOutputPath during acceptEntry, avoiding
+// redundant full-path splitting and Unicode NFC passes on retained pages.
+func joinValidatedChildPath(parent, name string) string {
+	if parent == "" {
+		return name
+	}
+	return parent + "/" + name
+}
+
+func (discovery *incrementalDirectoryDiscovery) replayRetainedPages(
+	ctx context.Context,
+	admission DirectoryAdmission,
+	materialization MaterializedDirectoryClaim,
+	phase generationReplayPhase,
+) (bool, error) {
+	if phase == replayGenerationDirectories && len(discovery.retainedPages) > 1 {
+		return discovery.replayRetainedDirectories(ctx, admission, materialization)
+	}
+	selectedSubtree := false
+	// Free each page as soon as its final replay pass finishes so later work
+	// does not retain already-consumed pages on the active stack.
+	releaseAfterPage := phase == replayGenerationDirectories || !discovery.needsDirectoryReplay()
+	for index := range discovery.retainedPages {
+		if err := context.Cause(ctx); err != nil {
+			return false, fault.FromCancellation(ctx, err)
+		}
+		page := discovery.retainedPages[index]
+		pageSelected, err := discovery.replayPage(ctx, page, admission, materialization, phase)
+		if err != nil {
+			return false, err
+		}
+		if releaseAfterPage {
+			discovery.releaseRetainedPage(index)
+		}
+		selectedSubtree = selectedSubtree || pageSelected
+		if discovery.request.mode == incrementalDiscoveryOpaqueProbe &&
+			discovery.run.allOpaqueSelectionTargetsMatched() {
+			return selectedSubtree, nil
+		}
+	}
+	return selectedSubtree, nil
+}
+
+func (discovery *incrementalDirectoryDiscovery) replayRetainedDirectories(
+	ctx context.Context,
+	admission DirectoryAdmission,
+	materialization MaterializedDirectoryClaim,
+) (bool, error) {
+	defer discovery.releaseRetainedPages()
+	// Phase 2 only consumes discoverable subdirectories. Compacting them out of
+	// multi-page snapshots releases all dead file entries, unselected directories,
+	// and page overhead back to descendants before recursing into the first child.
+	pending, retainedBytes := discovery.compactRetainedDirectories()
+	discovery.replaceRetainedPagesWithCompactedBytes(retainedBytes)
+	if len(pending) == 0 {
+		return false, nil
+	}
+	selectedSubtree := false
+	for len(pending) != 0 {
+		if err := context.Cause(ctx); err != nil {
+			return false, fault.FromCancellation(ctx, err)
+		}
+		child := pending[0]
+		pending[0] = retainedChildDirectory{}
+		pending = pending[1:]
+		if len(pending) == 0 {
+			pending = nil
+		}
+		discovery.releaseDebitedReplayCacheBytes(retainedChildDirectoryMemoryBytes(child))
+
+		path := joinValidatedChildPath(discovery.request.path, child.name)
+		childSelected, err := discovery.dispatchChildDirectory(ctx, child, path, admission, materialization)
+		if err != nil {
+			return false, err
+		}
+		selectedSubtree = selectedSubtree || childSelected
+		if discovery.request.mode == incrementalDiscoveryOpaqueProbe &&
+			discovery.run.allOpaqueSelectionTargetsMatched() {
+			return selectedSubtree, nil
+		}
+	}
+	return selectedSubtree, nil
+}
+
+func (discovery *incrementalDirectoryDiscovery) compactRetainedDirectories() ([]retainedChildDirectory, uint64) {
+	var children []retainedChildDirectory
+	var retainedBytes uint64
+	for _, page := range discovery.retainedPages {
+		for entryIndex := 0; entryIndex < page.EntryCount(); entryIndex++ {
+			entry, _ := page.Entry(uint32(entryIndex))
+			directory, isDirectory := entry.DirectoryID()
+			if !isDirectory {
+				continue
+			}
+			path := joinValidatedChildPath(discovery.request.path, entry.Name())
+			if !discovery.planChildDirectory(directory, path).needsDiscovery() {
+				continue
+			}
+			child := retainedChildDirectory{
+				directory: directory,
+				name:      entry.Name(),
+				modified:  entry.ModifiedTime(),
+			}
+			children = append(children, child)
+			retainedBytes += retainedChildDirectoryMemoryBytes(child)
+		}
+	}
+	return children, retainedBytes
 }
 
 func (discovery *incrementalDirectoryDiscovery) matchesReplayPage(
@@ -173,13 +328,13 @@ func (discovery *incrementalDirectoryDiscovery) replayEntry(
 	materialization MaterializedDirectoryClaim,
 	phase generationReplayPhase,
 ) (bool, error) {
-	path, err := appendOutputPath(discovery.request.path, entry.Name())
-	if err != nil {
-		return false, catalogIntegrityFailure(ErrCatalogIdentity)
-	}
 	if file, isFile := entry.FileID(); isFile {
 		if phase != replayGenerationFiles {
 			return false, nil
+		}
+		path, err := appendOutputPath(discovery.request.path, entry.Name())
+		if err != nil {
+			return false, catalogIntegrityFailure(ErrCatalogIdentity)
 		}
 		if !discovery.run.job.rules.FileSelectedAt(file, path, discovery.request.selected) {
 			return false, nil
@@ -193,42 +348,120 @@ func (discovery *incrementalDirectoryDiscovery) replayEntry(
 	if phase != replayGenerationDirectories {
 		return false, nil
 	}
+	path, err := appendOutputPath(discovery.request.path, entry.Name())
+	if err != nil {
+		return false, catalogIntegrityFailure(ErrCatalogIdentity)
+	}
+	return discovery.dispatchChildDirectory(
+		ctx,
+		retainedChildDirectory{
+			directory: directory,
+			name:      entry.Name(),
+			modified:  entry.ModifiedTime(),
+		},
+		path,
+		admission,
+		materialization,
+	)
+}
+
+type childDirectoryDiscoveryKind uint8
+
+const (
+	childDirectorySkip childDirectoryDiscoveryKind = iota
+	childDirectoryStandard
+	childDirectoryOpaqueBranch
+	childDirectoryOpaqueProbe
+	childDirectoryOpaqueMaterialization
+)
+
+// childDirectoryDiscoveryPlan is the single decision shared by terminal-walk
+// summarization, Phase 2 compaction, and directory replay dispatch so skipping
+// and executing descendant discovery cannot drift apart.
+type childDirectoryDiscoveryPlan struct {
+	kind             childDirectoryDiscoveryKind
+	selected         bool
+	expectedEvidence opaqueSelectionEvidence
+}
+
+func (plan childDirectoryDiscoveryPlan) needsDiscovery() bool {
+	return plan.kind != childDirectorySkip
+}
+
+func (discovery *incrementalDirectoryDiscovery) planChildDirectory(
+	directory catalog.DirectoryID,
+	path string,
+) childDirectoryDiscoveryPlan {
 	selected := discovery.run.job.rules.DirectorySelectedAt(
 		directory, path, discovery.request.selected,
 	)
-	if !discovery.run.job.rules.ShouldDiscoverDirectoryAt(directory, path, selected) {
-		return false, nil
-	}
-	request := incrementalDirectoryRequest{
-		directory: directory, path: path, modified: entry.ModifiedTime(),
-		selected: selected, parentAdmission: admission,
-		parentMaterialization: materialization,
-	}
 	switch discovery.request.mode {
 	case incrementalDiscoveryOpaqueProbe:
 		if selected {
-			return true, nil
+			// Directly selected directories are already recorded via
+			// opaqueSelectionFound and never descend during probe mode.
+			return childDirectoryDiscoveryPlan{selected: true}
 		}
-		request.mode = incrementalDiscoveryOpaqueProbe
-		request.parentAdmission = DirectoryAdmission{}
-		return discovery.run.discoverIncrementalDirectory(ctx, discovery.queue, request)
+		return childDirectoryDiscoveryPlan{kind: childDirectoryOpaqueProbe}
 	case incrementalDiscoveryOpaqueMaterialization:
 		if selected {
-			request.mode = incrementalDiscoveryStandard
-			return discovery.run.discoverIncrementalDirectory(ctx, discovery.queue, request)
+			return childDirectoryDiscoveryPlan{kind: childDirectoryStandard, selected: true}
 		}
 		evidence, retained := discovery.run.opaqueEvidence(directory)
 		if !retained {
-			return false, nil
+			return childDirectoryDiscoveryPlan{}
 		}
+		return childDirectoryDiscoveryPlan{
+			kind:             childDirectoryOpaqueMaterialization,
+			expectedEvidence: evidence,
+		}
+	default:
+		if !discovery.run.job.rules.ShouldDiscoverDirectoryAt(directory, path, selected) {
+			return childDirectoryDiscoveryPlan{}
+		}
+		if !selected && discovery.run.job.rules.requiresOpaqueSelectionSearch() {
+			return childDirectoryDiscoveryPlan{kind: childDirectoryOpaqueBranch}
+		}
+		return childDirectoryDiscoveryPlan{kind: childDirectoryStandard, selected: selected}
+	}
+}
+
+func (discovery *incrementalDirectoryDiscovery) dispatchChildDirectory(
+	ctx context.Context,
+	child retainedChildDirectory,
+	path string,
+	admission DirectoryAdmission,
+	materialization MaterializedDirectoryClaim,
+) (bool, error) {
+	plan := discovery.planChildDirectory(child.directory, path)
+	if !plan.needsDiscovery() {
+		return false, nil
+	}
+	request := incrementalDirectoryRequest{
+		directory:             child.directory,
+		path:                  path,
+		modified:              child.modified,
+		selected:              plan.selected,
+		parentAdmission:       admission,
+		parentMaterialization: materialization,
+	}
+	switch plan.kind {
+	case childDirectoryOpaqueProbe:
+		request.mode = incrementalDiscoveryOpaqueProbe
+		request.parentAdmission = DirectoryAdmission{}
+		request.parentMaterialization = MaterializedDirectoryClaim{}
+		return discovery.run.discoverIncrementalDirectory(ctx, discovery.queue, request)
+	case childDirectoryOpaqueMaterialization:
 		request.mode = incrementalDiscoveryOpaqueMaterialization
-		request.expectedEvidence = evidence
+		request.expectedEvidence = plan.expectedEvidence
+		return discovery.run.discoverIncrementalDirectory(ctx, discovery.queue, request)
+	case childDirectoryOpaqueBranch:
+		return discovery.run.discoverOpaqueSelectionBranch(ctx, discovery.queue, request)
+	case childDirectoryStandard:
+		request.mode = incrementalDiscoveryStandard
 		return discovery.run.discoverIncrementalDirectory(ctx, discovery.queue, request)
 	default:
-		if !selected && discovery.run.job.rules.requiresOpaqueSelectionSearch() {
-			return discovery.run.discoverOpaqueSelectionBranch(ctx, discovery.queue, request)
-		}
-		return discovery.run.discoverIncrementalDirectory(ctx, discovery.queue, request)
+		return false, fault.DependencyContract(ErrNodeLedgerState)
 	}
 }
 

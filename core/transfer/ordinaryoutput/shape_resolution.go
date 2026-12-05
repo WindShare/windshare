@@ -542,13 +542,12 @@ func (state *resolver) walkDirectory(
 		return catalogwalk.TerminalGeneration{}, ShapeFallbackNone, ErrInvalidShapeResolution
 	}
 	provisionalClaims := make([]catalog.NodeID, 0)
-	result, err = catalogwalk.ReadTerminalGeneration(
-		ctx,
-		cursor,
-		state.selection.share,
-		directory,
-		state.meter,
-		func(entry catalog.Entry) error {
+	result, err = catalogwalk.ReadTerminalGeneration(ctx, catalogwalk.WalkRequest{
+		Cursor:            cursor,
+		ExpectedShare:     state.selection.share,
+		ExpectedDirectory: directory,
+		Meter:             state.meter,
+		Visit: func(entry catalog.Entry) error {
 			if _, duplicate := state.claims[entry.NodeID()]; duplicate {
 				return catalogwalk.ErrTerminalGenerationIntegrity
 			}
@@ -556,7 +555,7 @@ func (state *resolver) walkDirectory(
 			provisionalClaims = append(provisionalClaims, entry.NodeID())
 			return visit(entry)
 		},
-	)
+	})
 	if err != nil {
 		for _, identity := range provisionalClaims {
 			delete(state.claims, identity)

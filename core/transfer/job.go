@@ -25,11 +25,22 @@ const (
 	MaximumOutputSettlementTimeout = 5 * time.Minute
 	DefaultTransferQueueCapacity   = 8
 	MaximumTransferQueueCapacity   = 256
-	// Byte-limited pages need not be full. Bound retained bytes independently
-	// so allowing more pages does not enlarge the metadata memory budget.
-	DefaultGenerationReplayPages = catalog.MaxDirectoryEntries
-	defaultGenerationReplayBytes = 256 << 20
-	MaximumGenerationReplayPages = catalog.MaxDirectoryEntries
+
+	// Per-directory hard validation limits enforced by catalogwalk.Limits
+	// (exceeding them fails the directory with ErrGenerationReplayBudget).
+	// Byte-limited pages need not be full, so defaultGenerationMetadataBytes
+	// caps cumulative authenticated metadata bytes independently of page count.
+	DefaultGenerationReplayPages   = catalog.MaxDirectoryEntries
+	defaultGenerationMetadataBytes = 256 << 20
+	MaximumGenerationReplayPages   = catalog.MaxDirectoryEntries
+
+	// defaultMultiPageReplayCacheBytes is the soft in-memory page cache budget
+	// shared across active multi-page directories on the recursion stack.
+	// Single-page generations always reuse page 0 without consuming this budget
+	// because streaming replay already holds one page per active stack frame;
+	// oversized multi-page generations fall back to commitment-verified streaming
+	// without failing the directory.
+	defaultMultiPageReplayCacheBytes uint64 = 1 << 20
 )
 
 var (
@@ -251,26 +262,26 @@ type TransferJobConfig struct {
 }
 
 type TransferJob struct {
-	share              catalog.ShareInstance
-	root               catalog.DirectoryID
-	rules              SelectionRules
-	intent             ReceiveIntent
-	jobID              TransferJobID
-	session            SessionIdentity
-	selectionSpec      SelectionSpec
-	catalog            CatalogReader
-	revisions          RevisionClient
-	blocks             RangeReader
-	outputAuthority    DirectTreeMaterializer
-	settlementTimeout  time.Duration
-	queueCapacity      int
-	replayPageCapacity int
-	catalogWalkLimits  catalogwalk.Limits
-	projector          ordinaryoutput.ArtifactPathProjector
-	coordinates        directTreeCoordinateProjector
-	diagnostics        diagnostics.Sink
-	revisionWait       *revisionwait.Waiter
-	progress           receiveProgressTracker
+	share                     catalog.ShareInstance
+	root                      catalog.DirectoryID
+	rules                     SelectionRules
+	intent                    ReceiveIntent
+	jobID                     TransferJobID
+	session                   SessionIdentity
+	selectionSpec             SelectionSpec
+	catalog                   CatalogReader
+	revisions                 RevisionClient
+	blocks                    RangeReader
+	outputAuthority           DirectTreeMaterializer
+	settlementTimeout         time.Duration
+	queueCapacity             int
+	multiPageReplayCacheBytes uint64
+	catalogWalkLimits         catalogwalk.Limits
+	projector                 ordinaryoutput.ArtifactPathProjector
+	coordinates               directTreeCoordinateProjector
+	diagnostics               diagnostics.Sink
+	revisionWait              *revisionwait.Waiter
+	progress                  receiveProgressTracker
 
 	mu      sync.Mutex
 	started bool
@@ -313,7 +324,7 @@ func NewTransferJob(config TransferJobConfig) (*TransferJob, error) {
 	walkLimits, ok := catalogwalk.NewLimits(
 		uint32(replayPageCapacity),
 		catalog.MaxDirectoryEntries,
-		min(uint64(replayPageCapacity)*(catalog.CatalogPageMemoryOverhead+catalog.MaxCatalogPayloadBytes), defaultGenerationReplayBytes),
+		min(uint64(replayPageCapacity)*(catalog.CatalogPageMemoryOverhead+catalog.MaxCatalogPayloadBytes), defaultGenerationMetadataBytes),
 	)
 	if !ok {
 		return nil, ErrInvalidTransferJob
@@ -330,9 +341,11 @@ func NewTransferJob(config TransferJobConfig) (*TransferJob, error) {
 		intent: intent, jobID: config.JobID, session: config.Session,
 		selectionSpec: selection,
 		catalog:       config.Catalog, revisions: config.Revisions, blocks: config.Blocks,
-		outputAuthority:   config.Materializer,
-		settlementTimeout: timeout, queueCapacity: queueCapacity, replayPageCapacity: replayPageCapacity,
-		catalogWalkLimits: walkLimits, projector: projector, coordinates: coordinates,
+		outputAuthority:           config.Materializer,
+		settlementTimeout:         timeout,
+		queueCapacity:             queueCapacity,
+		multiPageReplayCacheBytes: defaultMultiPageReplayCacheBytes,
+		catalogWalkLimits:         walkLimits, projector: projector, coordinates: coordinates,
 		diagnostics: config.Diagnostics, revisionWait: revisionWait, progress: newReceiveProgressTracker(),
 	}, nil
 }

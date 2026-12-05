@@ -37,8 +37,8 @@ type incrementalDirectoryDiscovery struct {
 	generation                 catalog.DirectoryGeneration
 	omittedCount               uint64
 	commitments                []catalog.PageCommitment
-	singlePage                 catalog.CatalogPage
-	hasSinglePage              bool
+	retainedPages              []catalog.CatalogPage
+	debitedReplayCacheBytes    uint64
 	selection                  discoveredSelection
 	descendantAdmission        bool
 	descendantDiscoveryPending bool
@@ -158,6 +158,7 @@ func (r *jobRun) discoverIncrementalDirectory(
 		run: r, queue: queue, request: request, checkpoint: checkpoint,
 		selection: newDiscoveredSelection(),
 	}
+	defer discovery.releaseRetainedPages()
 	meter, ok := catalogwalk.NewMeter(r.job.catalogWalkLimits)
 	if !ok {
 		return false, fault.DependencyContract(ErrGenerationReplayBudget)
@@ -211,14 +212,14 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 	cursor catalog.DirectoryPageCursor,
 	meter *catalogwalk.Meter,
 ) (bool, error) {
-	result, err := catalogwalk.ReadTerminalGeneration(
-		ctx,
-		cursor,
-		discovery.run.job.share,
-		discovery.request.directory,
-		meter,
-		discovery.acceptEntry,
-	)
+	result, err := catalogwalk.ReadTerminalGeneration(ctx, catalogwalk.WalkRequest{
+		Cursor:            cursor,
+		ExpectedShare:     discovery.run.job.share,
+		ExpectedDirectory: discovery.request.directory,
+		Meter:             meter,
+		RetainPages:       discovery.run.canRetainGenerationPages,
+		Visit:             discovery.acceptEntry,
+	})
 	if err != nil {
 		failure := normalizeCatalogBoundary(ctx, err)
 		switch {
@@ -252,9 +253,82 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 			ctx, discovery.checkpoint, discovery.request.directory, discovery.request.path, failure,
 		)
 	}
-	discovery.singlePage, discovery.hasSinglePage = result.SinglePage()
 	discovery.beginGeneration(discovery.generation)
+	discovery.adoptRetainedPages(result)
 	return true, nil
+}
+
+// canRetainGenerationPages keeps every single-page generation without charging
+// the shared multi-page active-stack budget, while bounding multi-page walks to
+// replayCacheRemaining from page 0 onward.
+func (r *jobRun) canRetainGenerationPages(state catalogwalk.PageRetentionState) bool {
+	if state.Pages == 1 && state.Terminal {
+		return true
+	}
+	return state.Bytes <= r.replayCacheRemaining
+}
+
+func (discovery *incrementalDirectoryDiscovery) adoptRetainedPages(result catalogwalk.TerminalGeneration) {
+	if !discovery.needsReplay() {
+		return
+	}
+	pages, ok := result.RetainedPages()
+	if !ok {
+		return
+	}
+	if len(pages) == 1 {
+		// Single-page generations match streaming replay's O(1) per-frame page
+		// footprint, so they reuse page 0 without debiting or starving the
+		// shared multi-page active-stack budget.
+		discovery.retainedPages = pages
+		return
+	}
+	bytes := result.RetainedPageBytes()
+	if bytes == 0 || bytes > discovery.run.replayCacheRemaining {
+		return
+	}
+	discovery.retainedPages = pages
+	discovery.debitedReplayCacheBytes = bytes
+	discovery.run.replayCacheRemaining -= bytes
+}
+
+func (discovery *incrementalDirectoryDiscovery) releaseRetainedPage(index int) {
+	if index < 0 || index >= len(discovery.retainedPages) {
+		return
+	}
+	page := discovery.retainedPages[index]
+	if page.ShareInstance().IsZero() {
+		return
+	}
+	discovery.retainedPages[index] = catalog.CatalogPage{}
+	discovery.releaseDebitedReplayCacheBytes(page.EstimatedMemoryBytes())
+}
+
+func (discovery *incrementalDirectoryDiscovery) replaceRetainedPagesWithCompactedBytes(bytes uint64) {
+	discovery.releaseRetainedPages()
+	if bytes == 0 {
+		return
+	}
+	debited := min(bytes, discovery.run.replayCacheRemaining)
+	discovery.debitedReplayCacheBytes = debited
+	discovery.run.replayCacheRemaining -= debited
+}
+
+func (discovery *incrementalDirectoryDiscovery) releaseDebitedReplayCacheBytes(bytes uint64) {
+	if discovery.debitedReplayCacheBytes == 0 || bytes == 0 {
+		return
+	}
+	released := min(bytes, discovery.debitedReplayCacheBytes)
+	discovery.debitedReplayCacheBytes -= released
+	discovery.run.replayCacheRemaining += released
+}
+
+func (discovery *incrementalDirectoryDiscovery) releaseRetainedPages() {
+	if discovery.debitedReplayCacheBytes != 0 {
+		discovery.run.replayCacheRemaining += discovery.debitedReplayCacheBytes
+		discovery.debitedReplayCacheBytes = 0
+	}
+	discovery.retainedPages = nil
 }
 
 func (discovery *incrementalDirectoryDiscovery) beginGeneration(generation catalog.DirectoryGeneration) {
@@ -324,40 +398,19 @@ func (discovery *incrementalDirectoryDiscovery) acceptDirectory(
 		discovery.run.job.rules.isSelectedDirectoryTarget(directory) {
 		discovery.run.matchSelectedDirectory(directory)
 	}
-	selected := discovery.run.job.rules.DirectorySelectedAt(directory, path, discovery.request.selected)
-	discovery.descendantDiscoveryPending = discovery.descendantDiscoveryPending || discovery.childNeedsDiscovery(
-		directory, path, selected,
-	)
+	plan := discovery.planChildDirectory(directory, path)
+	discovery.descendantDiscoveryPending = discovery.descendantDiscoveryPending || plan.needsDiscovery()
 	if discovery.request.mode == incrementalDiscoveryOpaqueProbe {
-		discovery.opaqueSelectionFound = discovery.opaqueSelectionFound || selected
+		discovery.opaqueSelectionFound = discovery.opaqueSelectionFound || plan.selected
 		return
 	}
-	if !discovery.run.job.rules.ShouldDiscoverDirectoryAt(directory, path, selected) {
+	if !plan.needsDiscovery() {
 		return
 	}
-	_, hasOpaqueEvidence := discovery.run.opaqueEvidence(directory)
-	if selected || discovery.run.job.rules.hasPathDescendant(path) ||
-		discovery.request.mode == incrementalDiscoveryOpaqueMaterialization && hasOpaqueEvidence {
+	// Standard and already-proven opaque materialization children guarantee
+	// admitted descendants; unprobed opaque branches must prove selection first.
+	if plan.kind != childDirectoryOpaqueBranch {
 		discovery.descendantAdmission = true
-	}
-}
-
-func (discovery *incrementalDirectoryDiscovery) childNeedsDiscovery(
-	directory catalog.DirectoryID,
-	path string,
-	selected bool,
-) bool {
-	switch discovery.request.mode {
-	case incrementalDiscoveryOpaqueProbe:
-		return !selected
-	case incrementalDiscoveryOpaqueMaterialization:
-		if selected {
-			return true
-		}
-		_, retained := discovery.run.opaqueEvidence(directory)
-		return retained
-	default:
-		return discovery.run.job.rules.ShouldDiscoverDirectoryAt(directory, path, selected)
 	}
 }
 
