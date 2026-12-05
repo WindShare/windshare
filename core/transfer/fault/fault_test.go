@@ -33,13 +33,13 @@ func TestFaultValidatesEveryDomainScopeAndCode(t *testing.T) {
 		outputCase("output-state-io", fault.OutputStateIO, "state-io"),
 		outputCase("output-ownership", fault.OutputOwnership, "ownership"),
 		outputCase("output-namespace-unsafe", fault.OutputNamespaceUnsafe, "namespace-unsafe"),
+		outputCase("output-no-space", fault.OutputNoSpace, "no-space"),
 		outputCase("output-unsupported-filesystem", fault.OutputUnsupportedFilesystem, "unsupported-filesystem"),
 		outputCase("output-directory-binding", fault.OutputDirectoryBinding, "directory-binding"),
 		outputCase("output-directory-metadata", fault.OutputDirectoryMetadata, "directory-metadata"),
 		outputCase("output-file-already-active", fault.OutputFileAlreadyActive, "file-already-active"),
 		outputCase("output-resource-budget", fault.OutputResourceBudget, "resource-budget"),
 		outputCase("output-mutation-ambiguous", fault.OutputMutationAmbiguous, "mutation-ambiguous"),
-		outputCase("output-no-space", fault.OutputNoSpace, "no-space"),
 		outputCase("output-contract", fault.OutputContract, "contract"),
 		checkpointCase("checkpoint-busy", fault.CheckpointBusy, "busy"),
 		checkpointCase("checkpoint-corrupt-record", fault.CheckpointCorruptRecord, "corrupt-record"),
@@ -161,9 +161,17 @@ func TestJoinIsPermutationStableAndUsesSeverityThenDomainCode(t *testing.T) {
 	}
 	pauseStateIO := mustOutput(t, fault.ScopeOutputPause, fault.OutputStateIO)
 	pauseNoSpace := mustOutput(t, fault.ScopeOutputPause, fault.OutputNoSpace)
+	pauseUnsupported := mustOutput(t, fault.ScopeOutputPause, fault.OutputUnsupportedFilesystem)
+	pauseMutationAmbiguous := mustOutput(t, fault.ScopeOutputPause, fault.OutputMutationAmbiguous)
 	pauseContract := mustOutput(t, fault.ScopeOutputPause, fault.OutputContract)
 	if joined := fault.Join(pauseStateIO, pauseNoSpace); joined != pauseNoSpace {
 		t.Fatalf("join(state-io, no-space) = %v, want %v", joined, pauseNoSpace)
+	}
+	if joined := fault.Join(pauseNoSpace, pauseUnsupported); joined != pauseUnsupported {
+		t.Fatalf("join(no-space, unsupported-filesystem) = %v, want %v", joined, pauseUnsupported)
+	}
+	if joined := fault.Join(pauseNoSpace, pauseMutationAmbiguous); joined != pauseMutationAmbiguous {
+		t.Fatalf("join(no-space, mutation-ambiguous) = %v, want %v", joined, pauseMutationAmbiguous)
 	}
 	if joined := fault.Join(pauseNoSpace, pauseContract); joined != pauseContract {
 		t.Fatalf("join(no-space, contract) = %v, want %v", joined, pauseContract)

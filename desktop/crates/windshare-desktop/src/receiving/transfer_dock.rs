@@ -66,10 +66,7 @@ pub(super) fn completed_scope_match(
 const fn dock_priority(transfer: &ReceiveTransfer) -> u8 {
     if transfer.is_active() {
         0
-    } else if matches!(
-        transfer.state,
-        ReceiveTransferState::Failed | ReceiveTransferState::Partial
-    ) {
+    } else if transfer.needs_attention() {
         1
     } else if matches!(transfer.state, ReceiveTransferState::Paused) {
         2
@@ -153,6 +150,7 @@ fn dock_icon_and_tone(transfer: &ReceiveTransfer) -> (Icon, Tone) {
     let symbol = match transfer.state {
         ReceiveTransferState::Completed => Icon::Check,
         ReceiveTransferState::Failed | ReceiveTransferState::Partial => Icon::Alert,
+        ReceiveTransferState::Paused if transfer.is_fault_paused() => Icon::Alert,
         _ => match transfer.kind {
             ReceiveTransferKind::File => file_icon_for_name(&transfer.name).0,
             ReceiveTransferKind::Directory => Icon::Folder,
@@ -163,6 +161,7 @@ fn dock_icon_and_tone(transfer: &ReceiveTransfer) -> (Icon, Tone) {
         ReceiveTransferState::Completed => Tone::Mint,
         ReceiveTransferState::Failed => Tone::Rose,
         ReceiveTransferState::Partial | ReceiveTransferState::Reconnecting => Tone::Peach,
+        ReceiveTransferState::Paused if transfer.is_fault_paused() => Tone::Peach,
         ReceiveTransferState::Paused | ReceiveTransferState::Cancelled => Tone::Neutral,
         _ => Tone::Lavender,
     };
@@ -180,6 +179,7 @@ fn compact_transfer_subtitle(
         let tone = match transfer.state {
             ReceiveTransferState::Failed => Some(Tone::Rose),
             ReceiveTransferState::Partial | ReceiveTransferState::Reconnecting => Some(Tone::Peach),
+            ReceiveTransferState::Paused if transfer.is_fault_paused() => Some(Tone::Peach),
             _ => None,
         };
         (status.caption.map(|text| locale.text(text)), tone)

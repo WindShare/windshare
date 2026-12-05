@@ -70,16 +70,16 @@ impl Language {
             (Self::SimplifiedChinese, "cleanup_pending") => {
                 "上次清理未完成，请关闭占用该目录的程序后重试清理。"
             }
-            (Self::English, "destination-ownership" | "destination") => {
+            (Self::English, "destination-ownership-unknown") => {
                 "The target folder or file changed outside WindShare."
             }
-            (Self::SimplifiedChinese, "destination-ownership" | "destination") => {
+            (Self::SimplifiedChinese, "destination-ownership-unknown") => {
                 "目标文件夹或文件在 WindShare 外部发生了变化。"
             }
-            (Self::English, "lease-ownership" | "lease") => {
+            (Self::English, "lease-ownership-unknown") => {
                 "The download lock could not be verified safely."
             }
-            (Self::SimplifiedChinese, "lease-ownership" | "lease") => "无法安全验证下载锁状态。",
+            (Self::SimplifiedChinese, "lease-ownership-unknown") => "无法安全验证下载锁状态。",
             (Self::English, _) => {
                 "Saved partial data could not be resumed safely. Clear it to start fresh."
             }

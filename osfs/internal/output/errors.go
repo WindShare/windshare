@@ -426,6 +426,8 @@ func wrapOutputFault(ctx context.Context, code transferfault.OutputCode, op stri
 
 // wrapOutputFaultError wraps a raw output I/O error without letting caller
 // cancellation obscure durability or cleanup failures during tree settlement.
+// Generic codes caused by volume/quota exhaustion refine via resolveOutputFault
+// to OutputNoSpace.
 func wrapOutputFaultError(code transferfault.OutputCode, op string, cause error) error {
 	if cause == nil {
 		return nil
@@ -468,6 +470,8 @@ func wrapFileFault(ctx context.Context, code transferfault.OutputCode, op string
 
 // wrapFileFaultError wraps a file-local I/O error without letting caller
 // cancellation obscure durability or cleanup failures during transaction settlement.
+// Volume-wide causes such as NativeErrorNoSpace escalate via resolveOutputFault
+// to ScopeOutputPause + OutputNoSpace so multi-file transfers pause immediately.
 func wrapFileFaultError(code transferfault.OutputCode, op string, cause error) error {
 	if cause == nil {
 		return nil

@@ -119,7 +119,7 @@ fn status_presentation_eliminates_duplicate_attention_labels() {
     ));
 
     let mut attention = sample_transfer("ret-attn", ReceiveTransferState::Failed);
-    attention.attention = "destination-ownership".into();
+    attention.attention = "destination-ownership-unknown".into();
     let p_attn = transfer_status_presentation(&attention);
     assert!(p_attn.caption.is_none());
     assert!(matches!(
