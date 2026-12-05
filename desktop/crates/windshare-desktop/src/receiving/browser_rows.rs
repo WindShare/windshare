@@ -190,7 +190,9 @@ impl Desktop {
             check,
             name_cell,
             size,
-            Self::explorer_entry_trailing_action(session, index, entry, badge, cx),
+            Self::explorer_entry_trailing_action(session, index, entry, badge, cx)
+                .style(ButtonStyle::RowAction)
+                .compact(),
         )
         .id(("rx-row", index))
         .h(px(table::ROW_HEIGHT))
@@ -293,8 +295,6 @@ impl Desktop {
             let target = reveal_target.clone();
             return Button::new(("rx-reveal-entry", index), "")
                 .icon(Icon::Folder)
-                .style(ButtonStyle::Ghost)
-                .compact()
                 .tooltip(locale.text(Text::OpenFolder))
                 .on_press(cx.listener(move |this, (), _, cx| {
                     this.reveal_received_path(&target, cx);
@@ -305,8 +305,6 @@ impl Desktop {
             let resume_path = entry.canonical_path.clone();
             return Button::new(("rx-resume-entry", index), "")
                 .icon(Icon::Play)
-                .style(ButtonStyle::Ghost)
-                .compact()
                 .disabled(!session.can_download())
                 .tooltip(locale.text(Text::Resume))
                 .on_press(cx.listener(move |this, (), _, cx| {
@@ -318,8 +316,6 @@ impl Desktop {
             let redl_path = entry.canonical_path.clone();
             return Button::new(("rx-redownload-entry", index), "")
                 .icon(Icon::Refresh)
-                .style(ButtonStyle::Ghost)
-                .compact()
                 .disabled(!session.can_download())
                 .tooltip(locale.text(Text::Redownload))
                 .on_press(cx.listener(move |this, (), _, cx| {
@@ -347,8 +343,6 @@ impl Desktop {
 
         Button::new(("rx-quick-dl", index), "")
             .icon(Icon::Download)
-            .style(ButtonStyle::Ghost)
-            .compact()
             .disabled(!can_download)
             .tooltip(locale.text(quick_tip))
             .on_press(cx.listener(move |this, (), _, cx| {

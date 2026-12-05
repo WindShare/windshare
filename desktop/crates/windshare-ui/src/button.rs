@@ -9,6 +9,8 @@ pub const LARGE_BUTTON_HEIGHT: f32 = 54.;
 const REGULAR_BUTTON_HEIGHT: f32 = 44.;
 pub const COMPACT_BUTTON_HEIGHT: f32 = 36.;
 const QUIET_HOVER_OPACITY: f32 = 0.08;
+const ROW_ACTION_BORDER_OPACITY: f32 = 0.75;
+const BUTTON_GROUP: &str = "windshare-button";
 
 #[derive(Clone, Copy, Default)]
 enum ButtonAlignment {
@@ -38,6 +40,7 @@ pub enum ButtonStyle {
     #[default]
     Secondary,
     Ghost,
+    RowAction,
     Quiet,
     Navigation,
     ActiveNavigation(Tone),
@@ -49,8 +52,29 @@ struct ButtonColors {
     foreground: gpui::Hsla,
     hover: gpui::Hsla,
     hover_foreground: gpui::Hsla,
+    hover_border: Option<gpui::Hsla>,
     border: gpui::Hsla,
     focus: gpui::Hsla,
+}
+
+impl ButtonColors {
+    fn apply_hover(&self, style: gpui::StyleRefinement) -> gpui::StyleRefinement {
+        let hover = style.bg(self.hover).text_color(self.hover_foreground);
+        match self.hover_border {
+            Some(border) => hover.border_color(border),
+            None => hover,
+        }
+    }
+
+    fn glyph(&self, symbol: Icon, size: f32, tint_on_hover: bool) -> gpui::Svg {
+        // GPUI paints SVGs with their own text color. Hovering the button's padding
+        // must tint the icon just as hovering the glyph itself does.
+        icon(symbol, size)
+            .text_color(self.foreground)
+            .when(tint_on_hover, |svg| {
+                svg.group_hover(BUTTON_GROUP, |s| s.text_color(self.hover_foreground))
+            })
+    }
 }
 
 impl ButtonStyle {
@@ -61,6 +85,7 @@ impl ButtonStyle {
                 foreground: theme.action_text(),
                 hover: theme.action_hover(),
                 hover_foreground: theme.action_text(),
+                hover_border: None,
                 border: theme.action_surface(),
                 focus: theme.action_text(),
             },
@@ -69,6 +94,7 @@ impl ButtonStyle {
                 foreground: theme.canvas(),
                 hover: theme.accent_text(),
                 hover_foreground: theme.canvas(),
+                hover_border: None,
                 border: theme.text(),
                 focus: theme.accent_text(),
             },
@@ -77,6 +103,7 @@ impl ButtonStyle {
                 foreground: theme.text(),
                 hover: Tone::Neutral.surface(theme),
                 hover_foreground: theme.text(),
+                hover_border: None,
                 border: theme.border(),
                 focus: theme.focus_ring(),
             },
@@ -85,8 +112,15 @@ impl ButtonStyle {
                 foreground: theme.muted_text(),
                 hover: Tone::Neutral.surface(theme),
                 hover_foreground: theme.muted_text(),
+                hover_border: None,
                 border: gpui::transparent_black(),
                 focus: theme.focus_ring(),
+            },
+            Self::RowAction => ButtonColors {
+                hover: theme.action_surface(),
+                hover_foreground: theme.action_text(),
+                hover_border: Some(theme.accent_text().opacity(ROW_ACTION_BORDER_OPACITY)),
+                ..Self::Ghost.colors(theme)
             },
             // Text actions on decorative surfaces should preserve the canvas beneath them.
             Self::Quiet => ButtonColors {
@@ -94,6 +128,7 @@ impl ButtonStyle {
                 foreground: theme.muted_text(),
                 hover: theme.accent_text().opacity(QUIET_HOVER_OPACITY),
                 hover_foreground: theme.accent_text(),
+                hover_border: None,
                 border: gpui::transparent_black(),
                 focus: theme.focus_ring(),
             },
@@ -102,6 +137,7 @@ impl ButtonStyle {
                 foreground: theme.muted_text(),
                 hover: theme.navigation_hover(),
                 hover_foreground: theme.muted_text(),
+                hover_border: None,
                 border: gpui::transparent_black(),
                 focus: theme.focus_ring(),
             },
@@ -110,6 +146,7 @@ impl ButtonStyle {
                 foreground: tone.text(theme),
                 hover: tone.accent(theme).opacity(0.35),
                 hover_foreground: tone.text(theme),
+                hover_border: None,
                 border: gpui::transparent_black(),
                 focus: theme.focus_ring(),
             },
@@ -118,6 +155,7 @@ impl ButtonStyle {
                 foreground: tone.text(theme),
                 hover: tone.accent(theme).opacity(0.35),
                 hover_foreground: tone.text(theme),
+                hover_border: None,
                 border: gpui::transparent_black(),
                 focus: tone.text(theme),
             },
@@ -227,6 +265,7 @@ impl RenderOnce for Button {
         let colors = self.style.colors(theme);
         let handler = self.handler;
         let empty = self.label.is_empty();
+        let tint_icons = !self.disabled && colors.foreground != colors.hover_foreground;
         let accessible_label = if empty {
             self.tooltip.clone().unwrap_or_else(|| {
                 match &self.leading {
@@ -240,6 +279,7 @@ impl RenderOnce for Button {
         };
         div()
             .id(self.id)
+            .when(tint_icons, |el| el.group(BUTTON_GROUP))
             .role(Role::Button)
             .aria_label(accessible_label)
             .flex()
@@ -278,9 +318,7 @@ impl RenderOnce for Button {
                     .focusable()
                     .when_some(self.focus, |el, handle| el.track_focus(&handle))
                     .tab_index(0)
-                    .hover_tracked(window, move |s| {
-                        s.bg(colors.hover).text_color(colors.hover_foreground)
-                    })
+                    .hover_tracked(window, |s| colors.apply_hover(s))
                     .active(|s| s.opacity(0.75))
                     .focus_visible(|s| s.border_color(colors.focus).shadow_sm())
                     // GPUI maps Enter/Space release to a click for focused elements.
@@ -296,17 +334,15 @@ impl RenderOnce for Button {
                 el.tooltip(move |_, cx| cx.new(|_| Tooltip(text.clone())).into())
             })
             .when_some(self.leading, |el, leading| match leading {
-                ButtonLeading::Icon(symbol) => el.child(
-                    icon(
-                        symbol,
-                        if matches!(self.size, ButtonSize::Large) {
-                            20.
-                        } else {
-                            18.
-                        },
-                    )
-                    .text_color(colors.foreground),
-                ),
+                ButtonLeading::Icon(symbol) => el.child(colors.glyph(
+                    symbol,
+                    if matches!(self.size, ButtonSize::Large) {
+                        20.
+                    } else {
+                        18.
+                    },
+                    tint_icons,
+                )),
                 ButtonLeading::Element(element) => el.child(element),
             })
             .when(!empty, |el| {
@@ -317,7 +353,7 @@ impl RenderOnce for Button {
                 }
             })
             .when_some(self.trailing, |el, symbol| {
-                el.child(icon(symbol, 14.).text_color(colors.foreground))
+                el.child(colors.glyph(symbol, 14., tint_icons))
             })
     }
 }
