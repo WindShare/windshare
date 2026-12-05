@@ -4,6 +4,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -173,7 +177,7 @@ func TestSessionBrowseCacheLRUAndActivePathDetection(t *testing.T) {
 		var dir catalog.DirectoryID
 		dir[0] = byte(i + 1)
 		page := makeTestCatalogPage(t, dir, 0, "file.bin", true)
-		s.storeBrowsePages(dir, []catalog.CatalogPage{page}, page.EstimatedMemoryBytes())
+		s.storeBrowsePages(dir, []catalog.CatalogPage{page}, false)
 	}
 	if len(s.browseCache) > maxBrowseCacheDirs {
 		t.Fatalf("browseCache exceeded limit: %d > %d", len(s.browseCache), maxBrowseCacheDirs)
@@ -221,4 +225,351 @@ func TestSessionBrowseCacheLRUAndActivePathDetection(t *testing.T) {
 	if p := activePathFromActivity(both, now); p != ContentPathDirectAndRelay {
 		t.Fatalf("expected direct+relay path, got %v", p)
 	}
+}
+
+func makeMultiPageCatalogFixture(t *testing.T, dir catalog.DirectoryID, count uint32) []catalog.CatalogPage {
+	t.Helper()
+	var inst catalog.ShareInstance
+	inst[0] = 0x55
+	var gen catalog.DirectoryGeneration
+	gen[0] = 0x09
+	pages := make([]catalog.CatalogPage, 0, count)
+	var prev catalog.PageCommitment
+	for idx := range count {
+		var fid catalog.FileID
+		fid[0] = byte(idx + 1)
+		fid[1] = dir[0]
+		entry, err := catalog.NewFileEntry(fid, fmt.Sprintf("item-%03d.bin", idx), 1024, catalog.ModifiedTime{})
+		if err != nil {
+			t.Fatalf("new file entry %d: %v", idx, err)
+		}
+		page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+			ShareInstance: inst,
+			DirectoryID:   dir,
+			Generation:    gen,
+			PageIndex:     idx,
+			PageCount:     count,
+			Previous:      prev,
+			Entries:       []catalog.Entry{entry},
+		})
+		if err != nil {
+			t.Fatalf("new catalog page %d: %v", idx, err)
+		}
+		prev = page.Commitment()
+		pages = append(pages, page)
+	}
+	return pages
+}
+
+type fakeBrowseCursor struct {
+	pages    []catalog.CatalogPage
+	idx      int
+	nextHook func(context.Context, int) error
+	inflight atomic.Bool
+	closed   atomic.Bool
+	onNext   func()
+	onClose  func()
+}
+
+func (c *fakeBrowseCursor) Next(ctx context.Context) (catalog.CatalogPage, bool, error) {
+	if !c.inflight.CompareAndSwap(false, true) {
+		return catalog.CatalogPage{}, false, errors.New("concurrent Next on shared cursor")
+	}
+	defer c.inflight.Store(false)
+	if c.closed.Load() {
+		return catalog.CatalogPage{}, false, errors.New("cursor closed")
+	}
+	if c.onNext != nil {
+		c.onNext()
+	}
+	if c.nextHook != nil {
+		if err := c.nextHook(ctx, c.idx); err != nil {
+			return catalog.CatalogPage{}, false, err
+		}
+	}
+	if c.idx >= len(c.pages) {
+		return catalog.CatalogPage{}, false, nil
+	}
+	page := c.pages[c.idx]
+	c.idx++
+	return page, true, nil
+}
+
+func (c *fakeBrowseCursor) Close() error {
+	if c.closed.CompareAndSwap(false, true) && c.onClose != nil {
+		c.onClose()
+	}
+	return nil
+}
+
+type fakeBrowseOpener struct {
+	pagesByDir map[catalog.DirectoryID][]catalog.CatalogPage
+	nextHook   func(context.Context, catalog.DirectoryID, int) error
+	opens      atomic.Int32
+	nextCalls  atomic.Int32
+	closeCalls atomic.Int32
+}
+
+func (o *fakeBrowseOpener) OpenDirectoryPages(_ context.Context, dir catalog.DirectoryID, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
+	if mode != catalog.PageReadOnDemand {
+		return nil, fmt.Errorf("unexpected browse read mode: %v", mode)
+	}
+	o.opens.Add(1)
+	pages, ok := o.pagesByDir[dir]
+	if !ok {
+		return nil, errors.New("unknown directory")
+	}
+	var hook func(context.Context, int) error
+	if o.nextHook != nil {
+		hook = func(ctx context.Context, idx int) error {
+			return o.nextHook(ctx, dir, idx)
+		}
+	}
+	return &fakeBrowseCursor{
+		pages:    pages,
+		nextHook: hook,
+		onNext:   func() { o.nextCalls.Add(1) },
+		onClose:  func() { o.closeCalls.Add(1) },
+	}, nil
+}
+
+func TestSessionIncrementalCursorBrowseCacheAndPrefetch(t *testing.T) {
+	ctx := context.Background()
+	capLink := validSessionCapability(t)
+
+	t.Run("sequential forward paging reuses cursor in O(1) and records complete prefetch", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.teardown() }()
+
+		var dir catalog.DirectoryID
+		dir[0] = 0x11
+		pages := makeMultiPageCatalogFixture(t, dir, 5)
+		opener := &fakeBrowseOpener{pagesByDir: map[catalog.DirectoryID][]catalog.CatalogPage{dir: pages}}
+		var prefetched [][]catalog.CatalogPage
+		recordPrefetch := func(_ catalog.DirectoryID, full []catalog.CatalogPage) {
+			prefetched = append(prefetched, append([]catalog.CatalogPage(nil), full...))
+		}
+
+		// Step forward 0 -> 1 -> 2, step back to 1 -> 2 (cache hits), then continue 3 -> 4.
+		for _, want := range []uint32{0, 1, 2} {
+			got, err := s.listDirectoryPage(ctx, opener, recordPrefetch, dir, want, false)
+			if err != nil || got.PageIndex != want || got.PageCount != 5 {
+				t.Fatalf("page %d = (%+v, %v)", want, got, err)
+			}
+		}
+		if opener.opens.Load() != 1 || opener.nextCalls.Load() != 3 {
+			t.Fatalf("after pages 0..2: opens=%d nexts=%d, want 1 and 3", opener.opens.Load(), opener.nextCalls.Load())
+		}
+		for _, cachedIdx := range []uint32{1, 2, 0} {
+			got, err := s.listDirectoryPage(ctx, opener, recordPrefetch, dir, cachedIdx, false)
+			if err != nil || got.PageIndex != cachedIdx {
+				t.Fatalf("cached page %d = (%+v, %v)", cachedIdx, got, err)
+			}
+		}
+		if opener.nextCalls.Load() != 3 {
+			t.Fatalf("backward cache hits triggered extra fetches: nexts=%d", opener.nextCalls.Load())
+		}
+		for _, want := range []uint32{3, 4} {
+			got, err := s.listDirectoryPage(ctx, opener, recordPrefetch, dir, want, false)
+			if err != nil || got.PageIndex != want || got.HasMore() != (want < 4) {
+				t.Fatalf("page %d = (%+v, %v)", want, got, err)
+			}
+		}
+		if opener.opens.Load() != 1 || opener.nextCalls.Load() != 5 || opener.closeCalls.Load() != 1 {
+			t.Fatalf("final counts opens=%d nexts=%d closes=%d, want 1/5/1", opener.opens.Load(), opener.nextCalls.Load(), opener.closeCalls.Load())
+		}
+		if len(prefetched) != 1 || len(prefetched[0]) != 5 {
+			t.Fatalf("expected 1 complete 5-page prefetch record, got %d records", len(prefetched))
+		}
+	})
+
+	t.Run("wide directory exceeding cache cap keeps sliding page window and O(1) forward cursor", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.teardown() }()
+
+		var dir catalog.DirectoryID
+		dir[0] = 0x22
+		pages := makeMultiPageCatalogFixture(t, dir, 5)
+		// Fit only 2 pages at a time in browseCache.
+		s.browseCacheMaxBytes = pages[0].EstimatedMemoryBytes() * 2
+		opener := &fakeBrowseOpener{pagesByDir: map[catalog.DirectoryID][]catalog.CatalogPage{dir: pages}}
+		var prefetchCalls int
+		recordPrefetch := func(catalog.DirectoryID, []catalog.CatalogPage) { prefetchCalls++ }
+
+		for want := uint32(0); want < 4; want++ {
+			if _, err := s.listDirectoryPage(ctx, opener, recordPrefetch, dir, want, false); err != nil {
+				t.Fatalf("page %d failed: %v", want, err)
+			}
+		}
+		if opener.opens.Load() != 1 || opener.nextCalls.Load() != 4 {
+			t.Fatalf("wide forward paging opens=%d nexts=%d, want 1 and 4", opener.opens.Load(), opener.nextCalls.Load())
+		}
+		// Previous page (page 2) stays hot in the 2-page sliding window (0 RPC).
+		if got, err := s.listDirectoryPage(ctx, opener, recordPrefetch, dir, 2, false); err != nil || got.PageIndex != 2 {
+			t.Fatalf("sliding window previous page 2 = (%+v, %v)", got, err)
+		}
+		if opener.nextCalls.Load() != 4 {
+			t.Fatalf("sliding window hit caused extra fetch: nexts=%d", opener.nextCalls.Load())
+		}
+		// Continue to terminal page 4: still reuses the frontier cursor, and does NOT
+		// publish an incomplete slice to RecordPrefetchedDirectory.
+		if got, err := s.listDirectoryPage(ctx, opener, recordPrefetch, dir, 4, false); err != nil || got.PageIndex != 4 {
+			t.Fatalf("terminal page 4 = (%+v, %v)", got, err)
+		}
+		if opener.opens.Load() != 1 || opener.nextCalls.Load() != 5 || opener.closeCalls.Load() != 1 {
+			t.Fatalf("wide terminal opens=%d nexts=%d closes=%d, want 1/5/1", opener.opens.Load(), opener.nextCalls.Load(), opener.closeCalls.Load())
+		}
+		if prefetchCalls != 0 {
+			t.Fatalf("evicted wide directory must not record incomplete prefetch, got %d calls", prefetchCalls)
+		}
+	})
+
+	t.Run("error discards cursor without losing cached prefix and forceRefresh resets cursor", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.teardown() }()
+
+		var dir catalog.DirectoryID
+		dir[0] = 0x33
+		pages := makeMultiPageCatalogFixture(t, dir, 4)
+		var failPage1 atomic.Bool
+		failPage1.Store(true)
+		opener := &fakeBrowseOpener{
+			pagesByDir: map[catalog.DirectoryID][]catalog.CatalogPage{dir: pages},
+			nextHook: func(_ context.Context, _ catalog.DirectoryID, idx int) error {
+				if idx == 1 && failPage1.Load() {
+					return errors.New("transient page 1 failure")
+				}
+				return nil
+			},
+		}
+
+		if _, err := s.listDirectoryPage(ctx, opener, nil, dir, 0, false); err != nil {
+			t.Fatalf("page 0: %v", err)
+		}
+		if _, err := s.listDirectoryPage(ctx, opener, nil, dir, 1, false); err == nil {
+			t.Fatal("expected transient failure on page 1")
+		}
+		if opener.closeCalls.Load() != 1 {
+			t.Fatalf("errored cursor was not closed: closes=%d", opener.closeCalls.Load())
+		}
+		// Cached page 0 remains intact after page 1 error.
+		beforeNexts := opener.nextCalls.Load()
+		if got, err := s.listDirectoryPage(ctx, opener, nil, dir, 0, false); err != nil || got.PageIndex != 0 {
+			t.Fatalf("cached page 0 after error = (%+v, %v)", got, err)
+		}
+		if opener.nextCalls.Load() != beforeNexts {
+			t.Fatalf("page 0 should still hit cache after page 1 error")
+		}
+
+		// Recovery opens a fresh cursor and advances cleanly.
+		failPage1.Store(false)
+		if got, err := s.listDirectoryPage(ctx, opener, nil, dir, 1, false); err != nil || got.PageIndex != 1 {
+			t.Fatalf("retry page 1 = (%+v, %v)", got, err)
+		}
+		// Explicit forceRefresh closes retained cursor and restarts from page 0.
+		if got, err := s.listDirectoryPage(ctx, opener, nil, dir, 0, true); err != nil || got.PageIndex != 0 {
+			t.Fatalf("forceRefresh page 0 = (%+v, %v)", got, err)
+		}
+		if _, cached := s.cachedBrowsePage(dir, 1); cached {
+			t.Fatalf("forceRefresh to page 0 should replace stale cached pages beyond page 0")
+		}
+		// Next forward step reuses the refreshed cursor (1 fetch).
+		nextsBefore := opener.nextCalls.Load()
+		if got, err := s.listDirectoryPage(ctx, opener, nil, dir, 1, false); err != nil || got.PageIndex != 1 {
+			t.Fatalf("post-refresh page 1 = (%+v, %v)", got, err)
+		}
+		if opener.nextCalls.Load()-nextsBefore != 1 {
+			t.Fatalf("expected 1 incremental fetch after forceRefresh, got %d", opener.nextCalls.Load()-nextsBefore)
+		}
+	})
+
+	t.Run("concurrent browse calls, LRU cursor eviction, out-of-range pageIndex, and teardown close all cursors", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var dir catalog.DirectoryID
+		dir[0] = 0x44
+		pages := makeMultiPageCatalogFixture(t, dir, 4)
+		enteredPage1 := make(chan struct{})
+		releasePage1 := make(chan struct{})
+		var gateOnce sync.Once
+		opener := &fakeBrowseOpener{
+			pagesByDir: map[catalog.DirectoryID][]catalog.CatalogPage{dir: pages},
+			nextHook: func(ctx context.Context, d catalog.DirectoryID, idx int) error {
+				if d == dir && idx == 1 {
+					first := false
+					gateOnce.Do(func() {
+						first = true
+						close(enteredPage1)
+					})
+					if first {
+						select {
+						case <-releasePage1:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+				}
+				return nil
+			},
+		}
+
+		// Populate cursor at nextIndex = 1.
+		if _, err := s.listDirectoryPage(ctx, opener, nil, dir, 0, false); err != nil {
+			t.Fatal(err)
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			_, callErr := s.listDirectoryPage(ctx, opener, nil, dir, 1, false)
+			errCh <- callErr
+		}()
+		<-enteredPage1
+
+		// Concurrent call for page 2 must NOT share the checked-out cursor (would fail fakeBrowseCursor.inflight).
+		if got, err := s.listDirectoryPage(ctx, opener, nil, dir, 2, false); err != nil || got.PageIndex != 2 {
+			t.Fatalf("concurrent page 2 = (%+v, %v)", got, err)
+		}
+		close(releasePage1)
+		if callErr := <-errCh; callErr != nil {
+			t.Fatalf("first concurrent page 1 failed: %v", callErr)
+		}
+
+		// Huge out-of-range pageIndex must fail cleanly without overflow or leaking cursor.
+		if _, err := s.listDirectoryPage(ctx, opener, nil, dir, math.MaxUint32, false); !errors.Is(err, catalog.ErrPageSequence) {
+			t.Fatalf("out-of-range pageIndex err = %v, want ErrPageSequence", err)
+		}
+
+		// Open more than maxBrowseCursors distinct multi-page directories to trigger cursor LRU eviction.
+		for i := range maxBrowseCursors + 2 {
+			var other catalog.DirectoryID
+			other[0] = byte(0x60 + i)
+			opener.pagesByDir[other] = makeMultiPageCatalogFixture(t, other, 3)
+			if _, err := s.listDirectoryPage(ctx, opener, nil, other, 0, false); err != nil {
+				t.Fatalf("dir %d page 0: %v", i, err)
+			}
+		}
+		s.mu.Lock()
+		retained := len(s.browseCursors)
+		s.mu.Unlock()
+		if retained > maxBrowseCursors {
+			t.Fatalf("retained cursors = %d > maxBrowseCursors %d", retained, maxBrowseCursors)
+		}
+
+		// Teardown must close every remaining retained cursor.
+		_ = s.teardown()
+		if opener.opens.Load() != opener.closeCalls.Load() {
+			t.Fatalf("leaked cursors: opens=%d closes=%d", opener.opens.Load(), opener.closeCalls.Load())
+		}
+	})
 }

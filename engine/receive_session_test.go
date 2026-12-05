@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -29,6 +31,7 @@ type pipeFrameChannel struct {
 	done       chan struct{}
 	once       sync.Once
 	closed     chan struct{}
+	sentCount  atomic.Int64
 }
 
 func newFramePipe() (*pipeFrameChannel, *pipeFrameChannel) {
@@ -65,6 +68,7 @@ func (p *pipeFrameChannel) Send(ctx context.Context, frame framechannel.Frame) e
 	case <-ctx.Done():
 		return ctx.Err()
 	case p.send <- copied:
+		p.sentCount.Add(1)
 		return nil
 	}
 }
@@ -366,6 +370,134 @@ func TestOpenReceiveSessionRejectsInvalidLink(t *testing.T) {
 		Connectivity: ConnectivityAuto,
 	}); err == nil {
 		t.Fatal("expected error for invalid capability")
+	}
+}
+
+func TestReceiveSessionMultiPageBrowseReusesCursorInO1(t *testing.T) {
+	ctx := t.Context()
+	srcRoot := t.TempDir()
+	wideDir := filepath.Join(srcRoot, "wide")
+	if err := os.MkdirAll(wideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const totalFiles = catalog.MaxCatalogPageEntries*2 + 8
+	for i := range totalFiles {
+		name := filepath.Join(wideDir, fmt.Sprintf("f-%04d.txt", i))
+		if err := os.WriteFile(name, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const relayURL = "ws://memory.relay.example:8080"
+	senderEngine := newTestEngine(t, Config{})
+	prepared, err := liveshare.PrepareSender(ctx, liveshare.SenderConfig{
+		Source:           filesystem.ShareSource([]string{wideDir}),
+		Relays:           []string{relayURL},
+		RevisionCapacity: senderEngine.revisions,
+		CatalogBudget:    senderEngine.catalog,
+		CacheBudget:      senderEngine.cache,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = prepared.Close() })
+	if err := prepared.AuthorizeRegistration(); err != nil {
+		t.Fatal(err)
+	}
+	factory, err := prepared.NewRuntimeFactory(liveshare.RuntimeFactoryConfig{
+		TerminalConnectivity: noopTerminalConnectivity{},
+		PeerHandlers: sendersession.PeerHandlerFactoryFunc(func(sendersession.PeerSession) (sendersession.PeerHandler, error) {
+			return noopPeerHandler{}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = factory.Stop(context.Background(), "done") })
+
+	var receiverPipe *pipeFrameChannel
+	var pipeMu sync.Mutex
+	receiverEngine := newTestEngine(t, Config{
+		Receive: ReceiveDependencies{
+			ReceiverDial: func(_ context.Context, _ ReceiveDialRequest) (ReceiveConnection, error) {
+				senderCh, receiverCh := newFramePipe()
+				pipeMu.Lock()
+				receiverPipe = receiverCh
+				pipeMu.Unlock()
+				go func() {
+					if _, admitErr := factory.AdmitChannel(ctx, senderCh); admitErr != nil {
+						_ = senderCh.Close()
+					}
+				}()
+				return &inMemoryReceiveConn{
+					descriptor: prepared.Registration().Descriptor,
+					channel:    receiverCh,
+					done:       make(chan struct{}),
+				}, nil
+			},
+		},
+	})
+
+	session, err := receiverEngine.OpenReceiveSession(ctx, ReceiveSessionRequest{
+		Capability:   prepared.Capability(),
+		Connectivity: ConnectivityRelayOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	for {
+		changes := session.Changes()
+		snap := session.Snapshot()
+		if snap.State == ReceiveSessionConnected {
+			break
+		}
+		if snap.State == ReceiveSessionFailed || snap.State == ReceiveSessionStopped || snap.State == ReceiveSessionClosed {
+			t.Fatalf("session failed before connect: %+v", snap)
+		}
+		select {
+		case <-changes:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for connect: %+v", snap)
+		}
+	}
+
+	rootPage, err := session.ListDirectoryPage(ctx, catalog.DirectoryID{}, 0, false)
+	if err != nil || len(rootPage.Entries) != 1 {
+		t.Fatalf("list root = (%+v, %v)", rootPage, err)
+	}
+	wideID, ok := rootPage.Entries[0].DirectoryID()
+	if !ok {
+		t.Fatalf("expected wide directory entry, got %+v", rootPage.Entries[0])
+	}
+
+	pipeMu.Lock()
+	ch := receiverPipe
+	pipeMu.Unlock()
+
+	for wantPage := uint32(0); wantPage < 3; wantPage++ {
+		before := ch.sentCount.Load()
+		page, err := session.ListDirectoryPage(ctx, wideID, wantPage, false)
+		if err != nil {
+			t.Fatalf("list wide page %d: %v", wantPage, err)
+		}
+		if page.PageIndex != wantPage || page.PageCount != 3 || page.HasMore() != (wantPage < 2) {
+			t.Fatalf("page %d metadata mismatch: %+v", wantPage, page)
+		}
+		if delta := ch.sentCount.Load() - before; delta != 1 {
+			t.Fatalf("page %d sent %d frames, want exactly 1 (O(1) cursor reuse)", wantPage, delta)
+		}
+	}
+
+	// Backward pagination must hit browseCache with zero wire frames.
+	beforeBack := ch.sentCount.Load()
+	page1, err := session.ListDirectoryPage(ctx, wideID, 1, false)
+	if err != nil || page1.PageIndex != 1 || len(page1.Entries) != catalog.MaxCatalogPageEntries {
+		t.Fatalf("cached page 1 = (%+v, %v)", page1, err)
+	}
+	if delta := ch.sentCount.Load() - beforeBack; delta != 0 {
+		t.Fatalf("cached backward page sent %d frames, want 0", delta)
 	}
 }
 

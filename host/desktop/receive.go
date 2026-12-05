@@ -55,16 +55,18 @@ func (a *engineReceiveSessionAdapter) StreamFilePreview(ctx context.Context, req
 func (a *engineReceiveSessionAdapter) Close() { a.session.Close() }
 
 type browseTarget struct {
-	directoryID catalog.DirectoryID
-	pageIndex   uint32
-	breadcrumbs []ReceiveBreadcrumb
+	directoryID  catalog.DirectoryID
+	pageIndex    uint32
+	breadcrumbs  []ReceiveBreadcrumb
+	forceRefresh bool
 }
 
 func (t browseTarget) clone() browseTarget {
 	return browseTarget{
-		directoryID: t.directoryID,
-		pageIndex:   t.pageIndex,
-		breadcrumbs: append([]ReceiveBreadcrumb(nil), t.breadcrumbs...),
+		directoryID:  t.directoryID,
+		pageIndex:    t.pageIndex,
+		breadcrumbs:  append([]ReceiveBreadcrumb(nil), t.breadcrumbs...),
+		forceRefresh: t.forceRefresh,
 	}
 }
 
@@ -277,7 +279,10 @@ func (a *Application) receiveBrowseLocked(request Request) error {
 	}
 
 	if input.Retry && rec.failedBrowse != nil {
-		a.startBrowseLocked(rec, rec.failedBrowse.clone(), true)
+		// Preserve whether the failed operation was an explicit refresh so retrying a
+		// failed page turn does not invalidate already-cached prefix pages.
+		retryTarget := rec.failedBrowse.clone()
+		a.startBrowseLocked(rec, retryTarget, retryTarget.forceRefresh || input.ForceRefresh)
 		return nil
 	}
 	target, err := resolveBrowseTarget(rec, input)
@@ -424,6 +429,7 @@ func (a *Application) startBrowseLocked(rec *receiveSessionRecord, target browse
 	rec.browseSeq++
 	seq := rec.browseSeq
 	pending := target.clone()
+	pending.forceRefresh = forceRefresh
 	rec.activeBrowse = &browseLoadState{target: pending}
 	rec.pageError = nil
 	rec.failedBrowse = nil

@@ -159,22 +159,11 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPages(
 	directory catalog.DirectoryID,
 	mode catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
-	pipelining, err := catalogflow.PagePipeliningForMode(mode)
-	if err != nil {
-		return nil, dependencies.classifyCatalog(ctx, err)
-	}
-	return dependencies.OpenDirectoryPagesWithPipeline(ctx, directory, pipelining)
-}
-
-// OpenDirectoryPagesWithPipeline consumes a prefetched directory snapshot when
-// available or opens a live cursor configured with the given page pipelining.
-func (dependencies receiverTransferDependencies) OpenDirectoryPagesWithPipeline(
-	ctx context.Context,
-	directory catalog.DirectoryID,
-	pipelining catalogflow.PagePipelining,
-) (catalog.DirectoryPageCursor, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if !mode.Valid() {
+		return nil, dependencies.classifyCatalog(ctx, catalogflow.ErrInvalidRequest)
 	}
 	if dependencies.runtime != nil && dependencies.runtime.core != nil &&
 		dependencies.runtime.Lifetime().Err() == nil {
@@ -185,7 +174,7 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPagesWithPipeline(
 			}, nil
 		}
 	}
-	return dependencies.openDirectoryPagesLive(ctx, directory, pipelining)
+	return dependencies.openDirectoryPagesLive(ctx, directory, mode)
 }
 
 // OpenDirectoryPagesLive bypasses any shape-resolution prefetch cache and opens
@@ -194,15 +183,15 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPagesLive(
 	ctx context.Context,
 	directory catalog.DirectoryID,
 ) (catalog.DirectoryPageCursor, error) {
-	return dependencies.openDirectoryPagesLive(ctx, directory, catalogflow.PagePipeliningDisabled())
+	return dependencies.openDirectoryPagesLive(ctx, directory, catalog.PageReadOnDemand)
 }
 
 func (dependencies receiverTransferDependencies) openDirectoryPagesLive(
 	ctx context.Context,
 	directory catalog.DirectoryID,
-	pipelining catalogflow.PagePipelining,
+	mode catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
-	cursor, err := dependencies.runtime.catalog.OpenDirectoryPagesWithPipeline(ctx, directory, pipelining)
+	cursor, err := dependencies.runtime.catalog.OpenDirectoryPages(ctx, directory, mode)
 	if err != nil {
 		return nil, dependencies.classifyCatalog(ctx, err)
 	}

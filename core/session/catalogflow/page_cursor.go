@@ -24,24 +24,7 @@ func (c *Client) OpenDirectoryPages(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	pipelining, err := PagePipeliningForMode(mode)
-	if err != nil {
-		return nil, err
-	}
-	return c.OpenDirectoryPagesWithPipeline(ctx, directory, pipelining)
-}
-
-// OpenDirectoryPagesWithPipeline creates a forward-only generation cursor with
-// bounded lookahead pipelining once page 0 reveals the generation and page count.
-func (c *Client) OpenDirectoryPagesWithPipeline(
-	ctx context.Context,
-	directory catalog.DirectoryID,
-	pipelining PagePipelining,
-) (catalog.DirectoryPageCursor, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if directory.IsZero() {
+	if !mode.Valid() || directory.IsZero() {
 		return nil, ErrInvalidRequest
 	}
 	c.mu.Lock()
@@ -49,13 +32,13 @@ func (c *Client) OpenDirectoryPagesWithPipeline(
 	if c.stopped {
 		return nil, ErrClientClosed
 	}
-	return &pageCursor{client: c, directory: directory, pipelining: pipelining}, nil
+	return &pageCursor{client: c, directory: directory, mode: mode}, nil
 }
 
 type pageCursor struct {
-	client     *Client
-	directory  catalog.DirectoryID
-	pipelining PagePipelining
+	client    *Client
+	directory catalog.DirectoryID
+	mode      catalog.PageReadMode
 
 	mu         sync.Mutex
 	generation catalog.DirectoryGeneration
@@ -220,7 +203,7 @@ func (cursor *pageCursor) maybeStartPipelineLocked() *pagePipeline {
 	if cursor.terminal || cursor.nextIndex != 1 || cursor.client.maxConcurrent <= 1 {
 		return nil
 	}
-	maxIdx, ok := cursor.pipelining.maxIndex(cursor.pageCount, cursor.client.maxPages)
+	maxIdx, ok := pipelineMaxIndex(cursor.mode, cursor.pageCount, cursor.client.maxPages)
 	if !ok {
 		return nil
 	}

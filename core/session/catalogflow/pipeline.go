@@ -8,65 +8,11 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 )
 
-type pagePipelineMode uint8
-
-const (
-	pagePipelineDisabled pagePipelineMode = iota
-	pagePipelineFull
-	pagePipelineThrough
-)
-
-// PagePipelining configures bounded sliding-window pipelining on a forward-only
-// directory page cursor once page 0 reveals the generation and exact page count.
-type PagePipelining struct {
-	mode          pagePipelineMode
-	lastPageIndex uint32
-}
-
-// PagePipeliningDisabled fetches each page strictly on demand when Next is called.
-func PagePipeliningDisabled() PagePipelining { return PagePipelining{} }
-
-// PagePipeliningFull pipelines remaining pages through the terminal page within
-// the client's bounded sliding window.
-func PagePipeliningFull() PagePipelining { return PagePipelining{mode: pagePipelineFull} }
-
-// PagePipeliningThrough pipelines pages only up to lastPageIndex inclusive.
-// PagePipeliningThrough(0) performs zero speculative pipelining beyond page 0.
-func PagePipeliningThrough(lastPageIndex uint32) PagePipelining {
-	if lastPageIndex == 0 {
-		return PagePipeliningDisabled()
-	}
-	return PagePipelining{mode: pagePipelineThrough, lastPageIndex: lastPageIndex}
-}
-
-// PagePipeliningForMode maps a consumer PageReadMode onto its page pipelining policy.
-func PagePipeliningForMode(mode catalog.PageReadMode) (PagePipelining, error) {
-	switch mode {
-	case catalog.PageReadOnDemand:
-		return PagePipeliningDisabled(), nil
-	case catalog.PageReadContinuous:
-		return PagePipeliningFull(), nil
-	default:
-		return PagePipelining{}, ErrInvalidRequest
-	}
-}
-
-func (p PagePipelining) maxIndex(pageCount, clientMaxPages uint32) (uint32, bool) {
-	if pageCount <= 1 || clientMaxPages <= 1 {
+func pipelineMaxIndex(mode catalog.PageReadMode, pageCount, clientMaxPages uint32) (uint32, bool) {
+	if mode != catalog.PageReadContinuous || pageCount <= 1 || clientMaxPages <= 1 {
 		return 0, false
 	}
-	limit := min(pageCount, clientMaxPages) - 1
-	switch p.mode {
-	case pagePipelineFull:
-	case pagePipelineThrough:
-		limit = min(limit, p.lastPageIndex)
-	default:
-		return 0, false
-	}
-	if limit == 0 {
-		return 0, false
-	}
-	return limit, true
+	return min(pageCount, clientMaxPages) - 1, true
 }
 
 // speculativePageLimit reserves one sender catalog worker for interactive

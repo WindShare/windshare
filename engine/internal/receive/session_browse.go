@@ -13,6 +13,32 @@ import (
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 )
 
+type browseCursorOpener interface {
+	OpenDirectoryPages(context.Context, catalog.DirectoryID, catalog.PageReadMode) (catalog.DirectoryPageCursor, error)
+}
+
+type cachedBrowsePageEntry struct {
+	page    catalog.CatalogPage
+	bytes   uint64
+	touched uint64
+}
+
+type browseCacheEntry struct {
+	directory  catalog.DirectoryID
+	generation catalog.DirectoryGeneration
+	pageCount  uint32
+	pages      map[uint32]cachedBrowsePageEntry
+	bytes      uint64
+	touched    uint64
+}
+
+type browseCursorEntry struct {
+	directory catalog.DirectoryID
+	cursor    catalog.DirectoryPageCursor
+	nextIndex uint32
+	touched   uint64
+}
+
 func (s *Session) ListDirectoryPage(
 	ctx context.Context,
 	directory catalog.DirectoryID,
@@ -31,6 +57,21 @@ func (s *Session) ListDirectoryPage(
 	if directory.IsZero() {
 		directory = root
 	}
+	return s.listDirectoryPage(ctx, cont, func(dir catalog.DirectoryID, pages []catalog.CatalogPage) {
+		if runtime := cont.Runtime(); runtime != nil {
+			runtime.RecordPrefetchedDirectory(dir, pages)
+		}
+	}, directory, pageIndex, forceRefresh)
+}
+
+func (s *Session) listDirectoryPage(
+	ctx context.Context,
+	opener browseCursorOpener,
+	recordPrefetch func(catalog.DirectoryID, []catalog.CatalogPage),
+	directory catalog.DirectoryID,
+	pageIndex uint32,
+	forceRefresh bool,
+) (DirectoryPage, error) {
 	if !forceRefresh {
 		if cached, ok := s.cachedBrowsePage(directory, pageIndex); ok {
 			return cached, nil
@@ -47,17 +88,38 @@ func (s *Session) ListDirectoryPage(
 	finishBrowseScan := s.beginBrowseScan(directory)
 	defer finishBrowseScan()
 
-	cursor, err := cont.OpenDirectoryPagesThrough(browseCtx, directory, pageIndex)
-	if err != nil {
-		return DirectoryPage{}, err
+	var (
+		cursor       catalog.DirectoryPageCursor
+		currentIndex uint32
+	)
+	if forceRefresh {
+		s.dropBrowseCursor(directory)
+	} else {
+		cursor, currentIndex = s.takeBrowseCursor(directory, pageIndex)
 	}
-	defer func() { _ = cursor.Close() }()
+	if cursor == nil {
+		opened, err := opener.OpenDirectoryPages(browseCtx, directory, catalog.PageReadOnDemand)
+		if err != nil {
+			return DirectoryPage{}, err
+		}
+		cursor = opened
+		currentIndex = 0
+	}
+	// Never return a cursor to the cache after an error or cancellation: a
+	// mid-reconnect replay failure in receivercontinuation can leave the cursor
+	// out of sync with currentIndex.
+	keepCursor := false
+	defer func() {
+		if !keepCursor && cursor != nil {
+			_ = cursor.Close()
+		}
+	}()
 
-	pages := make([]catalog.CatalogPage, 0, pageIndex+1)
-	var totalBytes uint64
+	initialCap := min(uint64(pageIndex-currentIndex)+1, 16)
+	fetched := make([]catalog.CatalogPage, 0, initialCap)
 	var target catalog.CatalogPage
 	var found bool
-	for currentIndex := uint32(0); currentIndex <= pageIndex; currentIndex++ {
+	for {
 		page, ok, nextErr := cursor.Next(browseCtx)
 		if nextErr != nil {
 			return DirectoryPage{}, nextErr
@@ -65,11 +127,15 @@ func (s *Session) ListDirectoryPage(
 		if !ok {
 			break
 		}
-		pages = append(pages, page)
-		totalBytes += page.EstimatedMemoryBytes()
-		if currentIndex == pageIndex {
+		if page.PageIndex() != currentIndex {
+			return DirectoryPage{}, catalog.ErrPageSequence
+		}
+		fetched = append(fetched, page)
+		currentIndex++
+		if page.PageIndex() == pageIndex {
 			target = page
 			found = true
+			break
 		}
 		if page.Terminal() {
 			break
@@ -79,21 +145,36 @@ func (s *Session) ListDirectoryPage(
 		return DirectoryPage{}, catalog.ErrPageSequence
 	}
 
-	s.storeBrowsePages(directory, pages, totalBytes)
-	if target.Terminal() && totalBytes > 0 && totalBytes <= receiversession.MaxPrefetchedDirectoryBytes {
-		if runtime := cont.Runtime(); runtime != nil {
-			runtime.RecordPrefetchedDirectory(directory, pages)
+	s.storeBrowsePages(directory, fetched, forceRefresh)
+	if target.Terminal() {
+		s.dropBrowseCursor(directory)
+		if recordPrefetch != nil {
+			if fullPages, ok := s.completeCachedDirectoryPages(
+				directory,
+				target.Generation(),
+				target.PageCount(),
+				receiversession.MaxPrefetchedDirectoryBytes,
+			); ok {
+				recordPrefetch(directory, fullPages)
+			}
 		}
+	} else {
+		s.returnBrowseCursor(directory, cursor, currentIndex, forceRefresh)
+		keepCursor = true
 	}
 
+	return directoryPageFromCatalog(directory, target), nil
+}
+
+func directoryPageFromCatalog(directory catalog.DirectoryID, page catalog.CatalogPage) DirectoryPage {
 	return DirectoryPage{
 		DirectoryID:  directory,
-		Generation:   target.Generation(),
-		PageIndex:    target.PageIndex(),
-		PageCount:    target.PageCount(),
-		OmittedCount: target.OmittedCount(),
-		Entries:      target.Entries(),
-	}, nil
+		Generation:   page.Generation(),
+		PageIndex:    page.PageIndex(),
+		PageCount:    page.PageCount(),
+		OmittedCount: page.OmittedCount(),
+		Entries:      page.Entries(),
+	}
 }
 
 // ContentLease binds one attached ReceiveTask to an open Session without
@@ -329,28 +410,33 @@ func (s *Session) observeCatalogScanProgress(_ context.Context, progress receive
 	return nil
 }
 
+func (s *Session) browseCacheLimitLocked() uint64 {
+	if s.browseCacheMaxBytes > 0 {
+		return s.browseCacheMaxBytes
+	}
+	return maxBrowseCacheBytes
+}
+
 func (s *Session) cachedBrowsePage(directory catalog.DirectoryID, pageIndex uint32) (DirectoryPage, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := s.browseCache[directory]
-	if entry == nil || int(pageIndex) >= len(entry.pages) {
+	if entry == nil {
+		return DirectoryPage{}, false
+	}
+	cached, ok := entry.pages[pageIndex]
+	if !ok {
 		return DirectoryPage{}, false
 	}
 	s.browseCacheClock++
 	entry.touched = s.browseCacheClock
-	page := entry.pages[pageIndex]
-	return DirectoryPage{
-		DirectoryID:  directory,
-		Generation:   page.Generation(),
-		PageIndex:    page.PageIndex(),
-		PageCount:    page.PageCount(),
-		OmittedCount: page.OmittedCount(),
-		Entries:      page.Entries(),
-	}, true
+	cached.touched = s.browseCacheClock
+	entry.pages[pageIndex] = cached
+	return directoryPageFromCatalog(directory, cached.page), true
 }
 
-func (s *Session) storeBrowsePages(directory catalog.DirectoryID, pages []catalog.CatalogPage, totalBytes uint64) {
-	if len(pages) == 0 || totalBytes == 0 || totalBytes > maxBrowseCacheBytes {
+func (s *Session) storeBrowsePages(directory catalog.DirectoryID, pages []catalog.CatalogPage, replaceDir bool) {
+	if len(pages) == 0 {
 		return
 	}
 	s.mu.Lock()
@@ -358,30 +444,102 @@ func (s *Session) storeBrowsePages(directory catalog.DirectoryID, pages []catalo
 	if s.closing || s.browseCache == nil {
 		return
 	}
+	limit := s.browseCacheLimitLocked()
+	generation := pages[0].Generation()
+	pageCount := pages[0].PageCount()
 	if existing := s.browseCache[directory]; existing != nil {
-		s.browseCacheBytes -= existing.bytes
-		delete(s.browseCache, directory)
-	}
-	for len(s.browseCache) >= maxBrowseCacheDirs || totalBytes > maxBrowseCacheBytes-s.browseCacheBytes {
-		if !s.evictOldestBrowseEntryLocked() {
-			return
+		if replaceDir || existing.generation != generation || existing.pageCount != pageCount {
+			s.browseCacheBytes -= existing.bytes
+			delete(s.browseCache, directory)
 		}
 	}
-	s.browseCacheClock++
-	s.browseCache[directory] = &browseCacheEntry{
-		directory:  directory,
-		generation: pages[0].Generation(),
-		pages:      append([]catalog.CatalogPage(nil), pages...),
-		bytes:      totalBytes,
-		touched:    s.browseCacheClock,
+	for _, page := range pages {
+		pageBytes := page.EstimatedMemoryBytes()
+		if pageBytes == 0 || pageBytes > limit {
+			continue
+		}
+		entry := s.browseCache[directory]
+		if entry == nil {
+			for len(s.browseCache) >= maxBrowseCacheDirs {
+				if !s.evictOldestOtherBrowseDirLocked(directory) {
+					return
+				}
+			}
+			entry = &browseCacheEntry{
+				directory:  directory,
+				generation: generation,
+				pageCount:  pageCount,
+				pages:      make(map[uint32]cachedBrowsePageEntry),
+			}
+			s.browseCache[directory] = entry
+		}
+		if prev, exists := entry.pages[page.PageIndex()]; exists {
+			entry.bytes -= prev.bytes
+			s.browseCacheBytes -= prev.bytes
+			delete(entry.pages, page.PageIndex())
+		}
+		for s.browseCacheBytes > limit || pageBytes > limit-s.browseCacheBytes {
+			if s.evictOldestOtherBrowseDirLocked(directory) {
+				continue
+			}
+			// Keep a sliding window of recent pages for wide directories that
+			// exceed the cache budget so backward pagination stays hot.
+			if !s.evictOldestPageInEntryLocked(entry) {
+				break
+			}
+		}
+		if s.browseCacheBytes > limit || pageBytes > limit-s.browseCacheBytes {
+			continue
+		}
+		s.browseCacheClock++
+		entry.touched = s.browseCacheClock
+		entry.pages[page.PageIndex()] = cachedBrowsePageEntry{
+			page:    page,
+			bytes:   pageBytes,
+			touched: s.browseCacheClock,
+		}
+		entry.bytes += pageBytes
+		s.browseCacheBytes += pageBytes
 	}
-	s.browseCacheBytes += totalBytes
+	if entry := s.browseCache[directory]; entry != nil && len(entry.pages) == 0 {
+		delete(s.browseCache, directory)
+	}
 }
 
-func (s *Session) evictOldestBrowseEntryLocked() bool {
+func (s *Session) completeCachedDirectoryPages(
+	directory catalog.DirectoryID,
+	generation catalog.DirectoryGeneration,
+	pageCount uint32,
+	maxBytes uint64,
+) ([]catalog.CatalogPage, bool) {
+	if pageCount == 0 || maxBytes == 0 {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.browseCache[directory]
+	if entry == nil || entry.generation != generation || entry.pageCount != pageCount ||
+		uint32(len(entry.pages)) != pageCount || entry.bytes == 0 || entry.bytes > maxBytes {
+		return nil, false
+	}
+	pages := make([]catalog.CatalogPage, pageCount)
+	for index := range pageCount {
+		cached, ok := entry.pages[index]
+		if !ok {
+			return nil, false
+		}
+		pages[index] = cached.page
+	}
+	return pages, true
+}
+
+func (s *Session) evictOldestOtherBrowseDirLocked(keep catalog.DirectoryID) bool {
 	var oldestKey catalog.DirectoryID
 	var oldest *browseCacheEntry
 	for key, entry := range s.browseCache {
+		if key == keep {
+			continue
+		}
 		if oldest == nil || entry.touched < oldest.touched {
 			oldestKey = key
 			oldest = entry
@@ -393,4 +551,124 @@ func (s *Session) evictOldestBrowseEntryLocked() bool {
 	s.browseCacheBytes -= oldest.bytes
 	delete(s.browseCache, oldestKey)
 	return true
+}
+
+func (s *Session) evictOldestPageInEntryLocked(entry *browseCacheEntry) bool {
+	var (
+		oldestIndex uint32
+		oldest      cachedBrowsePageEntry
+		found       bool
+	)
+	for index, cached := range entry.pages {
+		if !found || cached.touched < oldest.touched {
+			oldestIndex = index
+			oldest = cached
+			found = true
+		}
+	}
+	if !found {
+		return false
+	}
+	entry.bytes -= oldest.bytes
+	s.browseCacheBytes -= oldest.bytes
+	delete(entry.pages, oldestIndex)
+	return true
+}
+
+// takeBrowseCursor checks out exclusive ownership of a cached forward cursor so
+// concurrent ListDirectoryPage calls never contend on one DirectoryPageCursor.
+func (s *Session) takeBrowseCursor(directory catalog.DirectoryID, targetPage uint32) (catalog.DirectoryPageCursor, uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.browseCursors == nil {
+		return nil, 0
+	}
+	entry := s.browseCursors[directory]
+	if entry == nil || entry.nextIndex > targetPage {
+		return nil, 0
+	}
+	delete(s.browseCursors, directory)
+	return entry.cursor, entry.nextIndex
+}
+
+func (s *Session) returnBrowseCursor(
+	directory catalog.DirectoryID,
+	cursor catalog.DirectoryPageCursor,
+	nextIndex uint32,
+	replace bool,
+) {
+	if cursor == nil {
+		return
+	}
+	var toClose []catalog.DirectoryPageCursor
+	s.mu.Lock()
+	if s.closing || s.browseCursors == nil {
+		toClose = append(toClose, cursor)
+		s.mu.Unlock()
+		closeBrowseCursors(toClose)
+		return
+	}
+	if existing := s.browseCursors[directory]; existing != nil {
+		if !replace && existing.nextIndex >= nextIndex {
+			toClose = append(toClose, cursor)
+			s.mu.Unlock()
+			closeBrowseCursors(toClose)
+			return
+		}
+		toClose = append(toClose, existing.cursor)
+		delete(s.browseCursors, directory)
+	}
+	for len(s.browseCursors) >= maxBrowseCursors {
+		evicted := s.evictOldestBrowseCursorLocked()
+		if evicted == nil {
+			break
+		}
+		toClose = append(toClose, evicted)
+	}
+	s.browseCursorClock++
+	s.browseCursors[directory] = &browseCursorEntry{
+		directory: directory,
+		cursor:    cursor,
+		nextIndex: nextIndex,
+		touched:   s.browseCursorClock,
+	}
+	s.mu.Unlock()
+	closeBrowseCursors(toClose)
+}
+
+func (s *Session) dropBrowseCursor(directory catalog.DirectoryID) {
+	s.mu.Lock()
+	var cursor catalog.DirectoryPageCursor
+	if existing := s.browseCursors[directory]; existing != nil {
+		cursor = existing.cursor
+		delete(s.browseCursors, directory)
+	}
+	s.mu.Unlock()
+	if cursor != nil {
+		_ = cursor.Close()
+	}
+}
+
+func (s *Session) evictOldestBrowseCursorLocked() catalog.DirectoryPageCursor {
+	var oldestKey catalog.DirectoryID
+	var oldest *browseCursorEntry
+	for key, entry := range s.browseCursors {
+		if oldest == nil || entry.touched < oldest.touched {
+			oldestKey = key
+			oldest = entry
+		}
+	}
+	if oldest == nil {
+		return nil
+	}
+	delete(s.browseCursors, oldestKey)
+	return oldest.cursor
+}
+
+func closeBrowseCursors(cursors []catalog.DirectoryPageCursor) {
+	for _, cursor := range cursors {
+		if cursor != nil {
+			_ = cursor.Close()
+		}
+	}
 }

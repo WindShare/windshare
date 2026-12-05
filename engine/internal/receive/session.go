@@ -23,6 +23,7 @@ import (
 const (
 	maxBrowseCacheDirs    = 16
 	maxBrowseCacheBytes   = uint64(2) << 20
+	maxBrowseCursors      = 4
 	scanProgressMinPeriod = 100 * time.Millisecond
 )
 
@@ -83,14 +84,6 @@ type SessionResult struct {
 	Connectivity downloadmetrics.Snapshot
 }
 
-type browseCacheEntry struct {
-	directory  catalog.DirectoryID
-	generation catalog.DirectoryGeneration
-	pages      []catalog.CatalogPage
-	bytes      uint64
-	touched    uint64
-}
-
 // Session owns a joined share connection for progressive directory browsing and
 // optional zero-rehandshake download attachment across protocol generations.
 type Session struct {
@@ -128,10 +121,13 @@ type Session struct {
 	activeSession    *getReceiverSession
 	activeExecution  *getTransferExecution
 	replacementErr   error
-	attachedTrackers map[*ContentLease]*Tracker
-	browseCache      map[catalog.DirectoryID]*browseCacheEntry
-	browseCacheBytes uint64
-	browseCacheClock uint64
+	attachedTrackers    map[*ContentLease]*Tracker
+	browseCache         map[catalog.DirectoryID]*browseCacheEntry
+	browseCacheBytes    uint64
+	browseCacheMaxBytes uint64
+	browseCacheClock    uint64
+	browseCursors       map[catalog.DirectoryID]*browseCursorEntry
+	browseCursorClock   uint64
 }
 
 func NewSession(request SessionRequest, deps Dependencies) (*Session, error) {
@@ -153,9 +149,11 @@ func NewSession(request SessionRequest, deps Dependencies) (*Session, error) {
 		cancel:           cancel,
 		state:            SessionConnecting,
 		contentReady:     make(chan struct{}),
-		attachedTrackers: make(map[*ContentLease]*Tracker),
-		activeBrowses:    make(map[catalog.DirectoryID]int),
-		browseCache:      make(map[catalog.DirectoryID]*browseCacheEntry),
+		attachedTrackers:    make(map[*ContentLease]*Tracker),
+		activeBrowses:       make(map[catalog.DirectoryID]int),
+		browseCache:         make(map[catalog.DirectoryID]*browseCacheEntry),
+		browseCacheMaxBytes: maxBrowseCacheBytes,
+		browseCursors:       make(map[catalog.DirectoryID]*browseCursorEntry),
 	}, nil
 }
 
@@ -457,14 +455,19 @@ func (s *Session) teardown() error {
 	activeExecution := s.activeExecution
 	native := s.options.native
 	obs := s.observation
+	browseCursors := s.browseCursors
 	s.activeSession = nil
 	s.activeExecution = nil
 	s.continuation = nil
 	s.options.native = nil
 	s.browseCache = nil
 	s.browseCacheBytes = 0
+	s.browseCursors = nil
 	s.mu.Unlock()
 
+	for _, entry := range browseCursors {
+		_ = entry.cursor.Close()
+	}
 	activeExecution.Close()
 	activeSession.Close()
 	var cleanupErr error

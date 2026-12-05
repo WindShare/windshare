@@ -15,18 +15,10 @@ func (s *Session) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	pipelining, err := catalogflow.PagePipeliningForMode(mode)
-	if err != nil {
-		return nil, err
+	if !mode.Valid() {
+		return nil, catalogflow.ErrInvalidRequest
 	}
-	return s.openDirectoryPages(ctx, id, false, pipelining)
-}
-
-// OpenDirectoryPagesThrough bounds page pipelining to pages 0..lastPageIndex
-// inclusive so UI browsing accelerates multi-page navigation without speculative
-// fetches beyond the requested page.
-func (s *Session) OpenDirectoryPagesThrough(ctx context.Context, id catalog.DirectoryID, lastPageIndex uint32) (catalog.DirectoryPageCursor, error) {
-	return s.openDirectoryPages(ctx, id, false, catalogflow.PagePipeliningThrough(lastPageIndex))
+	return s.openDirectoryPages(ctx, id, false, mode)
 }
 
 type continuationShapeCatalog struct {
@@ -34,16 +26,16 @@ type continuationShapeCatalog struct {
 }
 
 func (c continuationShapeCatalog) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
-	return c.session.openDirectoryPages(ctx, id, true, catalogflow.PagePipeliningDisabled())
+	return c.session.openDirectoryPages(ctx, id, true, catalog.PageReadOnDemand)
 }
 
-func (s *Session) openDirectoryPages(ctx context.Context, id catalog.DirectoryID, recordPrefetch bool, pipelining catalogflow.PagePipelining) (catalog.DirectoryPageCursor, error) {
+func (s *Session) openDirectoryPages(ctx context.Context, id catalog.DirectoryID, recordPrefetch bool, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
 	cursor := &directoryCursor{
 		owner:          s,
 		directory:      id,
 		live:           recordPrefetch,
 		recordPrefetch: recordPrefetch,
-		pipelining:     pipelining,
+		mode:           mode,
 	}
 	if err := cursor.open(ctx); err != nil {
 		return nil, err
@@ -56,7 +48,7 @@ type directoryCursor struct {
 	directory       catalog.DirectoryID
 	runtime         *receiversession.Runtime
 	cursor          catalog.DirectoryPageCursor
-	pipelining      catalogflow.PagePipelining
+	mode            catalog.PageReadMode
 	count           uint32
 	commitment      catalog.PageCommitment
 	closed          bool
@@ -77,7 +69,7 @@ func (c *directoryCursor) open(ctx context.Context) error {
 		if c.live {
 			c.cursor, err = dependencies.OpenDirectoryPagesLive(ctx, c.directory)
 		} else {
-			c.cursor, err = dependencies.OpenDirectoryPagesWithPipeline(ctx, c.directory, c.pipelining)
+			c.cursor, err = dependencies.OpenDirectoryPages(ctx, c.directory, c.mode)
 		}
 		if err == nil {
 			return nil

@@ -98,6 +98,50 @@ func TestReceiveBrowseAtomicCommitAndFailedTargetRetry(t *testing.T) {
 	if len(docsSnap.ReceiveSession.Entries) != 1 || docsSnap.ReceiveSession.Entries[0].CanonicalPath != "docs/guide.md" {
 		t.Fatalf("unexpected retried entries: %+v", docsSnap.ReceiveSession.Entries)
 	}
+	fakeSession.mu.Lock()
+	normalRetryForce := fakeSession.forceRefreshes[len(fakeSession.forceRefreshes)-1]
+	fakeSession.pageErr = errors.New("transient refresh error")
+	fakeSession.mu.Unlock()
+	if normalRetryForce {
+		t.Fatalf("retrying a failed normal navigation should preserve forceRefresh=false")
+	}
+
+	// Failing an explicit force_refresh and retrying must preserve forceRefresh=true.
+	if res := app.execute(Request{
+		ID:      "4",
+		Command: "receive_browse",
+		Receive: &ReceiveInput{
+			SessionID:    docsSnap.ReceiveSession.SessionID,
+			ForceRefresh: true,
+		},
+	}); res.Error != nil {
+		t.Fatalf("force refresh rejected: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && s.ReceiveSession.PageError != nil
+	})
+	fakeSession.mu.Lock()
+	fakeSession.pageErr = nil
+	fakeSession.mu.Unlock()
+	if res := app.execute(Request{
+		ID:      "5",
+		Command: "receive_browse",
+		Receive: &ReceiveInput{
+			SessionID: docsSnap.ReceiveSession.SessionID,
+			Retry:     true,
+		},
+	}); res.Error != nil {
+		t.Fatalf("retry refresh rejected: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && s.ReceiveSession.PageError == nil
+	})
+	fakeSession.mu.Lock()
+	refreshRetryForce := fakeSession.forceRefreshes[len(fakeSession.forceRefreshes)-1]
+	fakeSession.mu.Unlock()
+	if !refreshRetryForce {
+		t.Fatalf("retrying a failed explicit refresh must preserve forceRefresh=true")
+	}
 }
 
 func TestReceiveSingleFolderAutoEnterPreservesCanonicalPathsAndAvoidsSingleFileMisclassification(t *testing.T) {
