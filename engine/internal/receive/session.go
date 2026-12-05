@@ -93,12 +93,11 @@ type Session struct {
 	deps         Dependencies
 	runner       *runner
 
-	ready         chan struct{}
-	lifetime      context.Context
-	cancel        context.CancelFunc
-	attached      sync.WaitGroup
-	browseCache   *browsecache.PageCache
-	browseCursors *browsecache.CursorPool
+	ready    chan struct{}
+	lifetime context.Context
+	cancel   context.CancelFunc
+	attached sync.WaitGroup
+	browse   *browsecache.Store
 
 	mu               sync.Mutex
 	state            SessionState
@@ -148,8 +147,7 @@ func NewSession(request SessionRequest, deps Dependencies) (*Session, error) {
 		contentReady:     make(chan struct{}),
 		attachedTrackers: make(map[*ContentLease]*Tracker),
 		activeBrowses:    make(map[catalog.DirectoryID]int),
-		browseCache:      browsecache.NewPageCache(maxBrowseCacheDirs, maxBrowseCacheBytes),
-		browseCursors:    browsecache.NewCursorPool(maxBrowseCursors),
+		browse:           browsecache.NewStore(maxBrowseCacheDirs, maxBrowseCacheBytes, maxBrowseCursors),
 	}, nil
 }
 
@@ -443,9 +441,8 @@ func (s *Session) teardown() error {
 		cont.Close()
 	}
 	// Close browse state before draining attached calls so idle cursors cancel
-	// immediately and finishing calls cannot repopulate cache or cursor pool.
-	s.browseCache.Close()
-	s.browseCursors.Close()
+	// immediately and finishing calls cannot repopulate cached pages or cursors.
+	s.browse.Close()
 	// Wait for every attached browse call and transfer job to observe lifetime
 	// cancellation and finish before releasing transport/native authority.
 	s.attached.Wait()

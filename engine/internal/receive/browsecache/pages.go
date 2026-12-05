@@ -1,0 +1,160 @@
+package browsecache
+
+import "github.com/windshare/windshare/core/catalog"
+
+type cachedPageEntry struct {
+	page    catalog.CatalogPage
+	bytes   uint64
+	touched uint64
+}
+
+func (s *Store) storePagesLocked(dir *dirState, pages []catalog.CatalogPage) {
+	limit := s.maxBytesLimitLocked()
+	maxDirs := s.maxDirsLimitLocked()
+	for _, page := range pages {
+		pageBytes := page.EstimatedMemoryBytes()
+		if pageBytes == 0 || pageBytes > limit {
+			continue
+		}
+		if !dir.inPageCache {
+			for s.cachedDirs >= maxDirs {
+				if !s.evictOldestOtherCachedDirLocked(dir.directory) {
+					return
+				}
+			}
+		}
+		if prev, exists := dir.pages[page.PageIndex()]; exists {
+			dir.bytes -= prev.bytes
+			s.cachedBytes -= prev.bytes
+			delete(dir.pages, page.PageIndex())
+			if len(dir.pages) == 0 && dir.inPageCache {
+				dir.inPageCache = false
+				s.cachedDirs--
+			}
+		}
+		for s.cachedBytes > limit || pageBytes > limit-s.cachedBytes {
+			if s.evictOldestOtherCachedDirLocked(dir.directory) {
+				continue
+			}
+			// Keep a sliding window of recent pages for wide directories that
+			// exceed the cache budget so backward pagination stays hot.
+			if !s.evictOldestPageLocked(dir) {
+				break
+			}
+		}
+		if s.cachedBytes > limit || pageBytes > limit-s.cachedBytes {
+			continue
+		}
+		if dir.pages == nil {
+			dir.pages = make(map[uint32]cachedPageEntry)
+		}
+		if !dir.inPageCache {
+			dir.inPageCache = true
+			s.cachedDirs++
+		}
+		s.clock++
+		dir.pageTouched = s.clock
+		dir.pages[page.PageIndex()] = cachedPageEntry{
+			page:    page,
+			bytes:   pageBytes,
+			touched: s.clock,
+		}
+		dir.bytes += pageBytes
+		s.cachedBytes += pageBytes
+	}
+}
+
+func (s *Store) clearDirPagesLocked(dir *dirState) {
+	if !dir.inPageCache {
+		dir.pages = nil
+		dir.bytes = 0
+		return
+	}
+	s.cachedBytes -= dir.bytes
+	dir.bytes = 0
+	dir.pages = nil
+	dir.inPageCache = false
+	s.cachedDirs--
+}
+
+func (s *Store) completePagesLocked(
+	dir *dirState,
+	generation catalog.DirectoryGeneration,
+	pageCount uint32,
+	maxBytes uint64,
+) ([]catalog.CatalogPage, bool) {
+	if pageCount == 0 || maxBytes == 0 || !dir.inPageCache {
+		return nil, false
+	}
+	if dir.generation != generation || dir.pageCount != pageCount ||
+		uint32(len(dir.pages)) != pageCount || dir.bytes == 0 || dir.bytes > maxBytes {
+		return nil, false
+	}
+	pages := make([]catalog.CatalogPage, pageCount)
+	for index := range pageCount {
+		cached, ok := dir.pages[index]
+		if !ok {
+			return nil, false
+		}
+		pages[index] = cached.page
+	}
+	return pages, true
+}
+
+func (s *Store) maxBytesLimitLocked() uint64 {
+	if s.maxBytes > 0 {
+		return s.maxBytes
+	}
+	return DefaultMaxBytes
+}
+
+func (s *Store) maxDirsLimitLocked() int {
+	if s.maxDirs > 0 {
+		return s.maxDirs
+	}
+	return DefaultMaxDirs
+}
+
+func (s *Store) evictOldestOtherCachedDirLocked(keep catalog.DirectoryID) bool {
+	var oldest *dirState
+	for key, dir := range s.dirs {
+		if key == keep || dir == nil || !dir.inPageCache {
+			continue
+		}
+		if oldest == nil || dir.pageTouched < oldest.pageTouched {
+			oldest = dir
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	s.clearDirPagesLocked(oldest)
+	s.pruneDirLocked(oldest.directory)
+	return true
+}
+
+func (s *Store) evictOldestPageLocked(dir *dirState) bool {
+	var (
+		oldestIndex uint32
+		oldest      cachedPageEntry
+		found       bool
+	)
+	for index, cached := range dir.pages {
+		if !found || cached.touched < oldest.touched {
+			oldestIndex = index
+			oldest = cached
+			found = true
+		}
+	}
+	if !found {
+		return false
+	}
+	dir.bytes -= oldest.bytes
+	s.cachedBytes -= oldest.bytes
+	delete(dir.pages, oldestIndex)
+	if len(dir.pages) == 0 && dir.inPageCache {
+		dir.inPageCache = false
+		s.cachedDirs--
+	}
+	return true
+}

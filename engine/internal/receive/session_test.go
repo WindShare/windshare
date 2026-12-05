@@ -177,19 +177,22 @@ func TestSessionBrowseCacheLRUAndActivePathDetection(t *testing.T) {
 		var dir catalog.DirectoryID
 		dir[0] = byte(i + 1)
 		page := makeTestCatalogPage(t, dir, 0, "file.bin", true)
-		s.browseCache.Store(dir, []catalog.CatalogPage{page}, false)
+		tok, _, _ := s.browse.BeginFetch(dir, 0, false)
+		if _, err := s.browse.CommitFetch(context.Background(), &tok, []catalog.CatalogPage{page}, page, nil, 1, nil, maxBrowseCacheBytes); err != nil {
+			t.Fatalf("CommitFetch dir %d: %v", i, err)
+		}
 	}
-	if cachedDirs := s.browseCache.DirCount(); cachedDirs > maxBrowseCacheDirs {
-		t.Fatalf("browseCache exceeded limit: %d > %d", cachedDirs, maxBrowseCacheDirs)
+	if cachedDirs := s.browse.DirCount(); cachedDirs > maxBrowseCacheDirs {
+		t.Fatalf("browse cache exceeded limit: %d > %d", cachedDirs, maxBrowseCacheDirs)
 	}
 
 	var newestDir catalog.DirectoryID
 	newestDir[0] = byte(maxBrowseCacheDirs + 3)
-	cached, ok := s.browseCache.Get(newestDir, 0)
+	cached, ok := s.browse.Get(newestDir, 0)
 	if !ok || cached.PageCount() != 1 || !cached.Terminal() || len(cached.Entries()) != 1 {
 		t.Fatalf("expected cached hit for newest dir, got ok=%v page=%+v", ok, cached)
 	}
-	if _, miss := s.browseCache.Get(newestDir, 5); miss {
+	if _, miss := s.browse.Get(newestDir, 5); miss {
 		t.Fatalf("expected cache miss for out-of-range page")
 	}
 
@@ -433,8 +436,8 @@ func TestSessionIncrementalCursorBrowseCacheAndPrefetch(t *testing.T) {
 		var dir catalog.DirectoryID
 		dir[0] = 0x22
 		pages := makeMultiPageCatalogFixture(t, dir, 5)
-		// Fit only 2 pages at a time in browseCache.
-		s.browseCache.SetMaxBytes(pages[0].EstimatedMemoryBytes() * 2)
+		// Fit only 2 pages at a time in browse cache.
+		s.browse.SetMaxBytes(pages[0].EstimatedMemoryBytes() * 2)
 		opener := &fakeBrowseOpener{pagesByDir: map[catalog.DirectoryID][]catalog.CatalogPage{dir: pages}}
 		prefetch := newFakeBrowsePrefetchSink()
 
@@ -515,7 +518,7 @@ func TestSessionIncrementalCursorBrowseCacheAndPrefetch(t *testing.T) {
 		if got, err := s.listDirectoryPage(ctx, opener, nil, dir, 0, true); err != nil || got.PageIndex != 0 {
 			t.Fatalf("forceRefresh page 0 = (%+v, %v)", got, err)
 		}
-		if _, cached := s.browseCache.Get(dir, 1); cached {
+		if _, cached := s.browse.Get(dir, 1); cached {
 			t.Fatalf("forceRefresh to page 0 should replace stale cached pages beyond page 0")
 		}
 		// Next forward step reuses the refreshed cursor (1 fetch).
@@ -595,7 +598,7 @@ func TestSessionIncrementalCursorBrowseCacheAndPrefetch(t *testing.T) {
 				t.Fatalf("dir %d page 0: %v", i, err)
 			}
 		}
-		if retained := s.browseCursors.Len(); retained > maxBrowseCursors {
+		if retained := s.browse.CursorCount(); retained > maxBrowseCursors {
 			t.Fatalf("retained cursors = %d > maxBrowseCursors %d", retained, maxBrowseCursors)
 		}
 
@@ -670,9 +673,9 @@ func TestSessionIncrementalCursorBrowseCacheAndPrefetch(t *testing.T) {
 			t.Fatalf("new-gen intermediate refresh failed to invalidate stale prefetch: exists=%v invalidations=%d", exists, prefetch.invalidations)
 		}
 
-		// Terminal page that does not fit in browseCache still invalidates an older generation in prefetch.
+		// Terminal page that does not fit in browse cache still invalidates an older generation in prefetch.
 		prefetch.RecordPrefetchedDirectory(dir, pages1)
-		s.browseCache.SetMaxBytes(pages2[0].EstimatedMemoryBytes() * 2)
+		s.browse.SetMaxBytes(pages2[0].EstimatedMemoryBytes() * 2)
 		if got, err := s.listDirectoryPage(ctx, opener, prefetch, dir, 2, false); err != nil || got.Generation != gen2 {
 			t.Fatalf("new-gen terminal page 2 = (%+v, %v)", got, err)
 		}

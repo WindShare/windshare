@@ -11,16 +11,14 @@ import (
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/session/receivercontinuation"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
+	"github.com/windshare/windshare/engine/internal/receive/browsecache"
 )
 
 type browseCursorOpener interface {
 	OpenDirectoryPagesLive(context.Context, catalog.DirectoryID) (catalog.DirectoryPageCursor, error)
 }
 
-type browsePrefetchSink interface {
-	RecordPrefetchedDirectory(catalog.DirectoryID, []catalog.CatalogPage)
-	InvalidatePrefetchedDirectoryGeneration(catalog.DirectoryID, catalog.DirectoryGeneration)
-}
+type browsePrefetchSink = browsecache.PrefetchSink
 
 // continuationBrowsePrefetch resolves the live runtime at publish time so a
 // mid-browse reconnection records into or invalidates the replacement runtime.
@@ -69,8 +67,11 @@ func (s *Session) listDirectoryPage(
 	pageIndex uint32,
 	forceRefresh bool,
 ) (DirectoryPage, error) {
+	if err := ctx.Err(); err != nil {
+		return DirectoryPage{}, err
+	}
 	if !forceRefresh {
-		if cached, ok := s.browseCache.Get(directory, pageIndex); ok {
+		if cached, ok := s.browse.Get(directory, pageIndex); ok {
 			return directoryPageFromCatalog(directory, cached), nil
 		}
 	}
@@ -85,19 +86,13 @@ func (s *Session) listDirectoryPage(
 	finishBrowseScan := s.beginBrowseScan(directory)
 	defer finishBrowseScan()
 
-	var (
-		cursor       catalog.DirectoryPageCursor
-		currentIndex uint32
-	)
-	if forceRefresh {
-		s.browseCursors.Drop(directory)
-	} else {
-		cursor, currentIndex = s.browseCursors.Take(directory, pageIndex)
-	}
+	fetch, cursor, currentIndex := s.browse.BeginFetch(directory, pageIndex, forceRefresh)
+	defer s.browse.AbortFetch(&fetch)
+
 	if cursor == nil {
 		// Always open live so browse never consumes the one-shot transfer
 		// prefetch handoff (which would short-circuit forceRefresh or park an
-		// in-memory prefetched cursor inside browseCursors).
+		// in-memory prefetched cursor inside browse state).
 		opened, err := opener.OpenDirectoryPagesLive(browseCtx, directory)
 		if err != nil {
 			return DirectoryPage{}, err
@@ -145,38 +140,22 @@ func (s *Session) listDirectoryPage(
 		return DirectoryPage{}, catalog.ErrPageSequence
 	}
 
-	s.browseCache.Store(directory, fetched, forceRefresh)
-	s.syncBrowsePrefetch(prefetch, directory, target)
-	if target.Terminal() {
-		s.browseCursors.Drop(directory)
-	} else {
-		s.browseCursors.Put(directory, cursor, currentIndex, forceRefresh)
-		keepCursor = true
+	kept, commitErr := s.browse.CommitFetch(
+		browseCtx,
+		&fetch,
+		fetched,
+		target,
+		cursor,
+		currentIndex,
+		prefetch,
+		receiversession.MaxPrefetchedDirectoryBytes,
+	)
+	if commitErr != nil {
+		return DirectoryPage{}, commitErr
 	}
+	keepCursor = kept
 
 	return directoryPageFromCatalog(directory, target), nil
-}
-
-func (s *Session) syncBrowsePrefetch(
-	prefetch browsePrefetchSink,
-	directory catalog.DirectoryID,
-	target catalog.CatalogPage,
-) {
-	if prefetch == nil {
-		return
-	}
-	if target.Terminal() {
-		if fullPages, ok := s.browseCache.CompletePages(
-			directory,
-			target.Generation(),
-			target.PageCount(),
-			receiversession.MaxPrefetchedDirectoryBytes,
-		); ok {
-			prefetch.RecordPrefetchedDirectory(directory, fullPages)
-			return
-		}
-	}
-	prefetch.InvalidatePrefetchedDirectoryGeneration(directory, target.Generation())
 }
 
 func directoryPageFromCatalog(directory catalog.DirectoryID, page catalog.CatalogPage) DirectoryPage {
