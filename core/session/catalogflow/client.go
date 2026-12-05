@@ -95,7 +95,10 @@ type Client struct {
 	maxDirectoryLeaseClaims int
 	loads                   sync.WaitGroup
 	activeCursorFetches     int
+	activePageFetches       int
+	slotWake                chan struct{}
 	cursorFetchCancels      map[*pageCursor]context.CancelFunc
+	pipelineCancels         map[*pagePipeline]context.CancelFunc
 	stopped                 bool
 	cleaned                 bool
 }
@@ -163,7 +166,9 @@ func NewClient(config ClientConfig) (*Client, error) {
 		cache:                   make(map[catalog.DirectoryID]*cachedResult),
 		inflight:                make(map[catalog.DirectoryID]*loadCall),
 		leaseClaimsByDirectory:  make(map[catalog.DirectoryID]int),
+		slotWake:                make(chan struct{}),
 		cursorFetchCancels:      make(map[*pageCursor]context.CancelFunc),
+		pipelineCancels:         make(map[*pagePipeline]context.CancelFunc),
 		maxLeaseClaims:          config.MaxLeaseClaims,
 		maxDirectoryLeaseClaims: config.MaxDirectoryLeaseClaims,
 	}, nil
@@ -267,7 +272,7 @@ func (c *Client) beginRequestLocked(
 	}
 	call := c.inflight[directory]
 	if call == nil {
-		if len(c.inflight) >= c.maxConcurrent {
+		if len(c.inflight)+c.activeCursorFetches >= c.maxConcurrent {
 			return catalog.DirectorySnapshot{}, nil, true, ErrClientBudget
 		}
 		callContext, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -449,36 +454,48 @@ func (c *Client) fetchGeneration(ctx context.Context, directory catalog.Director
 		return catalog.DirectorySnapshot{}, 0, err
 	}
 	var bytesUsed uint64
+	request, requestErr := assembler.NextRequest()
+	if requestErr != nil {
+		return catalog.DirectorySnapshot{}, bytesUsed, requestErr
+	}
+	verified, fetchErr := c.fetchVerifiedPageForLoad(ctx, request, &bytesUsed)
+	if fetchErr != nil {
+		return catalog.DirectorySnapshot{}, bytesUsed, fetchErr
+	}
+	status, acceptErr := assembler.Accept(verified)
+	if acceptErr != nil {
+		return catalog.DirectorySnapshot{}, bytesUsed, acceptErr
+	}
+	if status == GenerationCommitted {
+		snapshot, ok := assembler.Snapshot()
+		if !ok {
+			return catalog.DirectorySnapshot{}, bytesUsed, errors.New("catalog assembler reported commit without a snapshot")
+		}
+		return snapshot, bytesUsed, nil
+	}
+	page0 := verified.Page
+	if page0.PageCount() > c.maxPages {
+		return catalog.DirectorySnapshot{}, bytesUsed, ErrClientBudget
+	}
+	if c.maxConcurrent <= 1 {
+		return c.fetchRemainingSerial(ctx, assembler, bytesUsed)
+	}
+	return c.fetchRemainingPipelined(ctx, assembler, directory, page0, bytesUsed)
+}
+
+func (c *Client) fetchRemainingSerial(
+	ctx context.Context,
+	assembler *Assembler,
+	bytesUsed uint64,
+) (catalog.DirectorySnapshot, uint64, error) {
 	for {
 		request, requestErr := assembler.NextRequest()
 		if requestErr != nil {
 			return catalog.DirectorySnapshot{}, bytesUsed, requestErr
 		}
-		objectBytes, fetchErr := c.transport.FetchPage(ctx, request)
+		verified, fetchErr := c.fetchVerifiedPageForLoad(ctx, request, &bytesUsed)
 		if fetchErr != nil {
 			return catalog.DirectorySnapshot{}, bytesUsed, fetchErr
-		}
-		if len(objectBytes) == 0 || uint64(len(objectBytes)) > uint64(c.maxObjectBytes) {
-			return catalog.DirectorySnapshot{}, bytesUsed, fmt.Errorf("%w: catalog object length %d", ErrClientBudget, len(objectBytes))
-		}
-		objectCharge := uint64(len(objectBytes))
-		if reserveErr := c.reserveInflight(objectCharge); reserveErr != nil {
-			return catalog.DirectorySnapshot{}, bytesUsed, ErrClientBudget
-		}
-		bytesUsed += objectCharge
-		verified, verifyErr := c.verifier.Verify(ctx, c.shareInstance, request, objectBytes)
-		if verifyErr != nil {
-			return catalog.DirectorySnapshot{}, bytesUsed, fmt.Errorf("verify catalog object: %w", verifyErr)
-		}
-		if identityErr := validateVerifiedResponse(c.shareInstance, request, verified); identityErr != nil {
-			return catalog.DirectorySnapshot{}, bytesUsed, identityErr
-		}
-		if verified.Failure == nil {
-			pageCharge := verified.Page.EstimatedMemoryBytes()
-			if reserveErr := c.reserveInflight(pageCharge); reserveErr != nil {
-				return catalog.DirectorySnapshot{}, bytesUsed, ErrClientBudget
-			}
-			bytesUsed += pageCharge
 		}
 		status, acceptErr := assembler.Accept(verified)
 		if acceptErr != nil {
@@ -492,6 +509,76 @@ func (c *Client) fetchGeneration(ctx context.Context, directory catalog.Director
 			return snapshot, bytesUsed, nil
 		}
 	}
+}
+
+func (c *Client) fetchRemainingPipelined(
+	ctx context.Context,
+	assembler *Assembler,
+	directory catalog.DirectoryID,
+	page0 catalog.CatalogPage,
+	bytesUsed uint64,
+) (catalog.DirectorySnapshot, uint64, error) {
+	pipeline, err := c.startLoadPipeline(ctx, directory, page0.Generation(), page0.PageCount()-1)
+	if err != nil {
+		return catalog.DirectorySnapshot{}, bytesUsed, err
+	}
+	for expected := uint32(1); expected < page0.PageCount(); expected++ {
+		verified, takeErr := pipeline.take(ctx)
+		if takeErr != nil {
+			return catalog.DirectorySnapshot{}, bytesUsed + pipeline.stopAndWait(), takeErr
+		}
+		status, acceptErr := assembler.Accept(verified)
+		if acceptErr != nil {
+			return catalog.DirectorySnapshot{}, bytesUsed + pipeline.stopAndWait(), acceptErr
+		}
+		if status == GenerationCommitted {
+			bytesUsed += pipeline.stopAndWait()
+			snapshot, ok := assembler.Snapshot()
+			if !ok {
+				return catalog.DirectorySnapshot{}, bytesUsed, errors.New("catalog assembler reported commit without a snapshot")
+			}
+			return snapshot, bytesUsed, nil
+		}
+		pipeline.pump(false)
+	}
+	return catalog.DirectorySnapshot{}, bytesUsed + pipeline.stopAndWait(), errors.New("catalog assembler finished without commit")
+}
+
+func (c *Client) fetchVerifiedPageForLoad(
+	ctx context.Context,
+	request ListRequest,
+	bytesUsed *uint64,
+) (VerifiedObject, error) {
+	c.beginPrimaryPageFetch()
+	defer c.releasePageFetchSlot()
+
+	objectBytes, fetchErr := c.transport.FetchPage(ctx, request)
+	if fetchErr != nil {
+		return VerifiedObject{}, fetchErr
+	}
+	if len(objectBytes) == 0 || uint64(len(objectBytes)) > uint64(c.maxObjectBytes) {
+		return VerifiedObject{}, fmt.Errorf("%w: catalog object length %d", ErrClientBudget, len(objectBytes))
+	}
+	objectCharge := uint64(len(objectBytes))
+	if reserveErr := c.reserveInflight(objectCharge); reserveErr != nil {
+		return VerifiedObject{}, ErrClientBudget
+	}
+	*bytesUsed += objectCharge
+	verified, verifyErr := c.verifier.Verify(ctx, c.shareInstance, request, objectBytes)
+	if verifyErr != nil {
+		return VerifiedObject{}, fmt.Errorf("verify catalog object: %w", verifyErr)
+	}
+	if identityErr := validateVerifiedResponse(c.shareInstance, request, verified); identityErr != nil {
+		return VerifiedObject{}, identityErr
+	}
+	if verified.Failure == nil {
+		pageCharge := verified.Page.EstimatedMemoryBytes()
+		if reserveErr := c.reserveInflight(pageCharge); reserveErr != nil {
+			return VerifiedObject{}, ErrClientBudget
+		}
+		*bytesUsed += pageCharge
+	}
+	return verified, nil
 }
 
 func (c *Client) reserveInflight(bytes uint64) error {

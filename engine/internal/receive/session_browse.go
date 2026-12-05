@@ -47,7 +47,7 @@ func (s *Session) ListDirectoryPage(
 	finishBrowseScan := s.beginBrowseScan(directory)
 	defer finishBrowseScan()
 
-	cursor, err := cont.OpenDirectoryPages(browseCtx, directory)
+	cursor, err := cont.OpenDirectoryPagesThrough(browseCtx, directory, pageIndex)
 	if err != nil {
 		return DirectoryPage{}, err
 	}

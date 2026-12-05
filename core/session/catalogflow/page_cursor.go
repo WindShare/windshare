@@ -11,12 +11,23 @@ import (
 
 var ErrPageCursorState = errors.New("catalog page cursor state is invalid")
 
-// OpenDirectoryPages creates a forward-only generation cursor. Unlike
-// LoadDirectory, it verifies and releases each sender object before requesting
-// the next page, so a protocol-wide directory never becomes one Go allocation.
+// OpenDirectoryPages creates a forward-only generation cursor that fetches
+// each page strictly on demand. Unlike LoadDirectory, it verifies and releases
+// each sender object before requesting the next page, so a protocol-wide
+// directory never becomes one Go allocation.
 func (c *Client) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+) (catalog.DirectoryPageCursor, error) {
+	return c.OpenDirectoryPagesWithPrefetch(ctx, directory, PagePrefetchDisabled())
+}
+
+// OpenDirectoryPagesWithPrefetch creates a forward-only generation cursor with
+// bounded lookahead pipelining once page 0 reveals the generation and page count.
+func (c *Client) OpenDirectoryPagesWithPrefetch(
+	ctx context.Context,
+	directory catalog.DirectoryID,
+	prefetch PagePrefetch,
 ) (catalog.DirectoryPageCursor, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -29,12 +40,13 @@ func (c *Client) OpenDirectoryPages(
 	if c.stopped {
 		return nil, ErrClientClosed
 	}
-	return &pageCursor{client: c, directory: directory}, nil
+	return &pageCursor{client: c, directory: directory, prefetch: prefetch}, nil
 }
 
 type pageCursor struct {
 	client    *Client
 	directory catalog.DirectoryID
+	prefetch  PagePrefetch
 
 	mu         sync.Mutex
 	generation catalog.DirectoryGeneration
@@ -45,6 +57,7 @@ type pageCursor struct {
 	closed     bool
 	inflight   bool
 	cancel     context.CancelFunc
+	pipeline   *pagePipeline
 }
 
 func (cursor *pageCursor) Next(ctx context.Context) (catalog.CatalogPage, bool, error) {
@@ -52,26 +65,90 @@ func (cursor *pageCursor) Next(ctx context.Context) (catalog.CatalogPage, bool, 
 		return catalog.CatalogPage{}, false, err
 	}
 	cursor.mu.Lock()
-	if cursor.closed {
+	if err, done := cursor.checkNextPreconditionsLocked(); err != nil || done {
 		cursor.mu.Unlock()
-		return catalog.CatalogPage{}, false, ErrClientClosed
+		return catalog.CatalogPage{}, false, err
+	}
+	if cursor.pipeline != nil && cursor.nextIndex <= cursor.pipeline.maxPageIndex {
+		return cursor.nextFromPipelineLocked(ctx)
+	}
+	return cursor.nextDirectLocked(ctx)
+}
+
+func (cursor *pageCursor) checkNextPreconditionsLocked() (error, bool) {
+	if cursor.closed {
+		return ErrClientClosed, true
 	}
 	if cursor.inflight {
-		cursor.mu.Unlock()
-		return catalog.CatalogPage{}, false, ErrPageCursorState
+		return ErrPageCursorState, true
 	}
 	if cursor.terminal {
-		cursor.mu.Unlock()
-		return catalog.CatalogPage{}, false, nil
+		return nil, true
 	}
 	if cursor.nextIndex >= cursor.client.maxPages {
-		cursor.mu.Unlock()
-		return catalog.CatalogPage{}, false, ErrClientBudget
+		return ErrClientBudget, true
 	}
+	return nil, false
+}
+
+func (cursor *pageCursor) nextFromPipelineLocked(ctx context.Context) (catalog.CatalogPage, bool, error) {
+	pipe := cursor.pipeline
+	if cursor.client.isStopped() {
+		cursor.pipeline = nil
+		cursor.mu.Unlock()
+		pipe.stop()
+		return catalog.CatalogPage{}, false, ErrClientClosed
+	}
+	fetchContext, cancel := context.WithCancel(ctx)
+	cursor.inflight = true
+	cursor.cancel = cancel
+	cursor.mu.Unlock()
+
+	verified, fetchErr := pipe.take(fetchContext)
+	cancel()
+
+	cursor.mu.Lock()
+	cursor.inflight = false
+	cursor.cancel = nil
+	if fetchErr != nil || cursor.closed {
+		stopPipe := cursor.detachPipelineLocked(pipe)
+		closed := cursor.closed
+		cursor.mu.Unlock()
+		stopPipeline(stopPipe)
+		if fetchErr != nil {
+			return catalog.CatalogPage{}, false, fetchErr
+		}
+		if closed {
+			return catalog.CatalogPage{}, false, ErrClientClosed
+		}
+	}
+	page := verified.Page
+	if err := cursor.commitPageLocked(page); err != nil {
+		stopPipe := cursor.detachPipelineLocked(pipe)
+		cursor.mu.Unlock()
+		stopPipeline(stopPipe)
+		return catalog.CatalogPage{}, false, err
+	}
+	var stopPipe, refillPipe *pagePipeline
+	if cursor.terminal || cursor.nextIndex > pipe.maxPageIndex {
+		stopPipe = cursor.detachPipelineLocked(pipe)
+	} else if cursor.pipeline == pipe {
+		refillPipe = pipe
+	}
+	cursor.mu.Unlock()
+	if stopPipe != nil {
+		stopPipe.stop()
+	} else if refillPipe != nil {
+		refillPipe.pump(false)
+	}
+	return page, true, nil
+}
+
+func (cursor *pageCursor) nextDirectLocked(ctx context.Context) (catalog.CatalogPage, bool, error) {
 	var generation *catalog.DirectoryGeneration
 	if cursor.nextIndex > 0 {
-		copy := cursor.generation
-		generation = &copy
+		copied := cursor.generation
+		generation = &copied
 	}
 	request, err := NewListRequest(cursor.directory, generation, cursor.nextIndex)
 	if err != nil {
@@ -87,30 +164,74 @@ func (cursor *pageCursor) Next(ctx context.Context) (catalog.CatalogPage, bool, 
 	cancel()
 
 	cursor.mu.Lock()
-	defer cursor.mu.Unlock()
 	cursor.inflight = false
 	cursor.cancel = nil
 	if fetchErr != nil {
+		cursor.mu.Unlock()
 		return catalog.CatalogPage{}, false, fetchErr
 	}
 	if cursor.closed {
+		cursor.mu.Unlock()
 		return catalog.CatalogPage{}, false, ErrClientClosed
 	}
-	if page.PageIndex() != cursor.nextIndex ||
-		(cursor.nextIndex == 0 && !page.Previous().IsZero()) ||
-		(cursor.nextIndex > 0 && (page.Generation() != cursor.generation ||
-			page.PageCount() != cursor.pageCount ||
-			page.Previous() != cursor.previous)) {
-		return catalog.CatalogPage{}, false, ErrPageConflict
+	if err := cursor.commitPageLocked(page); err != nil {
+		cursor.mu.Unlock()
+		return catalog.CatalogPage{}, false, err
+	}
+	started := cursor.maybeStartPipelineLocked()
+	cursor.mu.Unlock()
+	if started != nil {
+		started.pump(false)
+	}
+	return page, true, nil
+}
+
+func (cursor *pageCursor) commitPageLocked(page catalog.CatalogPage) error {
+	if page.PageIndex() != cursor.nextIndex {
+		return ErrPageConflict
 	}
 	if cursor.nextIndex == 0 {
+		if !page.Previous().IsZero() {
+			return ErrPageConflict
+		}
 		cursor.generation = page.Generation()
 		cursor.pageCount = page.PageCount()
+	} else if page.Generation() != cursor.generation ||
+		page.PageCount() != cursor.pageCount ||
+		page.Previous() != cursor.previous {
+		return ErrPageConflict
 	}
 	cursor.previous = page.Commitment()
 	cursor.nextIndex++
 	cursor.terminal = page.Terminal()
-	return page, true, nil
+	return nil
+}
+
+func (cursor *pageCursor) maybeStartPipelineLocked() *pagePipeline {
+	if cursor.terminal || cursor.nextIndex != 1 || cursor.client.maxConcurrent <= 1 {
+		return nil
+	}
+	maxIdx, ok := cursor.prefetch.maxIndex(cursor.pageCount, cursor.client.maxPages)
+	if !ok {
+		return nil
+	}
+	started := cursor.client.startCursorPipeline(cursor.directory, cursor.generation, maxIdx)
+	cursor.pipeline = started
+	return started
+}
+
+func (cursor *pageCursor) detachPipelineLocked(pipe *pagePipeline) *pagePipeline {
+	if cursor.pipeline != pipe {
+		return nil
+	}
+	cursor.pipeline = nil
+	return pipe
+}
+
+func stopPipeline(pipe *pagePipeline) {
+	if pipe != nil {
+		pipe.stop()
+	}
 }
 
 func (cursor *pageCursor) Close() error {
@@ -121,11 +242,23 @@ func (cursor *pageCursor) Close() error {
 	}
 	cursor.closed = true
 	cancel := cursor.cancel
+	pipe := cursor.pipeline
+	cursor.pipeline = nil
 	cursor.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	if pipe != nil {
+		pipe.stop()
+	}
 	return nil
+}
+
+func (c *Client) isStopped() bool {
+	c.mu.Lock()
+	stopped := c.stopped
+	c.mu.Unlock()
+	return stopped
 }
 
 func (c *Client) fetchCursorPage(
@@ -170,6 +303,7 @@ func (c *Client) beginCursorFetch(cursor *pageCursor, cancel context.CancelFunc)
 		return ErrClientBudget
 	}
 	c.activeCursorFetches++
+	c.activePageFetches++
 	c.cursorFetchCancels[cursor] = cancel
 	c.loads.Add(1)
 	return nil
@@ -177,8 +311,16 @@ func (c *Client) beginCursorFetch(cursor *pageCursor, cancel context.CancelFunc)
 
 func (c *Client) endCursorFetch(cursor *pageCursor) {
 	c.mu.Lock()
-	c.activeCursorFetches--
-	delete(c.cursorFetchCancels, cursor)
+	if !c.cleaned {
+		if c.activeCursorFetches > 0 {
+			c.activeCursorFetches--
+		}
+		if c.activePageFetches > 0 {
+			c.activePageFetches--
+			c.wakePageSlotLocked()
+		}
+		delete(c.cursorFetchCancels, cursor)
+	}
 	c.mu.Unlock()
 	c.loads.Done()
 }

@@ -23,11 +23,19 @@ func (c *Client) Stop() {
 	for _, cancel := range c.cursorFetchCancels {
 		cursorCancels = append(cursorCancels, cancel)
 	}
+	pipelineCancels := make([]func(), 0, len(c.pipelineCancels))
+	for _, cancel := range c.pipelineCancels {
+		pipelineCancels = append(pipelineCancels, cancel)
+	}
+	c.wakePageSlotLocked()
 	c.mu.Unlock()
 	for _, call := range calls {
 		call.cancel()
 	}
 	for _, cancel := range cursorCancels {
+		cancel()
+	}
+	for _, cancel := range pipelineCancels {
 		cancel()
 	}
 }
@@ -52,6 +60,10 @@ func (c *Client) Close() {
 		c.cache = nil
 		c.inflight = nil
 		c.cursorFetchCancels = nil
+		c.pipelineCancels = nil
+		c.slotWake = nil
+		c.activeCursorFetches = 0
+		c.activePageFetches = 0
 		c.leaseClaimsByDirectory = nil
 		c.residentEntries = 0
 		c.usedBytes = 0

@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -456,5 +457,74 @@ func TestJoinValidatedChildPathMatchesAppendOutputPath(t *testing.T) {
 		if got := joinValidatedChildPath(tc.parent, entry.Name()); got != want {
 			t.Fatalf("joinValidatedChildPath(%q, %q) = %q, want %q", tc.parent, entry.Name(), got, want)
 		}
+	}
+}
+
+type roleRecordingCatalog struct {
+	inner CatalogReader
+	opens *atomic.Int32
+}
+
+func (c roleRecordingCatalog) OpenDirectoryPages(
+	ctx context.Context,
+	directory catalog.DirectoryID,
+) (catalog.DirectoryPageCursor, error) {
+	c.opens.Add(1)
+	return c.inner.OpenDirectoryPages(ctx, directory)
+}
+
+func TestTransferJobUsesCatalogScanForDiscoveryAndPullCatalogForStreamingReplay(t *testing.T) {
+	share := transferID[catalog.ShareInstance](0xe4)
+	root := transferID[catalog.DirectoryID](0xe5)
+	sub := transferID[catalog.DirectoryID](0xe6)
+	rootFile := transferID[catalog.FileID](0xe7)
+	subFile := transferID[catalog.FileID](0xe8)
+
+	rootSnapshot := pagedJobSnapshot(
+		t, share, root, 1,
+		[]catalog.Entry{jobDirectoryEntry(t, sub, "a-sub")},
+		[]catalog.Entry{jobEntry(t, rootFile, "z-root.bin", 1)},
+	)
+	subSnapshot := jobSnapshot(t, share, sub, 2, jobEntry(t, subFile, "sub.bin", 1))
+	base := &countingJobCatalog{
+		snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{
+			root: rootSnapshot,
+			sub:  subSnapshot,
+		},
+		loads: make(map[catalog.DirectoryID]int),
+	}
+	var scanOpens, pullOpens atomic.Int32
+	revisions := &jobRevisionClient{
+		opened: map[catalog.FileID]OpenedRevision{
+			rootFile: mustTestRevision(t, share, rootFile, 1, 1),
+			subFile:  mustTestRevision(t, share, subFile, 2, 1),
+		},
+		failures: make(map[catalog.FileID]error),
+	}
+	rules, _ := NewSelectionRules(true, nil)
+	zeroBudget := uint64(0)
+	job, err := newTestTransferJob(t, testTransferJobConfig{
+		ShareInstance:             share,
+		SyntheticRoot:             root,
+		Rules:                     rules,
+		MultiPageReplayCacheBytes: &zeroBudget,
+		Catalog:                   roleRecordingCatalog{inner: base, opens: &pullOpens},
+		CatalogScan:               roleRecordingCatalog{inner: base, opens: &scanOpens},
+		Revisions:                 revisions,
+		Blocks:                    scriptedRangeReader{},
+		Materializer:              newJobOutput(share),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result := job.Run(context.Background())
+	if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 2 {
+		t.Fatalf("result = %+v, want success with 2 files", result)
+	}
+	// Discovery walks root + sub through CatalogScan (2 opens); uncached Phase 1 & 2
+	// replay of root use pull-on-demand Catalog (2 opens).
+	if scanOpens.Load() != 2 || pullOpens.Load() != 2 {
+		t.Fatalf("scanOpens=%d pullOpens=%d, want 2 and 2", scanOpens.Load(), pullOpens.Load())
 	}
 }

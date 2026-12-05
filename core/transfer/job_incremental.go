@@ -146,7 +146,7 @@ func (r *jobRun) discoverIncrementalDirectory(
 	r.activeDirectories[request.directory] = struct{}{}
 	defer delete(r.activeDirectories, request.directory)
 
-	cursor, rawOpenErr := r.job.catalog.OpenDirectoryPages(ctx, request.directory)
+	cursor, rawOpenErr := r.job.catalogScan.OpenDirectoryPages(ctx, request.directory)
 	err := normalizeCatalogBoundary(ctx, rawOpenErr)
 	if err != nil {
 		return false, r.isolateIncrementalFailure(ctx, checkpoint, request.directory, request.path, err)

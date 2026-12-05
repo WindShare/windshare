@@ -46,7 +46,9 @@ func (runtime *Runtime) NewTransferJob(
 	return transfer.NewTransferJob(transfer.TransferJobConfig{
 		ReceiveIntent: intent, JobID: jobID,
 		Session: runtime, Diagnostics: diag,
-		Catalog: dependencies, Revisions: dependencies, Blocks: dependencies, Materializer: materializer,
+		Catalog:     dependencies,
+		CatalogScan: fullScanCatalog{dependencies: dependencies},
+		Revisions:   dependencies, Blocks: dependencies, Materializer: materializer,
 		RevisionWait: revisionWait,
 	})
 }
@@ -151,9 +153,32 @@ type receiverTransferDependencies struct {
 	runtime *Runtime
 }
 
+type fullScanCatalog struct {
+	dependencies receiverTransferDependencies
+}
+
+func (source fullScanCatalog) OpenDirectoryPages(
+	ctx context.Context,
+	directory catalog.DirectoryID,
+) (catalog.DirectoryPageCursor, error) {
+	return source.dependencies.OpenDirectoryPagesWithPrefetch(ctx, directory, catalogflow.PagePrefetchFull())
+}
+
+// OpenDirectoryPages consumes a prefetched directory snapshot when available
+// or opens a strictly pull-on-demand forward-only cursor.
 func (dependencies receiverTransferDependencies) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+) (catalog.DirectoryPageCursor, error) {
+	return dependencies.OpenDirectoryPagesWithPrefetch(ctx, directory, catalogflow.PagePrefetchDisabled())
+}
+
+// OpenDirectoryPagesWithPrefetch consumes a prefetched directory snapshot when
+// available or opens a live cursor configured with the given prefetch bound.
+func (dependencies receiverTransferDependencies) OpenDirectoryPagesWithPrefetch(
+	ctx context.Context,
+	directory catalog.DirectoryID,
+	prefetch catalogflow.PagePrefetch,
 ) (catalog.DirectoryPageCursor, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -167,16 +192,24 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPages(
 			}, nil
 		}
 	}
-	return dependencies.OpenDirectoryPagesLive(ctx, directory)
+	return dependencies.openDirectoryPagesLive(ctx, directory, prefetch)
 }
 
 // OpenDirectoryPagesLive bypasses any shape-resolution prefetch cache and opens
-// a fresh forward-only cursor directly on the live catalog client.
+// a strictly pull-on-demand forward-only cursor directly on the live catalog client.
 func (dependencies receiverTransferDependencies) OpenDirectoryPagesLive(
 	ctx context.Context,
 	directory catalog.DirectoryID,
 ) (catalog.DirectoryPageCursor, error) {
-	cursor, err := dependencies.runtime.catalog.OpenDirectoryPages(ctx, directory)
+	return dependencies.openDirectoryPagesLive(ctx, directory, catalogflow.PagePrefetchDisabled())
+}
+
+func (dependencies receiverTransferDependencies) openDirectoryPagesLive(
+	ctx context.Context,
+	directory catalog.DirectoryID,
+	prefetch catalogflow.PagePrefetch,
+) (catalog.DirectoryPageCursor, error) {
+	cursor, err := dependencies.runtime.catalog.OpenDirectoryPagesWithPrefetch(ctx, directory, prefetch)
 	if err != nil {
 		return nil, dependencies.classifyCatalog(ctx, err)
 	}

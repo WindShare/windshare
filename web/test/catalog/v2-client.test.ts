@@ -20,6 +20,7 @@ import {
 import { contentPayload } from '../protocol/delivery-vectors'
 import { b64ToBytes, loadVectorFile, type VectorCase } from '../vectors'
 import { createSignedRootCollisionFixture } from './signed-root-collision-fixture'
+import { createSignedCatalogFixture, signedCatalogIdentity } from './signed-catalog-fixture'
 import { runSignedCatalogOwnershipProbe } from './signed-catalog-ownership-probe'
 
 interface IdentityVector extends VectorCase {
@@ -406,6 +407,307 @@ describe('v2 catalog multi-receiver ownership', () => {
     await expect(client.page(committed, 0)).rejects.toBeInstanceOf(CatalogClientError)
   })
 })
+
+describe('v2 catalog multi-page pipelining', () => {
+  it('pipelines pages 1..N-1 within the bounded window and commits out-of-order responses', async () => {
+    const fixture = createSignedCatalogFixture()
+    const directoryId = signedCatalogIdentity(0x61)
+    const generation = signedCatalogIdentity(0x71)
+    const pageCount = 8
+    const sealedPages = await buildSealedPages(fixture, directoryId, generation, pageCount)
+
+    let active = 0
+    let peak = 0
+    const firstWaveStarted = deferred<void>()
+    const firstWaveGates = new Map<number, ReturnType<typeof deferred<void>>>()
+    let waveCount = 0
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 4,
+      operations: {
+        fetchPage: async (request) => {
+          active += 1
+          peak = Math.max(peak, active)
+          try {
+            if (request.pageIndex >= 1 && request.pageIndex <= 3) {
+              const gate = deferred<void>()
+              firstWaveGates.set(request.pageIndex, gate)
+              waveCount += 1
+              if (waveCount === 3) firstWaveStarted.resolve()
+              await gate.promise
+            }
+            return sealedPages[request.pageIndex]!.object
+          } finally {
+            active -= 1
+          }
+        },
+      },
+      store: new MemoryCatalogPageStore(),
+    })
+
+    try {
+      const loading = client.loadDirectory(directoryId)
+      await firstWaveStarted.promise
+      expect(peak).toBe(3)
+
+      // Deliver wave 1 in reverse order to prove strict sequential validation.
+      for (const index of [3, 2, 1]) {
+        firstWaveGates.get(index)!.resolve()
+      }
+
+      const committed = await loading
+      expect(committed.pageCount).toBe(pageCount)
+      expect(committed.entryCount).toBe(pageCount)
+      expect(peak).toBe(3)
+      const names: string[] = []
+      for await (const entry of client.entries(committed)) {
+        names.push(entry.name)
+      }
+      expect(names).toEqual(Array.from({ length: pageCount }, (_, i) => `item-${String(i).padStart(3, '0')}.bin`))
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it.each(['broken-previous', 'mismatched-page-count'] as const)(
+    'aborts and drains sibling fetches before reporting %s once as a protocol failure',
+    async (mode) => {
+      const fixture = createSignedCatalogFixture()
+      const directoryId = signedCatalogIdentity(0x62)
+      const generation = signedCatalogIdentity(0x72)
+      const pageCount = 6
+      const sealedPages = await buildSealedPages(fixture, directoryId, generation, pageCount)
+      const badPage1 = await fixture.sealPage({
+        directoryId,
+        generation,
+        pageIndex: 1,
+        pageCount: mode === 'mismatched-page-count' ? pageCount + 1 : pageCount,
+        previousCommitment: mode === 'broken-previous'
+          ? new Uint8Array(32).fill(0xee)
+          : sealedPages[0]!.commitment,
+        entries: [{ kind: 'file', id: signedCatalogIdentity(0xa1), name: 'item-001.bin' }],
+      })
+
+      const siblingsStarted = deferred<void>()
+      const releasePage1 = deferred<void>()
+      let startedSiblings = 0
+      let abortedSiblings = 0
+      const protocolFailures: unknown[] = []
+      const store = new ObservedCatalogStore()
+
+      const client = new CatalogClient({
+        descriptor: fixture.descriptor,
+        maximumConcurrentLoads: 4,
+        operations: {
+          fetchPage: async (request, signal) => {
+            if (request.pageIndex === 0) return sealedPages[0]!.object
+            if (request.pageIndex === 1) {
+              await releasePage1.promise
+              return badPage1.object
+            }
+            startedSiblings += 1
+            if (startedSiblings === 2) siblingsStarted.resolve()
+            return await new Promise<Uint8Array>((_resolve, reject) => {
+              signal.addEventListener('abort', () => {
+                abortedSiblings += 1
+                reject(signal.reason ?? new DOMException('aborted', 'AbortError'))
+              }, { once: true })
+            })
+          },
+          failProtocol: async (reason) => {
+            protocolFailures.push(reason)
+          },
+        },
+        store,
+      })
+
+      try {
+        const loading = client.loadDirectory(directoryId)
+        await siblingsStarted.promise
+        releasePage1.resolve()
+        await expect(loading).rejects.toBeInstanceOf(CatalogClientError)
+        expect(abortedSiblings).toBe(2)
+        expect(protocolFailures).toHaveLength(1)
+        expect(store.aborts).toBe(1)
+        expect(store.commits).toBe(0)
+      } finally {
+        client.close()
+        fixture.close()
+      }
+    },
+  )
+
+  it('keeps storage open until late pipelined fetches settle on client close', async () => {
+    const fixture = createSignedCatalogFixture()
+    const directoryId = signedCatalogIdentity(0x63)
+    const generation = signedCatalogIdentity(0x73)
+    const sealedPages = await buildSealedPages(fixture, directoryId, generation, 5)
+    const allStarted = deferred<void>()
+    const lateFetches = new Map<number, ReturnType<typeof deferred<Uint8Array<ArrayBuffer>>>>()
+    const store = new ObservedCatalogStore()
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 4,
+      operations: {
+        fetchPage: async (request) => {
+          if (request.pageIndex === 0) return sealedPages[0]!.object
+          const gate = deferred<Uint8Array<ArrayBuffer>>()
+          lateFetches.set(request.pageIndex, gate)
+          if (lateFetches.size === 3) allStarted.resolve()
+          return gate.promise
+        },
+      },
+      store,
+    })
+
+    const loading = client.loadDirectory(directoryId)
+    await allStarted.promise
+    client.close()
+    expect(store.closes).toBe(0)
+
+    for (const [index, gate] of lateFetches) {
+      gate.resolve(sealedPages[index]!.object)
+    }
+    await expect(loading).rejects.toMatchObject({ name: 'AbortError' })
+    await store.closed.promise
+    expect(store.aborts).toBe(1)
+    expect(store.commits).toBe(0)
+    fixture.close()
+  })
+
+  it('shares the concurrency pool across directories without starving a concurrent page 0 load', async () => {
+    const fixture = createSignedCatalogFixture()
+    const wideDir = signedCatalogIdentity(0x64)
+    const fastDir = signedCatalogIdentity(0x65)
+    const widePages = await buildSealedPages(fixture, wideDir, signedCatalogIdentity(0x74), 8)
+    const fastPages = await buildSealedPages(fixture, fastDir, signedCatalogIdentity(0x75), 1, 0xb0)
+
+    const wideSaturated = deferred<void>()
+    const releaseWide = deferred<void>()
+    let wideInFlight = 0
+    let totalInFlight = 0
+    let peakTotal = 0
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 4,
+      operations: {
+        fetchPage: async (request) => {
+          totalInFlight += 1
+          peakTotal = Math.max(peakTotal, totalInFlight)
+          try {
+            if (request.directoryId[0] === fastDir[0]) {
+              return fastPages[0]!.object
+            }
+            if (request.pageIndex >= 1 && request.pageIndex <= 3) {
+              wideInFlight += 1
+              if (wideInFlight === 3) wideSaturated.resolve()
+              await releaseWide.promise
+            }
+            return widePages[request.pageIndex]!.object
+          } finally {
+            totalInFlight -= 1
+          }
+        },
+      },
+      store: new MemoryCatalogPageStore(),
+    })
+
+    try {
+      const wideLoad = client.loadDirectory(wideDir)
+      await wideSaturated.promise
+
+      const fastCommitted = await client.loadDirectory(fastDir)
+      expect(fastCommitted.pageCount).toBe(1)
+      expect(peakTotal).toBeLessThanOrEqual(4)
+
+      releaseWide.resolve()
+      const wideCommitted = await wideLoad
+      expect(wideCommitted.pageCount).toBe(8)
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('does not dispatch pages beyond an already-failed page', async () => {
+    const fixture = createSignedCatalogFixture()
+    const directoryId = signedCatalogIdentity(0x66)
+    const generation = signedCatalogIdentity(0x76)
+    const sealedPages = await buildSealedPages(fixture, directoryId, generation, 8)
+    const releasePage1 = deferred<void>()
+    const page2Failed = deferred<void>()
+    const dispatched: number[] = []
+    const boom = new Error('page 2 failed')
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 4,
+      operations: {
+        fetchPage: async (request, signal) => {
+          dispatched.push(request.pageIndex)
+          if (request.pageIndex === 0) return sealedPages[0]!.object
+          if (request.pageIndex === 1) {
+            await releasePage1.promise
+            return sealedPages[1]!.object
+          }
+          if (request.pageIndex === 2) {
+            page2Failed.resolve()
+            throw boom
+          }
+          return await new Promise<Uint8Array>((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              reject(signal.reason ?? new DOMException('aborted', 'AbortError'))
+            }, { once: true })
+          })
+        },
+      },
+      store: new MemoryCatalogPageStore(),
+    })
+
+    try {
+      const loading = client.loadDirectory(directoryId)
+      await page2Failed.promise
+      releasePage1.resolve()
+      await expect(loading).rejects.toBe(boom)
+      expect(dispatched.filter((index) => index >= 4)).toEqual([])
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+})
+
+async function buildSealedPages(
+  fixture: ReturnType<typeof createSignedCatalogFixture>,
+  directoryId: Uint8Array<ArrayBuffer>,
+  generation: Uint8Array<ArrayBuffer>,
+  pageCount: number,
+  nodeBase = 0x80,
+) {
+  const result = []
+  let previousCommitment: Uint8Array<ArrayBuffer> = new Uint8Array(32)
+  for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
+    const sealed = await fixture.sealPage({
+      directoryId,
+      generation,
+      pageIndex,
+      pageCount,
+      previousCommitment,
+      entries: [{
+        kind: 'file',
+        id: signedCatalogIdentity(nodeBase + pageIndex),
+        name: `item-${String(pageIndex).padStart(3, '0')}.bin`,
+      }],
+    })
+    result.push(sealed)
+    previousCommitment = sealed.commitment
+  }
+  return result
+}
 
 function catalogVectorFixture(): {
   readonly descriptor: ShareDescriptor

@@ -6,11 +6,28 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/catalogflow"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 )
 
+// OpenDirectoryPages opens a strictly pull-on-demand directory page cursor.
 func (s *Session) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
-	return s.openDirectoryPages(ctx, id, false)
+	return s.openDirectoryPages(ctx, id, false, catalogflow.PagePrefetchDisabled())
+}
+
+// OpenDirectoryPagesThrough bounds lookahead prefetch to pages 0..lastPageIndex
+// inclusive so UI browsing accelerates multi-page navigation without speculative
+// fetches beyond the requested page.
+func (s *Session) OpenDirectoryPagesThrough(ctx context.Context, id catalog.DirectoryID, lastPageIndex uint32) (catalog.DirectoryPageCursor, error) {
+	return s.openDirectoryPages(ctx, id, false, catalogflow.PagePrefetchThrough(lastPageIndex))
+}
+
+type continuationScanCatalog struct {
+	session *Session
+}
+
+func (c continuationScanCatalog) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
+	return c.session.openDirectoryPages(ctx, id, false, catalogflow.PagePrefetchFull())
 }
 
 type continuationShapeCatalog struct {
@@ -18,15 +35,16 @@ type continuationShapeCatalog struct {
 }
 
 func (c continuationShapeCatalog) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
-	return c.session.openDirectoryPages(ctx, id, true)
+	return c.session.openDirectoryPages(ctx, id, true, catalogflow.PagePrefetchDisabled())
 }
 
-func (s *Session) openDirectoryPages(ctx context.Context, id catalog.DirectoryID, recordPrefetch bool) (catalog.DirectoryPageCursor, error) {
+func (s *Session) openDirectoryPages(ctx context.Context, id catalog.DirectoryID, recordPrefetch bool, prefetch catalogflow.PagePrefetch) (catalog.DirectoryPageCursor, error) {
 	cursor := &directoryCursor{
 		owner:          s,
 		directory:      id,
 		live:           recordPrefetch,
 		recordPrefetch: recordPrefetch,
+		prefetch:       prefetch,
 	}
 	if err := cursor.open(ctx); err != nil {
 		return nil, err
@@ -39,6 +57,7 @@ type directoryCursor struct {
 	directory       catalog.DirectoryID
 	runtime         *receiversession.Runtime
 	cursor          catalog.DirectoryPageCursor
+	prefetch        catalogflow.PagePrefetch
 	count           uint32
 	commitment      catalog.PageCommitment
 	closed          bool
@@ -59,7 +78,7 @@ func (c *directoryCursor) open(ctx context.Context) error {
 		if c.live {
 			c.cursor, err = dependencies.OpenDirectoryPagesLive(ctx, c.directory)
 		} else {
-			c.cursor, err = dependencies.OpenDirectoryPages(ctx, c.directory)
+			c.cursor, err = dependencies.OpenDirectoryPagesWithPrefetch(ctx, c.directory, c.prefetch)
 		}
 		if err == nil {
 			return nil

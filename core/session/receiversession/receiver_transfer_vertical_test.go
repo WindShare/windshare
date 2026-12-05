@@ -450,3 +450,78 @@ func TestResolveShapeAndTransferJobReuseMultiPageDirectoryOnce(t *testing.T) {
 		t.Fatalf("catalog RPCs after live transfer: root=%d folder=%d, want 1 and 2", rootRPCs, folderRPCs)
 	}
 }
+
+func TestOpenDirectoryPagesIsPullOnDemandAndShapeProbeRespectsEntryBudget(t *testing.T) {
+	fixture := newVerticalFixture(t)
+	close(fixture.scanGate)
+	// 1 selected file + 3*MaxCatalogPageEntries siblings yields a 4-page directory.
+	multiPageService := newMultiPageVerticalCatalogService(t, fixture, 3*catalog.MaxCatalogPageEntries)
+	senderCfg := fixture.senderConfig
+	senderCfg.Catalog = sendersession.CatalogFactoryFunc(func() (*catalogflow.AddressedSenderService, error) {
+		return multiPageService, nil
+	})
+	senderFactory, err := sendersession.NewFactory(senderCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := &countingCatalogVerifier{
+		inner: fixture.receiverConfig.CatalogVerifier,
+		calls: make(map[catalog.DirectoryID]int),
+	}
+	receiverCfg := fixture.receiverConfig
+	receiverCfg.CatalogVerifier = verifier
+	receiverFactory, err := NewFactory(receiverCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trackReceiverFactory(receiverFactory)
+	sender, receiver := connectVerticalPair(t, senderFactory, receiverFactory)
+	defer sender.Close()
+	defer receiver.Close()
+
+	// Default OpenDirectoryPages must be strictly pull-on-demand: reading page 0
+	// of a 4-page directory must issue exactly 1 RPC with zero speculative fetches.
+	deps, err := receiver.TransferDependencies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor, err := deps.OpenDirectoryPages(context.Background(), fixture.directoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page0, ok, err := cursor.Next(context.Background())
+	if err != nil || !ok || page0.PageIndex() != 0 || page0.PageCount() != 4 {
+		t.Fatalf("page0 = (idx=%d count=%d ok=%v err=%v)", page0.PageIndex(), page0.PageCount(), ok, err)
+	}
+	if err := cursor.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if folderRPCs := verifier.count(fixture.directoryID); folderRPCs != 1 {
+		t.Fatalf("pull-on-demand OpenDirectoryPages issued %d RPCs after page 0, want 1", folderRPCs)
+	}
+
+	// ResolveOrdinaryOutputShape with a tight entry budget (100 entries < 256 per page)
+	// must stop at page 0 without speculatively fetching pages 1..3 over the wire.
+	rules, err := transfer.NewPathSelectionRules([]string{"folder/file.bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection, err := transfer.NewSelectionSpec(
+		receiver.Descriptor().ShareInstance(), receiver.Descriptor().SyntheticRoot(), rules,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tightBudget, ok := ordinaryoutput.NewShapeProbeBudget(32, 128, 100, 8*1024*1024, catalog.MaxPathDepth)
+	if !ok {
+		t.Fatal("invalid tight shape probe budget")
+	}
+	beforeFolderRPCs := verifier.count(fixture.directoryID)
+	decision, err := receiver.ResolveOrdinaryOutputShape(context.Background(), selection, tightBudget)
+	if err != nil || decision.Kind() != ordinaryoutput.ShapeSyntheticSelection || decision.FallbackReason() != ordinaryoutput.ShapeFallbackEntryBudget {
+		t.Fatalf("ResolveOrdinaryOutputShape = (kind=%d fallback=%d err=%v)", decision.Kind(), decision.FallbackReason(), err)
+	}
+	if delta := verifier.count(fixture.directoryID) - beforeFolderRPCs; delta != 1 {
+		t.Fatalf("ResolveOrdinaryOutputShape issued %d folder RPCs under tight entry budget, want 1", delta)
+	}
+}
