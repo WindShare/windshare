@@ -191,7 +191,7 @@ impl Desktop {
             name_cell,
             size,
             Self::explorer_entry_trailing_action(session, index, entry, badge, cx)
-                .style(ButtonStyle::RowAction)
+                .style(ButtonStyle::Ghost)
                 .compact(),
         )
         .id(("rx-row", index))

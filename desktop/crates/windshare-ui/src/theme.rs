@@ -5,6 +5,8 @@ pub const SIDEBAR_COMPACT_WIDTH: f32 = 184.;
 pub const COMPACT_WIDTH: f32 = 1120.;
 pub const RADIUS: f32 = 18.;
 pub const MOTION_MS: u64 = 220;
+const LIGHT_GHOST_HOVER_OPACITY: f32 = 0.08;
+const DARK_GHOST_HOVER_OPACITY: f32 = 0.11;
 
 /// A resolved palette, independent of how the user selected it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +53,15 @@ impl Theme {
     }
     pub fn navigation_hover(self) -> Hsla {
         self.color(0xe4_e8_e5, 0x2b_34_30)
+    }
+    /// Translucent neutral hover fill so borderless controls stay legible over
+    /// cards, inset rows, and tinted selection surfaces without competing with primary CTAs.
+    pub fn ghost_hover(self) -> Hsla {
+        let opacity = match self {
+            Self::Light => LIGHT_GHOST_HOVER_OPACITY,
+            Self::Dark => DARK_GHOST_HOVER_OPACITY,
+        };
+        self.text().opacity(opacity)
     }
     pub fn inset(self) -> Hsla {
         self.color(0xef_f2_ec, 0x11_19_15)
