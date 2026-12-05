@@ -35,7 +35,7 @@ func jobSnapshot(t *testing.T, share catalog.ShareInstance, directory catalog.Di
 	})
 	page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: directory, Generation: transferID[catalog.DirectoryGeneration](generation),
-		Entries: entries, Terminal: true,
+		PageCount: 1, Entries: entries,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func jobSnapshotWithOmissions(
 	page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: directory,
 		Generation: transferID[catalog.DirectoryGeneration](generation),
-		Entries:    entries, Terminal: true, OmittedCount: omitted,
+		PageCount:  1, Entries: entries, OmittedCount: omitted,
 	})
 	if err != nil {
 		t.Fatal(err)

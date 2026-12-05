@@ -96,6 +96,9 @@ func (f *fakeReceiveSession) ListDirectoryPage(ctx context.Context, dir catalog.
 	}
 	page.DirectoryID = dir
 	page.PageIndex = pageIndex
+	if page.PageCount == 0 {
+		page.PageCount = pageIndex + 1
+	}
 	return page, nil
 }
 

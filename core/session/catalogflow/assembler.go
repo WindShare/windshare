@@ -20,6 +20,7 @@ type Assembler struct {
 	directoryID   catalog.DirectoryID
 	maxPages      uint32
 	generation    catalog.DirectoryGeneration
+	pageCount     uint32
 	pages         []catalog.CatalogPage
 	snapshot      catalog.DirectorySnapshot
 	terminal      bool
@@ -82,7 +83,7 @@ func (a *Assembler) acceptPage(page catalog.CatalogPage) (AcceptStatus, error) {
 
 func (a *Assembler) acceptReplay(index uint32, page catalog.CatalogPage) (AcceptStatus, error) {
 	committed := a.pages[index]
-	if committed.Commitment() != page.Commitment() || committed.Terminal() != page.Terminal() {
+	if committed.Commitment() != page.Commitment() || committed.PageCount() != page.PageCount() {
 		return 0, ErrPageConflict
 	}
 	return PageReplay, nil
@@ -102,13 +103,19 @@ func (a *Assembler) acceptNewPage(index uint32, page catalog.CatalogPage) (Accep
 		if !page.Previous().IsZero() {
 			return 0, fmt.Errorf("%w: first page has a predecessor", ErrPageConflict)
 		}
-	} else if page.Previous() != a.pages[index-1].Commitment() {
-		return 0, ErrPageConflict
+	} else {
+		if page.PageCount() != a.pageCount {
+			return 0, ErrPageConflict
+		}
+		if page.Previous() != a.pages[index-1].Commitment() {
+			return 0, ErrPageConflict
+		}
 	}
 	if !page.Terminal() {
 		a.pages = append(a.pages, page)
 		if a.generation.IsZero() {
 			a.generation = page.Generation()
+			a.pageCount = page.PageCount()
 		}
 		return PageAccepted, nil
 	}
@@ -120,6 +127,7 @@ func (a *Assembler) acceptNewPage(index uint32, page catalog.CatalogPage) (Accep
 	a.pages = candidate
 	if a.generation.IsZero() {
 		a.generation = page.Generation()
+		a.pageCount = page.PageCount()
 	}
 	a.snapshot = snapshot
 	a.terminal = true
@@ -141,4 +149,6 @@ func (a *Assembler) Snapshot() (catalog.DirectorySnapshot, bool) {
 	return a.snapshot, a.terminal
 }
 
-func (a *Assembler) PageCount() int { return len(a.pages) }
+// AcceptedPages reports how many consecutive pages have been accepted so far,
+// distinct from CatalogPage.PageCount() which is the generation's total pages.
+func (a *Assembler) AcceptedPages() int { return len(a.pages) }

@@ -448,9 +448,9 @@ impl Desktop {
                     })),
             )
             .child(
-                div()
-                    .px(px(6.))
-                    .child(theme.caption(locale.page_label(session.page_index))),
+                div().px(px(6.)).child(
+                    theme.caption(locale.page_label(session.page_index, session.page_count)),
+                ),
             )
             .child(
                 Button::new("rx-next-page", "")
@@ -458,7 +458,7 @@ impl Desktop {
                     .style(ButtonStyle::Ghost)
                     .compact()
                     .tooltip(locale.text(Text::NextPage))
-                    .disabled(!can_browse || !session.has_more || session.is_loading_page())
+                    .disabled(!can_browse || !session.has_more() || session.is_loading_page())
                     .on_press(cx.listener(move |this, (), window, cx| {
                         this.browse_native_page(next_session.clone(), next_page, false, window, cx);
                     })),

@@ -257,7 +257,7 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list root = %v", err)
 	}
-	if rootPage.HasMore || len(rootPage.Entries) != 1 || rootPage.Entries[0].Name() != "album" {
+	if rootPage.PageCount != 1 || rootPage.HasMore() || len(rootPage.Entries) != 1 || rootPage.Entries[0].Name() != "album" {
 		t.Fatalf("root page = %+v", rootPage)
 	}
 	albumID, ok := rootPage.Entries[0].DirectoryID()
@@ -269,7 +269,7 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list album = %v", err)
 	}
-	if albumPage.HasMore || len(albumPage.Entries) != 2 {
+	if albumPage.PageCount != 1 || albumPage.HasMore() || len(albumPage.Entries) != 2 {
 		t.Fatalf("album page = %+v", albumPage)
 	}
 	if albumPage.Entries[0].Name() != "alpha.txt" || albumPage.Entries[1].Name() != "beta.txt" {

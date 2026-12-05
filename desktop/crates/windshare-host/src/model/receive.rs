@@ -100,7 +100,7 @@ pub struct ReceiveSession {
     #[serde(default)]
     pub page_index: u32,
     #[serde(default)]
-    pub has_more: bool,
+    pub page_count: u32,
     #[serde(default)]
     pub root_loaded: bool,
     #[serde(default)]
@@ -118,6 +118,14 @@ pub struct ReceiveSession {
 }
 
 impl ReceiveSession {
+    pub const fn has_more(&self) -> bool {
+        self.page_count > 0 && self.page_index + 1 < self.page_count
+    }
+
+    pub const fn has_pagination(&self) -> bool {
+        self.page_count > 1 || self.page_index > 0
+    }
+
     pub const fn is_loading_page(&self) -> bool {
         self.browse_loading.is_some()
     }

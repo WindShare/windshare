@@ -19,7 +19,7 @@ fn single_file_session(share_instance: &str, state: ReceiveSessionState) -> Rece
         breadcrumbs: Vec::new(),
         current_directory: "root".into(),
         page_index: 0,
-        has_more: false,
+        page_count: 1,
         root_loaded: true,
         browse_loading: None,
         omitted_count: 0,

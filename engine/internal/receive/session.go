@@ -62,9 +62,13 @@ type DirectoryPage struct {
 	DirectoryID  catalog.DirectoryID
 	Generation   catalog.DirectoryGeneration
 	PageIndex    uint32
-	HasMore      bool
+	PageCount    uint32
 	OmittedCount uint64
 	Entries      []catalog.Entry
+}
+
+func (p DirectoryPage) HasMore() bool {
+	return p.PageCount > 0 && p.PageIndex+1 < p.PageCount
 }
 
 type SessionRequest struct {

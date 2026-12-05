@@ -90,7 +90,7 @@ func (s *Session) ListDirectoryPage(
 		DirectoryID:  directory,
 		Generation:   target.Generation(),
 		PageIndex:    target.PageIndex(),
-		HasMore:      !target.Terminal(),
+		PageCount:    target.PageCount(),
 		OmittedCount: target.OmittedCount(),
 		Entries:      target.Entries(),
 	}, nil
@@ -343,7 +343,7 @@ func (s *Session) cachedBrowsePage(directory catalog.DirectoryID, pageIndex uint
 		DirectoryID:  directory,
 		Generation:   page.Generation(),
 		PageIndex:    page.PageIndex(),
-		HasMore:      !page.Terminal(),
+		PageCount:    page.PageCount(),
 		OmittedCount: page.OmittedCount(),
 		Entries:      page.Entries(),
 	}, true

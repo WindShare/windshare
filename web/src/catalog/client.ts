@@ -230,6 +230,7 @@ export class CatalogClient {
     await this.#store.begin(directoryIdText)
     signal.throwIfAborted()
     let generation: Uint8Array<ArrayBuffer> | undefined
+    let expectedPageCount: number | undefined
     let previousCommitment = new Uint8Array(32)
     let previousName: Uint8Array<ArrayBuffer> | undefined
     let entryCount = 0
@@ -251,9 +252,11 @@ export class CatalogClient {
         }
         const page = opened.page
         generation ??= page.generation.slice()
+        expectedPageCount ??= page.pageCount
         const validated = await this.#validatePage(
           page,
           generation,
+          expectedPageCount,
           previousCommitment,
           previousName,
           entryCount,
@@ -357,6 +360,7 @@ export class CatalogClient {
   async #validatePage(
     page: CatalogPage,
     generation: Uint8Array,
+    expectedPageCount: number,
     previousCommitment: Uint8Array,
     previousName: Uint8Array<ArrayBuffer> | undefined,
     previousEntryCount: number,
@@ -366,6 +370,7 @@ export class CatalogClient {
   }> {
     if (
       !equalBytes(page.generation, generation) ||
+      page.pageCount !== expectedPageCount ||
       !equalBytes(page.previousCommitment, previousCommitment)
     ) {
       return this.#failProtocol(new CatalogClientError('Catalog page chain has a gap or generation splice'))

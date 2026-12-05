@@ -133,11 +133,18 @@ impl Language {
         }
     }
 
-    pub fn page_label(self, page_index: u32) -> String {
+    pub fn page_label(self, page_index: u32, page_count: u32) -> String {
         let page = page_index + 1;
-        match self {
-            Self::English => format!("Page {page}"),
-            Self::SimplifiedChinese => format!("第 {page} 页"),
+        if page_count > 1 {
+            match self {
+                Self::English => format!("Page {page} / {page_count}"),
+                Self::SimplifiedChinese => format!("第 {page} / {page_count} 页"),
+            }
+        } else {
+            match self {
+                Self::English => format!("Page {page}"),
+                Self::SimplifiedChinese => format!("第 {page} 页"),
+            }
         }
     }
 

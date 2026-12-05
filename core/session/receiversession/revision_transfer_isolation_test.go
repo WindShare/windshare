@@ -433,7 +433,7 @@ func runContentTransferIsolationCase(
 	}
 	page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: root,
-		Generation: id16[catalog.DirectoryGeneration](214), Entries: entries, Terminal: true,
+		Generation: id16[catalog.DirectoryGeneration](214), PageCount: 1, Entries: entries,
 	})
 	if err != nil {
 		t.Fatal(err)

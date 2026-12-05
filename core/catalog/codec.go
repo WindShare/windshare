@@ -66,7 +66,7 @@ type wireCatalogPage struct {
 	Directory  []byte             `cbor:"2,keyasint"`
 	Generation []byte             `cbor:"3,keyasint"`
 	Index      uint32             `cbor:"4,keyasint"`
-	Terminal   bool               `cbor:"5,keyasint"`
+	PageCount  uint32             `cbor:"5,keyasint"`
 	Previous   []byte             `cbor:"6,keyasint"`
 	Entries    []wireCatalogEntry `cbor:"7,keyasint"`
 	Omitted    uint64             `cbor:"8,keyasint"`
@@ -113,7 +113,7 @@ func marshalCatalogPage(page CatalogPage) ([]byte, error) {
 	}
 	return pageWireEnc.Marshal(wireCatalogPage{
 		Schema: PagePayloadSchema, Share: page.shareInstance[:], Directory: page.directoryID[:], Generation: page.generation[:],
-		Index: page.pageIndex, Terminal: page.terminal, Previous: page.previous[:], Entries: entries, Omitted: page.omittedCount,
+		Index: page.pageIndex, PageCount: page.pageCount, Previous: page.previous[:], Entries: entries, Omitted: page.omittedCount,
 	})
 }
 
@@ -161,7 +161,7 @@ func decodeCatalogPage(encoded []byte, commitment PageCommitment) (CatalogPage, 
 	}
 	page, err := prepareCatalogPage(CatalogPageSpec{
 		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: wire.Index,
-		Previous: previous, Entries: entries, Terminal: wire.Terminal, OmittedCount: wire.Omitted,
+		PageCount: wire.PageCount, Previous: previous, Entries: entries, OmittedCount: wire.Omitted,
 	})
 	if err != nil {
 		return CatalogPage{}, errors.Join(ErrInvalidPagePayload, err)

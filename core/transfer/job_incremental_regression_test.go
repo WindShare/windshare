@@ -152,15 +152,15 @@ func TestTransferJobRejectsCrossPageDuplicateNodeIDBeforeAdmission(t *testing.T)
 	secondEntry := jobEntry(t, file, "b.bin", 0)
 	first, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: root,
-		Generation: transferID[catalog.DirectoryGeneration](1), Entries: []catalog.Entry{firstEntry},
+		Generation: transferID[catalog.DirectoryGeneration](1), PageCount: 2, Entries: []catalog.Entry{firstEntry},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	second, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: root,
-		Generation: transferID[catalog.DirectoryGeneration](1), PageIndex: 1,
-		Previous: first.Commitment(), Entries: []catalog.Entry{secondEntry}, Terminal: true,
+		Generation: transferID[catalog.DirectoryGeneration](1), PageIndex: 1, PageCount: 2,
+		Previous: first.Commitment(), Entries: []catalog.Entry{secondEntry},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -204,15 +204,15 @@ func TestTransferJobRejectsCrossPageNameSequenceViolationsBeforeAdmission(t *tes
 			generation := transferID[catalog.DirectoryGeneration](2)
 			first, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 				ShareInstance: share, DirectoryID: root, Generation: generation,
-				Entries: []catalog.Entry{jobEntry(t, transferID[catalog.FileID](213), test.firstName, 0)},
+				PageCount: 2, Entries: []catalog.Entry{jobEntry(t, transferID[catalog.FileID](213), test.firstName, 0)},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			second, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
-				ShareInstance: share, DirectoryID: root, Generation: generation, PageIndex: 1,
-				Previous: first.Commitment(), Terminal: true,
-				Entries: []catalog.Entry{jobEntry(t, transferID[catalog.FileID](214), test.secondName, 0)},
+				ShareInstance: share, DirectoryID: root, Generation: generation, PageIndex: 1, PageCount: 2,
+				Previous: first.Commitment(),
+				Entries:  []catalog.Entry{jobEntry(t, transferID[catalog.FileID](214), test.secondName, 0)},
 			})
 			if err != nil {
 				t.Fatal(err)

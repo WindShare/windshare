@@ -364,7 +364,7 @@ func contentPayloadCases(t *testing.T, f *fixture, block []byte) []any {
 	}
 	page := map[uint64]any{
 		0: uint64(1), 1: f.shareInstance, 2: f.syntheticRoot, 3: f.generation,
-		4: uint64(0), 5: true, 6: make([]byte, 32), 7: entries, 8: uint64(0),
+		4: uint64(0), 5: uint64(1), 6: make([]byte, 32), 7: entries, 8: uint64(0),
 	}
 	directoryFailure := map[uint64]any{
 		0: uint64(2), 1: f.shareInstance, 2: f.directoryID, 3: fixed(0xa0, 16),

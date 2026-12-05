@@ -114,6 +114,7 @@ func TestTransferJobRollsBackSelectedPrefixOfFailedGeneration(t *testing.T) {
 		ShareInstance: share,
 		DirectoryID:   branch,
 		Generation:    transferID[catalog.DirectoryGeneration](2),
+		PageCount:     2,
 		Entries:       []catalog.Entry{jobEntry(t, partial, "partial.bin", 0)},
 	})
 	if err != nil {
@@ -166,6 +167,7 @@ func TestTransferJobPausesWithoutAdmittingFailedRootPrefix(t *testing.T) {
 		ShareInstance: share,
 		DirectoryID:   root,
 		Generation:    transferID[catalog.DirectoryGeneration](2),
+		PageCount:     2,
 		Entries:       []catalog.Entry{jobEntry(t, file, "prefix.bin", 0)},
 	})
 	if err != nil {

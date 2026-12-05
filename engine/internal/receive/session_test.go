@@ -40,12 +40,16 @@ func makeTestCatalogPage(t *testing.T, dir catalog.DirectoryID, pageIndex uint32
 	if err != nil {
 		t.Fatalf("new file entry: %v", err)
 	}
+	pageCount := pageIndex + 1
+	if !terminal {
+		pageCount = pageIndex + 2
+	}
 	page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: inst,
 		DirectoryID:   dir,
 		Generation:    gen,
 		PageIndex:     pageIndex,
-		Terminal:      terminal,
+		PageCount:     pageCount,
 		Entries:       []catalog.Entry{entry},
 	})
 	if err != nil {
@@ -178,7 +182,7 @@ func TestSessionBrowseCacheLRUAndActivePathDetection(t *testing.T) {
 	var newestDir catalog.DirectoryID
 	newestDir[0] = byte(maxBrowseCacheDirs + 3)
 	cached, ok := s.cachedBrowsePage(newestDir, 0)
-	if !ok || cached.HasMore || len(cached.Entries) != 1 {
+	if !ok || cached.PageCount != 1 || cached.HasMore() || len(cached.Entries) != 1 {
 		t.Fatalf("expected cached hit for newest dir, got ok=%v page=%+v", ok, cached)
 	}
 	if _, miss := s.cachedBrowsePage(newestDir, 5); miss {

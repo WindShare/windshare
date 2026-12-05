@@ -693,8 +693,8 @@ func newResumeCollisionSpySource(t *testing.T, intent transfer.ReceiveIntent, fi
 		DirectoryID:   intent.SyntheticRoot(),
 		Generation:    testID16[catalog.DirectoryGeneration](0xe1),
 		PageIndex:     0,
+		PageCount:     1,
 		Entries:       entries,
-		Terminal:      true,
 	})
 	if err != nil {
 		t.Fatal(err)

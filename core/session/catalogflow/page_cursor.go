@@ -38,6 +38,7 @@ type pageCursor struct {
 
 	mu         sync.Mutex
 	generation catalog.DirectoryGeneration
+	pageCount  uint32
 	previous   catalog.PageCommitment
 	nextIndex  uint32
 	terminal   bool
@@ -97,11 +98,14 @@ func (cursor *pageCursor) Next(ctx context.Context) (catalog.CatalogPage, bool, 
 	}
 	if page.PageIndex() != cursor.nextIndex ||
 		(cursor.nextIndex == 0 && !page.Previous().IsZero()) ||
-		(cursor.nextIndex > 0 && (page.Generation() != cursor.generation || page.Previous() != cursor.previous)) {
+		(cursor.nextIndex > 0 && (page.Generation() != cursor.generation ||
+			page.PageCount() != cursor.pageCount ||
+			page.Previous() != cursor.previous)) {
 		return catalog.CatalogPage{}, false, ErrPageConflict
 	}
 	if cursor.nextIndex == 0 {
 		cursor.generation = page.Generation()
+		cursor.pageCount = page.PageCount()
 	}
 	cursor.previous = page.Commitment()
 	cursor.nextIndex++

@@ -362,7 +362,7 @@ func (s *CatalogStore) buildDirectoryPages(
 				ShareInstance: s.shareInstance,
 				DirectoryID:   directoryID,
 				Generation:    commit.generation,
-				Terminal:      true,
+				PageCount:     1,
 				OmittedCount:  commit.omittedCount,
 			},
 			&validator,
@@ -378,27 +378,27 @@ func (s *CatalogStore) buildDirectoryPages(
 		return []PagePayload{payload}, committed, pageBytes, nil
 	}
 
+	pageEnds, err := planDirectoryPageEnds(ctx, directoryID, commit.children)
+	if err != nil {
+		return nil, CommittedDirectory{}, 0, err
+	}
+	pageCount := uint32(len(pageEnds))
+	pages := make([]PagePayload, 0, len(pageEnds))
 	var (
-		pages     []PagePayload
 		previous  PageCommitment
-		lastName  string
 		pageBytes uint64
-		consumed  int
-		pageIndex uint32
+		start     int
 	)
-	for consumed < len(commit.children) {
+	for pageIndex, end := range pageEnds {
 		if err := ctx.Err(); err != nil {
 			return nil, CommittedDirectory{}, 0, err
 		}
-		entries, err := collectPageEntries(
-			directoryID, commit.children, &consumed, &lastName,
-		)
-		if err != nil {
-			return nil, CommittedDirectory{}, 0, err
+		entries := make([]Entry, end-start)
+		for offset := range entries {
+			entries[offset] = commit.children[start+offset].Entry()
 		}
-		terminal := consumed == len(commit.children)
 		omitted := uint64(0)
-		if terminal {
+		if pageIndex == len(pageEnds)-1 {
 			omitted = commit.omittedCount
 		}
 		payload, commitment, retainedBytes, err := encodeAndAcceptPage(
@@ -406,10 +406,10 @@ func (s *CatalogStore) buildDirectoryPages(
 				ShareInstance: s.shareInstance,
 				DirectoryID:   directoryID,
 				Generation:    commit.generation,
-				PageIndex:     pageIndex,
+				PageIndex:     uint32(pageIndex),
+				PageCount:     pageCount,
 				Previous:      previous,
 				Entries:       entries,
-				Terminal:      terminal,
 				OmittedCount:  omitted,
 			},
 			&validator,
@@ -421,7 +421,7 @@ func (s *CatalogStore) buildDirectoryPages(
 		pages = append(pages, payload)
 		pageBytes += retainedBytes
 		previous = commitment
-		pageIndex++
+		start = end
 	}
 	committed, err := validator.Finish()
 	if err != nil {
@@ -460,32 +460,41 @@ func encodeAndAcceptPage(
 	return payload, page.Commitment(), retainedBytes, nil
 }
 
-func collectPageEntries(
+// planDirectoryPageEnds computes exact page boundaries before encoding page 0
+// so every canonical wire page carries the generation's immutable PageCount.
+func planDirectoryPageEnds(
+	ctx context.Context,
 	parent DirectoryID,
 	children []NodeRecord,
-	consumed *int,
-	lastName *string,
-) ([]Entry, error) {
-	remaining := len(children) - *consumed
-	limit := min(MaxCatalogPageEntries, remaining)
-	entries := make([]Entry, 0, limit)
-	remainingBytes := MaxCatalogPayloadBytes - pageEnvelopeBudgetBytes
-	for range limit {
-		record := children[*consumed]
-		if !record.valid() || record.Parent() != parent {
-			return nil, errors.New("catalog child record is invalid or has another parent")
+) ([]int, error) {
+	ends := make([]int, 0, (len(children)+MaxCatalogPageEntries-1)/MaxCatalogPageEntries)
+	var (
+		consumed int
+		lastName string
+	)
+	for consumed < len(children) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		entry := record.Entry()
-		if *consumed > 0 && *lastName >= entry.Name() {
-			return nil, ErrPageSequence
+		limit := min(MaxCatalogPageEntries, len(children)-consumed)
+		remainingBytes := MaxCatalogPayloadBytes - pageEnvelopeBudgetBytes
+		for range limit {
+			record := children[consumed]
+			if !record.valid() || record.Parent() != parent {
+				return nil, errors.New("catalog child record is invalid or has another parent")
+			}
+			name := record.Entry().Name()
+			if consumed > 0 && lastName >= name {
+				return nil, ErrPageSequence
+			}
+			lastName = name
+			consumed++
+			remainingBytes -= len(name) + entryEncodingBudgetBytes
+			if remainingBytes < MaxNameBytes+entryEncodingBudgetBytes {
+				break
+			}
 		}
-		entries = append(entries, entry)
-		*lastName = entry.Name()
-		*consumed++
-		remainingBytes -= len(entry.Name()) + entryEncodingBudgetBytes
-		if remainingBytes < MaxNameBytes+entryEncodingBudgetBytes {
-			break
-		}
+		ends = append(ends, consumed)
 	}
-	return entries, nil
+	return ends, nil
 }

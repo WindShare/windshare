@@ -47,6 +47,7 @@ func TestDirectorySnapshotValidatesPageChainAndOwnsEntries(t *testing.T) {
 		DirectoryID:   directory,
 		Generation:    generation,
 		PageIndex:     0,
+		PageCount:     2,
 		Entries:       testEntries(t, 0, 2),
 	})
 	if err != nil {
@@ -58,7 +59,7 @@ func TestDirectorySnapshotValidatesPageChainAndOwnsEntries(t *testing.T) {
 		DirectoryID:   directory,
 		Generation:    generation,
 		PageIndex:     1,
-		Terminal:      true,
+		PageCount:     2,
 		Previous:      first.Commitment(),
 		Entries:       secondEntries,
 		OmittedCount:  4,
@@ -76,7 +77,7 @@ func TestDirectorySnapshotValidatesPageChainAndOwnsEntries(t *testing.T) {
 		t.Fatalf("snapshot geometry = entries %d pages %d", snapshot.EntryCount(), snapshot.PageCount())
 	}
 	if first.ShareInstance() != instance || first.DirectoryID() != directory || first.Generation() != generation ||
-		first.PageIndex() != 0 || !first.Previous().IsZero() || first.Terminal() || first.OmittedCount() != 0 {
+		first.PageIndex() != 0 || first.PageCount() != 2 || !first.Previous().IsZero() || first.Terminal() || first.OmittedCount() != 0 {
 		t.Fatalf("page accessors = %+v", first)
 	}
 	wantMemory := uint64(CatalogPageMemoryOverhead + 2*(CatalogEntryMemoryOverhead+CatalogNameMemoryOverhead+1))
@@ -112,8 +113,8 @@ func TestDirectorySnapshotRejectsGapsConflictsAndNonTerminalTail(t *testing.T) {
 		DirectoryID:   directory,
 		Generation:    generation,
 		PageIndex:     1,
+		PageCount:     2,
 		Previous:      mustPageCommitment(t, bytes.Repeat([]byte{0x7f}, PageCommitmentBytes)),
-		Terminal:      true,
 		Entries:       testEntries(t, 0, 1),
 	})
 	if err != nil {
@@ -127,6 +128,7 @@ func TestDirectorySnapshotRejectsGapsConflictsAndNonTerminalTail(t *testing.T) {
 		ShareInstance: instance,
 		DirectoryID:   directory,
 		Generation:    generation,
+		PageCount:     2,
 		Entries:       testEntries(t, 0, 1),
 	})
 	if err != nil {
@@ -151,7 +153,7 @@ func TestCatalogPageEnforcesEntryAndSiblingBounds(t *testing.T) {
 		ShareInstance: idValue[ShareInstance](1),
 		DirectoryID:   idValue[DirectoryID](2),
 		Generation:    idValue[DirectoryGeneration](3),
-		Terminal:      true,
+		PageCount:     1,
 	}
 	base.Entries = make([]Entry, MaxCatalogPageEntries+1)
 	if _, _, err := NewCatalogPage(base); !errors.Is(err, ErrPageLimit) {

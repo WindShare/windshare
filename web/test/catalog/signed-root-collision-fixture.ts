@@ -48,7 +48,7 @@ export function createSignedRootCollisionFixture(): SignedRootCollisionFixture {
     [2, syntheticRoot],
     [3, generation],
     [4, 0n],
-    [5, true],
+    [5, 1n],
     [6, new Uint8Array(COMMITMENT_BYTES)],
     [7, [[
       DIRECTORY_ENTRY_KIND,

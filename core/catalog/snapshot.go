@@ -150,9 +150,9 @@ type CatalogPageSpec struct {
 	DirectoryID   DirectoryID
 	Generation    DirectoryGeneration
 	PageIndex     uint32
+	PageCount     uint32
 	Previous      PageCommitment
 	Entries       []Entry
-	Terminal      bool
 	OmittedCount  uint64
 }
 
@@ -161,9 +161,9 @@ type CatalogPage struct {
 	directoryID   DirectoryID
 	generation    DirectoryGeneration
 	pageIndex     uint32
+	pageCount     uint32
 	previous      PageCommitment
 	entries       []Entry
-	terminal      bool
 	omittedCount  uint64
 	commitment    PageCommitment
 }
@@ -185,13 +185,20 @@ func prepareCatalogPage(spec CatalogPageSpec) (CatalogPage, error) {
 	if spec.ShareInstance.IsZero() || spec.DirectoryID.IsZero() || spec.Generation.IsZero() {
 		return CatalogPage{}, errors.New("catalog page requires share, directory, and generation identities")
 	}
+	if spec.PageCount > MaxDirectoryEntries {
+		return CatalogPage{}, fmt.Errorf("%w: page count %d exceeds directory limit", ErrPageLimit, spec.PageCount)
+	}
+	if spec.PageCount == 0 || spec.PageIndex >= spec.PageCount {
+		return CatalogPage{}, fmt.Errorf("%w: page index %d is outside page count %d", ErrPageSequence, spec.PageIndex, spec.PageCount)
+	}
 	if len(spec.Entries) > MaxCatalogPageEntries {
 		return CatalogPage{}, fmt.Errorf("%w: got %d entries", ErrPageLimit, len(spec.Entries))
 	}
-	if len(spec.Entries) == 0 && (!spec.Terminal || spec.PageIndex != 0) {
+	terminal := spec.PageIndex+1 == spec.PageCount
+	if len(spec.Entries) == 0 && (spec.PageCount != 1 || spec.PageIndex != 0) {
 		return CatalogPage{}, fmt.Errorf("%w: only an empty directory may have an empty page", ErrPageSequence)
 	}
-	if !spec.Terminal && spec.OmittedCount != 0 {
+	if !terminal && spec.OmittedCount != 0 {
 		return CatalogPage{}, fmt.Errorf("%w: omitted count is only valid on the terminal page", ErrPageSequence)
 	}
 	if (spec.PageIndex == 0) != spec.Previous.IsZero() {
@@ -203,8 +210,8 @@ func prepareCatalogPage(spec CatalogPageSpec) (CatalogPage, error) {
 	}
 	return CatalogPage{
 		shareInstance: spec.ShareInstance, directoryID: spec.DirectoryID, generation: spec.Generation,
-		pageIndex: spec.PageIndex, previous: spec.Previous, entries: entries,
-		terminal: spec.Terminal, omittedCount: spec.OmittedCount,
+		pageIndex: spec.PageIndex, pageCount: spec.PageCount, previous: spec.Previous, entries: entries,
+		omittedCount: spec.OmittedCount,
 	}, nil
 }
 
@@ -242,6 +249,7 @@ func (p CatalogPage) ShareInstance() ShareInstance    { return p.shareInstance }
 func (p CatalogPage) DirectoryID() DirectoryID        { return p.directoryID }
 func (p CatalogPage) Generation() DirectoryGeneration { return p.generation }
 func (p CatalogPage) PageIndex() uint32               { return p.pageIndex }
+func (p CatalogPage) PageCount() uint32               { return p.pageCount }
 func (p CatalogPage) Previous() PageCommitment        { return p.previous }
 func (p CatalogPage) Entries() []Entry                { return slices.Clone(p.entries) }
 func (p CatalogPage) EntryCount() int                 { return len(p.entries) }
@@ -251,7 +259,7 @@ func (p CatalogPage) Entry(index uint32) (Entry, bool) {
 	}
 	return p.entries[index], true
 }
-func (p CatalogPage) Terminal() bool             { return p.terminal }
+func (p CatalogPage) Terminal() bool             { return p.pageCount > 0 && p.pageIndex+1 == p.pageCount }
 func (p CatalogPage) OmittedCount() uint64       { return p.omittedCount }
 func (p CatalogPage) Commitment() PageCommitment { return p.commitment }
 func (p CatalogPage) EstimatedMemoryBytes() uint64 {
@@ -351,17 +359,20 @@ func (s *directorySequence) accept(page CatalogPage) error {
 		return fmt.Errorf("%w: page follows the terminal page", ErrPageSequence)
 	}
 	if !s.identitySet {
-		if page.pageIndex != 0 || page.shareInstance.IsZero() || page.directoryID.IsZero() || page.generation.IsZero() {
+		if page.pageIndex != 0 || page.pageCount == 0 || page.pageCount > MaxDirectoryEntries ||
+			page.shareInstance.IsZero() || page.directoryID.IsZero() || page.generation.IsZero() {
 			return fmt.Errorf("%w: generation does not start at page zero", ErrPageSequence)
 		}
 		s.identitySet = true
 		s.committed.shareInstance = page.shareInstance
 		s.committed.directoryID = page.directoryID
 		s.committed.generation = page.generation
-	} else if page.shareInstance != s.committed.shareInstance || page.directoryID != s.committed.directoryID || page.generation != s.committed.generation {
-		return fmt.Errorf("%w: page %d changes generation identity", ErrPageSequence, page.pageIndex)
+		s.committed.pageCount = page.pageCount
+	} else if page.shareInstance != s.committed.shareInstance || page.directoryID != s.committed.directoryID ||
+		page.generation != s.committed.generation || page.pageCount != s.committed.pageCount {
+		return fmt.Errorf("%w: page %d changes generation identity or page count", ErrPageSequence, page.pageIndex)
 	}
-	if page.pageIndex != s.nextPage || page.previous != s.previous {
+	if page.pageIndex != s.nextPage || page.pageIndex >= s.committed.pageCount || page.previous != s.previous {
 		return fmt.Errorf("%w: page %d has a gap or predecessor mismatch", ErrPageSequence, page.pageIndex)
 	}
 	for _, entry := range page.entries {
@@ -374,7 +385,7 @@ func (s *directorySequence) accept(page CatalogPage) error {
 		return fmt.Errorf("%w: directory has more than %d entries", ErrPageLimit, MaxDirectoryEntries)
 	}
 	s.committed.entryCount += uint64(len(page.entries))
-	if page.terminal {
+	if page.Terminal() {
 		if page.omittedCount > MaxDirectoryEntries-s.committed.entryCount {
 			return fmt.Errorf("%w: directory entries plus omitted children exceed %d", ErrPageLimit, MaxDirectoryEntries)
 		}
@@ -388,10 +399,9 @@ func (s *directorySequence) accept(page CatalogPage) error {
 }
 
 func (s *directorySequence) finish() (CommittedDirectory, error) {
-	if !s.identitySet || !s.terminal {
+	if !s.identitySet || !s.terminal || s.nextPage != s.committed.pageCount {
 		return CommittedDirectory{}, fmt.Errorf("%w: generation has no terminal page", ErrPageSequence)
 	}
-	s.committed.pageCount = s.nextPage
 	return s.committed, nil
 }
 
@@ -403,8 +413,8 @@ func NewDirectorySnapshot(pages []CatalogPage) (DirectorySnapshot, error) {
 	estimatedMemoryBytes := uint64(DirectorySnapshotMemoryOverhead)
 	for index, page := range pages {
 		estimatedMemoryBytes += CatalogPageMemoryOverhead
-		if page.terminal != (index == len(pages)-1) {
-			return DirectorySnapshot{}, fmt.Errorf("%w: terminal marker at page %d", ErrPageSequence, index)
+		if page.pageCount != uint32(len(pages)) || page.Terminal() != (index == len(pages)-1) {
+			return DirectorySnapshot{}, fmt.Errorf("%w: page count mismatch at page %d", ErrPageSequence, index)
 		}
 		if err := validator.AcceptPage(page); err != nil {
 			return DirectorySnapshot{}, err

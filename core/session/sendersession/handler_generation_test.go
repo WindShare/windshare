@@ -38,7 +38,7 @@ func TestCatalogHandlerCancelsOperationContextOnNormalCompletion(t *testing.T) {
 	}
 	_, payload, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: directory, Generation: id16[catalog.DirectoryGeneration](213),
-		Entries: []catalog.Entry{entry}, Terminal: true,
+		PageCount: 1, Entries: []catalog.Entry{entry},
 	})
 	if err != nil {
 		t.Fatal(err)

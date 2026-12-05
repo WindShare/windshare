@@ -93,7 +93,7 @@ type receiveSessionRecord struct {
 	breadcrumbs       []ReceiveBreadcrumb
 	currentDirectory  catalog.DirectoryID
 	pageIndex         uint32
-	hasMore           bool
+	pageCount         uint32
 	rootBrowseStarted bool
 	rootLoaded        bool
 	activeBrowse      *browseLoadState
@@ -460,7 +460,7 @@ func (a *Application) startBrowseLocked(rec *receiveSessionRecord, target browse
 		rec.breadcrumbs = pending.breadcrumbs
 		rec.currentDirectory = page.DirectoryID
 		rec.pageIndex = page.PageIndex
-		rec.hasMore = page.HasMore
+		rec.pageCount = page.PageCount
 		rec.omittedCount = page.OmittedCount
 		rec.entries = entries
 		rec.pageError = nil
@@ -477,7 +477,7 @@ func (a *Application) tryAutoEnterSingleFolderLocked(
 	entries []ReceiveEntryView,
 ) bool {
 	if rec.rootLoaded || pending.directoryID != rec.syntheticRoot || page.PageIndex != 0 ||
-		page.HasMore || page.OmittedCount != 0 || len(entries) != 1 || entries[0].Kind != "directory" {
+		page.HasMore() || page.OmittedCount != 0 || len(entries) != 1 || entries[0].Kind != "directory" {
 		return false
 	}
 	folderID, err := decodeDirectoryID(entries[0].NodeID)
@@ -494,7 +494,7 @@ func (a *Application) tryAutoEnterSingleFolderLocked(
 	rec.breadcrumbs = home
 	rec.currentDirectory = folderID
 	rec.pageIndex = 0
-	rec.hasMore = false
+	rec.pageCount = 0
 	rec.omittedCount = 0
 	rec.entries = nil
 	rec.singleFile = nil

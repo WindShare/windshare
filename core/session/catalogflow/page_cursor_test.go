@@ -425,9 +425,9 @@ func catalogPageWithChain(
 		DirectoryID:   page.DirectoryID(),
 		Generation:    generation,
 		PageIndex:     index,
+		PageCount:     page.PageCount(),
 		Previous:      previous,
 		Entries:       page.Entries(),
-		Terminal:      page.Terminal(),
 	})
 	if err != nil {
 		t.Fatal(err)

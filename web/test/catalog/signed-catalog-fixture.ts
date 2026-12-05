@@ -21,7 +21,7 @@ export interface SignedCatalogPageInput {
   readonly directoryId: Uint8Array<ArrayBuffer>
   readonly generation: Uint8Array<ArrayBuffer>
   readonly pageIndex: number
-  readonly terminal: boolean
+  readonly pageCount: number
   readonly previousCommitment: Uint8Array<ArrayBuffer>
   readonly entries: readonly SignedCatalogEntryInput[]
 }
@@ -75,7 +75,7 @@ export function createSignedCatalogFixture(): SignedCatalogFixture {
         [2, input.directoryId],
         [3, input.generation],
         [4, BigInt(input.pageIndex)],
-        [5, input.terminal],
+        [5, BigInt(input.pageCount)],
         [6, input.previousCommitment],
         [7, input.entries.map(catalogEntryRecord)],
         [8, 0n],

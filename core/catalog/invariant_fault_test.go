@@ -11,7 +11,7 @@ func TestCatalogCodecRejectsHostileWirePages(t *testing.T) {
 	file, _ := scannedFile(t, 111, "file", 1).nodeRecord(parent)
 	_, validPage, err := NewCatalogPage(CatalogPageSpec{
 		ShareInstance: idValue[ShareInstance](1), DirectoryID: parent,
-		Generation: idValue[DirectoryGeneration](113), Entries: []Entry{file.Entry()}, Terminal: true,
+		Generation: idValue[DirectoryGeneration](113), PageCount: 1, Entries: []Entry{file.Entry()},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -21,9 +21,12 @@ func TestCatalogCodecRejectsHostileWirePages(t *testing.T) {
 		t.Fatal(err)
 	}
 	pageMutations := map[string]func(*wireCatalogPage){
-		"schema":   func(value *wireCatalogPage) { value.Schema++ },
-		"identity": func(value *wireCatalogPage) { value.Share = nil },
-		"entry":    func(value *wireCatalogPage) { value.Entries[0].Name = "." },
+		"schema":              func(value *wireCatalogPage) { value.Schema++ },
+		"identity":            func(value *wireCatalogPage) { value.Share = nil },
+		"zero-page-count":     func(value *wireCatalogPage) { value.PageCount = 0 },
+		"overflow-page-count": func(value *wireCatalogPage) { value.PageCount = MaxDirectoryEntries + 1 },
+		"index-out-of-range":  func(value *wireCatalogPage) { value.Index = 1 },
+		"entry":               func(value *wireCatalogPage) { value.Entries[0].Name = "." },
 		"order": func(value *wireCatalogPage) {
 			second := value.Entries[0]
 			second.Node = idValue[FileID](114).Bytes()
@@ -72,11 +75,11 @@ func TestDirectorySequenceRejectsCrossPageIdentityOrderAndLimitViolations(t *tes
 		return value
 	}
 	first := page(t, CatalogPageSpec{
-		ShareInstance: share, DirectoryID: directory, Generation: generation, Entries: []Entry{entryZ},
+		ShareInstance: share, DirectoryID: directory, Generation: generation, PageCount: 2, Entries: []Entry{entryZ},
 	})
 	terminal := page(t, CatalogPageSpec{
-		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: 1,
-		Previous: first.Commitment(), Entries: []Entry{entryA}, Terminal: true,
+		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: 1, PageCount: 2,
+		Previous: first.Commitment(), Entries: []Entry{entryA},
 	})
 	var sequence directorySequence
 	if err := sequence.accept(CatalogPage{}); !errors.Is(err, ErrPageSequence) {
@@ -90,13 +93,23 @@ func TestDirectorySequenceRejectsCrossPageIdentityOrderAndLimitViolations(t *tes
 	}
 
 	identityChange := page(t, CatalogPageSpec{
-		ShareInstance: idValue[ShareInstance](2), DirectoryID: directory, Generation: generation, PageIndex: 1,
-		Previous: first.Commitment(), Entries: []Entry{entryZ}, Terminal: true,
+		ShareInstance: idValue[ShareInstance](2), DirectoryID: directory, Generation: generation, PageIndex: 1, PageCount: 2,
+		Previous: first.Commitment(), Entries: []Entry{entryZ},
 	})
 	sequence = directorySequence{}
 	_ = sequence.accept(first)
 	if err := sequence.accept(identityChange); !errors.Is(err, ErrPageSequence) {
 		t.Fatalf("generation identity change = %v", err)
+	}
+
+	pageCountChange := page(t, CatalogPageSpec{
+		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: 1, PageCount: 3,
+		Previous: first.Commitment(), Entries: []Entry{entryZ},
+	})
+	sequence = directorySequence{}
+	_ = sequence.accept(first)
+	if err := sequence.accept(pageCountChange); !errors.Is(err, ErrPageSequence) {
+		t.Fatalf("page count change = %v", err)
 	}
 
 	gap := terminal
@@ -108,14 +121,14 @@ func TestDirectorySequenceRejectsCrossPageIdentityOrderAndLimitViolations(t *tes
 	}
 
 	sequence = directorySequence{identitySet: true, committed: CommittedDirectory{
-		shareInstance: share, directoryID: directory, generation: generation, entryCount: MaxDirectoryEntries,
+		shareInstance: share, directoryID: directory, generation: generation, pageCount: 2, entryCount: MaxDirectoryEntries,
 	}}
 	if err := sequence.accept(first); !errors.Is(err, ErrPageLimit) {
 		t.Fatalf("entry limit = %v", err)
 	}
 	sequence = directorySequence{}
 	overOmitted := first
-	overOmitted.terminal = true
+	overOmitted.pageCount = 1
 	overOmitted.omittedCount = MaxDirectoryEntries
 	if err := sequence.accept(overOmitted); !errors.Is(err, ErrPageLimit) {
 		t.Fatalf("omitted limit = %v", err)
@@ -123,7 +136,7 @@ func TestDirectorySequenceRejectsCrossPageIdentityOrderAndLimitViolations(t *tes
 
 	sequence = directorySequence{}
 	validTerminal := first
-	validTerminal.terminal = true
+	validTerminal.pageCount = 1
 	if err := sequence.accept(validTerminal); err != nil {
 		t.Fatal(err)
 	}
@@ -137,11 +150,11 @@ func TestDirectorySequenceRejectsCrossPageIdentityOrderAndLimitViolations(t *tes
 	upper, _ := NewFileEntry(idValue[FileID](124), "Alpha", 1, ModifiedTime{})
 	lower, _ := NewFileEntry(idValue[FileID](125), "alpha", 1, ModifiedTime{})
 	nameFirst := page(t, CatalogPageSpec{
-		ShareInstance: share, DirectoryID: directory, Generation: generation, Entries: []Entry{upper},
+		ShareInstance: share, DirectoryID: directory, Generation: generation, PageCount: 2, Entries: []Entry{upper},
 	})
 	nameSecond := page(t, CatalogPageSpec{
-		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: 1,
-		Previous: nameFirst.Commitment(), Entries: []Entry{lower}, Terminal: true,
+		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: 1, PageCount: 2,
+		Previous: nameFirst.Commitment(), Entries: []Entry{lower},
 	})
 	if _, err := NewDirectorySnapshot([]CatalogPage{nameFirst, nameSecond}); !errors.Is(err, ErrSiblingCollision) {
 		t.Fatalf("cross-page duplicate name = %v", err)
@@ -150,11 +163,11 @@ func TestDirectorySequenceRejectsCrossPageIdentityOrderAndLimitViolations(t *tes
 	sharedAlpha, _ := NewFileEntry(sharedID, "alpha", 1, ModifiedTime{})
 	sharedBeta, _ := NewFileEntry(sharedID, "beta", 1, ModifiedTime{})
 	nodeFirst := page(t, CatalogPageSpec{
-		ShareInstance: share, DirectoryID: directory, Generation: generation, Entries: []Entry{sharedAlpha},
+		ShareInstance: share, DirectoryID: directory, Generation: generation, PageCount: 2, Entries: []Entry{sharedAlpha},
 	})
 	nodeSecond := page(t, CatalogPageSpec{
-		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: 1,
-		Previous: nodeFirst.Commitment(), Entries: []Entry{sharedBeta}, Terminal: true,
+		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: 1, PageCount: 2,
+		Previous: nodeFirst.Commitment(), Entries: []Entry{sharedBeta},
 	})
 	if _, err := NewDirectorySnapshot([]CatalogPage{nodeFirst, nodeSecond}); !errors.Is(err, ErrSiblingCollision) {
 		t.Fatalf("cross-page duplicate node = %v", err)

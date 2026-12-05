@@ -774,7 +774,7 @@ func shapePageWithOmissions(
 	page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: directory,
 		Generation: shapeID[catalog.DirectoryGeneration](byte(20 + generationSeed)),
-		Entries:    entries, Terminal: true, OmittedCount: omitted,
+		PageCount:  1, Entries: entries, OmittedCount: omitted,
 	})
 	if err != nil {
 		panic(err)

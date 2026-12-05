@@ -24,9 +24,9 @@ func pagedJobSnapshot(
 			DirectoryID:   directory,
 			Generation:    transferID[catalog.DirectoryGeneration](generation),
 			PageIndex:     uint32(index),
+			PageCount:     uint32(len(pageEntries)),
 			Previous:      previous,
 			Entries:       entries,
-			Terminal:      index == len(pageEntries)-1,
 		})
 		if err != nil {
 			t.Fatal(err)
