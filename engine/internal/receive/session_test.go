@@ -441,7 +441,7 @@ func TestSessionIncrementalCursorBrowseCacheAndPrefetch(t *testing.T) {
 		opener := &fakeBrowseOpener{pagesByDir: map[catalog.DirectoryID][]catalog.CatalogPage{dir: pages}}
 		prefetch := newFakeBrowsePrefetchSink()
 
-		for want := uint32(0); want < 4; want++ {
+		for want := range uint32(4) {
 			if _, err := s.listDirectoryPage(ctx, opener, prefetch, dir, want, false); err != nil {
 				t.Fatalf("page %d failed: %v", want, err)
 			}
@@ -637,7 +637,7 @@ func TestSessionIncrementalCursorBrowseCacheAndPrefetch(t *testing.T) {
 		prefetch := newFakeBrowsePrefetchSink()
 
 		// Browse complete 3-page gen1 directory to populate prefetch.
-		for want := uint32(0); want < 3; want++ {
+		for want := range uint32(3) {
 			if _, err := s.listDirectoryPage(ctx, opener, prefetch, dir, want, false); err != nil {
 				t.Fatalf("initial page %d: %v", want, err)
 			}

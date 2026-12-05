@@ -16,52 +16,74 @@ func (s *Store) storePagesLocked(dir *dirState, pages []catalog.CatalogPage) {
 		if pageBytes == 0 || pageBytes > limit {
 			continue
 		}
-		if !dir.inPageCache {
-			for s.cachedDirs >= maxDirs {
-				if !s.evictOldestOtherCachedDirLocked(dir.directory) {
-					return
-				}
-			}
+		if !s.ensureDirCacheSlotLocked(dir, maxDirs) {
+			return
 		}
-		if prev, exists := dir.pages[page.PageIndex()]; exists {
-			dir.bytes -= prev.bytes
-			s.cachedBytes -= prev.bytes
-			delete(dir.pages, page.PageIndex())
-			if len(dir.pages) == 0 && dir.inPageCache {
-				dir.inPageCache = false
-				s.cachedDirs--
-			}
-		}
-		for s.cachedBytes > limit || pageBytes > limit-s.cachedBytes {
-			if s.evictOldestOtherCachedDirLocked(dir.directory) {
-				continue
-			}
-			// Keep a sliding window of recent pages for wide directories that
-			// exceed the cache budget so backward pagination stays hot.
-			if !s.evictOldestPageLocked(dir) {
-				break
-			}
-		}
-		if s.cachedBytes > limit || pageBytes > limit-s.cachedBytes {
+		s.removePageLocked(dir, page.PageIndex())
+		if !s.ensurePageByteBudgetLocked(dir, pageBytes, limit) {
 			continue
 		}
-		if dir.pages == nil {
-			dir.pages = make(map[uint32]cachedPageEntry)
-		}
-		if !dir.inPageCache {
-			dir.inPageCache = true
-			s.cachedDirs++
-		}
-		s.clock++
-		dir.pageTouched = s.clock
-		dir.pages[page.PageIndex()] = cachedPageEntry{
-			page:    page,
-			bytes:   pageBytes,
-			touched: s.clock,
-		}
-		dir.bytes += pageBytes
-		s.cachedBytes += pageBytes
+		s.insertPageLocked(dir, page, pageBytes)
 	}
+}
+
+func (s *Store) ensureDirCacheSlotLocked(dir *dirState, maxDirs int) bool {
+	if dir.inPageCache {
+		return true
+	}
+	for s.cachedDirs >= maxDirs {
+		if !s.evictOldestOtherCachedDirLocked(dir.directory) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) removePageLocked(dir *dirState, pageIndex uint32) {
+	prev, exists := dir.pages[pageIndex]
+	if !exists {
+		return
+	}
+	dir.bytes -= prev.bytes
+	s.cachedBytes -= prev.bytes
+	delete(dir.pages, pageIndex)
+	if len(dir.pages) == 0 && dir.inPageCache {
+		dir.inPageCache = false
+		s.cachedDirs--
+	}
+}
+
+func (s *Store) ensurePageByteBudgetLocked(dir *dirState, pageBytes, limit uint64) bool {
+	for s.cachedBytes > limit || pageBytes > limit-s.cachedBytes {
+		if s.evictOldestOtherCachedDirLocked(dir.directory) {
+			continue
+		}
+		// Keep a sliding window of recent pages for wide directories that
+		// exceed the cache budget so backward pagination stays hot.
+		if !s.evictOldestPageLocked(dir) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) insertPageLocked(dir *dirState, page catalog.CatalogPage, pageBytes uint64) {
+	if dir.pages == nil {
+		dir.pages = make(map[uint32]cachedPageEntry)
+	}
+	if !dir.inPageCache {
+		dir.inPageCache = true
+		s.cachedDirs++
+	}
+	s.clock++
+	dir.pageTouched = s.clock
+	dir.pages[page.PageIndex()] = cachedPageEntry{
+		page:    page,
+		bytes:   pageBytes,
+		touched: s.clock,
+	}
+	dir.bytes += pageBytes
+	s.cachedBytes += pageBytes
 }
 
 func (s *Store) clearDirPagesLocked(dir *dirState) {
@@ -149,12 +171,6 @@ func (s *Store) evictOldestPageLocked(dir *dirState) bool {
 	if !found {
 		return false
 	}
-	dir.bytes -= oldest.bytes
-	s.cachedBytes -= oldest.bytes
-	delete(dir.pages, oldestIndex)
-	if len(dir.pages) == 0 && dir.inPageCache {
-		dir.inPageCache = false
-		s.cachedDirs--
-	}
+	s.removePageLocked(dir, oldestIndex)
 	return true
 }
