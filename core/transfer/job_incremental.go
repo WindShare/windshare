@@ -212,15 +212,14 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 	cursor catalog.DirectoryPageCursor,
 	meter *catalogwalk.Meter,
 ) (bool, error) {
-	result, err := catalogwalk.ReadTerminalGeneration(
-		ctx,
-		cursor,
-		discovery.run.job.share,
-		discovery.request.directory,
-		meter,
-		catalogwalk.RetainSingleOrMultiPageWithin(discovery.run.replayCacheRemaining),
-		discovery.acceptEntry,
-	)
+	result, err := catalogwalk.ReadTerminalGeneration(ctx, catalogwalk.WalkRequest{
+		Cursor:            cursor,
+		ExpectedShare:     discovery.run.job.share,
+		ExpectedDirectory: discovery.request.directory,
+		Meter:             meter,
+		RetainPages:       discovery.run.canRetainGenerationPages,
+		Visit:             discovery.acceptEntry,
+	})
 	if err != nil {
 		failure := normalizeCatalogBoundary(ctx, err)
 		switch {
@@ -257,6 +256,16 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 	discovery.beginGeneration(discovery.generation)
 	discovery.adoptRetainedPages(result)
 	return true, nil
+}
+
+// canRetainGenerationPages keeps every single-page generation without charging
+// the shared multi-page active-stack budget, while bounding multi-page walks to
+// replayCacheRemaining from page 0 onward.
+func (r *jobRun) canRetainGenerationPages(state catalogwalk.PageRetentionState) bool {
+	if state.Pages == 1 && state.Terminal {
+		return true
+	}
+	return state.Bytes <= r.replayCacheRemaining
 }
 
 func (discovery *incrementalDirectoryDiscovery) adoptRetainedPages(result catalogwalk.TerminalGeneration) {
