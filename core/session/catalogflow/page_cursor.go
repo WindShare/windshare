@@ -19,15 +19,15 @@ func (c *Client) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
 ) (catalog.DirectoryPageCursor, error) {
-	return c.OpenDirectoryPagesWithPrefetch(ctx, directory, PagePrefetchDisabled())
+	return c.OpenDirectoryPagesWithPipeline(ctx, directory, PagePipeliningDisabled())
 }
 
-// OpenDirectoryPagesWithPrefetch creates a forward-only generation cursor with
+// OpenDirectoryPagesWithPipeline creates a forward-only generation cursor with
 // bounded lookahead pipelining once page 0 reveals the generation and page count.
-func (c *Client) OpenDirectoryPagesWithPrefetch(
+func (c *Client) OpenDirectoryPagesWithPipeline(
 	ctx context.Context,
 	directory catalog.DirectoryID,
-	prefetch PagePrefetch,
+	pipelining PagePipelining,
 ) (catalog.DirectoryPageCursor, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -40,13 +40,13 @@ func (c *Client) OpenDirectoryPagesWithPrefetch(
 	if c.stopped {
 		return nil, ErrClientClosed
 	}
-	return &pageCursor{client: c, directory: directory, prefetch: prefetch}, nil
+	return &pageCursor{client: c, directory: directory, pipelining: pipelining}, nil
 }
 
 type pageCursor struct {
-	client    *Client
-	directory catalog.DirectoryID
-	prefetch  PagePrefetch
+	client     *Client
+	directory  catalog.DirectoryID
+	pipelining PagePipelining
 
 	mu         sync.Mutex
 	generation catalog.DirectoryGeneration
@@ -211,7 +211,7 @@ func (cursor *pageCursor) maybeStartPipelineLocked() *pagePipeline {
 	if cursor.terminal || cursor.nextIndex != 1 || cursor.client.maxConcurrent <= 1 {
 		return nil
 	}
-	maxIdx, ok := cursor.prefetch.maxIndex(cursor.pageCount, cursor.client.maxPages)
+	maxIdx, ok := cursor.pipelining.maxIndex(cursor.pageCount, cursor.client.maxPages)
 	if !ok {
 		return nil
 	}

@@ -8,37 +8,48 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 )
 
-// PagePrefetch configures bounded lookahead on a forward-only directory page
-// cursor once page 0 reveals the generation and exact page count.
-type PagePrefetch struct {
-	enabled       bool
-	bounded       bool
+type pagePipelineMode uint8
+
+const (
+	pagePipelineDisabled pagePipelineMode = iota
+	pagePipelineFull
+	pagePipelineThrough
+)
+
+// PagePipelining configures bounded sliding-window pipelining on a forward-only
+// directory page cursor once page 0 reveals the generation and exact page count.
+type PagePipelining struct {
+	mode          pagePipelineMode
 	lastPageIndex uint32
 }
 
-// PagePrefetchDisabled fetches each page strictly on demand when Next is called.
-func PagePrefetchDisabled() PagePrefetch { return PagePrefetch{} }
+// PagePipeliningDisabled fetches each page strictly on demand when Next is called.
+func PagePipeliningDisabled() PagePipelining { return PagePipelining{} }
 
-// PagePrefetchFull pipelines remaining pages through the terminal page within
+// PagePipeliningFull pipelines remaining pages through the terminal page within
 // the client's bounded sliding window.
-func PagePrefetchFull() PagePrefetch { return PagePrefetch{enabled: true} }
+func PagePipeliningFull() PagePipelining { return PagePipelining{mode: pagePipelineFull} }
 
-// PagePrefetchThrough pipelines pages only up to lastPageIndex inclusive.
-// PagePrefetchThrough(0) performs zero speculative lookahead beyond page 0.
-func PagePrefetchThrough(lastPageIndex uint32) PagePrefetch {
+// PagePipeliningThrough pipelines pages only up to lastPageIndex inclusive.
+// PagePipeliningThrough(0) performs zero speculative pipelining beyond page 0.
+func PagePipeliningThrough(lastPageIndex uint32) PagePipelining {
 	if lastPageIndex == 0 {
-		return PagePrefetchDisabled()
+		return PagePipeliningDisabled()
 	}
-	return PagePrefetch{enabled: true, bounded: true, lastPageIndex: lastPageIndex}
+	return PagePipelining{mode: pagePipelineThrough, lastPageIndex: lastPageIndex}
 }
 
-func (p PagePrefetch) maxIndex(pageCount, clientMaxPages uint32) (uint32, bool) {
-	if !p.enabled || pageCount <= 1 || clientMaxPages <= 1 {
+func (p PagePipelining) maxIndex(pageCount, clientMaxPages uint32) (uint32, bool) {
+	if pageCount <= 1 || clientMaxPages <= 1 {
 		return 0, false
 	}
 	limit := min(pageCount, clientMaxPages) - 1
-	if p.bounded {
+	switch p.mode {
+	case pagePipelineFull:
+	case pagePipelineThrough:
 		limit = min(limit, p.lastPageIndex)
+	default:
+		return 0, false
 	}
 	if limit == 0 {
 		return 0, false
@@ -61,7 +72,7 @@ type pipelineOutcome struct {
 	err      error
 }
 
-// pagePipeline prefetches catalog pages 1..maxPageIndex within a bounded
+// pagePipeline fetches catalog pages 1..maxPageIndex ahead within a bounded
 // sliding window while sharing the client-wide page-fetch slot pool across
 // concurrent directories. Idle pipelines do not pin Client.activeCursorFetches.
 // Lock order: p.mu -> c.mu (never reverse).

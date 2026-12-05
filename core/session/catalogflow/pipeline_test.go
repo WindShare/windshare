@@ -268,14 +268,14 @@ func TestLoadDirectoryPipelineCancelsSiblingsAndReleasesInflightBytesOnConflict(
 	}
 }
 
-func TestPageCursorPrefetchModesAndZeroSpeculationForPageZero(t *testing.T) {
+func TestPageCursorPipeliningModesAndZeroSpeculationForPageZero(t *testing.T) {
 	instance := shareInstance(t, 140)
 	directory := directoryID(t, 141)
 	snapshot := multiPageSnapshot(t, instance, directory, 142, 6)
 	pages := snapshot.Pages()
 	codec := newMemoryObjectCodec()
 
-	t.Run("PagePrefetchThrough(0) issues zero speculative fetches", func(t *testing.T) {
+	t.Run("PagePipeliningThrough(0) issues zero speculative fetches", func(t *testing.T) {
 		var calls atomic.Int32
 		client, err := NewClient(ClientConfig{
 			ShareInstance: instance,
@@ -291,7 +291,7 @@ func TestPageCursorPrefetchModesAndZeroSpeculationForPageZero(t *testing.T) {
 		}
 		defer client.Close()
 
-		cursor, err := client.OpenDirectoryPagesWithPrefetch(context.Background(), directory, PagePrefetchThrough(0))
+		cursor, err := client.OpenDirectoryPagesWithPipeline(context.Background(), directory, PagePipeliningThrough(0))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -301,11 +301,11 @@ func TestPageCursorPrefetchModesAndZeroSpeculationForPageZero(t *testing.T) {
 			t.Fatalf("page0 = (%+v, %v, %v)", page0, ok, err)
 		}
 		if calls.Load() != 1 {
-			t.Fatalf("transport calls after page 0 with PagePrefetchThrough(0) = %d, want 1", calls.Load())
+			t.Fatalf("transport calls after page 0 with PagePipeliningThrough(0) = %d, want 1", calls.Load())
 		}
 	})
 
-	t.Run("PagePrefetchThrough(2) pipelines 1..2 without fetching page 3", func(t *testing.T) {
+	t.Run("PagePipeliningThrough(2) pipelines 1..2 without fetching page 3", func(t *testing.T) {
 		var mu sync.Mutex
 		fetched := make(map[uint32]int)
 		waveReady := make(chan struct{})
@@ -345,7 +345,7 @@ func TestPageCursorPrefetchModesAndZeroSpeculationForPageZero(t *testing.T) {
 		}
 		defer client.Close()
 
-		cursor, err := client.OpenDirectoryPagesWithPrefetch(context.Background(), directory, PagePrefetchThrough(2))
+		cursor, err := client.OpenDirectoryPagesWithPipeline(context.Background(), directory, PagePipeliningThrough(2))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -375,7 +375,7 @@ func TestPageCursorPrefetchModesAndZeroSpeculationForPageZero(t *testing.T) {
 		}
 	})
 
-	t.Run("PagePrefetchFull pipelines remaining pages within reserved window 3", func(t *testing.T) {
+	t.Run("PagePipeliningFull pipelines remaining pages within reserved window 3", func(t *testing.T) {
 		var currentInflight, peakInflight atomic.Int32
 		waveReady := make(chan struct{})
 		releaseWave := make(chan struct{})
@@ -411,7 +411,7 @@ func TestPageCursorPrefetchModesAndZeroSpeculationForPageZero(t *testing.T) {
 		}
 		defer client.Close()
 
-		cursor, err := client.OpenDirectoryPagesWithPrefetch(context.Background(), directory, PagePrefetchFull())
+		cursor, err := client.OpenDirectoryPagesWithPipeline(context.Background(), directory, PagePipeliningFull())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -424,7 +424,7 @@ func TestPageCursorPrefetchModesAndZeroSpeculationForPageZero(t *testing.T) {
 		select {
 		case <-waveReady:
 		case <-time.After(2 * time.Second):
-			t.Fatal("full prefetch did not reach 3-way concurrency")
+			t.Fatal("full pipelining did not reach 3-way concurrency")
 		}
 		close(releaseWave)
 
@@ -493,7 +493,7 @@ func TestPipelinedDirectoryDoesNotStarveConcurrentBrowse(t *testing.T) {
 	}
 	defer client.Close()
 
-	wideCursor, err := client.OpenDirectoryPagesWithPrefetch(context.Background(), wideDir, PagePrefetchFull())
+	wideCursor, err := client.OpenDirectoryPagesWithPipeline(context.Background(), wideDir, PagePipeliningFull())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,7 +509,7 @@ func TestPipelinedDirectoryDoesNotStarveConcurrentBrowse(t *testing.T) {
 
 	// While all 4 lookahead slots are occupied by wideDir, an interactive Page 0
 	// browse of browseDir must succeed immediately without ErrClientBudget.
-	browseCursor, err := client.OpenDirectoryPagesWithPrefetch(context.Background(), browseDir, PagePrefetchThrough(0))
+	browseCursor, err := client.OpenDirectoryPagesWithPipeline(context.Background(), browseDir, PagePipeliningThrough(0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -599,7 +599,7 @@ func TestPipelineBoundsWorkForHugePageCount(t *testing.T) {
 		}
 		defer client.Close()
 
-		cursor, err := client.OpenDirectoryPagesWithPrefetch(context.Background(), directory, PagePrefetchFull())
+		cursor, err := client.OpenDirectoryPagesWithPipeline(context.Background(), directory, PagePipeliningFull())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -672,7 +672,7 @@ func TestPausedPipelinedCursorsDoNotExhaustClientConcurrencyBudget(t *testing.T)
 	// Open 5 (> MaxConcurrentLoads=4) pipelined cursors and pause all 5 after page 0.
 	cursors := make([]catalog.DirectoryPageCursor, len(dirs))
 	for i, dir := range dirs {
-		cursor, openErr := client.OpenDirectoryPagesWithPrefetch(context.Background(), dir, PagePrefetchFull())
+		cursor, openErr := client.OpenDirectoryPagesWithPipeline(context.Background(), dir, PagePipeliningFull())
 		if openErr != nil {
 			t.Fatalf("open cursor %d: %v", i, openErr)
 		}
@@ -783,6 +783,33 @@ func TestPipelineDoesNotDispatchPastFailedPage(t *testing.T) {
 	for idx := uint32(4); idx < 8; idx++ {
 		if dispatched[idx] != 0 {
 			t.Fatalf("dispatched page %d after page 2 had already failed: counts=%v", idx, dispatched)
+		}
+	}
+}
+
+func TestPagePipeliningMaxIndex(t *testing.T) {
+	tests := []struct {
+		name           string
+		policy         PagePipelining
+		pageCount      uint32
+		clientMaxPages uint32
+		wantIndex      uint32
+		wantOK         bool
+	}{
+		{name: "zero value disabled", policy: PagePipelining{}, pageCount: 6, clientMaxPages: 16},
+		{name: "explicit disabled", policy: PagePipeliningDisabled(), pageCount: 6, clientMaxPages: 16},
+		{name: "through zero disabled", policy: PagePipeliningThrough(0), pageCount: 6, clientMaxPages: 16},
+		{name: "unknown mode fails closed", policy: PagePipelining{mode: pagePipelineMode(99), lastPageIndex: 5}, pageCount: 6, clientMaxPages: 16},
+		{name: "single page disabled", policy: PagePipeliningFull(), pageCount: 1, clientMaxPages: 16},
+		{name: "full bounded by pageCount", policy: PagePipeliningFull(), pageCount: 6, clientMaxPages: 16, wantIndex: 5, wantOK: true},
+		{name: "full bounded by clientMaxPages", policy: PagePipeliningFull(), pageCount: 10, clientMaxPages: 4, wantIndex: 3, wantOK: true},
+		{name: "through bounded by lastPageIndex", policy: PagePipeliningThrough(2), pageCount: 6, clientMaxPages: 16, wantIndex: 2, wantOK: true},
+		{name: "through clamped to pageCount", policy: PagePipeliningThrough(10), pageCount: 6, clientMaxPages: 16, wantIndex: 5, wantOK: true},
+	}
+	for _, tc := range tests {
+		got, ok := tc.policy.maxIndex(tc.pageCount, tc.clientMaxPages)
+		if got != tc.wantIndex || ok != tc.wantOK {
+			t.Errorf("%s: maxIndex(%d, %d) = (%d, %v), want (%d, %v)", tc.name, tc.pageCount, tc.clientMaxPages, got, ok, tc.wantIndex, tc.wantOK)
 		}
 	}
 }

@@ -161,7 +161,7 @@ func (source fullScanCatalog) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
 ) (catalog.DirectoryPageCursor, error) {
-	return source.dependencies.OpenDirectoryPagesWithPrefetch(ctx, directory, catalogflow.PagePrefetchFull())
+	return source.dependencies.OpenDirectoryPagesWithPipeline(ctx, directory, catalogflow.PagePipeliningFull())
 }
 
 // OpenDirectoryPages consumes a prefetched directory snapshot when available
@@ -170,15 +170,15 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
 ) (catalog.DirectoryPageCursor, error) {
-	return dependencies.OpenDirectoryPagesWithPrefetch(ctx, directory, catalogflow.PagePrefetchDisabled())
+	return dependencies.OpenDirectoryPagesWithPipeline(ctx, directory, catalogflow.PagePipeliningDisabled())
 }
 
-// OpenDirectoryPagesWithPrefetch consumes a prefetched directory snapshot when
-// available or opens a live cursor configured with the given prefetch bound.
-func (dependencies receiverTransferDependencies) OpenDirectoryPagesWithPrefetch(
+// OpenDirectoryPagesWithPipeline consumes a prefetched directory snapshot when
+// available or opens a live cursor configured with the given page pipelining.
+func (dependencies receiverTransferDependencies) OpenDirectoryPagesWithPipeline(
 	ctx context.Context,
 	directory catalog.DirectoryID,
-	prefetch catalogflow.PagePrefetch,
+	pipelining catalogflow.PagePipelining,
 ) (catalog.DirectoryPageCursor, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -192,7 +192,7 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPagesWithPrefetch(
 			}, nil
 		}
 	}
-	return dependencies.openDirectoryPagesLive(ctx, directory, prefetch)
+	return dependencies.openDirectoryPagesLive(ctx, directory, pipelining)
 }
 
 // OpenDirectoryPagesLive bypasses any shape-resolution prefetch cache and opens
@@ -201,15 +201,15 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPagesLive(
 	ctx context.Context,
 	directory catalog.DirectoryID,
 ) (catalog.DirectoryPageCursor, error) {
-	return dependencies.openDirectoryPagesLive(ctx, directory, catalogflow.PagePrefetchDisabled())
+	return dependencies.openDirectoryPagesLive(ctx, directory, catalogflow.PagePipeliningDisabled())
 }
 
 func (dependencies receiverTransferDependencies) openDirectoryPagesLive(
 	ctx context.Context,
 	directory catalog.DirectoryID,
-	prefetch catalogflow.PagePrefetch,
+	pipelining catalogflow.PagePipelining,
 ) (catalog.DirectoryPageCursor, error) {
-	cursor, err := dependencies.runtime.catalog.OpenDirectoryPagesWithPrefetch(ctx, directory, prefetch)
+	cursor, err := dependencies.runtime.catalog.OpenDirectoryPagesWithPipeline(ctx, directory, pipelining)
 	if err != nil {
 		return nil, dependencies.classifyCatalog(ctx, err)
 	}
