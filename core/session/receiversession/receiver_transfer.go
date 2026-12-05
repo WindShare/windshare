@@ -46,7 +46,8 @@ func (runtime *Runtime) NewTransferJob(
 	return transfer.NewTransferJob(transfer.TransferJobConfig{
 		ReceiveIntent: intent, JobID: jobID,
 		Session: runtime, Diagnostics: diag,
-		Catalog: dependencies, Revisions: dependencies, Blocks: dependencies, Materializer: materializer,
+		Catalog:   dependencies,
+		Revisions: dependencies, Blocks: dependencies, Materializer: materializer,
 		RevisionWait: revisionWait,
 	})
 }
@@ -151,12 +152,18 @@ type receiverTransferDependencies struct {
 	runtime *Runtime
 }
 
+// OpenDirectoryPages consumes a prefetched directory snapshot when available
+// or opens a live forward-only cursor configured for mode.
 func (dependencies receiverTransferDependencies) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+	mode catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if !mode.Valid() {
+		return nil, dependencies.classifyCatalog(ctx, catalogflow.ErrInvalidRequest)
 	}
 	if dependencies.runtime != nil && dependencies.runtime.core != nil &&
 		dependencies.runtime.Lifetime().Err() == nil {
@@ -167,16 +174,24 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPages(
 			}, nil
 		}
 	}
-	return dependencies.OpenDirectoryPagesLive(ctx, directory)
+	return dependencies.openDirectoryPagesLive(ctx, directory, mode)
 }
 
-// OpenDirectoryPagesLive bypasses any shape-resolution prefetch cache and opens
-// a fresh forward-only cursor directly on the live catalog client.
+// OpenDirectoryPagesLive bypasses any prefetched directory cache and opens
+// a strictly pull-on-demand forward-only cursor directly on the live catalog client.
 func (dependencies receiverTransferDependencies) OpenDirectoryPagesLive(
 	ctx context.Context,
 	directory catalog.DirectoryID,
 ) (catalog.DirectoryPageCursor, error) {
-	cursor, err := dependencies.runtime.catalog.OpenDirectoryPages(ctx, directory)
+	return dependencies.openDirectoryPagesLive(ctx, directory, catalog.PageReadOnDemand)
+}
+
+func (dependencies receiverTransferDependencies) openDirectoryPagesLive(
+	ctx context.Context,
+	directory catalog.DirectoryID,
+	mode catalog.PageReadMode,
+) (catalog.DirectoryPageCursor, error) {
+	cursor, err := dependencies.runtime.catalog.OpenDirectoryPages(ctx, directory, mode)
 	if err != nil {
 		return nil, dependencies.classifyCatalog(ctx, err)
 	}

@@ -102,7 +102,7 @@ async function addTwoPageCatalog(
     directoryId: input.directoryId,
     generation: input.generation,
     pageIndex: 0,
-    terminal: false,
+    pageCount: 2,
     previousCommitment: new Uint8Array(32),
     entries: [{ kind: 'file', ...input.first }],
   })
@@ -110,7 +110,7 @@ async function addTwoPageCatalog(
     directoryId: input.directoryId,
     generation: input.generation,
     pageIndex: 1,
-    terminal: true,
+    pageCount: 2,
     previousCommitment: first.commitment,
     entries: [{ kind: 'file', ...input.second }],
   })
@@ -130,7 +130,7 @@ async function addSinglePageCatalog(
     directoryId,
     generation,
     pageIndex: 0,
-    terminal: true,
+    pageCount: 1,
     previousCommitment: new Uint8Array(32),
     entries: [{ kind: 'file', id: nodeId, name }],
   })

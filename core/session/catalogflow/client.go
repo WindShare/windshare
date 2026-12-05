@@ -27,13 +27,24 @@ const (
 )
 
 type ClientConfig struct {
-	ShareInstance           catalog.ShareInstance
-	Transport               PageTransport
-	Verifier                ObjectVerifier
-	MaxPagesPerDirectory    uint32
-	MaxObjectBytes          uint32
-	MaxCacheBytes           uint64
-	MaxDirectories          int
+	ShareInstance        catalog.ShareInstance
+	Transport            PageTransport
+	Verifier             ObjectVerifier
+	MaxPagesPerDirectory uint32
+	MaxObjectBytes       uint32
+	MaxCacheBytes        uint64
+	MaxDirectories       int
+	// MaxConcurrentLoads sets two related concurrency ceilings aligned with the
+	// sender's per-session scan/catalog worker budget:
+	//   1. Directory-level fail-fast admission for LoadDirectory, AcquireDirectory,
+	//      and direct cursor fetches (PageReadOnDemand and PageReadContinuous page 0).
+	//   2. Cursor pipeline page-fetch concurrency in pageSlotPool (up to
+	//      MaxConcurrentLoads workers, with speculative lookahead capped at
+	//      MaxConcurrentLoads - 1 when > 2). Awaited pipeline head pages wait for
+	//      a slot (honoring context cancellation) rather than failing with
+	//      ErrClientBudget or spawning unbounded fetches, while directory-admitted
+	//      direct/page-0 fetches count toward the pool without blocking behind
+	//      pipeline workers.
 	MaxConcurrentLoads      int
 	MaxLeaseClaims          int
 	MaxDirectoryLeaseClaims int
@@ -95,7 +106,9 @@ type Client struct {
 	maxDirectoryLeaseClaims int
 	loads                   sync.WaitGroup
 	activeCursorFetches     int
+	pageSlots               pageSlotPool
 	cursorFetchCancels      map[*pageCursor]context.CancelFunc
+	pipelineCancels         map[*pagePipeline]context.CancelFunc
 	stopped                 bool
 	cleaned                 bool
 }
@@ -163,12 +176,18 @@ func NewClient(config ClientConfig) (*Client, error) {
 		cache:                   make(map[catalog.DirectoryID]*cachedResult),
 		inflight:                make(map[catalog.DirectoryID]*loadCall),
 		leaseClaimsByDirectory:  make(map[catalog.DirectoryID]int),
+		pageSlots:               newPageSlotPool(config.MaxConcurrentLoads),
 		cursorFetchCancels:      make(map[*pageCursor]context.CancelFunc),
+		pipelineCancels:         make(map[*pagePipeline]context.CancelFunc),
 		maxLeaseClaims:          config.MaxLeaseClaims,
 		maxDirectoryLeaseClaims: config.MaxDirectoryLeaseClaims,
 	}, nil
 }
 
+// LoadDirectory fetches and caches a complete directory snapshot serially
+// within MaxCacheBytes. Callers scanning multi-page directories without caching
+// the full snapshot in memory should use OpenDirectoryPages with
+// catalog.PageReadContinuous instead.
 func (c *Client) LoadDirectory(ctx context.Context, directory catalog.DirectoryID) (catalog.DirectorySnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return catalog.DirectorySnapshot{}, err
@@ -267,7 +286,7 @@ func (c *Client) beginRequestLocked(
 	}
 	call := c.inflight[directory]
 	if call == nil {
-		if len(c.inflight) >= c.maxConcurrent {
+		if len(c.inflight)+c.activeCursorFetches >= c.maxConcurrent {
 			return catalog.DirectorySnapshot{}, nil, true, ErrClientBudget
 		}
 		callContext, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -454,31 +473,9 @@ func (c *Client) fetchGeneration(ctx context.Context, directory catalog.Director
 		if requestErr != nil {
 			return catalog.DirectorySnapshot{}, bytesUsed, requestErr
 		}
-		objectBytes, fetchErr := c.transport.FetchPage(ctx, request)
+		verified, fetchErr := c.fetchVerifiedPageForLoad(ctx, request, &bytesUsed)
 		if fetchErr != nil {
 			return catalog.DirectorySnapshot{}, bytesUsed, fetchErr
-		}
-		if len(objectBytes) == 0 || uint64(len(objectBytes)) > uint64(c.maxObjectBytes) {
-			return catalog.DirectorySnapshot{}, bytesUsed, fmt.Errorf("%w: catalog object length %d", ErrClientBudget, len(objectBytes))
-		}
-		objectCharge := uint64(len(objectBytes))
-		if reserveErr := c.reserveInflight(objectCharge); reserveErr != nil {
-			return catalog.DirectorySnapshot{}, bytesUsed, ErrClientBudget
-		}
-		bytesUsed += objectCharge
-		verified, verifyErr := c.verifier.Verify(ctx, c.shareInstance, request, objectBytes)
-		if verifyErr != nil {
-			return catalog.DirectorySnapshot{}, bytesUsed, fmt.Errorf("verify catalog object: %w", verifyErr)
-		}
-		if identityErr := validateVerifiedResponse(c.shareInstance, request, verified); identityErr != nil {
-			return catalog.DirectorySnapshot{}, bytesUsed, identityErr
-		}
-		if verified.Failure == nil {
-			pageCharge := verified.Page.EstimatedMemoryBytes()
-			if reserveErr := c.reserveInflight(pageCharge); reserveErr != nil {
-				return catalog.DirectorySnapshot{}, bytesUsed, ErrClientBudget
-			}
-			bytesUsed += pageCharge
 		}
 		status, acceptErr := assembler.Accept(verified)
 		if acceptErr != nil {
@@ -491,7 +488,69 @@ func (c *Client) fetchGeneration(ctx context.Context, directory catalog.Director
 			}
 			return snapshot, bytesUsed, nil
 		}
+		// Reject directories whose declared page count exceeds maxPages on page 0
+		// instead of fetching pages that can never commit.
+		if request.PageIndex() == 0 && verified.Page.PageCount() > c.maxPages {
+			return catalog.DirectorySnapshot{}, bytesUsed, ErrClientBudget
+		}
 	}
+}
+
+func (c *Client) fetchVerifiedPageForLoad(
+	ctx context.Context,
+	request ListRequest,
+	bytesUsed *uint64,
+) (VerifiedObject, error) {
+	c.acquireDirectPageSlot()
+	defer c.releasePageSlot()
+
+	verified, charged, err := c.fetchAndVerifyPage(ctx, c.transport, c.verifier, request, true)
+	*bytesUsed += charged
+	return verified, err
+}
+
+// fetchAndVerifyPage is the single security boundary for raw catalog page
+// objects: wire length bounds and optional inflight budget reservation run
+// before Verify so over-budget payloads never reach signature verification or
+// decoding. On error, charged reports every byte already reserved against
+// c.inflightBytes so callers can refund accurately.
+func (c *Client) fetchAndVerifyPage(
+	ctx context.Context,
+	transport PageTransport,
+	verifier ObjectVerifier,
+	request ListRequest,
+	accountInflight bool,
+) (VerifiedObject, uint64, error) {
+	objectBytes, fetchErr := transport.FetchPage(ctx, request)
+	if fetchErr != nil {
+		return VerifiedObject{}, 0, fetchErr
+	}
+	if len(objectBytes) == 0 || uint64(len(objectBytes)) > uint64(c.maxObjectBytes) {
+		return VerifiedObject{}, 0, fmt.Errorf("%w: catalog object length %d", ErrClientBudget, len(objectBytes))
+	}
+	var charged uint64
+	if accountInflight {
+		objectCharge := uint64(len(objectBytes))
+		if reserveErr := c.reserveInflight(objectCharge); reserveErr != nil {
+			return VerifiedObject{}, charged, ErrClientBudget
+		}
+		charged += objectCharge
+	}
+	verified, verifyErr := verifier.Verify(ctx, c.shareInstance, request, objectBytes)
+	if verifyErr != nil {
+		return VerifiedObject{}, charged, fmt.Errorf("verify catalog object: %w", verifyErr)
+	}
+	if identityErr := validateVerifiedResponse(c.shareInstance, request, verified); identityErr != nil {
+		return VerifiedObject{}, charged, identityErr
+	}
+	if accountInflight && verified.Failure == nil {
+		pageCharge := verified.Page.EstimatedMemoryBytes()
+		if reserveErr := c.reserveInflight(pageCharge); reserveErr != nil {
+			return VerifiedObject{}, charged, ErrClientBudget
+		}
+		charged += pageCharge
+	}
+	return verified, charged, nil
 }
 
 func (c *Client) reserveInflight(bytes uint64) error {

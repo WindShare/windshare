@@ -53,6 +53,33 @@ func (runtime *Runtime) RecordPrefetchedDirectory(
 	runtime.prefetchedBytes += totalBytes
 }
 
+// InvalidatePrefetchedDirectoryGeneration drops a retained prefetched snapshot
+// for directory when it belongs to a different generation than generation.
+// Preserving matching generations lets a partial refresh keep transfer prefetch
+// warm while preventing a changed generation from serving stale cached pages.
+func (runtime *Runtime) InvalidatePrefetchedDirectoryGeneration(
+	directory catalog.DirectoryID,
+	generation catalog.DirectoryGeneration,
+) {
+	if runtime == nil || directory.IsZero() || generation.IsZero() {
+		return
+	}
+	runtime.prefetchMu.Lock()
+	defer runtime.prefetchMu.Unlock()
+	if runtime.prefetchClosed || len(runtime.prefetchedDirs) == 0 {
+		return
+	}
+	pages, ok := runtime.prefetchedDirs[directory]
+	if !ok {
+		return
+	}
+	if len(pages) > 0 && pages[0].Generation() == generation {
+		return
+	}
+	delete(runtime.prefetchedDirs, directory)
+	runtime.prefetchedBytes -= prefetchedPagesBytes(pages)
+}
+
 func (runtime *Runtime) takePrefetchedDirectory(directory catalog.DirectoryID) ([]catalog.CatalogPage, bool) {
 	if runtime == nil || directory.IsZero() {
 		return nil, false

@@ -334,6 +334,7 @@ function committedCatalogGeneration(input: {
     generation: input.generation,
     generationText,
     pageIndex: 0,
+    pageCount: 1,
     terminal: true,
     previousCommitment: new Uint8Array(32),
     entries: input.entries,

@@ -59,6 +59,7 @@ export function makeShareFixture(files: readonly {
     generation: committed.generation,
     generationText: committed.generationText,
     pageIndex: 0,
+    pageCount: 1,
     terminal: true,
     previousCommitment: new Uint8Array(32),
     entries: Object.freeze(entries),

@@ -163,7 +163,7 @@ func TestCatalogPageCodecPreservesEntriesTimesAndRejectsHostileCBOR(t *testing.T
 	}
 	_, payload, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: instance, DirectoryID: directory, Generation: generation,
-		Entries: []catalog.Entry{fileEntry, directoryEntry}, Terminal: true, OmittedCount: 7,
+		PageCount: 1, Entries: []catalog.Entry{fileEntry, directoryEntry}, OmittedCount: 7,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +171,7 @@ func TestCatalogPageCodecPreservesEntriesTimesAndRejectsHostileCBOR(t *testing.T
 	encoded := payload.Bytes()
 	wire := mustCBOR(t, catalogWireEnc, map[uint64]any{
 		0: uint64(1), 1: instance.Bytes(), 2: directory.Bytes(), 3: generation.Bytes(),
-		4: uint64(0), 5: true, 6: make([]byte, catalog.PageCommitmentBytes),
+		4: uint64(0), 5: uint64(1), 6: make([]byte, catalog.PageCommitmentBytes),
 		7: [][]any{
 			{uint64(catalog.NodeKindFile), fileEntry.NodeID().Bytes(), "file.bin", uint64(99), nil, uint64(0), uint64(0)},
 			{uint64(catalog.NodeKindDirectory), directoryEntry.NodeID().Bytes(), "folder", nil, int64(-123), uint64(456_000_000), uint64(catalog.TimePrecisionMilliseconds)},
@@ -187,7 +187,7 @@ func TestCatalogPageCodecPreservesEntriesTimesAndRejectsHostileCBOR(t *testing.T
 	}
 	entries := decoded.Entries()
 	if len(entries) != 2 || entries[0].ExpectedSize() != 99 || entries[1].Name() != "folder" ||
-		entries[1].ModifiedTime() != modified || !decoded.Terminal() || decoded.OmittedCount() != 7 {
+		entries[1].ModifiedTime() != modified || decoded.PageCount() != 1 || !decoded.Terminal() || decoded.OmittedCount() != 7 {
 		t.Fatalf("decoded page changed semantics: %+v", decoded)
 	}
 	for name, hostile := range map[string][]byte{
@@ -195,11 +195,11 @@ func TestCatalogPageCodecPreservesEntriesTimesAndRejectsHostileCBOR(t *testing.T
 		"trailing byte": append(bytes.Clone(encoded), 0),
 		"wrong schema": mustCBOR(t, catalogWireEnc, map[uint64]any{
 			0: uint64(2), 1: instance.Bytes(), 2: directory.Bytes(), 3: generation.Bytes(),
-			4: uint64(0), 5: true, 6: make([]byte, catalog.PageCommitmentBytes), 7: []any{}, 8: uint64(0),
+			4: uint64(0), 5: uint64(1), 6: make([]byte, catalog.PageCommitmentBytes), 7: []any{}, 8: uint64(0),
 		}),
 		"bad entry kind": mustCBOR(t, catalogWireEnc, map[uint64]any{
 			0: wireSchemaVersion, 1: instance.Bytes(), 2: directory.Bytes(), 3: generation.Bytes(),
-			4: uint64(0), 5: true, 6: make([]byte, catalog.PageCommitmentBytes),
+			4: uint64(0), 5: uint64(1), 6: make([]byte, catalog.PageCommitmentBytes),
 			7: []any{[]any{uint64(99), fileID(t, 105).Bytes(), "bad", nil, nil, uint64(0), uint64(0)}}, 8: uint64(0),
 		}),
 	} {
@@ -221,7 +221,7 @@ func TestAddressedSenderServesOnlyTheCommittedPage(t *testing.T) {
 	}
 	spec := catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: directory, Generation: generationID(t, 111),
-		Entries: []catalog.Entry{entry}, Terminal: true,
+		PageCount: 1, Entries: []catalog.Entry{entry},
 	}
 	page, payload, err := catalog.NewCatalogPage(spec)
 	if err != nil {
@@ -401,7 +401,7 @@ func TestHostileCatalogObjectsAndWireFieldsFailClosed(t *testing.T) {
 
 	_, page, _ := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: fixture.share, DirectoryID: directory, Generation: generation,
-		Entries: []catalog.Entry{entry}, Terminal: true,
+		PageCount: 1, Entries: []catalog.Entry{entry},
 	})
 	request, _ := NewListRequest(directory, nil, 0)
 	errorService, _ := NewAddressedSenderService(fixture.share, addressedSourceFunc(
@@ -422,7 +422,7 @@ func TestHostileCatalogObjectsAndWireFieldsFailClosed(t *testing.T) {
 	}
 	_, otherPage, _ := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: shareInstance(t, 178), DirectoryID: directory, Generation: generation,
-		Entries: []catalog.Entry{entry}, Terminal: true,
+		PageCount: 1, Entries: []catalog.Entry{entry},
 	})
 	wrongShareService, _ := NewAddressedSenderService(fixture.share, addressedSourceFunc(
 		func(context.Context, ListRequest) (PageResult, error) {

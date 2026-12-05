@@ -15,7 +15,7 @@ fn base_session(state: ReceiveSessionState) -> ReceiveSession {
         breadcrumbs: Vec::new(),
         current_directory: String::new(),
         page_index: 0,
-        has_more: false,
+        page_count: 1,
         root_loaded: false,
         browse_loading: None,
         omitted_count: 0,

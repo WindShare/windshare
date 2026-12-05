@@ -693,8 +693,8 @@ func newResumeCollisionSpySource(t *testing.T, intent transfer.ReceiveIntent, fi
 		DirectoryID:   intent.SyntheticRoot(),
 		Generation:    testID16[catalog.DirectoryGeneration](0xe1),
 		PageIndex:     0,
+		PageCount:     1,
 		Entries:       entries,
-		Terminal:      true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -709,7 +709,7 @@ func newResumeCollisionSpySource(t *testing.T, intent transfer.ReceiveIntent, fi
 	}
 }
 
-func (s *resumeCollisionSpySource) OpenDirectoryPages(_ context.Context, dirID catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
+func (s *resumeCollisionSpySource) OpenDirectoryPages(_ context.Context, dirID catalog.DirectoryID, _ catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
 	if dirID != s.rootDir {
 		return nil, errors.New("unexpected directory id")
 	}

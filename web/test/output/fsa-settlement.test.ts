@@ -422,7 +422,7 @@ describe('TransferJob partialReason and FSA terminal directory cleanup', () => {
     })
     const page: CatalogPage = Object.freeze({
       shareInstance, directoryId: dirId, directoryIdText: dirText, generation, generationText: committed.generationText,
-      pageIndex, terminal, previousCommitment: new Uint8Array(32), entries: Object.freeze([...entries]),
+      pageIndex, pageCount: committed.pageCount, terminal, previousCommitment: new Uint8Array(32), entries: Object.freeze([...entries]),
       omittedCount: 0n, objectCommitment: new Uint8Array(32), encodedBytes: 64,
     })
     return { committed, page }

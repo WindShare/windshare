@@ -22,6 +22,7 @@ func (catalogSource nilReleaseCatalog) AcquireDirectory(
 func (nilReleaseCatalog) OpenDirectoryPages(
 	context.Context,
 	catalog.DirectoryID,
+	catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	return nil, nil
 }
@@ -37,6 +38,7 @@ type prefixFailureCatalog struct {
 func (source prefixFailureCatalog) OpenDirectoryPages(
 	_ context.Context,
 	directory catalog.DirectoryID,
+	_ catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	switch directory {
 	case source.root:
@@ -76,6 +78,7 @@ type rootPrefixFailureCatalog struct {
 func (source rootPrefixFailureCatalog) OpenDirectoryPages(
 	_ context.Context,
 	directory catalog.DirectoryID,
+	_ catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	if directory != source.directory {
 		return nil, sessionProtocolFailure(ErrCatalogIdentity)
@@ -114,6 +117,7 @@ func TestTransferJobRollsBackSelectedPrefixOfFailedGeneration(t *testing.T) {
 		ShareInstance: share,
 		DirectoryID:   branch,
 		Generation:    transferID[catalog.DirectoryGeneration](2),
+		PageCount:     2,
 		Entries:       []catalog.Entry{jobEntry(t, partial, "partial.bin", 0)},
 	})
 	if err != nil {
@@ -166,6 +170,7 @@ func TestTransferJobPausesWithoutAdmittingFailedRootPrefix(t *testing.T) {
 		ShareInstance: share,
 		DirectoryID:   root,
 		Generation:    transferID[catalog.DirectoryGeneration](2),
+		PageCount:     2,
 		Entries:       []catalog.Entry{jobEntry(t, file, "prefix.bin", 0)},
 	})
 	if err != nil {

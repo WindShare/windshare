@@ -477,7 +477,7 @@ func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
 		State:        rec.state,
 		Connectivity: rec.connectivity.String(),
 		PageIndex:    rec.pageIndex,
-		HasMore:      rec.hasMore,
+		PageCount:    rec.pageCount,
 		RootLoaded:   rec.rootLoaded,
 		OmittedCount: rec.omittedCount,
 		PageError:    cloneFailure(rec.pageError),
@@ -564,7 +564,7 @@ func detectSingleFileShare(
 	entries []ReceiveEntryView,
 ) *ReceiveEntryView {
 	if page.DirectoryID != syntheticRoot || len(breadcrumbs) != 1 || breadcrumbs[0].Name != "" ||
-		page.PageIndex != 0 || page.HasMore || page.OmittedCount != 0 || len(entries) != 1 {
+		page.PageIndex != 0 || page.HasMore() || page.OmittedCount != 0 || len(entries) != 1 {
 		return nil
 	}
 	if entries[0].Kind != "file" {

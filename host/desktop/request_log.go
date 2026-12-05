@@ -87,6 +87,7 @@ func (a *Application) logReceiveSessionState(view *ReceiveSessionView) {
 		"loading_page": view.BrowseLoading != nil,
 		"root_loaded":  view.RootLoaded,
 		"page_index":   view.PageIndex,
+		"page_count":   view.PageCount,
 		"entry_count":  len(view.Entries),
 	}
 	if view.ContentPath != "" {

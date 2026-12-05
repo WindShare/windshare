@@ -96,7 +96,7 @@ func TestCatalogPageCodecRoundTripsAndRejectsMalformedWireBytes(t *testing.T) {
 	fileRecord, _ := fileChild.nodeRecord(parent)
 	page, payload, err := NewCatalogPage(CatalogPageSpec{
 		ShareInstance: idValue[ShareInstance](1), DirectoryID: parent,
-		Generation: idValue[DirectoryGeneration](144), Entries: []Entry{fileRecord.Entry()}, Terminal: true,
+		Generation: idValue[DirectoryGeneration](144), PageCount: 1, Entries: []Entry{fileRecord.Entry()},
 	})
 	if err != nil {
 		t.Fatal(err)

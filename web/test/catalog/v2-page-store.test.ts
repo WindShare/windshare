@@ -32,6 +32,7 @@ function page(index: number, directory: string, entries: readonly CatalogEntry[]
     generation,
     generationText: 'generation',
     pageIndex: index,
+    pageCount: 2,
     terminal: index === 1,
     previousCommitment: new Uint8Array(32),
     entries,

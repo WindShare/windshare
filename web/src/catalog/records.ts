@@ -87,6 +87,7 @@ export interface CatalogPage {
   readonly generation: Uint8Array<ArrayBuffer>
   readonly generationText: string
   readonly pageIndex: number
+  readonly pageCount: number
   readonly terminal: boolean
   readonly previousCommitment: Uint8Array<ArrayBuffer>
   readonly entries: readonly CatalogEntry[]
@@ -274,9 +275,26 @@ function decodeCatalogPageFields(value: unknown): DecodedCatalogPage {
   const generation = requireBytes(fields.get(3), 16, 'catalog generation', true)
   const pageIndexValue = requireUnsigned(fields.get(4), 'catalog page index')
   if (pageIndexValue > 0xffff_ffffn) throw new CborError('Catalog page index is too large')
-  const terminal = requireBoolean(fields.get(5), 'catalog terminal')
+  const pageCountValue = requireUnsigned(fields.get(5), 'catalog page count')
+  if (
+    pageCountValue === 0n ||
+    pageCountValue > BigInt(CATALOG_DIRECTORY_ENTRIES) ||
+    pageIndexValue >= pageCountValue
+  ) {
+    throw new CborError('Catalog page count is inconsistent')
+  }
+  const pageIndex = Number(pageIndexValue)
+  const pageCount = Number(pageCountValue)
+  const terminal = pageIndex + 1 === pageCount
   const previousCommitment = requireBytes(fields.get(6), 32, 'catalog previous commitment')
+  const zeroPrevious = previousCommitment.every((byte) => byte === 0)
+  if ((pageIndex === 0 && !zeroPrevious) || (pageIndex > 0 && zeroPrevious)) {
+    throw new CborError('Catalog previous commitment is inconsistent with page index')
+  }
   const rawEntries = requireArray(fields.get(7), CATALOG_PAGE_ENTRIES, 'catalog entries')
+  if (rawEntries.length === 0 && (pageIndex !== 0 || pageCount !== 1)) {
+    throw new CborError('Catalog page must contain at least one entry in a multi-page directory')
+  }
   const entries = rawEntries.map(decodeCatalogEntry)
   const omittedCount = requireUnsigned(fields.get(8), 'catalog omitted count')
   if ((!terminal && omittedCount !== 0n) || omittedCount > BigInt(CATALOG_DIRECTORY_ENTRIES)) {
@@ -288,7 +306,8 @@ function decodeCatalogPageFields(value: unknown): DecodedCatalogPage {
     directoryIdText: encodeBase64Url(directoryId),
     generation,
     generationText: encodeBase64Url(generation),
-    pageIndex: Number(pageIndexValue),
+    pageIndex,
+    pageCount,
     terminal,
     previousCommitment,
     entries: Object.freeze(entries),

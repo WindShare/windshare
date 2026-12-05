@@ -284,7 +284,7 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
         breadcrumbs: Vec::new(),
         current_directory: "root".into(),
         page_index: 0,
-        has_more: false,
+        page_count: 1,
         root_loaded: true,
         browse_loading: None,
         omitted_count: 0,

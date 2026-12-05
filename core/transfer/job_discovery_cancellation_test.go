@@ -24,17 +24,18 @@ type interruptedReplayCatalog struct {
 func (source *interruptedReplayCatalog) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+	mode catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	source.opens++
 	if source.opens != source.targetOpen {
-		return source.CatalogReader.OpenDirectoryPages(ctx, directory)
+		return source.CatalogReader.OpenDirectoryPages(ctx, directory, mode)
 	}
 	if source.interruptOpen {
 		close(source.ready)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	cursor, err := source.CatalogReader.OpenDirectoryPages(ctx, directory)
+	cursor, err := source.CatalogReader.OpenDirectoryPages(ctx, directory, mode)
 	if err != nil {
 		return nil, err
 	}

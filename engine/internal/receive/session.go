@@ -17,12 +17,14 @@ import (
 	"github.com/windshare/windshare/core/session/receivercontinuation"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
+	"github.com/windshare/windshare/engine/internal/receive/browsecache"
 	"github.com/windshare/windshare/engine/internal/task"
 )
 
 const (
-	maxBrowseCacheDirs    = 16
-	maxBrowseCacheBytes   = uint64(2) << 20
+	maxBrowseCacheDirs    = browsecache.DefaultMaxDirs
+	maxBrowseCacheBytes   = browsecache.DefaultMaxBytes
+	maxBrowseCursors      = browsecache.DefaultMaxCursors
 	scanProgressMinPeriod = 100 * time.Millisecond
 )
 
@@ -62,9 +64,13 @@ type DirectoryPage struct {
 	DirectoryID  catalog.DirectoryID
 	Generation   catalog.DirectoryGeneration
 	PageIndex    uint32
-	HasMore      bool
+	PageCount    uint32
 	OmittedCount uint64
 	Entries      []catalog.Entry
+}
+
+func (p DirectoryPage) HasMore() bool {
+	return p.PageCount > 0 && p.PageIndex < p.PageCount-1
 }
 
 type SessionRequest struct {
@@ -79,14 +85,6 @@ type SessionResult struct {
 	Connectivity downloadmetrics.Snapshot
 }
 
-type browseCacheEntry struct {
-	directory  catalog.DirectoryID
-	generation catalog.DirectoryGeneration
-	pages      []catalog.CatalogPage
-	bytes      uint64
-	touched    uint64
-}
-
 // Session owns a joined share connection for progressive directory browsing and
 // optional zero-rehandshake download attachment across protocol generations.
 type Session struct {
@@ -99,6 +97,7 @@ type Session struct {
 	lifetime context.Context
 	cancel   context.CancelFunc
 	attached sync.WaitGroup
+	browse   *browsecache.Store
 
 	mu               sync.Mutex
 	state            SessionState
@@ -125,9 +124,6 @@ type Session struct {
 	activeExecution  *getTransferExecution
 	replacementErr   error
 	attachedTrackers map[*ContentLease]*Tracker
-	browseCache      map[catalog.DirectoryID]*browseCacheEntry
-	browseCacheBytes uint64
-	browseCacheClock uint64
 }
 
 func NewSession(request SessionRequest, deps Dependencies) (*Session, error) {
@@ -151,7 +147,7 @@ func NewSession(request SessionRequest, deps Dependencies) (*Session, error) {
 		contentReady:     make(chan struct{}),
 		attachedTrackers: make(map[*ContentLease]*Tracker),
 		activeBrowses:    make(map[catalog.DirectoryID]int),
-		browseCache:      make(map[catalog.DirectoryID]*browseCacheEntry),
+		browse:           browsecache.NewStore(maxBrowseCacheDirs, maxBrowseCacheBytes, maxBrowseCursors),
 	}, nil
 }
 
@@ -444,6 +440,9 @@ func (s *Session) teardown() error {
 	if cont != nil {
 		cont.Close()
 	}
+	// Close browse state before draining attached calls so idle cursors cancel
+	// immediately and finishing calls cannot repopulate cached pages or cursors.
+	s.browse.Close()
 	// Wait for every attached browse call and transfer job to observe lifetime
 	// cancellation and finish before releasing transport/native authority.
 	s.attached.Wait()
@@ -457,8 +456,6 @@ func (s *Session) teardown() error {
 	s.activeExecution = nil
 	s.continuation = nil
 	s.options.native = nil
-	s.browseCache = nil
-	s.browseCacheBytes = 0
 	s.mu.Unlock()
 
 	activeExecution.Close()

@@ -141,10 +141,7 @@ impl Desktop {
                 SELECTION_TONE.text(theme),
             ),
             (None, true) => (
-                locale.directory_item_count(
-                    session.entries.len(),
-                    session.page_index > 0 || session.has_more,
-                ),
+                locale.directory_item_count(session.entries.len(), session.has_pagination()),
                 theme.muted_text(),
             ),
             (None, false) => (
@@ -157,7 +154,7 @@ impl Desktop {
                 SELECTION_TONE.text(theme),
             ),
         };
-        let has_pagination = session.page_index > 0 || session.has_more;
+        let has_pagination = session.has_pagination();
         let name = row()
             .gap(px(10.))
             .child(theme.caption(locale.text(Text::ColumnName)).flex_shrink_0())

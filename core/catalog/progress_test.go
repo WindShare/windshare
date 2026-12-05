@@ -247,3 +247,12 @@ func progressScannedFile(t *testing.T, index int) ScannedChild {
 	child.FileID = file
 	return child
 }
+
+func TestPageReadModeValidity(t *testing.T) {
+	if !PageReadOnDemand.Valid() || !PageReadContinuous.Valid() {
+		t.Fatal("defined PageReadMode values must be valid")
+	}
+	if PageReadMode(99).Valid() {
+		t.Fatal("unknown PageReadMode unexpectedly reported valid")
+	}
+}

@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import { encode, rfc8949EncodeOptions } from 'cborg'
 
-import { decodeCatalogPage, decodeDirectoryFailure, decodeShareDescriptor, PATH_POLICY } from '../../src/catalog/records'
+import {
+  CATALOG_DIRECTORY_ENTRIES,
+  decodeCatalogPage,
+  decodeDirectoryFailure,
+  decodeShareDescriptor,
+  PATH_POLICY,
+} from '../../src/catalog/records'
 import { encodeCanonicalCbor } from '../../src/protocol/cbor'
 
 function identity(first: number): Uint8Array<ArrayBuffer> {
@@ -14,7 +20,7 @@ describe('v2 catalog text boundaries', () => {
   it('rejects a leading format character instead of silently renaming a catalog entry', async () => {
     const page = (name: string) => encodeCanonicalCbor(new Map<number, unknown>([
       [0, 1], [1, identity(1)], [2, identity(2)], [3, identity(3)], [4, 0],
-      [5, true], [6, new Uint8Array(32)],
+      [5, 1], [6, new Uint8Array(32)],
       [7, [[2, identity(4), name, 12, null, 0, 0]]], [8, 0],
     ]))
     const decoded = await decodeCatalogPage(page('a.txt'))
@@ -28,7 +34,7 @@ describe('v2 catalog text boundaries', () => {
     const name = '\u{16D63}\u{16D67}.txt'
     const page = encode(new Map<number, unknown>([
       [0, 1], [1, identity(1)], [2, identity(2)], [3, identity(3)], [4, 0],
-      [5, true], [6, new Uint8Array(32)],
+      [5, 1], [6, new Uint8Array(32)],
       [7, [[2, identity(4), name, 12, null, 0, 0]]], [8, 0],
     ]), rfc8949EncodeOptions)
     const decoded = await decodeCatalogPage(page)
@@ -68,5 +74,52 @@ describe('v2 directory failure retry semantics', () => {
       name: 'CborError',
       message: 'Directory transient I/O must be retryable',
     })
+  })
+})
+
+describe('v2 catalog page count invariants', () => {
+  const buildPage = (overrides: {
+    pageIndex?: number
+    pageCount?: number
+    previousCommitment?: Uint8Array
+    entries?: unknown[]
+    omittedCount?: number
+  } = {}) => encodeCanonicalCbor(new Map<number, unknown>([
+    [0, 1],
+    [1, identity(1)],
+    [2, identity(2)],
+    [3, identity(3)],
+    [4, overrides.pageIndex ?? 0],
+    [5, overrides.pageCount ?? 1],
+    [6, overrides.previousCommitment ?? new Uint8Array(32)],
+    [7, overrides.entries ?? [[2, identity(4), 'item.bin', 12, null, 0, 0]]],
+    [8, overrides.omittedCount ?? 0],
+  ]))
+
+  it('derives terminal from pageIndex and pageCount and enforces pageCount bounds', async () => {
+    const first = await decodeCatalogPage(buildPage({ pageIndex: 0, pageCount: 3 }))
+    expect(first.pageCount).toBe(3)
+    expect(first.terminal).toBe(false)
+
+    const last = await decodeCatalogPage(buildPage({
+      pageIndex: 2,
+      pageCount: 3,
+      previousCommitment: new Uint8Array(32).fill(7),
+      omittedCount: 2,
+    }))
+    expect(last.pageCount).toBe(3)
+    expect(last.terminal).toBe(true)
+
+    const emptySingle = await decodeCatalogPage(buildPage({ pageIndex: 0, pageCount: 1, entries: [] }))
+    expect(emptySingle.pageCount).toBe(1)
+    expect(emptySingle.terminal).toBe(true)
+
+    await expect(decodeCatalogPage(buildPage({ pageCount: 0 }))).rejects.toThrow(/page count/)
+    await expect(decodeCatalogPage(buildPage({ pageCount: CATALOG_DIRECTORY_ENTRIES + 1 }))).rejects.toThrow(/page count/)
+    await expect(decodeCatalogPage(buildPage({ pageIndex: 2, pageCount: 2, previousCommitment: new Uint8Array(32).fill(1) }))).rejects.toThrow(/page count/)
+    await expect(decodeCatalogPage(buildPage({ pageIndex: 0, pageCount: 2, entries: [] }))).rejects.toThrow(/at least one entry/)
+    await expect(decodeCatalogPage(buildPage({ pageIndex: 0, pageCount: 2, omittedCount: 1 }))).rejects.toThrow(/omitted count/)
+    await expect(decodeCatalogPage(buildPage({ pageIndex: 0, pageCount: 1, previousCommitment: new Uint8Array(32).fill(1) }))).rejects.toThrow(/previous commitment/)
+    await expect(decodeCatalogPage(buildPage({ pageIndex: 1, pageCount: 2, previousCommitment: new Uint8Array(32) }))).rejects.toThrow(/previous commitment/)
   })
 })

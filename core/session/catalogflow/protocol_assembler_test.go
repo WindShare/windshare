@@ -160,7 +160,7 @@ func TestAssemblerRejectsGapConflictIdentityAndPostTerminal(t *testing.T) {
 	}
 	extra, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: instance, DirectoryID: directory, Generation: snapshot.Generation(),
-		PageIndex: 2, Previous: pages[1].Commitment(), Entries: []catalog.Entry{extraEntry}, Terminal: true,
+		PageIndex: 2, PageCount: 3, Previous: pages[1].Commitment(), Entries: []catalog.Entry{extraEntry},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -268,13 +268,13 @@ func TestAssemblerRejectsUnverifiedAndCrossPageStateWithoutMutation(t *testing.T
 	if status, err := assembler.Accept(VerifiedPage(pages[0])); err != nil || status != PageAccepted {
 		t.Fatalf("first page = %v, %v", status, err)
 	}
-	if assembler.PageCount() != 1 {
-		t.Fatalf("page count = %d", assembler.PageCount())
+	if assembler.AcceptedPages() != 1 {
+		t.Fatalf("accepted pages = %d", assembler.AcceptedPages())
 	}
 	if _, err := assembler.Accept(VerifiedPage(pages[1])); !errors.Is(err, ErrClientBudget) {
 		t.Fatalf("page budget = %v", err)
 	}
-	if assembler.PageCount() != 1 {
+	if assembler.AcceptedPages() != 1 {
 		t.Fatal("rejected terminal mutated assembler")
 	}
 
@@ -312,7 +312,7 @@ func TestAddressedSenderRejectsInvalidSourceResults(t *testing.T) {
 	newPayload := func(instance catalog.ShareInstance) catalog.PagePayload {
 		t.Helper()
 		_, payload, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
-			ShareInstance: instance, DirectoryID: directory, Generation: generationID(t, 40), Terminal: true,
+			ShareInstance: instance, DirectoryID: directory, Generation: generationID(t, 40), PageCount: 1,
 		})
 		if err != nil {
 			t.Fatal(err)

@@ -55,7 +55,7 @@ fragment = base64url(suite 0x02 || readSecret[16] || pkHash[16])
 ## Content model
 
 - **Descriptor**: `ShareInstance`, synthetic root directory, chunk size, capabilities, and sender public key. It has no directory tree, file count, or total size.
-- **Catalog**: per-directory pages bound to a `DirectoryGeneration`. Each page carries the hash of the preceding canonical page; the terminal page completes the generation. Entries carry kind, ID, name, expected size, and an optional modified time.
+- **Catalog**: per-directory pages bound to a `DirectoryGeneration`. Each page carries the exact `PageCount` and the hash of the preceding canonical page; page `PageCount - 1` completes the generation. Entries carry kind, ID, name, expected size, and an optional modified time.
 - **Revision**: `OPEN_REVISIONS` returns, per file, a revision descriptor (`FileRevision`, exact size, modified time, source metadata) with a time-limited lease, or a file error.
 - **Blocks**: `BlockRef = (FileID, FileRevision, LocalBlockIndex)`. Blocks have the descriptor's chunk size; the last one may be shorter. Byte ranges `[offset, end)` select blocks. A canonical `BlockRecord` is carried by one or more `BLOCK_FRAGMENT` messages identified by its payload hash. The completion message closes the result set.
 

@@ -552,6 +552,7 @@ describe('FSA result-root layout integration', () => {
         generation: committed.generation,
         generationText: committed.generationText,
         pageIndex: 0,
+        pageCount: 1,
         terminal: true,
         previousCommitment: new Uint8Array(32),
         entries: Object.freeze([...entries]),
@@ -777,7 +778,7 @@ describe('FSA resume completion skip', () => {
     const page: CatalogPage = Object.freeze({
       shareInstance, directoryId: rootId, directoryIdText: committed.directoryIdText,
       generation: committed.generation, generationText: committed.generationText,
-      pageIndex: 0, terminal: true, previousCommitment: new Uint8Array(32),
+      pageIndex: 0, pageCount: 1, terminal: true, previousCommitment: new Uint8Array(32),
       entries: Object.freeze(entries), omittedCount: 0n, objectCommitment: new Uint8Array(32), encodedBytes: 64,
     })
     const descriptor = Object.freeze({
@@ -866,7 +867,7 @@ describe('FSA resume completion skip', () => {
     const page: CatalogPage = Object.freeze({
       shareInstance, directoryId: rootId, directoryIdText: committed.directoryIdText,
       generation: committed.generation, generationText: committed.generationText,
-      pageIndex: 0, terminal: true, previousCommitment: new Uint8Array(32),
+      pageIndex: 0, pageCount: 1, terminal: true, previousCommitment: new Uint8Array(32),
       entries: Object.freeze([Object.freeze({ kind: 'file', id: fileId, idText: fileIdText, name: 'film.mkv', expectedSize: 10n })]),
       omittedCount: 0n, objectCommitment: new Uint8Array(32), encodedBytes: 32,
     })

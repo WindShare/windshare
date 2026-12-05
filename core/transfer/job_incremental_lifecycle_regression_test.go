@@ -303,14 +303,14 @@ func TestTransferJobCatalogLedgerRejectsDuplicateUnselectedNodeBeforeOutputAdmis
 	generation := transferID[catalog.DirectoryGeneration](0xe4)
 	first, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: root, Generation: generation,
-		Entries: []catalog.Entry{jobEntry(t, file, "a.bin", 0)},
+		PageCount: 2, Entries: []catalog.Entry{jobEntry(t, file, "a.bin", 0)},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	second, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: root, Generation: generation,
-		PageIndex: 1, Previous: first.Commitment(), Terminal: true,
+		PageIndex: 1, PageCount: 2, Previous: first.Commitment(),
 		Entries: []catalog.Entry{jobEntry(t, file, "b.bin", 0)},
 	})
 	if err != nil {
@@ -354,6 +354,7 @@ type observedReplayCatalog struct {
 func (source *observedReplayCatalog) OpenDirectoryPages(
 	_ context.Context,
 	directory catalog.DirectoryID,
+	_ catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	if directory != source.snapshot.DirectoryID() {
 		return nil, catalogIntegrityFailure(ErrCatalogIdentity)
@@ -394,8 +395,7 @@ func multiPageJobSnapshot(
 		page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 			ShareInstance: share, DirectoryID: directory,
 			Generation: transferID[catalog.DirectoryGeneration](generation),
-			PageIndex:  uint32(index), Previous: previous, Entries: []catalog.Entry{entry},
-			Terminal: index == len(entries)-1,
+			PageIndex:  uint32(index), PageCount: uint32(len(entries)), Previous: previous, Entries: []catalog.Entry{entry},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -544,7 +544,7 @@ func TestTransferJobFailsClosedForUnknownChildCursorFailureWithoutPhantomSelecti
 	first, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: branch,
 		Generation: transferID[catalog.DirectoryGeneration](2),
-		Entries:    []catalog.Entry{jobEntry(t, partial, "partial.bin", 7)},
+		PageCount:  2, Entries: []catalog.Entry{jobEntry(t, partial, "partial.bin", 7)},
 	})
 	if err != nil {
 		t.Fatal(err)

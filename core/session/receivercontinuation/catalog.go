@@ -6,11 +6,28 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/catalogflow"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 )
 
-func (s *Session) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
-	return s.openDirectoryPages(ctx, id, false)
+// OpenDirectoryPages opens a directory page cursor configured for mode.
+func (s *Session) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !mode.Valid() {
+		return nil, catalogflow.ErrInvalidRequest
+	}
+	return s.openDirectoryPages(ctx, id, false, false, mode)
+}
+
+// OpenDirectoryPagesLive bypasses any consume-once transfer prefetch entry and
+// opens a pull-on-demand forward-only cursor directly on the live session.
+func (s *Session) OpenDirectoryPagesLive(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return s.openDirectoryPages(ctx, id, true, false, catalog.PageReadOnDemand)
 }
 
 type continuationShapeCatalog struct {
@@ -18,15 +35,16 @@ type continuationShapeCatalog struct {
 }
 
 func (c continuationShapeCatalog) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
-	return c.session.openDirectoryPages(ctx, id, true)
+	return c.session.openDirectoryPages(ctx, id, true, true, catalog.PageReadOnDemand)
 }
 
-func (s *Session) openDirectoryPages(ctx context.Context, id catalog.DirectoryID, recordPrefetch bool) (catalog.DirectoryPageCursor, error) {
+func (s *Session) openDirectoryPages(ctx context.Context, id catalog.DirectoryID, live, recordPrefetch bool, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
 	cursor := &directoryCursor{
 		owner:          s,
 		directory:      id,
-		live:           recordPrefetch,
+		live:           live,
 		recordPrefetch: recordPrefetch,
+		mode:           mode,
 	}
 	if err := cursor.open(ctx); err != nil {
 		return nil, err
@@ -39,6 +57,7 @@ type directoryCursor struct {
 	directory       catalog.DirectoryID
 	runtime         *receiversession.Runtime
 	cursor          catalog.DirectoryPageCursor
+	mode            catalog.PageReadMode
 	count           uint32
 	commitment      catalog.PageCommitment
 	closed          bool
@@ -59,7 +78,7 @@ func (c *directoryCursor) open(ctx context.Context) error {
 		if c.live {
 			c.cursor, err = dependencies.OpenDirectoryPagesLive(ctx, c.directory)
 		} else {
-			c.cursor, err = dependencies.OpenDirectoryPages(ctx, c.directory)
+			c.cursor, err = dependencies.OpenDirectoryPages(ctx, c.directory, c.mode)
 		}
 		if err == nil {
 			return nil

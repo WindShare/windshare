@@ -830,7 +830,7 @@ fn reconcile_receive_snapshot_and_unfinished_work() {
             "synthetic_root": "0102030405060708090a0b0c0d0e0f10",
             "breadcrumbs": [{ "directory_id": "0102030405060708090a0b0c0d0e0f10", "name": "" }],
             "page_index": 0,
-            "has_more": false,
+            "page_count": 1,
             "root_loaded": true,
             "entries": [{
                 "kind": "file",
@@ -873,11 +873,26 @@ fn reconcile_receive_snapshot_and_unfinished_work() {
     model.reconcile(payload);
     assert!(model.has_active_receives());
     assert!(model.has_unfinished_work());
-    assert_eq!(
-        model.receive_session.as_ref().unwrap().state,
-        crate::ReceiveSessionState::Connected
-    );
-    assert!(model.receive_session.as_ref().unwrap().root_loaded);
+    let receive_session = model.receive_session.as_ref().unwrap();
+    assert_eq!(receive_session.state, crate::ReceiveSessionState::Connected);
+    assert!(receive_session.root_loaded);
+    assert_eq!(receive_session.page_count, 1);
+    assert!(!receive_session.has_more());
+    assert!(!receive_session.has_pagination());
+    let paged = crate::ReceiveSession {
+        page_index: 0,
+        page_count: 40,
+        ..receive_session.clone()
+    };
+    assert!(paged.has_more());
+    assert!(paged.has_pagination());
+    let last_page = crate::ReceiveSession {
+        page_index: 39,
+        page_count: 40,
+        ..receive_session.clone()
+    };
+    assert!(!last_page.has_more());
+    assert!(last_page.has_pagination());
     assert!(!model.receive_session.as_ref().unwrap().is_in_subdirectory());
     assert_eq!(
         model

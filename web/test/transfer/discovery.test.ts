@@ -99,6 +99,7 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
         generation,
         generationText,
         pageIndex,
+        pageCount: rawPages.length,
         terminal: pageIndex === rawPages.length - 1,
         previousCommitment: new Uint8Array(32),
         entries: Object.freeze(entries),

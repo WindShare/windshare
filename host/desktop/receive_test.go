@@ -33,9 +33,10 @@ type fakeReceiveSession struct {
 	closed      atomic.Bool
 	pages       map[catalog.DirectoryID]engine.ReceiveDirectoryPage
 	pageErr     error
-	pageGate    map[catalog.DirectoryID]chan struct{}
-	pageStarted chan catalog.DirectoryID
-	pageCalls   atomic.Int32
+	pageGate      map[catalog.DirectoryID]chan struct{}
+	pageStarted   chan catalog.DirectoryID
+	pageCalls     atomic.Int32
+	forceRefreshes []bool
 }
 
 func newFakeReceiveSession(pages map[catalog.DirectoryID]engine.ReceiveDirectoryPage) *fakeReceiveSession {
@@ -63,9 +64,10 @@ func (f *fakeReceiveSession) Changes() <-chan struct{} {
 func (f *fakeReceiveSession) Done() <-chan struct{}                   { return f.done }
 func (f *fakeReceiveSession) Observations() <-chan engine.Observation { return f.events }
 
-func (f *fakeReceiveSession) ListDirectoryPage(ctx context.Context, dir catalog.DirectoryID, pageIndex uint32, _ bool) (engine.ReceiveDirectoryPage, error) {
+func (f *fakeReceiveSession) ListDirectoryPage(ctx context.Context, dir catalog.DirectoryID, pageIndex uint32, forceRefresh bool) (engine.ReceiveDirectoryPage, error) {
 	f.pageCalls.Add(1)
 	f.mu.Lock()
+	f.forceRefreshes = append(f.forceRefreshes, forceRefresh)
 	if dir.IsZero() {
 		dir = f.state.SyntheticRoot
 	}
@@ -96,6 +98,9 @@ func (f *fakeReceiveSession) ListDirectoryPage(ctx context.Context, dir catalog.
 	}
 	page.DirectoryID = dir
 	page.PageIndex = pageIndex
+	if page.PageCount == 0 {
+		page.PageCount = pageIndex + 1
+	}
 	return page, nil
 }
 

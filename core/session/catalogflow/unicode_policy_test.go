@@ -18,7 +18,7 @@ func TestCatalogPagePreservesPostUnicode15Name(t *testing.T) {
 	}
 	page, payload, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: shareInstance(t, 1), DirectoryID: directoryID(t, 2), Generation: generationID(t, 3),
-		Entries: []catalog.Entry{entry}, Terminal: true,
+		PageCount: 1, Entries: []catalog.Entry{entry},
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -95,7 +95,7 @@ type ReceiveSessionView struct {
 	Breadcrumbs      []ReceiveBreadcrumb `json:"breadcrumbs,omitempty"`
 	CurrentDirectory string              `json:"current_directory,omitempty"`
 	PageIndex        uint32              `json:"page_index"`
-	HasMore          bool                `json:"has_more"`
+	PageCount        uint32              `json:"page_count"`
 	RootLoaded       bool                `json:"root_loaded,omitempty"`
 	BrowseLoading    *BrowseLoadingView  `json:"browse_loading,omitempty"`
 	OmittedCount     uint64              `json:"omitted_count,omitempty"`

@@ -2,6 +2,7 @@ import { encodeBase64Url, equalBytes } from '../crypto/bytes'
 import { CborError } from '../protocol/cbor'
 import type {
   CatalogEntry,
+  CatalogObject,
   CatalogPage,
   CatalogPageRequest,
   DirectoryFailure,
@@ -18,6 +19,7 @@ import {
   type CatalogPageStore,
   type CommittedDirectory,
 } from './page-store'
+import { CatalogPageSlotPool, runBoundedPagePipeline } from './page-pipeline'
 
 // Byte-limited pages need not be full; every nonterminal page still owns an entry.
 export const MAXIMUM_DIRECTORY_PAGES = CATALOG_DIRECTORY_ENTRIES
@@ -47,6 +49,14 @@ export interface CatalogClientOptions {
   readonly store: CatalogPageStore
   readonly storageIdentity?: string
   readonly now?: () => number
+  /**
+   * Bounds concurrent directory loads (`loadDirectory`) and sets the
+   * page-pipeline window budget (`speculativeLimit = limit - 1` when `limit > 2`).
+   * Primary page fetches (page 0 and actively awaited pipeline head pages)
+   * bypass speculative throttling for liveness and single-RTT interactivity, so
+   * transient in-flight `fetchPage` calls may briefly exceed this value under
+   * concurrent multi-directory loads while speculative lookahead pauses.
+   */
   readonly maximumConcurrentLoads?: number
 }
 
@@ -73,6 +83,14 @@ export class CatalogClientError extends Error {
   }
 }
 
+class CatalogProtocolViolation {
+  readonly reason: unknown
+
+  constructor(reason: unknown) {
+    this.reason = reason
+  }
+}
+
 /**
  * A committed directory is spooled page-by-page. Callers receive only a compact
  * handle, so a million-child directory cannot become one browser array.
@@ -84,6 +102,7 @@ export class CatalogClient {
   readonly #storageIdentity: string
   readonly #now: () => number
   readonly #maximumConcurrentLoads: number
+  readonly #pageSlots: CatalogPageSlotPool
   readonly #inflight = new Map<string, DirectoryLoadCall>()
   readonly #progressListeners = new Set<CatalogScanProgressListener>()
   #closed = false
@@ -99,6 +118,7 @@ export class CatalogClient {
     this.#storageIdentity = options.storageIdentity ?? options.descriptor.shareInstanceId
     this.#now = options.now ?? (() => Date.now())
     this.#maximumConcurrentLoads = maximum
+    this.#pageSlots = new CatalogPageSlotPool(maximum)
   }
 
   async loadDirectory(
@@ -229,50 +249,89 @@ export class CatalogClient {
   ): Promise<CommittedDirectory> {
     await this.#store.begin(directoryIdText)
     signal.throwIfAborted()
-    let generation: Uint8Array<ArrayBuffer> | undefined
     let previousCommitment = new Uint8Array(32)
     let previousName: Uint8Array<ArrayBuffer> | undefined
     let entryCount = 0
     let spoolBytes = 0
     try {
-      for (let pageIndex = 0; pageIndex < MAXIMUM_DIRECTORY_PAGES; pageIndex += 1) {
-        signal.throwIfAborted()
-        const request: CatalogPageRequest = {
-          directoryId,
-          ...(generation === undefined ? {} : { generation }),
-          pageIndex,
+      try {
+        const firstRequest: CatalogPageRequest = { directoryId, pageIndex: 0 }
+        const releaseFirstSlot = this.#pageSlots.acquirePrimary()
+        let first: CatalogObject
+        try {
+          first = await this.#fetchAndDecodePage(firstRequest, signal)
+        } finally {
+          releaseFirstSlot()
         }
-        const fetched = await this.#fetchOpenedPage(request, signal, spoolBytes)
         signal.throwIfAborted()
-        spoolBytes = fetched.spoolBytes
-        const opened = fetched.opened
-        if (opened.kind === 'failure') {
-          throw new DirectoryFailureError(opened.failure)
+        if (first.kind === 'failure') {
+          throw new DirectoryFailureError(first.failure)
         }
-        const page = opened.page
-        generation ??= page.generation.slice()
-        const validated = await this.#validatePage(
-          page,
-          generation,
-          previousCommitment,
-          previousName,
-          entryCount,
-        )
-        signal.throwIfAborted()
-        previousName = validated.previousName
-        entryCount = validated.entryCount
-        await this.#stageAuthenticatedPage(page, signal)
-        previousCommitment = page.objectCommitment.slice()
-        if (!page.terminal) continue
+        const firstPage = first.page
+        const generation = firstPage.generation.slice()
+        const expectedPageCount = firstPage.pageCount
+        if (expectedPageCount > MAXIMUM_DIRECTORY_PAGES) {
+          throw new CatalogProtocolViolation(
+            new CatalogClientError('Catalog directory exceeds its page limit'),
+          )
+        }
+        let terminalPage = firstPage
+        const acceptPage = async (page: CatalogPage): Promise<void> => {
+          signal.throwIfAborted()
+          spoolBytes += page.encodedBytes
+          if (spoolBytes > MAXIMUM_CATALOG_SPOOL_BYTES) {
+            throw new CatalogProtocolViolation(
+              new CatalogClientError('Catalog payload exceeded its spool admission'),
+            )
+          }
+          const validated = this.#validatePage(
+            page,
+            generation,
+            expectedPageCount,
+            previousCommitment,
+            previousName,
+            entryCount,
+          )
+          previousName = validated.previousName
+          entryCount = validated.entryCount
+          await this.#stageAuthenticatedPage(page, signal)
+          previousCommitment = page.objectCommitment.slice()
+          terminalPage = page
+        }
+
+        await acceptPage(firstPage)
+        if (expectedPageCount > 1) {
+          await runBoundedPagePipeline({
+            pageCount: expectedPageCount,
+            slots: this.#pageSlots,
+            signal,
+            fetchPage: (pageIndex, workerSignal) =>
+              this.#fetchAndDecodePage({ directoryId, generation, pageIndex }, workerSignal),
+            consumePage: async (_pageIndex, opened) => {
+              signal.throwIfAborted()
+              if (opened.kind !== 'page') {
+                throw new CatalogProtocolViolation(
+                  new CatalogClientError('Unexpected directory failure on continuation page'),
+                )
+              }
+              await acceptPage(opened.page)
+            },
+          })
+        }
+        if (!terminalPage.terminal) {
+          throw new CatalogProtocolViolation(
+            new CatalogClientError('Catalog directory has no terminal page within its limit'),
+          )
+        }
         const committed = Object.freeze({
           directoryIdText,
-          generationText: page.generationText,
-          directoryId: page.directoryId.slice(),
-          generation: page.generation.slice(),
-          pageCount: pageIndex + 1,
+          generationText: terminalPage.generationText,
+          directoryId: terminalPage.directoryId.slice(),
+          generation: terminalPage.generation.slice(),
+          pageCount: expectedPageCount,
           entryCount,
-          omittedCount: page.omittedCount,
-          terminalCommitment: page.objectCommitment.slice(),
+          omittedCount: terminalPage.omittedCount,
+          terminalCommitment: terminalPage.objectCommitment.slice(),
         })
         signal.throwIfAborted()
         await this.#store.commit(committed)
@@ -280,10 +339,12 @@ export class CatalogClient {
         // A late cancellation may stop this caller, but must not revoke pages
         // another receiver can already have observed through the committed handle.
         return committed
+      } catch (error) {
+        if (error instanceof CatalogProtocolViolation) {
+          return await this.#failProtocol(error.reason)
+        }
+        throw error
       }
-      return this.#failProtocol(new CatalogClientError(
-        'Catalog directory has no terminal page within its limit',
-      ))
     } catch (error) {
       if (error instanceof DirectoryFailureError) {
         const cached = this.#cachedFailure(error.failure)
@@ -303,39 +364,29 @@ export class CatalogClient {
     }
   }
 
-  async #fetchOpenedPage(
+  async #fetchAndDecodePage(
     request: CatalogPageRequest,
     signal: AbortSignal,
-    previousSpoolBytes: number,
-  ): Promise<{
-    readonly opened: Awaited<ReturnType<typeof decodeCatalogPayload>>
-    readonly spoolBytes: number
-  }> {
+  ): Promise<CatalogObject> {
     const payload = await this.#operations.fetchPage(
       request,
       signal,
       (progress) => this.#publishScanProgress(progress),
     )
     signal.throwIfAborted()
-    const spoolBytes = previousSpoolBytes + payload.byteLength
-    if (
-      payload.byteLength === 0 ||
-      payload.byteLength > MAX_CATALOG_PAYLOAD_BYTES ||
-      spoolBytes > MAXIMUM_CATALOG_SPOOL_BYTES
-    ) {
-      return this.#failProtocol(new CatalogClientError('Catalog payload exceeded its spool admission'))
+    if (payload.byteLength === 0 || payload.byteLength > MAX_CATALOG_PAYLOAD_BYTES) {
+      throw new CatalogProtocolViolation(
+        new CatalogClientError('Catalog payload exceeded its spool admission'),
+      )
     }
     try {
       const opened = await decodeCatalogPayload(payload, this.#descriptor, request)
       signal.throwIfAborted()
-      return {
-        opened,
-        spoolBytes,
-      }
+      return opened
     } catch (error) {
       signal.throwIfAborted()
       if (error instanceof CborError) {
-        return this.#failProtocol(error)
+        throw new CatalogProtocolViolation(error)
       }
       throw error
     }
@@ -348,43 +399,53 @@ export class CatalogClient {
       if (
         error instanceof CatalogPageStoreError &&
         error.kind === 'authenticated-ownership'
-      ) await this.#failProtocol(error)
+      ) {
+        throw new CatalogProtocolViolation(error)
+      }
       throw error
     }
     signal.throwIfAborted()
   }
 
-  async #validatePage(
+  #validatePage(
     page: CatalogPage,
     generation: Uint8Array,
+    expectedPageCount: number,
     previousCommitment: Uint8Array,
     previousName: Uint8Array<ArrayBuffer> | undefined,
     previousEntryCount: number,
-  ): Promise<{
+  ): {
     readonly previousName: Uint8Array<ArrayBuffer> | undefined
     readonly entryCount: number
-  }> {
+  } {
     if (
       !equalBytes(page.generation, generation) ||
+      page.pageCount !== expectedPageCount ||
       !equalBytes(page.previousCommitment, previousCommitment)
     ) {
-      return this.#failProtocol(new CatalogClientError('Catalog page chain has a gap or generation splice'))
+      throw new CatalogProtocolViolation(
+        new CatalogClientError('Catalog page chain has a gap or generation splice'),
+      )
     }
     if (page.entries.some((entry) => entry.idText === this.#descriptor.syntheticRootId)) {
       // Every ordinary node is claimed by exactly one parent entry. The
       // synthetic root has no parent, so accepting it as a child would create
       // the only identity cycle that page-store ownership cannot arbitrate.
-      return this.#failProtocol(new CatalogClientError('Catalog entry reuses the synthetic-root identity'))
+      throw new CatalogProtocolViolation(
+        new CatalogClientError('Catalog entry reuses the synthetic-root identity'),
+      )
     }
     let nextName: Uint8Array<ArrayBuffer> | undefined
     try {
       nextName = validatePageOrder(page.entries, previousName)
     } catch (error) {
-      return this.#failProtocol(error)
+      throw new CatalogProtocolViolation(error)
     }
     const entryCount = previousEntryCount + page.entries.length
     if (entryCount > CATALOG_DIRECTORY_ENTRIES) {
-      return this.#failProtocol(new CatalogClientError('Catalog directory exceeds its entry limit'))
+      throw new CatalogProtocolViolation(
+        new CatalogClientError('Catalog directory exceeds its entry limit'),
+      )
     }
     return { previousName: nextName, entryCount }
   }

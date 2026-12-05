@@ -432,7 +432,7 @@ impl Desktop {
         let prev_session = session.session_id.clone();
         let next_session = session.session_id.clone();
         let prev_page = session.page_index.saturating_sub(1);
-        let next_page = session.page_index + 1;
+        let next_page = session.page_index.saturating_add(1);
 
         row()
             .gap(px(4.))
@@ -448,9 +448,9 @@ impl Desktop {
                     })),
             )
             .child(
-                div()
-                    .px(px(6.))
-                    .child(theme.caption(locale.page_label(session.page_index))),
+                div().px(px(6.)).child(
+                    theme.caption(locale.page_label(session.page_index, session.page_count)),
+                ),
             )
             .child(
                 Button::new("rx-next-page", "")
@@ -458,7 +458,7 @@ impl Desktop {
                     .style(ButtonStyle::Ghost)
                     .compact()
                     .tooltip(locale.text(Text::NextPage))
-                    .disabled(!can_browse || !session.has_more || session.is_loading_page())
+                    .disabled(!can_browse || !session.has_more() || session.is_loading_page())
                     .on_press(cx.listener(move |this, (), window, cx| {
                         this.browse_native_page(next_session.clone(), next_page, false, window, cx);
                     })),

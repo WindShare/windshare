@@ -121,13 +121,13 @@ func TestCatalogWireDecodersRejectAuthenticatedSemanticConfusion(t *testing.T) {
 		2: directory.Bytes(),
 		3: generation.Bytes(),
 		4: uint64(0),
-		5: true,
+		5: uint64(1),
 		6: make([]byte, catalog.PageCommitmentBytes),
 		7: []any{},
 		8: uint64(0),
 	}
-	wrongTerminal := cloneIntegerFields(pageFields)
-	wrongTerminal[5] = "true"
+	wrongPageCount := cloneIntegerFields(pageFields)
+	wrongPageCount[5] = "1"
 	zeroGeneration := cloneIntegerFields(pageFields)
 	zeroGeneration[3] = make([]byte, catalog.IdentityBytes)
 	wrongEntries := cloneIntegerFields(pageFields)
@@ -144,10 +144,10 @@ func TestCatalogWireDecodersRejectAuthenticatedSemanticConfusion(t *testing.T) {
 		encoded []byte
 		want    error
 	}{
-		"wrong terminal type": {mustCBOR(t, catalogWireEnc, wrongTerminal), ErrWireObject},
-		"zero generation":     {mustCBOR(t, catalogWireEnc, zeroGeneration), ErrWireObject},
-		"entries not array":   {mustCBOR(t, catalogWireEnc, wrongEntries), ErrWireObject},
-		"invalid sequence":    {mustCBOR(t, catalogWireEnc, invalidSequence), ErrWireObject},
+		"wrong page count type": {mustCBOR(t, catalogWireEnc, wrongPageCount), ErrWireObject},
+		"zero generation":       {mustCBOR(t, catalogWireEnc, zeroGeneration), ErrWireObject},
+		"entries not array":     {mustCBOR(t, catalogWireEnc, wrongEntries), ErrWireObject},
+		"invalid sequence":      {mustCBOR(t, catalogWireEnc, invalidSequence), ErrWireObject},
 		"field order": {
 			marshalIntegerMapInOrder(t, catalogWireEnc, pageFields, 8, 7, 6, 5, 4, 3, 2, 1, 0),
 			ErrNonCanonicalWire,
@@ -183,7 +183,7 @@ func TestCatalogEntryDecoderRejectsAmbiguousIdentityAndTimeFields(t *testing.T) 
 		t.Run(name, func(t *testing.T) {
 			encoded := mustCBOR(t, catalogWireEnc, map[uint64]any{
 				0: catalog.PagePayloadSchema, 1: share.Bytes(), 2: directory.Bytes(), 3: generation.Bytes(),
-				4: uint64(0), 5: true, 6: make([]byte, catalog.PageCommitmentBytes),
+				4: uint64(0), 5: uint64(1), 6: make([]byte, catalog.PageCommitmentBytes),
 				7: [][]any{entry}, 8: uint64(0),
 			})
 			if _, err := catalog.DecodeCatalogPage(encoded); !errors.Is(err, catalog.ErrInvalidPagePayload) {
@@ -266,7 +266,7 @@ func TestAssemblerRejectsFailureAndPageTransitionsOutsideOneGeneration(t *testin
 		if _, err := assembler.Accept(VerifiedPage(pages[0])); err != nil {
 			t.Fatal(err)
 		}
-		gap := assemblyPage(t, share, directory, snapshot.Generation(), 2, pages[0].Commitment(), 213)
+		gap := assemblyPage(t, share, directory, snapshot.Generation(), 2, 3, pages[0].Commitment(), 213)
 		if _, err := assembler.Accept(VerifiedPage(gap)); !errors.Is(err, ErrPageGap) {
 			t.Fatalf("nonconsecutive page = %v", err)
 		}
@@ -281,9 +281,20 @@ func TestAssemblerRejectsFailureAndPageTransitionsOutsideOneGeneration(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		page := assemblyPage(t, share, directory, snapshot.Generation(), 1, wrongPrevious, 214)
+		page := assemblyPage(t, share, directory, snapshot.Generation(), 1, 2, wrongPrevious, 214)
 		if _, err := assembler.Accept(VerifiedPage(page)); !errors.Is(err, ErrPageConflict) {
 			t.Fatalf("wrong predecessor = %v", err)
+		}
+	})
+
+	t.Run("mismatched page count", func(t *testing.T) {
+		assembler, _ := NewAssembler(share, directory, 4)
+		if _, err := assembler.Accept(VerifiedPage(pages[0])); err != nil {
+			t.Fatal(err)
+		}
+		page := assemblyPage(t, share, directory, snapshot.Generation(), 1, 3, pages[0].Commitment(), 215)
+		if _, err := assembler.Accept(VerifiedPage(page)); !errors.Is(err, ErrPageConflict) {
+			t.Fatalf("mismatched page count = %v", err)
 		}
 	})
 }
@@ -327,6 +338,7 @@ func assemblyPage(
 	directory catalog.DirectoryID,
 	generation catalog.DirectoryGeneration,
 	index uint32,
+	pageCount uint32,
 	previous catalog.PageCommitment,
 	identity byte,
 ) catalog.CatalogPage {
@@ -340,9 +352,9 @@ func assemblyPage(
 		DirectoryID:   directory,
 		Generation:    generation,
 		PageIndex:     index,
+		PageCount:     pageCount,
 		Previous:      previous,
 		Entries:       []catalog.Entry{entry},
-		Terminal:      true,
 	})
 	if err != nil {
 		t.Fatal(err)

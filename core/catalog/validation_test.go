@@ -107,10 +107,20 @@ func TestSnapshotConstructorsRejectMalformedSemanticChains(t *testing.T) {
 	}
 	base := CatalogPageSpec{
 		ShareInstance: idValue[ShareInstance](1), DirectoryID: idValue[DirectoryID](2),
-		Generation: idValue[DirectoryGeneration](3), Terminal: true,
+		Generation: idValue[DirectoryGeneration](3), PageCount: 1,
 	}
 	if _, _, err := NewCatalogPage(CatalogPageSpec{}); err == nil {
 		t.Fatal("identity-free page was accepted")
+	}
+	zeroPageCount := base
+	zeroPageCount.PageCount = 0
+	if _, _, err := NewCatalogPage(zeroPageCount); !errors.Is(err, ErrPageSequence) {
+		t.Fatalf("zero page count = %v", err)
+	}
+	overflowPageCount := base
+	overflowPageCount.PageCount = MaxDirectoryEntries + 1
+	if _, _, err := NewCatalogPage(overflowPageCount); !errors.Is(err, ErrPageLimit) {
+		t.Fatalf("overflow page count = %v", err)
 	}
 	withPrevious := base
 	withPrevious.Previous = mustPageCommitment(t, bytes.Repeat([]byte{1}, PageCommitmentBytes))
@@ -119,11 +129,18 @@ func TestSnapshotConstructorsRejectMalformedSemanticChains(t *testing.T) {
 	}
 	later := base
 	later.PageIndex = 1
+	later.PageCount = 2
 	if _, _, err := NewCatalogPage(later); err == nil {
 		t.Fatal("later page without predecessor was accepted")
 	}
+	outOfRange := base
+	outOfRange.PageIndex = 1
+	outOfRange.Previous = mustPageCommitment(t, bytes.Repeat([]byte{1}, PageCommitmentBytes))
+	if _, _, err := NewCatalogPage(outOfRange); !errors.Is(err, ErrPageSequence) {
+		t.Fatalf("index outside page count = %v", err)
+	}
 	nonterminalEmpty := base
-	nonterminalEmpty.Terminal = false
+	nonterminalEmpty.PageCount = 2
 	if _, _, err := NewCatalogPage(nonterminalEmpty); err == nil {
 		t.Fatal("empty nonterminal page was accepted")
 	}
@@ -238,15 +255,15 @@ func TestDirectorySnapshotRejectsCrossPageIdentityAndChainMutations(t *testing.T
 	directory := idValue[DirectoryID](2)
 	generation := idValue[DirectoryGeneration](3)
 	first, _, err := NewCatalogPage(CatalogPageSpec{
-		ShareInstance: instance, DirectoryID: directory, Generation: generation,
+		ShareInstance: instance, DirectoryID: directory, Generation: generation, PageCount: 2,
 		Entries: testEntries(t, 0, 1),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	secondSpec := CatalogPageSpec{
-		ShareInstance: instance, DirectoryID: directory, Generation: generation, PageIndex: 1,
-		Previous: first.Commitment(), Entries: testEntries(t, 1, 1), Terminal: true,
+		ShareInstance: instance, DirectoryID: directory, Generation: generation, PageIndex: 1, PageCount: 2,
+		Previous: first.Commitment(), Entries: testEntries(t, 1, 1),
 	}
 	validSecond, _, _ := NewCatalogPage(secondSpec)
 	mutations := []func(*CatalogPage){
@@ -255,7 +272,7 @@ func TestDirectorySnapshotRejectsCrossPageIdentityAndChainMutations(t *testing.T
 		func(page *CatalogPage) {
 			page.previous = mustPageCommitment(t, bytes.Repeat([]byte{9}, PageCommitmentBytes))
 		},
-		func(page *CatalogPage) { page.terminal = false },
+		func(page *CatalogPage) { page.pageCount = 3 },
 	}
 	for index, mutate := range mutations {
 		second := validSecond
@@ -265,7 +282,7 @@ func TestDirectorySnapshotRejectsCrossPageIdentityAndChainMutations(t *testing.T
 		}
 	}
 	earlyTerminal := first
-	earlyTerminal.terminal = true
+	earlyTerminal.pageCount = 1
 	if _, err := NewDirectorySnapshot([]CatalogPage{earlyTerminal, validSecond}); err == nil {
 		t.Fatal("early terminal marker was accepted")
 	}

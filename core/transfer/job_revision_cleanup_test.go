@@ -276,6 +276,7 @@ type gatedDirectoryCatalog struct {
 func (c gatedDirectoryCatalog) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+	mode catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	if directory == c.gateDir {
 		select {
@@ -284,7 +285,7 @@ func (c gatedDirectoryCatalog) OpenDirectoryPages(
 			return nil, ctx.Err()
 		}
 	}
-	return c.CatalogReader.OpenDirectoryPages(ctx, directory)
+	return c.CatalogReader.OpenDirectoryPages(ctx, directory, mode)
 }
 
 type blockingUntilCanceledRangeReader struct {

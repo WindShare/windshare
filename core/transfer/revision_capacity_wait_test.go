@@ -44,6 +44,7 @@ type capacityCatalog struct{ snapshot catalog.DirectorySnapshot }
 func (source capacityCatalog) OpenDirectoryPages(
 	context.Context,
 	catalog.DirectoryID,
+	catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	return snapshotPages(source.snapshot), nil
 }

@@ -13,7 +13,7 @@ const wire = (value: unknown) => encode(value, rfc8949EncodeOptions)
 const entry = [2, id(4), name, 12, null, 0, 0]
 const page = () => new Map<number, unknown>([
   [0, 1], [1, id(1)], [2, id(2)], [3, id(3)], [4, 0],
-  [5, true], [6, new Uint8Array(32)], [7, [[...entry]]], [8, 0],
+  [5, 1], [6, new Uint8Array(32)], [7, [[...entry]]], [8, 0],
 ])
 
 describe('catalog field-owned NFC', () => {
@@ -27,7 +27,7 @@ describe('catalog field-owned NFC', () => {
     try {
       const directoryId = fixture.descriptor.syntheticRoot
       const sealed = await fixture.sealPage({ directoryId, generation: id(3), pageIndex: 0,
-        terminal: true, previousCommitment: new Uint8Array(32),
+        pageCount: 1, previousCommitment: new Uint8Array(32),
         entries: [{ kind: 'file', id: id(4), name, expectedSize: 12n }] })
       const body = encodeCanonicalCbor(new Map<number, unknown>([[0, 1], [1, sealed.object]]))
       const message = encodeMessage(MESSAGE_KIND.catalogResult, 5n, body)

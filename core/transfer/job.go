@@ -195,8 +195,10 @@ type JobResult struct {
 
 type CatalogReader interface {
 	// A cursor owns one authenticated generation and releases every page before
-	// advancing. Implementations must be safe for concurrent directory cursors.
-	OpenDirectoryPages(context.Context, catalog.DirectoryID) (catalog.DirectoryPageCursor, error)
+	// advancing. Mode declares whether the consumer may pause between pages
+	// (PageReadOnDemand) or drains the generation continuously (PageReadContinuous).
+	// Implementations must be safe for concurrent directory cursors.
+	OpenDirectoryPages(context.Context, catalog.DirectoryID, catalog.PageReadMode) (catalog.DirectoryPageCursor, error)
 }
 
 // RevisionHandle identifies a receiver-owned reading lifetime, never a wire lease.

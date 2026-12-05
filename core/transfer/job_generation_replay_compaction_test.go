@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -24,9 +25,9 @@ func pagedJobSnapshot(
 			DirectoryID:   directory,
 			Generation:    transferID[catalog.DirectoryGeneration](generation),
 			PageIndex:     uint32(index),
+			PageCount:     uint32(len(pageEntries)),
 			Previous:      previous,
 			Entries:       entries,
-			Terminal:      index == len(pageEntries)-1,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -456,5 +457,84 @@ func TestJoinValidatedChildPathMatchesAppendOutputPath(t *testing.T) {
 		if got := joinValidatedChildPath(tc.parent, entry.Name()); got != want {
 			t.Fatalf("joinValidatedChildPath(%q, %q) = %q, want %q", tc.parent, entry.Name(), got, want)
 		}
+	}
+}
+
+type modeRecordingCatalog struct {
+	inner           CatalogReader
+	continuousOpens atomic.Int32
+	onDemandOpens   atomic.Int32
+	invalidOpens    atomic.Int32
+}
+
+func (c *modeRecordingCatalog) OpenDirectoryPages(
+	ctx context.Context,
+	directory catalog.DirectoryID,
+	mode catalog.PageReadMode,
+) (catalog.DirectoryPageCursor, error) {
+	switch mode {
+	case catalog.PageReadContinuous:
+		c.continuousOpens.Add(1)
+	case catalog.PageReadOnDemand:
+		c.onDemandOpens.Add(1)
+	default:
+		c.invalidOpens.Add(1)
+	}
+	return c.inner.OpenDirectoryPages(ctx, directory, mode)
+}
+
+func TestTransferJobUsesContinuousModeForDiscoveryAndOnDemandForStreamingReplay(t *testing.T) {
+	share := transferID[catalog.ShareInstance](0xe4)
+	root := transferID[catalog.DirectoryID](0xe5)
+	sub := transferID[catalog.DirectoryID](0xe6)
+	rootFile := transferID[catalog.FileID](0xe7)
+	subFile := transferID[catalog.FileID](0xe8)
+
+	rootSnapshot := pagedJobSnapshot(
+		t, share, root, 1,
+		[]catalog.Entry{jobDirectoryEntry(t, sub, "a-sub")},
+		[]catalog.Entry{jobEntry(t, rootFile, "z-root.bin", 1)},
+	)
+	subSnapshot := jobSnapshot(t, share, sub, 2, jobEntry(t, subFile, "sub.bin", 1))
+	base := &countingJobCatalog{
+		snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{
+			root: rootSnapshot,
+			sub:  subSnapshot,
+		},
+		loads: make(map[catalog.DirectoryID]int),
+	}
+	recorded := &modeRecordingCatalog{inner: base}
+	revisions := &jobRevisionClient{
+		opened: map[catalog.FileID]OpenedRevision{
+			rootFile: mustTestRevision(t, share, rootFile, 1, 1),
+			subFile:  mustTestRevision(t, share, subFile, 2, 1),
+		},
+		failures: make(map[catalog.FileID]error),
+	}
+	rules, _ := NewSelectionRules(true, nil)
+	zeroBudget := uint64(0)
+	job, err := newTestTransferJob(t, testTransferJobConfig{
+		ShareInstance:             share,
+		SyntheticRoot:             root,
+		Rules:                     rules,
+		MultiPageReplayCacheBytes: &zeroBudget,
+		Catalog:                   recorded,
+		Revisions:                 revisions,
+		Blocks:                    scriptedRangeReader{},
+		Materializer:              newJobOutput(share),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result := job.Run(context.Background())
+	if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 2 {
+		t.Fatalf("result = %+v, want success with 2 files", result)
+	}
+	// Discovery walks root + sub in PageReadContinuous mode (2 opens); uncached
+	// Phase 1 & 2 replay of root open in PageReadOnDemand mode (2 opens).
+	if recorded.continuousOpens.Load() != 2 || recorded.onDemandOpens.Load() != 2 || recorded.invalidOpens.Load() != 0 {
+		t.Fatalf("continuous=%d onDemand=%d invalid=%d, want 2, 2, 0",
+			recorded.continuousOpens.Load(), recorded.onDemandOpens.Load(), recorded.invalidOpens.Load())
 	}
 }

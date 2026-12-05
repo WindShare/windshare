@@ -55,16 +55,18 @@ func (a *engineReceiveSessionAdapter) StreamFilePreview(ctx context.Context, req
 func (a *engineReceiveSessionAdapter) Close() { a.session.Close() }
 
 type browseTarget struct {
-	directoryID catalog.DirectoryID
-	pageIndex   uint32
-	breadcrumbs []ReceiveBreadcrumb
+	directoryID  catalog.DirectoryID
+	pageIndex    uint32
+	breadcrumbs  []ReceiveBreadcrumb
+	forceRefresh bool
 }
 
 func (t browseTarget) clone() browseTarget {
 	return browseTarget{
-		directoryID: t.directoryID,
-		pageIndex:   t.pageIndex,
-		breadcrumbs: append([]ReceiveBreadcrumb(nil), t.breadcrumbs...),
+		directoryID:  t.directoryID,
+		pageIndex:    t.pageIndex,
+		breadcrumbs:  append([]ReceiveBreadcrumb(nil), t.breadcrumbs...),
+		forceRefresh: t.forceRefresh,
 	}
 }
 
@@ -93,7 +95,7 @@ type receiveSessionRecord struct {
 	breadcrumbs       []ReceiveBreadcrumb
 	currentDirectory  catalog.DirectoryID
 	pageIndex         uint32
-	hasMore           bool
+	pageCount         uint32
 	rootBrowseStarted bool
 	rootLoaded        bool
 	activeBrowse      *browseLoadState
@@ -277,7 +279,10 @@ func (a *Application) receiveBrowseLocked(request Request) error {
 	}
 
 	if input.Retry && rec.failedBrowse != nil {
-		a.startBrowseLocked(rec, rec.failedBrowse.clone(), true)
+		// Preserve whether the failed operation was an explicit refresh so retrying a
+		// failed page turn does not invalidate already-cached prefix pages.
+		retryTarget := rec.failedBrowse.clone()
+		a.startBrowseLocked(rec, retryTarget, retryTarget.forceRefresh || input.ForceRefresh)
 		return nil
 	}
 	target, err := resolveBrowseTarget(rec, input)
@@ -424,6 +429,7 @@ func (a *Application) startBrowseLocked(rec *receiveSessionRecord, target browse
 	rec.browseSeq++
 	seq := rec.browseSeq
 	pending := target.clone()
+	pending.forceRefresh = forceRefresh
 	rec.activeBrowse = &browseLoadState{target: pending}
 	rec.pageError = nil
 	rec.failedBrowse = nil
@@ -460,7 +466,7 @@ func (a *Application) startBrowseLocked(rec *receiveSessionRecord, target browse
 		rec.breadcrumbs = pending.breadcrumbs
 		rec.currentDirectory = page.DirectoryID
 		rec.pageIndex = page.PageIndex
-		rec.hasMore = page.HasMore
+		rec.pageCount = page.PageCount
 		rec.omittedCount = page.OmittedCount
 		rec.entries = entries
 		rec.pageError = nil
@@ -477,7 +483,7 @@ func (a *Application) tryAutoEnterSingleFolderLocked(
 	entries []ReceiveEntryView,
 ) bool {
 	if rec.rootLoaded || pending.directoryID != rec.syntheticRoot || page.PageIndex != 0 ||
-		page.HasMore || page.OmittedCount != 0 || len(entries) != 1 || entries[0].Kind != "directory" {
+		page.HasMore() || page.OmittedCount != 0 || len(entries) != 1 || entries[0].Kind != "directory" {
 		return false
 	}
 	folderID, err := decodeDirectoryID(entries[0].NodeID)
@@ -494,7 +500,7 @@ func (a *Application) tryAutoEnterSingleFolderLocked(
 	rec.breadcrumbs = home
 	rec.currentDirectory = folderID
 	rec.pageIndex = 0
-	rec.hasMore = false
+	rec.pageCount = 0
 	rec.omittedCount = 0
 	rec.entries = nil
 	rec.singleFile = nil

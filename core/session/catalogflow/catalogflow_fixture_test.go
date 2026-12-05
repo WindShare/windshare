@@ -202,7 +202,7 @@ func twoPageSnapshot(t *testing.T, instance catalog.ShareInstance, directory cat
 	}
 	first, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: instance, DirectoryID: directory, Generation: generation,
-		PageIndex: 0, Entries: []catalog.Entry{firstEntry},
+		PageIndex: 0, PageCount: 2, Entries: []catalog.Entry{firstEntry},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +213,7 @@ func twoPageSnapshot(t *testing.T, instance catalog.ShareInstance, directory cat
 	}
 	second, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: instance, DirectoryID: directory, Generation: generation,
-		PageIndex: 1, Previous: first.Commitment(), Entries: []catalog.Entry{secondEntry}, Terminal: true,
+		PageIndex: 1, PageCount: 2, Previous: first.Commitment(), Entries: []catalog.Entry{secondEntry},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -234,7 +234,7 @@ func onePageSnapshot(t *testing.T, instance catalog.ShareInstance, directory cat
 	}
 	page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: instance, DirectoryID: directory, Generation: generation,
-		PageIndex: 0, Entries: []catalog.Entry{entry}, Terminal: true,
+		PageIndex: 0, PageCount: 1, Entries: []catalog.Entry{entry},
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -459,10 +459,14 @@ func walkPage(
 	omitted uint64,
 ) catalog.CatalogPage {
 	t.Helper()
+	pageCount := uint32(1)
+	if !terminal {
+		pageCount = 2
+	}
 	page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: directory,
 		Generation: walkID[catalog.DirectoryGeneration](4),
-		Entries:    entries, Terminal: terminal, OmittedCount: omitted,
+		PageCount:  pageCount, Entries: entries, OmittedCount: omitted,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -480,14 +484,18 @@ func walkSequencedPage(
 	terminal bool,
 ) catalog.CatalogPage {
 	t.Helper()
+	pageCount := index + 1
+	if !terminal {
+		pageCount = index + 2
+	}
 	page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share,
 		DirectoryID:   directory,
 		Generation:    walkID[catalog.DirectoryGeneration](4),
 		PageIndex:     index,
+		PageCount:     pageCount,
 		Previous:      previous,
 		Entries:       entries,
-		Terminal:      terminal,
 	})
 	if err != nil {
 		t.Fatal(err)

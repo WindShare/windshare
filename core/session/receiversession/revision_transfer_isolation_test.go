@@ -22,6 +22,7 @@ type revisionTransferCatalog struct{ snapshot catalog.DirectorySnapshot }
 func (source revisionTransferCatalog) OpenDirectoryPages(
 	context.Context,
 	catalog.DirectoryID,
+	catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	return &revisionTransferCursor{snapshot: source.snapshot}, nil
 }
@@ -433,7 +434,7 @@ func runContentTransferIsolationCase(
 	}
 	page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
 		ShareInstance: share, DirectoryID: root,
-		Generation: id16[catalog.DirectoryGeneration](214), Entries: entries, Terminal: true,
+		Generation: id16[catalog.DirectoryGeneration](214), PageCount: 1, Entries: entries,
 	})
 	if err != nil {
 		t.Fatal(err)
