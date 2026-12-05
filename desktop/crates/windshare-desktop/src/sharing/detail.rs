@@ -218,7 +218,7 @@ impl Desktop {
             .gap(px(18.))
             .child(
                 theme
-                    .label(share.name.clone(), 17.)
+                    .label(share.display_name(), 17.)
                     .w_full()
                     .line_clamp(2)
                     .text_center(),
@@ -256,7 +256,7 @@ fn share_summary(theme: Theme, share: &Share, tone: Tone, locale: Language) -> D
                 .flex_1()
                 .min_w_0()
                 .gap(px(7.))
-                .child(theme.heading(share.name.clone(), 22.).line_clamp(2))
+                .child(theme.heading(share.display_name(), 22.).line_clamp(2))
                 .child(theme.caption(share.description(locale))),
         )
 }

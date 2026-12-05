@@ -170,7 +170,7 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 	// filesystem root selection carries its own engine code without invalid-name detail.
 	invalidNameErr := &catalog.SelectionError{
 		Label: `C:\work\notes` + "\u200b.txt",
-		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\u200b'},
+		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\u200b', HasCharacter: true},
 	}
 	var invalidNameView Share
 	projectTask(&invalidNameView, running{task: &fakeShare{

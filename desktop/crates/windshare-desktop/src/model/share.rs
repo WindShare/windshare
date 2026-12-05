@@ -337,6 +337,26 @@ impl Share {
             .is_some_and(|publication| publication.is_traced(browser_trace))
     }
 
+    pub fn display_name(&self) -> String {
+        if matches!(self.error(), Some(ShareError::SourceInvalidName { .. })) {
+            Language::safe_invalid_catalog_name(&self.name)
+        } else {
+            Language::safe_display_name(&self.name)
+        }
+    }
+
+    pub const fn requires_new_selection(&self) -> bool {
+        matches!(
+            self.state,
+            ShareState::Failed {
+                error: Some(
+                    ShareError::SourceInvalidName { .. } | ShareError::SourceFilesystemRoot { .. }
+                ),
+                authorization: None,
+            }
+        )
+    }
+
     pub fn description(&self, locale: Language) -> String {
         let contents = self.contents.description(locale);
         self.size
@@ -423,6 +443,14 @@ impl Share {
             ),
             ShareState::Preparing { .. } => (Text::Cancel, Icon::Close, Action::StopShare(self.id)),
             ShareState::Live { .. } => (Text::StopSharing, Icon::Close, Action::StopShare(self.id)),
+            ShareState::Failed {
+                error:
+                    Some(
+                        ShareError::SourceInvalidName { .. }
+                        | ShareError::SourceFilesystemRoot { .. },
+                    ),
+                authorization: None,
+            } => (Text::NewShare, Icon::Plus, Action::NewShare),
             ShareState::Stopping { .. }
             | ShareState::Stopped { .. }
             | ShareState::Cancelled { .. }

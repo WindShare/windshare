@@ -24,14 +24,100 @@ fn sanitize_display_text_borrows_safe_names_and_escapes_controls_and_bidi() {
         sanitize_display_text("\u{061C}\u{200E}\u{200F}\u{202A}\u{2066}\u{2069}"),
         r"\u{061C}\u{200E}\u{200F}\u{202A}\u{2066}\u{2069}"
     );
-    assert_eq!(
-        sanitize_display_text("invoice\u{200B}\u{FEFF}\u{2060}.pdf"),
-        r"invoice\u{200B}\u{FEFF}\u{2060}.pdf"
-    );
+    // General display sanitization preserves emoji subdivision flag tags
+    // (U+E0020..=U+E007F), textual joiners, and soft hyphen in local paths.
+    let england_flag = "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+    assert!(matches!(
+        sanitize_display_text(england_flag),
+        Cow::Borrowed(text) if text == england_flag
+    ));
     assert!(matches!(
         sanitize_display_text("soft\u{00AD}hyphen-\u{200C}join"),
         Cow::Borrowed("soft\u{00AD}hyphen-\u{200C}join")
     ));
+    // Catalog-rejected format characters are escaped explicitly when formatting
+    // invalid catalog names and unrepresentable-name omissions.
+    assert_eq!(
+        sanitize_invalid_catalog_name("invoice\u{200B}\u{FEFF}\u{2060}\u{E0001}.pdf"),
+        r"invoice\u{200B}\u{FEFF}\u{2060}\u{E0001}.pdf"
+    );
+    assert!(matches!(
+        sanitize_invalid_catalog_name("soft\u{00AD}hyphen-\u{200C}\u{200D}join"),
+        Cow::Borrowed("soft\u{00AD}hyphen-\u{200C}\u{200D}join")
+    ));
+}
+
+#[test]
+fn catalog_rejected_format_table_matches_go_path_policy() {
+    use super::super::display_text::is_catalog_rejected_format_char;
+
+    let policy_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../core/catalog/path_policy.go");
+    let source = std::fs::read_to_string(&policy_path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", policy_path.display()));
+    let marker = "var formatCharacterRanges = [...]struct";
+    let start = source
+        .find(marker)
+        .expect("formatCharacterRanges marker in core/catalog/path_policy.go");
+    let rest = &source[start..];
+    let body_start = rest.find('{').expect("struct opening brace");
+    let table_start = rest[body_start..]
+        .find("}{")
+        .map(|offset| body_start + offset + 2)
+        .expect("range table opening brace");
+    let table_end = rest[table_start..]
+        .find("\n}")
+        .map(|offset| table_start + offset)
+        .expect("range table closing brace");
+    let mut go_ranges: Vec<(u32, u32)> = Vec::new();
+    for line in rest[table_start..table_end].lines() {
+        let trimmed = line.trim();
+        let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix("},")) else {
+            continue;
+        };
+        let mut parts = inner.split(',').map(str::trim);
+        let first = u32::from_str_radix(
+            parts
+                .next()
+                .expect("range start")
+                .strip_prefix("0x")
+                .expect("hex"),
+            16,
+        )
+        .expect("parse range start");
+        let last = u32::from_str_radix(
+            parts
+                .next()
+                .expect("range end")
+                .strip_prefix("0x")
+                .expect("hex"),
+            16,
+        )
+        .expect("parse range end");
+        go_ranges.push((first, last));
+    }
+    assert!(
+        !go_ranges.is_empty(),
+        "parsed zero ranges from core/catalog/path_policy.go"
+    );
+
+    let go_rejects = |ch: char| {
+        if matches!(ch, '\u{00AD}' | '\u{200C}' | '\u{200D}') {
+            return false;
+        }
+        let scalar = u32::from(ch);
+        go_ranges
+            .iter()
+            .any(|&(first, last)| scalar >= first && scalar <= last)
+    };
+    for ch in '\0'..=char::MAX {
+        assert_eq!(
+            is_catalog_rejected_format_char(ch),
+            go_rejects(ch),
+            "mismatch at U+{:04X}",
+            u32::from(ch)
+        );
+    }
 }
 
 #[test]
@@ -587,27 +673,79 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
     assert!(!en.contains("unavailable") && !en.contains("invalid catalog name"));
     let zh = Language::SimplifiedChinese.share_error(&parsed);
     assert!(zh.contains(r"invoice\u{200B}.pdf") && zh.contains("U+200B"));
+    assert!(zh.contains("隐藏字符或控制字符"));
 
-    let drive_root = Failure {
-        code: "startup_failed".into(),
-        message: "select source: filesystem or drive root cannot be shared directly".into(),
-        engine_code: Some("source_filesystem_root".into()),
-        destination_binding: None,
-        retry_after_ms: None,
-        source_path: Some(r"D:\".into()),
-        source_invalid_name: None,
-        selection_collision: None,
-        config_failure: None,
-    };
-    let parsed_root = ShareError::from_failure(&drive_root, false);
-    assert_eq!(
-        parsed_root,
-        ShareError::SourceFilesystemRoot {
-            path: Some(r"D:\".into()),
+    for (raw_root, expected_label) in [
+        (r"D:\", Some(r"D:\")),
+        ("/", Some("/")),
+        ("///", Some("/")),
+        (r"\\server\share", Some(r"\\server\share")),
+        (r"\\server\share\", Some(r"\\server\share")),
+        (r"\\?\C:\", Some(r"C:\")),
+        (r"\\?\UNC\server\share\", Some(r"\\server\share")),
+        (".", None),
+        ("..", None),
+    ] {
+        let root_failure = Failure {
+            code: "startup_failed".into(),
+            message: "select source: filesystem root cannot be shared directly".into(),
+            engine_code: Some("source_filesystem_root".into()),
+            destination_binding: None,
+            retry_after_ms: None,
+            source_path: Some(raw_root.into()),
+            source_invalid_name: None,
+            selection_collision: None,
+            config_failure: None,
+        };
+        let parsed_root = ShareError::from_failure(&root_failure, false);
+        assert_eq!(
+            parsed_root,
+            ShareError::SourceFilesystemRoot {
+                path: Some(raw_root.into()),
+            }
+        );
+        let root_en = Language::English.share_error(&parsed_root);
+        let root_zh = Language::SimplifiedChinese.share_error(&parsed_root);
+        if let Some(label) = expected_label {
+            assert!(
+                root_en.contains(&format!("“{label}”")) && !root_en.contains("Rename"),
+                "root {raw_root:?} EN = {root_en:?}"
+            );
+            assert!(
+                root_zh.contains(&format!("“{label}”")) && !root_zh.contains("重命名"),
+                "root {raw_root:?} ZH = {root_zh:?}"
+            );
+        } else {
+            assert!(
+                root_en.starts_with("A filesystem or drive root") && !root_en.contains("“.”"),
+                "relative root {raw_root:?} EN = {root_en:?}"
+            );
+            assert!(
+                root_zh.starts_with("无法直接分享磁盘或文件系统根目录") && !root_zh.contains("“.”"),
+                "relative root {raw_root:?} ZH = {root_zh:?}"
+            );
         }
+    }
+
+    let omissions = windshare_host::SourceOmissions {
+        count: 2,
+        samples: vec![
+            windshare_host::SourceOmission {
+                name: "hidden\u{200B}.txt".into(),
+                reason: "unrepresentable_name".into(),
+                detail: String::new(),
+            },
+            windshare_host::SourceOmission {
+                name: "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}".into(),
+                reason: "symbolic_link".into(),
+                detail: String::new(),
+            },
+        ],
+    };
+    let notice = Language::English.source_omissions_notice(&omissions);
+    assert!(
+        notice.contains(r"hidden\u{200B}.txt")
+            && notice.contains("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
+        "omissions notice = {notice:?}"
     );
-    let root_en = Language::English.share_error(&parsed_root);
-    assert!(root_en.contains("D:") && !root_en.contains("Rename"));
-    let root_zh = Language::SimplifiedChinese.share_error(&parsed_root);
-    assert!(root_zh.contains("D:") && !root_zh.contains("重命名"));
 }

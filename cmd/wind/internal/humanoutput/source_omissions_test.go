@@ -70,3 +70,22 @@ func TestSourceOmissionsDoesNotUnderflowWhenCountBelowSamples(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceOmissionsEscapesRejectedFormatCharsInUnrepresentableNames(t *testing.T) {
+	t.Parallel()
+	harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+	harness.renderer.RenderSourceOmissions(catalog.SourceOmissions{
+		DirectoryPath: "/src",
+		Count:         1,
+		Samples: []catalog.SourceOmission{
+			{
+				Name:   "hidden\u200b\ufeff.txt",
+				Reason: catalog.SourceOmissionName,
+				Detail: "invalid catalog name: unsupported control or format character U+200B",
+			},
+		},
+	})
+	if output := harness.buffer.String(); !strings.Contains(output, `  hidden\u200b\ufeff.txt:`) {
+		t.Fatalf("unrepresentable omission name did not reveal invisible format chars:\n%s", output)
+	}
+}

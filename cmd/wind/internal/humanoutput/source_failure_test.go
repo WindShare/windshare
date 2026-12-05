@@ -39,14 +39,14 @@ func TestInvalidNameAndFilesystemRootFailuresNameSpecificCause(t *testing.T) {
 	unavailable := failureMessage(engine.Failure{Code: engine.FailureSourceUnavailable})
 	msg := failureMessage(engine.Failure{
 		Code:       engine.FailureSourceInvalidName,
-		SourcePath: "invoice\u200b.pdf",
+		SourcePath: "invoice\u200b\ufeff\U000e0001.pdf",
 		SourceInvalidName: engine.SourceInvalidName{
 			Reason:       engine.InvalidNameControlOrFormat,
 			Character:    '\u200b',
 			HasCharacter: true,
 		},
 	})
-	if !strings.Contains(msg, "U+200B") || !strings.Contains(msg, `Path: invoice\u200b.pdf`) ||
+	if !strings.Contains(msg, "U+200B") || !strings.Contains(msg, `Path: invoice\u200b\ufeff\U000e0001.pdf`) ||
 		strings.Contains(msg, unavailable) {
 		t.Fatalf("unexpected invalid name failure message: %q", msg)
 	}

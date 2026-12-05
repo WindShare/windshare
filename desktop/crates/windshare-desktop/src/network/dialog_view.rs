@@ -6,7 +6,7 @@ use super::{
     setup_feedback::{setup_progress_panel, setup_return_panel},
 };
 use crate::{
-    localization::{Text, language},
+    localization::{Language, Text, language},
     model::SharingSetupTarget,
 };
 use gpui::{Context, Div, ElementId, Window, prelude::*, px};
@@ -48,7 +48,7 @@ impl Render for SetupDialog {
                         .child(theme.icon_tile(share.symbol, Tone::Mint, 32.))
                         .child(
                             theme
-                                .label(share.name.clone(), 15.)
+                                .label(Language::safe_display_name(&share.name), 15.)
                                 .flex_1()
                                 .min_w_0()
                                 .line_clamp(2),

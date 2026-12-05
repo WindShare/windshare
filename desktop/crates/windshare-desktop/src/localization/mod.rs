@@ -1,5 +1,6 @@
 mod catalog;
 mod config_failure;
+mod display_text;
 mod engine_failure;
 mod formatting;
 mod preferences;

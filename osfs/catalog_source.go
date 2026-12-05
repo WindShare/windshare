@@ -94,16 +94,7 @@ func newSelectedCatalogSource(ctx context.Context, config SelectedCatalogSourceC
 		}
 		record, root, err := source.openSelectedRoot(selectedPath, RootSlot(index), config.SyntheticRoot)
 		if err != nil {
-			// Catalog selection-policy rejections (invalid root name, filesystem
-			// root) are not storage I/O faults; keep them outside SourceError so
-			// structured policy reasons reach engine and UI intact.
-			cause := err
-			if !errors.Is(err, catalog.ErrInvalidName) && !errors.Is(err, catalog.ErrFilesystemRootSelection) {
-				cause = classifySourceError("acquire selected root", catalog.SourceReference{}, err)
-			}
-			return fail(&catalog.SelectionError{
-				Label: selectedPath, Cause: cause,
-			})
+			return fail(&catalog.SelectionError{Label: selectedPath, Cause: err})
 		}
 		nameKey := catalog.SiblingNameKey(record.Entry().Name())
 		if position, collides := selectedNames[nameKey]; collides {
@@ -126,39 +117,46 @@ func (source *SelectedCatalogSource) openSelectedRoot(
 	slot RootSlot,
 	parent catalog.DirectoryID,
 ) (catalog.NodeRecord, selectedRoot, error) {
+	storageFailure := func(err error) (catalog.NodeRecord, selectedRoot, error) {
+		return catalog.NodeRecord{}, selectedRoot{}, classifySourceError("acquire selected root", catalog.SourceReference{}, err)
+	}
 	if selectedPath == "" {
 		// filepath.Abs("") is the working directory; an empty selection (typically an
 		// unset variable) must not silently publish it. Report it as any other
 		// missing root.
-		return catalog.NodeRecord{}, selectedRoot{}, pathfailure.Filesystem("resolve selected root", selectedPath, fs.ErrNotExist)
+		return storageFailure(pathfailure.Filesystem("resolve selected root", selectedPath, fs.ErrNotExist))
 	}
 	absolute, err := filepath.Abs(selectedPath)
 	if err != nil {
-		return catalog.NodeRecord{}, selectedRoot{}, pathfailure.Filesystem("resolve selected root", selectedPath, err)
+		return storageFailure(pathfailure.Filesystem("resolve selected root", selectedPath, err))
 	}
 	before, kind, beforeAudit, err := inspectSelectedRootKind(absolute)
 	if err != nil {
-		return catalog.NodeRecord{}, selectedRoot{}, pathfailure.Filesystem("inspect selected root", absolute, err)
+		return storageFailure(pathfailure.Filesystem("inspect selected root", absolute, err))
 	}
 	target, err := resolveSelectedRootTarget(absolute, before, kind, beforeAudit)
 	if err != nil {
-		return catalog.NodeRecord{}, selectedRoot{}, err
+		return storageFailure(err)
 	}
 	switch target.kind {
 	case sourceEntryDirectory, sourceEntryRegularFile:
 	case sourceEntryCloudPlaceholder:
 		source.traceSelectedRootPolicy(slot, "cloud_placeholder", target.audit)
-		return catalog.NodeRecord{}, selectedRoot{}, fmt.Errorf("osfs: selected root %q is not fully available on this device: %w", absolute, errSourceCloudPlaceholder)
+		return storageFailure(fmt.Errorf("osfs: selected root %q is not fully available on this device: %w", absolute, errSourceCloudPlaceholder))
 	default:
 		if target.kind == sourceEntryReparsePoint {
 			source.traceSelectedRootPolicy(slot, "rejected_reparse", target.audit)
 		}
-		return catalog.NodeRecord{}, selectedRoot{}, fmt.Errorf("osfs: selected root %q is not a stable file or directory: %w", absolute, content.ErrUnsupportedStability)
+		return storageFailure(fmt.Errorf("osfs: selected root %q is not a stable file or directory: %w", absolute, content.ErrUnsupportedStability))
 	}
-	// Reject filesystem/volume roots (e.g. / or C:\) before opening a root handle:
-	// filepath.Base would return the separator and misreport them as invalid names.
+	// Reject selected-root catalog admission violations (filesystem roots and
+	// unrepresentable leaf names) directly — outside SourceError — before
+	// opening an os.Root handle, inspecting baselines, or allocating a node ID.
 	if isFilesystemRootPath(absolute) {
 		return catalog.NodeRecord{}, selectedRoot{}, catalog.ErrFilesystemRootSelection
+	}
+	if _, err := catalog.CanonicalName(filepath.Base(absolute)); err != nil {
+		return catalog.NodeRecord{}, selectedRoot{}, err
 	}
 	rootPath, relative := filepath.Dir(target.openTarget), filepath.Base(target.openTarget)
 	if target.kind == sourceEntryDirectory {
@@ -170,7 +168,7 @@ func (source *SelectedCatalogSource) openSelectedRoot(
 		if target.resolvedLink {
 			openErrPath = absolute
 		}
-		return catalog.NodeRecord{}, selectedRoot{}, pathfailure.Filesystem("open selected root authority", openErrPath, err)
+		return storageFailure(pathfailure.Filesystem("open selected root authority", openErrPath, err))
 	}
 	ownedRoot := false
 	defer func() {
@@ -180,11 +178,11 @@ func (source *SelectedCatalogSource) openSelectedRoot(
 	}()
 	opened, identity, candidate, err := source.openSelectedRootBaseline(root, absolute, relative, slot, target.before, target.kind)
 	if err != nil {
-		return catalog.NodeRecord{}, selectedRoot{}, err
+		return storageFailure(err)
 	}
 	record, err := source.buildSelectedRootRecord(absolute, relative, slot, parent, target.kind, opened, identity, candidate)
 	if err != nil {
-		return catalog.NodeRecord{}, selectedRoot{}, err
+		return storageFailure(err)
 	}
 	if target.resolvedLink {
 		source.traceSelectedRootLink(slot, target.leafAudit)

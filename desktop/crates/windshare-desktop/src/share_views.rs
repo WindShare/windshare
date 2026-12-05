@@ -46,7 +46,7 @@ impl Desktop {
             .child(
                 column()
                     .gap(px(5.))
-                    .child(theme.heading(share.name.clone(), 18.).truncate())
+                    .child(theme.heading(share.display_name(), 18.).truncate())
                     .child(theme.caption(share.description(locale))),
             )
             .child(
@@ -207,7 +207,7 @@ impl Desktop {
                 column()
                     .flex_1()
                     .gap(px(5.))
-                    .child(theme.heading(share.name.clone(), 17.))
+                    .child(theme.heading(share.display_name(), 17.))
                     .child(theme.caption(share.description(locale))),
             )
             .child(theme.badge(locale.text(share.status().0), share.status().1))

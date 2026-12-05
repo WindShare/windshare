@@ -181,12 +181,12 @@ impl Desktop {
 
     fn settled_footer(&self, theme: Theme, share: &Share, failed: bool, cx: &Context<Self>) -> Div {
         let locale = language(cx);
-        let (control_text, control_icon, control_action) = share.control();
+        let requires_new = share.requires_new_selection();
         let new_share = Self::button(
             "settled-new-share",
             locale.text(Text::NewShare),
             Icon::Plus,
-            if failed {
+            if failed && !requires_new {
                 ButtonStyle::Secondary
             } else {
                 ButtonStyle::Primary
@@ -194,6 +194,17 @@ impl Desktop {
             Action::NewShare,
             cx,
         );
+        let footer = row()
+            .justify_end()
+            .flex_wrap()
+            .gap(px(8.))
+            .pt(px(16.))
+            .border_t_1()
+            .border_color(theme.border());
+        if requires_new {
+            return footer.child(new_share.focus_handle(&self.primary_focus));
+        }
+        let (control_text, control_icon, control_action) = share.control();
         let control = Self::button(
             "settled-control",
             locale.text(control_text),
@@ -206,24 +217,17 @@ impl Desktop {
             control_action,
             cx,
         );
-        row()
-            .justify_end()
-            .flex_wrap()
-            .gap(px(8.))
-            .pt(px(16.))
-            .border_t_1()
-            .border_color(theme.border())
-            .child(if failed {
-                row()
-                    .gap(px(8.))
-                    .child(new_share)
-                    .child(control.focus_handle(&self.primary_focus))
-            } else {
-                row()
-                    .gap(px(8.))
-                    .child(control)
-                    .child(new_share.focus_handle(&self.primary_focus))
-            })
+        footer.child(if failed {
+            row()
+                .gap(px(8.))
+                .child(new_share)
+                .child(control.focus_handle(&self.primary_focus))
+        } else {
+            row()
+                .gap(px(8.))
+                .child(control)
+                .child(new_share.focus_handle(&self.primary_focus))
+        })
     }
 
     fn result_footer(
@@ -430,7 +434,7 @@ fn file_summary(theme: Theme, share: &Share, tone: Tone, locale: Language) -> Di
                 .gap(px(6.))
                 .child(
                     theme
-                        .heading(share.name.clone(), RESULT_TITLE_SIZE)
+                        .heading(share.display_name(), RESULT_TITLE_SIZE)
                         .line_clamp(2),
                 )
                 .child(theme.caption(share.description(locale))),

@@ -61,7 +61,7 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 		{"source cloud placeholder", &catalog.SelectionError{Label: "cloud.docx", Cause: &catalog.SourceError{Failure: catalog.SourceFailureCloudPlaceholder}}, FailureSourceCloudPlaceholder},
 		{"source stale", &catalog.SourceError{Failure: catalog.SourceFailureStale}, FailureSourceChanged},
 		{"source unavailable", &catalog.SourceError{Failure: catalog.SourceFailureUnavailable}, FailureSourceUnavailable},
-		{"source invalid name", &catalog.SelectionError{Label: "notes\u200b.txt", Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\u200b'}}, FailureSourceInvalidName},
+		{"source invalid name", &catalog.SelectionError{Label: "notes\u200b.txt", Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\u200b', HasCharacter: true}}, FailureSourceInvalidName},
 		{"source filesystem root", &catalog.SelectionError{Label: "/", Cause: catalog.ErrFilesystemRootSelection}, FailureSourceFilesystemRoot},
 		{"selection collision", &catalog.SelectionNameCollisionError{FirstLabel: "a", SecondLabel: "A"}, FailureSelectionCollision},
 		{"receive fault", receive.Failure{Fault: faultDrift}, FailureSourceChanged},
@@ -484,7 +484,7 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 func TestInvalidNameAndFilesystemRootSelectionFailuresPreserveContext(t *testing.T) {
 	f, ok := DescribeFailure(&catalog.SelectionError{
 		Label: "notes\u200b.txt",
-		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\u200b'},
+		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\u200b', HasCharacter: true},
 	})
 	if !ok || !f.Valid() || f.Code != FailureSourceInvalidName || f.SourcePath != "notes\u200b.txt" ||
 		f.SourceInvalidName.Reason != InvalidNameControlOrFormat || f.SourceInvalidName.CodePoint() != "U+200B" {
@@ -494,6 +494,21 @@ func TestInvalidNameAndFilesystemRootSelectionFailuresPreserveContext(t *testing
 	if diag.Get("invalid_name_reason").Text() != "control_or_format" ||
 		diag.Get("invalid_name_code_point").Text() != "U+200B" {
 		t.Fatalf("invalid name diagnostic = %+v", diag)
+	}
+
+	withoutChar, ok := DescribeFailure(&catalog.SelectionError{
+		Label: "notes.txt",
+		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat},
+	})
+	if !ok || !withoutChar.Valid() || withoutChar.SourceInvalidName.HasCharacter || withoutChar.SourceInvalidName.CodePoint() != "" {
+		t.Fatalf("control/format error without character fabricated code point: (%+v, %v)", withoutChar, ok)
+	}
+	nulChar, ok := DescribeFailure(&catalog.SelectionError{
+		Label: "notes\x00.txt",
+		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\x00', HasCharacter: true},
+	})
+	if !ok || !nulChar.Valid() || nulChar.SourceInvalidName.CodePoint() != "U+0000" {
+		t.Fatalf("explicit NUL character did not preserve U+0000: (%+v, %v)", nulChar, ok)
 	}
 
 	rootFailure, ok := DescribeFailure(&catalog.SelectionError{

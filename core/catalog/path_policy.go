@@ -61,9 +61,10 @@ func (reason InvalidNameReason) String() string {
 // InvalidNameError explains why CanonicalName rejected a candidate name while
 // unwrapping to ErrInvalidName for sentinel callers.
 type InvalidNameError struct {
-	Reason     InvalidNameReason
-	Character  rune
-	ByteLength int
+	Reason       InvalidNameReason
+	Character    rune
+	HasCharacter bool
+	ByteLength   int
 }
 
 func (err *InvalidNameError) Error() string {
@@ -77,7 +78,10 @@ func (err *InvalidNameError) Error() string {
 	case InvalidNamePathSeparator:
 		return fmt.Sprintf("%v: slash and backslash cannot occur inside a path component", ErrInvalidName)
 	case InvalidNameControlOrFormat:
-		return fmt.Sprintf("%v: unsupported control or format character %U", ErrInvalidName, err.Character)
+		if err.HasCharacter {
+			return fmt.Sprintf("%v: unsupported control or format character %U", ErrInvalidName, err.Character)
+		}
+		return fmt.Sprintf("%v: unsupported control or format character", ErrInvalidName)
 	default:
 		return ErrInvalidName.Error()
 	}
@@ -134,7 +138,7 @@ func CanonicalName(name string) (string, error) {
 	}
 	for _, r := range canonical {
 		if isControlOrFormatCharacter(r) {
-			return "", &InvalidNameError{Reason: InvalidNameControlOrFormat, Character: r}
+			return "", &InvalidNameError{Reason: InvalidNameControlOrFormat, Character: r, HasCharacter: true}
 		}
 	}
 	return canonical, nil

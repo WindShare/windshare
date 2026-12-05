@@ -22,15 +22,18 @@ func TestEscapeTextNeutralizesTerminalAndBidiControls(t *testing.T) {
 	if !utf8.ValidString(got) {
 		t.Fatalf("escaped output is not valid UTF-8: %q", got)
 	}
-	// Rejected invisible format characters render explicitly while textual
-	// joiners and soft hyphen stay intact for emoji and RTL scripts.
-	formatSample := "invoice\u200b\ufeff\U000e0001.pdf"
-	if got := EscapeText(formatSample); got != `invoice\u200b\ufeff\U000e0001.pdf` {
-		t.Fatalf("EscapeText(format chars) = %q", got)
+	// General terminal escaping preserves non-bidi Unicode sequences such as
+	// emoji tag subdivision flags, ZWJ emoji, RTL joiners, and soft hyphen.
+	preserved := "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f 👨‍👩‍👧‍👦\u00adکتاب\u200cها"
+	if got := EscapeText(preserved); got != preserved {
+		t.Fatalf("EscapeText(preserved Unicode) = %q, want unchanged", got)
 	}
-	textualJoiners := "👨‍👩‍👧‍👦\u00adکتاب\u200cها"
-	if got := EscapeText(textualJoiners); got != textualJoiners {
-		t.Fatalf("EscapeText(joiners) = %q, want unchanged", got)
+	// Callers can opt into escaping additional BMP or astral runes without
+	// widening global terminal escaping.
+	formatSample := "invoice\u200b\ufeff\U000e0001.pdf"
+	extra := func(r rune) bool { return r == '\u200b' || r == '\ufeff' || r == '\U000e0001' }
+	if got := EscapeTextFunc(formatSample, extra); got != `invoice\u200b\ufeff\U000e0001.pdf` {
+		t.Fatalf("EscapeTextFunc(format chars) = %q", got)
 	}
 }
 

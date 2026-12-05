@@ -4,15 +4,19 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/windshare/windshare/core/catalog"
 )
 
 // EscapeText makes arbitrary display text inert before styling and measurement.
 // Visible ASCII escapes preserve diagnostic meaning without letting user values
-// move the cursor, split records, change bidi ordering, or hide rejected
-// zero-width format characters.
+// move the cursor, split records, or change bidi ordering.
 func EscapeText(text string) string {
+	return EscapeTextFunc(text, nil)
+}
+
+// EscapeTextFunc applies EscapeText's terminal and bidi safety escaping plus
+// any caller-supplied predicate for domain-specific invisible characters (such
+// as catalog-rejected Unicode format scalars in error paths).
+func EscapeTextFunc(text string, shouldEscape func(rune) bool) string {
 	var escaped strings.Builder
 	escaped.Grow(len(text))
 
@@ -35,7 +39,11 @@ func EscapeText(text string) string {
 			switch {
 			case r < 0x20 || r == 0x7f:
 				appendByteEscape(&escaped, byte(r))
-			case catalog.IsRejectedControlOrFormat(r) || r == '\u2028' || r == '\u2029':
+			case r >= 0x80 && r <= 0x9f:
+				appendUnicodeEscape(&escaped, r)
+			case isBidiControl(r) || r == '\u2028' || r == '\u2029':
+				appendUnicodeEscape(&escaped, r)
+			case shouldEscape != nil && shouldEscape(r):
 				appendUnicodeEscape(&escaped, r)
 			default:
 				escaped.WriteRune(r)
@@ -67,4 +75,15 @@ func appendUnicodeEscape(dst *strings.Builder, value rune) {
 		dst.WriteByte('0')
 	}
 	dst.WriteString(digits)
+}
+
+func isBidiControl(r rune) bool {
+	switch r {
+	case '\u061c', '\u200e', '\u200f',
+		'\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
+		'\u2066', '\u2067', '\u2068', '\u2069':
+		return true
+	default:
+		return false
+	}
 }

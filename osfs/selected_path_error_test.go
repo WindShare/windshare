@@ -80,16 +80,24 @@ func TestSelectedRootWithInvalidNamePreservesCatalogReason(t *testing.T) {
 		{file, '\u200b'},
 		{directory, '\u200e'},
 	} {
+		identitiesCalled := false
 		source, err := NewSelectedFileSource(context.Background(), SelectedCatalogSourceConfig{
 			Paths: []string{tc.selected}, SyntheticRoot: catalog.DirectoryID{1},
+			Identities: CatalogIdentitySourceFunc(func() ([catalog.IdentityBytes]byte, error) {
+				identitiesCalled = true
+				return [catalog.IdentityBytes]byte{}, errors.New("unexpected identity allocation")
+			}),
 		})
 		if source != nil || !errors.Is(err, catalog.ErrInvalidName) {
 			t.Fatalf("selected %q = %v, %v", tc.selected, source, err)
 		}
+		if identitiesCalled {
+			t.Fatalf("selected %q allocated node identity before rejecting invalid name", tc.selected)
+		}
 		path, pathOK := errors.AsType[*catalog.SelectionError](err)
 		invalid, invalidOK := errors.AsType[*catalog.InvalidNameError](err)
 		_, isSourceErr := errors.AsType[*catalog.SourceError](err)
-		if !pathOK || path.Label != tc.selected || !invalidOK ||
+		if !pathOK || path.Label != tc.selected || !invalidOK || !invalid.HasCharacter ||
 			invalid.Reason != catalog.InvalidNameControlOrFormat || invalid.Character != tc.character || isSourceErr {
 			t.Fatalf("invalid selected name lost its policy identity: path=%+v invalid=%+v sourceErr=%v", path, invalid, isSourceErr)
 		}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -117,6 +118,10 @@ func escapedDisplay(text string) string {
 	return terminalcanvas.EscapeText(text)
 }
 
+func escapedCatalogName(text string) string {
+	return terminalcanvas.EscapeTextFunc(text, catalog.IsRejectedControlOrFormat)
+}
+
 func statusLine(symbol, text string, style terminalcanvas.Style) terminalcanvas.Line {
 	if symbol == "" {
 		return terminalcanvas.NewLine(
@@ -145,7 +150,7 @@ func FailureReason(failure engine.Failure) string {
 }
 
 func failureReason(failure engine.Failure) string {
-	return appendFailureSourcePath(failureCause(failure), failure.SourcePath)
+	return appendFailureSourcePath(failureCause(failure), failure)
 }
 
 // failureMessage describes a terminal failure together with actionable user
@@ -161,7 +166,7 @@ func failureMessage(failure engine.Failure) string {
 	if retry := formatHumanRetryAfter(failure.RetryAfter); retry != "" {
 		message += " " + retry
 	}
-	return appendFailureSourcePath(message, failure.SourcePath)
+	return appendFailureSourcePath(message, failure)
 }
 
 func commandFailureMessage(command CommandKind, failure engine.Failure) string {
@@ -275,11 +280,14 @@ func formatHumanRetryAfter(retryAfter time.Duration) string {
 	return "Retry after " + formatClockDuration(seconds) + "."
 }
 
-func appendFailureSourcePath(message, sourcePath string) string {
-	if sourcePath == "" {
+func appendFailureSourcePath(message string, failure engine.Failure) string {
+	if failure.SourcePath == "" {
 		return message
 	}
-	return message + " Path: " + escapedDisplay(sourcePath)
+	if failure.Code == engine.FailureSourceInvalidName {
+		return message + " Path: " + escapedCatalogName(failure.SourcePath)
+	}
+	return message + " Path: " + escapedDisplay(failure.SourcePath)
 }
 
 func outputFailureMessage(code engine.FailureCode) string {

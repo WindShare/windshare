@@ -172,26 +172,33 @@ func TestCanonicalNameAndPathPolicy(t *testing.T) {
 		t.Fatalf("canonical name = %q", canonical)
 	}
 	for _, tc := range []struct {
-		name      string
-		want      InvalidNameReason
-		character rune
+		name         string
+		want         InvalidNameReason
+		character    rune
+		hasCharacter bool
 	}{
-		{"", InvalidNameEmptyOrRelative, 0},
-		{".", InvalidNameEmptyOrRelative, 0},
-		{"..", InvalidNameEmptyOrRelative, 0},
-		{"a/b", InvalidNamePathSeparator, 0},
-		{"a\\b", InvalidNamePathSeparator, 0},
-		{"a\u202e", InvalidNameControlOrFormat, '\u202e'},
-		{"a\u200b", InvalidNameControlOrFormat, '\u200b'},
-		{"\ufeffnote", InvalidNameControlOrFormat, '\ufeff'},
-		{string([]byte{0xff}), InvalidNameInvalidUTF8, 0},
-		{strings.Repeat("a", MaxNameBytes+1), InvalidNameTooLong, 0},
+		{"", InvalidNameEmptyOrRelative, 0, false},
+		{".", InvalidNameEmptyOrRelative, 0, false},
+		{"..", InvalidNameEmptyOrRelative, 0, false},
+		{"a/b", InvalidNamePathSeparator, 0, false},
+		{"a\\b", InvalidNamePathSeparator, 0, false},
+		{"a\x00b", InvalidNameControlOrFormat, '\x00', true},
+		{"a\u202e", InvalidNameControlOrFormat, '\u202e', true},
+		{"a\u200b", InvalidNameControlOrFormat, '\u200b', true},
+		{"\ufeffnote", InvalidNameControlOrFormat, '\ufeff', true},
+		{string([]byte{0xff}), InvalidNameInvalidUTF8, 0, false},
+		{strings.Repeat("a", MaxNameBytes+1), InvalidNameTooLong, 0, false},
 	} {
 		_, err := CanonicalName(tc.name)
 		invalid, ok := errors.AsType[*InvalidNameError](err)
-		if !errors.Is(err, ErrInvalidName) || !ok || invalid.Reason != tc.want || invalid.Character != tc.character {
-			t.Fatalf("CanonicalName(%q) = %v (%+v), want reason %v char %U", tc.name, err, invalid, tc.want, tc.character)
+		if !errors.Is(err, ErrInvalidName) || !ok || invalid.Reason != tc.want ||
+			invalid.Character != tc.character || invalid.HasCharacter != tc.hasCharacter {
+			t.Fatalf("CanonicalName(%q) = %v (%+v), want reason %v char %U (%v)",
+				tc.name, err, invalid, tc.want, tc.character, tc.hasCharacter)
 		}
+	}
+	if msg := (&InvalidNameError{Reason: InvalidNameControlOrFormat}).Error(); strings.Contains(msg, "U+0000") {
+		t.Fatalf("unset control/format error fabricated U+0000: %q", msg)
 	}
 	for _, allowed := range []rune{'\u00ad', '\u200c', '\u200d', 'a'} {
 		if IsRejectedControlOrFormat(allowed) {

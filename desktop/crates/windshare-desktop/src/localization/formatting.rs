@@ -1,4 +1,11 @@
-use super::{Language, Text};
+pub(super) use super::display_text::sanitize_display_text;
+use super::{
+    Language, Text,
+    display_text::{
+        distinguishing_display_names, filesystem_root_display_label,
+        invalid_catalog_item_display_name, item_display_name, sanitize_invalid_catalog_name,
+    },
+};
 use crate::model::ShareError;
 use std::{borrow::Cow, fmt::Write as _, time::Duration};
 
@@ -10,112 +17,6 @@ const MAX_OMISSION_PREVIEW_ITEMS: usize = 2;
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
 const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
-
-const fn is_unsafe_display_char(ch: char) -> bool {
-    // Control chars, Unicode line/paragraph separators (U+2028..=U+2029), and
-    // every Unicode 15 format char rejected by catalog.CanonicalName (keeping
-    // textual joiners U+200C/U+200D and soft hyphen U+00AD intact) are escaped
-    // so invisible offenders remain visible in error and omission notices.
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{0600}'..='\u{0605}'
-                | '\u{061C}'
-                | '\u{06DD}'
-                | '\u{070F}'
-                | '\u{0890}'..='\u{0891}'
-                | '\u{08E2}'
-                | '\u{180E}'
-                | '\u{200B}'
-                | '\u{200E}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{110BD}'
-                | '\u{110CD}'
-                | '\u{13430}'..='\u{1343F}'
-                | '\u{1BCA0}'..='\u{1BCA3}'
-                | '\u{1D173}'..='\u{1D17A}'
-                | '\u{E0001}'
-                | '\u{E0020}'..='\u{E007F}'
-        )
-}
-
-pub(super) fn sanitize_display_text(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(is_unsafe_display_char) {
-        return Cow::Borrowed(text);
-    }
-    let mut sanitized = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\n' => sanitized.push_str(r"\n"),
-            '\r' => sanitized.push_str(r"\r"),
-            '\t' => sanitized.push_str(r"\t"),
-            _ if is_unsafe_display_char(ch) => {
-                let _ = write!(sanitized, "\\u{{{:04X}}}", u32::from(ch));
-            }
-            _ => sanitized.push(ch),
-        }
-    }
-    Cow::Owned(sanitized)
-}
-
-fn item_display_name(path: &str) -> Option<Cow<'_, str>> {
-    path.trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|name| !name.is_empty())
-        .map(sanitize_display_text)
-}
-
-fn path_segments(path: &str) -> Vec<&str> {
-    let trimmed = path
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| path.strip_prefix(r"\\?\"))
-        .unwrap_or(path);
-    trimmed
-        .split(['/', '\\'])
-        .filter(|segment| !segment.is_empty() && *segment != ".")
-        .collect()
-}
-
-fn path_separator(path: &str) -> &'static str {
-    if path.contains('\\') { "\\" } else { "/" }
-}
-
-fn distinguishing_display_names(first_path: &str, second_path: &str) -> Option<(String, String)> {
-    let first = path_segments(first_path);
-    let second = path_segments(second_path);
-    if first.is_empty() || second.is_empty() {
-        return None;
-    }
-    // Upstream osfs already proved the leaf names collide under Unicode 15
-    // folding; expand from the right only when the parent paths actually differ.
-    let first_parents = &first[..first.len() - 1];
-    let second_parents = &second[..second.len() - 1];
-    let extra_parents = if first_parents == second_parents {
-        0
-    } else {
-        let common_suffix = first_parents
-            .iter()
-            .rev()
-            .zip(second_parents.iter().rev())
-            .take_while(|(left, right)| left == right)
-            .count();
-        common_suffix + 1
-    };
-    let format_tail = |segments: &[&str], sep: &str| {
-        let keep = (extra_parents + 1).min(segments.len());
-        let joined = segments[segments.len() - keep..].join(sep);
-        sanitize_display_text(&joined).into_owned()
-    };
-    Some((
-        format_tail(&first, path_separator(first_path)),
-        format_tail(&second, path_separator(second_path)),
-    ))
-}
 
 impl Language {
     pub fn share_error(self, error: &ShareError) -> String {
@@ -280,7 +181,7 @@ impl Language {
     ) -> String {
         use windshare_host::SourceInvalidName;
 
-        let name = path.and_then(item_display_name);
+        let name = path.and_then(invalid_catalog_item_display_name);
         if matches!(detail, Some(SourceInvalidName::EmptyOrRelative)) {
             return match self {
                 Self::English => {
@@ -341,11 +242,11 @@ impl Language {
                     code_point: Some(cp),
                 }),
             ) if !cp.is_empty() => Cow::Owned(format!(
-                "包含不支持的控制或格式字符（{}）。请重命名后再分享。",
+                "包含不支持的隐藏字符或控制字符（{}）。请重命名后再分享。",
                 sanitize_display_text(cp)
             )),
             (Self::SimplifiedChinese, Some(SourceInvalidName::ControlOrFormat { .. })) => {
-                Cow::Borrowed("包含不支持的控制或格式字符。请重命名后再分享。")
+                Cow::Borrowed("包含不支持的隐藏字符或控制字符。请重命名后再分享。")
             }
             (Self::SimplifiedChinese, Some(SourceInvalidName::PathSeparator)) => {
                 Cow::Borrowed("包含斜杠或反斜杠。请重命名后再分享。")
@@ -361,15 +262,15 @@ impl Language {
     }
 
     fn source_filesystem_root_error(self, path: Option<&str>) -> String {
-        match (self, path.and_then(item_display_name)) {
-            (Self::English, Some(name)) => format!(
-                "“{name}” is a drive or filesystem root and can’t be shared directly. Select a file or folder inside it."
+        match (self, path.and_then(filesystem_root_display_label)) {
+            (Self::English, Some(root)) => format!(
+                "“{root}” is a drive or filesystem root and can’t be shared directly. Select a file or folder inside it."
             ),
             (Self::English, None) => {
                 "A filesystem or drive root can’t be shared directly. Select a file or folder inside it.".into()
             }
-            (Self::SimplifiedChinese, Some(name)) => {
-                format!("无法直接分享根目录“{name}”。请选择其中的文件或文件夹。")
+            (Self::SimplifiedChinese, Some(root)) => {
+                format!("无法直接分享根目录“{root}”。请选择其中的文件或文件夹。")
             }
             (Self::SimplifiedChinese, None) => {
                 "无法直接分享磁盘或文件系统根目录。请选择其中的文件或文件夹。".into()
@@ -398,7 +299,11 @@ impl Language {
             .iter()
             .take(MAX_OMISSION_PREVIEW_ITEMS)
             .map(|sample| {
-                let name = sanitize_display_text(&sample.name);
+                let name = if sample.reason == "unrepresentable_name" {
+                    sanitize_invalid_catalog_name(&sample.name)
+                } else {
+                    sanitize_display_text(&sample.name)
+                };
                 let reason = self.omission_reason_label(&sample.reason);
                 match self {
                     Self::English => format!("{name} ({reason})"),
@@ -624,5 +529,9 @@ impl Language {
 
     pub fn safe_display_name(raw: &str) -> String {
         sanitize_display_text(raw).into_owned()
+    }
+
+    pub fn safe_invalid_catalog_name(raw: &str) -> String {
+        sanitize_invalid_catalog_name(raw).into_owned()
     }
 }

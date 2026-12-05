@@ -400,7 +400,7 @@ func classifySelectionInvalidName(cause error) (Failure, bool) {
 	}
 	if invalid, ok := errors.AsType[*catalog.InvalidNameError](cause); ok && invalid != nil {
 		detail := SourceInvalidName{Reason: invalid.Reason}
-		if invalid.Reason == catalog.InvalidNameControlOrFormat {
+		if invalid.Reason == catalog.InvalidNameControlOrFormat && invalid.HasCharacter {
 			detail.Character = invalid.Character
 			detail.HasCharacter = true
 		}
