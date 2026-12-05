@@ -19,6 +19,8 @@ func TestSourceFailuresRenderTheirSelectedPathWithoutTerminalControls(t *testing
 		engine.FailureSourceCloudPlaceholder,
 		engine.FailureSourceUnavailable,
 		engine.FailureSourceChanged,
+		engine.FailureSourceInvalidName,
+		engine.FailureSourceFilesystemRoot,
 	} {
 		failure := engine.Failure{Code: code, SourcePath: path}
 		for _, interactive := range []bool{false, true} {
@@ -30,6 +32,32 @@ func TestSourceFailuresRenderTheirSelectedPathWithoutTerminalControls(t *testing
 				t.Fatalf("selected source did not render safely: %q", text)
 			}
 		}
+	}
+}
+
+func TestInvalidNameAndFilesystemRootFailuresNameSpecificCause(t *testing.T) {
+	unavailable := failureMessage(engine.Failure{Code: engine.FailureSourceUnavailable})
+	msg := failureMessage(engine.Failure{
+		Code:       engine.FailureSourceInvalidName,
+		SourcePath: "invoice\u200b\ufeff\U000e0001.pdf",
+		SourceInvalidName: engine.SourceInvalidName{
+			Reason:       engine.InvalidNameControlOrFormat,
+			Character:    '\u200b',
+			HasCharacter: true,
+		},
+	})
+	if !strings.Contains(msg, "U+200B") || !strings.Contains(msg, `Path: invoice\u200b\ufeff\U000e0001.pdf`) ||
+		strings.Contains(msg, unavailable) {
+		t.Fatalf("unexpected invalid name failure message: %q", msg)
+	}
+
+	rootMsg := failureMessage(engine.Failure{
+		Code:       engine.FailureSourceFilesystemRoot,
+		SourcePath: `D:\`,
+	})
+	if !strings.Contains(rootMsg, "filesystem or drive root") ||
+		!strings.Contains(rootMsg, `Path: D:\`) || strings.Contains(rootMsg, "Rename") {
+		t.Fatalf("unexpected filesystem root failure message: %q", rootMsg)
 	}
 }
 

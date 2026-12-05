@@ -10,6 +10,13 @@ import (
 // Visible ASCII escapes preserve diagnostic meaning without letting user values
 // move the cursor, split records, or change bidi ordering.
 func EscapeText(text string) string {
+	return EscapeTextFunc(text, nil)
+}
+
+// EscapeTextFunc applies EscapeText's terminal and bidi safety escaping plus
+// any caller-supplied predicate for domain-specific invisible characters (such
+// as catalog-rejected Unicode format scalars in error paths).
+func EscapeTextFunc(text string, shouldEscape func(rune) bool) string {
 	var escaped strings.Builder
 	escaped.Grow(len(text))
 
@@ -36,6 +43,8 @@ func EscapeText(text string) string {
 				appendUnicodeEscape(&escaped, r)
 			case isBidiControl(r) || r == '\u2028' || r == '\u2029':
 				appendUnicodeEscape(&escaped, r)
+			case shouldEscape != nil && shouldEscape(r):
+				appendUnicodeEscape(&escaped, r)
 			default:
 				escaped.WriteRune(r)
 			}
@@ -54,9 +63,15 @@ func appendByteEscape(dst *strings.Builder, value byte) {
 }
 
 func appendUnicodeEscape(dst *strings.Builder, value rune) {
-	dst.WriteString(`\u`)
+	width := 4
+	prefix := `\u`
+	if value > 0xffff {
+		width = 8
+		prefix = `\U`
+	}
+	dst.WriteString(prefix)
 	digits := strconv.FormatInt(int64(value), 16)
-	for padding := 4 - len(digits); padding > 0; padding-- {
+	for padding := width - len(digits); padding > 0; padding-- {
 		dst.WriteByte('0')
 	}
 	dst.WriteString(digits)

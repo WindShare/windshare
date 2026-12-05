@@ -22,6 +22,7 @@ interface PathPolicyVector {
   readonly collisionGroup?: string
   readonly policyVersion?: string
   readonly unicodeVersion?: string
+  readonly rejectedFormatRanges?: readonly (readonly [string, string])[]
 }
 
 const vectors = loadVectorFile(
@@ -53,6 +54,27 @@ describe('logical catalog path policy', () => {
       expect(() => canonicalizeCatalogPath(vector.input ?? '')).toThrow(TypeError)
     },
   )
+
+  it('rejects every shared Unicode 15 Cf range while preserving textual joiners and soft hyphen', () => {
+    const entry = vectors.find((vector) => vector.name === 'rejected-format-ranges')
+    const ranges = entry?.rejectedFormatRanges ?? []
+    expect(ranges.length).toBeGreaterThan(0)
+    const parseScalar = (raw: string): number => {
+      expect(raw.startsWith('U+')).toBe(true)
+      return Number.parseInt(raw.slice(2), 16)
+    }
+    for (const [startHex, endHex] of ranges) {
+      const start = parseScalar(startHex)
+      const end = parseScalar(endHex)
+      expect(start).toBeLessThanOrEqual(end)
+      for (let scalar = start; scalar <= end; scalar += 1) {
+        expect(isCatalogName(`a${String.fromCodePoint(scalar)}b`)).toBe(false)
+      }
+    }
+    for (const allowed of [0x00ad, 0x200c, 0x200d]) {
+      expect(isCatalogName(`a${String.fromCodePoint(allowed)}b`)).toBe(true)
+    }
+  })
 
   it('keeps every declared collision group internally consistent', () => {
     const groups = new Map<string, Set<string>>()

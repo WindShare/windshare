@@ -1,7 +1,7 @@
 use super::*;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
-    Failure, SelectionCollision,
+    Failure, SelectionCollision, SourceInvalidName,
 };
 
 #[test]
@@ -24,6 +24,84 @@ fn sanitize_display_text_borrows_safe_names_and_escapes_controls_and_bidi() {
         sanitize_display_text("\u{061C}\u{200E}\u{200F}\u{202A}\u{2066}\u{2069}"),
         r"\u{061C}\u{200E}\u{200F}\u{202A}\u{2066}\u{2069}"
     );
+    // General display sanitization preserves emoji subdivision flag tags
+    // (U+E0020..=U+E007F), textual joiners, and soft hyphen in local paths.
+    let england_flag = "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+    assert!(matches!(
+        sanitize_display_text(england_flag),
+        Cow::Borrowed(text) if text == england_flag
+    ));
+    assert!(matches!(
+        sanitize_display_text("soft\u{00AD}hyphen-\u{200C}join"),
+        Cow::Borrowed("soft\u{00AD}hyphen-\u{200C}join")
+    ));
+    // Catalog-rejected format characters are escaped explicitly when formatting
+    // invalid catalog names and unrepresentable-name omissions.
+    assert_eq!(
+        sanitize_invalid_catalog_name("invoice\u{200B}\u{FEFF}\u{2060}\u{E0001}.pdf"),
+        r"invoice\u{200B}\u{FEFF}\u{2060}\u{E0001}.pdf"
+    );
+    assert!(matches!(
+        sanitize_invalid_catalog_name("soft\u{00AD}hyphen-\u{200C}\u{200D}join"),
+        Cow::Borrowed("soft\u{00AD}hyphen-\u{200C}\u{200D}join")
+    ));
+}
+
+#[test]
+fn catalog_rejected_format_table_matches_shared_path_policy_vector() {
+    use super::super::display_text::is_catalog_rejected_format_char;
+
+    let raw = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../core/testvectors/path-policy.json"
+    ));
+    let doc: serde_json::Value =
+        serde_json::from_str(raw).expect("decode core/testvectors/path-policy.json");
+    let cases = doc["cases"]
+        .as_array()
+        .expect("cases array in path-policy.json");
+    let ranges_case = cases
+        .iter()
+        .find(|case| case["name"].as_str() == Some("rejected-format-ranges"))
+        .expect("rejected-format-ranges case in path-policy.json");
+    let parse_scalar = |raw: &str| {
+        let hex = raw
+            .strip_prefix("U+")
+            .unwrap_or_else(|| panic!("invalid scalar notation {raw:?}"));
+        u32::from_str_radix(hex, 16).unwrap_or_else(|err| panic!("parse scalar {raw:?}: {err}"))
+    };
+    let vector_ranges: Vec<(u32, u32)> = ranges_case["rejectedFormatRanges"]
+        .as_array()
+        .expect("rejectedFormatRanges array")
+        .iter()
+        .map(|pair| {
+            let pair = pair.as_array().expect("range pair");
+            assert_eq!(pair.len(), 2, "range pair must have 2 bounds");
+            let first = parse_scalar(pair[0].as_str().expect("range start"));
+            let last = parse_scalar(pair[1].as_str().expect("range end"));
+            assert!(first <= last, "inverted range {first:#X}..={last:#X}");
+            (first, last)
+        })
+        .collect();
+    assert!(
+        !vector_ranges.is_empty(),
+        "rejectedFormatRanges in path-policy.json must not be empty"
+    );
+
+    let vector_rejects = |ch: char| {
+        let scalar = u32::from(ch);
+        vector_ranges
+            .iter()
+            .any(|&(first, last)| scalar >= first && scalar <= last)
+    };
+    for ch in '\0'..=char::MAX {
+        assert_eq!(
+            is_catalog_rejected_format_char(ch),
+            vector_rejects(ch),
+            "mismatch at U+{:04X}",
+            u32::from(ch)
+        );
+    }
 }
 
 #[test]
@@ -100,6 +178,7 @@ fn share_error_from_failure_drops_empty_paths() {
         destination_binding: None,
         retry_after_ms: None,
         source_path: Some(String::new()),
+        source_invalid_name: None,
         selection_collision: None,
         config_failure: None,
     };
@@ -115,6 +194,7 @@ fn share_error_from_failure_drops_empty_paths() {
         destination_binding: None,
         retry_after_ms: None,
         source_path: None,
+        source_invalid_name: None,
         selection_collision: Some(SelectionCollision {
             first_path: String::new(),
             second_path: r"C:\work\notes.txt".into(),
@@ -133,6 +213,7 @@ fn share_error_from_failure_drops_empty_paths() {
         destination_binding: None,
         retry_after_ms: None,
         source_path: None,
+        source_invalid_name: None,
         selection_collision: None,
         config_failure: None,
     };
@@ -173,6 +254,7 @@ fn config_failure_localizes_load_and_save_operations() {
         destination_binding: None,
         retry_after_ms: None,
         source_path: None,
+        source_invalid_name: None,
         selection_collision: None,
         config_failure: Some(Box::new(ConfigFailure {
             operation: ConfigAccessOp::Load,
@@ -463,6 +545,7 @@ fn engine_receive_failures_localize_without_leaking_raw_internal_codes() {
         destination_binding: Some("no-space".into()),
         retry_after_ms: None,
         source_path: None,
+        source_invalid_name: None,
         selection_collision: None,
         config_failure: None,
     };
@@ -480,6 +563,7 @@ fn engine_receive_failures_localize_without_leaking_raw_internal_codes() {
         destination_binding: None,
         retry_after_ms: Some(15_000),
         source_path: None,
+        source_invalid_name: None,
         selection_collision: None,
         config_failure: None,
     };
@@ -551,4 +635,159 @@ fn receive_selection_and_loading_formatters_render_en_and_zh() {
         Language::SimplifiedChinese.save_folder_tooltip(r"C:\Downloads"),
         r"选择保存位置 · C:\Downloads"
     );
+}
+
+#[test]
+fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
+    let invalid_name = Failure {
+        code: "startup_failed".into(),
+        message: "select source: invalid catalog name".into(),
+        engine_code: Some("source_invalid_name".into()),
+        destination_binding: None,
+        retry_after_ms: None,
+        source_path: Some("C:\\work\\invoice\u{200B}.pdf".into()),
+        source_invalid_name: Some(Box::new(SourceInvalidName::ControlOrFormat {
+            code_point: Some("U+200B".into()),
+        })),
+        selection_collision: None,
+        config_failure: None,
+    };
+    let parsed = ShareError::from_failure(&invalid_name, false);
+    assert_eq!(
+        parsed,
+        ShareError::SourceInvalidName {
+            path: Some("C:\\work\\invoice\u{200B}.pdf".into()),
+            detail: Some(SourceInvalidName::ControlOrFormat {
+                code_point: Some("U+200B".into()),
+            }),
+        }
+    );
+    let en = Language::English.share_error(&parsed);
+    assert!(en.contains(r"invoice\u{200B}.pdf") && en.contains("U+200B"));
+    assert!(!en.contains("unavailable") && !en.contains("invalid catalog name"));
+    let zh = Language::SimplifiedChinese.share_error(&parsed);
+    assert!(zh.contains(r"invoice\u{200B}.pdf") && zh.contains("U+200B"));
+    assert!(zh.contains("隐藏字符或控制字符"));
+
+    for (raw_root, expected_label) in [
+        (r"D:\", Some(r"D:\")),
+        ("/", Some("/")),
+        ("///", Some("/")),
+        (r"\\server\share", Some(r"\\server\share")),
+        (r"\\server\share\", Some(r"\\server\share")),
+        (r"\\?\C:\", Some(r"C:\")),
+        (r"\\?\UNC\server\share\", Some(r"\\server\share")),
+        (".", None),
+        ("..", None),
+    ] {
+        let root_failure = Failure {
+            code: "startup_failed".into(),
+            message: "select source: filesystem root cannot be shared directly".into(),
+            engine_code: Some("source_filesystem_root".into()),
+            destination_binding: None,
+            retry_after_ms: None,
+            source_path: Some(raw_root.into()),
+            source_invalid_name: None,
+            selection_collision: None,
+            config_failure: None,
+        };
+        let parsed_root = ShareError::from_failure(&root_failure, false);
+        assert_eq!(
+            parsed_root,
+            ShareError::SourceFilesystemRoot {
+                path: Some(raw_root.into()),
+            }
+        );
+        let root_en = Language::English.share_error(&parsed_root);
+        let root_zh = Language::SimplifiedChinese.share_error(&parsed_root);
+        if let Some(label) = expected_label {
+            assert!(
+                root_en.contains(&format!("“{label}”")) && !root_en.contains("Rename"),
+                "root {raw_root:?} EN = {root_en:?}"
+            );
+            assert!(
+                root_zh.contains(&format!("“{label}”")) && !root_zh.contains("重命名"),
+                "root {raw_root:?} ZH = {root_zh:?}"
+            );
+        } else {
+            assert!(
+                root_en.starts_with("A filesystem or drive root") && !root_en.contains("“.”"),
+                "relative root {raw_root:?} EN = {root_en:?}"
+            );
+            assert!(
+                root_zh.starts_with("无法直接分享磁盘或文件系统根目录") && !root_zh.contains("“.”"),
+                "relative root {raw_root:?} ZH = {root_zh:?}"
+            );
+        }
+    }
+
+    let omissions = windshare_host::SourceOmissions {
+        count: 2,
+        samples: vec![
+            windshare_host::SourceOmission {
+                name: "hidden\u{200B}.txt".into(),
+                reason: "unrepresentable_name".into(),
+                detail: String::new(),
+            },
+            windshare_host::SourceOmission {
+                name: "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}".into(),
+                reason: "symbolic_link".into(),
+                detail: String::new(),
+            },
+        ],
+    };
+    let notice = Language::English.source_omissions_notice(&omissions);
+    assert!(
+        notice.contains(r"hidden\u{200B}.txt")
+            && notice.contains("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
+        "omissions notice = {notice:?}"
+    );
+}
+
+#[test]
+fn invalid_name_error_preserves_posix_backslashes_and_omits_relative_dots() {
+    for (raw_path, expected_name) in [
+        (r"/tmp/dir/a\b.txt", r"a\b.txt"),
+        (r"/tmp/dir/foo\", r"foo\"),
+        (r"/tmp/dir/foo\/", r"foo\"),
+        (r"dir/a\b.txt", r"a\b.txt"),
+        (r"a\b.txt", r"a\b.txt"),
+        (r"\", r"\"),
+    ] {
+        let error = ShareError::SourceInvalidName {
+            path: Some(raw_path.into()),
+            detail: Some(SourceInvalidName::PathSeparator),
+        };
+        let en = Language::English.share_error(&error);
+        let zh = Language::SimplifiedChinese.share_error(&error);
+        assert!(
+            en.starts_with(&format!(
+                "The name “{expected_name}” contains a slash or backslash."
+            )),
+            "path {raw_path:?} EN = {en:?}"
+        );
+        assert!(
+            zh.starts_with(&format!("名称“{expected_name}”包含斜杠或反斜杠。")),
+            "path {raw_path:?} ZH = {zh:?}"
+        );
+    }
+
+    for relative in [".", "..", "/tmp/."] {
+        let error = ShareError::SourceInvalidName {
+            path: Some(relative.into()),
+            detail: Some(SourceInvalidName::ControlOrFormat {
+                code_point: Some("U+200B".into()),
+            }),
+        };
+        let en = Language::English.share_error(&error);
+        let zh = Language::SimplifiedChinese.share_error(&error);
+        assert!(
+            en.starts_with("This item’s name contains") && en.contains("U+200B"),
+            "relative {relative:?} EN = {en:?}"
+        );
+        assert!(
+            zh.starts_with("所选项目的名称包含") && zh.contains("U+200B"),
+            "relative {relative:?} ZH = {zh:?}"
+        );
+    }
 }

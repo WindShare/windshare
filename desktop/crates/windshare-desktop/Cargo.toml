@@ -30,3 +30,6 @@ gpui_platform.workspace = true
 windshare-ui.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

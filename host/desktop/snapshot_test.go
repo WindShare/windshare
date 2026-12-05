@@ -166,6 +166,46 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 		t.Fatalf("collision startup error = %+v", collisionView.Error)
 	}
 
+	// 2b. Invalid selected root name carries structured reason + code point, and
+	// filesystem root selection carries its own engine code without invalid-name detail.
+	invalidNameErr := &catalog.SelectionError{
+		Label: `C:\work\notes` + "\u200b.txt",
+		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\u200b', HasCharacter: true},
+	}
+	var invalidNameView Share
+	projectTask(&invalidNameView, running{task: &fakeShare{
+		id: "engine:invalid-name",
+		state: engine.ShareSnapshot{
+			State:        engine.TaskFinished,
+			Startup:      engine.ShareStartupFailed,
+			StartupError: invalidNameErr,
+			Result:       &engine.TaskResult[engine.ShareResult]{Outcome: engine.OutcomeFailed, Err: invalidNameErr},
+		},
+	}})
+	if invalidNameView.Error == nil || invalidNameView.Error.EngineCode != string(engine.FailureSourceInvalidName) ||
+		invalidNameView.Error.SourcePath != invalidNameErr.Label ||
+		invalidNameView.Error.SourceInvalidName == nil ||
+		invalidNameView.Error.SourceInvalidName.Reason != "control_or_format" ||
+		invalidNameView.Error.SourceInvalidName.CodePoint != "U+200B" {
+		t.Fatalf("invalid name startup error = %+v", invalidNameView.Error)
+	}
+
+	rootErr := &catalog.SelectionError{Label: `D:\`, Cause: catalog.ErrFilesystemRootSelection}
+	var rootView Share
+	projectTask(&rootView, running{task: &fakeShare{
+		id: "engine:root",
+		state: engine.ShareSnapshot{
+			State:        engine.TaskFinished,
+			Startup:      engine.ShareStartupFailed,
+			StartupError: rootErr,
+			Result:       &engine.TaskResult[engine.ShareResult]{Outcome: engine.OutcomeFailed, Err: rootErr},
+		},
+	}})
+	if rootView.Error == nil || rootView.Error.EngineCode != string(engine.FailureSourceFilesystemRoot) ||
+		rootView.Error.SourcePath != `D:\` || rootView.Error.SourceInvalidName != nil {
+		t.Fatalf("filesystem root startup error = %+v", rootView.Error)
+	}
+
 	// 3. Runtime failure after ShareReadyReached populates structured view.Error and preserves Omissions.
 	publicKey := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public().(ed25519.PublicKey)
 	capability, err := link.NewSenderAuthenticated(make([]byte, link.ReadSecretBytes), publicKey, nil)

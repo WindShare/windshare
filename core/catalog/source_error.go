@@ -1,6 +1,9 @@
 package catalog
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // SourceFailure distinguishes adapter failures without requiring native error
 // types or leaking the provider's lookup interpretation into its consumers.
@@ -27,6 +30,11 @@ func (err *SourceError) Error() string {
 }
 
 func (err *SourceError) Unwrap() error { return err.Cause }
+
+// ErrFilesystemRootSelection marks a selected path that resolves to a
+// filesystem root, which has no leaf component name to mount under the
+// synthetic share root.
+var ErrFilesystemRootSelection = errors.New("filesystem root cannot be shared directly")
 
 // SelectionError identifies the caller's selected item when acquisition fails.
 // Label is display-only: providers retain all authority to resolve the selection.

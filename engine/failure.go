@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/url"
@@ -61,6 +62,8 @@ const (
 	FailureSourceUnsupported             FailureCode = "source_unsupported"
 	FailureSourceCloudPlaceholder        FailureCode = "source_cloud_placeholder"
 	FailureSourceOmitted                 FailureCode = "source_omitted"
+	FailureSourceInvalidName             FailureCode = "source_invalid_name"
+	FailureSourceFilesystemRoot          FailureCode = "source_filesystem_root"
 	FailureCatalogUnavailable            FailureCode = "catalog_unavailable"
 	FailureSessionFailed                 FailureCode = "session_failed"
 	FailureOutputFailed                  FailureCode = "output_failed"
@@ -89,6 +92,44 @@ const (
 	DestinationBindingIO                    = output.DestinationBindingIO
 )
 
+type InvalidNameReason = catalog.InvalidNameReason
+
+const (
+	InvalidNameInvalidUTF8     = catalog.InvalidNameInvalidUTF8
+	InvalidNameEmptyOrRelative = catalog.InvalidNameEmptyOrRelative
+	InvalidNameTooLong         = catalog.InvalidNameTooLong
+	InvalidNamePathSeparator   = catalog.InvalidNamePathSeparator
+	InvalidNameControlOrFormat = catalog.InvalidNameControlOrFormat
+)
+
+// SourceInvalidName carries privacy-safe catalog name rejection details
+// without retaining raw filenames or provider text.
+type SourceInvalidName struct {
+	Reason       InvalidNameReason
+	Character    rune
+	HasCharacter bool
+}
+
+func (detail SourceInvalidName) IsZero() bool { return detail == SourceInvalidName{} }
+
+func (detail SourceInvalidName) Valid() bool {
+	if !detail.Reason.Valid() {
+		return false
+	}
+	if detail.HasCharacter {
+		return detail.Reason == InvalidNameControlOrFormat &&
+			catalog.IsRejectedControlOrFormat(detail.Character)
+	}
+	return detail.Character == 0
+}
+
+func (detail SourceInvalidName) CodePoint() string {
+	if detail.Reason != InvalidNameControlOrFormat || !detail.HasCharacter {
+		return ""
+	}
+	return fmt.Sprintf("%U", detail.Character)
+}
+
 type SelectionCollision struct {
 	FirstPath  string `json:"first_path"`
 	SecondPath string `json:"second_path"`
@@ -101,6 +142,7 @@ type Failure struct {
 	SourcePath         string
 	DestinationPath    string
 	DestinationBinding DestinationBindingReason
+	SourceInvalidName  SourceInvalidName
 	RelayBaseHint      networkendpoint.RelayBaseHint
 	SelectionCollision *SelectionCollision
 	Fault              transferfault.Fault
@@ -115,6 +157,10 @@ func (f Failure) Valid() bool {
 		(f.Code != FailureDestinationBinding || !f.DestinationBinding.Valid()) {
 		return false
 	}
+	if !f.SourceInvalidName.IsZero() &&
+		(f.Code != FailureSourceInvalidName || !f.SourceInvalidName.Valid()) {
+		return false
+	}
 	return true
 }
 
@@ -124,6 +170,12 @@ func (f Failure) DiagnosticValue() diagnostics.Value {
 	}
 	if f.Code == FailureDestinationBinding && f.DestinationBinding.Valid() {
 		fields["destination_binding_reason"] = diagnostics.Text(f.DestinationBinding.String())
+	}
+	if f.Code == FailureSourceInvalidName && f.SourceInvalidName.Valid() {
+		fields["invalid_name_reason"] = diagnostics.Text(f.SourceInvalidName.Reason.String())
+		if codePoint := f.SourceInvalidName.CodePoint(); codePoint != "" {
+			fields["invalid_name_code_point"] = diagnostics.Text(codePoint)
+		}
 	}
 	if f.Fault.Valid() {
 		fields["fault"] = diagnostics.Object(diagnostics.Fields{
@@ -188,12 +240,15 @@ func classifyDomainError(cause error) (Failure, bool) {
 	}
 	// Preserve source-selection context before generic I/O classification.
 	if selected, ok := errors.AsType[*catalog.SelectionError](cause); ok && selected != nil {
-		if inner, known := classifyError(selected.Cause); known {
+		if inner, known := classifySelectionCause(selected.Cause); known {
 			if isSourcePathFailureCode(inner.Code) && selected.Label != "" {
 				inner.SourcePath = selected.Label
 			}
 			return inner, true
 		}
+	}
+	if errors.Is(cause, catalog.ErrFilesystemRootSelection) {
+		return Failure{Code: FailureSourceFilesystemRoot}, true
 	}
 	if source, ok := errors.AsType[*catalog.SourceError](cause); ok && source != nil {
 		if f, known := classifySourceFailure(source.Failure); known {
@@ -326,10 +381,47 @@ func classifyNetworkSentinelError(cause error) (Failure, bool) {
 	}
 }
 
+// classifySelectionCause projects selected-root catalog policy errors only
+// inside SelectionError so CanonicalPath failures (ErrInvalidPath wrapping
+// ErrInvalidName) on receive/output paths cannot misclassify as source names.
+func classifySelectionCause(cause error) (Failure, bool) {
+	if errors.Is(cause, catalog.ErrFilesystemRootSelection) {
+		return Failure{Code: FailureSourceFilesystemRoot}, true
+	}
+	if f, ok := classifySelectionInvalidName(cause); ok {
+		return f, true
+	}
+	return classifyError(cause)
+}
+
+func classifySelectionInvalidName(cause error) (Failure, bool) {
+	if errors.Is(cause, catalog.ErrInvalidPath) {
+		return Failure{}, false
+	}
+	if invalid, ok := errors.AsType[*catalog.InvalidNameError](cause); ok && invalid != nil {
+		var detail SourceInvalidName
+		if invalid.Reason.Valid() {
+			detail.Reason = invalid.Reason
+			if invalid.Reason == catalog.InvalidNameControlOrFormat &&
+				invalid.HasCharacter &&
+				catalog.IsRejectedControlOrFormat(invalid.Character) {
+				detail.Character = invalid.Character
+				detail.HasCharacter = true
+			}
+		}
+		return Failure{Code: FailureSourceInvalidName, SourceInvalidName: detail}, true
+	}
+	if errors.Is(cause, catalog.ErrInvalidName) {
+		return Failure{Code: FailureSourceInvalidName}, true
+	}
+	return Failure{}, false
+}
+
 func isSourcePathFailureCode(code FailureCode) bool {
 	switch code {
 	case FailureSourceMissing, FailureSourceAccessDenied, FailureSourceUnsupported,
-		FailureSourceCloudPlaceholder, FailureSourceUnavailable, FailureSourceChanged:
+		FailureSourceCloudPlaceholder, FailureSourceUnavailable, FailureSourceChanged,
+		FailureSourceInvalidName, FailureSourceFilesystemRoot:
 		return true
 	default:
 		return false

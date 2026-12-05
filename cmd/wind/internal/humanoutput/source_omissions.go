@@ -10,7 +10,11 @@ func formatSourceOmissions(summary catalog.SourceOmissions, symbols Symbols) []t
 		statusLine(symbols.Warning, "Sharing skipped "+exactCountedNoun(summary.Count, "source item", "source items")+" in "+escapedDisplay(summary.DirectoryPath), terminalcanvas.StyleWarning),
 	}
 	for _, sample := range summary.Samples {
-		lines = append(lines, terminalcanvas.Plain("  "+escapedDisplay(sample.Name)+": "+sourceOmissionReason(sample)))
+		displayName := escapedDisplay(sample.Name)
+		if sample.Reason == catalog.SourceOmissionName {
+			displayName = escapedCatalogName(sample.Name)
+		}
+		lines = append(lines, terminalcanvas.Plain("  "+displayName+": "+sourceOmissionReason(sample)))
 	}
 	if summary.Count > uint64(len(summary.Samples)) {
 		unsampled := summary.Count - uint64(len(summary.Samples))

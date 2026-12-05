@@ -7,6 +7,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -117,6 +118,10 @@ func escapedDisplay(text string) string {
 	return terminalcanvas.EscapeText(text)
 }
 
+func escapedCatalogName(text string) string {
+	return terminalcanvas.EscapeTextFunc(text, catalog.IsRejectedControlOrFormat)
+}
+
 func statusLine(symbol, text string, style terminalcanvas.Style) terminalcanvas.Line {
 	if symbol == "" {
 		return terminalcanvas.NewLine(
@@ -145,7 +150,7 @@ func FailureReason(failure engine.Failure) string {
 }
 
 func failureReason(failure engine.Failure) string {
-	return appendFailureSourcePath(failureCause(failure), failure.SourcePath)
+	return appendFailureSourcePath(failureCause(failure), failure)
 }
 
 // failureMessage describes a terminal failure together with actionable user
@@ -161,7 +166,7 @@ func failureMessage(failure engine.Failure) string {
 	if retry := formatHumanRetryAfter(failure.RetryAfter); retry != "" {
 		message += " " + retry
 	}
-	return appendFailureSourcePath(message, failure.SourcePath)
+	return appendFailureSourcePath(message, failure)
 }
 
 func commandFailureMessage(command CommandKind, failure engine.Failure) string {
@@ -226,7 +231,8 @@ func failureCause(failure engine.Failure) string {
 		return "A previous direct connection attempt is still finishing."
 	case engine.FailureSourceUnavailable, engine.FailureSourceMissing, engine.FailureSourceAccessDenied,
 		engine.FailureSourceUnsupported, engine.FailureSourceCloudPlaceholder,
-		engine.FailureSourceOmitted, engine.FailureSourceChanged:
+		engine.FailureSourceOmitted, engine.FailureSourceChanged,
+		engine.FailureSourceInvalidName, engine.FailureSourceFilesystemRoot:
 		return sourceFailureMessage(failure)
 	case engine.FailureCatalogUnavailable:
 		return "The content catalog is unavailable."
@@ -274,11 +280,14 @@ func formatHumanRetryAfter(retryAfter time.Duration) string {
 	return "Retry after " + formatClockDuration(seconds) + "."
 }
 
-func appendFailureSourcePath(message, sourcePath string) string {
-	if sourcePath == "" {
+func appendFailureSourcePath(message string, failure engine.Failure) string {
+	if failure.SourcePath == "" {
 		return message
 	}
-	return message + " Path: " + escapedDisplay(sourcePath)
+	if failure.Code == engine.FailureSourceInvalidName {
+		return message + " Path: " + escapedCatalogName(failure.SourcePath)
+	}
+	return message + " Path: " + escapedDisplay(failure.SourcePath)
 }
 
 func outputFailureMessage(code engine.FailureCode) string {
@@ -403,6 +412,10 @@ func sourceFailureMessage(failure engine.Failure) string {
 		return "This source cannot be shared safely. Select a regular file or directory on a supported filesystem."
 	case engine.FailureSourceCloudPlaceholder:
 		return "This item is stored in the cloud and not fully available on this device. Make this item available on this device, then share it again."
+	case engine.FailureSourceInvalidName:
+		return sourceInvalidNameMessage(failure.SourceInvalidName)
+	case engine.FailureSourceFilesystemRoot:
+		return "A filesystem or drive root cannot be shared directly. Select a file or directory inside it."
 	case engine.FailureSourceOmitted:
 		return "The sender could not include some source items. Ask the sender to check the skipped names and reasons, fix the source, and share it again."
 	case engine.FailureSourceChanged:
@@ -412,5 +425,25 @@ func sourceFailureMessage(failure engine.Failure) string {
 		return "The source content changed during transfer."
 	default:
 		return "The source content is unavailable."
+	}
+}
+
+func sourceInvalidNameMessage(detail engine.SourceInvalidName) string {
+	switch detail.Reason {
+	case engine.InvalidNameControlOrFormat:
+		if codePoint := detail.CodePoint(); codePoint != "" {
+			return "This item's name contains an unsupported control or format character (" + codePoint + "). Rename it, then share it again."
+		}
+		return "This item's name contains an unsupported control or format character. Rename it, then share it again."
+	case engine.InvalidNamePathSeparator:
+		return "This item's name contains a slash or backslash. Rename it, then share it again."
+	case engine.InvalidNameInvalidUTF8:
+		return "This item's name is not valid UTF-8. Rename it, then share it again."
+	case engine.InvalidNameTooLong:
+		return "This item's name is too long to share. Shorten its name, then share it again."
+	case engine.InvalidNameEmptyOrRelative:
+		return "This item does not have a shareable name. Select a named file or directory."
+	default:
+		return "This item's name cannot be used in a share. Rename it, then share it again."
 	}
 }

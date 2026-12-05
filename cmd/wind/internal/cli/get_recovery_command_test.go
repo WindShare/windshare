@@ -27,6 +27,7 @@ func TestFormatShellPathPastesAsOneShellArgument(t *testing.T) {
 		{name: "posix space", path: "/home/me/My Downloads", want: "'/home/me/My Downloads'", wantOK: true},
 		{name: "posix quote and metacharacters", path: "/tmp/it's $HOME;`x`&<y>|*?!", want: `'/tmp/it'\''s $HOME;` + "`x`" + `&<y>|*?!'`, wantOK: true},
 		{name: "posix non-ascii", path: "/tmp/下载", want: "'/tmp/下载'", wantOK: true},
+		{name: "posix subdivision flag emoji", path: "/tmp/🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f", want: "'/tmp/🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f'", wantOK: true},
 		{name: "posix backslash", path: `/tmp/a\b`, want: `'/tmp/a\b'`, wantOK: true},
 		{name: "plain windows", path: `C:\Users\me\Downloads`, windows: true, want: `C:\Users\me\Downloads`, wantOK: true},
 		{name: "windows space", path: `C:\Users\me\My Downloads`, windows: true, want: `"C:\Users\me\My Downloads"`, wantOK: true},

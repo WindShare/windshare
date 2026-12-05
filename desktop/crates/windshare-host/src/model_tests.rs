@@ -551,6 +551,24 @@ fn structured_share_failure_and_omissions_wire_contract_deserializes() {
         Some("C:\\Users\\alice\\OneDrive\\deck.pptx")
     );
 
+    let invalid_name: Failure = serde_json::from_value(serde_json::json!({
+        "code": "startup_failed",
+        "message": "fallback",
+        "engine_code": "source_invalid_name",
+        "source_path": "C:\\work\\invoice\u{200B}.pdf",
+        "source_invalid_name": { "reason": "control_or_format", "code_point": "U+200B" }
+    }))
+    .unwrap();
+    assert_eq!(
+        invalid_name.source_invalid_name.as_deref(),
+        Some(&SourceInvalidName::ControlOrFormat {
+            code_point: Some("U+200B".into())
+        })
+    );
+    let future_reason: SourceInvalidName =
+        serde_json::from_value(serde_json::json!({ "reason": "future_policy_rule" })).unwrap();
+    assert_eq!(future_reason, SourceInvalidName::Unknown);
+
     let sharing_with_omissions: Share = serde_json::from_value(serde_json::json!({
         "operation_id": "mixed-op",
         "state": "sharing",

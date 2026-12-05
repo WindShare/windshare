@@ -29,6 +29,7 @@ fn failed_anonymous_operation() -> Operation {
                     destination_binding: None,
                     retry_after_ms: None,
                     source_path: None,
+                    source_invalid_name: None,
                     selection_collision: None,
                     config_failure: None,
                 }),

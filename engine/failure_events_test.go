@@ -61,6 +61,8 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 		{"source cloud placeholder", &catalog.SelectionError{Label: "cloud.docx", Cause: &catalog.SourceError{Failure: catalog.SourceFailureCloudPlaceholder}}, FailureSourceCloudPlaceholder},
 		{"source stale", &catalog.SourceError{Failure: catalog.SourceFailureStale}, FailureSourceChanged},
 		{"source unavailable", &catalog.SourceError{Failure: catalog.SourceFailureUnavailable}, FailureSourceUnavailable},
+		{"source invalid name", &catalog.SelectionError{Label: "notes\u200b.txt", Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\u200b', HasCharacter: true}}, FailureSourceInvalidName},
+		{"source filesystem root", &catalog.SelectionError{Label: "/", Cause: catalog.ErrFilesystemRootSelection}, FailureSourceFilesystemRoot},
 		{"selection collision", &catalog.SelectionNameCollisionError{FirstLabel: "a", SecondLabel: "A"}, FailureSelectionCollision},
 		{"receive fault", receive.Failure{Fault: faultDrift}, FailureSourceChanged},
 		{"receive canceled", receive.Failure{Interruption: transfer.TransferInterruptionCanceled}, FailureCanceled},
@@ -476,6 +478,63 @@ func TestWorkflowEventTranslationAndDiagnosticRecords(t *testing.T) {
 		if !ok || !source.DiagnosticRecord().Valid() {
 			t.Fatalf("event %T produced invalid diagnostic record", ev)
 		}
+	}
+}
+
+func TestInvalidNameAndFilesystemRootSelectionFailuresPreserveContext(t *testing.T) {
+	f, ok := DescribeFailure(&catalog.SelectionError{
+		Label: "notes\u200b.txt",
+		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\u200b', HasCharacter: true},
+	})
+	if !ok || !f.Valid() || f.Code != FailureSourceInvalidName || f.SourcePath != "notes\u200b.txt" ||
+		f.SourceInvalidName.Reason != InvalidNameControlOrFormat || f.SourceInvalidName.CodePoint() != "U+200B" {
+		t.Fatalf("invalid name selection failure = (%+v, %v)", f, ok)
+	}
+	diag := f.DiagnosticValue()
+	if diag.Get("invalid_name_reason").Text() != "control_or_format" ||
+		diag.Get("invalid_name_code_point").Text() != "U+200B" {
+		t.Fatalf("invalid name diagnostic = %+v", diag)
+	}
+
+	withoutChar, ok := DescribeFailure(&catalog.SelectionError{
+		Label: "notes.txt",
+		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat},
+	})
+	if !ok || !withoutChar.Valid() || withoutChar.SourceInvalidName.HasCharacter || withoutChar.SourceInvalidName.CodePoint() != "" {
+		t.Fatalf("control/format error without character fabricated code point: (%+v, %v)", withoutChar, ok)
+	}
+	nulChar, ok := DescribeFailure(&catalog.SelectionError{
+		Label: "notes\x00.txt",
+		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\x00', HasCharacter: true},
+	})
+	if !ok || !nulChar.Valid() || nulChar.SourceInvalidName.CodePoint() != "U+0000" {
+		t.Fatalf("explicit NUL character did not preserve U+0000: (%+v, %v)", nulChar, ok)
+	}
+	unrejectedChar, ok := DescribeFailure(&catalog.SelectionError{
+		Label: "notes.txt",
+		Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: 'a', HasCharacter: true},
+	})
+	if !ok || !unrejectedChar.Valid() || unrejectedChar.SourceInvalidName.Reason != InvalidNameControlOrFormat ||
+		unrejectedChar.SourceInvalidName.HasCharacter || unrejectedChar.SourceInvalidName.CodePoint() != "" {
+		t.Fatalf("unrejected character dropped valid reason or leaked code point: (%+v, %v)", unrejectedChar, ok)
+	}
+	if got := (SourceInvalidName{Reason: InvalidNameTooLong, Character: '\u200b', HasCharacter: true}).CodePoint(); got != "" {
+		t.Fatalf("non-control reason emitted code point %q", got)
+	}
+
+	rootFailure, ok := DescribeFailure(&catalog.SelectionError{
+		Label: `D:\`,
+		Cause: catalog.ErrFilesystemRootSelection,
+	})
+	if !ok || !rootFailure.Valid() || rootFailure.Code != FailureSourceFilesystemRoot || rootFailure.SourcePath != `D:\` {
+		t.Fatalf("filesystem root selection failure = (%+v, %v)", rootFailure, ok)
+	}
+
+	// CanonicalPath wraps ErrInvalidName inside ErrInvalidPath and must not
+	// masquerade as a selected source name failure.
+	_, pathErr := catalog.CanonicalPath("dir/bad\u200b.txt")
+	if got, _ := DescribeFailure(pathErr); got.Code == FailureSourceInvalidName {
+		t.Fatalf("CanonicalPath error misclassified as FailureSourceInvalidName: %+v", got)
 	}
 }
 

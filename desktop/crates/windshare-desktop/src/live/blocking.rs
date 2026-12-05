@@ -35,7 +35,7 @@ impl Desktop {
                     .max_w(px(BLOCKED_CARD_WIDTH))
                     .p(px(28.))
                     .gap(px(20.))
-                    .child(theme.heading(share.name.clone(), 24.))
+                    .child(theme.heading(share.display_name(), 24.))
                     .child(progress)
                     .child(Self::button(
                         "cancel-share-awaiting-setup",
@@ -81,7 +81,7 @@ impl Desktop {
                 .p(px(28.))
                 .gap(px(20.))
                 .child(theme.heading(locale.text(Text::AuthorizationRequired), 24.))
-                .child(theme.label(share.name.clone(), 16.))
+                .child(theme.label(share.display_name(), 16.))
                 .when(official, |card| {
                     card.child(theme.caption(locale.text(Text::OfficialAuthorizationRequired)))
                 })
@@ -137,7 +137,7 @@ impl Desktop {
             .p(px(28.))
             .gap(px(20.))
             .child(theme.heading(locale.text(Text::SetupNeedsAttention), 24.))
-            .child(theme.label(share.name.clone(), 16.));
+            .child(theme.label(share.display_name(), 16.));
         if let Some(failure) = view.config_failure.as_deref() {
             card = card.child(theme.caption(locale.config_failure_error(failure)));
         } else {
@@ -227,7 +227,7 @@ impl Desktop {
             .p(px(28.))
             .gap(px(20.))
             .child(theme.heading(locale.text(share.status().0), 24.))
-            .child(theme.label(share.name.clone(), 16.));
+            .child(theme.label(share.display_name(), 16.));
         if show_reason_caption {
             card = card.child(theme.caption(locale.text(message)));
         }

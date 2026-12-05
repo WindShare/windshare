@@ -108,6 +108,13 @@ pub enum ShareError {
     SourceUnavailable {
         path: Option<String>,
     },
+    SourceInvalidName {
+        path: Option<String>,
+        detail: Option<windshare_host::SourceInvalidName>,
+    },
+    SourceFilesystemRoot {
+        path: Option<String>,
+    },
     SelectionCollision {
         first_path: String,
         second_path: String,
@@ -150,6 +157,13 @@ impl ShareError {
             Some("source_unavailable") => Self::SourceUnavailable {
                 path: source_path(),
             },
+            Some("source_invalid_name") => Self::SourceInvalidName {
+                path: source_path(),
+                detail: failure.source_invalid_name.as_deref().cloned(),
+            },
+            Some("source_filesystem_root") => Self::SourceFilesystemRoot {
+                path: source_path(),
+            },
             Some("selection_collision") => failure
                 .selection_collision
                 .as_ref()
@@ -170,6 +184,18 @@ impl ShareError {
 
     pub fn message(&self, locale: Language) -> String {
         locale.share_error(self)
+    }
+
+    /// True when retrying the exact same selected path(s) cannot succeed even
+    /// after following the error guidance (renaming or selecting different items).
+    pub const fn requires_new_selection(&self) -> bool {
+        matches!(
+            self,
+            Self::SourceInvalidName { .. }
+                | Self::SourceFilesystemRoot { .. }
+                | Self::SelectionCollision { .. }
+                | Self::SourceUnsupported { .. }
+        )
     }
 }
 
@@ -323,6 +349,24 @@ impl Share {
             .is_some_and(|publication| publication.is_traced(browser_trace))
     }
 
+    pub fn display_name(&self) -> String {
+        if matches!(self.error(), Some(ShareError::SourceInvalidName { .. })) {
+            Language::safe_invalid_catalog_name(&self.name)
+        } else {
+            Language::safe_display_name(&self.name)
+        }
+    }
+
+    pub const fn requires_new_selection(&self) -> bool {
+        matches!(
+            &self.state,
+            ShareState::Failed {
+                error: Some(error),
+                authorization: None,
+            } if error.requires_new_selection()
+        )
+    }
+
     pub fn description(&self, locale: Language) -> String {
         let contents = self.contents.description(locale);
         self.size
@@ -409,6 +453,10 @@ impl Share {
             ),
             ShareState::Preparing { .. } => (Text::Cancel, Icon::Close, Action::StopShare(self.id)),
             ShareState::Live { .. } => (Text::StopSharing, Icon::Close, Action::StopShare(self.id)),
+            ShareState::Failed {
+                error: Some(error),
+                authorization: None,
+            } if error.requires_new_selection() => (Text::NewShare, Icon::Plus, Action::NewShare),
             ShareState::Stopping { .. }
             | ShareState::Stopped { .. }
             | ShareState::Cancelled { .. }
