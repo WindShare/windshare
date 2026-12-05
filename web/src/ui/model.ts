@@ -136,8 +136,7 @@ export interface ReceiverSnapshot {
   readonly breadcrumbs: readonly Breadcrumb[]
   readonly pageIndex: number
   readonly pageCount: number
-  readonly entryCount: number
-  readonly omittedCount: bigint
+  readonly omittedCount: bigint | null
   readonly selectedVisibleFiles: number
   readonly selectedVisibleBytes: bigint
   readonly directoryRetryable: boolean

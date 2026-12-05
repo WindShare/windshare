@@ -68,6 +68,8 @@ class NavigableJoinedShare {
     return result.promise
   }
 
+  async prefetchPage(): Promise<void> {}
+
   subscribeCatalogScanProgress(): () => void {
     return () => undefined
   }
@@ -412,6 +414,84 @@ describe('v2 receiver capability lifecycle', () => {
     expect(JSON.stringify(failure.error)).not.toContain(key)
     await controller.dispose()
   })
+
+  it('prefetches the next page after rendering, adopts matching prefetch on flip, and aborts it when leaving the directory', async () => {
+    const root = directory(1, 'root', [], ['root'])
+    const other = directory(2, 'other', ['Other'], ['root', 'other'])
+    const prefetches: Array<{
+      readonly directoryId: string
+      readonly pageIndex: number
+      readonly signal: AbortSignal | undefined
+      readonly gate: Deferred<void>
+    }> = []
+    const page1Gate = deferred<BrowsePage>()
+
+    const joined = {
+      recoveryIdentity: 'prefetch-share',
+      selection: new SelectionPolicy(true),
+      page: async (dir: BrowseDirectory, pageIndex: number): Promise<BrowsePage> => {
+        if (dir.idText === 'root' && pageIndex === 1) {
+          return page1Gate.promise
+        }
+        return Object.freeze({
+          directory: dir,
+          pageIndex,
+          pageCount: dir.idText === 'root' ? 3 : 1,
+          omittedCount: dir.idText === 'root' && pageIndex < 2 ? undefined : 0n,
+          entries: Object.freeze([fileEntry(10 + pageIndex, `f-${pageIndex}`, `file-${pageIndex}.txt`)]),
+        })
+      },
+      prefetchPage: (dir: BrowseDirectory, pageIndex: number, signal?: AbortSignal): Promise<void> => {
+        const gate = deferred<void>()
+        prefetches.push({ directoryId: dir.idText, pageIndex, signal, gate })
+        return gate.promise
+      },
+    } as unknown as JoinedBrowserShare
+
+    let snapshot = directNavigationSnapshot()
+    const coordinator = new BrowserNavigationCoordinator({
+      currentJoinedShare: () => joined,
+      isDisposed: () => false,
+      snapshot: () => snapshot,
+      publish: next => { snapshot = next },
+      publicError: String,
+    })
+
+    // Page 0 renders immediately with unknown omittedCount (null) and starts prefetching page 1.
+    await coordinator.loadPage(root, 0, [root])
+    expect(snapshot.pageIndex).toBe(0)
+    expect(snapshot.pageCount).toBe(3)
+    expect(snapshot.omittedCount).toBeNull()
+    expect(prefetches).toHaveLength(1)
+    expect(prefetches[0]).toMatchObject({ directoryId: 'root', pageIndex: 1 })
+    expect(prefetches[0]!.signal?.aborted).toBe(false)
+
+    // Navigating to page 1 adopts the matching in-flight prefetch without aborting it.
+    const navPage1 = coordinator.loadPage(root, 1, [root])
+    expect(prefetches[0]!.signal?.aborted).toBe(false)
+
+    page1Gate.resolve(Object.freeze({
+      directory: root,
+      pageIndex: 1,
+      pageCount: 3,
+      omittedCount: undefined,
+      entries: Object.freeze([fileEntry(11, 'f-1', 'file-1.txt')]),
+    }))
+    prefetches[0]!.gate.resolve()
+    await navPage1
+
+    // Page 1 publishes and schedules prefetch for page 2.
+    expect(snapshot.pageIndex).toBe(1)
+    expect(prefetches).toHaveLength(2)
+    expect(prefetches[1]).toMatchObject({ directoryId: 'root', pageIndex: 2 })
+    expect(prefetches[1]!.signal?.aborted).toBe(false)
+
+    // Navigating to a different directory cancels the pending page 2 prefetch immediately.
+    await coordinator.loadPage(other, 0, [root, other])
+    expect(prefetches[1]!.signal?.aborted).toBe(true)
+    expect(snapshot.omittedCount).toBe(0n)
+    coordinator.cancel(new DOMException('Done', 'AbortError'))
+  })
 })
 
 async function readyController(): Promise<{
@@ -436,7 +516,6 @@ function browsePage(
     directory: browseDirectory,
     pageIndex: 0,
     pageCount: 1,
-    entryCount: entries.length,
     omittedCount: 0n,
     entries: Object.freeze([...entries]),
   })
@@ -483,7 +562,6 @@ function directNavigationSnapshot(): ReceiverSnapshot {
     breadcrumbs: Object.freeze([]),
     pageIndex: 0,
     pageCount: 1,
-    entryCount: 0,
     omittedCount: 0n,
     selectedVisibleFiles: 0,
     selectedVisibleBytes: 0n,

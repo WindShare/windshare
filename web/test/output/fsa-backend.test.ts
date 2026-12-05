@@ -571,6 +571,10 @@ describe('FSA result-root layout integration', () => {
     const catalog: CatalogClient = Object.freeze({
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
+      browsePage: async (directoryId: Uint8Array) => {
+        const entry = pages.get(encodeBase64Url(directoryId))!
+        return Object.freeze({ page: entry.page, omittedCount: entry.page.omittedCount })
+      },
     }) as unknown as CatalogClient
     const revisions: RevisionReader = {
       open: async (fileId: Uint8Array) => {

@@ -414,6 +414,10 @@ describe('ZIP writers (portable streaming & OPFS progressive)', () => {
     const catalog = Object.freeze({
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
+      browsePage: async (directoryId: Uint8Array) => {
+        const entry = pages.get(encodeBase64Url(directoryId))!
+        return Object.freeze({ page: entry.page, omittedCount: entry.page.omittedCount })
+      },
     }) as unknown as CatalogClient
 
     const rev = fixedId(70)
@@ -665,6 +669,10 @@ describe('ZIP result-root layout integration', () => {
     const catalog = Object.freeze({
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
+      browsePage: async (directoryId: Uint8Array) => {
+        const entry = pages.get(encodeBase64Url(directoryId))!
+        return Object.freeze({ page: entry.page, omittedCount: entry.page.omittedCount })
+      },
     }) as unknown as CatalogClient
     const revisions: RevisionReader = {
       open: async (fileId: Uint8Array) => {
@@ -894,6 +902,10 @@ describe('ZIP result-root layout integration', () => {
     const catalog = Object.freeze({
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
+      browsePage: async (directoryId: Uint8Array) => {
+        const entry = pages.get(encodeBase64Url(directoryId))!
+        return Object.freeze({ page: entry.page, omittedCount: entry.page.omittedCount })
+      },
     }) as unknown as CatalogClient
 
     const openedRevisions: string[] = []

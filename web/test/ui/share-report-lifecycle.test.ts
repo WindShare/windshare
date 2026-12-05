@@ -82,8 +82,9 @@ function makeJoinedShare(seed: number, report?: ShareReport, onClose?: () => voi
     replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
     rootDirectory: () => root,
     page: async (directory: BrowseDirectory) => ({
-      directory, pageIndex: 0, pageCount: 1, entryCount: 1, omittedCount: 0n, entries: [entry],
+      directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [entry],
     }),
+    prefetchPage: async () => undefined,
     inspectSelection: async () => ({
       kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 1, knownBytes: 16n, complete: true,
     }),

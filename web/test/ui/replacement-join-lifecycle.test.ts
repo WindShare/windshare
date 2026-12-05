@@ -100,7 +100,6 @@ function makeMultiPageShare(seed: number) {
           directory,
           pageIndex,
           pageCount: 2,
-          entryCount: 2,
           omittedCount: 1n,
           entries: Object.freeze([folderEntry, firstFile]),
         })
@@ -109,11 +108,11 @@ function makeMultiPageShare(seed: number) {
         directory,
         pageIndex,
         pageCount: 2,
-        entryCount: 3,
         omittedCount: 2n,
         entries: Object.freeze([nestedFile]),
       })
     },
+    prefetchPage: async () => undefined,
     inspectSelection: async () => {
       inspectCalls += 1
       return Object.freeze({
@@ -170,10 +169,10 @@ function makeSinglePhotoShare(seed: number) {
       directory,
       pageIndex: 0,
       pageCount: 1,
-      entryCount: 1,
       omittedCount: 0n,
       entries: Object.freeze([photoEntry]),
     }),
+    prefetchPage: async () => undefined,
     inspectSelection: async () => Object.freeze({
       kind: 'single-file' as const,
       file: photoEntry,
@@ -241,8 +240,7 @@ describe('ReceiverController replacement join lifecycle', () => {
     expect(joining.rows).toEqual([])
     expect(joining.pageIndex).toBe(0)
     expect(joining.pageCount).toBe(0)
-    expect(joining.entryCount).toBe(0)
-    expect(joining.omittedCount).toBe(0n)
+    expect(joining.omittedCount).toBeNull()
     expect(joining.selectedVisibleFiles).toBe(0)
     expect(joining.selectedVisibleBytes).toBe(0n)
     expect(joining.directoryRetryable).toBe(false)
@@ -403,7 +401,7 @@ describe('ReceiverController replacement join lifecycle', () => {
     expect(cancelled.share).toBeNull()
     expect(cancelled.breadcrumbs).toEqual([])
     expect(cancelled.pageCount).toBe(0)
-    expect(cancelled.omittedCount).toBe(0n)
+    expect(cancelled.omittedCount).toBeNull()
     expect(controller.presentation.task.getSnapshot().hasContent).toBe(false)
     expect(controller.presentation.surface.getSnapshot()).toBe(false)
 

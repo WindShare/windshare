@@ -123,8 +123,9 @@ function makeSingleFileShare(
     replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
     rootDirectory: () => ({ id: new Uint8Array(16).fill(2), idText: 'root-1', path: [], ancestry: ['root-1'] }),
     page: async (directory: BrowseDirectory) => ({
-      directory, pageIndex: 0, pageCount: 1, entryCount: 1, omittedCount: 0n, entries: [file],
+      directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [file],
     }),
+    prefetchPage: async () => undefined,
     inspectSelection: async () => ({
       kind: 'single-file' as const,
       file,

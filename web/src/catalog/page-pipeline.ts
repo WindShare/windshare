@@ -65,6 +65,7 @@ type WorkerOutcome<T> =
 
 export interface BoundedPagePipelineOptions<T> {
   readonly pageCount: number
+  readonly startPageIndex?: number
   readonly slots: CatalogPageSlotPool
   readonly signal: AbortSignal
   readonly fetchPage: (pageIndex: number, signal: AbortSignal) => Promise<T>
@@ -72,19 +73,21 @@ export interface BoundedPagePipelineOptions<T> {
 }
 
 /**
- * Fetches pages 1..pageCount-1 within a bounded sliding window (at most
- * slots.speculativeLimit pages in flight or buffered) and invokes consumePage
- * strictly in ascending pageIndex order. Always aborts and drains launched
- * workers before returning or rejecting so storage cleanup never races late fetches.
+ * Fetches pages startPageIndex..pageCount-1 within a bounded sliding window (at
+ * most slots.speculativeLimit pages in flight or buffered) and invokes
+ * consumePage strictly in ascending pageIndex order. Always aborts and drains
+ * launched workers before returning or rejecting so storage cleanup never races
+ * late fetches.
  */
 export async function runBoundedPagePipeline<T>(
   options: BoundedPagePipelineOptions<T>,
 ): Promise<void> {
   const { pageCount, slots, signal, fetchPage, consumePage } = options
-  if (pageCount <= 1) return
+  const startPageIndex = options.startPageIndex ?? 1
+  if (startPageIndex >= pageCount) return
   signal.throwIfAborted()
 
-  const windowSize = Math.min(slots.speculativeLimit, pageCount - 1)
+  const windowSize = Math.min(slots.speculativeLimit, pageCount - startPageIndex)
   const pipelineAbort = new AbortController()
   const onParentAbort = () => {
     pipelineAbort.abort(signal.reason ?? new DOMException('Catalog load aborted', 'AbortError'))
@@ -92,8 +95,8 @@ export async function runBoundedPagePipeline<T>(
   signal.addEventListener('abort', onParentAbort, { once: true })
   if (signal.aborted) onParentAbort()
 
-  let nextDeliver = 1
-  let nextDispatch = 1
+  let nextDeliver = startPageIndex
+  let nextDispatch = startPageIndex
   let dirInFlight = 0
   let firstFailurePage: number | undefined
   const inFlight = new Map<number, Promise<void>>()

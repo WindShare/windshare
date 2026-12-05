@@ -24,6 +24,7 @@ export interface SignedCatalogPageInput {
   readonly pageCount: number
   readonly previousCommitment: Uint8Array<ArrayBuffer>
   readonly entries: readonly SignedCatalogEntryInput[]
+  readonly omittedCount?: bigint
 }
 
 export interface SealedCatalogPage {
@@ -78,7 +79,7 @@ export function createSignedCatalogFixture(): SignedCatalogFixture {
         [5, BigInt(input.pageCount)],
         [6, input.previousCommitment],
         [7, input.entries.map(catalogEntryRecord)],
-        [8, 0n],
+        [8, input.omittedCount ?? 0n],
       ]), rfc8949EncodeOptions)
       const object = Uint8Array.from(plaintext)
       const commitment = new Uint8Array(await subtle.digest('SHA-256', object))

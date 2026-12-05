@@ -24,8 +24,7 @@ const EMPTY_BROWSE_SNAPSHOT = Object.freeze({
   breadcrumbs: Object.freeze([]),
   pageIndex: 0,
   pageCount: 0,
-  entryCount: 0,
-  omittedCount: 0n,
+  omittedCount: null,
   selectedVisibleFiles: 0,
   selectedVisibleBytes: 0n,
   directoryRetryable: false,
@@ -57,7 +56,6 @@ export interface BrowsePageProjection {
     | 'breadcrumbs'
     | 'pageIndex'
     | 'pageCount'
-    | 'entryCount'
     | 'omittedCount'
     | 'selectedVisibleFiles'
     | 'selectedVisibleBytes'
@@ -98,8 +96,7 @@ export function projectBrowsePage(
       breadcrumbs: breadcrumbsFor(route),
       pageIndex: page.pageIndex,
       pageCount: page.pageCount,
-      entryCount: page.entryCount,
-      omittedCount: page.omittedCount,
+      omittedCount: page.omittedCount ?? null,
       selectedVisibleFiles: selectedFiles,
       selectedVisibleBytes: selectedBytes,
       directoryRetryable: false,

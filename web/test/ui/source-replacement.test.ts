@@ -276,7 +276,6 @@ describe('source replacement admission and transitions', () => {
         pageIndex: 0,
         pageCount: 1,
         entries: [],
-        entryCount: 0,
         omittedCount: 0n,
       }),
     })
@@ -335,7 +334,6 @@ describe('source replacement admission and transitions', () => {
         pageIndex: 0,
         pageCount: 1,
         entries: directory.idText === 'dir-root' ? [docsEntry] : [staleEntry],
-        entryCount: 1,
         omittedCount: 0n,
       }),
     })
@@ -366,7 +364,6 @@ describe('source replacement admission and transitions', () => {
         pageIndex: 0,
         pageCount: 1,
         entries: [],
-        entryCount: 0,
         omittedCount: 0n,
       }),
     })
@@ -432,7 +429,6 @@ describe('source replacement admission and transitions', () => {
           pageIndex: 0,
           pageCount: 1,
           entries: directory.idText === 'dir-root' ? [docsEntry] : [staleEntry],
-          entryCount: 1,
           omittedCount: 0n,
         }
       },
@@ -472,7 +468,6 @@ describe('source replacement admission and transitions', () => {
       pageIndex: 0,
       pageCount: 1,
       entries: [docsEntry],
-      entryCount: 1,
       omittedCount: 0n,
     })
     await vi.waitFor(() => expect(postBlockSettled).toHaveBeenCalledTimes(1))

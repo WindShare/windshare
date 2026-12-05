@@ -1,6 +1,6 @@
 import type { CatalogClient } from '../catalog/client'
 import { CATALOG_PATH_DEPTH, snapshotCatalogPath } from '../catalog/path-policy'
-import type { CatalogEntry, ShareDescriptor } from '../catalog/records'
+import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../catalog/records'
 import type { FrozenSelectionPolicy } from '../catalog/selection'
 import { encodeBase64Url } from '../crypto/bytes'
 import { isRelayAccessDenied } from '../receiver/recovery-failure'
@@ -71,6 +71,7 @@ export const CONSECUTIVE_CAPACITY_FAILURE_LIMIT = 4
 const EMPTY_PATH: readonly string[] = Object.freeze([])
 
 type CommittedDir = Awaited<ReturnType<CatalogClient['loadDirectory']>>
+type ShapeProbeCatalog = Pick<CatalogClient, 'browsePage'>
 
 interface PositiveTarget {
   readonly kind: 'directory' | 'file'
@@ -86,7 +87,7 @@ interface TraversableFrame {
 }
 
 interface ProbeFrame extends TraversableFrame {
-  readonly committed?: CommittedDir
+  readonly firstPage?: CatalogPage
 }
 
 interface ProbeState {
@@ -277,7 +278,7 @@ function shouldTraverseDirectory(
  */
 export async function inspectSelectionShape(
   descriptor: ShareDescriptor,
-  catalog: CatalogClient,
+  catalog: ShapeProbeCatalog,
   selection: FrozenSelectionPolicy,
   signal: AbortSignal,
 ): Promise<SelectionShape> {
@@ -288,15 +289,15 @@ export async function inspectSelectionShape(
     return Object.freeze({ kind: 'empty' })
   }
 
-  const rootCommitted = await catalog.loadDirectory(descriptor.syntheticRoot, { signal })
-  if (rootCommitted.entryCount === 0) {
+  const { page: rootFirstPage } = await catalog.browsePage(descriptor.syntheticRoot, 0, { signal })
+  if (rootFirstPage.pageCount === 1 && rootFirstPage.entries.length === 0) {
     return Object.freeze({ kind: 'empty' })
   }
 
   const rootAncestry = [descriptor.syntheticRootId]
-  // Fast path: sole root file selected.
-  if (rootCommitted.entryCount === 1) {
-    const sole = await readFirstEntry(catalog, rootCommitted, signal)
+  // Fast path: sole root file selected (multi-page roots always contain >= 2 entries).
+  if (rootFirstPage.pageCount === 1 && rootFirstPage.entries.length === 1) {
+    const sole = rootFirstPage.entries[0]
     if (sole?.kind === 'file') {
       if (!selection.selected(sole, rootAncestry)) return Object.freeze({ kind: 'empty' })
       return Object.freeze({
@@ -308,29 +309,16 @@ export async function inspectSelectionShape(
     }
   }
 
-  return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, rootCommitted, signal)
-}
-
-async function readFirstEntry(
-  catalog: CatalogClient,
-  committed: CommittedDir,
-  signal: AbortSignal,
-): Promise<CatalogEntry | undefined> {
-  for (let pageIndex = 0; pageIndex < committed.pageCount; pageIndex++) {
-    signal.throwIfAborted()
-    const page = await catalog.page(committed, pageIndex, signal)
-    if (page.entries.length > 0) return page.entries[0]
-  }
-  return undefined
+  return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, rootFirstPage, signal)
 }
 
 async function probeSelectionSubtree(
   descriptor: ShareDescriptor,
-  catalog: CatalogClient,
+  catalog: ShapeProbeCatalog,
   selection: FrozenSelectionPolicy,
   tracker: SelectionDiscoveryTracker,
   rootSelected: boolean,
-  rootCommitted: CommittedDir,
+  rootFirstPage: CatalogPage,
   signal: AbortSignal,
 ): Promise<SelectionShape> {
   const state: ProbeState = {
@@ -352,7 +340,7 @@ async function probeSelectionSubtree(
     path: EMPTY_PATH,
     ancestry: [descriptor.syntheticRootId],
     selected: rootSelected,
-    committed: rootCommitted,
+    firstPage: rootFirstPage,
   }
   queues.enqueue(rootFrame, tracker.isHintedDirectory(rootFrame.ancestry))
 
@@ -363,7 +351,7 @@ async function probeSelectionSubtree(
     if (next === undefined) break
     // A selected directory enqueued only for a hinted descendant becomes redundant
     // once that hint is satisfied elsewhere; never load its contents.
-    if (next.frame.selected && next.frame.committed === undefined && !next.guided) continue
+    if (next.frame.selected && next.frame.firstPage === undefined && !next.guided) continue
     if (!admitProbeDirectory(next.guided, budget)) {
       state.complete = false
       state.unprobedRoot = mergePathPrefix(state.unprobedRoot, next.frame.path)
@@ -372,9 +360,7 @@ async function probeSelectionSubtree(
       })
       break
     }
-    const committed = await loadProbeDirectory(catalog, next.frame, state, signal)
-    if (committed === undefined) continue
-    await probeDirectoryPages(catalog, selection, tracker, next.frame, committed, visited, queues, state, signal)
+    await probeDirectoryPages(catalog, selection, tracker, next.frame, visited, queues, state, signal)
   }
 
   if (state.selectedFiles === 0 && state.selectedDirectories === 0 && state.firstDirectoryError !== undefined) {
@@ -398,20 +384,27 @@ function admitProbeDirectory(guided: boolean, budget: ProbeBudget): boolean {
   return true
 }
 
-async function loadProbeDirectory(
-  catalog: CatalogClient,
+async function loadProbePage(
+  catalog: ShapeProbeCatalog,
   frame: ProbeFrame,
+  pageIndex: number,
   state: ProbeState,
   signal: AbortSignal,
-): Promise<CommittedDir | undefined> {
-  if (frame.committed !== undefined) return frame.committed
+): Promise<CatalogPage | undefined> {
+  if (pageIndex === 0 && frame.firstPage !== undefined) return frame.firstPage
   try {
-    return await catalog.loadDirectory(frame.id, { signal })
+    return (await catalog.browsePage(frame.id, pageIndex, { signal })).page
   } catch (error) {
     if (signal.aborted || isRelayAccessDenied(error)) throw error
     // Tolerate per-directory failures while probing so one unreadable subtree
     // cannot block healthy selected siblings; TransferJob reports the failure.
     state.firstDirectoryError ??= error
+    if (pageIndex > 0) {
+      state.complete = false
+      if (frame.selected) {
+        state.unprobedRoot = mergePathPrefix(state.unprobedRoot, frame.path)
+      }
+    }
     if (!frame.selected) {
       state.failedUnselectedRoot = mergePathPrefix(state.failedUnselectedRoot, frame.path)
     }
@@ -420,35 +413,47 @@ async function loadProbeDirectory(
 }
 
 async function probeDirectoryPages(
-  catalog: CatalogClient,
+  catalog: ShapeProbeCatalog,
   selection: FrozenSelectionPolicy,
   tracker: SelectionDiscoveryTracker,
   dir: ProbeFrame,
-  committed: CommittedDir,
   visited: Set<string>,
   queues: DiscoveryQueues<ProbeFrame>,
   state: ProbeState,
   signal: AbortSignal,
 ): Promise<void> {
-  for (let pageIndex = 0; pageIndex < committed.pageCount; pageIndex++) {
+  let pageCount = 1
+  for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
     signal.throwIfAborted()
-    const page = await catalog.page(committed, pageIndex, signal)
+    const page = await loadProbePage(catalog, dir, pageIndex, state, signal)
+    if (page === undefined) return
+    pageCount = page.pageCount
     for (const entry of page.entries) {
       recordProbedEntry(selection, tracker, dir, entry, visited, queues, state)
     }
     if (!dir.selected && !tracker.hasRemainingTargets) return
-    if (
-      pageIndex + 1 < committed.pageCount &&
-      dir.selected &&
-      !tracker.hasRemainingTargets &&
-      state.selectedDirectories > 0 &&
-      state.commonRoot !== undefined &&
-      isSegmentPrefix(state.commonRoot, dir.path)
-    ) {
+    if (canSettleMultiPageTreeProbe(dir, pageIndex, pageCount, tracker, state)) {
       state.complete = false
       return
     }
   }
+}
+
+function canSettleMultiPageTreeProbe(
+  dir: ProbeFrame,
+  pageIndex: number,
+  pageCount: number,
+  tracker: SelectionDiscoveryTracker,
+  state: ProbeState,
+): boolean {
+  return (
+    pageIndex + 1 < pageCount &&
+    dir.selected &&
+    !tracker.hasRemainingTargets &&
+    (state.selectedDirectories > 0 || state.selectedFiles > 1) &&
+    state.commonRoot !== undefined &&
+    isSegmentPrefix(state.commonRoot, dir.path)
+  )
 }
 
 function recordProbedEntry(

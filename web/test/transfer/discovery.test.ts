@@ -149,6 +149,17 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
       if (page === undefined) throw new Error(`Missing page ${pageIndex} for ${committed.directoryIdText}`)
       return page
     },
+    browsePage: async (directoryId: Uint8Array, pageIndex: number) => {
+      const idText = encodeBase64Url(directoryId)
+      if (pageIndex === 0) loadedDirectories.push(idText)
+      loadedPages.push(`${idText}#${pageIndex}`)
+      const record = directories.get(idText)
+      if (record === undefined) throw new Error(`Missing test directory ${idText}`)
+      if (record.failLoad) throw new Error(`Directory ${idText} should not have been loaded`)
+      const page = record.pages[pageIndex]
+      if (page === undefined) throw new Error(`Missing page ${pageIndex} for ${idText}`)
+      return Object.freeze({ page, omittedCount: page.terminal ? page.omittedCount : undefined })
+    },
   }) as unknown as CatalogClient
 
   return {
@@ -463,6 +474,12 @@ function treeWithFirstDirectoryFailure(failureForFirst: Error) {
       return tree.catalog.loadDirectory(directoryId)
     },
     page: (committed: CommittedDirectory, pageIndex: number) => tree.catalog.page(committed, pageIndex),
+    browsePage: async (directoryId: Uint8Array, pageIndex: number) => {
+      const idText = encodeBase64Url(directoryId)
+      if (pageIndex === 0) loaded.push(idText)
+      if (idText === firstIdText) throw failureForFirst
+      return tree.catalog.browsePage(directoryId, pageIndex)
+    },
   }) as unknown as CatalogClient
   return { tree, catalog, loaded, firstIdText }
 }
@@ -650,6 +667,63 @@ describe('folder offer probing and directory failure tolerance', () => {
     })
     expect(tree.loadedDirectories).toEqual([tree.rootIdText])
     expect(tree.loadedPages).toEqual([`${tree.rootIdText}#0`])
+  })
+
+  it('settles a multi-page all-files root as a tree from page 0 without fetching later pages', async () => {
+    const tree = makeCatalogTree([
+      [
+        { kind: 'file', seed: 113, name: 'a.jpg', size: 100n },
+        { kind: 'file', seed: 114, name: 'b.jpg', size: 200n },
+      ],
+      [
+        { kind: 'file', seed: 115, name: 'c.jpg', size: 300n },
+      ],
+    ])
+
+    const shape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      new SelectionPolicy(true).snapshot(),
+      new AbortController().signal,
+    )
+    expect(shape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 2,
+      knownBytes: 300n,
+      complete: false,
+    })
+    expect(tree.loadedPages).toEqual([`${tree.rootIdText}#0`])
+  })
+
+  it('continues past page 0 when a multi-page root only has one selected file so far', async () => {
+    const tree = makeCatalogTree([
+      [
+        { kind: 'file', seed: 116, name: 'keep.jpg', size: 100n },
+        { kind: 'file', seed: 117, name: 'skip-a.jpg', size: 200n },
+      ],
+      [
+        { kind: 'file', seed: 118, name: 'skip-b.jpg', size: 300n },
+      ],
+    ])
+    const policy = new SelectionPolicy(true)
+    policy.set(tree.entry(117), [tree.rootIdText], false)
+    policy.set(tree.entry(118), [tree.rootIdText], false)
+
+    const shape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      policy.snapshot(),
+      new AbortController().signal,
+    )
+    expect(shape).toEqual({
+      kind: 'single-file',
+      file: tree.entry(116),
+      sourcePath: ['keep.jpg'],
+      exactBytes: 100n,
+    })
+    expect(tree.loadedPages).toEqual([`${tree.rootIdText}#0`, `${tree.rootIdText}#1`])
   })
 })
 

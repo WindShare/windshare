@@ -75,11 +75,12 @@ export class FakeJoined {
       directory,
       pageIndex: 0,
       pageCount: 1,
-      entryCount: 1,
       omittedCount: 0n,
       entries: [this.entry],
     }
   }
+
+  async prefetchPage(): Promise<void> {}
 
   subscribeCatalogScanProgress(listener: CatalogScanProgressListener): () => void {
     this.#scanProgress = listener
