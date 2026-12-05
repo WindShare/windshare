@@ -115,7 +115,8 @@ impl Desktop {
                 .min_h_0()
                 .overflow_y_scroll()
                 .px(px(table::LIST_INSET))
-                .pb(px(8.))
+                .py(px(8.))
+                .gap(px(table::ROW_GAP))
                 .when(scope.inline_loading.is_some(), |el| el.opacity(0.6))
                 .children(session.entries.iter().enumerate().map(|(index, entry)| {
                     self.explorer_entry_row(theme, scope, index, entry, window, cx)
@@ -138,7 +139,7 @@ impl Desktop {
         entry: &ReceiveEntry,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let session = scope.session;
         let state = self.receive_ui.entry_selection_state(entry, scope.ancestry);
         let display_name = Language::safe_display_name(&entry.name);
@@ -165,6 +166,7 @@ impl Desktop {
         let name =
             Self::explorer_entry_name(theme, session, index, entry, display_name, window, cx);
         let name_cell = row()
+            .h_full()
             .gap(px(table::NAME_GAP))
             .child(name)
             .when_some(badge, |el, badge| {
@@ -179,22 +181,27 @@ impl Desktop {
                 el.child(div().flex_1())
                     .child(theme.badge(language(cx).text(label), tone))
             });
-        let size = entry
-            .size
-            .map_or_else(|| "—".to_owned(), Language::format_bytes);
+        let selected = state != EntrySelectionState::Unselected;
+        let selected_surface = table::SELECTION_TONE.surface(theme);
+        let size = div().when_some(entry.size, |el, bytes| {
+            el.child(theme.caption(Language::format_bytes(bytes)))
+        });
         table::columns(
             check,
             name_cell,
-            theme
-                .label(size, table::META_SIZE)
-                .text_color(theme.muted_text()),
+            size,
             Self::explorer_entry_trailing_action(session, index, entry, badge, cx),
         )
+        .id(("rx-row", index))
         .h(px(table::ROW_HEIGHT))
-        .border_b_1()
-        .border_color(theme.border().opacity(0.55))
-        .when(state != EntrySelectionState::Unselected, |el| {
-            el.bg(table::SELECTION_TONE.surface(theme))
+        .rounded(px(10.))
+        .when(selected, |el| el.bg(selected_surface))
+        .hover_tracked(window, |el| {
+            el.bg(if selected {
+                selected_surface
+            } else {
+                theme.inset()
+            })
         })
     }
 
@@ -227,24 +234,20 @@ impl Desktop {
         row()
             .id(("rx-name", index))
             .min_w_0()
-            .h(px(36.))
-            .rounded(px(4.))
+            .h_full()
+            .rounded(px(6.))
             .gap(px(table::NAME_GAP))
-            .text_size(px(14.))
+            .text_size(px(table::FILENAME_SIZE))
             .font_weight(if is_dir {
                 FontWeight::MEDIUM
             } else {
                 FontWeight::NORMAL
             })
-            .text_color(if action.is_some() {
-                theme.accent_text()
-            } else {
-                theme.text()
-            })
+            .text_color(theme.text())
             .child(theme.icon_tile(symbol, tone, table::ICON_TILE_SIZE))
             .child(div().min_w_0().truncate().child(display_name))
             .when(is_dir, |el| {
-                el.child(icon(Icon::Chevron, 12.).text_color(theme.muted_text()))
+                el.child(icon(Icon::Chevron, 14.).text_color(theme.muted_text()))
             })
             .when_some(tooltip, |el, hint| el.tooltip(text_tooltip(hint)))
             .when_some(action, |el, action| {
@@ -254,7 +257,9 @@ impl Desktop {
                     .focusable()
                     .tab_index(0)
                     .cursor_pointer()
-                    .hover_tracked(window, |style| style.underline().text_color(theme.text()))
+                    .hover_tracked(window, |style| {
+                        style.underline().text_color(theme.accent_text())
+                    })
                     .focus_visible(|style| style.underline().bg(theme.inset()))
                     .on_click(cx.listener(move |this, _, window, cx| match &action {
                         OpenEntry::Directory { id, name } => this.browse_native_directory(

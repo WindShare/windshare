@@ -120,8 +120,10 @@ impl Desktop {
                     .flex_shrink_0()
                     .px(px(table::GUTTER))
                     .pt(px(18.))
-                    .pb(px(10.))
+                    .pb(px(12.))
                     .gap(px(10.))
+                    .border_b_1()
+                    .border_color(theme.border())
                     .child(Self::native_session_topbar(theme, session, Some(title), cx))
                     .when(session.breadcrumbs.len() > 1, |col| {
                         col.child(Self::explorer_breadcrumbs(theme, session, cx))
@@ -237,58 +239,29 @@ impl Desktop {
             _ => session.content_path.map(content_path_text),
         };
 
-        let metadata = row()
-            .flex_wrap()
-            .gap(px(7.))
-            .child(theme.badge(locale.text(status_text), status_tone))
-            .when(directory && !session.entries.is_empty(), |el| {
-                let count = locale.directory_item_count(
-                    session.entries.len(),
-                    session.page_index > 0 || session.has_more,
-                );
-                el.child(
-                    theme
-                        .label("·", table::META_SIZE)
-                        .text_color(theme.muted_text()),
-                )
-                .child(
-                    theme
-                        .label(count, table::META_SIZE)
-                        .text_color(theme.muted_text()),
-                )
-            })
-            .when_some(policy_or_route, |el, (label, tone)| {
-                el.child(
-                    theme
-                        .label("·", table::META_SIZE)
-                        .text_color(theme.muted_text()),
-                )
-                .child(
-                    theme
-                        .label(locale.text(label), table::META_SIZE)
-                        .text_color(tone.text(theme)),
-                )
-            });
         row()
             .justify_between()
             .gap(px(12.))
             .child(
-                column()
+                row()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(3.))
+                    .gap(px(10.))
                     .when_some(title, |el, heading| {
                         let long = display_width_columns(&heading) > LONG_TITLE_TOOLTIP_COLUMNS;
                         el.child(
                             theme
-                                .heading(heading.clone(), 23.)
+                                .heading(heading.clone(), 20.)
                                 .id("rx-session-title")
                                 .min_w_0()
                                 .truncate()
                                 .when(long, |node| node.tooltip(text_tooltip(heading))),
                         )
                     })
-                    .child(metadata),
+                    .child(theme.badge(locale.text(status_text), status_tone))
+                    .when_some(policy_or_route, |el, (label, tone)| {
+                        el.child(theme.badge(locale.text(label), tone))
+                    }),
             )
             .child(
                 row()
@@ -523,7 +496,7 @@ impl Desktop {
             .flex_wrap()
             .gap(px(12.))
             .px(px(table::GUTTER))
-            .py(px(12.))
+            .py(px(14.))
             .border_t_1()
             .border_color(theme.border())
             .bg(theme.surface())
@@ -552,7 +525,8 @@ impl Desktop {
                         Button::new("receive-primary-action", primary_label)
                             .icon(primary_icon)
                             .style(primary_style)
-                            .toolbar()
+                            .large()
+                            .max_width(gpui::relative(1.))
                             .disabled(!can_download)
                             .focus_handle(&self.primary_focus)
                             .on_press(cx.listener(move |this, (), _, cx| {
@@ -567,24 +541,22 @@ impl Desktop {
             )
     }
 
-    pub(super) fn save_folder_picker(id: &'static str, cx: &Context<Self>) -> Div {
+    pub(super) fn save_folder_picker(id: &'static str, cx: &Context<Self>) -> Button {
         const MAX_PICKER_WIDTH: f32 = 240.;
         let locale = language(cx);
         let settings = cx.global::<DownloadDirectorySettings>();
         let folder = settings.display_name();
         let tooltip = locale.save_folder_tooltip(&settings.display_path());
-        row().min_w_0().max_w(px(MAX_PICKER_WIDTH)).child(
-            Self::button(
-                id,
-                locale.save_to_folder(&folder),
-                Icon::Folder,
-                ButtonStyle::Quiet,
-                Action::ChooseSaveDirectory,
-                cx,
-            )
-            .toolbar()
-            .trailing_icon(Icon::ChevronDown)
-            .tooltip(tooltip),
+        Self::button(
+            id,
+            locale.save_to_folder(&folder),
+            Icon::Folder,
+            ButtonStyle::Secondary,
+            Action::ChooseSaveDirectory,
+            cx,
         )
+        .max_width(px(MAX_PICKER_WIDTH))
+        .trailing_icon(Icon::ChevronDown)
+        .tooltip(tooltip)
     }
 }

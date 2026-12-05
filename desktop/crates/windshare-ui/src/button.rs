@@ -1,13 +1,12 @@
 use crate::{Icon, StatefulHover, Theme, Tone, icon, typography::ControlText};
 use gpui::{
-    AnyElement, App, AppContext, ElementId, FocusHandle, Pixels, Role, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, App, AppContext, DefiniteLength, ElementId, FocusHandle, Pixels, Role,
+    SharedString, Window, div, prelude::*, px,
 };
 use std::rc::Rc;
 
 pub const LARGE_BUTTON_HEIGHT: f32 = 54.;
 const REGULAR_BUTTON_HEIGHT: f32 = 44.;
-const TOOLBAR_BUTTON_HEIGHT: f32 = 38.;
 pub const COMPACT_BUTTON_HEIGHT: f32 = 36.;
 const QUIET_HOVER_OPACITY: f32 = 0.08;
 
@@ -21,7 +20,6 @@ enum ButtonAlignment {
 #[derive(Clone, Copy)]
 enum ButtonSize {
     Small,
-    Toolbar,
     Regular,
     Large,
 }
@@ -143,6 +141,7 @@ pub struct Button {
     tooltip: Option<SharedString>,
     focus: Option<FocusHandle>,
     min_width: Option<Pixels>,
+    max_width: Option<DefiniteLength>,
 }
 
 impl Button {
@@ -161,6 +160,7 @@ impl Button {
             tooltip: None,
             focus: None,
             min_width: None,
+            max_width: None,
         }
     }
     pub fn icon(mut self, icon: Icon) -> Self {
@@ -191,16 +191,16 @@ impl Button {
         self.min_width = Some(width);
         self
     }
+    pub fn max_width(mut self, width: impl Into<DefiniteLength>) -> Self {
+        self.max_width = Some(width.into());
+        self
+    }
     pub fn focus_handle(mut self, handle: &FocusHandle) -> Self {
         self.focus = Some(handle.clone());
         self
     }
     pub const fn large(mut self) -> Self {
         self.size = ButtonSize::Large;
-        self
-    }
-    pub const fn toolbar(mut self) -> Self {
-        self.size = ButtonSize::Toolbar;
         self
     }
     pub const fn compact(mut self) -> Self {
@@ -227,12 +227,6 @@ impl RenderOnce for Button {
         let colors = self.style.colors(theme);
         let handler = self.handler;
         let empty = self.label.is_empty();
-        let toolbar = matches!(self.size, ButtonSize::Toolbar);
-        let padding = match (empty, toolbar, self.style) {
-            (true, _, _) => 9.,
-            (false, true, ButtonStyle::Quiet) => 3.,
-            _ => 16.,
-        };
         let accessible_label = if empty {
             self.tooltip.clone().unwrap_or_else(|| {
                 match &self.leading {
@@ -254,26 +248,25 @@ impl RenderOnce for Button {
             .gap(px(8.))
             .h(px(match self.size {
                 ButtonSize::Small => COMPACT_BUTTON_HEIGHT,
-                ButtonSize::Toolbar => TOOLBAR_BUTTON_HEIGHT,
                 ButtonSize::Regular => REGULAR_BUTTON_HEIGHT,
                 ButtonSize::Large => LARGE_BUTTON_HEIGHT,
             }))
+            .when_some(self.max_width, |el, width| el.min_w_0().max_w(width))
             .when_some(self.min_width, gpui::Styled::min_w)
             .when(self.full_width, gpui::Styled::w_full)
             .when(matches!(self.alignment, ButtonAlignment::Start), |el| {
                 el.justify_start()
             })
-            .px(px(padding))
-            .when(toolbar, |el| el.max_w_full().min_w_0())
+            .px(px(if empty { 9. } else { 16. }))
             .flex_shrink_0()
-            .rounded(px(if toolbar { 8. } else { 10. }))
+            .rounded(px(10.))
             .border_1()
             .border_color(colors.border)
             .bg(colors.background)
             .text_color(colors.foreground)
             .map(|element| {
                 match self.size {
-                    ButtonSize::Small | ButtonSize::Toolbar => ControlText::Compact,
+                    ButtonSize::Small => ControlText::Compact,
                     ButtonSize::Regular => ControlText::Regular,
                     ButtonSize::Large => ControlText::Large,
                 }
@@ -317,14 +310,14 @@ impl RenderOnce for Button {
                 ButtonLeading::Element(element) => el.child(element),
             })
             .when(!empty, |el| {
-                if toolbar {
+                if self.max_width.is_some() {
                     el.child(div().min_w_0().truncate().child(self.label))
                 } else {
                     el.child(self.label)
                 }
             })
             .when_some(self.trailing, |el, symbol| {
-                el.child(icon(symbol, 12.).text_color(colors.foreground))
+                el.child(icon(symbol, 14.).text_color(colors.foreground))
             })
     }
 }

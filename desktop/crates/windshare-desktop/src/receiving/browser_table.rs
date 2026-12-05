@@ -8,17 +8,18 @@ use gpui::{
 };
 use windshare_ui::{Icon, StatefulHover, Theme, Tone, icon, row};
 
-pub(super) const GUTTER: f32 = 24.;
-pub(super) const ICON_TILE_SIZE: f32 = 32.;
+pub(super) const GUTTER: f32 = 22.;
+pub(super) const ICON_TILE_SIZE: f32 = 34.;
 pub(super) const SELECTION_TONE: Tone = Tone::Lavender;
-pub(super) const NAME_GAP: f32 = 10.;
-pub(super) const ROW_HEIGHT: f32 = 44.;
-pub(super) const META_SIZE: f32 = 13.;
-const CHECK_SIZE: f32 = 16.;
-const CHECK_COLUMN: f32 = 36.;
-const SIZE_COLUMN: f32 = 80.;
+pub(super) const NAME_GAP: f32 = 12.;
+pub(super) const FILENAME_SIZE: f32 = 15.;
+pub(super) const ROW_HEIGHT: f32 = 48.;
+pub(super) const ROW_GAP: f32 = 2.;
+const CHECK_SIZE: f32 = 20.;
+const CHECK_COLUMN: f32 = 40.;
+const SIZE_COLUMN: f32 = 88.;
 const ACTION_COLUMN: f32 = 40.;
-const HEADER_HEIGHT: f32 = 36.;
+const HEADER_HEIGHT: f32 = 40.;
 // Align the visible check with the title and footer while giving it a larger hit target.
 pub(super) const LIST_INSET: f32 = GUTTER - (CHECK_COLUMN - CHECK_SIZE) / 2.;
 
@@ -58,7 +59,7 @@ pub(super) fn selection_control(
     let mark = row()
         .justify_center()
         .size(px(CHECK_SIZE))
-        .rounded(px(4.))
+        .rounded(px(6.))
         .border_1()
         .border_color(if active {
             accent
@@ -67,10 +68,16 @@ pub(super) fn selection_control(
         })
         .bg(if active { accent } else { surface })
         .when(state == EntrySelectionState::Selected, |el| {
-            el.child(icon(Icon::Check, 12.).text_color(surface))
+            el.child(icon(Icon::Check, 14.).text_color(surface))
         })
         .when(state == EntrySelectionState::Mixed, |el| {
-            el.child(div().w(px(8.)).h(px(2.)).rounded_full().bg(surface))
+            el.child(
+                div()
+                    .w(px(CHECK_SIZE / 2.))
+                    .h(px(2.))
+                    .rounded_full()
+                    .bg(surface),
+            )
         });
 
     row()
@@ -128,46 +135,41 @@ impl Desktop {
             }),
         );
         let summary = scope.selection_summary;
-        let detail = scope
-            .inline_loading
-            .map(|loading| locale.browse_loading_label(loading))
-            .or_else(|| {
-                (!summary.is_empty()).then(|| {
-                    locale.selection_summary(
-                        summary.folders,
-                        summary.files,
-                        summary.excluded,
-                        summary.selected_file_bytes,
-                    )
-                })
-            });
+        let (detail, color) = match (scope.inline_loading, summary.is_empty()) {
+            (Some(loading), _) => (
+                locale.browse_loading_label(loading),
+                SELECTION_TONE.text(theme),
+            ),
+            (None, true) => (
+                locale.directory_item_count(
+                    session.entries.len(),
+                    session.page_index > 0 || session.has_more,
+                ),
+                theme.muted_text(),
+            ),
+            (None, false) => (
+                locale.selection_summary(
+                    summary.folders,
+                    summary.files,
+                    summary.excluded,
+                    summary.selected_file_bytes,
+                ),
+                SELECTION_TONE.text(theme),
+            ),
+        };
         let name = row()
-            .pl(px(ICON_TILE_SIZE + NAME_GAP))
-            .gap(px(NAME_GAP))
-            .child(
-                theme
-                    .label(locale.text(Text::ColumnName), META_SIZE)
-                    .text_color(theme.muted_text())
-                    .flex_shrink_0(),
-            )
-            .when_some(detail, |el, detail| {
-                el.child(
-                    theme
-                        .label(detail, META_SIZE)
-                        .text_color(SELECTION_TONE.text(theme))
-                        .truncate(),
-                )
-            });
+            .gap(px(10.))
+            .child(theme.caption(locale.text(Text::ColumnName)).flex_shrink_0())
+            .child(theme.caption(detail).text_color(color).min_w_0().truncate());
         columns(
             check,
             name,
-            theme
-                .label(locale.text(Text::ColumnSize), META_SIZE)
-                .text_color(theme.muted_text()),
+            theme.caption(locale.text(Text::ColumnSize)),
             div(),
         )
-        .mx(px(LIST_INSET))
+        .px(px(LIST_INSET))
         .h(px(HEADER_HEIGHT))
+        .bg(theme.inset().opacity(0.45))
         .border_b_1()
         .border_color(theme.border())
     }

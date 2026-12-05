@@ -115,7 +115,7 @@ impl Desktop {
                                 .card()
                                 .flex_1()
                                 .min_h_0()
-                                .rounded(px(14.))
+                                .rounded(px(22.))
                                 .overflow_hidden()
                                 .child(
                                     self.native_explorer_view(theme, model, session, window, cx),
