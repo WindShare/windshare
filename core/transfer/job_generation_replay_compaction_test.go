@@ -460,20 +460,30 @@ func TestJoinValidatedChildPathMatchesAppendOutputPath(t *testing.T) {
 	}
 }
 
-type roleRecordingCatalog struct {
-	inner CatalogReader
-	opens *atomic.Int32
+type modeRecordingCatalog struct {
+	inner           CatalogReader
+	continuousOpens atomic.Int32
+	onDemandOpens   atomic.Int32
+	invalidOpens    atomic.Int32
 }
 
-func (c roleRecordingCatalog) OpenDirectoryPages(
+func (c *modeRecordingCatalog) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+	mode catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
-	c.opens.Add(1)
-	return c.inner.OpenDirectoryPages(ctx, directory)
+	switch mode {
+	case catalog.PageReadContinuous:
+		c.continuousOpens.Add(1)
+	case catalog.PageReadOnDemand:
+		c.onDemandOpens.Add(1)
+	default:
+		c.invalidOpens.Add(1)
+	}
+	return c.inner.OpenDirectoryPages(ctx, directory, mode)
 }
 
-func TestTransferJobUsesCatalogScanForDiscoveryAndPullCatalogForStreamingReplay(t *testing.T) {
+func TestTransferJobUsesContinuousModeForDiscoveryAndOnDemandForStreamingReplay(t *testing.T) {
 	share := transferID[catalog.ShareInstance](0xe4)
 	root := transferID[catalog.DirectoryID](0xe5)
 	sub := transferID[catalog.DirectoryID](0xe6)
@@ -493,7 +503,7 @@ func TestTransferJobUsesCatalogScanForDiscoveryAndPullCatalogForStreamingReplay(
 		},
 		loads: make(map[catalog.DirectoryID]int),
 	}
-	var scanOpens, pullOpens atomic.Int32
+	recorded := &modeRecordingCatalog{inner: base}
 	revisions := &jobRevisionClient{
 		opened: map[catalog.FileID]OpenedRevision{
 			rootFile: mustTestRevision(t, share, rootFile, 1, 1),
@@ -508,8 +518,7 @@ func TestTransferJobUsesCatalogScanForDiscoveryAndPullCatalogForStreamingReplay(
 		SyntheticRoot:             root,
 		Rules:                     rules,
 		MultiPageReplayCacheBytes: &zeroBudget,
-		Catalog:                   roleRecordingCatalog{inner: base, opens: &pullOpens},
-		CatalogScan:               roleRecordingCatalog{inner: base, opens: &scanOpens},
+		Catalog:                   recorded,
 		Revisions:                 revisions,
 		Blocks:                    scriptedRangeReader{},
 		Materializer:              newJobOutput(share),
@@ -522,9 +531,10 @@ func TestTransferJobUsesCatalogScanForDiscoveryAndPullCatalogForStreamingReplay(
 	if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 2 {
 		t.Fatalf("result = %+v, want success with 2 files", result)
 	}
-	// Discovery walks root + sub through CatalogScan (2 opens); uncached Phase 1 & 2
-	// replay of root use pull-on-demand Catalog (2 opens).
-	if scanOpens.Load() != 2 || pullOpens.Load() != 2 {
-		t.Fatalf("scanOpens=%d pullOpens=%d, want 2 and 2", scanOpens.Load(), pullOpens.Load())
+	// Discovery walks root + sub in PageReadContinuous mode (2 opens); uncached
+	// Phase 1 & 2 replay of root open in PageReadOnDemand mode (2 opens).
+	if recorded.continuousOpens.Load() != 2 || recorded.onDemandOpens.Load() != 2 || recorded.invalidOpens.Load() != 0 {
+		t.Fatalf("continuous=%d onDemand=%d invalid=%d, want 2, 2, 0",
+			recorded.continuousOpens.Load(), recorded.onDemandOpens.Load(), recorded.invalidOpens.Load())
 	}
 }

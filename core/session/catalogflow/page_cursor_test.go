@@ -38,7 +38,7 @@ func TestPageCursorStreamsOneGenerationToItsTerminalPage(t *testing.T) {
 	}
 	t.Cleanup(client.Close)
 
-	cursor, err := client.OpenDirectoryPages(context.Background(), directory)
+	cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,13 +87,16 @@ func TestPageCursorRejectsInvalidAdmissionAndState(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := client.OpenDirectoryPages(cancelled, directory); !errors.Is(err, context.Canceled) {
+	if _, err := client.OpenDirectoryPages(cancelled, directory, catalog.PageReadOnDemand); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled open = %v", err)
 	}
-	if _, err := client.OpenDirectoryPages(context.Background(), catalog.DirectoryID{}); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadMode(99)); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("invalid-mode open = %v", err)
+	}
+	if _, err := client.OpenDirectoryPages(context.Background(), catalog.DirectoryID{}, catalog.PageReadOnDemand); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("zero-directory open = %v", err)
 	}
-	cursor, err := client.OpenDirectoryPages(context.Background(), directory)
+	cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +104,7 @@ func TestPageCursorRejectsInvalidAdmissionAndState(t *testing.T) {
 		t.Fatalf("cancelled next = %v", err)
 	}
 	client.Stop()
-	if _, err := client.OpenDirectoryPages(context.Background(), directory); !errors.Is(err, ErrClientClosed) {
+	if _, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand); !errors.Is(err, ErrClientClosed) {
 		t.Fatalf("open after stop = %v", err)
 	}
 	if _, _, err := cursor.Next(context.Background()); !errors.Is(err, ErrClientClosed) {
@@ -129,7 +132,7 @@ func TestPageCursorCloseCancelsItsFetchAndRejectsConcurrentNext(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Close)
-	cursor, err := client.OpenDirectoryPages(context.Background(), directory)
+	cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +182,7 @@ func TestPageCursorRejectsMutatedIdentityAndSuccessfulFetchAfterClose(t *testing
 	if _, _, err := mutated.Next(context.Background()); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("mutated cursor identity = %v", err)
 	}
-	opened, err := client.OpenDirectoryPages(context.Background(), directory)
+	opened, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,8 +223,8 @@ func TestPageCursorSharesTheClientConcurrencyBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, _ := client.OpenDirectoryPages(context.Background(), firstDirectory)
-	second, _ := client.OpenDirectoryPages(context.Background(), secondDirectory)
+	first, _ := client.OpenDirectoryPages(context.Background(), firstDirectory, catalog.PageReadOnDemand)
+	second, _ := client.OpenDirectoryPages(context.Background(), secondDirectory, catalog.PageReadOnDemand)
 	done := make(chan error, 1)
 	go func() {
 		_, _, nextErr := first.Next(context.Background())
@@ -257,7 +260,7 @@ func TestPageCursorEnforcesPageAndObjectBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cursor, _ := client.OpenDirectoryPages(context.Background(), directory)
+	cursor, _ := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
 	if _, present, err := cursor.Next(context.Background()); err != nil || !present {
 		t.Fatalf("first page = present %v, err %v", present, err)
 	}
@@ -282,7 +285,7 @@ func TestPageCursorEnforcesPageAndObjectBoundaries(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(limited.Close)
-			pageCursor, _ := limited.OpenDirectoryPages(context.Background(), directory)
+			pageCursor, _ := limited.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
 			if _, _, err := pageCursor.Next(context.Background()); !errors.Is(err, ErrClientBudget) {
 				t.Fatalf("object budget = %v", err)
 			}
@@ -358,7 +361,7 @@ func TestPageCursorPropagatesTransportVerificationIdentityAndDirectoryFailures(t
 				t.Fatal(err)
 			}
 			t.Cleanup(client.Close)
-			cursor, err := client.OpenDirectoryPages(context.Background(), directory)
+			cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -403,7 +406,7 @@ func TestPageCursorRejectsBrokenPageChainsWithoutAdvancing(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Close)
-	cursor, _ := client.OpenDirectoryPages(context.Background(), directory)
+	cursor, _ := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
 	if _, _, err := cursor.Next(context.Background()); err != nil {
 		t.Fatal(err)
 	}

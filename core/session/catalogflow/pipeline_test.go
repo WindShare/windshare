@@ -692,7 +692,7 @@ func TestPausedPipelinedCursorsDoNotExhaustClientConcurrencyBudget(t *testing.T)
 	if peakSpec.Load() != 3 {
 		t.Fatalf("paused cursors exceeded speculative pool cap: peak=%d, want 3", peakSpec.Load())
 	}
-	browseCursor, err := client.OpenDirectoryPages(context.Background(), browseDir)
+	browseCursor, err := client.OpenDirectoryPages(context.Background(), browseDir, catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatalf("open browse cursor: %v", err)
 	}

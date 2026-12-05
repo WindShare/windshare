@@ -715,7 +715,7 @@ func TestIncrementalDirectoryDiscoveryRetainedPageAdoption(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cursor, err := source.OpenDirectoryPages(context.Background(), root)
+			cursor, err := source.OpenDirectoryPages(context.Background(), root, catalog.PageReadContinuous)
 			if err != nil {
 				t.Fatal(err)
 			}

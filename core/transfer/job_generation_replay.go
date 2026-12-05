@@ -113,7 +113,7 @@ func (discovery *incrementalDirectoryDiscovery) replayGenerationPhase(
 	if len(discovery.retainedPages) != 0 {
 		return discovery.replayRetainedPages(ctx, admission, materialization, phase)
 	}
-	cursor, rawOpenErr := discovery.run.job.catalog.OpenDirectoryPages(ctx, discovery.request.directory)
+	cursor, rawOpenErr := discovery.run.job.catalog.OpenDirectoryPages(ctx, discovery.request.directory, catalog.PageReadOnDemand)
 	err := normalizeCatalogBoundary(ctx, rawOpenErr)
 	if err != nil {
 		return false, discovery.handleReplayFailure(ctx, err)

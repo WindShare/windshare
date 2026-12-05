@@ -39,6 +39,18 @@ func PagePipeliningThrough(lastPageIndex uint32) PagePipelining {
 	return PagePipelining{mode: pagePipelineThrough, lastPageIndex: lastPageIndex}
 }
 
+// PagePipeliningForMode maps a consumer PageReadMode onto its page pipelining policy.
+func PagePipeliningForMode(mode catalog.PageReadMode) (PagePipelining, error) {
+	switch mode {
+	case catalog.PageReadOnDemand:
+		return PagePipeliningDisabled(), nil
+	case catalog.PageReadContinuous:
+		return PagePipeliningFull(), nil
+	default:
+		return PagePipelining{}, ErrInvalidRequest
+	}
+}
+
 func (p PagePipelining) maxIndex(pageCount, clientMaxPages uint32) (uint32, bool) {
 	if pageCount <= 1 || clientMaxPages <= 1 {
 		return 0, false

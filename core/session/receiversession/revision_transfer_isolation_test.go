@@ -22,6 +22,7 @@ type revisionTransferCatalog struct{ snapshot catalog.DirectorySnapshot }
 func (source revisionTransferCatalog) OpenDirectoryPages(
 	context.Context,
 	catalog.DirectoryID,
+	catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	return &revisionTransferCursor{snapshot: source.snapshot}, nil
 }

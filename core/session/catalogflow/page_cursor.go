@@ -11,15 +11,24 @@ import (
 
 var ErrPageCursorState = errors.New("catalog page cursor state is invalid")
 
-// OpenDirectoryPages creates a forward-only generation cursor that fetches
-// each page strictly on demand. Unlike LoadDirectory, it verifies and releases
-// each sender object before requesting the next page, so a protocol-wide
-// directory never becomes one Go allocation.
+// OpenDirectoryPages creates a forward-only generation cursor configured for mode.
+// PageReadOnDemand fetches each page strictly on demand; PageReadContinuous
+// enables bounded lookahead pipelining once page 0 reveals the generation and
+// page count. Unlike LoadDirectory, pages are verified and released incrementally
+// so a protocol-wide directory never becomes one Go allocation.
 func (c *Client) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+	mode catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
-	return c.OpenDirectoryPagesWithPipeline(ctx, directory, PagePipeliningDisabled())
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pipelining, err := PagePipeliningForMode(mode)
+	if err != nil {
+		return nil, err
+	}
+	return c.OpenDirectoryPagesWithPipeline(ctx, directory, pipelining)
 }
 
 // OpenDirectoryPagesWithPipeline creates a forward-only generation cursor with

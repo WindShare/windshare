@@ -46,9 +46,8 @@ func (runtime *Runtime) NewTransferJob(
 	return transfer.NewTransferJob(transfer.TransferJobConfig{
 		ReceiveIntent: intent, JobID: jobID,
 		Session: runtime, Diagnostics: diag,
-		Catalog:     dependencies,
-		CatalogScan: fullScanCatalog{dependencies: dependencies},
-		Revisions:   dependencies, Blocks: dependencies, Materializer: materializer,
+		Catalog:   dependencies,
+		Revisions: dependencies, Blocks: dependencies, Materializer: materializer,
 		RevisionWait: revisionWait,
 	})
 }
@@ -153,24 +152,18 @@ type receiverTransferDependencies struct {
 	runtime *Runtime
 }
 
-type fullScanCatalog struct {
-	dependencies receiverTransferDependencies
-}
-
-func (source fullScanCatalog) OpenDirectoryPages(
-	ctx context.Context,
-	directory catalog.DirectoryID,
-) (catalog.DirectoryPageCursor, error) {
-	return source.dependencies.OpenDirectoryPagesWithPipeline(ctx, directory, catalogflow.PagePipeliningFull())
-}
-
 // OpenDirectoryPages consumes a prefetched directory snapshot when available
-// or opens a strictly pull-on-demand forward-only cursor.
+// or opens a live forward-only cursor configured for mode.
 func (dependencies receiverTransferDependencies) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+	mode catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
-	return dependencies.OpenDirectoryPagesWithPipeline(ctx, directory, catalogflow.PagePipeliningDisabled())
+	pipelining, err := catalogflow.PagePipeliningForMode(mode)
+	if err != nil {
+		return nil, dependencies.classifyCatalog(ctx, err)
+	}
+	return dependencies.OpenDirectoryPagesWithPipeline(ctx, directory, pipelining)
 }
 
 // OpenDirectoryPagesWithPipeline consumes a prefetched directory snapshot when

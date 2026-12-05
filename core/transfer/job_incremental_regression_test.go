@@ -24,6 +24,7 @@ type duplicatePageCatalog struct {
 func (source duplicatePageCatalog) OpenDirectoryPages(
 	_ context.Context,
 	directory catalog.DirectoryID,
+	_ catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	if directory != source.root {
 		return nil, catalogIntegrityFailure(ErrCatalogIdentity)
@@ -69,6 +70,7 @@ func (reader *fileScriptedRangeReader) ReadRange(
 func (source *delayedDirectoryCatalog) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+	mode catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	if directory == source.directory {
 		source.once.Do(func() { close(source.started) })
@@ -78,7 +80,7 @@ func (source *delayedDirectoryCatalog) OpenDirectoryPages(
 			return nil, context.Cause(ctx)
 		}
 	}
-	return source.source.OpenDirectoryPages(ctx, directory)
+	return source.source.OpenDirectoryPages(ctx, directory, mode)
 }
 
 func (cursor *duplicatePageCursor) Next(ctx context.Context) (catalog.CatalogPage, bool, error) {

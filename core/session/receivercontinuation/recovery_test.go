@@ -17,6 +17,7 @@ import (
 	"github.com/windshare/windshare/core/framechannel"
 
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/catalogflow"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
@@ -341,7 +342,7 @@ func TestCatalogReplayPreservesCommitmentAndGenerationFence(t *testing.T) {
 		return next, nil
 	})
 	defer s.Close()
-	cursor, err := s.OpenDirectoryPages(context.Background(), runtime.Descriptor().SyntheticRoot())
+	cursor, err := s.OpenDirectoryPages(context.Background(), runtime.Descriptor().SyntheticRoot(), catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,8 +385,9 @@ func TestCatalogReplayPreservesCommitmentAndGenerationFence(t *testing.T) {
 	if _, err = s.ResolveOrdinaryOutputShape(context.Background(), selection, ordinaryoutput.DefaultShapeProbeBudgetV1); err != nil {
 		t.Fatal(err)
 	}
-	// First OpenDirectoryPages after ResolveOrdinaryOutputShape consumes the prefetched root page.
-	prefetched, err := s.OpenDirectoryPages(context.Background(), runtime.Descriptor().SyntheticRoot())
+	// First OpenDirectoryPages after ResolveOrdinaryOutputShape consumes the prefetched root page,
+	// including continuous discovery reads.
+	prefetched, err := s.OpenDirectoryPages(context.Background(), runtime.Descriptor().SyntheticRoot(), catalog.PageReadContinuous)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,6 +396,12 @@ func TestCatalogReplayPreservesCommitmentAndGenerationFence(t *testing.T) {
 	}
 	if err := prefetched.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if _, err = s.OpenDirectoryPages(context.Background(), runtime.Descriptor().SyntheticRoot(), catalog.PageReadMode(99)); !errors.Is(err, catalogflow.ErrInvalidRequest) {
+		t.Fatalf("invalid PageReadMode err = %v, want ErrInvalidRequest", err)
+	}
+	if _, err = s.OpenDirectoryPages(canceled, runtime.Descriptor().SyntheticRoot(), catalog.PageReadMode(99)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled OpenDirectoryPages err = %v, want context.Canceled", err)
 	}
 	if _, err = s.ResolveOrdinaryOutputShape(context.Background(), transfer.SelectionSpec{}, ordinaryoutput.DefaultShapeProbeBudgetV1); err == nil {
 		t.Fatal("invalid selection accepted")

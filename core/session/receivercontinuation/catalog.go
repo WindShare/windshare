@@ -10,9 +10,16 @@ import (
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 )
 
-// OpenDirectoryPages opens a strictly pull-on-demand directory page cursor.
-func (s *Session) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
-	return s.openDirectoryPages(ctx, id, false, catalogflow.PagePipeliningDisabled())
+// OpenDirectoryPages opens a directory page cursor configured for mode.
+func (s *Session) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	pipelining, err := catalogflow.PagePipeliningForMode(mode)
+	if err != nil {
+		return nil, err
+	}
+	return s.openDirectoryPages(ctx, id, false, pipelining)
 }
 
 // OpenDirectoryPagesThrough bounds page pipelining to pages 0..lastPageIndex
@@ -20,14 +27,6 @@ func (s *Session) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID
 // fetches beyond the requested page.
 func (s *Session) OpenDirectoryPagesThrough(ctx context.Context, id catalog.DirectoryID, lastPageIndex uint32) (catalog.DirectoryPageCursor, error) {
 	return s.openDirectoryPages(ctx, id, false, catalogflow.PagePipeliningThrough(lastPageIndex))
-}
-
-type continuationScanCatalog struct {
-	session *Session
-}
-
-func (c continuationScanCatalog) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
-	return c.session.openDirectoryPages(ctx, id, false, catalogflow.PagePipeliningFull())
 }
 
 type continuationShapeCatalog struct {

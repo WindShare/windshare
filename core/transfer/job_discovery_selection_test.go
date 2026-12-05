@@ -234,6 +234,7 @@ func (c *countingJobCatalog) AcquireDirectory(
 func (c *countingJobCatalog) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+	_ catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	snapshot, err := c.LoadDirectory(ctx, directory)
 	return snapshotPages(snapshot), err
@@ -263,6 +264,7 @@ func (c failingCatalog) AcquireDirectory(
 func (c failingCatalog) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+	_ catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	snapshot, err := c.LoadDirectory(ctx, directory)
 	if err != nil {
@@ -504,6 +506,7 @@ func (source *crossCancelCatalog) AcquireDirectory(
 func (source *crossCancelCatalog) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
+	_ catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	snapshot, err := source.LoadDirectory(ctx, directory)
 	return snapshotPages(snapshot), err

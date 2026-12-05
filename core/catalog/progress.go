@@ -21,6 +21,24 @@ type DirectoryPageCursor interface {
 	Close() error
 }
 
+// PageReadMode declares how a consumer intends to drain a DirectoryPageCursor.
+// Pull-on-demand callers may pause between pages (for queue backpressure, child
+// recursion, or probe budgets); continuous callers drain the generation without
+// pausing so transports may pipeline remaining pages within bounds.
+type PageReadMode uint8
+
+const (
+	// PageReadOnDemand fetches each page strictly when Next is called.
+	PageReadOnDemand PageReadMode = iota
+	// PageReadContinuous indicates an uninterrupted generation walk that may
+	// use bounded multi-page lookahead once page 0 establishes page count.
+	PageReadContinuous
+)
+
+func (mode PageReadMode) Valid() bool {
+	return mode == PageReadOnDemand || mode == PageReadContinuous
+}
+
 type ScanWork interface {
 	Consume(uint64) error
 }

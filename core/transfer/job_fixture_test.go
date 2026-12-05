@@ -301,7 +301,6 @@ type testTransferJobConfig struct {
 	GenerationReplayPages     int
 	MultiPageReplayCacheBytes *uint64
 	Catalog                   CatalogReader
-	CatalogScan               CatalogReader
 	Revisions                 RevisionClient
 	Blocks                    RangeReader
 	Materializer              DirectTreeMaterializer
@@ -317,7 +316,6 @@ func (config testTransferJobConfig) production() TransferJobConfig {
 		FileQueueCapacity:     config.FileQueueCapacity,
 		GenerationReplayPages: config.GenerationReplayPages,
 		Catalog:               config.Catalog,
-		CatalogScan:           config.CatalogScan,
 		Revisions:             config.Revisions,
 		Blocks:                config.Blocks,
 		Materializer:          config.Materializer,

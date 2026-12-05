@@ -154,7 +154,7 @@ func (s *Session) NewTransferJob(intent transfer.ReceiveIntent, id transfer.Tran
 	}
 	return transfer.NewTransferJob(transfer.TransferJobConfig{
 		ReceiveIntent: intent, JobID: id, Session: s, Diagnostics: diag,
-		Catalog: s, CatalogScan: continuationScanCatalog{session: s}, Revisions: s, Blocks: s, Materializer: materializer,
+		Catalog: s, Revisions: s, Blocks: s, Materializer: materializer,
 		RevisionWait: &revisionwait.Config{WatchSession: s.WaitSessionChange},
 	})
 }

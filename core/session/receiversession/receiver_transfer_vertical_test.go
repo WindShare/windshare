@@ -211,7 +211,7 @@ func TestResolveShapeAndTransferJobReuseRootCatalogPageOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cursor, err := deps.OpenDirectoryPages(context.Background(), fixture.syntheticRoot)
+	cursor, err := deps.OpenDirectoryPages(context.Background(), fixture.syntheticRoot, catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestResolveShapeAndTransferJobReuseRootCatalogPageOnce(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	prefetchedCursor, err := deps.OpenDirectoryPages(context.Background(), fixture.syntheticRoot)
+	prefetchedCursor, err := deps.OpenDirectoryPages(context.Background(), fixture.syntheticRoot, catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,13 +479,16 @@ func TestOpenDirectoryPagesIsPullOnDemandAndShapeProbeRespectsEntryBudget(t *tes
 	defer sender.Close()
 	defer receiver.Close()
 
-	// Default OpenDirectoryPages must be strictly pull-on-demand: reading page 0
+	// PageReadOnDemand must be strictly pull-on-demand: reading page 0
 	// of a 4-page directory must issue exactly 1 RPC with zero speculative fetches.
 	deps, err := receiver.TransferDependencies()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cursor, err := deps.OpenDirectoryPages(context.Background(), fixture.directoryID)
+	if _, err := deps.OpenDirectoryPages(context.Background(), fixture.directoryID, catalog.PageReadMode(99)); !errors.Is(err, catalogflow.ErrInvalidRequest) {
+		t.Fatalf("invalid PageReadMode err = %v, want ErrInvalidRequest", err)
+	}
+	cursor, err := deps.OpenDirectoryPages(context.Background(), fixture.directoryID, catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,6 +501,32 @@ func TestOpenDirectoryPagesIsPullOnDemandAndShapeProbeRespectsEntryBudget(t *tes
 	}
 	if folderRPCs := verifier.count(fixture.directoryID); folderRPCs != 1 {
 		t.Fatalf("pull-on-demand OpenDirectoryPages issued %d RPCs after page 0, want 1", folderRPCs)
+	}
+
+	// PageReadContinuous walks all 4 pages through the pipelined cursor cleanly.
+	continuousCursor, err := deps.OpenDirectoryPages(context.Background(), fixture.directoryID, catalog.PageReadContinuous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var continuousPages uint32
+	for {
+		page, hasPage, nextErr := continuousCursor.Next(context.Background())
+		if nextErr != nil {
+			t.Fatalf("continuousCursor.Next() error = %v", nextErr)
+		}
+		if !hasPage {
+			break
+		}
+		if page.PageIndex() != continuousPages || page.PageCount() != 4 {
+			t.Fatalf("continuous page = (idx=%d count=%d), want (%d, 4)", page.PageIndex(), page.PageCount(), continuousPages)
+		}
+		continuousPages++
+	}
+	if err := continuousCursor.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if continuousPages != 4 {
+		t.Fatalf("continuousPages = %d, want 4", continuousPages)
 	}
 
 	// ResolveOrdinaryOutputShape with a tight entry budget (100 entries < 256 per page)

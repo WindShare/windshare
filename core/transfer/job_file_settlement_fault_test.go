@@ -68,6 +68,7 @@ type sessionFailureReplayBarrierCatalog struct {
 func (source *sessionFailureReplayBarrierCatalog) OpenDirectoryPages(
 	_ context.Context,
 	directory catalog.DirectoryID,
+	_ catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	if directory != source.snapshot.DirectoryID() {
 		return nil, ErrCatalogIdentity

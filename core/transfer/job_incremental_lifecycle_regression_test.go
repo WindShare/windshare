@@ -354,6 +354,7 @@ type observedReplayCatalog struct {
 func (source *observedReplayCatalog) OpenDirectoryPages(
 	_ context.Context,
 	directory catalog.DirectoryID,
+	_ catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
 	if directory != source.snapshot.DirectoryID() {
 		return nil, catalogIntegrityFailure(ErrCatalogIdentity)

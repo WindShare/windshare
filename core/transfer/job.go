@@ -195,8 +195,10 @@ type JobResult struct {
 
 type CatalogReader interface {
 	// A cursor owns one authenticated generation and releases every page before
-	// advancing. Implementations must be safe for concurrent directory cursors.
-	OpenDirectoryPages(context.Context, catalog.DirectoryID) (catalog.DirectoryPageCursor, error)
+	// advancing. Mode declares whether the consumer may pause between pages
+	// (PageReadOnDemand) or drains the generation continuously (PageReadContinuous).
+	// Implementations must be safe for concurrent directory cursors.
+	OpenDirectoryPages(context.Context, catalog.DirectoryID, catalog.PageReadMode) (catalog.DirectoryPageCursor, error)
 }
 
 // RevisionHandle identifies a receiver-owned reading lifetime, never a wire lease.
@@ -250,15 +252,11 @@ type TransferJobConfig struct {
 	// one directory before its entries are replayed through FileQueueCapacity.
 	GenerationReplayPages int
 	Catalog               CatalogReader
-	// CatalogScan optionally supplies a pipelined reader for continuous
-	// terminal-generation validation walks. Replay cursors that may pause on
-	// FileQueueCapacity or child recursion always use pull-on-demand Catalog.
-	CatalogScan       CatalogReader
-	Revisions         RevisionClient
-	Blocks            RangeReader
-	Materializer      DirectTreeMaterializer
-	SettlementTimeout time.Duration
-	Diagnostics       diagnostics.Sink
+	Revisions             RevisionClient
+	Blocks                RangeReader
+	Materializer          DirectTreeMaterializer
+	SettlementTimeout     time.Duration
+	Diagnostics           diagnostics.Sink
 	// RevisionWait is required only for runtimes that can produce authenticated
 	// CapacitySignal values. Keeping it explicit prevents generic quota errors
 	// from silently acquiring retry authority.
@@ -274,7 +272,6 @@ type TransferJob struct {
 	session                   SessionIdentity
 	selectionSpec             SelectionSpec
 	catalog                   CatalogReader
-	catalogScan               CatalogReader
 	revisions                 RevisionClient
 	blocks                    RangeReader
 	outputAuthority           DirectTreeMaterializer
@@ -341,15 +338,11 @@ func NewTransferJob(config TransferJobConfig) (*TransferJob, error) {
 			return nil, errors.Join(ErrInvalidTransferJob, err)
 		}
 	}
-	catalogScan := config.CatalogScan
-	if catalogScan == nil {
-		catalogScan = config.Catalog
-	}
 	return &TransferJob{
 		share: intent.ShareInstance(), root: intent.SyntheticRoot(), rules: intent.SelectionRules(),
 		intent: intent, jobID: config.JobID, session: config.Session,
 		selectionSpec: selection,
-		catalog:       config.Catalog, catalogScan: catalogScan, revisions: config.Revisions, blocks: config.Blocks,
+		catalog:       config.Catalog, revisions: config.Revisions, blocks: config.Blocks,
 		outputAuthority:           config.Materializer,
 		settlementTimeout:         timeout,
 		queueCapacity:             queueCapacity,
