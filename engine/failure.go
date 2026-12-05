@@ -67,6 +67,7 @@ const (
 	FailureCatalogUnavailable            FailureCode = "catalog_unavailable"
 	FailureSessionFailed                 FailureCode = "session_failed"
 	FailureOutputFailed                  FailureCode = "output_failed"
+	FailureOutputNoSpace                 FailureCode = "output_no_space"
 	FailureDestinationBinding            FailureCode = "destination_binding_failed"
 	FailureOutputBusy                    FailureCode = "output_busy"
 	FailureOutputOperationAlreadyRunning FailureCode = "output_operation_already_running"
@@ -675,8 +676,13 @@ func classifyOutputDiagnostic(cause error, diagnostic output.FailureDiagnostic) 
 func destinationBindingFailure(diagnostic output.FailureDiagnostic) Failure {
 	reason := diagnostic.DestinationBinding
 	if reason == 0 {
-		if oc, ok := diagnostic.Fault.OutputCode(); ok && oc == transferfault.OutputUnsupportedFilesystem {
-			reason = DestinationBindingUnsupportedFilesystem
+		if oc, ok := diagnostic.Fault.OutputCode(); ok {
+			switch oc {
+			case transferfault.OutputUnsupportedFilesystem:
+				reason = DestinationBindingUnsupportedFilesystem
+			case transferfault.OutputNoSpace:
+				reason = DestinationBindingNoSpace
+			}
 		}
 	}
 	return Failure{
@@ -704,9 +710,12 @@ func FailureFromFault(fault transferfault.Fault) (Failure, bool) {
 		code = FailureSessionFailed
 	case transferfault.DomainOutput:
 		oc, _ := fault.OutputCode()
-		if oc == transferfault.OutputFileAlreadyActive {
+		switch oc {
+		case transferfault.OutputFileAlreadyActive:
 			code = FailureOutputBusy
-		} else {
+		case transferfault.OutputNoSpace:
+			code = FailureOutputNoSpace
+		default:
 			code = FailureOutputFailed
 		}
 	case transferfault.DomainCheckpoint:

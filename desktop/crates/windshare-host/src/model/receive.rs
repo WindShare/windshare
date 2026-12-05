@@ -1,6 +1,10 @@
 use crate::Failure;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+#[path = "receive_tests.rs"]
+mod tests;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum ReceiveConnectivity {
     #[default]
@@ -330,12 +334,19 @@ impl ReceiveTransfer {
                 || self.published_files > 0)
     }
 
+    /// True when the transfer paused because of a fault (such as disk full or a
+    /// broken session) rather than an explicit user pause.
+    pub const fn is_fault_paused(&self) -> bool {
+        matches!(self.state, ReceiveTransferState::Paused) && self.error.is_some()
+    }
+
     pub const fn needs_attention(&self) -> bool {
         !self.attention.is_empty()
             || matches!(
                 self.state,
                 ReceiveTransferState::Failed | ReceiveTransferState::Partial
             )
+            || self.is_fault_paused()
     }
 
     pub const fn has_details(&self) -> bool {

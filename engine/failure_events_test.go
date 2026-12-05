@@ -614,12 +614,41 @@ func TestRelayOriginHostPortFormatsIPv6WithBrackets(t *testing.T) {
 	}
 }
 
+func TestDescribeFailureReportsMidTransferNoSpaceAsOutputNoSpace(t *testing.T) {
+	noSpace, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputNoSpace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateIO, err := transferfault.NewOutput(transferfault.ScopeFileLocal, transferfault.OutputStateIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := DescribeFailure(receive.Failure{Fault: noSpace})
+	if !ok || got.Code != FailureOutputNoSpace || got.DestinationBinding != 0 ||
+		got.Fault != noSpace || !got.Valid() {
+		t.Fatalf("DescribeFailure(no-space fault) = (%+v, %t), want valid %q without destination binding", got, ok, FailureOutputNoSpace)
+	}
+	if diagCode := got.DiagnosticValue().Get("code").Text(); diagCode != string(FailureOutputNoSpace) {
+		t.Fatalf("DiagnosticValue code = %q, want %q", diagCode, FailureOutputNoSpace)
+	}
+	// Other state I/O faults must keep their opaque classification.
+	generic, ok := DescribeFailure(receive.Failure{Fault: stateIO})
+	if !ok || generic.Code != FailureOutputFailed || generic.DestinationBinding != 0 {
+		t.Fatalf("DescribeFailure(state I/O fault) = (%+v, %t), want %q", generic, ok, FailureOutputFailed)
+	}
+}
+
 func TestDescribeFailureProjectsDestinationBindingAndRedactsPath(t *testing.T) {
 	ownershipFault, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputOwnership)
 	if err != nil {
 		t.Fatal(err)
 	}
 	unsupportedFault, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputUnsupportedFilesystem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noSpaceFault, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputNoSpace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -636,7 +665,8 @@ func TestDescribeFailureProjectsDestinationBindingAndRedactsPath(t *testing.T) {
 		{"read only", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingReadOnly, Fault: ownershipFault}, DestinationBindingReadOnly},
 		{"unsupported", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingUnsupportedFilesystem, Fault: unsupportedFault}, DestinationBindingUnsupportedFilesystem},
 		{"unsupported inferred from fault", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, Fault: unsupportedFault}, DestinationBindingUnsupportedFilesystem},
-		{"no space", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingNoSpace, Fault: ownershipFault}, DestinationBindingNoSpace},
+		{"no space", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingNoSpace, Fault: noSpaceFault}, DestinationBindingNoSpace},
+		{"no space inferred from fault", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, Fault: noSpaceFault}, DestinationBindingNoSpace},
 		{"in use", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingInUse, Fault: ownershipFault}, DestinationBindingInUse},
 		{"io", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingIO, Fault: ownershipFault}, DestinationBindingIO},
 		{"unclassified", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, Fault: ownershipFault}, 0},

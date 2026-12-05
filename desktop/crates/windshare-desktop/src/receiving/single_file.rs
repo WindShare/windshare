@@ -370,6 +370,7 @@ impl Desktop {
             ReceiveTransferState::Completed => Tone::Mint,
             ReceiveTransferState::Failed => Tone::Rose,
             ReceiveTransferState::Partial | ReceiveTransferState::Reconnecting => Tone::Peach,
+            ReceiveTransferState::Paused if transfer.is_fault_paused() => Tone::Peach,
             ReceiveTransferState::Paused | ReceiveTransferState::Cancelled => Tone::Neutral,
             _ => Tone::Lavender,
         };

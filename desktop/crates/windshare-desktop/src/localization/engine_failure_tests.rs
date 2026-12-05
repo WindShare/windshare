@@ -17,3 +17,20 @@ fn host_failure_codes_localize_in_english_and_chinese() {
         assert_ne!(zh, failure.message);
     }
 }
+
+#[test]
+fn retained_attention_wire_reasons_resolve_specific_messages() {
+    let fallback_en = Language::English.retained_attention_detail("operation-ownership-unknown");
+    let fallback_zh =
+        Language::SimplifiedChinese.retained_attention_detail("operation-ownership-unknown");
+    for reason in [
+        "cleanup_pending",
+        "destination-ownership-unknown",
+        "lease-ownership-unknown",
+    ] {
+        let en = Language::English.retained_attention_detail(reason);
+        let zh = Language::SimplifiedChinese.retained_attention_detail(reason);
+        assert_ne!(en, fallback_en, "attention {reason} fell back in English");
+        assert_ne!(zh, fallback_zh, "attention {reason} fell back in Chinese");
+    }
+}

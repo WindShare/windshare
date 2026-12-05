@@ -61,6 +61,12 @@ const (
 	OutputStateIO OutputCode = iota + 1
 	OutputOwnership
 	OutputNamespaceUnsafe
+	// OutputNoSpace marks an output write, creation, or metadata update rejected
+	// because the destination volume or quota is full. Kept distinct from
+	// OutputStateIO so callers can pause the transfer and advise freeing space,
+	// ordered above generic state/ownership/namespace codes while below
+	// OutputUnsupportedFilesystem, OutputMutationAmbiguous, and OutputContract.
+	OutputNoSpace
 	OutputUnsupportedFilesystem
 	OutputDirectoryBinding
 	OutputDirectoryMetadata
@@ -371,6 +377,8 @@ func (code OutputCode) String() string {
 		return "ownership"
 	case OutputNamespaceUnsafe:
 		return "namespace-unsafe"
+	case OutputNoSpace:
+		return "no-space"
 	case OutputUnsupportedFilesystem:
 		return "unsupported-filesystem"
 	case OutputDirectoryBinding:

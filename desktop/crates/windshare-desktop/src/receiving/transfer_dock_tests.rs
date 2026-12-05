@@ -3,7 +3,7 @@ use super::{
     select_share_transfer_dock,
 };
 use windshare_host::{
-    Model, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    Failure, Model, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
 };
 
@@ -122,6 +122,23 @@ fn dock_prioritizes_active_over_failed_paused_and_completed() {
         dock.represented_ops,
         vec!["active-1", "failed-1", "paused-1", "done-1"]
     );
+}
+
+#[test]
+fn dock_prioritizes_fault_paused_above_user_paused() {
+    let mut disk_full = transfer("paused-full", "inst-a", ReceiveTransferState::Paused, false);
+    disk_full.error = Some(Failure::new("receive_failed", "output_no_space"));
+    let model = Model {
+        receives: vec![
+            transfer("paused-user", "inst-a", ReceiveTransferState::Paused, false),
+            disk_full,
+        ],
+        ..Model::default()
+    };
+
+    let dock = select_share_transfer_dock(&model, &session("inst-a"), |_| false).unwrap();
+    assert_eq!(dock.primary.operation_id, "paused-full");
+    assert_eq!(dock.represented_ops, vec!["paused-full", "paused-user"]);
 }
 
 #[test]

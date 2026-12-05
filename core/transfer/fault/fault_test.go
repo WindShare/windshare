@@ -33,6 +33,7 @@ func TestFaultValidatesEveryDomainScopeAndCode(t *testing.T) {
 		outputCase("output-state-io", fault.OutputStateIO, "state-io"),
 		outputCase("output-ownership", fault.OutputOwnership, "ownership"),
 		outputCase("output-namespace-unsafe", fault.OutputNamespaceUnsafe, "namespace-unsafe"),
+		outputCase("output-no-space", fault.OutputNoSpace, "no-space"),
 		outputCase("output-unsupported-filesystem", fault.OutputUnsupportedFilesystem, "unsupported-filesystem"),
 		outputCase("output-directory-binding", fault.OutputDirectoryBinding, "directory-binding"),
 		outputCase("output-directory-metadata", fault.OutputDirectoryMetadata, "directory-metadata"),
@@ -157,6 +158,23 @@ func TestJoinIsPermutationStableAndUsesSeverityThenDomainCode(t *testing.T) {
 	}
 	if fault.Compare(file, output) >= 0 || fault.Compare(output, file) <= 0 || fault.Compare(file, file) != 0 {
 		t.Fatal("compare did not match the join order")
+	}
+	pauseStateIO := mustOutput(t, fault.ScopeOutputPause, fault.OutputStateIO)
+	pauseNoSpace := mustOutput(t, fault.ScopeOutputPause, fault.OutputNoSpace)
+	pauseUnsupported := mustOutput(t, fault.ScopeOutputPause, fault.OutputUnsupportedFilesystem)
+	pauseMutationAmbiguous := mustOutput(t, fault.ScopeOutputPause, fault.OutputMutationAmbiguous)
+	pauseContract := mustOutput(t, fault.ScopeOutputPause, fault.OutputContract)
+	if joined := fault.Join(pauseStateIO, pauseNoSpace); joined != pauseNoSpace {
+		t.Fatalf("join(state-io, no-space) = %v, want %v", joined, pauseNoSpace)
+	}
+	if joined := fault.Join(pauseNoSpace, pauseUnsupported); joined != pauseUnsupported {
+		t.Fatalf("join(no-space, unsupported-filesystem) = %v, want %v", joined, pauseUnsupported)
+	}
+	if joined := fault.Join(pauseNoSpace, pauseMutationAmbiguous); joined != pauseMutationAmbiguous {
+		t.Fatalf("join(no-space, mutation-ambiguous) = %v, want %v", joined, pauseMutationAmbiguous)
+	}
+	if joined := fault.Join(pauseNoSpace, pauseContract); joined != pauseContract {
+		t.Fatalf("join(no-space, contract) = %v, want %v", joined, pauseContract)
 	}
 }
 

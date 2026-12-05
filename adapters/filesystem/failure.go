@@ -18,6 +18,7 @@ const (
 	NativeErrorInvalidHandle    = osfs.NativeErrorInvalidHandle
 	NativeErrorUnsupported      = osfs.NativeErrorUnsupported
 	NativeErrorIO               = osfs.NativeErrorIO
+	NativeErrorNoSpace          = osfs.NativeErrorNoSpace
 	NativeErrorUnknown          = osfs.NativeErrorUnknown
 )
 

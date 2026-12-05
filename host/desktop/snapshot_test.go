@@ -13,8 +13,10 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/link"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
+	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/engine/relaysetup"
@@ -621,5 +623,31 @@ func TestUnpublishableReadyShareStopsTaskAndSettlesAsPublicationFailure(t *testi
 	}})
 	if direct.State == Sharing || direct.URL != "" {
 		t.Fatalf("direct projection emitted illegal empty-URL sharing state: %+v", direct)
+	}
+}
+
+func TestEngineFailureSeparatesMidTransferNoSpaceFromDestinationBindingWireValues(t *testing.T) {
+	noSpaceFault, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputNoSpace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	midTransfer := engineFailure("receive_failed", transferfault.Wrap(noSpaceFault, errors.New("disk full")))
+	if midTransfer.EngineCode != "output_no_space" || midTransfer.DestinationBinding != "" {
+		t.Fatalf("mid-transfer no-space wire failure = %+v, want engine_code=%q without destination_binding",
+			midTransfer, "output_no_space")
+	}
+
+	bindErr, ok := output.SealFailure(errors.New("bind full"), output.FailureDiagnostic{
+		Stage:              output.FailureDestinationBinding,
+		DestinationBinding: output.DestinationBindingNoSpace,
+		Fault:              noSpaceFault,
+	})
+	if !ok {
+		t.Fatal("SealFailure failed")
+	}
+	bindFailure := engineFailure("receive_failed", bindErr)
+	if bindFailure.EngineCode != "destination_binding_failed" || bindFailure.DestinationBinding != "no_space" {
+		t.Fatalf("bind-time no-space wire failure = %+v, want engine_code=%q destination_binding=%q",
+			bindFailure, "destination_binding_failed", "no_space")
 	}
 }

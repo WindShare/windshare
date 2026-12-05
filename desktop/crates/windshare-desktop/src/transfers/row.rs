@@ -542,6 +542,7 @@ fn native_transfer_icon(transfer: &ReceiveTransfer) -> (Icon, Tone) {
         ReceiveTransferState::Completed => Tone::Mint,
         ReceiveTransferState::Failed => Tone::Rose,
         ReceiveTransferState::Partial | ReceiveTransferState::Reconnecting => Tone::Peach,
+        ReceiveTransferState::Paused if transfer.is_fault_paused() => Tone::Peach,
         ReceiveTransferState::Paused | ReceiveTransferState::Cancelled => Tone::Neutral,
         _ if transfer.external_running => Tone::Neutral,
         _ => Tone::Lavender,

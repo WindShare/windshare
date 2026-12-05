@@ -705,6 +705,8 @@ func classifyPlatformError(err error) (NativeErrorClass, bool) {
 		return NativeErrorUnsupported, true
 	case errors.Is(err, windows.ERROR_IO_DEVICE), errors.Is(err, windows.ERROR_CRC):
 		return NativeErrorIO, true
+	case errors.Is(err, windows.ERROR_DISK_FULL), errors.Is(err, windows.ERROR_HANDLE_DISK_FULL):
+		return NativeErrorNoSpace, true
 	default:
 		return 0, false
 	}
@@ -718,8 +720,6 @@ func classifyPlatformBindingError(err error, openingContainer bool) (Destination
 		return DestinationBindingNotADirectory, true
 	case errors.Is(err, windows.ERROR_WRITE_PROTECT):
 		return DestinationBindingReadOnly, true
-	case errors.Is(err, windows.ERROR_DISK_FULL), errors.Is(err, windows.ERROR_HANDLE_DISK_FULL):
-		return DestinationBindingNoSpace, true
 	default:
 		return 0, false
 	}
