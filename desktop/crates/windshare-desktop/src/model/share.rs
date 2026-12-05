@@ -108,6 +108,13 @@ pub enum ShareError {
     SourceUnavailable {
         path: Option<String>,
     },
+    SourceInvalidName {
+        path: Option<String>,
+        detail: Option<windshare_host::SourceInvalidName>,
+    },
+    SourceFilesystemRoot {
+        path: Option<String>,
+    },
     SelectionCollision {
         first_path: String,
         second_path: String,
@@ -148,6 +155,13 @@ impl ShareError {
                 path: source_path(),
             },
             Some("source_unavailable") => Self::SourceUnavailable {
+                path: source_path(),
+            },
+            Some("source_invalid_name") => Self::SourceInvalidName {
+                path: source_path(),
+                detail: failure.source_invalid_name.as_deref().cloned(),
+            },
+            Some("source_filesystem_root") => Self::SourceFilesystemRoot {
                 path: source_path(),
             },
             Some("selection_collision") => failure

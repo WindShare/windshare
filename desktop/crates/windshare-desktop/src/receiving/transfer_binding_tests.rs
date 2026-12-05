@@ -103,6 +103,7 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
         destination_binding: None,
         retry_after_ms: None,
         source_path: None,
+        source_invalid_name: None,
         selection_collision: None,
         config_failure: None,
     });

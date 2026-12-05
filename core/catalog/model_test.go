@@ -171,9 +171,36 @@ func TestCanonicalNameAndPathPolicy(t *testing.T) {
 	if canonical != "Café" {
 		t.Fatalf("canonical name = %q", canonical)
 	}
-	for _, name := range []string{"", ".", "..", "a/b", "a\\b", "a\u202e", string([]byte{0xff})} {
-		if _, err := CanonicalName(name); !errors.Is(err, ErrInvalidName) {
-			t.Fatalf("CanonicalName(%q) error = %v", name, err)
+	for _, tc := range []struct {
+		name      string
+		want      InvalidNameReason
+		character rune
+	}{
+		{"", InvalidNameEmptyOrRelative, 0},
+		{".", InvalidNameEmptyOrRelative, 0},
+		{"..", InvalidNameEmptyOrRelative, 0},
+		{"a/b", InvalidNamePathSeparator, 0},
+		{"a\\b", InvalidNamePathSeparator, 0},
+		{"a\u202e", InvalidNameControlOrFormat, '\u202e'},
+		{"a\u200b", InvalidNameControlOrFormat, '\u200b'},
+		{"\ufeffnote", InvalidNameControlOrFormat, '\ufeff'},
+		{string([]byte{0xff}), InvalidNameInvalidUTF8, 0},
+		{strings.Repeat("a", MaxNameBytes+1), InvalidNameTooLong, 0},
+	} {
+		_, err := CanonicalName(tc.name)
+		invalid, ok := errors.AsType[*InvalidNameError](err)
+		if !errors.Is(err, ErrInvalidName) || !ok || invalid.Reason != tc.want || invalid.Character != tc.character {
+			t.Fatalf("CanonicalName(%q) = %v (%+v), want reason %v char %U", tc.name, err, invalid, tc.want, tc.character)
+		}
+	}
+	for _, allowed := range []rune{'\u00ad', '\u200c', '\u200d', 'a'} {
+		if IsRejectedControlOrFormat(allowed) {
+			t.Fatalf("IsRejectedControlOrFormat(%U) = true, want false", allowed)
+		}
+	}
+	for _, rejected := range []rune{'\x00', '\n', '\u0080', '\u200b', '\u200e', '\u202e', '\ufeff', '\U000e0001'} {
+		if !IsRejectedControlOrFormat(rejected) {
+			t.Fatalf("IsRejectedControlOrFormat(%U) = false, want true", rejected)
 		}
 	}
 	tooDeep := "a" + strings.Repeat("/a", MaxPathDepth)

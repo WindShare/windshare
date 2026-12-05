@@ -1,7 +1,7 @@
 use super::*;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
-    Failure, SelectionCollision,
+    Failure, SelectionCollision, SourceInvalidName,
 };
 
 #[test]
@@ -24,6 +24,14 @@ fn sanitize_display_text_borrows_safe_names_and_escapes_controls_and_bidi() {
         sanitize_display_text("\u{061C}\u{200E}\u{200F}\u{202A}\u{2066}\u{2069}"),
         r"\u{061C}\u{200E}\u{200F}\u{202A}\u{2066}\u{2069}"
     );
+    assert_eq!(
+        sanitize_display_text("invoice\u{200B}\u{FEFF}\u{2060}.pdf"),
+        r"invoice\u{200B}\u{FEFF}\u{2060}.pdf"
+    );
+    assert!(matches!(
+        sanitize_display_text("soft\u{00AD}hyphen-\u{200C}join"),
+        Cow::Borrowed("soft\u{00AD}hyphen-\u{200C}join")
+    ));
 }
 
 #[test]
@@ -100,6 +108,7 @@ fn share_error_from_failure_drops_empty_paths() {
         destination_binding: None,
         retry_after_ms: None,
         source_path: Some(String::new()),
+        source_invalid_name: None,
         selection_collision: None,
         config_failure: None,
     };
@@ -115,6 +124,7 @@ fn share_error_from_failure_drops_empty_paths() {
         destination_binding: None,
         retry_after_ms: None,
         source_path: None,
+        source_invalid_name: None,
         selection_collision: Some(SelectionCollision {
             first_path: String::new(),
             second_path: r"C:\work\notes.txt".into(),
@@ -133,6 +143,7 @@ fn share_error_from_failure_drops_empty_paths() {
         destination_binding: None,
         retry_after_ms: None,
         source_path: None,
+        source_invalid_name: None,
         selection_collision: None,
         config_failure: None,
     };
@@ -173,6 +184,7 @@ fn config_failure_localizes_load_and_save_operations() {
         destination_binding: None,
         retry_after_ms: None,
         source_path: None,
+        source_invalid_name: None,
         selection_collision: None,
         config_failure: Some(Box::new(ConfigFailure {
             operation: ConfigAccessOp::Load,
@@ -463,6 +475,7 @@ fn engine_receive_failures_localize_without_leaking_raw_internal_codes() {
         destination_binding: Some("no-space".into()),
         retry_after_ms: None,
         source_path: None,
+        source_invalid_name: None,
         selection_collision: None,
         config_failure: None,
     };
@@ -480,6 +493,7 @@ fn engine_receive_failures_localize_without_leaking_raw_internal_codes() {
         destination_binding: None,
         retry_after_ms: Some(15_000),
         source_path: None,
+        source_invalid_name: None,
         selection_collision: None,
         config_failure: None,
     };
@@ -541,4 +555,59 @@ fn receive_selection_and_loading_formatters_render_en_and_zh() {
         Language::SimplifiedChinese.save_folder_tooltip(r"C:\Downloads"),
         r"选择保存位置 · C:\Downloads"
     );
+}
+
+#[test]
+fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
+    let invalid_name = Failure {
+        code: "startup_failed".into(),
+        message: "select source: invalid catalog name".into(),
+        engine_code: Some("source_invalid_name".into()),
+        destination_binding: None,
+        retry_after_ms: None,
+        source_path: Some("C:\\work\\invoice\u{200B}.pdf".into()),
+        source_invalid_name: Some(Box::new(SourceInvalidName::ControlOrFormat {
+            code_point: Some("U+200B".into()),
+        })),
+        selection_collision: None,
+        config_failure: None,
+    };
+    let parsed = ShareError::from_failure(&invalid_name, false);
+    assert_eq!(
+        parsed,
+        ShareError::SourceInvalidName {
+            path: Some("C:\\work\\invoice\u{200B}.pdf".into()),
+            detail: Some(SourceInvalidName::ControlOrFormat {
+                code_point: Some("U+200B".into()),
+            }),
+        }
+    );
+    let en = Language::English.share_error(&parsed);
+    assert!(en.contains(r"invoice\u{200B}.pdf") && en.contains("U+200B"));
+    assert!(!en.contains("unavailable") && !en.contains("invalid catalog name"));
+    let zh = Language::SimplifiedChinese.share_error(&parsed);
+    assert!(zh.contains(r"invoice\u{200B}.pdf") && zh.contains("U+200B"));
+
+    let drive_root = Failure {
+        code: "startup_failed".into(),
+        message: "select source: filesystem or drive root cannot be shared directly".into(),
+        engine_code: Some("source_filesystem_root".into()),
+        destination_binding: None,
+        retry_after_ms: None,
+        source_path: Some(r"D:\".into()),
+        source_invalid_name: None,
+        selection_collision: None,
+        config_failure: None,
+    };
+    let parsed_root = ShareError::from_failure(&drive_root, false);
+    assert_eq!(
+        parsed_root,
+        ShareError::SourceFilesystemRoot {
+            path: Some(r"D:\".into()),
+        }
+    );
+    let root_en = Language::English.share_error(&parsed_root);
+    assert!(root_en.contains("D:") && !root_en.contains("Rename"));
+    let root_zh = Language::SimplifiedChinese.share_error(&parsed_root);
+    assert!(root_zh.contains("D:") && !root_zh.contains("重命名"));
 }

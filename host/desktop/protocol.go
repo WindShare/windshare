@@ -189,6 +189,11 @@ type ConfigFailure struct {
 	ReasonArg string `json:"reason_arg,omitempty"`
 }
 
+type SourceInvalidName struct {
+	Reason    string `json:"reason"`
+	CodePoint string `json:"code_point,omitempty"`
+}
+
 type Failure struct {
 	Code               string                     `json:"code"`
 	Message            string                     `json:"message"`
@@ -196,6 +201,7 @@ type Failure struct {
 	DestinationBinding string                     `json:"destination_binding,omitempty"`
 	RetryAfterMs       int64                      `json:"retry_after_ms,omitempty"`
 	SourcePath         string                     `json:"source_path,omitempty"`
+	SourceInvalidName  *SourceInvalidName         `json:"source_invalid_name,omitempty"`
 	SelectionCollision *engine.SelectionCollision `json:"selection_collision,omitempty"`
 	ConfigFailure      *ConfigFailure             `json:"config_failure,omitempty"`
 }
@@ -390,6 +396,12 @@ func engineFailure(code string, err error) *Failure {
 			result.RetryAfterMs = described.RetryAfter.Milliseconds()
 		}
 		result.SourcePath = described.SourcePath
+		if described.Code == engine.FailureSourceInvalidName && described.SourceInvalidName.Valid() {
+			result.SourceInvalidName = &SourceInvalidName{
+				Reason:    described.SourceInvalidName.Reason.String(),
+				CodePoint: described.SourceInvalidName.CodePoint(),
+			}
+		}
 		if described.SelectionCollision != nil {
 			collision := *described.SelectionCollision
 			result.SelectionCollision = &collision

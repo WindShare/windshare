@@ -216,6 +216,21 @@ pub struct SelectionCollision {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum SourceInvalidName {
+    InvalidUtf8,
+    EmptyOrRelative,
+    TooLong,
+    PathSeparator,
+    ControlOrFormat {
+        #[serde(default)]
+        code_point: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SourceOmission {
     pub name: String,
     pub reason: String,
@@ -243,6 +258,8 @@ pub struct Failure {
     #[serde(default)]
     pub source_path: Option<String>,
     #[serde(default)]
+    pub source_invalid_name: Option<Box<SourceInvalidName>>,
+    #[serde(default)]
     pub selection_collision: Option<SelectionCollision>,
     #[serde(default)]
     pub config_failure: Option<Box<ConfigFailure>>,
@@ -258,6 +275,7 @@ impl Failure {
             destination_binding: None,
             retry_after_ms: None,
             source_path: None,
+            source_invalid_name: None,
             selection_collision: None,
             config_failure: None,
         }

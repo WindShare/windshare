@@ -25,6 +25,66 @@ var (
 	ErrPathTooDeep = errors.New("catalog path exceeds maximum depth")
 )
 
+// InvalidNameReason classifies why CanonicalName rejected a component without
+// carrying raw user text across diagnostic or IPC boundaries.
+type InvalidNameReason uint8
+
+const (
+	InvalidNameInvalidUTF8 InvalidNameReason = iota + 1
+	InvalidNameEmptyOrRelative
+	InvalidNameTooLong
+	InvalidNamePathSeparator
+	InvalidNameControlOrFormat
+)
+
+func (reason InvalidNameReason) Valid() bool {
+	return reason >= InvalidNameInvalidUTF8 && reason <= InvalidNameControlOrFormat
+}
+
+func (reason InvalidNameReason) String() string {
+	switch reason {
+	case InvalidNameInvalidUTF8:
+		return "invalid_utf8"
+	case InvalidNameEmptyOrRelative:
+		return "empty_or_relative"
+	case InvalidNameTooLong:
+		return "too_long"
+	case InvalidNamePathSeparator:
+		return "path_separator"
+	case InvalidNameControlOrFormat:
+		return "control_or_format"
+	default:
+		return ""
+	}
+}
+
+// InvalidNameError explains why CanonicalName rejected a candidate name while
+// unwrapping to ErrInvalidName for sentinel callers.
+type InvalidNameError struct {
+	Reason     InvalidNameReason
+	Character  rune
+	ByteLength int
+}
+
+func (err *InvalidNameError) Error() string {
+	switch err.Reason {
+	case InvalidNameInvalidUTF8:
+		return fmt.Sprintf("%v: invalid UTF-8", ErrInvalidName)
+	case InvalidNameEmptyOrRelative:
+		return fmt.Sprintf("%v: empty or relative component", ErrInvalidName)
+	case InvalidNameTooLong:
+		return fmt.Sprintf("%v: NFC name is %d UTF-8 bytes; limit is %d", ErrInvalidName, err.ByteLength, MaxNameBytes)
+	case InvalidNamePathSeparator:
+		return fmt.Sprintf("%v: slash and backslash cannot occur inside a path component", ErrInvalidName)
+	case InvalidNameControlOrFormat:
+		return fmt.Sprintf("%v: unsupported control or format character %U", ErrInvalidName, err.Character)
+	default:
+		return ErrInvalidName.Error()
+	}
+}
+
+func (err *InvalidNameError) Unwrap() error { return ErrInvalidName }
+
 // General-category tables advance with the Go toolchain. Freezing the Unicode
 // 15 Cf ranges keeps validation aligned with the versioned path identity.
 var formatCharacterRanges = [...]struct {
@@ -60,21 +120,21 @@ var formatCharacterRanges = [...]struct {
 // source name here would also prevent lossless archives and compatible-name repair.
 func CanonicalName(name string) (string, error) {
 	if !utf8.ValidString(name) {
-		return "", fmt.Errorf("%w: invalid UTF-8", ErrInvalidName)
+		return "", &InvalidNameError{Reason: InvalidNameInvalidUTF8}
 	}
 	canonical := unicode15.NormalizeNFC(name)
 	if canonical == "" || canonical == "." || canonical == ".." {
-		return "", fmt.Errorf("%w: empty or relative component", ErrInvalidName)
+		return "", &InvalidNameError{Reason: InvalidNameEmptyOrRelative}
 	}
 	if len(canonical) > MaxNameBytes {
-		return "", fmt.Errorf("%w: NFC name is %d UTF-8 bytes; limit is %d", ErrInvalidName, len(canonical), MaxNameBytes)
+		return "", &InvalidNameError{Reason: InvalidNameTooLong, ByteLength: len(canonical)}
 	}
 	if strings.ContainsAny(canonical, "/\\") {
-		return "", fmt.Errorf("%w: slash and backslash cannot occur inside a path component", ErrInvalidName)
+		return "", &InvalidNameError{Reason: InvalidNamePathSeparator}
 	}
 	for _, r := range canonical {
 		if isControlOrFormatCharacter(r) {
-			return "", fmt.Errorf("%w: unsupported control or format character %U", ErrInvalidName, r)
+			return "", &InvalidNameError{Reason: InvalidNameControlOrFormat, Character: r}
 		}
 	}
 	return canonical, nil
@@ -115,6 +175,14 @@ func SiblingNameKey(name string) string {
 
 func siblingCollisionKey(name string) string {
 	return unicode15.FoldPortableName(name)
+}
+
+// IsRejectedControlOrFormat reports whether scalar is a control or Unicode 15
+// format character rejected by CanonicalName (excluding textual joiners and
+// soft hyphen). Presenters reuse this rule so offending invisible characters
+// render explicitly instead of disappearing in user-facing paths.
+func IsRejectedControlOrFormat(scalar rune) bool {
+	return isControlOrFormatCharacter(scalar)
 }
 
 func isControlOrFormatCharacter(scalar rune) bool {

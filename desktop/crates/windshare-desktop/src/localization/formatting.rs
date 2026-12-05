@@ -13,11 +13,33 @@ const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 
 const fn is_unsafe_display_char(ch: char) -> bool {
     // Control chars, Unicode line/paragraph separators (U+2028..=U+2029), and
-    // BiDi formatting controls can break card wrapping or reorder trailing labels.
+    // every Unicode 15 format char rejected by catalog.CanonicalName (keeping
+    // textual joiners U+200C/U+200D and soft hyphen U+00AD intact) are escaped
+    // so invisible offenders remain visible in error and omission notices.
     ch.is_control()
         || matches!(
             ch,
-            '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
         )
 }
 
@@ -109,6 +131,12 @@ impl Language {
             ShareError::SourceChanged { path } => self.source_changed_error(path.as_deref()),
             ShareError::SourceUnavailable { path } => {
                 self.source_unavailable_error(path.as_deref())
+            }
+            ShareError::SourceInvalidName { path, detail } => {
+                self.source_invalid_name_error(path.as_deref(), detail.as_ref())
+            }
+            ShareError::SourceFilesystemRoot { path } => {
+                self.source_filesystem_root_error(path.as_deref())
             }
             ShareError::SelectionCollision {
                 first_path,
@@ -241,6 +269,110 @@ impl Language {
             }
             (Self::SimplifiedChinese, None) => {
                 "暂时无法读取所选项目。请确认文件未被占用且可访问后重试。".into()
+            }
+        }
+    }
+
+    fn source_invalid_name_error(
+        self,
+        path: Option<&str>,
+        detail: Option<&windshare_host::SourceInvalidName>,
+    ) -> String {
+        use windshare_host::SourceInvalidName;
+
+        let name = path.and_then(item_display_name);
+        if matches!(detail, Some(SourceInvalidName::EmptyOrRelative)) {
+            return match self {
+                Self::English => {
+                    "This item doesn’t have a shareable name. Select a named file or folder.".into()
+                }
+                Self::SimplifiedChinese => {
+                    "所选项目没有可用于分享的名称。请选择具体的文件或文件夹。".into()
+                }
+            };
+        }
+        let subject = match (self, name) {
+            (Self::English, Some(name)) => format!("The name “{name}”"),
+            (Self::English, None) => "This item’s name".into(),
+            (Self::SimplifiedChinese, Some(name)) => format!("名称“{name}”"),
+            (Self::SimplifiedChinese, None) => "所选项目的名称".into(),
+        };
+        let predicate = self.invalid_name_predicate(detail);
+        match self {
+            Self::English => format!("{subject} {predicate}"),
+            Self::SimplifiedChinese => format!("{subject}{predicate}"),
+        }
+    }
+
+    fn invalid_name_predicate(
+        self,
+        detail: Option<&windshare_host::SourceInvalidName>,
+    ) -> Cow<'static, str> {
+        use windshare_host::SourceInvalidName;
+
+        match (self, detail) {
+            (
+                Self::English,
+                Some(SourceInvalidName::ControlOrFormat {
+                    code_point: Some(cp),
+                }),
+            ) if !cp.is_empty() => Cow::Owned(format!(
+                "contains an unsupported hidden or control character ({}). Rename it, then share it again.",
+                sanitize_display_text(cp)
+            )),
+            (Self::English, Some(SourceInvalidName::ControlOrFormat { .. })) => Cow::Borrowed(
+                "contains an unsupported hidden or control character. Rename it, then share it again.",
+            ),
+            (Self::English, Some(SourceInvalidName::PathSeparator)) => {
+                Cow::Borrowed("contains a slash or backslash. Rename it, then share it again.")
+            }
+            (Self::English, Some(SourceInvalidName::InvalidUtf8)) => {
+                Cow::Borrowed("uses an invalid text encoding. Rename it, then share it again.")
+            }
+            (Self::English, Some(SourceInvalidName::TooLong)) => {
+                Cow::Borrowed("is too long to share. Shorten it, then share it again.")
+            }
+            (Self::English, _) => {
+                Cow::Borrowed("can’t be used in a share. Rename it, then share it again.")
+            }
+            (
+                Self::SimplifiedChinese,
+                Some(SourceInvalidName::ControlOrFormat {
+                    code_point: Some(cp),
+                }),
+            ) if !cp.is_empty() => Cow::Owned(format!(
+                "包含不支持的控制或格式字符（{}）。请重命名后再分享。",
+                sanitize_display_text(cp)
+            )),
+            (Self::SimplifiedChinese, Some(SourceInvalidName::ControlOrFormat { .. })) => {
+                Cow::Borrowed("包含不支持的控制或格式字符。请重命名后再分享。")
+            }
+            (Self::SimplifiedChinese, Some(SourceInvalidName::PathSeparator)) => {
+                Cow::Borrowed("包含斜杠或反斜杠。请重命名后再分享。")
+            }
+            (Self::SimplifiedChinese, Some(SourceInvalidName::InvalidUtf8)) => {
+                Cow::Borrowed("包含无效的文本编码。请重命名后再分享。")
+            }
+            (Self::SimplifiedChinese, Some(SourceInvalidName::TooLong)) => {
+                Cow::Borrowed("过长，无法分享。请缩短名称后再试。")
+            }
+            (Self::SimplifiedChinese, _) => Cow::Borrowed("无法用于分享。请重命名后再分享。"),
+        }
+    }
+
+    fn source_filesystem_root_error(self, path: Option<&str>) -> String {
+        match (self, path.and_then(item_display_name)) {
+            (Self::English, Some(name)) => format!(
+                "“{name}” is a drive or filesystem root and can’t be shared directly. Select a file or folder inside it."
+            ),
+            (Self::English, None) => {
+                "A filesystem or drive root can’t be shared directly. Select a file or folder inside it.".into()
+            }
+            (Self::SimplifiedChinese, Some(name)) => {
+                format!("无法直接分享根目录“{name}”。请选择其中的文件或文件夹。")
+            }
+            (Self::SimplifiedChinese, None) => {
+                "无法直接分享磁盘或文件系统根目录。请选择其中的文件或文件夹。".into()
             }
         }
     }

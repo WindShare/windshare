@@ -94,8 +94,15 @@ func newSelectedCatalogSource(ctx context.Context, config SelectedCatalogSourceC
 		}
 		record, root, err := source.openSelectedRoot(selectedPath, RootSlot(index), config.SyntheticRoot)
 		if err != nil {
+			// Catalog selection-policy rejections (invalid root name, filesystem
+			// root) are not storage I/O faults; keep them outside SourceError so
+			// structured policy reasons reach engine and UI intact.
+			cause := err
+			if !errors.Is(err, catalog.ErrInvalidName) && !errors.Is(err, catalog.ErrFilesystemRootSelection) {
+				cause = classifySourceError("acquire selected root", catalog.SourceReference{}, err)
+			}
 			return fail(&catalog.SelectionError{
-				Label: selectedPath, Cause: classifySourceError("acquire selected root", catalog.SourceReference{}, err),
+				Label: selectedPath, Cause: cause,
 			})
 		}
 		nameKey := catalog.SiblingNameKey(record.Entry().Name())
@@ -148,6 +155,11 @@ func (source *SelectedCatalogSource) openSelectedRoot(
 		}
 		return catalog.NodeRecord{}, selectedRoot{}, fmt.Errorf("osfs: selected root %q is not a stable file or directory: %w", absolute, content.ErrUnsupportedStability)
 	}
+	// Reject filesystem/volume roots (e.g. / or C:\) before opening a root handle:
+	// filepath.Base would return the separator and misreport them as invalid names.
+	if isFilesystemRootPath(absolute) {
+		return catalog.NodeRecord{}, selectedRoot{}, catalog.ErrFilesystemRootSelection
+	}
 	rootPath, relative := filepath.Dir(target.openTarget), filepath.Base(target.openTarget)
 	if target.kind == sourceEntryDirectory {
 		rootPath, relative = target.openTarget, ""
@@ -179,6 +191,10 @@ func (source *SelectedCatalogSource) openSelectedRoot(
 	}
 	ownedRoot = true
 	return record, selectedRoot{authority: root, displayPath: absolute}, nil
+}
+
+func isFilesystemRootPath(absolute string) bool {
+	return absolute != "" && filepath.Dir(absolute) == absolute
 }
 
 type preparedRootTarget struct {
