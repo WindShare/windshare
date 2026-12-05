@@ -301,11 +301,26 @@ func (discovery *incrementalDirectoryDiscovery) releaseRetainedPage(index int) {
 		return
 	}
 	discovery.retainedPages[index] = catalog.CatalogPage{}
-	if discovery.debitedReplayCacheBytes != 0 {
-		pageBytes := min(page.EstimatedMemoryBytes(), discovery.debitedReplayCacheBytes)
-		discovery.debitedReplayCacheBytes -= pageBytes
-		discovery.run.replayCacheRemaining += pageBytes
+	discovery.releaseDebitedReplayCacheBytes(page.EstimatedMemoryBytes())
+}
+
+func (discovery *incrementalDirectoryDiscovery) replaceRetainedPagesWithCompactedBytes(bytes uint64) {
+	discovery.releaseRetainedPages()
+	if bytes == 0 {
+		return
 	}
+	debited := min(bytes, discovery.run.replayCacheRemaining)
+	discovery.debitedReplayCacheBytes = debited
+	discovery.run.replayCacheRemaining -= debited
+}
+
+func (discovery *incrementalDirectoryDiscovery) releaseDebitedReplayCacheBytes(bytes uint64) {
+	if discovery.debitedReplayCacheBytes == 0 || bytes == 0 {
+		return
+	}
+	released := min(bytes, discovery.debitedReplayCacheBytes)
+	discovery.debitedReplayCacheBytes -= released
+	discovery.run.replayCacheRemaining += released
 }
 
 func (discovery *incrementalDirectoryDiscovery) releaseRetainedPages() {
@@ -383,40 +398,19 @@ func (discovery *incrementalDirectoryDiscovery) acceptDirectory(
 		discovery.run.job.rules.isSelectedDirectoryTarget(directory) {
 		discovery.run.matchSelectedDirectory(directory)
 	}
-	selected := discovery.run.job.rules.DirectorySelectedAt(directory, path, discovery.request.selected)
-	discovery.descendantDiscoveryPending = discovery.descendantDiscoveryPending || discovery.childNeedsDiscovery(
-		directory, path, selected,
-	)
+	plan := discovery.planChildDirectory(directory, path)
+	discovery.descendantDiscoveryPending = discovery.descendantDiscoveryPending || plan.needsDiscovery()
 	if discovery.request.mode == incrementalDiscoveryOpaqueProbe {
-		discovery.opaqueSelectionFound = discovery.opaqueSelectionFound || selected
+		discovery.opaqueSelectionFound = discovery.opaqueSelectionFound || plan.selected
 		return
 	}
-	if !discovery.run.job.rules.ShouldDiscoverDirectoryAt(directory, path, selected) {
+	if !plan.needsDiscovery() {
 		return
 	}
-	_, hasOpaqueEvidence := discovery.run.opaqueEvidence(directory)
-	if selected || discovery.run.job.rules.hasPathDescendant(path) ||
-		discovery.request.mode == incrementalDiscoveryOpaqueMaterialization && hasOpaqueEvidence {
+	// Standard and already-proven opaque materialization children guarantee
+	// admitted descendants; unprobed opaque branches must prove selection first.
+	if plan.kind != childDirectoryOpaqueBranch {
 		discovery.descendantAdmission = true
-	}
-}
-
-func (discovery *incrementalDirectoryDiscovery) childNeedsDiscovery(
-	directory catalog.DirectoryID,
-	path string,
-	selected bool,
-) bool {
-	switch discovery.request.mode {
-	case incrementalDiscoveryOpaqueProbe:
-		return !selected
-	case incrementalDiscoveryOpaqueMaterialization:
-		if selected {
-			return true
-		}
-		_, retained := discovery.run.opaqueEvidence(directory)
-		return retained
-	default:
-		return discovery.run.job.rules.ShouldDiscoverDirectoryAt(directory, path, selected)
 	}
 }
 

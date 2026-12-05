@@ -259,10 +259,16 @@ func TestTransferJobSharedActiveStackReplayCacheBudget(t *testing.T) {
 		jobEntry(t, fileB2, "b2.bin", 1),
 	)
 
-	// Fit root plus one byte less than first-branch so descending into page 0
-	// of root forces first-branch onto streaming fallback, then finishing root
-	// page 0 releases enough active-stack budget for second-branch to stay cached.
-	budget := snapshotRetainedBytes(rootSnapshot) + snapshotRetainedBytes(firstSnapshot) - 1
+	// Root caches cleanly during its terminal walk, then compacts Phase 2 down
+	// to unvisited directory entries. While descending into first-branch, root
+	// holds only second-branch, which leaves one byte too little for first-branch
+	// so first-branch falls back to streaming; popping second-branch frees the
+	// remaining entry budget so second-branch stays cached.
+	secondEntryBytes := retainedChildDirectoryMemoryBytes(retainedChildDirectory{name: "second-branch"})
+	budget := secondEntryBytes + snapshotRetainedBytes(firstSnapshot) - 1
+	if budget < snapshotRetainedBytes(rootSnapshot) {
+		t.Fatalf("fixture budget=%d cannot cache root=%d", budget, snapshotRetainedBytes(rootSnapshot))
+	}
 	revisions := &jobRevisionClient{
 		opened: map[catalog.FileID]OpenedRevision{
 			fileA1: mustTestRevision(t, share, fileA1, 1, 1),
@@ -439,6 +445,31 @@ func TestTransferJobSinglePageDescendantsNeverStarveUnderMultiPageBudget(t *test
 		source.loadCount(nestedDir) != 1 || source.loadCount(lateDir) != 1 {
 		t.Fatalf("loads with saturated multi-page budget: root=%d early=%d nested=%d late=%d, want 1/1/1/1",
 			source.loadCount(root), source.loadCount(earlyDir), source.loadCount(nestedDir), source.loadCount(lateDir))
+	}
+
+	// Even with a strictly zero multi-page budget (root falls back to streaming),
+	// every single-page descendant must still reuse its authenticated page.
+	zeroBudgetSource := &countingJobCatalog{
+		snapshots: source.snapshots,
+		loads:     make(map[catalog.DirectoryID]int),
+	}
+	zeroJob, err := newTestTransferJob(t, testTransferJobConfig{
+		ShareInstance: share, SyntheticRoot: root, Rules: rules,
+		ReplayCacheBytes: new(uint64(0)),
+		Catalog:          zeroBudgetSource, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroResult := zeroJob.Run(context.Background())
+	if zeroResult.Outcome != DirectTreeOutcomeSuccess || zeroResult.SucceededFiles != 3 {
+		t.Fatalf("zero-budget result=%+v", zeroResult)
+	}
+	if zeroBudgetSource.loadCount(root) != 2 || zeroBudgetSource.loadCount(earlyDir) != 1 ||
+		zeroBudgetSource.loadCount(nestedDir) != 1 || zeroBudgetSource.loadCount(lateDir) != 1 {
+		t.Fatalf("loads with zero multi-page budget: root=%d early=%d nested=%d late=%d, want 2/1/1/1",
+			zeroBudgetSource.loadCount(root), zeroBudgetSource.loadCount(earlyDir),
+			zeroBudgetSource.loadCount(nestedDir), zeroBudgetSource.loadCount(lateDir))
 	}
 }
 
