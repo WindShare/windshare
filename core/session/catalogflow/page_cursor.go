@@ -102,17 +102,11 @@ func (cursor *pageCursor) nextFromPipelineLocked(ctx context.Context) (catalog.C
 	cursor.mu.Lock()
 	cursor.inflight = false
 	cursor.cancel = nil
-	if fetchErr != nil || cursor.closed {
+	if err := cursor.resolveFetchOutcomeLocked(ctx, fetchErr); err != nil {
 		stopPipe := cursor.detachPipelineLocked(pipe)
-		closed := cursor.closed
 		cursor.mu.Unlock()
 		stopPipeline(stopPipe)
-		if fetchErr != nil {
-			return catalog.CatalogPage{}, false, fetchErr
-		}
-		if closed {
-			return catalog.CatalogPage{}, false, ErrClientClosed
-		}
+		return catalog.CatalogPage{}, false, err
 	}
 	page := verified.Page
 	if err := cursor.commitPageLocked(page); err != nil {
@@ -158,13 +152,9 @@ func (cursor *pageCursor) nextDirectLocked(ctx context.Context) (catalog.Catalog
 	cursor.mu.Lock()
 	cursor.inflight = false
 	cursor.cancel = nil
-	if fetchErr != nil {
+	if err := cursor.resolveFetchOutcomeLocked(ctx, fetchErr); err != nil {
 		cursor.mu.Unlock()
-		return catalog.CatalogPage{}, false, fetchErr
-	}
-	if cursor.closed {
-		cursor.mu.Unlock()
-		return catalog.CatalogPage{}, false, ErrClientClosed
+		return catalog.CatalogPage{}, false, err
 	}
 	if err := cursor.commitPageLocked(page); err != nil {
 		cursor.mu.Unlock()
@@ -179,6 +169,28 @@ func (cursor *pageCursor) nextDirectLocked(ctx context.Context) (catalog.Catalog
 		started.pump(false)
 	}
 	return page, true, nil
+}
+
+// resolveFetchOutcomeLocked normalizes Client.Stop() to ErrClientClosed across
+// both direct and pipelined cursor fetches so internal teardown cancellation
+// never spoofs caller context cancellation while caller ctx.Err() still wins.
+func (cursor *pageCursor) resolveFetchOutcomeLocked(ctx context.Context, fetchErr error) error {
+	if cursor.client.isStopped() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return ErrClientClosed
+	}
+	if fetchErr != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fetchErr
+	}
+	if cursor.closed {
+		return ErrClientClosed
+	}
+	return nil
 }
 
 func (cursor *pageCursor) commitPageLocked(page catalog.CatalogPage) error {

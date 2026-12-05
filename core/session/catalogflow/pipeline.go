@@ -220,7 +220,7 @@ func newPagePipeline(
 func (p *pagePipeline) tryPopReady(ctx context.Context) (VerifiedObject, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.stopped {
+	if p.stopped || p.ctx.Err() != nil {
 		if err := ctx.Err(); err != nil {
 			return VerifiedObject{}, true, err
 		}
@@ -268,7 +268,9 @@ func (p *pagePipeline) take(ctx context.Context) (VerifiedObject, error) {
 			if err := ctx.Err(); err != nil {
 				return VerifiedObject{}, err
 			}
-			return VerifiedObject{}, p.ctx.Err()
+			// p.ctx is canceled only by pipeline/client teardown when ctx is still live;
+			// never leak its context.Canceled as caller cancellation.
+			return VerifiedObject{}, ErrClientClosed
 		}
 	}
 }
@@ -281,7 +283,7 @@ func (p *pagePipeline) take(ctx context.Context) (VerifiedObject, error) {
 func (p *pagePipeline) pump(demandHead bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.stopped {
+	if p.stopped || p.ctx.Err() != nil {
 		return false
 	}
 	for p.nextDispatch <= p.maxPageIndex && int(p.nextDispatch-p.nextDeliver) < p.window {

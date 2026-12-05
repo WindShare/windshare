@@ -9,6 +9,7 @@ import (
 	"github.com/windshare/windshare/core/senderauth"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/catalogflow"
+	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	"github.com/windshare/windshare/core/transfer"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
@@ -292,6 +293,96 @@ func TestReceiverTransferDependenciesPromoteClosedRuntimeToSessionFailure(t *tes
 		transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }),
 	)
 	assertReceiverTransferSessionFailure(t, "block range", blockErr, transfer.ErrBrokerClosed)
+}
+
+func TestReceiverBeginCloseClassifiesInFlightCatalogCursorNextAsSessionTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mode      catalog.PageReadMode
+		stopIndex uint32
+	}{
+		{name: "direct page 0", mode: catalog.PageReadOnDemand, stopIndex: 0},
+		{name: "pipelined page 1", mode: catalog.PageReadContinuous, stopIndex: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fixture := newVerticalFixture(t)
+				close(fixture.scanGate)
+				// 1 selected file + 256 siblings produces a 2-page directory (> MaxCatalogPageEntries).
+				multiPageService := newMultiPageVerticalCatalogService(t, fixture, catalog.MaxCatalogPageEntries)
+				senderCfg := fixture.senderConfig
+				senderCfg.Catalog = sendersession.CatalogFactoryFunc(func() (*catalogflow.AddressedSenderService, error) {
+					return multiPageService, nil
+				})
+				senderFactory, err := sendersession.NewFactory(senderCfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				blocked := make(chan struct{})
+				var blockedOnce sync.Once
+				delegate := fixture.receiverConfig.CatalogVerifier
+				receiverCfg := fixture.receiverConfig
+				receiverCfg.CatalogVerifier = receiverOperationVerifierFunc(func(
+					ctx context.Context,
+					instance catalog.ShareInstance,
+					request catalogflow.ListRequest,
+					object []byte,
+				) (catalogflow.VerifiedObject, error) {
+					if request.DirectoryID() == fixture.directoryID && request.PageIndex() == tc.stopIndex {
+						blockedOnce.Do(func() { close(blocked) })
+						<-ctx.Done()
+						return catalogflow.VerifiedObject{}, ctx.Err()
+					}
+					return delegate.Verify(ctx, instance, request, object)
+				})
+				receiverFactory, err := NewFactory(receiverCfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				trackReceiverFactory(receiverFactory)
+				sender, receiver := connectVerticalPair(t, senderFactory, receiverFactory)
+				t.Cleanup(func() {
+					receiver.Close()
+					sender.Close()
+					receiverFactory.Close()
+				})
+
+				deps, err := receiver.TransferDependencies()
+				if err != nil {
+					t.Fatal(err)
+				}
+				cursor, err := deps.OpenDirectoryPages(context.Background(), fixture.directoryID, tc.mode)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = cursor.Close() }()
+
+				for index := uint32(0); index < tc.stopIndex; index++ {
+					if _, ok, nextErr := cursor.Next(context.Background()); nextErr != nil || !ok {
+						t.Fatalf("page %d = (%v, %v)", index, ok, nextErr)
+					}
+				}
+
+				nextDone := make(chan error, 1)
+				go func() {
+					_, _, nextErr := cursor.Next(context.Background())
+					nextDone <- nextErr
+				}()
+				<-blocked
+				synctest.Wait()
+
+				receiver.BeginClose()
+				synctest.Wait()
+
+				nextErr := <-nextDone
+				assertReceiverTransferSessionFailure(t, tc.name, nextErr, catalogflow.ErrClientClosed)
+				if errors.Is(nextErr, context.Canceled) {
+					t.Fatalf("%s leaked bare context.Canceled: %v", tc.name, nextErr)
+				}
+			})
+		})
+	}
 }
 
 func assertReceiverTransferSessionFailure(t *testing.T, name string, err, componentErr error) {

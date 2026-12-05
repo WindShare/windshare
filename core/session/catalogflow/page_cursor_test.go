@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/windshare/windshare/core/catalog"
 )
@@ -235,8 +236,8 @@ func TestPageCursorSharesTheClientConcurrencyBudget(t *testing.T) {
 		t.Fatalf("second cursor admission = %v", err)
 	}
 	client.Stop()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("stopped fetch = %v", err)
+	if err := <-done; !errors.Is(err, ErrClientClosed) || errors.Is(err, context.Canceled) {
+		t.Fatalf("stopped fetch = %v, want ErrClientClosed without context.Canceled", err)
 	}
 	client.Close()
 }
@@ -413,6 +414,179 @@ func TestPageCursorRejectsBrokenPageChainsWithoutAdvancing(t *testing.T) {
 	if _, _, err := cursor.Next(context.Background()); !errors.Is(err, ErrPageConflict) {
 		t.Fatalf("broken chain = %v", err)
 	}
+}
+
+func TestPageCursorClientStopReturnsErrClientClosedDeterministically(t *testing.T) {
+	t.Run("pipelined take interrupted by Client.Stop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			instance := shareInstance(t, 210)
+			directory := directoryID(t, 211)
+			pages := multiPageSnapshot(t, instance, directory, 212, 6).Pages()
+			codec := newMemoryObjectCodec()
+
+			page1Blocked := make(chan struct{})
+			var page1Once sync.Once
+			client, err := NewClient(ClientConfig{
+				ShareInstance:      instance,
+				MaxConcurrentLoads: 4,
+				Transport: PageTransportFunc(func(ctx context.Context, request ListRequest) ([]byte, error) {
+					if request.PageIndex() == 0 {
+						return codec.LoadPagePayload(ctx, pages[0])
+					}
+					if request.PageIndex() == 1 {
+						page1Once.Do(func() { close(page1Blocked) })
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}),
+				Verifier: codec,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+
+			cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadContinuous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = cursor.Close() }()
+
+			if _, ok, err := cursor.Next(context.Background()); err != nil || !ok {
+				t.Fatalf("page 0 = (%v, %v)", ok, err)
+			}
+			<-page1Blocked
+
+			nextDone := make(chan error, 1)
+			go func() {
+				_, _, nextErr := cursor.Next(context.Background())
+				nextDone <- nextErr
+			}()
+			synctest.Wait()
+
+			client.Stop()
+			synctest.Wait()
+			if err := <-nextDone; !errors.Is(err, ErrClientClosed) || errors.Is(err, context.Canceled) {
+				t.Fatalf("pipelined Next after Client.Stop = %v, want ErrClientClosed without context.Canceled", err)
+			}
+		})
+	})
+
+	t.Run("verifier calling Client.Stop does not commit page", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			mode      catalog.PageReadMode
+			stopIndex uint32
+		}{
+			{name: "direct page 0", mode: catalog.PageReadOnDemand, stopIndex: 0},
+			{name: "pipelined page 1", mode: catalog.PageReadContinuous, stopIndex: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				instance := shareInstance(t, 213)
+				directory := directoryID(t, 214)
+				pages := multiPageSnapshot(t, instance, directory, 215, 4).Pages()
+				codec := newMemoryObjectCodec()
+
+				var client *Client
+				var err error
+				client, err = NewClient(ClientConfig{
+					ShareInstance:      instance,
+					MaxConcurrentLoads: 4,
+					Transport: PageTransportFunc(func(ctx context.Context, request ListRequest) ([]byte, error) {
+						return codec.LoadPagePayload(ctx, pages[request.PageIndex()])
+					}),
+					Verifier: ObjectVerifierFunc(func(
+						ctx context.Context,
+						share catalog.ShareInstance,
+						request ListRequest,
+						object []byte,
+					) (VerifiedObject, error) {
+						if request.PageIndex() == tc.stopIndex {
+							client.Stop()
+						}
+						return codec.Verify(ctx, share, request, object)
+					}),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+
+				cursor, err := client.OpenDirectoryPages(context.Background(), directory, tc.mode)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = cursor.Close() }()
+
+				for index := uint32(0); index < tc.stopIndex; index++ {
+					if _, ok, nextErr := cursor.Next(context.Background()); nextErr != nil || !ok {
+						t.Fatalf("page %d = (%v, %v)", index, ok, nextErr)
+					}
+				}
+				if _, ok, nextErr := cursor.Next(context.Background()); ok ||
+					!errors.Is(nextErr, ErrClientClosed) || errors.Is(nextErr, context.Canceled) {
+					t.Fatalf("Next after verifier Client.Stop = (ok=%v, err=%v), want ErrClientClosed", ok, nextErr)
+				}
+			})
+		}
+	})
+
+	t.Run("caller context cancellation retains precedence over Client.Stop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			instance := shareInstance(t, 216)
+			directory := directoryID(t, 217)
+			pages := multiPageSnapshot(t, instance, directory, 218, 4).Pages()
+			codec := newMemoryObjectCodec()
+
+			page1Blocked := make(chan struct{})
+			var page1Once sync.Once
+			client, err := NewClient(ClientConfig{
+				ShareInstance:      instance,
+				MaxConcurrentLoads: 4,
+				Transport: PageTransportFunc(func(ctx context.Context, request ListRequest) ([]byte, error) {
+					if request.PageIndex() == 0 {
+						return codec.LoadPagePayload(ctx, pages[0])
+					}
+					if request.PageIndex() == 1 {
+						page1Once.Do(func() { close(page1Blocked) })
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}),
+				Verifier: codec,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+
+			cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadContinuous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = cursor.Close() }()
+
+			if _, ok, err := cursor.Next(context.Background()); err != nil || !ok {
+				t.Fatalf("page 0 = (%v, %v)", ok, err)
+			}
+			<-page1Blocked
+
+			callerCtx, callerCancel := context.WithCancel(context.Background())
+			nextDone := make(chan error, 1)
+			go func() {
+				_, _, nextErr := cursor.Next(callerCtx)
+				nextDone <- nextErr
+			}()
+			synctest.Wait()
+
+			callerCancel()
+			client.Stop()
+			synctest.Wait()
+			if err := <-nextDone; !errors.Is(err, context.Canceled) || errors.Is(err, ErrClientClosed) {
+				t.Fatalf("caller-canceled Next with Client.Stop = %v, want context.Canceled", err)
+			}
+		})
+	})
 }
 
 func catalogPageWithChain(

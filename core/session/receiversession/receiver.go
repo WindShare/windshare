@@ -454,20 +454,30 @@ func (runtime *Runtime) CleanupError() error {
 }
 
 func (runtime *Runtime) BeginClose() {
-	if runtime != nil {
-		// Receiver callbacks may request shutdown themselves. Component Stop methods
-		// freeze/cancel without joining; the runtime owner performs ordered joins in
-		// finalization so cached plaintext and new lane attempts disappear immediately.
-		runtime.clearPrefetchedDirectories()
-		if runtime.access != nil {
-			runtime.access.Stop()
-		}
-		runtime.catalog.Stop()
-		runtime.revisions.stop()
-		runtime.broker.Stop()
-		runtime.laneSet.Stop()
-		runtime.core.BeginClose()
+	if runtime == nil {
+		return
 	}
+	// Claim termination and cancel session lifetime before stopping owned
+	// components so callers woken by a component Stop never observe a live
+	// Lifetime() and misclassify teardown as caller cancellation or a local
+	// dependency fault. Publish only after every component is frozen.
+	var claim sessioncore.TerminationClaim
+	if runtime.core != nil {
+		claim = runtime.core.ClaimTermination(sessioncore.TerminationForcedClose)
+		runtime.core.CancelLifetime()
+	}
+	// Receiver callbacks may request shutdown themselves. Component Stop methods
+	// freeze/cancel without joining; the runtime owner performs ordered joins in
+	// finalization so cached plaintext and new lane attempts disappear immediately.
+	runtime.clearPrefetchedDirectories()
+	if runtime.access != nil {
+		runtime.access.Stop()
+	}
+	runtime.catalog.Stop()
+	runtime.revisions.stop()
+	runtime.broker.Stop()
+	runtime.laneSet.Stop()
+	claim.Publish()
 }
 
 func (runtime *Runtime) WaitClosed() {
