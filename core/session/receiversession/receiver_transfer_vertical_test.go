@@ -216,11 +216,49 @@ func TestResolveShapeAndTransferJobReuseRootCatalogPageOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = cursor.Close() }()
-	if _, ok, err := cursor.Next(context.Background()); err != nil || !ok {
+	rootPage, ok, err := cursor.Next(context.Background())
+	if err != nil || !ok {
 		t.Fatalf("subsequent live fetch = (%v, %v)", ok, err)
 	}
 	if got := verifier.count(fixture.syntheticRoot); got != 2 {
 		t.Fatalf("root catalog RPCs after subsequent live open = %d, want 2", got)
+	}
+
+	// Generation-aware invalidation preserves matching generations and drops stale ones.
+	if _, err := receiver.ResolveOrdinaryOutputShape(
+		context.Background(), selection, ordinaryoutput.DefaultShapeProbeBudgetV1,
+	); err != nil {
+		t.Fatal(err)
+	}
+	rpcAfterShape := verifier.count(fixture.syntheticRoot)
+	receiver.InvalidatePrefetchedDirectoryGeneration(catalog.DirectoryID{}, rootPage.Generation())
+	receiver.InvalidatePrefetchedDirectoryGeneration(fixture.syntheticRoot, catalog.DirectoryGeneration{})
+	receiver.InvalidatePrefetchedDirectoryGeneration(fixture.syntheticRoot, rootPage.Generation())
+	receiver.prefetchMu.Lock()
+	retainedCount, retainedBytes := len(receiver.prefetchedDirs), receiver.prefetchedBytes
+	receiver.prefetchMu.Unlock()
+	if retainedCount != 1 || retainedBytes == 0 {
+		t.Fatalf("matching generation invalidation cleared prefetch: count=%d bytes=%d", retainedCount, retainedBytes)
+	}
+	otherGen := rootPage.Generation()
+	otherGen[0] ^= 0xff
+	receiver.InvalidatePrefetchedDirectoryGeneration(fixture.syntheticRoot, otherGen)
+	receiver.prefetchMu.Lock()
+	retainedCount, retainedBytes = len(receiver.prefetchedDirs), receiver.prefetchedBytes
+	receiver.prefetchMu.Unlock()
+	if retainedCount != 0 || retainedBytes != 0 {
+		t.Fatalf("stale generation invalidation left prefetch: count=%d bytes=%d", retainedCount, retainedBytes)
+	}
+	liveAfterInvalidate, err := deps.OpenDirectoryPages(context.Background(), fixture.syntheticRoot, catalog.PageReadOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := liveAfterInvalidate.Next(context.Background()); err != nil || !ok {
+		t.Fatalf("live fetch after stale invalidation = (%v, %v)", ok, err)
+	}
+	_ = liveAfterInvalidate.Close()
+	if got := verifier.count(fixture.syntheticRoot); got != rpcAfterShape+1 {
+		t.Fatalf("root catalog RPCs after stale invalidation = %d, want %d", got, rpcAfterShape+1)
 	}
 
 	// Closing the runtime clears any prefetched cache and fails closed.

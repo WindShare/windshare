@@ -18,7 +18,16 @@ func (s *Session) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID
 	if !mode.Valid() {
 		return nil, catalogflow.ErrInvalidRequest
 	}
-	return s.openDirectoryPages(ctx, id, false, mode)
+	return s.openDirectoryPages(ctx, id, false, false, mode)
+}
+
+// OpenDirectoryPagesLive bypasses any consume-once transfer prefetch entry and
+// opens a pull-on-demand forward-only cursor directly on the live session.
+func (s *Session) OpenDirectoryPagesLive(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return s.openDirectoryPages(ctx, id, true, false, catalog.PageReadOnDemand)
 }
 
 type continuationShapeCatalog struct {
@@ -26,14 +35,14 @@ type continuationShapeCatalog struct {
 }
 
 func (c continuationShapeCatalog) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID) (catalog.DirectoryPageCursor, error) {
-	return c.session.openDirectoryPages(ctx, id, true, catalog.PageReadOnDemand)
+	return c.session.openDirectoryPages(ctx, id, true, true, catalog.PageReadOnDemand)
 }
 
-func (s *Session) openDirectoryPages(ctx context.Context, id catalog.DirectoryID, recordPrefetch bool, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
+func (s *Session) openDirectoryPages(ctx context.Context, id catalog.DirectoryID, live, recordPrefetch bool, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
 	cursor := &directoryCursor{
 		owner:          s,
 		directory:      id,
-		live:           recordPrefetch,
+		live:           live,
 		recordPrefetch: recordPrefetch,
 		mode:           mode,
 	}

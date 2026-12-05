@@ -177,7 +177,7 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPages(
 	return dependencies.openDirectoryPagesLive(ctx, directory, mode)
 }
 
-// OpenDirectoryPagesLive bypasses any shape-resolution prefetch cache and opens
+// OpenDirectoryPagesLive bypasses any prefetched directory cache and opens
 // a strictly pull-on-demand forward-only cursor directly on the live catalog client.
 func (dependencies receiverTransferDependencies) OpenDirectoryPagesLive(
 	ctx context.Context,

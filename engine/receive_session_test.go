@@ -499,6 +499,37 @@ func TestReceiveSessionMultiPageBrowseReusesCursorInO1(t *testing.T) {
 	if delta := ch.sentCount.Load() - beforeBack; delta != 0 {
 		t.Fatalf("cached backward page sent %d frames, want 0", delta)
 	}
+
+	// Single-page directory forceRefresh must bypass prefetchedDirs on every call.
+	for attempt := range 2 {
+		beforeRootRefresh := ch.sentCount.Load()
+		refreshedRoot, err := session.ListDirectoryPage(ctx, catalog.DirectoryID{}, 0, true)
+		if err != nil || len(refreshedRoot.Entries) != 1 {
+			t.Fatalf("forceRefresh root attempt %d = (%+v, %v)", attempt, refreshedRoot, err)
+		}
+		if delta := ch.sentCount.Load() - beforeRootRefresh; delta != 1 {
+			t.Fatalf("forceRefresh root attempt %d sent %d frames, want 1", attempt, delta)
+		}
+	}
+
+	// Intermediate-page forceRefresh on a completed <= 1 MiB multi-page directory must
+	// fetch live from page 0..1 and park a live cursor for page 2 (not a prefetched cursor).
+	beforeMidRefresh := ch.sentCount.Load()
+	refreshedPage1, err := session.ListDirectoryPage(ctx, wideID, 1, true)
+	if err != nil || refreshedPage1.PageIndex != 1 || refreshedPage1.PageCount != 3 {
+		t.Fatalf("forceRefresh wide page 1 = (%+v, %v)", refreshedPage1, err)
+	}
+	if delta := ch.sentCount.Load() - beforeMidRefresh; delta != 2 {
+		t.Fatalf("forceRefresh wide page 1 sent %d frames, want 2", delta)
+	}
+	beforeNextAfterRefresh := ch.sentCount.Load()
+	page2AfterRefresh, err := session.ListDirectoryPage(ctx, wideID, 2, false)
+	if err != nil || page2AfterRefresh.PageIndex != 2 || page2AfterRefresh.HasMore() {
+		t.Fatalf("page 2 after forceRefresh = (%+v, %v)", page2AfterRefresh, err)
+	}
+	if delta := ch.sentCount.Load() - beforeNextAfterRefresh; delta != 1 {
+		t.Fatalf("page 2 after forceRefresh sent %d frames, want 1 (live cursor)", delta)
+	}
 }
 
 func TestPipeFrameChannelConcurrentSendClose(t *testing.T) {

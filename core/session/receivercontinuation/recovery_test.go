@@ -403,11 +403,79 @@ func TestCatalogReplayPreservesCommitmentAndGenerationFence(t *testing.T) {
 	if _, err = s.OpenDirectoryPages(canceled, runtime.Descriptor().SyntheticRoot(), catalog.PageReadMode(99)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled OpenDirectoryPages err = %v, want context.Canceled", err)
 	}
+	if _, err = s.OpenDirectoryPagesLive(canceled, runtime.Descriptor().SyntheticRoot()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled OpenDirectoryPagesLive err = %v, want context.Canceled", err)
+	}
 	if _, err = s.ResolveOrdinaryOutputShape(context.Background(), transfer.SelectionSpec{}, ordinaryoutput.DefaultShapeProbeBudgetV1); err == nil {
 		t.Fatal("invalid selection accepted")
 	}
 	if _, err = s.NewTransferJob(transfer.ReceiveIntent{}, transfer.TransferJobID{}, nil, diagnostics.Sink{}); !errors.Is(err, transfer.ErrInvalidTransferJob) {
 		t.Fatal(err)
+	}
+}
+
+type countingSendChannel struct {
+	framechannel.Channel
+	sends atomic.Int32
+}
+
+func (c *countingSendChannel) Send(ctx context.Context, frame framechannel.Frame) error {
+	c.sends.Add(1)
+	return c.Channel.Send(ctx, frame)
+}
+
+func TestOpenDirectoryPagesLiveBypassesAndPreservesPrefetch(t *testing.T) {
+	f := newFixture(t)
+	senderCh, receiverCh := newPipe()
+	counted := &countingSendChannel{Channel: senderCh}
+	runtime := f.connectChannels(counted, receiverCh)
+	s, err := New(t.Context(), runtime, func(context.Context, *receiversession.Runtime) (*receiversession.Runtime, error) {
+		return nil, errors.New("unexpected replacement")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	root := runtime.Descriptor().SyntheticRoot()
+	rules, _ := transfer.NewSelectionRules(true, nil)
+	selection, _ := transfer.NewSelectionSpec(runtime.Descriptor().ShareInstance(), root, rules)
+	if _, err := s.ResolveOrdinaryOutputShape(t.Context(), selection, ordinaryoutput.DefaultShapeProbeBudgetV1); err != nil {
+		t.Fatal(err)
+	}
+
+	// OpenDirectoryPagesLive must bypass the transfer prefetch entry without consuming it.
+	beforeLive := counted.sends.Load()
+	live, err := s.OpenDirectoryPagesLive(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	livePage, exists, err := live.Next(t.Context())
+	if err != nil || !exists {
+		t.Fatalf("live root page = (%v, %v)", exists, err)
+	}
+	if err := live.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if counted.sends.Load() <= beforeLive {
+		t.Fatalf("OpenDirectoryPagesLive sent no wire frames: before=%d after=%d", beforeLive, counted.sends.Load())
+	}
+
+	// A subsequent OpenDirectoryPages consumer must still hit the untouched prefetch entry.
+	beforePrefetch := counted.sends.Load()
+	prefetched, err := s.OpenDirectoryPages(t.Context(), root, catalog.PageReadContinuous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefetchedPage, exists, err := prefetched.Next(t.Context())
+	if err != nil || !exists || prefetchedPage.Commitment() != livePage.Commitment() {
+		t.Fatalf("prefetched root = (%v, %v, %v)", prefetchedPage.Commitment(), exists, err)
+	}
+	if err := prefetched.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if counted.sends.Load() != beforePrefetch {
+		t.Fatalf("OpenDirectoryPages after live open sent %d wire frames, want 0 (prefetch hit)", counted.sends.Load()-beforePrefetch)
 	}
 }
 
