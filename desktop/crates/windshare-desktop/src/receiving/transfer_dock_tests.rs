@@ -115,7 +115,9 @@ fn dock_prioritizes_active_over_failed_paused_and_completed() {
 
     let dock = select_share_transfer_dock(&model, &session("inst-a"), |_| false).unwrap();
     assert_eq!(dock.primary.operation_id, "active-1");
-    assert_eq!(dock.extra_count, 3);
+    // Completed history stays represented (so it never leaks to the resume banner)
+    // but only unfinished/actionable extra transfers count toward the "+N more" badge.
+    assert_eq!(dock.extra_count, 2);
     assert_eq!(
         dock.represented_ops,
         vec!["active-1", "failed-1", "paused-1", "done-1"]

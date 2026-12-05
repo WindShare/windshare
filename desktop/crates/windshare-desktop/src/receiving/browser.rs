@@ -5,8 +5,8 @@ use super::{
         display_width_columns, host_entry_transfer_badges,
     },
     transfer_dock::{
-        CompletedScopeMatch, completed_scope_match, matching_resumable_transfers,
-        select_share_transfer_dock,
+        CompletedScopeMatch, EXPLORER_FOOTER_HEIGHT, ShareTransferDock, completed_scope_match,
+        matching_resumable_transfers, select_share_transfer_dock,
     },
 };
 use crate::{
@@ -20,7 +20,9 @@ use std::collections::HashMap;
 use windshare_host::{
     BrowseLoading, Model, ReceiveConnectivity, ReceiveSession, ReceiveSessionState,
 };
-use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row, text_tooltip};
+use windshare_ui::{
+    Button, ButtonStyle, COMPACT_WIDTH, Icon, Theme, Tone, column, icon, row, text_tooltip,
+};
 
 pub(super) struct ExplorerScope<'a> {
     pub model_revision: u64,
@@ -31,11 +33,17 @@ pub(super) struct ExplorerScope<'a> {
     pub inline_loading: Option<&'a BrowseLoading>,
 }
 
-struct FooterScope {
-    summary: super::state::SelectionSummary,
-    in_subdir: bool,
-    scope_path: Option<String>,
-    completed_scope: CompletedScopeMatch,
+pub(super) struct FooterScope {
+    pub summary: super::state::SelectionSummary,
+    pub in_subdir: bool,
+    pub scope_path: Option<String>,
+    pub completed_scope: CompletedScopeMatch,
+}
+
+enum ExplorerFooterMode<'a> {
+    Selection,
+    Transfer(ShareTransferDock<'a>),
+    Idle,
 }
 
 impl Desktop {
@@ -97,7 +105,13 @@ impl Desktop {
         } else {
             CompletedScopeMatch::None
         };
-        let dock_emphasizes_open = completed_scope != CompletedScopeMatch::None;
+        let footer_mode = if !summary.is_empty() {
+            ExplorerFooterMode::Selection
+        } else if let Some(active_dock) = dock {
+            ExplorerFooterMode::Transfer(active_dock)
+        } else {
+            ExplorerFooterMode::Idle
+        };
         let footer_scope = FooterScope {
             summary,
             in_subdir,
@@ -166,15 +180,22 @@ impl Desktop {
                 col.child(self.explorer_list_header(theme, &scope, window, cx))
             })
             .child(self.explorer_entry_list(theme, &scope, window, cx))
-            .when_some(dock.as_ref(), |col, active_dock| {
-                col.child(Self::explorer_transfer_dock(
-                    theme,
-                    active_dock,
-                    dock_emphasizes_open,
-                    cx,
-                ))
+            .child(match footer_mode {
+                ExplorerFooterMode::Transfer(active_dock) => {
+                    let compact = window.viewport_size().width < px(COMPACT_WIDTH);
+                    self.explorer_transfer_bar(
+                        theme,
+                        session,
+                        &active_dock,
+                        &footer_scope,
+                        compact,
+                        cx,
+                    )
+                }
+                ExplorerFooterMode::Selection | ExplorerFooterMode::Idle => {
+                    self.explorer_footer(theme, session, &footer_scope, cx)
+                }
             })
-            .child(self.explorer_footer(theme, session, &footer_scope, cx))
     }
 
     pub(super) fn session_stopped_banner(theme: Theme, cx: &Context<Self>) -> Div {
@@ -401,7 +422,7 @@ impl Desktop {
             )
     }
 
-    fn explorer_pagination_inline(
+    pub(super) fn explorer_pagination_inline(
         theme: Theme,
         session: &ReceiveSession,
         cx: &Context<Self>,
@@ -457,7 +478,6 @@ impl Desktop {
         let summary = footer.summary;
         let scope_path = footer.scope_path.clone();
         let scope_name = session.current_directory_name().map(str::to_owned);
-        let has_pagination = session.page_index > 0 || session.has_more;
 
         let (primary_label, primary_icon, primary_style) = if !summary.is_empty() {
             (
@@ -465,22 +485,11 @@ impl Desktop {
                 Icon::Download,
                 ButtonStyle::Primary,
             )
-        } else if footer.completed_scope == CompletedScopeMatch::ExactScope {
-            (
-                locale.text(Text::Redownload).to_owned(),
-                Icon::Refresh,
-                ButtonStyle::Secondary,
-            )
         } else if footer.in_subdir {
-            let style = if footer.completed_scope == CompletedScopeMatch::WholeShare {
-                ButtonStyle::Secondary
-            } else {
-                ButtonStyle::Primary
-            };
             (
                 locale.text(Text::ReceiveCurrentFolder).to_owned(),
                 Icon::Download,
-                style,
+                ButtonStyle::Primary,
             )
         } else {
             (
@@ -492,6 +501,7 @@ impl Desktop {
 
         row()
             .flex_shrink_0()
+            .min_h(px(EXPLORER_FOOTER_HEIGHT))
             .justify_between()
             .flex_wrap()
             .gap(px(12.))
@@ -501,9 +511,6 @@ impl Desktop {
             .border_color(theme.border())
             .bg(theme.surface())
             .child(Self::save_folder_picker("explorer-save-folder", cx))
-            .when(has_pagination, |el| {
-                el.child(Self::explorer_pagination_inline(theme, session, cx))
-            })
             .child(
                 row()
                     .max_w_full()

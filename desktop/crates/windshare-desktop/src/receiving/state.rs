@@ -1,7 +1,10 @@
-use super::preview_controller::{ActiveReceivePreview, drop_preview_image};
 pub use super::transfer_binding::{
     EntryTransferBadge, find_inline_single_file_transfer, host_entry_transfer_badge,
     host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
+};
+use super::{
+    preview_controller::{ActiveReceivePreview, drop_preview_image},
+    progress_motion::TransferPresentationState,
 };
 use crate::localization::{Language, Text};
 use gpui::{App, AppContext, Context, Entity, FocusHandle, Task, Window};
@@ -393,6 +396,9 @@ pub struct ReceiveUiState {
     auto_preview_attempted: Option<(String, String)>,
     browse_loading_visible: bool,
     browse_loading_timer: Option<Task<()>>,
+    pub transfer_motion: TransferPresentationState,
+    statusbar_receive_visible: bool,
+    statusbar_receive_timer: Option<Task<()>>,
 }
 
 impl ReceiveUiState {
@@ -418,7 +424,27 @@ impl ReceiveUiState {
             auto_preview_attempted: None,
             browse_loading_visible: false,
             browse_loading_timer: None,
+            transfer_motion: TransferPresentationState::default(),
+            statusbar_receive_visible: false,
+            statusbar_receive_timer: None,
         }
+    }
+
+    pub const fn statusbar_receive_visible(&self) -> bool {
+        self.statusbar_receive_visible
+    }
+
+    pub fn set_statusbar_receive_visible(&mut self, visible: bool) {
+        self.statusbar_receive_visible = visible;
+        self.statusbar_receive_timer = None;
+    }
+
+    pub const fn has_statusbar_receive_timer(&self) -> bool {
+        self.statusbar_receive_timer.is_some()
+    }
+
+    pub fn set_statusbar_receive_timer(&mut self, timer: Task<()>) {
+        self.statusbar_receive_timer = Some(timer);
     }
 
     pub const fn browse_loading_visible(&self) -> bool {

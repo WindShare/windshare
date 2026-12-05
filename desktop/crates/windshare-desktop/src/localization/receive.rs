@@ -148,13 +148,6 @@ impl Language {
         }
     }
 
-    pub fn discovering_files_progress(self, published: u64, discovered: u64) -> String {
-        match self {
-            Self::English => format!("{published} / {discovered}+ files"),
-            Self::SimplifiedChinese => format!("{published} / {discovered}+ 个文件"),
-        }
-    }
-
     pub fn saved_bytes_label(self, bytes: u64) -> String {
         let formatted = Self::format_bytes(bytes);
         match self {

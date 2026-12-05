@@ -4,7 +4,7 @@ mod summary;
 
 pub use state::{
     ActiveReceiveSummary, TransferCounts, TransferFilter, TransferSection,
-    summarize_active_receives,
+    summarize_active_receives, transfer_status_presentation,
 };
 
 use crate::{

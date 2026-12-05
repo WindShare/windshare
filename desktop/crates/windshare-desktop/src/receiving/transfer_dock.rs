@@ -1,19 +1,33 @@
-use super::state::{LONG_NAME_TOOLTIP_COLUMNS, display_width_columns, file_icon_for_name};
+use super::{
+    browser::FooterScope,
+    browser_table as table,
+    state::{LONG_NAME_TOOLTIP_COLUMNS, display_width_columns, file_icon_for_name},
+};
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
     model::{Action, Page},
+    transfers::transfer_status_presentation,
 };
-use gpui::{Div, FontWeight, prelude::*, px};
+use gpui::{Div, FontWeight, div, prelude::*, px};
+use std::time::Instant;
 use windshare_host::{
     Model, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
 };
-use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row, text_tooltip};
+use windshare_ui::{
+    Button, ButtonStyle, FONT, Icon, LARGE_BUTTON_HEIGHT, Theme, Tone, column, row,
+    tabular_figures, text_tooltip,
+};
 
 #[cfg(test)]
 #[path = "transfer_dock_tests.rs"]
 mod tests;
+
+/// Matches `LARGE_BUTTON_HEIGHT` plus symmetric 14px vertical padding so switching
+/// between idle actions, active transfer progress, and completion never shifts the
+/// file list above by even a single pixel.
+pub(super) const EXPLORER_FOOTER_HEIGHT: f32 = LARGE_BUTTON_HEIGHT + 28.;
 
 pub(super) struct ShareTransferDock<'a> {
     pub primary: &'a ReceiveTransfer,
@@ -31,7 +45,7 @@ pub(super) enum CompletedScopeMatch {
 }
 
 /// Classifies whether a visible completed transfer already covers the footer's default
-/// download scope so the footer can yield primary visual emphasis to "Open folder".
+/// download scope so the unified bar can yield primary emphasis to "Open folder".
 pub(super) fn completed_scope_match(
     transfer: &ReceiveTransfer,
     scope_path: Option<&str>,
@@ -122,18 +136,28 @@ pub(super) fn select_share_transfer_dock<'a>(
         .iter()
         .map(|transfer| transfer.operation_id.as_str())
         .collect();
+    // Only badge additional transfers that still require attention or are actively running;
+    // historical completed downloads belong in Transfers without crowding the live bar.
+    let extra_count = matched[1..]
+        .iter()
+        .filter(|transfer| transfer.state != ReceiveTransferState::Completed)
+        .count();
     Some(ShareTransferDock {
         primary: matched[0],
-        extra_count: matched.len().saturating_sub(1),
+        extra_count,
         represented_ops,
     })
 }
 
 fn dock_icon_and_tone(transfer: &ReceiveTransfer) -> (Icon, Tone) {
-    let symbol = match transfer.kind {
-        ReceiveTransferKind::File => file_icon_for_name(&transfer.name).0,
-        ReceiveTransferKind::Directory => Icon::Folder,
-        ReceiveTransferKind::Selection => Icon::Download,
+    let symbol = match transfer.state {
+        ReceiveTransferState::Completed => Icon::Check,
+        ReceiveTransferState::Failed | ReceiveTransferState::Partial => Icon::Alert,
+        _ => match transfer.kind {
+            ReceiveTransferKind::File => file_icon_for_name(&transfer.name).0,
+            ReceiveTransferKind::Directory => Icon::Folder,
+            ReceiveTransferKind::Selection => Icon::Download,
+        },
     };
     let tone = match transfer.state {
         ReceiveTransferState::Completed => Tone::Mint,
@@ -145,11 +169,46 @@ fn dock_icon_and_tone(transfer: &ReceiveTransfer) -> (Icon, Tone) {
     (symbol, tone)
 }
 
+fn compact_transfer_subtitle(
+    transfer: &ReceiveTransfer,
+    locale: Language,
+) -> (String, Option<Tone>) {
+    let status = transfer_status_presentation(transfer);
+    let (status_label, status_tone) = if let Some((badge_text, tone)) = status.status_badge {
+        (Some(locale.text(badge_text)), Some(tone))
+    } else {
+        let tone = match transfer.state {
+            ReceiveTransferState::Failed => Some(Tone::Rose),
+            ReceiveTransferState::Partial | ReceiveTransferState::Reconnecting => Some(Tone::Peach),
+            _ => None,
+        };
+        (status.caption.map(|text| locale.text(text)), tone)
+    };
+    let facts = Desktop::transfer_progress_facts(transfer, locale);
+    let mut parts = Vec::new();
+    if let Some(label) = status_label {
+        parts.push(label.to_owned());
+    }
+    if !facts.is_empty() {
+        parts.push(facts);
+    }
+    if status.share_ended && transfer.state != ReceiveTransferState::Completed {
+        parts.push(locale.text(Text::ShareEnded).to_owned());
+    }
+    (parts.join(" · "), status_tone)
+}
+
 impl Desktop {
-    pub(super) fn explorer_transfer_dock(
+    /// Unified explorer bottom bar when a transfer owns the footer in place.
+    /// Keeps the exact height of the idle action bar with a top-edge progress strip
+    /// and left/right anchored telemetry so the file list never shifts or jitters.
+    pub(super) fn explorer_transfer_bar(
+        &self,
         theme: Theme,
+        session: &ReceiveSession,
         dock: &ShareTransferDock<'_>,
-        emphasize_open: bool,
+        footer: &FooterScope,
+        compact: bool,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
@@ -160,122 +219,163 @@ impl Desktop {
         } else {
             Language::safe_display_name(&transfer.name)
         };
-        let fraction = transfer.progress_fraction();
-        let percent = fraction.map(|ratio| format!("{:.0}%", (ratio * 100.0).trunc()));
-        let show_indeterminate = fraction.is_none() && transfer.is_active();
-        let metrics = Self::transfer_metrics_summary(transfer, locale);
+        let completed = transfer.state == ReceiveTransferState::Completed;
+        let motion = self.receive_ui.transfer_motion.progress_motion(transfer);
+        let percent = (!completed)
+            .then(|| transfer.progress_fraction())
+            .flatten()
+            .map(|ratio| format!("{:.0}%", (ratio * 100.0).trunc()));
+        let show_eta = self
+            .receive_ui
+            .transfer_motion
+            .should_show_eta(transfer, Instant::now());
+        let live_rate = Self::transfer_live_rate(transfer, locale, show_eta);
+        let (subtitle, subtitle_tone) = compact_transfer_subtitle(transfer, locale);
         let error_caption = Self::transfer_error_caption(theme, transfer, locale);
 
-        let card = column()
-            .px(px(14.))
-            .py(px(11.))
-            .gap(px(8.))
-            .rounded(px(14.))
-            .bg(theme.inset())
-            .border_1()
+        let identity = row()
+            .flex_1()
+            .min_w_0()
+            .gap(px(12.))
+            .child(theme.icon_tile(symbol, tone, 38.))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child({
+                        let long_name =
+                            display_width_columns(&display_name) > LONG_NAME_TOOLTIP_COLUMNS;
+                        theme
+                            .label(display_name.clone(), 15.)
+                            .id("dock-transfer-name")
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(px(22.))
+                            .min_w_0()
+                            .truncate()
+                            .when(long_name, |node| node.tooltip(text_tooltip(display_name)))
+                    })
+                    .child(
+                        theme
+                            .caption(subtitle)
+                            .h(px(20.))
+                            .line_height(px(20.))
+                            .font_features(tabular_figures())
+                            .whitespace_nowrap()
+                            .truncate()
+                            .when_some(subtitle_tone, |el, accent| {
+                                el.text_color(accent.text(theme))
+                            }),
+                    ),
+            );
+
+        let telemetry = (percent.is_some() || live_rate.is_some()).then(|| {
+            row()
+                .flex_shrink_0()
+                .gap(px(8.))
+                .pr(px(4.))
+                .when_some(percent, |el, pct| {
+                    el.child(
+                        theme
+                            .label(pct, 14.)
+                            .font_family(FONT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_features(tabular_figures())
+                            .whitespace_nowrap()
+                            .text_color(tone.text(theme)),
+                    )
+                })
+                .when_some(live_rate, |el, rate| {
+                    el.child(
+                        theme
+                            .caption(rate)
+                            .font_features(tabular_figures())
+                            .whitespace_nowrap(),
+                    )
+                })
+        });
+
+        column()
+            .relative()
+            .flex_shrink_0()
+            .border_t_1()
             .border_color(theme.border())
+            .bg(theme.surface())
+            .when_some(motion, |el, bar_motion| {
+                el.child(
+                    theme
+                        .edge_progress(bar_motion, tone, cx.reduce_motion())
+                        .absolute()
+                        .top(px(-1.))
+                        .left_0()
+                        .right_0(),
+                )
+            })
             .child(
                 row()
+                    .min_h(px(EXPLORER_FOOTER_HEIGHT))
                     .justify_between()
-                    .gap(px(10.))
+                    .gap(px(14.))
+                    .px(px(table::GUTTER))
+                    .py(px(14.))
+                    .child(identity)
                     .child(
                         row()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(10.))
-                            .child(theme.icon_tile(symbol, tone, 30.))
-                            .child({
-                                let long_name = display_width_columns(&display_name)
-                                    > LONG_NAME_TOOLTIP_COLUMNS;
-                                theme
-                                    .label(display_name.clone(), 14.)
-                                    .id("dock-transfer-name")
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .when(long_name, |node| {
-                                        node.tooltip(text_tooltip(display_name))
-                                    })
-                            }),
-                    )
-                    .child(
-                        row()
-                            .gap(px(6.))
                             .flex_shrink_0()
-                            .when_some(percent, |el, pct| {
-                                el.child(
-                                    theme
-                                        .label(pct, 13.)
-                                        .font_family(FONT)
-                                        .text_color(tone.text(theme)),
-                                )
-                            })
+                            .gap(px(8.))
+                            .when_some(telemetry, gpui::ParentElement::child)
                             .child(Self::dock_transfer_actions(
+                                session,
                                 transfer,
                                 dock.extra_count,
-                                emphasize_open,
+                                footer,
+                                compact,
                                 cx,
                             )),
                     ),
             )
-            .when_some(fraction, |col, ratio| {
-                col.child(theme.progress(ratio, tone))
+            .when_some(error_caption, |col, caption| {
+                col.child(div().px(px(table::GUTTER)).pb(px(12.)).child(caption))
             })
-            .when(show_indeterminate, |col| {
-                col.child(theme.indeterminate_progress(tone, cx.reduce_motion()))
-            })
-            .child(
-                row()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(Self::transfer_status_and_route(theme, transfer, locale))
-                    .when(!metrics.is_empty(), |el| el.child(theme.caption(metrics))),
-            )
-            .when_some(error_caption, gpui::ParentElement::child);
-
-        column()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(theme.border())
-            .px(px(16.))
-            .py(px(10.))
-            .child(card)
     }
 
     fn dock_transfer_actions(
+        session: &ReceiveSession,
         transfer: &ReceiveTransfer,
         extra_count: usize,
-        emphasize_open: bool,
+        footer: &FooterScope,
+        compact: bool,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
         let op_id = transfer.operation_id.clone();
-        let mut actions = row().gap(px(4.)).flex_shrink_0();
+        let mut actions = row().gap(px(if compact { 6. } else { 8. })).flex_shrink_0();
+
+        if transfer.state == ReceiveTransferState::Completed {
+            actions = Self::append_completed_bar_actions(
+                actions,
+                session,
+                transfer,
+                extra_count,
+                footer,
+                compact,
+                cx,
+            );
+            return actions.child(Self::dock_dismiss_button(op_id, cx));
+        }
 
         if transfer.can_reveal_output() {
             let target = transfer.reveal_target().to_owned();
-            let button = if transfer.state == ReceiveTransferState::Completed {
-                let style = if emphasize_open {
-                    ButtonStyle::Primary
-                } else {
-                    ButtonStyle::Secondary
-                };
-                Button::new("dock-open-folder", locale.text(Text::OpenFolder))
-                    .icon(Icon::Folder)
-                    .style(style)
-                    .compact()
-            } else {
+            actions = actions.child(
                 Button::new("dock-open-folder", "")
                     .icon(Icon::Folder)
                     .style(ButtonStyle::Ghost)
                     .compact()
                     .tooltip(locale.text(Text::OpenFolder))
-            };
-            actions = actions.child(button.on_press(cx.listener(move |this, (), _, cx| {
-                this.reveal_received_path(&target, cx);
-            })));
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.reveal_received_path(&target, cx);
+                    })),
+            );
         }
         actions = Self::append_dock_pause_and_recovery(actions, transfer, cx);
         if transfer.can_discard {
@@ -297,19 +397,146 @@ impl Desktop {
                     })),
             );
         }
+        actions = Self::append_dock_transfers_link(actions, extra_count, true, compact, cx);
+        if !transfer.is_active() {
+            actions = actions.child(Self::dock_dismiss_button(op_id, cx));
+        }
+        actions
+    }
+
+    fn append_completed_bar_actions(
+        mut actions: Div,
+        session: &ReceiveSession,
+        transfer: &ReceiveTransfer,
+        extra_count: usize,
+        footer: &FooterScope,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let session_id = session.session_id.clone();
+        let scope_path = footer.scope_path.clone();
+        let scope_name = session.current_directory_name().map(str::to_owned);
+        let can_download = session.can_download();
+
+        actions = Self::append_dock_transfers_link(actions, extra_count, false, compact, cx);
+
+        if footer.completed_scope == CompletedScopeMatch::ExactScope {
+            let redownload = if compact {
+                Button::new("dock-scope-redownload", "")
+                    .icon(Icon::Refresh)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .tooltip(locale.text(Text::Redownload))
+            } else {
+                Button::new("dock-scope-redownload", locale.text(Text::Redownload))
+                    .icon(Icon::Refresh)
+                    .style(ButtonStyle::Secondary)
+            };
+            actions = actions.child(redownload.disabled(!can_download).on_press(cx.listener(
+                move |this, (), _, cx| {
+                    this.download_explorer_selection(
+                        session_id.clone(),
+                        scope_path.clone(),
+                        scope_name.clone(),
+                        cx,
+                    );
+                },
+            )));
+            if transfer.can_reveal_output() {
+                let target = transfer.reveal_target().to_owned();
+                let mut open = Button::new("dock-open-folder", locale.text(Text::OpenFolder))
+                    .icon(Icon::Folder)
+                    .style(ButtonStyle::Primary);
+                if compact {
+                    open = open.compact();
+                }
+                actions = actions.child(open.on_press(cx.listener(move |this, (), _, cx| {
+                    this.reveal_received_path(&target, cx);
+                })));
+            }
+            return actions;
+        }
+
+        if transfer.can_reveal_output() {
+            let target = transfer.reveal_target().to_owned();
+            let open = if compact {
+                Button::new("dock-open-folder", "")
+                    .icon(Icon::Folder)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .tooltip(locale.text(Text::OpenFolder))
+            } else {
+                Button::new("dock-open-folder", locale.text(Text::OpenFolder))
+                    .icon(Icon::Folder)
+                    .style(ButtonStyle::Secondary)
+            };
+            actions = actions.child(open.on_press(cx.listener(move |this, (), _, cx| {
+                this.reveal_received_path(&target, cx);
+            })));
+        }
+        let scope_label = if footer.in_subdir {
+            locale.text(Text::ReceiveCurrentFolder)
+        } else {
+            locale.text(Text::ReceiveAll)
+        };
+        let scope_style = if footer.completed_scope == CompletedScopeMatch::WholeShare {
+            ButtonStyle::Secondary
+        } else {
+            ButtonStyle::Primary
+        };
+        let mut scope_btn = Button::new("dock-scope-download", scope_label)
+            .icon(Icon::Download)
+            .style(scope_style);
+        if compact {
+            scope_btn = scope_btn.compact();
+        }
+        actions.child(scope_btn.disabled(!can_download).on_press(cx.listener(
+            move |this, (), _, cx| {
+                this.download_explorer_selection(
+                    session_id.clone(),
+                    scope_path.clone(),
+                    scope_name.clone(),
+                    cx,
+                );
+            },
+        )))
+    }
+
+    fn append_dock_transfers_link(
+        mut actions: Div,
+        extra_count: usize,
+        show_icon_when_single: bool,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
         if extra_count > 0 {
-            actions = actions.child(
+            let badge = locale.more_transfers_badge(extra_count);
+            let button = if compact {
                 Self::button(
                     "dock-more-transfers",
-                    locale.more_transfers_badge(extra_count),
+                    "",
                     Icon::Activity,
                     ButtonStyle::Ghost,
                     Action::Navigate(Page::Transfers),
                     cx,
                 )
-                .compact(),
-            );
-        } else if transfer.state != ReceiveTransferState::Completed {
+                .compact()
+                .tooltip(badge)
+            } else {
+                Self::button(
+                    "dock-more-transfers",
+                    badge,
+                    Icon::Activity,
+                    ButtonStyle::Ghost,
+                    Action::Navigate(Page::Transfers),
+                    cx,
+                )
+                .compact()
+            };
+            actions = actions.child(button);
+        } else if show_icon_when_single {
             actions = actions.child(
                 Self::button(
                     "dock-view-transfers",
@@ -323,21 +550,20 @@ impl Desktop {
                 .tooltip(locale.text(Text::ViewTransfers)),
             );
         }
-        if !transfer.is_active() {
-            let dismiss_id = op_id;
-            actions = actions.child(
-                Button::new("dock-hide", "")
-                    .icon(Icon::Close)
-                    .style(ButtonStyle::Ghost)
-                    .compact()
-                    .tooltip(locale.text(Text::HideTransferSummary))
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.receive_ui.dismiss_dock_transfer(&dismiss_id);
-                        cx.notify();
-                    })),
-            );
-        }
         actions
+    }
+
+    fn dock_dismiss_button(operation_id: String, cx: &Context<Self>) -> Button {
+        let locale = language(cx);
+        Button::new("dock-hide", "")
+            .icon(Icon::Close)
+            .style(ButtonStyle::Ghost)
+            .compact()
+            .tooltip(locale.text(Text::HideTransferSummary))
+            .on_press(cx.listener(move |this, (), _, cx| {
+                this.receive_ui.dismiss_dock_transfer(&operation_id);
+                cx.notify();
+            }))
     }
 
     fn append_dock_pause_and_recovery(

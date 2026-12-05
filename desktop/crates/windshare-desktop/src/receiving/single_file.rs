@@ -12,13 +12,15 @@ use crate::{
     motion::reveal,
 };
 use gpui::{Div, FocusHandle, prelude::*, px};
-use std::fmt::Write as _;
+use std::{fmt::Write as _, time::Instant};
 use windshare_host::{
     Model, ReceiveEntry, ReceivePreviewMode, ReceiveRecoveryIntent, ReceiveSelection,
     ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
 };
-use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, icon, row};
+use windshare_ui::{
+    Button, ButtonStyle, FONT, Icon, Theme, Tone, column, icon, row, tabular_figures,
+};
 
 impl Desktop {
     pub(super) fn pending_resume_mismatch(
@@ -288,7 +290,7 @@ impl Desktop {
                         cx,
                     )
                 },
-                |transfer| Self::inline_single_file_transfer(theme, transfer, cx),
+                |transfer| self.inline_single_file_transfer(theme, transfer, cx),
             ))
     }
 
@@ -357,6 +359,7 @@ impl Desktop {
     }
 
     fn inline_single_file_transfer(
+        &self,
         theme: Theme,
         transfer: &ReceiveTransfer,
         cx: &Context<Self>,
@@ -371,8 +374,12 @@ impl Desktop {
             _ => Tone::Lavender,
         };
         let percent = fraction.map(|ratio| format!("{:.0}%", (ratio * 100.0).trunc()));
-        let show_indeterminate = fraction.is_none() && transfer.is_active();
-        let metrics = Self::transfer_metrics_summary(transfer, locale);
+        let motion = self.receive_ui.transfer_motion.progress_motion(transfer);
+        let show_eta = self
+            .receive_ui
+            .transfer_motion
+            .should_show_eta(transfer, Instant::now());
+        let metrics = Self::transfer_metrics_summary(transfer, locale, show_eta);
 
         column()
             .w_full()
@@ -389,17 +396,17 @@ impl Desktop {
                             theme
                                 .label(pct, 15.)
                                 .font_family(FONT)
+                                .font_features(tabular_figures())
                                 .text_color(bar_tone.text(theme)),
                         )
                     }),
             )
-            .when_some(fraction, |col, ratio| {
-                col.child(theme.progress(ratio, bar_tone))
+            .when_some(motion, |col, bar_motion| {
+                col.child(theme.smooth_progress(bar_motion, bar_tone, cx.reduce_motion()))
             })
-            .when(show_indeterminate, |col| {
-                col.child(theme.indeterminate_progress(bar_tone, cx.reduce_motion()))
+            .when(!metrics.is_empty(), |col| {
+                col.child(theme.caption(metrics).font_features(tabular_figures()))
             })
-            .when(!metrics.is_empty(), |col| col.child(theme.caption(metrics)))
             .when_some(
                 Self::transfer_error_caption(theme, transfer, locale),
                 gpui::ParentElement::child,

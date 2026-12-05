@@ -14,7 +14,8 @@ use crate::{
 use gpui::{Div, FontWeight, Role, Stateful, Window, div, prelude::*, px};
 use windshare_host::{ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveTransferKind};
 use windshare_ui::{
-    Button, ButtonStyle, Icon, StatefulHover, Theme, Tone, column, icon, row, text_tooltip,
+    Button, ButtonStyle, Icon, StatefulHover, Theme, Tone, column, icon, row, tabular_figures,
+    text_tooltip,
 };
 
 enum OpenEntry {
@@ -184,7 +185,11 @@ impl Desktop {
         let selected = state != EntrySelectionState::Unselected;
         let selected_surface = table::SELECTION_TONE.surface(theme);
         let size = div().when_some(entry.size, |el, bytes| {
-            el.child(theme.caption(Language::format_bytes(bytes)))
+            el.child(
+                theme
+                    .caption(Language::format_bytes(bytes))
+                    .font_features(tabular_figures()),
+            )
         });
         table::columns(
             check,

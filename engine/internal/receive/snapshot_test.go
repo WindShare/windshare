@@ -112,3 +112,102 @@ func TestTrackerProjectsProgressSpeedThrottlingAndSettlement(t *testing.T) {
 		t.Fatalf("final snapshot = %+v", final)
 	}
 }
+
+func TestTrackerThrottlesSmallFileBurstsAndKeepsRollingSpeedWindow(t *testing.T) {
+	tracker := NewTracker("/tmp/out")
+	notifications := 0
+	tracker.BindNotify(func() { notifications++ })
+
+	t0 := time.Unix(200, 0)
+	tracker.UpdateProgress(t0, transfer.ReceiveProgressSnapshot{
+		Discovery:          transfer.DiscoveryOpen,
+		DiscoveredFiles:    1,
+		DiscoveredBytes:    1000,
+		NewlyVerifiedBytes: 0,
+		CountersExact:      true,
+	}, downloadmetrics.Snapshot{}, false)
+	if notifications != 1 {
+		t.Fatalf("initial notifications = %d, want 1", notifications)
+	}
+
+	// Simulate 100 small files discovered and published over 200ms (2ms apart).
+	// Routine per-file counter growth must stay throttled within the 250ms cadence,
+	// and the rolling speed window must retain the t0 anchor rather than collapsing.
+	for i := uint64(1); i <= 100; i++ {
+		at := t0.Add(time.Duration(i*2) * time.Millisecond)
+		tracker.UpdateProgress(at, transfer.ReceiveProgressSnapshot{
+			Discovery:          transfer.DiscoveryOpen,
+			DiscoveredFiles:    i + 1,
+			DiscoveredBytes:    (i + 1) * 1000,
+			PublishedFiles:     i,
+			PublishedBytes:     i * 1000,
+			VerifiedBytes:      i * 1000,
+			NewlyVerifiedBytes: i * 1000,
+			FileOutcomes:       transfer.FileOutcomeSummary{DownloadedFiles: i},
+			CountersExact:      true,
+		}, downloadmetrics.Snapshot{}, false)
+	}
+	if notifications != 1 {
+		t.Fatalf("notifications during 200ms burst = %d, want 1", notifications)
+	}
+	// Follow with 30 metadata-only discovery events over 30ms (0 new bytes);
+	// speed must not collapse to 0 because the rolling window still spans t0.
+	for i := uint64(1); i <= 30; i++ {
+		at := t0.Add(200*time.Millisecond + time.Duration(i)*time.Millisecond)
+		tracker.UpdateProgress(at, transfer.ReceiveProgressSnapshot{
+			Discovery:          transfer.DiscoveryOpen,
+			DiscoveredFiles:    101 + i,
+			DiscoveredBytes:    (101 + i) * 1000,
+			PublishedFiles:     100,
+			PublishedBytes:     100_000,
+			VerifiedBytes:      100_000,
+			NewlyVerifiedBytes: 100_000,
+			FileOutcomes:       transfer.FileOutcomeSummary{DownloadedFiles: 100},
+			CountersExact:      true,
+		}, downloadmetrics.Snapshot{}, false)
+	}
+	if got := tracker.Snapshot().BytesPerSecond; got == 0 {
+		t.Fatalf("speed collapsed to 0 during metadata burst")
+	}
+
+	// Exceptional file failures must still wake observers immediately.
+	tracker.UpdateProgress(t0.Add(240*time.Millisecond), transfer.ReceiveProgressSnapshot{
+		Discovery:          transfer.DiscoveryOpen,
+		DiscoveredFiles:    131,
+		DiscoveredBytes:    131_000,
+		PublishedFiles:     100,
+		PublishedBytes:     100_000,
+		VerifiedBytes:      100_000,
+		NewlyVerifiedBytes: 100_000,
+		FileOutcomes: transfer.FileOutcomeSummary{
+			DownloadedFiles: 100,
+			FailedFiles:     1,
+		},
+		CountersExact: true,
+	}, downloadmetrics.Snapshot{}, false)
+	if notifications != 2 {
+		t.Fatalf("notifications after file failure = %d, want 2", notifications)
+	}
+
+	// Advancing past the speed window with no additional bytes cleanly decays speed to 0.
+	for step := 1; step <= 14; step++ {
+		at := t0.Add(time.Duration(step) * 300 * time.Millisecond)
+		tracker.UpdateProgress(at, transfer.ReceiveProgressSnapshot{
+			Discovery:          transfer.DiscoveryOpen,
+			DiscoveredFiles:    131,
+			DiscoveredBytes:    131_000,
+			PublishedFiles:     100,
+			PublishedBytes:     100_000,
+			VerifiedBytes:      100_000,
+			NewlyVerifiedBytes: 100_000,
+			FileOutcomes: transfer.FileOutcomeSummary{
+				DownloadedFiles: 100,
+				FailedFiles:     1,
+			},
+			CountersExact: true,
+		}, downloadmetrics.Snapshot{}, false)
+	}
+	if got := tracker.Snapshot().BytesPerSecond; got != 0 {
+		t.Fatalf("stalled speed = %d B/s, want 0", got)
+	}
+}

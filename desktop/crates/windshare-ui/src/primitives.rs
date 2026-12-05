@@ -127,6 +127,48 @@ impl Theme {
                 tone.accent(self),
             ))
     }
+    pub fn smooth_progress(
+        self,
+        motion: crate::surface::ProgressMotion,
+        tone: Tone,
+        reduced_motion: bool,
+    ) -> Div {
+        const HEIGHT: f32 = 5.;
+        div()
+            .relative()
+            .h(px(HEIGHT))
+            .w_full()
+            .rounded_full()
+            .bg(tone.surface(self))
+            .overflow_hidden()
+            .child(crate::surface::progress_motion_fill(
+                motion,
+                px(HEIGHT / 2.),
+                tone.accent(self),
+                reduced_motion,
+            ))
+    }
+    /// Full-width border-aligned progress strip for unified action bars without vertical shift.
+    pub fn edge_progress(
+        self,
+        motion: crate::surface::ProgressMotion,
+        tone: Tone,
+        reduced_motion: bool,
+    ) -> Div {
+        const HEIGHT: f32 = 3.;
+        div()
+            .relative()
+            .h(px(HEIGHT))
+            .w_full()
+            .bg(tone.surface(self).opacity(0.8))
+            .overflow_hidden()
+            .child(crate::surface::progress_motion_fill(
+                motion,
+                px(HEIGHT / 2.),
+                tone.accent(self),
+                reduced_motion,
+            ))
+    }
     pub fn indeterminate_progress(self, tone: Tone, reduced_motion: bool) -> Div {
         const HEIGHT: f32 = 5.;
         div()

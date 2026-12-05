@@ -157,10 +157,15 @@ impl Desktop {
                 SELECTION_TONE.text(theme),
             ),
         };
+        let has_pagination = session.page_index > 0 || session.has_more;
         let name = row()
             .gap(px(10.))
             .child(theme.caption(locale.text(Text::ColumnName)).flex_shrink_0())
-            .child(theme.caption(detail).text_color(color).min_w_0().truncate());
+            .child(theme.caption(detail).text_color(color).min_w_0().truncate())
+            .when(has_pagination, |el| {
+                el.child(div().flex_1())
+                    .child(Self::explorer_pagination_inline(theme, session, cx))
+            });
         columns(
             check,
             name,

@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	progressNotifyMinInterval = 200 * time.Millisecond
-	speedWindowDuration       = 2 * time.Second
-	maxSpeedSamples           = 16
+	progressNotifyMinInterval = 250 * time.Millisecond
+	speedSampleInterval       = 250 * time.Millisecond
+	speedWindowDuration       = 3 * time.Second
+	maxSpeedSamples           = 20
 )
 
 // Phase represents the coarse execution stage of an active receive task before
@@ -164,11 +165,13 @@ func (t *Tracker) UpdateProgress(
 	t.snapshot.Progress = progress
 	t.snapshot.Connectivity = connectivity
 	t.snapshot.BytesPerSecond = t.recordSpeedLocked(now, progress.NewlyVerifiedBytes)
+	// Routine per-file discovery and publication increments must respect the
+	// throttle interval so bursts of small files never flood observers at
+	// frame-rate; only discovery transitions and exceptional file outcomes wake
+	// immediately.
 	importantChange := forceNotify ||
 		previous.Discovery != progress.Discovery ||
-		previous.PublishedFiles != progress.PublishedFiles ||
-		previous.DiscoveredFiles != progress.DiscoveredFiles ||
-		previous.FileOutcomes != progress.FileOutcomes
+		hasExceptionalOutcomeChange(previous.FileOutcomes, progress.FileOutcomes)
 	shouldNotify := importantChange ||
 		t.lastNotify.IsZero() ||
 		now.Sub(t.lastNotify) >= progressNotifyMinInterval
@@ -210,15 +213,34 @@ func (t *Tracker) Finish(result Result) {
 	}
 }
 
+func hasExceptionalOutcomeChange(prev, next transfer.FileOutcomeSummary) bool {
+	return prev.PausedFiles != next.PausedFiles ||
+		prev.CollisionFiles != next.CollisionFiles ||
+		prev.FailedFiles != next.FailedFiles ||
+		prev.ItemBlockedFiles != next.ItemBlockedFiles ||
+		prev.RevisionConflictFiles != next.RevisionConflictFiles ||
+		prev.CheckpointInvalidFiles != next.CheckpointInvalidFiles ||
+		prev.OwnedObjectUnknownFiles != next.OwnedObjectUnknownFiles
+}
+
 func (t *Tracker) recordSpeedLocked(now time.Time, verifiedBytes uint64) uint64 {
 	if len(t.samples) > 0 && verifiedBytes < t.samples[len(t.samples)-1].bytes {
 		// A new retry attempt resets NewlyVerifiedBytes; restart the window cleanly.
 		t.samples = t.samples[:0]
 	}
-	if len(t.samples) == 0 || now.After(t.samples[len(t.samples)-1].at) {
+	if len(t.samples) == 0 {
 		t.samples = append(t.samples, speedSample{at: now, bytes: verifiedBytes})
+		return 0
+	}
+	lastIdx := len(t.samples) - 1
+	if !now.After(t.samples[lastIdx].at) {
+		t.samples[lastIdx].bytes = verifiedBytes
+	} else if len(t.samples) >= 2 && now.Sub(t.samples[lastIdx-1].at) < speedSampleInterval {
+		// Coalesce high-frequency progress updates into the active tail bucket so
+		// small-file bursts cannot evict older samples and collapse the rolling window.
+		t.samples[lastIdx] = speedSample{at: now, bytes: verifiedBytes}
 	} else {
-		t.samples[len(t.samples)-1].bytes = verifiedBytes
+		t.samples = append(t.samples, speedSample{at: now, bytes: verifiedBytes})
 	}
 	cutoff := now.Add(-speedWindowDuration)
 	keepFrom := 0

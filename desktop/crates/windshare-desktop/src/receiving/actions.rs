@@ -1,4 +1,7 @@
-use super::{preview_model::file_preview_capability, state::PendingResumeTarget};
+use super::{
+    preview_model::file_preview_capability, progress_motion::STATUSBAR_REVEAL_DELAY,
+    state::PendingResumeTarget,
+};
 use crate::{
     desktop::Desktop,
     live::Runtime,
@@ -7,7 +10,7 @@ use crate::{
     preferences::{DownloadDirectorySettings, ReceiveConnectivitySettings},
 };
 use gpui::{Context, Focusable, PromptButton, PromptLevel, Window};
-use std::path::Path;
+use std::{path::Path, time::Instant};
 use windshare_host::{
     Model, ReceiveBrowseInput, ReceiveDownloadInput, ReceiveOpenInput, ReceivePreviewMode,
     ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransferKind,
@@ -134,6 +137,10 @@ impl Desktop {
             .receive_ui
             .sync_session(curr_session.map(|s| s.session_id.as_str()));
         self.sync_browse_loading_indicator(curr_session, cx);
+        self.receive_ui
+            .transfer_motion
+            .sync(&current.receives, Instant::now());
+        self.sync_statusbar_receive_indicator(current, cx);
         self.receive_ui
             .prune_pending_entry_downloads(current.revision);
         self.receive_ui.undismiss_active_dock_transfers(current);
@@ -578,6 +585,30 @@ impl Desktop {
             });
         });
         self.receive_ui.set_browse_loading_timer(timer);
+    }
+
+    fn sync_statusbar_receive_indicator(&mut self, model: &Model, cx: &Context<Self>) {
+        let has_active = model
+            .receives
+            .iter()
+            .any(windshare_host::ReceiveTransfer::is_active);
+        if !has_active {
+            self.receive_ui.set_statusbar_receive_visible(false);
+            return;
+        }
+        if self.receive_ui.statusbar_receive_visible()
+            || self.receive_ui.has_statusbar_receive_timer()
+        {
+            return;
+        }
+        let timer = cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(STATUSBAR_REVEAL_DELAY).await;
+            let _ = view.update(cx, |this, cx| {
+                this.receive_ui.set_statusbar_receive_visible(true);
+                cx.notify();
+            });
+        });
+        self.receive_ui.set_statusbar_receive_timer(timer);
     }
 
     pub(crate) fn handle_receive_explorer_key(

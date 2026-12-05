@@ -1,4 +1,5 @@
-use gpui::{FontWeight, Styled, px};
+use gpui::{FontFeatures, FontWeight, Styled, px};
+use std::sync::{Arc, LazyLock};
 
 pub const FONT: &str = "Manrope";
 #[cfg(target_os = "windows")]
@@ -14,6 +15,15 @@ pub const MONO_FONT: &str = "Menlo";
 pub const MONO_FONT: &str = "DejaVu Sans Mono";
 pub const INPUT_FONT_SIZE: f32 = 16.;
 pub const INPUT_LINE_HEIGHT: f32 = 26.;
+
+static TABULAR_FIGURES: LazyLock<FontFeatures> =
+    LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+
+/// OpenType tabular numerals (`tnum`) so live counters, speeds, and percentages
+/// keep steady horizontal alignment across updates.
+pub fn tabular_figures() -> FontFeatures {
+    TABULAR_FIGURES.clone()
+}
 
 #[derive(Clone, Copy)]
 pub enum ControlText {

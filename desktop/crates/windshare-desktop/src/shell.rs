@@ -7,7 +7,7 @@ use crate::{
 use gpui::{App, Div, Role, Window, div, point, prelude::*, px};
 use windshare_ui::{
     Button, ButtonStyle, FONT, Icon, SIDEBAR_COMPACT_WIDTH, SIDEBAR_WIDTH, Theme, Tone, column,
-    row, toggle_window_maximize, window_drag_area,
+    row, tabular_figures, toggle_window_maximize, window_drag_area,
 };
 
 use crate::layout::{STATUSBAR_HEIGHT, TITLEBAR_HEIGHT};
@@ -263,7 +263,15 @@ impl Desktop {
 
     pub fn statusbar(&self, theme: Theme, cx: &Context<Self>) -> Div {
         let locale = language(cx);
-        let active_receives = self.active_receive_summary(cx);
+        // Suppress the global statusbar readout while a sub-second download is within
+        // its grace window, or when the single active transfer is already front-and-center
+        // in the Receive workspace right above the statusbar.
+        let active_receives = self
+            .receive_ui
+            .statusbar_receive_visible()
+            .then(|| self.active_receive_summary(cx))
+            .flatten()
+            .filter(|summary| !(self.page == Page::Receive && summary.count == 1));
         row()
             .h(px(STATUSBAR_HEIGHT))
             .flex_shrink_0()
@@ -304,6 +312,7 @@ impl Desktop {
                         .child(
                             theme
                                 .label(label, 12.)
+                                .font_features(tabular_figures())
                                 .text_color(Tone::Lavender.text(theme)),
                         ),
                 )

@@ -36,9 +36,14 @@ impl Desktop {
             })
     }
 
-    pub(crate) fn transfer_metrics_summary(transfer: &ReceiveTransfer, locale: Language) -> String {
+    pub(crate) fn transfer_progress_facts(transfer: &ReceiveTransfer, locale: Language) -> String {
         let mut parts = Vec::new();
         if transfer.retained && transfer.state != ReceiveTransferState::Completed {
+            if transfer.published_files > 0 {
+                parts.push(
+                    locale.files(usize::try_from(transfer.published_files).unwrap_or(usize::MAX)),
+                );
+            }
             if transfer.discovery_complete && transfer.discovered_bytes > 0 {
                 parts.push(format!(
                     "{} / {}",
@@ -48,56 +53,87 @@ impl Desktop {
             } else if transfer.completed_bytes > 0 {
                 parts.push(locale.saved_bytes_label(transfer.completed_bytes));
             }
+            return parts.join(" · ");
+        }
+
+        if transfer.state == ReceiveTransferState::Completed {
+            let file_count = transfer.published_files.max(transfer.discovered_files);
+            if file_count > 1 {
+                parts.push(locale.files(usize::try_from(file_count).unwrap_or(usize::MAX)));
+            }
+            let total = transfer.discovered_bytes.max(transfer.completed_bytes);
+            if total > 0 {
+                parts.push(Language::format_bytes(total));
+            }
+            return parts.join(" · ");
+        }
+
+        if transfer.discovery_complete {
+            if transfer.discovered_files > 1 {
+                parts.push(
+                    locale.files_progress(transfer.published_files, transfer.discovered_files),
+                );
+            }
+            if transfer.discovered_bytes > 0 {
+                parts.push(format!(
+                    "{} / {}",
+                    Language::format_bytes(transfer.completed_bytes),
+                    Language::format_bytes(transfer.discovered_bytes)
+                ));
+            } else if transfer.completed_bytes > 0 {
+                parts.push(Language::format_bytes(transfer.completed_bytes));
+            }
+        } else {
+            // While directory discovery is still streaming, report only monotonically
+            // completed counts instead of exposing a rapidly shifting denominator (`N+`).
             if transfer.published_files > 0 {
                 parts.push(
                     locale.files(usize::try_from(transfer.published_files).unwrap_or(usize::MAX)),
                 );
             }
-            return parts.join(" · ");
-        }
-
-        if transfer.state == ReceiveTransferState::Completed {
-            let total = transfer.discovered_bytes.max(transfer.completed_bytes);
-            if total > 0 {
-                parts.push(Language::format_bytes(total));
-            }
-        } else if transfer.discovery_complete && transfer.discovered_bytes > 0 {
-            parts.push(format!(
-                "{} / {}",
-                Language::format_bytes(transfer.completed_bytes),
-                Language::format_bytes(transfer.discovered_bytes)
-            ));
-        } else if transfer.completed_bytes > 0 {
-            parts.push(Language::format_bytes(transfer.completed_bytes));
-        }
-
-        if transfer.discovered_files > 1 {
-            if transfer.discovery_complete {
-                parts.push(
-                    locale.files_progress(transfer.published_files, transfer.discovered_files),
-                );
-            } else {
-                parts.push(locale.discovering_files_progress(
-                    transfer.published_files,
-                    transfer.discovered_files,
-                ));
-            }
-        }
-        if transfer.state == ReceiveTransferState::Downloading
-            && !transfer.external_running
-            && transfer.bytes_per_second > 0
-        {
-            parts.push(Language::format_speed(transfer.bytes_per_second));
-            if transfer.discovery_complete && transfer.discovered_bytes > 0 {
-                let remaining = transfer
-                    .discovered_bytes
-                    .saturating_sub(transfer.completed_bytes);
-                if let Some(eta) = locale.format_eta(remaining, transfer.bytes_per_second) {
-                    parts.push(eta);
-                }
+            if transfer.completed_bytes > 0 {
+                parts.push(Language::format_bytes(transfer.completed_bytes));
             }
         }
         parts.join(" · ")
+    }
+
+    pub(crate) fn transfer_live_rate(
+        transfer: &ReceiveTransfer,
+        locale: Language,
+        show_eta: bool,
+    ) -> Option<String> {
+        if transfer.state != ReceiveTransferState::Downloading
+            || transfer.external_running
+            || transfer.bytes_per_second == 0
+        {
+            return None;
+        }
+        let mut parts = vec![Language::format_speed(transfer.bytes_per_second)];
+        if show_eta && transfer.discovery_complete && transfer.discovered_bytes > 0 {
+            let remaining = transfer
+                .discovered_bytes
+                .saturating_sub(transfer.completed_bytes);
+            if let Some(eta) = locale.format_eta(remaining, transfer.bytes_per_second) {
+                parts.push(eta);
+            }
+        }
+        Some(parts.join(" · "))
+    }
+
+    pub(crate) fn transfer_metrics_summary(
+        transfer: &ReceiveTransfer,
+        locale: Language,
+        show_eta: bool,
+    ) -> String {
+        let facts = Self::transfer_progress_facts(transfer, locale);
+        let rate = Self::transfer_live_rate(transfer, locale, show_eta);
+        match (facts.is_empty(), rate) {
+            (true, None) => String::new(),
+            (true, Some(live)) => live,
+            (false, None) => facts,
+            (false, Some(live)) => format!("{facts} · {live}"),
+        }
     }
 
     pub(crate) fn transfer_error_caption(
