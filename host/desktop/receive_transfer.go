@@ -658,36 +658,35 @@ func parseOptionalConnectivity(input *ReceiveInput) (engine.ConnectivityPolicy, 
 }
 
 func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receiveSessionRecord, link.Link, engine.ConnectivityPolicy, error) {
-	if input.SessionID != "" {
-		rec := a.receiveSessions[input.SessionID]
-		if rec == nil || !rec.hasCapability {
-			return nil, link.Link{}, 0, errors.New("receive session not found")
+	if input.SessionID == "" {
+		connectivity, err := parseConnectivityOrDefault(input.Connectivity)
+		if err != nil {
+			return nil, link.Link{}, 0, requestError{code: "invalid_connectivity", err: err}
 		}
-		if rec.state == ReceiveSessionStopped || a.isShareInstanceStoppedLocked(rec.shareInstance) {
-			return nil, link.Link{}, 0, requestError{code: "share_stopped", err: errors.New("share has ended")}
+		capability, err := engine.ResolveReceiveLink(engine.ReceiveLinkInput{
+			URL:         strings.TrimSpace(input.URL),
+			SeparateKey: strings.TrimSpace(input.SeparateKey),
+		})
+		if err != nil {
+			return nil, link.Link{}, 0, classifyReceiveLinkError(err)
 		}
-		connectivity := rec.connectivity
-		if strings.TrimSpace(input.Connectivity) != "" {
-			parsed, err := parseConnectivityOrDefault(input.Connectivity)
-			if err != nil {
-				return nil, link.Link{}, 0, requestError{code: "invalid_connectivity", err: err}
-			}
-			connectivity = parsed
-		}
-		return rec, rec.capability, connectivity, nil
+		return nil, capability, connectivity, nil
 	}
-	connectivity, err := parseConnectivityOrDefault(input.Connectivity)
+	rec := a.receiveSessions[input.SessionID]
+	if rec == nil || !rec.hasCapability {
+		return nil, link.Link{}, 0, errors.New("receive session not found")
+	}
+	if rec.state == ReceiveSessionStopped || a.isShareInstanceStoppedLocked(rec.shareInstance) {
+		return nil, link.Link{}, 0, requestError{code: "share_stopped", err: errors.New("share has ended")}
+	}
+	connectivity, ok, err := parseOptionalConnectivity(input)
 	if err != nil {
-		return nil, link.Link{}, 0, requestError{code: "invalid_connectivity", err: err}
+		return nil, link.Link{}, 0, err
 	}
-	capability, err := engine.ResolveReceiveLink(engine.ReceiveLinkInput{
-		URL:         strings.TrimSpace(input.URL),
-		SeparateKey: strings.TrimSpace(input.SeparateKey),
-	})
-	if err != nil {
-		return nil, link.Link{}, 0, classifyReceiveLinkError(err)
+	if !ok {
+		connectivity = rec.connectivity
 	}
-	return nil, capability, connectivity, nil
+	return rec, rec.capability, connectivity, nil
 }
 
 func resolveReceiveDisplayMeta(input *ReceiveInput, rec *receiveSessionRecord, only []string) (name, kind string) {

@@ -24,13 +24,13 @@ import (
 )
 
 type fakeReceiveSession struct {
-	id        engine.TaskID
-	mu        sync.Mutex
-	state     engine.ReceiveSessionSnapshot
-	events    chan engine.Observation
-	changed   chan struct{}
-	done      chan struct{}
-	closed    atomic.Bool
+	id          engine.TaskID
+	mu          sync.Mutex
+	state       engine.ReceiveSessionSnapshot
+	events      chan engine.Observation
+	changed     chan struct{}
+	done        chan struct{}
+	closed      atomic.Bool
 	pages       map[catalog.DirectoryID]engine.ReceiveDirectoryPage
 	pageErr     error
 	pageGate    map[catalog.DirectoryID]chan struct{}

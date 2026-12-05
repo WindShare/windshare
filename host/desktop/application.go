@@ -114,26 +114,26 @@ type operation struct {
 // Application owns intents independently of connections, navigation and startup.
 // Only committed state is observed; slow admission and setup never hold mu.
 type Application struct {
-	mu                sync.Mutex
-	sessionID         string
-	snapshotValue     Snapshot
-	operations        map[string]*operation
-	deps              dependencies
-	closing           bool
-	work              sync.WaitGroup
-	readers           sync.WaitGroup
-	subscribers       map[*subscription]struct{}
-	preferences       relayconfig.Preferences
-	communityNotice   uint64
-	setup             SetupView
-	setupRequests     map[string]setupCommand
-	interruptSetup    context.CancelFunc
-	lifetime          context.Context
-	cancelLifetime    context.CancelFunc
-	redemption        redemptionReceipt
-	accountView       *AccountView
-	accountReloads    chan string
-	accountRequests   map[string][32]byte
+	mu                    sync.Mutex
+	sessionID             string
+	snapshotValue         Snapshot
+	operations            map[string]*operation
+	deps                  dependencies
+	closing               bool
+	work                  sync.WaitGroup
+	readers               sync.WaitGroup
+	subscribers           map[*subscription]struct{}
+	preferences           relayconfig.Preferences
+	communityNotice       uint64
+	setup                 SetupView
+	setupRequests         map[string]setupCommand
+	interruptSetup        context.CancelFunc
+	lifetime              context.Context
+	cancelLifetime        context.CancelFunc
+	redemption            redemptionReceipt
+	accountView           *AccountView
+	accountReloads        chan string
+	accountRequests       map[string][32]byte
 	receiveStage          *receiveSessionRecord
 	receiveSessions       map[string]*receiveSessionRecord
 	receiveSessionSeq     uint64

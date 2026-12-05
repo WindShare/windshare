@@ -233,13 +233,14 @@ func (t *Tracker) recordSpeedLocked(now time.Time, verifiedBytes uint64) uint64 
 		return 0
 	}
 	lastIdx := len(t.samples) - 1
-	if !now.After(t.samples[lastIdx].at) {
+	switch {
+	case !now.After(t.samples[lastIdx].at):
 		t.samples[lastIdx].bytes = verifiedBytes
-	} else if len(t.samples) >= 2 && now.Sub(t.samples[lastIdx-1].at) < speedSampleInterval {
+	case len(t.samples) >= 2 && now.Sub(t.samples[lastIdx-1].at) < speedSampleInterval:
 		// Coalesce high-frequency progress updates into the active tail bucket so
 		// small-file bursts cannot evict older samples and collapse the rolling window.
 		t.samples[lastIdx] = speedSample{at: now, bytes: verifiedBytes}
-	} else {
+	default:
 		t.samples = append(t.samples, speedSample{at: now, bytes: verifiedBytes})
 	}
 	cutoff := now.Add(-speedWindowDuration)

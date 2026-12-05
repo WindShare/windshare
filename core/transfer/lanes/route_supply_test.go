@@ -121,11 +121,20 @@ func TestRouteSupplyOwnsReplacementWait(t *testing.T) {
 				if replace {
 					record := transferRecord(t, descriptor, 0)
 					replacement := Identity{ID: initial.ID, Epoch: initial.Epoch + 1}
+					// Hold delivery until the pre-delivery assertion completes so the
+					// woken Fetch goroutine cannot complete and mark HasDelivered first.
+					release := make(chan struct{})
 					if err := lanes.Add(replacement, RouteDirect,
-						laneFunction(func(context.Context, Demand) (records.BlockRecord, error) { return record, nil })); err != nil {
+						laneFunction(func(context.Context, Demand) (records.BlockRecord, error) {
+							<-release
+							return record, nil
+						})); err != nil {
 						t.Fatal(err)
 					}
-					if lanes.HasDelivered(initial) || lanes.HasDelivered(replacement) {
+					synctest.Wait()
+					deliveredBeforeRelease := lanes.HasDelivered(initial) || lanes.HasDelivered(replacement)
+					close(release)
+					if deliveredBeforeRelease {
 						t.Fatal("undelivered lane reported successful block delivery")
 					}
 				} else {
