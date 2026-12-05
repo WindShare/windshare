@@ -114,6 +114,21 @@ describe('v2 catalog page count invariants', () => {
     expect(emptySingle.pageCount).toBe(1)
     expect(emptySingle.terminal).toBe(true)
 
+    const emptyAllOmitted = await decodeCatalogPage(buildPage({
+      pageIndex: 0,
+      pageCount: 1,
+      entries: [],
+      omittedCount: CATALOG_DIRECTORY_ENTRIES,
+    }))
+    expect(emptyAllOmitted.omittedCount).toBe(BigInt(CATALOG_DIRECTORY_ENTRIES))
+
+    const exactSingleLimit = await decodeCatalogPage(buildPage({
+      pageIndex: 0,
+      pageCount: 1,
+      omittedCount: CATALOG_DIRECTORY_ENTRIES - 1,
+    }))
+    expect(exactSingleLimit.omittedCount).toBe(BigInt(CATALOG_DIRECTORY_ENTRIES - 1))
+
     const nonTerminalOmitted = await decodeCatalogPage(buildPage({ pageIndex: 0, pageCount: 2, omittedCount: 3 }))
     expect(nonTerminalOmitted.omittedCount).toBe(3n)
 
@@ -121,6 +136,8 @@ describe('v2 catalog page count invariants', () => {
     await expect(decodeCatalogPage(buildPage({ pageCount: CATALOG_DIRECTORY_ENTRIES + 1 }))).rejects.toThrow(/page count/)
     await expect(decodeCatalogPage(buildPage({ pageIndex: 2, pageCount: 2, previousCommitment: new Uint8Array(32).fill(1) }))).rejects.toThrow(/page count/)
     await expect(decodeCatalogPage(buildPage({ pageIndex: 0, pageCount: 2, entries: [] }))).rejects.toThrow(/at least one entry/)
+    await expect(decodeCatalogPage(buildPage({ pageIndex: 0, pageCount: 1, entries: [], omittedCount: CATALOG_DIRECTORY_ENTRIES + 1 }))).rejects.toThrow(/omitted count/)
+    await expect(decodeCatalogPage(buildPage({ pageIndex: 0, pageCount: 2, omittedCount: CATALOG_DIRECTORY_ENTRIES }))).rejects.toThrow(/omitted count/)
     await expect(decodeCatalogPage(buildPage({ pageIndex: 0, pageCount: 2, omittedCount: CATALOG_DIRECTORY_ENTRIES + 1 }))).rejects.toThrow(/omitted count/)
     await expect(decodeCatalogPage(buildPage({ pageIndex: 0, pageCount: 1, previousCommitment: new Uint8Array(32).fill(1) }))).rejects.toThrow(/previous commitment/)
     await expect(decodeCatalogPage(buildPage({ pageIndex: 1, pageCount: 2, previousCommitment: new Uint8Array(32) }))).rejects.toThrow(/previous commitment/)

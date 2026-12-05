@@ -3,6 +3,7 @@ package catalogflow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -39,17 +40,12 @@ type pageCursor struct {
 	directory catalog.DirectoryID
 	mode      catalog.PageReadMode
 
-	mu           sync.Mutex
-	generation   catalog.DirectoryGeneration
-	pageCount    uint32
-	omittedCount uint64
-	previous     catalog.PageCommitment
-	nextIndex  uint32
-	terminal   bool
-	closed     bool
-	inflight   bool
-	cancel     context.CancelFunc
-	pipeline   *pagePipeline
+	mu       sync.Mutex
+	chain    catalog.DirectoryPageChainValidator
+	closed   bool
+	inflight bool
+	cancel   context.CancelFunc
+	pipeline *pagePipeline
 }
 
 func (cursor *pageCursor) Next(ctx context.Context) (catalog.CatalogPage, bool, error) {
@@ -61,7 +57,7 @@ func (cursor *pageCursor) Next(ctx context.Context) (catalog.CatalogPage, bool, 
 		cursor.mu.Unlock()
 		return catalog.CatalogPage{}, false, err
 	}
-	if cursor.pipeline != nil && cursor.nextIndex <= cursor.pipeline.maxPageIndex {
+	if cursor.pipeline != nil && cursor.chain.NextPageIndex() <= cursor.pipeline.maxPageIndex {
 		return cursor.nextFromPipelineLocked(ctx)
 	}
 	return cursor.nextDirectLocked(ctx)
@@ -74,10 +70,10 @@ func (cursor *pageCursor) checkNextPreconditionsLocked() (error, bool) {
 	if cursor.inflight {
 		return ErrPageCursorState, true
 	}
-	if cursor.terminal {
+	if cursor.chain.Terminal() {
 		return nil, true
 	}
-	if cursor.nextIndex >= cursor.client.maxPages {
+	if cursor.chain.NextPageIndex() >= cursor.client.maxPages {
 		return ErrClientBudget, true
 	}
 	return nil, false
@@ -116,7 +112,7 @@ func (cursor *pageCursor) nextFromPipelineLocked(ctx context.Context) (catalog.C
 		return catalog.CatalogPage{}, false, err
 	}
 	var stopPipe, refillPipe *pagePipeline
-	if cursor.terminal || cursor.nextIndex > pipe.maxPageIndex {
+	if cursor.chain.Terminal() || cursor.chain.NextPageIndex() > pipe.maxPageIndex {
 		stopPipe = cursor.detachPipelineLocked(pipe)
 	} else if cursor.pipeline == pipe {
 		refillPipe = pipe
@@ -131,12 +127,13 @@ func (cursor *pageCursor) nextFromPipelineLocked(ctx context.Context) (catalog.C
 }
 
 func (cursor *pageCursor) nextDirectLocked(ctx context.Context) (catalog.CatalogPage, bool, error) {
+	nextIndex := cursor.chain.NextPageIndex()
 	var generation *catalog.DirectoryGeneration
-	if cursor.nextIndex > 0 {
-		copied := cursor.generation
+	if nextIndex > 0 {
+		copied := cursor.chain.Generation()
 		generation = &copied
 	}
-	request, err := NewListRequest(cursor.directory, generation, cursor.nextIndex)
+	request, err := NewListRequest(cursor.directory, generation, nextIndex)
 	if err != nil {
 		cursor.mu.Unlock()
 		return catalog.CatalogPage{}, false, err
@@ -194,37 +191,28 @@ func (cursor *pageCursor) resolveFetchOutcomeLocked(ctx context.Context, fetchEr
 }
 
 func (cursor *pageCursor) commitPageLocked(page catalog.CatalogPage) error {
-	if page.PageIndex() != cursor.nextIndex {
-		return ErrPageConflict
+	if err := cursor.chain.AcceptPage(page); err != nil {
+		return mapPageChainError(err)
 	}
-	if cursor.nextIndex == 0 {
-		if !page.Previous().IsZero() {
-			return ErrPageConflict
-		}
-		cursor.generation = page.Generation()
-		cursor.pageCount = page.PageCount()
-		cursor.omittedCount = page.OmittedCount()
-	} else if page.Generation() != cursor.generation ||
-		page.PageCount() != cursor.pageCount ||
-		page.OmittedCount() != cursor.omittedCount ||
-		page.Previous() != cursor.previous {
-		return ErrPageConflict
-	}
-	cursor.previous = page.Commitment()
-	cursor.nextIndex++
-	cursor.terminal = page.Terminal()
 	return nil
 }
 
+func mapPageChainError(err error) error {
+	if errors.Is(err, catalog.ErrPageSequence) {
+		return fmt.Errorf("%w: %w", ErrPageConflict, err)
+	}
+	return err
+}
+
 func (cursor *pageCursor) maybeStartPipelineLocked() *pagePipeline {
-	if cursor.terminal || cursor.nextIndex != 1 || cursor.client.maxConcurrent <= 1 {
+	if cursor.chain.Terminal() || cursor.chain.NextPageIndex() != 1 || cursor.client.maxConcurrent <= 1 {
 		return nil
 	}
-	maxIdx, ok := pipelineMaxIndex(cursor.mode, cursor.pageCount, cursor.client.maxPages)
+	maxIdx, ok := pipelineMaxIndex(cursor.mode, cursor.chain.PageCount(), cursor.client.maxPages)
 	if !ok {
 		return nil
 	}
-	started := cursor.client.startCursorPipeline(cursor.directory, cursor.generation, maxIdx)
+	started := cursor.client.startCursorPipeline(cursor.directory, cursor.chain.Generation(), maxIdx)
 	cursor.pipeline = started
 	return started
 }

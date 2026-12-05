@@ -19,12 +19,9 @@ type Assembler struct {
 	shareInstance catalog.ShareInstance
 	directoryID   catalog.DirectoryID
 	maxPages      uint32
-	generation    catalog.DirectoryGeneration
-	pageCount     uint32
-	omittedCount  uint64
+	chain         catalog.DirectoryPageChainValidator
 	pages         []catalog.CatalogPage
 	snapshot      catalog.DirectorySnapshot
-	terminal      bool
 }
 
 func NewAssembler(instance catalog.ShareInstance, directory catalog.DirectoryID, maxPages uint32) (*Assembler, error) {
@@ -42,7 +39,7 @@ func (a *Assembler) Accept(object VerifiedObject) (AcceptStatus, error) {
 }
 
 func (a *Assembler) acceptFailure(object VerifiedObject) (AcceptStatus, error) {
-	if a.terminal {
+	if a.chain.Terminal() {
 		return 0, ErrPostTerminal
 	}
 	if len(a.pages) != 0 {
@@ -68,12 +65,12 @@ func (a *Assembler) acceptPage(page catalog.CatalogPage) (AcceptStatus, error) {
 	if page.ShareInstance() != a.shareInstance || page.DirectoryID() != a.directoryID {
 		return 0, ErrObjectIdentity
 	}
-	if !a.generation.IsZero() && page.Generation() != a.generation {
+	if generation := a.chain.Generation(); !generation.IsZero() && page.Generation() != generation {
 		return 0, ErrObjectIdentity
 	}
 
 	index := page.PageIndex()
-	if a.generation.IsZero() && index != 0 {
+	if a.chain.Generation().IsZero() && index != 0 {
 		return 0, ErrPageGap
 	}
 	if uint64(index) < uint64(len(a.pages)) {
@@ -93,7 +90,7 @@ func (a *Assembler) acceptReplay(index uint32, page catalog.CatalogPage) (Accept
 }
 
 func (a *Assembler) acceptNewPage(index uint32, page catalog.CatalogPage) (AcceptStatus, error) {
-	if a.terminal {
+	if a.chain.Terminal() {
 		return 0, ErrPostTerminal
 	}
 	if uint64(index) != uint64(len(a.pages)) {
@@ -102,25 +99,15 @@ func (a *Assembler) acceptNewPage(index uint32, page catalog.CatalogPage) (Accep
 	if index >= a.maxPages {
 		return 0, ErrClientBudget
 	}
-	if index == 0 {
-		if !page.Previous().IsZero() {
-			return 0, fmt.Errorf("%w: first page has a predecessor", ErrPageConflict)
-		}
-	} else {
-		if page.PageCount() != a.pageCount || page.OmittedCount() != a.omittedCount {
-			return 0, ErrPageConflict
-		}
-		if page.Previous() != a.pages[index-1].Commitment() {
-			return 0, ErrPageConflict
-		}
+	// Validate on an isolated O(1) copy first so a terminal snapshot rejection
+	// (e.g. cross-page sibling collision) never leaves the assembler marked terminal.
+	nextChain := a.chain
+	if err := nextChain.AcceptPage(page); err != nil {
+		return 0, mapPageChainError(err)
 	}
 	if !page.Terminal() {
 		a.pages = append(a.pages, page)
-		if a.generation.IsZero() {
-			a.generation = page.Generation()
-			a.pageCount = page.PageCount()
-			a.omittedCount = page.OmittedCount()
-		}
+		a.chain = nextChain
 		return PageAccepted, nil
 	}
 	candidate := append(append([]catalog.CatalogPage(nil), a.pages...), page)
@@ -129,29 +116,25 @@ func (a *Assembler) acceptNewPage(index uint32, page catalog.CatalogPage) (Accep
 		return 0, fmt.Errorf("commit verified catalog generation: %w", err)
 	}
 	a.pages = candidate
-	if a.generation.IsZero() {
-		a.generation = page.Generation()
-		a.pageCount = page.PageCount()
-		a.omittedCount = page.OmittedCount()
-	}
+	a.chain = nextChain
 	a.snapshot = snapshot
-	a.terminal = true
 	return GenerationCommitted, nil
 }
 
 func (a *Assembler) NextRequest() (ListRequest, error) {
-	if a.terminal {
+	if a.chain.Terminal() {
 		return ListRequest{}, ErrPostTerminal
 	}
 	index := uint32(len(a.pages))
 	if index == 0 {
 		return NewListRequest(a.directoryID, nil, 0)
 	}
-	return NewListRequest(a.directoryID, &a.generation, index)
+	generation := a.chain.Generation()
+	return NewListRequest(a.directoryID, &generation, index)
 }
 
 func (a *Assembler) Snapshot() (catalog.DirectorySnapshot, bool) {
-	return a.snapshot, a.terminal
+	return a.snapshot, a.chain.Terminal()
 }
 
 // AcceptedPages reports how many consecutive pages have been accepted so far,

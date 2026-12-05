@@ -153,14 +153,39 @@ func TestSnapshotConstructorsRejectMalformedSemanticChains(t *testing.T) {
 	if _, err := NewDirectorySnapshot(nil); err == nil {
 		t.Fatal("empty snapshot was accepted")
 	}
+	exactEmptyOmitted := base
+	exactEmptyOmitted.OmittedCount = MaxDirectoryEntries
+	if _, _, err := NewCatalogPage(exactEmptyOmitted); err != nil {
+		t.Fatalf("empty page at omitted limit = %v", err)
+	}
 	omittedOverflow := base
 	omittedOverflow.OmittedCount = MaxDirectoryEntries + 1
-	overflowPage, _, err := NewCatalogPage(omittedOverflow)
+	if _, _, err := NewCatalogPage(omittedOverflow); !errors.Is(err, ErrPageLimit) {
+		t.Fatalf("omitted-entry overflow on page = %v", err)
+	}
+	entriesPlusOmitted := base
+	entriesPlusOmitted.Entries = testEntries(t, 0, 1)
+	entriesPlusOmitted.OmittedCount = MaxDirectoryEntries
+	if _, _, err := NewCatalogPage(entriesPlusOmitted); !errors.Is(err, ErrPageLimit) {
+		t.Fatalf("single-page entries+omitted overflow = %v", err)
+	}
+	firstNearLimit, _, err := NewCatalogPage(CatalogPageSpec{
+		ShareInstance: base.ShareInstance, DirectoryID: base.DirectoryID, Generation: base.Generation,
+		PageIndex: 0, PageCount: 2, Entries: testEntries(t, 0, 1), OmittedCount: MaxDirectoryEntries - 1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewDirectorySnapshot([]CatalogPage{overflowPage}); !errors.Is(err, ErrPageLimit) {
-		t.Fatalf("omitted-entry overflow = %v", err)
+	secondNearLimit, _, err := NewCatalogPage(CatalogPageSpec{
+		ShareInstance: base.ShareInstance, DirectoryID: base.DirectoryID, Generation: base.Generation,
+		PageIndex: 1, PageCount: 2, Previous: firstNearLimit.Commitment(),
+		Entries: testEntries(t, 1, 1), OmittedCount: MaxDirectoryEntries - 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDirectorySnapshot([]CatalogPage{firstNearLimit, secondNearLimit}); !errors.Is(err, ErrPageLimit) {
+		t.Fatalf("cumulative omitted-entry overflow = %v", err)
 	}
 	if (DirectorySnapshot{}).TerminalCommitment() != (PageCommitment{}) || (DirectorySnapshot{}).Equal(DirectorySnapshot{directoryID: idValue[DirectoryID](1)}) {
 		t.Fatal("zero snapshot semantics are inconsistent")

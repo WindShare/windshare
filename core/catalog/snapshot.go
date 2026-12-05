@@ -194,6 +194,9 @@ func prepareCatalogPage(spec CatalogPageSpec) (CatalogPage, error) {
 	if len(spec.Entries) > MaxCatalogPageEntries {
 		return CatalogPage{}, fmt.Errorf("%w: got %d entries", ErrPageLimit, len(spec.Entries))
 	}
+	if spec.OmittedCount > MaxDirectoryEntries-uint64(len(spec.Entries)) {
+		return CatalogPage{}, fmt.Errorf("%w: page entries plus omitted children exceed %d", ErrPageLimit, MaxDirectoryEntries)
+	}
 	if len(spec.Entries) == 0 && (spec.PageCount != 1 || spec.PageIndex != 0) {
 		return CatalogPage{}, fmt.Errorf("%w: only an empty directory may have an empty page", ErrPageSequence)
 	}
@@ -299,7 +302,13 @@ func (d CommittedDirectory) TerminalCommitment() PageCommitment  { return d.term
 func (d CommittedDirectory) IsZero() bool                        { return d.directoryID.IsZero() }
 func (d CommittedDirectory) Equal(other CommittedDirectory) bool { return d == other }
 
-type directorySequence struct {
+// DirectoryPageChainValidator incrementally authenticates a directory
+// generation's cross-page protocol invariants (chain linkage, consistent
+// identity/pageCount/omittedCount, strict canonical-name order, and cumulative
+// entry + omitted limits) in strictly O(1) retained memory. Full-directory
+// consumers that also require cross-page node and portable sibling-name
+// uniqueness should use DirectoryGenerationValidator.
+type DirectoryPageChainValidator struct {
 	identitySet bool
 	committed   CommittedDirectory
 	nextPage    uint32
@@ -308,17 +317,25 @@ type directorySequence struct {
 	terminal    bool
 }
 
+func (v DirectoryPageChainValidator) Generation() DirectoryGeneration { return v.committed.generation }
+func (v DirectoryPageChainValidator) PageCount() uint32               { return v.committed.pageCount }
+func (v DirectoryPageChainValidator) OmittedCount() uint64            { return v.committed.omittedCount }
+func (v DirectoryPageChainValidator) NextPageIndex() uint32           { return v.nextPage }
+func (v DirectoryPageChainValidator) EntryCount() uint64              { return v.committed.entryCount }
+func (v DirectoryPageChainValidator) Terminal() bool                  { return v.terminal }
+
 // DirectoryGenerationValidator incrementally authenticates the namespace
 // invariants that span page boundaries. Its retained collision state is bounded
 // by MaxDirectoryEntries, so callers do not need to materialize the generation.
 type DirectoryGenerationValidator struct {
-	sequence  directorySequence
+	chain     DirectoryPageChainValidator
 	seenNames map[[sha256.Size]byte]struct{}
 	seenNodes map[NodeID]struct{}
 }
 
 func (validator *DirectoryGenerationValidator) AcceptPage(page CatalogPage) error {
-	if err := validator.sequence.accept(page); err != nil {
+	nextChain := validator.chain
+	if err := nextChain.AcceptPage(page); err != nil {
 		return err
 	}
 	if validator.seenNames == nil {
@@ -338,68 +355,82 @@ func (validator *DirectoryGenerationValidator) AcceptPage(page CatalogPage) erro
 		}
 		validator.seenNodes[entry.nodeID] = struct{}{}
 	}
+	validator.chain = nextChain
 	return nil
 }
 
 func (validator *DirectoryGenerationValidator) Finish() (CommittedDirectory, error) {
-	committed, err := validator.sequence.finish()
+	committed, err := validator.chain.Finish()
 	validator.seenNames, validator.seenNodes = nil, nil
 	return committed, err
 }
 
-func (s *directorySequence) accept(page CatalogPage) error {
+func (v *DirectoryPageChainValidator) AcceptPage(page CatalogPage) error {
 	if page.commitment.IsZero() {
 		return fmt.Errorf("%w: page %d has no commitment", ErrPageSequence, page.pageIndex)
 	}
-	if s.terminal {
+	if v.terminal {
 		return fmt.Errorf("%w: page follows the terminal page", ErrPageSequence)
 	}
-	if !s.identitySet {
+	var expectedPageCount uint32
+	var expectedOmitted uint64
+	if !v.identitySet {
 		if page.pageIndex != 0 || page.pageCount == 0 || page.pageCount > MaxDirectoryEntries ||
 			page.shareInstance.IsZero() || page.directoryID.IsZero() || page.generation.IsZero() {
 			return fmt.Errorf("%w: generation does not start at page zero", ErrPageSequence)
 		}
-		s.identitySet = true
-		s.committed.shareInstance = page.shareInstance
-		s.committed.directoryID = page.directoryID
-		s.committed.generation = page.generation
-		s.committed.pageCount = page.pageCount
-		s.committed.omittedCount = page.omittedCount
-	} else if page.shareInstance != s.committed.shareInstance || page.directoryID != s.committed.directoryID ||
-		page.generation != s.committed.generation || page.pageCount != s.committed.pageCount ||
-		page.omittedCount != s.committed.omittedCount {
-		return fmt.Errorf("%w: page %d changes generation identity, page count, or omitted count", ErrPageSequence, page.pageIndex)
+		expectedPageCount = page.pageCount
+		expectedOmitted = page.omittedCount
+	} else {
+		if page.shareInstance != v.committed.shareInstance || page.directoryID != v.committed.directoryID ||
+			page.generation != v.committed.generation || page.pageCount != v.committed.pageCount ||
+			page.omittedCount != v.committed.omittedCount {
+			return fmt.Errorf("%w: page %d changes generation identity, page count, or omitted count", ErrPageSequence, page.pageIndex)
+		}
+		expectedPageCount = v.committed.pageCount
+		expectedOmitted = v.committed.omittedCount
 	}
-	if page.pageIndex != s.nextPage || page.pageIndex >= s.committed.pageCount || page.previous != s.previous {
+	if page.pageIndex != v.nextPage || page.pageIndex >= expectedPageCount || page.previous != v.previous {
 		return fmt.Errorf("%w: page %d has a gap or predecessor mismatch", ErrPageSequence, page.pageIndex)
 	}
+	lastName := v.lastName
 	for _, entry := range page.entries {
-		if s.lastName != "" && strings.Compare(s.lastName, entry.name) >= 0 {
+		if lastName != "" && strings.Compare(lastName, entry.name) >= 0 {
 			return fmt.Errorf("%w: entries cross a page boundary out of order", ErrPageSequence)
 		}
-		s.lastName = entry.name
+		lastName = entry.name
 	}
-	if uint64(len(page.entries)) > MaxDirectoryEntries-s.committed.entryCount {
+	if uint64(len(page.entries)) > MaxDirectoryEntries-v.committed.entryCount {
 		return fmt.Errorf("%w: directory has more than %d entries", ErrPageLimit, MaxDirectoryEntries)
 	}
-	s.committed.entryCount += uint64(len(page.entries))
-	if s.committed.omittedCount > MaxDirectoryEntries-s.committed.entryCount {
+	nextEntryCount := v.committed.entryCount + uint64(len(page.entries))
+	if expectedOmitted > MaxDirectoryEntries-nextEntryCount {
 		return fmt.Errorf("%w: directory entries plus omitted children exceed %d", ErrPageLimit, MaxDirectoryEntries)
 	}
-	if page.Terminal() {
-		s.committed.terminalCommitment = page.commitment
-		s.terminal = true
+	if !v.identitySet {
+		v.identitySet = true
+		v.committed.shareInstance = page.shareInstance
+		v.committed.directoryID = page.directoryID
+		v.committed.generation = page.generation
+		v.committed.pageCount = expectedPageCount
+		v.committed.omittedCount = expectedOmitted
 	}
-	s.nextPage++
-	s.previous = page.commitment
+	v.lastName = lastName
+	v.committed.entryCount = nextEntryCount
+	if page.Terminal() {
+		v.committed.terminalCommitment = page.commitment
+		v.terminal = true
+	}
+	v.nextPage++
+	v.previous = page.commitment
 	return nil
 }
 
-func (s *directorySequence) finish() (CommittedDirectory, error) {
-	if !s.identitySet || !s.terminal || s.nextPage != s.committed.pageCount {
+func (v *DirectoryPageChainValidator) Finish() (CommittedDirectory, error) {
+	if !v.identitySet || !v.terminal || v.nextPage != v.committed.pageCount {
 		return CommittedDirectory{}, fmt.Errorf("%w: generation has no terminal page", ErrPageSequence)
 	}
-	return s.committed, nil
+	return v.committed, nil
 }
 
 func NewDirectorySnapshot(pages []CatalogPage) (DirectorySnapshot, error) {

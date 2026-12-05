@@ -193,6 +193,39 @@ func TestAssemblerRejectsGapConflictIdentityAndPostTerminal(t *testing.T) {
 	if _, err := omittedAssembler.Accept(VerifiedPage(omittedMismatch)); !errors.Is(err, ErrPageConflict) {
 		t.Fatalf("omitted count mismatch error = %v", err)
 	}
+
+	limitEntryA, err := catalog.NewFileEntry(fileID(t, 21), "alpha", 1, catalog.ModifiedTime{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limitEntryB, err := catalog.NewFileEntry(fileID(t, 22), "beta", 1, catalog.ModifiedTime{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limitGen := generationID(t, 23)
+	limitPage0, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+		ShareInstance: instance, DirectoryID: directory, Generation: limitGen,
+		PageIndex: 0, PageCount: 3, Entries: []catalog.Entry{limitEntryA},
+		OmittedCount: catalog.MaxDirectoryEntries - 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limitPage1, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+		ShareInstance: instance, DirectoryID: directory, Generation: limitGen,
+		PageIndex: 1, PageCount: 3, Previous: limitPage0.Commitment(),
+		Entries: []catalog.Entry{limitEntryB}, OmittedCount: catalog.MaxDirectoryEntries - 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limitAssembler, _ := NewAssembler(instance, directory, 3)
+	if _, err := limitAssembler.Accept(VerifiedPage(limitPage0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := limitAssembler.Accept(VerifiedPage(limitPage1)); !errors.Is(err, catalog.ErrPageLimit) {
+		t.Fatalf("non-terminal cumulative entry+omitted overflow = %v, want catalog.ErrPageLimit", err)
+	}
 }
 func TestDirectoryFailureValidation(t *testing.T) {
 	directory := directoryID(t, 24)
