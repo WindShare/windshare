@@ -2,7 +2,6 @@ package catalogflow
 
 import (
 	"context"
-	"fmt"
 	"sync"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -394,8 +393,7 @@ func (p *pagePipeline) runWorker(index uint32, transport PageTransport, verifier
 	defer p.client.loads.Done()
 	defer p.wg.Done()
 
-	var charged uint64
-	verified, err := p.fetchOne(index, transport, verifier, &charged)
+	verified, charged, err := p.fetchOne(index, transport, verifier)
 
 	// Record local completion state before releasing the shared slot so any
 	// consumer woken by pageSlots sees updated dirInFlight, ready, and failure bounds.
@@ -419,42 +417,13 @@ func (p *pagePipeline) fetchOne(
 	index uint32,
 	transport PageTransport,
 	verifier ObjectVerifier,
-	charged *uint64,
-) (VerifiedObject, error) {
+) (VerifiedObject, uint64, error) {
 	generation := p.generation
 	request, err := NewListRequest(p.directory, &generation, index)
 	if err != nil {
-		return VerifiedObject{}, err
+		return VerifiedObject{}, 0, err
 	}
-	objectBytes, err := transport.FetchPage(p.ctx, request)
-	if err != nil {
-		return VerifiedObject{}, err
-	}
-	if len(objectBytes) == 0 || uint64(len(objectBytes)) > uint64(p.client.maxObjectBytes) {
-		return VerifiedObject{}, fmt.Errorf("%w: catalog object length %d", ErrClientBudget, len(objectBytes))
-	}
-	if p.trackInflightBytes {
-		objectCharge := uint64(len(objectBytes))
-		if err := p.client.reserveInflight(objectCharge); err != nil {
-			return VerifiedObject{}, ErrClientBudget
-		}
-		*charged += objectCharge
-	}
-	verified, err := verifier.Verify(p.ctx, p.client.shareInstance, request, objectBytes)
-	if err != nil {
-		return VerifiedObject{}, fmt.Errorf("verify catalog object: %w", err)
-	}
-	if err := validateVerifiedResponse(p.client.shareInstance, request, verified); err != nil {
-		return VerifiedObject{}, err
-	}
-	if p.trackInflightBytes && verified.Failure == nil {
-		pageCharge := verified.Page.EstimatedMemoryBytes()
-		if err := p.client.reserveInflight(pageCharge); err != nil {
-			return VerifiedObject{}, ErrClientBudget
-		}
-		*charged += pageCharge
-	}
-	return verified, nil
+	return p.client.fetchAndVerifyPage(p.ctx, transport, verifier, request, p.trackInflightBytes)
 }
 
 func (p *pagePipeline) signalNotify() {

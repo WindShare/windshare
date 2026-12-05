@@ -563,33 +563,53 @@ func (c *Client) fetchVerifiedPageForLoad(
 	c.pageSlots.acquireDirect()
 	defer c.pageSlots.release()
 
-	objectBytes, fetchErr := c.transport.FetchPage(ctx, request)
+	verified, charged, err := c.fetchAndVerifyPage(ctx, c.transport, c.verifier, request, true)
+	*bytesUsed += charged
+	return verified, err
+}
+
+// fetchAndVerifyPage is the single security boundary for raw catalog page
+// objects: wire length bounds and optional inflight budget reservation run
+// before Verify so over-budget payloads never reach signature verification or
+// decoding. On error, charged reports every byte already reserved against
+// c.inflightBytes so callers can refund accurately.
+func (c *Client) fetchAndVerifyPage(
+	ctx context.Context,
+	transport PageTransport,
+	verifier ObjectVerifier,
+	request ListRequest,
+	accountInflight bool,
+) (VerifiedObject, uint64, error) {
+	objectBytes, fetchErr := transport.FetchPage(ctx, request)
 	if fetchErr != nil {
-		return VerifiedObject{}, fetchErr
+		return VerifiedObject{}, 0, fetchErr
 	}
 	if len(objectBytes) == 0 || uint64(len(objectBytes)) > uint64(c.maxObjectBytes) {
-		return VerifiedObject{}, fmt.Errorf("%w: catalog object length %d", ErrClientBudget, len(objectBytes))
+		return VerifiedObject{}, 0, fmt.Errorf("%w: catalog object length %d", ErrClientBudget, len(objectBytes))
 	}
-	objectCharge := uint64(len(objectBytes))
-	if reserveErr := c.reserveInflight(objectCharge); reserveErr != nil {
-		return VerifiedObject{}, ErrClientBudget
+	var charged uint64
+	if accountInflight {
+		objectCharge := uint64(len(objectBytes))
+		if reserveErr := c.reserveInflight(objectCharge); reserveErr != nil {
+			return VerifiedObject{}, charged, ErrClientBudget
+		}
+		charged += objectCharge
 	}
-	*bytesUsed += objectCharge
-	verified, verifyErr := c.verifier.Verify(ctx, c.shareInstance, request, objectBytes)
+	verified, verifyErr := verifier.Verify(ctx, c.shareInstance, request, objectBytes)
 	if verifyErr != nil {
-		return VerifiedObject{}, fmt.Errorf("verify catalog object: %w", verifyErr)
+		return VerifiedObject{}, charged, fmt.Errorf("verify catalog object: %w", verifyErr)
 	}
 	if identityErr := validateVerifiedResponse(c.shareInstance, request, verified); identityErr != nil {
-		return VerifiedObject{}, identityErr
+		return VerifiedObject{}, charged, identityErr
 	}
-	if verified.Failure == nil {
+	if accountInflight && verified.Failure == nil {
 		pageCharge := verified.Page.EstimatedMemoryBytes()
 		if reserveErr := c.reserveInflight(pageCharge); reserveErr != nil {
-			return VerifiedObject{}, ErrClientBudget
+			return VerifiedObject{}, charged, ErrClientBudget
 		}
-		*bytesUsed += pageCharge
+		charged += pageCharge
 	}
-	return verified, nil
+	return verified, charged, nil
 }
 
 func (c *Client) reserveInflight(bytes uint64) error {

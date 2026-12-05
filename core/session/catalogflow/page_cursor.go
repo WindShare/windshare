@@ -3,7 +3,6 @@ package catalogflow
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -285,20 +284,9 @@ func (c *Client) fetchCursorPage(
 		return catalog.CatalogPage{}, err
 	}
 	defer c.endCursorFetch(cursor)
-	objectBytes, err := c.transport.FetchPage(ctx, request)
+
+	verified, _, err := c.fetchAndVerifyPage(ctx, c.transport, c.verifier, request, false)
 	if err != nil {
-		return catalog.CatalogPage{}, err
-	}
-	if len(objectBytes) == 0 || uint64(len(objectBytes)) > uint64(c.maxObjectBytes) {
-		return catalog.CatalogPage{}, fmt.Errorf(
-			"%w: catalog object length %d", ErrClientBudget, len(objectBytes),
-		)
-	}
-	verified, err := c.verifier.Verify(ctx, c.shareInstance, request, objectBytes)
-	if err != nil {
-		return catalog.CatalogPage{}, fmt.Errorf("verify catalog object: %w", err)
-	}
-	if err := validateVerifiedResponse(c.shareInstance, request, verified); err != nil {
 		return catalog.CatalogPage{}, err
 	}
 	if verified.Failure != nil {
