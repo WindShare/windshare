@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/transfer/catalogwalk"
 	"github.com/windshare/windshare/core/transfer/fault"
 )
 
@@ -507,6 +508,172 @@ func TestTransferJobReclaimsFileOnlyPagesBeforeDirectoryReplay(t *testing.T) {
 	wantOrder := []catalog.FileID{rootFileA, rootFileB, childFileA, childFileB}
 	if !slices.Equal(revisions.order, wantOrder) {
 		t.Fatalf("revision order=%v, want %v", revisions.order, wantOrder)
+	}
+}
+
+func TestIncrementalDirectoryDiscoveryRetainedPageAdoption(t *testing.T) {
+	share := transferID[catalog.ShareInstance](0xe1)
+	root := transferID[catalog.DirectoryID](0xe2)
+	childDir := transferID[catalog.DirectoryID](0xe3)
+	fileA := transferID[catalog.FileID](0xe4)
+	fileB := transferID[catalog.FileID](0xe5)
+	unmatchedTarget := transferID[catalog.FileID](0xe6)
+
+	multiFiles := multiPageJobSnapshot(
+		t, share, root, 1,
+		jobEntry(t, fileA, "a.bin", 1),
+		jobEntry(t, fileB, "b.bin", 1),
+	)
+	multiMixed := multiPageJobSnapshot(
+		t, share, root, 2,
+		jobEntry(t, fileA, "a.bin", 1),
+		jobDirectoryEntry(t, childDir, "sub"),
+	)
+	singleFile := jobSnapshot(t, share, root, 3, jobEntry(t, fileA, "a.bin", 1))
+
+	cases := []struct {
+		name            string
+		snapshot        catalog.DirectorySnapshot
+		rules           func(t *testing.T) SelectionRules
+		request         incrementalDirectoryRequest
+		wantPages       int
+		wantDebited     uint64
+		wantNeedsReplay bool
+	}{
+		{
+			name:     "standard without replay phases skips adoption",
+			snapshot: multiFiles,
+			rules: func(t *testing.T) SelectionRules {
+				rules, err := NewSelectionRules(false, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return rules
+			},
+			request:     incrementalDirectoryRequest{directory: root, selected: false, mode: incrementalDiscoveryStandard},
+			wantPages:   0,
+			wantDebited: 0,
+		},
+		{
+			name:     "opaque probe leaf skips adoption",
+			snapshot: multiFiles,
+			rules: func(t *testing.T) SelectionRules {
+				rules, err := NewSelectionRules(false, []SelectionOverride{{FileID: unmatchedTarget, Selected: true}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return rules
+			},
+			request:     incrementalDirectoryRequest{directory: root, selected: false, mode: incrementalDiscoveryOpaqueProbe},
+			wantPages:   0,
+			wantDebited: 0,
+		},
+		{
+			name:     "opaque probe with all targets matched skips adoption",
+			snapshot: multiMixed,
+			rules: func(t *testing.T) SelectionRules {
+				rules, err := NewSelectionRules(false, []SelectionOverride{{FileID: fileA, Selected: true}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return rules
+			},
+			request:     incrementalDirectoryRequest{directory: root, selected: false, mode: incrementalDiscoveryOpaqueProbe},
+			wantPages:   0,
+			wantDebited: 0,
+		},
+		{
+			name:     "multi-page with replay debits shared cache budget",
+			snapshot: multiFiles,
+			rules: func(t *testing.T) SelectionRules {
+				rules, err := NewSelectionRules(true, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return rules
+			},
+			request:         incrementalDirectoryRequest{directory: root, selected: true, mode: incrementalDiscoveryStandard},
+			wantPages:       len(multiFiles.Pages()),
+			wantDebited:     snapshotRetainedBytes(multiFiles),
+			wantNeedsReplay: true,
+		},
+		{
+			name:     "single-page with replay retains page without debiting budget",
+			snapshot: singleFile,
+			rules: func(t *testing.T) SelectionRules {
+				rules, err := NewSelectionRules(true, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return rules
+			},
+			request:         incrementalDirectoryRequest{directory: root, selected: true, mode: incrementalDiscoveryStandard},
+			wantPages:       1,
+			wantDebited:     0,
+			wantNeedsReplay: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			source := &countingJobCatalog{
+				snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{root: tc.snapshot},
+				loads:     make(map[catalog.DirectoryID]int),
+			}
+			budget := snapshotRetainedBytes(tc.snapshot) + 1024
+			job, err := newTestTransferJob(t, testTransferJobConfig{
+				ShareInstance:    share,
+				SyntheticRoot:    root,
+				Rules:            tc.rules(t),
+				ReplayCacheBytes: new(budget),
+				Catalog:          source,
+				Revisions:        &jobRevisionClient{},
+				Blocks:           scriptedRangeReader{},
+				Materializer:     newJobOutput(share),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err := newJobRun(job, context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cursor, err := source.OpenDirectoryPages(context.Background(), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meter, ok := catalogwalk.NewMeter(job.catalogWalkLimits)
+			if !ok {
+				t.Fatal("NewMeter failed")
+			}
+			discovery := incrementalDirectoryDiscovery{
+				run:        run,
+				request:    tc.request,
+				checkpoint: run.checkpointClaims(),
+				selection:  newDiscoveredSelection(),
+			}
+			usable, readErr := discovery.readTerminalGeneration(context.Background(), cursor, meter)
+			if readErr != nil || !usable {
+				t.Fatalf("readTerminalGeneration() = (%v, %v), want (true, nil)", usable, readErr)
+			}
+			if discovery.needsReplay() != tc.wantNeedsReplay {
+				t.Fatalf("needsReplay() = %v, want %v", discovery.needsReplay(), tc.wantNeedsReplay)
+			}
+			if len(discovery.retainedPages) != tc.wantPages {
+				t.Fatalf("len(retainedPages) = %d, want %d", len(discovery.retainedPages), tc.wantPages)
+			}
+			if discovery.debitedReplayCacheBytes != tc.wantDebited {
+				t.Fatalf("debitedReplayCacheBytes = %d, want %d", discovery.debitedReplayCacheBytes, tc.wantDebited)
+			}
+			if wantRemaining := budget - tc.wantDebited; run.replayCacheRemaining != wantRemaining {
+				t.Fatalf("replayCacheRemaining = %d, want %d", run.replayCacheRemaining, wantRemaining)
+			}
+			discovery.releaseRetainedPages()
+			if discovery.debitedReplayCacheBytes != 0 || run.replayCacheRemaining != budget {
+				t.Fatalf("after release: debited=%d remaining=%d, want 0 and %d",
+					discovery.debitedReplayCacheBytes, run.replayCacheRemaining, budget)
+			}
+		})
 	}
 }
 

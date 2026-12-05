@@ -38,7 +38,7 @@ type incrementalDirectoryDiscovery struct {
 	omittedCount               uint64
 	commitments                []catalog.PageCommitment
 	retainedPages              []catalog.CatalogPage
-	retainedPageBytes          uint64
+	debitedReplayCacheBytes    uint64
 	selection                  discoveredSelection
 	descendantAdmission        bool
 	descendantDiscoveryPending bool
@@ -254,12 +254,15 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 			ctx, discovery.checkpoint, discovery.request.directory, discovery.request.path, failure,
 		)
 	}
-	discovery.adoptRetainedPages(result)
 	discovery.beginGeneration(discovery.generation)
+	discovery.adoptRetainedPages(result)
 	return true, nil
 }
 
 func (discovery *incrementalDirectoryDiscovery) adoptRetainedPages(result catalogwalk.TerminalGeneration) {
+	if !discovery.needsReplay() {
+		return
+	}
 	pages, ok := result.RetainedPages()
 	if !ok {
 		return
@@ -276,7 +279,7 @@ func (discovery *incrementalDirectoryDiscovery) adoptRetainedPages(result catalo
 		return
 	}
 	discovery.retainedPages = pages
-	discovery.retainedPageBytes = bytes
+	discovery.debitedReplayCacheBytes = bytes
 	discovery.run.replayCacheRemaining -= bytes
 }
 
@@ -289,17 +292,17 @@ func (discovery *incrementalDirectoryDiscovery) releaseRetainedPage(index int) {
 		return
 	}
 	discovery.retainedPages[index] = catalog.CatalogPage{}
-	if discovery.retainedPageBytes != 0 {
-		pageBytes := min(page.EstimatedMemoryBytes(), discovery.retainedPageBytes)
-		discovery.retainedPageBytes -= pageBytes
+	if discovery.debitedReplayCacheBytes != 0 {
+		pageBytes := min(page.EstimatedMemoryBytes(), discovery.debitedReplayCacheBytes)
+		discovery.debitedReplayCacheBytes -= pageBytes
 		discovery.run.replayCacheRemaining += pageBytes
 	}
 }
 
 func (discovery *incrementalDirectoryDiscovery) releaseRetainedPages() {
-	if discovery.retainedPageBytes != 0 {
-		discovery.run.replayCacheRemaining += discovery.retainedPageBytes
-		discovery.retainedPageBytes = 0
+	if discovery.debitedReplayCacheBytes != 0 {
+		discovery.run.replayCacheRemaining += discovery.debitedReplayCacheBytes
+		discovery.debitedReplayCacheBytes = 0
 	}
 	discovery.retainedPages = nil
 }
