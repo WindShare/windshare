@@ -271,8 +271,8 @@ func TestAtomicRequestedRangeSinkCancellationAndTerminalStateFailClosed(t *testi
 	if err := nilSink.Flush(context.Background()); normalizedFault(err) != fault.DependencyContractFault() || !isJobTerminalError(err) {
 		t.Fatalf("nil atomic sink flush error = %v", err)
 	}
-	if err := nilSink.Failure(); normalizedFault(err) != fault.DependencyContractFault() || !isJobTerminalError(err) {
-		t.Fatalf("nil atomic sink failure = %v", err)
+	if err := nilSink.ContractFailure(); normalizedFault(err) != fault.DependencyContractFault() || !isJobTerminalError(err) {
+		t.Fatalf("nil atomic sink contract failure = %v", err)
 	}
 
 	targetWrites := 0
@@ -280,23 +280,29 @@ func TestAtomicRequestedRangeSinkCancellationAndTerminalStateFailClosed(t *testi
 		targetWrites++
 		return nil
 	})
-	cancelled, err := newAtomicRequestedRangeSink(content.Range{Offset: 10, End: 12}, target)
+	recoverable, err := newAtomicRequestedRangeSink(content.Range{Offset: 10, End: 12}, target)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := cancelled.WriteRange(ctx, 10, []byte{1, 2}); !errors.Is(err, context.Canceled) {
+	if err := recoverable.WriteRange(ctx, 10, []byte{1, 2}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled atomic write error = %v", err)
 	}
-	if err := cancelled.WriteRange(context.Background(), 10, []byte{1, 2}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("atomic sink did not retain cancellation = %v", err)
+	// A canceled call context rejects the write without poisoning the sink so a
+	// replacement session can retry into the same bounded range buffer.
+	if err := recoverable.ContractFailure(); err != nil || targetWrites != 0 {
+		t.Fatalf("cancelled sink contract failure = %v, target writes = %d", err, targetWrites)
 	}
-	if !errors.Is(cancelled.Failure(), context.Canceled) || targetWrites != 0 {
-		t.Fatalf("cancelled sink failure = %v, target writes = %d", cancelled.Failure(), targetWrites)
+	if err := recoverable.WriteRange(context.Background(), 10, []byte{1, 2}); err != nil {
+		t.Fatalf("retry after cancelled write failed = %v", err)
 	}
-	if err := cancelled.Flush(context.Background()); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled sink flush did not retain failure = %v", err)
+	flushErr := recoverable.Flush(ctx)
+	if policy := lifecyclePolicyFor(flushErr); !policy.canceled || policy.value.Valid() || !errors.Is(flushErr, context.Canceled) || targetWrites != 0 {
+		t.Fatalf("cancelled sink flush = (%v, policy=%+v), target writes = %d", flushErr, policy, targetWrites)
+	}
+	if err := recoverable.Flush(context.Background()); err != nil || targetWrites != 1 {
+		t.Fatalf("recovered atomic flush error = %v, target writes = %d", err, targetWrites)
 	}
 
 	sealed, err := newAtomicRequestedRangeSink(content.Range{Offset: 20, End: 22}, target)
@@ -306,7 +312,7 @@ func TestAtomicRequestedRangeSinkCancellationAndTerminalStateFailClosed(t *testi
 	if err := sealed.WriteRange(context.Background(), 20, []byte{1, 2}); err != nil {
 		t.Fatal(err)
 	}
-	if err := sealed.Flush(context.Background()); err != nil || targetWrites != 1 {
+	if err := sealed.Flush(context.Background()); err != nil || targetWrites != 2 {
 		t.Fatalf("first atomic flush error = %v, target writes = %d", err, targetWrites)
 	}
 	postFlush, err := newAtomicRequestedRangeSink(content.Range{Offset: 30, End: 32}, target)
@@ -319,8 +325,8 @@ func TestAtomicRequestedRangeSinkCancellationAndTerminalStateFailClosed(t *testi
 	if err := postFlush.Flush(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := postFlush.WriteRange(context.Background(), 30, []byte{1, 2}); normalizedFault(err) != fault.DependencyContractFault() || !isJobTerminalError(err) {
-		t.Fatalf("post-flush atomic write error = %v", err)
+	if err := postFlush.WriteRange(ctx, 30, []byte{1, 2}); normalizedFault(err) != fault.DependencyContractFault() || !isJobTerminalError(err) {
+		t.Fatalf("post-flush cancelled atomic write error = %v", err)
 	}
 	if err := sealed.Flush(context.Background()); normalizedFault(err) != fault.DependencyContractFault() || !isJobTerminalError(err) {
 		t.Fatalf("duplicate atomic flush error = %v", err)

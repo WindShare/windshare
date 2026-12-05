@@ -21,11 +21,13 @@ func TestBrokerCloseJoinsOutputBeforeAuditingDeliveredBytes(t *testing.T) {
 		defer lanes.Close()
 		writing, resume := make(chan struct{}), make(chan struct{})
 		readDone, closeDone := make(chan error, 1), make(chan error, 1)
+		sinkCanceled := false
 		go func() {
 			readDone <- broker.ReadRange(context.Background(), lease, descriptor, content.Range{End: descriptor.ExactSize()},
 				RangeSinkFunc(func(ctx context.Context, _ uint64, _ []byte) error {
 					close(writing)
 					<-resume
+					sinkCanceled = errors.Is(ctx.Err(), context.Canceled)
 					return ctx.Err()
 				}))
 		}()
@@ -41,8 +43,8 @@ func TestBrokerCloseJoinsOutputBeforeAuditingDeliveredBytes(t *testing.T) {
 			t.Fatal("shutdown revoked a buffer still used by output")
 		}
 		close(resume)
-		if err := <-readDone; !errors.Is(err, context.Canceled) {
-			t.Fatalf("read shutdown: %v", err)
+		if err := <-readDone; !errors.Is(err, ErrBrokerClosed) || !sinkCanceled {
+			t.Fatalf("read shutdown: %v, sinkCanceled=%v", err, sinkCanceled)
 		}
 		if err := <-closeDone; err != nil {
 			t.Fatal(err)

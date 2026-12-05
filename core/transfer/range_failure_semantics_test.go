@@ -108,3 +108,42 @@ func TestBlockBrokerReadRangeRejectsAlreadyCancelledWork(t *testing.T) {
 		t.Fatalf("cancelled range read = %v, sink called = %v", err, sinkCalled)
 	}
 }
+
+func TestBlockBrokerReadRangeBrokerStopDuringSinkWriteReturnsErrBrokerClosed(t *testing.T) {
+	descriptor := transferDescriptor(t, 2)
+	broker, lanes, _, lease, _ := newBrokerFixture(
+		t,
+		2,
+		laneFunction(func(_ context.Context, demand transferlanes.Demand) (records.BlockRecord, error) {
+			return transferRecord(t, descriptor, demand.Index), nil
+		}),
+		uint64(catalog.MinChunkSize)*6,
+		uint64(catalog.MinChunkSize)*6,
+	)
+	defer broker.Close()
+	defer lanes.Close()
+
+	requested := content.Range{Offset: 0, End: descriptor.ExactSize()}
+	atomicSink, err := newAtomicRequestedRangeSink(requested, RangeSinkFunc(func(context.Context, uint64, []byte) error {
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := 0
+	intercept := RangeSinkFunc(func(ctx context.Context, offset uint64, data []byte) error {
+		writes++
+		if writes == 2 {
+			broker.Stop()
+			<-ctx.Done()
+		}
+		return atomicSink.WriteRange(ctx, offset, data)
+	})
+	err = broker.ReadRange(context.Background(), lease, descriptor, requested, intercept)
+	if !errors.Is(err, ErrBrokerClosed) {
+		t.Fatalf("broker stop during sink write = %v, want ErrBrokerClosed", err)
+	}
+	if contractErr := atomicSink.ContractFailure(); contractErr != nil {
+		t.Fatalf("broker stop poisoned atomic sink contract failure = %v", contractErr)
+	}
+}

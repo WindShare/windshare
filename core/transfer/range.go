@@ -41,14 +41,14 @@ func (function RangeSinkFunc) WriteRange(ctx context.Context, offset uint64, dat
 }
 
 type atomicRequestedRangeSink struct {
-	mu        sync.Mutex
-	target    RangeSink
-	requested content.Range
-	data      []byte
-	covered   []content.Range
-	count     uint64
-	failure   error
-	sealed    bool
+	mu              sync.Mutex
+	target          RangeSink
+	requested       content.Range
+	data            []byte
+	covered         []content.Range
+	count           uint64
+	contractFailure error
+	sealed          bool
 }
 
 func newAtomicRequestedRangeSink(
@@ -74,21 +74,21 @@ func (sink *atomicRequestedRangeSink) WriteRange(
 	offset uint64,
 	data []byte,
 ) error {
-	if err := ctx.Err(); err != nil {
-		sink.mu.Lock()
-		if sink.failure == nil {
-			sink.failure = err
-		}
-		sink.mu.Unlock()
-		return err
-	}
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
-	if sink.failure != nil {
-		return sink.failure
+	if sink.contractFailure != nil {
+		return sink.contractFailure
 	}
 	if sink.sealed {
 		return sink.failContractLocked(errors.New("range reader wrote after returning"))
+	}
+	if err := ctx.Err(); err != nil {
+		// A canceled call context is not a range-reader contract breach and may
+		// belong to a retiring session generation or broker teardown while the job
+		// remains live. Reject the write without mutating or poisoning the sink so
+		// session replacement can finish the range and the job boundary classifies
+		// termination against the authoritative job context.
+		return err
 	}
 	if len(data) == 0 || offset < sink.requested.Offset || offset >= sink.requested.End ||
 		uint64(len(data)) > sink.requested.End-offset {
@@ -141,8 +141,8 @@ func (sink *atomicRequestedRangeSink) Flush(ctx context.Context) error {
 		return rangeReaderContractError(errors.New("range reader returned no atomic sink"))
 	}
 	sink.mu.Lock()
-	if sink.failure != nil {
-		err := sink.failure
+	if sink.contractFailure != nil {
+		err := sink.contractFailure
 		sink.mu.Unlock()
 		return err
 	}
@@ -156,26 +156,30 @@ func (sink *atomicRequestedRangeSink) Flush(ctx context.Context) error {
 		sink.mu.Unlock()
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		sink.mu.Unlock()
+		return fault.FromCancellation(ctx, err)
+	}
 	sink.sealed = true
 	target, offset, data := sink.target, sink.requested.Offset, sink.data
 	sink.mu.Unlock()
 	return normalizeOutputBoundary(ctx, target.WriteRange(ctx, offset, data))
 }
 
-func (sink *atomicRequestedRangeSink) Failure() error {
+func (sink *atomicRequestedRangeSink) ContractFailure() error {
 	if sink == nil {
 		return rangeReaderContractError(errors.New("range reader returned no atomic sink"))
 	}
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
-	return sink.failure
+	return sink.contractFailure
 }
 
 func (sink *atomicRequestedRangeSink) failContractLocked(cause error) error {
-	if sink.failure == nil {
-		sink.failure = rangeReaderContractError(cause)
+	if sink.contractFailure == nil {
+		sink.contractFailure = rangeReaderContractError(cause)
 	}
-	return sink.failure
+	return sink.contractFailure
 }
 
 func rangeReaderContractError(cause error) error {
@@ -261,7 +265,7 @@ func (b *BlockBroker) ReadRange(
 			endWait()
 			inflight--
 			if result.err != nil {
-				return fmt.Errorf("read file-local block %d: %w", result.index, result.err)
+				return fmt.Errorf("read file-local block %d: %w", result.index, b.normalizeReadStop(ctx, result.err))
 			}
 			pending[result.index] = result.block
 		}
@@ -271,7 +275,7 @@ func (b *BlockBroker) ReadRange(
 				break
 			}
 			if err := b.writeRangeBlock(readContext, descriptor, requested, sink, nextWrite*chunkSize, block); err != nil {
-				return err
+				return b.normalizeReadStop(ctx, err)
 			}
 			block.close()
 			delete(pending, nextWrite)
@@ -330,6 +334,17 @@ func releaseRangeBlocks(pending map[uint64]deliveredBlock, results <-chan rangeB
 		result := <-results
 		result.block.close()
 	}
+}
+
+func (b *BlockBroker) normalizeReadStop(ctx context.Context, err error) error {
+	// readContext links b.lifecycle so Stop unblocks in-flight reads and sink
+	// writes. When the caller context is still live, translate that internal
+	// cancellation back to ErrBrokerClosed so callers never mistake broker
+	// teardown for caller cancellation.
+	if ctx.Err() == nil && b.lifecycle.Err() != nil && errors.Is(fault.BoundaryCancellation(err), context.Canceled) {
+		return ErrBrokerClosed
+	}
+	return err
 }
 
 func (b *BlockBroker) writeRangeBlock(ctx context.Context, descriptor content.FileRevisionDescriptor,
@@ -425,8 +440,8 @@ func (r *jobRun) transferRequestedRange(
 	requested content.Range,
 ) (bool, error) {
 	buffered, err := r.readRequestedRange(ctx, plan, opened, requested, transaction)
-	if bufferedErr := buffered.Failure(); bufferedErr != nil {
-		err = bufferedErr
+	if contractErr := buffered.ContractFailure(); contractErr != nil {
+		err = contractErr
 	}
 	if err != nil {
 		if _, reopened := errors.AsType[*content.RevisionReopenedError](err); reopened {
