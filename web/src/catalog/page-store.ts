@@ -45,6 +45,7 @@ export interface CatalogPageStore {
   stage(page: CatalogPage): Promise<void>
   commit(directory: CommittedDirectory): Promise<void>
   storeFailure(cached: CachedDirectoryFailure): Promise<void>
+  clearFailure(directoryIdText: string): Promise<void>
   abort(directoryIdText: string): Promise<void>
   close(): void
 }
@@ -233,6 +234,11 @@ export class MemoryCatalogPageStore implements CatalogPageStore {
     requireCachedFailure(cached)
     this.#abortDirectory(cached.failure.directoryIdText)
     this.#failures.set(cached.failure.directoryIdText, snapshotCachedFailure(cached))
+  }
+
+  async clearFailure(directoryIdText: string): Promise<void> {
+    this.#requireOpen()
+    this.#failures.delete(directoryIdText)
   }
 
   async abort(directoryIdText: string): Promise<void> {

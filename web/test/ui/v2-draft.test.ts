@@ -16,8 +16,7 @@ describe('authenticated share identity and selection draft', () => {
     expect(shareIdentityFromRoot(page([photo]), 'share')).toMatchObject({ kind: 'photo', name: photo.name })
     expect(shareIdentityFromRoot(page([{ ...photo, expectedSize: 65n * 1024n * 1024n }]), 'share')).toMatchObject({ kind: 'file', name: photo.name })
     expect(shareIdentityFromRoot(page([{ ...photo, name: 'archive.7z' }]), 'share')).toMatchObject({ kind: 'file', name: 'archive.7z' })
-    expect(shareIdentityFromRoot(page([photo], { pageCount: 2, omittedCount: undefined }), 'share').kind).toBe('browser')
-    expect(shareIdentityFromRoot(page([photo], { omittedCount: undefined }), 'share').kind).toBe('browser')
+    expect(shareIdentityFromRoot(page([photo], { pageCount: 2 }), 'share').kind).toBe('browser')
     expect(shareIdentityFromRoot(page([photo], { omittedCount: 1n }), 'share').kind).toBe('browser')
     expect(shareIdentityFromRoot(page([folder]), 'share')).toMatchObject({
       kind: 'browser', singleFolder: true, name: 'Photos', homeDirectoryId: folder.idText,

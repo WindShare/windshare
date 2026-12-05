@@ -178,6 +178,21 @@ func TestAssemblerRejectsGapConflictIdentityAndPostTerminal(t *testing.T) {
 	if _, err := otherAssembler.Accept(VerifiedPage(other)); !errors.Is(err, ErrObjectIdentity) {
 		t.Fatalf("cross-directory error = %v", err)
 	}
+
+	omittedMismatch, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+		ShareInstance: instance, DirectoryID: directory, Generation: snapshot.Generation(),
+		PageIndex: 1, PageCount: 2, Previous: pages[0].Commitment(), Entries: pages[1].Entries(), OmittedCount: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	omittedAssembler, _ := NewAssembler(instance, directory, 2)
+	if _, err := omittedAssembler.Accept(VerifiedPage(pages[0])); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := omittedAssembler.Accept(VerifiedPage(omittedMismatch)); !errors.Is(err, ErrPageConflict) {
+		t.Fatalf("omitted count mismatch error = %v", err)
+	}
 }
 func TestDirectoryFailureValidation(t *testing.T) {
 	directory := directoryID(t, 24)

@@ -240,7 +240,7 @@ describe('ReceiverController replacement join lifecycle', () => {
     expect(joining.rows).toEqual([])
     expect(joining.pageIndex).toBe(0)
     expect(joining.pageCount).toBe(0)
-    expect(joining.omittedCount).toBeNull()
+    expect(joining.omittedCount).toBe(0n)
     expect(joining.selectedVisibleFiles).toBe(0)
     expect(joining.selectedVisibleBytes).toBe(0n)
     expect(joining.directoryRetryable).toBe(false)
@@ -401,7 +401,7 @@ describe('ReceiverController replacement join lifecycle', () => {
     expect(cancelled.share).toBeNull()
     expect(cancelled.breadcrumbs).toEqual([])
     expect(cancelled.pageCount).toBe(0)
-    expect(cancelled.omittedCount).toBeNull()
+    expect(cancelled.omittedCount).toBe(0n)
     expect(controller.presentation.task.getSnapshot().hasContent).toBe(false)
     expect(controller.presentation.surface.getSnapshot()).toBe(false)
 

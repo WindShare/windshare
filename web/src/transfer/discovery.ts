@@ -63,6 +63,10 @@ const SHAPE_FALLBACK_DIRECTORY_LIMIT = 4
 // Bound guided ancestor verification to the maximum legal catalog depth plus root
 // so deep explicitly selected targets still resolve without allowing unbounded walks.
 const SHAPE_GUIDED_DIRECTORY_LIMIT = CATALOG_PATH_DEPTH + 1
+// Small flat directories (up to 4 pages / ~1,024 entries) finish probing so
+// Quick ZIP and upfront size/quota warnings stay accurate; wider directories
+// settle on page 0 so offer planning stays 1-RTT.
+export const SHAPE_EXACT_FLAT_PAGE_LIMIT = 4
 // Halt discovery only after consecutive permanent capacity failures with no
 // healthy directory succeeding in between. A single oversized directory frees
 // its transient sorting/staging memory on failure so healthy siblings still fit,
@@ -71,7 +75,7 @@ export const CONSECUTIVE_CAPACITY_FAILURE_LIMIT = 4
 const EMPTY_PATH: readonly string[] = Object.freeze([])
 
 type CommittedDir = Awaited<ReturnType<CatalogClient['loadDirectory']>>
-type ShapeProbeCatalog = Pick<CatalogClient, 'browsePage'>
+type ShapeProbeCatalog = Pick<CatalogClient, 'browsePage'> & Partial<Pick<CatalogClient, 'cachedBrowsePages'>>
 
 interface PositiveTarget {
   readonly kind: 'directory' | 'file'
@@ -289,7 +293,16 @@ export async function inspectSelectionShape(
     return Object.freeze({ kind: 'empty' })
   }
 
-  const { page: rootFirstPage } = await catalog.browsePage(descriptor.syntheticRoot, 0, { signal })
+  // When the root itself is unselected, let probeSelectionSubtree check verified
+  // cached browse pages first so selecting items on a later page of a wide root
+  // never re-fetches an evicted page 0 or thrashes the browse LRU.
+  const cachedRootPages = !rootSelected ? catalog.cachedBrowsePages?.(descriptor.syntheticRoot) : undefined
+  if (cachedRootPages !== undefined && cachedRootPages.length > 0) {
+    const cachedPage0 = cachedRootPages.find(page => page.pageIndex === 0)
+    return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, cachedPage0, signal)
+  }
+
+  const rootFirstPage = await catalog.browsePage(descriptor.syntheticRoot, 0, { signal })
   if (rootFirstPage.pageCount === 1 && rootFirstPage.entries.length === 0) {
     return Object.freeze({ kind: 'empty' })
   }
@@ -318,7 +331,7 @@ async function probeSelectionSubtree(
   selection: FrozenSelectionPolicy,
   tracker: SelectionDiscoveryTracker,
   rootSelected: boolean,
-  rootFirstPage: CatalogPage,
+  rootFirstPage: CatalogPage | undefined,
   signal: AbortSignal,
 ): Promise<SelectionShape> {
   const state: ProbeState = {
@@ -340,7 +353,7 @@ async function probeSelectionSubtree(
     path: EMPTY_PATH,
     ancestry: [descriptor.syntheticRootId],
     selected: rootSelected,
-    firstPage: rootFirstPage,
+    ...(rootFirstPage === undefined ? {} : { firstPage: rootFirstPage }),
   }
   queues.enqueue(rootFrame, tracker.isHintedDirectory(rootFrame.ancestry))
 
@@ -393,7 +406,7 @@ async function loadProbePage(
 ): Promise<CatalogPage | undefined> {
   if (pageIndex === 0 && frame.firstPage !== undefined) return frame.firstPage
   try {
-    return (await catalog.browsePage(frame.id, pageIndex, { signal })).page
+    return await catalog.browsePage(frame.id, pageIndex, { signal })
   } catch (error) {
     if (signal.aborted || isRelayAccessDenied(error)) throw error
     // Tolerate per-directory failures while probing so one unreadable subtree
@@ -422,21 +435,63 @@ async function probeDirectoryPages(
   state: ProbeState,
   signal: AbortSignal,
 ): Promise<void> {
-  let pageCount = 1
+  const cachedScan = !dir.selected && tracker.hasRemainingTargets
+    ? probeCachedDirectoryPages(catalog, selection, tracker, dir, visited, queues, state)
+    : undefined
+  if (!dir.selected && !tracker.hasRemainingTargets) return
+  let pageCount = cachedScan?.pageCount ?? 1
   for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
     signal.throwIfAborted()
+    if (cachedScan?.scannedPages.has(pageIndex) === true) continue
     const page = await loadProbePage(catalog, dir, pageIndex, state, signal)
     if (page === undefined) return
     pageCount = page.pageCount
-    for (const entry of page.entries) {
-      recordProbedEntry(selection, tracker, dir, entry, visited, queues, state)
-    }
+    recordProbedPageEntries(selection, tracker, dir, page, visited, queues, state)
     if (!dir.selected && !tracker.hasRemainingTargets) return
     if (canSettleMultiPageTreeProbe(dir, pageIndex, pageCount, tracker, state)) {
       state.complete = false
       return
     }
   }
+}
+
+function recordProbedPageEntries(
+  selection: FrozenSelectionPolicy,
+  tracker: SelectionDiscoveryTracker,
+  dir: ProbeFrame,
+  page: CatalogPage,
+  visited: Set<string>,
+  queues: DiscoveryQueues<ProbeFrame>,
+  state: ProbeState,
+): void {
+  for (const entry of page.entries) {
+    recordProbedEntry(selection, tracker, dir, entry, visited, queues, state)
+  }
+}
+
+function probeCachedDirectoryPages(
+  catalog: ShapeProbeCatalog,
+  selection: FrozenSelectionPolicy,
+  tracker: SelectionDiscoveryTracker,
+  dir: ProbeFrame,
+  visited: Set<string>,
+  queues: DiscoveryQueues<ProbeFrame>,
+  state: ProbeState,
+): { readonly scannedPages: Set<number>; readonly pageCount: number } | undefined {
+  const cached = catalog.cachedBrowsePages?.(dir.id)
+  if (cached === undefined || cached.length === 0) return undefined
+  const expectedGeneration = dir.firstPage?.generationText ?? cached[0]!.generationText
+  const candidates = dir.firstPage === undefined ? cached : [dir.firstPage, ...cached]
+  const scannedPages = new Set<number>()
+  let pageCount = dir.firstPage?.pageCount ?? 1
+  for (const page of candidates) {
+    if (page.generationText !== expectedGeneration || scannedPages.has(page.pageIndex)) continue
+    pageCount = page.pageCount
+    scannedPages.add(page.pageIndex)
+    recordProbedPageEntries(selection, tracker, dir, page, visited, queues, state)
+    if (!tracker.hasRemainingTargets) break
+  }
+  return scannedPages.size > 0 ? { scannedPages, pageCount } : undefined
 }
 
 function canSettleMultiPageTreeProbe(
@@ -450,7 +505,7 @@ function canSettleMultiPageTreeProbe(
     pageIndex + 1 < pageCount &&
     dir.selected &&
     !tracker.hasRemainingTargets &&
-    (state.selectedDirectories > 0 || state.selectedFiles > 1) &&
+    (state.selectedDirectories > 0 || (pageCount > SHAPE_EXACT_FLAT_PAGE_LIMIT && state.selectedFiles > 1)) &&
     state.commonRoot !== undefined &&
     isSegmentPrefix(state.commonRoot, dir.path)
   )

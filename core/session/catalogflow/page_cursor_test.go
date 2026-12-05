@@ -70,6 +70,54 @@ func TestPageCursorStreamsOneGenerationToItsTerminalPage(t *testing.T) {
 	}
 }
 
+func TestPageCursorRejectsOmittedCountChangeAcrossPages(t *testing.T) {
+	instance := shareInstance(t, 70)
+	directory := directoryID(t, 71)
+	want := twoPageSnapshot(t, instance, directory, 72, "first", "second")
+	pages := want.Pages()
+	mismatchedSecond, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+		ShareInstance: instance, DirectoryID: directory, Generation: want.Generation(),
+		PageIndex: 1, PageCount: 2, Previous: pages[0].Commitment(), Entries: pages[1].Entries(), OmittedCount: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := newMemoryObjectCodec()
+	firstObj, err := codec.LoadPagePayload(context.Background(), pages[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondObj, err := codec.LoadPagePayload(context.Background(), mismatchedSecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewClient(ClientConfig{
+		ShareInstance: instance,
+		Transport: PageTransportFunc(func(_ context.Context, request ListRequest) ([]byte, error) {
+			if request.PageIndex() == 0 {
+				return append([]byte(nil), firstObj...), nil
+			}
+			return append([]byte(nil), secondObj...), nil
+		}),
+		Verifier: codec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+
+	cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, present, err := cursor.Next(context.Background()); err != nil || !present {
+		t.Fatalf("first page = present %v, err %v", present, err)
+	}
+	if _, _, err := cursor.Next(context.Background()); !errors.Is(err, ErrPageConflict) {
+		t.Fatalf("mismatched omitted count = %v, want ErrPageConflict", err)
+	}
+}
+
 func TestPageCursorRejectsInvalidAdmissionAndState(t *testing.T) {
 	instance := shareInstance(t, 73)
 	directory := directoryID(t, 74)

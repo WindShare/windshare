@@ -205,7 +205,7 @@ export function Explorer({
   readonly breadcrumbs: readonly Breadcrumb[]
   readonly pageIndex: number
   readonly pageCount: number
-  readonly omittedCount: bigint | null
+  readonly omittedCount: bigint
   readonly browse: ReceiverSnapshot['browse']
   readonly directoryRetryable: boolean
   readonly draft: ReceiverSnapshot['draft']
@@ -267,7 +267,7 @@ export function Explorer({
         {directoryRetryable && <button type="button" onClick={actions.retry}>{t.retryDirectory}</button>}
       </div>}
       {rows.length === 0 && browse.kind === 'ready' && <p className="directory-empty">
-        {omittedCount !== null && omittedCount > 0n ? t.noAvailable : t.emptyFolder}
+        {omittedCount > 0n ? t.noAvailable : t.emptyFolder}
       </p>}
       {rows.length > 0 && <>
         <div className="explorer-columns" aria-hidden="true">
@@ -296,7 +296,7 @@ export function Explorer({
         <button type="button" disabled={pageIndex + 1 >= pageCount} onClick={() => actions.showPage(pageIndex + 1)}>{t.next}<ReceiverIcon name="chevron-right" /></button>
       </nav>}
     </div>
-    {omittedCount !== null && omittedCount > 0n && <p className="directory-notice directory-omitted">
+    {omittedCount > 0n && <p className="directory-notice directory-omitted">
       {t.omitted(omittedCount)}
     </p>}
   </section>

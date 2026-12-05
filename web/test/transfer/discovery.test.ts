@@ -158,7 +158,7 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
       if (record.failLoad) throw new Error(`Directory ${idText} should not have been loaded`)
       const page = record.pages[pageIndex]
       if (page === undefined) throw new Error(`Missing page ${pageIndex} for ${idText}`)
-      return Object.freeze({ page, omittedCount: page.terminal ? page.omittedCount : undefined })
+      return page
     },
   }) as unknown as CatalogClient
 
@@ -669,8 +669,8 @@ describe('folder offer probing and directory failure tolerance', () => {
     expect(tree.loadedPages).toEqual([`${tree.rootIdText}#0`])
   })
 
-  it('settles a multi-page all-files root as a tree from page 0 without fetching later pages', async () => {
-    const tree = makeCatalogTree([
+  it('completes small flat multi-page roots for exact Quick ZIP and size probing, while settling wide roots on page 0', async () => {
+    const smallFlat = makeCatalogTree([
       [
         { kind: 'file', seed: 113, name: 'a.jpg', size: 100n },
         { kind: 'file', seed: 114, name: 'b.jpg', size: 200n },
@@ -680,13 +680,40 @@ describe('folder offer probing and directory failure tolerance', () => {
       ],
     ])
 
-    const shape = await inspectSelectionShape(
-      tree.descriptor,
-      tree.catalog,
+    const smallShape = await inspectSelectionShape(
+      smallFlat.descriptor,
+      smallFlat.catalog,
       new SelectionPolicy(true).snapshot(),
       new AbortController().signal,
     )
-    expect(shape).toEqual({
+    expect(smallShape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 3,
+      knownBytes: 600n,
+      complete: true,
+    })
+    expect(smallFlat.loadedPages).toEqual([`${smallFlat.rootIdText}#0`, `${smallFlat.rootIdText}#1`])
+
+    // Once a flat root exceeds SHAPE_EXACT_FLAT_PAGE_LIMIT (4 pages), settle on page 0 in 1 RTT.
+    const wideFlat = makeCatalogTree([
+      [
+        { kind: 'file', seed: 130, name: 'p0-a.jpg', size: 100n },
+        { kind: 'file', seed: 131, name: 'p0-b.jpg', size: 200n },
+      ],
+      [{ kind: 'file', seed: 132, name: 'p1.jpg', size: 300n }],
+      [{ kind: 'file', seed: 133, name: 'p2.jpg', size: 400n }],
+      [{ kind: 'file', seed: 134, name: 'p3.jpg', size: 500n }],
+      [{ kind: 'file', seed: 135, name: 'p4.jpg', size: 600n }],
+    ])
+    const wideShape = await inspectSelectionShape(
+      wideFlat.descriptor,
+      wideFlat.catalog,
+      new SelectionPolicy(true).snapshot(),
+      new AbortController().signal,
+    )
+    expect(wideShape).toEqual({
       kind: 'tree',
       suggestedName: 'windshare-download',
       rootPath: [],
@@ -694,7 +721,42 @@ describe('folder offer probing and directory failure tolerance', () => {
       knownBytes: 300n,
       complete: false,
     })
-    expect(tree.loadedPages).toEqual([`${tree.rootIdText}#0`])
+    expect(wideFlat.loadedPages).toEqual([`${wideFlat.rootIdText}#0`])
+  })
+
+  it('matches selected files from cached browse pages without rescanning evicted early pages', async () => {
+    const tree = makeCatalogTree([
+      [{ kind: 'file', seed: 140, name: 'page0.jpg', size: 100n }],
+      [{ kind: 'file', seed: 141, name: 'page1.jpg', size: 200n }],
+      [{ kind: 'file', seed: 142, name: 'page2.jpg', size: 300n }],
+      [{ kind: 'file', seed: 143, name: 'page3.jpg', size: 400n }],
+      [{ kind: 'file', seed: 144, name: 'page4.jpg', size: 500n }],
+      [{ kind: 'file', seed: 145, name: 'page5.jpg', size: 600n }],
+    ])
+    // Simulate a wide root where early pages 0..4 were evicted and only page 5 is hot in browse cache.
+    const page5 = await tree.catalog.browsePage(tree.descriptor.syntheticRoot, 5)
+    tree.loadedPages.length = 0
+    const cachedCatalog = Object.freeze({
+      browsePage: tree.catalog.browsePage,
+      cachedBrowsePages: (dirId: Uint8Array) =>
+        encodeBase64Url(dirId) === tree.rootIdText ? [page5] : [],
+    })
+    const policy = new SelectionPolicy(false)
+    policy.set(tree.entry(145), [tree.rootIdText], true)
+
+    const shape = await inspectSelectionShape(
+      tree.descriptor,
+      cachedCatalog,
+      policy.snapshot(),
+      new AbortController().signal,
+    )
+    expect(shape).toEqual({
+      kind: 'single-file',
+      file: tree.entry(145),
+      sourcePath: ['page5.jpg'],
+      exactBytes: 600n,
+    })
+    expect(tree.loadedPages).toEqual([])
   })
 
   it('continues past page 0 when a multi-page root only has one selected file so far', async () => {

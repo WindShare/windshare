@@ -39,10 +39,11 @@ type pageCursor struct {
 	directory catalog.DirectoryID
 	mode      catalog.PageReadMode
 
-	mu         sync.Mutex
-	generation catalog.DirectoryGeneration
-	pageCount  uint32
-	previous   catalog.PageCommitment
+	mu           sync.Mutex
+	generation   catalog.DirectoryGeneration
+	pageCount    uint32
+	omittedCount uint64
+	previous     catalog.PageCommitment
 	nextIndex  uint32
 	terminal   bool
 	closed     bool
@@ -202,8 +203,10 @@ func (cursor *pageCursor) commitPageLocked(page catalog.CatalogPage) error {
 		}
 		cursor.generation = page.Generation()
 		cursor.pageCount = page.PageCount()
+		cursor.omittedCount = page.OmittedCount()
 	} else if page.Generation() != cursor.generation ||
 		page.PageCount() != cursor.pageCount ||
+		page.OmittedCount() != cursor.omittedCount ||
 		page.Previous() != cursor.previous {
 		return ErrPageConflict
 	}

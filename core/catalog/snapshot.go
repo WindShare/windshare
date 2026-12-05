@@ -194,12 +194,8 @@ func prepareCatalogPage(spec CatalogPageSpec) (CatalogPage, error) {
 	if len(spec.Entries) > MaxCatalogPageEntries {
 		return CatalogPage{}, fmt.Errorf("%w: got %d entries", ErrPageLimit, len(spec.Entries))
 	}
-	terminal := spec.PageIndex+1 == spec.PageCount
 	if len(spec.Entries) == 0 && (spec.PageCount != 1 || spec.PageIndex != 0) {
 		return CatalogPage{}, fmt.Errorf("%w: only an empty directory may have an empty page", ErrPageSequence)
-	}
-	if !terminal && spec.OmittedCount != 0 {
-		return CatalogPage{}, fmt.Errorf("%w: omitted count is only valid on the terminal page", ErrPageSequence)
 	}
 	if (spec.PageIndex == 0) != spec.Previous.IsZero() {
 		return CatalogPage{}, fmt.Errorf("%w: predecessor does not match the page index", ErrPageSequence)
@@ -368,9 +364,11 @@ func (s *directorySequence) accept(page CatalogPage) error {
 		s.committed.directoryID = page.directoryID
 		s.committed.generation = page.generation
 		s.committed.pageCount = page.pageCount
+		s.committed.omittedCount = page.omittedCount
 	} else if page.shareInstance != s.committed.shareInstance || page.directoryID != s.committed.directoryID ||
-		page.generation != s.committed.generation || page.pageCount != s.committed.pageCount {
-		return fmt.Errorf("%w: page %d changes generation identity or page count", ErrPageSequence, page.pageIndex)
+		page.generation != s.committed.generation || page.pageCount != s.committed.pageCount ||
+		page.omittedCount != s.committed.omittedCount {
+		return fmt.Errorf("%w: page %d changes generation identity, page count, or omitted count", ErrPageSequence, page.pageIndex)
 	}
 	if page.pageIndex != s.nextPage || page.pageIndex >= s.committed.pageCount || page.previous != s.previous {
 		return fmt.Errorf("%w: page %d has a gap or predecessor mismatch", ErrPageSequence, page.pageIndex)
@@ -385,11 +383,10 @@ func (s *directorySequence) accept(page CatalogPage) error {
 		return fmt.Errorf("%w: directory has more than %d entries", ErrPageLimit, MaxDirectoryEntries)
 	}
 	s.committed.entryCount += uint64(len(page.entries))
+	if s.committed.omittedCount > MaxDirectoryEntries-s.committed.entryCount {
+		return fmt.Errorf("%w: directory entries plus omitted children exceed %d", ErrPageLimit, MaxDirectoryEntries)
+	}
 	if page.Terminal() {
-		if page.omittedCount > MaxDirectoryEntries-s.committed.entryCount {
-			return fmt.Errorf("%w: directory entries plus omitted children exceed %d", ErrPageLimit, MaxDirectoryEntries)
-		}
-		s.committed.omittedCount = page.omittedCount
 		s.committed.terminalCommitment = page.commitment
 		s.terminal = true
 	}

@@ -250,7 +250,7 @@ describe('v2 preview click controller boundary', () => {
           directory,
           pageIndex: 0,
           pageCount: 2,
-          omittedCount: undefined,
+          omittedCount: 0n,
           entries: [entry],
         }
       },

@@ -76,7 +76,7 @@ export function makeShareFixture(files: readonly {
   const catalog = Object.freeze({
     loadDirectory: async () => committed,
     page: async () => page,
-    browsePage: async () => Object.freeze({ page, omittedCount: page.omittedCount }),
+    browsePage: async () => page,
   }) as unknown as CatalogClient
 
   const byId = new Map(files.map(file => [encodeBase64Url(id(file.seed)), file]))

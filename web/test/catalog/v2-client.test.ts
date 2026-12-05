@@ -793,6 +793,10 @@ class ObservedCatalogStore implements CatalogPageStore {
     return this.#inner.storeFailure(cached)
   }
 
+  clearFailure(directoryIdText: string): Promise<void> {
+    return this.#inner.clearFailure(directoryIdText)
+  }
+
   async abort(directoryIdText: string): Promise<void> {
     this.aborts += 1
     await this.#inner.abort(directoryIdText)

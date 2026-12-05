@@ -23,41 +23,37 @@ export class CatalogPageValidationError extends Error {
 export interface DirectoryPageChainValidatorOptions {
   readonly syntheticRootId: string
   /**
-   * Enforce per-directory node and portable sibling-name uniqueness inside the
-   * validator. Browse cursors enable this because they bypass CatalogPageStore
-   * staging; full directory loads delegate uniqueness checks to CatalogPageStore
-   * so cross-directory ownership is checked in one place without duplicate maps.
+   * Enforce intra-page node and portable sibling-name uniqueness using ephemeral
+   * per-page sets (<= 256 entries, O(1) retained memory). Full-directory commits
+   * delegate cross-page and cross-directory ownership to CatalogPageStore so
+   * parked browse cursors never retain O(N) sets outside their byte budget.
    */
-  readonly checkUniqueness?: boolean
+  readonly checkPageUniqueness?: boolean
 }
 
 /**
  * Incrementally validates a directory generation's cross-page protocol
- * invariants (chain linkage, strict UTF-8 entry order, spool/entry limits, and
- * optional intra-directory node/name uniqueness) without retaining page bodies.
+ * invariants (chain linkage, consistent pageCount/omittedCount, strict UTF-8
+ * entry order, spool/entry limits, and O(1) per-page uniqueness) in strictly
+ * O(1) retained memory.
  */
 export class DirectoryPageChainValidator {
   readonly #syntheticRootId: string
-  readonly #checkUniqueness: boolean
+  readonly #checkPageUniqueness: boolean
   #generation: Uint8Array<ArrayBuffer> | undefined
   #generationText = ''
   #pageCount = 0
+  #omittedCount: bigint | undefined
   #nextPageIndex = 0
   #previousCommitment: Uint8Array<ArrayBuffer> = ZERO_COMMITMENT.slice()
   #lastEntryName: Uint8Array<ArrayBuffer> | undefined
   #entryCount = 0
   #spoolBytes = 0
   #terminal = false
-  #seenNodes: Set<string> | undefined
-  #seenNames: Set<string> | undefined
 
   constructor(options: DirectoryPageChainValidatorOptions) {
     this.#syntheticRootId = options.syntheticRootId
-    this.#checkUniqueness = options.checkUniqueness ?? false
-    if (this.#checkUniqueness) {
-      this.#seenNodes = new Set()
-      this.#seenNames = new Set()
-    }
+    this.#checkPageUniqueness = options.checkPageUniqueness ?? false
   }
 
   get generation(): Uint8Array<ArrayBuffer> | undefined {
@@ -72,6 +68,10 @@ export class DirectoryPageChainValidator {
     return this.#pageCount
   }
 
+  get omittedCount(): bigint | undefined {
+    return this.#omittedCount
+  }
+
   get nextPageIndex(): number {
     return this.#nextPageIndex
   }
@@ -84,6 +84,28 @@ export class DirectoryPageChainValidator {
     return this.#terminal
   }
 
+  /**
+   * Returns an isolated O(1) copy so concurrent or failed browse steps cannot
+   * mutate a cursor parked in CatalogBrowseCache.
+   */
+  clone(): DirectoryPageChainValidator {
+    const copy = new DirectoryPageChainValidator({
+      syntheticRootId: this.#syntheticRootId,
+      checkPageUniqueness: this.#checkPageUniqueness,
+    })
+    copy.#generation = this.#generation?.slice()
+    copy.#generationText = this.#generationText
+    copy.#pageCount = this.#pageCount
+    copy.#omittedCount = this.#omittedCount
+    copy.#nextPageIndex = this.#nextPageIndex
+    copy.#previousCommitment = this.#previousCommitment.slice()
+    copy.#lastEntryName = this.#lastEntryName?.slice()
+    copy.#entryCount = this.#entryCount
+    copy.#spoolBytes = this.#spoolBytes
+    copy.#terminal = this.#terminal
+    return copy
+  }
+
   accept(page: CatalogPage): void {
     if (this.#terminal) {
       throw new CatalogPageValidationError('Catalog page follows the terminal page')
@@ -94,11 +116,14 @@ export class DirectoryPageChainValidator {
       throw new CatalogPageValidationError('Catalog payload exceeded its spool admission')
     }
     const nextEntryCount = this.#entryCount + page.entries.length
-    if (nextEntryCount > CATALOG_DIRECTORY_ENTRIES) {
+    if (
+      nextEntryCount > CATALOG_DIRECTORY_ENTRIES ||
+      BigInt(nextEntryCount) + page.omittedCount > BigInt(CATALOG_DIRECTORY_ENTRIES)
+    ) {
       throw new CatalogPageValidationError('Catalog directory exceeds its entry limit')
     }
-    const { nextLastName, pendingNodes, pendingNames } = this.#validateEntries(page.entries)
-    this.#commitAccepted(page, nextSpoolBytes, nextEntryCount, nextLastName, pendingNodes, pendingNames)
+    const nextLastName = this.#validateEntries(page.entries)
+    this.#commitAccepted(page, nextSpoolBytes, nextEntryCount, nextLastName)
   }
 
   #validateHeader(page: CatalogPage): void {
@@ -117,19 +142,16 @@ export class DirectoryPageChainValidator {
     if (
       !equalBytes(page.generation, this.#generation) ||
       page.pageCount !== this.#pageCount ||
+      page.omittedCount !== this.#omittedCount ||
       !equalBytes(page.previousCommitment, this.#previousCommitment)
     ) {
       throw new CatalogPageValidationError('Catalog page chain has a gap or generation splice')
     }
   }
 
-  #validateEntries(entries: readonly CatalogEntry[]): {
-    readonly nextLastName: Uint8Array<ArrayBuffer> | undefined
-    readonly pendingNodes: Set<string> | undefined
-    readonly pendingNames: Set<string> | undefined
-  } {
-    const pendingNodes = this.#checkUniqueness ? new Set<string>() : undefined
-    const pendingNames = this.#checkUniqueness ? new Set<string>() : undefined
+  #validateEntries(entries: readonly CatalogEntry[]): Uint8Array<ArrayBuffer> | undefined {
+    const seenNodes = this.#checkPageUniqueness ? new Set<string>() : undefined
+    const seenNames = this.#checkPageUniqueness ? new Set<string>() : undefined
     let last = this.#lastEntryName
     for (const entry of entries) {
       if (entry.idText === this.#syntheticRootId) {
@@ -142,27 +164,11 @@ export class DirectoryPageChainValidator {
         throw new CatalogPageValidationError('Catalog entries are not in strict canonical-name order')
       }
       last = encoded
-      if (pendingNodes !== undefined && pendingNames !== undefined) {
-        this.#checkEntryUniqueness(entry, pendingNodes, pendingNames)
+      if (seenNodes !== undefined && seenNames !== undefined) {
+        checkPageEntryUniqueness(entry, seenNodes, seenNames)
       }
     }
-    return { nextLastName: last, pendingNodes, pendingNames }
-  }
-
-  #checkEntryUniqueness(
-    entry: CatalogEntry,
-    pendingNodes: Set<string>,
-    pendingNames: Set<string>,
-  ): void {
-    if (this.#seenNodes?.has(entry.idText) === true || pendingNodes.has(entry.idText)) {
-      throw new CatalogPageValidationError('Catalog directory repeats a node identity')
-    }
-    const nameKey = catalogNameCollisionKey(entry.name)
-    if (this.#seenNames?.has(nameKey) === true || pendingNames.has(nameKey)) {
-      throw new CatalogPageValidationError('Catalog directory repeats a portable sibling name')
-    }
-    pendingNodes.add(entry.idText)
-    pendingNames.add(nameKey)
+    return last
   }
 
   #commitAccepted(
@@ -170,13 +176,12 @@ export class DirectoryPageChainValidator {
     nextSpoolBytes: number,
     nextEntryCount: number,
     nextLastName: Uint8Array<ArrayBuffer> | undefined,
-    pendingNodes: Set<string> | undefined,
-    pendingNames: Set<string> | undefined,
   ): void {
     if (this.#generation === undefined) {
       this.#generation = page.generation.slice()
       this.#generationText = page.generationText
       this.#pageCount = page.pageCount
+      this.#omittedCount = page.omittedCount
     }
     this.#previousCommitment = page.objectCommitment.slice()
     this.#lastEntryName = nextLastName
@@ -184,20 +189,27 @@ export class DirectoryPageChainValidator {
     this.#spoolBytes = nextSpoolBytes
     this.#nextPageIndex += 1
     this.#terminal = page.terminal
-    if (this.#terminal) {
-      // Uniqueness checks end once the generation reaches its terminal page;
-      // drop transient sets immediately so completed validators hold O(1) memory.
-      this.#seenNodes = undefined
-      this.#seenNames = undefined
-      return
-    }
-    if (pendingNodes !== undefined && this.#seenNodes !== undefined) {
-      for (const node of pendingNodes) this.#seenNodes.add(node)
-    }
-    if (pendingNames !== undefined && this.#seenNames !== undefined) {
-      for (const name of pendingNames) this.#seenNames.add(name)
-    }
   }
+}
+
+function checkPageEntryUniqueness(
+  entry: CatalogEntry,
+  seenNodes: Set<string>,
+  seenNames: Set<string>,
+): void {
+  if (seenNodes.has(entry.idText)) {
+    throw new CatalogPageValidationError('Catalog directory repeats a node identity')
+  }
+  const nameKey = catalogNameCollisionKey(entry.name)
+  if (seenNames.has(nameKey)) {
+    throw new CatalogPageValidationError('Catalog directory repeats a portable sibling name')
+  }
+  seenNodes.add(entry.idText)
+  seenNames.add(nameKey)
+}
+
+export function compareUtf8Bytes(left: string, right: string): number {
+  return compareBytes(TEXT_ENCODER.encode(left), TEXT_ENCODER.encode(right))
 }
 
 function compareBytes(left: Uint8Array, right: Uint8Array): number {

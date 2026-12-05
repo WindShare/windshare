@@ -1,3 +1,4 @@
+import { compareUtf8Bytes } from '../../catalog/page-validator'
 import type { CatalogEntry } from '../../catalog/records'
 import type { SourceRevisionFailure } from '../../transfer/state'
 import type { BrowseDirectory, BrowsePage, JoinedBrowserShare } from './gateway'
@@ -59,6 +60,12 @@ async function findNamedEntry(
     signal.throwIfAborted()
     const entry = page.entries.find(candidate => candidate.name === name)
     if (entry !== undefined) return { entry, page }
+    const lastEntry = page.entries.at(-1)
+    // Authenticated catalog pages are strictly ordered by canonical UTF-8 bytes,
+    // so once a page passes the target name no later page can contain it.
+    if (lastEntry !== undefined && compareUtf8Bytes(lastEntry.name, name) > 0) {
+      throw new ReplacementFileNotFoundError(displayPath)
+    }
     if (++pageIndex >= page.pageCount) {
       throw new ReplacementFileNotFoundError(displayPath)
     }

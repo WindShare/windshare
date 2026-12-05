@@ -2,8 +2,8 @@ import { catalogPageMetadataCharge } from './page-store'
 import type { DirectoryPageChainValidator } from './page-validator'
 import type { CatalogPage } from './records'
 
-export const DEFAULT_BROWSE_CACHE_MAX_DIRS = 16
-export const DEFAULT_BROWSE_CACHE_MAX_BYTES = 4 * 1024 * 1024
+export const DEFAULT_BROWSE_CACHE_MAX_DIRS = 64
+export const DEFAULT_BROWSE_CACHE_MAX_BYTES = 8 * 1024 * 1024
 export const DEFAULT_BROWSE_CACHE_MAX_CURSORS = 4
 
 export interface CatalogBrowseCacheLimits {
@@ -27,7 +27,6 @@ interface BrowseDirectoryEntry {
   readonly directoryIdText: string
   generationText: string
   pageCount: number
-  terminalOmittedCount: bigint | undefined
   inPageCache: boolean
   readonly pages: Map<number, CachedBrowsePage>
   bytes: number
@@ -35,13 +34,8 @@ interface BrowseDirectoryEntry {
   cursor: ParkedBrowseCursor | undefined
 }
 
-export interface CachedBrowsePageHit {
-  readonly page: CatalogPage
-  readonly omittedCount: bigint | undefined
-}
-
 /**
- * Bounded LRU cache of verified browse pages and parked forward-only cursors.
+ * Bounded LRU cache of verified browse pages and O(1) parked forward-only cursors.
  *
  * Kept orthogonal to CatalogPageStore so on-demand browsing never pins half-read
  * directories into the 256 MiB committed transfer budget or prevents oversized
@@ -75,7 +69,7 @@ export class CatalogBrowseCache {
     return this.#cursorCount
   }
 
-  getPage(directoryIdText: string, pageIndex: number): CachedBrowsePageHit | undefined {
+  getPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
     const dir = this.#dirs.get(directoryIdText)
     if (dir === undefined || !dir.inPageCache) return undefined
     const cached = dir.pages.get(pageIndex)
@@ -83,10 +77,32 @@ export class CatalogBrowseCache {
     this.#clock += 1
     dir.pageTouched = this.#clock
     cached.touched = this.#clock
-    return {
-      page: cached.page,
-      omittedCount: cached.page.terminal ? cached.page.omittedCount : dir.terminalOmittedCount,
+    return cached.page
+  }
+
+  /** Read-only cache lookup without perturbing LRU recency. */
+  peekPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
+    const dir = this.#dirs.get(directoryIdText)
+    if (dir === undefined || !dir.inPageCache) return undefined
+    return dir.pages.get(pageIndex)?.page
+  }
+
+  /**
+   * Returns all cached pages currently retained for this directory in ascending
+   * pageIndex order without perturbing LRU recency.
+   */
+  cachedPages(directoryIdText: string): readonly CatalogPage[] {
+    const dir = this.#dirs.get(directoryIdText)
+    if (dir === undefined || !dir.inPageCache || dir.pages.size === 0) return Object.freeze([])
+    const indices = [...dir.pages.keys()].sort((left, right) => left - right)
+    const pages: CatalogPage[] = []
+    for (const index of indices) {
+      const entry = dir.pages.get(index)
+      if (entry !== undefined && entry.page.generationText === dir.generationText) {
+        pages.push(entry.page)
+      }
     }
+    return Object.freeze(pages)
   }
 
   knownPageCount(directoryIdText: string): number | undefined {
@@ -94,13 +110,9 @@ export class CatalogBrowseCache {
     return dir === undefined || dir.pageCount === 0 ? undefined : dir.pageCount
   }
 
-  knownOmittedCount(directoryIdText: string): bigint | undefined {
-    return this.#dirs.get(directoryIdText)?.terminalOmittedCount
-  }
-
   /**
-   * Returns a parked forward cursor only when it can advance directly to
-   * targetPage without rewinding (nextPageIndex <= targetPage).
+   * Returns an isolated clone of a parked forward cursor only when it can advance
+   * directly to targetPage without rewinding (nextPageIndex <= targetPage).
    */
   getCursorFor(directoryIdText: string, targetPage: number): DirectoryPageChainValidator | undefined {
     const dir = this.#dirs.get(directoryIdText)
@@ -108,26 +120,21 @@ export class CatalogBrowseCache {
     if (parked === undefined || parked.validator.nextPageIndex > targetPage) return undefined
     this.#clock += 1
     parked.touched = this.#clock
-    return parked.validator
+    return parked.validator.clone()
   }
 
   /**
    * Records one verified page and updates the parked cursor frontier.
-   * Terminal pages drop the parked cursor immediately so transient validator
-   * state is released as soon as the generation completes.
+   * Terminal pages drop the parked cursor immediately so idle cursor slots stay free.
    */
   recordPage(page: CatalogPage, validator: DirectoryPageChainValidator): void {
     const dir = this.#ensureDir(page.directoryIdText)
     if (dir.generationText !== '' && dir.generationText !== page.generationText) {
       this.#clearDirPages(dir)
       this.#clearDirCursor(dir)
-      dir.terminalOmittedCount = undefined
     }
     dir.generationText = page.generationText
     dir.pageCount = page.pageCount
-    if (page.terminal) {
-      dir.terminalOmittedCount = page.omittedCount
-    }
     this.#storePage(dir, page)
     this.#updateCursor(dir, validator)
     this.#pruneDir(dir)
@@ -172,7 +179,6 @@ export class CatalogBrowseCache {
         directoryIdText,
         generationText: '',
         pageCount: 0,
-        terminalOmittedCount: undefined,
         inPageCache: false,
         pages: new Map(),
         bytes: 0,
@@ -223,11 +229,6 @@ export class CatalogBrowseCache {
       this.#clearDirCursor(dir)
       return
     }
-    if (dir.cursor !== undefined && dir.cursor.validator === validator) {
-      this.#clock += 1
-      dir.cursor.touched = this.#clock
-      return
-    }
     // Never replace a further-advanced cursor of the same generation with an
     // earlier rewind cursor when repopulating an evicted early page.
     if (
@@ -244,7 +245,7 @@ export class CatalogBrowseCache {
       this.#cursorCount += 1
     }
     this.#clock += 1
-    dir.cursor = { validator, touched: this.#clock }
+    dir.cursor = { validator: validator.clone(), touched: this.#clock }
   }
 
   #removePageFromDir(dir: BrowseDirectoryEntry, pageIndex: number, pageBytes: number): void {

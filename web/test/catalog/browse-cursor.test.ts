@@ -9,6 +9,7 @@ import {
 import {
   CatalogPageStoreError,
   MemoryCatalogPageStore,
+  type CatalogPageStore,
 } from '../../src/catalog/page-store'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import {
@@ -23,11 +24,12 @@ async function buildPages(
   directoryId: Uint8Array<ArrayBuffer>,
   generation: Uint8Array<ArrayBuffer>,
   pageCount: number,
-  options: { readonly entrySeedBase?: number; readonly terminalOmittedCount?: bigint } = {},
+  options: { readonly entrySeedBase?: number; readonly omittedCount?: bigint } = {},
 ): Promise<readonly SealedCatalogPage[]> {
   const pages: SealedCatalogPage[] = []
   let previousCommitment: Uint8Array<ArrayBuffer> = new Uint8Array(32)
   const seedBase = options.entrySeedBase ?? 0x80
+  const omittedCount = options.omittedCount ?? 0n
   for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
     const entryId = new Uint8Array(16)
     entryId[0] = (seedBase + pageIndex) & 0xff
@@ -39,7 +41,7 @@ async function buildPages(
       pageIndex,
       pageCount,
       previousCommitment,
-      omittedCount: pageIndex + 1 === pageCount ? (options.terminalOmittedCount ?? 0n) : 0n,
+      omittedCount,
       entries: [{
         kind: 'file',
         id: entryId,
@@ -81,12 +83,12 @@ function deferred<T>() {
 }
 
 describe('on-demand catalog browsing and bounded browse cache', () => {
-  it('fetches only page 0 on initial browse, leaves committed store untouched, and propagates terminal omissions once reached', async () => {
+  it('fetches only page 0 with exact omittedCount immediately and leaves committed store untouched', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x31)
     const dirIdText = encodeBase64Url(dirId)
     const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x41), 4, {
-      terminalOmittedCount: 3n,
+      omittedCount: 3n,
     })
     const fetchedIndices: number[] = []
     const store = new MemoryCatalogPageStore()
@@ -104,30 +106,27 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
     try {
       const page0 = await client.browsePage(dirId, 0)
       expect(fetchedIndices).toEqual([0])
-      expect(page0.page.pageIndex).toBe(0)
-      expect(page0.page.pageCount).toBe(4)
-      expect(page0.omittedCount).toBeUndefined()
+      expect(page0.pageIndex).toBe(0)
+      expect(page0.pageCount).toBe(4)
+      expect(page0.omittedCount).toBe(3n)
+      expect(client.peekCachedBrowsePage(dirId, 0)?.pageIndex).toBe(0)
+      expect(client.cachedBrowsePages(dirId).map(page => page.pageIndex)).toEqual([0])
       await expect(store.loadDirectory(dirIdText)).resolves.toBeUndefined()
 
       // Cached page 0 returns without another RPC.
       const page0Again = await client.browsePage(dirId, 0)
       expect(fetchedIndices).toEqual([0])
-      expect(page0Again.omittedCount).toBeUndefined()
+      expect(page0Again.omittedCount).toBe(3n)
 
-      // Advancing to page 1 fetches only page 1; reaching terminal page 3 reveals exact omittedCount.
+      // Advancing to page 1 fetches only page 1; jumping to page 3 advances sequentially.
       const page1 = await client.browsePage(dirId, 1)
       expect(fetchedIndices).toEqual([0, 1])
-      expect(page1.omittedCount).toBeUndefined()
+      expect(page1.omittedCount).toBe(3n)
 
       const page3 = await client.browsePage(dirId, 3)
       expect(fetchedIndices).toEqual([0, 1, 2, 3])
-      expect(page3.page.terminal).toBe(true)
+      expect(page3.terminal).toBe(true)
       expect(page3.omittedCount).toBe(3n)
-
-      // Flipping back to cached page 0 now exposes the verified terminal omission count.
-      const page0AfterTerminal = await client.browsePage(dirId, 0)
-      expect(fetchedIndices).toEqual([0, 1, 2, 3])
-      expect(page0AfterTerminal.omittedCount).toBe(3n)
     } finally {
       client.close()
       fixture.close()
@@ -165,15 +164,159 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
 
       // Primary browse joins the in-flight prefetch RPC; cancelling prefetch must not cancel primary.
       const primaryPage1 = client.browsePage(dirId, 1)
-      // Let primaryPage1 pass its initial store lookup microtasks and attach to the active flight.
       for (let turn = 0; turn < 4; turn += 1) await Promise.resolve()
       prefetchAbort.abort(new DOMException('Prefetch cancelled', 'AbortError'))
       await prefetchTask
 
       releasePage1.resolve()
       const result = await primaryPage1
-      expect(result.page.pageIndex).toBe(1)
+      expect(result.pageIndex).toBe(1)
       expect(fetchedIndices).toEqual([0, 1])
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('detaches an aborted flight immediately so a rapid follow-up browse does not inherit a zombie AbortError', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0x3b)
+    const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x4b), 3)
+    const firstAttemptStarted = deferred<void>()
+    const releaseStaleTransport = deferred<void>()
+    let page1Attempts = 0
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          if (request.pageIndex === 1) {
+            page1Attempts += 1
+            if (page1Attempts === 1) {
+              firstAttemptStarted.resolve()
+              // Deliberately ignore AbortSignal until released to model slow transport cancellation.
+              await releaseStaleTransport.promise
+              return pages[1]!.object
+            }
+          }
+          return pages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      await client.browsePage(dirId, 0)
+      const firstAbort = new AbortController()
+      const stalePrefetch = client.prefetchPage(dirId, 1, { signal: firstAbort.signal })
+      await firstAttemptStarted.promise
+
+      firstAbort.abort(new DOMException('Superseded by explicit retry', 'AbortError'))
+      await stalePrefetch
+
+      // Immediate follow-up browse must launch a clean RPC instead of joining the aborted flight.
+      const freshPage1 = await client.browsePage(dirId, 1, { explicitRetry: true })
+      expect(freshPage1.pageIndex).toBe(1)
+      expect(page1Attempts).toBe(2)
+
+      releaseStaleTransport.resolve()
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('does not block a page 0 rewind behind an unrelated in-flight page 1 prefetch', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0x3c)
+    const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x4c), 3)
+    const page1Started = deferred<void>()
+    const releasePage1 = deferred<void>()
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      // Hold at most 1 page so advancing to page 1 evicts page 0.
+      browseCacheLimits: { maxDirs: 2, maxBytes: 4 * 1024, maxCursors: 2 },
+      operations: {
+        fetchPage: async (request) => {
+          if (request.pageIndex === 2) {
+            page1Started.resolve()
+            await releasePage1.promise
+          }
+          return pages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      await client.browsePage(dirId, 0)
+      await client.browsePage(dirId, 1) // Evicts page 0 while parking cursor at nextPageIndex=2.
+
+      const prefetchPage2 = client.prefetchPage(dirId, 2)
+      await page1Started.promise
+
+      // Rewinding to evicted page 0 must complete immediately without waiting for page 2 prefetch.
+      const rewound0 = await client.browsePage(dirId, 0)
+      expect(rewound0.pageIndex).toBe(0)
+
+      releasePage1.resolve()
+      await prefetchPage2
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('rewinds cleanly instead of looping forever if a cached page is evicted mid-advance', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirA = signedCatalogIdentity(0x3d)
+    const dirB = signedCatalogIdentity(0x3e)
+    const pagesA = await buildPages(fixture, dirA, signedCatalogIdentity(0x4d), 3, { entrySeedBase: 0x10 })
+    const pagesB = await buildPages(fixture, dirB, signedCatalogIdentity(0x4e), 1, { entrySeedBase: 0x50 })
+
+    const innerStore = new MemoryCatalogPageStore()
+    let evictOnLoad = false
+    const clientRef: { current?: CatalogClient } = {}
+    const store: CatalogPageStore = {
+      loadDirectory: async (directoryIdText) => {
+        if (evictOnLoad && directoryIdText === encodeBase64Url(dirA)) {
+          evictOnLoad = false
+          // Concurrently fill the 1-dir cache with dirB to evict dirA's cached pages.
+          await clientRef.current!.browsePage(dirB, 0)
+        }
+        return innerStore.loadDirectory(directoryIdText)
+      },
+      loadFailure: (id) => innerStore.loadFailure(id),
+      loadPage: (dir, index) => innerStore.loadPage(dir, index),
+      begin: (id) => innerStore.begin(id),
+      stage: (page) => innerStore.stage(page),
+      commit: (dir) => innerStore.commit(dir),
+      storeFailure: (cached) => innerStore.storeFailure(cached),
+      clearFailure: (id) => innerStore.clearFailure(id),
+      abort: (id) => innerStore.abort(id),
+      close: () => innerStore.close(),
+    }
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store,
+      browseCacheLimits: { maxDirs: 1, maxBytes: 16 * 1024, maxCursors: 2 },
+      operations: {
+        fetchPage: async (request) => (
+          request.directoryId[0] === dirA[0]
+            ? pagesA[request.pageIndex]!.object
+            : pagesB[request.pageIndex]!.object
+        ),
+      },
+    })
+    clientRef.current = client
+
+    try {
+      await client.browsePage(dirA, 0)
+      evictOnLoad = true
+      const page2 = await client.browsePage(dirA, 2)
+      expect(page2.pageIndex).toBe(2)
     } finally {
       client.close()
       fixture.close()
@@ -225,7 +368,7 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
 
       // Primary browse still succeeds immediately via the reserved primary slot.
       const page1 = await client.browsePage(browseDir, 1)
-      expect(page1.page.pageIndex).toBe(1)
+      expect(page1.pageIndex).toBe(1)
       expect(browseFetched).toEqual([0, 1])
 
       releaseWide.resolve()
@@ -235,18 +378,20 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
       fixture.close()
     }
   })
+})
 
+describe('browse cursor handoff, protocol invariants, and failure lifecycle', () => {
   it('hands off cached browse prefix to loadDirectory without re-fetching and preserves store rollback isolation', async () => {
     const fixture = createSignedCatalogFixture()
     const dirA = signedCatalogIdentity(0x35)
     const dirB = signedCatalogIdentity(0x36)
     const pagesA = await buildPages(fixture, dirA, signedCatalogIdentity(0x45), 5, {
       entrySeedBase: 0x10,
-      terminalOmittedCount: 4n,
+      omittedCount: 4n,
     })
     const pagesB = await buildPages(fixture, dirB, signedCatalogIdentity(0x46), 1, {
       entrySeedBase: 0x90,
-      terminalOmittedCount: 1n,
+      omittedCount: 1n,
     })
 
     const fetchedA: number[] = []
@@ -300,7 +445,7 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
     })
     try {
       const browsedA0 = await tightClient.browsePage(dirA, 0)
-      expect(browsedA0.page.pageIndex).toBe(0)
+      expect(browsedA0.pageIndex).toBe(0)
 
       await expect(tightClient.loadDirectory(dirA)).rejects.toSatisfy(
         (error: unknown) => error instanceof CatalogPageStoreError && error.kind === 'resource-limit' && !error.storeExhausted,
@@ -314,11 +459,12 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
     }
   })
 
-  it('evicts old pages under bounded browse limits and rewinds cleanly without losing the parked forward cursor', async () => {
+  it('evicts old pages under bounded limits, preserves parked cursor across rewinds, and isolates cursor from failed fetches', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x37)
     const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x47), 4)
     const fetched: number[] = []
+    let failPage2Once = true
     // Budget holds at most 1 page (~3.2 KiB per 1-entry page) so each advance evicts the prior page.
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
@@ -327,6 +473,10 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
       operations: {
         fetchPage: async (request) => {
           fetched.push(request.pageIndex)
+          if (request.pageIndex === 2 && failPage2Once) {
+            failPage2Once = false
+            throw new Error('transient page 2 hiccup')
+          }
           return pages[request.pageIndex]!.object
         },
       },
@@ -339,38 +489,54 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
 
       // Page 0 was evicted by page 1, so browsing page 0 re-fetches page 0 only...
       const rewound0 = await client.browsePage(dirId, 0)
-      expect(rewound0.page.pageIndex).toBe(0)
+      expect(rewound0.pageIndex).toBe(0)
       expect(fetched).toEqual([0, 1, 0])
 
-      // ...while the further-advanced cursor at nextPageIndex=2 was preserved, so page 2 takes 1 RPC!
+      // A transient failure on page 2 leaves the parked cursor at nextPageIndex=2 intact.
+      await expect(client.browsePage(dirId, 2)).rejects.toThrow('transient page 2 hiccup')
       const page2 = await client.browsePage(dirId, 2)
-      expect(page2.page.pageIndex).toBe(2)
-      expect(fetched).toEqual([0, 1, 0, 2])
+      expect(page2.pageIndex).toBe(2)
+      expect(fetched).toEqual([0, 1, 0, 2, 2])
     } finally {
       client.close()
       fixture.close()
     }
   })
 
-  it('reports cross-page sibling name collisions as protocol violations even during speculative prefetch', async () => {
+  it('reports cross-page omittedCount mismatches and intra-page name collisions as protocol violations', async () => {
     const fixture = createSignedCatalogFixture()
-    const dirId = signedCatalogIdentity(0x38)
-    const generation = signedCatalogIdentity(0x48)
+    const dirOmitted = signedCatalogIdentity(0x38)
+    const genOmitted = signedCatalogIdentity(0x48)
     const page0 = await fixture.sealPage({
-      directoryId: dirId,
-      generation,
+      directoryId: dirOmitted,
+      generation: genOmitted,
       pageIndex: 0,
       pageCount: 2,
       previousCommitment: new Uint8Array(32),
-      entries: [{ kind: 'file', id: signedCatalogIdentity(0x91), name: 'README.txt' }],
+      omittedCount: 1n,
+      entries: [{ kind: 'file', id: signedCatalogIdentity(0x91), name: 'alpha.txt' }],
     })
     const page1 = await fixture.sealPage({
-      directoryId: dirId,
-      generation,
+      directoryId: dirOmitted,
+      generation: genOmitted,
       pageIndex: 1,
       pageCount: 2,
       previousCommitment: page0.commitment,
-      entries: [{ kind: 'file', id: signedCatalogIdentity(0x92), name: 'readme.txt' }],
+      omittedCount: 2n,
+      entries: [{ kind: 'file', id: signedCatalogIdentity(0x92), name: 'beta.txt' }],
+    })
+
+    const dirCollision = signedCatalogIdentity(0x3f)
+    const collisionPage = await fixture.sealPage({
+      directoryId: dirCollision,
+      generation: signedCatalogIdentity(0x4f),
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: new Uint8Array(32),
+      entries: [
+        { kind: 'file', id: signedCatalogIdentity(0x93), name: 'README.txt' },
+        { kind: 'file', id: signedCatalogIdentity(0x94), name: 'readme.txt' },
+      ],
     })
 
     const protocolFailures: unknown[] = []
@@ -378,24 +544,30 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
       operations: {
-        fetchPage: async (request) => (request.pageIndex === 0 ? page0.object : page1.object),
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === dirCollision[0]) return collisionPage.object
+          return request.pageIndex === 0 ? page0.object : page1.object
+        },
         failProtocol: async (reason) => { protocolFailures.push(reason) },
       },
     })
 
     try {
-      await client.browsePage(dirId, 0)
+      await client.browsePage(dirOmitted, 0)
       // Prefetch swallows the rejection for the UI, but failProtocol must still fire.
-      await client.prefetchPage(dirId, 1)
+      await client.prefetchPage(dirOmitted, 1)
       expect(protocolFailures).toHaveLength(1)
       expect(protocolFailures[0]).toBeInstanceOf(CatalogClientError)
+
+      await expect(client.browsePage(dirCollision, 0)).rejects.toBeInstanceOf(CatalogClientError)
+      expect(protocolFailures).toHaveLength(2)
     } finally {
       client.close()
       fixture.close()
     }
   })
 
-  it('persists retryable browse failures and clears them once an explicit retry succeeds', async () => {
+  it('persists retryable browse failures and clears them via clearFailure without abusing store.abort()', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x39)
     const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x49), 2)
@@ -407,7 +579,27 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
     )
     let nowMs = 1_000
     let shouldFail = true
-    const store = new MemoryCatalogPageStore()
+    const inner = new MemoryCatalogPageStore()
+    let aborts = 0
+    let clears = 0
+    const store: CatalogPageStore = {
+      loadDirectory: (id) => inner.loadDirectory(id),
+      loadFailure: (id) => inner.loadFailure(id),
+      loadPage: (dir, idx) => inner.loadPage(dir, idx),
+      begin: (id) => inner.begin(id),
+      stage: (page) => inner.stage(page),
+      commit: (dir) => inner.commit(dir),
+      storeFailure: (cached) => inner.storeFailure(cached),
+      clearFailure: (id) => {
+        clears += 1
+        return inner.clearFailure(id)
+      },
+      abort: (id) => {
+        aborts += 1
+        return inner.abort(id)
+      },
+      close: () => inner.close(),
+    }
 
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
@@ -430,7 +622,9 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
       nowMs = 2_000
       shouldFail = false
       const retried = await client.browsePage(dirId, 0, { explicitRetry: true })
-      expect(retried.page.pageIndex).toBe(0)
+      expect(retried.pageIndex).toBe(0)
+      expect(clears).toBe(1)
+      expect(aborts).toBe(0)
 
       // The superseded failure was cleared, so a subsequent non-retry loadDirectory succeeds!
       const committed = await client.loadDirectory(dirId)
@@ -441,7 +635,7 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
     }
   })
 
-  it('keeps the backing store open until a late browse fetch settles on client close', async () => {
+  it('keeps the backing store open until a late or detached browse fetch settles on client close', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x3a)
     const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x4a), 1)
@@ -468,13 +662,17 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
       },
     })
 
-    const pending = client.browsePage(dirId, 0)
+    const waiterAbort = new AbortController()
+    const pending = client.browsePage(dirId, 0, { signal: waiterAbort.signal })
     await fetchStarted.promise
+    // Detach the sole waiter BEFORE client.close() so the settling promise is only in #pendingCleanup.
+    waiterAbort.abort(new DOMException('Navigated away', 'AbortError'))
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+
     client.close()
     expect(storeClosed).toBe(false)
 
     lateFetch.resolve(pages[0]!.object)
-    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
     await storeClosedGate.promise
     expect(storeClosed).toBe(true)
     fixture.close()

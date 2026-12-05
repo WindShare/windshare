@@ -57,8 +57,7 @@ export interface BrowsePage {
   readonly directory: BrowseDirectory
   readonly pageIndex: number
   readonly pageCount: number
-  /** Exact directory omission count once terminal is reached or committed; undefined otherwise. */
-  readonly omittedCount: bigint | undefined
+  readonly omittedCount: bigint
   readonly entries: readonly CatalogEntry[]
 }
 
@@ -156,13 +155,28 @@ export class JoinedBrowserShare {
     pageIndex: number,
     options: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean } = {},
   ): Promise<BrowsePage> {
-    const browsed = await this.#catalog.browsePage(directory.id, pageIndex, options)
+    const page = await this.#catalog.browsePage(directory.id, pageIndex, options)
     return Object.freeze({
       directory,
-      pageIndex: browsed.page.pageIndex,
-      pageCount: browsed.page.pageCount,
-      omittedCount: browsed.omittedCount,
-      entries: browsed.page.entries,
+      pageIndex: page.pageIndex,
+      pageCount: page.pageCount,
+      omittedCount: page.omittedCount,
+      entries: page.entries,
+    })
+  }
+
+  peekCachedPage(
+    directory: BrowseDirectory,
+    pageIndex: number,
+  ): BrowsePage | undefined {
+    const page = this.#catalog.peekCachedBrowsePage(directory.id, pageIndex)
+    if (page === undefined) return undefined
+    return Object.freeze({
+      directory,
+      pageIndex: page.pageIndex,
+      pageCount: page.pageCount,
+      omittedCount: page.omittedCount,
+      entries: page.entries,
     })
   }
 

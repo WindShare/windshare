@@ -290,6 +290,30 @@ describe('source replacement admission and transitions', () => {
       kind: 'replacement-not-found',
       path: 'docs/stale.txt',
     })
+
+    // Canonical UTF-8 page order lets missing-file lookups stop once a page passes the target name.
+    const fetchedPages: number[] = []
+    const sortedShare = makeShareFixture({
+      pages: async (directory, pageIndex) => {
+        fetchedPages.push(pageIndex)
+        return {
+          directory,
+          pageIndex,
+          pageCount: 5,
+          entries: [{
+            kind: 'directory',
+            id: new Uint8Array(16).fill(9),
+            idText: 'dir-zeta',
+            name: 'zeta',
+          }],
+          omittedCount: 0n,
+        }
+      },
+    })
+    await expect(
+      findReplacementFile(sortedShare.joined, task, STALE_FAILURE, new AbortController().signal),
+    ).rejects.toBeInstanceOf(ReplacementFileNotFoundError)
+    expect(fetchedPages).toEqual([0])
   })
 
   it('gates replacement lookups on admission without running page queries or polluting global error', () => {

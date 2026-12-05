@@ -21,6 +21,7 @@ type Assembler struct {
 	maxPages      uint32
 	generation    catalog.DirectoryGeneration
 	pageCount     uint32
+	omittedCount  uint64
 	pages         []catalog.CatalogPage
 	snapshot      catalog.DirectorySnapshot
 	terminal      bool
@@ -83,7 +84,9 @@ func (a *Assembler) acceptPage(page catalog.CatalogPage) (AcceptStatus, error) {
 
 func (a *Assembler) acceptReplay(index uint32, page catalog.CatalogPage) (AcceptStatus, error) {
 	committed := a.pages[index]
-	if committed.Commitment() != page.Commitment() || committed.PageCount() != page.PageCount() {
+	if committed.Commitment() != page.Commitment() ||
+		committed.PageCount() != page.PageCount() ||
+		committed.OmittedCount() != page.OmittedCount() {
 		return 0, ErrPageConflict
 	}
 	return PageReplay, nil
@@ -104,7 +107,7 @@ func (a *Assembler) acceptNewPage(index uint32, page catalog.CatalogPage) (Accep
 			return 0, fmt.Errorf("%w: first page has a predecessor", ErrPageConflict)
 		}
 	} else {
-		if page.PageCount() != a.pageCount {
+		if page.PageCount() != a.pageCount || page.OmittedCount() != a.omittedCount {
 			return 0, ErrPageConflict
 		}
 		if page.Previous() != a.pages[index-1].Commitment() {
@@ -116,6 +119,7 @@ func (a *Assembler) acceptNewPage(index uint32, page catalog.CatalogPage) (Accep
 		if a.generation.IsZero() {
 			a.generation = page.Generation()
 			a.pageCount = page.PageCount()
+			a.omittedCount = page.OmittedCount()
 		}
 		return PageAccepted, nil
 	}
@@ -128,6 +132,7 @@ func (a *Assembler) acceptNewPage(index uint32, page catalog.CatalogPage) (Accep
 	if a.generation.IsZero() {
 		a.generation = page.Generation()
 		a.pageCount = page.PageCount()
+		a.omittedCount = page.OmittedCount()
 	}
 	a.snapshot = snapshot
 	a.terminal = true

@@ -297,7 +297,7 @@ function decodeCatalogPageFields(value: unknown): DecodedCatalogPage {
   }
   const entries = rawEntries.map(decodeCatalogEntry)
   const omittedCount = requireUnsigned(fields.get(8), 'catalog omitted count')
-  if ((!terminal && omittedCount !== 0n) || omittedCount > BigInt(CATALOG_DIRECTORY_ENTRIES)) {
+  if (omittedCount > BigInt(CATALOG_DIRECTORY_ENTRIES)) {
     throw new CborError('Catalog omitted count is inconsistent')
   }
   return {

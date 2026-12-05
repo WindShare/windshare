@@ -141,11 +141,14 @@ export class BrowserNavigationCoordinator {
     this.#navigation = navigation
     this.#pendingNavigationKey = navigationKey
     this.#loadingDirectory = directory
-    this.#options.publish({
-      ...this.#options.snapshot(),
-      browse: { kind: 'loading', directoryName: directory.path.at(-1) ?? null, error: null },
-      directoryRetryable: false,
-    })
+    const hasCachedPage = !explicitRetry && joined.peekCachedPage?.(directory, pageIndex) !== undefined
+    if (!hasCachedPage) {
+      this.#options.publish({
+        ...this.#options.snapshot(),
+        browse: { kind: 'loading', directoryName: directory.path.at(-1) ?? null, error: null },
+        directoryRetryable: false,
+      })
+    }
     let committedPage: BrowsePage | undefined
     try {
       const page = await joined.page(directory, pageIndex, {
@@ -154,7 +157,6 @@ export class BrowserNavigationCoordinator {
       })
       navigation.signal.throwIfAborted()
       if (!this.#canPublish(navigation, joined)) return
-      if (this.#prefetch === adoptedPrefetch) this.#prefetch = undefined
       // Route, page, rows, and breadcrumbs publish atomically so stale pages stay invisible.
       this.#directories = [...candidateRoute]
       this.#page = page
@@ -165,6 +167,7 @@ export class BrowserNavigationCoordinator {
     } catch (error) {
       this.#settleNavigationFailure(navigation, directory, pageIndex, candidateRoute, error)
     } finally {
+      if (this.#prefetch === adoptedPrefetch) this.#prefetch = undefined
       if (this.#navigation === navigation) {
         this.#loadingDirectory = undefined
         this.#pendingNavigationKey = undefined

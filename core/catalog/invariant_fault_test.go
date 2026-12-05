@@ -112,6 +112,16 @@ func TestDirectorySequenceRejectsCrossPageIdentityOrderAndLimitViolations(t *tes
 		t.Fatalf("page count change = %v", err)
 	}
 
+	omittedCountChange := page(t, CatalogPageSpec{
+		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: 1, PageCount: 2,
+		Previous: first.Commitment(), Entries: []Entry{entryZ}, OmittedCount: 1,
+	})
+	sequence = directorySequence{}
+	_ = sequence.accept(first)
+	if err := sequence.accept(omittedCountChange); !errors.Is(err, ErrPageSequence) {
+		t.Fatalf("omitted count change = %v", err)
+	}
+
 	gap := terminal
 	gap.pageIndex = 2
 	sequence = directorySequence{}
