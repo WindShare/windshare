@@ -127,7 +127,8 @@ export async function runBoundedPagePipeline<T>(
         )
         .then((outcome) => {
           // Update local pipeline state before releasing the shared slot so
-          // synchronous slot-wake listeners observe consistent in-flight/ready bounds.
+          // synchronous slot-wake listeners (including this pipeline's own
+          // pump(false)) observe consistent in-flight, ready, and failure bounds.
           dirInFlight -= 1
           inFlight.delete(pageIndex)
           if (!pipelineAbort.signal.aborted) {
@@ -137,9 +138,6 @@ export async function runBoundedPagePipeline<T>(
             }
           }
           releaseSlot()
-          if (outcome.ok) {
-            pump(false)
-          }
           wake()
         })
       inFlight.set(pageIndex, worker)
