@@ -291,21 +291,21 @@ func testReceiveIntent(
 }
 
 type testTransferJobConfig struct {
-	ShareInstance         catalog.ShareInstance
-	SyntheticRoot         catalog.DirectoryID
-	Rules                 SelectionRules
-	ReceiveIntent         ReceiveIntent
-	JobID                 TransferJobID
-	ProtocolSessionID     protocolsession.ProtocolSessionID
-	FileQueueCapacity     int
-	GenerationReplayPages int
-	ReplayCacheBytes      *uint64
-	Catalog               CatalogReader
-	Revisions             RevisionClient
-	Blocks                RangeReader
-	Materializer          DirectTreeMaterializer
-	SettlementTimeout     time.Duration
-	Diagnostics           diagnostics.Sink
+	ShareInstance             catalog.ShareInstance
+	SyntheticRoot             catalog.DirectoryID
+	Rules                     SelectionRules
+	ReceiveIntent             ReceiveIntent
+	JobID                     TransferJobID
+	ProtocolSessionID         protocolsession.ProtocolSessionID
+	FileQueueCapacity         int
+	GenerationReplayPages     int
+	MultiPageReplayCacheBytes *uint64
+	Catalog                   CatalogReader
+	Revisions                 RevisionClient
+	Blocks                    RangeReader
+	Materializer              DirectTreeMaterializer
+	SettlementTimeout         time.Duration
+	Diagnostics               diagnostics.Sink
 }
 
 func (config testTransferJobConfig) production() TransferJobConfig {
@@ -356,8 +356,8 @@ func newTestTransferJob(t *testing.T, config testTransferJobConfig) (*TransferJo
 		config.JobID = jobID
 	}
 	job, err := NewTransferJob(config.production())
-	if err == nil && config.ReplayCacheBytes != nil {
-		job.multiPageReplayCacheBytes = *config.ReplayCacheBytes
+	if err == nil && config.MultiPageReplayCacheBytes != nil {
+		job.multiPageReplayCacheBytes = *config.MultiPageReplayCacheBytes
 	}
 	return job, err
 }

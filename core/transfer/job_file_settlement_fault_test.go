@@ -34,8 +34,8 @@ func TestTransferJobSessionFailureAbortsJob(t *testing.T) {
 	catalogSource := &sessionFailureReplayBarrierCatalog{snapshot: snapshot, replayBlocked: replayBlocked}
 	job, _ := newTestTransferJob(t, testTransferJobConfig{
 		ShareInstance: share, SyntheticRoot: root, Rules: rules,
-		ReplayCacheBytes: new(uint64(0)),
-		Catalog:          catalogSource, Revisions: revisions,
+		MultiPageReplayCacheBytes: new(uint64(0)),
+		Catalog:                   catalogSource, Revisions: revisions,
 		Blocks: replayBarrierSessionFailingBlocks{replayBlocked: replayBlocked, err: terminal}, Materializer: output,
 	})
 	result := job.Run(context.Background())

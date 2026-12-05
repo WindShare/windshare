@@ -110,8 +110,8 @@ func TestTransferJobStreamingReplaySkipsEmptyPhases(t *testing.T) {
 		rules, _ := NewSelectionRules(true, nil)
 		job, err := newTestTransferJob(t, testTransferJobConfig{
 			ShareInstance: share, SyntheticRoot: root, Rules: rules,
-			ReplayCacheBytes: new(uint64(0)),
-			Catalog:          source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+			MultiPageReplayCacheBytes: new(uint64(0)),
+			Catalog:                   source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -146,8 +146,8 @@ func TestTransferJobStreamingReplaySkipsEmptyPhases(t *testing.T) {
 		rules, _ := NewSelectionRules(true, nil)
 		job, err := newTestTransferJob(t, testTransferJobConfig{
 			ShareInstance: share, SyntheticRoot: root, Rules: rules,
-			ReplayCacheBytes: new(uint64(0)),
-			Catalog:          source, Revisions: &jobRevisionClient{}, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+			MultiPageReplayCacheBytes: new(uint64(0)),
+			Catalog:                   source, Revisions: &jobRevisionClient{}, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -179,8 +179,8 @@ func TestTransferJobStreamingReplaySkipsEmptyPhases(t *testing.T) {
 		rules, _ := NewSelectionRules(false, nil)
 		job, err := newTestTransferJob(t, testTransferJobConfig{
 			ShareInstance: share, SyntheticRoot: root, Rules: rules,
-			ReplayCacheBytes: new(uint64(0)),
-			Catalog:          source, Revisions: &jobRevisionClient{}, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+			MultiPageReplayCacheBytes: new(uint64(0)),
+			Catalog:                   source, Revisions: &jobRevisionClient{}, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -216,8 +216,8 @@ func TestTransferJobStreamingReplaySkipsEmptyPhases(t *testing.T) {
 		}
 		job, err := newTestTransferJob(t, testTransferJobConfig{
 			ShareInstance: share, SyntheticRoot: root, Rules: rules,
-			ReplayCacheBytes: new(uint64(0)),
-			Catalog:          source, Revisions: &jobRevisionClient{}, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+			MultiPageReplayCacheBytes: new(uint64(0)),
+			Catalog:                   source, Revisions: &jobRevisionClient{}, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -229,6 +229,52 @@ func TestTransferJobStreamingReplaySkipsEmptyPhases(t *testing.T) {
 		// Leaf has no subdirectories; opaque probe must not reopen it to scan for children.
 		if got := source.loadCount(leaf); got != 1 {
 			t.Fatalf("opaque probe leaf opens=%d, want 1", got)
+		}
+	})
+
+	t.Run("opaque probe matched in directory skips directory replay", func(t *testing.T) {
+		share := transferID[catalog.ShareInstance](0x93)
+		root := transferID[catalog.DirectoryID](0x94)
+		unrelatedDir := transferID[catalog.DirectoryID](0x95)
+		target := transferID[catalog.FileID](0x96)
+		revisions := &jobRevisionClient{
+			opened: map[catalog.FileID]OpenedRevision{
+				target: mustTestRevision(t, share, target, 1, 1),
+			},
+			failures: make(map[catalog.FileID]error),
+		}
+		source := &countingJobCatalog{
+			snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{
+				root: multiPageJobSnapshot(
+					t, share, root, 1,
+					jobEntry(t, target, "target.bin", 1),
+					jobDirectoryEntry(t, unrelatedDir, "z-unrelated"),
+				),
+				unrelatedDir: jobSnapshot(t, share, unrelatedDir, 2),
+			},
+			loads: make(map[catalog.DirectoryID]int),
+		}
+		rules, err := NewSelectionRules(false, []SelectionOverride{{FileID: target, Selected: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, err := newTestTransferJob(t, testTransferJobConfig{
+			ShareInstance: share, SyntheticRoot: root, Rules: rules,
+			MultiPageReplayCacheBytes: new(uint64(0)),
+			Catalog:                   source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := job.Run(context.Background())
+		if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 1 {
+			t.Fatalf("result=%+v", result)
+		}
+		// Probe matches target during terminal read and skips directory replay (1 open);
+		// materialization performs terminal read + file replay only (2 opens, 3 total).
+		if source.loadCount(root) != 3 || source.loadCount(unrelatedDir) != 0 {
+			t.Fatalf("matched opaque streaming opens: root=%d unrelated=%d, want 3 and 0",
+				source.loadCount(root), source.loadCount(unrelatedDir))
 		}
 	})
 }
@@ -289,8 +335,8 @@ func TestTransferJobSharedActiveStackReplayCacheBudget(t *testing.T) {
 	rules, _ := NewSelectionRules(true, nil)
 	job, err := newTestTransferJob(t, testTransferJobConfig{
 		ShareInstance: share, SyntheticRoot: root, Rules: rules,
-		ReplayCacheBytes: new(budget),
-		Catalog:          source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+		MultiPageReplayCacheBytes: new(budget),
+		Catalog:                   source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -361,8 +407,8 @@ func TestTransferJobReleasesReplayCacheBudgetOnIsolatedAdmissionFailure(t *testi
 	rules, _ := NewSelectionRules(true, nil)
 	job, err := newTestTransferJob(t, testTransferJobConfig{
 		ShareInstance: share, SyntheticRoot: root, Rules: rules,
-		ReplayCacheBytes: new(budget),
-		Catalog:          source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: output,
+		MultiPageReplayCacheBytes: new(budget),
+		Catalog:                   source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: output,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -430,8 +476,8 @@ func TestTransferJobSinglePageDescendantsNeverStarveUnderMultiPageBudget(t *test
 	budget := snapshotRetainedBytes(rootSnapshot)
 	job, err := newTestTransferJob(t, testTransferJobConfig{
 		ShareInstance: share, SyntheticRoot: root, Rules: rules,
-		ReplayCacheBytes: new(budget),
-		Catalog:          source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+		MultiPageReplayCacheBytes: new(budget),
+		Catalog:                   source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -455,8 +501,8 @@ func TestTransferJobSinglePageDescendantsNeverStarveUnderMultiPageBudget(t *test
 	}
 	zeroJob, err := newTestTransferJob(t, testTransferJobConfig{
 		ShareInstance: share, SyntheticRoot: root, Rules: rules,
-		ReplayCacheBytes: new(uint64(0)),
-		Catalog:          zeroBudgetSource, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+		MultiPageReplayCacheBytes: new(uint64(0)),
+		Catalog:                   zeroBudgetSource, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -521,8 +567,8 @@ func TestTransferJobReclaimsFileOnlyPagesBeforeDirectoryReplay(t *testing.T) {
 	rules, _ := NewSelectionRules(true, nil)
 	job, err := newTestTransferJob(t, testTransferJobConfig{
 		ShareInstance: share, SyntheticRoot: root, Rules: rules,
-		ReplayCacheBytes: new(budget),
-		Catalog:          source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+		MultiPageReplayCacheBytes: new(budget),
+		Catalog:                   source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -653,14 +699,14 @@ func TestIncrementalDirectoryDiscoveryRetainedPageAdoption(t *testing.T) {
 			}
 			budget := snapshotRetainedBytes(tc.snapshot) + 1024
 			job, err := newTestTransferJob(t, testTransferJobConfig{
-				ShareInstance:    share,
-				SyntheticRoot:    root,
-				Rules:            tc.rules(t),
-				ReplayCacheBytes: new(budget),
-				Catalog:          source,
-				Revisions:        &jobRevisionClient{},
-				Blocks:           scriptedRangeReader{},
-				Materializer:     newJobOutput(share),
+				ShareInstance:             share,
+				SyntheticRoot:             root,
+				Rules:                     tc.rules(t),
+				MultiPageReplayCacheBytes: new(budget),
+				Catalog:                   source,
+				Revisions:                 &jobRevisionClient{},
+				Blocks:                    scriptedRangeReader{},
+				Materializer:              newJobOutput(share),
 			})
 			if err != nil {
 				t.Fatal(err)

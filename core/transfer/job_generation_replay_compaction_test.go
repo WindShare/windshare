@@ -114,8 +114,8 @@ func TestTransferJobReclaimsMixedPageDeadFilesBeforeDirectoryReplay(t *testing.T
 	rules, _ := NewSelectionRules(true, nil)
 	job, err := newTestTransferJob(t, testTransferJobConfig{
 		ShareInstance: share, SyntheticRoot: root, Rules: rules,
-		ReplayCacheBytes: new(budget),
-		Catalog:          source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+		MultiPageReplayCacheBytes: new(budget),
+		Catalog:                   source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -191,8 +191,8 @@ func TestTransferJobRetainedDirectoryCompactionHandlesOpaqueAndPathSelections(t 
 		}
 		job, err := newTestTransferJob(t, testTransferJobConfig{
 			ShareInstance: share, SyntheticRoot: root, Rules: rules,
-			ReplayCacheBytes: new(budget),
-			Catalog:          source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+			MultiPageReplayCacheBytes: new(budget),
+			Catalog:                   source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -272,8 +272,8 @@ func TestTransferJobRetainedDirectoryCompactionHandlesOpaqueAndPathSelections(t 
 		)
 		job, err := newTestTransferJob(t, testTransferJobConfig{
 			ShareInstance: share, SyntheticRoot: root, Rules: rules,
-			ReplayCacheBytes: new(budget),
-			Catalog:          source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
+			MultiPageReplayCacheBytes: new(budget),
+			Catalog:                   source, Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: newJobOutput(share),
 		})
 		if err != nil {
 			t.Fatal(err)

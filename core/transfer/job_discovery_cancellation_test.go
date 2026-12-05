@@ -156,7 +156,7 @@ func TestTransferJobPreservesWorkerStopDuringCatalogReplay(t *testing.T) {
 			}
 			job, err := newTestTransferJob(t, testTransferJobConfig{
 				ShareInstance: share, SyntheticRoot: root, Rules: rules,
-				ReplayCacheBytes: new(uint64(0)),
+				MultiPageReplayCacheBytes: new(uint64(0)),
 				Catalog: &interruptedReplayCatalog{
 					CatalogReader: baseCatalog, ready: ready,
 					interruptOpen: test.interruptOpen,
