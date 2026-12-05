@@ -125,6 +125,18 @@ func (source prefetchRecordingCatalog) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
 ) (catalog.DirectoryPageCursor, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if source.dependencies.runtime != nil && source.dependencies.runtime.core != nil &&
+		source.dependencies.runtime.Lifetime().Err() == nil {
+		if page, ok := source.dependencies.runtime.preloadedRootFor(directory); ok {
+			return &prefetchedDirectoryPageCursor{
+				pages:        []catalog.CatalogPage{page},
+				dependencies: source.dependencies,
+			}, nil
+		}
+	}
 	cursor, err := source.dependencies.OpenDirectoryPagesLive(ctx, directory)
 	if err != nil {
 		return nil, err

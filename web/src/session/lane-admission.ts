@@ -1,3 +1,5 @@
+import type { CatalogPage } from '../catalog/records'
+import { decodePreloadedRootPage } from '../catalog/root-preload'
 import type { LaneGrant, LaneRejection } from './lane-codec'
 import { createProtocolOperationIdentity, type ProtocolOperationIdentity } from './identities'
 import { SessionRuntimeError, SessionHandshakeTimeoutError, type ReceiverSessionOptions } from './runtime-types'
@@ -119,11 +121,18 @@ export function laneAdmissionIdentity(grant: LaneGrant): LaneAdmissionIdentity {
   })
 }
 
+export interface EstablishedReceiver {
+  readonly keys: SessionKeys
+  readonly receiverInstanceId: Uint8Array<ArrayBuffer>
+  readonly reader: ReadableStreamDefaultReader<Uint8Array>
+  readonly preloadedRootPage: CatalogPage | undefined
+}
+
 // Installation transfers reader ownership only after authentication. Every failure,
 // including installation, retires the same channel and handshake secret.
 export async function establishReceiver<T>(
   options: ReceiverSessionOptions,
-  install: (keys: SessionKeys, receiverInstanceId: Uint8Array, reader: ReadableStreamDefaultReader<Uint8Array>) => T,
+  install: (established: EstablishedReceiver) => T,
 ): Promise<T> {
   const deadline = deadlineSignal(options.signal, SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS,
     new SessionHandshakeTimeoutError(SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS))
@@ -133,18 +142,30 @@ export async function establishReceiver<T>(
   }
   let handshake: ReceiverHandshake | undefined
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  let keys: SessionKeys | undefined
   try {
     deadline.signal.throwIfAborted()
     handshake = await createReceiverHandshake(handshakeOptions)
     reader = options.initialChannel.frames.getReader()
     await options.initialChannel.send(handshake.clientHello, deadline.signal)
     const response = await readLaneAdmission(reader, deadline.signal)
-    const keys = await handshake.acceptServerHello(response)
+    keys = await handshake.acceptServerHello(response)
     deadline.signal.throwIfAborted()
-    return install(keys, handshake.receiverInstanceId, reader)
+    const preloadedRootPage = keys.preloadedRootCatalog === undefined
+      ? undefined
+      : await decodePreloadedRootPage(keys.preloadedRootCatalog, options.descriptor)
+    deadline.signal.throwIfAborted()
+    return install({
+      keys,
+      receiverInstanceId: handshake.receiverInstanceId,
+      reader,
+      preloadedRootPage,
+    })
   } catch (error) {
     const failure = error instanceof SessionHandshakeTimeoutError
       ? capacityWaitFailure(options.initialChannel, error) : error
+    keys?.receiverToSenderKey.fill(0)
+    keys?.senderToReceiverKey.fill(0)
     handshake?.discard()
     await reader?.cancel(error).catch(() => undefined)
     reader?.releaseLock()

@@ -5,6 +5,7 @@ import type { FrameChannel } from '../../src/contracts/channel'
 import { LaneSet } from '../../src/content/lane-set'
 import { ReceiverConnectivity } from '../../src/connectivity/receiver-policy'
 import type { ProtocolTraceEvent } from '../../src/session/diagnostics'
+import type { EstablishedReceiver } from '../../src/session/lane-admission'
 import {
   LaneInstallationError,
   ReceiverSessionRuntime,
@@ -451,12 +452,15 @@ function runtimeFixture(
   } as ReceiverSessionOptions
   const Runtime = ReceiverSessionRuntime as unknown as new (
     options: ReceiverSessionOptions,
-    keys: SessionKeys,
-    receiverInstanceId: Uint8Array,
-    reader: ReadableStreamDefaultReader<Uint8Array>,
+    established: EstablishedReceiver,
   ) => ReceiverSessionRuntime
   return {
-    runtime: new Runtime(options, keys, new Uint8Array(16).fill(2), initialReader),
+    runtime: new Runtime(options, {
+      keys,
+      receiverInstanceId: new Uint8Array(16).fill(2),
+      reader: initialReader,
+      preloadedRootPage: undefined,
+    }),
     initialChannel,
   }
 }

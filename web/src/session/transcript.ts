@@ -11,9 +11,16 @@ import { type CryptoRuntime, defaultCryptoRuntime } from '../crypto/webcrypto'
 import type { ShareDescriptor } from '../catalog/records'
 
 export const CLIENT_HELLO_BYTES = 133
-export const SERVER_HELLO_BYTES = 173
+export const SERVER_HELLO_BYTES = 177
+export const MAX_HANDSHAKE_ROOT_PRELOAD_BYTES = 16 << 10
 export const HANDSHAKE_NONCE_BYTES = 32
 export const TRAFFIC_KEY_BYTES = 32
+
+const SERVER_HELLO_BODY_BYTES = SERVER_HELLO_BYTES - 64
+const HANDSHAKE_ROOT_PRELOAD_TAG_BYTES = 16
+const MAX_HANDSHAKE_ROOT_PRELOAD_CIPHERTEXT_BYTES =
+  MAX_HANDSHAKE_ROOT_PRELOAD_BYTES + HANDSHAKE_ROOT_PRELOAD_TAG_BYTES
+const HANDSHAKE_ROOT_PRELOAD_NONCE = new Uint8Array(12)
 
 const TEXT_ENCODER = new TextEncoder()
 const CLIENT_HELLO_MAGIC = TEXT_ENCODER.encode('WS2C')
@@ -22,6 +29,8 @@ const CLIENT_HELLO_DOMAIN = TEXT_ENCODER.encode('windshare/v2 client-hello\0')
 const SERVER_HELLO_DOMAIN = TEXT_ENCODER.encode('windshare/v2 server-hello\0')
 const PROTOCOL_SESSION_DOMAIN = TEXT_ENCODER.encode('windshare/v2 protocol-session\0')
 const HANDSHAKE_LABEL = 'windshare/v2 handshake'
+const HANDSHAKE_ROOT_CATALOG_LABEL = 'windshare/v2 handshake/root-catalog'
+const HANDSHAKE_ROOT_CATALOG_AAD_DOMAIN = TEXT_ENCODER.encode('windshare/v2 handshake/root-catalog\0')
 const RECEIVER_TRAFFIC_LABEL = 'windshare/v2 traffic/receiver-to-sender'
 const SENDER_TRAFFIC_LABEL = 'windshare/v2 traffic/sender-to-receiver'
 const EMPTY_SALT = new Uint8Array(0)
@@ -40,6 +49,7 @@ export interface SessionKeys {
   readonly senderToReceiverKey: Uint8Array<ArrayBuffer>
   readonly initialLaneId: number
   readonly initialLaneEpoch: 0
+  readonly preloadedRootCatalog?: Uint8Array<ArrayBuffer>
 }
 
 export interface ReceiverHandshakeOptions {
@@ -121,6 +131,7 @@ export async function createReceiverHandshake(
           clientHello,
           keyAgreement,
           sessionAuthKey,
+          options.descriptor.shareInstance,
           options.descriptor.sender,
           runtime,
         )
@@ -137,17 +148,33 @@ async function acceptServerHello(
   clientHello: Uint8Array,
   keyAgreement: X25519KeyAgreement,
   sessionAuthKey: Uint8Array,
+  shareInstance: Uint8Array,
   sender: Ed25519Verifier,
   runtime: CryptoRuntime,
 ): Promise<SessionKeys> {
   if (
-    encoded.byteLength !== SERVER_HELLO_BYTES ||
-    !equalBytes(encoded.subarray(0, 4), SERVER_HELLO_MAGIC) ||
-    encoded[4] !== SESSION_WIRE_VERSION
+    encoded.byteLength < 5 ||
+    !equalBytes(encoded.subarray(0, 4), SERVER_HELLO_MAGIC)
   ) {
     throw new TranscriptError('ServerHello has an invalid header or length')
   }
-  const body = encoded.subarray(0, SERVER_HELLO_BYTES - 64)
+  if (encoded[4] !== SESSION_WIRE_VERSION) {
+    throw new TranscriptError('ServerHello wire version is unsupported')
+  }
+  if (encoded.byteLength < SERVER_HELLO_BYTES) {
+    throw new TranscriptError('ServerHello has an invalid header or length')
+  }
+  const body = encoded.subarray(0, SERVER_HELLO_BODY_BYTES)
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
+  const rootPreloadLength = view.getUint32(109, false)
+  if (
+    (rootPreloadLength !== 0 &&
+      (rootPreloadLength <= HANDSHAKE_ROOT_PRELOAD_TAG_BYTES ||
+        rootPreloadLength > MAX_HANDSHAKE_ROOT_PRELOAD_CIPHERTEXT_BYTES)) ||
+    encoded.byteLength !== SERVER_HELLO_BYTES + rootPreloadLength
+  ) {
+    throw new TranscriptError('ServerHello root preload length is invalid')
+  }
   const clientDigest = await sha256(clientHello, runtime)
   if (!equalBytes(body.subarray(5, 37), clientDigest)) {
     throw new TranscriptError('ServerHello is bound to another ClientHello')
@@ -157,14 +184,13 @@ async function acceptServerHello(
   try {
     signatureValid = await sender.verify(
       signaturePreimage,
-      encoded.subarray(body.length),
+      encoded.subarray(body.length, SERVER_HELLO_BYTES),
     )
   } catch (cause) {
     throw new TranscriptError('Unable to verify ServerHello signature', { cause })
   }
   if (!signatureValid) throw new TranscriptError('ServerHello sender signature is invalid')
   const senderPublicBytes = body.slice(69, 101)
-  const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
   const initialLaneId = view.getUint32(101, false)
   const initialLaneEpoch = view.getUint32(105, false)
   if (initialLaneId === 0 || initialLaneEpoch !== 0) {
@@ -178,8 +204,10 @@ async function acceptServerHello(
   }
   let handshakeSecret: Uint8Array<ArrayBuffer> | undefined
   let receiverToSenderKey: Uint8Array<ArrayBuffer> | undefined
+  let senderToReceiverKey: Uint8Array<ArrayBuffer> | undefined
   try {
-    const transcriptHash = await sha256(concatBytes([clientHello, encoded]), runtime)
+    const signedHeader = encoded.subarray(0, SERVER_HELLO_BYTES)
+    const transcriptHash = await sha256(concatBytes([clientHello, signedHeader]), runtime)
     const protocolSessionId = (await sha256(
       concatBytes([PROTOCOL_SESSION_DOMAIN, transcriptHash]),
       runtime,
@@ -196,12 +224,22 @@ async function acceptServerHello(
       domainInfo(RECEIVER_TRAFFIC_LABEL, transcriptHash),
       runtime,
     )
-    const senderToReceiverKey = await hkdf(
+    senderToReceiverKey = await hkdf(
       handshakeSecret,
       EMPTY_SALT,
       domainInfo(SENDER_TRAFFIC_LABEL, transcriptHash),
       runtime,
     )
+    const preloadedRootCatalog = rootPreloadLength === 0
+      ? undefined
+      : await openHandshakeRootPreload(
+          handshakeSecret,
+          shareInstance,
+          protocolSessionId,
+          transcriptHash,
+          encoded.subarray(SERVER_HELLO_BYTES),
+          runtime,
+        )
     return Object.freeze({
       protocolSessionId,
       transcriptHash,
@@ -209,13 +247,59 @@ async function acceptServerHello(
       senderToReceiverKey,
       initialLaneId,
       initialLaneEpoch: 0,
+      ...(preloadedRootCatalog === undefined ? {} : { preloadedRootCatalog }),
     })
   } catch (error) {
     receiverToSenderKey?.fill(0)
+    senderToReceiverKey?.fill(0)
     throw error
   } finally {
     shared.fill(0)
     handshakeSecret?.fill(0)
+  }
+}
+
+async function openHandshakeRootPreload(
+  handshakeSecret: Uint8Array,
+  shareInstance: Uint8Array,
+  protocolSessionId: Uint8Array,
+  transcriptHash: Uint8Array,
+  ciphertext: Uint8Array,
+  runtime: CryptoRuntime,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const rootKeyBytes = await hkdf(
+    handshakeSecret,
+    EMPTY_SALT,
+    domainInfo(HANDSHAKE_ROOT_CATALOG_LABEL, transcriptHash),
+    runtime,
+  )
+  try {
+    const lengthBytes = new Uint8Array(4)
+    new DataView(lengthBytes.buffer).setUint32(0, ciphertext.byteLength, false)
+    const aad = concatBytes([
+      HANDSHAKE_ROOT_CATALOG_AAD_DOMAIN,
+      Uint8Array.of(SESSION_WIRE_VERSION),
+      shareInstance,
+      protocolSessionId,
+      lengthBytes,
+    ])
+    const key = await runtime.subtle.importKey(
+      'raw',
+      copyBytes(rootKeyBytes),
+      { name: 'AES-GCM' },
+      false,
+      ['decrypt'],
+    )
+    const plaintext = await runtime.subtle.decrypt(
+      { name: 'AES-GCM', iv: HANDSHAKE_ROOT_PRELOAD_NONCE, additionalData: aad },
+      key,
+      copyBytes(ciphertext),
+    )
+    return new Uint8Array(plaintext)
+  } catch (cause) {
+    throw new TranscriptError('ServerHello root preload authentication failed', { cause })
+  } finally {
+    rootKeyBytes.fill(0)
   }
 }
 

@@ -1,6 +1,7 @@
 import { createEd25519Verifier } from '../../src/crypto/ed25519'
 import type { FrameChannel, ChannelState } from '../../src/contracts/channel'
 import { PATH_POLICY, type ShareDescriptor } from '../../src/catalog/records'
+import type { EstablishedReceiver } from '../../src/session/lane-admission'
 import { ReceiverSessionRuntime } from '../../src/session/runtime'
 import type { ReceiverSessionOptions } from '../../src/session/runtime-types'
 import type { SessionKeys } from '../../src/session/transcript'
@@ -110,10 +111,18 @@ export function runtimeOnChannel(channel: FrameChannel, protocolTrace?: Protocol
     initialLaneId: 1, initialLaneEpoch: 0,
   }
   const Runtime = ReceiverSessionRuntime as unknown as new (
-    options: ReceiverSessionOptions, keys: SessionKeys,
-    receiverInstanceId: Uint8Array, reader: ReadableStreamDefaultReader<Uint8Array>,
+    options: ReceiverSessionOptions,
+    established: EstablishedReceiver,
   ) => ReceiverSessionRuntime
-  return { runtime: new Runtime(options, keys, id(6), channel.frames.getReader()), events }
+  return {
+    runtime: new Runtime(options, {
+      keys,
+      receiverInstanceId: id(6),
+      reader: channel.frames.getReader(),
+      preloadedRootPage: undefined,
+    }),
+    events,
+  }
 }
 
 export async function openSent(channel: BackpressuredChannel) {

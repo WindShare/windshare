@@ -1,0 +1,412 @@
+import {
+  createCipheriv,
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  diffieHellman,
+  hkdfSync,
+  sign,
+} from 'node:crypto'
+import { encode, rfc8949EncodeOptions } from 'cborg'
+import { describe, expect, it, vi } from 'vitest'
+
+import { CatalogClient, CatalogClientError } from '../../src/catalog/client'
+import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
+import { openShareDescriptor, type ShareDescriptor } from '../../src/catalog/records'
+import { decodePreloadedRootPage } from '../../src/catalog/root-preload'
+import type { FrameChannel } from '../../src/contracts/channel'
+import { CborError } from '../../src/protocol/cbor'
+import { ReceiverSessionRuntime } from '../../src/session/runtime'
+import {
+  createReceiverHandshake,
+  MAX_HANDSHAKE_ROOT_PRELOAD_BYTES,
+  SERVER_HELLO_BYTES,
+  TranscriptError,
+} from '../../src/session/transcript'
+import { SESSION_WIRE_VERSION } from '../../src/session/version'
+import { loadVectorFile, type VectorCase } from '../vectors'
+
+interface IdentityVector extends VectorCase {
+  readonly readSecretB64: string
+  readonly pkHashB64: string
+  readonly shareIdRawB64: string
+  readonly shareId: string
+  readonly shareInstanceB64: string
+  readonly senderSeedB64: string
+}
+
+interface DescriptorVector extends VectorCase {
+  readonly objectB64: string
+}
+
+interface RootPreloadVector extends VectorCase {
+  readonly receiverPrivateB64: string
+  readonly senderPrivateB64: string
+  readonly senderPublicB64: string
+  readonly sessionAuthKeyB64: string
+  readonly clientHelloB64: string
+  readonly serverHelloFrameB64: string
+  readonly transcriptHashB64: string
+  readonly protocolSessionIdB64: string
+  readonly receiverToSenderKeyB64: string
+  readonly senderToReceiverKeyB64: string
+  readonly rootPreloadPlaintextB64: string
+}
+
+const b64 = (value: string): Uint8Array<ArrayBuffer> =>
+  Uint8Array.from(Buffer.from(value, 'base64'))
+
+const vectorUrl = (name: string): URL =>
+  new URL(`../../../core/testvectors/${name}`, import.meta.url)
+
+const identity = loadVectorFile(vectorUrl('v2-identity.json')).cases[0] as unknown as IdentityVector
+const descriptorVector = loadVectorFile(vectorUrl('v2-descriptor-object.json')).cases[0] as unknown as DescriptorVector
+const preloadVector = loadVectorFile(vectorUrl('v2-session.json')).cases.find(
+  (entry) => entry.name === 'sender-authenticated-x25519-transcript-with-root-preload',
+) as unknown as RootPreloadVector
+
+const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex')
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
+
+const signingKey = createPrivateKey({
+  key: Buffer.concat([ED25519_PKCS8_PREFIX, Buffer.from(identity.senderSeedB64, 'base64')]),
+  format: 'der',
+  type: 'pkcs8',
+})
+const senderX25519Private = createPrivateKey({
+  key: Buffer.concat([X25519_PKCS8_PREFIX, Buffer.from(preloadVector.senderPrivateB64, 'base64')]),
+  format: 'der',
+  type: 'pkcs8',
+})
+const senderX25519Public = b64(preloadVector.senderPublicB64)
+
+function sealServerHelloFrame(
+  clientHello: Uint8Array,
+  shareInstance: Uint8Array,
+  sessionAuthKey: Uint8Array,
+  preloadPlaintext?: Uint8Array,
+  options: {
+    readonly wireVersion?: number
+    readonly declaredPreloadLength?: number
+    readonly tamperCiphertext?: boolean
+  } = {},
+): Uint8Array<ArrayBuffer> {
+  const wireVersion = options.wireVersion ?? SESSION_WIRE_VERSION
+  const declaredLen =
+    options.declaredPreloadLength ??
+    (preloadPlaintext === undefined ? 0 : preloadPlaintext.byteLength + 16)
+  const body = new Uint8Array(113)
+  body.set(Buffer.from('WS2S'), 0)
+  body[4] = wireVersion
+  body.set(createHash('sha256').update(clientHello).digest(), 5)
+  body.fill(0x71, 37, 69)
+  body.set(senderX25519Public, 69)
+  const view = new DataView(body.buffer)
+  view.setUint32(101, 1, false)
+  view.setUint32(105, 0, false)
+  view.setUint32(109, declaredLen, false)
+  const preimage = Buffer.concat([
+    Buffer.from('windshare/v2 server-hello\0'),
+    createHash('sha256').update(body).digest(),
+  ])
+  const signature = sign(null, preimage, signingKey)
+  const header = Uint8Array.from(Buffer.concat([body, signature]))
+  if (preloadPlaintext === undefined) return header
+
+  const receiverPublic = clientHello.subarray(69, 101)
+  const shared = diffieHellman({
+    privateKey: senderX25519Private,
+    publicKey: createPublicKey({
+      key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(receiverPublic)]),
+      format: 'der',
+      type: 'spki',
+    }),
+  })
+  const transcriptHash = createHash('sha256')
+    .update(Buffer.concat([clientHello, header]))
+    .digest()
+  const protocolSessionId = createHash('sha256')
+    .update(Buffer.concat([Buffer.from('windshare/v2 protocol-session\0'), transcriptHash]))
+    .digest()
+    .subarray(0, 16)
+  const handshakeSecret = Buffer.from(
+    hkdfSync(
+      'sha256',
+      shared,
+      sessionAuthKey,
+      Buffer.concat([Buffer.from('windshare/v2 handshake\0'), transcriptHash]),
+      32,
+    ),
+  )
+  const rootKey = Buffer.from(
+    hkdfSync(
+      'sha256',
+      handshakeSecret,
+      new Uint8Array(0),
+      Buffer.concat([Buffer.from('windshare/v2 handshake/root-catalog\0'), transcriptHash]),
+      32,
+    ),
+  )
+  const ctLenBytes = Buffer.alloc(4)
+  ctLenBytes.writeUInt32BE(preloadPlaintext.byteLength + 16, 0)
+  const aad = Buffer.concat([
+    Buffer.from('windshare/v2 handshake/root-catalog\0'),
+    Buffer.of(wireVersion),
+    shareInstance,
+    protocolSessionId,
+    ctLenBytes,
+  ])
+  const cipher = createCipheriv('aes-256-gcm', rootKey, new Uint8Array(12))
+  cipher.setAAD(aad)
+  const encrypted = Buffer.concat([cipher.update(preloadPlaintext), cipher.final(), cipher.getAuthTag()])
+  if (options.tamperCiphertext) encrypted[encrypted.byteLength - 1]! ^= 0x01
+  return Uint8Array.from(Buffer.concat([header, encrypted]))
+}
+
+async function openFixtureDescriptor(): Promise<{
+  readonly descriptor: ShareDescriptor
+  readonly readSecret: Uint8Array<ArrayBuffer>
+}> {
+  const readSecret = b64(identity.readSecretB64)
+  const descriptor = await openShareDescriptor(b64(descriptorVector.objectB64), {
+    suite: 2,
+    readSecret,
+    pkHash: b64(identity.pkHashB64),
+    shareIdRaw: b64(identity.shareIdRawB64),
+    shareId: identity.shareId,
+  })
+  return { descriptor, readSecret }
+}
+
+class OneShotHandshakeChannel implements FrameChannel {
+  readonly frames: ReadableStream<Uint8Array<ArrayBuffer>>
+  readonly availability = new AbortController()
+  state: 'open' | 'closed' = 'open'
+  #controller!: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>>
+  readonly #buildReply: (clientHello: Uint8Array) => Uint8Array<ArrayBuffer>
+
+  get unavailable(): AbortSignal {
+    return this.availability.signal
+  }
+
+  constructor(buildReply: (clientHello: Uint8Array) => Uint8Array<ArrayBuffer>) {
+    this.#buildReply = buildReply
+    this.frames = new ReadableStream({
+      start: (controller) => {
+        this.#controller = controller
+      },
+    })
+  }
+
+  async send(frame: Uint8Array): Promise<void> {
+    this.#controller.enqueue(this.#buildReply(frame))
+  }
+
+  async sendTerminal(frame: Uint8Array): Promise<void> {
+    await this.send(frame)
+  }
+
+  async close(): Promise<void> {
+    this.state = 'closed'
+    this.availability.abort(new Error('closed'))
+    try {
+      this.#controller.close()
+    } catch {
+      // Reader already cancelled.
+    }
+  }
+}
+
+describe('handshake synthetic-root preload', () => {
+  it('decrypts and authenticates ServerHello root preload and skips synthetic-root LIST_CHILDREN RPCs', async () => {
+    const { descriptor, readSecret } = await openFixtureDescriptor()
+    const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
+    const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
+
+    const channel = new OneShotHandshakeChannel((clientHello) =>
+      sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
+    )
+    const runtime = await ReceiverSessionRuntime.connect({
+      descriptor,
+      readSecret,
+      initialChannel: channel,
+    })
+    try {
+      expect(runtime.preloadedRootPage).toBeDefined()
+      expect(runtime.preloadedRootPage?.entries.map((entry) => entry.name)).toEqual([
+        'photos',
+        'readme.txt',
+      ])
+
+      const fetchPage = vi.fn(async () => {
+        throw new Error('synthetic root should be served without LIST_CHILDREN')
+      })
+      const store = new MemoryCatalogPageStore()
+      const catalog = new CatalogClient({
+        descriptor,
+        operations: { fetchPage },
+        store,
+      })
+      try {
+        await catalog.admitPreloadedRootPage(runtime.preloadedRootPage!)
+        const committed = await catalog.loadDirectory(descriptor.syntheticRoot)
+        const page0 = await catalog.page(committed, 0)
+        expect(page0.entries.map((entry) => entry.name)).toEqual(['photos', 'readme.txt'])
+        expect(fetchPage).not.toHaveBeenCalled()
+      } finally {
+        catalog.close()
+      }
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it('rejects tampered ciphertext, legacy v3 frames, and invalid preload lengths in acceptServerHello', async () => {
+    const { descriptor, readSecret } = await openFixtureDescriptor()
+    const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
+    const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
+
+    // Tampered ciphertext fails closed with TranscriptError.
+    {
+      const hs = await createReceiverHandshake({ descriptor, readSecret })
+      const frame = sealServerHelloFrame(
+        hs.clientHello,
+        descriptor.shareInstance,
+        sessionAuthKey,
+        rootPreloadCbor,
+        { tamperCiphertext: true },
+      )
+      await expect(hs.acceptServerHello(frame)).rejects.toThrow(TranscriptError)
+    }
+
+    // Legacy v3 173-byte frame reports unsupported wire version.
+    {
+      const hs = await createReceiverHandshake({ descriptor, readSecret })
+      const legacyV3 = new Uint8Array(173)
+      legacyV3.set(Buffer.from('WS2S'), 0)
+      legacyV3[4] = 3
+      await expect(hs.acceptServerHello(legacyV3)).rejects.toThrow(
+        /wire version is unsupported/i,
+      )
+    }
+
+    // Impossible declared lengths (1..16 or > max) fail closed.
+    for (const invalidLen of [1, 16, MAX_HANDSHAKE_ROOT_PRELOAD_BYTES + 17]) {
+      const hs = await createReceiverHandshake({ descriptor, readSecret })
+      const header = sealServerHelloFrame(
+        hs.clientHello,
+        descriptor.shareInstance,
+        sessionAuthKey,
+        undefined,
+        { declaredPreloadLength: invalidLen },
+      )
+      const padded = new Uint8Array(SERVER_HELLO_BYTES + invalidLen)
+      padded.set(header, 0)
+      await expect(hs.acceptServerHello(padded)).rejects.toThrow(TranscriptError)
+    }
+  })
+
+  it('fails closed during ReceiverSessionRuntime.connect on hostile preloaded root CBOR payloads', async () => {
+    const { descriptor, readSecret } = await openFixtureDescriptor()
+    const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
+    const generation = new Uint8Array(16).fill(0x88)
+    const folderId = new Uint8Array(16).fill(0x66)
+
+    const encodeMap = (entries: ReadonlyArray<readonly [number, unknown]>): Uint8Array =>
+      Uint8Array.from(encode(new Map<number, unknown>(entries), rfc8949EncodeOptions))
+
+    const wrongDirCbor = encodeMap([
+      [0, 1],
+      [1, descriptor.shareInstance],
+      [2, folderId],
+      [3, generation],
+      [4, 0],
+      [5, 1],
+      [6, new Uint8Array(32)],
+      [7, []],
+      [8, 0],
+    ])
+    const multiPageCbor = encodeMap([
+      [0, 1],
+      [1, descriptor.shareInstance],
+      [2, descriptor.syntheticRoot],
+      [3, generation],
+      [4, 0],
+      [5, 2],
+      [6, new Uint8Array(32)],
+      [7, [[1, folderId, 'photos', null, 1700000100, 0, 1]]],
+      [8, 0],
+    ])
+    const selfRefCbor = encodeMap([
+      [0, 1],
+      [1, descriptor.shareInstance],
+      [2, descriptor.syntheticRoot],
+      [3, generation],
+      [4, 0],
+      [5, 1],
+      [6, new Uint8Array(32)],
+      [7, [[1, descriptor.syntheticRoot, 'loop', null, 1700000100, 0, 1]]],
+      [8, 0],
+    ])
+    const directoryFailureCbor = encodeMap([
+      [0, 2],
+      [1, descriptor.shareInstance],
+      [2, descriptor.syntheticRoot],
+      [3, new Uint8Array(16).fill(0xaa)],
+      [4, 0x2002],
+      [5, false],
+      [6, null],
+    ])
+
+    for (const hostile of [
+      new Uint8Array([0xff, 0x00]),
+      wrongDirCbor,
+      multiPageCbor,
+      selfRefCbor,
+      directoryFailureCbor,
+    ]) {
+      await expect(decodePreloadedRootPage(hostile, descriptor)).rejects.toThrow(CborError)
+      const channel = new OneShotHandshakeChannel((clientHello) =>
+        sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, hostile),
+      )
+      await expect(
+        ReceiverSessionRuntime.connect({
+          descriptor,
+          readSecret,
+          initialChannel: channel,
+        }),
+      ).rejects.toThrow(CborError)
+      expect(channel.state).toBe('closed')
+    }
+  })
+
+  it('triggers failProtocol if admitPreloadedRootPage receives a mismatched page', async () => {
+    const { descriptor } = await openFixtureDescriptor()
+    const validRootPage = await decodePreloadedRootPage(
+      b64(preloadVector.rootPreloadPlaintextB64),
+      descriptor,
+    )
+    const failProtocol = vi.fn(async () => undefined)
+    const store = new MemoryCatalogPageStore()
+    const catalog = new CatalogClient({
+      descriptor,
+      operations: {
+        fetchPage: async () => new Uint8Array(),
+        failProtocol,
+      },
+      store,
+    })
+    try {
+      const bogusPage = {
+        ...validRootPage,
+        pageCount: 2,
+        terminal: false,
+      }
+      await expect(catalog.admitPreloadedRootPage(bogusPage)).rejects.toThrow(CatalogClientError)
+      expect(failProtocol).toHaveBeenCalledTimes(1)
+    } finally {
+      catalog.close()
+    }
+  })
+})

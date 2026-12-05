@@ -142,6 +142,7 @@ func (sender *PreparedSender) finishClose(
 	sender.descriptor = catalog.ShareDescriptor{}
 	sender.descriptorObject = nil
 	sender.committedRoot = catalog.CommittedRoot{}
+	sender.rootCatalogPreload = nil
 	sender.shareIDRaw = nil
 	sender.pkHash = nil
 	sender.closeResult = result

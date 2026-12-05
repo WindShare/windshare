@@ -326,6 +326,49 @@ func TestSessionBrowseCommitBoundaryRegressions(t *testing.T) {
 			t.Fatalf("cursor leak: opens=%d closes=%d", opener.opens.Load(), opener.closeCalls.Load())
 		}
 	})
+
+	t.Run("seeded handshake root preload hits cache with zero live opens while forceRefresh still fetches live", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.teardown() }()
+
+		var root catalog.DirectoryID
+		root[0] = 0x99
+		preloaded := makeTestCatalogPage(t, root, 0, "photos", true)
+		if _, err := s.browse.CommitFetch(
+			s.lifetime,
+			nil,
+			[]catalog.CatalogPage{preloaded},
+			preloaded,
+			nil,
+			1,
+			nil,
+			preloaded.EstimatedMemoryBytes()*2,
+		); err != nil {
+			t.Fatalf("seed browse cache: %v", err)
+		}
+
+		refreshed := makeTestCatalogPage(t, root, 0, "photos-refreshed", true)
+		opener := &fakeBrowseOpener{pagesByDir: map[catalog.DirectoryID][]catalog.CatalogPage{root: {refreshed}}}
+
+		got, err := s.listDirectoryPage(ctx, opener, nil, root, 0, false)
+		if err != nil || len(got.Entries) != 1 || got.Entries[0].Name() != "photos" {
+			t.Fatalf("cached root page = (%+v, %v)", got, err)
+		}
+		if opener.opens.Load() != 0 {
+			t.Fatalf("preloaded root browse opened live cursor %d times, want 0", opener.opens.Load())
+		}
+
+		gotLive, err := s.listDirectoryPage(ctx, opener, nil, root, 0, true)
+		if err != nil || len(gotLive.Entries) != 1 || gotLive.Entries[0].Name() != "photos-refreshed" {
+			t.Fatalf("forceRefresh root page = (%+v, %v)", gotLive, err)
+		}
+		if opener.opens.Load() != 1 {
+			t.Fatalf("forceRefresh opened live cursor %d times, want 1", opener.opens.Load())
+		}
+	})
 }
 
 type dynamicBrowseOpener struct {

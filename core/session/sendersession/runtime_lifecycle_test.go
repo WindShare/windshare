@@ -172,7 +172,7 @@ func newUnstartedRuntimeWithContinuations(
 	if role == protocolsession.RoleSender {
 		keys, err = protocolsession.DeriveSenderSession(senderPrivate, authKey, client, server)
 	} else {
-		keys, err = protocolsession.DeriveReceiverSession(receiverPrivate, authKey, client, server)
+		keys, _, err = protocolsession.DeriveReceiverSession(receiverPrivate, authKey, client, server)
 	}
 	if err != nil {
 		t.Fatal(err)

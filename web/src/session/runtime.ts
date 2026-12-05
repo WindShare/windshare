@@ -3,7 +3,7 @@ import { observeProtocolFailure } from './failure-diagnostics'
 import { cancellationTraceReason } from './operation-diagnostics'
 import { cancellationFromSignal } from './operations/cancellation'
 import { decodePeerPathControl } from '../protocol/peer-path-control'
-import type { ShareDescriptor } from '../catalog/records'
+import type { CatalogPage, ShareDescriptor } from '../catalog/records'
 import type { ChannelLivenessProbeOptions, FrameChannel } from '../contracts/channel'
 import {
   decodeLaneGrant,
@@ -17,6 +17,7 @@ import {
 } from './lane-codec'
 import {
   establishReceiver,
+  type EstablishedReceiver,
   laneAdmissionIdentity,
   readLaneAdmission,
   LaneAdmissionRejectedError,
@@ -83,6 +84,7 @@ export * from './runtime-types'
 export class ReceiverSessionRuntime {
   readonly descriptor: ShareDescriptor
   readonly keys: SessionKeys
+  readonly preloadedRootPage: CatalogPage | undefined
   readonly protocolSessionIdentity: ProtocolSessionIdentity
   readonly receiverInstanceId: Uint8Array<ArrayBuffer>
   readonly #router: OperationRouter
@@ -98,14 +100,11 @@ export class ReceiverSessionRuntime {
   #closed = false
   #closeTask: Promise<void> | undefined
 
-  private constructor(
-    options: ReceiverSessionOptions,
-    keys: SessionKeys,
-    receiverInstanceId: Uint8Array,
-    reader: ReadableStreamDefaultReader<Uint8Array>,
-  ) {
+  private constructor(options: ReceiverSessionOptions, established: EstablishedReceiver) {
+    const { keys, receiverInstanceId, reader, preloadedRootPage } = established
     this.descriptor = options.descriptor
     this.keys = keys
+    this.preloadedRootPage = preloadedRootPage
     this.protocolSessionIdentity = createProtocolSessionIdentity(keys.protocolSessionId)
     this.receiverInstanceId = receiverInstanceId.slice()
     this.#router = new OperationRouter(
@@ -123,7 +122,7 @@ export class ReceiverSessionRuntime {
   }
 
   static async connect(options: ReceiverSessionOptions): Promise<ReceiverSessionRuntime> {
-    return establishReceiver(options, (keys, instance, reader) => new ReceiverSessionRuntime(options, keys, instance, reader))
+    return establishReceiver(options, (established) => new ReceiverSessionRuntime(options, established))
   }
 
   classifyCapacityWait(laneId: number, cause: unknown, laneEpoch?: number): unknown {

@@ -173,6 +173,12 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPages(
 				dependencies: dependencies,
 			}, nil
 		}
+		if page, ok := dependencies.runtime.preloadedRootFor(directory); ok {
+			return &prefetchedDirectoryPageCursor{
+				pages:        []catalog.CatalogPage{page},
+				dependencies: dependencies,
+			}, nil
+		}
 	}
 	return dependencies.openDirectoryPagesLive(ctx, directory, mode)
 }

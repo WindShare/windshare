@@ -121,6 +121,57 @@ export class CatalogClient {
     this.#pageSlots = new CatalogPageSlotPool(maximum)
   }
 
+  /**
+   * Commits an already-authenticated single-page synthetic root delivered in
+   * ServerHello so initial root browsing and single-folder entry skip the
+   * first LIST_CHILDREN round trip.
+   */
+  async admitPreloadedRootPage(page: CatalogPage): Promise<CommittedDirectory> {
+    this.#requireOpen()
+    const directoryIdText = this.#descriptor.syntheticRootId
+    if (
+      !equalBytes(page.shareInstance, this.#descriptor.shareInstance) ||
+      !equalBytes(page.directoryId, this.#descriptor.syntheticRoot) ||
+      page.pageIndex !== 0 ||
+      page.pageCount !== 1 ||
+      !page.terminal
+    ) {
+      return await this.#failProtocol(
+        new CatalogClientError('Preloaded synthetic-root page does not match share identity'),
+      )
+    }
+    await this.#store.begin(directoryIdText)
+    try {
+      try {
+        if (page.encodedBytes > MAXIMUM_CATALOG_SPOOL_BYTES) {
+          throw new CatalogProtocolViolation(
+            new CatalogClientError('Catalog payload exceeded its spool admission'),
+          )
+        }
+        const validated = this.#validatePage(page, page.generation, 1, new Uint8Array(32), undefined, 0)
+        await this.#stageAuthenticatedPage(page, new AbortController().signal)
+        const committed = Object.freeze({
+          directoryIdText,
+          generationText: page.generationText,
+          directoryId: page.directoryId.slice(),
+          generation: page.generation.slice(),
+          pageCount: 1,
+          entryCount: validated.entryCount,
+          omittedCount: page.omittedCount,
+          terminalCommitment: page.objectCommitment.slice(),
+        })
+        await this.#store.commit(committed)
+        return committed
+      } catch (error) {
+        if (error instanceof CatalogProtocolViolation) return await this.#failProtocol(error.reason)
+        throw error
+      }
+    } catch (error) {
+      await this.#store.abort(directoryIdText).catch(() => undefined)
+      throw error
+    }
+  }
+
   async loadDirectory(
     directoryId: Uint8Array,
     options: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean } = {},

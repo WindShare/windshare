@@ -40,7 +40,7 @@ const (
 	updateVectorsCommand = "make vectors-update"
 
 	wireVersion                         = 2
-	sessionWireVersion                  = 3
+	sessionWireVersion                  = 4
 	senderObjectWireVersion             = 3
 	suite                               = 2
 	chunkSize                           = 1 << 20
@@ -77,26 +77,28 @@ const (
 	sessionCodeSenderStopped            = 0x1008
 	v2RelayWebSocketPath                = "/v2/ws"
 
-	domainSenderKey       = "windshare/v2 sender-key\x00"
-	domainShareID         = "windshare/v2 share-id\x00"
-	domainDescriptor      = "windshare/v2 object/descriptor"
-	domainClientHello     = "windshare/v2 client-hello\x00"
-	domainServerHello     = "windshare/v2 server-hello\x00"
-	domainProtocolSession = "windshare/v2 protocol-session\x00"
-	domainHandshake       = "windshare/v2 handshake"
-	domainOperation       = "windshare/v2 operation-envelope\x00"
-	domainLaneHello       = "windshare/v2 lane-hello\x00"
-	domainLaneAccept      = "windshare/v2 lane-accept\x00"
-	domainLaneReject      = "windshare/v2 lane-reject\x00"
-	domainRegister        = "windshare/v2 relay-register\x00"
-	domainResume          = "windshare/v2 relay-resume\x00"
-	domainStop            = "windshare/v2 relay-stop\x00"
-	domainRelayIdentity   = "windshare/v2 relay-identity\x00"
+	domainSenderKey            = "windshare/v2 sender-key\x00"
+	domainShareID              = "windshare/v2 share-id\x00"
+	domainDescriptor           = "windshare/v2 object/descriptor"
+	domainClientHello          = "windshare/v2 client-hello\x00"
+	domainServerHello          = "windshare/v2 server-hello\x00"
+	domainProtocolSession      = "windshare/v2 protocol-session\x00"
+	domainHandshake            = "windshare/v2 handshake"
+	domainHandshakeRootCatalog = "windshare/v2 handshake/root-catalog\x00"
+	domainOperation            = "windshare/v2 operation-envelope\x00"
+	domainLaneHello            = "windshare/v2 lane-hello\x00"
+	domainLaneAccept           = "windshare/v2 lane-accept\x00"
+	domainLaneReject           = "windshare/v2 lane-reject\x00"
+	domainRegister             = "windshare/v2 relay-register\x00"
+	domainResume               = "windshare/v2 relay-resume\x00"
+	domainStop                 = "windshare/v2 relay-stop\x00"
+	domainRelayIdentity        = "windshare/v2 relay-identity\x00"
 
-	labelDescriptor  = "windshare/v2 descriptor"
-	labelSessionAuth = "windshare/v2 session-auth"
-	labelTrafficR2S  = "windshare/v2 traffic/receiver-to-sender"
-	labelTrafficS2R  = "windshare/v2 traffic/sender-to-receiver"
+	labelDescriptor           = "windshare/v2 descriptor"
+	labelSessionAuth          = "windshare/v2 session-auth"
+	labelHandshakeRootCatalog = "windshare/v2 handshake/root-catalog"
+	labelTrafficR2S           = "windshare/v2 traffic/receiver-to-sender"
+	labelTrafficS2R           = "windshare/v2 traffic/sender-to-receiver"
 )
 
 type vectorFile struct {
@@ -356,7 +358,7 @@ func (descriptor sealedDescriptor) vector() descriptorObjectVector {
 	}
 }
 
-func contentPayloadCases(t *testing.T, f *fixture, block []byte) []any {
+func canonicalCatalogPage(t *testing.T, f *fixture) []byte {
 	t.Helper()
 	entries := []any{
 		[]any{uint64(1), f.directoryID, "photos", nil, int64(1700000100), uint64(0), uint64(1)},
@@ -366,6 +368,11 @@ func contentPayloadCases(t *testing.T, f *fixture, block []byte) []any {
 		0: uint64(1), 1: f.shareInstance, 2: f.syntheticRoot, 3: f.generation,
 		4: uint64(0), 5: uint64(1), 6: make([]byte, 32), 7: entries, 8: uint64(0),
 	}
+	return canonical(t, page)
+}
+
+func contentPayloadCases(t *testing.T, f *fixture, block []byte) []any {
+	t.Helper()
 	directoryFailure := map[uint64]any{
 		0: uint64(2), 1: f.shareInstance, 2: f.directoryID, 3: fixed(0xa0, 16),
 		4: uint64(0x2007), 5: true, 6: uint64(1000),
@@ -375,7 +382,7 @@ func contentPayloadCases(t *testing.T, f *fixture, block []byte) []any {
 		CanonicalCBORB64 string `json:"canonicalCborB64"`
 	}
 	return []any{
-		contentPayloadVector{"catalog-page", b64(canonical(t, page))},
+		contentPayloadVector{"catalog-page", b64(canonicalCatalogPage(t, f))},
 		contentPayloadVector{"directory-failure", b64(canonical(t, directoryFailure))},
 		contentPayloadVector{"file-revision", b64(canonicalFileRevision(t, f))},
 		contentPayloadVector{"block-record", b64(block)},
@@ -425,7 +432,7 @@ func sessionCases(t *testing.T, f *fixture, descriptor []byte) []any {
 	laneID := uint32(0x01020304)
 	serverBody := slices.Concat(
 		[]byte("WS2S"), []byte{sessionWireVersion}, hash(clientHello), fixed(0x71, 32),
-		senderKey.PublicKey().Bytes(), u32(laneID), u32(0),
+		senderKey.PublicKey().Bytes(), u32(laneID), u32(0), u32(0),
 	)
 	serverSignature := ed25519.Sign(f.edPrivate, slices.Concat([]byte(domainServerHello), hash(serverBody)))
 	serverHello := slices.Concat(serverBody, serverSignature)
@@ -442,6 +449,39 @@ func sessionCases(t *testing.T, f *fixture, descriptor []byte) []any {
 	}
 	r2s := derive(t, handshake, labelTrafficR2S, transcriptHash)
 	s2r := derive(t, handshake, labelTrafficS2R, transcriptHash)
+
+	rootPreloadPlain := canonicalCatalogPage(t, f)
+	rootPreloadCiphertextLen := uint32(len(rootPreloadPlain) + 16)
+	preloadServerBody := slices.Concat(
+		[]byte("WS2S"), []byte{sessionWireVersion}, hash(clientHello), fixed(0x71, 32),
+		senderKey.PublicKey().Bytes(), u32(laneID), u32(0), u32(rootPreloadCiphertextLen),
+	)
+	preloadServerSignature := ed25519.Sign(f.edPrivate, slices.Concat([]byte(domainServerHello), hash(preloadServerBody)))
+	preloadServerHeader := slices.Concat(preloadServerBody, preloadServerSignature)
+	preloadTranscriptHash := hash(slices.Concat(clientHello, preloadServerHeader))
+	preloadProtocolSessionID := first(hash(slices.Concat([]byte(domainProtocolSession), preloadTranscriptHash)), 16)
+	preloadHandshakeInfo := string(slices.Concat([]byte(domainHandshake), []byte{0}, preloadTranscriptHash))
+	preloadHandshake, err := hkdf.Key(sha256.New, shared, sessionAuth, preloadHandshakeInfo, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preloadR2S := derive(t, preloadHandshake, labelTrafficR2S, preloadTranscriptHash)
+	preloadS2R := derive(t, preloadHandshake, labelTrafficS2R, preloadTranscriptHash)
+	preloadKey := derive(t, preloadHandshake, labelHandshakeRootCatalog, preloadTranscriptHash)
+	preloadAAD := slices.Concat(
+		[]byte(domainHandshakeRootCatalog), []byte{sessionWireVersion},
+		f.shareInstance, preloadProtocolSessionID, u32(rootPreloadCiphertextLen),
+	)
+	preloadBlock, err := aes.NewCipher(preloadKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preloadAEAD, err := cipher.NewGCM(preloadBlock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preloadCiphertext := preloadAEAD.Seal(nil, make([]byte, 12), rootPreloadPlain, preloadAAD)
+	preloadServerFrame := slices.Concat(preloadServerHeader, preloadCiphertext)
 
 	terminalUnsigned := map[uint64]any{0: uint64(1), 1: uint64(sessionCodeSenderStopped), 2: "Sender stopped"}
 	terminalUnsignedBytes := canonical(t, terminalUnsigned)
@@ -661,6 +701,20 @@ func sessionCases(t *testing.T, f *fixture, descriptor []byte) []any {
 			"protocolSessionIdB64": b64(protocolSessionID), "sharedSecretB64": b64(shared),
 			"handshakeSecretB64": b64(handshake), "receiverToSenderKeyB64": b64(r2s), "senderToReceiverKeyB64": b64(s2r),
 			"initialLaneId": laneID, "initialLaneEpoch": uint32(0),
+		},
+		map[string]any{
+			"name":               "sender-authenticated-x25519-transcript-with-root-preload",
+			"receiverPrivateB64": b64(receiverPrivate), "receiverPublicB64": b64(receiverKey.PublicKey().Bytes()),
+			"senderPrivateB64": b64(senderPrivate), "senderPublicB64": b64(senderKey.PublicKey().Bytes()),
+			"sessionAuthKeyB64": b64(sessionAuth), "clientHelloB64": b64(clientHello),
+			"serverBodyB64": b64(preloadServerBody), "serverSignatureB64": b64(preloadServerSignature),
+			"serverHelloHeaderB64": b64(preloadServerHeader), "serverHelloFrameB64": b64(preloadServerFrame),
+			"transcriptHashB64": b64(preloadTranscriptHash), "protocolSessionIdB64": b64(preloadProtocolSessionID),
+			"handshakeSecretB64": b64(preloadHandshake), "receiverToSenderKeyB64": b64(preloadR2S),
+			"senderToReceiverKeyB64": b64(preloadS2R), "rootPreloadKeyB64": b64(preloadKey),
+			"rootPreloadAadB64": b64(preloadAAD), "rootPreloadPlaintextB64": b64(rootPreloadPlain),
+			"rootPreloadCiphertextB64": b64(preloadCiphertext),
+			"initialLaneId":            laneID, "initialLaneEpoch": uint32(0),
 		},
 		registrationVector,
 		relayCapacityRegistrationVector(f, registrationVector),

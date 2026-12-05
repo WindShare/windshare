@@ -218,10 +218,7 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 	if err := rpc.Register(); err != nil {
 		return nil, err
 	}
-	catalogClient, err := catalogflow.NewClient(catalogflow.ClientConfig{
-		ShareInstance: factory.descriptor.ShareInstance(),
-		Transport:     rpcCatalogTransport{rpc: rpc, progress: factory.catalogProgress}, Verifier: factory.verifier,
-	})
+	catalogClient, preloadedRoot, err := factory.newCatalogClient(rpc, handshake.preloadedRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +283,7 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 		}
 	}()
 	receiver := &Runtime{
-		core: wire, lifecycle: wire, descriptor: factory.descriptor, rpc: rpc,
+		core: wire, lifecycle: wire, descriptor: factory.descriptor, preloadedRoot: preloadedRoot, rpc: rpc,
 		catalog: catalogClient, revisions: revisions, assembler: assembler, laneSet: lanes, broker: broker,
 		sender: factory.sender, decoder: factory.decoder,
 		semantic: factory.semantic, resourceLease: resourceLease,
@@ -303,11 +300,39 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 	return receiver, nil
 }
 
+type preloadedRootAdmission struct {
+	page         catalog.CatalogPage
+	snapshot     catalog.DirectorySnapshot
+	encodedBytes uint64
+}
+
 type receiverHandshake struct {
-	responseTime time.Duration
-	keys         protocolsession.SessionKeys
-	lane         session.LaneIdentity
-	receive      <-chan framechannel.Frame
+	responseTime  time.Duration
+	keys          protocolsession.SessionKeys
+	lane          session.LaneIdentity
+	receive       <-chan framechannel.Frame
+	preloadedRoot *preloadedRootAdmission
+}
+
+func (factory *Factory) newCatalogClient(
+	rpc requestClient,
+	preloaded *preloadedRootAdmission,
+) (*catalogflow.Client, *catalog.CatalogPage, error) {
+	catalogClient, err := catalogflow.NewClient(catalogflow.ClientConfig{
+		ShareInstance: factory.descriptor.ShareInstance(),
+		Transport:     rpcCatalogTransport{rpc: rpc, progress: factory.catalogProgress}, Verifier: factory.verifier,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if preloaded == nil {
+		return catalogClient, nil, nil
+	}
+	if err := catalogClient.SeedDirectory(preloaded.snapshot, preloaded.encodedBytes); err != nil {
+		return nil, nil, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
+	}
+	pageCopy := preloaded.page
+	return catalogClient, &pageCopy, nil
 }
 
 func (factory *Factory) completeReceiverHandshake(
@@ -346,13 +371,69 @@ func (factory *Factory) completeReceiverHandshake(
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
 	responseTime := factory.now().Sub(started)
-	keys, err := protocolsession.DeriveReceiverSession(receiverPrivate, factory.authKey, client, server)
+	keys, rootCatalogPreload, err := protocolsession.DeriveReceiverSession(receiverPrivate, factory.authKey, client, server)
 	if err != nil {
+		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
+	}
+	preloadedRoot, err := factory.admitPreloadedRoot(ctx, rootCatalogPreload)
+	if err != nil {
+		keys.Destroy()
+		if ctx.Err() != nil {
+			return receiverHandshake{}, ctx.Err()
+		}
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
 	lane := session.LaneIdentity{ID: server.InitialLaneID(), Epoch: server.InitialLaneEpoch()}
 	return receiverHandshake{
-		keys: keys, lane: lane, receive: receive, responseTime: responseTime,
+		keys: keys, lane: lane, receive: receive, responseTime: responseTime, preloadedRoot: preloadedRoot,
+	}, nil
+}
+
+// admitPreloadedRoot verifies an optional synthetic-root page 0 delivered in
+// ServerHello against the exact same canonical catalog invariants enforced on
+// live LIST_CHILDREN responses, failing closed before session startup on any
+// mismatch or structural violation.
+func (factory *Factory) admitPreloadedRoot(
+	ctx context.Context,
+	payload []byte,
+) (*preloadedRootAdmission, error) {
+	if len(payload) == 0 {
+		return nil, nil
+	}
+	rootID := factory.descriptor.SyntheticRoot()
+	request, err := catalogflow.NewListRequest(rootID, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	verified, err := factory.verifier.Verify(ctx, factory.descriptor.ShareInstance(), request, payload)
+	if err != nil {
+		return nil, err
+	}
+	if verified.Failure != nil || verified.Page.ShareInstance().IsZero() {
+		return nil, catalogflow.ErrUnverifiedObject
+	}
+	page := verified.Page
+	if page.ShareInstance() != factory.descriptor.ShareInstance() ||
+		page.DirectoryID() != rootID ||
+		page.PageIndex() != 0 ||
+		page.PageCount() != 1 ||
+		!page.Terminal() ||
+		!page.Previous().IsZero() {
+		return nil, catalogflow.ErrObjectIdentity
+	}
+	for _, entry := range page.Entries() {
+		if entry.NodeID() == rootID.NodeID() {
+			return nil, catalogflow.ErrObjectIdentity
+		}
+	}
+	snapshot, err := catalog.NewDirectorySnapshot([]catalog.CatalogPage{page})
+	if err != nil {
+		return nil, err
+	}
+	return &preloadedRootAdmission{
+		page:         page,
+		snapshot:     snapshot,
+		encodedBytes: uint64(len(payload)),
 	}, nil
 }
 
@@ -374,6 +455,7 @@ type Runtime struct {
 	lifecycle       lifecycle
 	core            *sessioncore.Runtime
 	descriptor      catalog.ShareDescriptor
+	preloadedRoot   *catalog.CatalogPage
 	sender          *senderauth.Verifier
 	decoder         RecordDecoder
 	rpc             requestClient
@@ -405,6 +487,22 @@ func (runtime *Runtime) startReceiver() {
 }
 
 func (runtime *Runtime) Descriptor() catalog.ShareDescriptor { return runtime.descriptor }
+
+// PreloadedRootPage returns the authenticated single-page synthetic root
+// delivered in ServerHello when available.
+func (runtime *Runtime) PreloadedRootPage() (catalog.CatalogPage, bool) {
+	if runtime == nil || runtime.preloadedRoot == nil {
+		return catalog.CatalogPage{}, false
+	}
+	return *runtime.preloadedRoot, true
+}
+
+func (runtime *Runtime) preloadedRootFor(directory catalog.DirectoryID) (catalog.CatalogPage, bool) {
+	if runtime == nil || runtime.preloadedRoot == nil || directory != runtime.descriptor.SyntheticRoot() {
+		return catalog.CatalogPage{}, false
+	}
+	return *runtime.preloadedRoot, true
+}
 
 func (runtime *Runtime) Catalog() *catalogflow.Client { return runtime.catalog }
 

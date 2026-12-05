@@ -96,9 +96,12 @@ func TestTranscriptMatchesGoldenSessionVector(t *testing.T) {
 
 	receiverPrivate := newX25519Private(t, decodeB64(t, vector.ReceiverPrivateB64))
 	senderPrivate := newX25519Private(t, decodeB64(t, vector.SenderPrivateB64))
-	receiverKeys, err := DeriveReceiverSession(receiverPrivate, sessionAuthKey, parsedClient, server)
+	receiverKeys, receiverPreload, err := DeriveReceiverSession(receiverPrivate, sessionAuthKey, parsedClient, server)
 	if err != nil {
 		t.Fatalf("derive receiver session: %v", err)
+	}
+	if len(receiverPreload) != 0 {
+		t.Fatalf("unexpected preload on zero-preload vector: %d bytes", len(receiverPreload))
 	}
 	senderKeys, err := DeriveSenderSession(senderPrivate, sessionAuthKey, parsedClient, server)
 	if err != nil {
@@ -180,7 +183,7 @@ func TestServerHelloBuilderAndParserBindClientAndSigningKey(t *testing.T) {
 	if _, err := ParseServerHello(server.Encoded(), otherClient, checkedSender(t, signingKey.Public().(ed25519.PublicKey))); !errors.Is(err, ErrServerHelloMalformed) {
 		t.Fatalf("server/client transcript mismatch: got %v", err)
 	}
-	if _, err := DeriveReceiverSession(receiverPrivate, authKey, otherClient, server); !errors.Is(err, ErrHandshakeInput) {
+	if _, _, err := DeriveReceiverSession(receiverPrivate, authKey, otherClient, server); !errors.Is(err, ErrHandshakeInput) {
 		t.Fatalf("derive mismatched transcript pair: got %v", err)
 	}
 }
@@ -281,18 +284,18 @@ func TestTranscriptRejectsMalformedAndUnboundInputs(t *testing.T) {
 			return err
 		}, ErrClientHelloReplay},
 		{"invalid client derivation", func() error {
-			_, err := DeriveReceiverSession(receiverPrivate, authKey, ClientHello{}, server)
+			_, _, err := DeriveReceiverSession(receiverPrivate, authKey, ClientHello{}, server)
 			return err
 		}, ErrHandshakeInput},
 		{"short derivation auth key", func() error {
-			_, err := DeriveReceiverSession(receiverPrivate, authKey[:SessionAuthKeyBytes-1], client, server)
+			_, _, err := DeriveReceiverSession(receiverPrivate, authKey[:SessionAuthKeyBytes-1], client, server)
 			return err
 		}, ErrKeyLength},
 		{"nil derivation private key", func() error {
-			_, err := DeriveReceiverSession(nil, authKey, client, server)
+			_, _, err := DeriveReceiverSession(nil, authKey, client, server)
 			return err
 		}, ErrHandshakeInput},
-		{"unbound private", func() error { _, err := DeriveReceiverSession(senderPrivate, authKey, client, server); return err }, ErrKeyAgreement},
+		{"unbound private", func() error { _, _, err := DeriveReceiverSession(senderPrivate, authKey, client, server); return err }, ErrKeyAgreement},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
