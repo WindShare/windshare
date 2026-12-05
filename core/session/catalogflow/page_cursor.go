@@ -244,9 +244,10 @@ func stopPipeline(pipe *pagePipeline) {
 // Close cancels any active fetch or pipeline without waiting for transport
 // workers to unwind, matching direct Next cancellation and Client.Stop. Close
 // has no context so path recovery and caller aborts cannot hang on a slow
-// transport; cursor pipelines never reserve Client.inflightBytes, primary
-// fetches bypass speculative slots in pageSlots, and Client.Close joins all
-// remaining workers via c.loads.Wait.
+// transport; cursor pipelines never reserve Client.inflightBytes, pipeline
+// workers remain bounded by pageSlots (while directory-admitted direct fetches
+// stay responsive without waiting on draining pipelines), and Client.Close
+// joins all remaining workers via c.loads.Wait.
 func (cursor *pageCursor) Close() error {
 	cursor.mu.Lock()
 	if cursor.closed {
@@ -316,7 +317,7 @@ func (c *Client) beginCursorFetch(cursor *pageCursor, cancel context.CancelFunc)
 		return ErrClientBudget
 	}
 	c.activeCursorFetches++
-	c.pageSlots.acquirePrimary()
+	c.pageSlots.acquireDirect()
 	c.cursorFetchCancels[cursor] = cancel
 	c.loads.Add(1)
 	return nil

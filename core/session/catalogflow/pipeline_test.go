@@ -767,15 +767,27 @@ func TestPageSlotPoolTwoTierAdmissionAndShutdown(t *testing.T) {
 		t.Fatal("4th speculative slot admitted past speculativeCap=3")
 	}
 
-	// Primary fetches bypass speculative throttling to guarantee liveness and
-	// pause further speculative lookahead until active drops below 3.
-	pool.acquirePrimary()
-	pool.acquirePrimary()
+	// Bounded pipeline primary admission uses the remaining reserved slot up to
+	// limit, then rejects further pipeline primary fetches so callers wait.
+	if !pool.tryAcquirePrimary() {
+		t.Fatal("4th pipeline primary slot denied below limit=4")
+	}
+	if pool.tryAcquirePrimary() {
+		t.Fatal("5th pipeline primary slot admitted past limit=4")
+	}
+
+	// Directory-admitted direct/page-0 fetches stay responsive without blocking
+	// behind pipeline workers and keep pipeline admissions paused until active
+	// drops back below their thresholds.
+	pool.acquireDirect()
 	if got := pool.activeCount(); got != 5 {
-		t.Fatalf("activeCount after 3 speculative + 2 primary = %d, want 5", got)
+		t.Fatalf("activeCount after 3 speculative + 1 primary + 1 direct = %d, want 5", got)
 	}
 	if pool.tryAcquireSpeculative() {
 		t.Fatal("speculative slot admitted while activeCount exceeds speculativeCap")
+	}
+	if pool.tryAcquirePrimary() {
+		t.Fatal("primary slot admitted while activeCount exceeds limit")
 	}
 
 	wakeBefore := pool.wakeChan()
@@ -788,27 +800,50 @@ func TestPageSlotPoolTwoTierAdmissionAndShutdown(t *testing.T) {
 	if pool.tryAcquireSpeculative() {
 		t.Fatal("speculative slot admitted at activeCount=4")
 	}
+	if pool.tryAcquirePrimary() {
+		t.Fatal("primary slot admitted at activeCount=4")
+	}
 
 	pool.release()
 	pool.release()
 	if got := pool.activeCount(); got != 2 {
 		t.Fatalf("activeCount after 3 releases = %d, want 2", got)
 	}
+	// While a primary waiter is queued, speculative lookahead must yield even
+	// though activeCount is below speculativeCap.
+	pool.beginPrimaryWait()
+	if pool.tryAcquireSpeculative() {
+		t.Fatal("speculative slot admitted while a primary waiter is queued")
+	}
+	if !pool.tryAcquirePrimary() {
+		t.Fatal("primary slot denied while activeCount=2 < limit=4")
+	}
+	pool.release()
+	wakeAfterPrimary := pool.wakeChan()
+	pool.endPrimaryWait()
+	select {
+	case <-wakeAfterPrimary:
+	default:
+		t.Fatal("endPrimaryWait did not wake speculative waiters when active < speculativeCap")
+	}
 	if !pool.tryAcquireSpeculative() {
-		t.Fatal("speculative slot not resumed once activeCount dropped below speculativeCap")
+		t.Fatal("speculative slot not resumed once primary waiters cleared")
 	}
 
 	pool.close()
 	pool.close()
-	if got := pool.activeCount(); got != 0 {
-		t.Fatalf("activeCount after close = %d, want 0", got)
+	if got := pool.activeCount(); got != 0 || pool.primaryWaiterCount() != 0 {
+		t.Fatalf("state after close = active:%d primaryWaiters:%d, want 0/0", got, pool.primaryWaiterCount())
 	}
 	if pool.tryAcquireSpeculative() {
 		t.Fatal("closed pool admitted speculative slot")
 	}
-	pool.acquirePrimary()
+	if pool.tryAcquirePrimary() {
+		t.Fatal("closed pool admitted primary slot")
+	}
+	pool.acquireDirect()
 	if got := pool.activeCount(); got != 0 {
-		t.Fatalf("closed pool admitted primary slot: active=%d", got)
+		t.Fatalf("closed pool admitted direct slot: active=%d", got)
 	}
 	select {
 	case <-pool.wakeChan():

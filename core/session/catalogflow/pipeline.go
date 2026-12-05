@@ -26,26 +26,41 @@ func speculativePageLimit(maxConcurrent int) int {
 	return maxConcurrent - 1
 }
 
-// pageSlotPool is the shared two-tier page-fetch concurrency pool for one
-// Client, decoupled from directory-level admission (inflight + activeCursorFetches).
+// pageSlotPool is the shared page-fetch concurrency pool for one Client,
+// decoupled from directory-level admission (inflight + activeCursorFetches).
 //
-// Primary fetches (page 0, or the head page of an actively awaited pipeline
-// with zero in-flight workers) are admitted unconditionally so concurrent
-// directories never deadlock or stall behind an extra RTT waiting for
-// speculative lookahead. Any transient burst above limit immediately pauses
-// further speculative lookahead until active fetches drop below speculativeLimit.
+// Three admission paths separate directory-gated direct fetches from pipeline
+// work without failing concurrent pipelines with ErrClientBudget:
+//   - acquireDirect: used only by direct/page-0 fetches already capped at
+//     <= MaxConcurrentLoads by inflight + activeCursorFetches, so interactive
+//     browsing never blocks behind busy or draining pipeline workers while
+//     still counting toward active so pipelines immediately back off.
+//   - tryAcquirePrimary: caps actively awaited pipeline head pages at limit
+//     (MaxConcurrentLoads); when full, take() waits on wake/ctx instead of
+//     spawning unbounded FetchPage calls.
+//   - tryAcquireSpeculative: caps lookahead at speculativeLimit (reserving one
+//     slot whenever limit > 2) and yields whenever any primary pipeline head
+//     is waiting so speculative refills never starve waiting directories even
+//     at limit == 2.
+//
 // Lock order: p.mu -> c.mu -> pageSlotPool.mu (leaf lock, never reverse).
 type pageSlotPool struct {
+	limit            int
 	speculativeLimit int
 
-	mu     sync.Mutex
-	active int
-	wake   chan struct{}
-	closed bool
+	mu             sync.Mutex
+	active         int
+	primaryWaiters int
+	wake           chan struct{}
+	closed         bool
 }
 
 func newPageSlotPool(limit int) *pageSlotPool {
+	if limit < 1 {
+		limit = 1
+	}
 	return &pageSlotPool{
+		limit:            limit,
 		speculativeLimit: speculativePageLimit(limit),
 		wake:             make(chan struct{}),
 	}
@@ -55,7 +70,7 @@ func (p *pageSlotPool) speculativeCap() int {
 	return p.speculativeLimit
 }
 
-func (p *pageSlotPool) acquirePrimary() {
+func (p *pageSlotPool) acquireDirect() {
 	p.mu.Lock()
 	if !p.closed {
 		p.active++
@@ -63,14 +78,43 @@ func (p *pageSlotPool) acquirePrimary() {
 	p.mu.Unlock()
 }
 
-func (p *pageSlotPool) tryAcquireSpeculative() bool {
+func (p *pageSlotPool) tryAcquirePrimary() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || p.active >= p.speculativeLimit {
+	if p.closed || p.active >= p.limit {
 		return false
 	}
 	p.active++
 	return true
+}
+
+func (p *pageSlotPool) tryAcquireSpeculative() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.primaryWaiters > 0 || p.active >= p.speculativeLimit {
+		return false
+	}
+	p.active++
+	return true
+}
+
+func (p *pageSlotPool) beginPrimaryWait() {
+	p.mu.Lock()
+	if !p.closed {
+		p.primaryWaiters++
+	}
+	p.mu.Unlock()
+}
+
+func (p *pageSlotPool) endPrimaryWait() {
+	p.mu.Lock()
+	if !p.closed && p.primaryWaiters > 0 {
+		p.primaryWaiters--
+		if p.primaryWaiters == 0 && p.active < p.speculativeLimit {
+			p.wakeLocked()
+		}
+	}
+	p.mu.Unlock()
 }
 
 func (p *pageSlotPool) release() {
@@ -102,6 +146,7 @@ func (p *pageSlotPool) close() {
 	if !p.closed {
 		p.closed = true
 		p.active = 0
+		p.primaryWaiters = 0
 		if p.wake != nil {
 			close(p.wake)
 		}
@@ -112,6 +157,13 @@ func (p *pageSlotPool) close() {
 func (p *pageSlotPool) activeCount() int {
 	p.mu.Lock()
 	n := p.active
+	p.mu.Unlock()
+	return n
+}
+
+func (p *pageSlotPool) primaryWaiterCount() int {
+	p.mu.Lock()
+	n := p.primaryWaiters
 	p.mu.Unlock()
 	return n
 }
@@ -241,7 +293,22 @@ func (p *pagePipeline) tryPopReady(ctx context.Context) (VerifiedObject, bool, e
 	return VerifiedObject{}, false, nil
 }
 
+type pumpWait uint8
+
+const (
+	pumpIdle pumpWait = iota
+	pumpWaitSpeculative
+	pumpWaitPrimary
+)
+
 func (p *pagePipeline) take(ctx context.Context) (VerifiedObject, error) {
+	waitingPrimary := false
+	defer func() {
+		if waitingPrimary {
+			p.client.pageSlots.endPrimaryWait()
+		}
+	}()
+
 	for {
 		// Deliver an already-ready page (or failure) before pumping so a failed
 		// head page never dispatches doomed speculative fetches.
@@ -250,13 +317,22 @@ func (p *pagePipeline) take(ctx context.Context) (VerifiedObject, error) {
 		}
 
 		wake := p.client.pageSlots.wakeChan()
-		wantSlot := p.pump(true)
+		waitKind := p.pump(true)
+		if waitKind == pumpWaitPrimary {
+			if !waitingPrimary {
+				p.client.pageSlots.beginPrimaryWait()
+				waitingPrimary = true
+			}
+		} else if waitingPrimary {
+			p.client.pageSlots.endPrimaryWait()
+			waitingPrimary = false
+		}
 
 		if verified, done, err := p.tryPopReady(ctx); done {
 			return verified, err
 		}
 
-		if !wantSlot {
+		if waitKind == pumpIdle {
 			wake = nil
 		}
 		select {
@@ -277,19 +353,20 @@ func (p *pagePipeline) take(ctx context.Context) (VerifiedObject, error) {
 
 // pump launches workers up to the bounded sliding window. When demandHead is
 // true (an active consumer is blocked in take), the head page with zero
-// in-flight fetches is admitted as primary so concurrent directories cannot
-// starve each other. Opportunistic refills pass demandHead=false so idle
-// cursors stay strictly within the shared speculative pool.
-func (p *pagePipeline) pump(demandHead bool) bool {
+// in-flight fetches competes for a bounded primary slot (up to MaxConcurrentLoads)
+// and waits via wake if full instead of bursting unboundedly. Opportunistic
+// refills pass demandHead=false so idle cursors stay strictly within the
+// shared speculative pool.
+func (p *pagePipeline) pump(demandHead bool) pumpWait {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.stopped || p.ctx.Err() != nil {
-		return false
+		return pumpIdle
 	}
 	for p.nextDispatch <= p.maxPageIndex && int(p.nextDispatch-p.nextDeliver) < p.window {
 		idx := p.nextDispatch
 		if p.hasFailure && idx > p.firstFailurePage {
-			return false
+			return pumpIdle
 		}
 		isHead := demandHead && idx == p.nextDeliver && p.dirInFlight == 0
 		transport, verifier, admitted, err := p.client.admitPipelineWorker(isHead)
@@ -297,17 +374,20 @@ func (p *pagePipeline) pump(demandHead bool) bool {
 			if p.nextDispatch == p.nextDeliver {
 				p.pumpErr = err
 			}
-			return false
+			return pumpIdle
 		}
 		if !admitted {
-			return true
+			if isHead {
+				return pumpWaitPrimary
+			}
+			return pumpWaitSpeculative
 		}
 		p.nextDispatch++
 		p.dirInFlight++
 		p.wg.Add(1)
 		go p.runWorker(idx, transport, verifier)
 	}
-	return false
+	return pumpIdle
 }
 
 func (p *pagePipeline) runWorker(index uint32, transport PageTransport, verifier ObjectVerifier) {
@@ -419,7 +499,9 @@ func (c *Client) admitPipelineWorker(isHead bool) (PageTransport, ObjectVerifier
 		return nil, nil, false, ErrClientClosed
 	}
 	if isHead {
-		c.pageSlots.acquirePrimary()
+		if !c.pageSlots.tryAcquirePrimary() {
+			return nil, nil, false, nil
+		}
 	} else if !c.pageSlots.tryAcquireSpeculative() {
 		return nil, nil, false, nil
 	}

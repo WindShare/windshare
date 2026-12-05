@@ -34,13 +34,16 @@ type ClientConfig struct {
 	MaxObjectBytes       uint32
 	MaxCacheBytes        uint64
 	MaxDirectories       int
-	// MaxConcurrentLoads bounds concurrent directory loads (LoadDirectory,
-	// AcquireDirectory, and direct cursor fetches) and sets the page-pipeline
-	// window budget (speculativeLimit = MaxConcurrentLoads - 1 when > 2).
-	// Primary page fetches (page 0 and actively awaited pipeline head pages)
-	// bypass speculative throttling for liveness and single-RTT interactivity,
-	// so transient in-flight FetchPage calls may briefly exceed this value
-	// under concurrent multi-directory loads while speculative lookahead pauses.
+	// MaxConcurrentLoads sets two related concurrency ceilings aligned with the
+	// sender's per-session scan/catalog worker budget:
+	//   1. Directory-level fail-fast admission for LoadDirectory, AcquireDirectory,
+	//      and direct cursor fetches (PageReadOnDemand and PageReadContinuous page 0).
+	//   2. Pipeline page-fetch concurrency in pageSlotPool (up to MaxConcurrentLoads
+	//      workers, with speculative lookahead capped at MaxConcurrentLoads - 1 when > 2).
+	//      Awaited pipeline head pages wait for a slot (honoring context cancellation)
+	//      rather than failing with ErrClientBudget or spawning unbounded fetches,
+	//      while directory-admitted direct/page-0 fetches count toward the pool
+	//      without blocking behind pipeline workers.
 	MaxConcurrentLoads      int
 	MaxLeaseClaims          int
 	MaxDirectoryLeaseClaims int
@@ -557,7 +560,7 @@ func (c *Client) fetchVerifiedPageForLoad(
 	request ListRequest,
 	bytesUsed *uint64,
 ) (VerifiedObject, error) {
-	c.pageSlots.acquirePrimary()
+	c.pageSlots.acquireDirect()
 	defer c.pageSlots.release()
 
 	objectBytes, fetchErr := c.transport.FetchPage(ctx, request)
