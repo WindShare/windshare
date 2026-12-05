@@ -889,3 +889,115 @@ func TestPageSlotPoolTwoTierAdmissionAndShutdown(t *testing.T) {
 		t.Fatal("closed pool wakeChan must remain closed")
 	}
 }
+
+func TestTwoPageDirectorySkipsLoadPipelineButKeepsCursorLookahead(t *testing.T) {
+	instance := shareInstance(t, 200)
+	directory := directoryID(t, 201)
+	want := twoPageSnapshot(t, instance, directory, 202, "alpha.txt", "beta.txt")
+	pages := want.Pages()
+	codec := newMemoryObjectCodec()
+
+	t.Run("LoadDirectory fetches page 1 serially without allocating a pipeline", func(t *testing.T) {
+		var client *Client
+		var page1Pipelines int
+		var page1ActiveSlots int
+		var page1Observed atomic.Bool
+
+		var err error
+		client, err = NewClient(ClientConfig{
+			ShareInstance:      instance,
+			MaxConcurrentLoads: 4,
+			Transport: PageTransportFunc(func(ctx context.Context, request ListRequest) ([]byte, error) {
+				if request.PageIndex() == 1 {
+					client.mu.Lock()
+					page1Pipelines = len(client.pipelineCancels)
+					client.mu.Unlock()
+					page1ActiveSlots = client.pageSlots.activeCount()
+					page1Observed.Store(true)
+				}
+				return codec.LoadPagePayload(ctx, pages[request.PageIndex()])
+			}),
+			Verifier: codec,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+
+		got, err := client.LoadDirectory(context.Background(), directory)
+		if err != nil {
+			t.Fatalf("LoadDirectory failed: %v", err)
+		}
+		if !got.Equal(want) {
+			t.Fatalf("loaded snapshot mismatch: got %d pages/%d entries, want %d/%d",
+				len(got.Pages()), got.EntryCount(), len(want.Pages()), want.EntryCount())
+		}
+		if !page1Observed.Load() {
+			t.Fatal("page 1 fetch was not observed")
+		}
+		if page1Pipelines != 0 {
+			t.Fatalf("active load pipelines during 2-page fetch = %d, want 0", page1Pipelines)
+		}
+		if page1ActiveSlots != 1 {
+			t.Fatalf("active page slots during 2-page fetch = %d, want 1", page1ActiveSlots)
+		}
+		client.mu.Lock()
+		remainingInflight := client.inflightBytes
+		client.mu.Unlock()
+		if remainingInflight != 0 || client.pageSlots.activeCount() != 0 {
+			t.Fatalf("residual accounting inflightBytes=%d activeSlots=%d",
+				remainingInflight, client.pageSlots.activeCount())
+		}
+	})
+
+	t.Run("OpenDirectoryPagesWithPipeline still pipelines page 1 while caller processes page 0", func(t *testing.T) {
+		page1Started := make(chan struct{})
+		releasePage1 := make(chan struct{})
+
+		client, err := NewClient(ClientConfig{
+			ShareInstance:      instance,
+			MaxConcurrentLoads: 4,
+			Transport: PageTransportFunc(func(ctx context.Context, request ListRequest) ([]byte, error) {
+				if request.PageIndex() == 1 {
+					close(page1Started)
+					select {
+					case <-releasePage1:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return codec.LoadPagePayload(ctx, pages[request.PageIndex()])
+			}),
+			Verifier: codec,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+
+		cursor, err := client.OpenDirectoryPagesWithPipeline(context.Background(), directory, PagePipeliningFull())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cursor.Close()
+
+		page0, ok, err := cursor.Next(context.Background())
+		if err != nil || !ok || page0.PageIndex() != 0 || page0.PageCount() != 2 {
+			t.Fatalf("page 0 = (%+v, %v, %v)", page0, ok, err)
+		}
+		select {
+		case <-page1Started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("2-page cursor did not overlap page 1 fetch with caller processing of page 0")
+		}
+		close(releasePage1)
+
+		page1, ok, err := cursor.Next(context.Background())
+		if err != nil || !ok || page1.PageIndex() != 1 || !page1.Terminal() {
+			t.Fatalf("page 1 = (%+v, %v, %v)", page1, ok, err)
+		}
+		if _, ok, err := cursor.Next(context.Background()); err != nil || ok {
+			t.Fatalf("post-terminal Next = (%v, %v)", ok, err)
+		}
+	})
+}

@@ -483,7 +483,9 @@ func (c *Client) fetchGeneration(ctx context.Context, directory catalog.Director
 	if page0.PageCount() > c.maxPages {
 		return catalog.DirectorySnapshot{}, bytesUsed, ErrClientBudget
 	}
-	if c.maxConcurrent <= 1 {
+	// Page 0 is already accepted; <= 2 total pages leaves at most one remaining
+	// page with no concurrent overlap, so avoid allocating a pagePipeline.
+	if c.maxConcurrent <= 1 || page0.PageCount() <= 2 {
 		return c.fetchRemainingSerial(ctx, assembler, bytesUsed)
 	}
 	return c.fetchRemainingPipelined(ctx, assembler, directory, page0, bytesUsed)
