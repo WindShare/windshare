@@ -45,7 +45,7 @@ func TestReceiveBrowseAtomicCommitAndFailedTargetRetry(t *testing.T) {
 		t.Fatalf("receive_open failed: %+v", res.Error)
 	}
 	rootSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Entries) == 2
+		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 2
 	})
 
 	// Fail the subdirectory fetch: committed breadcrumbs, directory, pageIndex, and entries MUST stay at parent.
@@ -65,7 +65,7 @@ func TestReceiveBrowseAtomicCommitAndFailedTargetRetry(t *testing.T) {
 		t.Fatalf("browse command rejected: %+v", res.Error)
 	}
 	errSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return s.ReceiveSession != nil && !s.ReceiveSession.LoadingPage && s.ReceiveSession.PageError != nil
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && s.ReceiveSession.PageError != nil
 	})
 	if len(errSnap.ReceiveSession.Breadcrumbs) != 1 || errSnap.ReceiveSession.CurrentDirectory != encodeIdentity(rootID[:]) {
 		t.Fatalf("failed browse mutated committed location: crumbs=%+v current=%q", errSnap.ReceiveSession.Breadcrumbs, errSnap.ReceiveSession.CurrentDirectory)
@@ -90,7 +90,7 @@ func TestReceiveBrowseAtomicCommitAndFailedTargetRetry(t *testing.T) {
 		t.Fatalf("retry browse rejected: %+v", res.Error)
 	}
 	docsSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return s.ReceiveSession != nil && !s.ReceiveSession.LoadingPage && s.ReceiveSession.PageError == nil && len(s.ReceiveSession.Breadcrumbs) == 2
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && s.ReceiveSession.PageError == nil && len(s.ReceiveSession.Breadcrumbs) == 2
 	})
 	if docsSnap.ReceiveSession.CurrentDirectory != encodeIdentity(docsID[:]) {
 		t.Fatalf("retry did not enter docs directory: %+v", docsSnap.ReceiveSession)
@@ -132,7 +132,7 @@ func TestReceiveSingleFolderAutoEnterPreservesCanonicalPathsAndAvoidsSingleFileM
 		t.Fatalf("receive_open failed: %+v", res.Error)
 	}
 	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Entries) == 1
+		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 1
 	})
 	view := snap.ReceiveSession
 	if view.SingleFile != nil {
@@ -203,5 +203,103 @@ func TestBuildReceiveSelectionNodesMode(t *testing.T) {
 		ExcludeDirectoryIDs: []string{encodeIdentity(dirA[:])},
 	}); err == nil {
 		t.Fatalf("expected error for duplicate node ID in nodes selection")
+	}
+}
+
+func TestReceiveBrowseLoadingScopesScanProgressToActiveTarget(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	var rootID, docsID, bgID catalog.DirectoryID
+	var rootFileID, docFileID catalog.FileID
+	rootID[0] = 0x60
+	docsID[0] = 0x61
+	bgID[0] = 0x62
+	rootFileID[0] = 0x70
+	docFileID[0] = 0x71
+
+	docsDirEntry, _ := catalog.NewDirectoryEntry(docsID, "docs", catalog.ModifiedTime{})
+	rootFileEntry, _ := catalog.NewFileEntry(rootFileID, "notes.txt", 64, catalog.ModifiedTime{})
+	docFileEntry, _ := catalog.NewFileEntry(docFileID, "guide.md", 256, catalog.ModifiedTime{})
+
+	docsGate := make(chan struct{})
+	fakeSession := newFakeReceiveSession(map[catalog.DirectoryID]engine.ReceiveDirectoryPage{
+		rootID: {DirectoryID: rootID, Entries: []catalog.Entry{docsDirEntry, rootFileEntry}},
+		docsID: {DirectoryID: docsID, Entries: []catalog.Entry{docFileEntry}},
+	})
+	fakeSession.pageGate = map[catalog.DirectoryID]chan struct{}{docsID: docsGate}
+	fakeSession.pageStarted = make(chan catalog.DirectoryID, 4)
+
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { fakeSession.Close(); return nil },
+		openReceiveSession: func(_ context.Context, _ engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
+			fakeSession.markConnected(rootID)
+			return fakeSession, nil
+		},
+		log: func(string, any) {},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{ID: "1", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
+		t.Fatalf("receive_open failed: %+v", res.Error)
+	}
+	rootSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 2
+	})
+
+	// Idle session must ignore stale/background scan progress and never expose BrowseLoading.
+	// Pair with ContentPath change so we deterministically wait for observeReceiveSession to apply it.
+	fakeSession.mu.Lock()
+	fakeSession.state.ContentPath = engine.ContentPathDirect
+	fakeSession.state.ScanProgress = &engine.ReceiveCatalogScanProgress{
+		DirectoryID:       bgID,
+		DiscoveredEntries: 1,
+	}
+	fakeSession.signalLocked()
+	fakeSession.mu.Unlock()
+	idleSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.ContentPath == "direct"
+	})
+	if idleSnap.ReceiveSession.BrowseLoading != nil {
+		t.Fatalf("idle session exposed BrowseLoading from unrelated scan progress: %+v", idleSnap.ReceiveSession.BrowseLoading)
+	}
+
+	// Start browsing docs; unrelated directory scan progress must not populate DiscoveredEntries.
+	if res := app.execute(Request{
+		ID:      "2",
+		Command: "receive_browse",
+		Receive: &ReceiveInput{
+			SessionID:   rootSnap.ReceiveSession.SessionID,
+			DirectoryID: encodeIdentity(docsID[:]),
+			Name:        "docs",
+		},
+	}); res.Error != nil {
+		t.Fatalf("receive_browse failed: %+v", res.Error)
+	}
+	loadingSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading != nil && s.ReceiveSession.BrowseLoading.DirectoryName == "docs"
+	})
+	if loadingSnap.ReceiveSession.BrowseLoading.DiscoveredEntries != nil {
+		t.Fatalf("unrelated prior scan progress bled into new browse: %+v", loadingSnap.ReceiveSession.BrowseLoading)
+	}
+
+	// Matching directory scan progress updates BrowseLoading.DiscoveredEntries.
+	fakeSession.emitScanProgress(docsID, 256)
+	progressSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading != nil &&
+			s.ReceiveSession.BrowseLoading.DiscoveredEntries != nil &&
+			*s.ReceiveSession.BrowseLoading.DiscoveredEntries == 256
+	})
+	if progressSnap.ReceiveSession.BrowseLoading.DirectoryName != "docs" {
+		t.Fatalf("unexpected loading directory name: %+v", progressSnap.ReceiveSession.BrowseLoading)
+	}
+
+	// Unblock docs fetch and verify BrowseLoading clears completely on commit.
+	close(docsGate)
+	doneSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Breadcrumbs) == 2
+	})
+	if doneSnap.ReceiveSession.BrowseLoading != nil {
+		t.Fatalf("expected BrowseLoading cleared after commit, got %+v", doneSnap.ReceiveSession.BrowseLoading)
 	}
 }

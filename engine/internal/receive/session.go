@@ -105,6 +105,7 @@ type Session struct {
 	shareInstance    catalog.ShareInstance
 	syntheticRoot    catalog.DirectoryID
 	contentPath      ContentPath
+	activeBrowses    map[catalog.DirectoryID]int
 	scanProgress     *CatalogScanProgress
 	lastScanNotify   time.Time
 	shareStopped     bool
@@ -149,6 +150,7 @@ func NewSession(request SessionRequest, deps Dependencies) (*Session, error) {
 		state:            SessionConnecting,
 		contentReady:     make(chan struct{}),
 		attachedTrackers: make(map[*ContentLease]*Tracker),
+		activeBrowses:    make(map[catalog.DirectoryID]int),
 		browseCache:      make(map[catalog.DirectoryID]*browseCacheEntry),
 	}, nil
 }
@@ -543,6 +545,7 @@ func (s *Session) setContentPath(path ContentPath) {
 
 func (s *Session) finishState(ctxErr, err error, stopped bool) {
 	s.mu.Lock()
+	clear(s.activeBrowses)
 	s.scanProgress = nil
 	s.signalReadyLocked()
 	switch {

@@ -10,7 +10,7 @@ use gpui::{Context, Focusable, PromptButton, PromptLevel, Window};
 use std::path::Path;
 use windshare_host::{
     Model, ReceiveBrowseInput, ReceiveDownloadInput, ReceiveOpenInput, ReceivePreviewMode,
-    ReceiveSelection, ReceiveSessionState, ReceiveTransferKind,
+    ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransferKind,
 };
 use windshare_ui::Icon;
 
@@ -133,6 +133,7 @@ impl Desktop {
         let session_changed = self
             .receive_ui
             .sync_session(curr_session.map(|s| s.session_id.as_str()));
+        self.sync_browse_loading_indicator(curr_session, cx);
         self.receive_ui
             .prune_pending_entry_downloads(current.revision);
         self.receive_ui.undismiss_active_dock_transfers(current);
@@ -551,6 +552,34 @@ impl Desktop {
         }
     }
 
+    fn sync_browse_loading_indicator(
+        &mut self,
+        session: Option<&ReceiveSession>,
+        cx: &Context<Self>,
+    ) {
+        let Some(session) = session.filter(|s| s.is_loading_page()) else {
+            self.receive_ui.set_browse_loading_visible(false);
+            return;
+        };
+        if session.entries.is_empty() {
+            self.receive_ui.set_browse_loading_visible(true);
+            return;
+        }
+        if self.receive_ui.browse_loading_visible() || self.receive_ui.has_browse_loading_timer() {
+            return;
+        }
+        let timer = cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(super::state::BROWSE_LOADING_REVEAL_DELAY)
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                this.receive_ui.set_browse_loading_visible(true);
+                cx.notify();
+            });
+        });
+        self.receive_ui.set_browse_loading_timer(timer);
+    }
+
     pub(crate) fn handle_receive_explorer_key(
         &mut self,
         key: &gpui::Keystroke,
@@ -567,7 +596,7 @@ impl Desktop {
         let state = session.state;
         let can_browse = session.can_browse();
         let can_select = session.can_download();
-        let loading = session.loading_page;
+        let loading = session.is_loading_page();
         let breadcrumbs_len = session.breadcrumbs.len();
         let page_index = session.page_index;
         let entries = session.entries.clone();

@@ -67,6 +67,14 @@ pub struct ReceiveEntry {
     pub modified_at_ms: Option<i64>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct BrowseLoading {
+    #[serde(default)]
+    pub directory_name: String,
+    #[serde(default)]
+    pub discovered_entries: Option<u64>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveSession {
     pub session_id: String,
@@ -90,13 +98,9 @@ pub struct ReceiveSession {
     #[serde(default)]
     pub has_more: bool,
     #[serde(default)]
-    pub loading_page: bool,
-    #[serde(default)]
     pub root_loaded: bool,
     #[serde(default)]
-    pub loading_directory_name: String,
-    #[serde(default)]
-    pub scan_discovered_entries: Option<u64>,
+    pub browse_loading: Option<BrowseLoading>,
     #[serde(default)]
     pub omitted_count: u64,
     #[serde(default)]
@@ -110,8 +114,12 @@ pub struct ReceiveSession {
 }
 
 impl ReceiveSession {
+    pub const fn is_loading_page(&self) -> bool {
+        self.browse_loading.is_some()
+    }
+
     pub const fn is_busy(&self) -> bool {
-        self.loading_page
+        self.is_loading_page()
             || matches!(
                 self.state,
                 ReceiveSessionState::Connecting | ReceiveSessionState::Reconnecting

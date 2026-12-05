@@ -4,10 +4,11 @@ pub use super::transfer_binding::{
     reconcile_inline_single_file_op, transfer_to_entry_badge,
 };
 use crate::localization::{Language, Text};
-use gpui::{App, AppContext, Context, Entity, FocusHandle, Window};
+use gpui::{App, AppContext, Context, Entity, FocusHandle, Task, Window};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
+    time::Duration,
 };
 use windshare_host::{
     Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveSession,
@@ -24,6 +25,8 @@ pub const MAX_SELECTION_RULE_OVERRIDES: usize = 4_096;
 pub const LONG_NAME_TOOLTIP_COLUMNS: usize = 20;
 /// Latin-column display width threshold above which truncated headings/dialog titles show a tooltip.
 pub const LONG_TITLE_TOOLTIP_COLUMNS: usize = 24;
+/// Grace delay before revealing in-place browse loading chrome so fast LAN transitions never flash.
+pub const BROWSE_LOADING_REVEAL_DELAY: Duration = Duration::from_millis(220);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntrySelectionState {
@@ -388,6 +391,8 @@ pub struct ReceiveUiState {
     pub active_preview: Option<ActiveReceivePreview>,
     preview_generation: u64,
     auto_preview_attempted: Option<(String, String)>,
+    browse_loading_visible: bool,
+    browse_loading_timer: Option<Task<()>>,
 }
 
 impl ReceiveUiState {
@@ -411,7 +416,26 @@ impl ReceiveUiState {
             active_preview: None,
             preview_generation: 0,
             auto_preview_attempted: None,
+            browse_loading_visible: false,
+            browse_loading_timer: None,
         }
+    }
+
+    pub const fn browse_loading_visible(&self) -> bool {
+        self.browse_loading_visible
+    }
+
+    pub fn set_browse_loading_visible(&mut self, visible: bool) {
+        self.browse_loading_visible = visible;
+        self.browse_loading_timer = None;
+    }
+
+    pub const fn has_browse_loading_timer(&self) -> bool {
+        self.browse_loading_timer.is_some()
+    }
+
+    pub fn set_browse_loading_timer(&mut self, timer: Task<()>) {
+        self.browse_loading_timer = Some(timer);
     }
 
     pub fn set_pending_resume(&mut self, target: PendingResumeTarget) {
@@ -500,6 +524,8 @@ impl ReceiveUiState {
             self.dismissed_dock_ops.clear();
             self.inline_transfer_op = None;
             self.auto_preview_attempted = None;
+            self.browse_loading_visible = false;
+            self.browse_loading_timer = None;
             return true;
         }
         false

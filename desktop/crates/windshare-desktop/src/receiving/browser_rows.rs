@@ -54,11 +54,7 @@ impl Desktop {
         let locale = language(cx);
         let session = scope.session;
         if session.entries.is_empty() {
-            if session.loading_page {
-                let label = session.scan_discovered_entries.map_or_else(
-                    || locale.loading_named_folder(&session.loading_directory_name),
-                    |count| locale.scanning_entries(count),
-                );
+            if let Some(loading) = session.browse_loading.as_ref() {
                 return column()
                     .flex_1()
                     .min_h_0()
@@ -67,7 +63,7 @@ impl Desktop {
                     .gap(px(12.))
                     .py(px(40.))
                     .child(theme.icon_tile(Icon::Folder, Tone::Neutral, 48.))
-                    .child(theme.caption(label))
+                    .child(theme.caption(locale.browse_loading_label(loading)))
                     .child(
                         div().w(px(180.)).child(
                             theme.indeterminate_progress(Tone::Lavender, cx.reduce_motion()),
@@ -125,7 +121,7 @@ impl Desktop {
                 .px(px(10.))
                 .py(px(8.))
                 .gap(px(2.))
-                .when(session.loading_page, |el| el.opacity(0.6))
+                .when(scope.inline_loading.is_some(), |el| el.opacity(0.6))
                 .children(
                     session.entries.iter().enumerate().map(|(index, entry)| {
                         self.explorer_entry_row(theme, scope, index, entry, cx)
@@ -210,7 +206,7 @@ impl Desktop {
             .min_w_0()
             .gap(px(12.))
             .py(px(2.))
-            .when(is_dir && can_browse && !session.loading_page, |el| {
+            .when(is_dir && can_browse && !session.is_loading_page(), |el| {
                 el.cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.browse_native_directory(

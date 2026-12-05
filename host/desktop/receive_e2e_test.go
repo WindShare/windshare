@@ -332,7 +332,7 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 
 	innerSnap := readUntil(func(s Snapshot) bool {
 		return s.ReceiveSession != nil && s.ReceiveSession.State == ReceiveSessionConnected &&
-			s.ReceiveSession.RootLoaded && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Entries) == 2
+			s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 2
 	})
 	if len(innerSnap.ReceiveSession.Breadcrumbs) != 1 || innerSnap.ReceiveSession.Breadcrumbs[0].Name != "bundle" {
 		t.Fatalf("expected auto-entered single-folder breadcrumb 'bundle', got %+v", innerSnap.ReceiveSession.Breadcrumbs)
@@ -367,7 +367,7 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 		t.Fatal(writeErr)
 	}
 	docsSnap := readUntil(func(s Snapshot) bool {
-		return s.ReceiveSession != nil && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Breadcrumbs) == 2 && len(s.ReceiveSession.Entries) == 1
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Breadcrumbs) == 2 && len(s.ReceiveSession.Entries) == 1
 	})
 	guideEntry := docsSnap.ReceiveSession.Entries[0]
 	if guideEntry.Name != "guide.txt" || guideEntry.Kind != "file" || guideEntry.CanonicalPath != "bundle/docs/guide.txt" {

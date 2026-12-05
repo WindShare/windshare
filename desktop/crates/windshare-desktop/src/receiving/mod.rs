@@ -553,12 +553,8 @@ impl Desktop {
         };
         let detail = if reconnecting {
             locale.text(Text::ReconnectingSenderDetail).to_owned()
-        } else if let Some(count) = session.and_then(|s| s.scan_discovered_entries) {
-            locale.scanning_entries(count)
-        } else if session
-            .is_some_and(|s| s.state == ReceiveSessionState::Connected && s.loading_page)
-        {
-            locale.text(Text::LoadingFolder).to_owned()
+        } else if let Some(loading) = session.and_then(|s| s.browse_loading.as_ref()) {
+            locale.browse_loading_label(loading)
         } else {
             locale.text(Text::ConnectingSecurely).to_owned()
         };

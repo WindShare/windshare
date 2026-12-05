@@ -75,31 +75,34 @@ func (t browseTarget) directoryName() string {
 	return t.breadcrumbs[len(t.breadcrumbs)-1].Name
 }
 
+type browseLoadState struct {
+	target            browseTarget
+	discoveredEntries *uint64
+}
+
 type receiveSessionRecord struct {
-	id                    string
-	state                 ReceiveSessionState
-	pendingURL            string
-	capability            link.Link
-	hasCapability         bool
-	connectivity          engine.ConnectivityPolicy
-	shareInstance         catalog.ShareInstance
-	syntheticRoot         catalog.DirectoryID
-	contentPath           engine.ContentPath
-	breadcrumbs           []ReceiveBreadcrumb
-	currentDirectory      catalog.DirectoryID
-	pageIndex             uint32
-	hasMore               bool
-	loadingPage           bool
-	rootBrowseStarted     bool
-	rootLoaded            bool
-	loadingTarget         *browseTarget
-	failedBrowse          *browseTarget
-	scanDiscoveredEntries *uint64
-	omittedCount          uint64
-	entries               []ReceiveEntryView
-	singleFile            *ReceiveEntryView
-	pageError             *Failure
-	err                   *Failure
+	id                string
+	state             ReceiveSessionState
+	pendingURL        string
+	capability        link.Link
+	hasCapability     bool
+	connectivity      engine.ConnectivityPolicy
+	shareInstance     catalog.ShareInstance
+	syntheticRoot     catalog.DirectoryID
+	contentPath       engine.ContentPath
+	breadcrumbs       []ReceiveBreadcrumb
+	currentDirectory  catalog.DirectoryID
+	pageIndex         uint32
+	hasMore           bool
+	rootBrowseStarted bool
+	rootLoaded        bool
+	activeBrowse      *browseLoadState
+	failedBrowse      *browseTarget
+	omittedCount      uint64
+	entries           []ReceiveEntryView
+	singleFile        *ReceiveEntryView
+	pageError         *Failure
+	err               *Failure
 
 	stageActive     bool
 	stageCtx        context.Context
@@ -364,8 +367,7 @@ func (a *Application) detachReceiveStageLocked() {
 		rec.browseCancel()
 		rec.browseCancel = nil
 	}
-	rec.loadingPage = false
-	rec.loadingTarget = nil
+	rec.activeBrowse = nil
 	a.releaseReceiveSessionIfUnusedLocked(rec)
 }
 
@@ -422,8 +424,7 @@ func (a *Application) startBrowseLocked(rec *receiveSessionRecord, target browse
 	rec.browseSeq++
 	seq := rec.browseSeq
 	pending := target.clone()
-	rec.loadingPage = true
-	rec.loadingTarget = &pending
+	rec.activeBrowse = &browseLoadState{target: pending}
 	rec.pageError = nil
 	rec.failedBrowse = nil
 	handle := rec.handle
@@ -437,9 +438,7 @@ func (a *Application) startBrowseLocked(rec *receiveSessionRecord, target browse
 			rec.state == ReceiveSessionStopped || rec.state == ReceiveSessionFailed {
 			return
 		}
-		rec.loadingPage = false
-		rec.loadingTarget = nil
-		rec.scanDiscoveredEntries = nil
+		rec.activeBrowse = nil
 		if err != nil {
 			if errors.Is(err, context.Canceled) && a.closing {
 				return
@@ -564,11 +563,13 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 	if snap.ContentPath != "" {
 		rec.contentPath = snap.ContentPath
 	}
-	if snap.ScanProgress != nil {
-		count := snap.ScanProgress.DiscoveredEntries
-		rec.scanDiscoveredEntries = &count
-	} else {
-		rec.scanDiscoveredEntries = nil
+	if rec.activeBrowse != nil {
+		if snap.ScanProgress != nil && snap.ScanProgress.DirectoryID == rec.activeBrowse.target.directoryID {
+			count := snap.ScanProgress.DiscoveredEntries
+			rec.activeBrowse.discoveredEntries = &count
+		} else {
+			rec.activeBrowse.discoveredEntries = nil
+		}
 	}
 
 	switch snap.State {
@@ -596,8 +597,7 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 		a.markReceiveSessionStoppedLocked(rec, snap.Error)
 	case engine.ReceiveSessionFailed:
 		rec.state = ReceiveSessionFailed
-		rec.loadingPage = false
-		rec.loadingTarget = nil
+		rec.activeBrowse = nil
 		if snap.Error != nil {
 			rec.err = engineFailure("receive_session_failed", snap.Error)
 		} else if snap.Failure != nil {
@@ -611,8 +611,7 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 			rec.err = f
 		}
 	case engine.ReceiveSessionClosed:
-		rec.loadingPage = false
-		rec.loadingTarget = nil
+		rec.activeBrowse = nil
 		if snap.ShareStopped {
 			a.markReceiveSessionStoppedLocked(rec, nil)
 		} else if snap.Error != nil && !isCancellationError(snap.Error) {
@@ -624,9 +623,7 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 
 func (a *Application) markReceiveSessionStoppedLocked(rec *receiveSessionRecord, stopErr error) {
 	rec.state = ReceiveSessionStopped
-	rec.loadingPage = false
-	rec.loadingTarget = nil
-	rec.scanDiscoveredEntries = nil
+	rec.activeBrowse = nil
 	rec.pageError = nil
 	rec.failedBrowse = nil
 	if rec.browseCancel != nil {

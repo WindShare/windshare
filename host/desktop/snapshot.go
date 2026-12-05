@@ -478,7 +478,6 @@ func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
 		Connectivity: rec.connectivity.String(),
 		PageIndex:    rec.pageIndex,
 		HasMore:      rec.hasMore,
-		LoadingPage:  rec.loadingPage,
 		RootLoaded:   rec.rootLoaded,
 		OmittedCount: rec.omittedCount,
 		PageError:    cloneFailure(rec.pageError),
@@ -487,8 +486,15 @@ func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
 		Entries:      cloneReceiveEntries(rec.entries),
 		SingleFile:   cloneReceiveEntry(rec.singleFile),
 	}
-	if rec.loadingPage && rec.loadingTarget != nil {
-		view.LoadingDirectoryName = rec.loadingTarget.directoryName()
+	if rec.activeBrowse != nil {
+		loading := &BrowseLoadingView{
+			DirectoryName: rec.activeBrowse.target.directoryName(),
+		}
+		if rec.activeBrowse.discoveredEntries != nil {
+			count := *rec.activeBrowse.discoveredEntries
+			loading.DiscoveredEntries = &count
+		}
+		view.BrowseLoading = loading
 	}
 	if rec.hasCapability {
 		view.ShareID = rec.capability.ShareID
@@ -504,10 +510,6 @@ func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
 	}
 	if rec.contentPath != "" {
 		view.ContentPath = string(rec.contentPath)
-	}
-	if rec.scanDiscoveredEntries != nil {
-		count := *rec.scanDiscoveredEntries
-		view.ScanDiscoveredEntries = &count
 	}
 	return view
 }

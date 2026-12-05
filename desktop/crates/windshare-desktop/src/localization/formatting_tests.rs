@@ -526,11 +526,21 @@ fn receive_selection_and_loading_formatters_render_en_and_zh() {
         "接收 1 个文件夹（排除 2 项）"
     );
     assert_eq!(
-        Language::English.loading_named_folder("Photos"),
-        "Loading Photos…"
+        Language::English.browse_loading_label(&windshare_host::BrowseLoading {
+            directory_name: "Photos".into(),
+            discovered_entries: Some(1),
+        }),
+        "Opening Photos…"
     );
     assert_eq!(
-        Language::SimplifiedChinese.loading_named_folder(""),
+        Language::SimplifiedChinese.browse_loading_label(&windshare_host::BrowseLoading {
+            directory_name: "Photos".into(),
+            discovered_entries: Some(256),
+        }),
+        "正在扫描 Photos · 已发现 256 项…"
+    );
+    assert_eq!(
+        Language::SimplifiedChinese.browse_loading_label(&windshare_host::BrowseLoading::default()),
         "正在加载文件夹…"
     );
     assert_eq!(

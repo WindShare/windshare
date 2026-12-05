@@ -1,4 +1,9 @@
 use super::{Language, Text, formatting::sanitize_display_text};
+use windshare_host::BrowseLoading;
+
+/// Minimum discovered entries before displaying incremental scan progress;
+/// smaller values reflect the sender's initial first-entry heartbeat rather than a large scan.
+pub const SCAN_PROGRESS_DISPLAY_THRESHOLD: u64 = 100;
 
 impl Language {
     pub fn save_to_folder(self, folder_name: &str) -> String {
@@ -86,14 +91,25 @@ impl Language {
         }
     }
 
-    pub fn loading_named_folder(self, folder_name: &str) -> String {
-        let name = sanitize_display_text(folder_name);
+    pub fn browse_loading_label(self, loading: &BrowseLoading) -> String {
+        let name = sanitize_display_text(&loading.directory_name);
+        if let Some(count) = loading
+            .discovered_entries
+            .filter(|&n| n >= SCAN_PROGRESS_DISPLAY_THRESHOLD)
+        {
+            return match (self, name.is_empty()) {
+                (Self::English, true) => format!("Scanning folder · {count} items…"),
+                (Self::English, false) => format!("Scanning {name} · {count} items…"),
+                (Self::SimplifiedChinese, true) => format!("正在扫描文件夹 · 已发现 {count} 项…"),
+                (Self::SimplifiedChinese, false) => format!("正在扫描 {name} · 已发现 {count} 项…"),
+            };
+        }
         if name.is_empty() {
             return self.text(Text::LoadingFolder).to_owned();
         }
         match self {
-            Self::English => format!("Loading {name}…"),
-            Self::SimplifiedChinese => format!("正在加载 {name}…"),
+            Self::English => format!("Opening {name}…"),
+            Self::SimplifiedChinese => format!("正在打开 {name}…"),
         }
     }
 
@@ -104,13 +120,6 @@ impl Language {
         match self {
             Self::English => format!("{count} unfinished downloads found"),
             Self::SimplifiedChinese => format!("发现 {count} 个未完成的下载"),
-        }
-    }
-
-    pub fn scanning_entries(self, count: u64) -> String {
-        match self {
-            Self::English => format!("Scanning folder ({count} items)…"),
-            Self::SimplifiedChinese => format!("正在扫描文件夹（已发现 {count} 项）…"),
         }
     }
 

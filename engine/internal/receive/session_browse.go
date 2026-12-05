@@ -42,9 +42,13 @@ func (s *Session) ListDirectoryPage(
 	stopSession := context.AfterFunc(s.lifetime, cancel)
 	defer stopSession()
 
+	// Scope session-level scan progress strictly to this browse call so concurrent
+	// TransferJob subdirectory walks on the shared runtime cannot leak into browse UI.
+	finishBrowseScan := s.beginBrowseScan(directory)
+	defer finishBrowseScan()
+
 	cursor, err := cont.OpenDirectoryPages(browseCtx, directory)
 	if err != nil {
-		s.clearScanProgress(directory)
 		return DirectoryPage{}, err
 	}
 	defer func() { _ = cursor.Close() }()
@@ -56,7 +60,6 @@ func (s *Session) ListDirectoryPage(
 	for currentIndex := uint32(0); currentIndex <= pageIndex; currentIndex++ {
 		page, ok, nextErr := cursor.Next(browseCtx)
 		if nextErr != nil {
-			s.clearScanProgress(directory)
 			return DirectoryPage{}, nextErr
 		}
 		if !ok {
@@ -72,7 +75,6 @@ func (s *Session) ListDirectoryPage(
 			break
 		}
 	}
-	s.clearScanProgress(directory)
 	if !found {
 		return DirectoryPage{}, catalog.ErrPageSequence
 	}
@@ -270,12 +272,47 @@ func (s *Session) unavailableErrorLocked() error {
 	return ErrSessionUnavailable
 }
 
+func (s *Session) beginBrowseScan(directory catalog.DirectoryID) func() {
+	s.mu.Lock()
+	if s.activeBrowses == nil {
+		s.activeBrowses = make(map[catalog.DirectoryID]int)
+	}
+	s.activeBrowses[directory]++
+	s.mu.Unlock()
+	return func() {
+		s.endBrowseScan(directory)
+	}
+}
+
+func (s *Session) endBrowseScan(directory catalog.DirectoryID) {
+	s.mu.Lock()
+	if count := s.activeBrowses[directory]; count > 1 {
+		s.activeBrowses[directory] = count - 1
+		s.mu.Unlock()
+		return
+	}
+	delete(s.activeBrowses, directory)
+	var notify func()
+	if s.scanProgress != nil && s.scanProgress.DirectoryID == directory {
+		s.scanProgress = nil
+		notify = s.notify
+	}
+	s.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
+}
+
 func (s *Session) observeCatalogScanProgress(_ context.Context, progress receiversession.CatalogScanProgress) error {
 	now := time.Now()
 	if s.runner != nil && s.runner.clock != nil {
 		now = s.runner.clock.Now()
 	}
 	s.mu.Lock()
+	if s.activeBrowses[progress.DirectoryID] == 0 {
+		s.mu.Unlock()
+		return nil
+	}
 	s.scanProgress = &CatalogScanProgress{
 		DirectoryID:       progress.DirectoryID,
 		DiscoveredEntries: progress.DiscoveredEntries,
@@ -290,20 +327,6 @@ func (s *Session) observeCatalogScanProgress(_ context.Context, progress receive
 		notify()
 	}
 	return nil
-}
-
-func (s *Session) clearScanProgress(directory catalog.DirectoryID) {
-	s.mu.Lock()
-	if s.scanProgress == nil || s.scanProgress.DirectoryID != directory {
-		s.mu.Unlock()
-		return
-	}
-	s.scanProgress = nil
-	notify := s.notify
-	s.mu.Unlock()
-	if notify != nil {
-		notify()
-	}
 }
 
 func (s *Session) cachedBrowsePage(directory catalog.DirectoryID, pageIndex uint32) (DirectoryPage, bool) {

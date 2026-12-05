@@ -115,6 +115,21 @@ impl Theme {
                 reduced_motion,
             ))
     }
+    /// Thin border-aligned indeterminate indicator for in-place loading without layout shift.
+    pub fn indeterminate_hairline(self, tone: Tone, reduced_motion: bool) -> Div {
+        const HEIGHT: f32 = 2.;
+        div()
+            .relative()
+            .h(px(HEIGHT))
+            .w_full()
+            .bg(tone.surface(self).opacity(0.6))
+            .overflow_hidden()
+            .child(crate::surface::indeterminate_progress_fill(
+                px(HEIGHT / 2.),
+                tone.accent(self),
+                reduced_motion,
+            ))
+    }
     pub fn separator(self) -> Div {
         div().w_full().h(px(1.)).bg(self.border()).flex_shrink_0()
     }

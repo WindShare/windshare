@@ -84,7 +84,7 @@ func (a *Application) logReceiveSessionState(view *ReceiveSessionView) {
 	fields := map[string]any{
 		"session_id":   view.SessionID,
 		"state":        view.State,
-		"loading_page": view.LoadingPage,
+		"loading_page": view.BrowseLoading != nil,
 		"root_loaded":  view.RootLoaded,
 		"page_index":   view.PageIndex,
 		"entry_count":  len(view.Entries),

@@ -91,9 +91,26 @@ func TestSessionValidationStateAndOutcomeClassification(t *testing.T) {
 		t.Fatalf("unexpected snapshot: %+v", snap)
 	}
 
-	// Scan progress throttling and clearing.
-	var dirA catalog.DirectoryID
+	// Scan progress ignores directories outside an active browse (e.g. background
+	// TransferJob subdirectory walks) and clears when the browse ends.
+	var dirA, bgDir catalog.DirectoryID
 	dirA[0] = 0x0A
+	bgDir[0] = 0x0B
+	_ = s.observeCatalogScanProgress(context.Background(), receiversession.CatalogScanProgress{
+		DirectoryID:       bgDir,
+		DiscoveredEntries: 1,
+	})
+	if snap := s.Snapshot(); snap.ScanProgress != nil {
+		t.Fatalf("expected non-browsed scan progress to be ignored, got %+v", snap.ScanProgress)
+	}
+	finishBrowse := s.beginBrowseScan(dirA)
+	_ = s.observeCatalogScanProgress(context.Background(), receiversession.CatalogScanProgress{
+		DirectoryID:       bgDir,
+		DiscoveredEntries: 1,
+	})
+	if snap := s.Snapshot(); snap.ScanProgress != nil {
+		t.Fatalf("expected unrelated directory scan progress during browse to be ignored, got %+v", snap.ScanProgress)
+	}
 	_ = s.observeCatalogScanProgress(context.Background(), receiversession.CatalogScanProgress{
 		DirectoryID:       dirA,
 		DiscoveredEntries: 50,
@@ -101,7 +118,7 @@ func TestSessionValidationStateAndOutcomeClassification(t *testing.T) {
 	if snap := s.Snapshot(); snap.ScanProgress == nil || snap.ScanProgress.DiscoveredEntries != 50 {
 		t.Fatalf("expected scan progress 50, got %+v", snap.ScanProgress)
 	}
-	s.clearScanProgress(dirA)
+	finishBrowse()
 	if snap := s.Snapshot(); snap.ScanProgress != nil {
 		t.Fatalf("expected cleared scan progress, got %+v", snap.ScanProgress)
 	}

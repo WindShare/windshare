@@ -813,9 +813,7 @@ fn reconcile_receive_snapshot_and_unfinished_work() {
             "breadcrumbs": [{ "directory_id": "0102030405060708090a0b0c0d0e0f10", "name": "" }],
             "page_index": 0,
             "has_more": false,
-            "loading_page": false,
             "root_loaded": true,
-            "loading_directory_name": "",
             "entries": [{
                 "kind": "file",
                 "node_id": "1112131415161718191a1b1c1d1e1f20",

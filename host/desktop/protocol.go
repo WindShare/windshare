@@ -79,34 +79,37 @@ type ReceiveEntryView struct {
 	ModifiedAtMs  *int64  `json:"modified_at_ms,omitempty"`
 }
 
+type BrowseLoadingView struct {
+	DirectoryName     string  `json:"directory_name,omitempty"`
+	DiscoveredEntries *uint64 `json:"discovered_entries,omitempty"`
+}
+
 type ReceiveSessionView struct {
-	SessionID             string              `json:"session_id"`
-	State                 ReceiveSessionState `json:"state"`
-	ShareID               string              `json:"share_id,omitempty"`
-	Connectivity          string              `json:"connectivity,omitempty"`
-	ShareInstance         string              `json:"share_instance,omitempty"`
-	SyntheticRoot         string              `json:"synthetic_root,omitempty"`
-	ContentPath           string              `json:"content_path,omitempty"`
-	Breadcrumbs           []ReceiveBreadcrumb `json:"breadcrumbs,omitempty"`
-	CurrentDirectory      string              `json:"current_directory,omitempty"`
-	PageIndex             uint32              `json:"page_index"`
-	HasMore               bool                `json:"has_more"`
-	LoadingPage           bool                `json:"loading_page"`
-	RootLoaded            bool                `json:"root_loaded,omitempty"`
-	LoadingDirectoryName  string              `json:"loading_directory_name,omitempty"`
-	ScanDiscoveredEntries *uint64             `json:"scan_discovered_entries,omitempty"`
-	OmittedCount          uint64              `json:"omitted_count,omitempty"`
-	Entries               []ReceiveEntryView  `json:"entries,omitempty"`
-	SingleFile            *ReceiveEntryView   `json:"single_file,omitempty"`
-	PageError             *Failure            `json:"page_error,omitempty"`
-	Error                 *Failure            `json:"error,omitempty"`
+	SessionID        string              `json:"session_id"`
+	State            ReceiveSessionState `json:"state"`
+	ShareID          string              `json:"share_id,omitempty"`
+	Connectivity     string              `json:"connectivity,omitempty"`
+	ShareInstance    string              `json:"share_instance,omitempty"`
+	SyntheticRoot    string              `json:"synthetic_root,omitempty"`
+	ContentPath      string              `json:"content_path,omitempty"`
+	Breadcrumbs      []ReceiveBreadcrumb `json:"breadcrumbs,omitempty"`
+	CurrentDirectory string              `json:"current_directory,omitempty"`
+	PageIndex        uint32              `json:"page_index"`
+	HasMore          bool                `json:"has_more"`
+	RootLoaded       bool                `json:"root_loaded,omitempty"`
+	BrowseLoading    *BrowseLoadingView  `json:"browse_loading,omitempty"`
+	OmittedCount     uint64              `json:"omitted_count,omitempty"`
+	Entries          []ReceiveEntryView  `json:"entries,omitempty"`
+	SingleFile       *ReceiveEntryView   `json:"single_file,omitempty"`
+	PageError        *Failure            `json:"page_error,omitempty"`
+	Error            *Failure            `json:"error,omitempty"`
 }
 
 func (v *ReceiveSessionView) busy() bool {
 	if v == nil {
 		return false
 	}
-	return v.LoadingPage || v.State == ReceiveSessionConnecting || v.State == ReceiveSessionReconnecting
+	return v.BrowseLoading != nil || v.State == ReceiveSessionConnecting || v.State == ReceiveSessionReconnecting
 }
 
 type ReceiveTransferState string

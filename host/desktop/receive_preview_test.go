@@ -221,7 +221,7 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap := readUntil(func(s Snapshot) bool {
-		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Entries) == 4
+		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 4
 	})
 
 	entries := make(map[string]ReceiveEntryView, 4)

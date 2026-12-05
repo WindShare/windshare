@@ -31,9 +31,11 @@ type fakeReceiveSession struct {
 	changed   chan struct{}
 	done      chan struct{}
 	closed    atomic.Bool
-	pages     map[catalog.DirectoryID]engine.ReceiveDirectoryPage
-	pageErr   error
-	pageCalls atomic.Int32
+	pages       map[catalog.DirectoryID]engine.ReceiveDirectoryPage
+	pageErr     error
+	pageGate    map[catalog.DirectoryID]chan struct{}
+	pageStarted chan catalog.DirectoryID
+	pageCalls   atomic.Int32
 }
 
 func newFakeReceiveSession(pages map[catalog.DirectoryID]engine.ReceiveDirectoryPage) *fakeReceiveSession {
@@ -61,15 +63,32 @@ func (f *fakeReceiveSession) Changes() <-chan struct{} {
 func (f *fakeReceiveSession) Done() <-chan struct{}                   { return f.done }
 func (f *fakeReceiveSession) Observations() <-chan engine.Observation { return f.events }
 
-func (f *fakeReceiveSession) ListDirectoryPage(_ context.Context, dir catalog.DirectoryID, pageIndex uint32, _ bool) (engine.ReceiveDirectoryPage, error) {
+func (f *fakeReceiveSession) ListDirectoryPage(ctx context.Context, dir catalog.DirectoryID, pageIndex uint32, _ bool) (engine.ReceiveDirectoryPage, error) {
 	f.pageCalls.Add(1)
+	f.mu.Lock()
+	if dir.IsZero() {
+		dir = f.state.SyntheticRoot
+	}
+	gate := f.pageGate[dir]
+	started := f.pageStarted
+	f.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- dir:
+		default:
+		}
+	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return engine.ReceiveDirectoryPage{}, ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.pageErr != nil {
 		return engine.ReceiveDirectoryPage{}, f.pageErr
-	}
-	if dir.IsZero() {
-		dir = f.state.SyntheticRoot
 	}
 	page, ok := f.pages[dir]
 	if !ok {
@@ -111,6 +130,16 @@ func (f *fakeReceiveSession) markConnected(root catalog.DirectoryID) {
 	f.state.State = engine.ReceiveSessionConnected
 	f.state.ShareInstance = instance
 	f.state.SyntheticRoot = root
+	f.signalLocked()
+}
+
+func (f *fakeReceiveSession) emitScanProgress(dir catalog.DirectoryID, count uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.state.ScanProgress = &engine.ReceiveCatalogScanProgress{
+		DirectoryID:       dir,
+		DiscoveredEntries: count,
+	}
 	f.signalLocked()
 }
 
@@ -308,7 +337,7 @@ func TestReceiveOpenSeparateKeyAndProgressiveBrowse(t *testing.T) {
 		t.Fatalf("receive_open with key failed: %+v", opened.Error)
 	}
 	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return s.ReceiveSession != nil && s.ReceiveSession.State == ReceiveSessionConnected && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Entries) == 2
+		return s.ReceiveSession != nil && s.ReceiveSession.State == ReceiveSessionConnected && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 2
 	})
 	if snap.ReceiveSession.SingleFile != nil {
 		t.Fatalf("multi-entry root should not be single file: %+v", snap.ReceiveSession.SingleFile)
@@ -331,7 +360,7 @@ func TestReceiveOpenSeparateKeyAndProgressiveBrowse(t *testing.T) {
 		t.Fatalf("browse album failed: %+v", browseRes.Error)
 	}
 	subSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return s.ReceiveSession != nil && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Breadcrumbs) == 2 && len(s.ReceiveSession.Entries) == 1
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Breadcrumbs) == 2 && len(s.ReceiveSession.Entries) == 1
 	})
 	if subSnap.ReceiveSession.Entries[0].CanonicalPath != "album/track.flac" {
 		t.Fatalf("expected canonical path album/track.flac, got %q", subSnap.ReceiveSession.Entries[0].CanonicalPath)
@@ -348,7 +377,7 @@ func TestReceiveOpenSeparateKeyAndProgressiveBrowse(t *testing.T) {
 		t.Fatalf("browse back failed: %+v", backRes.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return s.ReceiveSession != nil && !s.ReceiveSession.LoadingPage && len(s.ReceiveSession.Breadcrumbs) == 1 && len(s.ReceiveSession.Entries) == 2
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Breadcrumbs) == 1 && len(s.ReceiveSession.Entries) == 2
 	})
 
 	// 7. Privacy check: raw URL & separate key must never appear in logs.

@@ -20,10 +20,8 @@ fn single_file_session(share_instance: &str, state: ReceiveSessionState) -> Rece
         current_directory: "root".into(),
         page_index: 0,
         has_more: false,
-        loading_page: false,
         root_loaded: true,
-        loading_directory_name: String::new(),
-        scan_discovered_entries: None,
+        browse_loading: None,
         omitted_count: 0,
         entries: Vec::new(),
         single_file: Some(ReceiveEntry {

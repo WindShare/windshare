@@ -1,4 +1,7 @@
-use super::{matching_resumable_transfers, select_share_transfer_dock};
+use super::{
+    CompletedScopeMatch, completed_scope_match, matching_resumable_transfers,
+    select_share_transfer_dock,
+};
 use windshare_host::{
     Model, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
@@ -17,10 +20,8 @@ fn session(share_instance: &str) -> ReceiveSession {
         current_directory: "root".into(),
         page_index: 0,
         has_more: false,
-        loading_page: false,
         root_loaded: true,
-        loading_directory_name: String::new(),
-        scan_discovered_entries: None,
+        browse_loading: None,
         omitted_count: 0,
         entries: Vec::new(),
         single_file: None,
@@ -199,5 +200,51 @@ fn stopped_session_hides_resumable_banner() {
     assert_eq!(
         matching_resumable_transfers(&model, &stopped, None, |_| false).len(),
         0
+    );
+}
+
+#[test]
+fn completed_scope_match_distinguishes_whole_share_subfolder_and_selection() {
+    let mut whole = transfer("all-1", "inst-a", ReceiveTransferState::Completed, false);
+    whole.kind = ReceiveTransferKind::Directory;
+    whole.target_path = String::new();
+    assert_eq!(
+        completed_scope_match(&whole, None),
+        CompletedScopeMatch::ExactScope
+    );
+    assert_eq!(
+        completed_scope_match(&whole, Some("project/docs")),
+        CompletedScopeMatch::WholeShare
+    );
+
+    let mut subdir = transfer("sub-1", "inst-a", ReceiveTransferState::Completed, false);
+    subdir.kind = ReceiveTransferKind::Directory;
+    subdir.target_path = "project/docs".into();
+    assert_eq!(
+        completed_scope_match(&subdir, None),
+        CompletedScopeMatch::None
+    );
+    assert_eq!(
+        completed_scope_match(&subdir, Some("project/docs")),
+        CompletedScopeMatch::ExactScope
+    );
+    assert_eq!(
+        completed_scope_match(&subdir, Some("project/other")),
+        CompletedScopeMatch::None
+    );
+
+    let mut selection = transfer("sel-1", "inst-a", ReceiveTransferState::Completed, false);
+    selection.kind = ReceiveTransferKind::Selection;
+    selection.target_path = String::new();
+    assert_eq!(
+        completed_scope_match(&selection, None),
+        CompletedScopeMatch::None
+    );
+
+    let mut active = whole;
+    active.state = ReceiveTransferState::Downloading;
+    assert_eq!(
+        completed_scope_match(&active, None),
+        CompletedScopeMatch::None
     );
 }

@@ -21,6 +21,34 @@ pub(super) struct ShareTransferDock<'a> {
     pub represented_ops: Vec<&'a str>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompletedScopeMatch {
+    None,
+    /// A completed transfer already covers the entire share while browsing a subfolder.
+    WholeShare,
+    /// A completed transfer matches the exact default footer scope (root share or current subfolder).
+    ExactScope,
+}
+
+/// Classifies whether a visible completed transfer already covers the footer's default
+/// download scope so the footer can yield primary visual emphasis to "Open folder".
+pub(super) fn completed_scope_match(
+    transfer: &ReceiveTransfer,
+    scope_path: Option<&str>,
+) -> CompletedScopeMatch {
+    if transfer.state != ReceiveTransferState::Completed {
+        return CompletedScopeMatch::None;
+    }
+    let whole_share =
+        transfer.target_path.is_empty() && transfer.kind != ReceiveTransferKind::Selection;
+    match scope_path {
+        None if whole_share => CompletedScopeMatch::ExactScope,
+        Some(path) if transfer.target_path == path => CompletedScopeMatch::ExactScope,
+        Some(_) if whole_share => CompletedScopeMatch::WholeShare,
+        _ => CompletedScopeMatch::None,
+    }
+}
+
 const fn dock_priority(transfer: &ReceiveTransfer) -> u8 {
     if transfer.is_active() {
         0
@@ -121,6 +149,7 @@ impl Desktop {
     pub(super) fn explorer_transfer_dock(
         theme: Theme,
         dock: &ShareTransferDock<'_>,
+        emphasize_open: bool,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
@@ -182,7 +211,12 @@ impl Desktop {
                                         .text_color(tone.text(theme)),
                                 )
                             })
-                            .child(Self::dock_transfer_actions(transfer, dock.extra_count, cx)),
+                            .child(Self::dock_transfer_actions(
+                                transfer,
+                                dock.extra_count,
+                                emphasize_open,
+                                cx,
+                            )),
                     ),
             )
             .when_some(fraction, |col, ratio| {
@@ -213,6 +247,7 @@ impl Desktop {
     fn dock_transfer_actions(
         transfer: &ReceiveTransfer,
         extra_count: usize,
+        emphasize_open: bool,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
@@ -222,9 +257,14 @@ impl Desktop {
         if transfer.can_reveal_output() {
             let target = transfer.reveal_target().to_owned();
             let button = if transfer.state == ReceiveTransferState::Completed {
+                let style = if emphasize_open {
+                    ButtonStyle::Primary
+                } else {
+                    ButtonStyle::Secondary
+                };
                 Button::new("dock-open-folder", locale.text(Text::OpenFolder))
                     .icon(Icon::Folder)
-                    .style(ButtonStyle::Secondary)
+                    .style(style)
                     .compact()
             } else {
                 Button::new("dock-open-folder", "")
@@ -269,7 +309,7 @@ impl Desktop {
                 )
                 .compact(),
             );
-        } else {
+        } else if transfer.state != ReceiveTransferState::Completed {
             actions = actions.child(
                 Self::button(
                     "dock-view-transfers",
