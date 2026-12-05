@@ -172,27 +172,28 @@ export class CatalogClientRuntime {
     return Object.freeze({ failure, retryAtMilliseconds })
   }
 
-  async persistBrowseFailure(
+  async publishVerifiedBrowsePage(
     directoryIdText: string,
-    failure: DirectoryFailure,
-    cause: unknown,
+    shouldPublish: () => boolean,
+    recordPage: () => void,
   ): Promise<void> {
-    if (this.#closed) return
-    const cached = this.cachedFailure(failure)
+    if (this.#closed || !shouldPublish()) return
     try {
-      // Bound lock acquisition to the client lifetime so close() cannot stall on a
-      // concurrent full-directory load holding the same store lock.
-      await this.withDirectoryStoreLock(directoryIdText, this.#lifetime.signal, async () => {
-        if (this.#closed) return
-        const committed = await this.store.loadDirectory(directoryIdText)
-        if (committed !== undefined || this.#closed) return
-        await this.store.storeFailure(cached).catch((persistenceError: unknown) => {
-          throw new AggregateError(
-            [cause, persistenceError],
-            'Authenticated directory failure could not be persisted',
-            { cause },
-          )
-        })
+      // Serialize only local failure-table and browse-cache transitions, never
+      // waiting on loadDirectory()'s multi-page network store lock.
+      await this.withDirectoryStateLock(directoryIdText, this.#lifetime.signal, async () => {
+        if (this.#closed || !shouldPublish()) return
+        const cachedFailure = await this.store.loadFailure(directoryIdText)
+        if (this.#closed || !shouldPublish()) return
+        if (cachedFailure !== undefined) {
+          const committed = await this.store.loadDirectory(directoryIdText)
+          if (this.#closed || !shouldPublish()) return
+          if (committed === undefined) {
+            await this.store.clearFailure(directoryIdText)
+            if (this.#closed || !shouldPublish()) return
+          }
+        }
+        recordPage()
       })
     } catch (error) {
       if (this.#closed && this.#lifetime.signal.aborted) return
@@ -200,19 +201,77 @@ export class CatalogClientRuntime {
     }
   }
 
-  async clearSupersededFailure(directoryIdText: string): Promise<void> {
-    if (this.#closed) return
+  async persistBrowseFailure(
+    directoryIdText: string,
+    failure: DirectoryFailure,
+    cause: unknown,
+    shouldPersist: () => boolean,
+    invalidateBrowse: () => void,
+  ): Promise<void> {
+    if (this.#closed || !shouldPersist()) return
+    const cached = this.cachedFailure(failure)
     try {
+      // Bound lock acquisition to the client lifetime so close() cannot stall on a
+      // concurrent full-directory load holding the same store lock. Acquire the
+      // store lock before the state lock to keep a strict deadlock-free hierarchy.
       await this.withDirectoryStoreLock(directoryIdText, this.#lifetime.signal, async () => {
-        if (this.#closed) return
-        const committed = await this.store.loadDirectory(directoryIdText)
-        if (committed !== undefined || this.#closed) return
-        await this.store.clearFailure(directoryIdText)
+        if (this.#closed || !shouldPersist()) return
+        await this.#persistFailureUnderStateLock(
+          directoryIdText,
+          cached,
+          cause,
+          shouldPersist,
+          invalidateBrowse,
+        )
       })
     } catch (error) {
       if (this.#closed && this.#lifetime.signal.aborted) return
       throw error
     }
+  }
+
+  async persistLoadFailure(
+    directoryIdText: string,
+    failure: DirectoryFailure,
+    cause: unknown,
+    invalidateBrowse: () => void,
+  ): Promise<void> {
+    if (this.#closed) return
+    const cached = this.cachedFailure(failure)
+    try {
+      await this.#persistFailureUnderStateLock(
+        directoryIdText,
+        cached,
+        cause,
+        () => true,
+        invalidateBrowse,
+      )
+    } catch (error) {
+      if (this.#closed && this.#lifetime.signal.aborted) return
+      throw error
+    }
+  }
+
+  async #persistFailureUnderStateLock(
+    directoryIdText: string,
+    cached: CachedDirectoryFailure,
+    cause: unknown,
+    shouldPersist: () => boolean,
+    invalidateBrowse: () => void,
+  ): Promise<void> {
+    await this.withDirectoryStateLock(directoryIdText, this.#lifetime.signal, async () => {
+      if (this.#closed || !shouldPersist()) return
+      const committed = await this.store.loadDirectory(directoryIdText)
+      if (committed !== undefined || this.#closed || !shouldPersist()) return
+      invalidateBrowse()
+      await this.store.storeFailure(cached).catch((persistenceError: unknown) => {
+        throw new AggregateError(
+          [cause, persistenceError],
+          'Authenticated directory failure could not be persisted',
+          { cause },
+        )
+      })
+    })
   }
 
   async fetchAndDecodePage(
@@ -272,6 +331,24 @@ export class CatalogClientRuntime {
   ): Promise<T> {
     const lockIdentity = JSON.stringify([
       'windshare:v2:catalog',
+      this.#storageIdentity,
+      directoryIdText,
+    ])
+    return withCatalogLoadLock(lockIdentity, signal, operation)
+  }
+
+  /**
+   * Short-lived lock for local failure-record and browse-cache state transitions.
+   * Never held across network I/O so on-demand browsing cannot stall behind a
+   * concurrent multi-page loadDirectory() holding withDirectoryStoreLock().
+   */
+  withDirectoryStateLock<T>(
+    directoryIdText: string,
+    signal: AbortSignal,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const lockIdentity = JSON.stringify([
+      'windshare:v2:catalog:state',
       this.#storageIdentity,
       directoryIdText,
     ])

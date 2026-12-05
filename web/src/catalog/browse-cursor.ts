@@ -34,21 +34,12 @@ interface DirectoryInvalidationFence {
 interface AdvanceStepOptions {
   readonly signal: AbortSignal | undefined
   readonly speculative: boolean
-  readonly clearFailureOnPage0: boolean
   readonly fence: DirectoryInvalidationFence
 }
 
-type BeforeAdvanceOutcome =
-  | { readonly kind: 'hit'; readonly page: CatalogPage }
-  | { readonly kind: 'miss'; readonly clearFailureOnPage0: boolean }
-
 type RecheckBeforeStepOutcome =
   | { readonly kind: 'done'; readonly page: CatalogPage | undefined }
-  | {
-      readonly kind: 'continue'
-      readonly validator: DirectoryPageChainValidator | undefined
-      readonly clearFailureOnPage0: boolean
-    }
+  | { readonly kind: 'continue'; readonly validator: DirectoryPageChainValidator | undefined }
 
 type AdvanceStepResult =
   | { readonly outcome: 'page'; readonly page: CatalogPage; readonly validator: DirectoryPageChainValidator | undefined }
@@ -138,30 +129,26 @@ export class CatalogBrowseCoordinator {
       const fastHit = await this.#tryCachedPage(directoryIdText, pageIndex, options.signal)
       if (fastHit !== undefined) return fastHit
 
-      let clearFailureOnPage0 = false
       if (!fence.invalidated) {
         const cachedFailure = await this.#runtime.store.loadFailure(directoryIdText)
         this.#runtime.requireOpen()
         options.signal?.throwIfAborted()
         if (cachedFailure !== undefined) this.#runtime.admitRetry(cachedFailure, explicitRetry)
-        clearFailureOnPage0 = cachedFailure !== undefined
       }
       if (fence.invalidated) {
-        const resolved = await this.#resolveBeforeAdvance(
+        const hit = await this.#resolveBeforeAdvance(
           directoryIdText,
           pageIndex,
           explicitRetry,
           options.signal,
           fence,
         )
-        if (resolved.kind === 'hit') return resolved.page
-        clearFailureOnPage0 = resolved.clearFailureOnPage0
+        if (hit !== undefined) return hit
       }
 
       const result = await this.#advanceToPage(directoryId, directoryIdText, pageIndex, {
         signal: options.signal,
         speculative: false,
-        clearFailureOnPage0,
         fence,
       })
       if (result === undefined) {
@@ -189,7 +176,6 @@ export class CatalogBrowseCoordinator {
       await this.#advanceToPage(directoryId, directoryIdText, pageIndex, {
         signal,
         speculative: true,
-        clearFailureOnPage0: false,
         fence,
       })
     } catch {
@@ -206,11 +192,11 @@ export class CatalogBrowseCoordinator {
     explicitRetry: boolean,
     signal: AbortSignal | undefined,
     fence: DirectoryInvalidationFence,
-  ): Promise<BeforeAdvanceOutcome> {
+  ): Promise<CatalogPage | undefined> {
     for (;;) {
       fence.invalidated = false
       const fastHit = await this.#tryCachedPage(directoryIdText, pageIndex, signal)
-      if (fastHit !== undefined) return { kind: 'hit', page: fastHit }
+      if (fastHit !== undefined) return fastHit
       if (fence.invalidated) continue
 
       const cachedFailure = await this.#runtime.store.loadFailure(directoryIdText)
@@ -219,7 +205,7 @@ export class CatalogBrowseCoordinator {
       if (cachedFailure !== undefined) this.#runtime.admitRetry(cachedFailure, explicitRetry)
       if (fence.invalidated) continue
 
-      return { kind: 'miss', clearFailureOnPage0: cachedFailure !== undefined }
+      return undefined
     }
   }
 
@@ -246,7 +232,6 @@ export class CatalogBrowseCoordinator {
     options: AdvanceStepOptions,
   ): Promise<CatalogPage | undefined> {
     let localValidator: DirectoryPageChainValidator | undefined
-    let clearFailureOnPage0 = options.clearFailureOnPage0
     let checkCache = false
     for (;;) {
       this.#runtime.requireOpen()
@@ -256,12 +241,10 @@ export class CatalogBrowseCoordinator {
           directoryIdText,
           targetPageIndex,
           localValidator,
-          clearFailureOnPage0,
           options,
         )
         if (recheck.kind === 'done') return recheck.page
         localValidator = recheck.validator
-        clearFailureOnPage0 = recheck.clearFailureOnPage0
       }
       checkCache = true
 
@@ -277,7 +260,7 @@ export class CatalogBrowseCoordinator {
         directoryIdText,
         targetPageIndex,
         localValidator,
-        { ...options, clearFailureOnPage0 },
+        options,
       )
       localValidator = step.validator
       const completion = this.#completeAdvanceStep(step, targetPageIndex)
@@ -301,26 +284,25 @@ export class CatalogBrowseCoordinator {
     directoryIdText: string,
     targetPageIndex: number,
     validator: DirectoryPageChainValidator | undefined,
-    clearFailureOnPage0: boolean,
     options: AdvanceStepOptions,
   ): Promise<RecheckBeforeStepOutcome> {
     if (!options.fence.invalidated) {
       const fastHit = await this.#tryCachedPage(directoryIdText, targetPageIndex, options.signal)
       if (fastHit !== undefined) return { kind: 'done', page: fastHit }
       if (!options.fence.invalidated) {
-        return { kind: 'continue', validator, clearFailureOnPage0 }
+        return { kind: 'continue', validator }
       }
     }
     if (options.speculative) return { kind: 'done', page: undefined }
-    const resolved = await this.#resolveBeforeAdvance(
+    const hit = await this.#resolveBeforeAdvance(
       directoryIdText,
       targetPageIndex,
       false,
       options.signal,
       options.fence,
     )
-    if (resolved.kind === 'hit') return { kind: 'done', page: resolved.page }
-    return { kind: 'continue', validator: undefined, clearFailureOnPage0: resolved.clearFailureOnPage0 }
+    if (hit !== undefined) return { kind: 'done', page: hit }
+    return { kind: 'continue', validator: undefined }
   }
 
   async #advanceOneStep(
@@ -450,7 +432,7 @@ export class CatalogBrowseCoordinator {
       flight,
       request,
       validator,
-      options.clearFailureOnPage0,
+      releaseSlot,
       controller.signal,
     ).finally(() => {
       releaseSlot()
@@ -489,24 +471,26 @@ export class CatalogBrowseCoordinator {
     flight: BrowseStepFlight,
     request: CatalogPageRequest,
     validator: DirectoryPageChainValidator,
-    clearFailureOnPage0: boolean,
+    releaseSlot: () => void,
     signal: AbortSignal,
   ): Promise<CatalogPage> {
     try {
-      const opened = await this.#runtime.fetchAndDecodePage(request, signal)
+      let opened: CatalogObject
+      try {
+        opened = await this.#runtime.fetchAndDecodePage(request, signal)
+      } finally {
+        // Release the network concurrency slot as soon as the RPC settles so
+        // local failure/cache coordination never throttles sibling pipelines.
+        releaseSlot()
+      }
       signal.throwIfAborted()
       const page = this.#unwrapOpenedPage(request, opened)
       validator.accept(page)
-      if (!this.#runtime.closed && !flight.invalidated) {
-        // Clear any superseded failure in the backing store before caching the
-        // page so a storage error cannot leave browse cache and store diverged.
-        if (request.pageIndex === 0 && clearFailureOnPage0) {
-          await this.#runtime.clearSupersededFailure(directoryIdText)
-        }
-        if (!this.#runtime.closed && !flight.invalidated) {
-          this.#cache.recordPage(page, validator)
-        }
-      }
+      await this.#runtime.publishVerifiedBrowsePage(
+        directoryIdText,
+        () => !flight.invalidated,
+        () => this.#cache.recordPage(page, validator),
+      )
       return page
     } catch (error) {
       return this.#handleStepError(directoryIdText, flight, error)
@@ -535,8 +519,13 @@ export class CatalogBrowseCoordinator {
       return await this.#runtime.failProtocol(error.reason)
     }
     if (error instanceof DirectoryFailureError && !flight.invalidated) {
-      this.deleteDirectory(directoryIdText)
-      await this.#runtime.persistBrowseFailure(directoryIdText, error.failure, error)
+      await this.#runtime.persistBrowseFailure(
+        directoryIdText,
+        error.failure,
+        error,
+        () => !flight.invalidated,
+        () => this.deleteDirectory(directoryIdText),
+      )
     }
     throw error
   }

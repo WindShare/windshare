@@ -384,15 +384,12 @@ export class CatalogClient {
 
   async #cleanupFailedLoad(directoryIdText: string, error: unknown): Promise<void> {
     if (error instanceof DirectoryFailureError) {
-      this.#browse.deleteDirectory(directoryIdText)
-      const cached = this.#runtime.cachedFailure(error.failure)
-      await this.#runtime.store.storeFailure(cached).catch((persistenceError: unknown) => {
-        throw new AggregateError(
-          [error, persistenceError],
-          'Authenticated directory failure could not be persisted',
-          { cause: error },
-        )
-      })
+      await this.#runtime.persistLoadFailure(
+        directoryIdText,
+        error.failure,
+        error,
+        () => this.#browse.deleteDirectory(directoryIdText),
+      )
       return
     }
     await this.#runtime.store.abort(directoryIdText).catch((cleanupError: unknown) => {
