@@ -69,7 +69,7 @@ type DirectoryPage struct {
 }
 
 func (p DirectoryPage) HasMore() bool {
-	return p.PageCount > 0 && p.PageIndex+1 < p.PageCount
+	return p.PageCount > 0 && p.PageIndex < p.PageCount-1
 }
 
 type SessionRequest struct {

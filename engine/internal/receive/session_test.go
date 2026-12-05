@@ -684,3 +684,32 @@ func TestSessionIncrementalCursorBrowseCacheAndPrefetch(t *testing.T) {
 		}
 	})
 }
+
+func TestDirectoryPageHasMore(t *testing.T) {
+	tests := []struct {
+		name  string
+		index uint32
+		count uint32
+		want  bool
+	}{
+		{name: "zero page count", index: 0, count: 0, want: false},
+		{name: "single page", index: 0, count: 1, want: false},
+		{name: "first of multi-page", index: 0, count: 3, want: true},
+		{name: "middle of multi-page", index: 1, count: 3, want: true},
+		{name: "last of multi-page", index: 2, count: 3, want: false},
+		{name: "index beyond page count", index: 3, count: 3, want: false},
+		{name: "max index with single page does not wrap", index: math.MaxUint32, count: 1, want: false},
+		{name: "max index with multi-page does not wrap", index: math.MaxUint32, count: 2, want: false},
+		{name: "max index equals max count", index: math.MaxUint32, count: math.MaxUint32, want: false},
+		{name: "penultimate of max count", index: math.MaxUint32 - 2, count: math.MaxUint32, want: true},
+		{name: "last of max count", index: math.MaxUint32 - 1, count: math.MaxUint32, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			page := DirectoryPage{PageIndex: tc.index, PageCount: tc.count}
+			if got := page.HasMore(); got != tc.want {
+				t.Fatalf("DirectoryPage{PageIndex: %d, PageCount: %d}.HasMore() = %v, want %v", tc.index, tc.count, got, tc.want)
+			}
+		})
+	}
+}
