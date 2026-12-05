@@ -36,7 +36,6 @@ enum ButtonLeading {
 #[derive(Clone, Copy, Default)]
 pub enum ButtonStyle {
     Primary,
-    Accent,
     Contrast,
     #[default]
     Secondary,
@@ -66,14 +65,6 @@ impl ButtonStyle {
                 hover_foreground: theme.action_text(),
                 border: theme.action_surface(),
                 focus: theme.action_text(),
-            },
-            Self::Accent => ButtonColors {
-                background: theme.accent_text(),
-                foreground: theme.surface(),
-                hover: theme.accent_text().blend(theme.text().opacity(0.18)),
-                hover_foreground: theme.surface(),
-                border: theme.accent_text(),
-                focus: theme.surface(),
             },
             Self::Contrast => ButtonColors {
                 background: theme.text(),

@@ -240,12 +240,7 @@ impl Desktop {
         let metadata = row()
             .flex_wrap()
             .gap(px(7.))
-            .child(theme.dot(status_tone))
-            .child(
-                theme
-                    .label(locale.text(status_text), table::META_SIZE)
-                    .text_color(theme.muted_text()),
-            )
+            .child(theme.badge(locale.text(status_text), status_tone))
             .when(directory && !session.entries.is_empty(), |el| {
                 let count = locale.directory_item_count(
                     session.entries.len(),
@@ -495,7 +490,7 @@ impl Desktop {
             (
                 locale.receive_selection_action(summary.folders, summary.files, summary.excluded),
                 Icon::Download,
-                ButtonStyle::Accent,
+                ButtonStyle::Primary,
             )
         } else if footer.completed_scope == CompletedScopeMatch::ExactScope {
             (
@@ -507,7 +502,7 @@ impl Desktop {
             let style = if footer.completed_scope == CompletedScopeMatch::WholeShare {
                 ButtonStyle::Secondary
             } else {
-                ButtonStyle::Accent
+                ButtonStyle::Primary
             };
             (
                 locale.text(Text::ReceiveCurrentFolder).to_owned(),
@@ -518,7 +513,7 @@ impl Desktop {
             (
                 locale.text(Text::ReceiveAll).to_owned(),
                 Icon::Download,
-                ButtonStyle::Accent,
+                ButtonStyle::Primary,
             )
         };
 

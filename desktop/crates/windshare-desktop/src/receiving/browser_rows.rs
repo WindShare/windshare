@@ -194,7 +194,7 @@ impl Desktop {
         .border_b_1()
         .border_color(theme.border().opacity(0.55))
         .when(state != EntrySelectionState::Unselected, |el| {
-            el.bg(Tone::Mint.surface(theme))
+            el.bg(table::SELECTION_TONE.surface(theme))
         })
     }
 
@@ -209,10 +209,10 @@ impl Desktop {
     ) -> Stateful<Div> {
         let is_dir = entry.kind == ReceiveEntryKind::Directory;
         let action = OpenEntry::for_entry(entry, session);
-        let (symbol, ink) = if is_dir {
-            (Icon::Folder, Tone::Peach.text(theme))
+        let (symbol, tone) = if is_dir {
+            (Icon::Folder, Tone::Peach)
         } else {
-            (file_icon_for_name(&entry.name).0, theme.muted_text())
+            file_icon_for_name(&entry.name)
         };
         let long = display_width_columns(&display_name) > LONG_NAME_TOOLTIP_COLUMNS;
         let previewable = matches!(action, Some(OpenEntry::Preview(_)));
@@ -241,7 +241,7 @@ impl Desktop {
             } else {
                 theme.text()
             })
-            .child(icon(symbol, table::ICON_SIZE).text_color(ink))
+            .child(theme.icon_tile(symbol, tone, table::ICON_TILE_SIZE))
             .child(div().min_w_0().truncate().child(display_name))
             .when(is_dir, |el| {
                 el.child(icon(Icon::Chevron, 12.).text_color(theme.muted_text()))

@@ -6,10 +6,11 @@ use crate::{
 use gpui::{
     App, ClickEvent, Div, ElementId, SharedString, Stateful, Toggled, Window, div, prelude::*, px,
 };
-use windshare_ui::{Icon, StatefulHover, Theme, icon, row};
+use windshare_ui::{Icon, StatefulHover, Theme, Tone, icon, row};
 
 pub(super) const GUTTER: f32 = 24.;
-pub(super) const ICON_SIZE: f32 = 20.;
+pub(super) const ICON_TILE_SIZE: f32 = 32.;
+pub(super) const SELECTION_TONE: Tone = Tone::Lavender;
 pub(super) const NAME_GAP: f32 = 10.;
 pub(super) const ROW_HEIGHT: f32 = 44.;
 pub(super) const META_SIZE: f32 = 13.;
@@ -52,23 +53,24 @@ pub(super) fn selection_control(
     toggle: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
 ) -> Stateful<Div> {
     let active = state != EntrySelectionState::Unselected;
-    let ink = theme.surface();
+    let surface = theme.surface();
+    let accent = SELECTION_TONE.text(theme);
     let mark = row()
         .justify_center()
         .size(px(CHECK_SIZE))
         .rounded(px(4.))
         .border_1()
         .border_color(if active {
-            theme.accent_text()
+            accent
         } else {
             theme.muted_text().opacity(0.78)
         })
-        .bg(if active { theme.accent_text() } else { ink })
+        .bg(if active { accent } else { surface })
         .when(state == EntrySelectionState::Selected, |el| {
-            el.child(icon(Icon::Check, 12.).text_color(ink))
+            el.child(icon(Icon::Check, 12.).text_color(surface))
         })
         .when(state == EntrySelectionState::Mixed, |el| {
-            el.child(div().w(px(8.)).h(px(2.)).rounded_full().bg(ink))
+            el.child(div().w(px(8.)).h(px(2.)).rounded_full().bg(surface))
         });
 
     row()
@@ -90,8 +92,8 @@ pub(super) fn selection_control(
             el.cursor_pointer()
                 .focusable()
                 .tab_index(0)
-                .hover_tracked(window, |s| s.bg(theme.accent_text().opacity(0.06)))
-                .focus_visible(|s| s.bg(theme.selection()))
+                .hover_tracked(window, |s| s.bg(SELECTION_TONE.accent(theme).opacity(0.22)))
+                .focus_visible(|s| s.bg(SELECTION_TONE.accent(theme).opacity(0.5)))
                 .on_click(toggle)
         })
         .child(mark)
@@ -140,7 +142,7 @@ impl Desktop {
                 })
             });
         let name = row()
-            .pl(px(ICON_SIZE + NAME_GAP))
+            .pl(px(ICON_TILE_SIZE + NAME_GAP))
             .gap(px(NAME_GAP))
             .child(
                 theme
@@ -152,7 +154,7 @@ impl Desktop {
                 el.child(
                     theme
                         .label(detail, META_SIZE)
-                        .text_color(theme.accent_text())
+                        .text_color(SELECTION_TONE.text(theme))
                         .truncate(),
                 )
             });
