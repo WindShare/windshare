@@ -21,7 +21,7 @@ func TestReadTerminalGenerationValidatesScopeCompletenessAndUsage(t *testing.T) 
 	meter, _ := NewMeter(limits)
 	var visited []catalog.NodeID
 	result, err := ReadTerminalGeneration(
-		context.Background(), cursor, share, directory, meter,
+		context.Background(), cursor, share, directory, meter, page.EstimatedMemoryBytes(),
 		func(entry catalog.Entry) error {
 			visited = append(visited, entry.NodeID())
 			return nil
@@ -39,11 +39,18 @@ func TestReadTerminalGenerationValidatesScopeCompletenessAndUsage(t *testing.T) 
 	if result.PageCommitments()[0].IsZero() || (TerminalGeneration{}).PageCommitments() != nil {
 		t.Fatal("terminal generation exposed mutable commitment state")
 	}
-	if single, ok := result.SinglePage(); !ok || single.Commitment() != page.Commitment() {
-		t.Fatalf("SinglePage() = (%+v, %v), want cached single page", single, ok)
+	retained, ok := result.RetainedPages()
+	if !ok || len(retained) != 1 || retained[0].Commitment() != page.Commitment() ||
+		result.RetainedPageBytes() != page.EstimatedMemoryBytes() {
+		t.Fatalf("RetainedPages() = (%+v, %v, bytes=%d), want cached single page",
+			retained, ok, result.RetainedPageBytes())
 	}
-	if _, ok := (TerminalGeneration{}).SinglePage(); ok {
-		t.Fatal("zero TerminalGeneration exposed SinglePage")
+	retained[0] = catalog.CatalogPage{}
+	if again, ok := result.RetainedPages(); !ok || len(again) != 1 || again[0].Commitment() != page.Commitment() {
+		t.Fatal("terminal generation exposed mutable retained page slice")
+	}
+	if _, ok := (TerminalGeneration{}).RetainedPages(); ok || (TerminalGeneration{}).RetainedPageBytes() != 0 {
+		t.Fatal("zero TerminalGeneration exposed RetainedPages")
 	}
 	if !cursor.closed {
 		t.Fatal("terminal generation cursor was not closed")
@@ -82,7 +89,7 @@ func TestReadTerminalGenerationDistinguishesEveryBudgetFromIntegrityFailure(t *t
 			cursor := &walkCursor{pages: []catalog.CatalogPage{page}}
 			visited := 0
 			result, err := ReadTerminalGeneration(
-				context.Background(), cursor, share, directory, meter,
+				context.Background(), cursor, share, directory, meter, NoPageRetention,
 				func(catalog.Entry) error { visited++; return nil },
 			)
 			if err != nil || result.Exhausted != test.want || visited != 0 ||
@@ -98,10 +105,13 @@ func TestReadTerminalGenerationDistinguishesEveryBudgetFromIntegrityFailure(t *t
 		meter, _ := NewMeter(mustWalkLimits(t, 1, 2, omitted.EstimatedMemoryBytes()))
 		result, err := ReadTerminalGeneration(
 			context.Background(), &walkCursor{pages: []catalog.CatalogPage{omitted}},
-			share, directory, meter, func(catalog.Entry) error { return nil },
+			share, directory, meter, NoPageRetention, func(catalog.Entry) error { return nil },
 		)
 		if err != nil || !result.Validated || result.Directory.OmittedCount() != 1 {
 			t.Fatalf("result=%+v err=%v", result, err)
+		}
+		if _, ok := result.RetainedPages(); ok || result.RetainedPageBytes() != 0 {
+			t.Fatal("NoPageRetention retained pages")
 		}
 	})
 
@@ -110,7 +120,7 @@ func TestReadTerminalGenerationDistinguishesEveryBudgetFromIntegrityFailure(t *t
 		wrong := walkID[catalog.DirectoryID](9)
 		_, err := ReadTerminalGeneration(
 			context.Background(), &walkCursor{pages: []catalog.CatalogPage{page}},
-			share, wrong, meter, func(catalog.Entry) error { return nil },
+			share, wrong, meter, page.EstimatedMemoryBytes(), func(catalog.Entry) error { return nil },
 		)
 		if !errors.Is(err, ErrTerminalGenerationIntegrity) {
 			t.Fatalf("wrong-scope err=%v", err)
@@ -133,6 +143,7 @@ func TestReadTerminalGenerationRejectsInvalidPageBeforeBudgetFallback(t *testing
 		share,
 		directory,
 		meter,
+		page.EstimatedMemoryBytes()*2,
 		func(catalog.Entry) error {
 			visited++
 			return nil
@@ -181,6 +192,7 @@ func TestReadTerminalGenerationPageBudgetFallsBackForAValidContinuation(t *testi
 		share,
 		directory,
 		meter,
+		firstPage.EstimatedMemoryBytes()+secondPage.EstimatedMemoryBytes(),
 		func(catalog.Entry) error {
 			visited++
 			return nil
@@ -191,25 +203,44 @@ func TestReadTerminalGenerationPageBudgetFallsBackForAValidContinuation(t *testi
 		t.Fatalf("result=%+v visited=%d closed=%v err=%v", result, visited, cursor.closed, err)
 	}
 
-	fullMeter, _ := NewMeter(mustWalkLimits(
-		t,
-		2,
-		2,
-		firstPage.EstimatedMemoryBytes()+secondPage.EstimatedMemoryBytes(),
-	))
+	totalBytes := firstPage.EstimatedMemoryBytes() + secondPage.EstimatedMemoryBytes()
+	fullMeter, _ := NewMeter(mustWalkLimits(t, 2, 2, totalBytes))
 	fullResult, err := ReadTerminalGeneration(
 		context.Background(),
 		&walkCursor{pages: []catalog.CatalogPage{firstPage, secondPage}},
 		share,
 		directory,
 		fullMeter,
+		totalBytes,
 		func(catalog.Entry) error { return nil },
 	)
 	if err != nil || !fullResult.Validated || len(fullResult.PageCommitments()) != 2 {
 		t.Fatalf("multi-page result=%+v err=%v", fullResult, err)
 	}
-	if _, ok := fullResult.SinglePage(); ok {
-		t.Fatal("multi-page terminal generation retained a single page")
+	retained, ok := fullResult.RetainedPages()
+	if !ok || len(retained) != 2 || retained[0].Commitment() != firstPage.Commitment() ||
+		retained[1].Commitment() != secondPage.Commitment() || fullResult.RetainedPageBytes() != totalBytes {
+		t.Fatalf("multi-page retained=(%d, %v, bytes=%d), want 2 pages (%d bytes)",
+			len(retained), ok, fullResult.RetainedPageBytes(), totalBytes)
+	}
+
+	// Exceeding the retention budget by even one byte must drop buffered pages
+	// and fall back to streaming commitments without failing validation.
+	streamingMeter, _ := NewMeter(mustWalkLimits(t, 2, 2, totalBytes))
+	streamingResult, err := ReadTerminalGeneration(
+		context.Background(),
+		&walkCursor{pages: []catalog.CatalogPage{firstPage, secondPage}},
+		share,
+		directory,
+		streamingMeter,
+		totalBytes-1,
+		func(catalog.Entry) error { return nil },
+	)
+	if err != nil || !streamingResult.Validated || len(streamingResult.PageCommitments()) != 2 {
+		t.Fatalf("streaming multi-page result=%+v err=%v", streamingResult, err)
+	}
+	if _, ok := streamingResult.RetainedPages(); ok || streamingResult.RetainedPageBytes() != 0 {
+		t.Fatal("over-budget multi-page terminal generation retained pages")
 	}
 }
 
@@ -226,7 +257,7 @@ func TestReadTerminalGenerationClosesOnVisitorAndTransportFailure(t *testing.T) 
 		visitorErr := errors.New("visitor")
 		cursor := &walkCursor{pages: []catalog.CatalogPage{page}}
 		_, err := ReadTerminalGeneration(
-			context.Background(), cursor, share, directory, meter,
+			context.Background(), cursor, share, directory, meter, page.EstimatedMemoryBytes(),
 			func(catalog.Entry) error { return visitorErr },
 		)
 		if !errors.Is(err, visitorErr) || !cursor.closed {
@@ -240,7 +271,7 @@ func TestReadTerminalGenerationClosesOnVisitorAndTransportFailure(t *testing.T) 
 		closeErr := errors.New("close")
 		cursor := &walkCursor{nextErr: nextErr, closeErr: closeErr}
 		_, err := ReadTerminalGeneration(
-			context.Background(), cursor, share, directory, meter,
+			context.Background(), cursor, share, directory, meter, NoPageRetention,
 			func(catalog.Entry) error { return nil },
 		)
 		if !errors.Is(err, nextErr) || !errors.Is(err, closeErr) || !cursor.closed {
@@ -268,7 +299,7 @@ func TestCatalogWalkClosedContracts(t *testing.T) {
 	_, err := ReadTerminalGeneration(
 		context.Background(), nil,
 		walkID[catalog.ShareInstance](1), walkID[catalog.DirectoryID](2),
-		meter, func(catalog.Entry) error { return nil },
+		meter, NoPageRetention, func(catalog.Entry) error { return nil },
 	)
 	if !errors.Is(err, ErrInvalidTerminalGenerationWalk) {
 		t.Fatalf("nil cursor err=%v", err)

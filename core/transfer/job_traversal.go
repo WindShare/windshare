@@ -272,6 +272,7 @@ type jobRun struct {
 	discoveryFault                 fault.Fault
 	catalogTraversalComplete       bool
 	rootGeneration                 catalog.DirectoryGeneration
+	replayCacheRemaining           uint64
 	// This sender-authenticity ledger covers every discovered catalog node,
 	// including nodes never admitted to output. Destination-mutation claims belong
 	// exclusively behind DirectTreeSession and must never be merged into this ledger.
@@ -295,6 +296,7 @@ func newJobRun(job *TransferJob, callerCtx context.Context) (*jobRun, error) {
 		matchedFiles:           make(map[catalog.FileID]struct{}),
 		unmatchedOpaqueTargets: job.rules.selectedOpaqueTargetCount(),
 		activeDirectories:      make(map[catalog.DirectoryID]struct{}),
+		replayCacheRemaining:   job.replayCacheBytes,
 		nodeLedger:             ledger,
 	}
 	if job.rules.requiresOpaqueSelectionSearch() {

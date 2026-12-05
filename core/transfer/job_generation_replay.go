@@ -8,21 +8,38 @@ import (
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 )
 
-// replayGeneration turns terminal catalog evidence into bounded work. Single-page
-// generations replay directly from the already-authenticated page without extra
-// network round-trips; multi-page generations reopen a streaming cursor and verify
-// each page commitment so large directories remain O(1) pages in memory.
+// replayGeneration turns terminal catalog evidence into bounded work.
+// Generations that fit within the shared active-stack replay budget replay
+// directly from already-authenticated pages without extra network round-trips;
+// larger generations reopen a streaming cursor and verify each page commitment
+// so oversized directories remain O(1) pages in memory. Empty phases proven
+// absent during the terminal walk are skipped in both paths.
 func (discovery *incrementalDirectoryDiscovery) replayGeneration(
 	ctx context.Context,
 	admission DirectoryAdmission,
 	materialization MaterializedDirectoryClaim,
 ) (bool, error) {
+	defer discovery.releaseRetainedPages()
+	if err := context.Cause(ctx); err != nil {
+		return false, fault.FromCancellation(ctx, err)
+	}
 	if discovery.request.mode == incrementalDiscoveryOpaqueProbe {
 		return discovery.replayOpaqueSelectionProbe(ctx)
 	}
 	selectedSubtree := discovery.request.selected || discovery.selection.files != 0
-	for _, phase := range [...]generationReplayPhase{replayGenerationFiles, replayGenerationDirectories} {
-		phaseSelected, err := discovery.replayGenerationPhase(ctx, admission, materialization, phase)
+	if discovery.selection.files != 0 {
+		phaseSelected, err := discovery.replayGenerationPhase(
+			ctx, admission, materialization, replayGenerationFiles,
+		)
+		if err != nil {
+			return false, err
+		}
+		selectedSubtree = selectedSubtree || phaseSelected
+	}
+	if discovery.descendantDiscoveryPending {
+		phaseSelected, err := discovery.replayGenerationPhase(
+			ctx, admission, materialization, replayGenerationDirectories,
+		)
 		if err != nil {
 			return false, err
 		}
@@ -35,7 +52,7 @@ func (discovery *incrementalDirectoryDiscovery) replayOpaqueSelectionProbe(
 	ctx context.Context,
 ) (bool, error) {
 	selectedSubtree := discovery.opaqueSelectionFound
-	if !discovery.run.allOpaqueSelectionTargetsMatched() {
+	if discovery.descendantDiscoveryPending && !discovery.run.allOpaqueSelectionTargetsMatched() {
 		phaseSelected, err := discovery.replayGenerationPhase(
 			ctx, DirectoryAdmission{}, MaterializedDirectoryClaim{}, replayGenerationDirectories,
 		)
@@ -73,11 +90,8 @@ func (discovery *incrementalDirectoryDiscovery) replayGenerationPhase(
 	materialization MaterializedDirectoryClaim,
 	phase generationReplayPhase,
 ) (selected bool, resultErr error) {
-	if discovery.hasSinglePage {
-		if err := context.Cause(ctx); err != nil {
-			return false, fault.FromCancellation(ctx, err)
-		}
-		return discovery.replayPage(ctx, discovery.singlePage, admission, materialization, phase)
+	if len(discovery.retainedPages) != 0 {
+		return discovery.replayRetainedPages(ctx, admission, materialization, phase)
 	}
 	cursor, rawOpenErr := discovery.run.job.catalog.OpenDirectoryPages(ctx, discovery.request.directory)
 	err := normalizeCatalogBoundary(ctx, rawOpenErr)
@@ -109,6 +123,37 @@ func (discovery *incrementalDirectoryDiscovery) replayGenerationPhase(
 		pageSelected, replayErr := discovery.replayPage(ctx, page, admission, materialization, phase)
 		if replayErr != nil {
 			return false, replayErr
+		}
+		selectedSubtree = selectedSubtree || pageSelected
+		if discovery.request.mode == incrementalDiscoveryOpaqueProbe &&
+			discovery.run.allOpaqueSelectionTargetsMatched() {
+			return selectedSubtree, nil
+		}
+	}
+	return selectedSubtree, nil
+}
+
+func (discovery *incrementalDirectoryDiscovery) replayRetainedPages(
+	ctx context.Context,
+	admission DirectoryAdmission,
+	materialization MaterializedDirectoryClaim,
+	phase generationReplayPhase,
+) (bool, error) {
+	selectedSubtree := false
+	// Free each page as soon as its final replay pass finishes so later
+	// subdirectories on the same directory share the reclaimed stack budget.
+	releaseAfterPage := phase == replayGenerationDirectories || !discovery.descendantDiscoveryPending
+	for index := range discovery.retainedPages {
+		if err := context.Cause(ctx); err != nil {
+			return false, fault.FromCancellation(ctx, err)
+		}
+		page := discovery.retainedPages[index]
+		pageSelected, err := discovery.replayPage(ctx, page, admission, materialization, phase)
+		if err != nil {
+			return false, err
+		}
+		if releaseAfterPage {
+			discovery.releaseRetainedPage(index)
 		}
 		selectedSubtree = selectedSubtree || pageSelected
 		if discovery.request.mode == incrementalDiscoveryOpaqueProbe &&

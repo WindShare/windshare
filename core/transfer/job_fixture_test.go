@@ -299,6 +299,7 @@ type testTransferJobConfig struct {
 	ProtocolSessionID     protocolsession.ProtocolSessionID
 	FileQueueCapacity     int
 	GenerationReplayPages int
+	ReplayCacheBytes      *uint64
 	Catalog               CatalogReader
 	Revisions             RevisionClient
 	Blocks                RangeReader
@@ -354,7 +355,11 @@ func newTestTransferJob(t *testing.T, config testTransferJobConfig) (*TransferJo
 		}
 		config.JobID = jobID
 	}
-	return NewTransferJob(config.production())
+	job, err := NewTransferJob(config.production())
+	if err == nil && config.ReplayCacheBytes != nil {
+		job.replayCacheBytes = *config.ReplayCacheBytes
+	}
+	return job, err
 }
 
 type jobOutput struct {

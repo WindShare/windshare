@@ -16,6 +16,8 @@ type interruptedReplayCatalog struct {
 	CatalogReader
 	ready         chan struct{}
 	interruptOpen bool
+	targetOpen    int
+	blockPage     int
 	opens         int
 }
 
@@ -24,10 +26,7 @@ func (source *interruptedReplayCatalog) OpenDirectoryPages(
 	directory catalog.DirectoryID,
 ) (catalog.DirectoryPageCursor, error) {
 	source.opens++
-	// The terminal read and file replay must finish before the worker is allowed
-	// to fail. This fixes the interruption at the directory replay boundary.
-	const directoryReplayOpen = 3
-	if source.opens != directoryReplayOpen {
+	if source.opens != source.targetOpen {
 		return source.CatalogReader.OpenDirectoryPages(ctx, directory)
 	}
 	if source.interruptOpen {
@@ -39,18 +38,26 @@ func (source *interruptedReplayCatalog) OpenDirectoryPages(
 	if err != nil {
 		return nil, err
 	}
-	return &interruptedReplayCursor{DirectoryPageCursor: cursor, ready: source.ready}, nil
+	return &interruptedReplayCursor{
+		DirectoryPageCursor: cursor, ready: source.ready, blockPage: source.blockPage,
+	}, nil
 }
 
 type interruptedReplayCursor struct {
 	catalog.DirectoryPageCursor
-	ready chan struct{}
+	ready     chan struct{}
+	blockPage int
+	nextCalls int
 }
 
 func (cursor *interruptedReplayCursor) Next(ctx context.Context) (catalog.CatalogPage, bool, error) {
-	close(cursor.ready)
-	<-ctx.Done()
-	return catalog.CatalogPage{}, false, ctx.Err()
+	if cursor.nextCalls == cursor.blockPage {
+		close(cursor.ready)
+		<-ctx.Done()
+		return catalog.CatalogPage{}, false, ctx.Err()
+	}
+	cursor.nextCalls++
+	return cursor.DirectoryPageCursor.Next(ctx)
 }
 
 type replayGatedRangeReader struct {
@@ -74,12 +81,42 @@ func (reader replayGatedRangeReader) ReadRange(
 }
 
 func TestTransferJobPreservesWorkerStopDuringCatalogReplay(t *testing.T) {
-	for _, boundary := range []string{"open", "next"} {
-		t.Run(boundary, func(t *testing.T) {
+	for _, test := range []struct {
+		name              string
+		interruptOpen     bool
+		withChild         bool
+		targetOpen        int
+		blockPage         int
+		wantDiscovery     DiscoveryStatus
+		wantDiscoveryFail bool
+	}{
+		{
+			// Leaf multi-page root with streaming replay: page 0 enqueues
+			// file.bin, then page 1 blocks in cursor.Next while the worker
+			// fails. Authenticated leaf discovery remains complete.
+			name:          "next",
+			targetOpen:    2,
+			blockPage:     1,
+			wantDiscovery: DiscoveryComplete,
+		},
+		{
+			// Multi-page root with a subdirectory and streaming replay: file
+			// replay (open #2) enqueues file.bin, then directory replay
+			// (open #3) blocks in OpenDirectoryPages while the worker fails.
+			name:              "open",
+			interruptOpen:     true,
+			withChild:         true,
+			targetOpen:        3,
+			wantDiscovery:     DiscoveryFailed,
+			wantDiscoveryFail: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			share := transferID[catalog.ShareInstance](0x91)
 			root := transferID[catalog.DirectoryID](0x92)
 			file := transferID[catalog.FileID](0x93)
 			other := transferID[catalog.FileID](0x94)
+			child := transferID[catalog.DirectoryID](0x96)
 			descriptor := jobDescriptor(t, share, file, 1, 1)
 			opened, err := NewOpenedRevision(transferID[RevisionHandle](0x95), descriptor)
 			if err != nil {
@@ -89,26 +126,42 @@ func TestTransferJobPreservesWorkerStopDuringCatalogReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			snapshots := map[catalog.DirectoryID]catalog.DirectorySnapshot{
+				root: multiPageJobSnapshot(
+					t, share, root, 1,
+					jobEntry(t, file, "file.bin", 1),
+					jobEntry(t, other, "other.bin", 1),
+				),
+			}
+			if test.withChild {
+				rules, err = NewSelectionRules(true, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				snapshots[root] = multiPageJobSnapshot(
+					t, share, root, 1,
+					jobEntry(t, file, "file.bin", 1),
+					jobDirectoryEntry(t, child, "sub"),
+				)
+				snapshots[child] = jobSnapshot(t, share, child, 2)
+			}
 			output := newJobOutput(share)
 			output.transactionScript.commitErr = outputFailure(
 				fault.ScopeFileLocal, fault.OutputStateIO, errors.New("publication authority was lost"),
 			)
 			ready := make(chan struct{})
-			// Multi-page root exercises streaming cursor replay on open #3.
 			baseCatalog := failingCatalog{
-				snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{
-					root: multiPageJobSnapshot(
-						t, share, root, 1,
-						jobEntry(t, file, "file.bin", 1),
-						jobEntry(t, other, "other.bin", 1),
-					),
-				},
-				failures: make(map[catalog.DirectoryID]error),
+				snapshots: snapshots,
+				failures:  make(map[catalog.DirectoryID]error),
 			}
 			job, err := newTestTransferJob(t, testTransferJobConfig{
 				ShareInstance: share, SyntheticRoot: root, Rules: rules,
+				ReplayCacheBytes: new(uint64(0)),
 				Catalog: &interruptedReplayCatalog{
-					CatalogReader: baseCatalog, ready: ready, interruptOpen: boundary == "open",
+					CatalogReader: baseCatalog, ready: ready,
+					interruptOpen: test.interruptOpen,
+					targetOpen:    test.targetOpen,
+					blockPage:     test.blockPage,
 				},
 				Revisions: &jobRevisionClient{
 					opened: map[catalog.FileID]OpenedRevision{file: opened}, failures: make(map[catalog.FileID]error),
@@ -139,9 +192,10 @@ func TestTransferJobPreservesWorkerStopDuringCatalogReplay(t *testing.T) {
 					discoveryRec = rec
 				}
 			}
-			if result.Progress.Discovery != DiscoveryComplete || !discoveryRec.Valid() ||
-				discoveryRec.Payload().Get("discovery").Text() != DiscoveryComplete.DiagnosticName() ||
-				discoveryRec.Payload().Get("failed").Bool() || discoveryRec.Payload().Get("fault").Present() {
+			if result.Progress.Discovery != test.wantDiscovery || !discoveryRec.Valid() ||
+				discoveryRec.Payload().Get("discovery").Text() != test.wantDiscovery.DiagnosticName() ||
+				discoveryRec.Payload().Get("failed").Bool() != test.wantDiscoveryFail ||
+				discoveryRec.Payload().Get("fault").Present() != test.wantDiscoveryFail {
 				t.Fatalf("authenticated discovery status=%v rec=%+v", result.Progress.Discovery, discoveryRec)
 			}
 			transaction := output.transactions["windshare/file.bin"]

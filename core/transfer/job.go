@@ -30,6 +30,11 @@ const (
 	DefaultGenerationReplayPages = catalog.MaxDirectoryEntries
 	defaultGenerationReplayBytes = 256 << 20
 	MaximumGenerationReplayPages = catalog.MaxDirectoryEntries
+	// DefaultGenerationReplayCacheBytes bounds authenticated catalog pages kept
+	// in memory across the active directory recursion stack, matching the
+	// receiver session prefetch cap so ordinary multi-page directories replay
+	// without reopening network cursors while deep or huge trees stay bounded.
+	DefaultGenerationReplayCacheBytes uint64 = 1 << 20
 )
 
 var (
@@ -265,6 +270,7 @@ type TransferJob struct {
 	settlementTimeout  time.Duration
 	queueCapacity      int
 	replayPageCapacity int
+	replayCacheBytes   uint64
 	catalogWalkLimits  catalogwalk.Limits
 	projector          ordinaryoutput.ArtifactPathProjector
 	coordinates        directTreeCoordinateProjector
@@ -332,6 +338,7 @@ func NewTransferJob(config TransferJobConfig) (*TransferJob, error) {
 		catalog:       config.Catalog, revisions: config.Revisions, blocks: config.Blocks,
 		outputAuthority:   config.Materializer,
 		settlementTimeout: timeout, queueCapacity: queueCapacity, replayPageCapacity: replayPageCapacity,
+		replayCacheBytes:  DefaultGenerationReplayCacheBytes,
 		catalogWalkLimits: walkLimits, projector: projector, coordinates: coordinates,
 		diagnostics: config.Diagnostics, revisionWait: revisionWait, progress: newReceiveProgressTracker(),
 	}, nil

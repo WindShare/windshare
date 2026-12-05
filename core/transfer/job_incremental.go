@@ -37,8 +37,8 @@ type incrementalDirectoryDiscovery struct {
 	generation                 catalog.DirectoryGeneration
 	omittedCount               uint64
 	commitments                []catalog.PageCommitment
-	singlePage                 catalog.CatalogPage
-	hasSinglePage              bool
+	retainedPages              []catalog.CatalogPage
+	retainedPageBytes          uint64
 	selection                  discoveredSelection
 	descendantAdmission        bool
 	descendantDiscoveryPending bool
@@ -158,6 +158,7 @@ func (r *jobRun) discoverIncrementalDirectory(
 		run: r, queue: queue, request: request, checkpoint: checkpoint,
 		selection: newDiscoveredSelection(),
 	}
+	defer discovery.releaseRetainedPages()
 	meter, ok := catalogwalk.NewMeter(r.job.catalogWalkLimits)
 	if !ok {
 		return false, fault.DependencyContract(ErrGenerationReplayBudget)
@@ -217,6 +218,7 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 		discovery.run.job.share,
 		discovery.request.directory,
 		meter,
+		discovery.run.replayCacheRemaining,
 		discovery.acceptEntry,
 	)
 	if err != nil {
@@ -252,9 +254,45 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 			ctx, discovery.checkpoint, discovery.request.directory, discovery.request.path, failure,
 		)
 	}
-	discovery.singlePage, discovery.hasSinglePage = result.SinglePage()
+	discovery.adoptRetainedPages(result)
 	discovery.beginGeneration(discovery.generation)
 	return true, nil
+}
+
+func (discovery *incrementalDirectoryDiscovery) adoptRetainedPages(result catalogwalk.TerminalGeneration) {
+	pages, ok := result.RetainedPages()
+	if !ok {
+		return
+	}
+	bytes := result.RetainedPageBytes()
+	if bytes == 0 || bytes > discovery.run.replayCacheRemaining {
+		return
+	}
+	discovery.retainedPages = pages
+	discovery.retainedPageBytes = bytes
+	discovery.run.replayCacheRemaining -= bytes
+}
+
+func (discovery *incrementalDirectoryDiscovery) releaseRetainedPage(index int) {
+	if index < 0 || index >= len(discovery.retainedPages) {
+		return
+	}
+	page := discovery.retainedPages[index]
+	if page.ShareInstance().IsZero() {
+		return
+	}
+	pageBytes := min(page.EstimatedMemoryBytes(), discovery.retainedPageBytes)
+	discovery.retainedPages[index] = catalog.CatalogPage{}
+	discovery.retainedPageBytes -= pageBytes
+	discovery.run.replayCacheRemaining += pageBytes
+}
+
+func (discovery *incrementalDirectoryDiscovery) releaseRetainedPages() {
+	if discovery.retainedPageBytes != 0 {
+		discovery.run.replayCacheRemaining += discovery.retainedPageBytes
+		discovery.retainedPageBytes = 0
+	}
+	discovery.retainedPages = nil
 }
 
 func (discovery *incrementalDirectoryDiscovery) beginGeneration(generation catalog.DirectoryGeneration) {

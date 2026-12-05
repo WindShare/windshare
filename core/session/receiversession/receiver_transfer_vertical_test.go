@@ -3,11 +3,14 @@ package receiversession
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/internal/testoutputroot"
 	"github.com/windshare/windshare/core/session/catalogflow"
+	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -241,5 +244,209 @@ func TestResolveShapeAndTransferJobReuseRootCatalogPageOnce(t *testing.T) {
 	receiver.BeginClose()
 	if _, ok := receiver.takePrefetchedDirectory(fixture.syntheticRoot); ok {
 		t.Fatal("BeginClose retained prefetched directory pages")
+	}
+}
+
+func newMultiPageVerticalCatalogService(
+	t *testing.T,
+	fixture *verticalFixture,
+	extraSiblings int,
+) *catalogflow.AddressedSenderService {
+	t.Helper()
+	processBudget, _ := catalog.NewBudgetAccount("process", catalog.DefaultProcessBudgetLimits())
+	shareBudget, _ := catalog.NewBudgetAccount("share", catalog.DefaultShareBudgetLimits())
+	startupBudget, _ := catalog.NewBudgetAccount("startup", catalog.DefaultSessionBudgetLimits())
+	store, err := catalog.NewCatalogStore(catalog.StoreConfig{
+		ShareInstance: fixture.share,
+		ProcessBudget: processBudget, ShareBudget: shareBudget,
+		FailureEncoder: catalogflow.CatalogFailureEncoder{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	locator, _ := catalog.NewSourceReference([]byte("object:"))
+	identity, _ := catalog.NewSourceIdentity([]byte("selected-directory"))
+	selected, err := catalog.NewDirectoryNodeRecord(
+		fixture.directoryID, fixture.syntheticRoot, "folder", locator, identity, catalog.ModifiedTime{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootCommit, err := catalog.NewSyntheticRootCommit(catalog.SyntheticRootCommitSpec{
+		ShareInstance: fixture.share, SyntheticRoot: fixture.syntheticRoot,
+		Generation: id16[catalog.DirectoryGeneration](6), SelectedRoots: []catalog.NodeRecord{selected},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitSyntheticRoot(context.Background(), rootCommit, startupBudget); err != nil {
+		t.Fatal(err)
+	}
+	sessionBudget, _ := catalog.NewBudgetAccount("catalog-session", catalog.DefaultSessionBudgetLimits())
+	scanner := catalog.DirectoryScannerFunc(func(ctx context.Context, request catalog.ScanRequest) (catalog.ScanResult, error) {
+		fileLocator, _ := catalog.NewSourceReference([]byte("object:file.bin"))
+		fileIdentity, _ := catalog.NewSourceIdentity([]byte("file-object"))
+		candidate, _ := catalog.NewVersionCandidate([]byte("file-version"))
+		if err := request.Children.Add(ctx, catalog.ScannedChild{
+			FileID: fixture.fileID, Name: "file.bin", SourceReference: fileLocator,
+			SourceIdentity: fileIdentity, VersionCandidate: candidate, ExpectedSize: uint64(len(fixture.fileData)),
+		}); err != nil {
+			return catalog.ScanResult{}, err
+		}
+		for index := range extraSiblings {
+			var siblingID catalog.FileID
+			siblingID[0] = 0x55
+			binary.BigEndian.PutUint32(siblingID[12:], uint32(index+1))
+			name := fmt.Sprintf("sibling-%03d.bin", index)
+			sibLocator, _ := catalog.NewSourceReference([]byte("object:" + name))
+			sibIdentity, _ := catalog.NewSourceIdentity([]byte("sibling-" + name))
+			if err := request.Children.Add(ctx, catalog.ScannedChild{
+				FileID: siblingID, Name: name, SourceReference: sibLocator,
+				SourceIdentity: sibIdentity, VersionCandidate: candidate, ExpectedSize: 1,
+			}); err != nil {
+				return catalog.ScanResult{}, err
+			}
+		}
+		return catalog.ScanResult{}, nil
+	})
+	source, err := catalogflow.NewCatalogStoreSource(catalogflow.CatalogStoreSourceConfig{
+		ShareInstance: fixture.share, Store: store, SessionBudget: sessionBudget, Scanner: scanner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := catalogflow.NewAddressedSenderService(fixture.share, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service
+}
+
+func TestResolveShapeAndTransferJobReuseMultiPageDirectoryOnce(t *testing.T) {
+	fixture := newVerticalFixture(t)
+	close(fixture.scanGate)
+	// 1 selected file + 256 siblings produces a 2-page directory (> MaxCatalogPageEntries).
+	multiPageService := newMultiPageVerticalCatalogService(t, fixture, catalog.MaxCatalogPageEntries)
+	senderCfg := fixture.senderConfig
+	senderCfg.Catalog = sendersession.CatalogFactoryFunc(func() (*catalogflow.AddressedSenderService, error) {
+		return multiPageService, nil
+	})
+	senderFactory, err := sendersession.NewFactory(senderCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := &countingCatalogVerifier{
+		inner: fixture.receiverConfig.CatalogVerifier,
+		calls: make(map[catalog.DirectoryID]int),
+	}
+	receiverCfg := fixture.receiverConfig
+	receiverCfg.CatalogVerifier = verifier
+	receiverFactory, err := NewFactory(receiverCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trackReceiverFactory(receiverFactory)
+	sender, receiver := connectVerticalPair(t, senderFactory, receiverFactory)
+	defer sender.Close()
+	defer receiver.Close()
+
+	rules, err := transfer.NewPathSelectionRules([]string{"folder/file.bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection, err := transfer.NewSelectionSpec(
+		receiver.Descriptor().ShareInstance(), receiver.Descriptor().SyntheticRoot(), rules,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision, err := receiver.ResolveOrdinaryOutputShape(
+		context.Background(), selection, ordinaryoutput.DefaultShapeProbeBudgetV1,
+	)
+	if err != nil || decision.Kind() != ordinaryoutput.ShapeSingleFile {
+		t.Fatalf("ResolveOrdinaryOutputShape = (%+v, %v)", decision, err)
+	}
+	if rootRPCs, folderRPCs := verifier.count(fixture.syntheticRoot), verifier.count(fixture.directoryID); rootRPCs != 1 || folderRPCs != 2 {
+		t.Fatalf("catalog RPCs after shape resolution: root=%d folder=%d, want 1 and 2", rootRPCs, folderRPCs)
+	}
+
+	artifact, err := transfer.MaterializeOrdinaryOutputShape(decision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runTransfer := func(t *testing.T, target *Runtime) {
+		t.Helper()
+		outputFixture := testoutputroot.New(t)
+		authority, err := osfs.NewOutputAuthority(osfs.OutputConfig{
+			RootPath: outputFixture.RootPath, CreateRoot: outputFixture.CreateRoot,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = authority.Close() })
+		if err := authority.BindDestination(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		lookup, err := authority.SelectOperation(context.Background(), selection, receivecontract.AutomaticOperation())
+		if err != nil || lookup.Kind() != osfs.OutputLookupCreateReady {
+			t.Fatalf("lookup = (%d, %v)", lookup.Kind(), err)
+		}
+		operation, err := lookup.Create(context.Background(), artifact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent, ok := operation.ReceiveIntent()
+		if !ok {
+			t.Fatal("missing receive intent")
+		}
+		jobID, err := transfer.NewTransferJobID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, err := target.NewTransferJob(intent, jobID, operation, diagnostics.Sink{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := job.Run(context.Background())
+		if result.Outcome != transfer.DirectTreeOutcomeSuccess || result.SucceededFiles != 1 {
+			t.Fatalf("transfer result = %+v", result)
+		}
+		written, err := os.ReadFile(filepath.Join(outputFixture.RootPath, "file.bin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(written, fixture.fileData) {
+			t.Fatal("downloaded file content mismatch")
+		}
+	}
+
+	// First transfer consumes shape-resolution prefetch for both pages and
+	// replays from bounded memory without issuing any live catalog RPCs.
+	runTransfer(t, receiver)
+	if rootRPCs, folderRPCs := verifier.count(fixture.syntheticRoot), verifier.count(fixture.directoryID); rootRPCs != 1 || folderRPCs != 2 {
+		t.Fatalf("catalog RPCs after prefetched transfer: root=%d folder=%d, want 1 and 2", rootRPCs, folderRPCs)
+	}
+
+	// A fresh session without shape-resolution prefetch still fetches the
+	// 2-page directory once (1x2 live RPCs instead of 3x2).
+	liveVerifier := &countingCatalogVerifier{
+		inner: fixture.receiverConfig.CatalogVerifier,
+		calls: make(map[catalog.DirectoryID]int),
+	}
+	liveReceiverCfg := fixture.receiverConfig
+	liveReceiverCfg.CatalogVerifier = liveVerifier
+	liveReceiverFactory, err := NewFactory(liveReceiverCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trackReceiverFactory(liveReceiverFactory)
+	liveSender, liveReceiver := connectVerticalPair(t, senderFactory, liveReceiverFactory)
+	defer liveSender.Close()
+	defer liveReceiver.Close()
+
+	runTransfer(t, liveReceiver)
+	if rootRPCs, folderRPCs := liveVerifier.count(fixture.syntheticRoot), liveVerifier.count(fixture.directoryID); rootRPCs != 1 || folderRPCs != 2 {
+		t.Fatalf("catalog RPCs after live transfer: root=%d folder=%d, want 1 and 2", rootRPCs, folderRPCs)
 	}
 }

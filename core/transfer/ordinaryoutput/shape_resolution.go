@@ -548,6 +548,7 @@ func (state *resolver) walkDirectory(
 		state.selection.share,
 		directory,
 		state.meter,
+		catalogwalk.NoPageRetention,
 		func(entry catalog.Entry) error {
 			if _, duplicate := state.claims[entry.NodeID()]; duplicate {
 				return catalogwalk.ErrTerminalGenerationIntegrity
