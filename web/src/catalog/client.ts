@@ -2,6 +2,7 @@ import { encodeBase64Url, equalBytes } from '../crypto/bytes'
 import { CborError } from '../protocol/cbor'
 import type {
   CatalogEntry,
+  CatalogObject,
   CatalogPage,
   CatalogPageRequest,
   DirectoryFailure,
@@ -88,11 +89,6 @@ class CatalogProtocolViolation {
   constructor(reason: unknown) {
     this.reason = reason
   }
-}
-
-interface DecodedPageFetch {
-  readonly opened: Awaited<ReturnType<typeof decodeCatalogPayload>>
-  readonly byteLength: number
 }
 
 /**
@@ -261,23 +257,17 @@ export class CatalogClient {
       try {
         const firstRequest: CatalogPageRequest = { directoryId, pageIndex: 0 }
         const releaseFirstSlot = this.#pageSlots.acquirePrimary()
-        let first: DecodedPageFetch
+        let first: CatalogObject
         try {
           first = await this.#fetchAndDecodePage(firstRequest, signal)
         } finally {
           releaseFirstSlot()
         }
         signal.throwIfAborted()
-        spoolBytes += first.byteLength
-        if (spoolBytes > MAXIMUM_CATALOG_SPOOL_BYTES) {
-          throw new CatalogProtocolViolation(
-            new CatalogClientError('Catalog payload exceeded its spool admission'),
-          )
+        if (first.kind === 'failure') {
+          throw new DirectoryFailureError(first.failure)
         }
-        if (first.opened.kind === 'failure') {
-          throw new DirectoryFailureError(first.opened.failure)
-        }
-        const firstPage = first.opened.page
+        const firstPage = first.page
         const generation = firstPage.generation.slice()
         const expectedPageCount = firstPage.pageCount
         if (expectedPageCount > MAXIMUM_DIRECTORY_PAGES) {
@@ -285,21 +275,31 @@ export class CatalogClient {
             new CatalogClientError('Catalog directory exceeds its page limit'),
           )
         }
-        const firstValidated = this.#validatePage(
-          firstPage,
-          generation,
-          expectedPageCount,
-          previousCommitment,
-          previousName,
-          entryCount,
-        )
-        signal.throwIfAborted()
-        previousName = firstValidated.previousName
-        entryCount = firstValidated.entryCount
-        await this.#stageAuthenticatedPage(firstPage, signal)
-        previousCommitment = firstPage.objectCommitment.slice()
-
         let terminalPage = firstPage
+        const acceptPage = async (page: CatalogPage): Promise<void> => {
+          signal.throwIfAborted()
+          spoolBytes += page.encodedBytes
+          if (spoolBytes > MAXIMUM_CATALOG_SPOOL_BYTES) {
+            throw new CatalogProtocolViolation(
+              new CatalogClientError('Catalog payload exceeded its spool admission'),
+            )
+          }
+          const validated = this.#validatePage(
+            page,
+            generation,
+            expectedPageCount,
+            previousCommitment,
+            previousName,
+            entryCount,
+          )
+          previousName = validated.previousName
+          entryCount = validated.entryCount
+          await this.#stageAuthenticatedPage(page, signal)
+          previousCommitment = page.objectCommitment.slice()
+          terminalPage = page
+        }
+
+        await acceptPage(firstPage)
         if (expectedPageCount > 1) {
           await runBoundedPagePipeline({
             pageCount: expectedPageCount,
@@ -307,34 +307,14 @@ export class CatalogClient {
             signal,
             fetchPage: (pageIndex, workerSignal) =>
               this.#fetchAndDecodePage({ directoryId, generation, pageIndex }, workerSignal),
-            consumePage: async (_pageIndex, fetched) => {
+            consumePage: async (_pageIndex, opened) => {
               signal.throwIfAborted()
-              spoolBytes += fetched.byteLength
-              if (spoolBytes > MAXIMUM_CATALOG_SPOOL_BYTES) {
-                throw new CatalogProtocolViolation(
-                  new CatalogClientError('Catalog payload exceeded its spool admission'),
-                )
-              }
-              if (fetched.opened.kind !== 'page') {
+              if (opened.kind !== 'page') {
                 throw new CatalogProtocolViolation(
                   new CatalogClientError('Unexpected directory failure on continuation page'),
                 )
               }
-              const page = fetched.opened.page
-              const validated = this.#validatePage(
-                page,
-                generation,
-                expectedPageCount,
-                previousCommitment,
-                previousName,
-                entryCount,
-              )
-              signal.throwIfAborted()
-              previousName = validated.previousName
-              entryCount = validated.entryCount
-              await this.#stageAuthenticatedPage(page, signal)
-              previousCommitment = page.objectCommitment.slice()
-              terminalPage = page
+              await acceptPage(opened.page)
             },
           })
         }
@@ -387,7 +367,7 @@ export class CatalogClient {
   async #fetchAndDecodePage(
     request: CatalogPageRequest,
     signal: AbortSignal,
-  ): Promise<DecodedPageFetch> {
+  ): Promise<CatalogObject> {
     const payload = await this.#operations.fetchPage(
       request,
       signal,
@@ -402,10 +382,7 @@ export class CatalogClient {
     try {
       const opened = await decodeCatalogPayload(payload, this.#descriptor, request)
       signal.throwIfAborted()
-      return {
-        opened,
-        byteLength: payload.byteLength,
-      }
+      return opened
     } catch (error) {
       signal.throwIfAborted()
       if (error instanceof CborError) {
