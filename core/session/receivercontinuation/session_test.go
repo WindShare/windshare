@@ -23,6 +23,7 @@ import (
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/core/transfer/revisionwait"
@@ -280,6 +281,157 @@ func TestTransferKeepsOutputAndConfirmedProgressAcrossFreshSession(t *testing.T)
 	}
 	if liveOutput.opens != 1 || liveOutput.session.starts != 1 {
 		t.Fatalf("output reopened: roots=%d files=%d", liveOutput.opens, liveOutput.session.starts)
+	}
+}
+
+func openContinuationTransferOperation(
+	t *testing.T,
+	runtime *receiversession.Runtime,
+) (string, transfer.ReceiveIntent, transfer.DirectTreeMaterializer) {
+	t.Helper()
+	out := testoutputroot.New(t)
+	output, err := osfs.NewOutputAuthority(osfs.OutputConfig{RootPath: out.RootPath, CreateRoot: out.CreateRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = output.Close() })
+	if err := output.BindDestination(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := transfer.NewSelectionRules(true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection, err := transfer.NewSelectionSpec(runtime.Descriptor().ShareInstance(), runtime.Descriptor().SyntheticRoot(), rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup, err := output.SelectOperation(t.Context(), selection, receivecontract.AutomaticOperation())
+	if err != nil || lookup.Kind() != osfs.OutputLookupCreateReady {
+		t.Fatalf("lookup = (%d, %v)", lookup.Kind(), err)
+	}
+	artifact, err := receivecontract.NewResultRootDirectoryTree(receivecontract.NewSyntheticSelectionResultRoot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	operation, err := lookup.Create(t.Context(), artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, ok := operation.ReceiveIntent()
+	if !ok {
+		t.Fatal("missing reservation")
+	}
+	return out.RootPath, intent, operation
+}
+
+func TestTransferJobRecoversWhenPathRetirementRacesRangeWrite(t *testing.T) {
+	f := newFixture(t)
+	runtime, channel := f.connect()
+	var replacements atomic.Int32
+	continuation, err := New(t.Context(), runtime, func(context.Context, *receiversession.Runtime) (*receiversession.Runtime, error) {
+		replacements.Add(1)
+		next, _ := f.connect()
+		return next, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer continuation.Close()
+	rootPath, intent, operation := openContinuationTransferOperation(t, runtime)
+	id, err := transfer.NewTransferJobID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	var retired atomic.Bool
+	reader := observedContinuationReader{Session: continuation, read: func(ctx context.Context, lease transfer.RevisionHandle, descriptor content.FileRevisionDescriptor, requested content.Range, sink transfer.RangeSink) error {
+		intercept := transfer.RangeSinkFunc(func(writeCtx context.Context, offset uint64, data []byte) error {
+			if writes.Add(1) == 2 && retired.CompareAndSwap(false, true) {
+				// Force runtime lifetime cancellation to race the atomic sink write
+				// without deadlocking on broker.Close's reader WaitGroup.
+				_ = channel.Close()
+				<-writeCtx.Done()
+			}
+			return sink.WriteRange(writeCtx, offset, data)
+		})
+		return continuation.ReadRange(ctx, lease, descriptor, requested, intercept)
+	}}
+	job, err := transfer.NewTransferJob(transfer.TransferJobConfig{
+		ReceiveIntent: intent, JobID: id, Session: continuation,
+		Catalog: continuation, Revisions: continuation, Blocks: reader, Materializer: operation,
+		RevisionWait: &revisionwait.Config{WatchSession: continuation.WaitSessionChange},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := job.Run(t.Context())
+	if result.Outcome != transfer.DirectTreeOutcomeSuccess || result.TerminationCause != nil || result.TerminationInterruption != 0 {
+		t.Fatalf("mid-write replacement outcome=%v fault=%v interruption=%v cause=%v",
+			result.Outcome, result.TerminationFault, result.TerminationInterruption, result.TerminationCause)
+	}
+	if !retired.Load() || replacements.Load() != 1 {
+		t.Fatalf("retired=%v replacements=%d, want true and 1", retired.Load(), replacements.Load())
+	}
+	destination, _ := intent.MaterializationPlan().DestinationReservation()
+	written, err := os.ReadFile(filepath.Join(rootPath, destination.PhysicalName(), "source.bin"))
+	if err != nil || !bytes.Equal(written, f.payload) {
+		t.Fatalf("output len=%d err=%v, want %d", len(written), err, len(f.payload))
+	}
+}
+
+func TestTransferJobPreservesProtocolFaultWhenSessionRejectRacesRangeWrite(t *testing.T) {
+	f := newFixture(t)
+	runtime, _ := f.connect()
+	var replacements atomic.Int32
+	continuation, err := New(t.Context(), runtime, func(context.Context, *receiversession.Runtime) (*receiversession.Runtime, error) {
+		replacements.Add(1)
+		next, _ := f.connect()
+		return next, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer continuation.Close()
+	_, intent, operation := openContinuationTransferOperation(t, runtime)
+	id, err := transfer.NewTransferJobID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	var rejected atomic.Bool
+	reader := observedContinuationReader{Session: continuation, read: func(ctx context.Context, lease transfer.RevisionHandle, descriptor content.FileRevisionDescriptor, requested content.Range, sink transfer.RangeSink) error {
+		intercept := transfer.RangeSinkFunc(func(writeCtx context.Context, offset uint64, data []byte) error {
+			if writes.Add(1) == 2 && rejected.CompareAndSwap(false, true) {
+				runtime.RejectShareIdentity(errors.New("contradictory share identity"))
+				<-writeCtx.Done()
+			}
+			return sink.WriteRange(writeCtx, offset, data)
+		})
+		return continuation.ReadRange(ctx, lease, descriptor, requested, intercept)
+	}}
+	job, err := transfer.NewTransferJob(transfer.TransferJobConfig{
+		ReceiveIntent: intent, JobID: id, Session: continuation,
+		Catalog: continuation, Revisions: continuation, Blocks: reader, Materializer: operation,
+		RevisionWait: &revisionwait.Config{WatchSession: continuation.WaitSessionChange},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := job.Run(t.Context())
+	wantFault, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionProtocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rejected.Load() || replacements.Load() != 0 {
+		t.Fatalf("rejected=%v replacements=%d, want true and 0", rejected.Load(), replacements.Load())
+	}
+	if result.Outcome != transfer.DirectTreeOutcomePaused || result.TerminationInterruption != 0 || result.TerminationFault != wantFault {
+		t.Fatalf("protocol reject during write outcome=%v fault=%v interruption=%v cause=%v; want paused, %v, none",
+			result.Outcome, result.TerminationFault, result.TerminationInterruption, result.TerminationCause, wantFault)
+	}
+	if len(result.Files) != 1 || result.Files[0].Fault != wantFault || result.Files[0].Interruption != 0 {
+		t.Fatalf("protocol reject file=%+v, want fault %v without interruption", result.Files, wantFault)
 	}
 }
 

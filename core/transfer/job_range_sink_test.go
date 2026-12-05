@@ -24,17 +24,22 @@ const (
 	adversarialRangePartial
 	adversarialRangeErrorAfterWrite
 	adversarialRangeSwallowedViolation
+	adversarialRangeCanceledBeforeWrite
+	adversarialRangeInternalCancelThenError
+	adversarialRangeInternalCancelThenRetry
+	adversarialRangeInternalCancelThenReopened
 )
 
 type adversarialRangeReader struct {
-	mode adversarialRangeReaderMode
-	err  error
+	mode   adversarialRangeReaderMode
+	err    error
+	cancel context.CancelFunc
 }
 
 func (reader adversarialRangeReader) ReadRange(
 	ctx context.Context,
 	_ RevisionHandle,
-	_ content.FileRevisionDescriptor,
+	descriptor content.FileRevisionDescriptor,
 	requested content.Range,
 	sink RangeSink,
 ) error {
@@ -67,6 +72,48 @@ func (reader adversarialRangeReader) ReadRange(
 		}
 		_ = sink.WriteRange(ctx, requested.End, []byte{1})
 		return reader.err
+	case adversarialRangeCanceledBeforeWrite:
+		// A block can arrive just as the caller stops the job: the broker's
+		// consumer still offers it to the sink after the context is done.
+		reader.cancel()
+		return sink.WriteRange(ctx, requested.Offset, data)
+	case adversarialRangeInternalCancelThenError:
+		// A session/broker internal readContext can cancel while the job context
+		// stays live; the reader's classified termination fault must survive.
+		internalCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		_ = sink.WriteRange(internalCtx, requested.Offset, data)
+		return reader.err
+	case adversarialRangeInternalCancelThenRetry:
+		// Model receivercontinuation resuming into the same atomic sink after a
+		// retiring generation cancels an in-flight range write.
+		half := max(1, length/2)
+		if err := sink.WriteRange(ctx, requested.Offset, data[:half]); err != nil {
+			return err
+		}
+		internalCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := sink.WriteRange(internalCtx, requested.Offset+uint64(half), data[half:]); !errors.Is(err, context.Canceled) {
+			return errors.New("expected internal cancellation rejection")
+		}
+		return sink.WriteRange(ctx, requested.Offset+uint64(half), data[half:])
+	case adversarialRangeInternalCancelThenReopened:
+		internalCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		_ = sink.WriteRange(internalCtx, requested.Offset, data)
+		changedRev := descriptor.FileRevision()
+		changedRev[0] ^= 1
+		changedGeometry, err := content.NewFileGeometry(descriptor.ExactSize()+1, descriptor.Geometry().ChunkSize())
+		if err != nil {
+			return err
+		}
+		next, err := content.NewFileRevisionDescriptor(
+			descriptor.ShareInstance(), descriptor.FileID(), changedRev, changedGeometry, descriptor.ModifiedTime(),
+		)
+		if err != nil {
+			return err
+		}
+		return content.NewRevisionReopenedError(descriptor, next)
 	default:
 		return errors.New("unsupported adversarial range-reader mode")
 	}
@@ -123,6 +170,95 @@ func TestTransferJobAtomicallyRejectsMalformedRangeReaderOutput(t *testing.T) {
 				t.Fatalf("rejected or duplicate wire bytes advanced progress: %+v", result.Progress)
 			}
 		})
+	}
+}
+
+func TestTransferJobCancellationDuringRangeWriteStaysCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	job, output := newAtomicRangeSinkJob(t, adversarialRangeReader{mode: adversarialRangeCanceledBeforeWrite, cancel: cancel})
+	result := job.Run(ctx)
+	if result.Outcome != DirectTreeOutcomePaused || result.TerminationFault.Valid() ||
+		result.TerminationInterruption != TransferInterruptionCanceled {
+		t.Fatalf("cancelled range write result: outcome=%v fault=%v interruption=%v cause=%v",
+			result.Outcome, result.TerminationFault, result.TerminationInterruption, result.TerminationCause)
+	}
+	if len(result.Files) != 1 || result.Files[0].Settlement.Kind() != FilePaused || result.Files[0].Fault.Valid() {
+		t.Fatalf("cancelled range write file = %+v", result.Files)
+	}
+	if transaction := output.transactions["windshare/file.bin"]; transaction == nil || transaction.commitCalls != 0 {
+		t.Fatalf("cancelled range write committed output: %+v", transaction)
+	}
+}
+
+func TestTransferJobInternalReadCancelPreservesReaderOutcome(t *testing.T) {
+	protocolFault := mustSessionFault(fault.ScopeSessionTerminal, fault.SessionProtocol)
+	transportFault := mustSessionFault(fault.ScopeSessionTerminal, fault.SessionTransport)
+	for _, test := range []struct {
+		name      string
+		err       error
+		wantFault fault.Fault
+	}{
+		{
+			name:      "session protocol fault",
+			err:       fault.Wrap(protocolFault, errors.New("peer violated protocol")),
+			wantFault: protocolFault,
+		},
+		{
+			name:      "session transport fault",
+			err:       fault.Wrap(transportFault, errors.New("peer ended the session")),
+			wantFault: transportFault,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			job, output := newAtomicRangeSinkJob(t, adversarialRangeReader{
+				mode: adversarialRangeInternalCancelThenError,
+				err:  test.err,
+			})
+			result := job.Run(context.Background())
+			if result.Outcome != DirectTreeOutcomePaused || result.TerminationInterruption != 0 ||
+				result.TerminationFault != test.wantFault {
+				t.Fatalf("result outcome=%v fault=%v interruption=%v cause=%v; want paused, %v, none",
+					result.Outcome, result.TerminationFault, result.TerminationInterruption, result.TerminationCause, test.wantFault)
+			}
+			if len(result.Files) != 1 || result.Files[0].Fault != test.wantFault || result.Files[0].Interruption != 0 {
+				t.Fatalf("file failure = %+v, want fault %v without interruption", result.Files, test.wantFault)
+			}
+			if transaction := output.transactions["windshare/file.bin"]; transaction == nil || transaction.commitCalls != 0 {
+				t.Fatalf("failed range write committed output: %+v", transaction)
+			}
+		})
+	}
+
+	t.Run("revision reopened after internal cancel", func(t *testing.T) {
+		job, output := newAtomicRangeSinkJob(t, adversarialRangeReader{
+			mode: adversarialRangeInternalCancelThenReopened,
+		})
+		result := job.Run(context.Background())
+		wantFault := mustSourceFault(fault.ScopeFileLocal, fault.SourceRevisionChanged)
+		if result.Outcome != DirectTreeOutcomePartial || result.TerminationInterruption != 0 ||
+			result.TerminationFault.Valid() || result.SourceDriftFault != wantFault {
+			t.Fatalf("reopened result outcome=%v fault=%v interruption=%v drift=%v",
+				result.Outcome, result.TerminationFault, result.TerminationInterruption, result.SourceDriftFault)
+		}
+		if len(result.Files) != 1 || result.Files[0].Fault != wantFault || result.Files[0].Interruption != 0 {
+			t.Fatalf("reopened file = %+v, want %v without interruption", result.Files, wantFault)
+		}
+		if transaction := output.transactions["windshare/file.bin"]; transaction == nil || transaction.commitCalls != 0 {
+			t.Fatalf("reopened range write committed output: %+v", transaction)
+		}
+	})
+}
+
+func TestTransferJobRangeWriteRecoversAfterInternalContextCancel(t *testing.T) {
+	job, output := newAtomicRangeSinkJob(t, adversarialRangeReader{mode: adversarialRangeInternalCancelThenRetry})
+	result := job.Run(context.Background())
+	if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 1 ||
+		result.TerminationCause != nil || result.TerminationInterruption != 0 {
+		t.Fatalf("recovered range write result = %+v", result)
+	}
+	if transaction := output.transactions["windshare/file.bin"]; transaction == nil || transaction.commitCalls != 1 {
+		t.Fatalf("recovered range write did not commit output: %+v", transaction)
 	}
 }
 
