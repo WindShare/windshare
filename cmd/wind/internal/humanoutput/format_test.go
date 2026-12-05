@@ -76,7 +76,7 @@ func TestFailureMessagesCoverClosedVocabulary(t *testing.T) {
 		engine.FailureSourceAccessDenied, engine.FailureSourceUnsupported, engine.FailureSourceCloudPlaceholder,
 		engine.FailureSourceOmitted, engine.FailureSourceInvalidName, engine.FailureSourceFilesystemRoot,
 		engine.FailureCatalogUnavailable, engine.FailureSessionFailed, engine.FailureOutputFailed,
-		engine.FailureDestinationBinding,
+		engine.FailureOutputNoSpace, engine.FailureDestinationBinding,
 		engine.FailureOutputBusy, engine.FailureOutputOperationAlreadyRunning,
 		engine.FailureOutputNeedsAttention, engine.FailureRetainedOutputMissing, engine.FailureDestinationCollision,
 		engine.FailureCheckpointFailed, engine.FailureCheckpointRevisionConflict, engine.FailureCheckpointInvalid,
@@ -135,6 +135,11 @@ func TestFailureMessagesCoverClosedVocabulary(t *testing.T) {
 			failure: engine.Failure{Code: engine.FailureRelayNotFound},
 			want:    "The share is not currently available. Retry the original link.",
 		},
+		{
+			name:    "output no space advises freeing space without changing -o",
+			failure: engine.Failure{Code: engine.FailureOutputNoSpace},
+			want:    "The destination has no space left on the device. Free disk space and retry.",
+		},
 	} {
 		if got := failureMessage(tc.failure); got != tc.want {
 			t.Errorf("%s: failureMessage = %q, want %q", tc.name, got, tc.want)
@@ -159,6 +164,11 @@ func TestFailureMessagesCoverClosedVocabulary(t *testing.T) {
 			name:    "network unavailable reason omits manual retry advice",
 			failure: engine.Failure{Code: engine.FailureNetworkUnavailable},
 			want:    "The WindShare network is unavailable.",
+		},
+		{
+			name:    "output no space reason omits manual retry advice",
+			failure: engine.Failure{Code: engine.FailureOutputNoSpace},
+			want:    "The destination has no space left on the device.",
 		},
 		{
 			name:    "source path survives reason formatting",

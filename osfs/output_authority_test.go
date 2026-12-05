@@ -59,6 +59,7 @@ func TestOutputOutcomeVocabularyIsClosed(t *testing.T) {
 		{NativeErrorInvalidHandle, "invalid_handle"},
 		{NativeErrorUnsupported, "unsupported"},
 		{NativeErrorIO, "io"},
+		{NativeErrorNoSpace, "no_space"},
 		{NativeErrorUnknown, "unknown"},
 	}
 	for _, class := range nativeClasses {

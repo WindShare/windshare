@@ -67,6 +67,11 @@ const (
 	OutputFileAlreadyActive
 	OutputResourceBudget
 	OutputMutationAmbiguous
+	// OutputNoSpace marks an output write, creation, or metadata update rejected
+	// because the destination volume or quota is full. Kept distinct from
+	// OutputStateIO so callers can pause the transfer and advise freeing space,
+	// and ordered before OutputContract so equal-scope contract violations win Join.
+	OutputNoSpace
 	OutputContract
 )
 
@@ -383,6 +388,8 @@ func (code OutputCode) String() string {
 		return "resource-budget"
 	case OutputMutationAmbiguous:
 		return "mutation-ambiguous"
+	case OutputNoSpace:
+		return "no-space"
 	case OutputContract:
 		return "contract"
 	default:

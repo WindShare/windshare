@@ -349,6 +349,8 @@ func classifyPlatformError(err error) (NativeErrorClass, bool) {
 		return NativeErrorUnsupported, true
 	case errors.Is(err, unix.EIO):
 		return NativeErrorIO, true
+	case errors.Is(err, unix.ENOSPC), errors.Is(err, unix.EDQUOT):
+		return NativeErrorNoSpace, true
 	default:
 		return 0, false
 	}
@@ -360,8 +362,6 @@ func classifyPlatformBindingError(err error, openingContainer bool) (Destination
 		return DestinationBindingNotADirectory, true
 	case errors.Is(err, unix.EROFS):
 		return DestinationBindingReadOnly, true
-	case errors.Is(err, unix.ENOSPC), errors.Is(err, unix.EDQUOT):
-		return DestinationBindingNoSpace, true
 	default:
 		return 0, false
 	}

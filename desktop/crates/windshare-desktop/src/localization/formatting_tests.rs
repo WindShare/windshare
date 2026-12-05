@@ -538,23 +538,75 @@ fn byte_speed_and_eta_formatting_is_readable() {
 
 #[test]
 fn engine_receive_failures_localize_without_leaking_raw_internal_codes() {
-    let no_space = Failure {
+    let bind_no_space = Failure {
         code: "receive_failed".into(),
         message: "receive failure code 10".into(),
         engine_code: Some("destination_binding_failed".into()),
-        destination_binding: Some("no-space".into()),
+        destination_binding: Some("no_space".into()),
         retry_after_ms: None,
         source_path: None,
         source_invalid_name: None,
         selection_collision: None,
         config_failure: None,
     };
-    let en = Language::English.failure_message(&no_space);
-    let zh = Language::SimplifiedChinese.failure_message(&no_space);
+    let en = Language::English.failure_message(&bind_no_space);
+    let zh = Language::SimplifiedChinese.failure_message(&bind_no_space);
     assert!(en.contains("Not enough disk space"));
     assert!(!en.contains("receive failure code"));
     assert!(zh.contains("磁盘空间不足"));
     assert!(!zh.contains("receive failure code"));
+
+    let mid_transfer_no_space = Failure {
+        code: "receive_failed".into(),
+        message: "receive fault: output/output-pause/no-space".into(),
+        engine_code: Some("output_no_space".into()),
+        destination_binding: None,
+        retry_after_ms: None,
+        source_path: None,
+        source_invalid_name: None,
+        selection_collision: None,
+        config_failure: None,
+    };
+    let mid_en = Language::English.failure_message(&mid_transfer_no_space);
+    let mid_zh = Language::SimplifiedChinese.failure_message(&mid_transfer_no_space);
+    assert!(mid_en.contains("Not enough disk space"));
+    assert!(!mid_en.contains("receive fault"));
+    assert!(mid_zh.contains("磁盘空间不足"));
+    assert!(!mid_zh.contains("receive fault"));
+
+    let generic_bind_en = Language::English.failure_message(&Failure {
+        destination_binding: None,
+        ..bind_no_space.clone()
+    });
+    let generic_bind_zh = Language::SimplifiedChinese.failure_message(&Failure {
+        destination_binding: None,
+        ..bind_no_space.clone()
+    });
+    for reason in [
+        "no_space",
+        "access_denied",
+        "read_only",
+        "not_found",
+        "not_a_directory",
+        "unsupported_filesystem",
+        "in_use",
+        "io",
+    ] {
+        let failure = Failure {
+            destination_binding: Some(reason.into()),
+            ..bind_no_space.clone()
+        };
+        assert_ne!(
+            Language::English.failure_message(&failure),
+            generic_bind_en,
+            "destination_binding {reason} fell back to generic English text"
+        );
+        assert_ne!(
+            Language::SimplifiedChinese.failure_message(&failure),
+            generic_bind_zh,
+            "destination_binding {reason} fell back to generic Chinese text"
+        );
+    }
 
     let share_not_ready = Failure {
         code: "receive_session_failed".into(),

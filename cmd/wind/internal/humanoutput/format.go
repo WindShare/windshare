@@ -240,7 +240,7 @@ func failureCause(failure engine.Failure) string {
 		return "The transfer session failed."
 	case engine.FailureDestinationBinding:
 		return destinationBindingCause(failure, false)
-	case engine.FailureOutputFailed, engine.FailureOutputBusy, engine.FailureOutputOperationAlreadyRunning,
+	case engine.FailureOutputFailed, engine.FailureOutputNoSpace, engine.FailureOutputBusy, engine.FailureOutputOperationAlreadyRunning,
 		engine.FailureCheckpointFailed,
 		engine.FailureOutputNeedsAttention, engine.FailureDestinationCollision,
 		engine.FailureCheckpointRevisionConflict, engine.FailureCheckpointInvalid, engine.FailureOwnedObjectUnknown:
@@ -264,6 +264,8 @@ func failureRecoveryAdvice(code engine.FailureCode) string {
 		return "Repair or remove it, then retry."
 	case engine.FailureRelayNotFound:
 		return "Retry the original link."
+	case engine.FailureOutputNoSpace:
+		return "Free disk space and retry."
 	default:
 		return ""
 	}
@@ -292,6 +294,8 @@ func appendFailureSourcePath(message string, failure engine.Failure) string {
 
 func outputFailureMessage(code engine.FailureCode) string {
 	switch code {
+	case engine.FailureOutputNoSpace:
+		return "The destination has no space left on the device."
 	case engine.FailureOutputBusy:
 		return "The destination is busy. Check for another WindShare command or a program holding its files open before retrying."
 	case engine.FailureOutputOperationAlreadyRunning:

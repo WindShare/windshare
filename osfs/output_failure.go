@@ -76,6 +76,7 @@ const (
 	NativeErrorInvalidHandle    = output.NativeErrorInvalidHandle
 	NativeErrorUnsupported      = output.NativeErrorUnsupported
 	NativeErrorIO               = output.NativeErrorIO
+	NativeErrorNoSpace          = output.NativeErrorNoSpace
 	NativeErrorUnknown          = output.NativeErrorUnknown
 )
 

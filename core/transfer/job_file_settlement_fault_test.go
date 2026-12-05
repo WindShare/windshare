@@ -813,3 +813,52 @@ func TestTransferJobDirectoryOutputAndCatalogIdentityBranches(t *testing.T) {
 		t.Fatalf("foreign snapshot result=%+v", result)
 	}
 }
+
+func TestTransferJobOutputNoSpacePausesBeforeAdmittingRemainingFiles(t *testing.T) {
+	share := transferID[catalog.ShareInstance](150)
+	root := transferID[catalog.DirectoryID](151)
+	fileA := transferID[catalog.FileID](152)
+	fileB := transferID[catalog.FileID](153)
+	size := uint64(catalog.MinChunkSize)
+	snapshot := jobSnapshot(t, share, root, 154,
+		jobEntry(t, fileA, "a.bin", size),
+		jobEntry(t, fileB, "b.bin", size),
+	)
+	descA := jobDescriptor(t, share, fileA, 155, size)
+	descB := jobDescriptor(t, share, fileB, 156, size)
+	revA, _ := NewOpenedRevision(transferID[RevisionHandle](157), descA)
+	revB, _ := NewOpenedRevision(transferID[RevisionHandle](158), descB)
+	revisions := &jobRevisionClient{
+		opened:   map[catalog.FileID]OpenedRevision{fileA: revA, fileB: revB},
+		failures: make(map[catalog.FileID]error),
+	}
+	output := newJobOutput(share)
+	output.transactionScripts["windshare/a.bin"] = jobTransactionScript{
+		writeErr: outputFailure(fault.ScopeOutputPause, fault.OutputNoSpace, syscall.ENOSPC),
+	}
+	rules, _ := NewSelectionRules(true, nil)
+	job, err := newTestTransferJob(t, testTransferJobConfig{
+		ShareInstance: share, SyntheticRoot: root, Rules: rules,
+		Catalog:      failingCatalog{snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{root: snapshot}, failures: make(map[catalog.DirectoryID]error)},
+		Revisions:    revisions,
+		Blocks:       scriptedRangeReader{},
+		Materializer: output,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result := job.Run(context.Background())
+	code, isOutput := result.TerminationFault.OutputCode()
+	if result.Outcome != DirectTreeOutcomePaused || !isOutput ||
+		code != fault.OutputNoSpace || result.TerminationFault.Scope() != fault.ScopeOutputPause {
+		t.Fatalf("result = (outcome=%v terminationFault=%v), want paused with output-pause no-space",
+			result.Outcome, result.TerminationFault)
+	}
+	if output.pauseCalls != 1 {
+		t.Fatalf("pauseCalls = %d, want 1", output.pauseCalls)
+	}
+	if _, startedB := output.transactions["windshare/b.bin"]; startedB || len(output.transactions) != 1 {
+		t.Fatalf("sibling file b.bin should not be admitted after no-space pause: transactions=%v", output.transactions)
+	}
+}

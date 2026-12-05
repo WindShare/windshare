@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"golang.org/x/sys/windows"
 )
 
@@ -79,5 +80,44 @@ func TestWindowsResolveContainerTargetSeparatesNonLinkReparseFileAndDir(t *testi
 	_, _, dirErr := resolveContainerTarget(probeFile, stubWindowsReparseInfo{name: "entry", dir: true}, os.Stat)
 	if !errors.Is(dirErr, ErrUnsafeNamespace) || errors.Is(dirErr, ErrNotDirectory) {
 		t.Fatalf("non-link reparse dir err = %v, want ErrUnsafeNamespace without ErrNotDirectory", dirErr)
+	}
+}
+
+func TestWindowsNoSpaceEscalatesOutputFaultsToOutputPause(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		fileLocal bool
+		code      transferfault.OutputCode
+		cause     error
+		wantScope transferfault.Scope
+		wantCode  transferfault.OutputCode
+	}{
+		{"file write ERROR_DISK_FULL", true, transferfault.OutputStateIO, &os.PathError{Op: "write", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
+		{"file write ERROR_HANDLE_DISK_FULL", true, transferfault.OutputStateIO, &os.PathError{Op: "write", Err: windows.ERROR_HANDLE_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
+		{"mkdir ERROR_DISK_FULL", false, transferfault.OutputNamespaceUnsafe, &os.PathError{Op: "mkdir", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
+		{"name map ERROR_DISK_FULL", true, transferfault.OutputNamespaceUnsafe, &os.PathError{Op: "write", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
+		{"operation create ERROR_DISK_FULL", false, transferfault.OutputOwnership, &os.PathError{Op: "open", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
+		{"file IO device error stays file-local", true, transferfault.OutputStateIO, &os.PathError{Op: "write", Err: windows.ERROR_IO_DEVICE}, transferfault.ScopeFileLocal, transferfault.OutputStateIO},
+		{"unsupported filesystem kept", false, transferfault.OutputUnsupportedFilesystem, &os.PathError{Op: "write", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputUnsupportedFilesystem},
+		{"contract code kept", false, transferfault.OutputContract, &os.PathError{Op: "write", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputContract},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.fileLocal {
+				err = wrapFileFaultError(tc.code, "test", tc.cause)
+			} else {
+				err = wrapOutputFaultError(tc.code, "test", tc.cause)
+			}
+			boundary, ok := errors.AsType[*transferfault.BoundaryError](err)
+			if !ok {
+				t.Fatalf("wrapped error %v carries no fault", err)
+			}
+			gotCode, isOutput := boundary.Fault().OutputCode()
+			if !isOutput || boundary.Fault().Scope() != tc.wantScope || gotCode != tc.wantCode {
+				t.Fatalf("fault = %v, want scope=%v code=%v", boundary.Fault(), tc.wantScope, tc.wantCode)
+			}
+		})
 	}
 }

@@ -115,6 +115,7 @@ const (
 	NativeErrorInvalidHandle
 	NativeErrorUnsupported
 	NativeErrorIO
+	NativeErrorNoSpace
 	NativeErrorUnknown
 )
 
@@ -136,6 +137,8 @@ func (class NativeErrorClass) String() string {
 		return "unsupported"
 	case NativeErrorIO:
 		return "io"
+	case NativeErrorNoSpace:
+		return "no_space"
 	case NativeErrorUnknown:
 		return "unknown"
 	default:
@@ -378,6 +381,8 @@ func classifyDestinationBindingReason(
 		return DestinationBindingInUse
 	case NativeErrorIO:
 		return DestinationBindingIO
+	case NativeErrorNoSpace:
+		return DestinationBindingNoSpace
 	default:
 		return 0
 	}
@@ -428,8 +433,27 @@ func wrapOutputFaultError(code transferfault.OutputCode, op string, cause error)
 	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
 		return cause
 	}
-	value, _ := transferfault.NewOutput(transferfault.ScopeOutputPause, code)
+	scope, code := resolveOutputFault(transferfault.ScopeOutputPause, code, cause)
+	value, _ := transferfault.NewOutput(scope, code)
 	return transferfault.Wrap(value, fmt.Errorf("%s: %w", op, cause))
+}
+
+// resolveOutputFault escalates destination volume or quota exhaustion to
+// ScopeOutputPause + OutputNoSpace because a full volume affects the whole
+// output root rather than a single isolated file; pausing immediately avoids
+// burning bandwidth failing remaining sibling files one by one.
+func resolveOutputFault(
+	scope transferfault.Scope,
+	code transferfault.OutputCode,
+	cause error,
+) (transferfault.Scope, transferfault.OutputCode) {
+	switch code {
+	case transferfault.OutputStateIO, transferfault.OutputOwnership, transferfault.OutputNamespaceUnsafe:
+		if class, ok := ClassifyNativeError(cause); ok && class == NativeErrorNoSpace {
+			return transferfault.ScopeOutputPause, transferfault.OutputNoSpace
+		}
+	}
+	return scope, code
 }
 
 func wrapFileFault(ctx context.Context, code transferfault.OutputCode, op string, cause error) error {
@@ -451,6 +475,7 @@ func wrapFileFaultError(code transferfault.OutputCode, op string, cause error) e
 	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
 		return cause
 	}
-	value, _ := transferfault.NewOutput(transferfault.ScopeFileLocal, code)
+	scope, code := resolveOutputFault(transferfault.ScopeFileLocal, code, cause)
+	value, _ := transferfault.NewOutput(scope, code)
 	return transferfault.Wrap(value, fmt.Errorf("%s: %w", op, cause))
 }

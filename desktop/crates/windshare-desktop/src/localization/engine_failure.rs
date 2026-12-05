@@ -269,6 +269,12 @@ impl Language {
             (Self::SimplifiedChinese, "owned_object_unknown") => {
                 Some("目标目录文件归属发生变化，请清理未完成数据或更换保存目录。")
             }
+            (Self::English, "output_no_space") => {
+                Some("Not enough disk space in the save folder. Free space and retry.")
+            }
+            (Self::SimplifiedChinese, "output_no_space") => {
+                Some("保存目录所在磁盘空间不足，请清理空间后重试。")
+            }
             (Self::English, "output_failed") => {
                 Some("Could not write to the save folder. Check disk space and permissions.")
             }
@@ -285,46 +291,46 @@ impl Language {
 
     fn destination_binding_text(self, reason: Option<&str>) -> &'static str {
         match (self, reason) {
-            (Self::English, Some("no-space")) => {
+            (Self::English, Some("no_space")) => {
                 "Not enough disk space in the save folder. Free space or choose another folder."
             }
-            (Self::SimplifiedChinese, Some("no-space")) => {
+            (Self::SimplifiedChinese, Some("no_space")) => {
                 "保存目录所在磁盘空间不足，请清理空间或更换目录。"
             }
-            (Self::English, Some("access-denied")) => {
+            (Self::English, Some("access_denied")) => {
                 "Permission denied for the save folder. Choose a writable folder."
             }
-            (Self::SimplifiedChinese, Some("access-denied")) => {
+            (Self::SimplifiedChinese, Some("access_denied")) => {
                 "没有权限写入保存目录，请更换有写入权限的文件夹。"
             }
-            (Self::English, Some("read-only")) => {
+            (Self::English, Some("read_only")) => {
                 "The save folder is on a read-only drive. Choose another folder."
             }
-            (Self::SimplifiedChinese, Some("read-only")) => {
+            (Self::SimplifiedChinese, Some("read_only")) => {
                 "保存目录位于只读磁盘，请更换其他目录。"
             }
-            (Self::English, Some("not-found")) => {
+            (Self::English, Some("not_found")) => {
                 "The save folder could not be found or created. Choose another folder."
             }
-            (Self::SimplifiedChinese, Some("not-found")) => {
+            (Self::SimplifiedChinese, Some("not_found")) => {
                 "找不到或无法创建保存目录，请重新选择目录。"
             }
-            (Self::English, Some("not-a-directory")) => {
+            (Self::English, Some("not_a_directory")) => {
                 "The selected save path is not a folder. Choose a valid folder."
             }
-            (Self::SimplifiedChinese, Some("not-a-directory")) => {
+            (Self::SimplifiedChinese, Some("not_a_directory")) => {
                 "所选保存路径不是文件夹，请重新选择目录。"
             }
-            (Self::English, Some("unsupported-filesystem")) => {
+            (Self::English, Some("unsupported_filesystem")) => {
                 "This filesystem does not support safe downloads (common on network drives). Choose a local folder."
             }
-            (Self::SimplifiedChinese, Some("unsupported-filesystem")) => {
+            (Self::SimplifiedChinese, Some("unsupported_filesystem")) => {
                 "当前文件系统不支持安全下载（常见于网络共享盘），请选择本地磁盘目录。"
             }
-            (Self::English, Some("in-use")) => {
+            (Self::English, Some("in_use")) => {
                 "The save folder is currently in use by another app. Close it and try again."
             }
-            (Self::SimplifiedChinese, Some("in-use")) => "保存目录正被其他程序占用，请关闭后重试。",
+            (Self::SimplifiedChinese, Some("in_use")) => "保存目录正被其他程序占用，请关闭后重试。",
             (Self::English, Some("io")) => {
                 "Disk I/O error on the save folder. Check the drive or choose another folder."
             }
