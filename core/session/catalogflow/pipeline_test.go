@@ -133,8 +133,8 @@ func TestLoadDirectoryPipelinesMultiPageDirectoryWithinBoundedWindow(t *testing.
 	}
 	client.mu.Lock()
 	remainingInflightBytes := client.inflightBytes
-	remainingActivePages := client.activePageFetches
 	client.mu.Unlock()
+	remainingActivePages := client.pageSlots.activeCount()
 	if remainingInflightBytes != 0 || remainingActivePages != 0 {
 		t.Fatalf("residual accounting inflightBytes=%d activePageFetches=%d", remainingInflightBytes, remainingActivePages)
 	}
@@ -259,8 +259,8 @@ func TestLoadDirectoryPipelineCancelsSiblingsAndReleasesInflightBytesOnConflict(
 			}
 			client.mu.Lock()
 			remainingBytes := client.inflightBytes
-			remainingActive := client.activePageFetches
 			client.mu.Unlock()
+			remainingActive := client.pageSlots.activeCount()
 			if remainingBytes != 0 || remainingActive != 0 {
 				t.Fatalf("residual accounting inflightBytes=%d activePageFetches=%d", remainingBytes, remainingActive)
 			}
@@ -811,5 +811,81 @@ func TestPagePipeliningMaxIndex(t *testing.T) {
 		if got != tc.wantIndex || ok != tc.wantOK {
 			t.Errorf("%s: maxIndex(%d, %d) = (%d, %v), want (%d, %v)", tc.name, tc.pageCount, tc.clientMaxPages, got, ok, tc.wantIndex, tc.wantOK)
 		}
+	}
+}
+
+func TestPageSlotPoolTwoTierAdmissionAndShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		limit           int
+		wantSpeculative int
+	}{
+		{limit: 1, wantSpeculative: 1},
+		{limit: 2, wantSpeculative: 2},
+		{limit: 3, wantSpeculative: 2},
+		{limit: 4, wantSpeculative: 3},
+	} {
+		pool := newPageSlotPool(tc.limit)
+		if got := pool.speculativeCap(); got != tc.wantSpeculative {
+			t.Fatalf("newPageSlotPool(%d).speculativeCap() = %d, want %d", tc.limit, got, tc.wantSpeculative)
+		}
+	}
+
+	pool := newPageSlotPool(4)
+	for i := range 3 {
+		if !pool.tryAcquireSpeculative() {
+			t.Fatalf("speculative slot %d denied prematurely", i)
+		}
+	}
+	if pool.tryAcquireSpeculative() {
+		t.Fatal("4th speculative slot admitted past speculativeCap=3")
+	}
+
+	// Primary fetches bypass speculative throttling to guarantee liveness and
+	// pause further speculative lookahead until active drops below 3.
+	pool.acquirePrimary()
+	pool.acquirePrimary()
+	if got := pool.activeCount(); got != 5 {
+		t.Fatalf("activeCount after 3 speculative + 2 primary = %d, want 5", got)
+	}
+	if pool.tryAcquireSpeculative() {
+		t.Fatal("speculative slot admitted while activeCount exceeds speculativeCap")
+	}
+
+	wakeBefore := pool.wakeChan()
+	pool.release()
+	select {
+	case <-wakeBefore:
+	default:
+		t.Fatal("release did not broadcast wake channel")
+	}
+	if pool.tryAcquireSpeculative() {
+		t.Fatal("speculative slot admitted at activeCount=4")
+	}
+
+	pool.release()
+	pool.release()
+	if got := pool.activeCount(); got != 2 {
+		t.Fatalf("activeCount after 3 releases = %d, want 2", got)
+	}
+	if !pool.tryAcquireSpeculative() {
+		t.Fatal("speculative slot not resumed once activeCount dropped below speculativeCap")
+	}
+
+	pool.close()
+	pool.close()
+	if got := pool.activeCount(); got != 0 {
+		t.Fatalf("activeCount after close = %d, want 0", got)
+	}
+	if pool.tryAcquireSpeculative() {
+		t.Fatal("closed pool admitted speculative slot")
+	}
+	pool.acquirePrimary()
+	if got := pool.activeCount(); got != 0 {
+		t.Fatalf("closed pool admitted primary slot: active=%d", got)
+	}
+	select {
+	case <-pool.wakeChan():
+	default:
+		t.Fatal("closed pool wakeChan must remain closed")
 	}
 }

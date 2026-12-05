@@ -27,13 +27,20 @@ const (
 )
 
 type ClientConfig struct {
-	ShareInstance           catalog.ShareInstance
-	Transport               PageTransport
-	Verifier                ObjectVerifier
-	MaxPagesPerDirectory    uint32
-	MaxObjectBytes          uint32
-	MaxCacheBytes           uint64
-	MaxDirectories          int
+	ShareInstance        catalog.ShareInstance
+	Transport            PageTransport
+	Verifier             ObjectVerifier
+	MaxPagesPerDirectory uint32
+	MaxObjectBytes       uint32
+	MaxCacheBytes        uint64
+	MaxDirectories       int
+	// MaxConcurrentLoads bounds concurrent directory loads (LoadDirectory,
+	// AcquireDirectory, and direct cursor fetches) and sets the page-pipeline
+	// window budget (speculativeLimit = MaxConcurrentLoads - 1 when > 2).
+	// Primary page fetches (page 0 and actively awaited pipeline head pages)
+	// bypass speculative throttling for liveness and single-RTT interactivity,
+	// so transient in-flight FetchPage calls may briefly exceed this value
+	// under concurrent multi-directory loads while speculative lookahead pauses.
 	MaxConcurrentLoads      int
 	MaxLeaseClaims          int
 	MaxDirectoryLeaseClaims int
@@ -95,8 +102,7 @@ type Client struct {
 	maxDirectoryLeaseClaims int
 	loads                   sync.WaitGroup
 	activeCursorFetches     int
-	activePageFetches       int
-	slotWake                chan struct{}
+	pageSlots               *pageSlotPool
 	cursorFetchCancels      map[*pageCursor]context.CancelFunc
 	pipelineCancels         map[*pagePipeline]context.CancelFunc
 	stopped                 bool
@@ -166,7 +172,7 @@ func NewClient(config ClientConfig) (*Client, error) {
 		cache:                   make(map[catalog.DirectoryID]*cachedResult),
 		inflight:                make(map[catalog.DirectoryID]*loadCall),
 		leaseClaimsByDirectory:  make(map[catalog.DirectoryID]int),
-		slotWake:                make(chan struct{}),
+		pageSlots:               newPageSlotPool(config.MaxConcurrentLoads),
 		cursorFetchCancels:      make(map[*pageCursor]context.CancelFunc),
 		pipelineCancels:         make(map[*pagePipeline]context.CancelFunc),
 		maxLeaseClaims:          config.MaxLeaseClaims,
@@ -549,8 +555,8 @@ func (c *Client) fetchVerifiedPageForLoad(
 	request ListRequest,
 	bytesUsed *uint64,
 ) (VerifiedObject, error) {
-	c.beginPrimaryPageFetch()
-	defer c.releasePageFetchSlot()
+	c.pageSlots.acquirePrimary()
+	defer c.pageSlots.release()
 
 	objectBytes, fetchErr := c.transport.FetchPage(ctx, request)
 	if fetchErr != nil {

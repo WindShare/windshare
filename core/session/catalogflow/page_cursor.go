@@ -303,7 +303,7 @@ func (c *Client) beginCursorFetch(cursor *pageCursor, cancel context.CancelFunc)
 		return ErrClientBudget
 	}
 	c.activeCursorFetches++
-	c.activePageFetches++
+	c.pageSlots.acquirePrimary()
 	c.cursorFetchCancels[cursor] = cancel
 	c.loads.Add(1)
 	return nil
@@ -315,12 +315,9 @@ func (c *Client) endCursorFetch(cursor *pageCursor) {
 		if c.activeCursorFetches > 0 {
 			c.activeCursorFetches--
 		}
-		if c.activePageFetches > 0 {
-			c.activePageFetches--
-			c.wakePageSlotLocked()
-		}
 		delete(c.cursorFetchCancels, cursor)
 	}
 	c.mu.Unlock()
+	c.pageSlots.release()
 	c.loads.Done()
 }

@@ -57,14 +57,112 @@ func (p PagePipelining) maxIndex(pageCount, clientMaxPages uint32) (uint32, bool
 	return limit, true
 }
 
-// speculativePageLimit reserves one session scan worker for interactive primary
-// fetches whenever maxConcurrent > 2 so a single pipelined directory cannot
-// saturate all sender catalog workers or monopolize the control lane alone.
+// speculativePageLimit reserves one sender catalog worker for interactive
+// primary fetches whenever maxConcurrent > 2 so a single pipelined directory
+// cannot saturate all sender workers alone. At maxConcurrent == 2, reserving a
+// worker would collapse the sliding window to 1 and disable pipelining.
 func speculativePageLimit(maxConcurrent int) int {
 	if maxConcurrent <= 2 {
 		return maxConcurrent
 	}
 	return maxConcurrent - 1
+}
+
+// pageSlotPool is the shared two-tier page-fetch concurrency pool for one
+// Client, decoupled from directory-level admission (inflight + activeCursorFetches).
+//
+// Primary fetches (page 0, or the head page of an actively awaited pipeline
+// with zero in-flight workers) are admitted unconditionally so concurrent
+// directories never deadlock or stall behind an extra RTT waiting for
+// speculative lookahead. Any transient burst above limit immediately pauses
+// further speculative lookahead until active fetches drop below speculativeLimit.
+// Lock order: p.mu -> c.mu -> pageSlotPool.mu (leaf lock, never reverse).
+type pageSlotPool struct {
+	speculativeLimit int
+
+	mu     sync.Mutex
+	active int
+	wake   chan struct{}
+	closed bool
+}
+
+func newPageSlotPool(limit int) *pageSlotPool {
+	return &pageSlotPool{
+		speculativeLimit: speculativePageLimit(limit),
+		wake:             make(chan struct{}),
+	}
+}
+
+func (p *pageSlotPool) speculativeCap() int {
+	return p.speculativeLimit
+}
+
+func (p *pageSlotPool) acquirePrimary() {
+	p.mu.Lock()
+	if !p.closed {
+		p.active++
+	}
+	p.mu.Unlock()
+}
+
+func (p *pageSlotPool) tryAcquireSpeculative() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.active >= p.speculativeLimit {
+		return false
+	}
+	p.active++
+	return true
+}
+
+func (p *pageSlotPool) release() {
+	p.mu.Lock()
+	if !p.closed && p.active > 0 {
+		p.active--
+		p.wakeLocked()
+	}
+	p.mu.Unlock()
+}
+
+func (p *pageSlotPool) wakeChan() <-chan struct{} {
+	p.mu.Lock()
+	ch := p.wake
+	p.mu.Unlock()
+	return ch
+}
+
+func (p *pageSlotPool) wakeAll() {
+	p.mu.Lock()
+	if !p.closed {
+		p.wakeLocked()
+	}
+	p.mu.Unlock()
+}
+
+func (p *pageSlotPool) close() {
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		p.active = 0
+		if p.wake != nil {
+			close(p.wake)
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *pageSlotPool) activeCount() int {
+	p.mu.Lock()
+	n := p.active
+	p.mu.Unlock()
+	return n
+}
+
+func (p *pageSlotPool) wakeLocked() {
+	if p.wake != nil {
+		close(p.wake)
+		p.wake = make(chan struct{})
+	}
 }
 
 type pipelineOutcome struct {
@@ -73,9 +171,9 @@ type pipelineOutcome struct {
 }
 
 // pagePipeline fetches catalog pages 1..maxPageIndex ahead within a bounded
-// sliding window while sharing the client-wide page-fetch slot pool across
-// concurrent directories. Idle pipelines do not pin Client.activeCursorFetches.
-// Lock order: p.mu -> c.mu (never reverse).
+// sliding window while sharing the client's pageSlotPool across concurrent
+// directories. Idle pipelines do not pin Client.activeCursorFetches.
+// Lock order: p.mu -> c.mu -> pageSlotPool.mu (never reverse).
 type pagePipeline struct {
 	client             *Client
 	directory          catalog.DirectoryID
@@ -144,7 +242,7 @@ func newPagePipeline(
 	maxPageIndex uint32,
 	trackInflightBytes bool,
 ) *pagePipeline {
-	window := min(speculativePageLimit(c.maxConcurrent), int(maxPageIndex))
+	window := min(c.pageSlots.speculativeCap(), int(maxPageIndex))
 	return &pagePipeline{
 		client:             c,
 		directory:          directory,
@@ -193,7 +291,7 @@ func (p *pagePipeline) take(ctx context.Context) (VerifiedObject, error) {
 			return verified, err
 		}
 
-		wake := p.client.pageSlotWakeChan()
+		wake := p.client.pageSlots.wakeChan()
 		wantSlot := p.pump(true)
 
 		if verified, done, err := p.tryPopReady(ctx); done {
@@ -260,7 +358,7 @@ func (p *pagePipeline) runWorker(index uint32, transport PageTransport, verifier
 	verified, err := p.fetchOne(index, transport, verifier, &charged)
 
 	// Record local completion state before releasing the shared slot so any
-	// consumer woken by slotWake sees updated dirInFlight, ready, and failure bounds.
+	// consumer woken by pageSlots sees updated dirInFlight, ready, and failure bounds.
 	p.mu.Lock()
 	p.bytesUsed += charged
 	p.dirInFlight--
@@ -273,7 +371,7 @@ func (p *pagePipeline) runWorker(index uint32, transport PageTransport, verifier
 	}
 	p.mu.Unlock()
 
-	p.client.releasePageFetchSlot()
+	p.client.pageSlots.release()
 	p.signalNotify()
 }
 
@@ -354,33 +452,19 @@ func (p *pagePipeline) stopAndWait() uint64 {
 	return total
 }
 
-func (c *Client) beginPrimaryPageFetch() {
-	c.mu.Lock()
-	c.activePageFetches++
-	c.mu.Unlock()
-}
-
 func (c *Client) admitPipelineWorker(isHead bool) (PageTransport, ObjectVerifier, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped {
 		return nil, nil, false, ErrClientClosed
 	}
-	if !isHead && c.activePageFetches >= speculativePageLimit(c.maxConcurrent) {
+	if isHead {
+		c.pageSlots.acquirePrimary()
+	} else if !c.pageSlots.tryAcquireSpeculative() {
 		return nil, nil, false, nil
 	}
-	c.activePageFetches++
 	c.loads.Add(1)
 	return c.transport, c.verifier, true, nil
-}
-
-func (c *Client) releasePageFetchSlot() {
-	c.mu.Lock()
-	if !c.cleaned && c.activePageFetches > 0 {
-		c.activePageFetches--
-		c.wakePageSlotLocked()
-	}
-	c.mu.Unlock()
 }
 
 func (c *Client) releasePipeline(p *pagePipeline) {
@@ -389,18 +473,4 @@ func (c *Client) releasePipeline(p *pagePipeline) {
 		delete(c.pipelineCancels, p)
 	}
 	c.mu.Unlock()
-}
-
-func (c *Client) wakePageSlotLocked() {
-	if c.slotWake != nil {
-		close(c.slotWake)
-		c.slotWake = make(chan struct{})
-	}
-}
-
-func (c *Client) pageSlotWakeChan() <-chan struct{} {
-	c.mu.Lock()
-	ch := c.slotWake
-	c.mu.Unlock()
-	return ch
 }

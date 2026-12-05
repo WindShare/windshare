@@ -3,9 +3,12 @@
  *
  * Primary fetches (page 0, or the head page of an actively awaited directory
  * pipeline with zero in-flight workers) are admitted unconditionally so
- * concurrent directories never starve each other's forward progress.
- * Speculative lookahead reserves one scan worker whenever limit > 2 so a single
- * pipelined directory cannot fill all sender catalog workers alone.
+ * concurrent directories never starve each other's forward progress or stall
+ * behind an extra RTT waiting for speculative lookahead. Speculative lookahead
+ * reserves one sender catalog worker whenever limit > 2; reserving a worker at
+ * limit === 2 would collapse the sliding window to 1 and disable pipelining.
+ * Any transient burst above limit immediately pauses further speculative
+ * lookahead until active fetches drop below speculativeLimit.
  */
 export class CatalogPageSlotPool {
   readonly #limit: number

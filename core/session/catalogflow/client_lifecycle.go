@@ -27,8 +27,8 @@ func (c *Client) Stop() {
 	for _, cancel := range c.pipelineCancels {
 		pipelineCancels = append(pipelineCancels, cancel)
 	}
-	c.wakePageSlotLocked()
 	c.mu.Unlock()
+	c.pageSlots.wakeAll()
 	for _, call := range calls {
 		call.cancel()
 	}
@@ -61,9 +61,8 @@ func (c *Client) Close() {
 		c.inflight = nil
 		c.cursorFetchCancels = nil
 		c.pipelineCancels = nil
-		c.slotWake = nil
+		c.pageSlots.close()
 		c.activeCursorFetches = 0
-		c.activePageFetches = 0
 		c.leaseClaimsByDirectory = nil
 		c.residentEntries = 0
 		c.usedBytes = 0

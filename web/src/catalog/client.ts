@@ -48,6 +48,14 @@ export interface CatalogClientOptions {
   readonly store: CatalogPageStore
   readonly storageIdentity?: string
   readonly now?: () => number
+  /**
+   * Bounds concurrent directory loads (`loadDirectory`) and sets the
+   * page-pipeline window budget (`speculativeLimit = limit - 1` when `limit > 2`).
+   * Primary page fetches (page 0 and actively awaited pipeline head pages)
+   * bypass speculative throttling for liveness and single-RTT interactivity, so
+   * transient in-flight `fetchPage` calls may briefly exceed this value under
+   * concurrent multi-directory loads while speculative lookahead pauses.
+   */
   readonly maximumConcurrentLoads?: number
 }
 
