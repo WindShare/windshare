@@ -170,6 +170,9 @@ func (cursor *pageCursor) nextDirectLocked(ctx context.Context) (catalog.Catalog
 		cursor.mu.Unlock()
 		return catalog.CatalogPage{}, false, err
 	}
+	// In PageReadContinuous, start bounded lookahead as soon as page 0 commits so
+	// caller-side entry validation overlaps the next RTT; any early abort cancels
+	// at most speculativePageLimit in-flight pages.
 	started := cursor.maybeStartPipelineLocked()
 	cursor.mu.Unlock()
 	if started != nil {
@@ -226,6 +229,12 @@ func stopPipeline(pipe *pagePipeline) {
 	}
 }
 
+// Close cancels any active fetch or pipeline without waiting for transport
+// workers to unwind, matching direct Next cancellation and Client.Stop. Close
+// has no context so path recovery and caller aborts cannot hang on a slow
+// transport; cursor pipelines never reserve Client.inflightBytes, primary
+// fetches bypass speculative slots in pageSlots, and Client.Close joins all
+// remaining workers via c.loads.Wait.
 func (cursor *pageCursor) Close() error {
 	cursor.mu.Lock()
 	if cursor.closed {

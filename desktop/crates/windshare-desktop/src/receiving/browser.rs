@@ -432,7 +432,7 @@ impl Desktop {
         let prev_session = session.session_id.clone();
         let next_session = session.session_id.clone();
         let prev_page = session.page_index.saturating_sub(1);
-        let next_page = session.page_index + 1;
+        let next_page = session.page_index.saturating_add(1);
 
         row()
             .gap(px(4.))

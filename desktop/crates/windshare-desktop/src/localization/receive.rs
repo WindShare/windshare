@@ -134,7 +134,7 @@ impl Language {
     }
 
     pub fn page_label(self, page_index: u32, page_count: u32) -> String {
-        let page = page_index + 1;
+        let page = page_index.saturating_add(1);
         if page_count > 1 {
             match self {
                 Self::English => format!("Page {page} / {page_count}"),

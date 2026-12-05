@@ -136,7 +136,7 @@ func TestLoadDirectoryPipelinesMultiPageDirectoryWithinBoundedWindow(t *testing.
 	client.mu.Unlock()
 	remainingActivePages := client.pageSlots.activeCount()
 	if remainingInflightBytes != 0 || remainingActivePages != 0 {
-		t.Fatalf("residual accounting inflightBytes=%d activePageFetches=%d", remainingInflightBytes, remainingActivePages)
+		t.Fatalf("residual accounting inflightBytes=%d activeSlots=%d", remainingInflightBytes, remainingActivePages)
 	}
 }
 
@@ -262,7 +262,7 @@ func TestLoadDirectoryPipelineCancelsSiblingsAndReleasesInflightBytesOnConflict(
 			client.mu.Unlock()
 			remainingActive := client.pageSlots.activeCount()
 			if remainingBytes != 0 || remainingActive != 0 {
-				t.Fatalf("residual accounting inflightBytes=%d activePageFetches=%d", remainingBytes, remainingActive)
+				t.Fatalf("residual accounting inflightBytes=%d activeSlots=%d", remainingBytes, remainingActive)
 			}
 		})
 	}
@@ -927,4 +927,102 @@ func TestTwoPageDirectorySkipsLoadPipelineButKeepsCursorLookahead(t *testing.T) 
 			t.Fatalf("post-terminal Next = (%v, %v)", ok, err)
 		}
 	})
+}
+
+func TestPageCursorCloseIsNonBlockingWhilePipelineDrains(t *testing.T) {
+	instance := shareInstance(t, 205)
+	wideDir := directoryID(t, 206)
+	browseDir := directoryID(t, 207)
+	widePages := multiPageSnapshot(t, instance, wideDir, 208, 6).Pages()
+	browsePages := onePageSnapshot(t, instance, browseDir, 209, "readme.txt").Pages()
+	codec := newMemoryObjectCodec()
+
+	waveStarted := make(chan struct{})
+	waveCancelled := make(chan struct{})
+	releaseWorkers := make(chan struct{})
+	var startedCount, cancelledCount atomic.Int32
+	var startedOnce, cancelledOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseWorkers) }) }
+
+	client, err := NewClient(ClientConfig{
+		ShareInstance:      instance,
+		MaxConcurrentLoads: 4,
+		Transport: PageTransportFunc(func(ctx context.Context, request ListRequest) ([]byte, error) {
+			if request.DirectoryID() == browseDir {
+				return codec.LoadPagePayload(ctx, browsePages[0])
+			}
+			idx := request.PageIndex()
+			if idx >= 1 && idx <= 3 {
+				if startedCount.Add(1) == 3 {
+					startedOnce.Do(func() { close(waveStarted) })
+				}
+				<-ctx.Done()
+				if cancelledCount.Add(1) == 3 {
+					cancelledOnce.Do(func() { close(waveCancelled) })
+				}
+				<-releaseWorkers
+				return nil, ctx.Err()
+			}
+			return codec.LoadPagePayload(ctx, widePages[idx])
+		}),
+		Verifier: codec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		release()
+		client.Close()
+	}()
+
+	wideCursor, err := client.OpenDirectoryPages(context.Background(), wideDir, catalog.PageReadContinuous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := wideCursor.Next(context.Background()); err != nil || !ok {
+		t.Fatalf("wide page 0 = (%v, %v)", ok, err)
+	}
+	select {
+	case <-waveStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("speculative workers did not start")
+	}
+
+	// Close must signal cancellation and return immediately without blocking on
+	// draining transport workers.
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- wideCursor.Close() }()
+	select {
+	case closeErr := <-closeDone:
+		if closeErr != nil {
+			t.Fatalf("wideCursor.Close() = %v", closeErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("wideCursor.Close() blocked waiting for draining pipeline workers")
+	}
+	select {
+	case <-waveCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("cancelled speculative workers = %d, want 3", cancelledCount.Load())
+	}
+
+	// While the closed cursor's 3 speculative workers are still unwinding, a new
+	// primary Page 0 fetch must proceed immediately without ErrClientBudget.
+	browseCursor, err := client.OpenDirectoryPages(context.Background(), browseDir, catalog.PageReadOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := browseCursor.Next(context.Background()); err != nil || !ok || got.PageCount() != 1 {
+		_ = browseCursor.Close()
+		t.Fatalf("primary fetch while closed pipeline drains = (%v, %v)", ok, err)
+	}
+	if err := browseCursor.Close(); err != nil {
+		t.Fatalf("browseCursor.Close() = %v", err)
+	}
+
+	release()
+	client.Close()
+	if active := client.pageSlots.activeCount(); active != 0 {
+		t.Fatalf("residual activeSlots after Client.Close() = %d, want 0", active)
+	}
 }

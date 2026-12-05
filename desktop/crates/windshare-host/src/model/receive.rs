@@ -119,7 +119,7 @@ pub struct ReceiveSession {
 
 impl ReceiveSession {
     pub const fn has_more(&self) -> bool {
-        self.page_count > 0 && self.page_index + 1 < self.page_count
+        self.page_count > 0 && self.page_index < self.page_count - 1
     }
 
     pub const fn has_pagination(&self) -> bool {
