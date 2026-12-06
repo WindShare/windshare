@@ -103,44 +103,46 @@ func (function InitialLaneIDSourceFunc) NextInitialLaneID() (uint32, error) {
 }
 
 type FactoryConfig struct {
-	ShareInstance           catalog.ShareInstance
-	SessionAuthKey          []byte
-	SenderPrivateKey        ed25519.PrivateKey
-	RootCatalogPreload      protocolsession.PreloadedRootCatalog
-	Catalog                 CatalogFactory
-	Content                 ContentFactory
-	Peers                   PeerHandlerFactory
-	ReplayGuard             *protocolsession.ClientHelloReplayGuard
-	Random                  io.Reader
-	InitialLaneIDs          InitialLaneIDSource
-	OperationLimits         protocolsession.OperationLimits
-	RouterLimits            protocolsession.RouterLimits
-	Now                     func() time.Time
-	TerminalConnectivity    TerminalConnectivity
-	TerminalTimeout         time.Duration
-	TerminalSendObserver    sessionobs.SenderTerminalSendObserver
-	SessionTerminalObserver sessionobs.SenderSessionTerminalObserver
-	ProtocolObservations    observationstream.Producer[sessionobs.ProtocolObservation]
+	ShareInstance              catalog.ShareInstance
+	SessionAuthKey             []byte
+	SenderPrivateKey           ed25519.PrivateKey
+	RootCatalogPreload         protocolsession.PreloadedRootCatalog
+	RootCatalogPreloadOmission sessionobs.HandshakeRootPreloadOmissionReason
+	Catalog                    CatalogFactory
+	Content                    ContentFactory
+	Peers                      PeerHandlerFactory
+	ReplayGuard                *protocolsession.ClientHelloReplayGuard
+	Random                     io.Reader
+	InitialLaneIDs             InitialLaneIDSource
+	OperationLimits            protocolsession.OperationLimits
+	RouterLimits               protocolsession.RouterLimits
+	Now                        func() time.Time
+	TerminalConnectivity       TerminalConnectivity
+	TerminalTimeout            time.Duration
+	TerminalSendObserver       sessionobs.SenderTerminalSendObserver
+	SessionTerminalObserver    sessionobs.SenderSessionTerminalObserver
+	ProtocolObservations       observationstream.Producer[sessionobs.ProtocolObservation]
 }
 
 type Factory struct {
-	share                catalog.ShareInstance
-	authKey              []byte
-	privateKey           ed25519.PrivateKey
-	rootCatalogPreload   protocolsession.PreloadedRootCatalog
-	catalog              CatalogFactory
-	content              ContentFactory
-	peers                PeerHandlerFactory
-	replay               *protocolsession.ClientHelloReplayGuard
-	random               *sessioncore.LockedReader
-	laneIDs              InitialLaneIDSource
-	operationLimits      protocolsession.OperationLimits
-	routerLimits         protocolsession.RouterLimits
-	now                  func() time.Time
-	terminalConnectivity TerminalConnectivity
-	terminalTimeout      time.Duration
-	terminalObserver     *senderTerminalObservers
-	protocolObservations observationstream.Producer[sessionobs.ProtocolObservation]
+	share                      catalog.ShareInstance
+	authKey                    []byte
+	privateKey                 ed25519.PrivateKey
+	rootCatalogPreload         protocolsession.PreloadedRootCatalog
+	rootCatalogPreloadOmission sessionobs.HandshakeRootPreloadOmissionReason
+	catalog                    CatalogFactory
+	content                    ContentFactory
+	peers                      PeerHandlerFactory
+	replay                     *protocolsession.ClientHelloReplayGuard
+	random                     *sessioncore.LockedReader
+	laneIDs                    InitialLaneIDSource
+	operationLimits            protocolsession.OperationLimits
+	routerLimits               protocolsession.RouterLimits
+	now                        func() time.Time
+	terminalConnectivity       TerminalConnectivity
+	terminalTimeout            time.Duration
+	terminalObserver           *senderTerminalObservers
+	protocolObservations       observationstream.Producer[sessionobs.ProtocolObservation]
 
 	mu           sync.Mutex
 	stopping     bool
@@ -185,18 +187,27 @@ func NewFactory(config FactoryConfig) (*Factory, error) {
 		})
 	}
 	var rootPreload protocolsession.PreloadedRootCatalog
+	var rootPreloadOmission sessionobs.HandshakeRootPreloadOmissionReason
 	if config.RootCatalogPreload.Present() {
 		var err error
 		rootPreload, err = protocolsession.NewPreloadedRootCatalog(config.RootCatalogPreload.Bytes())
 		if err != nil {
 			return nil, session.ErrRuntimeConfig
 		}
+	} else {
+		rootPreloadOmission = config.RootCatalogPreloadOmission
+		if rootPreloadOmission == sessionobs.HandshakeRootPreloadOmissionNone {
+			rootPreloadOmission = sessionobs.HandshakeRootPreloadOmissionUnavailable
+		} else if !rootPreloadOmission.IsSenderPreparationOmission() {
+			return nil, session.ErrRuntimeConfig
+		}
 	}
 	return &Factory{
 		share: config.ShareInstance, authKey: append([]byte(nil), config.SessionAuthKey...),
-		privateKey:         append(ed25519.PrivateKey(nil), config.SenderPrivateKey...),
-		rootCatalogPreload: rootPreload,
-		catalog:            config.Catalog, content: config.Content, peers: config.Peers, replay: config.ReplayGuard,
+		privateKey:                 append(ed25519.PrivateKey(nil), config.SenderPrivateKey...),
+		rootCatalogPreload:         rootPreload,
+		rootCatalogPreloadOmission: rootPreloadOmission,
+		catalog:                    config.Catalog, content: config.Content, peers: config.Peers, replay: config.ReplayGuard,
 		random: sessioncore.NewLockedReader(config.Random), laneIDs: config.InitialLaneIDs,
 		operationLimits: config.OperationLimits, routerLimits: config.RouterLimits, now: config.Now,
 		terminalConnectivity: config.TerminalConnectivity, terminalTimeout: config.TerminalTimeout,
@@ -460,7 +471,50 @@ func (factory *Factory) completeSenderHandshake(
 		keys.Destroy()
 		return protocolsession.SessionKeys{}, 0, errors.Join(session.ErrHandshake, err)
 	}
+	factory.observeHandshakeRootPreload(
+		keys.ProtocolSessionID(),
+		laneID,
+		client.RequestsRootPreload(),
+		server.RootPreloadCiphertextLen(),
+	)
 	return keys, laneID, nil
+}
+
+func (factory *Factory) observeHandshakeRootPreload(
+	sessionID protocolsession.ProtocolSessionID,
+	laneID uint32,
+	requested bool,
+	ciphertextBytes uint32,
+) {
+	if factory.protocolObservations.IsZero() {
+		return
+	}
+	now := time.Now
+	if factory.now != nil {
+		now = factory.now
+	}
+	event := sessionobs.HandshakeRootPreloadObserved{
+		ObservedAtTime:  now(),
+		Role:            protocolsession.RoleSender,
+		ProtocolSession: sessionID,
+		Lane:            session.LaneIdentity{ID: laneID, Epoch: 0},
+		Requested:       requested,
+		CiphertextBytes: ciphertextBytes,
+	}
+	switch {
+	case ciphertextBytes > 0:
+		event.Outcome = sessionobs.HandshakeRootPreloadSent
+	case !requested:
+		event.Outcome = sessionobs.HandshakeRootPreloadOmitted
+		event.OmissionReason = sessionobs.HandshakeRootPreloadOmissionNotRequested
+	default:
+		event.Outcome = sessionobs.HandshakeRootPreloadOmitted
+		event.OmissionReason = factory.rootCatalogPreloadOmission
+		if event.OmissionReason == sessionobs.HandshakeRootPreloadOmissionNone {
+			event.OmissionReason = sessionobs.HandshakeRootPreloadOmissionUnavailable
+		}
+	}
+	factory.protocolObservations.TryPublish(event)
 }
 
 type Runtime struct {

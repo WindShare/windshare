@@ -4,14 +4,23 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/framechannel"
+	"github.com/windshare/windshare/core/observationstream"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/catalogflow"
+	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	"github.com/windshare/windshare/core/transfer"
@@ -524,4 +533,387 @@ func (s countingRootPageSource) LoadPage(
 	}
 	s.counter.Add(1)
 	return catalogflow.CatalogPageResult(s.payload), nil
+}
+
+func drainHandshakePreloadObservations(
+	producer observationstream.Producer[sessionobs.ProtocolObservation],
+	consumer observationstream.Consumer[sessionobs.ProtocolObservation],
+) []sessionobs.HandshakeRootPreloadObserved {
+	_ = producer.Complete()
+	var events []sessionobs.HandshakeRootPreloadObserved
+	for item := range consumer {
+		if fact, ok := item.(sessionobs.HandshakeRootPreloadObserved); ok {
+			events = append(events, fact)
+		}
+	}
+	return events
+}
+
+func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
+	const secretName = "private-root-folder-name"
+
+	newRootPreload := func(t *testing.T, fixture *verticalFixture, gen byte) protocolsession.PreloadedRootCatalog {
+		t.Helper()
+		entry, err := catalog.NewDirectoryEntry(fixture.directoryID, secretName, catalog.ModifiedTime{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, payload, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+			ShareInstance: fixture.share,
+			DirectoryID:   fixture.syntheticRoot,
+			Generation:    id16[catalog.DirectoryGeneration](gen),
+			PageIndex:     0,
+			PageCount:     1,
+			Entries:       []catalog.Entry{entry},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		preload, err := protocolsession.NewPreloadedRootCatalog(payload.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return preload
+	}
+
+	t.Run("admitted_emits_correlated_sender_and_receiver_facts_without_filenames", func(t *testing.T) {
+		fixture := newVerticalFixture(t)
+		close(fixture.scanGate)
+		preload := newRootPreload(t, fixture, 21)
+
+		senderProd, senderCons, err := observationstream.New[sessionobs.ProtocolObservation](32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiverProd, receiverCons, err := observationstream.New[sessionobs.ProtocolObservation](32)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		senderConfig := fixture.senderConfig
+		senderConfig.RootCatalogPreload = preload
+		senderConfig.ProtocolObservations = senderProd
+		senderFactory, err := sendersession.NewFactory(senderConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiverConfig := fixture.receiverConfig
+		receiverConfig.RequestRootPreload = true
+		receiverConfig.ProtocolObservations = receiverProd
+		receiverFactory, err := NewFactory(receiverConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sender, receiver := connectVerticalPair(t, senderFactory, receiverFactory)
+		sender.Close()
+		receiver.Close()
+
+		senderEvents := drainHandshakePreloadObservations(senderProd, senderCons)
+		receiverEvents := drainHandshakePreloadObservations(receiverProd, receiverCons)
+		if len(senderEvents) != 1 || len(receiverEvents) != 1 {
+			t.Fatalf("events = (sender=%d, receiver=%d), want (1, 1)", len(senderEvents), len(receiverEvents))
+		}
+		wantCiphertext := uint32(preload.Len() + protocolsession.HandshakeRootPreloadTagBytes)
+		se, re := senderEvents[0], receiverEvents[0]
+		if se.Role != protocolsession.RoleSender || !se.Requested || se.Outcome != sessionobs.HandshakeRootPreloadSent ||
+			se.CiphertextBytes != wantCiphertext || se.ProtocolSession.IsZero() || se.Lane.ID == 0 {
+			t.Fatalf("sender event = %+v", se)
+		}
+		if re.Role != protocolsession.RoleReceiver || !re.Requested || re.Outcome != sessionobs.HandshakeRootPreloadAdmitted ||
+			re.CiphertextBytes != wantCiphertext || !re.HasHandshakeRTT ||
+			re.ProtocolSession != se.ProtocolSession || re.Lane != se.Lane {
+			t.Fatalf("receiver event = %+v, sender=%+v", re, se)
+		}
+		for _, event := range []sessionobs.HandshakeRootPreloadObserved{se, re} {
+			rec := event.DiagnosticRecord()
+			raw, err := json.Marshal(rec.Payload())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), secretName) {
+				t.Fatalf("diagnostic record leaked filename: %s", raw)
+			}
+		}
+	})
+
+	t.Run("opt_out_and_sender_omitted_record_distinct_reasons", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			requestPreload  bool
+			senderOmission  sessionobs.HandshakeRootPreloadOmissionReason
+			wantSenderCause sessionobs.HandshakeRootPreloadOmissionReason
+			wantRecvCause   sessionobs.HandshakeRootPreloadOmissionReason
+		}{
+			{
+				name:            "opt_out",
+				requestPreload:  false,
+				senderOmission:  sessionobs.HandshakeRootPreloadOmissionNone,
+				wantSenderCause: sessionobs.HandshakeRootPreloadOmissionNotRequested,
+				wantRecvCause:   sessionobs.HandshakeRootPreloadOmissionNotRequested,
+			},
+			{
+				name:            "sender_exceeds_limit",
+				requestPreload:  true,
+				senderOmission:  sessionobs.HandshakeRootPreloadOmissionExceedsLimit,
+				wantSenderCause: sessionobs.HandshakeRootPreloadOmissionExceedsLimit,
+				wantRecvCause:   sessionobs.HandshakeRootPreloadOmissionSenderOmitted,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fixture := newVerticalFixture(t)
+				close(fixture.scanGate)
+
+				senderProd, senderCons, err := observationstream.New[sessionobs.ProtocolObservation](32)
+				if err != nil {
+					t.Fatal(err)
+				}
+				receiverProd, receiverCons, err := observationstream.New[sessionobs.ProtocolObservation](32)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				senderConfig := fixture.senderConfig
+				senderConfig.RootCatalogPreloadOmission = tc.senderOmission
+				senderConfig.ProtocolObservations = senderProd
+				senderFactory, err := sendersession.NewFactory(senderConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+				receiverConfig := fixture.receiverConfig
+				receiverConfig.RequestRootPreload = tc.requestPreload
+				receiverConfig.ProtocolObservations = receiverProd
+				receiverFactory, err := NewFactory(receiverConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				sender, receiver := connectVerticalPair(t, senderFactory, receiverFactory)
+				sender.Close()
+				receiver.Close()
+
+				senderEvents := drainHandshakePreloadObservations(senderProd, senderCons)
+				receiverEvents := drainHandshakePreloadObservations(receiverProd, receiverCons)
+				if len(senderEvents) != 1 || len(receiverEvents) != 1 {
+					t.Fatalf("events = (sender=%d, receiver=%d), want (1, 1)", len(senderEvents), len(receiverEvents))
+				}
+				se, re := senderEvents[0], receiverEvents[0]
+				if se.Outcome != sessionobs.HandshakeRootPreloadOmitted || se.OmissionReason != tc.wantSenderCause || se.CiphertextBytes != 0 {
+					t.Fatalf("sender omitted event = %+v, want reason %v", se, tc.wantSenderCause)
+				}
+				if re.Outcome != sessionobs.HandshakeRootPreloadOmitted || re.OmissionReason != tc.wantRecvCause ||
+					re.CiphertextBytes != 0 || re.ProtocolSession != se.ProtocolSession {
+					t.Fatalf("receiver omitted event = %+v, want reason %v", re, tc.wantRecvCause)
+				}
+			})
+		}
+	})
+
+	t.Run("rejected_branches_classify_unsolicited_length_auth_and_catalog_without_fake_session_id", func(t *testing.T) {
+		fixture := newVerticalFixture(t)
+		close(fixture.scanGate)
+		validPreload := newRootPreload(t, fixture, 22)
+
+		cases := []struct {
+			name            string
+			requestPreload  bool
+			buildFrame      func(t *testing.T, clientBytes []byte) []byte
+			wantReason      sessionobs.HandshakeRootPreloadFailureReason
+			wantSessionCorr bool
+			wantCipherBytes bool
+		}{
+			{
+				name:           "unsolicited",
+				requestPreload: false,
+				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
+					sender := fixture.senderConfig
+					clientDigest := sha256.Sum256(clientBytes)
+					body := make([]byte, protocolsession.ServerHelloBodySize)
+					copy(body[:4], "WS2S")
+					body[4] = protocolsession.WireVersion
+					copy(body[5:37], clientDigest[:])
+					senderPriv, _ := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x33}, protocolsession.X25519KeyBytes))
+					copy(body[69:101], senderPriv.PublicKey().Bytes())
+					binary.BigEndian.PutUint32(body[101:105], 1)
+					binary.BigEndian.PutUint32(body[105:109], 0)
+					preloadLen := uint32(32)
+					binary.BigEndian.PutUint32(body[109:113], preloadLen)
+					digest := sha256.Sum256(body)
+					sig := ed25519.Sign(sender.SenderPrivateKey, append([]byte("windshare/v2 server-hello\x00"), digest[:]...))
+					frame := append(append(body, sig...), make([]byte, preloadLen)...)
+					return frame
+				},
+				wantReason:      sessionobs.HandshakeRootPreloadFailureUnsolicited,
+				wantSessionCorr: false,
+				wantCipherBytes: false,
+			},
+			{
+				name:           "invalid_length",
+				requestPreload: true,
+				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
+					sender := fixture.senderConfig
+					replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
+					clientHello, err := replay.AcceptClientHello(clientBytes, sender.ShareInstance, sender.SessionAuthKey)
+					if err != nil {
+						t.Fatal(err)
+					}
+					senderPriv, _ := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x44}, protocolsession.X25519KeyBytes))
+					serverHello, keys, err := protocolsession.SealServerHello(
+						clientHello, make([]byte, protocolsession.HandshakeNonceBytes), senderPriv, 1,
+						sender.SenderPrivateKey, sender.SessionAuthKey, validPreload,
+					)
+					if err != nil {
+						t.Fatal(err)
+					}
+					keys.Destroy()
+					// Strip ciphertext so declared length disagrees with wire frame length.
+					return serverHello.SignedHeader()
+				},
+				wantReason:      sessionobs.HandshakeRootPreloadFailureInvalidLength,
+				wantSessionCorr: false,
+				wantCipherBytes: false,
+			},
+			{
+				name:           "auth_failed",
+				requestPreload: true,
+				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
+					sender := fixture.senderConfig
+					replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
+					clientHello, err := replay.AcceptClientHello(clientBytes, sender.ShareInstance, sender.SessionAuthKey)
+					if err != nil {
+						t.Fatal(err)
+					}
+					senderPriv, _ := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x55}, protocolsession.X25519KeyBytes))
+					serverHello, keys, err := protocolsession.SealServerHello(
+						clientHello, make([]byte, protocolsession.HandshakeNonceBytes), senderPriv, 1,
+						sender.SenderPrivateKey, sender.SessionAuthKey, validPreload,
+					)
+					if err != nil {
+						t.Fatal(err)
+					}
+					keys.Destroy()
+					frame := serverHello.Encoded()
+					frame[len(frame)-1] ^= 0xff
+					return frame
+				},
+				wantReason:      sessionobs.HandshakeRootPreloadFailureAuth,
+				wantSessionCorr: false,
+				wantCipherBytes: true,
+			},
+			{
+				name:           "catalog_invalid",
+				requestPreload: true,
+				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
+					sender := fixture.senderConfig
+					replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
+					clientHello, err := replay.AcceptClientHello(clientBytes, sender.ShareInstance, sender.SessionAuthKey)
+					if err != nil {
+						t.Fatal(err)
+					}
+					senderPriv, _ := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x66}, protocolsession.X25519KeyBytes))
+					badPreload, err := protocolsession.NewPreloadedRootCatalog([]byte{0xff, 0x00, 0x01})
+					if err != nil {
+						t.Fatal(err)
+					}
+					serverHello, keys, err := protocolsession.SealServerHello(
+						clientHello, make([]byte, protocolsession.HandshakeNonceBytes), senderPriv, 1,
+						sender.SenderPrivateKey, sender.SessionAuthKey, badPreload,
+					)
+					if err != nil {
+						t.Fatal(err)
+					}
+					keys.Destroy()
+					return serverHello.Encoded()
+				},
+				wantReason:      sessionobs.HandshakeRootPreloadFailureCatalog,
+				wantSessionCorr: true,
+				wantCipherBytes: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				serverCh, clientCh := newMemoryChannelPair()
+				defer serverCh.Close()
+				defer clientCh.Close()
+
+				served := make(chan error, 1)
+				go func() {
+					encoded := <-serverCh.Recv()
+					frame := tc.buildFrame(t, encoded)
+					served <- serverCh.Send(t.Context(), framechannel.Frame(frame))
+				}()
+
+				prod, cons, err := observationstream.New[sessionobs.ProtocolObservation](16)
+				if err != nil {
+					t.Fatal(err)
+				}
+				receiverConfig := fixture.receiverConfig
+				receiverConfig.RequestRootPreload = tc.requestPreload
+				receiverConfig.ProtocolObservations = prod
+				receiverFactory, err := NewFactory(receiverConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := receiverFactory.Connect(t.Context(), clientCh, transferlanes.RouteRelay); err == nil {
+					t.Fatal("Connect unexpectedly succeeded")
+				}
+				if serveErr := <-served; serveErr != nil {
+					t.Fatal(serveErr)
+				}
+
+				events := drainHandshakePreloadObservations(prod, cons)
+				if len(events) != 1 {
+					t.Fatalf("events = %d, want 1", len(events))
+				}
+				event := events[0]
+				if event.Outcome != sessionobs.HandshakeRootPreloadRejected || event.FailureReason != tc.wantReason {
+					t.Fatalf("event = %+v, want rejected/%v", event, tc.wantReason)
+				}
+				if (event.CiphertextBytes > 0) != tc.wantCipherBytes {
+					t.Fatalf("ciphertext_bytes = %d, want present=%v", event.CiphertextBytes, tc.wantCipherBytes)
+				}
+				rec := event.DiagnosticRecord()
+				if rec.Correlation().Present() != tc.wantSessionCorr {
+					t.Fatalf("correlation present = %v, want %v (%+v)", rec.Correlation().Present(), tc.wantSessionCorr, rec.Correlation())
+				}
+			})
+		}
+	})
+
+	t.Run("seed_budget_failure_and_invalid_sender_omission_config", func(t *testing.T) {
+		fixture := newVerticalFixture(t)
+		prod, cons, err := observationstream.New[sessionobs.ProtocolObservation](8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiverConfig := fixture.receiverConfig
+		receiverConfig.RequestRootPreload = true
+		receiverConfig.ProtocolObservations = prod
+		receiverFactory, err := NewFactory(receiverConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiverFactory.observeHandshakeRootPreloadSeedFailure(
+			protocolsession.ProtocolSessionID{1, 2},
+			receiverHandshake{
+				lane:                       session.LaneIdentity{ID: 7, Epoch: 0},
+				requestedRootPreload:       true,
+				rootPreloadCiphertextBytes: 128,
+				responseTime:               15 * time.Millisecond,
+			},
+			catalogflow.ErrClientBudget,
+		)
+		events := drainHandshakePreloadObservations(prod, cons)
+		if len(events) != 1 || events[0].FailureReason != sessionobs.HandshakeRootPreloadFailureBudget ||
+			events[0].CiphertextBytes != 128 || events[0].ProtocolSession != (protocolsession.ProtocolSessionID{1, 2}) {
+			t.Fatalf("budget seed failure event = %+v", events)
+		}
+
+		badSender := fixture.senderConfig
+		badSender.RootCatalogPreloadOmission = sessionobs.HandshakeRootPreloadOmissionSenderOmitted
+		if _, err := sendersession.NewFactory(badSender); !errors.Is(err, session.ErrRuntimeConfig) {
+			t.Fatalf("invalid sender omission config err = %v, want ErrRuntimeConfig", err)
+		}
+	})
 }

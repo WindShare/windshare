@@ -5,9 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/observationstream"
+	"github.com/windshare/windshare/core/session/catalogflow"
+	sessionobs "github.com/windshare/windshare/core/session/observation"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
@@ -114,7 +118,13 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 		}
 		t.Cleanup(receiver.Close)
 
-		senderFactory, err := sender.NewRuntimeFactory(testRuntimeFactoryConfig(&testTerminalConnectivity{}))
+		senderProd, senderCons, err := observationstream.New[sessionobs.ProtocolObservation](16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rtConfig := testRuntimeFactoryConfig(&testTerminalConnectivity{})
+		rtConfig.ProtocolObservations = senderProd
+		senderFactory, err := sender.NewRuntimeFactory(rtConfig)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -143,12 +153,106 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 		if _, ok := receiverRT.PreloadedRootPage(); ok {
 			t.Fatal("multi-page synthetic root unexpectedly attached a handshake preload")
 		}
+		_ = senderProd.Complete()
+		var observedMultiPage bool
+		for item := range senderCons {
+			if fact, ok := item.(sessionobs.HandshakeRootPreloadObserved); ok {
+				if fact.Outcome == sessionobs.HandshakeRootPreloadOmitted &&
+					fact.OmissionReason == sessionobs.HandshakeRootPreloadOmissionMultiPage &&
+					fact.Requested && fact.ProtocolSession == receiverRT.ProtocolSessionID() {
+					observedMultiPage = true
+				}
+			}
+		}
+		if !observedMultiPage {
+			t.Fatal("sender did not record multi_page omission reason for multi-page synthetic root")
+		}
 		snap, err := receiverRT.Catalog().LoadDirectory(context.Background(), receiverRT.Descriptor().SyntheticRoot())
 		if err != nil {
 			t.Fatalf("fallback LoadDirectory failed: %v", err)
 		}
 		if snap.EntryCount() != uint64(len(paths)) || snap.PageCount() != 2 {
 			t.Fatalf("fallback snapshot = (entries=%d, pages=%d), want (%d, 2)", snap.EntryCount(), snap.PageCount(), len(paths))
+		}
+	})
+
+	t.Run("single_page_over_16kib_records_exceeds_limit_omission", func(t *testing.T) {
+		shareInstance, err := catalog.ShareInstanceFromBytes([]byte("0123456789abcdef"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		syntheticRoot, err := catalog.DirectoryIDFromBytes([]byte("fedcba9876543210"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		generation, err := catalog.DirectoryGenerationFromBytes([]byte("1122334455667788"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		shareBudget, err := catalog.NewBudgetAccount("test-share", catalog.DefaultShareBudgetLimits())
+		if err != nil {
+			t.Fatal(err)
+		}
+		startupBudget, err := catalog.NewBudgetAccount("test-startup", catalog.DefaultSessionBudgetLimits())
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := catalog.NewCatalogStore(catalog.StoreConfig{
+			ShareInstance:  shareInstance,
+			ProcessBudget:  testCatalogBudget(),
+			ShareBudget:    shareBudget,
+			FailureEncoder: catalogflow.CatalogFailureEncoder{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		// 180 entries with 100-byte names fit on a single page (<256 entries)
+		// while exceeding the 16 KiB handshake root preload wire ceiling.
+		const entryCount = 180
+		roots := make([]catalog.NodeRecord, 0, entryCount)
+		for i := range entryCount {
+			var raw [catalog.IdentityBytes]byte
+			raw[0] = byte(i + 1)
+			raw[1] = 0x77
+			dirID, err := catalog.DirectoryIDFromBytes(raw[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref, err := catalog.NewSourceReference([]byte(fmt.Sprintf("ref-%d", i)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			srcID, err := catalog.NewSourceIdentity([]byte(fmt.Sprintf("src-%d", i)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := fmt.Sprintf("d-%03d-%s", i, strings.Repeat("a", 92))
+			rec, err := catalog.NewDirectoryNodeRecord(dirID, syntheticRoot, name, ref, srcID, catalog.ModifiedTime{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			roots = append(roots, rec)
+		}
+		commit, err := catalog.NewSyntheticRootCommit(catalog.SyntheticRootCommitSpec{
+			ShareInstance: shareInstance,
+			SyntheticRoot: syntheticRoot,
+			Generation:    generation,
+			SelectedRoots: roots,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CommitSyntheticRoot(context.Background(), commit, startupBudget); err != nil {
+			t.Fatal(err)
+		}
+		preload, omission, err := extractHandshakeRootPreload(context.Background(), store, syntheticRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if preload.Present() || omission != sessionobs.HandshakeRootPreloadOmissionExceedsLimit {
+			t.Fatalf("extractHandshakeRootPreload = (present=%v, omission=%v), want (false, exceeds_limit)", preload.Present(), omission)
 		}
 	})
 }

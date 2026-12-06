@@ -87,3 +87,81 @@ func TestDiagnosticDecisionKeepsCanonicalJoinKey(t *testing.T) {
 		t.Fatal("source join keys changed")
 	}
 }
+
+func TestDiagnosticHandshakeRootPreloadProjectsSafeFactsAndCorrelation(t *testing.T) {
+	observedAt := time.Unix(2, 456).UTC()
+	sessionID := protocolsession.ProtocolSessionID{9, 8, 7}
+	lane := session.LaneIdentity{ID: 4, Epoch: 0}
+
+	admitted := HandshakeRootPreloadObserved{
+		ObservedAtTime:  observedAt,
+		Role:            protocolsession.RoleReceiver,
+		ProtocolSession: sessionID,
+		Lane:            lane,
+		Requested:       true,
+		Outcome:         HandshakeRootPreloadAdmitted,
+		CiphertextBytes: 312,
+		HandshakeRTT:    27 * time.Millisecond,
+		HasHandshakeRTT: true,
+	}.DiagnosticRecord()
+	if admitted.Name() != "handshake_root_preload" || !admitted.ObservedAt().Equal(observedAt) {
+		t.Fatalf("unexpected record metadata: %+v", admitted)
+	}
+	p := admitted.Payload()
+	if p.Get("role").Text() != "receiver" || !p.Get("requested").Bool() ||
+		p.Get("outcome").Text() != "admitted" || p.Get("ciphertext_bytes").Uint() != 312 ||
+		p.Get("handshake_rtt_ms").Uint() != 27 ||
+		p.Get("omission_reason").Present() || p.Get("failure_reason").Present() ||
+		p.Get("request_kind").Present() {
+		t.Fatalf("admitted payload mismatch: %+v", admitted)
+	}
+	c := admitted.Correlation()
+	if c.Get("protocol_session_id").Text() != diagnostics.Identity(sessionID[:]).Text() ||
+		c.Get("lane_id").Uint() != 4 || c.Get("lane_epoch").Uint() != 0 ||
+		c.Get("protocol_operation_id").Present() {
+		t.Fatalf("admitted correlation mismatch: %+v", admitted)
+	}
+
+	omitted := HandshakeRootPreloadObserved{
+		ObservedAtTime:  observedAt,
+		Role:            protocolsession.RoleSender,
+		ProtocolSession: sessionID,
+		Lane:            lane,
+		Requested:       true,
+		Outcome:         HandshakeRootPreloadOmitted,
+		OmissionReason:  HandshakeRootPreloadOmissionExceedsLimit,
+	}.DiagnosticRecord()
+	if omitted.Payload().Get("role").Text() != "sender" ||
+		omitted.Payload().Get("outcome").Text() != "omitted" ||
+		omitted.Payload().Get("omission_reason").Text() != "exceeds_limit" ||
+		omitted.Payload().Get("ciphertext_bytes").Present() ||
+		omitted.Payload().Get("handshake_rtt_ms").Present() {
+		t.Fatalf("omitted payload mismatch: %+v", omitted)
+	}
+
+	preSessionRejected := HandshakeRootPreloadObserved{
+		ObservedAtTime:  observedAt,
+		Role:            protocolsession.RoleReceiver,
+		Requested:       false,
+		Outcome:         HandshakeRootPreloadRejected,
+		FailureReason:   HandshakeRootPreloadFailureUnsolicited,
+		HandshakeRTT:    -5 * time.Millisecond,
+		HasHandshakeRTT: true,
+	}.DiagnosticRecord()
+	if preSessionRejected.Correlation().Present() {
+		t.Fatalf("pre-session rejection emitted correlation: %+v", preSessionRejected.Correlation())
+	}
+	if preSessionRejected.Payload().Get("failure_reason").Text() != "unsolicited" ||
+		preSessionRejected.Payload().Get("handshake_rtt_ms").Uint() != 0 {
+		t.Fatalf("pre-session rejection payload mismatch: %+v", preSessionRejected)
+	}
+
+	if !HandshakeRootPreloadOmissionMultiPage.IsSenderPreparationOmission() ||
+		!HandshakeRootPreloadOmissionExceedsLimit.IsSenderPreparationOmission() ||
+		!HandshakeRootPreloadOmissionUnavailable.IsSenderPreparationOmission() ||
+		HandshakeRootPreloadOmissionNotRequested.IsSenderPreparationOmission() ||
+		HandshakeRootPreloadOmissionSenderOmitted.IsSenderPreparationOmission() ||
+		HandshakeRootPreloadOmissionNone.IsSenderPreparationOmission() {
+		t.Fatal("IsSenderPreparationOmission classification mismatch")
+	}
+}

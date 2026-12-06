@@ -39,6 +39,7 @@ const EMPTY_SALT = new Uint8Array(0)
 export interface AcceptedServerHello {
   readonly keys: SessionKeys
   readonly preloadedRootCatalog?: Uint8Array<ArrayBuffer>
+  readonly rootPreloadCiphertextBytes: number
 }
 
 export interface ReceiverHandshake {
@@ -65,10 +66,25 @@ export interface ReceiverHandshakeOptions {
   readonly runtime?: CryptoRuntime
 }
 
+export type TranscriptErrorCode =
+  | 'unsolicited_root_preload'
+  | 'invalid_root_preload_length'
+  | 'root_preload_auth_failed'
+
+export interface TranscriptErrorOptions extends ErrorOptions {
+  readonly code?: TranscriptErrorCode
+  readonly ciphertextBytes?: number
+}
+
 export class TranscriptError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
+  readonly code?: TranscriptErrorCode
+  readonly ciphertextBytes?: number
+
+  constructor(message: string, options?: TranscriptErrorOptions) {
     super(message, options)
     this.name = 'TranscriptError'
+    if (options?.code !== undefined) this.code = options.code
+    if (options?.ciphertextBytes !== undefined) this.ciphertextBytes = options.ciphertextBytes
   }
 }
 
@@ -178,7 +194,9 @@ async function acceptServerHello(
   const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
   const rootPreloadLength = view.getUint32(109, false)
   if (rootPreloadLength !== 0 && !requestRootPreload) {
-    throw new TranscriptError('ServerHello carried an unsolicited root preload')
+    throw new TranscriptError('ServerHello carried an unsolicited root preload', {
+      code: 'unsolicited_root_preload',
+    })
   }
   if (
     (rootPreloadLength !== 0 &&
@@ -186,7 +204,9 @@ async function acceptServerHello(
         rootPreloadLength > MAX_HANDSHAKE_ROOT_PRELOAD_CIPHERTEXT_BYTES)) ||
     encoded.byteLength !== SERVER_HELLO_HEADER_BYTES + rootPreloadLength
   ) {
-    throw new TranscriptError('ServerHello root preload length is invalid')
+    throw new TranscriptError('ServerHello root preload length is invalid', {
+      code: 'invalid_root_preload_length',
+    })
   }
   const clientDigest = await sha256(clientHello, runtime)
   if (!equalBytes(body.subarray(5, 37), clientDigest)) {
@@ -263,6 +283,7 @@ async function acceptServerHello(
     })
     return Object.freeze({
       keys,
+      rootPreloadCiphertextBytes: rootPreloadLength,
       ...(preloadedRootCatalog === undefined ? {} : { preloadedRootCatalog }),
     })
   } catch (error) {
@@ -313,7 +334,11 @@ async function openHandshakeRootPreload(
     )
     return new Uint8Array(plaintext)
   } catch (cause) {
-    throw new TranscriptError('ServerHello root preload authentication failed', { cause })
+    throw new TranscriptError('ServerHello root preload authentication failed', {
+      cause,
+      code: 'root_preload_auth_failed',
+      ciphertextBytes: ciphertext.byteLength,
+    })
   } finally {
     rootKeyBytes.fill(0)
   }

@@ -221,7 +221,7 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 	if err := rpc.Register(); err != nil {
 		return nil, err
 	}
-	catalogClient, preloadedRoot, err := factory.newCatalogClient(rpc, handshake.preloadedRoot)
+	catalogClient, preloadedRoot, err := factory.newCatalogClient(rpc, keys.ProtocolSessionID(), handshake)
 	if err != nil {
 		return nil, err
 	}
@@ -310,16 +310,19 @@ type preloadedRootAdmission struct {
 }
 
 type receiverHandshake struct {
-	responseTime  time.Duration
-	keys          protocolsession.SessionKeys
-	lane          session.LaneIdentity
-	receive       <-chan framechannel.Frame
-	preloadedRoot *preloadedRootAdmission
+	responseTime               time.Duration
+	keys                       protocolsession.SessionKeys
+	lane                       session.LaneIdentity
+	receive                    <-chan framechannel.Frame
+	preloadedRoot              *preloadedRootAdmission
+	requestedRootPreload       bool
+	rootPreloadCiphertextBytes uint32
 }
 
 func (factory *Factory) newCatalogClient(
 	rpc requestClient,
-	preloaded *preloadedRootAdmission,
+	sessionID protocolsession.ProtocolSessionID,
+	handshake receiverHandshake,
 ) (*catalogflow.Client, *catalog.CatalogPage, error) {
 	catalogClient, err := catalogflow.NewClient(catalogflow.ClientConfig{
 		ShareInstance: factory.descriptor.ShareInstance(),
@@ -328,16 +331,19 @@ func (factory *Factory) newCatalogClient(
 	if err != nil {
 		return nil, nil, err
 	}
-	if preloaded == nil {
+	if handshake.preloadedRoot == nil {
+		factory.observeHandshakeRootPreloadSuccess(sessionID, handshake, false)
 		return catalogClient, nil, nil
 	}
-	if err := catalogClient.SeedDirectory(preloaded.snapshot, preloaded.encodedBytes); err != nil {
+	if err := catalogClient.SeedDirectory(handshake.preloadedRoot.snapshot, handshake.preloadedRoot.encodedBytes); err != nil {
+		factory.observeHandshakeRootPreloadSeedFailure(sessionID, handshake, err)
 		if errors.Is(err, catalogflow.ErrClientBudget) || errors.Is(err, catalogflow.ErrClientClosed) {
 			return nil, nil, err
 		}
 		return nil, nil, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
-	pageCopy := preloaded.page
+	factory.observeHandshakeRootPreloadSuccess(sessionID, handshake, true)
+	pageCopy := handshake.preloadedRoot.page
 	return catalogClient, &pageCopy, nil
 }
 
@@ -376,27 +382,42 @@ func (factory *Factory) completeReceiverHandshake(
 	if err != nil {
 		return receiverHandshake{}, err
 	}
+	responseTime := factory.now().Sub(started)
 	server, err := protocolsession.ParseServerHello(serverBytes, client, factory.sender)
 	if err != nil {
+		factory.observeHandshakeRootPreloadParseFailure(responseTime, err)
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
-	responseTime := factory.now().Sub(started)
+	ciphertextBytes := server.RootPreloadCiphertextLen()
 	keys, rootCatalogPreload, err := protocolsession.DeriveReceiverSession(receiverPrivate, factory.authKey, client, server)
 	if err != nil {
+		if errors.Is(err, protocolsession.ErrServerHelloPreloadAuth) {
+			factory.observeHandshakeRootPreloadFailure(
+				protocolsession.ProtocolSessionID{}, session.LaneIdentity{},
+				sessionobs.HandshakeRootPreloadFailureAuth, ciphertextBytes, responseTime,
+			)
+		}
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
 	defer rootCatalogPreload.Destroy()
+	lane := session.LaneIdentity{ID: server.InitialLaneID(), Epoch: server.InitialLaneEpoch()}
 	preloadedRoot, err := factory.admitPreloadedRoot(ctx, rootCatalogPreload)
 	if err != nil {
+		reason := sessionobs.HandshakeRootPreloadFailureCatalog
+		if ctx.Err() != nil {
+			reason = sessionobs.HandshakeRootPreloadFailureCanceled
+		}
+		factory.observeHandshakeRootPreloadFailure(keys.ProtocolSessionID(), lane, reason, ciphertextBytes, responseTime)
 		keys.Destroy()
 		if ctx.Err() != nil {
 			return receiverHandshake{}, ctx.Err()
 		}
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
-	lane := session.LaneIdentity{ID: server.InitialLaneID(), Epoch: server.InitialLaneEpoch()}
 	return receiverHandshake{
-		keys: keys, lane: lane, receive: receive, responseTime: responseTime, preloadedRoot: preloadedRoot,
+		keys: keys, lane: lane, receive: receive, responseTime: responseTime,
+		preloadedRoot: preloadedRoot, requestedRootPreload: factory.requestRootPreload,
+		rootPreloadCiphertextBytes: ciphertextBytes,
 	}, nil
 }
 

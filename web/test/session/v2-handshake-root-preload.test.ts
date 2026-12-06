@@ -10,12 +10,14 @@ import {
 import { encode, rfc8949EncodeOptions } from 'cborg'
 import { describe, expect, it, vi } from 'vitest'
 
+import { projectProtocolTraceEvent } from '../../src/application/diagnostics/protocol-trace'
 import { CatalogClient, CatalogClientError } from '../../src/catalog/client'
 import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
 import { openShareDescriptor, type ShareDescriptor } from '../../src/catalog/records'
 import { decodePreloadedRootPage } from '../../src/catalog/root-preload'
 import type { FrameChannel } from '../../src/contracts/channel'
 import { CborError } from '../../src/protocol/cbor'
+import type { ProtocolTraceEvent, ProtocolTraceSource } from '../../src/session/diagnostics'
 import { ReceiverSessionRuntime } from '../../src/session/runtime'
 import {
   CLIENT_HELLO_BYTES,
@@ -473,6 +475,177 @@ describe('handshake synthetic-root preload', () => {
       expect(failProtocol).toHaveBeenCalledTimes(1)
     } finally {
       catalog.close()
+    }
+  })
+})
+
+describe('handshake root preload protocol trace', () => {
+  it('emits structured handshake_root_preload traces across admitted, omitted, and rejected outcomes', async () => {
+    const { descriptor, readSecret } = await openFixtureDescriptor()
+    const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
+    const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
+    const wantCiphertextBytes = rootPreloadCbor.byteLength + 16
+    const collectTrace = (): {
+      readonly events: ProtocolTraceEvent[]
+      readonly source: ProtocolTraceSource
+    } => {
+      const events: ProtocolTraceEvent[] = []
+      return { events, source: { current: (event) => { events.push(event) } } }
+    }
+
+    // Admitted: emitted before initial lane attach, correlated with session & lane, no filenames.
+    {
+      const { events, source } = collectTrace()
+      const channel = new OneShotHandshakeChannel((clientHello) =>
+        sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
+      )
+      const runtime = await ReceiverSessionRuntime.connect({
+        descriptor,
+        readSecret,
+        initialChannel: channel,
+        requestRootPreload: true,
+        protocolTrace: source,
+      })
+      await runtime.close()
+
+      expect(events[0]?.eventName).toBe('handshake_root_preload')
+      expect(events[1]?.eventName).toBe('lane_transition')
+      const projected = projectProtocolTraceEvent(events[0]!)
+      expect(projected.event).toBe('handshake_root_preload')
+      expect(projected.correlation).toMatchObject({ lane_id: 1, lane_epoch: 0 })
+      expect(typeof projected.correlation?.protocol_session_id).toBe('string')
+      expect(projected.correlation?.protocol_operation_id).toBeUndefined()
+      expect(projected.payload).toMatchObject({
+        role: 'receiver',
+        requested: true,
+        outcome: 'admitted',
+        ciphertext_bytes: String(wantCiphertextBytes),
+      })
+      expect(typeof projected.payload?.handshake_rtt_ms).toBe('number')
+      expect(JSON.stringify(projected)).not.toContain('demo.txt')
+    }
+
+    // Omitted: opt-out vs sender-omitted are distinct.
+    for (const tc of [
+      { requestRootPreload: false, wantReason: 'not_requested' },
+      { requestRootPreload: true, wantReason: 'sender_omitted' },
+    ] as const) {
+      const { events, source } = collectTrace()
+      const channel = new OneShotHandshakeChannel((clientHello) =>
+        sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey),
+      )
+      const runtime = await ReceiverSessionRuntime.connect({
+        descriptor,
+        readSecret,
+        initialChannel: channel,
+        requestRootPreload: tc.requestRootPreload,
+        protocolTrace: source,
+      })
+      await runtime.close()
+      const preloadEvents = events.filter((e) => e.eventName === 'handshake_root_preload')
+      expect(preloadEvents).toHaveLength(1)
+      const projected = projectProtocolTraceEvent(preloadEvents[0]!)
+      expect(projected.payload).toMatchObject({
+        role: 'receiver',
+        requested: tc.requestRootPreload,
+        outcome: 'omitted',
+        omission_reason: tc.wantReason,
+      })
+      expect(projected.payload?.ciphertext_bytes).toBeUndefined()
+      expect(typeof projected.correlation?.protocol_session_id).toBe('string')
+    }
+
+    // Rejected: unsolicited, invalid_length, auth_failed (pre-session => no correlation), catalog_invalid (has correlation).
+    const rejectedCases = [
+      {
+        name: 'unsolicited',
+        requestRootPreload: false,
+        frame: (ch: Uint8Array) =>
+          sealServerHelloFrame(ch, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
+        wantError: TranscriptError,
+        wantReason: 'unsolicited',
+        wantSessionCorr: false,
+        wantCiphertextBytes: undefined,
+      },
+      {
+        name: 'invalid_length',
+        requestRootPreload: true,
+        frame: (ch: Uint8Array) =>
+          sealServerHelloFrame(ch, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor).subarray(
+            0,
+            SERVER_HELLO_HEADER_BYTES,
+          ),
+        wantError: TranscriptError,
+        wantReason: 'invalid_length',
+        wantSessionCorr: false,
+        wantCiphertextBytes: undefined,
+      },
+      {
+        name: 'auth_failed',
+        requestRootPreload: true,
+        frame: (ch: Uint8Array) =>
+          sealServerHelloFrame(ch, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor, {
+            tamperCiphertext: true,
+          }),
+        wantError: TranscriptError,
+        wantReason: 'auth_failed',
+        wantSessionCorr: false,
+        wantCiphertextBytes: String(wantCiphertextBytes),
+      },
+      {
+        name: 'catalog_invalid',
+        requestRootPreload: true,
+        frame: (ch: Uint8Array) =>
+          sealServerHelloFrame(ch, descriptor.shareInstance, sessionAuthKey, new Uint8Array([0xff, 0x00])),
+        wantError: CborError,
+        wantReason: 'catalog_invalid',
+        wantSessionCorr: true,
+        wantCiphertextBytes: String(2 + 16),
+      },
+    ] as const
+
+    for (const tc of rejectedCases) {
+      const { events, source } = collectTrace()
+      const channel = new OneShotHandshakeChannel(tc.frame)
+      await expect(
+        ReceiverSessionRuntime.connect({
+          descriptor,
+          readSecret,
+          initialChannel: channel,
+          requestRootPreload: tc.requestRootPreload,
+          protocolTrace: source,
+        }),
+      ).rejects.toThrow(tc.wantError)
+      const preloadEvents = events.filter((e) => e.eventName === 'handshake_root_preload')
+      expect(preloadEvents).toHaveLength(1)
+      const projected = projectProtocolTraceEvent(preloadEvents[0]!)
+      expect(projected.payload).toMatchObject({
+        role: 'receiver',
+        requested: tc.requestRootPreload,
+        outcome: 'rejected',
+        failure_reason: tc.wantReason,
+      })
+      expect(projected.payload?.ciphertext_bytes).toBe(tc.wantCiphertextBytes)
+      expect(projected.correlation !== undefined).toBe(tc.wantSessionCorr)
+    }
+
+    // Throwing observer stays strictly passive and never breaks handshake admission.
+    {
+      const throwingTrace: ProtocolTraceSource = {
+        current: () => { throw new Error('observer boom') },
+      }
+      const channel = new OneShotHandshakeChannel((clientHello) =>
+        sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
+      )
+      const runtime = await ReceiverSessionRuntime.connect({
+        descriptor,
+        readSecret,
+        initialChannel: channel,
+        requestRootPreload: true,
+        protocolTrace: throwingTrace,
+      })
+      expect(runtime.takePreloadedRootPage()?.entries.length).toBeGreaterThan(0)
+      await runtime.close()
     }
   })
 })

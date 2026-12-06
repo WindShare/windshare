@@ -298,6 +298,52 @@ export type LeaseRetirementTraceEvent = import('../content/scheduling/lease-reti
   correlation: ProtocolCorrelation
 }>
 
+export type HandshakeRootPreloadOmissionReason =
+  | 'not_requested'
+  | 'sender_omitted'
+
+export type HandshakeRootPreloadFailureReason =
+  | 'unsolicited'
+  | 'invalid_length'
+  | 'auth_failed'
+  | 'catalog_invalid'
+  | 'canceled'
+
+export type HandshakeRootPreloadTraceEvent =
+  | Readonly<{
+      eventName: 'handshake_root_preload'
+      requested: true
+      outcome: 'admitted'
+      ciphertextBytes: number
+      handshakeRttMilliseconds: number
+      correlation: ProtocolCorrelation
+    }>
+  | Readonly<{
+      eventName: 'handshake_root_preload'
+      requested: false
+      outcome: 'omitted'
+      omissionReason: 'not_requested'
+      handshakeRttMilliseconds: number
+      correlation: ProtocolCorrelation
+    }>
+  | Readonly<{
+      eventName: 'handshake_root_preload'
+      requested: true
+      outcome: 'omitted'
+      omissionReason: 'sender_omitted'
+      handshakeRttMilliseconds: number
+      correlation: ProtocolCorrelation
+    }>
+  | Readonly<{
+      eventName: 'handshake_root_preload'
+      requested: boolean
+      outcome: 'rejected'
+      failureReason: HandshakeRootPreloadFailureReason
+      ciphertextBytes?: number
+      handshakeRttMilliseconds: number
+      correlation: ProtocolCorrelation
+    }>
+
 export type SenderVerificationTraceEvent = Ed25519Observation & Readonly<{
   eventName: 'sender_verification'
   shareId: string
@@ -305,6 +351,7 @@ export type SenderVerificationTraceEvent = Ed25519Observation & Readonly<{
 }>
 
 export type ProtocolTraceEvent =
+  | HandshakeRootPreloadTraceEvent
   | SenderVerificationTraceEvent
   | LeaseRetirementTraceEvent
   | RequestSchedulingTraceEvent

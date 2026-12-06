@@ -57,19 +57,21 @@ const (
 )
 
 var (
-	ErrHandshakeInput          = errors.New("protocol session handshake input is invalid")
-	ErrClientHelloMalformed    = errors.New("protocol session client hello is malformed")
-	ErrClientHelloProof        = errors.New("protocol session client hello proof is invalid")
-	ErrClientHelloReplay       = errors.New("protocol session client hello was already admitted")
-	ErrClientHelloReplayBudget = errors.New("protocol session client hello replay budget is exhausted")
-	ErrServerHelloMalformed    = errors.New("protocol session server hello is malformed")
-	ErrServerHelloSignature    = errors.New("protocol session server hello signature is invalid")
-	ErrServerHelloPreloadAuth  = errors.New("protocol session server hello root preload authentication failed")
-	ErrUnexpectedShare         = errors.New("protocol session hello belongs to another share")
-	ErrUnsupportedVersion      = errors.New("protocol session wire version is unsupported")
-	ErrKeyLength               = errors.New("protocol session key must be exactly 32 bytes")
-	ErrTrafficKeyDirection     = errors.New("protocol session traffic key has the wrong direction")
-	ErrKeyAgreement            = errors.New("protocol session X25519 key agreement failed")
+	ErrHandshakeInput                = errors.New("protocol session handshake input is invalid")
+	ErrClientHelloMalformed          = errors.New("protocol session client hello is malformed")
+	ErrClientHelloProof              = errors.New("protocol session client hello proof is invalid")
+	ErrClientHelloReplay             = errors.New("protocol session client hello was already admitted")
+	ErrClientHelloReplayBudget       = errors.New("protocol session client hello replay budget is exhausted")
+	ErrServerHelloMalformed          = errors.New("protocol session server hello is malformed")
+	ErrServerHelloUnsolicitedPreload = errors.New("protocol session server hello carried unsolicited root preload")
+	ErrServerHelloPreloadLength      = errors.New("protocol session server hello root preload length is invalid")
+	ErrServerHelloSignature          = errors.New("protocol session server hello signature is invalid")
+	ErrServerHelloPreloadAuth        = errors.New("protocol session server hello root preload authentication failed")
+	ErrUnexpectedShare               = errors.New("protocol session hello belongs to another share")
+	ErrUnsupportedVersion            = errors.New("protocol session wire version is unsupported")
+	ErrKeyLength                     = errors.New("protocol session key must be exactly 32 bytes")
+	ErrTrafficKeyDirection           = errors.New("protocol session traffic key has the wrong direction")
+	ErrKeyAgreement                  = errors.New("protocol session X25519 key agreement failed")
 )
 
 type TranscriptHash [TranscriptHashBytes]byte
@@ -403,13 +405,13 @@ func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Ver
 	preloadLenOffset := laneOffset + 8
 	rootPreloadLen := binary.BigEndian.Uint32(encoded[preloadLenOffset:ServerHelloBodySize])
 	if !validRootPreloadCiphertextLength(rootPreloadLen) {
-		return ServerHello{}, ErrServerHelloMalformed
+		return ServerHello{}, fmt.Errorf("%w: %w", ErrServerHelloMalformed, ErrServerHelloPreloadLength)
 	}
 	if rootPreloadLen > 0 && !client.RequestsRootPreload() {
-		return ServerHello{}, ErrServerHelloMalformed
+		return ServerHello{}, fmt.Errorf("%w: %w", ErrServerHelloMalformed, ErrServerHelloUnsolicitedPreload)
 	}
 	if uint64(len(encoded)) != uint64(ServerHelloHeaderSize)+uint64(rootPreloadLen) {
-		return ServerHello{}, fmt.Errorf("%w: got %d bytes", ErrServerHelloMalformed, len(encoded))
+		return ServerHello{}, fmt.Errorf("%w: %w: got %d bytes", ErrServerHelloMalformed, ErrServerHelloPreloadLength, len(encoded))
 	}
 
 	body := encoded[:ServerHelloBodySize]
@@ -455,6 +457,7 @@ func (h ServerHello) SenderPublicKey() *ecdh.PublicKey { return h.senderPublic }
 func (h ServerHello) InitialLaneID() uint32            { return h.initialLaneID }
 func (h ServerHello) InitialLaneEpoch() uint32         { return 0 }
 func (h ServerHello) HasRootPreload() bool             { return len(h.rootPreloadCiphertext) > 0 }
+func (h ServerHello) RootPreloadCiphertextLen() uint32 { return uint32(len(h.rootPreloadCiphertext)) }
 func (h ServerHello) RootPreloadCiphertext() []byte {
 	if len(h.rootPreloadCiphertext) == 0 {
 		return nil
