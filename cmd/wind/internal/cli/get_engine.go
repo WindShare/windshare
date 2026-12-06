@@ -205,11 +205,27 @@ const (
 )
 
 func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, outputDir shellArgument) {
-	if result.Recovery.Retention != engine.ReceiveRetentionCheckpoints || result.Operation.IsZero() {
+	if result.Recovery.Retention == engine.ReceiveRetentionCheckpoints && !result.Operation.IsZero() {
+		a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.Operation.Bytes(), outputDir)
+		a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
 		return
 	}
-	a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.Operation.Bytes(), outputDir)
-	a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
+	if recordedRetainedRejection(result) {
+		a.writeCompleteLine("Inspect saved unfinished output in: wind resume list -o %s", outputDir)
+		a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
+	}
+}
+
+// recordedRetainedRejection reports when preparation rejected a command because
+// a persisted operation in the destination directory is already marked terminal
+// (source-changed or share-stopped), so cleanup guidance still applies even
+// though no active operation ID was claimed.
+func recordedRetainedRejection(result engine.ReceiveResult) bool {
+	if result.Recovery.Retention != engine.ReceiveRetentionNone {
+		return false
+	}
+	return result.Recovery.ShareStop == engine.ReceiveShareStopRecorded ||
+		(result.Recovery.Reason == engine.ReceiveRecoverySourceChanged && result.Job.IsZero())
 }
 
 // maxReportedMissingSelections keeps a long mistyped selection from flooding

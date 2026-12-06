@@ -517,22 +517,6 @@ func receiveNeedsNewLinkError() error {
 	}
 }
 
-func receiveNeedsNewLinkFailure() *Failure {
-	return &Failure{
-		Code:       "receive_needs_new_link",
-		EngineCode: string(engine.FailureSourceChanged),
-		Message:    "changed items cannot be finished from this link; ask the sender for a new link",
-	}
-}
-
-func isSourceChangedError(err error) bool {
-	if err == nil {
-		return false
-	}
-	described, ok := engine.DescribeFailure(err)
-	return ok && described.Code == engine.FailureSourceChanged
-}
-
 func parseOptionalConnectivity(input *ReceiveInput) (engine.ConnectivityPolicy, bool, error) {
 	if input == nil || strings.TrimSpace(input.Connectivity) == "" {
 		return 0, false, nil

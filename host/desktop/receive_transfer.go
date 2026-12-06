@@ -427,10 +427,7 @@ func (a *Application) launchReceiveTransferLocked(
 		tr.admitCancel = nil
 		if startErr != nil {
 			a.detachTransferSessionLocked(tr)
-			tr.linkStatus = a.resolveTransferLinkStatusLocked(tr, isShareStoppedError(startErr), isSourceChangedError(startErr))
-			if tr.linkStatus == ReceiveLinkSourceChanged {
-				tr.hasSourceDrift = true
-			}
+			tr.linkStatus = a.resolveTransferLinkStatusLocked(tr, isShareStoppedError(startErr), false)
 			switch {
 			case tr.pauseRequested && !a.closing:
 				tr.state = ReceiveTransferPaused
@@ -438,9 +435,6 @@ func (a *Application) launchReceiveTransferLocked(
 			case isCancellationError(startErr) || a.closing:
 				tr.state = ReceiveTransferCancelled
 				tr.err = nil
-			case tr.linkStatus == ReceiveLinkSourceChanged:
-				tr.state = ReceiveTransferPartial
-				tr.err = receiveNeedsNewLinkFailure()
 			default:
 				tr.state = ReceiveTransferFailed
 				tr.err = engineFailure("receive_failed", startErr)
@@ -559,15 +553,18 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 
 	rec := result.Value.Recovery
 	tr.linkStatus = a.resolveTransferLinkStatusLocked(tr, rec.ShareStopped(), rec.Reason == engine.ReceiveRecoverySourceChanged)
-	sourceChanged := tr.linkStatus == ReceiveLinkSourceChanged
 	tr.hasSourceDrift = rec.HasSourceDrift
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
 	tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && rec.Retention == engine.ReceiveRetentionCheckpoints
 	tr.itemFailures, tr.omittedItemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
 
+	// Pure source-changed exhaustion is projected via LinkStatus (matching
+	// projectRetainedViewLocked) so memory and disk views share a single source
+	// of truth and later ShareStopped transitions or discard errors never clash
+	// with a duplicated error field.
 	terminalFailure := func() *Failure {
-		if sourceChanged {
-			return receiveNeedsNewLinkFailure()
+		if rec.Reason == engine.ReceiveRecoverySourceChanged {
+			return nil
 		}
 		return receiveTerminalFailure(result)
 	}

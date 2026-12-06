@@ -111,6 +111,7 @@ func (a *Application) logReceiveState(view ReceiveView) {
 		"receive_operation_id": view.ReceiveOperationID,
 		"session_id":           view.SessionID,
 		"state":                view.State,
+		"link_status":          view.LinkStatus,
 		"content_path":         view.ContentPath,
 		"discovered_files":     view.DiscoveredFiles,
 		"published_files":      view.PublishedFiles,

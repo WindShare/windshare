@@ -13,6 +13,7 @@ import (
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/output"
 )
 
 func newSourceDriftReportingApp(t *testing.T) (*App, *bytes.Buffer) {
@@ -238,5 +239,105 @@ func TestSourceDriftPromptMatchesOfferedActions(t *testing.T) {
 			`"e/b.txt"`,
 			"[d/e]",
 		}, []string{"Retry", "retry"})
+	})
+}
+
+func TestRecordedRetainedRejectionReportsCleanupGuidance(t *testing.T) {
+	directory := "/home/me/My Downloads"
+	wantArg := `'/home/me/My Downloads'`
+	if hostShellIsWindows() {
+		directory = `C:\Users\me\My Downloads`
+		wantArg = `"C:\Users\me\My Downloads"`
+	}
+
+	t.Run("persisted source-changed preparation rejection guides to new link and cleanup", func(t *testing.T) {
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completion := engine.TaskCompletion[engine.ReceiveResult]{
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureSourceDrift,
+			Err:          output.ErrSourceChanged,
+			Value: engine.ReceiveResult{
+				Destination: directory,
+				Recovery: engine.ReceiveRecoveryOutcome{
+					Retention:      engine.ReceiveRetentionNone,
+					Reason:         engine.ReceiveRecoverySourceChanged,
+					HasSourceDrift: true,
+				},
+			},
+		}
+		code := app.reportEngineReceive(completion, receiveReportContext{outputDirectory: directory}, runtime, nil)
+		runtime.Close()
+		if code != ExitDrift {
+			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			changedSourceGuidance,
+			fmt.Sprintf("Inspect saved unfinished output in: wind resume list -o %s\n", wantArg),
+			fmt.Sprintf("run wind resume discard -o %s --item <N> in an interactive terminal.", wantArg),
+		}, []string{"wind resume retry", "Look for operation ID", wantArg + "."})
+	})
+
+	t.Run("persisted share-stopped preparation rejection guides to cleanup", func(t *testing.T) {
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completion := engine.TaskCompletion[engine.ReceiveResult]{
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureNetwork,
+			Err:          output.ErrShareStopped,
+			Value: engine.ReceiveResult{
+				Destination: directory,
+				Recovery: engine.ReceiveRecoveryOutcome{
+					Retention: engine.ReceiveRetentionNone,
+					Reason:    engine.ReceiveRecoveryTransferFailure,
+					ShareStop: engine.ReceiveShareStopRecorded,
+				},
+			},
+		}
+		code := app.reportEngineReceive(completion, receiveReportContext{outputDirectory: directory}, runtime, nil)
+		runtime.Close()
+		if code != ExitNetwork {
+			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			fmt.Sprintf("Inspect saved unfinished output in: wind resume list -o %s\n", wantArg),
+			fmt.Sprintf("run wind resume discard -o %s --item <N> in an interactive terminal.", wantArg),
+			"This share has stopped.",
+		}, []string{"wind resume retry", "Look for operation ID"})
+	})
+
+	t.Run("fresh share stop without retained output omits cleanup guidance", func(t *testing.T) {
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completion := engine.TaskCompletion[engine.ReceiveResult]{
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureNetwork,
+			Err:          output.ErrShareStopped,
+			Value: engine.ReceiveResult{
+				Destination: directory,
+				Recovery: engine.ReceiveRecoveryOutcome{
+					Retention: engine.ReceiveRetentionNone,
+					Reason:    engine.ReceiveRecoveryTransferFailure,
+					ShareStop: engine.ReceiveShareStopSender,
+				},
+			},
+		}
+		code := app.reportEngineReceive(completion, receiveReportContext{outputDirectory: directory}, runtime, nil)
+		runtime.Close()
+		if code != ExitNetwork {
+			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			"This share has stopped.",
+		}, []string{"wind resume list", "wind resume discard"})
 	})
 }

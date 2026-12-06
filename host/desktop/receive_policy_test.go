@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -314,12 +316,29 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 	var shareInstance catalog.ShareInstance
 	shareInstance[0] = 0xa2
 
+	var (
+		logMu       sync.Mutex
+		loggedLinks []ReceiveLinkStatus
+	)
 	task := newFakeReceiveTask(engine.TaskID("rx-drift"), filepath.Join(destRoot, "photos"))
 	app := newApplication("sess", dependencies{
 		defaultFrontend: "https://front.example",
 		load:            func() (relayconfig.Config, error) { return configured(), nil },
 		close:           func(context.Context) error { return nil },
-		log:             func(string, any) {},
+		log: func(event string, data any) {
+			if event != "host.receive_state" {
+				return
+			}
+			fields, ok := data.(map[string]any)
+			if !ok {
+				return
+			}
+			if status, ok := fields["link_status"].(ReceiveLinkStatus); ok {
+				logMu.Lock()
+				loggedLinks = append(loggedLinks, status)
+				logMu.Unlock()
+			}
+		},
 		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 			return task, nil
 		},
@@ -360,8 +379,7 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPartial
 	})
 	rx := snap.Receives[0]
-	if !rx.HasSourceDrift || rx.LinkStatus != ReceiveLinkSourceChanged ||
-		rx.Error == nil || rx.Error.Code != "receive_needs_new_link" ||
+	if !rx.HasSourceDrift || rx.LinkStatus != ReceiveLinkSourceChanged || rx.Error != nil ||
 		rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss {
 		t.Fatalf("pure source drift view = %+v", rx)
 	}
@@ -386,6 +404,129 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 	}
 	if reqErr, ok := dedupErr.(requestError); !ok || reqErr.code != "receive_needs_new_link" {
 		t.Fatalf("deduplicate error = %#v, want requestError{code: receive_needs_new_link}", dedupErr)
+	}
+
+	// Stopping the share afterwards must transition LinkStatus to ShareStopped without
+	// leaving a stale error field, matching cross-restart retained projection.
+	app.mu.Lock()
+	app.markShareInstanceStoppedLocked(shareInstance)
+	stoppedSnap := app.snapshotLocked()
+	app.mu.Unlock()
+	stopped := stoppedSnap.Receives[0]
+	if stopped.State != ReceiveTransferPartial || stopped.LinkStatus != ReceiveLinkShareStopped ||
+		!stopped.HasSourceDrift || stopped.Error != nil ||
+		stopped.CanResume || stopped.CanRedownload || !stopped.CanDiscard {
+		t.Fatalf("drift then share-stopped view = %+v", stopped)
+	}
+	logMu.Lock()
+	sawStoppedLog := len(loggedLinks) > 0 && loggedLinks[len(loggedLinks)-1] == ReceiveLinkShareStopped
+	logMu.Unlock()
+	if !sawStoppedLog {
+		t.Fatalf("expected host.receive_state log for LinkStatus -> share_stopped, got %v", loggedLinks)
+	}
+}
+
+func TestSourceChangedPreparationFailureAndShareStopPreservesLocalErrors(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	var shareInstance catalog.ShareInstance
+	shareInstance[0] = 0xc1
+
+	tasks := map[string]*fakeReceiveTask{
+		"dl-prep-drift": newFakeReceiveTask(engine.TaskID("rx-prep-drift"), destRoot),
+		"dl-local-err":  newFakeReceiveTask(engine.TaskID("rx-local-err"), destRoot),
+	}
+	order := []string{"dl-prep-drift", "dl-local-err"}
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			if len(req.Only) != 1 {
+				return nil, errors.New("unexpected receive selection")
+			}
+			return tasks[req.Only[0]], nil
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	for i, opID := range order {
+		if res := app.execute(Request{
+			ID:          string(rune('1' + i)),
+			Command:     "receive_download",
+			OperationID: opID,
+			Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "paths", Paths: []string{opID}},
+		}); res.Error != nil {
+			t.Fatalf("download %s: %+v", opID, res.Error)
+		}
+		app.mu.Lock()
+		app.receives[opID].shareInstance = shareInstance
+		app.mu.Unlock()
+	}
+
+	// Preparation hitting persisted ErrSourceChanged settles as Failed (no transfer
+	// progress or checkpoint owned) with LinkStatus=SourceChanged and Error=nil.
+	tasks["dl-prep-drift"].finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomeFailed,
+		Err:     output.ErrSourceChanged,
+		Value: engine.ReceiveResult{
+			Destination: destRoot,
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention:      engine.ReceiveRetentionNone,
+				Reason:         engine.ReceiveRecoverySourceChanged,
+				HasSourceDrift: true,
+			},
+		},
+	})
+	tasks["dl-local-err"].finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomeFailed,
+		Err:     errors.New("disk full"),
+		Value: engine.ReceiveResult{
+			Destination: destRoot,
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionNone,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			},
+		},
+	})
+
+	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		if len(s.Receives) != 2 {
+			return false
+		}
+		for _, r := range s.Receives {
+			if r.State != ReceiveTransferFailed {
+				return false
+			}
+		}
+		return true
+	})
+	find := func(s Snapshot, id string) ReceiveView {
+		for _, r := range s.Receives {
+			if r.OperationID == id {
+				return r
+			}
+		}
+		t.Fatalf("missing receive %s in %+v", id, s.Receives)
+		return ReceiveView{}
+	}
+	prepDrift := find(snap, "dl-prep-drift")
+	if prepDrift.State != ReceiveTransferFailed || prepDrift.LinkStatus != ReceiveLinkSourceChanged ||
+		!prepDrift.HasSourceDrift || prepDrift.Error != nil ||
+		prepDrift.CanResume || prepDrift.CanRedownload || prepDrift.CanDiscard || !prepDrift.CanDismiss {
+		t.Fatalf("preparation source-changed view = %+v", prepDrift)
+	}
+
+	// Subsequent share stop must NOT erase an unrelated local failure error.
+	app.mu.Lock()
+	app.markShareInstanceStoppedLocked(shareInstance)
+	stoppedSnap := app.snapshotLocked()
+	app.mu.Unlock()
+	localErr := find(stoppedSnap, "dl-local-err")
+	if localErr.LinkStatus != ReceiveLinkShareStopped || localErr.CanResume || localErr.CanRedownload ||
+		localErr.Error == nil || localErr.Error.Message != "disk full" {
+		t.Fatalf("local error after share stop = %+v", localErr)
 	}
 }
 
