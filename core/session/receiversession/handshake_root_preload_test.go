@@ -98,12 +98,52 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	if err != nil || shape.Kind() != ordinaryoutput.ShapeCompleteDirectory {
 		t.Fatalf("ResolveOrdinaryOutputShape = (%v, %v)", shape.Kind(), err)
 	}
+	// Preloaded synthetic root must never be duplicated into one-shot prefetch,
+	// neither by shape resolution nor by explicit recording (e.g. browse forceRefresh).
+	receiver.RecordPrefetchedDirectory(fixture.syntheticRoot, []catalog.CatalogPage{preloaded})
+	receiver.prefetchMu.Lock()
+	prefetchedCount, prefetchedBytes := len(receiver.prefetchedDirs), receiver.prefetchedBytes
+	receiver.prefetchMu.Unlock()
+	if prefetchedCount != 0 || prefetchedBytes != 0 {
+		t.Fatalf("preloaded syntheticRoot polluted prefetchedDirs: count=%d bytes=%d", prefetchedCount, prefetchedBytes)
+	}
 
-	// TransferDependencies.OpenDirectoryPages also serves preloaded syntheticRoot with 0 RPCs.
+	// Non-root directories still record into one-shot prefetch normally.
+	childFileEntry, err := catalog.NewFileEntry(fixture.fileID, "child.bin", 1, catalog.ModifiedTime{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childPage, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+		ShareInstance: fixture.share,
+		DirectoryID:   fixture.directoryID,
+		Generation:    id16[catalog.DirectoryGeneration](16),
+		PageIndex:     0,
+		PageCount:     1,
+		Entries:       []catalog.Entry{childFileEntry},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver.RecordPrefetchedDirectory(fixture.directoryID, []catalog.CatalogPage{childPage})
+	if taken, ok := receiver.takePrefetchedDirectory(fixture.directoryID); !ok || len(taken) != 1 || taken[0].Commitment() != childPage.Commitment() {
+		t.Fatalf("non-root RecordPrefetchedDirectory/takePrefetchedDirectory = (%d, %v)", len(taken), ok)
+	}
+
+	// TransferDependencies.OpenDirectoryPages and OpenDirectoryPagesForShape both
+	// serve preloaded syntheticRoot with 0 RPCs.
 	deps, err := receiver.TransferDependencies()
 	if err != nil {
 		t.Fatal(err)
 	}
+	shapeCursor, err := deps.OpenDirectoryPagesForShape(context.Background(), fixture.syntheticRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shapePage, hasShapePage, err := shapeCursor.Next(context.Background())
+	if err != nil || !hasShapePage || shapePage.Commitment() != rootPage.Commitment() {
+		t.Fatalf("OpenDirectoryPagesForShape(syntheticRoot) = (%v, %v)", hasShapePage, err)
+	}
+	_ = shapeCursor.Close()
 	cursor, err := deps.OpenDirectoryPages(context.Background(), fixture.syntheticRoot, catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatal(err)

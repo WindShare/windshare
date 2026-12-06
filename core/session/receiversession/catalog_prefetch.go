@@ -18,6 +18,9 @@ const (
 
 // RecordPrefetchedDirectory retains a complete, authenticated terminal directory
 // generation for one subsequent OpenDirectoryPages consumer on this live runtime.
+// Recording the synthetic root is a no-op when this runtime already owns an
+// immutable handshake-preloaded root, preventing redundant prefetch copies from
+// shape probes or browse forceRefresh commits.
 func (runtime *Runtime) RecordPrefetchedDirectory(
 	directory catalog.DirectoryID,
 	pages []catalog.CatalogPage,
@@ -36,6 +39,9 @@ func (runtime *Runtime) RecordPrefetchedDirectory(
 	runtime.prefetchMu.Lock()
 	defer runtime.prefetchMu.Unlock()
 	if runtime.prefetchClosed || runtime.Lifetime().Err() != nil {
+		return
+	}
+	if runtime.preloadedRoot != nil && directory == runtime.descriptor.SyntheticRoot() {
 		return
 	}
 	if existing, exists := runtime.prefetchedDirs[directory]; exists {
@@ -126,9 +132,9 @@ func (source prefetchRecordingCatalog) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
 ) (catalog.DirectoryPageCursor, error) {
-	cursor, fromPreload, err := source.dependencies.OpenDirectoryPagesForShape(ctx, directory)
-	if err != nil || fromPreload {
-		return cursor, err
+	cursor, err := source.dependencies.OpenDirectoryPagesForShape(ctx, directory)
+	if err != nil {
+		return nil, err
 	}
 	return &prefetchRecordingCursor{
 		runtime:   source.dependencies.runtime,

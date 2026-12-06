@@ -185,15 +185,13 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPages(
 
 // OpenDirectoryPagesForShape serves an immutable handshake-preloaded synthetic
 // root without consuming one-shot transfer prefetch, and falls back to a live
-// on-demand cursor for every other directory. The boolean reports whether the
-// returned cursor came from the handshake preload so shape callers skip
-// redundant one-shot transfer prefetch recording.
+// on-demand cursor for every other directory.
 func (dependencies receiverTransferDependencies) OpenDirectoryPagesForShape(
 	ctx context.Context,
 	directory catalog.DirectoryID,
-) (catalog.DirectoryPageCursor, bool, error) {
+) (catalog.DirectoryPageCursor, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return nil, false, ctx.Err()
+		return nil, ctx.Err()
 	}
 	if dependencies.runtime != nil && dependencies.runtime.core != nil &&
 		dependencies.runtime.Lifetime().Err() == nil {
@@ -201,11 +199,10 @@ func (dependencies receiverTransferDependencies) OpenDirectoryPagesForShape(
 			return &prefetchedDirectoryPageCursor{
 				pages:        []catalog.CatalogPage{page},
 				dependencies: dependencies,
-			}, true, nil
+			}, nil
 		}
 	}
-	cursor, err := dependencies.OpenDirectoryPagesLive(ctx, directory)
-	return cursor, false, err
+	return dependencies.OpenDirectoryPagesLive(ctx, directory)
 }
 
 // OpenDirectoryPagesLive bypasses any prefetched directory cache and opens

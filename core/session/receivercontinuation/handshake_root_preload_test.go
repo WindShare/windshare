@@ -138,17 +138,21 @@ func TestContinuationShapeAndTransferUsePreloadedRootWithZeroRPCs(t *testing.T) 
 		t.Fatalf("ResolveOrdinaryOutputShape sent %d frames after handshake, want 0", got)
 	}
 
-	// Step 2: TransferJob discovery (OpenDirectoryPages) also serves syntheticRoot with 0 RPCs.
-	discoveryCursor, err := continuation.OpenDirectoryPages(context.Background(), syntheticRoot, catalog.PageReadOnDemand)
-	if err != nil {
-		t.Fatalf("OpenDirectoryPages: %v", err)
-	}
-	discoveryPages := readAllCursorPages(t, discoveryCursor)
-	if len(discoveryPages) != 1 || len(discoveryPages[0].Entries()) != 1 || discoveryPages[0].Entries()[0].Name() != "source.bin" {
-		t.Fatalf("discovery pages = %+v, want single page [source.bin]", discoveryPages)
-	}
-	if got := initialCh.sentCount.Load(); got != 0 {
-		t.Fatalf("OpenDirectoryPages after shape probe sent %d frames, want 0", got)
+	// Step 2: Repeated TransferJob discovery (OpenDirectoryPages) serves
+	// immutable preloaded syntheticRoot with 0 RPCs without consuming it.
+	var discoveryPages []catalog.CatalogPage
+	for attempt := range 2 {
+		discoveryCursor, err := continuation.OpenDirectoryPages(context.Background(), syntheticRoot, catalog.PageReadOnDemand)
+		if err != nil {
+			t.Fatalf("OpenDirectoryPages attempt %d: %v", attempt, err)
+		}
+		discoveryPages = readAllCursorPages(t, discoveryCursor)
+		if len(discoveryPages) != 1 || len(discoveryPages[0].Entries()) != 1 || discoveryPages[0].Entries()[0].Name() != "source.bin" {
+			t.Fatalf("discovery pages attempt %d = %+v, want single page [source.bin]", attempt, discoveryPages)
+		}
+		if got := initialCh.sentCount.Load(); got != 0 {
+			t.Fatalf("OpenDirectoryPages attempt %d after shape probe sent %d frames, want 0", attempt, got)
+		}
 	}
 
 	// Step 3: OpenDirectoryPagesLive (browse forceRefresh) still queries the live sender.
@@ -160,8 +164,23 @@ func TestContinuationShapeAndTransferUsePreloadedRootWithZeroRPCs(t *testing.T) 
 	if len(livePages) != 1 || livePages[0].Commitment() != discoveryPages[0].Commitment() {
 		t.Fatalf("live pages mismatch: %+v", livePages)
 	}
-	if got := initialCh.sentCount.Load(); got == 0 {
+	afterLiveSent := initialCh.sentCount.Load()
+	if afterLiveSent == 0 {
 		t.Fatal("OpenDirectoryPagesLive did not send a live LIST_CHILDREN request")
+	}
+	// Recording syntheticRoot (as browse forceRefresh does) stays a no-op while
+	// preloadedRoot is present, and subsequent discovery still sends 0 RPCs.
+	initialRT.RecordPrefetchedDirectory(syntheticRoot, livePages)
+	postRefreshCursor, err := continuation.OpenDirectoryPages(context.Background(), syntheticRoot, catalog.PageReadOnDemand)
+	if err != nil {
+		t.Fatalf("post-refresh OpenDirectoryPages: %v", err)
+	}
+	postRefreshPages := readAllCursorPages(t, postRefreshCursor)
+	if len(postRefreshPages) != 1 || postRefreshPages[0].Commitment() != discoveryPages[0].Commitment() {
+		t.Fatalf("post-refresh pages mismatch: %+v", postRefreshPages)
+	}
+	if got := initialCh.sentCount.Load(); got != afterLiveSent {
+		t.Fatalf("post-refresh OpenDirectoryPages sent %d extra frames, want 0", got-afterLiveSent)
 	}
 
 	// Step 4: After transport loss and replacement with RequestRootPreload=false,

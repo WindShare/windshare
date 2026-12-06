@@ -55,11 +55,10 @@ func (c continuationShapeCatalog) OpenDirectoryPages(ctx context.Context, id cat
 
 func (s *Session) openDirectoryPages(ctx context.Context, id catalog.DirectoryID, policy cursorOpenPolicy, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
 	cursor := &directoryCursor{
-		owner:          s,
-		directory:      id,
-		policy:         policy,
-		recordPrefetch: policy == cursorOpenShapeProbe,
-		mode:           mode,
+		owner:     s,
+		directory: id,
+		policy:    policy,
+		mode:      mode,
 	}
 	if err := cursor.open(ctx); err != nil {
 		return nil, err
@@ -77,7 +76,6 @@ type directoryCursor struct {
 	commitment      catalog.PageCommitment
 	closed          bool
 	policy          cursorOpenPolicy
-	recordPrefetch  bool
 	prefetchAborted bool
 	prefetchPages   []catalog.CatalogPage
 	prefetchBytes   uint64
@@ -94,13 +92,7 @@ func (c *directoryCursor) open(ctx context.Context) error {
 		case cursorOpenLive:
 			c.cursor, err = dependencies.OpenDirectoryPagesLive(ctx, c.directory)
 		case cursorOpenShapeProbe:
-			var fromPreload bool
-			c.cursor, fromPreload, err = dependencies.OpenDirectoryPagesForShape(ctx, c.directory)
-			if err == nil && fromPreload {
-				// Handshake-preloaded synthetic roots remain available to TransferJob
-				// directly on the runtime, so skip duplicating them into one-shot prefetch.
-				c.recordPrefetch = false
-			}
+			c.cursor, err = dependencies.OpenDirectoryPagesForShape(ctx, c.directory)
 		default:
 			c.cursor, err = dependencies.OpenDirectoryPages(ctx, c.directory, c.mode)
 		}
@@ -146,7 +138,7 @@ func (c *directoryCursor) recordPageResult(page catalog.CatalogPage, ok bool) {
 		c.bufferPrefetchPage(page)
 		return
 	}
-	if !c.recordPrefetch || c.prefetchAborted {
+	if c.policy != cursorOpenShapeProbe || c.prefetchAborted {
 		return
 	}
 	if len(c.prefetchPages) > 0 && c.prefetchPages[len(c.prefetchPages)-1].Terminal() {
@@ -156,7 +148,7 @@ func (c *directoryCursor) recordPageResult(page catalog.CatalogPage, ok bool) {
 }
 
 func (c *directoryCursor) bufferPrefetchPage(page catalog.CatalogPage) {
-	if !c.recordPrefetch || c.prefetchAborted {
+	if c.policy != cursorOpenShapeProbe || c.prefetchAborted {
 		return
 	}
 	pageBytes := page.EstimatedMemoryBytes()
