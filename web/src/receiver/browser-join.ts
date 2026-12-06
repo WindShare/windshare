@@ -96,27 +96,25 @@ export function joinBrowserRelays<T>(
         })
         descriptorAuthenticated = true
         attemptSignal.throwIfAborted()
-        let preloadedRoot: T | undefined
         const untrack = attempt.trackHandshake(relayBase, relay.channel, attemptSignal)
         try {
-          session = await ReceiverSessionRuntime.connect({
+          const connected = await ReceiverSessionRuntime.connect({
             descriptor,
             readSecret: ownedCapability.readSecret,
             initialChannel: relay.channel,
             rootPreload: {
               mode: 'request',
-              admit: async (payload, admitSignal) => {
-                preloadedRoot = await decodeRootPreload(descriptor, payload, admitSignal)
-              },
+              decode: (payload, decodeSignal) => decodeRootPreload(descriptor, payload, decodeSignal),
             },
             signal: attemptSignal,
             ...(protocolTrace === undefined ? {} : { protocolTrace }),
           })
+          session = connected.session
           return Object.freeze({
             relayBase,
             relay,
             descriptor,
-            preloadedRoot,
+            preloadedRoot: connected.preloadedRoot,
             session,
             relayLaneId: session.initialLaneId,
             relayRecovery,

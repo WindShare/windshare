@@ -150,10 +150,10 @@ export interface EstablishedReceiver {
 
 // Installation transfers reader ownership only after authentication. Every failure,
 // including installation, retires the same channel and handshake secret.
-export async function establishReceiver<T>(
-  options: ReceiverSessionOptions,
-  install: (established: EstablishedReceiver) => T,
-): Promise<T> {
+export async function establishReceiver<TPreload, TResult>(
+  options: ReceiverSessionOptions<TPreload>,
+  install: (established: EstablishedReceiver, preloadedRoot: TPreload | undefined) => TResult,
+): Promise<TResult> {
   const deadline = deadlineSignal(options.signal, SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS,
     new SessionHandshakeTimeoutError(SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS))
   const requested = options.rootPreload.mode === 'request'
@@ -178,17 +178,17 @@ export async function establishReceiver<T>(
       handshake, response, requested, handshakeRttMilliseconds, options.protocolTrace,
     )
     keys = accepted.keys
-    const admitted = await admitPreloadedRootWithTrace(
+    const preload = await decodePreloadedRootWithTrace(
       accepted, options.rootPreload, deadline.signal, handshakeRttMilliseconds, options.protocolTrace,
     )
     emitHandshakeRootPreload(options.protocolTrace, () => buildPreloadSettledEvent(
-      accepted, admitted, requested, handshakeRttMilliseconds,
+      accepted, preload.admitted, requested, handshakeRttMilliseconds,
     ))
     return install({
       keys,
       receiverInstanceId: handshake.receiverInstanceId,
       reader,
-    })
+    }, preload.value)
   } catch (error) {
     const failure = error instanceof SessionHandshakeTimeoutError
       ? capacityWaitFailure(options.initialChannel, error) : error
@@ -268,23 +268,29 @@ async function acceptServerHelloWithTrace(
   }
 }
 
-async function admitPreloadedRootWithTrace(
+// Track admission explicitly instead of inferring from `value !== undefined` so
+// a decoder returning `undefined` still records an admitted preload trace.
+type PreloadedRootAdmission<T> =
+  | Readonly<{ readonly admitted: true; readonly value: T }>
+  | Readonly<{ readonly admitted: false; readonly value: undefined }>
+
+async function decodePreloadedRootWithTrace<T>(
   accepted: AcceptedServerHello,
-  rootPreload: ReceiverSessionOptions['rootPreload'],
+  rootPreload: ReceiverSessionOptions<T>['rootPreload'],
   signal: AbortSignal,
   handshakeRttMilliseconds: number,
   protocolTrace: ProtocolTraceSource | undefined,
-): Promise<boolean> {
+): Promise<PreloadedRootAdmission<T>> {
   const requested = rootPreload.mode === 'request'
   try {
     signal.throwIfAborted()
-    if (accepted.preloadedRootCatalog === undefined) return false
+    if (accepted.preloadedRootCatalog === undefined) return { admitted: false, value: undefined }
     if (rootPreload.mode !== 'request') {
-      throw new SessionRuntimeError('session', 'Received root preload without an admission handler')
+      throw new SessionRuntimeError('session', 'Received root preload without a decode handler')
     }
-    await rootPreload.admit(accepted.preloadedRootCatalog, signal)
+    const value = await rootPreload.decode(accepted.preloadedRootCatalog, signal)
     signal.throwIfAborted()
-    return true
+    return { admitted: true, value }
   } catch (error) {
     if (accepted.preloadedRootCatalog !== undefined) {
       const failureReason = preloadAdmissionFailureReason(signal, error)
@@ -302,7 +308,7 @@ async function admitPreloadedRootWithTrace(
     }
     throw error
   } finally {
-    // Wipe raw decrypted catalog bytes immediately after admission so neither
+    // Wipe raw decrypted catalog bytes immediately after decoding so neither
     // SessionKeys nor the long-lived runtime retains a second copy.
     accepted.preloadedRootCatalog?.fill(0)
   }

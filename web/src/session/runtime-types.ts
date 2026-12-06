@@ -63,31 +63,32 @@ export interface LaneChange extends SessionLaneIdentity {
   readonly failure?: unknown
 }
 
-export interface RequestedReceiverRootPreload {
+export interface RequestedReceiverRootPreload<T = unknown> {
   readonly mode: 'request'
   /**
-   * Pure protocol/catalog validation callback executed during handshake.
-   * Local storage writes belong after handshake selection; only cancellation
-   * (`canceled`) and `CborError` (`catalog_invalid`) emit handshake preload
-   * rejection traces, while unexpected local exceptions propagate without
-   * fabricating a remote protocol violation.
+   * Pure protocol/catalog decode-and-validate callback executed during handshake.
+   * Returning an immutable decoded value keeps local storage writes after
+   * handshake selection; only cancellation (`canceled`) and `CborError`
+   * (`catalog_invalid`) emit handshake preload rejection traces, while
+   * unexpected local exceptions propagate without fabricating a remote
+   * protocol violation.
    */
-  readonly admit: (
+  readonly decode: (
     payload: Uint8Array<ArrayBuffer>,
     signal: AbortSignal,
-  ) => Promise<void>
+  ) => Promise<T>
 }
 
-export type ReceiverRootPreload =
+export type ReceiverRootPreload<T = unknown> =
   | Readonly<{ readonly mode: 'omit' }>
-  | RequestedReceiverRootPreload
+  | RequestedReceiverRootPreload<T>
 
-export interface ReceiverSessionOptions {
+export interface ReceiverSessionOptions<T = unknown> {
   readonly descriptor: ShareDescriptor
   readonly readSecret: Uint8Array
   readonly initialChannel: FrameChannel
-  /** Explicit per-session intent: request + admit for initial joins, omit for reconnect replacements. */
-  readonly rootPreload: ReceiverRootPreload
+  /** Explicit per-session intent: request + decode for initial joins, omit for reconnect replacements. */
+  readonly rootPreload: ReceiverRootPreload<T>
   readonly signal?: AbortSignal
   readonly randomBytes?: (length: number) => Uint8Array
   readonly connectivityCleanup?: () => void | Promise<void>

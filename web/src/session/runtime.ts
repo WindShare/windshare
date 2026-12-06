@@ -78,6 +78,11 @@ export * from './lane-runtime'
 export * from './operation-router'
 export * from './runtime-types'
 
+export interface ConnectedReceiverSession<T = undefined> {
+  readonly session: ReceiverSessionRuntime
+  readonly preloadedRoot: T | undefined
+}
+
 export class ReceiverSessionRuntime {
   readonly descriptor: ShareDescriptor
   readonly keys: SessionKeys
@@ -116,8 +121,10 @@ export class ReceiverSessionRuntime {
     this.#attach(options.initialChannel, reader, keys.initialLaneId, keys.initialLaneEpoch)
   }
 
-  static async connect(options: ReceiverSessionOptions): Promise<ReceiverSessionRuntime> {
-    return establishReceiver(options, (established) => new ReceiverSessionRuntime(options, established))
+  static async connect<T = never>(options: ReceiverSessionOptions<T>): Promise<ConnectedReceiverSession<T>> {
+    return establishReceiver(options, (established, preloadedRoot) =>
+      Object.freeze({ session: new ReceiverSessionRuntime(options, established), preloadedRoot }),
+    )
   }
 
   classifyCapacityWait(laneId: number, cause: unknown, laneEpoch?: number): unknown {

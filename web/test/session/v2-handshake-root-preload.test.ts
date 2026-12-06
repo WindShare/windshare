@@ -225,16 +225,10 @@ class OneShotHandshakeChannel implements FrameChannel {
   }
 }
 
-function decodeRootPreload(
-  descriptor: ShareDescriptor,
-  onDecoded?: (page: CatalogPage) => void,
-): ReceiverRootPreload {
+function decodeRootPreload(descriptor: ShareDescriptor): ReceiverRootPreload<CatalogPage> {
   return {
     mode: 'request',
-    admit: async (payload, signal) => {
-      const page = await decodePreloadedRootPage(descriptor, payload, signal)
-      onDecoded?.(page)
-    },
+    decode: (payload, signal) => decodePreloadedRootPage(descriptor, payload, signal),
   }
 }
 
@@ -246,22 +240,21 @@ describe('handshake synthetic-root preload', () => {
     const store = new MemoryCatalogPageStore()
     const stageSpy = vi.spyOn(store, 'stage')
     let observedPayload: Uint8Array | undefined
-    let decodedPage: CatalogPage | undefined
 
     const channel = new OneShotHandshakeChannel((clientHello) => {
       expect(clientHello.byteLength).toBe(CLIENT_HELLO_BYTES)
       expect(clientHello[5]).toBe(CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD)
       return sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor)
     })
-    const runtime = await ReceiverSessionRuntime.connect({
+    const { session: runtime, preloadedRoot: decodedPage } = await ReceiverSessionRuntime.connect({
       descriptor,
       readSecret,
       initialChannel: channel,
       rootPreload: {
         mode: 'request',
-        admit: async (payload, signal) => {
+        decode: async (payload, signal) => {
           observedPayload = payload
-          decodedPage = await decodePreloadedRootPage(descriptor, payload, signal)
+          return decodePreloadedRootPage(descriptor, payload, signal)
         },
       },
     })
@@ -626,9 +619,9 @@ describe('handshake synthetic-root preload admission failures', () => {
         protocolTrace: { current: (event) => { events.push(event) } },
         rootPreload: {
           mode: 'request',
-          admit: async (payload, signal) => {
+          decode: async (payload, signal) => {
             observedPayload = payload
-            await decodePreloadedRootPage(descriptor, payload, signal)
+            return decodePreloadedRootPage(descriptor, payload, signal)
           },
         },
       }).then(
@@ -662,16 +655,15 @@ describe('handshake synthetic-root preload admission failures', () => {
     {
       const events: ProtocolTraceEvent[] = []
       const tinyStore = new MemoryCatalogPageStore({ maxEntries: 1, maxMetadataBytes: 1024 })
-      let decodedPage: CatalogPage | undefined
       const channel = new OneShotHandshakeChannel((clientHello) =>
         sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
       )
-      const runtime = await ReceiverSessionRuntime.connect({
+      const { session: runtime, preloadedRoot: decodedPage } = await ReceiverSessionRuntime.connect({
         descriptor,
         readSecret,
         initialChannel: channel,
         protocolTrace: { current: (event) => { events.push(event) } },
-        rootPreload: decodeRootPreload(descriptor, (page) => { decodedPage = page }),
+        rootPreload: decodeRootPreload(descriptor),
       })
       try {
         const projected = projectProtocolTraceEvent(
@@ -713,7 +705,7 @@ describe('handshake synthetic-root preload admission failures', () => {
           protocolTrace: { current: (event) => { events.push(event) } },
           rootPreload: {
             mode: 'request',
-            admit: async (payload, signal) => {
+            decode: async (payload, signal) => {
               observedPayload = payload
               abortController.abort(new DOMException('cancelled', 'AbortError'))
               signal.throwIfAborted()
@@ -751,7 +743,7 @@ describe('handshake synthetic-root preload admission failures', () => {
           protocolTrace: { current: (event) => { events.push(event) } },
           rootPreload: {
             mode: 'request',
-            admit: async (payload) => {
+            decode: async (payload) => {
               observedPayload = payload
               throw localFailure
             },
@@ -792,19 +784,21 @@ describe('handshake root preload protocol trace', () => {
       const channel = new OneShotHandshakeChannel((clientHello) =>
         sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
       )
-      const runtime = await ReceiverSessionRuntime.connect({
+      const { session: runtime, preloadedRoot } = await ReceiverSessionRuntime.connect({
         descriptor,
         readSecret,
         initialChannel: channel,
         rootPreload: {
           mode: 'request',
-          admit: async (payload, signal) => {
-            await decodePreloadedRootPage(descriptor, payload, signal)
+          decode: async (payload, signal) => {
+            const page = await decodePreloadedRootPage(descriptor, payload, signal)
             order.push('preload_decoded')
+            return page
           },
         },
         protocolTrace: traceSource,
       })
+      expect(preloadedRoot?.entries.length).toBeGreaterThan(0)
       await runtime.close()
 
       expect(order.slice(0, 3)).toEqual([
@@ -827,12 +821,37 @@ describe('handshake root preload protocol trace', () => {
       expect(JSON.stringify(projected)).not.toContain('demo.txt')
     }
 
+    // A decoder that legitimately resolves to undefined must still emit admitted, not omitted.
+    {
+      const { events, source } = collectTrace()
+      const channel = new OneShotHandshakeChannel((clientHello) =>
+        sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
+      )
+      const { session: runtime, preloadedRoot } = await ReceiverSessionRuntime.connect({
+        descriptor,
+        readSecret,
+        initialChannel: channel,
+        rootPreload: { mode: 'request', decode: async () => undefined },
+        protocolTrace: source,
+      })
+      expect(preloadedRoot).toBeUndefined()
+      await runtime.close()
+      const preloadEvents = events.filter((e) => e.eventName === 'handshake_root_preload')
+      expect(preloadEvents).toHaveLength(1)
+      expect(projectProtocolTraceEvent(preloadEvents[0]!).payload).toMatchObject({
+        role: 'receiver',
+        requested: true,
+        outcome: 'admitted',
+        ciphertext_bytes: String(wantCiphertextBytes),
+      })
+    }
+
     // Omitted: opt-out vs sender-omitted are distinct.
     for (const tc of [
       { requested: false, rootPreload: { mode: 'omit' } as ReceiverRootPreload, wantReason: 'not_requested' },
       {
         requested: true,
-        rootPreload: { mode: 'request', admit: async () => undefined } as ReceiverRootPreload,
+        rootPreload: { mode: 'request', decode: async () => undefined } as ReceiverRootPreload,
         wantReason: 'sender_omitted',
       },
     ] as const) {
@@ -840,13 +859,14 @@ describe('handshake root preload protocol trace', () => {
       const channel = new OneShotHandshakeChannel((clientHello) =>
         sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey),
       )
-      const runtime = await ReceiverSessionRuntime.connect({
+      const { session: runtime, preloadedRoot } = await ReceiverSessionRuntime.connect({
         descriptor,
         readSecret,
         initialChannel: channel,
         rootPreload: tc.rootPreload,
         protocolTrace: source,
       })
+      expect(preloadedRoot).toBeUndefined()
       await runtime.close()
       const preloadEvents = events.filter((e) => e.eventName === 'handshake_root_preload')
       expect(preloadEvents).toHaveLength(1)
@@ -887,7 +907,7 @@ describe('handshake root preload protocol trace', () => {
       {
         name: 'invalid_length',
         requested: true,
-        rootPreload: () => ({ mode: 'request', admit: async () => undefined }) as ReceiverRootPreload,
+        rootPreload: () => ({ mode: 'request', decode: async () => undefined }) as ReceiverRootPreload,
         frame: (ch: Uint8Array) =>
           sealServerHelloFrame(ch, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor).subarray(
             0,
@@ -900,7 +920,7 @@ describe('handshake root preload protocol trace', () => {
       {
         name: 'auth_failed',
         requested: true,
-        rootPreload: () => ({ mode: 'request', admit: async () => undefined }) as ReceiverRootPreload,
+        rootPreload: () => ({ mode: 'request', decode: async () => undefined }) as ReceiverRootPreload,
         frame: (ch: Uint8Array) =>
           sealServerHelloFrame(ch, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor, {
             tamperCiphertext: true,
@@ -959,7 +979,7 @@ describe('handshake root preload protocol trace', () => {
     // emitting any handshake_root_preload rejection trace.
     for (const tc of [
       { rootPreload: { mode: 'omit' } as ReceiverRootPreload, appendGarbage: true },
-      { rootPreload: { mode: 'request', admit: async () => undefined } as ReceiverRootPreload, appendGarbage: false },
+      { rootPreload: { mode: 'request', decode: async () => undefined } as ReceiverRootPreload, appendGarbage: false },
     ]) {
       const { events, source } = collectTrace()
       const channel = new OneShotHandshakeChannel((clientHello) => {
@@ -1008,18 +1028,17 @@ describe('handshake root preload protocol trace', () => {
 
     // Throwing observer stays strictly passive and never breaks handshake admission.
     {
-      let decoded: CatalogPage | undefined
       const throwingTrace: ProtocolTraceSource = {
         current: () => { throw new Error('observer boom') },
       }
       const channel = new OneShotHandshakeChannel((clientHello) =>
         sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
       )
-      const runtime = await ReceiverSessionRuntime.connect({
+      const { session: runtime, preloadedRoot: decoded } = await ReceiverSessionRuntime.connect({
         descriptor,
         readSecret,
         initialChannel: channel,
-        rootPreload: decodeRootPreload(descriptor, (page) => { decoded = page }),
+        rootPreload: decodeRootPreload(descriptor),
         protocolTrace: throwingTrace,
       })
       expect(decoded?.entries.length).toBeGreaterThan(0)

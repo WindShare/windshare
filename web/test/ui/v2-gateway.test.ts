@@ -6,7 +6,7 @@ const captured = vi.hoisted(() => ({
   factoryOptions: [] as Array<Record<string, unknown>>,
   supervisorOptions: [] as Array<Record<string, unknown>>,
   catalogOptions: [] as Array<Record<string, unknown>>,
-  onConnect: undefined as ((options: Record<string, unknown>) => Promise<void>) | undefined,
+  onConnect: undefined as ((options: Record<string, unknown>) => Promise<unknown>) | undefined,
   relayCloses: 0,
   sessionCloses: 0,
   dialCalls: 0,
@@ -72,10 +72,13 @@ vi.mock('../../src/session/runtime', () => ({
   ReceiverSessionRuntime: class {
     static async connect(options: Record<string, unknown>) {
       captured.sessionOptions.push(options)
-      await captured.onConnect?.(options)
+      const preloadedRoot = await captured.onConnect?.(options)
       return {
-        initialLaneId: 7,
-        close: async () => { captured.sessionCloses += 1 },
+        session: {
+          initialLaneId: 7,
+          close: async () => { captured.sessionCloses += 1 },
+        },
+        preloadedRoot,
       }
     }
   },
@@ -170,7 +173,7 @@ describe('v2 browser gateway connectivity injection', () => {
     expect(captured.sessionOptions.at(-1)?.protocolTrace).toBe(protocolTrace)
     expect(captured.sessionOptions.at(-1)?.rootPreload).toMatchObject({ mode: 'request' })
     expect(
-      typeof (captured.sessionOptions.at(-1)?.rootPreload as { readonly admit?: unknown } | undefined)?.admit,
+      typeof (captured.sessionOptions.at(-1)?.rootPreload as { readonly decode?: unknown } | undefined)?.decode,
     ).toBe('function')
     expect(captured.factoryOptions.at(-1)?.protocolTrace).toBe(protocolTrace)
     expect(options?.onBlockDispatched).toBe(onBlockDispatched)
@@ -201,7 +204,7 @@ describe('v2 browser gateway connectivity injection', () => {
     expect(captured.catalogOptions.at(-1)?.store).toBe(customStore)
     expect(captured.sessionOptions.at(-1)?.rootPreload).toMatchObject({ mode: 'request' })
     expect(
-      typeof (captured.sessionOptions.at(-1)?.rootPreload as { readonly admit?: unknown } | undefined)?.admit,
+      typeof (captured.sessionOptions.at(-1)?.rootPreload as { readonly decode?: unknown } | undefined)?.decode,
     ).toBe('function')
     await joined.close()
   })
@@ -238,8 +241,10 @@ describe('v2 browser gateway connectivity injection', () => {
     captured.onConnect = async (options) => {
       connectAttempt += 1
       if (connectAttempt === 1) throw new Error('first relay stalled')
-      const preload = options.rootPreload as { readonly admit: (payload: Uint8Array<ArrayBuffer>, signal: AbortSignal) => Promise<void> }
-      await preload.admit(validPreload.slice(), new AbortController().signal)
+      const preload = options.rootPreload as {
+        readonly decode: (payload: Uint8Array<ArrayBuffer>, signal: AbortSignal) => Promise<unknown>
+      }
+      return preload.decode(validPreload.slice(), new AbortController().signal)
     }
     const customStore = new MemoryCatalogPageStore()
     const createCatalogStore = vi.fn(() => customStore)
@@ -263,8 +268,10 @@ describe('v2 browser gateway connectivity injection', () => {
     captured.relayCloses = 0
     captured.sessionCloses = 0
     captured.onConnect = async (options) => {
-      const preload = options.rootPreload as { readonly admit: (payload: Uint8Array<ArrayBuffer>, signal: AbortSignal) => Promise<void> }
-      await preload.admit(validPreload.slice(), new AbortController().signal)
+      const preload = options.rootPreload as {
+        readonly decode: (payload: Uint8Array<ArrayBuffer>, signal: AbortSignal) => Promise<unknown>
+      }
+      return preload.decode(validPreload.slice(), new AbortController().signal)
     }
     const tinyStore = new MemoryCatalogPageStore({ maxEntries: 1, maxMetadataBytes: 1024 })
     const tinyStoreClose = vi.spyOn(tinyStore, 'close')
