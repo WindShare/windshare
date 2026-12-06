@@ -395,9 +395,10 @@ describe('CatalogClient.findEntry pipelined lookup and cache integration', () =>
       },
     })
 
+    const session = client.createBrowseSession()
     try {
       await client.loadDirectory(committedDir)
-      await client.browsePage(sparseDir, 2)
+      await session.browsePage(sparseDir, 2)
       expect(cachedPageIndicesViaSession(client, sparseDir, 3)).toEqual([2])
 
       fetches = 0
@@ -408,6 +409,7 @@ describe('CatalogClient.findEntry pipelined lookup and cache integration', () =>
       expect(await client.findEntry(sparseDir, 'z.txt')).toBeUndefined()
       expect(fetches).toBe(0)
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }

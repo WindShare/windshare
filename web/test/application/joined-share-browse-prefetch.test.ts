@@ -283,7 +283,7 @@ describe('JoinedBrowserShare browse session prefetch and unified cache facade', 
       policy.set(targetEntry, [fixture.descriptor.syntheticRootId], true)
 
       networkFetches = 0
-      const browseSpy = vi.spyOn(catalog, 'browsePage')
+      const sessionSpy = vi.spyOn(catalog, 'createBrowseSession')
       const shape = await inspectSelectionShape(
         fixture.descriptor,
         catalog,
@@ -297,7 +297,7 @@ describe('JoinedBrowserShare browse session prefetch and unified cache facade', 
         exactBytes: 400n,
       })
       expect(networkFetches).toBe(0)
-      expect(browseSpy).not.toHaveBeenCalled()
+      expect(sessionSpy).not.toHaveBeenCalled()
     } finally {
       catalog.close()
       fixture.close()

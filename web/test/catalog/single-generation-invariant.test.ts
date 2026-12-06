@@ -8,6 +8,7 @@ import { encodeBase64Url } from '../../src/crypto/bytes'
 import { inspectSelectionShape } from '../../src/transfer/discovery'
 import {
   cachedPageIndicesViaSession,
+  createBrowseCoordinatorHarness,
   createSignedCatalogFixture,
   peekCachedPageViaSession,
   signedCatalogIdentity,
@@ -109,16 +110,18 @@ describe('catalog single-generation invariant', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
-      await client.browsePage(dirId, 0)
-      await client.browsePage(otherDirId, 0)
+      await session.browsePage(dirId, 0)
+      await session.browsePage(otherDirId, 0)
       expect(cachedPageIndicesViaSession(client, dirId, 2)).toEqual([])
 
       serveGen2 = true
-      await expect(client.browsePage(dirId, 0)).rejects.toBeInstanceOf(CatalogClientError)
+      await expect(session.browsePage(dirId, 0)).rejects.toBeInstanceOf(CatalogClientError)
       expect(protocolFailures).toHaveLength(1)
       expect(cachedPageIndicesViaSession(client, dirId, 2)).toEqual([])
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }
@@ -158,21 +161,25 @@ describe('catalog single-generation invariant', () => {
       },
     })
 
+    const sessionA = client.createBrowseSession()
+    const sessionB = client.createBrowseSession()
     try {
-      await client.browsePage(dirId, 0)
-      await client.browsePage(dirId, 1)
+      await sessionA.browsePage(dirId, 0)
+      await sessionA.browsePage(dirId, 1)
       // Evicted page 0; start G1 page 2 in flight while switching remote page 0 to G2.
-      const inFlightPage2 = client.browsePage(dirId, 2)
+      const inFlightPage2 = sessionA.browsePage(dirId, 2)
       await gen1Page2Started.promise
 
       activePages = gen2Pages
-      await expect(client.browsePage(dirId, 0)).rejects.toBeInstanceOf(CatalogClientError)
+      await expect(sessionB.browsePage(dirId, 0)).rejects.toBeInstanceOf(CatalogClientError)
       expect(protocolFailures).toHaveLength(1)
 
       // The invalidated in-flight page-2 flight resolves cleanly without reviving a conflicting generation.
       releaseGen1Page2.resolve()
       await expect(inFlightPage2).rejects.toBeInstanceOf(CatalogClientError)
     } finally {
+      sessionA.cancel()
+      sessionB.cancel()
       client.close()
       fixture.close()
     }
@@ -204,10 +211,11 @@ describe('catalog single-generation invariant', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
-      await client.browsePage(rootId, 0)
-      await client.browsePage(rootId, 1)
-      await client.browsePage(rootId, 2)
+      await session.browsePage(rootId, 0)
+      await session.browsePage(rootId, 1)
+      await session.browsePage(rootId, 2)
       expect(peekCachedPageViaSession(client, rootId, 0)).toBeUndefined()
       expect(peekCachedPageViaSession(client, rootId, 2)?.pageIndex).toBe(2)
 
@@ -223,6 +231,7 @@ describe('catalog single-generation invariant', () => {
       // Fails fast on the conflicting page 0 with no generation-change retry.
       expect(page0Fetches).toBe(2)
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }
@@ -238,7 +247,7 @@ describe('catalog single-generation invariant', () => {
     const releasePage2 = deferred<void>()
     const fetched: number[] = []
 
-    const client = new CatalogClient({
+    const coordinator = createBrowseCoordinatorHarness({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
       // Fits 2 single-entry pages (~3.4 KiB) so advancing to page 2 evicts page 0.
@@ -256,30 +265,30 @@ describe('catalog single-generation invariant', () => {
     })
 
     try {
-      await client.browsePage(dirId, 0)
-      await client.browsePage(dirId, 1)
+      await coordinator.browsePage(dirId, 0)
+      await coordinator.browsePage(dirId, 1)
 
       // Start page 2 (evicting page 0 on commit) and verify concurrent waiters deduplicate.
-      const firstPage2 = client.browsePage(dirId, 2)
+      const firstPage2 = coordinator.browsePage(dirId, 2)
       await page2Started.promise
-      const joinedPage2 = client.browsePage(dirId, 2)
+      const joinedPage2 = coordinator.browsePage(dirId, 2)
       releasePage2.resolve()
 
       const [page2A, page2B] = await Promise.all([firstPage2, joinedPage2])
       expect(page2A.generationText).toBe(gen1Text)
       expect(page2B.generationText).toBe(gen1Text)
-      expect(peekCachedPageViaSession(client, dirId, 0)).toBeUndefined()
+      expect(coordinator.peekCachedPage(dirId, 0)).toBeUndefined()
 
       // Rewinding to evicted page 0 on the same generation preserves page 2 and parked cursor@3
       // so advancing directly to page 3 needs only 1 RPC (page 3, no re-fetch of pages 1 or 2).
-      const rewound0 = await client.browsePage(dirId, 0)
+      const rewound0 = await coordinator.browsePage(dirId, 0)
       expect(rewound0.generationText).toBe(gen1Text)
-      const page3 = await client.browsePage(dirId, 3)
+      const page3 = await coordinator.browsePage(dirId, 3)
       expect(page3.generationText).toBe(gen1Text)
       expect(page3.pageIndex).toBe(3)
       expect(fetched).toEqual([0, 1, 2, 0, 3])
     } finally {
-      client.close()
+      coordinator.close()
       fixture.close()
     }
   })

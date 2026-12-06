@@ -6,6 +6,7 @@ import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
 import {
   cachedPageIndicesViaSession,
   createSignedCatalogFixture,
+  peekCachedPageViaSession,
   signedCatalogIdentity,
   type SealedCatalogPage,
   type SignedCatalogFixture,
@@ -92,9 +93,10 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
       },
     })
 
+    const session = client.createBrowseSession()
     try {
       for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
-        await client.browsePage(dirId, pageIndex)
+        await session.browsePage(dirId, pageIndex)
       }
       expect(cachedPageIndicesViaSession(client, dirId, 5)).toEqual([2, 3, 4])
 
@@ -106,6 +108,7 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
       expect(fetched).toEqual([0, 1])
       expect(cachedPageIndicesViaSession(client, dirId, 5)).toEqual([0, 1, 2, 3, 4])
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }
@@ -199,14 +202,16 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
       },
     })
 
+    const session0 = client.createBrowseSession()
+    const session1 = client.createBrowseSession()
     try {
       const loadTask = client.loadDirectory(dirId)
       await page0Started.promise
 
       // browsePage(0) joins the wire-active page-0 flight immediately without queuing;
       // browsePage(1) queues cleanly behind loadDirectory and resolves from committed storage.
-      const browse0 = client.browsePage(dirId, 0)
-      const browse1 = client.browsePage(dirId, 1)
+      const browse0 = session0.browsePage(dirId, 0)
+      const browse1 = session1.browsePage(dirId, 1)
 
       releasePage0.resolve()
       const [committed, page0, page1] = await Promise.all([loadTask, browse0, browse1])
@@ -216,6 +221,8 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
       expect(page1.pageIndex).toBe(1)
       expect(fetched).toEqual([0, 1, 2])
     } finally {
+      session0.cancel()
+      session1.cancel()
       client.close()
       fixture.close()
     }
@@ -227,7 +234,7 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
     const holdDir = signedCatalogIdentity(0x95)
     const fairDir1 = signedCatalogIdentity(0x96)
     const fairDir2 = signedCatalogIdentity(0x97)
-    const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0xa4), 2, 0x40)
+    const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0xa4), 1, 0x40)
     const holdPages = await buildPages(fixture, holdDir, signedCatalogIdentity(0xa5), 1, 0x50)
     const fairPages1 = await buildPages(fixture, fairDir1, signedCatalogIdentity(0xa6), 1, 0x60)
     const fairPages2 = await buildPages(fixture, fairDir2, signedCatalogIdentity(0xa7), 1, 0x70)
@@ -276,9 +283,12 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
       },
     })
 
+    const fairSession1 = client.createBrowseSession()
+    const fairSession2 = client.createBrowseSession()
+    const retrySession = client.createBrowseSession()
     try {
       // Seed initial retryable failure (500ms backoff) and advance past its retry deadline.
-      await expect(client.browsePage(dirId, 0)).rejects.toBeInstanceOf(DirectoryFailureError)
+      await expect(retrySession.browsePage(dirId, 0)).rejects.toBeInstanceOf(DirectoryFailureError)
       nowMs = 2_000
 
       // Hold the sole slot; queue fairDir1 (interactive #0), fairDir2 (interactive #1),
@@ -286,9 +296,9 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
       // Fairness runs hold -> fairDir1 -> queuedRetryLoad (records failure2 & bumps epoch) -> fairDir2.
       const holdLoad = client.loadDirectory(holdDir)
       await holdStarted.promise
-      const fair1 = client.browsePage(fairDir1, 0)
-      const fair2 = client.browsePage(fairDir2, 0)
-      const queuedRetryBrowse = client.browsePage(dirId, 0, { explicitRetry: true })
+      const fair1 = fairSession1.browsePage(fairDir1, 0)
+      const fair2 = fairSession2.browsePage(fairDir2, 0)
+      const queuedRetryBrowse = retrySession.browsePage(dirId, 0, { explicitRetry: true })
       const queuedRetryLoad = client.loadDirectory(dirId, { explicitRetry: true })
 
       releaseHold.resolve()
@@ -307,6 +317,9 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
       expect(page0.pageIndex).toBe(0)
       expect(dirAttempt).toBe(3)
     } finally {
+      fairSession1.cancel()
+      fairSession2.cancel()
+      retrySession.cancel()
       client.close()
       fixture.close()
     }
@@ -344,13 +357,16 @@ describe('unified explicitRetry failure-cache gate semantics', () => {
       },
     })
 
+    const sessionA = client.createBrowseSession()
+    const sessionB = client.createBrowseSession()
     try {
-      // 1. Seed browse cache pages 0 and 1, then exercise all 4 read APIs with explicitRetry: true.
-      await client.browsePage(cachedDir, 0)
-      await client.browsePage(cachedDir, 1)
+      // 1. Seed browse cache pages 0 and 1 (page 0 browse + automatic page-1 prefetch),
+      // then exercise all 4 read APIs with explicitRetry: true.
+      await sessionA.browsePage(cachedDir, 0)
+      await expect.poll(() => peekCachedPageViaSession(client, cachedDir, 1)?.pageIndex).toBe(1)
       expect(fetchedCached).toEqual([0, 1])
 
-      expect((await client.browsePage(cachedDir, 1, { explicitRetry: true })).pageIndex).toBe(1)
+      expect((await sessionA.browsePage(cachedDir, 0, { explicitRetry: true })).pageIndex).toBe(0)
       expect((await client.findEntry(cachedDir, 'item-001.bin', { explicitRetry: true }))?.page.pageIndex).toBe(1)
 
       const scanned: number[] = []
@@ -372,10 +388,10 @@ describe('unified explicitRetry failure-cache gate semantics', () => {
 
       // 2. Active page-0 wire flight is shared across browsePage, scanDirectory, findEntry, and loadDirectory
       // even when every joining caller passes explicitRetry: true.
-      const initialBrowse0 = client.browsePage(inflightDir, 0)
+      const initialBrowse0 = sessionA.browsePage(inflightDir, 0)
       await page0Started.promise
 
-      const retryBrowse0 = client.browsePage(inflightDir, 0, { explicitRetry: true })
+      const retryBrowse0 = sessionB.browsePage(inflightDir, 0, { explicitRetry: true })
       const retryFind = client.findEntry(inflightDir, 'item-000.bin', { explicitRetry: true })
       const scannedInflight: number[] = []
       const retryScan = client.scanDirectory(
@@ -404,6 +420,8 @@ describe('unified explicitRetry failure-cache gate semantics', () => {
       // Strictly one wire RPC for page 0 and one for page 1 across all five concurrent callers.
       expect(fetchedInflight).toEqual([0, 1])
     } finally {
+      sessionA.cancel()
+      sessionB.cancel()
       client.close()
       fixture.close()
     }
@@ -464,6 +482,8 @@ describe('unified explicitRetry failure-cache gate semantics', () => {
         },
       })
 
+      const failSession = client.createBrowseSession()
+      const holdCSession = client.createBrowseSession()
       try {
         // Occupy both primary budget slots so subsequent interactive/load calls queue.
         const loadA = client.loadDirectory(holdA)
@@ -471,8 +491,8 @@ describe('unified explicitRetry failure-cache gate semantics', () => {
         await Promise.all([holdAStarted.promise, holdBStarted.promise])
 
         // Queue interactive seedFail (#0), interactive holdC (#1), and non-retry loadDirectory(targetDir).
-        const seedFail = client.browsePage(targetDir, 0)
-        const browseC = client.browsePage(holdC, 0)
+        const seedFail = failSession.browsePage(targetDir, 0)
+        const browseC = holdCSession.browsePage(holdC, 0)
         const queuedNonRetry = client.loadDirectory(targetDir)
 
         // Releasing holdA runs seedFail (persists failure) then holdC, keeping both slots full while
@@ -512,6 +532,8 @@ describe('unified explicitRetry failure-cache gate semantics', () => {
           expect(committedB.pageCount).toBe(1)
         }
       } finally {
+        failSession.cancel()
+        holdCSession.cancel()
         client.close()
       }
     }

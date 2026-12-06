@@ -1,7 +1,14 @@
 import { createEd25519Verifier } from '../../src/crypto/ed25519'
 import { ed25519 } from '@noble/curves/ed25519.js'
 
-import type { CatalogClient } from '../../src/catalog/client'
+import { CatalogBrowseCoordinator } from '../../src/catalog/browse-session'
+import type { CatalogClient, CatalogRequestOptions } from '../../src/catalog/client'
+import {
+  CatalogPageFetcher,
+  identityText,
+  requireNonNegativePageIndex,
+  type CatalogPageFetcherOptions,
+} from '../../src/catalog/page-fetcher'
 import { PATH_POLICY, type CatalogPage, type ShareDescriptor } from '../../src/catalog/records'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { defaultCryptoRuntime } from '../../src/crypto/webcrypto'
@@ -127,6 +134,40 @@ export function cachedPageIndicesViaSession(
     return indices
   } finally {
     session.cancel()
+  }
+}
+
+export function createBrowseCoordinatorHarness(options: CatalogPageFetcherOptions) {
+  const fetcher = new CatalogPageFetcher(options)
+  const coordinator = new CatalogBrowseCoordinator(fetcher)
+  return {
+    browsePage(
+      directoryId: Uint8Array,
+      pageIndex: number,
+      requestOptions: CatalogRequestOptions = {},
+    ): Promise<CatalogPage> {
+      const directoryIdText = identityText(directoryId, 'directory ID')
+      requireNonNegativePageIndex(pageIndex)
+      return coordinator.browsePage(directoryId.slice(), directoryIdText, pageIndex, requestOptions)
+    },
+    peekCachedPage(directoryId: Uint8Array, pageIndex: number): CatalogPage | undefined {
+      return fetcher.state.peekPage(identityText(directoryId, 'directory ID'), pageIndex)
+    },
+    cachedPageIndices(directoryId: Uint8Array, pageCount: number): number[] {
+      const indices: number[] = []
+      const directoryIdText = identityText(directoryId, 'directory ID')
+      for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
+        if (fetcher.state.peekPage(directoryIdText, pageIndex) !== undefined) {
+          indices.push(pageIndex)
+        }
+      }
+      return indices
+    },
+    close(): void {
+      const reason = new DOMException('Catalog test harness closed', 'AbortError')
+      if (!fetcher.beginClose(reason)) return
+      fetcher.finishClose(fetcher.abortAndCollectPending(reason))
+    },
   }
 }
 

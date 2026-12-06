@@ -139,7 +139,7 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
     syntheticRootId: rootIdText,
   }) as unknown as ShareDescriptor
 
-  const browsePage: CatalogClient['browsePage'] = async (directoryId: Uint8Array, pageIndex: number) => {
+  const readPage = async (directoryId: Uint8Array, pageIndex: number): Promise<CatalogPage> => {
     const idText = encodeBase64Url(directoryId)
     if (pageIndex === 0) loadedDirectories.push(idText)
     loadedPages.push(`${idText}#${pageIndex}`)
@@ -167,17 +167,16 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
       if (page === undefined) throw new Error(`Missing page ${pageIndex} for ${committed.directoryIdText}`)
       return page
     },
-    browsePage,
     scanDirectoryUnordered: async (
       directoryId: Uint8Array,
       onPage: CatalogScanPageVisitor,
       options: CatalogRequestOptions = {},
     ) => {
-      const firstPage = await browsePage(directoryId, 0)
+      const firstPage = await readPage(directoryId, 0)
       if (onPage(firstPage) === 'stop') return
       for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
         options.signal?.throwIfAborted()
-        const page = await browsePage(directoryId, pageIndex)
+        const page = await readPage(directoryId, pageIndex)
         if (onPage(page) === 'stop') return
       }
     },
@@ -186,6 +185,7 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
   return {
     descriptor,
     catalog,
+    readPage,
     rootIdText,
     loadedDirectories,
     loadedPages,
@@ -487,11 +487,11 @@ function treeWithFirstDirectoryFailure(failureForFirst: Error) {
   ]])
   const firstIdText = tree.entry(120).idText
   const loaded: string[] = []
-  const browsePage: CatalogClient['browsePage'] = async (directoryId: Uint8Array, pageIndex: number) => {
+  const readPage = async (directoryId: Uint8Array, pageIndex: number): Promise<CatalogPage> => {
     const idText = encodeBase64Url(directoryId)
     if (pageIndex === 0) loaded.push(idText)
     if (idText === firstIdText) throw failureForFirst
-    return tree.catalog.browsePage(directoryId, pageIndex)
+    return tree.readPage(directoryId, pageIndex)
   }
   const catalog: CatalogClient = Object.freeze({
     loadDirectory: async (directoryId: Uint8Array) => {
@@ -501,17 +501,16 @@ function treeWithFirstDirectoryFailure(failureForFirst: Error) {
       return tree.catalog.loadDirectory(directoryId)
     },
     page: (committed: CommittedDirectory, pageIndex: number) => tree.catalog.page(committed, pageIndex),
-    browsePage,
     scanDirectoryUnordered: async (
       directoryId: Uint8Array,
       onPage: CatalogScanPageVisitor,
       options: CatalogRequestOptions = {},
     ) => {
-      const firstPage = await browsePage(directoryId, 0)
+      const firstPage = await readPage(directoryId, 0)
       if (onPage(firstPage) === 'stop') return
       for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
         options.signal?.throwIfAborted()
-        const page = await browsePage(directoryId, pageIndex)
+        const page = await readPage(directoryId, pageIndex)
         if (onPage(page) === 'stop') return
       }
     },
@@ -826,7 +825,7 @@ describe('folder offer probing and directory failure tolerance', () => {
       [{ kind: 'file', seed: 145, name: 'page5.jpg', size: 600n }],
     ])
     // Simulate a wide root where early pages 0..4 were evicted and only page 5 is hot in browse cache.
-    const page5 = await tree.catalog.browsePage(tree.descriptor.syntheticRoot, 5)
+    const page5 = await tree.readPage(tree.descriptor.syntheticRoot, 5)
     tree.loadedPages.length = 0
     const cachedCatalog = Object.freeze({
       scanDirectoryUnordered: async (

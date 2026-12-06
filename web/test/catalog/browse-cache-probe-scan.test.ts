@@ -178,20 +178,22 @@ describe('browse cache memory accounting and capacity', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
       for (const id of dirIds) {
-        await client.browsePage(id, 0)
+        await session.browsePage(id, 0)
       }
       expect(fetchCount).toBe(120)
 
       // Revisiting every small directory stays strictly 0 RTT (previously evicted after 64 dirs).
       fetchCount = 0
       for (const id of dirIds) {
-        const page = await client.browsePage(id, 0)
+        const page = await session.browsePage(id, 0)
         expect(page.pageIndex).toBe(0)
       }
       expect(fetchCount).toBe(0)
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }
@@ -282,17 +284,18 @@ describe('non-polluting pipelined selection shape scanning', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
-      await client.browsePage(rootId, 0)
+      await session.browsePage(rootId, 0)
       for (let pageIndex = 0; pageIndex <= 12; pageIndex += 1) {
-        await client.browsePage(homeId, pageIndex)
+        await session.browsePage(homeId, pageIndex)
       }
       // Browse distractors and both pages of SubFolder so every Home page is evicted while SubFolder stays hot.
-      await client.browsePage(distractorAId, 0)
-      await client.browsePage(distractorBId, 0)
-      await client.browsePage(distractorCId, 0)
-      const subPage0Loaded = await client.browsePage(subId, 0)
-      const subPage1Loaded = await client.browsePage(subId, 1)
+      await session.browsePage(distractorAId, 0)
+      await session.browsePage(distractorBId, 0)
+      await session.browsePage(distractorCId, 0)
+      const subPage0Loaded = await session.browsePage(subId, 0)
+      const subPage1Loaded = await session.browsePage(subId, 1)
       expect(cachedPageIndicesViaSession(client, homeId, 14)).toEqual([])
       expect(cachedPageIndicesViaSession(client, subId, 2)).toEqual([0, 1])
 
@@ -342,6 +345,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
       expect(fetched.some(key => key.startsWith(`${subIdText}#`))).toBe(false)
       expect(cachedPageIndicesViaSession(client, subId, 2)).toEqual([0, 1])
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }
@@ -378,11 +382,12 @@ describe('non-polluting pipelined selection shape scanning', () => {
       },
     })
 
+    const sessionA = clientA.createBrowseSession()
     try {
       const scanA = clientA.scanDirectory(dirA, () => 'stop')
       await scanPage0Started.promise
       const loadA = clientA.loadDirectory(dirA)
-      await clientA.browsePage(dirB, 0)
+      await sessionA.browsePage(dirB, 0)
 
       releaseScanPage0.resolve()
       await Promise.all([scanA, loadA])
@@ -392,6 +397,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
       expect(peekCachedPageViaSession(clientA, dirB, 0)?.pageIndex).toBe(0)
       expect(cachedPageIndicesViaSession(clientA, dirA, 2)).toEqual([0, 1])
     } finally {
+      sessionA.cancel()
       clientA.close()
     }
 
@@ -496,9 +502,10 @@ describe('non-polluting pipelined selection shape scanning', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
       for (let pageIndex = 0; pageIndex < 4; pageIndex += 1) {
-        await client.browsePage(dirA, pageIndex)
+        await session.browsePage(dirA, pageIndex)
       }
       expect(cachedPageIndicesViaSession(client, dirA, 4)).toEqual([2, 3])
 
@@ -533,7 +540,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
 
       // 4. Concurrent loadDirectory commit while scanDirectoryUnordered waits for primary admission delivers remaining
       // committed pages without duplicating the already-delivered sparse cached page.
-      await client.browsePage(dirB, 2)
+      await session.browsePage(dirB, 2)
       expect(cachedPageIndicesViaSession(client, dirB, 3)).toEqual([1, 2])
 
       fetchedB.length = 0
@@ -556,6 +563,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
       // Only loadB fetched missing page 0; queuedScan woke up to committed storage with 0 extra RPCs.
       expect(fetchedB).toEqual([0])
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }

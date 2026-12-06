@@ -130,13 +130,14 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
       const wideLoad = client.loadDirectory(dirId)
       await pipelineStarted.promise
 
       // Opening the same directory via browsePage(0) resolves immediately without waiting
       // on wideLoad and without performing an unnecessary clearFailure write.
-      const page0 = await client.browsePage(dirId, 0)
+      const page0 = await session.browsePage(dirId, 0)
       expect(page0.pageIndex).toBe(0)
       expect(counts.clears).toBe(0)
 
@@ -149,6 +150,7 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       expect(peekCachedPageViaSession(client, dirId, 0)?.pageIndex).toBe(0)
       expect(peekCachedPageViaSession(client, dirId, 3)?.pageIndex).toBe(3)
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }
@@ -190,6 +192,7 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
       await expect(client.loadDirectory(dirId)).rejects.toBeInstanceOf(DirectoryFailureError)
       expect(store.loadFailure(dirIdText)).toBeDefined()
@@ -209,7 +212,7 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       expect(store.loadFailure(dirIdText)).toBeDefined()
 
       // Non-explicit browse is still blocked by the preserved failure.
-      await expect(client.browsePage(dirId, 0)).rejects.toBeInstanceOf(DirectoryFailureError)
+      await expect(session.browsePage(dirId, 0)).rejects.toBeInstanceOf(DirectoryFailureError)
 
       // Once an explicit retry verifies page 0, the failure clears and the directory commits.
       phase = 'succeed'
@@ -218,6 +221,7 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       expect(counts.clears).toBe(1)
       expect(store.loadFailure(dirIdText)).toBeUndefined()
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }
@@ -258,6 +262,7 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
       // loadDirectory stages page 0 and suspends in pipeline on page 1.
       const wideLoad = client.loadDirectory(dirId)
@@ -265,7 +270,7 @@ describe('catalog failure-store and browse-cache state coordination', () => {
 
       // Concurrent browsePage(0) receives a transient DirectoryFailureError and persists it
       // without clobbering wideLoad's in-progress staging transaction.
-      await expect(client.browsePage(dirId, 0)).rejects.toBeInstanceOf(DirectoryFailureError)
+      await expect(session.browsePage(dirId, 0)).rejects.toBeInstanceOf(DirectoryFailureError)
       expect(counts.stores).toBe(1)
       expect(store.loadFailure(dirIdText)).toBeDefined()
 
@@ -277,6 +282,7 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       expect(peekCachedPageViaSession(client, dirId, 0)?.pageIndex).toBe(0)
       expect(peekCachedPageViaSession(client, dirId, 2)?.pageIndex).toBe(2)
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }
@@ -327,10 +333,11 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
       // Part 1: Failure recorded in the store while page 1 is in flight is cleared on page 1 publish.
-      await client.browsePage(dirCont, 0)
-      const page1Task = client.browsePage(dirCont, 1)
+      await session.browsePage(dirCont, 0)
+      const page1Task = session.browsePage(dirCont, 1)
       await page1Started.promise
       inner.storeFailure({
         failure: {
@@ -352,17 +359,18 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       expect(store.loadFailure(dirContText)).toBeUndefined()
 
       // Part 2: If clearFailure throws a storage fault, page 0 is NOT cached in CatalogBrowseCache.
-      await expect(client.browsePage(dirErr, 0)).rejects.toBeInstanceOf(DirectoryFailureError)
+      await expect(session.browsePage(dirErr, 0)).rejects.toBeInstanceOf(DirectoryFailureError)
       nowMs = 2_000
       failErrDir = false
       failClearForErrDir = true
-      await expect(client.browsePage(dirErr, 0, { explicitRetry: true })).rejects.toMatchObject({
+      await expect(session.browsePage(dirErr, 0, { explicitRetry: true })).rejects.toMatchObject({
         kind: 'local-storage',
         message: 'clearFailure fault',
       })
       expect(peekCachedPageViaSession(client, dirErr, 0)).toBeUndefined()
       expect(store.loadFailure(dirErrText)).toBeDefined()
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }

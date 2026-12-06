@@ -114,6 +114,8 @@ describe('catalog primary admission queuing and fairness', () => {
     })
 
     const session = client.createBrowseSession()
+    const browseSession4 = client.createBrowseSession()
+    const browseSession5 = client.createBrowseSession()
     try {
       // Launch 4 loadDirectory + 2 browsePage concurrently against a budget of 2.
       const tasks = [
@@ -121,8 +123,8 @@ describe('catalog primary admission queuing and fairness', () => {
         client.loadDirectory(dirs[1]!),
         client.loadDirectory(dirs[2]!),
         client.loadDirectory(dirs[3]!),
-        client.browsePage(dirs[4]!, 0),
-        client.browsePage(dirs[5]!, 0),
+        browseSession4.browsePage(dirs[4]!, 0),
+        browseSession5.browsePage(dirs[5]!, 0),
       ]
       await Promise.all([startedSignals[0]!.promise, startedSignals[1]!.promise])
       expect(started).toEqual([0, 1])
@@ -153,6 +155,8 @@ describe('catalog primary admission queuing and fairness', () => {
       gates[3]!.resolve()
       await Promise.all(tasks)
     } finally {
+      browseSession4.cancel()
+      browseSession5.cancel()
       session.cancel()
       client.close()
       fixture.close()
@@ -188,6 +192,7 @@ describe('catalog primary admission queuing and fairness', () => {
       },
     })
 
+    const browseSessions = browseDirs.map(() => client.createBrowseSession())
     try {
       const hold = client.loadDirectory(holdDir)
       await startedSignals[0]!.promise
@@ -195,7 +200,7 @@ describe('catalog primary admission queuing and fairness', () => {
 
       // Queue 1 background loadDirectory and 4 interactive browsePage calls.
       const queuedLoad = client.loadDirectory(loadDir)
-      const queuedBrowses = browseDirs.map((dir) => client.browsePage(dir, 0))
+      const queuedBrowses = browseDirs.map((dir, index) => browseSessions[index]!.browsePage(dir, 0))
 
       // First slot goes to interactive browse[0] (index 2).
       gates[0]!.resolve()
@@ -216,6 +221,7 @@ describe('catalog primary admission queuing and fairness', () => {
       await Promise.all([hold, queuedLoad, ...queuedBrowses])
       expect(started).toEqual([0, 2, 1, 3, 4, 5])
     } finally {
+      for (const session of browseSessions) session.cancel()
       client.close()
       fixture.close()
     }
@@ -262,9 +268,11 @@ describe('catalog primary admission queuing and fairness', () => {
     const hold = client.loadDirectory(dirHold)
     await holdStarted.promise
 
+    const cancelSession = client.createBrowseSession()
+    const nextSession = client.createBrowseSession()
     const cancelController = new AbortController()
-    const cancelledBrowse = client.browsePage(dirCancel, 0, { signal: cancelController.signal })
-    const nextBrowse = client.browsePage(dirNext, 0)
+    const cancelledBrowse = cancelSession.browsePage(dirCancel, 0, { signal: cancelController.signal })
+    const nextBrowse = nextSession.browsePage(dirNext, 0)
     const queuedForClose = client.loadDirectory(dirClose)
 
     // Cancelling a queued browse rejects immediately and removes it from the queue.
@@ -279,6 +287,8 @@ describe('catalog primary admission queuing and fairness', () => {
 
     // Closing while dirNext is active and dirClose is queued rejects dirClose immediately.
     client.close()
+    cancelSession.cancel()
+    nextSession.cancel()
     await expect(queuedForClose).rejects.toMatchObject({ name: 'AbortError' })
     nextGate.resolve()
     await expect(nextBrowse).rejects.toMatchObject({ name: 'AbortError' })
@@ -327,12 +337,13 @@ describe('catalog primary admission queuing and fairness', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
       // Scenario 1: loadDirectory(dirCommit) occupies the sole primary slot while browsePage(dirCommit, 0) queues.
       const loadCommit = client.loadDirectory(dirCommit)
       await commitPage1Started.promise
 
-      const queuedBrowseCommit = client.browsePage(dirCommit, 0)
+      const queuedBrowseCommit = session.browsePage(dirCommit, 0)
 
       commitPage1Gate.resolve()
       await loadCommit
@@ -345,7 +356,7 @@ describe('catalog primary admission queuing and fairness', () => {
       const loadFail = client.loadDirectory(dirFail)
       await failPage0Started.promise
 
-      const queuedBrowseFail = client.browsePage(dirFail, 0)
+      const queuedBrowseFail = session.browsePage(dirFail, 0)
 
       failPage0Gate.resolve()
       await expect(loadFail).rejects.toBeInstanceOf(DirectoryFailureError)
@@ -353,6 +364,7 @@ describe('catalog primary admission queuing and fairness', () => {
       // Only loadDirectory's single page-0 RPC ran; queued browsePage observed the persisted failure.
       expect(failFetches).toBe(1)
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }
@@ -409,6 +421,7 @@ describe('catalog per-page wire slot admission and shared flight ownership', () 
       },
     })
 
+    const session = client.createBrowseSession()
     const loads: Promise<unknown>[] = []
     try {
       for (const dir of loadDirs) {
@@ -418,7 +431,7 @@ describe('catalog per-page wire slot admission and shared flight ownership', () 
       expect(peakWire).toBe(4)
 
       // Interactive browse queues while all 4 wire slots are held by page 1 of the 4 loads.
-      const interactiveBrowse = client.browsePage(browseDir, 0)
+      const interactiveBrowse = session.browsePage(browseDir, 0)
 
       // Completing just ONE page RPC on load 0 admits interactive browse immediately,
       // ahead of load 0's own page 2 and while loads 1..3 remain stalled mid-directory.
@@ -440,6 +453,7 @@ describe('catalog per-page wire slot admission and shared flight ownership', () 
       expect(committed.map((dir) => (dir as { pageCount: number }).pageCount)).toEqual([4, 4, 4, 4])
       expect(peakWire).toBe(4)
     } finally {
+      session.cancel()
       client.close()
       await Promise.allSettled(loads)
       fixture.close()
@@ -478,10 +492,12 @@ describe('catalog per-page wire slot admission and shared flight ownership', () 
         },
       },
     })
+    const sessionA = clientDoubleCount.createBrowseSession()
+    const sessionB = clientDoubleCount.createBrowseSession()
     try {
-      await clientDoubleCount.browsePage(dirA, 0)
+      await sessionA.browsePage(dirA, 0)
       const browseAbort = new AbortController()
-      const browseA1 = clientDoubleCount.browsePage(dirA, 1, { signal: browseAbort.signal })
+      const browseA1 = sessionA.browsePage(dirA, 1, { signal: browseAbort.signal })
       await a1Started.promise
 
       const loadA = clientDoubleCount.loadDirectory(dirA)
@@ -491,12 +507,14 @@ describe('catalog per-page wire slot admission and shared flight ownership', () 
       await expect(browseA1).rejects.toMatchObject({ name: 'AbortError' })
 
       // Must complete immediately on slot 2/2 while dirA#1 stays blocked for loadA.
-      const pageB0 = await clientDoubleCount.browsePage(dirB, 0)
+      const pageB0 = await sessionB.browsePage(dirB, 0)
       expect(pageB0.pageIndex).toBe(0)
 
       releaseA1.resolve()
       expect((await loadA).pageCount).toBe(2)
     } finally {
+      sessionA.cancel()
+      sessionB.cancel()
       clientDoubleCount.close()
     }
 
@@ -527,18 +545,20 @@ describe('catalog per-page wire slot admission and shared flight ownership', () 
         },
       },
     })
+    const sessionC = clientPhantom.createBrowseSession()
+    const sessionD = clientPhantom.createBrowseSession()
     try {
       const loadAbort = new AbortController()
       const loadC = clientPhantom.loadDirectory(dirC, { signal: loadAbort.signal })
       await c0Started.promise
 
-      const browseC0 = clientPhantom.browsePage(dirC, 0)
+      const browseC0 = sessionC.browsePage(dirC, 0)
       for (let turn = 0; turn < 4; turn += 1) await Promise.resolve()
 
       loadAbort.abort(new DOMException('Download paused', 'AbortError'))
       await expect(loadC).rejects.toMatchObject({ name: 'AbortError' })
 
-      const browseD0 = clientPhantom.browsePage(dirD, 0)
+      const browseD0 = sessionD.browsePage(dirD, 0)
       for (let turn = 0; turn < 4; turn += 1) await Promise.resolve()
       expect(peakCase2).toBe(1)
 
@@ -548,6 +568,8 @@ describe('catalog per-page wire slot admission and shared flight ownership', () 
       expect(pageD0.pageIndex).toBe(0)
       expect(peakCase2).toBe(1)
     } finally {
+      sessionC.cancel()
+      sessionD.cancel()
       clientPhantom.close()
     }
 

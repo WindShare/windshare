@@ -101,7 +101,7 @@ function makeBrowseTree(rootPages: readonly (readonly ProbeNodeSpec[])[]) {
     syntheticRootId: rootIdText,
   }) as unknown as ShareDescriptor
 
-  const browsePage: CatalogClient['browsePage'] = async (directoryId: Uint8Array, pageIndex: number) => {
+  const browsePage = async (directoryId: Uint8Array, pageIndex: number): Promise<CatalogPage> => {
     const idText = encodeBase64Url(directoryId)
     fetchedPages.push(`${idText}#${pageIndex}`)
     const page = directories.get(idText)?.[pageIndex]

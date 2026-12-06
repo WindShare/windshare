@@ -2,13 +2,15 @@ import type { CatalogBrowseCacheLimits } from './browse-cache'
 import {
   CatalogBrowseCoordinator,
   type CatalogBrowseSession,
-} from './browse-cursor'
+} from './browse-session'
 import {
-  findDirectoryEntry,
   streamDirectoryPages,
   streamDirectoryPagesUnordered,
-  type CatalogEntryMatch,
   type CatalogScanPageVisitor,
+} from './directory-scan'
+import {
+  findDirectoryEntry,
+  type CatalogEntryMatch,
 } from './entry-lookup'
 import {
   awaitWithAbort,
@@ -22,7 +24,6 @@ import {
 import {
   CatalogPageFetcher,
   identityText,
-  requireNonNegativePageIndex,
 } from './page-fetcher'
 import { runBoundedPagePipeline } from './page-pipeline'
 import {
@@ -38,12 +39,12 @@ import type {
   ShareDescriptor,
 } from './records'
 
-export { type CatalogBrowseSession } from './browse-cursor'
+export { type CatalogBrowseSession } from './browse-session'
 export type {
-  CatalogEntryMatch,
   CatalogScanAction,
   CatalogScanPageVisitor,
-} from './entry-lookup'
+} from './directory-scan'
+export type { CatalogEntryMatch } from './entry-lookup'
 export {
   CatalogClientError,
   DirectoryFailureError,
@@ -62,10 +63,11 @@ export interface CatalogClientOptions {
   readonly now?: () => number
   /**
    * Bounds concurrent wire `fetchPage` RPCs across `loadDirectory`,
-   * `browsePage`, `scanDirectory`, and `findEntry` (with interactive browse
-   * prioritized fairly per page and speculative lookahead capped at
-   * `limit - 1` when `limit > 2`), and caps concurrent `loadDirectory` staging
-   * transactions without letting multi-page loads block interactive browsing.
+   * `createBrowseSession`, `scanDirectory`, `scanDirectoryUnordered`, and
+   * `findEntry` (with interactive browse prioritized fairly per page and
+   * speculative lookahead capped at `limit - 1` when `limit > 2`), and caps
+   * concurrent `loadDirectory` staging transactions without letting multi-page
+   * loads block interactive browsing.
    */
   readonly maximumConcurrentLoads?: number
   readonly browseCacheLimits?: CatalogBrowseCacheLimits
@@ -80,12 +82,13 @@ interface DirectoryLoadCall {
 }
 
 /**
- * Coordinates three catalog views over one unified `CatalogPageFetcher`
- * (shared per-(dir, page) in-flight deduplication and two-tier page cache):
+ * Coordinates three orthogonal catalog views over one unified
+ * `CatalogPageFetcher` (shared per-(dir, page) in-flight deduplication and
+ * two-tier page cache):
  * - `loadDirectory` / `page` / `pages` / `entries`: full-directory verification
  *   and atomic commit into pinned transfer storage (`CatalogPageStore`), reusing
  *   all cached uncommitted pages (including non-contiguous pages) and in-flight RPCs.
- * - `browsePage` / `createBrowseSession`: on-demand forward cursor reads backed
+ * - `createBrowseSession`: isolated interactive forward-cursor browsing backed
  *   by the bounded 16 MiB browse LRU and session-scoped next-page prefetch.
  * - `scanDirectory` / `scanDirectoryUnordered` / `findEntry`: non-polluting
  *   pipelined streaming reads — strictly ascending for ordered consumers and
@@ -139,18 +142,6 @@ export class CatalogClient {
     } finally {
       this.#releaseDirectoryLoadWaiter(directoryIdText, call, explicitRetry)
     }
-  }
-
-  browsePage(
-    directoryId: Uint8Array,
-    pageIndex: number,
-    options: CatalogRequestOptions = {},
-  ): Promise<CatalogPage> {
-    this.#fetcher.state.requireOpen()
-    options.signal?.throwIfAborted()
-    const directoryIdText = identityText(directoryId, 'directory ID')
-    requireNonNegativePageIndex(pageIndex)
-    return this.#browse.browsePage(directoryId.slice(), directoryIdText, pageIndex, options)
   }
 
   /**

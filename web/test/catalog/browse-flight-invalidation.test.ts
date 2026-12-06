@@ -168,13 +168,15 @@ describe('in-flight browse epoch invalidation convergence', () => {
       },
     })
 
+    const sessionA = client.createBrowseSession()
+    const sessionB = client.createBrowseSession()
     try {
-      await client.browsePage(dirId, 0)
-      const inFlightPage1 = client.browsePage(dirId, 1)
+      await sessionA.browsePage(dirId, 0)
+      const inFlightPage1 = sessionA.browsePage(dirId, 1)
       await page1Started.promise
 
       // Evict dirId#0 so loadDirectory must fetch page 0 remotely and detect the conflicting G2.
-      await client.browsePage(otherDir, 0)
+      await sessionB.browsePage(otherDir, 0)
       serveGen2 = true
       await expect(client.loadDirectory(dirId)).rejects.toBeInstanceOf(CatalogClientError)
       expect(protocolFailures).toHaveLength(1)
@@ -184,6 +186,8 @@ describe('in-flight browse epoch invalidation convergence', () => {
       // its retry sees the same conflicting G2 and fails protocol as well.
       await expect(inFlightPage1).rejects.toBeInstanceOf(CatalogClientError)
     } finally {
+      sessionA.cancel()
+      sessionB.cancel()
       client.close()
       fixture.close()
     }
@@ -223,12 +227,14 @@ describe('in-flight browse epoch invalidation convergence', () => {
       },
     })
 
+    const sessionA = client.createBrowseSession()
+    const sessionB = client.createBrowseSession()
     try {
-      await client.browsePage(dirId, 0)
-      const inFlightPage1 = client.browsePage(dirId, 1)
+      await sessionA.browsePage(dirId, 0)
+      const inFlightPage1 = sessionA.browsePage(dirId, 1)
       await page1Started.promise
 
-      await client.browsePage(otherDir, 0)
+      await sessionB.browsePage(otherDir, 0)
       failPage0 = true
       await expect(client.loadDirectory(dirId)).rejects.toBeInstanceOf(DirectoryFailureError)
 
@@ -236,6 +242,8 @@ describe('in-flight browse epoch invalidation convergence', () => {
       await expect(inFlightPage1).rejects.toBeInstanceOf(DirectoryFailureError)
       expect(cachedPageIndicesViaSession(client, dirId, 3)).toEqual([])
     } finally {
+      sessionA.cancel()
+      sessionB.cancel()
       client.close()
       fixture.close()
     }
@@ -282,16 +290,19 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       },
     })
 
+    const fairSession = client.createBrowseSession()
+    const queuedSession = client.createBrowseSession()
     try {
-      await client.browsePage(dirId, 0)
+      // Seed page 0 and parked cursor@1 via findEntry without prefetching page 1.
+      expect((await client.findEntry(dirId, 'file-0000.bin'))?.page.pageIndex).toBe(0)
 
       // Occupy the sole slot, then enqueue fairDir (interactive #0), dirId page 1
       // (interactive #1), and loadDirectory(dirId) (load #0).
       const holdLoad = client.loadDirectory(holdDir)
       await holdStarted.promise
 
-      const fairBrowse = client.browsePage(fairDir, 0)
-      const queuedPage1 = client.browsePage(dirId, 1)
+      const fairBrowse = fairSession.browsePage(fairDir, 0)
+      const queuedPage1 = queuedSession.browsePage(dirId, 1)
       const queuedLoad = client.loadDirectory(dirId)
 
       // Fairness grants fairDir (1st interactive) then loadDirectory ahead of queuedPage1.
@@ -310,6 +321,8 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       // Queued page-1 flight woke up invalidated and never sent a duplicate page-1 RPC.
       expect(dirRequests).toEqual([0, 1, 2])
     } finally {
+      fairSession.cancel()
+      queuedSession.cancel()
       client.close()
       fixture.close()
     }
@@ -371,13 +384,15 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       },
     })
 
+    const sessionA = client.createBrowseSession()
+    const sessionB = client.createBrowseSession()
     try {
-      await client.browsePage(dirId, 0)
-      const inFlightPage1 = client.browsePage(dirId, 1)
+      await sessionA.browsePage(dirId, 0)
+      const inFlightPage1 = sessionA.browsePage(dirId, 1)
       await page1Started.promise
 
       // Evict dirId#0 and record a directory failure to bump dirId's epoch before badGen1Page1 arrives.
-      await client.browsePage(otherDir, 0)
+      await sessionB.browsePage(otherDir, 0)
       failPage0 = true
       await expect(client.loadDirectory(dirId)).rejects.toBeInstanceOf(DirectoryFailureError)
 
@@ -386,6 +401,8 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       expect(protocolFailures).toHaveLength(1)
       expect(protocolFailures[0]).toBeInstanceOf(CatalogClientError)
     } finally {
+      sessionA.cancel()
+      sessionB.cancel()
       client.close()
       fixture.close()
     }
@@ -428,12 +445,13 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
       // loadDirectory stages page 0 and pauses on page 1; concurrent browsePage(0) launches a fresh page-0 RPC.
       const wideLoad = client.loadDirectory(dirId)
       await pipelineStarted.promise
 
-      const inFlightBrowse0 = client.browsePage(dirId, 0)
+      const inFlightBrowse0 = session.browsePage(dirId, 0)
       await browseStarted.promise
 
       // Commit the directory before browsePage(0)'s stale DirectoryFailureError settles.
@@ -448,6 +466,7 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       expect(store.loadFailure(committed.directoryIdText)).toBeUndefined()
       expect(page0Calls).toBe(2)
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }
@@ -517,19 +536,25 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       },
     })
 
+    const evictSession = client.createBrowseSession()
+    const fairSession1 = client.createBrowseSession()
+    const fairSession2 = client.createBrowseSession()
+    const fairSession3 = client.createBrowseSession()
+    const queuedSession = client.createBrowseSession()
     try {
-      await client.browsePage(dirId, 0)
-      await client.browsePage(evictDir, 0)
+      // Seed page 0 and parked cursor@1 via findEntry without prefetching page 1.
+      expect((await client.findEntry(dirId, 'file-0000.bin'))?.page.pageIndex).toBe(0)
+      await evictSession.browsePage(evictDir, 0)
 
       const holdLoad = client.loadDirectory(holdDir)
       await holdStarted.promise
 
       // Queue order: interactive [fair1, fair2, fair3, queuedPage1], load [loadFail].
       dirMode = 'fail'
-      const fair1 = client.browsePage(fairDir1, 0)
-      const fair2 = client.browsePage(fairDir2, 0)
-      const fair3 = client.browsePage(fairDir3, 0)
-      const queuedPage1 = client.browsePage(dirId, 1)
+      const fair1 = fairSession1.browsePage(fairDir1, 0)
+      const fair2 = fairSession2.browsePage(fairDir2, 0)
+      const fair3 = fairSession3.browsePage(fairDir3, 0)
+      const queuedPage1 = queuedSession.browsePage(dirId, 1)
       const loadFail = client.loadDirectory(dirId)
 
       // hold -> fair1 -> loadFail (fetches uncached page 0, bumps epoch & persists failure) -> fair2.
@@ -557,6 +582,11 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       expect(page1.pageIndex).toBe(1)
       expect(dirRequests).toEqual(['ok#0', 'fail#0', 'transient-page1#0', 'transient-page1#1', 'ok#0', 'ok#1'])
     } finally {
+      evictSession.cancel()
+      fairSession1.cancel()
+      fairSession2.cancel()
+      fairSession3.cancel()
+      queuedSession.cancel()
       client.close()
       fixture.close()
     }
