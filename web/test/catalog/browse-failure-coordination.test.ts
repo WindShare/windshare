@@ -78,8 +78,7 @@ function deferred<T>() {
 
 function observeStore(options: {
   readonly inner?: MemoryCatalogPageStore
-  readonly onStoreFailure?: () => Promise<void> | undefined
-  readonly onClearFailure?: (directoryIdText: string) => Promise<void> | undefined
+  readonly onClearFailure?: (directoryIdText: string) => void
 } = {}): {
   readonly inner: MemoryCatalogPageStore
   readonly store: CatalogPageStore
@@ -92,157 +91,22 @@ function observeStore(options: {
     loadFailure: (id) => inner.loadFailure(id),
     loadPage: (dir, idx) => inner.loadPage(dir, idx),
     begin: (id) => inner.begin(id),
-    stage: (page) => inner.stage(page),
-    commit: (dir) => inner.commit(dir),
-    storeFailure: async (cached) => {
+    storeFailure: (cached) => {
       counts.stores += 1
-      await options.onStoreFailure?.()
-      return inner.storeFailure(cached)
+      inner.storeFailure(cached)
     },
     clearFailure: (id) => {
       counts.clears += 1
-      return options.onClearFailure?.(id) ?? inner.clearFailure(id)
+      options.onClearFailure?.(id)
+      inner.clearFailure(id)
     },
-    abort: (id) => inner.abort(id),
     close: () => inner.close(),
   }
   return { inner, store, counts }
 }
 
 describe('catalog failure-store and browse-cache state coordination', () => {
-  it('clears a failure written during an in-flight browsePage(0) across shared-store clients without split-brain', async () => {
-    const fixture = createSignedCatalogFixture()
-    const dirId = signedCatalogIdentity(0x71)
-    const dirIdText = encodeBase64Url(dirId)
-    const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x81), 3)
-    const failureObject = encodeRetryableFailure(
-      fixture.descriptor.shareInstance,
-      dirId,
-      signedCatalogIdentity(0xb1),
-      5_000n,
-    )
-    const browseStarted = deferred<void>()
-    const releaseBrowse = deferred<void>()
-    const { store, counts } = observeStore()
-
-    const browseClient = new CatalogClient({
-      descriptor: fixture.descriptor,
-      store,
-      storageIdentity: 'shared-store-authority',
-      now: () => 1_000,
-      operations: {
-        fetchPage: async (request) => {
-          if (request.pageIndex === 0) {
-            browseStarted.resolve()
-            await releaseBrowse.promise
-          }
-          return pages[request.pageIndex]!.object
-        },
-      },
-    })
-    const failingLoadClient = new CatalogClient({
-      descriptor: fixture.descriptor,
-      store,
-      storageIdentity: 'shared-store-authority',
-      now: () => 1_000,
-      operations: {
-        fetchPage: async () => failureObject,
-      },
-    })
-
-    try {
-      // browseClient starts browsePage(0) while store has no failure.
-      const browseTask = browseClient.browsePage(dirId, 0)
-      await browseStarted.promise
-
-      // Sibling client sharing the same store persists a retryable failure for dirId.
-      await expect(failingLoadClient.loadDirectory(dirId)).rejects.toBeInstanceOf(DirectoryFailureError)
-      await expect(store.loadFailure(dirIdText)).resolves.toBeDefined()
-
-      // browseClient's in-flight page 0 clears the superseded failure before caching page 0.
-      releaseBrowse.resolve()
-      const page0 = await browseTask
-      expect(page0.pageIndex).toBe(0)
-      expect(counts.clears).toBe(1)
-      await expect(store.loadFailure(dirIdText)).resolves.toBeUndefined()
-
-      // Subsequent pagination and full load proceed without being blocked by the stale failure.
-      const page1 = await browseClient.browsePage(dirId, 1)
-      expect(page1.pageIndex).toBe(1)
-      const committed = await browseClient.loadDirectory(dirId)
-      expect(committed.pageCount).toBe(3)
-    } finally {
-      browseClient.close()
-      failingLoadClient.close()
-      fixture.close()
-    }
-  })
-
-  it('serializes async storeFailure against a freshly started browsePage(0) inside the directory state lock', async () => {
-    const fixture = createSignedCatalogFixture()
-    const dirId = signedCatalogIdentity(0x72)
-    const dirIdText = encodeBase64Url(dirId)
-    const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x82), 3)
-    const failureObject = encodeRetryableFailure(
-      fixture.descriptor.shareInstance,
-      dirId,
-      signedCatalogIdentity(0xb2),
-      5_000n,
-    )
-    const storeFailurePaused = deferred<void>()
-    const releaseStoreFailure = deferred<void>()
-    let page0Calls = 0
-    const { store, counts } = observeStore({
-      onStoreFailure: async () => {
-        storeFailurePaused.resolve()
-        await releaseStoreFailure.promise
-      },
-    })
-
-    const client = new CatalogClient({
-      descriptor: fixture.descriptor,
-      store,
-      now: () => 1_000,
-      operations: {
-        fetchPage: async (request) => {
-          if (request.pageIndex === 0) {
-            page0Calls += 1
-            return page0Calls === 1 ? failureObject : pages[0]!.object
-          }
-          return pages[request.pageIndex]!.object
-        },
-      },
-    })
-
-    try {
-      // loadDirectory fails, invalidates browse cache, and suspends inside async storeFailure.
-      const failingLoad = client.loadDirectory(dirId)
-      await storeFailurePaused.promise
-
-      // A freshly started browsePage(0) arrives while storeFailure is still pending:
-      // loadFailure is still undefined, so its RPC succeeds and queues behind the state lock.
-      const freshBrowse = client.browsePage(dirId, 0)
-      for (let turn = 0; turn < 6; turn += 1) await Promise.resolve()
-
-      // Once storeFailure commits, freshBrowse enters the state lock, clears the failure, and caches page 0.
-      releaseStoreFailure.resolve()
-      await expect(failingLoad).rejects.toBeInstanceOf(DirectoryFailureError)
-      const page0 = await freshBrowse
-      expect(page0.pageIndex).toBe(0)
-      expect(counts.stores).toBe(1)
-      expect(counts.clears).toBe(1)
-      await expect(store.loadFailure(dirIdText)).resolves.toBeUndefined()
-      expect(client.peekCachedBrowsePage(dirId, 0)?.pageIndex).toBe(0)
-
-      const page1 = await client.browsePage(dirId, 1)
-      expect(page1.pageIndex).toBe(1)
-    } finally {
-      client.close()
-      fixture.close()
-    }
-  })
-
-  it('completes browsePage(0) in 1 RTT without waiting on an active multi-page loadDirectory store lock', async () => {
+  it('completes browsePage(0) in 1 RTT without blocking on an active multi-page loadDirectory', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x73)
     const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x83), 4)
@@ -265,12 +129,11 @@ describe('catalog failure-store and browse-cache state coordination', () => {
     })
 
     try {
-      // loadDirectory holds withDirectoryStoreLock across its entire multi-page pipeline.
       const wideLoad = client.loadDirectory(dirId)
       await pipelineStarted.promise
 
-      // Opening the same directory via browsePage(0) must resolve immediately without waiting
-      // on wideLoad and without performing an unnecessary clearFailure store write.
+      // Opening the same directory via browsePage(0) resolves immediately without waiting
+      // on wideLoad and without performing an unnecessary clearFailure write.
       const page0 = await client.browsePage(dirId, 0)
       expect(page0.pageIndex).toBe(0)
       expect(counts.clears).toBe(0)
@@ -278,6 +141,139 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       releasePipeline.resolve()
       const committed = await wideLoad
       expect(committed.pageCount).toBe(4)
+
+      // Revisiting the committed directory hits peekCachedPage synchronously with empty browse LRU.
+      expect(client.cachedBrowsePages(dirId)).toEqual([])
+      expect(client.peekCachedPage(dirId, 0)?.pageIndex).toBe(0)
+      expect(client.peekCachedPage(dirId, 3)?.pageIndex).toBe(3)
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('preserves cached failure across aborted explicit-retry loadDirectory and clears only after verified page 0', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0x71)
+    const dirIdText = encodeBase64Url(dirId)
+    const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x81), 3)
+    const failureObject = encodeRetryableFailure(
+      fixture.descriptor.shareInstance,
+      dirId,
+      signedCatalogIdentity(0xb1),
+      500n,
+    )
+    let nowMs = 1_000
+    let phase: 'fail' | 'abort' | 'succeed' = 'fail'
+    const abortFetchStarted = deferred<void>()
+    const { store, counts } = observeStore()
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store,
+      now: () => nowMs,
+      operations: {
+        fetchPage: async (request, signal) => {
+          if (phase === 'fail') return failureObject
+          if (phase === 'abort') {
+            abortFetchStarted.resolve()
+            return await new Promise<Uint8Array>((_resolve, reject) => {
+              signal.addEventListener('abort', () => {
+                reject(signal.reason ?? new DOMException('aborted', 'AbortError'))
+              }, { once: true })
+            })
+          }
+          return pages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      await expect(client.loadDirectory(dirId)).rejects.toBeInstanceOf(DirectoryFailureError)
+      expect(store.loadFailure(dirIdText)).toBeDefined()
+
+      // After backoff, an explicit retry cancelled before page 0 arrives must NOT clear the failure.
+      nowMs = 2_000
+      phase = 'abort'
+      const abortController = new AbortController()
+      const cancelledRetry = client.loadDirectory(dirId, {
+        explicitRetry: true,
+        signal: abortController.signal,
+      })
+      await abortFetchStarted.promise
+      abortController.abort(new DOMException('user cancelled', 'AbortError'))
+      await expect(cancelledRetry).rejects.toMatchObject({ name: 'AbortError' })
+      expect(counts.clears).toBe(0)
+      expect(store.loadFailure(dirIdText)).toBeDefined()
+
+      // Non-explicit browse is still blocked by the preserved failure.
+      await expect(client.browsePage(dirId, 0)).rejects.toBeInstanceOf(DirectoryFailureError)
+
+      // Once an explicit retry verifies page 0, the failure clears and the directory commits.
+      phase = 'succeed'
+      const committed = await client.loadDirectory(dirId, { explicitRetry: true })
+      expect(committed.pageCount).toBe(3)
+      expect(counts.clears).toBe(1)
+      expect(store.loadFailure(dirIdText)).toBeUndefined()
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('keeps active loadDirectory staging intact when a concurrent browsePage(0) observes a DirectoryFailureError', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0x72)
+    const dirIdText = encodeBase64Url(dirId)
+    const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x82), 3)
+    const failureObject = encodeRetryableFailure(
+      fixture.descriptor.shareInstance,
+      dirId,
+      signedCatalogIdentity(0xb2),
+      5_000n,
+    )
+    const pipelineStarted = deferred<void>()
+    const releasePipeline = deferred<void>()
+    let page0Calls = 0
+    const { store, counts } = observeStore()
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store,
+      now: () => 1_000,
+      operations: {
+        fetchPage: async (request) => {
+          if (request.pageIndex === 0) {
+            page0Calls += 1
+            return page0Calls === 1 ? pages[0]!.object : failureObject
+          }
+          if (request.pageIndex === 1) {
+            pipelineStarted.resolve()
+            await releasePipeline.promise
+          }
+          return pages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      // loadDirectory stages page 0 and suspends in pipeline on page 1.
+      const wideLoad = client.loadDirectory(dirId)
+      await pipelineStarted.promise
+
+      // Concurrent browsePage(0) receives a transient DirectoryFailureError and persists it
+      // without clobbering wideLoad's in-progress staging transaction.
+      await expect(client.browsePage(dirId, 0)).rejects.toBeInstanceOf(DirectoryFailureError)
+      expect(counts.stores).toBe(1)
+      expect(store.loadFailure(dirIdText)).toBeDefined()
+
+      // wideLoad finishes staging pages 1..2, commits cleanly, and atomically clears the failure.
+      releasePipeline.resolve()
+      const committed = await wideLoad
+      expect(committed.pageCount).toBe(3)
+      expect(store.loadFailure(dirIdText)).toBeUndefined()
+      expect(client.peekCachedPage(dirId, 0)?.pageIndex).toBe(0)
+      expect(client.peekCachedPage(dirId, 2)?.pageIndex).toBe(2)
     } finally {
       client.close()
       fixture.close()
@@ -304,11 +300,11 @@ describe('catalog failure-store and browse-cache state coordination', () => {
     let failErrDir = true
     let failClearForErrDir = false
     const { inner, store } = observeStore({
-      onClearFailure: (id) => (
-        failClearForErrDir && id === dirErrText
-          ? Promise.reject(new CatalogPageStoreError('local-storage', 'clearFailure disk fault'))
-          : undefined
-      ),
+      onClearFailure: (id) => {
+        if (failClearForErrDir && id === dirErrText) {
+          throw new CatalogPageStoreError('local-storage', 'clearFailure fault')
+        }
+      },
     })
 
     const client = new CatalogClient({
@@ -330,11 +326,11 @@ describe('catalog failure-store and browse-cache state coordination', () => {
     })
 
     try {
-      // Part 1: Failure written to the backing store while page 1 is in flight is cleared on page 1 publish.
+      // Part 1: Failure recorded in the store while page 1 is in flight is cleared on page 1 publish.
       await client.browsePage(dirCont, 0)
       const page1Task = client.browsePage(dirCont, 1)
       await page1Started.promise
-      await inner.storeFailure({
+      inner.storeFailure({
         failure: {
           shareInstance: fixture.descriptor.shareInstance.slice(),
           directoryId: dirCont.slice(),
@@ -351,7 +347,7 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       releasePage1.resolve()
       const page1 = await page1Task
       expect(page1.pageIndex).toBe(1)
-      await expect(store.loadFailure(dirContText)).resolves.toBeUndefined()
+      expect(store.loadFailure(dirContText)).toBeUndefined()
 
       // Part 2: If clearFailure throws a storage fault, page 0 is NOT cached in CatalogBrowseCache.
       await expect(client.browsePage(dirErr, 0)).rejects.toBeInstanceOf(DirectoryFailureError)
@@ -360,10 +356,10 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       failClearForErrDir = true
       await expect(client.browsePage(dirErr, 0, { explicitRetry: true })).rejects.toMatchObject({
         kind: 'local-storage',
-        message: 'clearFailure disk fault',
+        message: 'clearFailure fault',
       })
-      expect(client.peekCachedBrowsePage(dirErr, 0)).toBeUndefined()
-      await expect(store.loadFailure(dirErrText)).resolves.toBeDefined()
+      expect(client.peekCachedPage(dirErr, 0)).toBeUndefined()
+      expect(store.loadFailure(dirErrText)).toBeDefined()
     } finally {
       client.close()
       fixture.close()

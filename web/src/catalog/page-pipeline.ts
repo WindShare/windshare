@@ -1,3 +1,123 @@
+export type PrimaryAdmissionPriority = 'interactive' | 'load'
+
+interface PrimaryAdmissionWaiter {
+  readonly priority: PrimaryAdmissionPriority
+  readonly signal: AbortSignal
+  readonly onAbort: () => void
+  readonly resolve: (release: () => void) => void
+  readonly reject: (reason: unknown) => void
+}
+
+/**
+ * Bounded, starvation-free primary admission queue shared by full-directory
+ * loads (`loadDirectory`) and on-demand page fetches (`browsePage`).
+ *
+ * Interactive browse requests take precedence over queued background loads so
+ * UI navigation stays responsive during active transfers, while a bounded
+ * consecutive-grant counter guarantees queued loads never starve under
+ * continuous interactive bursts. Cancelled waiters dequeue immediately.
+ */
+export class PrimaryAdmissionPool {
+  readonly #limit: number
+  readonly #interactiveWaiters: PrimaryAdmissionWaiter[] = []
+  readonly #loadWaiters: PrimaryAdmissionWaiter[] = []
+  #active = 0
+  #consecutiveInteractiveGrants = 0
+  #closed = false
+  #closeReason: unknown
+
+  constructor(limit: number) {
+    this.#limit = limit
+  }
+
+  get active(): number {
+    return this.#active
+  }
+
+  get hasWaiters(): boolean {
+    return this.#interactiveWaiters.length > 0 || this.#loadWaiters.length > 0
+  }
+
+  acquire(priority: PrimaryAdmissionPriority, signal: AbortSignal): Promise<() => void> {
+    if (this.#closed) {
+      return Promise.reject(this.#closeReason ?? new DOMException('Catalog client closed', 'AbortError'))
+    }
+    if (signal.aborted) {
+      return Promise.reject(signal.reason ?? new DOMException('Operation aborted', 'AbortError'))
+    }
+    if (this.#active < this.#limit && !this.hasWaiters) {
+      this.#active += 1
+      return Promise.resolve(this.#makeRelease())
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      const waiter: PrimaryAdmissionWaiter = {
+        priority,
+        signal,
+        onAbort: () => {
+          this.#removeWaiter(waiter)
+          reject(signal.reason ?? new DOMException('Operation aborted', 'AbortError'))
+        },
+        resolve,
+        reject,
+      }
+      signal.addEventListener('abort', waiter.onAbort, { once: true })
+      const queue = priority === 'interactive' ? this.#interactiveWaiters : this.#loadWaiters
+      queue.push(waiter)
+    })
+  }
+
+  close(reason: unknown): void {
+    if (this.#closed) return
+    this.#closed = true
+    this.#closeReason = reason
+    const waiters = [...this.#interactiveWaiters, ...this.#loadWaiters]
+    this.#interactiveWaiters.length = 0
+    this.#loadWaiters.length = 0
+    for (const waiter of waiters) {
+      waiter.signal.removeEventListener('abort', waiter.onAbort)
+      waiter.reject(reason)
+    }
+  }
+
+  #makeRelease(): () => void {
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.#active = Math.max(0, this.#active - 1)
+      this.#drain()
+    }
+  }
+
+  #drain(): void {
+    while (!this.#closed && this.#active < this.#limit) {
+      const next = this.#dequeueNext()
+      if (next === undefined) return
+      next.signal.removeEventListener('abort', next.onAbort)
+      this.#active += 1
+      next.resolve(this.#makeRelease())
+    }
+  }
+
+  #dequeueNext(): PrimaryAdmissionWaiter | undefined {
+    const hasInteractive = this.#interactiveWaiters.length > 0
+    const hasLoad = this.#loadWaiters.length > 0
+    if (!hasInteractive && !hasLoad) return undefined
+    if (hasInteractive && (!hasLoad || this.#consecutiveInteractiveGrants < this.#limit)) {
+      this.#consecutiveInteractiveGrants = hasLoad ? this.#consecutiveInteractiveGrants + 1 : 0
+      return this.#interactiveWaiters.shift()
+    }
+    this.#consecutiveInteractiveGrants = 0
+    return this.#loadWaiters.shift()
+  }
+
+  #removeWaiter(waiter: PrimaryAdmissionWaiter): void {
+    const queue = waiter.priority === 'interactive' ? this.#interactiveWaiters : this.#loadWaiters
+    const index = queue.indexOf(waiter)
+    if (index >= 0) queue.splice(index, 1)
+  }
+}
+
 /**
  * Shared two-tier page-fetch concurrency pool for one CatalogClient.
  *

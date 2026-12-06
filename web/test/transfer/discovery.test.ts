@@ -874,25 +874,25 @@ describe('catalog capacity isolation and saturation halting', () => {
         loadDirectory: async (directoryId: Uint8Array) => {
           const idText = encodeBase64Url(directoryId)
           loaded.push(idText)
-          const existing = await store.loadDirectory(idText)
+          const existing = store.loadDirectory(idText)
           if (existing !== undefined) return existing
           const committed = await tree.catalog.loadDirectory(directoryId)
-          await store.begin(idText)
+          const staging = store.begin(idText)
           try {
             const encodedBytes = encodedBytesByDir.get(idText) ?? 64
             for (let pageIndex = 0; pageIndex < committed.pageCount; pageIndex += 1) {
               const rawPage = await tree.catalog.page(committed, pageIndex)
-              await store.stage({ ...rawPage, encodedBytes })
+              staging.stage({ ...rawPage, encodedBytes })
             }
-            await store.commit(committed)
+            staging.commit(committed)
             return committed
           } catch (error) {
-            await store.abort(idText)
+            staging.abort()
             throw error
           }
         },
         page: async (committed: CommittedDirectory, pageIndex: number) => {
-          const stored = await store.loadPage(committed, pageIndex)
+          const stored = store.loadPage(committed, pageIndex)
           if (stored === undefined) throw new Error(`Missing stored page ${pageIndex}`)
           return stored
         },

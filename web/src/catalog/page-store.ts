@@ -37,16 +37,19 @@ export interface CachedDirectoryFailure {
   readonly retryAtMilliseconds: number | null
 }
 
+export interface CatalogDirectoryStaging {
+  stage(page: CatalogPage): void
+  commit(directory: CommittedDirectory): void
+  abort(): void
+}
+
 export interface CatalogPageStore {
-  loadDirectory(directoryIdText: string): Promise<CommittedDirectory | undefined>
-  loadFailure(directoryIdText: string): Promise<CachedDirectoryFailure | undefined>
-  loadPage(directory: CommittedDirectory, pageIndex: number): Promise<CatalogPage | undefined>
-  begin(directoryIdText: string): Promise<void>
-  stage(page: CatalogPage): Promise<void>
-  commit(directory: CommittedDirectory): Promise<void>
-  storeFailure(cached: CachedDirectoryFailure): Promise<void>
-  clearFailure(directoryIdText: string): Promise<void>
-  abort(directoryIdText: string): Promise<void>
+  loadDirectory(directoryIdText: string): CommittedDirectory | undefined
+  loadFailure(directoryIdText: string): CachedDirectoryFailure | undefined
+  loadPage(directory: CommittedDirectory, pageIndex: number): CatalogPage | undefined
+  begin(directoryIdText: string): CatalogDirectoryStaging
+  storeFailure(cached: CachedDirectoryFailure): void
+  clearFailure(directoryIdText: string): void
   close(): void
 }
 
@@ -117,6 +120,7 @@ export class MemoryCatalogPageStore implements CatalogPageStore {
   readonly #nodeOwners = new Map<string, string>()
   readonly #nameOwners = new Map<string, Map<string, string>>()
   readonly #directoryCharges = new Map<string, DirectoryBudgetCharge>()
+  readonly #activeStaging = new Map<string, symbol>()
   #entries = 0
   #metadataBytes = 0
   #committedEntries = 0
@@ -127,44 +131,71 @@ export class MemoryCatalogPageStore implements CatalogPageStore {
     this.#limits = validateMemoryBudgetLimits(limits)
   }
 
-  async loadDirectory(directoryIdText: string): Promise<CommittedDirectory | undefined> {
+  loadDirectory(directoryIdText: string): CommittedDirectory | undefined {
     this.#requireOpen()
     return this.#directories.get(directoryIdText)
   }
 
-  async loadFailure(directoryIdText: string): Promise<CachedDirectoryFailure | undefined> {
+  loadFailure(directoryIdText: string): CachedDirectoryFailure | undefined {
     this.#requireOpen()
     const cached = this.#failures.get(directoryIdText)
     return cached === undefined ? undefined : snapshotCachedFailure(cached)
   }
 
-  async loadPage(
+  loadPage(
     directory: CommittedDirectory,
     pageIndex: number,
-  ): Promise<CatalogPage | undefined> {
+  ): CatalogPage | undefined {
     this.#requireOpen()
     return this.#pages.get(directory.directoryIdText)?.get(directory.generationText)?.get(pageIndex)
   }
 
-  async begin(directoryIdText: string): Promise<void> {
+  begin(directoryIdText: string): CatalogDirectoryStaging {
     this.#requireOpen()
-    this.#abortDirectory(directoryIdText)
+    this.#clearDirectoryPagesAndOwnership(directoryIdText)
+    const token = Symbol('catalog-staging')
+    this.#activeStaging.set(directoryIdText, token)
+    return {
+      stage: (page) => this.#stage(directoryIdText, token, page),
+      commit: (directory) => this.#commit(directoryIdText, token, directory),
+      abort: () => this.#abortStaging(directoryIdText, token),
+    }
   }
 
-  async stage(page: CatalogPage): Promise<void> {
+  storeFailure(cached: CachedDirectoryFailure): void {
     this.#requireOpen()
-    if (this.#directories.has(page.directoryIdText)) {
+    requireCachedFailure(cached)
+    // Never overwrite a committed directory and never clobber a concurrent
+    // loadDirectory staging transaction; callers with staging call staging.abort() explicitly.
+    if (this.#directories.has(cached.failure.directoryIdText)) return
+    this.#failures.set(cached.failure.directoryIdText, snapshotCachedFailure(cached))
+  }
+
+  clearFailure(directoryIdText: string): void {
+    this.#requireOpen()
+    this.#failures.delete(directoryIdText)
+  }
+
+  #stage(directoryIdText: string, token: symbol, page: CatalogPage): void {
+    this.#requireOpen()
+    if (page.directoryIdText !== directoryIdText) {
+      throw new CatalogPageStoreError('local-storage', 'Staged page directory does not match staging transaction')
+    }
+    if (this.#directories.has(directoryIdText)) {
       throw ownershipFailure('Catalog directory is already committed')
+    }
+    if (this.#activeStaging.get(directoryIdText) !== token) {
+      throw new CatalogPageStoreError('local-storage', 'Catalog staging transaction is no longer active')
     }
     const pendingNodes = new Set<string>()
     const pendingNames = new Set<string>()
-    const ownedNames = this.#nameOwners.get(page.directoryIdText)
-    if (this.#pages.get(page.directoryIdText)?.get(page.generationText)?.has(page.pageIndex)) {
+    const ownedNames = this.#nameOwners.get(directoryIdText)
+    if (this.#pages.get(directoryIdText)?.get(page.generationText)?.has(page.pageIndex)) {
       throw ownershipFailure('Catalog page is already staged')
     }
     for (const entry of page.entries) {
       const owner = this.#nodeOwners.get(entry.idText)
-      if (owner !== undefined && owner !== page.directoryIdText) {
+      if (owner !== undefined && owner !== directoryIdText) {
         throw ownershipFailure('Catalog node identity is already owned by another directory')
       }
       if (owner !== undefined || pendingNodes.has(entry.idText)) {
@@ -195,33 +226,41 @@ export class MemoryCatalogPageStore implements CatalogPageStore {
         { storeExhausted },
       )
     }
-    for (const node of pendingNodes) this.#nodeOwners.set(node, page.directoryIdText)
+    for (const node of pendingNodes) this.#nodeOwners.set(node, directoryIdText)
     const names = ownedNames ?? new Map<string, string>()
     for (const name of pendingNames) names.set(name, page.generationText)
-    this.#nameOwners.set(page.directoryIdText, names)
-    const generations = this.#pages.get(page.directoryIdText) ?? new Map()
+    this.#nameOwners.set(directoryIdText, names)
+    const generations = this.#pages.get(directoryIdText) ?? new Map()
     const pages = generations.get(page.generationText) ?? new Map()
     pages.set(page.pageIndex, page)
     generations.set(page.generationText, pages)
-    this.#pages.set(page.directoryIdText, generations)
-    const charge = this.#directoryCharges.get(page.directoryIdText) ?? { entries: 0, metadataBytes: 0 }
+    this.#pages.set(directoryIdText, generations)
+    const charge = this.#directoryCharges.get(directoryIdText) ?? { entries: 0, metadataBytes: 0 }
     charge.entries += entryCharge
     charge.metadataBytes += metadataChargeBytes
-    this.#directoryCharges.set(page.directoryIdText, charge)
+    this.#directoryCharges.set(directoryIdText, charge)
     this.#entries += entryCharge
     this.#metadataBytes += metadataChargeBytes
   }
 
-  async commit(directory: CommittedDirectory): Promise<void> {
+  #commit(directoryIdText: string, token: symbol, directory: CommittedDirectory): void {
     this.#requireOpen()
-    this.#failures.delete(directory.directoryIdText)
+    if (directory.directoryIdText !== directoryIdText) {
+      throw new CatalogPageStoreError('local-storage', 'Committed directory does not match staging transaction')
+    }
+    if (this.#activeStaging.get(directoryIdText) !== token) {
+      throw new CatalogPageStoreError('local-storage', 'Catalog staging transaction is no longer active')
+    }
+    const snapshot = snapshotDirectory(directory)
+    this.#activeStaging.delete(directoryIdText)
+    this.#failures.delete(directoryIdText)
     // Sibling name collision checks only span pages staged for one generation;
     // releasing the transient index avoids retaining duplicate name maps after commit.
-    this.#nameOwners.delete(directory.directoryIdText)
-    const wasCommitted = this.#directories.has(directory.directoryIdText)
-    this.#directories.set(directory.directoryIdText, snapshotDirectory(directory))
+    this.#nameOwners.delete(directoryIdText)
+    const wasCommitted = this.#directories.has(directoryIdText)
+    this.#directories.set(directoryIdText, snapshot)
     if (!wasCommitted) {
-      const charge = this.#directoryCharges.get(directory.directoryIdText)
+      const charge = this.#directoryCharges.get(directoryIdText)
       if (charge !== undefined) {
         this.#committedEntries += charge.entries
         this.#committedMetadataBytes += charge.metadataBytes
@@ -229,26 +268,15 @@ export class MemoryCatalogPageStore implements CatalogPageStore {
     }
   }
 
-  async storeFailure(cached: CachedDirectoryFailure): Promise<void> {
+  #abortStaging(directoryIdText: string, token: symbol): void {
     this.#requireOpen()
-    requireCachedFailure(cached)
-    this.#abortDirectory(cached.failure.directoryIdText)
-    this.#failures.set(cached.failure.directoryIdText, snapshotCachedFailure(cached))
+    if (this.#activeStaging.get(directoryIdText) !== token) return
+    this.#clearDirectoryPagesAndOwnership(directoryIdText)
   }
 
-  async clearFailure(directoryIdText: string): Promise<void> {
-    this.#requireOpen()
-    this.#failures.delete(directoryIdText)
-  }
-
-  async abort(directoryIdText: string): Promise<void> {
-    this.#requireOpen()
-    this.#abortDirectory(directoryIdText)
-  }
-
-  #abortDirectory(directoryIdText: string): void {
+  #clearDirectoryPagesAndOwnership(directoryIdText: string): void {
     const wasCommitted = this.#directories.delete(directoryIdText)
-    this.#failures.delete(directoryIdText)
+    this.#activeStaging.delete(directoryIdText)
     this.#releaseDirectoryPages(directoryIdText)
     this.#nameOwners.delete(directoryIdText)
     const charge = this.#directoryCharges.get(directoryIdText)
@@ -289,6 +317,7 @@ export class MemoryCatalogPageStore implements CatalogPageStore {
     this.#nodeOwners.clear()
     this.#nameOwners.clear()
     this.#directoryCharges.clear()
+    this.#activeStaging.clear()
     this.#entries = 0
     this.#metadataBytes = 0
     this.#committedEntries = 0

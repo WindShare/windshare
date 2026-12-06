@@ -78,7 +78,7 @@ export async function runSignedCatalogOwnershipProbe(
       crossPageNodeRejected,
       crossDirectoryNodeRejected,
       everyCollisionReportedAsProtocol: protocolFailures.length === 3,
-      firstDirectoryCommitSurvived: await store.loadDirectory(
+      firstDirectoryCommitSurvived: store.loadDirectory(
         encodeBase64Url(firstOwnerDirectory),
       ) !== undefined,
     })

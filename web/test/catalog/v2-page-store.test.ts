@@ -63,38 +63,45 @@ describe('v2 catalog page store', () => {
     })).toThrow(/memory footprint/iu)
   })
 
-  it('rejects full Unicode case-fold collisions across page boundaries', async () => {
+  it('rejects full Unicode case-fold collisions across page boundaries', () => {
     const store = new MemoryCatalogPageStore()
-    await store.begin('root')
-    await store.stage(page(0, 'root', [entry(1, 'STRASSE')]))
+    const staging = store.begin('root')
+    staging.stage(page(0, 'root', [entry(1, 'STRASSE')]))
 
-    await expect(store.stage(page(1, 'root', [entry(2, 'Straße')])))
-      .rejects.toMatchObject({
+    expect(() => staging.stage(page(1, 'root', [entry(2, 'Straße')])))
+      .toThrow(expect.objectContaining({
         name: 'CatalogPageStoreError',
         kind: 'authenticated-ownership',
-      })
+      }))
   })
 
-  it('scopes portable names to their owning directory', async () => {
+  it('scopes portable names to their owning directory', () => {
     const store = new MemoryCatalogPageStore()
-    await store.stage(page(0, 'first', [entry(1, 'Straße')]))
-    await expect(store.stage(page(0, 'second', [entry(2, 'STRASSE')])))
-      .resolves.toBeUndefined()
+    store.begin('first').stage(page(0, 'first', [entry(1, 'Straße')]))
+    expect(() => store.begin('second').stage(page(0, 'second', [entry(2, 'STRASSE')])))
+      .not.toThrow()
   })
+})
 
-  it('atomically replaces staged ownership with cached failure authority', async () => {
+describe('v2 catalog page store transactions and budgets', () => {
+  it('keeps failure authority independent of staging begin/abort and clears it on commit or clearFailure', () => {
     const store = new MemoryCatalogPageStore()
-    await store.stage(page(0, 'root', [entry(1, 'first')]))
-    await store.storeFailure({
+    const staging = store.begin('root')
+    staging.stage(page(0, 'root', [entry(1, 'first')]))
+
+    // Recording a failure (e.g. from concurrent browsePage) never wipes an active staging transaction.
+    store.storeFailure({
       failure: directoryFailure('root', true),
       retryAtMilliseconds: 1_000,
     })
-
-    await expect(store.loadFailure('root')).resolves.toMatchObject({
+    expect(store.loadFailure('root')).toMatchObject({
       failure: { directoryIdText: 'root', retryable: true },
       retryAtMilliseconds: 1_000,
     })
-    await expect(store.loadPage({
+
+    // Aborting staging releases staged ownership while leaving cached failure authority intact.
+    staging.abort()
+    expect(store.loadPage({
       directoryIdText: 'root',
       generationText: 'generation',
       directoryId: new Uint8Array(16).fill(1),
@@ -103,125 +110,26 @@ describe('v2 catalog page store', () => {
       entryCount: 1,
       omittedCount: 0n,
       terminalCommitment: new Uint8Array(32),
-    }, 0)).resolves.toBeUndefined()
-    await expect(store.stage(page(0, 'other', [entry(1, 'first')]))).resolves.toBeUndefined()
+    }, 0)).toBeUndefined()
+    expect(() => store.begin('other').stage(page(0, 'other', [entry(1, 'first')]))).not.toThrow()
+    expect(store.loadFailure('root')).toMatchObject({
+      failure: { directoryIdText: 'root', retryable: true },
+    })
 
-    await store.begin('root')
-    await expect(store.loadFailure('root')).resolves.toBeUndefined()
-  })
+    // Starting a new staging transaction does not prematurely clear failure before verification/commit.
+    const retryStaging = store.begin('root')
+    expect(store.loadFailure('root')).toBeDefined()
+    store.clearFailure('root')
+    expect(store.loadFailure('root')).toBeUndefined()
 
-  it('keeps delimiter-bearing directory and generation scopes structurally distinct', async () => {
-    const store = new MemoryCatalogPageStore()
-    const first = { ...page(0, 'a\0b', [entry(1, 'first')]), generationText: 'c' }
-    const second = { ...page(0, 'a', [entry(2, 'second')]), generationText: 'b\0c' }
-    await store.stage(first)
-    await store.stage(second)
-    await store.abort('a')
-
-    await expect(store.loadPage({
-      directoryIdText: 'a\0b',
-      generationText: 'c',
-      directoryId: new Uint8Array(16).fill(1),
-      generation: new Uint8Array(16).fill(2),
-      pageCount: 1,
-      entryCount: 1,
-      omittedCount: 0n,
-      terminalCommitment: new Uint8Array(32),
-    }, 0)).resolves.toMatchObject({ directoryIdText: 'a\0b', generationText: 'c' })
-  })
-
-  it('classifies invalid local cached state separately from authenticated ownership', async () => {
-    const store = new MemoryCatalogPageStore()
-    await expect(store.storeFailure({
+    // Committing a directory clears any failure and prevents subsequent storeFailure from overwriting it.
+    store.storeFailure({
       failure: directoryFailure('root', true),
-      retryAtMilliseconds: null,
-    })).rejects.toMatchObject({
-      name: 'CatalogPageStoreError',
-      kind: 'local-storage',
+      retryAtMilliseconds: 2_000,
     })
-  })
-
-  it('enforces bounded in-memory budgets and reclaims charges on abort and failure', async () => {
-    const first = page(0, 'first', [entry(1, 'alpha')])
-    const singlePageBytes = catalogPageMetadataCharge(first)
-    const store = new MemoryCatalogPageStore({
-      maxEntries: 2,
-      maxMetadataBytes: singlePageBytes * 2,
-    })
-
-    await store.stage(first)
-    await store.stage(page(0, 'second', [entry(2, 'beta')]))
-
-    // Exceeding the entry/byte budget rejects atomically without claiming node or name ownership.
-    await expect(store.stage(page(0, 'third', [entry(3, 'gamma')])))
-      .rejects.toMatchObject({
-        name: 'CatalogPageStoreError',
-        kind: 'resource-limit',
-      })
-
-    await store.abort('second')
-    await expect(store.stage(page(0, 'third', [entry(3, 'gamma')]))).resolves.toBeUndefined()
-
-    await store.storeFailure({
-      failure: directoryFailure('third', false),
-      retryAtMilliseconds: null,
-    })
-    await expect(store.stage(page(0, 'fourth', [entry(4, 'delta')]))).resolves.toBeUndefined()
-
-    expect(() => new MemoryCatalogPageStore({ maxEntries: 0, maxMetadataBytes: singlePageBytes }))
-      .toThrow(CatalogPageStoreError)
-  })
-
-  it('releases node ownership across all staged pages and generations of an aborted directory only', async () => {
-    const store = new MemoryCatalogPageStore()
-    await store.stage(page(0, 'alpha', [entry(1, 'one'), entry(2, 'two')]))
-    await store.stage(page(1, 'alpha', [entry(3, 'three')]))
-    await store.stage({ ...page(0, 'alpha', [entry(4, 'four')]), generationText: 'generation-2' })
-    await store.stage(page(0, 'beta', [entry(5, 'five')]))
-
-    await store.abort('alpha')
-
-    await expect(store.stage(page(0, 'gamma', [
-      entry(1, 'one'),
-      entry(2, 'two'),
-      entry(3, 'three'),
-      entry(4, 'four'),
-    ]))).resolves.toBeUndefined()
-
-    await expect(store.stage(page(1, 'gamma', [entry(5, 'five')])))
-      .rejects.toMatchObject({
-        name: 'CatalogPageStoreError',
-        kind: 'authenticated-ownership',
-      })
-  })
-
-  it('avoids share-wide map scans when beginning new directories or aborting an existing one', async () => {
-    const store = new MemoryCatalogPageStore()
-    const directoryCount = 200
-    const entriesPerDirectory = 4
-    let nextNodeId = 1
-    for (let dirIndex = 0; dirIndex < directoryCount; dirIndex += 1) {
-      const directoryId = `dir-${dirIndex}`
-      const entries = Array.from({ length: entriesPerDirectory }, (_, itemIndex) =>
-        entry(nextNodeId++, `file-${itemIndex}`),
-      )
-      await store.begin(directoryId)
-      await store.stage(page(0, directoryId, entries))
-    }
-
-    const beginFreshVisits = await countMapIterations(() => store.begin('brand-new-dir'))
-    expect(beginFreshVisits).toBe(0)
-
-    const abortExistingVisits = await countMapIterations(() => store.abort('dir-0'))
-    expect(abortExistingVisits).toBeLessThanOrEqual(4)
-  })
-
-  it('rejects staging into an already-committed directory until reset via begin', async () => {
-    const store = new MemoryCatalogPageStore()
-    await store.begin('committed-dir')
-    await store.stage(page(0, 'committed-dir', [entry(1, 'alpha')]))
-    await store.commit({
-      directoryIdText: 'committed-dir',
+    retryStaging.stage(page(0, 'root', [entry(2, 'second')]))
+    retryStaging.commit({
+      directoryIdText: 'root',
       generationText: 'generation',
       directoryId: new Uint8Array(16).fill(1),
       generation: new Uint8Array(16).fill(2),
@@ -230,33 +138,180 @@ describe('v2 catalog page store', () => {
       omittedCount: 0n,
       terminalCommitment: new Uint8Array(32),
     })
-
-    await expect(store.stage(page(1, 'committed-dir', [entry(2, 'beta')])))
-      .rejects.toMatchObject({
-        name: 'CatalogPageStoreError',
-        kind: 'authenticated-ownership',
-      })
-
-    await store.begin('committed-dir')
-    await expect(store.stage(page(0, 'committed-dir', [entry(2, 'beta')]))).resolves.toBeUndefined()
+    expect(store.loadFailure('root')).toBeUndefined()
+    store.storeFailure({
+      failure: directoryFailure('root', true),
+      retryAtMilliseconds: 3_000,
+    })
+    expect(store.loadFailure('root')).toBeUndefined()
   })
 
-  it('supports wide directories and cumulative multi-directory browsing within default share budgets', async () => {
+  it('keeps delimiter-bearing directory and generation scopes structurally distinct', () => {
+    const store = new MemoryCatalogPageStore()
+    const first = { ...page(0, 'a\0b', [entry(1, 'first')]), generationText: 'c' }
+    const second = { ...page(0, 'a', [entry(2, 'second')]), generationText: 'b\0c' }
+    store.begin('a\0b').stage(first)
+    const secondStaging = store.begin('a')
+    secondStaging.stage(second)
+    secondStaging.abort()
+
+    expect(store.loadPage({
+      directoryIdText: 'a\0b',
+      generationText: 'c',
+      directoryId: new Uint8Array(16).fill(1),
+      generation: new Uint8Array(16).fill(2),
+      pageCount: 1,
+      entryCount: 1,
+      omittedCount: 0n,
+      terminalCommitment: new Uint8Array(32),
+    }, 0)).toMatchObject({ directoryIdText: 'a\0b', generationText: 'c' })
+  })
+
+  it('classifies invalid local cached state separately from authenticated ownership', () => {
+    const store = new MemoryCatalogPageStore()
+    expect(() => store.storeFailure({
+      failure: directoryFailure('root', true),
+      retryAtMilliseconds: null,
+    })).toThrow(expect.objectContaining({
+      name: 'CatalogPageStoreError',
+      kind: 'local-storage',
+    }))
+  })
+
+  it('enforces bounded in-memory budgets and reclaims charges on abort', () => {
+    const first = page(0, 'first', [entry(1, 'alpha')])
+    const singlePageBytes = catalogPageMetadataCharge(first)
+    const store = new MemoryCatalogPageStore({
+      maxEntries: 2,
+      maxMetadataBytes: singlePageBytes * 2,
+    })
+
+    store.begin('first').stage(first)
+    const secondStaging = store.begin('second')
+    secondStaging.stage(page(0, 'second', [entry(2, 'beta')]))
+
+    // Exceeding the entry/byte budget rejects atomically without claiming node or name ownership.
+    expect(() => store.begin('third').stage(page(0, 'third', [entry(3, 'gamma')])))
+      .toThrow(expect.objectContaining({
+        name: 'CatalogPageStoreError',
+        kind: 'resource-limit',
+      }))
+
+    secondStaging.abort()
+    const thirdStaging = store.begin('third')
+    expect(() => thirdStaging.stage(page(0, 'third', [entry(3, 'gamma')]))).not.toThrow()
+
+    thirdStaging.abort()
+    store.storeFailure({
+      failure: directoryFailure('third', false),
+      retryAtMilliseconds: null,
+    })
+    expect(() => store.begin('fourth').stage(page(0, 'fourth', [entry(4, 'delta')]))).not.toThrow()
+
+    expect(() => new MemoryCatalogPageStore({ maxEntries: 0, maxMetadataBytes: singlePageBytes }))
+      .toThrow(CatalogPageStoreError)
+  })
+
+  it('releases node ownership across all staged pages and generations of an aborted directory only', () => {
+    const store = new MemoryCatalogPageStore()
+    const alphaStaging = store.begin('alpha')
+    alphaStaging.stage(page(0, 'alpha', [entry(1, 'one'), entry(2, 'two')]))
+    alphaStaging.stage(page(1, 'alpha', [entry(3, 'three')]))
+    alphaStaging.stage({ ...page(0, 'alpha', [entry(4, 'four')]), generationText: 'generation-2' })
+    store.begin('beta').stage(page(0, 'beta', [entry(5, 'five')]))
+
+    alphaStaging.abort()
+
+    const gammaStaging = store.begin('gamma')
+    expect(() => gammaStaging.stage(page(0, 'gamma', [
+      entry(1, 'one'),
+      entry(2, 'two'),
+      entry(3, 'three'),
+      entry(4, 'four'),
+    ]))).not.toThrow()
+
+    expect(() => gammaStaging.stage(page(1, 'gamma', [entry(5, 'five')])))
+      .toThrow(expect.objectContaining({
+        name: 'CatalogPageStoreError',
+        kind: 'authenticated-ownership',
+      }))
+  })
+
+  it('avoids share-wide map scans when beginning new directories or aborting an existing one', () => {
+    const store = new MemoryCatalogPageStore()
+    const directoryCount = 200
+    const entriesPerDirectory = 4
+    let nextNodeId = 1
+    let firstStaging!: ReturnType<MemoryCatalogPageStore['begin']>
+    for (let dirIndex = 0; dirIndex < directoryCount; dirIndex += 1) {
+      const directoryId = `dir-${dirIndex}`
+      const entries = Array.from({ length: entriesPerDirectory }, (_, itemIndex) =>
+        entry(nextNodeId++, `file-${itemIndex}`),
+      )
+      const staging = store.begin(directoryId)
+      staging.stage(page(0, directoryId, entries))
+      if (dirIndex === 0) firstStaging = staging
+    }
+
+    const beginFreshVisits = countMapIterations(() => {
+      store.begin('brand-new-dir')
+    })
+    expect(beginFreshVisits).toBe(0)
+
+    const abortExistingVisits = countMapIterations(() => {
+      firstStaging.abort()
+    })
+    expect(abortExistingVisits).toBeLessThanOrEqual(4)
+  })
+
+  it('scopes staging transactions so stale aborts never clobber a newer transaction or committed directory', () => {
+    const store = new MemoryCatalogPageStore()
+    const first = store.begin('dir')
+    first.stage(page(0, 'dir', [entry(1, 'alpha')]))
+
+    // A replacement transaction supersedes `first` immediately; `first.abort()` becomes a no-op.
+    const second = store.begin('dir')
+    second.stage(page(0, 'dir', [entry(2, 'beta')]))
+    first.abort()
+    expect(() => first.stage(page(1, 'dir', [entry(3, 'gamma')]))).toThrow(CatalogPageStoreError)
+
+    const committed = {
+      directoryIdText: 'dir',
+      generationText: 'generation',
+      directoryId: new Uint8Array(16).fill(1),
+      generation: new Uint8Array(16).fill(2),
+      pageCount: 1,
+      entryCount: 1,
+      omittedCount: 0n,
+      terminalCommitment: new Uint8Array(32),
+    }
+    second.commit(committed)
+    // Aborting after commit is also a no-op and never revokes the committed directory.
+    second.abort()
+    expect(store.loadDirectory('dir')).toEqual(committed)
+    expect(store.loadPage(committed, 0)?.entries[0]?.name).toBe('beta')
+
+    // Re-beginning explicitly resets the directory for fresh staging.
+    const third = store.begin('dir')
+    expect(() => third.stage(page(0, 'dir', [entry(4, 'delta')]))).not.toThrow()
+  })
+
+  it('supports wide directories and cumulative multi-directory browsing within default share budgets', () => {
     const wideStore = new MemoryCatalogPageStore()
     const widePages = 100
     let nextWideId = 1
-    await wideStore.begin('wide-dir')
+    const wideStaging = wideStore.begin('wide-dir')
     for (let pageIndex = 0; pageIndex < widePages; pageIndex += 1) {
       const entries = Array.from({ length: CATALOG_PAGE_ENTRIES }, (_, slot) =>
         entry(nextWideId++, `file-${pageIndex}-${slot}`),
       )
-      await wideStore.stage({
+      wideStaging.stage({
         ...page(pageIndex, 'wide-dir', entries),
         terminal: pageIndex === widePages - 1,
         encodedBytes: 16_384,
       })
     }
-    await wideStore.commit({
+    wideStaging.commit({
       directoryIdText: 'wide-dir',
       generationText: 'generation',
       directoryId: new Uint8Array(16).fill(1),
@@ -266,7 +321,7 @@ describe('v2 catalog page store', () => {
       omittedCount: 0n,
       terminalCommitment: new Uint8Array(32),
     })
-    const loadedWide = await wideStore.loadDirectory('wide-dir')
+    const loadedWide = wideStore.loadDirectory('wide-dir')
     expect(loadedWide?.entryCount).toBe(25_600)
 
     // With the calibrated 2 KiB in-memory per-page base, 20,000 small directories
@@ -282,13 +337,13 @@ describe('v2 catalog page store', () => {
       const entries = Array.from({ length: entriesPerSmallDir }, (_, slot) =>
         entry(nextNestedId++, `item-${slot}`),
       )
-      await nestedStore.stage({
+      nestedStore.begin(dirId).stage({
         ...page(0, dirId, entries),
         terminal: true,
         encodedBytes: encodedSmallPageBytes,
       })
     }
-    expect(await nestedStore.loadPage({
+    expect(nestedStore.loadPage({
       directoryIdText: 'small-19999',
       generationText: 'generation',
       directoryId: new Uint8Array(16).fill(1),
@@ -300,32 +355,32 @@ describe('v2 catalog page store', () => {
     }, 0)).toBeDefined()
   })
 
-  it('distinguishes oversized single-directory staging from a saturated committed store', async () => {
+  it('distinguishes oversized single-directory staging from a saturated committed store', () => {
     const oversizedStore = new MemoryCatalogPageStore({
       maxEntries: 10,
       maxMetadataBytes: 10_000,
     })
-    await oversizedStore.begin('oversized')
-    await oversizedStore.stage(page(0, 'oversized', [entry(1, 'a')]))
-    await expect(oversizedStore.stage(page(1, 'oversized', [entry(2, 'b')])))
-      .rejects.toMatchObject({
+    const oversized = oversizedStore.begin('oversized')
+    oversized.stage(page(0, 'oversized', [entry(1, 'a')]))
+    expect(() => oversized.stage(page(1, 'oversized', [entry(2, 'b')])))
+      .toThrow(expect.objectContaining({
         name: 'CatalogPageStoreError',
         kind: 'resource-limit',
         storeExhausted: false,
-      })
+      }))
 
     // Uncommitted staging by another directory must not mark the store saturated.
-    await oversizedStore.begin('sibling')
-    await expect(oversizedStore.stage(page(0, 'sibling', [entry(3, 'c')])))
-      .rejects.toMatchObject({
+    const sibling = oversizedStore.begin('sibling')
+    expect(() => sibling.stage(page(0, 'sibling', [entry(3, 'c')])))
+      .toThrow(expect.objectContaining({
         name: 'CatalogPageStoreError',
         kind: 'resource-limit',
         storeExhausted: false,
-      })
+      }))
 
-    await oversizedStore.abort('oversized')
-    await oversizedStore.stage(page(0, 'sibling', [entry(3, 'c')]))
-    await oversizedStore.commit({
+    oversized.abort()
+    sibling.stage(page(0, 'sibling', [entry(3, 'c')]))
+    sibling.commit({
       directoryIdText: 'sibling',
       generationText: 'generation',
       directoryId: new Uint8Array(16).fill(3),
@@ -341,9 +396,9 @@ describe('v2 catalog page store', () => {
       maxEntries: 10,
       maxMetadataBytes: 8_000,
     })
-    await byteSaturatedStore.begin('filled')
-    await byteSaturatedStore.stage(page(0, 'filled', [entry(10, 'only')]))
-    await byteSaturatedStore.commit({
+    const filled = byteSaturatedStore.begin('filled')
+    filled.stage(page(0, 'filled', [entry(10, 'only')]))
+    filled.commit({
       directoryIdText: 'filled',
       generationText: 'generation',
       directoryId: new Uint8Array(16).fill(5),
@@ -353,22 +408,22 @@ describe('v2 catalog page store', () => {
       omittedCount: 0n,
       terminalCommitment: new Uint8Array(32),
     })
-    await byteSaturatedStore.begin('blocked')
-    await expect(byteSaturatedStore.stage({ ...page(0, 'blocked', []), encodedBytes: 1 }))
-      .rejects.toMatchObject({
+    const blocked = byteSaturatedStore.begin('blocked')
+    expect(() => blocked.stage({ ...page(0, 'blocked', []), encodedBytes: 1 }))
+      .toThrow(expect.objectContaining({
         name: 'CatalogPageStoreError',
         kind: 'resource-limit',
         storeExhausted: true,
-      })
+      }))
 
-    // Reaching committed maxEntries also marks the store saturated until reset via abort().
+    // Reaching committed maxEntries also marks the store saturated until reset via begin/abort.
     const entrySaturatedStore = new MemoryCatalogPageStore({
       maxEntries: 2,
       maxMetadataBytes: 64_000,
     })
-    await entrySaturatedStore.begin('full-entries')
-    await entrySaturatedStore.stage(page(0, 'full-entries', [entry(20, 'one'), entry(21, 'two')]))
-    await entrySaturatedStore.commit({
+    const fullEntries = entrySaturatedStore.begin('full-entries')
+    fullEntries.stage(page(0, 'full-entries', [entry(20, 'one'), entry(21, 'two')]))
+    fullEntries.commit({
       directoryIdText: 'full-entries',
       generationText: 'generation',
       directoryId: new Uint8Array(16).fill(7),
@@ -378,28 +433,28 @@ describe('v2 catalog page store', () => {
       omittedCount: 0n,
       terminalCommitment: new Uint8Array(32),
     })
-    await entrySaturatedStore.begin('next-dir')
-    await expect(entrySaturatedStore.stage(page(0, 'next-dir', [entry(22, 'three')])))
-      .rejects.toMatchObject({
+    const nextDir = entrySaturatedStore.begin('next-dir')
+    expect(() => nextDir.stage(page(0, 'next-dir', [entry(22, 'three')])))
+      .toThrow(expect.objectContaining({
         name: 'CatalogPageStoreError',
         kind: 'resource-limit',
         storeExhausted: true,
-      })
-    await entrySaturatedStore.abort('full-entries')
-    await expect(entrySaturatedStore.stage(page(0, 'next-dir', [entry(22, 'three'), entry(23, 'four'), entry(24, 'five')])))
-      .rejects.toMatchObject({
+      }))
+    entrySaturatedStore.begin('full-entries').abort()
+    expect(() => nextDir.stage(page(0, 'next-dir', [entry(22, 'three'), entry(23, 'four'), entry(24, 'five')])))
+      .toThrow(expect.objectContaining({
         name: 'CatalogPageStoreError',
         kind: 'resource-limit',
         storeExhausted: false,
-      })
+      }))
   })
 })
 
 describe('v2 catalog page store lifecycle', () => {
-  it('clears all backing maps on close and rejects subsequent operations', async () => {
+  it('clears all backing maps on close and rejects subsequent operations', () => {
     const store = new MemoryCatalogPageStore()
-    await store.begin('committed')
-    await store.stage(page(0, 'committed', [entry(1, 'alpha')]))
+    const committedStaging = store.begin('committed')
+    committedStaging.stage(page(0, 'committed', [entry(1, 'alpha')]))
     const committed = {
       directoryIdText: 'committed',
       generationText: 'generation',
@@ -410,34 +465,35 @@ describe('v2 catalog page store lifecycle', () => {
       omittedCount: 0n,
       terminalCommitment: new Uint8Array(32),
     }
-    await store.commit(committed)
+    committedStaging.commit(committed)
 
-    await store.begin('staged')
-    await store.stage(page(0, 'staged', [entry(2, 'beta')]))
+    const openStaging = store.begin('staged')
+    openStaging.stage(page(0, 'staged', [entry(2, 'beta')]))
 
-    await store.storeFailure({
+    store.storeFailure({
       failure: directoryFailure('failed', false),
       retryAtMilliseconds: null,
     })
 
-    expect(countClearedPopulatedMaps(() => store.close())).toBe(6)
+    expect(countClearedPopulatedMaps(() => store.close())).toBe(7)
     expect(countClearedPopulatedMaps(() => store.close())).toBe(0)
 
-    const closedError = {
+    const closedError = expect.objectContaining({
       name: 'CatalogPageStoreError',
       kind: 'local-storage',
-    }
-    await expect(store.loadDirectory('committed')).rejects.toMatchObject(closedError)
-    await expect(store.loadFailure('failed')).rejects.toMatchObject(closedError)
-    await expect(store.loadPage(committed, 0)).rejects.toMatchObject(closedError)
-    await expect(store.begin('next')).rejects.toMatchObject(closedError)
-    await expect(store.stage(page(0, 'next', [entry(3, 'gamma')]))).rejects.toMatchObject(closedError)
-    await expect(store.commit(committed)).rejects.toMatchObject(closedError)
-    await expect(store.storeFailure({
+    })
+    expect(() => store.loadDirectory('committed')).toThrow(closedError)
+    expect(() => store.loadFailure('failed')).toThrow(closedError)
+    expect(() => store.loadPage(committed, 0)).toThrow(closedError)
+    expect(() => store.begin('next')).toThrow(closedError)
+    expect(() => openStaging.stage(page(0, 'staged', [entry(3, 'gamma')]))).toThrow(closedError)
+    expect(() => openStaging.commit(committed)).toThrow(closedError)
+    expect(() => openStaging.abort()).toThrow(closedError)
+    expect(() => store.storeFailure({
       failure: directoryFailure('next', false),
       retryAtMilliseconds: null,
-    })).rejects.toMatchObject(closedError)
-    await expect(store.abort('committed')).rejects.toMatchObject(closedError)
+    })).toThrow(closedError)
+    expect(() => store.clearFailure('failed')).toThrow(closedError)
   })
 })
 
@@ -456,7 +512,7 @@ function countClearedPopulatedMaps(operation: () => void): number {
   return cleared
 }
 
-async function countMapIterations(operation: () => Promise<void>): Promise<number> {
+function countMapIterations(operation: () => void): number {
   let visited = 0
   const originalIterator = Map.prototype[Symbol.iterator]
   const originalEntries = Map.prototype.entries
@@ -490,7 +546,7 @@ async function countMapIterations(operation: () => Promise<void>): Promise<numbe
     })
   }
   try {
-    await operation()
+    operation()
   } finally {
     Map.prototype[Symbol.iterator] = originalIterator
     Map.prototype.entries = originalEntries

@@ -10,7 +10,11 @@ import {
   type CatalogScanProgressListener,
 } from './errors'
 import { runBoundedPagePipeline } from './page-pipeline'
-import type { CatalogPageStore, CommittedDirectory } from './page-store'
+import type {
+  CatalogDirectoryStaging,
+  CatalogPageStore,
+  CommittedDirectory,
+} from './page-store'
 import {
   CatalogPageValidationError,
   DirectoryPageChainValidator,
@@ -36,19 +40,18 @@ export {
   type CatalogScanProgressListener,
 } from './errors'
 export { MAXIMUM_CATALOG_SPOOL_BYTES, MAXIMUM_DIRECTORY_PAGES } from './page-validator'
-export { MAXIMUM_CONCURRENT_DIRECTORY_LOADS, withCatalogLoadLock } from './runtime'
+export { MAXIMUM_CONCURRENT_DIRECTORY_LOADS } from './runtime'
 
 export interface CatalogClientOptions {
   readonly descriptor: ShareDescriptor
   readonly operations: CatalogOperationClient
   readonly store: CatalogPageStore
-  readonly storageIdentity?: string
   readonly now?: () => number
   /**
-   * Bounds concurrent directory loads (`loadDirectory` and primary `browsePage`)
-   * and sets the page-pipeline window budget (`speculativeLimit = limit - 1`
-   * when `limit > 2`). Primary page fetches (page 0, primary browse pages, and
-   * actively awaited pipeline head pages) bypass speculative throttling for
+   * Bounds concurrent primary directory operations (`loadDirectory` and
+   * on-demand `browsePage`, queuing fairly when full) and sets the
+   * page-pipeline window budget (`speculativeLimit = limit - 1` when
+   * `limit > 2`). Primary page fetches bypass speculative throttling for
    * liveness and single-RTT interactivity, while speculative lookahead pauses.
    */
   readonly maximumConcurrentLoads?: number
@@ -82,11 +85,11 @@ export class CatalogClient {
       descriptor: options.descriptor,
       operations: options.operations,
       store: options.store,
-      ...(options.storageIdentity === undefined ? {} : { storageIdentity: options.storageIdentity }),
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.maximumConcurrentLoads === undefined ? {} : { maximumConcurrentLoads: options.maximumConcurrentLoads }),
+      ...(options.browseCacheLimits === undefined ? {} : { browseCacheLimits: options.browseCacheLimits }),
     })
-    this.#browse = new CatalogBrowseCoordinator(this.#runtime, options.browseCacheLimits)
+    this.#browse = new CatalogBrowseCoordinator(this.#runtime)
   }
 
   async loadDirectory(
@@ -96,38 +99,31 @@ export class CatalogClient {
     this.#runtime.requireOpen()
     options.signal?.throwIfAborted()
     const directoryIdText = identityText(directoryId, 'directory ID')
-    const committed = await this.#runtime.store.loadDirectory(directoryIdText)
-    this.#runtime.requireOpen()
-    options.signal?.throwIfAborted()
+    const committed = this.#runtime.store.loadDirectory(directoryIdText)
     if (committed !== undefined) {
-      this.#browse.deleteDirectory(directoryIdText)
+      this.#runtime.invalidateDirectory(directoryIdText)
       return committed
     }
     const explicitRetry = options.explicitRetry ?? false
-    const cachedFailure = await this.#runtime.store.loadFailure(directoryIdText)
-    this.#runtime.requireOpen()
-    options.signal?.throwIfAborted()
-    if (cachedFailure !== undefined) this.#runtime.admitRetry(cachedFailure, explicitRetry)
+    this.#runtime.checkCachedFailure(directoryIdText, explicitRetry)
 
     let call = this.#inflight.get(directoryIdText)
     if (call !== undefined && call.controller.signal.aborted) {
       call = undefined
     }
     if (call === undefined) {
-      const releaseBudget = this.#runtime.claimPrimaryBudget()
       const controller = new AbortController()
       const created: DirectoryLoadCall = {
         controller,
         promise: Promise.resolve() as unknown as Promise<CommittedDirectory>,
         waiters: 0,
       }
-      const promise = this.#loadExclusive(
+      const promise = this.#loadRemote(
         directoryId.slice(),
         directoryIdText,
         explicitRetry,
         controller.signal,
       ).finally(() => {
-        releaseBudget()
         if (this.#inflight.get(directoryIdText) === created) {
           this.#inflight.delete(directoryIdText)
         }
@@ -166,19 +162,22 @@ export class CatalogClient {
     return this.#browse.browsePage(directoryId.slice(), directoryIdText, pageIndex, options)
   }
 
-  /** Synchronously checks the in-memory browse cache without I/O or LRU mutation. */
-  peekCachedBrowsePage(directoryId: Uint8Array, pageIndex: number): CatalogPage | undefined {
+  /**
+   * Synchronously checks both committed transfer storage and the browse LRU
+   * without I/O or LRU mutation so UI navigation avoids loading flashes.
+   */
+  peekCachedPage(directoryId: Uint8Array, pageIndex: number): CatalogPage | undefined {
     if (this.#runtime.closed) return undefined
     const directoryIdText = identityText(directoryId, 'directory ID')
     requireNonNegativePageIndex(pageIndex)
-    return this.#browse.peekCachedPage(directoryIdText, pageIndex)
+    return this.#runtime.peekCachedPage(directoryIdText, pageIndex)
   }
 
-  /** Returns verified pages currently held in the browse cache for this directory. */
+  /** Returns verified pages currently held in the browse LRU for this directory. */
   cachedBrowsePages(directoryId: Uint8Array): readonly CatalogPage[] {
     if (this.#runtime.closed) return Object.freeze([])
     const directoryIdText = identityText(directoryId, 'directory ID')
-    return this.#browse.cachedPages(directoryIdText)
+    return this.#runtime.browseCache.cachedPages(directoryIdText)
   }
 
   prefetchPage(
@@ -199,7 +198,7 @@ export class CatalogClient {
     this.#runtime.requireOpen()
     signal?.throwIfAborted()
     for (let pageIndex = 0; pageIndex < directory.pageCount; pageIndex += 1) {
-      yield await this.#runtime.loadCommittedPage(directory, pageIndex, signal)
+      yield this.#runtime.loadCommittedPage(directory, pageIndex, signal)
     }
   }
 
@@ -207,7 +206,7 @@ export class CatalogClient {
     return this.#runtime.subscribeScanProgress(listener)
   }
 
-  page(
+  async page(
     directory: CommittedDirectory,
     pageIndex: number,
     signal?: AbortSignal,
@@ -244,55 +243,50 @@ export class CatalogClient {
     this.#runtime.finishClose(pending)
   }
 
-  async #loadExclusive(
-    directoryId: Uint8Array<ArrayBuffer>,
-    directoryIdText: string,
-    explicitRetry: boolean,
-    signal: AbortSignal,
-  ): Promise<CommittedDirectory> {
-    return this.#runtime.withDirectoryStoreLock(directoryIdText, signal, async () => {
-      this.#runtime.requireOpen()
-      signal.throwIfAborted()
-      // Another receiver may have committed while this tab waited for the
-      // capability-scoped directory lock.
-      const committed = await this.#runtime.store.loadDirectory(directoryIdText)
-      signal.throwIfAborted()
-      if (committed !== undefined) {
-        this.#browse.deleteDirectory(directoryIdText)
-        return committed
-      }
-      const cachedFailure = await this.#runtime.store.loadFailure(directoryIdText)
-      signal.throwIfAborted()
-      if (cachedFailure !== undefined) this.#runtime.admitRetry(cachedFailure, explicitRetry)
-      return this.#loadRemote(directoryId, directoryIdText, explicitRetry, signal)
-    })
-  }
-
   async #loadRemote(
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
     explicitRetry: boolean,
     signal: AbortSignal,
   ): Promise<CommittedDirectory> {
-    await this.#runtime.store.begin(directoryIdText)
-    signal.throwIfAborted()
+    const releaseBudget = await this.#runtime.acquirePrimaryBudget('load', signal)
     try {
+      this.#runtime.requireOpen()
+      signal.throwIfAborted()
+      const committed = this.#runtime.store.loadDirectory(directoryIdText)
+      if (committed !== undefined) {
+        this.#runtime.invalidateDirectory(directoryIdText)
+        return committed
+      }
+      this.#runtime.checkCachedFailure(directoryIdText, explicitRetry)
+      const staging = this.#runtime.store.begin(directoryIdText)
       try {
-        return await this.#stageAndCommitDirectory(directoryId, directoryIdText, explicitRetry, signal)
-      } catch (error) {
-        if (error instanceof CatalogProtocolViolation) {
-          this.#browse.deleteDirectory(directoryIdText)
-          return await this.#runtime.failProtocol(error.reason)
+        try {
+          return await this.#stageAndCommitDirectory(
+            staging,
+            directoryId,
+            directoryIdText,
+            explicitRetry,
+            signal,
+          )
+        } catch (error) {
+          if (error instanceof CatalogProtocolViolation) {
+            this.#runtime.invalidateDirectory(directoryIdText)
+            return await this.#runtime.failProtocol(error.reason)
+          }
+          throw error
         }
+      } catch (error) {
+        this.#cleanupFailedLoad(staging, directoryIdText, error)
         throw error
       }
-    } catch (error) {
-      await this.#cleanupFailedLoad(directoryIdText, error)
-      throw error
+    } finally {
+      releaseBudget()
     }
   }
 
   async #stageAndCommitDirectory(
+    staging: CatalogDirectoryStaging,
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
     explicitRetry: boolean,
@@ -303,10 +297,10 @@ export class CatalogClient {
       checkPageUniqueness: false,
     })
     let terminalPage: CatalogPage | undefined
-    const acceptPage = async (page: CatalogPage): Promise<void> => {
+    const acceptPage = (page: CatalogPage): void => {
       signal.throwIfAborted()
       this.#acceptWithValidator(validator, page)
-      await this.#runtime.stageAuthenticatedPage(page, signal)
+      this.#runtime.stageAuthenticatedPage(staging, page, signal)
       terminalPage = page
     }
 
@@ -334,7 +328,7 @@ export class CatalogClient {
               new CatalogClientError('Unexpected directory failure on continuation page'),
             )
           }
-          await acceptPage(opened.page)
+          acceptPage(opened.page)
         },
       })
     }
@@ -354,12 +348,7 @@ export class CatalogClient {
       terminalCommitment: terminalPage.objectCommitment.slice(),
     })
     signal.throwIfAborted()
-    await this.#runtime.store.commit(committed)
-    // Store now owns every page for this generation; release duplicate browse copies.
-    this.#browse.deleteDirectory(directoryIdText)
-    // Commit publishes the directory to every receiver sharing this store.
-    // A late cancellation may stop this caller, but must not revoke pages
-    // another receiver can already have observed through the committed handle.
+    this.#runtime.commitDirectory(staging, committed)
     return committed
   }
 
@@ -368,33 +357,33 @@ export class CatalogClient {
     directoryIdText: string,
     explicitRetry: boolean,
     signal: AbortSignal,
-    acceptPage: (page: CatalogPage) => Promise<void>,
+    acceptPage: (page: CatalogPage) => void,
   ): Promise<{ readonly firstPage: CatalogPage; readonly nextPageIndex: number }> {
-    const cachedPrefix = explicitRetry ? undefined : this.#browse.contiguousPrefix(directoryIdText)
+    const cachedPrefix = explicitRetry ? undefined : this.#runtime.browseCache.contiguousPrefix(directoryIdText)
     if (cachedPrefix !== undefined && cachedPrefix.length > 0) {
       for (const cachedPage of cachedPrefix) {
-        await acceptPage(cachedPage)
+        acceptPage(cachedPage)
       }
+      this.#runtime.clearSupersededFailure(directoryIdText)
       return { firstPage: cachedPrefix[0]!, nextPageIndex: cachedPrefix.length }
     }
     const firstPage = await this.#fetchFirstPageForLoad(directoryId, signal)
-    await acceptPage(firstPage)
+    acceptPage(firstPage)
+    // Clear any superseded retryable failure only after an authenticated page 0
+    // passes validation and staging, matching browsePage's post-validation semantics.
+    this.#runtime.clearSupersededFailure(directoryIdText)
     return { firstPage, nextPageIndex: 1 }
   }
 
-  async #cleanupFailedLoad(directoryIdText: string, error: unknown): Promise<void> {
+  #cleanupFailedLoad(
+    staging: CatalogDirectoryStaging,
+    directoryIdText: string,
+    error: unknown,
+  ): void {
+    staging.abort()
     if (error instanceof DirectoryFailureError) {
-      await this.#runtime.persistLoadFailure(
-        directoryIdText,
-        error.failure,
-        error,
-        () => this.#browse.deleteDirectory(directoryIdText),
-      )
-      return
+      this.#runtime.recordDirectoryFailure(directoryIdText, error.failure, () => true)
     }
-    await this.#runtime.store.abort(directoryIdText).catch((cleanupError: unknown) => {
-      throw new AggregateError([error, cleanupError], 'Catalog failure and staging cleanup failed', { cause: error })
-    })
   }
 
   async #fetchFirstPageForLoad(

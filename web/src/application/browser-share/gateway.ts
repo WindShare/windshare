@@ -169,7 +169,7 @@ export class JoinedBrowserShare {
     directory: BrowseDirectory,
     pageIndex: number,
   ): BrowsePage | undefined {
-    const page = this.#catalog.peekCachedBrowsePage(directory.id, pageIndex)
+    const page = this.#catalog.peekCachedPage(directory.id, pageIndex)
     if (page === undefined) return undefined
     return Object.freeze({
       directory,
@@ -402,7 +402,6 @@ export class BrowserReceiverGateway {
         descriptor,
         operations: supervisor.catalogOperations,
         store,
-        storageIdentity: recoveryIdentity,
       })
       signal?.throwIfAborted()
       return new JoinedBrowserShare({

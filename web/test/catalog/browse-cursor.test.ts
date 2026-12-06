@@ -111,9 +111,9 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
       expect(page0.pageIndex).toBe(0)
       expect(page0.pageCount).toBe(4)
       expect(page0.omittedCount).toBe(3n)
-      expect(client.peekCachedBrowsePage(dirId, 0)?.pageIndex).toBe(0)
+      expect(client.peekCachedPage(dirId, 0)?.pageIndex).toBe(0)
       expect(client.cachedBrowsePages(dirId).map(page => page.pageIndex)).toEqual([0])
-      await expect(store.loadDirectory(dirIdText)).resolves.toBeUndefined()
+      expect(store.loadDirectory(dirIdText)).toBeUndefined()
 
       // Cached page 0 returns without another RPC.
       const page0Again = await client.browsePage(dirId, 0)
@@ -270,55 +270,43 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
     }
   })
 
-  it('rewinds cleanly instead of looping forever if a cached page is evicted mid-advance', async () => {
+  it('advances and rewinds cleanly instead of looping forever if a cached page is evicted mid-advance', async () => {
     const fixture = createSignedCatalogFixture()
     const dirA = signedCatalogIdentity(0x3d)
     const dirB = signedCatalogIdentity(0x3e)
     const pagesA = await buildPages(fixture, dirA, signedCatalogIdentity(0x4d), 3, { entrySeedBase: 0x10 })
     const pagesB = await buildPages(fixture, dirB, signedCatalogIdentity(0x4e), 1, { entrySeedBase: 0x50 })
 
-    const innerStore = new MemoryCatalogPageStore()
-    let evictOnLoad = false
+    let evictOnPage1 = false
     const clientRef: { current?: CatalogClient } = {}
-    const store: CatalogPageStore = {
-      loadDirectory: async (directoryIdText) => {
-        if (evictOnLoad && directoryIdText === encodeBase64Url(dirA)) {
-          evictOnLoad = false
-          // Concurrently fill the 1-dir cache with dirB to evict dirA's cached pages.
-          await clientRef.current!.browsePage(dirB, 0)
-        }
-        return innerStore.loadDirectory(directoryIdText)
-      },
-      loadFailure: (id) => innerStore.loadFailure(id),
-      loadPage: (dir, index) => innerStore.loadPage(dir, index),
-      begin: (id) => innerStore.begin(id),
-      stage: (page) => innerStore.stage(page),
-      commit: (dir) => innerStore.commit(dir),
-      storeFailure: (cached) => innerStore.storeFailure(cached),
-      clearFailure: (id) => innerStore.clearFailure(id),
-      abort: (id) => innerStore.abort(id),
-      close: () => innerStore.close(),
-    }
-
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
-      store,
+      store: new MemoryCatalogPageStore(),
       browseCacheLimits: { maxDirs: 1, maxBytes: 16 * 1024, maxCursors: 2 },
       operations: {
-        fetchPage: async (request) => (
-          request.directoryId[0] === dirA[0]
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === dirA[0] && request.pageIndex === 1 && evictOnPage1) {
+            evictOnPage1 = false
+            // Concurrently fill the 1-dir browse cache with dirB to evict dirA's cached page 0.
+            await clientRef.current!.browsePage(dirB, 0)
+          }
+          return request.directoryId[0] === dirA[0]
             ? pagesA[request.pageIndex]!.object
             : pagesB[request.pageIndex]!.object
-        ),
+        },
       },
     })
     clientRef.current = client
 
     try {
       await client.browsePage(dirA, 0)
-      evictOnLoad = true
+      evictOnPage1 = true
       const page2 = await client.browsePage(dirA, 2)
       expect(page2.pageIndex).toBe(2)
+
+      // Evicted early page rewinds cleanly without stalling.
+      const rewound0 = await client.browsePage(dirA, 0)
+      expect(rewound0.pageIndex).toBe(0)
     } finally {
       client.close()
       fixture.close()
@@ -588,17 +576,21 @@ describe('browse cursor handoff, protocol invariants, and failure lifecycle', ()
       loadDirectory: (id) => inner.loadDirectory(id),
       loadFailure: (id) => inner.loadFailure(id),
       loadPage: (dir, idx) => inner.loadPage(dir, idx),
-      begin: (id) => inner.begin(id),
-      stage: (page) => inner.stage(page),
-      commit: (dir) => inner.commit(dir),
+      begin: (id) => {
+        const staging = inner.begin(id)
+        return {
+          stage: (page) => staging.stage(page),
+          commit: (dir) => staging.commit(dir),
+          abort: () => {
+            aborts += 1
+            staging.abort()
+          },
+        }
+      },
       storeFailure: (cached) => inner.storeFailure(cached),
       clearFailure: (id) => {
         clears += 1
-        return inner.clearFailure(id)
-      },
-      abort: (id) => {
-        aborts += 1
-        return inner.abort(id)
+        inner.clearFailure(id)
       },
       close: () => inner.close(),
     }
@@ -731,7 +723,8 @@ describe('browse directory invalidation boundary', () => {
       releasePrefetch.resolve()
       await inFlightPrefetch
 
-      expect(client.peekCachedBrowsePage(dirA, 1)).toBeUndefined()
+      // Committed directory pages stay synchronously peekable without resurrecting browse LRU state.
+      expect(client.peekCachedPage(dirA, 1)?.pageIndex).toBe(1)
       expect(client.cachedBrowsePages(dirA)).toEqual([])
 
       // Advancing dirB to page 1 must reuse its parked cursor without rewinding to page 0.
@@ -799,8 +792,9 @@ describe('browse directory invalidation boundary', () => {
 
       expect(pageA1.pageIndex).toBe(1)
       expect(pageB0.pageIndex).toBe(0)
+      expect(client.peekCachedPage(dirA, 0)?.pageIndex).toBe(0)
       expect(client.cachedBrowsePages(dirA)).toEqual([])
-      expect(client.peekCachedBrowsePage(dirB, 0)?.pageIndex).toBe(0)
+      expect(client.peekCachedPage(dirB, 0)?.pageIndex).toBe(0)
     } finally {
       client.close()
       fixture.close()
@@ -866,69 +860,55 @@ describe('browse directory invalidation boundary', () => {
       page0Phase = 'gen2'
       const retried0 = await client.browsePage(dirId, 0, { explicitRetry: true })
       expect(retried0.generationText).toBe(gen2Text)
-      expect(client.peekCachedBrowsePage(dirId, 0)?.generationText).toBe(gen2Text)
+      expect(client.peekCachedPage(dirId, 0)?.generationText).toBe(gen2Text)
     } finally {
       client.close()
       fixture.close()
     }
   })
 
-  it('re-checks committed store instead of launching a stale fetch when loadDirectory commits mid-lookup', async () => {
+  it('serves remaining browse steps from committed storage without refetching once loadDirectory commits mid-walk', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x56)
-    const dirIdText = encodeBase64Url(dirId)
     const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x67), 3)
-    const innerStore = new MemoryCatalogPageStore()
-    const loadFailurePaused = deferred<void>()
-    const releaseLoadFailure = deferred<void>()
-    let interceptBrowseLoadFailure = false
+    const browsePage0Started = deferred<void>()
+    const releaseBrowsePage0 = deferred<void>()
+    let page0Calls = 0
     const fetchedIndices: number[] = []
-
-    const store: CatalogPageStore = {
-      loadDirectory: (id) => innerStore.loadDirectory(id),
-      loadFailure: async (id) => {
-        if (interceptBrowseLoadFailure && id === dirIdText) {
-          interceptBrowseLoadFailure = false
-          loadFailurePaused.resolve()
-          await releaseLoadFailure.promise
-        }
-        return innerStore.loadFailure(id)
-      },
-      loadPage: (dir, idx) => innerStore.loadPage(dir, idx),
-      begin: (id) => innerStore.begin(id),
-      stage: (page) => innerStore.stage(page),
-      commit: (dir) => innerStore.commit(dir),
-      storeFailure: (cached) => innerStore.storeFailure(cached),
-      clearFailure: (id) => innerStore.clearFailure(id),
-      abort: (id) => innerStore.abort(id),
-      close: () => innerStore.close(),
-    }
 
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
-      store,
+      store: new MemoryCatalogPageStore(),
       operations: {
         fetchPage: async (request) => {
           fetchedIndices.push(request.pageIndex)
+          if (request.pageIndex === 0) {
+            page0Calls += 1
+            if (page0Calls === 1) {
+              browsePage0Started.resolve()
+              await releaseBrowsePage0.promise
+            }
+          }
           return pages[request.pageIndex]!.object
         },
       },
     })
 
     try {
-      interceptBrowseLoadFailure = true
-      const browsePage1 = client.browsePage(dirId, 1)
-      await loadFailurePaused.promise
+      const browsePage2 = client.browsePage(dirId, 2)
+      await browsePage0Started.promise
 
-      // Commit the directory while browsePage(dirId, 1) is suspended before advancing.
+      // Commit the directory while browsePage(dirId, 2) is still awaiting page 0.
       await client.loadDirectory(dirId)
-      expect(fetchedIndices).toEqual([0, 1, 2])
+      expect(fetchedIndices).toEqual([0, 0, 1, 2])
 
-      releaseLoadFailure.resolve()
-      const page1 = await browsePage1
-      expect(page1.pageIndex).toBe(1)
-      expect(fetchedIndices).toEqual([0, 1, 2])
+      // When page 0 settles, browsePage(dirId, 2) reads committed page 2 directly without extra RPCs.
+      releaseBrowsePage0.resolve()
+      const page2 = await browsePage2
+      expect(page2.pageIndex).toBe(2)
+      expect(fetchedIndices).toEqual([0, 0, 1, 2])
       expect(client.cachedBrowsePages(dirId)).toEqual([])
+      expect(client.peekCachedPage(dirId, 2)?.pageIndex).toBe(2)
     } finally {
       client.close()
       fixture.close()
@@ -1009,7 +989,7 @@ describe('global page-level LRU eviction and rewind cursor stability', () => {
       }
       // Entering SubFolder on page 5 must only evict Home's coldest page (page 2), keeping page 5 hot.
       const subLoaded = await client.browsePage(subId, 0)
-      expect(client.peekCachedBrowsePage(homeId, 5)?.pageIndex).toBe(5)
+      expect(client.peekCachedPage(homeId, 5)?.pageIndex).toBe(5)
       expect(client.cachedBrowsePages(homeId).length).toBeGreaterThanOrEqual(2)
 
       fetched.length = 0

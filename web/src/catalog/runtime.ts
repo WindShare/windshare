@@ -1,7 +1,7 @@
+import { CatalogBrowseCache, type CatalogBrowseCacheLimits } from './browse-cache'
 import { encodeBase64Url } from '../crypto/bytes'
 import { CborError } from '../protocol/cbor'
 import {
-  awaitWithAbort,
   CatalogClientError,
   CatalogProtocolViolation,
   DirectoryFailureError,
@@ -9,13 +9,19 @@ import {
   type CatalogScanProgress,
   type CatalogScanProgressListener,
 } from './errors'
-import { CatalogPageSlotPool } from './page-pipeline'
+import {
+  CatalogPageSlotPool,
+  PrimaryAdmissionPool,
+  type PrimaryAdmissionPriority,
+} from './page-pipeline'
 import {
   CatalogPageStoreError,
   type CachedDirectoryFailure,
+  type CatalogDirectoryStaging,
   type CatalogPageStore,
   type CommittedDirectory,
 } from './page-store'
+import type { DirectoryPageChainValidator } from './page-validator'
 import {
   decodeCatalogPayload,
   MAX_CATALOG_PAYLOAD_BYTES,
@@ -32,28 +38,30 @@ export interface CatalogRuntimeOptions {
   readonly descriptor: ShareDescriptor
   readonly operations: CatalogOperationClient
   readonly store: CatalogPageStore
-  readonly storageIdentity?: string
   readonly now?: () => number
   readonly maximumConcurrentLoads?: number
+  readonly browseCacheLimits?: CatalogBrowseCacheLimits
 }
 
 /**
  * Shared low-level runtime for both full-directory commits (`CatalogClient`)
  * and on-demand page browsing (`CatalogBrowseCoordinator`). Owns transport
- * decoding, unified primary/speculative concurrency admission, directory-scoped
- * store locking, and failure persistence so upper layers form a clean DAG.
+ * decoding, starvation-free primary/speculative concurrency admission, and
+ * synchronous single-share state coordination across committed storage,
+ * bounded browse LRU cache, and directory failure authority.
  */
 export class CatalogClientRuntime {
   readonly descriptor: ShareDescriptor
   readonly store: CatalogPageStore
+  readonly browseCache: CatalogBrowseCache
   readonly pageSlots: CatalogPageSlotPool
   readonly maximumConcurrentLoads: number
+  readonly #primaryBudget: PrimaryAdmissionPool
   readonly #operations: CatalogOperationClient
-  readonly #storageIdentity: string
   readonly #now: () => number
   readonly #progressListeners = new Set<CatalogScanProgressListener>()
-  readonly #lifetime = new AbortController()
-  #activePrimaryBudget = 0
+  readonly #directoryEpochs = new Map<string, number>()
+  #onDirectoryInvalidated: ((directoryIdText: string) => void) | undefined
   #closed = false
 
   constructor(options: CatalogRuntimeOptions) {
@@ -63,10 +71,11 @@ export class CatalogClientRuntime {
     }
     this.descriptor = options.descriptor
     this.store = options.store
+    this.browseCache = new CatalogBrowseCache(options.browseCacheLimits)
     this.maximumConcurrentLoads = maximum
+    this.#primaryBudget = new PrimaryAdmissionPool(maximum)
     this.pageSlots = new CatalogPageSlotPool(maximum)
     this.#operations = options.operations
-    this.#storageIdentity = options.storageIdentity ?? options.descriptor.shareInstanceId
     this.#now = options.now ?? (() => Date.now())
   }
 
@@ -74,8 +83,12 @@ export class CatalogClientRuntime {
     return this.#closed
   }
 
-  get lifetimeSignal(): AbortSignal {
-    return this.#lifetime.signal
+  setDirectoryInvalidationHandler(handler: (directoryIdText: string) => void): void {
+    this.#onDirectoryInvalidated = handler
+  }
+
+  directoryEpoch(directoryIdText: string): number {
+    return this.#directoryEpochs.get(directoryIdText) ?? 0
   }
 
   requireOpen(): void {
@@ -88,23 +101,25 @@ export class CatalogClientRuntime {
     return () => this.#progressListeners.delete(listener)
   }
 
-  /** Reserves one primary directory-level concurrency budget unit (for loadDirectory). */
-  claimPrimaryBudget(): () => void {
-    if (this.#activePrimaryBudget >= this.maximumConcurrentLoads) {
-      throw new CatalogClientError('Catalog directory-load budget is exhausted')
+  /** Reserves one primary directory-level concurrency unit, queuing fairly when full. */
+  async acquirePrimaryBudget(
+    priority: PrimaryAdmissionPriority,
+    signal: AbortSignal,
+  ): Promise<() => void> {
+    this.requireOpen()
+    signal.throwIfAborted()
+    const release = await this.#primaryBudget.acquire(priority, signal)
+    if (this.#closed || signal.aborted) {
+      release()
+      signal.throwIfAborted()
+      this.requireOpen()
     }
-    this.#activePrimaryBudget += 1
-    let released = false
-    return () => {
-      if (released) return
-      released = true
-      this.#activePrimaryBudget = Math.max(0, this.#activePrimaryBudget - 1)
-    }
+    return release
   }
 
-  /** Reserves both a primary budget unit and a primary page slot (for on-demand browsePage). */
-  acquirePrimaryPageFetch(): () => void {
-    const releaseBudget = this.claimPrimaryBudget()
+  /** Reserves both an interactive primary budget unit and a primary page slot (for browsePage). */
+  async acquirePrimaryPageFetch(signal: AbortSignal): Promise<() => void> {
+    const releaseBudget = await this.acquirePrimaryBudget('interactive', signal)
     const releaseSlot = this.pageSlots.acquirePrimary()
     let released = false
     return () => {
@@ -117,41 +132,76 @@ export class CatalogClientRuntime {
 
   /** Non-blocking speculative reservation that yields whenever primary or pipeline traffic is busy. */
   tryAcquireSpeculativePageFetch(activeSpeculativeFetches: number): (() => void) | undefined {
-    if (this.#activePrimaryBudget + activeSpeculativeFetches >= this.maximumConcurrentLoads) {
+    if (
+      this.#closed ||
+      this.#primaryBudget.hasWaiters ||
+      this.#primaryBudget.active + activeSpeculativeFetches >= this.maximumConcurrentLoads
+    ) {
       return undefined
     }
     return this.pageSlots.tryAcquireSpeculative()
   }
 
-  async loadCommittedPage(
+  /**
+   * Synchronously peeks an in-memory verified page from either committed transfer
+   * storage or the browse LRU without mutating LRU recency.
+   */
+  peekCachedPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
+    if (this.#closed) return undefined
+    const committed = this.store.loadDirectory(directoryIdText)
+    if (committed !== undefined) {
+      if (pageIndex >= committed.pageCount) return undefined
+      return this.store.loadPage(committed, pageIndex)
+    }
+    return this.browseCache.peekPage(directoryIdText, pageIndex)
+  }
+
+  /**
+   * Synchronously reads a cached page (committed store first, then browse LRU
+   * with recency touch) or throws RangeError when pageIndex exceeds known bounds.
+   */
+  readCachedPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
+    this.requireOpen()
+    const committed = this.store.loadDirectory(directoryIdText)
+    if (committed !== undefined) {
+      return this.loadCommittedPage(committed, pageIndex)
+    }
+    const cached = this.browseCache.getPage(directoryIdText, pageIndex)
+    if (cached !== undefined) return cached
+    const knownCount = this.browseCache.knownPageCount(directoryIdText)
+    if (knownCount !== undefined && pageIndex >= knownCount) {
+      throw new RangeError('Catalog page index is outside the directory')
+    }
+    return undefined
+  }
+
+  tryLoadCommittedPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
+    this.requireOpen()
+    const committed = this.store.loadDirectory(directoryIdText)
+    if (committed === undefined) return undefined
+    return this.loadCommittedPage(committed, pageIndex)
+  }
+
+  loadCommittedPage(
     directory: CommittedDirectory,
     pageIndex: number,
     signal?: AbortSignal,
-  ): Promise<CatalogPage> {
+  ): CatalogPage {
     this.requireOpen()
     signal?.throwIfAborted()
     if (!Number.isSafeInteger(pageIndex) || pageIndex < 0 || pageIndex >= directory.pageCount) {
       throw new RangeError('Catalog page index is outside the committed directory')
     }
-    const page = await this.store.loadPage(directory, pageIndex)
-    this.requireOpen()
-    signal?.throwIfAborted()
+    const page = this.store.loadPage(directory, pageIndex)
     if (page === undefined) {
       throw new CatalogClientError('Committed catalog directory is missing a page')
     }
     return page
   }
 
-  async loadCommittedPageById(
-    directoryIdText: string,
-    pageIndex: number,
-    signal: AbortSignal | undefined,
-  ): Promise<CatalogPage | undefined> {
-    const committed = await this.store.loadDirectory(directoryIdText)
-    this.requireOpen()
-    signal?.throwIfAborted()
-    if (committed === undefined) return undefined
-    return this.loadCommittedPage(committed, pageIndex, signal)
+  checkCachedFailure(directoryIdText: string, explicitRetry: boolean): void {
+    const cached = this.store.loadFailure(directoryIdText)
+    if (cached !== undefined) this.admitRetry(cached, explicitRetry)
   }
 
   admitRetry(cached: CachedDirectoryFailure, explicitRetry: boolean): void {
@@ -172,106 +222,55 @@ export class CatalogClientRuntime {
     return Object.freeze({ failure, retryAtMilliseconds })
   }
 
-  async publishVerifiedBrowsePage(
+  clearSupersededFailure(directoryIdText: string): void {
+    if (this.#closed) return
+    if (
+      this.store.loadDirectory(directoryIdText) === undefined &&
+      this.store.loadFailure(directoryIdText) !== undefined
+    ) {
+      this.store.clearFailure(directoryIdText)
+    }
+  }
+
+  publishVerifiedBrowsePage(
     directoryIdText: string,
     shouldPublish: () => boolean,
-    recordPage: () => void,
-  ): Promise<void> {
+    page: CatalogPage,
+    validator: DirectoryPageChainValidator,
+  ): void {
     if (this.#closed || !shouldPublish()) return
-    try {
-      // Serialize only local failure-table and browse-cache transitions, never
-      // waiting on loadDirectory()'s multi-page network store lock.
-      await this.withDirectoryStateLock(directoryIdText, this.#lifetime.signal, async () => {
-        if (this.#closed || !shouldPublish()) return
-        const cachedFailure = await this.store.loadFailure(directoryIdText)
-        if (this.#closed || !shouldPublish()) return
-        if (cachedFailure !== undefined) {
-          const committed = await this.store.loadDirectory(directoryIdText)
-          if (this.#closed || !shouldPublish()) return
-          if (committed === undefined) {
-            await this.store.clearFailure(directoryIdText)
-            if (this.#closed || !shouldPublish()) return
-          }
-        }
-        recordPage()
-      })
-    } catch (error) {
-      if (this.#closed && this.#lifetime.signal.aborted) return
-      throw error
+    // Committed storage already owns every page for this directory; never
+    // re-populate duplicate entries into the browse LRU.
+    if (this.store.loadDirectory(directoryIdText) !== undefined) return
+    if (this.store.loadFailure(directoryIdText) !== undefined) {
+      this.store.clearFailure(directoryIdText)
     }
+    this.browseCache.recordPage(page, validator)
   }
 
-  async persistBrowseFailure(
+  commitDirectory(staging: CatalogDirectoryStaging, committed: CommittedDirectory): void {
+    staging.commit(committed)
+    // Committed storage now owns every page for this generation; drop duplicate
+    // browse copies and invalidate any in-flight browse steps for this directory.
+    this.invalidateDirectory(committed.directoryIdText)
+  }
+
+  recordDirectoryFailure(
     directoryIdText: string,
     failure: DirectoryFailure,
-    cause: unknown,
     shouldPersist: () => boolean,
-    invalidateBrowse: () => void,
-  ): Promise<void> {
+  ): void {
     if (this.#closed || !shouldPersist()) return
+    if (this.store.loadDirectory(directoryIdText) !== undefined) return
     const cached = this.cachedFailure(failure)
-    try {
-      // Bound lock acquisition to the client lifetime so close() cannot stall on a
-      // concurrent full-directory load holding the same store lock. Acquire the
-      // store lock before the state lock to keep a strict deadlock-free hierarchy.
-      await this.withDirectoryStoreLock(directoryIdText, this.#lifetime.signal, async () => {
-        if (this.#closed || !shouldPersist()) return
-        await this.#persistFailureUnderStateLock(
-          directoryIdText,
-          cached,
-          cause,
-          shouldPersist,
-          invalidateBrowse,
-        )
-      })
-    } catch (error) {
-      if (this.#closed && this.#lifetime.signal.aborted) return
-      throw error
-    }
+    this.invalidateDirectory(directoryIdText)
+    this.store.storeFailure(cached)
   }
 
-  async persistLoadFailure(
-    directoryIdText: string,
-    failure: DirectoryFailure,
-    cause: unknown,
-    invalidateBrowse: () => void,
-  ): Promise<void> {
-    if (this.#closed) return
-    const cached = this.cachedFailure(failure)
-    try {
-      await this.#persistFailureUnderStateLock(
-        directoryIdText,
-        cached,
-        cause,
-        () => true,
-        invalidateBrowse,
-      )
-    } catch (error) {
-      if (this.#closed && this.#lifetime.signal.aborted) return
-      throw error
-    }
-  }
-
-  async #persistFailureUnderStateLock(
-    directoryIdText: string,
-    cached: CachedDirectoryFailure,
-    cause: unknown,
-    shouldPersist: () => boolean,
-    invalidateBrowse: () => void,
-  ): Promise<void> {
-    await this.withDirectoryStateLock(directoryIdText, this.#lifetime.signal, async () => {
-      if (this.#closed || !shouldPersist()) return
-      const committed = await this.store.loadDirectory(directoryIdText)
-      if (committed !== undefined || this.#closed || !shouldPersist()) return
-      invalidateBrowse()
-      await this.store.storeFailure(cached).catch((persistenceError: unknown) => {
-        throw new AggregateError(
-          [cause, persistenceError],
-          'Authenticated directory failure could not be persisted',
-          { cause },
-        )
-      })
-    })
+  invalidateDirectory(directoryIdText: string): void {
+    this.#directoryEpochs.set(directoryIdText, (this.#directoryEpochs.get(directoryIdText) ?? 0) + 1)
+    this.browseCache.delete(directoryIdText)
+    this.#onDirectoryInvalidated?.(directoryIdText)
   }
 
   async fetchAndDecodePage(
@@ -302,9 +301,13 @@ export class CatalogClientRuntime {
     }
   }
 
-  async stageAuthenticatedPage(page: CatalogPage, signal: AbortSignal): Promise<void> {
+  stageAuthenticatedPage(
+    staging: CatalogDirectoryStaging,
+    page: CatalogPage,
+    signal: AbortSignal,
+  ): void {
     try {
-      await this.store.stage(page)
+      staging.stage(page)
     } catch (error) {
       if (
         error instanceof CatalogPageStoreError &&
@@ -324,46 +327,17 @@ export class CatalogClientRuntime {
     })
   }
 
-  withDirectoryStoreLock<T>(
-    directoryIdText: string,
-    signal: AbortSignal,
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    const lockIdentity = JSON.stringify([
-      'windshare:v2:catalog',
-      this.#storageIdentity,
-      directoryIdText,
-    ])
-    return withCatalogLoadLock(lockIdentity, signal, operation)
-  }
-
-  /**
-   * Short-lived lock for local failure-record and browse-cache state transitions.
-   * Never held across network I/O so on-demand browsing cannot stall behind a
-   * concurrent multi-page loadDirectory() holding withDirectoryStoreLock().
-   */
-  withDirectoryStateLock<T>(
-    directoryIdText: string,
-    signal: AbortSignal,
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    const lockIdentity = JSON.stringify([
-      'windshare:v2:catalog:state',
-      this.#storageIdentity,
-      directoryIdText,
-    ])
-    return withCatalogLoadLock(lockIdentity, signal, operation)
-  }
-
   beginClose(reason: unknown): boolean {
     if (this.#closed) return false
     this.#closed = true
     this.#progressListeners.clear()
-    this.#lifetime.abort(reason)
+    this.#primaryBudget.close(reason)
     return true
   }
 
   finishClose(pending: readonly Promise<unknown>[]): void {
+    this.browseCache.clear()
+    this.#directoryEpochs.clear()
     if (pending.length === 0) {
       this.store.close()
       return
@@ -404,34 +378,5 @@ export function identityText(value: Uint8Array, label: string): string {
 export function requireNonNegativePageIndex(pageIndex: number): void {
   if (!Number.isSafeInteger(pageIndex) || pageIndex < 0) {
     throw new RangeError('Catalog page index must be a non-negative safe integer')
-  }
-}
-
-const PROCESS_CATALOG_LOAD_TAILS = new Map<string, Promise<void>>()
-
-export async function withCatalogLoadLock<T>(
-  identity: string,
-  signal: AbortSignal,
-  operation: () => Promise<T>,
-): Promise<T> {
-  signal.throwIfAborted()
-  const previous = PROCESS_CATALOG_LOAD_TAILS.get(identity) ?? Promise.resolve()
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  const tail = previous.catch(() => undefined).then(() => gate)
-  PROCESS_CATALOG_LOAD_TAILS.set(identity, tail)
-  tail.then(() => {
-    if (PROCESS_CATALOG_LOAD_TAILS.get(identity) === tail) {
-      PROCESS_CATALOG_LOAD_TAILS.delete(identity)
-    }
-  }).catch(() => undefined)
-  try {
-    await awaitWithAbort(previous.catch(() => undefined), signal)
-    signal.throwIfAborted()
-    return await operation()
-  } finally {
-    release()
   }
 }
