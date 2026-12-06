@@ -176,7 +176,7 @@ async function initialJoinFixture(candidates: Readonly<Record<string, HandshakeC
     relayBases: Object.keys(candidates),
     capability,
     signal: parent.signal,
-    admitRootPreload: noopRootPreload,
+    decodeRootPreload: noopRootPreload,
     control,
     clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
     onState: state => { states.push(state) },
@@ -282,7 +282,7 @@ describe('production browser handshake recovery', () => {
       relayBases: ['official', 'independent'],
       capability,
       signal: parent.signal,
-      admitRootPreload: noopRootPreload,
+      decodeRootPreload: noopRootPreload,
       control,
       clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
       onState: state => states.push(state),
@@ -349,7 +349,7 @@ describe('production browser handshake recovery', () => {
       relayBases: ['invalid', 'healthy'],
       capability,
       signal: parent.signal,
-      admitRootPreload: noopRootPreload,
+      decodeRootPreload: noopRootPreload,
     }).then(
       value => ({ value }), error => ({ error }),
     )
@@ -449,7 +449,7 @@ describe('production browser handshake recovery', () => {
       relayBases: ['relay-a', 'relay-b'],
       capability,
       signal: new AbortController().signal,
-      admitRootPreload: noopRootPreload,
+      decodeRootPreload: noopRootPreload,
     }).catch((cause: unknown) => cause)
     expect(unprovenDial).toHaveBeenCalledTimes(2)
     expect(unprovenErr).toBeInstanceOf(InitialDescriptorAuthenticationError)
@@ -485,7 +485,7 @@ describe('production browser handshake recovery', () => {
       relayBases: ['relay-a'],
       capability,
       signal: new AbortController().signal,
-      admitRootPreload: noopRootPreload,
+      decodeRootPreload: noopRootPreload,
       clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
     }).then(
       () => undefined,
@@ -571,7 +571,7 @@ describe('initial browser handshake root preload', () => {
       relayBases: Object.keys(channels),
       capability,
       signal: new AbortController().signal,
-      admitRootPreload: decodePreloadedRootPage,
+      decodeRootPreload: decodePreloadedRootPage,
     })
     const store = new MemoryCatalogPageStore()
     try {
@@ -620,7 +620,7 @@ describe('initial browser handshake root preload', () => {
       relayBases: ['https://relay.example'],
       capability,
       signal: new AbortController().signal,
-      admitRootPreload: decodePreloadedRootPage,
+      decodeRootPreload: decodePreloadedRootPage,
     }).catch((cause: unknown) => cause)
 
     expect(dial).toHaveBeenCalledOnce()

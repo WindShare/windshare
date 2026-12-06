@@ -73,9 +73,12 @@ export async function decodePreloadedRootPage(
 }
 
 /**
- * Commits an already-validated single-page synthetic root into a fresh catalog
+ * Commits an already-validated single-page synthetic root into the catalog
  * store after handshake selection wins, keeping local storage and cache-budget
  * failures outside handshake diagnostics and initial-join network recovery.
+ * Reuses an already-committed directory idempotently when its identity,
+ * generation, counts, and terminal commitment match the preloaded page;
+ * conflicting state or cached failures still fail fast as local-storage errors.
  */
 export async function seedPreloadedRootPage(
   store: CatalogPageStore,
@@ -90,16 +93,23 @@ export async function seedPreloadedRootPage(
   }
   const existing = await store.loadDirectory(rootIdText)
   signal?.throwIfAborted()
-  const cachedFailure = existing === undefined
-    ? await store.loadFailure(rootIdText)
-    : undefined
-  signal?.throwIfAborted()
-  if (existing !== undefined || cachedFailure !== undefined) {
-    // An already-populated store reflects local store state, not a remote
-    // authenticated-ownership violation by the sender.
+  if (existing !== undefined) {
+    if (matchesCommittedRootDirectory(existing, page, rootIdText)) {
+      return existing
+    }
+    // A conflicting committed directory reflects local store state, not a
+    // remote authenticated-ownership violation by the sender.
     throw new CatalogPageStoreError(
       'local-storage',
-      'Preloaded synthetic-root directory is already loaded',
+      'Preloaded synthetic-root directory conflicts with an already-loaded directory',
+    )
+  }
+  const cachedFailure = await store.loadFailure(rootIdText)
+  signal?.throwIfAborted()
+  if (cachedFailure !== undefined) {
+    throw new CatalogPageStoreError(
+      'local-storage',
+      'Preloaded synthetic-root directory already has a cached failure',
     )
   }
 
@@ -137,6 +147,23 @@ function requireSyntheticRootId(syntheticRoot: Uint8Array): string {
     throw new TypeError(`directory ID must be a nonzero ${CATALOG_IDENTITY_BYTES}-byte identity`)
   }
   return encodeBase64Url(syntheticRoot)
+}
+
+function matchesCommittedRootDirectory(
+  existing: CommittedDirectory,
+  page: CatalogPage,
+  rootIdText: string,
+): boolean {
+  return (
+    existing.directoryIdText === rootIdText &&
+    existing.generationText === page.generationText &&
+    equalBytes(existing.directoryId, page.directoryId) &&
+    equalBytes(existing.generation, page.generation) &&
+    existing.pageCount === 1 &&
+    existing.entryCount === page.entries.length &&
+    existing.omittedCount === page.omittedCount &&
+    equalBytes(existing.terminalCommitment, page.objectCommitment)
+  )
 }
 
 function matchesPreloadedRootPage(

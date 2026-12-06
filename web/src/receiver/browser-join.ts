@@ -33,7 +33,7 @@ export interface BrowserRelayJoinOptions<T> extends InitialJoinOptions {
   readonly relayBases: RelayCandidateSource
   readonly capability: Suite02CapabilityKey
   readonly signal: AbortSignal
-  readonly admitRootPreload: RootPreloadDecoder<T>
+  readonly decodeRootPreload: RootPreloadDecoder<T>
   readonly protocolTrace?: ProtocolTraceSource
 }
 
@@ -44,7 +44,7 @@ export function joinBrowserRelays<T>(
     relayBases,
     capability,
     signal,
-    admitRootPreload,
+    decodeRootPreload,
     protocolTrace,
     ...initialJoinOptions
   } = options
@@ -106,7 +106,7 @@ export function joinBrowserRelays<T>(
             rootPreload: {
               mode: 'request',
               admit: async (payload, admitSignal) => {
-                preloadedRoot = await admitRootPreload(descriptor, payload, admitSignal)
+                preloadedRoot = await decodeRootPreload(descriptor, payload, admitSignal)
               },
             },
             signal: attemptSignal,

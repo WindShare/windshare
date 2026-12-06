@@ -421,7 +421,9 @@ describe('v2 catalog preloaded root admission', () => {
 
     await expect(
       seedPreloadedRootPage(store, fixture.descriptor, page),
-    ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
+    ).resolves.toEqual(committed)
+    expect(store.stages).toBe(1)
+    expect(store.commits).toBe(1)
     expect(store.aborts).toBe(0)
 
     const fetchPage = vi.fn(async () => {
@@ -440,6 +442,66 @@ describe('v2 catalog preloaded root admission', () => {
       await expect(client.page(loaded, 0)).resolves.toBeDefined()
     } finally {
       client.close()
+    }
+  })
+
+  it('rejects conflicting committed roots and cached failures as local-storage without clearing committed state', async () => {
+    const fixture = catalogVectorFixture()
+    const page = await decodePreloadedRootPage(fixture.descriptor, fixture.catalogPayload)
+
+    const committedStore = new ObservedCatalogStore()
+    try {
+      const committed = await seedPreloadedRootPage(committedStore, fixture.descriptor, page)
+      const conflictingGeneration = page.generation.slice()
+      conflictingGeneration[0] = (conflictingGeneration[0] ?? 0) ^ 0xff
+      await expect(
+        seedPreloadedRootPage(committedStore, fixture.descriptor, {
+          ...page,
+          generation: conflictingGeneration,
+        }),
+      ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
+
+      const conflictingCommitment = page.objectCommitment.slice()
+      conflictingCommitment[0] = (conflictingCommitment[0] ?? 0) ^ 0xff
+      await expect(
+        seedPreloadedRootPage(committedStore, fixture.descriptor, {
+          ...page,
+          objectCommitment: conflictingCommitment,
+        }),
+      ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
+
+      expect(committedStore.stages).toBe(1)
+      expect(committedStore.commits).toBe(1)
+      expect(committedStore.aborts).toBe(0)
+      await expect(committedStore.loadDirectory(page.directoryIdText)).resolves.toEqual(committed)
+    } finally {
+      committedStore.close()
+    }
+
+    const failedStore = new ObservedCatalogStore()
+    try {
+      const attemptId = Uint8Array.from({ length: 16 }, (_, index) => 0x90 + index)
+      await failedStore.storeFailure({
+        failure: {
+          shareInstance: fixture.descriptor.shareInstance.slice(),
+          directoryId: page.directoryId.slice(),
+          directoryIdText: page.directoryIdText,
+          attemptId,
+          attemptIdText: 'attempt-cached-failure',
+          code: 0x2002,
+          kind: 'permission',
+          retryable: false,
+        },
+        retryAtMilliseconds: null,
+      })
+      await expect(
+        seedPreloadedRootPage(failedStore, fixture.descriptor, page),
+      ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
+      expect(failedStore.stages).toBe(0)
+      expect(failedStore.aborts).toBe(0)
+      await expect(failedStore.loadFailure(page.directoryIdText)).resolves.toBeDefined()
+    } finally {
+      failedStore.close()
     }
   })
 

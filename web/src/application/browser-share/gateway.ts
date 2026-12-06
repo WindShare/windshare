@@ -347,7 +347,7 @@ export class BrowserReceiverGateway {
         relayBases: resolved.relayBases,
         capability,
         signal: signal ?? new AbortController().signal,
-        admitRootPreload: decodePreloadedRootPage,
+        decodeRootPreload: decodePreloadedRootPage,
         ...(this.#protocolTrace === undefined ? {} : { protocolTrace: this.#protocolTrace }),
       })
       relay = initial.relay

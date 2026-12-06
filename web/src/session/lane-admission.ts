@@ -15,6 +15,7 @@ import {
   type ReceiverSessionOptions,
 } from './runtime-types'
 import { capacityWaitFailure } from '../contracts/capacity'
+import { CborError } from '../protocol/cbor'
 import {
   createReceiverHandshake,
   TranscriptError,
@@ -286,18 +287,18 @@ async function admitPreloadedRootWithTrace(
     return true
   } catch (error) {
     if (accepted.preloadedRootCatalog !== undefined) {
-      const failureReason: HandshakeRootPreloadFailureReason = signal.aborted
-        ? 'canceled'
-        : 'catalog_invalid'
-      emitHandshakeRootPreload(protocolTrace, () => ({
-        eventName: 'handshake_root_preload',
-        requested,
-        outcome: 'rejected',
-        failureReason,
-        ciphertextBytes: accepted.rootPreloadCiphertextBytes,
-        handshakeRttMilliseconds,
-        correlation: sessionCorrelation(accepted.keys),
-      }))
+      const failureReason = preloadAdmissionFailureReason(signal, error)
+      if (failureReason !== undefined) {
+        emitHandshakeRootPreload(protocolTrace, () => ({
+          eventName: 'handshake_root_preload',
+          requested,
+          outcome: 'rejected',
+          failureReason,
+          ciphertextBytes: accepted.rootPreloadCiphertextBytes,
+          handshakeRttMilliseconds,
+          correlation: sessionCorrelation(accepted.keys),
+        }))
+      }
     }
     throw error
   } finally {
@@ -305,6 +306,15 @@ async function admitPreloadedRootWithTrace(
     // SessionKeys nor the long-lived runtime retains a second copy.
     accepted.preloadedRootCatalog?.fill(0)
   }
+}
+
+function preloadAdmissionFailureReason(
+  signal: AbortSignal,
+  error: unknown,
+): HandshakeRootPreloadFailureReason | undefined {
+  if (signal.aborted) return 'canceled'
+  if (error instanceof CborError) return 'catalog_invalid'
+  return undefined
 }
 
 function buildPreloadSettledEvent(

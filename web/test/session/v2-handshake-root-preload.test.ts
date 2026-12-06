@@ -275,7 +275,7 @@ describe('handshake synthetic-root preload', () => {
       expect(stageSpy).not.toHaveBeenCalled()
       expect(decodedPage).toBeDefined()
 
-      await seedPreloadedRootPage(store, descriptor, decodedPage!)
+      const seeded = await seedPreloadedRootPage(store, descriptor, decodedPage!)
       expect(stageSpy).toHaveBeenCalledTimes(1)
 
       const fetchPage = vi.fn(async () => {
@@ -287,9 +287,18 @@ describe('handshake synthetic-root preload', () => {
         store,
       })
       try {
-        // Re-seeding after commit must fail as local-storage without wiping the committed root.
+        // Re-seeding the exact committed root is idempotent; conflicting state still fails as local-storage.
         await expect(
           seedPreloadedRootPage(store, descriptor, decodedPage!),
+        ).resolves.toEqual(seeded)
+        expect(stageSpy).toHaveBeenCalledTimes(1)
+        const conflictingCommitment = decodedPage!.objectCommitment.slice()
+        conflictingCommitment[0] = (conflictingCommitment[0] ?? 0) ^ 0xff
+        await expect(
+          seedPreloadedRootPage(store, descriptor, {
+            ...decodedPage!,
+            objectCommitment: conflictingCommitment,
+          }),
         ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
         const committed = await catalog.loadDirectory(descriptor.syntheticRoot)
         const page0 = await catalog.page(committed, 0)
@@ -723,6 +732,35 @@ describe('handshake synthetic-root preload admission failures', () => {
         outcome: 'rejected',
         failure_reason: 'canceled',
       })
+    }
+
+    // Non-CborError local callback failures propagate directly without fabricating
+    // a remote catalog_invalid protocol violation trace.
+    {
+      const events: ProtocolTraceEvent[] = []
+      const localFailure = new TypeError('local preload decoder bug')
+      let observedPayload: Uint8Array | undefined
+      const channel = new OneShotHandshakeChannel((clientHello) =>
+        sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
+      )
+      await expect(
+        ReceiverSessionRuntime.connect({
+          descriptor,
+          readSecret,
+          initialChannel: channel,
+          protocolTrace: { current: (event) => { events.push(event) } },
+          rootPreload: {
+            mode: 'request',
+            admit: async (payload) => {
+              observedPayload = payload
+              throw localFailure
+            },
+          },
+        }),
+      ).rejects.toBe(localFailure)
+      expect(channel.state).toBe('closed')
+      expect(observedPayload?.every((byte) => byte === 0)).toBe(true)
+      expect(events.filter((event) => event.eventName === 'handshake_root_preload')).toHaveLength(0)
     }
   })
 })

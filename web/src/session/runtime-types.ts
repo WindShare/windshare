@@ -67,8 +67,10 @@ export interface RequestedReceiverRootPreload {
   readonly mode: 'request'
   /**
    * Pure protocol/catalog validation callback executed during handshake.
-   * Local storage writes belong after handshake selection so non-abort errors
-   * strictly represent remote `catalog_invalid` violations.
+   * Local storage writes belong after handshake selection; only cancellation
+   * (`canceled`) and `CborError` (`catalog_invalid`) emit handshake preload
+   * rejection traces, while unexpected local exceptions propagate without
+   * fabricating a remote protocol violation.
    */
   readonly admit: (
     payload: Uint8Array<ArrayBuffer>,
