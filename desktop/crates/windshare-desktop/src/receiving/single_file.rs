@@ -190,14 +190,6 @@ impl Desktop {
             .pending_resume
             .as_ref()
             .map(|target| target.operation_id.as_str());
-        let retained = if inline_transfer.is_none() {
-            matching_resumable_transfers(model, session, preferred_op, |_| false)
-        } else {
-            Vec::new()
-        };
-        let guided_match = preferred_op
-            .is_some_and(|op| retained.first().is_some_and(|item| item.operation_id == op));
-        let mismatch = self.pending_resume_mismatch(session);
         let active_preview = self.receive_ui.active_preview.as_ref().filter(|preview| {
             preview.inline && preview.matches_file(&session.session_id, &entry.node_id)
         });
@@ -212,7 +204,18 @@ impl Desktop {
         });
         let preview_source_changed =
             active_preview.is_some_and(ActiveReceivePreview::is_source_changed);
+        let source_changed =
+            preview_source_changed || self.receive_ui.is_single_file_source_changed();
+        let retained = if inline_transfer.is_none() && !source_changed {
+            matching_resumable_transfers(model, session, preferred_op, |_| false)
+        } else {
+            Vec::new()
+        };
+        let guided_match = preferred_op
+            .is_some_and(|op| retained.first().is_some_and(|item| item.operation_id == op));
+        let mismatch = self.pending_resume_mismatch(session);
         let can_manual_preview = active_preview.is_none()
+            && !source_changed
             && session.can_download()
             && file_preview_capability(&entry.name, entry.size).is_supported();
 
@@ -284,8 +287,9 @@ impl Desktop {
             .child(reveal(hero, "native-single-file", cx.reduce_motion()))
             .child(inline_transfer.map_or_else(
                 || {
-                    if preview_source_changed {
-                        return Self::single_file_needs_new_link_controls(cx);
+                    if source_changed {
+                        let show_notice = !preview_source_changed && !show_stopped;
+                        return Self::single_file_needs_new_link_controls(theme, show_notice, cx);
                     }
                     self.single_file_download_controls(
                         theme,
@@ -300,20 +304,50 @@ impl Desktop {
             ))
     }
 
-    fn single_file_needs_new_link_controls(cx: &Context<Self>) -> Div {
+    fn single_file_needs_new_link_controls(
+        theme: Theme,
+        show_notice: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
-        row().justify_center().pt(px(4.)).child(
-            Button::new(
-                "single-preview-open-another-link",
-                locale.text(Text::OpenAnotherLink),
+        column()
+            .w_full()
+            .items_center()
+            .gap(px(14.))
+            .when(show_notice, |col| {
+                col.child(
+                    row()
+                        .w_full()
+                        .max_w(px(520.))
+                        .gap(px(8.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(12.))
+                        .bg(Tone::Peach.surface(theme))
+                        .child(icon(Icon::Alert, 15.).text_color(Tone::Peach.text(theme)))
+                        .child(
+                            theme
+                                .label(locale.text(Text::PreviewRevisionChangedError), 14.)
+                                .text_color(Tone::Peach.text(theme))
+                                .flex_1()
+                                .min_w_0(),
+                        ),
+                )
+            })
+            .child(
+                row().justify_center().pt(px(4.)).child(
+                    Button::new(
+                        "single-preview-open-another-link",
+                        locale.text(Text::OpenAnotherLink),
+                    )
+                    .icon(Icon::Link)
+                    .style(ButtonStyle::Secondary)
+                    .large()
+                    .on_press(cx.listener(|this, (), window, cx| {
+                        this.reset_native_receive(window, cx);
+                    })),
+                ),
             )
-            .icon(Icon::Link)
-            .style(ButtonStyle::Secondary)
-            .large()
-            .on_press(cx.listener(|this, (), window, cx| {
-                this.reset_native_receive(window, cx);
-            })),
-        )
     }
 
     fn single_file_download_controls(

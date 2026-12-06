@@ -236,3 +236,19 @@ pub fn reconcile_inline_single_file_op(
         current_op.map(str::to_owned)
     }
 }
+
+/// Reports whether the active single-file share has an in-session transfer settled as
+/// `SourceChanged`, proving the sole shared file is no longer readable on this link.
+pub fn has_single_file_source_changed_transfer(
+    inline_op: Option<&str>,
+    model: &Model,
+    session: &ReceiveSession,
+) -> bool {
+    if session.single_file.is_none() {
+        return false;
+    }
+    find_inline_single_file_transfer(inline_op, model, session).is_some_and(|transfer| {
+        transfer.continuation == ReceiveContinuation::SourceChanged
+            && transfer.state != ReceiveTransferState::Cancelled
+    })
+}

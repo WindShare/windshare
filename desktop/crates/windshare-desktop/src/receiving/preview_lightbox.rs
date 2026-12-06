@@ -289,7 +289,12 @@ impl Desktop {
                         ))
                     })
                     .child(Self::lightbox_primary_action(
-                        session, preview, badge, locale, cx,
+                        session,
+                        preview,
+                        badge,
+                        preview.inline && self.receive_ui.is_single_file_source_changed(),
+                        locale,
+                        cx,
                     )),
             )
     }
@@ -312,6 +317,7 @@ impl Desktop {
         session: Option<&ReceiveSession>,
         preview: &ActiveReceivePreview,
         badge: Option<EntryTransferBadge>,
+        inline_source_changed: bool,
         locale: Language,
         cx: &Context<Self>,
     ) -> Button {
@@ -325,9 +331,9 @@ impl Desktop {
                 }));
         }
         // Keep the footer action aligned with the preview card when either the
-        // transfer state or the preview fetch itself proved the source changed.
+        // transfer state, the preview fetch, or the single-file session proved the source changed.
         if matches!(badge, Some(EntryTransferBadge::NeedsNewLink { .. }))
-            || (preview.is_source_changed()
+            || ((preview.is_source_changed() || inline_source_changed)
                 && !matches!(badge, Some(EntryTransferBadge::Downloading)))
         {
             return Button::new("preview-new-link", locale.text(Text::NewLinkNeeded))

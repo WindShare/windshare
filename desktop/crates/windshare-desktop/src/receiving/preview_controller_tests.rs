@@ -48,12 +48,16 @@ fn failure_reason_gates_fallback_download_and_retry_by_link_viability() {
         assert!(!viable.is_source_changed());
         assert!(viable.allows_original_download());
         assert!(viable.allows_retry());
+        assert!(viable.allows_inline_dismiss());
+        assert!(viable.suppresses_auto_preview_error());
     }
 
     let drift = PreviewFailureReason::RevisionChanged;
     assert!(drift.is_source_changed());
     assert!(!drift.allows_original_download());
     assert!(!drift.allows_retry());
+    assert!(!drift.allows_inline_dismiss());
+    assert!(!drift.suppresses_auto_preview_error());
 
     for terminal in [
         PreviewFailureReason::SessionUnavailable,
@@ -63,5 +67,7 @@ fn failure_reason_gates_fallback_download_and_retry_by_link_viability() {
         assert!(!terminal.is_source_changed());
         assert!(!terminal.allows_original_download());
         assert!(!terminal.allows_retry());
+        assert!(terminal.allows_inline_dismiss());
+        assert!(terminal.suppresses_auto_preview_error());
     }
 }

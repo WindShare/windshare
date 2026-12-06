@@ -322,6 +322,7 @@ impl Desktop {
         let retry_entry = entry.clone();
         let show_download_hint = reason.allows_original_download();
         let show_retry = reason.allows_retry();
+        let show_hide = inline && reason.allows_inline_dismiss();
         column()
             .w_full()
             .max_w(px(560.))
@@ -347,7 +348,7 @@ impl Desktop {
                         .text_center(),
                 )
             })
-            .when(show_retry || inline, |col| {
+            .when(show_retry || show_hide, |col| {
                 col.child(
                     row()
                         .gap(px(8.))
@@ -371,7 +372,7 @@ impl Desktop {
                                     })),
                             )
                         })
-                        .when(inline, |el| {
+                        .when(show_hide, |el| {
                             el.child(
                                 Button::new(
                                     "dismiss-inline-preview",

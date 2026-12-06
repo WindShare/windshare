@@ -1,6 +1,7 @@
 use super::{
-    EntryTransferBadge, find_inline_single_file_transfer, host_entry_transfer_badge,
-    host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
+    EntryTransferBadge, find_inline_single_file_transfer, has_single_file_source_changed_transfer,
+    host_entry_transfer_badge, host_entry_transfer_badges, reconcile_inline_single_file_op,
+    transfer_to_entry_badge,
 };
 use windshare_host::{
     Failure, Model, PendingReceiveTarget, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind,
@@ -495,4 +496,96 @@ fn find_inline_single_file_transfer_keeps_in_session_source_changed_and_skips_re
         reconcile_inline_single_file_op(Some("dl-drift"), &drift_model, &after_dismiss),
         None
     );
+}
+
+#[test]
+fn has_single_file_source_changed_transfer_only_matches_active_single_file_drift() {
+    let session = single_file_session("inst-a", ReceiveSessionState::Connected);
+
+    let mut drift_failed = transfer(
+        "dl-drift",
+        "inst-a",
+        "video.mp4",
+        ReceiveTransferState::Failed,
+    );
+    drift_failed.continuation = ReceiveContinuation::SourceChanged;
+    drift_failed.has_source_drift = true;
+
+    let mut drift_partial = drift_failed.clone();
+    drift_partial.operation_id = "dl-partial".into();
+    drift_partial.state = ReceiveTransferState::Partial;
+
+    let mut drift_cancelled = drift_failed.clone();
+    drift_cancelled.operation_id = "dl-cancelled".into();
+    drift_cancelled.state = ReceiveTransferState::Cancelled;
+
+    let mut normal_failed = transfer(
+        "dl-net-err",
+        "inst-a",
+        "video.mp4",
+        ReceiveTransferState::Failed,
+    );
+    normal_failed.continuation = ReceiveContinuation::Ready;
+
+    let mut stopped = transfer(
+        "dl-stopped",
+        "inst-a",
+        "video.mp4",
+        ReceiveTransferState::Failed,
+    );
+    stopped.continuation = ReceiveContinuation::ShareStopped;
+
+    let mut other_share = drift_failed.clone();
+    other_share.operation_id = "dl-other".into();
+    other_share.share_instance = "inst-b".into();
+
+    let model_with = |receives: Vec<ReceiveTransfer>| Model {
+        receive_session: Some(session.clone()),
+        receives,
+        ..Model::default()
+    };
+
+    assert!(has_single_file_source_changed_transfer(
+        Some("dl-drift"),
+        &model_with(vec![drift_failed.clone()]),
+        &session,
+    ));
+    assert!(has_single_file_source_changed_transfer(
+        None,
+        &model_with(vec![drift_partial]),
+        &session,
+    ));
+    assert!(!has_single_file_source_changed_transfer(
+        Some("dl-cancelled"),
+        &model_with(vec![drift_cancelled]),
+        &session,
+    ));
+    assert!(!has_single_file_source_changed_transfer(
+        Some("dl-net-err"),
+        &model_with(vec![normal_failed]),
+        &session,
+    ));
+    assert!(!has_single_file_source_changed_transfer(
+        Some("dl-stopped"),
+        &model_with(vec![stopped]),
+        &session,
+    ));
+    assert!(!has_single_file_source_changed_transfer(
+        None,
+        &model_with(vec![other_share]),
+        &session,
+    ));
+
+    // Explorer sessions must never latch single-file source-changed state.
+    let mut explorer_session = session;
+    explorer_session.single_file = None;
+    assert!(!has_single_file_source_changed_transfer(
+        Some("dl-drift"),
+        &Model {
+            receive_session: Some(explorer_session.clone()),
+            receives: vec![drift_failed],
+            ..Model::default()
+        },
+        &explorer_session,
+    ));
 }

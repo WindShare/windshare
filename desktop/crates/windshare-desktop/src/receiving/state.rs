@@ -1,9 +1,10 @@
 pub use super::transfer_binding::{
-    EntryTransferBadge, find_inline_single_file_transfer, host_entry_transfer_badge,
-    host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
+    EntryTransferBadge, find_inline_single_file_transfer, has_single_file_source_changed_transfer,
+    host_entry_transfer_badge, host_entry_transfer_badges, reconcile_inline_single_file_op,
+    transfer_to_entry_badge,
 };
 use super::{
-    preview_controller::{ActiveReceivePreview, drop_preview_image},
+    preview_controller::{ActiveReceivePreview, PreviewContent, drop_preview_image},
     progress_motion::TransferPresentationState,
 };
 use crate::localization::{Language, Text};
@@ -384,6 +385,9 @@ pub struct ReceiveUiState {
     pub pending_resume: Option<PendingResumeTarget>,
     pending_resume_focused_session: Option<String>,
     pub inline_transfer_op: Option<String>,
+    /// Latches once this single-file session's sole file is confirmed changed at the
+    /// source so dismissing a failed transfer never resurrects doomed download actions.
+    single_file_source_changed: bool,
     pub active_preview: Option<ActiveReceivePreview>,
     preview_generation: u64,
     auto_preview_attempted: Option<(String, String)>,
@@ -411,6 +415,7 @@ impl ReceiveUiState {
             pending_resume: None,
             pending_resume_focused_session: None,
             inline_transfer_op: None,
+            single_file_source_changed: false,
             active_preview: None,
             preview_generation: 0,
             auto_preview_attempted: None,
@@ -517,6 +522,20 @@ impl ReceiveUiState {
         }
     }
 
+    /// Drops stale inline loading or non-drift preview failure cards once a transfer
+    /// confirms source drift, while preserving already-decoded media previews.
+    pub fn clear_non_ready_inline_preview(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        if self.active_preview.as_ref().is_some_and(|preview| {
+            preview.inline
+                && matches!(
+                    preview.content,
+                    PreviewContent::Loading { .. } | PreviewContent::Failed { .. }
+                )
+        }) {
+            self.clear_preview(window, cx);
+        }
+    }
+
     pub fn update_labels(&self, locale: Language, cx: &mut gpui::App) {
         self.key_input.update(cx, |input, cx| {
             input.set_labels(
@@ -525,6 +544,18 @@ impl ReceiveUiState {
                 cx,
             );
         });
+    }
+
+    pub const fn is_single_file_source_changed(&self) -> bool {
+        self.single_file_source_changed
+    }
+
+    pub const fn mark_single_file_source_changed(&mut self) -> bool {
+        if self.single_file_source_changed {
+            return false;
+        }
+        self.single_file_source_changed = true;
+        true
     }
 
     pub fn reconcile_inline_transfer_op(&mut self, previous: &Model, current: &Model) {
@@ -540,6 +571,7 @@ impl ReceiveUiState {
             self.selection.clear();
             self.dismissed_dock_ops.clear();
             self.inline_transfer_op = None;
+            self.single_file_source_changed = false;
             self.auto_preview_attempted = None;
             self.browse_loading_visible = false;
             self.browse_loading_timer = None;

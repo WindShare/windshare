@@ -58,6 +58,25 @@ impl PreviewFailureReason {
         matches!(self, Self::RevisionChanged)
     }
 
+    /// Whether an inline preview error card should offer "Hide preview" to return
+    /// to the single-file download stage.
+    ///
+    /// `RevisionChanged` proves the sole file on this link can no longer be read,
+    /// so hiding the card must not resurrect doomed download or preview actions.
+    pub const fn allows_inline_dismiss(&self) -> bool {
+        !self.is_source_changed()
+    }
+
+    /// Whether an opportunistic `AutoPhoto` failure should clear silently instead
+    /// of surfacing an error card.
+    ///
+    /// Format, decode, timeout, and transient errors stay silent so automatic preview
+    /// never interrupts direct downloads; confirmed `RevisionChanged` surfaces because
+    /// the link itself cannot deliver the file.
+    pub const fn suppresses_auto_preview_error(&self) -> bool {
+        !self.is_source_changed()
+    }
+
     /// Whether downloading the original file on the current link remains viable.
     pub fn allows_original_download(&self) -> bool {
         !self.is_link_or_session_terminal()
@@ -556,19 +575,42 @@ impl Desktop {
             FetchOutcome::Cancelled | FetchOutcome::Deferred => {
                 self.receive_ui.clear_preview(Some(window), cx);
             }
-            FetchOutcome::Failed(reason) if automatic => {
+            FetchOutcome::Failed(reason) if automatic && reason.suppresses_auto_preview_error() => {
                 tracing::debug!(event = "desktop.auto_preview_deferred", generation, ?reason);
                 self.receive_ui.clear_preview(Some(window), cx);
             }
             FetchOutcome::Failed(reason) => {
+                let source_changed = reason.is_source_changed();
                 tracing::warn!(
                     event = "desktop.receive_preview_failed",
                     generation,
-                    ?reason
+                    automatic,
+                    source_changed,
+                    ?reason,
                 );
+                let mut latched_session = None;
                 if let Some(active) = self.receive_ui.active_preview.as_mut() {
+                    let is_inline = active.inline;
+                    let receive_session = active.session_id.clone();
                     active.content = PreviewContent::Failed { reason };
                     active.task = None;
+                    if is_inline && source_changed {
+                        latched_session = Some(receive_session);
+                    }
+                }
+                if let Some(receive_session) = latched_session
+                    && self.receive_ui.mark_single_file_source_changed()
+                {
+                    tracing::info!(
+                        event = "desktop.single_file_source_changed_latched",
+                        session = std::process::id(),
+                        receive_session = %receive_session,
+                        source = if automatic {
+                            "auto_preview"
+                        } else {
+                            "manual_preview"
+                        },
+                    );
                 }
             }
         }
