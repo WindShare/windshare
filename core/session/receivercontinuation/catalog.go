@@ -13,8 +13,8 @@ import (
 type cursorOpenPolicy uint8
 
 const (
-	// cursorOpenCached serves transfer discovery: consume-once prefetch ->
-	// immutable handshake root preload -> live session cursor.
+	// cursorOpenCached serves transfer discovery: immutable handshake root
+	// preload -> consume-once prefetch -> live session cursor.
 	cursorOpenCached cursorOpenPolicy = iota
 	// cursorOpenShapeProbe serves output shape resolution: immutable handshake
 	// root preload -> live on-demand cursor that records completed generations
