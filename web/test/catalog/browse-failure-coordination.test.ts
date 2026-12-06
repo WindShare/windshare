@@ -142,8 +142,8 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       const committed = await wideLoad
       expect(committed.pageCount).toBe(4)
 
-      // Revisiting the committed directory hits peekCachedPage synchronously with empty browse LRU.
-      expect(client.cachedBrowsePages(dirId)).toEqual([])
+      // Revisiting the committed directory hits both peekCachedPage and peekCachedPages synchronously.
+      expect(client.peekCachedPages(dirId).map(page => page.pageIndex)).toEqual([0, 1, 2, 3])
       expect(client.peekCachedPage(dirId, 0)?.pageIndex).toBe(0)
       expect(client.peekCachedPage(dirId, 3)?.pageIndex).toBe(3)
     } finally {

@@ -759,7 +759,7 @@ describe('folder offer probing and directory failure tolerance', () => {
     tree.loadedPages.length = 0
     const cachedCatalog = Object.freeze({
       browsePage: tree.catalog.browsePage,
-      cachedBrowsePages: (dirId: Uint8Array) =>
+      peekCachedPages: (dirId: Uint8Array) =>
         encodeBase64Url(dirId) === tree.rootIdText ? [page5] : [],
     })
     const policy = new SelectionPolicy(false)

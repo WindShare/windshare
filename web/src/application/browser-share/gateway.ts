@@ -4,11 +4,7 @@ import {
   CatalogClient,
   type CatalogScanProgressListener,
 } from '../../catalog/client'
-import {
-  MemoryCatalogPageStore,
-  type CatalogPageStore,
-} from '../../catalog/page-store'
-import { type CatalogEntry, type ShareDescriptor } from '../../catalog/records'
+import { type CatalogEntry, type CatalogPage, type ShareDescriptor } from '../../catalog/records'
 import {
   SelectionPolicy,
   type FrozenSelectionPolicy,
@@ -88,6 +84,8 @@ export class JoinedBrowserShare {
   }
   readonly #supervisor: ReceiverReconnectSupervisor
   readonly #catalog: CatalogClient
+  #prefetchController: AbortController | undefined
+  #prefetchGeneration = 0
   #closeTask: Promise<void> | undefined
 
   constructor(options: {
@@ -153,9 +151,44 @@ export class JoinedBrowserShare {
   async page(
     directory: BrowseDirectory,
     pageIndex: number,
-    options: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean } = {},
+    options: {
+      readonly signal?: AbortSignal
+      readonly explicitRetry?: boolean
+      readonly prefetchNext?: boolean
+    } = {},
   ): Promise<BrowsePage> {
-    const page = await this.#catalog.browsePage(directory.id, pageIndex, options)
+    const { signal, explicitRetry = false, prefetchNext = false } = options
+    const cancelReason = new DOMException('A newer browse request replaced this one', 'AbortError')
+    const prefetchGeneration = prefetchNext ? ++this.#prefetchGeneration : 0
+    const previousPrefetch = prefetchNext ? this.#takePrefetch() : undefined
+    if (explicitRetry) {
+      previousPrefetch?.abort(cancelReason)
+    }
+    let pending: Promise<CatalogPage>
+    try {
+      pending = this.#catalog.browsePage(directory.id, pageIndex, {
+        ...(signal === undefined ? {} : { signal }),
+        ...(explicitRetry ? { explicitRetry: true } : {}),
+      })
+    } finally {
+      if (!explicitRetry) {
+        // Release the prior prefetch handle AFTER browsePage synchronously
+        // attaches to any matching in-flight step so an in-flight prefetch
+        // seamlessly transfers ownership to `signal`, while an unrelated
+        // prefetch aborts immediately.
+        previousPrefetch?.abort(cancelReason)
+      }
+    }
+    const page = await pending
+    if (
+      prefetchNext &&
+      prefetchGeneration === this.#prefetchGeneration &&
+      this.#closeTask === undefined &&
+      !signal?.aborted &&
+      page.pageIndex + 1 < page.pageCount
+    ) {
+      this.#schedulePrefetch(directory, page.pageIndex + 1)
+    }
     return Object.freeze({
       directory,
       pageIndex: page.pageIndex,
@@ -180,16 +213,28 @@ export class JoinedBrowserShare {
     })
   }
 
-  prefetchPage(
-    directory: BrowseDirectory,
-    pageIndex: number,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    return this.#catalog.prefetchPage(
-      directory.id,
-      pageIndex,
-      signal === undefined ? {} : { signal },
-    )
+  cancelPrefetch(reason: unknown = new DOMException('Browse prefetch cancelled', 'AbortError')): void {
+    this.#prefetchGeneration += 1
+    this.#takePrefetch()?.abort(reason)
+  }
+
+  #takePrefetch(): AbortController | undefined {
+    const active = this.#prefetchController
+    this.#prefetchController = undefined
+    return active
+  }
+
+  #schedulePrefetch(directory: BrowseDirectory, pageIndex: number): void {
+    this.#takePrefetch()?.abort(new DOMException('Superseded by newer page prefetch', 'AbortError'))
+    const controller = new AbortController()
+    this.#prefetchController = controller
+    this.#catalog.prefetchPage(directory.id, pageIndex, { signal: controller.signal })
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.#prefetchController === controller) {
+          this.#prefetchController = undefined
+        }
+      })
   }
 
   beginPreviewConnectivity(): ConnectivityActivation {
@@ -274,6 +319,7 @@ export class JoinedBrowserShare {
       failures.push(error)
     }
     try {
+      this.cancelPrefetch(new DOMException('Joined share closed', 'AbortError'))
       this.#catalog.close()
     } catch (error) {
       failures.push(error)
@@ -351,7 +397,6 @@ export class BrowserReceiverGateway {
     let reportAdopted = false
     let relay: RelayReceiverConnection | undefined
     let session: ReceiverSessionRuntime | undefined
-    let store: CatalogPageStore | undefined
     let catalog: CatalogClient | undefined
     let supervisor: ReceiverReconnectSupervisor | undefined
     let sessionFactory: BrowserSessionFactory | undefined
@@ -397,11 +442,9 @@ export class BrowserReceiverGateway {
           this.#onContentLaneDetached,
         ),
       })
-      store = new MemoryCatalogPageStore()
       catalog = new CatalogClient({
         descriptor,
         operations: supervisor.catalogOperations,
-        store,
       })
       signal?.throwIfAborted()
       return new JoinedBrowserShare({
@@ -415,7 +458,6 @@ export class BrowserReceiverGateway {
       await cleanupFailedJoin({
         report: !reportAdopted || signal?.aborted ? report : undefined,
         catalog,
-        store,
         supervisor,
         session,
         relay,
@@ -447,7 +489,6 @@ export class BrowserReceiverGateway {
 async function cleanupFailedJoin(resources: {
   readonly report: ShareReport | undefined
   readonly catalog: CatalogClient | undefined
-  readonly store: CatalogPageStore | undefined
   readonly supervisor: ReceiverReconnectSupervisor | undefined
   readonly session: ReceiverSessionRuntime | undefined
   readonly relay: RelayReceiverConnection | undefined
@@ -459,7 +500,7 @@ async function cleanupFailedJoin(resources: {
     // The join failure remains the actionable cause; cleanup continues below.
   }
   try {
-    (resources.catalog ?? resources.store)?.close()
+    resources.catalog?.close()
   } catch {
     // The join failure remains the actionable cause; all other resources are
     // still closed below so a failed storage close cannot interrupt cleanup.

@@ -96,7 +96,7 @@ function makeBrowseTree(rootPages: readonly (readonly ProbeNodeSpec[])[]) {
     syntheticRootId: rootIdText,
   }) as unknown as ShareDescriptor
 
-  const catalog: Pick<CatalogClient, 'browsePage' | 'cachedBrowsePages'> = Object.freeze({
+  const catalog: Pick<CatalogClient, 'browsePage' | 'peekCachedPages'> = Object.freeze({
     browsePage: async (directoryId: Uint8Array, pageIndex: number) => {
       const idText = encodeBase64Url(directoryId)
       fetchedPages.push(`${idText}#${pageIndex}`)
@@ -104,7 +104,7 @@ function makeBrowseTree(rootPages: readonly (readonly ProbeNodeSpec[])[]) {
       if (page === undefined) throw new Error(`Missing page ${idText}#${pageIndex}`)
       return page
     },
-    cachedBrowsePages: (directoryId: Uint8Array) => {
+    peekCachedPages: (directoryId: Uint8Array) => {
       const idText = encodeBase64Url(directoryId)
       return Object.freeze([...(cachedByDir.get(idText) ?? [])])
     },
@@ -451,14 +451,14 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
     const gen2 = makeId(250)
     const gen2Text = encodeBase64Url(gen2)
     let liveRootReads = 0
-    const driftingCatalog: Pick<CatalogClient, 'browsePage' | 'cachedBrowsePages'> = Object.freeze({
+    const driftingCatalog: Pick<CatalogClient, 'browsePage' | 'peekCachedPages'> = Object.freeze({
       browsePage: async (directoryId: Uint8Array, pageIndex: number) => {
         const page = await tree.catalog.browsePage(directoryId, pageIndex)
         if (encodeBase64Url(directoryId) !== tree.rootIdText) return page
         liveRootReads += 1
         return Object.freeze({ ...page, generation: gen2, generationText: gen2Text })
       },
-      cachedBrowsePages: tree.catalog.cachedBrowsePages,
+      peekCachedPages: tree.catalog.peekCachedPages,
     })
 
     const policy = makeStaleHintPolicy([

@@ -48,7 +48,6 @@ function makeBrowseShare(
     page: async (directory: BrowseDirectory) => ({
       directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries,
     }),
-    prefetchPage: async () => undefined,
     inspectSelection: async () => ({
       kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: entries.length, knownBytes: 100n, complete: true,
     }),

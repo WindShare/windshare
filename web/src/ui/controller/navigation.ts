@@ -28,7 +28,6 @@ export class BrowserNavigationCoordinator {
   #directories: BrowseDirectory[] = []
   #entries = new Map<string, CatalogEntry>()
   #navigation: AbortController | undefined
-  #prefetch: { readonly key: string; readonly controller: AbortController } | undefined
   #pendingNavigationKey: string | undefined
   #loadingDirectory: BrowseDirectory | undefined
   #retryableBrowse: RetryableBrowseRequest | undefined
@@ -52,7 +51,7 @@ export class BrowserNavigationCoordinator {
   cancel(reason: unknown): void {
     this.#navigation?.abort(reason)
     this.#navigation = undefined
-    this.#cancelPrefetch(reason)
+    this.#options.currentJoinedShare()?.cancelPrefetch?.(reason)
     this.#pendingNavigationKey = undefined
     this.#loadingDirectory = undefined
     this.#retryableBrowse = undefined
@@ -121,23 +120,7 @@ export class BrowserNavigationCoordinator {
     if (this.#isDuplicateNavigation(navigationKey)) return
 
     this.#navigation?.abort(new DOMException('A newer browse request replaced this one', 'AbortError'))
-    const targetPrefetchKey = this.#prefetchKey(joined, directory, pageIndex)
-    const adoptedPrefetch = !explicitRetry && this.#prefetch?.key === targetPrefetchKey
-      ? this.#prefetch
-      : undefined
-    if (adoptedPrefetch === undefined) {
-      this.#cancelPrefetch(new DOMException('A newer browse request replaced this one', 'AbortError'))
-    }
     const navigation = new AbortController()
-    if (adoptedPrefetch !== undefined) {
-      // Keep matching in-flight prefetch alive so joined.page joins its RPC,
-      // while ensuring cancellation of this navigation aborts it too.
-      navigation.signal.addEventListener('abort', () => {
-        if (this.#prefetch === adoptedPrefetch) {
-          this.#cancelPrefetch(navigation.signal.reason)
-        }
-      }, { once: true })
-    }
     this.#navigation = navigation
     this.#pendingNavigationKey = navigationKey
     this.#loadingDirectory = directory
@@ -149,11 +132,11 @@ export class BrowserNavigationCoordinator {
         directoryRetryable: false,
       })
     }
-    let committedPage: BrowsePage | undefined
     try {
       const page = await joined.page(directory, pageIndex, {
         signal: navigation.signal,
         explicitRetry,
+        prefetchNext: true,
       })
       navigation.signal.throwIfAborted()
       if (!this.#canPublish(navigation, joined)) return
@@ -163,25 +146,14 @@ export class BrowserNavigationCoordinator {
       this.#options.onPageCommitted?.(page)
       this.#retryableBrowse = undefined
       this.publishPage(page)
-      committedPage = page
     } catch (error) {
       this.#settleNavigationFailure(navigation, directory, pageIndex, candidateRoute, error)
     } finally {
-      if (this.#prefetch === adoptedPrefetch) this.#prefetch = undefined
       if (this.#navigation === navigation) {
         this.#loadingDirectory = undefined
         this.#pendingNavigationKey = undefined
         this.#navigation = undefined
       }
-    }
-    if (
-      committedPage !== undefined &&
-      committedPage.pageIndex + 1 < committedPage.pageCount &&
-      this.#page === committedPage &&
-      this.#options.currentJoinedShare() === joined &&
-      !this.#options.isDisposed()
-    ) {
-      this.#scheduleNextPagePrefetch(joined, directory, committedPage.pageIndex + 1)
     }
   }
 
@@ -229,35 +201,6 @@ export class BrowserNavigationCoordinator {
       pageIndex,
       explicitRetry,
     ])
-  }
-
-  #prefetchKey(joined: JoinedBrowserShare, directory: BrowseDirectory, pageIndex: number): string {
-    return JSON.stringify([joined.recoveryIdentity, directory.idText, pageIndex])
-  }
-
-  #cancelPrefetch(reason: unknown): void {
-    const active = this.#prefetch
-    if (active === undefined) return
-    this.#prefetch = undefined
-    active.controller.abort(reason)
-  }
-
-  #scheduleNextPagePrefetch(
-    joined: JoinedBrowserShare,
-    directory: BrowseDirectory,
-    pageIndex: number,
-  ): void {
-    const key = this.#prefetchKey(joined, directory, pageIndex)
-    if (this.#prefetch?.key === key) return
-    this.#cancelPrefetch(new DOMException('Superseded by newer page prefetch', 'AbortError'))
-    const controller = new AbortController()
-    const next = { key, controller }
-    this.#prefetch = next
-    joined.prefetchPage(directory, pageIndex, controller.signal)
-      .catch(() => undefined)
-      .finally(() => {
-        if (this.#prefetch === next) this.#prefetch = undefined
-      })
   }
 
   #isDuplicateNavigation(key: string): boolean {

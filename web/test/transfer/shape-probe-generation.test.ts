@@ -116,7 +116,7 @@ describe('selection shape probing generation consistency', () => {
     const fetchedPages: string[] = []
     let cachedRoot: readonly CatalogPage[] = [gen1Pages[2]!]
     const catalog = Object.freeze({
-      cachedBrowsePages: (dirId: Uint8Array) =>
+      peekCachedPages: (dirId: Uint8Array) =>
         encodeBase64Url(dirId) === rootIdText ? cachedRoot : [],
       browsePage: async (dirId: Uint8Array, pageIndex: number) => {
         expect(encodeBase64Url(dirId)).toBe(rootIdText)
@@ -164,7 +164,7 @@ describe('selection shape probing generation consistency', () => {
     const gen2Pages = makeSyntheticPages(shareInstance, rootId, 212, [[fileA], [fileOther]])
 
     const catalog = Object.freeze({
-      cachedBrowsePages: (dirId: Uint8Array) =>
+      peekCachedPages: (dirId: Uint8Array) =>
         encodeBase64Url(dirId) === rootIdText ? [gen1Pages[1]!] : [],
       browsePage: async (_dirId: Uint8Array, pageIndex: number) => gen2Pages[pageIndex]!,
     })
@@ -216,7 +216,7 @@ describe('selection shape probing generation consistency', () => {
       await client.browsePage(rootId, 0)
       await client.browsePage(rootId, 1)
       await client.browsePage(rootId, 2)
-      expect(client.cachedBrowsePages(rootId).map(page => page.pageIndex)).toEqual([2])
+      expect(client.peekCachedPages(rootId).map(page => page.pageIndex)).toEqual([2])
 
       // Remote switches to G2 before selection probing falls back to evicted page 0.
       activePages = gen2Pages
@@ -351,7 +351,7 @@ describe('selection shape probing generation consistency', () => {
     ])
     let browseCalls = 0
     const catalog = Object.freeze({
-      cachedBrowsePages: (dirId: Uint8Array) =>
+      peekCachedPages: (dirId: Uint8Array) =>
         encodeBase64Url(dirId) === rootIdText ? [gen1Pages[1]!] : [],
       browsePage: async () => {
         browseCalls += 1

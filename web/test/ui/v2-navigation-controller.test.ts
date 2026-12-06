@@ -68,8 +68,6 @@ class NavigableJoinedShare {
     return result.promise
   }
 
-  async prefetchPage(): Promise<void> {}
-
   subscribeCatalogScanProgress(): () => void {
     return () => undefined
   }
@@ -415,16 +413,16 @@ describe('v2 receiver capability lifecycle', () => {
     await controller.dispose()
   })
 
-  it('prefetches the next page after rendering, adopts matching prefetch on flip, skips loading flash on cache hits, and aborts prefetch when leaving', async () => {
+  it('delegates interactive next-page prefetch to JoinedBrowserShare, skips loading flash on cache hits, and forwards cancelPrefetch', async () => {
     const root = directory(1, 'root', [], ['root'])
     const other = directory(2, 'other', ['Other'], ['root', 'other'])
-    const prefetches: Array<{
+    const pageCalls: Array<{
       readonly directoryId: string
       readonly pageIndex: number
-      readonly signal: AbortSignal | undefined
-      readonly gate: Deferred<void>
+      readonly explicitRetry: boolean | undefined
+      readonly prefetchNext: boolean | undefined
     }> = []
-    const page1Gate = deferred<BrowsePage>()
+    const cancelReasons: unknown[] = []
     const cached = new Map<string, BrowsePage>()
 
     const makePage = (dir: BrowseDirectory, pageIndex: number): BrowsePage => Object.freeze({
@@ -440,18 +438,23 @@ describe('v2 receiver capability lifecycle', () => {
       selection: new SelectionPolicy(true),
       peekCachedPage: (dir: BrowseDirectory, pageIndex: number): BrowsePage | undefined =>
         cached.get(`${dir.idText}#${pageIndex}`),
-      page: async (dir: BrowseDirectory, pageIndex: number): Promise<BrowsePage> => {
-        if (dir.idText === 'root' && pageIndex === 1) {
-          return page1Gate.promise
-        }
+      page: async (
+        dir: BrowseDirectory,
+        pageIndex: number,
+        options: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean; readonly prefetchNext?: boolean } = {},
+      ): Promise<BrowsePage> => {
+        pageCalls.push({
+          directoryId: dir.idText,
+          pageIndex,
+          explicitRetry: options.explicitRetry,
+          prefetchNext: options.prefetchNext,
+        })
         const page = makePage(dir, pageIndex)
         cached.set(`${dir.idText}#${pageIndex}`, page)
         return page
       },
-      prefetchPage: (dir: BrowseDirectory, pageIndex: number, signal?: AbortSignal): Promise<void> => {
-        const gate = deferred<void>()
-        prefetches.push({ directoryId: dir.idText, pageIndex, signal, gate })
-        return gate.promise
+      cancelPrefetch: (reason: unknown): void => {
+        cancelReasons.push(reason)
       },
     } as unknown as JoinedBrowserShare
 
@@ -468,28 +471,14 @@ describe('v2 receiver capability lifecycle', () => {
       publicError: String,
     })
 
-    // Page 0 renders immediately with exact omittedCount and starts prefetching page 1.
+    // Page 0 renders immediately with exact omittedCount and opts into next-page prefetch.
     await coordinator.loadPage(root, 0, [root])
     expect(snapshot.pageIndex).toBe(0)
     expect(snapshot.pageCount).toBe(3)
     expect(snapshot.omittedCount).toBe(2n)
-    expect(prefetches).toHaveLength(1)
-    expect(prefetches[0]).toMatchObject({ directoryId: 'root', pageIndex: 1 })
-    expect(prefetches[0]!.signal?.aborted).toBe(false)
-
-    // Navigating to page 1 adopts the matching in-flight prefetch without aborting it.
-    const navPage1 = coordinator.loadPage(root, 1, [root])
-    expect(prefetches[0]!.signal?.aborted).toBe(false)
-
-    page1Gate.resolve(makePage(root, 1))
-    prefetches[0]!.gate.resolve()
-    await navPage1
-
-    // Page 1 publishes and schedules prefetch for page 2.
-    expect(snapshot.pageIndex).toBe(1)
-    expect(prefetches).toHaveLength(2)
-    expect(prefetches[1]).toMatchObject({ directoryId: 'root', pageIndex: 2 })
-    expect(prefetches[1]!.signal?.aborted).toBe(false)
+    expect(pageCalls).toEqual([
+      { directoryId: 'root', pageIndex: 0, explicitRetry: false, prefetchNext: true },
+    ])
 
     // Flipping back to cached page 0 skips the loading notice flicker.
     publishedBrowseKinds.length = 0
@@ -497,11 +486,19 @@ describe('v2 receiver capability lifecycle', () => {
     expect(snapshot.pageIndex).toBe(0)
     expect(publishedBrowseKinds).toEqual(['ready'])
 
-    // Navigating to a different directory cancels the pending page 1 prefetch immediately.
+    // Navigating to a different directory passes prefetchNext and updates omittedCount.
     await coordinator.loadPage(other, 0, [root, other])
-    expect(prefetches.at(-1)!.signal?.aborted).toBe(true)
     expect(snapshot.omittedCount).toBe(0n)
-    coordinator.cancel(new DOMException('Done', 'AbortError'))
+    expect(pageCalls.at(-1)).toEqual({
+      directoryId: 'other',
+      pageIndex: 0,
+      explicitRetry: false,
+      prefetchNext: true,
+    })
+
+    const cancelReason = new DOMException('Done', 'AbortError')
+    coordinator.cancel(cancelReason)
+    expect(cancelReasons).toEqual([cancelReason])
   })
 })
 

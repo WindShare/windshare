@@ -93,7 +93,7 @@ vi.mock('../../src/receiver/supervisor', () => ({
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { defaultICEEndpointPool } from '../../src/connectivity/ice-policy/defaults'
 import { resolveLinkRelays } from '../../src/application/network/resolve'
-import { MemoryCatalogPageStore, type CommittedDirectory } from '../../src/catalog/page-store'
+import type { CommittedDirectory } from '../../src/catalog/page-store'
 import type { CatalogPage } from '../../src/catalog/records'
 import { planArtifactOffers } from '../../src/output/backends/contract'
 import {
@@ -150,7 +150,7 @@ describe('v2 browser gateway connectivity injection', () => {
     expect(options?.onBlockFetched).toBe(onBlockFetched)
     expect(options?.onContentLaneAdmitted).toBe(onContentLaneAdmitted)
     expect(options?.onContentLaneDetached).toBe(onContentLaneDetached)
-    expect(captured.catalogOptions.at(-1)?.store).toBeInstanceOf(MemoryCatalogPageStore)
+    expect(captured.catalogOptions.at(-1)?.store).toBeUndefined()
     await joined.close()
   })
 })

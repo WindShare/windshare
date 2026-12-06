@@ -19,10 +19,11 @@ import type { CatalogClientRuntime } from './runtime'
 interface BrowseStepFlight {
   readonly key: string
   readonly directoryIdText: string
+  readonly epoch: number
   readonly controller: AbortController
   readonly promise: Promise<CatalogPage>
   waiters: number
-  invalidated: boolean
+  settled: boolean
 }
 
 interface AdvanceStepOptions {
@@ -49,16 +50,12 @@ export class CatalogBrowseCoordinator {
 
   constructor(runtime: CatalogClientRuntime) {
     this.#runtime = runtime
-    this.#runtime.setDirectoryInvalidationHandler((directoryIdText) => {
-      this.#invalidateFlights(directoryIdText)
-    })
   }
 
   abortAndCollectPending(reason: unknown): readonly Promise<unknown>[] {
     this.#flights.clear()
     const pending: Promise<unknown>[] = []
     for (const flight of this.#pendingFlights) {
-      flight.invalidated = true
       if (!flight.controller.signal.aborted) {
         flight.controller.abort(reason)
       }
@@ -111,17 +108,8 @@ export class CatalogBrowseCoordinator {
     }
   }
 
-  #invalidateFlights(directoryIdText: string): void {
-    // Mark every unsettled flight for this directory as invalidated without
-    // aborting in-flight primary browse waiters, so late settlements return
-    // cleanly to their callers while never resurrecting cleared browse cache state.
-    for (const flight of this.#pendingFlights) {
-      if (flight.directoryIdText !== directoryIdText) continue
-      flight.invalidated = true
-      if (this.#flights.get(flight.key) === flight) {
-        this.#flights.delete(flight.key)
-      }
-    }
+  #isFlightInvalidated(flight: BrowseStepFlight): boolean {
+    return this.#runtime.closed || this.#runtime.directoryEpoch(flight.directoryIdText) !== flight.epoch
   }
 
   async #advanceToPage(
@@ -281,7 +269,9 @@ export class CatalogBrowseCoordinator {
 
   #activeFlight(directoryIdText: string, pageIndex: number): BrowseStepFlight | undefined {
     const flight = this.#flights.get(flightKey(directoryIdText, pageIndex))
-    if (flight === undefined || flight.invalidated || flight.controller.signal.aborted) return undefined
+    if (flight === undefined || this.#isFlightInvalidated(flight) || flight.controller.signal.aborted) {
+      return undefined
+    }
     return flight
   }
 
@@ -302,10 +292,11 @@ export class CatalogBrowseCoordinator {
     const flight: BrowseStepFlight = {
       key,
       directoryIdText,
+      epoch: this.#runtime.directoryEpoch(directoryIdText),
       controller,
       promise: Promise.resolve() as unknown as Promise<CatalogPage>,
       waiters: 0,
-      invalidated: false,
+      settled: false,
     }
     this.#pendingFlights.add(flight)
     const promise = this.#executeStep(
@@ -317,6 +308,7 @@ export class CatalogBrowseCoordinator {
       options.explicitRetry,
       controller.signal,
     ).finally(() => {
+      flight.settled = true
       speculativeRelease?.()
       if (this.#flights.get(key) === flight) {
         this.#flights.delete(key)
@@ -326,7 +318,7 @@ export class CatalogBrowseCoordinator {
     // Prevent unhandled rejections if the sole waiter aborts before rejection settles.
     promise.catch(() => undefined)
     const activeFlight: BrowseStepFlight = Object.assign(flight, { promise })
-    if (!activeFlight.invalidated) {
+    if (!this.#isFlightInvalidated(activeFlight)) {
       this.#flights.set(key, activeFlight)
     }
     return this.#awaitFlight(activeFlight, options.signal)
@@ -363,7 +355,10 @@ export class CatalogBrowseCoordinator {
         if (speculativeRelease === undefined) {
           const committed = this.#runtime.tryLoadCommittedPage(directoryIdText, request.pageIndex)
           if (committed !== undefined) return committed
-          this.#runtime.checkCachedFailure(directoryIdText, flight.invalidated ? false : explicitRetry)
+          this.#runtime.checkCachedFailure(
+            directoryIdText,
+            this.#isFlightInvalidated(flight) ? false : explicitRetry,
+          )
         }
         opened = await this.#runtime.fetchAndDecodePage(request, signal)
       } finally {
@@ -376,7 +371,7 @@ export class CatalogBrowseCoordinator {
       validator.accept(page)
       this.#runtime.publishVerifiedBrowsePage(
         directoryIdText,
-        () => !flight.invalidated,
+        () => !this.#isFlightInvalidated(flight),
         page,
         validator,
       )
@@ -407,35 +402,51 @@ export class CatalogBrowseCoordinator {
       this.#runtime.invalidateDirectory(directoryIdText)
       return await this.#runtime.failProtocol(error.reason)
     }
-    if (error instanceof DirectoryFailureError && !flight.invalidated) {
+    if (error instanceof DirectoryFailureError && !this.#isFlightInvalidated(flight)) {
       this.#runtime.recordDirectoryFailure(
         directoryIdText,
         error.failure,
-        () => !flight.invalidated,
+        () => !this.#isFlightInvalidated(flight),
       )
     }
     throw error
+  }
+
+  #releaseFlightWaiter(flight: BrowseStepFlight): void {
+    flight.waiters -= 1
+    if (flight.waiters === 0) {
+      // Detach immediately before aborting so a rapid follow-up request on the
+      // same (directory, page) starts a clean RPC instead of inheriting this AbortError.
+      if (this.#flights.get(flight.key) === flight) {
+        this.#flights.delete(flight.key)
+      }
+      if (!flight.settled && !flight.controller.signal.aborted) {
+        flight.controller.abort(new DOMException('Last catalog waiter left', 'AbortError'))
+      }
+    }
   }
 
   async #awaitFlight(
     flight: BrowseStepFlight,
     signal: AbortSignal | undefined,
   ): Promise<CatalogPage> {
+    signal?.throwIfAborted()
     flight.waiters += 1
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      this.#releaseFlightWaiter(flight)
+    }
+    // Detach synchronously on abort so cancelling a superseded waiter (such as
+    // a speculative prefetch) immediately drops its reference count before the
+    // caller invokes the next browsePage in the same turn.
+    signal?.addEventListener('abort', release, { once: true })
     try {
       return await awaitWithAbort(flight.promise, signal)
     } finally {
-      flight.waiters -= 1
-      if (flight.waiters === 0) {
-        // Detach immediately before aborting so a rapid follow-up request on the
-        // same (directory, page) starts a clean RPC instead of inheriting this AbortError.
-        if (this.#flights.get(flight.key) === flight) {
-          this.#flights.delete(flight.key)
-        }
-        if (!flight.controller.signal.aborted) {
-          flight.controller.abort(new DOMException('Last catalog waiter left', 'AbortError'))
-        }
-      }
+      signal?.removeEventListener('abort', release)
+      release()
     }
   }
 }

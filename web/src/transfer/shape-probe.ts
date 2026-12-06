@@ -45,7 +45,7 @@ const SHAPE_GUIDED_DIRECTORY_LIMIT = CATALOG_PATH_DEPTH + 1
 // cross-generation splicing without looping indefinitely on oscillating senders.
 const SHAPE_GENERATION_CHANGE_RETRIES = 1
 
-type ShapeProbeCatalog = Pick<CatalogClient, 'browsePage'> & Partial<Pick<CatalogClient, 'cachedBrowsePages'>>
+type ShapeProbeCatalog = Pick<CatalogClient, 'browsePage'> & Partial<Pick<CatalogClient, 'peekCachedPages'>>
 
 interface DirectoryScanProgress {
   readonly scannedPages: Set<number>
@@ -86,7 +86,7 @@ interface ProbeContext {
   readonly catalog: ShapeProbeCatalog
   readonly selection: FrozenSelectionPolicy
   readonly tracker: SelectionDiscoveryTracker
-  readonly useBrowseCache: boolean
+  readonly useCachedPages: boolean
   readonly visited: Set<string>
   readonly queues: DiscoveryQueues<ProbeFrame>
   readonly state: ProbeState
@@ -133,7 +133,7 @@ async function inspectSelectionShapeAttempt(
   catalog: ShapeProbeCatalog,
   selection: FrozenSelectionPolicy,
   rootSelected: boolean,
-  useBrowseCache: boolean,
+  useCachedPages: boolean,
   signal: AbortSignal,
 ): Promise<SelectionShape> {
   signal.throwIfAborted()
@@ -143,14 +143,14 @@ async function inspectSelectionShapeAttempt(
   }
 
   // When the root itself is unselected, let probeSelectionSubtree check verified
-  // cached browse pages first so selecting items on a later page of a wide root
-  // never re-fetches an evicted page 0 or thrashes the browse LRU.
-  const cachedRootPages = useBrowseCache && !rootSelected
-    ? catalog.cachedBrowsePages?.(descriptor.syntheticRoot)
+  // cached pages first so selecting items on a later page of a wide root never
+  // re-fetches an evicted page 0 or thrashes the browse LRU.
+  const cachedRootPages = useCachedPages && !rootSelected
+    ? catalog.peekCachedPages?.(descriptor.syntheticRoot)
     : undefined
   if (cachedRootPages !== undefined && cachedRootPages.length > 0) {
     const cachedPage0 = cachedRootPages.find(page => page.pageIndex === 0)
-    return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, cachedPage0, useBrowseCache, signal)
+    return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, cachedPage0, useCachedPages, signal)
   }
 
   const rootFirstPage = await catalog.browsePage(descriptor.syntheticRoot, 0, { signal })
@@ -173,7 +173,7 @@ async function inspectSelectionShapeAttempt(
     }
   }
 
-  return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, rootFirstPage, useBrowseCache, signal)
+  return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, rootFirstPage, useCachedPages, signal)
 }
 
 async function probeSelectionSubtree(
@@ -183,14 +183,14 @@ async function probeSelectionSubtree(
   tracker: SelectionDiscoveryTracker,
   rootSelected: boolean,
   rootFirstPage: CatalogPage | undefined,
-  useBrowseCache: boolean,
+  useCachedPages: boolean,
   signal: AbortSignal,
 ): Promise<SelectionShape> {
   const ctx: ProbeContext = {
     catalog,
     selection,
     tracker,
-    useBrowseCache,
+    useCachedPages,
     visited: new Set<string>([descriptor.syntheticRootId]),
     queues: new DiscoveryQueues<ProbeFrame>(),
     state: {
@@ -288,7 +288,7 @@ async function loadProbePage(
 async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: boolean): Promise<void> {
   const queuedGuidedChildren = new Set<string>()
   const initialScan = dir.resume ?? (
-    ctx.useBrowseCache && !dir.selected && ctx.tracker.hasRemainingTargets
+    ctx.useCachedPages && !dir.selected && ctx.tracker.hasRemainingTargets
       ? probeCachedDirectoryPages(ctx, dir, guided, queuedGuidedChildren)
       : undefined
   )
@@ -394,7 +394,7 @@ function probeCachedDirectoryPages(
   guided: boolean,
   queuedGuidedChildren: Set<string>,
 ): DirectoryScanProgress | undefined {
-  const cached = ctx.catalog.cachedBrowsePages?.(dir.id)
+  const cached = ctx.catalog.peekCachedPages?.(dir.id)
   if (cached === undefined || cached.length === 0) return undefined
   const expectedGeneration = dir.firstPage?.generationText ?? cached[0]!.generationText
   const candidates = dir.firstPage === undefined ? cached : [dir.firstPage, ...cached]

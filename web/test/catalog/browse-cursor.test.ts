@@ -112,7 +112,7 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
       expect(page0.pageCount).toBe(4)
       expect(page0.omittedCount).toBe(3n)
       expect(client.peekCachedPage(dirId, 0)?.pageIndex).toBe(0)
-      expect(client.cachedBrowsePages(dirId).map(page => page.pageIndex)).toEqual([0])
+      expect(client.peekCachedPages(dirId).map(page => page.pageIndex)).toEqual([0])
       expect(store.loadDirectory(dirIdText)).toBeUndefined()
 
       // Cached page 0 returns without another RPC.
@@ -688,8 +688,8 @@ describe('browse directory invalidation boundary', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      // Single cursor slot proves a resurrected dirA cursor would evict dirB's parked cursor.
-      browseCacheLimits: { maxDirs: 4, maxBytes: 64 * 1024, maxCursors: 1 },
+      // Single dir and cursor slots prove a resurrected dirA entry would evict dirB's page or cursor.
+      browseCacheLimits: { maxDirs: 1, maxBytes: 64 * 1024, maxCursors: 1 },
       operations: {
         fetchPage: async (request) => {
           if (request.directoryId[0] === dirB[0]) {
@@ -716,16 +716,17 @@ describe('browse directory invalidation boundary', () => {
       // Commit dirA via loadDirectory while prefetchPage(dirA, 1) is still in flight.
       const committedA = await client.loadDirectory(dirA)
       expect(committedA.pageCount).toBe(3)
-      expect(client.cachedBrowsePages(dirA)).toEqual([])
+      expect(client.peekCachedPages(dirA).map(page => page.pageIndex)).toEqual([0, 1, 2])
 
-      // Park dirB's cursor in the sole global cursor slot, then let stale dirA prefetch settle.
+      // Park dirB's page and cursor in the sole browse LRU slots, then let stale dirA prefetch settle.
       await client.browsePage(dirB, 0)
       releasePrefetch.resolve()
       await inFlightPrefetch
 
-      // Committed directory pages stay synchronously peekable without resurrecting browse LRU state.
+      // Committed dirA pages stay synchronously peekable without resurrecting into browse LRU or evicting dirB.
       expect(client.peekCachedPage(dirA, 1)?.pageIndex).toBe(1)
-      expect(client.cachedBrowsePages(dirA)).toEqual([])
+      expect(client.peekCachedPages(dirA).map(page => page.pageIndex)).toEqual([0, 1, 2])
+      expect(client.peekCachedPage(dirB, 0)?.pageIndex).toBe(0)
 
       // Advancing dirB to page 1 must reuse its parked cursor without rewinding to page 0.
       const pageB1 = await client.browsePage(dirB, 1)
@@ -793,7 +794,7 @@ describe('browse directory invalidation boundary', () => {
       expect(pageA1.pageIndex).toBe(1)
       expect(pageB0.pageIndex).toBe(0)
       expect(client.peekCachedPage(dirA, 0)?.pageIndex).toBe(0)
-      expect(client.cachedBrowsePages(dirA)).toEqual([])
+      expect(client.peekCachedPages(dirA).map(page => page.pageIndex)).toEqual([0, 1, 2])
       expect(client.peekCachedPage(dirB, 0)?.pageIndex).toBe(0)
     } finally {
       client.close()
@@ -852,7 +853,7 @@ describe('browse directory invalidation boundary', () => {
       releasePrefetch.resolve()
       await stalePrefetch
 
-      expect(client.cachedBrowsePages(dirId)).toEqual([])
+      expect(client.peekCachedPages(dirId)).toEqual([])
       await expect(client.browsePage(dirId, 1)).rejects.toBeInstanceOf(DirectoryFailureError)
 
       // After backoff, a fresh explicit retry started after invalidation must cache normally.
@@ -907,7 +908,7 @@ describe('browse directory invalidation boundary', () => {
       const page2 = await browsePage2
       expect(page2.pageIndex).toBe(2)
       expect(fetchedIndices).toEqual([0, 0, 1, 2])
-      expect(client.cachedBrowsePages(dirId)).toEqual([])
+      expect(client.peekCachedPages(dirId).map(page => page.pageIndex)).toEqual([0, 1, 2])
       expect(client.peekCachedPage(dirId, 2)?.pageIndex).toBe(2)
     } finally {
       client.close()
@@ -990,7 +991,7 @@ describe('global page-level LRU eviction and rewind cursor stability', () => {
       // Entering SubFolder on page 5 must only evict Home's coldest page (page 2), keeping page 5 hot.
       const subLoaded = await client.browsePage(subId, 0)
       expect(client.peekCachedPage(homeId, 5)?.pageIndex).toBe(5)
-      expect(client.cachedBrowsePages(homeId).length).toBeGreaterThanOrEqual(2)
+      expect(client.peekCachedPages(homeId).length).toBeGreaterThanOrEqual(2)
 
       fetched.length = 0
       const policy = new SelectionPolicy(false)

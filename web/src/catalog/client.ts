@@ -10,10 +10,11 @@ import {
   type CatalogScanProgressListener,
 } from './errors'
 import { runBoundedPagePipeline } from './page-pipeline'
-import type {
-  CatalogDirectoryStaging,
-  CatalogPageStore,
-  CommittedDirectory,
+import {
+  MemoryCatalogPageStore,
+  type CatalogDirectoryStaging,
+  type CatalogPageStore,
+  type CommittedDirectory,
 } from './page-store'
 import {
   CatalogPageValidationError,
@@ -45,7 +46,7 @@ export { MAXIMUM_CONCURRENT_DIRECTORY_LOADS } from './runtime'
 export interface CatalogClientOptions {
   readonly descriptor: ShareDescriptor
   readonly operations: CatalogOperationClient
-  readonly store: CatalogPageStore
+  readonly store?: CatalogPageStore
   readonly now?: () => number
   /**
    * Bounds concurrent primary directory operations (`loadDirectory` and
@@ -84,7 +85,7 @@ export class CatalogClient {
     this.#runtime = new CatalogClientRuntime({
       descriptor: options.descriptor,
       operations: options.operations,
-      store: options.store,
+      store: options.store ?? new MemoryCatalogPageStore(),
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.maximumConcurrentLoads === undefined ? {} : { maximumConcurrentLoads: options.maximumConcurrentLoads }),
       ...(options.browseCacheLimits === undefined ? {} : { browseCacheLimits: options.browseCacheLimits }),
@@ -173,11 +174,15 @@ export class CatalogClient {
     return this.#runtime.peekCachedPage(directoryIdText, pageIndex)
   }
 
-  /** Returns verified pages currently held in the browse LRU for this directory. */
-  cachedBrowsePages(directoryId: Uint8Array): readonly CatalogPage[] {
+  /**
+   * Synchronously returns all verified in-memory pages currently cached for a
+   * directory across committed transfer storage and the browse LRU, in ascending
+   * pageIndex order without I/O or LRU mutation.
+   */
+  peekCachedPages(directoryId: Uint8Array): readonly CatalogPage[] {
     if (this.#runtime.closed) return Object.freeze([])
     const directoryIdText = identityText(directoryId, 'directory ID')
-    return this.#runtime.browseCache.cachedPages(directoryIdText)
+    return this.#runtime.peekCachedPages(directoryIdText)
   }
 
   prefetchPage(

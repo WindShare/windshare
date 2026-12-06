@@ -80,8 +80,6 @@ export class FakeJoined {
     }
   }
 
-  async prefetchPage(): Promise<void> {}
-
   subscribeCatalogScanProgress(listener: CatalogScanProgressListener): () => void {
     this.#scanProgress = listener
     return () => {

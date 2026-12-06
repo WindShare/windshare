@@ -61,7 +61,6 @@ export class CatalogClientRuntime {
   readonly #now: () => number
   readonly #progressListeners = new Set<CatalogScanProgressListener>()
   readonly #directoryEpochs = new Map<string, number>()
-  #onDirectoryInvalidated: ((directoryIdText: string) => void) | undefined
   #closed = false
 
   constructor(options: CatalogRuntimeOptions) {
@@ -81,10 +80,6 @@ export class CatalogClientRuntime {
 
   get closed(): boolean {
     return this.#closed
-  }
-
-  setDirectoryInvalidationHandler(handler: (directoryIdText: string) => void): void {
-    this.#onDirectoryInvalidated = handler
   }
 
   directoryEpoch(directoryIdText: string): number {
@@ -154,6 +149,25 @@ export class CatalogClientRuntime {
       return this.store.loadPage(committed, pageIndex)
     }
     return this.browseCache.peekPage(directoryIdText, pageIndex)
+  }
+
+  /**
+   * Synchronously returns all verified in-memory pages currently cached for a
+   * directory (committed transfer storage first, then browse LRU) in ascending
+   * pageIndex order without perturbing LRU recency.
+   */
+  peekCachedPages(directoryIdText: string): readonly CatalogPage[] {
+    if (this.#closed) return Object.freeze([])
+    const committed = this.store.loadDirectory(directoryIdText)
+    if (committed !== undefined) {
+      const pages: CatalogPage[] = []
+      for (let pageIndex = 0; pageIndex < committed.pageCount; pageIndex += 1) {
+        const page = this.store.loadPage(committed, pageIndex)
+        if (page !== undefined) pages.push(page)
+      }
+      return Object.freeze(pages)
+    }
+    return this.browseCache.cachedPages(directoryIdText)
   }
 
   /**
@@ -270,7 +284,6 @@ export class CatalogClientRuntime {
   invalidateDirectory(directoryIdText: string): void {
     this.#directoryEpochs.set(directoryIdText, (this.#directoryEpochs.get(directoryIdText) ?? 0) + 1)
     this.browseCache.delete(directoryIdText)
-    this.#onDirectoryInvalidated?.(directoryIdText)
   }
 
   async fetchAndDecodePage(

@@ -84,7 +84,6 @@ function makeJoinedShare(seed: number, report?: ShareReport, onClose?: () => voi
     page: async (directory: BrowseDirectory) => ({
       directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [entry],
     }),
-    prefetchPage: async () => undefined,
     inspectSelection: async () => ({
       kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 1, knownBytes: 16n, complete: true,
     }),

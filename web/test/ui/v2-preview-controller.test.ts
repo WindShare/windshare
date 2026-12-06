@@ -254,7 +254,6 @@ describe('v2 preview click controller boundary', () => {
           entries: [entry],
         }
       },
-      prefetchPage: async () => undefined,
       inspectSelection: () => new Promise<never>(() => undefined),
       subscribeCatalogScanProgress: () => () => undefined,
       subscribePathActivity: () => () => undefined,

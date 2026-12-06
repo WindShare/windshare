@@ -112,7 +112,6 @@ function makeMultiPageShare(seed: number) {
         entries: Object.freeze([nestedFile]),
       })
     },
-    prefetchPage: async () => undefined,
     inspectSelection: async () => {
       inspectCalls += 1
       return Object.freeze({
@@ -172,7 +171,6 @@ function makeSinglePhotoShare(seed: number) {
       omittedCount: 0n,
       entries: Object.freeze([photoEntry]),
     }),
-    prefetchPage: async () => undefined,
     inspectSelection: async () => Object.freeze({
       kind: 'single-file' as const,
       file: photoEntry,
