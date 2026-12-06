@@ -12,7 +12,6 @@ import {
 import {
   SessionRuntimeError,
   SessionHandshakeTimeoutError,
-  type HandshakeRootPreloadAdmissionFailureReason,
   type ReceiverSessionOptions,
 } from './runtime-types'
 import { capacityWaitFailure } from '../contracts/capacity'
@@ -287,11 +286,9 @@ async function admitPreloadedRootWithTrace(
     return true
   } catch (error) {
     if (accepted.preloadedRootCatalog !== undefined) {
-      const failureReason = classifyPreloadFailure(
-        error,
-        signal,
-        rootPreload.mode === 'request' ? rootPreload.classifyFailure : undefined,
-      )
+      const failureReason: HandshakeRootPreloadFailureReason = signal.aborted
+        ? 'canceled'
+        : 'catalog_invalid'
       emitHandshakeRootPreload(protocolTrace, () => ({
         eventName: 'handshake_root_preload',
         requested,
@@ -307,20 +304,6 @@ async function admitPreloadedRootWithTrace(
     // Wipe raw decrypted catalog bytes immediately after admission so neither
     // SessionKeys nor the long-lived runtime retains a second copy.
     accepted.preloadedRootCatalog?.fill(0)
-  }
-}
-
-function classifyPreloadFailure(
-  error: unknown,
-  signal: AbortSignal,
-  classifyFailure: ((error: unknown) => HandshakeRootPreloadAdmissionFailureReason) | undefined,
-): HandshakeRootPreloadFailureReason {
-  if (signal.aborted) return 'canceled'
-  if (classifyFailure === undefined) return 'catalog_invalid'
-  try {
-    return classifyFailure(error)
-  } catch {
-    return 'catalog_invalid'
   }
 }
 

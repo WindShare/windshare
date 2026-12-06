@@ -18,6 +18,7 @@ import {
   type ShareDescriptor,
 } from '../../src/catalog/records'
 import { admitPreloadedRootPayload } from '../../src/catalog/root-preload'
+import { CborError } from '../../src/protocol/cbor'
 import { contentPayload } from '../protocol/delivery-vectors'
 import { b64ToBytes, loadVectorFile, type VectorCase } from '../vectors'
 import { createSignedRootCollisionFixture } from './signed-root-collision-fixture'
@@ -464,6 +465,49 @@ describe('v2 catalog preloaded root admission', () => {
     expect(store.aborts).toBe(1)
     expect(await store.loadDirectory(fixture.descriptor.syntheticRootId)).toBeUndefined()
     store.close()
+  })
+
+  it('preserves primary CborError and AbortError when rollback store.abort also rejects', async () => {
+    const fixture = catalogVectorFixture()
+
+    const ownershipViolation = new CatalogPageStoreError('authenticated-ownership', 'duplicate node')
+    const failingOwnershipStore = new ObservedCatalogStore(undefined, ownershipViolation)
+    const abortError = new CatalogPageStoreError('local-storage', 'abort failed')
+    vi.spyOn(failingOwnershipStore, 'abort').mockRejectedValueOnce(abortError)
+
+    const ownershipCaught = await admitPreloadedRootPayload(
+      failingOwnershipStore,
+      fixture.descriptor,
+      fixture.catalogPayload,
+    ).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    )
+    expect(ownershipCaught).toBeInstanceOf(CborError)
+    expect((ownershipCaught as CborError).cause).toBe(ownershipViolation)
+    failingOwnershipStore.close()
+
+    const stageGate = deferred<void>()
+    const cancellingStore = new ObservedCatalogStore(stageGate.promise)
+    const cancelAbortSpy = vi
+      .spyOn(cancellingStore, 'abort')
+      .mockRejectedValueOnce(new CatalogPageStoreError('local-storage', 'store closed'))
+    const cancellation = new AbortController()
+    const abortReason = new DOMException('receiver left during preload', 'AbortError')
+
+    const cancelledAdmission = admitPreloadedRootPayload(
+      cancellingStore,
+      fixture.descriptor,
+      fixture.catalogPayload,
+      cancellation.signal,
+    )
+    await cancellingStore.staged.promise
+    cancellation.abort(abortReason)
+    stageGate.resolve()
+
+    await expect(cancelledAdmission).rejects.toBe(abortReason)
+    expect(cancelAbortSpy).toHaveBeenCalledTimes(1)
+    cancellingStore.close()
   })
 })
 

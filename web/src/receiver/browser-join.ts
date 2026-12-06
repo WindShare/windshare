@@ -1,6 +1,6 @@
 import { MemoryCatalogPageStore, type CatalogPageStore } from '../catalog/page-store'
 import { openShareDescriptor, type ShareDescriptor } from '../catalog/records'
-import { admitPreloadedRootPayload, classifyPreloadedRootFailure } from '../catalog/root-preload'
+import { admitPreloadedRootPayload } from '../catalog/root-preload'
 import type { Suite02CapabilityKey } from '../crypto/suite02-link'
 import { safeRelayIdentity } from '../network/contracts/relay-endpoint'
 import type { ProtocolTraceSource } from '../session/diagnostics'
@@ -87,7 +87,6 @@ export function joinBrowserRelays(
               admit: async (payload, signal) => {
                 await admitPreloadedRootPayload(attemptStore, descriptor, payload, signal)
               },
-              classifyFailure: classifyPreloadedRootFailure,
             },
             signal: attemptSignal,
             ...(protocolTrace === undefined ? {} : { protocolTrace }),

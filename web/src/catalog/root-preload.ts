@@ -36,16 +36,6 @@ export function validateCatalogPageOrder(
 }
 
 /**
- * Maps a preload-admission failure onto the structured handshake diagnostic
- * vocabulary without leaking catalog store types into the session layer.
- */
-export function classifyPreloadedRootFailure(error: unknown): 'catalog_invalid' | 'budget_exceeded' {
-  return error instanceof CatalogPageStoreError && error.kind === 'resource-limit'
-    ? 'budget_exceeded'
-    : 'catalog_invalid'
-}
-
-/**
  * Authenticates and commits the optional single-page synthetic-root payload
  * carried in ServerHello in a single pass so session handshakes stay free of
  * catalog decoding and CatalogPageStore enforces ownership/collision/budget
@@ -135,13 +125,12 @@ export async function admitPreloadedRootPayload(
     await store.commit(committed)
     return committed
   } catch (error) {
-    await store.abort(rootIdText).catch((cleanupError: unknown) => {
-      throw new AggregateError(
-        [error, cleanupError],
-        'Preloaded synthetic-root admission and staging cleanup failed',
-        { cause: error },
-      )
-    })
+    // Preserve the primary admission or cancellation error as the thrown
+    // failure: initial-join recovery treats AggregateError as a parallel
+    // multi-relay race (requiring every member to be terminal), so wrapping a
+    // local rollback failure alongside a sender CborError would silently
+    // downgrade a fail-closed protocol violation into a retryable error.
+    await store.abort(rootIdText).catch(() => undefined)
     throw error
   }
 }

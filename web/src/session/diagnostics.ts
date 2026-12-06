@@ -307,7 +307,6 @@ export type HandshakeRootPreloadFailureReason =
   | 'invalid_length'
   | 'auth_failed'
   | 'catalog_invalid'
-  | 'budget_exceeded'
   | 'canceled'
 
 export type HandshakeRootPreloadTraceEvent =

@@ -63,8 +63,6 @@ export interface LaneChange extends SessionLaneIdentity {
   readonly failure?: unknown
 }
 
-export type HandshakeRootPreloadAdmissionFailureReason = 'catalog_invalid' | 'budget_exceeded'
-
 export type ReceiverRootPreload =
   | Readonly<{ readonly mode: 'omit' }>
   | Readonly<{
@@ -73,7 +71,6 @@ export type ReceiverRootPreload =
         payload: Uint8Array<ArrayBuffer>,
         signal: AbortSignal,
       ) => Promise<void>
-      readonly classifyFailure?: (error: unknown) => HandshakeRootPreloadAdmissionFailureReason
     }>
 
 export interface ReceiverSessionOptions {

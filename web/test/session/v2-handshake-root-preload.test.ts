@@ -14,10 +14,7 @@ import { projectProtocolTraceEvent } from '../../src/application/diagnostics/pro
 import { CatalogClient } from '../../src/catalog/client'
 import { CatalogPageStoreError, MemoryCatalogPageStore } from '../../src/catalog/page-store'
 import { openShareDescriptor, type ShareDescriptor } from '../../src/catalog/records'
-import {
-  admitPreloadedRootPayload,
-  classifyPreloadedRootFailure,
-} from '../../src/catalog/root-preload'
+import { admitPreloadedRootPayload } from '../../src/catalog/root-preload'
 import type { FrameChannel } from '../../src/contracts/channel'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { CborError } from '../../src/protocol/cbor'
@@ -236,7 +233,6 @@ function storeRootPreload(
     admit: async (payload, signal) => {
       await admitPreloadedRootPayload(store, descriptor, payload, signal)
     },
-    classifyFailure: classifyPreloadedRootFailure,
   }
 }
 
@@ -264,7 +260,6 @@ describe('handshake synthetic-root preload', () => {
           observedPayload = payload
           await admitPreloadedRootPayload(store, descriptor, payload, signal)
         },
-        classifyFailure: classifyPreloadedRootFailure,
       },
     })
     try {
@@ -567,12 +562,83 @@ describe('handshake synthetic-root preload admission failures', () => {
     }
   })
 
-  it('wipes decrypted payload and emits budget_exceeded or canceled when preload admission fails locally', async () => {
+  it('preserves terminal CborError when rollback store.abort also fails during hostile preload admission', async () => {
+    const { descriptor, readSecret } = await openFixtureDescriptor()
+    const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
+    const collidingSiblingNameCbor = Uint8Array.from(
+      encode(
+        new Map<number, unknown>([
+          [0, 1],
+          [1, descriptor.shareInstance],
+          [2, descriptor.syntheticRoot],
+          [3, new Uint8Array(16).fill(0x88)],
+          [4, 0],
+          [5, 1],
+          [6, new Uint8Array(32)],
+          [
+            7,
+            [
+              [2, new Uint8Array(16).fill(0x66), 'Readme.txt', 10, 1700000100, 0, 1],
+              [2, new Uint8Array(16).fill(0x77), 'readme.txt', 10, 1700000100, 0, 1],
+            ],
+          ],
+          [8, 0],
+        ]),
+        rfc8949EncodeOptions,
+      ),
+    )
+
+    const events: ProtocolTraceEvent[] = []
+    const store = new MemoryCatalogPageStore()
+    const abortSpy = vi
+      .spyOn(store, 'abort')
+      .mockRejectedValueOnce(new CatalogPageStoreError('local-storage', 'abort failed'))
+    let observedPayload: Uint8Array | undefined
+    const channel = new OneShotHandshakeChannel((clientHello) =>
+      sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, collidingSiblingNameCbor),
+    )
+    const error = await ReceiverSessionRuntime.connect({
+      descriptor,
+      readSecret,
+      initialChannel: channel,
+      protocolTrace: { current: (event) => { events.push(event) } },
+      rootPreload: {
+        mode: 'request',
+        admit: async (payload, signal) => {
+          observedPayload = payload
+          await admitPreloadedRootPayload(store, descriptor, payload, signal)
+        },
+      },
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    )
+
+    expect(abortSpy).toHaveBeenCalledTimes(1)
+    expect(error).toBeInstanceOf(CborError)
+    expect(error).not.toBeInstanceOf(AggregateError)
+    expect(isTerminalRecoveryFailure(error)).toBe(true)
+    expect(channel.state).toBe('closed')
+    expect(observedPayload?.every((byte) => byte === 0)).toBe(true)
+    const projected = projectProtocolTraceEvent(
+      events.find((event) => event.eventName === 'handshake_root_preload')!,
+    )
+    expect(projected.payload).toMatchObject({
+      role: 'receiver',
+      requested: true,
+      outcome: 'rejected',
+      failure_reason: 'catalog_invalid',
+    })
+    store.close()
+  })
+
+  it('wipes decrypted payload and emits catalog_invalid or canceled when preload admission fails locally', async () => {
     const { descriptor, readSecret } = await openFixtureDescriptor()
     const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
     const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
 
-    // Store budget exceeded maps to failure_reason="budget_exceeded" and wipes raw plaintext.
+    // Non-canceled admission failures map to catalog_invalid (matching Go's closed
+    // failure_reason vocabulary) while still wiping raw plaintext and closing the lane.
     {
       const events: ProtocolTraceEvent[] = []
       const tinyStore = new MemoryCatalogPageStore({ maxEntries: 1, maxMetadataBytes: 1024 })
@@ -592,7 +658,6 @@ describe('handshake synthetic-root preload admission failures', () => {
               observedPayload = payload
               await admitPreloadedRootPayload(tinyStore, descriptor, payload, signal)
             },
-            classifyFailure: classifyPreloadedRootFailure,
           },
         }),
       ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'resource-limit' })
@@ -606,7 +671,7 @@ describe('handshake synthetic-root preload admission failures', () => {
         role: 'receiver',
         requested: true,
         outcome: 'rejected',
-        failure_reason: 'budget_exceeded',
+        failure_reason: 'catalog_invalid',
         ciphertext_bytes: String(rootPreloadCbor.byteLength + 16),
       })
       tinyStore.close()
@@ -690,7 +755,6 @@ describe('handshake root preload protocol trace', () => {
             await admitPreloadedRootPayload(store, descriptor, payload, signal)
             order.push('store_committed')
           },
-          classifyFailure: classifyPreloadedRootFailure,
         },
         protocolTrace: traceSource,
       })
