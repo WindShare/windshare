@@ -1,0 +1,458 @@
+import {
+  CatalogClientError,
+  CatalogProtocolViolation,
+  DirectoryFailureError,
+  type CatalogRequestOptions,
+} from './errors'
+import type { CatalogPageFetcher } from './page-fetcher'
+import { runBoundedPagePipeline } from './page-pipeline'
+import type { CommittedDirectory } from './page-store'
+import { compareUtf8Bytes, DirectoryPageChainValidator } from './page-validator'
+import type { CatalogEntry, CatalogPage } from './records'
+
+export type CatalogScanAction = 'continue' | 'stop'
+export type CatalogScanPageVisitor = (page: CatalogPage) => CatalogScanAction
+
+export interface CatalogScanOptions {
+  readonly signal?: AbortSignal
+  readonly firstPage?: CatalogPage
+  readonly explicitRetry?: boolean
+}
+
+export interface CatalogEntryMatch {
+  readonly entry: CatalogEntry
+  readonly page: CatalogPage
+}
+
+export type CachedEntryLookup =
+  | { readonly kind: 'found'; readonly match: CatalogEntryMatch }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'uncertain' }
+
+type InternalScanVisitor = (
+  page: CatalogPage,
+  freshValidator: DirectoryPageChainValidator | undefined,
+) => CatalogScanAction
+
+interface ScanState {
+  readonly directoryId: Uint8Array<ArrayBuffer>
+  readonly directoryIdText: string
+  readonly onPage: InternalScanVisitor
+  readonly explicitRetry: boolean
+  startEpoch: number
+  readonly validator: DirectoryPageChainValidator
+  readonly signal: AbortSignal
+  firstPage: CatalogPage | undefined
+  nextPageIndex: number
+}
+
+const STOP_SCAN_REASON = new DOMException('Catalog directory scan stopped', 'AbortError')
+const NEVER_ABORTED_SIGNAL = new AbortController().signal
+
+/**
+ * Binary-searches a single authenticated catalog page whose entries are
+ * strictly ordered by canonical UTF-8 bytes.
+ */
+export function findEntryInSortedPage(
+  page: CatalogPage,
+  name: string,
+): CatalogEntry | undefined {
+  let low = 0
+  let high = page.entries.length - 1
+  while (low <= high) {
+    const mid = (low + high) >>> 1
+    const candidate = page.entries[mid]!
+    const order = compareUtf8Bytes(candidate.name, name)
+    if (order === 0) return candidate
+    if (order < 0) low = mid + 1
+    else high = mid - 1
+  }
+  return undefined
+}
+
+/**
+ * Returns true once an authenticated page's last entry strictly exceeds `name`
+ * in canonical UTF-8 order, meaning no later page in the same generation can
+ * contain `name`.
+ */
+export function pagePassedEntryName(page: CatalogPage, name: string): boolean {
+  const last = page.entries.at(-1)
+  return last !== undefined && compareUtf8Bytes(last.name, name) > 0
+}
+
+type PageRangeCheck =
+  | { readonly kind: 'before' }
+  | { readonly kind: 'after' }
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'found'; readonly entry: CatalogEntry }
+  | { readonly kind: 'missing-in-range' }
+
+function classifyPageRange(page: CatalogPage, name: string): PageRangeCheck {
+  const first = page.entries[0]
+  const last = page.entries.at(-1)
+  if (first === undefined || last === undefined) return { kind: 'empty' }
+  const firstOrder = compareUtf8Bytes(first.name, name)
+  if (firstOrder === 0) return { kind: 'found', entry: first }
+  if (firstOrder > 0) return { kind: 'before' }
+  const lastOrder = compareUtf8Bytes(last.name, name)
+  if (lastOrder === 0) return { kind: 'found', entry: last }
+  if (lastOrder < 0) return { kind: 'after' }
+  const entry = findEntryInSortedPage(page, name)
+  return entry === undefined ? { kind: 'missing-in-range' } : { kind: 'found', entry }
+}
+
+/**
+ * Binary-searches a fully committed directory without scanning every page.
+ */
+export function findCommittedEntry(
+  directory: CommittedDirectory,
+  name: string,
+  loadPage: (pageIndex: number) => CatalogPage,
+): CatalogEntryMatch | undefined {
+  let low = 0
+  let high = directory.pageCount - 1
+  while (low <= high) {
+    const mid = (low + high) >>> 1
+    const page = loadPage(mid)
+    const range = classifyPageRange(page, name)
+    if (range.kind === 'found') return Object.freeze({ entry: range.entry, page })
+    if (range.kind === 'before') {
+      high = mid - 1
+    } else if (range.kind === 'after') {
+      low = mid + 1
+    } else {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+function evaluateCachedPage(
+  page: CatalogPage,
+  previousPage: CatalogPage | undefined,
+  name: string,
+): CachedEntryLookup | undefined {
+  const range = classifyPageRange(page, name)
+  switch (range.kind) {
+    case 'found':
+      return { kind: 'found', match: Object.freeze({ entry: range.entry, page }) }
+    case 'missing-in-range':
+      return { kind: 'absent' }
+    case 'empty':
+      return page.pageIndex === 0 && page.terminal ? { kind: 'absent' } : { kind: 'uncertain' }
+    case 'before':
+      return page.pageIndex === 0 || previousPage?.pageIndex === page.pageIndex - 1
+        ? { kind: 'absent' }
+        : { kind: 'uncertain' }
+    case 'after':
+      return page.terminal ? { kind: 'absent' } : undefined
+  }
+}
+
+/**
+ * Checks a sparse ascending slice of cached single-generation pages in 0 RTT.
+ * Distinguishes definite absence (straddled range, adjacent-page gap, before
+ * page 0, empty root page, or past terminal page) from uncached gaps that
+ * still require a remote scan.
+ */
+export function lookupCachedEntry(
+  pages: readonly CatalogPage[],
+  name: string,
+): CachedEntryLookup {
+  let previousPage: CatalogPage | undefined
+  for (const page of pages) {
+    const decision = evaluateCachedPage(page, previousPage, name)
+    if (decision !== undefined) return decision
+    previousPage = page
+  }
+  return { kind: 'uncertain' }
+}
+
+/**
+ * Streams authenticated directory pages in ascending pageIndex order over the
+ * unified `CatalogPageFetcher` without populating the browse LRU.
+ */
+export async function streamDirectoryPages(
+  fetcher: CatalogPageFetcher,
+  directoryId: Uint8Array<ArrayBuffer>,
+  directoryIdText: string,
+  onPage: CatalogScanPageVisitor,
+  options: CatalogScanOptions = {},
+): Promise<void> {
+  await runDirectoryScan(fetcher, directoryId, directoryIdText, (page) => onPage(page), options)
+}
+
+/**
+ * Locates a single entry by canonical UTF-8 name within a directory under the
+ * suite-02 single-generation invariant. Resolves in 0 RTT from committed
+ * storage or cached browse pages when determinable; otherwise streams pages
+ * through the unified bounded pipeline with sorted short-circuiting and
+ * publishes only the matched page (+ parked forward cursor) into the browse
+ * cache so immediate navigation and selection probing stay 0 RTT.
+ */
+export async function findDirectoryEntry(
+  fetcher: CatalogPageFetcher,
+  directoryId: Uint8Array<ArrayBuffer>,
+  directoryIdText: string,
+  name: string,
+  options: CatalogRequestOptions = {},
+): Promise<CatalogEntryMatch | undefined> {
+  const signal = options.signal ?? NEVER_ABORTED_SIGNAL
+  const committed = fetcher.state.store.loadDirectory(directoryIdText)
+  if (committed !== undefined) {
+    return findCommittedEntry(committed, name, (pageIndex) =>
+      fetcher.state.loadCommittedPage(committed, pageIndex, signal),
+    )
+  }
+
+  const cachedLookup = lookupCachedEntry(
+    fetcher.state.browseCache.cachedPages(directoryIdText),
+    name,
+  )
+  if (cachedLookup.kind === 'found') {
+    // Refresh LRU recency so immediate UI navigation to this page hits 0 RTT.
+    fetcher.state.browseCache.getPage(directoryIdText, cachedLookup.match.page.pageIndex)
+    return cachedLookup.match
+  }
+  if (cachedLookup.kind === 'absent') {
+    return undefined
+  }
+
+  let matched: CatalogEntryMatch | undefined
+  await runDirectoryScan(
+    fetcher,
+    directoryId,
+    directoryIdText,
+    (page, freshValidator) => {
+      const entry = findEntryInSortedPage(page, name)
+      if (entry !== undefined) {
+        matched = Object.freeze({ entry, page })
+        if (freshValidator !== undefined) {
+          fetcher.state.publishVerifiedBrowsePage(directoryIdText, page, freshValidator)
+        }
+        return 'stop'
+      }
+      return pagePassedEntryName(page, name) ? 'stop' : 'continue'
+    },
+    {
+      signal,
+      ...(options.explicitRetry ? { explicitRetry: true } : {}),
+    },
+  )
+  return matched
+}
+
+async function runDirectoryScan(
+  fetcher: CatalogPageFetcher,
+  directoryId: Uint8Array<ArrayBuffer>,
+  directoryIdText: string,
+  onPage: InternalScanVisitor,
+  options: CatalogScanOptions,
+): Promise<void> {
+  const signal = options.signal ?? NEVER_ABORTED_SIGNAL
+  const explicitRetry = options.explicitRetry ?? false
+  if (scanCommitted(fetcher, directoryIdText, 0, onPage, signal)) return
+  fetcher.state.checkCachedFailure(directoryIdText, explicitRetry)
+
+  const scan: ScanState = {
+    directoryId,
+    directoryIdText,
+    onPage,
+    explicitRetry,
+    startEpoch: fetcher.state.directoryEpoch(directoryIdText),
+    validator: new DirectoryPageChainValidator({
+      syntheticRootId: fetcher.state.descriptor.syntheticRootId,
+      checkPageUniqueness: true,
+    }),
+    signal,
+    firstPage: undefined,
+    nextPageIndex: 0,
+  }
+  const suppliedFirstPage =
+    options.firstPage !== undefined &&
+    options.firstPage.directoryIdText === directoryIdText &&
+    options.firstPage.pageIndex === 0
+      ? options.firstPage
+      : undefined
+  const initialDone = await runScanGuarded(fetcher, scan, async () =>
+    deliverLocalScanPrefix(fetcher, scan, suppliedFirstPage),
+  )
+  if (initialDone) return
+
+  const releaseBudget = await fetcher.acquirePrimaryBudget('interactive', signal)
+  try {
+    await runScanGuarded(fetcher, scan, () => scanRemoteRemainder(fetcher, scan))
+  } finally {
+    releaseBudget()
+  }
+}
+
+function scanCommitted(
+  fetcher: CatalogPageFetcher,
+  directoryIdText: string,
+  startPageIndex: number,
+  onPage: InternalScanVisitor,
+  signal: AbortSignal,
+): boolean {
+  const committed = fetcher.state.store.loadDirectory(directoryIdText)
+  if (committed === undefined) return false
+  for (let pageIndex = startPageIndex; pageIndex < committed.pageCount; pageIndex += 1) {
+    signal.throwIfAborted()
+    const page = fetcher.state.loadCommittedPage(committed, pageIndex, signal)
+    if (onPage(page, undefined) === 'stop') return true
+  }
+  return true
+}
+
+function deliverLocalScanPrefix(
+  fetcher: CatalogPageFetcher,
+  scan: ScanState,
+  suppliedFirstPage: CatalogPage | undefined,
+): boolean {
+  const localFirst = suppliedFirstPage ?? fetcher.state.peekUncommittedPage(scan.directoryIdText, 0)
+  if (localFirst === undefined) return false
+  scan.firstPage = localFirst
+  if (deliverScanPage(fetcher, scan, localFirst)) return true
+  scan.nextPageIndex = 1
+  if (replayCachedScanTail(fetcher, scan)) return true
+  return scan.nextPageIndex >= localFirst.pageCount
+}
+
+function replayCachedScanTail(fetcher: CatalogPageFetcher, scan: ScanState): boolean {
+  const first = scan.firstPage!
+  while (scan.nextPageIndex < first.pageCount) {
+    const cached = fetcher.state.peekUncommittedPage(scan.directoryIdText, scan.nextPageIndex)
+    if (cached === undefined) return false
+    if (deliverScanPage(fetcher, scan, cached)) return true
+    scan.nextPageIndex += 1
+  }
+  return false
+}
+
+async function scanRemoteRemainder(fetcher: CatalogPageFetcher, scan: ScanState): Promise<void> {
+  fetcher.state.requireOpen()
+  scan.signal.throwIfAborted()
+  if (deliverScanIfCommitted(fetcher, scan)) return
+  fetcher.state.checkCachedFailure(scan.directoryIdText, scan.explicitRetry)
+
+  if (scan.firstPage === undefined) {
+    // Refresh epoch before launching page 0 so a failure or invalidation that
+    // settled while queued does not suppress failure clearing or cache publish.
+    scan.startEpoch = fetcher.state.directoryEpoch(scan.directoryIdText)
+    const firstPage = await fetcher.fetchHeldFirstPage(
+      scan.directoryId,
+      scan.directoryIdText,
+      {
+        signal: scan.signal,
+        reuseCached: true,
+        joinInflight: !scan.explicitRetry,
+      },
+    )
+    scan.firstPage = firstPage
+    const stopped = deliverScanPage(fetcher, scan, firstPage)
+    if (isScanFresh(fetcher, scan)) {
+      fetcher.state.clearSupersededFailure(scan.directoryIdText)
+    }
+    if (stopped) return
+    scan.nextPageIndex = 1
+    if (replayCachedScanTail(fetcher, scan)) return
+  }
+  if (scan.nextPageIndex >= scan.firstPage.pageCount) return
+  await pipelineRemainingScanPages(fetcher, scan)
+}
+
+function deliverScanIfCommitted(fetcher: CatalogPageFetcher, scan: ScanState): boolean {
+  const committed = fetcher.state.store.loadDirectory(scan.directoryIdText)
+  if (committed === undefined) return false
+  if (scan.firstPage !== undefined && committed.generationText !== scan.firstPage.generationText) {
+    throw new CatalogProtocolViolation(
+      new CatalogClientError('Catalog directory switched generation within the same share instance'),
+    )
+  }
+  const startPageIndex = scan.firstPage !== undefined ? scan.nextPageIndex : 0
+  return scanCommitted(fetcher, scan.directoryIdText, startPageIndex, scan.onPage, scan.signal)
+}
+
+async function pipelineRemainingScanPages(
+  fetcher: CatalogPageFetcher,
+  scan: ScanState,
+): Promise<void> {
+  const firstPage = scan.firstPage!
+  const generation = firstPage.generation.slice()
+  const pipelineAbort = new AbortController()
+  const onAbort = () => {
+    if (!pipelineAbort.signal.aborted) {
+      pipelineAbort.abort(scan.signal.reason ?? STOP_SCAN_REASON)
+    }
+  }
+  scan.signal.addEventListener('abort', onAbort, { once: true })
+  if (scan.signal.aborted) onAbort()
+  let stopped = false
+  try {
+    await runBoundedPagePipeline({
+      pageCount: firstPage.pageCount,
+      startPageIndex: scan.nextPageIndex,
+      slots: fetcher.pageSlots,
+      signal: pipelineAbort.signal,
+      fetchPage: (pageIndex, workerSignal) =>
+        fetcher.fetchHeldContinuationPage(
+          scan.directoryId,
+          scan.directoryIdText,
+          generation,
+          pageIndex,
+          { signal: workerSignal, joinInflight: true },
+        ),
+      consumePage: async (_pageIndex, opened) => {
+        if (stopped) return
+        scan.signal.throwIfAborted()
+        if (opened.kind !== 'page') {
+          throw new CatalogProtocolViolation(
+            new CatalogClientError('Unexpected directory failure on continuation page'),
+          )
+        }
+        if (deliverScanPage(fetcher, scan, opened.page)) {
+          stopped = true
+          if (!pipelineAbort.signal.aborted) pipelineAbort.abort(STOP_SCAN_REASON)
+        }
+      },
+    })
+  } catch (error) {
+    if (stopped && !scan.signal.aborted) return
+    throw error
+  } finally {
+    scan.signal.removeEventListener('abort', onAbort)
+  }
+}
+
+function deliverScanPage(
+  fetcher: CatalogPageFetcher,
+  scan: ScanState,
+  page: CatalogPage,
+): boolean {
+  scan.signal.throwIfAborted()
+  fetcher.state.acceptValidatedPage(scan.validator, page)
+  return scan.onPage(page, isScanFresh(fetcher, scan) ? scan.validator : undefined) === 'stop'
+}
+
+function isScanFresh(fetcher: CatalogPageFetcher, scan: ScanState): boolean {
+  return !fetcher.state.closed && fetcher.state.directoryEpoch(scan.directoryIdText) === scan.startEpoch
+}
+
+async function runScanGuarded<T>(
+  fetcher: CatalogPageFetcher,
+  scan: ScanState,
+  operation: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await operation()
+  } catch (error) {
+    if (error instanceof CatalogProtocolViolation) {
+      fetcher.state.invalidateDirectory(scan.directoryIdText)
+      return await fetcher.failProtocol(error.reason)
+    }
+    if (error instanceof DirectoryFailureError && isScanFresh(fetcher, scan)) {
+      fetcher.state.recordDirectoryFailure(scan.directoryIdText, error.failure)
+    }
+    throw error
+  }
+}

@@ -14,10 +14,9 @@ import { EMPTY_PREVIEW, type ReceiverSnapshot } from '../../src/ui/model'
 import type {
   BrowseDirectory,
   BrowseSession,
-  JoinedBrowserShare,
 } from '../../src/application/browser-share/gateway'
 
-export function fakeBrowseSession(this: Pick<JoinedBrowserShare, 'page'>): BrowseSession {
+export function fakeBrowseSession(this: Pick<BrowseSession, 'page'>): BrowseSession {
   return {
     page: (directory, pageIndex, options) => this.page(directory, pageIndex, options),
     peekCachedPage: () => undefined,

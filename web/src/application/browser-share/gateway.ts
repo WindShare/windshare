@@ -57,6 +57,11 @@ export interface BrowsePage {
   readonly entries: readonly CatalogEntry[]
 }
 
+export interface BrowseEntryMatch {
+  readonly entry: CatalogEntry
+  readonly page: BrowsePage
+}
+
 export interface BrowseSession {
   page(
     directory: BrowseDirectory,
@@ -162,16 +167,20 @@ export class JoinedBrowserShare {
     return this.#catalog.subscribeScanProgress(listener)
   }
 
-  async page(
+  async findEntry(
     directory: BrowseDirectory,
-    pageIndex: number,
+    name: string,
     options: {
       readonly signal?: AbortSignal
       readonly explicitRetry?: boolean
     } = {},
-  ): Promise<BrowsePage> {
-    const page = await this.#catalog.browsePage(directory.id, pageIndex, options)
-    return freezeBrowsePage(directory, page)
+  ): Promise<BrowseEntryMatch | undefined> {
+    const match = await this.#catalog.findEntry(directory.id, name, options)
+    if (match === undefined) return undefined
+    return Object.freeze({
+      entry: match.entry,
+      page: freezeBrowsePage(directory, match.page),
+    })
   }
 
   createBrowseSession(): BrowseSession {

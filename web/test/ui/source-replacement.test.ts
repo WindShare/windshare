@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { BrowseDirectory, BrowsePage, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
+import type {
+  BrowseDirectory,
+  BrowseEntryMatch,
+  JoinedBrowserShare,
+} from '../../src/application/browser-share/gateway'
 import { findReplacementFile, ReplacementFileNotFoundError } from '../../src/application/browser-share/source-replacement'
 import {
   admitReplacementDownload,
@@ -91,7 +95,11 @@ function makeTask(
 
 function makeShareFixture(options: Readonly<{
   shareInstanceId?: string
-  pages: (directory: BrowseDirectory, pageIndex: number, signal?: AbortSignal) => Promise<BrowsePage>
+  findEntry: (
+    directory: BrowseDirectory,
+    name: string,
+    opts?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean },
+  ) => Promise<BrowseEntryMatch | undefined>
 }>) {
   const root: BrowseDirectory = Object.freeze({
     id: new Uint8Array(16).fill(1),
@@ -109,19 +117,21 @@ function makeShareFixture(options: Readonly<{
   const selectOnlyFile = vi.fn((entry: CatalogEntry, ancestry: readonly string[]) => {
     selection.set(entry, ancestry, true)
   })
-  const page = vi.fn((directory: BrowseDirectory, pageIndex: number, opts?: { signal?: AbortSignal }) =>
-    options.pages(directory, pageIndex, opts?.signal),
-  )
+  const findEntry = vi.fn((
+    directory: BrowseDirectory,
+    name: string,
+    opts?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean },
+  ) => options.findEntry(directory, name, opts))
   const joined = {
     descriptor: { shareInstanceId: options.shareInstanceId ?? SHARE_A, syntheticRootId: root.idText },
     selection,
     rootDirectory: () => root,
     childDirectory: (_parent: BrowseDirectory, entry: CatalogEntry) =>
       entry.name === 'docs' ? docsDir : Object.freeze({ ...docsDir, idText: entry.idText, path: Object.freeze([entry.name]) }),
-    page,
+    findEntry,
     selectOnlyFile,
   } as unknown as JoinedBrowserShare
-  return { joined, root, docsDir, page, selectOnlyFile }
+  return { joined, root, docsDir, findEntry, selectOnlyFile }
 }
 
 function makeTransitionsHarness(input: Readonly<{
@@ -264,20 +274,14 @@ describe('source replacement admission and transitions', () => {
     const task = makeTask('partial')
     const wrongShare = makeShareFixture({
       shareInstanceId: SHARE_B,
-      pages: async () => { throw new Error('should not query pages') },
+      findEntry: async () => { throw new Error('should not query entries') },
     })
     await expect(
       findReplacementFile(wrongShare.joined, task, STALE_FAILURE, new AbortController().signal),
     ).rejects.toBeInstanceOf(ReceiveBlockedError)
 
     const emptyShare = makeShareFixture({
-      pages: async (directory) => ({
-        directory,
-        pageIndex: 0,
-        pageCount: 1,
-        entries: [],
-        omittedCount: 0n,
-      }),
+      findEntry: async () => undefined,
     })
     let thrown: unknown
     try {
@@ -290,36 +294,41 @@ describe('source replacement admission and transitions', () => {
       kind: 'replacement-not-found',
       path: 'docs/stale.txt',
     })
+    expect(emptyShare.findEntry).toHaveBeenCalledWith(
+      emptyShare.root,
+      'docs',
+      expect.objectContaining({ explicitRetry: true }),
+    )
 
-    // Canonical UTF-8 page order lets missing-file lookups stop once a page passes the target name.
-    const fetchedPages: number[] = []
-    const sortedShare = makeShareFixture({
-      pages: async (directory, pageIndex) => {
-        fetchedPages.push(pageIndex)
-        return {
+    // Entry kind mismatches (file at intermediate segment or directory at leaf) fail as not found.
+    const kindMismatchShare = makeShareFixture({
+      findEntry: async (directory, name) => ({
+        entry: {
+          kind: 'file',
+          id: new Uint8Array(16).fill(9),
+          idText: 'file-docs',
+          name,
+          expectedSize: 12n,
+        },
+        page: {
           directory,
-          pageIndex,
-          pageCount: 5,
-          entries: [{
-            kind: 'directory',
-            id: new Uint8Array(16).fill(9),
-            idText: 'dir-zeta',
-            name: 'zeta',
-          }],
+          pageIndex: 0,
+          pageCount: 1,
+          entries: [],
           omittedCount: 0n,
-        }
-      },
+        },
+      }),
     })
     await expect(
-      findReplacementFile(sortedShare.joined, task, STALE_FAILURE, new AbortController().signal),
+      findReplacementFile(kindMismatchShare.joined, task, STALE_FAILURE, new AbortController().signal),
     ).rejects.toBeInstanceOf(ReplacementFileNotFoundError)
-    expect(fetchedPages).toEqual([0])
+    expect(kindMismatchShare.findEntry).toHaveBeenCalledTimes(1)
   })
 
   it('gates replacement lookups on admission without running page queries or polluting global error', () => {
     const task = makeTask('partial')
     const fixture = makeShareFixture({
-      pages: async () => { throw new Error('should not run') },
+      findEntry: async () => { throw new Error('should not run') },
     })
     const harness = makeTransitionsHarness({
       joined: () => fixture.joined,
@@ -330,7 +339,7 @@ describe('source replacement admission and transitions', () => {
 
     harness.transitions.prepareReplacementDownload(task, STALE_FAILURE, { onAsyncFailure, onSettled })
 
-    expect(fixture.page).not.toHaveBeenCalled()
+    expect(fixture.findEntry).not.toHaveBeenCalled()
     expect(onSettled).toHaveBeenCalledTimes(1)
     expect(onAsyncFailure).not.toHaveBeenCalled()
     expect(harness.onActionError).not.toHaveBeenCalled()
@@ -353,13 +362,22 @@ describe('source replacement admission and transitions', () => {
       expectedSize: 64n,
     }
     const fixture = makeShareFixture({
-      pages: async (directory) => ({
-        directory,
-        pageIndex: 0,
-        pageCount: 1,
-        entries: directory.idText === 'dir-root' ? [docsEntry] : [staleEntry],
-        omittedCount: 0n,
-      }),
+      findEntry: async (directory, name) => {
+        let entry: CatalogEntry | undefined
+        if (directory.idText === 'dir-root' && name === 'docs') entry = docsEntry
+        else if (directory.idText === 'dir-docs' && name === 'stale.txt') entry = staleEntry
+        if (entry === undefined) return undefined
+        return {
+          entry,
+          page: {
+            directory,
+            pageIndex: 0,
+            pageCount: 1,
+            entries: [entry],
+            omittedCount: 0n,
+          },
+        }
+      },
     })
     const harness = makeTransitionsHarness({
       joined: () => fixture.joined,
@@ -383,13 +401,7 @@ describe('source replacement admission and transitions', () => {
   it('routes async failures locally when visible and falls back to share error when unmounted', async () => {
     const task = makeTask('partial')
     const fixture = makeShareFixture({
-      pages: async (directory) => ({
-        directory,
-        pageIndex: 0,
-        pageCount: 1,
-        entries: [],
-        omittedCount: 0n,
-      }),
+      findEntry: async () => undefined,
     })
     const harness = makeTransitionsHarness({
       joined: () => fixture.joined,
@@ -436,24 +448,28 @@ describe('source replacement admission and transitions', () => {
       name: 'stale.txt',
       expectedSize: 64n,
     }
-    const firstLookup = deferred<BrowsePage>()
+    const firstLookup = deferred<BrowseEntryMatch | undefined>()
     let currentAdmission: ReceiveAdmission = { allowed: true, reason: null }
     let callCount = 0
     const fixture = makeShareFixture({
-      pages: async (directory, _pageIndex, signal) => {
+      findEntry: async (directory, _name, opts) => {
         callCount += 1
         if (callCount === 1) {
-          return new Promise<BrowsePage>((resolve, reject) => {
-            signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+          return new Promise<BrowseEntryMatch | undefined>((resolve, reject) => {
+            opts?.signal?.addEventListener('abort', () => reject(opts.signal?.reason), { once: true })
             void firstLookup.promise.then(resolve, reject)
           })
         }
+        const entry = directory.idText === 'dir-root' ? docsEntry : staleEntry
         return {
-          directory,
-          pageIndex: 0,
-          pageCount: 1,
-          entries: directory.idText === 'dir-root' ? [docsEntry] : [staleEntry],
-          omittedCount: 0n,
+          entry,
+          page: {
+            directory,
+            pageIndex: 0,
+            pageCount: 1,
+            entries: [entry],
+            omittedCount: 0n,
+          },
         }
       },
     })
@@ -478,8 +494,8 @@ describe('source replacement admission and transitions', () => {
     expect(harness.getSnapshot().status).toBeNull()
 
     // Admission flipping to blocked mid-lookup must not clobber workspace selection.
-    const midLookupPage = deferred<BrowsePage>()
-    fixture.page.mockImplementationOnce(async () => midLookupPage.promise)
+    const midLookupMatch = deferred<BrowseEntryMatch | undefined>()
+    fixture.findEntry.mockImplementationOnce(async () => midLookupMatch.promise)
     const postBlockFailures: ReceiverFailure[] = []
     const postBlockSettled = vi.fn()
     harness.transitions.prepareReplacementDownload(task, STALE_FAILURE, {
@@ -487,12 +503,15 @@ describe('source replacement admission and transitions', () => {
       onSettled: postBlockSettled,
     })
     currentAdmission = { allowed: false, reason: 'shareEnded' }
-    midLookupPage.resolve({
-      directory: fixture.root,
-      pageIndex: 0,
-      pageCount: 1,
-      entries: [docsEntry],
-      omittedCount: 0n,
+    midLookupMatch.resolve({
+      entry: docsEntry,
+      page: {
+        directory: fixture.root,
+        pageIndex: 0,
+        pageCount: 1,
+        entries: [docsEntry],
+        omittedCount: 0n,
+      },
     })
     await vi.waitFor(() => expect(postBlockSettled).toHaveBeenCalledTimes(1))
 

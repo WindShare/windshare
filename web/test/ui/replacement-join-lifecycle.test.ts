@@ -3,6 +3,7 @@ import type {
   BrowseDirectory,
   BrowsePage,
   BrowserReceiverGateway,
+  BrowseSession,
   JoinedBrowserShare,
 } from '../../src/application/browser-share/gateway'
 import type { ReceiveWindowPort } from '../../src/application/receive/coordinator'
@@ -112,7 +113,7 @@ function makeMultiPageShare(seed: number) {
         entries: Object.freeze([nestedFile]),
       })
     },
-    createBrowseSession(this: Pick<JoinedBrowserShare, 'page'>) {
+    createBrowseSession(this: Pick<BrowseSession, 'page'>) {
       return {
         page: (directory: BrowseDirectory, pageIndex: number, options?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean }) =>
           this.page(directory, pageIndex, options),
@@ -179,7 +180,7 @@ function makeSinglePhotoShare(seed: number) {
       omittedCount: 0n,
       entries: Object.freeze([photoEntry]),
     }),
-    createBrowseSession(this: Pick<JoinedBrowserShare, 'page'>) {
+    createBrowseSession(this: Pick<BrowseSession, 'page'>) {
       return {
         page: (directory: BrowseDirectory, pageIndex: number, options?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean }) =>
           this.page(directory, pageIndex, options),

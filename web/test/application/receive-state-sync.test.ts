@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { BrowseDirectory, BrowserReceiverGateway, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
+import type { BrowseDirectory, BrowserReceiverGateway, BrowseSession, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
 import type { ReceiverTraceEvent } from '../../src/application/receive/contracts'
 import { ReceiveCoordinator, type ReceiveWindowPort } from '../../src/application/receive/coordinator'
 import { ReceiveStorage } from '../../src/application/receive/receive-storage'
@@ -125,7 +125,7 @@ function makeSingleFileShare(
     page: async (directory: BrowseDirectory) => ({
       directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [file],
     }),
-    createBrowseSession(this: Pick<JoinedBrowserShare, 'page'>) {
+    createBrowseSession(this: Pick<BrowseSession, 'page'>) {
       return {
         page: (directory: BrowseDirectory, pageIndex: number, options?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean }) =>
           this.page(directory, pageIndex, options),

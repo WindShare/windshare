@@ -141,9 +141,10 @@ describe('JoinedBrowserShare browse session prefetch and unified cache facade', 
       expect(fetched).toEqual(['root#0', 'root#1'])
       expect(abortedSignals).toEqual([])
 
-      // Stateless JoinedBrowserShare.page reads (e.g. source-replacement lookups) never cancel interactive session prefetch.
-      const nonInteractiveOther = await joined.page(other, 0)
-      expect(nonInteractiveOther.pageIndex).toBe(0)
+      // Stateless JoinedBrowserShare.findEntry lookups (e.g. source replacement) never cancel interactive session prefetch.
+      const nonInteractiveOther = await joined.findEntry(other, 'item-00.bin')
+      expect(nonInteractiveOther?.page.pageIndex).toBe(0)
+      expect(nonInteractiveOther?.entry.name).toBe('item-00.bin')
       expect(abortedSignals).toEqual([])
 
       // Clicking page 1 adopts the in-flight prefetch without re-fetching or aborting it.

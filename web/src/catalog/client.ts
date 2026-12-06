@@ -4,6 +4,13 @@ import {
   type CatalogBrowseSession,
 } from './browse-cursor'
 import {
+  findDirectoryEntry,
+  streamDirectoryPages,
+  type CatalogEntryMatch,
+  type CatalogScanOptions,
+  type CatalogScanPageVisitor,
+} from './entry-lookup'
+import {
   awaitWithAbort,
   CatalogClientError,
   CatalogProtocolViolation,
@@ -27,12 +34,17 @@ import {
 import { DirectoryPageChainValidator } from './page-validator'
 import type {
   CatalogEntry,
-  CatalogObject,
   CatalogPage,
   ShareDescriptor,
 } from './records'
 
 export { type CatalogBrowseSession } from './browse-cursor'
+export type {
+  CatalogEntryMatch,
+  CatalogScanAction,
+  CatalogScanOptions,
+  CatalogScanPageVisitor,
+} from './entry-lookup'
 export {
   CatalogClientError,
   DirectoryFailureError,
@@ -44,14 +56,6 @@ export {
 export { MAXIMUM_CONCURRENT_DIRECTORY_LOADS } from './page-fetcher'
 export { MAXIMUM_CATALOG_SPOOL_BYTES, MAXIMUM_DIRECTORY_PAGES } from './page-validator'
 
-export type CatalogScanAction = 'continue' | 'stop'
-export type CatalogScanPageVisitor = (page: CatalogPage) => CatalogScanAction
-
-export interface CatalogScanOptions {
-  readonly signal?: AbortSignal
-  readonly firstPage?: CatalogPage
-}
-
 export interface CatalogClientOptions {
   readonly descriptor: ShareDescriptor
   readonly operations: CatalogOperationClient
@@ -59,9 +63,9 @@ export interface CatalogClientOptions {
   readonly now?: () => number
   /**
    * Bounds concurrent primary directory operations (`loadDirectory`,
-   * `browsePage`, and `scanDirectory`, queuing fairly when full) and sets the
-   * page-pipeline window budget (`speculativeLimit = limit - 1` when
-   * `limit > 2`). Primary page fetches bypass speculative throttling for
+   * `browsePage`, `scanDirectory`, and `findEntry`, queuing fairly when full)
+   * and sets the page-pipeline window budget (`speculativeLimit = limit - 1`
+   * when `limit > 2`). Primary page fetches bypass speculative throttling for
    * liveness and single-RTT interactivity, while speculative lookahead pauses.
    */
   readonly maximumConcurrentLoads?: number
@@ -74,20 +78,6 @@ interface DirectoryLoadCall {
   waiters: number
 }
 
-interface ScanState {
-  readonly directoryId: Uint8Array<ArrayBuffer>
-  readonly directoryIdText: string
-  readonly onPage: CatalogScanPageVisitor
-  readonly startEpoch: number
-  readonly validator: DirectoryPageChainValidator
-  readonly signal: AbortSignal
-  firstPage: CatalogPage | undefined
-  nextPageIndex: number
-}
-
-const STOP_SCAN_REASON = new DOMException('Catalog directory scan stopped', 'AbortError')
-const NEVER_ABORTED_SIGNAL = new AbortController().signal
-
 /**
  * Coordinates three catalog views over one unified `CatalogPageFetcher`
  * (shared per-(dir, page) in-flight deduplication and two-tier page cache):
@@ -96,7 +86,9 @@ const NEVER_ABORTED_SIGNAL = new AbortController().signal
  *   all cached uncommitted pages (including non-contiguous pages) and in-flight RPCs.
  * - `browsePage` / `createBrowseSession`: on-demand forward cursor reads backed
  *   by the bounded 16 MiB browse LRU and session-scoped next-page prefetch.
- * - `scanDirectory`: non-polluting pipelined streaming reads for selection probing.
+ * - `scanDirectory` / `findEntry`: non-polluting pipelined streaming reads for
+ *   selection probing and sorted single-entry lookup (publishing only matched
+ *   lookup pages + parked cursors into the browse cache).
  */
 export class CatalogClient {
   readonly #fetcher: CatalogPageFetcher
@@ -200,40 +192,23 @@ export class CatalogClient {
     this.#fetcher.state.requireOpen()
     options.signal?.throwIfAborted()
     const directoryIdText = identityText(directoryId, 'directory ID')
-    const signal = options.signal ?? NEVER_ABORTED_SIGNAL
-    if (this.#scanCommitted(directoryIdText, 0, onPage, signal)) return
-    this.#fetcher.state.checkCachedFailure(directoryIdText, false)
+    await streamDirectoryPages(this.#fetcher, directoryId.slice(), directoryIdText, onPage, options)
+  }
 
-    const scan: ScanState = {
-      directoryId: directoryId.slice(),
-      directoryIdText,
-      onPage,
-      startEpoch: this.#fetcher.state.directoryEpoch(directoryIdText),
-      validator: new DirectoryPageChainValidator({
-        syntheticRootId: this.#fetcher.state.descriptor.syntheticRootId,
-        checkPageUniqueness: true,
-      }),
-      signal,
-      firstPage: undefined,
-      nextPageIndex: 0,
-    }
-    const suppliedFirstPage =
-      options.firstPage !== undefined &&
-      options.firstPage.directoryIdText === directoryIdText &&
-      options.firstPage.pageIndex === 0
-        ? options.firstPage
-        : undefined
-    const initialDone = await this.#runScanGuarded(scan, async () =>
-      this.#deliverLocalScanPrefix(scan, suppliedFirstPage),
-    )
-    if (initialDone) return
-
-    const releaseBudget = await this.#fetcher.acquirePrimaryBudget('interactive', signal)
-    try {
-      await this.#runScanGuarded(scan, () => this.#scanRemoteRemainder(scan))
-    } finally {
-      releaseBudget()
-    }
+  /**
+   * Locates a single entry by canonical UTF-8 name under the suite-02
+   * single-generation invariant, using 0-RTT committed/cached lookups when
+   * determinable and pipelined streaming with matched-page retention otherwise.
+   */
+  async findEntry(
+    directoryId: Uint8Array,
+    name: string,
+    options: CatalogRequestOptions = {},
+  ): Promise<CatalogEntryMatch | undefined> {
+    this.#fetcher.state.requireOpen()
+    options.signal?.throwIfAborted()
+    const directoryIdText = identityText(directoryId, 'directory ID')
+    return findDirectoryEntry(this.#fetcher, directoryId.slice(), directoryIdText, name, options)
   }
 
   async *pages(
@@ -387,11 +362,14 @@ export class CatalogClient {
       terminalPage = page
     }
 
-    const firstPage = await this.#obtainFirstPageForLoad(
+    const firstPage = await this.#fetcher.fetchHeldFirstPage(
       directoryId,
       directoryIdText,
-      explicitRetry,
-      signal,
+      {
+        signal,
+        reuseCached: !explicitRetry,
+        joinInflight: !explicitRetry,
+      },
     )
     acceptPage(firstPage)
     // Clear any superseded retryable failure only after an authenticated page 0
@@ -416,13 +394,12 @@ export class CatalogClient {
         slots: this.#fetcher.pageSlots,
         signal,
         fetchPage: (pageIndex, workerSignal) =>
-          this.#fetchOrReuseContinuationPage(
+          this.#fetcher.fetchHeldContinuationPage(
             directoryId,
             directoryIdText,
             generation,
             pageIndex,
-            !explicitRetry,
-            workerSignal,
+            { signal: workerSignal, joinInflight: !explicitRetry },
           ),
         consumePage: async (_pageIndex, opened) => {
           signal.throwIfAborted()
@@ -455,55 +432,6 @@ export class CatalogClient {
     return committed
   }
 
-  async #obtainFirstPageForLoad(
-    directoryId: Uint8Array<ArrayBuffer>,
-    directoryIdText: string,
-    explicitRetry: boolean,
-    signal: AbortSignal,
-  ): Promise<CatalogPage> {
-    if (!explicitRetry) {
-      const cached = this.#fetcher.state.peekUncommittedPage(directoryIdText, 0)
-      if (cached !== undefined) return cached
-    }
-    const releaseFirstSlot = this.#fetcher.pageSlots.acquirePrimary()
-    let first: CatalogObject
-    try {
-      first = await this.#fetcher.fetchHeldPage(
-        directoryIdText,
-        { directoryId, pageIndex: 0 },
-        { signal, joinInflight: !explicitRetry },
-      )
-    } finally {
-      releaseFirstSlot()
-    }
-    signal.throwIfAborted()
-    if (first.kind === 'failure') {
-      throw new DirectoryFailureError(first.failure)
-    }
-    return first.page
-  }
-
-  #fetchOrReuseContinuationPage(
-    directoryId: Uint8Array<ArrayBuffer>,
-    directoryIdText: string,
-    generation: Uint8Array<ArrayBuffer>,
-    pageIndex: number,
-    reuseLocalAndInflight: boolean,
-    workerSignal: AbortSignal,
-  ): Promise<CatalogObject> {
-    if (reuseLocalAndInflight) {
-      const cached = this.#fetcher.state.peekUncommittedPage(directoryIdText, pageIndex)
-      if (cached !== undefined) {
-        return Promise.resolve({ kind: 'page', page: cached })
-      }
-    }
-    return this.#fetcher.fetchHeldPage(
-      directoryIdText,
-      { directoryId, generation, pageIndex },
-      { signal: workerSignal, joinInflight: reuseLocalAndInflight },
-    )
-  }
-
   #cleanupFailedLoad(
     staging: CatalogDirectoryStaging,
     directoryIdText: string,
@@ -512,155 +440,6 @@ export class CatalogClient {
     staging.abort()
     if (error instanceof DirectoryFailureError) {
       this.#fetcher.state.recordDirectoryFailure(directoryIdText, error.failure)
-    }
-  }
-
-  #scanCommitted(
-    directoryIdText: string,
-    startPageIndex: number,
-    onPage: CatalogScanPageVisitor,
-    signal: AbortSignal,
-  ): boolean {
-    const committed = this.#fetcher.state.store.loadDirectory(directoryIdText)
-    if (committed === undefined) return false
-    for (let pageIndex = startPageIndex; pageIndex < committed.pageCount; pageIndex += 1) {
-      signal.throwIfAborted()
-      const page = this.#fetcher.state.loadCommittedPage(committed, pageIndex, signal)
-      if (onPage(page) === 'stop') return true
-    }
-    return true
-  }
-
-  #deliverLocalScanPrefix(scan: ScanState, suppliedFirstPage: CatalogPage | undefined): boolean {
-    const localFirst = suppliedFirstPage ?? this.#fetcher.state.peekUncommittedPage(scan.directoryIdText, 0)
-    if (localFirst === undefined) return false
-    scan.firstPage = localFirst
-    if (this.#deliverScanPage(scan, localFirst)) return true
-    scan.nextPageIndex = 1
-    if (this.#replayCachedScanTail(scan)) return true
-    return scan.nextPageIndex >= localFirst.pageCount
-  }
-
-  #replayCachedScanTail(scan: ScanState): boolean {
-    const first = scan.firstPage!
-    while (scan.nextPageIndex < first.pageCount) {
-      const cached = this.#fetcher.state.peekUncommittedPage(scan.directoryIdText, scan.nextPageIndex)
-      if (cached === undefined) return false
-      if (this.#deliverScanPage(scan, cached)) return true
-      scan.nextPageIndex += 1
-    }
-    return false
-  }
-
-  async #scanRemoteRemainder(scan: ScanState): Promise<void> {
-    this.#fetcher.state.requireOpen()
-    scan.signal.throwIfAborted()
-    if (this.#deliverScanIfCommitted(scan)) return
-    this.#fetcher.state.checkCachedFailure(scan.directoryIdText, false)
-
-    if (scan.firstPage === undefined) {
-      const firstPage = await this.#obtainFirstPageForLoad(
-        scan.directoryId,
-        scan.directoryIdText,
-        false,
-        scan.signal,
-      )
-      scan.firstPage = firstPage
-      const stopped = this.#deliverScanPage(scan, firstPage)
-      if (this.#isScanFresh(scan)) {
-        this.#fetcher.state.clearSupersededFailure(scan.directoryIdText)
-      }
-      if (stopped) return
-      scan.nextPageIndex = 1
-      if (this.#replayCachedScanTail(scan)) return
-    }
-    if (scan.nextPageIndex >= scan.firstPage.pageCount) return
-    await this.#pipelineRemainingScanPages(scan)
-  }
-
-  #deliverScanIfCommitted(scan: ScanState): boolean {
-    const committed = this.#fetcher.state.store.loadDirectory(scan.directoryIdText)
-    if (committed === undefined) return false
-    if (scan.firstPage !== undefined && committed.generationText !== scan.firstPage.generationText) {
-      throw new CatalogProtocolViolation(
-        new CatalogClientError('Catalog directory switched generation within the same share instance'),
-      )
-    }
-    const startPageIndex = scan.firstPage !== undefined ? scan.nextPageIndex : 0
-    return this.#scanCommitted(scan.directoryIdText, startPageIndex, scan.onPage, scan.signal)
-  }
-
-  async #pipelineRemainingScanPages(scan: ScanState): Promise<void> {
-    const firstPage = scan.firstPage!
-    const generation = firstPage.generation.slice()
-    const pipelineAbort = new AbortController()
-    const onAbort = () => {
-      if (!pipelineAbort.signal.aborted) {
-        pipelineAbort.abort(scan.signal.reason ?? STOP_SCAN_REASON)
-      }
-    }
-    scan.signal.addEventListener('abort', onAbort, { once: true })
-    if (scan.signal.aborted) onAbort()
-    let stopped = false
-    try {
-      await runBoundedPagePipeline({
-        pageCount: firstPage.pageCount,
-        startPageIndex: scan.nextPageIndex,
-        slots: this.#fetcher.pageSlots,
-        signal: pipelineAbort.signal,
-        fetchPage: (pageIndex, workerSignal) =>
-          this.#fetchOrReuseContinuationPage(
-            scan.directoryId,
-            scan.directoryIdText,
-            generation,
-            pageIndex,
-            true,
-            workerSignal,
-          ),
-        consumePage: async (_pageIndex, opened) => {
-          if (stopped) return
-          scan.signal.throwIfAborted()
-          if (opened.kind !== 'page') {
-            throw new CatalogProtocolViolation(
-              new CatalogClientError('Unexpected directory failure on continuation page'),
-            )
-          }
-          if (this.#deliverScanPage(scan, opened.page)) {
-            stopped = true
-            if (!pipelineAbort.signal.aborted) pipelineAbort.abort(STOP_SCAN_REASON)
-          }
-        },
-      })
-    } catch (error) {
-      if (stopped && !scan.signal.aborted) return
-      throw error
-    } finally {
-      scan.signal.removeEventListener('abort', onAbort)
-    }
-  }
-
-  #deliverScanPage(scan: ScanState, page: CatalogPage): boolean {
-    scan.signal.throwIfAborted()
-    this.#fetcher.state.acceptValidatedPage(scan.validator, page)
-    return scan.onPage(page) === 'stop'
-  }
-
-  #isScanFresh(scan: ScanState): boolean {
-    return !this.#fetcher.state.closed && this.#fetcher.state.directoryEpoch(scan.directoryIdText) === scan.startEpoch
-  }
-
-  async #runScanGuarded<T>(scan: ScanState, operation: () => Promise<T>): Promise<T> {
-    try {
-      return await operation()
-    } catch (error) {
-      if (error instanceof CatalogProtocolViolation) {
-        this.#fetcher.state.invalidateDirectory(scan.directoryIdText)
-        return await this.#fetcher.failProtocol(error.reason)
-      }
-      if (error instanceof DirectoryFailureError && this.#isScanFresh(scan)) {
-        this.#fetcher.state.recordDirectoryFailure(scan.directoryIdText, error.failure)
-      }
-      throw error
     }
   }
 }

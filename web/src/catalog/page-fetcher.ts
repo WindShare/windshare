@@ -6,6 +6,7 @@ import {
   awaitWithAbort,
   CatalogClientError,
   CatalogProtocolViolation,
+  DirectoryFailureError,
   type CatalogOperationClient,
   type CatalogScanProgress,
   type CatalogScanProgressListener,
@@ -141,6 +142,62 @@ export class CatalogPageFetcher {
     throw new CatalogClientError('Authenticated catalog traffic violated its protocol', {
       cause: reason,
     })
+  }
+
+  /**
+   * Fetches page 0 for callers holding a primary directory budget (`loadDirectory`,
+   * `scanDirectory`, `findEntry`), acquiring a primary page slot around the RPC
+   * and unwrapping authenticated directory failures.
+   */
+  async fetchHeldFirstPage(
+    directoryId: Uint8Array<ArrayBuffer>,
+    directoryIdText: string,
+    options: HeldPageFetchOptions & { readonly reuseCached?: boolean },
+  ): Promise<CatalogPage> {
+    if (options.reuseCached) {
+      const cached = this.state.peekUncommittedPage(directoryIdText, 0)
+      if (cached !== undefined) return cached
+    }
+    const releaseFirstSlot = this.pageSlots.acquirePrimary()
+    let first: CatalogObject
+    try {
+      first = await this.fetchHeldPage(
+        directoryIdText,
+        { directoryId, pageIndex: 0 },
+        { signal: options.signal, joinInflight: options.joinInflight },
+      )
+    } finally {
+      releaseFirstSlot()
+    }
+    options.signal?.throwIfAborted()
+    if (first.kind === 'failure') {
+      throw new DirectoryFailureError(first.failure)
+    }
+    return first.page
+  }
+
+  /**
+   * Reuses a cached uncommitted continuation page or fetches/joins an active
+   * wire flight for a caller already holding a bounded pipeline slot.
+   */
+  fetchHeldContinuationPage(
+    directoryId: Uint8Array<ArrayBuffer>,
+    directoryIdText: string,
+    generation: Uint8Array<ArrayBuffer>,
+    pageIndex: number,
+    options: HeldPageFetchOptions,
+  ): Promise<CatalogObject> {
+    if (options.joinInflight) {
+      const cached = this.state.peekUncommittedPage(directoryIdText, pageIndex)
+      if (cached !== undefined) {
+        return Promise.resolve({ kind: 'page', page: cached })
+      }
+    }
+    return this.fetchHeldPage(
+      directoryIdText,
+      { directoryId, generation, pageIndex },
+      options,
+    )
   }
 
   /**

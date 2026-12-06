@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { BrowseDirectory, BrowserReceiverGateway, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
+import type { BrowseDirectory, BrowserReceiverGateway, BrowseSession, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
 import type { ReceiveWindowPort } from '../../src/application/receive/coordinator'
 import type { CatalogEntry } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
@@ -48,7 +48,7 @@ function makeBrowseShare(
     page: async (directory: BrowseDirectory) => ({
       directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries,
     }),
-    createBrowseSession(this: Pick<JoinedBrowserShare, 'page'>) {
+    createBrowseSession(this: Pick<BrowseSession, 'page'>) {
       return {
         page: (directory: BrowseDirectory, pageIndex: number, options?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean }) =>
           this.page(directory, pageIndex, options),
