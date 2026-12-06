@@ -197,7 +197,7 @@ describe('browse cache memory accounting and capacity', () => {
 })
 
 describe('non-polluting pipelined selection shape scanning', () => {
-  it('re-scans an evicted wide ancestor without evicting the active subfolder, caches only the matched ancestor page, and keeps follow-up toggles 0 RTT', async () => {
+  it('re-scans an evicted wide ancestor concurrently without polluting the browse LRU or evicting the active subfolder', async () => {
     const fixture = createSignedCatalogFixture()
     const rootId = fixture.descriptor.syntheticRoot
     const homeId = signedCatalogIdentity(0x11)
@@ -317,10 +317,10 @@ describe('non-polluting pipelined selection shape scanning', () => {
       // SubFolder stayed hot in browse LRU (never evicted or re-fetched by scanning Home).
       expect(fetched.some(key => key.startsWith(`${subIdText}#`))).toBe(false)
       expect(client.peekCachedPages(subId).map(page => page.pageIndex)).toEqual([0, 1])
-      // Only Home's matched ancestor page (12) was retained; non-matching pages 0..11 did not pollute the cache.
-      expect(client.peekCachedPages(homeId).map(page => page.pageIndex)).toEqual([12])
+      // Non-polluting scan never wrote scanned Home pages into the browse LRU.
+      expect(client.peekCachedPages(homeId)).toEqual([])
 
-      // Toggling a second checkbox in SubFolder resolves in strictly 0 RTT.
+      // Toggling a second checkbox in SubFolder still reads SubFolder from cache with 0 SubFolder RPCs.
       fetched.length = 0
       policy.set(subPage1Loaded.entries[0]!, subAncestry, true)
       const secondShape = await inspectSelectionShape(
@@ -337,110 +337,29 @@ describe('non-polluting pipelined selection shape scanning', () => {
         knownBytes: 400n,
         complete: true,
       })
-      expect(fetched).toEqual([])
+      expect(fetched.some(key => key.startsWith(`${subIdText}#`))).toBe(false)
+      expect(client.peekCachedPages(subId).map(page => page.pageIndex)).toEqual([0, 1])
     } finally {
       client.close()
       fixture.close()
     }
   })
 
-  it('refreshes LRU recency only on matched cached ancestor pages so cold sibling pages evict first', async () => {
-    const fixture = createSignedCatalogFixture()
-    const rootId = fixture.descriptor.syntheticRoot
-    const homeId = signedCatalogIdentity(0x31)
-    const subId = signedCatalogIdentity(0x32)
-    const extraId = signedCatalogIdentity(0x33)
-    const photoId = signedCatalogIdentity(0x34)
-
-    const rootPage = await fixture.sealPage({
-      directoryId: rootId,
-      generation: signedCatalogIdentity(0x41),
-      pageIndex: 0,
-      pageCount: 1,
-      previousCommitment: new Uint8Array(32),
-      entries: [{ kind: 'directory', id: homeId, name: 'Home' }],
-    })
-    const homePages = await sealFileSeries(fixture, homeId, signedCatalogIdentity(0x42), 3, {
-      prefix: 'home',
-      seedBase: 0x500,
-      injectOnPage: { pageIndex: 0, entry: { kind: 'directory', id: subId, name: 'home-000_sub' } },
-    })
-    const subPage = await fixture.sealPage({
-      directoryId: subId,
-      generation: signedCatalogIdentity(0x43),
-      pageIndex: 0,
-      pageCount: 1,
-      previousCommitment: new Uint8Array(32),
-      entries: [{ kind: 'file', id: photoId, name: 'target.jpg', expectedSize: 55n }],
-    })
-    const extraPage = await sealFileSeries(fixture, extraId, signedCatalogIdentity(0x44), 1, { prefix: 'ex', seedBase: 0x550 })
-
-    const rootIdText = encodeBase64Url(rootId)
-    const homeIdText = encodeBase64Url(homeId)
-    const subIdText = encodeBase64Url(subId)
-    const extraIdText = encodeBase64Url(extraId)
-
-    // Budget holds 5 pages (~1.7 KiB each): root + Home[0,1,2] + Sub fit initially; adding Extra evicts 1 page.
-    const client = new CatalogClient({
-      descriptor: fixture.descriptor,
-      store: new MemoryCatalogPageStore(),
-      browseCacheLimits: { maxBytes: 9_000, maxCursors: 4 },
-      operations: {
-        fetchPage: async (request) => {
-          const dirText = encodeBase64Url(request.directoryId)
-          if (dirText === rootIdText) return rootPage.object
-          if (dirText === homeIdText) return homePages[request.pageIndex]!.object
-          if (dirText === subIdText) return subPage.object
-          expect(dirText).toBe(extraIdText)
-          return extraPage[0]!.object
-        },
-      },
-    })
-
-    try {
-      await client.browsePage(rootId, 0)
-      await client.browsePage(homeId, 0) // Oldest Home page, contains z-Sub.
-      await client.browsePage(homeId, 1) // Newer cold sibling page.
-      await client.browsePage(homeId, 2) // Newest cold sibling page.
-      const subLoaded = await client.browsePage(subId, 0)
-
-      // Probing a selection inside z-Sub hits cached Home page 0 and refreshes its recency
-      // without refreshing cold sibling pages 1 and 2.
-      const policy = new SelectionPolicy(false)
-      policy.set(subLoaded.entries[0]!, [rootIdText, homeIdText, subIdText], true)
-      const shape = await inspectSelectionShape(
-        fixture.descriptor,
-        client,
-        policy.snapshot(),
-        new AbortController().signal,
-      )
-      expect(shape.kind).toBe('single-file')
-
-      // Loading one extra page must evict cold Home page 1 rather than the recently-matched Home page 0.
-      await client.browsePage(extraId, 0)
-      expect(client.peekCachedPage(homeId, 0)?.pageIndex).toBe(0)
-      expect(client.peekCachedPage(homeId, 1)).toBeUndefined()
-    } finally {
-      client.close()
-      fixture.close()
-    }
-  })
-
-  it('keeps the store open until an in-flight scanDirectory settles on close and prevents stale scan retention after loadDirectory commits', async () => {
+  it('keeps the store open until an in-flight scanDirectory settles on close and handles protocol violations cleanly', async () => {
     const fixture = createSignedCatalogFixture()
     const dirA = signedCatalogIdentity(0x51)
     const dirB = signedCatalogIdentity(0x52)
     const pagesA = await sealFileSeries(fixture, dirA, signedCatalogIdentity(0x61), 2, { prefix: 'a', seedBase: 0x600 })
     const pagesB = await sealFileSeries(fixture, dirB, signedCatalogIdentity(0x62), 1, { prefix: 'b', seedBase: 0x620 })
 
-    // Part 1: loadDirectory commit invalidates an in-flight scan so stale retain cannot resurrect dirA or evict dirB.
+    // Part 1: loadDirectory commit and concurrent scanDirectory share wire flights without polluting browse LRU.
     const scanPage0Started = deferred<void>()
     const releaseScanPage0 = deferred<void>()
     let page0CallsA = 0
     const clientA = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      // Single-page budget (~1.7 KiB/page) ensures stale retention of dirA would evict dirB.
+      // Single-page budget (~1.7 KiB/page) ensures any scan cache write for dirA would evict dirB.
       browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
       operations: {
         fetchPage: async (request) => {
@@ -458,15 +377,16 @@ describe('non-polluting pipelined selection shape scanning', () => {
     })
 
     try {
-      const staleScan = clientA.scanDirectory(dirA, () => 'retain-and-stop')
+      const scanA = clientA.scanDirectory(dirA, () => 'stop')
       await scanPage0Started.promise
-      await clientA.loadDirectory(dirA)
+      const loadA = clientA.loadDirectory(dirA)
       await clientA.browsePage(dirB, 0)
 
       releaseScanPage0.resolve()
-      await staleScan
+      await Promise.all([scanA, loadA])
 
-      // dirB remains cached because dirA's stale scan did not write into the 1-dir browse cache.
+      // Deduplicated page-0 RPC and dirB remains cached because dirA committed cleanly without browse LRU churn.
+      expect(page0CallsA).toBe(1)
       expect(clientA.peekCachedPage(dirB, 0)?.pageIndex).toBe(0)
       expect(clientA.peekCachedPages(dirA).map(page => page.pageIndex)).toEqual([0, 1])
     } finally {

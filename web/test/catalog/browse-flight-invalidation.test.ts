@@ -109,27 +109,27 @@ describe('in-flight browse epoch invalidation convergence', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
-      await client.browsePage(dirId, 0)
-      const prefetch = client.prefetchPage(dirId, 1)
+      await session.browsePage(dirId, 0)
       await prefetchStarted.promise
 
-      // Primary browse adopts the in-flight page-1 prefetch.
-      const adoptedBrowse = client.browsePage(dirId, 1)
+      // Primary browse adopts the in-flight page-1 session prefetch.
+      const adoptedBrowse = session.browsePage(dirId, 1)
 
-      // loadDirectory commits the directory while the adopted page-1 flight is still in flight.
-      const committed = await client.loadDirectory(dirId)
+      // Explicit-retry loadDirectory bypasses the stalled flight and commits the directory.
+      const committed = await client.loadDirectory(dirId, { explicitRetry: true })
       expect(committed.generationText).toBe(gen1Text)
 
       releasePrefetchPage1.resolve()
       const page1 = await adoptedBrowse
-      await prefetch
 
       // Caller receives the committed page 1 with zero extra RPCs after commit.
       expect(page1.generationText).toBe(gen1Text)
       expect(page1.pageIndex).toBe(1)
-      expect(fetched).toEqual([0, 1, 1, 2])
+      expect(fetched).toEqual([0, 1, 0, 1, 2])
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }
@@ -368,7 +368,7 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       const inFlightPage1 = client.browsePage(dirId, 1)
       await page1Started.promise
 
-      await client.loadDirectory(dirId)
+      await client.loadDirectory(dirId, { explicitRetry: true })
 
       releaseBadPage1.resolve()
       await expect(inFlightPage1).rejects.toBeInstanceOf(CatalogClientError)
@@ -418,7 +418,7 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       const inFlightBrowse0 = client.browsePage(dirId, 0)
       await browseStarted.promise
 
-      const committed = await client.loadDirectory(dirId)
+      const committed = await client.loadDirectory(dirId, { explicitRetry: true })
       expect(committed.pageCount).toBe(2)
 
       releaseBrowseFailure.resolve()

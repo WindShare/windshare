@@ -53,16 +53,13 @@ interface BrowseDirectoryEntry {
 }
 
 /**
- * O(1) bounded LRU cache of verified browse pages and parked forward-only cursors.
+ * O(1) bounded LRU tier for uncommitted verified browse pages and parked
+ * forward-only cursors.
  *
- * Kept orthogonal to CatalogPageStore so on-demand browsing never pins half-read
- * directories into the 256 MiB committed transfer budget or prevents oversized
- * directory rollbacks during transfers.
- *
- * Memory is bounded solely by `maxBytes` via global page-level LRU (every cached
- * page carries a positive base charge, which also bounds directory count without
- * an artificial directory cap that would evict small folders while byte budget
- * remains unused) alongside `maxCursors` for parked forward validators.
+ * Kept at a separate 16 MiB evictable budget from committed transfer storage
+ * (256 MiB pinned with ownership indexes) so on-demand browsing never pins
+ * half-read directories into the transfer budget or disrupts oversized
+ * directory rollback isolation.
  */
 export class CatalogBrowseCache {
   readonly #maxBytes: number
@@ -102,14 +99,6 @@ export class CatalogBrowseCache {
     if (cached === undefined) return undefined
     this.#touchPage(cached)
     return cached.page
-  }
-
-  /** Refreshes LRU recency for an already-cached page without modifying storage. */
-  touchPage(directoryIdText: string, pageIndex: number): void {
-    const cached = this.#dirs.get(directoryIdText)?.pages.get(pageIndex)
-    if (cached !== undefined) {
-      this.#touchPage(cached)
-    }
   }
 
   /** Read-only cache lookup without perturbing LRU recency. */
@@ -162,38 +151,6 @@ export class CatalogBrowseCache {
     this.#storePage(dir, page)
     this.#updateCursor(dir, validator)
     this.#pruneDir(dir)
-  }
-
-  /**
-   * Retains one verified page in the browse LRU without disturbing parked
-   * forward cursors. An already-cached page refreshes recency in O(1) without eviction.
-   */
-  retainPage(page: CatalogPage): void {
-    const dir = this.#prepareDirForPage(page)
-    const existing = dir.pages.get(page.pageIndex)
-    if (existing !== undefined) {
-      this.#touchPage(existing)
-      return
-    }
-    this.#storePage(dir, page)
-    this.#pruneDir(dir)
-  }
-
-  /**
-   * Returns any cached contiguous prefix starting at page 0 for loadDirectory
-   * handoff so transfer discovery avoids re-fetching pages already verified
-   * during browsing.
-   */
-  contiguousPrefix(directoryIdText: string): readonly CatalogPage[] | undefined {
-    const dir = this.#dirs.get(directoryIdText)
-    if (dir === undefined || dir.pages.size === 0) return undefined
-    const prefix: CatalogPage[] = []
-    for (let index = 0; index < dir.pageCount; index += 1) {
-      const cached = dir.pages.get(index)
-      if (cached === undefined || cached.page.generationText !== dir.generationText) break
-      prefix.push(cached.page)
-    }
-    return prefix.length > 0 ? prefix : undefined
   }
 
   delete(directoryIdText: string): void {

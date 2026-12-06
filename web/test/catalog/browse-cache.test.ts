@@ -192,7 +192,6 @@ describe('CatalogBrowseCache', () => {
 
     // Any conflicting generation for the same directory is rejected without mutating cached state.
     expect(() => cache.recordPage(g2[0]!.page, g2[0]!.validator)).toThrow(CatalogPageValidationError)
-    expect(() => cache.retainPage(g2[0]!.page)).toThrow(CatalogPageValidationError)
     expect(cache.cachedPages('dir').map(page => `${page.generationText}#${page.pageIndex}`)).toEqual([
       'gen-1#0',
       'gen-1#1',

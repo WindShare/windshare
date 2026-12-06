@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { DirectoryFailureError, type CatalogClient } from '../../src/catalog/client'
+import {
+  DirectoryFailureError,
+  type CatalogClient,
+  type CatalogScanOptions,
+  type CatalogScanPageVisitor,
+} from '../../src/catalog/client'
 import {
   CatalogPageStoreError,
   MemoryCatalogPageStore,
@@ -133,6 +138,18 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
     syntheticRootId: rootIdText,
   }) as unknown as ShareDescriptor
 
+  const browsePage: CatalogClient['browsePage'] = async (directoryId: Uint8Array, pageIndex: number) => {
+    const idText = encodeBase64Url(directoryId)
+    if (pageIndex === 0) loadedDirectories.push(idText)
+    loadedPages.push(`${idText}#${pageIndex}`)
+    const record = directories.get(idText)
+    if (record === undefined) throw new Error(`Missing test directory ${idText}`)
+    if (record.failLoad) throw new Error(`Directory ${idText} should not have been loaded`)
+    const page = record.pages[pageIndex]
+    if (page === undefined) throw new Error(`Missing page ${pageIndex} for ${idText}`)
+    return page
+  }
+
   const catalog: CatalogClient = Object.freeze({
     loadDirectory: async (directoryId: Uint8Array) => {
       const idText = encodeBase64Url(directoryId)
@@ -149,16 +166,20 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
       if (page === undefined) throw new Error(`Missing page ${pageIndex} for ${committed.directoryIdText}`)
       return page
     },
-    browsePage: async (directoryId: Uint8Array, pageIndex: number) => {
-      const idText = encodeBase64Url(directoryId)
-      if (pageIndex === 0) loadedDirectories.push(idText)
-      loadedPages.push(`${idText}#${pageIndex}`)
-      const record = directories.get(idText)
-      if (record === undefined) throw new Error(`Missing test directory ${idText}`)
-      if (record.failLoad) throw new Error(`Directory ${idText} should not have been loaded`)
-      const page = record.pages[pageIndex]
-      if (page === undefined) throw new Error(`Missing page ${pageIndex} for ${idText}`)
-      return page
+    browsePage,
+    peekCachedPages: () => Object.freeze([]),
+    scanDirectory: async (
+      directoryId: Uint8Array,
+      onPage: CatalogScanPageVisitor,
+      options: CatalogScanOptions = {},
+    ) => {
+      const firstPage = options.firstPage ?? await browsePage(directoryId, 0)
+      if (onPage(firstPage) === 'stop') return
+      for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
+        options.signal?.throwIfAborted()
+        const page = await browsePage(directoryId, pageIndex)
+        if (onPage(page) === 'stop') return
+      }
     },
   }) as unknown as CatalogClient
 
@@ -466,6 +487,12 @@ function treeWithFirstDirectoryFailure(failureForFirst: Error) {
   ]])
   const firstIdText = tree.entry(120).idText
   const loaded: string[] = []
+  const browsePage: CatalogClient['browsePage'] = async (directoryId: Uint8Array, pageIndex: number) => {
+    const idText = encodeBase64Url(directoryId)
+    if (pageIndex === 0) loaded.push(idText)
+    if (idText === firstIdText) throw failureForFirst
+    return tree.catalog.browsePage(directoryId, pageIndex)
+  }
   const catalog: CatalogClient = Object.freeze({
     loadDirectory: async (directoryId: Uint8Array) => {
       const idText = encodeBase64Url(directoryId)
@@ -474,11 +501,20 @@ function treeWithFirstDirectoryFailure(failureForFirst: Error) {
       return tree.catalog.loadDirectory(directoryId)
     },
     page: (committed: CommittedDirectory, pageIndex: number) => tree.catalog.page(committed, pageIndex),
-    browsePage: async (directoryId: Uint8Array, pageIndex: number) => {
-      const idText = encodeBase64Url(directoryId)
-      if (pageIndex === 0) loaded.push(idText)
-      if (idText === firstIdText) throw failureForFirst
-      return tree.catalog.browsePage(directoryId, pageIndex)
+    browsePage,
+    peekCachedPages: () => Object.freeze([]),
+    scanDirectory: async (
+      directoryId: Uint8Array,
+      onPage: CatalogScanPageVisitor,
+      options: CatalogScanOptions = {},
+    ) => {
+      const firstPage = options.firstPage ?? await browsePage(directoryId, 0)
+      if (onPage(firstPage) === 'stop') return
+      for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
+        options.signal?.throwIfAborted()
+        const page = await browsePage(directoryId, pageIndex)
+        if (onPage(page) === 'stop') return
+      }
     },
   }) as unknown as CatalogClient
   return { tree, catalog, loaded, firstIdText }
@@ -761,6 +797,7 @@ describe('folder offer probing and directory failure tolerance', () => {
       browsePage: tree.catalog.browsePage,
       peekCachedPages: (dirId: Uint8Array) =>
         encodeBase64Url(dirId) === tree.rootIdText ? [page5] : [],
+      scanDirectory: tree.catalog.scanDirectory,
     })
     const policy = new SelectionPolicy(false)
     policy.set(tree.entry(145), [tree.rootIdText], true)

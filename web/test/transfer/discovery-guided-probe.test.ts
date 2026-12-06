@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { CatalogClientError, type CatalogClient } from '../../src/catalog/client'
+import {
+  CatalogClientError,
+  type CatalogClient,
+  type CatalogScanOptions,
+  type CatalogScanPageVisitor,
+} from '../../src/catalog/client'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import { frozenSelectionPolicy, SelectionPolicy, type FrozenSelectionPolicy } from '../../src/catalog/selection'
 import { encodeBase64Url } from '../../src/crypto/bytes'
@@ -96,17 +101,33 @@ function makeBrowseTree(rootPages: readonly (readonly ProbeNodeSpec[])[]) {
     syntheticRootId: rootIdText,
   }) as unknown as ShareDescriptor
 
-  const catalog: Pick<CatalogClient, 'browsePage' | 'peekCachedPages'> = Object.freeze({
-    browsePage: async (directoryId: Uint8Array, pageIndex: number) => {
-      const idText = encodeBase64Url(directoryId)
-      fetchedPages.push(`${idText}#${pageIndex}`)
-      const page = directories.get(idText)?.[pageIndex]
-      if (page === undefined) throw new Error(`Missing page ${idText}#${pageIndex}`)
-      return page
-    },
-    peekCachedPages: (directoryId: Uint8Array) => {
-      const idText = encodeBase64Url(directoryId)
-      return Object.freeze([...(cachedByDir.get(idText) ?? [])])
+  const browsePage: CatalogClient['browsePage'] = async (directoryId: Uint8Array, pageIndex: number) => {
+    const idText = encodeBase64Url(directoryId)
+    fetchedPages.push(`${idText}#${pageIndex}`)
+    const page = directories.get(idText)?.[pageIndex]
+    if (page === undefined) throw new Error(`Missing page ${idText}#${pageIndex}`)
+    return page
+  }
+  const peekCachedPages: CatalogClient['peekCachedPages'] = (directoryId: Uint8Array) => {
+    const idText = encodeBase64Url(directoryId)
+    return Object.freeze([...(cachedByDir.get(idText) ?? [])])
+  }
+  const catalog: Pick<CatalogClient, 'browsePage' | 'peekCachedPages' | 'scanDirectory'> = Object.freeze({
+    browsePage,
+    peekCachedPages,
+    scanDirectory: async (
+      directoryId: Uint8Array,
+      onPage: CatalogScanPageVisitor,
+      options: CatalogScanOptions = {},
+    ) => {
+      const cachedByIndex = new Map(peekCachedPages(directoryId).map(page => [page.pageIndex, page]))
+      const firstPage = options.firstPage ?? cachedByIndex.get(0) ?? await browsePage(directoryId, 0)
+      if (onPage(firstPage) === 'stop') return
+      for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
+        options.signal?.throwIfAborted()
+        const page = cachedByIndex.get(pageIndex) ?? await browsePage(directoryId, pageIndex)
+        if (onPage(page) === 'stop') return
+      }
     },
   })
 
@@ -451,14 +472,29 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
     const gen2 = makeId(250)
     const gen2Text = encodeBase64Url(gen2)
     let liveRootReads = 0
-    const driftingCatalog: Pick<CatalogClient, 'browsePage' | 'peekCachedPages'> = Object.freeze({
-      browsePage: async (directoryId: Uint8Array, pageIndex: number) => {
-        const page = await tree.catalog.browsePage(directoryId, pageIndex)
-        if (encodeBase64Url(directoryId) !== tree.rootIdText) return page
-        liveRootReads += 1
-        return Object.freeze({ ...page, generation: gen2, generationText: gen2Text })
-      },
+    const driftingBrowse: CatalogClient['browsePage'] = async (directoryId: Uint8Array, pageIndex: number) => {
+      const page = await tree.catalog.browsePage(directoryId, pageIndex)
+      if (encodeBase64Url(directoryId) !== tree.rootIdText) return page
+      liveRootReads += 1
+      return Object.freeze({ ...page, generation: gen2, generationText: gen2Text })
+    }
+    const driftingCatalog: Pick<CatalogClient, 'browsePage' | 'peekCachedPages' | 'scanDirectory'> = Object.freeze({
+      browsePage: driftingBrowse,
       peekCachedPages: tree.catalog.peekCachedPages,
+      scanDirectory: async (
+        directoryId: Uint8Array,
+        onPage: CatalogScanPageVisitor,
+        options: CatalogScanOptions = {},
+      ) => {
+        const cachedByIndex = new Map(tree.catalog.peekCachedPages(directoryId).map(page => [page.pageIndex, page]))
+        const firstPage = options.firstPage ?? cachedByIndex.get(0) ?? await driftingBrowse(directoryId, 0)
+        if (onPage(firstPage) === 'stop') return
+        for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
+          options.signal?.throwIfAborted()
+          const page = cachedByIndex.get(pageIndex) ?? await driftingBrowse(directoryId, pageIndex)
+          if (onPage(page) === 'stop') return
+        }
+      },
     })
 
     const policy = makeStaleHintPolicy([

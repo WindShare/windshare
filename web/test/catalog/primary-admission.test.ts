@@ -79,11 +79,12 @@ describe('catalog primary admission queuing and fairness', () => {
     const pageSets = await Promise.all(
       dirs.map((dir, i) => buildPages(fixture, dir, signedCatalogIdentity(0x30 + i), 1, 0x40 + i * 4)),
     )
-    const prefetchPages = await buildPages(fixture, prefetchDir, signedCatalogIdentity(0x3f), 1, 0x90)
+    const prefetchPages = await buildPages(fixture, prefetchDir, signedCatalogIdentity(0x3f), 2, 0x90)
 
     let active = 0
     let peak = 0
     const started: number[] = []
+    const prefetchRequests: number[] = []
     const startedSignals = dirs.map(() => deferred<void>())
     const gates = dirs.map(() => deferred<void>())
 
@@ -94,8 +95,8 @@ describe('catalog primary admission queuing and fairness', () => {
       operations: {
         fetchPage: async (request) => {
           if (request.directoryId[0] === prefetchDir[0]) {
-            started.push(99)
-            return prefetchPages[0]!.object
+            prefetchRequests.push(request.pageIndex)
+            return prefetchPages[request.pageIndex]!.object
           }
           const idx = dirs.findIndex((dir) => dir[0] === request.directoryId[0])
           active += 1
@@ -112,6 +113,7 @@ describe('catalog primary admission queuing and fairness', () => {
       },
     })
 
+    const session = client.createBrowseSession()
     try {
       // Launch 4 loadDirectory + 2 browsePage concurrently against a budget of 2.
       const tasks = [
@@ -126,9 +128,9 @@ describe('catalog primary admission queuing and fairness', () => {
       expect(started).toEqual([0, 1])
       expect(peak).toBe(2)
 
-      // Speculative prefetch yields immediately while primary waiters are queued.
-      await client.prefetchPage(prefetchDir, 0)
-      expect(started).toEqual([0, 1])
+      // Browse session queues behind active primary work, runs page 0 ahead of
+      // queued loads, and its speculative page-1 prefetch yields while loads wait.
+      const sessionBrowse0 = session.browsePage(prefetchDir, 0)
 
       // Releasing active loads grants queued interactive browsePage requests first.
       gates[0]!.resolve()
@@ -137,10 +139,13 @@ describe('catalog primary admission queuing and fairness', () => {
       expect(started).toEqual([0, 1, 4, 5])
       expect(peak).toBe(2)
 
-      // Releasing interactive browse requests drains remaining queued loadDirectory calls.
+      // Releasing interactive browse requests admits sessionBrowse0 (interactive)
+      // while its speculative page-1 prefetch yields to the still-queued load calls.
       gates[4]!.resolve()
       gates[5]!.resolve()
+      await sessionBrowse0
       await Promise.all([startedSignals[2]!.promise, startedSignals[3]!.promise])
+      expect(prefetchRequests).toEqual([0])
       expect(started).toEqual([0, 1, 4, 5, 2, 3])
       expect(peak).toBe(2)
 
@@ -148,6 +153,7 @@ describe('catalog primary admission queuing and fairness', () => {
       gates[3]!.resolve()
       await Promise.all(tasks)
     } finally {
+      session.cancel()
       client.close()
       fixture.close()
     }

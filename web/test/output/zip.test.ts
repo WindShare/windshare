@@ -415,6 +415,10 @@ describe('ZIP writers (portable streaming & OPFS progressive)', () => {
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
       browsePage: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.page,
+      peekCachedPages: () => Object.freeze([]),
+      scanDirectory: async (directoryId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
+        onPage(pages.get(encodeBase64Url(directoryId))!.page)
+      },
     }) as unknown as CatalogClient
 
     const rev = fixedId(70)
@@ -667,6 +671,10 @@ describe('ZIP result-root layout integration', () => {
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
       browsePage: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.page,
+      peekCachedPages: () => Object.freeze([]),
+      scanDirectory: async (directoryId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
+        onPage(pages.get(encodeBase64Url(directoryId))!.page)
+      },
     }) as unknown as CatalogClient
     const revisions: RevisionReader = {
       open: async (fileId: Uint8Array) => {
@@ -897,6 +905,10 @@ describe('ZIP result-root layout integration', () => {
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
       browsePage: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.page,
+      peekCachedPages: () => Object.freeze([]),
+      scanDirectory: async (directoryId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
+        onPage(pages.get(encodeBase64Url(directoryId))!.page)
+      },
     }) as unknown as CatalogClient
 
     const openedRevisions: string[] = []

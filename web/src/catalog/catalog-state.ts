@@ -1,19 +1,10 @@
 import { CatalogBrowseCache, type CatalogBrowseCacheLimits } from './browse-cache'
 import { encodeBase64Url } from '../crypto/bytes'
-import { CborError } from '../protocol/cbor'
 import {
   CatalogClientError,
   CatalogProtocolViolation,
   DirectoryFailureError,
-  type CatalogOperationClient,
-  type CatalogScanProgress,
-  type CatalogScanProgressListener,
 } from './errors'
-import {
-  CatalogPageSlotPool,
-  PrimaryAdmissionPool,
-  type PrimaryAdmissionPriority,
-} from './page-pipeline'
 import {
   CatalogPageStoreError,
   type CachedDirectoryFailure,
@@ -25,64 +16,43 @@ import {
   CatalogPageValidationError,
   type DirectoryPageChainValidator,
 } from './page-validator'
-import {
-  decodeCatalogPayload,
-  MAX_CATALOG_PAYLOAD_BYTES,
-  type CatalogObject,
-  type CatalogPage,
-  type CatalogPageRequest,
-  type DirectoryFailure,
-  type ShareDescriptor,
+import type {
+  CatalogPage,
+  DirectoryFailure,
+  ShareDescriptor,
 } from './records'
-
-export const MAXIMUM_CONCURRENT_DIRECTORY_LOADS = 4
 
 // Bounds the session-scoped directory-generation ledger enforcing suite-02's
 // single-generation invariant across browseCache LRU evictions without unbounded growth.
 const MAX_OBSERVED_DIRECTORY_GENERATIONS = 16_384
 
-export interface CatalogRuntimeOptions {
+export interface CatalogStateOptions {
   readonly descriptor: ShareDescriptor
-  readonly operations: CatalogOperationClient
   readonly store: CatalogPageStore
   readonly now?: () => number
-  readonly maximumConcurrentLoads?: number
   readonly browseCacheLimits?: CatalogBrowseCacheLimits
 }
 
 /**
- * Shared low-level runtime for both full-directory commits (`CatalogClient`)
- * and on-demand page browsing (`CatalogBrowseCoordinator`). Owns transport
- * decoding, starvation-free primary/speculative concurrency admission, and
- * synchronous single-share state coordination across committed storage,
- * bounded browse LRU cache, and directory failure authority.
+ * Synchronous single-share catalog state authority unifying:
+ * - Pinned committed transfer storage (`CatalogPageStore`, 256 MiB budget + ownership indexes)
+ * - Evictable uncommitted browse cache (`CatalogBrowseCache`, 16 MiB O(1) LRU + parked cursors)
+ * - Directory failure authority, per-directory invalidation epochs, and the
+ *   suite-02 single-generation invariant.
  */
-export class CatalogClientRuntime {
+export class CatalogState {
   readonly descriptor: ShareDescriptor
   readonly store: CatalogPageStore
   readonly browseCache: CatalogBrowseCache
-  readonly pageSlots: CatalogPageSlotPool
-  readonly maximumConcurrentLoads: number
-  readonly #primaryBudget: PrimaryAdmissionPool
-  readonly #operations: CatalogOperationClient
   readonly #now: () => number
-  readonly #progressListeners = new Set<CatalogScanProgressListener>()
   readonly #directoryEpochs = new Map<string, number>()
   readonly #observedGenerations = new Map<string, string>()
   #closed = false
 
-  constructor(options: CatalogRuntimeOptions) {
-    const maximum = options.maximumConcurrentLoads ?? MAXIMUM_CONCURRENT_DIRECTORY_LOADS
-    if (!Number.isSafeInteger(maximum) || maximum <= 0 || maximum > MAXIMUM_CONCURRENT_DIRECTORY_LOADS) {
-      throw new RangeError('Catalog concurrent-load limit exceeds the protocol-session budget')
-    }
+  constructor(options: CatalogStateOptions) {
     this.descriptor = options.descriptor
     this.store = options.store
     this.browseCache = new CatalogBrowseCache(options.browseCacheLimits)
-    this.maximumConcurrentLoads = maximum
-    this.#primaryBudget = new PrimaryAdmissionPool(maximum)
-    this.pageSlots = new CatalogPageSlotPool(maximum)
-    this.#operations = options.operations
     this.#now = options.now ?? (() => Date.now())
   }
 
@@ -98,58 +68,17 @@ export class CatalogClientRuntime {
     if (this.#closed) throw new CatalogClientError('Catalog client is closed')
   }
 
-  subscribeScanProgress(listener: CatalogScanProgressListener): () => void {
-    this.requireOpen()
-    this.#progressListeners.add(listener)
-    return () => this.#progressListeners.delete(listener)
-  }
-
-  /** Reserves one primary directory-level concurrency unit, queuing fairly when full. */
-  async acquirePrimaryBudget(
-    priority: PrimaryAdmissionPriority,
-    signal: AbortSignal,
-  ): Promise<() => void> {
-    this.requireOpen()
-    signal.throwIfAborted()
-    const release = await this.#primaryBudget.acquire(priority, signal)
-    if (this.#closed || signal.aborted) {
-      release()
-      signal.throwIfAborted()
-      this.requireOpen()
-    }
-    return release
-  }
-
-  /** Reserves both an interactive primary budget unit and a primary page slot (for browsePage). */
-  async acquirePrimaryPageFetch(signal: AbortSignal): Promise<() => void> {
-    const releaseBudget = await this.acquirePrimaryBudget('interactive', signal)
-    const releaseSlot = this.pageSlots.acquirePrimary()
-    let released = false
-    return () => {
-      if (released) return
-      released = true
-      releaseSlot()
-      releaseBudget()
-    }
-  }
-
-  /** Non-blocking speculative reservation that yields whenever primary or pipeline traffic is busy. */
-  tryAcquireSpeculativePageFetch(activeSpeculativeFetches: number): (() => void) | undefined {
-    if (
-      this.#closed ||
-      this.#primaryBudget.hasWaiters ||
-      this.#primaryBudget.active + activeSpeculativeFetches >= this.maximumConcurrentLoads
-    ) {
-      return undefined
-    }
-    return this.pageSlots.tryAcquireSpeculative()
+  markClosed(): boolean {
+    if (this.#closed) return false
+    this.#closed = true
+    return true
   }
 
   /**
-   * Synchronously peeks an in-memory verified page from either committed transfer
-   * storage or the browse LRU without mutating LRU recency.
+   * Synchronously peeks a verified page from either committed transfer storage
+   * or the uncommitted browse LRU without mutating LRU recency.
    */
-  peekCachedPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
+  peekPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
     if (this.#closed) return undefined
     const committed = this.store.loadDirectory(directoryIdText)
     if (committed !== undefined) {
@@ -159,12 +88,18 @@ export class CatalogClientRuntime {
     return this.browseCache.peekPage(directoryIdText, pageIndex)
   }
 
+  /** Read-only lookup restricted to the uncommitted browse LRU (for load/scan reuse). */
+  peekUncommittedPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
+    if (this.#closed) return undefined
+    return this.browseCache.peekPage(directoryIdText, pageIndex)
+  }
+
   /**
    * Synchronously returns all verified in-memory pages currently cached for a
    * directory (committed transfer storage first, then browse LRU) in ascending
    * pageIndex order without perturbing LRU recency.
    */
-  peekCachedPages(directoryIdText: string): readonly CatalogPage[] {
+  peekPages(directoryIdText: string): readonly CatalogPage[] {
     if (this.#closed) return Object.freeze([])
     const committed = this.store.loadDirectory(directoryIdText)
     if (committed !== undefined) {
@@ -176,12 +111,6 @@ export class CatalogClientRuntime {
       return Object.freeze(pages)
     }
     return this.browseCache.cachedPages(directoryIdText)
-  }
-
-  /** Refreshes browse LRU recency for an already-cached uncommitted page. */
-  touchCachedPage(directoryIdText: string, pageIndex: number): void {
-    if (this.#closed || this.store.loadDirectory(directoryIdText) !== undefined) return
-    this.browseCache.touchPage(directoryIdText, pageIndex)
   }
 
   /**
@@ -201,13 +130,6 @@ export class CatalogClientRuntime {
       throw new RangeError('Catalog page index is outside the directory')
     }
     return undefined
-  }
-
-  tryLoadCommittedPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
-    this.requireOpen()
-    const committed = this.store.loadDirectory(directoryIdText)
-    if (committed === undefined) return undefined
-    return this.loadCommittedPage(committed, pageIndex)
   }
 
   loadCommittedPage(
@@ -243,13 +165,6 @@ export class CatalogClientRuntime {
     }
   }
 
-  cachedFailure(failure: DirectoryFailure): CachedDirectoryFailure {
-    const retryAtMilliseconds = failure.retryable
-      ? this.#now() + (failure.retryAfterMilliseconds ?? 0)
-      : null
-    return Object.freeze({ failure, retryAtMilliseconds })
-  }
-
   clearSupersededFailure(directoryIdText: string): void {
     if (this.#closed) return
     if (
@@ -273,14 +188,11 @@ export class CatalogClientRuntime {
       }
       throw error
     }
-    this.assertSingleGeneration(page)
+    this.recordObservedGeneration(page)
   }
 
-  /**
-   * Enforces that each directory maps to at most one immutable DirectoryGeneration
-   * within a ShareInstance (suite-02 forbids unadvertised in-place generation refreshes).
-   */
-  assertSingleGeneration(page: CatalogPage): void {
+  /** Read-only single-generation check run inside wire flights before caller chain validation. */
+  checkSingleGeneration(page: CatalogPage): void {
     if (this.#closed) return
     const directoryIdText = page.directoryIdText
     const committed = this.store.loadDirectory(directoryIdText)
@@ -290,12 +202,19 @@ export class CatalogClientRuntime {
       )
     }
     const observed = this.#observedGenerations.get(directoryIdText)
+    if (observed !== undefined && observed !== page.generationText) {
+      throw new CatalogProtocolViolation(
+        new CatalogClientError('Catalog directory switched generation within the same share instance'),
+      )
+    }
+  }
+
+  recordObservedGeneration(page: CatalogPage): void {
+    if (this.#closed) return
+    this.checkSingleGeneration(page)
+    const directoryIdText = page.directoryIdText
+    const observed = this.#observedGenerations.get(directoryIdText)
     if (observed !== undefined) {
-      if (observed !== page.generationText) {
-        throw new CatalogProtocolViolation(
-          new CatalogClientError('Catalog directory switched generation within the same share instance'),
-        )
-      }
       this.#observedGenerations.delete(directoryIdText)
       this.#observedGenerations.set(directoryIdText, observed)
       return
@@ -312,49 +231,32 @@ export class CatalogClientRuntime {
     page: CatalogPage,
     validator: DirectoryPageChainValidator,
   ): void {
-    if (!this.#prepareBrowseCachePublish(directoryIdText)) return
-    this.browseCache.recordPage(page, validator)
-  }
-
-  /**
-   * Selectively retains one verified page (for example, a matched ancestor page
-   * found during a background scan) without updating parked browse cursors.
-   */
-  retainVerifiedBrowsePage(
-    directoryIdText: string,
-    page: CatalogPage,
-  ): void {
-    if (!this.#prepareBrowseCachePublish(directoryIdText)) return
-    this.browseCache.retainPage(page)
-  }
-
-  #prepareBrowseCachePublish(directoryIdText: string): boolean {
-    if (this.#closed) return false
+    if (this.#closed) return
     // Committed storage already owns every page for this directory; never
-    // re-populate duplicate entries into the browse LRU.
-    if (this.store.loadDirectory(directoryIdText) !== undefined) return false
+    // re-populate duplicate entries into the uncommitted browse LRU.
+    if (this.store.loadDirectory(directoryIdText) !== undefined) return
     // Clear any superseded failure BEFORE mutating browseCache so a store
     // fault leaves failure storage and browse cache atomic.
     if (this.store.loadFailure(directoryIdText) !== undefined) {
       this.store.clearFailure(directoryIdText)
     }
-    return true
+    this.browseCache.recordPage(page, validator)
   }
 
   commitDirectory(staging: CatalogDirectoryStaging, committed: CommittedDirectory): void {
     staging.commit(committed)
     // Committed storage now owns every page for this generation; drop duplicate
-    // browse copies and invalidate any in-flight browse steps for this directory.
+    // uncommitted browse copies and invalidate in-flight browse writes.
     this.invalidateDirectory(committed.directoryIdText)
   }
 
-  recordDirectoryFailure(
-    directoryIdText: string,
-    failure: DirectoryFailure,
-  ): void {
+  recordDirectoryFailure(directoryIdText: string, failure: DirectoryFailure): void {
     if (this.#closed) return
     if (this.store.loadDirectory(directoryIdText) !== undefined) return
-    const cached = this.cachedFailure(failure)
+    const retryAtMilliseconds = failure.retryable
+      ? this.#now() + (failure.retryAfterMilliseconds ?? 0)
+      : null
+    const cached: CachedDirectoryFailure = Object.freeze({ failure, retryAtMilliseconds })
     this.invalidateDirectory(directoryIdText)
     this.store.storeFailure(cached)
   }
@@ -362,34 +264,6 @@ export class CatalogClientRuntime {
   invalidateDirectory(directoryIdText: string): void {
     this.#directoryEpochs.set(directoryIdText, (this.#directoryEpochs.get(directoryIdText) ?? 0) + 1)
     this.browseCache.delete(directoryIdText)
-  }
-
-  async fetchAndDecodePage(
-    request: CatalogPageRequest,
-    signal: AbortSignal,
-  ): Promise<CatalogObject> {
-    const payload = await this.#operations.fetchPage(
-      request,
-      signal,
-      (progress) => this.#publishScanProgress(progress),
-    )
-    signal.throwIfAborted()
-    if (payload.byteLength === 0 || payload.byteLength > MAX_CATALOG_PAYLOAD_BYTES) {
-      throw new CatalogProtocolViolation(
-        new CatalogClientError('Catalog payload exceeded its spool admission'),
-      )
-    }
-    try {
-      const opened = await decodeCatalogPayload(payload, this.descriptor, request)
-      signal.throwIfAborted()
-      return opened
-    } catch (error) {
-      signal.throwIfAborted()
-      if (error instanceof CborError) {
-        throw new CatalogProtocolViolation(error)
-      }
-      throw error
-    }
   }
 
   stageAuthenticatedPage(
@@ -411,52 +285,10 @@ export class CatalogClientRuntime {
     signal.throwIfAborted()
   }
 
-  async failProtocol(reason: unknown): Promise<never> {
-    await this.#operations.failProtocol?.(reason)
-    throw new CatalogClientError('Authenticated catalog traffic violated its protocol', {
-      cause: reason,
-    })
-  }
-
-  beginClose(reason: unknown): boolean {
-    if (this.#closed) return false
-    this.#closed = true
-    this.#progressListeners.clear()
-    this.#primaryBudget.close(reason)
-    return true
-  }
-
-  finishClose(pending: readonly Promise<unknown>[]): void {
+  clearVolatileState(): void {
     this.browseCache.clear()
     this.#directoryEpochs.clear()
     this.#observedGenerations.clear()
-    if (pending.length === 0) {
-      this.store.close()
-      return
-    }
-    // An operation is allowed to ignore AbortSignal at the transport boundary.
-    // Keep storage alive until its eventual completion observes cancellation and
-    // removes staged authority; closing the store first would make cleanup fail.
-    Promise.allSettled(pending)
-      .then(() => this.store.close())
-      .catch(() => undefined)
-  }
-
-  #publishScanProgress(progress: CatalogScanProgress): void {
-    for (const listener of this.#progressListeners) {
-      try {
-        // Typed arrays remain mutable even inside a frozen object. Each listener
-        // receives fresh identities so one UI consumer cannot corrupt another,
-        // and listener failures never become authenticated protocol failures.
-        listener(Object.freeze({
-          directoryId: progress.directoryId.slice(),
-          attemptId: progress.attemptId.slice(),
-          discoveredEntries: progress.discoveredEntries,
-        }))
-      } catch {
-        // Catalog ownership and operation cleanup are independent of observers.
-      }
-    }
   }
 }
 

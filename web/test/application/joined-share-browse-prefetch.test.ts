@@ -168,7 +168,6 @@ describe('JoinedBrowserShare browse session prefetch and unified cache facade', 
 
       // Returning to cached page 0 hits peekCachedPage synchronously and re-prefetches nothing beyond page 1 (already cached).
       expect(session.peekCachedPage(root, 0)?.pageIndex).toBe(0)
-      expect(joined.peekCachedPage(root, 0)?.pageIndex).toBe(0)
       await session.page(root, 0)
       expect(fetched).toEqual(['root#0', 'root#1', 'other#0', 'root#2', 'root#3'])
     } finally {

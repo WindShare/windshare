@@ -312,7 +312,15 @@ function projectionCatalogFixture() {
       if (generation === undefined) throw new Error('unexpected projection directory')
       return generation.page
     },
-    prefetchPage: async () => undefined,
+    peekCachedPages: () => Object.freeze([]),
+    scanDirectory: async (
+      directoryId: Uint8Array<ArrayBuffer>,
+      onPage: (page: CatalogPage) => 'continue' | 'stop',
+    ) => {
+      const generation = generations.get(encodeBase64Url(directoryId))
+      if (generation === undefined) throw new Error('unexpected projection directory')
+      onPage(generation.page)
+    },
   })
   return Object.freeze({
     shareInstance,

@@ -174,14 +174,6 @@ export class JoinedBrowserShare {
     return freezeBrowsePage(directory, page)
   }
 
-  peekCachedPage(
-    directory: BrowseDirectory,
-    pageIndex: number,
-  ): BrowsePage | undefined {
-    const page = this.#catalog.peekCachedPage(directory.id, pageIndex)
-    return page === undefined ? undefined : freezeBrowsePage(directory, page)
-  }
-
   createBrowseSession(): BrowseSession {
     const session = this.#catalog.createBrowseSession()
     return {

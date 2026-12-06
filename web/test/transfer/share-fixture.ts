@@ -77,6 +77,10 @@ export function makeShareFixture(files: readonly {
     loadDirectory: async () => committed,
     page: async () => page,
     browsePage: async () => page,
+    peekCachedPages: () => Object.freeze([]),
+    scanDirectory: async (_dirId: Uint8Array, onPage: (value: CatalogPage) => 'continue' | 'stop') => {
+      onPage(page)
+    },
   }) as unknown as CatalogClient
 
   const byId = new Map(files.map(file => [encodeBase64Url(id(file.seed)), file]))
