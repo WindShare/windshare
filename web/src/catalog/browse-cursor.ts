@@ -1,3 +1,4 @@
+import type { ParkedBrowseCursor } from './browse-cache'
 import {
   awaitWithAbort,
   CatalogClientError,
@@ -71,6 +72,8 @@ interface BrowseStepFlight {
   readonly key: string
   readonly directoryIdText: string
   readonly epoch: number
+  readonly generationText: string
+  readonly originSeq: number
   readonly controller: AbortController
   readonly promise: Promise<BrowseFlightOutcome>
   waiters: number
@@ -85,9 +88,9 @@ interface AdvanceStepOptions {
 }
 
 type AdvanceStepResult =
-  | { readonly outcome: 'page'; readonly page: CatalogPage; readonly validator: DirectoryPageChainValidator | undefined }
-  | { readonly outcome: 'invalidated'; readonly validator: undefined }
-  | { readonly outcome: 'skip'; readonly validator: DirectoryPageChainValidator | undefined }
+  | { readonly outcome: 'page'; readonly page: CatalogPage; readonly cursor: ParkedBrowseCursor | undefined }
+  | { readonly outcome: 'invalidated'; readonly cursor: undefined }
+  | { readonly outcome: 'skip'; readonly cursor: ParkedBrowseCursor | undefined }
 
 /**
  * Owns on-demand forward cursor fetches, per-(directory, page) flight
@@ -186,69 +189,81 @@ export class CatalogBrowseCoordinator {
     return this.#runtime.closed || this.#runtime.directoryEpoch(flight.directoryIdText) !== flight.epoch
   }
 
+  #isFlightStaleGeneration(flight: BrowseStepFlight): boolean {
+    return this.#runtime.browseCache.isStaleGeneration(
+      flight.directoryIdText, flight.generationText, flight.originSeq,
+    )
+  }
+
   async #advanceToPage(
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
     targetPageIndex: number,
     options: AdvanceStepOptions,
   ): Promise<CatalogPage | undefined> {
-    let localValidator: DirectoryPageChainValidator | undefined
-    let validatorEpoch = this.#runtime.directoryEpoch(directoryIdText)
-    let checkState = false
-    for (;;) {
-      this.#runtime.requireOpen()
-      options.signal?.throwIfAborted()
-      if (checkState) {
-        const recheck = this.#recheckBeforeStep(
+    const releaseDirectory = this.#runtime.browseCache.retainDirectory(directoryIdText)
+    try {
+      let localCursor: ParkedBrowseCursor | undefined
+      let validatorEpoch = this.#runtime.directoryEpoch(directoryIdText)
+      let checkState = false
+      for (;;) {
+        this.#runtime.requireOpen()
+        options.signal?.throwIfAborted()
+        if (checkState) {
+          const recheck = this.#recheckBeforeStep(
+            directoryIdText,
+            targetPageIndex,
+            localCursor,
+            validatorEpoch,
+            options.speculative,
+          )
+          if (recheck.done) return recheck.page
+          localCursor = recheck.cursor
+          validatorEpoch = recheck.epoch
+        }
+        checkState = true
+
+        // Join an active in-flight fetch for the exact target page immediately
+        // (for example, adopting a speculative next-page prefetch on click).
+        const targetFlight = this.#activeFlight(directoryIdText, targetPageIndex)
+        if (targetFlight !== undefined) {
+          const outcome = await this.#awaitFlight(targetFlight, options.signal, options.handoff)
+          if (outcome.kind === 'page') return outcome.page
+          localCursor = undefined
+          continue
+        }
+
+        const step = await this.#advanceOneStep(
+          directoryId,
           directoryIdText,
           targetPageIndex,
-          localValidator,
-          validatorEpoch,
-          options.speculative,
+          localCursor,
+          options,
         )
-        if (recheck.done) return recheck.page
-        localValidator = recheck.validator
-        validatorEpoch = recheck.epoch
+        localCursor = step.cursor
+        const completion = this.#completeAdvanceStep(step, targetPageIndex)
+        if (completion.done) return completion.page
       }
-      checkState = true
-
-      // Join an active in-flight fetch for the exact target page immediately
-      // (for example, adopting a speculative next-page prefetch on click).
-      const targetFlight = this.#activeFlight(directoryIdText, targetPageIndex)
-      if (targetFlight !== undefined) {
-        const outcome = await this.#awaitFlight(targetFlight, options.signal, options.handoff)
-        if (outcome.kind === 'page') return outcome.page
-        localValidator = undefined
-        continue
-      }
-
-      const step = await this.#advanceOneStep(
-        directoryId,
-        directoryIdText,
-        targetPageIndex,
-        localValidator,
-        options,
-      )
-      localValidator = step.validator
-      const completion = this.#completeAdvanceStep(step, targetPageIndex)
-      if (completion.done) return completion.page
+    } finally {
+      releaseDirectory()
     }
   }
 
   #recheckBeforeStep(
     directoryIdText: string,
     targetPageIndex: number,
-    validator: DirectoryPageChainValidator | undefined,
+    cursor: ParkedBrowseCursor | undefined,
     validatorEpoch: number,
     speculative: boolean,
   ):
     | { readonly done: true; readonly page: CatalogPage | undefined }
-    | { readonly done: false; readonly validator: DirectoryPageChainValidator | undefined; readonly epoch: number } {
+    | { readonly done: false; readonly cursor: ParkedBrowseCursor | undefined; readonly epoch: number } {
     const currentEpoch = this.#runtime.directoryEpoch(directoryIdText)
-    const nextValidator = currentEpoch === validatorEpoch ? validator : undefined
-    if (currentEpoch !== validatorEpoch && speculative) {
-      return { done: true, page: undefined }
-    }
+    const generationSuperseded = cursor !== undefined && this.#runtime.browseCache.isStaleGeneration(
+      directoryIdText, cursor.validator.generationText, cursor.originSeq,
+    )
+    const invalidated = currentEpoch !== validatorEpoch || generationSuperseded
+    if (invalidated && speculative) return { done: true, page: undefined }
     const fastHit = this.#runtime.readCachedPage(directoryIdText, targetPageIndex)
     if (fastHit !== undefined) return { done: true, page: fastHit }
     const cachedFailure = this.#runtime.store.loadFailure(directoryIdText)
@@ -256,7 +271,7 @@ export class CatalogBrowseCoordinator {
       if (speculative) return { done: true, page: undefined }
       this.#runtime.admitRetry(cachedFailure, false)
     }
-    return { done: false, validator: nextValidator, epoch: currentEpoch }
+    return { done: false, cursor: invalidated ? undefined : cursor, epoch: currentEpoch }
   }
 
   #completeAdvanceStep(
@@ -276,94 +291,109 @@ export class CatalogBrowseCoordinator {
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
     targetPageIndex: number,
-    localValidator: DirectoryPageChainValidator | undefined,
+    localCursor: ParkedBrowseCursor | undefined,
     options: AdvanceStepOptions,
   ): Promise<AdvanceStepResult> {
-    const prepared = this.#prepareValidator(directoryIdText, targetPageIndex, localValidator)
+    const prepared = this.#prepareValidator(directoryIdText, targetPageIndex, localCursor)
+    const cursor = prepared.originSeq === undefined
+      ? undefined
+      : { validator: prepared.validator, originSeq: prepared.originSeq }
     if (prepared.replayedTarget !== undefined) {
       options.handoff?.release()
-      return { outcome: 'page', page: prepared.replayedTarget, validator: prepared.validator }
+      return { outcome: 'page', page: prepared.replayedTarget, cursor }
     }
-    const { validator } = prepared
+    const { validator, originSeq } = prepared
     // Speculative prefetch only advances one immediate frontier page; it never
     // rewinds evicted earlier pages in the background.
     if (options.speculative && validator.nextPageIndex !== targetPageIndex) {
-      return { outcome: 'skip', validator }
+      return { outcome: 'skip', cursor }
     }
     const stepFlight = this.#activeFlight(directoryIdText, validator.nextPageIndex)
     if (stepFlight !== undefined) {
       const outcome = await this.#awaitFlight(stepFlight, options.signal, options.handoff)
       if (outcome.kind === 'invalidated') {
-        return { outcome: 'invalidated', validator: undefined }
+        return { outcome: 'invalidated', cursor: undefined }
       }
-      // Drop localValidator when joining another flight so the next loop picks up
+      // Drop localCursor when joining another flight so the next loop picks up
       // the winning flight's newly parked cursor instead of a stale local copy.
-      return { outcome: 'page', page: outcome.page, validator: undefined }
+      return { outcome: 'page', page: outcome.page, cursor: undefined }
     }
-    return this.#runStep(directoryId, directoryIdText, validator, options)
+    return this.#runStep(directoryId, directoryIdText, validator, originSeq, options)
   }
 
   #prepareValidator(
     directoryIdText: string,
     targetPageIndex: number,
-    localValidator: DirectoryPageChainValidator | undefined,
+    localCursor: ParkedBrowseCursor | undefined,
   ): {
     readonly validator: DirectoryPageChainValidator
+    readonly originSeq?: number
     readonly replayedTarget?: CatalogPage
   } {
-    // Never retain an overshot validator across loop iterations; if a previously
+    // Never retain an overshot cursor across loop iterations; if a previously
     // cached target page was evicted concurrently, rewind cleanly from the cache.
-    const reusableLocal = localValidator !== undefined && localValidator.nextPageIndex <= targetPageIndex
-      ? localValidator
+    const reusableLocal = localCursor !== undefined && localCursor.validator.nextPageIndex <= targetPageIndex
+      ? localCursor
       : undefined
-    const validator = reusableLocal ??
-      this.#runtime.browseCache.getCursorFor(directoryIdText, targetPageIndex) ??
-      new DirectoryPageChainValidator({
-        syntheticRootId: this.#runtime.descriptor.syntheticRootId,
-        checkPageUniqueness: true,
-      })
-    const replayedTarget = this.#replayCachedPrefix(directoryIdText, validator, targetPageIndex)
-    if (replayedTarget !== undefined) {
-      return { validator, replayedTarget }
+    const parked = reusableLocal ?? this.#runtime.browseCache.getCursorFor(directoryIdText, targetPageIndex)
+    const validator = parked?.validator ?? new DirectoryPageChainValidator({
+      syntheticRootId: this.#runtime.descriptor.syntheticRootId,
+      checkPageUniqueness: true,
+    })
+    let originSeq = parked?.originSeq
+    const replayed = this.#replayCachedPrefix(directoryIdText, validator, targetPageIndex)
+    if (replayed.originSeq !== undefined && (originSeq === undefined || replayed.originSeq > originSeq)) {
+      originSeq = replayed.originSeq
+    }
+    if (replayed.target !== undefined) {
+      return { validator, ...(originSeq === undefined ? {} : { originSeq }), replayedTarget: replayed.target }
     }
     if (validator.pageCount > 0 && targetPageIndex >= validator.pageCount) {
       throw new RangeError('Catalog page index is outside the directory')
     }
-    return { validator }
+    return { validator, ...(originSeq === undefined ? {} : { originSeq }) }
   }
 
   #replayCachedPrefix(
     directoryIdText: string,
     validator: DirectoryPageChainValidator,
     targetPageIndex: number,
-  ): CatalogPage | undefined {
+  ): { readonly target?: CatalogPage; readonly originSeq?: number } {
+    let replayedOriginSeq: number | undefined
     while (validator.nextPageIndex <= targetPageIndex && !validator.terminal) {
-      const page = this.#runtime.browseCache.getPage(directoryIdText, validator.nextPageIndex)
-      if (page === undefined) return undefined
-      if (validator.generationText !== '' && page.generationText !== validator.generationText) return undefined
-      validator.accept(page)
-      if (page.pageIndex === targetPageIndex) return page
+      const hit = this.#runtime.browseCache.getPageWithOrigin(directoryIdText, validator.nextPageIndex)
+      if (hit === undefined) break
+      if (validator.generationText !== '' && hit.page.generationText !== validator.generationText) break
+      validator.accept(hit.page)
+      replayedOriginSeq = hit.originSeq
+      if (hit.page.pageIndex === targetPageIndex) {
+        return { target: hit.page, originSeq: replayedOriginSeq }
+      }
     }
-    return undefined
+    return replayedOriginSeq === undefined ? {} : { originSeq: replayedOriginSeq }
+  }
+
+  #isFlightJoinable(flight: BrowseStepFlight): boolean {
+    return !this.#isFlightInvalidated(flight) &&
+      !flight.controller.signal.aborted &&
+      !this.#isFlightStaleGeneration(flight)
   }
 
   #activeFlight(directoryIdText: string, pageIndex: number): BrowseStepFlight | undefined {
     const flight = this.#flights.get(flightKey(directoryIdText, pageIndex))
-    if (flight === undefined || this.#isFlightInvalidated(flight) || flight.controller.signal.aborted) {
-      return undefined
-    }
-    return flight
+    return flight !== undefined && this.#isFlightJoinable(flight) ? flight : undefined
   }
 
   async #runStep(
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
     validator: DirectoryPageChainValidator,
+    originSeq: number | undefined,
     options: AdvanceStepOptions,
   ): Promise<AdvanceStepResult> {
     const speculativeRelease = options.speculative ? this.#tryAcquireSpeculativeSlot() : undefined
     if (options.speculative && speculativeRelease === undefined) {
-      return { outcome: 'skip', validator }
+      return { outcome: 'skip', cursor: originSeq === undefined ? undefined : { validator, originSeq } }
     }
     if (!options.speculative) {
       // No active flight matched the target or first cursor step, so release any
@@ -371,6 +401,9 @@ export class CatalogBrowseCoordinator {
       options.handoff?.release()
     }
     const pageIndex = validator.nextPageIndex
+    // Allocate a fresh observation sequence only when launching a live page-0
+    // RPC; continuations inherit their parked or replayed generation originSeq.
+    const flightOriginSeq = originSeq ?? this.#runtime.browseCache.nextOriginSeq()
     const key = flightKey(directoryIdText, pageIndex)
     const request: CatalogPageRequest = pageIndex === 0
       ? { directoryId, pageIndex: 0 }
@@ -380,6 +413,8 @@ export class CatalogBrowseCoordinator {
       key,
       directoryIdText,
       epoch: this.#runtime.directoryEpoch(directoryIdText),
+      generationText: validator.generationText,
+      originSeq: flightOriginSeq,
       controller,
       promise: Promise.resolve() as unknown as Promise<BrowseFlightOutcome>,
       waiters: 0,
@@ -405,14 +440,14 @@ export class CatalogBrowseCoordinator {
     // Prevent unhandled rejections if the sole waiter aborts before rejection settles.
     promise.catch(() => undefined)
     const activeFlight: BrowseStepFlight = Object.assign(flight, { promise })
-    if (!this.#isFlightInvalidated(activeFlight)) {
+    if (this.#isFlightJoinable(activeFlight)) {
       this.#flights.set(key, activeFlight)
     }
     const outcome = await this.#awaitFlight(activeFlight, options.signal)
     if (outcome.kind === 'invalidated') {
-      return { outcome: 'invalidated', validator: undefined }
+      return { outcome: 'invalidated', cursor: undefined }
     }
-    return { outcome: 'page', page: outcome.page, validator }
+    return { outcome: 'page', page: outcome.page, cursor: { validator, originSeq: flightOriginSeq } }
   }
 
   #tryAcquireSpeculativeSlot(): (() => void) | undefined {
@@ -445,7 +480,7 @@ export class CatalogBrowseCoordinator {
         // admission queue so a directory committed, failed, or superseded while
         // queued never issues a wasted or stale-generation RPC.
         if (speculativeRelease === undefined) {
-          if (this.#isFlightInvalidated(flight)) {
+          if (this.#isFlightInvalidated(flight) || this.#isFlightStaleGeneration(flight)) {
             return { kind: 'invalidated' }
           }
           const committed = this.#runtime.tryLoadCommittedPage(directoryIdText, request.pageIndex)
@@ -468,7 +503,7 @@ export class CatalogBrowseCoordinator {
       if (this.#isFlightInvalidated(flight)) {
         return { kind: 'invalidated' }
       }
-      this.#runtime.publishVerifiedBrowsePage(directoryIdText, page, validator)
+      this.#runtime.publishVerifiedBrowsePage(directoryIdText, page, validator, flight.originSeq)
       return { kind: 'page', page }
     } catch (error) {
       return this.#handleStepError(directoryIdText, flight, signal, error)

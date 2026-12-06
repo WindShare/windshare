@@ -40,6 +40,7 @@ interface ScanExecution {
   readonly validator: DirectoryPageChainValidator
   readonly signal: AbortSignal
   firstPage: CatalogPage | undefined
+  originSeq: number | undefined
   nextPageIndex: number
 }
 
@@ -116,15 +117,20 @@ export class CatalogDirectoryScanner {
     if (this.#scanCommitted(directoryIdText, 0, onPage, signal)) return
     this.#runtime.checkCachedFailure(directoryIdText, false)
 
-    const scan = this.#createExecution(directoryId, directoryIdText, onPage, options, signal)
-    const initialDone = await this.#runGuarded(scan, async () => this.#deliverLocalPrefix(scan))
-    if (initialDone) return
-
-    const releaseBudget = await this.#runtime.acquirePrimaryBudget('interactive', signal)
+    const releaseDirectory = this.#runtime.browseCache.retainDirectory(directoryIdText)
     try {
-      await this.#runGuarded(scan, () => this.#scanRemoteRemainder(scan))
+      const scan = this.#createExecution(directoryId, directoryIdText, onPage, options, signal)
+      const initialDone = await this.#runGuarded(scan, async () => this.#deliverLocalPrefix(scan))
+      if (initialDone) return
+
+      const releaseBudget = await this.#runtime.acquirePrimaryBudget('interactive', signal)
+      try {
+        await this.#runGuarded(scan, () => this.#scanRemoteRemainder(scan))
+      } finally {
+        releaseBudget()
+      }
     } finally {
-      releaseBudget()
+      releaseDirectory()
     }
   }
 
@@ -154,6 +160,7 @@ export class CatalogDirectoryScanner {
       }),
       signal,
       firstPage: undefined,
+      originSeq: undefined,
       nextPageIndex: 0,
     }
   }
@@ -175,11 +182,23 @@ export class CatalogDirectoryScanner {
   }
 
   #deliverLocalPrefix(scan: ScanExecution): boolean {
-    const localFirst = scan.suppliedFirstPage ?? (
-      scan.useCachedPages
-        ? this.#runtime.browseCache.peekPage(scan.directoryIdText, 0)
-        : undefined
-    )
+    let localFirst = scan.suppliedFirstPage
+    if (localFirst !== undefined) {
+      const current = this.#runtime.browseCache.generationState(scan.directoryIdText)
+      if (current === undefined) {
+        scan.originSeq = this.#runtime.browseCache.nextOriginSeq()
+      } else if (current.generationText === localFirst.generationText) {
+        scan.originSeq = current.originSeq
+      }
+      // If browseCache already holds a different generation, leave originSeq
+      // undefined so retaining this supplied page cannot clobber the newer one.
+    } else if (scan.useCachedPages) {
+      const cached = this.#runtime.browseCache.peekPageWithOrigin(scan.directoryIdText, 0)
+      if (cached !== undefined) {
+        localFirst = cached.page
+        scan.originSeq = cached.originSeq
+      }
+    }
     if (localFirst === undefined) return false
     scan.firstPage = localFirst
     if (this.#deliverPage(scan, localFirst)) return true
@@ -206,6 +225,7 @@ export class CatalogDirectoryScanner {
     this.#runtime.checkCachedFailure(scan.directoryIdText, false)
 
     if (scan.firstPage === undefined) {
+      scan.originSeq = this.#runtime.browseCache.nextOriginSeq()
       const firstPage = await this.#fetchFirstPage(scan.directoryId, scan.signal)
       scan.firstPage = firstPage
       const stopped = this.#deliverPage(scan, firstPage)
@@ -319,8 +339,12 @@ export class CatalogDirectoryScanner {
       throw error
     }
     const action = scan.onPage(page)
-    if ((action === 'retain-and-continue' || action === 'retain-and-stop') && this.#isFresh(scan)) {
-      this.#runtime.retainVerifiedBrowsePage(scan.directoryIdText, page)
+    if (
+      (action === 'retain-and-continue' || action === 'retain-and-stop') &&
+      this.#isFresh(scan) &&
+      scan.originSeq !== undefined
+    ) {
+      this.#runtime.retainVerifiedBrowsePage(scan.directoryIdText, page, scan.originSeq)
     }
     return isStopAction(action)
   }

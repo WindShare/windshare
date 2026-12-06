@@ -256,9 +256,10 @@ export class CatalogClientRuntime {
     directoryIdText: string,
     page: CatalogPage,
     validator: DirectoryPageChainValidator,
-  ): void {
-    if (!this.#prepareBrowseCachePublish(directoryIdText)) return
-    this.browseCache.recordPage(page, validator)
+    originSeq: number,
+  ): boolean {
+    if (!this.#prepareBrowseCachePublish(directoryIdText, page, originSeq)) return false
+    return this.browseCache.recordPage(page, validator, originSeq)
   }
 
   /**
@@ -268,16 +269,26 @@ export class CatalogClientRuntime {
   retainVerifiedBrowsePage(
     directoryIdText: string,
     page: CatalogPage,
-  ): void {
-    if (!this.#prepareBrowseCachePublish(directoryIdText)) return
-    this.browseCache.retainPage(page)
+    originSeq: number,
+  ): boolean {
+    if (!this.#prepareBrowseCachePublish(directoryIdText, page, originSeq)) return false
+    return this.browseCache.retainPage(page, originSeq)
   }
 
-  #prepareBrowseCachePublish(directoryIdText: string): boolean {
+  #prepareBrowseCachePublish(
+    directoryIdText: string,
+    page: CatalogPage,
+    originSeq: number,
+  ): boolean {
     if (this.#closed) return false
     // Committed storage already owns every page for this directory; never
     // re-populate duplicate entries into the browse LRU.
     if (this.store.loadDirectory(directoryIdText) !== undefined) return false
+    if (this.browseCache.isStaleGeneration(directoryIdText, page.generationText, originSeq)) {
+      return false
+    }
+    // Clear any superseded failure BEFORE mutating browseCache so a store
+    // fault leaves failure storage and browse cache atomic.
     if (this.store.loadFailure(directoryIdText) !== undefined) {
       this.store.clearFailure(directoryIdText)
     }
