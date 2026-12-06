@@ -319,8 +319,8 @@ export class CatalogDirectoryScanner {
       throw error
     }
     const action = scan.onPage(page)
-    if (action === 'retain-and-continue' || action === 'retain-and-stop') {
-      this.#runtime.retainVerifiedBrowsePage(scan.directoryIdText, () => this.#isFresh(scan), page)
+    if ((action === 'retain-and-continue' || action === 'retain-and-stop') && this.#isFresh(scan)) {
+      this.#runtime.retainVerifiedBrowsePage(scan.directoryIdText, page)
     }
     return isStopAction(action)
   }
@@ -337,8 +337,8 @@ export class CatalogDirectoryScanner {
         this.#runtime.invalidateDirectory(scan.directoryIdText)
         return await this.#runtime.failProtocol(error.reason)
       }
-      if (error instanceof DirectoryFailureError) {
-        this.#runtime.recordDirectoryFailure(scan.directoryIdText, error.failure, () => this.#isFresh(scan))
+      if (error instanceof DirectoryFailureError && this.#isFresh(scan)) {
+        this.#runtime.recordDirectoryFailure(scan.directoryIdText, error.failure)
       }
       throw error
     }

@@ -63,12 +63,16 @@ class BrowseSlotHandoff {
   }
 }
 
+type BrowseFlightOutcome =
+  | { readonly kind: 'page'; readonly page: CatalogPage }
+  | { readonly kind: 'invalidated' }
+
 interface BrowseStepFlight {
   readonly key: string
   readonly directoryIdText: string
   readonly epoch: number
   readonly controller: AbortController
-  readonly promise: Promise<CatalogPage>
+  readonly promise: Promise<BrowseFlightOutcome>
   waiters: number
   settled: boolean
 }
@@ -82,6 +86,7 @@ interface AdvanceStepOptions {
 
 type AdvanceStepResult =
   | { readonly outcome: 'page'; readonly page: CatalogPage; readonly validator: DirectoryPageChainValidator | undefined }
+  | { readonly outcome: 'invalidated'; readonly validator: undefined }
   | { readonly outcome: 'skip'; readonly validator: DirectoryPageChainValidator | undefined }
 
 /**
@@ -211,7 +216,10 @@ export class CatalogBrowseCoordinator {
       // (for example, adopting a speculative next-page prefetch on click).
       const targetFlight = this.#activeFlight(directoryIdText, targetPageIndex)
       if (targetFlight !== undefined) {
-        return await this.#awaitFlight(targetFlight, options.signal, options.handoff)
+        const outcome = await this.#awaitFlight(targetFlight, options.signal, options.handoff)
+        if (outcome.kind === 'page') return outcome.page
+        localValidator = undefined
+        continue
       }
 
       const step = await this.#advanceOneStep(
@@ -256,6 +264,7 @@ export class CatalogBrowseCoordinator {
     targetPageIndex: number,
   ): { readonly done: true; readonly page: CatalogPage | undefined } | { readonly done: false } {
     if (step.outcome === 'skip') return { done: true, page: undefined }
+    if (step.outcome === 'invalidated') return { done: false }
     if (step.page.pageIndex === targetPageIndex) return { done: true, page: step.page }
     if (targetPageIndex >= step.page.pageCount) {
       throw new RangeError('Catalog page index is outside the directory')
@@ -283,14 +292,15 @@ export class CatalogBrowseCoordinator {
     }
     const stepFlight = this.#activeFlight(directoryIdText, validator.nextPageIndex)
     if (stepFlight !== undefined) {
-      const page = await this.#awaitFlight(stepFlight, options.signal, options.handoff)
+      const outcome = await this.#awaitFlight(stepFlight, options.signal, options.handoff)
+      if (outcome.kind === 'invalidated') {
+        return { outcome: 'invalidated', validator: undefined }
+      }
       // Drop localValidator when joining another flight so the next loop picks up
       // the winning flight's newly parked cursor instead of a stale local copy.
-      return { outcome: 'page', page, validator: undefined }
+      return { outcome: 'page', page: outcome.page, validator: undefined }
     }
-    const page = await this.#runStep(directoryId, directoryIdText, validator, options)
-    if (page === undefined) return { outcome: 'skip', validator }
-    return { outcome: 'page', page, validator }
+    return this.#runStep(directoryId, directoryIdText, validator, options)
   }
 
   #prepareValidator(
@@ -350,9 +360,11 @@ export class CatalogBrowseCoordinator {
     directoryIdText: string,
     validator: DirectoryPageChainValidator,
     options: AdvanceStepOptions,
-  ): Promise<CatalogPage | undefined> {
+  ): Promise<AdvanceStepResult> {
     const speculativeRelease = options.speculative ? this.#tryAcquireSpeculativeSlot() : undefined
-    if (options.speculative && speculativeRelease === undefined) return undefined
+    if (options.speculative && speculativeRelease === undefined) {
+      return { outcome: 'skip', validator }
+    }
     if (!options.speculative) {
       // No active flight matched the target or first cursor step, so release any
       // unrelated prior session prefetch before dispatching the new RPC.
@@ -369,7 +381,7 @@ export class CatalogBrowseCoordinator {
       directoryIdText,
       epoch: this.#runtime.directoryEpoch(directoryIdText),
       controller,
-      promise: Promise.resolve() as unknown as Promise<CatalogPage>,
+      promise: Promise.resolve() as unknown as Promise<BrowseFlightOutcome>,
       waiters: 0,
       settled: false,
     }
@@ -396,7 +408,11 @@ export class CatalogBrowseCoordinator {
     if (!this.#isFlightInvalidated(activeFlight)) {
       this.#flights.set(key, activeFlight)
     }
-    return this.#awaitFlight(activeFlight, options.signal)
+    const outcome = await this.#awaitFlight(activeFlight, options.signal)
+    if (outcome.kind === 'invalidated') {
+      return { outcome: 'invalidated', validator: undefined }
+    }
+    return { outcome: 'page', page: outcome.page, validator }
   }
 
   #tryAcquireSpeculativeSlot(): (() => void) | undefined {
@@ -420,20 +436,23 @@ export class CatalogBrowseCoordinator {
     speculativeRelease: (() => void) | undefined,
     explicitRetry: boolean,
     signal: AbortSignal,
-  ): Promise<CatalogPage> {
+  ): Promise<BrowseFlightOutcome> {
     try {
       const releaseSlot = speculativeRelease ?? await this.#runtime.acquirePrimaryPageFetch(signal)
       let opened: CatalogObject
       try {
-        // Re-check local state after waking from the primary admission queue so
-        // a directory committed or failed while queued avoids a wasted RPC.
+        // Re-check epoch invalidation and local state after waking from the primary
+        // admission queue so a directory committed, failed, or superseded while
+        // queued never issues a wasted or stale-generation RPC.
         if (speculativeRelease === undefined) {
+          if (this.#isFlightInvalidated(flight)) {
+            return { kind: 'invalidated' }
+          }
           const committed = this.#runtime.tryLoadCommittedPage(directoryIdText, request.pageIndex)
-          if (committed !== undefined) return committed
-          this.#runtime.checkCachedFailure(
-            directoryIdText,
-            this.#isFlightInvalidated(flight) ? false : explicitRetry,
-          )
+          if (committed !== undefined) {
+            return { kind: 'page', page: committed }
+          }
+          this.#runtime.checkCachedFailure(directoryIdText, explicitRetry)
         }
         opened = await this.#runtime.fetchAndDecodePage(request, signal)
       } finally {
@@ -443,16 +462,16 @@ export class CatalogBrowseCoordinator {
       }
       signal.throwIfAborted()
       const page = this.#unwrapOpenedPage(request, opened)
+      // Always validate authenticated responses before discarding an invalidated
+      // flight so protocol violations on superseded fetches still invoke failProtocol.
       validator.accept(page)
-      this.#runtime.publishVerifiedBrowsePage(
-        directoryIdText,
-        () => !this.#isFlightInvalidated(flight),
-        page,
-        validator,
-      )
-      return page
+      if (this.#isFlightInvalidated(flight)) {
+        return { kind: 'invalidated' }
+      }
+      this.#runtime.publishVerifiedBrowsePage(directoryIdText, page, validator)
+      return { kind: 'page', page }
     } catch (error) {
-      return this.#handleStepError(directoryIdText, flight, error)
+      return this.#handleStepError(directoryIdText, flight, signal, error)
     }
   }
 
@@ -467,8 +486,9 @@ export class CatalogBrowseCoordinator {
   async #handleStepError(
     directoryIdText: string,
     flight: BrowseStepFlight,
+    signal: AbortSignal,
     error: unknown,
-  ): Promise<never> {
+  ): Promise<BrowseFlightOutcome> {
     if (error instanceof CatalogPageValidationError) {
       this.#runtime.invalidateDirectory(directoryIdText)
       return await this.#runtime.failProtocol(new CatalogClientError(error.message, { cause: error }))
@@ -477,12 +497,12 @@ export class CatalogBrowseCoordinator {
       this.#runtime.invalidateDirectory(directoryIdText)
       return await this.#runtime.failProtocol(error.reason)
     }
-    if (error instanceof DirectoryFailureError && !this.#isFlightInvalidated(flight)) {
-      this.#runtime.recordDirectoryFailure(
-        directoryIdText,
-        error.failure,
-        () => !this.#isFlightInvalidated(flight),
-      )
+    if (error instanceof DirectoryFailureError) {
+      if (!this.#isFlightInvalidated(flight)) {
+        this.#runtime.recordDirectoryFailure(directoryIdText, error.failure)
+      } else if (!this.#runtime.closed && !signal.aborted) {
+        return { kind: 'invalidated' }
+      }
     }
     throw error
   }
@@ -505,7 +525,7 @@ export class CatalogBrowseCoordinator {
     flight: BrowseStepFlight,
     signal: AbortSignal | undefined,
     handoff?: BrowseSlotHandoff,
-  ): Promise<CatalogPage> {
+  ): Promise<BrowseFlightOutcome> {
     signal?.throwIfAborted()
     flight.waiters += 1
     let released = false

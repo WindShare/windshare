@@ -117,10 +117,7 @@ export class CatalogClient {
     options.signal?.throwIfAborted()
     const directoryIdText = identityText(directoryId, 'directory ID')
     const committed = this.#runtime.store.loadDirectory(directoryIdText)
-    if (committed !== undefined) {
-      this.#runtime.invalidateDirectory(directoryIdText)
-      return committed
-    }
+    if (committed !== undefined) return committed
     const explicitRetry = options.explicitRetry ?? false
     this.#runtime.checkCachedFailure(directoryIdText, explicitRetry)
 
@@ -311,10 +308,7 @@ export class CatalogClient {
       this.#runtime.requireOpen()
       signal.throwIfAborted()
       const committed = this.#runtime.store.loadDirectory(directoryIdText)
-      if (committed !== undefined) {
-        this.#runtime.invalidateDirectory(directoryIdText)
-        return committed
-      }
+      if (committed !== undefined) return committed
       this.#runtime.checkCachedFailure(directoryIdText, explicitRetry)
       const staging = this.#runtime.store.begin(directoryIdText)
       try {
@@ -439,7 +433,7 @@ export class CatalogClient {
   ): void {
     staging.abort()
     if (error instanceof DirectoryFailureError) {
-      this.#runtime.recordDirectoryFailure(directoryIdText, error.failure, () => true)
+      this.#runtime.recordDirectoryFailure(directoryIdText, error.failure)
     }
   }
 

@@ -254,11 +254,10 @@ export class CatalogClientRuntime {
 
   publishVerifiedBrowsePage(
     directoryIdText: string,
-    shouldPublish: () => boolean,
     page: CatalogPage,
     validator: DirectoryPageChainValidator,
   ): void {
-    if (!this.#prepareBrowseCachePublish(directoryIdText, shouldPublish)) return
+    if (!this.#prepareBrowseCachePublish(directoryIdText)) return
     this.browseCache.recordPage(page, validator)
   }
 
@@ -268,18 +267,14 @@ export class CatalogClientRuntime {
    */
   retainVerifiedBrowsePage(
     directoryIdText: string,
-    shouldPublish: () => boolean,
     page: CatalogPage,
   ): void {
-    if (!this.#prepareBrowseCachePublish(directoryIdText, shouldPublish)) return
+    if (!this.#prepareBrowseCachePublish(directoryIdText)) return
     this.browseCache.retainPage(page)
   }
 
-  #prepareBrowseCachePublish(
-    directoryIdText: string,
-    shouldPublish: () => boolean,
-  ): boolean {
-    if (this.#closed || !shouldPublish()) return false
+  #prepareBrowseCachePublish(directoryIdText: string): boolean {
+    if (this.#closed) return false
     // Committed storage already owns every page for this directory; never
     // re-populate duplicate entries into the browse LRU.
     if (this.store.loadDirectory(directoryIdText) !== undefined) return false
@@ -299,9 +294,8 @@ export class CatalogClientRuntime {
   recordDirectoryFailure(
     directoryIdText: string,
     failure: DirectoryFailure,
-    shouldPersist: () => boolean,
   ): void {
-    if (this.#closed || !shouldPersist()) return
+    if (this.#closed) return
     if (this.store.loadDirectory(directoryIdText) !== undefined) return
     const cached = this.cachedFailure(failure)
     this.invalidateDirectory(directoryIdText)
