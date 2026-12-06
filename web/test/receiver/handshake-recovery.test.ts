@@ -1,4 +1,5 @@
-import { createHash, createPrivateKey, sign } from 'node:crypto'
+import { createCipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, sign } from 'node:crypto'
+import { encode, rfc8949EncodeOptions } from 'cborg'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { openShareDescriptor } from '../../src/catalog/records'
 import type { FrameChannel } from '../../src/contracts/channel'
@@ -28,14 +29,53 @@ import { deferred } from './v2-supervisor-fixture'
 
 type Response = 'silent' | 'valid' | 'signature' | 'version' | 'key-agreement'
 interface TranscriptVector extends VectorCase { readonly serverBodyB64: string }
-const transcript = namedCase<TranscriptVector>(loadVectorFile(
+interface RootPreloadVector extends VectorCase {
+  readonly senderPrivateB64: string
+  readonly senderPublicB64: string
+  readonly sessionAuthKeyB64: string
+  readonly rootPreloadPlaintextB64: string
+}
+const sessionCases = loadVectorFile(
   new URL('../../../core/testvectors/v2-session.json', import.meta.url),
-).cases, 'sender-authenticated-x25519-transcript')
+).cases
+const transcript = namedCase<TranscriptVector>(sessionCases, 'sender-authenticated-x25519-transcript')
+const preloadVector = namedCase<RootPreloadVector>(
+  sessionCases,
+  'sender-authenticated-x25519-transcript-with-root-preload',
+)
 const signingSeed = (identity as typeof identity & { readonly senderSeedB64: string }).senderSeedB64
 const signingKey = createPrivateKey({
   key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(signingSeed, 'base64')]),
   format: 'der', type: 'pkcs8',
 })
+const senderX25519Private = createPrivateKey({
+  key: Buffer.concat([Buffer.from('302e020100300506032b656e04220420', 'hex'), Buffer.from(preloadVector.senderPrivateB64, 'base64')]),
+  format: 'der', type: 'pkcs8',
+})
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
+
+function sealServerHelloWithPreload(clientHello: Uint8Array, shareInstance: Uint8Array, preloadPlaintext: Uint8Array): Uint8Array {
+  const body = b64ToBytes(transcript.serverBodyB64)
+  body.set(createHash('sha256').update(clientHello).digest(), 5)
+  body.set(b64ToBytes(preloadVector.senderPublicB64), 69)
+  new DataView(body.buffer, body.byteOffset, body.byteLength).setUint32(109, preloadPlaintext.byteLength + 16, false)
+  const preimage = Buffer.concat([Buffer.from('windshare/v2 server-hello\0'), createHash('sha256').update(body).digest()])
+  const header = Uint8Array.from(Buffer.concat([body, sign(null, preimage, signingKey)]))
+  const shared = diffieHellman({
+    privateKey: senderX25519Private,
+    publicKey: createPublicKey({ key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(clientHello.subarray(70, 102))]), format: 'der', type: 'spki' }),
+  })
+  const transcriptHash = createHash('sha256').update(Buffer.concat([clientHello, header])).digest()
+  const protocolSessionId = createHash('sha256').update(Buffer.concat([Buffer.from('windshare/v2 protocol-session\0'), transcriptHash])).digest().subarray(0, 16)
+  const handshakeSecret = Buffer.from(hkdfSync('sha256', shared, b64ToBytes(preloadVector.sessionAuthKeyB64), Buffer.concat([Buffer.from('windshare/v2 handshake\0'), transcriptHash]), 32))
+  const rootKey = Buffer.from(hkdfSync('sha256', handshakeSecret, new Uint8Array(0), Buffer.concat([Buffer.from('windshare/v2 handshake/root-catalog\0'), transcriptHash]), 32))
+  const ctLenBytes = Buffer.alloc(4)
+  ctLenBytes.writeUInt32BE(preloadPlaintext.byteLength + 16, 0)
+  const aad = Buffer.concat([Buffer.from('windshare/v2 handshake/root-catalog\0'), Buffer.of(body[4]!), shareInstance, protocolSessionId, ctLenBytes])
+  const cipher = createCipheriv('aes-256-gcm', rootKey, new Uint8Array(12))
+  cipher.setAAD(aad)
+  return Uint8Array.from(Buffer.concat([header, cipher.update(preloadPlaintext), cipher.final(), cipher.getAuthTag()]))
+}
 
 class HandshakeChannel implements FrameChannel {
   readonly availability = new AbortController()
@@ -47,9 +87,11 @@ class HandshakeChannel implements FrameChannel {
   #clientHello!: Uint8Array
   #controller!: ReadableStreamDefaultController<Uint8Array>
   readonly #response: Response
+  readonly #customReply: ((clientHello: Uint8Array) => Uint8Array) | undefined
 
-  constructor(response: Response) {
+  constructor(response: Response, customReply?: (clientHello: Uint8Array) => Uint8Array) {
     this.#response = response
+    this.#customReply = customReply
     this.frames = new ReadableStream({ start: controller => { this.#controller = controller } })
   }
 
@@ -58,7 +100,8 @@ class HandshakeChannel implements FrameChannel {
   async send(clientHello: Uint8Array, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted()
     this.#clientHello = clientHello
-    if (this.#response !== 'silent') this.reply(this.#response)
+    if (this.#customReply !== undefined) this.#controller.enqueue(this.#customReply(clientHello))
+    else if (this.#response !== 'silent') this.reply(this.#response)
     this.helloSent.resolve()
   }
 
@@ -437,6 +480,7 @@ describe('production browser handshake recovery', () => {
       expect(initialChannel.clientHello.byteLength).toBe(CLIENT_HELLO_BYTES)
       expect(initialChannel.clientHello[5]).toBe(CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD)
     } finally {
+      joined.catalogStore.close()
       await joined.session.close()
       await joined.relay.close()
     }
@@ -451,6 +495,50 @@ describe('production browser handshake recovery', () => {
       await fresh.session.close()
       await fresh.relay.close()
       factory.close()
+    }
+  })
+
+  it('isolates per-attempt catalog stores when racing relays deliver root preloads', async () => {
+    const { descriptor } = await shareFixture()
+    const validPreload = b64ToBytes(preloadVector.rootPreloadPlaintextB64)
+    const collidingPreload = Uint8Array.from(encode(new Map<number, unknown>([
+      [0, 1],
+      [1, descriptor.shareInstance],
+      [2, descriptor.syntheticRoot],
+      [3, new Uint8Array(16).fill(0x88)],
+      [4, 0],
+      [5, 1],
+      [6, new Uint8Array(32)],
+      [7, [
+        [2, new Uint8Array(16).fill(0x66), 'Readme.txt', 10, 1700000100, 0, 1],
+        [2, new Uint8Array(16).fill(0x77), 'readme.txt', 10, 1700000100, 0, 1],
+      ]],
+      [8, 0],
+    ]), rfc8949EncodeOptions))
+
+    // Both relays race concurrently: one returns a colliding-name preload while two healthy
+    // relays deliver valid preloads. Each attempt must use an isolated store so neither
+    // the hostile peer nor the losing healthy relay pollutes the winning catalog store.
+    const hostile = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, collidingPreload))
+    const healthyA = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, validPreload))
+    const healthyB = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, validPreload))
+
+    const initial = await initialJoinFixture({
+      'https://hostile.example': hostile,
+      'https://healthy-a.example': healthyA,
+      'https://healthy-b.example': healthyB,
+    })
+    const joined = await initial.task
+    try {
+      expect(joined.relayBase).not.toBe('https://hostile.example')
+      const committed = await joined.catalogStore.loadDirectory(descriptor.syntheticRootId)
+      expect(committed?.entryCount).toBe(2)
+      const page0 = await joined.catalogStore.loadPage(committed!, 0)
+      expect(page0?.entries.map(entry => entry.name)).toEqual(['photos', 'readme.txt'])
+    } finally {
+      joined.catalogStore.close()
+      await joined.session.close()
+      await joined.relay.close()
     }
   })
 })

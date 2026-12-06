@@ -3,7 +3,7 @@ import { observeProtocolFailure } from './failure-diagnostics'
 import { cancellationTraceReason } from './operation-diagnostics'
 import { cancellationFromSignal } from './operations/cancellation'
 import { decodePeerPathControl } from '../protocol/peer-path-control'
-import type { CatalogPage, ShareDescriptor } from '../catalog/records'
+import type { ShareDescriptor } from '../catalog/records'
 import type { ChannelLivenessProbeOptions, FrameChannel } from '../contracts/channel'
 import {
   decodeLaneGrant,
@@ -93,15 +93,13 @@ export class ReceiverSessionRuntime {
   readonly #laneListeners = new Set<(change: LaneChange) => void>()
   readonly #connectivityCleanup: () => void | Promise<void>
   readonly #protocolTrace: ProtocolTraceSource | undefined
-  #preloadedRootPage: CatalogPage | undefined
   #closed = false
   #closeTask: Promise<void> | undefined
 
   private constructor(options: ReceiverSessionOptions, established: EstablishedReceiver) {
-    const { keys, receiverInstanceId, reader, preloadedRootPage } = established
+    const { keys, receiverInstanceId, reader } = established
     this.descriptor = options.descriptor
     this.keys = keys
-    this.#preloadedRootPage = preloadedRootPage
     this.protocolSessionIdentity = createProtocolSessionIdentity(keys.protocolSessionId)
     this.receiverInstanceId = receiverInstanceId.slice()
     this.#router = new OperationRouter(
@@ -120,17 +118,6 @@ export class ReceiverSessionRuntime {
 
   static async connect(options: ReceiverSessionOptions): Promise<ReceiverSessionRuntime> {
     return establishReceiver(options, (established) => new ReceiverSessionRuntime(options, established))
-  }
-
-  /**
-   * Transfers single-use ownership of the authenticated synthetic-root page
-   * delivered in ServerHello so the runtime does not retain a duplicate copy
-   * after CatalogClient commits it to the page store.
-   */
-  takePreloadedRootPage(): CatalogPage | undefined {
-    const page = this.#preloadedRootPage
-    this.#preloadedRootPage = undefined
-    return page
   }
 
   classifyCapacityWait(laneId: number, cause: unknown, laneEpoch?: number): unknown {
@@ -564,7 +551,6 @@ export class ReceiverSessionRuntime {
 
   async #close(): Promise<void> {
     this.#closed = true
-    this.#preloadedRootPage = undefined
     this.#router.terminate(new SessionRuntimeError('session', 'Receiver session closed'))
     await Promise.allSettled([...this.#ownedLanes].map((lane) => lane.close('session_closed')))
     this.#lanes.clear()

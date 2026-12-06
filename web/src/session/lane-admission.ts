@@ -1,5 +1,3 @@
-import type { CatalogPage } from '../catalog/records'
-import { decodePreloadedRootPage } from '../catalog/root-preload'
 import type {
   HandshakeRootPreloadFailureReason,
   HandshakeRootPreloadTraceEvent,
@@ -11,7 +9,12 @@ import {
   createProtocolSessionIdentity,
   type ProtocolOperationIdentity,
 } from './identities'
-import { SessionRuntimeError, SessionHandshakeTimeoutError, type ReceiverSessionOptions } from './runtime-types'
+import {
+  SessionRuntimeError,
+  SessionHandshakeTimeoutError,
+  type HandshakeRootPreloadAdmissionFailureReason,
+  type ReceiverSessionOptions,
+} from './runtime-types'
 import { capacityWaitFailure } from '../contracts/capacity'
 import {
   createReceiverHandshake,
@@ -143,7 +146,6 @@ export interface EstablishedReceiver {
   readonly keys: SessionKeys
   readonly receiverInstanceId: Uint8Array<ArrayBuffer>
   readonly reader: ReadableStreamDefaultReader<Uint8Array>
-  readonly preloadedRootPage: CatalogPage | undefined
 }
 
 // Installation transfers reader ownership only after authentication. Every failure,
@@ -154,17 +156,17 @@ export async function establishReceiver<T>(
 ): Promise<T> {
   const deadline = deadlineSignal(options.signal, SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS,
     new SessionHandshakeTimeoutError(SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS))
+  const requested = options.rootPreload.mode === 'request'
   const handshakeOptions: ReceiverHandshakeOptions = {
     descriptor: options.descriptor,
     readSecret: options.readSecret,
-    requestRootPreload: options.requestRootPreload,
+    requestRootPreload: requested,
     ...(options.randomBytes === undefined ? {} : { randomBytes: options.randomBytes }),
   }
   let handshake: ReceiverHandshake | undefined
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let keys: SessionKeys | undefined
   try {
-    const requested = options.requestRootPreload
     deadline.signal.throwIfAborted()
     handshake = await createReceiverHandshake(handshakeOptions)
     reader = options.initialChannel.frames.getReader()
@@ -176,17 +178,16 @@ export async function establishReceiver<T>(
       handshake, response, requested, handshakeRttMilliseconds, options.protocolTrace,
     )
     keys = accepted.keys
-    const preloadedRootPage = await admitPreloadedRootWithTrace(
-      accepted, options.descriptor, deadline.signal, requested, handshakeRttMilliseconds, options.protocolTrace,
+    const admitted = await admitPreloadedRootWithTrace(
+      accepted, options.rootPreload, deadline.signal, handshakeRttMilliseconds, options.protocolTrace,
     )
     emitHandshakeRootPreload(options.protocolTrace, () => buildPreloadSettledEvent(
-      accepted, preloadedRootPage !== undefined, requested, handshakeRttMilliseconds,
+      accepted, admitted, requested, handshakeRttMilliseconds,
     ))
     return install({
       keys,
       receiverInstanceId: handshake.receiverInstanceId,
       reader,
-      preloadedRootPage,
     })
   } catch (error) {
     const failure = error instanceof SessionHandshakeTimeoutError
@@ -269,22 +270,28 @@ async function acceptServerHelloWithTrace(
 
 async function admitPreloadedRootWithTrace(
   accepted: AcceptedServerHello,
-  descriptor: ReceiverSessionOptions['descriptor'],
+  rootPreload: ReceiverSessionOptions['rootPreload'],
   signal: AbortSignal,
-  requested: boolean,
   handshakeRttMilliseconds: number,
   protocolTrace: ProtocolTraceSource | undefined,
-): Promise<CatalogPage | undefined> {
+): Promise<boolean> {
+  const requested = rootPreload.mode === 'request'
   try {
     signal.throwIfAborted()
-    const page = accepted.preloadedRootCatalog === undefined
-      ? undefined
-      : await decodePreloadedRootPage(accepted.preloadedRootCatalog, descriptor)
+    if (accepted.preloadedRootCatalog === undefined) return false
+    if (rootPreload.mode !== 'request') {
+      throw new SessionRuntimeError('session', 'Received root preload without an admission handler')
+    }
+    await rootPreload.admit(accepted.preloadedRootCatalog, signal)
     signal.throwIfAborted()
-    return page
+    return true
   } catch (error) {
     if (accepted.preloadedRootCatalog !== undefined) {
-      const failureReason: HandshakeRootPreloadFailureReason = signal.aborted ? 'canceled' : 'catalog_invalid'
+      const failureReason = classifyPreloadFailure(
+        error,
+        signal,
+        rootPreload.mode === 'request' ? rootPreload.classifyFailure : undefined,
+      )
       emitHandshakeRootPreload(protocolTrace, () => ({
         eventName: 'handshake_root_preload',
         requested,
@@ -300,6 +307,20 @@ async function admitPreloadedRootWithTrace(
     // Wipe raw decrypted catalog bytes immediately after admission so neither
     // SessionKeys nor the long-lived runtime retains a second copy.
     accepted.preloadedRootCatalog?.fill(0)
+  }
+}
+
+function classifyPreloadFailure(
+  error: unknown,
+  signal: AbortSignal,
+  classifyFailure: ((error: unknown) => HandshakeRootPreloadAdmissionFailureReason) | undefined,
+): HandshakeRootPreloadFailureReason {
+  if (signal.aborted) return 'canceled'
+  if (classifyFailure === undefined) return 'catalog_invalid'
+  try {
+    return classifyFailure(error)
+  } catch {
+    return 'catalog_invalid'
   }
 }
 

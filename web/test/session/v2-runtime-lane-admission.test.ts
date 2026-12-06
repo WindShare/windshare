@@ -447,7 +447,7 @@ function runtimeFixture(
     descriptor,
     readSecret: new Uint8Array(32),
     initialChannel,
-    requestRootPreload: false,
+    rootPreload: { mode: 'omit' },
     randomBytes: (length: number) => new Uint8Array(length).fill(1),
     ...(protocolTrace === undefined ? {} : { protocolTrace }),
   }
@@ -460,7 +460,6 @@ function runtimeFixture(
       keys,
       receiverInstanceId: new Uint8Array(16).fill(2),
       reader: initialReader,
-      preloadedRootPage: undefined,
     }),
     initialChannel,
   }

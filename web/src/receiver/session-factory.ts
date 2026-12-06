@@ -117,7 +117,7 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
         descriptor: this.#descriptor,
         readSecret: this.#capability.readSecret,
         initialChannel: relay.channel,
-        requestRootPreload: false,
+        rootPreload: { mode: 'omit' },
         signal,
         ...(this.#protocolTrace === undefined ? {} : { protocolTrace: this.#protocolTrace }),
       })

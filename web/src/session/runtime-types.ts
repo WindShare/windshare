@@ -63,12 +63,25 @@ export interface LaneChange extends SessionLaneIdentity {
   readonly failure?: unknown
 }
 
+export type HandshakeRootPreloadAdmissionFailureReason = 'catalog_invalid' | 'budget_exceeded'
+
+export type ReceiverRootPreload =
+  | Readonly<{ readonly mode: 'omit' }>
+  | Readonly<{
+      readonly mode: 'request'
+      readonly admit: (
+        payload: Uint8Array<ArrayBuffer>,
+        signal: AbortSignal,
+      ) => Promise<void>
+      readonly classifyFailure?: (error: unknown) => HandshakeRootPreloadAdmissionFailureReason
+    }>
+
 export interface ReceiverSessionOptions {
   readonly descriptor: ShareDescriptor
   readonly readSecret: Uint8Array
   readonly initialChannel: FrameChannel
-  /** Explicit per-session intent: true for initial joins, false for reconnect replacements. */
-  readonly requestRootPreload: boolean
+  /** Explicit per-session intent: request + admit for initial joins, omit for reconnect replacements. */
+  readonly rootPreload: ReceiverRootPreload
   readonly signal?: AbortSignal
   readonly randomBytes?: (length: number) => Uint8Array
   readonly connectivityCleanup?: () => void | Promise<void>

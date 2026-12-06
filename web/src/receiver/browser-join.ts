@@ -1,4 +1,6 @@
+import { MemoryCatalogPageStore, type CatalogPageStore } from '../catalog/page-store'
 import { openShareDescriptor, type ShareDescriptor } from '../catalog/records'
+import { admitPreloadedRootPayload, classifyPreloadedRootFailure } from '../catalog/root-preload'
 import type { Suite02CapabilityKey } from '../crypto/suite02-link'
 import { safeRelayIdentity } from '../network/contracts/relay-endpoint'
 import type { ProtocolTraceSource } from '../session/diagnostics'
@@ -14,6 +16,7 @@ import { InitialDescriptorAuthenticationError, isDescriptorAuthenticationFailure
 
 export interface BrowserRelayJoin extends ProtocolGenerationCore {
   readonly descriptor: ShareDescriptor
+  readonly catalogStore: CatalogPageStore
   readonly relayRecovery: RelayRecovery
 }
 
@@ -59,6 +62,7 @@ export function joinBrowserRelays(
         receiveTrace: event => emitRelayDelivery(protocolTrace, event, relayIdentity, traceContext),
         heartbeatTrace: event => emitRelayHeartbeat(protocolTrace, event, relayIdentity, traceContext),
       })
+      let catalogStore: CatalogPageStore | undefined
       try {
         const descriptor = await openShareDescriptor(relay.descriptorObject, ownedCapability, {
           observe: event => protocolTrace?.current?.({
@@ -68,19 +72,38 @@ export function joinBrowserRelays(
         })
         descriptorAuthenticated = true
         attemptSignal.throwIfAborted()
+        // Isolate each racing handshake in its own store so losing relays and
+        // retried waves cannot collide or leave stale entries for the winner.
+        const attemptStore = new MemoryCatalogPageStore()
+        catalogStore = attemptStore
         const untrack = attempt.trackHandshake(relayBase, relay.channel, attemptSignal)
         try {
           session = await ReceiverSessionRuntime.connect({
             descriptor,
             readSecret: ownedCapability.readSecret,
             initialChannel: relay.channel,
-            requestRootPreload: true,
+            rootPreload: {
+              mode: 'request',
+              admit: async (payload, signal) => {
+                await admitPreloadedRootPayload(attemptStore, descriptor, payload, signal)
+              },
+              classifyFailure: classifyPreloadedRootFailure,
+            },
             signal: attemptSignal,
             ...(protocolTrace === undefined ? {} : { protocolTrace }),
           })
-          return Object.freeze({ relayBase, relay, descriptor, session, relayLaneId: session.initialLaneId, relayRecovery })
+          return Object.freeze({
+            relayBase,
+            relay,
+            descriptor,
+            catalogStore: attemptStore,
+            session,
+            relayLaneId: session.initialLaneId,
+            relayRecovery,
+          })
         } finally { untrack() }
       } catch (error) {
+        catalogStore?.close()
         await relay.close().catch(() => undefined)
         throw error
       }
@@ -91,5 +114,10 @@ export function joinBrowserRelays(
 }
 
 async function close(core: BrowserRelayJoin): Promise<void> {
+  try {
+    core.catalogStore.close()
+  } catch {
+    // Closing a superseded attempt's store cannot interrupt session/relay teardown.
+  }
   await Promise.allSettled([core.session.close(), core.relay.close()])
 }

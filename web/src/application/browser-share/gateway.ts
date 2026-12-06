@@ -4,10 +4,7 @@ import {
   CatalogClient,
   type CatalogScanProgressListener,
 } from '../../catalog/client'
-import {
-  MemoryCatalogPageStore,
-  type CatalogPageStore,
-} from '../../catalog/page-store'
+import type { CatalogPageStore } from '../../catalog/page-store'
 import { type CatalogEntry, type ShareDescriptor } from '../../catalog/records'
 import {
   SelectionPolicy,
@@ -341,6 +338,7 @@ export class BrowserReceiverGateway {
         signal ?? new AbortController().signal, this.#protocolTrace, recovery)
       relay = initial.relay
       session = initial.session
+      store = initial.catalogStore
       const descriptor = initial.descriptor
       signal?.throwIfAborted()
       const recoveryIdentity = [
@@ -373,20 +371,12 @@ export class BrowserReceiverGateway {
           this.#onContentLaneDetached,
         ),
       })
-      store = new MemoryCatalogPageStore()
       catalog = new CatalogClient({
         descriptor,
         operations: supervisor.catalogOperations,
         store,
         storageIdentity: recoveryIdentity,
       })
-      const preloadedRootPage = session.takePreloadedRootPage()
-      if (preloadedRootPage !== undefined) {
-        await catalog.admitPreloadedRootPage(
-          preloadedRootPage,
-          signal === undefined ? {} : { signal },
-        )
-      }
       signal?.throwIfAborted()
       return new JoinedBrowserShare({
         descriptor,

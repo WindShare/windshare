@@ -102,7 +102,7 @@ export function runtimeOnChannel(channel: FrameChannel, protocolTrace?: Protocol
   let seed = 10
   const options: ReceiverSessionOptions = {
     descriptor: SHARE, readSecret: new Uint8Array(32), initialChannel: channel,
-    requestRootPreload: false,
+    rootPreload: { mode: 'omit' },
     randomBytes: length => new Uint8Array(length).fill(++seed),
     protocolTrace: protocolTrace ?? { current: event => events.push(event) },
   }
@@ -120,7 +120,6 @@ export function runtimeOnChannel(channel: FrameChannel, protocolTrace?: Protocol
       keys,
       receiverInstanceId: id(6),
       reader: channel.frames.getReader(),
-      preloadedRootPage: undefined,
     }),
     events,
   }
