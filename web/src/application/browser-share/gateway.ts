@@ -9,7 +9,7 @@ import {
   type CatalogPageStore,
 } from '../../catalog/page-store'
 import { type CatalogEntry, type ShareDescriptor } from '../../catalog/records'
-import { admitPreloadedRootPayload } from '../../catalog/root-preload'
+import { decodePreloadedRootPage, seedPreloadedRootPage } from '../../catalog/root-preload'
 import {
   SelectionPolicy,
   type FrozenSelectionPolicy,
@@ -27,7 +27,7 @@ import type { Suite02CapabilityLink } from '../../crypto/suite02-link'
 import { capabilityFromInput } from './capability-input'
 import { encodeBase64Url } from '../../crypto/bytes'
 import { BrowserSessionFactory } from '../../receiver/session-factory'
-import { joinBrowserRelays, type RootPreloadAttempt } from '../../receiver/browser-join'
+import { joinBrowserRelays } from '../../receiver/browser-join'
 import type { InitialJoinOptions } from '../../receiver/initial-join'
 import { receiverRelayBases, type RelayCandidateSource } from '../../receiver/relay-selection/candidates'
 import type { ReceiverPathActivitySnapshot } from '../../receiver/path-activity'
@@ -347,13 +347,20 @@ export class BrowserReceiverGateway {
         relayBases: resolved.relayBases,
         capability,
         signal: signal ?? new AbortController().signal,
-        prepareRootPreload: descriptor => prepareCatalogRootPreload(descriptor, this.#createCatalogStore),
+        admitRootPreload: decodePreloadedRootPage,
         ...(this.#protocolTrace === undefined ? {} : { protocolTrace: this.#protocolTrace }),
       })
       relay = initial.relay
       session = initial.session
-      store = initial.rootPreloadState
       const descriptor = initial.descriptor
+      signal?.throwIfAborted()
+      // Create and seed the share's catalog store once after handshake selection
+      // wins so local storage or budget failures never trigger relay retries or
+      // masquerade as remote catalog_invalid protocol rejections.
+      store = this.#createCatalogStore()
+      if (initial.preloadedRoot !== undefined) {
+        await seedPreloadedRootPage(store, descriptor, initial.preloadedRoot, signal)
+      }
       signal?.throwIfAborted()
       const recoveryIdentity = [
         capability.shareId,
@@ -429,20 +436,6 @@ export class BrowserReceiverGateway {
     const resolved = this.#network.resolve(capability)
     const reportAdopted = resolved.report !== undefined && onReport?.(resolved.report) === true
     return { relayBases: resolved.candidates, report: resolved.report, reportAdopted }
-  }
-}
-
-function prepareCatalogRootPreload(
-  descriptor: ShareDescriptor,
-  createCatalogStore: () => CatalogPageStore,
-): RootPreloadAttempt<CatalogPageStore> {
-  const store = createCatalogStore()
-  return {
-    state: store,
-    admit: async (payload, signal) => {
-      await admitPreloadedRootPayload(store, descriptor, payload, signal)
-    },
-    close: () => { store.close() },
   }
 }
 

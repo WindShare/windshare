@@ -12,9 +12,9 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { projectProtocolTraceEvent } from '../../src/application/diagnostics/protocol-trace'
 import { CatalogClient } from '../../src/catalog/client'
-import { CatalogPageStoreError, MemoryCatalogPageStore } from '../../src/catalog/page-store'
-import { openShareDescriptor, type ShareDescriptor } from '../../src/catalog/records'
-import { admitPreloadedRootPayload } from '../../src/catalog/root-preload'
+import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
+import { openShareDescriptor, type CatalogPage, type ShareDescriptor } from '../../src/catalog/records'
+import { decodePreloadedRootPage, seedPreloadedRootPage } from '../../src/catalog/root-preload'
 import type { FrameChannel } from '../../src/contracts/channel'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { CborError } from '../../src/protocol/cbor'
@@ -225,26 +225,28 @@ class OneShotHandshakeChannel implements FrameChannel {
   }
 }
 
-function storeRootPreload(
-  store: MemoryCatalogPageStore,
+function decodeRootPreload(
   descriptor: ShareDescriptor,
+  onDecoded?: (page: CatalogPage) => void,
 ): ReceiverRootPreload {
   return {
     mode: 'request',
     admit: async (payload, signal) => {
-      await admitPreloadedRootPayload(store, descriptor, payload, signal)
+      const page = await decodePreloadedRootPage(descriptor, payload, signal)
+      onDecoded?.(page)
     },
   }
 }
 
 describe('handshake synthetic-root preload', () => {
-  it('authenticates and commits ServerHello root preload in one pass so synthetic-root browsing skips LIST_CHILDREN', async () => {
+  it('authenticates ServerHello root preload purely during handshake and seeds CatalogClient without LIST_CHILDREN', async () => {
     const { descriptor, readSecret } = await openFixtureDescriptor()
     const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
     const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
     const store = new MemoryCatalogPageStore()
     const stageSpy = vi.spyOn(store, 'stage')
     let observedPayload: Uint8Array | undefined
+    let decodedPage: CatalogPage | undefined
 
     const channel = new OneShotHandshakeChannel((clientHello) => {
       expect(clientHello.byteLength).toBe(CLIENT_HELLO_BYTES)
@@ -259,16 +261,21 @@ describe('handshake synthetic-root preload', () => {
         mode: 'request',
         admit: async (payload, signal) => {
           observedPayload = payload
-          await admitPreloadedRootPayload(store, descriptor, payload, signal)
+          decodedPage = await decodePreloadedRootPage(descriptor, payload, signal)
         },
       },
     })
     try {
       expect('preloadedRootCatalog' in runtime.keys).toBe(false)
       expect('takePreloadedRootPage' in runtime).toBe(false)
-      // Raw decrypted preload bytes are wiped immediately after admission.
+      // Raw decrypted preload bytes are wiped immediately after admission,
+      // while local catalog storage remains untouched until post-handshake seeding.
       expect(observedPayload).toBeDefined()
       expect(observedPayload!.every((byte) => byte === 0)).toBe(true)
+      expect(stageSpy).not.toHaveBeenCalled()
+      expect(decodedPage).toBeDefined()
+
+      await seedPreloadedRootPage(store, descriptor, decodedPage!)
       expect(stageSpy).toHaveBeenCalledTimes(1)
 
       const fetchPage = vi.fn(async () => {
@@ -280,10 +287,10 @@ describe('handshake synthetic-root preload', () => {
         store,
       })
       try {
-        // Re-admitting after commit must fail without wiping the committed root.
+        // Re-seeding after commit must fail as local-storage without wiping the committed root.
         await expect(
-          admitPreloadedRootPayload(store, descriptor, rootPreloadCbor),
-        ).rejects.toThrow(CatalogPageStoreError)
+          seedPreloadedRootPage(store, descriptor, decodedPage!),
+        ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
         const committed = await catalog.loadDirectory(descriptor.syntheticRoot)
         const page0 = await catalog.page(committed, 0)
         expect(page0.entries.map((entry) => entry.name)).toEqual(['photos', 'readme.txt'])
@@ -598,7 +605,8 @@ describe('handshake synthetic-root preload admission failures', () => {
       collidingSiblingNameCbor,
       directoryFailureCbor,
     ]) {
-      const store = new MemoryCatalogPageStore()
+      const events: ProtocolTraceEvent[] = []
+      let observedPayload: Uint8Array | undefined
       const channel = new OneShotHandshakeChannel((clientHello) =>
         sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, hostile),
       )
@@ -606,7 +614,14 @@ describe('handshake synthetic-root preload admission failures', () => {
         descriptor,
         readSecret,
         initialChannel: channel,
-        rootPreload: storeRootPreload(store, descriptor),
+        protocolTrace: { current: (event) => { events.push(event) } },
+        rootPreload: {
+          mode: 'request',
+          admit: async (payload, signal) => {
+            observedPayload = payload
+            await decodePreloadedRootPage(descriptor, payload, signal)
+          },
+        },
       }).then(
         () => undefined,
         (cause: unknown) => cause,
@@ -615,113 +630,7 @@ describe('handshake synthetic-root preload admission failures', () => {
       // Every hostile preload violation must fail closed immediately in recovery.
       expect(isTerminalRecoveryFailure(error)).toBe(true)
       expect(channel.state).toBe('closed')
-      expect(await store.loadDirectory(descriptor.syntheticRootId)).toBeUndefined()
-      store.close()
-    }
-  })
-
-  it('preserves terminal CborError when rollback store.abort also fails during hostile preload admission', async () => {
-    const { descriptor, readSecret } = await openFixtureDescriptor()
-    const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
-    const collidingSiblingNameCbor = Uint8Array.from(
-      encode(
-        new Map<number, unknown>([
-          [0, 1],
-          [1, descriptor.shareInstance],
-          [2, descriptor.syntheticRoot],
-          [3, new Uint8Array(16).fill(0x88)],
-          [4, 0],
-          [5, 1],
-          [6, new Uint8Array(32)],
-          [
-            7,
-            [
-              [2, new Uint8Array(16).fill(0x66), 'Readme.txt', 10, 1700000100, 0, 1],
-              [2, new Uint8Array(16).fill(0x77), 'readme.txt', 10, 1700000100, 0, 1],
-            ],
-          ],
-          [8, 0],
-        ]),
-        rfc8949EncodeOptions,
-      ),
-    )
-
-    const events: ProtocolTraceEvent[] = []
-    const store = new MemoryCatalogPageStore()
-    const abortSpy = vi
-      .spyOn(store, 'abort')
-      .mockRejectedValueOnce(new CatalogPageStoreError('local-storage', 'abort failed'))
-    let observedPayload: Uint8Array | undefined
-    const channel = new OneShotHandshakeChannel((clientHello) =>
-      sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, collidingSiblingNameCbor),
-    )
-    const error = await ReceiverSessionRuntime.connect({
-      descriptor,
-      readSecret,
-      initialChannel: channel,
-      protocolTrace: { current: (event) => { events.push(event) } },
-      rootPreload: {
-        mode: 'request',
-        admit: async (payload, signal) => {
-          observedPayload = payload
-          await admitPreloadedRootPayload(store, descriptor, payload, signal)
-        },
-      },
-    }).then(
-      () => undefined,
-      (cause: unknown) => cause,
-    )
-
-    expect(abortSpy).toHaveBeenCalledTimes(1)
-    expect(error).toBeInstanceOf(CborError)
-    expect(error).not.toBeInstanceOf(AggregateError)
-    expect(isTerminalRecoveryFailure(error)).toBe(true)
-    expect(channel.state).toBe('closed')
-    expect(observedPayload?.every((byte) => byte === 0)).toBe(true)
-    const projected = projectProtocolTraceEvent(
-      events.find((event) => event.eventName === 'handshake_root_preload')!,
-    )
-    expect(projected.payload).toMatchObject({
-      role: 'receiver',
-      requested: true,
-      outcome: 'rejected',
-      failure_reason: 'catalog_invalid',
-    })
-    store.close()
-  })
-
-  it('wipes decrypted payload and emits catalog_invalid or canceled when preload admission fails locally', async () => {
-    const { descriptor, readSecret } = await openFixtureDescriptor()
-    const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
-    const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
-
-    // Non-canceled admission failures map to catalog_invalid (matching Go's closed
-    // failure_reason vocabulary) while still wiping raw plaintext and closing the lane.
-    {
-      const events: ProtocolTraceEvent[] = []
-      const tinyStore = new MemoryCatalogPageStore({ maxEntries: 1, maxMetadataBytes: 1024 })
-      let observedPayload: Uint8Array | undefined
-      const channel = new OneShotHandshakeChannel((clientHello) =>
-        sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
-      )
-      await expect(
-        ReceiverSessionRuntime.connect({
-          descriptor,
-          readSecret,
-          initialChannel: channel,
-          protocolTrace: { current: (event) => { events.push(event) } },
-          rootPreload: {
-            mode: 'request',
-            admit: async (payload, signal) => {
-              observedPayload = payload
-              await admitPreloadedRootPayload(tinyStore, descriptor, payload, signal)
-            },
-          },
-        }),
-      ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'resource-limit' })
-      expect(channel.state).toBe('closed')
       expect(observedPayload?.every((byte) => byte === 0)).toBe(true)
-      expect(await tinyStore.loadDirectory(descriptor.syntheticRootId)).toBeUndefined()
       const projected = projectProtocolTraceEvent(
         events.find((event) => event.eventName === 'handshake_root_preload')!,
       )
@@ -730,9 +639,52 @@ describe('handshake synthetic-root preload admission failures', () => {
         requested: true,
         outcome: 'rejected',
         failure_reason: 'catalog_invalid',
-        ciphertext_bytes: String(rootPreloadCbor.byteLength + 16),
       })
-      tinyStore.close()
+    }
+  })
+
+  it('keeps local catalog budget failures outside handshake diagnostics and wipes plaintext on cancel', async () => {
+    const { descriptor, readSecret } = await openFixtureDescriptor()
+    const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
+    const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
+
+    // A valid preload is admitted cleanly during handshake; constrained local store
+    // seeding happens afterward without emitting a bogus catalog_invalid trace.
+    {
+      const events: ProtocolTraceEvent[] = []
+      const tinyStore = new MemoryCatalogPageStore({ maxEntries: 1, maxMetadataBytes: 1024 })
+      let decodedPage: CatalogPage | undefined
+      const channel = new OneShotHandshakeChannel((clientHello) =>
+        sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
+      )
+      const runtime = await ReceiverSessionRuntime.connect({
+        descriptor,
+        readSecret,
+        initialChannel: channel,
+        protocolTrace: { current: (event) => { events.push(event) } },
+        rootPreload: decodeRootPreload(descriptor, (page) => { decodedPage = page }),
+      })
+      try {
+        const projected = projectProtocolTraceEvent(
+          events.find((event) => event.eventName === 'handshake_root_preload')!,
+        )
+        expect(projected.payload).toMatchObject({
+          role: 'receiver',
+          requested: true,
+          outcome: 'admitted',
+          ciphertext_bytes: String(rootPreloadCbor.byteLength + 16),
+        })
+        await expect(
+          seedPreloadedRootPage(tinyStore, descriptor, decodedPage!),
+        ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'resource-limit' })
+        expect(await tinyStore.loadDirectory(descriptor.syntheticRootId)).toBeUndefined()
+        expect(
+          events.filter((event) => event.eventName === 'handshake_root_preload'),
+        ).toHaveLength(1)
+      } finally {
+        tinyStore.close()
+        await runtime.close()
+      }
     }
 
     // Cancellation during admit emits failure_reason="canceled" and wipes raw plaintext.
@@ -789,10 +741,9 @@ describe('handshake root preload protocol trace', () => {
       return { events, source: { current: (event) => { events.push(event) } } }
     }
 
-    // Admitted: emitted only after catalog store commit, before initial lane attach, with no filenames.
+    // Admitted: emitted only after pure preload verification, before initial lane attach, with no filenames.
     {
       const events: ProtocolTraceEvent[] = []
-      const store = new MemoryCatalogPageStore()
       const order: string[] = []
       const traceSource: ProtocolTraceSource = {
         current: (event) => {
@@ -810,17 +761,16 @@ describe('handshake root preload protocol trace', () => {
         rootPreload: {
           mode: 'request',
           admit: async (payload, signal) => {
-            await admitPreloadedRootPayload(store, descriptor, payload, signal)
-            order.push('store_committed')
+            await decodePreloadedRootPage(descriptor, payload, signal)
+            order.push('preload_decoded')
           },
         },
         protocolTrace: traceSource,
       })
       await runtime.close()
-      store.close()
 
       expect(order.slice(0, 3)).toEqual([
-        'store_committed',
+        'preload_decoded',
         'handshake_root_preload',
         'lane_transition',
       ])
@@ -924,7 +874,7 @@ describe('handshake root preload protocol trace', () => {
       {
         name: 'catalog_invalid',
         requested: true,
-        rootPreload: () => storeRootPreload(new MemoryCatalogPageStore(), descriptor),
+        rootPreload: () => decodeRootPreload(descriptor),
         frame: (ch: Uint8Array) =>
           sealServerHelloFrame(ch, descriptor.shareInstance, sessionAuthKey, new Uint8Array([0xff, 0x00])),
         wantError: CborError,
@@ -1020,7 +970,7 @@ describe('handshake root preload protocol trace', () => {
 
     // Throwing observer stays strictly passive and never breaks handshake admission.
     {
-      const store = new MemoryCatalogPageStore()
+      let decoded: CatalogPage | undefined
       const throwingTrace: ProtocolTraceSource = {
         current: () => { throw new Error('observer boom') },
       }
@@ -1031,13 +981,11 @@ describe('handshake root preload protocol trace', () => {
         descriptor,
         readSecret,
         initialChannel: channel,
-        rootPreload: storeRootPreload(store, descriptor),
+        rootPreload: decodeRootPreload(descriptor, (page) => { decoded = page }),
         protocolTrace: throwingTrace,
       })
-      const committed = await store.loadDirectory(descriptor.syntheticRootId)
-      expect(committed?.entryCount).toBeGreaterThan(0)
+      expect(decoded?.entries.length).toBeGreaterThan(0)
       await runtime.close()
-      store.close()
     }
   })
 })

@@ -65,6 +65,11 @@ export interface LaneChange extends SessionLaneIdentity {
 
 export interface RequestedReceiverRootPreload {
   readonly mode: 'request'
+  /**
+   * Pure protocol/catalog validation callback executed during handshake.
+   * Local storage writes belong after handshake selection so non-abort errors
+   * strictly represent remote `catalog_invalid` violations.
+   */
   readonly admit: (
     payload: Uint8Array<ArrayBuffer>,
     signal: AbortSignal,

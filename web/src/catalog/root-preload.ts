@@ -1,5 +1,6 @@
 import { encodeBase64Url, equalBytes } from '../crypto/bytes'
 import { CborError } from '../protocol/cbor'
+import { catalogNameCollisionKey } from './path-policy'
 import {
   CatalogPageStoreError,
   type CatalogPageStore,
@@ -10,6 +11,7 @@ import {
   decodeCatalogPayload,
   MAX_CATALOG_PAYLOAD_BYTES,
   type CatalogEntry,
+  type CatalogPage,
   type ShareDescriptor,
 } from './records'
 
@@ -36,39 +38,18 @@ export function validateCatalogPageOrder(
 }
 
 /**
- * Authenticates and commits the optional single-page synthetic-root payload
- * carried in ServerHello in a single pass so session handshakes stay free of
- * catalog decoding and CatalogPageStore enforces ownership/collision/budget
- * invariants once.
+ * Authenticates and validates the optional single-page synthetic-root payload
+ * carried in ServerHello without touching local catalog storage. Keeping
+ * handshake admission pure ensures every non-cancel failure is a genuine remote
+ * protocol violation (`CborError`) rather than a local store or budget fault.
  */
-export async function admitPreloadedRootPayload(
-  store: CatalogPageStore,
+export async function decodePreloadedRootPage(
   descriptor: ShareDescriptor,
   payload: Uint8Array,
   signal?: AbortSignal,
-): Promise<CommittedDirectory> {
+): Promise<CatalogPage> {
   signal?.throwIfAborted()
-  // Raw authenticated identities are the authority; derive the canonical store
-  // key from syntheticRoot bytes to match CatalogClient.loadDirectory().
-  if (
-    descriptor.syntheticRoot.byteLength !== CATALOG_IDENTITY_BYTES ||
-    !descriptor.syntheticRoot.some((byte) => byte !== 0)
-  ) {
-    throw new TypeError(`directory ID must be a nonzero ${CATALOG_IDENTITY_BYTES}-byte identity`)
-  }
-  const rootIdText = encodeBase64Url(descriptor.syntheticRoot)
-  const existing = await store.loadDirectory(rootIdText)
-  signal?.throwIfAborted()
-  const cachedFailure = existing === undefined
-    ? await store.loadFailure(rootIdText)
-    : undefined
-  signal?.throwIfAborted()
-  if (existing !== undefined || cachedFailure !== undefined) {
-    throw new CatalogPageStoreError(
-      'authenticated-ownership',
-      'Preloaded synthetic-root directory is already loaded',
-    )
-  }
+  const rootIdText = requireSyntheticRootId(descriptor.syntheticRoot)
   // The tighter 16 KiB handshake frame ceiling is enforced in session/transcript
   // before decryption; keep catalog/ decoupled from session/ and enforce the
   // catalog-layer page payload ceiling here.
@@ -84,36 +65,48 @@ export async function admitPreloadedRootPayload(
     throw new CborError('Preloaded synthetic-root payload must be a catalog page')
   }
   const { page } = opened
-  if (
-    !equalBytes(page.shareInstance, descriptor.shareInstance) ||
-    !equalBytes(page.directoryId, descriptor.syntheticRoot) ||
-    page.directoryIdText !== rootIdText ||
-    page.pageIndex !== 0 ||
-    page.pageCount !== 1 ||
-    !page.terminal ||
-    !page.previousCommitment.every((byte) => byte === 0)
-  ) {
+  if (!matchesPreloadedRootPage(page, descriptor, rootIdText)) {
     throw new CborError('Preloaded synthetic-root payload must be a single terminal page')
   }
-  if (page.entries.some((entry) => entry.idText === rootIdText)) {
-    throw new CborError('Preloaded synthetic-root entry reuses the synthetic-root identity')
+  validateRootEntries(page.entries, rootIdText)
+  return page
+}
+
+/**
+ * Commits an already-validated single-page synthetic root into a fresh catalog
+ * store after handshake selection wins, keeping local storage and cache-budget
+ * failures outside handshake diagnostics and initial-join network recovery.
+ */
+export async function seedPreloadedRootPage(
+  store: CatalogPageStore,
+  descriptor: ShareDescriptor,
+  page: CatalogPage,
+  signal?: AbortSignal,
+): Promise<CommittedDirectory> {
+  signal?.throwIfAborted()
+  const rootIdText = requireSyntheticRootId(descriptor.syntheticRoot)
+  if (!matchesPreloadedRootPage(page, descriptor, rootIdText)) {
+    throw new TypeError('Preloaded synthetic-root page does not match share identity')
   }
-  validateCatalogPageOrder(page.entries)
+  const existing = await store.loadDirectory(rootIdText)
+  signal?.throwIfAborted()
+  const cachedFailure = existing === undefined
+    ? await store.loadFailure(rootIdText)
+    : undefined
+  signal?.throwIfAborted()
+  if (existing !== undefined || cachedFailure !== undefined) {
+    // An already-populated store reflects local store state, not a remote
+    // authenticated-ownership violation by the sender.
+    throw new CatalogPageStoreError(
+      'local-storage',
+      'Preloaded synthetic-root directory is already loaded',
+    )
+  }
 
   await store.begin(rootIdText)
   try {
     signal?.throwIfAborted()
-    try {
-      await store.stage(page)
-    } catch (error) {
-      if (error instanceof CatalogPageStoreError && error.kind === 'authenticated-ownership') {
-        // Duplicate node identities and portable sibling-name collisions in a
-        // ServerHello preload are sender protocol violations, so surface them
-        // as CborError to keep initial-join recovery fail-closed.
-        throw new CborError(error.message, { cause: error })
-      }
-      throw error
-    }
+    await store.stage(page)
     signal?.throwIfAborted()
     const committed: CommittedDirectory = Object.freeze({
       directoryIdText: rootIdText,
@@ -128,13 +121,57 @@ export async function admitPreloadedRootPayload(
     await store.commit(committed)
     return committed
   } catch (error) {
-    // Preserve the primary admission or cancellation error as the thrown
-    // failure: initial-join recovery treats AggregateError as a parallel
-    // multi-relay race (requiring every member to be terminal), so wrapping a
-    // local rollback failure alongside a sender CborError would silently
-    // downgrade a fail-closed protocol violation into a retryable error.
+    // Preserve the primary storage or cancellation error if rollback also fails.
     await store.abort(rootIdText).catch(() => undefined)
     throw error
+  }
+}
+
+function requireSyntheticRootId(syntheticRoot: Uint8Array): string {
+  // Raw authenticated identities are the authority; derive the canonical store
+  // key from syntheticRoot bytes to match CatalogClient.loadDirectory().
+  if (
+    syntheticRoot.byteLength !== CATALOG_IDENTITY_BYTES ||
+    !syntheticRoot.some((byte) => byte !== 0)
+  ) {
+    throw new TypeError(`directory ID must be a nonzero ${CATALOG_IDENTITY_BYTES}-byte identity`)
+  }
+  return encodeBase64Url(syntheticRoot)
+}
+
+function matchesPreloadedRootPage(
+  page: CatalogPage,
+  descriptor: ShareDescriptor,
+  rootIdText: string,
+): boolean {
+  return (
+    equalBytes(page.shareInstance, descriptor.shareInstance) &&
+    equalBytes(page.directoryId, descriptor.syntheticRoot) &&
+    page.directoryIdText === rootIdText &&
+    page.pageIndex === 0 &&
+    page.pageCount === 1 &&
+    page.terminal &&
+    page.previousCommitment.every((byte) => byte === 0)
+  )
+}
+
+function validateRootEntries(entries: readonly CatalogEntry[], rootIdText: string): void {
+  validateCatalogPageOrder(entries)
+  const seenNodes = new Set<string>()
+  const seenCollisionKeys = new Set<string>()
+  for (const entry of entries) {
+    if (entry.idText === rootIdText) {
+      throw new CborError('Preloaded synthetic-root entry reuses the synthetic-root identity')
+    }
+    if (seenNodes.has(entry.idText)) {
+      throw new CborError('Preloaded synthetic-root page contains duplicate node identities')
+    }
+    seenNodes.add(entry.idText)
+    const collisionKey = catalogNameCollisionKey(entry.name)
+    if (seenCollisionKeys.has(collisionKey)) {
+      throw new CborError('Preloaded synthetic-root page contains colliding sibling names')
+    }
+    seenCollisionKeys.add(collisionKey)
   }
 }
 

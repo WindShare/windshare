@@ -1,9 +1,10 @@
 import { createCipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, sign } from 'node:crypto'
 import { encode, rfc8949EncodeOptions } from 'cborg'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { MemoryCatalogPageStore, type CatalogPageStore } from '../../src/catalog/page-store'
-import { openShareDescriptor, type ShareDescriptor } from '../../src/catalog/records'
-import { admitPreloadedRootPayload } from '../../src/catalog/root-preload'
+import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
+import { openShareDescriptor } from '../../src/catalog/records'
+import { decodePreloadedRootPage, seedPreloadedRootPage } from '../../src/catalog/root-preload'
+import { CborError } from '../../src/protocol/cbor'
 import type { FrameChannel } from '../../src/contracts/channel'
 import { BrowserSessionFactory } from '../../src/receiver/session-factory'
 import { ReceiverReconnectSupervisor } from '../../src/receiver/supervisor'
@@ -21,7 +22,7 @@ import { CLIENT_HELLO_BYTES, CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD } from '../.
 import * as relayReceiver from '../../src/transport/relay/receiver'
 import type { RelayReceiverConnection } from '../../src/transport/relay/receiver'
 import { decodeDescriptorDelivery, RELAY_ERROR } from '../../src/transport/relay/protocol'
-import { joinBrowserRelays, type RootPreloadAttempt } from '../../src/receiver/browser-join'
+import { joinBrowserRelays } from '../../src/receiver/browser-join'
 import { InitialJoinControl, type InitialJoinState } from '../../src/receiver/initial-join'
 import type { RecoveryObservation } from '../../src/receiver/recovery-observation'
 import { b64ToBytes, loadVectorFile, type VectorCase } from '../vectors'
@@ -155,12 +156,8 @@ async function factoryFixture() {
   return { factory, descriptor, channels, control }
 }
 
-function noopRootPreload(): RootPreloadAttempt<undefined> {
-  return {
-    state: undefined,
-    admit: async () => undefined,
-    close: () => undefined,
-  }
+async function noopRootPreload(): Promise<undefined> {
+  return undefined
 }
 
 async function initialJoinFixture(candidates: Readonly<Record<string, HandshakeChannel>>, allowDial?: Promise<void>) {
@@ -179,7 +176,7 @@ async function initialJoinFixture(candidates: Readonly<Record<string, HandshakeC
     relayBases: Object.keys(candidates),
     capability,
     signal: parent.signal,
-    prepareRootPreload: noopRootPreload,
+    admitRootPreload: noopRootPreload,
     control,
     clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
     onState: state => { states.push(state) },
@@ -285,7 +282,7 @@ describe('production browser handshake recovery', () => {
       relayBases: ['official', 'independent'],
       capability,
       signal: parent.signal,
-      prepareRootPreload: noopRootPreload,
+      admitRootPreload: noopRootPreload,
       control,
       clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
       onState: state => states.push(state),
@@ -352,7 +349,7 @@ describe('production browser handshake recovery', () => {
       relayBases: ['invalid', 'healthy'],
       capability,
       signal: parent.signal,
-      prepareRootPreload: noopRootPreload,
+      admitRootPreload: noopRootPreload,
     }).then(
       value => ({ value }), error => ({ error }),
     )
@@ -452,7 +449,7 @@ describe('production browser handshake recovery', () => {
       relayBases: ['relay-a', 'relay-b'],
       capability,
       signal: new AbortController().signal,
-      prepareRootPreload: noopRootPreload,
+      admitRootPreload: noopRootPreload,
     }).catch((cause: unknown) => cause)
     expect(unprovenDial).toHaveBeenCalledTimes(2)
     expect(unprovenErr).toBeInstanceOf(InitialDescriptorAuthenticationError)
@@ -488,7 +485,7 @@ describe('production browser handshake recovery', () => {
       relayBases: ['relay-a'],
       capability,
       signal: new AbortController().signal,
-      prepareRootPreload: noopRootPreload,
+      admitRootPreload: noopRootPreload,
       clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
     }).then(
       () => undefined,
@@ -530,7 +527,7 @@ describe('initial browser handshake root preload', () => {
     }
   })
 
-  it('isolates per-attempt root preload state and closes losing attempts when racing relays', async () => {
+  it('isolates pure root preload decoding across racing relays without allocating stores per attempt', async () => {
     const { capability, descriptorObject, descriptor } = await shareFixture()
     const validPreload = b64ToBytes(preloadVector.rootPreloadPlaintextB64)
     const collidingPreload = Uint8Array.from(encode(new Map<number, unknown>([
@@ -549,8 +546,8 @@ describe('initial browser handshake root preload', () => {
     ]), rfc8949EncodeOptions))
 
     // Three relays race concurrently: one returns a colliding-name preload while two healthy
-    // relays deliver valid preloads. Each attempt must receive isolated state, and both the
-    // failing peer and the losing healthy relay must be closed without affecting the winner.
+    // relays deliver valid preloads. Hostile relays fail closed during handshake and only the
+    // winning relay's decoded page is returned for post-join catalog store seeding.
     const hostile = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, collidingPreload))
     const healthyA = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, validPreload))
     const healthyB = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, validPreload))
@@ -570,75 +567,64 @@ describe('initial browser handshake root preload', () => {
       }
     })
 
-    const attempts: Array<{ readonly store: CatalogPageStore; closed: boolean }> = []
     const joined = await joinBrowserRelays({
       relayBases: Object.keys(channels),
       capability,
       signal: new AbortController().signal,
-      prepareRootPreload: (authenticatedDescriptor: ShareDescriptor) => {
-        const store = new MemoryCatalogPageStore()
-        const record = { store, closed: false }
-        attempts.push(record)
-        return {
-          state: store,
-          admit: async (payload, signal) => {
-            await admitPreloadedRootPayload(store, authenticatedDescriptor, payload, signal)
-          },
-          close: () => {
-            record.closed = true
-            store.close()
-          },
-        }
-      },
+      admitRootPreload: decodePreloadedRootPage,
     })
+    const store = new MemoryCatalogPageStore()
     try {
       expect(joined.relayBase).not.toBe('https://hostile.example')
-      const committed = await joined.rootPreloadState.loadDirectory(descriptor.syntheticRootId)
-      expect(committed?.entryCount).toBe(2)
-      const page0 = await joined.rootPreloadState.loadPage(committed!, 0)
+      expect(joined.preloadedRoot).toBeDefined()
+      const committed = await seedPreloadedRootPage(store, joined.descriptor, joined.preloadedRoot!)
+      expect(committed.entryCount).toBe(2)
+      const page0 = await store.loadPage(committed, 0)
       expect(page0?.entries.map(entry => entry.name)).toEqual(['photos', 'readme.txt'])
-
-      const winnerAttempt = attempts.find(attempt => attempt.store === joined.rootPreloadState)
-      expect(winnerAttempt?.closed).toBe(false)
-      await vi.waitFor(() => {
-        const losers = attempts.filter(attempt => attempt.store !== joined.rootPreloadState)
-        expect(losers.length).toBeGreaterThanOrEqual(1)
-        expect(losers.every(attempt => attempt.closed)).toBe(true)
-      })
     } finally {
-      joined.rootPreloadState.close()
+      store.close()
       await joined.session.close()
       await joined.relay.close()
     }
   })
 
-  it('closes the relay and preserves the primary failure when root preload cleanup throws', async () => {
-    const { capability, descriptorObject } = await shareFixture()
-    const channel = new HandshakeChannel('signature')
-    vi.spyOn(relayReceiver, 'dialRelayReceiver').mockResolvedValue({
-      endpoint: {} as RelayReceiverConnection['endpoint'],
-      relaySessionId: new Uint8Array(8),
-      descriptorObject,
-      channel,
-      close: () => channel.close(),
+  it('fails closed immediately without retrying when every relay delivers a hostile root preload', async () => {
+    const { capability, descriptorObject, descriptor } = await shareFixture()
+    const collidingPreload = Uint8Array.from(encode(new Map<number, unknown>([
+      [0, 1],
+      [1, descriptor.shareInstance],
+      [2, descriptor.syntheticRoot],
+      [3, new Uint8Array(16).fill(0x88)],
+      [4, 0],
+      [5, 1],
+      [6, new Uint8Array(32)],
+      [7, [
+        [2, new Uint8Array(16).fill(0x66), 'Readme.txt', 10, 1700000100, 0, 1],
+        [2, new Uint8Array(16).fill(0x77), 'readme.txt', 10, 1700000100, 0, 1],
+      ]],
+      [8, 0],
+    ]), rfc8949EncodeOptions))
+    const dial = vi.spyOn(relayReceiver, 'dialRelayReceiver').mockImplementation(async () => {
+      const channel = new HandshakeChannel('valid', ch =>
+        sealServerHelloWithPreload(ch, descriptor.shareInstance, collidingPreload))
+      return {
+        endpoint: {} as RelayReceiverConnection['endpoint'],
+        relaySessionId: new Uint8Array(8),
+        descriptorObject,
+        channel,
+        close: () => channel.close(),
+      }
     })
 
-    const closeAttempt = vi.fn(() => {
-      throw new Error('preload cleanup exploded')
-    })
     const error: unknown = await joinBrowserRelays({
       relayBases: ['https://relay.example'],
       capability,
       signal: new AbortController().signal,
-      prepareRootPreload: () => ({
-        state: undefined,
-        admit: async () => undefined,
-        close: closeAttempt,
-      }),
+      admitRootPreload: decodePreloadedRootPage,
     }).catch((cause: unknown) => cause)
 
-    expect(closeAttempt).toHaveBeenCalledOnce()
-    expect(channel.state).toBe('closed')
-    expect(error).toMatchObject({ cause: { name: 'TranscriptError' } })
+    expect(dial).toHaveBeenCalledOnce()
+    expect(isTerminalRecoveryFailure(error)).toBe(true)
+    expect((error as { cause?: unknown }).cause).toBeInstanceOf(CborError)
   })
 })
