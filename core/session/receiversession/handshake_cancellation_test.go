@@ -291,8 +291,7 @@ func TestReceiverHandshakePostReceiveCancellationAbortsBeforeRuntimeAssembly(t *
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Connect err = %v, want %v", err, context.Canceled)
 		}
-		var boundary *transferfault.BoundaryError
-		if errors.As(err, &boundary) {
+		if _, ok := errors.AsType[*transferfault.BoundaryError](err); ok {
 			t.Fatalf("Connect cancellation unexpectedly wrapped in BoundaryError: %v", err)
 		}
 		if verifyCalls.Load() != 0 {
@@ -358,8 +357,7 @@ func TestReceiverHandshakePostReceiveCancellationAbortsBeforeRuntimeAssembly(t *
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Connect err = %v, want %v", err, context.Canceled)
 		}
-		var boundary *transferfault.BoundaryError
-		if errors.As(err, &boundary) {
+		if _, ok := errors.AsType[*transferfault.BoundaryError](err); ok {
 			t.Fatalf("Connect cancellation unexpectedly wrapped in BoundaryError: %v", err)
 		}
 		if runtimeAssembled.Load() {

@@ -166,26 +166,13 @@ func (recovery *ReceiverRecovery) Replace(ctx context.Context, config ReceiverCo
 }
 
 func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfig, spec receiverOpenSpec) (*Receiver, error) {
-	if ctx == nil {
-		return nil, errors.New("receiver recovery requires caller lifetime")
-	}
-	if err := ctx.Err(); err != nil {
+	config, err := recovery.prepareOpenConfig(ctx, config, spec)
+	if err != nil {
 		return nil, err
-	}
-	if err := validateReceiverCandidates(config); err != nil {
-		return nil, err
-	}
-	if !config.Receiver.RootPreloadPolicy.Valid() {
-		return nil, session.ErrRuntimeConfig
-	}
-	if spec.omitRootPreload {
-		config.Receiver.RootPreloadPolicy = receiversession.RootPreloadOmit
 	}
 	started := recovery.options.Clock.Now()
 	waitCtx, cancel := recovery.joinWaitContext(ctx, spec.window)
 	defer cancel()
-	config.recovery = recovery
-	config.Clock = recovery.options.Clock
 	var last error
 	for attempt := uint32(0); ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -199,34 +186,80 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 			return set, nil
 		}
 		last = err
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if terminalErr := terminalAttemptError(ctx, waitCtx, spec.expiry, err); terminalErr != nil {
+			return nil, terminalErr
 		}
-		if isShareWideJoinTerminal(err) {
+		if err := recovery.waitForRetryWave(ctx, waitCtx, started, attempt, config.Receiver.Capability.Relays, spec, last); err != nil {
 			return nil, err
-		}
-		if _, joined := errors.AsType[*ReceiverJoinFailure](err); !joined {
-			if waitCtx.Err() != nil {
-				return nil, errors.Join(spec.expiry, err)
-			}
-			return nil, err
-		}
-		eligible, err := recovery.endpoints(config.Receiver.Capability.Relays)
-		if err != nil {
-			return nil, err
-		}
-		delay, phase := recovery.localRetryDelay(started, attempt, last)
-		delay = recovery.scheduleWave(eligible, phase, delay, last)
-		if spec.window > 0 {
-			delay = min(delay, max(0, started.Add(spec.window).Sub(recovery.options.Clock.Now())))
-		}
-		if err = recovery.options.Clock.Wait(waitCtx, delay); err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, errors.Join(spec.expiry, last)
 		}
 	}
+}
+
+func (recovery *ReceiverRecovery) prepareOpenConfig(
+	ctx context.Context,
+	config ReceiverConfig,
+	spec receiverOpenSpec,
+) (ReceiverConfig, error) {
+	if ctx == nil {
+		return ReceiverConfig{}, errors.New("receiver recovery requires caller lifetime")
+	}
+	if err := ctx.Err(); err != nil {
+		return ReceiverConfig{}, err
+	}
+	if err := validateReceiverCandidates(config); err != nil {
+		return ReceiverConfig{}, err
+	}
+	if !config.Receiver.RootPreloadPolicy.Valid() {
+		return ReceiverConfig{}, session.ErrRuntimeConfig
+	}
+	if spec.omitRootPreload {
+		config.Receiver.RootPreloadPolicy = receiversession.RootPreloadOmit
+	}
+	config.recovery = recovery
+	config.Clock = recovery.options.Clock
+	return config, nil
+}
+
+func terminalAttemptError(ctx, waitCtx context.Context, expiry, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if isShareWideJoinTerminal(err) {
+		return err
+	}
+	if _, joined := errors.AsType[*ReceiverJoinFailure](err); !joined {
+		if waitCtx.Err() != nil {
+			return errors.Join(expiry, err)
+		}
+		return err
+	}
+	return nil
+}
+
+func (recovery *ReceiverRecovery) waitForRetryWave(
+	ctx, waitCtx context.Context,
+	started time.Time,
+	attempt uint32,
+	endpoints []string,
+	spec receiverOpenSpec,
+	last error,
+) error {
+	eligible, err := recovery.endpoints(endpoints)
+	if err != nil {
+		return err
+	}
+	delay, phase := recovery.localRetryDelay(started, attempt, last)
+	delay = recovery.scheduleWave(eligible, phase, delay, last)
+	if spec.window > 0 {
+		delay = min(delay, max(0, started.Add(spec.window).Sub(recovery.options.Clock.Now())))
+	}
+	if err = recovery.options.Clock.Wait(waitCtx, delay); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.Join(spec.expiry, last)
+	}
+	return nil
 }
 
 func isShareWideJoinTerminal(err error) bool {

@@ -224,11 +224,11 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 			if err != nil {
 				t.Fatal(err)
 			}
-			ref, err := catalog.NewSourceReference([]byte(fmt.Sprintf("ref-%d", i)))
+			ref, err := catalog.NewSourceReference(fmt.Appendf(nil, "ref-%d", i))
 			if err != nil {
 				t.Fatal(err)
 			}
-			srcID, err := catalog.NewSourceIdentity([]byte(fmt.Sprintf("src-%d", i)))
+			srcID, err := catalog.NewSourceIdentity(fmt.Appendf(nil, "src-%d", i))
 			if err != nil {
 				t.Fatal(err)
 			}

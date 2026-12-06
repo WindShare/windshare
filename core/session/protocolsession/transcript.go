@@ -478,14 +478,15 @@ func (h ServerHello) SignedHeader() []byte             { return append([]byte(ni
 func (h ServerHello) Body() []byte                     { return append([]byte(nil), h.encoded[:ServerHelloBodySize]...) }
 func (h ServerHello) SenderNonce() []byte              { return append([]byte(nil), h.senderNonce[:]...) }
 func (h ServerHello) SenderPublicKey() *ecdh.PublicKey { return h.senderPublic }
+
 // ProtocolSessionID returns the authenticated session identity bound to the
 // verified ClientHello and signed ServerHello header, so callers can correlate
 // post-signature failures even when session key derivation fails closed.
 func (h ServerHello) ProtocolSessionID() ProtocolSessionID { return h.protocolSessionID }
 func (h ServerHello) InitialLaneID() uint32                { return h.initialLaneID }
 func (h ServerHello) InitialLaneEpoch() uint32             { return 0 }
-func (h ServerHello) HasRootPreload() bool             { return len(h.rootPreloadCiphertext) > 0 }
-func (h ServerHello) RootPreloadCiphertextLen() uint32 { return uint32(len(h.rootPreloadCiphertext)) }
+func (h ServerHello) HasRootPreload() bool                 { return len(h.rootPreloadCiphertext) > 0 }
+func (h ServerHello) RootPreloadCiphertextLen() uint32     { return uint32(len(h.rootPreloadCiphertext)) }
 func (h ServerHello) RootPreloadCiphertext() []byte {
 	if len(h.rootPreloadCiphertext) == 0 {
 		return nil
