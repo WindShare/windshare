@@ -202,8 +202,8 @@ describe('selection shape probing generation consistency', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      // Retain at most one decoded page so scrolling to page 2 evicts pages 0 and 1.
-      browseCacheLimits: { maxBytes: 4_500 },
+      // Retain at most one decoded page (~1.7 KiB each) so scrolling to page 2 evicts pages 0 and 1.
+      browseCacheLimits: { maxBytes: 2_200 },
       operations: {
         fetchPage: async (request) => {
           networkFetches += 1

@@ -170,6 +170,12 @@ export class CatalogClientRuntime {
     return this.browseCache.cachedPages(directoryIdText)
   }
 
+  /** Refreshes browse LRU recency for an already-cached uncommitted page. */
+  touchCachedPage(directoryIdText: string, pageIndex: number): void {
+    if (this.#closed || this.store.loadDirectory(directoryIdText) !== undefined) return
+    this.browseCache.touchPage(directoryIdText, pageIndex)
+  }
+
   /**
    * Synchronously reads a cached page (committed store first, then browse LRU
    * with recency touch) or throws RangeError when pageIndex exceeds known bounds.
@@ -252,14 +258,35 @@ export class CatalogClientRuntime {
     page: CatalogPage,
     validator: DirectoryPageChainValidator,
   ): void {
-    if (this.#closed || !shouldPublish()) return
+    if (!this.#prepareBrowseCachePublish(directoryIdText, shouldPublish)) return
+    this.browseCache.recordPage(page, validator)
+  }
+
+  /**
+   * Selectively retains one verified page (for example, a matched ancestor page
+   * found during a background scan) without updating parked browse cursors.
+   */
+  retainVerifiedBrowsePage(
+    directoryIdText: string,
+    shouldPublish: () => boolean,
+    page: CatalogPage,
+  ): void {
+    if (!this.#prepareBrowseCachePublish(directoryIdText, shouldPublish)) return
+    this.browseCache.retainPage(page)
+  }
+
+  #prepareBrowseCachePublish(
+    directoryIdText: string,
+    shouldPublish: () => boolean,
+  ): boolean {
+    if (this.#closed || !shouldPublish()) return false
     // Committed storage already owns every page for this directory; never
     // re-populate duplicate entries into the browse LRU.
-    if (this.store.loadDirectory(directoryIdText) !== undefined) return
+    if (this.store.loadDirectory(directoryIdText) !== undefined) return false
     if (this.store.loadFailure(directoryIdText) !== undefined) {
       this.store.clearFailure(directoryIdText)
     }
-    this.browseCache.recordPage(page, validator)
+    return true
   }
 
   commitDirectory(staging: CatalogDirectoryStaging, committed: CommittedDirectory): void {

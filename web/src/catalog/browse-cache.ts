@@ -1,9 +1,33 @@
-import { catalogPageMetadataCharge } from './page-store'
 import type { DirectoryPageChainValidator } from './page-validator'
-import type { CatalogPage } from './records'
+import {
+  CATALOG_PAGE_ENTRIES,
+  MAX_CATALOG_PAYLOAD_BYTES,
+  type CatalogPage,
+} from './records'
 
-export const DEFAULT_BROWSE_CACHE_MAX_BYTES = 8 * 1024 * 1024
+export const DEFAULT_BROWSE_CACHE_MAX_BYTES = 16 * 1024 * 1024
 export const DEFAULT_BROWSE_CACHE_MAX_CURSORS = 4
+
+// Estimates decoded CatalogPage JS heap usage (page object, fixed identity
+// typed arrays, per-entry records/timestamps, and UTF-16 name strings) without
+// CatalogPageStore's cross-page node/name ownership index overhead.
+const BROWSE_PAGE_BASE_BYTES = 1024
+const BROWSE_ENTRY_BASE_BYTES = 320
+const BROWSE_ENCODED_BYTES_MULTIPLIER = 2
+
+export function catalogBrowsePageCharge(page: CatalogPage): number {
+  if (
+    !Number.isSafeInteger(page.encodedBytes) ||
+    page.encodedBytes <= 0 ||
+    page.encodedBytes > MAX_CATALOG_PAYLOAD_BYTES ||
+    page.entries.length > CATALOG_PAGE_ENTRIES
+  ) {
+    throw new RangeError('Catalog browse page has an invalid memory footprint')
+  }
+  return BROWSE_PAGE_BASE_BYTES +
+    page.entries.length * BROWSE_ENTRY_BASE_BYTES +
+    page.encodedBytes * BROWSE_ENCODED_BYTES_MULTIPLIER
+}
 
 export interface CatalogBrowseCacheLimits {
   readonly maxBytes?: number
@@ -77,6 +101,14 @@ export class CatalogBrowseCache {
     return cached.page
   }
 
+  /** Refreshes LRU recency for an already-cached page without modifying storage. */
+  touchPage(directoryIdText: string, pageIndex: number): void {
+    const cached = this.#dirs.get(directoryIdText)?.pages.get(pageIndex)
+    if (cached !== undefined) {
+      this.#touchPage(cached)
+    }
+  }
+
   /** Read-only cache lookup without perturbing LRU recency. */
   peekPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
     return this.#dirs.get(directoryIdText)?.pages.get(pageIndex)?.page
@@ -121,15 +153,25 @@ export class CatalogBrowseCache {
    * Terminal pages drop the parked cursor immediately so idle cursor slots stay free.
    */
   recordPage(page: CatalogPage, validator: DirectoryPageChainValidator): void {
-    const dir = this.#ensureDir(page.directoryIdText)
-    if (dir.generationText !== '' && dir.generationText !== page.generationText) {
-      this.#clearDirPages(dir)
-      this.#clearDirCursor(dir.directoryIdText)
-    }
-    dir.generationText = page.generationText
-    dir.pageCount = page.pageCount
+    const dir = this.#prepareDirForPage(page)
     this.#storePage(dir, page)
     this.#updateCursor(dir, validator)
+    this.#pruneDir(dir)
+  }
+
+  /**
+   * Retains one verified page in the browse LRU without disturbing parked
+   * forward cursors (unless the directory switched generation). An already-cached
+   * same-generation page refreshes recency in O(1) without triggering eviction.
+   */
+  retainPage(page: CatalogPage): void {
+    const dir = this.#prepareDirForPage(page)
+    const existing = dir.pages.get(page.pageIndex)
+    if (existing !== undefined && existing.page.generationText === page.generationText) {
+      this.#touchPage(existing)
+      return
+    }
+    this.#storePage(dir, page)
     this.#pruneDir(dir)
   }
 
@@ -181,8 +223,19 @@ export class CatalogBrowseCache {
     return dir
   }
 
+  #prepareDirForPage(page: CatalogPage): BrowseDirectoryEntry {
+    const dir = this.#ensureDir(page.directoryIdText)
+    if (dir.generationText !== '' && dir.generationText !== page.generationText) {
+      this.#clearDirPages(dir)
+      this.#clearDirCursor(dir.directoryIdText)
+    }
+    dir.generationText = page.generationText
+    dir.pageCount = page.pageCount
+    return dir
+  }
+
   #storePage(dir: BrowseDirectoryEntry, page: CatalogPage): void {
-    const pageBytes = catalogPageMetadataCharge(page)
+    const pageBytes = catalogBrowsePageCharge(page)
     if (pageBytes > this.#maxBytes) return
     const existing = dir.pages.get(page.pageIndex)
     if (existing !== undefined) {

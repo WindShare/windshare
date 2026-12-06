@@ -45,7 +45,9 @@ const SHAPE_GUIDED_DIRECTORY_LIMIT = CATALOG_PATH_DEPTH + 1
 // cross-generation splicing without looping indefinitely on oscillating senders.
 const SHAPE_GENERATION_CHANGE_RETRIES = 1
 
-type ShapeProbeCatalog = Pick<CatalogClient, 'browsePage'> & Partial<Pick<CatalogClient, 'peekCachedPages'>>
+type ShapeProbeCatalog =
+  Pick<CatalogClient, 'browsePage'> &
+  Partial<Pick<CatalogClient, 'peekCachedPages' | 'scanDirectory' | 'touchCachedPage'>>
 
 interface DirectoryScanProgress {
   readonly scannedPages: Set<number>
@@ -268,20 +270,29 @@ async function loadProbePage(
   try {
     return await ctx.catalog.browsePage(frame.id, pageIndex, { signal: ctx.signal })
   } catch (error) {
-    if (ctx.signal.aborted || isRelayAccessDenied(error)) throw error
-    // Tolerate per-directory failures while probing so one unreadable subtree
-    // cannot block healthy selected siblings; TransferJob reports the failure.
-    ctx.state.firstDirectoryError ??= error
-    if (pageIndex > 0) {
-      ctx.state.complete = false
-      if (frame.selected) {
-        ctx.state.unprobedRoot = mergePathPrefix(ctx.state.unprobedRoot, frame.path)
-      }
-    }
-    if (!frame.selected) {
-      ctx.state.failedUnselectedRoot = mergePathPrefix(ctx.state.failedUnselectedRoot, frame.path)
-    }
+    recordProbeDirectoryError(ctx, frame, pageIndex > 0, error)
     return undefined
+  }
+}
+
+function recordProbeDirectoryError(
+  ctx: ProbeContext,
+  frame: ProbeFrame,
+  afterFirstPage: boolean,
+  error: unknown,
+): void {
+  if (ctx.signal.aborted || isRelayAccessDenied(error)) throw error
+  // Tolerate per-directory failures while probing so one unreadable subtree
+  // cannot block healthy selected siblings; TransferJob reports the failure.
+  ctx.state.firstDirectoryError ??= error
+  if (afterFirstPage) {
+    ctx.state.complete = false
+    if (frame.selected) {
+      ctx.state.unprobedRoot = mergePathPrefix(ctx.state.unprobedRoot, frame.path)
+    }
+  }
+  if (!frame.selected) {
+    ctx.state.failedUnselectedRoot = mergePathPrefix(ctx.state.failedUnselectedRoot, frame.path)
   }
 }
 
@@ -293,14 +304,85 @@ async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: b
       : undefined
   )
   const scannedPages = initialScan?.scannedPages ?? new Set<number>()
-  let activeGeneration = initialScan?.generationText
-  let pageCount = initialScan?.pageCount ?? 1
+  const activeGeneration = initialScan?.generationText
+  const pageCount = initialScan?.pageCount ?? 1
   if (
     initialScan !== undefined &&
     shouldStopAfterScan(ctx, dir, guided, scannedPages, pageCount, activeGeneration, queuedGuidedChildren)
   ) {
     return
   }
+  if (ctx.catalog.scanDirectory !== undefined) {
+    await scanUncachedDirectoryPages(ctx, dir, guided, scannedPages, activeGeneration, queuedGuidedChildren)
+    return
+  }
+  await browseUncachedDirectoryPages(ctx, dir, guided, scannedPages, activeGeneration, pageCount, queuedGuidedChildren)
+}
+
+async function scanUncachedDirectoryPages(
+  ctx: ProbeContext,
+  dir: ProbeFrame,
+  guided: boolean,
+  scannedPages: Set<number>,
+  initialGeneration: string | undefined,
+  queuedGuidedChildren: Set<string>,
+): Promise<void> {
+  let activeGeneration = initialGeneration
+  let generationChanged = false
+  let pagesSeen = 0
+  try {
+    await ctx.catalog.scanDirectory!(
+      dir.id,
+      page => {
+        pagesSeen += 1
+        if (activeGeneration !== undefined && page.generationText !== activeGeneration) {
+          generationChanged = true
+          // Retain the fresher page 0 so the generation-change retry reuses it
+          // in 0 RTT and clears stale cached pages from the superseded generation.
+          return page.pageIndex === 0 ? 'retain-and-stop' : 'stop'
+        }
+        activeGeneration = page.generationText
+        if (scannedPages.has(page.pageIndex)) return 'continue'
+        scannedPages.add(page.pageIndex)
+        const matched = recordProbedPageEntries(ctx, dir, page, queuedGuidedChildren)
+        const stop = shouldStopAfterScan(
+          ctx,
+          dir,
+          guided,
+          scannedPages,
+          page.pageCount,
+          activeGeneration,
+          queuedGuidedChildren,
+        )
+        if (matched) return stop ? 'retain-and-stop' : 'retain-and-continue'
+        return stop ? 'stop' : 'continue'
+      },
+      {
+        signal: ctx.signal,
+        useCachedPages: ctx.useCachedPages,
+        ...(dir.firstPage === undefined ? {} : { firstPage: dir.firstPage }),
+      },
+    )
+  } catch (error) {
+    recordProbeDirectoryError(ctx, dir, pagesSeen > 0, error)
+    return
+  }
+  if (generationChanged) {
+    throw new ProbeGenerationChangedError()
+  }
+}
+
+async function browseUncachedDirectoryPages(
+  ctx: ProbeContext,
+  dir: ProbeFrame,
+  guided: boolean,
+  scannedPages: Set<number>,
+  initialGeneration: string | undefined,
+  initialPageCount: number,
+  queuedGuidedChildren: Set<string>,
+): Promise<void> {
+  let activeGeneration = initialGeneration
+  let pageCount = initialPageCount
   for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
     ctx.signal.throwIfAborted()
     if (scannedPages.has(pageIndex)) continue
@@ -382,10 +464,14 @@ function recordProbedPageEntries(
   dir: ProbeFrame,
   page: CatalogPage,
   queuedGuidedChildren: Set<string>,
-): void {
+): boolean {
+  let matched = false
   for (const entry of page.entries) {
-    recordProbedEntry(ctx, dir, entry, queuedGuidedChildren)
+    if (recordProbedEntry(ctx, dir, entry, queuedGuidedChildren)) {
+      matched = true
+    }
   }
+  return matched
 }
 
 function probeCachedDirectoryPages(
@@ -405,7 +491,9 @@ function probeCachedDirectoryPages(
     if (scannedPages.has(page.pageIndex)) continue
     pageCount = page.pageCount
     scannedPages.add(page.pageIndex)
-    recordProbedPageEntries(ctx, dir, page, queuedGuidedChildren)
+    if (recordProbedPageEntries(ctx, dir, page, queuedGuidedChildren)) {
+      ctx.catalog.touchCachedPage?.(dir.id, page.pageIndex)
+    }
     if (
       !ctx.tracker.hasRemainingTargets ||
       (guided && ctx.tracker.canDeferDirectoryScan(dir.ancestry, queuedGuidedChildren))
@@ -444,19 +532,19 @@ function recordProbedEntry(
   dir: ProbeFrame,
   entry: CatalogEntry,
   queuedGuidedChildren: Set<string>,
-): void {
+): boolean {
   ctx.tracker.observe(entry)
   const entryPath = snapshotCatalogPath([...dir.path, entry.name])
   const selected = ctx.selection.selected(entry, dir.ancestry)
   if (entry.kind === 'file') {
-    if (!selected) return
+    if (!selected) return false
     ctx.state.selectedFiles += 1
     ctx.state.knownBytes += entry.expectedSize
     extendCommonRoot(ctx.state, dir.path)
     ctx.state.singleFile = ctx.state.selectedFiles === 1 && ctx.state.selectedDirectories === 0
       ? { file: entry, sourcePath: entryPath }
       : undefined
-    return
+    return true
   }
   if (selected) {
     ctx.state.selectedDirectories += 1
@@ -464,15 +552,15 @@ function recordProbedEntry(
     ctx.state.complete = false
     extendCommonRoot(ctx.state, entryPath)
   }
-  if (ctx.visited.has(entry.idText) || dir.ancestry.includes(entry.idText)) return
+  if (ctx.visited.has(entry.idText) || dir.ancestry.includes(entry.idText)) return selected
   ctx.visited.add(entry.idText)
   const childAncestry = [...dir.ancestry, entry.idText]
   const hinted = ctx.tracker.isHintedDirectory(childAncestry)
   // A selected directory already settles the shape as a tree anchored at or above
   // its own path; only descend into it if a hinted descendant target must be matched
   // to avoid fallback scans across unselected siblings.
-  if (selected && !hinted) return
-  if (!selected && !shouldTraverseDirectory(ctx.selection, ctx.tracker, entry.idText, dir.ancestry, false)) return
+  if (selected && !hinted) return true
+  if (!selected && !shouldTraverseDirectory(ctx.selection, ctx.tracker, entry.idText, dir.ancestry, false)) return false
   if (hinted) queuedGuidedChildren.add(entry.idText)
   ctx.queues.enqueue({
     id: entry.id,
@@ -481,6 +569,7 @@ function recordProbedEntry(
     ancestry: childAncestry,
     selected,
   }, hinted)
+  return selected || hinted
 }
 
 function buildProbeShape(state: ProbeState): SelectionShape {

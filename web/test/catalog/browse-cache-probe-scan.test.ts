@@ -1,0 +1,541 @@
+import { describe, expect, it } from 'vitest'
+
+import {
+  catalogBrowsePageCharge,
+  DEFAULT_BROWSE_CACHE_MAX_BYTES,
+} from '../../src/catalog/browse-cache'
+import { CatalogClient, CatalogClientError } from '../../src/catalog/client'
+import { catalogPageMetadataCharge, MemoryCatalogPageStore } from '../../src/catalog/page-store'
+import {
+  CATALOG_PAGE_ENTRIES,
+  MAX_CATALOG_PAYLOAD_BYTES,
+  type CatalogEntry,
+  type CatalogPage,
+} from '../../src/catalog/records'
+import { SelectionPolicy } from '../../src/catalog/selection'
+import { encodeBase64Url } from '../../src/crypto/bytes'
+import { inspectSelectionShape } from '../../src/transfer/discovery'
+import {
+  createSignedCatalogFixture,
+  signedCatalogIdentity,
+  type SealedCatalogPage,
+  type SignedCatalogFixture,
+} from './signed-catalog-fixture'
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((ok, fail) => {
+    resolve = ok
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
+
+function makeSyntheticEntry(seed: number, name: string): CatalogEntry {
+  const id = new Uint8Array(16)
+  id[0] = (seed & 0xff) || 1
+  id[1] = (seed >> 8) & 0xff
+  id[15] = 1
+  return {
+    kind: 'file',
+    id,
+    idText: encodeBase64Url(id),
+    name,
+    expectedSize: 1024n,
+  }
+}
+
+function makeSyntheticPage(entryCount: number, encodedBytes: number): CatalogPage {
+  const shareInstance = signedCatalogIdentity(1)
+  const directoryId = signedCatalogIdentity(2)
+  const generation = signedCatalogIdentity(3)
+  return {
+    shareInstance,
+    directoryId,
+    directoryIdText: encodeBase64Url(directoryId),
+    generation,
+    generationText: encodeBase64Url(generation),
+    pageIndex: 0,
+    pageCount: 1,
+    terminal: true,
+    previousCommitment: new Uint8Array(32),
+    entries: Array.from({ length: entryCount }, (_, index) => makeSyntheticEntry(index + 1, `photo-${index}.jpg`)),
+    omittedCount: 0n,
+    objectCommitment: new Uint8Array(32),
+    encodedBytes,
+  }
+}
+
+async function sealFileSeries(
+  fixture: SignedCatalogFixture,
+  directoryId: Uint8Array<ArrayBuffer>,
+  generation: Uint8Array<ArrayBuffer>,
+  pageCount: number,
+  options: {
+    readonly prefix: string
+    readonly seedBase: number
+    readonly injectOnPage?: {
+      readonly pageIndex: number
+      readonly entry: { readonly kind: 'directory'; readonly id: Uint8Array<ArrayBuffer>; readonly name: string }
+    }
+  },
+): Promise<readonly SealedCatalogPage[]> {
+  const pages: SealedCatalogPage[] = []
+  let previousCommitment: Uint8Array<ArrayBuffer> = new Uint8Array(32)
+  for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
+    const fileId = new Uint8Array(16)
+    fileId[0] = ((options.seedBase + pageIndex) & 0xff) || 1
+    fileId[1] = (options.seedBase >> 8) & 0xff
+    fileId[2] = pageIndex & 0xff
+    fileId[15] = 1
+    const entries: Array<
+      | { readonly kind: 'file'; readonly id: Uint8Array<ArrayBuffer>; readonly name: string; readonly expectedSize: bigint }
+      | { readonly kind: 'directory'; readonly id: Uint8Array<ArrayBuffer>; readonly name: string }
+    > = [{
+      kind: 'file',
+      id: fileId,
+      name: `${options.prefix}-${String(pageIndex).padStart(3, '0')}.bin`,
+      expectedSize: BigInt((pageIndex + 1) * 10),
+    }]
+    if (options.injectOnPage?.pageIndex === pageIndex) {
+      entries.push(options.injectOnPage.entry)
+    }
+    const sealed = await fixture.sealPage({
+      directoryId,
+      generation,
+      pageIndex,
+      pageCount,
+      previousCommitment,
+      entries,
+    })
+    pages.push(sealed)
+    previousCommitment = sealed.commitment
+  }
+  return pages
+}
+
+describe('browse cache memory accounting and capacity', () => {
+  it('charges decoded browse pages without CatalogPageStore ownership index overhead and supports 100+ full pages', () => {
+    expect(DEFAULT_BROWSE_CACHE_MAX_BYTES).toBe(16 * 1024 * 1024)
+
+    const typicalFullPage = makeSyntheticPage(CATALOG_PAGE_ENTRIES, 14 * 1024)
+    const browseTypical = catalogBrowsePageCharge(typicalFullPage)
+    const storeTypical = catalogPageMetadataCharge(typicalFullPage)
+    expect(browseTypical).toBeLessThan(storeTypical)
+    expect(Math.floor(DEFAULT_BROWSE_CACHE_MAX_BYTES / browseTypical)).toBeGreaterThanOrEqual(140)
+
+    const maxPayloadFullPage = makeSyntheticPage(CATALOG_PAGE_ENTRIES, MAX_CATALOG_PAYLOAD_BYTES)
+    const browseMax = catalogBrowsePageCharge(maxPayloadFullPage)
+    const storeMax = catalogPageMetadataCharge(maxPayloadFullPage)
+    expect(browseMax).toBeLessThan(storeMax)
+    expect(Math.floor(DEFAULT_BROWSE_CACHE_MAX_BYTES / browseMax)).toBeGreaterThanOrEqual(80)
+
+    expect(() => catalogBrowsePageCharge(makeSyntheticPage(1, 0))).toThrow(RangeError)
+    expect(() => catalogBrowsePageCharge(makeSyntheticPage(1, MAX_CATALOG_PAYLOAD_BYTES + 1))).toThrow(RangeError)
+  })
+
+  it('retains 120 small directories in 0 RTT under default browse cache limits', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirIds: Uint8Array<ArrayBuffer>[] = []
+    const dirPages = new Map<string, SealedCatalogPage>()
+    for (let index = 0; index < 120; index += 1) {
+      const id = new Uint8Array(16)
+      id[0] = (index % 250) + 1
+      id[1] = Math.floor(index / 250) + 1
+      id[15] = 0x22
+      const gen = new Uint8Array(16)
+      gen[0] = (index % 250) + 1
+      gen[1] = 0x44
+      gen[15] = 1
+      const entryId = new Uint8Array(16)
+      entryId[0] = (index % 250) + 1
+      entryId[1] = 0x66
+      entryId[15] = 1
+      const sealed = await fixture.sealPage({
+        directoryId: id,
+        generation: gen,
+        pageIndex: 0,
+        pageCount: 1,
+        previousCommitment: new Uint8Array(32),
+        entries: [{ kind: 'file', id: entryId, name: `item-${index}.txt`, expectedSize: 32n }],
+      })
+      dirIds.push(id)
+      dirPages.set(encodeBase64Url(id), sealed)
+    }
+
+    let fetchCount = 0
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          fetchCount += 1
+          return dirPages.get(encodeBase64Url(request.directoryId))!.object
+        },
+      },
+    })
+
+    try {
+      for (const id of dirIds) {
+        await client.browsePage(id, 0)
+      }
+      expect(fetchCount).toBe(120)
+
+      // Revisiting every small directory stays strictly 0 RTT (previously evicted after 64 dirs).
+      fetchCount = 0
+      for (const id of dirIds) {
+        const page = await client.browsePage(id, 0)
+        expect(page.pageIndex).toBe(0)
+      }
+      expect(fetchCount).toBe(0)
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+})
+
+describe('non-polluting pipelined selection shape scanning', () => {
+  it('re-scans an evicted wide ancestor without evicting the active subfolder, caches only the matched ancestor page, and keeps follow-up toggles 0 RTT', async () => {
+    const fixture = createSignedCatalogFixture()
+    const rootId = fixture.descriptor.syntheticRoot
+    const homeId = signedCatalogIdentity(0x11)
+    const subId = signedCatalogIdentity(0x12)
+    const distractorAId = signedCatalogIdentity(0x13)
+    const distractorBId = signedCatalogIdentity(0x14)
+    const distractorCId = signedCatalogIdentity(0x15)
+    const photoAId = signedCatalogIdentity(0x16)
+    const photoBId = signedCatalogIdentity(0x17)
+
+    const rootPage = await fixture.sealPage({
+      directoryId: rootId,
+      generation: signedCatalogIdentity(0x21),
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: new Uint8Array(32),
+      entries: [{ kind: 'directory', id: homeId, name: 'Home' }],
+    })
+    const homePages = await sealFileSeries(fixture, homeId, signedCatalogIdentity(0x22), 14, {
+      prefix: 'home',
+      seedBase: 0x300,
+      injectOnPage: { pageIndex: 12, entry: { kind: 'directory', id: subId, name: 'home-012_SubFolder' } },
+    })
+    const subPages = await Promise.all([
+      fixture.sealPage({
+        directoryId: subId,
+        generation: signedCatalogIdentity(0x23),
+        pageIndex: 0,
+        pageCount: 2,
+        previousCommitment: new Uint8Array(32),
+        entries: [{ kind: 'file', id: photoAId, name: 'photo-a.jpg', expectedSize: 120n }],
+      }),
+    ])
+    const subPage1 = await fixture.sealPage({
+      directoryId: subId,
+      generation: signedCatalogIdentity(0x23),
+      pageIndex: 1,
+      pageCount: 2,
+      previousCommitment: subPages[0]!.commitment,
+      entries: [{ kind: 'file', id: photoBId, name: 'photo-b.jpg', expectedSize: 280n }],
+    })
+    const allSubPages = [subPages[0]!, subPage1]
+    const distractorA = await sealFileSeries(fixture, distractorAId, signedCatalogIdentity(0x24), 1, { prefix: 'da', seedBase: 0x400 })
+    const distractorB = await sealFileSeries(fixture, distractorBId, signedCatalogIdentity(0x25), 1, { prefix: 'db', seedBase: 0x410 })
+    const distractorC = await sealFileSeries(fixture, distractorCId, signedCatalogIdentity(0x26), 1, { prefix: 'dc', seedBase: 0x420 })
+
+    const rootIdText = encodeBase64Url(rootId)
+    const homeIdText = encodeBase64Url(homeId)
+    const subIdText = encodeBase64Url(subId)
+    const distractorAText = encodeBase64Url(distractorAId)
+    const distractorBText = encodeBase64Url(distractorBId)
+
+    const fetched: string[] = []
+    let inFlight = 0
+    let maxInFlight = 0
+    // Cache holds ~5 single-entry pages (~1.7 KiB each): enough for root + SubFolder (2 pages) + matched ancestor page,
+    // but far smaller than Home's 14 pages so naive browsePage scanning would wipe SubFolder.
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      browseCacheLimits: { maxBytes: 9_000, maxCursors: 4 },
+      operations: {
+        fetchPage: async (request) => {
+          const dirText = encodeBase64Url(request.directoryId)
+          fetched.push(`${dirText}#${request.pageIndex}`)
+          inFlight += 1
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          await Promise.resolve()
+          try {
+            if (dirText === rootIdText) return rootPage.object
+            if (dirText === homeIdText) return homePages[request.pageIndex]!.object
+            if (dirText === subIdText) return allSubPages[request.pageIndex]!.object
+            if (dirText === distractorAText) return distractorA[0]!.object
+            if (dirText === distractorBText) return distractorB[0]!.object
+            return distractorC[0]!.object
+          } finally {
+            inFlight -= 1
+          }
+        },
+      },
+    })
+
+    try {
+      await client.browsePage(rootId, 0)
+      for (let pageIndex = 0; pageIndex <= 12; pageIndex += 1) {
+        await client.browsePage(homeId, pageIndex)
+      }
+      // Browse distractors and both pages of SubFolder so every Home page is evicted while SubFolder stays hot.
+      await client.browsePage(distractorAId, 0)
+      await client.browsePage(distractorBId, 0)
+      await client.browsePage(distractorCId, 0)
+      const subPage0Loaded = await client.browsePage(subId, 0)
+      const subPage1Loaded = await client.browsePage(subId, 1)
+      expect(client.peekCachedPages(homeId)).toEqual([])
+      expect(client.peekCachedPages(subId).map(page => page.pageIndex)).toEqual([0, 1])
+
+      fetched.length = 0
+      maxInFlight = 0
+      const policy = new SelectionPolicy(false)
+      const subAncestry = [rootIdText, homeIdText, subIdText]
+      policy.set(subPage0Loaded.entries[0]!, subAncestry, true)
+
+      const firstShape = await inspectSelectionShape(
+        fixture.descriptor,
+        client,
+        policy.snapshot(),
+        new AbortController().signal,
+      )
+      expect(firstShape).toEqual({
+        kind: 'single-file',
+        file: subPage0Loaded.entries[0]!,
+        sourcePath: ['Home', 'home-012_SubFolder', 'photo-a.jpg'],
+        exactBytes: 120n,
+      })
+      // Uncached Home pages were pipelined concurrently rather than strictly serial.
+      expect(maxInFlight).toBeGreaterThan(1)
+      // SubFolder stayed hot in browse LRU (never evicted or re-fetched by scanning Home).
+      expect(fetched.some(key => key.startsWith(`${subIdText}#`))).toBe(false)
+      expect(client.peekCachedPages(subId).map(page => page.pageIndex)).toEqual([0, 1])
+      // Only Home's matched ancestor page (12) was retained; non-matching pages 0..11 did not pollute the cache.
+      expect(client.peekCachedPages(homeId).map(page => page.pageIndex)).toEqual([12])
+
+      // Toggling a second checkbox in SubFolder resolves in strictly 0 RTT.
+      fetched.length = 0
+      policy.set(subPage1Loaded.entries[0]!, subAncestry, true)
+      const secondShape = await inspectSelectionShape(
+        fixture.descriptor,
+        client,
+        policy.snapshot(),
+        new AbortController().signal,
+      )
+      expect(secondShape).toEqual({
+        kind: 'tree',
+        suggestedName: 'home-012_SubFolder',
+        rootPath: ['Home', 'home-012_SubFolder'],
+        knownFileCount: 2,
+        knownBytes: 400n,
+        complete: true,
+      })
+      expect(fetched).toEqual([])
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('refreshes LRU recency only on matched cached ancestor pages so cold sibling pages evict first', async () => {
+    const fixture = createSignedCatalogFixture()
+    const rootId = fixture.descriptor.syntheticRoot
+    const homeId = signedCatalogIdentity(0x31)
+    const subId = signedCatalogIdentity(0x32)
+    const extraId = signedCatalogIdentity(0x33)
+    const photoId = signedCatalogIdentity(0x34)
+
+    const rootPage = await fixture.sealPage({
+      directoryId: rootId,
+      generation: signedCatalogIdentity(0x41),
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: new Uint8Array(32),
+      entries: [{ kind: 'directory', id: homeId, name: 'Home' }],
+    })
+    const homePages = await sealFileSeries(fixture, homeId, signedCatalogIdentity(0x42), 3, {
+      prefix: 'home',
+      seedBase: 0x500,
+      injectOnPage: { pageIndex: 0, entry: { kind: 'directory', id: subId, name: 'home-000_sub' } },
+    })
+    const subPage = await fixture.sealPage({
+      directoryId: subId,
+      generation: signedCatalogIdentity(0x43),
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: new Uint8Array(32),
+      entries: [{ kind: 'file', id: photoId, name: 'target.jpg', expectedSize: 55n }],
+    })
+    const extraPage = await sealFileSeries(fixture, extraId, signedCatalogIdentity(0x44), 1, { prefix: 'ex', seedBase: 0x550 })
+
+    const rootIdText = encodeBase64Url(rootId)
+    const homeIdText = encodeBase64Url(homeId)
+    const subIdText = encodeBase64Url(subId)
+    const extraIdText = encodeBase64Url(extraId)
+
+    // Budget holds 5 pages (~1.7 KiB each): root + Home[0,1,2] + Sub fit initially; adding Extra evicts 1 page.
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      browseCacheLimits: { maxBytes: 9_000, maxCursors: 4 },
+      operations: {
+        fetchPage: async (request) => {
+          const dirText = encodeBase64Url(request.directoryId)
+          if (dirText === rootIdText) return rootPage.object
+          if (dirText === homeIdText) return homePages[request.pageIndex]!.object
+          if (dirText === subIdText) return subPage.object
+          expect(dirText).toBe(extraIdText)
+          return extraPage[0]!.object
+        },
+      },
+    })
+
+    try {
+      await client.browsePage(rootId, 0)
+      await client.browsePage(homeId, 0) // Oldest Home page, contains z-Sub.
+      await client.browsePage(homeId, 1) // Newer cold sibling page.
+      await client.browsePage(homeId, 2) // Newest cold sibling page.
+      const subLoaded = await client.browsePage(subId, 0)
+
+      // Probing a selection inside z-Sub hits cached Home page 0 and refreshes its recency
+      // without refreshing cold sibling pages 1 and 2.
+      const policy = new SelectionPolicy(false)
+      policy.set(subLoaded.entries[0]!, [rootIdText, homeIdText, subIdText], true)
+      const shape = await inspectSelectionShape(
+        fixture.descriptor,
+        client,
+        policy.snapshot(),
+        new AbortController().signal,
+      )
+      expect(shape.kind).toBe('single-file')
+
+      // Loading one extra page must evict cold Home page 1 rather than the recently-matched Home page 0.
+      await client.browsePage(extraId, 0)
+      expect(client.peekCachedPage(homeId, 0)?.pageIndex).toBe(0)
+      expect(client.peekCachedPage(homeId, 1)).toBeUndefined()
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('keeps the store open until an in-flight scanDirectory settles on close and prevents stale scan retention after loadDirectory commits', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirA = signedCatalogIdentity(0x51)
+    const dirB = signedCatalogIdentity(0x52)
+    const pagesA = await sealFileSeries(fixture, dirA, signedCatalogIdentity(0x61), 2, { prefix: 'a', seedBase: 0x600 })
+    const pagesB = await sealFileSeries(fixture, dirB, signedCatalogIdentity(0x62), 1, { prefix: 'b', seedBase: 0x620 })
+
+    // Part 1: loadDirectory commit invalidates an in-flight scan so stale retain cannot resurrect dirA or evict dirB.
+    const scanPage0Started = deferred<void>()
+    const releaseScanPage0 = deferred<void>()
+    let page0CallsA = 0
+    const clientA = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      // Single-page budget (~1.7 KiB/page) ensures stale retention of dirA would evict dirB.
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === dirB[0]) return pagesB[0]!.object
+          if (request.pageIndex === 0) {
+            page0CallsA += 1
+            if (page0CallsA === 1) {
+              scanPage0Started.resolve()
+              await releaseScanPage0.promise
+            }
+          }
+          return pagesA[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      const staleScan = clientA.scanDirectory(dirA, () => 'retain-and-stop')
+      await scanPage0Started.promise
+      await clientA.loadDirectory(dirA)
+      await clientA.browsePage(dirB, 0)
+
+      releaseScanPage0.resolve()
+      await staleScan
+
+      // dirB remains cached because dirA's stale scan did not write into the 1-dir browse cache.
+      expect(clientA.peekCachedPage(dirB, 0)?.pageIndex).toBe(0)
+      expect(clientA.peekCachedPages(dirA).map(page => page.pageIndex)).toEqual([0, 1])
+    } finally {
+      clientA.close()
+    }
+
+    // Part 2: client.close() waits for an in-flight scanDirectory before closing store.
+    const closeScanStarted = deferred<void>()
+    const releaseCloseScan = deferred<Uint8Array<ArrayBuffer>>()
+    const baseStore = new MemoryCatalogPageStore()
+    let storeClosed = false
+    const storeClosedGate = deferred<void>()
+    const originalClose = baseStore.close.bind(baseStore)
+    baseStore.close = () => {
+      storeClosed = true
+      originalClose()
+      storeClosedGate.resolve()
+    }
+
+    const clientB = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: baseStore,
+      operations: {
+        fetchPage: async () => {
+          closeScanStarted.resolve()
+          return releaseCloseScan.promise
+        },
+      },
+    })
+
+    const scanPromise = clientB.scanDirectory(dirB, () => 'continue')
+    await closeScanStarted.promise
+    clientB.close()
+    expect(storeClosed).toBe(false)
+
+    releaseCloseScan.resolve(pagesB[0]!.object)
+    await expect(scanPromise).rejects.toMatchObject({ name: 'AbortError' })
+    await storeClosedGate.promise
+    expect(storeClosed).toBe(true)
+
+    // Part 3: protocol violations during scanDirectory fail the protocol cleanly.
+    let failedProtocol = false
+    const badPage = await fixture.sealPage({
+      directoryId: dirB,
+      generation: signedCatalogIdentity(0x63),
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: new Uint8Array(32),
+      entries: [
+        { kind: 'file', id: signedCatalogIdentity(0x71), name: 'b.txt', expectedSize: 1n },
+        { kind: 'file', id: signedCatalogIdentity(0x72), name: 'a.txt', expectedSize: 1n },
+      ],
+    })
+    const clientC = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async () => badPage.object,
+        failProtocol: async () => {
+          failedProtocol = true
+        },
+      },
+    })
+    try {
+      await expect(clientC.scanDirectory(dirB, () => 'continue')).rejects.toBeInstanceOf(CatalogClientError)
+      expect(failedProtocol).toBe(true)
+    } finally {
+      clientC.close()
+      fixture.close()
+    }
+  })
+})

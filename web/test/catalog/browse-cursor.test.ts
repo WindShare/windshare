@@ -238,8 +238,8 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      // Hold at most 1 page so advancing to page 1 evicts page 0.
-      browseCacheLimits: { maxBytes: 4 * 1024, maxCursors: 2 },
+      // Hold at most 1 single-entry page (~1.7 KiB each) so advancing to page 1 evicts page 0.
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
       operations: {
         fetchPage: async (request) => {
           if (request.pageIndex === 2) {
@@ -282,8 +282,8 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      // Hold at most 1 page so browsing dirB evicts dirA's cached page 0.
-      browseCacheLimits: { maxBytes: 4 * 1024, maxCursors: 2 },
+      // Hold at most 1 single-entry page (~1.7 KiB each) so browsing dirB evicts dirA's cached page 0.
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
       operations: {
         fetchPage: async (request) => {
           if (request.directoryId[0] === dirA[0] && request.pageIndex === 1 && evictOnPage1) {
@@ -456,11 +456,11 @@ describe('browse cursor handoff, protocol invariants, and failure lifecycle', ()
     const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x47), 4)
     const fetched: number[] = []
     let failPage2Once = true
-    // Budget holds at most 1 page (~3.2 KiB per 1-entry page) so each advance evicts the prior page.
+    // Budget holds at most 1 page (~1.7 KiB per 1-entry page) so each advance evicts the prior page.
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      browseCacheLimits: { maxBytes: 4 * 1024, maxCursors: 2 },
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
       operations: {
         fetchPage: async (request) => {
           fetched.push(request.pageIndex)
@@ -689,8 +689,8 @@ describe('browse directory invalidation boundary', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      // Single page and cursor slots prove a resurrected dirA entry would evict dirB's page or cursor.
-      browseCacheLimits: { maxBytes: 4 * 1024, maxCursors: 1 },
+      // Single page (~1.7 KiB) and cursor slots prove a resurrected dirA entry would evict dirB's page or cursor.
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 1 },
       operations: {
         fetchPage: async (request) => {
           if (request.directoryId[0] === dirB[0]) {
@@ -968,11 +968,11 @@ describe('global page-level LRU eviction and rewind cursor stability', () => {
     const rootIdText = encodeBase64Url(rootId)
     const homeIdText = encodeBase64Url(homeId)
     const subIdText = encodeBase64Url(subId)
-    // Budget holds ~4 single-entry pages (~3.2 KiB each), forcing eviction while keeping a sliding window.
+    // Budget holds ~4 single-entry pages (~1.7 KiB each), forcing eviction while keeping a sliding window.
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      browseCacheLimits: { maxBytes: 14 * 1024, maxCursors: 4 },
+      browseCacheLimits: { maxBytes: 7 * 1024, maxCursors: 4 },
       operations: {
         fetchPage: async (request) => {
           const dirText = encodeBase64Url(request.directoryId)
@@ -1037,11 +1037,11 @@ describe('global page-level LRU eviction and rewind cursor stability', () => {
     const dirId = signedCatalogIdentity(0x75)
     const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x85), 6)
     const fetched: number[] = []
-    // Budget holds 2 pages (~3.2 KiB each): walking 0 -> 1 -> 2 evicts page 0.
+    // Budget holds 2 pages (~1.7 KiB each): walking 0 -> 1 -> 2 evicts page 0.
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      browseCacheLimits: { maxBytes: 7 * 1024, maxCursors: 2 },
+      browseCacheLimits: { maxBytes: 3_800, maxCursors: 2 },
       operations: {
         fetchPage: async (request) => {
           fetched.push(request.pageIndex)

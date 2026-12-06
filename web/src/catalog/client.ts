@@ -1,6 +1,11 @@
 import type { CatalogBrowseCacheLimits } from './browse-cache'
 import { CatalogBrowseCoordinator } from './browse-cursor'
 import {
+  CatalogDirectoryScanner,
+  type CatalogScanOptions,
+  type CatalogScanPageVisitor,
+} from './directory-scan'
+import {
   awaitWithAbort,
   CatalogClientError,
   CatalogProtocolViolation,
@@ -40,6 +45,11 @@ export {
   type CatalogScanProgress,
   type CatalogScanProgressListener,
 } from './errors'
+export type {
+  CatalogScanAction,
+  CatalogScanOptions,
+  CatalogScanPageVisitor,
+} from './directory-scan'
 export { MAXIMUM_CATALOG_SPOOL_BYTES, MAXIMUM_DIRECTORY_PAGES } from './page-validator'
 export { MAXIMUM_CONCURRENT_DIRECTORY_LOADS } from './runtime'
 
@@ -76,6 +86,7 @@ interface DirectoryLoadCall {
 export class CatalogClient {
   readonly #runtime: CatalogClientRuntime
   readonly #browse: CatalogBrowseCoordinator
+  readonly #scanner: CatalogDirectoryScanner
   /** Joinable, non-aborted active full-directory loads keyed by directoryIdText. */
   readonly #inflight = new Map<string, DirectoryLoadCall>()
   /** All unsettled load promises, including detached aborted calls pending cleanup. */
@@ -91,6 +102,7 @@ export class CatalogClient {
       ...(options.browseCacheLimits === undefined ? {} : { browseCacheLimits: options.browseCacheLimits }),
     })
     this.#browse = new CatalogBrowseCoordinator(this.#runtime)
+    this.#scanner = new CatalogDirectoryScanner(this.#runtime)
   }
 
   async loadDirectory(
@@ -185,6 +197,33 @@ export class CatalogClient {
     return this.#runtime.peekCachedPages(directoryIdText)
   }
 
+  /**
+   * Refreshes browse LRU recency for an already-cached uncommitted page without
+   * I/O or eviction so actively referenced ancestor pages stay hot.
+   */
+  touchCachedPage(directoryId: Uint8Array, pageIndex: number): void {
+    if (this.#runtime.closed) return
+    const directoryIdText = identityText(directoryId, 'directory ID')
+    requireNonNegativePageIndex(pageIndex)
+    this.#runtime.touchCachedPage(directoryIdText, pageIndex)
+  }
+
+  /**
+   * Streams authenticated pages for a directory in ascending pageIndex order
+   * using bounded pipelining without populating the browse LRU with unrelated
+   * scan pages. Callers explicitly opt in per page to retain matched pages.
+   */
+  scanDirectory(
+    directoryId: Uint8Array,
+    onPage: CatalogScanPageVisitor,
+    options: CatalogScanOptions = {},
+  ): Promise<void> {
+    this.#runtime.requireOpen()
+    options.signal?.throwIfAborted()
+    const directoryIdText = identityText(directoryId, 'directory ID')
+    return this.#scanner.scanDirectory(directoryId.slice(), directoryIdText, onPage, options)
+  }
+
   prefetchPage(
     directoryId: Uint8Array,
     pageIndex: number,
@@ -244,6 +283,7 @@ export class CatalogClient {
     const pending: Promise<unknown>[] = [
       ...this.#pendingCleanup,
       ...this.#browse.abortAndCollectPending(reason),
+      ...this.#scanner.abortAndCollectPending(reason),
     ]
     this.#runtime.finishClose(pending)
   }

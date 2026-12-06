@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest'
 
 import {
   CatalogBrowseCache,
+  catalogBrowsePageCharge,
   DEFAULT_BROWSE_CACHE_MAX_BYTES,
   DEFAULT_BROWSE_CACHE_MAX_CURSORS,
 } from '../../src/catalog/browse-cache'
-import { catalogPageMetadataCharge } from '../../src/catalog/page-store'
 import { DirectoryPageChainValidator } from '../../src/catalog/page-validator'
 import type { CatalogEntry, CatalogPage } from '../../src/catalog/records'
 
@@ -94,7 +94,7 @@ describe('CatalogBrowseCache', () => {
     const [p0, p1] = makeChain('parent', 2, { encodedBytes: 256 })
     const [c0] = makeChain('child-a', 1, { encodedBytes: 256 })
     const [c1] = makeChain('child-b', 1, { encodedBytes: 256 })
-    const pageBytes = catalogPageMetadataCharge(p0!.page)
+    const pageBytes = catalogBrowsePageCharge(p0!.page)
 
     const cache = new CatalogBrowseCache({ maxBytes: pageBytes * 3 })
     cache.recordPage(p0!.page, p0!.validator)
@@ -151,7 +151,7 @@ describe('CatalogBrowseCache', () => {
   it('ignores oversized pages without evicting hot pages and resets generation or delete cleanly', () => {
     const [small] = makeChain('small', 1, { encodedBytes: 256 })
     const [large] = makeChain('large', 2, { encodedBytes: 4096 })
-    const smallBytes = catalogPageMetadataCharge(small!.page)
+    const smallBytes = catalogBrowsePageCharge(small!.page)
 
     const cache = new CatalogBrowseCache({ maxBytes: smallBytes, maxCursors: DEFAULT_BROWSE_CACHE_MAX_CURSORS })
     cache.recordPage(small!.page, small!.validator)
