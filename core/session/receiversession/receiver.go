@@ -542,6 +542,11 @@ func (runtime *Runtime) preloadedRootFor(directory catalog.DirectoryID) (catalog
 	return runtime.PreloadedRootPage()
 }
 
+// Catalog exposes the underlying wire-level catalogflow.Client directly.
+// Operations on it bypass session-level caches (preloadedRoot and one-shot
+// prefetch) and issue live LIST_CHILDREN RPCs; production directory reads
+// should use TransferDependencies.OpenDirectoryPagesWithPolicy or
+// PreloadedRootPage instead.
 func (runtime *Runtime) Catalog() *catalogflow.Client { return runtime.catalog }
 
 func (runtime *Runtime) LaneSet() *transferlanes.Set { return runtime.laneSet }

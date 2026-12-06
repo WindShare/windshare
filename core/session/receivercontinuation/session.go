@@ -7,7 +7,6 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -191,26 +190,6 @@ func (s *Session) ResolveOrdinaryOutputShape(ctx context.Context, selection tran
 		return ordinaryoutput.ShapeDecision{}, err
 	}
 	return ordinaryoutput.ResolveShape(ctx, continuationShapeCatalog{session: s}, input, budget)
-}
-
-func (s *Session) AcquireDirectory(ctx context.Context, id catalog.DirectoryID) (catalog.DirectorySnapshot, func(), error) {
-	for {
-		runtime := s.Runtime()
-		dependencies, err := runtime.TransferDependencies()
-		if err != nil {
-			return catalog.DirectorySnapshot{}, nil, err
-		}
-		snapshot, release, err := dependencies.AcquireDirectory(ctx, id)
-		if err == nil || !runtime.AwaitPathRetirement(ctx) {
-			return snapshot, release, err
-		}
-		if release != nil {
-			release()
-		}
-		if err = s.recover(ctx, runtime); err != nil {
-			return catalog.DirectorySnapshot{}, nil, err
-		}
-	}
 }
 
 func (s *Session) ProtocolSessionID() protocolsession.ProtocolSessionID {

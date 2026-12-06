@@ -253,14 +253,6 @@ func (cursor receiverDirectoryPageCursor) Close() error {
 	return cursor.dependencies.classifyCatalog(context.Background(), cursor.cursor.Close())
 }
 
-func (dependencies receiverTransferDependencies) AcquireDirectory(
-	ctx context.Context,
-	directory catalog.DirectoryID,
-) (catalog.DirectorySnapshot, func(), error) {
-	snapshot, release, err := dependencies.runtime.catalog.AcquireDirectory(ctx, directory)
-	return snapshot, release, dependencies.classifyCatalog(ctx, err)
-}
-
 func (dependencies receiverLeaseDependencies) OpenLease(
 	ctx context.Context,
 	file catalog.FileID,

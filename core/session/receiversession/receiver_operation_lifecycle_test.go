@@ -259,13 +259,13 @@ func TestReceiverTransferDependenciesPromoteClosedRuntimeToSessionFailure(t *tes
 		t.Fatal(err)
 	}
 	dependencies := receiverTransferDependencies{runtime: receiver}
-	_, release, liveCatalogErr := dependencies.AcquireDirectory(context.Background(), catalog.DirectoryID{})
-	if release == nil {
-		t.Fatal("live catalog validation omitted its mandatory release callback")
-	}
-	release()
-	if liveCatalogErr == nil || isSessionTerminalBoundaryForTest(liveCatalogErr) {
-		t.Fatalf("live catalog validation error was promoted to session failure: %v", liveCatalogErr)
+	if cursor, liveCatalogErr := dependencies.OpenDirectoryPages(
+		context.Background(), catalog.DirectoryID{}, catalog.PageReadOnDemand,
+	); cursor != nil || liveCatalogErr == nil || isSessionTerminalBoundaryForTest(liveCatalogErr) {
+		if cursor != nil {
+			_ = cursor.Close()
+		}
+		t.Fatalf("live catalog validation cursor=%v err=%v", cursor, liveCatalogErr)
 	}
 	if err := dependencies.ReadRange(
 		context.Background(), opened.Handle, opened.Descriptor,
@@ -277,11 +277,13 @@ func TestReceiverTransferDependenciesPromoteClosedRuntimeToSessionFailure(t *tes
 	receiver.BeginClose()
 	receiver.WaitClosed()
 
-	_, release, catalogErr := dependencies.AcquireDirectory(context.Background(), fixture.directoryID)
-	if release == nil {
-		t.Fatal("closed catalog dependency omitted its mandatory release callback")
+	cursor, catalogErr := dependencies.OpenDirectoryPages(
+		context.Background(), fixture.directoryID, catalog.PageReadOnDemand,
+	)
+	if cursor != nil {
+		_ = cursor.Close()
+		t.Fatal("closed catalog dependency unexpectedly returned an open cursor")
 	}
-	release()
 	assertReceiverTransferSessionFailure(t, "catalog", catalogErr, catalogflow.ErrClientClosed)
 	_, revisionErr := dependencies.OpenRevision(context.Background(), fixture.fileID)
 	assertReceiverTransferSessionFailure(t, "revision open", revisionErr, session.ErrRuntimeClosed)
