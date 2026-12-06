@@ -390,7 +390,7 @@ func (source *SelectedCatalogSource) ScanDirectory(ctx context.Context, request 
 	}
 	directory, err := selected.authority.OpenRoot(path)
 	if err != nil {
-		return catalog.ScanResult{}, classifyDirectoryScanError(err)
+		return catalog.ScanResult{}, classifyDirectoryOpenError(selected.authority, path, err)
 	}
 	defer directory.Close()
 	handle, err := openRootObjectNoRecall(directory, ".")
@@ -476,7 +476,7 @@ func (source *SelectedCatalogSource) enumerateCatalogChildren(
 			return result, fingerprint.sum(), nil
 		}
 		if readErr != nil {
-			return catalogOmissions{}, [sha256.Size]byte{}, catalog.NewTransientScanError(readErr, 0)
+			return catalogOmissions{}, [sha256.Size]byte{}, classifyDirectoryScanError(readErr)
 		}
 	}
 }
@@ -672,26 +672,6 @@ func (source *SelectedCatalogSource) Close() error {
 	source.roots = nil
 	source.mu.Unlock()
 	return closeSelectedRoots(roots)
-}
-
-// classifyDirectoryScanError separates cancellation, permission denials,
-// explicit transient resource/IO faults, and permanent platform policy failures
-// from genuine directory removal or replacement so mid-share chmod, FD
-// exhaustion, or cloud/stability rejections do not masquerade as source drift
-// or infinite transient retries.
-func classifyDirectoryScanError(err error) error {
-	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return err
-	case errors.Is(err, fs.ErrPermission):
-		return catalog.NewPermanentScanError(err)
-	case isTransientDirectoryOpenError(err):
-		return catalog.NewTransientScanError(err, 0)
-	case errors.Is(err, errSourceCloudPlaceholder), errors.Is(err, content.ErrUnsupportedStability):
-		return catalog.NewPermanentScanError(err)
-	default:
-		return catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
-	}
 }
 
 func closeSelectedRoots(roots []selectedRoot) error {

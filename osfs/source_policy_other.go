@@ -163,12 +163,44 @@ func classifyRootRelativeOpenError(operation, relative string, err error) error 
 
 func isTransientRevisionOpenError(error) bool { return false }
 
-func isTransientDirectoryOpenError(err error) bool {
-	return errors.Is(err, syscall.EMFILE) ||
-		errors.Is(err, syscall.ENFILE) ||
-		errors.Is(err, syscall.EIO) ||
-		errors.Is(err, syscall.EBUSY) ||
-		errors.Is(err, syscall.EAGAIN) ||
-		errors.Is(err, syscall.EINTR) ||
-		errors.Is(err, syscall.ENOMEM)
+var (
+	posixStaleDirectoryScanErrors = []error{
+		syscall.ENOTDIR,
+		syscall.ESTALE,
+		syscall.ELOOP,
+	}
+	posixTransientDirectoryScanErrors = []error{
+		syscall.EMFILE,
+		syscall.ENFILE,
+		syscall.EIO,
+		syscall.EBUSY,
+		syscall.EAGAIN,
+		syscall.EWOULDBLOCK,
+		syscall.EINTR,
+		syscall.ENOMEM,
+		syscall.ETIMEDOUT,
+		syscall.ECONNRESET,
+		syscall.ECONNABORTED,
+		syscall.EHOSTDOWN,
+		syscall.EHOSTUNREACH,
+		syscall.ENETDOWN,
+		syscall.ENETRESET,
+		syscall.ENETUNREACH,
+	}
+)
+
+func isPlatformStaleDirectoryScanError(err error) bool {
+	return matchesAnyError(err, posixStaleDirectoryScanErrors)
+}
+
+func isTransientDirectoryScanError(err error) bool {
+	return matchesAnyError(err, posixTransientDirectoryScanErrors) || isPlatformTransientDirectoryScanError(err)
+}
+
+func inspectRootSegmentKind(current *os.Root, name string) (sourceEntryKind, error) {
+	info, err := current.Lstat(name)
+	if err != nil {
+		return 0, err
+	}
+	return classifyPOSIXFileInfo(info), nil
 }

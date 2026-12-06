@@ -22,3 +22,5 @@ func platformCatalogBaseline(*os.File) (catalog.SourceIdentity, catalog.VersionC
 func newPlatformRootedRevisionSource([]*os.Root, diagnostics.Sink) (*RootedRevisionSource, error) {
 	return nil, content.ErrUnsupportedStability
 }
+
+func isPlatformTransientDirectoryScanError(error) bool { return false }

@@ -658,16 +658,45 @@ func isTransientRevisionOpenError(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
-func isTransientDirectoryOpenError(err error) bool {
-	return errors.Is(err, windows.ERROR_TOO_MANY_OPEN_FILES) ||
-		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
-		errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
-		errors.Is(err, windows.ERROR_IO_DEVICE) ||
-		errors.Is(err, windows.ERROR_CRC) ||
-		errors.Is(err, windows.ERROR_NOT_ENOUGH_MEMORY) ||
-		errors.Is(err, windows.ERROR_OUTOFMEMORY) ||
-		errors.Is(err, syscall.EMFILE) ||
-		errors.Is(err, syscall.EIO)
+var (
+	// fs.ErrNotExist already matches ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND
+	// (including Go's Windows syscall.ENOTDIR alias). Match explicit non-directory
+	// and reparse-failure codes without absorbing unrelated platform errors.
+	windowsStaleDirectoryScanErrors = []error{
+		windows.ERROR_FILE_NOT_FOUND, windows.ERROR_PATH_NOT_FOUND, windows.ERROR_DIRECTORY,
+		windows.ERROR_REPARSE, windows.ERROR_REPARSE_OBJECT, windows.ERROR_REPARSE_POINT_ENCOUNTERED,
+		windows.ERROR_INVALID_REPARSE_DATA, windows.ERROR_REPARSE_TAG_INVALID,
+		windows.ERROR_REPARSE_TAG_MISMATCH, windows.ERROR_CANT_RESOLVE_FILENAME, syscall.ELOOP,
+	}
+	windowsTransientDirectoryScanErrors = []error{
+		windows.ERROR_TOO_MANY_OPEN_FILES, windows.ERROR_SHARING_VIOLATION, windows.ERROR_LOCK_VIOLATION,
+		windows.ERROR_IO_DEVICE, windows.ERROR_CRC, windows.ERROR_NOT_ENOUGH_MEMORY, windows.ERROR_OUTOFMEMORY,
+		windows.ERROR_NOT_READY, windows.ERROR_SEM_TIMEOUT, windows.ERROR_UNEXP_NET_ERR,
+		windows.ERROR_BAD_NETPATH, windows.ERROR_NETWORK_BUSY, windows.ERROR_DEV_NOT_EXIST,
+		windows.ERROR_NETNAME_DELETED, windows.ERROR_REQ_NOT_ACCEP, windows.ERROR_BUSY,
+		windows.ERROR_GEN_FAILURE, windows.ERROR_OPERATION_ABORTED, windows.ERROR_TIMEOUT,
+		windows.ERROR_NO_SYSTEM_RESOURCES, windows.ERROR_RETRY,
+		syscall.EMFILE, syscall.EIO, syscall.ETIMEDOUT,
+	}
+)
+
+func isPlatformStaleDirectoryScanError(err error) bool {
+	return matchesAnyError(err, windowsStaleDirectoryScanErrors)
+}
+
+func isTransientDirectoryScanError(err error) bool {
+	return matchesAnyError(err, windowsTransientDirectoryScanErrors)
+}
+
+func inspectRootSegmentKind(current *os.Root, name string) (sourceEntryKind, error) {
+	dirHandle, err := openRootObjectNoRecall(current, ".")
+	if err != nil {
+		return 0, err
+	}
+	defer dirHandle.Close()
+	_, kind, _, err := inspectWindowsRelativeNoRecall(windows.Handle(dirHandle.Fd()), name, false)
+	runtime.KeepAlive(dirHandle)
+	return kind, err
 }
 
 func isWindowsPlaceholderError(err error) bool {

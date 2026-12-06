@@ -26,3 +26,7 @@ func platformMutationToken(file *os.File) (posixMutationToken, error) {
 		changedSec: int64(stat.Ctim.Sec), changedNS: int64(stat.Ctim.Nsec),
 	}, nil
 }
+
+func isPlatformTransientDirectoryScanError(err error) bool {
+	return errors.Is(err, syscall.EREMOTEIO)
+}
