@@ -193,16 +193,16 @@ export class CatalogBrowseCache {
   #storePage(dir: BrowseDirectoryEntry, page: CatalogPage): void {
     const pageBytes = catalogPageMetadataCharge(page)
     if (pageBytes > this.#maxBytes) return
+    const existing = dir.pages.get(page.pageIndex)
+    if (existing !== undefined) {
+      this.#removePageFromDir(dir, page.pageIndex, existing.bytes)
+    }
+    this.#makeRoomForPage(dir.directoryIdText, pageBytes)
     if (!dir.inPageCache) {
       while (this.#cachedDirs >= this.#maxDirs) {
         if (!this.#evictOldestOtherDir(dir.directoryIdText)) return
       }
     }
-    const existing = dir.pages.get(page.pageIndex)
-    if (existing !== undefined) {
-      this.#removePageFromDir(dir, page.pageIndex, existing.bytes)
-    }
-    this.#makeRoomForPage(dir, pageBytes)
     if (this.#cachedBytes + pageBytes > this.#maxBytes) return
     if (!dir.inPageCache) {
       dir.inPageCache = true
@@ -215,12 +215,12 @@ export class CatalogBrowseCache {
     this.#cachedBytes += pageBytes
   }
 
-  #makeRoomForPage(dir: BrowseDirectoryEntry, pageBytes: number): void {
+  #makeRoomForPage(keepDirectoryIdText: string, pageBytes: number): void {
+    // Enforce the byte budget via global page-level LRU rather than clearing an
+    // entire sibling directory, so opening a child folder from a wide parent
+    // only trims the parent's coldest pages instead of wiping its hot window.
     while (this.#cachedBytes + pageBytes > this.#maxBytes) {
-      if (this.#evictOldestOtherDir(dir.directoryIdText)) continue
-      // Keep a sliding window of recent pages inside a wide directory that
-      // exceeds the byte budget so backward pagination stays hot.
-      if (!this.#evictOldestPage(dir)) break
+      if (!this.#evictOldestPageGlobal(keepDirectoryIdText)) break
     }
   }
 
@@ -229,12 +229,15 @@ export class CatalogBrowseCache {
       this.#clearDirCursor(dir)
       return
     }
-    // Never replace a further-advanced cursor of the same generation with an
-    // earlier rewind cursor when repopulating an evicted early page.
+    // Preserve a further-advanced cursor while the cache still retains the
+    // contiguous prefix [0 .. nextPageIndex - 1] needed to reconstruct this
+    // rewind frontier in 0 RTT; once eviction breaks that prefix, park the active
+    // frontier so sequential steps never trigger O(N^2) rewinds from page 0.
     if (
       dir.cursor !== undefined &&
       dir.cursor.validator.generationText === validator.generationText &&
-      dir.cursor.validator.nextPageIndex > validator.nextPageIndex
+      dir.cursor.validator.nextPageIndex > validator.nextPageIndex &&
+      this.#hasContiguousPrefix(dir, validator.nextPageIndex)
     ) {
       return
     }
@@ -246,6 +249,15 @@ export class CatalogBrowseCache {
     }
     this.#clock += 1
     dir.cursor = { validator: validator.clone(), touched: this.#clock }
+  }
+
+  #hasContiguousPrefix(dir: BrowseDirectoryEntry, pageCount: number): boolean {
+    if (!dir.inPageCache || pageCount <= 0) return false
+    for (let index = 0; index < pageCount; index += 1) {
+      const cached = dir.pages.get(index)
+      if (cached === undefined || cached.page.generationText !== dir.generationText) return false
+    }
+    return true
   }
 
   #removePageFromDir(dir: BrowseDirectoryEntry, pageIndex: number, pageBytes: number): void {
@@ -291,17 +303,27 @@ export class CatalogBrowseCache {
     return true
   }
 
-  #evictOldestPage(dir: BrowseDirectoryEntry): boolean {
+  #evictOldestPageGlobal(keepDirectoryIdText: string): boolean {
+    let oldestDir: BrowseDirectoryEntry | undefined
     let oldestIndex: number | undefined
     let oldestEntry: CachedBrowsePage | undefined
-    for (const [pageIndex, entry] of dir.pages) {
-      if (oldestEntry === undefined || entry.touched < oldestEntry.touched) {
-        oldestIndex = pageIndex
-        oldestEntry = entry
+    for (const candidate of this.#dirs.values()) {
+      if (!candidate.inPageCache) continue
+      for (const [pageIndex, entry] of candidate.pages) {
+        if (oldestEntry === undefined || entry.touched < oldestEntry.touched) {
+          oldestDir = candidate
+          oldestIndex = pageIndex
+          oldestEntry = entry
+        }
       }
     }
-    if (oldestIndex === undefined || oldestEntry === undefined) return false
-    this.#removePageFromDir(dir, oldestIndex, oldestEntry.bytes)
+    if (oldestDir === undefined || oldestIndex === undefined || oldestEntry === undefined) {
+      return false
+    }
+    this.#removePageFromDir(oldestDir, oldestIndex, oldestEntry.bytes)
+    if (oldestDir.directoryIdText !== keepDirectoryIdText) {
+      this.#pruneDir(oldestDir)
+    }
     return true
   }
 

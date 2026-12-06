@@ -1,0 +1,482 @@
+import { describe, expect, it } from 'vitest'
+import type { CatalogClient } from '../../src/catalog/client'
+import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
+import { frozenSelectionPolicy, SelectionPolicy, type FrozenSelectionPolicy } from '../../src/catalog/selection'
+import { encodeBase64Url } from '../../src/crypto/bytes'
+import { inspectSelectionShape } from '../../src/transfer/discovery'
+
+interface ProbeDirSpec {
+  readonly seed: number
+  readonly name: string
+  readonly pages: readonly (readonly ProbeNodeSpec[])[]
+}
+
+interface ProbeFileSpec {
+  readonly seed: number
+  readonly name: string
+  readonly size: bigint
+}
+
+type ProbeNodeSpec =
+  | ({ readonly kind: 'directory' } & ProbeDirSpec)
+  | ({ readonly kind: 'file' } & ProbeFileSpec)
+
+function makeId(seed: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(16)
+  bytes[0] = seed & 0xff
+  bytes[1] = (seed >> 8) & 0xff
+  bytes[2] = (seed >> 16) & 0xff
+  bytes[15] = 1
+  return bytes
+}
+
+function makeBrowseTree(rootPages: readonly (readonly ProbeNodeSpec[])[]) {
+  const shareInstance = makeId(1)
+  const rootId = makeId(2)
+  const rootIdText = encodeBase64Url(rootId)
+  const directories = new Map<string, readonly CatalogPage[]>()
+  const entriesBySeed = new Map<number, CatalogEntry>()
+  const cachedByDir = new Map<string, CatalogPage[]>()
+  const fetchedPages: string[] = []
+
+  function buildDirectory(dirId: Uint8Array<ArrayBuffer>, rawPages: readonly (readonly ProbeNodeSpec[])[]): void {
+    const dirIdText = encodeBase64Url(dirId)
+    const generation = makeId(dirId[0]! + 200)
+    const generationText = encodeBase64Url(generation)
+    const builtPages: CatalogPage[] = rawPages.map((pageSpecs, pageIndex) => {
+      const entries: CatalogEntry[] = pageSpecs.map(spec => {
+        const entryId = makeId(spec.seed)
+        const idText = encodeBase64Url(entryId)
+        if (spec.kind === 'file') {
+          const entry: CatalogEntry = Object.freeze({
+            kind: 'file',
+            id: entryId,
+            idText,
+            name: spec.name,
+            expectedSize: spec.size,
+          })
+          entriesBySeed.set(spec.seed, entry)
+          return entry
+        }
+        const entry: CatalogEntry = Object.freeze({
+          kind: 'directory',
+          id: entryId,
+          idText,
+          name: spec.name,
+        })
+        entriesBySeed.set(spec.seed, entry)
+        buildDirectory(entryId, spec.pages)
+        return entry
+      })
+      return Object.freeze({
+        shareInstance,
+        directoryId: dirId,
+        directoryIdText: dirIdText,
+        generation,
+        generationText,
+        pageIndex,
+        pageCount: rawPages.length,
+        terminal: pageIndex === rawPages.length - 1,
+        previousCommitment: new Uint8Array(32),
+        entries: Object.freeze(entries),
+        omittedCount: 0n,
+        objectCommitment: new Uint8Array(32),
+        encodedBytes: 64,
+      })
+    })
+    directories.set(dirIdText, builtPages)
+  }
+
+  buildDirectory(rootId, rootPages)
+
+  const descriptor = Object.freeze({
+    shareInstance,
+    shareInstanceId: encodeBase64Url(shareInstance),
+    syntheticRoot: rootId,
+    syntheticRootId: rootIdText,
+  }) as unknown as ShareDescriptor
+
+  const catalog: Pick<CatalogClient, 'browsePage' | 'cachedBrowsePages'> = Object.freeze({
+    browsePage: async (directoryId: Uint8Array, pageIndex: number) => {
+      const idText = encodeBase64Url(directoryId)
+      fetchedPages.push(`${idText}#${pageIndex}`)
+      const page = directories.get(idText)?.[pageIndex]
+      if (page === undefined) throw new Error(`Missing page ${idText}#${pageIndex}`)
+      return page
+    },
+    cachedBrowsePages: (directoryId: Uint8Array) => {
+      const idText = encodeBase64Url(directoryId)
+      return Object.freeze([...(cachedByDir.get(idText) ?? [])])
+    },
+  })
+
+  return {
+    descriptor,
+    catalog,
+    rootIdText,
+    fetchedPages,
+    entry: (seed: number) => entriesBySeed.get(seed)!,
+    seedCache: (dirIdText: string, pageIndices: readonly number[]) => {
+      const pages = directories.get(dirIdText) ?? []
+      cachedByDir.set(
+        dirIdText,
+        pageIndices.map(index => pages[index]!).filter(Boolean),
+      )
+    },
+  }
+}
+
+function makeStaleHintPolicy(
+  rules: readonly { readonly kind: 'directory' | 'file'; readonly entry: CatalogEntry; readonly ancestry: readonly string[] }[],
+): FrozenSelectionPolicy {
+  const base = frozenSelectionPolicy(
+    false,
+    rules.map(rule => ({ kind: rule.kind, id: rule.entry.id.slice(), selected: true })),
+  )
+  return Object.freeze<FrozenSelectionPolicy>({
+    defaultSelected: base.defaultSelected,
+    canonicalRules: base.canonicalRules,
+    draftRules: Object.freeze(rules.map(rule => Object.freeze({
+      kind: rule.kind,
+      id: rule.entry.id.slice(),
+      selected: true,
+      ancestry: Object.freeze([...rule.ancestry]),
+    }))),
+    selected: (entry, ancestry) => base.selected(entry, ancestry),
+    directorySelected: (dirId, ancestry) => base.directorySelected(dirId, ancestry),
+    decision: (entry, ancestry) => base.decision(entry, ancestry),
+    shouldDiscover: (dirId, ancestry) => base.shouldDiscover(dirId, ancestry),
+  })
+}
+
+describe('guided probe deferral and stale-hint fallback across wide directories', () => {
+  it('resolves selections inside a subfolder on a late cached page of a 50-page parent in 0 RTT', async () => {
+    const homePages: ProbeNodeSpec[][] = Array.from({ length: 50 }, (_, index) => [
+      { kind: 'file', seed: 1000 + index, name: `filler-${String(index).padStart(2, '0')}.txt`, size: 10n },
+    ])
+    homePages[45]!.push({
+      kind: 'directory',
+      seed: 500,
+      name: 'SubFolder',
+      pages: [[
+        { kind: 'file', seed: 501, name: 'photo-a.jpg', size: 100n },
+        { kind: 'file', seed: 502, name: 'photo-b.jpg', size: 250n },
+      ]],
+    })
+    const tree = makeBrowseTree([[{ kind: 'directory', seed: 100, name: 'Home', pages: homePages }]])
+    const home = tree.entry(100)
+    const sub = tree.entry(500)
+    const photoA = tree.entry(501)
+    const photoB = tree.entry(502)
+
+    tree.seedCache(tree.rootIdText, [0])
+    tree.seedCache(home.idText, Array.from({ length: 39 }, (_, offset) => 7 + offset))
+    tree.seedCache(sub.idText, [0])
+
+    const policy = new SelectionPolicy(false)
+    const subAncestry = [tree.rootIdText, home.idText, sub.idText]
+    policy.set(photoA, subAncestry, true)
+    const firstShape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      policy.snapshot(),
+      new AbortController().signal,
+    )
+    expect(firstShape).toEqual({
+      kind: 'single-file',
+      file: photoA,
+      sourcePath: ['Home', 'SubFolder', 'photo-a.jpg'],
+      exactBytes: 100n,
+    })
+    expect(tree.fetchedPages).toEqual([])
+
+    policy.set(photoB, subAncestry, true)
+    const multiShape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      policy.snapshot(),
+      new AbortController().signal,
+    )
+    expect(multiShape).toEqual({
+      kind: 'tree',
+      suggestedName: 'SubFolder',
+      rootPath: ['Home', 'SubFolder'],
+      knownFileCount: 2,
+      knownBytes: 350n,
+      complete: true,
+    })
+    expect(tree.fetchedPages).toEqual([])
+  })
+
+  it('defers uncached tail pages of a wide parent when opening a 2nd-level folder or selecting on page 0', async () => {
+    const homePages: ProbeNodeSpec[][] = Array.from({ length: 50 }, (_, index) => [
+      { kind: 'file', seed: 2000 + index, name: `item-${String(index).padStart(2, '0')}.bin`, size: 8n },
+    ])
+    homePages[0]!.push({
+      kind: 'directory',
+      seed: 600,
+      name: 'SubFolder',
+      pages: [[
+        {
+          kind: 'directory',
+          seed: 601,
+          name: 'DeepFolder',
+          pages: [[{ kind: 'file', seed: 602, name: 'deep.txt', size: 42n }]],
+        },
+        { kind: 'file', seed: 603, name: 'sibling.txt', size: 15n },
+      ]],
+    })
+    const tree = makeBrowseTree([[{ kind: 'directory', seed: 200, name: 'Home', pages: homePages }]])
+    const home = tree.entry(200)
+    const sub = tree.entry(600)
+    const deep = tree.entry(601)
+    const sibling = tree.entry(603)
+
+    // Only page 0 and prefetched page 1 of the 50-page parent were ever loaded.
+    tree.seedCache(tree.rootIdText, [0])
+    tree.seedCache(home.idText, [0, 1])
+    tree.seedCache(sub.idText, [0])
+
+    // Scope navigation 2 levels deep (`Home -> SubFolder -> DeepFolder`).
+    const scopePolicy = new SelectionPolicy(false)
+    scopePolicy.set(deep, [tree.rootIdText, home.idText, sub.idText], true)
+    const scopeShape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      scopePolicy.snapshot(),
+      new AbortController().signal,
+    )
+    expect(scopeShape).toEqual({
+      kind: 'tree',
+      suggestedName: 'DeepFolder',
+      rootPath: ['Home', 'SubFolder', 'DeepFolder'],
+      knownFileCount: 0,
+      knownBytes: 0n,
+      complete: false,
+    })
+    expect(tree.fetchedPages).toEqual([])
+
+    // Explicit file selection inside SubFolder.
+    const filePolicy = new SelectionPolicy(false)
+    filePolicy.set(sibling, [tree.rootIdText, home.idText, sub.idText], true)
+    const fileShape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      filePolicy.snapshot(),
+      new AbortController().signal,
+    )
+    expect(fileShape).toEqual({
+      kind: 'single-file',
+      file: sibling,
+      sourcePath: ['Home', 'SubFolder', 'sibling.txt'],
+      exactBytes: 15n,
+    })
+    expect(tree.fetchedPages).toEqual([])
+  })
+
+  it('defers remaining pages of a wide sibling branch once its own hinted targets are satisfied', async () => {
+    const dirBPages: ProbeNodeSpec[][] = Array.from({ length: 50 }, (_, index) => [
+      { kind: 'file', seed: 3000 + index, name: `b-${String(index).padStart(2, '0')}.dat`, size: 20n },
+    ])
+    const tree = makeBrowseTree([[
+      {
+        kind: 'directory',
+        seed: 300,
+        name: 'DirA',
+        pages: [[{ kind: 'file', seed: 301, name: 'a.dat', size: 10n }]],
+      },
+      {
+        kind: 'directory',
+        seed: 302,
+        name: 'DirB',
+        pages: dirBPages,
+      },
+    ]])
+    const dirA = tree.entry(300)
+    const fileA = tree.entry(301)
+    const dirB = tree.entry(302)
+    const fileB0 = tree.entry(3000)
+
+    tree.seedCache(tree.rootIdText, [0])
+    tree.seedCache(dirA.idText, [0])
+    tree.seedCache(dirB.idText, [0])
+
+    const policy = new SelectionPolicy(false)
+    policy.set(fileA, [tree.rootIdText, dirA.idText], true)
+    policy.set(fileB0, [tree.rootIdText, dirB.idText], true)
+
+    const shape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      policy.snapshot(),
+      new AbortController().signal,
+    )
+    expect(shape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 2,
+      knownBytes: 30n,
+      complete: true,
+    })
+    expect(tree.fetchedPages).toEqual([])
+  })
+
+  it('resumes deferred parent pages as fallback when a draft ancestry hint is stale across pages', async () => {
+    const tree = makeBrowseTree([
+      [
+        {
+          kind: 'directory',
+          seed: 400,
+          name: 'SubFolder1',
+          pages: [[{ kind: 'file', seed: 401, name: 'kept.txt', size: 50n }]],
+        },
+      ],
+      [
+        {
+          kind: 'directory',
+          seed: 402,
+          name: 'SubFolder2',
+          pages: [[{ kind: 'file', seed: 403, name: 'moved.txt', size: 75n }]],
+        },
+      ],
+    ])
+    const sub1 = tree.entry(400)
+    const kept = tree.entry(401)
+    const moved = tree.entry(403)
+
+    // Single stale-hint target: must NOT falsely classify as empty.
+    const singleStale = makeStaleHintPolicy([
+      { kind: 'file', entry: moved, ancestry: [tree.rootIdText, sub1.idText] },
+    ])
+    const singleShape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      singleStale,
+      new AbortController().signal,
+    )
+    expect(singleShape).toEqual({
+      kind: 'single-file',
+      file: moved,
+      sourcePath: ['SubFolder2', 'moved.txt'],
+      exactBytes: 75n,
+    })
+
+    // Dual selection where one target matches SubFolder1 and the second has a stale hint
+    // pointing to SubFolder1 while actually living in SubFolder2 on page 1: must NOT
+    // misclassify the multi-file selection as single-file.
+    tree.fetchedPages.length = 0
+    tree.seedCache(tree.rootIdText, [0])
+    tree.seedCache(sub1.idText, [0])
+    const dualStale = makeStaleHintPolicy([
+      { kind: 'file', entry: kept, ancestry: [tree.rootIdText, sub1.idText] },
+      { kind: 'file', entry: moved, ancestry: [tree.rootIdText, sub1.idText] },
+    ])
+    const dualShape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      dualStale,
+      new AbortController().signal,
+    )
+    expect(dualShape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 2,
+      knownBytes: 125n,
+      complete: true,
+    })
+  })
+
+  it('defers tail pages of a wide selected root to resolve a hinted descendant before settling', async () => {
+    const rootPages: ProbeNodeSpec[][] = Array.from({ length: 6 }, (_, index) => [
+      { kind: 'file', seed: 7000 + index * 2, name: `r-${index}-a.bin`, size: 10n },
+      { kind: 'file', seed: 7000 + index * 2 + 1, name: `r-${index}-b.bin`, size: 10n },
+    ])
+    rootPages[0]!.push({
+      kind: 'directory',
+      seed: 700,
+      name: 'excluded-sub',
+      pages: [[{ kind: 'file', seed: 701, name: 'keep.pdf', size: 99n }]],
+    })
+    const tree = makeBrowseTree(rootPages)
+    const excludedSub = tree.entry(700)
+    const keep = tree.entry(701)
+
+    const policy = new SelectionPolicy(true)
+    policy.set(excludedSub, [tree.rootIdText], false)
+    policy.set(keep, [tree.rootIdText, excludedSub.idText], true)
+
+    const shape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      policy.snapshot(),
+      new AbortController().signal,
+    )
+    expect(shape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 3,
+      knownBytes: 119n,
+      complete: false,
+    })
+    expect(tree.fetchedPages).toEqual([`${tree.rootIdText}#0`, `${excludedSub.idText}#0`])
+  })
+
+  it('retries cleanly without cross-generation splicing if a deferred parent changes generation before fallback resume', async () => {
+    const tree = makeBrowseTree([
+      [
+        {
+          kind: 'directory',
+          seed: 800,
+          name: 'stale-sub',
+          pages: [[]],
+        },
+      ],
+      [
+        {
+          kind: 'directory',
+          seed: 801,
+          name: 'actual-sub',
+          pages: [[{ kind: 'file', seed: 802, name: 'target.bin', size: 64n }]],
+        },
+      ],
+    ])
+    const staleSub = tree.entry(800)
+    const target = tree.entry(802)
+    tree.seedCache(tree.rootIdText, [0])
+
+    // Live browsePage serves generation gen2 for root while cached page 0 belonged to gen1.
+    const gen2 = makeId(250)
+    const gen2Text = encodeBase64Url(gen2)
+    let liveRootReads = 0
+    const driftingCatalog: Pick<CatalogClient, 'browsePage' | 'cachedBrowsePages'> = Object.freeze({
+      browsePage: async (directoryId: Uint8Array, pageIndex: number) => {
+        const page = await tree.catalog.browsePage(directoryId, pageIndex)
+        if (encodeBase64Url(directoryId) !== tree.rootIdText) return page
+        liveRootReads += 1
+        return Object.freeze({ ...page, generation: gen2, generationText: gen2Text })
+      },
+      cachedBrowsePages: tree.catalog.cachedBrowsePages,
+    })
+
+    const policy = makeStaleHintPolicy([
+      { kind: 'file', entry: target, ancestry: [tree.rootIdText, staleSub.idText] },
+    ])
+    const shape = await inspectSelectionShape(
+      tree.descriptor,
+      driftingCatalog,
+      policy,
+      new AbortController().signal,
+    )
+    expect(shape).toEqual({
+      kind: 'single-file',
+      file: target,
+      sourcePath: ['actual-sub', 'target.bin'],
+      exactBytes: 64n,
+    })
+    // Pass 1 saw gen1 cached page 0 -> deferred -> resumed on gen2 page 1 -> retried live on gen2 (pages 0 and 1).
+    expect(liveRootReads).toBe(3)
+  })
+})

@@ -47,14 +47,15 @@ const SHAPE_GENERATION_CHANGE_RETRIES = 1
 
 type ShapeProbeCatalog = Pick<CatalogClient, 'browsePage'> & Partial<Pick<CatalogClient, 'cachedBrowsePages'>>
 
-interface ProbeFrame extends TraversableFrame {
-  readonly firstPage?: CatalogPage
-}
-
-interface CachedDirectoryScan {
+interface DirectoryScanProgress {
   readonly scannedPages: Set<number>
   readonly pageCount: number
   readonly generationText: string
+}
+
+interface ProbeFrame extends TraversableFrame {
+  readonly firstPage?: CatalogPage
+  readonly resume?: DirectoryScanProgress
 }
 
 class ProbeGenerationChangedError extends Error {
@@ -221,8 +222,11 @@ async function probeSelectionSubtree(
     const next = ctx.queues.next(tracker)
     if (next === undefined) break
     // A selected directory enqueued only for a hinted descendant becomes redundant
-    // once that hint is satisfied elsewhere; never load its contents.
-    if (next.frame.selected && next.frame.firstPage === undefined && !next.guided) continue
+    // once that hint is satisfied elsewhere; never load its contents unless it is
+    // resuming an already-opened scan.
+    if (next.frame.selected && next.frame.firstPage === undefined && next.frame.resume === undefined && !next.guided) {
+      continue
+    }
     if (!admitProbeDirectory(next.guided, budget)) {
       ctx.state.complete = false
       ctx.state.unprobedRoot = mergePathPrefix(ctx.state.unprobedRoot, next.frame.path)
@@ -231,7 +235,7 @@ async function probeSelectionSubtree(
       })
       break
     }
-    await probeDirectoryPages(ctx, next.frame)
+    await probeDirectoryPages(ctx, next.frame, next.guided)
   }
 
   if (ctx.state.selectedFiles === 0 && ctx.state.selectedDirectories === 0 && ctx.state.firstDirectoryError !== undefined) {
@@ -281,26 +285,85 @@ async function loadProbePage(
   }
 }
 
-async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame): Promise<void> {
-  const cachedScan = ctx.useBrowseCache && !dir.selected && ctx.tracker.hasRemainingTargets
-    ? probeCachedDirectoryPages(ctx, dir)
-    : undefined
-  if (!dir.selected && !ctx.tracker.hasRemainingTargets) return
-  let activeGeneration = cachedScan?.generationText
-  let pageCount = cachedScan?.pageCount ?? 1
+async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: boolean): Promise<void> {
+  const queuedGuidedChildren = new Set<string>()
+  const initialScan = dir.resume ?? (
+    ctx.useBrowseCache && !dir.selected && ctx.tracker.hasRemainingTargets
+      ? probeCachedDirectoryPages(ctx, dir, guided, queuedGuidedChildren)
+      : undefined
+  )
+  const scannedPages = initialScan?.scannedPages ?? new Set<number>()
+  let activeGeneration = initialScan?.generationText
+  let pageCount = initialScan?.pageCount ?? 1
+  if (
+    initialScan !== undefined &&
+    shouldStopAfterScan(ctx, dir, guided, scannedPages, pageCount, activeGeneration, queuedGuidedChildren)
+  ) {
+    return
+  }
   for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
     ctx.signal.throwIfAborted()
-    if (cachedScan?.scannedPages.has(pageIndex) === true) continue
+    if (scannedPages.has(pageIndex)) continue
     const page = await loadProbePage(ctx, dir, pageIndex)
     if (page === undefined) return
     activeGeneration = requireConsistentProbeGeneration(activeGeneration, page)
     pageCount = page.pageCount
-    recordProbedPageEntries(ctx, dir, page)
-    if (!dir.selected && !ctx.tracker.hasRemainingTargets) return
-    if (canSettleMultiPageTreeProbe(dir, pageIndex, pageCount, ctx.tracker, ctx.state)) {
-      ctx.state.complete = false
+    scannedPages.add(pageIndex)
+    recordProbedPageEntries(ctx, dir, page, queuedGuidedChildren)
+    if (shouldStopAfterScan(ctx, dir, guided, scannedPages, pageCount, activeGeneration, queuedGuidedChildren)) {
       return
     }
+  }
+}
+
+function shouldStopAfterScan(
+  ctx: ProbeContext,
+  dir: ProbeFrame,
+  guided: boolean,
+  scannedPages: Set<number>,
+  pageCount: number,
+  activeGeneration: string | undefined,
+  queuedGuidedChildren: ReadonlySet<string>,
+): boolean {
+  if (!dir.selected && !ctx.tracker.hasRemainingTargets) return true
+  if (canSettleMultiPageTreeProbe(dir, scannedPages.size < pageCount, ctx.tracker, ctx.state)) {
+    ctx.state.complete = false
+    return true
+  }
+  if (
+    guided &&
+    activeGeneration !== undefined &&
+    ctx.tracker.canDeferDirectoryScan(dir.ancestry, queuedGuidedChildren)
+  ) {
+    deferRemainingProbePages(dir, scannedPages, pageCount, activeGeneration, ctx.queues)
+    return true
+  }
+  return false
+}
+
+function deferRemainingProbePages(
+  dir: ProbeFrame,
+  scannedPages: Set<number>,
+  pageCount: number,
+  generationText: string,
+  queues: DiscoveryQueues<ProbeFrame>,
+): void {
+  if (scannedPages.size >= pageCount) return
+  const deferred: ProbeFrame = {
+    id: dir.id,
+    idText: dir.idText,
+    path: dir.path,
+    ancestry: dir.ancestry,
+    selected: dir.selected,
+    resume: { scannedPages, pageCount, generationText },
+  }
+  // A selected synthetic root may still need its remaining pages for
+  // single-file-vs-tree disambiguation after guided targets resolve; all other
+  // directories only need their remaining pages as a stale-hint fallback.
+  if (dir.selected && dir.ancestry.length === 1) {
+    queues.enqueue(deferred, false)
+  } else {
+    queues.deferFallback(deferred)
   }
 }
 
@@ -314,13 +377,23 @@ function requireConsistentProbeGeneration(
   return page.generationText
 }
 
-function recordProbedPageEntries(ctx: ProbeContext, dir: ProbeFrame, page: CatalogPage): void {
+function recordProbedPageEntries(
+  ctx: ProbeContext,
+  dir: ProbeFrame,
+  page: CatalogPage,
+  queuedGuidedChildren: Set<string>,
+): void {
   for (const entry of page.entries) {
-    recordProbedEntry(ctx, dir, entry)
+    recordProbedEntry(ctx, dir, entry, queuedGuidedChildren)
   }
 }
 
-function probeCachedDirectoryPages(ctx: ProbeContext, dir: ProbeFrame): CachedDirectoryScan | undefined {
+function probeCachedDirectoryPages(
+  ctx: ProbeContext,
+  dir: ProbeFrame,
+  guided: boolean,
+  queuedGuidedChildren: Set<string>,
+): DirectoryScanProgress | undefined {
   const cached = ctx.catalog.cachedBrowsePages?.(dir.id)
   if (cached === undefined || cached.length === 0) return undefined
   const expectedGeneration = dir.firstPage?.generationText ?? cached[0]!.generationText
@@ -332,8 +405,13 @@ function probeCachedDirectoryPages(ctx: ProbeContext, dir: ProbeFrame): CachedDi
     if (scannedPages.has(page.pageIndex)) continue
     pageCount = page.pageCount
     scannedPages.add(page.pageIndex)
-    recordProbedPageEntries(ctx, dir, page)
-    if (!ctx.tracker.hasRemainingTargets) break
+    recordProbedPageEntries(ctx, dir, page, queuedGuidedChildren)
+    if (
+      !ctx.tracker.hasRemainingTargets ||
+      (guided && ctx.tracker.canDeferDirectoryScan(dir.ancestry, queuedGuidedChildren))
+    ) {
+      break
+    }
   }
   return scannedPages.size > 0
     ? { scannedPages, pageCount, generationText: expectedGeneration }
@@ -347,13 +425,12 @@ function probeCachedDirectoryPages(ctx: ProbeContext, dir: ProbeFrame): CachedDi
 // and leave full enumeration and totals to progressive transfer discovery.
 function canSettleMultiPageTreeProbe(
   dir: ProbeFrame,
-  pageIndex: number,
-  pageCount: number,
+  hasUnscannedPages: boolean,
   tracker: SelectionDiscoveryTracker,
   state: ProbeState,
 ): boolean {
   return (
-    pageIndex + 1 < pageCount &&
+    hasUnscannedPages &&
     dir.selected &&
     !tracker.hasRemainingTargets &&
     (state.selectedDirectories > 0 || state.selectedFiles > 1) &&
@@ -362,7 +439,12 @@ function canSettleMultiPageTreeProbe(
   )
 }
 
-function recordProbedEntry(ctx: ProbeContext, dir: ProbeFrame, entry: CatalogEntry): void {
+function recordProbedEntry(
+  ctx: ProbeContext,
+  dir: ProbeFrame,
+  entry: CatalogEntry,
+  queuedGuidedChildren: Set<string>,
+): void {
   ctx.tracker.observe(entry)
   const entryPath = snapshotCatalogPath([...dir.path, entry.name])
   const selected = ctx.selection.selected(entry, dir.ancestry)
@@ -391,6 +473,7 @@ function recordProbedEntry(ctx: ProbeContext, dir: ProbeFrame, entry: CatalogEnt
   // to avoid fallback scans across unselected siblings.
   if (selected && !hinted) return
   if (!selected && !shouldTraverseDirectory(ctx.selection, ctx.tracker, entry.idText, dir.ancestry, false)) return
+  if (hinted) queuedGuidedChildren.add(entry.idText)
   ctx.queues.enqueue({
     id: entry.id,
     idText: entry.idText,

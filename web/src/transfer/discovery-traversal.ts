@@ -74,6 +74,30 @@ export class SelectionDiscoveryTracker {
     }
     return false
   }
+
+  /**
+   * Returns true once every unmatched positive target either points outside this
+   * directory's hinted branch or already has its hinted direct child directory
+   * queued for guided exploration, allowing remaining uncached pages to defer
+   * behind `#guided` without pruning stale-hint fallbacks.
+   */
+  canDeferDirectoryScan(
+    directoryAncestry: readonly string[],
+    queuedGuidedChildren: ReadonlySet<string>,
+  ): boolean {
+    if (this.#remaining.size === 0) return false
+    for (const target of this.#remaining.values()) {
+      const hint = target.parentAncestry
+      if (hint === undefined) return false
+      if (!isSegmentPrefix(directoryAncestry, hint)) continue
+      if (hint.length === directoryAncestry.length) return false
+      const nextChildId = hint[directoryAncestry.length]
+      if (nextChildId === undefined || !queuedGuidedChildren.has(nextChildId)) {
+        return false
+      }
+    }
+    return true
+  }
 }
 
 export class DiscoveryQueues<T extends TraversableFrame> {
@@ -89,6 +113,14 @@ export class DiscoveryQueues<T extends TraversableFrame> {
     } else {
       this.#fallback.push(frame)
     }
+  }
+
+  /**
+   * Queues an incomplete directory scan strictly behind guided and selected work
+   * so it only resumes if hints fail to resolve every positive target.
+   */
+  deferFallback(frame: T): void {
+    this.#fallback.push(frame)
   }
 
   next(tracker: SelectionDiscoveryTracker): { readonly frame: T; readonly guided: boolean } | undefined {

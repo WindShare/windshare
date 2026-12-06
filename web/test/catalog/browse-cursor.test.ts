@@ -12,6 +12,8 @@ import {
   type CatalogPageStore,
 } from '../../src/catalog/page-store'
 import { encodeBase64Url } from '../../src/crypto/bytes'
+import { SelectionPolicy } from '../../src/catalog/selection'
+import { inspectSelectionShape } from '../../src/transfer/discovery'
 import {
   createSignedCatalogFixture,
   signedCatalogIdentity,
@@ -927,6 +929,159 @@ describe('browse directory invalidation boundary', () => {
       expect(page1.pageIndex).toBe(1)
       expect(fetchedIndices).toEqual([0, 1, 2])
       expect(client.cachedBrowsePages(dirId)).toEqual([])
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+})
+
+describe('global page-level LRU eviction and rewind cursor stability', () => {
+  it('evicts pages by global page-level LRU across directories so entering a subfolder preserves hot parent pages for 0-RTT selection', async () => {
+    const fixture = createSignedCatalogFixture()
+    const rootId = fixture.descriptor.syntheticRoot
+    const homeId = signedCatalogIdentity(0x71)
+    const subId = signedCatalogIdentity(0x72)
+    const fileAId = signedCatalogIdentity(0x73)
+    const fileBId = signedCatalogIdentity(0x74)
+    const rootPage = await fixture.sealPage({
+      directoryId: rootId,
+      generation: signedCatalogIdentity(0x81),
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: new Uint8Array(32),
+      entries: [{ kind: 'directory', id: homeId, name: 'Home' }],
+    })
+    const homePages: SealedCatalogPage[] = []
+    let prevHome: Uint8Array<ArrayBuffer> = new Uint8Array(32)
+    const homeGen = signedCatalogIdentity(0x82)
+    for (let pageIndex = 0; pageIndex < 6; pageIndex += 1) {
+      const entries = pageIndex === 5
+        ? [{ kind: 'directory' as const, id: subId, name: 'sub-folder' }]
+        : [{ kind: 'file' as const, id: signedCatalogIdentity(0x90 + pageIndex), name: `f-${pageIndex}.bin`, expectedSize: 10n }]
+      const sealed = await fixture.sealPage({
+        directoryId: homeId,
+        generation: homeGen,
+        pageIndex,
+        pageCount: 6,
+        previousCommitment: prevHome,
+        entries,
+      })
+      homePages.push(sealed)
+      prevHome = sealed.commitment
+    }
+    const subPage = await fixture.sealPage({
+      directoryId: subId,
+      generation: signedCatalogIdentity(0x83),
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: new Uint8Array(32),
+      entries: [
+        { kind: 'file', id: fileAId, name: 'a.txt', expectedSize: 100n },
+        { kind: 'file', id: fileBId, name: 'b.txt', expectedSize: 200n },
+      ],
+    })
+
+    const fetched: string[] = []
+    const rootIdText = encodeBase64Url(rootId)
+    const homeIdText = encodeBase64Url(homeId)
+    const subIdText = encodeBase64Url(subId)
+    // Budget holds ~4 single-entry pages (~3.2 KiB each), forcing eviction while keeping a sliding window.
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      browseCacheLimits: { maxDirs: 8, maxBytes: 14 * 1024, maxCursors: 4 },
+      operations: {
+        fetchPage: async (request) => {
+          const dirText = encodeBase64Url(request.directoryId)
+          fetched.push(`${dirText}#${request.pageIndex}`)
+          if (dirText === rootIdText) return rootPage.object
+          if (dirText === homeIdText) return homePages[request.pageIndex]!.object
+          return subPage.object
+        },
+      },
+    })
+
+    try {
+      await client.browsePage(rootId, 0)
+      for (let pageIndex = 0; pageIndex < 6; pageIndex += 1) {
+        await client.browsePage(homeId, pageIndex)
+      }
+      // Entering SubFolder on page 5 must only evict Home's coldest page (page 2), keeping page 5 hot.
+      const subLoaded = await client.browsePage(subId, 0)
+      expect(client.peekCachedBrowsePage(homeId, 5)?.pageIndex).toBe(5)
+      expect(client.cachedBrowsePages(homeId).length).toBeGreaterThanOrEqual(2)
+
+      fetched.length = 0
+      const policy = new SelectionPolicy(false)
+      const subAncestry = [rootIdText, homeIdText, subIdText]
+      policy.set(subLoaded.entries[0]!, subAncestry, true)
+      const firstShape = await inspectSelectionShape(
+        fixture.descriptor,
+        client,
+        policy.snapshot(),
+        new AbortController().signal,
+      )
+      expect(firstShape.kind).toBe('single-file')
+      // Home and SubFolder never re-fetch; at most the evicted 1-page syntheticRoot refills once.
+      expect(fetched.filter(key => !key.startsWith(`${rootIdText}#`))).toEqual([])
+
+      // Subsequent checkbox toggles in SubFolder are strictly 0 RTT with zero cache thrashing.
+      fetched.length = 0
+      policy.set(subLoaded.entries[1]!, subAncestry, true)
+      const secondShape = await inspectSelectionShape(
+        fixture.descriptor,
+        client,
+        policy.snapshot(),
+        new AbortController().signal,
+      )
+      expect(secondShape).toEqual({
+        kind: 'tree',
+        suggestedName: 'sub-folder',
+        rootPath: ['Home', 'sub-folder'],
+        knownFileCount: 2,
+        knownBytes: 300n,
+        complete: true,
+      })
+      expect(fetched).toEqual([])
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('parks the active rewind cursor once eviction breaks prefix 0..k so sequential walks stay O(N) instead of O(N^2)', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0x75)
+    const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x85), 6)
+    const fetched: number[] = []
+    // Budget holds 2 pages (~3.2 KiB each): walking 0 -> 1 -> 2 evicts page 0.
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      browseCacheLimits: { maxDirs: 2, maxBytes: 7 * 1024, maxCursors: 2 },
+      operations: {
+        fetchPage: async (request) => {
+          fetched.push(request.pageIndex)
+          return pages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      // Advance to page 4 to park the forward cursor at nextPageIndex=5.
+      for (let pageIndex = 0; pageIndex <= 4; pageIndex += 1) {
+        await client.browsePage(dirId, pageIndex)
+      }
+      fetched.length = 0
+
+      // Sequentially rewind 0 -> 1 -> 2 -> 3: page 2 evicts page 0, updating the cursor to 3
+      // so advancing to page 3 takes 1 RPC rather than replaying 0..3 from scratch.
+      await client.browsePage(dirId, 0)
+      await client.browsePage(dirId, 1)
+      await client.browsePage(dirId, 2)
+      await client.browsePage(dirId, 3)
+      expect(fetched).toEqual([0, 1, 2, 3])
     } finally {
       client.close()
       fixture.close()
