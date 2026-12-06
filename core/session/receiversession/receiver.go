@@ -394,7 +394,6 @@ func (factory *Factory) completeReceiverHandshake(
 		}
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
-	defer rootCatalogPreload.Destroy()
 	preloadedRoot, err := factory.admitPreloadedRoot(ctx, rootCatalogPreload)
 	if err != nil {
 		reason := sessionobs.HandshakeRootPreloadFailureCatalog
@@ -427,7 +426,6 @@ func (factory *Factory) admitPreloadedRoot(
 		return nil, nil
 	}
 	payload := preload.Bytes()
-	defer clear(payload)
 	rootID := factory.descriptor.SyntheticRoot()
 	request, err := catalogflow.NewListRequest(rootID, nil, 0)
 	if err != nil {

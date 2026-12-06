@@ -49,11 +49,7 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	}
 
 	var rootCatalogRequests atomic.Int32
-	rootPreload, err := protocolsession.NewPreloadedRootCatalog(rootPayload.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	rootPreloadState, err := sendersession.RootCatalogPreloadReady(rootPreload)
+	rootPreloadState, err := sendersession.RootCatalogPreloadReady(rootPayload.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,11 +233,7 @@ func TestHandshakeRootPreloadOptOutAndUnsolicitedRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rootPreload, err := protocolsession.NewPreloadedRootCatalog(rootPayload.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	rootPreloadState, err := sendersession.RootCatalogPreloadReady(rootPreload)
+	rootPreloadState, err := sendersession.RootCatalogPreloadReady(rootPayload.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -645,7 +637,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		preloadState, err := sendersession.RootCatalogPreloadReady(preload)
+		preloadState, err := sendersession.RootCatalogPreloadReady(preload.Bytes())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1076,7 +1068,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 		if _, err := sendersession.RootCatalogPreloadOmitted(sendersession.RootCatalogPreloadOmission(99)); !errors.Is(err, session.ErrRuntimeConfig) {
 			t.Fatalf("invalid sender omission err = %v, want ErrRuntimeConfig", err)
 		}
-		if _, err := sendersession.RootCatalogPreloadReady(protocolsession.PreloadedRootCatalog{}); !errors.Is(err, session.ErrRuntimeConfig) {
+		if _, err := sendersession.RootCatalogPreloadReady(nil); !errors.Is(err, session.ErrRuntimeConfig) {
 			t.Fatalf("empty ready preload err = %v, want ErrRuntimeConfig", err)
 		}
 	})

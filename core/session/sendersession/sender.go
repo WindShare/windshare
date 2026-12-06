@@ -155,7 +155,6 @@ var defaultLaneSequence atomic.Uint32
 func NewFactory(config FactoryConfig) (*Factory, error) {
 	if config.ShareInstance.IsZero() || len(config.SessionAuthKey) != protocolsession.SessionAuthKeyBytes ||
 		len(config.SenderPrivateKey) != ed25519.PrivateKeySize ||
-		!config.RootCatalogPreload.Valid() ||
 		config.Catalog == nil || config.Content == nil ||
 		config.Peers == nil ||
 		config.TerminalConnectivity == nil || config.TerminalTimeout < 0 {
@@ -184,14 +183,10 @@ func NewFactory(config FactoryConfig) (*Factory, error) {
 			}
 		})
 	}
-	rootPreloadState, err := config.RootCatalogPreload.clone()
-	if err != nil {
-		return nil, session.ErrRuntimeConfig
-	}
 	return &Factory{
 		share: config.ShareInstance, authKey: append([]byte(nil), config.SessionAuthKey...),
 		privateKey:         append(ed25519.PrivateKey(nil), config.SenderPrivateKey...),
-		rootCatalogPreload: rootPreloadState,
+		rootCatalogPreload: config.RootCatalogPreload,
 		catalog:            config.Catalog, content: config.Content, peers: config.Peers, replay: config.ReplayGuard,
 		random: sessioncore.NewLockedReader(config.Random), laneIDs: config.InitialLaneIDs,
 		operationLimits: config.OperationLimits, routerLimits: config.RouterLimits, now: config.Now,

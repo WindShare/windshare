@@ -60,24 +60,22 @@ func (reason RootCatalogPreloadOmission) observationReason() sessionobs.Handshak
 // single-page synthetic-root payload is ready to seal into ServerHello, or
 // preload is omitted for a closed sender-side preparation reason.
 //
-// The zero value is valid and represents RootCatalogPreloadUnavailable so
-// callers that do not prepare a preload keep zero-value FactoryConfig defaults.
+// Values are immutable once constructed and safe to copy across owners. The
+// zero value represents RootCatalogPreloadUnavailable so callers that do not
+// prepare a preload keep zero-value FactoryConfig defaults.
 type RootCatalogPreloadState struct {
 	preload  protocolsession.PreloadedRootCatalog
 	omission RootCatalogPreloadOmission
 }
 
 // RootCatalogPreloadReady constructs a ready preload state backed by an owned
-// defensive copy of preload.
-func RootCatalogPreloadReady(preload protocolsession.PreloadedRootCatalog) (RootCatalogPreloadState, error) {
-	if !preload.Present() || preload.Len() > protocolsession.MaxHandshakeRootPreloadBytes {
-		return RootCatalogPreloadState{}, session.ErrRuntimeConfig
-	}
-	cloned, err := protocolsession.NewPreloadedRootCatalog(preload.Bytes())
+// immutable copy of payload.
+func RootCatalogPreloadReady(payload []byte) (RootCatalogPreloadState, error) {
+	preload, err := protocolsession.NewPreloadedRootCatalog(payload)
 	if err != nil {
 		return RootCatalogPreloadState{}, session.ErrRuntimeConfig
 	}
-	return RootCatalogPreloadState{preload: cloned}, nil
+	return RootCatalogPreloadState{preload: preload}, nil
 }
 
 // RootCatalogPreloadOmitted constructs an omitted preload state carrying a
@@ -89,57 +87,24 @@ func RootCatalogPreloadOmitted(reason RootCatalogPreloadOmission) (RootCatalogPr
 	return RootCatalogPreloadState{omission: reason}, nil
 }
 
-func (state RootCatalogPreloadState) Valid() bool {
-	if state.preload.Present() {
-		return state.omission == 0 && state.preload.Len() <= protocolsession.MaxHandshakeRootPreloadBytes
-	}
-	return state.omission == 0 || state.omission.Valid()
-}
-
 func (state RootCatalogPreloadState) Present() bool {
-	return state.Valid() && state.preload.Present()
+	return state.preload.Present()
 }
 
-// Preload returns an owned copy of the preloaded synthetic root page when
-// ready, or false when omitted or invalid.
+// Preload returns the immutable preloaded synthetic root page when ready, or
+// false when omitted.
 func (state RootCatalogPreloadState) Preload() (protocolsession.PreloadedRootCatalog, bool) {
-	if !state.Present() {
-		return protocolsession.PreloadedRootCatalog{}, false
-	}
-	cloned, err := protocolsession.NewPreloadedRootCatalog(state.preload.Bytes())
-	if err != nil {
-		return protocolsession.PreloadedRootCatalog{}, false
-	}
-	return cloned, true
+	return state.preload, state.preload.Present()
 }
 
 // Omission returns the sender-side preparation omission reason when no preload
 // is present. The zero value reports RootCatalogPreloadUnavailable.
 func (state RootCatalogPreloadState) Omission() (RootCatalogPreloadOmission, bool) {
-	if !state.Valid() || state.preload.Present() {
+	if state.preload.Present() {
 		return 0, false
 	}
 	if state.omission == 0 {
 		return RootCatalogPreloadUnavailable, true
 	}
 	return state.omission, true
-}
-
-func (state *RootCatalogPreloadState) Destroy() {
-	if state == nil {
-		return
-	}
-	state.preload.Destroy()
-	state.omission = 0
-}
-
-func (state RootCatalogPreloadState) clone() (RootCatalogPreloadState, error) {
-	if !state.Valid() {
-		return RootCatalogPreloadState{}, session.ErrRuntimeConfig
-	}
-	if state.preload.Present() {
-		return RootCatalogPreloadReady(state.preload)
-	}
-	reason, _ := state.Omission()
-	return RootCatalogPreloadOmitted(reason)
 }

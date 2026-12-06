@@ -27,8 +27,9 @@ const (
 
 // PreloadedRootCatalog carries an optional size-bounded opaque root-preload
 // payload exchanged during the v4 handshake (canonically a single-page
-// synthetic-root CatalogPage authenticated outside protocolsession). Its zero
-// value represents an absent preload.
+// synthetic-root CatalogPage authenticated outside protocolsession). Values
+// are immutable once constructed and safe to share across owners without
+// copying; the zero value represents an absent preload.
 type PreloadedRootCatalog struct {
 	payload []byte
 }
@@ -102,14 +103,6 @@ func (p PreloadedRootCatalog) Bytes() []byte {
 		return nil
 	}
 	return append([]byte(nil), p.payload...)
-}
-
-func (p *PreloadedRootCatalog) Destroy() {
-	if p == nil {
-		return
-	}
-	clear(p.payload)
-	p.payload = nil
 }
 
 // SealServerHello atomically signs ServerHello with the exact root-preload

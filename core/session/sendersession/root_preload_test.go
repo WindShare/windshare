@@ -17,8 +17,8 @@ import (
 
 func TestRootCatalogPreloadStateMutualExclusivityAndZeroValue(t *testing.T) {
 	var zero RootCatalogPreloadState
-	if !zero.Valid() || zero.Present() {
-		t.Fatalf("zero state = (valid=%v, present=%v), want (true, false)", zero.Valid(), zero.Present())
+	if zero.Present() {
+		t.Fatal("zero state unexpectedly reported Present() == true")
 	}
 	if _, ok := zero.Preload(); ok {
 		t.Fatal("zero state unexpectedly returned a preload payload")
@@ -29,37 +29,33 @@ func TestRootCatalogPreloadStateMutualExclusivityAndZeroValue(t *testing.T) {
 	}
 
 	raw := []byte("canonical-root-page")
-	preload, err := protocolsession.NewPreloadedRootCatalog(raw)
+	want := append([]byte(nil), raw...)
+	ready, err := RootCatalogPreloadReady(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ready, err := RootCatalogPreloadReady(preload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Mutating or destroying the caller's preload must not corrupt the state.
-	preload.Destroy()
-	if !ready.Valid() || !ready.Present() {
-		t.Fatalf("ready state = (valid=%v, present=%v), want (true, true)", ready.Valid(), ready.Present())
+	// Mutating the caller's input slice or returned bytes must not alter state.
+	raw[0] ^= 0xff
+	if !ready.Present() {
+		t.Fatal("ready state reported Present() == false")
 	}
 	if gotReason, gotOmitted := ready.Omission(); gotOmitted || gotReason != 0 {
 		t.Fatalf("ready state omission = (%v, %v), want (0, false)", gotReason, gotOmitted)
 	}
-	cloned, ok := ready.Preload()
-	if !ok || !bytes.Equal(cloned.Bytes(), raw) {
-		t.Fatalf("ready.Preload() = (%q, %v), want (%q, true)", cloned.Bytes(), ok, raw)
+	gotPreload, ok := ready.Preload()
+	if !ok || !bytes.Equal(gotPreload.Bytes(), want) {
+		t.Fatalf("ready.Preload() = (%q, %v), want (%q, true)", gotPreload.Bytes(), ok, want)
 	}
-	cloned.Destroy()
-	if again, ok := ready.Preload(); !ok || !bytes.Equal(again.Bytes(), raw) {
-		t.Fatalf("destroying returned preload mutated state: (%q, %v)", again.Bytes(), ok)
+	returned := gotPreload.Bytes()
+	returned[0] ^= 0xff
+	if again, ok := ready.Preload(); !ok || !bytes.Equal(again.Bytes(), want) {
+		t.Fatalf("mutating returned bytes corrupted state: (%q, %v)", again.Bytes(), ok)
 	}
 
-	ready.Destroy()
-	if !ready.Valid() || ready.Present() {
-		t.Fatalf("destroyed state = (valid=%v, present=%v), want (true, false)", ready.Valid(), ready.Present())
-	}
-	if gotReason, gotOmitted := ready.Omission(); !gotOmitted || gotReason != RootCatalogPreloadUnavailable {
-		t.Fatalf("destroyed state omission = (%v, %v), want (unavailable, true)", gotReason, gotOmitted)
+	maxRaw := bytes.Repeat([]byte{0x5a}, protocolsession.MaxHandshakeRootPreloadBytes)
+	maxReady, err := RootCatalogPreloadReady(maxRaw)
+	if err != nil || !maxReady.Present() {
+		t.Fatalf("RootCatalogPreloadReady(16KiB) = (present=%v, err=%v), want (true, nil)", maxReady.Present(), err)
 	}
 
 	for _, tc := range []struct {
@@ -75,17 +71,23 @@ func TestRootCatalogPreloadStateMutualExclusivityAndZeroValue(t *testing.T) {
 			t.Fatalf("RootCatalogPreloadOmitted(%v) err = %v", tc.reason, err)
 		}
 		gotReason, gotOmitted := state.Omission()
-		if !state.Valid() || state.Present() || !gotOmitted || gotReason != tc.reason {
-			t.Fatalf("omitted state(%v) = (valid=%v, present=%v, reason=%v, omitted=%v)",
-				tc.reason, state.Valid(), state.Present(), gotReason, gotOmitted)
+		if state.Present() || !gotOmitted || gotReason != tc.reason {
+			t.Fatalf("omitted state(%v) = (present=%v, reason=%v, omitted=%v)",
+				tc.reason, state.Present(), gotReason, gotOmitted)
 		}
 		if gotObs := gotReason.observationReason(); gotObs != tc.want {
 			t.Fatalf("observationReason(%v) = %v, want %v", tc.reason, gotObs, tc.want)
 		}
 	}
 
-	if _, err := RootCatalogPreloadReady(protocolsession.PreloadedRootCatalog{}); !errors.Is(err, session.ErrRuntimeConfig) {
-		t.Fatalf("RootCatalogPreloadReady(empty) err = %v, want ErrRuntimeConfig", err)
+	for name, badPayload := range map[string][]byte{
+		"nil":       nil,
+		"empty":     {},
+		"oversized": make([]byte, protocolsession.MaxHandshakeRootPreloadBytes+1),
+	} {
+		if _, err := RootCatalogPreloadReady(badPayload); !errors.Is(err, session.ErrRuntimeConfig) {
+			t.Fatalf("RootCatalogPreloadReady(%s) err = %v, want ErrRuntimeConfig", name, err)
+		}
 	}
 	for _, invalid := range []RootCatalogPreloadOmission{0, RootCatalogPreloadOmission(99)} {
 		if invalid.Valid() {
@@ -97,7 +99,7 @@ func TestRootCatalogPreloadStateMutualExclusivityAndZeroValue(t *testing.T) {
 	}
 }
 
-func TestNewFactoryRejectsConflictingOrInvalidRootCatalogPreloadStateAndOwnsCopy(t *testing.T) {
+func TestFactoryStopLeavesCallerRootCatalogPreloadStateIntact(t *testing.T) {
 	share, err := catalog.ShareInstanceFromBytes(bytes.Repeat([]byte{0x11}, catalog.IdentityBytes))
 	if err != nil {
 		t.Fatal(err)
@@ -106,65 +108,38 @@ func TestNewFactoryRejectsConflictingOrInvalidRootCatalogPreloadStateAndOwnsCopy
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseConfig := func(state RootCatalogPreloadState) FactoryConfig {
-		return FactoryConfig{
-			ShareInstance:      share,
-			SessionAuthKey:     bytes.Repeat([]byte{0x33}, protocolsession.SessionAuthKeyBytes),
-			SenderPrivateKey:   privateKey,
-			RootCatalogPreload: state,
-			Catalog: CatalogFactoryFunc(func() (*catalogflow.AddressedSenderService, error) {
-				return nil, session.ErrRuntimeConfig
-			}),
-			Content: ContentFactoryFunc(func(protocolsession.ProtocolSessionID) (*contentflow.SenderService, error) {
-				return nil, session.ErrRuntimeConfig
-			}),
-			Peers: PeerHandlerFactoryFunc(func(PeerSession) (PeerHandler, error) {
-				return nil, session.ErrRuntimeConfig
-			}),
-			TerminalConnectivity: TerminalConnectivityFuncs{
-				CleanupFunc: func(context.Context) error { return nil },
-			},
-		}
-	}
-
-	preload, err := protocolsession.NewPreloadedRootCatalog([]byte("root-page"))
+	ready, err := RootCatalogPreloadReady([]byte("root-page"))
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	for name, invalid := range map[string]RootCatalogPreloadState{
-		"preload_and_unavailable":   {preload: preload, omission: RootCatalogPreloadUnavailable},
-		"preload_and_multi_page":    {preload: preload, omission: RootCatalogPreloadMultiPage},
-		"preload_and_exceeds_limit": {preload: preload, omission: RootCatalogPreloadExceedsLimit},
-		"preload_and_unknown":       {preload: preload, omission: RootCatalogPreloadOmission(99)},
-		"omitted_unknown_reason":    {omission: RootCatalogPreloadOmission(99)},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if invalid.Valid() || invalid.Present() {
-				t.Fatalf("invalid state = (valid=%v, present=%v), want (false, false)", invalid.Valid(), invalid.Present())
-			}
-			if _, omitted := invalid.Omission(); omitted {
-				t.Fatal("invalid state unexpectedly reported an omission reason")
-			}
-			if _, err := NewFactory(baseConfig(invalid)); !errors.Is(err, session.ErrRuntimeConfig) {
-				t.Fatalf("NewFactory(%s) err = %v, want ErrRuntimeConfig", name, err)
-			}
-		})
-	}
-
-	ready, err := RootCatalogPreloadReady(preload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	factory, err := NewFactory(baseConfig(ready))
+	factory, err := NewFactory(FactoryConfig{
+		ShareInstance:      share,
+		SessionAuthKey:     bytes.Repeat([]byte{0x33}, protocolsession.SessionAuthKeyBytes),
+		SenderPrivateKey:   privateKey,
+		RootCatalogPreload: ready,
+		Catalog: CatalogFactoryFunc(func() (*catalogflow.AddressedSenderService, error) {
+			return nil, session.ErrRuntimeConfig
+		}),
+		Content: ContentFactoryFunc(func(protocolsession.ProtocolSessionID) (*contentflow.SenderService, error) {
+			return nil, session.ErrRuntimeConfig
+		}),
+		Peers: PeerHandlerFactoryFunc(func(PeerSession) (PeerHandler, error) {
+			return nil, session.ErrRuntimeConfig
+		}),
+		TerminalConnectivity: TerminalConnectivityFuncs{
+			CleanupFunc: func(context.Context) error { return nil },
+		},
+	})
 	if err != nil {
 		t.Fatalf("NewFactory(ready) err = %v", err)
 	}
 	if err := factory.Stop(context.Background(), "done"); err != nil {
 		t.Fatalf("factory.Stop err = %v", err)
 	}
-	// Stopping the factory destroys only the factory's owned copy.
 	if got, ok := ready.Preload(); !ok || !bytes.Equal(got.Bytes(), []byte("root-page")) {
-		t.Fatalf("caller preload state corrupted by factory.Stop: (%q, %v)", got.Bytes(), ok)
+		t.Fatalf("caller preload state altered by factory.Stop: (%q, %v)", got.Bytes(), ok)
+	}
+	if factory.rootCatalogPreload.Present() {
+		t.Fatal("factory.Stop did not release retained rootCatalogPreload reference")
 	}
 }

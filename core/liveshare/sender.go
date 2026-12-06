@@ -187,7 +187,6 @@ func prepareSender(
 		return nil, err
 	}
 	if err := prepareSenderContent(config, random, sender, authority, dependencies); err != nil {
-		catalogState.rootCatalogPreload.Destroy()
 		return nil, err
 	}
 	commitSenderPreparation(sender, authority, catalogState)
@@ -361,12 +360,7 @@ func extractHandshakeRootPreload(
 	if len(raw) > protocolsession.MaxHandshakeRootPreloadBytes {
 		return sendersession.RootCatalogPreloadOmitted(sendersession.RootCatalogPreloadExceedsLimit)
 	}
-	preload, err := protocolsession.NewPreloadedRootCatalog(raw)
-	if err != nil {
-		return sendersession.RootCatalogPreloadState{}, err
-	}
-	defer preload.Destroy()
-	return sendersession.RootCatalogPreloadReady(preload)
+	return sendersession.RootCatalogPreloadReady(raw)
 }
 
 func sealPreparedDescriptor(

@@ -55,7 +55,6 @@ func TestSealServerHelloWithRootPreloadRoundTripAndAdversarialEdges(t *testing.T
 		t.Fatalf("derive receiver session with preload: %v", err)
 	}
 	defer receiverKeys.Destroy()
-	defer openedPreload.Destroy()
 
 	assertBytes(t, "root preload", openedPreload.Bytes(), preloadBytes)
 	if !receiverKeys.ProtocolSessionID().Equal(senderKeys.ProtocolSessionID()) ||
@@ -206,11 +205,11 @@ func TestSealServerHelloWithRootPreloadRoundTripAndAdversarialEdges(t *testing.T
 		t.Fatalf("open max preload: %v", err)
 	}
 	defer maxReceiverKeys.Destroy()
-	assertBytes(t, "max root preload", openedMax.Bytes(), maxPreloadBytes)
-	openedMax.Destroy()
-	if openedMax.Present() {
-		t.Fatal("Destroy did not clear preloaded root catalog")
-	}
+	gotMax := openedMax.Bytes()
+	assertBytes(t, "max root preload", gotMax, maxPreloadBytes)
+	// PreloadedRootCatalog is an immutable value; mutating returned bytes must not alter it.
+	gotMax[0] ^= 0xff
+	assertBytes(t, "max root preload immutable", openedMax.Bytes(), maxPreloadBytes)
 
 	noPreloadServer, noPreloadKeys, err := SealServerHello(admitted, senderNonce, senderPrivate, 3, signingKey, authKey, PreloadedRootCatalog{})
 	if err != nil {
