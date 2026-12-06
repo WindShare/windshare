@@ -61,11 +61,11 @@ export interface CatalogClientOptions {
   readonly store?: CatalogPageStore
   readonly now?: () => number
   /**
-   * Bounds concurrent primary directory operations (`loadDirectory`,
-   * `browsePage`, `scanDirectory`, and `findEntry`, queuing fairly when full)
-   * and sets the page-pipeline window budget (`speculativeLimit = limit - 1`
-   * when `limit > 2`). Primary page fetches bypass speculative throttling for
-   * liveness and single-RTT interactivity, while speculative lookahead pauses.
+   * Bounds concurrent wire `fetchPage` RPCs across `loadDirectory`,
+   * `browsePage`, `scanDirectory`, and `findEntry` (with interactive browse
+   * prioritized fairly per page and speculative lookahead capped at
+   * `limit - 1` when `limit > 2`), and caps concurrent `loadDirectory` staging
+   * transactions without letting multi-page loads block interactive browsing.
    */
   readonly maximumConcurrentLoads?: number
   readonly browseCacheLimits?: CatalogBrowseCacheLimits
@@ -75,7 +75,7 @@ interface DirectoryLoadCall {
   readonly controller: AbortController
   readonly promise: Promise<CommittedDirectory>
   waiters: number
-  /** Active waiters carrying `explicitRetry: true`, evaluated on budget wakeup. */
+  /** Active waiters carrying `explicitRetry: true`, evaluated on admission wakeup. */
   explicitRetryWaiters: number
 }
 
@@ -315,20 +315,34 @@ export class CatalogClient {
     call: DirectoryLoadCall,
     signal: AbortSignal,
   ): Promise<CommittedDirectory> {
-    const releaseBudget = await this.#fetcher.acquirePrimaryBudget('load', signal)
+    let releaseGate: (() => void) | undefined
+    const tryReserveGate = (): boolean => {
+      releaseGate ??= this.#fetcher.tryAcquireDirectoryLoadGate()
+      return releaseGate !== undefined
+    }
+    const ensureGate = async (): Promise<void> => {
+      releaseGate ??= this.#fetcher.tryAcquireDirectoryLoadGate()
+        ?? await this.#fetcher.acquireDirectoryLoadGate(signal)
+    }
+    let staging: CatalogDirectoryStaging | undefined
+    const ensureStaging = (): CatalogDirectoryStaging => {
+      staging ??= this.#fetcher.state.store.begin(directoryIdText)
+      return staging
+    }
     try {
       this.#fetcher.state.requireOpen()
       signal.throwIfAborted()
       const committed = this.#fetcher.state.store.loadDirectory(directoryIdText)
       if (committed !== undefined) return committed
-      this.#fetcher.state.checkCachedFailure(directoryIdText, call.explicitRetryWaiters > 0)
-      const staging = this.#fetcher.state.store.begin(directoryIdText)
       try {
         try {
           return await this.#stageAndCommitDirectory(
-            staging,
             directoryId,
             directoryIdText,
+            call,
+            tryReserveGate,
+            ensureGate,
+            ensureStaging,
             signal,
           )
         } catch (error) {
@@ -339,18 +353,21 @@ export class CatalogClient {
           throw error
         }
       } catch (error) {
-        this.#cleanupFailedLoad(staging, directoryIdText, error)
+        this.#cleanupFailedLoad(staging)
         throw error
       }
     } finally {
-      releaseBudget()
+      releaseGate?.()
     }
   }
 
   async #stageAndCommitDirectory(
-    staging: CatalogDirectoryStaging,
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
+    call: DirectoryLoadCall,
+    tryReserveGate: () => boolean,
+    ensureGate: () => Promise<void>,
+    ensureStaging: () => CatalogDirectoryStaging,
     signal: AbortSignal,
   ): Promise<CommittedDirectory> {
     const validator = new DirectoryPageChainValidator({
@@ -361,19 +378,78 @@ export class CatalogClient {
     const acceptPage = (page: CatalogPage): void => {
       signal.throwIfAborted()
       this.#fetcher.state.acceptValidatedPage(validator, page)
-      this.#fetcher.state.stageAuthenticatedPage(staging, page, signal)
+      this.#fetcher.state.stageAuthenticatedPage(ensureStaging(), page, signal)
       terminalPage = page
     }
+    const commitIfComplete = (expectedPageCount: number): CommittedDirectory => {
+      if (terminalPage === undefined || !terminalPage.terminal) {
+        throw new CatalogProtocolViolation(
+          new CatalogClientError('Catalog directory has no terminal page within its limit'),
+        )
+      }
+      const committed = Object.freeze({
+        directoryIdText,
+        generationText: terminalPage.generationText,
+        directoryId: terminalPage.directoryId.slice(),
+        generation: terminalPage.generation.slice(),
+        pageCount: expectedPageCount,
+        entryCount: validator.entryCount,
+        omittedCount: terminalPage.omittedCount,
+        terminalCommitment: terminalPage.objectCommitment.slice(),
+      })
+      signal.throwIfAborted()
+      this.#fetcher.state.commitDirectory(ensureStaging(), committed)
+      return committed
+    }
 
-    const firstPage = await this.#fetcher.fetchHeldFirstPage(
+    const first = await this.#fetcher.fetchPrimaryFirstPage(
       directoryId,
       directoryIdText,
-      signal,
+      {
+        signal,
+        beforeDispatch: () => {
+          this.#fetcher.state.checkCachedFailure(directoryIdText, call.explicitRetryWaiters > 0)
+          if (tryReserveGate()) {
+            ensureStaging()
+          }
+        },
+      },
     )
-    acceptPage(firstPage)
-    // Clear any superseded retryable failure only after an authenticated page 0
-    // passes validation and staging, matching browsePage's post-validation semantics.
-    this.#fetcher.state.clearSupersededFailure(directoryIdText)
+    let firstPage: CatalogPage
+    let deferredFirstPage = false
+    try {
+      signal.throwIfAborted()
+      if (first.object.kind === 'failure') {
+        this.#fetcher.state.recordDirectoryFailure(directoryIdText, first.object.failure)
+        throw new DirectoryFailureError(first.object.failure)
+      }
+      firstPage = first.object.page
+      if (firstPage.pageCount === 1 || tryReserveGate()) {
+        acceptPage(firstPage)
+        // Clear any superseded retryable failure only after an authenticated page 0
+        // passes validation and staging, matching browsePage's post-validation semantics.
+        this.#fetcher.state.clearSupersededFailure(directoryIdText)
+        if (firstPage.pageCount === 1) {
+          return commitIfComplete(1)
+        }
+      } else {
+        deferredFirstPage = true
+      }
+    } finally {
+      first.finish()
+    }
+
+    if (deferredFirstPage) {
+      // Wait for a staging gate slot only after releasing page 0's wire slot so
+      // in-progress directory loads can finish without deadlock.
+      await ensureGate()
+      this.#fetcher.state.requireOpen()
+      signal.throwIfAborted()
+      const committedWhileWaiting = this.#fetcher.state.store.loadDirectory(directoryIdText)
+      if (committedWhileWaiting !== undefined) return committedWhileWaiting
+      acceptPage(firstPage)
+      this.#fetcher.state.clearSupersededFailure(directoryIdText)
+    }
 
     const expectedPageCount = firstPage.pageCount
     let nextPageIndex = 1
@@ -383,22 +459,25 @@ export class CatalogClient {
       acceptPage(cached)
       nextPageIndex += 1
     }
+    let committed: CommittedDirectory | undefined
     if (nextPageIndex < expectedPageCount) {
       const generation = firstPage.generation.slice()
       await runBoundedPagePipeline({
         pageCount: expectedPageCount,
         startPageIndex: nextPageIndex,
-        slots: this.#fetcher.pageSlots,
+        windowSize: this.#fetcher.pipelineWindowSize,
+        subscribeWake: (listener) => this.#fetcher.subscribePipelineWake(listener),
         signal,
-        fetchPage: (pageIndex, workerSignal) =>
-          this.#fetcher.fetchHeldContinuationPage(
+        startPage: (pageIndex, mode, workerSignal) =>
+          this.#fetcher.startPipelinePage(
             directoryId,
             directoryIdText,
             generation,
             pageIndex,
+            mode,
             workerSignal,
           ),
-        consumePage: async (_pageIndex, opened) => {
+        consumePage: (pageIndex, opened) => {
           signal.throwIfAborted()
           if (opened.kind !== 'page') {
             throw new CatalogProtocolViolation(
@@ -406,37 +485,18 @@ export class CatalogClient {
             )
           }
           acceptPage(opened.page)
+          // Commit synchronously before the final page releases its wire slot
+          // so any queued waiter waking up sees the committed directory immediately.
+          if (pageIndex === expectedPageCount - 1) {
+            committed = commitIfComplete(expectedPageCount)
+          }
         },
       })
     }
-    if (terminalPage === undefined || !terminalPage.terminal) {
-      throw new CatalogProtocolViolation(
-        new CatalogClientError('Catalog directory has no terminal page within its limit'),
-      )
-    }
-    const committed = Object.freeze({
-      directoryIdText,
-      generationText: terminalPage.generationText,
-      directoryId: terminalPage.directoryId.slice(),
-      generation: terminalPage.generation.slice(),
-      pageCount: expectedPageCount,
-      entryCount: validator.entryCount,
-      omittedCount: terminalPage.omittedCount,
-      terminalCommitment: terminalPage.objectCommitment.slice(),
-    })
-    signal.throwIfAborted()
-    this.#fetcher.state.commitDirectory(staging, committed)
-    return committed
+    return committed ?? commitIfComplete(expectedPageCount)
   }
 
-  #cleanupFailedLoad(
-    staging: CatalogDirectoryStaging,
-    directoryIdText: string,
-    error: unknown,
-  ): void {
-    staging.abort()
-    if (error instanceof DirectoryFailureError) {
-      this.#fetcher.state.recordDirectoryFailure(directoryIdText, error.failure)
-    }
+  #cleanupFailedLoad(staging: CatalogDirectoryStaging | undefined): void {
+    staging?.abort()
   }
 }

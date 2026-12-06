@@ -3,18 +3,16 @@ import { encodeBase64Url } from '../crypto/bytes'
 import { CborError } from '../protocol/cbor'
 import { CatalogState } from './catalog-state'
 import {
-  awaitWithAbort,
   CatalogClientError,
   CatalogProtocolViolation,
-  DirectoryFailureError,
   type CatalogOperationClient,
   type CatalogScanProgress,
   type CatalogScanProgressListener,
 } from './errors'
 import {
-  CatalogPageSlotPool,
-  PrimaryAdmissionPool,
-  type PrimaryAdmissionPriority,
+  DirectoryLoadGate,
+  type PipelineFetchMode,
+  type PipelinePageSettlement,
 } from './page-pipeline'
 import type { CatalogPageStore } from './page-store'
 import {
@@ -25,12 +23,19 @@ import {
   type CatalogPageRequest,
   type ShareDescriptor,
 } from './records'
+import {
+  rejectedPrecondition,
+  WireFlightPool,
+  type SettledFlightValue,
+  type WireFlight,
+} from './wire-flights'
 
 export { identityText, requireNonNegativePageIndex } from './catalog-state'
 
 export const MAXIMUM_CONCURRENT_DIRECTORY_LOADS = 4
 
 const NEVER_ABORTED_SIGNAL = new AbortController().signal
+const NOOP_FINISH = (): void => undefined
 
 export interface CatalogPageFetcherOptions {
   readonly descriptor: ShareDescriptor
@@ -41,56 +46,50 @@ export interface CatalogPageFetcherOptions {
   readonly browseCacheLimits?: CatalogBrowseCacheLimits
 }
 
-export interface AbortReleaseHandoff {
-  release(): void
-}
-
 export interface InteractivePageFetchOptions {
   readonly signal: AbortSignal | undefined
   readonly explicitRetry: boolean
   readonly startEpoch: number
-  readonly handoff?: AbortReleaseHandoff
+}
+
+export interface PrimaryFirstPageOptions {
+  readonly signal: AbortSignal | undefined
+  readonly allowCommittedCache?: boolean
+  readonly beforeDispatch?: () => void
+}
+
+export interface SettledCatalogObject {
+  readonly object: CatalogObject
+  readonly finish: () => void
 }
 
 export type InteractiveFetchResult =
-  | { readonly kind: 'object'; readonly object: CatalogObject }
+  | { readonly kind: 'object'; readonly object: CatalogObject; readonly finish: () => void }
   | { readonly kind: 'cached'; readonly page: CatalogPage }
   | { readonly kind: 'invalidated' }
 
 export type SpeculativeFetchResult =
-  | { readonly kind: 'object'; readonly object: CatalogObject }
+  | { readonly kind: 'object'; readonly object: CatalogObject; readonly finish: () => void }
   | { readonly kind: 'skipped' }
-
-interface WirePageFlight {
-  readonly key: string
-  readonly generationText: string | undefined
-  readonly controller: AbortController
-  readonly promise: Promise<CatalogObject>
-  waiters: number
-  settled: boolean
-}
 
 /**
  * Unified async page-fetch, per-(dir, page) in-flight deduplication, and
- * primary/speculative concurrency admission engine shared by `loadDirectory`,
- * `browsePage` / `BrowseSession`, and `scanDirectory`.
+ * wire-slot concurrency engine shared by `loadDirectory`, `browsePage` /
+ * `BrowseSession`, `scanDirectory`, and `findEntry`.
  *
- * Invariant: `#flights` ONLY tracks already-admitted wire-active fetches (never
- * requests still queued in `PrimaryAdmissionPool`), so slot-holding callers
- * (`loadDirectory` / `scanDirectory`) joining an active flight can never deadlock.
+ * Invariants:
+ * - Wire concurrency and deduplication live inside `#wireFlights`: every active
+ *   wire flight owns exactly one slot, while cache hits and flight joins consume 0.
+ * - `#loadGate` bounds concurrent `loadDirectory` staging transactions without
+ *   blocking interactive `browsePage` or streaming scans.
  */
 export class CatalogPageFetcher {
   readonly state: CatalogState
-  readonly pageSlots: CatalogPageSlotPool
   readonly maximumConcurrentLoads: number
-  readonly #primaryBudget: PrimaryAdmissionPool
+  readonly #loadGate: DirectoryLoadGate
+  readonly #wireFlights: WireFlightPool<CatalogObject>
   readonly #operations: CatalogOperationClient
   readonly #progressListeners = new Set<CatalogScanProgressListener>()
-  /** Joinable, non-aborted wire-active fetches keyed by `${directoryIdText}#${pageIndex}`. */
-  readonly #flights = new Map<string, WirePageFlight>()
-  /** All unsettled wire fetches, including detached aborted flights pending close cleanup. */
-  readonly #pendingFlights = new Set<WirePageFlight>()
-  #activeSpeculativeFetches = 0
 
   constructor(options: CatalogPageFetcherOptions) {
     const maximum = options.maximumConcurrentLoads ?? MAXIMUM_CONCURRENT_DIRECTORY_LOADS
@@ -104,9 +103,17 @@ export class CatalogPageFetcher {
       ...(options.browseCacheLimits === undefined ? {} : { browseCacheLimits: options.browseCacheLimits }),
     })
     this.maximumConcurrentLoads = maximum
-    this.#primaryBudget = new PrimaryAdmissionPool(maximum)
-    this.pageSlots = new CatalogPageSlotPool(maximum)
+    this.#loadGate = new DirectoryLoadGate(maximum)
+    this.#wireFlights = new WireFlightPool<CatalogObject>(maximum)
     this.#operations = options.operations
+  }
+
+  get pipelineWindowSize(): number {
+    return this.#wireFlights.speculativeLimit
+  }
+
+  subscribePipelineWake(listener: () => void): () => void {
+    return this.#wireFlights.subscribeSpeculativeWake(listener)
   }
 
   subscribeScanProgress(listener: CatalogScanProgressListener): () => void {
@@ -115,14 +122,16 @@ export class CatalogPageFetcher {
     return () => this.#progressListeners.delete(listener)
   }
 
-  /** Reserves one primary directory-level concurrency unit, queuing fairly when full. */
-  async acquirePrimaryBudget(
-    priority: PrimaryAdmissionPriority,
-    signal: AbortSignal,
-  ): Promise<() => void> {
+  /** Synchronously reserves one `loadDirectory` staging slot when immediately free. */
+  tryAcquireDirectoryLoadGate(): (() => void) | undefined {
+    return this.#loadGate.tryAcquire()
+  }
+
+  /** Reserves one `loadDirectory` staging concurrency unit without blocking interactive browse. */
+  async acquireDirectoryLoadGate(signal: AbortSignal): Promise<() => void> {
     this.state.requireOpen()
     signal.throwIfAborted()
-    const release = await this.#primaryBudget.acquire(priority, signal)
+    const release = await this.#loadGate.acquire(signal)
     if (this.state.closed || signal.aborted) {
       release()
       signal.throwIfAborted()
@@ -139,81 +148,105 @@ export class CatalogPageFetcher {
   }
 
   /**
-   * Fetches page 0 for callers holding a primary directory budget (`loadDirectory`,
-   * `scanDirectory`, `findEntry`), acquiring a primary page slot around the RPC
-   * and unwrapping authenticated directory failures.
+   * Fetches page 0 for `loadDirectory` / `scanDirectory` / `findEntry`, reusing
+   * cached pages and active wire flights with 0 extra slots, and acquiring a
+   * flight-owned primary wire slot only when dispatching a new RPC.
    */
-  async fetchHeldFirstPage(
+  async fetchPrimaryFirstPage(
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
-    signal: AbortSignal | undefined,
-  ): Promise<CatalogPage> {
-    const cached = this.state.peekUncommittedPage(directoryIdText, 0)
-    if (cached !== undefined) return cached
-    const releaseFirstSlot = this.pageSlots.acquirePrimary()
-    let first: CatalogObject
-    try {
-      first = await this.fetchHeldPage(
-        directoryIdText,
-        { directoryId, pageIndex: 0 },
-        signal,
-      )
-    } finally {
-      releaseFirstSlot()
-    }
-    signal?.throwIfAborted()
-    if (first.kind === 'failure') {
-      throw new DirectoryFailureError(first.failure)
-    }
-    return first.page
-  }
-
-  /**
-   * Reuses a cached uncommitted continuation page or fetches/joins an active
-   * wire flight for a caller already holding a bounded pipeline slot.
-   */
-  fetchHeldContinuationPage(
-    directoryId: Uint8Array<ArrayBuffer>,
-    directoryIdText: string,
-    generation: Uint8Array<ArrayBuffer>,
-    pageIndex: number,
-    signal: AbortSignal | undefined,
-  ): Promise<CatalogObject> {
-    const cached = this.state.peekUncommittedPage(directoryIdText, pageIndex)
+    options: PrimaryFirstPageOptions,
+  ): Promise<SettledCatalogObject> {
+    this.state.requireOpen()
+    options.signal?.throwIfAborted()
+    const readCached = (): CatalogPage | undefined => (
+      options.allowCommittedCache
+        ? this.state.peekPage(directoryIdText, 0)
+        : this.state.peekUncommittedPage(directoryIdText, 0)
+    )
+    const cached = readCached()
     if (cached !== undefined) {
-      return Promise.resolve({ kind: 'page', page: cached })
+      return { object: { kind: 'page', page: cached }, finish: NOOP_FINISH }
     }
-    return this.fetchHeldPage(
+
+    const request: CatalogPageRequest = { directoryId, pageIndex: 0 }
+    const key = flightKey(directoryIdText, 0)
+    const joined = this.#wireFlights.joinActive(key, undefined, options.signal)
+    if (joined !== undefined) {
+      options.beforeDispatch?.()
+      return toSettledObject(await joined)
+    }
+
+    const immediateSlot = this.#wireFlights.tryAcquirePrimary()
+    if (immediateSlot !== undefined) {
+      return this.#dispatchPrimaryFirstPage(
+        directoryIdText,
+        key,
+        request,
+        immediateSlot,
+        readCached,
+        options,
+      )
+    }
+
+    const releaseSlot = await this.#wireFlights.acquirePrimary(options.signal ?? NEVER_ABORTED_SIGNAL)
+    return this.#dispatchPrimaryFirstPage(
       directoryIdText,
-      { directoryId, generation, pageIndex },
-      signal,
+      key,
+      request,
+      releaseSlot,
+      readCached,
+      options,
     )
   }
 
   /**
-   * Fetches or joins an active wire flight for callers that already hold their
-   * concurrency budget and page slot (`loadDirectory` and `scanDirectory`).
+   * Starts a continuation page for `runBoundedPagePipeline`.
+   * Cache hits and active wire-flight joins proceed with 0 extra slots.
+   * New wire RPCs own their slot inside `WireFlightPool`: `'speculative'`
+   * returns `undefined` when busy, while `'head'` acquires immediately when
+   * free or waits fairly on `#wireFlights`.
    */
-  fetchHeldPage(
+  startPipelinePage(
+    directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
-    request: CatalogPageRequest,
-    signal: AbortSignal | undefined,
-  ): Promise<CatalogObject> {
-    this.state.requireOpen()
-    signal?.throwIfAborted()
-    const requestGenText = generationTextOf(request)
-    const existing = this.#activeFlight(directoryIdText, request.pageIndex, requestGenText)
-    if (existing !== undefined) {
-      return this.#awaitFlight(existing, signal)
+    generation: Uint8Array<ArrayBuffer>,
+    pageIndex: number,
+    mode: PipelineFetchMode,
+    signal: AbortSignal,
+  ): Promise<PipelinePageSettlement<CatalogObject>> | undefined {
+    if (this.state.closed || signal.aborted) {
+      if (mode === 'speculative') return undefined
+      return rejectedPrecondition(signal)
     }
-    const flight = this.#launchWireFlight(directoryIdText, request, requestGenText, undefined)
-    return this.#awaitFlight(flight, signal)
+    const cached = this.state.peekUncommittedPage(directoryIdText, pageIndex)
+    if (cached !== undefined) {
+      return Promise.resolve({ value: { kind: 'page', page: cached }, finish: NOOP_FINISH })
+    }
+    const request: CatalogPageRequest = { directoryId, generation, pageIndex }
+    const requestGenText = generationTextOf(request)
+    const key = flightKey(directoryIdText, pageIndex)
+    const joined = this.#wireFlights.joinActive(key, requestGenText, signal)
+    if (joined !== undefined) {
+      return joined
+    }
+    if (mode === 'speculative') {
+      const releaseSlot = this.#wireFlights.tryAcquireSpeculative()
+      if (releaseSlot === undefined) return undefined
+      return this.#launchWireFlight(directoryIdText, key, request, requestGenText, releaseSlot, signal)
+    }
+    const immediateSlot = this.#wireFlights.tryAcquirePrimary()
+    if (immediateSlot !== undefined) {
+      return this.#launchWireFlight(directoryIdText, key, request, requestGenText, immediateSlot, signal)
+    }
+    return this.#fetchPrimaryPipelinePage(directoryIdText, key, request, requestGenText, signal)
   }
 
   /**
    * Fetches or joins an active wire flight for interactive `browsePage`,
-   * adopting matching active flights before queuing and re-checking epoch,
-   * failure, and cache state after admission wakeup.
+   * adopting matching active flights before queuing, coalescing queued
+   * generation-pinned continuation requests onto matching flights, and
+   * re-checking epoch, failure, and cache state upon wire-slot wakeup.
    */
   async fetchInteractivePage(
     directoryIdText: string,
@@ -223,55 +256,47 @@ export class CatalogPageFetcher {
     this.state.requireOpen()
     options.signal?.throwIfAborted()
     const requestGenText = generationTextOf(request)
-    const existing = this.#activeFlight(directoryIdText, request.pageIndex, requestGenText)
-    if (existing !== undefined) {
-      const object = await this.#awaitFlight(existing, options.signal, options.handoff)
-      return { kind: 'object', object }
+    const key = flightKey(directoryIdText, request.pageIndex)
+    const joined = this.#wireFlights.joinActive(key, requestGenText, options.signal)
+    if (joined !== undefined) {
+      return { kind: 'object', ...toSettledObject(await joined) }
     }
-    // No active flight matched; release any unrelated prior session handle before
-    // queueing or dispatching the new RPC.
-    options.handoff?.release()
 
-    const releaseBudget = await this.acquirePrimaryBudget(
-      'interactive',
-      options.signal ?? NEVER_ABORTED_SIGNAL,
-    )
-    let budgetOwnedByFlight = false
-    try {
-      const preDispatch = this.#checkPostWakeupState(
+    const immediateSlot = this.#wireFlights.tryAcquirePrimary()
+    if (immediateSlot !== undefined) {
+      return this.#dispatchInteractiveAfterAdmission(
         directoryIdText,
-        request.pageIndex,
-        requestGenText,
-        options,
-      )
-      if (preDispatch.kind === 'invalidated' || preDispatch.kind === 'cached') {
-        return preDispatch
-      }
-      if (preDispatch.kind === 'join') {
-        releaseBudget()
-        budgetOwnedByFlight = true
-        const object = await this.#awaitFlight(preDispatch.flight, options.signal)
-        return { kind: 'object', object }
-      }
-      const releaseSlot = this.pageSlots.acquirePrimary()
-      budgetOwnedByFlight = true
-      const releaseWireResources = makeOneShotRelease(() => {
-        releaseSlot()
-        releaseBudget()
-      })
-      const flight = this.#launchWireFlight(
-        directoryIdText,
+        key,
         request,
         requestGenText,
-        releaseWireResources,
+        immediateSlot,
+        options,
       )
-      const object = await this.#awaitFlight(flight, options.signal)
-      return { kind: 'object', object }
-    } finally {
-      if (!budgetOwnedByFlight) {
-        releaseBudget()
-      }
     }
+
+    const admission = await this.#wireFlights.acquireOrJoin(
+      key,
+      requestGenText,
+      'interactive',
+      options.signal ?? NEVER_ABORTED_SIGNAL,
+      () => this.state.directoryEpoch(directoryIdText) === options.startEpoch,
+    )
+    if (admission.kind === 'joined') {
+      const settled = await this.#wireFlights.awaitReserved(
+        admission.flight,
+        options.signal,
+        admission.releaseWaiter,
+      )
+      return { kind: 'object', ...toSettledObject(settled) }
+    }
+    return this.#dispatchInteractiveAfterAdmission(
+      directoryIdText,
+      key,
+      request,
+      requestGenText,
+      admission.releaseSlot,
+      options,
+    )
   }
 
   /**
@@ -285,42 +310,36 @@ export class CatalogPageFetcher {
   ): Promise<SpeculativeFetchResult> {
     if (this.state.closed || signal?.aborted) return { kind: 'skipped' }
     const requestGenText = generationTextOf(request)
-    const existing = this.#activeFlight(directoryIdText, request.pageIndex, requestGenText)
-    if (existing !== undefined) {
-      const object = await this.#awaitFlight(existing, signal)
-      return { kind: 'object', object }
+    const key = flightKey(directoryIdText, request.pageIndex)
+    const joined = this.#wireFlights.joinActive(key, requestGenText, signal)
+    if (joined !== undefined) {
+      return { kind: 'object', ...toSettledObject(await joined) }
     }
-    const releaseSpeculative = this.#tryAcquireSpeculativeSlot()
-    if (releaseSpeculative === undefined) {
+    const releaseSlot = this.#wireFlights.tryAcquireSpeculative()
+    if (releaseSlot === undefined) {
       return { kind: 'skipped' }
     }
-    const flight = this.#launchWireFlight(
+    const settled = await this.#launchWireFlight(
       directoryIdText,
+      key,
       request,
       requestGenText,
-      releaseSpeculative,
+      releaseSlot,
+      signal,
     )
-    const object = await this.#awaitFlight(flight, signal)
-    return { kind: 'object', object }
+    return { kind: 'object', ...toSettledObject(settled) }
   }
 
   beginClose(reason: unknown): boolean {
     if (!this.state.markClosed()) return false
     this.#progressListeners.clear()
-    this.#primaryBudget.close(reason)
+    this.#loadGate.close(reason)
+    this.#wireFlights.beginClose(reason)
     return true
   }
 
   abortAndCollectPending(reason: unknown): readonly Promise<unknown>[] {
-    this.#flights.clear()
-    const pending: Promise<unknown>[] = []
-    for (const flight of this.#pendingFlights) {
-      if (!flight.controller.signal.aborted) {
-        flight.controller.abort(reason)
-      }
-      pending.push(flight.promise)
-    }
-    return pending
+    return this.#wireFlights.abortAndCollectPending(reason)
   }
 
   finishClose(pending: readonly Promise<unknown>[]): void {
@@ -337,8 +356,132 @@ export class CatalogPageFetcher {
       .catch(() => undefined)
   }
 
+  async #dispatchPrimaryFirstPage(
+    directoryIdText: string,
+    key: string,
+    request: CatalogPageRequest,
+    releaseSlot: () => void,
+    readCached: () => CatalogPage | undefined,
+    options: PrimaryFirstPageOptions,
+  ): Promise<SettledCatalogObject> {
+    let slotOwnedByFlight = false
+    try {
+      this.state.requireOpen()
+      options.signal?.throwIfAborted()
+      const cached = readCached()
+      if (cached !== undefined) {
+        return { object: { kind: 'page', page: cached }, finish: NOOP_FINISH }
+      }
+      options.beforeDispatch?.()
+      const joined = this.#wireFlights.joinActive(key, undefined, options.signal)
+      if (joined !== undefined) {
+        releaseSlot()
+        slotOwnedByFlight = true
+        return toSettledObject(await joined)
+      }
+      slotOwnedByFlight = true
+      return toSettledObject(await this.#launchWireFlight(
+        directoryIdText,
+        key,
+        request,
+        undefined,
+        releaseSlot,
+        options.signal,
+      ))
+    } finally {
+      if (!slotOwnedByFlight) {
+        releaseSlot()
+      }
+    }
+  }
+
+  async #fetchPrimaryPipelinePage(
+    directoryIdText: string,
+    key: string,
+    request: CatalogPageRequest,
+    requestGenText: string | undefined,
+    signal: AbortSignal,
+  ): Promise<PipelinePageSettlement<CatalogObject>> {
+    const admission = await this.#wireFlights.acquireOrJoin(key, requestGenText, 'primary', signal)
+    if (admission.kind === 'joined') {
+      return this.#wireFlights.awaitReserved(admission.flight, signal, admission.releaseWaiter)
+    }
+    let slotOwnedByFlight = false
+    try {
+      this.state.requireOpen()
+      signal.throwIfAborted()
+      const cached = this.state.peekUncommittedPage(directoryIdText, request.pageIndex)
+      if (cached !== undefined) {
+        return { value: { kind: 'page', page: cached }, finish: NOOP_FINISH }
+      }
+      const joined = this.#wireFlights.joinActive(key, requestGenText, signal)
+      if (joined !== undefined) {
+        admission.releaseSlot()
+        slotOwnedByFlight = true
+        return await joined
+      }
+      slotOwnedByFlight = true
+      return await this.#launchWireFlight(
+        directoryIdText,
+        key,
+        request,
+        requestGenText,
+        admission.releaseSlot,
+        signal,
+      )
+    } finally {
+      if (!slotOwnedByFlight) {
+        admission.releaseSlot()
+      }
+    }
+  }
+
+  async #dispatchInteractiveAfterAdmission(
+    directoryIdText: string,
+    key: string,
+    request: CatalogPageRequest,
+    requestGenText: string | undefined,
+    releaseSlot: () => void,
+    options: InteractivePageFetchOptions,
+  ): Promise<InteractiveFetchResult> {
+    let slotOwnedByFlight = false
+    try {
+      const preDispatch = this.#checkPostWakeupState(
+        directoryIdText,
+        key,
+        request.pageIndex,
+        requestGenText,
+        options,
+      )
+      if (preDispatch.kind === 'invalidated' || preDispatch.kind === 'cached') {
+        return preDispatch
+      }
+      if (preDispatch.kind === 'join') {
+        releaseSlot()
+        slotOwnedByFlight = true
+        const settled = await this.#wireFlights.awaitFlight(preDispatch.flight, options.signal)
+        return { kind: 'object', ...toSettledObject(settled) }
+      }
+      slotOwnedByFlight = true
+      const settled = await this.#launchWireFlight(
+        directoryIdText,
+        key,
+        request,
+        requestGenText,
+        releaseSlot,
+        options.signal,
+      )
+      return { kind: 'object', ...toSettledObject(settled) }
+    } finally {
+      if (!slotOwnedByFlight) {
+        releaseSlot()
+      }
+    }
+  }
+
   #checkPostWakeupState(
     directoryIdText: string,
+    key: string,
     pageIndex: number,
     requestGenText: string | undefined,
     options: InteractivePageFetchOptions,
@@ -346,7 +489,7 @@ export class CatalogPageFetcher {
     | { readonly kind: 'dispatch' }
     | { readonly kind: 'invalidated' }
     | { readonly kind: 'cached'; readonly page: CatalogPage }
-    | { readonly kind: 'join'; readonly flight: WirePageFlight } {
+    | { readonly kind: 'join'; readonly flight: WireFlight<CatalogObject> } {
     if (this.state.directoryEpoch(directoryIdText) !== options.startEpoch) {
       return { kind: 'invalidated' }
     }
@@ -355,86 +498,38 @@ export class CatalogPageFetcher {
     if (cached !== undefined) {
       return { kind: 'cached', page: cached }
     }
-    const existing = this.#activeFlight(directoryIdText, pageIndex, requestGenText)
+    const existing = this.#wireFlights.activeFlight(key, requestGenText)
     if (existing !== undefined) {
       return { kind: 'join', flight: existing }
     }
     return { kind: 'dispatch' }
   }
 
-  #activeFlight(
-    directoryIdText: string,
-    pageIndex: number,
-    generationText: string | undefined,
-  ): WirePageFlight | undefined {
-    const flight = this.#flights.get(flightKey(directoryIdText, pageIndex))
-    if (flight === undefined || this.state.closed || flight.controller.signal.aborted) {
-      return undefined
-    }
-    if (
-      generationText !== undefined &&
-      flight.generationText !== undefined &&
-      flight.generationText !== generationText
-    ) {
-      return undefined
-    }
-    return flight
-  }
-
   #launchWireFlight(
     directoryIdText: string,
+    key: string,
     request: CatalogPageRequest,
     generationText: string | undefined,
-    releaseWireResources: (() => void) | undefined,
-  ): WirePageFlight {
-    const key = flightKey(directoryIdText, request.pageIndex)
-    const controller = new AbortController()
-    const flight: WirePageFlight = {
+    releaseWireSlot: () => void,
+    signal: AbortSignal | undefined,
+  ): Promise<SettledFlightValue<CatalogObject>> {
+    return this.#wireFlights.launchAndAwait(
       key,
       generationText,
-      controller,
-      promise: Promise.resolve() as unknown as Promise<CatalogObject>,
-      waiters: 0,
-      settled: false,
-    }
-    this.#pendingFlights.add(flight)
-    const promise = this.#executeWireFetch(
-      directoryIdText,
-      request,
-      releaseWireResources,
-      controller.signal,
-    ).finally(() => {
-      flight.settled = true
-      releaseWireResources?.()
-      if (this.#flights.get(key) === flight) {
-        this.#flights.delete(key)
-      }
-      this.#pendingFlights.delete(flight)
-    })
-    // Prevent unhandled rejections if the sole waiter aborts before rejection settles.
-    promise.catch(() => undefined)
-    const activeFlight = Object.assign(flight, { promise })
-    if (!this.state.closed && !controller.signal.aborted) {
-      this.#flights.set(key, activeFlight)
-    }
-    return activeFlight
+      releaseWireSlot,
+      signal,
+      (flightSignal, releaseSlot) => this.#executeWireFetch(directoryIdText, request, releaseSlot, flightSignal),
+    )
   }
 
   async #executeWireFetch(
     directoryIdText: string,
     request: CatalogPageRequest,
-    releaseWireResources: (() => void) | undefined,
+    releaseWireSlot: () => void,
     signal: AbortSignal,
   ): Promise<CatalogObject> {
     try {
-      let opened: CatalogObject
-      try {
-        opened = await this.#fetchAndDecodePage(request, signal)
-      } finally {
-        // Release network concurrency slots immediately once the RPC settles so
-        // local validation and state updates never throttle sibling pipelines.
-        releaseWireResources?.()
-      }
+      const opened = await this.#fetchAndDecodePage(request, signal)
       signal.throwIfAborted()
       if (opened.kind === 'failure' && request.pageIndex !== 0) {
         throw new CatalogProtocolViolation(
@@ -446,6 +541,8 @@ export class CatalogPageFetcher {
       }
       return opened
     } catch (error) {
+      // Release the wire slot before any async protocol-failure teardown.
+      releaseWireSlot()
       if (error instanceof CatalogProtocolViolation) {
         this.state.invalidateDirectory(directoryIdText)
         return await this.failProtocol(error.reason)
@@ -482,69 +579,6 @@ export class CatalogPageFetcher {
     }
   }
 
-  #tryAcquireSpeculativeSlot(): (() => void) | undefined {
-    if (
-      this.state.closed ||
-      this.#primaryBudget.hasWaiters ||
-      this.#primaryBudget.active + this.#activeSpeculativeFetches >= this.maximumConcurrentLoads
-    ) {
-      return undefined
-    }
-    const releaseSlot = this.pageSlots.tryAcquireSpeculative()
-    if (releaseSlot === undefined) return undefined
-    this.#activeSpeculativeFetches += 1
-    return makeOneShotRelease(() => {
-      this.#activeSpeculativeFetches = Math.max(0, this.#activeSpeculativeFetches - 1)
-      releaseSlot()
-    })
-  }
-
-  #releaseFlightWaiter(flight: WirePageFlight): void {
-    flight.waiters -= 1
-    if (flight.waiters === 0) {
-      this.#detachAndAbortFlight(flight)
-    }
-  }
-
-  async #awaitFlight(
-    flight: WirePageFlight,
-    signal: AbortSignal | undefined,
-    handoff?: AbortReleaseHandoff,
-  ): Promise<CatalogObject> {
-    if (signal?.aborted) {
-      if (flight.waiters === 0) {
-        this.#detachAndAbortFlight(flight)
-      }
-      signal.throwIfAborted()
-    }
-    flight.waiters += 1
-    const release = makeOneShotRelease(() => this.#releaseFlightWaiter(flight))
-    // Detach synchronously on abort so cancelling a superseded waiter drops its
-    // reference count immediately before a retry or follow-up inspects #flights.
-    signal?.addEventListener('abort', release, { once: true })
-    // Release superseded session handles only AFTER this primary waiter is
-    // registered: a matching flight stays alive (waiters 2 -> 1), while an
-    // unrelated flight drops to 0 waiters and aborts immediately.
-    handoff?.release()
-    try {
-      return await awaitWithAbort(flight.promise, signal)
-    } finally {
-      signal?.removeEventListener('abort', release)
-      release()
-    }
-  }
-
-  #detachAndAbortFlight(flight: WirePageFlight): void {
-    // Detach immediately before aborting so a rapid follow-up request on the
-    // same (directory, page) starts a clean RPC instead of inheriting AbortError.
-    if (this.#flights.get(flight.key) === flight) {
-      this.#flights.delete(flight.key)
-    }
-    if (!flight.settled && !flight.controller.signal.aborted) {
-      flight.controller.abort(new DOMException('Last catalog waiter left', 'AbortError'))
-    }
-  }
-
   #publishScanProgress(progress: CatalogScanProgress): void {
     for (const listener of this.#progressListeners) {
       try {
@@ -560,19 +594,14 @@ export class CatalogPageFetcher {
   }
 }
 
+function toSettledObject(settled: SettledFlightValue<CatalogObject>): SettledCatalogObject {
+  return { object: settled.value, finish: settled.finish }
+}
+
 function generationTextOf(request: CatalogPageRequest): string | undefined {
   return request.generation === undefined ? undefined : encodeBase64Url(request.generation)
 }
 
 function flightKey(directoryIdText: string, pageIndex: number): string {
   return `${directoryIdText}#${pageIndex}`
-}
-
-function makeOneShotRelease(fn: () => void): () => void {
-  let released = false
-  return () => {
-    if (released) return
-    released = true
-    fn()
-  }
 }

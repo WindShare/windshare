@@ -358,3 +358,240 @@ describe('catalog primary admission queuing and fairness', () => {
     }
   })
 })
+
+describe('catalog per-page wire slot admission and shared flight ownership', () => {
+  it('admits interactive browsePage between pages of 4 concurrent multi-page loadDirectory calls', async () => {
+    const fixture = createSignedCatalogFixture()
+    const loadDirs = Array.from({ length: 4 }, (_, i) => signedCatalogIdentity(0x70 + i))
+    const browseDir = signedCatalogIdentity(0x79)
+    const loadPageSets = await Promise.all(
+      loadDirs.map((dir, i) => buildPages(fixture, dir, signedCatalogIdentity(0x90 + i), 4, 0x10 + i * 8)),
+    )
+    const browsePages = await buildPages(fixture, browseDir, signedCatalogIdentity(0x99), 1, 0x70)
+
+    const page1Started = loadDirs.map(() => deferred<void>())
+    const page1Gates = loadDirs.map(() => deferred<void>())
+    const browseStarted = deferred<void>()
+    const releaseBrowse = deferred<void>()
+    const dir0Page2Started = deferred<void>()
+    const events: string[] = []
+    let activeWire = 0
+    let peakWire = 0
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 4,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          activeWire += 1
+          peakWire = Math.max(peakWire, activeWire)
+          try {
+            if (request.directoryId[0] === browseDir[0]) {
+              events.push('browse#0')
+              browseStarted.resolve()
+              await releaseBrowse.promise
+              return browsePages[request.pageIndex]!.object
+            }
+            const idx = loadDirs.findIndex((dir) => dir[0] === request.directoryId[0])
+            if (request.pageIndex === 1) {
+              page1Started[idx]!.resolve()
+              await page1Gates[idx]!.promise
+            } else if (idx === 0 && request.pageIndex === 2) {
+              events.push('dir0#2')
+              dir0Page2Started.resolve()
+            }
+            return loadPageSets[idx]![request.pageIndex]!.object
+          } finally {
+            activeWire -= 1
+          }
+        },
+      },
+    })
+
+    const loads: Promise<unknown>[] = []
+    try {
+      for (const dir of loadDirs) {
+        loads.push(client.loadDirectory(dir))
+      }
+      await Promise.all(page1Started.map((gate) => gate.promise))
+      expect(peakWire).toBe(4)
+
+      // Interactive browse queues while all 4 wire slots are held by page 1 of the 4 loads.
+      const interactiveBrowse = client.browsePage(browseDir, 0)
+
+      // Completing just ONE page RPC on load 0 admits interactive browse immediately,
+      // ahead of load 0's own page 2 and while loads 1..3 remain stalled mid-directory.
+      page1Gates[0]!.resolve()
+      await browseStarted.promise
+      expect(events).toEqual(['browse#0'])
+      expect(peakWire).toBe(4)
+
+      releaseBrowse.resolve()
+      const browsed = await interactiveBrowse
+      expect(browsed.pageIndex).toBe(0)
+
+      await dir0Page2Started.promise
+      expect(events).toEqual(['browse#0', 'dir0#2'])
+      for (let i = 1; i < page1Gates.length; i += 1) {
+        page1Gates[i]!.resolve()
+      }
+      const committed = await Promise.all(loads)
+      expect(committed.map((dir) => (dir as { pageCount: number }).pageCount)).toEqual([4, 4, 4, 4])
+      expect(peakWire).toBe(4)
+    } finally {
+      client.close()
+      await Promise.allSettled(loads)
+      fixture.close()
+    }
+  })
+
+  it('maintains single wire-slot ownership on shared flights across browsePage, prefetch, and loadDirectory cancellations', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirA = signedCatalogIdentity(0xa0)
+    const dirB = signedCatalogIdentity(0xa1)
+    const dirC = signedCatalogIdentity(0xa2)
+    const dirD = signedCatalogIdentity(0xa3)
+    const dirE = signedCatalogIdentity(0xa4)
+    const pagesA = await buildPages(fixture, dirA, signedCatalogIdentity(0xb0), 2, 0x10)
+    const pagesB = await buildPages(fixture, dirB, signedCatalogIdentity(0xb1), 1, 0x20)
+    const pagesC = await buildPages(fixture, dirC, signedCatalogIdentity(0xb2), 1, 0x30)
+    const pagesD = await buildPages(fixture, dirD, signedCatalogIdentity(0xb3), 1, 0x40)
+    const pagesE = await buildPages(fixture, dirE, signedCatalogIdentity(0xb4), 4, 0x50)
+
+    // Case 1: browsePage launches dirA#1, loadDirectory joins it, browsePage aborts ->
+    // dirA#1 still holds only 1/2 wire slots so browsePage(dirB, 0) runs immediately.
+    const a1Started = deferred<void>()
+    const releaseA1 = deferred<void>()
+    const clientDoubleCount = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 2,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === dirB[0]) return pagesB[0]!.object
+          if (request.pageIndex === 1) {
+            a1Started.resolve()
+            await releaseA1.promise
+          }
+          return pagesA[request.pageIndex]!.object
+        },
+      },
+    })
+    try {
+      await clientDoubleCount.browsePage(dirA, 0)
+      const browseAbort = new AbortController()
+      const browseA1 = clientDoubleCount.browsePage(dirA, 1, { signal: browseAbort.signal })
+      await a1Started.promise
+
+      const loadA = clientDoubleCount.loadDirectory(dirA)
+      for (let turn = 0; turn < 4; turn += 1) await Promise.resolve()
+
+      browseAbort.abort(new DOMException('Navigated away', 'AbortError'))
+      await expect(browseA1).rejects.toMatchObject({ name: 'AbortError' })
+
+      // Must complete immediately on slot 2/2 while dirA#1 stays blocked for loadA.
+      const pageB0 = await clientDoubleCount.browsePage(dirB, 0)
+      expect(pageB0.pageIndex).toBe(0)
+
+      releaseA1.resolve()
+      expect((await loadA).pageCount).toBe(2)
+    } finally {
+      clientDoubleCount.close()
+    }
+
+    // Case 2: loadDirectory launches dirC#0 at limit=1, browsePage joins it, loadDirectory aborts ->
+    // the still-active dirC#0 flight keeps owning slot 1/1 so dirD#0 never overflows concurrency.
+    const c0Started = deferred<void>()
+    const releaseC0 = deferred<void>()
+    let activeCase2 = 0
+    let peakCase2 = 0
+    const clientPhantom = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 1,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          activeCase2 += 1
+          peakCase2 = Math.max(peakCase2, activeCase2)
+          try {
+            if (request.directoryId[0] === dirC[0]) {
+              c0Started.resolve()
+              await releaseC0.promise
+              return pagesC[0]!.object
+            }
+            return pagesD[0]!.object
+          } finally {
+            activeCase2 -= 1
+          }
+        },
+      },
+    })
+    try {
+      const loadAbort = new AbortController()
+      const loadC = clientPhantom.loadDirectory(dirC, { signal: loadAbort.signal })
+      await c0Started.promise
+
+      const browseC0 = clientPhantom.browsePage(dirC, 0)
+      for (let turn = 0; turn < 4; turn += 1) await Promise.resolve()
+
+      loadAbort.abort(new DOMException('Download paused', 'AbortError'))
+      await expect(loadC).rejects.toMatchObject({ name: 'AbortError' })
+
+      const browseD0 = clientPhantom.browsePage(dirD, 0)
+      for (let turn = 0; turn < 4; turn += 1) await Promise.resolve()
+      expect(peakCase2).toBe(1)
+
+      releaseC0.resolve()
+      const [pageC0, pageD0] = await Promise.all([browseC0, browseD0])
+      expect(pageC0.pageIndex).toBe(0)
+      expect(pageD0.pageIndex).toBe(0)
+      expect(peakCase2).toBe(1)
+    } finally {
+      clientPhantom.close()
+    }
+
+    // Case 3: BrowseSession prefetch on dirE#1 joined by loadDirectory keeps full 3-way pipeline window.
+    const e1Started = deferred<void>()
+    const e2Started = deferred<void>()
+    const e3Started = deferred<void>()
+    const releaseE = deferred<void>()
+    const clientPrefetchWindow = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 4,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          if (request.pageIndex === 1) {
+            e1Started.resolve()
+            await releaseE.promise
+          } else if (request.pageIndex === 2) {
+            e2Started.resolve()
+            await releaseE.promise
+          } else if (request.pageIndex === 3) {
+            e3Started.resolve()
+            await releaseE.promise
+          }
+          return pagesE[request.pageIndex]!.object
+        },
+      },
+    })
+    const session = clientPrefetchWindow.createBrowseSession()
+    try {
+      await session.browsePage(dirE, 0)
+      await e1Started.promise
+
+      const loadE = clientPrefetchWindow.loadDirectory(dirE)
+      // All 3 speculative slots (pages 1, 2, 3) run concurrently without double-counting page 1.
+      await Promise.all([e2Started.promise, e3Started.promise])
+      session.cancel()
+
+      releaseE.resolve()
+      expect((await loadE).pageCount).toBe(4)
+    } finally {
+      session.cancel()
+      clientPrefetchWindow.close()
+      fixture.close()
+    }
+  })
+})

@@ -476,7 +476,7 @@ describe('unified explicitRetry failure-cache gate semantics', () => {
         const queuedNonRetry = client.loadDirectory(targetDir)
 
         // Releasing holdA runs seedFail (persists failure) then holdC, keeping both slots full while
-        // queuedNonRetry remains parked in PrimaryAdmissionPool.
+        // queuedNonRetry remains parked in WirePageSlotPool.
         releaseHoldA.resolve()
         await loadA
         await expect(seedFail).rejects.toBeInstanceOf(DirectoryFailureError)

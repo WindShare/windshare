@@ -301,12 +301,7 @@ async function runDirectoryScan(
   )
   if (initialDone) return
 
-  const releaseBudget = await fetcher.acquirePrimaryBudget('interactive', signal)
-  try {
-    await runScanGuarded(fetcher, scan, () => scanRemoteRemainder(fetcher, scan))
-  } finally {
-    releaseBudget()
-  }
+  await runScanGuarded(fetcher, scan, () => scanRemoteRemainder(fetcher, scan))
 }
 
 function scanCommitted(
@@ -376,37 +371,70 @@ async function scanRemoteRemainder(fetcher: CatalogPageFetcher, scan: ScanState)
   if (deliverScanIfCommitted(fetcher, scan)) return
   fetcher.state.checkCachedFailure(scan.directoryIdText, scan.explicitRetry)
 
-  if (scan.firstPage === undefined) {
-    // Refresh epoch before launching page 0 so a failure or invalidation that
-    // settled while queued does not suppress failure clearing or cache publish.
-    scan.startEpoch = fetcher.state.directoryEpoch(scan.directoryIdText)
-    const firstPage = await fetcher.fetchHeldFirstPage(
-      scan.directoryId,
-      scan.directoryIdText,
-      scan.signal,
-    )
-    scan.firstPage = firstPage
-    const stopped = deliverScanPage(fetcher, scan, firstPage)
-    if (isScanFresh(fetcher, scan)) {
-      fetcher.state.clearSupersededFailure(scan.directoryIdText)
-      // A single-page synthetic root is the entry anchor for every probe (most
-      // commonly a single-folder wrapper). Refilling that single tiny page once
-      // after deep-browse eviction keeps repeated checkbox toggles in subfolders
-      // at 0 RTT without letting multi-page scans pollute the browse LRU.
-      if (
-        scan.unordered &&
-        scan.directoryIdText === fetcher.state.descriptor.syntheticRootId &&
-        firstPage.pageCount === 1
-      ) {
-        fetcher.state.publishVerifiedBrowsePage(scan.directoryIdText, firstPage, scan.validator)
-      }
-    }
-    if (stopped) return
-    scan.nextPageIndex = 1
-    if (replayCachedScanTail(fetcher, scan)) return
+  if (scan.firstPage === undefined && await fetchAndDeliverScanFirstPage(fetcher, scan)) {
+    return
   }
-  if (scan.nextPageIndex >= scan.firstPage.pageCount) return
+  if (scan.nextPageIndex >= scan.firstPage!.pageCount) return
   await pipelineRemainingScanPages(fetcher, scan)
+}
+
+async function fetchAndDeliverScanFirstPage(
+  fetcher: CatalogPageFetcher,
+  scan: ScanState,
+): Promise<boolean> {
+  const first = await fetcher.fetchPrimaryFirstPage(
+    scan.directoryId,
+    scan.directoryIdText,
+    {
+      signal: scan.signal,
+      allowCommittedCache: true,
+      beforeDispatch: () => {
+        // Refresh epoch at wire-slot admission so a failure or invalidation
+        // that settled while queued does not suppress failure clearing.
+        scan.startEpoch = fetcher.state.directoryEpoch(scan.directoryIdText)
+        fetcher.state.checkCachedFailure(scan.directoryIdText, scan.explicitRetry)
+      },
+    },
+  )
+  let stopped: boolean
+  try {
+    scan.signal.throwIfAborted()
+    if (first.object.kind === 'failure') {
+      if (isScanFresh(fetcher, scan)) {
+        fetcher.state.recordDirectoryFailure(scan.directoryIdText, first.object.failure)
+      }
+      throw new DirectoryFailureError(first.object.failure)
+    }
+    const firstPage = first.object.page
+    scan.firstPage = firstPage
+    stopped = deliverScanPage(fetcher, scan, firstPage)
+    publishFreshScanFirstPage(fetcher, scan, firstPage)
+  } finally {
+    first.finish()
+  }
+  if (stopped) return true
+  scan.nextPageIndex = 1
+  return deliverScanIfCommitted(fetcher, scan) || replayCachedScanTail(fetcher, scan)
+}
+
+function publishFreshScanFirstPage(
+  fetcher: CatalogPageFetcher,
+  scan: ScanState,
+  firstPage: CatalogPage,
+): void {
+  if (!isScanFresh(fetcher, scan)) return
+  fetcher.state.clearSupersededFailure(scan.directoryIdText)
+  // A single-page synthetic root is the entry anchor for every probe (most
+  // commonly a single-folder wrapper). Refilling that single tiny page once
+  // after deep-browse eviction keeps repeated checkbox toggles in subfolders
+  // at 0 RTT without letting multi-page scans pollute the browse LRU.
+  if (
+    scan.unordered &&
+    scan.directoryIdText === fetcher.state.descriptor.syntheticRootId &&
+    firstPage.pageCount === 1
+  ) {
+    fetcher.state.publishVerifiedBrowsePage(scan.directoryIdText, firstPage, scan.validator)
+  }
 }
 
 function deliverScanIfCommitted(fetcher: CatalogPageFetcher, scan: ScanState): boolean {
@@ -448,17 +476,19 @@ async function pipelineRemainingScanPages(
     await runBoundedPagePipeline({
       pageCount: firstPage.pageCount,
       startPageIndex: scan.nextPageIndex,
-      slots: fetcher.pageSlots,
+      windowSize: fetcher.pipelineWindowSize,
+      subscribeWake: (listener) => fetcher.subscribePipelineWake(listener),
       signal: pipelineAbort.signal,
-      fetchPage: (pageIndex, workerSignal) =>
-        fetcher.fetchHeldContinuationPage(
+      startPage: (pageIndex, mode, workerSignal) =>
+        fetcher.startPipelinePage(
           scan.directoryId,
           scan.directoryIdText,
           generation,
           pageIndex,
+          mode,
           workerSignal,
         ),
-      consumePage: async (_pageIndex, opened) => {
+      consumePage: (_pageIndex, opened) => {
         if (stopped) return
         scan.signal.throwIfAborted()
         if (opened.kind !== 'page') {
@@ -514,9 +544,6 @@ async function runScanGuarded<T>(
     if (error instanceof CatalogProtocolViolation) {
       fetcher.state.invalidateDirectory(scan.directoryIdText)
       return await fetcher.failProtocol(error.reason)
-    }
-    if (error instanceof DirectoryFailureError && isScanFresh(fetcher, scan)) {
-      fetcher.state.recordDirectoryFailure(scan.directoryIdText, error.failure)
     }
     throw error
   }
