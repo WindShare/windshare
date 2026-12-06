@@ -14,8 +14,8 @@ import (
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/liveshare"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
-
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
@@ -656,5 +656,36 @@ func TestReceiverRecoveryJoinRequestsPreloadAndReplaceOmitsPreload(t *testing.T)
 	if len(replaceHello) != protocolsession.ClientHelloSize || replaceHello[5] != 0 {
 		t.Fatalf("Replace ClientHello len=%d flags=%#x, want len=%d flags=0",
 			len(replaceHello), replaceHello[5], protocolsession.ClientHelloSize)
+	}
+}
+
+func TestReceiverEntrypointsRejectInvalidRootPreloadPolicyBeforeDial(t *testing.T) {
+	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		open func(context.Context, ReceiverConfig) (*Receiver, error)
+	}{
+		{name: "NewReceiver", open: NewReceiver},
+		{name: "Join", open: recovery.Join},
+		{name: "Rejoin", open: recovery.Rejoin},
+		{name: "Replace", open: recovery.Replace},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dials atomic.Int32
+			cfg := receiverUnavailableConfig("https://relay.example")
+			cfg.Receiver.RootPreloadPolicy = receiversession.RootPreloadPolicy(99)
+			cfg.Dial = func(context.Context, relayv2.ReceiverConfig) (ReceiverConnection, error) {
+				dials.Add(1)
+				return nil, errors.New("unexpected dial")
+			}
+			set, err := tc.open(t.Context(), cfg)
+			if set != nil || !errors.Is(err, session.ErrRuntimeConfig) || dials.Load() != 0 {
+				t.Fatalf("%s(invalid policy) = (set=%v, err=%v, dials=%d), want (nil, %v, 0)",
+					tc.name, set, err, dials.Load(), session.ErrRuntimeConfig)
+			}
+		})
 	}
 }
