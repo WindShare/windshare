@@ -17,6 +17,7 @@ import {
   type CatalogPage,
   type ShareDescriptor,
 } from '../../src/catalog/records'
+import { decodePreloadedRootPage } from '../../src/catalog/root-preload'
 import { contentPayload } from '../protocol/delivery-vectors'
 import { b64ToBytes, loadVectorFile, type VectorCase } from '../vectors'
 import { createSignedRootCollisionFixture } from './signed-root-collision-fixture'
@@ -405,6 +406,174 @@ describe('v2 catalog multi-receiver ownership', () => {
     await expect(client.pages(committed).next()).rejects.toBeInstanceOf(CatalogClientError)
     await expect(client.entries(committed).next()).rejects.toBeInstanceOf(CatalogClientError)
     await expect(client.page(committed, 0)).rejects.toBeInstanceOf(CatalogClientError)
+  })
+})
+
+describe('v2 catalog preloaded root synchronization', () => {
+  it('serializes concurrent admitPreloadedRootPage and loadDirectory without mutual abort or RPCs', async () => {
+    const fixture = catalogVectorFixture()
+    const preloadedPage = await decodePreloadedRootPage(fixture.catalogPayload, fixture.descriptor)
+    const stageGate = deferred<void>()
+    const store = new ObservedCatalogStore(stageGate.promise)
+    const fetchPage = vi.fn(async () => {
+      throw new Error('concurrent loadDirectory must reuse the admitted preloaded root')
+    })
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: { fetchPage },
+      store,
+      storageIdentity: 'preload-same-client-sync',
+    })
+    try {
+      const admission = client.admitPreloadedRootPage(preloadedPage)
+      await store.staged.promise
+      const concurrentLoad = client.loadDirectory(fixture.directoryId)
+      const duplicateAdmission = client.admitPreloadedRootPage(preloadedPage)
+      await expect(duplicateAdmission).rejects.toBeInstanceOf(CatalogClientError)
+
+      stageGate.resolve()
+      const [admitted, loaded] = await Promise.all([admission, concurrentLoad])
+      expect(loaded).toEqual(admitted)
+      expect(fetchPage).not.toHaveBeenCalled()
+      expect(store.commits).toBe(1)
+      expect(store.aborts).toBe(0)
+      await expect(client.page(loaded, 0)).resolves.toBeDefined()
+    } finally {
+      client.close()
+    }
+  })
+
+  it('serializes preloaded root admission across clients sharing a page store', async () => {
+    const fixture = catalogVectorFixture()
+    const preloadedPage = await decodePreloadedRootPage(fixture.catalogPayload, fixture.descriptor)
+    const stageGate = deferred<void>()
+    const store = new ObservedCatalogStore(stageGate.promise)
+    const fetchPage = vi.fn(async () => {
+      throw new Error('shared-store receiver must reuse the committed preloaded root')
+    })
+    const options = {
+      descriptor: fixture.descriptor,
+      operations: { fetchPage },
+      store,
+      storageIdentity: 'preload-shared-store-sync',
+    }
+    const admitter = new CatalogClient(options)
+    const reader = new CatalogClient(options)
+    const competingAdmitter = new CatalogClient(options)
+    try {
+      const admission = admitter.admitPreloadedRootPage(preloadedPage)
+      await store.staged.promise
+      const readerLoad = reader.loadDirectory(fixture.directoryId)
+      const competingRejection = expect(
+        competingAdmitter.admitPreloadedRootPage(preloadedPage),
+      ).rejects.toBeInstanceOf(CatalogClientError)
+
+      stageGate.resolve()
+      const [admitted, loaded] = await Promise.all([admission, readerLoad])
+      await competingRejection
+      expect(loaded).toEqual(admitted)
+      expect(fetchPage).not.toHaveBeenCalled()
+      expect(store.commits).toBe(1)
+      expect(store.aborts).toBe(0)
+      await expect(reader.page(loaded, 0)).resolves.toBeDefined()
+    } finally {
+      admitter.close()
+      reader.close()
+      competingAdmitter.close()
+    }
+  })
+
+  it('rejects admitPreloadedRootPage without disturbing an in-flight remote root load', async () => {
+    const fixture = catalogVectorFixture()
+    const preloadedPage = await decodePreloadedRootPage(fixture.catalogPayload, fixture.descriptor)
+    const fetchStarted = deferred<void>()
+    const fetchRelease = deferred<Uint8Array<ArrayBuffer>>()
+    const store = new ObservedCatalogStore()
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: {
+        fetchPage: async () => {
+          fetchStarted.resolve()
+          return fetchRelease.promise
+        },
+      },
+      store,
+      storageIdentity: 'preload-inflight-load-sync',
+    })
+    try {
+      const loading = client.loadDirectory(fixture.directoryId)
+      await fetchStarted.promise
+      await expect(client.admitPreloadedRootPage(preloadedPage)).rejects.toBeInstanceOf(
+        CatalogClientError,
+      )
+      expect(store.aborts).toBe(0)
+
+      fetchRelease.resolve(fixture.catalogPayload)
+      const committed = await loading
+      expect(store.commits).toBe(1)
+      expect(store.aborts).toBe(0)
+      await expect(client.page(committed, 0)).resolves.toBeDefined()
+    } finally {
+      client.close()
+    }
+  })
+
+  it('keeps storage open until a pending admitPreloadedRootPage observes close and aborts staging', async () => {
+    const fixture = catalogVectorFixture()
+    const preloadedPage = await decodePreloadedRootPage(fixture.catalogPayload, fixture.descriptor)
+    const stageGate = deferred<void>()
+    const store = new ObservedCatalogStore(stageGate.promise)
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: { fetchPage: async () => fixture.catalogPayload },
+      store,
+      storageIdentity: 'preload-close-sync',
+    })
+
+    const admission = client.admitPreloadedRootPage(preloadedPage)
+    await store.staged.promise
+    client.close()
+    expect(store.closes).toBe(0)
+
+    stageGate.resolve()
+    await expect(admission).rejects.toMatchObject({ name: 'AbortError' })
+    await store.closed.promise
+    expect(store.stages).toBe(1)
+    expect(store.commits).toBe(0)
+    expect(store.aborts).toBe(1)
+    expect(store.closes).toBe(1)
+  })
+
+  it('keeps storage open for staging cleanup when caller aborts admitPreloadedRootPage before close', async () => {
+    const fixture = catalogVectorFixture()
+    const preloadedPage = await decodePreloadedRootPage(fixture.catalogPayload, fixture.descriptor)
+    const stageGate = deferred<void>()
+    const store = new ObservedCatalogStore(stageGate.promise)
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: { fetchPage: async () => fixture.catalogPayload },
+      store,
+      storageIdentity: 'preload-abort-then-close-sync',
+    })
+
+    const cancellation = new AbortController()
+    const admission = client.admitPreloadedRootPage(preloadedPage, {
+      signal: cancellation.signal,
+    })
+    await store.staged.promise
+    cancellation.abort(new DOMException('receiver left during preload', 'AbortError'))
+    await expect(admission).rejects.toMatchObject({ name: 'AbortError' })
+
+    client.close()
+    expect(store.closes).toBe(0)
+
+    stageGate.resolve()
+    await store.aborted.promise
+    await store.closed.promise
+    expect(store.stages).toBe(1)
+    expect(store.commits).toBe(0)
+    expect(store.aborts).toBe(1)
+    expect(store.closes).toBe(1)
   })
 })
 
