@@ -32,6 +32,57 @@ type PreloadedRootCatalog struct {
 	payload []byte
 }
 
+// ServerHelloPreloadError reports a post-signature root-preload framing or
+// opt-in failure while preserving the authenticated handshake identity derived
+// from ClientHello and the verified ServerHello header.
+type ServerHelloPreloadError struct {
+	cause           error
+	sessionID       ProtocolSessionID
+	initialLaneID   uint32
+	ciphertextBytes uint32
+	detail          string
+}
+
+func (e *ServerHelloPreloadError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.detail != "" {
+		return fmt.Sprintf("%v: %v: %s", ErrServerHelloMalformed, e.cause, e.detail)
+	}
+	return fmt.Sprintf("%v: %v", ErrServerHelloMalformed, e.cause)
+}
+
+func (e *ServerHelloPreloadError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	return []error{ErrServerHelloMalformed, e.cause}
+}
+
+func (e *ServerHelloPreloadError) ProtocolSessionID() ProtocolSessionID {
+	if e == nil {
+		return ProtocolSessionID{}
+	}
+	return e.sessionID
+}
+
+func (e *ServerHelloPreloadError) InitialLaneID() uint32 {
+	if e == nil {
+		return 0
+	}
+	return e.initialLaneID
+}
+
+func (e *ServerHelloPreloadError) InitialLaneEpoch() uint32 { return 0 }
+
+func (e *ServerHelloPreloadError) CiphertextBytes() uint32 {
+	if e == nil {
+		return 0
+	}
+	return e.ciphertextBytes
+}
+
 // NewPreloadedRootCatalog validates and clones a canonical single-page
 // synthetic-root CatalogPage payload within MaxHandshakeRootPreloadBytes.
 func NewPreloadedRootCatalog(payload []byte) (PreloadedRootCatalog, error) {

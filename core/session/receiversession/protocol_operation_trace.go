@@ -63,9 +63,20 @@ func (factory *Factory) observeHandshakeRootPreloadParseFailure(responseTime tim
 	default:
 		return
 	}
+	var sessionID protocolsession.ProtocolSessionID
+	var lane session.LaneIdentity
+	var ciphertextBytes uint32
+	if preloadErr, ok := errors.AsType[*protocolsession.ServerHelloPreloadError](err); ok {
+		sessionID = preloadErr.ProtocolSessionID()
+		lane = session.LaneIdentity{
+			ID:    preloadErr.InitialLaneID(),
+			Epoch: preloadErr.InitialLaneEpoch(),
+		}
+		ciphertextBytes = preloadErr.CiphertextBytes()
+	}
 	factory.observeHandshakeRootPreloadFailure(
-		protocolsession.ProtocolSessionID{}, session.LaneIdentity{},
-		reason, 0, responseTime,
+		sessionID, lane,
+		reason, ciphertextBytes, responseTime,
 	)
 }
 

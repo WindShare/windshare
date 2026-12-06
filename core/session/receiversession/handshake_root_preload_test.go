@@ -772,17 +772,23 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 		}
 	})
 
-	t.Run("rejected_branches_classify_unsolicited_length_auth_and_catalog_without_fake_session_id", func(t *testing.T) {
+	t.Run("rejected_branches_classify_and_correlate_authenticated_preload_failures", func(t *testing.T) {
 		fixture := newVerticalFixture(t)
 		close(fixture.scanGate)
 		validPreload := newRootPreload(t, fixture, 22)
+		deriveSessionID := func(clientBytes, serverHeader []byte) protocolsession.ProtocolSessionID {
+			transcript := sha256.Sum256(append(append([]byte(nil), clientBytes...), serverHeader...))
+			digest := sha256.Sum256(append([]byte("windshare/v2 protocol-session\x00"), transcript[:]...))
+			var id protocolsession.ProtocolSessionID
+			copy(id[:], digest[:len(id)])
+			return id
+		}
 
 		cases := []struct {
 			name            string
 			preloadPolicy   RootPreloadPolicy
 			buildFrame      func(t *testing.T, clientBytes []byte) ([]byte, protocolsession.ProtocolSessionID)
 			wantReason      sessionobs.HandshakeRootPreloadFailureReason
-			wantSessionCorr bool
 			wantCipherBytes bool
 		}{
 			{
@@ -803,12 +809,12 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					binary.BigEndian.PutUint32(body[109:113], preloadLen)
 					digest := sha256.Sum256(body)
 					sig := ed25519.Sign(sender.SenderPrivateKey, append([]byte("windshare/v2 server-hello\x00"), digest[:]...))
-					frame := append(append(body, sig...), make([]byte, preloadLen)...)
-					return frame, protocolsession.ProtocolSessionID{}
+					header := append(body, sig...)
+					frame := append(append([]byte(nil), header...), make([]byte, preloadLen)...)
+					return frame, deriveSessionID(clientBytes, header)
 				},
 				wantReason:      sessionobs.HandshakeRootPreloadFailureUnsolicited,
-				wantSessionCorr: false,
-				wantCipherBytes: false,
+				wantCipherBytes: true,
 			},
 			{
 				name:          "invalid_length",
@@ -828,12 +834,12 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					sessionID := keys.ProtocolSessionID()
 					keys.Destroy()
 					// Strip ciphertext so declared length disagrees with wire frame length.
-					return serverHello.SignedHeader(), protocolsession.ProtocolSessionID{}
+					return serverHello.SignedHeader(), sessionID
 				},
 				wantReason:      sessionobs.HandshakeRootPreloadFailureInvalidLength,
-				wantSessionCorr: false,
 				wantCipherBytes: false,
 			},
 			{
@@ -861,7 +867,6 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					return frame, sessionID
 				},
 				wantReason:      sessionobs.HandshakeRootPreloadFailureAuth,
-				wantSessionCorr: true,
 				wantCipherBytes: true,
 			},
 			{
@@ -891,7 +896,6 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					return serverHello.Encoded(), sessionID
 				},
 				wantReason:      sessionobs.HandshakeRootPreloadFailureCatalog,
-				wantSessionCorr: true,
 				wantCipherBytes: true,
 			},
 		}
@@ -944,16 +948,73 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					t.Fatalf("ciphertext_bytes = %d, want present=%v", event.CiphertextBytes, tc.wantCipherBytes)
 				}
 				rec := event.DiagnosticRecord()
-				if rec.Correlation().Present() != tc.wantSessionCorr {
-					t.Fatalf("correlation present = %v, want %v (%+v)", rec.Correlation().Present(), tc.wantSessionCorr, rec.Correlation())
+				if !rec.Correlation().Present() || !event.ProtocolSession.Equal(result.sessionID) || event.Lane != (session.LaneIdentity{ID: 1, Epoch: 0}) {
+					t.Fatalf("correlation = (%+v, %x, %+v), want sender %x lane {1 0}", rec.Correlation(), event.ProtocolSession, event.Lane, result.sessionID)
 				}
-				if tc.wantSessionCorr {
-					if !event.ProtocolSession.Equal(result.sessionID) {
-						t.Fatalf("protocol_session_id = %x, want sender %x", event.ProtocolSession, result.sessionID)
+			})
+		}
+
+		// Tampering rootPreloadLen in an unsigned/mutated header must fail signature
+		// verification without emitting a misleading handshake_root_preload rejection.
+		for _, tc := range []struct {
+			name          string
+			policy        RootPreloadPolicy
+			appendGarbage bool
+		}{
+			{"tampered_unsolicited_header", RootPreloadOmit, true},
+			{"tampered_length_header", RootPreloadRequest, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				serverCh, clientCh := newMemoryChannelPair()
+				defer serverCh.Close()
+				defer clientCh.Close()
+				served := make(chan error, 1)
+				go func() {
+					encoded := <-serverCh.Recv()
+					sender := fixture.senderConfig
+					replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
+					clientHello, err := replay.AcceptClientHello(encoded, sender.ShareInstance, sender.SessionAuthKey)
+					if err != nil {
+						served <- err
+						return
 					}
-					if event.Lane != (session.LaneIdentity{ID: 1, Epoch: 0}) {
-						t.Fatalf("lane = %+v, want {ID:1 Epoch:0}", event.Lane)
+					senderPriv, _ := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x77}, protocolsession.X25519KeyBytes))
+					serverHello, keys, err := protocolsession.SealServerHello(
+						clientHello, make([]byte, protocolsession.HandshakeNonceBytes), senderPriv, 1,
+						sender.SenderPrivateKey, sender.SessionAuthKey, protocolsession.PreloadedRootCatalog{},
+					)
+					if err != nil {
+						served <- err
+						return
 					}
+					keys.Destroy()
+					frame := serverHello.SignedHeader()
+					binary.BigEndian.PutUint32(frame[protocolsession.ServerHelloBodySize-4:protocolsession.ServerHelloBodySize], 32)
+					if tc.appendGarbage {
+						frame = append(frame, make([]byte, 32)...)
+					}
+					served <- serverCh.Send(t.Context(), framechannel.Frame(frame))
+				}()
+				prod, cons, err := observationstream.New[sessionobs.ProtocolObservation](16)
+				if err != nil {
+					t.Fatal(err)
+				}
+				receiverConfig := fixture.receiverConfig
+				receiverConfig.RootPreloadPolicy = tc.policy
+				receiverConfig.ProtocolObservations = prod
+				receiverFactory, err := NewFactory(receiverConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = receiverFactory.Connect(t.Context(), clientCh, transferlanes.RouteRelay)
+				if serveErr := <-served; serveErr != nil {
+					t.Fatal(serveErr)
+				}
+				if !errors.Is(err, protocolsession.ErrServerHelloSignature) {
+					t.Fatalf("Connect err = %v, want ErrServerHelloSignature", err)
+				}
+				if events := drainHandshakePreloadObservations(prod, cons); len(events) != 0 {
+					t.Fatalf("tampered header emitted %d preload observations, want 0", len(events))
 				}
 			})
 		}

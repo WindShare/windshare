@@ -111,7 +111,7 @@ func (value HandshakeRootPreloadFailureReason) DiagnosticName() string {
 
 // HandshakeRootPreloadObserved records one handshake's root-preload decision
 // and admission outcome. Unlike operation observations, handshakes precede
-// OperationID and MessageKind and may fail before ProtocolSessionID exists.
+// OperationID and MessageKind; zero correlation fields are omitted if unset.
 type HandshakeRootPreloadObserved struct {
 	ObservedAtTime  time.Time
 	Role            protocolsession.Role

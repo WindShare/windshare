@@ -99,14 +99,48 @@ func TestSealServerHelloWithRootPreloadRoundTripAndAdversarialEdges(t *testing.T
 		t.Fatalf("build unsolicited header: %v", err)
 	}
 	unsolicitedFrame := append(unsolicitedHeader.SignedHeader(), make([]byte, unsolicitedLen)...)
-	if _, err := ParseServerHello(unsolicitedFrame, noPreloadClient, verifier); !errors.Is(err, ErrServerHelloMalformed) || !errors.Is(err, ErrServerHelloUnsolicitedPreload) {
-		t.Fatalf("ParseServerHello accepted unsolicited preload: %v", err)
+	_, err = ParseServerHello(unsolicitedFrame, noPreloadClient, verifier)
+	preloadErr, ok := errors.AsType[*ServerHelloPreloadError](err)
+	if !errors.Is(err, ErrServerHelloMalformed) || !errors.Is(err, ErrServerHelloUnsolicitedPreload) || !ok ||
+		!preloadErr.ProtocolSessionID().Equal(unsolicitedHeader.ProtocolSessionID()) ||
+		preloadErr.InitialLaneID() != 3 || preloadErr.InitialLaneEpoch() != 0 ||
+		preloadErr.CiphertextBytes() != unsolicitedLen {
+		t.Fatalf("ParseServerHello unsolicited = (%v, %+v), want correlated ErrServerHelloUnsolicitedPreload", err, preloadErr)
 	}
 	// Truncated unsolicited preload must classify as invalid framing length before
-	// opt-in policy, and a ServerHello bound to another ClientHello must not report
-	// preload rejection errors.
-	if _, err := ParseServerHello(unsolicitedHeader.SignedHeader(), noPreloadClient, verifier); !errors.Is(err, ErrServerHelloPreloadLength) || errors.Is(err, ErrServerHelloUnsolicitedPreload) {
-		t.Fatalf("truncated unsolicited preload = %v, want ErrServerHelloPreloadLength", err)
+	// opt-in policy while still exposing authenticated session correlation.
+	_, err = ParseServerHello(unsolicitedHeader.SignedHeader(), noPreloadClient, verifier)
+	preloadErr, ok = errors.AsType[*ServerHelloPreloadError](err)
+	if !errors.Is(err, ErrServerHelloPreloadLength) || errors.Is(err, ErrServerHelloUnsolicitedPreload) || !ok ||
+		!preloadErr.ProtocolSessionID().Equal(unsolicitedHeader.ProtocolSessionID()) ||
+		preloadErr.InitialLaneID() != 3 || preloadErr.CiphertextBytes() != 0 {
+		t.Fatalf("truncated unsolicited preload = (%v, %+v), want correlated ErrServerHelloPreloadLength", err, preloadErr)
+	}
+	// Tampering with rootPreloadLen before signature verification (with or without
+	// matching garbage bytes) must report ErrServerHelloSignature rather than
+	// attributing a preload failure to the sender.
+	cleanNoPreload, _, err := SealServerHello(admittedNoPreload, senderNonce, senderPrivate, 3, signingKey, authKey, PreloadedRootCatalog{})
+	if err != nil {
+		t.Fatalf("seal clean no-preload server hello: %v", err)
+	}
+	tamperedUnsolicited := append(cleanNoPreload.SignedHeader(), make([]byte, unsolicitedLen)...)
+	binary.BigEndian.PutUint32(tamperedUnsolicited[ServerHelloBodySize-4:ServerHelloBodySize], unsolicitedLen)
+	if _, err := ParseServerHello(tamperedUnsolicited, noPreloadClient, verifier); !errors.Is(err, ErrServerHelloSignature) || errors.Is(err, ErrServerHelloUnsolicitedPreload) || errors.Is(err, ErrServerHelloPreloadLength) {
+		t.Fatalf("tampered unsolicited preload = %v, want ErrServerHelloSignature", err)
+	}
+	tamperedLengthOnly := cleanNoPreload.SignedHeader()
+	binary.BigEndian.PutUint32(tamperedLengthOnly[ServerHelloBodySize-4:ServerHelloBodySize], unsolicitedLen)
+	if _, err := ParseServerHello(tamperedLengthOnly, noPreloadClient, verifier); !errors.Is(err, ErrServerHelloSignature) || errors.Is(err, ErrServerHelloPreloadLength) {
+		t.Fatalf("tampered preload length header = %v, want ErrServerHelloSignature", err)
+	}
+	// Invalid lane identity on a signed header must reject as plain malformed
+	// before preload classification so diagnostics never emit lane_id=0.
+	badLane := append([]byte(nil), unsolicitedFrame...)
+	binary.BigEndian.PutUint32(badLane[ServerHelloBodySize-12:ServerHelloBodySize-8], 0)
+	badLaneDigest := sha256.Sum256(badLane[:ServerHelloBodySize])
+	copy(badLane[ServerHelloBodySize:ServerHelloHeaderSize], ed25519.Sign(signingKey, append([]byte(serverHelloDomain), badLaneDigest[:]...)))
+	if _, err := ParseServerHello(badLane, noPreloadClient, verifier); !errors.Is(err, ErrServerHelloMalformed) || errors.Is(err, ErrServerHelloUnsolicitedPreload) || errors.Is(err, ErrServerHelloPreloadLength) {
+		t.Fatalf("signed zero-lane unsolicited preload = %v, want plain ErrServerHelloMalformed", err)
 	}
 	if _, err := ParseServerHello(server.Encoded(), noPreloadClient, verifier); !errors.Is(err, ErrServerHelloMalformed) || errors.Is(err, ErrServerHelloUnsolicitedPreload) || errors.Is(err, ErrServerHelloPreloadLength) {
 		t.Fatalf("mismatched ClientHello with preload = %v, want plain ErrServerHelloMalformed", err)

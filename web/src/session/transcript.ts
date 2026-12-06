@@ -203,30 +203,15 @@ async function acceptServerHello(
     throw new TranscriptError('ServerHello has an invalid header or length')
   }
   const body = encoded.subarray(0, SERVER_HELLO_BODY_BYTES)
-  // Verify ClientHello binding before preload checks so stale or mismatched
-  // frames never emit misleading preload rejections, and check framing before
-  // opt-in policy to stay identical to Go ParseServerHello.
+  // Verify ClientHello binding before signature and preload checks so stale or
+  // mismatched frames fail cheaply without emitting misleading preload rejections.
   const clientDigest = await sha256(clientHello, runtime)
   if (!equalBytes(body.subarray(5, 37), clientDigest)) {
     throw new TranscriptError('ServerHello is bound to another ClientHello')
   }
-  const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
-  const rootPreloadLength = view.getUint32(109, false)
-  if (
-    (rootPreloadLength !== 0 &&
-      (rootPreloadLength <= HANDSHAKE_ROOT_PRELOAD_TAG_BYTES ||
-        rootPreloadLength > MAX_HANDSHAKE_ROOT_PRELOAD_CIPHERTEXT_BYTES)) ||
-    encoded.byteLength !== SERVER_HELLO_HEADER_BYTES + rootPreloadLength
-  ) {
-    throw new TranscriptError('ServerHello root preload length is invalid', {
-      code: 'invalid_root_preload_length',
-    })
-  }
-  if (rootPreloadLength !== 0 && !requestRootPreload) {
-    throw new TranscriptError('ServerHello carried an unsolicited root preload', {
-      code: 'unsolicited_root_preload',
-    })
-  }
+  // Authenticate the fixed signed header before evaluating sender-signed preload
+  // framing or opt-in policy so tampered headers fail signature verification and
+  // genuine preload rejections carry authenticated session correlation.
   const signaturePreimage = concatBytes([SERVER_HELLO_DOMAIN, await sha256(body, runtime)])
   let signatureValid: boolean
   try {
@@ -238,12 +223,45 @@ async function acceptServerHello(
     throw new TranscriptError('Unable to verify ServerHello signature', { cause })
   }
   if (!signatureValid) throw new TranscriptError('ServerHello sender signature is invalid')
-  const senderPublicBytes = body.slice(69, 101)
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
   const initialLaneId = view.getUint32(101, false)
   const initialLaneEpoch = view.getUint32(105, false)
   if (initialLaneId === 0 || initialLaneEpoch !== 0) {
     throw new TranscriptError('ServerHello initial lane identity is invalid')
   }
+  const signedHeader = encoded.subarray(0, SERVER_HELLO_HEADER_BYTES)
+  const transcriptHash = await sha256(concatBytes([clientHello, signedHeader]), runtime)
+  const protocolSessionId = (await sha256(
+    concatBytes([PROTOCOL_SESSION_DOMAIN, transcriptHash]),
+    runtime,
+  )).slice(0, 16)
+  const sessionIdentity: AuthenticatedHandshakeIdentity = Object.freeze({
+    protocolSessionId,
+    initialLaneId,
+    initialLaneEpoch: 0,
+  })
+  const rootPreloadLength = view.getUint32(109, false)
+  // Validate preload framing before opt-in policy to stay identical to Go
+  // ParseServerHello when a signed header carries a truncated or invalid length.
+  if (
+    (rootPreloadLength !== 0 &&
+      (rootPreloadLength <= HANDSHAKE_ROOT_PRELOAD_TAG_BYTES ||
+        rootPreloadLength > MAX_HANDSHAKE_ROOT_PRELOAD_CIPHERTEXT_BYTES)) ||
+    encoded.byteLength !== SERVER_HELLO_HEADER_BYTES + rootPreloadLength
+  ) {
+    throw new TranscriptError('ServerHello root preload length is invalid', {
+      code: 'invalid_root_preload_length',
+      sessionIdentity,
+    })
+  }
+  if (rootPreloadLength !== 0 && !requestRootPreload) {
+    throw new TranscriptError('ServerHello carried an unsolicited root preload', {
+      code: 'unsolicited_root_preload',
+      ciphertextBytes: rootPreloadLength,
+      sessionIdentity,
+    })
+  }
+  const senderPublicBytes = body.slice(69, 101)
   let shared: Uint8Array<ArrayBuffer>
   try {
     shared = await keyAgreement.deriveSharedSecret(senderPublicBytes)
@@ -254,12 +272,6 @@ async function acceptServerHello(
   let receiverToSenderKey: Uint8Array<ArrayBuffer> | undefined
   let senderToReceiverKey: Uint8Array<ArrayBuffer> | undefined
   try {
-    const signedHeader = encoded.subarray(0, SERVER_HELLO_HEADER_BYTES)
-    const transcriptHash = await sha256(concatBytes([clientHello, signedHeader]), runtime)
-    const protocolSessionId = (await sha256(
-      concatBytes([PROTOCOL_SESSION_DOMAIN, transcriptHash]),
-      runtime,
-    )).slice(0, 16)
     handshakeSecret = await hkdf(
       shared,
       sessionAuthKey,
@@ -278,11 +290,6 @@ async function acceptServerHello(
       domainInfo(SENDER_TRAFFIC_LABEL, transcriptHash),
       runtime,
     )
-    const sessionIdentity: AuthenticatedHandshakeIdentity = Object.freeze({
-      protocolSessionId,
-      initialLaneId,
-      initialLaneEpoch: 0,
-    })
     const preloadedRootCatalog = rootPreloadLength === 0
       ? undefined
       : await openHandshakeRootPreload(

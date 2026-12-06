@@ -402,21 +402,9 @@ func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Ver
 		return ServerHello{}, ErrServerHelloMalformed
 	}
 
-	nonceOffset := clientDigestOffset + sha256.Size
-	publicOffset := nonceOffset + HandshakeNonceBytes
-	laneOffset := publicOffset + X25519KeyBytes
-	preloadLenOffset := laneOffset + 8
-	rootPreloadLen := binary.BigEndian.Uint32(encoded[preloadLenOffset:ServerHelloBodySize])
-	// Validate preload framing before request policy so malformed or truncated
-	// lengths classify identically across Go and Web before checking opt-in.
-	if !validRootPreloadCiphertextLength(rootPreloadLen) ||
-		uint64(len(encoded)) != uint64(ServerHelloHeaderSize)+uint64(rootPreloadLen) {
-		return ServerHello{}, fmt.Errorf("%w: %w: got %d bytes", ErrServerHelloMalformed, ErrServerHelloPreloadLength, len(encoded))
-	}
-	if rootPreloadLen > 0 && !client.RequestsRootPreload() {
-		return ServerHello{}, fmt.Errorf("%w: %w", ErrServerHelloMalformed, ErrServerHelloUnsolicitedPreload)
-	}
-
+	// Authenticate the fixed signed header before evaluating sender-signed preload
+	// framing or opt-in policy so tampered headers fail with ErrServerHelloSignature
+	// and genuine preload rejections carry authenticated session correlation.
 	body := encoded[:ServerHelloBodySize]
 	bodyDigest := sha256.Sum256(body)
 	preimage := append([]byte(serverHelloDomain), bodyDigest[:]...)
@@ -424,6 +412,10 @@ func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Ver
 		return ServerHello{}, ErrServerHelloSignature
 	}
 
+	nonceOffset := clientDigestOffset + sha256.Size
+	publicOffset := nonceOffset + HandshakeNonceBytes
+	laneOffset := publicOffset + X25519KeyBytes
+	preloadLenOffset := laneOffset + 8
 	public, err := normalizeX25519PublicBytes(encoded[publicOffset:laneOffset])
 	if err != nil {
 		return ServerHello{}, fmt.Errorf("%w: %w", ErrServerHelloMalformed, err)
@@ -434,17 +426,44 @@ func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Ver
 		return ServerHello{}, ErrServerHelloMalformed
 	}
 
-	var hello ServerHello
-	copy(hello.encoded[:], encoded[:ServerHelloHeaderSize])
+	var signedHeader [ServerHelloHeaderSize]byte
+	copy(signedHeader[:], encoded[:ServerHelloHeaderSize])
+	transcriptHash, protocolSessionID := deriveTranscriptIdentity(client.encoded, signedHeader)
+
+	rootPreloadLen := binary.BigEndian.Uint32(encoded[preloadLenOffset:ServerHelloBodySize])
+	// Validate preload framing before opt-in policy so malformed or truncated
+	// lengths classify identically across Go and Web before checking request flags.
+	if !validRootPreloadCiphertextLength(rootPreloadLen) ||
+		uint64(len(encoded)) != uint64(ServerHelloHeaderSize)+uint64(rootPreloadLen) {
+		return ServerHello{}, &ServerHelloPreloadError{
+			cause:         ErrServerHelloPreloadLength,
+			sessionID:     protocolSessionID,
+			initialLaneID: laneID,
+			detail:        fmt.Sprintf("got %d bytes", len(encoded)),
+		}
+	}
+	if rootPreloadLen > 0 && !client.RequestsRootPreload() {
+		return ServerHello{}, &ServerHelloPreloadError{
+			cause:           ErrServerHelloUnsolicitedPreload,
+			sessionID:       protocolSessionID,
+			initialLaneID:   laneID,
+			ciphertextBytes: rootPreloadLen,
+		}
+	}
+
+	hello := ServerHello{
+		encoded:           signedHeader,
+		clientDigest:      clientDigest,
+		transcriptHash:    transcriptHash,
+		protocolSessionID: protocolSessionID,
+		senderPublic:      public,
+		initialLaneID:     laneID,
+		valid:             true,
+	}
 	if rootPreloadLen > 0 {
 		hello.rootPreloadCiphertext = append([]byte(nil), encoded[ServerHelloHeaderSize:]...)
 	}
-	hello.clientDigest = clientDigest
-	hello.transcriptHash, hello.protocolSessionID = deriveTranscriptIdentity(client.encoded, hello.encoded)
 	copy(hello.senderNonce[:], encoded[nonceOffset:publicOffset])
-	hello.senderPublic = public
-	hello.initialLaneID = laneID
-	hello.valid = true
 	return hello, nil
 }
 

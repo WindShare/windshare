@@ -94,6 +94,7 @@ function sealServerHelloFrame(
   preloadPlaintext?: Uint8Array,
   options: {
     readonly wireVersion?: number
+    readonly initialLaneId?: number
     readonly declaredPreloadLength?: number
     readonly tamperCiphertext?: boolean
   } = {},
@@ -109,7 +110,7 @@ function sealServerHelloFrame(
   body.fill(0x71, 37, 69)
   body.set(senderX25519Public, 69)
   const view = new DataView(body.buffer)
-  view.setUint32(101, 1, false)
+  view.setUint32(101, options.initialLaneId ?? 1, false)
   view.setUint32(105, 0, false)
   view.setUint32(109, declaredLen, false)
   const preimage = Buffer.concat([
@@ -309,7 +310,19 @@ describe('handshake synthetic-root preload', () => {
       sessionAuthKey,
       rootPreloadCbor,
     )
-    await expect(hs.acceptServerHello(unsolicited)).rejects.toThrow(/unsolicited/i)
+    let caught: unknown
+    try {
+      await hs.acceptServerHello(unsolicited)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(TranscriptError)
+    const transcriptError = caught as TranscriptError
+    expect(transcriptError.message).toMatch(/unsolicited/i)
+    expect(transcriptError.code).toBe('unsolicited_root_preload')
+    expect(transcriptError.ciphertextBytes).toBe(rootPreloadCbor.byteLength + 16)
+    expect(transcriptError.sessionIdentity).toMatchObject({ initialLaneId: 1, initialLaneEpoch: 0 })
+    expect(transcriptError.sessionIdentity?.protocolSessionId.byteLength).toBe(16)
   })
 
   it('rejects tampered ciphertext, legacy v3 frames, and invalid preload lengths in acceptServerHello', async () => {
@@ -378,7 +391,7 @@ describe('handshake synthetic-root preload', () => {
     }
 
     // Truncated unsolicited preload must report invalid_root_preload_length
-    // before unsolicited_root_preload to match Go's framing-before-policy order.
+    // before unsolicited_root_preload while preserving authenticated correlation.
     {
       const hs = await createReceiverHandshake({ descriptor, readSecret, requestRootPreload: false })
       const truncatedUnsolicited = sealServerHelloFrame(
@@ -394,7 +407,52 @@ describe('handshake synthetic-root preload', () => {
         caught = error
       }
       expect(caught).toBeInstanceOf(TranscriptError)
-      expect((caught as TranscriptError).code).toBe('invalid_root_preload_length')
+      const transcriptError = caught as TranscriptError
+      expect(transcriptError.code).toBe('invalid_root_preload_length')
+      expect(transcriptError.ciphertextBytes).toBeUndefined()
+      expect(transcriptError.sessionIdentity).toMatchObject({ initialLaneId: 1, initialLaneEpoch: 0 })
+      expect(transcriptError.sessionIdentity?.protocolSessionId.byteLength).toBe(16)
+    }
+
+    // Tampering rootPreloadLength before signature verification (with or without
+    // matching garbage bytes) must report invalid sender signature, not preload errors.
+    for (const appendGarbage of [true, false]) {
+      const hs = await createReceiverHandshake({ descriptor, readSecret, requestRootPreload: false })
+      const cleanHeader = sealServerHelloFrame(hs.clientHello, descriptor.shareInstance, sessionAuthKey)
+      const mutated = appendGarbage
+        ? Uint8Array.from(Buffer.concat([cleanHeader, Buffer.alloc(32)]))
+        : cleanHeader.slice()
+      new DataView(mutated.buffer, mutated.byteOffset, mutated.byteLength).setUint32(109, 32, false)
+      let caught: unknown
+      try {
+        await hs.acceptServerHello(mutated)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(TranscriptError)
+      expect((caught as TranscriptError).message).toMatch(/sender signature is invalid/i)
+      expect((caught as TranscriptError).code).toBeUndefined()
+    }
+
+    // Signed zero lane identity must fail before preload classification.
+    {
+      const hs = await createReceiverHandshake({ descriptor, readSecret, requestRootPreload: false })
+      const badLane = sealServerHelloFrame(
+        hs.clientHello,
+        descriptor.shareInstance,
+        sessionAuthKey,
+        rootPreloadCbor,
+        { initialLaneId: 0 },
+      )
+      let caught: unknown
+      try {
+        await hs.acceptServerHello(badLane)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(TranscriptError)
+      expect((caught as TranscriptError).message).toMatch(/initial lane identity is invalid/i)
+      expect((caught as TranscriptError).code).toBeUndefined()
     }
 
     // Legacy v3 173-byte frame reports unsupported wire version.
@@ -815,8 +873,8 @@ describe('handshake root preload protocol trace', () => {
       expect(typeof projected.correlation?.protocol_session_id).toBe('string')
     }
 
-    // Rejected: unsolicited & invalid_length (pre-signature => no correlation);
-    // auth_failed & catalog_invalid (post-signature => authenticated correlation).
+    // Rejected: all handshake_root_preload rejections happen after signature and
+    // lane verification, so every failure carries authenticated session correlation.
     const deriveExpectedSessionId = (clientHello: Uint8Array, frame: Uint8Array): string => {
       const transcriptHash = createHash('sha256')
         .update(Buffer.concat([clientHello, frame.subarray(0, SERVER_HELLO_HEADER_BYTES)]))
@@ -836,8 +894,7 @@ describe('handshake root preload protocol trace', () => {
           sealServerHelloFrame(ch, descriptor.shareInstance, sessionAuthKey, rootPreloadCbor),
         wantError: TranscriptError,
         wantReason: 'unsolicited',
-        wantSessionCorr: false,
-        wantCiphertextBytes: undefined,
+        wantCiphertextBytes: String(wantCiphertextBytes),
       },
       {
         name: 'invalid_length',
@@ -850,7 +907,6 @@ describe('handshake root preload protocol trace', () => {
           ),
         wantError: TranscriptError,
         wantReason: 'invalid_length',
-        wantSessionCorr: false,
         wantCiphertextBytes: undefined,
       },
       {
@@ -863,7 +919,6 @@ describe('handshake root preload protocol trace', () => {
           }),
         wantError: TranscriptError,
         wantReason: 'auth_failed',
-        wantSessionCorr: true,
         wantCiphertextBytes: String(wantCiphertextBytes),
       },
       {
@@ -874,7 +929,6 @@ describe('handshake root preload protocol trace', () => {
           sealServerHelloFrame(ch, descriptor.shareInstance, sessionAuthKey, new Uint8Array([0xff, 0x00])),
         wantError: CborError,
         wantReason: 'catalog_invalid',
-        wantSessionCorr: true,
         wantCiphertextBytes: String(2 + 16),
       },
     ] as const
@@ -884,7 +938,7 @@ describe('handshake root preload protocol trace', () => {
       let expectedSessionId: string | undefined
       const channel = new OneShotHandshakeChannel((clientHello) => {
         const frame = tc.frame(clientHello)
-        if (tc.wantSessionCorr) expectedSessionId = deriveExpectedSessionId(clientHello, frame)
+        expectedSessionId = deriveExpectedSessionId(clientHello, frame)
         return frame
       })
       await expect(
@@ -906,14 +960,38 @@ describe('handshake root preload protocol trace', () => {
         failure_reason: tc.wantReason,
       })
       expect(projected.payload?.ciphertext_bytes).toBe(tc.wantCiphertextBytes)
-      expect(projected.correlation !== undefined).toBe(tc.wantSessionCorr)
-      if (tc.wantSessionCorr) {
-        expect(projected.correlation).toEqual({
-          protocol_session_id: expectedSessionId,
-          lane_id: 1,
-          lane_epoch: 0,
-        })
-      }
+      expect(projected.correlation).toEqual({
+        protocol_session_id: expectedSessionId,
+        lane_id: 1,
+        lane_epoch: 0,
+      })
+    }
+
+    // Tampered rootPreloadLength headers must fail signature verification without
+    // emitting any handshake_root_preload rejection trace.
+    for (const tc of [
+      { rootPreload: { mode: 'omit' } as ReceiverRootPreload, appendGarbage: true },
+      { rootPreload: { mode: 'request', admit: async () => undefined } as ReceiverRootPreload, appendGarbage: false },
+    ]) {
+      const { events, source } = collectTrace()
+      const channel = new OneShotHandshakeChannel((clientHello) => {
+        const cleanHeader = sealServerHelloFrame(clientHello, descriptor.shareInstance, sessionAuthKey)
+        const mutated = tc.appendGarbage
+          ? Uint8Array.from(Buffer.concat([cleanHeader, Buffer.alloc(32)]))
+          : cleanHeader.slice()
+        new DataView(mutated.buffer, mutated.byteOffset, mutated.byteLength).setUint32(109, 32, false)
+        return mutated
+      })
+      await expect(
+        ReceiverSessionRuntime.connect({
+          descriptor,
+          readSecret,
+          initialChannel: channel,
+          rootPreload: tc.rootPreload,
+          protocolTrace: source,
+        }),
+      ).rejects.toThrow(/sender signature is invalid/i)
+      expect(events.filter((e) => e.eventName === 'handshake_root_preload')).toHaveLength(0)
     }
 
     // Wrong-ClientHello ServerHello carrying preload must not emit a preload rejection trace.
