@@ -13,7 +13,7 @@ pub enum EntryTransferBadge {
     Downloading,
     Paused { operation_id: String },
     NeedsRedownload { operation_id: String },
-    NeedsNewLink,
+    NeedsNewLink { reveal_target: Option<String> },
     Downloaded { reveal_target: String },
 }
 
@@ -29,7 +29,14 @@ pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransf
     if transfer.link_status == ReceiveLinkStatus::SourceChanged
         && transfer.state != ReceiveTransferState::Cancelled
     {
-        return Some(EntryTransferBadge::NeedsNewLink);
+        // Preserve direct access to already-published files in a partially completed
+        // directory while still flagging the entry as needing a new link.
+        let reveal_target = transfer
+            .can_reveal_output()
+            .then(|| transfer.reveal_target())
+            .filter(|target| !target.is_empty())
+            .map(str::to_owned);
+        return Some(EntryTransferBadge::NeedsNewLink { reveal_target });
     }
     match transfer.recovery_intent() {
         ReceiveRecoveryIntent::Resume if transfer.state == ReceiveTransferState::Paused => {
@@ -53,7 +60,7 @@ const fn badge_priority(badge: &EntryTransferBadge) -> u8 {
         EntryTransferBadge::Downloading => 0,
         EntryTransferBadge::Paused { .. }
         | EntryTransferBadge::NeedsRedownload { .. }
-        | EntryTransferBadge::NeedsNewLink => 1,
+        | EntryTransferBadge::NeedsNewLink { .. } => 1,
         EntryTransferBadge::Downloaded { .. } => 2,
     }
 }
@@ -127,7 +134,9 @@ pub fn host_entry_transfer_badges<'a>(
 
 /// Resolves the transfer shown inline on the single-file receive stage.
 /// Keeps paused/failed transfers attached even after `share_stopped` disables recovery,
-/// while avoiding re-attaching stale completed transfers on a fresh link open.
+/// and surfaces cross-restart `SourceChanged` checkpoints so reopening the same link
+/// never presents a doomed "Receive file" action, while leaving stale completed history
+/// and resumable retained checkpoints (owned by the top resume banner) unattached.
 pub fn find_inline_single_file_transfer<'a>(
     inline_op: Option<&str>,
     model: &'a Model,
@@ -156,6 +165,17 @@ pub fn find_inline_single_file_transfer<'a>(
             model.receives.iter().find(|transfer| {
                 !transfer.retained
                     && transfer.share_instance == session.share_instance
+                    && !matches!(
+                        transfer.state,
+                        ReceiveTransferState::Completed | ReceiveTransferState::Cancelled
+                    )
+            })
+        })
+        .or_else(|| {
+            model.receives.iter().find(|transfer| {
+                transfer.retained
+                    && transfer.share_instance == session.share_instance
+                    && transfer.link_status == ReceiveLinkStatus::SourceChanged
                     && !matches!(
                         transfer.state,
                         ReceiveTransferState::Completed | ReceiveTransferState::Cancelled

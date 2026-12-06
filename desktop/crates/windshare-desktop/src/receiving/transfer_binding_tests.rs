@@ -147,7 +147,27 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
     drift_exhausted.can_redownload = true;
     assert_eq!(
         transfer_to_entry_badge(&drift_exhausted),
-        Some(EntryTransferBadge::NeedsNewLink)
+        Some(EntryTransferBadge::NeedsNewLink {
+            reveal_target: None,
+        })
+    );
+
+    let mut drift_partial_dir = transfer(
+        "dl-drift-dir",
+        "inst-a",
+        "photos",
+        ReceiveTransferState::Partial,
+    );
+    drift_partial_dir.kind = ReceiveTransferKind::Directory;
+    drift_partial_dir.destination = "/tmp/photos".into();
+    drift_partial_dir.published_files = 3;
+    drift_partial_dir.has_source_drift = true;
+    drift_partial_dir.link_status = ReceiveLinkStatus::SourceChanged;
+    assert_eq!(
+        transfer_to_entry_badge(&drift_partial_dir),
+        Some(EntryTransferBadge::NeedsNewLink {
+            reveal_target: Some("/tmp/photos".into()),
+        })
     );
 
     let mut drift_cancelled = drift_exhausted;
@@ -328,5 +348,90 @@ fn reconcile_inline_single_file_op_latches_reopen_dedup_and_completion() {
     assert_eq!(
         reconcile_inline_single_file_op(Some("dl-p"), &stopped_model, &empty_model),
         None
+    );
+}
+
+#[test]
+fn find_inline_single_file_transfer_surfaces_retained_source_changed_only() {
+    let session = single_file_session("inst-a", ReceiveSessionState::Connected);
+
+    // Resumable retained downloads belong to the top resume banner, not inline attachment.
+    let mut resumable = transfer(
+        "retained:resumable",
+        "inst-a",
+        "video.mp4",
+        ReceiveTransferState::Paused,
+    );
+    resumable.retained = true;
+    resumable.can_resume = true;
+    let resumable_model = Model {
+        receive_session: Some(session.clone()),
+        receives: vec![resumable.clone()],
+        ..Model::default()
+    };
+    assert_eq!(
+        find_inline_single_file_transfer(None, &resumable_model, &session),
+        None
+    );
+
+    // Cross-restart SourceChanged records for the same share attach inline so reopening
+    // the link never presents a doomed "Receive file" action.
+    let mut retained_drift = transfer(
+        "retained:drift",
+        "inst-a",
+        "video.mp4",
+        ReceiveTransferState::Partial,
+    );
+    retained_drift.retained = true;
+    retained_drift.has_source_drift = true;
+    retained_drift.link_status = ReceiveLinkStatus::SourceChanged;
+    retained_drift.can_discard = true;
+
+    let mut other_share_drift = retained_drift.clone();
+    other_share_drift.operation_id = "retained:other".into();
+    other_share_drift.share_instance = "inst-b".into();
+
+    let drift_model = Model {
+        receive_session: Some(session.clone()),
+        receives: vec![other_share_drift, resumable, retained_drift.clone()],
+        ..Model::default()
+    };
+    assert_eq!(
+        find_inline_single_file_transfer(None, &drift_model, &session)
+            .map(|item| item.operation_id.as_str()),
+        Some("retained:drift")
+    );
+    assert_eq!(
+        reconcile_inline_single_file_op(None, &Model::default(), &drift_model).as_deref(),
+        Some("retained:drift")
+    );
+
+    // Discarding the latched retained SourceChanged record clears inline_transfer_op cleanly.
+    let after_discard = Model {
+        receive_session: Some(session.clone()),
+        receives: Vec::new(),
+        ..Model::default()
+    };
+    assert_eq!(
+        reconcile_inline_single_file_op(Some("retained:drift"), &drift_model, &after_discard),
+        None
+    );
+
+    // An active or live non-retained transfer still outranks a retained SourceChanged record.
+    let live = transfer(
+        "dl-live",
+        "inst-a",
+        "video.mp4",
+        ReceiveTransferState::Downloading,
+    );
+    let mixed_model = Model {
+        receive_session: Some(session.clone()),
+        receives: vec![retained_drift, live],
+        ..Model::default()
+    };
+    assert_eq!(
+        find_inline_single_file_transfer(None, &mixed_model, &session)
+            .map(|item| item.operation_id.as_str()),
+        Some("dl-live")
     );
 }

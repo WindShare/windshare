@@ -177,7 +177,7 @@ impl Desktop {
                     EntryTransferBadge::NeedsRedownload { .. } => {
                         (Text::RedownloadBadge, Tone::Peach)
                     }
-                    EntryTransferBadge::NeedsNewLink => (Text::NewLinkNeeded, Tone::Peach),
+                    EntryTransferBadge::NeedsNewLink { .. } => (Text::NewLinkNeeded, Tone::Peach),
                     EntryTransferBadge::Downloaded { .. } => (Text::DownloadedBadge, Tone::Mint),
                 };
                 el.child(div().flex_1())
@@ -328,7 +328,16 @@ impl Desktop {
                     this.redownload_entry_transfer(&redl_op, &redl_path, cx);
                 }));
         }
-        if matches!(transfer_badge, Some(EntryTransferBadge::NeedsNewLink)) {
+        if let Some(EntryTransferBadge::NeedsNewLink { reveal_target }) = transfer_badge {
+            if let Some(target) = reveal_target {
+                let target = target.clone();
+                return Button::new(("rx-reveal-entry", index), "")
+                    .icon(Icon::Folder)
+                    .tooltip(locale.text(Text::OpenFolder))
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.reveal_received_path(&target, cx);
+                    }));
+            }
             return Button::new(("rx-new-link-entry", index), "")
                 .icon(Icon::Alert)
                 .disabled(true)

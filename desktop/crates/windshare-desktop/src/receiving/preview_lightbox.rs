@@ -362,7 +362,7 @@ impl Desktop {
                     }
                 }));
         }
-        if matches!(badge, Some(EntryTransferBadge::NeedsNewLink)) {
+        if matches!(badge, Some(EntryTransferBadge::NeedsNewLink { .. })) {
             return Button::new("preview-new-link", locale.text(Text::NewLinkNeeded))
                 .icon(Icon::Alert)
                 .style(ButtonStyle::Secondary)
