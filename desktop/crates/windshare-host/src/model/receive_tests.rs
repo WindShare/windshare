@@ -108,11 +108,26 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     reopen_needed.continuation = ReceiveContinuation::ReopenNeeded;
     assert!(reopen_needed.has_reusable_progress());
 
-    // Non-exhausted needs_attention transfer keeps confirmation so users can inspect before discarding.
+    // Non-cleanup needs_attention transfer keeps confirmation so users can inspect before discarding,
+    // while still disabling resume/redownload recovery actions.
     let mut attention = paused_dir.clone();
     attention.state = ReceiveTransferState::Failed;
     attention.attention = "destination-ownership-unknown".into();
+    assert!(!attention.is_cleanup_pending());
     assert!(attention.has_reusable_progress());
+    assert_eq!(attention.recovery_intent(), ReceiveRecoveryIntent::None);
+
+    // Mid-cleanup transfers have already started retirement: allow one-click Retry cleanup without
+    // re-prompting about partial progress loss, and disable all recovery actions.
+    let mut cleanup_pending = paused_dir.clone();
+    cleanup_pending.state = ReceiveTransferState::Failed;
+    cleanup_pending.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert!(cleanup_pending.is_cleanup_pending());
+    assert!(!cleanup_pending.has_reusable_progress());
+    assert_eq!(
+        cleanup_pending.recovery_intent(),
+        ReceiveRecoveryIntent::None
+    );
 
     // SourceChanged with published files cannot be resumed on this link; discard never
     // removes published files, so cleanup must not warn about losing reusable progress.

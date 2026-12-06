@@ -166,6 +166,7 @@ func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Sna
 		next = append(next, rec)
 	}
 	a.retainedOps = next
+	a.syncOwnedReceiveAttentionLocked()
 	a.retireStoppedRetainedOpsLocked()
 	a.reconcileBlockedReceivesLocked()
 	a.finalizeReconcilingBlockedLocked()
@@ -342,7 +343,7 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 		tr.continuation = ReceiveContinuationShareStopped
 		tr.canRetry = false
 		tr.restartReusableBytes = 0
-		if tr.hasRetainedCheckpoint && !tr.needsInspection && !tr.receiveOpID.IsZero() && !tr.discarding {
+		if tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" && !tr.receiveOpID.IsZero() && !tr.discarding {
 			a.retireStoppedTransferCheckpointLocked(tr)
 		}
 	}
@@ -392,21 +393,22 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 			return
 		}
 		switch {
+		case report.Status == recovery.DiscardCleanupPending, report.Status == recovery.DiscardNeedsAttention:
+			a.applyReceiveDiscardIncompleteLocked(tr, report, true)
 		case err != nil:
 			if tr.err == nil {
 				tr.err = engineFailure("discard_failed", err)
 			}
 		case report.Status == recovery.Discarded:
 			tr.hasRetainedCheckpoint = false
+			tr.attention = ""
 			a.removeRetainedByOpIDLocked(opID)
 			a.deps.log("host.receive_stopped_checkpoint_retired", map[string]any{
 				"operation_id":         tr.id,
 				"receive_operation_id": encodeIdentity(opID[:]),
 			})
 		default:
-			if tr.err == nil {
-				tr.err = discardReportFailure(report)
-			}
+			a.applyReceiveDiscardIncompleteLocked(tr, report, true)
 		}
 		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
@@ -507,20 +509,20 @@ func (a *Application) discardRetainedLocked(ret *retainedReceiveRecord) error {
 		defer a.mu.Unlock()
 		ret.discarding = false
 		switch {
+		case report.Status == recovery.DiscardCleanupPending, report.Status == recovery.DiscardNeedsAttention:
+			ret.err = discardReportFailure(report)
+			if report.Status == recovery.DiscardCleanupPending {
+				ret.state = recovery.OperationCleanupPending
+			} else {
+				ret.state = recovery.OperationNeedsAttention
+			}
+			ret.attention = report.Attention
 		case err != nil:
 			ret.err = engineFailure("discard_failed", err)
 		case report.Status == recovery.Discarded:
 			a.removeRetainedByOpIDLocked(opID)
 		default:
 			ret.err = discardReportFailure(report)
-			switch report.Status {
-			case recovery.DiscardCleanupPending:
-				ret.state = recovery.OperationCleanupPending
-				ret.attention = report.Attention
-			case recovery.DiscardNeedsAttention:
-				ret.state = recovery.OperationNeedsAttention
-				ret.attention = report.Attention
-			}
 		}
 		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
@@ -565,6 +567,12 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 			}
 		case existing.continuation == ReceiveContinuationSourceChanged:
 			return true, receiveNeedsNewLinkError()
+		case existing.attention != "":
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "needs_attention", "existing_operation_id": existing.id,
+				"requested_operation_id": requestOpID, "attention": existing.attention,
+			})
+			return true, receiveNeedsAttentionError()
 		case existing.canRetry && !existing.continuation.cannotContinueOnLink():
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{

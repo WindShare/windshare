@@ -558,6 +558,54 @@ func isShareStoppedError(err error) bool {
 	return ok && described.Code == engine.FailureShareStopped
 }
 
+const (
+	receiveAttentionCleanupPending = "cleanup_pending"
+	receiveAttentionNeedsAttention = "needs_attention"
+)
+
+func retainedAttentionCode(state recovery.OperationState, reason recovery.AttentionReason) string {
+	if state == recovery.OperationCleanupPending {
+		return receiveAttentionCleanupPending
+	}
+	if reason != "" {
+		return string(reason)
+	}
+	return receiveAttentionNeedsAttention
+}
+
+func receiveDiscardAttention(report recovery.DiscardReport) string {
+	switch report.Status {
+	case recovery.DiscardCleanupPending:
+		return receiveAttentionCleanupPending
+	case recovery.DiscardNeedsAttention:
+		if report.Attention != "" {
+			return string(report.Attention)
+		}
+		return receiveAttentionNeedsAttention
+	default:
+		return ""
+	}
+}
+
+func projectBlockedItemViews(blockedItems []recovery.BlockedItem) ([]ReceiveItemFailureView, uint64) {
+	if len(blockedItems) == 0 {
+		return nil, 0
+	}
+	limit := min(len(blockedItems), maxReceiveItemFailureViews)
+	items := make([]ReceiveItemFailureView, 0, limit)
+	for _, blocked := range blockedItems[:limit] {
+		items = append(items, ReceiveItemFailureView{
+			Path: blocked.ArtifactPath,
+			Kind: blocked.Reason.String(),
+		})
+	}
+	var omitted uint64
+	if len(blockedItems) > limit {
+		omitted = uint64(len(blockedItems) - limit)
+	}
+	return items, omitted
+}
+
 func discardReportFailure(report recovery.DiscardReport) *Failure {
 	switch report.Status {
 	case recovery.DiscardCleanupPending:

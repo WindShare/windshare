@@ -120,6 +120,9 @@ func (a *Application) logReceiveState(view ReceiveView) {
 		"discovered_files":     view.DiscoveredFiles,
 		"published_files":      view.PublishedFiles,
 	}
+	if view.Attention != "" {
+		fields["attention"] = view.Attention
+	}
 	if view.Error != nil {
 		fields["error_code"] = view.Error.Code
 		if view.Error.EngineCode != "" {

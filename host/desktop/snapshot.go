@@ -61,7 +61,7 @@ func (a *Application) snapshotLocked() Snapshot {
 		prevReceives[a.snapshotValue.Receives[i].OperationID] = &a.snapshotValue.Receives[i]
 	}
 	for _, view := range next.Receives {
-		if before, ok := prevReceives[view.OperationID]; !ok || before.State != view.State || before.Continuation != view.Continuation || before.ContentPath != view.ContentPath || !reflect.DeepEqual(before.Error, view.Error) {
+		if before, ok := prevReceives[view.OperationID]; !ok || before.State != view.State || before.Continuation != view.Continuation || before.Attention != view.Attention || before.ContentPath != view.ContentPath || !reflect.DeepEqual(before.Error, view.Error) {
 			a.logReceiveState(view)
 		}
 	}
@@ -376,13 +376,14 @@ func receiveViewOrderTier(view ReceiveView) int {
 func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	continuation := tr.continuation.normalized()
 	reusableBytes := tr.restartReusableBytes
-	if continuation.cannotContinueOnLink() {
+	if continuation.cannotContinueOnLink() || tr.attention != "" {
 		reusableBytes = 0
 	}
 	view := ReceiveView{
 		OperationID:          tr.id,
 		SessionID:            tr.sessionID,
 		Continuation:         continuation,
+		Attention:            tr.attention,
 		Name:                 tr.displayName,
 		Kind:                 tr.displayKind,
 		Destination:          tr.destination,
@@ -427,8 +428,9 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	default:
 		// Paused (including non-retryable OutcomePaused), partial, failed, and
 		// cancelled transfers share the same retryability and retention rules.
-		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !tr.discarding
-		view.CanRedownload = !continuation.cannotContinueOnLink() && !tr.discarding
+		hasAttention := tr.attention != ""
+		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !hasAttention && !tr.discarding
+		view.CanRedownload = !continuation.cannotContinueOnLink() && !hasAttention && !tr.discarding
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
 		view.CanDismiss = !tr.discarding && !tr.hasRetainedCheckpoint
 	}
@@ -463,18 +465,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		}
 	}
 	if len(ret.blockedItems) > 0 {
-		limit := min(len(ret.blockedItems), maxReceiveItemFailureViews)
-		items := make([]ReceiveItemFailureView, 0, limit)
-		for _, blocked := range ret.blockedItems[:limit] {
-			items = append(items, ReceiveItemFailureView{
-				Path: blocked.ArtifactPath,
-				Kind: blocked.Reason.String(),
-			})
-		}
-		view.ItemFailures = items
-		if len(ret.blockedItems) > limit {
-			view.OmittedItemFailures = uint64(len(ret.blockedItems) - limit)
-		}
+		view.ItemFailures, view.OmittedItemFailures = projectBlockedItemViews(ret.blockedItems)
 	}
 
 	shareStopped := a.isShareInstanceStoppedLocked(ret.shareInstance)
@@ -485,14 +476,12 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		view.ExternalRunning = true
 	case ret.state == recovery.OperationCleanupPending, ret.state == recovery.OperationNeedsAttention:
 		view.State = ReceiveTransferFailed
-		view.Attention = string(ret.attention)
-		if ret.state == recovery.OperationCleanupPending {
-			view.Attention = "cleanup_pending"
-		}
+		view.Attention = retainedAttentionCode(ret.state, ret.attention)
 		if shareStopped {
 			view.Continuation = ReceiveContinuationShareStopped
 		}
 		view.CanDiscard = !ret.discarding
+		view.RestartReusableBytes = 0
 	default:
 		view.State = ReceiveTransferPaused
 		view.CanDiscard = !ret.discarding
@@ -515,6 +504,63 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		view.RestartReusableBytes = 0
 	}
 	return view
+}
+
+func (a *Application) applyReceiveDiscardIncompleteLocked(
+	tr *receiveTransferRecord,
+	report recovery.DiscardReport,
+	preserveErr bool,
+) {
+	if attention := receiveDiscardAttention(report); attention != "" {
+		a.markReceiveAttentionLocked(tr, attention, report.BlockedItems)
+	}
+	if !preserveErr || tr.err == nil {
+		tr.err = discardReportFailure(report)
+	}
+}
+
+func (a *Application) markReceiveAttentionLocked(
+	tr *receiveTransferRecord,
+	attention string,
+	blockedItems []recovery.BlockedItem,
+) {
+	tr.hasRetainedCheckpoint = true
+	tr.needsInspection = true
+	tr.attention = attention
+	tr.state = ReceiveTransferFailed
+	tr.canRetry = false
+	tr.restartReusableBytes = 0
+	if len(blockedItems) > 0 && len(tr.itemFailures) == 0 {
+		tr.itemFailures, tr.omittedItemFailures = projectBlockedItemViews(blockedItems)
+	}
+}
+
+// syncOwnedReceiveAttentionLocked mirrors authoritative on-disk cleanup and
+// attention states onto idle in-memory transfers owning the same receiveOpID so
+// in-session and post-restart projections never diverge.
+func (a *Application) syncOwnedReceiveAttentionLocked() {
+	if len(a.retainedOps) == 0 || len(a.receives) == 0 {
+		return
+	}
+	retainedByOp := make(map[receivecontract.OperationID]*retainedReceiveRecord, len(a.retainedOps))
+	for _, ret := range a.retainedOps {
+		if !ret.opID.IsZero() {
+			retainedByOp[ret.opID] = ret
+		}
+	}
+	for _, tr := range a.receives {
+		if tr.running() || tr.discarding || tr.state == ReceiveTransferCompleted || tr.receiveOpID.IsZero() {
+			continue
+		}
+		ret, ok := retainedByOp[tr.receiveOpID]
+		if !ok || !sameDestinationRoot(ret.root, tr.destinationRoot) {
+			continue
+		}
+		if ret.state != recovery.OperationCleanupPending && ret.state != recovery.OperationNeedsAttention {
+			continue
+		}
+		a.markReceiveAttentionLocked(tr, retainedAttentionCode(ret.state, ret.attention), ret.blockedItems)
+	}
 }
 
 func receiveTerminalFailure(result *engine.TaskResult[engine.ReceiveResult]) *Failure {

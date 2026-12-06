@@ -226,13 +226,13 @@ pub struct TransferStatusPresentation {
     pub continuation_badge: Option<(Text, Tone)>,
 }
 
-/// Chooses the discard button tooltip/label so terminal uncontinuable records
-/// present as one-click dismissal rather than destructive partial-data loss.
+/// Chooses the discard button tooltip/label for transfers that still own
+/// on-disk scratch state (`can_discard == true`). Uncontinuable records whose
+/// checkpoints already auto-retired use `can_dismiss` instead, so any
+/// remaining discard action genuinely removes or retries cleanup of disk data.
 pub fn discard_action_tooltip(transfer: &ReceiveTransfer) -> Text {
-    if transfer.attention == "cleanup_pending" {
+    if transfer.is_cleanup_pending() {
         Text::RetryCleanup
-    } else if transfer.continuation.cannot_continue_on_link() {
-        Text::Dismiss
     } else {
         Text::DiscardPartial
     }
@@ -257,7 +257,7 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
 
     let inactive_non_completed =
         !transfer.is_active() && transfer.state != ReceiveTransferState::Completed;
-    let status_badge = if transfer.attention == "cleanup_pending" {
+    let status_badge = if transfer.is_cleanup_pending() {
         Some((Text::NeedsCleanup, Tone::Peach))
     } else if !transfer.attention.is_empty() {
         Some((Text::NeedsAttention, Tone::Rose))

@@ -63,6 +63,7 @@ type receiveTransferRecord struct {
 	countersExact         bool
 	sourceOmittedEntries  uint64
 	continuation          ReceiveContinuation
+	attention             string
 	hasSourceDrift        bool
 	canRetry              bool
 	needsInspection       bool
@@ -205,6 +206,9 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if tr.continuation == ReceiveContinuationSourceChanged {
 		return receiveNeedsNewLinkError()
 	}
+	if tr.attention != "" {
+		return receiveNeedsAttentionError()
+	}
 	if tr.state == ReceiveTransferCompleted {
 		return errors.New("receive transfer is already completed")
 	}
@@ -248,6 +252,9 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	if tr.continuation == ReceiveContinuationSourceChanged {
 		return receiveNeedsNewLinkError()
 	}
+	if tr.attention != "" {
+		return receiveNeedsAttentionError()
+	}
 	if hasOverride {
 		tr.connectivity = overrideConn
 	}
@@ -264,35 +271,53 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 			report, discardErr := a.deps.discardReceive(a.lifetime, oldRoot, oldOpID)
 			a.mu.Lock()
 			defer a.mu.Unlock()
-			tr.discarding = false
-			if a.closing || a.receives[tr.id] != tr {
-				return
-			}
-			if discardErr == nil && report.Status == recovery.Discarded {
-				a.removeRetainedByOpIDLocked(oldOpID)
-			} else {
-				a.scheduleRetainedRefreshLocked()
-			}
-			if tr.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
-				tr.continuation = ReceiveContinuationShareStopped
-				tr.canRetry = false
-				tr.restartReusableBytes = 0
-				tr.state = ReceiveTransferFailed
-				tr.err = &Failure{
-					Code:       "share_stopped",
-					EngineCode: string(engine.FailureShareStopped),
-					Message:    "share has ended",
-				}
-				a.snapshotLocked()
-				return
-			}
-			a.startFreshRedownloadLocked(tr)
-			a.snapshotLocked()
+			a.settleRedownloadDiscardLocked(tr, oldOpID, report, discardErr)
 		})
 		return nil
 	}
 	a.startFreshRedownloadLocked(tr)
 	return nil
+}
+
+func (a *Application) settleRedownloadDiscardLocked(
+	tr *receiveTransferRecord,
+	oldOpID receivecontract.OperationID,
+	report recovery.DiscardReport,
+	discardErr error,
+) {
+	tr.discarding = false
+	if a.closing || a.receives[tr.id] != tr {
+		return
+	}
+	if report.Status == recovery.DiscardCleanupPending || report.Status == recovery.DiscardNeedsAttention {
+		if a.isShareInstanceStoppedLocked(tr.shareInstance) {
+			tr.continuation = ReceiveContinuationShareStopped
+		}
+		a.applyReceiveDiscardIncompleteLocked(tr, report, false)
+		a.scheduleRetainedRefreshLocked()
+		a.snapshotLocked()
+		return
+	}
+	if discardErr == nil && report.Status == recovery.Discarded {
+		a.removeRetainedByOpIDLocked(oldOpID)
+	} else {
+		a.scheduleRetainedRefreshLocked()
+	}
+	if tr.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
+		tr.continuation = ReceiveContinuationShareStopped
+		tr.canRetry = false
+		tr.restartReusableBytes = 0
+		tr.state = ReceiveTransferFailed
+		tr.err = &Failure{
+			Code:       "share_stopped",
+			EngineCode: string(engine.FailureShareStopped),
+			Message:    "share has ended",
+		}
+		a.snapshotLocked()
+		return
+	}
+	a.startFreshRedownloadLocked(tr)
+	a.snapshotLocked()
 }
 
 func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
@@ -339,14 +364,21 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		tr.discarding = false
+		if a.closing || a.receives[tr.id] != tr {
+			return
+		}
+		// Evaluate structured cleanup/attention reports before generic errors:
+		// native discard returns both DiscardCleanupPending and the OS removal error.
 		switch {
+		case report.Status == recovery.DiscardCleanupPending, report.Status == recovery.DiscardNeedsAttention:
+			a.applyReceiveDiscardIncompleteLocked(tr, report, false)
 		case err != nil:
 			tr.err = engineFailure("discard_failed", err)
 		case report.Status == recovery.Discarded:
 			a.removeRetainedByOpIDLocked(opID)
 			delete(a.receives, tr.id)
 		default:
-			tr.err = discardReportFailure(report)
+			a.applyReceiveDiscardIncompleteLocked(tr, report, false)
 		}
 		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
@@ -386,6 +418,7 @@ func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
 	tr.bytesPerSecond = 0
 	tr.hasSourceDrift = false
 	tr.needsInspection = false
+	tr.attention = ""
 	tr.blockingOpID = receivecontract.OperationID{}
 	tr.reconcilingBlocked = false
 	tr.continuation = ReceiveContinuationReady
@@ -597,6 +630,7 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		tr.err = nil
 		tr.canRetry = false
 		tr.needsInspection = false
+		tr.attention = ""
 		tr.hasRetainedCheckpoint = false
 		tr.restartReusableBytes = 0
 	case tr.pauseRequested:
@@ -641,7 +675,7 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 			}
 		}
 	}
-	if tr.continuation == ReceiveContinuationShareStopped && tr.hasRetainedCheckpoint && !tr.needsInspection {
+	if tr.continuation == ReceiveContinuationShareStopped && tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" {
 		a.retireStoppedTransferCheckpointLocked(tr)
 	}
 	a.scheduleRetainedRefreshLocked()

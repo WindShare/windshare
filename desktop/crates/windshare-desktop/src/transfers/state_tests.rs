@@ -168,29 +168,38 @@ fn status_presentation_eliminates_duplicate_attention_labels() {
 }
 
 #[test]
-fn discard_action_tooltip_distinguishes_cleanup_terminal_and_resumable() {
+fn discard_action_tooltip_distinguishes_cleanup_pending_from_discardable_data() {
     let paused = sample_transfer("dl-paused", ReceiveTransferState::Paused);
     assert!(matches!(
         discard_action_tooltip(&paused),
         Text::DiscardPartial
     ));
 
+    // Any uncontinuable record that still exposes can_discard still owns unretired
+    // disk scratch data, so the Trash button must describe cleanup rather than Dismiss.
     let mut source_changed = sample_transfer("dl-drift", ReceiveTransferState::Partial);
     source_changed.continuation = ReceiveContinuation::SourceChanged;
     assert!(matches!(
         discard_action_tooltip(&source_changed),
-        Text::Dismiss
+        Text::DiscardPartial
     ));
 
     let mut share_stopped = sample_transfer("dl-stopped", ReceiveTransferState::Failed);
     share_stopped.continuation = ReceiveContinuation::ShareStopped;
     assert!(matches!(
         discard_action_tooltip(&share_stopped),
-        Text::Dismiss
+        Text::DiscardPartial
     ));
 
-    // Pending cleanup always takes precedence over terminal continuation labels.
-    share_stopped.attention = "cleanup_pending".into();
+    // Pending cleanup always presents Retry cleanup across both resumable and stopped transfers.
+    let mut active_cleanup = sample_transfer("dl-clean", ReceiveTransferState::Failed);
+    active_cleanup.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert!(matches!(
+        discard_action_tooltip(&active_cleanup),
+        Text::RetryCleanup
+    ));
+
+    share_stopped.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
     assert!(matches!(
         discard_action_tooltip(&share_stopped),
         Text::RetryCleanup

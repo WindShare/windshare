@@ -1,6 +1,6 @@
 use super::Language;
 use std::fmt::Write as _;
-use windshare_host::Failure;
+use windshare_host::{Failure, ReceiveTransfer};
 
 #[cfg(test)]
 #[path = "engine_failure_tests.rs"]
@@ -64,10 +64,10 @@ impl Language {
 
     pub fn retained_attention_detail(self, attention: &str) -> &'static str {
         match (self, attention) {
-            (Self::English, "cleanup_pending") => {
+            (Self::English, ReceiveTransfer::ATTENTION_CLEANUP_PENDING) => {
                 "Previous cleanup did not finish. Close any app using those files and retry."
             }
-            (Self::SimplifiedChinese, "cleanup_pending") => {
+            (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_CLEANUP_PENDING) => {
                 "上次清理未完成，请关闭占用该目录的程序后重试清理。"
             }
             (Self::English, "destination-ownership-unknown") => {

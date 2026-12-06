@@ -386,8 +386,14 @@ pub enum ReceiveRecoveryIntent {
 }
 
 impl ReceiveTransfer {
+    pub const ATTENTION_CLEANUP_PENDING: &'static str = "cleanup_pending";
+
     pub const fn is_active(&self) -> bool {
         self.state.is_active() && !self.external_running
+    }
+
+    pub fn is_cleanup_pending(&self) -> bool {
+        self.attention == Self::ATTENTION_CLEANUP_PENDING
     }
 
     pub const fn is_clearable_completed(&self) -> bool {
@@ -399,14 +405,16 @@ impl ReceiveTransfer {
             || (!self.is_active() && !self.external_running && self.published_files > 0)
     }
 
-    /// True when discarding this transfer would delete progress that could still be resumed.
+    /// True when discarding this transfer would delete progress that could still be resumed
+    /// or needs user inspection before removal.
     ///
     /// Covers both staged `.part` bytes and a resumable delivery manifest.
     /// Transfers that can no longer continue on this link (`ShareStopped`,
-    /// `SourceChanged`) hold no reusable progress, and discard never removes
-    /// already-published files.
-    pub const fn has_reusable_progress(&self) -> bool {
+    /// `SourceChanged`) or are already mid-cleanup (`cleanup_pending`) hold no
+    /// reusable progress, and discard never removes already-published files.
+    pub fn has_reusable_progress(&self) -> bool {
         self.can_discard
+            && !self.is_cleanup_pending()
             && !self.continuation.cannot_continue_on_link()
             && (self.restart_reusable_bytes > 0
                 || self.completed_bytes > 0
@@ -466,6 +474,7 @@ impl ReceiveTransfer {
         if self.is_active()
             || self.external_running
             || self.state == ReceiveTransferState::Completed
+            || !self.attention.is_empty()
             || self.continuation.cannot_continue_on_link()
         {
             return ReceiveRecoveryIntent::None;
