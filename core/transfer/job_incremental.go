@@ -468,7 +468,7 @@ func (discovery *incrementalDirectoryDiscovery) admitDirectory(
 	switch projection.Kind() {
 	case ordinaryoutput.ArtifactReject:
 		return DirectoryAdmission{}, MaterializedDirectoryClaim{}, false,
-			discovery.run.recordSelectedProjectionRejection(projection)
+			discovery.run.recordSelectedProjectionRejection(projection, true, discovery.selection.files)
 	case ordinaryoutput.ArtifactTraverseOnly:
 		if materialized {
 			return DirectoryAdmission{}, MaterializedDirectoryClaim{}, false,
@@ -533,9 +533,12 @@ func (discovery *incrementalDirectoryDiscovery) outputDirectoryRequest() (
 
 // A selected node rejected for identity, kind, or frozen ancestry is a source
 // generation drift, not an unrelated branch to ignore. It intentionally creates
-// no item failure because a rejected node has no authorized artifact coordinate.
+// no item failure because a rejected node has no authorized artifact coordinate,
+// while still updating exact anchor-drift accounting so link viability stays exact.
 func (r *jobRun) recordSelectedProjectionRejection(
 	projection ordinaryoutput.ArtifactPathProjection,
+	isDirectory bool,
+	suppressedFiles uint64,
 ) error {
 	if projection.Kind() != ordinaryoutput.ArtifactReject {
 		return outputContractFault(ErrOutputContract)
@@ -548,6 +551,14 @@ func (r *jobRun) recordSelectedProjectionRejection(
 		r.failureMu.Lock()
 		r.retainSourceDriftFailure(failure)
 		r.discoveryFault = fault.Join(r.discoveryFault, failure.Fault())
+		if isDirectory && r.sourceDrift.RejectedAnchorDirectories != ^uint64(0) {
+			r.sourceDrift.RejectedAnchorDirectories++
+		}
+		if suppressedFiles > ^uint64(0)-r.sourceDrift.RejectedAnchorFiles {
+			r.sourceDrift.RejectedAnchorFiles = ^uint64(0)
+		} else {
+			r.sourceDrift.RejectedAnchorFiles += suppressedFiles
+		}
 		r.failureMu.Unlock()
 		r.discoveryFailed = true
 		r.job.progress.failDiscovery()

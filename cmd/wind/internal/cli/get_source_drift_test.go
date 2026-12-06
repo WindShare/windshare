@@ -141,6 +141,36 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 		}, []string{"wind resume retry", "Saved partials", "finished partially"})
 	})
 
+	t.Run("drifted selected anchor stops and guides to new link instead of same-link retry", func(t *testing.T) {
+		stale, err := transferfault.NewCatalog(transferfault.ScopeDirectoryLocal, transferfault.CatalogDirectoryStale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job := sourceDriftJob(t)
+		job.SourceDriftFault = stale
+		job.Files = nil
+		job.Directories = nil
+		job.Progress.Discovery = transfer.DiscoveryFailed
+		job.Progress.DiscoveredFiles = 2
+		job.Progress.PublishedFiles = 0
+		job.Progress.FileOutcomes = transfer.FileOutcomeSummary{}
+		job.SourceDrift = transfer.SourceDriftAccounting{
+			RejectedAnchorDirectories: 1,
+			RejectedAnchorFiles:       2,
+		}
+		code, output, operation := reportSourceDrift(t, job, nil, engine.ReceiveRetentionCheckpoints)
+		if code != ExitDrift {
+			t.Fatalf("exit=%d stderr=%q", code, output)
+		}
+		assertContainsAndExcludes(t, output, []string{
+			"new link",
+			fmt.Sprintf("%x", operation.Bytes()),
+			"wind resume list",
+			"Download stopped",
+			"because the source changed",
+		}, []string{"wind resume retry", "Saved partials", "finished partially"})
+	})
+
 	t.Run("mixed drift with unfinished sibling keeps same-link retry", func(t *testing.T) {
 		job := sourceDriftJob(t)
 		job.Outcome = transfer.DirectTreeOutcomePaused

@@ -39,6 +39,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         source_omitted_entries: 0,
         share_stopped: false,
         has_source_drift: false,
+        needs_new_link: false,
         can_pause: state.is_active(),
         can_resume: false,
         can_redownload: false,
@@ -133,6 +134,21 @@ fn status_presentation_eliminates_duplicate_attention_labels() {
     assert!(matches!(p_active.caption, Some(Text::Transferring)));
     assert_eq!(p_active.route, Some(ReceiveContentPath::Direct));
     assert!(p_active.status_badge.is_none());
+    assert!(!p_active.needs_new_link);
+
+    let mut drift_stopped = sample_transfer("dl-drift", ReceiveTransferState::Partial);
+    drift_stopped.has_source_drift = true;
+    drift_stopped.needs_new_link = true;
+    let p_drift = transfer_status_presentation(&drift_stopped);
+    assert!(matches!(p_drift.caption, Some(Text::PartialTransfer)));
+    assert!(!p_drift.share_ended);
+    assert!(p_drift.needs_new_link);
+
+    // When the share itself ended, prefer the share_ended badge rather than stacking both.
+    drift_stopped.share_stopped = true;
+    let p_ended = transfer_status_presentation(&drift_stopped);
+    assert!(p_ended.share_ended);
+    assert!(!p_ended.needs_new_link);
 }
 
 #[test]

@@ -195,11 +195,14 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if tr.running() || tr.discarding {
 		return errors.New("receive transfer is busy")
 	}
-	if tr.shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) || tr.needsNewLink {
+	if tr.shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
 		return requestError{
 			code: "share_stopped",
 			err:  errors.New("receive transfer cannot be resumed because the share ended"),
 		}
+	}
+	if tr.needsNewLink {
+		return receiveNeedsNewLinkError()
 	}
 	if tr.state == ReceiveTransferCompleted {
 		return errors.New("receive transfer is already completed")
@@ -240,6 +243,9 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	}
 	if tr.shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
 		return requestError{code: "share_stopped", err: errors.New("share has ended")}
+	}
+	if tr.needsNewLink {
+		return receiveNeedsNewLinkError()
 	}
 	if hasOverride {
 		tr.connectivity = overrideConn
@@ -643,6 +649,13 @@ func (a *Application) closeReceiveLocked() {
 		if tr.task != nil {
 			tr.task.Cancel()
 		}
+	}
+}
+
+func receiveNeedsNewLinkError() error {
+	return requestError{
+		code: "receive_needs_new_link",
+		err:  errors.New("changed items cannot be finished from this link; ask the sender for a new link"),
 	}
 }
 

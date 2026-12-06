@@ -658,6 +658,18 @@ func isTransientRevisionOpenError(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
+func isTransientDirectoryOpenError(err error) bool {
+	return errors.Is(err, windows.ERROR_TOO_MANY_OPEN_FILES) ||
+		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
+		errors.Is(err, windows.ERROR_IO_DEVICE) ||
+		errors.Is(err, windows.ERROR_CRC) ||
+		errors.Is(err, windows.ERROR_NOT_ENOUGH_MEMORY) ||
+		errors.Is(err, windows.ERROR_OUTOFMEMORY) ||
+		errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, syscall.EIO)
+}
+
 func isWindowsPlaceholderError(err error) bool {
 	return errors.Is(err, errSourceCloudPlaceholder)
 }

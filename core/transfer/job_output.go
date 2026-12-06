@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/windshare/windshare/core/transfer/fault"
@@ -212,7 +213,7 @@ func (r *jobRun) finish(ctx context.Context) JobResult {
 			r.terminationCause = fault.FromCancellation(ctx, cause)
 		}
 	}
-	directories, files, omittedDirectories, omittedFiles, sourceDriftFailure := r.failureSnapshot()
+	directories, files, omittedDirectories, omittedFiles, sourceDrift, sourceDriftFailure := r.failureSnapshot()
 	if sourceDriftFailure == nil && r.terminationCause != nil && lifecyclePolicyFor(r.terminationCause).sourceDrift() {
 		sourceDriftFailure = r.terminationCause
 	}
@@ -234,6 +235,7 @@ func (r *jobRun) finish(ctx context.Context) JobResult {
 		MissingSelectionPaths:          r.missingSelectionPaths,
 		SourceDriftFailure:             sourceDriftFailure.Err(),
 		SourceDriftFault:               sourceDriftFailure.Fault(),
+		SourceDrift:                    sourceDrift,
 		SucceededFiles:                 progress.PublishedFiles,
 		TerminationCause:               r.terminationCause.Err(),
 		TerminationFault:               r.terminationCause.Fault(),
@@ -255,52 +257,93 @@ func (r *jobRun) selectionFullyPublished() bool {
 		progress.PublishedFiles == progress.FileOutcomes.PublishedFiles()
 }
 
-// OnlySourceChangedFiles proves that the tree finalized as partial with exact
+// OnlySourceChangedItems proves that the tree finalized as partial with exact
 // accounting and no selection/settlement errors, and that every unfinished item
-// failed solely because its source changed: each unpublished discovered file,
-// and each directory whose discovery found it replaced or removed after its
-// parent listing was frozen. Such a directory can never be listed from this
-// link again, so its failed discovery leaves no unknown work this link could
-// still finish; any other discovery failure keeps the result retryable.
-func (r JobResult) OnlySourceChangedFiles() bool {
+// failed solely because its source changed: each unpublished discovered file
+// (retained, omitted, or suppressed by a drifted selected anchor), and each
+// directory whose discovery found it stale or rejected a drifted selected
+// anchor. Such items can never be read or listed from this link again, so no
+// retryable work remains; any other failure keeps the result retryable.
+func (r JobResult) OnlySourceChangedItems() bool {
 	p := r.Progress
 	f := p.FileOutcomes
 	if r.Outcome != DirectTreeOutcomePartial || !r.SourceDriftFault.Valid() ||
 		r.SelectionResolutionFailure != nil ||
 		r.TerminationCause != nil || r.TerminationFault.Valid() || r.TerminationInterruption != 0 ||
 		r.SettlementFailure != nil || r.SettlementFault.Valid() || r.SettlementInterruption != 0 ||
-		!p.CountersExact ||
-		r.OmittedDirectoryFailures != 0 || r.OmittedFileFailures != 0 ||
-		len(r.Files)+len(r.Directories) == 0 || f.CollisionFiles != 0 || f.ItemBlockedFiles != 0 {
+		!p.CountersExact || f.PausedFiles != 0 || f.CollisionFiles != 0 || f.ItemBlockedFiles != 0 {
+		return false
+	}
+	totalFiles, totalUnfinishedFiles, totalDriftedDirectories, ok := r.sourceDriftTotals()
+	if !ok {
 		return false
 	}
 	switch p.Discovery {
 	case DiscoveryComplete:
-		if len(r.Directories) != 0 {
+		if totalDriftedDirectories != 0 || r.SourceDrift.RejectedAnchorFiles != 0 || totalFiles == 0 {
 			return false
 		}
 	case DiscoveryFailed:
-		if len(r.Directories) == 0 {
+		if totalDriftedDirectories == 0 && r.SourceDrift.RejectedAnchorFiles == 0 {
 			return false
 		}
 	default:
 		return false
 	}
+	if p.PublishedFiles != f.PublishedFiles() || p.PublishedFiles > p.DiscoveredFiles ||
+		p.DiscoveredFiles-p.PublishedFiles != totalUnfinishedFiles {
+		return false
+	}
 	for _, directory := range r.Directories {
-		if directory.Stage != FailureDirectoryDiscovery || !directory.Fault.SourceChanged() {
+		if !isStaleDirectoryDiscoveryFailure(directory) {
 			return false
 		}
 	}
-	if p.PublishedFiles != f.PublishedFiles() || p.PublishedFiles > p.DiscoveredFiles ||
-		p.DiscoveredFiles-p.PublishedFiles != uint64(len(r.Files)) {
-		return false
-	}
 	for _, file := range r.Files {
-		if !file.Fault.SourceChanged() || file.Interruption != 0 || file.SettlementFailure != nil || file.SettlementFault.Valid() {
+		if !isPureSourceChangedFileFailure(file) {
 			return false
 		}
 	}
 	return true
+}
+
+func (r JobResult) sourceDriftTotals() (totalFiles, totalUnfinishedFiles, totalDriftedDirectories uint64, ok bool) {
+	d := r.SourceDrift
+	// Saturated omission or anchor counters cannot prove exact attribution; fail closed.
+	if r.OmittedFileFailures == math.MaxUint64 || r.OmittedDirectoryFailures == math.MaxUint64 ||
+		d.RejectedAnchorFiles == math.MaxUint64 || d.RejectedAnchorDirectories == math.MaxUint64 ||
+		d.OmittedSourceChangedFiles != r.OmittedFileFailures ||
+		d.OmittedStaleDirectories != r.OmittedDirectoryFailures {
+		return 0, 0, 0, false
+	}
+	totalFiles, ok = checkedAdd(uint64(len(r.Files)), r.OmittedFileFailures)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	totalUnfinishedFiles, ok = checkedAdd(totalFiles, d.RejectedAnchorFiles)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	totalDirectories, ok := checkedAdd(uint64(len(r.Directories)), r.OmittedDirectoryFailures)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	totalDriftedDirectories, ok = checkedAdd(totalDirectories, d.RejectedAnchorDirectories)
+	return totalFiles, totalUnfinishedFiles, totalDriftedDirectories, ok
+}
+
+func isPureSourceChangedFileFailure(file FileJobFailure) bool {
+	code, ok := file.Fault.SourceCode()
+	return ok && (code == fault.SourceRevisionChanged || code == fault.SourceRevisionInvalidated) &&
+		file.Interruption == 0 && file.SettlementFailure == nil && !file.SettlementFault.Valid()
+}
+
+func isStaleDirectoryDiscoveryFailure(directory DirectoryJobFailure) bool {
+	if directory.Stage != FailureDirectoryDiscovery {
+		return false
+	}
+	code, ok := directory.Fault.CatalogCode()
+	return ok && code == fault.CatalogDirectoryStale
 }
 
 func (r *jobRun) settleJob(ctx context.Context, outcome DirectTreeOutcome) DirectTreeOutcome {

@@ -390,17 +390,20 @@ func (source *SelectedCatalogSource) ScanDirectory(ctx context.Context, request 
 	}
 	directory, err := selected.authority.OpenRoot(path)
 	if err != nil {
-		return catalog.ScanResult{}, catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+		return catalog.ScanResult{}, classifyDirectoryOpenRootError(err)
 	}
 	defer directory.Close()
 	handle, err := openRootObjectNoRecall(directory, ".")
 	if err != nil {
-		return catalog.ScanResult{}, catalog.NewTransientScanError(err, 0)
+		return catalog.ScanResult{}, classifyDirectoryHandleError(err)
 	}
 	defer handle.Close()
 	beforeIdentity, beforeCandidate, err := platformCatalogBaseline(handle)
-	if err != nil || !bytes.Equal(beforeIdentity.Bytes(), request.Directory.SourceIdentity().Bytes()) {
-		return catalog.ScanResult{}, catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+	if err != nil {
+		return catalog.ScanResult{}, classifyDirectoryHandleError(err)
+	}
+	if !bytes.Equal(beforeIdentity.Bytes(), request.Directory.SourceIdentity().Bytes()) {
+		return catalog.ScanResult{}, catalog.NewPermanentScanError(catalog.ErrDirectoryStale)
 	}
 	result, beforeEntries, err := source.enumerateCatalogChildren(
 		ctx, directory, handle, locator, request, catalog.MaxDirectoryEntries,
@@ -410,16 +413,18 @@ func (source *SelectedCatalogSource) ScanDirectory(ctx context.Context, request 
 	}
 	afterHandle, err := openRootObjectNoRecall(directory, ".")
 	if err != nil {
-		return catalog.ScanResult{}, catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+		return catalog.ScanResult{}, classifyDirectoryHandleError(err)
 	}
 	afterIdentity, afterCandidate, baselineErr := platformCatalogBaseline(afterHandle)
 	afterEntries, snapshotErr := catalogDirectoryFingerprint(ctx, afterHandle)
 	closeErr := afterHandle.Close()
-	if err := errors.Join(baselineErr, snapshotErr, closeErr); err != nil ||
-		!bytes.Equal(beforeIdentity.Bytes(), afterIdentity.Bytes()) ||
+	if err := errors.Join(baselineErr, snapshotErr, closeErr); err != nil {
+		return catalog.ScanResult{}, classifyDirectoryHandleError(err)
+	}
+	if !bytes.Equal(beforeIdentity.Bytes(), afterIdentity.Bytes()) ||
 		!bytes.Equal(beforeCandidate.Bytes(), afterCandidate.Bytes()) ||
 		!bytes.Equal(beforeEntries[:], afterEntries[:]) {
-		return catalog.ScanResult{}, catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+		return catalog.ScanResult{}, catalog.NewPermanentScanError(catalog.ErrDirectoryStale)
 	}
 	return catalog.ScanResult{
 		OmittedCount: result.count,
@@ -667,6 +672,30 @@ func (source *SelectedCatalogSource) Close() error {
 	source.roots = nil
 	source.mu.Unlock()
 	return closeSelectedRoots(roots)
+}
+
+// classifyDirectoryOpenRootError separates permission and transient resource/IO
+// errors from genuine directory removal or replacement so mid-share chmod, FD
+// exhaustion, or transient I/O faults do not masquerade as permanent source drift.
+func classifyDirectoryOpenRootError(err error) error {
+	switch {
+	case errors.Is(err, fs.ErrPermission):
+		return catalog.NewPermanentScanError(err)
+	case isTransientDirectoryOpenError(err):
+		return catalog.NewTransientScanError(err, 0)
+	default:
+		return catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+	}
+}
+
+func classifyDirectoryHandleError(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		return catalog.NewPermanentScanError(err)
+	}
+	return catalog.NewTransientScanError(err, 0)
 }
 
 func closeSelectedRoots(roots []selectedRoot) error {

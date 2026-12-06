@@ -395,6 +395,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		SourceOmittedEntries: tr.sourceOmittedEntries,
 		ShareStopped:         tr.shareStopped,
 		HasSourceDrift:       tr.hasSourceDrift,
+		NeedsNewLink:         tr.needsNewLink || tr.shareStopped,
 		Error:                cloneFailure(tr.err),
 		ItemFailures:         append([]ReceiveItemFailureView(nil), tr.itemFailures...),
 		OmittedItemFailures:  tr.omittedItemFailures,
@@ -422,7 +423,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		// Paused (including non-retryable OutcomePaused), partial, failed, and
 		// cancelled transfers share the same retryability and retention rules.
 		view.CanResume = tr.canRetry && !tr.shareStopped && !tr.needsNewLink && !tr.discarding
-		view.CanRedownload = !tr.shareStopped && !tr.discarding
+		view.CanRedownload = !tr.shareStopped && !tr.needsNewLink && !tr.discarding
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
 		view.CanDismiss = !tr.discarding && !tr.hasRetainedCheckpoint
 	}

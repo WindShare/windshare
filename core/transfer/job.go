@@ -159,6 +159,17 @@ func (summary FileOutcomeSummary) PublishedFiles() uint64 {
 	return published
 }
 
+// SourceDriftAccounting captures exact, retention-independent counts of
+// source-drift outcomes beyond the bounded Files and Directories slices:
+// omitted source-changed failures and rejected selected anchors that have no
+// authorized artifact path.
+type SourceDriftAccounting struct {
+	OmittedSourceChangedFiles uint64
+	OmittedStaleDirectories   uint64
+	RejectedAnchorDirectories uint64
+	RejectedAnchorFiles       uint64
+}
+
 type JobResult struct {
 	Outcome                        DirectTreeOutcome
 	Settlement                     DirectTreeSettlement
@@ -184,6 +195,7 @@ type JobResult struct {
 	// per-file or per-directory diagnostic is omitted by the retention budget.
 	SourceDriftFailure      error
 	SourceDriftFault        fault.Fault
+	SourceDrift             SourceDriftAccounting
 	SucceededFiles          uint64
 	TerminationCause        error
 	TerminationFault        fault.Fault

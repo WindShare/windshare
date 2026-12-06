@@ -34,6 +34,9 @@ impl Desktop {
             .when(status.share_ended, |el| {
                 el.child(theme.badge(locale.text(Text::ShareEnded), Tone::Neutral))
             })
+            .when(status.needs_new_link, |el| {
+                el.child(theme.badge(locale.text(Text::NewLinkNeeded), Tone::Peach))
+            })
     }
 
     pub(crate) fn transfer_progress_facts(transfer: &ReceiveTransfer, locale: Language) -> String {
@@ -142,16 +145,8 @@ impl Desktop {
         locale: Language,
     ) -> Option<Div> {
         let mut lines = Vec::new();
-        if let Some(error) = transfer.error.as_ref() {
-            lines.push(locale.failure_message(error));
-        } else if !transfer.attention.is_empty() {
-            lines.push(
-                locale
-                    .retained_attention_detail(&transfer.attention)
-                    .to_owned(),
-            );
-        } else if transfer.has_source_drift {
-            lines.push(locale.text(Text::SourceDriftHint).to_owned());
+        if let Some(primary) = Self::transfer_primary_error_text(transfer, locale) {
+            lines.push(primary);
         }
         if !transfer.item_failures.is_empty() {
             let names: Vec<String> = transfer
@@ -181,6 +176,26 @@ impl Desktop {
         )
     }
 
+    fn transfer_primary_error_text(transfer: &ReceiveTransfer, locale: Language) -> Option<String> {
+        if transfer.needs_new_link && !transfer.share_stopped && transfer.has_source_drift {
+            return Some(locale.text(Text::SourceChangedNeedsNewLink).to_owned());
+        }
+        if let Some(error) = transfer.error.as_ref() {
+            return Some(locale.failure_message(error));
+        }
+        if !transfer.attention.is_empty() {
+            return Some(
+                locale
+                    .retained_attention_detail(&transfer.attention)
+                    .to_owned(),
+            );
+        }
+        if transfer.has_source_drift {
+            return Some(locale.text(Text::SourceDriftHint).to_owned());
+        }
+        None
+    }
+
     pub(super) fn transfer_details_panel(
         theme: Theme,
         transfer: &ReceiveTransfer,
@@ -191,7 +206,13 @@ impl Desktop {
             .p(px(12.))
             .rounded(px(12.))
             .bg(theme.inset());
-        if let Some(error) = transfer.error.as_ref() {
+        if transfer.needs_new_link && !transfer.share_stopped && transfer.has_source_drift {
+            panel = panel.child(
+                theme
+                    .caption(locale.text(Text::SourceChangedNeedsNewLink))
+                    .text_color(Tone::Rose.text(theme)),
+            );
+        } else if let Some(error) = transfer.error.as_ref() {
             panel = panel.child(
                 theme
                     .caption(locale.failure_message(error))
@@ -203,8 +224,7 @@ impl Desktop {
                     .caption(locale.retained_attention_detail(&transfer.attention))
                     .text_color(Tone::Rose.text(theme)),
             );
-        }
-        if transfer.has_source_drift && transfer.error.is_none() {
+        } else if transfer.has_source_drift {
             panel = panel.child(
                 theme
                     .caption(locale.text(Text::SourceDriftHint))

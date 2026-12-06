@@ -36,7 +36,7 @@ impl Language {
             (Self::English, "collision") => "name conflict at destination",
             (Self::SimplifiedChinese, "collision") => "目标位置已有同名文件",
             (Self::English, "source_changed") => "changed on sender",
-            (Self::SimplifiedChinese, "source_changed") => "发送端文件已变更",
+            (Self::SimplifiedChinese, "source_changed") => "发送端已变更",
             (Self::English, "source_unavailable") => "unavailable on sender",
             (Self::SimplifiedChinese, "source_unavailable") => "发送端暂不可读",
             (Self::English, "share_stopped") => "share ended",
@@ -101,6 +101,12 @@ impl Language {
             (Self::SimplifiedChinese, "receive_requires_attention") => {
                 Some("该未完成下载无法继续续传，请点击「重新下载」或先清除未完成数据。")
             }
+            (Self::English, "receive_needs_new_link") => Some(
+                "The changed items cannot be finished from this link. Ask the sender to share again.",
+            ),
+            (Self::SimplifiedChinese, "receive_needs_new_link") => {
+                Some("已变更的项目无法通过此链接完成，请让发送方重新分享。")
+            }
             (Self::English, "share_stopped") => {
                 Some("The sender stopped sharing. Ask for a new link.")
             }
@@ -135,6 +141,12 @@ impl Language {
             return Some(self.destination_binding_text(failure.destination_binding.as_deref()));
         }
         match (self, code) {
+            (Self::English, "receive_needs_new_link") => Some(
+                "The changed items cannot be finished from this link. Ask the sender to share again.",
+            ),
+            (Self::SimplifiedChinese, "receive_needs_new_link") => {
+                Some("已变更的项目无法通过此链接完成，请让发送方重新分享。")
+            }
             (Self::English, "share_stopped") => {
                 Some("The sender stopped sharing. Ask for a new link.")
             }
@@ -198,9 +210,9 @@ impl Language {
                 Some("部分已选文件在分享中已不存在。")
             }
             (Self::English, "source_changed") => {
-                Some("Some files changed on the sender during download.")
+                Some("Some items changed on the sender during download.")
             }
-            (Self::SimplifiedChinese, "source_changed") => Some("下载过程中发送端部分文件已变更。"),
+            (Self::SimplifiedChinese, "source_changed") => Some("下载过程中发送端部分项目已变更。"),
             (Self::English, "source_omitted") => {
                 Some("Some items were skipped by the sender and could not be downloaded.")
             }

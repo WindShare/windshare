@@ -66,6 +66,7 @@ fn transfer(
         source_omitted_entries: 0,
         share_stopped: false,
         has_source_drift: false,
+        needs_new_link: false,
         can_pause: state.is_active(),
         can_resume: matches!(
             state,

@@ -287,6 +287,8 @@ pub struct ReceiveTransfer {
     #[serde(default)]
     pub has_source_drift: bool,
     #[serde(default)]
+    pub needs_new_link: bool,
+    #[serde(default)]
     pub can_pause: bool,
     #[serde(default)]
     pub can_resume: bool,
@@ -363,6 +365,7 @@ impl ReceiveTransfer {
             || self.source_omitted_entries > 0
             || self.destination_adjusted
             || self.has_source_drift
+            || self.needs_new_link
             || self.error.is_some()
             || !self.attention.is_empty()
     }
@@ -394,6 +397,7 @@ impl ReceiveTransfer {
         if self.is_active()
             || self.external_running
             || self.state == ReceiveTransferState::Completed
+            || self.needs_new_link
         {
             return ReceiveRecoveryIntent::None;
         }

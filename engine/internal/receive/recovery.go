@@ -82,7 +82,7 @@ type RecoveryOutcome struct {
 func (outcome RecoveryOutcome) ShareStopped() bool { return outcome.ShareStop != ShareStopUnconfirmed }
 
 // NeedsNewLink reports when this link cannot finish any remaining unfinished
-// work because either the share ended or only source-changed files remain.
+// work because either the share ended or only source-changed items remain.
 func (outcome RecoveryOutcome) NeedsNewLink() bool {
 	return outcome.ShareStopped() || outcome.Reason == RecoverySourceChanged
 }
@@ -288,7 +288,7 @@ func recoveryReason(class task.FailureClass, failure Failure, result transfer.Jo
 	}
 	// Only a change that leaves no other unfinished work exhausts this link;
 	// mixed outcomes stay retryable so retry can still finish unchanged files.
-	if class == task.FailureSourceDrift && result.OnlySourceChangedFiles() {
+	if class == task.FailureSourceDrift && result.OnlySourceChangedItems() {
 		return RecoverySourceChanged
 	}
 	outcomes := result.Progress.FileOutcomes

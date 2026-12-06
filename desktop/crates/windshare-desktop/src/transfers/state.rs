@@ -222,12 +222,14 @@ pub struct TransferStatusPresentation {
     pub route: Option<ReceiveContentPath>,
     pub status_badge: Option<(Text, Tone)>,
     pub share_ended: bool,
+    pub needs_new_link: bool,
 }
 
 /// Derives non-overlapping status text and badges so attention states
 /// (`cleanup_pending`, `needs_attention`) never render duplicated labels.
 pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatusPresentation {
     let share_ended = transfer.share_stopped && !transfer.is_active();
+    let needs_new_link = transfer.needs_new_link && !share_ended && !transfer.is_active();
     let route = transfer
         .is_active()
         .then_some(transfer.content_path)
@@ -239,6 +241,7 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
             route: None,
             status_badge: None,
             share_ended: false,
+            needs_new_link: false,
         };
     }
     if transfer.needs_link {
@@ -247,6 +250,7 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
             route: None,
             status_badge: None,
             share_ended,
+            needs_new_link,
         };
     }
     if transfer.attention == "cleanup_pending" {
@@ -255,6 +259,7 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
             route: None,
             status_badge: Some((Text::NeedsCleanup, Tone::Peach)),
             share_ended,
+            needs_new_link,
         };
     }
     if !transfer.attention.is_empty() {
@@ -263,6 +268,7 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
             route: None,
             status_badge: Some((Text::NeedsAttention, Tone::Rose)),
             share_ended,
+            needs_new_link,
         };
     }
     let caption = match transfer.state {
@@ -281,5 +287,6 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
         route,
         status_badge: None,
         share_ended,
+        needs_new_link,
     }
 }

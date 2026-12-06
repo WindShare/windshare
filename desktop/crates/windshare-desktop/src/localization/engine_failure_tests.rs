@@ -3,7 +3,11 @@ use windshare_host::Failure;
 
 #[test]
 fn host_failure_codes_localize_in_english_and_chinese() {
-    for code in ["receive_requires_attention", "share_stopped"] {
+    for code in [
+        "receive_requires_attention",
+        "receive_needs_new_link",
+        "share_stopped",
+    ] {
         let failure = Failure::new(code, "raw english fallback");
         let en = Language::English
             .engine_failure_message(&failure)

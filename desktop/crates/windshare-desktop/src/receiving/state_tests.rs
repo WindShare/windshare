@@ -325,6 +325,7 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
                 source_omitted_entries: 0,
                 share_stopped: false,
                 has_source_drift: false,
+                needs_new_link: false,
                 can_pause: state.is_active(),
                 can_resume,
                 can_redownload: false,

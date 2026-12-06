@@ -73,6 +73,7 @@ fn transfer(
         source_omitted_entries: 0,
         share_stopped: false,
         has_source_drift: false,
+        needs_new_link: false,
         can_pause: state.is_active(),
         can_resume: false,
         can_redownload: false,
@@ -140,6 +141,13 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
     );
     stopped.share_stopped = true;
     assert_eq!(transfer_to_entry_badge(&stopped), None);
+
+    let mut drift_exhausted =
+        transfer("dl-drift", "inst-a", "e.bin", ReceiveTransferState::Partial);
+    drift_exhausted.has_source_drift = true;
+    drift_exhausted.needs_new_link = true;
+    drift_exhausted.can_redownload = true;
+    assert_eq!(transfer_to_entry_badge(&drift_exhausted), None);
 
     let session = single_file_session("inst-a", ReceiveSessionState::Connected);
     let model = Model {

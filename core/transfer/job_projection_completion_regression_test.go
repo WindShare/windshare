@@ -91,6 +91,9 @@ func TestSelectedAnchorDriftFinalizesAsTypedPartialAndLeavesNoArtifactAuthority(
 				result.Progress.FileOutcomes != (FileOutcomeSummary{}) {
 				t.Fatalf("anchor drift manufactured artifact failure coordinates: %+v", result)
 			}
+			if !result.OnlySourceChangedItems() {
+				t.Fatalf("selected file anchor drift must not offer same-link retry: %+v", result)
+			}
 
 			revisions.mu.Lock()
 			opened := len(revisions.order)
@@ -162,6 +165,9 @@ func TestSelectedDirectoryAnchorDriftIsRejectedBeforeOutputAdmission(t *testing.
 	}
 	if result.Progress.Discovery != DiscoveryFailed || len(result.Directories) != 0 || len(result.Files) != 0 {
 		t.Fatalf("directory anchor drift manufactured artifact coordinates: %+v", result)
+	}
+	if !result.OnlySourceChangedItems() {
+		t.Fatalf("selected directory anchor drift must not offer same-link retry: %+v", result)
 	}
 	if catalogClient.loadCount(driftedDirectory) != 1 {
 		t.Fatalf("selected empty directory discovery count = %d", catalogClient.loadCount(driftedDirectory))

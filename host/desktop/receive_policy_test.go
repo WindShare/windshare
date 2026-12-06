@@ -305,3 +305,85 @@ func TestReceiveNonRetryableOutcomePausedDisablesResume(t *testing.T) {
 		t.Fatalf("expected receive_resume to reject non-retryable paused transfer")
 	}
 }
+
+func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	var opID receivecontract.OperationID
+	opID[0] = 0xa1
+	var shareInstance catalog.ShareInstance
+	shareInstance[0] = 0xa2
+
+	task := newFakeReceiveTask(engine.TaskID("rx-drift"), filepath.Join(destRoot, "photos"))
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			return task, nil
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{
+		ID:          "1",
+		Command:     "receive_download",
+		OperationID: "dl-drift",
+		Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+	}); res.Error != nil {
+		t.Fatalf("download: %+v", res.Error)
+	}
+	app.mu.Lock()
+	app.receives["dl-drift"].shareInstance = shareInstance
+	app.mu.Unlock()
+
+	task.finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomePartial,
+		Value: engine.ReceiveResult{
+			Operation:   opID,
+			Destination: filepath.Join(destRoot, "photos"),
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention:      engine.ReceiveRetentionCheckpoints,
+				Reason:         engine.ReceiveRecoverySourceChanged,
+				HasSourceDrift: true,
+			},
+			ItemFailures: engine.ReceiveItemFailures{
+				Directories: []engine.ReceiveDirectoryFailure{
+					{Path: "photos/sub", Kind: engine.ReceiveDirectoryFailureSourceChanged},
+				},
+			},
+		},
+	})
+
+	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPartial
+	})
+	rx := snap.Receives[0]
+	if !rx.HasSourceDrift || !rx.NeedsNewLink || rx.ShareStopped ||
+		rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss {
+		t.Fatalf("pure source drift view = %+v", rx)
+	}
+	for _, req := range []Request{
+		{ID: "2", Command: "receive_resume", OperationID: "dl-drift"},
+		{ID: "3", Command: "receive_redownload", OperationID: "dl-drift"},
+	} {
+		res := app.execute(req)
+		if res.Error == nil || res.Error.Code != "receive_needs_new_link" {
+			t.Fatalf("command %s error = %+v, want receive_needs_new_link", req.Command, res.Error)
+		}
+	}
+	app.mu.Lock()
+	rules, _ := transfer.NewSelectionRules(true, nil)
+	deduped, dedupErr := app.deduplicateReceiveDownloadLocked(
+		"dl-drift-2", "", nil, shareInstance, app.receives["dl-drift"].capability,
+		engine.ConnectivityAuto, destRoot, rules,
+	)
+	app.mu.Unlock()
+	if !deduped || dedupErr == nil {
+		t.Fatalf("deduplicate exhausted source-drift transfer = (%t, %v), want rejection", deduped, dedupErr)
+	}
+	if reqErr, ok := dedupErr.(requestError); !ok || reqErr.code != "receive_needs_new_link" {
+		t.Fatalf("deduplicate error = %#v, want requestError{code: receive_needs_new_link}", dedupErr)
+	}
+}

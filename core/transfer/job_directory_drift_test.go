@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -81,9 +82,141 @@ func TestTransferJobOnlySourceChangedIncludesStaleDirectories(t *testing.T) {
 			if result.Outcome != DirectTreeOutcomePartial || len(result.Directories) != 1 {
 				t.Fatalf("outcome = %d, directories = %+v", result.Outcome, result.Directories)
 			}
-			if got := result.OnlySourceChangedFiles(); got != test.want {
-				t.Fatalf("OnlySourceChangedFiles() = %t, want %t: %+v", got, test.want, result)
+			if got := result.OnlySourceChangedItems(); got != test.want {
+				t.Fatalf("OnlySourceChangedItems() = %t, want %t: %+v", got, test.want, result)
 			}
 		})
+	}
+}
+
+func TestJobRunOmittedSourceDriftFailuresRetainExactAttribution(t *testing.T) {
+	share := transferID[catalog.ShareInstance](0xc1)
+	root := transferID[catalog.DirectoryID](0xc2)
+	stale := catalogDirectoryFailure(fault.CatalogDirectoryStale, errors.New("replaced"))
+	unavailable := catalogDirectoryFailure(fault.CatalogUnavailable, errors.New("busy"))
+	drift := sourceChangedFailure(errors.New("edited"))
+	fileUnavailable := sourceUnavailableFailure(errors.New("locked"))
+
+	newRun := func(t *testing.T) *jobRun {
+		t.Helper()
+		rules, err := NewSelectionRules(true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, err := newTestTransferJob(t, testTransferJobConfig{
+			ShareInstance: share, SyntheticRoot: root, Rules: rules,
+			Catalog:      failingCatalog{snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{root: jobSnapshot(t, share, root, 0xc3)}},
+			Revisions:    &jobRevisionClient{},
+			Blocks:       scriptedRangeReader{},
+			Materializer: newJobOutput(share),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err := newJobRun(job, context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+
+	budgetFiller := strings.Repeat("d", int(MaximumRetainedFailurePathBytes))
+	for _, test := range []struct {
+		name   string
+		record func(*jobRun)
+		want   bool
+	}{
+		{
+			name: "omitted stale directories stay non-retryable",
+			record: func(run *jobRun) {
+				run.job.progress.failDiscovery()
+				run.recordDirectoryFailure(DirectoryJobFailure{Path: budgetFiller, Stage: FailureDirectoryDiscovery, Cause: stale})
+				run.recordDirectoryFailure(DirectoryJobFailure{Path: "sub/omitted", Stage: FailureDirectoryDiscovery, Cause: stale})
+			},
+			want: true,
+		},
+		{
+			name: "omitted unavailable directory keeps retry",
+			record: func(run *jobRun) {
+				run.job.progress.failDiscovery()
+				run.recordDirectoryFailure(DirectoryJobFailure{Path: budgetFiller, Stage: FailureDirectoryDiscovery, Cause: stale})
+				run.recordDirectoryFailure(DirectoryJobFailure{Path: "sub/omitted", Stage: FailureDirectoryDiscovery, Cause: unavailable})
+			},
+			want: false,
+		},
+		{
+			name: "omitted changed files stay non-retryable",
+			record: func(run *jobRun) {
+				run.job.progress.addDiscovery(discoveredSelection{files: 2, bytes: 2, exact: true})
+				run.job.progress.finishDiscovery()
+				run.recordFileFailure(FileJobFailure{Path: budgetFiller, Stage: FailureRevisionOpen, Cause: drift})
+				run.recordFileFailure(FileJobFailure{Path: "omitted.bin", Stage: FailureRevisionOpen, Cause: drift})
+			},
+			want: true,
+		},
+		{
+			name: "omitted unavailable file keeps retry",
+			record: func(run *jobRun) {
+				run.job.progress.addDiscovery(discoveredSelection{files: 2, bytes: 2, exact: true})
+				run.job.progress.finishDiscovery()
+				run.recordFileFailure(FileJobFailure{Path: budgetFiller, Stage: FailureRevisionOpen, Cause: drift})
+				run.recordFileFailure(FileJobFailure{Path: "omitted.bin", Stage: FailureRevisionOpen, Cause: fileUnavailable})
+			},
+			want: false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			run := newRun(t)
+			test.record(run)
+			result := run.finish(context.Background())
+			if result.OmittedDirectoryFailures+result.OmittedFileFailures == 0 {
+				t.Fatalf("expected retention budget omission in result: %+v", result)
+			}
+			if got := result.OnlySourceChangedItems(); got != test.want {
+				t.Fatalf("OnlySourceChangedItems() = %t, want %t (result=%+v)", got, test.want, result)
+			}
+		})
+	}
+}
+
+func TestSelectedNonEmptyDirectoryAnchorDriftStopsWithoutSameLinkRetry(t *testing.T) {
+	share := transferID[catalog.ShareInstance](0xd1)
+	root := transferID[catalog.DirectoryID](0xd2)
+	frozenDirectory := transferID[catalog.DirectoryID](0xd3)
+	driftedDirectory := transferID[catalog.DirectoryID](0xd4)
+	childA := transferID[catalog.FileID](0xd5)
+	childB := transferID[catalog.FileID](0xd6)
+	const sourcePath = "photos"
+	rules, err := NewPathSelectionRules([]string{sourcePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := directoryProjectionDriftIntent(t, share, root, frozenDirectory, sourcePath, rules)
+	job, err := newTestTransferJob(t, testTransferJobConfig{
+		ReceiveIntent: intent,
+		Catalog: failingCatalog{
+			snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{
+				root: jobSnapshot(t, share, root, 0xd7, jobDirectoryEntry(t, driftedDirectory, sourcePath)),
+				driftedDirectory: jobSnapshot(t, share, driftedDirectory, 0xd8,
+					jobEntry(t, childA, "a.jpg", 64),
+					jobEntry(t, childB, "b.jpg", 128),
+				),
+			},
+			failures: make(map[catalog.DirectoryID]error),
+		},
+		Revisions:    &jobRevisionClient{},
+		Blocks:       scriptedRangeReader{},
+		Materializer: newJobOutput(share),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := job.Run(context.Background())
+	if result.Progress.DiscoveredFiles != 2 || result.Progress.PublishedFiles != 0 ||
+		result.SourceDrift.RejectedAnchorDirectories != 1 || result.SourceDrift.RejectedAnchorFiles != 2 {
+		t.Fatalf("unexpected non-empty directory anchor drift accounting: %+v", result)
+	}
+	if !result.OnlySourceChangedItems() {
+		t.Fatalf("non-empty drifted directory anchor must stop without same-link retry: %+v", result)
 	}
 }

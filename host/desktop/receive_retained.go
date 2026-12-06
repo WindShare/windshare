@@ -484,6 +484,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 			}
 		}
 	}
+	view.NeedsNewLink = view.ShareStopped
 	return view
 }
 
@@ -548,6 +549,8 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 				code: "share_stopped",
 				err:  errors.New("share has ended"),
 			}
+		case existing.needsNewLink:
+			return true, receiveNeedsNewLinkError()
 		case existing.canRetry && !existing.needsNewLink:
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{

@@ -170,6 +170,7 @@ type ReceiveView struct {
 	SourceOmittedEntries uint64                   `json:"source_omitted_entries,omitempty"`
 	ShareStopped         bool                     `json:"share_stopped,omitempty"`
 	HasSourceDrift       bool                     `json:"has_source_drift,omitempty"`
+	NeedsNewLink         bool                     `json:"needs_new_link,omitempty"`
 	CanPause             bool                     `json:"can_pause"`
 	CanResume            bool                     `json:"can_resume"`
 	CanRedownload        bool                     `json:"can_redownload"`
