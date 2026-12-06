@@ -253,6 +253,18 @@ func TestTranscriptRejectsMalformedAndUnboundInputs(t *testing.T) {
 			_, err := parseClientHello(raw, share, authKey)
 			return err
 		}, ErrClientHelloMalformed},
+		{"tampered client flags reports proof failure", func() error {
+			raw := client.Encoded()
+			raw[len(clientHelloMagic)+1] = 0x80
+			_, err := parseClientHello(raw, share, authKey)
+			return err
+		}, ErrClientHelloProof},
+		{"wrong share with unknown client flags reports unexpected share", func() error {
+			raw := client.Encoded()
+			raw[len(clientHelloMagic)+1] = 0x80
+			_, err := parseClientHello(raw, mustShare(t, sequentialBytes(0x11, IdentityBytes)), authKey)
+			return err
+		}, ErrUnexpectedShare},
 		{"zero expected share", func() error {
 			_, err := parseClientHello(client.Encoded(), catalog.ShareInstance{}, authKey)
 			return err

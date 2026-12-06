@@ -273,11 +273,6 @@ func parseClientHello(encoded []byte, expectedShare catalog.ShareInstance, sessi
 	}
 
 	flagsOffset := len(clientHelloMagic) + 1
-	flags := ClientHelloFlags(encoded[flagsOffset])
-	if !flags.Valid() {
-		return ClientHello{}, ErrClientHelloMalformed
-	}
-
 	shareOffset := flagsOffset + 1
 	share, err := catalog.ShareInstanceFromBytes(encoded[shareOffset : shareOffset+catalog.IdentityBytes])
 	if err != nil {
@@ -286,11 +281,17 @@ func parseClientHello(encoded []byte, expectedShare catalog.ShareInstance, sessi
 	if !share.Equal(expectedShare) {
 		return ClientHello{}, ErrUnexpectedShare
 	}
+	// Authenticate the ClientHello body before inspecting flags or inner fields so
+	// tampered frames fail with ErrClientHelloProof rather than ErrClientHelloMalformed.
 	body := encoded[:ClientHelloBodySize]
 	if !hmac.Equal(clientProof(sessionAuthKey, body), encoded[ClientHelloBodySize:]) {
 		return ClientHello{}, ErrClientHelloProof
 	}
 
+	flags := ClientHelloFlags(encoded[flagsOffset])
+	if !flags.Valid() {
+		return ClientHello{}, ErrClientHelloMalformed
+	}
 	receiverOffset := shareOffset + catalog.IdentityBytes
 	receiver, err := ReceiverInstanceIDFromBytes(encoded[receiverOffset : receiverOffset+IdentityBytes])
 	if err != nil || receiver.IsZero() {
