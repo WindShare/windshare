@@ -98,7 +98,7 @@ impl Desktop {
                 } else {
                     Button::new(
                         "open-another-link-browse-page",
-                        locale.text(Text::OpenAnotherLink),
+                        locale.text(Text::AnotherLink),
                     )
                     .icon(Icon::Link)
                     .style(ButtonStyle::Secondary)

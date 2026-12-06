@@ -338,7 +338,7 @@ impl Desktop {
                 row().justify_center().pt(px(4.)).child(
                     Button::new(
                         "single-preview-open-another-link",
-                        locale.text(Text::OpenAnotherLink),
+                        locale.text(Text::AnotherLink),
                     )
                     .icon(Icon::Link)
                     .style(ButtonStyle::Secondary)
@@ -599,15 +599,12 @@ impl Desktop {
         // the only recovery path (unlike multi-file Explorer where sibling items remain usable).
         if transfer.continuation.cannot_continue_on_link() {
             actions = actions.child(
-                Button::new(
-                    "inline-open-another-link",
-                    locale.text(Text::OpenAnotherLink),
-                )
-                .icon(Icon::Link)
-                .style(ButtonStyle::Secondary)
-                .on_press(cx.listener(|this, (), window, cx| {
-                    this.reset_native_receive(window, cx);
-                })),
+                Button::new("inline-open-another-link", locale.text(Text::AnotherLink))
+                    .icon(Icon::Link)
+                    .style(ButtonStyle::Secondary)
+                    .on_press(cx.listener(|this, (), window, cx| {
+                        this.reset_native_receive(window, cx);
+                    })),
             );
         }
         if transfer.can_discard {

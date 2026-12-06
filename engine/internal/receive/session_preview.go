@@ -383,7 +383,13 @@ func isPreviewSourceChanged(err error) bool {
 	if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok && boundary != nil {
 		return boundary.Fault().SourceChanged()
 	}
-	return errors.Is(err, content.ErrRevisionStale) || errors.Is(err, content.ErrSourceDrift)
+	if errors.Is(err, transfer.ErrBlockInvalidated) {
+		return true
+	}
+	if value, known := transferfault.ClassifyContent(err); known {
+		return value.SourceChanged()
+	}
+	return false
 }
 
 func isReusableRevisionReopen(err error) bool {

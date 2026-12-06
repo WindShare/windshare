@@ -130,6 +130,26 @@ func TestClassifyPreviewErrorDistinguishesSourceDriftFromRetryableReopen(t *test
 			wantChanged: true,
 		},
 		{
+			name:        "direct ErrRevisionDrift",
+			err:         content.ErrRevisionDrift,
+			wantChanged: true,
+		},
+		{
+			name:        "direct ErrBlockInvalidated",
+			err:         transfer.ErrBlockInvalidated,
+			wantChanged: true,
+		},
+		{
+			name:        "direct ErrSourceBusy stays retryable",
+			err:         content.ErrSourceBusy,
+			wantChanged: false,
+		},
+		{
+			name:        "direct ErrRevisionNotFound stays non-drift",
+			err:         content.ErrRevisionNotFound,
+			wantChanged: false,
+		},
+		{
 			name:        "reopened with metadata mismatch",
 			err:         content.NewRevisionReopenedError(prev, reopenedChanged),
 			wantChanged: true,
