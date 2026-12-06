@@ -399,15 +399,21 @@ func (factory *Factory) completeReceiverHandshake(
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
 	preloadedRoot, err := factory.admitPreloadedRoot(ctx, rootCatalogPreload)
-	if err != nil {
-		reason := sessionobs.HandshakeRootPreloadFailureCatalog
-		if ctx.Err() != nil {
-			reason = sessionobs.HandshakeRootPreloadFailureCanceled
+	// Enforce the caller/factory cancellation boundary even when ServerHello
+	// omits a root preload, so canceled handshakes destroy derived keys
+	// immediately instead of assembling a Runtime and emitting an omitted trace.
+	ctxErr := ctx.Err()
+	if err != nil || ctxErr != nil {
+		if rootCatalogPreload.Present() {
+			reason := sessionobs.HandshakeRootPreloadFailureCatalog
+			if ctxErr != nil {
+				reason = sessionobs.HandshakeRootPreloadFailureCanceled
+			}
+			factory.observeHandshakeRootPreloadFailure(keys.ProtocolSessionID(), lane, reason, ciphertextBytes, responseTime)
 		}
-		factory.observeHandshakeRootPreloadFailure(keys.ProtocolSessionID(), lane, reason, ciphertextBytes, responseTime)
 		keys.Destroy()
-		if ctx.Err() != nil {
-			return receiverHandshake{}, ctx.Err()
+		if ctxErr != nil {
+			return receiverHandshake{}, ctxErr
 		}
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
@@ -428,6 +434,9 @@ func (factory *Factory) admitPreloadedRoot(
 ) (*catalog.CatalogPage, error) {
 	if !preload.Present() {
 		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	payload := preload.Bytes()
 	rootID := factory.descriptor.SyntheticRoot()
