@@ -1,5 +1,8 @@
 import type { CatalogBrowseCacheLimits } from './browse-cache'
-import { CatalogBrowseCoordinator } from './browse-cursor'
+import {
+  CatalogBrowseCoordinator,
+  type CatalogBrowseSession,
+} from './browse-cursor'
 import {
   CatalogDirectoryScanner,
   type CatalogScanOptions,
@@ -37,6 +40,7 @@ import {
   requireNonNegativePageIndex,
 } from './runtime'
 
+export { type CatalogBrowseSession } from './browse-cursor'
 export {
   CatalogClientError,
   DirectoryFailureError,
@@ -173,6 +177,14 @@ export class CatalogClient {
     const directoryIdText = identityText(directoryId, 'directory ID')
     requireNonNegativePageIndex(pageIndex)
     return this.#browse.browsePage(directoryId.slice(), directoryIdText, pageIndex, options)
+  }
+
+  /**
+   * Creates an isolated, single-slot interactive browse session with explicit
+   * in-flight prefetch adoption and unified cancellation.
+   */
+  createBrowseSession(): CatalogBrowseSession {
+    return this.#browse.createSession()
   }
 
   /**

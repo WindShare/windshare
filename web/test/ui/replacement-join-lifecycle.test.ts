@@ -112,6 +112,14 @@ function makeMultiPageShare(seed: number) {
         entries: Object.freeze([nestedFile]),
       })
     },
+    createBrowseSession(this: Pick<JoinedBrowserShare, 'page'>) {
+      return {
+        page: (directory: BrowseDirectory, pageIndex: number, options?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean }) =>
+          this.page(directory, pageIndex, options),
+        peekCachedPage: () => undefined,
+        cancel: () => undefined,
+      }
+    },
     inspectSelection: async () => {
       inspectCalls += 1
       return Object.freeze({
@@ -171,6 +179,14 @@ function makeSinglePhotoShare(seed: number) {
       omittedCount: 0n,
       entries: Object.freeze([photoEntry]),
     }),
+    createBrowseSession(this: Pick<JoinedBrowserShare, 'page'>) {
+      return {
+        page: (directory: BrowseDirectory, pageIndex: number, options?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean }) =>
+          this.page(directory, pageIndex, options),
+        peekCachedPage: () => undefined,
+        cancel: () => undefined,
+      }
+    },
     inspectSelection: async () => Object.freeze({
       kind: 'single-file' as const,
       file: photoEntry,
@@ -374,6 +390,11 @@ describe('ReceiverController replacement join lifecycle', () => {
       replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
       rootDirectory: () => root,
       page: () => rootGate.promise,
+      createBrowseSession: () => ({
+        page: () => rootGate.promise,
+        peekCachedPage: () => undefined,
+        cancel: () => undefined,
+      }),
       subscribeCatalogScanProgress: () => () => undefined,
       subscribePathActivity: () => () => undefined,
       subscribeConnection: (listener: (value: { kind: 'connected' }) => void) => {

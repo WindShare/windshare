@@ -15,6 +15,7 @@ import { createMemoryOPFSEnv, createMockDownloadWindow, MemoryReceiveStore } fro
 import {
   deferred,
   entry,
+  fakeBrowseSession,
   FakeJoined,
   identity,
   identityText,
@@ -254,6 +255,7 @@ describe('v2 preview click controller boundary', () => {
           entries: [entry],
         }
       },
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: () => new Promise<never>(() => undefined),
       subscribeCatalogScanProgress: () => () => undefined,
       subscribePathActivity: () => () => undefined,
@@ -354,6 +356,7 @@ describe('preview target download, single-photo blob reuse, and workspace task d
         directory, pageIndex: 0, pageCount: 1, omittedCount: 0n,
         entries: [photoEntry, brokenEntry, videoEntry, bigEntry],
       }),
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
         kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 4, knownBytes: 400n, complete: true,
       }),
@@ -514,6 +517,7 @@ describe('single-photo blob reuse, preview picker isolation, and workspace task 
       page: async (directory: BrowseDirectory) => ({
         directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [entry],
       }),
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
         kind: 'single-file' as const, file: entry, sourcePath: [entry.name], exactBytes: entry.expectedSize,
       }),
@@ -681,6 +685,7 @@ describe('single-photo blob reuse, preview picker isolation, and workspace task 
       page: async (directory: BrowseDirectory) => ({
         directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [fsaEntry, otherEntry],
       }),
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
         kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2, knownBytes: 80n * mib, complete: true,
       }),
@@ -863,6 +868,7 @@ describe('preview fresh download, modal task failure routing, and shareScope vis
       page: async (directory: BrowseDirectory) => ({
         directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [fileA, fileB],
       }),
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
         kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2, knownBytes: fileA.expectedSize + fileB.expectedSize, complete: true,
       }),
@@ -1048,6 +1054,7 @@ describe('preview fresh download, modal task failure routing, and shareScope vis
         directory, pageIndex: 0, pageCount: 1, omittedCount: 0n,
         entries: [fileCloseOnLoad, fileResolveToImage],
       }),
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
         kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2, knownBytes: 16n, complete: true,
       }),

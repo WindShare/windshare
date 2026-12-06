@@ -84,8 +84,8 @@ function makeBrowseDirectory(id: Uint8Array<ArrayBuffer>, path: readonly string[
   })
 }
 
-describe('JoinedBrowserShare managed next-page prefetch and unified cache facade', () => {
-  it('prefetches page 1 on interactive render, seamlessly adopts it on flip or skip, and cancels unrelated prefetches synchronously', async () => {
+describe('JoinedBrowserShare browse session prefetch and unified cache facade', () => {
+  it('prefetches page 1 on interactive session render, seamlessly adopts it on flip or skip, and isolates stateless page reads', async () => {
     const fixture = createSignedCatalogFixture()
     const rootId = fixture.descriptor.syntheticRoot
     const otherId = signedCatalogIdentity(0x90)
@@ -129,24 +129,25 @@ describe('JoinedBrowserShare managed next-page prefetch and unified cache facade
       },
     })
     const joined = makeJoinedShare(fixture, catalog)
+    const session = joined.createBrowseSession()
     const root = joined.rootDirectory()
     const other = makeBrowseDirectory(otherId, ['Other'], [root.idText, encodeBase64Url(otherId)])
 
     try {
-      // Opening page 0 with prefetchNext schedules page 1 in the background.
-      const page0 = await joined.page(root, 0, { prefetchNext: true })
+      // Opening page 0 through a BrowseSession schedules page 1 in the background.
+      const page0 = await session.page(root, 0)
       expect(page0.pageIndex).toBe(0)
       await page1Started.promise
       expect(fetched).toEqual(['root#0', 'root#1'])
       expect(abortedSignals).toEqual([])
 
-      // Non-interactive page reads (e.g. source-replacement lookups) never cancel interactive prefetch.
+      // Stateless JoinedBrowserShare.page reads (e.g. source-replacement lookups) never cancel interactive session prefetch.
       const nonInteractiveOther = await joined.page(other, 0)
       expect(nonInteractiveOther.pageIndex).toBe(0)
       expect(abortedSignals).toEqual([])
 
       // Clicking page 1 adopts the in-flight prefetch without re-fetching or aborting it.
-      const flipToPage1 = joined.page(root, 1, { prefetchNext: true })
+      const flipToPage1 = session.page(root, 1)
       expect(abortedSignals).toEqual([])
       releasePage1.resolve()
       const page1 = await flipToPage1
@@ -156,7 +157,7 @@ describe('JoinedBrowserShare managed next-page prefetch and unified cache facade
       expect(abortedSignals).toEqual([])
 
       // Jumping directly to page 3 while page 2 is prefetching adopts root#2 as step 1 without refetching it.
-      const jumpToPage3 = joined.page(root, 3, { prefetchNext: true })
+      const jumpToPage3 = session.page(root, 3)
       expect(abortedSignals).toEqual([])
       releasePage2.resolve()
       await page3Started.promise
@@ -166,16 +167,18 @@ describe('JoinedBrowserShare managed next-page prefetch and unified cache facade
       expect(fetched).toEqual(['root#0', 'root#1', 'other#0', 'root#2', 'root#3'])
 
       // Returning to cached page 0 hits peekCachedPage synchronously and re-prefetches nothing beyond page 1 (already cached).
+      expect(session.peekCachedPage(root, 0)?.pageIndex).toBe(0)
       expect(joined.peekCachedPage(root, 0)?.pageIndex).toBe(0)
-      await joined.page(root, 0, { prefetchNext: true })
+      await session.page(root, 0)
       expect(fetched).toEqual(['root#0', 'root#1', 'other#0', 'root#2', 'root#3'])
     } finally {
+      session.cancel()
       await joined.close()
       fixture.close()
     }
   })
 
-  it('aborts an unrelated in-flight prefetch synchronously on leaving, cancelPrefetch, or explicitRetry', async () => {
+  it('aborts an unrelated in-flight prefetch synchronously on leaving, session cancel, or explicitRetry', async () => {
     const fixture = createSignedCatalogFixture()
     const rootId = fixture.descriptor.syntheticRoot
     const otherId = signedCatalogIdentity(0x91)
@@ -223,15 +226,16 @@ describe('JoinedBrowserShare managed next-page prefetch and unified cache facade
       },
     })
     const joined = makeJoinedShare(fixture, catalog)
+    const session = joined.createBrowseSession()
     const root = joined.rootDirectory()
     const other = makeBrowseDirectory(otherId, ['Other'], [root.idText, encodeBase64Url(otherId)])
 
     try {
-      await joined.page(root, 0, { prefetchNext: true })
+      await session.page(root, 0)
       await firstPage1Started.promise
 
       // Explicit retry aborts the prior prefetch synchronously before starting a clean RPC.
-      const retryPage1 = joined.page(root, 1, { explicitRetry: true, prefetchNext: true })
+      const retryPage1 = session.page(root, 1, { explicitRetry: true })
       expect(aborted).toEqual(['root#1'])
       await secondPage1Started.promise
       releaseSecondPage1.resolve()
@@ -239,16 +243,17 @@ describe('JoinedBrowserShare managed next-page prefetch and unified cache facade
       expect(page1.pageIndex).toBe(1)
       expect(rootPage1Attempts).toBe(2)
 
-      // Leaving to another directory aborts root#2 prefetch synchronously, and cancelPrefetch aborts other#1.
+      // Leaving to another directory aborts root#2 prefetch synchronously, and session.cancel aborts other#1.
       await rootPage2Started.promise
-      const openOther = joined.page(other, 0, { prefetchNext: true })
+      const openOther = session.page(other, 0)
       expect(aborted).toEqual(['root#1', 'root#2'])
       await openOther
       await otherPage1Started.promise
 
-      joined.cancelPrefetch(new DOMException('Suspended for replacement join', 'AbortError'))
+      session.cancel(new DOMException('Suspended for replacement join', 'AbortError'))
       expect(aborted).toEqual(['root#1', 'root#2', 'other#1'])
     } finally {
+      session.cancel()
       await joined.close()
       fixture.close()
     }

@@ -57,6 +57,22 @@ export interface BrowsePage {
   readonly entries: readonly CatalogEntry[]
 }
 
+export interface BrowseSession {
+  page(
+    directory: BrowseDirectory,
+    pageIndex: number,
+    options?: {
+      readonly signal?: AbortSignal
+      readonly explicitRetry?: boolean
+    },
+  ): Promise<BrowsePage>
+  peekCachedPage(
+    directory: BrowseDirectory,
+    pageIndex: number,
+  ): BrowsePage | undefined
+  cancel(reason?: unknown): void
+}
+
 export class BrowseNavigationError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options)
@@ -84,8 +100,6 @@ export class JoinedBrowserShare {
   }
   readonly #supervisor: ReceiverReconnectSupervisor
   readonly #catalog: CatalogClient
-  #prefetchController: AbortController | undefined
-  #prefetchGeneration = 0
   #closeTask: Promise<void> | undefined
 
   constructor(options: {
@@ -154,48 +168,10 @@ export class JoinedBrowserShare {
     options: {
       readonly signal?: AbortSignal
       readonly explicitRetry?: boolean
-      readonly prefetchNext?: boolean
     } = {},
   ): Promise<BrowsePage> {
-    const { signal, explicitRetry = false, prefetchNext = false } = options
-    const cancelReason = new DOMException('A newer browse request replaced this one', 'AbortError')
-    const prefetchGeneration = prefetchNext ? ++this.#prefetchGeneration : 0
-    const previousPrefetch = prefetchNext ? this.#takePrefetch() : undefined
-    if (explicitRetry) {
-      previousPrefetch?.abort(cancelReason)
-    }
-    let pending: Promise<CatalogPage>
-    try {
-      pending = this.#catalog.browsePage(directory.id, pageIndex, {
-        ...(signal === undefined ? {} : { signal }),
-        ...(explicitRetry ? { explicitRetry: true } : {}),
-      })
-    } finally {
-      if (!explicitRetry) {
-        // Release the prior prefetch handle AFTER browsePage synchronously
-        // attaches to any matching in-flight step so an in-flight prefetch
-        // seamlessly transfers ownership to `signal`, while an unrelated
-        // prefetch aborts immediately.
-        previousPrefetch?.abort(cancelReason)
-      }
-    }
-    const page = await pending
-    if (
-      prefetchNext &&
-      prefetchGeneration === this.#prefetchGeneration &&
-      this.#closeTask === undefined &&
-      !signal?.aborted &&
-      page.pageIndex + 1 < page.pageCount
-    ) {
-      this.#schedulePrefetch(directory, page.pageIndex + 1)
-    }
-    return Object.freeze({
-      directory,
-      pageIndex: page.pageIndex,
-      pageCount: page.pageCount,
-      omittedCount: page.omittedCount,
-      entries: page.entries,
-    })
+    const page = await this.#catalog.browsePage(directory.id, pageIndex, options)
+    return freezeBrowsePage(directory, page)
   }
 
   peekCachedPage(
@@ -203,38 +179,24 @@ export class JoinedBrowserShare {
     pageIndex: number,
   ): BrowsePage | undefined {
     const page = this.#catalog.peekCachedPage(directory.id, pageIndex)
-    if (page === undefined) return undefined
-    return Object.freeze({
-      directory,
-      pageIndex: page.pageIndex,
-      pageCount: page.pageCount,
-      omittedCount: page.omittedCount,
-      entries: page.entries,
-    })
+    return page === undefined ? undefined : freezeBrowsePage(directory, page)
   }
 
-  cancelPrefetch(reason: unknown = new DOMException('Browse prefetch cancelled', 'AbortError')): void {
-    this.#prefetchGeneration += 1
-    this.#takePrefetch()?.abort(reason)
-  }
-
-  #takePrefetch(): AbortController | undefined {
-    const active = this.#prefetchController
-    this.#prefetchController = undefined
-    return active
-  }
-
-  #schedulePrefetch(directory: BrowseDirectory, pageIndex: number): void {
-    this.#takePrefetch()?.abort(new DOMException('Superseded by newer page prefetch', 'AbortError'))
-    const controller = new AbortController()
-    this.#prefetchController = controller
-    this.#catalog.prefetchPage(directory.id, pageIndex, { signal: controller.signal })
-      .catch(() => undefined)
-      .finally(() => {
-        if (this.#prefetchController === controller) {
-          this.#prefetchController = undefined
-        }
-      })
+  createBrowseSession(): BrowseSession {
+    const session = this.#catalog.createBrowseSession()
+    return {
+      page: async (directory, pageIndex, options = {}) => {
+        const page = await session.browsePage(directory.id, pageIndex, options)
+        return freezeBrowsePage(directory, page)
+      },
+      peekCachedPage: (directory, pageIndex) => {
+        const page = session.peekCachedPage(directory.id, pageIndex)
+        return page === undefined ? undefined : freezeBrowsePage(directory, page)
+      },
+      cancel: (reason) => {
+        session.cancel(reason)
+      },
+    }
   }
 
   beginPreviewConnectivity(): ConnectivityActivation {
@@ -319,7 +281,6 @@ export class JoinedBrowserShare {
       failures.push(error)
     }
     try {
-      this.cancelPrefetch(new DOMException('Joined share closed', 'AbortError'))
       this.#catalog.close()
     } catch (error) {
       failures.push(error)
@@ -484,6 +445,16 @@ export class BrowserReceiverGateway {
     const reportAdopted = resolved.report !== undefined && onReport?.(resolved.report) === true
     return { relayBases: resolved.candidates, report: resolved.report, reportAdopted }
   }
+}
+
+function freezeBrowsePage(directory: BrowseDirectory, page: CatalogPage): BrowsePage {
+  return Object.freeze({
+    directory,
+    pageIndex: page.pageIndex,
+    pageCount: page.pageCount,
+    omittedCount: page.omittedCount,
+    entries: page.entries,
+  })
 }
 
 async function cleanupFailedJoin(resources: {

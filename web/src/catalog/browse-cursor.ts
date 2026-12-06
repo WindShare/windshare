@@ -14,7 +14,54 @@ import type {
   CatalogPage,
   CatalogPageRequest,
 } from './records'
-import type { CatalogClientRuntime } from './runtime'
+import {
+  type CatalogClientRuntime,
+  identityText,
+  requireNonNegativePageIndex,
+} from './runtime'
+
+export interface CatalogBrowseSession {
+  /**
+   * Loads `pageIndex` for interactive navigation, explicitly adopting this
+   * session's in-flight prefetch when it matches the target page or its first
+   * cursor step, cancelling unrelated work immediately, and scheduling
+   * `pageIndex + 1` in the background once the page resolves.
+   */
+  browsePage(
+    directoryId: Uint8Array,
+    pageIndex: number,
+    options?: CatalogRequestOptions,
+  ): Promise<CatalogPage>
+  peekCachedPage(directoryId: Uint8Array, pageIndex: number): CatalogPage | undefined
+  cancel(reason?: unknown): void
+}
+
+/**
+ * One-shot release handle carrying any superseded request/prefetch controllers
+ * from a single `CatalogBrowseSession` into `CatalogBrowseCoordinator`.
+ * Releasing only after a matching flight registers its new waiter keeps flight
+ * adoption explicit and independent of pre-await synchronous execution timing.
+ */
+class BrowseSlotHandoff {
+  #controllers: AbortController[]
+  readonly #reason: unknown
+
+  constructor(controllers: readonly (AbortController | undefined)[], reason: unknown) {
+    this.#controllers = controllers.filter(
+      (controller): controller is AbortController => controller !== undefined,
+    )
+    this.#reason = reason
+  }
+
+  release(): void {
+    if (this.#controllers.length === 0) return
+    const pending = this.#controllers
+    this.#controllers = []
+    for (const controller of pending) {
+      controller.abort(this.#reason)
+    }
+  }
+}
 
 interface BrowseStepFlight {
   readonly key: string
@@ -30,6 +77,7 @@ interface AdvanceStepOptions {
   readonly signal: AbortSignal | undefined
   readonly speculative: boolean
   readonly explicitRetry: boolean
+  readonly handoff: BrowseSlotHandoff | undefined
 }
 
 type AdvanceStepResult =
@@ -52,6 +100,10 @@ export class CatalogBrowseCoordinator {
     this.#runtime = runtime
   }
 
+  createSession(): CatalogBrowseSession {
+    return new InteractiveCatalogBrowseSession(this.#runtime, this)
+  }
+
   abortAndCollectPending(reason: unknown): readonly Promise<unknown>[] {
     this.#flights.clear()
     const pending: Promise<unknown>[] = []
@@ -69,21 +121,37 @@ export class CatalogBrowseCoordinator {
     directoryIdText: string,
     pageIndex: number,
     options: CatalogRequestOptions = {},
+    handoff?: BrowseSlotHandoff,
   ): Promise<CatalogPage> {
-    const explicitRetry = options.explicitRetry ?? false
-    const fastHit = this.#runtime.readCachedPage(directoryIdText, pageIndex)
-    if (fastHit !== undefined) return fastHit
-    this.#runtime.checkCachedFailure(directoryIdText, explicitRetry)
+    try {
+      this.#runtime.requireOpen()
+      options.signal?.throwIfAborted()
+      const explicitRetry = options.explicitRetry ?? false
+      if (explicitRetry) {
+        // Explicit retry must never adopt a speculative prefetch or prior
+        // waiter; detach them before inspecting cache or active flights.
+        handoff?.release()
+      }
+      const fastHit = this.#runtime.readCachedPage(directoryIdText, pageIndex)
+      if (fastHit !== undefined) {
+        handoff?.release()
+        return fastHit
+      }
+      this.#runtime.checkCachedFailure(directoryIdText, explicitRetry)
 
-    const result = await this.#advanceToPage(directoryId, directoryIdText, pageIndex, {
-      signal: options.signal,
-      speculative: false,
-      explicitRetry,
-    })
-    if (result === undefined) {
-      throw new CatalogClientError('Primary catalog browse page did not complete')
+      const result = await this.#advanceToPage(directoryId, directoryIdText, pageIndex, {
+        signal: options.signal,
+        speculative: false,
+        explicitRetry,
+        handoff,
+      })
+      if (result === undefined) {
+        throw new CatalogClientError('Primary catalog browse page did not complete')
+      }
+      return result
+    } finally {
+      handoff?.release()
     }
-    return result
   }
 
   async prefetchPage(
@@ -101,6 +169,7 @@ export class CatalogBrowseCoordinator {
         signal,
         speculative: true,
         explicitRetry: false,
+        handoff: undefined,
       })
     } catch {
       // Speculative prefetch never surfaces transient failures to the active view;
@@ -142,7 +211,7 @@ export class CatalogBrowseCoordinator {
       // (for example, adopting a speculative next-page prefetch on click).
       const targetFlight = this.#activeFlight(directoryIdText, targetPageIndex)
       if (targetFlight !== undefined) {
-        return await this.#awaitFlight(targetFlight, options.signal)
+        return await this.#awaitFlight(targetFlight, options.signal, options.handoff)
       }
 
       const step = await this.#advanceOneStep(
@@ -203,6 +272,7 @@ export class CatalogBrowseCoordinator {
   ): Promise<AdvanceStepResult> {
     const prepared = this.#prepareValidator(directoryIdText, targetPageIndex, localValidator)
     if (prepared.replayedTarget !== undefined) {
+      options.handoff?.release()
       return { outcome: 'page', page: prepared.replayedTarget, validator: prepared.validator }
     }
     const { validator } = prepared
@@ -213,7 +283,7 @@ export class CatalogBrowseCoordinator {
     }
     const stepFlight = this.#activeFlight(directoryIdText, validator.nextPageIndex)
     if (stepFlight !== undefined) {
-      const page = await this.#awaitFlight(stepFlight, options.signal)
+      const page = await this.#awaitFlight(stepFlight, options.signal, options.handoff)
       // Drop localValidator when joining another flight so the next loop picks up
       // the winning flight's newly parked cursor instead of a stale local copy.
       return { outcome: 'page', page, validator: undefined }
@@ -283,6 +353,11 @@ export class CatalogBrowseCoordinator {
   ): Promise<CatalogPage | undefined> {
     const speculativeRelease = options.speculative ? this.#tryAcquireSpeculativeSlot() : undefined
     if (options.speculative && speculativeRelease === undefined) return undefined
+    if (!options.speculative) {
+      // No active flight matched the target or first cursor step, so release any
+      // unrelated prior session prefetch before dispatching the new RPC.
+      options.handoff?.release()
+    }
     const pageIndex = validator.nextPageIndex
     const key = flightKey(directoryIdText, pageIndex)
     const request: CatalogPageRequest = pageIndex === 0
@@ -429,6 +504,7 @@ export class CatalogBrowseCoordinator {
   async #awaitFlight(
     flight: BrowseStepFlight,
     signal: AbortSignal | undefined,
+    handoff?: BrowseSlotHandoff,
   ): Promise<CatalogPage> {
     signal?.throwIfAborted()
     flight.waiters += 1
@@ -438,10 +514,13 @@ export class CatalogBrowseCoordinator {
       released = true
       this.#releaseFlightWaiter(flight)
     }
-    // Detach synchronously on abort so cancelling a superseded waiter (such as
-    // a speculative prefetch) immediately drops its reference count before the
-    // caller invokes the next browsePage in the same turn.
+    // Detach synchronously on abort so cancelling a superseded waiter drops its
+    // reference count immediately before a retry or follow-up inspects #flights.
     signal?.addEventListener('abort', release, { once: true })
+    // Release superseded session handles only AFTER this primary waiter is
+    // registered: a matching flight stays alive (waiters 2 -> 1), while an
+    // unrelated flight drops to 0 waiters and aborts immediately.
+    handoff?.release()
     try {
       return await awaitWithAbort(flight.promise, signal)
     } finally {
@@ -449,6 +528,128 @@ export class CatalogBrowseCoordinator {
       release()
     }
   }
+}
+
+class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
+  readonly #runtime: CatalogClientRuntime
+  readonly #coordinator: CatalogBrowseCoordinator
+  #activeRequest: AbortController | undefined
+  #prefetchController: AbortController | undefined
+  #generation = 0
+
+  constructor(runtime: CatalogClientRuntime, coordinator: CatalogBrowseCoordinator) {
+    this.#runtime = runtime
+    this.#coordinator = coordinator
+  }
+
+  async browsePage(
+    directoryId: Uint8Array,
+    pageIndex: number,
+    options: CatalogRequestOptions = {},
+  ): Promise<CatalogPage> {
+    const cancelReason = new DOMException('A newer browse request replaced this one', 'AbortError')
+    const generation = ++this.#generation
+    const handoff = new BrowseSlotHandoff(
+      [this.#takeRequest(), this.#takePrefetch()],
+      cancelReason,
+    )
+    const requestController = new AbortController()
+    const unlinkCallerSignal = linkAbortSignal(options.signal, requestController)
+    this.#activeRequest = requestController
+    try {
+      this.#runtime.requireOpen()
+      requestController.signal.throwIfAborted()
+      const directoryIdText = identityText(directoryId, 'directory ID')
+      requireNonNegativePageIndex(pageIndex)
+      const directoryCopy = directoryId.slice()
+      const page = await this.#coordinator.browsePage(
+        directoryCopy,
+        directoryIdText,
+        pageIndex,
+        {
+          signal: requestController.signal,
+          ...(options.explicitRetry ? { explicitRetry: true } : {}),
+        },
+        handoff,
+      )
+      if (
+        generation === this.#generation &&
+        !this.#runtime.closed &&
+        !requestController.signal.aborted &&
+        page.pageIndex + 1 < page.pageCount
+      ) {
+        this.#schedulePrefetch(directoryCopy, directoryIdText, page.pageIndex + 1)
+      }
+      return page
+    } finally {
+      handoff.release()
+      unlinkCallerSignal()
+      if (this.#activeRequest === requestController) {
+        this.#activeRequest = undefined
+      }
+    }
+  }
+
+  peekCachedPage(directoryId: Uint8Array, pageIndex: number): CatalogPage | undefined {
+    if (this.#runtime.closed) return undefined
+    const directoryIdText = identityText(directoryId, 'directory ID')
+    requireNonNegativePageIndex(pageIndex)
+    return this.#runtime.peekCachedPage(directoryIdText, pageIndex)
+  }
+
+  cancel(reason: unknown = new DOMException('Browse session cancelled', 'AbortError')): void {
+    this.#generation += 1
+    this.#takeRequest()?.abort(reason)
+    this.#takePrefetch()?.abort(reason)
+  }
+
+  #takeRequest(): AbortController | undefined {
+    const active = this.#activeRequest
+    this.#activeRequest = undefined
+    return active
+  }
+
+  #takePrefetch(): AbortController | undefined {
+    const active = this.#prefetchController
+    this.#prefetchController = undefined
+    return active
+  }
+
+  #schedulePrefetch(
+    directoryId: Uint8Array<ArrayBuffer>,
+    directoryIdText: string,
+    pageIndex: number,
+  ): void {
+    if (this.#runtime.peekCachedPage(directoryIdText, pageIndex) !== undefined) {
+      return
+    }
+    this.#takePrefetch()?.abort(new DOMException('Superseded by newer page prefetch', 'AbortError'))
+    const controller = new AbortController()
+    this.#prefetchController = controller
+    this.#coordinator.prefetchPage(directoryId, directoryIdText, pageIndex, controller.signal)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.#prefetchController === controller) {
+          this.#prefetchController = undefined
+        }
+      })
+  }
+}
+
+function linkAbortSignal(
+  source: AbortSignal | undefined,
+  target: AbortController,
+): () => void {
+  if (source === undefined) return () => undefined
+  if (source.aborted) {
+    target.abort(source.reason ?? new DOMException('Operation aborted', 'AbortError'))
+    return () => undefined
+  }
+  const onAbort = () => {
+    target.abort(source.reason ?? new DOMException('Operation aborted', 'AbortError'))
+  }
+  source.addEventListener('abort', onAbort, { once: true })
+  return () => source.removeEventListener('abort', onAbort)
 }
 
 function flightKey(directoryIdText: string, pageIndex: number): string {

@@ -14,6 +14,7 @@ import { captureLocation, ReceiverController } from '../../src/ui/controller'
 import type {
   BrowseDirectory,
   BrowsePage,
+  BrowseSession,
   BrowserReceiverGateway,
   JoinedBrowserShare,
 } from '../../src/application/browser-share/gateway'
@@ -66,6 +67,14 @@ class NavigableJoinedShare {
     // The fake deliberately ignores AbortSignal so tests exercise the stale
     // completion fence rather than relying on cooperative I/O cancellation.
     return result.promise
+  }
+
+  createBrowseSession(): BrowseSession {
+    return {
+      page: (directory, pageIndex, options) => this.page(directory, pageIndex, options),
+      peekCachedPage: () => undefined,
+      cancel: () => undefined,
+    }
   }
 
   subscribeCatalogScanProgress(): () => void {
@@ -413,17 +422,17 @@ describe('v2 receiver capability lifecycle', () => {
     await controller.dispose()
   })
 
-  it('delegates interactive next-page prefetch to JoinedBrowserShare, skips loading flash on cache hits, and forwards cancelPrefetch', async () => {
+  it('owns a per-share BrowseSession, skips loading flash on cache hits, and cancels the session on cancel or share replacement', async () => {
     const root = directory(1, 'root', [], ['root'])
     const other = directory(2, 'other', ['Other'], ['root', 'other'])
     const pageCalls: Array<{
+      readonly share: string
       readonly directoryId: string
       readonly pageIndex: number
       readonly explicitRetry: boolean | undefined
-      readonly prefetchNext: boolean | undefined
     }> = []
-    const cancelReasons: unknown[] = []
-    const cached = new Map<string, BrowsePage>()
+    const cancelReasons: Array<{ readonly share: string; readonly reason: unknown }> = []
+    let sessionCreations = 0
 
     const makePage = (dir: BrowseDirectory, pageIndex: number): BrowsePage => Object.freeze({
       directory: dir,
@@ -433,35 +442,44 @@ describe('v2 receiver capability lifecycle', () => {
       entries: Object.freeze([fileEntry(10 + pageIndex, `f-${pageIndex}`, `file-${pageIndex}.txt`)]),
     })
 
-    const joined = {
-      recoveryIdentity: 'prefetch-share',
-      selection: new SelectionPolicy(true),
-      peekCachedPage: (dir: BrowseDirectory, pageIndex: number): BrowsePage | undefined =>
-        cached.get(`${dir.idText}#${pageIndex}`),
-      page: async (
-        dir: BrowseDirectory,
-        pageIndex: number,
-        options: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean; readonly prefetchNext?: boolean } = {},
-      ): Promise<BrowsePage> => {
-        pageCalls.push({
-          directoryId: dir.idText,
-          pageIndex,
-          explicitRetry: options.explicitRetry,
-          prefetchNext: options.prefetchNext,
-        })
-        const page = makePage(dir, pageIndex)
-        cached.set(`${dir.idText}#${pageIndex}`, page)
-        return page
-      },
-      cancelPrefetch: (reason: unknown): void => {
-        cancelReasons.push(reason)
-      },
-    } as unknown as JoinedBrowserShare
+    const makeShare = (shareName: string): JoinedBrowserShare => {
+      const cached = new Map<string, BrowsePage>()
+      return {
+        recoveryIdentity: shareName,
+        selection: new SelectionPolicy(true),
+        createBrowseSession: (): BrowseSession => {
+          sessionCreations += 1
+          return {
+            peekCachedPage: (dir: BrowseDirectory, pageIndex: number): BrowsePage | undefined =>
+              cached.get(`${dir.idText}#${pageIndex}`),
+            page: async (
+              dir: BrowseDirectory,
+              pageIndex: number,
+              options: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean } = {},
+            ): Promise<BrowsePage> => {
+              pageCalls.push({
+                share: shareName,
+                directoryId: dir.idText,
+                pageIndex,
+                explicitRetry: options.explicitRetry,
+              })
+              const page = makePage(dir, pageIndex)
+              cached.set(`${dir.idText}#${pageIndex}`, page)
+              return page
+            },
+            cancel: (reason: unknown): void => {
+              cancelReasons.push({ share: shareName, reason })
+            },
+          }
+        },
+      } as unknown as JoinedBrowserShare
+    }
 
+    let activeJoined = makeShare('share-a')
     let snapshot = directNavigationSnapshot()
     const publishedBrowseKinds: string[] = []
     const coordinator = new BrowserNavigationCoordinator({
-      currentJoinedShare: () => joined,
+      currentJoinedShare: () => activeJoined,
       isDisposed: () => false,
       snapshot: () => snapshot,
       publish: next => {
@@ -471,34 +489,46 @@ describe('v2 receiver capability lifecycle', () => {
       publicError: String,
     })
 
-    // Page 0 renders immediately with exact omittedCount and opts into next-page prefetch.
+    // Page 0 renders through the owned BrowseSession and reuses it across navigations on the same share.
     await coordinator.loadPage(root, 0, [root])
+    expect(sessionCreations).toBe(1)
     expect(snapshot.pageIndex).toBe(0)
     expect(snapshot.pageCount).toBe(3)
     expect(snapshot.omittedCount).toBe(2n)
     expect(pageCalls).toEqual([
-      { directoryId: 'root', pageIndex: 0, explicitRetry: false, prefetchNext: true },
+      { share: 'share-a', directoryId: 'root', pageIndex: 0, explicitRetry: false },
     ])
 
-    // Flipping back to cached page 0 skips the loading notice flicker.
+    // Flipping back to cached page 0 skips the loading notice flicker without recreating the session.
     publishedBrowseKinds.length = 0
     await coordinator.loadPage(root, 0, [root])
+    expect(sessionCreations).toBe(1)
     expect(snapshot.pageIndex).toBe(0)
     expect(publishedBrowseKinds).toEqual(['ready'])
 
-    // Navigating to a different directory passes prefetchNext and updates omittedCount.
+    // Navigating to another directory reuses the same session and updates omittedCount.
     await coordinator.loadPage(other, 0, [root, other])
+    expect(sessionCreations).toBe(1)
     expect(snapshot.omittedCount).toBe(0n)
     expect(pageCalls.at(-1)).toEqual({
+      share: 'share-a',
       directoryId: 'other',
       pageIndex: 0,
       explicitRetry: false,
-      prefetchNext: true,
     })
 
+    // Switching to another share automatically cancels share-a's BrowseSession and opens one for share-b.
+    activeJoined = makeShare('share-b')
+    await coordinator.loadPage(root, 0, [root])
+    expect(sessionCreations).toBe(2)
+    expect(cancelReasons).toHaveLength(1)
+    expect(cancelReasons[0]?.share).toBe('share-a')
+
+    // Explicit navigation cancellation cancels share-b's active BrowseSession with the caller's reason.
     const cancelReason = new DOMException('Done', 'AbortError')
     coordinator.cancel(cancelReason)
-    expect(cancelReasons).toEqual([cancelReason])
+    expect(cancelReasons).toHaveLength(2)
+    expect(cancelReasons[1]).toEqual({ share: 'share-b', reason: cancelReason })
   })
 })
 

@@ -48,6 +48,14 @@ function makeBrowseShare(
     page: async (directory: BrowseDirectory) => ({
       directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries,
     }),
+    createBrowseSession(this: Pick<JoinedBrowserShare, 'page'>) {
+      return {
+        page: (directory: BrowseDirectory, pageIndex: number, options?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean }) =>
+          this.page(directory, pageIndex, options),
+        peekCachedPage: () => undefined,
+        cancel: () => undefined,
+      }
+    },
     inspectSelection: async () => ({
       kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: entries.length, knownBytes: 100n, complete: true,
     }),
