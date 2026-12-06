@@ -2,6 +2,7 @@ package liveshare
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,8 +11,10 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/observationstream"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/catalogflow"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
+	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
@@ -37,11 +40,11 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 		}
 		t.Cleanup(func() { _ = sender.Close() })
 
+		// Zero-value RootPreloadPolicy defaults to requesting root preload.
 		receiver, err := PrepareReceiver(ReceiverConfig{
-			Capacity:           testReceiveCapacity(t),
-			Capability:         sender.Capability(),
-			DescriptorObject:   sender.Registration().Descriptor,
-			RequestRootPreload: true,
+			Capacity:         testReceiveCapacity(t),
+			Capability:       sender.Capability(),
+			DescriptorObject: sender.Registration().Descriptor,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -108,10 +111,10 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 		t.Cleanup(func() { _ = sender.Close() })
 
 		receiver, err := PrepareReceiver(ReceiverConfig{
-			Capacity:           testReceiveCapacity(t),
-			Capability:         sender.Capability(),
-			DescriptorObject:   sender.Registration().Descriptor,
-			RequestRootPreload: true,
+			Capacity:          testReceiveCapacity(t),
+			Capability:        sender.Capability(),
+			DescriptorObject:  sender.Registration().Descriptor,
+			RootPreloadPolicy: receiversession.RootPreloadRequest,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -253,6 +256,35 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 		}
 		if preload.Present() || omission != sessionobs.HandshakeRootPreloadOmissionExceedsLimit {
 			t.Fatalf("extractHandshakeRootPreload = (present=%v, omission=%v), want (false, exceeds_limit)", preload.Present(), omission)
+		}
+	})
+
+	t.Run("invalid_root_preload_policy_fails_closed", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "file.txt")
+		if err := os.WriteFile(root, []byte("hello"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sender, err := PrepareSender(context.Background(), SenderConfig{
+			CatalogBudget:    testCatalogBudget(),
+			CacheBudget:      testCacheBudget(),
+			RevisionCapacity: newTestRevisionCapacity(t),
+			Source:           testFileSource([]string{root}),
+			Relays:           []string{"ws://127.0.0.1:8484"},
+			ChunkSize:        catalog.MinChunkSize,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sender.Close() })
+
+		_, err = PrepareReceiver(ReceiverConfig{
+			Capacity:          testReceiveCapacity(t),
+			Capability:        sender.Capability(),
+			DescriptorObject:  sender.Registration().Descriptor,
+			RootPreloadPolicy: receiversession.RootPreloadPolicy(99),
+		})
+		if !errors.Is(err, session.ErrRuntimeConfig) {
+			t.Fatalf("PrepareReceiver(invalid RootPreloadPolicy) err = %v, want %v", err, session.ErrRuntimeConfig)
 		}
 	})
 }

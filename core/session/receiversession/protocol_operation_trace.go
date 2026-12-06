@@ -100,7 +100,7 @@ func (factory *Factory) observeHandshakeRootPreloadFailure(
 	factory.observeHandshakeRootPreload(sessionobs.HandshakeRootPreloadObserved{
 		ProtocolSession: sessionID,
 		Lane:            lane,
-		Requested:       factory.requestRootPreload,
+		Requested:       factory.rootPreloadPolicy.RequestsPreload(),
 		Outcome:         sessionobs.HandshakeRootPreloadRejected,
 		FailureReason:   reason,
 		CiphertextBytes: ciphertextBytes,

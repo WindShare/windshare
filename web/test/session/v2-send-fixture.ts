@@ -102,6 +102,7 @@ export function runtimeOnChannel(channel: FrameChannel, protocolTrace?: Protocol
   let seed = 10
   const options: ReceiverSessionOptions = {
     descriptor: SHARE, readSecret: new Uint8Array(32), initialChannel: channel,
+    requestRootPreload: false,
     randomBytes: length => new Uint8Array(length).fill(++seed),
     protocolTrace: protocolTrace ?? { current: event => events.push(event) },
   }

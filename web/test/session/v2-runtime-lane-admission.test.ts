@@ -443,13 +443,14 @@ function runtimeFixture(
     initialLaneId,
     initialLaneEpoch: 0,
   })
-  const options = {
+  const options: ReceiverSessionOptions = {
     descriptor,
     readSecret: new Uint8Array(32),
     initialChannel,
+    requestRootPreload: false,
     randomBytes: (length: number) => new Uint8Array(length).fill(1),
     ...(protocolTrace === undefined ? {} : { protocolTrace }),
-  } as ReceiverSessionOptions
+  }
   const Runtime = ReceiverSessionRuntime as unknown as new (
     options: ReceiverSessionOptions,
     established: EstablishedReceiver,

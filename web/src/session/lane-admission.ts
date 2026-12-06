@@ -156,14 +156,14 @@ export async function establishReceiver<T>(
   const handshakeOptions: ReceiverHandshakeOptions = {
     descriptor: options.descriptor,
     readSecret: options.readSecret,
-    ...(options.requestRootPreload === undefined ? {} : { requestRootPreload: options.requestRootPreload }),
+    requestRootPreload: options.requestRootPreload,
     ...(options.randomBytes === undefined ? {} : { randomBytes: options.randomBytes }),
   }
   let handshake: ReceiverHandshake | undefined
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let keys: SessionKeys | undefined
   try {
-    const requested = options.requestRootPreload === true
+    const requested = options.requestRootPreload
     deadline.signal.throwIfAborted()
     handshake = await createReceiverHandshake(handshakeOptions)
     reader = options.initialChannel.frames.getReader()

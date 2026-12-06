@@ -67,8 +67,8 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Zero-value RootPreloadPolicy defaults to RootPreloadRequest.
 	receiverConfig := fixture.receiverConfig
-	receiverConfig.RequestRootPreload = true
 	receiverFactory, err := NewFactory(receiverConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -231,7 +231,7 @@ func TestHandshakeRootPreloadOptOutAndUnsolicitedRejection(t *testing.T) {
 			t.Fatal(err)
 		}
 		receiverConfig := fixture.receiverConfig
-		receiverConfig.RequestRootPreload = false
+		receiverConfig.RootPreloadPolicy = RootPreloadOmit
 		receiverFactory, err := NewFactory(receiverConfig)
 		if err != nil {
 			t.Fatal(err)
@@ -328,7 +328,7 @@ func TestHandshakeRootPreloadOptOutAndUnsolicitedRejection(t *testing.T) {
 		}()
 
 		receiverConfig := fixture.receiverConfig
-		receiverConfig.RequestRootPreload = false
+		receiverConfig.RootPreloadPolicy = RootPreloadOmit
 		receiverFactory, err := NewFactory(receiverConfig)
 		if err != nil {
 			t.Fatal(err)
@@ -343,6 +343,21 @@ func TestHandshakeRootPreloadOptOutAndUnsolicitedRejection(t *testing.T) {
 		}
 		if code, ok := boundary.Fault().SessionCode(); !ok || code != transferfault.SessionProtocol {
 			t.Fatalf("fault = %v, want SessionProtocol", boundary.Fault())
+		}
+	})
+
+	t.Run("invalid_root_preload_policy_fails_closed", func(t *testing.T) {
+		invalid := RootPreloadPolicy(99)
+		if !RootPreloadRequest.Valid() || !RootPreloadOmit.Valid() || invalid.Valid() {
+			t.Fatal("RootPreloadPolicy.Valid returned unexpected result")
+		}
+		if !RootPreloadRequest.RequestsPreload() || RootPreloadOmit.RequestsPreload() || invalid.RequestsPreload() {
+			t.Fatal("RootPreloadPolicy.RequestsPreload returned unexpected result")
+		}
+		receiverConfig := fixture.receiverConfig
+		receiverConfig.RootPreloadPolicy = invalid
+		if _, err := NewFactory(receiverConfig); !errors.Is(err, session.ErrRuntimeConfig) {
+			t.Fatalf("NewFactory(invalid RootPreloadPolicy) err = %v, want %v", err, session.ErrRuntimeConfig)
 		}
 	})
 }
@@ -497,7 +512,7 @@ func TestReceiverHandshakeRejectsAdversarialRootPreload(t *testing.T) {
 			}()
 
 			receiverConfig := fixture.receiverConfig
-			receiverConfig.RequestRootPreload = true
+			receiverConfig.RootPreloadPolicy = RootPreloadRequest
 			receiverFactory, err := NewFactory(receiverConfig)
 			if err != nil {
 				t.Fatal(err)
@@ -598,7 +613,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 			t.Fatal(err)
 		}
 		receiverConfig := fixture.receiverConfig
-		receiverConfig.RequestRootPreload = true
+		receiverConfig.RootPreloadPolicy = RootPreloadRequest
 		receiverConfig.ProtocolObservations = receiverProd
 		receiverFactory, err := NewFactory(receiverConfig)
 		if err != nil {
@@ -640,21 +655,21 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 	t.Run("opt_out_and_sender_omitted_record_distinct_reasons", func(t *testing.T) {
 		for _, tc := range []struct {
 			name            string
-			requestPreload  bool
+			preloadPolicy   RootPreloadPolicy
 			senderOmission  sessionobs.HandshakeRootPreloadOmissionReason
 			wantSenderCause sessionobs.HandshakeRootPreloadOmissionReason
 			wantRecvCause   sessionobs.HandshakeRootPreloadOmissionReason
 		}{
 			{
 				name:            "opt_out",
-				requestPreload:  false,
+				preloadPolicy:   RootPreloadOmit,
 				senderOmission:  sessionobs.HandshakeRootPreloadOmissionNone,
 				wantSenderCause: sessionobs.HandshakeRootPreloadOmissionNotRequested,
 				wantRecvCause:   sessionobs.HandshakeRootPreloadOmissionNotRequested,
 			},
 			{
 				name:            "sender_exceeds_limit",
-				requestPreload:  true,
+				preloadPolicy:   RootPreloadRequest,
 				senderOmission:  sessionobs.HandshakeRootPreloadOmissionExceedsLimit,
 				wantSenderCause: sessionobs.HandshakeRootPreloadOmissionExceedsLimit,
 				wantRecvCause:   sessionobs.HandshakeRootPreloadOmissionSenderOmitted,
@@ -681,7 +696,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					t.Fatal(err)
 				}
 				receiverConfig := fixture.receiverConfig
-				receiverConfig.RequestRootPreload = tc.requestPreload
+				receiverConfig.RootPreloadPolicy = tc.preloadPolicy
 				receiverConfig.ProtocolObservations = receiverProd
 				receiverFactory, err := NewFactory(receiverConfig)
 				if err != nil {
@@ -716,15 +731,15 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 
 		cases := []struct {
 			name            string
-			requestPreload  bool
+			preloadPolicy   RootPreloadPolicy
 			buildFrame      func(t *testing.T, clientBytes []byte) []byte
 			wantReason      sessionobs.HandshakeRootPreloadFailureReason
 			wantSessionCorr bool
 			wantCipherBytes bool
 		}{
 			{
-				name:           "unsolicited",
-				requestPreload: false,
+				name:          "unsolicited",
+				preloadPolicy: RootPreloadOmit,
 				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
 					sender := fixture.senderConfig
 					clientDigest := sha256.Sum256(clientBytes)
@@ -748,8 +763,8 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 				wantCipherBytes: false,
 			},
 			{
-				name:           "invalid_length",
-				requestPreload: true,
+				name:          "invalid_length",
+				preloadPolicy: RootPreloadRequest,
 				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
 					sender := fixture.senderConfig
 					replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
@@ -774,8 +789,8 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 				wantCipherBytes: false,
 			},
 			{
-				name:           "auth_failed",
-				requestPreload: true,
+				name:          "auth_failed",
+				preloadPolicy: RootPreloadRequest,
 				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
 					sender := fixture.senderConfig
 					replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
@@ -801,8 +816,8 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 				wantCipherBytes: true,
 			},
 			{
-				name:           "catalog_invalid",
-				requestPreload: true,
+				name:          "catalog_invalid",
+				preloadPolicy: RootPreloadRequest,
 				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
 					sender := fixture.senderConfig
 					replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
@@ -849,7 +864,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					t.Fatal(err)
 				}
 				receiverConfig := fixture.receiverConfig
-				receiverConfig.RequestRootPreload = tc.requestPreload
+				receiverConfig.RootPreloadPolicy = tc.preloadPolicy
 				receiverConfig.ProtocolObservations = prod
 				receiverFactory, err := NewFactory(receiverConfig)
 				if err != nil {
@@ -888,7 +903,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 			t.Fatal(err)
 		}
 		receiverConfig := fixture.receiverConfig
-		receiverConfig.RequestRootPreload = true
+		receiverConfig.RootPreloadPolicy = RootPreloadRequest
 		receiverConfig.ProtocolObservations = prod
 		receiverFactory, err := NewFactory(receiverConfig)
 		if err != nil {

@@ -61,12 +61,32 @@ type PeerSemantics interface {
 	protocolsession.OperationContinuationClassifier
 }
 
+// RootPreloadPolicy controls whether a receiver handshake requests the sender's
+// single-page synthetic-root catalog preload in ClientHello. The zero value
+// requests preload so initial joins get the zero-RPC root fast path by default;
+// reconnect replacements explicitly select RootPreloadOmit so reconnects stay
+// minimal and do not bias handshake RTT sampling.
+type RootPreloadPolicy uint8
+
+const (
+	RootPreloadRequest RootPreloadPolicy = iota
+	RootPreloadOmit
+)
+
+func (policy RootPreloadPolicy) Valid() bool {
+	return policy == RootPreloadRequest || policy == RootPreloadOmit
+}
+
+func (policy RootPreloadPolicy) RequestsPreload() bool {
+	return policy == RootPreloadRequest
+}
+
 type FactoryConfig struct {
 	ContentRoutePolicy                transferlanes.ContentRoutePolicy
 	Descriptor                        catalog.ShareDescriptor
 	SessionAuthKey                    []byte
 	Sender                            *senderauth.Verifier
-	RequestRootPreload                bool
+	RootPreloadPolicy                 RootPreloadPolicy
 	CatalogVerifier                   catalogflow.ObjectVerifier
 	RecordDecoder                     RecordDecoder
 	ReassemblyProcess                 *contentflow.ReassemblyAccount
@@ -91,7 +111,7 @@ type Factory struct {
 	descriptor                        catalog.ShareDescriptor
 	authKey                           []byte
 	sender                            *senderauth.Verifier
-	requestRootPreload                bool
+	rootPreloadPolicy                 RootPreloadPolicy
 	verifier                          catalogflow.ObjectVerifier
 	decoder                           RecordDecoder
 	processReassembly                 *contentflow.ReassemblyAccount
@@ -116,7 +136,8 @@ type Factory struct {
 }
 
 func NewFactory(config FactoryConfig) (*Factory, error) {
-	if config.Descriptor.ShareInstance().IsZero() ||
+	if !config.RootPreloadPolicy.Valid() ||
+		config.Descriptor.ShareInstance().IsZero() ||
 		len(config.SessionAuthKey) != protocolsession.SessionAuthKeyBytes ||
 		!config.Sender.Valid() ||
 		!ed25519.PublicKey(config.Descriptor.SenderPublicKey()).Equal(config.Sender.PublicKey()) ||
@@ -152,9 +173,9 @@ func NewFactory(config FactoryConfig) (*Factory, error) {
 			return sessioncore.NewRequests(runtime)
 		},
 		descriptor: config.Descriptor, authKey: append([]byte(nil), config.SessionAuthKey...),
-		sender:             config.Sender,
-		requestRootPreload: config.RequestRootPreload,
-		verifier:           config.CatalogVerifier, decoder: config.RecordDecoder,
+		sender:            config.Sender,
+		rootPreloadPolicy: config.RootPreloadPolicy,
+		verifier:          config.CatalogVerifier, decoder: config.RecordDecoder,
 		processReassembly: config.ReassemblyProcess, shareReassembly: config.ReassemblyShare,
 		plaintextProcess: config.PlaintextProcess, random: lockedRandom,
 		instances:          config.ReceiverInstances,
@@ -365,7 +386,7 @@ func (factory *Factory) completeReceiverHandshake(
 		return receiverHandshake{}, errors.Join(session.ErrHandshake, err)
 	}
 	flags := protocolsession.ClientHelloFlagsNone
-	if factory.requestRootPreload {
+	if factory.rootPreloadPolicy.RequestsPreload() {
 		flags = protocolsession.ClientHelloFlagRequestRootPreload
 	}
 	client, err := protocolsession.NewClientHello(
@@ -416,7 +437,7 @@ func (factory *Factory) completeReceiverHandshake(
 	}
 	return receiverHandshake{
 		keys: keys, lane: lane, receive: receive, responseTime: responseTime,
-		preloadedRoot: preloadedRoot, requestedRootPreload: factory.requestRootPreload,
+		preloadedRoot: preloadedRoot, requestedRootPreload: factory.rootPreloadPolicy.RequestsPreload(),
 		rootPreloadCiphertextBytes: ciphertextBytes,
 	}, nil
 }

@@ -142,7 +142,7 @@ func (recovery *ReceiverRecovery) joinWindow() time.Duration {
 func (recovery *ReceiverRecovery) Replace(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
 	// Replacement sessions belong to an already-bootstrapped receiver; omit root
 	// preload so reconnects stay minimal and do not bias handshake RTT sampling.
-	config.Receiver.RequestRootPreload = false
+	config.Receiver.RootPreloadPolicy = receiversession.RootPreloadOmit
 	return recovery.open(ctx, config, recovery.options.WaitTimeout, ErrReceiverWaitExpired, false)
 }
 

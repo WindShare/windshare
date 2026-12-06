@@ -572,11 +572,12 @@ func TestReceiverRecoveryJoinRequestsPreloadAndReplaceOmitsPreload(t *testing.T)
 	var senderDone sync.WaitGroup
 	var mu sync.Mutex
 	var captured []*capturingHelloChannel
+	// Leave RootPreloadPolicy at its zero value (RootPreloadRequest) so this
+	// verifies Join requests root preload by default without explicit opt-in.
 	cfg := ReceiverConfig{
 		Receiver: liveshare.ReceiverConfig{
-			Capacity:           testReceiveCapacity(t),
-			Capability:         sender.Capability(),
-			RequestRootPreload: true,
+			Capacity:   testReceiveCapacity(t),
+			Capability: sender.Capability(),
 		},
 		Dial: func(context.Context, relayv2.ReceiverConfig) (ReceiverConnection, error) {
 			senderEnd, receiverEnd := newMemoryPipe()
@@ -622,7 +623,7 @@ func TestReceiverRecoveryJoinRequestsPreloadAndReplaceOmitsPreload(t *testing.T)
 	}
 	initialSet.Close()
 
-	// Replace with the same config (still setting RequestRootPreload=true) must
+	// Replace with the same config (defaulting to RootPreloadRequest) must
 	// clear the flag on the wire so reconnects stay header-only.
 	replacedSet, err := recovery.Replace(t.Context(), cfg)
 	if err != nil {

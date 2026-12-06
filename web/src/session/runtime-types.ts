@@ -67,7 +67,8 @@ export interface ReceiverSessionOptions {
   readonly descriptor: ShareDescriptor
   readonly readSecret: Uint8Array
   readonly initialChannel: FrameChannel
-  readonly requestRootPreload?: boolean
+  /** Explicit per-session intent: true for initial joins, false for reconnect replacements. */
+  readonly requestRootPreload: boolean
   readonly signal?: AbortSignal
   readonly randomBytes?: (length: number) => Uint8Array
   readonly connectivityCleanup?: () => void | Promise<void>

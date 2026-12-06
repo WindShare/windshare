@@ -44,15 +44,15 @@ func (c *recordingPipeChannel) firstSentFrame() []byte {
 	return bytes.Clone(c.firstFrame)
 }
 
-func (f *fixture) connectObserved(requestRootPreload bool) (*receiversession.Runtime, *recordingPipeChannel) {
+func (f *fixture) connectObserved(policy receiversession.RootPreloadPolicy) (*receiversession.Runtime, *recordingPipeChannel) {
 	f.t.Helper()
 	senderCh, rawReceiverCh := newPipe()
 	receiverCh := &recordingPipeChannel{pipeChannel: rawReceiverCh}
 	prepared, err := liveshare.PrepareReceiver(liveshare.ReceiverConfig{
-		Capacity:           testReceiveCapacity(f.t),
-		Capability:         f.sender.Capability(),
-		DescriptorObject:   f.sender.Registration().Descriptor,
-		RequestRootPreload: requestRootPreload,
+		Capacity:          testReceiveCapacity(f.t),
+		Capability:        f.sender.Capability(),
+		DescriptorObject:  f.sender.Registration().Descriptor,
+		RootPreloadPolicy: policy,
 	})
 	if err != nil {
 		f.t.Fatal(err)
@@ -93,7 +93,7 @@ func readAllCursorPages(t *testing.T, cursor catalog.DirectoryPageCursor) []cata
 
 func TestContinuationShapeAndTransferUsePreloadedRootWithZeroRPCs(t *testing.T) {
 	f := newFixture(t)
-	initialRT, initialCh := f.connectObserved(true)
+	initialRT, initialCh := f.connectObserved(receiversession.RootPreloadRequest)
 
 	initialHello := initialCh.firstSentFrame()
 	if len(initialHello) != protocolsession.ClientHelloSize ||
@@ -108,7 +108,7 @@ func TestContinuationShapeAndTransferUsePreloadedRootWithZeroRPCs(t *testing.T) 
 	var replacedCh *recordingPipeChannel
 	var replacedRT *receiversession.Runtime
 	continuation, err := New(context.Background(), initialRT, func(context.Context, *receiversession.Runtime) (*receiversession.Runtime, error) {
-		replacedRT, replacedCh = f.connectObserved(false)
+		replacedRT, replacedCh = f.connectObserved(receiversession.RootPreloadOmit)
 		return replacedRT, nil
 	})
 	if err != nil {
@@ -183,7 +183,7 @@ func TestContinuationShapeAndTransferUsePreloadedRootWithZeroRPCs(t *testing.T) 
 		t.Fatalf("post-refresh OpenDirectoryPages sent %d extra frames, want 0", got-afterLiveSent)
 	}
 
-	// Step 4: After transport loss and replacement with RequestRootPreload=false,
+	// Step 4: After transport loss and replacement with RootPreloadOmit,
 	// discovery falls back cleanly to live RPC on the replacement runtime.
 	_ = initialCh.Close()
 	<-initialRT.Done()
