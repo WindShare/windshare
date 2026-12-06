@@ -4,10 +4,7 @@ import {
   DirectoryFailureError,
 } from './errors'
 import { runBoundedPagePipeline } from './page-pipeline'
-import {
-  CatalogPageValidationError,
-  DirectoryPageChainValidator,
-} from './page-validator'
+import { DirectoryPageChainValidator } from './page-validator'
 import type { CatalogObject, CatalogPage } from './records'
 import type { CatalogClientRuntime } from './runtime'
 
@@ -21,7 +18,6 @@ export type CatalogScanPageVisitor = (page: CatalogPage) => CatalogScanAction
 
 export interface CatalogScanOptions {
   readonly signal?: AbortSignal
-  readonly useCachedPages?: boolean
   readonly firstPage?: CatalogPage
 }
 
@@ -34,13 +30,11 @@ interface ScanExecution {
   readonly directoryId: Uint8Array<ArrayBuffer>
   readonly directoryIdText: string
   readonly onPage: CatalogScanPageVisitor
-  readonly useCachedPages: boolean
   readonly suppliedFirstPage: CatalogPage | undefined
   readonly startEpoch: number
   readonly validator: DirectoryPageChainValidator
   readonly signal: AbortSignal
   firstPage: CatalogPage | undefined
-  originSeq: number | undefined
   nextPageIndex: number
 }
 
@@ -117,20 +111,15 @@ export class CatalogDirectoryScanner {
     if (this.#scanCommitted(directoryIdText, 0, onPage, signal)) return
     this.#runtime.checkCachedFailure(directoryIdText, false)
 
-    const releaseDirectory = this.#runtime.browseCache.retainDirectory(directoryIdText)
-    try {
-      const scan = this.#createExecution(directoryId, directoryIdText, onPage, options, signal)
-      const initialDone = await this.#runGuarded(scan, async () => this.#deliverLocalPrefix(scan))
-      if (initialDone) return
+    const scan = this.#createExecution(directoryId, directoryIdText, onPage, options, signal)
+    const initialDone = await this.#runGuarded(scan, async () => this.#deliverLocalPrefix(scan))
+    if (initialDone) return
 
-      const releaseBudget = await this.#runtime.acquirePrimaryBudget('interactive', signal)
-      try {
-        await this.#runGuarded(scan, () => this.#scanRemoteRemainder(scan))
-      } finally {
-        releaseBudget()
-      }
+    const releaseBudget = await this.#runtime.acquirePrimaryBudget('interactive', signal)
+    try {
+      await this.#runGuarded(scan, () => this.#scanRemoteRemainder(scan))
     } finally {
-      releaseDirectory()
+      releaseBudget()
     }
   }
 
@@ -151,7 +140,6 @@ export class CatalogDirectoryScanner {
       directoryId,
       directoryIdText,
       onPage,
-      useCachedPages: options.useCachedPages ?? true,
       suppliedFirstPage,
       startEpoch: this.#runtime.directoryEpoch(directoryIdText),
       validator: new DirectoryPageChainValidator({
@@ -160,7 +148,6 @@ export class CatalogDirectoryScanner {
       }),
       signal,
       firstPage: undefined,
-      originSeq: undefined,
       nextPageIndex: 0,
     }
   }
@@ -182,28 +169,12 @@ export class CatalogDirectoryScanner {
   }
 
   #deliverLocalPrefix(scan: ScanExecution): boolean {
-    let localFirst = scan.suppliedFirstPage
-    if (localFirst !== undefined) {
-      const current = this.#runtime.browseCache.generationState(scan.directoryIdText)
-      if (current === undefined) {
-        scan.originSeq = this.#runtime.browseCache.nextOriginSeq()
-      } else if (current.generationText === localFirst.generationText) {
-        scan.originSeq = current.originSeq
-      }
-      // If browseCache already holds a different generation, leave originSeq
-      // undefined so retaining this supplied page cannot clobber the newer one.
-    } else if (scan.useCachedPages) {
-      const cached = this.#runtime.browseCache.peekPageWithOrigin(scan.directoryIdText, 0)
-      if (cached !== undefined) {
-        localFirst = cached.page
-        scan.originSeq = cached.originSeq
-      }
-    }
+    const localFirst = scan.suppliedFirstPage ?? this.#runtime.browseCache.peekPage(scan.directoryIdText, 0)
     if (localFirst === undefined) return false
     scan.firstPage = localFirst
     if (this.#deliverPage(scan, localFirst)) return true
     scan.nextPageIndex = 1
-    if (scan.useCachedPages && this.#replayCachedTail(scan)) return true
+    if (this.#replayCachedTail(scan)) return true
     return scan.nextPageIndex >= localFirst.pageCount
   }
 
@@ -211,7 +182,7 @@ export class CatalogDirectoryScanner {
     const first = scan.firstPage!
     while (scan.nextPageIndex < first.pageCount) {
       const cached = this.#runtime.browseCache.peekPage(scan.directoryIdText, scan.nextPageIndex)
-      if (cached === undefined || cached.generationText !== first.generationText) return false
+      if (cached === undefined) return false
       if (this.#deliverPage(scan, cached)) return true
       scan.nextPageIndex += 1
     }
@@ -225,7 +196,6 @@ export class CatalogDirectoryScanner {
     this.#runtime.checkCachedFailure(scan.directoryIdText, false)
 
     if (scan.firstPage === undefined) {
-      scan.originSeq = this.#runtime.browseCache.nextOriginSeq()
       const firstPage = await this.#fetchFirstPage(scan.directoryId, scan.signal)
       scan.firstPage = firstPage
       const stopped = this.#deliverPage(scan, firstPage)
@@ -234,7 +204,7 @@ export class CatalogDirectoryScanner {
       }
       if (stopped) return
       scan.nextPageIndex = 1
-      if (scan.useCachedPages && this.#replayCachedTail(scan)) return
+      if (this.#replayCachedTail(scan)) return
     }
     if (scan.nextPageIndex >= scan.firstPage.pageCount) return
     await this.#pipelineRemainingPages(scan)
@@ -243,10 +213,12 @@ export class CatalogDirectoryScanner {
   #deliverIfCommittedWhileQueued(scan: ScanExecution): boolean {
     const committed = this.#runtime.store.loadDirectory(scan.directoryIdText)
     if (committed === undefined) return false
-    const startPageIndex =
-      scan.firstPage !== undefined && committed.generationText === scan.firstPage.generationText
-        ? scan.nextPageIndex
-        : 0
+    if (scan.firstPage !== undefined && committed.generationText !== scan.firstPage.generationText) {
+      throw new CatalogProtocolViolation(
+        new CatalogClientError('Catalog directory switched generation within the same share instance'),
+      )
+    }
+    const startPageIndex = scan.firstPage !== undefined ? scan.nextPageIndex : 0
     return this.#scanCommitted(scan.directoryIdText, startPageIndex, scan.onPage, scan.signal)
   }
 
@@ -298,11 +270,9 @@ export class CatalogDirectoryScanner {
     pageIndex: number,
     workerSignal: AbortSignal,
   ): Promise<CatalogObject> {
-    if (scan.useCachedPages) {
-      const cached = this.#runtime.browseCache.peekPage(scan.directoryIdText, pageIndex)
-      if (cached !== undefined && cached.generationText === scan.firstPage!.generationText) {
-        return Promise.resolve({ kind: 'page', page: cached })
-      }
+    const cached = this.#runtime.browseCache.peekPage(scan.directoryIdText, pageIndex)
+    if (cached !== undefined) {
+      return Promise.resolve({ kind: 'page', page: cached })
     }
     return this.#runtime.fetchAndDecodePage(
       { directoryId: scan.directoryId, generation, pageIndex },
@@ -330,21 +300,10 @@ export class CatalogDirectoryScanner {
 
   #deliverPage(scan: ScanExecution, page: CatalogPage): boolean {
     scan.signal.throwIfAborted()
-    try {
-      scan.validator.accept(page)
-    } catch (error) {
-      if (error instanceof CatalogPageValidationError) {
-        throw new CatalogProtocolViolation(new CatalogClientError(error.message, { cause: error }))
-      }
-      throw error
-    }
+    this.#runtime.acceptValidatedPage(scan.validator, page)
     const action = scan.onPage(page)
-    if (
-      (action === 'retain-and-continue' || action === 'retain-and-stop') &&
-      this.#isFresh(scan) &&
-      scan.originSeq !== undefined
-    ) {
-      this.#runtime.retainVerifiedBrowsePage(scan.directoryIdText, page, scan.originSeq)
+    if ((action === 'retain-and-continue' || action === 'retain-and-stop') && this.#isFresh(scan)) {
+      this.#runtime.retainVerifiedBrowsePage(scan.directoryIdText, page)
     }
     return isStopAction(action)
   }

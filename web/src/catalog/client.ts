@@ -24,10 +24,7 @@ import {
   type CatalogPageStore,
   type CommittedDirectory,
 } from './page-store'
-import {
-  CatalogPageValidationError,
-  DirectoryPageChainValidator,
-} from './page-validator'
+import { DirectoryPageChainValidator } from './page-validator'
 import type {
   CatalogEntry,
   CatalogObject,
@@ -350,7 +347,7 @@ export class CatalogClient {
     let terminalPage: CatalogPage | undefined
     const acceptPage = (page: CatalogPage): void => {
       signal.throwIfAborted()
-      this.#acceptWithValidator(validator, page)
+      this.#runtime.acceptValidatedPage(validator, page)
       this.#runtime.stageAuthenticatedPage(staging, page, signal)
       terminalPage = page
     }
@@ -453,16 +450,5 @@ export class CatalogClient {
       throw new DirectoryFailureError(first.failure)
     }
     return first.page
-  }
-
-  #acceptWithValidator(validator: DirectoryPageChainValidator, page: CatalogPage): void {
-    try {
-      validator.accept(page)
-    } catch (error) {
-      if (error instanceof CatalogPageValidationError) {
-        throw new CatalogProtocolViolation(new CatalogClientError(error.message, { cause: error }))
-      }
-      throw error
-    }
   }
 }

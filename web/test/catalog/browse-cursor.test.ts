@@ -806,10 +806,9 @@ describe('browse directory invalidation boundary', () => {
   it('prevents a stale prefetch from bypassing a persisted DirectoryFailureError and allows subsequent explicit retries to cache', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x55)
-    const gen2 = signedCatalogIdentity(0x66)
-    const gen2Text = encodeBase64Url(gen2)
-    const pagesGen1 = await buildPages(fixture, dirId, signedCatalogIdentity(0x65), 3, { entrySeedBase: 0x30 })
-    const pagesGen2 = await buildPages(fixture, dirId, gen2, 3, { entrySeedBase: 0x70 })
+    const gen1 = signedCatalogIdentity(0x65)
+    const gen1Text = encodeBase64Url(gen1)
+    const pages = await buildPages(fixture, dirId, gen1, 3, { entrySeedBase: 0x30 })
     const failureObject = encodeRetryableFailure(
       fixture.descriptor.shareInstance,
       dirId,
@@ -817,7 +816,7 @@ describe('browse directory invalidation boundary', () => {
       500n,
     )
     let nowMs = 1_000
-    let page0Phase: 'gen1' | 'fail' | 'gen2' = 'gen1'
+    let page0Phase: 'initial' | 'fail' | 'recovered' = 'initial'
     const prefetchStarted = deferred<void>()
     const releasePrefetch = deferred<void>()
 
@@ -828,16 +827,15 @@ describe('browse directory invalidation boundary', () => {
       operations: {
         fetchPage: async (request) => {
           if (request.pageIndex === 0) {
-            if (page0Phase === 'gen1') return pagesGen1[0]!.object
             if (page0Phase === 'fail') return failureObject
-            return pagesGen2[0]!.object
+            return pages[0]!.object
           }
-          if (request.pageIndex === 1 && page0Phase !== 'gen2') {
+          if (request.pageIndex === 1 && page0Phase !== 'recovered') {
             prefetchStarted.resolve()
             await releasePrefetch.promise
-            return pagesGen1[1]!.object
+            return pages[1]!.object
           }
-          return pagesGen2[request.pageIndex]!.object
+          return pages[request.pageIndex]!.object
         },
       },
     })
@@ -859,10 +857,10 @@ describe('browse directory invalidation boundary', () => {
 
       // After backoff, a fresh explicit retry started after invalidation must cache normally.
       nowMs = 2_000
-      page0Phase = 'gen2'
+      page0Phase = 'recovered'
       const retried0 = await client.browsePage(dirId, 0, { explicitRetry: true })
-      expect(retried0.generationText).toBe(gen2Text)
-      expect(client.peekCachedPage(dirId, 0)?.generationText).toBe(gen2Text)
+      expect(retried0.generationText).toBe(gen1Text)
+      expect(client.peekCachedPage(dirId, 0)?.generationText).toBe(gen1Text)
     } finally {
       client.close()
       fixture.close()

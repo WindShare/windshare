@@ -21,7 +21,10 @@ import {
   type CatalogPageStore,
   type CommittedDirectory,
 } from './page-store'
-import type { DirectoryPageChainValidator } from './page-validator'
+import {
+  CatalogPageValidationError,
+  type DirectoryPageChainValidator,
+} from './page-validator'
 import {
   decodeCatalogPayload,
   MAX_CATALOG_PAYLOAD_BYTES,
@@ -33,6 +36,10 @@ import {
 } from './records'
 
 export const MAXIMUM_CONCURRENT_DIRECTORY_LOADS = 4
+
+// Bounds the session-scoped directory-generation ledger enforcing suite-02's
+// single-generation invariant across browseCache LRU evictions without unbounded growth.
+const MAX_OBSERVED_DIRECTORY_GENERATIONS = 16_384
 
 export interface CatalogRuntimeOptions {
   readonly descriptor: ShareDescriptor
@@ -61,6 +68,7 @@ export class CatalogClientRuntime {
   readonly #now: () => number
   readonly #progressListeners = new Set<CatalogScanProgressListener>()
   readonly #directoryEpochs = new Map<string, number>()
+  readonly #observedGenerations = new Map<string, string>()
   #closed = false
 
   constructor(options: CatalogRuntimeOptions) {
@@ -252,14 +260,60 @@ export class CatalogClientRuntime {
     }
   }
 
+  /**
+   * Validates a page against its chain validator and enforces the suite-02
+   * single-generation invariant for `(ShareInstance, DirectoryID)`.
+   */
+  acceptValidatedPage(validator: DirectoryPageChainValidator, page: CatalogPage): void {
+    try {
+      validator.accept(page)
+    } catch (error) {
+      if (error instanceof CatalogPageValidationError) {
+        throw new CatalogProtocolViolation(new CatalogClientError(error.message, { cause: error }))
+      }
+      throw error
+    }
+    this.assertSingleGeneration(page)
+  }
+
+  /**
+   * Enforces that each directory maps to at most one immutable DirectoryGeneration
+   * within a ShareInstance (suite-02 forbids unadvertised in-place generation refreshes).
+   */
+  assertSingleGeneration(page: CatalogPage): void {
+    if (this.#closed) return
+    const directoryIdText = page.directoryIdText
+    const committed = this.store.loadDirectory(directoryIdText)
+    if (committed !== undefined && committed.generationText !== page.generationText) {
+      throw new CatalogProtocolViolation(
+        new CatalogClientError('Catalog directory switched generation within the same share instance'),
+      )
+    }
+    const observed = this.#observedGenerations.get(directoryIdText)
+    if (observed !== undefined) {
+      if (observed !== page.generationText) {
+        throw new CatalogProtocolViolation(
+          new CatalogClientError('Catalog directory switched generation within the same share instance'),
+        )
+      }
+      this.#observedGenerations.delete(directoryIdText)
+      this.#observedGenerations.set(directoryIdText, observed)
+      return
+    }
+    if (this.#observedGenerations.size >= MAX_OBSERVED_DIRECTORY_GENERATIONS) {
+      const oldest = this.#observedGenerations.keys().next().value
+      if (oldest !== undefined) this.#observedGenerations.delete(oldest)
+    }
+    this.#observedGenerations.set(directoryIdText, page.generationText)
+  }
+
   publishVerifiedBrowsePage(
     directoryIdText: string,
     page: CatalogPage,
     validator: DirectoryPageChainValidator,
-    originSeq: number,
-  ): boolean {
-    if (!this.#prepareBrowseCachePublish(directoryIdText, page, originSeq)) return false
-    return this.browseCache.recordPage(page, validator, originSeq)
+  ): void {
+    if (!this.#prepareBrowseCachePublish(directoryIdText)) return
+    this.browseCache.recordPage(page, validator)
   }
 
   /**
@@ -269,24 +323,16 @@ export class CatalogClientRuntime {
   retainVerifiedBrowsePage(
     directoryIdText: string,
     page: CatalogPage,
-    originSeq: number,
-  ): boolean {
-    if (!this.#prepareBrowseCachePublish(directoryIdText, page, originSeq)) return false
-    return this.browseCache.retainPage(page, originSeq)
+  ): void {
+    if (!this.#prepareBrowseCachePublish(directoryIdText)) return
+    this.browseCache.retainPage(page)
   }
 
-  #prepareBrowseCachePublish(
-    directoryIdText: string,
-    page: CatalogPage,
-    originSeq: number,
-  ): boolean {
+  #prepareBrowseCachePublish(directoryIdText: string): boolean {
     if (this.#closed) return false
     // Committed storage already owns every page for this directory; never
     // re-populate duplicate entries into the browse LRU.
     if (this.store.loadDirectory(directoryIdText) !== undefined) return false
-    if (this.browseCache.isStaleGeneration(directoryIdText, page.generationText, originSeq)) {
-      return false
-    }
     // Clear any superseded failure BEFORE mutating browseCache so a store
     // fault leaves failure storage and browse cache atomic.
     if (this.store.loadFailure(directoryIdText) !== undefined) {
@@ -383,6 +429,7 @@ export class CatalogClientRuntime {
   finishClose(pending: readonly Promise<unknown>[]): void {
     this.browseCache.clear()
     this.#directoryEpochs.clear()
+    this.#observedGenerations.clear()
     if (pending.length === 0) {
       this.store.close()
       return

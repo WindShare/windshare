@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { CatalogClient } from '../../src/catalog/client'
+import { CatalogClientError, type CatalogClient } from '../../src/catalog/client'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import { frozenSelectionPolicy, SelectionPolicy, type FrozenSelectionPolicy } from '../../src/catalog/selection'
 import { encodeBase64Url } from '../../src/crypto/bytes'
@@ -424,7 +424,7 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
     expect(tree.fetchedPages).toEqual([`${tree.rootIdText}#0`, `${excludedSub.idText}#0`])
   })
 
-  it('retries cleanly without cross-generation splicing if a deferred parent changes generation before fallback resume', async () => {
+  it('rejects immediately without cross-generation splicing if a deferred parent switches generation on fallback resume', async () => {
     const tree = makeBrowseTree([
       [
         {
@@ -447,7 +447,7 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
     const target = tree.entry(802)
     tree.seedCache(tree.rootIdText, [0])
 
-    // Live browsePage serves generation gen2 for root while cached page 0 belonged to gen1.
+    // Live browsePage serves a conflicting generation gen2 while cached page 0 belonged to gen1.
     const gen2 = makeId(250)
     const gen2Text = encodeBase64Url(gen2)
     let liveRootReads = 0
@@ -464,19 +464,36 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
     const policy = makeStaleHintPolicy([
       { kind: 'file', entry: target, ancestry: [tree.rootIdText, staleSub.idText] },
     ])
+    await expect(
+      inspectSelectionShape(tree.descriptor, driftingCatalog, policy, new AbortController().signal),
+    ).rejects.toBeInstanceOf(CatalogClientError)
+    // Fails immediately on the first mismatched page with no retry loop.
+    expect(liveRootReads).toBe(1)
+  })
+
+  it('preserves zero-RTT cached probing when cached pages satisfy all selected targets', async () => {
+    const tree = makeBrowseTree([
+      [{ kind: 'file', seed: 901, name: 'cold.bin', size: 10n }],
+      [{ kind: 'file', seed: 902, name: 'hot.bin', size: 512n }],
+    ])
+    const target = tree.entry(902)
+    tree.seedCache(tree.rootIdText, [1])
+
+    const policy = new SelectionPolicy(false)
+    policy.set(target, [tree.rootIdText], true)
+
     const shape = await inspectSelectionShape(
       tree.descriptor,
-      driftingCatalog,
-      policy,
+      tree.catalog,
+      policy.snapshot(),
       new AbortController().signal,
     )
     expect(shape).toEqual({
       kind: 'single-file',
       file: target,
-      sourcePath: ['actual-sub', 'target.bin'],
-      exactBytes: 64n,
+      sourcePath: ['hot.bin'],
+      exactBytes: 512n,
     })
-    // Pass 1 saw gen1 cached page 0 -> deferred -> resumed on gen2 page 1 -> retried live on gen2 (pages 0 and 1).
-    expect(liveRootReads).toBe(3)
+    expect(tree.fetchedPages).toEqual([])
   })
 })

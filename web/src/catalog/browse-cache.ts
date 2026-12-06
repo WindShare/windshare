@@ -1,4 +1,7 @@
-import type { DirectoryPageChainValidator } from './page-validator'
+import {
+  CatalogPageValidationError,
+  type DirectoryPageChainValidator,
+} from './page-validator'
 import {
   CATALOG_PAGE_ENTRIES,
   MAX_CATALOG_PAYLOAD_BYTES,
@@ -34,21 +37,6 @@ export interface CatalogBrowseCacheLimits {
   readonly maxCursors?: number
 }
 
-export interface ParkedBrowseCursor {
-  readonly validator: DirectoryPageChainValidator
-  readonly originSeq: number
-}
-
-export interface CatalogBrowseGenerationState {
-  readonly generationText: string
-  readonly originSeq: number
-}
-
-interface StoredBrowseCursor {
-  readonly validator: DirectoryPageChainValidator
-  originSeq: number
-}
-
 interface CachedBrowsePage {
   readonly key: string
   readonly dir: BrowseDirectoryEntry
@@ -59,11 +47,9 @@ interface CachedBrowsePage {
 interface BrowseDirectoryEntry {
   readonly directoryIdText: string
   generationText: string
-  generationOriginSeq: number
   pageCount: number
   readonly pages: Map<number, CachedBrowsePage>
   bytes: number
-  activeBrowses: number
 }
 
 /**
@@ -85,10 +71,9 @@ export class CatalogBrowseCache {
   /** Insertion-ordered global page LRU: oldest entry sits at the Map head. */
   readonly #pageLru = new Map<string, CachedBrowsePage>()
   /** Insertion-ordered parked cursor LRU keyed by directoryIdText: oldest sits at the Map head. */
-  readonly #cursorLru = new Map<string, StoredBrowseCursor>()
+  readonly #cursorLru = new Map<string, DirectoryPageChainValidator>()
   #cachedDirs = 0
   #cachedBytes = 0
-  #originSeq = 0
 
   constructor(limits: CatalogBrowseCacheLimits = {}) {
     this.#maxBytes = requirePositiveLimit(limits.maxBytes ?? DEFAULT_BROWSE_CACHE_MAX_BYTES, 'maxBytes')
@@ -117,74 +102,6 @@ export class CatalogBrowseCache {
     if (cached === undefined) return undefined
     this.#touchPage(cached)
     return cached.page
-  }
-
-  /**
-   * Reads a cached page together with its directory's monotonic generation
-   * observation sequence so cached-prefix replay inherits the original
-   * generation freshness instead of outranking a newer live page-0 open.
-   */
-  getPageWithOrigin(
-    directoryIdText: string,
-    pageIndex: number,
-  ): { readonly page: CatalogPage; readonly originSeq: number } | undefined {
-    const dir = this.#dirs.get(directoryIdText)
-    const cached = dir?.pages.get(pageIndex)
-    if (dir === undefined || cached === undefined) return undefined
-    this.#touchPage(cached)
-    return { page: cached.page, originSeq: dir.generationOriginSeq }
-  }
-
-  /** Read-only page lookup with generation originSeq without perturbing LRU recency. */
-  peekPageWithOrigin(
-    directoryIdText: string,
-    pageIndex: number,
-  ): { readonly page: CatalogPage; readonly originSeq: number } | undefined {
-    const dir = this.#dirs.get(directoryIdText)
-    const cached = dir?.pages.get(pageIndex)
-    if (dir === undefined || cached === undefined) return undefined
-    return { page: cached.page, originSeq: dir.generationOriginSeq }
-  }
-
-  /** Allocates the next monotonic local sequence for a fresh remote page-0 open. */
-  nextOriginSeq(): number {
-    this.#originSeq += 1
-    return this.#originSeq
-  }
-
-  /**
-   * Pins a directory's generation freshness metadata while a browse or scan
-   * operation is active so LRU eviction of pages and cursors cannot drop the
-   * monotonic `generationOriginSeq` barrier before a slower older flight settles.
-   */
-  retainDirectory(directoryIdText: string): () => void {
-    const dir = this.#ensureDir(directoryIdText)
-    dir.activeBrowses += 1
-    let released = false
-    return () => {
-      if (released) return
-      released = true
-      if (this.#dirs.get(directoryIdText) !== dir) return
-      dir.activeBrowses = Math.max(0, dir.activeBrowses - 1)
-      this.#pruneDir(dir)
-    }
-  }
-
-  generationState(directoryIdText: string): CatalogBrowseGenerationState | undefined {
-    const dir = this.#dirs.get(directoryIdText)
-    if (dir === undefined || dir.generationText === '') return undefined
-    return { generationText: dir.generationText, originSeq: dir.generationOriginSeq }
-  }
-
-  /**
-   * Returns true when a newer remote observation has already switched this
-   * directory to a different generation than `(generationText, originSeq)`.
-   */
-  isStaleGeneration(directoryIdText: string, generationText: string, originSeq: number): boolean {
-    const dir = this.#dirs.get(directoryIdText)
-    if (dir === undefined || dir.generationText === '') return false
-    if (generationText !== '' && dir.generationText === generationText) return false
-    return originSeq < dir.generationOriginSeq
   }
 
   /** Refreshes LRU recency for an already-cached page without modifying storage. */
@@ -226,53 +143,40 @@ export class CatalogBrowseCache {
   }
 
   /**
-   * Returns an isolated clone of a parked forward cursor and its origin sequence
-   * only when it can advance directly to targetPage without rewinding
-   * (`nextPageIndex <= targetPage`).
+   * Returns an isolated clone of a parked forward cursor only when it can
+   * advance directly to targetPage without rewinding (`nextPageIndex <= targetPage`).
    */
-  getCursorFor(directoryIdText: string, targetPage: number): ParkedBrowseCursor | undefined {
+  getCursorFor(directoryIdText: string, targetPage: number): DirectoryPageChainValidator | undefined {
     const parked = this.#cursorLru.get(directoryIdText)
-    if (parked === undefined || parked.validator.nextPageIndex > targetPage) return undefined
+    if (parked === undefined || parked.nextPageIndex > targetPage) return undefined
     this.#touchCursor(directoryIdText, parked)
-    return { validator: parked.validator.clone(), originSeq: parked.originSeq }
+    return parked.clone()
   }
 
   /**
    * Records one verified page and updates the parked cursor frontier.
-   * Ignores late cross-generation responses whose `originSeq` predates the
-   * directory's active generation so concurrent old flights cannot clobber a
-   * fresher generation cache. Terminal pages drop the parked cursor immediately
-   * so idle cursor slots stay free.
+   * Terminal pages drop the parked cursor immediately so idle cursor slots stay free.
    */
-  recordPage(
-    page: CatalogPage,
-    validator: DirectoryPageChainValidator,
-    originSeq: number,
-  ): boolean {
-    const dir = this.#prepareDirForPage(page, originSeq)
-    if (dir === undefined) return false
+  recordPage(page: CatalogPage, validator: DirectoryPageChainValidator): void {
+    const dir = this.#prepareDirForPage(page)
     this.#storePage(dir, page)
     this.#updateCursor(dir, validator)
     this.#pruneDir(dir)
-    return true
   }
 
   /**
    * Retains one verified page in the browse LRU without disturbing parked
-   * forward cursors (unless a fresher `originSeq` switches generation). An
-   * already-cached same-generation page refreshes recency in O(1) without eviction.
+   * forward cursors. An already-cached page refreshes recency in O(1) without eviction.
    */
-  retainPage(page: CatalogPage, originSeq: number): boolean {
-    const dir = this.#prepareDirForPage(page, originSeq)
-    if (dir === undefined) return false
+  retainPage(page: CatalogPage): void {
+    const dir = this.#prepareDirForPage(page)
     const existing = dir.pages.get(page.pageIndex)
-    if (existing !== undefined && existing.page.generationText === page.generationText) {
+    if (existing !== undefined) {
       this.#touchPage(existing)
-      return true
+      return
     }
     this.#storePage(dir, page)
     this.#pruneDir(dir)
-    return true
   }
 
   /**
@@ -314,35 +218,27 @@ export class CatalogBrowseCache {
       dir = {
         directoryIdText,
         generationText: '',
-        generationOriginSeq: 0,
         pageCount: 0,
         pages: new Map(),
         bytes: 0,
-        activeBrowses: 0,
       }
       this.#dirs.set(directoryIdText, dir)
     }
     return dir
   }
 
-  #prepareDirForPage(page: CatalogPage, originSeq: number): BrowseDirectoryEntry | undefined {
-    requirePositiveLimit(originSeq, 'originSeq')
+  #prepareDirForPage(page: CatalogPage): BrowseDirectoryEntry {
     const existing = this.#dirs.get(page.directoryIdText)
-    const genChanged =
+    if (
       existing !== undefined &&
       existing.generationText !== '' &&
       existing.generationText !== page.generationText
-    if (genChanged && originSeq < existing.generationOriginSeq) {
-      return undefined
+    ) {
+      throw new CatalogPageValidationError(
+        'Catalog directory switched generation within the same share instance',
+      )
     }
     const dir = existing ?? this.#ensureDir(page.directoryIdText)
-    if (genChanged) {
-      this.#clearDirPages(dir)
-      this.#clearDirCursor(dir.directoryIdText)
-      dir.generationOriginSeq = originSeq
-    } else if (originSeq > dir.generationOriginSeq) {
-      dir.generationOriginSeq = originSeq
-    }
     dir.generationText = page.generationText
     dir.pageCount = page.pageCount
     return dir
@@ -398,13 +294,10 @@ export class CatalogBrowseCache {
     // frontier so sequential steps never trigger O(N^2) rewinds from page 0.
     if (
       existing !== undefined &&
-      existing.validator.generationText === validator.generationText &&
-      existing.validator.nextPageIndex > validator.nextPageIndex &&
+      existing.generationText === validator.generationText &&
+      existing.nextPageIndex > validator.nextPageIndex &&
       this.#hasContiguousPrefix(dir, validator.nextPageIndex)
     ) {
-      if (dir.generationOriginSeq > existing.originSeq) {
-        existing.originSeq = dir.generationOriginSeq
-      }
       return
     }
     if (existing === undefined) {
@@ -418,10 +311,7 @@ export class CatalogBrowseCache {
         }
       }
     }
-    this.#touchCursor(dir.directoryIdText, {
-      validator: validator.clone(),
-      originSeq: dir.generationOriginSeq,
-    })
+    this.#touchCursor(dir.directoryIdText, validator.clone())
   }
 
   #hasContiguousPrefix(dir: BrowseDirectoryEntry, pageCount: number): boolean {
@@ -438,7 +328,7 @@ export class CatalogBrowseCache {
     this.#pageLru.set(entry.key, entry)
   }
 
-  #touchCursor(directoryIdText: string, cursor: StoredBrowseCursor): void {
+  #touchCursor(directoryIdText: string, cursor: DirectoryPageChainValidator): void {
     this.#cursorLru.delete(directoryIdText)
     this.#cursorLru.set(directoryIdText, cursor)
   }
@@ -472,7 +362,7 @@ export class CatalogBrowseCache {
   }
 
   #pruneDir(dir: BrowseDirectoryEntry): void {
-    if (dir.activeBrowses === 0 && dir.pages.size === 0 && !this.#cursorLru.has(dir.directoryIdText)) {
+    if (dir.pages.size === 0 && !this.#cursorLru.has(dir.directoryIdText)) {
       this.#dirs.delete(dir.directoryIdText)
     }
   }

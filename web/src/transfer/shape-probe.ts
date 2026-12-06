@@ -40,10 +40,6 @@ const SHAPE_FALLBACK_DIRECTORY_LIMIT = 4
 // Bound guided ancestor verification to the maximum legal catalog depth plus root
 // so deep explicitly selected targets still resolve without allowing unbounded walks.
 const SHAPE_GUIDED_DIRECTORY_LIMIT = CATALOG_PATH_DEPTH + 1
-// Retry a shape probe at most once when a directory switches generation mid-scan
-// (e.g., cached browse pages superseded by a fresher generation), preventing
-// cross-generation splicing without looping indefinitely on oscillating senders.
-const SHAPE_GENERATION_CHANGE_RETRIES = 1
 
 type ShapeProbeCatalog =
   Pick<CatalogClient, 'browsePage'> &
@@ -58,13 +54,6 @@ interface DirectoryScanProgress {
 interface ProbeFrame extends TraversableFrame {
   readonly firstPage?: CatalogPage
   readonly resume?: DirectoryScanProgress
-}
-
-class ProbeGenerationChangedError extends Error {
-  constructor() {
-    super('Catalog directory generation changed while probing selection shape')
-    this.name = 'ProbeGenerationChangedError'
-  }
 }
 
 interface ProbeState {
@@ -88,7 +77,6 @@ interface ProbeContext {
   readonly catalog: ShapeProbeCatalog
   readonly selection: FrozenSelectionPolicy
   readonly tracker: SelectionDiscoveryTracker
-  readonly useCachedPages: boolean
   readonly visited: Set<string>
   readonly queues: DiscoveryQueues<ProbeFrame>
   readonly state: ProbeState
@@ -108,37 +96,6 @@ export async function inspectSelectionShape(
 ): Promise<SelectionShape> {
   signal.throwIfAborted()
   const rootSelected = selection.directorySelected(descriptor.syntheticRootId, [])
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await inspectSelectionShapeAttempt(
-        descriptor,
-        catalog,
-        selection,
-        rootSelected,
-        attempt === 0,
-        signal,
-      )
-    } catch (error) {
-      if (!(error instanceof ProbeGenerationChangedError)) throw error
-      if (attempt >= SHAPE_GENERATION_CHANGE_RETRIES) {
-        throw new CatalogClientError(
-          'Catalog directory generation did not stabilize while probing selection shape',
-          { cause: error },
-        )
-      }
-    }
-  }
-}
-
-async function inspectSelectionShapeAttempt(
-  descriptor: ShareDescriptor,
-  catalog: ShapeProbeCatalog,
-  selection: FrozenSelectionPolicy,
-  rootSelected: boolean,
-  useCachedPages: boolean,
-  signal: AbortSignal,
-): Promise<SelectionShape> {
-  signal.throwIfAborted()
   const tracker = new SelectionDiscoveryTracker(selection, descriptor.syntheticRootId)
   if (!rootSelected && !tracker.hasRemainingTargets) {
     return Object.freeze({ kind: 'empty' })
@@ -147,12 +104,12 @@ async function inspectSelectionShapeAttempt(
   // When the root itself is unselected, let probeSelectionSubtree check verified
   // cached pages first so selecting items on a later page of a wide root never
   // re-fetches an evicted page 0 or thrashes the browse LRU.
-  const cachedRootPages = useCachedPages && !rootSelected
+  const cachedRootPages = !rootSelected
     ? catalog.peekCachedPages?.(descriptor.syntheticRoot)
     : undefined
   if (cachedRootPages !== undefined && cachedRootPages.length > 0) {
     const cachedPage0 = cachedRootPages.find(page => page.pageIndex === 0)
-    return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, cachedPage0, useCachedPages, signal)
+    return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, cachedPage0, signal)
   }
 
   const rootFirstPage = await catalog.browsePage(descriptor.syntheticRoot, 0, { signal })
@@ -175,7 +132,7 @@ async function inspectSelectionShapeAttempt(
     }
   }
 
-  return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, rootFirstPage, useCachedPages, signal)
+  return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, rootFirstPage, signal)
 }
 
 async function probeSelectionSubtree(
@@ -185,14 +142,12 @@ async function probeSelectionSubtree(
   tracker: SelectionDiscoveryTracker,
   rootSelected: boolean,
   rootFirstPage: CatalogPage | undefined,
-  useCachedPages: boolean,
   signal: AbortSignal,
 ): Promise<SelectionShape> {
   const ctx: ProbeContext = {
     catalog,
     selection,
     tracker,
-    useCachedPages,
     visited: new Set<string>([descriptor.syntheticRootId]),
     queues: new DiscoveryQueues<ProbeFrame>(),
     state: {
@@ -281,7 +236,7 @@ function recordProbeDirectoryError(
   afterFirstPage: boolean,
   error: unknown,
 ): void {
-  if (ctx.signal.aborted || isRelayAccessDenied(error)) throw error
+  if (ctx.signal.aborted || isRelayAccessDenied(error) || error instanceof CatalogClientError) throw error
   // Tolerate per-directory failures while probing so one unreadable subtree
   // cannot block healthy selected siblings; TransferJob reports the failure.
   ctx.state.firstDirectoryError ??= error
@@ -299,7 +254,7 @@ function recordProbeDirectoryError(
 async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: boolean): Promise<void> {
   const queuedGuidedChildren = new Set<string>()
   const initialScan = dir.resume ?? (
-    ctx.useCachedPages && !dir.selected && ctx.tracker.hasRemainingTargets
+    !dir.selected && ctx.tracker.hasRemainingTargets
       ? probeCachedDirectoryPages(ctx, dir, guided, queuedGuidedChildren)
       : undefined
   )
@@ -328,7 +283,7 @@ async function scanUncachedDirectoryPages(
   queuedGuidedChildren: Set<string>,
 ): Promise<void> {
   let activeGeneration = initialGeneration
-  let generationChanged = false
+  let generationMismatch = false
   let pagesSeen = 0
   try {
     await ctx.catalog.scanDirectory!(
@@ -336,10 +291,8 @@ async function scanUncachedDirectoryPages(
       page => {
         pagesSeen += 1
         if (activeGeneration !== undefined && page.generationText !== activeGeneration) {
-          generationChanged = true
-          // Retain the fresher page 0 so the generation-change retry reuses it
-          // in 0 RTT and clears stale cached pages from the superseded generation.
-          return page.pageIndex === 0 ? 'retain-and-stop' : 'stop'
+          generationMismatch = true
+          return 'stop'
         }
         activeGeneration = page.generationText
         if (scannedPages.has(page.pageIndex)) return 'continue'
@@ -359,7 +312,6 @@ async function scanUncachedDirectoryPages(
       },
       {
         signal: ctx.signal,
-        useCachedPages: ctx.useCachedPages,
         ...(dir.firstPage === undefined ? {} : { firstPage: dir.firstPage }),
       },
     )
@@ -367,8 +319,8 @@ async function scanUncachedDirectoryPages(
     recordProbeDirectoryError(ctx, dir, pagesSeen > 0, error)
     return
   }
-  if (generationChanged) {
-    throw new ProbeGenerationChangedError()
+  if (generationMismatch) {
+    throw new CatalogClientError('Catalog directory switched generation within the same share instance')
   }
 }
 
@@ -454,7 +406,7 @@ function requireConsistentProbeGeneration(
   page: CatalogPage,
 ): string {
   if (activeGeneration !== undefined && page.generationText !== activeGeneration) {
-    throw new ProbeGenerationChangedError()
+    throw new CatalogClientError('Catalog directory switched generation within the same share instance')
   }
   return page.generationText
 }
