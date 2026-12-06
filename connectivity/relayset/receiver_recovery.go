@@ -141,7 +141,7 @@ func (recovery *ReceiverRecovery) joinWindow() time.Duration {
 // caller cancellation. The unchanged continuation owns the transfer and output.
 func (recovery *ReceiverRecovery) Replace(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
 	// Replacement sessions belong to an already-bootstrapped receiver; omit root
-	// preload so reconnects stay minimal and do not bias handshake RTT sampling.
+	// preload to avoid resending the synthetic root and keep reconnects minimal.
 	config.Receiver.RootPreloadPolicy = receiversession.RootPreloadOmit
 	return recovery.open(ctx, config, recovery.options.WaitTimeout, ErrReceiverWaitExpired, false)
 }

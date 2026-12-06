@@ -64,8 +64,8 @@ type PeerSemantics interface {
 // RootPreloadPolicy controls whether a receiver handshake requests the sender's
 // single-page synthetic-root catalog preload in ClientHello. The zero value
 // requests preload so initial joins get the zero-RPC root fast path by default;
-// reconnect replacements explicitly select RootPreloadOmit so reconnects stay
-// minimal and do not bias handshake RTT sampling.
+// reconnect replacements explicitly select RootPreloadOmit because they already
+// hold root catalog state and want minimal reconnect handshakes.
 type RootPreloadPolicy uint8
 
 const (
@@ -223,6 +223,10 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 		Continuations:   factory.peerSemantics,
 		OperationLimits: factory.operationLimits, RouterLimits: factory.routerLimits, Now: factory.now,
 		ProtocolObservations: factory.protocolObservations,
+		// Keep the measured handshake duration even when ServerHello carries a
+		// bounded root preload: it remains real upper-bound latency evidence for
+		// this relay path, whereas falling back to requestlane.InitialResponse
+		// would penalize fast initial relays and underestimate slower ones.
 		InitialRequestTiming: requestlane.New(handshake.responseTime),
 	})
 	if err != nil {
