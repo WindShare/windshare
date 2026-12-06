@@ -65,19 +65,23 @@ func TestSealServerHelloWithRootPreloadRoundTripAndAdversarialEdges(t *testing.T
 		t.Fatal("sender and receiver derived different session keys with root preload")
 	}
 
-	// Tampering with ciphertext must fail closed and destroy derived traffic keys.
+	// Tampering with ciphertext must fail closed and destroy derived traffic keys
+	// while still exposing the authenticated session identity on the parsed header.
 	tampered := server.Encoded()
 	tampered[len(tampered)-1] ^= 0x01
 	parsedTampered, err := ParseServerHello(tampered, client, verifier)
 	if err != nil {
 		t.Fatalf("parse tampered ciphertext frame: %v", err)
 	}
+	if !parsedTampered.ProtocolSessionID().Equal(senderKeys.ProtocolSessionID()) {
+		t.Fatal("parsed tampered ServerHello session identity differs from sender")
+	}
 	badKeys, badPreload, err := DeriveReceiverSession(receiverPrivate, authKey, client, parsedTampered)
 	if !errors.Is(err, ErrServerHelloPreloadAuth) || badPreload.Present() {
 		t.Fatalf("tampered preload = (%v, %v), want ErrServerHelloPreloadAuth", badPreload.Present(), err)
 	}
-	if !badKeys.ReceiverToSender().Equal(TrafficKey{}) || !badKeys.SenderToReceiver().Equal(TrafficKey{}) {
-		t.Fatal("failed preload auth returned live traffic keys")
+	if !badKeys.ProtocolSessionID().IsZero() || !badKeys.ReceiverToSender().Equal(TrafficKey{}) || !badKeys.SenderToReceiver().Equal(TrafficKey{}) {
+		t.Fatal("failed preload auth returned non-zero SessionKeys")
 	}
 
 	// Unsolicited preload must be rejected both at sender sealing time and receiver parsing time.
@@ -95,8 +99,17 @@ func TestSealServerHelloWithRootPreloadRoundTripAndAdversarialEdges(t *testing.T
 		t.Fatalf("build unsolicited header: %v", err)
 	}
 	unsolicitedFrame := append(unsolicitedHeader.SignedHeader(), make([]byte, unsolicitedLen)...)
-	if _, err := ParseServerHello(unsolicitedFrame, noPreloadClient, verifier); !errors.Is(err, ErrServerHelloMalformed) {
+	if _, err := ParseServerHello(unsolicitedFrame, noPreloadClient, verifier); !errors.Is(err, ErrServerHelloMalformed) || !errors.Is(err, ErrServerHelloUnsolicitedPreload) {
 		t.Fatalf("ParseServerHello accepted unsolicited preload: %v", err)
+	}
+	// Truncated unsolicited preload must classify as invalid framing length before
+	// opt-in policy, and a ServerHello bound to another ClientHello must not report
+	// preload rejection errors.
+	if _, err := ParseServerHello(unsolicitedHeader.SignedHeader(), noPreloadClient, verifier); !errors.Is(err, ErrServerHelloPreloadLength) || errors.Is(err, ErrServerHelloUnsolicitedPreload) {
+		t.Fatalf("truncated unsolicited preload = %v, want ErrServerHelloPreloadLength", err)
+	}
+	if _, err := ParseServerHello(server.Encoded(), noPreloadClient, verifier); !errors.Is(err, ErrServerHelloMalformed) || errors.Is(err, ErrServerHelloUnsolicitedPreload) || errors.Is(err, ErrServerHelloPreloadLength) {
+		t.Fatalf("mismatched ClientHello with preload = %v, want plain ErrServerHelloMalformed", err)
 	}
 
 	// Stripping ciphertext or appending trailing bytes must fail framing validation.

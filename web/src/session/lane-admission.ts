@@ -17,6 +17,7 @@ import {
   createReceiverHandshake,
   TranscriptError,
   type AcceptedServerHello,
+  type AuthenticatedHandshakeIdentity,
   type ReceiverHandshake,
   type ReceiverHandshakeOptions,
   type SessionKeys,
@@ -231,10 +232,10 @@ function transcriptPreloadFailureReason(code: TranscriptErrorCode): HandshakeRoo
   }
 }
 
-function sessionCorrelation(keys: SessionKeys) {
+function sessionCorrelation(identity: AuthenticatedHandshakeIdentity) {
   return Object.freeze({
-    protocolSessionId: createProtocolSessionIdentity(keys.protocolSessionId),
-    lane: Object.freeze({ id: keys.initialLaneId, epoch: keys.initialLaneEpoch }),
+    protocolSessionId: createProtocolSessionIdentity(identity.protocolSessionId),
+    lane: Object.freeze({ id: identity.initialLaneId, epoch: identity.initialLaneEpoch }),
   })
 }
 
@@ -251,6 +252,7 @@ async function acceptServerHelloWithTrace(
     if (error instanceof TranscriptError && error.code !== undefined) {
       const failureReason = transcriptPreloadFailureReason(error.code)
       const ciphertextBytes = error.ciphertextBytes
+      const sessionIdentity = error.sessionIdentity
       emitHandshakeRootPreload(protocolTrace, () => ({
         eventName: 'handshake_root_preload',
         requested,
@@ -258,7 +260,7 @@ async function acceptServerHelloWithTrace(
         failureReason,
         ...(ciphertextBytes === undefined ? {} : { ciphertextBytes }),
         handshakeRttMilliseconds,
-        correlation: Object.freeze({}),
+        correlation: sessionIdentity === undefined ? Object.freeze({}) : sessionCorrelation(sessionIdentity),
       }))
     }
     throw error

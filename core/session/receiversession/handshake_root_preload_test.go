@@ -748,7 +748,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 		cases := []struct {
 			name            string
 			preloadPolicy   RootPreloadPolicy
-			buildFrame      func(t *testing.T, clientBytes []byte) []byte
+			buildFrame      func(t *testing.T, clientBytes []byte) ([]byte, protocolsession.ProtocolSessionID)
 			wantReason      sessionobs.HandshakeRootPreloadFailureReason
 			wantSessionCorr bool
 			wantCipherBytes bool
@@ -756,7 +756,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 			{
 				name:          "unsolicited",
 				preloadPolicy: RootPreloadOmit,
-				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
+				buildFrame: func(t *testing.T, clientBytes []byte) ([]byte, protocolsession.ProtocolSessionID) {
 					sender := fixture.senderConfig
 					clientDigest := sha256.Sum256(clientBytes)
 					body := make([]byte, protocolsession.ServerHelloBodySize)
@@ -772,7 +772,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					digest := sha256.Sum256(body)
 					sig := ed25519.Sign(sender.SenderPrivateKey, append([]byte("windshare/v2 server-hello\x00"), digest[:]...))
 					frame := append(append(body, sig...), make([]byte, preloadLen)...)
-					return frame
+					return frame, protocolsession.ProtocolSessionID{}
 				},
 				wantReason:      sessionobs.HandshakeRootPreloadFailureUnsolicited,
 				wantSessionCorr: false,
@@ -781,7 +781,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 			{
 				name:          "invalid_length",
 				preloadPolicy: RootPreloadRequest,
-				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
+				buildFrame: func(t *testing.T, clientBytes []byte) ([]byte, protocolsession.ProtocolSessionID) {
 					sender := fixture.senderConfig
 					replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
 					clientHello, err := replay.AcceptClientHello(clientBytes, sender.ShareInstance, sender.SessionAuthKey)
@@ -798,7 +798,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					}
 					keys.Destroy()
 					// Strip ciphertext so declared length disagrees with wire frame length.
-					return serverHello.SignedHeader()
+					return serverHello.SignedHeader(), protocolsession.ProtocolSessionID{}
 				},
 				wantReason:      sessionobs.HandshakeRootPreloadFailureInvalidLength,
 				wantSessionCorr: false,
@@ -807,7 +807,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 			{
 				name:          "auth_failed",
 				preloadPolicy: RootPreloadRequest,
-				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
+				buildFrame: func(t *testing.T, clientBytes []byte) ([]byte, protocolsession.ProtocolSessionID) {
 					sender := fixture.senderConfig
 					replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
 					clientHello, err := replay.AcceptClientHello(clientBytes, sender.ShareInstance, sender.SessionAuthKey)
@@ -822,19 +822,20 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					sessionID := keys.ProtocolSessionID()
 					keys.Destroy()
 					frame := serverHello.Encoded()
 					frame[len(frame)-1] ^= 0xff
-					return frame
+					return frame, sessionID
 				},
 				wantReason:      sessionobs.HandshakeRootPreloadFailureAuth,
-				wantSessionCorr: false,
+				wantSessionCorr: true,
 				wantCipherBytes: true,
 			},
 			{
 				name:          "catalog_invalid",
 				preloadPolicy: RootPreloadRequest,
-				buildFrame: func(t *testing.T, clientBytes []byte) []byte {
+				buildFrame: func(t *testing.T, clientBytes []byte) ([]byte, protocolsession.ProtocolSessionID) {
 					sender := fixture.senderConfig
 					replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
 					clientHello, err := replay.AcceptClientHello(clientBytes, sender.ShareInstance, sender.SessionAuthKey)
@@ -853,8 +854,9 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					sessionID := keys.ProtocolSessionID()
 					keys.Destroy()
-					return serverHello.Encoded()
+					return serverHello.Encoded(), sessionID
 				},
 				wantReason:      sessionobs.HandshakeRootPreloadFailureCatalog,
 				wantSessionCorr: true,
@@ -868,11 +870,15 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 				defer serverCh.Close()
 				defer clientCh.Close()
 
-				served := make(chan error, 1)
+				type servedResult struct {
+					sessionID protocolsession.ProtocolSessionID
+					err       error
+				}
+				served := make(chan servedResult, 1)
 				go func() {
 					encoded := <-serverCh.Recv()
-					frame := tc.buildFrame(t, encoded)
-					served <- serverCh.Send(t.Context(), framechannel.Frame(frame))
+					frame, sessionID := tc.buildFrame(t, encoded)
+					served <- servedResult{sessionID: sessionID, err: serverCh.Send(t.Context(), framechannel.Frame(frame))}
 				}()
 
 				prod, cons, err := observationstream.New[sessionobs.ProtocolObservation](16)
@@ -889,8 +895,9 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 				if _, err := receiverFactory.Connect(t.Context(), clientCh, transferlanes.RouteRelay); err == nil {
 					t.Fatal("Connect unexpectedly succeeded")
 				}
-				if serveErr := <-served; serveErr != nil {
-					t.Fatal(serveErr)
+				result := <-served
+				if result.err != nil {
+					t.Fatal(result.err)
 				}
 
 				events := drainHandshakePreloadObservations(prod, cons)
@@ -907,6 +914,14 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 				rec := event.DiagnosticRecord()
 				if rec.Correlation().Present() != tc.wantSessionCorr {
 					t.Fatalf("correlation present = %v, want %v (%+v)", rec.Correlation().Present(), tc.wantSessionCorr, rec.Correlation())
+				}
+				if tc.wantSessionCorr {
+					if !event.ProtocolSession.Equal(result.sessionID) {
+						t.Fatalf("protocol_session_id = %x, want sender %x", event.ProtocolSession, result.sessionID)
+					}
+					if event.Lane != (session.LaneIdentity{ID: 1, Epoch: 0}) {
+						t.Fatalf("lane = %+v, want {ID:1 Epoch:0}", event.Lane)
+					}
 				}
 			})
 		}

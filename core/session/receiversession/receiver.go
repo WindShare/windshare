@@ -409,19 +409,19 @@ func (factory *Factory) completeReceiverHandshake(
 		factory.observeHandshakeRootPreloadParseFailure(responseTime, err)
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
+	lane := session.LaneIdentity{ID: server.InitialLaneID(), Epoch: server.InitialLaneEpoch()}
 	ciphertextBytes := server.RootPreloadCiphertextLen()
 	keys, rootCatalogPreload, err := protocolsession.DeriveReceiverSession(receiverPrivate, factory.authKey, client, server)
 	if err != nil {
 		if errors.Is(err, protocolsession.ErrServerHelloPreloadAuth) {
 			factory.observeHandshakeRootPreloadFailure(
-				protocolsession.ProtocolSessionID{}, session.LaneIdentity{},
+				server.ProtocolSessionID(), lane,
 				sessionobs.HandshakeRootPreloadFailureAuth, ciphertextBytes, responseTime,
 			)
 		}
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
 	defer rootCatalogPreload.Destroy()
-	lane := session.LaneIdentity{ID: server.InitialLaneID(), Epoch: server.InitialLaneEpoch()}
 	preloadedRoot, err := factory.admitPreloadedRoot(ctx, rootCatalogPreload)
 	if err != nil {
 		reason := sessionobs.HandshakeRootPreloadFailureCatalog

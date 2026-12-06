@@ -16,6 +16,7 @@ import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
 import { openShareDescriptor, type ShareDescriptor } from '../../src/catalog/records'
 import { decodePreloadedRootPage } from '../../src/catalog/root-preload'
 import type { FrameChannel } from '../../src/contracts/channel'
+import { encodeBase64Url } from '../../src/crypto/bytes'
 import { CborError } from '../../src/protocol/cbor'
 import type { ProtocolTraceEvent, ProtocolTraceSource } from '../../src/session/diagnostics'
 import { ReceiverSessionRuntime } from '../../src/session/runtime'
@@ -298,7 +299,8 @@ describe('handshake synthetic-root preload', () => {
     const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
     const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
 
-    // Tampered ciphertext fails closed with TranscriptError.
+    // Tampered ciphertext fails closed with TranscriptError carrying the
+    // authenticated handshake identity for sender/receiver trace correlation.
     {
       const hs = await createReceiverHandshake({ descriptor, readSecret, requestRootPreload: true })
       const frame = sealServerHelloFrame(
@@ -308,7 +310,73 @@ describe('handshake synthetic-root preload', () => {
         rootPreloadCbor,
         { tamperCiphertext: true },
       )
-      await expect(hs.acceptServerHello(frame)).rejects.toThrow(TranscriptError)
+      const expectedTranscriptHash = createHash('sha256')
+        .update(Buffer.concat([hs.clientHello, frame.subarray(0, SERVER_HELLO_HEADER_BYTES)]))
+        .digest()
+      const expectedSessionId = Uint8Array.from(
+        createHash('sha256')
+          .update(Buffer.concat([Buffer.from('windshare/v2 protocol-session\0'), expectedTranscriptHash]))
+          .digest()
+          .subarray(0, 16),
+      )
+      let caught: unknown
+      try {
+        await hs.acceptServerHello(frame)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(TranscriptError)
+      const transcriptError = caught as TranscriptError
+      expect(transcriptError.code).toBe('root_preload_auth_failed')
+      expect(transcriptError.ciphertextBytes).toBe(rootPreloadCbor.byteLength + 16)
+      expect(transcriptError.sessionIdentity).toEqual({
+        protocolSessionId: expectedSessionId,
+        initialLaneId: 1,
+        initialLaneEpoch: 0,
+      })
+    }
+
+    // Mismatched ClientHello binding must fail before preload checks so stale or
+    // wrong-session frames are never misclassified as unsolicited/invalid preload.
+    {
+      const other = await createReceiverHandshake({ descriptor, readSecret, requestRootPreload: true })
+      const hs = await createReceiverHandshake({ descriptor, readSecret, requestRootPreload: false })
+      const wrongSessionFrame = sealServerHelloFrame(
+        other.clientHello,
+        descriptor.shareInstance,
+        sessionAuthKey,
+        rootPreloadCbor,
+      )
+      other.discard()
+      let caught: unknown
+      try {
+        await hs.acceptServerHello(wrongSessionFrame)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(TranscriptError)
+      expect((caught as TranscriptError).message).toMatch(/another ClientHello/i)
+      expect((caught as TranscriptError).code).toBeUndefined()
+    }
+
+    // Truncated unsolicited preload must report invalid_root_preload_length
+    // before unsolicited_root_preload to match Go's framing-before-policy order.
+    {
+      const hs = await createReceiverHandshake({ descriptor, readSecret, requestRootPreload: false })
+      const truncatedUnsolicited = sealServerHelloFrame(
+        hs.clientHello,
+        descriptor.shareInstance,
+        sessionAuthKey,
+        rootPreloadCbor,
+      ).subarray(0, SERVER_HELLO_HEADER_BYTES)
+      let caught: unknown
+      try {
+        await hs.acceptServerHello(truncatedUnsolicited)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(TranscriptError)
+      expect((caught as TranscriptError).code).toBe('invalid_root_preload_length')
     }
 
     // Legacy v3 173-byte frame reports unsupported wire version.
@@ -555,7 +623,18 @@ describe('handshake root preload protocol trace', () => {
       expect(typeof projected.correlation?.protocol_session_id).toBe('string')
     }
 
-    // Rejected: unsolicited, invalid_length, auth_failed (pre-session => no correlation), catalog_invalid (has correlation).
+    // Rejected: unsolicited & invalid_length (pre-signature => no correlation);
+    // auth_failed & catalog_invalid (post-signature => authenticated correlation).
+    const deriveExpectedSessionId = (clientHello: Uint8Array, frame: Uint8Array): string => {
+      const transcriptHash = createHash('sha256')
+        .update(Buffer.concat([clientHello, frame.subarray(0, SERVER_HELLO_HEADER_BYTES)]))
+        .digest()
+      const sessionId = createHash('sha256')
+        .update(Buffer.concat([Buffer.from('windshare/v2 protocol-session\0'), transcriptHash]))
+        .digest()
+        .subarray(0, 16)
+      return encodeBase64Url(Uint8Array.from(sessionId))
+    }
     const rejectedCases = [
       {
         name: 'unsolicited',
@@ -589,7 +668,7 @@ describe('handshake root preload protocol trace', () => {
           }),
         wantError: TranscriptError,
         wantReason: 'auth_failed',
-        wantSessionCorr: false,
+        wantSessionCorr: true,
         wantCiphertextBytes: String(wantCiphertextBytes),
       },
       {
@@ -606,7 +685,12 @@ describe('handshake root preload protocol trace', () => {
 
     for (const tc of rejectedCases) {
       const { events, source } = collectTrace()
-      const channel = new OneShotHandshakeChannel(tc.frame)
+      let expectedSessionId: string | undefined
+      const channel = new OneShotHandshakeChannel((clientHello) => {
+        const frame = tc.frame(clientHello)
+        if (tc.wantSessionCorr) expectedSessionId = deriveExpectedSessionId(clientHello, frame)
+        return frame
+      })
       await expect(
         ReceiverSessionRuntime.connect({
           descriptor,
@@ -627,6 +711,37 @@ describe('handshake root preload protocol trace', () => {
       })
       expect(projected.payload?.ciphertext_bytes).toBe(tc.wantCiphertextBytes)
       expect(projected.correlation !== undefined).toBe(tc.wantSessionCorr)
+      if (tc.wantSessionCorr) {
+        expect(projected.correlation).toEqual({
+          protocol_session_id: expectedSessionId,
+          lane_id: 1,
+          lane_epoch: 0,
+        })
+      }
+    }
+
+    // Wrong-ClientHello ServerHello carrying preload must not emit a preload rejection trace.
+    {
+      const { events, source } = collectTrace()
+      const other = await createReceiverHandshake({ descriptor, readSecret, requestRootPreload: true })
+      const wrongFrame = sealServerHelloFrame(
+        other.clientHello,
+        descriptor.shareInstance,
+        sessionAuthKey,
+        rootPreloadCbor,
+      )
+      other.discard()
+      const channel = new OneShotHandshakeChannel(() => wrongFrame)
+      await expect(
+        ReceiverSessionRuntime.connect({
+          descriptor,
+          readSecret,
+          initialChannel: channel,
+          requestRootPreload: false,
+          protocolTrace: source,
+        }),
+      ).rejects.toThrow(/another ClientHello/i)
+      expect(events.filter((e) => e.eventName === 'handshake_root_preload')).toHaveLength(0)
     }
 
     // Throwing observer stays strictly passive and never breaks handshake admission.

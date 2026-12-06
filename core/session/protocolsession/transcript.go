@@ -327,6 +327,8 @@ type ServerHello struct {
 	encoded               [ServerHelloHeaderSize]byte
 	rootPreloadCiphertext []byte
 	clientDigest          [sha256.Size]byte
+	transcriptHash        TranscriptHash
+	protocolSessionID     ProtocolSessionID
 	senderNonce           [HandshakeNonceBytes]byte
 	senderPublic          *ecdh.PublicKey
 	initialLaneID         uint32
@@ -367,6 +369,7 @@ func buildServerHello(
 	copy(hello.encoded[:ServerHelloBodySize], body)
 	copy(hello.encoded[ServerHelloBodySize:], signature)
 	hello.clientDigest = clientDigest
+	hello.transcriptHash, hello.protocolSessionID = deriveTranscriptIdentity(client.encoded, hello.encoded)
 	copy(hello.senderNonce[:], senderNonce)
 	hello.senderPublic = public
 	hello.initialLaneID = initialLaneID
@@ -404,14 +407,14 @@ func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Ver
 	laneOffset := publicOffset + X25519KeyBytes
 	preloadLenOffset := laneOffset + 8
 	rootPreloadLen := binary.BigEndian.Uint32(encoded[preloadLenOffset:ServerHelloBodySize])
-	if !validRootPreloadCiphertextLength(rootPreloadLen) {
-		return ServerHello{}, fmt.Errorf("%w: %w", ErrServerHelloMalformed, ErrServerHelloPreloadLength)
+	// Validate preload framing before request policy so malformed or truncated
+	// lengths classify identically across Go and Web before checking opt-in.
+	if !validRootPreloadCiphertextLength(rootPreloadLen) ||
+		uint64(len(encoded)) != uint64(ServerHelloHeaderSize)+uint64(rootPreloadLen) {
+		return ServerHello{}, fmt.Errorf("%w: %w: got %d bytes", ErrServerHelloMalformed, ErrServerHelloPreloadLength, len(encoded))
 	}
 	if rootPreloadLen > 0 && !client.RequestsRootPreload() {
 		return ServerHello{}, fmt.Errorf("%w: %w", ErrServerHelloMalformed, ErrServerHelloUnsolicitedPreload)
-	}
-	if uint64(len(encoded)) != uint64(ServerHelloHeaderSize)+uint64(rootPreloadLen) {
-		return ServerHello{}, fmt.Errorf("%w: %w: got %d bytes", ErrServerHelloMalformed, ErrServerHelloPreloadLength, len(encoded))
 	}
 
 	body := encoded[:ServerHelloBodySize]
@@ -437,6 +440,7 @@ func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Ver
 		hello.rootPreloadCiphertext = append([]byte(nil), encoded[ServerHelloHeaderSize:]...)
 	}
 	hello.clientDigest = clientDigest
+	hello.transcriptHash, hello.protocolSessionID = deriveTranscriptIdentity(client.encoded, hello.encoded)
 	copy(hello.senderNonce[:], encoded[nonceOffset:publicOffset])
 	hello.senderPublic = public
 	hello.initialLaneID = laneID
@@ -454,8 +458,12 @@ func (h ServerHello) SignedHeader() []byte             { return append([]byte(ni
 func (h ServerHello) Body() []byte                     { return append([]byte(nil), h.encoded[:ServerHelloBodySize]...) }
 func (h ServerHello) SenderNonce() []byte              { return append([]byte(nil), h.senderNonce[:]...) }
 func (h ServerHello) SenderPublicKey() *ecdh.PublicKey { return h.senderPublic }
-func (h ServerHello) InitialLaneID() uint32            { return h.initialLaneID }
-func (h ServerHello) InitialLaneEpoch() uint32         { return 0 }
+// ProtocolSessionID returns the authenticated session identity bound to the
+// verified ClientHello and signed ServerHello header, so callers can correlate
+// post-signature failures even when session key derivation fails closed.
+func (h ServerHello) ProtocolSessionID() ProtocolSessionID { return h.protocolSessionID }
+func (h ServerHello) InitialLaneID() uint32                { return h.initialLaneID }
+func (h ServerHello) InitialLaneEpoch() uint32             { return 0 }
 func (h ServerHello) HasRootPreload() bool             { return len(h.rootPreloadCiphertext) > 0 }
 func (h ServerHello) RootPreloadCiphertextLen() uint32 { return uint32(len(h.rootPreloadCiphertext)) }
 func (h ServerHello) RootPreloadCiphertext() []byte {
@@ -549,18 +557,10 @@ func deriveSessionWithSecret(
 	}
 	defer clear(shared)
 
-	transcriptInput := make([]byte, 0, ClientHelloSize+ServerHelloHeaderSize)
-	transcriptInput = append(transcriptInput, client.encoded[:]...)
-	transcriptInput = append(transcriptInput, server.encoded[:]...)
-	transcriptDigest := sha256.Sum256(transcriptInput)
-	transcriptHash := TranscriptHash(transcriptDigest)
+	transcriptHash := server.transcriptHash
+	sessionID := server.protocolSessionID
 
-	sessionPreimage := append([]byte(protocolSessionDomain), transcriptDigest[:]...)
-	sessionDigest := sha256.Sum256(sessionPreimage)
-	var sessionID ProtocolSessionID
-	copy(sessionID[:], sessionDigest[:IdentityBytes])
-
-	handshakeInfo := domainInfo(handshakeDomain, transcriptDigest[:])
+	handshakeInfo := domainInfo(handshakeDomain, transcriptHash[:])
 	handshakeSecret, err := hkdf.Key(sha256.New, shared, sessionAuthKey, string(handshakeInfo), SessionAuthKeyBytes)
 	if err != nil {
 		return SessionKeys{}, nil, fmt.Errorf("derive handshake secret: %w", err)
@@ -568,7 +568,7 @@ func deriveSessionWithSecret(
 	receiverToSender, err := deriveTrafficKey(
 		handshakeSecret,
 		receiverToSenderTrafficLabel,
-		transcriptDigest[:],
+		transcriptHash[:],
 		DirectionReceiverToSender,
 	)
 	if err != nil {
@@ -578,7 +578,7 @@ func deriveSessionWithSecret(
 	senderToReceiver, err := deriveTrafficKey(
 		handshakeSecret,
 		senderToReceiverTrafficLabel,
-		transcriptDigest[:],
+		transcriptHash[:],
 		DirectionSenderToReceiver,
 	)
 	if err != nil {
@@ -590,6 +590,24 @@ func deriveSessionWithSecret(
 		id: sessionID, transcriptHash: transcriptHash,
 		receiverToSender: receiverToSender, senderToReceiver: senderToReceiver,
 	}, handshakeSecret, nil
+}
+
+func deriveTranscriptIdentity(
+	clientEncoded [ClientHelloSize]byte,
+	serverEncoded [ServerHelloHeaderSize]byte,
+) (TranscriptHash, ProtocolSessionID) {
+	var transcriptInput [ClientHelloSize + ServerHelloHeaderSize]byte
+	copy(transcriptInput[:ClientHelloSize], clientEncoded[:])
+	copy(transcriptInput[ClientHelloSize:], serverEncoded[:])
+	transcriptHash := TranscriptHash(sha256.Sum256(transcriptInput[:]))
+
+	var sessionPreimage [len(protocolSessionDomain) + sha256.Size]byte
+	copy(sessionPreimage[:], protocolSessionDomain)
+	copy(sessionPreimage[len(protocolSessionDomain):], transcriptHash[:])
+	sessionDigest := sha256.Sum256(sessionPreimage[:])
+	var sessionID ProtocolSessionID
+	copy(sessionID[:], sessionDigest[:IdentityBytes])
+	return transcriptHash, sessionID
 }
 
 func deriveTrafficKey(secret []byte, label string, context []byte, direction Direction) (TrafficKey, error) {

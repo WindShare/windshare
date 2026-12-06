@@ -49,13 +49,16 @@ export interface ReceiverHandshake {
   discard(): void
 }
 
-export interface SessionKeys {
+export interface AuthenticatedHandshakeIdentity {
   readonly protocolSessionId: Uint8Array<ArrayBuffer>
+  readonly initialLaneId: number
+  readonly initialLaneEpoch: 0
+}
+
+export interface SessionKeys extends AuthenticatedHandshakeIdentity {
   readonly transcriptHash: Uint8Array<ArrayBuffer>
   readonly receiverToSenderKey: Uint8Array<ArrayBuffer>
   readonly senderToReceiverKey: Uint8Array<ArrayBuffer>
-  readonly initialLaneId: number
-  readonly initialLaneEpoch: 0
 }
 
 export interface ReceiverHandshakeOptions {
@@ -74,17 +77,26 @@ export type TranscriptErrorCode =
 export interface TranscriptErrorOptions extends ErrorOptions {
   readonly code?: TranscriptErrorCode
   readonly ciphertextBytes?: number
+  readonly sessionIdentity?: AuthenticatedHandshakeIdentity
 }
 
 export class TranscriptError extends Error {
   readonly code?: TranscriptErrorCode
   readonly ciphertextBytes?: number
+  readonly sessionIdentity?: AuthenticatedHandshakeIdentity
 
   constructor(message: string, options?: TranscriptErrorOptions) {
     super(message, options)
     this.name = 'TranscriptError'
     if (options?.code !== undefined) this.code = options.code
     if (options?.ciphertextBytes !== undefined) this.ciphertextBytes = options.ciphertextBytes
+    if (options?.sessionIdentity !== undefined) {
+      this.sessionIdentity = Object.freeze({
+        protocolSessionId: options.sessionIdentity.protocolSessionId.slice(),
+        initialLaneId: options.sessionIdentity.initialLaneId,
+        initialLaneEpoch: options.sessionIdentity.initialLaneEpoch,
+      })
+    }
   }
 }
 
@@ -191,13 +203,15 @@ async function acceptServerHello(
     throw new TranscriptError('ServerHello has an invalid header or length')
   }
   const body = encoded.subarray(0, SERVER_HELLO_BODY_BYTES)
+  // Verify ClientHello binding before preload checks so stale or mismatched
+  // frames never emit misleading preload rejections, and check framing before
+  // opt-in policy to stay identical to Go ParseServerHello.
+  const clientDigest = await sha256(clientHello, runtime)
+  if (!equalBytes(body.subarray(5, 37), clientDigest)) {
+    throw new TranscriptError('ServerHello is bound to another ClientHello')
+  }
   const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
   const rootPreloadLength = view.getUint32(109, false)
-  if (rootPreloadLength !== 0 && !requestRootPreload) {
-    throw new TranscriptError('ServerHello carried an unsolicited root preload', {
-      code: 'unsolicited_root_preload',
-    })
-  }
   if (
     (rootPreloadLength !== 0 &&
       (rootPreloadLength <= HANDSHAKE_ROOT_PRELOAD_TAG_BYTES ||
@@ -208,9 +222,10 @@ async function acceptServerHello(
       code: 'invalid_root_preload_length',
     })
   }
-  const clientDigest = await sha256(clientHello, runtime)
-  if (!equalBytes(body.subarray(5, 37), clientDigest)) {
-    throw new TranscriptError('ServerHello is bound to another ClientHello')
+  if (rootPreloadLength !== 0 && !requestRootPreload) {
+    throw new TranscriptError('ServerHello carried an unsolicited root preload', {
+      code: 'unsolicited_root_preload',
+    })
   }
   const signaturePreimage = concatBytes([SERVER_HELLO_DOMAIN, await sha256(body, runtime)])
   let signatureValid: boolean
@@ -263,12 +278,17 @@ async function acceptServerHello(
       domainInfo(SENDER_TRAFFIC_LABEL, transcriptHash),
       runtime,
     )
+    const sessionIdentity: AuthenticatedHandshakeIdentity = Object.freeze({
+      protocolSessionId,
+      initialLaneId,
+      initialLaneEpoch: 0,
+    })
     const preloadedRootCatalog = rootPreloadLength === 0
       ? undefined
       : await openHandshakeRootPreload(
           handshakeSecret,
           shareInstance,
-          protocolSessionId,
+          sessionIdentity,
           transcriptHash,
           encoded.subarray(SERVER_HELLO_HEADER_BYTES),
           runtime,
@@ -299,7 +319,7 @@ async function acceptServerHello(
 async function openHandshakeRootPreload(
   handshakeSecret: Uint8Array,
   shareInstance: Uint8Array,
-  protocolSessionId: Uint8Array,
+  sessionIdentity: AuthenticatedHandshakeIdentity,
   transcriptHash: Uint8Array,
   ciphertext: Uint8Array,
   runtime: CryptoRuntime,
@@ -317,7 +337,7 @@ async function openHandshakeRootPreload(
       HANDSHAKE_ROOT_CATALOG_AAD_DOMAIN,
       Uint8Array.of(SESSION_WIRE_VERSION),
       shareInstance,
-      protocolSessionId,
+      sessionIdentity.protocolSessionId,
       lengthBytes,
     ])
     const key = await runtime.subtle.importKey(
@@ -338,6 +358,7 @@ async function openHandshakeRootPreload(
       cause,
       code: 'root_preload_auth_failed',
       ciphertextBytes: ciphertext.byteLength,
+      sessionIdentity,
     })
   } finally {
     rootKeyBytes.fill(0)
