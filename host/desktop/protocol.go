@@ -85,6 +85,13 @@ type BrowseLoadingView struct {
 	DiscoveredEntries *uint64 `json:"discovered_entries,omitempty"`
 }
 
+// ReceivePageError pairs a directory browse failure with whether retrying the
+// same directory target on this share link can plausibly succeed.
+type ReceivePageError struct {
+	Failure   Failure `json:"failure"`
+	Retryable bool    `json:"retryable"`
+}
+
 type ReceiveSessionView struct {
 	SessionID        string              `json:"session_id"`
 	State            ReceiveSessionState `json:"state"`
@@ -102,7 +109,7 @@ type ReceiveSessionView struct {
 	OmittedCount     uint64              `json:"omitted_count,omitempty"`
 	Entries          []ReceiveEntryView  `json:"entries,omitempty"`
 	SingleFile       *ReceiveEntryView   `json:"single_file,omitempty"`
-	PageError        *Failure            `json:"page_error,omitempty"`
+	PageError        *ReceivePageError   `json:"page_error,omitempty"`
 	Error            *Failure            `json:"error,omitempty"`
 }
 

@@ -1,5 +1,5 @@
 use super::Language;
-use windshare_host::Failure;
+use windshare_host::{Failure, ReceivePageError};
 
 #[test]
 fn host_failure_codes_localize_in_english_and_chinese() {
@@ -50,5 +50,31 @@ fn unavailable_directory_item_failure_uses_specific_label() {
             locale.item_failure_kind_label("unavailable"),
             locale.item_failure_kind_label("unknown-kind")
         );
+    }
+}
+
+#[test]
+fn browse_source_changed_messages_do_not_claim_download_and_distinguish_root_scope() {
+    let mut failure = Failure::new("browse_failed", "stale");
+    failure.engine_code = Some("source_changed".into());
+    let page_error = ReceivePageError::new(failure.clone(), false);
+
+    for (locale, download_word) in [
+        (Language::English, "during download"),
+        (Language::SimplifiedChinese, "下载过程中"),
+    ] {
+        let generic = locale
+            .engine_failure_message(&failure)
+            .expect("source_changed engine message");
+        let root_detail = locale.browse_page_error_detail(&page_error, true);
+        let subdir_detail = locale.browse_page_error_detail(&page_error, false);
+        let banner = locale.browse_page_error_banner(&page_error);
+
+        assert!(!generic.contains(download_word));
+        assert!(!root_detail.contains(download_word));
+        assert!(!subdir_detail.contains(download_word));
+        assert!(!banner.contains(download_word));
+        assert_ne!(root_detail, subdir_detail);
+        assert_eq!(banner, subdir_detail);
     }
 }

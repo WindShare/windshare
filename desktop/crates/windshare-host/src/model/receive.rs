@@ -79,6 +79,27 @@ pub struct BrowseLoading {
     pub discovered_entries: Option<u64>,
 }
 
+/// Pairs a directory browse failure with whether retrying the same directory
+/// target on this share link can plausibly succeed.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ReceivePageError {
+    pub failure: Failure,
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+impl ReceivePageError {
+    #[must_use]
+    pub const fn new(failure: Failure, retryable: bool) -> Self {
+        Self { failure, retryable }
+    }
+
+    #[must_use]
+    pub fn is_source_changed(&self) -> bool {
+        self.failure.engine_code.as_deref() == Some("source_changed")
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveSession {
     pub session_id: String,
@@ -112,7 +133,7 @@ pub struct ReceiveSession {
     #[serde(default)]
     pub single_file: Option<ReceiveEntry>,
     #[serde(default)]
-    pub page_error: Option<Failure>,
+    pub page_error: Option<ReceivePageError>,
     #[serde(default)]
     pub error: Option<Failure>,
 }
@@ -154,6 +175,22 @@ impl ReceiveSession {
 
     pub const fn is_in_subdirectory(&self) -> bool {
         self.breadcrumbs.len() > 1
+    }
+
+    /// True when the root directory itself failed permanently on this share link
+    /// (for example, a single-folder share whose sole root folder was replaced).
+    /// Subdirectory browse failures keep parent entries intact so sibling items
+    /// remain usable on the same link.
+    pub fn is_root_permanently_unavailable(&self) -> bool {
+        self.entries.is_empty()
+            && !self.is_in_subdirectory()
+            && self.page_error.as_ref().is_some_and(|err| !err.retryable)
+    }
+
+    pub fn can_refresh_page(&self) -> bool {
+        matches!(self.state, ReceiveSessionState::Connected)
+            && !self.is_loading_page()
+            && !self.is_root_permanently_unavailable()
     }
 
     pub fn current_directory_name(&self) -> Option<&str> {

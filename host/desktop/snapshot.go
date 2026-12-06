@@ -485,7 +485,7 @@ func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
 		PageCount:    rec.pageCount,
 		RootLoaded:   rec.rootLoaded,
 		OmittedCount: rec.omittedCount,
-		PageError:    cloneFailure(rec.pageError),
+		PageError:    clonePageError(rec.pageError),
 		Error:        cloneFailure(rec.err),
 		Breadcrumbs:  append([]ReceiveBreadcrumb(nil), rec.breadcrumbs...),
 		Entries:      cloneReceiveEntries(rec.entries),
@@ -579,6 +579,14 @@ func detectSingleFileShare(
 }
 
 func cloneFailure(value *Failure) *Failure {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
+
+func clonePageError(value *ReceivePageError) *ReceivePageError {
 	if value == nil {
 		return nil
 	}

@@ -4,8 +4,8 @@ pub use receive::ReceiveWireInput;
 pub use receive::{
     BrowseLoading, ReceiveBreadcrumb, ReceiveBrowseInput, ReceiveConnectivity, ReceiveContentPath,
     ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure,
-    ReceiveOpenInput, ReceiveRecoveryIntent, ReceiveSelection, ReceiveSession, ReceiveSessionState,
-    ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent, ReceiveSelection, ReceiveSession,
+    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
 };
 pub use share::{
     BlockingReason, Completion, CreationBlock, Failure, Outcome, RecoveryAction, RelayAvailability,

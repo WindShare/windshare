@@ -1,6 +1,6 @@
 use super::{NativeReceiveStage, classify_native_receive_stage};
 use windshare_host::{
-    Failure, ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveSessionState,
+    Failure, ReceiveEntry, ReceiveEntryKind, ReceivePageError, ReceiveSession, ReceiveSessionState,
 };
 
 fn base_session(state: ReceiveSessionState) -> ReceiveSession {
@@ -56,7 +56,10 @@ fn reconnecting_after_root_loaded_or_with_page_error_stays_in_explorer() {
     );
 
     let mut errored = base_session(ReceiveSessionState::Reconnecting);
-    errored.page_error = Some(Failure::new("browse_failed", "boom"));
+    errored.page_error = Some(ReceivePageError::new(
+        Failure::new("browse_failed", "boom"),
+        true,
+    ));
     assert_eq!(
         classify_native_receive_stage(Some(&errored)),
         NativeReceiveStage::Explorer

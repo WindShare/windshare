@@ -18,7 +18,8 @@ use crate::{
 use gpui::{Div, Window, div, prelude::*, px};
 use std::collections::HashMap;
 use windshare_host::{
-    BrowseLoading, Model, ReceiveConnectivity, ReceiveSession, ReceiveSessionState,
+    BrowseLoading, Model, ReceiveConnectivity, ReceivePageError, ReceiveSession,
+    ReceiveSessionState,
 };
 use windshare_ui::{
     Button, ButtonStyle, COMPACT_WIDTH, Icon, Theme, Tone, column, icon, row, text_tooltip,
@@ -44,6 +45,7 @@ enum ExplorerFooterMode<'a> {
     Selection,
     Transfer(ShareTransferDock<'a>),
     Idle,
+    Hidden,
 }
 
 impl Desktop {
@@ -109,6 +111,8 @@ impl Desktop {
             ExplorerFooterMode::Selection
         } else if let Some(active_dock) = dock {
             ExplorerFooterMode::Transfer(active_dock)
+        } else if session.is_root_permanently_unavailable() {
+            ExplorerFooterMode::Hidden
         } else {
             ExplorerFooterMode::Idle
         };
@@ -180,22 +184,26 @@ impl Desktop {
                 col.child(self.explorer_list_header(theme, &scope, window, cx))
             })
             .child(self.explorer_entry_list(theme, &scope, window, cx))
-            .child(match footer_mode {
-                ExplorerFooterMode::Transfer(active_dock) => {
-                    let compact = window.viewport_size().width < px(COMPACT_WIDTH);
-                    self.explorer_transfer_bar(
-                        theme,
-                        session,
-                        &active_dock,
-                        &footer_scope,
-                        compact,
-                        cx,
-                    )
-                }
-                ExplorerFooterMode::Selection | ExplorerFooterMode::Idle => {
-                    self.explorer_footer(theme, session, &footer_scope, cx)
-                }
-            })
+            .when_some(
+                match footer_mode {
+                    ExplorerFooterMode::Transfer(active_dock) => {
+                        let compact = window.viewport_size().width < px(COMPACT_WIDTH);
+                        Some(self.explorer_transfer_bar(
+                            theme,
+                            session,
+                            &active_dock,
+                            &footer_scope,
+                            compact,
+                            cx,
+                        ))
+                    }
+                    ExplorerFooterMode::Selection | ExplorerFooterMode::Idle => {
+                        Some(self.explorer_footer(theme, session, &footer_scope, cx))
+                    }
+                    ExplorerFooterMode::Hidden => None,
+                },
+                gpui::ParentElement::child,
+            )
     }
 
     pub(super) fn session_stopped_banner(theme: Theme, cx: &Context<Self>) -> Div {
@@ -247,8 +255,7 @@ impl Desktop {
         let session_id = session.session_id.clone();
         let page_index = session.page_index;
         let directory = title.is_some();
-        let can_refresh =
-            matches!(session.state, ReceiveSessionState::Connected) && !session.is_loading_page();
+        let can_refresh = session.can_refresh_page();
 
         let policy_or_route = match session.connectivity {
             Some(ReceiveConnectivity::RelayOnly) => {
@@ -385,11 +392,30 @@ impl Desktop {
     fn explorer_page_error(
         theme: Theme,
         session: &ReceiveSession,
-        error: &windshare_host::Failure,
+        error: &ReceivePageError,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
         let session_id = session.session_id.clone();
+        let action = if error.retryable {
+            Button::new("retry-browse-page", locale.text(Text::Retry))
+                .icon(Icon::Refresh)
+                .style(ButtonStyle::Secondary)
+                .compact()
+                .disabled(!session.can_browse())
+                .on_press(cx.listener(move |this, (), _, cx| {
+                    this.retry_native_browse(session_id.clone(), cx);
+                }))
+        } else {
+            Button::new("dismiss-browse-page-error", "")
+                .icon(Icon::Close)
+                .style(ButtonStyle::Quiet)
+                .compact()
+                .tooltip(locale.text(Text::CloseNotice))
+                .on_press(cx.listener(move |this, (), _, cx| {
+                    this.dismiss_native_page_error(session_id.clone(), cx);
+                }))
+        };
         row()
             .justify_between()
             .gap(px(12.))
@@ -399,27 +425,11 @@ impl Desktop {
             .bg(Tone::Rose.surface(theme))
             .child(
                 theme
-                    .label(
-                        format!(
-                            "{} {}",
-                            locale.text(Text::DirectoryLoadFailed),
-                            locale.failure_message(error)
-                        ),
-                        14.,
-                    )
+                    .label(locale.browse_page_error_banner(error), 14.)
                     .text_color(Tone::Rose.text(theme))
                     .flex_1(),
             )
-            .child(
-                Button::new("retry-browse-page", locale.text(Text::Retry))
-                    .icon(Icon::Refresh)
-                    .style(ButtonStyle::Secondary)
-                    .compact()
-                    .disabled(!session.can_browse())
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        this.retry_native_browse(session_id.clone(), cx);
-                    })),
-            )
+            .child(action)
     }
 
     pub(super) fn explorer_pagination_inline(

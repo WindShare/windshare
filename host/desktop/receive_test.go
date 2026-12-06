@@ -33,6 +33,7 @@ type fakeReceiveSession struct {
 	closed         atomic.Bool
 	pages          map[catalog.DirectoryID]engine.ReceiveDirectoryPage
 	pageErr        error
+	pageErrByDir   map[catalog.DirectoryID]error
 	pageGate       map[catalog.DirectoryID]chan struct{}
 	pageStarted    chan catalog.DirectoryID
 	pageCalls      atomic.Int32
@@ -89,6 +90,9 @@ func (f *fakeReceiveSession) ListDirectoryPage(ctx context.Context, dir catalog.
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.pageErrByDir[dir]; err != nil {
+		return engine.ReceiveDirectoryPage{}, err
+	}
 	if f.pageErr != nil {
 		return engine.ReceiveDirectoryPage{}, f.pageErr
 	}

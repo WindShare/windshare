@@ -103,7 +103,7 @@ type receiveSessionRecord struct {
 	omittedCount      uint64
 	entries           []ReceiveEntryView
 	singleFile        *ReceiveEntryView
-	pageError         *Failure
+	pageError         *ReceivePageError
 	err               *Failure
 
 	stageActive     bool
@@ -233,6 +233,8 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 		return true, a.receiveOpenLocked(request)
 	case "receive_browse":
 		return true, a.receiveBrowseLocked(request)
+	case "receive_dismiss_page_error":
+		return true, a.receiveDismissPageErrorLocked(request)
 	case "receive_close_session":
 		return true, a.receiveCloseSessionLocked()
 	case "receive_download":
@@ -285,11 +287,35 @@ func (a *Application) receiveBrowseLocked(request Request) error {
 		a.startBrowseLocked(rec, retryTarget, retryTarget.forceRefresh || input.ForceRefresh)
 		return nil
 	}
+	if input.Retry && rec.pageError != nil && !rec.pageError.Retryable {
+		// Reject futile retry commands against a permanently failed directory target
+		// rather than falling through to reload the parent directory.
+		return requestError{
+			code: "browse_not_retryable",
+			err:  errors.New("this folder failure cannot be retried on the current link"),
+		}
+	}
 	target, err := resolveBrowseTarget(rec, input)
 	if err != nil {
 		return err
 	}
 	a.startBrowseLocked(rec, target, input.ForceRefresh || input.Retry)
+	return nil
+}
+
+func (a *Application) receiveDismissPageErrorLocked(request Request) error {
+	if a.closing {
+		return engine.ErrClosed
+	}
+	rec := a.receiveStage
+	if rec == nil || !rec.stageActive {
+		return nil
+	}
+	if request.Receive != nil && request.Receive.SessionID != "" && request.Receive.SessionID != rec.id {
+		return nil
+	}
+	rec.pageError = nil
+	rec.failedBrowse = nil
 	return nil
 }
 
@@ -449,9 +475,17 @@ func (a *Application) startBrowseLocked(rec *receiveSessionRecord, target browse
 			if errors.Is(err, context.Canceled) && a.closing {
 				return
 			}
-			failed := pending.clone()
-			rec.failedBrowse = &failed
-			rec.pageError = engineFailure("browse_failed", err)
+			retryable := engine.BrowseErrorRetryable(err)
+			if retryable {
+				failed := pending.clone()
+				rec.failedBrowse = &failed
+			} else {
+				rec.failedBrowse = nil
+			}
+			rec.pageError = &ReceivePageError{
+				Failure:   *engineFailure("browse_failed", err),
+				Retryable: retryable,
+			}
 			a.snapshotLocked()
 			return
 		}

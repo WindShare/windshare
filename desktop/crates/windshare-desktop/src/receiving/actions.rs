@@ -313,6 +313,15 @@ impl Desktop {
         }
     }
 
+    pub(super) fn dismiss_native_page_error(&self, session_id: String, cx: &mut Context<Self>) {
+        if let Runtime::Native(session) = &self.runtime {
+            let host = session.host.clone();
+            host.update(cx, |store, cx| {
+                store.receive_dismiss_page_error(session_id, cx);
+            });
+        }
+    }
+
     pub(super) fn download_explorer_selection(
         &mut self,
         session_id: String,

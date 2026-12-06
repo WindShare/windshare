@@ -100,7 +100,11 @@ func (a *Application) logReceiveSessionState(view *ReceiveSessionView) {
 		}
 	}
 	if view.PageError != nil {
-		fields["page_error_code"] = view.PageError.Code
+		fields["page_error_code"] = view.PageError.Failure.Code
+		if view.PageError.Failure.EngineCode != "" {
+			fields["page_error_engine_code"] = view.PageError.Failure.EngineCode
+		}
+		fields["page_error_retryable"] = view.PageError.Retryable
 	}
 	a.deps.log("host.receive_session_state", fields)
 }

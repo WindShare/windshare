@@ -1,6 +1,7 @@
 use super::{
-    ReceiveContinuation, ReceiveRecoveryIntent, ReceiveTransfer, ReceiveTransferKind,
-    ReceiveTransferState,
+    ReceiveBreadcrumb, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind, ReceivePageError,
+    ReceiveRecoveryIntent, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
+    ReceiveTransferKind, ReceiveTransferState,
 };
 use crate::Failure;
 
@@ -130,4 +131,102 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     share_stopped.can_resume = false;
     share_stopped.can_redownload = false;
     assert!(!share_stopped.has_reusable_progress());
+}
+
+fn sample_session(state: ReceiveSessionState) -> ReceiveSession {
+    ReceiveSession {
+        session_id: "rs:1".into(),
+        state,
+        share_id: "share".into(),
+        connectivity: None,
+        share_instance: "inst-1".into(),
+        synthetic_root: "root".into(),
+        content_path: None,
+        breadcrumbs: vec![ReceiveBreadcrumb {
+            directory_id: "photos".into(),
+            name: "Photos".into(),
+        }],
+        current_directory: "photos".into(),
+        page_index: 0,
+        page_count: 0,
+        root_loaded: true,
+        browse_loading: None,
+        omitted_count: 0,
+        entries: Vec::new(),
+        single_file: None,
+        page_error: None,
+        error: None,
+    }
+}
+
+#[test]
+fn root_permanently_unavailable_scopes_refresh_without_blocking_healthy_parent() {
+    let mut source_changed = Failure::new("browse_failed", "stale");
+    source_changed.engine_code = Some("source_changed".into());
+    let stale_err = ReceivePageError::new(source_changed, false);
+    assert!(stale_err.is_source_changed());
+
+    // Single-folder share whose auto-entered root folder is stale: root is permanently unavailable.
+    let mut stale_root = sample_session(ReceiveSessionState::Connected);
+    stale_root.page_error = Some(stale_err.clone());
+    assert!(stale_root.is_root_permanently_unavailable());
+    assert!(!stale_root.can_refresh_page());
+
+    // Retryable root failure still allows refresh and retry.
+    let mut retryable_root = sample_session(ReceiveSessionState::Connected);
+    retryable_root.page_error = Some(ReceivePageError::new(
+        Failure::new("browse_failed", "timeout"),
+        true,
+    ));
+    assert!(!retryable_root.is_root_permanently_unavailable());
+    assert!(retryable_root.can_refresh_page());
+
+    // Parent directory loaded with healthy siblings + failed stale subfolder: parent stays usable.
+    let mut healthy_parent = sample_session(ReceiveSessionState::Connected);
+    healthy_parent.entries.push(ReceiveEntry {
+        kind: ReceiveEntryKind::File,
+        node_id: "f1".into(),
+        name: "readme.txt".into(),
+        canonical_path: "readme.txt".into(),
+        size: Some(12),
+        modified_at_ms: None,
+    });
+    healthy_parent.page_error = Some(stale_err.clone());
+    assert!(!healthy_parent.is_root_permanently_unavailable());
+    assert!(healthy_parent.can_refresh_page());
+
+    // Empty subdirectory failure still has a parent breadcrumb to return to.
+    let mut empty_subdir = sample_session(ReceiveSessionState::Connected);
+    empty_subdir.breadcrumbs.push(ReceiveBreadcrumb {
+        directory_id: "sub".into(),
+        name: "sub".into(),
+    });
+    empty_subdir.page_error = Some(stale_err);
+    assert!(!empty_subdir.is_root_permanently_unavailable());
+    assert!(empty_subdir.can_refresh_page());
+}
+
+#[test]
+fn receive_session_deserializes_structured_page_error() {
+    let raw = r#"{
+        "session_id": "rs:1",
+        "state": "connected",
+        "page_index": 0,
+        "page_count": 0,
+        "page_error": {
+            "failure": {
+                "code": "browse_failed",
+                "message": "catalog directory stale",
+                "engine_code": "source_changed"
+            },
+            "retryable": false
+        }
+    }"#;
+    let session: ReceiveSession = serde_json::from_str(raw).expect("valid receive session json");
+    let page_error = session.page_error.as_ref().expect("page_error present");
+    assert!(!page_error.retryable);
+    assert!(page_error.is_source_changed());
+    assert_eq!(page_error.failure.code, "browse_failed");
+    assert!(session.is_root_permanently_unavailable());
+    assert!(!session.can_refresh_page());
 }

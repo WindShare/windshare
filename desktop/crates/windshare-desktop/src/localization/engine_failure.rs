@@ -203,10 +203,8 @@ impl Language {
             (Self::SimplifiedChinese, "selection_missing") => {
                 Some("部分已选文件在分享中已不存在。")
             }
-            (Self::English, "source_changed") => {
-                Some("Some items changed on the sender during download.")
-            }
-            (Self::SimplifiedChinese, "source_changed") => Some("下载过程中发送端部分项目已变更。"),
+            (Self::English, "source_changed") => Some("Some items changed on the sender."),
+            (Self::SimplifiedChinese, "source_changed") => Some("发送端部分项目已变更。"),
             (Self::English, "source_omitted") => {
                 Some("Some items were skipped by the sender and could not be downloaded.")
             }

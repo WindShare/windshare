@@ -67,6 +67,9 @@ pub enum Command {
     ReceiveBrowse {
         receive: crate::model::ReceiveWireInput,
     },
+    ReceiveDismissPageError {
+        receive: crate::model::ReceiveWireInput,
+    },
     ReceiveCloseSession,
     ReceiveDownload {
         operation_id: String,
@@ -242,6 +245,7 @@ impl Command {
                 "receive_open"
             }
             Self::ReceiveBrowse { .. } => "receive_browse",
+            Self::ReceiveDismissPageError { .. } => "receive_dismiss_page_error",
             Self::ReceiveCloseSession => "receive_close_session",
             Self::ReceiveDownload {
                 operation_id,

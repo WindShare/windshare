@@ -2,6 +2,7 @@ package receive
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -9,8 +10,11 @@ import (
 	"github.com/windshare/windshare/connectivity/v2peer/peerset"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/downloadmetrics"
+	"github.com/windshare/windshare/core/session/catalogflow"
+	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/session/receivercontinuation"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine/internal/receive/browsecache"
 )
 
@@ -167,6 +171,51 @@ func directoryPageFromCatalog(directory catalog.DirectoryID, page catalog.Catalo
 		OmittedCount: page.OmittedCount(),
 		Entries:      page.Entries(),
 	}
+}
+
+// BrowseErrorRetryable reports whether retrying the same failed directory
+// browse request on this live share link can plausibly succeed.
+// Authenticated non-retryable directory failures (stale, permission, collision,
+// too-wide, permanent I/O, share-lifetime capacity) are permanently cached by
+// CatalogStore, so re-requesting the same DirectoryID is guaranteed to fail.
+func BrowseErrorRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if dirFailure, ok := errors.AsType[catalogflow.DirectoryFailure](err); ok {
+		return dirFailure.Retryable
+	}
+	if remoteOp, ok := errors.AsType[receiversession.RemoteOperationError](err); ok &&
+		remoteOp.Failure().Scope() == protocolsession.OperationScopeDirectory {
+		return remoteOp.Failure().Retryable()
+	}
+	if errors.Is(err, catalog.ErrDirectoryStale) || errors.Is(err, catalog.ErrShareCapacityExceeded) {
+		return false
+	}
+	if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok && boundary != nil {
+		if boundary.Fault().SourceChanged() {
+			return false
+		}
+	}
+	return true
+}
+
+// BrowseErrorRetryAfter extracts any retry cooldown carried by an authenticated
+// retryable directory failure so callers can surface wait guidance.
+func BrowseErrorRetryAfter(err error) time.Duration {
+	if err == nil {
+		return 0
+	}
+	if dirFailure, ok := errors.AsType[catalogflow.DirectoryFailure](err); ok &&
+		dirFailure.Retryable && dirFailure.RetryAfter > 0 {
+		return dirFailure.RetryAfter
+	}
+	if remoteOp, ok := errors.AsType[receiversession.RemoteOperationError](err); ok &&
+		remoteOp.Failure().Scope() == protocolsession.OperationScopeDirectory &&
+		remoteOp.Failure().Retryable() && remoteOp.Failure().RetryAfter() > 0 {
+		return remoteOp.Failure().RetryAfter()
+	}
+	return 0
 }
 
 // ContentLease binds one attached ReceiveTask to an open Session without

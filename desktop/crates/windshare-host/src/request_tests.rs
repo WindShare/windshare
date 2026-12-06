@@ -299,4 +299,16 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     assert_eq!(redownload_fields.action, Some("p2p-only"));
     let redownload_wire = serde_json::to_value(&redownload).unwrap();
     assert_eq!(redownload_wire["receive"]["connectivity"], "p2p-only");
+
+    let dismiss_error = Command::ReceiveDismissPageError {
+        receive: crate::model::ReceiveWireInput {
+            session_id: "rs:9".into(),
+            ..Default::default()
+        },
+    };
+    let dismiss_fields = dismiss_error.log_fields();
+    assert_eq!(dismiss_fields.command, "receive_dismiss_page_error");
+    let dismiss_wire = serde_json::to_value(&dismiss_error).unwrap();
+    assert_eq!(dismiss_wire["command"], "receive_dismiss_page_error");
+    assert_eq!(dismiss_wire["receive"]["session_id"], "rs:9");
 }

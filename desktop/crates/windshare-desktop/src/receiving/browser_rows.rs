@@ -69,7 +69,44 @@ impl Desktop {
             }
             if let Some(error) = session.page_error.as_ref() {
                 let session_id = session.session_id.clone();
-                let detail = locale.failure_message(error);
+                let in_subdir = session.is_in_subdirectory();
+                let detail = locale.browse_page_error_detail(error, !in_subdir);
+                let action = if error.retryable {
+                    Button::new("retry-empty-browse-page", locale.text(Text::Retry))
+                        .icon(Icon::Refresh)
+                        .style(ButtonStyle::Secondary)
+                        .compact()
+                        .disabled(!session.can_browse())
+                        .on_press(cx.listener(move |this, (), _, cx| {
+                            this.retry_native_browse(session_id.clone(), cx);
+                        }))
+                } else if in_subdir {
+                    let parent_idx = session.breadcrumbs.len().saturating_sub(2);
+                    Button::new("parent-empty-browse-page", locale.text(Text::ParentFolder))
+                        .icon(Icon::ArrowLeft)
+                        .style(ButtonStyle::Secondary)
+                        .compact()
+                        .disabled(!session.can_browse())
+                        .on_press(cx.listener(move |this, (), window, cx| {
+                            this.browse_native_breadcrumb(
+                                session_id.clone(),
+                                parent_idx,
+                                window,
+                                cx,
+                            );
+                        }))
+                } else {
+                    Button::new(
+                        "open-another-link-browse-page",
+                        locale.text(Text::OpenAnotherLink),
+                    )
+                    .icon(Icon::Link)
+                    .style(ButtonStyle::Secondary)
+                    .compact()
+                    .on_press(cx.listener(|this, (), window, cx| {
+                        this.reset_native_receive(window, cx);
+                    }))
+                };
                 return column()
                     .flex_1()
                     .min_h_0()
@@ -83,16 +120,7 @@ impl Desktop {
                     .when(!detail.is_empty(), |col| {
                         col.child(theme.caption(detail).text_center().max_w(px(420.)))
                     })
-                    .child(
-                        Button::new("retry-empty-browse-page", locale.text(Text::Retry))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Secondary)
-                            .compact()
-                            .disabled(!session.can_browse())
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.retry_native_browse(session_id.clone(), cx);
-                            })),
-                    );
+                    .child(action);
             }
             return column()
                 .flex_1()

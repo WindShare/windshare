@@ -55,6 +55,14 @@ impl Controller {
         self.command(Command::ReceiveBrowse { receive: wire })
     }
 
+    pub fn receive_dismiss_page_error(&self, session_id: String) -> bool {
+        let wire = ReceiveWireInput {
+            session_id,
+            ..Default::default()
+        };
+        self.command(Command::ReceiveDismissPageError { receive: wire })
+    }
+
     pub fn receive_close_session(&self) -> bool {
         self.shared.update(|draft| {
             let model = draft.write();
