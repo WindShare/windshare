@@ -286,7 +286,7 @@ describe('transfer discovery and job execution', () => {
       const catalog = Object.freeze({
         loadDirectory: async (dirId: Uint8Array) => committedById.get(encodeBase64Url(dirId))!.committed,
         page: async (committed: CommittedDirectory) => committedById.get(committed.directoryIdText)!.page,
-        scanDirectory: async (dirId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
+        scanDirectoryUnordered: async (dirId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
           onPage(committedById.get(encodeBase64Url(dirId))!.page)
         },
       }) as unknown as CatalogClient

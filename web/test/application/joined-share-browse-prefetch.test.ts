@@ -261,7 +261,7 @@ describe('JoinedBrowserShare browse session prefetch and unified cache facade', 
     }
   })
 
-  it('serves committed directory pages through cached-first scanDirectory so selection shape probing takes 0 browsePage calls', async () => {
+  it('serves committed directory pages through scanDirectoryUnordered so selection shape probing takes 0 browsePage calls', async () => {
     const fixture = createSignedCatalogFixture()
     const rootId = fixture.descriptor.syntheticRoot
     const rootPages = await sealDirectoryPages(fixture, rootId, signedCatalogIdentity(0x45), 4, 0x70)

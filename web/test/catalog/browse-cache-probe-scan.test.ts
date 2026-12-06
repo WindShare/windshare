@@ -461,7 +461,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
     }
   })
 
-  it('delivers sparse cached pages first in 0 RTT without duplicate callbacks across remote fallback or mid-scan commit', async () => {
+  it('keeps scanDirectory strictly ascending while scanDirectoryUnordered delivers sparse cached pages first in 0 RTT', async () => {
     const fixture = createSignedCatalogFixture()
     const dirA = signedCatalogIdentity(0x81)
     const dirB = signedCatalogIdentity(0x82)
@@ -502,34 +502,36 @@ describe('non-polluting pipelined selection shape scanning', () => {
       }
       expect(cachedPageIndicesViaSession(client, dirA, 4)).toEqual([2, 3])
 
-      // 1. Early stop on sparse cached page takes 0 RPCs.
+      // 1. Ordered scanDirectory remains strictly ascending [0, 1, 2, 3], fetching missing [0, 1] and reusing cached [2, 3].
+      fetchedA.length = 0
+      const ascendingSeen: number[] = []
+      await client.scanDirectory(dirA, page => {
+        ascendingSeen.push(page.pageIndex)
+        return 'continue'
+      })
+      expect(ascendingSeen).toEqual([0, 1, 2, 3])
+      expect(fetchedA).toEqual([0, 1])
+
+      // 2. Unordered scan early-stop on sparse cached page takes 0 RPCs.
       fetchedA.length = 0
       const earlySeen: number[] = []
-      await client.scanDirectory(
-        dirA,
-        page => {
-          earlySeen.push(page.pageIndex)
-          return page.pageIndex === 2 ? 'stop' : 'continue'
-        },
-        { cachedFirst: true },
-      )
+      await client.scanDirectoryUnordered(dirA, page => {
+        earlySeen.push(page.pageIndex)
+        return page.pageIndex === 2 ? 'stop' : 'continue'
+      })
       expect(earlySeen).toEqual([2])
       expect(fetchedA).toEqual([])
 
-      // 2. Full cachedFirst scan yields cached [2, 3] first, fetches only missing [0, 1], and never duplicates pages.
+      // 3. Full unordered scan yields cached [2, 3] first, fetches only missing [0, 1], and never duplicates pages.
       const fullSeen: number[] = []
-      await client.scanDirectory(
-        dirA,
-        page => {
-          fullSeen.push(page.pageIndex)
-          return 'continue'
-        },
-        { cachedFirst: true },
-      )
+      await client.scanDirectoryUnordered(dirA, page => {
+        fullSeen.push(page.pageIndex)
+        return 'continue'
+      })
       expect(fullSeen).toEqual([2, 3, 0, 1])
       expect(fetchedA).toEqual([0, 1])
 
-      // 3. Concurrent loadDirectory commit while cachedFirst waits for primary admission delivers remaining
+      // 4. Concurrent loadDirectory commit while scanDirectoryUnordered waits for primary admission delivers remaining
       // committed pages without duplicating the already-delivered sparse cached page.
       await client.browsePage(dirB, 2)
       expect(cachedPageIndicesViaSession(client, dirB, 3)).toEqual([1, 2])
@@ -540,14 +542,10 @@ describe('non-polluting pipelined selection shape scanning', () => {
       await loadBStarted.promise
 
       const commitSeen: number[] = []
-      const queuedScan = client.scanDirectory(
-        dirB,
-        page => {
-          commitSeen.push(page.pageIndex)
-          return 'continue'
-        },
-        { cachedFirst: true },
-      )
+      const queuedScan = client.scanDirectoryUnordered(dirB, page => {
+        commitSeen.push(page.pageIndex)
+        return 'continue'
+      })
       // Sparse cached pages [1, 2] were delivered synchronously before queueing behind loadB.
       expect(commitSeen).toEqual([1, 2])
 

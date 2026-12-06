@@ -40,8 +40,12 @@ const SHAPE_FALLBACK_DIRECTORY_LIMIT = 4
 // Bound guided ancestor verification to the maximum legal catalog depth plus root
 // so deep explicitly selected targets still resolve without allowing unbounded walks.
 const SHAPE_GUIDED_DIRECTORY_LIMIT = CATALOG_PATH_DEPTH + 1
+// Small flat directories (up to 4 pages / 1,024 entries, ~1 pipelined round-trip
+// past page 0) finish probing so Quick ZIP and upfront size/quota warnings stay
+// accurate; wider directories settle on page 0 so offer planning stays 1-RTT.
+export const SHAPE_EXACT_FLAT_PAGE_LIMIT = 4
 
-export type ShapeProbeCatalog = Pick<CatalogClient, 'scanDirectory'>
+export type ShapeProbeCatalog = Pick<CatalogClient, 'scanDirectoryUnordered'>
 
 interface DeferredDirectoryScan {
   readonly scannedPages: Set<number>
@@ -151,7 +155,9 @@ async function probeSelectionSubtree(
     ) {
       continue
     }
-    if (!admitProbeDirectory(next.guided, budget)) {
+    // A deferred directory already paid its admission budget on initial entry;
+    // resuming its remaining pages continues that scan without double-charging fallbackScanned.
+    if (next.frame.resume === undefined && !admitProbeDirectory(next.guided, budget)) {
       ctx.state.complete = false
       ctx.state.unprobedRoot = mergePathPrefix(ctx.state.unprobedRoot, next.frame.path)
       ctx.queues.forEachPendingPath(tracker, path => {
@@ -213,9 +219,8 @@ async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: b
   ) {
     return
   }
-  const cachedFirst = dir.resume === undefined
   try {
-    await ctx.catalog.scanDirectory(
+    await ctx.catalog.scanDirectoryUnordered(
       dir.id,
       page => {
         if (scannedPages.has(page.pageIndex)) return 'continue'
@@ -231,10 +236,7 @@ async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: b
         )
         return stop ? 'stop' : 'continue'
       },
-      {
-        signal: ctx.signal,
-        ...(cachedFirst ? { cachedFirst: true } : {}),
-      },
+      { signal: ctx.signal },
     )
   } catch (error) {
     recordProbeDirectoryError(ctx, dir, scannedPages.size > 0, error)
@@ -250,10 +252,13 @@ function shouldStopAfterScan(
   queuedGuidedChildren: ReadonlySet<string>,
 ): boolean {
   if (!dir.selected && !ctx.tracker.hasRemainingTargets) return true
-  if (canSettleMultiPageTreeProbe(dir, scannedPages.size < pageCount, ctx.tracker, ctx.state)) {
+  if (canSettleMultiPageTreeProbe(dir, scannedPages.size < pageCount, pageCount, ctx.tracker, ctx.state)) {
     ctx.state.complete = false
     return true
   }
+  // Deferring uncached tail pages of a wide guided parent avoids fetching dozens
+  // of never-loaded pages before descending into the hinted child (orthogonal to
+  // browse cache retention, which only protects already-loaded pages).
   if (guided && ctx.tracker.canDeferDirectoryScan(dir.ancestry, queuedGuidedChildren)) {
     deferRemainingProbePages(dir, scannedPages, pageCount, ctx.queues)
     return true
@@ -298,13 +303,15 @@ function recordProbedPageEntries(
 }
 
 // Once a selected multi-page directory has already confirmed a tree shape
-// (a selected subdirectory or at least two selected files) anchored at or
-// above dir.path with no unmatched explicit targets remaining, later pages
-// cannot alter shape classification or rootPath; settle immediately in 1 RTT
-// and leave full enumeration and totals to progressive transfer discovery.
+// anchored at or above dir.path with no unmatched explicit targets remaining,
+// later pages cannot alter shape classification or rootPath:
+// - any selected subdirectory already makes the subtree incomplete, so settle immediately;
+// - flat multi-file roots beyond SHAPE_EXACT_FLAT_PAGE_LIMIT settle on page 0 in 1 RTT,
+//   while 2–4 page flat roots finish probing so Quick ZIP and size/quota checks stay exact.
 function canSettleMultiPageTreeProbe(
   dir: ProbeFrame,
   hasUnscannedPages: boolean,
+  pageCount: number,
   tracker: SelectionDiscoveryTracker,
   state: ProbeState,
 ): boolean {
@@ -312,7 +319,7 @@ function canSettleMultiPageTreeProbe(
     hasUnscannedPages &&
     dir.selected &&
     !tracker.hasRemainingTargets &&
-    (state.selectedDirectories > 0 || state.selectedFiles > 1) &&
+    (state.selectedDirectories > 0 || (pageCount > SHAPE_EXACT_FLAT_PAGE_LIMIT && state.selectedFiles > 1)) &&
     state.commonRoot !== undefined &&
     isSegmentPrefix(state.commonRoot, dir.path)
   )

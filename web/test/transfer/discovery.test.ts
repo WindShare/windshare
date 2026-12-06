@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   DirectoryFailureError,
   type CatalogClient,
-  type CatalogScanOptions,
+  type CatalogRequestOptions,
   type CatalogScanPageVisitor,
 } from '../../src/catalog/client'
 import {
@@ -28,6 +28,7 @@ import {
   discoverSelection,
   inspectSelectionShape,
 } from '../../src/transfer/discovery'
+import { SHAPE_EXACT_FLAT_PAGE_LIMIT } from '../../src/transfer/shape-probe'
 
 interface TreeDirSpec {
   readonly seed: number
@@ -167,10 +168,10 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
       return page
     },
     browsePage,
-    scanDirectory: async (
+    scanDirectoryUnordered: async (
       directoryId: Uint8Array,
       onPage: CatalogScanPageVisitor,
-      options: CatalogScanOptions = {},
+      options: CatalogRequestOptions = {},
     ) => {
       const firstPage = await browsePage(directoryId, 0)
       if (onPage(firstPage) === 'stop') return
@@ -501,10 +502,10 @@ function treeWithFirstDirectoryFailure(failureForFirst: Error) {
     },
     page: (committed: CommittedDirectory, pageIndex: number) => tree.catalog.page(committed, pageIndex),
     browsePage,
-    scanDirectory: async (
+    scanDirectoryUnordered: async (
       directoryId: Uint8Array,
       onPage: CatalogScanPageVisitor,
-      options: CatalogScanOptions = {},
+      options: CatalogRequestOptions = {},
     ) => {
       const firstPage = await browsePage(directoryId, 0)
       if (onPage(firstPage) === 'stop') return
@@ -703,31 +704,9 @@ describe('folder offer probing and directory failure tolerance', () => {
     expect(tree.loadedPages).toEqual([`${tree.rootIdText}#0`])
   })
 
-  it('keeps single-page flat roots exact while settling any multi-page flat root on page 0 in 1 RTT', async () => {
-    const singlePageFlat = makeCatalogTree([
-      [
-        { kind: 'file', seed: 113, name: 'a.jpg', size: 100n },
-        { kind: 'file', seed: 114, name: 'b.jpg', size: 200n },
-      ],
-    ])
-    const singlePageShape = await inspectSelectionShape(
-      singlePageFlat.descriptor,
-      singlePageFlat.catalog,
-      new SelectionPolicy(true).snapshot(),
-      new AbortController().signal,
-    )
-    expect(singlePageShape).toEqual({
-      kind: 'tree',
-      suggestedName: 'windshare-download',
-      rootPath: [],
-      knownFileCount: 2,
-      knownBytes: 300n,
-      complete: true,
-    })
-    expect(singlePageFlat.loadedPages).toEqual([`${singlePageFlat.rootIdText}#0`])
+  it('completes 2-4 page flat roots for exact Quick ZIP and size probing, while settling wider roots on page 0', async () => {
+    expect(SHAPE_EXACT_FLAT_PAGE_LIMIT).toBe(4)
 
-    // Multi-page flat roots (2 pages, 4 pages, or wider) settle on page 0 once
-    // multiple selected files prove the shape is a tree, avoiding serial multi-RTT probing.
     const twoPageFlat = makeCatalogTree([
       [
         { kind: 'file', seed: 115, name: 'a.jpg', size: 100n },
@@ -747,11 +726,11 @@ describe('folder offer probing and directory failure tolerance', () => {
       kind: 'tree',
       suggestedName: 'windshare-download',
       rootPath: [],
-      knownFileCount: 2,
-      knownBytes: 300n,
-      complete: false,
+      knownFileCount: 3,
+      knownBytes: 600n,
+      complete: true,
     })
-    expect(twoPageFlat.loadedPages).toEqual([`${twoPageFlat.rootIdText}#0`])
+    expect(twoPageFlat.loadedPages).toEqual([`${twoPageFlat.rootIdText}#0`, `${twoPageFlat.rootIdText}#1`])
 
     const fourPageFlat = makeCatalogTree([
       [
@@ -772,11 +751,69 @@ describe('folder offer probing and directory failure tolerance', () => {
       kind: 'tree',
       suggestedName: 'windshare-download',
       rootPath: [],
+      knownFileCount: 5,
+      knownBytes: 1500n,
+      complete: true,
+    })
+    expect(fourPageFlat.loadedPages).toEqual([
+      `${fourPageFlat.rootIdText}#0`,
+      `${fourPageFlat.rootIdText}#1`,
+      `${fourPageFlat.rootIdText}#2`,
+      `${fourPageFlat.rootIdText}#3`,
+    ])
+
+    // Once a flat root exceeds SHAPE_EXACT_FLAT_PAGE_LIMIT (4 pages), settle on page 0 in 1 RTT.
+    const fivePageFlat = makeCatalogTree([
+      [
+        { kind: 'file', seed: 135, name: 'p0-a.jpg', size: 100n },
+        { kind: 'file', seed: 136, name: 'p0-b.jpg', size: 200n },
+      ],
+      [{ kind: 'file', seed: 137, name: 'p1.jpg', size: 300n }],
+      [{ kind: 'file', seed: 138, name: 'p2.jpg', size: 400n }],
+      [{ kind: 'file', seed: 139, name: 'p3.jpg', size: 500n }],
+      [{ kind: 'file', seed: 146, name: 'p4.jpg', size: 600n }],
+    ])
+    const fivePageShape = await inspectSelectionShape(
+      fivePageFlat.descriptor,
+      fivePageFlat.catalog,
+      new SelectionPolicy(true).snapshot(),
+      new AbortController().signal,
+    )
+    expect(fivePageShape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
       knownFileCount: 2,
       knownBytes: 300n,
       complete: false,
     })
-    expect(fourPageFlat.loadedPages).toEqual([`${fourPageFlat.rootIdText}#0`])
+    expect(fivePageFlat.loadedPages).toEqual([`${fivePageFlat.rootIdText}#0`])
+
+    // A 4-page root that encounters a selected subdirectory on page 1 stops early without reading pages 2-3.
+    const mixedFourPage = makeCatalogTree([
+      [
+        { kind: 'file', seed: 147, name: 'a.jpg', size: 100n },
+        { kind: 'file', seed: 148, name: 'b.jpg', size: 200n },
+      ],
+      [{ kind: 'directory', seed: 149, name: 'sub', failLoad: true }],
+      [{ kind: 'file', seed: 150, name: 'c.jpg', size: 400n }],
+      [{ kind: 'file', seed: 151, name: 'd.jpg', size: 500n }],
+    ])
+    const mixedShape = await inspectSelectionShape(
+      mixedFourPage.descriptor,
+      mixedFourPage.catalog,
+      new SelectionPolicy(true).snapshot(),
+      new AbortController().signal,
+    )
+    expect(mixedShape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 2,
+      knownBytes: 300n,
+      complete: false,
+    })
+    expect(mixedFourPage.loadedPages).toEqual([`${mixedFourPage.rootIdText}#0`, `${mixedFourPage.rootIdText}#1`])
   })
 
   it('matches selected files from cached browse pages without rescanning evicted early pages', async () => {
@@ -792,17 +829,17 @@ describe('folder offer probing and directory failure tolerance', () => {
     const page5 = await tree.catalog.browsePage(tree.descriptor.syntheticRoot, 5)
     tree.loadedPages.length = 0
     const cachedCatalog = Object.freeze({
-      scanDirectory: async (
+      scanDirectoryUnordered: async (
         directoryId: Uint8Array,
         onPage: CatalogScanPageVisitor,
-        options: CatalogScanOptions = {},
+        options: CatalogRequestOptions = {},
       ) => {
         const delivered = new Set<number>()
-        if (options.cachedFirst && encodeBase64Url(directoryId) === tree.rootIdText) {
+        if (encodeBase64Url(directoryId) === tree.rootIdText) {
           delivered.add(page5.pageIndex)
           if (onPage(page5) === 'stop') return
         }
-        await tree.catalog.scanDirectory(
+        await tree.catalog.scanDirectoryUnordered(
           directoryId,
           page => (delivered.has(page.pageIndex) ? 'continue' : onPage(page)),
           options,

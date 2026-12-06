@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   CatalogClientError,
   type CatalogClient,
-  type CatalogScanOptions,
+  type CatalogRequestOptions,
   type CatalogScanPageVisitor,
 } from '../../src/catalog/client'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
@@ -112,23 +112,21 @@ function makeBrowseTree(rootPages: readonly (readonly ProbeNodeSpec[])[]) {
     const idText = encodeBase64Url(directoryId)
     return Object.freeze([...(cachedByDir.get(idText) ?? [])])
   }
-  const catalog: Pick<CatalogClient, 'scanDirectory'> = Object.freeze({
-    scanDirectory: async (
+  const catalog: Pick<CatalogClient, 'scanDirectoryUnordered'> = Object.freeze({
+    scanDirectoryUnordered: async (
       directoryId: Uint8Array,
       onPage: CatalogScanPageVisitor,
-      options: CatalogScanOptions = {},
+      options: CatalogRequestOptions = {},
     ) => {
       const cached = cachedPagesFor(directoryId)
       const cachedByIndex = new Map(cached.map(page => [page.pageIndex, page]))
       const delivered = new Set<number>()
-      if (options.cachedFirst) {
-        for (const page of cached) {
-          options.signal?.throwIfAborted()
-          delivered.add(page.pageIndex)
-          if (onPage(page) === 'stop') return
-        }
-        if (cached.length > 0 && cached.length >= cached[0]!.pageCount) return
+      for (const page of cached) {
+        options.signal?.throwIfAborted()
+        delivered.add(page.pageIndex)
+        if (onPage(page) === 'stop') return
       }
+      if (cached.length > 0 && cached.length >= cached[0]!.pageCount) return
       const firstPage = cachedByIndex.get(0) ?? await browsePage(directoryId, 0)
       if (!delivered.has(0)) {
         delivered.add(0)
@@ -189,25 +187,23 @@ function makeDriftingRootCatalog(tree: ReturnType<typeof makeBrowseTree>) {
   const gen2 = makeId(250)
   const gen2Text = encodeBase64Url(gen2)
   let liveRootReads = 0
-  const catalog: Pick<CatalogClient, 'scanDirectory'> = Object.freeze({
-    scanDirectory: async (
+  const catalog: Pick<CatalogClient, 'scanDirectoryUnordered'> = Object.freeze({
+    scanDirectoryUnordered: async (
       directoryId: Uint8Array,
       onPage: CatalogScanPageVisitor,
-      options: CatalogScanOptions = {},
+      options: CatalogRequestOptions = {},
     ) => {
       if (encodeBase64Url(directoryId) !== tree.rootIdText) {
-        await tree.catalog.scanDirectory(directoryId, onPage, options)
+        await tree.catalog.scanDirectoryUnordered(directoryId, onPage, options)
         return
       }
       const cached = tree.cachedPagesFor(directoryId)
       const cachedByIndex = new Map(cached.map(page => [page.pageIndex, page]))
       const expectedGen = cached[0]?.generationText
       const delivered = new Set<number>()
-      if (options.cachedFirst) {
-        for (const page of cached) {
-          delivered.add(page.pageIndex)
-          if (onPage(page) === 'stop') return
-        }
+      for (const page of cached) {
+        delivered.add(page.pageIndex)
+        if (onPage(page) === 'stop') return
       }
       const firstPage = cachedByIndex.get(0) ?? await tree.browsePage(directoryId, 0)
       if (!delivered.has(0)) {
@@ -511,6 +507,48 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
     })
     expect(tree.fetchedPages).toEqual([`${tree.rootIdText}#0`, `${excludedSub.idText}#0`])
   })
+})
+
+describe('deferred probe resume safety, cached probing, and budget accounting', () => {
+  it('completes remaining pages of a 2-4 page selected root on resume after resolving a hinted descendant', async () => {
+    const rootPages: ProbeNodeSpec[][] = [
+      [
+        { kind: 'file', seed: 7100, name: 'r-0-a.bin', size: 10n },
+        { kind: 'file', seed: 7101, name: 'r-0-b.bin', size: 20n },
+        {
+          kind: 'directory',
+          seed: 710,
+          name: 'excluded-sub',
+          pages: [[{ kind: 'file', seed: 711, name: 'keep.pdf', size: 99n }]],
+        },
+      ],
+      [
+        { kind: 'file', seed: 7102, name: 'r-1-a.bin', size: 30n },
+      ],
+    ]
+    const tree = makeBrowseTree(rootPages)
+    const excludedSub = tree.entry(710)
+    const keep = tree.entry(711)
+
+    const policy = new SelectionPolicy(true)
+    policy.set(excludedSub, [tree.rootIdText], false)
+    policy.set(keep, [tree.rootIdText, excludedSub.idText], true)
+
+    const shape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      policy.snapshot(),
+      new AbortController().signal,
+    )
+    expect(shape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 4,
+      knownBytes: 159n,
+      complete: true,
+    })
+  })
 
   it('rejects immediately without cross-generation splicing if a deferred parent switches generation on fallback resume', async () => {
     const tree = makeBrowseTree([
@@ -572,5 +610,72 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
       exactBytes: 512n,
     })
     expect(tree.fetchedPages).toEqual([])
+  })
+
+  it('does not double-charge fallback budget when resuming deferred guided ancestors', async () => {
+    // Four nested 2-page guided ancestors defer on page 0 before a stale hint misses at leaf d4.
+    // Resuming those already-admitted ancestors must not consume the 4-directory fallback budget,
+    // so four unhinted sibling directories on root page 1 still resolve cleanly.
+    const tree = makeBrowseTree([
+      [
+        {
+          kind: 'directory',
+          seed: 910,
+          name: 'd1',
+          pages: [
+            [{
+              kind: 'directory',
+              seed: 911,
+              name: 'd2',
+              pages: [
+                [{
+                  kind: 'directory',
+                  seed: 912,
+                  name: 'd3',
+                  pages: [
+                    [{ kind: 'directory', seed: 913, name: 'd4', pages: [[]] }],
+                    [{ kind: 'file', seed: 914, name: 'd3-tail.txt', size: 1n }],
+                  ],
+                }],
+                [{ kind: 'file', seed: 915, name: 'd2-tail.txt', size: 1n }],
+              ],
+            }],
+            [{ kind: 'file', seed: 916, name: 'd1-tail.txt', size: 1n }],
+          ],
+        },
+      ],
+      [
+        { kind: 'directory', seed: 920, name: 'sib-1', pages: [[]] },
+        { kind: 'directory', seed: 921, name: 'sib-2', pages: [[]] },
+        { kind: 'directory', seed: 922, name: 'sib-3', pages: [[]] },
+        {
+          kind: 'directory',
+          seed: 923,
+          name: 'sib-4',
+          pages: [[{ kind: 'file', seed: 924, name: 'found.bin', size: 88n }]],
+        },
+      ],
+    ])
+    const d1 = tree.entry(910)
+    const d2 = tree.entry(911)
+    const d3 = tree.entry(912)
+    const d4 = tree.entry(913)
+    const found = tree.entry(924)
+
+    const stalePolicy = makeStaleHintPolicy([
+      { kind: 'file', entry: found, ancestry: [tree.rootIdText, d1.idText, d2.idText, d3.idText, d4.idText] },
+    ])
+    const shape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      stalePolicy,
+      new AbortController().signal,
+    )
+    expect(shape).toEqual({
+      kind: 'single-file',
+      file: found,
+      sourcePath: ['sib-4', 'found.bin'],
+      exactBytes: 88n,
+    })
   })
 })

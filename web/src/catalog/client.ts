@@ -6,8 +6,8 @@ import {
 import {
   findDirectoryEntry,
   streamDirectoryPages,
+  streamDirectoryPagesUnordered,
   type CatalogEntryMatch,
-  type CatalogScanOptions,
   type CatalogScanPageVisitor,
 } from './entry-lookup'
 import {
@@ -42,7 +42,6 @@ export { type CatalogBrowseSession } from './browse-cursor'
 export type {
   CatalogEntryMatch,
   CatalogScanAction,
-  CatalogScanOptions,
   CatalogScanPageVisitor,
 } from './entry-lookup'
 export {
@@ -86,9 +85,10 @@ interface DirectoryLoadCall {
  *   all cached uncommitted pages (including non-contiguous pages) and in-flight RPCs.
  * - `browsePage` / `createBrowseSession`: on-demand forward cursor reads backed
  *   by the bounded 16 MiB browse LRU and session-scoped next-page prefetch.
- * - `scanDirectory` / `findEntry`: non-polluting pipelined streaming reads for
- *   selection probing and sorted single-entry lookup (publishing only matched
- *   lookup pages + parked cursors into the browse cache).
+ * - `scanDirectory` / `scanDirectoryUnordered` / `findEntry`: non-polluting
+ *   pipelined streaming reads — strictly ascending for ordered consumers and
+ *   sorted single-entry lookup, or unordered cached-first for order-independent
+ *   selection shape probing.
  */
 export class CatalogClient {
   readonly #fetcher: CatalogPageFetcher
@@ -158,20 +158,36 @@ export class CatalogClient {
   }
 
   /**
-   * Streams authenticated pages for a directory using bounded pipelining and
-   * shared in-flight deduplication without polluting the browse LRU. Callers
-   * that do not require strict page-0 ordering can pass `cachedFirst: true` to
-   * visit verified cached pages first in 0 RTT before fetching uncached gaps.
+   * Streams authenticated pages for a directory in strictly ascending
+   * `pageIndex` order (`0 .. pageCount - 1`) using bounded pipelining and
+   * shared in-flight deduplication without polluting the browse LRU.
    */
   async scanDirectory(
     directoryId: Uint8Array,
     onPage: CatalogScanPageVisitor,
-    options: CatalogScanOptions = {},
+    options: CatalogRequestOptions = {},
   ): Promise<void> {
     this.#fetcher.state.requireOpen()
     options.signal?.throwIfAborted()
     const directoryIdText = identityText(directoryId, 'directory ID')
     await streamDirectoryPages(this.#fetcher, directoryId.slice(), directoryIdText, onPage, options)
+  }
+
+  /**
+   * Streams authenticated pages for order-independent consumers (such as
+   * selection shape probing), delivering already-verified cached pages
+   * (including sparse browse LRU pages) first in 0 RTT before fetching missing
+   * pages over the network without duplicate `pageIndex` callbacks.
+   */
+  async scanDirectoryUnordered(
+    directoryId: Uint8Array,
+    onPage: CatalogScanPageVisitor,
+    options: CatalogRequestOptions = {},
+  ): Promise<void> {
+    this.#fetcher.state.requireOpen()
+    options.signal?.throwIfAborted()
+    const directoryIdText = identityText(directoryId, 'directory ID')
+    await streamDirectoryPagesUnordered(this.#fetcher, directoryId.slice(), directoryIdText, onPage, options)
   }
 
   /**

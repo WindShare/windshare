@@ -13,17 +13,6 @@ import type { CatalogEntry, CatalogPage } from './records'
 export type CatalogScanAction = 'continue' | 'stop'
 export type CatalogScanPageVisitor = (page: CatalogPage) => CatalogScanAction
 
-export interface CatalogScanOptions {
-  readonly signal?: AbortSignal
-  /**
-   * Delivers already-verified cached pages (including sparse pages retained in
-   * the browse LRU after early pages were evicted) before streaming uncached
-   * pages from page 0, without invoking `onPage` twice for the same page index.
-   */
-  readonly cachedFirst?: boolean
-  readonly explicitRetry?: boolean
-}
-
 export interface CatalogEntryMatch {
   readonly entry: CatalogEntry
   readonly page: CatalogPage
@@ -39,11 +28,15 @@ type InternalScanVisitor = (
   freshValidator: DirectoryPageChainValidator | undefined,
 ) => CatalogScanAction
 
+interface InternalScanOptions extends CatalogRequestOptions {
+  readonly unordered: boolean
+}
+
 interface ScanState {
   readonly directoryId: Uint8Array<ArrayBuffer>
   readonly directoryIdText: string
   readonly onPage: InternalScanVisitor
-  readonly cachedFirst: boolean
+  readonly unordered: boolean
   readonly explicitRetry: boolean
   startEpoch: number
   readonly validator: DirectoryPageChainValidator
@@ -177,17 +170,40 @@ export function lookupCachedEntry(
 }
 
 /**
- * Streams authenticated directory pages in ascending pageIndex order over the
- * unified `CatalogPageFetcher` without populating the browse LRU.
+ * Streams authenticated directory pages in strictly ascending `pageIndex` order
+ * (`0 .. pageCount - 1`) over the unified `CatalogPageFetcher` without
+ * populating the browse LRU.
  */
 export async function streamDirectoryPages(
   fetcher: CatalogPageFetcher,
   directoryId: Uint8Array<ArrayBuffer>,
   directoryIdText: string,
   onPage: CatalogScanPageVisitor,
-  options: CatalogScanOptions = {},
+  options: CatalogRequestOptions = {},
 ): Promise<void> {
-  await runDirectoryScan(fetcher, directoryId, directoryIdText, (page) => onPage(page), options)
+  await runDirectoryScan(fetcher, directoryId, directoryIdText, (page) => onPage(page), {
+    ...options,
+    unordered: false,
+  })
+}
+
+/**
+ * Streams authenticated directory pages without ordering guarantees, delivering
+ * already-verified cached pages (including sparse pages retained in the browse
+ * LRU) first in 0 RTT before fetching any remaining uncached pages. Each page
+ * index is delivered at most once.
+ */
+export async function streamDirectoryPagesUnordered(
+  fetcher: CatalogPageFetcher,
+  directoryId: Uint8Array<ArrayBuffer>,
+  directoryIdText: string,
+  onPage: CatalogScanPageVisitor,
+  options: CatalogRequestOptions = {},
+): Promise<void> {
+  await runDirectoryScan(fetcher, directoryId, directoryIdText, (page) => onPage(page), {
+    ...options,
+    unordered: true,
+  })
 }
 
 /**
@@ -245,6 +261,7 @@ export async function findDirectoryEntry(
     {
       signal,
       ...(options.explicitRetry ? { explicitRetry: true } : {}),
+      unordered: false,
     },
   )
   return matched
@@ -255,7 +272,7 @@ async function runDirectoryScan(
   directoryId: Uint8Array<ArrayBuffer>,
   directoryIdText: string,
   onPage: InternalScanVisitor,
-  options: CatalogScanOptions,
+  options: InternalScanOptions,
 ): Promise<void> {
   const signal = options.signal ?? NEVER_ABORTED_SIGNAL
   const explicitRetry = options.explicitRetry ?? false
@@ -266,7 +283,7 @@ async function runDirectoryScan(
     directoryId,
     directoryIdText,
     onPage,
-    cachedFirst: options.cachedFirst ?? false,
+    unordered: options.unordered,
     explicitRetry,
     startEpoch: fetcher.state.directoryEpoch(directoryIdText),
     validator: new DirectoryPageChainValidator({
@@ -315,7 +332,7 @@ function deliverLocalScanPrefix(
   fetcher: CatalogPageFetcher,
   scan: ScanState,
 ): boolean {
-  if (scan.cachedFirst && deliverCachedPagesFirst(fetcher, scan)) {
+  if (scan.unordered && deliverCachedPagesFirst(fetcher, scan)) {
     return true
   }
   const localFirst = fetcher.state.peekUncommittedPage(scan.directoryIdText, 0)
@@ -381,7 +398,7 @@ async function scanRemoteRemainder(fetcher: CatalogPageFetcher, scan: ScanState)
       // after deep-browse eviction keeps repeated checkbox toggles in subfolders
       // at 0 RTT without letting multi-page scans pollute the browse LRU.
       if (
-        scan.cachedFirst &&
+        scan.unordered &&
         scan.directoryIdText === fetcher.state.descriptor.syntheticRootId &&
         firstPage.pageCount === 1
       ) {
