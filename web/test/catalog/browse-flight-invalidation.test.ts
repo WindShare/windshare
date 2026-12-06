@@ -9,6 +9,7 @@ import {
 import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import {
+  cachedPageIndicesViaSession,
   createSignedCatalogFixture,
   signedCatalogIdentity,
   type SealedCatalogPage,
@@ -224,7 +225,7 @@ describe('in-flight browse epoch invalidation convergence', () => {
 
       releasePage1.resolve()
       await expect(inFlightPage1).rejects.toBeInstanceOf(DirectoryFailureError)
-      expect(client.peekCachedPages(dirId)).toEqual([])
+      expect(cachedPageIndicesViaSession(client, dirId, 3)).toEqual([])
     } finally {
       client.close()
       fixture.close()

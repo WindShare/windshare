@@ -9,7 +9,9 @@ import {
 } from '../../src/catalog/page-store'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import {
+  cachedPageIndicesViaSession,
   createSignedCatalogFixture,
+  peekCachedPageViaSession,
   signedCatalogIdentity,
   type SealedCatalogPage,
   type SignedCatalogFixture,
@@ -142,10 +144,10 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       const committed = await wideLoad
       expect(committed.pageCount).toBe(4)
 
-      // Revisiting the committed directory hits both peekCachedPage and peekCachedPages synchronously.
-      expect(client.peekCachedPages(dirId).map(page => page.pageIndex)).toEqual([0, 1, 2, 3])
-      expect(client.peekCachedPage(dirId, 0)?.pageIndex).toBe(0)
-      expect(client.peekCachedPage(dirId, 3)?.pageIndex).toBe(3)
+      // Revisiting the committed directory hits BrowseSession.peekCachedPage synchronously.
+      expect(cachedPageIndicesViaSession(client, dirId, 4)).toEqual([0, 1, 2, 3])
+      expect(peekCachedPageViaSession(client, dirId, 0)?.pageIndex).toBe(0)
+      expect(peekCachedPageViaSession(client, dirId, 3)?.pageIndex).toBe(3)
     } finally {
       client.close()
       fixture.close()
@@ -272,8 +274,8 @@ describe('catalog failure-store and browse-cache state coordination', () => {
       const committed = await wideLoad
       expect(committed.pageCount).toBe(3)
       expect(store.loadFailure(dirIdText)).toBeUndefined()
-      expect(client.peekCachedPage(dirId, 0)?.pageIndex).toBe(0)
-      expect(client.peekCachedPage(dirId, 2)?.pageIndex).toBe(2)
+      expect(peekCachedPageViaSession(client, dirId, 0)?.pageIndex).toBe(0)
+      expect(peekCachedPageViaSession(client, dirId, 2)?.pageIndex).toBe(2)
     } finally {
       client.close()
       fixture.close()
@@ -358,7 +360,7 @@ describe('catalog failure-store and browse-cache state coordination', () => {
         kind: 'local-storage',
         message: 'clearFailure fault',
       })
-      expect(client.peekCachedPage(dirErr, 0)).toBeUndefined()
+      expect(peekCachedPageViaSession(client, dirErr, 0)).toBeUndefined()
       expect(store.loadFailure(dirErrText)).toBeDefined()
     } finally {
       client.close()

@@ -9,7 +9,9 @@ import { SelectionPolicy } from '../../src/catalog/selection'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { inspectSelectionShape } from '../../src/transfer/discovery'
 import {
+  cachedPageIndicesViaSession,
   createSignedCatalogFixture,
+  peekCachedPageViaSession,
   signedCatalogIdentity,
   type SealedCatalogPage,
   type SignedCatalogFixture,
@@ -259,7 +261,7 @@ describe('JoinedBrowserShare browse session prefetch and unified cache facade', 
     }
   })
 
-  it('serves committed directory pages through peekCachedPages so selection shape probing takes 0 browsePage calls', async () => {
+  it('serves committed directory pages through cached-first scanDirectory so selection shape probing takes 0 browsePage calls', async () => {
     const fixture = createSignedCatalogFixture()
     const rootId = fixture.descriptor.syntheticRoot
     const rootPages = await sealDirectoryPages(fixture, rootId, signedCatalogIdentity(0x45), 4, 0x70)
@@ -278,9 +280,9 @@ describe('JoinedBrowserShare browse session prefetch and unified cache facade', 
     try {
       const committed = await catalog.loadDirectory(rootId)
       expect(committed.pageCount).toBe(4)
-      expect(catalog.peekCachedPages(rootId).map(page => page.pageIndex)).toEqual([0, 1, 2, 3])
+      expect(cachedPageIndicesViaSession(catalog, rootId, 4)).toEqual([0, 1, 2, 3])
 
-      const lastPage = catalog.peekCachedPage(rootId, 3)!
+      const lastPage = peekCachedPageViaSession(catalog, rootId, 3)!
       const targetEntry = lastPage.entries[0]!
       const policy = new SelectionPolicy(false)
       policy.set(targetEntry, [fixture.descriptor.syntheticRootId], true)

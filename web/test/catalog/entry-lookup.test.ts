@@ -23,7 +23,9 @@ import type { CatalogEntry, CatalogPage } from '../../src/catalog/records'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { initialReceiveState, transitionReceiveState, type SourceRevisionFailure } from '../../src/transfer/state'
 import {
+  cachedPageIndicesViaSession,
   createSignedCatalogFixture,
+  peekCachedPageViaSession,
   signedCatalogIdentity,
   type SealedCatalogPage,
   type SignedCatalogFixture,
@@ -293,7 +295,7 @@ describe('CatalogClient.findEntry pipelined lookup and cache integration', () =>
       expect(match?.page.pageIndex).toBe(4)
 
       // Only matched page 4 is published into the browse LRU (pages 0..3 did not pollute cache).
-      expect(client.peekCachedPages(dirId).map((page) => page.pageIndex)).toEqual([4])
+      expect(cachedPageIndicesViaSession(client, dirId, 6)).toEqual([4])
       // Speculative pages beyond page 4 that had started were aborted on match.
       expect(aborted.every((idx) => idx > 4)).toBe(true)
 
@@ -339,13 +341,13 @@ describe('CatalogClient.findEntry pipelined lookup and cache integration', () =>
       // Missing name < 'delta.txt' stops on page 0 without writing page 0 into browseCache.
       await expect(client.findEntry(dirId, 'alpha.txt')).resolves.toBeUndefined()
       expect(fetched).toEqual([0])
-      expect(client.peekCachedPages(dirId)).toEqual([])
+      expect(cachedPageIndicesViaSession(client, dirId, 3)).toEqual([])
 
       // Hit on page 0 stops on page 0 and publishes page 0 into browseCache.
       const hit = await client.findEntry(dirId, 'delta.txt')
       expect(hit?.entry.name).toBe('delta.txt')
       expect(fetched).toEqual([0, 0])
-      expect(client.peekCachedPages(dirId).map((p) => p.pageIndex)).toEqual([0])
+      expect(cachedPageIndicesViaSession(client, dirId, 3)).toEqual([0])
 
       // Subsequent lookup on page 0 (hit or miss before 'delta.txt') resolves in 0 RTT.
       expect((await client.findEntry(dirId, 'delta.txt'))?.entry.name).toBe('delta.txt')
@@ -396,7 +398,7 @@ describe('CatalogClient.findEntry pipelined lookup and cache integration', () =>
     try {
       await client.loadDirectory(committedDir)
       await client.browsePage(sparseDir, 2)
-      expect(client.peekCachedPages(sparseDir).map((p) => p.pageIndex)).toEqual([2])
+      expect(cachedPageIndicesViaSession(client, sparseDir, 3)).toEqual([2])
 
       fetches = 0
       expect((await client.findEntry(committedDir, 'item-04.bin'))?.page.pageIndex).toBe(4)
@@ -495,7 +497,7 @@ describe('CatalogClient.findEntry pipelined lookup and cache integration', () =>
       const retried = await client.findEntry(retryDir, 'item-01.bin', { explicitRetry: true })
       expect(retried?.entry.name).toBe('item-01.bin')
       expect(retried?.page.pageIndex).toBe(1)
-      expect(client.peekCachedPage(retryDir, 1)?.pageIndex).toBe(1)
+      expect(peekCachedPageViaSession(client, retryDir, 1)?.pageIndex).toBe(1)
 
       // 2b. Non-retryable DirectoryFailure rejects without retrying even when explicitRetry is true.
       const permanentDir = signedCatalogIdentity(0x3a)
@@ -683,7 +685,7 @@ describe('JoinedBrowserShare.findEntry and findReplacementFile integration', () 
       controller.abort(new DOMException('Cancelled lookup', 'AbortError'))
       await expect(lookup).rejects.toMatchObject({ name: 'AbortError' })
       expect(abortedPages).toContain(1)
-      expect(client.peekCachedPages(dirId)).toEqual([])
+      expect(cachedPageIndicesViaSession(client, dirId, 6)).toEqual([])
     } finally {
       client.close()
       fixture.close()

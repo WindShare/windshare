@@ -167,13 +167,12 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
       return page
     },
     browsePage,
-    peekCachedPages: () => Object.freeze([]),
     scanDirectory: async (
       directoryId: Uint8Array,
       onPage: CatalogScanPageVisitor,
       options: CatalogScanOptions = {},
     ) => {
-      const firstPage = options.firstPage ?? await browsePage(directoryId, 0)
+      const firstPage = await browsePage(directoryId, 0)
       if (onPage(firstPage) === 'stop') return
       for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
         options.signal?.throwIfAborted()
@@ -502,13 +501,12 @@ function treeWithFirstDirectoryFailure(failureForFirst: Error) {
     },
     page: (committed: CommittedDirectory, pageIndex: number) => tree.catalog.page(committed, pageIndex),
     browsePage,
-    peekCachedPages: () => Object.freeze([]),
     scanDirectory: async (
       directoryId: Uint8Array,
       onPage: CatalogScanPageVisitor,
       options: CatalogScanOptions = {},
     ) => {
-      const firstPage = options.firstPage ?? await browsePage(directoryId, 0)
+      const firstPage = await browsePage(directoryId, 0)
       if (onPage(firstPage) === 'stop') return
       for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
         options.signal?.throwIfAborted()
@@ -794,10 +792,22 @@ describe('folder offer probing and directory failure tolerance', () => {
     const page5 = await tree.catalog.browsePage(tree.descriptor.syntheticRoot, 5)
     tree.loadedPages.length = 0
     const cachedCatalog = Object.freeze({
-      browsePage: tree.catalog.browsePage,
-      peekCachedPages: (dirId: Uint8Array) =>
-        encodeBase64Url(dirId) === tree.rootIdText ? [page5] : [],
-      scanDirectory: tree.catalog.scanDirectory,
+      scanDirectory: async (
+        directoryId: Uint8Array,
+        onPage: CatalogScanPageVisitor,
+        options: CatalogScanOptions = {},
+      ) => {
+        const delivered = new Set<number>()
+        if (options.cachedFirst && encodeBase64Url(directoryId) === tree.rootIdText) {
+          delivered.add(page5.pageIndex)
+          if (onPage(page5) === 'stop') return
+        }
+        await tree.catalog.scanDirectory(
+          directoryId,
+          page => (delivered.has(page.pageIndex) ? 'continue' : onPage(page)),
+          options,
+        )
+      },
     })
     const policy = new SelectionPolicy(false)
     policy.set(tree.entry(145), [tree.rootIdText], true)

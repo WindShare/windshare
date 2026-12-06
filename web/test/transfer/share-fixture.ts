@@ -76,8 +76,6 @@ export function makeShareFixture(files: readonly {
   const catalog = Object.freeze({
     loadDirectory: async () => committed,
     page: async () => page,
-    browsePage: async () => page,
-    peekCachedPages: () => Object.freeze([]),
     scanDirectory: async (_dirId: Uint8Array, onPage: (value: CatalogPage) => 'continue' | 'stop') => {
       onPage(page)
     },

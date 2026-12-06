@@ -15,7 +15,12 @@ export type CatalogScanPageVisitor = (page: CatalogPage) => CatalogScanAction
 
 export interface CatalogScanOptions {
   readonly signal?: AbortSignal
-  readonly firstPage?: CatalogPage
+  /**
+   * Delivers already-verified cached pages (including sparse pages retained in
+   * the browse LRU after early pages were evicted) before streaming uncached
+   * pages from page 0, without invoking `onPage` twice for the same page index.
+   */
+  readonly cachedFirst?: boolean
   readonly explicitRetry?: boolean
 }
 
@@ -38,10 +43,13 @@ interface ScanState {
   readonly directoryId: Uint8Array<ArrayBuffer>
   readonly directoryIdText: string
   readonly onPage: InternalScanVisitor
+  readonly cachedFirst: boolean
   readonly explicitRetry: boolean
   startEpoch: number
   readonly validator: DirectoryPageChainValidator
   readonly signal: AbortSignal
+  readonly deliveredPages: Set<number>
+  cachedGeneration: string | undefined
   firstPage: CatalogPage | undefined
   nextPageIndex: number
 }
@@ -258,6 +266,7 @@ async function runDirectoryScan(
     directoryId,
     directoryIdText,
     onPage,
+    cachedFirst: options.cachedFirst ?? false,
     explicitRetry,
     startEpoch: fetcher.state.directoryEpoch(directoryIdText),
     validator: new DirectoryPageChainValidator({
@@ -265,17 +274,13 @@ async function runDirectoryScan(
       checkPageUniqueness: true,
     }),
     signal,
+    deliveredPages: new Set(),
+    cachedGeneration: undefined,
     firstPage: undefined,
     nextPageIndex: 0,
   }
-  const suppliedFirstPage =
-    options.firstPage !== undefined &&
-    options.firstPage.directoryIdText === directoryIdText &&
-    options.firstPage.pageIndex === 0
-      ? options.firstPage
-      : undefined
   const initialDone = await runScanGuarded(fetcher, scan, async () =>
-    deliverLocalScanPrefix(fetcher, scan, suppliedFirstPage),
+    deliverLocalScanPrefix(fetcher, scan),
   )
   if (initialDone) return
 
@@ -293,11 +298,13 @@ function scanCommitted(
   startPageIndex: number,
   onPage: InternalScanVisitor,
   signal: AbortSignal,
+  deliveredPages?: ReadonlySet<number>,
 ): boolean {
   const committed = fetcher.state.store.loadDirectory(directoryIdText)
   if (committed === undefined) return false
   for (let pageIndex = startPageIndex; pageIndex < committed.pageCount; pageIndex += 1) {
     signal.throwIfAborted()
+    if (deliveredPages?.has(pageIndex)) continue
     const page = fetcher.state.loadCommittedPage(committed, pageIndex, signal)
     if (onPage(page, undefined) === 'stop') return true
   }
@@ -307,15 +314,32 @@ function scanCommitted(
 function deliverLocalScanPrefix(
   fetcher: CatalogPageFetcher,
   scan: ScanState,
-  suppliedFirstPage: CatalogPage | undefined,
 ): boolean {
-  const localFirst = suppliedFirstPage ?? fetcher.state.peekUncommittedPage(scan.directoryIdText, 0)
+  if (scan.cachedFirst && deliverCachedPagesFirst(fetcher, scan)) {
+    return true
+  }
+  const localFirst = fetcher.state.peekUncommittedPage(scan.directoryIdText, 0)
   if (localFirst === undefined) return false
   scan.firstPage = localFirst
   if (deliverScanPage(fetcher, scan, localFirst)) return true
   scan.nextPageIndex = 1
   if (replayCachedScanTail(fetcher, scan)) return true
   return scan.nextPageIndex >= localFirst.pageCount
+}
+
+function deliverCachedPagesFirst(
+  fetcher: CatalogPageFetcher,
+  scan: ScanState,
+): boolean {
+  const cached = fetcher.state.browseCache.cachedPages(scan.directoryIdText)
+  if (cached.length === 0) return false
+  for (const page of cached) {
+    scan.signal.throwIfAborted()
+    scan.cachedGeneration ??= page.generationText
+    scan.deliveredPages.add(page.pageIndex)
+    if (scan.onPage(page, undefined) === 'stop') return true
+  }
+  return cached.length >= cached[0]!.pageCount
 }
 
 function replayCachedScanTail(fetcher: CatalogPageFetcher, scan: ScanState): boolean {
@@ -352,6 +376,17 @@ async function scanRemoteRemainder(fetcher: CatalogPageFetcher, scan: ScanState)
     const stopped = deliverScanPage(fetcher, scan, firstPage)
     if (isScanFresh(fetcher, scan)) {
       fetcher.state.clearSupersededFailure(scan.directoryIdText)
+      // A single-page synthetic root is the entry anchor for every probe (most
+      // commonly a single-folder wrapper). Refilling that single tiny page once
+      // after deep-browse eviction keeps repeated checkbox toggles in subfolders
+      // at 0 RTT without letting multi-page scans pollute the browse LRU.
+      if (
+        scan.cachedFirst &&
+        scan.directoryIdText === fetcher.state.descriptor.syntheticRootId &&
+        firstPage.pageCount === 1
+      ) {
+        fetcher.state.publishVerifiedBrowsePage(scan.directoryIdText, firstPage, scan.validator)
+      }
     }
     if (stopped) return
     scan.nextPageIndex = 1
@@ -364,13 +399,21 @@ async function scanRemoteRemainder(fetcher: CatalogPageFetcher, scan: ScanState)
 function deliverScanIfCommitted(fetcher: CatalogPageFetcher, scan: ScanState): boolean {
   const committed = fetcher.state.store.loadDirectory(scan.directoryIdText)
   if (committed === undefined) return false
-  if (scan.firstPage !== undefined && committed.generationText !== scan.firstPage.generationText) {
+  const expectedGeneration = scan.firstPage?.generationText ?? scan.cachedGeneration
+  if (expectedGeneration !== undefined && committed.generationText !== expectedGeneration) {
     throw new CatalogProtocolViolation(
       new CatalogClientError('Catalog directory switched generation within the same share instance'),
     )
   }
   const startPageIndex = scan.firstPage !== undefined ? scan.nextPageIndex : 0
-  return scanCommitted(fetcher, scan.directoryIdText, startPageIndex, scan.onPage, scan.signal)
+  return scanCommitted(
+    fetcher,
+    scan.directoryIdText,
+    startPageIndex,
+    scan.onPage,
+    scan.signal,
+    scan.deliveredPages,
+  )
 }
 
 async function pipelineRemainingScanPages(
@@ -430,7 +473,16 @@ function deliverScanPage(
   page: CatalogPage,
 ): boolean {
   scan.signal.throwIfAborted()
+  if (scan.cachedGeneration !== undefined && page.generationText !== scan.cachedGeneration) {
+    throw new CatalogProtocolViolation(
+      new CatalogClientError('Catalog directory switched generation within the same share instance'),
+    )
+  }
   fetcher.state.acceptValidatedPage(scan.validator, page)
+  if (scan.deliveredPages.has(page.pageIndex)) {
+    return false
+  }
+  scan.deliveredPages.add(page.pageIndex)
   return scan.onPage(page, isScanFresh(fetcher, scan) ? scan.validator : undefined) === 'stop'
 }
 

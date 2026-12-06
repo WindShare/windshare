@@ -158,31 +158,10 @@ export class CatalogClient {
   }
 
   /**
-   * Synchronously peeks a verified in-memory page across committed transfer
-   * storage and the browse LRU without I/O or LRU mutation.
-   */
-  peekCachedPage(directoryId: Uint8Array, pageIndex: number): CatalogPage | undefined {
-    if (this.#fetcher.state.closed) return undefined
-    const directoryIdText = identityText(directoryId, 'directory ID')
-    requireNonNegativePageIndex(pageIndex)
-    return this.#fetcher.state.peekPage(directoryIdText, pageIndex)
-  }
-
-  /**
-   * Synchronously returns all verified in-memory pages currently cached for a
-   * directory across committed transfer storage and the browse LRU, in ascending
-   * pageIndex order without I/O or LRU mutation.
-   */
-  peekCachedPages(directoryId: Uint8Array): readonly CatalogPage[] {
-    if (this.#fetcher.state.closed) return Object.freeze([])
-    const directoryIdText = identityText(directoryId, 'directory ID')
-    return this.#fetcher.state.peekPages(directoryIdText)
-  }
-
-  /**
-   * Streams authenticated pages for a directory in ascending pageIndex order
-   * using bounded pipelining and shared in-flight deduplication without writing
-   * scanned pages into the browse LRU.
+   * Streams authenticated pages for a directory using bounded pipelining and
+   * shared in-flight deduplication without polluting the browse LRU. Callers
+   * that do not require strict page-0 ordering can pass `cachedFirst: true` to
+   * visit verified cached pages first in 0 RTT before fetching uncached gaps.
    */
   async scanDirectory(
     directoryId: Uint8Array,

@@ -95,25 +95,6 @@ export class CatalogState {
   }
 
   /**
-   * Synchronously returns all verified in-memory pages currently cached for a
-   * directory (committed transfer storage first, then browse LRU) in ascending
-   * pageIndex order without perturbing LRU recency.
-   */
-  peekPages(directoryIdText: string): readonly CatalogPage[] {
-    if (this.#closed) return Object.freeze([])
-    const committed = this.store.loadDirectory(directoryIdText)
-    if (committed !== undefined) {
-      const pages: CatalogPage[] = []
-      for (let pageIndex = 0; pageIndex < committed.pageCount; pageIndex += 1) {
-        const page = this.store.loadPage(committed, pageIndex)
-        if (page !== undefined) pages.push(page)
-      }
-      return Object.freeze(pages)
-    }
-    return this.browseCache.cachedPages(directoryIdText)
-  }
-
-  /**
    * Synchronously reads a cached page (committed store first, then browse LRU
    * with recency touch) or throws RangeError when pageIndex exceeds known bounds.
    */

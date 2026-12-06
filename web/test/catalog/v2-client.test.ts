@@ -21,7 +21,11 @@ import {
 import { contentPayload } from '../protocol/delivery-vectors'
 import { b64ToBytes, loadVectorFile, type VectorCase } from '../vectors'
 import { createSignedRootCollisionFixture } from './signed-root-collision-fixture'
-import { createSignedCatalogFixture, signedCatalogIdentity } from './signed-catalog-fixture'
+import {
+  createSignedCatalogFixture,
+  peekCachedPageViaSession,
+  signedCatalogIdentity,
+} from './signed-catalog-fixture'
 import { runSignedCatalogOwnershipProbe } from './signed-catalog-ownership-probe'
 
 interface IdentityVector extends VectorCase {
@@ -292,8 +296,8 @@ describe('v2 catalog multi-receiver ownership', () => {
       await Promise.resolve()
 
       expect(store.loadDirectory(committed.directoryIdText)).toEqual(committed)
-      expect(client.peekCachedPage(directoryId, 0)?.pageIndex).toBe(0)
-      expect(client.peekCachedPage(directoryId, 1)?.pageIndex).toBe(1)
+      expect(peekCachedPageViaSession(client, directoryId, 0)?.pageIndex).toBe(0)
+      expect(peekCachedPageViaSession(client, directoryId, 1)?.pageIndex).toBe(1)
     } finally {
       client.close()
       fixture.close()

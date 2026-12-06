@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { CatalogClient, DirectoryFailureError } from '../../src/catalog/client'
 import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
 import {
+  cachedPageIndicesViaSession,
   createSignedCatalogFixture,
   signedCatalogIdentity,
   type SealedCatalogPage,
@@ -95,7 +96,7 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
       for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
         await client.browsePage(dirId, pageIndex)
       }
-      expect(client.peekCachedPages(dirId).map(page => page.pageIndex)).toEqual([2, 3, 4])
+      expect(cachedPageIndicesViaSession(client, dirId, 5)).toEqual([2, 3, 4])
 
       fetched.length = 0
       const committed = await client.loadDirectory(dirId)
@@ -103,7 +104,7 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
       expect(committed.entryCount).toBe(5)
       // Only missing pages 0 and 1 were fetched; non-contiguous cached pages 2..4 took 0 extra RPCs.
       expect(fetched).toEqual([0, 1])
-      expect(client.peekCachedPages(dirId).map(page => page.pageIndex)).toEqual([0, 1, 2, 3, 4])
+      expect(cachedPageIndicesViaSession(client, dirId, 5)).toEqual([0, 1, 2, 3, 4])
     } finally {
       client.close()
       fixture.close()

@@ -414,8 +414,6 @@ describe('ZIP writers (portable streaming & OPFS progressive)', () => {
     const catalog = Object.freeze({
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
-      browsePage: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.page,
-      peekCachedPages: () => Object.freeze([]),
       scanDirectory: async (directoryId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
         onPage(pages.get(encodeBase64Url(directoryId))!.page)
       },
@@ -670,8 +668,6 @@ describe('ZIP result-root layout integration', () => {
     const catalog = Object.freeze({
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
-      browsePage: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.page,
-      peekCachedPages: () => Object.freeze([]),
       scanDirectory: async (directoryId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
         onPage(pages.get(encodeBase64Url(directoryId))!.page)
       },
@@ -904,8 +900,6 @@ describe('ZIP result-root layout integration', () => {
     const catalog = Object.freeze({
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
-      browsePage: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.page,
-      peekCachedPages: () => Object.freeze([]),
       scanDirectory: async (directoryId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
         onPage(pages.get(encodeBase64Url(directoryId))!.page)
       },

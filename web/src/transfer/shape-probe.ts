@@ -41,20 +41,15 @@ const SHAPE_FALLBACK_DIRECTORY_LIMIT = 4
 // so deep explicitly selected targets still resolve without allowing unbounded walks.
 const SHAPE_GUIDED_DIRECTORY_LIMIT = CATALOG_PATH_DEPTH + 1
 
-export type ShapeProbeCatalog = Pick<
-  CatalogClient,
-  'browsePage' | 'peekCachedPages' | 'scanDirectory'
->
+export type ShapeProbeCatalog = Pick<CatalogClient, 'scanDirectory'>
 
-interface DirectoryScanProgress {
+interface DeferredDirectoryScan {
   readonly scannedPages: Set<number>
   readonly pageCount: number
-  readonly generationText: string
 }
 
 interface ProbeFrame extends TraversableFrame {
-  readonly firstPage?: CatalogPage
-  readonly resume?: DirectoryScanProgress
+  readonly resume?: DeferredDirectoryScan
 }
 
 interface ProbeState {
@@ -101,39 +96,7 @@ export async function inspectSelectionShape(
   if (!rootSelected && !tracker.hasRemainingTargets) {
     return Object.freeze({ kind: 'empty' })
   }
-
-  // When the root itself is unselected, let probeSelectionSubtree check verified
-  // cached pages first so selecting items on a later page of a wide root never
-  // re-fetches an evicted page 0 or thrashes the browse LRU.
-  const cachedRootPages = !rootSelected
-    ? catalog.peekCachedPages(descriptor.syntheticRoot)
-    : undefined
-  if (cachedRootPages !== undefined && cachedRootPages.length > 0) {
-    const cachedPage0 = cachedRootPages.find(page => page.pageIndex === 0)
-    return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, cachedPage0, signal)
-  }
-
-  const rootFirstPage = await catalog.browsePage(descriptor.syntheticRoot, 0, { signal })
-  if (rootFirstPage.pageCount === 1 && rootFirstPage.entries.length === 0) {
-    return Object.freeze({ kind: 'empty' })
-  }
-
-  const rootAncestry = [descriptor.syntheticRootId]
-  // Fast path: sole root file selected (multi-page roots always contain >= 2 entries).
-  if (rootFirstPage.pageCount === 1 && rootFirstPage.entries.length === 1) {
-    const sole = rootFirstPage.entries[0]
-    if (sole?.kind === 'file') {
-      if (!selection.selected(sole, rootAncestry)) return Object.freeze({ kind: 'empty' })
-      return Object.freeze({
-        kind: 'single-file',
-        file: sole,
-        sourcePath: Object.freeze([sole.name]),
-        exactBytes: sole.expectedSize,
-      })
-    }
-  }
-
-  return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, rootFirstPage, signal)
+  return probeSelectionSubtree(descriptor, catalog, selection, tracker, rootSelected, signal)
 }
 
 async function probeSelectionSubtree(
@@ -142,7 +105,6 @@ async function probeSelectionSubtree(
   selection: FrozenSelectionPolicy,
   tracker: SelectionDiscoveryTracker,
   rootSelected: boolean,
-  rootFirstPage: CatalogPage | undefined,
   signal: AbortSignal,
 ): Promise<SelectionShape> {
   const ctx: ProbeContext = {
@@ -170,7 +132,6 @@ async function probeSelectionSubtree(
     path: EMPTY_PATH,
     ancestry: [descriptor.syntheticRootId],
     selected: rootSelected,
-    ...(rootFirstPage === undefined ? {} : { firstPage: rootFirstPage }),
   }
   ctx.queues.enqueue(rootFrame, tracker.isHintedDirectory(rootFrame.ancestry))
 
@@ -179,10 +140,15 @@ async function probeSelectionSubtree(
     signal.throwIfAborted()
     const next = ctx.queues.next(tracker)
     if (next === undefined) break
-    // A selected directory enqueued only for a hinted descendant becomes redundant
-    // once that hint is satisfied elsewhere; never load its contents unless it is
-    // resuming an already-opened scan.
-    if (next.frame.selected && next.frame.firstPage === undefined && next.frame.resume === undefined && !next.guided) {
+    // A selected non-root directory enqueued only for a hinted descendant becomes
+    // redundant once that hint is satisfied elsewhere; never scan its contents
+    // unless it is resuming an already-opened scan.
+    if (
+      next.frame.selected &&
+      next.frame.ancestry.length > 1 &&
+      next.frame.resume === undefined &&
+      !next.guided
+    ) {
       continue
     }
     if (!admitProbeDirectory(next.guided, budget)) {
@@ -240,44 +206,18 @@ function recordProbeDirectoryError(
 
 async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: boolean): Promise<void> {
   const queuedGuidedChildren = new Set<string>()
-  const initialScan = dir.resume ?? (
-    !dir.selected && ctx.tracker.hasRemainingTargets
-      ? probeCachedDirectoryPages(ctx, dir, guided, queuedGuidedChildren)
-      : undefined
-  )
-  const scannedPages = initialScan?.scannedPages ?? new Set<number>()
-  const activeGeneration = initialScan?.generationText
-  const pageCount = initialScan?.pageCount ?? 1
+  const scannedPages = dir.resume?.scannedPages ?? new Set<number>()
   if (
-    initialScan !== undefined &&
-    shouldStopAfterScan(ctx, dir, guided, scannedPages, pageCount, activeGeneration, queuedGuidedChildren)
+    dir.resume !== undefined &&
+    shouldStopAfterScan(ctx, dir, guided, scannedPages, dir.resume.pageCount, queuedGuidedChildren)
   ) {
     return
   }
-  await scanUncachedDirectoryPages(ctx, dir, guided, scannedPages, activeGeneration, queuedGuidedChildren)
-}
-
-async function scanUncachedDirectoryPages(
-  ctx: ProbeContext,
-  dir: ProbeFrame,
-  guided: boolean,
-  scannedPages: Set<number>,
-  initialGeneration: string | undefined,
-  queuedGuidedChildren: Set<string>,
-): Promise<void> {
-  let activeGeneration = initialGeneration
-  let generationMismatch = false
-  let pagesSeen = 0
+  const cachedFirst = dir.resume === undefined
   try {
     await ctx.catalog.scanDirectory(
       dir.id,
       page => {
-        pagesSeen += 1
-        if (activeGeneration !== undefined && page.generationText !== activeGeneration) {
-          generationMismatch = true
-          return 'stop'
-        }
-        activeGeneration = page.generationText
         if (scannedPages.has(page.pageIndex)) return 'continue'
         scannedPages.add(page.pageIndex)
         recordProbedPageEntries(ctx, dir, page, queuedGuidedChildren)
@@ -287,22 +227,17 @@ async function scanUncachedDirectoryPages(
           guided,
           scannedPages,
           page.pageCount,
-          activeGeneration,
           queuedGuidedChildren,
         )
         return stop ? 'stop' : 'continue'
       },
       {
         signal: ctx.signal,
-        ...(dir.firstPage === undefined ? {} : { firstPage: dir.firstPage }),
+        ...(cachedFirst ? { cachedFirst: true } : {}),
       },
     )
   } catch (error) {
-    recordProbeDirectoryError(ctx, dir, pagesSeen > 0, error)
-    return
-  }
-  if (generationMismatch) {
-    throw new CatalogClientError('Catalog directory switched generation within the same share instance')
+    recordProbeDirectoryError(ctx, dir, scannedPages.size > 0, error)
   }
 }
 
@@ -312,7 +247,6 @@ function shouldStopAfterScan(
   guided: boolean,
   scannedPages: Set<number>,
   pageCount: number,
-  activeGeneration: string | undefined,
   queuedGuidedChildren: ReadonlySet<string>,
 ): boolean {
   if (!dir.selected && !ctx.tracker.hasRemainingTargets) return true
@@ -320,12 +254,8 @@ function shouldStopAfterScan(
     ctx.state.complete = false
     return true
   }
-  if (
-    guided &&
-    activeGeneration !== undefined &&
-    ctx.tracker.canDeferDirectoryScan(dir.ancestry, queuedGuidedChildren)
-  ) {
-    deferRemainingProbePages(dir, scannedPages, pageCount, activeGeneration, ctx.queues)
+  if (guided && ctx.tracker.canDeferDirectoryScan(dir.ancestry, queuedGuidedChildren)) {
+    deferRemainingProbePages(dir, scannedPages, pageCount, ctx.queues)
     return true
   }
   return false
@@ -335,7 +265,6 @@ function deferRemainingProbePages(
   dir: ProbeFrame,
   scannedPages: Set<number>,
   pageCount: number,
-  generationText: string,
   queues: DiscoveryQueues<ProbeFrame>,
 ): void {
   if (scannedPages.size >= pageCount) return
@@ -345,7 +274,7 @@ function deferRemainingProbePages(
     path: dir.path,
     ancestry: dir.ancestry,
     selected: dir.selected,
-    resume: { scannedPages, pageCount, generationText },
+    resume: { scannedPages, pageCount },
   }
   // A selected synthetic root may still need its remaining pages for
   // single-file-vs-tree disambiguation after guided targets resolve; all other
@@ -357,16 +286,6 @@ function deferRemainingProbePages(
   }
 }
 
-function requireConsistentProbeGeneration(
-  activeGeneration: string | undefined,
-  page: CatalogPage,
-): string {
-  if (activeGeneration !== undefined && page.generationText !== activeGeneration) {
-    throw new CatalogClientError('Catalog directory switched generation within the same share instance')
-  }
-  return page.generationText
-}
-
 function recordProbedPageEntries(
   ctx: ProbeContext,
   dir: ProbeFrame,
@@ -376,36 +295,6 @@ function recordProbedPageEntries(
   for (const entry of page.entries) {
     recordProbedEntry(ctx, dir, entry, queuedGuidedChildren)
   }
-}
-
-function probeCachedDirectoryPages(
-  ctx: ProbeContext,
-  dir: ProbeFrame,
-  guided: boolean,
-  queuedGuidedChildren: Set<string>,
-): DirectoryScanProgress | undefined {
-  const cached = ctx.catalog.peekCachedPages(dir.id)
-  if (cached.length === 0) return undefined
-  const expectedGeneration = dir.firstPage?.generationText ?? cached[0]!.generationText
-  const candidates = dir.firstPage === undefined ? cached : [dir.firstPage, ...cached]
-  const scannedPages = new Set<number>()
-  let pageCount = dir.firstPage?.pageCount ?? 1
-  for (const page of candidates) {
-    requireConsistentProbeGeneration(expectedGeneration, page)
-    if (scannedPages.has(page.pageIndex)) continue
-    pageCount = page.pageCount
-    scannedPages.add(page.pageIndex)
-    recordProbedPageEntries(ctx, dir, page, queuedGuidedChildren)
-    if (
-      !ctx.tracker.hasRemainingTargets ||
-      (guided && ctx.tracker.canDeferDirectoryScan(dir.ancestry, queuedGuidedChildren))
-    ) {
-      break
-    }
-  }
-  return scannedPages.size > 0
-    ? { scannedPages, pageCount, generationText: expectedGeneration }
-    : undefined
 }
 
 // Once a selected multi-page directory has already confirmed a tree shape

@@ -16,7 +16,9 @@ import { SelectionPolicy } from '../../src/catalog/selection'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { inspectSelectionShape } from '../../src/transfer/discovery'
 import {
+  cachedPageIndicesViaSession,
   createSignedCatalogFixture,
+  peekCachedPageViaSession,
   signedCatalogIdentity,
   type SealedCatalogPage,
   type SignedCatalogFixture,
@@ -291,8 +293,8 @@ describe('non-polluting pipelined selection shape scanning', () => {
       await client.browsePage(distractorCId, 0)
       const subPage0Loaded = await client.browsePage(subId, 0)
       const subPage1Loaded = await client.browsePage(subId, 1)
-      expect(client.peekCachedPages(homeId)).toEqual([])
-      expect(client.peekCachedPages(subId).map(page => page.pageIndex)).toEqual([0, 1])
+      expect(cachedPageIndicesViaSession(client, homeId, 14)).toEqual([])
+      expect(cachedPageIndicesViaSession(client, subId, 2)).toEqual([0, 1])
 
       fetched.length = 0
       maxInFlight = 0
@@ -316,9 +318,9 @@ describe('non-polluting pipelined selection shape scanning', () => {
       expect(maxInFlight).toBeGreaterThan(1)
       // SubFolder stayed hot in browse LRU (never evicted or re-fetched by scanning Home).
       expect(fetched.some(key => key.startsWith(`${subIdText}#`))).toBe(false)
-      expect(client.peekCachedPages(subId).map(page => page.pageIndex)).toEqual([0, 1])
+      expect(cachedPageIndicesViaSession(client, subId, 2)).toEqual([0, 1])
       // Non-polluting scan never wrote scanned Home pages into the browse LRU.
-      expect(client.peekCachedPages(homeId)).toEqual([])
+      expect(cachedPageIndicesViaSession(client, homeId, 14)).toEqual([])
 
       // Toggling a second checkbox in SubFolder still reads SubFolder from cache with 0 SubFolder RPCs.
       fetched.length = 0
@@ -338,7 +340,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
         complete: true,
       })
       expect(fetched.some(key => key.startsWith(`${subIdText}#`))).toBe(false)
-      expect(client.peekCachedPages(subId).map(page => page.pageIndex)).toEqual([0, 1])
+      expect(cachedPageIndicesViaSession(client, subId, 2)).toEqual([0, 1])
     } finally {
       client.close()
       fixture.close()
@@ -387,8 +389,8 @@ describe('non-polluting pipelined selection shape scanning', () => {
 
       // Deduplicated page-0 RPC and dirB remains cached because dirA committed cleanly without browse LRU churn.
       expect(page0CallsA).toBe(1)
-      expect(clientA.peekCachedPage(dirB, 0)?.pageIndex).toBe(0)
-      expect(clientA.peekCachedPages(dirA).map(page => page.pageIndex)).toEqual([0, 1])
+      expect(peekCachedPageViaSession(clientA, dirB, 0)?.pageIndex).toBe(0)
+      expect(cachedPageIndicesViaSession(clientA, dirA, 2)).toEqual([0, 1])
     } finally {
       clientA.close()
     }
@@ -455,6 +457,108 @@ describe('non-polluting pipelined selection shape scanning', () => {
       expect(failedProtocol).toBe(true)
     } finally {
       clientC.close()
+      fixture.close()
+    }
+  })
+
+  it('delivers sparse cached pages first in 0 RTT without duplicate callbacks across remote fallback or mid-scan commit', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirA = signedCatalogIdentity(0x81)
+    const dirB = signedCatalogIdentity(0x82)
+    const pagesA = await sealFileSeries(fixture, dirA, signedCatalogIdentity(0x91), 4, { prefix: 'sparse', seedBase: 0x700 })
+    const pagesB = await sealFileSeries(fixture, dirB, signedCatalogIdentity(0x92), 3, { prefix: 'commit', seedBase: 0x720 })
+
+    const loadBStarted = deferred<void>()
+    const releaseLoadB = deferred<void>()
+    let holdDirBPage0 = false
+    const fetchedA: number[] = []
+    const fetchedB: number[] = []
+
+    // Fits ~2 single-entry pages (~3.4 KiB) so browsing 0..3 of dirA evicts 0..1 and retains sparse [2, 3].
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      maximumConcurrentLoads: 1,
+      browseCacheLimits: { maxBytes: 4_000, maxCursors: 2 },
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === dirA[0]) {
+            fetchedA.push(request.pageIndex)
+            return pagesA[request.pageIndex]!.object
+          }
+          fetchedB.push(request.pageIndex)
+          if (holdDirBPage0 && request.pageIndex === 0) {
+            loadBStarted.resolve()
+            await releaseLoadB.promise
+          }
+          return pagesB[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      for (let pageIndex = 0; pageIndex < 4; pageIndex += 1) {
+        await client.browsePage(dirA, pageIndex)
+      }
+      expect(cachedPageIndicesViaSession(client, dirA, 4)).toEqual([2, 3])
+
+      // 1. Early stop on sparse cached page takes 0 RPCs.
+      fetchedA.length = 0
+      const earlySeen: number[] = []
+      await client.scanDirectory(
+        dirA,
+        page => {
+          earlySeen.push(page.pageIndex)
+          return page.pageIndex === 2 ? 'stop' : 'continue'
+        },
+        { cachedFirst: true },
+      )
+      expect(earlySeen).toEqual([2])
+      expect(fetchedA).toEqual([])
+
+      // 2. Full cachedFirst scan yields cached [2, 3] first, fetches only missing [0, 1], and never duplicates pages.
+      const fullSeen: number[] = []
+      await client.scanDirectory(
+        dirA,
+        page => {
+          fullSeen.push(page.pageIndex)
+          return 'continue'
+        },
+        { cachedFirst: true },
+      )
+      expect(fullSeen).toEqual([2, 3, 0, 1])
+      expect(fetchedA).toEqual([0, 1])
+
+      // 3. Concurrent loadDirectory commit while cachedFirst waits for primary admission delivers remaining
+      // committed pages without duplicating the already-delivered sparse cached page.
+      await client.browsePage(dirB, 2)
+      expect(cachedPageIndicesViaSession(client, dirB, 3)).toEqual([1, 2])
+
+      fetchedB.length = 0
+      holdDirBPage0 = true
+      const loadB = client.loadDirectory(dirB)
+      await loadBStarted.promise
+
+      const commitSeen: number[] = []
+      const queuedScan = client.scanDirectory(
+        dirB,
+        page => {
+          commitSeen.push(page.pageIndex)
+          return 'continue'
+        },
+        { cachedFirst: true },
+      )
+      // Sparse cached pages [1, 2] were delivered synchronously before queueing behind loadB.
+      expect(commitSeen).toEqual([1, 2])
+
+      releaseLoadB.resolve()
+      await loadB
+      await queuedScan
+      expect(commitSeen).toEqual([1, 2, 0])
+      // Only loadB fetched missing page 0; queuedScan woke up to committed storage with 0 extra RPCs.
+      expect(fetchedB).toEqual([0])
+    } finally {
+      client.close()
       fixture.close()
     }
   })

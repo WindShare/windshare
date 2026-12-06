@@ -7,7 +7,9 @@ import { SelectionPolicy } from '../../src/catalog/selection'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { inspectSelectionShape } from '../../src/transfer/discovery'
 import {
+  cachedPageIndicesViaSession,
   createSignedCatalogFixture,
+  peekCachedPageViaSession,
   signedCatalogIdentity,
   type SealedCatalogPage,
   type SignedCatalogFixture,
@@ -110,12 +112,12 @@ describe('catalog single-generation invariant', () => {
     try {
       await client.browsePage(dirId, 0)
       await client.browsePage(otherDirId, 0)
-      expect(client.peekCachedPages(dirId)).toEqual([])
+      expect(cachedPageIndicesViaSession(client, dirId, 2)).toEqual([])
 
       serveGen2 = true
       await expect(client.browsePage(dirId, 0)).rejects.toBeInstanceOf(CatalogClientError)
       expect(protocolFailures).toHaveLength(1)
-      expect(client.peekCachedPages(dirId)).toEqual([])
+      expect(cachedPageIndicesViaSession(client, dirId, 2)).toEqual([])
     } finally {
       client.close()
       fixture.close()
@@ -206,8 +208,8 @@ describe('catalog single-generation invariant', () => {
       await client.browsePage(rootId, 0)
       await client.browsePage(rootId, 1)
       await client.browsePage(rootId, 2)
-      expect(client.peekCachedPage(rootId, 0)).toBeUndefined()
-      expect(client.peekCachedPage(rootId, 2)?.pageIndex).toBe(2)
+      expect(peekCachedPageViaSession(client, rootId, 0)).toBeUndefined()
+      expect(peekCachedPageViaSession(client, rootId, 2)?.pageIndex).toBe(2)
 
       // Target on page 0 forces inspectSelectionShape to scan uncached page 0.
       const policy = new SelectionPolicy(false)
@@ -266,7 +268,7 @@ describe('catalog single-generation invariant', () => {
       const [page2A, page2B] = await Promise.all([firstPage2, joinedPage2])
       expect(page2A.generationText).toBe(gen1Text)
       expect(page2B.generationText).toBe(gen1Text)
-      expect(client.peekCachedPage(dirId, 0)).toBeUndefined()
+      expect(peekCachedPageViaSession(client, dirId, 0)).toBeUndefined()
 
       // Rewinding to evicted page 0 on the same generation preserves page 2 and parked cursor@3
       // so advancing directly to page 3 needs only 1 RPC (page 3, no re-fetch of pages 1 or 2).

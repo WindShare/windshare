@@ -108,24 +108,37 @@ function makeBrowseTree(rootPages: readonly (readonly ProbeNodeSpec[])[]) {
     if (page === undefined) throw new Error(`Missing page ${idText}#${pageIndex}`)
     return page
   }
-  const peekCachedPages: CatalogClient['peekCachedPages'] = (directoryId: Uint8Array) => {
+  const cachedPagesFor = (directoryId: Uint8Array): readonly CatalogPage[] => {
     const idText = encodeBase64Url(directoryId)
     return Object.freeze([...(cachedByDir.get(idText) ?? [])])
   }
-  const catalog: Pick<CatalogClient, 'browsePage' | 'peekCachedPages' | 'scanDirectory'> = Object.freeze({
-    browsePage,
-    peekCachedPages,
+  const catalog: Pick<CatalogClient, 'scanDirectory'> = Object.freeze({
     scanDirectory: async (
       directoryId: Uint8Array,
       onPage: CatalogScanPageVisitor,
       options: CatalogScanOptions = {},
     ) => {
-      const cachedByIndex = new Map(peekCachedPages(directoryId).map(page => [page.pageIndex, page]))
-      const firstPage = options.firstPage ?? cachedByIndex.get(0) ?? await browsePage(directoryId, 0)
-      if (onPage(firstPage) === 'stop') return
+      const cached = cachedPagesFor(directoryId)
+      const cachedByIndex = new Map(cached.map(page => [page.pageIndex, page]))
+      const delivered = new Set<number>()
+      if (options.cachedFirst) {
+        for (const page of cached) {
+          options.signal?.throwIfAborted()
+          delivered.add(page.pageIndex)
+          if (onPage(page) === 'stop') return
+        }
+        if (cached.length > 0 && cached.length >= cached[0]!.pageCount) return
+      }
+      const firstPage = cachedByIndex.get(0) ?? await browsePage(directoryId, 0)
+      if (!delivered.has(0)) {
+        delivered.add(0)
+        if (onPage(firstPage) === 'stop') return
+      }
       for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
         options.signal?.throwIfAborted()
         const page = cachedByIndex.get(pageIndex) ?? await browsePage(directoryId, pageIndex)
+        if (delivered.has(pageIndex)) continue
+        delivered.add(pageIndex)
         if (onPage(page) === 'stop') return
       }
     },
@@ -134,6 +147,8 @@ function makeBrowseTree(rootPages: readonly (readonly ProbeNodeSpec[])[]) {
   return {
     descriptor,
     catalog,
+    cachedPagesFor,
+    browsePage,
     rootIdText,
     fetchedPages,
     entry: (seed: number) => entriesBySeed.get(seed)!,
@@ -168,6 +183,58 @@ function makeStaleHintPolicy(
     decision: (entry, ancestry) => base.decision(entry, ancestry),
     shouldDiscover: (dirId, ancestry) => base.shouldDiscover(dirId, ancestry),
   })
+}
+
+function makeDriftingRootCatalog(tree: ReturnType<typeof makeBrowseTree>) {
+  const gen2 = makeId(250)
+  const gen2Text = encodeBase64Url(gen2)
+  let liveRootReads = 0
+  const catalog: Pick<CatalogClient, 'scanDirectory'> = Object.freeze({
+    scanDirectory: async (
+      directoryId: Uint8Array,
+      onPage: CatalogScanPageVisitor,
+      options: CatalogScanOptions = {},
+    ) => {
+      if (encodeBase64Url(directoryId) !== tree.rootIdText) {
+        await tree.catalog.scanDirectory(directoryId, onPage, options)
+        return
+      }
+      const cached = tree.cachedPagesFor(directoryId)
+      const cachedByIndex = new Map(cached.map(page => [page.pageIndex, page]))
+      const expectedGen = cached[0]?.generationText
+      const delivered = new Set<number>()
+      if (options.cachedFirst) {
+        for (const page of cached) {
+          delivered.add(page.pageIndex)
+          if (onPage(page) === 'stop') return
+        }
+      }
+      const firstPage = cachedByIndex.get(0) ?? await tree.browsePage(directoryId, 0)
+      if (!delivered.has(0)) {
+        delivered.add(0)
+        if (onPage(firstPage) === 'stop') return
+      }
+      for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
+        options.signal?.throwIfAborted()
+        const cachedPage = cachedByIndex.get(pageIndex)
+        if (cachedPage !== undefined) {
+          if (!delivered.has(pageIndex) && onPage(cachedPage) === 'stop') return
+          continue
+        }
+        liveRootReads += 1
+        const page = Object.freeze({
+          ...(await tree.browsePage(directoryId, pageIndex)),
+          generation: gen2,
+          generationText: gen2Text,
+        })
+        if (expectedGen !== undefined && page.generationText !== expectedGen) {
+          throw new CatalogClientError('Catalog directory switched generation within the same share instance')
+        }
+        if (onPage(page) === 'stop') return
+      }
+    },
+  })
+  return { catalog, liveRootReads: () => liveRootReads }
 }
 
 describe('guided probe deferral and stale-hint fallback across wide directories', () => {
@@ -468,43 +535,17 @@ describe('guided probe deferral and stale-hint fallback across wide directories'
     const target = tree.entry(802)
     tree.seedCache(tree.rootIdText, [0])
 
-    // Live browsePage serves a conflicting generation gen2 while cached page 0 belonged to gen1.
-    const gen2 = makeId(250)
-    const gen2Text = encodeBase64Url(gen2)
-    let liveRootReads = 0
-    const driftingBrowse: CatalogClient['browsePage'] = async (directoryId: Uint8Array, pageIndex: number) => {
-      const page = await tree.catalog.browsePage(directoryId, pageIndex)
-      if (encodeBase64Url(directoryId) !== tree.rootIdText) return page
-      liveRootReads += 1
-      return Object.freeze({ ...page, generation: gen2, generationText: gen2Text })
-    }
-    const driftingCatalog: Pick<CatalogClient, 'browsePage' | 'peekCachedPages' | 'scanDirectory'> = Object.freeze({
-      browsePage: driftingBrowse,
-      peekCachedPages: tree.catalog.peekCachedPages,
-      scanDirectory: async (
-        directoryId: Uint8Array,
-        onPage: CatalogScanPageVisitor,
-        options: CatalogScanOptions = {},
-      ) => {
-        const cachedByIndex = new Map(tree.catalog.peekCachedPages(directoryId).map(page => [page.pageIndex, page]))
-        const firstPage = options.firstPage ?? cachedByIndex.get(0) ?? await driftingBrowse(directoryId, 0)
-        if (onPage(firstPage) === 'stop') return
-        for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
-          options.signal?.throwIfAborted()
-          const page = cachedByIndex.get(pageIndex) ?? await driftingBrowse(directoryId, pageIndex)
-          if (onPage(page) === 'stop') return
-        }
-      },
-    })
-
+    // Simulate CatalogClient failing fast with CatalogClientError when a live continuation page
+    // switches generation relative to cached page 0 during fallback resume.
+    const drifting = makeDriftingRootCatalog(tree)
     const policy = makeStaleHintPolicy([
       { kind: 'file', entry: target, ancestry: [tree.rootIdText, staleSub.idText] },
     ])
     await expect(
-      inspectSelectionShape(tree.descriptor, driftingCatalog, policy, new AbortController().signal),
+      inspectSelectionShape(tree.descriptor, drifting.catalog, policy, new AbortController().signal),
     ).rejects.toBeInstanceOf(CatalogClientError)
     // Fails immediately on the first mismatched page with no retry loop.
-    expect(liveRootReads).toBe(1)
+    expect(drifting.liveRootReads()).toBe(1)
   })
 
   it('preserves zero-RTT cached probing when cached pages satisfy all selected targets', async () => {
