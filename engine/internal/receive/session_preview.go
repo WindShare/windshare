@@ -10,15 +10,22 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
-	"github.com/windshare/windshare/core/session/receivercontinuation"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine/internal/preview"
 )
 
 const (
 	previewStreamChunkBytes uint64 = 1 << 20
 	previewReleaseTimeout          = 2 * time.Second
+	maxPreviewReopenRetries        = 1
 )
+
+type previewRevisionReader interface {
+	OpenRevision(ctx context.Context, file catalog.FileID) (transfer.OpenedRevision, error)
+	ReadRange(ctx context.Context, lease transfer.RevisionHandle, descriptor content.FileRevisionDescriptor, requested content.Range, sink transfer.RangeSink) error
+	ReleaseRevision(ctx context.Context, lease transfer.RevisionHandle) error
+}
 
 type FilePreviewKind string
 
@@ -90,13 +97,49 @@ func (s *Session) StreamFilePreview(
 	stopSession := context.AfterFunc(lease.Context(), cancel)
 	defer stopSession()
 
-	cont := lease.Continuation()
+	request.Mode = mode
+	observe := func(ctx context.Context) { lease.ObserveContent(ctx) }
+	return streamFilePreview(opCtx, lease.Context(), lease.Continuation(), observe, request, onReady)
+}
+
+func streamFilePreview(
+	opCtx context.Context,
+	releaseBaseCtx context.Context,
+	cont previewRevisionReader,
+	observe func(context.Context),
+	request FilePreviewRequest,
+	onReady func(FilePreviewMeta) (io.Writer, error),
+) error {
+	for attempt := 0; ; attempt++ {
+		ready := false
+		err := streamFilePreviewOnce(opCtx, releaseBaseCtx, cont, observe, request, func(meta FilePreviewMeta) (io.Writer, error) {
+			ready = true
+			return onReady(meta)
+		})
+		// A reconnect or idle-handle eviction on an unchanged file reopens a fresh
+		// RevisionHandle before headers are sent; restarting from offset 0 keeps the
+		// single-handle header verification invariant without surfacing a false drift error.
+		if err == nil || ready || attempt >= maxPreviewReopenRetries || opCtx.Err() != nil || !isReusableRevisionReopen(err) {
+			return err
+		}
+	}
+}
+
+func streamFilePreviewOnce(
+	opCtx context.Context,
+	releaseBaseCtx context.Context,
+	cont previewRevisionReader,
+	observe func(context.Context),
+	request FilePreviewRequest,
+	onReady func(FilePreviewMeta) (io.Writer, error),
+) error {
+	mode := request.Mode
 	opened, err := cont.OpenRevision(opCtx, request.FileID)
 	if err != nil {
 		return classifyPreviewError(err)
 	}
 	defer func() {
-		releaseCtx, releaseCancel := context.WithTimeout(lease.Context(), previewReleaseTimeout)
+		releaseCtx, releaseCancel := context.WithTimeout(releaseBaseCtx, previewReleaseTimeout)
 		defer releaseCancel()
 		_ = cont.ReleaseRevision(releaseCtx, opened.Handle)
 	}()
@@ -112,7 +155,9 @@ func (s *Session) StreamFilePreview(
 		if readErr != nil {
 			return nil, classifyPreviewError(readErr)
 		}
-		lease.ObserveContent(opCtx)
+		if observe != nil {
+			observe(opCtx)
+		}
 		return data, nil
 	}
 
@@ -271,7 +316,7 @@ func streamTextPreview(
 
 func readPreviewRange(
 	ctx context.Context,
-	cont *receivercontinuation.Session,
+	cont previewRevisionReader,
 	handle transfer.RevisionHandle,
 	descriptor content.FileRevisionDescriptor,
 	offset, length uint64,
@@ -323,10 +368,27 @@ func classifyPreviewError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := errors.AsType[*content.RevisionReopenedError](err); ok {
+	if isPreviewSourceChanged(err) {
 		return fmt.Errorf("%w: %w", ErrPreviewRevisionChanged, err)
 	}
 	return err
+}
+
+func isPreviewSourceChanged(err error) bool {
+	if reopened, ok := errors.AsType[*content.RevisionReopenedError](err); ok && reopened != nil {
+		// Only confirmed metadata/size mismatch proves the source file changed;
+		// metadata-agreement and unavailable reopen evidence must stay retryable.
+		return reopened.Comparison().Comparison == content.RevisionComparisonMismatch
+	}
+	if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok && boundary != nil {
+		return boundary.Fault().SourceChanged()
+	}
+	return errors.Is(err, content.ErrRevisionStale) || errors.Is(err, content.ErrSourceDrift)
+}
+
+func isReusableRevisionReopen(err error) bool {
+	reopened, ok := errors.AsType[*content.RevisionReopenedError](err)
+	return ok && reopened != nil && reopened.Comparison().AllowsReuse()
 }
 
 func writeAll(w io.Writer, data []byte) error {

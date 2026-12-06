@@ -320,6 +320,8 @@ impl Desktop {
     ) -> Div {
         let session_id = session.session_id.clone();
         let retry_entry = entry.clone();
+        let show_download_hint = reason.allows_original_download();
+        let show_retry = reason.allows_retry();
         column()
             .w_full()
             .max_w(px(560.))
@@ -338,42 +340,53 @@ impl Desktop {
                     .text_center()
                     .text_color(Tone::Rose.text(theme)),
             )
-            .child(
-                theme
-                    .caption(locale.text(Text::PreviewDownloadFallbackHint))
-                    .text_center(),
-            )
-            .child(
-                row()
-                    .gap(px(8.))
-                    .pt(px(4.))
-                    .child(
-                        Button::new("retry-receive-preview", locale.text(Text::Retry))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Secondary)
-                            .compact()
-                            .on_press(cx.listener(move |this, (), window, cx| {
-                                this.start_receive_preview(
-                                    session_id.clone(),
-                                    &retry_entry,
-                                    ReceivePreviewMode::Manual,
-                                    inline,
-                                    window,
-                                    cx,
-                                );
-                                cx.notify();
-                            })),
-                    )
-                    .when(inline, |el| {
-                        el.child(
-                            Button::new("dismiss-inline-preview", locale.text(Text::HidePreview))
+            .when(show_download_hint, |col| {
+                col.child(
+                    theme
+                        .caption(locale.text(Text::PreviewDownloadFallbackHint))
+                        .text_center(),
+                )
+            })
+            .when(show_retry || inline, |col| {
+                col.child(
+                    row()
+                        .gap(px(8.))
+                        .pt(px(4.))
+                        .when(show_retry, |el| {
+                            el.child(
+                                Button::new("retry-receive-preview", locale.text(Text::Retry))
+                                    .icon(Icon::Refresh)
+                                    .style(ButtonStyle::Secondary)
+                                    .compact()
+                                    .on_press(cx.listener(move |this, (), window, cx| {
+                                        this.start_receive_preview(
+                                            session_id.clone(),
+                                            &retry_entry,
+                                            ReceivePreviewMode::Manual,
+                                            inline,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(inline, |el| {
+                            el.child(
+                                Button::new(
+                                    "dismiss-inline-preview",
+                                    locale.text(Text::HidePreview),
+                                )
                                 .style(ButtonStyle::Ghost)
                                 .compact()
-                                .on_press(cx.listener(|this, (), window, cx| {
-                                    this.hide_receive_preview(window, cx);
-                                })),
-                        )
-                    }),
-            )
+                                .on_press(cx.listener(
+                                    |this, (), window, cx| {
+                                        this.hide_receive_preview(window, cx);
+                                    },
+                                )),
+                            )
+                        }),
+                )
+            })
     }
 }

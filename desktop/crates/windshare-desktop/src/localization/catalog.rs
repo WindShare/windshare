@@ -474,7 +474,7 @@ messages! {
     PreviewDownloadFallbackHint => ("You can still download the original file.", "仍可直接下载原文件。"),
     PreviewUnsupportedError => ("This file format cannot be previewed here.", "暂不支持预览此文件格式。"),
     PreviewTooLargeError => ("This file exceeds the in-app preview size limit.", "文件超出应用内预览大小限制。"),
-    PreviewRevisionChangedError => ("This file changed on the sender. Refresh or download the latest version.", "发送端文件已变更，请刷新列表或直接下载最新版本。"),
+    PreviewRevisionChangedError => ("This file changed on the sender and cannot be loaded from this link. Ask the sender to share again.", "发送端文件已变更，无法通过此链接读取，请让发送方重新分享。"),
     PreviewCorruptError => ("Could not decode this file for preview.", "无法解码该文件的预览内容。"),
     PreviewSessionUnavailableError => ("The share session is no longer available for preview.", "当前分享会话暂不可用于预览。"),
     PreviewPrevious => ("Previous", "上一个"),

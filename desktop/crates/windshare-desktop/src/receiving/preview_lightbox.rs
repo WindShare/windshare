@@ -325,6 +325,19 @@ impl Desktop {
                     this.reveal_received_path(&reveal_target, cx);
                 }));
         }
+        // Keep the footer action aligned with the preview card when either the
+        // transfer state or the preview fetch itself proved the source changed.
+        if matches!(badge, Some(EntryTransferBadge::NeedsNewLink { .. }))
+            || (preview.is_source_changed()
+                && !matches!(badge, Some(EntryTransferBadge::Downloading)))
+        {
+            return Button::new("preview-new-link", locale.text(Text::NewLinkNeeded))
+                .icon(Icon::Alert)
+                .style(ButtonStyle::Secondary)
+                .compact()
+                .disabled(true)
+                .tooltip(locale.text(Text::SourceChangedNeedsNewLink));
+        }
         if let Some(EntryTransferBadge::Paused { operation_id }) = badge {
             let can_resume = session.is_some_and(ReceiveSession::can_download);
             let inline_origin = preview.inline;
@@ -361,14 +374,6 @@ impl Desktop {
                         this.redownload_entry_transfer(&operation_id, &canonical_path, cx);
                     }
                 }));
-        }
-        if matches!(badge, Some(EntryTransferBadge::NeedsNewLink { .. })) {
-            return Button::new("preview-new-link", locale.text(Text::NewLinkNeeded))
-                .icon(Icon::Alert)
-                .style(ButtonStyle::Secondary)
-                .compact()
-                .disabled(true)
-                .tooltip(locale.text(Text::SourceChangedNeedsNewLink));
         }
         let downloading = matches!(badge, Some(EntryTransferBadge::Downloading));
         let can_download = session.is_some_and(ReceiveSession::can_download) && !downloading;

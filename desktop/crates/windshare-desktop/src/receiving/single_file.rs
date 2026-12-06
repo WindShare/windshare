@@ -1,5 +1,5 @@
 use super::{
-    preview_controller::PreviewContent,
+    preview_controller::{ActiveReceivePreview, PreviewContent},
     preview_model::file_preview_capability,
     state::{PendingResumeTarget, file_icon_for_name},
     transfer_dock::matching_resumable_transfers,
@@ -210,6 +210,8 @@ impl Desktop {
                     | PreviewContent::Loading { automatic: false }
             )
         });
+        let preview_source_changed =
+            active_preview.is_some_and(ActiveReceivePreview::is_source_changed);
         let can_manual_preview = active_preview.is_none()
             && session.can_download()
             && file_preview_capability(&entry.name, entry.size).is_supported();
@@ -282,6 +284,9 @@ impl Desktop {
             .child(reveal(hero, "native-single-file", cx.reduce_motion()))
             .child(inline_transfer.map_or_else(
                 || {
+                    if preview_source_changed {
+                        return Self::single_file_needs_new_link_controls(cx);
+                    }
                     self.single_file_download_controls(
                         theme,
                         session,
@@ -293,6 +298,22 @@ impl Desktop {
                 },
                 |transfer| self.inline_single_file_transfer(theme, transfer, cx),
             ))
+    }
+
+    fn single_file_needs_new_link_controls(cx: &Context<Self>) -> Div {
+        let locale = language(cx);
+        row().justify_center().pt(px(4.)).child(
+            Button::new(
+                "single-preview-open-another-link",
+                locale.text(Text::OpenAnotherLink),
+            )
+            .icon(Icon::Link)
+            .style(ButtonStyle::Secondary)
+            .large()
+            .on_press(cx.listener(|this, (), window, cx| {
+                this.reset_native_receive(window, cx);
+            })),
+        )
     }
 
     fn single_file_download_controls(

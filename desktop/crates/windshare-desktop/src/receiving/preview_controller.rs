@@ -18,6 +18,10 @@ use windshare_host::{
     ReceivePreviewImageFormat, ReceivePreviewMode, ReceivePreviewRequest,
 };
 
+#[cfg(test)]
+#[path = "preview_controller_tests.rs"]
+mod tests;
+
 pub struct CancelOnDrop(PreviewCancelToken);
 
 impl Drop for CancelOnDrop {
@@ -47,6 +51,31 @@ impl PreviewFailureReason {
                 locale.text(Text::PreviewSessionUnavailableError).to_owned()
             }
             Self::Host(failure) => locale.failure_message(failure),
+        }
+    }
+
+    pub const fn is_source_changed(&self) -> bool {
+        matches!(self, Self::RevisionChanged)
+    }
+
+    /// Whether downloading the original file on the current link remains viable.
+    pub fn allows_original_download(&self) -> bool {
+        !self.is_link_or_session_terminal()
+    }
+
+    /// Whether retrying preview on this same link can plausibly succeed.
+    pub fn allows_retry(&self) -> bool {
+        !self.is_link_or_session_terminal()
+    }
+
+    fn is_link_or_session_terminal(&self) -> bool {
+        match self {
+            Self::RevisionChanged | Self::SessionUnavailable => true,
+            Self::Host(failure) => matches!(
+                failure.engine_code.as_deref(),
+                Some("share_stopped" | "relay_access_denied")
+            ),
+            Self::Unsupported | Self::TooLarge | Self::Corrupt => false,
         }
     }
 }
@@ -93,6 +122,13 @@ impl ActiveReceivePreview {
 
     pub const fn is_loading(&self) -> bool {
         matches!(self.content, PreviewContent::Loading { .. })
+    }
+
+    pub const fn is_source_changed(&self) -> bool {
+        matches!(
+            &self.content,
+            PreviewContent::Failed { reason } if reason.is_source_changed()
+        )
     }
 
     pub fn render_image(&self) -> Option<Arc<RenderImage>> {
@@ -173,21 +209,33 @@ fn fetch_and_decode_preview(
                 truncated,
             })
         }
-        Err(ReceivePreviewError::Cancelled) => FetchOutcome::Cancelled,
-        Err(ReceivePreviewError::Deferred) => FetchOutcome::Deferred,
-        Err(ReceivePreviewError::Unsupported) => {
-            FetchOutcome::Failed(PreviewFailureReason::Unsupported)
-        }
-        Err(ReceivePreviewError::TooLarge) => FetchOutcome::Failed(PreviewFailureReason::TooLarge),
-        Err(ReceivePreviewError::RevisionChanged) => {
+        Err(error) => map_preview_error(error),
+    }
+}
+
+fn map_preview_error(error: ReceivePreviewError) -> FetchOutcome {
+    match error {
+        ReceivePreviewError::Cancelled => FetchOutcome::Cancelled,
+        ReceivePreviewError::Deferred => FetchOutcome::Deferred,
+        ReceivePreviewError::Unsupported => FetchOutcome::Failed(PreviewFailureReason::Unsupported),
+        ReceivePreviewError::TooLarge => FetchOutcome::Failed(PreviewFailureReason::TooLarge),
+        ReceivePreviewError::RevisionChanged => {
             FetchOutcome::Failed(PreviewFailureReason::RevisionChanged)
         }
-        Err(ReceivePreviewError::Corrupt) => FetchOutcome::Failed(PreviewFailureReason::Corrupt),
-        Err(ReceivePreviewError::SessionUnavailable) => {
+        ReceivePreviewError::Corrupt => FetchOutcome::Failed(PreviewFailureReason::Corrupt),
+        ReceivePreviewError::SessionUnavailable => {
             FetchOutcome::Failed(PreviewFailureReason::SessionUnavailable)
         }
-        Err(ReceivePreviewError::Failed(failure)) => {
-            FetchOutcome::Failed(PreviewFailureReason::Host(*failure))
+        ReceivePreviewError::Failed(failure) => {
+            // Normalize any source-changed host failure into the canonical RevisionChanged
+            // variant so preview cards and download actions never disagree on link viability.
+            if failure.code == "receive_needs_new_link"
+                || failure.engine_code.as_deref() == Some("source_changed")
+            {
+                FetchOutcome::Failed(PreviewFailureReason::RevisionChanged)
+            } else {
+                FetchOutcome::Failed(PreviewFailureReason::Host(*failure))
+            }
         }
     }
 }

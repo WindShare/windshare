@@ -84,10 +84,11 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 	bombGifBytes := makeFrameBombGIFBytes(2000, 2000, 12)
 
 	for name, data := range map[string][]byte{
-		"photo.png": photoBytes,
-		"long.log":  longLogBytes,
-		"app.bin":   binaryBytes,
-		"bomb.gif":  bombGifBytes,
+		"photo.png":   photoBytes,
+		"long.log":    longLogBytes,
+		"app.bin":     binaryBytes,
+		"bomb.gif":    bombGifBytes,
+		"drifted.txt": []byte("before modification"),
 	} {
 		if err := os.WriteFile(filepath.Join(sharedDir, name), data, 0o600); err != nil {
 			t.Fatal(err)
@@ -221,10 +222,10 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap := readUntil(func(s Snapshot) bool {
-		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 4
+		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 5
 	})
 
-	entries := make(map[string]ReceiveEntryView, 4)
+	entries := make(map[string]ReceiveEntryView, 5)
 	for _, e := range snap.ReceiveSession.Entries {
 		entries[e.Name] = e
 	}
@@ -330,7 +331,20 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("expected 413 preview_too_large, got %d %+v", resp.StatusCode, bombErr)
 	}
 
-	// 7. Zero extra relay dials across browse + all previews!
+	// 7. Modifying a shared file on disk after catalog commit returns 409 preview_revision_changed.
+	drifted := entries["drifted.txt"]
+	if err := os.WriteFile(filepath.Join(sharedDir, "drifted.txt"), []byte("after modification with new size"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resp = doPreview(fmt.Sprintf("session_id=%s&file_id=%s&expected_size=%d&mode=manual&allow_text=1", sid, drifted.NodeID, *drifted.Size), "preview-secret", "")
+	var driftErr Failure
+	_ = json.NewDecoder(resp.Body).Decode(&driftErr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || driftErr.Code != "preview_revision_changed" {
+		t.Fatalf("expected 409 preview_revision_changed for on-disk file drift, got %d %+v", resp.StatusCode, driftErr)
+	}
+
+	// 8. Zero extra relay dials across browse + all previews!
 	if dialCount.Load() != 1 {
 		t.Fatalf("expected single zero-rehandshake dial, got %d", dialCount.Load())
 	}
