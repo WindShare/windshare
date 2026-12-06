@@ -14,12 +14,14 @@ import (
 
 type retainedAttemptAuthority struct {
 	getOutputAuthority
-	closes   int
-	discards int
-	stops    int
-	stopErr  error
-	closeErr error
-	busy     bool
+	closes          int
+	discards        int
+	stops           int
+	sourceChanges   int
+	stopErr         error
+	sourceChangeErr error
+	closeErr        error
+	busy            bool
 }
 
 func (authority *retainedAttemptAuthority) Close() error {
@@ -32,6 +34,10 @@ func (authority *retainedAttemptAuthority) Idle() bool {
 func (authority *retainedAttemptAuthority) RecordShareStopped(context.Context) error {
 	authority.stops++
 	return authority.stopErr
+}
+func (authority *retainedAttemptAuthority) RecordSourceChanged(context.Context) error {
+	authority.sourceChanges++
+	return authority.sourceChangeErr
 }
 func (authority *retainedAttemptAuthority) Discard(context.Context) error {
 	authority.discards++

@@ -340,6 +340,69 @@ func TestJournalCompactionAndRedownloadAndShareStopped(t *testing.T) {
 	}
 }
 
+func TestRecordSourceChangedPersistsRecoveryStateAndBlocksAutomaticReopen(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	auth, err := New(Config{RootPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.BindDestination(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sel := testSelectionSpec(t, 0x61)
+	lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
+	if err != nil || lookup.Kind() != LookupCreateReady {
+		t.Fatalf("select = (%v, %v)", lookup.Kind(), err)
+	}
+	art, _ := receivecontract.NewResultRootDirectoryTree(receivecontract.NewSyntheticSelectionResultRoot())
+	op, err := auth.CreateOperation(ctx, lookup, art)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opID, _ := op.ReceiveIntent()
+	if err := op.RecordSourceChanged(ctx); err != nil {
+		t.Fatalf("RecordSourceChanged = %v", err)
+	}
+	if err := op.RecordSourceChanged(ctx); err != nil {
+		t.Fatalf("idempotent RecordSourceChanged = %v", err)
+	}
+	if err := auth.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	inv, err := ListOperations(ctx, root)
+	if err != nil || len(inv.Summaries()) != 1 || inv.Summaries()[0].State() != RecoveryOperationSourceChanged {
+		t.Fatalf("inventory = (%+v, %v), want RecoveryOperationSourceChanged", inv.Summaries(), err)
+	}
+
+	check, err := New(Config{RootPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer check.Close()
+	if err := check.BindDestination(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := check.SelectOperation(ctx, sel, receivecontract.AutomaticOperation()); !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("automatic select on source-changed = %v, want ErrSourceChanged", err)
+	}
+	_ = check.Close()
+
+	checkByID, err := New(Config{RootPath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer checkByID.Close()
+	if err := checkByID.BindDestination(ctx); err != nil {
+		t.Fatal(err)
+	}
+	byID, _ := receivecontract.SelectOperationID(opID.OperationID())
+	if _, err := checkByID.SelectOperation(ctx, sel, byID); !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("by-id select on source-changed = %v, want ErrSourceChanged", err)
+	}
+}
+
 func TestConcurrentAutomaticCreateRechecksSelectionWhilePreservingRedownload(t *testing.T) {
 	ctx := context.Background()
 	openBound := func(root string) *Authority {

@@ -235,7 +235,7 @@ func (r *jobRun) finish(ctx context.Context) JobResult {
 		MissingSelectionPaths:          r.missingSelectionPaths,
 		SourceDriftFailure:             sourceDriftFailure.Err(),
 		SourceDriftFault:               sourceDriftFailure.Fault(),
-		SourceDrift:                    sourceDrift,
+		sourceDrift:                    sourceDrift,
 		SucceededFiles:                 progress.PublishedFiles,
 		TerminationCause:               r.terminationCause.Err(),
 		TerminationFault:               r.terminationCause.Fault(),
@@ -280,11 +280,11 @@ func (r JobResult) OnlySourceChangedItems() bool {
 	}
 	switch p.Discovery {
 	case DiscoveryComplete:
-		if totalDriftedDirectories != 0 || r.SourceDrift.RejectedAnchorFiles != 0 || totalFiles == 0 {
+		if totalDriftedDirectories != 0 || r.sourceDrift.rejectedAnchorFiles != 0 || totalFiles == 0 {
 			return false
 		}
 	case DiscoveryFailed:
-		if totalDriftedDirectories == 0 && r.SourceDrift.RejectedAnchorFiles == 0 {
+		if totalDriftedDirectories == 0 && r.sourceDrift.rejectedAnchorFiles == 0 {
 			return false
 		}
 	default:
@@ -308,28 +308,32 @@ func (r JobResult) OnlySourceChangedItems() bool {
 }
 
 func (r JobResult) sourceDriftTotals() (totalFiles, totalUnfinishedFiles, totalDriftedDirectories uint64, ok bool) {
-	d := r.SourceDrift
-	// Saturated omission or anchor counters cannot prove exact attribution; fail closed.
-	if r.OmittedFileFailures == math.MaxUint64 || r.OmittedDirectoryFailures == math.MaxUint64 ||
-		d.RejectedAnchorFiles == math.MaxUint64 || d.RejectedAnchorDirectories == math.MaxUint64 ||
-		d.OmittedSourceChangedFiles != r.OmittedFileFailures ||
-		d.OmittedStaleDirectories != r.OmittedDirectoryFailures {
+	d := r.sourceDrift
+	if !d.recorded {
+		if r.OmittedFileFailures != 0 || r.OmittedDirectoryFailures != 0 {
+			return 0, 0, 0, false
+		}
+		return uint64(len(r.Files)), uint64(len(r.Files)), uint64(len(r.Directories)), true
+	}
+	// Saturated omission or accounting counters cannot prove exact attribution; fail closed.
+	if d.saturated || r.OmittedFileFailures == math.MaxUint64 || r.OmittedDirectoryFailures == math.MaxUint64 ||
+		d.sourceChangedFiles != d.failedFiles || d.staleDirectories != d.failedDirectories {
 		return 0, 0, 0, false
 	}
-	totalFiles, ok = checkedAdd(uint64(len(r.Files)), r.OmittedFileFailures)
+	expectedFiles, ok := checkedAdd(uint64(len(r.Files)), r.OmittedFileFailures)
+	if !ok || expectedFiles != d.failedFiles {
+		return 0, 0, 0, false
+	}
+	expectedDirectories, ok := checkedAdd(uint64(len(r.Directories)), r.OmittedDirectoryFailures)
+	if !ok || expectedDirectories != d.failedDirectories {
+		return 0, 0, 0, false
+	}
+	totalUnfinishedFiles, ok = checkedAdd(d.failedFiles, d.rejectedAnchorFiles)
 	if !ok {
 		return 0, 0, 0, false
 	}
-	totalUnfinishedFiles, ok = checkedAdd(totalFiles, d.RejectedAnchorFiles)
-	if !ok {
-		return 0, 0, 0, false
-	}
-	totalDirectories, ok := checkedAdd(uint64(len(r.Directories)), r.OmittedDirectoryFailures)
-	if !ok {
-		return 0, 0, 0, false
-	}
-	totalDriftedDirectories, ok = checkedAdd(totalDirectories, d.RejectedAnchorDirectories)
-	return totalFiles, totalUnfinishedFiles, totalDriftedDirectories, ok
+	totalDriftedDirectories, ok = checkedAdd(d.failedDirectories, d.rejectedAnchorDirectories)
+	return d.failedFiles, totalUnfinishedFiles, totalDriftedDirectories, ok
 }
 
 func isPureSourceChangedFileFailure(file FileJobFailure) bool {

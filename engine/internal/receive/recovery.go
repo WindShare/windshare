@@ -230,10 +230,17 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 		}
 		return nil
 	}
-	if result.Recovery.ShareStopped() {
+	switch {
+	case result.Recovery.ShareStopped():
 		ctx, cancel := taskControl.CleanupContext()
 		defer cancel()
 		if err := control.RecordShareStopped(ctx); err != nil {
+			requireOutputInspection(completed, err)
+		}
+	case result.Recovery.Reason == RecoverySourceChanged:
+		ctx, cancel := taskControl.CleanupContext()
+		defer cancel()
+		if err := control.RecordSourceChanged(ctx); err != nil {
 			requireOutputInspection(completed, err)
 		}
 	}
@@ -288,7 +295,8 @@ func recoveryReason(class task.FailureClass, failure Failure, result transfer.Jo
 	}
 	// Only a change that leaves no other unfinished work exhausts this link;
 	// mixed outcomes stay retryable so retry can still finish unchanged files.
-	if class == task.FailureSourceDrift && result.OnlySourceChangedItems() {
+	if class == task.FailureSourceDrift &&
+		(result.OnlySourceChangedItems() || errors.Is(failure.Cause, output.ErrSourceChanged)) {
 		return RecoverySourceChanged
 	}
 	outcomes := result.Progress.FileOutcomes

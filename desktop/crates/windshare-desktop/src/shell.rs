@@ -199,7 +199,7 @@ impl Desktop {
         }
         let retained_paused = receives
             .iter()
-            .filter(|item| item.retained && item.needs_link)
+            .filter(|item| item.retained && item.link_status.needs_reopen())
             .count();
         (retained_paused > 0).then_some((retained_paused, Tone::Neutral))
     }

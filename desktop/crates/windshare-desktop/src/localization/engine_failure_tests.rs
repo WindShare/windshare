@@ -38,3 +38,17 @@ fn retained_attention_wire_reasons_resolve_specific_messages() {
         assert_ne!(zh, fallback_zh, "attention {reason} fell back in Chinese");
     }
 }
+
+#[test]
+fn unavailable_directory_item_failure_uses_specific_label() {
+    for locale in [Language::English, Language::SimplifiedChinese] {
+        assert_eq!(
+            locale.item_failure_kind_label("unavailable"),
+            locale.item_failure_kind_label("source_unavailable")
+        );
+        assert_ne!(
+            locale.item_failure_kind_label("unavailable"),
+            locale.item_failure_kind_label("unknown-kind")
+        );
+    }
+}

@@ -177,6 +177,7 @@ impl Desktop {
                     EntryTransferBadge::NeedsRedownload { .. } => {
                         (Text::RedownloadBadge, Tone::Peach)
                     }
+                    EntryTransferBadge::NeedsNewLink => (Text::NewLinkNeeded, Tone::Peach),
                     EntryTransferBadge::Downloaded { .. } => (Text::DownloadedBadge, Tone::Mint),
                 };
                 el.child(div().flex_1())
@@ -326,6 +327,12 @@ impl Desktop {
                 .on_press(cx.listener(move |this, (), _, cx| {
                     this.redownload_entry_transfer(&redl_op, &redl_path, cx);
                 }));
+        }
+        if matches!(transfer_badge, Some(EntryTransferBadge::NeedsNewLink)) {
+            return Button::new(("rx-new-link-entry", index), "")
+                .icon(Icon::Alert)
+                .disabled(true)
+                .tooltip(locale.text(Text::SourceChangedNeedsNewLink));
         }
         let entry_downloading = matches!(transfer_badge, Some(EntryTransferBadge::Downloading));
         let is_dir = entry.kind == ReceiveEntryKind::Directory;

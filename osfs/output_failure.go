@@ -10,6 +10,7 @@ var (
 	ErrPathEscape             = output.ErrPathEscape
 	ErrPathTooLong            = pathfailure.ErrTooLong
 	ErrOutputShareStopped     = output.ErrShareStopped
+	ErrOutputSourceChanged    = output.ErrSourceChanged
 	ErrOutputBusy             = output.ErrBusy
 	ErrOutputAlreadyRunning   = output.ErrAlreadyRunning
 	ErrOutputAmbiguous        = output.ErrAmbiguous

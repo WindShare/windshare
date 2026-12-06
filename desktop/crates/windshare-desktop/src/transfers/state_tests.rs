@@ -2,9 +2,13 @@ use super::{
     ActiveReceiveSummary, TransferCounts, TransferFilter, TransferSection, partition_receives,
     summarize_active_receives, transfer_status_presentation,
 };
-use crate::localization::Text;
+use crate::{
+    desktop::Desktop,
+    localization::{Language, Text},
+};
 use windshare_host::{
-    ReceiveContentPath, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    Failure, ReceiveContentPath, ReceiveLinkStatus, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
 };
 use windshare_ui::Tone;
 
@@ -15,7 +19,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         session_id: String::new(),
         share_instance: String::new(),
         retained: false,
-        needs_link: false,
+        link_status: ReceiveLinkStatus::Ready,
         external_running: false,
         attention: String::new(),
         name: format!("{op_id}.bin"),
@@ -37,9 +41,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         discovery_complete: true,
         counters_exact: true,
         source_omitted_entries: 0,
-        share_stopped: false,
         has_source_drift: false,
-        needs_new_link: false,
         can_pause: state.is_active(),
         can_resume: false,
         can_redownload: false,
@@ -134,21 +136,63 @@ fn status_presentation_eliminates_duplicate_attention_labels() {
     assert!(matches!(p_active.caption, Some(Text::Transferring)));
     assert_eq!(p_active.route, Some(ReceiveContentPath::Direct));
     assert!(p_active.status_badge.is_none());
-    assert!(!p_active.needs_new_link);
+    assert!(p_active.link_badge.is_none());
 
     let mut drift_stopped = sample_transfer("dl-drift", ReceiveTransferState::Partial);
     drift_stopped.has_source_drift = true;
-    drift_stopped.needs_new_link = true;
+    drift_stopped.link_status = ReceiveLinkStatus::SourceChanged;
     let p_drift = transfer_status_presentation(&drift_stopped);
     assert!(matches!(p_drift.caption, Some(Text::PartialTransfer)));
-    assert!(!p_drift.share_ended);
-    assert!(p_drift.needs_new_link);
+    assert!(matches!(
+        p_drift.link_badge,
+        Some((Text::NewLinkNeeded, Tone::Peach))
+    ));
 
-    // When the share itself ended, prefer the share_ended badge rather than stacking both.
-    drift_stopped.share_stopped = true;
+    // Cleanup attention outranks the secondary source-changed badge so two peach badges do not stack.
+    let mut drift_cleanup = drift_stopped.clone();
+    drift_cleanup.attention = "cleanup_pending".into();
+    let p_drift_cleanup = transfer_status_presentation(&drift_cleanup);
+    assert!(matches!(
+        p_drift_cleanup.status_badge,
+        Some((Text::NeedsCleanup, Tone::Peach))
+    ));
+    assert!(p_drift_cleanup.link_badge.is_none());
+
+    // When the share itself ended, surface ShareEnded instead of NewLinkNeeded.
+    drift_stopped.link_status = ReceiveLinkStatus::ShareStopped;
     let p_ended = transfer_status_presentation(&drift_stopped);
-    assert!(p_ended.share_ended);
-    assert!(!p_ended.needs_new_link);
+    assert!(matches!(
+        p_ended.link_badge,
+        Some((Text::ShareEnded, Tone::Neutral))
+    ));
+}
+
+#[test]
+fn primary_notice_prefers_explicit_action_error_over_source_changed_fallback() {
+    let mut drift = sample_transfer("dl-drift", ReceiveTransferState::Partial);
+    drift.has_source_drift = true;
+    drift.link_status = ReceiveLinkStatus::SourceChanged;
+    assert_eq!(
+        Desktop::transfer_primary_notice(&drift, Language::English),
+        Some((
+            Language::English
+                .text(Text::SourceChangedNeedsNewLink)
+                .to_owned(),
+            Tone::Rose,
+        ))
+    );
+
+    let cleanup_error = Failure::new("discard_cleanup_pending", "partial files remain on disk");
+    let expected_error = Language::English.failure_message(&cleanup_error);
+    assert_ne!(
+        expected_error,
+        Language::English.text(Text::SourceChangedNeedsNewLink)
+    );
+    drift.error = Some(cleanup_error);
+    assert_eq!(
+        Desktop::transfer_primary_notice(&drift, Language::English),
+        Some((expected_error, Tone::Rose))
+    );
 }
 
 #[test]

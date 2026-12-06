@@ -390,17 +390,17 @@ func (source *SelectedCatalogSource) ScanDirectory(ctx context.Context, request 
 	}
 	directory, err := selected.authority.OpenRoot(path)
 	if err != nil {
-		return catalog.ScanResult{}, classifyDirectoryOpenRootError(err)
+		return catalog.ScanResult{}, classifyDirectoryScanError(err)
 	}
 	defer directory.Close()
 	handle, err := openRootObjectNoRecall(directory, ".")
 	if err != nil {
-		return catalog.ScanResult{}, classifyDirectoryHandleError(err)
+		return catalog.ScanResult{}, classifyDirectoryScanError(err)
 	}
 	defer handle.Close()
 	beforeIdentity, beforeCandidate, err := platformCatalogBaseline(handle)
 	if err != nil {
-		return catalog.ScanResult{}, classifyDirectoryHandleError(err)
+		return catalog.ScanResult{}, classifyDirectoryScanError(err)
 	}
 	if !bytes.Equal(beforeIdentity.Bytes(), request.Directory.SourceIdentity().Bytes()) {
 		return catalog.ScanResult{}, catalog.NewPermanentScanError(catalog.ErrDirectoryStale)
@@ -413,13 +413,13 @@ func (source *SelectedCatalogSource) ScanDirectory(ctx context.Context, request 
 	}
 	afterHandle, err := openRootObjectNoRecall(directory, ".")
 	if err != nil {
-		return catalog.ScanResult{}, classifyDirectoryHandleError(err)
+		return catalog.ScanResult{}, classifyDirectoryScanError(err)
 	}
 	afterIdentity, afterCandidate, baselineErr := platformCatalogBaseline(afterHandle)
 	afterEntries, snapshotErr := catalogDirectoryFingerprint(ctx, afterHandle)
 	closeErr := afterHandle.Close()
 	if err := errors.Join(baselineErr, snapshotErr, closeErr); err != nil {
-		return catalog.ScanResult{}, classifyDirectoryHandleError(err)
+		return catalog.ScanResult{}, classifyDirectoryScanError(err)
 	}
 	if !bytes.Equal(beforeIdentity.Bytes(), afterIdentity.Bytes()) ||
 		!bytes.Equal(beforeCandidate.Bytes(), afterCandidate.Bytes()) ||
@@ -674,28 +674,24 @@ func (source *SelectedCatalogSource) Close() error {
 	return closeSelectedRoots(roots)
 }
 
-// classifyDirectoryOpenRootError separates permission and transient resource/IO
-// errors from genuine directory removal or replacement so mid-share chmod, FD
-// exhaustion, or transient I/O faults do not masquerade as permanent source drift.
-func classifyDirectoryOpenRootError(err error) error {
+// classifyDirectoryScanError separates cancellation, permission denials,
+// explicit transient resource/IO faults, and permanent platform policy failures
+// from genuine directory removal or replacement so mid-share chmod, FD
+// exhaustion, or cloud/stability rejections do not masquerade as source drift
+// or infinite transient retries.
+func classifyDirectoryScanError(err error) error {
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return err
 	case errors.Is(err, fs.ErrPermission):
 		return catalog.NewPermanentScanError(err)
 	case isTransientDirectoryOpenError(err):
 		return catalog.NewTransientScanError(err, 0)
+	case errors.Is(err, errSourceCloudPlaceholder), errors.Is(err, content.ErrUnsupportedStability):
+		return catalog.NewPermanentScanError(err)
 	default:
 		return catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
 	}
-}
-
-func classifyDirectoryHandleError(err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	if errors.Is(err, fs.ErrPermission) {
-		return catalog.NewPermanentScanError(err)
-	}
-	return catalog.NewTransientScanError(err, 0)
 }
 
 func closeSelectedRoots(roots []selectedRoot) error {

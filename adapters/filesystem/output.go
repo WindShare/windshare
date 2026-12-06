@@ -128,6 +128,10 @@ func (control outputOperationControl) RecordShareStopped(ctx context.Context) er
 	return sealOutputError(control.operation.RecordShareStopped(ctx))
 }
 
+func (control outputOperationControl) RecordSourceChanged(ctx context.Context) error {
+	return sealOutputError(control.operation.RecordSourceChanged(ctx))
+}
+
 func (control outputOperationControl) Discard(ctx context.Context) error {
 	return sealOutputError(control.operation.Discard(ctx))
 }

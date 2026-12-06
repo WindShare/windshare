@@ -213,7 +213,7 @@ func TestSelectedNonEmptyDirectoryAnchorDriftStopsWithoutSameLinkRetry(t *testin
 	}
 	result := job.Run(context.Background())
 	if result.Progress.DiscoveredFiles != 2 || result.Progress.PublishedFiles != 0 ||
-		result.SourceDrift.RejectedAnchorDirectories != 1 || result.SourceDrift.RejectedAnchorFiles != 2 {
+		result.sourceDrift.rejectedAnchorDirectories != 1 || result.sourceDrift.rejectedAnchorFiles != 2 {
 		t.Fatalf("unexpected non-empty directory anchor drift accounting: %+v", result)
 	}
 	if !result.OnlySourceChangedItems() {

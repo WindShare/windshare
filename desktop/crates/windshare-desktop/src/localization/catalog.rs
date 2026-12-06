@@ -440,6 +440,7 @@ messages! {
     Dismiss => ("Dismiss", "移除"),
     OpenFolder => ("Open folder", "打开所在位置"),
     OpenLink => ("Open link", "打开链接"),
+    OpenAnotherLink => ("Open another link", "打开其他链接"),
     OpenLinkToResume => ("Open link to resume", "重新打开链接继续"),
     UnfinishedDownloadFound => ("Unfinished download found", "发现未完成的下载"),
     UnfinishedDownloadFallback => ("Unfinished download", "未完成的下载"),

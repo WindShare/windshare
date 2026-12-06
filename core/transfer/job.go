@@ -159,15 +159,48 @@ func (summary FileOutcomeSummary) PublishedFiles() uint64 {
 	return published
 }
 
-// SourceDriftAccounting captures exact, retention-independent counts of
-// source-drift outcomes beyond the bounded Files and Directories slices:
-// omitted source-changed failures and rejected selected anchors that have no
-// authorized artifact path.
-type SourceDriftAccounting struct {
-	OmittedSourceChangedFiles uint64
-	OmittedStaleDirectories   uint64
-	RejectedAnchorDirectories uint64
-	RejectedAnchorFiles       uint64
+// sourceDriftAccounting records exact, retention-independent failure and
+// rejected-anchor counts at recording time so link viability does not depend
+// on bounded diagnostic retention slices.
+type sourceDriftAccounting struct {
+	recorded                  bool
+	saturated                 bool
+	failedFiles               uint64
+	sourceChangedFiles        uint64
+	failedDirectories         uint64
+	staleDirectories          uint64
+	rejectedAnchorDirectories uint64
+	rejectedAnchorFiles       uint64
+}
+
+func (a *sourceDriftAccounting) add(target *uint64, delta uint64) {
+	if sum, ok := checkedAdd(*target, delta); ok {
+		*target = sum
+		return
+	}
+	*target = ^uint64(0)
+	a.saturated = true
+}
+
+func (a *sourceDriftAccounting) recordFileFailure(pureSourceChanged bool) {
+	a.add(&a.failedFiles, 1)
+	if pureSourceChanged {
+		a.add(&a.sourceChangedFiles, 1)
+	}
+}
+
+func (a *sourceDriftAccounting) recordDirectoryFailure(staleDiscovery bool) {
+	a.add(&a.failedDirectories, 1)
+	if staleDiscovery {
+		a.add(&a.staleDirectories, 1)
+	}
+}
+
+func (a *sourceDriftAccounting) recordRejectedAnchor(isDirectory bool, suppressedFiles uint64) {
+	if isDirectory {
+		a.add(&a.rejectedAnchorDirectories, 1)
+	}
+	a.add(&a.rejectedAnchorFiles, suppressedFiles)
 }
 
 type JobResult struct {
@@ -195,7 +228,7 @@ type JobResult struct {
 	// per-file or per-directory diagnostic is omitted by the retention budget.
 	SourceDriftFailure      error
 	SourceDriftFault        fault.Fault
-	SourceDrift             SourceDriftAccounting
+	sourceDrift             sourceDriftAccounting
 	SucceededFiles          uint64
 	TerminationCause        error
 	TerminationFault        fault.Fault

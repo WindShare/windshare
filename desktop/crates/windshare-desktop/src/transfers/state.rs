@@ -2,7 +2,9 @@ use crate::{
     localization::Text,
     model::{Transfer, TransferState},
 };
-use windshare_host::{ReceiveContentPath, ReceiveTransfer, ReceiveTransferState};
+use windshare_host::{
+    ReceiveContentPath, ReceiveLinkStatus, ReceiveTransfer, ReceiveTransferState,
+};
 use windshare_ui::Tone;
 
 #[cfg(test)]
@@ -221,15 +223,12 @@ pub struct TransferStatusPresentation {
     pub caption: Option<Text>,
     pub route: Option<ReceiveContentPath>,
     pub status_badge: Option<(Text, Tone)>,
-    pub share_ended: bool,
-    pub needs_new_link: bool,
+    pub link_badge: Option<(Text, Tone)>,
 }
 
 /// Derives non-overlapping status text and badges so attention states
 /// (`cleanup_pending`, `needs_attention`) never render duplicated labels.
 pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatusPresentation {
-    let share_ended = transfer.share_stopped && !transfer.is_active();
-    let needs_new_link = transfer.needs_new_link && !share_ended && !transfer.is_active();
     let route = transfer
         .is_active()
         .then_some(transfer.content_path)
@@ -240,35 +239,47 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
             caption: Some(Text::RunningElsewhere),
             route: None,
             status_badge: None,
-            share_ended: false,
-            needs_new_link: false,
+            link_badge: None,
         };
     }
-    if transfer.needs_link {
+
+    let inactive_non_completed =
+        !transfer.is_active() && transfer.state != ReceiveTransferState::Completed;
+    let status_badge = if transfer.attention == "cleanup_pending" {
+        Some((Text::NeedsCleanup, Tone::Peach))
+    } else if !transfer.attention.is_empty() {
+        Some((Text::NeedsAttention, Tone::Rose))
+    } else {
+        None
+    };
+    let link_badge = if inactive_non_completed {
+        match transfer.link_status {
+            ReceiveLinkStatus::ShareStopped => Some((Text::ShareEnded, Tone::Neutral)),
+            ReceiveLinkStatus::SourceChanged if status_badge.is_none() => {
+                Some((Text::NewLinkNeeded, Tone::Peach))
+            }
+            ReceiveLinkStatus::Ready
+            | ReceiveLinkStatus::ReopenNeeded
+            | ReceiveLinkStatus::SourceChanged => None,
+        }
+    } else {
+        None
+    };
+
+    if status_badge.is_some() {
+        return TransferStatusPresentation {
+            caption: None,
+            route: None,
+            status_badge,
+            link_badge,
+        };
+    }
+    if transfer.link_status.needs_reopen() && !transfer.is_active() {
         return TransferStatusPresentation {
             caption: Some(Text::OpenLinkToResume),
             route: None,
             status_badge: None,
-            share_ended,
-            needs_new_link,
-        };
-    }
-    if transfer.attention == "cleanup_pending" {
-        return TransferStatusPresentation {
-            caption: None,
-            route: None,
-            status_badge: Some((Text::NeedsCleanup, Tone::Peach)),
-            share_ended,
-            needs_new_link,
-        };
-    }
-    if !transfer.attention.is_empty() {
-        return TransferStatusPresentation {
-            caption: None,
-            route: None,
-            status_badge: Some((Text::NeedsAttention, Tone::Rose)),
-            share_ended,
-            needs_new_link,
+            link_badge: None,
         };
     }
     let caption = match transfer.state {
@@ -286,7 +297,6 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
         caption: Some(caption),
         route,
         status_badge: None,
-        share_ended,
-        needs_new_link,
+        link_badge,
     }
 }

@@ -21,10 +21,11 @@ const (
 	OperationCleanupPending
 	OperationNeedsAttention
 	OperationShareStopped
+	OperationSourceChanged
 )
 
 func (state OperationState) Valid() bool {
-	return state >= OperationIncomplete && state <= OperationShareStopped
+	return state >= OperationIncomplete && state <= OperationSourceChanged
 }
 
 func (state OperationState) String() string {
@@ -39,6 +40,8 @@ func (state OperationState) String() string {
 		return "operation-needs-attention"
 	case OperationShareStopped:
 		return "share-stopped"
+	case OperationSourceChanged:
+		return "source-changed"
 	default:
 		return ""
 	}

@@ -1,10 +1,11 @@
 use super::{
-    CompletedScopeMatch, completed_scope_match, matching_resumable_transfers,
-    select_share_transfer_dock,
+    CompletedScopeMatch, compact_transfer_subtitle, completed_scope_match,
+    matching_resumable_transfers, select_share_transfer_dock,
 };
+use crate::localization::{Language, Text};
 use windshare_host::{
-    Failure, Model, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
-    ReceiveTransferState,
+    Failure, Model, ReceiveLinkStatus, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
+    ReceiveTransferKind, ReceiveTransferState,
 };
 
 fn session(share_instance: &str) -> ReceiveSession {
@@ -42,7 +43,7 @@ fn transfer(
         session_id: "sess-1".into(),
         share_instance: share_instance.into(),
         retained,
-        needs_link: false,
+        link_status: ReceiveLinkStatus::Ready,
         external_running: false,
         attention: String::new(),
         name: format!("{op_id}.bin"),
@@ -64,9 +65,7 @@ fn transfer(
         discovery_complete: true,
         counters_exact: true,
         source_omitted_entries: 0,
-        share_stopped: false,
         has_source_drift: false,
-        needs_new_link: false,
         can_pause: state.is_active(),
         can_resume: matches!(
             state,
@@ -266,5 +265,23 @@ fn completed_scope_match_distinguishes_whole_share_subfolder_and_selection() {
     assert_eq!(
         completed_scope_match(&active, None),
         CompletedScopeMatch::None
+    );
+}
+
+#[test]
+fn compact_transfer_subtitle_surfaces_link_exhaustion_badges() {
+    let mut drift = transfer("drift-1", "inst-a", ReceiveTransferState::Partial, false);
+    drift.link_status = ReceiveLinkStatus::SourceChanged;
+    let (drift_subtitle, _) = compact_transfer_subtitle(&drift, Language::English);
+    assert!(
+        drift_subtitle.contains(Language::English.text(Text::NewLinkNeeded)),
+        "expected NewLinkNeeded in subtitle: {drift_subtitle}"
+    );
+
+    drift.link_status = ReceiveLinkStatus::ShareStopped;
+    let (ended_subtitle, _) = compact_transfer_subtitle(&drift, Language::English);
+    assert!(
+        ended_subtitle.contains(Language::English.text(Text::ShareEnded)),
+        "expected ShareEnded in subtitle: {ended_subtitle}"
     );
 }

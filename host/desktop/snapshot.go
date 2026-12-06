@@ -373,9 +373,11 @@ func receiveViewOrderTier(view ReceiveView) int {
 }
 
 func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
+	linkStatus := tr.linkStatus.normalized()
 	view := ReceiveView{
 		OperationID:          tr.id,
 		SessionID:            tr.sessionID,
+		LinkStatus:           linkStatus,
 		Name:                 tr.displayName,
 		Kind:                 tr.displayKind,
 		Destination:          tr.destination,
@@ -393,9 +395,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		DiscoveryComplete:    tr.discoveryComplete,
 		CountersExact:        tr.countersExact,
 		SourceOmittedEntries: tr.sourceOmittedEntries,
-		ShareStopped:         tr.shareStopped,
 		HasSourceDrift:       tr.hasSourceDrift,
-		NeedsNewLink:         tr.needsNewLink || tr.shareStopped,
 		Error:                cloneFailure(tr.err),
 		ItemFailures:         append([]ReceiveItemFailureView(nil), tr.itemFailures...),
 		OmittedItemFailures:  tr.omittedItemFailures,
@@ -422,8 +422,8 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	default:
 		// Paused (including non-retryable OutcomePaused), partial, failed, and
 		// cancelled transfers share the same retryability and retention rules.
-		view.CanResume = tr.canRetry && !tr.shareStopped && !tr.needsNewLink && !tr.discarding
-		view.CanRedownload = !tr.shareStopped && !tr.needsNewLink && !tr.discarding
+		view.CanResume = tr.canRetry && !linkStatus.exhausted() && !tr.discarding
+		view.CanRedownload = !linkStatus.exhausted() && !tr.discarding
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
 		view.CanDismiss = !tr.discarding && !tr.hasRetainedCheckpoint
 	}

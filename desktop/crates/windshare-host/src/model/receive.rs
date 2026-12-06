@@ -229,6 +229,30 @@ pub struct ReceiveItemFailure {
     pub kind: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveLinkStatus {
+    /// Share link is currently usable in this host (or not required).
+    #[default]
+    Ready,
+    /// Retained cross-restart transfer waiting for the user to reopen the original share link.
+    ReopenNeeded,
+    /// The share ended; this link cannot continue or redownload the transfer.
+    ShareStopped,
+    /// Remaining unfinished items changed on the sender; a new share link is required.
+    SourceChanged,
+}
+
+impl ReceiveLinkStatus {
+    pub const fn is_exhausted(self) -> bool {
+        matches!(self, Self::ShareStopped | Self::SourceChanged)
+    }
+
+    pub const fn needs_reopen(self) -> bool {
+        matches!(self, Self::ReopenNeeded)
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveTransfer {
@@ -242,7 +266,7 @@ pub struct ReceiveTransfer {
     #[serde(default)]
     pub retained: bool,
     #[serde(default)]
-    pub needs_link: bool,
+    pub link_status: ReceiveLinkStatus,
     #[serde(default)]
     pub external_running: bool,
     #[serde(default)]
@@ -283,11 +307,7 @@ pub struct ReceiveTransfer {
     #[serde(default)]
     pub source_omitted_entries: u64,
     #[serde(default)]
-    pub share_stopped: bool,
-    #[serde(default)]
     pub has_source_drift: bool,
-    #[serde(default)]
-    pub needs_new_link: bool,
     #[serde(default)]
     pub can_pause: bool,
     #[serde(default)]
@@ -365,7 +385,7 @@ impl ReceiveTransfer {
             || self.source_omitted_entries > 0
             || self.destination_adjusted
             || self.has_source_drift
-            || self.needs_new_link
+            || matches!(self.link_status, ReceiveLinkStatus::SourceChanged)
             || self.error.is_some()
             || !self.attention.is_empty()
     }
@@ -397,7 +417,7 @@ impl ReceiveTransfer {
         if self.is_active()
             || self.external_running
             || self.state == ReceiveTransferState::Completed
-            || self.needs_new_link
+            || self.link_status.is_exhausted()
         {
             return ReceiveRecoveryIntent::None;
         }
@@ -417,7 +437,7 @@ impl ReceiveTransfer {
                 ReceiveRecoveryIntent::Retry
             };
         }
-        if self.needs_link {
+        if self.link_status.needs_reopen() {
             return ReceiveRecoveryIntent::OpenLink;
         }
         if self.can_redownload {

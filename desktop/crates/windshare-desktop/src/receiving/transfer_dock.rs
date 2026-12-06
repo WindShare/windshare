@@ -192,8 +192,8 @@ fn compact_transfer_subtitle(
     if !facts.is_empty() {
         parts.push(facts);
     }
-    if status.share_ended && transfer.state != ReceiveTransferState::Completed {
-        parts.push(locale.text(Text::ShareEnded).to_owned());
+    if let Some((badge_text, _)) = status.link_badge {
+        parts.push(locale.text(badge_text).to_owned());
     }
     (parts.join(" · "), status_tone)
 }

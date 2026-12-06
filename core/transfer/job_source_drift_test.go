@@ -239,22 +239,43 @@ func TestOnlySourceChangedItemsRequiresEveryInvariant(t *testing.T) {
 			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
 			r.Progress.Discovery = DiscoveryFailed
 			r.OmittedDirectoryFailures = 2
-			r.SourceDrift.OmittedStaleDirectories = 2
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:           true,
+				failedFiles:        1,
+				sourceChangedFiles: 1,
+				failedDirectories:  3,
+				staleDirectories:   3,
+			}
 		}, true},
 		{"partially attributed omitted stale directory failure", func(r *JobResult) {
 			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
 			r.Progress.Discovery = DiscoveryFailed
 			r.OmittedDirectoryFailures = 2
-			r.SourceDrift.OmittedStaleDirectories = 1
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:           true,
+				failedFiles:        1,
+				sourceChangedFiles: 1,
+				failedDirectories:  3,
+				staleDirectories:   2,
+			}
 		}, false},
 		{"attributed omitted changed file failure", func(r *JobResult) {
 			r.OmittedFileFailures = 2
-			r.SourceDrift.OmittedSourceChangedFiles = 2
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:           true,
+				failedFiles:        3,
+				sourceChangedFiles: 3,
+			}
 			r.Progress.DiscoveredFiles += 2
 		}, true},
 		{"saturated omitted file failure", func(r *JobResult) {
 			r.OmittedFileFailures = math.MaxUint64
-			r.SourceDrift.OmittedSourceChangedFiles = math.MaxUint64
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:           true,
+				saturated:          true,
+				failedFiles:        math.MaxUint64,
+				sourceChangedFiles: math.MaxUint64,
+			}
 		}, false},
 		{"rejected file anchor drift", func(r *JobResult) {
 			r.Files = nil
@@ -263,7 +284,10 @@ func TestOnlySourceChangedItemsRequiresEveryInvariant(t *testing.T) {
 			r.Progress.DiscoveredFiles = 1
 			r.Progress.PublishedFiles = 0
 			r.Progress.FileOutcomes = FileOutcomeSummary{}
-			r.SourceDrift.RejectedAnchorFiles = 1
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:            true,
+				rejectedAnchorFiles: 1,
+			}
 		}, true},
 		{"rejected directory anchor drift", func(r *JobResult) {
 			r.Files = nil
@@ -272,11 +296,19 @@ func TestOnlySourceChangedItemsRequiresEveryInvariant(t *testing.T) {
 			r.Progress.DiscoveredFiles = 2
 			r.Progress.PublishedFiles = 0
 			r.Progress.FileOutcomes = FileOutcomeSummary{}
-			r.SourceDrift.RejectedAnchorDirectories = 1
-			r.SourceDrift.RejectedAnchorFiles = 2
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:                  true,
+				rejectedAnchorDirectories: 1,
+				rejectedAnchorFiles:       2,
+			}
 		}, true},
 		{"rejected anchor with complete discovery", func(r *JobResult) {
-			r.SourceDrift.RejectedAnchorFiles = 1
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:            true,
+				failedFiles:         1,
+				sourceChangedFiles:  1,
+				rejectedAnchorFiles: 1,
+			}
 			r.Progress.DiscoveredFiles++
 		}, false},
 		{"missing selection", func(r *JobResult) { r.SelectionResolutionFailure = ErrSelectionTargetMissing }, false},

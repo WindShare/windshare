@@ -551,14 +551,7 @@ func (r *jobRun) recordSelectedProjectionRejection(
 		r.failureMu.Lock()
 		r.retainSourceDriftFailure(failure)
 		r.discoveryFault = fault.Join(r.discoveryFault, failure.Fault())
-		if isDirectory && r.sourceDrift.RejectedAnchorDirectories != ^uint64(0) {
-			r.sourceDrift.RejectedAnchorDirectories++
-		}
-		if suppressedFiles > ^uint64(0)-r.sourceDrift.RejectedAnchorFiles {
-			r.sourceDrift.RejectedAnchorFiles = ^uint64(0)
-		} else {
-			r.sourceDrift.RejectedAnchorFiles += suppressedFiles
-		}
+		r.sourceDrift.recordRejectedAnchor(isDirectory, suppressedFiles)
 		r.failureMu.Unlock()
 		r.discoveryFailed = true
 		r.job.progress.failDiscovery()

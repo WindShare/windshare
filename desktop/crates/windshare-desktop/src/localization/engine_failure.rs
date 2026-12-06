@@ -37,8 +37,8 @@ impl Language {
             (Self::SimplifiedChinese, "collision") => "目标位置已有同名文件",
             (Self::English, "source_changed") => "changed on sender",
             (Self::SimplifiedChinese, "source_changed") => "发送端已变更",
-            (Self::English, "source_unavailable") => "unavailable on sender",
-            (Self::SimplifiedChinese, "source_unavailable") => "发送端暂不可读",
+            (Self::English, "source_unavailable" | "unavailable") => "unavailable on sender",
+            (Self::SimplifiedChinese, "source_unavailable" | "unavailable") => "发送端暂不可读",
             (Self::English, "share_stopped") => "share ended",
             (Self::SimplifiedChinese, "share_stopped") => "分享已结束",
             (Self::English, "timed_out") => "timed out",
@@ -141,12 +141,6 @@ impl Language {
             return Some(self.destination_binding_text(failure.destination_binding.as_deref()));
         }
         match (self, code) {
-            (Self::English, "receive_needs_new_link") => Some(
-                "The changed items cannot be finished from this link. Ask the sender to share again.",
-            ),
-            (Self::SimplifiedChinese, "receive_needs_new_link") => {
-                Some("已变更的项目无法通过此链接完成，请让发送方重新分享。")
-            }
             (Self::English, "share_stopped") => {
                 Some("The sender stopped sharing. Ask for a new link.")
             }

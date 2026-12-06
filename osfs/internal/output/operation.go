@@ -457,6 +457,14 @@ func (op *Operation) Idle() bool {
 }
 
 func (op *Operation) RecordShareStopped(ctx context.Context) error {
+	return op.recordTerminalLifecycle(ctx, journalLifecycleStopped, "record_share_stopped", "record share stopped")
+}
+
+func (op *Operation) RecordSourceChanged(ctx context.Context) error {
+	return op.recordTerminalLifecycle(ctx, journalLifecycleSourceChanged, "record_source_changed", "record source changed")
+}
+
+func (op *Operation) recordTerminalLifecycle(ctx context.Context, lifecycle, traceOp, errOp string) error {
 	if op == nil || op.authority == nil || ctx == nil {
 		return transfer.ErrInvalidOutputBinding
 	}
@@ -468,14 +476,15 @@ func (op *Operation) RecordShareStopped(ctx context.Context) error {
 	if op.authority.closed || op.authority.operation != op || op.closed || op.completed || op.opened || op.journal == nil {
 		return transfer.ErrInvalidOutputBinding
 	}
-	if op.journal.meta().Lifecycle == journalLifecycleStopped {
+	current := op.journal.meta().Lifecycle
+	if current == lifecycle || (lifecycle == journalLifecycleSourceChanged && current == journalLifecycleStopped) {
 		return nil
 	}
-	if err := op.journal.recordLifecycle(journalLifecycleStopped, AttentionNone); err != nil {
+	if err := op.journal.recordLifecycle(lifecycle, AttentionNone); err != nil {
 		nativeClass, _ := ClassifyNativeError(err)
 		emitTrace(op.authority.diagnostics, traceEvent{
 			component:    "session",
-			operation:    "record_share_stopped",
+			operation:    traceOp,
 			decision:     "failed",
 			failed:       true,
 			failureStage: FailureDurability,
@@ -486,7 +495,7 @@ func (op *Operation) RecordShareStopped(ctx context.Context) error {
 		})
 		return DiagnoseFailure(
 			FailureDurability,
-			wrapOutputFaultError(transferfault.OutputStateIO, "record share stopped", err),
+			wrapOutputFaultError(transferfault.OutputStateIO, errOp, err),
 		)
 	}
 	return nil

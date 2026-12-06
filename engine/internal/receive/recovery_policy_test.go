@@ -20,6 +20,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
+	"github.com/windshare/windshare/engine/output"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -313,13 +314,23 @@ func TestSourceDriftOffersDiscardInsteadOfSameLinkRetry(t *testing.T) {
 			}
 			recovery := completed.Value.Recovery
 			if attempts != 1 || prompts != wantPrompts || authority.discards != test.discards ||
+				authority.sourceChanges != 1 || authority.stops != 0 ||
 				completed.FailureClass != task.FailureSourceDrift || recovery.Reason != RecoverySourceChanged ||
 				!recovery.NeedsNewLink() || !recovery.HasSourceDrift ||
 				recovery.Retryable() || recovery.ShareStopped() || recovery.Retention != test.retention {
-				t.Fatalf("recovery=%+v class=%d attempts=%d prompts=%d discards=%d", recovery, completed.FailureClass, attempts, prompts, authority.discards)
+				t.Fatalf("recovery=%+v class=%d attempts=%d prompts=%d discards=%d sourceChanges=%d", recovery, completed.FailureClass, attempts, prompts, authority.discards, authority.sourceChanges)
 			}
 		})
 	}
+
+	t.Run("recorded source-changed preparation failure settles as non-retryable source drift", func(t *testing.T) {
+		completed := settlePreparationFailure(stepLocalFailure, Failure{Cause: output.ErrSourceChanged}, nil, nil)
+		rec := completed.Value.Recovery
+		if completed.FailureClass != task.FailureSourceDrift || rec.Reason != RecoverySourceChanged ||
+			!rec.NeedsNewLink() || !rec.HasSourceDrift || rec.ShareStopped() || rec.Retryable() {
+			t.Fatalf("recorded source-changed preparation = (%+v, class=%d)", rec, completed.FailureClass)
+		}
+	})
 }
 
 func TestSourceDriftKeepsRetryWhileOtherWorkCanFinish(t *testing.T) {

@@ -255,7 +255,7 @@ type jobRun struct {
 	failurePathBytes               uint64
 	omittedDirectories             uint64
 	omittedFiles                   uint64
-	sourceDrift                    SourceDriftAccounting
+	sourceDrift                    sourceDriftAccounting
 	sourceDriftFailure             *fault.BoundaryError
 	terminationCause               *fault.BoundaryError
 	settlementFailure              *fault.BoundaryError
@@ -478,15 +478,11 @@ func (r *jobRun) recordDirectoryFailure(failure DirectoryJobFailure) {
 		r.discoveryFault = fault.Join(r.discoveryFault, failure.Fault)
 	}
 	failure.Cause = fault.CauseOf(failure.Cause)
+	r.sourceDrift.recordDirectoryFailure(isStaleDirectoryDiscoveryFailure(failure))
 	if r.reserveFailurePath(failure.Path) {
 		r.directories = append(r.directories, failure)
-	} else {
-		if r.omittedDirectories != ^uint64(0) {
-			r.omittedDirectories++
-		}
-		if isStaleDirectoryDiscoveryFailure(failure) && r.sourceDrift.OmittedStaleDirectories != ^uint64(0) {
-			r.sourceDrift.OmittedStaleDirectories++
-		}
+	} else if r.omittedDirectories != ^uint64(0) {
+		r.omittedDirectories++
 	}
 	r.failureMu.Unlock()
 }
@@ -511,15 +507,11 @@ func (r *jobRun) recordFileFailure(failure FileJobFailure) {
 	r.retainSourceDriftFailure(failure.Cause)
 	failure.Cause = fault.CauseOf(failure.Cause)
 	failure.SettlementFailure = fault.CauseOf(failure.SettlementFailure)
+	r.sourceDrift.recordFileFailure(isPureSourceChangedFileFailure(failure))
 	if r.reserveFailurePath(failure.Path) {
 		r.files = append(r.files, failure)
-	} else {
-		if r.omittedFiles != ^uint64(0) {
-			r.omittedFiles++
-		}
-		if isPureSourceChangedFileFailure(failure) && r.sourceDrift.OmittedSourceChangedFiles != ^uint64(0) {
-			r.sourceDrift.OmittedSourceChangedFiles++
-		}
+	} else if r.omittedFiles != ^uint64(0) {
+		r.omittedFiles++
 	}
 	r.failureMu.Unlock()
 }
@@ -548,12 +540,14 @@ func (r *jobRun) failureSnapshot() (
 	files []FileJobFailure,
 	omittedDirectories uint64,
 	omittedFiles uint64,
-	sourceDrift SourceDriftAccounting,
+	sourceDrift sourceDriftAccounting,
 	sourceDriftFailure *fault.BoundaryError) {
 	r.failureMu.Lock()
 	defer r.failureMu.Unlock()
+	accounting := r.sourceDrift
+	accounting.recorded = true
 	return slices.Clone(r.directories), slices.Clone(r.files), r.omittedDirectories, r.omittedFiles,
-		r.sourceDrift, r.sourceDriftFailure
+		accounting, r.sourceDriftFailure
 }
 
 func appendOutputPath(parent, name string) (string, error) {

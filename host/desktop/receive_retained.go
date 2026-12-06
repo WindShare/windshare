@@ -279,7 +279,7 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 		if tr.running() {
 			continue
 		}
-		tr.shareStopped = true
+		tr.linkStatus = ReceiveLinkShareStopped
 		tr.canRetry = false
 	}
 }
@@ -305,6 +305,9 @@ func (a *Application) promoteRetainedTransferLocked(
 			code: "share_stopped",
 			err:  errors.New("share has ended"),
 		}
+	}
+	if ret.state == recovery.OperationSourceChanged {
+		return receiveNeedsNewLinkError()
 	}
 	if ret.state != recovery.OperationIncomplete && ret.state != recovery.OperationResumable {
 		return errors.New("retained receive transfer cannot be resumed")
@@ -450,29 +453,43 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 	}
 
 	shareStopped := a.isShareInstanceStoppedLocked(ret.shareInstance)
+	view.LinkStatus = ReceiveLinkReady
 	switch {
 	case ret.running:
 		view.State = ReceiveTransferDownloading
 		view.ExternalRunning = true
 	case ret.state == recovery.OperationShareStopped:
 		view.State = ReceiveTransferFailed
-		view.ShareStopped = true
+		view.LinkStatus = ReceiveLinkShareStopped
+		view.CanDiscard = !ret.discarding
+	case ret.state == recovery.OperationSourceChanged:
+		view.State = ReceiveTransferPartial
+		view.HasSourceDrift = true
+		if shareStopped {
+			view.LinkStatus = ReceiveLinkShareStopped
+		} else {
+			view.LinkStatus = ReceiveLinkSourceChanged
+		}
 		view.CanDiscard = !ret.discarding
 	case ret.state == recovery.OperationCleanupPending:
 		view.State = ReceiveTransferFailed
 		view.Attention = "cleanup_pending"
-		view.ShareStopped = shareStopped
+		if shareStopped {
+			view.LinkStatus = ReceiveLinkShareStopped
+		}
 		view.CanDiscard = !ret.discarding
 	case ret.state == recovery.OperationNeedsAttention:
 		view.State = ReceiveTransferFailed
 		view.Attention = string(ret.attention)
-		view.ShareStopped = shareStopped
+		if shareStopped {
+			view.LinkStatus = ReceiveLinkShareStopped
+		}
 		view.CanDiscard = !ret.discarding
 	default:
 		view.State = ReceiveTransferPaused
 		view.CanDiscard = !ret.discarding
 		if shareStopped {
-			view.ShareStopped = true
+			view.LinkStatus = ReceiveLinkShareStopped
 			break
 		}
 		if ret.selection != nil && ret.selection.HasSelection() && !ret.shareInstance.IsZero() {
@@ -480,11 +497,10 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 				view.SessionID = matching.id
 				view.CanResume = !ret.discarding
 			} else {
-				view.NeedsLink = true
+				view.LinkStatus = ReceiveLinkReopenNeeded
 			}
 		}
 	}
-	view.NeedsNewLink = view.ShareStopped
 	return view
 }
 
@@ -544,14 +560,14 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 			return true, nil
 		case existing.discarding:
 			return true, errors.New("receive transfer is busy")
-		case existing.shareStopped || a.isShareInstanceStoppedLocked(shareInstance):
+		case existing.linkStatus == ReceiveLinkShareStopped || a.isShareInstanceStoppedLocked(shareInstance):
 			return true, requestError{
 				code: "share_stopped",
 				err:  errors.New("share has ended"),
 			}
-		case existing.needsNewLink:
+		case existing.linkStatus == ReceiveLinkSourceChanged:
 			return true, receiveNeedsNewLinkError()
-		case existing.canRetry && !existing.needsNewLink:
+		case existing.canRetry && !existing.linkStatus.exhausted():
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "resumed_existing", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
@@ -576,12 +592,16 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 	for _, ret := range a.retainedOps {
 		if ret.shareInstance == shareInstance && sameDestinationRoot(ret.root, absDest) &&
 			ret.selection != nil && ret.selection.Equal(rules) &&
-			!ret.running && !ret.discarding &&
-			(ret.state == recovery.OperationIncomplete || ret.state == recovery.OperationResumable) {
-			a.deps.log("host.receive_download_deduplicated", map[string]any{
-				"reason": "promoted_retained", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
-			})
-			return true, a.promoteRetainedTransferLocked(ret, connectivity, true)
+			!ret.running && !ret.discarding {
+			if ret.state == recovery.OperationSourceChanged {
+				return true, receiveNeedsNewLinkError()
+			}
+			if ret.state == recovery.OperationIncomplete || ret.state == recovery.OperationResumable {
+				a.deps.log("host.receive_download_deduplicated", map[string]any{
+					"reason": "promoted_retained", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
+				})
+				return true, a.promoteRetainedTransferLocked(ret, connectivity, true)
+			}
 		}
 	}
 	return false, nil

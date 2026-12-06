@@ -29,6 +29,7 @@ const (
 	RecoveryOperationIncomplete RecoveryOperationState = iota + 1
 	RecoveryOperationResumable
 	RecoveryOperationShareStopped
+	RecoveryOperationSourceChanged
 	RecoveryOperationCleanupPending
 	RecoveryOperationNeedsAttention
 	RecoveryOperationDiscarded
@@ -304,6 +305,8 @@ func inspectOperationDir(opID receivecontract.OperationID, opDir *Dir) (Recovery
 	switch meta.Lifecycle {
 	case journalLifecycleStopped:
 		opState = RecoveryOperationShareStopped
+	case journalLifecycleSourceChanged:
+		opState = RecoveryOperationSourceChanged
 	case journalLifecycleAttn:
 		opState = RecoveryOperationNeedsAttention
 		attention = meta.Attention

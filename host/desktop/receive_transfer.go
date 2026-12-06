@@ -3,7 +3,6 @@ package desktop
 import (
 	"context"
 	"errors"
-	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -61,9 +60,8 @@ type receiveTransferRecord struct {
 	discoveryComplete     bool
 	countersExact         bool
 	sourceOmittedEntries  uint64
-	shareStopped          bool
+	linkStatus            ReceiveLinkStatus
 	hasSourceDrift        bool
-	needsNewLink          bool
 	canRetry              bool
 	hasRetainedCheckpoint bool
 	discarding            bool
@@ -195,13 +193,13 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if tr.running() || tr.discarding {
 		return errors.New("receive transfer is busy")
 	}
-	if tr.shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
+	if tr.linkStatus == ReceiveLinkShareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
 		return requestError{
 			code: "share_stopped",
 			err:  errors.New("receive transfer cannot be resumed because the share ended"),
 		}
 	}
-	if tr.needsNewLink {
+	if tr.linkStatus == ReceiveLinkSourceChanged {
 		return receiveNeedsNewLinkError()
 	}
 	if tr.state == ReceiveTransferCompleted {
@@ -241,10 +239,10 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	if tr.running() || tr.discarding {
 		return errors.New("receive transfer is busy")
 	}
-	if tr.shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
+	if tr.linkStatus == ReceiveLinkShareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
 		return requestError{code: "share_stopped", err: errors.New("share has ended")}
 	}
-	if tr.needsNewLink {
+	if tr.linkStatus == ReceiveLinkSourceChanged {
 		return receiveNeedsNewLinkError()
 	}
 	if hasOverride {
@@ -272,8 +270,8 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 			} else {
 				a.scheduleRetainedRefreshLocked()
 			}
-			if tr.shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
-				tr.shareStopped = true
+			if tr.linkStatus == ReceiveLinkShareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
+				tr.linkStatus = ReceiveLinkShareStopped
 				tr.canRetry = false
 				tr.state = ReceiveTransferFailed
 				tr.err = &Failure{
@@ -383,7 +381,7 @@ func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
 	tr.omittedItemFailures = 0
 	tr.bytesPerSecond = 0
 	tr.hasSourceDrift = false
-	tr.needsNewLink = false
+	tr.linkStatus = ReceiveLinkReady
 	tr.state = ReceiveTransferPreparing
 }
 
@@ -429,11 +427,10 @@ func (a *Application) launchReceiveTransferLocked(
 		tr.admitCancel = nil
 		if startErr != nil {
 			a.detachTransferSessionLocked(tr)
-			if isShareStoppedError(startErr) {
-				a.markShareInstanceStoppedLocked(tr.shareInstance)
+			tr.linkStatus = a.resolveTransferLinkStatusLocked(tr, isShareStoppedError(startErr), isSourceChangedError(startErr))
+			if tr.linkStatus == ReceiveLinkSourceChanged {
+				tr.hasSourceDrift = true
 			}
-			shareStopped := a.isShareInstanceStoppedLocked(tr.shareInstance) || isShareStoppedError(startErr)
-			tr.shareStopped = shareStopped
 			switch {
 			case tr.pauseRequested && !a.closing:
 				tr.state = ReceiveTransferPaused
@@ -441,14 +438,17 @@ func (a *Application) launchReceiveTransferLocked(
 			case isCancellationError(startErr) || a.closing:
 				tr.state = ReceiveTransferCancelled
 				tr.err = nil
+			case tr.linkStatus == ReceiveLinkSourceChanged:
+				tr.state = ReceiveTransferPartial
+				tr.err = receiveNeedsNewLinkFailure()
 			default:
 				tr.state = ReceiveTransferFailed
 				tr.err = engineFailure("receive_failed", startErr)
 			}
-			tr.canRetry = !shareStopped
+			tr.canRetry = !tr.linkStatus.exhausted()
 			if pending := tr.restartOnSettle; pending != nil {
 				tr.restartOnSettle = nil
-				if !a.closing && !shareStopped {
+				if !a.closing && !tr.linkStatus.exhausted() {
 					a.restartReceiveTransferLocked(tr, pending.sessionID, pending.capability, pending.connectivity)
 				}
 			}
@@ -558,20 +558,24 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	a.detachTransferSessionLocked(tr)
 
 	rec := result.Value.Recovery
-	if rec.ShareStopped() {
-		a.markShareInstanceStoppedLocked(tr.shareInstance)
-	}
-	shareStopped := rec.ShareStopped() || a.isShareInstanceStoppedLocked(tr.shareInstance)
-	tr.shareStopped = shareStopped
+	tr.linkStatus = a.resolveTransferLinkStatusLocked(tr, rec.ShareStopped(), rec.Reason == engine.ReceiveRecoverySourceChanged)
+	sourceChanged := tr.linkStatus == ReceiveLinkSourceChanged
 	tr.hasSourceDrift = rec.HasSourceDrift
-	tr.needsNewLink = rec.NeedsNewLink()
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
 	tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && rec.Retention == engine.ReceiveRetentionCheckpoints
 	tr.itemFailures, tr.omittedItemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
 
+	terminalFailure := func() *Failure {
+		if sourceChanged {
+			return receiveNeedsNewLinkFailure()
+		}
+		return receiveTerminalFailure(result)
+	}
+
 	switch {
 	case result.Outcome == engine.OutcomeSuccess:
 		tr.state = ReceiveTransferCompleted
+		tr.linkStatus = ReceiveLinkReady
 		tr.err = nil
 		tr.canRetry = false
 		tr.hasRetainedCheckpoint = false
@@ -581,33 +585,46 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		tr.err = nil
 		tr.itemFailures = nil
 		tr.omittedItemFailures = 0
-		tr.canRetry = !shareStopped && !rec.NeedsNewLink()
+		tr.canRetry = !tr.linkStatus.exhausted()
 	case result.Outcome == engine.OutcomeCancelled:
 		tr.state = ReceiveTransferCancelled
 		tr.err = nil
 		tr.itemFailures = nil
 		tr.omittedItemFailures = 0
-		tr.canRetry = !shareStopped && !rec.NeedsNewLink()
+		tr.canRetry = !tr.linkStatus.exhausted()
 	case result.Outcome == engine.OutcomePaused:
 		tr.state = ReceiveTransferPaused
-		tr.err = receiveTerminalFailure(result)
-		tr.canRetry = !shareStopped && rec.Retryable()
+		tr.err = terminalFailure()
+		tr.canRetry = !tr.linkStatus.exhausted() && rec.Retryable()
 	case result.Outcome == engine.OutcomePartial:
 		tr.state = ReceiveTransferPartial
-		tr.err = receiveTerminalFailure(result)
-		tr.canRetry = !shareStopped && rec.Retryable()
+		tr.err = terminalFailure()
+		tr.canRetry = !tr.linkStatus.exhausted() && rec.Retryable()
 	default:
 		tr.state = ReceiveTransferFailed
-		tr.err = receiveTerminalFailure(result)
-		tr.canRetry = !shareStopped && (rec.Retryable() || (!tr.hasRetainedCheckpoint && !rec.NeedsNewLink()))
+		tr.err = terminalFailure()
+		tr.canRetry = !tr.linkStatus.exhausted() && (rec.Retryable() || !tr.hasRetainedCheckpoint)
 	}
 	a.scheduleRetainedRefreshLocked()
 	if pending := tr.restartOnSettle; pending != nil {
 		tr.restartOnSettle = nil
-		if !a.closing && tr.state != ReceiveTransferCompleted && !shareStopped && !rec.NeedsNewLink() && tr.canRetry {
+		if !a.closing && tr.state != ReceiveTransferCompleted && !tr.linkStatus.exhausted() && tr.canRetry {
 			a.restartReceiveTransferLocked(tr, pending.sessionID, pending.capability, pending.connectivity)
 		}
 	}
+}
+
+func (a *Application) resolveTransferLinkStatusLocked(tr *receiveTransferRecord, shareStopped, sourceChanged bool) ReceiveLinkStatus {
+	if shareStopped {
+		a.markShareInstanceStoppedLocked(tr.shareInstance)
+	}
+	if shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
+		return ReceiveLinkShareStopped
+	}
+	if sourceChanged {
+		return ReceiveLinkSourceChanged
+	}
+	return ReceiveLinkReady
 }
 
 func (a *Application) detachTransferSessionLocked(tr *receiveTransferRecord) {
@@ -620,54 +637,6 @@ func (a *Application) detachTransferSessionLocked(tr *receiveTransferRecord) {
 		rec.activeTransfers--
 	}
 	a.releaseReceiveSessionIfUnusedLocked(rec)
-}
-
-func (a *Application) closeReceiveLocked() {
-	for _, rec := range a.receiveSessions {
-		rec.stageActive = false
-		if rec.stageCancel != nil {
-			rec.stageCancel()
-			rec.stageCancel = nil
-		}
-		if rec.browseCancel != nil {
-			rec.browseCancel()
-			rec.browseCancel = nil
-		}
-		if rec.openCancel != nil {
-			rec.openCancel()
-			rec.openCancel = nil
-		}
-		if rec.handle != nil {
-			rec.handle.Close()
-		}
-	}
-	a.receiveStage = nil
-	for _, tr := range a.receives {
-		if tr.admitCancel != nil {
-			tr.admitCancel()
-		}
-		if tr.task != nil {
-			tr.task.Cancel()
-		}
-	}
-}
-
-func receiveNeedsNewLinkError() error {
-	return requestError{
-		code: "receive_needs_new_link",
-		err:  errors.New("changed items cannot be finished from this link; ask the sender for a new link"),
-	}
-}
-
-func parseOptionalConnectivity(input *ReceiveInput) (engine.ConnectivityPolicy, bool, error) {
-	if input == nil || strings.TrimSpace(input.Connectivity) == "" {
-		return 0, false, nil
-	}
-	parsed, err := parseConnectivityOrDefault(input.Connectivity)
-	if err != nil {
-		return 0, false, requestError{code: "invalid_connectivity", err: err}
-	}
-	return parsed, true, nil
 }
 
 func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receiveSessionRecord, link.Link, engine.ConnectivityPolicy, error) {
@@ -700,40 +669,4 @@ func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receive
 		connectivity = rec.connectivity
 	}
 	return rec, rec.capability, connectivity, nil
-}
-
-func resolveReceiveDisplayMeta(input *ReceiveInput, rec *receiveSessionRecord, only []string) (name, kind string) {
-	name = strings.TrimSpace(input.DisplayName)
-	kind = strings.TrimSpace(input.DisplayKind)
-	if name == "" {
-		switch {
-		case len(only) == 1:
-			name = path.Base(only[0])
-		case len(only) > 1:
-			name = path.Base(only[0])
-		case rec != nil && rec.singleFile != nil:
-			name = rec.singleFile.Name
-		case rec != nil && len(rec.breadcrumbs) == 1 && rec.breadcrumbs[0].Name != "":
-			name = rec.breadcrumbs[0].Name
-		case rec != nil && len(rec.breadcrumbs) == 1 && len(rec.entries) == 1:
-			name = rec.entries[0].Name
-		default:
-			name = "Shared files"
-		}
-	}
-	if kind == "" {
-		switch {
-		case strings.TrimSpace(input.SelectionMode) == receiveSelectionNodes:
-			kind = "selection"
-		case len(only) > 1:
-			kind = "selection"
-		case len(only) == 1:
-			kind = "file"
-		case rec != nil && rec.singleFile != nil:
-			kind = "file"
-		default:
-			kind = "directory"
-		}
-	}
-	return name, kind
 }

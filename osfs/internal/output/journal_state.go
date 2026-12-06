@@ -27,6 +27,7 @@ const (
 	stageFingerprintBytes          = sha256.Size
 	journalLifecycleActive         = "active"
 	journalLifecycleStopped        = "share_stopped"
+	journalLifecycleSourceChanged  = "source_changed"
 	journalLifecycleCleanupPending = "cleanup_pending"
 	journalLifecycleAttn           = "attention"
 )

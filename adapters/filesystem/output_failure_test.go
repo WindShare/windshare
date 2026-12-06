@@ -38,6 +38,9 @@ func TestSealedFailureSeparatesCleanupRegardlessOfCauseOrder(t *testing.T) {
 	if sealed := sealOutputError(osfs.ErrOutputShareStopped); !errors.Is(sealed, output.ErrShareStopped) {
 		t.Fatalf("share-stopped normalization = %v", sealed)
 	}
+	if sealed := sealOutputError(osfs.ErrOutputSourceChanged); !errors.Is(sealed, output.ErrSourceChanged) {
+		t.Fatalf("source-changed normalization = %v", sealed)
+	}
 	if sealed := sealOutputError(osfs.ErrOutputAlreadyRunning); !errors.Is(sealed, output.ErrOperationAlreadyRunning) {
 		t.Fatalf("already-running normalization = %v", sealed)
 	}

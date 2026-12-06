@@ -6,7 +6,7 @@ use crate::{
 };
 use gpui::{Div, prelude::*, px};
 use std::fmt::Write as _;
-use windshare_host::{ReceiveTransfer, ReceiveTransferState};
+use windshare_host::{ReceiveLinkStatus, ReceiveTransfer, ReceiveTransferState};
 use windshare_ui::{Theme, Tone, column, row};
 
 const MAX_ITEM_FAILURE_HINTS: usize = 2;
@@ -31,11 +31,8 @@ impl Desktop {
                 let (label, tone) = content_path_text(path);
                 el.child(theme.badge(locale.text(label), tone))
             })
-            .when(status.share_ended, |el| {
-                el.child(theme.badge(locale.text(Text::ShareEnded), Tone::Neutral))
-            })
-            .when(status.needs_new_link, |el| {
-                el.child(theme.badge(locale.text(Text::NewLinkNeeded), Tone::Peach))
+            .when_some(status.link_badge, |el, (text, tone)| {
+                el.child(theme.badge(locale.text(text), tone))
             })
     }
 
@@ -145,7 +142,7 @@ impl Desktop {
         locale: Language,
     ) -> Option<Div> {
         let mut lines = Vec::new();
-        if let Some(primary) = Self::transfer_primary_error_text(transfer, locale) {
+        if let Some((primary, _)) = Self::transfer_primary_notice(transfer, locale) {
             lines.push(primary);
         }
         if !transfer.item_failures.is_empty() {
@@ -176,22 +173,31 @@ impl Desktop {
         )
     }
 
-    fn transfer_primary_error_text(transfer: &ReceiveTransfer, locale: Language) -> Option<String> {
-        if transfer.needs_new_link && !transfer.share_stopped && transfer.has_source_drift {
-            return Some(locale.text(Text::SourceChangedNeedsNewLink).to_owned());
-        }
+    // Explicit host/action errors (including failed cleanup or discard) always
+    // outrank static status fallbacks so subsequent failures are never masked.
+    pub(crate) fn transfer_primary_notice(
+        transfer: &ReceiveTransfer,
+        locale: Language,
+    ) -> Option<(String, Tone)> {
         if let Some(error) = transfer.error.as_ref() {
-            return Some(locale.failure_message(error));
+            return Some((locale.failure_message(error), Tone::Rose));
         }
         if !transfer.attention.is_empty() {
-            return Some(
+            return Some((
                 locale
                     .retained_attention_detail(&transfer.attention)
                     .to_owned(),
-            );
+                Tone::Rose,
+            ));
+        }
+        if transfer.link_status == ReceiveLinkStatus::SourceChanged {
+            return Some((
+                locale.text(Text::SourceChangedNeedsNewLink).to_owned(),
+                Tone::Rose,
+            ));
         }
         if transfer.has_source_drift {
-            return Some(locale.text(Text::SourceDriftHint).to_owned());
+            return Some((locale.text(Text::SourceDriftHint).to_owned(), Tone::Peach));
         }
         None
     }
@@ -206,30 +212,8 @@ impl Desktop {
             .p(px(12.))
             .rounded(px(12.))
             .bg(theme.inset());
-        if transfer.needs_new_link && !transfer.share_stopped && transfer.has_source_drift {
-            panel = panel.child(
-                theme
-                    .caption(locale.text(Text::SourceChangedNeedsNewLink))
-                    .text_color(Tone::Rose.text(theme)),
-            );
-        } else if let Some(error) = transfer.error.as_ref() {
-            panel = panel.child(
-                theme
-                    .caption(locale.failure_message(error))
-                    .text_color(Tone::Rose.text(theme)),
-            );
-        } else if !transfer.attention.is_empty() {
-            panel = panel.child(
-                theme
-                    .caption(locale.retained_attention_detail(&transfer.attention))
-                    .text_color(Tone::Rose.text(theme)),
-            );
-        } else if transfer.has_source_drift {
-            panel = panel.child(
-                theme
-                    .caption(locale.text(Text::SourceDriftHint))
-                    .text_color(Tone::Peach.text(theme)),
-            );
+        if let Some((notice, tone)) = Self::transfer_primary_notice(transfer, locale) {
+            panel = panel.child(theme.caption(notice).text_color(tone.text(theme)));
         }
         if transfer.destination_adjusted {
             panel = panel.child(theme.caption(locale.text(Text::DestinationAdjustedNote)));

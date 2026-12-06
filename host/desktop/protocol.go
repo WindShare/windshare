@@ -4,6 +4,7 @@ package desktop
 import (
 	"encoding/json"
 	"errors"
+	"path"
 	"strings"
 
 	"github.com/windshare/windshare/core/transfer"
@@ -140,13 +141,35 @@ type ReceiveItemFailureView struct {
 	Kind string `json:"kind"`
 }
 
+// ReceiveLinkStatus models whether a transfer's share link can still be used
+// to continue or restart it, making contradictory states unrepresentable.
+type ReceiveLinkStatus string
+
+const (
+	ReceiveLinkReady         ReceiveLinkStatus = "ready"
+	ReceiveLinkReopenNeeded  ReceiveLinkStatus = "reopen_needed"
+	ReceiveLinkShareStopped  ReceiveLinkStatus = "share_stopped"
+	ReceiveLinkSourceChanged ReceiveLinkStatus = "source_changed"
+)
+
+func (s ReceiveLinkStatus) normalized() ReceiveLinkStatus {
+	if s == "" {
+		return ReceiveLinkReady
+	}
+	return s
+}
+
+func (s ReceiveLinkStatus) exhausted() bool {
+	return s == ReceiveLinkShareStopped || s == ReceiveLinkSourceChanged
+}
+
 type ReceiveView struct {
 	OperationID          string                   `json:"operation_id"`
 	ReceiveOperationID   string                   `json:"receive_operation_id,omitempty"`
 	SessionID            string                   `json:"session_id,omitempty"`
 	ShareInstance        string                   `json:"share_instance,omitempty"`
 	Retained             bool                     `json:"retained,omitempty"`
-	NeedsLink            bool                     `json:"needs_link,omitempty"`
+	LinkStatus           ReceiveLinkStatus        `json:"link_status,omitempty"`
 	ExternalRunning      bool                     `json:"external_running,omitempty"`
 	Attention            string                   `json:"attention,omitempty"`
 	Name                 string                   `json:"name"`
@@ -168,9 +191,7 @@ type ReceiveView struct {
 	DiscoveryComplete    bool                     `json:"discovery_complete"`
 	CountersExact        bool                     `json:"counters_exact"`
 	SourceOmittedEntries uint64                   `json:"source_omitted_entries,omitempty"`
-	ShareStopped         bool                     `json:"share_stopped,omitempty"`
 	HasSourceDrift       bool                     `json:"has_source_drift,omitempty"`
-	NeedsNewLink         bool                     `json:"needs_new_link,omitempty"`
 	CanPause             bool                     `json:"can_pause"`
 	CanResume            bool                     `json:"can_resume"`
 	CanRedownload        bool                     `json:"can_redownload"`
@@ -487,4 +508,74 @@ func decodeNodeSelectionOverrides(input *ReceiveInput) ([]transfer.SelectionOver
 		}
 	}
 	return overrides, nil
+}
+
+func receiveNeedsNewLinkError() error {
+	return requestError{
+		code: "receive_needs_new_link",
+		err:  errors.New("changed items cannot be finished from this link; ask the sender for a new link"),
+	}
+}
+
+func receiveNeedsNewLinkFailure() *Failure {
+	return &Failure{
+		Code:       "receive_needs_new_link",
+		EngineCode: string(engine.FailureSourceChanged),
+		Message:    "changed items cannot be finished from this link; ask the sender for a new link",
+	}
+}
+
+func isSourceChangedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	described, ok := engine.DescribeFailure(err)
+	return ok && described.Code == engine.FailureSourceChanged
+}
+
+func parseOptionalConnectivity(input *ReceiveInput) (engine.ConnectivityPolicy, bool, error) {
+	if input == nil || strings.TrimSpace(input.Connectivity) == "" {
+		return 0, false, nil
+	}
+	parsed, err := parseConnectivityOrDefault(input.Connectivity)
+	if err != nil {
+		return 0, false, requestError{code: "invalid_connectivity", err: err}
+	}
+	return parsed, true, nil
+}
+
+func resolveReceiveDisplayMeta(input *ReceiveInput, rec *receiveSessionRecord, only []string) (name, kind string) {
+	name = strings.TrimSpace(input.DisplayName)
+	kind = strings.TrimSpace(input.DisplayKind)
+	if name == "" {
+		switch {
+		case len(only) == 1:
+			name = path.Base(only[0])
+		case len(only) > 1:
+			name = path.Base(only[0])
+		case rec != nil && rec.singleFile != nil:
+			name = rec.singleFile.Name
+		case rec != nil && len(rec.breadcrumbs) == 1 && rec.breadcrumbs[0].Name != "":
+			name = rec.breadcrumbs[0].Name
+		case rec != nil && len(rec.breadcrumbs) == 1 && len(rec.entries) == 1:
+			name = rec.entries[0].Name
+		default:
+			name = "Shared files"
+		}
+	}
+	if kind == "" {
+		switch {
+		case strings.TrimSpace(input.SelectionMode) == receiveSelectionNodes:
+			kind = "selection"
+		case len(only) > 1:
+			kind = "selection"
+		case len(only) == 1:
+			kind = "file"
+		case rec != nil && rec.singleFile != nil:
+			kind = "file"
+		default:
+			kind = "directory"
+		}
+	}
+	return name, kind
 }

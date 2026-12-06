@@ -748,11 +748,11 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 		byID[r.OperationID] = r
 	}
 	resumable := byID[retainedViewID(retainedOpID)]
-	if !resumable.Retained || !resumable.NeedsLink || resumable.CanResume || !resumable.CanDiscard || resumable.CanDismiss || resumable.RestartReusableBytes != 12_345 {
+	if !resumable.Retained || resumable.LinkStatus != ReceiveLinkReopenNeeded || resumable.CanResume || !resumable.CanDiscard || resumable.CanDismiss || resumable.RestartReusableBytes != 12_345 {
 		t.Fatalf("unexpected resumable retained view before link open: %+v", resumable)
 	}
 	stopped := byID[retainedViewID(stoppedOpID)]
-	if !stopped.Retained || !stopped.ShareStopped || stopped.CanResume || !stopped.CanDiscard || stopped.CanDismiss {
+	if !stopped.Retained || stopped.LinkStatus != ReceiveLinkShareStopped || stopped.CanResume || !stopped.CanDiscard || stopped.CanDismiss {
 		t.Fatalf("unexpected share-stopped retained view: %+v", stopped)
 	}
 	external := byID[retainedViewID(externalOpID)]
@@ -766,13 +766,13 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool { return len(s.Receives) == 2 })
 
-	// 3. Open the matching share link: retained op should flip from NeedsLink -> CanResume!
+	// 3. Open the matching share link: retained op should flip from ReopenNeeded -> CanResume!
 	if res := app.execute(Request{ID: "3", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
 		t.Fatalf("open matching share failed: %+v", res.Error)
 	}
 	matchedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == retainedViewID(retainedOpID) && r.CanResume && !r.NeedsLink {
+			if r.OperationID == retainedViewID(retainedOpID) && r.CanResume && r.LinkStatus == ReceiveLinkReady {
 				return true
 			}
 		}

@@ -3,8 +3,8 @@ use super::{
     host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
 };
 use windshare_host::{
-    Failure, Model, ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveSessionState,
-    ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    Failure, Model, ReceiveEntry, ReceiveEntryKind, ReceiveLinkStatus, ReceiveSession,
+    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
 };
 
 fn single_file_session(share_instance: &str, state: ReceiveSessionState) -> ReceiveSession {
@@ -49,7 +49,7 @@ fn transfer(
         session_id: "rs:1".into(),
         share_instance: share.into(),
         retained: false,
-        needs_link: false,
+        link_status: ReceiveLinkStatus::Ready,
         external_running: false,
         attention: String::new(),
         name: "video.mp4".into(),
@@ -71,9 +71,7 @@ fn transfer(
         discovery_complete: true,
         counters_exact: true,
         source_omitted_entries: 0,
-        share_stopped: false,
         has_source_drift: false,
-        needs_new_link: false,
         can_pause: state.is_active(),
         can_resume: false,
         can_redownload: false,
@@ -139,15 +137,22 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
         "d.bin",
         ReceiveTransferState::Paused,
     );
-    stopped.share_stopped = true;
+    stopped.link_status = ReceiveLinkStatus::ShareStopped;
     assert_eq!(transfer_to_entry_badge(&stopped), None);
 
     let mut drift_exhausted =
         transfer("dl-drift", "inst-a", "e.bin", ReceiveTransferState::Partial);
     drift_exhausted.has_source_drift = true;
-    drift_exhausted.needs_new_link = true;
+    drift_exhausted.link_status = ReceiveLinkStatus::SourceChanged;
     drift_exhausted.can_redownload = true;
-    assert_eq!(transfer_to_entry_badge(&drift_exhausted), None);
+    assert_eq!(
+        transfer_to_entry_badge(&drift_exhausted),
+        Some(EntryTransferBadge::NeedsNewLink)
+    );
+
+    let mut drift_cancelled = drift_exhausted;
+    drift_cancelled.state = ReceiveTransferState::Cancelled;
+    assert_eq!(transfer_to_entry_badge(&drift_cancelled), None);
 
     let session = single_file_session("inst-a", ReceiveSessionState::Connected);
     let model = Model {
@@ -301,7 +306,7 @@ fn reconcile_inline_single_file_op_latches_reopen_dedup_and_completion() {
 
     // 4. Stopped paused transfer stays attached inline instead of disappearing when recovery flags clear.
     let mut stopped_paused = transfer("dl-p", "inst-a", "video.mp4", ReceiveTransferState::Paused);
-    stopped_paused.share_stopped = true;
+    stopped_paused.link_status = ReceiveLinkStatus::ShareStopped;
     let stopped_session = single_file_session("inst-a", ReceiveSessionState::Stopped);
     let stopped_model = Model {
         receive_session: Some(stopped_session.clone()),

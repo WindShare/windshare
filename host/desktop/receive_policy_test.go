@@ -360,7 +360,8 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPartial
 	})
 	rx := snap.Receives[0]
-	if !rx.HasSourceDrift || !rx.NeedsNewLink || rx.ShareStopped ||
+	if !rx.HasSourceDrift || rx.LinkStatus != ReceiveLinkSourceChanged ||
+		rx.Error == nil || rx.Error.Code != "receive_needs_new_link" ||
 		rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss {
 		t.Fatalf("pure source drift view = %+v", rx)
 	}
@@ -385,5 +386,87 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 	}
 	if reqErr, ok := dedupErr.(requestError); !ok || reqErr.code != "receive_needs_new_link" {
 		t.Fatalf("deduplicate error = %#v, want requestError{code: receive_needs_new_link}", dedupErr)
+	}
+}
+
+func TestRetainedSourceChangedPreservesLinkStatusAndBlocksResumeAcrossRestart(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	var rootID catalog.DirectoryID
+	rootID[0] = 0xb1
+	session := newFakeReceiveSession(map[catalog.DirectoryID]engine.ReceiveDirectoryPage{
+		rootID: {DirectoryID: rootID},
+	})
+	destRoot := t.TempDir()
+
+	var retainedOpID receivecontract.OperationID
+	retainedOpID[0] = 0xb2
+	var shareInstance catalog.ShareInstance
+	shareInstance[0] = rootID[0]
+	selection, err := transfer.NewPathSelectionRules([]string{"photos"})
+	if err != nil {
+		t.Fatalf("NewPathSelectionRules: %v", err)
+	}
+
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		openReceiveSession: func(_ context.Context, _ engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
+			session.markConnected(rootID)
+			return session, nil
+		},
+		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			t.Fatal("startReceive must not be called for retained source-changed download")
+			return nil, nil
+		},
+		listRetainedReceives: func(_ context.Context, _ string) (recovery.Snapshot, error) {
+			return recovery.Snapshot{
+				Operations: []recovery.Operation{{
+					ID:    retainedOpID,
+					State: recovery.OperationSourceChanged,
+					Retained: &recovery.RetainedMetadata{
+						ShareInstance:   shareInstance,
+						DestinationName: "photos",
+						EntryKind:       recovery.OperationKindDirectory,
+						Selection:       &selection,
+						PublishedFiles:  3,
+					},
+				}},
+			}, nil
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{ID: "1", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
+		t.Fatalf("refresh retained: %+v", res.Error)
+	}
+	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].Retained
+	})
+	ret := snap.Receives[0]
+	if ret.State != ReceiveTransferPartial || ret.LinkStatus != ReceiveLinkSourceChanged ||
+		!ret.HasSourceDrift || ret.CanResume || ret.CanRedownload || !ret.CanDiscard {
+		t.Fatalf("retained source-changed view = %+v", ret)
+	}
+
+	if res := app.execute(Request{ID: "2", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL, Connectivity: "auto"}}); res.Error != nil {
+		t.Fatalf("open: %+v", res.Error)
+	}
+	openSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.State == ReceiveSessionConnected && s.ReceiveSession.RootLoaded
+	})
+	sid := openSnap.ReceiveSession.SessionID
+
+	if res := app.execute(Request{ID: "3", Command: "receive_resume", OperationID: retainedViewID(retainedOpID)}); res.Error == nil || res.Error.Code != "receive_needs_new_link" {
+		t.Fatalf("resume retained source-changed error = %+v, want receive_needs_new_link", res.Error)
+	}
+	if res := app.execute(Request{
+		ID:          "4",
+		Command:     "receive_download",
+		OperationID: "dl-dup",
+		Receive:     &ReceiveInput{SessionID: sid, Destination: destRoot, SelectionMode: "paths", Paths: []string{"photos"}},
+	}); res.Error == nil || res.Error.Code != "receive_needs_new_link" {
+		t.Fatalf("download matching retained source-changed error = %+v, want receive_needs_new_link", res.Error)
 	}
 }

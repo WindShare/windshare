@@ -362,6 +362,14 @@ impl Desktop {
                     }
                 }));
         }
+        if matches!(badge, Some(EntryTransferBadge::NeedsNewLink)) {
+            return Button::new("preview-new-link", locale.text(Text::NewLinkNeeded))
+                .icon(Icon::Alert)
+                .style(ButtonStyle::Secondary)
+                .compact()
+                .disabled(true)
+                .tooltip(locale.text(Text::SourceChangedNeedsNewLink));
+        }
         let downloading = matches!(badge, Some(EntryTransferBadge::Downloading));
         let can_download = session.is_some_and(ReceiveSession::can_download) && !downloading;
         let session_id = preview.session_id.clone();

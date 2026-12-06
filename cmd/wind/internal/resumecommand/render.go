@@ -30,6 +30,8 @@ func (textRenderer) Usage() string {
 		"States:\n" +
 		"  incomplete                 Unfinished, with no currently usable owned partial.\n" +
 		"  resumable                  At least one verified owned partial can continue.\n" +
+		"  share-stopped              The share ended; unfinished output can only be discarded.\n" +
+		"  source-changed             Remaining shared items changed; a new link is required.\n" +
 		"  cleanup-pending            Transfer ended, but scratch directory cleanup remains.\n" +
 		"  operation-needs-attention  Root, registry, lease, or operation ownership is uncertain.\n" +
 		"  item-blocked               A child cannot be resolved safely; its objects stay.\n" +

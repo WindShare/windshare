@@ -57,6 +57,7 @@ func (summary NameAdjustmentSummary) Clone() NameAdjustmentSummary {
 
 var ErrContract = errors.New("receive output authority violated its contract")
 var ErrShareStopped = errors.New("retained output belongs to a stopped share")
+var ErrSourceChanged = errors.New("retained output cannot finish because shared items changed")
 var ErrOperationAlreadyRunning = errors.New("receive output operation is already running")
 var ErrOperationAmbiguous = errors.New("receive output operation ownership is ambiguous")
 
@@ -79,6 +80,7 @@ type OperationControl interface {
 	// Idle reports whether this binding still owns the operation between output sessions.
 	Idle() bool
 	RecordShareStopped(context.Context) error
+	RecordSourceChanged(context.Context) error
 	Discard(context.Context) error
 	// NameAdjustments returns a bounded value snapshot of compatible-name
 	// repairs made for this operation. It remains readable after terminal close.

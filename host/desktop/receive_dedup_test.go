@@ -682,7 +682,7 @@ func TestShareStoppedPropagatesToPausedRetainedAndSettlingTransfers(t *testing.T
 			return false
 		}
 		for _, r := range s.Receives {
-			if r.OperationID == "dl-a" && r.ShareStopped {
+			if r.OperationID == "dl-a" && r.LinkStatus == ReceiveLinkShareStopped {
 				return true
 			}
 		}
@@ -700,15 +700,15 @@ func TestShareStoppedPropagatesToPausedRetainedAndSettlingTransfers(t *testing.T
 	}
 
 	dlA := findView(stoppedSnap, "dl-a")
-	if !dlA.ShareStopped || dlA.CanResume || dlA.CanRedownload || !dlA.CanDiscard {
+	if dlA.LinkStatus != ReceiveLinkShareStopped || dlA.CanResume || dlA.CanRedownload || !dlA.CanDiscard {
 		t.Fatalf("paused transfer should lock on share stop: %+v", dlA)
 	}
 	retSame := findView(stoppedSnap, retainedViewID(retainedOpID))
-	if !retSame.ShareStopped || retSame.NeedsLink || retSame.CanResume || !retSame.CanDiscard {
-		t.Fatalf("retained transfer for stopped share should not revert to NeedsLink: %+v", retSame)
+	if retSame.LinkStatus != ReceiveLinkShareStopped || retSame.CanResume || !retSame.CanDiscard {
+		t.Fatalf("retained transfer for stopped share should stay share_stopped: %+v", retSame)
 	}
 	retOther := findView(stoppedSnap, retainedViewID(otherRetainedOpID))
-	if retOther.ShareStopped || !retOther.NeedsLink {
+	if retOther.LinkStatus != ReceiveLinkReopenNeeded {
 		t.Fatalf("unrelated retained transfer must stay untouched: %+v", retOther)
 	}
 
@@ -724,23 +724,23 @@ func TestShareStoppedPropagatesToPausedRetainedAndSettlingTransfers(t *testing.T
 		return false
 	})
 	dlB := findView(settledSnap, "dl-b")
-	if !dlB.ShareStopped || dlB.CanResume || dlB.CanRedownload {
+	if dlB.LinkStatus != ReceiveLinkShareStopped || dlB.CanResume || dlB.CanRedownload {
 		t.Fatalf("transfer settling after share stop must stay non-retryable: %+v", dlB)
 	}
 
-	// Rescanning retained checkpoints on disk must not regress ShareStopped back to NeedsLink.
+	// Rescanning retained checkpoints on disk must not regress ShareStopped back to ReopenNeeded.
 	if res := app.execute(Request{ID: "7", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
 		t.Fatalf("rescan retained: %+v", res.Error)
 	}
 	rescanSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
 			if r.OperationID == retainedViewID(retainedOpID) {
-				return r.ShareStopped && !r.NeedsLink
+				return r.LinkStatus == ReceiveLinkShareStopped
 			}
 		}
 		return false
 	})
-	if rescanRet := findView(rescanSnap, retainedViewID(retainedOpID)); !rescanRet.ShareStopped || rescanRet.NeedsLink {
+	if rescanRet := findView(rescanSnap, retainedViewID(retainedOpID)); rescanRet.LinkStatus != ReceiveLinkShareStopped {
 		t.Fatalf("disk rescan regressed stopped retained record: %+v", rescanRet)
 	}
 
@@ -889,10 +889,10 @@ func TestTransferShareStoppedSettlementPropagatesToSiblingPausedAndRetained(t *t
 	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		var aStopped, retStopped bool
 		for _, r := range s.Receives {
-			if r.OperationID == "dl-a" && r.ShareStopped && !r.CanResume && !r.CanRedownload {
+			if r.OperationID == "dl-a" && r.LinkStatus == ReceiveLinkShareStopped && !r.CanResume && !r.CanRedownload {
 				aStopped = true
 			}
-			if r.OperationID == retainedViewID(retID) && r.ShareStopped && !r.NeedsLink && !r.CanResume {
+			if r.OperationID == retainedViewID(retID) && r.LinkStatus == ReceiveLinkShareStopped && !r.CanResume {
 				retStopped = true
 			}
 		}

@@ -1034,7 +1034,7 @@ fn receive_recovery_intent_and_reveal_eligibility() {
                 "destination_root": "C:/Downloads",
                 "state": "paused",
                 "published_files": 0,
-                "needs_link": true
+                "link_status": "reopen_needed"
             },
             {
                 "operation_id": "rx-done",
@@ -1053,7 +1053,7 @@ fn receive_recovery_intent_and_reveal_eligibility() {
                 "state": "partial",
                 "published_files": 3,
                 "has_source_drift": true,
-                "needs_new_link": true,
+                "link_status": "source_changed",
                 "can_resume": false,
                 "can_redownload": false,
                 "can_discard": true
@@ -1099,7 +1099,7 @@ fn receive_recovery_intent_and_reveal_eligibility() {
     assert!(r[5].is_clearable_completed());
 
     assert_eq!(r[6].recovery_intent(), ReceiveRecoveryIntent::None);
-    assert!(r[6].needs_new_link);
+    assert_eq!(r[6].link_status, ReceiveLinkStatus::SourceChanged);
     assert!(r[6].has_details());
     assert!(r[6].can_reveal_output());
 }

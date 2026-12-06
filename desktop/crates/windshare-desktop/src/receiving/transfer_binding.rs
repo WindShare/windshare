@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use windshare_host::{
-    Model, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer, ReceiveTransferState,
+    Model, ReceiveLinkStatus, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer,
+    ReceiveTransferState,
 };
 
 #[cfg(test)]
@@ -12,6 +13,7 @@ pub enum EntryTransferBadge {
     Downloading,
     Paused { operation_id: String },
     NeedsRedownload { operation_id: String },
+    NeedsNewLink,
     Downloaded { reveal_target: String },
 }
 
@@ -23,6 +25,11 @@ pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransf
         return Some(EntryTransferBadge::Downloaded {
             reveal_target: transfer.reveal_target().to_owned(),
         });
+    }
+    if transfer.link_status == ReceiveLinkStatus::SourceChanged
+        && transfer.state != ReceiveTransferState::Cancelled
+    {
+        return Some(EntryTransferBadge::NeedsNewLink);
     }
     match transfer.recovery_intent() {
         ReceiveRecoveryIntent::Resume if transfer.state == ReceiveTransferState::Paused => {
@@ -44,7 +51,9 @@ pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransf
 const fn badge_priority(badge: &EntryTransferBadge) -> u8 {
     match badge {
         EntryTransferBadge::Downloading => 0,
-        EntryTransferBadge::Paused { .. } | EntryTransferBadge::NeedsRedownload { .. } => 1,
+        EntryTransferBadge::Paused { .. }
+        | EntryTransferBadge::NeedsRedownload { .. }
+        | EntryTransferBadge::NeedsNewLink => 1,
         EntryTransferBadge::Downloaded { .. } => 2,
     }
 }

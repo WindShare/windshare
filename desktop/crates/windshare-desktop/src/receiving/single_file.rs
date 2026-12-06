@@ -538,14 +538,41 @@ impl Desktop {
                     );
             }
         }
+        if transfer.link_status.is_exhausted() {
+            actions = actions.child(
+                Button::new(
+                    "inline-open-another-link",
+                    locale.text(Text::OpenAnotherLink),
+                )
+                .icon(Icon::Link)
+                .style(ButtonStyle::Secondary)
+                .on_press(cx.listener(|this, (), window, cx| {
+                    this.reset_native_receive(window, cx);
+                })),
+            );
+        }
         if transfer.can_discard {
             let has_saved = transfer.has_saved_partial_data();
+            let tip = if transfer.attention == "cleanup_pending" {
+                Text::RetryCleanup
+            } else {
+                Text::DiscardPartial
+            };
             actions = actions.child(
-                Button::new("inline-discard", locale.text(Text::DiscardPartial))
+                Button::new("inline-discard", locale.text(tip))
                     .icon(Icon::Trash)
                     .style(ButtonStyle::Ghost)
                     .on_press(cx.listener(move |this, (), window, cx| {
                         this.confirm_discard_native_receive(&op_id, has_saved, window, cx);
+                    })),
+            );
+        } else if transfer.can_dismiss {
+            actions = actions.child(
+                Button::new("inline-dismiss", locale.text(Text::Dismiss))
+                    .icon(Icon::Close)
+                    .style(ButtonStyle::Ghost)
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.dismiss_native_receive(&op_id, cx);
                     })),
             );
         }

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/content"
 	diag "github.com/windshare/windshare/core/diagnostics"
 )
 
@@ -207,7 +208,7 @@ func TestClassifyDirectoryOpenRootAndHandleErrors(t *testing.T) {
 	}
 
 	t.Run("permission error classifies as permanent permission, not stale", func(t *testing.T) {
-		err := classifyDirectoryOpenRootError(&fs.PathError{Op: "open", Path: "sub", Err: fs.ErrPermission})
+		err := classifyDirectoryScanError(&fs.PathError{Op: "open", Path: "sub", Err: fs.ErrPermission})
 		if errors.Is(err, catalog.ErrDirectoryStale) || !errors.Is(err, fs.ErrPermission) {
 			t.Fatalf("permission error = %v", err)
 		}
@@ -219,7 +220,7 @@ func TestClassifyDirectoryOpenRootAndHandleErrors(t *testing.T) {
 
 	for _, cause := range []error{syscall.EMFILE, syscall.EIO} {
 		t.Run(fmt.Sprintf("transient open error %v is retryable", cause), func(t *testing.T) {
-			err := classifyDirectoryOpenRootError(&fs.PathError{Op: "open", Path: "sub", Err: cause})
+			err := classifyDirectoryScanError(&fs.PathError{Op: "open", Path: "sub", Err: cause})
 			if errors.Is(err, catalog.ErrDirectoryStale) {
 				t.Fatalf("transient error misclassified as stale: %v", err)
 			}
@@ -231,7 +232,7 @@ func TestClassifyDirectoryOpenRootAndHandleErrors(t *testing.T) {
 	}
 
 	t.Run("missing directory classifies as permanent stale", func(t *testing.T) {
-		err := classifyDirectoryOpenRootError(&fs.PathError{Op: "open", Path: "sub", Err: fs.ErrNotExist})
+		err := classifyDirectoryScanError(&fs.PathError{Op: "open", Path: "sub", Err: fs.ErrNotExist})
 		if !errors.Is(err, catalog.ErrDirectoryStale) {
 			t.Fatalf("missing directory = %v, want ErrDirectoryStale", err)
 		}
@@ -241,14 +242,27 @@ func TestClassifyDirectoryOpenRootAndHandleErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("handle error preserves cancellation and treats IO as transient", func(t *testing.T) {
-		if err := classifyDirectoryHandleError(context.Canceled); !errors.Is(err, context.Canceled) {
+	t.Run("permanent policy errors do not masquerade as stale or transient IO", func(t *testing.T) {
+		for _, cause := range []error{errSourceCloudPlaceholder, content.ErrUnsupportedStability} {
+			err := classifyDirectoryScanError(cause)
+			if errors.Is(err, catalog.ErrDirectoryStale) {
+				t.Fatalf("permanent policy error %v misclassified as stale: %v", cause, err)
+			}
+			failure := runThroughStore(t, err)
+			if failure.Kind != catalog.FailureKindPermanentIO || failure.Transient {
+				t.Fatalf("policy failure for %v = %+v, want permanent FailureKindPermanentIO", cause, failure)
+			}
+		}
+	})
+
+	t.Run("cancellation is preserved and explicit IO stays transient", func(t *testing.T) {
+		if err := classifyDirectoryScanError(context.Canceled); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled = %v", err)
 		}
-		if err := classifyDirectoryHandleError(context.DeadlineExceeded); !errors.Is(err, context.DeadlineExceeded) {
+		if err := classifyDirectoryScanError(context.DeadlineExceeded); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("deadline = %v", err)
 		}
-		failure := runThroughStore(t, classifyDirectoryHandleError(syscall.EIO))
+		failure := runThroughStore(t, classifyDirectoryScanError(syscall.EIO))
 		if failure.Kind != catalog.FailureKindTransientIO || !failure.Transient {
 			t.Fatalf("handle IO failure = %+v, want retryable FailureKindTransientIO", failure)
 		}

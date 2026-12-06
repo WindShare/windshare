@@ -1,4 +1,7 @@
-use super::{ReceiveRecoveryIntent, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState};
+use super::{
+    ReceiveLinkStatus, ReceiveRecoveryIntent, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
+};
 use crate::Failure;
 
 fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> ReceiveTransfer {
@@ -8,7 +11,7 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         session_id: "sess-1".into(),
         share_instance: "inst-1".into(),
         retained: false,
-        needs_link: false,
+        link_status: ReceiveLinkStatus::Ready,
         external_running: false,
         attention: String::new(),
         name: "archive.tar".into(),
@@ -30,9 +33,7 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         discovery_complete: true,
         counters_exact: true,
         source_omitted_entries: 0,
-        share_stopped: false,
         has_source_drift: false,
-        needs_new_link: false,
         can_pause: state.is_active(),
         can_resume: matches!(
             state,

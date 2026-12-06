@@ -340,3 +340,33 @@ func (a *Application) close() error {
 	a.deps.log("host.engine_joined", map[string]string{"error": errorText(err)})
 	return err
 }
+
+func (a *Application) closeReceiveLocked() {
+	for _, rec := range a.receiveSessions {
+		rec.stageActive = false
+		if rec.stageCancel != nil {
+			rec.stageCancel()
+			rec.stageCancel = nil
+		}
+		if rec.browseCancel != nil {
+			rec.browseCancel()
+			rec.browseCancel = nil
+		}
+		if rec.openCancel != nil {
+			rec.openCancel()
+			rec.openCancel = nil
+		}
+		if rec.handle != nil {
+			rec.handle.Close()
+		}
+	}
+	a.receiveStage = nil
+	for _, tr := range a.receives {
+		if tr.admitCancel != nil {
+			tr.admitCancel()
+		}
+		if tr.task != nil {
+			tr.task.Cancel()
+		}
+	}
+}
