@@ -4,8 +4,12 @@ import {
   CatalogClient,
   type CatalogScanProgressListener,
 } from '../../catalog/client'
-import type { CatalogPageStore } from '../../catalog/page-store'
+import {
+  MemoryCatalogPageStore,
+  type CatalogPageStore,
+} from '../../catalog/page-store'
 import { type CatalogEntry, type ShareDescriptor } from '../../catalog/records'
+import { admitPreloadedRootPayload } from '../../catalog/root-preload'
 import {
   SelectionPolicy,
   type FrozenSelectionPolicy,
@@ -23,7 +27,7 @@ import type { Suite02CapabilityLink } from '../../crypto/suite02-link'
 import { capabilityFromInput } from './capability-input'
 import { encodeBase64Url } from '../../crypto/bytes'
 import { BrowserSessionFactory } from '../../receiver/session-factory'
-import { joinBrowserRelays } from '../../receiver/browser-join'
+import { joinBrowserRelays, type RootPreloadAttempt } from '../../receiver/browser-join'
 import type { InitialJoinOptions } from '../../receiver/initial-join'
 import { receiverRelayBases, type RelayCandidateSource } from '../../receiver/relay-selection/candidates'
 import type { ReceiverPathActivitySnapshot } from '../../receiver/path-activity'
@@ -273,6 +277,7 @@ export interface BrowserReceiverGatewayOptions {
   readonly network?: Pick<BuiltinNetwork, 'resolve' | 'icePool'>
   readonly relayBases?: readonly string[]
   readonly policy?: ConnectivityPolicy
+  readonly createCatalogStore?: () => CatalogPageStore
   readonly offersFactory?: () => OfferChannelFactory
   readonly nativePeerUsable?: () => boolean
   readonly protocolTrace?: ProtocolTraceSource
@@ -288,6 +293,7 @@ export class BrowserReceiverGateway {
   readonly #network: Pick<BuiltinNetwork, 'resolve' | 'icePool'>
   readonly #relayBases: readonly string[] | undefined
   readonly #policy: ConnectivityPolicy
+  readonly #createCatalogStore: () => CatalogPageStore
   readonly #offersFactory: (() => OfferChannelFactory) | undefined
   readonly #nativePeerUsable: (() => boolean) | undefined
   readonly #protocolTrace: ProtocolTraceSource | undefined
@@ -306,6 +312,7 @@ export class BrowserReceiverGateway {
     this.#network = options.network ?? new BuiltinNetwork()
     this.#relayBases = options.relayBases === undefined ? undefined : receiverRelayBases(options.relayBases)
     this.#policy = options.policy ?? 'auto'
+    this.#createCatalogStore = options.createCatalogStore ?? (() => new MemoryCatalogPageStore())
     this.#offersFactory = options.offersFactory
     this.#nativePeerUsable = options.nativePeerUsable
     this.#protocolTrace = options.protocolTrace
@@ -331,14 +338,21 @@ export class BrowserReceiverGateway {
     try {
       capability = await capabilityFromInput(input, pageUrl)
       signal?.throwIfAborted()
-      const resolved = this.#resolveRelays(capability, recovery.onReport)
+      const { onReport, ...initialJoinOptions } = recovery
+      const resolved = this.#resolveRelays(capability, onReport)
       report = resolved.report
       reportAdopted = resolved.reportAdopted
-      const initial = await joinBrowserRelays(resolved.relayBases, capability,
-        signal ?? new AbortController().signal, this.#protocolTrace, recovery)
+      const initial = await joinBrowserRelays({
+        ...initialJoinOptions,
+        relayBases: resolved.relayBases,
+        capability,
+        signal: signal ?? new AbortController().signal,
+        prepareRootPreload: descriptor => prepareCatalogRootPreload(descriptor, this.#createCatalogStore),
+        ...(this.#protocolTrace === undefined ? {} : { protocolTrace: this.#protocolTrace }),
+      })
       relay = initial.relay
       session = initial.session
-      store = initial.catalogStore
+      store = initial.rootPreloadState
       const descriptor = initial.descriptor
       signal?.throwIfAborted()
       const recoveryIdentity = [
@@ -415,6 +429,20 @@ export class BrowserReceiverGateway {
     const resolved = this.#network.resolve(capability)
     const reportAdopted = resolved.report !== undefined && onReport?.(resolved.report) === true
     return { relayBases: resolved.candidates, report: resolved.report, reportAdopted }
+  }
+}
+
+function prepareCatalogRootPreload(
+  descriptor: ShareDescriptor,
+  createCatalogStore: () => CatalogPageStore,
+): RootPreloadAttempt<CatalogPageStore> {
+  const store = createCatalogStore()
+  return {
+    state: store,
+    admit: async (payload, signal) => {
+      await admitPreloadedRootPayload(store, descriptor, payload, signal)
+    },
+    close: () => { store.close() },
   }
 }
 

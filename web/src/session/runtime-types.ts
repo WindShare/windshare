@@ -63,15 +63,17 @@ export interface LaneChange extends SessionLaneIdentity {
   readonly failure?: unknown
 }
 
+export interface RequestedReceiverRootPreload {
+  readonly mode: 'request'
+  readonly admit: (
+    payload: Uint8Array<ArrayBuffer>,
+    signal: AbortSignal,
+  ) => Promise<void>
+}
+
 export type ReceiverRootPreload =
   | Readonly<{ readonly mode: 'omit' }>
-  | Readonly<{
-      readonly mode: 'request'
-      readonly admit: (
-        payload: Uint8Array<ArrayBuffer>,
-        signal: AbortSignal,
-      ) => Promise<void>
-    }>
+  | RequestedReceiverRootPreload
 
 export interface ReceiverSessionOptions {
   readonly descriptor: ShareDescriptor

@@ -1,7 +1,9 @@
 import { createCipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, sign } from 'node:crypto'
 import { encode, rfc8949EncodeOptions } from 'cborg'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { openShareDescriptor } from '../../src/catalog/records'
+import { MemoryCatalogPageStore, type CatalogPageStore } from '../../src/catalog/page-store'
+import { openShareDescriptor, type ShareDescriptor } from '../../src/catalog/records'
+import { admitPreloadedRootPayload } from '../../src/catalog/root-preload'
 import type { FrameChannel } from '../../src/contracts/channel'
 import { BrowserSessionFactory } from '../../src/receiver/session-factory'
 import { ReceiverReconnectSupervisor } from '../../src/receiver/supervisor'
@@ -19,7 +21,7 @@ import { CLIENT_HELLO_BYTES, CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD } from '../.
 import * as relayReceiver from '../../src/transport/relay/receiver'
 import type { RelayReceiverConnection } from '../../src/transport/relay/receiver'
 import { decodeDescriptorDelivery, RELAY_ERROR } from '../../src/transport/relay/protocol'
-import { joinBrowserRelays } from '../../src/receiver/browser-join'
+import { joinBrowserRelays, type RootPreloadAttempt } from '../../src/receiver/browser-join'
 import { InitialJoinControl, type InitialJoinState } from '../../src/receiver/initial-join'
 import type { RecoveryObservation } from '../../src/receiver/recovery-observation'
 import { b64ToBytes, loadVectorFile, type VectorCase } from '../vectors'
@@ -153,6 +155,14 @@ async function factoryFixture() {
   return { factory, descriptor, channels, control }
 }
 
+function noopRootPreload(): RootPreloadAttempt<undefined> {
+  return {
+    state: undefined,
+    admit: async () => undefined,
+    close: () => undefined,
+  }
+}
+
 async function initialJoinFixture(candidates: Readonly<Record<string, HandshakeChannel>>, allowDial?: Promise<void>) {
   const { capability, descriptorObject } = await shareFixture()
   const dial = vi.spyOn(relayReceiver, 'dialRelayReceiver').mockImplementation(async base => {
@@ -165,7 +175,11 @@ async function initialJoinFixture(candidates: Readonly<Record<string, HandshakeC
   const control = new InitialJoinControl()
   const states: InitialJoinState[] = []
   const observations: RecoveryObservation[] = []
-  const task = joinBrowserRelays(Object.keys(candidates), capability, parent.signal, undefined, {
+  const task = joinBrowserRelays({
+    relayBases: Object.keys(candidates),
+    capability,
+    signal: parent.signal,
+    prepareRootPreload: noopRootPreload,
     control,
     clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
     onState: state => { states.push(state) },
@@ -267,8 +281,13 @@ describe('production browser handshake recovery', () => {
     const parent = new AbortController()
     const control = new InitialJoinControl()
     const states: InitialJoinState[] = []
-    const task = joinBrowserRelays(['official', 'independent'], capability, parent.signal, undefined, {
-      control, clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
+    const task = joinBrowserRelays({
+      relayBases: ['official', 'independent'],
+      capability,
+      signal: parent.signal,
+      prepareRootPreload: noopRootPreload,
+      control,
+      clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
       onState: state => states.push(state),
     })
     const outcome = task.then(joined => ({ joined }), error => ({ error: error as unknown }))
@@ -329,7 +348,12 @@ describe('production browser handshake recovery', () => {
         descriptorObject, channel: healthy, close: () => healthy.close() }
     })
     const parent = new AbortController()
-    const outcome = joinBrowserRelays(['invalid', 'healthy'], capability, parent.signal).then(
+    const outcome = joinBrowserRelays({
+      relayBases: ['invalid', 'healthy'],
+      capability,
+      signal: parent.signal,
+      prepareRootPreload: noopRootPreload,
+    }).then(
       value => ({ value }), error => ({ error }),
     )
     try {
@@ -424,9 +448,12 @@ describe('production browser handshake recovery', () => {
       channel: new HandshakeChannel('silent'),
       close: async () => undefined,
     }))
-    const unprovenErr: unknown = await joinBrowserRelays(
-      ['relay-a', 'relay-b'], capability, new AbortController().signal,
-    ).catch((cause: unknown) => cause)
+    const unprovenErr: unknown = await joinBrowserRelays({
+      relayBases: ['relay-a', 'relay-b'],
+      capability,
+      signal: new AbortController().signal,
+      prepareRootPreload: noopRootPreload,
+    }).catch((cause: unknown) => cause)
     expect(unprovenDial).toHaveBeenCalledTimes(2)
     expect(unprovenErr).toBeInstanceOf(InitialDescriptorAuthenticationError)
     expect(isDescriptorAuthenticationFailure((unprovenErr as Error).cause)).toBe(true)
@@ -457,7 +484,11 @@ describe('production browser handshake recovery', () => {
         close: () => channel.close(),
       }
     })
-    const outcome = joinBrowserRelays(['relay-a'], capability, new AbortController().signal, undefined, {
+    const outcome = joinBrowserRelays({
+      relayBases: ['relay-a'],
+      capability,
+      signal: new AbortController().signal,
+      prepareRootPreload: noopRootPreload,
       clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
     }).then(
       () => undefined,
@@ -471,7 +502,9 @@ describe('production browser handshake recovery', () => {
     expect(isDescriptorAuthenticationFailure(provenErr)).toBe(true)
     expect(vi.getTimerCount()).toBe(0)
   })
+})
 
+describe('initial browser handshake root preload', () => {
   it('requests root preload during initial join and omits it during reconnect replacement', async () => {
     const initialChannel = new HandshakeChannel('valid')
     const initial = await initialJoinFixture({ 'https://relay.example': initialChannel })
@@ -480,7 +513,6 @@ describe('production browser handshake recovery', () => {
       expect(initialChannel.clientHello.byteLength).toBe(CLIENT_HELLO_BYTES)
       expect(initialChannel.clientHello[5]).toBe(CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD)
     } finally {
-      joined.catalogStore.close()
       await joined.session.close()
       await joined.relay.close()
     }
@@ -498,8 +530,8 @@ describe('production browser handshake recovery', () => {
     }
   })
 
-  it('isolates per-attempt catalog stores when racing relays deliver root preloads', async () => {
-    const { descriptor } = await shareFixture()
+  it('isolates per-attempt root preload state and closes losing attempts when racing relays', async () => {
+    const { capability, descriptorObject, descriptor } = await shareFixture()
     const validPreload = b64ToBytes(preloadVector.rootPreloadPlaintextB64)
     const collidingPreload = Uint8Array.from(encode(new Map<number, unknown>([
       [0, 1],
@@ -516,29 +548,97 @@ describe('production browser handshake recovery', () => {
       [8, 0],
     ]), rfc8949EncodeOptions))
 
-    // Both relays race concurrently: one returns a colliding-name preload while two healthy
-    // relays deliver valid preloads. Each attempt must use an isolated store so neither
-    // the hostile peer nor the losing healthy relay pollutes the winning catalog store.
+    // Three relays race concurrently: one returns a colliding-name preload while two healthy
+    // relays deliver valid preloads. Each attempt must receive isolated state, and both the
+    // failing peer and the losing healthy relay must be closed without affecting the winner.
     const hostile = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, collidingPreload))
     const healthyA = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, validPreload))
     const healthyB = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, validPreload))
-
-    const initial = await initialJoinFixture({
+    const channels: Readonly<Record<string, HandshakeChannel>> = {
       'https://hostile.example': hostile,
       'https://healthy-a.example': healthyA,
       'https://healthy-b.example': healthyB,
+    }
+    vi.spyOn(relayReceiver, 'dialRelayReceiver').mockImplementation(async base => {
+      const channel = channels[base]!
+      return {
+        endpoint: {} as RelayReceiverConnection['endpoint'],
+        relaySessionId: new Uint8Array(8),
+        descriptorObject,
+        channel,
+        close: () => channel.close(),
+      }
     })
-    const joined = await initial.task
+
+    const attempts: Array<{ readonly store: CatalogPageStore; closed: boolean }> = []
+    const joined = await joinBrowserRelays({
+      relayBases: Object.keys(channels),
+      capability,
+      signal: new AbortController().signal,
+      prepareRootPreload: (authenticatedDescriptor: ShareDescriptor) => {
+        const store = new MemoryCatalogPageStore()
+        const record = { store, closed: false }
+        attempts.push(record)
+        return {
+          state: store,
+          admit: async (payload, signal) => {
+            await admitPreloadedRootPayload(store, authenticatedDescriptor, payload, signal)
+          },
+          close: () => {
+            record.closed = true
+            store.close()
+          },
+        }
+      },
+    })
     try {
       expect(joined.relayBase).not.toBe('https://hostile.example')
-      const committed = await joined.catalogStore.loadDirectory(descriptor.syntheticRootId)
+      const committed = await joined.rootPreloadState.loadDirectory(descriptor.syntheticRootId)
       expect(committed?.entryCount).toBe(2)
-      const page0 = await joined.catalogStore.loadPage(committed!, 0)
+      const page0 = await joined.rootPreloadState.loadPage(committed!, 0)
       expect(page0?.entries.map(entry => entry.name)).toEqual(['photos', 'readme.txt'])
+
+      const winnerAttempt = attempts.find(attempt => attempt.store === joined.rootPreloadState)
+      expect(winnerAttempt?.closed).toBe(false)
+      await vi.waitFor(() => {
+        const losers = attempts.filter(attempt => attempt.store !== joined.rootPreloadState)
+        expect(losers.length).toBeGreaterThanOrEqual(1)
+        expect(losers.every(attempt => attempt.closed)).toBe(true)
+      })
     } finally {
-      joined.catalogStore.close()
+      joined.rootPreloadState.close()
       await joined.session.close()
       await joined.relay.close()
     }
+  })
+
+  it('closes the relay and preserves the primary failure when root preload cleanup throws', async () => {
+    const { capability, descriptorObject } = await shareFixture()
+    const channel = new HandshakeChannel('signature')
+    vi.spyOn(relayReceiver, 'dialRelayReceiver').mockResolvedValue({
+      endpoint: {} as RelayReceiverConnection['endpoint'],
+      relaySessionId: new Uint8Array(8),
+      descriptorObject,
+      channel,
+      close: () => channel.close(),
+    })
+
+    const closeAttempt = vi.fn(() => {
+      throw new Error('preload cleanup exploded')
+    })
+    const error: unknown = await joinBrowserRelays({
+      relayBases: ['https://relay.example'],
+      capability,
+      signal: new AbortController().signal,
+      prepareRootPreload: () => ({
+        state: undefined,
+        admit: async () => undefined,
+        close: closeAttempt,
+      }),
+    }).catch((cause: unknown) => cause)
+
+    expect(closeAttempt).toHaveBeenCalledOnce()
+    expect(channel.state).toBe('closed')
+    expect(error).toMatchObject({ cause: { name: 'TranscriptError' } })
   })
 })

@@ -157,6 +157,31 @@ describe('v2 browser gateway connectivity injection', () => {
     expect(captured.catalogOptions.at(-1)?.store).toBeInstanceOf(MemoryCatalogPageStore)
     await joined.close()
   })
+
+  it('uses an injected catalog store factory for initial root preload and CatalogClient ownership', async () => {
+    const customStore = new MemoryCatalogPageStore()
+    const createCatalogStore = vi.fn(() => customStore)
+    const gateway = new BrowserReceiverGateway({
+      network: {
+        resolve: capability => ({ candidates: resolveLinkRelays(capability), report: undefined }),
+        icePool: defaultICEEndpointPool,
+      },
+      createCatalogStore,
+    })
+
+    const joined = await gateway.join(
+      'https://receiver.test/s/share#key',
+      'https://receiver.test/s/share',
+    )
+
+    expect(createCatalogStore).toHaveBeenCalledOnce()
+    expect(captured.catalogOptions.at(-1)?.store).toBe(customStore)
+    expect(captured.sessionOptions.at(-1)?.rootPreload).toMatchObject({ mode: 'request' })
+    expect(
+      typeof (captured.sessionOptions.at(-1)?.rootPreload as { readonly admit?: unknown } | undefined)?.admit,
+    ).toBe('function')
+    await joined.close()
+  })
 })
 
 describe('v2 joined-share path admission', () => {
