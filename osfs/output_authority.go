@@ -72,6 +72,9 @@ type OutputLookup struct {
 
 func (lookup OutputLookup) Kind() OutputLookupKind           { return lookup.native.Kind() }
 func (lookup OutputLookup) Attention() OutputAttentionReason { return lookup.native.Attention() }
+func (lookup OutputLookup) BlockingOperation() receivecontract.OperationID {
+	return lookup.native.BlockingOperation()
+}
 
 func (lookup OutputLookup) Operation() *OutputOperation {
 	native := lookup.native.Operation()

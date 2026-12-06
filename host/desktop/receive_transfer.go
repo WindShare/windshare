@@ -48,6 +48,8 @@ type receiveTransferRecord struct {
 	destinationAdjusted   bool
 	createdAt             time.Time
 	receiveOpID           receivecontract.OperationID
+	blockingOpID          receivecontract.OperationID
+	reconcilingBlocked    bool
 	state                 ReceiveTransferState
 	contentPath           engine.ContentPath
 	discoveredFiles       uint64
@@ -80,7 +82,7 @@ type receiveTransferRecord struct {
 }
 
 func (tr *receiveTransferRecord) running() bool {
-	return tr.admitting || tr.task != nil
+	return tr.admitting || tr.task != nil || tr.reconcilingBlocked
 }
 
 func (a *Application) receiveDownloadLocked(request Request) error {
@@ -383,6 +385,9 @@ func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
 	tr.omittedItemFailures = 0
 	tr.bytesPerSecond = 0
 	tr.hasSourceDrift = false
+	tr.needsInspection = false
+	tr.blockingOpID = receivecontract.OperationID{}
+	tr.reconcilingBlocked = false
 	tr.continuation = ReceiveContinuationReady
 	tr.state = ReceiveTransferPreparing
 }
@@ -511,6 +516,8 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 	}
 	if !snap.Operation.IsZero() {
 		tr.receiveOpID = snap.Operation
+		tr.blockingOpID = receivecontract.OperationID{}
+		tr.reconcilingBlocked = false
 		a.evictSupersededReceiveOpLocked(tr)
 	}
 	if snap.Destination != "" {
@@ -558,6 +565,8 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	// Terminal settlement: detach from session exactly once and freeze terminal flags.
 	tr.task = nil
 	tr.bytesPerSecond = 0
+	tr.blockingOpID = receivecontract.OperationID{}
+	tr.reconcilingBlocked = false
 	a.detachTransferSessionLocked(tr)
 
 	rec := result.Value.Recovery
@@ -613,7 +622,24 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	default:
 		tr.state = ReceiveTransferFailed
 		tr.err = terminalFailure()
-		tr.canRetry = !tr.continuation.cannotContinueOnLink() && (rec.Retryable() || !tr.hasRetainedCheckpoint)
+		tr.canRetry = !tr.continuation.cannotContinueOnLink() && (rec.Retryable() || (!tr.hasRetainedCheckpoint && !tr.needsInspection))
+		if tr.receiveOpID.IsZero() && !result.Value.BlockingOperation.IsZero() {
+			tr.blockingOpID = result.Value.BlockingOperation
+			tr.restartOnSettle = nil
+			if a.reconcileBlockedReceiveLocked(tr) {
+				a.scheduleRetainedRefreshLocked()
+				return
+			}
+			if a.canReconcileBlockedViaScanLocked(tr) {
+				// Keep the rejected attempt in Preparing while the async retained scan
+				// loads the authoritative blocking operation so Transfers never flashes
+				// a duplicate Failed shell.
+				tr.state = ReceiveTransferPreparing
+				tr.reconcilingBlocked = true
+				a.scheduleRetainedRefreshLocked()
+				return
+			}
+		}
 	}
 	if tr.continuation == ReceiveContinuationShareStopped && tr.hasRetainedCheckpoint && !tr.needsInspection {
 		a.retireStoppedTransferCheckpointLocked(tr)

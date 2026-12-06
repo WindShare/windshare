@@ -70,8 +70,10 @@ func (authority *outputAuthority) SelectOperation(
 		lookup.Operation, err = projectOperation(native.Operation(), authority.absRoot)
 	case osfs.OutputLookupAlreadyRunning:
 		lookup.Kind = output.OutputLookupAlreadyRunning
+		lookup.BlockingOperation = native.BlockingOperation()
 	case osfs.OutputLookupNeedsAttention:
 		lookup.Kind = output.OutputLookupNeedsAttention
+		lookup.BlockingOperation = native.BlockingOperation()
 	case osfs.OutputLookupAmbiguous:
 		lookup.Kind = output.OutputLookupAmbiguous
 	default:

@@ -669,3 +669,53 @@ func TestFilesystemResumeInventoryProjectsSafeRetainedMetadataAndProgress(t *tes
 		t.Fatalf("unexpected retained metadata: %+v", op.Retained)
 	}
 }
+
+func TestFilesystemSelectOperationReportsBlockingOperationID(t *testing.T) {
+	ctx := context.Background()
+	root := newResumeCertifiedOutputTestRoot(t)
+	owner, intent := createNativeResumeOperation(t, ctx, root, 13)
+	t.Cleanup(func() { _ = owner.Close() })
+
+	// While owner holds the operation lock, a contending lookup reports AlreadyRunning
+	// with the blocking operation's exact ID.
+	contender, err := FilesystemOutput{RootPath: root, CreateRoot: false}.NewOutputAuthority(output.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = contender.Close() })
+	if err := contender.BindDestination(ctx); err != nil {
+		t.Fatal(err)
+	}
+	runningLookup, err := contender.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
+	if err != nil || runningLookup.Kind != output.OutputLookupAlreadyRunning ||
+		runningLookup.BlockingOperation != intent.OperationID() {
+		t.Fatalf("contending lookup = (%+v, %v), want AlreadyRunning blocking=%x", runningLookup, err, intent.OperationID().Bytes())
+	}
+
+	// Release the lock and remove the reserved result directory so reopening marks
+	// the operation NeedsAttention(AttentionDestination) with its exact ID.
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	res, ok := intent.MaterializationPlan().DestinationReservation()
+	if !ok {
+		t.Fatal("missing destination reservation")
+	}
+	if err := os.RemoveAll(filepath.Join(root, res.PhysicalName())); err != nil {
+		t.Fatal(err)
+	}
+	reopener, err := FilesystemOutput{RootPath: root, CreateRoot: false}.NewOutputAuthority(output.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopener.Close() })
+	if err := reopener.BindDestination(ctx); err != nil {
+		t.Fatal(err)
+	}
+	attentionLookup, err := reopener.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
+	if err != nil || attentionLookup.Kind != output.OutputLookupNeedsAttention ||
+		attentionLookup.Attention != output.AttentionDestination ||
+		attentionLookup.BlockingOperation != intent.OperationID() {
+		t.Fatalf("damaged lookup = (%+v, %v), want NeedsAttention(%q) blocking=%x", attentionLookup, err, output.AttentionDestination, intent.OperationID().Bytes())
+	}
+}

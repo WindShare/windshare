@@ -238,7 +238,11 @@ func (a *Application) execute(request Request) Message {
 	reply := Message{Version: ProtocolVersion, ID: request.ID}
 	if err != nil {
 		if reqErr, ok := errors.AsType[requestError](err); ok {
-			reply.Error = failure(reqErr.code, reqErr.err)
+			f := failure(reqErr.code, reqErr.err)
+			if reqErr.engineCode != "" {
+				f.EngineCode = string(reqErr.engineCode)
+			}
+			reply.Error = f
 		} else {
 			reply.Error = failure("request_rejected", err)
 		}

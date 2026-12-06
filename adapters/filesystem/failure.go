@@ -147,6 +147,12 @@ func sealOutputError(cause error) error {
 	if cause == nil {
 		return nil
 	}
+	if running, ok := errors.AsType[*osfs.OutputAlreadyRunningError](cause); ok && running != nil {
+		if !running.Operation.IsZero() {
+			return &output.AlreadyRunningError{Operation: running.Operation}
+		}
+		return output.ErrOperationAlreadyRunning
+	}
 	if errors.Is(cause, osfs.ErrOutputAlreadyRunning) {
 		return output.ErrOperationAlreadyRunning
 	}
@@ -158,7 +164,7 @@ func sealOutputError(cause error) error {
 		if !reason.Valid() {
 			reason = output.AttentionOperation
 		}
-		return &output.AttentionError{Reason: reason}
+		return &output.AttentionError{Reason: reason, Operation: attention.Operation}
 	}
 	if errors.Is(cause, osfs.ErrOutputBusy) && !errors.Is(cause, output.ErrBusy) {
 		cause = errors.Join(output.ErrBusy, cause)

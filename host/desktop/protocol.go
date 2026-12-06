@@ -2,13 +2,19 @@
 package desktop
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
@@ -526,6 +532,119 @@ func receiveNeedsNewLinkError() error {
 		code: "receive_needs_new_link",
 		err:  errors.New("changed items cannot be finished from this link; ask the sender for a new link"),
 	}
+}
+
+func receiveAlreadyRunningError() error {
+	return requestError{
+		code:       "output_operation_already_running",
+		engineCode: engine.FailureOutputOperationAlreadyRunning,
+		err:        errors.New("this download is already running in this folder"),
+	}
+}
+
+func receiveNeedsAttentionError() error {
+	return requestError{
+		code:       "output_needs_attention",
+		engineCode: engine.FailureOutputNeedsAttention,
+		err:        errors.New("existing unfinished data in the save folder needs cleanup before continuing"),
+	}
+}
+
+func isShareStoppedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	described, ok := engine.DescribeFailure(err)
+	return ok && described.Code == engine.FailureShareStopped
+}
+
+func discardReportFailure(report recovery.DiscardReport) *Failure {
+	switch report.Status {
+	case recovery.DiscardCleanupPending:
+		return &Failure{
+			Code:       "discard_cleanup_pending",
+			EngineCode: string(engine.FailureOutputNeedsAttention),
+			Message:    "partial data cleanup did not finish",
+		}
+	default:
+		return &Failure{
+			Code:       "discard_needs_attention",
+			EngineCode: string(engine.FailureOutputNeedsAttention),
+			Message:    "retained data needs attention before it can be discarded",
+		}
+	}
+}
+
+func isMissingRetainedRootError(err error) bool {
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	described, ok := engine.DescribeFailure(err)
+	return ok && described.Code == engine.FailureDestinationBinding &&
+		described.DestinationBinding == engine.DestinationBindingNotFound
+}
+
+func canonicalReceiveSelection(only []string, selection *transfer.SelectionRules) transfer.SelectionRules {
+	if selection != nil {
+		return *selection
+	}
+	if len(only) > 0 {
+		rules, _ := transfer.NewPathSelectionRules(only)
+		return rules
+	}
+	rules, _ := transfer.NewSelectionRules(true, nil)
+	return rules
+}
+
+func parseConnectivityOrDefault(raw string) (engine.ConnectivityPolicy, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return engine.ConnectivityAuto, nil
+	}
+	return engine.ParseConnectivityPolicy(trimmed)
+}
+
+func classifyReceiveLinkError(err error) error {
+	switch {
+	case errors.Is(err, engine.ErrReceiveKeyRequired):
+		return requestError{code: "receive_key_required", err: err}
+	case errors.Is(err, engine.ErrInvalidReceiveKey):
+		return requestError{code: "invalid_receive_key", err: err}
+	case errors.Is(err, engine.ErrReceiveKeyMismatch):
+		return requestError{code: "receive_key_mismatch", err: err}
+	case errors.Is(err, engine.ErrReceiveKeyConflict):
+		return requestError{code: "receive_key_conflict", err: err}
+	default:
+		return requestError{code: "invalid_receive_link", err: err}
+	}
+}
+
+func encodeIdentity(raw []byte) string {
+	return hex.EncodeToString(raw)
+}
+
+func decodeDirectoryID(raw string) (catalog.DirectoryID, error) {
+	bytes, err := hex.DecodeString(strings.TrimSpace(raw))
+	if err != nil {
+		return catalog.DirectoryID{}, errors.New("invalid directory_id hex")
+	}
+	return catalog.DirectoryIDFromBytes(bytes)
+}
+
+func decodeFileID(raw string) (catalog.FileID, error) {
+	bytes, err := hex.DecodeString(strings.TrimSpace(raw))
+	if err != nil {
+		return catalog.FileID{}, errors.New("invalid file_id hex")
+	}
+	return catalog.FileIDFromBytes(bytes)
+}
+
+func sameDestinationRoot(left, right string) bool {
+	l, r := filepath.Clean(left), filepath.Clean(right)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(l, r)
+	}
+	return l == r
 }
 
 func parseOptionalConnectivity(input *ReceiveInput) (engine.ConnectivityPolicy, bool, error) {

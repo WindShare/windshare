@@ -88,9 +88,13 @@ type Result struct {
 	// ItemFailures is the bounded consumer-facing projection of unfinished files
 	// and directories computed once at settlement time from transfer evidence
 	// and authoritative task verdicts.
-	ItemFailures        ItemFailures
-	Transfer            transfer.JobResult
-	Operation           receivecontract.OperationID
+	ItemFailures ItemFailures
+	Transfer     transfer.JobResult
+	Operation    receivecontract.OperationID
+	// BlockingOperation identifies an existing unowned persisted operation at the
+	// destination that rejected preparation (already running or needing
+	// attention). Unlike Operation, this attempt never claimed or modified it.
+	BlockingOperation   receivecontract.OperationID
 	Job                 transfer.TransferJobID
 	Destination         string
 	DestinationAdjusted bool
@@ -145,8 +149,13 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 			value.MissingSelectionPaths = unmatched.MissingPaths()
 		}
 	}
-	if attention, ok := errors.AsType[*output.AttentionError](cause); ok {
+	if attention, ok := errors.AsType[*output.AttentionError](cause); ok && attention != nil {
 		value.OutputAttention = attention.Reason
+		if cleanupErr == nil {
+			value.BlockingOperation = attention.Operation
+		}
+	} else if running, ok := errors.AsType[*output.AlreadyRunningError](cause); ok && running != nil && cleanupErr == nil {
+		value.BlockingOperation = running.Operation
 	}
 	return task.Completion[Result]{Value: value,
 		Outcome: task.OutcomeFailed, FailureClass: class,

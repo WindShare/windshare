@@ -9,6 +9,7 @@ import (
 	"io/fs"
 
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
 var (
@@ -27,14 +28,30 @@ var (
 	ErrNotDirectory       = errors.New("osfs: destination is not a directory")
 )
 
-// AttentionError preserves the attention reason when CreateOperation re-checks
-// an automatic selection and encounters a damaged existing operation.
+// AttentionError preserves the attention reason and blocking operation ID when
+// CreateOperation re-checks an automatic selection and hits an existing damaged
+// or cleanup-pending operation.
 type AttentionError struct {
-	Reason AttentionReason
+	Reason    AttentionReason
+	Operation receivecontract.OperationID
 }
 
 func (err *AttentionError) Error() string {
 	return "retained output needs attention: " + string(err.Reason)
+}
+
+// AlreadyRunningError preserves the blocking operation ID when CreateOperation
+// re-checks an automatic selection and hits an operation locked by another run.
+type AlreadyRunningError struct {
+	Operation receivecontract.OperationID
+}
+
+func (err *AlreadyRunningError) Error() string {
+	return ErrAlreadyRunning.Error()
+}
+
+func (err *AlreadyRunningError) Unwrap() error {
+	return ErrAlreadyRunning
 }
 
 func isAdmissionOutcomeError(err error) bool {

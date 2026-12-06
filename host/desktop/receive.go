@@ -2,7 +2,6 @@ package desktop
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,8 +14,9 @@ import (
 )
 
 type requestError struct {
-	code string
-	err  error
+	code       string
+	engineCode engine.FailureCode
+	err        error
 }
 
 func (e requestError) Error() string { return e.err.Error() }
@@ -683,45 +683,39 @@ func (a *Application) receiveDiagnosticsSink() diagnostics.Sink {
 	return diagnostics.Sink{}
 }
 
-func parseConnectivityOrDefault(raw string) (engine.ConnectivityPolicy, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return engine.ConnectivityAuto, nil
+func (a *Application) findAttachableSessionByInstanceLocked(instance catalog.ShareInstance) *receiveSessionRecord {
+	if instance.IsZero() {
+		return nil
 	}
-	return engine.ParseConnectivityPolicy(trimmed)
+	if a.receiveStage != nil && a.receiveStage.attachable() && a.receiveStage.shareInstance == instance {
+		return a.receiveStage
+	}
+	for _, rec := range a.receiveSessions {
+		if rec.attachable() && rec.shareInstance == instance {
+			return rec
+		}
+	}
+	return nil
 }
 
-func classifyReceiveLinkError(err error) error {
-	switch {
-	case errors.Is(err, engine.ErrReceiveKeyRequired):
-		return requestError{code: "receive_key_required", err: err}
-	case errors.Is(err, engine.ErrInvalidReceiveKey):
-		return requestError{code: "invalid_receive_key", err: err}
-	case errors.Is(err, engine.ErrReceiveKeyMismatch):
-		return requestError{code: "receive_key_mismatch", err: err}
-	case errors.Is(err, engine.ErrReceiveKeyConflict):
-		return requestError{code: "receive_key_conflict", err: err}
-	default:
-		return requestError{code: "invalid_receive_link", err: err}
+func (a *Application) findAttachableSessionLocked(
+	sessionID string,
+	instance catalog.ShareInstance,
+	connectivity engine.ConnectivityPolicy,
+) *receiveSessionRecord {
+	if candidate := a.receiveSessions[sessionID]; candidate != nil && candidate.attachable() && candidate.connectivity == connectivity {
+		return candidate
 	}
-}
-
-func encodeIdentity(raw []byte) string {
-	return hex.EncodeToString(raw)
-}
-
-func decodeDirectoryID(raw string) (catalog.DirectoryID, error) {
-	bytes, err := hex.DecodeString(strings.TrimSpace(raw))
-	if err != nil {
-		return catalog.DirectoryID{}, errors.New("invalid directory_id hex")
+	if instance.IsZero() {
+		return nil
 	}
-	return catalog.DirectoryIDFromBytes(bytes)
-}
-
-func decodeFileID(raw string) (catalog.FileID, error) {
-	bytes, err := hex.DecodeString(strings.TrimSpace(raw))
-	if err != nil {
-		return catalog.FileID{}, errors.New("invalid file_id hex")
+	if a.receiveStage != nil && a.receiveStage.attachable() && a.receiveStage.shareInstance == instance && a.receiveStage.connectivity == connectivity {
+		return a.receiveStage
 	}
-	return catalog.FileIDFromBytes(bytes)
+	for _, rec := range a.receiveSessions {
+		if rec.attachable() && rec.shareInstance == instance && rec.connectivity == connectivity {
+			return rec
+		}
+	}
+	return nil
 }

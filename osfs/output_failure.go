@@ -17,6 +17,7 @@ var (
 )
 
 type OutputAttentionError = output.AttentionError
+type OutputAlreadyRunningError = output.AlreadyRunningError
 
 type OutputFailureStage = output.FailureStage
 

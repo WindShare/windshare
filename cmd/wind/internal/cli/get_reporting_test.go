@@ -935,3 +935,36 @@ func TestStoppedShareKeepsLocalFaultLabelBesideStoppedFiles(t *testing.T) {
 		`"b.bin": ` + outputFailureFileReason,
 	}, []string{`"b.bin": share stopped`, "transfer or output failure"})
 }
+
+func TestNeedsAttentionPreparationReportsBlockingOperationID(t *testing.T) {
+	var blocking receivecontract.OperationID
+	blocking[0] = 0xab
+	blocking[1] = 0xcd
+	outDir := t.TempDir()
+	app, stderr := newSourceDriftReportingApp(t)
+	runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := app.reportEngineReceive(engine.TaskCompletion[engine.ReceiveResult]{
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureLocal,
+		Err:          errors.New("existing operation needs attention"),
+		Value: engine.ReceiveResult{
+			BlockingOperation: blocking,
+			Destination:       outDir,
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionNone,
+				Reason:    engine.ReceiveRecoveryNeedsInspection,
+			},
+		},
+	}, receiveReportContext{outputDirectory: outDir}, runtime, nil)
+	runtime.Close()
+	if code != ExitFailure {
+		t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+	}
+	assertContainsAndExcludes(t, stderr.String(), []string{
+		"Inspect the reported failure before retrying.",
+		fmt.Sprintf("Look for operation ID %x in: wind resume list", blocking.Bytes()),
+	}, nil)
+}

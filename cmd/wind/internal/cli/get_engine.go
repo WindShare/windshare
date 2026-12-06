@@ -176,6 +176,9 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		a.writeCompleteLine("Correct the request before starting another download.")
 	case engine.ReceiveRecoveryNeedsInspection:
 		a.writeCompleteLine("Inspect the reported failure before retrying.")
+		if !result.BlockingOperation.IsZero() && result.Recovery.Retention == engine.ReceiveRetentionNone {
+			a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.BlockingOperation.Bytes(), outputDir)
+		}
 	case engine.ReceiveRecoverySourceChanged:
 		a.writeCompleteLine(changedSourceGuidance)
 		a.reportRetainedOperationCleanup(result, outputDir)

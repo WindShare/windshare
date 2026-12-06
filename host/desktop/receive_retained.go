@@ -2,9 +2,7 @@ package desktop
 
 import (
 	"errors"
-	"io/fs"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -110,6 +108,7 @@ func (a *Application) updateRetainedRootLocked(input *ReceiveInput) error {
 	if clean != a.retainedRoot {
 		a.retainedRoot = clean
 		a.retainedOps = nil
+		a.finalizeReconcilingBlockedLocked()
 	}
 	return nil
 }
@@ -133,6 +132,7 @@ func (a *Application) scheduleRetainedRefreshLocked() {
 		if err != nil {
 			if isMissingRetainedRootError(err) {
 				a.retainedOps = nil
+				a.finalizeReconcilingBlockedLocked()
 				a.snapshotLocked()
 				return
 			}
@@ -141,6 +141,9 @@ func (a *Application) scheduleRetainedRefreshLocked() {
 				"error_code":        f.Code,
 				"engine_error_code": f.EngineCode,
 			})
+			if a.finalizeReconcilingBlockedLocked() {
+				a.snapshotLocked()
+			}
 			return
 		}
 		a.applyRetainedSnapshotLocked(root, snap)
@@ -164,6 +167,97 @@ func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Sna
 	}
 	a.retainedOps = next
 	a.retireStoppedRetainedOpsLocked()
+	a.reconcileBlockedReceivesLocked()
+	a.finalizeReconcilingBlockedLocked()
+}
+
+func (a *Application) canReconcileBlockedViaScanLocked(tr *receiveTransferRecord) bool {
+	return !a.closing && a.deps.listRetainedReceives != nil &&
+		a.retainedRoot != "" && sameDestinationRoot(a.retainedRoot, tr.destinationRoot)
+}
+
+func (a *Application) retireBlockedAttemptLocked(tr *receiveTransferRecord, ret *retainedReceiveRecord) {
+	delete(a.receives, tr.id)
+	a.deps.log("host.receive_blocked_attempt_reconciled", map[string]any{
+		"operation_id":          tr.id,
+		"blocking_operation_id": encodeIdentity(tr.blockingOpID[:]),
+		"retained_operation_id": ret.viewID(),
+		"retained_state":        string(ret.state),
+		"retained_running":      ret.running,
+	})
+}
+
+func (a *Application) reconcileBlockedReceiveLocked(tr *receiveTransferRecord) bool {
+	if !tr.receiveOpID.IsZero() || tr.blockingOpID.IsZero() {
+		return false
+	}
+	for _, ret := range a.retainedOps {
+		if ret.opID == tr.blockingOpID && sameDestinationRoot(ret.root, tr.destinationRoot) {
+			a.retireBlockedAttemptLocked(tr, ret)
+			return true
+		}
+	}
+	return false
+}
+
+// reconcileBlockedReceivesLocked retires unowned preparation-rejection records
+// once the authoritative persisted operation blocking them is loaded into
+// retainedOps, avoiding duplicate Failed + Retained rows while preserving
+// fallback visibility when the destination is outside retainedRoot.
+func (a *Application) reconcileBlockedReceivesLocked() {
+	if len(a.retainedOps) == 0 || len(a.receives) == 0 {
+		return
+	}
+	retainedByOp := make(map[receivecontract.OperationID]*retainedReceiveRecord, len(a.retainedOps))
+	for _, ret := range a.retainedOps {
+		if !ret.opID.IsZero() {
+			retainedByOp[ret.opID] = ret
+		}
+	}
+	for _, tr := range a.receives {
+		if tr.admitting || tr.task != nil || tr.discarding || !tr.receiveOpID.IsZero() || tr.blockingOpID.IsZero() {
+			continue
+		}
+		ret, ok := retainedByOp[tr.blockingOpID]
+		if !ok || !sameDestinationRoot(ret.root, tr.destinationRoot) {
+			continue
+		}
+		a.retireBlockedAttemptLocked(tr, ret)
+	}
+}
+
+func (a *Application) finalizeReconcilingBlockedLocked() bool {
+	changed := false
+	for _, tr := range a.receives {
+		if !tr.reconcilingBlocked {
+			continue
+		}
+		tr.reconcilingBlocked = false
+		changed = true
+		if a.isShareInstanceStoppedLocked(tr.shareInstance) {
+			tr.continuation = ReceiveContinuationShareStopped
+			tr.canRetry = false
+			tr.restartReusableBytes = 0
+		}
+		switch {
+		case tr.pauseRequested && !a.closing:
+			tr.state = ReceiveTransferPaused
+			tr.err = nil
+			tr.canRetry = !tr.continuation.cannotContinueOnLink() && !tr.needsInspection
+		case a.closing:
+			tr.state = ReceiveTransferCancelled
+			tr.err = nil
+			tr.canRetry = false
+		default:
+			tr.state = ReceiveTransferFailed
+		}
+		a.deps.log("host.receive_blocked_attempt_fallback", map[string]any{
+			"operation_id":          tr.id,
+			"blocking_operation_id": encodeIdentity(tr.blockingOpID[:]),
+			"state":                 tr.state,
+		})
+	}
+	return changed
 }
 
 func retainedRecordFromOperation(root string, op recovery.Operation) *retainedReceiveRecord {
@@ -212,43 +306,6 @@ func (a *Application) removeRetainedByOpIDLocked(opID receivecontract.OperationI
 	a.retainedOps = slices.DeleteFunc(a.retainedOps, func(rec *retainedReceiveRecord) bool {
 		return rec.opID == opID
 	})
-}
-
-func (a *Application) findAttachableSessionByInstanceLocked(instance catalog.ShareInstance) *receiveSessionRecord {
-	if instance.IsZero() {
-		return nil
-	}
-	if a.receiveStage != nil && a.receiveStage.attachable() && a.receiveStage.shareInstance == instance {
-		return a.receiveStage
-	}
-	for _, rec := range a.receiveSessions {
-		if rec.attachable() && rec.shareInstance == instance {
-			return rec
-		}
-	}
-	return nil
-}
-
-func (a *Application) findAttachableSessionLocked(
-	sessionID string,
-	instance catalog.ShareInstance,
-	connectivity engine.ConnectivityPolicy,
-) *receiveSessionRecord {
-	if candidate := a.receiveSessions[sessionID]; candidate != nil && candidate.attachable() && candidate.connectivity == connectivity {
-		return candidate
-	}
-	if instance.IsZero() {
-		return nil
-	}
-	if a.receiveStage != nil && a.receiveStage.attachable() && a.receiveStage.shareInstance == instance && a.receiveStage.connectivity == connectivity {
-		return a.receiveStage
-	}
-	for _, rec := range a.receiveSessions {
-		if rec.attachable() && rec.shareInstance == instance && rec.connectivity == connectivity {
-			return rec
-		}
-	}
-	return nil
 }
 
 func (a *Application) isShareInstanceStoppedLocked(instance catalog.ShareInstance) bool {
@@ -354,14 +411,6 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
 	})
-}
-
-func isShareStoppedError(err error) bool {
-	if err == nil {
-		return false
-	}
-	described, ok := engine.DescribeFailure(err)
-	return ok && described.Code == engine.FailureShareStopped
 }
 
 func (a *Application) promoteRetainedTransferLocked(
@@ -479,114 +528,6 @@ func (a *Application) discardRetainedLocked(ret *retainedReceiveRecord) error {
 	return nil
 }
 
-func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) ReceiveView {
-	saved := ret.savedBytes()
-	knownTotal := ret.knownTotalBytes()
-	view := ReceiveView{
-		OperationID:          ret.viewID(),
-		ReceiveOperationID:   encodeIdentity(ret.opID[:]),
-		Retained:             true,
-		Name:                 ret.destinationName,
-		Kind:                 ret.displayKind(),
-		Destination:          ret.destinationPath(),
-		DestinationRoot:      ret.root,
-		PublishedFiles:       ret.publishedFiles,
-		PublishedBytes:       ret.publishedBytes,
-		CompletedBytes:       saved,
-		RestartReusableBytes: saved,
-		DiscoveredBytes:      knownTotal,
-		DiscoveryComplete:    ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
-		Error:                cloneFailure(ret.err),
-	}
-	if !ret.shareInstance.IsZero() {
-		view.ShareInstance = encodeIdentity(ret.shareInstance[:])
-	}
-	if ret.selection != nil {
-		if target, ok := ret.selection.SinglePathTarget(); ok {
-			view.TargetPath = target
-		}
-	}
-	if len(ret.blockedItems) > 0 {
-		limit := min(len(ret.blockedItems), maxReceiveItemFailureViews)
-		items := make([]ReceiveItemFailureView, 0, limit)
-		for _, blocked := range ret.blockedItems[:limit] {
-			items = append(items, ReceiveItemFailureView{
-				Path: blocked.ArtifactPath,
-				Kind: blocked.Reason.String(),
-			})
-		}
-		view.ItemFailures = items
-		if len(ret.blockedItems) > limit {
-			view.OmittedItemFailures = uint64(len(ret.blockedItems) - limit)
-		}
-	}
-
-	shareStopped := a.isShareInstanceStoppedLocked(ret.shareInstance)
-	view.Continuation = ReceiveContinuationReady
-	switch {
-	case ret.running:
-		view.State = ReceiveTransferDownloading
-		view.ExternalRunning = true
-	case ret.state == recovery.OperationCleanupPending, ret.state == recovery.OperationNeedsAttention:
-		view.State = ReceiveTransferFailed
-		view.Attention = string(ret.attention)
-		if ret.state == recovery.OperationCleanupPending {
-			view.Attention = "cleanup_pending"
-		}
-		if shareStopped {
-			view.Continuation = ReceiveContinuationShareStopped
-		}
-		view.CanDiscard = !ret.discarding
-	default:
-		view.State = ReceiveTransferPaused
-		view.CanDiscard = !ret.discarding
-		if shareStopped {
-			view.Continuation = ReceiveContinuationShareStopped
-			break
-		}
-		if ret.selection != nil && ret.selection.HasSelection() && !ret.shareInstance.IsZero() {
-			if matching := a.findAttachableSessionByInstanceLocked(ret.shareInstance); matching != nil {
-				view.SessionID = matching.id
-				view.CanResume = !ret.discarding
-			} else {
-				view.Continuation = ReceiveContinuationReopenNeeded
-			}
-		}
-	}
-	// Stopped shares cannot be resumed, so no retained bytes remain
-	// restart-reusable even if CompletedBytes > 0.
-	if view.Continuation.cannotContinueOnLink() {
-		view.RestartReusableBytes = 0
-	}
-	return view
-}
-
-func discardReportFailure(report recovery.DiscardReport) *Failure {
-	switch report.Status {
-	case recovery.DiscardCleanupPending:
-		return &Failure{
-			Code:       "discard_cleanup_pending",
-			EngineCode: string(engine.FailureOutputNeedsAttention),
-			Message:    "partial data cleanup did not finish",
-		}
-	default:
-		return &Failure{
-			Code:       "discard_needs_attention",
-			EngineCode: string(engine.FailureOutputNeedsAttention),
-			Message:    "retained data needs attention before it can be discarded",
-		}
-	}
-}
-
-func isMissingRetainedRootError(err error) bool {
-	if errors.Is(err, fs.ErrNotExist) {
-		return true
-	}
-	described, ok := engine.DescribeFailure(err)
-	return ok && described.Code == engine.FailureDestinationBinding &&
-		described.DestinationBinding == engine.DestinationBindingNotFound
-}
-
 // deduplicateReceiveDownloadLocked enforces single ownership per logical
 // (shareInstance, destinationRoot, selection) target so re-triggering an active,
 // pausing, paused, or retained download never forks a conflicting record.
@@ -643,20 +584,58 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 			}
 		}
 	}
-	if sessionRec == nil {
-		return false, nil
-	}
+	return a.deduplicateRetainedDownloadLocked(requestOpID, sessionRec, shareInstance, connectivity, absDest, rules)
+}
+
+func (a *Application) deduplicateRetainedDownloadLocked(
+	requestOpID string,
+	sessionRec *receiveSessionRecord,
+	shareInstance catalog.ShareInstance,
+	connectivity engine.ConnectivityPolicy,
+	absDest string,
+	rules transfer.SelectionRules,
+) (bool, error) {
+	var resumable, attention *retainedReceiveRecord
 	for _, ret := range a.retainedOps {
-		if ret.shareInstance == shareInstance && sameDestinationRoot(ret.root, absDest) &&
-			ret.selection != nil && ret.selection.Equal(rules) &&
-			!ret.running && !ret.discarding {
-			if ret.state == recovery.OperationIncomplete || ret.state == recovery.OperationResumable {
-				a.deps.log("host.receive_download_deduplicated", map[string]any{
-					"reason": "promoted_retained", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
-				})
-				return true, a.promoteRetainedTransferLocked(ret, connectivity, true)
+		if ret.shareInstance != shareInstance || !sameDestinationRoot(ret.root, absDest) ||
+			ret.selection == nil || !ret.selection.Equal(rules) {
+			continue
+		}
+		if ret.discarding {
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "retained_discarding", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
+			})
+			return true, errors.New("receive transfer is busy")
+		}
+		if ret.running {
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "retained_running", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
+			})
+			return true, receiveAlreadyRunningError()
+		}
+		switch ret.state {
+		case recovery.OperationIncomplete, recovery.OperationResumable:
+			if resumable == nil {
+				resumable = ret
+			}
+		case recovery.OperationCleanupPending, recovery.OperationNeedsAttention:
+			if attention == nil {
+				attention = ret
 			}
 		}
+	}
+	if resumable != nil && sessionRec != nil {
+		a.deps.log("host.receive_download_deduplicated", map[string]any{
+			"reason": "promoted_retained", "existing_operation_id": resumable.viewID(), "requested_operation_id": requestOpID,
+		})
+		return true, a.promoteRetainedTransferLocked(resumable, connectivity, true)
+	}
+	if attention != nil {
+		a.deps.log("host.receive_download_deduplicated", map[string]any{
+			"reason": "retained_needs_attention", "existing_operation_id": attention.viewID(),
+			"requested_operation_id": requestOpID, "attention": string(attention.attention),
+		})
+		return true, receiveNeedsAttentionError()
 	}
 	return false, nil
 }
@@ -721,24 +700,4 @@ func (a *Application) evictSupersededReceiveOpLocked(owner *receiveTransferRecor
 			})
 		}
 	}
-}
-
-func canonicalReceiveSelection(only []string, selection *transfer.SelectionRules) transfer.SelectionRules {
-	if selection != nil {
-		return *selection
-	}
-	if len(only) > 0 {
-		rules, _ := transfer.NewPathSelectionRules(only)
-		return rules
-	}
-	rules, _ := transfer.NewSelectionRules(true, nil)
-	return rules
-}
-
-func sameDestinationRoot(left, right string) bool {
-	l, r := filepath.Clean(left), filepath.Clean(right)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(l, r)
-	}
-	return l == r
 }

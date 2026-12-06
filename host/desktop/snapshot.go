@@ -11,6 +11,7 @@ import (
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
@@ -430,6 +431,88 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		view.CanRedownload = !continuation.cannotContinueOnLink() && !tr.discarding
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
 		view.CanDismiss = !tr.discarding && !tr.hasRetainedCheckpoint
+	}
+	return view
+}
+
+func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) ReceiveView {
+	saved := ret.savedBytes()
+	knownTotal := ret.knownTotalBytes()
+	view := ReceiveView{
+		OperationID:          ret.viewID(),
+		ReceiveOperationID:   encodeIdentity(ret.opID[:]),
+		Retained:             true,
+		Name:                 ret.destinationName,
+		Kind:                 ret.displayKind(),
+		Destination:          ret.destinationPath(),
+		DestinationRoot:      ret.root,
+		PublishedFiles:       ret.publishedFiles,
+		PublishedBytes:       ret.publishedBytes,
+		CompletedBytes:       saved,
+		RestartReusableBytes: saved,
+		DiscoveredBytes:      knownTotal,
+		DiscoveryComplete:    ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
+		Error:                cloneFailure(ret.err),
+	}
+	if !ret.shareInstance.IsZero() {
+		view.ShareInstance = encodeIdentity(ret.shareInstance[:])
+	}
+	if ret.selection != nil {
+		if target, ok := ret.selection.SinglePathTarget(); ok {
+			view.TargetPath = target
+		}
+	}
+	if len(ret.blockedItems) > 0 {
+		limit := min(len(ret.blockedItems), maxReceiveItemFailureViews)
+		items := make([]ReceiveItemFailureView, 0, limit)
+		for _, blocked := range ret.blockedItems[:limit] {
+			items = append(items, ReceiveItemFailureView{
+				Path: blocked.ArtifactPath,
+				Kind: blocked.Reason.String(),
+			})
+		}
+		view.ItemFailures = items
+		if len(ret.blockedItems) > limit {
+			view.OmittedItemFailures = uint64(len(ret.blockedItems) - limit)
+		}
+	}
+
+	shareStopped := a.isShareInstanceStoppedLocked(ret.shareInstance)
+	view.Continuation = ReceiveContinuationReady
+	switch {
+	case ret.running:
+		view.State = ReceiveTransferDownloading
+		view.ExternalRunning = true
+	case ret.state == recovery.OperationCleanupPending, ret.state == recovery.OperationNeedsAttention:
+		view.State = ReceiveTransferFailed
+		view.Attention = string(ret.attention)
+		if ret.state == recovery.OperationCleanupPending {
+			view.Attention = "cleanup_pending"
+		}
+		if shareStopped {
+			view.Continuation = ReceiveContinuationShareStopped
+		}
+		view.CanDiscard = !ret.discarding
+	default:
+		view.State = ReceiveTransferPaused
+		view.CanDiscard = !ret.discarding
+		if shareStopped {
+			view.Continuation = ReceiveContinuationShareStopped
+			break
+		}
+		if ret.selection != nil && ret.selection.HasSelection() && !ret.shareInstance.IsZero() {
+			if matching := a.findAttachableSessionByInstanceLocked(ret.shareInstance); matching != nil {
+				view.SessionID = matching.id
+				view.CanResume = !ret.discarding
+			} else {
+				view.Continuation = ReceiveContinuationReopenNeeded
+			}
+		}
+	}
+	// Stopped shares cannot be resumed, so no retained bytes remain
+	// restart-reusable even if CompletedBytes > 0.
+	if view.Continuation.cannotContinueOnLink() {
+		view.RestartReusableBytes = 0
 	}
 	return view
 }

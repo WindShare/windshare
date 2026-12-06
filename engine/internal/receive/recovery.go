@@ -288,7 +288,7 @@ func recoveryReason(class task.FailureClass, failure Failure, result transfer.Jo
 		return RecoveryInvalidRequest
 	}
 	switch failure.Code {
-	case FailureOutputContract, FailurePeerConfiguration:
+	case FailureOutputContract, FailurePeerConfiguration, FailureOutputNeedsAttention:
 		return RecoveryNeedsInspection
 	}
 	if code, ok := failure.Fault.OutputCode(); ok && code == transferfault.OutputContract {

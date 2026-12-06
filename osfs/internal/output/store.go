@@ -86,11 +86,12 @@ type pendingAdmission struct {
 }
 
 type ActiveLookup struct {
-	authority *Authority
-	kind      LookupKind
-	admission *pendingAdmission
-	operation *Operation
-	attention AttentionReason
+	authority   *Authority
+	kind        LookupKind
+	admission   *pendingAdmission
+	operation   *Operation
+	operationID receivecontract.OperationID
+	attention   AttentionReason
 }
 
 func (l ActiveLookup) Kind() LookupKind { return l.kind }
@@ -105,6 +106,19 @@ func (l ActiveLookup) Operation() *Operation {
 		return nil
 	}
 	return l.operation
+}
+
+// BlockingOperation returns the existing persisted operation ID that rejected
+// a single-match lookup (LookupAlreadyRunning or LookupNeedsAttention). It is
+// always zero for Reopened (whose claimed Operation owns its intent directly),
+// CreateReady, NotFound, and Ambiguous.
+func (l ActiveLookup) BlockingOperation() receivecontract.OperationID {
+	switch l.kind {
+	case LookupAlreadyRunning, LookupNeedsAttention:
+		return l.operationID
+	default:
+		return receivecontract.OperationID{}
+	}
 }
 
 func New(cfg Config) (*Authority, error) {
@@ -445,14 +459,14 @@ func (a *Authority) claimOpUnderDirLock(
 				bindingID:   a.bindingID,
 				operationID: opID,
 			})
-			return claimedTask{}, ActiveLookup{authority: a, kind: LookupNeedsAttention, attention: AttentionCleanup}, nil
+			return claimedTask{}, ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionCleanup}, nil
 		}
 		taskLock, _, lockErr = acquireLockFile(opDir, taskLockFileName, false)
 	}
 	if errors.Is(lockErr, ErrNamespaceLockBusy) {
 		_ = opDir.Close()
 		a.stage = stageStopped
-		return claimedTask{}, ActiveLookup{authority: a, kind: LookupAlreadyRunning}, nil
+		return claimedTask{}, ActiveLookup{authority: a, kind: LookupAlreadyRunning, operationID: opID}, nil
 	}
 	if lockErr != nil {
 		_ = opDir.Close()
@@ -492,11 +506,11 @@ func (a *Authority) reopenClaimedLocked(
 				bindingID:   a.bindingID,
 				operationID: opID,
 			})
-			return ActiveLookup{authority: a, kind: LookupNeedsAttention, attention: AttentionOperation}, nil
+			return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionOperation}, nil
 		}
 		if errors.Is(err, errJournalCorrupt) || errors.Is(err, fs.ErrNotExist) {
 			a.stage = stageStopped
-			return ActiveLookup{authority: a, kind: LookupNeedsAttention, attention: AttentionOperation}, nil
+			return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionOperation}, nil
 		}
 		return ActiveLookup{}, DiagnoseFailure(FailureOpen, wrapOutputFault(ctx, transferfault.OutputOwnership, "open task journal", err))
 	}
@@ -512,7 +526,7 @@ func (a *Authority) reopenClaimedLocked(
 			operationID:  opID,
 			intentDigest: meta.Intent.Digest(),
 		})
-		return ActiveLookup{authority: a, kind: LookupNeedsAttention, attention: AttentionOperation}, nil
+		return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionOperation}, nil
 	}
 	if meta.Intent.SelectionSpec().Digest() != selection.Digest() {
 		_ = errors.Join(journal.close(), taskLock.Close(), opDir.Close())
@@ -540,7 +554,7 @@ func (a *Authority) reopenClaimedLocked(
 			operationID:  meta.Intent.OperationID(),
 			intentDigest: meta.Intent.Digest(),
 		})
-		return ActiveLookup{authority: a, kind: LookupNeedsAttention, attention: AttentionCleanup}, nil
+		return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionCleanup}, nil
 	}
 	if meta.Lifecycle == journalLifecycleAttn {
 		_ = errors.Join(journal.close(), taskLock.Close(), opDir.Close())
@@ -549,7 +563,7 @@ func (a *Authority) reopenClaimedLocked(
 		if !reason.Valid() {
 			reason = AttentionOperation
 		}
-		return ActiveLookup{authority: a, kind: LookupNeedsAttention, attention: reason}, nil
+		return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: reason}, nil
 	}
 
 	resDir, ownsRes, err := a.reopenResultDirLocked(meta.Intent)
@@ -557,7 +571,7 @@ func (a *Authority) reopenClaimedLocked(
 		_ = journal.recordLifecycle(journalLifecycleAttn, AttentionDestination)
 		_ = errors.Join(journal.close(), taskLock.Close(), opDir.Close())
 		a.stage = stageStopped
-		return ActiveLookup{authority: a, kind: LookupNeedsAttention, attention: AttentionDestination}, nil
+		return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionDestination}, nil
 	}
 	op := &Operation{
 		authority: a,

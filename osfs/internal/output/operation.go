@@ -213,11 +213,15 @@ func (a *Authority) settleCreateRecheckLookupLocked(lookup ActiveLookup) error {
 	switch lookup.kind {
 	case LookupAlreadyRunning:
 		emitTrace(a.diagnostics, traceEvent{
-			component: "session",
-			operation: "create_operation",
-			decision:  "already_running",
-			bindingID: a.bindingID,
+			component:   "session",
+			operation:   "create_operation",
+			decision:    "already_running",
+			bindingID:   a.bindingID,
+			operationID: lookup.operationID,
 		})
+		if !lookup.operationID.IsZero() {
+			return &AlreadyRunningError{Operation: lookup.operationID}
+		}
 		return ErrAlreadyRunning
 	case LookupNeedsAttention:
 		reason := lookup.attention
@@ -225,12 +229,13 @@ func (a *Authority) settleCreateRecheckLookupLocked(lookup ActiveLookup) error {
 			reason = AttentionOperation
 		}
 		emitTrace(a.diagnostics, traceEvent{
-			component: "session",
-			operation: "create_operation",
-			decision:  "needs_attention",
-			bindingID: a.bindingID,
+			component:   "session",
+			operation:   "create_operation",
+			decision:    "needs_attention",
+			bindingID:   a.bindingID,
+			operationID: lookup.operationID,
 		})
-		return &AttentionError{Reason: reason}
+		return &AttentionError{Reason: reason, Operation: lookup.operationID}
 	case LookupAmbiguous:
 		emitTrace(a.diagnostics, traceEvent{
 			component: "session",
