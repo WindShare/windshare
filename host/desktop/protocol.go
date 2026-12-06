@@ -141,26 +141,30 @@ type ReceiveItemFailureView struct {
 	Kind string `json:"kind"`
 }
 
-// ReceiveLinkStatus models whether a transfer's share link can still be used
-// to continue or restart it, making contradictory states unrepresentable.
-type ReceiveLinkStatus string
+// ReceiveContinuation models whether this specific transfer can continue or
+// restart using its share link. ShareStopped is share-wide, ReopenNeeded is
+// process-session attachment, and SourceChanged is scoped strictly to this
+// transfer's remaining items (sibling items on the same link remain usable).
+type ReceiveContinuation string
 
 const (
-	ReceiveLinkReady         ReceiveLinkStatus = "ready"
-	ReceiveLinkReopenNeeded  ReceiveLinkStatus = "reopen_needed"
-	ReceiveLinkShareStopped  ReceiveLinkStatus = "share_stopped"
-	ReceiveLinkSourceChanged ReceiveLinkStatus = "source_changed"
+	ReceiveContinuationReady         ReceiveContinuation = "ready"
+	ReceiveContinuationReopenNeeded  ReceiveContinuation = "reopen_needed"
+	ReceiveContinuationShareStopped  ReceiveContinuation = "share_stopped"
+	ReceiveContinuationSourceChanged ReceiveContinuation = "source_changed"
 )
 
-func (s ReceiveLinkStatus) normalized() ReceiveLinkStatus {
-	if s == "" {
-		return ReceiveLinkReady
+func (c ReceiveContinuation) normalized() ReceiveContinuation {
+	if c == "" {
+		return ReceiveContinuationReady
 	}
-	return s
+	return c
 }
 
-func (s ReceiveLinkStatus) exhausted() bool {
-	return s == ReceiveLinkShareStopped || s == ReceiveLinkSourceChanged
+// cannotContinueOnLink reports when this transfer can no longer resume or
+// redownload through the same share link.
+func (c ReceiveContinuation) cannotContinueOnLink() bool {
+	return c == ReceiveContinuationShareStopped || c == ReceiveContinuationSourceChanged
 }
 
 type ReceiveView struct {
@@ -169,7 +173,7 @@ type ReceiveView struct {
 	SessionID            string                   `json:"session_id,omitempty"`
 	ShareInstance        string                   `json:"share_instance,omitempty"`
 	Retained             bool                     `json:"retained,omitempty"`
-	LinkStatus           ReceiveLinkStatus        `json:"link_status,omitempty"`
+	Continuation         ReceiveContinuation      `json:"continuation,omitempty"`
 	ExternalRunning      bool                     `json:"external_running,omitempty"`
 	Attention            string                   `json:"attention,omitempty"`
 	Name                 string                   `json:"name"`

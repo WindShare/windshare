@@ -3,7 +3,7 @@ mod share;
 pub use receive::ReceiveWireInput;
 pub use receive::{
     BrowseLoading, ReceiveBreadcrumb, ReceiveBrowseInput, ReceiveConnectivity, ReceiveContentPath,
-    ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure, ReceiveLinkStatus,
+    ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure,
     ReceiveOpenInput, ReceiveRecoveryIntent, ReceiveSelection, ReceiveSession, ReceiveSessionState,
     ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
 };

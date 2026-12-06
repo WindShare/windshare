@@ -507,11 +507,11 @@ impl Desktop {
     pub fn confirm_discard_native_receive(
         &mut self,
         operation_id: &str,
-        has_saved_data: bool,
+        has_reusable_progress: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !has_saved_data {
+        if !has_reusable_progress {
             self.discard_native_receive(operation_id, cx);
             return;
         }

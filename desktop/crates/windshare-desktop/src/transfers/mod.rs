@@ -3,7 +3,7 @@ mod state;
 mod summary;
 
 pub use state::{
-    ActiveReceiveSummary, TransferCounts, TransferFilter, TransferSection,
+    ActiveReceiveSummary, TransferCounts, TransferFilter, TransferSection, discard_action_tooltip,
     summarize_active_receives, transfer_status_presentation,
 };
 

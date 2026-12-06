@@ -4,8 +4,8 @@ use super::{
 };
 use crate::localization::Text;
 use windshare_host::{
-    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveLinkStatus, ReceiveSelection,
-    ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    Model, ReceiveContentPath, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind,
+    ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
 };
 use windshare_ui::{Icon, Tone};
@@ -302,7 +302,7 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
                 session_id: "rs:1".into(),
                 share_instance: share.into(),
                 retained: false,
-                link_status: ReceiveLinkStatus::Ready,
+                continuation: ReceiveContinuation::Ready,
                 external_running: false,
                 attention: String::new(),
                 name: "file.bin".into(),

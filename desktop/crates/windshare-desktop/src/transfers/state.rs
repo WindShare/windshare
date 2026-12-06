@@ -3,7 +3,7 @@ use crate::{
     model::{Transfer, TransferState},
 };
 use windshare_host::{
-    ReceiveContentPath, ReceiveLinkStatus, ReceiveTransfer, ReceiveTransferState,
+    ReceiveContentPath, ReceiveContinuation, ReceiveTransfer, ReceiveTransferState,
 };
 use windshare_ui::Tone;
 
@@ -223,7 +223,19 @@ pub struct TransferStatusPresentation {
     pub caption: Option<Text>,
     pub route: Option<ReceiveContentPath>,
     pub status_badge: Option<(Text, Tone)>,
-    pub link_badge: Option<(Text, Tone)>,
+    pub continuation_badge: Option<(Text, Tone)>,
+}
+
+/// Chooses the discard button tooltip/label so terminal uncontinuable records
+/// present as one-click dismissal rather than destructive partial-data loss.
+pub fn discard_action_tooltip(transfer: &ReceiveTransfer) -> Text {
+    if transfer.attention == "cleanup_pending" {
+        Text::RetryCleanup
+    } else if transfer.continuation.cannot_continue_on_link() {
+        Text::Dismiss
+    } else {
+        Text::DiscardPartial
+    }
 }
 
 /// Derives non-overlapping status text and badges so attention states
@@ -239,7 +251,7 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
             caption: Some(Text::RunningElsewhere),
             route: None,
             status_badge: None,
-            link_badge: None,
+            continuation_badge: None,
         };
     }
 
@@ -252,15 +264,15 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
     } else {
         None
     };
-    let link_badge = if inactive_non_completed {
-        match transfer.link_status {
-            ReceiveLinkStatus::ShareStopped => Some((Text::ShareEnded, Tone::Neutral)),
-            ReceiveLinkStatus::SourceChanged if status_badge.is_none() => {
+    let continuation_badge = if inactive_non_completed {
+        match transfer.continuation {
+            ReceiveContinuation::ShareStopped => Some((Text::ShareEnded, Tone::Neutral)),
+            ReceiveContinuation::SourceChanged if status_badge.is_none() => {
                 Some((Text::NewLinkNeeded, Tone::Peach))
             }
-            ReceiveLinkStatus::Ready
-            | ReceiveLinkStatus::ReopenNeeded
-            | ReceiveLinkStatus::SourceChanged => None,
+            ReceiveContinuation::Ready
+            | ReceiveContinuation::ReopenNeeded
+            | ReceiveContinuation::SourceChanged => None,
         }
     } else {
         None
@@ -271,15 +283,15 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
             caption: None,
             route: None,
             status_badge,
-            link_badge,
+            continuation_badge,
         };
     }
-    if transfer.link_status.needs_reopen() && !transfer.is_active() {
+    if transfer.continuation.needs_reopen() && !transfer.is_active() {
         return TransferStatusPresentation {
             caption: Some(Text::OpenLinkToResume),
             route: None,
             status_badge: None,
-            link_badge: None,
+            continuation_badge: None,
         };
     }
     let caption = match transfer.state {
@@ -297,6 +309,6 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
         caption: Some(caption),
         route,
         status_badge: None,
-        link_badge,
+        continuation_badge,
     }
 }

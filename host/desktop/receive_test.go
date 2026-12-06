@@ -748,11 +748,11 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 		byID[r.OperationID] = r
 	}
 	resumable := byID[retainedViewID(retainedOpID)]
-	if !resumable.Retained || resumable.LinkStatus != ReceiveLinkReopenNeeded || resumable.CanResume || !resumable.CanDiscard || resumable.CanDismiss || resumable.RestartReusableBytes != 12_345 {
+	if !resumable.Retained || resumable.Continuation != ReceiveContinuationReopenNeeded || resumable.CanResume || !resumable.CanDiscard || resumable.CanDismiss || resumable.RestartReusableBytes != 12_345 {
 		t.Fatalf("unexpected resumable retained view before link open: %+v", resumable)
 	}
 	stopped := byID[retainedViewID(stoppedOpID)]
-	if !stopped.Retained || stopped.LinkStatus != ReceiveLinkShareStopped || stopped.CanResume || !stopped.CanDiscard || stopped.CanDismiss {
+	if !stopped.Retained || stopped.Continuation != ReceiveContinuationShareStopped || stopped.CanResume || !stopped.CanDiscard || stopped.CanDismiss || stopped.RestartReusableBytes != 0 {
 		t.Fatalf("unexpected share-stopped retained view: %+v", stopped)
 	}
 	external := byID[retainedViewID(externalOpID)]
@@ -772,7 +772,7 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 	}
 	matchedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == retainedViewID(retainedOpID) && r.CanResume && r.LinkStatus == ReceiveLinkReady {
+			if r.OperationID == retainedViewID(retainedOpID) && r.CanResume && r.Continuation == ReceiveContinuationReady {
 				return true
 			}
 		}

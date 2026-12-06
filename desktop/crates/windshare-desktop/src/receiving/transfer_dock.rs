@@ -7,7 +7,7 @@ use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
     model::{Action, Page},
-    transfers::transfer_status_presentation,
+    transfers::{discard_action_tooltip, transfer_status_presentation},
 };
 use gpui::{Div, FontWeight, div, prelude::*, px};
 use std::time::Instant;
@@ -192,7 +192,7 @@ fn compact_transfer_subtitle(
     if !facts.is_empty() {
         parts.push(facts);
     }
-    if let Some((badge_text, _)) = status.link_badge {
+    if let Some((badge_text, _)) = status.continuation_badge {
         parts.push(locale.text(badge_text).to_owned());
     }
     (parts.join(" · "), status_tone)
@@ -380,12 +380,8 @@ impl Desktop {
         actions = Self::append_dock_pause_and_recovery(actions, transfer, cx);
         if transfer.can_discard {
             let discard_id = op_id.clone();
-            let has_saved = transfer.has_saved_partial_data();
-            let tip = if transfer.attention == "cleanup_pending" {
-                Text::RetryCleanup
-            } else {
-                Text::DiscardPartial
-            };
+            let confirm = transfer.has_reusable_progress();
+            let tip = discard_action_tooltip(transfer);
             actions = actions.child(
                 Button::new("dock-discard", "")
                     .icon(Icon::Trash)
@@ -393,7 +389,7 @@ impl Desktop {
                     .compact()
                     .tooltip(locale.text(tip))
                     .on_press(cx.listener(move |this, (), window, cx| {
-                        this.confirm_discard_native_receive(&discard_id, has_saved, window, cx);
+                        this.confirm_discard_native_receive(&discard_id, confirm, window, cx);
                     })),
             );
         }

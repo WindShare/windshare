@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use windshare_host::{
-    Model, ReceiveLinkStatus, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer,
+    Model, ReceiveContinuation, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer,
     ReceiveTransferState,
 };
 
@@ -26,7 +26,7 @@ pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransf
             reveal_target: transfer.reveal_target().to_owned(),
         });
     }
-    if transfer.link_status == ReceiveLinkStatus::SourceChanged
+    if transfer.continuation == ReceiveContinuation::SourceChanged
         && transfer.state != ReceiveTransferState::Cancelled
     {
         // Preserve direct access to already-published files in a partially completed
@@ -175,7 +175,7 @@ pub fn find_inline_single_file_transfer<'a>(
             model.receives.iter().find(|transfer| {
                 transfer.retained
                     && transfer.share_instance == session.share_instance
-                    && transfer.link_status == ReceiveLinkStatus::SourceChanged
+                    && transfer.continuation == ReceiveContinuation::SourceChanged
                     && !matches!(
                         transfer.state,
                         ReceiveTransferState::Completed | ReceiveTransferState::Cancelled

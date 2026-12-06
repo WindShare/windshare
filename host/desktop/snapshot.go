@@ -60,7 +60,7 @@ func (a *Application) snapshotLocked() Snapshot {
 		prevReceives[a.snapshotValue.Receives[i].OperationID] = &a.snapshotValue.Receives[i]
 	}
 	for _, view := range next.Receives {
-		if before, ok := prevReceives[view.OperationID]; !ok || before.State != view.State || before.LinkStatus != view.LinkStatus || before.ContentPath != view.ContentPath || !reflect.DeepEqual(before.Error, view.Error) {
+		if before, ok := prevReceives[view.OperationID]; !ok || before.State != view.State || before.Continuation != view.Continuation || before.ContentPath != view.ContentPath || !reflect.DeepEqual(before.Error, view.Error) {
 			a.logReceiveState(view)
 		}
 	}
@@ -373,11 +373,15 @@ func receiveViewOrderTier(view ReceiveView) int {
 }
 
 func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
-	linkStatus := tr.linkStatus.normalized()
+	continuation := tr.continuation.normalized()
+	reusableBytes := tr.restartReusableBytes
+	if continuation.cannotContinueOnLink() {
+		reusableBytes = 0
+	}
 	view := ReceiveView{
 		OperationID:          tr.id,
 		SessionID:            tr.sessionID,
-		LinkStatus:           linkStatus,
+		Continuation:         continuation,
 		Name:                 tr.displayName,
 		Kind:                 tr.displayKind,
 		Destination:          tr.destination,
@@ -390,7 +394,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		PublishedFiles:       tr.publishedFiles,
 		PublishedBytes:       tr.publishedBytes,
 		CompletedBytes:       tr.completedBytes,
-		RestartReusableBytes: tr.restartReusableBytes,
+		RestartReusableBytes: reusableBytes,
 		BytesPerSecond:       tr.bytesPerSecond,
 		DiscoveryComplete:    tr.discoveryComplete,
 		CountersExact:        tr.countersExact,
@@ -422,8 +426,8 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	default:
 		// Paused (including non-retryable OutcomePaused), partial, failed, and
 		// cancelled transfers share the same retryability and retention rules.
-		view.CanResume = tr.canRetry && !linkStatus.exhausted() && !tr.discarding
-		view.CanRedownload = !linkStatus.exhausted() && !tr.discarding
+		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !tr.discarding
+		view.CanRedownload = !continuation.cannotContinueOnLink() && !tr.discarding
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
 		view.CanDismiss = !tr.discarding && !tr.hasRetainedCheckpoint
 	}

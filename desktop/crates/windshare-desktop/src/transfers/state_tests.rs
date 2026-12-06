@@ -1,13 +1,13 @@
 use super::{
-    ActiveReceiveSummary, TransferCounts, TransferFilter, TransferSection, partition_receives,
-    summarize_active_receives, transfer_status_presentation,
+    ActiveReceiveSummary, TransferCounts, TransferFilter, TransferSection, discard_action_tooltip,
+    partition_receives, summarize_active_receives, transfer_status_presentation,
 };
 use crate::{
     desktop::Desktop,
     localization::{Language, Text},
 };
 use windshare_host::{
-    Failure, ReceiveContentPath, ReceiveLinkStatus, ReceiveTransfer, ReceiveTransferKind,
+    Failure, ReceiveContentPath, ReceiveContinuation, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
 };
 use windshare_ui::Tone;
@@ -19,7 +19,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         session_id: String::new(),
         share_instance: String::new(),
         retained: false,
-        link_status: ReceiveLinkStatus::Ready,
+        continuation: ReceiveContinuation::Ready,
         external_running: false,
         attention: String::new(),
         name: format!("{op_id}.bin"),
@@ -136,15 +136,15 @@ fn status_presentation_eliminates_duplicate_attention_labels() {
     assert!(matches!(p_active.caption, Some(Text::Transferring)));
     assert_eq!(p_active.route, Some(ReceiveContentPath::Direct));
     assert!(p_active.status_badge.is_none());
-    assert!(p_active.link_badge.is_none());
+    assert!(p_active.continuation_badge.is_none());
 
     let mut drift_stopped = sample_transfer("dl-drift", ReceiveTransferState::Partial);
     drift_stopped.has_source_drift = true;
-    drift_stopped.link_status = ReceiveLinkStatus::SourceChanged;
+    drift_stopped.continuation = ReceiveContinuation::SourceChanged;
     let p_drift = transfer_status_presentation(&drift_stopped);
     assert!(matches!(p_drift.caption, Some(Text::PartialTransfer)));
     assert!(matches!(
-        p_drift.link_badge,
+        p_drift.continuation_badge,
         Some((Text::NewLinkNeeded, Tone::Peach))
     ));
 
@@ -156,14 +156,44 @@ fn status_presentation_eliminates_duplicate_attention_labels() {
         p_drift_cleanup.status_badge,
         Some((Text::NeedsCleanup, Tone::Peach))
     ));
-    assert!(p_drift_cleanup.link_badge.is_none());
+    assert!(p_drift_cleanup.continuation_badge.is_none());
 
     // When the share itself ended, surface ShareEnded instead of NewLinkNeeded.
-    drift_stopped.link_status = ReceiveLinkStatus::ShareStopped;
+    drift_stopped.continuation = ReceiveContinuation::ShareStopped;
     let p_ended = transfer_status_presentation(&drift_stopped);
     assert!(matches!(
-        p_ended.link_badge,
+        p_ended.continuation_badge,
         Some((Text::ShareEnded, Tone::Neutral))
+    ));
+}
+
+#[test]
+fn discard_action_tooltip_distinguishes_cleanup_terminal_and_resumable() {
+    let paused = sample_transfer("dl-paused", ReceiveTransferState::Paused);
+    assert!(matches!(
+        discard_action_tooltip(&paused),
+        Text::DiscardPartial
+    ));
+
+    let mut source_changed = sample_transfer("dl-drift", ReceiveTransferState::Partial);
+    source_changed.continuation = ReceiveContinuation::SourceChanged;
+    assert!(matches!(
+        discard_action_tooltip(&source_changed),
+        Text::Dismiss
+    ));
+
+    let mut share_stopped = sample_transfer("dl-stopped", ReceiveTransferState::Failed);
+    share_stopped.continuation = ReceiveContinuation::ShareStopped;
+    assert!(matches!(
+        discard_action_tooltip(&share_stopped),
+        Text::Dismiss
+    ));
+
+    // Pending cleanup always takes precedence over terminal continuation labels.
+    share_stopped.attention = "cleanup_pending".into();
+    assert!(matches!(
+        discard_action_tooltip(&share_stopped),
+        Text::RetryCleanup
     ));
 }
 
@@ -171,7 +201,7 @@ fn status_presentation_eliminates_duplicate_attention_labels() {
 fn primary_notice_prefers_explicit_action_error_over_source_changed_fallback() {
     let mut drift = sample_transfer("dl-drift", ReceiveTransferState::Partial);
     drift.has_source_drift = true;
-    drift.link_status = ReceiveLinkStatus::SourceChanged;
+    drift.continuation = ReceiveContinuation::SourceChanged;
     assert_eq!(
         Desktop::transfer_primary_notice(&drift, Language::English),
         Some((

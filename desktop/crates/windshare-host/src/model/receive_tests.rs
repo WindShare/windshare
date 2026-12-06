@@ -1,5 +1,5 @@
 use super::{
-    ReceiveLinkStatus, ReceiveRecoveryIntent, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveContinuation, ReceiveRecoveryIntent, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
 };
 use crate::Failure;
@@ -11,7 +11,7 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         session_id: "sess-1".into(),
         share_instance: "inst-1".into(),
         retained: false,
-        link_status: ReceiveLinkStatus::Ready,
+        continuation: ReceiveContinuation::Ready,
         external_running: false,
         attention: String::new(),
         name: "archive.tar".into(),
@@ -86,4 +86,48 @@ fn fault_paused_transfer_needs_attention_while_user_pause_does_not() {
     let completed = sample_transfer(ReceiveTransferState::Completed, None);
     assert!(!completed.is_fault_paused());
     assert!(!completed.needs_attention());
+}
+
+#[test]
+fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones() {
+    // Resumable directory pause with published files still needs confirmation even
+    // when staged bytes are zero, because discarding erases the delivery manifest.
+    let mut paused_dir = sample_transfer(ReceiveTransferState::Paused, None);
+    paused_dir.kind = ReceiveTransferKind::Directory;
+    paused_dir.published_files = 50;
+    paused_dir.published_bytes = 50_000;
+    paused_dir.completed_bytes = 50_000;
+    paused_dir.restart_reusable_bytes = 0;
+    paused_dir.can_discard = true;
+    assert!(paused_dir.has_reusable_progress());
+
+    // Cross-restart retained transfer waiting to reopen the original link is still resumable.
+    let mut reopen_needed = paused_dir.clone();
+    reopen_needed.retained = true;
+    reopen_needed.continuation = ReceiveContinuation::ReopenNeeded;
+    assert!(reopen_needed.has_reusable_progress());
+
+    // Non-exhausted needs_attention transfer keeps confirmation so users can inspect before discarding.
+    let mut attention = paused_dir.clone();
+    attention.state = ReceiveTransferState::Failed;
+    attention.attention = "destination-ownership-unknown".into();
+    assert!(attention.has_reusable_progress());
+
+    // SourceChanged with published files cannot be resumed on this link; discard never
+    // removes published files, so cleanup must not warn about losing reusable progress.
+    let mut source_changed = paused_dir.clone();
+    source_changed.state = ReceiveTransferState::Partial;
+    source_changed.has_source_drift = true;
+    source_changed.continuation = ReceiveContinuation::SourceChanged;
+    source_changed.can_resume = false;
+    source_changed.can_redownload = false;
+    assert!(!source_changed.has_reusable_progress());
+
+    // ShareStopped holds no reusable progress even when historical bytes were recorded.
+    let mut share_stopped = paused_dir;
+    share_stopped.state = ReceiveTransferState::Failed;
+    share_stopped.continuation = ReceiveContinuation::ShareStopped;
+    share_stopped.can_resume = false;
+    share_stopped.can_redownload = false;
+    assert!(!share_stopped.has_reusable_progress());
 }

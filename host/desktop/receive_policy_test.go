@@ -317,8 +317,8 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 	shareInstance[0] = 0xa2
 
 	var (
-		logMu       sync.Mutex
-		loggedLinks []ReceiveLinkStatus
+		logMu               sync.Mutex
+		loggedContinuations []ReceiveContinuation
 	)
 	task := newFakeReceiveTask(engine.TaskID("rx-drift"), filepath.Join(destRoot, "photos"))
 	app := newApplication("sess", dependencies{
@@ -333,9 +333,9 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 			if !ok {
 				return
 			}
-			if status, ok := fields["link_status"].(ReceiveLinkStatus); ok {
+			if status, ok := fields["continuation"].(ReceiveContinuation); ok {
 				logMu.Lock()
-				loggedLinks = append(loggedLinks, status)
+				loggedContinuations = append(loggedContinuations, status)
 				logMu.Unlock()
 			}
 		},
@@ -379,7 +379,8 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPartial
 	})
 	rx := snap.Receives[0]
-	if !rx.HasSourceDrift || rx.LinkStatus != ReceiveLinkSourceChanged || rx.Error != nil ||
+	if !rx.HasSourceDrift || rx.Continuation != ReceiveContinuationSourceChanged ||
+		rx.RestartReusableBytes != 0 || rx.Error != nil ||
 		rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss {
 		t.Fatalf("pure source drift view = %+v", rx)
 	}
@@ -406,23 +407,23 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 		t.Fatalf("deduplicate error = %#v, want requestError{code: receive_needs_new_link}", dedupErr)
 	}
 
-	// Stopping the share afterwards must transition LinkStatus to ShareStopped without
+	// Stopping the share afterwards must transition Continuation to ShareStopped without
 	// leaving a stale error field, matching cross-restart retained projection.
 	app.mu.Lock()
 	app.markShareInstanceStoppedLocked(shareInstance)
 	stoppedSnap := app.snapshotLocked()
 	app.mu.Unlock()
 	stopped := stoppedSnap.Receives[0]
-	if stopped.State != ReceiveTransferPartial || stopped.LinkStatus != ReceiveLinkShareStopped ||
-		!stopped.HasSourceDrift || stopped.Error != nil ||
+	if stopped.State != ReceiveTransferPartial || stopped.Continuation != ReceiveContinuationShareStopped ||
+		!stopped.HasSourceDrift || stopped.Error != nil || stopped.RestartReusableBytes != 0 ||
 		stopped.CanResume || stopped.CanRedownload || !stopped.CanDiscard {
 		t.Fatalf("drift then share-stopped view = %+v", stopped)
 	}
 	logMu.Lock()
-	sawStoppedLog := len(loggedLinks) > 0 && loggedLinks[len(loggedLinks)-1] == ReceiveLinkShareStopped
+	sawStoppedLog := len(loggedContinuations) > 0 && loggedContinuations[len(loggedContinuations)-1] == ReceiveContinuationShareStopped
 	logMu.Unlock()
 	if !sawStoppedLog {
-		t.Fatalf("expected host.receive_state log for LinkStatus -> share_stopped, got %v", loggedLinks)
+		t.Fatalf("expected host.receive_state log for Continuation -> share_stopped, got %v", loggedContinuations)
 	}
 }
 
@@ -466,7 +467,7 @@ func TestSourceChangedPreparationFailureAndShareStopPreservesLocalErrors(t *test
 	}
 
 	// Preparation hitting persisted ErrSourceChanged settles as Failed (no transfer
-	// progress or checkpoint owned) with LinkStatus=SourceChanged and Error=nil.
+	// progress or checkpoint owned) with Continuation=SourceChanged and Error=nil.
 	tasks["dl-prep-drift"].finish(engine.TaskResult[engine.ReceiveResult]{
 		Outcome: engine.OutcomeFailed,
 		Err:     output.ErrSourceChanged,
@@ -512,8 +513,8 @@ func TestSourceChangedPreparationFailureAndShareStopPreservesLocalErrors(t *test
 		return ReceiveView{}
 	}
 	prepDrift := find(snap, "dl-prep-drift")
-	if prepDrift.State != ReceiveTransferFailed || prepDrift.LinkStatus != ReceiveLinkSourceChanged ||
-		!prepDrift.HasSourceDrift || prepDrift.Error != nil ||
+	if prepDrift.State != ReceiveTransferFailed || prepDrift.Continuation != ReceiveContinuationSourceChanged ||
+		!prepDrift.HasSourceDrift || prepDrift.Error != nil || prepDrift.RestartReusableBytes != 0 ||
 		prepDrift.CanResume || prepDrift.CanRedownload || prepDrift.CanDiscard || !prepDrift.CanDismiss {
 		t.Fatalf("preparation source-changed view = %+v", prepDrift)
 	}
@@ -524,13 +525,13 @@ func TestSourceChangedPreparationFailureAndShareStopPreservesLocalErrors(t *test
 	stoppedSnap := app.snapshotLocked()
 	app.mu.Unlock()
 	localErr := find(stoppedSnap, "dl-local-err")
-	if localErr.LinkStatus != ReceiveLinkShareStopped || localErr.CanResume || localErr.CanRedownload ||
+	if localErr.Continuation != ReceiveContinuationShareStopped || localErr.CanResume || localErr.CanRedownload ||
 		localErr.Error == nil || localErr.Error.Message != "disk full" {
 		t.Fatalf("local error after share stop = %+v", localErr)
 	}
 }
 
-func TestRetainedSourceChangedPreservesLinkStatusAndBlocksResumeAcrossRestart(t *testing.T) {
+func TestRetainedSourceChangedPreservesContinuationAndBlocksResumeAcrossRestart(t *testing.T) {
 	fullURL, _, _ := testReceiveLinks(t)
 	var rootID catalog.DirectoryID
 	rootID[0] = 0xb1
@@ -572,6 +573,8 @@ func TestRetainedSourceChangedPreservesLinkStatusAndBlocksResumeAcrossRestart(t 
 						EntryKind:       recovery.OperationKindDirectory,
 						Selection:       &selection,
 						PublishedFiles:  3,
+						PublishedBytes:  4_096,
+						StagedBytes:     1_024,
 					},
 				}},
 			}, nil
@@ -586,8 +589,9 @@ func TestRetainedSourceChangedPreservesLinkStatusAndBlocksResumeAcrossRestart(t 
 		return len(s.Receives) == 1 && s.Receives[0].Retained
 	})
 	ret := snap.Receives[0]
-	if ret.State != ReceiveTransferPartial || ret.LinkStatus != ReceiveLinkSourceChanged ||
-		!ret.HasSourceDrift || ret.CanResume || ret.CanRedownload || !ret.CanDiscard {
+	if ret.State != ReceiveTransferPartial || ret.Continuation != ReceiveContinuationSourceChanged ||
+		!ret.HasSourceDrift || ret.CanResume || ret.CanRedownload || !ret.CanDiscard ||
+		ret.CompletedBytes != 5_120 || ret.RestartReusableBytes != 0 {
 		t.Fatalf("retained source-changed view = %+v", ret)
 	}
 

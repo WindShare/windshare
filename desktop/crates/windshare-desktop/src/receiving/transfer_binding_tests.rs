@@ -3,7 +3,7 @@ use super::{
     host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
 };
 use windshare_host::{
-    Failure, Model, ReceiveEntry, ReceiveEntryKind, ReceiveLinkStatus, ReceiveSession,
+    Failure, Model, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind, ReceiveSession,
     ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
 };
 
@@ -49,7 +49,7 @@ fn transfer(
         session_id: "rs:1".into(),
         share_instance: share.into(),
         retained: false,
-        link_status: ReceiveLinkStatus::Ready,
+        continuation: ReceiveContinuation::Ready,
         external_running: false,
         attention: String::new(),
         name: "video.mp4".into(),
@@ -137,13 +137,13 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
         "d.bin",
         ReceiveTransferState::Paused,
     );
-    stopped.link_status = ReceiveLinkStatus::ShareStopped;
+    stopped.continuation = ReceiveContinuation::ShareStopped;
     assert_eq!(transfer_to_entry_badge(&stopped), None);
 
     let mut drift_exhausted =
         transfer("dl-drift", "inst-a", "e.bin", ReceiveTransferState::Partial);
     drift_exhausted.has_source_drift = true;
-    drift_exhausted.link_status = ReceiveLinkStatus::SourceChanged;
+    drift_exhausted.continuation = ReceiveContinuation::SourceChanged;
     drift_exhausted.can_redownload = true;
     assert_eq!(
         transfer_to_entry_badge(&drift_exhausted),
@@ -162,7 +162,7 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
     drift_partial_dir.destination = "/tmp/photos".into();
     drift_partial_dir.published_files = 3;
     drift_partial_dir.has_source_drift = true;
-    drift_partial_dir.link_status = ReceiveLinkStatus::SourceChanged;
+    drift_partial_dir.continuation = ReceiveContinuation::SourceChanged;
     assert_eq!(
         transfer_to_entry_badge(&drift_partial_dir),
         Some(EntryTransferBadge::NeedsNewLink {
@@ -326,7 +326,7 @@ fn reconcile_inline_single_file_op_latches_reopen_dedup_and_completion() {
 
     // 4. Stopped paused transfer stays attached inline instead of disappearing when recovery flags clear.
     let mut stopped_paused = transfer("dl-p", "inst-a", "video.mp4", ReceiveTransferState::Paused);
-    stopped_paused.link_status = ReceiveLinkStatus::ShareStopped;
+    stopped_paused.continuation = ReceiveContinuation::ShareStopped;
     let stopped_session = single_file_session("inst-a", ReceiveSessionState::Stopped);
     let stopped_model = Model {
         receive_session: Some(stopped_session.clone()),
@@ -384,7 +384,7 @@ fn find_inline_single_file_transfer_surfaces_retained_source_changed_only() {
     );
     retained_drift.retained = true;
     retained_drift.has_source_drift = true;
-    retained_drift.link_status = ReceiveLinkStatus::SourceChanged;
+    retained_drift.continuation = ReceiveContinuation::SourceChanged;
     retained_drift.can_discard = true;
 
     let mut other_share_drift = retained_drift.clone();

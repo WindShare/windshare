@@ -332,7 +332,7 @@ impl Desktop {
             model
                 .receives
                 .iter()
-                .filter(|transfer| transfer.link_status.needs_reopen() && !transfer.is_active())
+                .filter(|transfer| transfer.continuation.needs_reopen() && !transfer.is_active())
                 .count()
         };
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice;

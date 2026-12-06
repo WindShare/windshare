@@ -10,6 +10,7 @@ use crate::{
     localization::{Language, Text, language},
     model::{Action, Page},
     motion::reveal,
+    transfers::discard_action_tooltip,
 };
 use gpui::{Div, FocusHandle, prelude::*, px};
 use std::{fmt::Write as _, time::Instant};
@@ -538,7 +539,10 @@ impl Desktop {
                     );
             }
         }
-        if transfer.link_status.is_exhausted() {
+        // In single-file mode the sole file is the entire share, so once this
+        // transfer can no longer continue on the link, opening another link is
+        // the only recovery path (unlike multi-file Explorer where sibling items remain usable).
+        if transfer.continuation.cannot_continue_on_link() {
             actions = actions.child(
                 Button::new(
                     "inline-open-another-link",
@@ -552,18 +556,14 @@ impl Desktop {
             );
         }
         if transfer.can_discard {
-            let has_saved = transfer.has_saved_partial_data();
-            let tip = if transfer.attention == "cleanup_pending" {
-                Text::RetryCleanup
-            } else {
-                Text::DiscardPartial
-            };
+            let confirm = transfer.has_reusable_progress();
+            let tip = discard_action_tooltip(transfer);
             actions = actions.child(
                 Button::new("inline-discard", locale.text(tip))
                     .icon(Icon::Trash)
                     .style(ButtonStyle::Ghost)
                     .on_press(cx.listener(move |this, (), window, cx| {
-                        this.confirm_discard_native_receive(&op_id, has_saved, window, cx);
+                        this.confirm_discard_native_receive(&op_id, confirm, window, cx);
                     })),
             );
         } else if transfer.can_dismiss {

@@ -229,22 +229,27 @@ pub struct ReceiveItemFailure {
     pub kind: String,
 }
 
+/// Models whether this specific transfer can continue or restart using its share link.
+///
+/// `ShareStopped` is share-wide, `ReopenNeeded` is process-session attachment,
+/// and `SourceChanged` is scoped strictly to this transfer's remaining items
+/// (sibling items on the same link remain usable).
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum ReceiveLinkStatus {
-    /// Share link is currently usable in this host (or not required).
+pub enum ReceiveContinuation {
+    /// This transfer can continue or restart using its share link right now.
     #[default]
     Ready,
     /// Retained cross-restart transfer waiting for the user to reopen the original share link.
     ReopenNeeded,
-    /// The share ended; this link cannot continue or redownload the transfer.
+    /// The share ended; this link cannot continue or redownload any transfer.
     ShareStopped,
-    /// Remaining unfinished items changed on the sender; a new share link is required.
+    /// Every remaining unfinished item in this transfer changed on the sender; a new share link is required.
     SourceChanged,
 }
 
-impl ReceiveLinkStatus {
-    pub const fn is_exhausted(self) -> bool {
+impl ReceiveContinuation {
+    pub const fn cannot_continue_on_link(self) -> bool {
         matches!(self, Self::ShareStopped | Self::SourceChanged)
     }
 
@@ -266,7 +271,7 @@ pub struct ReceiveTransfer {
     #[serde(default)]
     pub retained: bool,
     #[serde(default)]
-    pub link_status: ReceiveLinkStatus,
+    pub continuation: ReceiveContinuation,
     #[serde(default)]
     pub external_running: bool,
     #[serde(default)]
@@ -357,8 +362,15 @@ impl ReceiveTransfer {
             || (!self.is_active() && !self.external_running && self.published_files > 0)
     }
 
-    pub const fn has_saved_partial_data(&self) -> bool {
+    /// True when discarding this transfer would delete progress that could still be resumed.
+    ///
+    /// Covers both staged `.part` bytes and a resumable delivery manifest.
+    /// Transfers that can no longer continue on this link (`ShareStopped`,
+    /// `SourceChanged`) hold no reusable progress, and discard never removes
+    /// already-published files.
+    pub const fn has_reusable_progress(&self) -> bool {
         self.can_discard
+            && !self.continuation.cannot_continue_on_link()
             && (self.restart_reusable_bytes > 0
                 || self.completed_bytes > 0
                 || self.published_files > 0)
@@ -385,7 +397,7 @@ impl ReceiveTransfer {
             || self.source_omitted_entries > 0
             || self.destination_adjusted
             || self.has_source_drift
-            || matches!(self.link_status, ReceiveLinkStatus::SourceChanged)
+            || matches!(self.continuation, ReceiveContinuation::SourceChanged)
             || self.error.is_some()
             || !self.attention.is_empty()
     }
@@ -417,7 +429,7 @@ impl ReceiveTransfer {
         if self.is_active()
             || self.external_running
             || self.state == ReceiveTransferState::Completed
-            || self.link_status.is_exhausted()
+            || self.continuation.cannot_continue_on_link()
         {
             return ReceiveRecoveryIntent::None;
         }
@@ -437,7 +449,7 @@ impl ReceiveTransfer {
                 ReceiveRecoveryIntent::Retry
             };
         }
-        if self.link_status.needs_reopen() {
+        if self.continuation.needs_reopen() {
             return ReceiveRecoveryIntent::OpenLink;
         }
         if self.can_redownload {

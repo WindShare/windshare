@@ -1,3 +1,4 @@
+use super::state::discard_action_tooltip;
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
@@ -185,12 +186,8 @@ impl Desktop {
 
         if transfer.can_discard {
             let discard_id = op_id.clone();
-            let has_saved = transfer.has_saved_partial_data();
-            let tip = if transfer.attention == "cleanup_pending" {
-                Text::RetryCleanup
-            } else {
-                Text::DiscardPartial
-            };
+            let confirm = transfer.has_reusable_progress();
+            let tip = discard_action_tooltip(transfer);
             actions = actions.child(
                 Button::new(("rx-discard", index), "")
                     .icon(Icon::Trash)
@@ -198,7 +195,7 @@ impl Desktop {
                     .compact()
                     .tooltip(locale.text(tip))
                     .on_press(cx.listener(move |this, (), window, cx| {
-                        this.confirm_discard_native_receive(&discard_id, has_saved, window, cx);
+                        this.confirm_discard_native_receive(&discard_id, confirm, window, cx);
                     })),
             );
         }

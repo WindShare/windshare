@@ -1,7 +1,7 @@
 use super::{ETA_MIN_DOWNLOAD_DURATION, TransferPresentationState};
 use std::time::{Duration, Instant};
 use windshare_host::{
-    ReceiveLinkStatus, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    ReceiveContinuation, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
 };
 use windshare_ui::ProgressMotion;
 
@@ -12,7 +12,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         session_id: "sess-1".into(),
         share_instance: "inst-a".into(),
         retained: false,
-        link_status: ReceiveLinkStatus::Ready,
+        continuation: ReceiveContinuation::Ready,
         external_running: false,
         attention: String::new(),
         name: "project".into(),

@@ -279,8 +279,9 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 		if tr.running() {
 			continue
 		}
-		tr.linkStatus = ReceiveLinkShareStopped
+		tr.continuation = ReceiveContinuationShareStopped
 		tr.canRetry = false
+		tr.restartReusableBytes = 0
 	}
 }
 
@@ -453,43 +454,43 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 	}
 
 	shareStopped := a.isShareInstanceStoppedLocked(ret.shareInstance)
-	view.LinkStatus = ReceiveLinkReady
+	view.Continuation = ReceiveContinuationReady
 	switch {
 	case ret.running:
 		view.State = ReceiveTransferDownloading
 		view.ExternalRunning = true
 	case ret.state == recovery.OperationShareStopped:
 		view.State = ReceiveTransferFailed
-		view.LinkStatus = ReceiveLinkShareStopped
+		view.Continuation = ReceiveContinuationShareStopped
 		view.CanDiscard = !ret.discarding
 	case ret.state == recovery.OperationSourceChanged:
 		view.State = ReceiveTransferPartial
 		view.HasSourceDrift = true
 		if shareStopped {
-			view.LinkStatus = ReceiveLinkShareStopped
+			view.Continuation = ReceiveContinuationShareStopped
 		} else {
-			view.LinkStatus = ReceiveLinkSourceChanged
+			view.Continuation = ReceiveContinuationSourceChanged
 		}
 		view.CanDiscard = !ret.discarding
 	case ret.state == recovery.OperationCleanupPending:
 		view.State = ReceiveTransferFailed
 		view.Attention = "cleanup_pending"
 		if shareStopped {
-			view.LinkStatus = ReceiveLinkShareStopped
+			view.Continuation = ReceiveContinuationShareStopped
 		}
 		view.CanDiscard = !ret.discarding
 	case ret.state == recovery.OperationNeedsAttention:
 		view.State = ReceiveTransferFailed
 		view.Attention = string(ret.attention)
 		if shareStopped {
-			view.LinkStatus = ReceiveLinkShareStopped
+			view.Continuation = ReceiveContinuationShareStopped
 		}
 		view.CanDiscard = !ret.discarding
 	default:
 		view.State = ReceiveTransferPaused
 		view.CanDiscard = !ret.discarding
 		if shareStopped {
-			view.LinkStatus = ReceiveLinkShareStopped
+			view.Continuation = ReceiveContinuationShareStopped
 			break
 		}
 		if ret.selection != nil && ret.selection.HasSelection() && !ret.shareInstance.IsZero() {
@@ -497,9 +498,14 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 				view.SessionID = matching.id
 				view.CanResume = !ret.discarding
 			} else {
-				view.LinkStatus = ReceiveLinkReopenNeeded
+				view.Continuation = ReceiveContinuationReopenNeeded
 			}
 		}
+	}
+	// Terminal share-stopped and source-changed operations cannot be resumed,
+	// so no retained bytes remain restart-reusable even if CompletedBytes > 0.
+	if view.Continuation.cannotContinueOnLink() {
+		view.RestartReusableBytes = 0
 	}
 	return view
 }
@@ -560,14 +566,14 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 			return true, nil
 		case existing.discarding:
 			return true, errors.New("receive transfer is busy")
-		case existing.linkStatus == ReceiveLinkShareStopped || a.isShareInstanceStoppedLocked(shareInstance):
+		case existing.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(shareInstance):
 			return true, requestError{
 				code: "share_stopped",
 				err:  errors.New("share has ended"),
 			}
-		case existing.linkStatus == ReceiveLinkSourceChanged:
+		case existing.continuation == ReceiveContinuationSourceChanged:
 			return true, receiveNeedsNewLinkError()
-		case existing.canRetry && !existing.linkStatus.exhausted():
+		case existing.canRetry && !existing.continuation.cannotContinueOnLink():
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "resumed_existing", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,

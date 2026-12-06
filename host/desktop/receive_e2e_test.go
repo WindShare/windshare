@@ -632,7 +632,7 @@ func TestHostDesktopReceiveCrossRestartPartialResume(t *testing.T) {
 		t.Fatalf("app2 refresh retained: %+v", res.Error)
 	}
 	retainedSnap := waitSnapshotCondition(t, app2, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].Retained && s.Receives[0].LinkStatus == ReceiveLinkReopenNeeded
+		return len(s.Receives) == 1 && s.Receives[0].Retained && s.Receives[0].Continuation == ReceiveContinuationReopenNeeded
 	})
 	ret := retainedSnap.Receives[0]
 	if !strings.HasPrefix(ret.OperationID, retainedViewIDPrefix) || ret.CanResume || !ret.CanDiscard || ret.CanDismiss {
@@ -647,7 +647,7 @@ func TestHostDesktopReceiveCrossRestartPartialResume(t *testing.T) {
 		t.Fatalf("app2 open link: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app2, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == ret.OperationID && s.Receives[0].CanResume && s.Receives[0].LinkStatus == ReceiveLinkReady
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == ret.OperationID && s.Receives[0].CanResume && s.Receives[0].Continuation == ReceiveContinuationReady
 	})
 
 	if res := app2.execute(Request{ID: "3", Command: "receive_resume", OperationID: ret.OperationID}); res.Error != nil {

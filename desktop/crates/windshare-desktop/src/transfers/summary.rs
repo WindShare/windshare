@@ -6,7 +6,7 @@ use crate::{
 };
 use gpui::{Div, prelude::*, px};
 use std::fmt::Write as _;
-use windshare_host::{ReceiveLinkStatus, ReceiveTransfer, ReceiveTransferState};
+use windshare_host::{ReceiveContinuation, ReceiveTransfer, ReceiveTransferState};
 use windshare_ui::{Theme, Tone, column, row};
 
 const MAX_ITEM_FAILURE_HINTS: usize = 2;
@@ -31,7 +31,7 @@ impl Desktop {
                 let (label, tone) = content_path_text(path);
                 el.child(theme.badge(locale.text(label), tone))
             })
-            .when_some(status.link_badge, |el, (text, tone)| {
+            .when_some(status.continuation_badge, |el, (text, tone)| {
                 el.child(theme.badge(locale.text(text), tone))
             })
     }
@@ -190,7 +190,7 @@ impl Desktop {
                 Tone::Rose,
             ));
         }
-        if transfer.link_status == ReceiveLinkStatus::SourceChanged {
+        if transfer.continuation == ReceiveContinuation::SourceChanged {
             return Some((
                 locale.text(Text::SourceChangedNeedsNewLink).to_owned(),
                 Tone::Rose,

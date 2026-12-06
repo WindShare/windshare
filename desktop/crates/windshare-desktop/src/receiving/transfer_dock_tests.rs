@@ -4,7 +4,7 @@ use super::{
 };
 use crate::localization::{Language, Text};
 use windshare_host::{
-    Failure, Model, ReceiveLinkStatus, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
+    Failure, Model, ReceiveContinuation, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
     ReceiveTransferKind, ReceiveTransferState,
 };
 
@@ -43,7 +43,7 @@ fn transfer(
         session_id: "sess-1".into(),
         share_instance: share_instance.into(),
         retained,
-        link_status: ReceiveLinkStatus::Ready,
+        continuation: ReceiveContinuation::Ready,
         external_running: false,
         attention: String::new(),
         name: format!("{op_id}.bin"),
@@ -269,16 +269,16 @@ fn completed_scope_match_distinguishes_whole_share_subfolder_and_selection() {
 }
 
 #[test]
-fn compact_transfer_subtitle_surfaces_link_exhaustion_badges() {
+fn compact_transfer_subtitle_surfaces_continuation_badges() {
     let mut drift = transfer("drift-1", "inst-a", ReceiveTransferState::Partial, false);
-    drift.link_status = ReceiveLinkStatus::SourceChanged;
+    drift.continuation = ReceiveContinuation::SourceChanged;
     let (drift_subtitle, _) = compact_transfer_subtitle(&drift, Language::English);
     assert!(
         drift_subtitle.contains(Language::English.text(Text::NewLinkNeeded)),
         "expected NewLinkNeeded in subtitle: {drift_subtitle}"
     );
 
-    drift.link_status = ReceiveLinkStatus::ShareStopped;
+    drift.continuation = ReceiveContinuation::ShareStopped;
     let (ended_subtitle, _) = compact_transfer_subtitle(&drift, Language::English);
     assert!(
         ended_subtitle.contains(Language::English.text(Text::ShareEnded)),
