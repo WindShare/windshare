@@ -180,7 +180,7 @@ describe('JoinedBrowserShare browse session prefetch and unified cache facade', 
     }
   })
 
-  it('aborts an unrelated in-flight prefetch synchronously on leaving, session cancel, or explicitRetry', async () => {
+  it('adopts a matching in-flight prefetch on explicitRetry and aborts unrelated prefetches synchronously on leaving or session cancel', async () => {
     const fixture = createSignedCatalogFixture()
     const rootId = fixture.descriptor.syntheticRoot
     const otherId = signedCatalogIdentity(0x91)
@@ -190,11 +190,10 @@ describe('JoinedBrowserShare browse session prefetch and unified cache facade', 
     const aborted: string[] = []
     let rootPage1Attempts = 0
     const firstPage1Started = deferred<void>()
+    const releaseFirstPage1 = deferred<void>()
     const rootPage2Started = deferred<void>()
     const otherPage1Started = deferred<void>()
     const neverResolve = deferred<void>()
-    const secondPage1Started = deferred<void>()
-    const releaseSecondPage1 = deferred<void>()
 
     const catalog = new CatalogClient({
       descriptor: fixture.descriptor,
@@ -212,12 +211,8 @@ describe('JoinedBrowserShare browse session prefetch and unified cache facade', 
           }
           if (request.pageIndex === 1) {
             rootPage1Attempts += 1
-            if (rootPage1Attempts === 1) {
-              firstPage1Started.resolve()
-              await neverResolve.promise
-            }
-            secondPage1Started.resolve()
-            await releaseSecondPage1.promise
+            firstPage1Started.resolve()
+            await releaseFirstPage1.promise
           } else if (request.pageIndex === 2) {
             rootPage2Started.resolve()
             await neverResolve.promise
@@ -236,24 +231,24 @@ describe('JoinedBrowserShare browse session prefetch and unified cache facade', 
       await session.page(root, 0)
       await firstPage1Started.promise
 
-      // Explicit retry aborts the prior prefetch synchronously before starting a clean RPC.
+      // Under suite-02 single-generation immutability, explicitRetry still adopts a matching healthy prefetch.
       const retryPage1 = session.page(root, 1, { explicitRetry: true })
-      expect(aborted).toEqual(['root#1'])
-      await secondPage1Started.promise
-      releaseSecondPage1.resolve()
+      expect(aborted).toEqual([])
+      releaseFirstPage1.resolve()
       const page1 = await retryPage1
       expect(page1.pageIndex).toBe(1)
-      expect(rootPage1Attempts).toBe(2)
+      expect(rootPage1Attempts).toBe(1)
 
-      // Leaving to another directory aborts root#2 prefetch synchronously, and session.cancel aborts other#1.
+      // Leaving to another directory aborts unrelated root#2 prefetch synchronously (even on explicitRetry),
+      // and session.cancel aborts other#1.
       await rootPage2Started.promise
-      const openOther = session.page(other, 0)
-      expect(aborted).toEqual(['root#1', 'root#2'])
+      const openOther = session.page(other, 0, { explicitRetry: true })
+      expect(aborted).toEqual(['root#2'])
       await openOther
       await otherPage1Started.promise
 
       session.cancel(new DOMException('Suspended for replacement join', 'AbortError'))
-      expect(aborted).toEqual(['root#1', 'root#2', 'other#1'])
+      expect(aborted).toEqual(['root#2', 'other#1'])
     } finally {
       session.cancel()
       await joined.close()

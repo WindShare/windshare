@@ -75,6 +75,8 @@ interface DirectoryLoadCall {
   readonly controller: AbortController
   readonly promise: Promise<CommittedDirectory>
   waiters: number
+  /** Active waiters carrying `explicitRetry: true`, evaluated on budget wakeup. */
+  explicitRetryWaiters: number
 }
 
 /**
@@ -128,12 +130,14 @@ export class CatalogClient {
     }
     if (call === undefined) {
       call = this.#startDirectoryLoad(directoryId.slice(), directoryIdText, explicitRetry)
+    } else {
+      call.waiters += 1
+      if (explicitRetry) call.explicitRetryWaiters += 1
     }
-    call.waiters += 1
     try {
       return await awaitWithAbort(call.promise, options.signal)
     } finally {
-      this.#releaseDirectoryLoadWaiter(directoryIdText, call)
+      this.#releaseDirectoryLoadWaiter(directoryIdText, call, explicitRetry)
     }
   }
 
@@ -267,12 +271,13 @@ export class CatalogClient {
     const created: DirectoryLoadCall = {
       controller,
       promise: Promise.resolve() as unknown as Promise<CommittedDirectory>,
-      waiters: 0,
+      waiters: 1,
+      explicitRetryWaiters: explicitRetry ? 1 : 0,
     }
     const promise = this.#loadRemote(
       directoryId,
       directoryIdText,
-      explicitRetry,
+      created,
       controller.signal,
     ).finally(() => {
       if (this.#inflightLoads.get(directoryIdText) === created) {
@@ -287,8 +292,13 @@ export class CatalogClient {
     return call
   }
 
-  #releaseDirectoryLoadWaiter(directoryIdText: string, call: DirectoryLoadCall): void {
+  #releaseDirectoryLoadWaiter(
+    directoryIdText: string,
+    call: DirectoryLoadCall,
+    explicitRetry: boolean,
+  ): void {
     call.waiters -= 1
+    if (explicitRetry) call.explicitRetryWaiters -= 1
     if (call.waiters === 0) {
       if (this.#inflightLoads.get(directoryIdText) === call) {
         this.#inflightLoads.delete(directoryIdText)
@@ -302,7 +312,7 @@ export class CatalogClient {
   async #loadRemote(
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
-    explicitRetry: boolean,
+    call: DirectoryLoadCall,
     signal: AbortSignal,
   ): Promise<CommittedDirectory> {
     const releaseBudget = await this.#fetcher.acquirePrimaryBudget('load', signal)
@@ -311,7 +321,7 @@ export class CatalogClient {
       signal.throwIfAborted()
       const committed = this.#fetcher.state.store.loadDirectory(directoryIdText)
       if (committed !== undefined) return committed
-      this.#fetcher.state.checkCachedFailure(directoryIdText, explicitRetry)
+      this.#fetcher.state.checkCachedFailure(directoryIdText, call.explicitRetryWaiters > 0)
       const staging = this.#fetcher.state.store.begin(directoryIdText)
       try {
         try {
@@ -319,7 +329,6 @@ export class CatalogClient {
             staging,
             directoryId,
             directoryIdText,
-            explicitRetry,
             signal,
           )
         } catch (error) {
@@ -342,7 +351,6 @@ export class CatalogClient {
     staging: CatalogDirectoryStaging,
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
-    explicitRetry: boolean,
     signal: AbortSignal,
   ): Promise<CommittedDirectory> {
     const validator = new DirectoryPageChainValidator({
@@ -360,11 +368,7 @@ export class CatalogClient {
     const firstPage = await this.#fetcher.fetchHeldFirstPage(
       directoryId,
       directoryIdText,
-      {
-        signal,
-        reuseCached: !explicitRetry,
-        joinInflight: !explicitRetry,
-      },
+      signal,
     )
     acceptPage(firstPage)
     // Clear any superseded retryable failure only after an authenticated page 0
@@ -373,13 +377,11 @@ export class CatalogClient {
 
     const expectedPageCount = firstPage.pageCount
     let nextPageIndex = 1
-    if (!explicitRetry) {
-      while (nextPageIndex < expectedPageCount) {
-        const cached = this.#fetcher.state.peekUncommittedPage(directoryIdText, nextPageIndex)
-        if (cached === undefined) break
-        acceptPage(cached)
-        nextPageIndex += 1
-      }
+    while (nextPageIndex < expectedPageCount) {
+      const cached = this.#fetcher.state.peekUncommittedPage(directoryIdText, nextPageIndex)
+      if (cached === undefined) break
+      acceptPage(cached)
+      nextPageIndex += 1
     }
     if (nextPageIndex < expectedPageCount) {
       const generation = firstPage.generation.slice()
@@ -394,7 +396,7 @@ export class CatalogClient {
             directoryIdText,
             generation,
             pageIndex,
-            { signal: workerSignal, joinInflight: !explicitRetry },
+            workerSignal,
           ),
         consumePage: async (_pageIndex, opened) => {
           signal.throwIfAborted()

@@ -530,6 +530,74 @@ describe('v2 receiver capability lifecycle', () => {
     expect(cancelReasons).toHaveLength(2)
     expect(cancelReasons[1]).toEqual({ share: 'share-b', reason: cancelReason })
   })
+
+  it('skips the redundant loading flash when retryDirectory hits a page that is already cached', async () => {
+    const root = directory(1, 'root', [], ['root'])
+    const cached = new Map<string, BrowsePage>()
+    const retryableFailure = new DirectoryFailureError(Object.freeze({
+      shareInstance: identity(7),
+      directoryId: identity(1),
+      directoryIdText: 'root',
+      attemptId: identity(3),
+      attemptIdText: identityText(3),
+      code: 0x2007,
+      kind: 'retryable',
+      retryable: true,
+      retryAfterMilliseconds: 250,
+    }))
+    const readyPage: BrowsePage = Object.freeze({
+      directory: root,
+      pageIndex: 0,
+      pageCount: 1,
+      omittedCount: 0n,
+      entries: Object.freeze([fileEntry(10, 'f-0', 'file-0.txt')]),
+    })
+    let failNext = true
+    const joined = {
+      recoveryIdentity: 'share-retry-cache',
+      selection: new SelectionPolicy(true),
+      createBrowseSession: (): BrowseSession => ({
+        peekCachedPage: (dir, pageIndex) => cached.get(`${dir.idText}#${pageIndex}`),
+        page: async (dir, pageIndex) => {
+          if (failNext) throw retryableFailure
+          const hit = cached.get(`${dir.idText}#${pageIndex}`) ?? readyPage
+          cached.set(`${dir.idText}#${pageIndex}`, hit)
+          return hit
+        },
+        cancel: () => undefined,
+      }),
+    } as unknown as JoinedBrowserShare
+
+    let snapshot = directNavigationSnapshot()
+    const publishedBrowseKinds: string[] = []
+    const coordinator = new BrowserNavigationCoordinator({
+      currentJoinedShare: () => joined,
+      isDisposed: () => false,
+      snapshot: () => snapshot,
+      publish: next => {
+        snapshot = next
+        publishedBrowseKinds.push(next.browse.kind)
+      },
+      publicError: () => 'retryable failure',
+    })
+
+    // Initial uncached attempt fails and arms retryDirectory.
+    await coordinator.loadPage(root, 0, [root])
+    expect(publishedBrowseKinds).toEqual(['loading', 'failed'])
+    expect(snapshot.directoryRetryable).toBe(true)
+
+    // Simulate a background load/lookup populating the page cache before the user clicks Retry.
+    failNext = false
+    cached.set('root#0', readyPage)
+    publishedBrowseKinds.length = 0
+
+    coordinator.retryDirectory()
+    await vi.waitFor(() => expect(snapshot.browse.kind).toBe('ready'))
+
+    expect(publishedBrowseKinds).toEqual(['ready'])
+    expect(snapshot.directoryRetryable).toBe(false)
+    expect(snapshot.rows.map(row => row.name)).toEqual(['file-0.txt'])
+  })
 })
 
 async function readyController(): Promise<{

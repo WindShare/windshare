@@ -312,3 +312,215 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
     }
   })
 })
+
+describe('unified explicitRetry failure-cache gate semantics', () => {
+  it('treats explicitRetry strictly as a failure-cache gate, reusing cached pages and active flights across all read APIs', async () => {
+    const fixture = createSignedCatalogFixture()
+    const cachedDir = signedCatalogIdentity(0x98)
+    const inflightDir = signedCatalogIdentity(0x99)
+    const cachedPages = await buildPages(fixture, cachedDir, signedCatalogIdentity(0xa8), 3, 0x10)
+    const inflightPages = await buildPages(fixture, inflightDir, signedCatalogIdentity(0xa9), 2, 0x40)
+    const page0Started = deferred<void>()
+    const releasePage0 = deferred<void>()
+    const fetchedCached: number[] = []
+    const fetchedInflight: number[] = []
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === cachedDir[0]) {
+            fetchedCached.push(request.pageIndex)
+            return cachedPages[request.pageIndex]!.object
+          }
+          fetchedInflight.push(request.pageIndex)
+          if (request.pageIndex === 0) {
+            page0Started.resolve()
+            await releasePage0.promise
+          }
+          return inflightPages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      // 1. Seed browse cache pages 0 and 1, then exercise all 4 read APIs with explicitRetry: true.
+      await client.browsePage(cachedDir, 0)
+      await client.browsePage(cachedDir, 1)
+      expect(fetchedCached).toEqual([0, 1])
+
+      expect((await client.browsePage(cachedDir, 1, { explicitRetry: true })).pageIndex).toBe(1)
+      expect((await client.findEntry(cachedDir, 'item-001.bin', { explicitRetry: true }))?.page.pageIndex).toBe(1)
+
+      const scanned: number[] = []
+      await client.scanDirectory(
+        cachedDir,
+        (page) => {
+          scanned.push(page.pageIndex)
+          return page.pageIndex === 1 ? 'stop' : 'continue'
+        },
+        { explicitRetry: true },
+      )
+      expect(scanned).toEqual([0, 1])
+      expect(fetchedCached).toEqual([0, 1])
+
+      // loadDirectory with explicitRetry: true still reuses cached uncommitted pages 0 and 1, fetching only page 2.
+      const committed = await client.loadDirectory(cachedDir, { explicitRetry: true })
+      expect(committed.pageCount).toBe(3)
+      expect(fetchedCached).toEqual([0, 1, 2])
+
+      // 2. Active page-0 wire flight is shared across browsePage, scanDirectory, findEntry, and loadDirectory
+      // even when every joining caller passes explicitRetry: true.
+      const initialBrowse0 = client.browsePage(inflightDir, 0)
+      await page0Started.promise
+
+      const retryBrowse0 = client.browsePage(inflightDir, 0, { explicitRetry: true })
+      const retryFind = client.findEntry(inflightDir, 'item-000.bin', { explicitRetry: true })
+      const scannedInflight: number[] = []
+      const retryScan = client.scanDirectory(
+        inflightDir,
+        (page) => {
+          scannedInflight.push(page.pageIndex)
+          return 'stop'
+        },
+        { explicitRetry: true },
+      )
+      const retryLoad = client.loadDirectory(inflightDir, { explicitRetry: true })
+
+      releasePage0.resolve()
+      const [b0, rb0, match, , committedInflight] = await Promise.all([
+        initialBrowse0,
+        retryBrowse0,
+        retryFind,
+        retryScan,
+        retryLoad,
+      ])
+      expect(b0.pageIndex).toBe(0)
+      expect(rb0.pageIndex).toBe(0)
+      expect(match?.entry.name).toBe('item-000.bin')
+      expect(scannedInflight).toEqual([0])
+      expect(committedInflight.pageCount).toBe(2)
+      // Strictly one wire RPC for page 0 and one for page 1 across all five concurrent callers.
+      expect(fetchedInflight).toEqual([0, 1])
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('tracks explicitRetry waiters on a queued loadDirectory call across join and abort before wakeup', async () => {
+    const fixture = createSignedCatalogFixture()
+
+    async function runQueuedUpgradeCase(abortExplicitBeforeWakeup: boolean): Promise<void> {
+      const seed = abortExplicitBeforeWakeup ? 0x60 : 0x40
+      const holdA = signedCatalogIdentity(seed + 1)
+      const holdB = signedCatalogIdentity(seed + 2)
+      const holdC = signedCatalogIdentity(seed + 3)
+      const targetDir = signedCatalogIdentity(seed + 4)
+      const holdAPages = await buildPages(fixture, holdA, signedCatalogIdentity(seed + 11), 1, seed + 1)
+      const holdBPages = await buildPages(fixture, holdB, signedCatalogIdentity(seed + 12), 1, seed + 2)
+      const holdCPages = await buildPages(fixture, holdC, signedCatalogIdentity(seed + 13), 1, seed + 3)
+      const targetPages = await buildPages(fixture, targetDir, signedCatalogIdentity(seed + 14), 1, seed + 4)
+      const targetFailure = encodeRetryableFailure(
+        fixture.descriptor.shareInstance,
+        targetDir,
+        signedCatalogIdentity(seed + 20),
+        500n,
+      )
+      const holdAStarted = deferred<void>()
+      const releaseHoldA = deferred<void>()
+      const holdBStarted = deferred<void>()
+      const releaseHoldB = deferred<void>()
+      const holdCStarted = deferred<void>()
+      const releaseHoldC = deferred<void>()
+      let nowMs = 1_000
+      let failTarget = true
+
+      const client = new CatalogClient({
+        descriptor: fixture.descriptor,
+        maximumConcurrentLoads: 2,
+        store: new MemoryCatalogPageStore(),
+        now: () => nowMs,
+        operations: {
+          fetchPage: async (request) => {
+            if (request.directoryId[0] === holdA[0]) {
+              holdAStarted.resolve()
+              await releaseHoldA.promise
+              return holdAPages[0]!.object
+            }
+            if (request.directoryId[0] === holdB[0]) {
+              holdBStarted.resolve()
+              await releaseHoldB.promise
+              return holdBPages[0]!.object
+            }
+            if (request.directoryId[0] === holdC[0]) {
+              holdCStarted.resolve()
+              await releaseHoldC.promise
+              return holdCPages[0]!.object
+            }
+            return failTarget ? targetFailure : targetPages[0]!.object
+          },
+        },
+      })
+
+      try {
+        // Occupy both primary budget slots so subsequent interactive/load calls queue.
+        const loadA = client.loadDirectory(holdA)
+        const loadB = client.loadDirectory(holdB)
+        await Promise.all([holdAStarted.promise, holdBStarted.promise])
+
+        // Queue interactive seedFail (#0), interactive holdC (#1), and non-retry loadDirectory(targetDir).
+        const seedFail = client.browsePage(targetDir, 0)
+        const browseC = client.browsePage(holdC, 0)
+        const queuedNonRetry = client.loadDirectory(targetDir)
+
+        // Releasing holdA runs seedFail (persists failure) then holdC, keeping both slots full while
+        // queuedNonRetry remains parked in PrimaryAdmissionPool.
+        releaseHoldA.resolve()
+        await loadA
+        await expect(seedFail).rejects.toBeInstanceOf(DirectoryFailureError)
+        await holdCStarted.promise
+
+        // Cooldown elapses; an explicitRetry waiter joins the still-queued DirectoryLoadCall.
+        nowMs = 2_000
+        failTarget = false
+        const retryAbort = new AbortController()
+        const joinedRetry = client.loadDirectory(targetDir, {
+          explicitRetry: true,
+          signal: retryAbort.signal,
+        })
+
+        if (abortExplicitBeforeWakeup) {
+          retryAbort.abort(new DOMException('retry waiter left', 'AbortError'))
+          await expect(joinedRetry).rejects.toMatchObject({ name: 'AbortError' })
+        }
+
+        const nonRetryAssertion = abortExplicitBeforeWakeup
+          ? expect(queuedNonRetry).rejects.toBeInstanceOf(DirectoryFailureError)
+          : undefined
+
+        releaseHoldB.resolve()
+        releaseHoldC.resolve()
+        await Promise.all([loadB, browseC])
+
+        if (nonRetryAssertion !== undefined) {
+          await nonRetryAssertion
+        } else {
+          const [committedA, committedB] = await Promise.all([queuedNonRetry, joinedRetry])
+          expect(committedA.pageCount).toBe(1)
+          expect(committedB.pageCount).toBe(1)
+        }
+      } finally {
+        client.close()
+      }
+    }
+
+    try {
+      await runQueuedUpgradeCase(false)
+      await runQueuedUpgradeCase(true)
+    } finally {
+      fixture.close()
+    }
+  })
+})

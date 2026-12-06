@@ -115,20 +115,17 @@ describe('in-flight browse epoch invalidation convergence', () => {
       await session.browsePage(dirId, 0)
       await prefetchStarted.promise
 
-      // Primary browse adopts the in-flight page-1 session prefetch.
+      // Primary browse adopts the in-flight page-1 session prefetch while loadDirectory joins the same flight.
       const adoptedBrowse = session.browsePage(dirId, 1)
-
-      // Explicit-retry loadDirectory bypasses the stalled flight and commits the directory.
-      const committed = await client.loadDirectory(dirId, { explicitRetry: true })
-      expect(committed.generationText).toBe(gen1Text)
+      const loadTask = client.loadDirectory(dirId)
 
       releasePrefetchPage1.resolve()
-      const page1 = await adoptedBrowse
+      const [committed, page1] = await Promise.all([loadTask, adoptedBrowse])
 
-      // Caller receives the committed page 1 with zero extra RPCs after commit.
+      expect(committed.generationText).toBe(gen1Text)
       expect(page1.generationText).toBe(gen1Text)
       expect(page1.pageIndex).toBe(1)
-      expect(fetched).toEqual([0, 1, 0, 1, 2])
+      expect(fetched).toEqual([0, 1, 2])
     } finally {
       session.cancel()
       client.close()
@@ -139,10 +136,12 @@ describe('in-flight browse epoch invalidation convergence', () => {
   it('invokes failProtocol when loadDirectory observes a conflicting generation for an already-browsed directory', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x82)
+    const otherDir = signedCatalogIdentity(0x8e)
     const gen1 = signedCatalogIdentity(0x93)
     const gen2 = signedCatalogIdentity(0x94)
     const gen1Pages = await buildPages(fixture, dirId, gen1, 3, { entrySeedBase: 0x10 })
     const gen2Pages = await buildPages(fixture, dirId, gen2, 1, { entrySeedBase: 0x50 })
+    const otherPages = await buildPages(fixture, otherDir, signedCatalogIdentity(0x9e), 1, { entrySeedBase: 0x70 })
     const page1Started = deferred<void>()
     const releaseGen1Page1 = deferred<void>()
     const protocolFailures: unknown[] = []
@@ -151,8 +150,11 @@ describe('in-flight browse epoch invalidation convergence', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
+      // Single browse page slot lets otherDir evict dirId#0 while observedGenerations retains gen1.
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
       operations: {
         fetchPage: async (request) => {
+          if (request.directoryId[0] === otherDir[0]) return otherPages[0]!.object
           if (request.pageIndex === 1) {
             page1Started.resolve()
             await releaseGen1Page1.promise
@@ -171,8 +173,10 @@ describe('in-flight browse epoch invalidation convergence', () => {
       const inFlightPage1 = client.browsePage(dirId, 1)
       await page1Started.promise
 
+      // Evict dirId#0 so loadDirectory must fetch page 0 remotely and detect the conflicting G2.
+      await client.browsePage(otherDir, 0)
       serveGen2 = true
-      await expect(client.loadDirectory(dirId, { explicitRetry: true })).rejects.toBeInstanceOf(CatalogClientError)
+      await expect(client.loadDirectory(dirId)).rejects.toBeInstanceOf(CatalogClientError)
       expect(protocolFailures).toHaveLength(1)
 
       releaseGen1Page1.resolve()
@@ -188,7 +192,9 @@ describe('in-flight browse epoch invalidation convergence', () => {
   it('surfaces persisted DirectoryFailureError instead of leaking a stale page when invalidated mid-flight', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x83)
+    const otherDir = signedCatalogIdentity(0x8f)
     const gen1Pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x95), 3, { entrySeedBase: 0x20 })
+    const otherPages = await buildPages(fixture, otherDir, signedCatalogIdentity(0x97), 1, { entrySeedBase: 0x70 })
     const failureObject = encodeRetryableFailure(
       fixture.descriptor.shareInstance,
       dirId,
@@ -202,9 +208,11 @@ describe('in-flight browse epoch invalidation convergence', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
       now: () => 1_000,
       operations: {
         fetchPage: async (request) => {
+          if (request.directoryId[0] === otherDir[0]) return otherPages[0]!.object
           if (request.pageIndex === 0) {
             return failPage0 ? failureObject : gen1Pages[0]!.object
           }
@@ -220,8 +228,9 @@ describe('in-flight browse epoch invalidation convergence', () => {
       const inFlightPage1 = client.browsePage(dirId, 1)
       await page1Started.promise
 
+      await client.browsePage(otherDir, 0)
       failPage0 = true
-      await expect(client.loadDirectory(dirId, { explicitRetry: true })).rejects.toBeInstanceOf(DirectoryFailureError)
+      await expect(client.loadDirectory(dirId)).rejects.toBeInstanceOf(DirectoryFailureError)
 
       releasePage1.resolve()
       await expect(inFlightPage1).rejects.toBeInstanceOf(DirectoryFailureError)
@@ -309,6 +318,7 @@ describe('queued and protocol-checked browse flight invalidation', () => {
   it('still invokes failProtocol when an invalidated in-flight browse response violates protocol invariants', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x87)
+    const otherDir = signedCatalogIdentity(0x90)
     const gen1 = signedCatalogIdentity(0x9a)
     const gen1Page0 = await fixture.sealPage({
       directoryId: dirId,
@@ -319,15 +329,6 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       omittedCount: 1n,
       entries: [{ kind: 'file', id: signedCatalogIdentity(0xb1), name: 'alpha.txt' }],
     })
-    const goodGen1Page1 = await fixture.sealPage({
-      directoryId: dirId,
-      generation: gen1,
-      pageIndex: 1,
-      pageCount: 2,
-      previousCommitment: gen1Page0.commitment,
-      omittedCount: 1n,
-      entries: [{ kind: 'file', id: signedCatalogIdentity(0xb2), name: 'beta.txt' }],
-    })
     const badGen1Page1 = await fixture.sealPage({
       directoryId: dirId,
       generation: gen1,
@@ -337,26 +338,32 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       omittedCount: 2n,
       entries: [{ kind: 'file', id: signedCatalogIdentity(0xb2), name: 'beta.txt' }],
     })
+    const otherPages = await buildPages(fixture, otherDir, signedCatalogIdentity(0x9b), 1, { entrySeedBase: 0xc0 })
+    const failureObject = encodeRetryableFailure(
+      fixture.descriptor.shareInstance,
+      dirId,
+      signedCatalogIdentity(0xb9),
+      5_000n,
+    )
     const page1Started = deferred<void>()
     const releaseBadPage1 = deferred<void>()
     const protocolFailures: unknown[] = []
-    let page1Calls = 0
+    let failPage0 = false
 
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
+      now: () => 1_000,
       operations: {
         fetchPage: async (request) => {
+          if (request.directoryId[0] === otherDir[0]) return otherPages[0]!.object
           if (request.pageIndex === 1) {
-            page1Calls += 1
-            if (page1Calls === 1) {
-              page1Started.resolve()
-              await releaseBadPage1.promise
-              return badGen1Page1.object
-            }
-            return goodGen1Page1.object
+            page1Started.resolve()
+            await releaseBadPage1.promise
+            return badGen1Page1.object
           }
-          return gen1Page0.object
+          return failPage0 ? failureObject : gen1Page0.object
         },
         failProtocol: async (reason) => {
           protocolFailures.push(reason)
@@ -369,7 +376,10 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       const inFlightPage1 = client.browsePage(dirId, 1)
       await page1Started.promise
 
-      await client.loadDirectory(dirId, { explicitRetry: true })
+      // Evict dirId#0 and record a directory failure to bump dirId's epoch before badGen1Page1 arrives.
+      await client.browsePage(otherDir, 0)
+      failPage0 = true
+      await expect(client.loadDirectory(dirId)).rejects.toBeInstanceOf(DirectoryFailureError)
 
       releaseBadPage1.resolve()
       await expect(inFlightPage1).rejects.toBeInstanceOf(CatalogClientError)
@@ -391,6 +401,8 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       signedCatalogIdentity(0xa2),
       5_000n,
     )
+    const pipelineStarted = deferred<void>()
+    const releasePipeline = deferred<void>()
     const browseStarted = deferred<void>()
     const releaseBrowseFailure = deferred<void>()
     let page0Calls = 0
@@ -404,22 +416,29 @@ describe('queued and protocol-checked browse flight invalidation', () => {
         fetchPage: async (request) => {
           if (request.pageIndex === 0) {
             page0Calls += 1
-            if (page0Calls === 1) {
-              browseStarted.resolve()
-              await releaseBrowseFailure.promise
-              return failureObject
-            }
+            if (page0Calls === 1) return pages[0]!.object
+            browseStarted.resolve()
+            await releaseBrowseFailure.promise
+            return failureObject
           }
-          return pages[request.pageIndex]!.object
+          pipelineStarted.resolve()
+          await releasePipeline.promise
+          return pages[1]!.object
         },
       },
     })
 
     try {
+      // loadDirectory stages page 0 and pauses on page 1; concurrent browsePage(0) launches a fresh page-0 RPC.
+      const wideLoad = client.loadDirectory(dirId)
+      await pipelineStarted.promise
+
       const inFlightBrowse0 = client.browsePage(dirId, 0)
       await browseStarted.promise
 
-      const committed = await client.loadDirectory(dirId, { explicitRetry: true })
+      // Commit the directory before browsePage(0)'s stale DirectoryFailureError settles.
+      releasePipeline.resolve()
+      const committed = await wideLoad
       expect(committed.pageCount).toBe(2)
 
       releaseBrowseFailure.resolve()
@@ -437,6 +456,7 @@ describe('queued and protocol-checked browse flight invalidation', () => {
   it('restarts a queued browse cleanly when failure is cleared before wakeup without a committed store entry', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x89)
+    const evictDir = signedCatalogIdentity(0x80)
     const holdDir = signedCatalogIdentity(0x8a)
     const fairDir1 = signedCatalogIdentity(0x8b)
     const fairDir2 = signedCatalogIdentity(0x8c)
@@ -444,6 +464,7 @@ describe('queued and protocol-checked browse flight invalidation', () => {
     const gen1 = signedCatalogIdentity(0x9d)
     const gen1Text = encodeBase64Url(gen1)
     const pages = await buildPages(fixture, dirId, gen1, 2, { entrySeedBase: 0x10 })
+    const evictPages = await buildPages(fixture, evictDir, signedCatalogIdentity(0x90), 1, { entrySeedBase: 0x60 })
     const holdPages = await buildPages(fixture, holdDir, signedCatalogIdentity(0x9f), 1, { entrySeedBase: 0x70 })
     const fairPages1 = await buildPages(fixture, fairDir1, signedCatalogIdentity(0xa3), 1, { entrySeedBase: 0x80 })
     const fairPages2 = await buildPages(fixture, fairDir2, signedCatalogIdentity(0xa4), 1, { entrySeedBase: 0x90 })
@@ -467,9 +488,12 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       descriptor: fixture.descriptor,
       maximumConcurrentLoads: 1,
       store: new MemoryCatalogPageStore(),
+      // Single browse page slot lets evictDir evict dirId#0 while keeping dirId's parked cursor@1 intact.
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
       now: () => nowMs,
       operations: {
         fetchPage: async (request) => {
+          if (request.directoryId[0] === evictDir[0]) return evictPages[0]!.object
           if (request.directoryId[0] === holdDir[0]) {
             holdStarted.resolve()
             await releaseHold.promise
@@ -495,6 +519,7 @@ describe('queued and protocol-checked browse flight invalidation', () => {
 
     try {
       await client.browsePage(dirId, 0)
+      await client.browsePage(evictDir, 0)
 
       const holdLoad = client.loadDirectory(holdDir)
       await holdStarted.promise
@@ -505,9 +530,9 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       const fair2 = client.browsePage(fairDir2, 0)
       const fair3 = client.browsePage(fairDir3, 0)
       const queuedPage1 = client.browsePage(dirId, 1)
-      const loadFail = client.loadDirectory(dirId, { explicitRetry: true })
+      const loadFail = client.loadDirectory(dirId)
 
-      // hold -> fair1 -> loadFail (bumps epoch & persists failure) -> fair2.
+      // hold -> fair1 -> loadFail (fetches uncached page 0, bumps epoch & persists failure) -> fair2.
       releaseHold.resolve()
       await holdLoad
       await fair1

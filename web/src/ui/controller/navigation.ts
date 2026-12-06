@@ -127,7 +127,7 @@ export class BrowserNavigationCoordinator {
     this.#navigation = navigation
     this.#pendingNavigationKey = navigationKey
     this.#loadingDirectory = directory
-    const hasCachedPage = !explicitRetry && session.peekCachedPage(directory, pageIndex) !== undefined
+    const hasCachedPage = session.peekCachedPage(directory, pageIndex) !== undefined
     if (!hasCachedPage) {
       this.#options.publish({
         ...this.#options.snapshot(),

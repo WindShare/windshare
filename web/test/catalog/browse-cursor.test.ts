@@ -216,7 +216,7 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
       session.cancel(new DOMException('Superseded by explicit retry', 'AbortError'))
 
       // Immediate follow-up browse must launch a clean RPC instead of joining the aborted flight.
-      const freshPage1 = await client.browsePage(dirId, 1, { explicitRetry: true })
+      const freshPage1 = await client.browsePage(dirId, 1)
       expect(freshPage1.pageIndex).toBe(1)
       expect(page1Attempts).toBe(2)
 
@@ -720,14 +720,16 @@ describe('browse directory invalidation boundary', () => {
       await session.browsePage(dirA, 0)
       await prefetchStarted.promise
 
-      // Explicit-retry loadDirectory bypasses the stalled prefetch and commits dirA cleanly.
-      const committedA = await client.loadDirectory(dirA, { explicitRetry: true })
+      // loadDirectory joins the active page-1 prefetch and commits dirA cleanly with zero duplicate RPCs.
+      const loadA = client.loadDirectory(dirA)
+      releasePrefetch.resolve()
+      const committedA = await loadA
       expect(committedA.pageCount).toBe(3)
+      expect(page1RequestsA).toBe(1)
       expect(cachedPageIndicesViaSession(client, dirA, 3)).toEqual([0, 1, 2])
 
-      // Park dirB's page and cursor in the sole browse LRU slots, then let stale dirA prefetch settle.
+      // Park dirB's page and cursor in the sole browse LRU slots and drain any late prefetch continuations.
       await client.browsePage(dirB, 0)
-      releasePrefetch.resolve()
       for (let turn = 0; turn < 6; turn += 1) await Promise.resolve()
 
       // Committed dirA pages stay synchronously peekable without resurrecting into browse LRU or evicting dirB.
@@ -787,17 +789,20 @@ describe('browse directory invalidation boundary', () => {
       await session.browsePage(dirA, 0)
       await prefetchA1Started.promise
 
-      // Primary browse adopts the in-flight prefetch while an unrelated dirB browse is also in flight.
+      // Primary browse adopts the in-flight prefetch while loadDirectory joins the same flight
+      // and an unrelated dirB browse is also in flight.
       const primaryA1 = session.browsePage(dirA, 1)
       const primaryB0 = client.browsePage(dirB, 0)
       await browseB0Started.promise
 
-      await client.loadDirectory(dirA, { explicitRetry: true })
+      const loadA = client.loadDirectory(dirA)
 
       releasePrefetchA1.resolve()
       releaseBrowseB0.resolve()
-      const [pageA1, pageB0] = await Promise.all([primaryA1, primaryB0])
+      const [committedA, pageA1, pageB0] = await Promise.all([loadA, primaryA1, primaryB0])
 
+      expect(committedA.pageCount).toBe(3)
+      expect(page1RequestsA).toBe(1)
       expect(pageA1.pageIndex).toBe(1)
       expect(pageB0.pageIndex).toBe(0)
       expect(peekCachedPageViaSession(client, dirA, 0)?.pageIndex).toBe(0)
@@ -813,9 +818,11 @@ describe('browse directory invalidation boundary', () => {
   it('prevents a stale prefetch from bypassing a persisted DirectoryFailureError and allows subsequent explicit retries to cache', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x55)
+    const otherDir = signedCatalogIdentity(0x58)
     const gen1 = signedCatalogIdentity(0x65)
     const gen1Text = encodeBase64Url(gen1)
     const pages = await buildPages(fixture, dirId, gen1, 3, { entrySeedBase: 0x30 })
+    const otherPages = await buildPages(fixture, otherDir, signedCatalogIdentity(0x68), 1, { entrySeedBase: 0x70 })
     const failureObject = encodeRetryableFailure(
       fixture.descriptor.shareInstance,
       dirId,
@@ -830,9 +837,12 @@ describe('browse directory invalidation boundary', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
+      // Single page slot lets browsing otherDir evict dirId#0 without cancelling session's dirId#1 prefetch.
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
       now: () => nowMs,
       operations: {
         fetchPage: async (request) => {
+          if (request.directoryId[0] === otherDir[0]) return otherPages[0]!.object
           if (request.pageIndex === 0) {
             if (page0Phase === 'fail') return failureObject
             return pages[0]!.object
@@ -852,9 +862,10 @@ describe('browse directory invalidation boundary', () => {
       await session.browsePage(dirId, 0)
       await prefetchStarted.promise
 
-      // An explicit-retry loadDirectory bypasses the browse prefix and observes an authenticated failure.
+      // Evict dirId#0 so loadDirectory fetches page 0 remotely and observes an authenticated failure.
+      await client.browsePage(otherDir, 0)
       page0Phase = 'fail'
-      await expect(client.loadDirectory(dirId, { explicitRetry: true })).rejects.toBeInstanceOf(DirectoryFailureError)
+      await expect(client.loadDirectory(dirId)).rejects.toBeInstanceOf(DirectoryFailureError)
 
       releasePrefetch.resolve()
       for (let turn = 0; turn < 6; turn += 1) await Promise.resolve()
@@ -881,7 +892,6 @@ describe('browse directory invalidation boundary', () => {
     const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0x67), 3)
     const browsePage0Started = deferred<void>()
     const releaseBrowsePage0 = deferred<void>()
-    let page0Calls = 0
     const fetchedIndices: number[] = []
 
     const client = new CatalogClient({
@@ -891,11 +901,8 @@ describe('browse directory invalidation boundary', () => {
         fetchPage: async (request) => {
           fetchedIndices.push(request.pageIndex)
           if (request.pageIndex === 0) {
-            page0Calls += 1
-            if (page0Calls === 1) {
-              browsePage0Started.resolve()
-              await releaseBrowsePage0.promise
-            }
+            browsePage0Started.resolve()
+            await releaseBrowsePage0.promise
           }
           return pages[request.pageIndex]!.object
         },
@@ -906,15 +913,14 @@ describe('browse directory invalidation boundary', () => {
       const browsePage2 = client.browsePage(dirId, 2)
       await browsePage0Started.promise
 
-      // Explicit-retry loadDirectory bypasses the stalled page-0 browse and commits the directory.
-      await client.loadDirectory(dirId, { explicitRetry: true })
-      expect(fetchedIndices).toEqual([0, 0, 1, 2])
-
-      // When page 0 settles, browsePage(dirId, 2) reads committed page 2 directly without extra RPCs.
+      // loadDirectory joins the active page-0 flight and pipelines pages 1..2 to commit without duplicate RPCs.
+      const loadTask = client.loadDirectory(dirId)
       releaseBrowsePage0.resolve()
-      const page2 = await browsePage2
+
+      const [committed, page2] = await Promise.all([loadTask, browsePage2])
+      expect(committed.pageCount).toBe(3)
       expect(page2.pageIndex).toBe(2)
-      expect(fetchedIndices).toEqual([0, 0, 1, 2])
+      expect(fetchedIndices).toEqual([0, 1, 2])
       expect(cachedPageIndicesViaSession(client, dirId, 3)).toEqual([0, 1, 2])
       expect(peekCachedPageViaSession(client, dirId, 2)?.pageIndex).toBe(2)
     } finally {

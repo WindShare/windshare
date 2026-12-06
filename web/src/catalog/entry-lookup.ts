@@ -383,11 +383,7 @@ async function scanRemoteRemainder(fetcher: CatalogPageFetcher, scan: ScanState)
     const firstPage = await fetcher.fetchHeldFirstPage(
       scan.directoryId,
       scan.directoryIdText,
-      {
-        signal: scan.signal,
-        reuseCached: true,
-        joinInflight: !scan.explicitRetry,
-      },
+      scan.signal,
     )
     scan.firstPage = firstPage
     const stopped = deliverScanPage(fetcher, scan, firstPage)
@@ -460,7 +456,7 @@ async function pipelineRemainingScanPages(
           scan.directoryIdText,
           generation,
           pageIndex,
-          { signal: workerSignal, joinInflight: true },
+          workerSignal,
         ),
       consumePage: async (_pageIndex, opened) => {
         if (stopped) return

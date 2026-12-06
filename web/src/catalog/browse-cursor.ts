@@ -98,11 +98,6 @@ export class CatalogBrowseCoordinator {
       this.#fetcher.state.requireOpen()
       options.signal?.throwIfAborted()
       const explicitRetry = options.explicitRetry ?? false
-      if (explicitRetry) {
-        // Explicit retry must never adopt a speculative prefetch or prior
-        // waiter; detach them before inspecting cache or active flights.
-        handoff?.release()
-      }
       const fastHit = this.#fetcher.state.readCachedPage(directoryIdText, pageIndex)
       if (fastHit !== undefined) {
         handoff?.release()
@@ -263,7 +258,6 @@ export class CatalogBrowseCoordinator {
     } else {
       const result = await this.#fetcher.fetchInteractivePage(directoryIdText, request, {
         signal: options.signal,
-        joinInflight: !options.explicitRetry,
         explicitRetry: options.explicitRetry,
         startEpoch,
         ...(options.handoff === undefined ? {} : { handoff: options.handoff }),

@@ -45,14 +45,8 @@ export interface AbortReleaseHandoff {
   release(): void
 }
 
-export interface HeldPageFetchOptions {
-  readonly signal: AbortSignal | undefined
-  readonly joinInflight: boolean
-}
-
 export interface InteractivePageFetchOptions {
   readonly signal: AbortSignal | undefined
-  readonly joinInflight: boolean
   readonly explicitRetry: boolean
   readonly startEpoch: number
   readonly handoff?: AbortReleaseHandoff
@@ -152,24 +146,22 @@ export class CatalogPageFetcher {
   async fetchHeldFirstPage(
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
-    options: HeldPageFetchOptions & { readonly reuseCached?: boolean },
+    signal: AbortSignal | undefined,
   ): Promise<CatalogPage> {
-    if (options.reuseCached) {
-      const cached = this.state.peekUncommittedPage(directoryIdText, 0)
-      if (cached !== undefined) return cached
-    }
+    const cached = this.state.peekUncommittedPage(directoryIdText, 0)
+    if (cached !== undefined) return cached
     const releaseFirstSlot = this.pageSlots.acquirePrimary()
     let first: CatalogObject
     try {
       first = await this.fetchHeldPage(
         directoryIdText,
         { directoryId, pageIndex: 0 },
-        { signal: options.signal, joinInflight: options.joinInflight },
+        signal,
       )
     } finally {
       releaseFirstSlot()
     }
-    options.signal?.throwIfAborted()
+    signal?.throwIfAborted()
     if (first.kind === 'failure') {
       throw new DirectoryFailureError(first.failure)
     }
@@ -185,18 +177,16 @@ export class CatalogPageFetcher {
     directoryIdText: string,
     generation: Uint8Array<ArrayBuffer>,
     pageIndex: number,
-    options: HeldPageFetchOptions,
+    signal: AbortSignal | undefined,
   ): Promise<CatalogObject> {
-    if (options.joinInflight) {
-      const cached = this.state.peekUncommittedPage(directoryIdText, pageIndex)
-      if (cached !== undefined) {
-        return Promise.resolve({ kind: 'page', page: cached })
-      }
+    const cached = this.state.peekUncommittedPage(directoryIdText, pageIndex)
+    if (cached !== undefined) {
+      return Promise.resolve({ kind: 'page', page: cached })
     }
     return this.fetchHeldPage(
       directoryIdText,
       { directoryId, generation, pageIndex },
-      options,
+      signal,
     )
   }
 
@@ -207,19 +197,17 @@ export class CatalogPageFetcher {
   fetchHeldPage(
     directoryIdText: string,
     request: CatalogPageRequest,
-    options: HeldPageFetchOptions,
+    signal: AbortSignal | undefined,
   ): Promise<CatalogObject> {
     this.state.requireOpen()
-    options.signal?.throwIfAborted()
+    signal?.throwIfAborted()
     const requestGenText = generationTextOf(request)
-    if (options.joinInflight) {
-      const existing = this.#activeFlight(directoryIdText, request.pageIndex, requestGenText)
-      if (existing !== undefined) {
-        return this.#awaitFlight(existing, options.signal)
-      }
+    const existing = this.#activeFlight(directoryIdText, request.pageIndex, requestGenText)
+    if (existing !== undefined) {
+      return this.#awaitFlight(existing, signal)
     }
     const flight = this.#launchWireFlight(directoryIdText, request, requestGenText, undefined)
-    return this.#awaitFlight(flight, options.signal)
+    return this.#awaitFlight(flight, signal)
   }
 
   /**
@@ -235,12 +223,10 @@ export class CatalogPageFetcher {
     this.state.requireOpen()
     options.signal?.throwIfAborted()
     const requestGenText = generationTextOf(request)
-    if (options.joinInflight) {
-      const existing = this.#activeFlight(directoryIdText, request.pageIndex, requestGenText)
-      if (existing !== undefined) {
-        const object = await this.#awaitFlight(existing, options.signal, options.handoff)
-        return { kind: 'object', object }
-      }
+    const existing = this.#activeFlight(directoryIdText, request.pageIndex, requestGenText)
+    if (existing !== undefined) {
+      const object = await this.#awaitFlight(existing, options.signal, options.handoff)
+      return { kind: 'object', object }
     }
     // No active flight matched; release any unrelated prior session handle before
     // queueing or dispatching the new RPC.
@@ -369,11 +355,9 @@ export class CatalogPageFetcher {
     if (cached !== undefined) {
       return { kind: 'cached', page: cached }
     }
-    if (options.joinInflight) {
-      const existing = this.#activeFlight(directoryIdText, pageIndex, requestGenText)
-      if (existing !== undefined) {
-        return { kind: 'join', flight: existing }
-      }
+    const existing = this.#activeFlight(directoryIdText, pageIndex, requestGenText)
+    if (existing !== undefined) {
+      return { kind: 'join', flight: existing }
     }
     return { kind: 'dispatch' }
   }

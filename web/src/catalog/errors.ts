@@ -19,6 +19,11 @@ export interface CatalogOperationClient {
 
 export interface CatalogRequestOptions {
   readonly signal?: AbortSignal
+  /**
+   * Permits bypassing a cached retryable `DirectoryFailureError` once its
+   * cooldown elapses. Verified cached pages and active wire flights are always
+   * reused under suite-02's immutable single-generation invariant.
+   */
   readonly explicitRetry?: boolean
 }
 
