@@ -74,8 +74,8 @@ fn merge_entry_badge(current: &mut Option<EntryTransferBadge>, candidate: EntryT
     }
 }
 
-/// Derives an entry's transfer badge directly from host-authoritative transfers so
-/// state survives link reopens, cross-restart checkpoints, and host-side dedup.
+/// Derives an entry's transfer badge directly from host-authoritative transfers and
+/// in-flight launch fences so state survives link reopens, dedup, and command rejections.
 pub fn host_entry_transfer_badge(
     model: &Model,
     session: &ReceiveSession,
@@ -83,6 +83,9 @@ pub fn host_entry_transfer_badge(
 ) -> Option<EntryTransferBadge> {
     if session.share_instance.is_empty() || canonical_path.is_empty() {
         return None;
+    }
+    if model.has_pending_receive_start(&session.share_instance, canonical_path) {
+        return Some(EntryTransferBadge::Downloading);
     }
     let mut best: Option<EntryTransferBadge> = None;
     for transfer in &model.receives {
@@ -107,10 +110,17 @@ pub fn host_entry_transfer_badges<'a>(
     model: &'a Model,
     session: &ReceiveSession,
 ) -> HashMap<&'a str, EntryTransferBadge> {
-    if session.share_instance.is_empty() || model.receives.is_empty() {
+    if session.share_instance.is_empty()
+        || (model.receives.is_empty() && model.pending_receive_starts.is_empty())
+    {
         return HashMap::new();
     }
     let mut badges: HashMap<&'a str, EntryTransferBadge> = HashMap::new();
+    for target in model.pending_receive_starts.values() {
+        if target.share_instance == session.share_instance && !target.target_path.is_empty() {
+            badges.insert(target.target_path.as_str(), EntryTransferBadge::Downloading);
+        }
+    }
     for transfer in &model.receives {
         if transfer.share_instance != session.share_instance || transfer.target_path.is_empty() {
             continue;

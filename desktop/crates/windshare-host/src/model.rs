@@ -114,6 +114,14 @@ impl Operation {
     }
 }
 
+/// Logical entry target for an in-flight receive download, resume, or redownload
+/// awaiting its host reply (authoritative snapshot or rejection).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingReceiveTarget {
+    pub share_instance: String,
+    pub target_path: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub connection: Connection,
@@ -123,6 +131,8 @@ pub struct Model {
     pub operations: Vec<Operation>,
     /// Operation IDs with a queued stop/cancel not yet reflected by a host snapshot.
     pub stopping_operations: HashSet<String>,
+    /// Single-entry receive launches queued locally and awaiting their host reply.
+    pub pending_receive_starts: HashMap<u64, PendingReceiveTarget>,
     pub command_error: Option<Failure>,
     pub account_request: crate::AccountRequest,
     pub supershare_request: crate::SuperShareRequest,
@@ -147,6 +157,7 @@ impl Default for Model {
             revision: 0,
             operations: Vec::new(),
             stopping_operations: HashSet::new(),
+            pending_receive_starts: HashMap::new(),
             command_error: None,
             account_request: crate::AccountRequest::Idle,
             supershare_request: crate::SuperShareRequest::default(),
@@ -165,6 +176,13 @@ impl Default for Model {
 }
 
 impl Model {
+    pub fn has_pending_receive_start(&self, share_instance: &str, target_path: &str) -> bool {
+        !share_instance.is_empty()
+            && !target_path.is_empty()
+            && self.pending_receive_starts.values().any(|target| {
+                target.share_instance == share_instance && target.target_path == target_path
+            })
+    }
     pub fn account_busy(&self) -> bool {
         self.account_request.is_pending()
             || self.account.as_ref().is_some_and(crate::AccountView::busy)

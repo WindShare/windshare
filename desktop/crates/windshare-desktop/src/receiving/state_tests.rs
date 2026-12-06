@@ -101,7 +101,6 @@ fn selection_state_uses_paths_for_pure_positive_selection_and_prunes_descendants
         ReceiveSelection::Paths(vec!["photos/a.jpg".into()])
     );
     assert_eq!(built.display_kind, Some(ReceiveTransferKind::File));
-    assert_eq!(built.single_canonical_path.as_deref(), Some("photos/a.jpg"));
 
     // Toggling a mixed parent folder promotes it to fully Selected and prunes descendants.
     selection.toggle(&photos, &root);
@@ -119,7 +118,6 @@ fn selection_state_uses_paths_for_pure_positive_selection_and_prunes_descendants
         ReceiveSelection::Paths(vec!["photos".into()])
     );
     assert_eq!(built.display_kind, Some(ReceiveTransferKind::Directory));
-    assert_eq!(built.single_canonical_path.as_deref(), Some("photos"));
 }
 
 #[test]
@@ -189,7 +187,6 @@ fn selection_state_supports_exclusion_re_inclusion_and_three_state_propagation()
             exclude_file_ids: vec!["file-big".into()],
         }
     );
-    assert_eq!(built.single_canonical_path, None);
 
     // Re-checking huge.mov removes its exclusion cleanly; toggling mixed photos selects all cleanly.
     selection.toggle(&big_file, &photos_ancestry);

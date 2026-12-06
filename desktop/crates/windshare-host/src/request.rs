@@ -74,6 +74,10 @@ pub enum Command {
     ReceiveDownload {
         operation_id: String,
         receive: crate::model::ReceiveWireInput,
+        /// Retained locally to release the entry's optimistic launch fence when this
+        /// exact command settles without altering the wire contract.
+        #[serde(skip_serializing)]
+        pending_id: Option<u64>,
     },
     ReceivePause {
         operation_id: String,
@@ -82,11 +86,15 @@ pub enum Command {
         operation_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         receive: Option<crate::model::ReceiveWireInput>,
+        #[serde(skip_serializing)]
+        pending_id: Option<u64>,
     },
     ReceiveRedownload {
         operation_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         receive: Option<crate::model::ReceiveWireInput>,
+        #[serde(skip_serializing)]
+        pending_id: Option<u64>,
     },
     ReceiveDiscard {
         operation_id: String,
@@ -250,6 +258,7 @@ impl Command {
             Self::ReceiveDownload {
                 operation_id,
                 receive,
+                ..
             } => {
                 // Never log destination paths, share URLs, or selected file names.
                 fields.operation_id = Some(operation_id);
@@ -277,6 +286,7 @@ impl Command {
             Self::ReceiveResume {
                 operation_id,
                 receive,
+                ..
             } => {
                 fields.operation_id = Some(operation_id);
                 fields.action = receive
@@ -288,6 +298,7 @@ impl Command {
             Self::ReceiveRedownload {
                 operation_id,
                 receive,
+                ..
             } => {
                 fields.operation_id = Some(operation_id);
                 fields.action = receive
@@ -317,6 +328,15 @@ impl Command {
 const MAXIMUM_REQUEST_BYTES: usize = 256 * 1024;
 
 impl Command {
+    pub(crate) const fn pending_receive_id(&self) -> Option<u64> {
+        match self {
+            Self::ReceiveDownload { pending_id, .. }
+            | Self::ReceiveResume { pending_id, .. }
+            | Self::ReceiveRedownload { pending_id, .. } => *pending_id,
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         // Reserve the longest possible request ID before the worker assigns one.
         // An oversized selection must fail locally, not reconnect forever after

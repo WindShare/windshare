@@ -141,8 +141,6 @@ impl Desktop {
             .transfer_motion
             .sync(&current.receives, Instant::now());
         self.sync_statusbar_receive_indicator(current, cx);
-        self.receive_ui
-            .prune_pending_entry_downloads(current.revision);
         self.receive_ui.undismiss_active_dock_transfers(current);
         self.receive_ui
             .reconcile_inline_transfer_op(previous, current);
@@ -329,27 +327,19 @@ impl Desktop {
         scope_name: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let (selection, display_name, display_kind, single_path) =
-            match self.receive_ui.build_selection() {
-                Some(built) => (
-                    built.selection,
-                    built.display_name,
-                    built.display_kind,
-                    built.single_canonical_path,
+        let (selection, display_name, display_kind) = match self.receive_ui.build_selection() {
+            Some(built) => (built.selection, built.display_name, built.display_kind),
+            None => match scope_path {
+                Some(path) => (
+                    ReceiveSelection::Paths(vec![path]),
+                    scope_name,
+                    Some(ReceiveTransferKind::Directory),
                 ),
-                None => match scope_path {
-                    Some(path) => (
-                        ReceiveSelection::Paths(vec![path]),
-                        scope_name,
-                        Some(ReceiveTransferKind::Directory),
-                        None,
-                    ),
-                    None => (ReceiveSelection::All, scope_name, None, None),
-                },
-            };
+                None => (ReceiveSelection::All, scope_name, None),
+            },
+        };
         self.receive_ui.clear_selection();
-        let revision = self.native_host_revision(cx);
-        let op_id = self.start_native_receive_download(
+        let _ = self.start_native_receive_download(
             session_id,
             selection,
             display_name,
@@ -357,9 +347,6 @@ impl Desktop {
             false,
             cx,
         );
-        if let (Some(path), Some(_)) = (single_path, op_id) {
-            self.receive_ui.mark_entry_download_pending(path, revision);
-        }
     }
 
     pub(super) fn start_entry_quick_download(
@@ -373,44 +360,23 @@ impl Desktop {
         if self.is_native_entry_downloading(&canonical_path, cx) {
             return;
         }
-        let revision = self.native_host_revision(cx);
-        let op_id = self.start_native_receive_download(
+        let _ = self.start_native_receive_download(
             session_id,
-            ReceiveSelection::Paths(vec![canonical_path.clone()]),
+            ReceiveSelection::Paths(vec![canonical_path]),
             Some(display_name),
             Some(kind),
             false,
             cx,
         );
-        if op_id.is_some() {
-            self.receive_ui
-                .mark_entry_download_pending(canonical_path, revision);
-        }
     }
 
-    pub(super) fn resume_entry_transfer(
-        &mut self,
-        operation_id: &str,
-        canonical_path: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let revision = self.native_host_revision(cx);
-        self.receive_ui
-            .mark_entry_download_pending(canonical_path.to_owned(), revision);
+    pub(super) fn resume_entry_transfer(&mut self, operation_id: &str, cx: &mut Context<Self>) {
         self.receive_ui.undismiss_dock_transfer(operation_id);
         self.resume_native_receive(operation_id, cx);
         cx.notify();
     }
 
-    pub(super) fn redownload_entry_transfer(
-        &mut self,
-        operation_id: &str,
-        canonical_path: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let revision = self.native_host_revision(cx);
-        self.receive_ui
-            .mark_entry_download_pending(canonical_path.to_owned(), revision);
+    pub(super) fn redownload_entry_transfer(&mut self, operation_id: &str, cx: &mut Context<Self>) {
         self.receive_ui.undismiss_dock_transfer(operation_id);
         self.redownload_native_receive(operation_id, cx);
         cx.notify();

@@ -187,11 +187,7 @@ impl Desktop {
                 })
             }),
         );
-        let badge = self.receive_ui.resolve_entry_transfer_badge(
-            scope.model_revision,
-            &scope.host_badges,
-            &entry.canonical_path,
-        );
+        let badge = scope.host_badges.get(entry.canonical_path.as_str());
         let name =
             Self::explorer_entry_name(theme, session, index, entry, display_name, window, cx);
         let name_cell = row()
@@ -336,24 +332,22 @@ impl Desktop {
         }
         if let Some(EntryTransferBadge::Paused { operation_id }) = transfer_badge {
             let resume_op = operation_id.clone();
-            let resume_path = entry.canonical_path.clone();
             return Button::new(("rx-resume-entry", index), "")
                 .icon(Icon::Play)
                 .disabled(!session.can_download())
                 .tooltip(locale.text(Text::Resume))
                 .on_press(cx.listener(move |this, (), _, cx| {
-                    this.resume_entry_transfer(&resume_op, &resume_path, cx);
+                    this.resume_entry_transfer(&resume_op, cx);
                 }));
         }
         if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = transfer_badge {
             let redl_op = operation_id.clone();
-            let redl_path = entry.canonical_path.clone();
             return Button::new(("rx-redownload-entry", index), "")
                 .icon(Icon::Refresh)
                 .disabled(!session.can_download())
                 .tooltip(locale.text(Text::Redownload))
                 .on_press(cx.listener(move |this, (), _, cx| {
-                    this.redownload_entry_transfer(&redl_op, &redl_path, cx);
+                    this.redownload_entry_transfer(&redl_op, cx);
                 }));
         }
         if let Some(EntryTransferBadge::NeedsNewLink { reveal_target }) = transfer_badge {

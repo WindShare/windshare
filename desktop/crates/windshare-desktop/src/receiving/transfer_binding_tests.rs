@@ -3,8 +3,9 @@ use super::{
     host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
 };
 use windshare_host::{
-    Failure, Model, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind, ReceiveSession,
-    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    Failure, Model, PendingReceiveTarget, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind,
+    ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
 };
 
 fn single_file_session(share_instance: &str, state: ReceiveSessionState) -> ReceiveSession {
@@ -245,6 +246,85 @@ fn host_entry_transfer_badges_preserves_priority_and_share_scope() {
     assert_eq!(
         indexed.get("a.bin").cloned(),
         host_entry_transfer_badge(&model, &session, "a.bin")
+    );
+}
+
+#[test]
+fn host_entry_transfer_badges_project_pending_receive_starts_across_empty_and_settled_rows() {
+    let session = single_file_session("inst-a", ReceiveSessionState::Connected);
+    let mut needs_new_link = transfer(
+        "dl-drift",
+        "inst-a",
+        "drifted.bin",
+        ReceiveTransferState::Partial,
+    );
+    needs_new_link.has_source_drift = true;
+    needs_new_link.continuation = ReceiveContinuation::SourceChanged;
+
+    // Pending starts project Downloading even before any ReceiveTransfer exists.
+    let mut empty_receives = Model::default();
+    empty_receives.pending_receive_starts.insert(
+        1,
+        PendingReceiveTarget {
+            share_instance: "inst-a".into(),
+            target_path: "fresh.bin".into(),
+        },
+    );
+    empty_receives.pending_receive_starts.insert(
+        2,
+        PendingReceiveTarget {
+            share_instance: "inst-other".into(),
+            target_path: "other.bin".into(),
+        },
+    );
+    let indexed = host_entry_transfer_badges(&empty_receives, &session);
+    assert_eq!(
+        indexed.get("fresh.bin"),
+        Some(&EntryTransferBadge::Downloading)
+    );
+    assert_eq!(indexed.get("other.bin"), None);
+    assert_eq!(
+        host_entry_transfer_badge(&empty_receives, &session, "fresh.bin"),
+        Some(EntryTransferBadge::Downloading)
+    );
+    assert_eq!(
+        host_entry_transfer_badge(&empty_receives, &session, "other.bin"),
+        None
+    );
+
+    // While pending, launch fence outranks NeedsNewLink; removing the fence immediately restores it.
+    let mut with_drift = Model {
+        receives: vec![needs_new_link],
+        ..Model::default()
+    };
+    with_drift.pending_receive_starts.insert(
+        3,
+        PendingReceiveTarget {
+            share_instance: "inst-a".into(),
+            target_path: "drifted.bin".into(),
+        },
+    );
+    assert_eq!(
+        host_entry_transfer_badge(&with_drift, &session, "drifted.bin"),
+        Some(EntryTransferBadge::Downloading)
+    );
+    assert_eq!(
+        host_entry_transfer_badges(&with_drift, &session).get("drifted.bin"),
+        Some(&EntryTransferBadge::Downloading)
+    );
+
+    with_drift.pending_receive_starts.remove(&3);
+    assert_eq!(
+        host_entry_transfer_badge(&with_drift, &session, "drifted.bin"),
+        Some(EntryTransferBadge::NeedsNewLink {
+            reveal_target: None,
+        })
+    );
+    assert_eq!(
+        host_entry_transfer_badges(&with_drift, &session).get("drifted.bin"),
+        Some(&EntryTransferBadge::NeedsNewLink {
+            reveal_target: None,
+        })
     );
 }
 

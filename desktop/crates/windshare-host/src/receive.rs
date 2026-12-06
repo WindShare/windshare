@@ -1,7 +1,11 @@
 use crate::{
-    Command, Controller, Failure, ReceiveBrowseInput, ReceiveDownloadInput, ReceiveOpenInput,
-    ReceiveSelection, model::ReceiveWireInput,
+    Command, Controller, Failure, PendingReceiveTarget, ReceiveBrowseInput, ReceiveDownloadInput,
+    ReceiveOpenInput, ReceiveSelection, model::ReceiveWireInput,
 };
+
+#[cfg(test)]
+#[path = "receive_tests.rs"]
+mod tests;
 
 impl Controller {
     pub fn receive_open(&self, input: ReceiveOpenInput) -> bool {
@@ -75,6 +79,12 @@ impl Controller {
     pub fn receive_download(&self, input: ReceiveDownloadInput) -> Option<String> {
         let operation_id = self.operation_id("receive");
         let selection_mode = input.selection.mode_name().to_owned();
+        let single_path = match &input.selection {
+            ReceiveSelection::Paths(paths) if paths.len() == 1 && !paths[0].is_empty() => {
+                Some(paths[0].clone())
+            }
+            _ => None,
+        };
         let (
             default_selected,
             paths,
@@ -109,6 +119,7 @@ impl Controller {
                 exclude_file_ids,
             ),
         };
+        let session_id = input.session_id.clone();
         let wire = ReceiveWireInput {
             session_id: input.session_id,
             destination: input.destination,
@@ -124,11 +135,39 @@ impl Controller {
             connectivity: input.connectivity,
             ..Default::default()
         };
-        self.command(Command::ReceiveDownload {
-            operation_id: operation_id.clone(),
-            receive: wire,
-        })
-        .then_some(operation_id)
+        let mut queued = false;
+        self.shared.update(|draft| {
+            let target = single_path.and_then(|target_path| {
+                let session = draft.read().receive_session.as_ref()?;
+                (!session.share_instance.is_empty() && session.session_id == session_id).then(
+                    || PendingReceiveTarget {
+                        share_instance: session.share_instance.clone(),
+                        target_path,
+                    },
+                )
+            });
+            let pending_id = target.as_ref().map(|_| self.next_sequence());
+            // Hold the model lock across enqueue and fence installation so a fast
+            // loopback reply (accepted snapshot or rejection) can never outrun it.
+            match self.enqueue(Command::ReceiveDownload {
+                operation_id: operation_id.clone(),
+                receive: wire,
+                pending_id,
+            }) {
+                Ok(()) => {
+                    queued = true;
+                    draft.set_command_error(None);
+                    if let (Some(id), Some(target)) = (pending_id, target) {
+                        draft.write().pending_receive_starts.insert(id, target);
+                    }
+                }
+                Err(message) => draft.set_command_error(Some(Failure::from(message))),
+            }
+        });
+        if queued {
+            let _ = self.shared.wake.notify();
+        }
+        queued.then_some(operation_id)
     }
 
     pub fn receive_pause(&self, operation_id: &str) -> bool {
@@ -142,12 +181,12 @@ impl Controller {
         operation_id: &str,
         connectivity: Option<crate::ReceiveConnectivity>,
     ) -> bool {
-        self.command(Command::ReceiveResume {
-            operation_id: operation_id.into(),
-            receive: connectivity.map(|choice| ReceiveWireInput {
-                connectivity: Some(choice),
-                ..Default::default()
-            }),
+        self.enqueue_receive_restart(operation_id, connectivity, |op, receive, pending_id| {
+            Command::ReceiveResume {
+                operation_id: op,
+                receive,
+                pending_id,
+            }
         })
     }
 
@@ -156,13 +195,56 @@ impl Controller {
         operation_id: &str,
         connectivity: Option<crate::ReceiveConnectivity>,
     ) -> bool {
-        self.command(Command::ReceiveRedownload {
-            operation_id: operation_id.into(),
-            receive: connectivity.map(|choice| ReceiveWireInput {
-                connectivity: Some(choice),
-                ..Default::default()
-            }),
+        self.enqueue_receive_restart(operation_id, connectivity, |op, receive, pending_id| {
+            Command::ReceiveRedownload {
+                operation_id: op,
+                receive,
+                pending_id,
+            }
         })
+    }
+
+    fn enqueue_receive_restart(
+        &self,
+        operation_id: &str,
+        connectivity: Option<crate::ReceiveConnectivity>,
+        make_command: impl FnOnce(String, Option<ReceiveWireInput>, Option<u64>) -> Command,
+    ) -> bool {
+        let receive = connectivity.map(|choice| ReceiveWireInput {
+            connectivity: Some(choice),
+            ..Default::default()
+        });
+        let mut queued = false;
+        self.shared.update(|draft| {
+            let target = draft
+                .read()
+                .receives
+                .iter()
+                .find(|transfer| {
+                    transfer.operation_id == operation_id
+                        && !transfer.share_instance.is_empty()
+                        && !transfer.target_path.is_empty()
+                })
+                .map(|transfer| PendingReceiveTarget {
+                    share_instance: transfer.share_instance.clone(),
+                    target_path: transfer.target_path.clone(),
+                });
+            let pending_id = target.as_ref().map(|_| self.next_sequence());
+            match self.enqueue(make_command(operation_id.into(), receive, pending_id)) {
+                Ok(()) => {
+                    queued = true;
+                    draft.set_command_error(None);
+                    if let (Some(id), Some(target)) = (pending_id, target) {
+                        draft.write().pending_receive_starts.insert(id, target);
+                    }
+                }
+                Err(message) => draft.set_command_error(Some(Failure::from(message))),
+            }
+        });
+        if queued {
+            let _ = self.shared.wake.notify();
+        }
+        queued
     }
 
     pub fn receive_discard(&self, operation_id: &str) -> bool {

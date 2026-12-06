@@ -2,7 +2,7 @@ use super::{
     preview_controller::{ActiveReceivePreview, PreviewContent},
     preview_model::preview_position,
     preview_view::{fitted_preview_size, image_can_zoom_actual, preview_meta_caption},
-    state::{EntryTransferBadge, transfer_to_entry_badge},
+    state::{EntryTransferBadge, host_entry_transfer_badge, transfer_to_entry_badge},
 };
 use crate::{
     desktop::Desktop,
@@ -305,8 +305,7 @@ impl Desktop {
             let transfer = self.find_inline_single_file_transfer(model, session)?;
             return transfer_to_entry_badge(transfer);
         }
-        self.receive_ui
-            .entry_transfer_badge(model, session, &preview.canonical_path)
+        host_entry_transfer_badge(model, session, &preview.canonical_path)
     }
 
     fn lightbox_primary_action(
@@ -341,7 +340,6 @@ impl Desktop {
         if let Some(EntryTransferBadge::Paused { operation_id }) = badge {
             let can_resume = session.is_some_and(ReceiveSession::can_download);
             let inline_origin = preview.inline;
-            let canonical_path = preview.canonical_path.clone();
             return Button::new("preview-resume", locale.text(Text::Resume))
                 .icon(Icon::Play)
                 .style(ButtonStyle::Primary)
@@ -352,14 +350,13 @@ impl Desktop {
                         this.resume_retained_from_stage(&operation_id, true, cx);
                         this.close_receive_preview_overlay_if_open(window, cx);
                     } else {
-                        this.resume_entry_transfer(&operation_id, &canonical_path, cx);
+                        this.resume_entry_transfer(&operation_id, cx);
                     }
                 }));
         }
         if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = badge {
             let can_redownload = session.is_some_and(ReceiveSession::can_download);
             let inline_origin = preview.inline;
-            let canonical_path = preview.canonical_path.clone();
             return Button::new("preview-redownload", locale.text(Text::Redownload))
                 .icon(Icon::Refresh)
                 .style(ButtonStyle::Primary)
@@ -371,7 +368,7 @@ impl Desktop {
                         this.redownload_native_receive(&operation_id, cx);
                         this.close_receive_preview_overlay_if_open(window, cx);
                     } else {
-                        this.redownload_entry_transfer(&operation_id, &canonical_path, cx);
+                        this.redownload_entry_transfer(&operation_id, cx);
                     }
                 }));
         }

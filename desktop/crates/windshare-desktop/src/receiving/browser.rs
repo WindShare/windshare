@@ -26,7 +26,6 @@ use windshare_ui::{
 };
 
 pub(super) struct ExplorerScope<'a> {
-    pub model_revision: u64,
     pub session: &'a ReceiveSession,
     pub ancestry: &'a [String],
     pub selection_summary: SelectionSummary,
@@ -88,7 +87,6 @@ impl Desktop {
             .filter(|_| self.receive_ui.browse_loading_visible() && !session.entries.is_empty());
         let summary = self.receive_ui.selection_summary();
         let scope = ExplorerScope {
-            model_revision: model.revision,
             session,
             ancestry: &ancestry,
             selection_summary: summary,

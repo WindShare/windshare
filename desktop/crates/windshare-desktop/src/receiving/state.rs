@@ -14,8 +14,8 @@ use std::{
     time::Duration,
 };
 use windshare_host::{
-    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveSession,
-    ReceiveTransfer, ReceiveTransferKind,
+    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveTransfer,
+    ReceiveTransferKind,
 };
 use windshare_ui::{Icon, Input, Tone};
 
@@ -58,7 +58,6 @@ pub struct BuiltSelection {
     pub selection: ReceiveSelection,
     pub display_name: Option<String>,
     pub display_kind: Option<ReceiveTransferKind>,
-    pub single_canonical_path: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -297,12 +296,10 @@ impl SelectionState {
                 .iter()
                 .map(|rule| rule.canonical_path.clone())
                 .collect();
-            let single_canonical_path = (paths.len() == 1).then(|| paths[0].clone());
             return Some(BuiltSelection {
                 selection: ReceiveSelection::Paths(paths),
                 display_name,
                 display_kind,
-                single_canonical_path,
             });
         }
 
@@ -339,7 +336,6 @@ impl SelectionState {
             },
             display_name,
             display_kind,
-            single_canonical_path: None,
         })
     }
 
@@ -384,9 +380,6 @@ pub struct ReceiveUiState {
     pub resume_focus: FocusHandle,
     session_id: String,
     selection: SelectionState,
-    /// Single-revision optimistic guard preventing duplicate clicks before the host
-    /// emits the snapshot confirming the queued download or resume.
-    pending_entry_downloads: HashMap<String, u64>,
     dismissed_dock_ops: HashSet<String>,
     pub pending_resume: Option<PendingResumeTarget>,
     pending_resume_focused_session: Option<String>,
@@ -414,7 +407,6 @@ impl ReceiveUiState {
             resume_focus: cx.focus_handle(),
             session_id: String::new(),
             selection: SelectionState::default(),
-            pending_entry_downloads: HashMap::new(),
             dismissed_dock_ops: HashSet::new(),
             pending_resume: None,
             pending_resume_focused_session: None,
@@ -546,7 +538,6 @@ impl ReceiveUiState {
             self.session_id.clear();
             self.session_id.push_str(next);
             self.selection.clear();
-            self.pending_entry_downloads.clear();
             self.dismissed_dock_ops.clear();
             self.inline_transfer_op = None;
             self.auto_preview_attempted = None;
@@ -619,61 +610,6 @@ impl ReceiveUiState {
 
     pub fn build_selection(&self) -> Option<BuiltSelection> {
         self.selection.build_selection()
-    }
-
-    pub fn mark_entry_download_pending(&mut self, canonical_path: String, launched_revision: u64) {
-        self.pending_entry_downloads
-            .insert(canonical_path, launched_revision);
-    }
-
-    pub fn prune_pending_entry_downloads(&mut self, current_revision: u64) {
-        self.pending_entry_downloads
-            .retain(|_, launched_revision| *launched_revision == current_revision);
-    }
-
-    pub fn resolve_entry_transfer_badge<'a>(
-        &self,
-        model_revision: u64,
-        host_badges: &'a HashMap<&'a str, EntryTransferBadge>,
-        canonical_path: &str,
-    ) -> Option<&'a EntryTransferBadge> {
-        static DOWNLOADING: EntryTransferBadge = EntryTransferBadge::Downloading;
-        if self
-            .pending_entry_downloads
-            .get(canonical_path)
-            .is_some_and(|launched_revision| *launched_revision == model_revision)
-        {
-            return Some(&DOWNLOADING);
-        }
-        host_badges.get(canonical_path)
-    }
-
-    pub fn entry_transfer_badge(
-        &self,
-        model: &Model,
-        session: &ReceiveSession,
-        canonical_path: &str,
-    ) -> Option<EntryTransferBadge> {
-        if self
-            .pending_entry_downloads
-            .get(canonical_path)
-            .is_some_and(|launched_revision| *launched_revision == model.revision)
-        {
-            return Some(EntryTransferBadge::Downloading);
-        }
-        host_entry_transfer_badge(model, session, canonical_path)
-    }
-
-    pub fn is_entry_downloading(
-        &self,
-        model: &Model,
-        session: &ReceiveSession,
-        canonical_path: &str,
-    ) -> bool {
-        matches!(
-            self.entry_transfer_badge(model, session, canonical_path),
-            Some(EntryTransferBadge::Downloading)
-        )
     }
 }
 
