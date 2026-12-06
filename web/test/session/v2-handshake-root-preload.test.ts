@@ -729,7 +729,7 @@ describe('handshake synthetic-root preload admission failures', () => {
       }
     }
 
-    // Cancellation during admit emits failure_reason="canceled" and wipes raw plaintext.
+    // Cancellation during decode omits handshake_root_preload rejection traces and wipes raw plaintext.
     {
       const events: ProtocolTraceEvent[] = []
       const abortController = new AbortController()
@@ -757,15 +757,7 @@ describe('handshake synthetic-root preload admission failures', () => {
       ).rejects.toMatchObject({ name: 'AbortError' })
       expect(channel.state).toBe('closed')
       expect(observedPayload?.every((byte) => byte === 0)).toBe(true)
-      const projected = projectProtocolTraceEvent(
-        events.find((event) => event.eventName === 'handshake_root_preload')!,
-      )
-      expect(projected.payload).toMatchObject({
-        role: 'receiver',
-        requested: true,
-        outcome: 'rejected',
-        failure_reason: 'canceled',
-      })
+      expect(events.filter((event) => event.eventName === 'handshake_root_preload')).toHaveLength(0)
     }
 
     // Explicit invalid decode results fail closed with TranscriptError and emit

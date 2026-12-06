@@ -12,11 +12,11 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/observationstream"
-	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/catalogflow"
 	"github.com/windshare/windshare/core/session/internal/sessioncore"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
@@ -37,33 +37,21 @@ func TestReceiverHandshakePostReceiveCancellationAbortsBeforeRuntimeAssembly(t *
 		fixture *verticalFixture,
 		serverCh framechannel.Channel,
 		preload protocolsession.PreloadedRootCatalog,
-	) <-chan struct {
-		sessionID protocolsession.ProtocolSessionID
-		err       error
-	} {
+	) <-chan error {
 		t.Helper()
-		served := make(chan struct {
-			sessionID protocolsession.ProtocolSessionID
-			err       error
-		}, 1)
+		served := make(chan error, 1)
 		go func() {
 			encoded := <-serverCh.Recv()
 			sender := fixture.senderConfig
 			replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
 			clientHello, err := replay.AcceptClientHello(encoded, sender.ShareInstance, sender.SessionAuthKey)
 			if err != nil {
-				served <- struct {
-					sessionID protocolsession.ProtocolSessionID
-					err       error
-				}{err: err}
+				served <- err
 				return
 			}
 			senderPriv, err := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x61}, protocolsession.X25519KeyBytes))
 			if err != nil {
-				served <- struct {
-					sessionID protocolsession.ProtocolSessionID
-					err       error
-				}{err: err}
+				served <- err
 				return
 			}
 			serverHello, keys, err := protocolsession.SealServerHello(
@@ -76,18 +64,11 @@ func TestReceiverHandshakePostReceiveCancellationAbortsBeforeRuntimeAssembly(t *
 				preload,
 			)
 			if err != nil {
-				served <- struct {
-					sessionID protocolsession.ProtocolSessionID
-					err       error
-				}{err: err}
+				served <- err
 				return
 			}
-			sessionID := keys.ProtocolSessionID()
 			keys.Destroy()
-			served <- struct {
-				sessionID protocolsession.ProtocolSessionID
-				err       error
-			}{sessionID: sessionID, err: serverCh.Send(t.Context(), framechannel.Frame(serverHello.Encoded()))}
+			served <- serverCh.Send(t.Context(), framechannel.Frame(serverHello.Encoded()))
 		}()
 		return served
 	}
@@ -167,8 +148,8 @@ func TestReceiverHandshakePostReceiveCancellationAbortsBeforeRuntimeAssembly(t *
 			}
 
 			runtime, err := receiverFactory.Connect(ctx, clientCh, transferlanes.RouteRelay)
-			if serveRes := <-served; serveRes.err != nil {
-				t.Fatal(serveRes.err)
+			if serveErr := <-served; serveErr != nil {
+				t.Fatal(serveErr)
 			}
 			if runtime != nil {
 				runtime.Close()
@@ -229,8 +210,8 @@ func TestReceiverHandshakePostReceiveCancellationAbortsBeforeRuntimeAssembly(t *
 		}
 
 		runtime, err := receiverFactory.Connect(t.Context(), clientCh, transferlanes.RouteRelay)
-		if serveRes := <-served; serveRes.err != nil {
-			t.Fatal(serveRes.err)
+		if serveErr := <-served; serveErr != nil {
+			t.Fatal(serveErr)
 		}
 		receiverFactory.WaitClosed()
 		if runtime != nil {
@@ -251,7 +232,7 @@ func TestReceiverHandshakePostReceiveCancellationAbortsBeforeRuntimeAssembly(t *
 		}
 	})
 
-	t.Run("with_preload_canceled_before_verify_skips_verifier_and_records_canceled", func(t *testing.T) {
+	t.Run("with_preload_canceled_before_verify_skips_verifier_and_omits_rejection_observation", func(t *testing.T) {
 		fixture := newVerticalFixture(t)
 		close(fixture.scanGate)
 		preload := makeRootPreload(t, fixture, 31)
@@ -300,9 +281,8 @@ func TestReceiverHandshakePostReceiveCancellationAbortsBeforeRuntimeAssembly(t *
 		}
 
 		runtime, err := receiverFactory.Connect(ctx, clientCh, transferlanes.RouteRelay)
-		serveRes := <-served
-		if serveRes.err != nil {
-			t.Fatal(serveRes.err)
+		if serveErr := <-served; serveErr != nil {
+			t.Fatal(serveErr)
 		}
 		if runtime != nil {
 			runtime.Close()
@@ -311,28 +291,22 @@ func TestReceiverHandshakePostReceiveCancellationAbortsBeforeRuntimeAssembly(t *
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Connect err = %v, want %v", err, context.Canceled)
 		}
+		var boundary *transferfault.BoundaryError
+		if errors.As(err, &boundary) {
+			t.Fatalf("Connect cancellation unexpectedly wrapped in BoundaryError: %v", err)
+		}
 		if verifyCalls.Load() != 0 {
 			t.Fatalf("CatalogVerifier.Verify calls = %d, want 0", verifyCalls.Load())
 		}
 		if runtimeAssembled.Load() {
 			t.Fatal("Connect entered Runtime assembly after preload cancellation")
 		}
-		events := drainHandshakePreloadObservations(prod, cons)
-		if len(events) != 1 {
-			t.Fatalf("preload observations = %d, want 1", len(events))
-		}
-		wantCiphertext := uint32(preload.Len() + protocolsession.HandshakeRootPreloadTagBytes)
-		event := events[0]
-		if event.Outcome != sessionobs.HandshakeRootPreloadRejected ||
-			event.FailureReason != sessionobs.HandshakeRootPreloadFailureCanceled ||
-			event.CiphertextBytes != wantCiphertext ||
-			!event.ProtocolSession.Equal(serveRes.sessionID) ||
-			event.Lane != (session.LaneIdentity{ID: 1, Epoch: 0}) {
-			t.Fatalf("event = %+v, want rejected/canceled ciphertext=%d session=%x lane={1 0}", event, wantCiphertext, serveRes.sessionID)
+		if events := drainHandshakePreloadObservations(prod, cons); len(events) != 0 {
+			t.Fatalf("canceled preload admission emitted %d preload observations (%+v), want 0", len(events), events)
 		}
 	})
 
-	t.Run("with_preload_canceled_during_verify_returning_page_still_aborts_and_records_canceled", func(t *testing.T) {
+	t.Run("with_preload_canceled_during_verify_returning_page_aborts_and_omits_rejection_observation", func(t *testing.T) {
 		fixture := newVerticalFixture(t)
 		close(fixture.scanGate)
 		preload := makeRootPreload(t, fixture, 32)
@@ -374,9 +348,8 @@ func TestReceiverHandshakePostReceiveCancellationAbortsBeforeRuntimeAssembly(t *
 		}
 
 		runtime, err := receiverFactory.Connect(ctx, clientCh, transferlanes.RouteRelay)
-		serveRes := <-served
-		if serveRes.err != nil {
-			t.Fatal(serveRes.err)
+		if serveErr := <-served; serveErr != nil {
+			t.Fatal(serveErr)
 		}
 		if runtime != nil {
 			runtime.Close()
@@ -385,20 +358,15 @@ func TestReceiverHandshakePostReceiveCancellationAbortsBeforeRuntimeAssembly(t *
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Connect err = %v, want %v", err, context.Canceled)
 		}
+		var boundary *transferfault.BoundaryError
+		if errors.As(err, &boundary) {
+			t.Fatalf("Connect cancellation unexpectedly wrapped in BoundaryError: %v", err)
+		}
 		if runtimeAssembled.Load() {
 			t.Fatal("Connect entered Runtime assembly after post-Verify cancellation")
 		}
-		events := drainHandshakePreloadObservations(prod, cons)
-		if len(events) != 1 {
-			t.Fatalf("preload observations = %d, want 1", len(events))
-		}
-		wantCiphertext := uint32(preload.Len() + protocolsession.HandshakeRootPreloadTagBytes)
-		event := events[0]
-		if event.Outcome != sessionobs.HandshakeRootPreloadRejected ||
-			event.FailureReason != sessionobs.HandshakeRootPreloadFailureCanceled ||
-			event.CiphertextBytes != wantCiphertext ||
-			!event.ProtocolSession.Equal(serveRes.sessionID) {
-			t.Fatalf("event = %+v, want rejected/canceled ciphertext=%d session=%x", event, wantCiphertext, serveRes.sessionID)
+		if events := drainHandshakePreloadObservations(prod, cons); len(events) != 0 {
+			t.Fatalf("post-Verify canceled handshake emitted %d preload observations (%+v), want 0", len(events), events)
 		}
 	})
 }

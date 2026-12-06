@@ -399,22 +399,20 @@ func (factory *Factory) completeReceiverHandshake(
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
 	preloadedRoot, err := factory.admitPreloadedRoot(ctx, rootCatalogPreload)
-	// Enforce the caller/factory cancellation boundary even when ServerHello
-	// omits a root preload, so canceled handshakes destroy derived keys
-	// immediately instead of assembling a Runtime and emitting an omitted trace.
-	ctxErr := ctx.Err()
-	if err != nil || ctxErr != nil {
-		if rootCatalogPreload.Present() {
-			reason := sessionobs.HandshakeRootPreloadFailureCatalog
-			if ctxErr != nil {
-				reason = sessionobs.HandshakeRootPreloadFailureCanceled
-			}
-			factory.observeHandshakeRootPreloadFailure(keys.ProtocolSessionID(), lane, reason, ciphertextBytes, responseTime)
-		}
+	// Enforce the caller/factory cancellation boundary regardless of preload
+	// presence: local cancellation (including multi-relay race loss) destroys
+	// derived keys and ends an unsettled handshake without assembling a Runtime
+	// or fabricating a preload trace.
+	if ctxErr := ctx.Err(); ctxErr != nil {
 		keys.Destroy()
-		if ctxErr != nil {
-			return receiverHandshake{}, ctxErr
-		}
+		return receiverHandshake{}, ctxErr
+	}
+	if err != nil {
+		factory.observeHandshakeRootPreloadFailure(
+			keys.ProtocolSessionID(), lane,
+			sessionobs.HandshakeRootPreloadFailureCatalog, ciphertextBytes, responseTime,
+		)
+		keys.Destroy()
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
 	return receiverHandshake{

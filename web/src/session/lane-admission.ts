@@ -284,23 +284,14 @@ async function decodePreloadedRootWithTrace<T>(
   }
   let outcome: RootPreloadDecodeResult<T>
   try {
+    // Local cancellation (including multi-relay race loss) ends an unsettled
+    // handshake without fabricating a remote preload rejection trace.
     signal.throwIfAborted()
     if (rootPreload.mode !== 'request') {
       throw new SessionRuntimeError('session', 'Received root preload without a decode handler')
     }
     outcome = await rootPreload.decode(accepted.preloadedRootCatalog, signal)
     signal.throwIfAborted()
-  } catch (error) {
-    if (signal.aborted) {
-      emitPreloadRejected(protocolTrace, {
-        requested,
-        failureReason: 'canceled',
-        ciphertextBytes: accepted.rootPreloadCiphertextBytes,
-        handshakeRttMilliseconds,
-        sessionIdentity: accepted.keys,
-      })
-    }
-    throw error
   } finally {
     // Wipe raw decrypted catalog bytes immediately after decoding so neither
     // SessionKeys nor the long-lived runtime retains a second copy.

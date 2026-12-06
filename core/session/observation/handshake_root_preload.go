@@ -87,7 +87,6 @@ const (
 	HandshakeRootPreloadFailureInvalidLength
 	HandshakeRootPreloadFailureAuth
 	HandshakeRootPreloadFailureCatalog
-	HandshakeRootPreloadFailureCanceled
 )
 
 func (value HandshakeRootPreloadFailureReason) DiagnosticName() string {
@@ -102,8 +101,6 @@ func (value HandshakeRootPreloadFailureReason) DiagnosticName() string {
 		return "auth_failed"
 	case HandshakeRootPreloadFailureCatalog:
 		return "catalog_invalid"
-	case HandshakeRootPreloadFailureCanceled:
-		return "canceled"
 	default:
 		return "unknown_" + strconv.FormatUint(uint64(value), 10)
 	}
