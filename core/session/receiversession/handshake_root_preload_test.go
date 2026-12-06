@@ -54,8 +54,12 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rootPreloadState, err := sendersession.RootCatalogPreloadReady(rootPreload)
+	if err != nil {
+		t.Fatal(err)
+	}
 	senderConfig := fixture.senderConfig
-	senderConfig.RootCatalogPreload = rootPreload
+	senderConfig.RootCatalogPreload = rootPreloadState
 	senderConfig.Catalog = sendersession.CatalogFactoryFunc(func() (*catalogflow.AddressedSenderService, error) {
 		return catalogflow.NewAddressedSenderService(fixture.share, countingRootPageSource{
 			root:    fixture.syntheticRoot,
@@ -214,11 +218,15 @@ func TestHandshakeRootPreloadOptOutAndUnsolicitedRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rootPreloadState, err := sendersession.RootCatalogPreloadReady(rootPreload)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	t.Run("opt_out_omits_preload_and_keeps_177_byte_server_hello", func(t *testing.T) {
 		var rootCatalogRequests atomic.Int32
 		senderConfig := fixture.senderConfig
-		senderConfig.RootCatalogPreload = rootPreload
+		senderConfig.RootCatalogPreload = rootPreloadState
 		senderConfig.Catalog = sendersession.CatalogFactoryFunc(func() (*catalogflow.AddressedSenderService, error) {
 			return catalogflow.NewAddressedSenderService(fixture.share, countingRootPageSource{
 				root:    fixture.syntheticRoot,
@@ -605,8 +613,12 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		preloadState, err := sendersession.RootCatalogPreloadReady(preload)
+		if err != nil {
+			t.Fatal(err)
+		}
 		senderConfig := fixture.senderConfig
-		senderConfig.RootCatalogPreload = preload
+		senderConfig.RootCatalogPreload = preloadState
 		senderConfig.ProtocolObservations = senderProd
 		senderFactory, err := sendersession.NewFactory(senderConfig)
 		if err != nil {
@@ -653,24 +665,28 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 	})
 
 	t.Run("opt_out_and_sender_omitted_record_distinct_reasons", func(t *testing.T) {
+		exceedsLimitState, err := sendersession.RootCatalogPreloadOmitted(sendersession.RootCatalogPreloadExceedsLimit)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, tc := range []struct {
 			name            string
 			preloadPolicy   RootPreloadPolicy
-			senderOmission  sessionobs.HandshakeRootPreloadOmissionReason
+			senderPreload   sendersession.RootCatalogPreloadState
 			wantSenderCause sessionobs.HandshakeRootPreloadOmissionReason
 			wantRecvCause   sessionobs.HandshakeRootPreloadOmissionReason
 		}{
 			{
 				name:            "opt_out",
 				preloadPolicy:   RootPreloadOmit,
-				senderOmission:  sessionobs.HandshakeRootPreloadOmissionNone,
+				senderPreload:   sendersession.RootCatalogPreloadState{},
 				wantSenderCause: sessionobs.HandshakeRootPreloadOmissionNotRequested,
 				wantRecvCause:   sessionobs.HandshakeRootPreloadOmissionNotRequested,
 			},
 			{
 				name:            "sender_exceeds_limit",
 				preloadPolicy:   RootPreloadRequest,
-				senderOmission:  sessionobs.HandshakeRootPreloadOmissionExceedsLimit,
+				senderPreload:   exceedsLimitState,
 				wantSenderCause: sessionobs.HandshakeRootPreloadOmissionExceedsLimit,
 				wantRecvCause:   sessionobs.HandshakeRootPreloadOmissionSenderOmitted,
 			},
@@ -689,7 +705,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 				}
 
 				senderConfig := fixture.senderConfig
-				senderConfig.RootCatalogPreloadOmission = tc.senderOmission
+				senderConfig.RootCatalogPreload = tc.senderPreload
 				senderConfig.ProtocolObservations = senderProd
 				senderFactory, err := sendersession.NewFactory(senderConfig)
 				if err != nil {
@@ -925,10 +941,11 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 			t.Fatalf("budget seed failure event = %+v", events)
 		}
 
-		badSender := fixture.senderConfig
-		badSender.RootCatalogPreloadOmission = sessionobs.HandshakeRootPreloadOmissionSenderOmitted
-		if _, err := sendersession.NewFactory(badSender); !errors.Is(err, session.ErrRuntimeConfig) {
-			t.Fatalf("invalid sender omission config err = %v, want ErrRuntimeConfig", err)
+		if _, err := sendersession.RootCatalogPreloadOmitted(sendersession.RootCatalogPreloadOmission(99)); !errors.Is(err, session.ErrRuntimeConfig) {
+			t.Fatalf("invalid sender omission err = %v, want ErrRuntimeConfig", err)
+		}
+		if _, err := sendersession.RootCatalogPreloadReady(protocolsession.PreloadedRootCatalog{}); !errors.Is(err, session.ErrRuntimeConfig) {
+			t.Fatalf("empty ready preload err = %v, want ErrRuntimeConfig", err)
 		}
 	})
 }

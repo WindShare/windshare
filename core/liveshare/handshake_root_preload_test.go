@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/session/catalogflow"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
+	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 )
 
@@ -250,12 +251,13 @@ func TestPreparedSenderPreloadsSinglePageSyntheticRootAndFallsBackWhenMultiPage(
 		if _, err := store.CommitSyntheticRoot(context.Background(), commit, startupBudget); err != nil {
 			t.Fatal(err)
 		}
-		preload, omission, err := extractHandshakeRootPreload(context.Background(), store, syntheticRoot)
+		preloadState, err := extractHandshakeRootPreload(context.Background(), store, syntheticRoot)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if preload.Present() || omission != sessionobs.HandshakeRootPreloadOmissionExceedsLimit {
-			t.Fatalf("extractHandshakeRootPreload = (present=%v, omission=%v), want (false, exceeds_limit)", preload.Present(), omission)
+		omission, omitted := preloadState.Omission()
+		if preloadState.Present() || !omitted || omission != sendersession.RootCatalogPreloadExceedsLimit {
+			t.Fatalf("extractHandshakeRootPreload = (present=%v, omission=%v, omitted=%v), want (false, exceeds_limit, true)", preloadState.Present(), omission, omitted)
 		}
 	})
 

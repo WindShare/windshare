@@ -37,33 +37,26 @@ func (value HandshakeRootPreloadOutcome) DiagnosticName() string {
 	}
 }
 
-// HandshakeRootPreloadOmissionReason records why ServerHello carried no root
-// preload. Wire ServerHello intentionally carries only a zero length; sender
-// local traces record the concrete preparation cause (multi-page / over-limit)
-// while receiver traces record sender_omitted or not_requested.
+// HandshakeRootPreloadOmissionReason is the diagnostic vocabulary for the
+// handshake_root_preload omission_reason trace field across sender and receiver
+// roles. Wire ServerHello intentionally carries only a zero length; sender
+// local traces record the concrete preparation cause (multi_page / exceeds_limit
+// / unavailable) while receiver traces record sender_omitted or not_requested.
+// Sender preparation configuration models its closed subset separately so
+// non-preparation values remain unrepresentable there.
 type HandshakeRootPreloadOmissionReason uint8
 
 const (
 	HandshakeRootPreloadOmissionNone HandshakeRootPreloadOmissionReason = iota
+	// Protocol request flag: ClientHello did not request root preload.
 	HandshakeRootPreloadOmissionNotRequested
+	// Receiver observation: ClientHello requested preload, wire ServerHello carried zero length.
 	HandshakeRootPreloadOmissionSenderOmitted
+	// Sender preparation outcomes emitted only in local sender traces.
 	HandshakeRootPreloadOmissionMultiPage
 	HandshakeRootPreloadOmissionExceedsLimit
 	HandshakeRootPreloadOmissionUnavailable
 )
-
-// IsSenderPreparationOmission reports whether the reason is a valid sender-side
-// reason for omitting root preload when a receiver requests it.
-func (value HandshakeRootPreloadOmissionReason) IsSenderPreparationOmission() bool {
-	switch value {
-	case HandshakeRootPreloadOmissionMultiPage,
-		HandshakeRootPreloadOmissionExceedsLimit,
-		HandshakeRootPreloadOmissionUnavailable:
-		return true
-	default:
-		return false
-	}
-}
 
 func (value HandshakeRootPreloadOmissionReason) DiagnosticName() string {
 	switch value {

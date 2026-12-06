@@ -155,13 +155,4 @@ func TestDiagnosticHandshakeRootPreloadProjectsSafeFactsAndCorrelation(t *testin
 		preSessionRejected.Payload().Get("handshake_rtt_ms").Uint() != 0 {
 		t.Fatalf("pre-session rejection payload mismatch: %+v", preSessionRejected)
 	}
-
-	if !HandshakeRootPreloadOmissionMultiPage.IsSenderPreparationOmission() ||
-		!HandshakeRootPreloadOmissionExceedsLimit.IsSenderPreparationOmission() ||
-		!HandshakeRootPreloadOmissionUnavailable.IsSenderPreparationOmission() ||
-		HandshakeRootPreloadOmissionNotRequested.IsSenderPreparationOmission() ||
-		HandshakeRootPreloadOmissionSenderOmitted.IsSenderPreparationOmission() ||
-		HandshakeRootPreloadOmissionNone.IsSenderPreparationOmission() {
-		t.Fatal("IsSenderPreparationOmission classification mismatch")
-	}
 }
