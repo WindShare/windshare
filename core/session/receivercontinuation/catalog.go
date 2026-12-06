@@ -29,7 +29,7 @@ func (policy cursorOpenPolicy) cachePolicy() receiversession.DirectoryCachePolic
 	case cursorOpenLive:
 		return receiversession.DirectoryCacheBypass
 	case cursorOpenShapeProbe:
-		return receiversession.DirectoryCacheImmutableOnly
+		return receiversession.DirectoryCachePreservePrefetch
 	default:
 		return receiversession.DirectoryCacheConsumePrefetch
 	}

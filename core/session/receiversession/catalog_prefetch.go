@@ -133,7 +133,7 @@ func (source prefetchRecordingCatalog) OpenDirectoryPages(
 	directory catalog.DirectoryID,
 ) (catalog.DirectoryPageCursor, error) {
 	cursor, err := source.dependencies.OpenDirectoryPagesWithPolicy(
-		ctx, directory, catalog.PageReadOnDemand, DirectoryCacheImmutableOnly,
+		ctx, directory, catalog.PageReadOnDemand, DirectoryCachePreservePrefetch,
 	)
 	if err != nil {
 		return nil, err

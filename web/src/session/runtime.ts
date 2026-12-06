@@ -126,15 +126,23 @@ export class ReceiverSessionRuntime {
     return lane.classifyCapacityWait(cause)
   }
 
-  get initialLaneId(): number { return this.keys.initialLaneId }
-  get isClosed(): boolean { return this.#closed }
+  get initialLaneId(): number {
+    return this.keys.initialLaneId
+  }
+
+  get isClosed(): boolean {
+    return this.#closed
+  }
+
   get hasAttachedLanes(): boolean { return this.#lanes.size > 0 }
 
   availableLaneIds(): readonly number[] {
     return Object.freeze([...this.#lanes.values()].filter(lane => lane.available).map(lane => lane.id))
   }
 
-  laneEpoch(laneId: number): number | undefined { return this.#lanes.get(laneId)?.epoch }
+  laneEpoch(laneId: number): number | undefined {
+    return this.#lanes.get(laneId)?.epoch
+  }
 
   probeLiveness(options?: ChannelLivenessProbeOptions): void {
     for (const lane of this.#lanes.values()) {

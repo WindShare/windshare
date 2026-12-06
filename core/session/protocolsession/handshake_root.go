@@ -25,9 +25,10 @@ const (
 	handshakeRootCatalogAADDomain = handshakeRootCatalogLabel + "\x00"
 )
 
-// PreloadedRootCatalog carries an optional canonical single-page synthetic-root
-// CatalogPage payload exchanged during the v4 handshake. Its zero value
-// represents an absent preload.
+// PreloadedRootCatalog carries an optional size-bounded opaque root-preload
+// payload exchanged during the v4 handshake (canonically a single-page
+// synthetic-root CatalogPage authenticated outside protocolsession). Its zero
+// value represents an absent preload.
 type PreloadedRootCatalog struct {
 	payload []byte
 }
@@ -83,8 +84,9 @@ func (e *ServerHelloPreloadError) CiphertextBytes() uint32 {
 	return e.ciphertextBytes
 }
 
-// NewPreloadedRootCatalog validates and clones a canonical single-page
-// synthetic-root CatalogPage payload within MaxHandshakeRootPreloadBytes.
+// NewPreloadedRootCatalog validates that payload is non-empty and within
+// MaxHandshakeRootPreloadBytes and returns a cloned opaque preload payload.
+// Catalog CBOR and signature validation happens outside protocolsession.
 func NewPreloadedRootCatalog(payload []byte) (PreloadedRootCatalog, error) {
 	if len(payload) == 0 || len(payload) > MaxHandshakeRootPreloadBytes {
 		return PreloadedRootCatalog{}, ErrHandshakeInput

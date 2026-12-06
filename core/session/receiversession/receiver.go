@@ -250,7 +250,6 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 	if err != nil {
 		return nil, err
 	}
-	factory.observeHandshakeRootPreloadSuccess(keys.ProtocolSessionID(), handshake, handshake.preloadedRoot != nil)
 	sessionReassembly, err := contentflow.NewReassemblyAccount(
 		fmt.Sprintf("receiver-%x", keys.ProtocolSessionID()),
 		contentflow.ReassemblyLimits{
@@ -324,6 +323,9 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 	lanesTransferred = true
 	brokerTransferred = true
 	leaseTransferred = true
+	// Emit handshake preload settlement only after all fallible Connect assembly
+	// succeeds, while still preceding runtime startup events.
+	factory.observeHandshakeRootPreloadSuccess(keys.ProtocolSessionID(), handshake, handshake.preloadedRoot != nil)
 	receiver.startReceiver()
 	started = true
 	return receiver, nil

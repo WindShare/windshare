@@ -115,7 +115,7 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	}
 
 	// Non-root directories still record into one-shot prefetch normally.
-	// DirectoryCacheImmutableOnly must preserve one-shot prefetch for non-root dirs
+	// DirectoryCachePreservePrefetch must preserve one-shot prefetch for non-root dirs
 	// while DirectoryCacheConsumePrefetch consumes it with 0 RPCs.
 	childFileEntry, err := catalog.NewFileEntry(fixture.fileID, "child.bin", 1, catalog.ModifiedTime{})
 	if err != nil {
@@ -138,10 +138,10 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	}
 	receiver.RecordPrefetchedDirectory(fixture.directoryID, []catalog.CatalogPage{childPage})
 	liveChildCursor, err := deps.OpenDirectoryPagesWithPolicy(
-		context.Background(), fixture.directoryID, catalog.PageReadOnDemand, DirectoryCacheImmutableOnly,
+		context.Background(), fixture.directoryID, catalog.PageReadOnDemand, DirectoryCachePreservePrefetch,
 	)
 	if err != nil {
-		t.Fatalf("DirectoryCacheImmutableOnly(non-root) open err = %v", err)
+		t.Fatalf("DirectoryCachePreservePrefetch(non-root) open err = %v", err)
 	}
 	_ = liveChildCursor.Close()
 	consumedChildCursor, err := deps.OpenDirectoryPages(context.Background(), fixture.directoryID, catalog.PageReadOnDemand)
@@ -150,13 +150,13 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	}
 	consumedChildPage, hasChild, err := consumedChildCursor.Next(context.Background())
 	if err != nil || !hasChild || consumedChildPage.Commitment() != childPage.Commitment() {
-		t.Fatalf("OpenDirectoryPages(non-root) after immutable-only open = (%v, %v)", hasChild, err)
+		t.Fatalf("OpenDirectoryPages(non-root) after preserve-prefetch open = (%v, %v)", hasChild, err)
 	}
 	_ = consumedChildCursor.Close()
 
 	// Invalid DirectoryCachePolicy fails closed with ErrInvalidRequest.
 	invalidPolicy := DirectoryCachePolicy(99)
-	if !DirectoryCacheConsumePrefetch.Valid() || !DirectoryCacheImmutableOnly.Valid() || !DirectoryCacheBypass.Valid() || invalidPolicy.Valid() {
+	if !DirectoryCacheConsumePrefetch.Valid() || !DirectoryCachePreservePrefetch.Valid() || !DirectoryCacheBypass.Valid() || invalidPolicy.Valid() {
 		t.Fatal("DirectoryCachePolicy.Valid returned unexpected result")
 	}
 	if _, err := deps.OpenDirectoryPagesWithPolicy(
@@ -165,19 +165,19 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 		t.Fatalf("invalid DirectoryCachePolicy err = %v, want %v", err, catalogflow.ErrInvalidRequest)
 	}
 
-	// DirectoryCacheImmutableOnly and OpenDirectoryPages (DirectoryCacheConsumePrefetch)
+	// DirectoryCachePreservePrefetch and OpenDirectoryPages (DirectoryCacheConsumePrefetch)
 	// both serve preloaded syntheticRoot with 0 RPCs.
-	immutableCursor, err := deps.OpenDirectoryPagesWithPolicy(
-		context.Background(), fixture.syntheticRoot, catalog.PageReadOnDemand, DirectoryCacheImmutableOnly,
+	preserveCursor, err := deps.OpenDirectoryPagesWithPolicy(
+		context.Background(), fixture.syntheticRoot, catalog.PageReadOnDemand, DirectoryCachePreservePrefetch,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	immutablePage, hasImmutablePage, err := immutableCursor.Next(context.Background())
-	if err != nil || !hasImmutablePage || immutablePage.Commitment() != rootPage.Commitment() {
-		t.Fatalf("DirectoryCacheImmutableOnly(syntheticRoot) = (%v, %v)", hasImmutablePage, err)
+	preservePage, hasPreservePage, err := preserveCursor.Next(context.Background())
+	if err != nil || !hasPreservePage || preservePage.Commitment() != rootPage.Commitment() {
+		t.Fatalf("DirectoryCachePreservePrefetch(syntheticRoot) = (%v, %v)", hasPreservePage, err)
 	}
-	_ = immutableCursor.Close()
+	_ = preserveCursor.Close()
 	cursor, err := deps.OpenDirectoryPages(context.Background(), fixture.syntheticRoot, catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatal(err)
@@ -1017,6 +1017,58 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 					t.Fatalf("tampered header emitted %d preload observations, want 0", len(events))
 				}
 			})
+		}
+	})
+
+	t.Run("post_handshake_connect_failure_omits_admitted_observation", func(t *testing.T) {
+		fixture := newVerticalFixture(t)
+		close(fixture.scanGate)
+		preload := newRootPreload(t, fixture, 25)
+		clientCh, serverCh := newMemoryChannelPair()
+		defer serverCh.Close()
+		defer clientCh.Close()
+		served := make(chan error, 1)
+		go func() {
+			encoded := <-serverCh.Recv()
+			sender := fixture.senderConfig
+			replay, _ := protocolsession.NewClientHelloReplayGuard(8, nil)
+			clientHello, err := replay.AcceptClientHello(encoded, sender.ShareInstance, sender.SessionAuthKey)
+			if err != nil {
+				served <- err
+				return
+			}
+			senderPriv, _ := ecdh.X25519().NewPrivateKey(bytes.Repeat([]byte{0x79}, protocolsession.X25519KeyBytes))
+			serverHello, keys, err := protocolsession.SealServerHello(
+				clientHello, make([]byte, protocolsession.HandshakeNonceBytes), senderPriv, 1,
+				sender.SenderPrivateKey, sender.SessionAuthKey, preload,
+			)
+			if err != nil {
+				served <- err
+				return
+			}
+			keys.Destroy()
+			served <- serverCh.Send(t.Context(), framechannel.Frame(serverHello.Encoded()))
+		}()
+		prod, cons, err := observationstream.New[sessionobs.ProtocolObservation](16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receiverConfig := fixture.receiverConfig
+		receiverConfig.RootPreloadPolicy = RootPreloadRequest
+		receiverConfig.ProtocolObservations = prod
+		receiverFactory, err := NewFactory(receiverConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = receiverFactory.Connect(t.Context(), clientCh, transferlanes.Route(99))
+		if serveErr := <-served; serveErr != nil {
+			t.Fatal(serveErr)
+		}
+		if !errors.Is(err, transferlanes.ErrInvalid) {
+			t.Fatalf("Connect err = %v, want %v", err, transferlanes.ErrInvalid)
+		}
+		if events := drainHandshakePreloadObservations(prod, cons); len(events) != 0 {
+			t.Fatalf("failed post-handshake Connect emitted %d preload observations, want 0", len(events))
 		}
 	})
 

@@ -69,6 +69,9 @@ export async function admitPreloadedRootPayload(
       'Preloaded synthetic-root directory is already loaded',
     )
   }
+  // The tighter 16 KiB handshake frame ceiling is enforced in session/transcript
+  // before decryption; keep catalog/ decoupled from session/ and enforce the
+  // catalog-layer page payload ceiling here.
   if (payload.byteLength === 0 || payload.byteLength > MAX_CATALOG_PAYLOAD_BYTES) {
     throw new CborError('Preloaded synthetic-root payload exceeds its limit')
   }

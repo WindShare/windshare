@@ -161,10 +161,10 @@ const (
 	// synthetic root when present, else consumes a one-shot prefetched directory
 	// snapshot, else opens a live cursor.
 	DirectoryCacheConsumePrefetch DirectoryCachePolicy = iota
-	// DirectoryCacheImmutableOnly reuses an immutable handshake-preloaded
-	// synthetic root without consuming one-shot prefetched snapshots, falling
-	// back to a live cursor for every other directory.
-	DirectoryCacheImmutableOnly
+	// DirectoryCachePreservePrefetch reuses a handshake-preloaded synthetic root
+	// without consuming one-shot prefetched snapshots, falling back to a live
+	// cursor for every other directory.
+	DirectoryCachePreservePrefetch
 	// DirectoryCacheBypass skips all session-level directory caches and always
 	// opens a live cursor directly on the catalog client.
 	DirectoryCacheBypass
