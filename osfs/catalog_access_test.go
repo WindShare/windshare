@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
@@ -142,7 +143,13 @@ func TestCatalogSelectionRejectsUnreadableExplicitRoots(t *testing.T) {
 	}
 }
 
-func runDirectoryScanErrorThroughStore(t *testing.T, scanErr error) *catalog.DirectoryFailure {
+type fixedCatalogClock struct {
+	now time.Time
+}
+
+func (c *fixedCatalogClock) Now() time.Time { return c.now }
+
+func newCatalogAccessTestStore(t *testing.T, clock catalog.Clock) (*catalog.CatalogStore, *catalog.BudgetAccount, catalog.DirectoryID) {
 	t.Helper()
 	share := catalog.ShareInstance{1}
 	root := catalog.DirectoryID{2}
@@ -166,6 +173,7 @@ func runDirectoryScanErrorThroughStore(t *testing.T, scanErr error) *catalog.Dir
 		ShareInstance: share,
 		ProcessBudget: processBudget,
 		ShareBudget:   shareBudget,
+		Clock:         clock,
 		FailureEncoder: catalog.FailureEncoderFunc(func(record catalog.DirectoryFailureRecord) (catalog.FailurePayload, error) {
 			return catalog.NewFailurePayload([]byte{byte(record.Kind())})
 		}),
@@ -196,7 +204,13 @@ func runDirectoryScanErrorThroughStore(t *testing.T, scanErr error) *catalog.Dir
 	if _, err := store.CommitSyntheticRoot(t.Context(), commit, sessionBudget); err != nil {
 		t.Fatal(err)
 	}
-	_, err = store.ListChildren(t.Context(), sub, sessionBudget, catalog.ScanOptions{}, catalog.DirectoryScannerFunc(func(context.Context, catalog.ScanRequest) (catalog.ScanResult, error) {
+	return store, sessionBudget, sub
+}
+
+func runDirectoryScanErrorThroughStore(t *testing.T, scanErr error) *catalog.DirectoryFailure {
+	t.Helper()
+	store, sessionBudget, sub := newCatalogAccessTestStore(t, nil)
+	_, err := store.ListChildren(t.Context(), sub, sessionBudget, catalog.ScanOptions{}, catalog.DirectoryScannerFunc(func(context.Context, catalog.ScanRequest) (catalog.ScanResult, error) {
 		return catalog.ScanResult{}, scanErr
 	}))
 	var failure *catalog.DirectoryFailure
@@ -271,31 +285,52 @@ func TestClassifyDirectoryOpenRootAndHandleErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown OS errors default to permanent IO rather than stale", func(t *testing.T) {
-		for _, cause := range []error{errors.New("unrecognized filesystem failure"), fs.ErrClosed} {
-			err := classifyDirectoryScanError(cause)
-			if errors.Is(err, catalog.ErrDirectoryStale) {
-				t.Fatalf("unknown error %v misclassified as stale: %v", cause, err)
+	t.Run("unknown OS errors default to retryable transient IO and recover after cooldown", func(t *testing.T) {
+		cause := errors.New("unrecognized filesystem failure")
+		classified := classifyDirectoryScanError(cause)
+		if errors.Is(classified, catalog.ErrDirectoryStale) {
+			t.Fatalf("unknown error %v misclassified as stale: %v", cause, classified)
+		}
+		if !errors.Is(classified, cause) {
+			t.Fatalf("unknown error lost cause %v: %v", cause, classified)
+		}
+		clock := &fixedCatalogClock{now: time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)}
+		store, sessionBudget, sub := newCatalogAccessTestStore(t, clock)
+		attempts := 0
+		scanner := catalog.DirectoryScannerFunc(func(context.Context, catalog.ScanRequest) (catalog.ScanResult, error) {
+			attempts++
+			if attempts == 1 {
+				return catalog.ScanResult{}, classified
 			}
-			if !errors.Is(err, cause) {
-				t.Fatalf("unknown error lost cause %v: %v", cause, err)
-			}
-			failure := runDirectoryScanErrorThroughStore(t, err)
-			if failure.Kind != catalog.FailureKindPermanentIO || failure.Transient {
-				t.Fatalf("unknown error %v = %+v, want permanent FailureKindPermanentIO", cause, failure)
-			}
+			return catalog.ScanResult{}, nil
+		})
+		_, err := store.ListChildren(t.Context(), sub, sessionBudget, catalog.ScanOptions{Retry: true}, scanner)
+		var failure *catalog.DirectoryFailure
+		if !errors.As(err, &failure) || failure == nil ||
+			failure.Kind != catalog.FailureKindTransientIO || !failure.Transient {
+			t.Fatalf("first attempt err = %v (failure=%+v), want retryable FailureKindTransientIO", err, failure)
+		}
+		clock.now = clock.now.Add(failure.RetryAfter)
+		if _, err := store.ListChildren(t.Context(), sub, sessionBudget, catalog.ScanOptions{Retry: true}, scanner); err != nil {
+			t.Fatalf("retry after cooldown failed instead of recovering: %v", err)
+		}
+		if attempts != 2 {
+			t.Fatalf("scanner attempts = %d, want 2", attempts)
 		}
 	})
 
-	t.Run("permanent policy errors do not masquerade as stale or transient IO", func(t *testing.T) {
-		for _, cause := range []error{errSourceCloudPlaceholder, content.ErrUnsupportedStability} {
+	t.Run("permanent policy and handle errors do not masquerade as stale or transient IO", func(t *testing.T) {
+		for _, cause := range []error{errSourceCloudPlaceholder, content.ErrUnsupportedStability, fs.ErrClosed, fs.ErrInvalid} {
 			err := classifyDirectoryScanError(cause)
 			if errors.Is(err, catalog.ErrDirectoryStale) {
-				t.Fatalf("permanent policy error %v misclassified as stale: %v", cause, err)
+				t.Fatalf("permanent error %v misclassified as stale: %v", cause, err)
+			}
+			if !errors.Is(err, cause) {
+				t.Fatalf("permanent error lost cause %v: %v", cause, err)
 			}
 			failure := runDirectoryScanErrorThroughStore(t, err)
 			if failure.Kind != catalog.FailureKindPermanentIO || failure.Transient {
-				t.Fatalf("policy failure for %v = %+v, want permanent FailureKindPermanentIO", cause, failure)
+				t.Fatalf("permanent failure for %v = %+v, want permanent FailureKindPermanentIO", cause, failure)
 			}
 		}
 	})
@@ -351,7 +386,7 @@ func TestClassifyDirectoryOpenRootAndHandleErrors(t *testing.T) {
 	})
 }
 
-func TestScanDirectoryReplacementsClassifyAsStaleWhileHealthyDirUnknownOpenStaysPermanentIO(t *testing.T) {
+func TestScanDirectoryReplacementsClassifyAsStaleWhileHealthyDirUnknownOpenStaysTransientIO(t *testing.T) {
 	newNestedFixture := func(t *testing.T) (string, *SelectedCatalogSource, catalog.NodeRecord, catalog.NodeRecord) {
 		t.Helper()
 		root := t.TempDir()
@@ -438,7 +473,7 @@ func TestScanDirectoryReplacementsClassifyAsStaleWhileHealthyDirUnknownOpenStays
 		}
 	})
 
-	t.Run("unclassified open error on an intact directory stays permanent IO", func(t *testing.T) {
+	t.Run("unclassified open error on an intact directory stays retryable transient IO", func(t *testing.T) {
 		root := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(root, "a", "b"), 0o700); err != nil {
 			t.Fatal(err)
@@ -454,8 +489,8 @@ func TestScanDirectoryReplacementsClassifyAsStaleWhileHealthyDirUnknownOpenStays
 			t.Fatalf("intact directory unknown error misclassified as stale: %v", classified)
 		}
 		failure := runDirectoryScanErrorThroughStore(t, classified)
-		if failure.Kind != catalog.FailureKindPermanentIO || failure.Transient {
-			t.Fatalf("failure = %+v, want permanent FailureKindPermanentIO", failure)
+		if failure.Kind != catalog.FailureKindTransientIO || !failure.Transient {
+			t.Fatalf("failure = %+v, want retryable FailureKindTransientIO", failure)
 		}
 	})
 }

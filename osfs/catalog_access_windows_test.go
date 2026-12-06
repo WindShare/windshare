@@ -94,6 +94,8 @@ func TestClassifyWindowsDirectoryScanErrors(t *testing.T) {
 		windows.ERROR_SEM_TIMEOUT,
 		windows.ERROR_UNEXP_NET_ERR,
 		windows.ERROR_BAD_NETPATH,
+		windows.ERROR_BAD_NET_NAME,
+		windows.ERROR_NO_NETWORK,
 		windows.ERROR_NETWORK_BUSY,
 		windows.ERROR_DEV_NOT_EXIST,
 		windows.ERROR_NETNAME_DELETED,
@@ -106,6 +108,11 @@ func TestClassifyWindowsDirectoryScanErrors(t *testing.T) {
 		windows.ERROR_RETRY,
 		windows.ERROR_SHARING_VIOLATION,
 		windows.ERROR_LOCK_VIOLATION,
+		windows.ERROR_WRONG_DISK,
+		windows.ERROR_CANT_ACCESS_FILE,
+		windows.ERROR_CLOUD_FILE_NETWORK_UNAVAILABLE,
+		windows.ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING,
+		windows.ERROR_CLOUD_FILE_REQUEST_TIMEOUT,
 	} {
 		t.Run(fmt.Sprintf("transient/%v", cause), func(t *testing.T) {
 			err := classifyDirectoryScanError(&fs.PathError{Op: "openat", Path: "sub", Err: cause})
@@ -122,8 +129,12 @@ func TestClassifyWindowsDirectoryScanErrors(t *testing.T) {
 	for _, cause := range []error{
 		windows.ERROR_FILENAME_EXCED_RANGE,
 		windows.ERROR_INVALID_NAME,
-		windows.ERROR_CANT_ACCESS_FILE,
-		windows.ERROR_WRONG_DISK,
+		windows.ERROR_INVALID_HANDLE,
+		windows.ERROR_INVALID_FUNCTION,
+		windows.ERROR_NOT_SUPPORTED,
+		windows.ERROR_CALL_NOT_IMPLEMENTED,
+		windows.ERROR_INVALID_PARAMETER,
+		syscall.ENAMETOOLONG,
 	} {
 		t.Run(fmt.Sprintf("permanent_io/%v", cause), func(t *testing.T) {
 			err := classifyDirectoryScanError(&fs.PathError{Op: "openat", Path: "sub", Err: cause})
@@ -136,6 +147,17 @@ func TestClassifyWindowsDirectoryScanErrors(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("joined bad netpath and file not found stays stale", func(t *testing.T) {
+		err := classifyDirectoryScanError(errors.Join(windows.ERROR_BAD_NETPATH, windows.ERROR_FILE_NOT_FOUND))
+		if !errors.Is(err, catalog.ErrDirectoryStale) {
+			t.Fatalf("joined error = %v, want ErrDirectoryStale", err)
+		}
+		failure := runDirectoryScanErrorThroughStore(t, err)
+		if failure.Kind != catalog.FailureKindStale || failure.Transient {
+			t.Fatalf("failure = %+v, want permanent FailureKindStale", failure)
+		}
+	})
 }
 
 func TestScanDirectoryWindowsJunctionReplacementClassifiesAsStale(t *testing.T) {

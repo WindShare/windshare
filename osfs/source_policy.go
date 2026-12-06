@@ -84,63 +84,74 @@ type selectedLinkResolution struct {
 }
 
 // classifyDirectoryScanError classifies directory-level scan failures using
-// positive evidence: only explicit missing, type-change, or stale-handle errors
-// become catalog.ErrDirectoryStale (which persists a terminal source-changed
-// state on receivers). Unknown OS or filesystem errors fail permanently as
-// unavailable (FailureKindPermanentIO) instead of falsely asserting source drift.
+// positive evidence: only proven missing, type-change, or stale-handle errors
+// become catalog.ErrDirectoryStale; only fs.ErrPermission becomes permanent
+// permission denial; and only explicit policy or structural OS errors become
+// permanent FailureKindPermanentIO. Unclassified OS/driver errors default to
+// retryable FailureKindTransientIO because CatalogStore replays non-retryable
+// failures to all receivers for the share lifetime, so an unlisted FUSE,
+// removable-drive, or network-mount glitch must not permanently poison a
+// directory.
 func classifyDirectoryScanError(err error) error {
-	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return err
-	case errors.Is(err, fs.ErrPermission):
-		return catalog.NewPermanentScanError(err)
-	case isStaleDirectoryScanError(err):
-		if errors.Is(err, catalog.ErrDirectoryStale) {
-			return catalog.NewPermanentScanError(err)
-		}
-		return catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
-	case errors.Is(err, errSourceCloudPlaceholder), errors.Is(err, content.ErrUnsupportedStability):
-		return catalog.NewPermanentScanError(err)
-	case isTransientDirectoryScanError(err):
-		return catalog.NewTransientScanError(err, 0)
-	default:
-		return catalog.NewPermanentScanError(err)
+	if classified, known := classifyKnownDirectoryScanError(err); known {
+		return classified
 	}
+	return catalog.NewTransientScanError(err, 0)
 }
 
 // classifyDirectoryOpenError classifies selected.authority.OpenRoot(path)
 // failures. Go's os.Root.OpenRoot reports some genuine replacements with
-// unexported errors (such as "not a directory" on Unix when a directory becomes
-// a regular file, or errPathEscapes when replaced by a link pointing outside
-// the root), so unclassified failures probe path segments without following
-// links or recalling cloud placeholders before falling back to PermanentIO.
+// unexported errors (such as "not a directory" when a directory becomes a
+// regular file, or errPathEscapes when replaced by a link pointing outside the
+// root), so unclassified failures probe path segments without following links
+// or recalling cloud placeholders before falling back to TransientIO.
 func classifyDirectoryOpenError(authority *os.Root, path string, err error) error {
+	if classified, known := classifyKnownDirectoryScanError(err); known {
+		return classified
+	}
+	switch probeDirectoryOpenFailure(authority, path) {
+	case directoryOpenProbeDrifted:
+		return catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+	case directoryOpenProbeCloudPlaceholder:
+		return catalog.NewPermanentScanError(errors.Join(errSourceCloudPlaceholder, err))
+	default:
+		return catalog.NewTransientScanError(err, 0)
+	}
+}
+
+func classifyKnownDirectoryScanError(err error) (error, bool) {
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return err
-	case errors.Is(err, fs.ErrPermission),
-		isStaleDirectoryScanError(err),
-		errors.Is(err, errSourceCloudPlaceholder),
-		errors.Is(err, content.ErrUnsupportedStability),
-		isTransientDirectoryScanError(err):
-		return classifyDirectoryScanError(err)
+		return err, true
+	case errors.Is(err, fs.ErrPermission):
+		return catalog.NewPermanentScanError(err), true
+	case isStaleDirectoryScanError(err):
+		if errors.Is(err, catalog.ErrDirectoryStale) {
+			return catalog.NewPermanentScanError(err), true
+		}
+		return catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err)), true
+	case isPermanentDirectoryScanError(err):
+		return catalog.NewPermanentScanError(err), true
+	default:
+		return nil, false
 	}
-	if probeDirectoryPathDrift(authority, path) {
-		return catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
-	}
-	return catalog.NewPermanentScanError(err)
 }
 
 func isStaleDirectoryScanError(err error) bool {
 	if errors.Is(err, catalog.ErrDirectoryStale) {
 		return true
 	}
-	// On Windows, Go's syscall.Errno.Is maps ERROR_BAD_NETPATH to fs.ErrNotExist
-	// even though transient SMB reachability drops do not prove directory drift.
-	if isTransientDirectoryScanError(err) {
-		return false
+	return isPlatformStaleDirectoryScanError(err)
+}
+
+func isPermanentDirectoryScanError(err error) bool {
+	if errors.Is(err, errSourceCloudPlaceholder) ||
+		errors.Is(err, content.ErrUnsupportedStability) ||
+		errors.Is(err, fs.ErrClosed) ||
+		errors.Is(err, fs.ErrInvalid) {
+		return true
 	}
-	return errors.Is(err, fs.ErrNotExist) || isPlatformStaleDirectoryScanError(err)
+	return isPlatformPermanentDirectoryScanError(err)
 }
 
 func matchesAnyError(err error, targets []error) bool {
@@ -152,9 +163,17 @@ func matchesAnyError(err error, targets []error) bool {
 	return false
 }
 
-func probeDirectoryPathDrift(authority *os.Root, path string) bool {
+type directoryOpenProbeResult uint8
+
+const (
+	directoryOpenProbeInconclusive directoryOpenProbeResult = iota
+	directoryOpenProbeDrifted
+	directoryOpenProbeCloudPlaceholder
+)
+
+func probeDirectoryOpenFailure(authority *os.Root, path string) directoryOpenProbeResult {
 	if authority == nil || path == "" || path == "." || !filepath.IsLocal(path) {
-		return false
+		return directoryOpenProbeInconclusive
 	}
 	segments := strings.Split(filepath.ToSlash(path), "/")
 	current := authority
@@ -165,31 +184,37 @@ func probeDirectoryPathDrift(authority *os.Root, path string) bool {
 	}()
 	for index, segment := range segments {
 		if segment == "" || segment == "." || segment == ".." {
-			return false
+			return directoryOpenProbeInconclusive
 		}
 		kind, err := inspectRootSegmentKind(current, segment)
 		if err != nil {
-			return isStaleDirectoryScanError(err)
+			if isStaleDirectoryScanError(err) {
+				return directoryOpenProbeDrifted
+			}
+			return directoryOpenProbeInconclusive
 		}
 		switch kind {
 		case sourceEntryDirectory:
 			if index == len(segments)-1 {
-				return false
+				return directoryOpenProbeInconclusive
 			}
 			next, openErr := current.OpenRoot(segment)
 			if openErr != nil {
-				return isStaleDirectoryScanError(openErr)
+				if isStaleDirectoryScanError(openErr) {
+					return directoryOpenProbeDrifted
+				}
+				return directoryOpenProbeInconclusive
 			}
 			if current != authority {
 				_ = current.Close()
 			}
 			current = next
 		case sourceEntryCloudPlaceholder:
-			// A dehydrated cloud placeholder is a policy failure, not directory drift.
-			return false
+			// A dehydrated cloud placeholder is a permanent policy refusal, not directory drift.
+			return directoryOpenProbeCloudPlaceholder
 		default:
-			return true
+			return directoryOpenProbeDrifted
 		}
 	}
-	return false
+	return directoryOpenProbeInconclusive
 }

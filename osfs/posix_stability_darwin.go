@@ -23,5 +23,3 @@ func platformMutationToken(file *os.File) (posixMutationToken, error) {
 		changedSec: stat.Ctimespec.Sec, changedNS: stat.Ctimespec.Nsec,
 	}, nil
 }
-
-func isPlatformTransientDirectoryScanError(error) bool { return false }

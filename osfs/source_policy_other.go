@@ -169,32 +169,22 @@ var (
 		syscall.ESTALE,
 		syscall.ELOOP,
 	}
-	posixTransientDirectoryScanErrors = []error{
-		syscall.EMFILE,
-		syscall.ENFILE,
-		syscall.EIO,
-		syscall.EBUSY,
-		syscall.EAGAIN,
-		syscall.EWOULDBLOCK,
-		syscall.EINTR,
-		syscall.ENOMEM,
-		syscall.ETIMEDOUT,
-		syscall.ECONNRESET,
-		syscall.ECONNABORTED,
-		syscall.EHOSTDOWN,
-		syscall.EHOSTUNREACH,
-		syscall.ENETDOWN,
-		syscall.ENETRESET,
-		syscall.ENETUNREACH,
+	posixPermanentDirectoryScanErrors = []error{
+		syscall.ENAMETOOLONG,
+		syscall.EINVAL,
+		syscall.ENOTSUP,
+		syscall.EOPNOTSUPP,
+		syscall.ENOSYS,
+		syscall.EBADF,
 	}
 )
 
 func isPlatformStaleDirectoryScanError(err error) bool {
-	return matchesAnyError(err, posixStaleDirectoryScanErrors)
+	return errors.Is(err, fs.ErrNotExist) || matchesAnyError(err, posixStaleDirectoryScanErrors)
 }
 
-func isTransientDirectoryScanError(err error) bool {
-	return matchesAnyError(err, posixTransientDirectoryScanErrors) || isPlatformTransientDirectoryScanError(err)
+func isPlatformPermanentDirectoryScanError(err error) bool {
+	return matchesAnyError(err, posixPermanentDirectoryScanErrors)
 }
 
 func inspectRootSegmentKind(current *os.Root, name string) (sourceEntryKind, error) {

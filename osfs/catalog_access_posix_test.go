@@ -54,11 +54,17 @@ func TestClassifyPOSIXDirectoryScanErrors(t *testing.T) {
 		syscall.ETIMEDOUT,
 		syscall.ECONNRESET,
 		syscall.ECONNABORTED,
+		syscall.ECONNREFUSED,
 		syscall.EHOSTDOWN,
 		syscall.EHOSTUNREACH,
 		syscall.ENETDOWN,
 		syscall.ENETRESET,
 		syscall.ENETUNREACH,
+		syscall.ENOTCONN,
+		syscall.ENODEV,
+		syscall.ENXIO,
+		syscall.ENOLCK,
+		syscall.EPIPE,
 		syscall.EWOULDBLOCK,
 	} {
 		t.Run(fmt.Sprintf("transient/%v", cause), func(t *testing.T) {
@@ -73,7 +79,14 @@ func TestClassifyPOSIXDirectoryScanErrors(t *testing.T) {
 		})
 	}
 
-	for _, cause := range []error{syscall.ENAMETOOLONG, syscall.EINVAL, syscall.ENOTSUP} {
+	for _, cause := range []error{
+		syscall.ENAMETOOLONG,
+		syscall.EINVAL,
+		syscall.ENOTSUP,
+		syscall.EOPNOTSUPP,
+		syscall.ENOSYS,
+		syscall.EBADF,
+	} {
 		t.Run(fmt.Sprintf("permanent_io/%v", cause), func(t *testing.T) {
 			err := classifyDirectoryScanError(&fs.PathError{Op: "openat", Path: "sub", Err: cause})
 			if errors.Is(err, catalog.ErrDirectoryStale) {

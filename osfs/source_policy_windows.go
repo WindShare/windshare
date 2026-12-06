@@ -659,33 +659,36 @@ func isTransientRevisionOpenError(err error) bool {
 }
 
 var (
-	// fs.ErrNotExist already matches ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND
-	// (including Go's Windows syscall.ENOTDIR alias). Match explicit non-directory
-	// and reparse-failure codes without absorbing unrelated platform errors.
+	// Explicit missing, non-directory, and reparse-failure codes prove directory
+	// drift without relying on fs.ErrNotExist's ERROR_BAD_NETPATH mapping.
 	windowsStaleDirectoryScanErrors = []error{
 		windows.ERROR_FILE_NOT_FOUND, windows.ERROR_PATH_NOT_FOUND, windows.ERROR_DIRECTORY,
 		windows.ERROR_REPARSE, windows.ERROR_REPARSE_OBJECT, windows.ERROR_REPARSE_POINT_ENCOUNTERED,
 		windows.ERROR_INVALID_REPARSE_DATA, windows.ERROR_REPARSE_TAG_INVALID,
 		windows.ERROR_REPARSE_TAG_MISMATCH, windows.ERROR_CANT_RESOLVE_FILENAME, syscall.ELOOP,
 	}
-	windowsTransientDirectoryScanErrors = []error{
-		windows.ERROR_TOO_MANY_OPEN_FILES, windows.ERROR_SHARING_VIOLATION, windows.ERROR_LOCK_VIOLATION,
-		windows.ERROR_IO_DEVICE, windows.ERROR_CRC, windows.ERROR_NOT_ENOUGH_MEMORY, windows.ERROR_OUTOFMEMORY,
-		windows.ERROR_NOT_READY, windows.ERROR_SEM_TIMEOUT, windows.ERROR_UNEXP_NET_ERR,
-		windows.ERROR_BAD_NETPATH, windows.ERROR_NETWORK_BUSY, windows.ERROR_DEV_NOT_EXIST,
-		windows.ERROR_NETNAME_DELETED, windows.ERROR_REQ_NOT_ACCEP, windows.ERROR_BUSY,
-		windows.ERROR_GEN_FAILURE, windows.ERROR_OPERATION_ABORTED, windows.ERROR_TIMEOUT,
-		windows.ERROR_NO_SYSTEM_RESOURCES, windows.ERROR_RETRY,
-		syscall.EMFILE, syscall.EIO, syscall.ETIMEDOUT,
+	windowsPermanentDirectoryScanErrors = []error{
+		windows.ERROR_FILENAME_EXCED_RANGE, windows.ERROR_INVALID_NAME,
+		windows.ERROR_INVALID_HANDLE, windows.ERROR_INVALID_FUNCTION,
+		windows.ERROR_NOT_SUPPORTED, windows.ERROR_CALL_NOT_IMPLEMENTED,
+		windows.ERROR_INVALID_PARAMETER, syscall.ENAMETOOLONG,
 	}
 )
 
 func isPlatformStaleDirectoryScanError(err error) bool {
-	return matchesAnyError(err, windowsStaleDirectoryScanErrors)
+	if matchesAnyError(err, windowsStaleDirectoryScanErrors) {
+		return true
+	}
+	// Go's Windows syscall.Errno.Is maps ERROR_BAD_NETPATH to fs.ErrNotExist,
+	// even though transient SMB reachability drops do not prove directory drift.
+	if errors.Is(err, windows.ERROR_BAD_NETPATH) {
+		return false
+	}
+	return errors.Is(err, fs.ErrNotExist)
 }
 
-func isTransientDirectoryScanError(err error) bool {
-	return matchesAnyError(err, windowsTransientDirectoryScanErrors)
+func isPlatformPermanentDirectoryScanError(err error) bool {
+	return matchesAnyError(err, windowsPermanentDirectoryScanErrors)
 }
 
 func inspectRootSegmentKind(current *os.Root, name string) (sourceEntryKind, error) {
