@@ -271,7 +271,7 @@ func (r JobResult) OnlySourceChangedItems() bool {
 		r.SelectionResolutionFailure != nil ||
 		r.TerminationCause != nil || r.TerminationFault.Valid() || r.TerminationInterruption != 0 ||
 		r.SettlementFailure != nil || r.SettlementFault.Valid() || r.SettlementInterruption != 0 ||
-		!p.CountersExact || f.PausedFiles != 0 || f.CollisionFiles != 0 || f.ItemBlockedFiles != 0 {
+		!p.CountersExact || f.CollisionFiles != 0 || f.ItemBlockedFiles != 0 {
 		return false
 	}
 	totalFiles, totalUnfinishedFiles, totalDriftedDirectories, ok := r.sourceDriftTotals()
@@ -288,6 +288,14 @@ func (r JobResult) OnlySourceChangedItems() bool {
 			return false
 		}
 	default:
+		return false
+	}
+	// SourceRevisionChanged does not carry retirement authority, so mid-transfer
+	// drift and mismatched revision reopens settle as FilePaused rather than
+	// FileFailed. Require exact accounting across both buckets instead of
+	// rejecting PausedFiles outright.
+	accountedFileFailures, ok := checkedAdd(f.FailedFiles, f.PausedFiles)
+	if !ok || accountedFileFailures != totalFiles {
 		return false
 	}
 	if p.PublishedFiles != f.PublishedFiles() || p.PublishedFiles > p.DiscoveredFiles ||

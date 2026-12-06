@@ -268,7 +268,7 @@ func pureSourceDrift(t *testing.T) SettlementInput {
 		Files: []transfer.FileJobFailure{{Path: "d/b.txt", Stage: transfer.FailureRevisionOpen, Fault: drift}},
 		Progress: transfer.ReceiveProgressSnapshot{
 			Discovery: transfer.DiscoveryComplete, CountersExact: true, DiscoveredFiles: 2, PublishedFiles: 1,
-			FileOutcomes: transfer.FileOutcomeSummary{DownloadedFiles: 1},
+			FileOutcomes: transfer.FileOutcomeSummary{DownloadedFiles: 1, FailedFiles: 1},
 		},
 	}}
 }
@@ -322,6 +322,30 @@ func TestSourceDriftOffersDiscardInsteadOfSameLinkRetry(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("paused mid-transfer source drift persists source-changed and withholds retry", func(t *testing.T) {
+		prepared, authority := recoveryTestPreparation(t)
+		input := pureSourceDrift(t)
+		input.Result.Files[0].Stage = transfer.FailureBlockTransfer
+		input.Result.Progress.FileOutcomes.FailedFiles = 0
+		input.Result.Progress.FileOutcomes.PausedFiles = 1
+		input.Result.Progress.RestartReusableBytes = 1 << 20
+		completed := runOperation(t.Context(), Request{
+			Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			*retained = prepared
+			result, err := Settle(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return result
+		})
+		rec := completed.Value.Recovery
+		if completed.FailureClass != task.FailureSourceDrift || authority.sourceChanges != 1 ||
+			rec.Reason != RecoverySourceChanged || !rec.NeedsNewLink() || !rec.HasSourceDrift || rec.Retryable() {
+			t.Fatalf("paused source drift = (%+v, class=%d, sourceChanges=%d)", rec, completed.FailureClass, authority.sourceChanges)
+		}
+	})
 
 	t.Run("recorded source-changed preparation failure settles as non-retryable source drift", func(t *testing.T) {
 		completed := settlePreparationFailure(stepLocalFailure, Failure{Cause: output.ErrSourceChanged}, nil, nil)

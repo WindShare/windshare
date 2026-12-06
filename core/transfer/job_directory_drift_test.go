@@ -149,7 +149,9 @@ func TestJobRunOmittedSourceDriftFailuresRetainExactAttribution(t *testing.T) {
 			record: func(run *jobRun) {
 				run.job.progress.addDiscovery(discoveredSelection{files: 2, bytes: 2, exact: true})
 				run.job.progress.finishDiscovery()
+				run.job.progress.acceptUnadmittedFileFailure()
 				run.recordFileFailure(FileJobFailure{Path: budgetFiller, Stage: FailureRevisionOpen, Cause: drift})
+				run.job.progress.acceptUnadmittedFileFailure()
 				run.recordFileFailure(FileJobFailure{Path: "omitted.bin", Stage: FailureRevisionOpen, Cause: drift})
 			},
 			want: true,
@@ -159,7 +161,9 @@ func TestJobRunOmittedSourceDriftFailuresRetainExactAttribution(t *testing.T) {
 			record: func(run *jobRun) {
 				run.job.progress.addDiscovery(discoveredSelection{files: 2, bytes: 2, exact: true})
 				run.job.progress.finishDiscovery()
+				run.job.progress.acceptUnadmittedFileFailure()
 				run.recordFileFailure(FileJobFailure{Path: budgetFiller, Stage: FailureRevisionOpen, Cause: drift})
+				run.job.progress.acceptUnadmittedFileFailure()
 				run.recordFileFailure(FileJobFailure{Path: "omitted.bin", Stage: FailureRevisionOpen, Cause: fileUnavailable})
 			},
 			want: false,

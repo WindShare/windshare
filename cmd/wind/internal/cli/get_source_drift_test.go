@@ -100,6 +100,28 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 		}, []string{"wind resume retry", "Saved partials", "finished partially"})
 	})
 
+	t.Run("paused mid-transfer drift stops and guides to new link without retry", func(t *testing.T) {
+		job := sourceDriftJob(t)
+		job.Files[0].Stage = transfer.FailureBlockTransfer
+		job.Progress.FileOutcomes.FailedFiles = 0
+		job.Progress.FileOutcomes.PausedFiles = 1
+		code, output, operation := reportSourceDrift(t, job, nil, engine.ReceiveRetentionCheckpoints)
+		if code != ExitDrift {
+			t.Fatalf("exit=%d stderr=%q", code, output)
+		}
+		assertContainsAndExcludes(t, output, []string{
+			`"e/b.txt"`,
+			changedSourceLabel,
+			"new link",
+			fmt.Sprintf("%x", operation.Bytes()),
+			"wind resume list",
+			"Download stopped",
+			"because the source changed",
+			"1 downloaded",
+			"1 unfinished",
+		}, []string{"wind resume retry", "Saved partials", "finished partially", "1 paused"})
+	})
+
 	t.Run("pure drift after discard omits resume commands and keeps new link guidance", func(t *testing.T) {
 		code, output, _ := reportSourceDrift(t, sourceDriftJob(t), nil, engine.ReceiveRetentionDiscarded)
 		if code != ExitDrift {
