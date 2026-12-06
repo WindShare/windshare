@@ -112,6 +112,7 @@ import { resolveLinkRelays } from '../../src/application/network/resolve'
 import { MemoryCatalogPageStore, type CommittedDirectory } from '../../src/catalog/page-store'
 import { openShareDescriptor, type CatalogPage, type ShareDescriptor } from '../../src/catalog/records'
 import { planArtifactOffers } from '../../src/output/backends/contract'
+import type { RequestedReceiverRootPreload } from '../../src/session/runtime'
 import { joinFailure } from '../../src/ui/controller/failures'
 import {
   BrowseNavigationError,
@@ -241,10 +242,10 @@ describe('v2 browser gateway connectivity injection', () => {
     captured.onConnect = async (options) => {
       connectAttempt += 1
       if (connectAttempt === 1) throw new Error('first relay stalled')
-      const preload = options.rootPreload as {
-        readonly decode: (payload: Uint8Array<ArrayBuffer>, signal: AbortSignal) => Promise<unknown>
-      }
-      return preload.decode(validPreload.slice(), new AbortController().signal)
+      const preload = options.rootPreload as RequestedReceiverRootPreload
+      const outcome = await preload.decode(validPreload.slice(), new AbortController().signal)
+      expect(outcome.status).toBe('admitted')
+      return outcome.status === 'admitted' ? outcome.value : undefined
     }
     const customStore = new MemoryCatalogPageStore()
     const createCatalogStore = vi.fn(() => customStore)
@@ -268,10 +269,10 @@ describe('v2 browser gateway connectivity injection', () => {
     captured.relayCloses = 0
     captured.sessionCloses = 0
     captured.onConnect = async (options) => {
-      const preload = options.rootPreload as {
-        readonly decode: (payload: Uint8Array<ArrayBuffer>, signal: AbortSignal) => Promise<unknown>
-      }
-      return preload.decode(validPreload.slice(), new AbortController().signal)
+      const preload = options.rootPreload as RequestedReceiverRootPreload
+      const outcome = await preload.decode(validPreload.slice(), new AbortController().signal)
+      expect(outcome.status).toBe('admitted')
+      return outcome.status === 'admitted' ? outcome.value : undefined
     }
     const tinyStore = new MemoryCatalogPageStore({ maxEntries: 1, maxMetadataBytes: 1024 })
     const tinyStoreClose = vi.spyOn(tinyStore, 'close')

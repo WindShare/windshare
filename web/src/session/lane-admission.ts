@@ -13,9 +13,9 @@ import {
   SessionRuntimeError,
   SessionHandshakeTimeoutError,
   type ReceiverSessionOptions,
+  type RootPreloadDecodeResult,
 } from './runtime-types'
 import { capacityWaitFailure } from '../contracts/capacity'
-import { CborError } from '../protocol/cbor'
 import {
   createReceiverHandshake,
   TranscriptError,
@@ -230,6 +230,7 @@ function transcriptPreloadFailureReason(code: TranscriptErrorCode): HandshakeRoo
     case 'unsolicited_root_preload': return 'unsolicited'
     case 'invalid_root_preload_length': return 'invalid_length'
     case 'root_preload_auth_failed': return 'auth_failed'
+    case 'root_preload_catalog_invalid': return 'catalog_invalid'
   }
 }
 
@@ -251,18 +252,13 @@ async function acceptServerHelloWithTrace(
     return await handshake.acceptServerHello(response)
   } catch (error) {
     if (error instanceof TranscriptError && error.code !== undefined) {
-      const failureReason = transcriptPreloadFailureReason(error.code)
-      const ciphertextBytes = error.ciphertextBytes
-      const sessionIdentity = error.sessionIdentity
-      emitHandshakeRootPreload(protocolTrace, () => ({
-        eventName: 'handshake_root_preload',
+      emitPreloadRejected(protocolTrace, {
         requested,
-        outcome: 'rejected',
-        failureReason,
-        ...(ciphertextBytes === undefined ? {} : { ciphertextBytes }),
+        failureReason: transcriptPreloadFailureReason(error.code),
+        ...(error.ciphertextBytes === undefined ? {} : { ciphertextBytes: error.ciphertextBytes }),
         handshakeRttMilliseconds,
-        correlation: sessionIdentity === undefined ? Object.freeze({}) : sessionCorrelation(sessionIdentity),
-      }))
+        ...(error.sessionIdentity === undefined ? {} : { sessionIdentity: error.sessionIdentity }),
+      })
     }
     throw error
   }
@@ -282,45 +278,78 @@ async function decodePreloadedRootWithTrace<T>(
   protocolTrace: ProtocolTraceSource | undefined,
 ): Promise<PreloadedRootAdmission<T>> {
   const requested = rootPreload.mode === 'request'
+  if (accepted.preloadedRootCatalog === undefined) {
+    signal.throwIfAborted()
+    return { admitted: false, value: undefined }
+  }
+  let outcome: RootPreloadDecodeResult<T>
   try {
     signal.throwIfAborted()
-    if (accepted.preloadedRootCatalog === undefined) return { admitted: false, value: undefined }
     if (rootPreload.mode !== 'request') {
       throw new SessionRuntimeError('session', 'Received root preload without a decode handler')
     }
-    const value = await rootPreload.decode(accepted.preloadedRootCatalog, signal)
+    outcome = await rootPreload.decode(accepted.preloadedRootCatalog, signal)
     signal.throwIfAborted()
-    return { admitted: true, value }
   } catch (error) {
-    if (accepted.preloadedRootCatalog !== undefined) {
-      const failureReason = preloadAdmissionFailureReason(signal, error)
-      if (failureReason !== undefined) {
-        emitHandshakeRootPreload(protocolTrace, () => ({
-          eventName: 'handshake_root_preload',
-          requested,
-          outcome: 'rejected',
-          failureReason,
-          ciphertextBytes: accepted.rootPreloadCiphertextBytes,
-          handshakeRttMilliseconds,
-          correlation: sessionCorrelation(accepted.keys),
-        }))
-      }
+    if (signal.aborted) {
+      emitPreloadRejected(protocolTrace, {
+        requested,
+        failureReason: 'canceled',
+        ciphertextBytes: accepted.rootPreloadCiphertextBytes,
+        handshakeRttMilliseconds,
+        sessionIdentity: accepted.keys,
+      })
     }
     throw error
   } finally {
     // Wipe raw decrypted catalog bytes immediately after decoding so neither
     // SessionKeys nor the long-lived runtime retains a second copy.
-    accepted.preloadedRootCatalog?.fill(0)
+    accepted.preloadedRootCatalog.fill(0)
   }
+  if (outcome.status === 'invalid') {
+    emitPreloadRejected(protocolTrace, {
+      requested,
+      failureReason: 'catalog_invalid',
+      ciphertextBytes: accepted.rootPreloadCiphertextBytes,
+      handshakeRttMilliseconds,
+      sessionIdentity: accepted.keys,
+    })
+    const message = outcome.cause instanceof Error && outcome.cause.message.length > 0
+      ? outcome.cause.message
+      : 'ServerHello root preload failed catalog validation'
+    // Seal remote catalog rejection at the handshake boundary so recovery fails
+    // closed without coupling to catalog-layer error types.
+    throw new TranscriptError(message, {
+      cause: outcome.cause,
+      code: 'root_preload_catalog_invalid',
+      ciphertextBytes: accepted.rootPreloadCiphertextBytes,
+      sessionIdentity: accepted.keys,
+    })
+  }
+  return { admitted: true, value: outcome.value }
 }
 
-function preloadAdmissionFailureReason(
-  signal: AbortSignal,
-  error: unknown,
-): HandshakeRootPreloadFailureReason | undefined {
-  if (signal.aborted) return 'canceled'
-  if (error instanceof CborError) return 'catalog_invalid'
-  return undefined
+function emitPreloadRejected(
+  protocolTrace: ProtocolTraceSource | undefined,
+  details: Readonly<{
+    readonly requested: boolean
+    readonly failureReason: HandshakeRootPreloadFailureReason
+    readonly ciphertextBytes?: number
+    readonly handshakeRttMilliseconds: number
+    readonly sessionIdentity?: AuthenticatedHandshakeIdentity
+  }>,
+): void {
+  emitHandshakeRootPreload(protocolTrace, () => ({
+    eventName: 'handshake_root_preload',
+    requested: details.requested,
+    outcome: 'rejected',
+    failureReason: details.failureReason,
+    ...(details.ciphertextBytes === undefined ? {} : { ciphertextBytes: details.ciphertextBytes }),
+    handshakeRttMilliseconds: details.handshakeRttMilliseconds,
+    correlation: details.sessionIdentity === undefined
+      ? Object.freeze({})
+      : sessionCorrelation(details.sessionIdentity),
+  }))
 }
 
 function buildPreloadSettledEvent(

@@ -6,7 +6,7 @@ import { OperationRetryError, type SessionLaneIdentity, SessionRuntimeError } fr
 import { RelayReceiverError } from '../transport/relay/receiver'
 import { RELAY_ERROR, RelayProtocolError, type RelayErrorCode } from '../transport/relay/protocol'
 import { SenderObjectError } from '../crypto/sender-object'
-import { CborError } from '../protocol/cbor'
+import { ProtocolViolationError } from '../protocol/error'
 import { TranscriptError } from '../session/transcript'
 import { EnvelopeError } from '../session/envelope'
 import { StaleShareInstanceError } from './session-factory'
@@ -58,7 +58,7 @@ export function isShareRecoveryFailure(error: unknown): boolean {
 }
 
 function isRejectedRelayData(error: unknown): boolean {
-  return error instanceof SenderObjectError || error instanceof CborError ||
+  return error instanceof SenderObjectError || error instanceof ProtocolViolationError ||
     error instanceof TranscriptError || error instanceof EnvelopeError ||
     error instanceof RelayProtocolError
 }

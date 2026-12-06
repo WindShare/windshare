@@ -63,20 +63,24 @@ export interface LaneChange extends SessionLaneIdentity {
   readonly failure?: unknown
 }
 
+export type RootPreloadDecodeResult<T = unknown> =
+  | Readonly<{ readonly status: 'admitted'; readonly value: T }>
+  | Readonly<{ readonly status: 'invalid'; readonly cause: unknown }>
+
 export interface RequestedReceiverRootPreload<T = unknown> {
   readonly mode: 'request'
   /**
    * Pure protocol/catalog decode-and-validate callback executed during handshake.
-   * Returning an immutable decoded value keeps local storage writes after
-   * handshake selection; only cancellation (`canceled`) and `CborError`
-   * (`catalog_invalid`) emit handshake preload rejection traces, while
-   * unexpected local exceptions propagate without fabricating a remote
-   * protocol violation.
+   * Returning `{ status: 'admitted', value }` keeps local storage writes after
+   * handshake selection while allowing `value` to be `undefined`. Returning
+   * `{ status: 'invalid', cause }` emits `catalog_invalid` and fails closed
+   * with a `TranscriptError`, while unexpected local exceptions propagate
+   * without fabricating a remote protocol violation.
    */
   readonly decode: (
     payload: Uint8Array<ArrayBuffer>,
     signal: AbortSignal,
-  ) => Promise<T>
+  ) => Promise<RootPreloadDecodeResult<T>>
 }
 
 export type ReceiverRootPreload<T = unknown> =

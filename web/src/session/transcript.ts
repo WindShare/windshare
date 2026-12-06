@@ -73,6 +73,7 @@ export type TranscriptErrorCode =
   | 'unsolicited_root_preload'
   | 'invalid_root_preload_length'
   | 'root_preload_auth_failed'
+  | 'root_preload_catalog_invalid'
 
 export interface TranscriptErrorOptions extends ErrorOptions {
   readonly code?: TranscriptErrorCode

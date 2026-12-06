@@ -1,5 +1,5 @@
 import { encodeBase64Url, equalBytes } from '../crypto/bytes'
-import { CborError } from '../protocol/cbor'
+import { ProtocolViolationError } from '../protocol/error'
 import { catalogNameCollisionKey } from './path-policy'
 import {
   CatalogPageStoreError,
@@ -18,6 +18,19 @@ import {
 const TEXT_ENCODER = new TextEncoder()
 
 /**
+ * Raised when an authenticated catalog payload or directory page violates
+ * catalog-layer protocol invariants (canonical entry ordering, synthetic-root
+ * non-cycle, unique node identities, portable sibling names, or single-page
+ * preload shape) rather than low-level CBOR wire encoding.
+ */
+export class CatalogProtocolError extends ProtocolViolationError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'CatalogProtocolError'
+  }
+}
+
+/**
  * Validates strict UTF-8 byte order for a single catalog page, optionally
  * continuing from the last entry name of the preceding page. Shared between
  * handshake root-preload admission and live LIST_CHILDREN validation.
@@ -30,7 +43,7 @@ export function validateCatalogPageOrder(
   for (const entry of entries) {
     const encoded = TEXT_ENCODER.encode(entry.name)
     if (last !== undefined && compareBytes(last, encoded) >= 0) {
-      throw new CborError('Catalog entries are not in strict canonical-name order')
+      throw new CatalogProtocolError('Catalog entries are not in strict canonical-name order')
     }
     last = encoded
   }
@@ -41,7 +54,8 @@ export function validateCatalogPageOrder(
  * Authenticates and validates the optional single-page synthetic-root payload
  * carried in ServerHello without touching local catalog storage. Keeping
  * handshake admission pure ensures every non-cancel failure is a genuine remote
- * protocol violation (`CborError`) rather than a local store or budget fault.
+ * protocol violation (`ProtocolViolationError`: `CborError` or
+ * `CatalogProtocolError`) rather than a local store or budget fault.
  */
 export async function decodePreloadedRootPage(
   descriptor: ShareDescriptor,
@@ -54,7 +68,7 @@ export async function decodePreloadedRootPage(
   // before decryption; keep catalog/ decoupled from session/ and enforce the
   // catalog-layer page payload ceiling here.
   if (payload.byteLength === 0 || payload.byteLength > MAX_CATALOG_PAYLOAD_BYTES) {
-    throw new CborError('Preloaded synthetic-root payload exceeds its limit')
+    throw new CatalogProtocolError('Preloaded synthetic-root payload exceeds its limit')
   }
   const opened = await decodeCatalogPayload(payload, descriptor, {
     directoryId: descriptor.syntheticRoot,
@@ -62,11 +76,11 @@ export async function decodePreloadedRootPage(
   })
   signal?.throwIfAborted()
   if (opened.kind !== 'page') {
-    throw new CborError('Preloaded synthetic-root payload must be a catalog page')
+    throw new CatalogProtocolError('Preloaded synthetic-root payload must be a catalog page')
   }
   const { page } = opened
   if (!matchesPreloadedRootPage(page, descriptor, rootIdText)) {
-    throw new CborError('Preloaded synthetic-root payload must be a single terminal page')
+    throw new CatalogProtocolError('Preloaded synthetic-root payload must be a single terminal page')
   }
   validateRootEntries(page.entries, rootIdText)
   return page
@@ -188,15 +202,15 @@ function validateRootEntries(entries: readonly CatalogEntry[], rootIdText: strin
   const seenCollisionKeys = new Set<string>()
   for (const entry of entries) {
     if (entry.idText === rootIdText) {
-      throw new CborError('Preloaded synthetic-root entry reuses the synthetic-root identity')
+      throw new CatalogProtocolError('Preloaded synthetic-root entry reuses the synthetic-root identity')
     }
     if (seenNodes.has(entry.idText)) {
-      throw new CborError('Preloaded synthetic-root page contains duplicate node identities')
+      throw new CatalogProtocolError('Preloaded synthetic-root page contains duplicate node identities')
     }
     seenNodes.add(entry.idText)
     const collisionKey = catalogNameCollisionKey(entry.name)
     if (seenCollisionKeys.has(collisionKey)) {
-      throw new CborError('Preloaded synthetic-root page contains colliding sibling names')
+      throw new CatalogProtocolError('Preloaded synthetic-root page contains colliding sibling names')
     }
     seenCollisionKeys.add(collisionKey)
   }

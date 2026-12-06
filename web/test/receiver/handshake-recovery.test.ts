@@ -3,8 +3,13 @@ import { encode, rfc8949EncodeOptions } from 'cborg'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
 import { openShareDescriptor } from '../../src/catalog/records'
-import { decodePreloadedRootPage, seedPreloadedRootPage } from '../../src/catalog/root-preload'
+import {
+  CatalogProtocolError,
+  decodePreloadedRootPage,
+  seedPreloadedRootPage,
+} from '../../src/catalog/root-preload'
 import { CborError } from '../../src/protocol/cbor'
+import { ProtocolViolationError } from '../../src/protocol/error'
 import type { FrameChannel } from '../../src/contracts/channel'
 import { BrowserSessionFactory } from '../../src/receiver/session-factory'
 import { ReceiverReconnectSupervisor } from '../../src/receiver/supervisor'
@@ -18,7 +23,11 @@ import {
 } from '../../src/receiver/recovery-failure'
 import { SessionHandshakeTimeoutError } from '../../src/session/runtime-types'
 import { SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS } from '../../src/session/runtime'
-import { CLIENT_HELLO_BYTES, CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD } from '../../src/session/transcript'
+import {
+  CLIENT_HELLO_BYTES,
+  CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD,
+  TranscriptError,
+} from '../../src/session/transcript'
 import * as relayReceiver from '../../src/transport/relay/receiver'
 import type { RelayReceiverConnection } from '../../src/transport/relay/receiver'
 import { decodeDescriptorDelivery, RELAY_ERROR } from '../../src/transport/relay/protocol'
@@ -625,6 +634,11 @@ describe('initial browser handshake root preload', () => {
 
     expect(dial).toHaveBeenCalledOnce()
     expect(isTerminalRecoveryFailure(error)).toBe(true)
-    expect((error as { cause?: unknown }).cause).toBeInstanceOf(CborError)
+    const handshakeFailure = (error as { cause?: unknown }).cause
+    expect(handshakeFailure).toBeInstanceOf(TranscriptError)
+    expect((handshakeFailure as TranscriptError).code).toBe('root_preload_catalog_invalid')
+    expect((handshakeFailure as TranscriptError).cause).toBeInstanceOf(CatalogProtocolError)
+    expect((handshakeFailure as TranscriptError).cause).toBeInstanceOf(ProtocolViolationError)
+    expect((handshakeFailure as TranscriptError).cause).not.toBeInstanceOf(CborError)
   })
 })

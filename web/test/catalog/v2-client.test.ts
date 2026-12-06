@@ -17,7 +17,14 @@ import {
   type CatalogPage,
   type ShareDescriptor,
 } from '../../src/catalog/records'
-import { decodePreloadedRootPage, seedPreloadedRootPage } from '../../src/catalog/root-preload'
+import {
+  CatalogProtocolError,
+  decodePreloadedRootPage,
+  seedPreloadedRootPage,
+  validateCatalogPageOrder,
+} from '../../src/catalog/root-preload'
+import { CborError } from '../../src/protocol/cbor'
+import { ProtocolViolationError } from '../../src/protocol/error'
 import { contentPayload } from '../protocol/delivery-vectors'
 import { b64ToBytes, loadVectorFile, type VectorCase } from '../vectors'
 import { createSignedRootCollisionFixture } from './signed-root-collision-fixture'
@@ -61,6 +68,7 @@ describe('v2 catalog multi-receiver ownership', () => {
       await expect(client.loadDirectory(fixture.descriptor.syntheticRoot))
         .rejects.toBeInstanceOf(CatalogClientError)
       expect(protocolFailures).toHaveLength(1)
+      expect(protocolFailures[0]).toBeInstanceOf(CatalogProtocolError)
       expect(protocolFailures[0]).toMatchObject({
         message: 'Catalog entry reuses the synthetic-root identity',
       })
@@ -588,6 +596,22 @@ describe('v2 catalog preloaded root admission', () => {
     } finally {
       store.close()
     }
+  })
+
+  it('throws CatalogProtocolError rather than CborError for catalog-layer ordering invariants', () => {
+    const outOfOrder = [
+      { kind: 'file', id: signedCatalogIdentity(1), idText: 'id-1', name: 'z.txt', expectedSize: 1n },
+      { kind: 'file', id: signedCatalogIdentity(2), idText: 'id-2', name: 'a.txt', expectedSize: 1n },
+    ] as const
+    let caught: unknown
+    try {
+      validateCatalogPageOrder(outOfOrder)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(CatalogProtocolError)
+    expect(caught).toBeInstanceOf(ProtocolViolationError)
+    expect(caught).not.toBeInstanceOf(CborError)
   })
 })
 

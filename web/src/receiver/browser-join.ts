@@ -1,6 +1,7 @@
 import { openShareDescriptor, type ShareDescriptor } from '../catalog/records'
 import type { Suite02CapabilityKey } from '../crypto/suite02-link'
 import { safeRelayIdentity } from '../network/contracts/relay-endpoint'
+import { ProtocolViolationError } from '../protocol/error'
 import type { ProtocolTraceSource } from '../session/diagnostics'
 import { ReceiverSessionRuntime } from '../session/runtime'
 import { dialRelayReceiver } from '../transport/relay/receiver'
@@ -15,7 +16,9 @@ import { InitialDescriptorAuthenticationError, isDescriptorAuthenticationFailure
 /**
  * Pure protocol-level root preload decoder executed inside each racing
  * handshake. Returning an immutable value keeps local storage writes and
- * cache-budget failures out of relay racing and initial-join recovery.
+ * cache-budget failures out of relay racing and initial-join recovery; remote
+ * wire/catalog violations throw `ProtocolViolationError` and are translated
+ * into explicit handshake admission rejections.
  */
 export type RootPreloadDecoder<T> = (
   descriptor: ShareDescriptor,
@@ -104,7 +107,19 @@ export function joinBrowserRelays<T>(
             initialChannel: relay.channel,
             rootPreload: {
               mode: 'request',
-              decode: (payload, decodeSignal) => decodeRootPreload(descriptor, payload, decodeSignal),
+              decode: async (payload, decodeSignal) => {
+                try {
+                  return {
+                    status: 'admitted',
+                    value: await decodeRootPreload(descriptor, payload, decodeSignal),
+                  }
+                } catch (error) {
+                  if (error instanceof ProtocolViolationError) {
+                    return { status: 'invalid', cause: error }
+                  }
+                  throw error
+                }
+              },
             },
             signal: attemptSignal,
             ...(protocolTrace === undefined ? {} : { protocolTrace }),

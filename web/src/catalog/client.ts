@@ -1,5 +1,5 @@
 import { encodeBase64Url, equalBytes } from '../crypto/bytes'
-import { CborError } from '../protocol/cbor'
+import { ProtocolViolationError } from '../protocol/error'
 import type {
   CatalogEntry,
   CatalogObject,
@@ -20,7 +20,7 @@ import {
   type CommittedDirectory,
 } from './page-store'
 import { CatalogPageSlotPool, runBoundedPagePipeline } from './page-pipeline'
-import { validateCatalogPageOrder } from './root-preload'
+import { CatalogProtocolError, validateCatalogPageOrder } from './root-preload'
 
 // Byte-limited pages need not be full; every nonterminal page still owns an entry.
 export const MAXIMUM_DIRECTORY_PAGES = CATALOG_DIRECTORY_ENTRIES
@@ -386,7 +386,7 @@ export class CatalogClient {
       return opened
     } catch (error) {
       signal.throwIfAborted()
-      if (error instanceof CborError) {
+      if (error instanceof ProtocolViolationError) {
         throw new CatalogProtocolViolation(error)
       }
       throw error
@@ -433,14 +433,17 @@ export class CatalogClient {
       // synthetic root has no parent, so accepting it as a child would create
       // the only identity cycle that page-store ownership cannot arbitrate.
       throw new CatalogProtocolViolation(
-        new CatalogClientError('Catalog entry reuses the synthetic-root identity'),
+        new CatalogProtocolError('Catalog entry reuses the synthetic-root identity'),
       )
     }
     let nextName: Uint8Array<ArrayBuffer> | undefined
     try {
       nextName = validateCatalogPageOrder(page.entries, previousName)
     } catch (error) {
-      throw new CatalogProtocolViolation(error)
+      if (error instanceof ProtocolViolationError) {
+        throw new CatalogProtocolViolation(error)
+      }
+      throw error
     }
     const entryCount = previousEntryCount + page.entries.length
     if (entryCount > CATALOG_DIRECTORY_ENTRIES) {
