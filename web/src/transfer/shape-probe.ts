@@ -40,10 +40,6 @@ const SHAPE_FALLBACK_DIRECTORY_LIMIT = 4
 // Bound guided ancestor verification to the maximum legal catalog depth plus root
 // so deep explicitly selected targets still resolve without allowing unbounded walks.
 const SHAPE_GUIDED_DIRECTORY_LIMIT = CATALOG_PATH_DEPTH + 1
-// Small flat directories (up to 4 pages / ~1,024 entries) finish probing so
-// Quick ZIP and upfront size/quota warnings stay accurate; wider directories
-// settle on page 0 so offer planning stays 1-RTT.
-export const SHAPE_EXACT_FLAT_PAGE_LIMIT = 4
 // Retry a shape probe at most once when a directory switches generation mid-scan
 // (e.g., cached browse pages superseded by a fresher generation), preventing
 // cross-generation splicing without looping indefinitely on oscillating senders.
@@ -344,6 +340,11 @@ function probeCachedDirectoryPages(ctx: ProbeContext, dir: ProbeFrame): CachedDi
     : undefined
 }
 
+// Once a selected multi-page directory has already confirmed a tree shape
+// (a selected subdirectory or at least two selected files) anchored at or
+// above dir.path with no unmatched explicit targets remaining, later pages
+// cannot alter shape classification or rootPath; settle immediately in 1 RTT
+// and leave full enumeration and totals to progressive transfer discovery.
 function canSettleMultiPageTreeProbe(
   dir: ProbeFrame,
   pageIndex: number,
@@ -355,7 +356,7 @@ function canSettleMultiPageTreeProbe(
     pageIndex + 1 < pageCount &&
     dir.selected &&
     !tracker.hasRemainingTargets &&
-    (state.selectedDirectories > 0 || (pageCount > SHAPE_EXACT_FLAT_PAGE_LIMIT && state.selectedFiles > 1)) &&
+    (state.selectedDirectories > 0 || state.selectedFiles > 1) &&
     state.commonRoot !== undefined &&
     isSegmentPrefix(state.commonRoot, dir.path)
   )

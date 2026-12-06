@@ -669,51 +669,47 @@ describe('folder offer probing and directory failure tolerance', () => {
     expect(tree.loadedPages).toEqual([`${tree.rootIdText}#0`])
   })
 
-  it('completes small flat multi-page roots for exact Quick ZIP and size probing, while settling wide roots on page 0', async () => {
-    const smallFlat = makeCatalogTree([
+  it('keeps single-page flat roots exact while settling any multi-page flat root on page 0 in 1 RTT', async () => {
+    const singlePageFlat = makeCatalogTree([
       [
         { kind: 'file', seed: 113, name: 'a.jpg', size: 100n },
         { kind: 'file', seed: 114, name: 'b.jpg', size: 200n },
       ],
-      [
-        { kind: 'file', seed: 115, name: 'c.jpg', size: 300n },
-      ],
     ])
-
-    const smallShape = await inspectSelectionShape(
-      smallFlat.descriptor,
-      smallFlat.catalog,
+    const singlePageShape = await inspectSelectionShape(
+      singlePageFlat.descriptor,
+      singlePageFlat.catalog,
       new SelectionPolicy(true).snapshot(),
       new AbortController().signal,
     )
-    expect(smallShape).toEqual({
+    expect(singlePageShape).toEqual({
       kind: 'tree',
       suggestedName: 'windshare-download',
       rootPath: [],
-      knownFileCount: 3,
-      knownBytes: 600n,
+      knownFileCount: 2,
+      knownBytes: 300n,
       complete: true,
     })
-    expect(smallFlat.loadedPages).toEqual([`${smallFlat.rootIdText}#0`, `${smallFlat.rootIdText}#1`])
+    expect(singlePageFlat.loadedPages).toEqual([`${singlePageFlat.rootIdText}#0`])
 
-    // Once a flat root exceeds SHAPE_EXACT_FLAT_PAGE_LIMIT (4 pages), settle on page 0 in 1 RTT.
-    const wideFlat = makeCatalogTree([
+    // Multi-page flat roots (2 pages, 4 pages, or wider) settle on page 0 once
+    // multiple selected files prove the shape is a tree, avoiding serial multi-RTT probing.
+    const twoPageFlat = makeCatalogTree([
       [
-        { kind: 'file', seed: 130, name: 'p0-a.jpg', size: 100n },
-        { kind: 'file', seed: 131, name: 'p0-b.jpg', size: 200n },
+        { kind: 'file', seed: 115, name: 'a.jpg', size: 100n },
+        { kind: 'file', seed: 116, name: 'b.jpg', size: 200n },
       ],
-      [{ kind: 'file', seed: 132, name: 'p1.jpg', size: 300n }],
-      [{ kind: 'file', seed: 133, name: 'p2.jpg', size: 400n }],
-      [{ kind: 'file', seed: 134, name: 'p3.jpg', size: 500n }],
-      [{ kind: 'file', seed: 135, name: 'p4.jpg', size: 600n }],
+      [
+        { kind: 'file', seed: 117, name: 'c.jpg', size: 300n },
+      ],
     ])
-    const wideShape = await inspectSelectionShape(
-      wideFlat.descriptor,
-      wideFlat.catalog,
+    const twoPageShape = await inspectSelectionShape(
+      twoPageFlat.descriptor,
+      twoPageFlat.catalog,
       new SelectionPolicy(true).snapshot(),
       new AbortController().signal,
     )
-    expect(wideShape).toEqual({
+    expect(twoPageShape).toEqual({
       kind: 'tree',
       suggestedName: 'windshare-download',
       rootPath: [],
@@ -721,7 +717,32 @@ describe('folder offer probing and directory failure tolerance', () => {
       knownBytes: 300n,
       complete: false,
     })
-    expect(wideFlat.loadedPages).toEqual([`${wideFlat.rootIdText}#0`])
+    expect(twoPageFlat.loadedPages).toEqual([`${twoPageFlat.rootIdText}#0`])
+
+    const fourPageFlat = makeCatalogTree([
+      [
+        { kind: 'file', seed: 130, name: 'p0-a.jpg', size: 100n },
+        { kind: 'file', seed: 131, name: 'p0-b.jpg', size: 200n },
+      ],
+      [{ kind: 'file', seed: 132, name: 'p1.jpg', size: 300n }],
+      [{ kind: 'file', seed: 133, name: 'p2.jpg', size: 400n }],
+      [{ kind: 'file', seed: 134, name: 'p3.jpg', size: 500n }],
+    ])
+    const fourPageShape = await inspectSelectionShape(
+      fourPageFlat.descriptor,
+      fourPageFlat.catalog,
+      new SelectionPolicy(true).snapshot(),
+      new AbortController().signal,
+    )
+    expect(fourPageShape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 2,
+      knownBytes: 300n,
+      complete: false,
+    })
+    expect(fourPageFlat.loadedPages).toEqual([`${fourPageFlat.rootIdText}#0`])
   })
 
   it('matches selected files from cached browse pages without rescanning evicted early pages', async () => {

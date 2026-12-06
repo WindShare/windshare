@@ -16,7 +16,6 @@ import { catalogCapacityReason, isBrowserCatalogStoreExhausted } from './fault'
 export type { MissingSelectionTarget } from './discovery-traversal'
 export {
   inspectSelectionShape,
-  SHAPE_EXACT_FLAT_PAGE_LIMIT,
   type SelectionShape,
 } from './shape-probe'
 
