@@ -9,6 +9,7 @@ import {
   type CatalogPageStore,
 } from '../../catalog/page-store'
 import { type CatalogEntry, type ShareDescriptor } from '../../catalog/records'
+import { decodePreloadedRootPage, seedPreloadedRootPage } from '../../catalog/root-preload'
 import {
   SelectionPolicy,
   type FrozenSelectionPolicy,
@@ -276,6 +277,7 @@ export interface BrowserReceiverGatewayOptions {
   readonly network?: Pick<BuiltinNetwork, 'resolve' | 'icePool'>
   readonly relayBases?: readonly string[]
   readonly policy?: ConnectivityPolicy
+  readonly createCatalogStore?: () => CatalogPageStore
   readonly offersFactory?: () => OfferChannelFactory
   readonly nativePeerUsable?: () => boolean
   readonly protocolTrace?: ProtocolTraceSource
@@ -291,6 +293,7 @@ export class BrowserReceiverGateway {
   readonly #network: Pick<BuiltinNetwork, 'resolve' | 'icePool'>
   readonly #relayBases: readonly string[] | undefined
   readonly #policy: ConnectivityPolicy
+  readonly #createCatalogStore: () => CatalogPageStore
   readonly #offersFactory: (() => OfferChannelFactory) | undefined
   readonly #nativePeerUsable: (() => boolean) | undefined
   readonly #protocolTrace: ProtocolTraceSource | undefined
@@ -309,6 +312,7 @@ export class BrowserReceiverGateway {
     this.#network = options.network ?? new BuiltinNetwork()
     this.#relayBases = options.relayBases === undefined ? undefined : receiverRelayBases(options.relayBases)
     this.#policy = options.policy ?? 'auto'
+    this.#createCatalogStore = options.createCatalogStore ?? (() => new MemoryCatalogPageStore())
     this.#offersFactory = options.offersFactory
     this.#nativePeerUsable = options.nativePeerUsable
     this.#protocolTrace = options.protocolTrace
@@ -334,14 +338,29 @@ export class BrowserReceiverGateway {
     try {
       capability = await capabilityFromInput(input, pageUrl)
       signal?.throwIfAborted()
-      const resolved = this.#resolveRelays(capability, recovery.onReport)
+      const { onReport, ...initialJoinOptions } = recovery
+      const resolved = this.#resolveRelays(capability, onReport)
       report = resolved.report
       reportAdopted = resolved.reportAdopted
-      const initial = await joinBrowserRelays(resolved.relayBases, capability,
-        signal ?? new AbortController().signal, this.#protocolTrace, recovery)
+      const initial = await joinBrowserRelays({
+        ...initialJoinOptions,
+        relayBases: resolved.relayBases,
+        capability,
+        signal: signal ?? new AbortController().signal,
+        decodeRootPreload: decodePreloadedRootPage,
+        ...(this.#protocolTrace === undefined ? {} : { protocolTrace: this.#protocolTrace }),
+      })
       relay = initial.relay
       session = initial.session
       const descriptor = initial.descriptor
+      signal?.throwIfAborted()
+      // Create and seed the share's catalog store once after handshake selection
+      // wins so local storage or budget failures never trigger relay retries or
+      // masquerade as remote catalog_invalid protocol rejections.
+      store = this.#createCatalogStore()
+      if (initial.preloadedRoot !== undefined) {
+        await seedPreloadedRootPage(store, descriptor, initial.preloadedRoot, signal)
+      }
       signal?.throwIfAborted()
       const recoveryIdentity = [
         capability.shareId,
@@ -373,7 +392,6 @@ export class BrowserReceiverGateway {
           this.#onContentLaneDetached,
         ),
       })
-      store = new MemoryCatalogPageStore()
       catalog = new CatalogClient({
         descriptor,
         operations: supervisor.catalogOperations,

@@ -92,8 +92,8 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
     this.#dialRelay = options.dialRelay ?? dialRelayReceiver
     this.#openDescriptor = options.openDescriptor ?? openShareDescriptor
     this.#protocolTrace = options.protocolTrace
-    this.#connectSession = options.connectSession ?? ((sessionOptions) =>
-      ReceiverSessionRuntime.connect(sessionOptions))
+    this.#connectSession = options.connectSession ?? (async (sessionOptions) =>
+      (await ReceiverSessionRuntime.connect(sessionOptions)).session)
   }
 
   async connectFresh(signal: AbortSignal): Promise<ProtocolGenerationCore> {
@@ -111,10 +111,13 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
     let session: ReceiverSessionRuntime | undefined
     const relay = await this.#dialValidatedRelay(relayBase, signal, () => session)
     try {
+      // Replacement sessions reuse the already-populated catalog store, so
+      // omitting root preload keeps reconnect handshakes minimal.
       session = await this.#connectSession({
         descriptor: this.#descriptor,
         readSecret: this.#capability.readSecret,
         initialChannel: relay.channel,
+        rootPreload: { mode: 'omit' },
         signal,
         ...(this.#protocolTrace === undefined ? {} : { protocolTrace: this.#protocolTrace }),
       })

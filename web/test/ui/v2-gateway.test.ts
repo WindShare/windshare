@@ -1,3 +1,4 @@
+import { encode, rfc8949EncodeOptions } from 'cborg'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const captured = vi.hoisted(() => ({
@@ -5,6 +6,10 @@ const captured = vi.hoisted(() => ({
   factoryOptions: [] as Array<Record<string, unknown>>,
   supervisorOptions: [] as Array<Record<string, unknown>>,
   catalogOptions: [] as Array<Record<string, unknown>>,
+  onConnect: undefined as ((options: Record<string, unknown>) => Promise<unknown>) | undefined,
+  relayCloses: 0,
+  sessionCloses: 0,
+  dialCalls: 0,
 }))
 
 vi.mock('../../src/crypto/suite02-link', () => ({
@@ -48,21 +53,32 @@ vi.mock('../../src/catalog/client', () => ({
   },
 }))
 
-vi.mock('../../src/transport/relay/receiver', () => ({
-  dialRelayReceiver: vi.fn(async () => ({
-    channel: { unavailable: new AbortController().signal },
-    descriptorObject: new Uint8Array([1]),
-    close: async () => undefined,
-  })),
-}))
+vi.mock('../../src/transport/relay/receiver', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/transport/relay/receiver')>()
+  return {
+    ...actual,
+    dialRelayReceiver: vi.fn(async () => {
+      captured.dialCalls += 1
+      return {
+        channel: { unavailable: new AbortController().signal },
+        descriptorObject: new Uint8Array([1]),
+        close: async () => { captured.relayCloses += 1 },
+      }
+    }),
+  }
+})
 
 vi.mock('../../src/session/runtime', () => ({
   ReceiverSessionRuntime: class {
     static async connect(options: Record<string, unknown>) {
       captured.sessionOptions.push(options)
+      const preloadedRoot = await captured.onConnect?.(options)
       return {
-        initialLaneId: 7,
-        close: async () => undefined,
+        session: {
+          initialLaneId: 7,
+          close: async () => { captured.sessionCloses += 1 },
+        },
+        preloadedRoot,
       }
     }
   },
@@ -94,8 +110,10 @@ import { encodeBase64Url } from '../../src/crypto/bytes'
 import { defaultICEEndpointPool } from '../../src/connectivity/ice-policy/defaults'
 import { resolveLinkRelays } from '../../src/application/network/resolve'
 import { MemoryCatalogPageStore, type CommittedDirectory } from '../../src/catalog/page-store'
-import type { CatalogPage } from '../../src/catalog/records'
+import { openShareDescriptor, type CatalogPage, type ShareDescriptor } from '../../src/catalog/records'
 import { planArtifactOffers } from '../../src/output/backends/contract'
+import type { RequestedReceiverRootPreload } from '../../src/session/runtime'
+import { joinFailure } from '../../src/ui/controller/failures'
 import {
   BrowseNavigationError,
   BrowserReceiverGateway,
@@ -109,6 +127,15 @@ describe('v2 browser gateway connectivity injection', () => {
     captured.factoryOptions.length = 0
     captured.supervisorOptions.length = 0
     captured.catalogOptions.length = 0
+    captured.onConnect = undefined
+    captured.relayCloses = 0
+    captured.sessionCloses = 0
+    captured.dialCalls = 0
+    vi.mocked(openShareDescriptor).mockResolvedValue({
+      shareInstanceId: 'share-instance',
+      syntheticRoot: new Uint8Array(16),
+      syntheticRootId: 'root',
+    } as unknown as ShareDescriptor)
   })
 
   it('forwards lazy protocol and connectivity traces through every generation boundary', async () => {
@@ -145,6 +172,10 @@ describe('v2 browser gateway connectivity injection', () => {
     expect(options?.nativePeerUsable).toBe(nativePeerUsable)
     expect(options?.connectivityTrace).toBe(connectivityTrace)
     expect(captured.sessionOptions.at(-1)?.protocolTrace).toBe(protocolTrace)
+    expect(captured.sessionOptions.at(-1)?.rootPreload).toMatchObject({ mode: 'request' })
+    expect(
+      typeof (captured.sessionOptions.at(-1)?.rootPreload as { readonly decode?: unknown } | undefined)?.decode,
+    ).toBe('function')
     expect(captured.factoryOptions.at(-1)?.protocolTrace).toBe(protocolTrace)
     expect(options?.onBlockDispatched).toBe(onBlockDispatched)
     expect(options?.onBlockFetched).toBe(onBlockFetched)
@@ -152,6 +183,118 @@ describe('v2 browser gateway connectivity injection', () => {
     expect(options?.onContentLaneDetached).toBe(onContentLaneDetached)
     expect(captured.catalogOptions.at(-1)?.store).toBeInstanceOf(MemoryCatalogPageStore)
     await joined.close()
+  })
+
+  it('uses an injected catalog store factory for initial root preload and CatalogClient ownership', async () => {
+    const customStore = new MemoryCatalogPageStore()
+    const createCatalogStore = vi.fn(() => customStore)
+    const gateway = new BrowserReceiverGateway({
+      network: {
+        resolve: capability => ({ candidates: resolveLinkRelays(capability), report: undefined }),
+        icePool: defaultICEEndpointPool,
+      },
+      createCatalogStore,
+    })
+
+    const joined = await gateway.join(
+      'https://receiver.test/s/share#key',
+      'https://receiver.test/s/share',
+    )
+
+    expect(createCatalogStore).toHaveBeenCalledOnce()
+    expect(captured.catalogOptions.at(-1)?.store).toBe(customStore)
+    expect(captured.sessionOptions.at(-1)?.rootPreload).toMatchObject({ mode: 'request' })
+    expect(
+      typeof (captured.sessionOptions.at(-1)?.rootPreload as { readonly decode?: unknown } | undefined)?.decode,
+    ).toBe('function')
+    await joined.close()
+  })
+
+  it('creates and seeds the catalog store once after winning a multi-relay race and fails fast on local budget errors', async () => {
+    const shareInstance = identity(0x21)
+    const syntheticRoot = identity(0x22)
+    const syntheticRootId = encodeBase64Url(syntheticRoot)
+    const validPreload = Uint8Array.from(encode(new Map<number, unknown>([
+      [0, 1],
+      [1, shareInstance],
+      [2, syntheticRoot],
+      [3, identity(0x23)],
+      [4, 0],
+      [5, 1],
+      [6, new Uint8Array(32)],
+      [7, [
+        [2, identity(0x24), 'alpha.txt', 10, 1700000100, 0, 1],
+        [2, identity(0x25), 'beta.txt', 20, 1700000100, 0, 1],
+      ]],
+      [8, 0],
+    ]), rfc8949EncodeOptions))
+    const descriptor = {
+      shareInstance,
+      shareInstanceId: encodeBase64Url(shareInstance),
+      syntheticRoot,
+      syntheticRootId,
+    } as unknown as ShareDescriptor
+
+    // Multi-relay race: even when two relays race concurrently, createCatalogStore is
+    // invoked only once after the winning handshake settles and receives the preloaded root.
+    vi.mocked(openShareDescriptor).mockResolvedValue(descriptor)
+    let connectAttempt = 0
+    captured.onConnect = async (options) => {
+      connectAttempt += 1
+      if (connectAttempt === 1) throw new Error('first relay stalled')
+      const preload = options.rootPreload as RequestedReceiverRootPreload
+      const outcome = await preload.decode(validPreload.slice(), new AbortController().signal)
+      expect(outcome.status).toBe('admitted')
+      return outcome.status === 'admitted' ? outcome.value : undefined
+    }
+    const customStore = new MemoryCatalogPageStore()
+    const createCatalogStore = vi.fn(() => customStore)
+    const racingGateway = new BrowserReceiverGateway({
+      relayBases: ['https://relay-a.test', 'https://relay-b.test'],
+      createCatalogStore,
+    })
+
+    const joined = await racingGateway.join(
+      'https://receiver.test/s/share#key',
+      'https://receiver.test/s/share',
+    )
+    expect(createCatalogStore).toHaveBeenCalledOnce()
+    const seeded = await customStore.loadDirectory(syntheticRootId)
+    expect(seeded?.entryCount).toBe(2)
+    await joined.close()
+
+    // Local catalog budget failure during post-join seeding fails immediately (no relay
+    // retry loop), closes the store/session/relay, and maps cleanly to browserCatalogLimit.
+    captured.dialCalls = 0
+    captured.relayCloses = 0
+    captured.sessionCloses = 0
+    captured.onConnect = async (options) => {
+      const preload = options.rootPreload as RequestedReceiverRootPreload
+      const outcome = await preload.decode(validPreload.slice(), new AbortController().signal)
+      expect(outcome.status).toBe('admitted')
+      return outcome.status === 'admitted' ? outcome.value : undefined
+    }
+    const tinyStore = new MemoryCatalogPageStore({ maxEntries: 1, maxMetadataBytes: 1024 })
+    const tinyStoreClose = vi.spyOn(tinyStore, 'close')
+    const constrainedGateway = new BrowserReceiverGateway({
+      relayBases: ['https://relay-only.test'],
+      createCatalogStore: () => tinyStore,
+    })
+
+    const failure: unknown = await constrainedGateway.join(
+      'https://receiver.test/s/share#key',
+      'https://receiver.test/s/share',
+    ).catch((cause: unknown) => cause)
+
+    expect(captured.dialCalls).toBe(1)
+    expect(failure).toMatchObject({ name: 'CatalogPageStoreError', kind: 'resource-limit' })
+    expect(joinFailure(failure, 'budget exceeded')).toEqual({
+      kind: 'browserCatalogLimit',
+      detail: 'budget exceeded',
+    })
+    expect(tinyStoreClose).toHaveBeenCalledOnce()
+    expect(captured.sessionCloses).toBe(1)
+    expect(captured.relayCloses).toBe(1)
   })
 })
 

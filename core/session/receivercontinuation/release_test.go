@@ -78,12 +78,8 @@ func TestReleaseRevisionUsesWinningTermination(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer continuation.Close()
-			snapshot, release, err := continuation.AcquireDirectory(t.Context(), runtime.Descriptor().SyntheticRoot())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer release()
-			file, _ := snapshot.Pages()[0].Entries()[0].FileID()
+			entries := readDirectoryEntries(t, t.Context(), continuation, runtime.Descriptor().SyntheticRoot())
+			file, _ := entries[0].FileID()
 			opened, err := continuation.OpenRevision(t.Context(), file)
 			if err != nil {
 				t.Fatal(err)

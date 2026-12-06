@@ -4,6 +4,7 @@ import { RelayReceiverError } from '../../src/transport/relay/receiver'
 import { RELAY_ERROR, RelayProtocolError, type RelayErrorCode } from '../../src/transport/relay/protocol'
 import { StaleShareInstanceError } from '../../src/receiver/session-factory'
 import { CborError } from '../../src/protocol/cbor'
+import { CatalogProtocolError } from '../../src/catalog/root-preload'
 import { TranscriptError } from '../../src/session/transcript'
 import { EnvelopeError } from '../../src/session/envelope'
 import { OperationRetryError, SessionRuntimeError } from '../../src/session/runtime-types'
@@ -44,6 +45,7 @@ describe('receiver failure scope', () => {
     new RelayProtocolError('malformed', 'Invalid relay frame'),
     new SenderObjectError('signature', 'Invalid signature'),
     new CborError('Invalid descriptor encoding'),
+    new CatalogProtocolError('Colliding sibling names'),
     new TranscriptError('Invalid ServerHello'),
     new EnvelopeError('Invalid admission envelope'),
   ])('isolates $name to the rejected endpoint', failure => {

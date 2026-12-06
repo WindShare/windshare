@@ -1,6 +1,15 @@
-import { createHash, createPrivateKey, sign } from 'node:crypto'
+import { createCipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, sign } from 'node:crypto'
+import { encode, rfc8949EncodeOptions } from 'cborg'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
 import { openShareDescriptor } from '../../src/catalog/records'
+import {
+  CatalogProtocolError,
+  decodePreloadedRootPage,
+  seedPreloadedRootPage,
+} from '../../src/catalog/root-preload'
+import { CborError } from '../../src/protocol/cbor'
+import { ProtocolViolationError } from '../../src/protocol/error'
 import type { FrameChannel } from '../../src/contracts/channel'
 import { BrowserSessionFactory } from '../../src/receiver/session-factory'
 import { ReceiverReconnectSupervisor } from '../../src/receiver/supervisor'
@@ -14,6 +23,11 @@ import {
 } from '../../src/receiver/recovery-failure'
 import { SessionHandshakeTimeoutError } from '../../src/session/runtime-types'
 import { SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS } from '../../src/session/runtime'
+import {
+  CLIENT_HELLO_BYTES,
+  CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD,
+  TranscriptError,
+} from '../../src/session/transcript'
 import * as relayReceiver from '../../src/transport/relay/receiver'
 import type { RelayReceiverConnection } from '../../src/transport/relay/receiver'
 import { decodeDescriptorDelivery, RELAY_ERROR } from '../../src/transport/relay/protocol'
@@ -27,14 +41,53 @@ import { deferred } from './v2-supervisor-fixture'
 
 type Response = 'silent' | 'valid' | 'signature' | 'version' | 'key-agreement'
 interface TranscriptVector extends VectorCase { readonly serverBodyB64: string }
-const transcript = namedCase<TranscriptVector>(loadVectorFile(
+interface RootPreloadVector extends VectorCase {
+  readonly senderPrivateB64: string
+  readonly senderPublicB64: string
+  readonly sessionAuthKeyB64: string
+  readonly rootPreloadPlaintextB64: string
+}
+const sessionCases = loadVectorFile(
   new URL('../../../core/testvectors/v2-session.json', import.meta.url),
-).cases, 'sender-authenticated-x25519-transcript')
+).cases
+const transcript = namedCase<TranscriptVector>(sessionCases, 'sender-authenticated-x25519-transcript')
+const preloadVector = namedCase<RootPreloadVector>(
+  sessionCases,
+  'sender-authenticated-x25519-transcript-with-root-preload',
+)
 const signingSeed = (identity as typeof identity & { readonly senderSeedB64: string }).senderSeedB64
 const signingKey = createPrivateKey({
   key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(signingSeed, 'base64')]),
   format: 'der', type: 'pkcs8',
 })
+const senderX25519Private = createPrivateKey({
+  key: Buffer.concat([Buffer.from('302e020100300506032b656e04220420', 'hex'), Buffer.from(preloadVector.senderPrivateB64, 'base64')]),
+  format: 'der', type: 'pkcs8',
+})
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
+
+function sealServerHelloWithPreload(clientHello: Uint8Array, shareInstance: Uint8Array, preloadPlaintext: Uint8Array): Uint8Array {
+  const body = b64ToBytes(transcript.serverBodyB64)
+  body.set(createHash('sha256').update(clientHello).digest(), 5)
+  body.set(b64ToBytes(preloadVector.senderPublicB64), 69)
+  new DataView(body.buffer, body.byteOffset, body.byteLength).setUint32(109, preloadPlaintext.byteLength + 16, false)
+  const preimage = Buffer.concat([Buffer.from('windshare/v2 server-hello\0'), createHash('sha256').update(body).digest()])
+  const header = Uint8Array.from(Buffer.concat([body, sign(null, preimage, signingKey)]))
+  const shared = diffieHellman({
+    privateKey: senderX25519Private,
+    publicKey: createPublicKey({ key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(clientHello.subarray(70, 102))]), format: 'der', type: 'spki' }),
+  })
+  const transcriptHash = createHash('sha256').update(Buffer.concat([clientHello, header])).digest()
+  const protocolSessionId = createHash('sha256').update(Buffer.concat([Buffer.from('windshare/v2 protocol-session\0'), transcriptHash])).digest().subarray(0, 16)
+  const handshakeSecret = Buffer.from(hkdfSync('sha256', shared, b64ToBytes(preloadVector.sessionAuthKeyB64), Buffer.concat([Buffer.from('windshare/v2 handshake\0'), transcriptHash]), 32))
+  const rootKey = Buffer.from(hkdfSync('sha256', handshakeSecret, new Uint8Array(0), Buffer.concat([Buffer.from('windshare/v2 handshake/root-catalog\0'), transcriptHash]), 32))
+  const ctLenBytes = Buffer.alloc(4)
+  ctLenBytes.writeUInt32BE(preloadPlaintext.byteLength + 16, 0)
+  const aad = Buffer.concat([Buffer.from('windshare/v2 handshake/root-catalog\0'), Buffer.of(body[4]!), shareInstance, protocolSessionId, ctLenBytes])
+  const cipher = createCipheriv('aes-256-gcm', rootKey, new Uint8Array(12))
+  cipher.setAAD(aad)
+  return Uint8Array.from(Buffer.concat([header, cipher.update(preloadPlaintext), cipher.final(), cipher.getAuthTag()]))
+}
 
 class HandshakeChannel implements FrameChannel {
   readonly availability = new AbortController()
@@ -46,16 +99,21 @@ class HandshakeChannel implements FrameChannel {
   #clientHello!: Uint8Array
   #controller!: ReadableStreamDefaultController<Uint8Array>
   readonly #response: Response
+  readonly #customReply: ((clientHello: Uint8Array) => Uint8Array) | undefined
 
-  constructor(response: Response) {
+  constructor(response: Response, customReply?: (clientHello: Uint8Array) => Uint8Array) {
     this.#response = response
+    this.#customReply = customReply
     this.frames = new ReadableStream({ start: controller => { this.#controller = controller } })
   }
+
+  get clientHello(): Uint8Array { return this.#clientHello }
 
   async send(clientHello: Uint8Array, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted()
     this.#clientHello = clientHello
-    if (this.#response !== 'silent') this.reply(this.#response)
+    if (this.#customReply !== undefined) this.#controller.enqueue(this.#customReply(clientHello))
+    else if (this.#response !== 'silent') this.reply(this.#response)
     this.helloSent.resolve()
   }
 
@@ -107,6 +165,10 @@ async function factoryFixture() {
   return { factory, descriptor, channels, control }
 }
 
+async function noopRootPreload(): Promise<undefined> {
+  return undefined
+}
+
 async function initialJoinFixture(candidates: Readonly<Record<string, HandshakeChannel>>, allowDial?: Promise<void>) {
   const { capability, descriptorObject } = await shareFixture()
   const dial = vi.spyOn(relayReceiver, 'dialRelayReceiver').mockImplementation(async base => {
@@ -119,7 +181,11 @@ async function initialJoinFixture(candidates: Readonly<Record<string, HandshakeC
   const control = new InitialJoinControl()
   const states: InitialJoinState[] = []
   const observations: RecoveryObservation[] = []
-  const task = joinBrowserRelays(Object.keys(candidates), capability, parent.signal, undefined, {
+  const task = joinBrowserRelays({
+    relayBases: Object.keys(candidates),
+    capability,
+    signal: parent.signal,
+    decodeRootPreload: noopRootPreload,
     control,
     clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
     onState: state => { states.push(state) },
@@ -221,8 +287,13 @@ describe('production browser handshake recovery', () => {
     const parent = new AbortController()
     const control = new InitialJoinControl()
     const states: InitialJoinState[] = []
-    const task = joinBrowserRelays(['official', 'independent'], capability, parent.signal, undefined, {
-      control, clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
+    const task = joinBrowserRelays({
+      relayBases: ['official', 'independent'],
+      capability,
+      signal: parent.signal,
+      decodeRootPreload: noopRootPreload,
+      control,
+      clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
       onState: state => states.push(state),
     })
     const outcome = task.then(joined => ({ joined }), error => ({ error: error as unknown }))
@@ -283,7 +354,12 @@ describe('production browser handshake recovery', () => {
         descriptorObject, channel: healthy, close: () => healthy.close() }
     })
     const parent = new AbortController()
-    const outcome = joinBrowserRelays(['invalid', 'healthy'], capability, parent.signal).then(
+    const outcome = joinBrowserRelays({
+      relayBases: ['invalid', 'healthy'],
+      capability,
+      signal: parent.signal,
+      decodeRootPreload: noopRootPreload,
+    }).then(
       value => ({ value }), error => ({ error }),
     )
     try {
@@ -378,9 +454,12 @@ describe('production browser handshake recovery', () => {
       channel: new HandshakeChannel('silent'),
       close: async () => undefined,
     }))
-    const unprovenErr: unknown = await joinBrowserRelays(
-      ['relay-a', 'relay-b'], capability, new AbortController().signal,
-    ).catch((cause: unknown) => cause)
+    const unprovenErr: unknown = await joinBrowserRelays({
+      relayBases: ['relay-a', 'relay-b'],
+      capability,
+      signal: new AbortController().signal,
+      decodeRootPreload: noopRootPreload,
+    }).catch((cause: unknown) => cause)
     expect(unprovenDial).toHaveBeenCalledTimes(2)
     expect(unprovenErr).toBeInstanceOf(InitialDescriptorAuthenticationError)
     expect(isDescriptorAuthenticationFailure((unprovenErr as Error).cause)).toBe(true)
@@ -411,7 +490,11 @@ describe('production browser handshake recovery', () => {
         close: () => channel.close(),
       }
     })
-    const outcome = joinBrowserRelays(['relay-a'], capability, new AbortController().signal, undefined, {
+    const outcome = joinBrowserRelays({
+      relayBases: ['relay-a'],
+      capability,
+      signal: new AbortController().signal,
+      decodeRootPreload: noopRootPreload,
       clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
     }).then(
       () => undefined,
@@ -424,5 +507,138 @@ describe('production browser handshake recovery', () => {
     expect(provenErr).not.toBeInstanceOf(InitialDescriptorAuthenticationError)
     expect(isDescriptorAuthenticationFailure(provenErr)).toBe(true)
     expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
+describe('initial browser handshake root preload', () => {
+  it('requests root preload during initial join and omits it during reconnect replacement', async () => {
+    const initialChannel = new HandshakeChannel('valid')
+    const initial = await initialJoinFixture({ 'https://relay.example': initialChannel })
+    const joined = await initial.task
+    try {
+      expect(initialChannel.clientHello.byteLength).toBe(CLIENT_HELLO_BYTES)
+      expect(initialChannel.clientHello[5]).toBe(CLIENT_HELLO_FLAG_REQUEST_ROOT_PRELOAD)
+    } finally {
+      await joined.session.close()
+      await joined.relay.close()
+    }
+
+    const { factory, channels } = await factoryFixture()
+    const fresh = await factory.connectFresh(new AbortController().signal)
+    try {
+      expect(channels).toHaveLength(1)
+      expect(channels[0]!.clientHello.byteLength).toBe(CLIENT_HELLO_BYTES)
+      expect(channels[0]!.clientHello[5]).toBe(0)
+    } finally {
+      await fresh.session.close()
+      await fresh.relay.close()
+      factory.close()
+    }
+  })
+
+  it('isolates pure root preload decoding across racing relays without allocating stores per attempt', async () => {
+    const { capability, descriptorObject, descriptor } = await shareFixture()
+    const validPreload = b64ToBytes(preloadVector.rootPreloadPlaintextB64)
+    const collidingPreload = Uint8Array.from(encode(new Map<number, unknown>([
+      [0, 1],
+      [1, descriptor.shareInstance],
+      [2, descriptor.syntheticRoot],
+      [3, new Uint8Array(16).fill(0x88)],
+      [4, 0],
+      [5, 1],
+      [6, new Uint8Array(32)],
+      [7, [
+        [2, new Uint8Array(16).fill(0x66), 'Readme.txt', 10, 1700000100, 0, 1],
+        [2, new Uint8Array(16).fill(0x77), 'readme.txt', 10, 1700000100, 0, 1],
+      ]],
+      [8, 0],
+    ]), rfc8949EncodeOptions))
+
+    // Three relays race concurrently: one returns a colliding-name preload while two healthy
+    // relays deliver valid preloads. Hostile relays fail closed during handshake and only the
+    // winning relay's decoded page is returned for post-join catalog store seeding.
+    const hostile = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, collidingPreload))
+    const healthyA = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, validPreload))
+    const healthyB = new HandshakeChannel('valid', ch => sealServerHelloWithPreload(ch, descriptor.shareInstance, validPreload))
+    const channels: Readonly<Record<string, HandshakeChannel>> = {
+      'https://hostile.example': hostile,
+      'https://healthy-a.example': healthyA,
+      'https://healthy-b.example': healthyB,
+    }
+    vi.spyOn(relayReceiver, 'dialRelayReceiver').mockImplementation(async base => {
+      const channel = channels[base]!
+      return {
+        endpoint: {} as RelayReceiverConnection['endpoint'],
+        relaySessionId: new Uint8Array(8),
+        descriptorObject,
+        channel,
+        close: () => channel.close(),
+      }
+    })
+
+    const joined = await joinBrowserRelays({
+      relayBases: Object.keys(channels),
+      capability,
+      signal: new AbortController().signal,
+      decodeRootPreload: decodePreloadedRootPage,
+    })
+    const store = new MemoryCatalogPageStore()
+    try {
+      expect(joined.relayBase).not.toBe('https://hostile.example')
+      expect(joined.preloadedRoot).toBeDefined()
+      const committed = await seedPreloadedRootPage(store, joined.descriptor, joined.preloadedRoot!)
+      expect(committed.entryCount).toBe(2)
+      const page0 = await store.loadPage(committed, 0)
+      expect(page0?.entries.map(entry => entry.name)).toEqual(['photos', 'readme.txt'])
+    } finally {
+      store.close()
+      await joined.session.close()
+      await joined.relay.close()
+    }
+  })
+
+  it('fails closed immediately without retrying when every relay delivers a hostile root preload', async () => {
+    const { capability, descriptorObject, descriptor } = await shareFixture()
+    const collidingPreload = Uint8Array.from(encode(new Map<number, unknown>([
+      [0, 1],
+      [1, descriptor.shareInstance],
+      [2, descriptor.syntheticRoot],
+      [3, new Uint8Array(16).fill(0x88)],
+      [4, 0],
+      [5, 1],
+      [6, new Uint8Array(32)],
+      [7, [
+        [2, new Uint8Array(16).fill(0x66), 'Readme.txt', 10, 1700000100, 0, 1],
+        [2, new Uint8Array(16).fill(0x77), 'readme.txt', 10, 1700000100, 0, 1],
+      ]],
+      [8, 0],
+    ]), rfc8949EncodeOptions))
+    const dial = vi.spyOn(relayReceiver, 'dialRelayReceiver').mockImplementation(async () => {
+      const channel = new HandshakeChannel('valid', ch =>
+        sealServerHelloWithPreload(ch, descriptor.shareInstance, collidingPreload))
+      return {
+        endpoint: {} as RelayReceiverConnection['endpoint'],
+        relaySessionId: new Uint8Array(8),
+        descriptorObject,
+        channel,
+        close: () => channel.close(),
+      }
+    })
+
+    const error: unknown = await joinBrowserRelays({
+      relayBases: ['https://relay.example'],
+      capability,
+      signal: new AbortController().signal,
+      decodeRootPreload: decodePreloadedRootPage,
+    }).catch((cause: unknown) => cause)
+
+    expect(dial).toHaveBeenCalledOnce()
+    expect(isTerminalRecoveryFailure(error)).toBe(true)
+    const handshakeFailure = (error as { cause?: unknown }).cause
+    expect(handshakeFailure).toBeInstanceOf(TranscriptError)
+    expect((handshakeFailure as TranscriptError).code).toBe('root_preload_catalog_invalid')
+    expect((handshakeFailure as TranscriptError).cause).toBeInstanceOf(CatalogProtocolError)
+    expect((handshakeFailure as TranscriptError).cause).toBeInstanceOf(ProtocolViolationError)
+    expect((handshakeFailure as TranscriptError).cause).not.toBeInstanceOf(CborError)
   })
 })
