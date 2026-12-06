@@ -239,7 +239,7 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
       // Hold at most 1 page so advancing to page 1 evicts page 0.
-      browseCacheLimits: { maxDirs: 2, maxBytes: 4 * 1024, maxCursors: 2 },
+      browseCacheLimits: { maxBytes: 4 * 1024, maxCursors: 2 },
       operations: {
         fetchPage: async (request) => {
           if (request.pageIndex === 2) {
@@ -282,12 +282,13 @@ describe('on-demand catalog browsing and bounded browse cache', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      browseCacheLimits: { maxDirs: 1, maxBytes: 16 * 1024, maxCursors: 2 },
+      // Hold at most 1 page so browsing dirB evicts dirA's cached page 0.
+      browseCacheLimits: { maxBytes: 4 * 1024, maxCursors: 2 },
       operations: {
         fetchPage: async (request) => {
           if (request.directoryId[0] === dirA[0] && request.pageIndex === 1 && evictOnPage1) {
             evictOnPage1 = false
-            // Concurrently fill the 1-dir browse cache with dirB to evict dirA's cached page 0.
+            // Concurrently fill the 1-page browse cache with dirB to evict dirA's cached page 0.
             await clientRef.current!.browsePage(dirB, 0)
           }
           return request.directoryId[0] === dirA[0]
@@ -459,7 +460,7 @@ describe('browse cursor handoff, protocol invariants, and failure lifecycle', ()
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      browseCacheLimits: { maxDirs: 2, maxBytes: 4 * 1024, maxCursors: 2 },
+      browseCacheLimits: { maxBytes: 4 * 1024, maxCursors: 2 },
       operations: {
         fetchPage: async (request) => {
           fetched.push(request.pageIndex)
@@ -688,8 +689,8 @@ describe('browse directory invalidation boundary', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      // Single dir and cursor slots prove a resurrected dirA entry would evict dirB's page or cursor.
-      browseCacheLimits: { maxDirs: 1, maxBytes: 64 * 1024, maxCursors: 1 },
+      // Single page and cursor slots prove a resurrected dirA entry would evict dirB's page or cursor.
+      browseCacheLimits: { maxBytes: 4 * 1024, maxCursors: 1 },
       operations: {
         fetchPage: async (request) => {
           if (request.directoryId[0] === dirB[0]) {
@@ -971,7 +972,7 @@ describe('global page-level LRU eviction and rewind cursor stability', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      browseCacheLimits: { maxDirs: 8, maxBytes: 14 * 1024, maxCursors: 4 },
+      browseCacheLimits: { maxBytes: 14 * 1024, maxCursors: 4 },
       operations: {
         fetchPage: async (request) => {
           const dirText = encodeBase64Url(request.directoryId)
@@ -1040,7 +1041,7 @@ describe('global page-level LRU eviction and rewind cursor stability', () => {
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
-      browseCacheLimits: { maxDirs: 2, maxBytes: 7 * 1024, maxCursors: 2 },
+      browseCacheLimits: { maxBytes: 7 * 1024, maxCursors: 2 },
       operations: {
         fetchPage: async (request) => {
           fetched.push(request.pageIndex)

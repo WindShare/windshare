@@ -2,57 +2,53 @@ import { catalogPageMetadataCharge } from './page-store'
 import type { DirectoryPageChainValidator } from './page-validator'
 import type { CatalogPage } from './records'
 
-export const DEFAULT_BROWSE_CACHE_MAX_DIRS = 64
 export const DEFAULT_BROWSE_CACHE_MAX_BYTES = 8 * 1024 * 1024
 export const DEFAULT_BROWSE_CACHE_MAX_CURSORS = 4
 
 export interface CatalogBrowseCacheLimits {
-  readonly maxDirs?: number
   readonly maxBytes?: number
   readonly maxCursors?: number
 }
 
 interface CachedBrowsePage {
+  readonly key: string
+  readonly dir: BrowseDirectoryEntry
   readonly page: CatalogPage
   readonly bytes: number
-  touched: number
-}
-
-interface ParkedBrowseCursor {
-  readonly validator: DirectoryPageChainValidator
-  touched: number
 }
 
 interface BrowseDirectoryEntry {
   readonly directoryIdText: string
   generationText: string
   pageCount: number
-  inPageCache: boolean
   readonly pages: Map<number, CachedBrowsePage>
   bytes: number
-  pageTouched: number
-  cursor: ParkedBrowseCursor | undefined
 }
 
 /**
- * Bounded LRU cache of verified browse pages and O(1) parked forward-only cursors.
+ * O(1) bounded LRU cache of verified browse pages and parked forward-only cursors.
  *
  * Kept orthogonal to CatalogPageStore so on-demand browsing never pins half-read
  * directories into the 256 MiB committed transfer budget or prevents oversized
  * directory rollbacks during transfers.
+ *
+ * Memory is bounded solely by `maxBytes` via global page-level LRU (every cached
+ * page carries a positive base charge, which also bounds directory count without
+ * an artificial directory cap that would evict small folders while byte budget
+ * remains unused) alongside `maxCursors` for parked forward validators.
  */
 export class CatalogBrowseCache {
-  readonly #maxDirs: number
   readonly #maxBytes: number
   readonly #maxCursors: number
   readonly #dirs = new Map<string, BrowseDirectoryEntry>()
+  /** Insertion-ordered global page LRU: oldest entry sits at the Map head. */
+  readonly #pageLru = new Map<string, CachedBrowsePage>()
+  /** Insertion-ordered parked cursor LRU keyed by directoryIdText: oldest sits at the Map head. */
+  readonly #cursorLru = new Map<string, DirectoryPageChainValidator>()
   #cachedDirs = 0
   #cachedBytes = 0
-  #cursorCount = 0
-  #clock = 0
 
   constructor(limits: CatalogBrowseCacheLimits = {}) {
-    this.#maxDirs = requirePositiveLimit(limits.maxDirs ?? DEFAULT_BROWSE_CACHE_MAX_DIRS, 'maxDirs')
     this.#maxBytes = requirePositiveLimit(limits.maxBytes ?? DEFAULT_BROWSE_CACHE_MAX_BYTES, 'maxBytes')
     this.#maxCursors = requirePositiveLimit(limits.maxCursors ?? DEFAULT_BROWSE_CACHE_MAX_CURSORS, 'maxCursors')
   }
@@ -61,30 +57,29 @@ export class CatalogBrowseCache {
     return this.#cachedDirs
   }
 
+  get cachedPageCount(): number {
+    return this.#pageLru.size
+  }
+
   get cachedBytes(): number {
     return this.#cachedBytes
   }
 
   get cursorCount(): number {
-    return this.#cursorCount
+    return this.#cursorLru.size
   }
 
   getPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
     const dir = this.#dirs.get(directoryIdText)
-    if (dir === undefined || !dir.inPageCache) return undefined
-    const cached = dir.pages.get(pageIndex)
+    const cached = dir?.pages.get(pageIndex)
     if (cached === undefined) return undefined
-    this.#clock += 1
-    dir.pageTouched = this.#clock
-    cached.touched = this.#clock
+    this.#touchPage(cached)
     return cached.page
   }
 
   /** Read-only cache lookup without perturbing LRU recency. */
   peekPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
-    const dir = this.#dirs.get(directoryIdText)
-    if (dir === undefined || !dir.inPageCache) return undefined
-    return dir.pages.get(pageIndex)?.page
+    return this.#dirs.get(directoryIdText)?.pages.get(pageIndex)?.page
   }
 
   /**
@@ -93,7 +88,7 @@ export class CatalogBrowseCache {
    */
   cachedPages(directoryIdText: string): readonly CatalogPage[] {
     const dir = this.#dirs.get(directoryIdText)
-    if (dir === undefined || !dir.inPageCache || dir.pages.size === 0) return Object.freeze([])
+    if (dir === undefined || dir.pages.size === 0) return Object.freeze([])
     const indices = [...dir.pages.keys()].sort((left, right) => left - right)
     const pages: CatalogPage[] = []
     for (const index of indices) {
@@ -115,12 +110,10 @@ export class CatalogBrowseCache {
    * directly to targetPage without rewinding (nextPageIndex <= targetPage).
    */
   getCursorFor(directoryIdText: string, targetPage: number): DirectoryPageChainValidator | undefined {
-    const dir = this.#dirs.get(directoryIdText)
-    const parked = dir?.cursor
-    if (parked === undefined || parked.validator.nextPageIndex > targetPage) return undefined
-    this.#clock += 1
-    parked.touched = this.#clock
-    return parked.validator.clone()
+    const parked = this.#cursorLru.get(directoryIdText)
+    if (parked === undefined || parked.nextPageIndex > targetPage) return undefined
+    this.#touchCursor(directoryIdText, parked)
+    return parked.clone()
   }
 
   /**
@@ -131,7 +124,7 @@ export class CatalogBrowseCache {
     const dir = this.#ensureDir(page.directoryIdText)
     if (dir.generationText !== '' && dir.generationText !== page.generationText) {
       this.#clearDirPages(dir)
-      this.#clearDirCursor(dir)
+      this.#clearDirCursor(dir.directoryIdText)
     }
     dir.generationText = page.generationText
     dir.pageCount = page.pageCount
@@ -147,7 +140,7 @@ export class CatalogBrowseCache {
    */
   contiguousPrefix(directoryIdText: string): readonly CatalogPage[] | undefined {
     const dir = this.#dirs.get(directoryIdText)
-    if (dir === undefined || !dir.inPageCache) return undefined
+    if (dir === undefined || dir.pages.size === 0) return undefined
     const prefix: CatalogPage[] = []
     for (let index = 0; index < dir.pageCount; index += 1) {
       const cached = dir.pages.get(index)
@@ -161,15 +154,16 @@ export class CatalogBrowseCache {
     const dir = this.#dirs.get(directoryIdText)
     if (dir === undefined) return
     this.#clearDirPages(dir)
-    this.#clearDirCursor(dir)
+    this.#clearDirCursor(directoryIdText)
     this.#dirs.delete(directoryIdText)
   }
 
   clear(): void {
     this.#dirs.clear()
+    this.#pageLru.clear()
+    this.#cursorLru.clear()
     this.#cachedDirs = 0
     this.#cachedBytes = 0
-    this.#cursorCount = 0
   }
 
   #ensureDir(directoryIdText: string): BrowseDirectoryEntry {
@@ -179,11 +173,8 @@ export class CatalogBrowseCache {
         directoryIdText,
         generationText: '',
         pageCount: 0,
-        inPageCache: false,
         pages: new Map(),
         bytes: 0,
-        pageTouched: 0,
-        cursor: undefined,
       }
       this.#dirs.set(directoryIdText, dir)
     }
@@ -195,64 +186,73 @@ export class CatalogBrowseCache {
     if (pageBytes > this.#maxBytes) return
     const existing = dir.pages.get(page.pageIndex)
     if (existing !== undefined) {
-      this.#removePageFromDir(dir, page.pageIndex, existing.bytes)
+      this.#removePage(existing)
     }
-    this.#makeRoomForPage(dir.directoryIdText, pageBytes)
-    if (!dir.inPageCache) {
-      while (this.#cachedDirs >= this.#maxDirs) {
-        if (!this.#evictOldestOtherDir(dir.directoryIdText)) return
-      }
-    }
+    this.#makeRoomForPage(dir, pageBytes)
     if (this.#cachedBytes + pageBytes > this.#maxBytes) return
-    if (!dir.inPageCache) {
-      dir.inPageCache = true
+    if (dir.pages.size === 0) {
       this.#cachedDirs += 1
     }
-    this.#clock += 1
-    dir.pageTouched = this.#clock
-    dir.pages.set(page.pageIndex, { page, bytes: pageBytes, touched: this.#clock })
+    const entry: CachedBrowsePage = {
+      key: pageLruKey(dir.directoryIdText, page.pageIndex),
+      dir,
+      page,
+      bytes: pageBytes,
+    }
+    dir.pages.set(page.pageIndex, entry)
+    this.#pageLru.set(entry.key, entry)
     dir.bytes += pageBytes
     this.#cachedBytes += pageBytes
   }
 
-  #makeRoomForPage(keepDirectoryIdText: string, pageBytes: number): void {
-    // Enforce the byte budget via global page-level LRU rather than clearing an
-    // entire sibling directory, so opening a child folder from a wide parent
-    // only trims the parent's coldest pages instead of wiping its hot window.
+  #makeRoomForPage(keepDir: BrowseDirectoryEntry, pageBytes: number): void {
+    // Enforce the byte budget via O(1) global page-level LRU rather than clearing
+    // entire sibling directories, so opening a child folder from a wide parent
+    // only trims the coldest pages instead of wiping hot windows.
     while (this.#cachedBytes + pageBytes > this.#maxBytes) {
-      if (!this.#evictOldestPageGlobal(keepDirectoryIdText)) break
+      const oldest = this.#pageLru.values().next().value
+      if (oldest === undefined) break
+      this.#removePage(oldest)
+      if (oldest.dir !== keepDir) {
+        this.#pruneDir(oldest.dir)
+      }
     }
   }
 
   #updateCursor(dir: BrowseDirectoryEntry, validator: DirectoryPageChainValidator): void {
     if (validator.terminal) {
-      this.#clearDirCursor(dir)
+      this.#clearDirCursor(dir.directoryIdText)
       return
     }
+    const existing = this.#cursorLru.get(dir.directoryIdText)
     // Preserve a further-advanced cursor while the cache still retains the
     // contiguous prefix [0 .. nextPageIndex - 1] needed to reconstruct this
     // rewind frontier in 0 RTT; once eviction breaks that prefix, park the active
     // frontier so sequential steps never trigger O(N^2) rewinds from page 0.
     if (
-      dir.cursor !== undefined &&
-      dir.cursor.validator.generationText === validator.generationText &&
-      dir.cursor.validator.nextPageIndex > validator.nextPageIndex &&
+      existing !== undefined &&
+      existing.generationText === validator.generationText &&
+      existing.nextPageIndex > validator.nextPageIndex &&
       this.#hasContiguousPrefix(dir, validator.nextPageIndex)
     ) {
       return
     }
-    if (dir.cursor === undefined) {
-      while (this.#cursorCount >= this.#maxCursors) {
-        if (!this.#evictOldestCursor(dir.directoryIdText)) break
+    if (existing === undefined) {
+      while (this.#cursorLru.size >= this.#maxCursors) {
+        const oldestDirId = this.#cursorLru.keys().next().value
+        if (oldestDirId === undefined) break
+        this.#cursorLru.delete(oldestDirId)
+        const oldestDir = this.#dirs.get(oldestDirId)
+        if (oldestDir !== undefined) {
+          this.#pruneDir(oldestDir)
+        }
       }
-      this.#cursorCount += 1
     }
-    this.#clock += 1
-    dir.cursor = { validator: validator.clone(), touched: this.#clock }
+    this.#touchCursor(dir.directoryIdText, validator.clone())
   }
 
   #hasContiguousPrefix(dir: BrowseDirectoryEntry, pageCount: number): boolean {
-    if (!dir.inPageCache || pageCount <= 0) return false
+    if (dir.pages.size === 0 || pageCount <= 0) return false
     for (let index = 0; index < pageCount; index += 1) {
       const cached = dir.pages.get(index)
       if (cached === undefined || cached.page.generationText !== dir.generationText) return false
@@ -260,92 +260,53 @@ export class CatalogBrowseCache {
     return true
   }
 
-  #removePageFromDir(dir: BrowseDirectoryEntry, pageIndex: number, pageBytes: number): void {
-    dir.pages.delete(pageIndex)
-    dir.bytes -= pageBytes
-    this.#cachedBytes -= pageBytes
-    if (dir.pages.size === 0 && dir.inPageCache) {
-      dir.inPageCache = false
+  #touchPage(entry: CachedBrowsePage): void {
+    this.#pageLru.delete(entry.key)
+    this.#pageLru.set(entry.key, entry)
+  }
+
+  #touchCursor(directoryIdText: string, validator: DirectoryPageChainValidator): void {
+    this.#cursorLru.delete(directoryIdText)
+    this.#cursorLru.set(directoryIdText, validator)
+  }
+
+  #removePage(entry: CachedBrowsePage): void {
+    if (!entry.dir.pages.delete(entry.page.pageIndex)) return
+    this.#pageLru.delete(entry.key)
+    entry.dir.bytes -= entry.bytes
+    this.#cachedBytes -= entry.bytes
+    if (entry.dir.pages.size === 0) {
       this.#cachedDirs -= 1
     }
   }
 
   #clearDirPages(dir: BrowseDirectoryEntry): void {
-    if (!dir.inPageCache) {
-      dir.pages.clear()
+    if (dir.pages.size === 0) {
       dir.bytes = 0
       return
+    }
+    for (const entry of dir.pages.values()) {
+      this.#pageLru.delete(entry.key)
     }
     this.#cachedBytes -= dir.bytes
     dir.bytes = 0
     dir.pages.clear()
-    dir.inPageCache = false
     this.#cachedDirs -= 1
   }
 
-  #clearDirCursor(dir: BrowseDirectoryEntry): void {
-    if (dir.cursor === undefined) return
-    dir.cursor = undefined
-    this.#cursorCount -= 1
-  }
-
-  #evictOldestOtherDir(keepDirectoryIdText: string): boolean {
-    let oldest: BrowseDirectoryEntry | undefined
-    for (const dir of this.#dirs.values()) {
-      if (dir.directoryIdText === keepDirectoryIdText || !dir.inPageCache) continue
-      if (oldest === undefined || dir.pageTouched < oldest.pageTouched) {
-        oldest = dir
-      }
-    }
-    if (oldest === undefined) return false
-    this.#clearDirPages(oldest)
-    this.#pruneDir(oldest)
-    return true
-  }
-
-  #evictOldestPageGlobal(keepDirectoryIdText: string): boolean {
-    let oldestDir: BrowseDirectoryEntry | undefined
-    let oldestIndex: number | undefined
-    let oldestEntry: CachedBrowsePage | undefined
-    for (const candidate of this.#dirs.values()) {
-      if (!candidate.inPageCache) continue
-      for (const [pageIndex, entry] of candidate.pages) {
-        if (oldestEntry === undefined || entry.touched < oldestEntry.touched) {
-          oldestDir = candidate
-          oldestIndex = pageIndex
-          oldestEntry = entry
-        }
-      }
-    }
-    if (oldestDir === undefined || oldestIndex === undefined || oldestEntry === undefined) {
-      return false
-    }
-    this.#removePageFromDir(oldestDir, oldestIndex, oldestEntry.bytes)
-    if (oldestDir.directoryIdText !== keepDirectoryIdText) {
-      this.#pruneDir(oldestDir)
-    }
-    return true
-  }
-
-  #evictOldestCursor(keepDirectoryIdText: string): boolean {
-    let oldest: BrowseDirectoryEntry | undefined
-    for (const dir of this.#dirs.values()) {
-      if (dir.directoryIdText === keepDirectoryIdText || dir.cursor === undefined) continue
-      if (oldest === undefined || dir.cursor.touched < oldest.cursor!.touched) {
-        oldest = dir
-      }
-    }
-    if (oldest === undefined) return false
-    this.#clearDirCursor(oldest)
-    this.#pruneDir(oldest)
-    return true
+  #clearDirCursor(directoryIdText: string): void {
+    this.#cursorLru.delete(directoryIdText)
   }
 
   #pruneDir(dir: BrowseDirectoryEntry): void {
-    if (!dir.inPageCache && dir.cursor === undefined) {
+    if (dir.pages.size === 0 && !this.#cursorLru.has(dir.directoryIdText)) {
       this.#dirs.delete(dir.directoryIdText)
     }
   }
+}
+
+function pageLruKey(directoryIdText: string, pageIndex: number): string {
+  return `${directoryIdText}#${pageIndex}`
 }
 
 function requirePositiveLimit(value: number, label: string): number {
