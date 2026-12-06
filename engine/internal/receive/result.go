@@ -132,19 +132,13 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		failure = Failure{Code: FailureShareStopped, Cause: cause}
 		class = task.FailureNetwork
 	}
-	recordedSourceChanged := cleanupErr == nil && stop == ShareStopUnconfirmed &&
-		class != task.FailureUsage && errors.Is(cause, output.ErrSourceChanged)
-	if recordedSourceChanged {
-		class = task.FailureSourceDrift
-	}
 	if cleanupErr != nil {
 		failure = Failure{Cause: cleanupErr}
 		class = task.FailureLocal
 	}
 	value := Result{Recovery: RecoveryOutcome{
-		Reason:         recoveryReason(class, failure, transfer.JobResult{}, cleanupErr),
-		ShareStop:      stop,
-		HasSourceDrift: recordedSourceChanged,
+		Reason:    recoveryReason(class, failure, transfer.JobResult{}, cleanupErr),
+		ShareStop: stop,
 	}}
 	if cleanupErr == nil && failure.Local == LocalSelectionMissing {
 		if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](cause); ok && unmatched != nil {
@@ -301,8 +295,6 @@ func shareStopSource(causes ...error) ShareStopSource {
 		}
 		if errors.Is(cause, relayset.ErrReceiverShareStopped) {
 			source = ShareStopRelays
-		} else if source == ShareStopUnconfirmed && errors.Is(cause, output.ErrShareStopped) {
-			source = ShareStopRecorded
 		}
 	}
 	return source

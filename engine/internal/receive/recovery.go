@@ -44,7 +44,6 @@ const (
 	ShareStopUnconfirmed ShareStopSource = iota
 	ShareStopSender
 	ShareStopRelays
-	ShareStopRecorded
 )
 
 func (source ShareStopSource) String() string {
@@ -55,8 +54,6 @@ func (source ShareStopSource) String() string {
 		return "sender"
 	case ShareStopRelays:
 		return "relay_set"
-	case ShareStopRecorded:
-		return "recorded"
 	default:
 		return ""
 	}
@@ -230,19 +227,28 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 		}
 		return nil
 	}
-	switch {
-	case result.Recovery.ShareStopped():
+	if result.Recovery.NeedsNewLink() && result.Recovery.Reason != RecoveryNeedsInspection {
+		// Terminal uncontinuable outcomes (confirmed share stop or pure
+		// source-changed exhaustion) hold zero reusable progress. Retire their
+		// private scratch container immediately so top-level destination names
+		// and staged .part bytes are freed for the replacement link while
+		// preserving any already-published files.
 		ctx, cancel := taskControl.CleanupContext()
 		defer cancel()
-		if err := control.RecordShareStopped(ctx); err != nil {
+		err := control.Discard(ctx)
+		taskControl.Diagnostics.Emit(diagnostics.New("receive.uncontinuable_output_retired", diagnostics.Fields{
+			"operation":        diagnostics.Identity(result.Operation.Bytes()),
+			"reason":           diagnostics.Uint(uint64(result.Recovery.Reason)),
+			"share_stop":       diagnostics.Text(result.Recovery.ShareStop.String()),
+			"has_source_drift": diagnostics.Bool(result.Recovery.HasSourceDrift),
+			"failed":           diagnostics.Bool(err != nil),
+		}))
+		if err != nil {
 			requireOutputInspection(completed, err)
+			return nil
 		}
-	case result.Recovery.Reason == RecoverySourceChanged:
-		ctx, cancel := taskControl.CleanupContext()
-		defer cancel()
-		if err := control.RecordSourceChanged(ctx); err != nil {
-			requireOutputInspection(completed, err)
-		}
+		result.Recovery.Retention = RetentionDiscarded
+		return nil
 	}
 	return control
 }
@@ -261,8 +267,6 @@ func pauseActions(recovery RecoveryOutcome, idle bool) []RecoveryAction {
 		return nil
 	case recovery.Retryable():
 		return []RecoveryAction{RecoveryRetry, RecoveryDiscard, RecoveryExit}
-	case recovery.NeedsNewLink() && recovery.Retention == RetentionCheckpoints:
-		return []RecoveryAction{RecoveryDiscard, RecoveryExit}
 	default:
 		return nil
 	}
@@ -295,8 +299,7 @@ func recoveryReason(class task.FailureClass, failure Failure, result transfer.Jo
 	}
 	// Only a change that leaves no other unfinished work exhausts this link;
 	// mixed outcomes stay retryable so retry can still finish unchanged files.
-	if class == task.FailureSourceDrift &&
-		(result.OnlySourceChangedItems() || errors.Is(failure.Cause, output.ErrSourceChanged)) {
+	if class == task.FailureSourceDrift && result.OnlySourceChangedItems() {
 		return RecoverySourceChanged
 	}
 	outcomes := result.Progress.FileOutcomes

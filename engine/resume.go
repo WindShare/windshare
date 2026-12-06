@@ -33,8 +33,6 @@ const (
 
 	RecoveryIncomplete                = recovery.OperationIncomplete
 	RecoveryResumable                 = recovery.OperationResumable
-	RecoveryShareStopped              = recovery.OperationShareStopped
-	RecoverySourceChanged             = recovery.OperationSourceChanged
 	RecoveryCleanupPending            = recovery.OperationCleanupPending
 	RecoveryNeedsAttention            = recovery.OperationNeedsAttention
 	RecoveryBlockedPublicationUnknown = recovery.BlockedPublicationUnknown

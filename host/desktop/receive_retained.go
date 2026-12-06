@@ -163,6 +163,7 @@ func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Sna
 		next = append(next, rec)
 	}
 	a.retainedOps = next
+	a.retireStoppedRetainedOpsLocked()
 }
 
 func retainedRecordFromOperation(root string, op recovery.Operation) *retainedReceiveRecord {
@@ -260,7 +261,9 @@ func (a *Application) isShareInstanceStoppedLocked(instance catalog.ShareInstanc
 
 // markShareInstanceStoppedLocked promotes share termination to a ShareInstance-wide
 // authority so paused, failed, settling, and cross-restart retained transfers for
-// the same share never offer doomed resume or re-open actions.
+// the same share never offer doomed resume or re-open actions, and automatically
+// retires idle scratch checkpoints so destination names and .part storage are freed
+// for a replacement link.
 func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInstance) {
 	if instance.IsZero() {
 		return
@@ -282,7 +285,75 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 		tr.continuation = ReceiveContinuationShareStopped
 		tr.canRetry = false
 		tr.restartReusableBytes = 0
+		if tr.hasRetainedCheckpoint && !tr.needsInspection && !tr.receiveOpID.IsZero() && !tr.discarding {
+			a.retireStoppedTransferCheckpointLocked(tr)
+		}
 	}
+	a.retireStoppedRetainedOpsLocked()
+}
+
+func (a *Application) retireStoppedRetainedOpsLocked() {
+	if a.deps.discardReceive == nil || len(a.stoppedShareInstances) == 0 {
+		return
+	}
+	ownedOps := make(map[receivecontract.OperationID]struct{}, len(a.receives))
+	for _, tr := range a.receives {
+		if !tr.receiveOpID.IsZero() {
+			ownedOps[tr.receiveOpID] = struct{}{}
+		}
+	}
+	for _, ret := range a.retainedOps {
+		if !a.isShareInstanceStoppedLocked(ret.shareInstance) || ret.running || ret.discarding || ret.err != nil {
+			continue
+		}
+		if _, owned := ownedOps[ret.opID]; owned {
+			continue
+		}
+		if ret.state == recovery.OperationIncomplete || ret.state == recovery.OperationResumable {
+			_ = a.discardRetainedLocked(ret)
+		}
+	}
+}
+
+// retireStoppedTransferCheckpointLocked deletes a paused/failed transfer's
+// dead .windshare-tmp/<op>/ scratch container once its share has ended while
+// keeping the in-memory transfer row visible and one-click dismissible.
+func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferRecord) {
+	if a.deps.discardReceive == nil || tr.running() || tr.discarding ||
+		!tr.hasRetainedCheckpoint || tr.receiveOpID.IsZero() {
+		return
+	}
+	tr.discarding = true
+	root := tr.destinationRoot
+	opID := tr.receiveOpID
+	a.work.Go(func() {
+		report, err := a.deps.discardReceive(a.lifetime, root, opID)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		tr.discarding = false
+		if a.closing || a.receives[tr.id] != tr {
+			return
+		}
+		switch {
+		case err != nil:
+			if tr.err == nil {
+				tr.err = engineFailure("discard_failed", err)
+			}
+		case report.Status == recovery.Discarded:
+			tr.hasRetainedCheckpoint = false
+			a.removeRetainedByOpIDLocked(opID)
+			a.deps.log("host.receive_stopped_checkpoint_retired", map[string]any{
+				"operation_id":         tr.id,
+				"receive_operation_id": encodeIdentity(opID[:]),
+			})
+		default:
+			if tr.err == nil {
+				tr.err = discardReportFailure(report)
+			}
+		}
+		a.scheduleRetainedRefreshLocked()
+		a.snapshotLocked()
+	})
 }
 
 func isShareStoppedError(err error) bool {
@@ -301,14 +372,11 @@ func (a *Application) promoteRetainedTransferLocked(
 	if ret.running || ret.discarding {
 		return errors.New("receive transfer is busy")
 	}
-	if ret.state == recovery.OperationShareStopped || a.isShareInstanceStoppedLocked(ret.shareInstance) {
+	if a.isShareInstanceStoppedLocked(ret.shareInstance) {
 		return requestError{
 			code: "share_stopped",
 			err:  errors.New("share has ended"),
 		}
-	}
-	if ret.state == recovery.OperationSourceChanged {
-		return receiveNeedsNewLinkError()
 	}
 	if ret.state != recovery.OperationIncomplete && ret.state != recovery.OperationResumable {
 		return errors.New("retained receive transfer cannot be resumed")
@@ -459,29 +527,12 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 	case ret.running:
 		view.State = ReceiveTransferDownloading
 		view.ExternalRunning = true
-	case ret.state == recovery.OperationShareStopped:
-		view.State = ReceiveTransferFailed
-		view.Continuation = ReceiveContinuationShareStopped
-		view.CanDiscard = !ret.discarding
-	case ret.state == recovery.OperationSourceChanged:
-		view.State = ReceiveTransferPartial
-		view.HasSourceDrift = true
-		if shareStopped {
-			view.Continuation = ReceiveContinuationShareStopped
-		} else {
-			view.Continuation = ReceiveContinuationSourceChanged
-		}
-		view.CanDiscard = !ret.discarding
-	case ret.state == recovery.OperationCleanupPending:
-		view.State = ReceiveTransferFailed
-		view.Attention = "cleanup_pending"
-		if shareStopped {
-			view.Continuation = ReceiveContinuationShareStopped
-		}
-		view.CanDiscard = !ret.discarding
-	case ret.state == recovery.OperationNeedsAttention:
+	case ret.state == recovery.OperationCleanupPending, ret.state == recovery.OperationNeedsAttention:
 		view.State = ReceiveTransferFailed
 		view.Attention = string(ret.attention)
+		if ret.state == recovery.OperationCleanupPending {
+			view.Attention = "cleanup_pending"
+		}
 		if shareStopped {
 			view.Continuation = ReceiveContinuationShareStopped
 		}
@@ -502,8 +553,8 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 			}
 		}
 	}
-	// Terminal share-stopped and source-changed operations cannot be resumed,
-	// so no retained bytes remain restart-reusable even if CompletedBytes > 0.
+	// Stopped shares cannot be resumed, so no retained bytes remain
+	// restart-reusable even if CompletedBytes > 0.
 	if view.Continuation.cannotContinueOnLink() {
 		view.RestartReusableBytes = 0
 	}
@@ -599,9 +650,6 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 		if ret.shareInstance == shareInstance && sameDestinationRoot(ret.root, absDest) &&
 			ret.selection != nil && ret.selection.Equal(rules) &&
 			!ret.running && !ret.discarding {
-			if ret.state == recovery.OperationSourceChanged {
-				return true, receiveNeedsNewLinkError()
-			}
 			if ret.state == recovery.OperationIncomplete || ret.state == recovery.OperationResumable {
 				a.deps.log("host.receive_download_deduplicated", map[string]any{
 					"reason": "promoted_retained", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,

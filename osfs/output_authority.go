@@ -129,20 +129,6 @@ func (operation *OutputOperation) Idle() bool {
 	return operation != nil && operation.native != nil && operation.native.Idle()
 }
 
-func (operation *OutputOperation) RecordShareStopped(ctx context.Context) error {
-	if operation == nil || operation.native == nil {
-		return transfer.ErrInvalidOutputBinding
-	}
-	return operation.native.RecordShareStopped(ctx)
-}
-
-func (operation *OutputOperation) RecordSourceChanged(ctx context.Context) error {
-	if operation == nil || operation.native == nil {
-		return transfer.ErrInvalidOutputBinding
-	}
-	return operation.native.RecordSourceChanged(ctx)
-}
-
 func (operation *OutputOperation) Discard(ctx context.Context) error {
 	if operation == nil || operation.native == nil {
 		return transfer.ErrInvalidOutputBinding

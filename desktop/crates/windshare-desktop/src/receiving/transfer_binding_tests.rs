@@ -352,7 +352,7 @@ fn reconcile_inline_single_file_op_latches_reopen_dedup_and_completion() {
 }
 
 #[test]
-fn find_inline_single_file_transfer_surfaces_retained_source_changed_only() {
+fn find_inline_single_file_transfer_keeps_in_session_source_changed_and_skips_retained() {
     let session = single_file_session("inst-a", ReceiveSessionState::Connected);
 
     // Resumable retained downloads belong to the top resume banner, not inline attachment.
@@ -374,64 +374,45 @@ fn find_inline_single_file_transfer_surfaces_retained_source_changed_only() {
         None
     );
 
-    // Cross-restart SourceChanged records for the same share attach inline so reopening
-    // the link never presents a doomed "Receive file" action.
-    let mut retained_drift = transfer(
-        "retained:drift",
+    // In-session SourceChanged transfers stay attached inline after their scratch
+    // container is retired so the stage shows new-link/dismiss actions.
+    let mut live_drift = transfer(
+        "dl-drift",
         "inst-a",
         "video.mp4",
         ReceiveTransferState::Partial,
     );
-    retained_drift.retained = true;
-    retained_drift.has_source_drift = true;
-    retained_drift.continuation = ReceiveContinuation::SourceChanged;
-    retained_drift.can_discard = true;
+    live_drift.has_source_drift = true;
+    live_drift.continuation = ReceiveContinuation::SourceChanged;
+    live_drift.can_dismiss = true;
 
-    let mut other_share_drift = retained_drift.clone();
-    other_share_drift.operation_id = "retained:other".into();
+    let mut other_share_drift = live_drift.clone();
+    other_share_drift.operation_id = "dl-other".into();
     other_share_drift.share_instance = "inst-b".into();
 
     let drift_model = Model {
         receive_session: Some(session.clone()),
-        receives: vec![other_share_drift, resumable, retained_drift.clone()],
+        receives: vec![other_share_drift, resumable, live_drift],
         ..Model::default()
     };
     assert_eq!(
         find_inline_single_file_transfer(None, &drift_model, &session)
             .map(|item| item.operation_id.as_str()),
-        Some("retained:drift")
+        Some("dl-drift")
     );
     assert_eq!(
         reconcile_inline_single_file_op(None, &Model::default(), &drift_model).as_deref(),
-        Some("retained:drift")
+        Some("dl-drift")
     );
 
-    // Discarding the latched retained SourceChanged record clears inline_transfer_op cleanly.
-    let after_discard = Model {
-        receive_session: Some(session.clone()),
+    // Dismissing the latched SourceChanged record clears inline_transfer_op cleanly.
+    let after_dismiss = Model {
+        receive_session: Some(session),
         receives: Vec::new(),
         ..Model::default()
     };
     assert_eq!(
-        reconcile_inline_single_file_op(Some("retained:drift"), &drift_model, &after_discard),
+        reconcile_inline_single_file_op(Some("dl-drift"), &drift_model, &after_dismiss),
         None
-    );
-
-    // An active or live non-retained transfer still outranks a retained SourceChanged record.
-    let live = transfer(
-        "dl-live",
-        "inst-a",
-        "video.mp4",
-        ReceiveTransferState::Downloading,
-    );
-    let mixed_model = Model {
-        receive_session: Some(session.clone()),
-        receives: vec![retained_drift, live],
-        ..Model::default()
-    };
-    assert_eq!(
-        find_inline_single_file_transfer(None, &mixed_model, &session)
-            .map(|item| item.operation_id.as_str()),
-        Some("dl-live")
     );
 }

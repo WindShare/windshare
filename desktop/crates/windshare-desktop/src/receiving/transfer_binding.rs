@@ -133,10 +133,10 @@ pub fn host_entry_transfer_badges<'a>(
 }
 
 /// Resolves the transfer shown inline on the single-file receive stage.
-/// Keeps paused/failed transfers attached even after `share_stopped` disables recovery,
-/// and surfaces cross-restart `SourceChanged` checkpoints so reopening the same link
-/// never presents a doomed "Receive file" action, while leaving stale completed history
-/// and resumable retained checkpoints (owned by the top resume banner) unattached.
+/// Keeps active, paused, partial, and failed transfers attached in-session even
+/// after `share_stopped` or `source_changed` disables recovery, while leaving
+/// stale completed history and resumable retained checkpoints (owned by the top
+/// resume banner) unattached.
 pub fn find_inline_single_file_transfer<'a>(
     inline_op: Option<&str>,
     model: &'a Model,
@@ -165,17 +165,6 @@ pub fn find_inline_single_file_transfer<'a>(
             model.receives.iter().find(|transfer| {
                 !transfer.retained
                     && transfer.share_instance == session.share_instance
-                    && !matches!(
-                        transfer.state,
-                        ReceiveTransferState::Completed | ReceiveTransferState::Cancelled
-                    )
-            })
-        })
-        .or_else(|| {
-            model.receives.iter().find(|transfer| {
-                transfer.retained
-                    && transfer.share_instance == session.share_instance
-                    && transfer.continuation == ReceiveContinuation::SourceChanged
                     && !matches!(
                         transfer.state,
                         ReceiveTransferState::Completed | ReceiveTransferState::Cancelled

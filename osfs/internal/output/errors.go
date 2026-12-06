@@ -14,8 +14,6 @@ import (
 var (
 	ErrOutOfRange         = errors.New("osfs: range write is out of bounds or overlaps")
 	ErrPathEscape         = errors.New("osfs: path escapes output root")
-	ErrShareStopped       = errors.New("retained output belongs to a stopped share")
-	ErrSourceChanged      = errors.New("retained output cannot finish because shared items changed")
 	ErrBusy               = errors.New("retained output operation is currently active")
 	ErrAlreadyRunning     = errors.New("matching output operation is already running")
 	ErrAmbiguous          = errors.New("matching output operation ownership is ambiguous")
@@ -40,8 +38,7 @@ func (err *AttentionError) Error() string {
 }
 
 func isAdmissionOutcomeError(err error) bool {
-	if errors.Is(err, ErrShareStopped) || errors.Is(err, ErrSourceChanged) ||
-		errors.Is(err, ErrAlreadyRunning) || errors.Is(err, ErrAmbiguous) {
+	if errors.Is(err, ErrAlreadyRunning) || errors.Is(err, ErrAmbiguous) {
 		return true
 	}
 	_, ok := errors.AsType[*AttentionError](err)

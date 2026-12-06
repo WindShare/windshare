@@ -1044,7 +1044,7 @@ func TestWindowsJournalCompactionConcurrentWithHeaderReaderAndOpenFallback(t *te
 	if err != nil || lookup.Kind() != LookupReopened || lookup.Operation() == nil {
 		t.Fatalf("reopen during blocked compaction = (kind=%v, err=%v), want LookupReopened", lookup.Kind(), err)
 	}
-	if err := lookup.Operation().RecordShareStopped(ctx); err != nil {
+	if err := lookup.Operation().journal.recordLifecycle(journalLifecycleAttn, AttentionOperation); err != nil {
 		t.Fatalf("append after non-fatal openTaskJournal compaction failure = %v", err)
 	}
 }

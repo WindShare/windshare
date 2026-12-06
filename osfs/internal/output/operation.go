@@ -456,51 +456,6 @@ func (op *Operation) Idle() bool {
 	return !op.authority.closed && op.authority.operation == op && !op.closed && !op.completed && !op.opened
 }
 
-func (op *Operation) RecordShareStopped(ctx context.Context) error {
-	return op.recordTerminalLifecycle(ctx, journalLifecycleStopped, "record_share_stopped", "record share stopped")
-}
-
-func (op *Operation) RecordSourceChanged(ctx context.Context) error {
-	return op.recordTerminalLifecycle(ctx, journalLifecycleSourceChanged, "record_source_changed", "record source changed")
-}
-
-func (op *Operation) recordTerminalLifecycle(ctx context.Context, lifecycle, traceOp, errOp string) error {
-	if op == nil || op.authority == nil || ctx == nil {
-		return transfer.ErrInvalidOutputBinding
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	op.authority.mu.Lock()
-	defer op.authority.mu.Unlock()
-	if op.authority.closed || op.authority.operation != op || op.closed || op.completed || op.opened || op.journal == nil {
-		return transfer.ErrInvalidOutputBinding
-	}
-	current := op.journal.meta().Lifecycle
-	if current == lifecycle || (lifecycle == journalLifecycleSourceChanged && current == journalLifecycleStopped) {
-		return nil
-	}
-	if err := op.journal.recordLifecycle(lifecycle, AttentionNone); err != nil {
-		nativeClass, _ := ClassifyNativeError(err)
-		emitTrace(op.authority.diagnostics, traceEvent{
-			component:    "session",
-			operation:    traceOp,
-			decision:     "failed",
-			failed:       true,
-			failureStage: FailureDurability,
-			nativeClass:  nativeClass,
-			bindingID:    op.authority.bindingID,
-			operationID:  op.intent.OperationID(),
-			intentDigest: op.intent.Digest(),
-		})
-		return DiagnoseFailure(
-			FailureDurability,
-			wrapOutputFaultError(transferfault.OutputStateIO, errOp, err),
-		)
-	}
-	return nil
-}
-
 func (op *Operation) Discard(ctx context.Context) error {
 	if op == nil || op.authority == nil || ctx == nil {
 		return transfer.ErrInvalidOutputBinding

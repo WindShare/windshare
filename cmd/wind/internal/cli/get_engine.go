@@ -208,24 +208,7 @@ func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, output
 	if result.Recovery.Retention == engine.ReceiveRetentionCheckpoints && !result.Operation.IsZero() {
 		a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.Operation.Bytes(), outputDir)
 		a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
-		return
 	}
-	if recordedRetainedRejection(result) {
-		a.writeCompleteLine("Inspect saved unfinished output in: wind resume list -o %s", outputDir)
-		a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
-	}
-}
-
-// recordedRetainedRejection reports when preparation rejected a command because
-// a persisted operation in the destination directory is already marked terminal
-// (source-changed or share-stopped), so cleanup guidance still applies even
-// though no active operation ID was claimed.
-func recordedRetainedRejection(result engine.ReceiveResult) bool {
-	if result.Recovery.Retention != engine.ReceiveRetentionNone {
-		return false
-	}
-	return result.Recovery.ShareStop == engine.ReceiveShareStopRecorded ||
-		(result.Recovery.Reason == engine.ReceiveRecoverySourceChanged && result.Job.IsZero())
 }
 
 // maxReportedMissingSelections keeps a long mistyped selection from flooding
@@ -431,14 +414,7 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 	if err := ctx.Err(); err != nil {
 		return engine.ReceiveRecoveryExit, err
 	}
-	switch {
-	case pause.Recovery.ShareStopped():
-		a.writeCompleteLine("Download stopped. The share has ended. Discard unfinished output or keep it for manual cleanup.")
-	case pause.Recovery.Reason == engine.ReceiveRecoverySourceChanged:
-		a.writeCompleteLine("Download stopped. %s Discard unfinished output or keep it for manual cleanup.", changedSourceStopped)
-	default:
-		a.writeCompleteLine("Download paused: %s. Saved partials: %d bytes. Previously delivered: %d files (%d bytes).", receivePauseReason(pause), pause.Transfer.Progress.RestartReusableBytes, pause.Transfer.Progress.FileOutcomes.PreviouslyPublishedFiles, pause.Transfer.Progress.PreviouslyPublishedBytes)
-	}
+	a.writeCompleteLine("Download paused: %s. Saved partials: %d bytes. Previously delivered: %d files (%d bytes).", receivePauseReason(pause), pause.Transfer.Progress.RestartReusableBytes, pause.Transfer.Progress.FileOutcomes.PreviouslyPublishedFiles, pause.Transfer.Progress.PreviouslyPublishedBytes)
 	a.reportBlockedReceiveItems(pause.ItemFailures)
 	if pause.Allows(engine.ReceiveRecoveryRetry) && pause.Recovery.HasSourceDrift {
 		a.writeCompleteLine("%s Retry can finish the rest.", partialSourceChangeNote)

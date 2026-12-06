@@ -147,12 +147,6 @@ func sealOutputError(cause error) error {
 	if cause == nil {
 		return nil
 	}
-	if errors.Is(cause, osfs.ErrOutputShareStopped) {
-		return output.ErrShareStopped
-	}
-	if errors.Is(cause, osfs.ErrOutputSourceChanged) {
-		return output.ErrSourceChanged
-	}
 	if errors.Is(cause, osfs.ErrOutputAlreadyRunning) {
 		return output.ErrOperationAlreadyRunning
 	}

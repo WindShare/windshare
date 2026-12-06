@@ -25,8 +25,6 @@ const (
 
 	RecoveryOperationIncomplete     = output.RecoveryOperationIncomplete
 	RecoveryOperationResumable      = output.RecoveryOperationResumable
-	RecoveryOperationShareStopped   = output.RecoveryOperationShareStopped
-	RecoveryOperationSourceChanged  = output.RecoveryOperationSourceChanged
 	RecoveryOperationCleanupPending = output.RecoveryOperationCleanupPending
 	RecoveryOperationNeedsAttention = output.RecoveryOperationNeedsAttention
 	RecoveryOperationDiscarded      = output.RecoveryOperationDiscarded

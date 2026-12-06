@@ -63,6 +63,7 @@ type receiveTransferRecord struct {
 	continuation          ReceiveContinuation
 	hasSourceDrift        bool
 	canRetry              bool
+	needsInspection       bool
 	hasRetainedCheckpoint bool
 	discarding            bool
 	pauseRequested        bool
@@ -562,6 +563,7 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	rec := result.Value.Recovery
 	tr.continuation = a.resolveTransferContinuationLocked(tr, rec.ShareStopped(), rec.Reason == engine.ReceiveRecoverySourceChanged)
 	tr.hasSourceDrift = rec.HasSourceDrift
+	tr.needsInspection = rec.Reason == engine.ReceiveRecoveryNeedsInspection
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
 	tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && rec.Retention == engine.ReceiveRetentionCheckpoints
 	tr.itemFailures, tr.omittedItemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
@@ -569,10 +571,9 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		tr.restartReusableBytes = 0
 	}
 
-	// Pure source-changed exhaustion is projected via Continuation (matching
-	// projectRetainedViewLocked) so memory and disk views share a single source
-	// of truth and later ShareStopped transitions or discard errors never clash
-	// with a duplicated error field.
+	// Pure source-changed exhaustion is projected via Continuation so later
+	// ShareStopped transitions or cleanup errors never clash with a duplicated
+	// error field.
 	terminalFailure := func() *Failure {
 		if rec.Reason == engine.ReceiveRecoverySourceChanged {
 			return nil
@@ -586,6 +587,7 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		tr.continuation = ReceiveContinuationReady
 		tr.err = nil
 		tr.canRetry = false
+		tr.needsInspection = false
 		tr.hasRetainedCheckpoint = false
 		tr.restartReusableBytes = 0
 	case tr.pauseRequested:
@@ -612,6 +614,9 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		tr.state = ReceiveTransferFailed
 		tr.err = terminalFailure()
 		tr.canRetry = !tr.continuation.cannotContinueOnLink() && (rec.Retryable() || !tr.hasRetainedCheckpoint)
+	}
+	if tr.continuation == ReceiveContinuationShareStopped && tr.hasRetainedCheckpoint && !tr.needsInspection {
+		a.retireStoppedTransferCheckpointLocked(tr)
 	}
 	a.scheduleRetainedRefreshLocked()
 	if pending := tr.restartOnSettle; pending != nil {

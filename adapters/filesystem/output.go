@@ -124,14 +124,6 @@ type outputOperationControl struct {
 
 func (control outputOperationControl) Idle() bool { return control.operation.Idle() }
 
-func (control outputOperationControl) RecordShareStopped(ctx context.Context) error {
-	return sealOutputError(control.operation.RecordShareStopped(ctx))
-}
-
-func (control outputOperationControl) RecordSourceChanged(ctx context.Context) error {
-	return sealOutputError(control.operation.RecordSourceChanged(ctx))
-}
-
 func (control outputOperationControl) Discard(ctx context.Context) error {
 	return sealOutputError(control.operation.Discard(ctx))
 }

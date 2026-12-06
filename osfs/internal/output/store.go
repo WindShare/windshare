@@ -197,7 +197,7 @@ func (a *Authority) SelectOperation(
 	selector receivecontract.OperationSelection,
 ) (result ActiveLookup, resultErr error) {
 	defer func() {
-		if resultErr != nil && !errors.Is(resultErr, ErrShareStopped) && !errors.Is(resultErr, ErrSourceChanged) {
+		if resultErr != nil {
 			resultErr = DiagnoseFailure(FailureLookup, resultErr)
 		}
 	}()
@@ -528,16 +528,6 @@ func (a *Authority) reopenClaimedLocked(
 			return ActiveLookup{authority: a, kind: LookupNotFound}, nil
 		}
 		return ActiveLookup{}, transfer.ErrInvalidOutputBinding
-	}
-	if meta.Lifecycle == journalLifecycleStopped {
-		_ = errors.Join(journal.close(), taskLock.Close(), opDir.Close())
-		a.stage = stageStopped
-		return ActiveLookup{}, ErrShareStopped
-	}
-	if meta.Lifecycle == journalLifecycleSourceChanged {
-		_ = errors.Join(journal.close(), taskLock.Close(), opDir.Close())
-		a.stage = stageStopped
-		return ActiveLookup{}, ErrSourceChanged
 	}
 	if meta.Lifecycle == journalLifecycleCleanupPending {
 		_ = errors.Join(journal.close(), taskLock.Close(), opDir.Close())

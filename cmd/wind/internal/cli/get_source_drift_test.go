@@ -9,11 +9,11 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
-	"github.com/windshare/windshare/engine/output"
 )
 
 func newSourceDriftReportingApp(t *testing.T) (*App, *bytes.Buffer) {
@@ -105,7 +105,7 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 		job.Files[0].Stage = transfer.FailureBlockTransfer
 		job.Progress.FileOutcomes.FailedFiles = 0
 		job.Progress.FileOutcomes.PausedFiles = 1
-		code, output, operation := reportSourceDrift(t, job, nil, engine.ReceiveRetentionCheckpoints)
+		code, output, _ := reportSourceDrift(t, job, nil, engine.ReceiveRetentionDiscarded)
 		if code != ExitDrift {
 			t.Fatalf("exit=%d stderr=%q", code, output)
 		}
@@ -113,13 +113,11 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 			`"e/b.txt"`,
 			changedSourceLabel,
 			"new link",
-			fmt.Sprintf("%x", operation.Bytes()),
-			"wind resume list",
 			"Download stopped",
 			"because the source changed",
 			"1 downloaded",
 			"1 unfinished",
-		}, []string{"wind resume retry", "Saved partials", "finished partially", "1 paused"})
+		}, []string{"wind resume", "Saved partials", "finished partially", "1 paused"})
 	})
 
 	t.Run("pure drift after discard omits resume commands and keeps new link guidance", func(t *testing.T) {
@@ -148,7 +146,7 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 		job.Progress.Discovery = transfer.DiscoveryFailed
 		job.Progress.DiscoveredFiles = 1
 		job.Progress.FileOutcomes.FailedFiles = 0
-		code, output, operation := reportSourceDrift(t, job, nil, engine.ReceiveRetentionCheckpoints)
+		code, output, _ := reportSourceDrift(t, job, nil, engine.ReceiveRetentionDiscarded)
 		if code != ExitDrift {
 			t.Fatalf("exit=%d stderr=%q", code, output)
 		}
@@ -156,12 +154,10 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 			`"e/d"`,
 			changedSourceLabel,
 			"new link",
-			fmt.Sprintf("%x", operation.Bytes()),
-			"wind resume list",
 			"Download stopped",
 			"because the source changed",
 			"1 directory failed",
-		}, []string{"wind resume retry", "Saved partials", "finished partially"})
+		}, []string{"wind resume", "Saved partials", "finished partially"})
 	})
 
 	t.Run("mixed drift with unfinished sibling keeps same-link retry", func(t *testing.T) {
@@ -186,31 +182,6 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 }
 
 func TestSourceDriftPromptMatchesOfferedActions(t *testing.T) {
-	t.Run("pure drift rejects retry and offers discard or exit", func(t *testing.T) {
-		app, stderr := newSourceDriftReportingApp(t)
-		pause := engine.ReceivePause{
-			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoverySourceChanged, HasSourceDrift: true,
-			},
-			Actions: []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
-			ItemFailures: engine.ReceiveItemFailures{
-				Files: []engine.ReceiveFileFailure{{Path: "e/b.txt", Kind: engine.ReceiveFileFailureSourceChanged}},
-			},
-			Transfer: sourceDriftJob(t),
-		}
-		action, err := app.promptReceiveRecovery(t.Context(), bufio.NewReader(strings.NewReader("r\nd\n")), pause)
-		output := stderr.String()
-		if err != nil || action != engine.ReceiveRecoveryDiscard {
-			t.Fatalf("action=%d err=%v stderr=%q", action, err, output)
-		}
-		assertContainsAndExcludes(t, output, []string{
-			"Download stopped",
-			`"e/b.txt"`,
-			changedSourceLabel,
-			"[d/e]",
-		}, []string{"retry", "[r/d/e]"})
-	})
-
 	t.Run("mixed drift keeps retry and notes changed items", func(t *testing.T) {
 		app, stderr := newSourceDriftReportingApp(t)
 		pause := engine.ReceivePause{
@@ -235,131 +206,49 @@ func TestSourceDriftPromptMatchesOfferedActions(t *testing.T) {
 			"[r/d/e]",
 		}, []string{"Download stopped"})
 	})
-
-	t.Run("stopped share with drift withholds retry", func(t *testing.T) {
-		app, stderr := newSourceDriftReportingApp(t)
-		job := sourceDriftJob(t)
-		job.Progress.DiscoveredFiles++
-		pause := engine.ReceivePause{
-			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure,
-				ShareStop: engine.ReceiveShareStopSender, HasSourceDrift: true,
-			},
-			Actions: []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
-			ItemFailures: engine.ReceiveItemFailures{
-				Files: []engine.ReceiveFileFailure{{Path: "e/b.txt", Kind: engine.ReceiveFileFailureSourceChanged}},
-			},
-			Transfer: job,
-		}
-		action, err := app.promptReceiveRecovery(t.Context(), bufio.NewReader(strings.NewReader("e\n")), pause)
-		output := stderr.String()
-		if err != nil || action != engine.ReceiveRecoveryExit {
-			t.Fatalf("action=%d err=%v stderr=%q", action, err, output)
-		}
-		assertContainsAndExcludes(t, output, []string{
-			"Download stopped",
-			`"e/b.txt"`,
-			"[d/e]",
-		}, []string{"Retry", "retry"})
-	})
 }
 
-func TestRecordedRetainedRejectionReportsCleanupGuidance(t *testing.T) {
+func TestShareStopWithoutRetainedOutputOmitsCleanupGuidance(t *testing.T) {
 	directory := "/home/me/My Downloads"
-	wantArg := `'/home/me/My Downloads'`
 	if hostShellIsWindows() {
 		directory = `C:\Users\me\My Downloads`
-		wantArg = `"C:\Users\me\My Downloads"`
 	}
 
-	t.Run("persisted source-changed preparation rejection guides to new link and cleanup", func(t *testing.T) {
-		app, stderr := newSourceDriftReportingApp(t)
-		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		completion := engine.TaskCompletion[engine.ReceiveResult]{
-			Outcome:      engine.OutcomeFailed,
-			FailureClass: engine.FailureSourceDrift,
-			Err:          output.ErrSourceChanged,
-			Value: engine.ReceiveResult{
-				Destination: directory,
-				Recovery: engine.ReceiveRecoveryOutcome{
-					Retention:      engine.ReceiveRetentionNone,
-					Reason:         engine.ReceiveRecoverySourceChanged,
-					HasSourceDrift: true,
+	for _, tc := range []struct {
+		name      string
+		retention engine.ReceiveProgressRetention
+		shareStop engine.ReceiveShareStopSource
+	}{
+		{"fresh stop without retained output", engine.ReceiveRetentionNone, engine.ReceiveShareStopSender},
+		{"auto-retired stop discards scratch", engine.ReceiveRetentionDiscarded, engine.ReceiveShareStopRelays},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, stderr := newSourceDriftReportingApp(t)
+			runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			completion := engine.TaskCompletion[engine.ReceiveResult]{
+				Outcome:      engine.OutcomeFailed,
+				FailureClass: engine.FailureNetwork,
+				Err:          relayset.ErrReceiverShareStopped,
+				Value: engine.ReceiveResult{
+					Destination: directory,
+					Recovery: engine.ReceiveRecoveryOutcome{
+						Retention: tc.retention,
+						Reason:    engine.ReceiveRecoveryTransferFailure,
+						ShareStop: tc.shareStop,
+					},
 				},
-			},
-		}
-		code := app.reportEngineReceive(completion, receiveReportContext{outputDirectory: directory}, runtime, nil)
-		runtime.Close()
-		if code != ExitDrift {
-			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
-		}
-		assertContainsAndExcludes(t, stderr.String(), []string{
-			changedSourceGuidance,
-			fmt.Sprintf("Inspect saved unfinished output in: wind resume list -o %s\n", wantArg),
-			fmt.Sprintf("run wind resume discard -o %s --item <N> in an interactive terminal.", wantArg),
-		}, []string{"wind resume retry", "Look for operation ID", wantArg + "."})
-	})
-
-	t.Run("persisted share-stopped preparation rejection guides to cleanup", func(t *testing.T) {
-		app, stderr := newSourceDriftReportingApp(t)
-		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		completion := engine.TaskCompletion[engine.ReceiveResult]{
-			Outcome:      engine.OutcomeFailed,
-			FailureClass: engine.FailureNetwork,
-			Err:          output.ErrShareStopped,
-			Value: engine.ReceiveResult{
-				Destination: directory,
-				Recovery: engine.ReceiveRecoveryOutcome{
-					Retention: engine.ReceiveRetentionNone,
-					Reason:    engine.ReceiveRecoveryTransferFailure,
-					ShareStop: engine.ReceiveShareStopRecorded,
-				},
-			},
-		}
-		code := app.reportEngineReceive(completion, receiveReportContext{outputDirectory: directory}, runtime, nil)
-		runtime.Close()
-		if code != ExitNetwork {
-			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
-		}
-		assertContainsAndExcludes(t, stderr.String(), []string{
-			fmt.Sprintf("Inspect saved unfinished output in: wind resume list -o %s\n", wantArg),
-			fmt.Sprintf("run wind resume discard -o %s --item <N> in an interactive terminal.", wantArg),
-			"This share has stopped.",
-		}, []string{"wind resume retry", "Look for operation ID"})
-	})
-
-	t.Run("fresh share stop without retained output omits cleanup guidance", func(t *testing.T) {
-		app, stderr := newSourceDriftReportingApp(t)
-		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		completion := engine.TaskCompletion[engine.ReceiveResult]{
-			Outcome:      engine.OutcomeFailed,
-			FailureClass: engine.FailureNetwork,
-			Err:          output.ErrShareStopped,
-			Value: engine.ReceiveResult{
-				Destination: directory,
-				Recovery: engine.ReceiveRecoveryOutcome{
-					Retention: engine.ReceiveRetentionNone,
-					Reason:    engine.ReceiveRecoveryTransferFailure,
-					ShareStop: engine.ReceiveShareStopSender,
-				},
-			},
-		}
-		code := app.reportEngineReceive(completion, receiveReportContext{outputDirectory: directory}, runtime, nil)
-		runtime.Close()
-		if code != ExitNetwork {
-			t.Fatalf("exit=%d stderr=%q", code, stderr.String())
-		}
-		assertContainsAndExcludes(t, stderr.String(), []string{
-			"This share has stopped.",
-		}, []string{"wind resume list", "wind resume discard"})
-	})
+			}
+			code := app.reportEngineReceive(completion, receiveReportContext{outputDirectory: directory}, runtime, nil)
+			runtime.Close()
+			if code != ExitNetwork {
+				t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+			}
+			assertContainsAndExcludes(t, stderr.String(), []string{
+				"This share has stopped.",
+			}, []string{"wind resume list", "wind resume discard"})
+		})
+	}
 }
