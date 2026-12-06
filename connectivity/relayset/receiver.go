@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -47,6 +48,13 @@ func (failure *ReceiverJoinFailure) RetryEndpoints() []string {
 // session while this endpoint was racing its initial handshake. The endpoint
 // itself is healthy and transitions to demand-driven lane attachment.
 var errInitialHandshakeSuperseded = errors.New("initial relay handshake superseded")
+
+// errRelayLaneRetired covers a closed lane whose channel exposes no cause: a
+// local Channel.Close() retires with a nil cause, and a transport may not expose
+// Err at all. The lane is a relay session, so its loss classifies like the relay's
+// own retirement (retryable, no extra backoff) rather than as ErrClosed, which
+// would read as a deliberate local shutdown of the whole receiver.
+var errRelayLaneRetired = fmt.Errorf("relay lane retired: %w", relayv2.ErrSessionRetired)
 
 func receiverEndpointRetryable(err error) bool {
 	if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok {
@@ -362,12 +370,27 @@ func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (uint32, R
 	return attempt, connection, err
 }
 
+// retiredLaneError names why a served lane ended. The lane can retire before the
+// shared link records its own failure (the relay retires the session when the
+// sender disappears, and link teardown follows), so a closed channel is
+// attributed to its own retirement cause instead of an anonymous error that
+// callers could only report as unexpected. A link failure still wins when
+// present, so protocol violations recorded by the link stay terminal; the channel
+// cause only ever adds ErrSessionRetired, ErrIngressOverflow (both retryable) or
+// the nil-cause fallback above.
 func retiredLaneError(connection ReceiverConnection) error {
 	if err := connection.Err(); err != nil {
 		return err
 	}
-	if connection.Channel().State() == framechannel.Closed {
-		return framechannel.WithCapacityWait(connection.Channel(), errors.New("relay lane retired during capacity wait"))
+	channel := connection.Channel()
+	if channel.State() == framechannel.Closed {
+		cause := errRelayLaneRetired
+		if retired, ok := channel.(interface{ Err() error }); ok {
+			if err := retired.Err(); err != nil {
+				cause = err
+			}
+		}
+		return framechannel.WithCapacityWait(channel, cause)
 	}
 	return nil
 }
