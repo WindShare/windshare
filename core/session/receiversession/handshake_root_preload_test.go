@@ -13,7 +13,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/framechannel"
@@ -86,16 +85,10 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	if !ok || preloaded.Commitment() != rootPage.Commitment() {
 		t.Fatalf("PreloadedRootPage = (%v, %v), want commitment %x", ok, preloaded.Commitment(), rootPage.Commitment())
 	}
-
-	// LoadDirectory and AcquireDirectory hit seeded cache with 0 wire RPCs.
-	snap, err := receiver.Catalog().LoadDirectory(context.Background(), fixture.syntheticRoot)
-	if err != nil || snap.EntryCount() != 1 {
-		t.Fatalf("LoadDirectory(syntheticRoot) = (%d, %v)", snap.EntryCount(), err)
-	}
-	acquired, release, err := receiver.Catalog().AcquireDirectory(context.Background(), fixture.syntheticRoot)
-	release()
-	if err != nil || acquired.EntryCount() != 1 {
-		t.Fatalf("AcquireDirectory(syntheticRoot) = (%d, %v)", acquired.EntryCount(), err)
+	// Runtime.preloadedRoot is the sole session-level preload cache; catalogflow.Client
+	// must not retain a duplicate snapshot for unused LoadDirectory/AcquireDirectory paths.
+	if _, seeded := receiver.Catalog().Snapshot(fixture.syntheticRoot); seeded {
+		t.Fatal("catalogflow.Client unexpectedly cached a duplicate preloaded synthetic root")
 	}
 
 	// ResolveOrdinaryOutputShape resolves syntheticRoot with 0 wire RPCs (only child dir may be probed).
@@ -122,6 +115,8 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	}
 
 	// Non-root directories still record into one-shot prefetch normally.
+	// DirectoryCacheImmutableOnly must preserve one-shot prefetch for non-root dirs
+	// while DirectoryCacheConsumePrefetch consumes it with 0 RPCs.
 	childFileEntry, err := catalog.NewFileEntry(fixture.fileID, "child.bin", 1, catalog.ModifiedTime{})
 	if err != nil {
 		t.Fatal(err)
@@ -137,26 +132,52 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	receiver.RecordPrefetchedDirectory(fixture.directoryID, []catalog.CatalogPage{childPage})
-	if taken, ok := receiver.takePrefetchedDirectory(fixture.directoryID); !ok || len(taken) != 1 || taken[0].Commitment() != childPage.Commitment() {
-		t.Fatalf("non-root RecordPrefetchedDirectory/takePrefetchedDirectory = (%d, %v)", len(taken), ok)
-	}
-
-	// TransferDependencies.OpenDirectoryPages and OpenDirectoryPagesForShape both
-	// serve preloaded syntheticRoot with 0 RPCs.
 	deps, err := receiver.TransferDependencies()
 	if err != nil {
 		t.Fatal(err)
 	}
-	shapeCursor, err := deps.OpenDirectoryPagesForShape(context.Background(), fixture.syntheticRoot)
+	receiver.RecordPrefetchedDirectory(fixture.directoryID, []catalog.CatalogPage{childPage})
+	liveChildCursor, err := deps.OpenDirectoryPagesWithPolicy(
+		context.Background(), fixture.directoryID, catalog.PageReadOnDemand, DirectoryCacheImmutableOnly,
+	)
+	if err != nil {
+		t.Fatalf("DirectoryCacheImmutableOnly(non-root) open err = %v", err)
+	}
+	_ = liveChildCursor.Close()
+	consumedChildCursor, err := deps.OpenDirectoryPages(context.Background(), fixture.directoryID, catalog.PageReadOnDemand)
+	if err != nil {
+		t.Fatalf("OpenDirectoryPages(non-root) err = %v", err)
+	}
+	consumedChildPage, hasChild, err := consumedChildCursor.Next(context.Background())
+	if err != nil || !hasChild || consumedChildPage.Commitment() != childPage.Commitment() {
+		t.Fatalf("OpenDirectoryPages(non-root) after immutable-only open = (%v, %v)", hasChild, err)
+	}
+	_ = consumedChildCursor.Close()
+
+	// Invalid DirectoryCachePolicy fails closed with ErrInvalidRequest.
+	invalidPolicy := DirectoryCachePolicy(99)
+	if !DirectoryCacheConsumePrefetch.Valid() || !DirectoryCacheImmutableOnly.Valid() || !DirectoryCacheBypass.Valid() || invalidPolicy.Valid() {
+		t.Fatal("DirectoryCachePolicy.Valid returned unexpected result")
+	}
+	if _, err := deps.OpenDirectoryPagesWithPolicy(
+		context.Background(), fixture.syntheticRoot, catalog.PageReadOnDemand, invalidPolicy,
+	); !errors.Is(err, catalogflow.ErrInvalidRequest) {
+		t.Fatalf("invalid DirectoryCachePolicy err = %v, want %v", err, catalogflow.ErrInvalidRequest)
+	}
+
+	// DirectoryCacheImmutableOnly and OpenDirectoryPages (DirectoryCacheConsumePrefetch)
+	// both serve preloaded syntheticRoot with 0 RPCs.
+	immutableCursor, err := deps.OpenDirectoryPagesWithPolicy(
+		context.Background(), fixture.syntheticRoot, catalog.PageReadOnDemand, DirectoryCacheImmutableOnly,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	shapePage, hasShapePage, err := shapeCursor.Next(context.Background())
-	if err != nil || !hasShapePage || shapePage.Commitment() != rootPage.Commitment() {
-		t.Fatalf("OpenDirectoryPagesForShape(syntheticRoot) = (%v, %v)", hasShapePage, err)
+	immutablePage, hasImmutablePage, err := immutableCursor.Next(context.Background())
+	if err != nil || !hasImmutablePage || immutablePage.Commitment() != rootPage.Commitment() {
+		t.Fatalf("DirectoryCacheImmutableOnly(syntheticRoot) = (%v, %v)", hasImmutablePage, err)
 	}
-	_ = shapeCursor.Close()
+	_ = immutableCursor.Close()
 	cursor, err := deps.OpenDirectoryPages(context.Background(), fixture.syntheticRoot, catalog.PageReadOnDemand)
 	if err != nil {
 		t.Fatal(err)
@@ -175,17 +196,19 @@ func TestHandshakeRootPreloadEliminatesSyntheticRootRPCs(t *testing.T) {
 		t.Fatalf("syntheticRoot LIST_CHILDREN RPC count = %d, want 0", got)
 	}
 
-	// OpenDirectoryPagesLive still hits the live sender (e.g. forceRefresh).
-	liveCursor, err := deps.OpenDirectoryPagesLive(context.Background(), fixture.syntheticRoot)
+	// DirectoryCacheBypass still hits the live sender (e.g. browse forceRefresh).
+	liveCursor, err := deps.OpenDirectoryPagesWithPolicy(
+		context.Background(), fixture.syntheticRoot, catalog.PageReadOnDemand, DirectoryCacheBypass,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, hasLive, err := liveCursor.Next(context.Background()); err != nil || !hasLive {
-		t.Fatalf("OpenDirectoryPagesLive(syntheticRoot) = (%v, %v)", hasLive, err)
+		t.Fatalf("DirectoryCacheBypass(syntheticRoot) = (%v, %v)", hasLive, err)
 	}
 	_ = liveCursor.Close()
 	if got := rootCatalogRequests.Load(); got != 1 {
-		t.Fatalf("after OpenDirectoryPagesLive, syntheticRoot RPC count = %d, want 1", got)
+		t.Fatalf("after DirectoryCacheBypass, syntheticRoot RPC count = %d, want 1", got)
 	}
 
 	// BeginClose immediately releases the retained preloaded root reference.
@@ -287,9 +310,18 @@ func TestHandshakeRootPreloadOptOutAndUnsolicitedRejection(t *testing.T) {
 		if _, ok := receiver.PreloadedRootPage(); ok {
 			t.Fatal("opted-out receiver unexpectedly populated PreloadedRootPage")
 		}
-		snap, err := receiver.Catalog().LoadDirectory(t.Context(), fixture.syntheticRoot)
-		if err != nil || snap.EntryCount() != 1 {
-			t.Fatalf("live fallback LoadDirectory = (%d, %v)", snap.EntryCount(), err)
+		deps, err := receiver.TransferDependencies()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursor, err := deps.OpenDirectoryPages(t.Context(), fixture.syntheticRoot, catalog.PageReadOnDemand)
+		if err != nil {
+			t.Fatalf("live fallback OpenDirectoryPages err = %v", err)
+		}
+		page, hasPage, err := cursor.Next(t.Context())
+		_ = cursor.Close()
+		if err != nil || !hasPage || page.EntryCount() != 1 {
+			t.Fatalf("live fallback OpenDirectoryPages = (%v, %d, %v)", hasPage, page.EntryCount(), err)
 		}
 		if got := rootCatalogRequests.Load(); got != 1 {
 			t.Fatalf("opted-out syntheticRoot RPC count = %d, want 1", got)
@@ -927,35 +959,7 @@ func TestHandshakeRootPreloadEmitsStructuredProtocolObservations(t *testing.T) {
 		}
 	})
 
-	t.Run("seed_budget_failure_and_invalid_sender_omission_config", func(t *testing.T) {
-		fixture := newVerticalFixture(t)
-		prod, cons, err := observationstream.New[sessionobs.ProtocolObservation](8)
-		if err != nil {
-			t.Fatal(err)
-		}
-		receiverConfig := fixture.receiverConfig
-		receiverConfig.RootPreloadPolicy = RootPreloadRequest
-		receiverConfig.ProtocolObservations = prod
-		receiverFactory, err := NewFactory(receiverConfig)
-		if err != nil {
-			t.Fatal(err)
-		}
-		receiverFactory.observeHandshakeRootPreloadSeedFailure(
-			protocolsession.ProtocolSessionID{1, 2},
-			receiverHandshake{
-				lane:                       session.LaneIdentity{ID: 7, Epoch: 0},
-				requestedRootPreload:       true,
-				rootPreloadCiphertextBytes: 128,
-				responseTime:               15 * time.Millisecond,
-			},
-			catalogflow.ErrClientBudget,
-		)
-		events := drainHandshakePreloadObservations(prod, cons)
-		if len(events) != 1 || events[0].FailureReason != sessionobs.HandshakeRootPreloadFailureBudget ||
-			events[0].CiphertextBytes != 128 || events[0].ProtocolSession != (protocolsession.ProtocolSessionID{1, 2}) {
-			t.Fatalf("budget seed failure event = %+v", events)
-		}
-
+	t.Run("invalid_sender_preload_config", func(t *testing.T) {
 		if _, err := sendersession.RootCatalogPreloadOmitted(sendersession.RootCatalogPreloadOmission(99)); !errors.Is(err, session.ErrRuntimeConfig) {
 			t.Fatalf("invalid sender omission err = %v, want ErrRuntimeConfig", err)
 		}

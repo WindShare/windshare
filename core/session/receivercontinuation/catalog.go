@@ -24,6 +24,17 @@ const (
 	cursorOpenLive
 )
 
+func (policy cursorOpenPolicy) cachePolicy() receiversession.DirectoryCachePolicy {
+	switch policy {
+	case cursorOpenLive:
+		return receiversession.DirectoryCacheBypass
+	case cursorOpenShapeProbe:
+		return receiversession.DirectoryCacheImmutableOnly
+	default:
+		return receiversession.DirectoryCacheConsumePrefetch
+	}
+}
+
 // OpenDirectoryPages opens a directory page cursor configured for mode.
 func (s *Session) OpenDirectoryPages(ctx context.Context, id catalog.DirectoryID, mode catalog.PageReadMode) (catalog.DirectoryPageCursor, error) {
 	if ctx != nil && ctx.Err() != nil {
@@ -88,14 +99,9 @@ func (c *directoryCursor) open(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		switch c.policy {
-		case cursorOpenLive:
-			c.cursor, err = dependencies.OpenDirectoryPagesLive(ctx, c.directory)
-		case cursorOpenShapeProbe:
-			c.cursor, err = dependencies.OpenDirectoryPagesForShape(ctx, c.directory)
-		default:
-			c.cursor, err = dependencies.OpenDirectoryPages(ctx, c.directory, c.mode)
-		}
+		c.cursor, err = dependencies.OpenDirectoryPagesWithPolicy(
+			ctx, c.directory, c.mode, c.policy.cachePolicy(),
+		)
 		if err == nil {
 			return nil
 		}

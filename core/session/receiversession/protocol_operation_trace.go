@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/session"
-	"github.com/windshare/windshare/core/session/catalogflow"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -67,23 +66,6 @@ func (factory *Factory) observeHandshakeRootPreloadParseFailure(responseTime tim
 	factory.observeHandshakeRootPreloadFailure(
 		protocolsession.ProtocolSessionID{}, session.LaneIdentity{},
 		reason, 0, responseTime,
-	)
-}
-
-func (factory *Factory) observeHandshakeRootPreloadSeedFailure(
-	sessionID protocolsession.ProtocolSessionID,
-	handshake receiverHandshake,
-	err error,
-) {
-	if factory.protocolObservations.IsZero() {
-		return
-	}
-	reason := sessionobs.HandshakeRootPreloadFailureCatalog
-	if errors.Is(err, catalogflow.ErrClientBudget) || errors.Is(err, catalogflow.ErrClientClosed) {
-		reason = sessionobs.HandshakeRootPreloadFailureBudget
-	}
-	factory.observeHandshakeRootPreloadFailure(
-		sessionID, handshake.lane, reason, handshake.rootPreloadCiphertextBytes, handshake.responseTime,
 	)
 }
 

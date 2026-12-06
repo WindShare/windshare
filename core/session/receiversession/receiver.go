@@ -242,10 +242,15 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 	if err := rpc.Register(); err != nil {
 		return nil, err
 	}
-	catalogClient, preloadedRoot, err := factory.newCatalogClient(rpc, keys.ProtocolSessionID(), handshake)
+	catalogClient, err := catalogflow.NewClient(catalogflow.ClientConfig{
+		ShareInstance: factory.descriptor.ShareInstance(),
+		Transport:     rpcCatalogTransport{rpc: rpc, progress: factory.catalogProgress},
+		Verifier:      factory.verifier,
+	})
 	if err != nil {
 		return nil, err
 	}
+	factory.observeHandshakeRootPreloadSuccess(keys.ProtocolSessionID(), handshake, handshake.preloadedRoot != nil)
 	sessionReassembly, err := contentflow.NewReassemblyAccount(
 		fmt.Sprintf("receiver-%x", keys.ProtocolSessionID()),
 		contentflow.ReassemblyLimits{
@@ -307,7 +312,7 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 		}
 	}()
 	receiver := &Runtime{
-		core: wire, lifecycle: wire, descriptor: factory.descriptor, preloadedRoot: preloadedRoot, rpc: rpc,
+		core: wire, lifecycle: wire, descriptor: factory.descriptor, preloadedRoot: handshake.preloadedRoot, rpc: rpc,
 		catalog: catalogClient, revisions: revisions, assembler: assembler, laneSet: lanes, broker: broker,
 		sender: factory.sender, decoder: factory.decoder,
 		semantic: factory.semantic, resourceLease: resourceLease,
@@ -324,48 +329,14 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 	return receiver, nil
 }
 
-type preloadedRootAdmission struct {
-	page         catalog.CatalogPage
-	snapshot     catalog.DirectorySnapshot
-	encodedBytes uint64
-}
-
 type receiverHandshake struct {
 	responseTime               time.Duration
 	keys                       protocolsession.SessionKeys
 	lane                       session.LaneIdentity
 	receive                    <-chan framechannel.Frame
-	preloadedRoot              *preloadedRootAdmission
+	preloadedRoot              *catalog.CatalogPage
 	requestedRootPreload       bool
 	rootPreloadCiphertextBytes uint32
-}
-
-func (factory *Factory) newCatalogClient(
-	rpc requestClient,
-	sessionID protocolsession.ProtocolSessionID,
-	handshake receiverHandshake,
-) (*catalogflow.Client, *catalog.CatalogPage, error) {
-	catalogClient, err := catalogflow.NewClient(catalogflow.ClientConfig{
-		ShareInstance: factory.descriptor.ShareInstance(),
-		Transport:     rpcCatalogTransport{rpc: rpc, progress: factory.catalogProgress}, Verifier: factory.verifier,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	if handshake.preloadedRoot == nil {
-		factory.observeHandshakeRootPreloadSuccess(sessionID, handshake, false)
-		return catalogClient, nil, nil
-	}
-	if err := catalogClient.SeedDirectory(handshake.preloadedRoot.snapshot, handshake.preloadedRoot.encodedBytes); err != nil {
-		factory.observeHandshakeRootPreloadSeedFailure(sessionID, handshake, err)
-		if errors.Is(err, catalogflow.ErrClientBudget) || errors.Is(err, catalogflow.ErrClientClosed) {
-			return nil, nil, err
-		}
-		return nil, nil, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
-	}
-	factory.observeHandshakeRootPreloadSuccess(sessionID, handshake, true)
-	pageCopy := handshake.preloadedRoot.page
-	return catalogClient, &pageCopy, nil
 }
 
 func (factory *Factory) completeReceiverHandshake(
@@ -449,7 +420,7 @@ func (factory *Factory) completeReceiverHandshake(
 func (factory *Factory) admitPreloadedRoot(
 	ctx context.Context,
 	preload protocolsession.PreloadedRootCatalog,
-) (*preloadedRootAdmission, error) {
+) (*catalog.CatalogPage, error) {
 	if !preload.Present() {
 		return nil, nil
 	}
@@ -481,15 +452,17 @@ func (factory *Factory) admitPreloadedRoot(
 			return nil, catalogflow.ErrObjectIdentity
 		}
 	}
-	snapshot, err := catalog.NewDirectorySnapshot([]catalog.CatalogPage{page})
-	if err != nil {
+	// Run the same generation-level invariants enforced on streamed directories
+	// (commitment presence, canonical order, sibling collision, duplicate node IDs)
+	// without materializing an unused DirectorySnapshot in catalogflow.Client.
+	var validator catalog.DirectoryGenerationValidator
+	if err := validator.AcceptPage(page); err != nil {
 		return nil, err
 	}
-	return &preloadedRootAdmission{
-		page:         page,
-		snapshot:     snapshot,
-		encodedBytes: uint64(len(payload)),
-	}, nil
+	if _, err := validator.Finish(); err != nil {
+		return nil, err
+	}
+	return &page, nil
 }
 
 func (factory *Factory) acquireRuntimeResources() (RuntimeResourceLease, error) {

@@ -184,50 +184,6 @@ func NewClient(config ClientConfig) (*Client, error) {
 	}, nil
 }
 
-// SeedDirectory pre-populates an already-authenticated directory snapshot (such
-// as the synthetic root delivered during the session handshake) so LoadDirectory
-// and AcquireDirectory resolve without a redundant LIST_CHILDREN round trip.
-func (c *Client) SeedDirectory(snapshot catalog.DirectorySnapshot, encodedBytes uint64) error {
-	if c == nil {
-		return ErrClientClosed
-	}
-	directory := snapshot.DirectoryID()
-	if directory.IsZero() || snapshot.ShareInstance() != c.shareInstance || snapshot.PageCount() == 0 {
-		return ErrObjectIdentity
-	}
-	if uint64(snapshot.PageCount()) > uint64(c.maxPages) {
-		return ErrClientBudget
-	}
-	bytesUsed := snapshot.EstimatedMemoryBytes()
-	if encodedBytes > 0 {
-		if encodedBytes > uint64(c.maxObjectBytes) {
-			return ErrClientBudget
-		}
-		bytesUsed += encodedBytes
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.stopped {
-		return ErrClientClosed
-	}
-	if c.cache[directory] != nil || c.inflight[directory] != nil {
-		return ErrPageConflict
-	}
-	if c.residentEntries+1 > c.maxDirectories || bytesUsed > c.availableBytesLocked() {
-		return ErrClientBudget
-	}
-	c.cache[directory] = &cachedResult{
-		directory:  directory,
-		snapshot:   snapshot,
-		bytes:      bytesUsed,
-		persistent: true,
-		resident:   true,
-	}
-	c.usedBytes += bytesUsed
-	c.residentEntries++
-	return nil
-}
-
 // LoadDirectory fetches and caches a complete directory snapshot serially
 // within MaxCacheBytes. Callers scanning multi-page directories without caching
 // the full snapshot in memory should use OpenDirectoryPages with

@@ -152,66 +152,71 @@ type receiverTransferDependencies struct {
 	runtime *Runtime
 }
 
-// OpenDirectoryPages consumes a prefetched directory snapshot when available
-// or opens a live forward-only cursor configured for mode.
+// DirectoryCachePolicy selects which session-level directory caches may satisfy
+// a cursor open before falling back to a live LIST_CHILDREN stream.
+type DirectoryCachePolicy uint8
+
+const (
+	// DirectoryCacheConsumePrefetch reuses an immutable handshake-preloaded
+	// synthetic root when present, else consumes a one-shot prefetched directory
+	// snapshot, else opens a live cursor.
+	DirectoryCacheConsumePrefetch DirectoryCachePolicy = iota
+	// DirectoryCacheImmutableOnly reuses an immutable handshake-preloaded
+	// synthetic root without consuming one-shot prefetched snapshots, falling
+	// back to a live cursor for every other directory.
+	DirectoryCacheImmutableOnly
+	// DirectoryCacheBypass skips all session-level directory caches and always
+	// opens a live cursor directly on the catalog client.
+	DirectoryCacheBypass
+)
+
+func (policy DirectoryCachePolicy) Valid() bool {
+	return policy <= DirectoryCacheBypass
+}
+
+// OpenDirectoryPages satisfies transfer.CatalogReader using the default
+// DirectoryCacheConsumePrefetch policy.
 func (dependencies receiverTransferDependencies) OpenDirectoryPages(
 	ctx context.Context,
 	directory catalog.DirectoryID,
 	mode catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
+	return dependencies.OpenDirectoryPagesWithPolicy(ctx, directory, mode, DirectoryCacheConsumePrefetch)
+}
+
+// OpenDirectoryPagesWithPolicy opens a directory page cursor governed by policy
+// and mode.
+func (dependencies receiverTransferDependencies) OpenDirectoryPagesWithPolicy(
+	ctx context.Context,
+	directory catalog.DirectoryID,
+	mode catalog.PageReadMode,
+	policy DirectoryCachePolicy,
+) (catalog.DirectoryPageCursor, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if !mode.Valid() {
+	if !mode.Valid() || !policy.Valid() {
 		return nil, dependencies.classifyCatalog(ctx, catalogflow.ErrInvalidRequest)
 	}
-	if dependencies.runtime != nil && dependencies.runtime.core != nil &&
+	if policy != DirectoryCacheBypass &&
+		dependencies.runtime != nil && dependencies.runtime.core != nil &&
 		dependencies.runtime.Lifetime().Err() == nil {
-		if pages, ok := dependencies.runtime.takePrefetchedDirectory(directory); ok {
-			return &prefetchedDirectoryPageCursor{
-				pages:        pages,
-				dependencies: dependencies,
-			}, nil
-		}
 		if page, ok := dependencies.runtime.preloadedRootFor(directory); ok {
 			return &prefetchedDirectoryPageCursor{
 				pages:        []catalog.CatalogPage{page},
 				dependencies: dependencies,
 			}, nil
+		}
+		if policy == DirectoryCacheConsumePrefetch {
+			if pages, ok := dependencies.runtime.takePrefetchedDirectory(directory); ok {
+				return &prefetchedDirectoryPageCursor{
+					pages:        pages,
+					dependencies: dependencies,
+				}, nil
+			}
 		}
 	}
 	return dependencies.openDirectoryPagesLive(ctx, directory, mode)
-}
-
-// OpenDirectoryPagesForShape serves an immutable handshake-preloaded synthetic
-// root without consuming one-shot transfer prefetch, and falls back to a live
-// on-demand cursor for every other directory.
-func (dependencies receiverTransferDependencies) OpenDirectoryPagesForShape(
-	ctx context.Context,
-	directory catalog.DirectoryID,
-) (catalog.DirectoryPageCursor, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if dependencies.runtime != nil && dependencies.runtime.core != nil &&
-		dependencies.runtime.Lifetime().Err() == nil {
-		if page, ok := dependencies.runtime.preloadedRootFor(directory); ok {
-			return &prefetchedDirectoryPageCursor{
-				pages:        []catalog.CatalogPage{page},
-				dependencies: dependencies,
-			}, nil
-		}
-	}
-	return dependencies.OpenDirectoryPagesLive(ctx, directory)
-}
-
-// OpenDirectoryPagesLive bypasses any prefetched directory cache and opens
-// a strictly pull-on-demand forward-only cursor directly on the live catalog client.
-func (dependencies receiverTransferDependencies) OpenDirectoryPagesLive(
-	ctx context.Context,
-	directory catalog.DirectoryID,
-) (catalog.DirectoryPageCursor, error) {
-	return dependencies.openDirectoryPagesLive(ctx, directory, catalog.PageReadOnDemand)
 }
 
 func (dependencies receiverTransferDependencies) openDirectoryPagesLive(
@@ -219,6 +224,9 @@ func (dependencies receiverTransferDependencies) openDirectoryPagesLive(
 	directory catalog.DirectoryID,
 	mode catalog.PageReadMode,
 ) (catalog.DirectoryPageCursor, error) {
+	if dependencies.runtime == nil || dependencies.runtime.catalog == nil {
+		return nil, dependencies.classifyCatalog(ctx, session.ErrRuntimeClosed)
+	}
 	cursor, err := dependencies.runtime.catalog.OpenDirectoryPages(ctx, directory, mode)
 	if err != nil {
 		return nil, dependencies.classifyCatalog(ctx, err)
