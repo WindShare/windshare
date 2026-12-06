@@ -152,6 +152,7 @@ func assertFileOutcomeCounts(t *testing.T, name string, result JobResult, wantFa
 func TestOnlySourceChangedFilesRequiresEveryInvariant(t *testing.T) {
 	drift := mustSourceFault(fault.ScopeFileLocal, fault.SourceRevisionChanged)
 	stale := mustCatalogFault(fault.ScopeDirectoryLocal, fault.CatalogDirectoryStale)
+	unavailable := mustCatalogFault(fault.ScopeDirectoryLocal, fault.CatalogUnavailable)
 	session := mustSessionFault(fault.ScopeSessionTerminal, fault.SessionTransport)
 	output := mustOutputFault(fault.ScopeFileLocal, fault.OutputStateIO)
 
@@ -182,8 +183,39 @@ func TestOnlySourceChangedFilesRequiresEveryInvariant(t *testing.T) {
 			r.Files = nil
 			r.Progress.DiscoveredFiles = 1
 		}, false},
-		{"directory failure present", func(r *JobResult) {
-			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Fault: stale}}
+		{"stale directory with complete discovery", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+		}, false},
+		{"stale directory discovery", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+		}, true},
+		{"only stale directory discovery", func(r *JobResult) {
+			r.Files = nil
+			r.Progress.DiscoveredFiles = 1
+			r.Progress.FileOutcomes.FailedFiles = 0
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+		}, true},
+		{"stale directory output failure", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryOutput, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+		}, false},
+		{"unavailable directory discovery", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: unavailable}}
+			r.Progress.Discovery = DiscoveryFailed
+		}, false},
+		{"stale and unavailable directory discovery", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{
+				{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale},
+				{Path: "d/other", Stage: FailureDirectoryDiscovery, Fault: unavailable},
+			}
+			r.Progress.Discovery = DiscoveryFailed
+		}, false},
+		{"stale directory with omitted directory failure", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+			r.OmittedDirectoryFailures = 1
 		}, false},
 		{"missing selection", func(r *JobResult) { r.SelectionResolutionFailure = ErrSelectionTargetMissing }, false},
 		{"no drift fault", func(r *JobResult) { r.SourceDriftFault = fault.Fault{} }, false},

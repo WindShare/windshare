@@ -255,9 +255,13 @@ func (r *jobRun) selectionFullyPublished() bool {
 		progress.PublishedFiles == progress.FileOutcomes.PublishedFiles()
 }
 
-// OnlySourceChangedFiles proves that discovery completed with exact accounting,
-// the tree finalized as partial without directory/selection/settlement errors,
-// and every unpublished discovered file failed solely because its source changed.
+// OnlySourceChangedFiles proves that the tree finalized as partial with exact
+// accounting and no selection/settlement errors, and that every unfinished item
+// failed solely because its source changed: each unpublished discovered file,
+// and each directory whose discovery found it replaced or removed after its
+// parent listing was frozen. Such a directory can never be listed from this
+// link again, so its failed discovery leaves no unknown work this link could
+// still finish; any other discovery failure keeps the result retryable.
 func (r JobResult) OnlySourceChangedFiles() bool {
 	p := r.Progress
 	f := p.FileOutcomes
@@ -265,10 +269,27 @@ func (r JobResult) OnlySourceChangedFiles() bool {
 		r.SelectionResolutionFailure != nil ||
 		r.TerminationCause != nil || r.TerminationFault.Valid() || r.TerminationInterruption != 0 ||
 		r.SettlementFailure != nil || r.SettlementFault.Valid() || r.SettlementInterruption != 0 ||
-		p.Discovery != DiscoveryComplete || !p.CountersExact ||
-		len(r.Directories) != 0 || r.OmittedDirectoryFailures != 0 || r.OmittedFileFailures != 0 ||
-		len(r.Files) == 0 || f.CollisionFiles != 0 || f.ItemBlockedFiles != 0 {
+		!p.CountersExact ||
+		r.OmittedDirectoryFailures != 0 || r.OmittedFileFailures != 0 ||
+		len(r.Files)+len(r.Directories) == 0 || f.CollisionFiles != 0 || f.ItemBlockedFiles != 0 {
 		return false
+	}
+	switch p.Discovery {
+	case DiscoveryComplete:
+		if len(r.Directories) != 0 {
+			return false
+		}
+	case DiscoveryFailed:
+		if len(r.Directories) == 0 {
+			return false
+		}
+	default:
+		return false
+	}
+	for _, directory := range r.Directories {
+		if directory.Stage != FailureDirectoryDiscovery || !directory.Fault.SourceChanged() {
+			return false
+		}
 	}
 	if p.PublishedFiles != f.PublishedFiles() || p.PublishedFiles > p.DiscoveredFiles ||
 		p.DiscoveredFiles-p.PublishedFiles != uint64(len(r.Files)) {
