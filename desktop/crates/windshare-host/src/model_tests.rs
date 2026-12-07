@@ -1103,4 +1103,9 @@ fn receive_recovery_intent_and_reveal_eligibility() {
     assert!(!r[6].has_reusable_progress());
     assert!(r[6].has_details());
     assert!(r[6].can_reveal_output());
+
+    let mut omitted_only = r[5].clone();
+    assert!(!omitted_only.has_details());
+    omitted_only.omitted_item_failures = 2;
+    assert!(omitted_only.has_details());
 }

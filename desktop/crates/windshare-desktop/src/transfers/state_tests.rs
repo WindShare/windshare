@@ -1,6 +1,7 @@
 use super::{
-    ActiveReceiveSummary, TransferCounts, TransferFilter, TransferSection, discard_action_tooltip,
-    partition_receives, summarize_active_receives, transfer_status_presentation,
+    ActiveReceiveSummary, TransferCounts, TransferDetailsExpansion, TransferFilter,
+    TransferSection, discard_action_tooltip, partition_receives, summarize_active_receives,
+    transfer_status_presentation,
 };
 use crate::{
     desktop::Desktop,
@@ -375,4 +376,54 @@ fn share_stopped_presentation_and_facts_never_show_paused_or_zero_denominator() 
         transfer_status_presentation(&legacy_paused_partial).caption,
         Some(Text::PartialTransfer)
     ));
+}
+
+#[test]
+fn transfer_details_expansion_gates_and_prunes_stale_ids() {
+    let mut failed = sample_transfer("dl-failed", ReceiveTransferState::Failed);
+    failed.error = Some(Failure::new("receive_failed", "connection dropped"));
+    let healthy = sample_transfer("dl-healthy", ReceiveTransferState::Downloading);
+    let mut drifted = sample_transfer("dl-drift", ReceiveTransferState::Partial);
+    drifted.has_source_drift = true;
+
+    let mut expansion = TransferDetailsExpansion::default();
+    let list = vec![failed.clone(), healthy.clone(), drifted.clone()];
+
+    // Toggling a transfer without details is ignored; toggling one with details opens it.
+    expansion.toggle("dl-healthy", &list);
+    assert!(!expansion.is_expanded(&healthy));
+
+    expansion.toggle("dl-failed", &list);
+    assert!(expansion.is_expanded(&failed));
+    assert!(!expansion.is_expanded(&drifted));
+
+    // A stale click on a transfer without details does not collapse another expanded row.
+    expansion.toggle("dl-healthy", &list);
+    assert!(expansion.is_expanded(&failed));
+
+    // Clicking the active row collapses it cleanly, and clicking again re-expands it.
+    expansion.toggle("dl-failed", &list);
+    assert!(!expansion.is_expanded(&failed));
+    expansion.toggle("dl-failed", &list);
+    assert!(expansion.is_expanded(&failed));
+
+    // Keeping details across ordinary host updates preserves the open drawer.
+    assert_eq!(expansion.prune(&list), None);
+    assert!(expansion.is_expanded(&failed));
+
+    // Once Retry/Resume clears details, rendering gates immediately and prune drops the ID so
+    // a subsequent failure does not unexpectedly pop the drawer back open.
+    let restarted = sample_transfer("dl-failed", ReceiveTransferState::Preparing);
+    assert!(!expansion.is_expanded(&restarted));
+    assert_eq!(
+        expansion.prune(&[restarted, healthy.clone(), drifted.clone()]),
+        Some("dl-failed".into())
+    );
+    assert!(!expansion.is_expanded(&failed));
+
+    // Switching to another expandable transfer and then removing it prunes the stale ID.
+    expansion.toggle("dl-drift", &list);
+    assert!(expansion.is_expanded(&drifted));
+    assert_eq!(expansion.prune(&[healthy]), Some("dl-drift".into()));
+    assert!(!expansion.is_expanded(&drifted));
 }

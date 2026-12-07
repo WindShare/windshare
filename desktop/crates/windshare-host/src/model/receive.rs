@@ -464,6 +464,7 @@ impl ReceiveTransfer {
 
     pub const fn has_details(&self) -> bool {
         !self.item_failures.is_empty()
+            || self.omitted_item_failures > 0
             || self.name_adjustments_count > 0
             || self.source_omitted_entries > 0
             || self.destination_adjusted

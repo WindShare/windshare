@@ -139,6 +139,12 @@ impl Desktop {
         self.receive_ui
             .transfer_motion
             .sync(&current.receives, Instant::now());
+        if let Some(operation_id) = self.expanded_transfer.prune(&current.receives) {
+            tracing::debug!(
+                event = "desktop.transfer_details_pruned",
+                operation_id = %operation_id,
+            );
+        }
         self.sync_statusbar_receive_indicator(current, cx);
         self.receive_ui.undismiss_active_dock_transfers(current);
         self.receive_ui
