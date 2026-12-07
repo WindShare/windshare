@@ -7,7 +7,9 @@ import {
 } from './records'
 
 export const DEFAULT_BROWSE_CACHE_MAX_BYTES = 16 * 1024 * 1024
-export const DEFAULT_BROWSE_CACHE_MAX_CURSORS = 4
+// Parked cursors hold O(1) chain state (~hundreds of bytes), so keeping up to
+// 64 avoids evicting multi-page directory frontiers across deep or sibling walks.
+export const DEFAULT_BROWSE_CACHE_MAX_CURSORS = 64
 
 // Estimates decoded CatalogPage JS heap usage (page object, fixed identity
 // typed arrays, per-entry records/timestamps, and UTF-16 name strings) without

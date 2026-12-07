@@ -160,6 +160,26 @@ describe('CatalogBrowseCache', () => {
     expect(cache.getCursorFor('dir-c', 2)).toBeUndefined()
   })
 
+  it('retains up to DEFAULT_BROWSE_CACHE_MAX_CURSORS multi-page cursors by default before LRU eviction', () => {
+    expect(DEFAULT_BROWSE_CACHE_MAX_CURSORS).toBe(64)
+    const cache = new CatalogBrowseCache()
+    for (let index = 0; index < DEFAULT_BROWSE_CACHE_MAX_CURSORS; index += 1) {
+      const [first] = makeChain(`wide-dir-${index}`, 3)
+      cache.recordPage(first!.page, first!.validator)
+    }
+
+    expect(cache.cursorCount).toBe(DEFAULT_BROWSE_CACHE_MAX_CURSORS)
+    expect(cache.getCursorFor('wide-dir-0', 1)?.nextPageIndex).toBe(1)
+
+    // Parking one more cursor evicts the coldest entry (wide-dir-1, since wide-dir-0 was promoted).
+    const [overflow] = makeChain('wide-dir-overflow', 3)
+    cache.recordPage(overflow!.page, overflow!.validator)
+    expect(cache.cursorCount).toBe(DEFAULT_BROWSE_CACHE_MAX_CURSORS)
+    expect(cache.getCursorFor('wide-dir-1', 1)).toBeUndefined()
+    expect(cache.getCursorFor('wide-dir-0', 1)?.nextPageIndex).toBe(1)
+    expect(cache.getCursorFor('wide-dir-overflow', 1)?.nextPageIndex).toBe(1)
+  })
+
   it('stores a verified page without touching parked cursor state when validator is omitted', () => {
     const cache = new CatalogBrowseCache()
     const g1 = makeChain('dir-a', 4, { generationText: 'gen-1', generationByte: 1 })
