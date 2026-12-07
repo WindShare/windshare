@@ -57,7 +57,7 @@ type passiveTCPMuxConfig struct {
 	firstStunTimeout  time.Duration
 	unclaimedConnTTL  time.Duration
 	readQueueCapacity int
-	now       func() time.Time
+	now               func() time.Time
 	// afterFunc must invoke fn asynchronously (matching time.AfterFunc) so
 	// timer callbacks never re-enter mux/packetConn locks synchronously.
 	afterFunc func(time.Duration, func()) timerStopper
@@ -82,7 +82,7 @@ type passiveTCPMux struct {
 	firstStunTimeout  time.Duration
 	unclaimedConnTTL  time.Duration
 	readQueueCapacity int
-	now       func() time.Time
+	now               func() time.Time
 	// afterFunc must invoke fn asynchronously (matching time.AfterFunc) so
 	// timer callbacks never re-enter mux/packetConn locks synchronously.
 	afterFunc func(time.Duration, func()) timerStopper

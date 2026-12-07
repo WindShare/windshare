@@ -132,12 +132,12 @@ func (l *pausePostReadListener) Close() error {
 
 type pausePostReadConn struct {
 	net.Conn
-	point       pauseHookPoint
-	paused      chan struct{}
-	resume      chan struct{}
-	once        sync.Once
-	seenReset   bool
-	mu          sync.Mutex
+	point     pauseHookPoint
+	paused    chan struct{}
+	resume    chan struct{}
+	once      sync.Once
+	seenReset bool
+	mu        sync.Mutex
 }
 
 func (c *pausePostReadConn) SetReadDeadline(t time.Time) error {

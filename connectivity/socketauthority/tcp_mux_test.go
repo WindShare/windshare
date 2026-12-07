@@ -830,9 +830,7 @@ func TestPassiveTCPMuxConcurrentWritesAndLargeFrames(t *testing.T) {
 		tag := byte('A' + w)
 		expected[tag] = perWriter
 		payload := bytes.Repeat([]byte{tag}, payloadSize)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range perWriter {
 				n, wErr := pktConn.WriteTo(payload, rAddr)
 				if wErr != nil || n != len(payload) {
@@ -840,7 +838,7 @@ func TestPassiveTCPMuxConcurrentWritesAndLargeFrames(t *testing.T) {
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	_ = peer.SetReadDeadline(time.Now().Add(tcpCloseTestTimeout))
