@@ -40,42 +40,33 @@ impl Desktop {
         let generation = session.application.generation();
         // Read application ownership, including queued selections and setup,
         // rather than the currently visible page or a possibly stale projection.
-        let model = session.controller(cx).model();
-        if !model.has_unfinished_work() {
+        let work = session.controller(cx).model().unfinished_work();
+        if work.is_empty() {
             self.quit(generation, window, cx);
             return;
         }
-        let has_shares = model.has_active_shares();
-        let has_receives = model.has_active_receives();
         session.quit_state = QuitState::Confirming;
         let epoch = session.interaction_epoch;
         tracing::info!(
             event = "desktop.quit_confirmation_opened",
             session = std::process::id(),
-            has_shares,
-            has_receives,
+            has_shares = work.has_shares(),
+            has_receives = work.has_receives(),
+            has_setup = work.has_setup(),
+            has_account = work.has_account(),
         );
         let locale = language(cx);
-        let (title, detail, confirm_label) = match (has_shares, has_receives) {
-            (false, true) => (
-                Text::QuitWithReceives,
-                Text::QuitWithReceivesDetail,
-                Text::QuitAndPauseReceives,
-            ),
-            (true, true) => (
-                Text::QuitWithShares,
-                Text::QuitWithBothDetail,
-                Text::QuitNow,
-            ),
-            _ => (
-                Text::QuitWithShares,
-                Text::QuitWithSharesDetail,
-                Text::QuitAndStopShares,
-            ),
+        // Non-empty work without active shares or receives represents in-flight
+        // setup or account work; preserve transfer-specific copy for transfer paths.
+        let (detail, confirm_label) = match (work.has_shares(), work.has_receives()) {
+            (true, true) => (Text::QuitWithBothDetail, Text::QuitNow),
+            (true, false) => (Text::QuitWithSharesDetail, Text::QuitAndStopShares),
+            (false, true) => (Text::QuitWithReceivesDetail, Text::QuitAndPauseReceives),
+            (false, false) => (Text::QuitWithPendingWorkDetail, Text::QuitNow),
         };
         let answer = window.prompt(
             PromptLevel::Warning,
-            locale.text(title),
+            locale.text(Text::QuitTitle),
             Some(locale.text(detail)),
             &[
                 PromptButton::Cancel(locale.text(Text::KeepRunning).into()),

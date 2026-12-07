@@ -200,7 +200,7 @@ impl Runtime {
             Connection::Starting => Text::StartingHost,
             Connection::Connected => Text::ReadyToShare,
             Connection::Reconnecting(_) => Text::ControlsReconnecting,
-            Connection::Closing => Text::ClosingShares,
+            Connection::Closing => Text::ClosingHost,
             Connection::Closed(_) => Text::HostClosed,
         }
     }

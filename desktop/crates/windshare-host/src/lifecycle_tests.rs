@@ -1,5 +1,6 @@
 use crate::{
-    Failure, Model, Operation, OperationState, RelayAvailability, RelayStatus, Setup, Share,
+    AccountAction, AccountRequest, AccountView, Failure, Model, Operation, OperationState,
+    ReceiveTransfer, RelayAvailability, RelayStatus, Setup, SetupRequest, SetupRequestKind, Share,
 };
 
 #[test]
@@ -192,4 +193,92 @@ fn terminal_relay_admission_is_distinct_from_active_recovery() {
     assert_eq!(availability.status(), RelayStatus::Recovering);
     availability.terminal = 2;
     assert_eq!(availability.status(), RelayStatus::Unavailable);
+}
+
+fn assert_unfinished(model: &Model, (shares, receives, setup, account): (bool, bool, bool, bool)) {
+    let work = model.unfinished_work();
+    let expected_any = shares || receives || setup || account;
+    assert_eq!(
+        (
+            !work.is_empty(),
+            model.has_unfinished_work(),
+            work.has_shares(),
+            work.has_receives(),
+            work.has_setup(),
+            work.has_account(),
+        ),
+        (expected_any, expected_any, shares, receives, setup, account),
+        "unexpected unfinished work summary: {work:?}",
+    );
+}
+
+#[test]
+fn unfinished_work_classifies_shares_receives_setup_and_account_independently() {
+    let mut model = Model::default();
+    assert_unfinished(&model, (false, false, false, false));
+
+    // Local setup command in flight with no shares or receives.
+    model.setup_request = SetupRequest::Pending {
+        id: "setup:1".into(),
+        operation_id: String::new(),
+        kind: SetupRequestKind::Configure,
+    };
+    assert_unfinished(&model, (false, false, true, false));
+    model.setup_request = SetupRequest::Idle;
+
+    // Authoritative host setup running with no shares or receives.
+    model.setup = serde_json::from_value(serde_json::json!({
+        "state": "running",
+        "id": "setup:1"
+    }))
+    .unwrap();
+    assert_unfinished(&model, (false, false, true, false));
+    model.setup = Setup::Idle;
+
+    // Account request pending with no shares or receives.
+    model.account_request = AccountRequest::Pending {
+        id: "account:1".into(),
+        action: AccountAction::Register,
+    };
+    assert_unfinished(&model, (false, false, false, true));
+    model.account_request = AccountRequest::Idle;
+
+    // Authoritative host account operation running with no shares or receives.
+    let account_view: AccountView = serde_json::from_value(serde_json::json!({
+        "status": {
+            "active": true,
+            "state": "ready",
+            "allowance": "available",
+            "remaining_bytes": 1024,
+            "remaining_priority_seconds": 60
+        },
+        "operation": {
+            "id": "account:2",
+            "state": "running"
+        }
+    }))
+    .unwrap();
+    model.account = Some(account_view);
+    assert_unfinished(&model, (false, false, false, true));
+
+    // Combined active share, receive, setup, and account state.
+    model.operations.push(Operation {
+        id: "share:1".into(),
+        paths: vec!["file".into()],
+        state: OperationState::Submitting,
+    });
+    let receive: ReceiveTransfer = serde_json::from_value(serde_json::json!({
+        "operation_id": "receive:1",
+        "name": "clip.mp4",
+        "destination_root": "C:/Downloads",
+        "state": "downloading"
+    }))
+    .unwrap();
+    model.receives.push(receive);
+    model.setup_request = SetupRequest::Pending {
+        id: "setup:2".into(),
+        operation_id: String::new(),
+        kind: SetupRequestKind::Configure,
+    };
+    assert_unfinished(&model, (true, true, true, true));
 }

@@ -53,6 +53,7 @@ pub use model::{
     ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState, RecoveryAction, RelayAvailability,
     RelayStatus, SelectedRoot, Selection, SelectionCollision, SenderTrace, SenderTraceChange,
     Share, ShareState, Snapshot, SourceInvalidName, SourceOmission, SourceOmissions, StopReason,
+    UnfinishedWork,
 };
 pub use preview::{
     PreviewCancelToken, ReceivePreviewData, ReceivePreviewError, ReceivePreviewImageFormat,

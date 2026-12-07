@@ -122,6 +122,51 @@ pub struct PendingReceiveTarget {
     pub target_path: String,
 }
 
+/// Active host work that quitting would interrupt or pause.
+///
+/// Projected as one value so quit confirmation and trace logs share a single
+/// source of truth instead of re-deriving partial predicates.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnfinishedWork(u8);
+
+impl UnfinishedWork {
+    const SHARES: u8 = 1 << 0;
+    const RECEIVES: u8 = 1 << 1;
+    const SETUP: u8 = 1 << 2;
+    const ACCOUNT: u8 = 1 << 3;
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn has_shares(self) -> bool {
+        self.0 & Self::SHARES != 0
+    }
+
+    pub const fn has_receives(self) -> bool {
+        self.0 & Self::RECEIVES != 0
+    }
+
+    pub const fn has_setup(self) -> bool {
+        self.0 & Self::SETUP != 0
+    }
+
+    pub const fn has_account(self) -> bool {
+        self.0 & Self::ACCOUNT != 0
+    }
+}
+
+impl std::fmt::Debug for UnfinishedWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnfinishedWork")
+            .field("shares", &self.has_shares())
+            .field("receives", &self.has_receives())
+            .field("setup", &self.has_setup())
+            .field("account", &self.has_account())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub connection: Connection,
@@ -335,12 +380,25 @@ impl Model {
         self.receives.iter().any(ReceiveTransfer::is_active)
     }
 
+    pub fn unfinished_work(&self) -> UnfinishedWork {
+        let mut bits = 0;
+        if self.has_active_shares() {
+            bits |= UnfinishedWork::SHARES;
+        }
+        if self.has_active_receives() {
+            bits |= UnfinishedWork::RECEIVES;
+        }
+        if self.setup_pending() || self.setup.unfinished() {
+            bits |= UnfinishedWork::SETUP;
+        }
+        if self.account_busy() {
+            bits |= UnfinishedWork::ACCOUNT;
+        }
+        UnfinishedWork(bits)
+    }
+
     pub fn has_unfinished_work(&self) -> bool {
-        self.account_busy()
-            || self.setup_pending()
-            || self.setup.unfinished()
-            || self.has_active_shares()
-            || self.has_active_receives()
+        !self.unfinished_work().is_empty()
     }
 
     pub(crate) fn matches_session(&self, snapshot: &Snapshot) -> bool {
