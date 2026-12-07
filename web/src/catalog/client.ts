@@ -42,7 +42,6 @@ import type {
 export { type CatalogBrowseSession } from './browse-session'
 export {
   SMALL_DIRECTORY_MAX_PAGES,
-  type CatalogDiscoveryClaimOptions,
   type CatalogDiscoveryPageOwnership,
   type CatalogDiscoveryScanVisitor,
   type CatalogDiscoverySession,

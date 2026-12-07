@@ -232,18 +232,15 @@ function collectUnselectedPageEntries(
     const selected = state.selection.selected(entry, current.ancestry)
     if (entry.kind === 'file') {
       if (!selected) continue
-      // Protocol violations thrown by claimEntry propagate directly into
-      // CatalogClient's scan guard rather than being captured as visitorError.
-      ownership.claimEntry(entry, { checkSiblingName: true })
-    } else {
+    } else if (!shouldTraverseDirectory(state.selection, state.tracker, entry.idText, current.ancestry, selected)) {
       // Skip unselected subdirectories once no further traversal is needed
       // (e.g. trailing entries on the same page after the final target matches)
       // so bounded discovery ownership only indexes active targets and folders.
-      if (!shouldTraverseDirectory(state.selection, state.tracker, entry.idText, current.ancestry, selected)) {
-        continue
-      }
-      ownership.claimEntry(entry, { checkSiblingName: selected })
+      continue
     }
+    // Protocol violations thrown by claimEntry propagate directly into
+    // CatalogClient's scan guard rather than being captured as visitorError.
+    ownership.claimEntry(entry)
     try {
       const item = materializeDiscoveryEntry(state, current, entry, selected, queuedGuidedChildren)
       if (item !== undefined) emitted.push(item)

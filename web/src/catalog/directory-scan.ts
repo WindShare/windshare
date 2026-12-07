@@ -13,18 +13,14 @@ import type { CatalogEntry, CatalogPage } from './records'
 export type CatalogScanAction = 'continue' | 'stop'
 export type CatalogScanPageVisitor = (page: CatalogPage) => CatalogScanAction
 
-export interface CatalogDiscoveryClaimOptions {
-  readonly checkSiblingName?: boolean
-}
-
 export interface CatalogDiscoveryPageOwnership {
   /**
-   * Registers a selected file or directory entry observed on an unselected page
-   * so cross-page, cross-unselected-directory, and cross-store identity or
-   * portable-name collisions fail the protocol inside `CatalogClient` without
-   * indexing unselected files.
+   * Registers a selected file or traversed directory entry observed on an
+   * unselected page so cross-page, cross-unselected-directory, and cross-store
+   * identity and portable sibling-name collisions fail the protocol inside
+   * `CatalogClient` without indexing unselected files.
    */
-  claimEntry(entry: CatalogEntry, options?: CatalogDiscoveryClaimOptions): void
+  claimEntry(entry: CatalogEntry): void
 }
 
 export type CatalogDiscoveryScanVisitor = (
@@ -507,7 +503,7 @@ class ScopedCatalogDiscoverySession implements CatalogDiscoverySession {
     const pageClaimedNames = new Set<string>()
     const syntheticRootId = this.#fetcher.state.descriptor.syntheticRootId
     return {
-      claimEntry: (entry, options) => {
+      claimEntry: (entry) => {
         if (!isActive()) {
           throw new CatalogClientError('Catalog discovery page ownership guard is no longer active')
         }
@@ -518,14 +514,10 @@ class ScopedCatalogDiscoverySession implements CatalogDiscoverySession {
           throw new CatalogProtocolError('Catalog directory repeats a node identity')
         }
         this.#assertNodeAvailable(directoryIdText, pageIndex, entry.idText)
-        const nameKey = options?.checkSiblingName
-          ? this.#checkClaimedSiblingName(directoryIdText, pageIndex, entry.name, pageClaimedNames)
-          : undefined
+        const nameKey = this.#checkClaimedSiblingName(directoryIdText, pageIndex, entry.name, pageClaimedNames)
         pageClaimedNodes.add(entry.idText)
         this.#claimedNodes.set(entry.idText, { directoryIdText, pageIndex })
-        if (nameKey !== undefined) {
-          this.#recordClaimedSiblingName(directoryIdText, pageIndex, nameKey, pageClaimedNames)
-        }
+        this.#recordClaimedSiblingName(directoryIdText, pageIndex, nameKey, pageClaimedNames)
       },
     }
   }

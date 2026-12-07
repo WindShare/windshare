@@ -649,8 +649,8 @@ describe('unselected visitor errors and mid-scan failures', () => {
         page: async () => { throw new Error('unexpected page') },
         scanDirectoryUnordered: async (_dirId, onPage) => {
           onPage(unselectedPage, {
-            claimEntry: (entry, options) => {
-              claimed.push(`${entry.kind}:${entry.idText}:${options?.checkSiblingName === true}`)
+            claimEntry: (entry) => {
+              claimed.push(`${entry.kind}:${entry.idText}`)
             },
           })
         },
@@ -664,8 +664,8 @@ describe('unselected visitor errors and mid-scan failures', () => {
       'file:b-target.txt',
     ])
     expect(claimed).toEqual([
-      `directory:${beforeDir.idText}:false`,
-      `file:${targetFile.idText}:true`,
+      `directory:${beforeDir.idText}`,
+      `file:${targetFile.idText}`,
     ])
 
     // 2. Selected directory: explicitly excluded subdirectories with no remaining positive targets
@@ -832,6 +832,86 @@ describe('failProtocol closure and browse-cache invalidation with real CatalogCl
       expect(browse.peekCachedPage(rootId, 1)).toBeUndefined()
     } finally {
       client.close()
+      fixture.close()
+    }
+  })
+
+  it('calls failProtocol on cross-page portable sibling name collisions involving traversed unselected ancestor directories', async () => {
+    const fixture = createSignedCatalogFixture()
+    const rootId = fixture.descriptor.syntheticRoot
+    const rootIdText = fixture.descriptor.syntheticRootId
+    const upperDir = makeDirEntry(81, 10, 'Docs')
+    const lowerDir = makeDirEntry(81, 11, 'docs')
+    const fileInUpper = makeFileEntry(81, 12, 'a.txt', 32n)
+    const fileInLower = makeFileEntry(81, 13, 'b.txt', 32n)
+    const collidingFile = makeFileEntry(81, 14, 'docs', 48n)
+    const upperSealed = await sealPages(fixture, upperDir.id, signedCatalogIdentity(0x87), [[fileInUpper]])
+
+    const cases: readonly {
+      readonly rootPages: readonly (readonly SignedCatalogEntryInput[])[]
+      readonly generationByte: number
+      readonly browsePages: readonly number[]
+      readonly policy: FrozenSelectionPolicy
+      readonly expectedFetches?: readonly string[]
+    }[] = [
+      {
+        // 1. Two colliding unselected ancestor directories across deferred fallback resume.
+        rootPages: [[upperDir], [lowerDir]],
+        generationByte: 0x86,
+        browsePages: [0],
+        policy: makeStaleHintPolicy([
+          { kind: 'file', entry: fileInUpper, ancestry: [rootIdText, upperDir.idText] },
+          { kind: 'file', entry: fileInLower, ancestry: [rootIdText, upperDir.idText] },
+        ]),
+        expectedFetches: [`${upperDir.idText}#0`, `${rootIdText}#1`],
+      },
+      {
+        // 2. Unselected ancestor directory (page 0) colliding with a selected sibling file (page 1).
+        rootPages: [[upperDir], [collidingFile]],
+        generationByte: 0x89,
+        browsePages: [0, 1],
+        policy: frozenSelectionPolicy(false, [
+          { kind: 'file', id: fileInUpper.id.slice(), selected: true },
+          { kind: 'file', id: collidingFile.id.slice(), selected: true },
+        ]),
+      },
+    ]
+
+    try {
+      for (const testCase of cases) {
+        const fetchedWirePages: string[] = []
+        const protocolFailures: unknown[] = []
+        const sealedByDir = new Map<string, readonly SealedCatalogPage[]>([
+          [rootIdText, await sealPages(fixture, rootId, signedCatalogIdentity(testCase.generationByte), testCase.rootPages)],
+          [upperDir.idText, upperSealed],
+        ])
+        const client = new CatalogClient({
+          descriptor: fixture.descriptor,
+          operations: makeWireOperations(sealedByDir, fetchedWirePages, protocolFailures),
+          store: new MemoryCatalogPageStore(),
+        })
+        try {
+          const browse = client.createBrowseSession()
+          for (const pageIndex of testCase.browsePages) await browse.browsePage(rootId, pageIndex)
+          browse.cancel()
+          fetchedWirePages.length = 0
+
+          await expect(collectDiscovery(fixture.descriptor, client, testCase.policy)).rejects.toSatisfy(
+            error => error instanceof CatalogClientError && error.cause instanceof CatalogProtocolError,
+          )
+          expect(protocolFailures).toHaveLength(1)
+          expect(protocolFailures[0]).toBeInstanceOf(CatalogProtocolError)
+          for (const pageIndex of testCase.browsePages) {
+            expect(browse.peekCachedPage(rootId, pageIndex)).toBeUndefined()
+          }
+          if (testCase.expectedFetches !== undefined) {
+            expect(fetchedWirePages).toEqual(testCase.expectedFetches)
+          }
+        } finally {
+          client.close()
+        }
+      }
+    } finally {
       fixture.close()
     }
   })
@@ -1134,7 +1214,7 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
         const session = raceClient.createDiscoverySession()
         await session.scanDirectoryUnordered(unselectedId, (page, ownership) => {
           for (const entry of page.entries) {
-            ownership.claimEntry(entry, { checkSiblingName: entry.kind === 'file' })
+            ownership.claimEntry(entry)
           }
           return 'stop'
         })
