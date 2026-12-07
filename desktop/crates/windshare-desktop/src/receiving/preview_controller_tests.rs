@@ -1,4 +1,6 @@
 use super::*;
+use crate::localization::{Language, Text};
+use windshare_host::Failure;
 
 fn host_failure(code: &str, engine_code: Option<&str>) -> Failure {
     let mut failure = Failure::new(code, "preview failed");
@@ -69,6 +71,34 @@ fn failure_reason_gates_fallback_download_and_retry_by_link_viability() {
         assert!(!terminal.allows_retry());
         assert!(terminal.allows_inline_dismiss());
         assert!(terminal.suppresses_auto_preview_error());
+    }
+}
+
+#[test]
+fn host_failure_message_preserves_engine_codes_and_localizes_transport_fallback() {
+    let raw_eof = PreviewFailureReason::Host(Failure::new(
+        "preview_failed",
+        "failed to fill whole buffer",
+    ));
+    for locale in [Language::English, Language::SimplifiedChinese] {
+        let msg = raw_eof.message(locale);
+        assert_eq!(msg, locale.text(Text::PreviewFailedError));
+        assert!(!msg.contains("failed to fill whole buffer"));
+    }
+
+    for engine_code in ["share_stopped", "session_failed", "deadline"] {
+        let failure = host_failure("preview_failed", Some(engine_code));
+        let reason = PreviewFailureReason::Host(failure.clone());
+        for locale in [Language::English, Language::SimplifiedChinese] {
+            let expected = locale
+                .engine_failure_message(&failure)
+                .expect("expected localized engine code message");
+            assert_eq!(reason.message(locale), expected);
+            assert_ne!(
+                reason.message(locale),
+                locale.text(Text::PreviewFailedError)
+            );
+        }
     }
 }
 

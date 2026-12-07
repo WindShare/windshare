@@ -476,6 +476,7 @@ messages! {
     PreviewRevisionChangedError => ("This file changed on the sender and cannot be loaded from this link. Ask the sender to share again.", "发送端文件已变更，无法通过此链接读取，请让发送方重新分享。"),
     PreviewCorruptError => ("Could not decode this file for preview.", "无法解码该文件的预览内容。"),
     PreviewSessionUnavailableError => ("The share session is no longer available for preview.", "当前分享会话暂不可用于预览。"),
+    PreviewFailedError => ("Could not load preview. Try again.", "无法加载预览，请重试。"),
     PreviewPrevious => ("Previous", "上一个"),
     PreviewNext => ("Next", "下一个"),
     ColumnName => ("Name", "名称"),

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,11 +20,14 @@ import (
 )
 
 const (
-	maximumClients           = 8
-	maximumConcurrentPreview = 4
-	maximumMessageBytes      = 256 * 1024
-	refreshInterval          = 5 * time.Second
-	writeTimeout             = 2 * time.Second
+	maximumClients            = 8
+	maximumConcurrentPreview  = 4
+	maximumMessageBytes       = 256 * 1024
+	refreshInterval           = 5 * time.Second
+	writeTimeout              = 2 * time.Second
+	previewPayloadSizeHeader  = "X-WindShare-Preview-Payload-Size"
+	previewErrorTrailerHeader = "X-WindShare-Preview-Error"
+	maxPreviewTrailerHexBytes = 8 * 1024
 )
 
 type server struct {
@@ -171,8 +175,12 @@ func (s *server) serveReceivePreview(w http.ResponseWriter, r *http.Request) {
 		resolvedMeta = meta
 		headers := w.Header()
 		headers.Set("Content-Type", meta.MIMEType)
-		headers.Set("Content-Length", strconv.FormatUint(meta.PayloadSize, 10))
 		headers.Set("Cache-Control", "no-store")
+		// Omit Content-Length and declare an error trailer so HTTP/1.1 streams
+		// chunked without doubling image memory while preserving structured
+		// mid-stream failures (e.g., multi-file revision drift or link loss).
+		headers.Set("Trailer", previewErrorTrailerHeader)
+		headers.Set(previewPayloadSizeHeader, strconv.FormatUint(meta.PayloadSize, 10))
 		headers.Set("X-WindShare-Preview-Kind", string(meta.Kind))
 		headers.Set("X-WindShare-Preview-File-Size", strconv.FormatUint(meta.FileSize, 10))
 		if meta.Kind == engine.FilePreviewImage {
@@ -185,29 +193,7 @@ func (s *server) serveReceivePreview(w http.ResponseWriter, r *http.Request) {
 		return &countingWriter{w: w, written: &writtenBody}, nil
 	})
 	if streamErr != nil {
-		status, payload := classifyPreviewHTTPError(streamErr)
-		if isPreviewSourceChanged(streamErr, payload) {
-			s.app.recordReceivePreviewSourceChanged(sessionID, req.FileID, req.ExpectedSize)
-		}
-		if !errors.Is(streamErr, context.Canceled) {
-			s.app.deps.log("host.receive_preview_failed", map[string]any{
-				"session_id":   sessionID,
-				"mode":         string(req.Mode),
-				"headers_sent": headersSent,
-				"error_code":   payload.Code,
-				"engine_code":  payload.EngineCode,
-				"error":        payload.Message,
-			})
-		}
-		if !headersSent {
-			writePreviewError(w, status, payload)
-			return
-		}
-		if writtenBody < expectedBody {
-			// Abort mid-stream HTTP/1.1 transfer cleanly so the client observes
-			// truncation instead of accepting an incomplete preview body.
-			panic(http.ErrAbortHandler)
-		}
+		s.writeReceivePreviewFailure(w, r, stageCtx, sessionID, req, headersSent, writtenBody, expectedBody, streamErr)
 		return
 	}
 	s.app.deps.log("host.receive_preview_completed", map[string]any{
@@ -305,6 +291,50 @@ func classifyPreviewHTTPError(err error) (int, *Failure) {
 	}
 }
 
+func (s *server) writeReceivePreviewFailure(
+	w http.ResponseWriter,
+	r *http.Request,
+	stageCtx context.Context,
+	sessionID string,
+	req engine.FilePreviewRequest,
+	headersSent bool,
+	writtenBody uint64,
+	expectedBody uint64,
+	streamErr error,
+) {
+	classifiedErr := streamErr
+	if r.Context().Err() == nil && stageCtx.Err() != nil && errors.Is(streamErr, context.Canceled) {
+		classifiedErr = engine.ErrClosed
+	}
+	status, payload := classifyPreviewHTTPError(classifiedErr)
+	if isPreviewSourceChanged(classifiedErr, payload) {
+		s.app.recordReceivePreviewSourceChanged(sessionID, req.FileID, req.ExpectedSize)
+	}
+	if !errors.Is(streamErr, context.Canceled) && r.Context().Err() == nil {
+		s.app.deps.log("host.receive_preview_failed", map[string]any{
+			"session_id":     sessionID,
+			"mode":           string(req.Mode),
+			"headers_sent":   headersSent,
+			"written_bytes":  writtenBody,
+			"expected_bytes": expectedBody,
+			"error_code":     payload.Code,
+			"engine_code":    payload.EngineCode,
+			"error":          payload.Message,
+		})
+	}
+	if !headersSent {
+		writePreviewError(w, status, payload)
+		return
+	}
+	if encoded, encErr := encodePreviewErrorTrailer(payload); encErr == nil {
+		w.Header().Set(previewErrorTrailerHeader, encoded)
+		return
+	}
+	if writtenBody < expectedBody {
+		panic(http.ErrAbortHandler)
+	}
+}
+
 func writePreviewError(w http.ResponseWriter, status int, payload *Failure) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -316,6 +346,29 @@ func writePreviewError(w http.ResponseWriter, status int, payload *Failure) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
+}
+
+func encodePreviewErrorTrailer(payload *Failure) (string, error) {
+	if payload == nil {
+		payload = failure("preview_failed", errors.New("preview stream failed"))
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	if len(body)*2 > maxPreviewTrailerHexBytes {
+		slim := &Failure{
+			Code:               payload.Code,
+			EngineCode:         payload.EngineCode,
+			DestinationBinding: payload.DestinationBinding,
+			RetryAfterMs:       payload.RetryAfterMs,
+		}
+		body, err = json.Marshal(slim)
+		if err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(body), nil
 }
 
 func readRequests(ctx context.Context, conn *websocket.Conn, requests chan<- Request) {

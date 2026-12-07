@@ -1,5 +1,6 @@
+use crate::localization::{Language, Text};
 use std::path::Path;
-use windshare_host::{ReceiveEntry, ReceiveEntryKind};
+use windshare_host::{Failure, ReceiveEntry, ReceiveEntryKind};
 
 #[cfg(test)]
 #[path = "preview_model_tests.rs"]
@@ -83,6 +84,79 @@ pub const fn should_clear_inline_preview_on_source_drift(
             !source_changed
         }
         _ => false,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum PreviewFailureReason {
+    Unsupported,
+    TooLarge,
+    RevisionChanged,
+    Corrupt,
+    SessionUnavailable,
+    Host(Failure),
+}
+
+impl PreviewFailureReason {
+    pub fn message(&self, locale: Language) -> String {
+        match self {
+            Self::Unsupported => locale.text(Text::PreviewUnsupportedError).to_owned(),
+            Self::TooLarge => locale.text(Text::PreviewTooLargeError).to_owned(),
+            Self::RevisionChanged => locale.text(Text::PreviewRevisionChangedError).to_owned(),
+            Self::Corrupt => locale.text(Text::PreviewCorruptError).to_owned(),
+            Self::SessionUnavailable => {
+                locale.text(Text::PreviewSessionUnavailableError).to_owned()
+            }
+            // Prefer structured engine localization when present; fall back to a
+            // localized preview message so raw transport/I/O errors never leak into UI.
+            Self::Host(failure) => locale
+                .engine_failure_message(failure)
+                .unwrap_or_else(|| locale.text(Text::PreviewFailedError).to_owned()),
+        }
+    }
+
+    pub const fn is_source_changed(&self) -> bool {
+        matches!(self, Self::RevisionChanged)
+    }
+
+    /// Whether an inline preview error card should offer "Hide preview" to return
+    /// to the single-file download stage.
+    ///
+    /// `RevisionChanged` proves the sole file on this link can no longer be read,
+    /// so hiding the card must not resurrect doomed download or preview actions.
+    pub const fn allows_inline_dismiss(&self) -> bool {
+        !self.is_source_changed()
+    }
+
+    /// Whether an opportunistic `AutoPhoto` failure should clear silently instead
+    /// of surfacing an error card.
+    ///
+    /// Format, decode, timeout, and transient errors stay silent so automatic preview
+    /// never interrupts direct downloads; confirmed `RevisionChanged` surfaces because
+    /// the link itself cannot deliver the file.
+    pub const fn suppresses_auto_preview_error(&self) -> bool {
+        !self.is_source_changed()
+    }
+
+    /// Whether downloading the original file on the current link remains viable.
+    pub fn allows_original_download(&self) -> bool {
+        !self.is_link_or_session_terminal()
+    }
+
+    /// Whether retrying preview on this same link can plausibly succeed.
+    pub fn allows_retry(&self) -> bool {
+        !self.is_link_or_session_terminal()
+    }
+
+    fn is_link_or_session_terminal(&self) -> bool {
+        match self {
+            Self::RevisionChanged | Self::SessionUnavailable => true,
+            Self::Host(failure) => matches!(
+                failure.engine_code.as_deref(),
+                Some("share_stopped" | "relay_access_denied")
+            ),
+            Self::Unsupported | Self::TooLarge | Self::Corrupt => false,
+        }
     }
 }
 

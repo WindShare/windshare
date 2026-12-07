@@ -21,9 +21,12 @@ const AUTO_PHOTO_READ_TIMEOUT: Duration = Duration::from_secs(6);
 const MANUAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_LINES: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 64;
 const MAX_IMAGE_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TEXT_BODY_BYTES: usize = 256 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const PREVIEW_PAYLOAD_SIZE_HEADER: &str = "x-windshare-preview-payload-size";
+const PREVIEW_ERROR_TRAILER_HEADER: &str = "x-windshare-preview-error";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceivePreviewMode {
@@ -289,45 +292,82 @@ fn read_http_head(
     reader: &mut BufReader<TcpStream>,
     cancel: &PreviewCancelToken,
 ) -> Result<(u16, HashMap<String, String>), ReceivePreviewError> {
-    let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .map_err(|err| io_or_cancelled(cancel, &err))?;
-    if n == 0 {
-        return Err(if cancel.is_cancelled() {
-            ReceivePreviewError::Cancelled
-        } else {
-            failed_message("preview connection closed before response")
-        });
-    }
+    let status_line = read_bounded_line(
+        reader,
+        MAX_HEADER_BYTES,
+        cancel,
+        "preview connection closed before response",
+        "preview response headers too large",
+    )?;
     let status = parse_status_code(&status_line)?;
+    let headers = read_header_lines(reader, status_line.len(), cancel)?;
+    Ok((status, headers))
+}
+
+fn read_header_lines(
+    reader: &mut BufReader<TcpStream>,
+    initial_bytes: usize,
+    cancel: &PreviewCancelToken,
+) -> Result<HashMap<String, String>, ReceivePreviewError> {
     let mut headers = HashMap::new();
-    let mut total_bytes = n;
+    let mut total_bytes = initial_bytes;
     for _ in 0..MAX_HEADER_LINES {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|err| io_or_cancelled(cancel, &err))?;
-        if read == 0 {
-            return Err(if cancel.is_cancelled() {
-                ReceivePreviewError::Cancelled
-            } else {
-                failed_message("preview response headers truncated")
-            });
-        }
-        total_bytes += read;
-        if total_bytes > MAX_HEADER_BYTES {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(total_bytes);
+        if remaining == 0 {
             return Err(failed_message("preview response headers too large"));
         }
+        let line = read_bounded_line(
+            reader,
+            remaining,
+            cancel,
+            "preview response headers truncated",
+            "preview response headers too large",
+        )?;
+        total_bytes += line.len();
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
-            return Ok((status, headers));
+            return Ok(headers);
         }
         if let Some((name, value)) = trimmed.split_once(':') {
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
         }
     }
     Err(failed_message("preview response exceeded header limit"))
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    cancel: &PreviewCancelToken,
+    eof_message: &str,
+    too_large_message: &str,
+) -> Result<String, ReceivePreviewError> {
+    let mut raw = Vec::new();
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(io_or_cancelled(cancel, &err)),
+        };
+        if buf.is_empty() {
+            return Err(if cancel.is_cancelled() {
+                ReceivePreviewError::Cancelled
+            } else {
+                failed_message(eof_message)
+            });
+        }
+        let newline = buf.iter().position(|&byte| byte == b'\n');
+        let take = newline.map_or(buf.len(), |idx| idx + 1);
+        if raw.len().saturating_add(take) > max_bytes {
+            return Err(failed_message(too_large_message));
+        }
+        raw.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    String::from_utf8(raw).map_err(|_| failed_message("invalid preview HTTP framing"))
 }
 
 fn parse_status_code(line: &str) -> Result<u16, ReceivePreviewError> {
@@ -341,11 +381,22 @@ fn parse_status_code(line: &str) -> Result<u16, ReceivePreviewError> {
         .map_err(|_| failed_message("invalid preview HTTP status code"))
 }
 
+fn has_chunked_encoding(headers: &HashMap<String, String>) -> bool {
+    headers.get("transfer-encoding").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+    })
+}
+
 fn read_success_response(
     reader: &mut BufReader<TcpStream>,
     headers: &HashMap<String, String>,
     cancel: &PreviewCancelToken,
 ) -> Result<ReceivePreviewData, ReceivePreviewError> {
+    if !has_chunked_encoding(headers) {
+        return Err(failed_message("preview response missing chunked encoding"));
+    }
     let kind = headers
         .get("x-windshare-preview-kind")
         .map_or("", String::as_str);
@@ -353,14 +404,14 @@ fn read_success_response(
         .get("x-windshare-preview-file-size")
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| failed_message("missing preview file size header"))?;
-    let content_length = headers
-        .get("content-length")
+    let payload_size = headers
+        .get(PREVIEW_PAYLOAD_SIZE_HEADER)
         .and_then(|value| value.parse::<usize>().ok())
-        .ok_or_else(|| failed_message("missing preview content-length header"))?;
+        .ok_or_else(|| failed_message("missing preview payload size header"))?;
 
     match kind {
         "image" => {
-            if content_length > MAX_IMAGE_BODY_BYTES {
+            if payload_size > MAX_IMAGE_BODY_BYTES {
                 return Err(ReceivePreviewError::TooLarge);
             }
             let format = headers
@@ -377,7 +428,7 @@ fn read_success_response(
                 .and_then(|value| value.parse::<u32>().ok())
                 .filter(|&value| value > 0)
                 .ok_or(ReceivePreviewError::Corrupt)?;
-            let bytes = read_exact_body(reader, content_length, cancel)?;
+            let bytes = read_chunked_body(reader, payload_size, cancel)?;
             Ok(ReceivePreviewData::Image {
                 format,
                 file_size,
@@ -387,13 +438,13 @@ fn read_success_response(
             })
         }
         "text" => {
-            if content_length > MAX_TEXT_BODY_BYTES {
+            if payload_size > MAX_TEXT_BODY_BYTES {
                 return Err(ReceivePreviewError::TooLarge);
             }
             let truncated = headers
                 .get("x-windshare-preview-truncated")
                 .is_some_and(|value| value == "true");
-            let bytes = read_exact_body(reader, content_length, cancel)?;
+            let bytes = read_chunked_body(reader, payload_size, cancel)?;
             let text = String::from_utf8(bytes).map_err(|_| ReceivePreviewError::Unsupported)?;
             Ok(ReceivePreviewData::Text {
                 file_size,
@@ -405,19 +456,100 @@ fn read_success_response(
     }
 }
 
-fn read_exact_body(
+fn read_chunked_body(
     reader: &mut BufReader<TcpStream>,
     expected: usize,
     cancel: &PreviewCancelToken,
 ) -> Result<Vec<u8>, ReceivePreviewError> {
-    let mut body = vec![0_u8; expected];
-    reader
-        .read_exact(&mut body)
-        .map_err(|err| io_or_cancelled(cancel, &err))?;
+    let mut body = Vec::with_capacity(expected);
+    loop {
+        let chunk_size = read_chunk_size(reader, cancel)?;
+        if chunk_size == 0 {
+            break;
+        }
+        if chunk_size > expected.saturating_sub(body.len()) {
+            return Err(failed_message(
+                "preview response exceeded declared payload size",
+            ));
+        }
+        let start = body.len();
+        body.resize(start + chunk_size, 0);
+        reader
+            .read_exact(&mut body[start..])
+            .map_err(|err| io_or_cancelled(cancel, &err))?;
+        let mut crlf = [0_u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|err| io_or_cancelled(cancel, &err))?;
+        if crlf != *b"\r\n" {
+            return Err(failed_message("invalid preview chunk framing"));
+        }
+    }
+    let trailers = read_header_lines(reader, 0, cancel)?;
     if cancel.is_cancelled() {
         return Err(ReceivePreviewError::Cancelled);
     }
+    if let Some(encoded) = trailers.get(PREVIEW_ERROR_TRAILER_HEADER) {
+        return Err(decode_trailer_error(encoded));
+    }
+    if body.len() != expected {
+        return Err(failed_message("preview response body truncated"));
+    }
     Ok(body)
+}
+
+fn read_chunk_size(
+    reader: &mut BufReader<TcpStream>,
+    cancel: &PreviewCancelToken,
+) -> Result<usize, ReceivePreviewError> {
+    let line = read_bounded_line(
+        reader,
+        MAX_CHUNK_LINE_BYTES,
+        cancel,
+        "preview chunked body truncated",
+        "preview chunk size line too large",
+    )?;
+    let stripped = line
+        .strip_suffix("\r\n")
+        .ok_or_else(|| failed_message("invalid preview chunk framing"))?;
+    let hex_len = stripped.split(';').next().unwrap_or("").trim();
+    if hex_len.is_empty() {
+        return Err(failed_message("invalid preview chunk size"));
+    }
+    usize::from_str_radix(hex_len, 16).map_err(|_| failed_message("invalid preview chunk size"))
+}
+
+fn decode_trailer_error(encoded: &str) -> ReceivePreviewError {
+    decode_hex(encoded)
+        .and_then(|bytes| serde_json::from_slice::<Failure>(&bytes).ok())
+        .map_or_else(
+            || failed_message("invalid preview trailer error"),
+            classify_failure_error,
+        )
+}
+
+fn decode_hex(encoded: &str) -> Option<Vec<u8>> {
+    if encoded.is_empty() || encoded.len() > MAX_ERROR_BODY_BYTES * 2 {
+        return None;
+    }
+    let (pairs, remainder) = encoded.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        out.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
+    }
+    Some(out)
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn read_error_response(

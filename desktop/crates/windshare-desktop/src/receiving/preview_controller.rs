@@ -1,3 +1,4 @@
+pub use super::preview_model::PreviewFailureReason;
 use super::preview_model::{
     AUTO_PREVIEW_TIMEOUT_MS, DownloadPreviewAction, OverlayDismissAction, PreviewLoadState,
     PreviewOrigin, adjacent_preview_entry, can_expand_inline_preview, download_preview_action,
@@ -9,7 +10,6 @@ use crate::{
     desktop::Desktop,
     flow_state::{CopyFeedback, CopyTarget},
     live::Runtime,
-    localization::{Language, Text},
     model::Overlay,
 };
 use gpui::{
@@ -17,7 +17,7 @@ use gpui::{
 };
 use std::{sync::Arc, time::Duration};
 use windshare_host::{
-    Failure, PreviewCancelToken, ReceiveEntry, ReceivePreviewData, ReceivePreviewError,
+    PreviewCancelToken, ReceiveEntry, ReceivePreviewData, ReceivePreviewError,
     ReceivePreviewImageFormat, ReceivePreviewMode, ReceivePreviewRequest,
 };
 
@@ -30,75 +30,6 @@ pub struct CancelOnDrop(PreviewCancelToken);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum PreviewFailureReason {
-    Unsupported,
-    TooLarge,
-    RevisionChanged,
-    Corrupt,
-    SessionUnavailable,
-    Host(Failure),
-}
-
-impl PreviewFailureReason {
-    pub fn message(&self, locale: Language) -> String {
-        match self {
-            Self::Unsupported => locale.text(Text::PreviewUnsupportedError).to_owned(),
-            Self::TooLarge => locale.text(Text::PreviewTooLargeError).to_owned(),
-            Self::RevisionChanged => locale.text(Text::PreviewRevisionChangedError).to_owned(),
-            Self::Corrupt => locale.text(Text::PreviewCorruptError).to_owned(),
-            Self::SessionUnavailable => {
-                locale.text(Text::PreviewSessionUnavailableError).to_owned()
-            }
-            Self::Host(failure) => locale.failure_message(failure),
-        }
-    }
-
-    pub const fn is_source_changed(&self) -> bool {
-        matches!(self, Self::RevisionChanged)
-    }
-
-    /// Whether an inline preview error card should offer "Hide preview" to return
-    /// to the single-file download stage.
-    ///
-    /// `RevisionChanged` proves the sole file on this link can no longer be read,
-    /// so hiding the card must not resurrect doomed download or preview actions.
-    pub const fn allows_inline_dismiss(&self) -> bool {
-        !self.is_source_changed()
-    }
-
-    /// Whether an opportunistic `AutoPhoto` failure should clear silently instead
-    /// of surfacing an error card.
-    ///
-    /// Format, decode, timeout, and transient errors stay silent so automatic preview
-    /// never interrupts direct downloads; confirmed `RevisionChanged` surfaces because
-    /// the link itself cannot deliver the file.
-    pub const fn suppresses_auto_preview_error(&self) -> bool {
-        !self.is_source_changed()
-    }
-
-    /// Whether downloading the original file on the current link remains viable.
-    pub fn allows_original_download(&self) -> bool {
-        !self.is_link_or_session_terminal()
-    }
-
-    /// Whether retrying preview on this same link can plausibly succeed.
-    pub fn allows_retry(&self) -> bool {
-        !self.is_link_or_session_terminal()
-    }
-
-    fn is_link_or_session_terminal(&self) -> bool {
-        match self {
-            Self::RevisionChanged | Self::SessionUnavailable => true,
-            Self::Host(failure) => matches!(
-                failure.engine_code.as_deref(),
-                Some("share_stopped" | "relay_access_denied")
-            ),
-            Self::Unsupported | Self::TooLarge | Self::Corrupt => false,
-        }
     }
 }
 
@@ -597,6 +528,19 @@ impl Desktop {
         true
     }
 
+    fn is_single_file_source_changed_for_session(&self, session_id: &str, cx: &App) -> bool {
+        let Runtime::Native(session_runtime) = &self.runtime else {
+            return false;
+        };
+        session_runtime
+            .model(cx)
+            .receive_session
+            .as_ref()
+            .is_some_and(|session| {
+                session.session_id == session_id && session.single_file_source_changed
+            })
+    }
+
     fn finish_receive_preview(
         &mut self,
         generation: u64,
@@ -605,16 +549,17 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let matches = self
+        let Some((origin, session_id)) = self
             .receive_ui
             .active_preview()
-            .is_some_and(|active| active.generation == generation);
-        if !matches {
+            .filter(|active| active.generation == generation)
+            .map(|active| (active.origin, active.session_id.clone()))
+        else {
             if let FetchOutcome::Ready(DecodedPreview::Image { image, .. }) = outcome {
                 cx.drop_image(image, Some(window));
             }
             return;
-        }
+        };
 
         match outcome {
             FetchOutcome::Ready(DecodedPreview::Image {
@@ -667,16 +612,37 @@ impl Desktop {
             }
             FetchOutcome::Failed(reason) => {
                 let source_changed = reason.is_source_changed();
-                tracing::warn!(
-                    event = "desktop.receive_preview_failed",
-                    generation,
-                    automatic,
-                    source_changed,
-                    ?reason,
-                );
-                if let Some(active) = self.receive_ui.active_preview_mut() {
-                    active.content = PreviewContent::Failed { reason };
-                    active.task = None;
+                let session_source_changed =
+                    self.is_single_file_source_changed_for_session(&session_id, cx);
+                // Reconcile the WS-before-HTTP race with the same drift policy used on snapshot
+                // arrival so a stale non-drift error card never coexists with the needs-new-link banner.
+                if session_source_changed
+                    && should_clear_inline_preview_on_source_drift(
+                        origin,
+                        PreviewLoadState::Failed { source_changed },
+                        false,
+                    )
+                {
+                    tracing::info!(
+                        event = "desktop.receive_preview_cleared_on_settled_source_drift",
+                        session = std::process::id(),
+                        generation,
+                        automatic,
+                        ?reason,
+                    );
+                    self.clear_receive_preview(window, cx);
+                } else {
+                    tracing::warn!(
+                        event = "desktop.receive_preview_failed",
+                        generation,
+                        automatic,
+                        source_changed,
+                        ?reason,
+                    );
+                    if let Some(active) = self.receive_ui.active_preview_mut() {
+                        active.content = PreviewContent::Failed { reason };
+                        active.task = None;
+                    }
                 }
             }
         }
