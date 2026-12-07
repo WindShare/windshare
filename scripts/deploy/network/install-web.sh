@@ -237,10 +237,15 @@ exec 3<&-
 [[ -f $candidate/web/index.html ]] || exit 1
 chmod -R a+rX "$candidate"
 destination="$root/releases/$revision-$expected"
-if [[ ! -d $destination ]]; then mv -- "$candidate" "$destination"; fi
-touch -- "$destination"
+if [[ -L $destination || ( -e $destination && ! -d $destination ) ]]; then
+    echo "windshare-install-web: release path must be a non-symlink directory: $destination" >&2
+    exit 1
+fi
 
-# Serialize the release switch with the timer, which may still be reading the old current.
+# Validate and reconcile the mirror against $candidate before promoting into releases/
+# so lock contention or mirror rejection cannot leave an unactivated release directory
+# with the newest mtime to displace healthy rollback targets during pruning.
+# Hold FD 8 across promotion and the current switch to serialize with the directory timer.
 if [[ -L "$root/directory" ]]; then
     echo 'Directory mirror path must not be a symlink' >&2
     exit 1
@@ -253,9 +258,11 @@ if [[ -d "$root/directory" ]]; then
     fi
     # Drop root privileges and close both host lock FDs before touching service-owned mirror state.
     runuser -u "$account" -- /opt/windshare-network/network-sign mirror --local-only \
-        --bundle "$destination/web/.well-known/windshare-network" \
+        --bundle "$candidate/web/.well-known/windshare-network" \
         --out "$root/directory/windshare-network.json" 8<&- 9>&-
 fi
+if [[ ! -d $destination ]]; then mv -T -- "$candidate" "$destination"; fi
+touch -- "$destination"
 link="$root/.current.$$"
 ln -s -- "$destination" "$link"
 mv -Tf -- "$link" "$root/current"
