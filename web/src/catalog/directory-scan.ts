@@ -52,25 +52,6 @@ const STOP_SCAN_REASON = new DOMException('Catalog directory scan stopped', 'Abo
 const NEVER_ABORTED_SIGNAL = new AbortController().signal
 
 /**
- * Streams authenticated directory pages in strictly ascending `pageIndex` order
- * (`0 .. pageCount - 1`) over the unified `CatalogPageFetcher`. Non-polluting
- * by default unless `options.retainBrowseCacheMaxPages` explicitly opts small
- * directories into bounded browse-cache retention.
- */
-export async function streamDirectoryPages(
-  fetcher: CatalogPageFetcher,
-  directoryId: Uint8Array<ArrayBuffer>,
-  directoryIdText: string,
-  onPage: CatalogScanPageVisitor,
-  options: CatalogScanOptions = {},
-): Promise<void> {
-  await runDirectoryScan(fetcher, directoryId, directoryIdText, (page) => onPage(page), {
-    ...options,
-    unordered: false,
-  })
-}
-
-/**
  * Streams authenticated directory pages without ordering guarantees, delivering
  * already-verified cached pages (including sparse pages retained in the browse
  * LRU) first in 0 RTT before fetching any remaining uncached pages. Non-polluting
@@ -222,24 +203,13 @@ async function fetchAndDeliverScanFirstPage(
       },
     },
   )
-  let stopped: boolean
-  try {
-    scan.signal.throwIfAborted()
-    if (first.object.kind === 'failure') {
-      if (isScanFresh(fetcher, scan)) {
-        fetcher.state.recordDirectoryFailure(scan.directoryIdText, first.object.failure)
-      }
-      throw new DirectoryFailureError(first.object.failure)
-    }
-    const firstPage = first.object.page
-    scan.firstPage = firstPage
-    stopped = deliverScanPage(fetcher, scan, firstPage)
-    if (isScanFresh(fetcher, scan)) {
-      fetcher.state.clearSupersededFailure(scan.directoryIdText)
-    }
-  } finally {
-    first.finish()
+  scan.signal.throwIfAborted()
+  if (first.kind === 'failure') {
+    throw new DirectoryFailureError(first.failure)
   }
+  const firstPage = first.page
+  scan.firstPage = firstPage
+  const stopped = deliverScanPage(fetcher, scan, firstPage)
   if (stopped) return true
   scan.nextPageIndex = 1
   return deliverScanIfCommitted(fetcher, scan) || replayCachedScanTail(fetcher, scan)

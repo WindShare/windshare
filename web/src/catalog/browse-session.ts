@@ -285,12 +285,10 @@ export class CatalogBrowseCoordinator {
     options: AdvanceStepOptions,
   ): Promise<AdvanceStepResult> {
     let opened: CatalogObject
-    let finish: () => void
     if (options.speculative) {
       const result = await this.#fetcher.fetchSpeculativePage(directoryIdText, request, options.signal)
       if (result.kind === 'skipped') return { outcome: 'skip', cursor: validator }
       opened = result.object
-      finish = result.finish
     } else {
       const result = await this.#fetcher.fetchInteractivePage(directoryIdText, request, {
         signal: options.signal,
@@ -302,17 +300,12 @@ export class CatalogBrowseCoordinator {
         return this.#acceptStepPage(directoryIdText, result.page, validator, startEpoch)
       }
       opened = result.object
-      finish = result.finish
     }
-    try {
-      options.signal?.throwIfAborted()
-      if (opened.kind === 'failure') {
-        return this.#handleStepFailure(directoryIdText, opened.failure, startEpoch, options.signal)
-      }
-      return await this.#acceptStepPage(directoryIdText, opened.page, validator, startEpoch, finish)
-    } finally {
-      finish()
+    options.signal?.throwIfAborted()
+    if (opened.kind === 'failure') {
+      return this.#handleStepFailure(directoryIdText, opened.failure, options.signal)
     }
+    return this.#acceptStepPage(directoryIdText, opened.page, validator, startEpoch)
   }
 
   async #acceptStepPage(
@@ -320,7 +313,6 @@ export class CatalogBrowseCoordinator {
     page: CatalogPage,
     validator: DirectoryPageChainValidator,
     startEpoch: number,
-    releaseBeforeFailProtocol?: () => void,
   ): Promise<AdvanceStepResult> {
     // Always validate authenticated responses and single-generation consistency
     // before checking epoch invalidation so protocol violations still failProtocol.
@@ -328,7 +320,6 @@ export class CatalogBrowseCoordinator {
       this.#fetcher.state.acceptValidatedPage(validator, page)
     } catch (error) {
       if (error instanceof CatalogProtocolViolation) {
-        releaseBeforeFailProtocol?.()
         this.#fetcher.state.invalidateDirectory(directoryIdText)
         return await this.#fetcher.failProtocol(error.reason)
       }
@@ -344,14 +335,13 @@ export class CatalogBrowseCoordinator {
   #handleStepFailure(
     directoryIdText: string,
     failure: Extract<CatalogObject, { kind: 'failure' }>['failure'],
-    startEpoch: number,
     signal: AbortSignal | undefined,
   ): AdvanceStepResult {
-    if (!this.#isInvalidated(directoryIdText, startEpoch)) {
-      this.#fetcher.state.recordDirectoryFailure(directoryIdText, failure)
-      throw new DirectoryFailureError(failure)
-    }
-    if (!this.#fetcher.state.closed && !signal?.aborted) {
+    if (
+      !this.#fetcher.state.closed &&
+      !signal?.aborted &&
+      this.#fetcher.state.store.loadDirectory(directoryIdText) !== undefined
+    ) {
       return { outcome: 'invalidated', cursor: undefined }
     }
     throw new DirectoryFailureError(failure)

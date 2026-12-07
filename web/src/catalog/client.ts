@@ -4,7 +4,6 @@ import {
   type CatalogBrowseSession,
 } from './browse-session'
 import {
-  streamDirectoryPages,
   streamDirectoryPagesUnordered,
   type CatalogScanOptions,
   type CatalogScanPageVisitor,
@@ -66,11 +65,9 @@ export interface CatalogClientOptions {
   readonly now?: () => number
   /**
    * Bounds concurrent wire `fetchPage` RPCs across `loadDirectory`,
-   * `createBrowseSession`, `scanDirectory`, `scanDirectoryUnordered`, and
-   * `findEntry` (with interactive browse prioritized fairly per page and
-   * speculative lookahead capped at `limit - 1` when `limit > 2`), and caps
-   * concurrent `loadDirectory` staging transactions without letting multi-page
-   * loads block interactive browsing.
+   * `createBrowseSession`, `scanDirectoryUnordered`, and `findEntry` (with
+   * interactive browse prioritized fairly per page and speculative lookahead
+   * capped at `limit - 1` when `limit > 2`).
    */
   readonly maximumConcurrentLoads?: number
   readonly browseCacheLimits?: CatalogBrowseCacheLimits
@@ -93,11 +90,10 @@ interface DirectoryLoadCall {
  *   all cached uncommitted pages (including non-contiguous pages) and in-flight RPCs.
  * - `createBrowseSession`: isolated interactive forward-cursor browsing backed
  *   by the bounded 16 MiB browse LRU and session-scoped next-page prefetch.
- * - `scanDirectory` / `scanDirectoryUnordered` / `findEntry`: pipelined
- *   streaming reads (non-polluting by default, with optional bounded
- *   browse-cache retention for small directories) — strictly ascending for
- *   ordered consumers and sorted single-entry lookup, or unordered
- *   cached-first for order-independent selection shape probing.
+ * - `scanDirectoryUnordered` / `findEntry`: pipelined streaming reads
+ *   (non-polluting by default, with optional bounded browse-cache retention for
+ *   small directories) — unordered cached-first for selection shape probing or
+ *   sorted single-entry lookup.
  */
 export class CatalogClient {
   readonly #fetcher: CatalogPageFetcher
@@ -154,24 +150,6 @@ export class CatalogClient {
    */
   createBrowseSession(): CatalogBrowseSession {
     return this.#browse.createSession()
-  }
-
-  /**
-   * Streams authenticated pages for a directory in strictly ascending
-   * `pageIndex` order (`0 .. pageCount - 1`) using bounded pipelining and
-   * shared in-flight deduplication. Non-polluting by default unless
-   * `options.retainBrowseCacheMaxPages` opts small directories into bounded
-   * browse-cache retention.
-   */
-  async scanDirectory(
-    directoryId: Uint8Array,
-    onPage: CatalogScanPageVisitor,
-    options: CatalogScanOptions = {},
-  ): Promise<void> {
-    this.#fetcher.state.requireOpen()
-    options.signal?.throwIfAborted()
-    const directoryIdText = identityText(directoryId, 'directory ID')
-    await streamDirectoryPages(this.#fetcher, directoryId.slice(), directoryIdText, onPage, options)
   }
 
   /**
@@ -314,49 +292,34 @@ export class CatalogClient {
     call: DirectoryLoadCall,
     signal: AbortSignal,
   ): Promise<CommittedDirectory> {
-    let releaseGate: (() => void) | undefined
-    const tryReserveGate = (): boolean => {
-      releaseGate ??= this.#fetcher.tryAcquireDirectoryLoadGate()
-      return releaseGate !== undefined
-    }
-    const ensureGate = async (): Promise<void> => {
-      releaseGate ??= this.#fetcher.tryAcquireDirectoryLoadGate()
-        ?? await this.#fetcher.acquireDirectoryLoadGate(signal)
-    }
     let staging: CatalogDirectoryStaging | undefined
     const ensureStaging = (): CatalogDirectoryStaging => {
       staging ??= this.#fetcher.state.store.begin(directoryIdText)
       return staging
     }
+    this.#fetcher.state.requireOpen()
+    signal.throwIfAborted()
+    const committed = this.#fetcher.state.store.loadDirectory(directoryIdText)
+    if (committed !== undefined) return committed
     try {
-      this.#fetcher.state.requireOpen()
-      signal.throwIfAborted()
-      const committed = this.#fetcher.state.store.loadDirectory(directoryIdText)
-      if (committed !== undefined) return committed
       try {
-        try {
-          return await this.#stageAndCommitDirectory(
-            directoryId,
-            directoryIdText,
-            call,
-            tryReserveGate,
-            ensureGate,
-            ensureStaging,
-            signal,
-          )
-        } catch (error) {
-          if (error instanceof CatalogProtocolViolation) {
-            this.#fetcher.state.invalidateDirectory(directoryIdText)
-            return await this.#fetcher.failProtocol(error.reason)
-          }
-          throw error
-        }
+        return await this.#stageAndCommitDirectory(
+          directoryId,
+          directoryIdText,
+          call,
+          ensureStaging,
+          signal,
+        )
       } catch (error) {
-        this.#cleanupFailedLoad(staging)
+        if (error instanceof CatalogProtocolViolation) {
+          this.#fetcher.state.invalidateDirectory(directoryIdText)
+          return await this.#fetcher.failProtocol(error.reason)
+        }
         throw error
       }
-    } finally {
-      releaseGate?.()
+    } catch (error) {
+      this.#cleanupFailedLoad(staging)
+      throw error
     }
   }
 
@@ -364,8 +327,6 @@ export class CatalogClient {
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
     call: DirectoryLoadCall,
-    tryReserveGate: () => boolean,
-    ensureGate: () => Promise<void>,
     ensureStaging: () => CatalogDirectoryStaging,
     signal: AbortSignal,
   ): Promise<CommittedDirectory> {
@@ -408,46 +369,18 @@ export class CatalogClient {
         signal,
         beforeDispatch: () => {
           this.#fetcher.state.checkCachedFailure(directoryIdText, call.explicitRetryWaiters > 0)
-          if (tryReserveGate()) {
-            ensureStaging()
-          }
+          ensureStaging()
         },
       },
     )
-    let firstPage: CatalogPage
-    let deferredFirstPage = false
-    try {
-      signal.throwIfAborted()
-      if (first.object.kind === 'failure') {
-        this.#fetcher.state.recordDirectoryFailure(directoryIdText, first.object.failure)
-        throw new DirectoryFailureError(first.object.failure)
-      }
-      firstPage = first.object.page
-      if (firstPage.pageCount === 1 || tryReserveGate()) {
-        acceptPage(firstPage)
-        // Clear any superseded retryable failure only after an authenticated page 0
-        // passes validation and staging, matching browsePage's post-validation semantics.
-        this.#fetcher.state.clearSupersededFailure(directoryIdText)
-        if (firstPage.pageCount === 1) {
-          return commitIfComplete(1)
-        }
-      } else {
-        deferredFirstPage = true
-      }
-    } finally {
-      first.finish()
+    signal.throwIfAborted()
+    if (first.kind === 'failure') {
+      throw new DirectoryFailureError(first.failure)
     }
-
-    if (deferredFirstPage) {
-      // Wait for a staging gate slot only after releasing page 0's wire slot so
-      // in-progress directory loads can finish without deadlock.
-      await ensureGate()
-      this.#fetcher.state.requireOpen()
-      signal.throwIfAborted()
-      const committedWhileWaiting = this.#fetcher.state.store.loadDirectory(directoryIdText)
-      if (committedWhileWaiting !== undefined) return committedWhileWaiting
-      acceptPage(firstPage)
-      this.#fetcher.state.clearSupersededFailure(directoryIdText)
+    const firstPage = first.page
+    acceptPage(firstPage)
+    if (firstPage.pageCount === 1) {
+      return commitIfComplete(1)
     }
 
     const expectedPageCount = firstPage.pageCount
@@ -458,7 +391,6 @@ export class CatalogClient {
       acceptPage(cached)
       nextPageIndex += 1
     }
-    let committed: CommittedDirectory | undefined
     if (nextPageIndex < expectedPageCount) {
       const generation = firstPage.generation.slice()
       await runBoundedPagePipeline({
@@ -476,7 +408,7 @@ export class CatalogClient {
             mode,
             workerSignal,
           ),
-        consumePage: (pageIndex, opened) => {
+        consumePage: (_pageIndex, opened) => {
           signal.throwIfAborted()
           if (opened.kind !== 'page') {
             throw new CatalogProtocolViolation(
@@ -484,15 +416,10 @@ export class CatalogClient {
             )
           }
           acceptPage(opened.page)
-          // Commit synchronously before the final page releases its wire slot
-          // so any queued waiter waking up sees the committed directory immediately.
-          if (pageIndex === expectedPageCount - 1) {
-            committed = commitIfComplete(expectedPageCount)
-          }
         },
       })
     }
-    return committed ?? commitIfComplete(expectedPageCount)
+    return commitIfComplete(expectedPageCount)
   }
 
   #cleanupFailedLoad(staging: CatalogDirectoryStaging | undefined): void {

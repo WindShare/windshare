@@ -298,8 +298,10 @@ describe('catalog primary admission queuing and fairness', () => {
   it('serves a queued browsePage from committed or failure state upon wakeup without issuing a redundant RPC', async () => {
     const fixture = createSignedCatalogFixture()
     const dirCommit = signedCatalogIdentity(0x60)
+    const dirHold = signedCatalogIdentity(0x62)
     const dirFail = signedCatalogIdentity(0x61)
     const commitPages = await buildPages(fixture, dirCommit, signedCatalogIdentity(0x80), 2, 0x10)
+    const holdPages = await buildPages(fixture, dirHold, signedCatalogIdentity(0x82), 1, 0x30)
     const failureObject = encodeRetryableFailure(
       fixture.descriptor.shareInstance,
       dirFail,
@@ -309,6 +311,8 @@ describe('catalog primary admission queuing and fairness', () => {
 
     const commitPage1Gate = deferred<void>()
     const commitPage1Started = deferred<void>()
+    const holdGate = deferred<void>()
+    const holdStarted = deferred<void>()
     const failPage0Gate = deferred<void>()
     const failPage0Started = deferred<void>()
     let commitFetches = 0
@@ -329,6 +333,11 @@ describe('catalog primary admission queuing and fairness', () => {
             }
             return commitPages[request.pageIndex]!.object
           }
+          if (request.directoryId[0] === dirHold[0]) {
+            holdStarted.resolve()
+            await holdGate.promise
+            return holdPages[0]!.object
+          }
           failFetches += 1
           failPage0Started.resolve()
           await failPage0Gate.promise
@@ -337,16 +346,21 @@ describe('catalog primary admission queuing and fairness', () => {
       },
     })
 
+    const holdSession = client.createBrowseSession()
     const session = client.createBrowseSession()
     try {
-      // Scenario 1: loadDirectory(dirCommit) occupies the sole primary slot while browsePage(dirCommit, 0) queues.
+      // Scenario 1: loadDirectory(dirCommit) commits while browsePage(dirCommit, 0) waits in queue;
+      // waking after commit serves from committed storage with 0 extra RPCs.
       const loadCommit = client.loadDirectory(dirCommit)
       await commitPage1Started.promise
 
+      const holdBrowse = holdSession.browsePage(dirHold, 0)
       const queuedBrowseCommit = session.browsePage(dirCommit, 0)
 
       commitPage1Gate.resolve()
-      await loadCommit
+      await Promise.all([loadCommit, holdStarted.promise])
+      holdGate.resolve()
+      await holdBrowse
       const page0 = await queuedBrowseCommit
       expect(page0.pageIndex).toBe(0)
       // Only page 0 + page 1 from loadDirectory were fetched; queued browsePage issued 0 extra RPCs.
@@ -364,6 +378,7 @@ describe('catalog primary admission queuing and fairness', () => {
       // Only loadDirectory's single page-0 RPC ran; queued browsePage observed the persisted failure.
       expect(failFetches).toBe(1)
     } finally {
+      holdSession.cancel()
       session.cancel()
       client.close()
       fixture.close()

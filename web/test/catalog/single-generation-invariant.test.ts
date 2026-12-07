@@ -185,7 +185,7 @@ describe('catalog single-generation invariant', () => {
     }
   })
 
-  it('invokes failProtocol when scanDirectory or inspectSelectionShape observes a conflicting generation', async () => {
+  it('invokes failProtocol when scanDirectoryUnordered or inspectSelectionShape observes a conflicting generation', async () => {
     const fixture = createSignedCatalogFixture()
     const rootId = fixture.descriptor.syntheticRoot
     const rootIdText = fixture.descriptor.syntheticRootId

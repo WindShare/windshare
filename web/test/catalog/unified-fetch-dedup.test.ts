@@ -114,7 +114,7 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
     }
   })
 
-  it('deduplicates in-flight BrowseSession prefetch across loadDirectory and scanDirectory and survives session cancel', async () => {
+  it('deduplicates in-flight BrowseSession prefetch across loadDirectory and scanDirectoryUnordered and survives session cancel', async () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x92)
     const pages = await buildPages(fixture, dirId, signedCatalogIdentity(0xa2), 3, 0x20)
@@ -153,7 +153,7 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
       const scannedIndices: number[] = []
       const loadTask = client.loadDirectory(dirId)
       await page2Started.promise
-      const scanTask = client.scanDirectory(dirId, (page) => {
+      const scanTask = client.scanDirectoryUnordered(dirId, (page) => {
         scannedIndices.push(page.pageIndex)
         return 'continue'
       })
@@ -169,7 +169,7 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
 
       expect(committed.pageCount).toBe(3)
       expect(scannedIndices).toEqual([0, 1, 2])
-      // Strictly one wire fetch per page across browse, prefetch, loadDirectory, and scanDirectory.
+      // Strictly one wire fetch per page across browse, prefetch, loadDirectory, and scanDirectoryUnordered.
       expect(fetched).toEqual([0, 1, 2])
     } finally {
       session.cancel()
@@ -370,7 +370,7 @@ describe('unified explicitRetry failure-cache gate semantics', () => {
       expect((await client.findEntry(cachedDir, 'item-001.bin', { explicitRetry: true }))?.page.pageIndex).toBe(1)
 
       const scanned: number[] = []
-      await client.scanDirectory(
+      await client.scanDirectoryUnordered(
         cachedDir,
         (page) => {
           scanned.push(page.pageIndex)
@@ -386,7 +386,7 @@ describe('unified explicitRetry failure-cache gate semantics', () => {
       expect(committed.pageCount).toBe(3)
       expect(fetchedCached).toEqual([0, 1, 2])
 
-      // 2. Active page-0 wire flight is shared across browsePage, scanDirectory, findEntry, and loadDirectory
+      // 2. Active page-0 wire flight is shared across browsePage, scanDirectoryUnordered, findEntry, and loadDirectory
       // even when every joining caller passes explicitRetry: true.
       const initialBrowse0 = sessionA.browsePage(inflightDir, 0)
       await page0Started.promise
@@ -394,7 +394,7 @@ describe('unified explicitRetry failure-cache gate semantics', () => {
       const retryBrowse0 = sessionB.browsePage(inflightDir, 0, { explicitRetry: true })
       const retryFind = client.findEntry(inflightDir, 'item-000.bin', { explicitRetry: true })
       const scannedInflight: number[] = []
-      const retryScan = client.scanDirectory(
+      const retryScan = client.scanDirectoryUnordered(
         inflightDir,
         (page) => {
           scannedInflight.push(page.pageIndex)

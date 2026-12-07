@@ -1,104 +1,11 @@
 export type WireSlotPriority = 'interactive' | 'primary'
 
-interface QueueWaiter {
+interface WireSlotWaiter {
+  readonly priority: WireSlotPriority
   readonly signal: AbortSignal
   readonly onAbort: () => void
   readonly resolve: (release: () => void) => void
   readonly reject: (reason: unknown) => void
-}
-
-interface WireSlotWaiter extends QueueWaiter {
-  readonly priority: WireSlotPriority
-}
-
-/**
- * Bounded FIFO gate limiting concurrent `loadDirectory` staging transactions
- * (`CatalogPageStore.begin`) so simultaneous full-directory loads cannot thrash
- * pinned transfer storage, while staying orthogonal to interactive `browsePage`
- * and streaming `scanDirectory` RPC admission.
- */
-export class DirectoryLoadGate {
-  readonly #limit: number
-  readonly #waiters: QueueWaiter[] = []
-  #active = 0
-  #closed = false
-  #closeReason: unknown
-
-  constructor(limit: number) {
-    this.#limit = limit
-  }
-
-  tryAcquire(): (() => void) | undefined {
-    if (this.#closed || this.#active >= this.#limit || this.#waiters.length > 0) {
-      return undefined
-    }
-    this.#active += 1
-    return this.#makeRelease()
-  }
-
-  acquire(signal: AbortSignal): Promise<() => void> {
-    if (this.#closed) {
-      return Promise.reject(this.#closeReason ?? new DOMException('Catalog client closed', 'AbortError'))
-    }
-    if (signal.aborted) {
-      return Promise.reject(signal.reason ?? new DOMException('Operation aborted', 'AbortError'))
-    }
-    const immediate = this.tryAcquire()
-    if (immediate !== undefined) {
-      return Promise.resolve(immediate)
-    }
-    return new Promise<() => void>((resolve, reject) => {
-      const waiter: QueueWaiter = {
-        signal,
-        onAbort: () => {
-          this.#removeWaiter(waiter)
-          reject(signal.reason ?? new DOMException('Operation aborted', 'AbortError'))
-        },
-        resolve,
-        reject,
-      }
-      signal.addEventListener('abort', waiter.onAbort, { once: true })
-      this.#waiters.push(waiter)
-    })
-  }
-
-  close(reason: unknown): void {
-    if (this.#closed) return
-    this.#closed = true
-    this.#closeReason = reason
-    const pending = [...this.#waiters]
-    this.#waiters.length = 0
-    for (const waiter of pending) {
-      waiter.signal.removeEventListener('abort', waiter.onAbort)
-      waiter.reject(reason)
-    }
-  }
-
-  #makeRelease(): () => void {
-    let released = false
-    return () => {
-      if (released) return
-      released = true
-      this.#active = Math.max(0, this.#active - 1)
-      this.#drain()
-    }
-  }
-
-  #drain(): void {
-    while (!this.#closed && this.#active < this.#limit && this.#waiters.length > 0) {
-      const next = this.#waiters.shift()!
-      next.signal.removeEventListener('abort', next.onAbort)
-      this.#active += 1
-      next.resolve(this.#makeRelease())
-    }
-  }
-
-  #removeWaiter(waiter: QueueWaiter): void {
-    const index = this.#waiters.indexOf(waiter)
-    if (index >= 0) {
-      this.#waiters.splice(index, 1)
-    }
-  }
 }
 
 /**
@@ -106,8 +13,8 @@ export class DirectoryLoadGate {
  * active wire flight in one `CatalogClient`.
  *
  * Every active wire RPC holds exactly one slot (`0 <= active <= limit`),
- * eliminating caller/flight double-counting and ensuring multi-page
- * `loadDirectory` / `scanDirectory` pipelines never block interactive
+ * matching the sender's per-session catalog concurrency budget and ensuring
+ * multi-page `loadDirectory` / streaming scans never block interactive
  * `browsePage` across whole directories:
  * - `interactive` (`browsePage`): wakes ahead of queued `primary` RPCs while a
  *   bounded consecutive-grant counter guarantees queued loads never starve.
@@ -256,13 +163,8 @@ export class WirePageSlotPool {
 
 export type PipelineFetchMode = 'head' | 'speculative'
 
-export interface PipelinePageSettlement<T> {
-  readonly value: T
-  readonly finish: () => void
-}
-
 type WorkerOutcome<T> =
-  | { readonly ok: true; readonly value: T; readonly finish: () => void }
+  | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: unknown }
 
 export interface BoundedPagePipelineOptions<T> {
@@ -276,16 +178,12 @@ export interface BoundedPagePipelineOptions<T> {
    * zero in-flight workers), returns a Promise honoring `signal`; in
    * `'speculative'` mode, returns `undefined` when speculative capacity is busy
    * (while cache hits and active flight joins still proceed immediately).
-   * Each settled page carries a one-shot `finish()` releasing its flight waiter:
-   * out-of-order buffered pages call `finish()` immediately so wire slots never
-   * stall behind an earlier page, while in-order head pages call `finish()`
-   * right after synchronous `consumePage` so queued waiters observe updated state.
    */
   readonly startPage: (
     pageIndex: number,
     mode: PipelineFetchMode,
     signal: AbortSignal,
-  ) => Promise<PipelinePageSettlement<T>> | undefined
+  ) => Promise<T> | undefined
   readonly consumePage: (pageIndex: number, value: T) => void
 }
 
@@ -339,14 +237,10 @@ export async function runBoundedPagePipeline<T>(
       try {
         consumePage(pageIndex, outcome.value)
       } catch (error) {
-        // Abort the pipeline before releasing the wire slot so synchronous
-        // slot-wake callbacks cannot dispatch doomed speculative pages.
         if (!pipelineAbort.signal.aborted) {
           pipelineAbort.abort(new DOMException('Catalog page pipeline aborted', 'AbortError'))
         }
         throw error
-      } finally {
-        outcome.finish()
       }
     }
   }
@@ -364,18 +258,11 @@ export async function runBoundedPagePipeline<T>(
       nextDispatch += 1
       dirInFlight += 1
       const worker = pending.then(
-        (settled) => {
+        (value) => {
           dirInFlight -= 1
           inFlight.delete(pageIndex)
-          if (pipelineAbort.signal.aborted) {
-            settled.finish()
-          } else {
-            // Release out-of-order speculative pages immediately so buffered
-            // lookahead never holds a wire slot while waiting on an earlier page.
-            if (pageIndex !== nextDeliver) {
-              settled.finish()
-            }
-            ready.set(pageIndex, { ok: true, value: settled.value, finish: settled.finish })
+          if (!pipelineAbort.signal.aborted) {
+            ready.set(pageIndex, { ok: true, value })
           }
           wake()
           pump(false)
@@ -431,9 +318,6 @@ export async function runBoundedPagePipeline<T>(
     signal.removeEventListener('abort', onParentAbort)
     if (!pipelineAbort.signal.aborted) {
       pipelineAbort.abort(new DOMException('Catalog page pipeline finished', 'AbortError'))
-    }
-    for (const outcome of ready.values()) {
-      if (outcome.ok) outcome.finish()
     }
     ready.clear()
     if (inFlight.size > 0) {

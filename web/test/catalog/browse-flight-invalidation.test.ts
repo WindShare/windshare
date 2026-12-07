@@ -256,17 +256,21 @@ describe('queued and protocol-checked browse flight invalidation', () => {
     const fixture = createSignedCatalogFixture()
     const dirId = signedCatalogIdentity(0x84)
     const holdDir = signedCatalogIdentity(0x85)
-    const fairDir = signedCatalogIdentity(0x86)
+    const fairDir1 = signedCatalogIdentity(0x86)
+    const fairDir2 = signedCatalogIdentity(0x8f)
     const gen1 = signedCatalogIdentity(0x96)
     const gen1Text = encodeBase64Url(gen1)
-    const pages = await buildPages(fixture, dirId, gen1, 3, { entrySeedBase: 0x10 })
+    const pages = await buildPages(fixture, dirId, gen1, 2, { entrySeedBase: 0x10 })
     const holdPages = await buildPages(fixture, holdDir, signedCatalogIdentity(0x98), 1, { entrySeedBase: 0x70 })
-    const fairPages = await buildPages(fixture, fairDir, signedCatalogIdentity(0x99), 1, { entrySeedBase: 0x80 })
+    const fairPages1 = await buildPages(fixture, fairDir1, signedCatalogIdentity(0x99), 1, { entrySeedBase: 0x80 })
+    const fairPages2 = await buildPages(fixture, fairDir2, signedCatalogIdentity(0x9e), 1, { entrySeedBase: 0x90 })
 
     const holdStarted = deferred<void>()
     const releaseHold = deferred<void>()
-    const fairStarted = deferred<void>()
-    const releaseFair = deferred<void>()
+    const fair1Started = deferred<void>()
+    const releaseFair1 = deferred<void>()
+    const fair2Started = deferred<void>()
+    const releaseFair2 = deferred<void>()
     const dirRequests: number[] = []
 
     const client = new CatalogClient({
@@ -280,10 +284,15 @@ describe('queued and protocol-checked browse flight invalidation', () => {
             await releaseHold.promise
             return holdPages[0]!.object
           }
-          if (request.directoryId[0] === fairDir[0]) {
-            fairStarted.resolve()
-            await releaseFair.promise
-            return fairPages[0]!.object
+          if (request.directoryId[0] === fairDir1[0]) {
+            fair1Started.resolve()
+            await releaseFair1.promise
+            return fairPages1[0]!.object
+          }
+          if (request.directoryId[0] === fairDir2[0]) {
+            fair2Started.resolve()
+            await releaseFair2.promise
+            return fairPages2[0]!.object
           }
           dirRequests.push(request.pageIndex)
           return pages[request.pageIndex]!.object
@@ -291,38 +300,46 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       },
     })
 
-    const fairSession = client.createBrowseSession()
+    const fairSession1 = client.createBrowseSession()
+    const fairSession2 = client.createBrowseSession()
     const queuedSession = client.createBrowseSession()
     try {
       // Seed page 0 and parked cursor@1 via findEntry without prefetching page 1.
       expect((await client.findEntry(dirId, 'file-0000.bin'))?.page.pageIndex).toBe(0)
 
-      // Occupy the sole slot, then enqueue fairDir (interactive #0), dirId page 1
-      // (interactive #1), and loadDirectory(dirId) (load #0).
+      // Occupy the sole slot, then enqueue fairDir1 (interactive #0), fairDir2 (interactive #1),
+      // dirId page 1 (interactive #2), and loadDirectory(dirId) (primary #0).
       const holdLoad = client.loadDirectory(holdDir)
       await holdStarted.promise
 
-      const fairBrowse = fairSession.browsePage(fairDir, 0)
+      const fairBrowse1 = fairSession1.browsePage(fairDir1, 0)
+      const fairBrowse2 = fairSession2.browsePage(fairDir2, 0)
       const queuedPage1 = queuedSession.browsePage(dirId, 1)
       const queuedLoad = client.loadDirectory(dirId)
 
-      // Fairness grants fairDir (1st interactive) then loadDirectory ahead of queuedPage1.
+      // Fairness grants fairDir1 (1st interactive), then loadDirectory (fetches final page 1 and commits
+      // while fairDir2 holds the sole slot) ahead of queuedPage1.
       releaseHold.resolve()
       await holdLoad
-      await fairStarted.promise
-      releaseFair.resolve()
-      await fairBrowse
+      await fair1Started.promise
+      releaseFair1.resolve()
+      await fairBrowse1
 
       const committed = await queuedLoad
       expect(committed.generationText).toBe(gen1Text)
 
+      await fair2Started.promise
+      releaseFair2.resolve()
+      await fairBrowse2
+
       const page1 = await queuedPage1
       expect(page1.generationText).toBe(gen1Text)
       expect(page1.pageIndex).toBe(1)
-      // Queued page-1 flight woke up invalidated and never sent a duplicate page-1 RPC.
-      expect(dirRequests).toEqual([0, 1, 2])
+      // Queued page-1 flight woke up invalidated after commit and never sent a duplicate page-1 RPC.
+      expect(dirRequests).toEqual([0, 1])
     } finally {
-      fairSession.cancel()
+      fairSession1.cancel()
+      fairSession2.cancel()
       queuedSession.cancel()
       client.close()
       fixture.close()
@@ -576,12 +593,12 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       await fair3
       await expect(loadClearFailure).rejects.toThrow('transient page 1 hiccup')
 
-      // queuedPage1 wakes with empty store and stale epoch; it skips its invalidated
-      // continuation RPC and restarts cleanly from page 0 to page 1.
+      // queuedPage1 wakes with empty store and stale epoch once loadClearFailure clears the
+      // cached failure on page 0; it skips its invalidated continuation RPC and restarts cleanly from page 0 to page 1.
       const page1 = await queuedPage1
       expect(page1.generationText).toBe(gen1Text)
       expect(page1.pageIndex).toBe(1)
-      expect(dirRequests).toEqual(['ok#0', 'fail#0', 'transient-page1#0', 'transient-page1#1', 'ok#0', 'ok#1'])
+      expect(dirRequests).toEqual(['ok#0', 'fail#0', 'transient-page1#0', 'transient-page1#0', 'transient-page1#1', 'ok#1'])
     } finally {
       evictSession.cancel()
       fairSession1.cancel()

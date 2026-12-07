@@ -351,14 +351,14 @@ describe('non-polluting pipelined selection shape scanning', () => {
     }
   })
 
-  it('keeps the store open until an in-flight scanDirectory settles on close and handles protocol violations cleanly', async () => {
+  it('keeps the store open until an in-flight scanDirectoryUnordered settles on close and handles protocol violations cleanly', async () => {
     const fixture = createSignedCatalogFixture()
     const dirA = signedCatalogIdentity(0x51)
     const dirB = signedCatalogIdentity(0x52)
     const pagesA = await sealFileSeries(fixture, dirA, signedCatalogIdentity(0x61), 2, { prefix: 'a', seedBase: 0x600 })
     const pagesB = await sealFileSeries(fixture, dirB, signedCatalogIdentity(0x62), 1, { prefix: 'b', seedBase: 0x620 })
 
-    // Part 1: loadDirectory commit and concurrent scanDirectory share wire flights without polluting browse LRU.
+    // Part 1: loadDirectory commit and concurrent scanDirectoryUnordered share wire flights without polluting browse LRU.
     const scanPage0Started = deferred<void>()
     const releaseScanPage0 = deferred<void>()
     let page0CallsA = 0
@@ -384,7 +384,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
 
     const sessionA = clientA.createBrowseSession()
     try {
-      const scanA = clientA.scanDirectory(dirA, () => 'stop')
+      const scanA = clientA.scanDirectoryUnordered(dirA, () => 'stop')
       await scanPage0Started.promise
       const loadA = clientA.loadDirectory(dirA)
       await sessionA.browsePage(dirB, 0)
@@ -401,7 +401,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
       clientA.close()
     }
 
-    // Part 2: client.close() waits for an in-flight scanDirectory before closing store.
+    // Part 2: client.close() waits for an in-flight scanDirectoryUnordered before closing store.
     const closeScanStarted = deferred<void>()
     const releaseCloseScan = deferred<Uint8Array<ArrayBuffer>>()
     const baseStore = new MemoryCatalogPageStore()
@@ -425,7 +425,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
       },
     })
 
-    const scanPromise = clientB.scanDirectory(dirB, () => 'continue')
+    const scanPromise = clientB.scanDirectoryUnordered(dirB, () => 'continue')
     await closeScanStarted.promise
     clientB.close()
     expect(storeClosed).toBe(false)
@@ -435,7 +435,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
     await storeClosedGate.promise
     expect(storeClosed).toBe(true)
 
-    // Part 3: protocol violations during scanDirectory fail the protocol cleanly.
+    // Part 3: protocol violations during scanDirectoryUnordered fail the protocol cleanly.
     let failedProtocol = false
     const badPage = await fixture.sealPage({
       directoryId: dirB,
@@ -459,7 +459,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
       },
     })
     try {
-      await expect(clientC.scanDirectory(dirB, () => 'continue')).rejects.toBeInstanceOf(CatalogClientError)
+      await expect(clientC.scanDirectoryUnordered(dirB, () => 'continue')).rejects.toBeInstanceOf(CatalogClientError)
       expect(failedProtocol).toBe(true)
     } finally {
       clientC.close()
@@ -467,7 +467,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
     }
   })
 
-  it('keeps scanDirectory strictly ascending while scanDirectoryUnordered delivers sparse cached pages first in 0 RTT', async () => {
+  it('delivers sparse cached pages first in 0 RTT via scanDirectoryUnordered without duplicating pages', async () => {
     const fixture = createSignedCatalogFixture()
     const dirA = signedCatalogIdentity(0x81)
     const dirB = signedCatalogIdentity(0x82)
@@ -509,17 +509,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
       }
       expect(cachedPageIndicesViaSession(client, dirA, 4)).toEqual([2, 3])
 
-      // 1. Ordered scanDirectory remains strictly ascending [0, 1, 2, 3], fetching missing [0, 1] and reusing cached [2, 3].
-      fetchedA.length = 0
-      const ascendingSeen: number[] = []
-      await client.scanDirectory(dirA, page => {
-        ascendingSeen.push(page.pageIndex)
-        return 'continue'
-      })
-      expect(ascendingSeen).toEqual([0, 1, 2, 3])
-      expect(fetchedA).toEqual([0, 1])
-
-      // 2. Unordered scan early-stop on sparse cached page takes 0 RPCs.
+      // 1. Unordered scan early-stop on sparse cached page takes 0 RPCs.
       fetchedA.length = 0
       const earlySeen: number[] = []
       await client.scanDirectoryUnordered(dirA, page => {
@@ -529,7 +519,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
       expect(earlySeen).toEqual([2])
       expect(fetchedA).toEqual([])
 
-      // 3. Full unordered scan yields cached [2, 3] first, fetches only missing [0, 1], and never duplicates pages.
+      // 2. Full unordered scan yields cached [2, 3] first, fetches only missing [0, 1], and never duplicates pages.
       const fullSeen: number[] = []
       await client.scanDirectoryUnordered(dirA, page => {
         fullSeen.push(page.pageIndex)
@@ -538,7 +528,7 @@ describe('non-polluting pipelined selection shape scanning', () => {
       expect(fullSeen).toEqual([2, 3, 0, 1])
       expect(fetchedA).toEqual([0, 1])
 
-      // 4. Concurrent loadDirectory commit while scanDirectoryUnordered waits for primary admission delivers remaining
+      // 3. Concurrent loadDirectory commit while scanDirectoryUnordered waits for primary admission delivers remaining
       // committed pages without duplicating the already-delivered sparse cached page.
       await session.browsePage(dirB, 2)
       expect(cachedPageIndicesViaSession(client, dirB, 3)).toEqual([1, 2])
@@ -668,7 +658,7 @@ describe('bounded browse-cache retention during flat-root shape probing', () => 
       const policy = new SelectionPolicy(true)
       // Exclude pages 0..3 entries so probe must read past page 0 all the way to page 4.
       const exclusions: CatalogEntry[] = []
-      await wideClient.scanDirectory(rootId, page => {
+      await wideClient.scanDirectoryUnordered(rootId, page => {
         if (page.pageIndex < 4) exclusions.push(...page.entries)
         return 'continue'
       })
@@ -690,7 +680,7 @@ describe('bounded browse-cache retention during flat-root shape probing', () => 
       await wideClient.loadDirectory(rootId)
       await expect(wideClient.scanDirectoryUnordered(rootId, () => 'stop', { retainBrowseCacheMaxPages: 0 }))
         .rejects.toThrow(RangeError)
-      await expect(wideClient.scanDirectory(rootId, () => 'stop', { retainBrowseCacheMaxPages: -2 }))
+      await expect(wideClient.scanDirectoryUnordered(rootId, () => 'stop', { retainBrowseCacheMaxPages: -2 }))
         .rejects.toThrow(RangeError)
       await expect(wideClient.scanDirectoryUnordered(rootId, () => 'stop', { retainBrowseCacheMaxPages: 2.5 }))
         .rejects.toThrow(RangeError)
