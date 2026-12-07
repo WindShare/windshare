@@ -535,6 +535,139 @@ class InstallDownloadsTests(unittest.TestCase):
             self.assertFalse(sentinel.exists())
             self.assertIn("event=downloads_activated version=v0.1.8", res_activate.stdout)
 
+    def test_shell_wrapper_validates_cli_before_lock_and_filesystem_side_effects(self):
+        if sys.platform != "linux" and (shutil.which("bash") is None or shutil.which("flock") is None):
+            self.skipTest("bash and flock are required for shell wrapper validation tests")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "srv-untouched"
+            script_copy, env = self._prepare_shell_installer(work, root, lock_wait_secs=60)
+            valid_sha = "a" * 64
+
+            invalid_cases = [
+                ([], "usage: windshare-install-downloads"),
+                (["--help"], "Unknown command: --help"),
+                (["rollback", "v0.1.8"], "Unknown command: rollback"),
+                (["install"], "install requires <vX.Y.Z> <stage_dir> <sums_sha256>"),
+                (["install", "v0.1.8", "/tmp/stage"], "install requires <vX.Y.Z> <stage_dir> <sums_sha256>"),
+                (["install", "0.1.8", "/tmp/stage", valid_sha], "Invalid release version: 0.1.8"),
+                (["install", "v01.0.0", "/tmp/stage", valid_sha], "Invalid release version: v01.0.0"),
+                (["install", "v0.1.8\n", "/tmp/stage", valid_sha], "Invalid release version"),
+                (["install", "v0.1.8", "", valid_sha], "Staging directory must not be empty"),
+                (["install", "v0.1.8", "/tmp/stage", "A" * 64], "Invalid SHA256SUMS digest"),
+                (["install", "v0.1.8", "/tmp/stage", "deadbeef"], "Invalid SHA256SUMS digest"),
+                (["install", "v0.1.8", "/tmp/stage", f"{valid_sha}\n"], "Invalid SHA256SUMS digest"),
+                (["activate"], "activate requires <vX.Y.Z>"),
+                (["activate", "v0.1.8", "extra"], "activate requires <vX.Y.Z>"),
+                (["activate", "0.1.8"], "Invalid release version: 0.1.8"),
+                (["activate", "v0.1.8\n"], "Invalid release version"),
+            ]
+
+            for cli_args, expected_err in invalid_cases:
+                res = subprocess.run(
+                    ["bash", str(script_copy), *cli_args],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(res.returncode, 2, (cli_args, res.stderr))
+                self.assertIn(expected_err, res.stderr, cli_args)
+                self.assertFalse(root.exists(), f"CLI error mutated root for {cli_args!r}")
+
+            # Even when the 60s exclusive lock is held, invalid CLI calls must fail fast without waiting.
+            lock_dir = root / ".locks"
+            lock_dir.mkdir(parents=True, mode=0o700)
+            lock_file = lock_dir / "downloads.lock"
+            lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for cli_args, expected_err in [
+                    ([], "usage: windshare-install-downloads"),
+                    (["--help"], "Unknown command: --help"),
+                    (["install", "0.1.8", "/tmp/stage", valid_sha], "Invalid release version: 0.1.8"),
+                    (["activate", "v0.1.8", "extra"], "activate requires <vX.Y.Z>"),
+                ]:
+                    res = subprocess.run(
+                        ["bash", str(script_copy), *cli_args],
+                        env=env,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    self.assertEqual(res.returncode, 2, (cli_args, res.stderr))
+                    self.assertIn(expected_err, res.stderr, cli_args)
+                    self.assertNotIn("event=downloads_lock_busy", res.stderr)
+                    self.assertEqual(list(root.glob(".downloads-stage.*")), [])
+            finally:
+                os.close(lock_fd)
+
+            # Non-root callers still get usage errors for bad syntax and a root error for valid syntax without mutating root.
+            nonroot_work = work / "nonroot-work"
+            nonroot_work.mkdir()
+            nonroot_root = work / "srv-nonroot"
+            nonroot_script, nonroot_env = self._prepare_shell_installer(nonroot_work, nonroot_root, lock_wait_secs=60)
+            nonroot_bin = nonroot_work / "nonroot-bin"
+            nonroot_bin.mkdir()
+            id_stub = nonroot_bin / "id"
+            id_stub.write_text("#!/usr/bin/env bash\n[[ $1 == -u ]] && echo 1000\n", encoding="utf-8")
+            id_stub.chmod(0o755)
+            nonroot_env["PATH"] = f"{nonroot_bin}:{os.environ.get('PATH', '')}"
+
+            bad_nonroot = subprocess.run(
+                ["bash", str(nonroot_script), "--help"],
+                env=nonroot_env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(bad_nonroot.returncode, 2, bad_nonroot.stderr)
+            self.assertIn("Unknown command: --help", bad_nonroot.stderr)
+            self.assertFalse(nonroot_root.exists())
+
+            for valid_args in [
+                ["activate", "v0.1.8"],
+                ["install", "v0.1.8", "/tmp/stage", valid_sha],
+            ]:
+                good_nonroot = subprocess.run(
+                    ["bash", str(nonroot_script), *valid_args],
+                    env=nonroot_env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(good_nonroot.returncode, 2, (valid_args, good_nonroot.stderr))
+                self.assertIn("root privileges required", good_nonroot.stderr)
+                self.assertFalse(nonroot_root.exists())
+
+    def test_engine_rejects_empty_stage_dir_and_trailing_newline_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads = root / "downloads"
+            downloads.mkdir()
+            incoming = root / "incoming"
+            incoming.mkdir()
+            stage = root / "stage"
+            stage.mkdir()
+            valid_sha = "a" * 64
+
+            cases = [
+                (("install", "v0.1.8", "", valid_sha), "Staging directory must not be empty"),
+                (("install", "v0.1.8\n", str(incoming), valid_sha), "Invalid release version"),
+                (("install", "v0.1.8", str(incoming), f"{valid_sha}\n"), "Invalid SHA256SUMS digest"),
+                (("activate", "v0.1.8\n"), "Invalid release version"),
+            ]
+            for args, expected_err in cases:
+                mode, *extra = args
+                res = run_engine(mode, downloads, stage, 3, *extra)
+                self.assertEqual(res.returncode, 2, (args, res.stderr))
+                self.assertIn(expected_err, res.stderr, args)
+
     def test_resolves_invoking_credentials_for_sudo_setuid_and_direct_root(self):
         ns = load_module_namespace()
         resolve = ns["resolve_invoking_credentials"]
