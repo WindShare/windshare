@@ -197,3 +197,104 @@ func (a *Application) completeAdmission(ctx context.Context, op *operation, phas
 	}
 	a.snapshotLocked()
 }
+
+// A repeat owns a new identity and eventual engine task. The source remains a
+// retained terminal result; replaying either command cannot resurrect that task.
+func (a *Application) repeat(request Request) error {
+	source, ok := a.operations[request.SourceOperationID]
+	if !ok {
+		return errors.New("source creation operation not found")
+	}
+	view := projectShare(source)
+	// Stopping shares have already sealed local admission and only finish
+	// background relay deregistration. A repeat creates a fresh share identity,
+	// so it never conflicts with the retiring task.
+	if !view.State.ended() {
+		return errors.New("stop the existing share before sharing again")
+	}
+	op, err := a.registerOperation(request.OperationID, source.paths, source.explicitRelays, source.id)
+	if err != nil || op == nil {
+		return err
+	}
+	switch {
+	case view.Authorization == nil:
+		a.admit(op)
+	case view.Authorization.Kind == engine.ShareOfficialAuthorization:
+		rejectedGrant := a.officialFailureGrantLocked(source)
+		currentGrant := a.currentOfficialGrantLocked()
+		if currentGrant.ready && currentGrant != rejectedGrant {
+			a.deps.log("host.share_official_authorization_resumed", map[string]string{
+				"operation_id":        op.id,
+				"source_operation_id": source.id,
+				"trigger":             "account_already_updated",
+			})
+			a.admit(op)
+		} else {
+			op.phase = awaitingAuthorization{authority: *view.Authorization, rejectedGrant: currentGrant}
+		}
+	default:
+		op.phase = awaitingAuthorization{authority: *view.Authorization}
+	}
+	a.deps.log("host.share_repeated", map[string]string{"operation_id": op.id, "source_operation_id": source.id})
+	return nil
+}
+
+func (a *Application) switchRelay(id, relayURL string, loaded *relayconfig.Preferences, loadErr error) error {
+	if a.closing {
+		return engine.ErrClosed
+	}
+	op, ok := a.operations[id]
+	if !ok {
+		return errors.New("creation operation not found")
+	}
+	var active *running
+	switch current := op.phase.(type) {
+	case running:
+		state := current.task.Snapshot()
+		if state.State != engine.TaskRunning || state.Startup != engine.ShareAwaitingAuthorization {
+			return nil
+		}
+		active = &current
+	case awaitingAuthorization:
+		if a.setup.OperationID == id && a.setup.busy() {
+			return nil
+		}
+	default:
+		// Replays after admission or cancellation and stale clicks on other phases are no-ops.
+		return nil
+	}
+	if loadErr != nil {
+		return loadErr
+	}
+	if loaded != nil {
+		a.preferences = *loaded
+	}
+	if !slices.ContainsFunc(a.preferences.Relays, func(relay relayconfig.RelayView) bool { return relay.URL == relayURL }) {
+		if loaded != nil {
+			a.snapshotLocked()
+		}
+		return errors.New("choose a saved relay")
+	}
+	var previousTaskID string
+	var previousDone <-chan struct{}
+	if active != nil {
+		// Readiness and cancellation are decided by the task. A stale click must
+		// never withdraw a link even if it was published after the snapshot above.
+		if !active.task.CancelBeforeReady() {
+			return nil
+		}
+		op.cancel()
+		previousTaskID = string(active.task.ID())
+		previousDone = active.task.Done()
+	}
+	// Only this operation opts into the relay. A replay of Create still uses
+	// the original request identity, while retries retain this explicit choice.
+	op.explicitRelays = []string{relayURL}
+	a.admitAfter(op, previousDone)
+	fields := map[string]string{"operation_id": op.id, "relay_origin": endpointOrigin(relayURL)}
+	if previousTaskID != "" {
+		fields["previous_task_id"] = previousTaskID
+	}
+	a.deps.log("host.share_switching_relay", fields)
+	return nil
+}

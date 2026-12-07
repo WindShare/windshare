@@ -3,8 +3,6 @@ package desktop
 import (
 	"context"
 	"errors"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -14,8 +12,6 @@ import (
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
 )
-
-const maxReceiveItemFailureViews = 8
 
 type receiveTaskHandle interface {
 	ID() engine.TaskID
@@ -86,78 +82,6 @@ type receiveTransferRecord struct {
 
 func (tr *receiveTransferRecord) running() bool {
 	return tr.admitting || tr.task != nil
-}
-
-func (a *Application) receiveDownloadLocked(request Request) error {
-	if a.closing {
-		return engine.ErrClosed
-	}
-	if !validOperation(request.OperationID) {
-		return errors.New("operation_id must contain 1–128 bytes")
-	}
-	if _, exists := a.receives[request.OperationID]; exists {
-		return errors.New("receive operation_id already exists")
-	}
-	if request.Receive == nil {
-		return errors.New("receive payload is required")
-	}
-	if a.deps.startReceive == nil {
-		return errors.New("receive is unavailable in this host")
-	}
-	input := request.Receive
-	dest := strings.TrimSpace(input.Destination)
-	if dest == "" {
-		return requestError{code: "invalid_destination", err: errors.New("destination folder is required")}
-	}
-	absDest, err := filepath.Abs(dest)
-	if err != nil {
-		return requestError{code: "invalid_destination", err: err}
-	}
-	absDest = filepath.Clean(absDest)
-
-	sessionRec, capability, connectivity, err := a.resolveDownloadSourceLocked(input)
-	if err != nil {
-		return err
-	}
-
-	only, selection, err := buildReceiveSelection(input)
-	if err != nil {
-		return requestError{code: "invalid_selection", err: err}
-	}
-	rules := canonicalReceiveSelection(only, selection)
-
-	var shareInstance catalog.ShareInstance
-	if sessionRec != nil {
-		shareInstance = sessionRec.shareInstance
-	}
-	if handled, dedupErr := a.deduplicateReceiveDownloadLocked(
-		request.OperationID, input.SessionID, sessionRec, shareInstance, capability, connectivity, absDest, rules,
-	); handled {
-		return dedupErr
-	}
-	if len(a.receives) >= maximumOperations {
-		return errors.New("application operation limit reached")
-	}
-
-	name, kind := resolveReceiveDisplayMeta(input, sessionRec, only)
-	tr := &receiveTransferRecord{
-		id:              request.OperationID,
-		sessionID:       input.SessionID,
-		shareInstance:   shareInstance,
-		capability:      capability,
-		connectivity:    connectivity,
-		only:            only,
-		selection:       selection,
-		selectionRules:  rules,
-		displayName:     name,
-		displayKind:     kind,
-		destinationRoot: absDest,
-		createdAt:       time.Now(),
-		state:           ReceiveTransferPreparing,
-	}
-	a.receives[tr.id] = tr
-	a.launchReceiveTransferLocked(tr, engine.ReceiveCreateOrResume, sessionRec)
-	return nil
 }
 
 func (a *Application) receivePauseLocked(request Request) error {
@@ -340,57 +264,6 @@ func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
 		tr.sessionID = candidate.id
 	}
 	a.launchReceiveTransferLocked(tr, engine.ReceiveRedownload, candidate)
-}
-
-func (a *Application) receiveDiscardLocked(request Request) error {
-	if a.closing {
-		return engine.ErrClosed
-	}
-	tr, ok := a.receives[request.OperationID]
-	if !ok {
-		if ret := a.findRetainedByViewIDLocked(request.OperationID); ret != nil {
-			return a.discardRetainedLocked(ret)
-		}
-		return errors.New("receive transfer not found")
-	}
-	if tr.running() || tr.discarding {
-		return errors.New("receive transfer is busy")
-	}
-	if !tr.hasRetainedCheckpoint || tr.receiveOpID.IsZero() {
-		return errors.New("receive transfer has no retained partial data to discard")
-	}
-	if a.deps.discardReceive == nil {
-		return errors.New("receive discard is unavailable in this host")
-	}
-	tr.discarding = true
-	tr.err = nil
-	root := tr.destinationRoot
-	opID := tr.receiveOpID
-	a.work.Go(func() {
-		report, err := a.deps.discardReceive(a.lifetime, root, opID)
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		tr.discarding = false
-		if a.closing || a.receives[tr.id] != tr {
-			return
-		}
-		// Evaluate structured cleanup/attention reports before generic errors:
-		// native discard returns both DiscardCleanupPending and the OS removal error.
-		switch {
-		case report.Status == recovery.DiscardCleanupPending, report.Status == recovery.DiscardNeedsAttention:
-			a.applyReceiveDiscardIncompleteLocked(tr, report, false)
-		case err != nil:
-			tr.err = engineFailure("discard_failed", err)
-		case report.Status == recovery.Discarded:
-			a.removeRetainedByOpIDLocked(opID)
-			delete(a.receives, tr.id)
-		default:
-			a.applyReceiveDiscardIncompleteLocked(tr, report, false)
-		}
-		a.scheduleRetainedRefreshLocked()
-		a.snapshotLocked()
-	})
-	return nil
 }
 
 func (a *Application) receiveDismissLocked(request Request) error {
@@ -700,34 +573,10 @@ func (a *Application) resolveTransferContinuationLocked(tr *receiveTransferRecor
 	return ReceiveContinuationReady
 }
 
-func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receiveSessionRecord, link.Link, engine.ConnectivityPolicy, error) {
-	if input.SessionID == "" {
-		connectivity, err := parseConnectivityOrDefault(input.Connectivity)
-		if err != nil {
-			return nil, link.Link{}, 0, requestError{code: "invalid_connectivity", err: err}
-		}
-		capability, err := engine.ResolveReceiveLink(engine.ReceiveLinkInput{
-			URL:         strings.TrimSpace(input.URL),
-			SeparateKey: strings.TrimSpace(input.SeparateKey),
-		})
-		if err != nil {
-			return nil, link.Link{}, 0, classifyReceiveLinkError(err)
-		}
-		return nil, capability, connectivity, nil
+func isShareStoppedError(err error) bool {
+	if err == nil {
+		return false
 	}
-	rec := a.receiveSessions[input.SessionID]
-	if rec == nil || !rec.hasCapability {
-		return nil, link.Link{}, 0, errors.New("receive session not found")
-	}
-	if rec.state == ReceiveSessionStopped || a.isShareInstanceStoppedLocked(rec.shareInstance) {
-		return nil, link.Link{}, 0, requestError{code: "share_stopped", err: errors.New("share has ended")}
-	}
-	connectivity, ok, err := parseOptionalConnectivity(input)
-	if err != nil {
-		return nil, link.Link{}, 0, err
-	}
-	if !ok {
-		connectivity = rec.connectivity
-	}
-	return rec, rec.capability, connectivity, nil
+	described, ok := engine.DescribeFailure(err)
+	return ok && described.Code == engine.FailureShareStopped
 }

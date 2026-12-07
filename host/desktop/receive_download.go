@@ -1,0 +1,469 @@
+package desktop
+
+import (
+	"errors"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/recovery"
+)
+
+const (
+	receiveSelectionAll   = "all"
+	receiveSelectionPaths = "paths"
+	receiveSelectionNodes = "nodes"
+)
+
+func (a *Application) receiveDownloadLocked(request Request) error {
+	if a.closing {
+		return engine.ErrClosed
+	}
+	if !validOperation(request.OperationID) {
+		return errors.New("operation_id must contain 1–128 bytes")
+	}
+	if _, exists := a.receives[request.OperationID]; exists {
+		return errors.New("receive operation_id already exists")
+	}
+	if request.Receive == nil {
+		return errors.New("receive payload is required")
+	}
+	if a.deps.startReceive == nil {
+		return errors.New("receive is unavailable in this host")
+	}
+	input := request.Receive
+	dest := strings.TrimSpace(input.Destination)
+	if dest == "" {
+		return requestError{code: "invalid_destination", err: errors.New("destination folder is required")}
+	}
+	absDest, err := filepath.Abs(dest)
+	if err != nil {
+		return requestError{code: "invalid_destination", err: err}
+	}
+	absDest = filepath.Clean(absDest)
+
+	sessionRec, capability, connectivity, err := a.resolveDownloadSourceLocked(input)
+	if err != nil {
+		return err
+	}
+
+	only, selection, err := buildReceiveSelection(input)
+	if err != nil {
+		return requestError{code: "invalid_selection", err: err}
+	}
+	rules := canonicalReceiveSelection(only, selection)
+
+	var shareInstance catalog.ShareInstance
+	if sessionRec != nil {
+		shareInstance = sessionRec.shareInstance
+	}
+	if handled, dedupErr := a.deduplicateReceiveDownloadLocked(
+		request.OperationID, input.SessionID, sessionRec, shareInstance, capability, connectivity, absDest, rules,
+	); handled {
+		return dedupErr
+	}
+	if len(a.receives) >= maximumOperations {
+		return errors.New("application operation limit reached")
+	}
+
+	name, kind := resolveReceiveDisplayMeta(input, sessionRec, only)
+	tr := &receiveTransferRecord{
+		id:              request.OperationID,
+		sessionID:       input.SessionID,
+		shareInstance:   shareInstance,
+		capability:      capability,
+		connectivity:    connectivity,
+		only:            only,
+		selection:       selection,
+		selectionRules:  rules,
+		displayName:     name,
+		displayKind:     kind,
+		destinationRoot: absDest,
+		createdAt:       time.Now(),
+		state:           ReceiveTransferPreparing,
+	}
+	a.receives[tr.id] = tr
+	a.launchReceiveTransferLocked(tr, engine.ReceiveCreateOrResume, sessionRec)
+	return nil
+}
+
+func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receiveSessionRecord, link.Link, engine.ConnectivityPolicy, error) {
+	if input.SessionID == "" {
+		connectivity, err := parseConnectivityOrDefault(input.Connectivity)
+		if err != nil {
+			return nil, link.Link{}, 0, requestError{code: "invalid_connectivity", err: err}
+		}
+		capability, err := engine.ResolveReceiveLink(engine.ReceiveLinkInput{
+			URL:         strings.TrimSpace(input.URL),
+			SeparateKey: strings.TrimSpace(input.SeparateKey),
+		})
+		if err != nil {
+			return nil, link.Link{}, 0, classifyReceiveLinkError(err)
+		}
+		return nil, capability, connectivity, nil
+	}
+	rec := a.receiveSessions[input.SessionID]
+	if rec == nil || !rec.hasCapability {
+		return nil, link.Link{}, 0, errors.New("receive session not found")
+	}
+	if rec.state == ReceiveSessionStopped || a.isShareInstanceStoppedLocked(rec.shareInstance) {
+		return nil, link.Link{}, 0, requestError{code: "share_stopped", err: errors.New("share has ended")}
+	}
+	connectivity, ok, err := parseOptionalConnectivity(input)
+	if err != nil {
+		return nil, link.Link{}, 0, err
+	}
+	if !ok {
+		connectivity = rec.connectivity
+	}
+	return rec, rec.capability, connectivity, nil
+}
+
+func buildReceiveSelection(input *ReceiveInput) ([]string, *transfer.SelectionRules, error) {
+	mode := strings.TrimSpace(input.SelectionMode)
+	switch mode {
+	case "", receiveSelectionAll:
+		return nil, nil, nil
+	case receiveSelectionPaths:
+		if len(input.Paths) == 0 {
+			return nil, nil, errors.New("paths selection requires at least one path")
+		}
+		if _, err := transfer.NewPathSelectionRules(input.Paths); err != nil {
+			return nil, nil, err
+		}
+		return append([]string(nil), input.Paths...), nil, nil
+	case receiveSelectionNodes:
+		overrides, err := decodeNodeSelectionOverrides(input)
+		if err != nil {
+			return nil, nil, err
+		}
+		rules, err := transfer.NewSelectionRules(input.DefaultSelected, overrides)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !rules.HasSelection() {
+			return nil, nil, errors.New("nodes selection must select at least one item")
+		}
+		return nil, &rules, nil
+	default:
+		return nil, nil, errors.New("unsupported selection_mode")
+	}
+}
+
+func decodeNodeSelectionOverrides(input *ReceiveInput) ([]transfer.SelectionOverride, error) {
+	total := len(input.IncludeDirectoryIDs) + len(input.IncludeFileIDs) +
+		len(input.ExcludeDirectoryIDs) + len(input.ExcludeFileIDs)
+	overrides := make([]transfer.SelectionOverride, 0, total)
+	for _, group := range []struct {
+		ids      []string
+		selected bool
+	}{
+		{input.IncludeDirectoryIDs, true},
+		{input.ExcludeDirectoryIDs, false},
+	} {
+		for _, raw := range group.ids {
+			id, err := decodeDirectoryID(raw)
+			if err != nil {
+				return nil, err
+			}
+			overrides = append(overrides, transfer.SelectionOverride{DirectoryID: id, Selected: group.selected})
+		}
+	}
+	for _, group := range []struct {
+		ids      []string
+		selected bool
+	}{
+		{input.IncludeFileIDs, true},
+		{input.ExcludeFileIDs, false},
+	} {
+		for _, raw := range group.ids {
+			id, err := decodeFileID(raw)
+			if err != nil {
+				return nil, err
+			}
+			overrides = append(overrides, transfer.SelectionOverride{FileID: id, Selected: group.selected})
+		}
+	}
+	return overrides, nil
+}
+
+func canonicalReceiveSelection(only []string, selection *transfer.SelectionRules) transfer.SelectionRules {
+	if selection != nil {
+		return *selection
+	}
+	if len(only) > 0 {
+		rules, _ := transfer.NewPathSelectionRules(only)
+		return rules
+	}
+	rules, _ := transfer.NewSelectionRules(true, nil)
+	return rules
+}
+
+func resolveReceiveDisplayMeta(input *ReceiveInput, rec *receiveSessionRecord, only []string) (name, kind string) {
+	name = strings.TrimSpace(input.DisplayName)
+	kind = strings.TrimSpace(input.DisplayKind)
+	if name == "" {
+		switch {
+		case len(only) == 1:
+			name = path.Base(only[0])
+		case len(only) > 1:
+			name = path.Base(only[0])
+		case rec != nil && rec.singleFile != nil:
+			name = rec.singleFile.Name
+		case rec != nil && len(rec.breadcrumbs) == 1 && rec.breadcrumbs[0].Name != "":
+			name = rec.breadcrumbs[0].Name
+		case rec != nil && len(rec.breadcrumbs) == 1 && len(rec.entries) == 1:
+			name = rec.entries[0].Name
+		default:
+			name = "Shared files"
+		}
+	}
+	if kind == "" {
+		switch {
+		case strings.TrimSpace(input.SelectionMode) == receiveSelectionNodes:
+			kind = "selection"
+		case len(only) > 1:
+			kind = "selection"
+		case len(only) == 1:
+			kind = "file"
+		case rec != nil && rec.singleFile != nil:
+			kind = "file"
+		default:
+			kind = "directory"
+		}
+	}
+	return name, kind
+}
+
+// deduplicateReceiveDownloadLocked enforces single ownership per logical
+// (shareInstance, destinationRoot, selection) target so re-triggering an active,
+// pausing, paused, or retained download never forks a conflicting record.
+func (a *Application) deduplicateReceiveDownloadLocked(
+	requestOpID, sessionID string,
+	sessionRec *receiveSessionRecord,
+	shareInstance catalog.ShareInstance,
+	capability link.Link,
+	connectivity engine.ConnectivityPolicy,
+	absDest string,
+	rules transfer.SelectionRules,
+) (bool, error) {
+	if shareInstance.IsZero() {
+		return false, nil
+	}
+	if existing := a.findMatchingReceiveLocked(shareInstance, absDest, rules); existing != nil {
+		switch {
+		case existing.running() && !existing.pauseRequested:
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "already_running", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
+			})
+			return true, nil
+		case existing.running() && existing.pauseRequested:
+			existing.restartOnSettle = &receiveRestartRequest{sessionID: sessionID, capability: capability, connectivity: connectivity}
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "queued_after_pause", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
+			})
+			return true, nil
+		case existing.discarding:
+			return true, errors.New("receive transfer is busy")
+		case existing.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(shareInstance):
+			return true, requestError{
+				code: "share_stopped",
+				err:  errors.New("share has ended"),
+			}
+		case existing.attention != "":
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "needs_attention", "existing_operation_id": existing.id,
+				"requested_operation_id": requestOpID, "attention": existing.attention,
+			})
+			return true, receiveNeedsAttentionError()
+		case existing.canRetry && !existing.continuation.cannotContinueOnLink() && existing.hasRetainedCheckpoint:
+			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "resumed_existing", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
+			})
+			return true, nil
+		case !existing.hasRetainedCheckpoint:
+			// An idle attempt without an owned on-disk operation must defer to
+			// any authoritative retained operation discovered in the same root
+			// (blocking cleanup/running records reject synchronously; resumable
+			// records promote and replace the obsolete attempt shell).
+			if handled, err := a.deduplicateRetainedDownloadLocked(requestOpID, sessionRec, shareInstance, connectivity, absDest, rules); handled {
+				if err == nil {
+					delete(a.receives, existing.id)
+				}
+				return true, err
+			}
+			reason := "restarted_failed"
+			if existing.canRetry {
+				reason = "resumed_existing"
+			}
+			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": reason, "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
+			})
+			return true, nil
+		default:
+			return true, requestError{
+				code: "receive_requires_attention",
+				err:  errors.New("unfinished download requires redownload or discard before starting again"),
+			}
+		}
+	}
+	if a.isShareInstanceStoppedLocked(shareInstance) {
+		a.deps.log("host.receive_download_deduplicated", map[string]any{
+			"reason": "share_stopped", "requested_operation_id": requestOpID,
+		})
+		return true, requestError{
+			code: "share_stopped",
+			err:  errors.New("share has ended"),
+		}
+	}
+	return a.deduplicateRetainedDownloadLocked(requestOpID, sessionRec, shareInstance, connectivity, absDest, rules)
+}
+
+func (a *Application) deduplicateRetainedDownloadLocked(
+	requestOpID string,
+	sessionRec *receiveSessionRecord,
+	shareInstance catalog.ShareInstance,
+	connectivity engine.ConnectivityPolicy,
+	absDest string,
+	rules transfer.SelectionRules,
+) (bool, error) {
+	var resumable, attention *retainedReceiveRecord
+	for _, ret := range a.retainedOps {
+		if ret.shareInstance != shareInstance || !sameDestinationRoot(ret.root, absDest) ||
+			ret.selection == nil || !ret.selection.Equal(rules) {
+			continue
+		}
+		if ret.discarding {
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "retained_discarding", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
+			})
+			return true, errors.New("receive transfer is busy")
+		}
+		if ret.running {
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "retained_running", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
+			})
+			return true, receiveAlreadyRunningError()
+		}
+		switch ret.state {
+		case recovery.OperationIncomplete, recovery.OperationResumable:
+			if resumable == nil {
+				resumable = ret
+			}
+		case recovery.OperationCleanupPending, recovery.OperationNeedsAttention:
+			if attention == nil {
+				attention = ret
+			}
+		}
+	}
+	if resumable != nil && sessionRec != nil {
+		a.deps.log("host.receive_download_deduplicated", map[string]any{
+			"reason": "promoted_retained", "existing_operation_id": resumable.viewID(), "requested_operation_id": requestOpID,
+		})
+		return true, a.promoteRetainedTransferLocked(resumable, connectivity, true)
+	}
+	if attention != nil {
+		a.deps.log("host.receive_download_deduplicated", map[string]any{
+			"reason": "retained_needs_attention", "existing_operation_id": attention.viewID(),
+			"requested_operation_id": requestOpID, "attention": string(attention.attention),
+		})
+		return true, receiveNeedsAttentionError()
+	}
+	return false, nil
+}
+
+// ownsOutputLifecycle reports whether a transfer record still owns an active,
+// retryable, or disk-backed operation that download deduplication must protect.
+// Settled history with no retained checkpoint or cleanup attention (Completed,
+// or auto-retired SourceChanged) owns no live output state, so dismissing it
+// remains a pure UI history action and never alters fresh-download eligibility.
+func (tr *receiveTransferRecord) ownsOutputLifecycle() bool {
+	if tr.running() || tr.discarding {
+		return true
+	}
+	if tr.state == ReceiveTransferCompleted {
+		return false
+	}
+	if tr.hasRetainedCheckpoint || tr.attention != "" {
+		return true
+	}
+	return tr.continuation != ReceiveContinuationSourceChanged
+}
+
+func (a *Application) findMatchingReceiveLocked(
+	shareInstance catalog.ShareInstance,
+	absDest string,
+	rules transfer.SelectionRules,
+) *receiveTransferRecord {
+	var idleMatch *receiveTransferRecord
+	for _, tr := range a.receives {
+		if !tr.ownsOutputLifecycle() || tr.shareInstance != shareInstance ||
+			!sameDestinationRoot(tr.destinationRoot, absDest) || !tr.selectionRules.Equal(rules) {
+			continue
+		}
+		if tr.running() || tr.discarding {
+			return tr
+		}
+		if idleMatch == nil || tr.createdAt.After(idleMatch.createdAt) {
+			idleMatch = tr
+		}
+	}
+	return idleMatch
+}
+
+func (a *Application) restartReceiveTransferLocked(
+	tr *receiveTransferRecord,
+	sessionID string,
+	capability link.Link,
+	connectivity engine.ConnectivityPolicy,
+) {
+	tr.capability = capability
+	tr.connectivity = connectivity
+	tr.createdAt = time.Now()
+	if sessionID != "" {
+		tr.sessionID = sessionID
+	}
+	admission := engine.ReceiveCreateOrResume
+	if tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() {
+		admission = engine.ReceiveResumeExisting
+	}
+	candidate := a.findAttachableSessionLocked(tr.sessionID, tr.shareInstance, tr.connectivity)
+	if candidate != nil {
+		tr.sessionID = candidate.id
+	}
+	a.resetReceiveForRestartLocked(tr)
+	a.launchReceiveTransferLocked(tr, admission, candidate)
+}
+
+func (a *Application) evictSupersededReceiveOpLocked(owner *receiveTransferRecord) {
+	for id, other := range a.receives {
+		if other == owner || other.running() || other.discarding || other.state == ReceiveTransferCompleted {
+			continue
+		}
+		if !other.receiveOpID.IsZero() && other.receiveOpID == owner.receiveOpID &&
+			sameDestinationRoot(other.destinationRoot, owner.destinationRoot) {
+			delete(a.receives, id)
+			a.deps.log("host.receive_operation_reclaimed", map[string]any{
+				"owner_operation_id":   owner.id,
+				"evicted_operation_id": id,
+				"receive_operation_id": encodeIdentity(owner.receiveOpID[:]),
+			})
+		}
+	}
+}
+
+func sameDestinationRoot(left, right string) bool {
+	l, r := filepath.Clean(left), filepath.Clean(right)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(l, r)
+	}
+	return l == r
+}
