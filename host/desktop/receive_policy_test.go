@@ -675,12 +675,13 @@ func TestShareStopAutoRetiresIdlePausedAndCrossRestartCheckpoints(t *testing.T) 
 		byID[r.OperationID] = r
 	}
 	pausedView, ok := byID["dl-paused"]
-	if !ok || pausedView.Continuation != ReceiveContinuationShareStopped ||
+	if !ok || pausedView.State != ReceiveTransferFailed || pausedView.Continuation != ReceiveContinuationShareStopped ||
+		pausedView.CompletedBytes != 0 ||
 		pausedView.CanResume || pausedView.CanRedownload || pausedView.CanDiscard || !pausedView.CanDismiss {
 		t.Fatalf("paused view after share stop = %+v (present=%t)", pausedView, ok)
 	}
 	retainedView, ok := byID[retainedViewID(retainedOpID)]
-	if !ok || !retainedView.Retained || retainedView.State != ReceiveTransferPaused ||
+	if !ok || !retainedView.Retained || retainedView.State != ReceiveTransferPartial ||
 		retainedView.Continuation != ReceiveContinuationShareStopped ||
 		retainedView.CanResume || retainedView.CanRedownload || retainedView.CanDiscard || !retainedView.CanDismiss ||
 		retainedView.PublishedFiles != 12 || retainedView.PublishedBytes != 48_000 ||
@@ -709,7 +710,7 @@ func TestShareStopAutoRetiresIdlePausedAndCrossRestartCheckpoints(t *testing.T) 
 		return true
 	})
 	inspectedView, ok := byID["dl-inspected"]
-	if !ok || inspectedView.Continuation != ReceiveContinuationShareStopped ||
+	if !ok || inspectedView.State != ReceiveTransferFailed || inspectedView.Continuation != ReceiveContinuationShareStopped ||
 		inspectedView.CanResume || inspectedView.CanRedownload || !inspectedView.CanDiscard || inspectedView.CanDismiss {
 		t.Fatalf("inspected view after share stop = %+v (present=%t)", inspectedView, ok)
 	}
@@ -831,5 +832,266 @@ func TestDeduplicateInterceptsRetainedAttentionRunningAndDiscarding(t *testing.T
 	}
 	if got := len(app.snapshot().Receives); got != 3 {
 		t.Fatalf("deduplicated rejections must not add duplicate rows: got %d", got)
+	}
+}
+
+func TestShareStopConvergesPausedAndActiveTransfersByPublishedFiles(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+
+	var shareInstance catalog.ShareInstance
+	shareInstance[0] = 0xf1
+	var pausedDirOpID, retainedFileOpID, activeDirOpID, activeFileOpID, faultDirOpID receivecontract.OperationID
+	pausedDirOpID[0] = 0xf2
+	retainedFileOpID[0] = 0xf3
+	activeDirOpID[0] = 0xf4
+	activeFileOpID[0] = 0xf5
+	faultDirOpID[0] = 0xf6
+
+	fileSel, err := transfer.NewPathSelectionRules([]string{"movie.mp4"})
+	if err != nil {
+		t.Fatalf("NewPathSelectionRules: %v", err)
+	}
+
+	var (
+		mu         sync.Mutex
+		retainedOp = []recovery.Operation{{
+			ID:    retainedFileOpID,
+			State: recovery.OperationResumable,
+			Retained: &recovery.RetainedMetadata{
+				ShareInstance:     shareInstance,
+				DestinationName:   "movie.mp4",
+				PhysicalName:      "movie.mp4",
+				EntryKind:         recovery.OperationKindFile,
+				Selection:         &fileSel,
+				StagedBytes:       2_048,
+				PartialTotalBytes: 8_192,
+			},
+		}}
+	)
+	tasks := map[string]*fakeReceiveTask{
+		"paused-dir":  newFakeReceiveTask(engine.TaskID("rx-pdir"), filepath.Join(destRoot, "paused-dir")),
+		"cancelled":   newFakeReceiveTask(engine.TaskID("rx-can"), filepath.Join(destRoot, "cancelled")),
+		"fault-dir":   newFakeReceiveTask(engine.TaskID("rx-fdir"), filepath.Join(destRoot, "fault-dir")),
+		"active-dir":  newFakeReceiveTask(engine.TaskID("rx-adir"), filepath.Join(destRoot, "active-dir")),
+		"active-file": newFakeReceiveTask(engine.TaskID("rx-afile"), filepath.Join(destRoot, "active-file")),
+	}
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			return tasks[req.Only[0]], nil
+		},
+		listRetainedReceives: func(_ context.Context, _ string) (recovery.Snapshot, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]recovery.Operation, len(retainedOp))
+			copy(out, retainedOp)
+			return recovery.Snapshot{Operations: out}, nil
+		},
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			mu.Lock()
+			var remaining []recovery.Operation
+			for _, op := range retainedOp {
+				if op.ID != id {
+					remaining = append(remaining, op)
+				}
+			}
+			retainedOp = remaining
+			mu.Unlock()
+			return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{ID: "0", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
+		t.Fatalf("refresh retained: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool { return len(s.Receives) == 1 })
+
+	for i, tc := range []struct {
+		opID string
+		path string
+	}{
+		{"dl-pdir", "paused-dir"},
+		{"dl-can", "cancelled"},
+		{"dl-fdir", "fault-dir"},
+		{"dl-adir", "active-dir"},
+		{"dl-afile", "active-file"},
+	} {
+		if res := app.execute(Request{
+			ID:          string(rune('1' + i)),
+			Command:     "receive_download",
+			OperationID: tc.opID,
+			Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "paths", Paths: []string{tc.path}},
+		}); res.Error != nil {
+			t.Fatalf("download %s: %+v", tc.opID, res.Error)
+		}
+		app.mu.Lock()
+		app.receives[tc.opID].shareInstance = shareInstance
+		app.mu.Unlock()
+	}
+
+	// 1) Clean paused directory with published files + staged bytes.
+	tasks["paused-dir"].finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomePaused,
+		Value: engine.ReceiveResult{
+			Operation:   pausedDirOpID,
+			Destination: filepath.Join(destRoot, "paused-dir"),
+			Transfer: transfer.JobResult{
+				Progress: transfer.ReceiveProgressSnapshot{
+					DiscoveredFiles: 10,
+					DiscoveredBytes: 100_000,
+					PublishedFiles:  4,
+					PublishedBytes:  40_000,
+					VerifiedBytes:   50_000,
+					Discovery:       transfer.DiscoveryComplete,
+					CountersExact:   true,
+				},
+			},
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			},
+		},
+	})
+	// 2) Cancelled transfer must remain Cancelled after share stop.
+	tasks["cancelled"].finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomeCancelled,
+		Value:   engine.ReceiveResult{Destination: filepath.Join(destRoot, "cancelled")},
+	})
+	// 3) Fault-paused directory with published files + disk full must become Failed and keep error.
+	tasks["fault-dir"].finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome:      engine.OutcomePaused,
+		FailureClass: engine.FailureLocal,
+		Err:          errors.New("disk full"),
+		Value: engine.ReceiveResult{
+			Operation:   faultDirOpID,
+			Destination: filepath.Join(destRoot, "fault-dir"),
+			Transfer: transfer.JobResult{
+				Progress: transfer.ReceiveProgressSnapshot{
+					PublishedFiles: 2,
+					PublishedBytes: 10_000,
+					VerifiedBytes:  12_000,
+				},
+			},
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			},
+		},
+	})
+
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		var pdir, can, fdir bool
+		for _, r := range s.Receives {
+			switch r.OperationID {
+			case "dl-pdir":
+				pdir = r.State == ReceiveTransferPaused
+			case "dl-can":
+				can = r.State == ReceiveTransferCancelled
+			case "dl-fdir":
+				fdir = r.State == ReceiveTransferPaused
+			}
+		}
+		return pdir && can && fdir
+	})
+
+	// 4) Active directory hits pure ShareStopped with engine-discarded scratch -> Partial + publishedBytes.
+	tasks["active-dir"].finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureNetwork,
+		Value: engine.ReceiveResult{
+			Operation:   activeDirOpID,
+			Destination: filepath.Join(destRoot, "active-dir"),
+			Transfer: transfer.JobResult{
+				Progress: transfer.ReceiveProgressSnapshot{
+					DiscoveredFiles: 8,
+					DiscoveredBytes: 80_000,
+					PublishedFiles:  5,
+					PublishedBytes:  25_000,
+					VerifiedBytes:   30_000,
+					Discovery:       transfer.DiscoveryComplete,
+					CountersExact:   true,
+				},
+			},
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionDiscarded,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+				ShareStop: engine.ReceiveShareStopSender,
+			},
+		},
+	})
+	// 5) Active single file hits pure ShareStopped with engine-discarded scratch -> Failed + 0 completedBytes.
+	tasks["active-file"].finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureNetwork,
+		Value: engine.ReceiveResult{
+			Operation:   activeFileOpID,
+			Destination: filepath.Join(destRoot, "active-file"),
+			Transfer: transfer.JobResult{
+				Progress: transfer.ReceiveProgressSnapshot{
+					DiscoveredFiles: 1,
+					DiscoveredBytes: 10_000,
+					VerifiedBytes:   4_000,
+					Discovery:       transfer.DiscoveryComplete,
+					CountersExact:   true,
+				},
+			},
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionDiscarded,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+				ShareStop: engine.ReceiveShareStopSender,
+			},
+		},
+	})
+
+	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		ready := 0
+		for _, r := range s.Receives {
+			if r.CanDismiss && r.Continuation == ReceiveContinuationShareStopped {
+				ready++
+			}
+		}
+		return ready == 6
+	})
+
+	byID := make(map[string]ReceiveView, len(snap.Receives))
+	for _, r := range snap.Receives {
+		byID[r.OperationID] = r
+	}
+	if pdir := byID["dl-pdir"]; pdir.State != ReceiveTransferPartial || pdir.CompletedBytes != 40_000 || pdir.Error != nil {
+		t.Fatalf("clean paused dir after share stop = %+v, want Partial with publishedBytes", pdir)
+	}
+	if can := byID["dl-can"]; can.State != ReceiveTransferCancelled {
+		t.Fatalf("cancelled transfer must stay Cancelled after share stop: %+v", can)
+	}
+	if fdir := byID["dl-fdir"]; fdir.State != ReceiveTransferFailed || fdir.Error == nil || fdir.Error.Message != "disk full" {
+		t.Fatalf("fault-paused dir after share stop = %+v, want Failed preserving disk full", fdir)
+	}
+	if retFile := byID[retainedViewID(retainedFileOpID)]; retFile.State != ReceiveTransferFailed || retFile.CompletedBytes != 0 || !retFile.CanDismiss {
+		t.Fatalf("cross-restart single file after share stop = %+v, want Failed with 0 completedBytes", retFile)
+	}
+	if adir := byID["dl-adir"]; adir.State != ReceiveTransferPartial || adir.CompletedBytes != 25_000 || adir.CanDiscard || !adir.CanDismiss {
+		t.Fatalf("active dir after pure share stop = %+v, want Partial with publishedBytes", adir)
+	}
+	if afile := byID["dl-afile"]; afile.State != ReceiveTransferFailed || afile.CompletedBytes != 0 || afile.CanDiscard || !afile.CanDismiss {
+		t.Fatalf("active file after pure share stop = %+v, want Failed with 0 completedBytes", afile)
+	}
+	if !isPureShareStopFailure(
+		&receiveTransferRecord{continuation: ReceiveContinuationShareStopped},
+		&engine.TaskResult[engine.ReceiveResult]{FailureClass: engine.FailureNetwork},
+		&Failure{Code: "receive_failed", EngineCode: string(engine.FailureShareStopped)},
+	) {
+		t.Fatal("expected engine share_stopped network failure to qualify as pure share stop")
+	}
+	if isPureShareStopFailure(
+		&receiveTransferRecord{continuation: ReceiveContinuationShareStopped},
+		&engine.TaskResult[engine.ReceiveResult]{FailureClass: engine.FailureLocal},
+		&Failure{Code: "receive_failed", EngineCode: string(engine.FailureShareStopped)},
+	) {
+		t.Fatal("local failure class must not be treated as pure share stop")
 	}
 }

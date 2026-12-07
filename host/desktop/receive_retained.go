@@ -221,6 +221,17 @@ func (a *Application) isShareInstanceStoppedLocked(instance catalog.ShareInstanc
 	return stopped
 }
 
+// stoppedPausedTransferState converts a paused transfer whose share link can
+// no longer continue into its terminal presentation state so dead records never
+// claim to be resumable. Clean pauses with already-published files surface as
+// Partial; zero-delivery or fault/inspection-bearing records surface as Failed.
+func stoppedPausedTransferState(publishedFiles uint64, hasLocalFault bool) ReceiveTransferState {
+	if publishedFiles > 0 && !hasLocalFault {
+		return ReceiveTransferPartial
+	}
+	return ReceiveTransferFailed
+}
+
 // markShareInstanceStoppedLocked promotes share termination to a ShareInstance-wide
 // authority so paused, failed, settling, and cross-restart retained transfers for
 // the same share never offer doomed resume or re-open actions, and automatically
@@ -247,6 +258,12 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 		tr.continuation = ReceiveContinuationShareStopped
 		tr.canRetry = false
 		tr.restartReusableBytes = 0
+		if tr.state == ReceiveTransferPaused {
+			tr.state = stoppedPausedTransferState(
+				tr.publishedFiles,
+				tr.err != nil || tr.needsInspection || tr.attention != "",
+			)
+		}
 		if tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" && !tr.receiveOpID.IsZero() && !tr.discarding {
 			a.retireStoppedTransferCheckpointLocked(tr)
 		}
@@ -327,7 +344,7 @@ func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecor
 	}
 	tr := newReceiveTransferFromRetained(ret)
 	tr.retainedOrigin = true
-	tr.state = ReceiveTransferPaused
+	tr.state = stoppedPausedTransferState(ret.publishedFiles, ret.err != nil)
 	tr.continuation = ReceiveContinuationShareStopped
 	tr.restartReusableBytes = 0
 	if len(ret.blockedItems) > 0 {

@@ -183,6 +183,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		view.State = ReceiveTransferPaused
 		view.CanDiscard = !ret.discarding
 		if shareStopped {
+			view.State = stoppedPausedTransferState(ret.publishedFiles, ret.err != nil)
 			view.Continuation = ReceiveContinuationShareStopped
 			break
 		}

@@ -298,3 +298,55 @@ fn compact_transfer_subtitle_surfaces_continuation_badges() {
         "expected ShareEnded in subtitle: {ended_subtitle}"
     );
 }
+
+#[test]
+fn dock_keeps_real_faults_ahead_of_quiet_share_stopped_and_omits_zero_bytes() {
+    let mut real_fault = transfer("err-older", "inst-a", ReceiveTransferState::Failed, false);
+    real_fault.continuation = ReceiveContinuation::ShareStopped;
+    real_fault.error = Some(Failure::new("receive_failed", "disk full"));
+
+    let mut quiet_stopped = transfer(
+        "paused-newer",
+        "inst-a",
+        ReceiveTransferState::Failed,
+        false,
+    );
+    quiet_stopped.continuation = ReceiveContinuation::ShareStopped;
+    quiet_stopped.completed_bytes = 0;
+    quiet_stopped.discovered_bytes = 10_000;
+    quiet_stopped.discovery_complete = true;
+    quiet_stopped.can_resume = false;
+    quiet_stopped.can_discard = false;
+
+    let done = transfer("done-1", "inst-a", ReceiveTransferState::Completed, false);
+
+    // Even when the quiet ShareStopped item appears earlier (newer), the real fault wins the dock.
+    let model = Model {
+        receives: vec![quiet_stopped.clone(), real_fault, done.clone()],
+        ..Model::default()
+    };
+    let dock = select_share_transfer_dock(&model, &session("inst-a"), |_| false).unwrap();
+    assert_eq!(dock.primary.operation_id, "err-older");
+    assert_eq!(
+        dock.represented_ops,
+        vec!["err-older", "paused-newer", "done-1"]
+    );
+
+    // Without a real fault, the quiet ShareStopped transfer still ranks ahead of Completed history.
+    let calm_model = Model {
+        receives: vec![done, quiet_stopped.clone()],
+        ..Model::default()
+    };
+    let calm_dock = select_share_transfer_dock(&calm_model, &session("inst-a"), |_| false).unwrap();
+    assert_eq!(calm_dock.primary.operation_id, "paused-newer");
+
+    let (subtitle, _) = compact_transfer_subtitle(&quiet_stopped, Language::English);
+    assert_eq!(
+        subtitle,
+        format!(
+            "{} · {}",
+            Language::English.text(Text::TransferFailed),
+            Language::English.text(Text::ShareEnded)
+        )
+    );
+}

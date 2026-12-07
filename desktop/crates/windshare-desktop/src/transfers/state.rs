@@ -304,6 +304,13 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
         ReceiveTransferState::Downloading => Text::Transferring,
         ReceiveTransferState::Reconnecting => Text::Reconnecting,
         ReceiveTransferState::Pausing => Text::Pausing,
+        ReceiveTransferState::Paused if transfer.continuation.cannot_continue_on_link() => {
+            if transfer.published_files > 0 && transfer.error.is_none() {
+                Text::PartialTransfer
+            } else {
+                Text::TransferFailed
+            }
+        }
         ReceiveTransferState::Paused => Text::Paused,
         ReceiveTransferState::Completed => Text::Complete,
         ReceiveTransferState::Partial => Text::PartialTransfer,

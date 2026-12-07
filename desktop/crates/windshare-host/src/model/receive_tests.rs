@@ -148,6 +148,66 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     assert!(!share_stopped.has_reusable_progress());
 }
 
+#[test]
+fn uncontinuable_transfers_suppress_progress_and_quiet_share_stop_avoids_attention() {
+    let user_paused = sample_transfer(ReceiveTransferState::Paused, None);
+    assert_eq!(user_paused.progress_fraction(), Some(0.5));
+    assert!(user_paused.shows_row_progress_bar());
+
+    // Quietly auto-retired ShareStopped transfers (0 or >0 published files) never
+    // render a progress bar or 0% fraction, and never raise sidebar/dock alerts.
+    let mut quiet_failed = sample_transfer(ReceiveTransferState::Failed, None);
+    quiet_failed.continuation = ReceiveContinuation::ShareStopped;
+    quiet_failed.completed_bytes = 0;
+    quiet_failed.can_discard = false;
+    quiet_failed.can_dismiss = true;
+    assert_eq!(quiet_failed.progress_fraction(), None);
+    assert!(!quiet_failed.shows_row_progress_bar());
+    assert!(quiet_failed.is_quietly_share_stopped());
+    assert!(!quiet_failed.needs_attention());
+
+    let mut quiet_partial = quiet_failed.clone();
+    quiet_partial.state = ReceiveTransferState::Partial;
+    quiet_partial.published_files = 4;
+    quiet_partial.published_bytes = 400;
+    quiet_partial.completed_bytes = 400;
+    assert_eq!(quiet_partial.progress_fraction(), None);
+    assert!(!quiet_partial.shows_row_progress_bar());
+    assert!(quiet_partial.is_quietly_share_stopped());
+    assert!(!quiet_partial.needs_attention());
+
+    // Active-interrupted, local-error, cleanup-pending, unretired-inspection, or
+    // source-drift ShareStopped records still demand user attention.
+    let mut active_stopped = quiet_failed.clone();
+    active_stopped.error = Some(Failure::new("receive_failed", "share stopped"));
+    assert!(!active_stopped.is_quietly_share_stopped());
+    assert!(active_stopped.needs_attention());
+
+    let mut cleanup_stopped = quiet_failed.clone();
+    cleanup_stopped.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    cleanup_stopped.can_discard = true;
+    assert!(cleanup_stopped.needs_attention());
+
+    let mut inspected_stopped = quiet_failed;
+    inspected_stopped.can_discard = true;
+    assert!(inspected_stopped.needs_attention());
+
+    let mut drift_stopped = quiet_partial;
+    drift_stopped.has_source_drift = true;
+    assert!(drift_stopped.needs_attention());
+
+    // Defensive check: even a Paused + SourceChanged/ShareStopped snapshot hides bars/percentages.
+    let mut defensive_paused = sample_transfer(ReceiveTransferState::Paused, None);
+    defensive_paused.continuation = ReceiveContinuation::SourceChanged;
+    assert_eq!(defensive_paused.progress_fraction(), None);
+    assert!(!defensive_paused.shows_row_progress_bar());
+
+    // Completed transfers always report 100%.
+    let mut done = sample_transfer(ReceiveTransferState::Completed, None);
+    done.continuation = ReceiveContinuation::ShareStopped;
+    assert_eq!(done.progress_fraction(), Some(1.0));
+}
+
 fn sample_session(state: ReceiveSessionState) -> ReceiveSession {
     ReceiveSession {
         session_id: "rs:1".into(),

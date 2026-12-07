@@ -700,11 +700,11 @@ func TestShareStoppedPropagatesToPausedRetainedAndSettlingTransfers(t *testing.T
 	}
 
 	dlA := findView(stoppedSnap, "dl-a")
-	if dlA.Continuation != ReceiveContinuationShareStopped || dlA.CanResume || dlA.CanRedownload || !dlA.CanDiscard || dlA.RestartReusableBytes != 0 {
+	if dlA.State != ReceiveTransferFailed || dlA.Continuation != ReceiveContinuationShareStopped || dlA.CanResume || dlA.CanRedownload || !dlA.CanDiscard || dlA.RestartReusableBytes != 0 {
 		t.Fatalf("paused transfer should lock on share stop: %+v", dlA)
 	}
 	retSame := findView(stoppedSnap, retainedViewID(retainedOpID))
-	if retSame.Continuation != ReceiveContinuationShareStopped || retSame.CanResume || !retSame.CanDiscard || retSame.RestartReusableBytes != 0 {
+	if retSame.State != ReceiveTransferFailed || retSame.Continuation != ReceiveContinuationShareStopped || retSame.CanResume || !retSame.CanDiscard || retSame.RestartReusableBytes != 0 {
 		t.Fatalf("retained transfer for stopped share should stay share_stopped: %+v", retSame)
 	}
 	retOther := findView(stoppedSnap, retainedViewID(otherRetainedOpID))
@@ -713,18 +713,18 @@ func TestShareStoppedPropagatesToPausedRetainedAndSettlingTransfers(t *testing.T
 	}
 
 	// Release dl-b's pause settlement: even though its cancel result lacks ShareStopped,
-	// it must consult ShareInstance authority and settle non-retryable.
+	// it must consult ShareInstance authority and settle non-retryable without remaining Paused.
 	close(releaseSettlingPause)
 	settledSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == "dl-b" && r.State == ReceiveTransferPaused {
+			if r.OperationID == "dl-b" && r.State == ReceiveTransferFailed {
 				return true
 			}
 		}
 		return false
 	})
 	dlB := findView(settledSnap, "dl-b")
-	if dlB.Continuation != ReceiveContinuationShareStopped || dlB.CanResume || dlB.CanRedownload || dlB.RestartReusableBytes != 0 {
+	if dlB.State != ReceiveTransferFailed || dlB.Continuation != ReceiveContinuationShareStopped || dlB.CanResume || dlB.CanRedownload || dlB.RestartReusableBytes != 0 {
 		t.Fatalf("transfer settling after share stop must stay non-retryable: %+v", dlB)
 	}
 

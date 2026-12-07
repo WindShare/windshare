@@ -37,6 +37,13 @@ impl Desktop {
     }
 
     pub(crate) fn transfer_progress_facts(transfer: &ReceiveTransfer, locale: Language) -> String {
+        if transfer.continuation.cannot_continue_on_link()
+            && transfer.state != ReceiveTransferState::Completed
+            && transfer.published_files == 0
+            && transfer.completed_bytes == 0
+        {
+            return String::new();
+        }
         let mut parts = Vec::new();
         if transfer.retained && transfer.state != ReceiveTransferState::Completed {
             if transfer.published_files > 0 {

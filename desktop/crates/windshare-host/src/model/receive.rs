@@ -427,13 +427,35 @@ impl ReceiveTransfer {
         matches!(self.state, ReceiveTransferState::Paused) && self.error.is_some()
     }
 
+    /// True when an idle transfer ended solely because its share stopped and
+    /// its dead scratch checkpoint retired cleanly, leaving no error, cleanup
+    /// attention, source-drift notice, or item failures that require user action.
+    pub const fn is_quietly_share_stopped(&self) -> bool {
+        matches!(self.continuation, ReceiveContinuation::ShareStopped)
+            && self.attention.is_empty()
+            && self.error.is_none()
+            && self.item_failures.is_empty()
+            && self.omitted_item_failures == 0
+            && !self.has_source_drift
+            && !self.can_discard
+    }
+
     pub const fn needs_attention(&self) -> bool {
         !self.attention.is_empty()
-            || matches!(
+            || (matches!(
                 self.state,
                 ReceiveTransferState::Failed | ReceiveTransferState::Partial
-            )
+            ) && !self.is_quietly_share_stopped())
             || self.is_fault_paused()
+    }
+
+    /// True when a Transfers list row should display a live or paused progress bar.
+    /// Uncontinuable transfers (`ShareStopped`, `SourceChanged`) can never resume,
+    /// so they never present a frozen/paused bar.
+    pub const fn shows_row_progress_bar(&self) -> bool {
+        self.is_active()
+            || (matches!(self.state, ReceiveTransferState::Paused)
+                && !self.continuation.cannot_continue_on_link())
     }
 
     pub const fn has_details(&self) -> bool {
@@ -516,6 +538,12 @@ impl ReceiveTransfer {
     pub fn progress_fraction(&self) -> Option<f32> {
         if self.state == ReceiveTransferState::Completed {
             return Some(1.0);
+        }
+        // Uncontinuable transfers (ShareStopped, SourceChanged) can no longer
+        // advance toward completion; suppress percentages and bar fills so
+        // retired checkpoints never animate backward or display a dead 0%.
+        if self.continuation.cannot_continue_on_link() {
+            return None;
         }
         // Progressive folder discovery grows discovered_bytes as subdirectories
         // are scanned; suppress percentages until the total is settled so the

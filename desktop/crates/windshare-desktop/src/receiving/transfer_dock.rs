@@ -68,7 +68,10 @@ const fn dock_priority(transfer: &ReceiveTransfer) -> u8 {
         0
     } else if transfer.needs_attention() {
         1
-    } else if matches!(transfer.state, ReceiveTransferState::Paused) {
+    } else if matches!(
+        transfer.state,
+        ReceiveTransferState::Paused | ReceiveTransferState::Partial | ReceiveTransferState::Failed
+    ) {
         2
     } else {
         3

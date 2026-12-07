@@ -327,3 +327,52 @@ fn active_summary_aggregates_speed_and_skips_external_running() {
         None
     );
 }
+
+#[test]
+fn share_stopped_presentation_and_facts_never_show_paused_or_zero_denominator() {
+    let mut stopped_zero = sample_transfer("dl-zero", ReceiveTransferState::Failed);
+    stopped_zero.continuation = ReceiveContinuation::ShareStopped;
+    stopped_zero.completed_bytes = 0;
+    stopped_zero.discovered_bytes = 10_000;
+    stopped_zero.discovery_complete = true;
+    let p_zero = transfer_status_presentation(&stopped_zero);
+    assert!(matches!(p_zero.caption, Some(Text::TransferFailed)));
+    assert!(matches!(
+        p_zero.continuation_badge,
+        Some((Text::ShareEnded, Tone::Neutral))
+    ));
+    assert_eq!(
+        Desktop::transfer_progress_facts(&stopped_zero, Language::English),
+        ""
+    );
+
+    let mut stopped_partial = sample_transfer("dl-partial", ReceiveTransferState::Partial);
+    stopped_partial.continuation = ReceiveContinuation::ShareStopped;
+    stopped_partial.retained = true;
+    stopped_partial.published_files = 12;
+    stopped_partial.published_bytes = 48_000;
+    stopped_partial.completed_bytes = 48_000;
+    stopped_partial.discovery_complete = false;
+    let p_partial = transfer_status_presentation(&stopped_partial);
+    assert!(matches!(p_partial.caption, Some(Text::PartialTransfer)));
+    assert!(matches!(
+        p_partial.continuation_badge,
+        Some((Text::ShareEnded, Tone::Neutral))
+    ));
+    let facts = Desktop::transfer_progress_facts(&stopped_partial, Language::English);
+    assert!(facts.contains("12 files"), "unexpected facts: {facts}");
+
+    // Defensive check: a legacy Paused + ShareStopped snapshot still never prints "Paused".
+    let mut legacy_paused_zero = sample_transfer("dl-legacy-0", ReceiveTransferState::Paused);
+    legacy_paused_zero.continuation = ReceiveContinuation::ShareStopped;
+    assert!(matches!(
+        transfer_status_presentation(&legacy_paused_zero).caption,
+        Some(Text::TransferFailed)
+    ));
+    let mut legacy_paused_partial = legacy_paused_zero;
+    legacy_paused_partial.published_files = 3;
+    assert!(matches!(
+        transfer_status_presentation(&legacy_paused_partial).caption,
+        Some(Text::PartialTransfer)
+    ));
+}

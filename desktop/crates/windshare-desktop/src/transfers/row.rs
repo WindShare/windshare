@@ -36,8 +36,7 @@ impl Desktop {
         let completed = transfer.state == ReceiveTransferState::Completed;
         let fraction = (!completed).then(|| transfer.progress_fraction()).flatten();
         let percent = fraction.map(|ratio| format!("{:.0}%", (ratio * 100.0).trunc()));
-        let show_bar =
-            !completed && (transfer.is_active() || transfer.state == ReceiveTransferState::Paused);
+        let show_bar = transfer.shows_row_progress_bar();
         let motion = show_bar
             .then(|| self.receive_ui.transfer_motion.progress_motion(transfer))
             .flatten();
