@@ -156,8 +156,17 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 					t.Fatalf("in-flight discard must remain busy across concurrent refresh: %+v", r)
 				}
 			}
-			if res := app.execute(Request{ID: "4", Command: "receive_discard", OperationID: retainedViewID(opID)}); res.Error == nil {
-				t.Fatal("duplicate discard must be rejected while discard is in flight")
+			// A duplicate/replayed discard while already in flight must be an
+			// idempotent no-op without launching a second discardReceive worker.
+			if res := app.execute(Request{ID: "4", Command: "receive_discard", OperationID: retainedViewID(opID)}); res.Error != nil ||
+				res.Snapshot == nil || res.Snapshot.Revision != midSnap.Revision {
+				t.Fatalf("duplicate discard while in flight must be an unchanged-revision no-op, got %+v", res)
+			}
+			mu.Lock()
+			inFlightCalls := discardCalls
+			mu.Unlock()
+			if inFlightCalls != 1 {
+				t.Fatalf("duplicate discard spawned concurrent worker: discardCalls=%d, want 1", inFlightCalls)
 			}
 
 			close(releaseDiscard)
@@ -226,6 +235,7 @@ func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 		releaseDiscard = make(chan struct{})
 		settledLogged  = make(chan map[string]any, 1)
 		dirBScans      int
+		discardCalls   int
 		hasOpA         = true
 	)
 	app := newApplication("sess", dependencies{
@@ -269,6 +279,9 @@ func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 			}}}, nil
 		},
 		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			mu.Lock()
+			discardCalls++
+			mu.Unlock()
 			close(discardStarted)
 			<-releaseDiscard
 			mu.Lock()
@@ -308,8 +321,15 @@ func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 	if backSnap.Receives[0].CanDiscard {
 		t.Fatalf("opA must remain non-discardable after dirA->dirB->dirA switch while discard is in flight: %+v", backSnap.Receives[0])
 	}
-	if res := app.execute(Request{ID: "5", Command: "receive_discard", OperationID: retainedViewID(opA)}); res.Error == nil {
-		t.Fatal("duplicate discard after root round-trip must be rejected while in flight")
+	if res := app.execute(Request{ID: "5", Command: "receive_discard", OperationID: retainedViewID(opA)}); res.Error != nil ||
+		res.Snapshot == nil || res.Snapshot.Revision != backSnap.Revision {
+		t.Fatalf("duplicate discard after root round-trip must be an unchanged-revision no-op, got %+v", res)
+	}
+	mu.Lock()
+	callsDuringFlight := discardCalls
+	mu.Unlock()
+	if callsDuringFlight != 1 {
+		t.Fatalf("duplicate discard after root round-trip spawned concurrent worker: discardCalls=%d, want 1", callsDuringFlight)
 	}
 
 	// Switch back to dirB before dirA's discard finishes; settlement must clear

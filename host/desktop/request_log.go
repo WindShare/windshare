@@ -3,8 +3,10 @@ package desktop
 import (
 	"net/url"
 
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/core/urlhost"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/recovery"
 )
 
 type requestResultLog struct {
@@ -164,6 +166,43 @@ func (a *Application) logReceivePauseOverriddenLocked(
 		}
 	}
 	a.deps.log("host.receive_pause_overridden", fields)
+}
+
+func (a *Application) logReceiveCommandIdempotent(
+	command, operationID, reason string,
+	state ReceiveTransferState,
+) {
+	if a.deps.log == nil {
+		return
+	}
+	fields := map[string]any{
+		"command":      command,
+		"operation_id": operationID,
+		"reason":       reason,
+	}
+	if state != "" {
+		fields["state"] = state
+	}
+	a.deps.log("host.receive_command_idempotent", fields)
+}
+
+func (a *Application) logDiscardSettledWithError(
+	operationID string,
+	receiveOpID receivecontract.OperationID,
+	status recovery.DiscardStatus,
+	err error,
+) {
+	if a.deps.log == nil || err == nil {
+		return
+	}
+	f := engineFailure("discard_failed", err)
+	a.deps.log("host.receive_discard_settled_with_error", map[string]any{
+		"operation_id":         operationID,
+		"receive_operation_id": encodeIdentity(receiveOpID[:]),
+		"report_status":        string(status),
+		"error_code":           f.Code,
+		"engine_error_code":    f.EngineCode,
+	})
 }
 
 func (a *Application) logShareState(share Share) {

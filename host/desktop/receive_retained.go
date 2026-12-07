@@ -282,7 +282,7 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 				tr.err != nil || tr.needsInspection || tr.attention != "",
 			)
 		}
-		if tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" && !tr.receiveOpID.IsZero() && !tr.discarding {
+		if tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" && !tr.receiveOpID.IsZero() && !tr.discarding() {
 			a.retireStoppedTransferCheckpointLocked(tr)
 		}
 	}
@@ -376,18 +376,18 @@ func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecor
 // dead .windshare-tmp/<op>/ scratch container once its share has ended while
 // keeping the in-memory transfer row visible and one-click dismissible.
 func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferRecord) {
-	if a.deps.discardReceive == nil || tr.running() || tr.discarding ||
+	if a.deps.discardReceive == nil || tr.running() || tr.discarding() ||
 		!tr.hasRetainedCheckpoint || tr.receiveOpID.IsZero() {
 		return
 	}
-	tr.discarding = true
+	tr.discardKind = receiveDiscardAutoRetire
 	root := tr.destinationRoot
 	opID := tr.receiveOpID
 	a.work.Go(func() {
 		report, err := a.deps.discardReceive(a.lifetime, root, opID)
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		tr.discarding = false
+		tr.discardKind = receiveDiscardNone
 		if a.closing || a.receives[tr.id] != tr {
 			return
 		}
@@ -482,7 +482,11 @@ func (a *Application) discardRetainedLocked(ret *retainedReceiveRecord) error {
 	if ret.opID.IsZero() {
 		return errors.New("receive transfer has no retained partial data to discard")
 	}
-	if ret.running || a.isRetainedDiscardingLocked(ret.opID) {
+	if a.isRetainedDiscardingLocked(ret.opID) {
+		a.logReceiveCommandIdempotent("receive_discard", ret.viewID(), "already_discarding", "")
+		return nil
+	}
+	if ret.running {
 		return errors.New("receive transfer is busy")
 	}
 	if a.deps.discardReceive == nil {
@@ -569,14 +573,25 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 	if a.closing {
 		return engine.ErrClosed
 	}
+	if !validOperation(request.OperationID) {
+		return errors.New("operation_id must contain 1–128 bytes")
+	}
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
 		if ret := a.findRetainedByViewIDLocked(request.OperationID); ret != nil {
 			return a.discardRetainedLocked(ret)
 		}
-		return errors.New("receive transfer not found")
+		if a.deps.discardReceive == nil {
+			return errors.New("receive discard is unavailable in this host")
+		}
+		a.logReceiveCommandIdempotent("receive_discard", request.OperationID, "already_absent", "")
+		return nil
 	}
-	if tr.running() || tr.discarding {
+	if tr.discardKind == receiveDiscardManual {
+		a.logReceiveCommandIdempotent("receive_discard", request.OperationID, "already_discarding", tr.state)
+		return nil
+	}
+	if tr.running() || tr.discarding() {
 		return errors.New("receive transfer is busy")
 	}
 	if !tr.hasRetainedCheckpoint || tr.receiveOpID.IsZero() {
@@ -585,7 +600,7 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 	if a.deps.discardReceive == nil {
 		return errors.New("receive discard is unavailable in this host")
 	}
-	tr.discarding = true
+	tr.discardKind = receiveDiscardManual
 	tr.err = nil
 	root := tr.destinationRoot
 	opID := tr.receiveOpID
@@ -593,7 +608,7 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 		report, err := a.deps.discardReceive(a.lifetime, root, opID)
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		tr.discarding = false
+		tr.discardKind = receiveDiscardNone
 		if a.closing || a.receives[tr.id] != tr {
 			return
 		}
@@ -658,7 +673,7 @@ func (a *Application) syncOwnedReceiveAttentionLocked() {
 		}
 	}
 	for _, tr := range a.receives {
-		if tr.running() || tr.discarding || tr.state == ReceiveTransferCompleted || tr.receiveOpID.IsZero() {
+		if tr.running() || tr.discarding() || tr.state == ReceiveTransferCompleted || tr.receiveOpID.IsZero() {
 			continue
 		}
 		ret, ok := retainedByOp[tr.receiveOpID]
@@ -713,25 +728,6 @@ func isRetainedOperationAbsentError(err error) bool {
 		return false
 	}
 	return isMissingRetainedRootError(err)
-}
-
-func (a *Application) logDiscardSettledWithError(
-	operationID string,
-	receiveOpID receivecontract.OperationID,
-	status recovery.DiscardStatus,
-	err error,
-) {
-	if a.deps.log == nil || err == nil {
-		return
-	}
-	f := engineFailure("discard_failed", err)
-	a.deps.log("host.receive_discard_settled_with_error", map[string]any{
-		"operation_id":         operationID,
-		"receive_operation_id": encodeIdentity(receiveOpID[:]),
-		"report_status":        string(status),
-		"error_code":           f.Code,
-		"engine_error_code":    f.EngineCode,
-	})
 }
 
 func isMissingRetainedRootError(err error) bool {

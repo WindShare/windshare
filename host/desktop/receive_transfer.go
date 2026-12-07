@@ -30,6 +30,8 @@ type receiveRestartRequest struct {
 
 type receiveTransferRecord struct {
 	id                    string
+	hasRequestDigest      bool
+	requestDigest         [32]byte
 	sessionID             string
 	shareInstance         catalog.ShareInstance
 	singleFileShare       bool
@@ -67,7 +69,7 @@ type receiveTransferRecord struct {
 	// were never resumed in this session (e.g. auto-retired on ShareStopped) so
 	// they stay in Transfers without attaching to the live Receive stage.
 	retainedOrigin       bool
-	discarding           bool
+	discardKind          receiveDiscardKind
 	pauseRequested       bool
 	err                  *Failure
 	itemFailures         []ReceiveItemFailureView
@@ -75,6 +77,7 @@ type receiveTransferRecord struct {
 	nameAdjustmentsCount uint64
 
 	admitting       bool
+	activeAdmission engine.ReceiveOutputAdmission
 	admitCancel     context.CancelFunc
 	task            receiveTaskHandle
 	attachedSession *receiveSessionRecord
@@ -85,13 +88,22 @@ func (tr *receiveTransferRecord) running() bool {
 	return tr.admitting || tr.task != nil
 }
 
+func (tr *receiveTransferRecord) discarding() bool {
+	return tr.discardKind != receiveDiscardNone
+}
+
 func (a *Application) receivePauseLocked(request Request) error {
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
 		return errors.New("receive transfer not found")
 	}
 	if !tr.running() {
-		return errors.New("receive transfer is not active")
+		a.logReceiveCommandIdempotent("receive_pause", request.OperationID, "already_inactive", tr.state)
+		return nil
+	}
+	if tr.pauseRequested && tr.restartOnSettle == nil {
+		a.logReceiveCommandIdempotent("receive_pause", request.OperationID, "already_pausing", tr.state)
+		return nil
 	}
 	tr.pauseRequested = true
 	tr.restartOnSettle = nil
@@ -121,15 +133,20 @@ func (a *Application) receiveResumeLocked(request Request) error {
 		}
 		return errors.New("receive transfer not found")
 	}
+	if tr.running() && !tr.pauseRequested && (!hasOverride || tr.connectivity == overrideConn) {
+		a.logReceiveCommandIdempotent("receive_resume", request.OperationID, "already_running", tr.state)
+		return nil
+	}
+	if tr.state == ReceiveTransferCompleted {
+		a.logReceiveCommandIdempotent("receive_resume", request.OperationID, "already_completed", tr.state)
+		return nil
+	}
 	if err := a.checkReceiveRestartableLocked(tr, "receive transfer cannot be resumed because the share ended"); err != nil {
 		return err
 	}
 	if tr.needsInspection && !tr.hasRetainedCheckpoint &&
 		tr.err != nil && tr.err.EngineCode == string(engine.FailureOutputNeedsAttention) {
 		return receiveNeedsAttentionError()
-	}
-	if tr.state == ReceiveTransferCompleted {
-		return errors.New("receive transfer is already completed")
 	}
 	if !tr.canRetry {
 		return errors.New("receive transfer cannot be resumed")
@@ -162,6 +179,15 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	if !ok {
 		return errors.New("receive transfer not found")
 	}
+	connectivityMatches := !hasOverride || tr.connectivity == overrideConn
+	if tr.discardKind == receiveDiscardForRedownload && connectivityMatches {
+		a.logReceiveCommandIdempotent("receive_redownload", request.OperationID, "already_discarding_for_redownload", tr.state)
+		return nil
+	}
+	if tr.running() && !tr.pauseRequested && tr.activeAdmission == engine.ReceiveRedownload && connectivityMatches {
+		a.logReceiveCommandIdempotent("receive_redownload", request.OperationID, "already_running_redownload", tr.state)
+		return nil
+	}
 	if err := a.checkReceiveRestartableLocked(tr, "share has ended"); err != nil {
 		return err
 	}
@@ -181,7 +207,7 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 		// Retire the replaced unresumable scratch operation before starting a
 		// fresh redownload so temporary files are never silently stranded.
 		prevState := tr.state
-		tr.discarding = true
+		tr.discardKind = receiveDiscardForRedownload
 		tr.err = nil
 		tr.state = ReceiveTransferPreparing
 		a.work.Go(func() {
@@ -197,7 +223,7 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 }
 
 func (a *Application) checkReceiveRestartableLocked(tr *receiveTransferRecord, stoppedMessage string) error {
-	if tr.running() || tr.discarding {
+	if tr.running() || tr.discarding() {
 		return errors.New("receive transfer is busy")
 	}
 	if tr.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
@@ -219,7 +245,7 @@ func (a *Application) settleRedownloadDiscardLocked(
 	report recovery.DiscardReport,
 	discardErr error,
 ) {
-	tr.discarding = false
+	tr.discardKind = receiveDiscardNone
 	if a.closing || a.receives[tr.id] != tr {
 		return
 	}
@@ -330,30 +356,6 @@ func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
 	a.launchReceiveTransferLocked(tr, engine.ReceiveRedownload, candidate)
 }
 
-func (a *Application) receiveDismissLocked(request Request) error {
-	tr, ok := a.receives[request.OperationID]
-	if !ok {
-		return errors.New("receive transfer not found")
-	}
-	if tr.running() || tr.discarding {
-		return errors.New("active receive transfer cannot be dismissed")
-	}
-	if tr.hasRetainedCheckpoint {
-		return errors.New("transfer with retained partial data must be discarded instead of dismissed")
-	}
-	delete(a.receives, tr.id)
-	return nil
-}
-
-func (a *Application) receiveClearCompletedLocked() error {
-	for id, tr := range a.receives {
-		if tr.state == ReceiveTransferCompleted && !tr.running() && !tr.discarding && !tr.hasRetainedCheckpoint {
-			delete(a.receives, id)
-		}
-	}
-	return nil
-}
-
 func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
 	tr.pauseRequested = false
 	tr.err = nil
@@ -384,6 +386,7 @@ func (a *Application) launchReceiveTransferLocked(
 	}
 	admitCtx, admitCancel := context.WithCancel(a.lifetime)
 	tr.admitting = true
+	tr.activeAdmission = admission
 	tr.admitCancel = admitCancel
 	tr.attachedSession = attached
 
@@ -426,6 +429,7 @@ func (a *Application) launchReceiveTransferLocked(
 }
 
 func (a *Application) settleReceiveStartFailureLocked(tr *receiveTransferRecord, startErr error) {
+	tr.activeAdmission = 0
 	a.detachTransferSessionLocked(tr)
 	tr.continuation = a.resolveTransferContinuationLocked(tr, isShareStoppedError(startErr), false)
 	if tr.continuation.cannotContinueOnLink() {
@@ -538,6 +542,7 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result *engine.TaskResult[engine.ReceiveResult]) {
 	// Terminal settlement: detach from session exactly once and freeze terminal flags.
 	tr.task = nil
+	tr.activeAdmission = 0
 	tr.bytesPerSecond = 0
 	a.detachTransferSessionLocked(tr)
 

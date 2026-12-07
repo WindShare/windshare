@@ -117,7 +117,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	}
 	switch tr.state {
 	case ReceiveTransferPreparing, ReceiveTransferDownloading, ReceiveTransferReconnecting:
-		view.CanPause = !tr.discarding
+		view.CanPause = !tr.discarding()
 	case ReceiveTransferPausing:
 	case ReceiveTransferCompleted:
 		view.CanDismiss = true
@@ -126,10 +126,10 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		// cancelled transfers share the same retryability and retention rules.
 		hasAttention := tr.attention != ""
 		unownedInspection := tr.needsInspection && !tr.hasRetainedCheckpoint
-		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !hasAttention && !tr.discarding
-		view.CanRedownload = !continuation.cannotContinueOnLink() && !hasAttention && !unownedInspection && !tr.discarding
-		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
-		view.CanDismiss = !tr.discarding && !tr.hasRetainedCheckpoint
+		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !hasAttention && !tr.discarding()
+		view.CanRedownload = !continuation.cannotContinueOnLink() && !hasAttention && !unownedInspection && !tr.discarding()
+		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding()
+		view.CanDismiss = !tr.discarding() && !tr.hasRetainedCheckpoint
 	}
 	return view
 }
