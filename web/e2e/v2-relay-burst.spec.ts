@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { capabilityUrl, DirectProductStack } from './fixtures/direct-product-stack'
+import { installPortableRelayCapabilities } from './fixtures/portable-relay-capabilities'
 import { decodeDeliveryJoin, type RelayReceiveCapacity } from '../src/transport/relay/delivery-handshake-codec'
 import { decodeDeliveryConsumed, type RelayDeliveryConsumed } from '../src/transport/relay/delivery-consumed-codec'
 
@@ -27,14 +28,7 @@ test('a production-size relay burst preserves the session and downloaded bytes',
   })
   // The relay must sustain native block geometry on its own. A tiny fixture or
   // a warmed direct lane would hide a queue-overflow/reconnect loop.
-  await page.addInitScript(() => {
-    Object.defineProperties(window, {
-      RTCPeerConnection: { configurable: true, value: undefined },
-      showDirectoryPicker: { configurable: true, value: undefined },
-      showSaveFilePicker: { configurable: true, value: undefined },
-    })
-    Object.defineProperty(navigator.storage, 'getDirectory', { configurable: true, value: undefined })
-  })
+  await installPortableRelayCapabilities(page)
   await stack.start()
   try {
     const file = await stack.createFile('relay-burst.bin', payload)

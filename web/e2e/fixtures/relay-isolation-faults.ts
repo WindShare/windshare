@@ -1,5 +1,7 @@
 import type { Page } from '@playwright/test'
 
+import { installPortableRelayCapabilities } from './portable-relay-capabilities'
+
 export interface RelaySocketSnapshot {
   readonly opened: number
   readonly closed: number
@@ -21,13 +23,8 @@ declare global {
 }
 
 export async function installRelayIsolationFaults(page: Page): Promise<void> {
+  await installPortableRelayCapabilities(page)
   await page.addInitScript(() => {
-    Object.defineProperties(window, {
-      RTCPeerConnection: { configurable: true, value: undefined },
-      showDirectoryPicker: { configurable: true, value: undefined },
-      showSaveFilePicker: { configurable: true, value: undefined },
-    })
-    Object.defineProperty(navigator.storage, 'getDirectory', { configurable: true, value: undefined })
     const NativeWebSocket = window.WebSocket
     let feedbackDelay = 0
     let threshold = Number.POSITIVE_INFINITY

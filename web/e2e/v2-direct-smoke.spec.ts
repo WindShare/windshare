@@ -24,6 +24,7 @@ import {
   assertRetainedDirectoryDownload,
   RETAINED_DIRECTORY_CAPABILITY_KEY,
 } from './fixtures/retained-directory-smoke'
+import { installPortableRelayCapabilities } from './fixtures/portable-relay-capabilities'
 import { assertSourceInvalidationRecovery } from './fixtures/source-invalidation-smoke'
 
 const DIRECTORY_NAME = 'micro-share'
@@ -58,21 +59,11 @@ test('receives and recovers downloads through the real sender and relay', async 
 
     // The portable path avoids an operating-system picker while still exercising
     // the production UI, output authority, ZIP writer, and browser download.
-    await page.addInitScript((retainedCapabilityKey) => {
-      Object.defineProperties(window, {
-        // The ordinary smoke owns the relay product path; weekly hot-switch owns
-        // native peer negotiation, so an external STUN dependency cannot delay CI.
-        RTCPeerConnection: { configurable: true, value: undefined },
-        showDirectoryPicker: { configurable: true, value: undefined },
-        showSaveFilePicker: { configurable: true, value: undefined },
-      })
-      if (typeof navigator.storage !== 'undefined' && window.sessionStorage.getItem(retainedCapabilityKey) !== 'enabled') {
-        Object.defineProperty(navigator.storage, 'getDirectory', {
-          configurable: true,
-          value: undefined,
-        })
-      }
-    }, RETAINED_DIRECTORY_CAPABILITY_KEY)
+    // The ordinary smoke owns the relay product path; weekly hot-switch owns
+    // native peer negotiation, so an external STUN dependency cannot delay CI.
+    await installPortableRelayCapabilities(page, {
+      retainOpfsSessionStorageKey: RETAINED_DIRECTORY_CAPABILITY_KEY,
+    })
     const navigationUrl = capabilityUrl(share)
     redactor = createCapabilityRedactor({
       completeUrl: navigationUrl,
