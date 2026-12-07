@@ -7,6 +7,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/pion/logging"
 )
 
 type framedPacket struct {
@@ -18,9 +20,21 @@ type framedTCPConn struct {
 	conn       net.Conn
 	remoteAddr net.Addr
 	remoteKey  string
-	writeMu    sync.Mutex
-	closeOnce  sync.Once
-	closeErr   error
+
+	// writeMu serializes RFC 4571 frames onto conn and may be held across
+	// blocking socket writes. Control operations (Close, SetWriteDeadline)
+	// must never acquire writeMu so they can interrupt a blocked Write.
+	writeMu     sync.Mutex
+	writeClosed bool
+
+	// deadlineMu serializes SetWriteDeadline independently of writeMu so
+	// stale deadlines from racing attachConn/setWriteDeadline calls cannot
+	// overwrite newer ones without ever blocking behind an in-flight Write.
+	deadlineMu  sync.Mutex
+	deadlineSeq uint64
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (f *framedTCPConn) close() error {
@@ -30,11 +44,22 @@ func (f *framedTCPConn) close() error {
 	return f.closeErr
 }
 
+func (f *framedTCPConn) applyWriteDeadline(t time.Time, seq uint64) error {
+	f.deadlineMu.Lock()
+	defer f.deadlineMu.Unlock()
+	if seq <= f.deadlineSeq {
+		return nil
+	}
+	f.deadlineSeq = seq
+	return f.conn.SetWriteDeadline(t)
+}
+
 type tcpPacketConnConfig struct {
 	localAddr     *net.TCPAddr
 	queueCapacity int
 	maxConns      int
 	now           func() time.Time
+	logger        logging.LeveledLogger
 	onClose       func(*tcpPacketConn)
 }
 
@@ -45,16 +70,18 @@ type tcpPacketConn struct {
 	recvCh    chan framedPacket
 	maxConns  int
 	now       func() time.Time
+	logger    logging.LeveledLogger
 	onClose   func(*tcpPacketConn)
 
 	closedCh chan struct{}
 	doneCh   chan struct{}
 
-	mu            sync.Mutex
-	closed        bool
-	refs          int
-	writeDeadline time.Time
-	conns         map[string]*framedTCPConn
+	mu               sync.Mutex
+	closed           bool
+	refs             int
+	writeDeadline    time.Time
+	writeDeadlineSeq uint64
+	conns            map[string]*framedTCPConn
 
 	wg sync.WaitGroup
 }
@@ -77,6 +104,7 @@ func newTCPPacketConn(cfg tcpPacketConnConfig) *tcpPacketConn {
 		recvCh:    make(chan framedPacket, queueCap),
 		maxConns:  maxConns,
 		now:       now,
+		logger:    cfg.logger,
 		onClose:   cfg.onClose,
 		closedCh:  make(chan struct{}),
 		doneCh:    make(chan struct{}),
@@ -114,18 +142,25 @@ func (c *tcpPacketConn) attachConn(conn net.Conn, remoteAddr net.Addr) (*framedT
 		c.mu.Unlock()
 		return nil, fmt.Errorf("%w: %d", errTCPConnLimitReached, c.maxConns)
 	}
+	writeDeadline := c.writeDeadline
+	writeDeadlineSeq := c.writeDeadlineSeq
 	entry := &framedTCPConn{
 		conn:       conn,
 		remoteAddr: remoteAddr,
 		remoteKey:  remoteKey,
 	}
+	if writeDeadline.IsZero() {
+		// Newly accepted sockets already have a zero write deadline, so recording
+		// the current sequence skips a redundant SetWriteDeadline call while
+		// still rejecting any older concurrent update.
+		entry.deadlineSeq = writeDeadlineSeq
+	}
 	c.conns[remoteKey] = entry
-	writeDeadline := c.writeDeadline
 	c.wg.Add(1)
 	c.mu.Unlock()
 
 	if !writeDeadline.IsZero() {
-		_ = conn.SetWriteDeadline(writeDeadline)
+		_ = entry.applyWriteDeadline(writeDeadline, writeDeadlineSeq)
 	}
 	return entry, nil
 }
@@ -220,8 +255,29 @@ func (c *tcpPacketConn) writeTo(payload []byte, remoteAddr net.Addr) (int, error
 		return 0, io.ErrClosedPipe
 	}
 	entry.writeMu.Lock()
-	defer entry.writeMu.Unlock()
-	return writeStreamingPacket(entry.conn, payload)
+	if entry.writeClosed {
+		entry.writeMu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	written, desynced, err := writeStreamingPacket(entry.conn, payload)
+	if desynced {
+		// Close before unlocking writeMu so any queued writer on this socket
+		// cannot push another frame onto the desynchronized RFC 4571 stream.
+		entry.writeClosed = true
+		_ = entry.close()
+	}
+	entry.writeMu.Unlock()
+
+	if desynced {
+		if c.logger != nil {
+			c.logger.Warnf(
+				"passive ICE-TCP closing desynchronized stream on %s to %s after partial write (%d-byte payload): %v",
+				c.localAddr, entry.remoteAddr, len(payload), err,
+			)
+		}
+		c.detachAndCloseConn(entry)
+	}
+	return written, err
 }
 
 func (c *tcpPacketConn) setWriteDeadline(t time.Time) error {
@@ -230,6 +286,8 @@ func (c *tcpPacketConn) setWriteDeadline(t time.Time) error {
 		c.mu.Unlock()
 		return io.ErrClosedPipe
 	}
+	c.writeDeadlineSeq++
+	seq := c.writeDeadlineSeq
 	c.writeDeadline = t
 	conns := make([]*framedTCPConn, 0, len(c.conns))
 	for _, entry := range c.conns {
@@ -239,7 +297,7 @@ func (c *tcpPacketConn) setWriteDeadline(t time.Time) error {
 
 	var firstErr error
 	for _, entry := range conns {
-		if err := entry.conn.SetWriteDeadline(t); firstErr == nil && err != nil {
+		if err := entry.applyWriteDeadline(t, seq); firstErr == nil && err != nil {
 			firstErr = err
 		}
 	}

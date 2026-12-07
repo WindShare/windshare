@@ -460,6 +460,7 @@ func (m *passiveTCPMux) newPacketConnLocked(key tcpConnKey, localIP net.IP) *tcp
 		queueCapacity: m.readQueueCapacity,
 		maxConns:      m.maxSocketsPerUfrag,
 		now:           m.now,
+		logger:        m.logger,
 		onClose: func(closed *tcpPacketConn) {
 			m.mu.Lock()
 			if m.conns[key] == closed {
@@ -571,9 +572,12 @@ func readStreamingPacket(conn net.Conn, buf []byte) (int, error) {
 
 // writeStreamingPacket writes one RFC 4571 §2 length-prefixed packet in a
 // single Write call so header and payload are not split across TCP segments.
-func writeStreamingPacket(conn net.Conn, payload []byte) (int, error) {
+// It reports desynced=true whenever a partial frame entered the byte stream
+// (n > 0 && n != total), because RFC 4571 has no resync marker and any further
+// write on that TCP stream would corrupt framing permanently.
+func writeStreamingPacket(conn net.Conn, payload []byte) (written int, desynced bool, err error) {
 	if len(payload) > math.MaxUint16 {
-		return 0, errTCPPacketTooLarge
+		return 0, false, errTCPPacketTooLarge
 	}
 	total := rfc4571HeaderBytes + len(payload)
 	var stack [tcpWriteStackBufferBytes]byte
@@ -586,11 +590,17 @@ func writeStreamingPacket(conn net.Conn, payload []byte) (int, error) {
 	binary.BigEndian.PutUint16(frame[:rfc4571HeaderBytes], uint16(len(payload)))
 	copy(frame[rfc4571HeaderBytes:], payload)
 	n, err := conn.Write(frame)
+	if n > 0 && n != total {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return 0, true, err
+	}
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if n != total {
-		return 0, io.ErrShortWrite
+		return 0, false, io.ErrShortWrite
 	}
-	return len(payload), nil
+	return len(payload), false, nil
 }
