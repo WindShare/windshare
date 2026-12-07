@@ -2,7 +2,9 @@ use crate::{
     localization::Text,
     model::{Transfer, TransferState},
 };
-use windshare_host::{ReceiveContentPath, ReceiveTransfer, ReceiveTransferState};
+use windshare_host::{
+    ReceiveContentPath, ReceiveContinuation, ReceiveTransfer, ReceiveTransferState,
+};
 use windshare_ui::Tone;
 
 #[cfg(test)]
@@ -221,13 +223,24 @@ pub struct TransferStatusPresentation {
     pub caption: Option<Text>,
     pub route: Option<ReceiveContentPath>,
     pub status_badge: Option<(Text, Tone)>,
-    pub share_ended: bool,
+    pub continuation_badge: Option<(Text, Tone)>,
+}
+
+/// Chooses the discard button tooltip/label for transfers that still own
+/// on-disk scratch state (`can_discard == true`). Uncontinuable records whose
+/// checkpoints already auto-retired use `can_dismiss` instead, so any
+/// remaining discard action genuinely removes or retries cleanup of disk data.
+pub fn discard_action_tooltip(transfer: &ReceiveTransfer) -> Text {
+    if transfer.is_cleanup_pending() {
+        Text::RetryCleanup
+    } else {
+        Text::DiscardPartial
+    }
 }
 
 /// Derives non-overlapping status text and badges so attention states
 /// (`cleanup_pending`, `needs_attention`) never render duplicated labels.
 pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatusPresentation {
-    let share_ended = transfer.share_stopped && !transfer.is_active();
     let route = transfer
         .is_active()
         .then_some(transfer.content_path)
@@ -238,31 +251,52 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
             caption: Some(Text::RunningElsewhere),
             route: None,
             status_badge: None,
-            share_ended: false,
+            continuation_badge: None,
         };
     }
-    if transfer.needs_link {
+
+    let inactive_non_completed =
+        !transfer.is_active() && transfer.state != ReceiveTransferState::Completed;
+    let status_badge = if transfer.is_cleanup_pending() {
+        Some((Text::NeedsCleanup, Tone::Peach))
+    } else if !transfer.attention.is_empty() {
+        Some((Text::NeedsAttention, Tone::Rose))
+    } else {
+        None
+    };
+    let continuation_badge = if inactive_non_completed {
+        match transfer.continuation {
+            ReceiveContinuation::ShareStopped => Some((Text::ShareEnded, Tone::Neutral)),
+            ReceiveContinuation::SourceChanged => {
+                // Keep link-exhaustion visible alongside cleanup/attention badges,
+                // demoting tone to Neutral so two warm status pills do not compete.
+                let tone = if status_badge.is_some() {
+                    Tone::Neutral
+                } else {
+                    Tone::Peach
+                };
+                Some((Text::NewLinkNeeded, tone))
+            }
+            ReceiveContinuation::Ready | ReceiveContinuation::ReopenNeeded => None,
+        }
+    } else {
+        None
+    };
+
+    if status_badge.is_some() {
+        return TransferStatusPresentation {
+            caption: None,
+            route: None,
+            status_badge,
+            continuation_badge,
+        };
+    }
+    if transfer.continuation.needs_reopen() && !transfer.is_active() {
         return TransferStatusPresentation {
             caption: Some(Text::OpenLinkToResume),
             route: None,
             status_badge: None,
-            share_ended,
-        };
-    }
-    if transfer.attention == "cleanup_pending" {
-        return TransferStatusPresentation {
-            caption: None,
-            route: None,
-            status_badge: Some((Text::NeedsCleanup, Tone::Peach)),
-            share_ended,
-        };
-    }
-    if !transfer.attention.is_empty() {
-        return TransferStatusPresentation {
-            caption: None,
-            route: None,
-            status_badge: Some((Text::NeedsAttention, Tone::Rose)),
-            share_ended,
+            continuation_badge: None,
         };
     }
     let caption = match transfer.state {
@@ -270,6 +304,13 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
         ReceiveTransferState::Downloading => Text::Transferring,
         ReceiveTransferState::Reconnecting => Text::Reconnecting,
         ReceiveTransferState::Pausing => Text::Pausing,
+        ReceiveTransferState::Paused if transfer.continuation.cannot_continue_on_link() => {
+            if transfer.published_files > 0 && transfer.error.is_none() {
+                Text::PartialTransfer
+            } else {
+                Text::TransferFailed
+            }
+        }
         ReceiveTransferState::Paused => Text::Paused,
         ReceiveTransferState::Completed => Text::Complete,
         ReceiveTransferState::Partial => Text::PartialTransfer,
@@ -280,6 +321,6 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
         caption: Some(caption),
         route,
         status_badge: None,
-        share_ended,
+        continuation_badge,
     }
 }

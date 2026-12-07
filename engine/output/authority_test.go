@@ -18,10 +18,15 @@ func TestLookupCannotClaimReopenedWorkWithoutAnOutputOperation(t *testing.T) {
 	if (Operation{}).Valid() {
 		t.Fatal("empty output state accepted")
 	}
+	var blocking receivecontract.OperationID
+	blocking[0] = 0x51
 	for _, invalid := range []Lookup{
 		{Kind: OutputLookupCreateReady},
+		{Kind: OutputLookupCreateReady, Reservation: reservationFixture{}, BlockingOperation: blocking},
 		{Kind: OutputLookupNotFound, Reservation: reservationFixture{}},
+		{Kind: OutputLookupNotFound, BlockingOperation: blocking},
 		{Kind: OutputLookupAlreadyRunning, Reservation: reservationFixture{}},
+		{Kind: OutputLookupAmbiguous, BlockingOperation: blocking},
 		{Kind: OutputLookupReopened},
 		{Kind: 255, Reservation: reservationFixture{}},
 	} {
@@ -33,12 +38,18 @@ func TestLookupCannotClaimReopenedWorkWithoutAnOutputOperation(t *testing.T) {
 		{Kind: OutputLookupCreateReady, Reservation: reservationFixture{}},
 		{Kind: OutputLookupNotFound},
 		{Kind: OutputLookupAlreadyRunning},
+		{Kind: OutputLookupAlreadyRunning, BlockingOperation: blocking},
 		{Kind: OutputLookupNeedsAttention},
+		{Kind: OutputLookupNeedsAttention, Attention: AttentionCleanup, BlockingOperation: blocking},
 		{Kind: OutputLookupAmbiguous},
 	} {
 		if !valid.Valid() {
 			t.Fatalf("valid lookup rejected: %+v", valid)
 		}
+	}
+	runningErr := &AlreadyRunningError{Operation: blocking}
+	if !errors.Is(runningErr, ErrOperationAlreadyRunning) || runningErr.Operation != blocking {
+		t.Fatalf("AlreadyRunningError contract broken: %v", runningErr)
 	}
 }
 

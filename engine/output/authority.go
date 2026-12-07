@@ -56,7 +56,6 @@ func (summary NameAdjustmentSummary) Clone() NameAdjustmentSummary {
 }
 
 var ErrContract = errors.New("receive output authority violated its contract")
-var ErrShareStopped = errors.New("retained output belongs to a stopped share")
 var ErrOperationAlreadyRunning = errors.New("receive output operation is already running")
 var ErrOperationAmbiguous = errors.New("receive output operation ownership is ambiguous")
 
@@ -78,7 +77,9 @@ const (
 type OperationControl interface {
 	// Idle reports whether this binding still owns the operation between output sessions.
 	Idle() bool
-	RecordShareStopped(context.Context) error
+	// CleanupPending reports whether retiring this operation's scratch control
+	// directory failed and requires later cleanup.
+	CleanupPending() bool
 	Discard(context.Context) error
 	// NameAdjustments returns a bounded value snapshot of compatible-name
 	// repairs made for this operation. It remains readable after terminal close.
@@ -102,28 +103,49 @@ type Reservation interface {
 	Create(context.Context, receivecontract.ArtifactSpec) (Operation, error)
 }
 
-// AttentionError preserves an admission reason through application settlement.
-type AttentionError struct{ Reason AttentionReason }
+// AttentionError preserves an admission reason and optional blocking persisted
+// operation ID through application settlement without claiming ownership of it.
+type AttentionError struct {
+	Reason    AttentionReason
+	Operation receivecontract.OperationID
+}
 
 func (err *AttentionError) Error() string {
 	return "retained output needs attention: " + string(err.Reason)
 }
 
+// AlreadyRunningError preserves the existing running operation ID when
+// destination admission rejects a duplicate start or creation re-check.
+type AlreadyRunningError struct {
+	Operation receivecontract.OperationID
+}
+
+func (err *AlreadyRunningError) Error() string {
+	return ErrOperationAlreadyRunning.Error()
+}
+
+func (err *AlreadyRunningError) Unwrap() error {
+	return ErrOperationAlreadyRunning
+}
+
 type Lookup struct {
-	Attention   AttentionReason
-	Kind        LookupKind
-	Operation   Operation
-	Reservation Reservation
+	Attention         AttentionReason
+	Kind              LookupKind
+	Operation         Operation
+	BlockingOperation receivecontract.OperationID
+	Reservation       Reservation
 }
 
 func (lookup Lookup) Valid() bool {
 	switch lookup.Kind {
 	case OutputLookupCreateReady:
-		return !lookup.Operation.Valid() && lookup.Reservation != nil
-	case OutputLookupNotFound, OutputLookupAlreadyRunning, OutputLookupNeedsAttention, OutputLookupAmbiguous:
+		return !lookup.Operation.Valid() && lookup.Reservation != nil && lookup.BlockingOperation.IsZero()
+	case OutputLookupNotFound, OutputLookupAmbiguous:
+		return !lookup.Operation.Valid() && lookup.Reservation == nil && lookup.BlockingOperation.IsZero()
+	case OutputLookupAlreadyRunning, OutputLookupNeedsAttention:
 		return !lookup.Operation.Valid() && lookup.Reservation == nil
 	case OutputLookupReopened:
-		return lookup.Operation.Valid() && lookup.Reservation == nil
+		return lookup.Operation.Valid() && lookup.Reservation == nil && lookup.BlockingOperation.IsZero()
 	default:
 		return false
 	}

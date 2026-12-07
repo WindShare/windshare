@@ -243,6 +243,26 @@ func (session *ReceiveSession) ListDirectoryPage(
 	return session.internal.ListDirectoryPage(ctx, directory, pageIndex, forceRefresh)
 }
 
+// BrowseErrorRetryable reports whether retrying a failed directory browse on
+// this live share link can plausibly succeed.
+func BrowseErrorRetryable(err error) bool {
+	if err == nil || !receive.BrowseErrorRetryable(err) {
+		return false
+	}
+	if described, ok := DescribeFailure(err); ok {
+		switch described.Code {
+		case FailureSourceChanged,
+			FailureShareStopped,
+			FailureRelayStopped,
+			FailureRelayNotFound,
+			FailureRelayAccessDenied,
+			FailureCapabilityInvalid:
+			return false
+		}
+	}
+	return true
+}
+
 func (session *ReceiveSession) StreamFilePreview(
 	ctx context.Context,
 	request FilePreviewRequest,

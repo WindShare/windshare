@@ -3,8 +3,9 @@ use super::{
     host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
 };
 use windshare_host::{
-    Failure, Model, ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveSessionState,
-    ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    Failure, Model, PendingReceiveTarget, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind,
+    ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
 };
 
 fn single_file_session(share_instance: &str, state: ReceiveSessionState) -> ReceiveSession {
@@ -32,6 +33,7 @@ fn single_file_session(share_instance: &str, state: ReceiveSessionState) -> Rece
             size: Some(4_096),
             modified_at_ms: None,
         }),
+        single_file_source_changed: false,
         page_error: None,
         error: None,
     }
@@ -49,7 +51,7 @@ fn transfer(
         session_id: "rs:1".into(),
         share_instance: share.into(),
         retained: false,
-        needs_link: false,
+        continuation: ReceiveContinuation::Ready,
         external_running: false,
         attention: String::new(),
         name: "video.mp4".into(),
@@ -71,7 +73,6 @@ fn transfer(
         discovery_complete: true,
         counters_exact: true,
         source_omitted_entries: 0,
-        share_stopped: false,
         has_source_drift: false,
         can_pause: state.is_active(),
         can_resume: false,
@@ -138,8 +139,42 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
         "d.bin",
         ReceiveTransferState::Paused,
     );
-    stopped.share_stopped = true;
+    stopped.continuation = ReceiveContinuation::ShareStopped;
     assert_eq!(transfer_to_entry_badge(&stopped), None);
+
+    let mut drift_exhausted =
+        transfer("dl-drift", "inst-a", "e.bin", ReceiveTransferState::Partial);
+    drift_exhausted.has_source_drift = true;
+    drift_exhausted.continuation = ReceiveContinuation::SourceChanged;
+    drift_exhausted.can_redownload = true;
+    assert_eq!(
+        transfer_to_entry_badge(&drift_exhausted),
+        Some(EntryTransferBadge::NeedsNewLink {
+            reveal_target: None,
+        })
+    );
+
+    let mut drift_partial_dir = transfer(
+        "dl-drift-dir",
+        "inst-a",
+        "photos",
+        ReceiveTransferState::Partial,
+    );
+    drift_partial_dir.kind = ReceiveTransferKind::Directory;
+    drift_partial_dir.destination = "/tmp/photos".into();
+    drift_partial_dir.published_files = 3;
+    drift_partial_dir.has_source_drift = true;
+    drift_partial_dir.continuation = ReceiveContinuation::SourceChanged;
+    assert_eq!(
+        transfer_to_entry_badge(&drift_partial_dir),
+        Some(EntryTransferBadge::NeedsNewLink {
+            reveal_target: Some("/tmp/photos".into()),
+        })
+    );
+
+    let mut drift_cancelled = drift_exhausted;
+    drift_cancelled.state = ReceiveTransferState::Cancelled;
+    assert_eq!(transfer_to_entry_badge(&drift_cancelled), None);
 
     let session = single_file_session("inst-a", ReceiveSessionState::Connected);
     let model = Model {
@@ -212,6 +247,85 @@ fn host_entry_transfer_badges_preserves_priority_and_share_scope() {
     assert_eq!(
         indexed.get("a.bin").cloned(),
         host_entry_transfer_badge(&model, &session, "a.bin")
+    );
+}
+
+#[test]
+fn host_entry_transfer_badges_project_pending_receive_starts_across_empty_and_settled_rows() {
+    let session = single_file_session("inst-a", ReceiveSessionState::Connected);
+    let mut needs_new_link = transfer(
+        "dl-drift",
+        "inst-a",
+        "drifted.bin",
+        ReceiveTransferState::Partial,
+    );
+    needs_new_link.has_source_drift = true;
+    needs_new_link.continuation = ReceiveContinuation::SourceChanged;
+
+    // Pending starts project Downloading even before any ReceiveTransfer exists.
+    let mut empty_receives = Model::default();
+    empty_receives.pending_receive_starts.insert(
+        1,
+        PendingReceiveTarget {
+            share_instance: "inst-a".into(),
+            target_path: "fresh.bin".into(),
+        },
+    );
+    empty_receives.pending_receive_starts.insert(
+        2,
+        PendingReceiveTarget {
+            share_instance: "inst-other".into(),
+            target_path: "other.bin".into(),
+        },
+    );
+    let indexed = host_entry_transfer_badges(&empty_receives, &session);
+    assert_eq!(
+        indexed.get("fresh.bin"),
+        Some(&EntryTransferBadge::Downloading)
+    );
+    assert_eq!(indexed.get("other.bin"), None);
+    assert_eq!(
+        host_entry_transfer_badge(&empty_receives, &session, "fresh.bin"),
+        Some(EntryTransferBadge::Downloading)
+    );
+    assert_eq!(
+        host_entry_transfer_badge(&empty_receives, &session, "other.bin"),
+        None
+    );
+
+    // While pending, launch fence outranks NeedsNewLink; removing the fence immediately restores it.
+    let mut with_drift = Model {
+        receives: vec![needs_new_link],
+        ..Model::default()
+    };
+    with_drift.pending_receive_starts.insert(
+        3,
+        PendingReceiveTarget {
+            share_instance: "inst-a".into(),
+            target_path: "drifted.bin".into(),
+        },
+    );
+    assert_eq!(
+        host_entry_transfer_badge(&with_drift, &session, "drifted.bin"),
+        Some(EntryTransferBadge::Downloading)
+    );
+    assert_eq!(
+        host_entry_transfer_badges(&with_drift, &session).get("drifted.bin"),
+        Some(&EntryTransferBadge::Downloading)
+    );
+
+    with_drift.pending_receive_starts.remove(&3);
+    assert_eq!(
+        host_entry_transfer_badge(&with_drift, &session, "drifted.bin"),
+        Some(EntryTransferBadge::NeedsNewLink {
+            reveal_target: None,
+        })
+    );
+    assert_eq!(
+        host_entry_transfer_badges(&with_drift, &session).get("drifted.bin"),
+        Some(&EntryTransferBadge::NeedsNewLink {
+            reveal_target: None,
+        })
     );
 }
 
@@ -293,7 +407,7 @@ fn reconcile_inline_single_file_op_latches_reopen_dedup_and_completion() {
 
     // 4. Stopped paused transfer stays attached inline instead of disappearing when recovery flags clear.
     let mut stopped_paused = transfer("dl-p", "inst-a", "video.mp4", ReceiveTransferState::Paused);
-    stopped_paused.share_stopped = true;
+    stopped_paused.continuation = ReceiveContinuation::ShareStopped;
     let stopped_session = single_file_session("inst-a", ReceiveSessionState::Stopped);
     let stopped_model = Model {
         receive_session: Some(stopped_session.clone()),
@@ -314,6 +428,72 @@ fn reconcile_inline_single_file_op_latches_reopen_dedup_and_completion() {
     };
     assert_eq!(
         reconcile_inline_single_file_op(Some("dl-p"), &stopped_model, &empty_model),
+        None
+    );
+}
+
+#[test]
+fn find_inline_single_file_transfer_keeps_in_session_source_changed_and_skips_retained() {
+    let session = single_file_session("inst-a", ReceiveSessionState::Connected);
+
+    // Resumable retained downloads belong to the top resume banner, not inline attachment.
+    let mut resumable = transfer(
+        "retained:resumable",
+        "inst-a",
+        "video.mp4",
+        ReceiveTransferState::Paused,
+    );
+    resumable.retained = true;
+    resumable.can_resume = true;
+    let resumable_model = Model {
+        receive_session: Some(session.clone()),
+        receives: vec![resumable.clone()],
+        ..Model::default()
+    };
+    assert_eq!(
+        find_inline_single_file_transfer(None, &resumable_model, &session),
+        None
+    );
+
+    // In-session SourceChanged transfers stay attached inline after their scratch
+    // container is retired so the stage shows new-link/dismiss actions.
+    let mut live_drift = transfer(
+        "dl-drift",
+        "inst-a",
+        "video.mp4",
+        ReceiveTransferState::Partial,
+    );
+    live_drift.has_source_drift = true;
+    live_drift.continuation = ReceiveContinuation::SourceChanged;
+    live_drift.can_dismiss = true;
+
+    let mut other_share_drift = live_drift.clone();
+    other_share_drift.operation_id = "dl-other".into();
+    other_share_drift.share_instance = "inst-b".into();
+
+    let drift_model = Model {
+        receive_session: Some(session.clone()),
+        receives: vec![other_share_drift, resumable, live_drift],
+        ..Model::default()
+    };
+    assert_eq!(
+        find_inline_single_file_transfer(None, &drift_model, &session)
+            .map(|item| item.operation_id.as_str()),
+        Some("dl-drift")
+    );
+    assert_eq!(
+        reconcile_inline_single_file_op(None, &Model::default(), &drift_model).as_deref(),
+        Some("dl-drift")
+    );
+
+    // Dismissing the latched SourceChanged record clears inline_transfer_op cleanly.
+    let after_dismiss = Model {
+        receive_session: Some(session),
+        receives: Vec::new(),
+        ..Model::default()
+    };
+    assert_eq!(
+        reconcile_inline_single_file_op(Some("dl-drift"), &drift_model, &after_dismiss),
         None
     );
 }

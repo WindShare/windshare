@@ -1,5 +1,5 @@
 use super::{Language, Text, formatting::sanitize_display_text};
-use windshare_host::BrowseLoading;
+use windshare_host::{BrowseLoading, ReceivePageError};
 
 /// Minimum discovered entries before displaying incremental scan progress;
 /// smaller values reflect the sender's initial first-entry heartbeat rather than a large scan.
@@ -180,6 +180,42 @@ impl Language {
             "receive_key_mismatch" => self.text(Text::ReceiveKeyMismatch).to_owned(),
             "receive_key_conflict" => self.text(Text::ReceiveKeyConflict).to_owned(),
             _ => self.failure_message(error),
+        }
+    }
+
+    pub fn browse_page_error_detail(self, error: &ReceivePageError, root_scope: bool) -> String {
+        if error.is_source_changed() {
+            return match (self, root_scope) {
+                (Self::English, true) => {
+                    "This folder changed on the sender and cannot be loaded from this link. Ask the sender to share again."
+                        .to_owned()
+                }
+                (Self::English, false) => {
+                    "This folder changed on the sender and cannot be loaded from this link."
+                        .to_owned()
+                }
+                (Self::SimplifiedChinese, true) => {
+                    "发送端该文件夹已变更，无法通过此链接读取，请让发送方重新分享。".to_owned()
+                }
+                (Self::SimplifiedChinese, false) => {
+                    "发送端该文件夹已变更，无法通过此链接读取。".to_owned()
+                }
+            };
+        }
+        self.failure_message(&error.failure)
+    }
+
+    pub fn browse_page_error_banner(self, error: &ReceivePageError) -> String {
+        if error.is_source_changed() {
+            return self.browse_page_error_detail(error, false);
+        }
+        let detail = self.failure_message(&error.failure);
+        if detail.is_empty() {
+            return self.text(Text::DirectoryLoadFailed).to_owned();
+        }
+        match self {
+            Self::English => format!("{} {detail}", self.text(Text::DirectoryLoadFailed)),
+            Self::SimplifiedChinese => format!("{}{detail}", self.text(Text::DirectoryLoadFailed)),
         }
     }
 

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use windshare_host::{
-    Model, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer, ReceiveTransferState,
+    Model, ReceiveContinuation, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer,
+    ReceiveTransferState,
 };
 
 #[cfg(test)]
@@ -12,6 +13,7 @@ pub enum EntryTransferBadge {
     Downloading,
     Paused { operation_id: String },
     NeedsRedownload { operation_id: String },
+    NeedsNewLink { reveal_target: Option<String> },
     Downloaded { reveal_target: String },
 }
 
@@ -23,6 +25,19 @@ pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransf
         return Some(EntryTransferBadge::Downloaded {
             reveal_target: transfer.reveal_target().to_owned(),
         });
+    }
+    if transfer.continuation == ReceiveContinuation::SourceChanged
+        && transfer.state != ReceiveTransferState::Cancelled
+    {
+        // Project visible transfer-history status on Explorer rows: keep one-click
+        // Open folder for partially published directories and flag 0-published entries
+        // without locking the Explorer multi-select tree or sibling downloads.
+        let reveal_target = transfer
+            .can_reveal_output()
+            .then(|| transfer.reveal_target())
+            .filter(|target| !target.is_empty())
+            .map(str::to_owned);
+        return Some(EntryTransferBadge::NeedsNewLink { reveal_target });
     }
     match transfer.recovery_intent() {
         ReceiveRecoveryIntent::Resume if transfer.state == ReceiveTransferState::Paused => {
@@ -44,7 +59,9 @@ pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransf
 const fn badge_priority(badge: &EntryTransferBadge) -> u8 {
     match badge {
         EntryTransferBadge::Downloading => 0,
-        EntryTransferBadge::Paused { .. } | EntryTransferBadge::NeedsRedownload { .. } => 1,
+        EntryTransferBadge::Paused { .. }
+        | EntryTransferBadge::NeedsRedownload { .. }
+        | EntryTransferBadge::NeedsNewLink { .. } => 1,
         EntryTransferBadge::Downloaded { .. } => 2,
     }
 }
@@ -58,8 +75,8 @@ fn merge_entry_badge(current: &mut Option<EntryTransferBadge>, candidate: EntryT
     }
 }
 
-/// Derives an entry's transfer badge directly from host-authoritative transfers so
-/// state survives link reopens, cross-restart checkpoints, and host-side dedup.
+/// Derives an entry's transfer badge directly from host-authoritative transfers and
+/// in-flight launch fences so state survives link reopens, dedup, and command rejections.
 pub fn host_entry_transfer_badge(
     model: &Model,
     session: &ReceiveSession,
@@ -67,6 +84,9 @@ pub fn host_entry_transfer_badge(
 ) -> Option<EntryTransferBadge> {
     if session.share_instance.is_empty() || canonical_path.is_empty() {
         return None;
+    }
+    if model.has_pending_receive_start(&session.share_instance, canonical_path) {
+        return Some(EntryTransferBadge::Downloading);
     }
     let mut best: Option<EntryTransferBadge> = None;
     for transfer in &model.receives {
@@ -91,10 +111,17 @@ pub fn host_entry_transfer_badges<'a>(
     model: &'a Model,
     session: &ReceiveSession,
 ) -> HashMap<&'a str, EntryTransferBadge> {
-    if session.share_instance.is_empty() || model.receives.is_empty() {
+    if session.share_instance.is_empty()
+        || (model.receives.is_empty() && model.pending_receive_starts.is_empty())
+    {
         return HashMap::new();
     }
     let mut badges: HashMap<&'a str, EntryTransferBadge> = HashMap::new();
+    for target in model.pending_receive_starts.values() {
+        if target.share_instance == session.share_instance && !target.target_path.is_empty() {
+            badges.insert(target.target_path.as_str(), EntryTransferBadge::Downloading);
+        }
+    }
     for transfer in &model.receives {
         if transfer.share_instance != session.share_instance || transfer.target_path.is_empty() {
             continue;
@@ -117,8 +144,10 @@ pub fn host_entry_transfer_badges<'a>(
 }
 
 /// Resolves the transfer shown inline on the single-file receive stage.
-/// Keeps paused/failed transfers attached even after `share_stopped` disables recovery,
-/// while avoiding re-attaching stale completed transfers on a fresh link open.
+/// Keeps active, paused, partial, and failed transfers attached in-session even
+/// after `share_stopped` or `source_changed` disables recovery, while leaving
+/// stale completed history and resumable retained checkpoints (owned by the top
+/// resume banner) unattached.
 pub fn find_inline_single_file_transfer<'a>(
     inline_op: Option<&str>,
     model: &'a Model,

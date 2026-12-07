@@ -658,6 +658,50 @@ func isTransientRevisionOpenError(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
+var (
+	// Explicit missing, non-directory, and reparse-failure codes prove directory
+	// drift without relying on fs.ErrNotExist's ERROR_BAD_NETPATH mapping.
+	windowsStaleDirectoryScanErrors = []error{
+		windows.ERROR_FILE_NOT_FOUND, windows.ERROR_PATH_NOT_FOUND, windows.ERROR_DIRECTORY,
+		windows.ERROR_REPARSE, windows.ERROR_REPARSE_OBJECT, windows.ERROR_REPARSE_POINT_ENCOUNTERED,
+		windows.ERROR_INVALID_REPARSE_DATA, windows.ERROR_REPARSE_TAG_INVALID,
+		windows.ERROR_REPARSE_TAG_MISMATCH, windows.ERROR_CANT_RESOLVE_FILENAME, syscall.ELOOP,
+	}
+	windowsPermanentDirectoryScanErrors = []error{
+		windows.ERROR_FILENAME_EXCED_RANGE, windows.ERROR_INVALID_NAME,
+		windows.ERROR_INVALID_HANDLE, windows.ERROR_INVALID_FUNCTION,
+		windows.ERROR_NOT_SUPPORTED, windows.ERROR_CALL_NOT_IMPLEMENTED,
+		windows.ERROR_INVALID_PARAMETER, syscall.ENAMETOOLONG,
+	}
+)
+
+func isPlatformStaleDirectoryScanError(err error) bool {
+	if matchesAnyError(err, windowsStaleDirectoryScanErrors) {
+		return true
+	}
+	// Go's Windows syscall.Errno.Is maps ERROR_BAD_NETPATH to fs.ErrNotExist,
+	// even though transient SMB reachability drops do not prove directory drift.
+	if errors.Is(err, windows.ERROR_BAD_NETPATH) {
+		return false
+	}
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+func isPlatformPermanentDirectoryScanError(err error) bool {
+	return matchesAnyError(err, windowsPermanentDirectoryScanErrors)
+}
+
+func inspectRootSegmentKind(current *os.Root, name string) (sourceEntryKind, error) {
+	dirHandle, err := openRootObjectNoRecall(current, ".")
+	if err != nil {
+		return 0, err
+	}
+	defer dirHandle.Close()
+	_, kind, _, err := inspectWindowsRelativeNoRecall(windows.Handle(dirHandle.Fd()), name, false)
+	runtime.KeepAlive(dirHandle)
+	return kind, err
+}
+
 func isWindowsPlaceholderError(err error) bool {
 	return errors.Is(err, errSourceCloudPlaceholder)
 }

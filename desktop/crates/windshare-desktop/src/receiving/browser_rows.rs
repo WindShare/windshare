@@ -69,7 +69,44 @@ impl Desktop {
             }
             if let Some(error) = session.page_error.as_ref() {
                 let session_id = session.session_id.clone();
-                let detail = locale.failure_message(error);
+                let in_subdir = session.is_in_subdirectory();
+                let detail = locale.browse_page_error_detail(error, !in_subdir);
+                let action = if error.retryable {
+                    Button::new("retry-empty-browse-page", locale.text(Text::Retry))
+                        .icon(Icon::Refresh)
+                        .style(ButtonStyle::Secondary)
+                        .compact()
+                        .disabled(!session.can_browse())
+                        .on_press(cx.listener(move |this, (), _, cx| {
+                            this.retry_native_browse(session_id.clone(), cx);
+                        }))
+                } else if in_subdir {
+                    let parent_idx = session.breadcrumbs.len().saturating_sub(2);
+                    Button::new("parent-empty-browse-page", locale.text(Text::ParentFolder))
+                        .icon(Icon::ArrowLeft)
+                        .style(ButtonStyle::Secondary)
+                        .compact()
+                        .disabled(!session.can_browse())
+                        .on_press(cx.listener(move |this, (), window, cx| {
+                            this.browse_native_breadcrumb(
+                                session_id.clone(),
+                                parent_idx,
+                                window,
+                                cx,
+                            );
+                        }))
+                } else {
+                    Button::new(
+                        "open-another-link-browse-page",
+                        locale.text(Text::AnotherLink),
+                    )
+                    .icon(Icon::Link)
+                    .style(ButtonStyle::Secondary)
+                    .compact()
+                    .on_press(cx.listener(|this, (), window, cx| {
+                        this.reset_native_receive(window, cx);
+                    }))
+                };
                 return column()
                     .flex_1()
                     .min_h_0()
@@ -83,16 +120,7 @@ impl Desktop {
                     .when(!detail.is_empty(), |col| {
                         col.child(theme.caption(detail).text_center().max_w(px(420.)))
                     })
-                    .child(
-                        Button::new("retry-empty-browse-page", locale.text(Text::Retry))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Secondary)
-                            .compact()
-                            .disabled(!session.can_browse())
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.retry_native_browse(session_id.clone(), cx);
-                            })),
-                    );
+                    .child(action);
             }
             return column()
                 .flex_1()
@@ -159,11 +187,7 @@ impl Desktop {
                 })
             }),
         );
-        let badge = self.receive_ui.resolve_entry_transfer_badge(
-            scope.model_revision,
-            &scope.host_badges,
-            &entry.canonical_path,
-        );
+        let badge = scope.host_badges.get(entry.canonical_path.as_str());
         let name =
             Self::explorer_entry_name(theme, session, index, entry, display_name, window, cx);
         let name_cell = row()
@@ -177,6 +201,7 @@ impl Desktop {
                     EntryTransferBadge::NeedsRedownload { .. } => {
                         (Text::RedownloadBadge, Tone::Peach)
                     }
+                    EntryTransferBadge::NeedsNewLink { .. } => (Text::NewLinkNeeded, Tone::Peach),
                     EntryTransferBadge::Downloaded { .. } => (Text::DownloadedBadge, Tone::Mint),
                 };
                 el.child(div().flex_1())
@@ -307,25 +332,38 @@ impl Desktop {
         }
         if let Some(EntryTransferBadge::Paused { operation_id }) = transfer_badge {
             let resume_op = operation_id.clone();
-            let resume_path = entry.canonical_path.clone();
             return Button::new(("rx-resume-entry", index), "")
                 .icon(Icon::Play)
                 .disabled(!session.can_download())
                 .tooltip(locale.text(Text::Resume))
                 .on_press(cx.listener(move |this, (), _, cx| {
-                    this.resume_entry_transfer(&resume_op, &resume_path, cx);
+                    this.resume_entry_transfer(&resume_op, cx);
                 }));
         }
         if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = transfer_badge {
             let redl_op = operation_id.clone();
-            let redl_path = entry.canonical_path.clone();
             return Button::new(("rx-redownload-entry", index), "")
                 .icon(Icon::Refresh)
                 .disabled(!session.can_download())
                 .tooltip(locale.text(Text::Redownload))
                 .on_press(cx.listener(move |this, (), _, cx| {
-                    this.redownload_entry_transfer(&redl_op, &redl_path, cx);
+                    this.redownload_entry_transfer(&redl_op, cx);
                 }));
+        }
+        if let Some(EntryTransferBadge::NeedsNewLink { reveal_target }) = transfer_badge {
+            if let Some(target) = reveal_target {
+                let target = target.clone();
+                return Button::new(("rx-reveal-entry", index), "")
+                    .icon(Icon::Folder)
+                    .tooltip(locale.text(Text::OpenFolder))
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.reveal_received_path(&target, cx);
+                    }));
+            }
+            return Button::new(("rx-new-link-entry", index), "")
+                .icon(Icon::Alert)
+                .disabled(true)
+                .tooltip(locale.text(Text::SourceChangedNeedsNewLink));
         }
         let entry_downloading = matches!(transfer_badge, Some(EntryTransferBadge::Downloading));
         let is_dir = entry.kind == ReceiveEntryKind::Directory;

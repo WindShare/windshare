@@ -163,53 +163,52 @@ func recoveryTestPreparation(t *testing.T) (getOutputPreparation, *retainedAttem
 	return getOutputPreparation{authority: authority, operation: &operation}, authority
 }
 
-func TestStoppedShareRecoveryUsesRetainedOutputAuthority(t *testing.T) {
+func TestStoppedShareRecoveryRetiresRetainedOutputAuthority(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		busy      bool
-		stopErr   error
-		action    RecoveryAction
-		retention ProgressRetention
-		stops     int
-		discards  int
+		name        string
+		interactive bool
+		busy        bool
+		discardErr  error
+		failureCode FailureCode
+		retention   ProgressRetention
+		reason      RecoveryReason
+		discards    int
 	}{
-		{name: "unattended", retention: RetentionCheckpoints, stops: 1},
-		{name: "exit keeps partials", action: RecoveryExit, retention: RetentionCheckpoints, stops: 1},
-		{name: "discard", action: RecoveryDiscard, retention: RetentionDiscarded, stops: 1, discards: 1},
-		{name: "busy", busy: true, action: RecoveryExit, retention: RetentionCheckpoints},
-		{name: "recording failed", stopErr: errors.New("registry write failed"), action: RecoveryExit, retention: RetentionCheckpoints, stops: 1},
+		{name: "unattended auto-retires", retention: RetentionDiscarded, reason: RecoveryTransferFailure, discards: 1},
+		{name: "interactive auto-retires without prompt", interactive: true, retention: RetentionDiscarded, reason: RecoveryTransferFailure, discards: 1},
+		{name: "busy skips auto-retire", interactive: true, busy: true, retention: RetentionCheckpoints, reason: RecoveryTransferFailure},
+		{name: "discard failure escalates to cleanup pending", interactive: true, discardErr: errors.New("remove scratch failed"), retention: RetentionCleanupPending, reason: RecoveryNeedsInspection, discards: 1},
+		{name: "preexisting inspection skips auto-retire", interactive: true, failureCode: FailureOutputContract, retention: RetentionCheckpoints, reason: RecoveryNeedsInspection},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			prepared, authority := recoveryTestPreparation(t)
-			authority.busy, authority.stopErr = test.busy, test.stopErr
+			authority.busy, authority.discardErr = test.busy, test.discardErr
 			attempts, prompts := 0, 0
 			request := Request{Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly}
-			if test.action != 0 {
+			if test.interactive {
 				request.OnPause = func(_ context.Context, pause Pause) (RecoveryAction, error) {
 					prompts++
-					if pause.Recovery.ShareStop != ShareStopRelays || pause.Allows(RecoveryRetry) ||
-						!pause.Allows(RecoveryDiscard) || !pause.Allows(RecoveryExit) || authority.stops != 1 {
-						t.Fatalf("stopped share pause = %+v, stops=%d", pause, authority.stops)
-					}
-					return test.action, nil
+					t.Fatalf("stopped share must not prompt for pause decision: %+v", pause)
+					return RecoveryExit, nil
 				}
 			}
 			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
 				attempts++
 				*retained = prepared
-				return settlePreparationFailure(stepNetworkFailure, Failure{Cause: relayset.ErrReceiverShareStopped}, nil, nil)
+				step := stepNetworkFailure
+				if test.failureCode != 0 {
+					step = stepLocalFailure
+				}
+				return settlePreparationFailure(step, Failure{Code: test.failureCode, Cause: relayset.ErrReceiverShareStopped}, nil, nil)
 			})
-			wantPrompts := 0
-			if test.action != 0 && !test.busy && test.stopErr == nil {
-				wantPrompts = 1
-			}
 			recovery := completed.Value.Recovery
-			if attempts != 1 || prompts != wantPrompts || authority.stops != test.stops || authority.discards != test.discards ||
-				recovery.ShareStop != ShareStopRelays || recovery.Retryable() || recovery.Retention != test.retention {
-				t.Fatalf("recovery=%+v attempts=%d prompts=%d stops=%d discards=%d", recovery, attempts, prompts, authority.stops, authority.discards)
+			if attempts != 1 || prompts != 0 || authority.discards != test.discards ||
+				recovery.ShareStop != ShareStopRelays || recovery.Reason != test.reason ||
+				recovery.Retryable() || recovery.Retention != test.retention {
+				t.Fatalf("recovery=%+v attempts=%d prompts=%d discards=%d", recovery, attempts, prompts, authority.discards)
 			}
-			if test.stopErr != nil && (!errors.Is(completed.Err, test.stopErr) || recovery.Reason != RecoveryNeedsInspection) {
-				t.Fatalf("missing output failure: recovery=%+v err=%v", recovery, completed.Err)
+			if test.discardErr != nil && !errors.Is(completed.Err, test.discardErr) {
+				t.Fatalf("missing discard failure: recovery=%+v err=%v", recovery, completed.Err)
 			}
 		})
 	}
@@ -220,37 +219,48 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, authority := recoveryTestPreparation(t)
-	// Mirrors FinalizeTree(Success) failing during control-dir retirement:
-	// the operation transitioned out of idle into cleanup-pending and cannot
-	// be resumed via wind resume retry.
-	authority.busy = true
-	prompts := 0
-	request := Request{
-		Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
-		Connectivity: ConnectivityRelayOnly,
-		OnPause: func(context.Context, Pause) (RecoveryAction, error) {
-			prompts++
-			return RecoveryRetry, nil
-		},
-	}
-	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
-		*retained = prepared
-		result, settleErr := Settle(SettlementInput{Result: transfer.JobResult{
-			Outcome:           transfer.DirectTreeOutcomePaused,
-			SettlementFailure: transferfault.Wrap(outputIO, errors.New("retire control dir failed")),
-			SettlementFault:   outputIO,
-		}})
-		if settleErr != nil {
-			t.Fatal(settleErr)
-		}
-		return result
-	})
-	if prompts != 0 || completed.Value.Recovery.Reason != RecoveryNeedsInspection || completed.Value.Recovery.Retryable() {
-		t.Fatalf("non-idle output failure recovery = %+v prompts=%d, want RecoveryNeedsInspection (non-retryable)", completed.Value.Recovery, prompts)
-	}
-	if !errors.Is(completed.Err, completed.Value.Transfer.SettlementFailure) {
-		t.Fatalf("settlement failure lost from completion error: %v", completed.Err)
+	for _, tc := range []struct {
+		name           string
+		cleanupPending bool
+		wantRetention  ProgressRetention
+	}{
+		{name: "non-idle busy operation", cleanupPending: false, wantRetention: RetentionCheckpoints},
+		{name: "finalize cleanup failure projects cleanup_pending", cleanupPending: true, wantRetention: RetentionCleanupPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared, authority := recoveryTestPreparation(t)
+			authority.busy = !tc.cleanupPending
+			authority.cleanupPending = tc.cleanupPending
+			prompts := 0
+			request := Request{
+				Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+				Connectivity: ConnectivityRelayOnly,
+				OnPause: func(context.Context, Pause) (RecoveryAction, error) {
+					prompts++
+					return RecoveryRetry, nil
+				},
+			}
+			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+				*retained = prepared
+				result, settleErr := Settle(SettlementInput{Result: transfer.JobResult{
+					Outcome:           transfer.DirectTreeOutcomePaused,
+					SettlementFailure: transferfault.Wrap(outputIO, errors.New("retire control dir failed")),
+					SettlementFault:   outputIO,
+				}})
+				if settleErr != nil {
+					t.Fatal(settleErr)
+				}
+				return result
+			})
+			rec := completed.Value.Recovery
+			if prompts != 0 || rec.Reason != RecoveryNeedsInspection || rec.Retention != tc.wantRetention ||
+				rec.CleanupPending() != tc.cleanupPending || rec.Retryable() {
+				t.Fatalf("non-idle output failure recovery = %+v prompts=%d, want reason=NeedsInspection retention=%v", rec, prompts, tc.wantRetention)
+			}
+			if !errors.Is(completed.Err, completed.Value.Transfer.SettlementFailure) {
+				t.Fatalf("settlement failure lost from completion error: %v", completed.Err)
+			}
+		})
 	}
 }
 
@@ -267,35 +277,37 @@ func pureSourceDrift(t *testing.T) SettlementInput {
 		Files: []transfer.FileJobFailure{{Path: "d/b.txt", Stage: transfer.FailureRevisionOpen, Fault: drift}},
 		Progress: transfer.ReceiveProgressSnapshot{
 			Discovery: transfer.DiscoveryComplete, CountersExact: true, DiscoveredFiles: 2, PublishedFiles: 1,
-			FileOutcomes: transfer.FileOutcomeSummary{DownloadedFiles: 1},
+			FileOutcomes: transfer.FileOutcomeSummary{DownloadedFiles: 1, FailedFiles: 1},
 		},
 	}}
 }
 
-func TestSourceDriftOffersDiscardInsteadOfSameLinkRetry(t *testing.T) {
+func TestSourceDriftAutomaticallyRetiresUncontinuableOutput(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		action    RecoveryAction
-		retention ProgressRetention
-		discards  int
+		name        string
+		interactive bool
+		busy        bool
+		discardErr  error
+		class       task.FailureClass
+		reason      RecoveryReason
+		retention   ProgressRetention
+		discards    int
 	}{
-		{name: "unattended", retention: RetentionCheckpoints},
-		{name: "exit keeps partials", action: RecoveryExit, retention: RetentionCheckpoints},
-		{name: "discard", action: RecoveryDiscard, retention: RetentionDiscarded, discards: 1},
+		{name: "unattended auto-retires", class: task.FailureSourceDrift, reason: RecoveryTransferFailure, retention: RetentionDiscarded, discards: 1},
+		{name: "interactive auto-retires without prompt", interactive: true, class: task.FailureSourceDrift, reason: RecoveryTransferFailure, retention: RetentionDiscarded, discards: 1},
+		{name: "busy skips auto-retire", interactive: true, busy: true, class: task.FailureSourceDrift, reason: RecoveryTransferFailure, retention: RetentionCheckpoints},
+		{name: "discard failure preserves source exhaustion and projects cleanup pending", interactive: true, discardErr: errors.New("remove scratch failed"), class: task.FailureLocal, reason: RecoveryNeedsInspection, retention: RetentionCleanupPending, discards: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			prepared, authority := recoveryTestPreparation(t)
+			authority.busy, authority.discardErr = test.busy, test.discardErr
 			attempts, prompts := 0, 0
 			request := Request{Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly}
-			if test.action != 0 {
+			if test.interactive {
 				request.OnPause = func(_ context.Context, pause Pause) (RecoveryAction, error) {
 					prompts++
-					if pause.Recovery.Reason != RecoverySourceChanged || !pause.Recovery.NeedsNewLink() ||
-						!pause.Recovery.HasSourceDrift || pause.Allows(RecoveryRetry) ||
-						!pause.Allows(RecoveryDiscard) || !pause.Allows(RecoveryExit) {
-						t.Fatalf("source drift pause = %+v", pause)
-					}
-					return test.action, nil
+					t.Fatalf("pure source drift must not prompt for pause decision: %+v", pause)
+					return RecoveryExit, nil
 				}
 			}
 			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
@@ -307,19 +319,46 @@ func TestSourceDriftOffersDiscardInsteadOfSameLinkRetry(t *testing.T) {
 				}
 				return result
 			})
-			wantPrompts := 0
-			if test.action != 0 {
-				wantPrompts = 1
-			}
 			recovery := completed.Value.Recovery
-			if attempts != 1 || prompts != wantPrompts || authority.discards != test.discards ||
-				completed.FailureClass != task.FailureSourceDrift || recovery.Reason != RecoverySourceChanged ||
-				!recovery.NeedsNewLink() || !recovery.HasSourceDrift ||
-				recovery.Retryable() || recovery.ShareStopped() || recovery.Retention != test.retention {
+			if attempts != 1 || prompts != 0 || authority.discards != test.discards ||
+				completed.FailureClass != test.class || recovery.Reason != test.reason ||
+				recovery.SourceDrift != SourceDriftExhausted || !recovery.SourceExhausted() ||
+				!recovery.HasSourceDrift() || !recovery.NeedsNewLink() ||
+				recovery.Retryable() || recovery.ShareStopped() ||
+				recovery.Retention != test.retention ||
+				recovery.CleanupPending() != (test.discardErr != nil) {
 				t.Fatalf("recovery=%+v class=%d attempts=%d prompts=%d discards=%d", recovery, completed.FailureClass, attempts, prompts, authority.discards)
+			}
+			if test.discardErr != nil && !errors.Is(completed.Err, test.discardErr) {
+				t.Fatalf("missing discard failure: recovery=%+v err=%v", recovery, completed.Err)
 			}
 		})
 	}
+	t.Run("paused mid-transfer source drift auto-retires staged scratch and withholds retry", func(t *testing.T) {
+		prepared, authority := recoveryTestPreparation(t)
+		input := pureSourceDrift(t)
+		input.Result.Files[0].Stage = transfer.FailureBlockTransfer
+		input.Result.Progress.FileOutcomes.FailedFiles = 0
+		input.Result.Progress.FileOutcomes.PausedFiles = 1
+		input.Result.Progress.RestartReusableBytes = 1 << 20
+		completed := runOperation(t.Context(), Request{
+			Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			*retained = prepared
+			result, err := Settle(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return result
+		})
+		rec := completed.Value.Recovery
+		if completed.FailureClass != task.FailureSourceDrift || authority.discards != 1 ||
+			rec.Retention != RetentionDiscarded || rec.Reason != RecoveryTransferFailure ||
+			rec.SourceDrift != SourceDriftExhausted || !rec.SourceExhausted() ||
+			!rec.NeedsNewLink() || !rec.HasSourceDrift() || rec.Retryable() {
+			t.Fatalf("paused source drift = (%+v, class=%d, discards=%d)", rec, completed.FailureClass, authority.discards)
+		}
+	})
 }
 
 func TestSourceDriftKeepsRetryWhileOtherWorkCanFinish(t *testing.T) {
@@ -371,13 +410,11 @@ func TestSourceDriftKeepsRetryWhileOtherWorkCanFinish(t *testing.T) {
 			request := Request{Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly, OnPause: func(_ context.Context, pause Pause) (RecoveryAction, error) {
 				prompts++
 				if prompts > 1 {
-					if pause.Recovery.Reason != RecoverySourceChanged || !pause.Recovery.NeedsNewLink() || pause.Allows(RecoveryRetry) {
-						t.Fatalf("pure drift after retry pause = %+v", pause.Recovery)
-					}
-					return RecoveryExit, nil
+					t.Fatalf("pure drift after retry must auto-retire instead of prompting again: %+v", pause.Recovery)
 				}
 				if pause.Recovery.Reason != test.reason || pause.Recovery.NeedsNewLink() ||
-					!pause.Recovery.HasSourceDrift || !pause.Allows(RecoveryRetry) || !pause.Allows(RecoveryDiscard) {
+					pause.Recovery.SourceDrift != SourceDriftPartial || !pause.Recovery.HasSourceDrift() ||
+					!pause.Allows(RecoveryRetry) || !pause.Allows(RecoveryDiscard) {
 					t.Fatalf("mixed drift pause = %+v", pause.Recovery)
 				}
 				return RecoveryRetry, nil
@@ -401,8 +438,10 @@ func TestSourceDriftKeepsRetryWhileOtherWorkCanFinish(t *testing.T) {
 				return result
 			})
 			recovery := completed.Value.Recovery
-			if attempts != 2 || prompts != 2 || authority.discards != 0 || completed.FailureClass != task.FailureSourceDrift ||
-				recovery.Reason != RecoverySourceChanged || !recovery.NeedsNewLink() || !recovery.HasSourceDrift || recovery.Retryable() {
+			if attempts != 2 || prompts != 1 || authority.discards != 1 || recovery.Retention != RetentionDiscarded ||
+				completed.FailureClass != task.FailureSourceDrift ||
+				recovery.Reason != RecoveryTransferFailure || recovery.SourceDrift != SourceDriftExhausted ||
+				!recovery.NeedsNewLink() || !recovery.HasSourceDrift() || recovery.Retryable() {
 				t.Fatalf("recovery=%+v attempts=%d prompts=%d discards=%d", recovery, attempts, prompts, authority.discards)
 			}
 		})

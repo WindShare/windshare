@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"syscall"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
@@ -161,3 +162,35 @@ func classifyRootRelativeOpenError(operation, relative string, err error) error 
 }
 
 func isTransientRevisionOpenError(error) bool { return false }
+
+var (
+	posixStaleDirectoryScanErrors = []error{
+		syscall.ENOTDIR,
+		syscall.ESTALE,
+		syscall.ELOOP,
+	}
+	posixPermanentDirectoryScanErrors = []error{
+		syscall.ENAMETOOLONG,
+		syscall.EINVAL,
+		syscall.ENOTSUP,
+		syscall.EOPNOTSUPP,
+		syscall.ENOSYS,
+		syscall.EBADF,
+	}
+)
+
+func isPlatformStaleDirectoryScanError(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || matchesAnyError(err, posixStaleDirectoryScanErrors)
+}
+
+func isPlatformPermanentDirectoryScanError(err error) bool {
+	return matchesAnyError(err, posixPermanentDirectoryScanErrors)
+}
+
+func inspectRootSegmentKind(current *os.Root, name string) (sourceEntryKind, error) {
+	info, err := current.Lstat(name)
+	if err != nil {
+		return 0, err
+	}
+	return classifyPOSIXFileInfo(info), nil
+}

@@ -70,8 +70,10 @@ func (authority *outputAuthority) SelectOperation(
 		lookup.Operation, err = projectOperation(native.Operation(), authority.absRoot)
 	case osfs.OutputLookupAlreadyRunning:
 		lookup.Kind = output.OutputLookupAlreadyRunning
+		lookup.BlockingOperation = native.BlockingOperation()
 	case osfs.OutputLookupNeedsAttention:
 		lookup.Kind = output.OutputLookupNeedsAttention
+		lookup.BlockingOperation = native.BlockingOperation()
 	case osfs.OutputLookupAmbiguous:
 		lookup.Kind = output.OutputLookupAmbiguous
 	default:
@@ -124,8 +126,8 @@ type outputOperationControl struct {
 
 func (control outputOperationControl) Idle() bool { return control.operation.Idle() }
 
-func (control outputOperationControl) RecordShareStopped(ctx context.Context) error {
-	return sealOutputError(control.operation.RecordShareStopped(ctx))
+func (control outputOperationControl) CleanupPending() bool {
+	return control.operation.CleanupPending()
 }
 
 func (control outputOperationControl) Discard(ctx context.Context) error {

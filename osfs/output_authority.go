@@ -72,6 +72,9 @@ type OutputLookup struct {
 
 func (lookup OutputLookup) Kind() OutputLookupKind           { return lookup.native.Kind() }
 func (lookup OutputLookup) Attention() OutputAttentionReason { return lookup.native.Attention() }
+func (lookup OutputLookup) BlockingOperation() receivecontract.OperationID {
+	return lookup.native.BlockingOperation()
+}
 
 func (lookup OutputLookup) Operation() *OutputOperation {
 	native := lookup.native.Operation()
@@ -129,11 +132,8 @@ func (operation *OutputOperation) Idle() bool {
 	return operation != nil && operation.native != nil && operation.native.Idle()
 }
 
-func (operation *OutputOperation) RecordShareStopped(ctx context.Context) error {
-	if operation == nil || operation.native == nil {
-		return transfer.ErrInvalidOutputBinding
-	}
-	return operation.native.RecordShareStopped(ctx)
+func (operation *OutputOperation) CleanupPending() bool {
+	return operation != nil && operation.native != nil && operation.native.CleanupPending()
 }
 
 func (operation *OutputOperation) Discard(ctx context.Context) error {

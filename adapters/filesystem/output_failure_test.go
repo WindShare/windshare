@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/osfs"
 )
@@ -35,19 +36,23 @@ func TestSealedFailureSeparatesCleanupRegardlessOfCauseOrder(t *testing.T) {
 			t.Fatalf("cleanup claimed unrelated work: %v", cleanup)
 		}
 	}
-	if sealed := sealOutputError(osfs.ErrOutputShareStopped); !errors.Is(sealed, output.ErrShareStopped) {
-		t.Fatalf("share-stopped normalization = %v", sealed)
-	}
 	if sealed := sealOutputError(osfs.ErrOutputAlreadyRunning); !errors.Is(sealed, output.ErrOperationAlreadyRunning) {
 		t.Fatalf("already-running normalization = %v", sealed)
+	}
+	var blocking receivecontract.OperationID
+	blocking[0] = 0x77
+	if sealed := sealOutputError(&osfs.OutputAlreadyRunningError{Operation: blocking}); !errors.Is(sealed, output.ErrOperationAlreadyRunning) {
+		t.Fatalf("typed already-running normalization = %v", sealed)
+	} else if running, ok := errors.AsType[*output.AlreadyRunningError](sealed); !ok || running.Operation != blocking {
+		t.Fatalf("typed already-running preserved op = (%+v, %t)", running, ok)
 	}
 	if sealed := sealOutputError(osfs.ErrOutputAmbiguous); !errors.Is(sealed, output.ErrOperationAmbiguous) {
 		t.Fatalf("ambiguous normalization = %v", sealed)
 	}
-	if sealed := sealOutputError(&osfs.OutputAttentionError{Reason: osfs.OutputAttentionDestination}); sealed == nil {
+	if sealed := sealOutputError(&osfs.OutputAttentionError{Reason: osfs.OutputAttentionDestination, Operation: blocking}); sealed == nil {
 		t.Fatal("attention normalization returned nil")
-	} else if attention, ok := errors.AsType[*output.AttentionError](sealed); !ok || attention.Reason != output.AttentionDestination {
-		t.Fatalf("attention normalization = (%v, %t)", attention, ok)
+	} else if attention, ok := errors.AsType[*output.AttentionError](sealed); !ok || attention.Reason != output.AttentionDestination || attention.Operation != blocking {
+		t.Fatalf("attention normalization = (%+v, %t)", attention, ok)
 	}
 	if sealed := sealOutputError(osfs.ErrOutputBusy); !errors.Is(sealed, output.ErrBusy) {
 		t.Fatalf("busy normalization = %v", sealed)

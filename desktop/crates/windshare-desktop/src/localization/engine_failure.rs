@@ -1,6 +1,6 @@
 use super::Language;
 use std::fmt::Write as _;
-use windshare_host::Failure;
+use windshare_host::{Failure, ReceiveTransfer};
 
 #[cfg(test)]
 #[path = "engine_failure_tests.rs"]
@@ -36,9 +36,9 @@ impl Language {
             (Self::English, "collision") => "name conflict at destination",
             (Self::SimplifiedChinese, "collision") => "目标位置已有同名文件",
             (Self::English, "source_changed") => "changed on sender",
-            (Self::SimplifiedChinese, "source_changed") => "发送端文件已变更",
-            (Self::English, "source_unavailable") => "unavailable on sender",
-            (Self::SimplifiedChinese, "source_unavailable") => "发送端暂不可读",
+            (Self::SimplifiedChinese, "source_changed") => "发送端已变更",
+            (Self::English, "source_unavailable" | "unavailable") => "unavailable on sender",
+            (Self::SimplifiedChinese, "source_unavailable" | "unavailable") => "发送端暂不可读",
             (Self::English, "share_stopped") => "share ended",
             (Self::SimplifiedChinese, "share_stopped") => "分享已结束",
             (Self::English, "timed_out") => "timed out",
@@ -64,10 +64,10 @@ impl Language {
 
     pub fn retained_attention_detail(self, attention: &str) -> &'static str {
         match (self, attention) {
-            (Self::English, "cleanup_pending") => {
+            (Self::English, ReceiveTransfer::ATTENTION_CLEANUP_PENDING) => {
                 "Previous cleanup did not finish. Close any app using those files and retry."
             }
-            (Self::SimplifiedChinese, "cleanup_pending") => {
+            (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_CLEANUP_PENDING) => {
                 "上次清理未完成，请关闭占用该目录的程序后重试清理。"
             }
             (Self::English, "destination-ownership-unknown") => {
@@ -100,6 +100,12 @@ impl Language {
             ),
             (Self::SimplifiedChinese, "receive_requires_attention") => {
                 Some("该未完成下载无法继续续传，请点击「重新下载」或先清除未完成数据。")
+            }
+            (Self::English, "receive_needs_new_link") => Some(
+                "The changed items cannot be finished from this link. Ask the sender to share again.",
+            ),
+            (Self::SimplifiedChinese, "receive_needs_new_link") => {
+                Some("已变更的项目无法通过此链接完成，请让发送方重新分享。")
             }
             (Self::English, "share_stopped") => {
                 Some("The sender stopped sharing. Ask for a new link.")
@@ -197,10 +203,8 @@ impl Language {
             (Self::SimplifiedChinese, "selection_missing") => {
                 Some("部分已选文件在分享中已不存在。")
             }
-            (Self::English, "source_changed") => {
-                Some("Some files changed on the sender during download.")
-            }
-            (Self::SimplifiedChinese, "source_changed") => Some("下载过程中发送端部分文件已变更。"),
+            (Self::English, "source_changed") => Some("Some items changed on the sender."),
+            (Self::SimplifiedChinese, "source_changed") => Some("发送端部分项目已变更。"),
             (Self::English, "source_omitted") => {
                 Some("Some items were skipped by the sender and could not be downloaded.")
             }

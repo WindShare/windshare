@@ -19,6 +19,7 @@ import (
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/catalogflow"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
@@ -867,6 +868,87 @@ func TestTranslateReceiverRecoveryRequiresRecoveredForConnected(t *testing.T) {
 			}
 			if got.State != RelayRecoverySucceeded || got.Generation != tc.wantGen || got.Attempt != tc.obs.Attempt || got.ProtocolSessionID != sessionID {
 				t.Fatalf("translateReceiverRecovery(%+v) = %+v, want succeeded generation=%d attempt=%d", tc.obs, got, tc.wantGen, tc.obs.Attempt)
+			}
+		})
+	}
+}
+
+func TestBrowseErrorRetryableAndRetryAfterClassification(t *testing.T) {
+	t.Parallel()
+	var shareID catalog.ShareInstance
+	var dirID catalog.DirectoryID
+	var attemptID catalog.ScanAttemptID
+	shareID[0], dirID[0], attemptID[0] = 1, 2, 3
+
+	staleFault, _ := transferfault.NewCatalog(transferfault.ScopeDirectoryLocal, transferfault.CatalogDirectoryStale)
+	unavailFault, _ := transferfault.NewCatalog(transferfault.ScopeDirectoryLocal, transferfault.CatalogUnavailable)
+	sessionFault, _ := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+
+	staleWire, _ := catalogflow.NewDirectoryFailure(catalogflow.DirectoryFailure{
+		ShareInstance: shareID, DirectoryID: dirID, AttemptID: attemptID,
+		Code: catalogflow.DirectoryCodeStale, Retryable: false,
+	})
+	permWire, _ := catalogflow.NewDirectoryFailure(catalogflow.DirectoryFailure{
+		ShareInstance: shareID, DirectoryID: dirID, AttemptID: attemptID,
+		Code: catalogflow.DirectoryCodePermission, Retryable: false,
+	})
+	transientWire, _ := catalogflow.NewDirectoryFailure(catalogflow.DirectoryFailure{
+		ShareInstance: shareID, DirectoryID: dirID, AttemptID: attemptID,
+		Code: catalogflow.DirectoryCodeTransientIO, Retryable: true, RetryAfter: 2 * time.Second,
+	})
+
+	for _, tc := range []struct {
+		name           string
+		err            error
+		wantRetryable  bool
+		wantCode       FailureCode
+		wantRetryAfter time.Duration
+	}{
+		{
+			name:          "stale directory wire failure is non-retryable source_changed",
+			err:           transferfault.Wrap(staleFault, staleWire),
+			wantRetryable: false,
+			wantCode:      FailureSourceChanged,
+		},
+		{
+			name:          "permission directory wire failure is non-retryable catalog_unavailable",
+			err:           transferfault.Wrap(unavailFault, permWire),
+			wantRetryable: false,
+			wantCode:      FailureCatalogUnavailable,
+		},
+		{
+			name:           "transient directory wire failure is retryable and preserves retry-after",
+			err:            transferfault.Wrap(unavailFault, transientWire),
+			wantRetryable:  true,
+			wantCode:       FailureCatalogUnavailable,
+			wantRetryAfter: 2 * time.Second,
+		},
+		{
+			name:          "raw ErrDirectoryStale is non-retryable source_changed",
+			err:           catalog.ErrDirectoryStale,
+			wantRetryable: false,
+			wantCode:      FailureSourceChanged,
+		},
+		{
+			name:          "session transport fault remains retryable",
+			err:           transferfault.Wrap(sessionFault, errors.New("connection lost")),
+			wantRetryable: true,
+			wantCode:      FailureSessionFailed,
+		},
+		{
+			name:          "share stopped is not retryable",
+			err:           relayset.ErrReceiverShareStopped,
+			wantRetryable: false,
+			wantCode:      FailureShareStopped,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := BrowseErrorRetryable(tc.err); got != tc.wantRetryable {
+				t.Fatalf("BrowseErrorRetryable(%v) = %v, want %v", tc.err, got, tc.wantRetryable)
+			}
+			described, ok := DescribeFailure(tc.err)
+			if !ok || described.Code != tc.wantCode || described.RetryAfter != tc.wantRetryAfter {
+				t.Fatalf("DescribeFailure(%v) = (%+v, %v), want code=%q retryAfter=%v", tc.err, described, ok, tc.wantCode, tc.wantRetryAfter)
 			}
 		})
 	}

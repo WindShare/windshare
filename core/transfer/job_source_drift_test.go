@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -10,7 +11,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/fault"
 )
 
-func TestTransferJobOnlySourceChangedFilesMatchesRuntimeOutcomes(t *testing.T) {
+func TestTransferJobOnlySourceChangedItemsMatchesRuntimeOutcomes(t *testing.T) {
 	const chunk = uint64(catalog.MinChunkSize)
 	runScenario := func(t *testing.T, extraFailure error, reader RangeReader) JobResult {
 		t.Helper()
@@ -62,25 +63,25 @@ func TestTransferJobOnlySourceChangedFilesMatchesRuntimeOutcomes(t *testing.T) {
 	}
 
 	pureOpenDrift := runScenario(t, nil, nil)
-	if !pureOpenDrift.OnlySourceChangedFiles() {
+	if !pureOpenDrift.OnlySourceChangedItems() {
 		t.Fatalf("pure open-time source drift returned false: %+v", pureOpenDrift)
 	}
 	assertFileOutcomeCounts(t, "pure open-time drift", pureOpenDrift, 1, 0)
 
 	permanentSiblingFailure := runScenario(t, sourcePermanentFailure(errors.New("unreadable")), nil)
-	if permanentSiblingFailure.OnlySourceChangedFiles() {
+	if permanentSiblingFailure.OnlySourceChangedItems() {
 		t.Fatalf("mixed drift with permanent sibling failure returned true: %+v", permanentSiblingFailure)
 	}
 	assertFileOutcomeCounts(t, "drift plus permanent open failure", permanentSiblingFailure, 2, 0)
 
 	mixedSiblingFailure := runScenario(t, sourceUnavailableFailure(errors.New("busy")), nil)
-	if mixedSiblingFailure.OnlySourceChangedFiles() {
+	if mixedSiblingFailure.OnlySourceChangedItems() {
 		t.Fatalf("mixed drift with transient sibling failure returned true: %+v", mixedSiblingFailure)
 	}
 	assertFileOutcomeCounts(t, "drift plus retryable open failure", mixedSiblingFailure, 2, 0)
 
 	// Mid-transfer revision invalidation retires only the changed file and still
-	// satisfies OnlySourceChangedFiles when all other discovered files publish.
+	// satisfies OnlySourceChangedItems when all other discovered files publish.
 	share := transferID[catalog.ShareInstance](0xa1)
 	root := transferID[catalog.DirectoryID](0xa2)
 	good := transferID[catalog.FileID](0xa3)
@@ -125,10 +126,208 @@ func TestTransferJobOnlySourceChangedFilesMatchesRuntimeOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	invResult := invJob.Run(context.Background())
-	if !invResult.OnlySourceChangedFiles() {
+	if !invResult.OnlySourceChangedItems() {
 		t.Fatalf("pure mid-transfer invalidation returned false: %+v", invResult)
 	}
 	assertFileOutcomeCounts(t, "mid-transfer invalidation", invResult, 1, 0)
+}
+
+func TestTransferJobOnlySourceChangedItemsCoversPausedSourceDrift(t *testing.T) {
+	const chunk = uint64(catalog.MinChunkSize)
+	window := uint64(defaultFileReadWindowBlocks) * chunk
+
+	runMidTransfer := func(t *testing.T, size uint64, revisions RevisionClient, blocks RangeReader, extraEntries ...catalog.Entry) JobResult {
+		t.Helper()
+		share := transferID[catalog.ShareInstance](0xb1)
+		root := transferID[catalog.DirectoryID](0xb2)
+		good := transferID[catalog.FileID](0xb3)
+		target := transferID[catalog.FileID](0xb4)
+		entries := append([]catalog.Entry{
+			jobEntry(t, good, "good.bin", chunk),
+			jobEntry(t, target, "target.bin", size),
+		}, extraEntries...)
+		rules, err := NewSelectionRules(true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, err := newTestTransferJob(t, testTransferJobConfig{
+			ShareInstance: share, SyntheticRoot: root, Rules: rules,
+			Catalog: failingCatalog{
+				snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{
+					root: jobSnapshot(t, share, root, 0xb9, entries...),
+				},
+				failures: make(map[catalog.DirectoryID]error),
+			},
+			Revisions: revisions, Blocks: blocks, Materializer: newJobOutput(share),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job.Run(context.Background())
+	}
+
+	share := transferID[catalog.ShareInstance](0xb1)
+	good := transferID[catalog.FileID](0xb3)
+	target := transferID[catalog.FileID](0xb4)
+	extra := transferID[catalog.FileID](0xb5)
+	goodOpen, err := NewOpenedRevision(transferID[RevisionHandle](0xb6), jobDescriptor(t, share, good, 0xc1, chunk))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("mid-transfer SourceRevisionChanged settles FilePaused and exhausts link", func(t *testing.T) {
+		targetOpen, openErr := NewOpenedRevision(transferID[RevisionHandle](0xb7), jobDescriptor(t, share, target, 0xc2, chunk))
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		result := runMidTransfer(t, chunk,
+			&jobRevisionClient{
+				opened:   map[catalog.FileID]OpenedRevision{good: goodOpen, target: targetOpen},
+				failures: make(map[catalog.FileID]error),
+			},
+			rangeReaderFunc(func(ctx context.Context, handle RevisionHandle, desc content.FileRevisionDescriptor, requested content.Range, sink RangeSink) error {
+				if desc.FileID() == target {
+					return sourceChangedFailure(content.ErrRevisionStale)
+				}
+				return (scriptedRangeReader{}).ReadRange(ctx, handle, desc, requested, sink)
+			}),
+		)
+		wantFault := mustSourceFault(fault.ScopeFileLocal, fault.SourceRevisionChanged)
+		if !result.OnlySourceChangedItems() || len(result.Files) != 1 ||
+			result.Files[0].Settlement.Kind() != FilePaused || result.Files[0].Fault != wantFault {
+			t.Fatalf("mid-transfer SourceRevisionChanged: onlyChanged=%t result=%+v", result.OnlySourceChangedItems(), result)
+		}
+		assertFileOutcomeCounts(t, "mid-transfer SourceRevisionChanged", result, 0, 1)
+	})
+
+	t.Run("mismatched RevisionReopenedError settles FilePaused and exhausts link", func(t *testing.T) {
+		size := 2 * window
+		initialDesc := jobDescriptor(t, share, target, 0xc3, size)
+		mismatchedDesc := jobDescriptor(t, share, target, 0xc4, size+1)
+		targetOpen, openErr := NewOpenedRevision(transferID[RevisionHandle](0xb7), initialDesc)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		result := runMidTransfer(t, size,
+			&jobRevisionClient{
+				opened:   map[catalog.FileID]OpenedRevision{good: goodOpen, target: targetOpen},
+				failures: make(map[catalog.FileID]error),
+			},
+			rangeReaderFunc(func(ctx context.Context, handle RevisionHandle, desc content.FileRevisionDescriptor, requested content.Range, sink RangeSink) error {
+				if desc.FileID() == target && requested.Offset >= window {
+					return content.NewRevisionReopenedError(desc, mismatchedDesc)
+				}
+				return (scriptedRangeReader{}).ReadRange(ctx, handle, desc, requested, sink)
+			}),
+		)
+		wantFault := mustSourceFault(fault.ScopeFileLocal, fault.SourceRevisionChanged)
+		if !result.OnlySourceChangedItems() || len(result.Files) != 1 ||
+			result.Files[0].Settlement.Kind() != FilePaused || result.Files[0].Fault != wantFault {
+			t.Fatalf("mismatched reopen: onlyChanged=%t result=%+v", result.OnlySourceChangedItems(), result)
+		}
+		assertFileOutcomeCounts(t, "mismatched reopen", result, 0, 1)
+	})
+
+	t.Run("readmission open SourceRevisionChanged preserves FilePaused and exhausts link", func(t *testing.T) {
+		size := 2 * window
+		descriptors := metadataRevisionDescriptors(t, share, target, size, 0xc5, 0xc6)
+		revisions := &failSecondOpenRevisionClient{
+			good:       goodOpen,
+			targetFile: target,
+			first:      descriptors[0],
+			secondErr:  sourceChangedFailure(content.ErrRevisionStale),
+		}
+		result := runMidTransfer(t, size, revisions,
+			rangeReaderFunc(func(ctx context.Context, handle RevisionHandle, desc content.FileRevisionDescriptor, requested content.Range, sink RangeSink) error {
+				if desc.FileID() == target && requested.Offset >= window {
+					return content.NewRevisionReopenedError(desc, descriptors[1])
+				}
+				return (scriptedRangeReader{}).ReadRange(ctx, handle, desc, requested, sink)
+			}),
+		)
+		wantFault := mustSourceFault(fault.ScopeFileLocal, fault.SourceRevisionChanged)
+		if !result.OnlySourceChangedItems() || len(result.Files) != 1 ||
+			result.Files[0].Settlement.Kind() != FilePaused || result.Files[0].Fault != wantFault {
+			t.Fatalf("readmit SourceRevisionChanged: onlyChanged=%t result=%+v", result.OnlySourceChangedItems(), result)
+		}
+		assertFileOutcomeCounts(t, "readmit SourceRevisionChanged", result, 0, 1)
+	})
+
+	t.Run("mid-transfer SourceUnavailable pause keeps link retryable beside drifted sibling", func(t *testing.T) {
+		busyOpen, openErr := NewOpenedRevision(transferID[RevisionHandle](0xb8), jobDescriptor(t, share, extra, 0xc7, chunk))
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		result := runMidTransfer(t, chunk,
+			&jobRevisionClient{
+				opened:   map[catalog.FileID]OpenedRevision{good: goodOpen, extra: busyOpen},
+				failures: map[catalog.FileID]error{target: sourceChangedFailure(content.ErrRevisionStale)},
+			},
+			rangeReaderFunc(func(ctx context.Context, handle RevisionHandle, desc content.FileRevisionDescriptor, requested content.Range, sink RangeSink) error {
+				if desc.FileID() == extra {
+					return sourceUnavailableFailure(content.ErrSourceBusy)
+				}
+				return (scriptedRangeReader{}).ReadRange(ctx, handle, desc, requested, sink)
+			}),
+			jobEntry(t, extra, "busy.bin", chunk),
+		)
+		if result.OnlySourceChangedItems() {
+			t.Fatalf("mixed drift plus paused SourceUnavailable returned true: %+v", result)
+		}
+		assertFileOutcomeCounts(t, "drift plus paused SourceUnavailable", result, 1, 1)
+	})
+
+	t.Run("unverifiable RevisionReopenedError pause keeps link retryable beside drifted sibling", func(t *testing.T) {
+		noMetaPrev := jobDescriptor(t, share, extra, 0xc8, chunk)
+		noMetaNext := jobDescriptor(t, share, extra, 0xc9, chunk)
+		extraOpen, openErr := NewOpenedRevision(transferID[RevisionHandle](0xb8), noMetaPrev)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		result := runMidTransfer(t, chunk,
+			&jobRevisionClient{
+				opened:   map[catalog.FileID]OpenedRevision{good: goodOpen, extra: extraOpen},
+				failures: map[catalog.FileID]error{target: sourceChangedFailure(content.ErrRevisionStale)},
+			},
+			rangeReaderFunc(func(ctx context.Context, handle RevisionHandle, desc content.FileRevisionDescriptor, requested content.Range, sink RangeSink) error {
+				if desc.FileID() == extra {
+					return content.NewRevisionReopenedError(desc, noMetaNext)
+				}
+				return (scriptedRangeReader{}).ReadRange(ctx, handle, desc, requested, sink)
+			}),
+			jobEntry(t, extra, "reopened.bin", chunk),
+		)
+		if result.OnlySourceChangedItems() {
+			t.Fatalf("mixed drift plus unavailable reopen returned true: %+v", result)
+		}
+		assertFileOutcomeCounts(t, "drift plus unavailable reopen", result, 1, 1)
+	})
+}
+
+type failSecondOpenRevisionClient struct {
+	good       OpenedRevision
+	targetFile catalog.FileID
+	first      content.FileRevisionDescriptor
+	secondErr  error
+	opens      int
+}
+
+func (c *failSecondOpenRevisionClient) OpenRevision(_ context.Context, file catalog.FileID) (OpenedRevision, error) {
+	if file == c.good.Descriptor.FileID() {
+		return c.good, nil
+	}
+	if file != c.targetFile {
+		return OpenedRevision{}, content.ErrRevisionNotFound
+	}
+	c.opens++
+	if c.opens == 1 {
+		return NewOpenedRevision(transferID[RevisionHandle](0xba), c.first)
+	}
+	return OpenedRevision{}, c.secondErr
+}
+
+func (c *failSecondOpenRevisionClient) ReleaseRevision(context.Context, RevisionHandle) error {
+	return nil
 }
 
 // assertFileOutcomeCounts checks that every isolated file failure is reflected
@@ -149,9 +348,10 @@ func assertFileOutcomeCounts(t *testing.T, name string, result JobResult, wantFa
 	}
 }
 
-func TestOnlySourceChangedFilesRequiresEveryInvariant(t *testing.T) {
+func TestOnlySourceChangedItemsRequiresEveryInvariant(t *testing.T) {
 	drift := mustSourceFault(fault.ScopeFileLocal, fault.SourceRevisionChanged)
 	stale := mustCatalogFault(fault.ScopeDirectoryLocal, fault.CatalogDirectoryStale)
+	unavailable := mustCatalogFault(fault.ScopeDirectoryLocal, fault.CatalogUnavailable)
 	session := mustSessionFault(fault.ScopeSessionTerminal, fault.SessionTransport)
 	output := mustOutputFault(fault.ScopeFileLocal, fault.OutputStateIO)
 
@@ -169,6 +369,7 @@ func TestOnlySourceChangedFilesRequiresEveryInvariant(t *testing.T) {
 	listed := func(r *JobResult, failure FileJobFailure) {
 		r.Files = append(r.Files, failure)
 		r.Progress.DiscoveredFiles++
+		r.Progress.FileOutcomes.FailedFiles++
 	}
 	for _, test := range []struct {
 		name   string
@@ -182,8 +383,133 @@ func TestOnlySourceChangedFilesRequiresEveryInvariant(t *testing.T) {
 			r.Files = nil
 			r.Progress.DiscoveredFiles = 1
 		}, false},
-		{"directory failure present", func(r *JobResult) {
-			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Fault: stale}}
+		{"stale directory with complete discovery", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+		}, false},
+		{"stale directory discovery", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+		}, true},
+		{"only stale directory discovery", func(r *JobResult) {
+			r.Files = nil
+			r.Progress.DiscoveredFiles = 1
+			r.Progress.FileOutcomes.FailedFiles = 0
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+		}, true},
+		{"stale directory with sibling file session failure", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+			listed(r, FileJobFailure{Path: "d/c.bin", Fault: session})
+		}, false},
+		{"stale directory with unfinished unchanged file", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+			r.Progress.DiscoveredFiles++
+		}, false},
+		{"directory failure carrying source file fault", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: drift}}
+			r.Progress.Discovery = DiscoveryFailed
+		}, false},
+		{"file failure carrying catalog stale fault", func(r *JobResult) {
+			r.Files[0].Fault = stale
+		}, false},
+		{"stale directory output failure", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryOutput, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+		}, false},
+		{"unavailable directory discovery", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: unavailable}}
+			r.Progress.Discovery = DiscoveryFailed
+		}, false},
+		{"stale and unavailable directory discovery", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{
+				{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale},
+				{Path: "d/other", Stage: FailureDirectoryDiscovery, Fault: unavailable},
+			}
+			r.Progress.Discovery = DiscoveryFailed
+		}, false},
+		{"stale directory with unattributed omitted directory failure", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+			r.OmittedDirectoryFailures = 1
+		}, false},
+		{"attributed omitted stale directory failure", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+			r.OmittedDirectoryFailures = 2
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:           true,
+				failedFiles:        1,
+				sourceChangedFiles: 1,
+				failedDirectories:  3,
+				staleDirectories:   3,
+			}
+		}, true},
+		{"partially attributed omitted stale directory failure", func(r *JobResult) {
+			r.Directories = []DirectoryJobFailure{{Path: "d/sub", Stage: FailureDirectoryDiscovery, Fault: stale}}
+			r.Progress.Discovery = DiscoveryFailed
+			r.OmittedDirectoryFailures = 2
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:           true,
+				failedFiles:        1,
+				sourceChangedFiles: 1,
+				failedDirectories:  3,
+				staleDirectories:   2,
+			}
+		}, false},
+		{"attributed omitted changed file failure", func(r *JobResult) {
+			r.OmittedFileFailures = 2
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:           true,
+				failedFiles:        3,
+				sourceChangedFiles: 3,
+			}
+			r.Progress.DiscoveredFiles += 2
+			r.Progress.FileOutcomes.FailedFiles += 2
+		}, true},
+		{"saturated omitted file failure", func(r *JobResult) {
+			r.OmittedFileFailures = math.MaxUint64
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:           true,
+				saturated:          true,
+				failedFiles:        math.MaxUint64,
+				sourceChangedFiles: math.MaxUint64,
+			}
+		}, false},
+		{"rejected file anchor drift", func(r *JobResult) {
+			r.Files = nil
+			r.SourceDriftFault = stale
+			r.Progress.Discovery = DiscoveryFailed
+			r.Progress.DiscoveredFiles = 1
+			r.Progress.PublishedFiles = 0
+			r.Progress.FileOutcomes = FileOutcomeSummary{}
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:            true,
+				rejectedAnchorFiles: 1,
+			}
+		}, true},
+		{"rejected directory anchor drift", func(r *JobResult) {
+			r.Files = nil
+			r.SourceDriftFault = stale
+			r.Progress.Discovery = DiscoveryFailed
+			r.Progress.DiscoveredFiles = 2
+			r.Progress.PublishedFiles = 0
+			r.Progress.FileOutcomes = FileOutcomeSummary{}
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:                  true,
+				rejectedAnchorDirectories: 1,
+				rejectedAnchorFiles:       2,
+			}
+		}, true},
+		{"rejected anchor with complete discovery", func(r *JobResult) {
+			r.sourceDrift = sourceDriftAccounting{
+				recorded:            true,
+				failedFiles:         1,
+				sourceChangedFiles:  1,
+				rejectedAnchorFiles: 1,
+			}
+			r.Progress.DiscoveredFiles++
 		}, false},
 		{"missing selection", func(r *JobResult) { r.SelectionResolutionFailure = ErrSelectionTargetMissing }, false},
 		{"no drift fault", func(r *JobResult) { r.SourceDriftFault = fault.Fault{} }, false},
@@ -197,6 +523,18 @@ func TestOnlySourceChangedFilesRequiresEveryInvariant(t *testing.T) {
 		{"omitted directory failure", func(r *JobResult) { r.OmittedDirectoryFailures = 1 }, false},
 		{"tree settlement failure", func(r *JobResult) { r.SettlementFailure = errors.New("finalize") }, false},
 		{"tree settlement fault", func(r *JobResult) { r.SettlementFault = output }, false},
+		{"only paused changed file", func(r *JobResult) {
+			r.Files[0].Stage = FailureBlockTransfer
+			r.Progress.FileOutcomes.FailedFiles = 0
+			r.Progress.FileOutcomes.PausedFiles = 1
+		}, true},
+		{"failed and paused changed files", func(r *JobResult) {
+			r.Files = append(r.Files, FileJobFailure{Path: "d/c.txt", Stage: FailureBlockTransfer, Fault: drift})
+			r.Progress.DiscoveredFiles++
+			r.Progress.FileOutcomes.PausedFiles = 1
+		}, true},
+		{"unaccounted paused file present", func(r *JobResult) { r.Progress.FileOutcomes.PausedFiles = 1 }, false},
+		{"unaccounted file failure count", func(r *JobResult) { r.Progress.FileOutcomes.FailedFiles = 0 }, false},
 		{"collision file present", func(r *JobResult) { r.Progress.FileOutcomes.CollisionFiles = 1 }, false},
 		{"item blocked file present", func(r *JobResult) { r.Progress.FileOutcomes.ItemBlockedFiles = 1 }, false},
 		{"published count mismatch", func(r *JobResult) { r.Progress.FileOutcomes.DownloadedFiles = 0 }, false},
@@ -209,8 +547,8 @@ func TestOnlySourceChangedFilesRequiresEveryInvariant(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			result := base()
 			test.mutate(&result)
-			if got := result.OnlySourceChangedFiles(); got != test.want {
-				t.Fatalf("OnlySourceChangedFiles() = %t, want %t", got, test.want)
+			if got := result.OnlySourceChangedItems(); got != test.want {
+				t.Fatalf("OnlySourceChangedItems() = %t, want %t", got, test.want)
 			}
 		})
 	}

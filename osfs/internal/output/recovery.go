@@ -28,7 +28,6 @@ type RecoveryOperationState uint8
 const (
 	RecoveryOperationIncomplete RecoveryOperationState = iota + 1
 	RecoveryOperationResumable
-	RecoveryOperationShareStopped
 	RecoveryOperationCleanupPending
 	RecoveryOperationNeedsAttention
 	RecoveryOperationDiscarded
@@ -302,8 +301,6 @@ func inspectOperationDir(opID receivecontract.OperationID, opDir *Dir) (Recovery
 	opState := RecoveryOperationIncomplete
 	attention := AttentionNone
 	switch meta.Lifecycle {
-	case journalLifecycleStopped:
-		opState = RecoveryOperationShareStopped
 	case journalLifecycleAttn:
 		opState = RecoveryOperationNeedsAttention
 		attention = meta.Attention
