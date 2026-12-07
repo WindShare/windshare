@@ -190,6 +190,9 @@ export class CatalogBrowseCache {
 
   #prepareDirForPage(page: CatalogPage): BrowseDirectoryEntry {
     const existing = this.#dirs.get(page.directoryIdText)
+    // Defensive container invariant: `BrowseDirectoryEntry.pages` is keyed only
+    // by `pageIndex` (without generation), so reject cross-generation writes
+    // directly here even though `CatalogState` also enforces the share-wide rule.
     if (
       existing !== undefined &&
       existing.generationText !== '' &&

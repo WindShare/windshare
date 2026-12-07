@@ -14,6 +14,25 @@ export const MAXIMUM_CATALOG_SPOOL_BYTES = 256 * 1024 * 1024
 const ZERO_COMMITMENT = new Uint8Array(32)
 const TEXT_ENCODER = new TextEncoder()
 
+interface PageOrderBounds {
+  readonly first: Uint8Array<ArrayBuffer> | undefined
+  readonly last: Uint8Array<ArrayBuffer> | undefined
+}
+
+interface VerifiedPageSummary {
+  readonly syntheticRootId: string
+  readonly uniquenessChecked: boolean
+  readonly firstEntryName: Uint8Array<ArrayBuffer> | undefined
+  readonly lastEntryName: Uint8Array<ArrayBuffer> | undefined
+}
+
+// Memoizes immutable per-page intrinsic checks (synthetic-root rejection,
+// intra-page UTF-8 order, and optional intra-page uniqueness) so replaying
+// frozen verified pages from CatalogBrowseCache or across page-0 fetch/caller
+// boundaries runs in O(1) while every validator still enforces cross-page
+// commitment chaining, entry/spool budgets, and sort boundaries.
+const VERIFIED_PAGE_SUMMARIES = new WeakMap<CatalogPage, VerifiedPageSummary>()
+
 /**
  * Validates strict UTF-8 byte order for a single catalog page, optionally
  * continuing from the last entry name of the preceding page. Shared between
@@ -23,15 +42,24 @@ export function validateCatalogPageOrder(
   entries: readonly CatalogEntry[],
   previous?: Uint8Array<ArrayBuffer>,
 ): Uint8Array<ArrayBuffer> | undefined {
+  return validateCatalogPageOrderBounds(entries, previous).last ?? previous
+}
+
+function validateCatalogPageOrderBounds(
+  entries: readonly CatalogEntry[],
+  previous?: Uint8Array<ArrayBuffer>,
+): PageOrderBounds {
+  let first: Uint8Array<ArrayBuffer> | undefined
   let last = previous
   for (const entry of entries) {
     const encoded = TEXT_ENCODER.encode(entry.name)
     if (last !== undefined && compareBytes(last, encoded) >= 0) {
       throw new CatalogProtocolError('Catalog entries are not in strict canonical-name order')
     }
+    first ??= encoded
     last = encoded
   }
-  return last
+  return { first, last: first === undefined ? undefined : last }
 }
 
 export interface DirectoryPageChainValidatorOptions {
@@ -136,7 +164,7 @@ export class DirectoryPageChainValidator {
     ) {
       throw new CatalogProtocolError('Catalog directory exceeds its entry limit')
     }
-    const nextLastName = this.#validateEntries(page.entries)
+    const nextLastName = this.#validateEntries(page)
     this.#commitAccepted(page, nextSpoolBytes, nextEntryCount, nextLastName)
   }
 
@@ -163,23 +191,59 @@ export class DirectoryPageChainValidator {
     }
   }
 
-  #validateEntries(entries: readonly CatalogEntry[]): Uint8Array<ArrayBuffer> | undefined {
-    const seenNodes = this.#checkPageUniqueness ? new Set<string>() : undefined
-    const seenNames = this.#checkPageUniqueness ? new Set<string>() : undefined
+  #validateEntries(page: CatalogPage): Uint8Array<ArrayBuffer> | undefined {
+    const cached = VERIFIED_PAGE_SUMMARIES.get(page)
+    if (
+      cached !== undefined &&
+      cached.syntheticRootId === this.#syntheticRootId &&
+      (!this.#checkPageUniqueness || cached.uniquenessChecked)
+    ) {
+      return this.#validateCachedBounds(cached)
+    }
+    const { entries } = page
+    const immutable = this.#checkSyntheticRootAndImmutability(page, entries)
+    const bounds = validateCatalogPageOrderBounds(entries, this.#lastEntryName)
+    if (this.#checkPageUniqueness) {
+      checkPageEntriesUniqueness(entries)
+    }
+    if (immutable) {
+      VERIFIED_PAGE_SUMMARIES.set(page, {
+        syntheticRootId: this.#syntheticRootId,
+        uniquenessChecked: this.#checkPageUniqueness,
+        firstEntryName: bounds.first,
+        lastEntryName: bounds.last,
+      })
+    }
+    return bounds.last ?? this.#lastEntryName
+  }
+
+  #validateCachedBounds(cached: VerifiedPageSummary): Uint8Array<ArrayBuffer> | undefined {
+    if (cached.firstEntryName === undefined) {
+      return this.#lastEntryName
+    }
+    if (
+      this.#lastEntryName !== undefined &&
+      compareBytes(this.#lastEntryName, cached.firstEntryName) >= 0
+    ) {
+      throw new CatalogProtocolError('Catalog entries are not in strict canonical-name order')
+    }
+    return cached.lastEntryName
+  }
+
+  #checkSyntheticRootAndImmutability(
+    page: CatalogPage,
+    entries: readonly CatalogEntry[],
+  ): boolean {
+    let immutable = Object.isFrozen(page) && Object.isFrozen(entries)
     for (const entry of entries) {
+      if (immutable && !Object.isFrozen(entry)) immutable = false
       if (entry.idText === this.#syntheticRootId) {
         // Every ordinary node is claimed by one parent entry; accepting the
         // synthetic root as a child would create an unarbitratable root cycle.
         throw new CatalogProtocolError('Catalog entry reuses the synthetic-root identity')
       }
     }
-    const last = validateCatalogPageOrder(entries, this.#lastEntryName)
-    if (seenNodes !== undefined && seenNames !== undefined) {
-      for (const entry of entries) {
-        checkPageEntryUniqueness(entry, seenNodes, seenNames)
-      }
-    }
-    return last
+    return immutable
   }
 
   #commitAccepted(
@@ -200,6 +264,14 @@ export class DirectoryPageChainValidator {
     this.#spoolBytes = nextSpoolBytes
     this.#nextPageIndex += 1
     this.#terminal = page.terminal
+  }
+}
+
+function checkPageEntriesUniqueness(entries: readonly CatalogEntry[]): void {
+  const seenNodes = new Set<string>()
+  const seenNames = new Set<string>()
+  for (const entry of entries) {
+    checkPageEntryUniqueness(entry, seenNodes, seenNames)
   }
 }
 

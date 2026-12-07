@@ -243,9 +243,6 @@ export class WireFlightPool<T> {
       return undefined
     }
     if (signal?.aborted) {
-      if (flight.waiters === 0 && !flight.settled) {
-        this.#detachAndAbortFlight(flight)
-      }
       return Promise.reject(signal.reason ?? new DOMException('Operation aborted', 'AbortError'))
     }
     if (beforeJoin !== undefined) {

@@ -26,7 +26,19 @@ function foldMappings(): ReadonlyMap<number, string> {
   return mappings
 }
 
+function isAscii(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    if (value.charCodeAt(index) >= 0x80) return false
+  }
+  return true
+}
+
 export function fullCaseFold15(value: string): string {
+  // In Unicode 15.0.0, all 7-bit ASCII full case-folding mappings are strictly
+  // A-Z -> a-z, matching ECMA-262 locale-independent toLowerCase() on ASCII.
+  if (isAscii(value)) {
+    return value.toLowerCase()
+  }
   const mappings = foldMappings()
   let output = ''
   let unchangedStart = 0
