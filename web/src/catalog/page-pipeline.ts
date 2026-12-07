@@ -233,6 +233,7 @@ export class WireFlightPool<T> {
     key: string,
     generationText: string | undefined,
     signal: AbortSignal | undefined,
+    beforeJoin?: () => void,
   ): Promise<T> | undefined {
     const flight = this.#flights.get(key)
     if (flight === undefined || this.#closed || flight.controller.signal.aborted) {
@@ -246,6 +247,17 @@ export class WireFlightPool<T> {
         this.#detachAndAbortFlight(flight)
       }
       return Promise.reject(signal.reason ?? new DOMException('Operation aborted', 'AbortError'))
+    }
+    if (beforeJoin !== undefined) {
+      // Run admission checks before reserving a waiter so a throwing callback
+      // never leaves an unreleased ghost waiter pinning the underlying RPC.
+      beforeJoin()
+      if (this.#closed || signal?.aborted) {
+        return rejectedPrecondition(signal ?? NEVER_ABORTED_SIGNAL)
+      }
+      if (this.#flights.get(key) !== flight || flight.controller.signal.aborted) {
+        return undefined
+      }
     }
     const releaseWaiter = this.#reserveFlightWaiter(flight, signal)
     return this.#awaitReserved(flight, signal, releaseWaiter)

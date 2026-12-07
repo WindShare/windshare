@@ -2,6 +2,7 @@ import { encode, rfc8949EncodeOptions } from 'cborg'
 import { describe, expect, it } from 'vitest'
 
 import { CatalogClient, DirectoryFailureError } from '../../src/catalog/client'
+import { CatalogPageFetcher, identityText } from '../../src/catalog/page-fetcher'
 import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
 import {
   cachedPageIndicesViaSession,
@@ -321,6 +322,118 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
       fairSession2.cancel()
       retrySession.cancel()
       client.close()
+      fixture.close()
+    }
+  })
+
+  it('does not leak a wire-flight waiter when beforeDispatch throws while joining an active page-0 flight', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirA = signedCatalogIdentity(0x9a)
+    const dirB = signedCatalogIdentity(0x9b)
+    const dirAText = identityText(dirA, 'directory ID')
+    const dirBText = identityText(dirB, 'directory ID')
+    const dirBPages = await buildPages(fixture, dirB, signedCatalogIdentity(0xab), 1, 0x90)
+    const dirAStarted = deferred<void>()
+    let dirAAborted = false
+
+    const fetcher = new CatalogPageFetcher({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 1,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request, signal) => {
+          if (request.directoryId[0] === dirA[0]) {
+            dirAStarted.resolve()
+            return await new Promise<Uint8Array<ArrayBuffer>>((_, reject) => {
+              signal.addEventListener('abort', () => {
+                dirAAborted = true
+                reject(signal.reason ?? new DOMException('aborted', 'AbortError'))
+              }, { once: true })
+            })
+          }
+          return dirBPages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    const firstAbort = new AbortController()
+    try {
+      const first = fetcher.fetchPrimaryFirstPage(dirA, dirAText, { signal: firstAbort.signal })
+      await dirAStarted.promise
+
+      // Second waiter joins the active page-0 flight without an abort signal and fails in beforeDispatch.
+      await expect(
+        fetcher.fetchPrimaryFirstPage(dirA, dirAText, {
+          signal: undefined,
+          beforeDispatch: () => {
+            throw new Error('beforeDispatch rejected')
+          },
+        }),
+      ).rejects.toThrow('beforeDispatch rejected')
+      expect(dirAAborted).toBe(false)
+
+      // Cancelling the sole real waiter must abort the underlying RPC synchronously and release the slot.
+      const firstRejection = expect(first).rejects.toMatchObject({ name: 'AbortError' })
+      firstAbort.abort(new DOMException('first waiter left', 'AbortError'))
+      expect(dirAAborted).toBe(true)
+      await firstRejection
+
+      const dirBFirst = await fetcher.fetchPrimaryFirstPage(dirB, dirBText, { signal: undefined })
+      expect(dirBFirst.kind).toBe('page')
+    } finally {
+      fetcher.close(new DOMException('test cleanup', 'AbortError'))
+      fixture.close()
+    }
+  })
+
+  it('defers beforeDispatch until wire-slot admission and invokes it once on a queued page-0 fetch', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirA = signedCatalogIdentity(0x9c)
+    const dirB = signedCatalogIdentity(0x9d)
+    const dirAText = identityText(dirA, 'directory ID')
+    const dirBText = identityText(dirB, 'directory ID')
+    const dirAPages = await buildPages(fixture, dirA, signedCatalogIdentity(0xac), 1, 0xa0)
+    const dirBPages = await buildPages(fixture, dirB, signedCatalogIdentity(0xad), 1, 0xb0)
+    const dirAStarted = deferred<void>()
+    const releaseDirA = deferred<void>()
+    let beforeDispatchCalls = 0
+
+    const fetcher = new CatalogPageFetcher({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 1,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === dirA[0]) {
+            dirAStarted.resolve()
+            await releaseDirA.promise
+            return dirAPages[0]!.object
+          }
+          return dirBPages[0]!.object
+        },
+      },
+    })
+
+    try {
+      const firstA = fetcher.fetchPrimaryFirstPage(dirA, dirAText, { signal: undefined })
+      await dirAStarted.promise
+
+      const firstB = fetcher.fetchPrimaryFirstPage(dirB, dirBText, {
+        signal: undefined,
+        beforeDispatch: () => {
+          beforeDispatchCalls += 1
+        },
+      })
+      for (let turn = 0; turn < 4; turn += 1) await Promise.resolve()
+      expect(beforeDispatchCalls).toBe(0)
+
+      releaseDirA.resolve()
+      const [resultA, resultB] = await Promise.all([firstA, firstB])
+      expect(resultA.kind).toBe('page')
+      expect(resultB.kind).toBe('page')
+      expect(beforeDispatchCalls).toBe(1)
+    } finally {
+      fetcher.close(new DOMException('test cleanup', 'AbortError'))
       fixture.close()
     }
   })

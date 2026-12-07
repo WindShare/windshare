@@ -153,14 +153,13 @@ export class CatalogPageFetcher {
 
     const request: CatalogPageRequest = { directoryId, pageIndex: 0 }
     const key = flightKey(directoryIdText, 0)
-    const joined = this.#wireFlights.joinActive(key, undefined, options.signal)
+    const joined = this.#wireFlights.joinActive(
+      key,
+      undefined,
+      options.signal,
+      options.beforeDispatch,
+    )
     if (joined !== undefined) {
-      try {
-        options.beforeDispatch?.()
-      } catch (error) {
-        joined.catch(() => undefined)
-        throw error
-      }
       return await joined
     }
 
