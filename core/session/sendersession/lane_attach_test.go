@@ -50,6 +50,7 @@ func TestLaneGrantHandlerSurvivesControlQueueFullAndRevokesUnsentGrant(t *testin
 	client, err := protocolsession.NewClientHello(
 		share, id16[protocolsession.ReceiverInstanceID](144),
 		bytes.Repeat([]byte{145}, protocolsession.HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey,
+		protocolsession.ClientHelloFlagsNone,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -67,14 +68,10 @@ func TestLaneGrantHandlerSurvivesControlQueueFullAndRevokesUnsentGrant(t *testin
 		t.Fatal(err)
 	}
 	signingKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{147}, ed25519.SeedSize))
-	server, err := protocolsession.NewServerHello(
+	_, keys, err := protocolsession.SealServerHello(
 		client, bytes.Repeat([]byte{148}, protocolsession.HandshakeNonceBytes),
-		senderPrivate.PublicKey(), 1, signingKey,
+		senderPrivate, 1, signingKey, authKey, protocolsession.PreloadedRootCatalog{},
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keys, err := protocolsession.DeriveSenderSession(senderPrivate, authKey, client, server)
 	if err != nil {
 		t.Fatal(err)
 	}

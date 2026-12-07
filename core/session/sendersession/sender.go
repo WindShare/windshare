@@ -106,6 +106,7 @@ type FactoryConfig struct {
 	ShareInstance           catalog.ShareInstance
 	SessionAuthKey          []byte
 	SenderPrivateKey        ed25519.PrivateKey
+	RootCatalogPreload      RootCatalogPreloadState
 	Catalog                 CatalogFactory
 	Content                 ContentFactory
 	Peers                   PeerHandlerFactory
@@ -126,6 +127,7 @@ type Factory struct {
 	share                catalog.ShareInstance
 	authKey              []byte
 	privateKey           ed25519.PrivateKey
+	rootCatalogPreload   RootCatalogPreloadState
 	catalog              CatalogFactory
 	content              ContentFactory
 	peers                PeerHandlerFactory
@@ -152,7 +154,8 @@ var defaultLaneSequence atomic.Uint32
 
 func NewFactory(config FactoryConfig) (*Factory, error) {
 	if config.ShareInstance.IsZero() || len(config.SessionAuthKey) != protocolsession.SessionAuthKeyBytes ||
-		len(config.SenderPrivateKey) != ed25519.PrivateKeySize || config.Catalog == nil || config.Content == nil ||
+		len(config.SenderPrivateKey) != ed25519.PrivateKeySize ||
+		config.Catalog == nil || config.Content == nil ||
 		config.Peers == nil ||
 		config.TerminalConnectivity == nil || config.TerminalTimeout < 0 {
 		return nil, session.ErrRuntimeConfig
@@ -182,8 +185,9 @@ func NewFactory(config FactoryConfig) (*Factory, error) {
 	}
 	return &Factory{
 		share: config.ShareInstance, authKey: append([]byte(nil), config.SessionAuthKey...),
-		privateKey: append(ed25519.PrivateKey(nil), config.SenderPrivateKey...),
-		catalog:    config.Catalog, content: config.Content, peers: config.Peers, replay: config.ReplayGuard,
+		privateKey:         append(ed25519.PrivateKey(nil), config.SenderPrivateKey...),
+		rootCatalogPreload: config.RootCatalogPreload,
+		catalog:            config.Catalog, content: config.Content, peers: config.Peers, replay: config.ReplayGuard,
 		random: sessioncore.NewLockedReader(config.Random), laneIDs: config.InitialLaneIDs,
 		operationLimits: config.OperationLimits, routerLimits: config.RouterLimits, now: config.Now,
 		terminalConnectivity: config.TerminalConnectivity, terminalTimeout: config.TerminalTimeout,
@@ -433,20 +437,62 @@ func (factory *Factory) completeSenderHandshake(
 	if err != nil || laneID == 0 {
 		return protocolsession.SessionKeys{}, 0, errors.Join(session.ErrHandshake, err)
 	}
-	server, err := protocolsession.NewServerHello(
-		client, senderNonce, senderPrivate.PublicKey(), laneID, factory.privateKey,
+	var rootPreload protocolsession.PreloadedRootCatalog
+	if client.RequestsRootPreload() {
+		rootPreload = factory.rootCatalogPreload.preload
+	}
+	server, keys, err := protocolsession.SealServerHello(
+		client, senderNonce, senderPrivate, laneID, factory.privateKey, factory.authKey, rootPreload,
 	)
 	if err != nil {
 		return protocolsession.SessionKeys{}, 0, errors.Join(session.ErrHandshake, err)
 	}
 	if err := channel.Send(ctx, framechannel.Frame(server.Encoded())); err != nil {
+		keys.Destroy()
 		return protocolsession.SessionKeys{}, 0, errors.Join(session.ErrHandshake, err)
 	}
-	keys, err := protocolsession.DeriveSenderSession(senderPrivate, factory.authKey, client, server)
-	if err != nil {
-		return protocolsession.SessionKeys{}, 0, errors.Join(session.ErrHandshake, err)
-	}
+	factory.observeHandshakeRootPreload(
+		keys.ProtocolSessionID(),
+		laneID,
+		client.RequestsRootPreload(),
+		server.RootPreloadCiphertextLen(),
+	)
 	return keys, laneID, nil
+}
+
+func (factory *Factory) observeHandshakeRootPreload(
+	sessionID protocolsession.ProtocolSessionID,
+	laneID uint32,
+	requested bool,
+	ciphertextBytes uint32,
+) {
+	if factory.protocolObservations.IsZero() {
+		return
+	}
+	now := time.Now
+	if factory.now != nil {
+		now = factory.now
+	}
+	event := sessionobs.HandshakeRootPreloadObserved{
+		ObservedAtTime:  now(),
+		Role:            protocolsession.RoleSender,
+		ProtocolSession: sessionID,
+		Lane:            session.LaneIdentity{ID: laneID, Epoch: 0},
+		Requested:       requested,
+		CiphertextBytes: ciphertextBytes,
+	}
+	switch {
+	case ciphertextBytes > 0:
+		event.Outcome = sessionobs.HandshakeRootPreloadSent
+	case !requested:
+		event.Outcome = sessionobs.HandshakeRootPreloadOmitted
+		event.OmissionReason = sessionobs.HandshakeRootPreloadOmissionNotRequested
+	default:
+		reason, _ := factory.rootCatalogPreload.Omission()
+		event.Outcome = sessionobs.HandshakeRootPreloadOmitted
+		event.OmissionReason = reason.observationReason()
+	}
+	factory.protocolObservations.TryPublish(event)
 }
 
 type Runtime struct {

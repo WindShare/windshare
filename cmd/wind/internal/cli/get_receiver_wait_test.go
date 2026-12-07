@@ -208,11 +208,13 @@ func TestGetSessionReplacementPreservesRecoveryFailureEndToEnd(t *testing.T) {
 		name              string
 		dropAfterFrames   int32
 		expectTransferJob bool
+		onlyNested        bool
 	}{
-		// Handshake sends ServerHello (1 frame); closing before the second frame
-		// forces replacement during ResolveOrdinaryOutputShape (preparation).
-		{name: "preparation", dropAfterFrames: 1, expectTransferJob: false},
-		// Allowing catalog + revision open responses lets TransferJob start, then
+		// Handshake sends ServerHello (1 frame, preloading the single-page synthetic
+		// root); selecting a nested path forces a live child-directory RPC during
+		// ResolveOrdinaryOutputShape so closing after frame 1 tests preparation recovery.
+		{name: "preparation", dropAfterFrames: 1, expectTransferJob: false, onlyNested: true},
+		// Allowing revision open + initial block responses lets TransferJob start, then
 		// dropping during content delivery forces mid-transfer replacement.
 		{name: "mid-transfer", dropAfterFrames: 4, expectTransferJob: true},
 	}
@@ -249,7 +251,7 @@ func TestGetSessionReplacementPreservesRecoveryFailureEndToEnd(t *testing.T) {
 	for _, stage := range stages {
 		for _, tc := range cases {
 			t.Run(stage.name+"/"+tc.name, func(t *testing.T) {
-				sender, factory := newInMemoryGetSender(t)
+				sender, factory := newInMemoryGetSender(t, stage.onlyNested)
 				encoded, err := sender.Capability().URL("https://app.example")
 				if err != nil {
 					t.Fatal(err)
@@ -291,6 +293,9 @@ func TestGetSessionReplacementPreservesRecoveryFailureEndToEnd(t *testing.T) {
 				}
 
 				args := []string{"get", encoded, "-o", output.RootPath, "--connectivity", "relay-only"}
+				if stage.onlyNested {
+					args = append(args, "--only", "bundle/payload.bin")
+				}
 				if tc.waitTimeout != "" {
 					args = append(args, "--wait-timeout", tc.waitTimeout)
 				}
@@ -328,7 +333,7 @@ func TestGetSessionReplacementPreservesRecoveryFailureEndToEnd(t *testing.T) {
 	}
 }
 
-func newInMemoryGetSender(t *testing.T) (*liveshare.PreparedSender, *sendersession.Factory) {
+func newInMemoryGetSender(t *testing.T, nested ...bool) (*liveshare.PreparedSender, *sendersession.Factory) {
 	t.Helper()
 	pool, err := content.NewHandlePool(content.DefaultHandlePoolConfig())
 	if err != nil {
@@ -339,9 +344,18 @@ func newInMemoryGetSender(t *testing.T) (*liveshare.PreparedSender, *sendersessi
 			t.Error(closeErr)
 		}
 	})
-	sourcePath := filepath.Join(t.TempDir(), "payload.bin")
+	root := t.TempDir()
+	sharedPath := filepath.Join(root, "payload.bin")
+	filePath := sharedPath
+	if len(nested) > 0 && nested[0] {
+		sharedPath = filepath.Join(root, "bundle")
+		if err := os.MkdirAll(sharedPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		filePath = filepath.Join(sharedPath, "payload.bin")
+	}
 	payload := bytes.Repeat([]byte("windshare-replacement-failure-test-"), 2000)
-	if err := os.WriteFile(sourcePath, payload, 0o600); err != nil {
+	if err := os.WriteFile(filePath, payload, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	catalogBudget, err := catalog.NewBudgetAccount("cli-test", catalog.DefaultProcessBudgetLimits())
@@ -360,7 +374,7 @@ func newInMemoryGetSender(t *testing.T) (*liveshare.PreparedSender, *sendersessi
 		CacheBudget:      cacheBudget,
 		Source: liveshare.FileSourceFactoryFunc(func(ctx context.Context, src liveshare.FileSourceContext) (liveshare.FileSource, error) {
 			return osfs.NewSelectedFileSource(ctx, osfs.SelectedCatalogSourceConfig{
-				Paths:         []string{sourcePath},
+				Paths:         []string{sharedPath},
 				SyntheticRoot: src.SyntheticRoot,
 				Identities:    osfs.CatalogIdentitySourceFunc(src.NewIdentity),
 			})

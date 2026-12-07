@@ -61,11 +61,32 @@ type PeerSemantics interface {
 	protocolsession.OperationContinuationClassifier
 }
 
+// RootPreloadPolicy controls whether a receiver handshake requests the sender's
+// single-page synthetic-root catalog preload in ClientHello. The zero value
+// requests preload so initial joins get the zero-RPC root fast path by default;
+// reconnect replacements explicitly select RootPreloadOmit because they already
+// hold root catalog state and want minimal reconnect handshakes.
+type RootPreloadPolicy uint8
+
+const (
+	RootPreloadRequest RootPreloadPolicy = iota
+	RootPreloadOmit
+)
+
+func (policy RootPreloadPolicy) Valid() bool {
+	return policy == RootPreloadRequest || policy == RootPreloadOmit
+}
+
+func (policy RootPreloadPolicy) RequestsPreload() bool {
+	return policy == RootPreloadRequest
+}
+
 type FactoryConfig struct {
 	ContentRoutePolicy                transferlanes.ContentRoutePolicy
 	Descriptor                        catalog.ShareDescriptor
 	SessionAuthKey                    []byte
 	Sender                            *senderauth.Verifier
+	RootPreloadPolicy                 RootPreloadPolicy
 	CatalogVerifier                   catalogflow.ObjectVerifier
 	RecordDecoder                     RecordDecoder
 	ReassemblyProcess                 *contentflow.ReassemblyAccount
@@ -90,6 +111,7 @@ type Factory struct {
 	descriptor                        catalog.ShareDescriptor
 	authKey                           []byte
 	sender                            *senderauth.Verifier
+	rootPreloadPolicy                 RootPreloadPolicy
 	verifier                          catalogflow.ObjectVerifier
 	decoder                           RecordDecoder
 	processReassembly                 *contentflow.ReassemblyAccount
@@ -114,7 +136,8 @@ type Factory struct {
 }
 
 func NewFactory(config FactoryConfig) (*Factory, error) {
-	if config.Descriptor.ShareInstance().IsZero() ||
+	if !config.RootPreloadPolicy.Valid() ||
+		config.Descriptor.ShareInstance().IsZero() ||
 		len(config.SessionAuthKey) != protocolsession.SessionAuthKeyBytes ||
 		!config.Sender.Valid() ||
 		!ed25519.PublicKey(config.Descriptor.SenderPublicKey()).Equal(config.Sender.PublicKey()) ||
@@ -150,8 +173,9 @@ func NewFactory(config FactoryConfig) (*Factory, error) {
 			return sessioncore.NewRequests(runtime)
 		},
 		descriptor: config.Descriptor, authKey: append([]byte(nil), config.SessionAuthKey...),
-		sender:   config.Sender,
-		verifier: config.CatalogVerifier, decoder: config.RecordDecoder,
+		sender:            config.Sender,
+		rootPreloadPolicy: config.RootPreloadPolicy,
+		verifier:          config.CatalogVerifier, decoder: config.RecordDecoder,
 		processReassembly: config.ReassemblyProcess, shareReassembly: config.ReassemblyShare,
 		plaintextProcess: config.PlaintextProcess, random: lockedRandom,
 		instances:          config.ReceiverInstances,
@@ -199,6 +223,10 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 		Continuations:   factory.peerSemantics,
 		OperationLimits: factory.operationLimits, RouterLimits: factory.routerLimits, Now: factory.now,
 		ProtocolObservations: factory.protocolObservations,
+		// Keep the measured handshake duration even when ServerHello carries a
+		// bounded root preload: it remains real upper-bound latency evidence for
+		// this relay path, whereas falling back to requestlane.InitialResponse
+		// would penalize fast initial relays and underestimate slower ones.
 		InitialRequestTiming: requestlane.New(handshake.responseTime),
 	})
 	if err != nil {
@@ -220,7 +248,8 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 	}
 	catalogClient, err := catalogflow.NewClient(catalogflow.ClientConfig{
 		ShareInstance: factory.descriptor.ShareInstance(),
-		Transport:     rpcCatalogTransport{rpc: rpc, progress: factory.catalogProgress}, Verifier: factory.verifier,
+		Transport:     rpcCatalogTransport{rpc: rpc, progress: factory.catalogProgress},
+		Verifier:      factory.verifier,
 	})
 	if err != nil {
 		return nil, err
@@ -286,7 +315,7 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 		}
 	}()
 	receiver := &Runtime{
-		core: wire, lifecycle: wire, descriptor: factory.descriptor, rpc: rpc,
+		core: wire, lifecycle: wire, descriptor: factory.descriptor, preloadedRoot: handshake.preloadedRoot, rpc: rpc,
 		catalog: catalogClient, revisions: revisions, assembler: assembler, laneSet: lanes, broker: broker,
 		sender: factory.sender, decoder: factory.decoder,
 		semantic: factory.semantic, resourceLease: resourceLease,
@@ -298,16 +327,22 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 	lanesTransferred = true
 	brokerTransferred = true
 	leaseTransferred = true
+	// Emit handshake preload settlement only after all fallible Connect assembly
+	// succeeds, while still preceding runtime startup events.
+	factory.observeHandshakeRootPreloadSuccess(keys.ProtocolSessionID(), handshake, handshake.preloadedRoot != nil)
 	receiver.startReceiver()
 	started = true
 	return receiver, nil
 }
 
 type receiverHandshake struct {
-	responseTime time.Duration
-	keys         protocolsession.SessionKeys
-	lane         session.LaneIdentity
-	receive      <-chan framechannel.Frame
+	responseTime               time.Duration
+	keys                       protocolsession.SessionKeys
+	lane                       session.LaneIdentity
+	receive                    <-chan framechannel.Frame
+	preloadedRoot              *catalog.CatalogPage
+	requestedRootPreload       bool
+	rootPreloadCiphertextBytes uint32
 }
 
 func (factory *Factory) completeReceiverHandshake(
@@ -327,8 +362,12 @@ func (factory *Factory) completeReceiverHandshake(
 	if err != nil || receiverID.IsZero() {
 		return receiverHandshake{}, errors.Join(session.ErrHandshake, err)
 	}
+	flags := protocolsession.ClientHelloFlagsNone
+	if factory.rootPreloadPolicy.RequestsPreload() {
+		flags = protocolsession.ClientHelloFlagRequestRootPreload
+	}
 	client, err := protocolsession.NewClientHello(
-		factory.descriptor.ShareInstance(), receiverID, receiverNonce, receiverPrivate.PublicKey(), factory.authKey,
+		factory.descriptor.ShareInstance(), receiverID, receiverNonce, receiverPrivate.PublicKey(), factory.authKey, flags,
 	)
 	if err != nil {
 		return receiverHandshake{}, errors.Join(session.ErrHandshake, err)
@@ -341,19 +380,100 @@ func (factory *Factory) completeReceiverHandshake(
 	if err != nil {
 		return receiverHandshake{}, err
 	}
+	responseTime := factory.now().Sub(started)
 	server, err := protocolsession.ParseServerHello(serverBytes, client, factory.sender)
 	if err != nil {
-		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
-	}
-	responseTime := factory.now().Sub(started)
-	keys, err := protocolsession.DeriveReceiverSession(receiverPrivate, factory.authKey, client, server)
-	if err != nil {
+		factory.observeHandshakeRootPreloadParseFailure(responseTime, err)
 		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
 	}
 	lane := session.LaneIdentity{ID: server.InitialLaneID(), Epoch: server.InitialLaneEpoch()}
+	ciphertextBytes := server.RootPreloadCiphertextLen()
+	keys, rootCatalogPreload, err := protocolsession.DeriveReceiverSession(receiverPrivate, factory.authKey, client, server)
+	if err != nil {
+		if errors.Is(err, protocolsession.ErrServerHelloPreloadAuth) {
+			factory.observeHandshakeRootPreloadFailure(
+				server.ProtocolSessionID(), lane,
+				sessionobs.HandshakeRootPreloadFailureAuth, ciphertextBytes, responseTime,
+			)
+		}
+		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
+	}
+	preloadedRoot, err := factory.admitPreloadedRoot(ctx, rootCatalogPreload)
+	// Enforce the caller/factory cancellation boundary regardless of preload
+	// presence: local cancellation (including multi-relay race loss) destroys
+	// derived keys and ends an unsettled handshake without assembling a Runtime
+	// or fabricating a preload trace.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		keys.Destroy()
+		return receiverHandshake{}, ctxErr
+	}
+	if err != nil {
+		factory.observeHandshakeRootPreloadFailure(
+			keys.ProtocolSessionID(), lane,
+			sessionobs.HandshakeRootPreloadFailureCatalog, ciphertextBytes, responseTime,
+		)
+		keys.Destroy()
+		return receiverHandshake{}, sessionProtocolBoundaryError(errors.Join(session.ErrHandshake, err))
+	}
 	return receiverHandshake{
 		keys: keys, lane: lane, receive: receive, responseTime: responseTime,
+		preloadedRoot: preloadedRoot, requestedRootPreload: factory.rootPreloadPolicy.RequestsPreload(),
+		rootPreloadCiphertextBytes: ciphertextBytes,
 	}, nil
+}
+
+// admitPreloadedRoot verifies an optional synthetic-root page 0 delivered in
+// ServerHello against the exact same canonical catalog invariants enforced on
+// live LIST_CHILDREN responses, failing closed before session startup on any
+// mismatch or structural violation.
+func (factory *Factory) admitPreloadedRoot(
+	ctx context.Context,
+	preload protocolsession.PreloadedRootCatalog,
+) (*catalog.CatalogPage, error) {
+	if !preload.Present() {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	payload := preload.Bytes()
+	rootID := factory.descriptor.SyntheticRoot()
+	request, err := catalogflow.NewListRequest(rootID, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	verified, err := factory.verifier.Verify(ctx, factory.descriptor.ShareInstance(), request, payload)
+	if err != nil {
+		return nil, err
+	}
+	if verified.Failure != nil || verified.Page.ShareInstance().IsZero() {
+		return nil, catalogflow.ErrUnverifiedObject
+	}
+	page := verified.Page
+	if page.ShareInstance() != factory.descriptor.ShareInstance() ||
+		page.DirectoryID() != rootID ||
+		page.PageIndex() != 0 ||
+		page.PageCount() != 1 ||
+		!page.Terminal() ||
+		!page.Previous().IsZero() {
+		return nil, catalogflow.ErrObjectIdentity
+	}
+	for _, entry := range page.Entries() {
+		if entry.NodeID() == rootID.NodeID() {
+			return nil, catalogflow.ErrObjectIdentity
+		}
+	}
+	// Run the same generation-level invariants enforced on streamed directories
+	// (commitment presence, canonical order, sibling collision, duplicate node IDs)
+	// without materializing an unused DirectorySnapshot in catalogflow.Client.
+	var validator catalog.DirectoryGenerationValidator
+	if err := validator.AcceptPage(page); err != nil {
+		return nil, err
+	}
+	if _, err := validator.Finish(); err != nil {
+		return nil, err
+	}
+	return &page, nil
 }
 
 func (factory *Factory) acquireRuntimeResources() (RuntimeResourceLease, error) {
@@ -374,6 +494,7 @@ type Runtime struct {
 	lifecycle       lifecycle
 	core            *sessioncore.Runtime
 	descriptor      catalog.ShareDescriptor
+	preloadedRoot   *catalog.CatalogPage
 	sender          *senderauth.Verifier
 	decoder         RecordDecoder
 	rpc             requestClient
@@ -406,6 +527,33 @@ func (runtime *Runtime) startReceiver() {
 
 func (runtime *Runtime) Descriptor() catalog.ShareDescriptor { return runtime.descriptor }
 
+// PreloadedRootPage returns the authenticated single-page synthetic root
+// delivered in ServerHello when available.
+func (runtime *Runtime) PreloadedRootPage() (catalog.CatalogPage, bool) {
+	if runtime == nil {
+		return catalog.CatalogPage{}, false
+	}
+	runtime.prefetchMu.Lock()
+	page := runtime.preloadedRoot
+	runtime.prefetchMu.Unlock()
+	if page == nil {
+		return catalog.CatalogPage{}, false
+	}
+	return *page, true
+}
+
+func (runtime *Runtime) preloadedRootFor(directory catalog.DirectoryID) (catalog.CatalogPage, bool) {
+	if runtime == nil || directory != runtime.descriptor.SyntheticRoot() {
+		return catalog.CatalogPage{}, false
+	}
+	return runtime.PreloadedRootPage()
+}
+
+// Catalog exposes the underlying wire-level catalogflow.Client directly.
+// Operations on it bypass session-level caches (preloadedRoot and one-shot
+// prefetch) and issue live LIST_CHILDREN RPCs; production directory reads
+// should use TransferDependencies.OpenDirectoryPagesWithPolicy or
+// PreloadedRootPage instead.
 func (runtime *Runtime) Catalog() *catalogflow.Client { return runtime.catalog }
 
 func (runtime *Runtime) LaneSet() *transferlanes.Set { return runtime.laneSet }

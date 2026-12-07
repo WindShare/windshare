@@ -1,6 +1,7 @@
 import { decode, encode, rfc8949EncodeOptions, type DecodeOptions } from 'cborg'
 
 import { isWellFormedUnicode } from './text'
+import { ProtocolViolationError } from './error'
 import { validateCanonicalEncoding, MAXIMUM_CBOR_DEPTH, MAXIMUM_CBOR_ARRAY_ITEMS, MAXIMUM_CBOR_MAP_FIELDS } from './cbor-canonical'
 export { MAXIMUM_CBOR_DEPTH, MAXIMUM_CBOR_ARRAY_ITEMS, MAXIMUM_CBOR_MAP_FIELDS } from './cbor-canonical'
 
@@ -16,7 +17,7 @@ const STRICT_DECODE_OPTIONS: DecodeOptions = Object.freeze({
   useMaps: true,
 })
 
-export class CborError extends Error {
+export class CborError extends ProtocolViolationError {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options)
     this.name = 'CborError'

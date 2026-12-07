@@ -155,6 +155,8 @@ func runReceiveEvidenceSample(
 	}
 	var replacement *relayv2.ReceiverConnection
 	defer func() { _ = replacement.Close() }()
+	var replacementReceiver *liveshare.PreparedReceiver
+	defer func() { replacementReceiver.Close() }()
 	continuation, err := receivercontinuation.New(ctx, runtime, func(ctx context.Context, _ *receiversession.Runtime) (*receiversession.Runtime, error) {
 		if scenario != evidenceReopened || replacement != nil {
 			return nil, errors.New("unexpected receiver replacement in the receive benchmark")
@@ -164,7 +166,16 @@ func runReceiveEvidenceSample(
 			return nil, err
 		}
 		replacement = connection
-		return receiver.Connect(ctx, connection.Channel(), transferlanes.RouteRelay)
+		prepared, err := liveshare.PrepareReceiver(liveshare.ReceiverConfig{
+			Capacity: capacity, Capability: capability, DescriptorObject: connection.Descriptor(),
+			ContentRoutePolicy: transferlanes.ContentRouteRelayOnly,
+			RootPreloadPolicy:  receiversession.RootPreloadOmit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		replacementReceiver = prepared
+		return prepared.Connect(ctx, connection.Channel(), transferlanes.RouteRelay)
 	})
 	if err != nil {
 		b.Fatal(err)

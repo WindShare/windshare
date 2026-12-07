@@ -11,6 +11,7 @@ import {
 import { decode, encode, rfc8949EncodeOptions } from 'cborg'
 import { expect } from 'vitest'
 
+import { SESSION_WIRE_VERSION } from '../../src/session/version'
 import { b64ToBytes, loadVectorFile, type VectorCase } from '../vectors'
 import { descriptorObjectVector } from './delivery-vectors'
 
@@ -310,7 +311,7 @@ export function expectSenderControl(vector: SenderControlVector): OpenedControl 
   const envelope = bytes(vector.envelopeB64)
   const cipherLength = Buffer.from(envelope).readUInt32BE(12)
   const baseAxes: OperationAxes = {
-    wire: 3,
+    wire: SESSION_WIRE_VERSION,
     direction: 1,
     shareInstance: bytes(vector.shareInstanceB64),
     protocolSessionId: bytes(vector.protocolSessionIdB64),
@@ -326,7 +327,7 @@ export function expectSenderControl(vector: SenderControlVector): OpenedControl 
   )
   const ciphertext = envelope.subarray(OPERATION_HEADER_BYTES + OPERATION_NONCE_BYTES)
   const trafficKey = bytes(vector.trafficKeyB64)
-  expect(envelope.subarray(0, 2)).toEqual(Uint8Array.of(3, 1))
+  expect(envelope.subarray(0, 2)).toEqual(Uint8Array.of(SESSION_WIRE_VERSION, 1))
   expect(envelope.subarray(2, 4)).toEqual(Uint8Array.of(0, 0))
   expect(Buffer.from(envelope).readBigUInt64BE(4)).toBe(baseAxes.sequence)
   expect(envelope.byteLength).toBe(

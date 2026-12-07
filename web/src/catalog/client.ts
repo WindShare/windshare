@@ -1,5 +1,5 @@
 import { encodeBase64Url, equalBytes } from '../crypto/bytes'
-import { CborError } from '../protocol/cbor'
+import { ProtocolViolationError } from '../protocol/error'
 import type {
   CatalogEntry,
   CatalogObject,
@@ -20,6 +20,7 @@ import {
   type CommittedDirectory,
 } from './page-store'
 import { CatalogPageSlotPool, runBoundedPagePipeline } from './page-pipeline'
+import { CatalogProtocolError, validateCatalogPageOrder } from './root-preload'
 
 // Byte-limited pages need not be full; every nonterminal page still owns an entry.
 export const MAXIMUM_DIRECTORY_PAGES = CATALOG_DIRECTORY_ENTRIES
@@ -248,13 +249,13 @@ export class CatalogClient {
     signal: AbortSignal,
   ): Promise<CommittedDirectory> {
     await this.#store.begin(directoryIdText)
-    signal.throwIfAborted()
     let previousCommitment = new Uint8Array(32)
     let previousName: Uint8Array<ArrayBuffer> | undefined
     let entryCount = 0
     let spoolBytes = 0
     try {
       try {
+        signal.throwIfAborted()
         const firstRequest: CatalogPageRequest = { directoryId, pageIndex: 0 }
         const releaseFirstSlot = this.#pageSlots.acquirePrimary()
         let first: CatalogObject
@@ -385,7 +386,7 @@ export class CatalogClient {
       return opened
     } catch (error) {
       signal.throwIfAborted()
-      if (error instanceof CborError) {
+      if (error instanceof ProtocolViolationError) {
         throw new CatalogProtocolViolation(error)
       }
       throw error
@@ -432,14 +433,17 @@ export class CatalogClient {
       // synthetic root has no parent, so accepting it as a child would create
       // the only identity cycle that page-store ownership cannot arbitrate.
       throw new CatalogProtocolViolation(
-        new CatalogClientError('Catalog entry reuses the synthetic-root identity'),
+        new CatalogProtocolError('Catalog entry reuses the synthetic-root identity'),
       )
     }
     let nextName: Uint8Array<ArrayBuffer> | undefined
     try {
-      nextName = validatePageOrder(page.entries, previousName)
+      nextName = validateCatalogPageOrder(page.entries, previousName)
     } catch (error) {
-      throw new CatalogProtocolViolation(error)
+      if (error instanceof ProtocolViolationError) {
+        throw new CatalogProtocolViolation(error)
+      }
+      throw error
     }
     const entryCount = previousEntryCount + page.entries.length
     if (entryCount > CATALOG_DIRECTORY_ENTRIES) {
@@ -528,30 +532,6 @@ function identityText(value: Uint8Array, label: string): string {
     throw new TypeError(`${label} must be a nonzero 16-byte identity`)
   }
   return encodeBase64Url(value)
-}
-
-function validatePageOrder(
-  entries: readonly CatalogEntry[],
-  previous: Uint8Array<ArrayBuffer> | undefined,
-): Uint8Array<ArrayBuffer> | undefined {
-  let last = previous
-  for (const entry of entries) {
-    const encoded = new TextEncoder().encode(entry.name)
-    if (last !== undefined && compareBytes(last, encoded) >= 0) {
-      throw new CatalogClientError('Catalog entries are not in strict canonical-name order')
-    }
-    last = encoded
-  }
-  return last
-}
-
-function compareBytes(left: Uint8Array, right: Uint8Array): number {
-  const length = Math.min(left.byteLength, right.byteLength)
-  for (let index = 0; index < length; index += 1) {
-    const difference = (left[index] ?? 0) - (right[index] ?? 0)
-    if (difference !== 0) return difference
-  }
-  return left.byteLength - right.byteLength
 }
 
 function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {

@@ -63,10 +63,36 @@ export interface LaneChange extends SessionLaneIdentity {
   readonly failure?: unknown
 }
 
-export interface ReceiverSessionOptions {
+export type RootPreloadDecodeResult<T = unknown> =
+  | Readonly<{ readonly status: 'admitted'; readonly value: T }>
+  | Readonly<{ readonly status: 'invalid'; readonly cause: unknown }>
+
+export interface RequestedReceiverRootPreload<T = unknown> {
+  readonly mode: 'request'
+  /**
+   * Pure protocol/catalog decode-and-validate callback executed during handshake.
+   * Returning `{ status: 'admitted', value }` keeps local storage writes after
+   * handshake selection while allowing `value` to be `undefined`. Returning
+   * `{ status: 'invalid', cause }` emits `catalog_invalid` and fails closed
+   * with a `TranscriptError`, while unexpected local exceptions propagate
+   * without fabricating a remote protocol violation.
+   */
+  readonly decode: (
+    payload: Uint8Array<ArrayBuffer>,
+    signal: AbortSignal,
+  ) => Promise<RootPreloadDecodeResult<T>>
+}
+
+export type ReceiverRootPreload<T = unknown> =
+  | Readonly<{ readonly mode: 'omit' }>
+  | RequestedReceiverRootPreload<T>
+
+export interface ReceiverSessionOptions<T = unknown> {
   readonly descriptor: ShareDescriptor
   readonly readSecret: Uint8Array
   readonly initialChannel: FrameChannel
+  /** Explicit per-session intent: request + decode for initial joins, omit for reconnect replacements. */
+  readonly rootPreload: ReceiverRootPreload<T>
   readonly signal?: AbortSignal
   readonly randomBytes?: (length: number) => Uint8Array
   readonly connectivityCleanup?: () => void | Promise<void>

@@ -2,7 +2,7 @@ import { observeProtocolFailure } from './failure-diagnostics'
 import type { ShareDescriptor } from '../catalog/records'
 import { capacityWaitFailure } from '../contracts/capacity'
 import type { ChannelLivenessProbeOptions, FrameChannel } from '../contracts/channel'
-import { CborError } from '../protocol/cbor'
+import { ProtocolViolationError } from '../protocol/error'
 import { EnvelopeError, EnvelopeOpener, EnvelopeSealer } from './envelope'
 import { protocolMessageKindV1, type ProtocolTraceSource } from './diagnostics'
 import { createProtocolOperationIdentity, createProtocolSessionIdentity } from './identities'
@@ -225,6 +225,6 @@ export class SessionLane {
 function isFatalSessionFailure(failure: unknown): boolean {
   return failure instanceof EnvelopeError ||
     failure instanceof MessageError ||
-    failure instanceof CborError ||
+    failure instanceof ProtocolViolationError ||
     (failure instanceof SessionRuntimeError && failure.scope === 'session')
 }

@@ -501,3 +501,76 @@ func TestStoreConcurrentStressNoRaceOrLeak(t *testing.T) {
 		t.Fatalf("cursor leak under concurrent stress: opened=%d closed=%d", opened.Load(), closed.Load())
 	}
 }
+
+func TestStoreSeedPageContracts(t *testing.T) {
+	ctx := context.Background()
+	var dir catalog.DirectoryID
+	dir[0] = 0x71
+	var gen1, gen2 catalog.DirectoryGeneration
+	gen1[0], gen2[0] = 0x01, 0x02
+
+	singleG1 := testCatalogPage(t, dir, gen1, 0, 1, catalog.PageCommitment{})
+	singleG2 := testCatalogPage(t, dir, gen2, 0, 1, catalog.PageCommitment{})
+	multi := makePages(t, dir, gen1, 2)
+
+	if (*Store)(nil).SeedPage(singleG1) {
+		t.Fatal("nil store accepted SeedPage")
+	}
+
+	store := NewStore(DefaultMaxDirs, DefaultMaxBytes, DefaultMaxCursors)
+	if store.SeedPage(catalog.CatalogPage{}) {
+		t.Fatal("zero page accepted by SeedPage")
+	}
+	if store.SeedPage(multi[0]) {
+		t.Fatal("non-terminal multi-page accepted by SeedPage")
+	}
+	if store.SeedPage(multi[1]) {
+		t.Fatal("non-zero pageIndex accepted by SeedPage")
+	}
+
+	// Rejects seeding when the page exceeds the configured byte budget and leaks no metadata.
+	tinyStore := NewStore(DefaultMaxDirs, singleG1.EstimatedMemoryBytes()-1, DefaultMaxCursors)
+	if tinyStore.SeedPage(singleG1) {
+		t.Fatal("SeedPage succeeded despite exceeding maxBytes")
+	}
+	tinyStore.mu.Lock()
+	_, leaked := tinyStore.dirs[dir]
+	tinyStore.mu.Unlock()
+	if leaked || tinyStore.DirCount() != 0 {
+		t.Fatalf("budget-rejected SeedPage leaked metadata: leaked=%v dirCount=%d", leaked, tinyStore.DirCount())
+	}
+
+	// Refuses to clobber a directory that already has an active fetch.
+	activeStore := NewStore(DefaultMaxDirs, DefaultMaxBytes, DefaultMaxCursors)
+	tokActive, _, _ := activeStore.BeginFetch(dir, 0, false)
+	if activeStore.SeedPage(singleG1) {
+		t.Fatal("SeedPage clobbered directory with an active fetch")
+	}
+	activeStore.AbortFetch(&tokActive)
+
+	// Happy path: seeds once, refuses second seed, and yields to subsequent forceRefresh.
+	if !store.SeedPage(singleG1) {
+		t.Fatal("SeedPage failed on fresh store")
+	}
+	if store.SeedPage(singleG2) {
+		t.Fatal("SeedPage overwrote already-seeded directory")
+	}
+	got, ok := store.Get(dir, 0)
+	if !ok || got.Generation() != gen1 {
+		t.Fatalf("Get after SeedPage = (%v, %x), want gen1", ok, got.Generation())
+	}
+
+	tokRefresh, _, _ := store.BeginFetch(dir, 0, true)
+	if _, err := store.CommitFetch(ctx, &tokRefresh, []catalog.CatalogPage{singleG2}, singleG2, nil, 1, nil, DefaultMaxBytes); err != nil {
+		t.Fatalf("forceRefresh CommitFetch: %v", err)
+	}
+	gotRefreshed, ok := store.Get(dir, 0)
+	if !ok || gotRefreshed.Generation() != gen2 {
+		t.Fatalf("Get after forceRefresh = (%v, %x), want gen2", ok, gotRefreshed.Generation())
+	}
+
+	store.Close()
+	if store.SeedPage(singleG1) {
+		t.Fatal("closed store accepted SeedPage")
+	}
+}

@@ -127,6 +127,30 @@ func (s *Store) Get(directory catalog.DirectoryID, pageIndex uint32) (catalog.Ca
 	return cached.page, true
 }
 
+// SeedPage pre-populates a complete single-page directory snapshot (such as the
+// synthetic root delivered in ServerHello) when the directory is not already
+// tracked by Store. Subsequent forceRefresh fetches still replace the seeded
+// entry because their sequence numbers start at 1.
+func (s *Store) SeedPage(page catalog.CatalogPage) bool {
+	directory := page.DirectoryID()
+	if s == nil || directory.IsZero() || page.Generation().IsZero() ||
+		page.PageIndex() != 0 || page.PageCount() != 1 || !page.Terminal() {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.dirs[directory] != nil {
+		return false
+	}
+	dir := s.ensureDirLocked(directory)
+	dir.hasGeneration = true
+	dir.generation = page.Generation()
+	dir.pageCount = 1
+	s.storePagesLocked(dir, []catalog.CatalogPage{page})
+	s.pruneDirLocked(directory)
+	return dir.inPageCache
+}
+
 // BeginFetch registers one live fetch and exclusively checks out a reusable
 // forward cursor when !forceRefresh and a parked cursor can advance to
 // targetPage. A forceRefresh leaves existing cached pages, prefetch, and
