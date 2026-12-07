@@ -32,7 +32,7 @@ export interface DonationWallRpc extends Rpc.DurableObjectBranded {
   commitDonation(input: CommitDonationInput, nowSec: number): CommitDonationResult
   commitDonationsBatch(inputs: readonly CommitDonationInput[], nowSec: number): CommitDonationResult[]
   createManualDonation(input: CreateManualDonationInput, nowSec: number): CreateManualDonationResult
-  consumeAdminLoginRateLimit(clientIp: string, nowSec: number): RateLimitDecision
+  consumeAdminLoginRateLimit(source: string, nowSec: number): RateLimitDecision
   createAdminSession(input: CreateAdminSessionInput): AdminSessionRecord
   verifyAdminSession(sessionHash: string, nowSec: number): AdminSessionRecord | null
   revokeAdminSession(sessionHash: string): void

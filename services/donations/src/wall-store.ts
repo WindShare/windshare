@@ -180,8 +180,9 @@ export class WallStore {
     return this.wallProjection.getSnapshot()
   }
 
-  consumeRateLimit(scope: RateLimitScope, clientIp: string, nowSec: number): RateLimitDecision {
-    return this.runTx(() => consumeRateLimitInTx(this.sql, scope, clientIp, nowSec))
+  consumeRateLimit(scope: RateLimitScope, source: string, nowSec: number): RateLimitDecision {
+    const decision = this.runTx(() => consumeRateLimitInTx(this.sql, scope, source, nowSec))
+    return { allowed: decision.allowed, retryAfterSeconds: decision.retryAfterSeconds }
   }
 
   createCryptoIntent(input: CreateCryptoIntentInput): CreateIntentResult {
@@ -190,7 +191,7 @@ export class WallStore {
       if (config.cryptoCheckoutPaused) {
         return { ok: false, code: 'crypto_checkout_paused' }
       }
-      const rateLimit = consumeRateLimitInTx(this.sql, 'crypto', input.clientIp, input.nowSec)
+      const rateLimit = consumeRateLimitInTx(this.sql, 'crypto', input.source, input.nowSec)
       if (!rateLimit.allowed) {
         return { ok: false, code: 'rate_limited', retryAfterSeconds: rateLimit.retryAfterSeconds }
       }

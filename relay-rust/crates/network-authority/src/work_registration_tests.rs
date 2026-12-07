@@ -122,3 +122,62 @@ fn issuing_work_reclaims_expired_challenges_without_evicting_live_attempts() {
     assert_eq!(authority.store.scan(&prefix, None).unwrap().len(), 2);
     assert_eq!(live.id, work_challenge(&mut authority, "shared", 2).id);
 }
+
+#[test]
+fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
+    let mut authority = fixture();
+    // Seed a legacy un-expiring throttle row (missing `expires_at`) plus live creation & report buckets.
+    authority
+        .store
+        .put("throttle/legacy/stale", r#"{"credit":0,"updated":1}"#)
+        .unwrap();
+    authority.register("203.0.113.1", registration(1)).unwrap();
+    authority
+        .report("203.0.113.2", [7; 12], "spam".into())
+        .unwrap();
+    assert!(
+        authority
+            .store
+            .get("throttle/legacy/stale")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        authority
+            .store
+            .scan("creation-source/", None)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        authority
+            .store
+            .scan("throttle/reports/", None)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Advance past full refill of both buckets; the next admitted write reclaims the expired rows.
+    authority.environment.now += 20 * 600 + 1;
+    authority
+        .report("203.0.113.3", [8; 12], "later".into())
+        .unwrap();
+    assert_eq!(
+        authority
+            .store
+            .scan("creation-source/", None)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        authority
+            .store
+            .scan("throttle/reports/", None)
+            .unwrap()
+            .len(),
+        1
+    );
+}

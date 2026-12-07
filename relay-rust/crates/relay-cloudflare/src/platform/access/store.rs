@@ -14,12 +14,15 @@ const ENROLLMENT_RETRY_MS: u64 = 60_000;
 
 pub(super) struct CloudflareAccessStore<'a> {
     db: &'a Database,
-    source_ip: String,
+    enrollment_source_scope: Option<String>,
 }
 
 impl<'a> CloudflareAccessStore<'a> {
-    pub(super) const fn new(db: &'a Database, source_ip: String) -> Self {
-        Self { db, source_ip }
+    pub(super) const fn new(db: &'a Database, enrollment_source_scope: Option<String>) -> Self {
+        Self {
+            db,
+            enrollment_source_scope,
+        }
     }
 
     pub(super) fn owner_principal(db: &Database) -> Result<[u8; 16]> {
@@ -43,16 +46,20 @@ impl AccessStore for CloudflareAccessStore<'_> {
         &mut self,
         now: u64,
     ) -> std::result::Result<(), AccessError<worker::Error>> {
-        let global_ok =
-            AccessObject::rate_limit(self.db, "enroll:global", GLOBAL_ENROLLMENT_ATTEMPTS, now)
-                .map_err(AccessError::Store)?;
-        let source_scope = format!(
-            "enroll:{}",
-            text_id(&Digest::of(self.source_ip.as_bytes()).0)
-        );
-        let source_ok = AccessObject::rate_limit(self.db, &source_scope, ENROLLMENT_ATTEMPTS, now)
-            .map_err(AccessError::Store)?;
-        if !global_ok || !source_ok {
+        let source_scope = self
+            .enrollment_source_scope
+            .as_deref()
+            .ok_or_else(|| AccessError::Store(failure("missing enrollment source bucket")))?;
+        let allowed = AccessObject::consume_rate_limits(
+            self.db,
+            &[
+                ("enroll:global", GLOBAL_ENROLLMENT_ATTEMPTS),
+                (source_scope, ENROLLMENT_ATTEMPTS),
+            ],
+            now,
+        )
+        .map_err(AccessError::Store)?;
+        if !allowed {
             return Err(ConsoleError::too_many_requests("slow_down", ENROLLMENT_RETRY_MS).into());
         }
         Ok(())

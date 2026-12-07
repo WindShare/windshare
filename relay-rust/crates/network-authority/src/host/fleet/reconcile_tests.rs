@@ -36,6 +36,10 @@ impl Store for SharedStore {
         self.0.borrow_mut().prune_registration_proofs(kind, now)
     }
 
+    fn prune_rate_limits(&mut self, now: u64) -> Result<()> {
+        self.0.borrow_mut().prune_rate_limits(now)
+    }
+
     fn reports_after(
         &self,
         after: Option<crate::ReportPosition>,

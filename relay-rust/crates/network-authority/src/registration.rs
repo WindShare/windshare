@@ -1,7 +1,7 @@
 use crate::{
     Account, Authority, Credential, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier,
     Profile, Rate, Registration, RegistrationPolicy, Session, Store, StoredPassword,
-    admission::{AdmissionProof, throttle_key},
+    admission::AdmissionProof,
     password::invalid_credentials,
     profile::email_owner_key,
     store::{key, load, save},
@@ -233,19 +233,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
         self.throttle_all([
             (
                 "account-login",
-                throttle_key("account-login", source.as_bytes()),
+                source.as_bytes(),
                 ACCOUNT_LOGIN_SOURCE_RATE,
             ),
-            (
-                "account-login-account",
-                throttle_key("account-login-account", &id),
-                ACCOUNT_LOGIN_ACCOUNT_RATE,
-            ),
-            (
-                "account-login-global",
-                throttle_key("account-login-global", b"global"),
-                ACCOUNT_LOGIN_GLOBAL_RATE,
-            ),
+            ("account-login-account", &id, ACCOUNT_LOGIN_ACCOUNT_RATE),
+            ("account-login-global", b"global", ACCOUNT_LOGIN_GLOBAL_RATE),
         ])?;
         if !password.verify(verifier, self.environment.password_peppers()) {
             tracing::debug!(event = "account_login_denied", account = ?id);
@@ -306,17 +298,17 @@ impl<R: Store, E: Environment> Authority<R, E> {
         self.throttle_all([
             (
                 "account-password-source",
-                throttle_key("account-password-source", source.as_bytes()),
+                source.as_bytes(),
                 PASSWORD_CHANGE_SOURCE_RATE,
             ),
             (
                 "account-password-account",
-                throttle_key("account-password-account", &account.id),
+                &account.id,
                 PASSWORD_CHANGE_ACCOUNT_RATE,
             ),
             (
                 "account-password-global",
-                throttle_key("account-password-global", b"global"),
+                b"global",
                 PASSWORD_CHANGE_GLOBAL_RATE,
             ),
         ])?;

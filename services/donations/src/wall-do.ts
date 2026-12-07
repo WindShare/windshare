@@ -73,8 +73,8 @@ export class DonationWall extends DurableObject<DonationsEnv> implements Donatio
     return this.store.createManualDonation(input, nowSec)
   }
 
-  consumeAdminLoginRateLimit(clientIp: string, nowSec: number): RateLimitDecision {
-    return this.store.consumeRateLimit('admin_login', clientIp, nowSec)
+  consumeAdminLoginRateLimit(source: string, nowSec: number): RateLimitDecision {
+    return this.store.consumeRateLimit('admin_login', source, nowSec)
   }
 
   createAdminSession(input: CreateAdminSessionInput): AdminSessionRecord {

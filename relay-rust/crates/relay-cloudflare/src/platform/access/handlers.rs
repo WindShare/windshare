@@ -29,8 +29,9 @@ impl AccessObject {
         body: &Value,
         now: u64,
     ) -> Result<Response> {
-        let source_ip = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
-        let mut store = CloudflareAccessStore::new(db, source_ip);
+        let raw_ip = req.headers().get("CF-Connecting-IP")?;
+        let source_scope = self.source_bucket_scope(db, "enroll", raw_ip.as_deref(), now)?;
+        let mut store = CloudflareAccessStore::new(db, Some(source_scope));
         match path {
             "/api/enrollments" => finish(access::enroll(&mut store, body, now), |outcome| {
                 if outcome.created {
@@ -94,7 +95,7 @@ impl AccessObject {
         body: &Value,
         now: u64,
     ) -> Result<Response> {
-        let mut store = CloudflareAccessStore::new(db, String::new());
+        let mut store = CloudflareAccessStore::new(db, None);
         match (req.method(), req.path().as_str()) {
             (Method::Get, "/api/session") => reply(&json!({"authenticated": true}), 200),
             (Method::Get, "/api/turn/status") | (Method::Post, "/api/turn/toggle") => {

@@ -227,7 +227,19 @@ fn registration_traces_record_attempt_fingerprint_and_rate_limit_escalation() {
     assert_ne!(attempt, raw_digest);
     assert_eq!(created[0]["fields"]["mode"], "Automatic");
     let source_bucket = created[0]["fields"]["source_bucket"].as_str().unwrap();
-    assert!(source_bucket.starts_with("creation-source/"));
+    assert_eq!(source_bucket.len(), 22);
+    assert!(!source_bucket.starts_with("creation-source/"));
+    let unkeyed_source = URL_SAFE_NO_PAD.encode(crate::registration::digest("src-a"));
+    assert!(!unkeyed_source.starts_with(source_bucket));
+    assert!(
+        authority
+            .store
+            .scan("creation-source/", None)
+            .unwrap()
+            .iter()
+            .all(|(stored_key, _)| !stored_key.contains(source_bucket)
+                && !stored_key.contains(&unkeyed_source))
+    );
 
     let rate_limited = events_named(&events, "registration_rate_limited");
     assert_eq!(rate_limited.len(), 2);
@@ -344,7 +356,8 @@ fn email_registration_and_recovery_traces_record_mode_and_attempt() {
     assert_eq!(verification[0]["fields"]["mode"], "Email");
     assert_eq!(verification[0]["fields"]["reason"], "policy");
     let email_source_bucket = verification[0]["fields"]["source_bucket"].as_str().unwrap();
-    assert!(email_source_bucket.starts_with("creation-source/"));
+    assert_eq!(email_source_bucket.len(), 22);
+    assert!(!email_source_bucket.starts_with("creation-source/"));
 
     let recovered = events_named(&events, "account_recovered_by_email");
     assert_eq!(recovered.len(), 1);
@@ -527,4 +540,53 @@ fn signing_issuer_mismatch_emits_structured_error_trace() {
     assert_eq!(mismatched[0]["fields"]["configured_issuer"], configured);
     assert_eq!(mismatched[0]["fields"]["previous_generation"], 1);
     assert_eq!(mismatched[0]["fields"]["configured_generation"], 2);
+}
+
+#[test]
+fn registration_source_bucket_tags_rotate_across_utc_days_and_pepper_changes() {
+    let mut authority = fixture();
+    let day_one = capture_events(|| {
+        authority.register("203.0.113.10", registration(1)).unwrap();
+    });
+    let tag_day_one = events_named(&day_one, "account_created")[0]["fields"]["source_bucket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let same_day = capture_events(|| {
+        authority.register("203.0.113.10", registration(2)).unwrap();
+    });
+    let tag_same_day = events_named(&same_day, "account_created")[0]["fields"]["source_bucket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(tag_day_one, tag_same_day);
+
+    // Advancing past UTC midnight rotates the pseudonymous log tag.
+    authority.environment.now += DAY_SECONDS;
+    let next_day = capture_events(|| {
+        authority.register("203.0.113.10", registration(3)).unwrap();
+    });
+    let tag_next_day = events_named(&next_day, "account_created")[0]["fields"]["source_bucket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(tag_day_one, tag_next_day);
+
+    // Rotating the active PASSWORD_PEPPER changes the keyed bucket immediately on the same day.
+    authority.environment.peppers = PepperRing::parse(&format!(
+        "v2:{},v1:{}",
+        URL_SAFE_NO_PAD.encode([0xa5_u8; 32]),
+        URL_SAFE_NO_PAD.encode([0x5a_u8; 32])
+    ))
+    .unwrap();
+    let rotated_pepper = capture_events(|| {
+        authority.register("203.0.113.10", registration(4)).unwrap();
+    });
+    let tag_rotated =
+        events_named(&rotated_pepper, "account_created")[0]["fields"]["source_bucket"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    assert_ne!(tag_next_day, tag_rotated);
 }

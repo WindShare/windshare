@@ -1,7 +1,13 @@
+import { createHmac, randomBytes } from 'node:crypto'
 import { firstRow, type SqlStoragePort } from './sqlite'
 
 const CLEANUP_BATCH_SIZE = 32
 const RATE_LIMIT_STALE_SECONDS = 3600
+const SECONDS_PER_DAY = 86_400
+const RATE_LIMIT_KEY_BYTES = 32
+const LOG_BUCKET_HEX_CHARS = 32
+const SOURCE_BUCKET_HMAC_DOMAIN = 'windshare/donations-source-bucket/v1\0'
+const SOURCE_LOG_HMAC_DOMAIN = 'windshare/donations-source-log/v1\0'
 
 export const RATE_LIMIT_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS rate_limits (
@@ -11,6 +17,14 @@ export const RATE_LIMIT_SCHEMA = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_rate_limits_updated_at
     ON rate_limits (updated_at)`,
+  // Each DO rotates its own random daily HMAC key in place so rate-limit rows and
+  // observability logs never hold raw IPs or invertible unkeyed IPv4 digests, while
+  // requiring zero extra deployment secrets and gaining forward secrecy after rollover.
+  `CREATE TABLE IF NOT EXISTS rate_limit_key (
+    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    day_epoch INTEGER NOT NULL,
+    secret_hex TEXT NOT NULL
+  )`,
 ]
 
 export type RateLimitScope = 'crypto' | 'admin_login' | 'supershare'
@@ -49,6 +63,40 @@ export interface RateLimitDecision {
   readonly retryAfterSeconds: number
 }
 
+export interface ConsumedRateLimit extends RateLimitDecision {
+  readonly sourceBucket: string | null
+}
+
+function hmacSource(secretHex: string, domain: string, source: string): string {
+  return createHmac('sha256', Buffer.from(secretHex, 'hex'))
+    .update(domain, 'utf8')
+    .update(source, 'utf8')
+    .digest('hex')
+}
+
+function sourceLogTag(secretHex: string, source: string): string {
+  return hmacSource(secretHex, SOURCE_LOG_HMAC_DOMAIN, source).slice(0, LOG_BUCKET_HEX_CHARS)
+}
+
+function readActiveDailyKey(sql: SqlStoragePort, currentDay: number): string | null {
+  const row = firstRow(sql.exec(
+    'SELECT day_epoch, secret_hex FROM rate_limit_key WHERE singleton_id = 1',
+  ))
+  if (row === null) return null
+  // Keep the stored key across tiny backwards clock skew so active buckets never flap.
+  return Number(row.day_epoch) >= currentDay ? String(row.secret_hex) : null
+}
+
+function persistDailyKey(sql: SqlStoragePort, currentDay: number, secretHex: string): void {
+  sql.exec(
+    `INSERT INTO rate_limit_key (singleton_id, day_epoch, secret_hex)
+     VALUES (1, ?, ?)
+     ON CONFLICT(singleton_id) DO UPDATE SET day_epoch = excluded.day_epoch, secret_hex = excluded.secret_hex`,
+    currentDay,
+    secretHex,
+  )
+}
+
 function evaluateBucket(
   row: Record<string, unknown> | null,
   policy: BucketPolicy,
@@ -75,17 +123,23 @@ function evaluateBucket(
 export function consumeRateLimitInTx(
   sql: SqlStoragePort,
   scope: RateLimitScope,
-  clientIp: string,
+  source: string,
   nowSec: number,
-): RateLimitDecision {
+): ConsumedRateLimit {
   const policy = RATE_LIMIT_POLICIES[scope]
-  const ipKey = `${scope}:ip:${clientIp}`
+  const currentDay = Math.floor(nowSec / SECONDS_PER_DAY)
+  const existingKey = readActiveDailyKey(sql, currentDay)
+  const existingIpKey = existingKey === null
+    ? null
+    : `${scope}:ip:${hmacSource(existingKey, SOURCE_BUCKET_HMAC_DOMAIN, source)}`
   const globalKey = policy.global === undefined ? null : `${scope}:global`
 
-  const ipRow = firstRow(sql.exec(
-    'SELECT tokens, updated_at FROM rate_limits WHERE bucket_key = ?',
-    ipKey,
-  ))
+  const ipRow = existingIpKey === null
+    ? null
+    : firstRow(sql.exec(
+      'SELECT tokens, updated_at FROM rate_limits WHERE bucket_key = ?',
+      existingIpKey,
+    ))
   const ipEval = evaluateBucket(ipRow, policy.ip, nowSec)
 
   const globalEval = policy.global !== undefined && globalKey !== null
@@ -104,10 +158,23 @@ export function consumeRateLimitInTx(
     globalEval?.retryAfterSeconds ?? 0,
   )
   if (retryAfterSeconds > 0) {
-    return { allowed: false, retryAfterSeconds }
+    return {
+      allowed: false,
+      retryAfterSeconds,
+      sourceBucket: existingKey === null ? null : sourceLogTag(existingKey, source),
+    }
   }
 
-  // Defer stale-bucket eviction until after admission so 429 rejections remain read-only.
+  // Defer key rotation and stale-bucket eviction until after admission so 429
+  // rejections stay strictly read-only even across UTC day rollover.
+  let activeKey = existingKey
+  let ipKey = existingIpKey
+  if (activeKey === null || ipKey === null) {
+    activeKey = randomBytes(RATE_LIMIT_KEY_BYTES).toString('hex')
+    persistDailyKey(sql, currentDay, activeKey)
+    ipKey = `${scope}:ip:${hmacSource(activeKey, SOURCE_BUCKET_HMAC_DOMAIN, source)}`
+  }
+
   sql.exec(
     `DELETE FROM rate_limits WHERE bucket_key IN (
       SELECT bucket_key FROM rate_limits WHERE updated_at <= ? LIMIT ?
@@ -123,5 +190,9 @@ export function consumeRateLimitInTx(
   if (globalKey !== null && globalEval !== null) {
     sql.exec(upsertSql, globalKey, globalEval.available - 1, nowSec)
   }
-  return { allowed: true, retryAfterSeconds: 0 }
+  return {
+    allowed: true,
+    retryAfterSeconds: 0,
+    sourceBucket: sourceLogTag(activeKey, source),
+  }
 }

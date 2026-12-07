@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use std::net::IpAddr;
+use windshare_relay_access::source::bucket_ip;
 
 /// Source limits belong to the original client only when the TLS ingress is
 /// explicitly trusted. Cloudflare overwrites the peer address before this check.
@@ -16,6 +17,7 @@ pub fn source_key(peer: Option<&str>, forwarded: Option<&str>, trusted: &str) ->
         .map(str::parse::<IpAddr>)
         .collect::<Result<Vec<_>, _>>()
         .context("invalid trusted proxy address")?;
+    // Exact peer identity must be established before folding client IPv6 host bits into a /64 bucket.
     if trusted
         .into_iter()
         .any(|address| address.to_canonical() == peer)
@@ -24,9 +26,9 @@ pub fn source_key(peer: Option<&str>, forwarded: Option<&str>, trusted: &str) ->
             .context("trusted proxy omitted client address")?
             .parse()
             .context("invalid proxied client address")?;
-        Ok(source.to_canonical().to_string())
+        Ok(bucket_ip(source))
     } else {
-        Ok(peer.to_string())
+        Ok(bucket_ip(peer))
     }
 }
 

@@ -11,6 +11,7 @@ pub mod device_login;
 pub mod entitlement;
 pub mod governor;
 pub mod restrictions;
+pub mod source;
 pub mod ticket;
 pub mod trust;
 pub mod usage;

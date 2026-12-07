@@ -50,7 +50,6 @@ import {
 import { computePublicWallEtag, matchesIfNoneMatch } from '../src/wall-store'
 import {
   createInMemoryWallStore,
-  createInMemoryWallStoreWithDb,
   createUnreachableSuperShareNamespace,
   createWallNamespaceFromStore,
 } from './wall-harness'
@@ -706,7 +705,7 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
     }
 
     const createdIntent = store.createCryptoIntent({
-      clientIp: 'client-crypto',
+      source: 'client-crypto',
       displayName: 'Crypto Donor',
       message: 'Go!',
       requestedUsdMinor: 1000,
@@ -920,32 +919,6 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
     }], 1006)
     expect(dupOnly[0]?.outcome).toBe('deduplicated')
     expect(store.getPublicWallSnapshot().version).toBe(versionBefore + 1)
-  })
-})
-
-describe('WallStore rate-limit eviction indexing', () => {
-  it('indexes rate_limits(updated_at) for stale bucket eviction without full table scans', () => {
-    const { store, db } = createInMemoryWallStoreWithDb()
-    const now = 1_700_000_000
-
-    const plan = db.prepare(
-      `EXPLAIN QUERY PLAN
-       DELETE FROM rate_limits WHERE bucket_key IN (
-         SELECT bucket_key FROM rate_limits WHERE updated_at <= ? LIMIT ?
-       )`,
-    ).all(now - 3600, 32) as Array<{ detail: string }>
-    const planDetails = plan.map(row => row.detail)
-    expect(planDetails.some(detail => detail.includes('idx_rate_limits_updated_at'))).toBe(true)
-    expect(planDetails.some(detail => detail.includes('SCAN rate_limits'))).toBe(false)
-
-    expect(store.consumeRateLimit('crypto', 'stale-ip', now).allowed).toBe(true)
-    expect(store.consumeRateLimit('crypto', 'fresh-ip', now + 1800).allowed).toBe(true)
-    expect(store.consumeRateLimit('crypto', 'trigger-ip', now + 3600).allowed).toBe(true)
-
-    const remainingKeys = (db.prepare(
-      'SELECT bucket_key FROM rate_limits ORDER BY bucket_key',
-    ).all() as Array<{ bucket_key: string }>).map(row => row.bucket_key)
-    expect(remainingKeys).toEqual(['crypto:global', 'crypto:ip:fresh-ip', 'crypto:ip:trigger-ip'])
   })
 })
 

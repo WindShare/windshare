@@ -22,6 +22,11 @@ pub trait Store {
     /// # Errors
     /// Propagates storage write failures.
     fn prune_registration_proofs(&mut self, kind: crate::ProofKind, now: u64) -> Result<()>;
+    /// Reclaims a bounded batch of fully refilled rate-limit bucket records.
+    ///
+    /// # Errors
+    /// Propagates storage write failures.
+    fn prune_rate_limits(&mut self, now: u64) -> Result<()>;
     /// # Errors
     /// Propagates storage read failures.
     fn scan(&self, prefix: &str, limit: Option<usize>) -> Result<Vec<(String, String)>> {

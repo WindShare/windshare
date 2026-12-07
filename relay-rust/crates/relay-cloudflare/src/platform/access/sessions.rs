@@ -1,10 +1,14 @@
 use super::{
     AccessObject, COOKIE_NAME, Database, MAX_RECORDS, failure, key, random, reply, reply_error,
-    trace,
+    store::CloudflareAccessStore, trace,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use windshare_relay_access::Digest;
+use windshare_relay_access::{
+    Digest,
+    entitlement::DAY_SECONDS,
+    source::{daily_bucket_digest, normalize_ip_header},
+};
 use windshare_relay_console::{
     ADMIN_SESSION_LIFETIME_MS,
     http::{ConsoleError, extract_cookie, format_session_cookie, required_str},
@@ -15,6 +19,7 @@ use worker::{Request, Response, Result};
 const ATTEMPT_WINDOW_MS: u64 = 15 * 60 * 1_000;
 const LOGIN_ATTEMPTS: u32 = 8;
 const GLOBAL_LOGIN_ATTEMPTS: u32 = 100;
+const SOURCE_BUCKET_DOMAIN: &[u8] = b"windshare/relay-cloudflare-source/v1";
 
 #[derive(Serialize, Deserialize)]
 struct Session {
@@ -37,20 +42,68 @@ impl AccessObject {
         Ok(Digest::of(password.as_bytes()))
     }
 
-    pub(super) fn rate_limit(db: &Database, scope: &str, limit: u32, now: u64) -> Result<bool> {
-        let name = format!("attempt:{scope}");
-        let mut attempts = db
-            .get::<Attempts>(&name)?
-            .filter(|a| a.expires_at > now)
-            .unwrap_or_else(|| Attempts {
-                count: 0,
-                expires_at: now.saturating_add(ATTEMPT_WINDOW_MS),
-            });
-        if attempts.count >= limit {
-            return Ok(false);
+    pub(super) fn source_bucket_scope(
+        &self,
+        db: &Database,
+        scope: &str,
+        raw_ip: Option<&str>,
+        now_ms: u64,
+    ) -> Result<String> {
+        let normalized = normalize_ip_header(raw_ip).unwrap_or_else(|| {
+            raw_ip
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("unknown")
+                .to_owned()
+        });
+        // Derive the HMAC key from the existing OWNER_PASSWORD secret (or the DO's owner
+        // principal if unconfigured in local dev) so private relays require zero extra secrets.
+        let key_bytes = self
+            .env
+            .secret("OWNER_PASSWORD")
+            .ok()
+            .map(|secret| secret.to_string())
+            .filter(|secret| !secret.is_empty())
+            .map_or_else(
+                || CloudflareAccessStore::owner_principal(db).map(|bytes| bytes.to_vec()),
+                |secret| Ok(secret.into_bytes()),
+            )?;
+        let day_epoch = (now_ms / 1_000) / DAY_SECONDS;
+        let digest = daily_bucket_digest(
+            &key_bytes,
+            SOURCE_BUCKET_DOMAIN,
+            day_epoch,
+            normalized.as_bytes(),
+        );
+        Ok(format!("{scope}:{}", text_id(&digest)))
+    }
+
+    pub(super) fn consume_rate_limits(
+        db: &Database,
+        limits: &[(&str, u32)],
+        now: u64,
+    ) -> Result<bool> {
+        let mut pending = Vec::with_capacity(limits.len());
+        for &(scope, limit) in limits {
+            let name = format!("attempt:{scope}");
+            let attempts = db
+                .get::<Attempts>(&name)?
+                .filter(|a| a.expires_at > now)
+                .unwrap_or_else(|| Attempts {
+                    count: 0,
+                    expires_at: now.saturating_add(ATTEMPT_WINDOW_MS),
+                });
+            if attempts.count >= limit {
+                return Ok(false);
+            }
+            pending.push((name, attempts));
         }
-        attempts.count += 1;
-        db.put(&name, &attempts, Some(attempts.expires_at))?;
+        // Charge every bucket only after all checks pass so a single rate-limited source
+        // cannot drain global capacity and lock out the owner.
+        for (name, mut attempts) in pending {
+            attempts.count += 1;
+            db.put(&name, &attempts, Some(attempts.expires_at))?;
+        }
         Ok(true)
     }
 
@@ -64,15 +117,16 @@ impl AccessObject {
         let Ok(password) = required_str(body, "password") else {
             return reply_error(ConsoleError::bad_request("invalid_request"));
         };
-        let source = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
-        if !Self::rate_limit(db, "login:global", GLOBAL_LOGIN_ATTEMPTS, now)?
-            || !Self::rate_limit(
-                db,
-                &format!("login:{}", text_id(&Digest::of(source.as_bytes()).0)),
-                LOGIN_ATTEMPTS,
-                now,
-            )?
-        {
+        let raw_ip = req.headers().get("CF-Connecting-IP")?;
+        let source_scope = self.source_bucket_scope(db, "login", raw_ip.as_deref(), now)?;
+        if !Self::consume_rate_limits(
+            db,
+            &[
+                ("login:global", GLOBAL_LOGIN_ATTEMPTS),
+                (&source_scope, LOGIN_ATTEMPTS),
+            ],
+            now,
+        )? {
             return reply_error(ConsoleError::too_many_requests(
                 "slow_down",
                 ATTEMPT_WINDOW_MS,
