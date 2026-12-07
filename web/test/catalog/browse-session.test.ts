@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
+import { CatalogBrowseCoordinator } from '../../src/catalog/browse-session'
 import {
   CatalogClient,
   CatalogClientError,
@@ -484,6 +485,173 @@ describe('CatalogBrowseSession unified WireFlightPool prefetch handoff', () => {
       expect(jumpFetched.filter((idx) => idx <= 4)).toEqual([0, 1, 2, 3, 4])
       expect(jumpAborted).toEqual([])
     } finally {
+      session.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('keeps in-flight prefetch alive across an async boundary before joinActive and aborts immediately on foreground cancel', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0xab)
+    const pages = await sealDirectoryPages(fixture, dirId, signedCatalogIdentity(0x4f), 4, 0xf0)
+
+    const started = Array.from({ length: 4 }, () => deferred<void>())
+    const gates = Array.from({ length: 4 }, () => deferred<void>())
+    const fetched: number[] = []
+    const aborted: number[] = []
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: {
+        fetchPage: async (request, signal) => {
+          const idx = request.pageIndex
+          fetched.push(idx)
+          signal.addEventListener('abort', () => aborted.push(idx), { once: true })
+          if (idx > 0) {
+            started[idx]!.resolve()
+            await waitGateOrAbort(gates[idx]!.promise, signal)
+          }
+          signal.throwIfAborted()
+          return pages[idx]!.object
+        },
+      },
+    })
+
+    let beforeJoinGate: Deferred<void> | undefined
+    const originalBrowsePage = CatalogBrowseCoordinator.prototype.browsePage
+    const browseSpy = vi.spyOn(CatalogBrowseCoordinator.prototype, 'browsePage').mockImplementation(
+      async function (this: CatalogBrowseCoordinator, directoryId, directoryIdText, pageIndex, options) {
+        if (beforeJoinGate !== undefined) {
+          const gate = beforeJoinGate
+          beforeJoinGate = undefined
+          if (options?.signal !== undefined) {
+            await waitGateOrAbort(gate.promise, options.signal)
+          } else {
+            await gate.promise
+          }
+        }
+        return originalBrowsePage.call(this, directoryId, directoryIdText, pageIndex, options)
+      },
+    )
+
+    const session = client.createBrowseSession()
+    try {
+      await session.browsePage(dirId, 0)
+      await started[1]!.promise
+      expect(fetched).toEqual([0, 1])
+
+      // 1. An async pause before WireFlightPool.joinActive must not abort or duplicate in-flight page 1.
+      const gate1 = deferred<void>()
+      beforeJoinGate = gate1
+      const takePage1 = session.browsePage(dirId, 1)
+      await Promise.resolve()
+      expect(aborted).toEqual([])
+      expect(fetched).toEqual([0, 1])
+
+      gate1.resolve()
+      gates[1]!.resolve()
+      expect((await takePage1).pageIndex).toBe(1)
+      expect(aborted).toEqual([])
+      await started[2]!.promise
+      expect(fetched).toEqual([0, 1, 2])
+
+      // 2. If page 2 prefetch completes during the async pause before joinActive, browsePage hits cache with 0 extra RPCs.
+      const gate2 = deferred<void>()
+      beforeJoinGate = gate2
+      const takePage2 = session.browsePage(dirId, 2)
+      gates[2]!.resolve()
+      await vi.waitFor(() => expect(session.peekCachedPage(dirId, 2)?.pageIndex).toBe(2))
+      gate2.resolve()
+      expect((await takePage2).pageIndex).toBe(2)
+      expect(aborted).toEqual([])
+      await started[3]!.promise
+      expect(fetched).toEqual([0, 1, 2, 3])
+
+      // 3. Foreground cancellation during the async pause still aborts the underlying page 3 RPC synchronously.
+      const gate3 = deferred<void>()
+      beforeJoinGate = gate3
+      const cancelPage3 = new AbortController()
+      const takePage3 = session.browsePage(dirId, 3, { signal: cancelPage3.signal })
+      expect(aborted).toEqual([])
+      cancelPage3.abort(new DOMException('Cancelled before join', 'AbortError'))
+      expect(aborted).toEqual([3])
+      await expect(takePage3).rejects.toMatchObject({ name: 'AbortError' })
+    } finally {
+      browseSpy.mockRestore()
+      session.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('adopts an in-flight prefetch into a jump-ahead pipeline across an async boundary without aborting or duplicating RPCs', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0xac)
+    const pages = await sealDirectoryPages(fixture, dirId, signedCatalogIdentity(0x50), 4, 0xd8)
+
+    const started = Array.from({ length: 4 }, () => deferred<void>())
+    const gates = Array.from({ length: 4 }, () => deferred<void>())
+    const fetched: number[] = []
+    const aborted: number[] = []
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 4,
+      operations: {
+        fetchPage: async (request, signal) => {
+          const idx = request.pageIndex
+          fetched.push(idx)
+          signal.addEventListener('abort', () => aborted.push(idx), { once: true })
+          if (idx > 0) {
+            started[idx]!.resolve()
+            await waitGateOrAbort(gates[idx]!.promise, signal)
+          }
+          signal.throwIfAborted()
+          return pages[idx]!.object
+        },
+      },
+    })
+
+    let beforeJoinGate: Deferred<void> | undefined
+    const originalBrowsePage = CatalogBrowseCoordinator.prototype.browsePage
+    const browseSpy = vi.spyOn(CatalogBrowseCoordinator.prototype, 'browsePage').mockImplementation(
+      async function (this: CatalogBrowseCoordinator, directoryId, directoryIdText, pageIndex, options) {
+        if (beforeJoinGate !== undefined) {
+          const gate = beforeJoinGate
+          beforeJoinGate = undefined
+          await gate.promise
+        }
+        return originalBrowsePage.call(this, directoryId, directoryIdText, pageIndex, options)
+      },
+    )
+
+    const session = client.createBrowseSession()
+    try {
+      await session.browsePage(dirId, 0)
+      await started[1]!.promise
+      expect(fetched).toEqual([0, 1])
+
+      const gateJump = deferred<void>()
+      beforeJoinGate = gateJump
+      const jumpTo3 = session.browsePage(dirId, 3)
+      await Promise.resolve()
+      expect(aborted).toEqual([])
+      expect(fetched).toEqual([0, 1])
+
+      gateJump.resolve()
+      await Promise.all([started[2]!.promise, started[3]!.promise])
+      expect(aborted).toEqual([])
+      expect(fetched).toEqual([0, 1, 2, 3])
+
+      gates[1]!.resolve()
+      gates[2]!.resolve()
+      gates[3]!.resolve()
+      expect((await jumpTo3).pageIndex).toBe(3)
+      expect(aborted).toEqual([])
+      expect(fetched).toEqual([0, 1, 2, 3])
+    } finally {
+      browseSpy.mockRestore()
       session.cancel()
       client.close()
       fixture.close()

@@ -49,6 +49,7 @@ export interface InteractivePageFetchOptions {
   readonly explicitRetry: boolean
   readonly startEpoch: number
   readonly validator: DirectoryPageChainValidator
+  readonly onFlightJoined?: (pageIndex: number) => void
 }
 
 export interface SpeculativePageFetchOptions {
@@ -71,6 +72,7 @@ export interface ContinuationPipelineOptions {
   readonly priority?: WireSlotPriority
   readonly signal: AbortSignal | undefined
   readonly shouldContinue?: () => boolean
+  readonly onFlightJoined?: (pageIndex: number) => void
   readonly onPage: (page: CatalogPage) => PipelineConsumeAction
 }
 
@@ -221,6 +223,7 @@ export class CatalogPageFetcher {
           mode,
           workerSignal,
           headPriority,
+          options.onFlightJoined,
         ),
       consumePage: (_pageIndex, opened) => {
         signal.throwIfAborted()
@@ -248,6 +251,7 @@ export class CatalogPageFetcher {
     const key = flightKey(directoryIdText, request.pageIndex)
     const joined = this.#wireFlights.joinActive(key, requestGenText, options.signal)
     if (joined !== undefined) {
+      options.onFlightJoined?.(request.pageIndex)
       return { kind: 'object', object: await joined }
     }
 
@@ -271,7 +275,10 @@ export class CatalogPageFetcher {
         request,
         requestGenText,
         options.signal,
-        publishPlan,
+        {
+          publishPlan,
+          ...(options.onFlightJoined === undefined ? {} : { onFlightJoined: options.onFlightJoined }),
+        },
       )
     })
     if (outcome.kind === 'done') {
@@ -342,6 +349,7 @@ export class CatalogPageFetcher {
     mode: PipelineFetchMode,
     signal: AbortSignal,
     headPriority: WireSlotPriority,
+    onFlightJoined?: (pageIndex: number) => void,
   ): Promise<CatalogObject> | undefined {
     if (this.state.closed || signal.aborted) {
       return mode === 'speculative' ? undefined : rejectedPrecondition(signal)
@@ -355,6 +363,7 @@ export class CatalogPageFetcher {
     const key = flightKey(directoryIdText, pageIndex)
     const joined = this.#wireFlights.joinActive(key, requestGenText, signal)
     if (joined !== undefined) {
+      onFlightJoined?.(pageIndex)
       return joined
     }
     if (mode === 'speculative') {
@@ -373,6 +382,7 @@ export class CatalogPageFetcher {
       requestGenText,
       headPriority,
       signal,
+      onFlightJoined,
     )
   }
 
@@ -383,6 +393,7 @@ export class CatalogPageFetcher {
     requestGenText: string | undefined,
     headPriority: WireSlotPriority,
     signal: AbortSignal,
+    onFlightJoined?: (pageIndex: number) => void,
   ): Promise<CatalogObject> {
     const releaseSlot = await this.#wireFlights.acquire(headPriority, signal)
     const outcome = await this.#dispatchWithSlot<CatalogObject>(releaseSlot, () => {
@@ -392,7 +403,14 @@ export class CatalogPageFetcher {
       if (cached !== undefined) {
         return { kind: 'done', value: { kind: 'page', page: cached } }
       }
-      return this.#prepareWireDispatch(directoryIdText, key, request, requestGenText, signal)
+      return this.#prepareWireDispatch(
+        directoryIdText,
+        key,
+        request,
+        requestGenText,
+        signal,
+        onFlightJoined === undefined ? undefined : { onFlightJoined },
+      )
     })
     return outcome.kind === 'done' ? outcome.value : outcome.object
   }
@@ -403,10 +421,14 @@ export class CatalogPageFetcher {
     request: CatalogPageRequest,
     generationText: string | undefined,
     signal: AbortSignal | undefined,
-    publishPlan?: BrowsePublishPlan,
+    options?: {
+      readonly publishPlan?: BrowsePublishPlan
+      readonly onFlightJoined?: (pageIndex: number) => void
+    },
   ): Exclude<SlotDispatchDecision<never>, { readonly kind: 'done' }> {
     const existing = this.#wireFlights.joinActive(key, generationText, signal)
     if (existing !== undefined) {
+      options?.onFlightJoined?.(request.pageIndex)
       return { kind: 'join', promise: existing }
     }
     return {
@@ -418,7 +440,7 @@ export class CatalogPageFetcher {
         generationText,
         slot,
         signal,
-        publishPlan,
+        options?.publishPlan,
       ),
     }
   }

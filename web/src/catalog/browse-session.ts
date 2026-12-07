@@ -37,10 +37,15 @@ export interface CatalogBrowseSession {
   cancel(reason?: unknown): void
 }
 
+interface CoordinatorBrowseOptions extends CatalogRequestOptions {
+  readonly onFlightJoined?: (pageIndex: number) => void
+}
+
 interface AdvanceStepOptions {
   readonly signal: AbortSignal | undefined
   readonly speculative: boolean
   readonly explicitRetry: boolean
+  readonly onFlightJoined?: (pageIndex: number) => void
 }
 
 type AdvanceStepResult =
@@ -70,16 +75,14 @@ export class CatalogBrowseCoordinator {
   }
 
   /**
-   * Loads `pageIndex` interactively. Must remain synchronous up to
-   * `WireFlightPool.joinActive` (direct or pipeline head) so
-   * `InteractiveCatalogBrowseSession` can join an in-flight prefetch before
-   * aborting the superseded prefetch waiter in the same turn.
+   * Loads `pageIndex` interactively, reusing cached pages and active
+   * `WireFlightPool` flights along the directory's forward chain.
    */
   async browsePage(
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
     pageIndex: number,
-    options: CatalogRequestOptions = {},
+    options: CoordinatorBrowseOptions = {},
   ): Promise<CatalogPage> {
     this.#fetcher.state.requireOpen()
     options.signal?.throwIfAborted()
@@ -94,6 +97,7 @@ export class CatalogBrowseCoordinator {
       signal: options.signal,
       speculative: false,
       explicitRetry,
+      ...(options.onFlightJoined === undefined ? {} : { onFlightJoined: options.onFlightJoined }),
     })
     if (result === undefined) {
       throw new CatalogClientError('Primary catalog browse page did not complete')
@@ -215,7 +219,13 @@ export class CatalogBrowseCoordinator {
     // instead of serial 1-page-per-RTT fetches.
     if (!options.speculative && pageIndex > 0 && pageIndex < targetPageIndex) {
       return this.#pipelineAdvanceToPage(
-        directoryId, directoryIdText, targetPageIndex, validator, startEpoch, options.signal,
+        directoryId,
+        directoryIdText,
+        targetPageIndex,
+        validator,
+        startEpoch,
+        options.signal,
+        options.onFlightJoined,
       )
     }
     const request: CatalogPageRequest = pageIndex === 0
@@ -231,6 +241,7 @@ export class CatalogBrowseCoordinator {
     validator: DirectoryPageChainValidator,
     startEpoch: number,
     signal: AbortSignal | undefined,
+    onFlightJoined?: (pageIndex: number) => void,
   ): Promise<AdvanceStepResult> {
     let targetPage: CatalogPage | undefined
     await this.#fetcher.pipelineContinuationPages({
@@ -242,6 +253,7 @@ export class CatalogBrowseCoordinator {
       priority: 'interactive',
       signal,
       shouldContinue: () => this.#fetcher.state.isDirectoryFresh(directoryIdText, startEpoch),
+      ...(onFlightJoined === undefined ? {} : { onFlightJoined }),
       onPage: (page) => {
         // Always validate authenticated responses and single-generation consistency before
         // checking epoch invalidation so protocol violations still trigger failProtocol.
@@ -279,6 +291,7 @@ export class CatalogBrowseCoordinator {
           explicitRetry: options.explicitRetry,
           startEpoch,
           validator,
+          ...(options.onFlightJoined === undefined ? {} : { onFlightJoined: options.onFlightJoined }),
         })
     if (result.kind === 'skipped') return { outcome: 'skip', cursor: validator }
     if (result.kind === 'invalidated') return { outcome: 'invalidated', cursor: undefined }
@@ -442,21 +455,52 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
       prefetch.directoryIdText === directoryIdText &&
       pageIndex >= prefetch.pageIndex
     ) {
-      // Start interactive browse before aborting the prefetch: browsePage
-      // registers synchronously with WireFlightPool.joinActive (waiters 1 -> 2)
-      // and launches any jump-ahead pipeline pages in the same turn, so
-      // aborting the prefetch drops waiters 2 -> 1 without interrupting the RPC.
-      const pending = this.#coordinator.browsePage(
+      return this.#browseWithAdoptedPrefetch(
+        prefetch,
         directoryCopy,
         directoryIdText,
         pageIndex,
         requestOptions,
+        cancelReason,
       )
-      prefetch.controller.abort(cancelReason)
-      return pending
     }
     prefetch?.controller.abort(cancelReason)
     return this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, requestOptions)
+  }
+
+  async #browseWithAdoptedPrefetch(
+    prefetch: SessionPrefetchSlot,
+    directoryCopy: Uint8Array<ArrayBuffer>,
+    directoryIdText: string,
+    pageIndex: number,
+    requestOptions: CatalogRequestOptions,
+    cancelReason: unknown,
+  ): Promise<CatalogPage> {
+    // Keep the detached prefetch waiter alive across any async steps before
+    // WireFlightPool.joinActive, release it immediately once this foreground
+    // call joins that flight (preventing duplicate post-flight validation or
+    // failProtocol calls), and abort it synchronously if foreground cancels.
+    let unlinkPrefetch: () => void = () => undefined
+    const releasePrefetch = (): void => {
+      unlinkPrefetch()
+      unlinkPrefetch = () => undefined
+      if (!prefetch.controller.signal.aborted) {
+        prefetch.controller.abort(cancelReason)
+      }
+    }
+    unlinkPrefetch = forwardAbort(requestOptions.signal, prefetch.controller)
+    try {
+      return await this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, {
+        ...requestOptions,
+        onFlightJoined: (joinedPageIndex) => {
+          if (joinedPageIndex === prefetch.pageIndex) {
+            releasePrefetch()
+          }
+        },
+      })
+    } finally {
+      releasePrefetch()
+    }
   }
 
   #prefetchMatches(directoryIdText: string, pageIndex: number): boolean {
