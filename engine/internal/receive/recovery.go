@@ -59,9 +59,14 @@ func (source ShareStopSource) String() string {
 type ProgressRetention uint8
 
 const (
+	// RetentionNone indicates no scratch state remains and no unfinished output
+	// was discarded (no operation created, completed transfer, or finished
+	// selection whose empty control directory retired cleanly).
 	RetentionNone ProgressRetention = iota
 	RetentionCheckpoints
 	RetentionCleanupPending
+	// RetentionDiscarded indicates unfinished staged output or checkpoints were
+	// discarded while keeping any already-published files.
 	RetentionDiscarded
 )
 
@@ -300,38 +305,45 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 		}
 		return nil
 	}
-	uncontinuable := result.Recovery.NeedsNewLink() ||
-		(result.Recovery.Reason == RecoverySelectionMissing && onlyMissingSelectionRemains(result.Transfer))
-	if uncontinuable && result.Recovery.Reason != RecoveryNeedsInspection {
-		// Terminal uncontinuable outcomes (confirmed share stop, pure
-		// source-changed exhaustion, or a finished selection whose only gap is
-		// a proven missing target) hold zero retryable progress. Retire their
-		// private scratch container immediately so top-level destination names
-		// and staged scratch state are freed while preserving any
-		// already-published files.
-		ctx, cancel := taskControl.CleanupContext()
-		defer cancel()
-		err := control.Discard(ctx)
-		if err != nil {
-			if control.CleanupPending() {
-				result.Recovery.Retention = RetentionCleanupPending
-			}
-			requireOutputInspection(completed, err)
-		} else {
-			result.Recovery.Retention = RetentionDiscarded
-		}
-		taskControl.Diagnostics.Emit(diagnostics.New("receive.uncontinuable_output_retired", diagnostics.Fields{
-			"operation":       diagnostics.Identity(result.Operation.Bytes()),
-			"reason":          diagnostics.Uint(uint64(result.Recovery.Reason)),
-			"retention":       diagnostics.Text(result.Recovery.Retention.String()),
-			"share_stop":      diagnostics.Text(result.Recovery.ShareStop.String()),
-			"source_drift":    diagnostics.Text(result.Recovery.SourceDrift.String()),
-			"cleanup_pending": diagnostics.Bool(result.Recovery.CleanupPending()),
-			"failed":          diagnostics.Bool(err != nil),
-		}))
-		return nil
+	finishedMissingSelection := result.Recovery.Reason == RecoverySelectionMissing &&
+		onlyMissingSelectionRemains(result.Transfer)
+	uncontinuable := result.Recovery.NeedsNewLink() || finishedMissingSelection
+	if !uncontinuable || result.Recovery.Reason == RecoveryNeedsInspection {
+		return control
 	}
-	return control
+	// Terminal uncontinuable outcomes (confirmed share stop, pure
+	// source-changed exhaustion, or a finished selection whose only gap is
+	// a proven missing target) hold zero retryable progress. Retire their
+	// private scratch container immediately so top-level destination names
+	// and staged scratch state are freed while preserving any
+	// already-published files.
+	ctx, cancel := taskControl.CleanupContext()
+	defer cancel()
+	err := control.Discard(ctx)
+	switch {
+	case err != nil:
+		if control.CleanupPending() {
+			result.Recovery.Retention = RetentionCleanupPending
+		}
+		requireOutputInspection(completed, err)
+	case result.Recovery.NeedsNewLink():
+		result.Recovery.Retention = RetentionDiscarded
+	default:
+		// Every matched file is already published and zero partial bytes
+		// remained, so retiring the empty control directory discards no
+		// unfinished output (matching OutcomeSuccess and RecoverySourceOmitted).
+		result.Recovery.Retention = RetentionNone
+	}
+	taskControl.Diagnostics.Emit(diagnostics.New("receive.uncontinuable_output_retired", diagnostics.Fields{
+		"operation":       diagnostics.Identity(result.Operation.Bytes()),
+		"reason":          diagnostics.Uint(uint64(result.Recovery.Reason)),
+		"retention":       diagnostics.Text(result.Recovery.Retention.String()),
+		"share_stop":      diagnostics.Text(result.Recovery.ShareStop.String()),
+		"source_drift":    diagnostics.Text(result.Recovery.SourceDrift.String()),
+		"cleanup_pending": diagnostics.Bool(result.Recovery.CleanupPending()),
+		"failed":          diagnostics.Bool(err != nil),
+	}))
+	return nil
 }
 
 func requireOutputInspection(completed *task.Completion[Result], err error) {

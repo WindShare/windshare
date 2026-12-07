@@ -270,6 +270,7 @@ func (r JobResult) PublishedEveryDiscoveredFile() bool {
 		len(r.Directories) == 0 && len(r.Files) == 0 &&
 		r.OmittedDirectoryFailures == 0 && r.OmittedFileFailures == 0 &&
 		f.PausedFiles == 0 && f.CollisionFiles == 0 && f.FailedFiles == 0 && f.ItemBlockedFiles == 0 &&
+		f.RevisionConflictFiles == 0 && f.CheckpointInvalidFiles == 0 && f.OwnedObjectUnknownFiles == 0 &&
 		p.Discovery == DiscoveryComplete && p.CountersExact &&
 		p.PublishedFiles == f.PublishedFiles() &&
 		p.PublishedFiles == r.SucceededFiles && p.PublishedFiles == p.DiscoveredFiles &&

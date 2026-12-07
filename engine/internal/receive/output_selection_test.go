@@ -224,6 +224,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		!slices.Equal(authorityCloseSettled.Value.MissingSelectionPaths, wantMissing) {
 		t.Fatalf("authorityCloseSettled=%+v", authorityCloseSettled)
 	}
+	transferCleanupErr := errors.New("cleanup failed")
 	transferCleanupSettled, err := Settle(SettlementInput{
 		Result: transfer.JobResult{
 			Outcome:                    transfer.DirectTreeOutcomePartial,
@@ -231,12 +232,15 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			MissingSelectionPaths:      []string{"missing-root"},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
-		CleanupError: errors.New("cleanup failed"),
+		CleanupError: transferCleanupErr,
 	})
+	transferFailure, hasTransferFailure := errors.AsType[Failure](transferCleanupSettled.Err)
 	if err != nil || transferCleanupSettled.Outcome != task.OutcomeFailed ||
+		transferCleanupSettled.FailureClass != task.FailureLocal ||
+		!hasTransferFailure || !errors.Is(transferFailure, transferCleanupErr) ||
 		transferCleanupSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
 		!slices.Equal(transferCleanupSettled.Value.MissingSelectionPaths, []string{"missing-root"}) {
-		t.Fatalf("transferCleanupSettled=%+v err=%v", transferCleanupSettled, err)
+		t.Fatalf("transferCleanupSettled=%+v failure=%+v err=%v", transferCleanupSettled, transferFailure, err)
 	}
 
 	// Transfer settlement only exposes MissingSelectionPaths when discovery proves

@@ -200,7 +200,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		class = task.FailureSourceDrift
 	case outcome == task.OutcomeSuccess:
 		class = task.FailureNone
-	case provesMissingSelection(r):
+	case provesMissingSelection(r) && input.CleanupError == nil:
 		class = task.FailureUsage
 	case resultHasTerminalNetworkFault(r):
 		class = task.FailureNetwork
@@ -243,8 +243,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 
 func settledShareStop(input SettlementInput, failure Failure) ShareStopSource {
 	r := input.Result
-	if failure.Local == LocalSourceOmitted ||
-		(failure.Local == LocalSelectionMissing && input.CleanupError == nil && onlyMissingSelectionRemains(r)) {
+	if failure.Local == LocalSourceOmitted || onlyMissingSelectionRemains(r) {
 		// Every matched item is already published; keep a teardown share stop
 		// from masking the authoritative omission or missing-selection outcome.
 		return ShareStopUnconfirmed

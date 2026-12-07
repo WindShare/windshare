@@ -550,6 +550,15 @@ func TestJobResultOnlyMissingSelectionTargets(t *testing.T) {
 		{"file outcome published count disagrees with published files", func(r *JobResult) {
 			r.Progress.FileOutcomes.ResumedFiles = 0
 		}, false},
+		{"revision conflict sub-counter set", func(r *JobResult) {
+			r.Progress.FileOutcomes.RevisionConflictFiles = 1
+		}, false},
+		{"checkpoint invalid sub-counter set", func(r *JobResult) {
+			r.Progress.FileOutcomes.CheckpointInvalidFiles = 1
+		}, false},
+		{"owned object unknown sub-counter set", func(r *JobResult) {
+			r.Progress.FileOutcomes.OwnedObjectUnknownFiles = 1
+		}, false},
 		{"unpublished matched file", func(r *JobResult) {
 			r.Progress.DiscoveredFiles = 3
 			r.Progress.DiscoveredBytes = 12

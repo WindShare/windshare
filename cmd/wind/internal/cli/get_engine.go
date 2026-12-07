@@ -160,40 +160,39 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 			}
 		}
 	case engine.ReceiveRetentionDiscarded:
-		// A finished selection retired only empty bookkeeping (no unfinished matched
-		// items existed), so avoid claiming unfinished output was discarded and let
-		// the missing-path guidance below run.
-		if recovery.Reason != engine.ReceiveRecoverySelectionMissing || recovery.NeedsNewLink() {
-			a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
-		}
+		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
 	}
+	a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
 	if recovery.ShareStopped() {
-		a.reportStoppedReceiveRecovery(result, report, outputDir)
+		a.reportStoppedReceiveRecovery(result, outputDir)
 		return
 	}
 	if recovery.SourceExhausted() {
 		a.writeCompleteLine(changedSourceGuidance)
-		if recovery.CleanupPending() || recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
+		if recovery.Retention.HasRetainedOutput() && (recovery.CleanupPending() || recovery.Reason == engine.ReceiveRecoveryNeedsInspection) {
 			a.writeCompleteLine("Inspect the reported failure before removing saved progress.")
+		} else if recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
+			a.writeCompleteLine("Inspect the reported failure.")
 		}
 		a.reportRetainedOperationCleanup(result, outputDir)
 		return
 	}
 	if recovery.CleanupPending() {
-		a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
 		a.writeCompleteLine("Unfinished output cleanup did not finish. Inspect the reported failure before removing saved progress.")
 		a.reportRetainedOperationCleanup(result, outputDir)
 		return
 	}
 	switch recovery.Reason {
 	case engine.ReceiveRecoverySelectionMissing:
-		a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
 		a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
 	case engine.ReceiveRecoveryInvalidRequest:
 		a.writeCompleteLine("Correct the request before starting another download.")
 	case engine.ReceiveRecoveryNeedsInspection:
-		a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
-		a.writeCompleteLine("Inspect the reported failure before retrying.")
+		if len(result.MissingSelectionPaths) != 0 || recovery.Retention == engine.ReceiveRetentionDiscarded {
+			a.writeCompleteLine("Inspect the reported failure.")
+		} else {
+			a.writeCompleteLine("Inspect the reported failure before retrying.")
+		}
 		if !result.BlockingOperation.IsZero() && result.Recovery.Retention == engine.ReceiveRetentionNone {
 			a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.BlockingOperation.Bytes(), outputDir)
 		}
@@ -207,10 +206,12 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	}
 }
 
-func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult, report receiveReportContext, outputDir shellArgument) {
-	a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
-	if result.Recovery.CleanupPending() || result.Recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
+func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {
+	if result.Recovery.Retention.HasRetainedOutput() &&
+		(result.Recovery.CleanupPending() || result.Recovery.Reason == engine.ReceiveRecoveryNeedsInspection) {
 		a.writeCompleteLine("The share has stopped. Inspect the reported failure before removing saved progress.")
+	} else if result.Recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
+		a.writeCompleteLine("The share has stopped. Inspect the reported failure.")
 	}
 	a.reportRetainedOperationCleanup(result, outputDir)
 }

@@ -110,12 +110,12 @@ func TestFullyPublishedMissingSelectionRetiresItsOperation(t *testing.T) {
 				interactive,
 			)
 			if authority.discards != 1 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
-				completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionDiscarded, Reason: RecoverySelectionMissing}) ||
+				completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
 				!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) {
 				t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 			}
 			retired, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
-			if !ok || retired.Payload().Get("retention").Text() != "discarded" ||
+			if !ok || retired.Payload().Get("retention").Text() != "none" ||
 				retired.Payload().Get("cleanup_pending").Bool() || retired.Payload().Get("failed").Bool() {
 				t.Fatalf("retired diagnostic = (%+v, %t)", retired, ok)
 			}
@@ -134,9 +134,28 @@ func TestFullyPublishedMissingSelectionWithTeardownShareStopPreservesMissingPath
 		false,
 	)
 	if authority.discards != 1 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
-		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionDiscarded, Reason: RecoverySelectionMissing}) ||
+		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
 		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) {
 		t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+	}
+
+	cleanupErr := errors.New("teardown cleanup failed")
+	withCleanup, cleanupAuthority, _ := runSettledSelectionAttempt(
+		t,
+		SettlementInput{
+			Result:          publishedMissingSelectionResult(t),
+			ConnectionError: relayset.ErrReceiverShareStopped,
+			CleanupError:    cleanupErr,
+		},
+		nil,
+		false,
+	)
+	failure, ok := errors.AsType[Failure](withCleanup.Err)
+	if cleanupAuthority.discards != 0 || withCleanup.Outcome != task.OutcomeFailed || withCleanup.FailureClass != task.FailureLocal ||
+		!ok || !errors.Is(failure, cleanupErr) ||
+		withCleanup.Value.Recovery != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoveryNeedsInspection}) ||
+		!slices.Equal(withCleanup.Value.MissingSelectionPaths, []string{"src/nope"}) {
+		t.Fatalf("discards=%d completion=%+v failure=%+v", cleanupAuthority.discards, withCleanup, failure)
 	}
 }
 
@@ -220,7 +239,7 @@ func TestInterruptedMissingSelectionRetiresAfterRetryCompletesMatchedWork(t *tes
 	})
 	if attempts != 2 || prompts != 1 || authority.discards != 1 || authority.closes != 1 ||
 		completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
-		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionDiscarded, Reason: RecoverySelectionMissing}) ||
+		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
 		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) {
 		t.Fatalf("attempts=%d prompts=%d discards=%d closes=%d completion=%+v",
 			attempts, prompts, authority.discards, authority.closes, completed)
@@ -286,5 +305,22 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 	if !ok || retired.Payload().Get("retention").Text() != "cleanup_pending" ||
 		!retired.Payload().Get("cleanup_pending").Bool() || !retired.Payload().Get("failed").Bool() {
 		t.Fatalf("retired diagnostic = (%+v, %t)", retired, ok)
+	}
+}
+
+func TestFinishedMissingSelectionAuthorityCloseFailureKeepsRetentionNoneAndMissingPaths(t *testing.T) {
+	closeErr := errors.New("authority close failed")
+	completed, authority, _ := runSettledSelectionAttempt(
+		t,
+		SettlementInput{Result: publishedMissingSelectionResult(t)},
+		func(a *retainedAttemptAuthority) { a.closeErr = closeErr },
+		false,
+	)
+	rec := completed.Value.Recovery
+	if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+		rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryNeedsInspection}) ||
+		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
+		!errors.Is(completed.CleanupError, closeErr) {
+		t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 	}
 }
