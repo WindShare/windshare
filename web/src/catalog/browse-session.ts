@@ -20,9 +20,10 @@ import type {
 export interface CatalogBrowseSession {
   /**
    * Loads `pageIndex` for interactive navigation, adopting this session's
-   * in-flight request or prefetch when it matches `(directoryId, pageIndex)`,
-   * cancelling unrelated session work immediately, and scheduling
-   * `pageIndex + 1` in the background once the page resolves.
+   * in-flight prefetch when it covers `(directoryId, pageIndex)` or an earlier
+   * page on the same directory's forward chain, cancelling superseded session
+   * work immediately, and scheduling `pageIndex + 1` in the background once
+   * the page resolves.
    */
   browsePage(
     directoryId: Uint8Array,
@@ -43,14 +44,6 @@ type AdvanceStepResult =
   | { readonly outcome: 'page'; readonly page: CatalogPage; readonly cursor: DirectoryPageChainValidator | undefined }
   | { readonly outcome: 'invalidated'; readonly cursor: undefined }
   | { readonly outcome: 'skip'; readonly cursor: DirectoryPageChainValidator | undefined }
-
-interface SessionActiveTask {
-  readonly directoryIdText: string
-  readonly pageIndex: number
-  readonly explicitRetry: boolean
-  readonly controller: AbortController
-  readonly promise: Promise<CatalogPage>
-}
 
 interface SessionPrefetchSlot {
   readonly directoryIdText: string
@@ -348,8 +341,7 @@ export class CatalogBrowseCoordinator {
 class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
   readonly #fetcher: CatalogPageFetcher
   readonly #coordinator: CatalogBrowseCoordinator
-  #activeTask: SessionActiveTask | undefined
-  #activeCallerCancel: AbortController | undefined
+  #activeCancel: AbortController | undefined
   #prefetch: SessionPrefetchSlot | undefined
   #generation = 0
 
@@ -365,9 +357,9 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
   ): Promise<CatalogPage> {
     const cancelReason = new DOMException('A newer browse request replaced this one', 'AbortError')
     const generation = ++this.#generation
-    this.#takeCallerCancel()?.abort(cancelReason)
-    const callerCancel = new AbortController()
-    this.#activeCallerCancel = callerCancel
+    this.#takeActiveCancel()?.abort(cancelReason)
+    const callCancel = new AbortController()
+    this.#activeCancel = callCancel
     let unlinkCaller: () => void = () => undefined
     try {
       const { directoryCopy, directoryIdText } = this.#validateBrowseCall(
@@ -376,24 +368,22 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
         options.signal,
         cancelReason,
       )
+      // Bind caller cancellation exclusively to this call's fresh controller so
+      // aborting a superseded navigation can never poison a follow-up request.
+      unlinkCaller = forwardAbort(options.signal, callCancel)
       const explicitRetry = options.explicitRetry ?? false
-      const task = this.#resolveTaskForCall(
+      const page = await this.#loadInteractivePage(
         directoryCopy,
         directoryIdText,
         pageIndex,
         explicitRetry,
+        callCancel.signal,
         cancelReason,
       )
-      unlinkCaller = linkCallerAbort(options.signal, callerCancel, (reason) => {
-        if (this.#generation === generation) {
-          task.controller.abort(reason)
-        }
-      })
-      const page = await awaitWithAbort(task.promise, callerCancel.signal)
       if (
         generation === this.#generation &&
         !this.#fetcher.state.closed &&
-        !callerCancel.signal.aborted &&
+        !callCancel.signal.aborted &&
         page.pageIndex + 1 < page.pageCount
       ) {
         this.#schedulePrefetch(directoryCopy, directoryIdText, page.pageIndex + 1)
@@ -401,8 +391,8 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
       return page
     } finally {
       unlinkCaller()
-      if (this.#activeCallerCancel === callerCancel) {
-        this.#activeCallerCancel = undefined
+      if (this.#activeCancel === callCancel) {
+        this.#activeCancel = undefined
       }
     }
   }
@@ -416,8 +406,7 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
 
   cancel(reason: unknown = new DOMException('Browse session cancelled', 'AbortError')): void {
     this.#generation += 1
-    this.#takeCallerCancel()?.abort(reason)
-    this.#takeActiveTask()?.controller.abort(reason)
+    this.#takeActiveCancel()?.abort(reason)
     this.#takePrefetch()?.controller.abort(reason)
   }
 
@@ -434,139 +423,90 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
       requireNonNegativePageIndex(pageIndex)
       return { directoryCopy: directoryId.slice(), directoryIdText }
     } catch (error) {
-      this.#abortSupersededWork(cancelReason)
+      this.#takePrefetch()?.controller.abort(cancelReason)
       throw error
     }
   }
 
-  #resolveTaskForCall(
+  async #loadInteractivePage(
     directoryCopy: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
     pageIndex: number,
     explicitRetry: boolean,
+    signal: AbortSignal,
     cancelReason: unknown,
-  ): SessionActiveTask {
+  ): Promise<CatalogPage> {
     if (this.#fetcher.state.peekPage(directoryIdText, pageIndex) !== undefined) {
-      this.#abortSupersededWork(cancelReason)
-      return this.#startFreshTask(directoryCopy, directoryIdText, pageIndex, explicitRetry)
-    }
-    const active = this.#activeTask
-    if (
-      active !== undefined &&
-      active.directoryIdText === directoryIdText &&
-      pageIndex >= active.pageIndex &&
-      (!explicitRetry || active.explicitRetry)
-    ) {
-      this.#takePrefetch()?.controller.abort(cancelReason)
-      if (pageIndex === active.pageIndex) {
-        return active
+      if (!this.#prefetchMatches(directoryIdText, pageIndex + 1)) {
+        this.#takePrefetch()?.controller.abort(cancelReason)
       }
-      return this.#continueTask(
-        active.controller,
-        active.promise,
-        directoryCopy,
-        directoryIdText,
-        pageIndex,
-        explicitRetry,
-      )
+      return this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, {
+        signal,
+        ...(explicitRetry ? { explicitRetry: true } : {}),
+      })
     }
-    this.#takeActiveTask()?.controller.abort(cancelReason)
     const prefetch = this.#takePrefetch()
     if (
       prefetch !== undefined &&
       prefetch.directoryIdText === directoryIdText &&
       pageIndex >= prefetch.pageIndex
     ) {
-      return this.#continueTask(
-        prefetch.controller,
-        prefetch.promise,
+      return this.#adoptPrefetchAndContinue(
+        prefetch,
         directoryCopy,
         directoryIdText,
         pageIndex,
         explicitRetry,
+        signal,
       )
     }
     prefetch?.controller.abort(cancelReason)
-    return this.#startFreshTask(directoryCopy, directoryIdText, pageIndex, explicitRetry)
-  }
-
-  #continueTask(
-    controller: AbortController,
-    prerequisite: Promise<CatalogPage | undefined>,
-    directoryCopy: Uint8Array<ArrayBuffer>,
-    directoryIdText: string,
-    pageIndex: number,
-    explicitRetry: boolean,
-  ): SessionActiveTask {
-    const rawPromise = prerequisite.then((resolved) => {
-      if (resolved !== undefined && resolved.pageIndex === pageIndex) {
-        return resolved
-      }
-      controller.signal.throwIfAborted()
-      // Continue through primary interactive browse when an adopted prefetch
-      // yielded/invalidated or only covered an earlier prefix page on the chain.
-      return this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, {
-        signal: controller.signal,
-        ...(explicitRetry ? { explicitRetry: true } : {}),
-      })
-    })
-    return this.#registerActiveTask(directoryIdText, pageIndex, explicitRetry, controller, rawPromise)
-  }
-
-  #startFreshTask(
-    directoryCopy: Uint8Array<ArrayBuffer>,
-    directoryIdText: string,
-    pageIndex: number,
-    explicitRetry: boolean,
-  ): SessionActiveTask {
-    const controller = new AbortController()
-    const rawPromise = this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, {
-      signal: controller.signal,
+    return this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, {
+      signal,
       ...(explicitRetry ? { explicitRetry: true } : {}),
     })
-    return this.#registerActiveTask(directoryIdText, pageIndex, explicitRetry, controller, rawPromise)
   }
 
-  #registerActiveTask(
+  async #adoptPrefetchAndContinue(
+    prefetch: SessionPrefetchSlot,
+    directoryCopy: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
     pageIndex: number,
     explicitRetry: boolean,
-    controller: AbortController,
-    rawPromise: Promise<CatalogPage>,
-  ): SessionActiveTask {
-    const task: SessionActiveTask = {
-      directoryIdText,
-      pageIndex,
-      explicitRetry,
-      controller,
-      promise: Promise.resolve() as unknown as Promise<CatalogPage>,
+    signal: AbortSignal,
+  ): Promise<CatalogPage> {
+    // Transfer cancellation ownership of the detached prefetch slot to this
+    // foreground call so cancelling the navigation stops the adopted RPC too.
+    const unlinkPrefetch = forwardAbort(signal, prefetch.controller)
+    let prefetched: CatalogPage | undefined
+    try {
+      prefetched = await awaitWithAbort(prefetch.promise, signal)
+    } finally {
+      unlinkPrefetch()
     }
-    const promise = rawPromise.finally(() => {
-      if (this.#activeTask === task) {
-        this.#activeTask = undefined
-      }
+    signal.throwIfAborted()
+    if (prefetched !== undefined && prefetched.pageIndex === pageIndex) {
+      return prefetched
+    }
+    // Continue through primary interactive browse when an adopted prefetch
+    // yielded, invalidated, or only covered an earlier prefix page on the chain.
+    return this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, {
+      signal,
+      ...(explicitRetry ? { explicitRetry: true } : {}),
     })
-    // Prevent unhandled rejections if the caller cancels while the task settles.
-    promise.catch(() => undefined)
-    const registered = Object.assign(task, { promise })
-    this.#activeTask = registered
-    return registered
   }
 
-  #abortSupersededWork(reason: unknown): void {
-    this.#takeActiveTask()?.controller.abort(reason)
-    this.#takePrefetch()?.controller.abort(reason)
+  #prefetchMatches(directoryIdText: string, pageIndex: number): boolean {
+    return (
+      this.#prefetch !== undefined &&
+      this.#prefetch.directoryIdText === directoryIdText &&
+      this.#prefetch.pageIndex === pageIndex
+    )
   }
 
-  #takeActiveTask(): SessionActiveTask | undefined {
-    const active = this.#activeTask
-    this.#activeTask = undefined
-    return active
-  }
-
-  #takeCallerCancel(): AbortController | undefined {
-    const active = this.#activeCallerCancel
-    this.#activeCallerCancel = undefined
+  #takeActiveCancel(): AbortController | undefined {
+    const active = this.#activeCancel
+    this.#activeCancel = undefined
     return active
   }
 
@@ -581,7 +521,10 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
     directoryIdText: string,
     pageIndex: number,
   ): void {
-    if (this.#fetcher.state.peekPage(directoryIdText, pageIndex) !== undefined) {
+    if (
+      this.#fetcher.state.peekPage(directoryIdText, pageIndex) !== undefined ||
+      this.#prefetchMatches(directoryIdText, pageIndex)
+    ) {
       return
     }
     this.#takePrefetch()?.controller.abort(new DOMException('Superseded by newer page prefetch', 'AbortError'))
@@ -605,21 +548,20 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
   }
 }
 
-function linkCallerAbort(
+function forwardAbort(
   source: AbortSignal | undefined,
-  callerCancel: AbortController,
-  onCallerAbort: (reason: unknown) => void,
+  target: AbortController,
 ): () => void {
   if (source === undefined) return () => undefined
-  const abortWith = () => {
-    const reason = source.reason ?? new DOMException('Operation aborted', 'AbortError')
-    onCallerAbort(reason)
-    callerCancel.abort(reason)
+  const abortTarget = () => {
+    if (!target.signal.aborted) {
+      target.abort(source.reason ?? new DOMException('Operation aborted', 'AbortError'))
+    }
   }
   if (source.aborted) {
-    abortWith()
+    abortTarget()
     return () => undefined
   }
-  source.addEventListener('abort', abortWith, { once: true })
-  return () => source.removeEventListener('abort', abortWith)
+  source.addEventListener('abort', abortTarget, { once: true })
+  return () => source.removeEventListener('abort', abortTarget)
 }

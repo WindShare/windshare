@@ -199,15 +199,16 @@ describe('CatalogBrowseSession explicit prefetch handoff and isolation', () => {
     }
   })
 
-  it('adopts a matching in-flight foreground request while aborting the superseded caller and falls back if a busy prefetch yielded', async () => {
+  it('isolates synchronous caller abort-and-replace on the same directory and falls back if a busy prefetch yielded', async () => {
     const fixture = createSignedCatalogFixture()
     const dirA = signedCatalogIdentity(0xa3)
     const dirWide = signedCatalogIdentity(0xb4)
     const pagesA = await sealDirectoryPages(fixture, dirA, signedCatalogIdentity(0x46), 3, 0x60)
     const pagesWide = await sealDirectoryPages(fixture, dirWide, signedCatalogIdentity(0x47), 5, 0x70)
 
-    const a0Started = deferred<void>()
-    const releaseA0 = deferred<void>()
+    const a0Attempt1Started = deferred<void>()
+    const a0Attempt2Started = deferred<void>()
+    const releaseA0Attempt3 = deferred<void>()
     const wideSaturated = deferred<void>()
     const releaseWide = deferred<void>()
     let a0Calls = 0
@@ -229,9 +230,21 @@ describe('CatalogBrowseSession explicit prefetch handoff and isolation', () => {
           }
           if (request.pageIndex === 0) {
             a0Calls += 1
-            signal.addEventListener('abort', () => { a0Aborted += 1 }, { once: true })
-            a0Started.resolve()
-            await releaseA0.promise
+            const attempt = a0Calls
+            const aborted = deferred<void>()
+            signal.addEventListener('abort', () => {
+              a0Aborted += 1
+              aborted.resolve()
+            }, { once: true })
+            if (attempt === 1) {
+              a0Attempt1Started.resolve()
+              await aborted.promise
+            } else if (attempt === 2) {
+              a0Attempt2Started.resolve()
+              await aborted.promise
+            } else if (attempt === 3) {
+              await releaseA0Attempt3.promise
+            }
             signal.throwIfAborted()
           }
           return pagesA[request.pageIndex]!.object
@@ -241,33 +254,36 @@ describe('CatalogBrowseSession explicit prefetch handoff and isolation', () => {
 
     const session = client.createBrowseSession()
     try {
-      // Saturate all 3 speculative slots so dirA#1's background prefetch will yield cleanly.
+      // Saturate all 3 speculative slots so dirA#2's background prefetch will yield cleanly.
       const wideLoad = client.loadDirectory(dirWide)
       await wideSaturated.promise
 
-      // Start foreground A#0, then supersede with a second foreground call for the SAME A#0.
-      const firstA0 = session.browsePage(dirA, 0)
-      await a0Started.promise
+      // Synchronously aborting the previous caller before requesting the SAME page
+      // must launch a clean fetch instead of poisoning the new caller with AbortError.
+      const firstAbort = new AbortController()
+      const firstA0 = session.browsePage(dirA, 0, { signal: firstAbort.signal })
+      await a0Attempt1Started.promise
 
       const secondAbort = new AbortController()
+      firstAbort.abort(new DOMException('A newer browse request replaced this one', 'AbortError'))
       const secondA0 = session.browsePage(dirA, 0, { signal: secondAbort.signal })
-
-      // Superseded caller rejects immediately while the underlying A#0 wire flight stays alive.
       await expect(firstA0).rejects.toMatchObject({ name: 'AbortError' })
-      expect(a0Calls).toBe(1)
-      expect(a0Aborted).toBe(0)
+      await a0Attempt2Started.promise
+      expect(a0Calls).toBe(2)
+      expect(a0Aborted).toBe(1)
 
-      // Jumping forward to A#1 while A#0 is still in-flight adopts A#0 as step 1 without aborting it.
-      const jumpA1 = session.browsePage(dirA, 1)
+      // Synchronously aborting before jumping forward in the same directory must also
+      // start cleanly without inheriting the superseded request's AbortError.
+      const thirdAbort = new AbortController()
+      secondAbort.abort(new DOMException('A newer browse request replaced this one', 'AbortError'))
+      const jumpA1 = session.browsePage(dirA, 1, { signal: thirdAbort.signal })
       await expect(secondA0).rejects.toMatchObject({ name: 'AbortError' })
-      expect(a0Calls).toBe(1)
-      expect(a0Aborted).toBe(0)
 
-      releaseA0.resolve()
+      releaseA0Attempt3.resolve()
       const resolvedA1 = await jumpA1
       expect(resolvedA1.pageIndex).toBe(1)
-      expect(a0Calls).toBe(1)
-      expect(a0Aborted).toBe(0)
+      expect(a0Calls).toBe(3)
+      expect(a0Aborted).toBe(2)
 
       // Background prefetch for A#2 yielded to busy speculative slots; foreground browsePage(dirA, 2)
       // still falls back cleanly and succeeds on the reserved primary slot.
@@ -276,6 +292,69 @@ describe('CatalogBrowseSession explicit prefetch handoff and isolation', () => {
 
       releaseWide.resolve()
       await wideLoad
+    } finally {
+      session.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('preserves a matching next-page prefetch on cached revisit and isolates abort after adopting a prefetch', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirA = signedCatalogIdentity(0xa4)
+    const pagesA = await sealDirectoryPages(fixture, dirA, signedCatalogIdentity(0x48), 3, 0x80)
+
+    const a1Attempt1Started = deferred<void>()
+    let a1Calls = 0
+    let a1Aborted = 0
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: {
+        fetchPage: async (request, signal) => {
+          if (request.pageIndex === 1) {
+            a1Calls += 1
+            const attempt = a1Calls
+            const aborted = deferred<void>()
+            signal.addEventListener('abort', () => {
+              a1Aborted += 1
+              aborted.resolve()
+            }, { once: true })
+            if (attempt === 1) {
+              a1Attempt1Started.resolve()
+              await aborted.promise
+            }
+            signal.throwIfAborted()
+          }
+          return pagesA[request.pageIndex]!.object
+        },
+      },
+    })
+
+    const session = client.createBrowseSession()
+    try {
+      await session.browsePage(dirA, 0)
+      await a1Attempt1Started.promise
+
+      // Revisiting cached A#0 keeps its matching in-flight A#1 prefetch alive.
+      expect((await session.browsePage(dirA, 0)).pageIndex).toBe(0)
+      expect(a1Calls).toBe(1)
+      expect(a1Aborted).toBe(0)
+
+      // Adopting A#1 transfers cancellation ownership; aborting that caller synchronously
+      // before jumping to A#2 must abort A#1 and resolve A#2 cleanly without AbortError.
+      const adoptAbort = new AbortController()
+      const adoptedA1 = session.browsePage(dirA, 1, { signal: adoptAbort.signal })
+
+      const forwardAbort = new AbortController()
+      adoptAbort.abort(new DOMException('A newer browse request replaced this one', 'AbortError'))
+      const jumpA2 = session.browsePage(dirA, 2, { signal: forwardAbort.signal })
+
+      await expect(adoptedA1).rejects.toMatchObject({ name: 'AbortError' })
+      expect(a1Aborted).toBe(1)
+      const pageA2 = await jumpA2
+      expect(pageA2.pageIndex).toBe(2)
+      expect(a1Calls).toBe(2)
     } finally {
       session.cancel()
       client.close()

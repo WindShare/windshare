@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { DirectoryFailureError } from '../../src/catalog/client'
+import { CatalogClient, DirectoryFailureError } from '../../src/catalog/client'
 import { CatalogPageStoreError } from '../../src/catalog/page-store'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import type { CatalogEntry } from '../../src/catalog/records'
@@ -11,14 +11,20 @@ import type { FailureReportEvent } from '../../src/application/diagnostics/recei
 import { RemoteOperationError } from '../../src/content/session-operations'
 import { BrowserNavigationCoordinator } from '../../src/ui/controller/navigation'
 import { captureLocation, ReceiverController } from '../../src/ui/controller'
-import type {
-  BrowseDirectory,
-  BrowsePage,
-  BrowseSession,
-  BrowserReceiverGateway,
+import {
   JoinedBrowserShare,
+  type BrowseDirectory,
+  type BrowsePage,
+  type BrowseSession,
+  type BrowserReceiverGateway,
 } from '../../src/application/browser-share/gateway'
 import type { ReceiverSnapshot } from '../../src/ui/model'
+import {
+  createSignedCatalogFixture,
+  signedCatalogIdentity,
+  type SealedCatalogPage,
+  type SignedCatalogFixture,
+} from '../catalog/signed-catalog-fixture'
 
 const firstChild = directoryEntry(2, 'first', 'First')
 const secondChild = directoryEntry(3, 'second', 'Second')
@@ -598,6 +604,121 @@ describe('v2 receiver capability lifecycle', () => {
     expect(snapshot.directoryRetryable).toBe(false)
     expect(snapshot.rows.map(row => row.name)).toEqual(['file-0.txt'])
   })
+
+  it('handles retry-to-pagination and evicted-previous-to-next switches cleanly over a real BrowseSession', async () => {
+    const fixture = createSignedCatalogFixture()
+    const rootId = fixture.descriptor.syntheticRoot
+    const pages = await sealSignedPages(fixture, rootId, signedCatalogIdentity(0x55), 3)
+
+    let page1Calls = 0
+    let page0Calls = 0
+    let page0Aborted = 0
+    const retryPage1Started = deferred<void>()
+    const releaseRetryPage1 = deferred<void>()
+    const rewindPage0Started = deferred<void>()
+    const releaseRewindPage0 = deferred<void>()
+    const prefetchPage2Started = deferred<void>()
+    let blockPage2Prefetch = true
+
+    const catalog = new CatalogClient({
+      descriptor: fixture.descriptor,
+      // Hold ~1 page (~1.7 KiB) so advancing to page 1 evicts page 0 while parking cursor@2.
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
+      operations: {
+        fetchPage: async (request, signal) => {
+          if (request.pageIndex === 0) {
+            page0Calls += 1
+            if (page0Calls > 1) {
+              signal.addEventListener('abort', () => { page0Aborted += 1 }, { once: true })
+              rewindPage0Started.resolve()
+              await releaseRewindPage0.promise
+              signal.throwIfAborted()
+            }
+          } else if (request.pageIndex === 1) {
+            page1Calls += 1
+            if (page1Calls === 1) {
+              throw authenticatedRemoteOperationError()
+            }
+            if (page1Calls === 2) {
+              retryPage1Started.resolve()
+              await releaseRetryPage1.promise
+              signal.throwIfAborted()
+            }
+          } else if (request.pageIndex === 2 && blockPage2Prefetch) {
+            const aborted = deferred<void>()
+            signal.addEventListener('abort', () => aborted.resolve(), { once: true })
+            prefetchPage2Started.resolve()
+            await aborted.promise
+            signal.throwIfAborted()
+          }
+          return pages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    const joined = new JoinedBrowserShare({
+      descriptor: fixture.descriptor,
+      supervisor: { close: async () => undefined } as never,
+      catalog,
+      recoveryIdentity: 'real-browse-session-handoff',
+    })
+    const reported: FailureReportEvent[] = []
+    let snapshot = directNavigationSnapshot()
+    const coordinator = new BrowserNavigationCoordinator({
+      currentJoinedShare: () => joined,
+      isDisposed: () => false,
+      snapshot: () => snapshot,
+      publish: next => { snapshot = next },
+      publicError: error => error instanceof Error ? error.message : 'failed',
+      recordFailure: event => reported.push(event),
+    })
+
+    try {
+      const root = joined.rootDirectory()
+      await coordinator.loadPage(root, 0, [root])
+      // Wait for page 1's background prefetch attempt (which fails silently when not adopted),
+      // then trigger a foreground page 1 navigation that fails retryably.
+      await vi.waitFor(() => expect(page1Calls).toBe(1))
+      await turns()
+      // Reset counter so foreground showPage(1) hits the retryable error and arms retryDirectory.
+      page1Calls = 0
+      coordinator.showPage(1)
+      await vi.waitFor(() => expect(snapshot.browse.kind).toBe('failed'))
+      expect(snapshot.directoryRetryable).toBe(true)
+      expect(reported).toHaveLength(1)
+
+      // Scenario 1: Click Retry on page 1, then click Next (showPage(1)) while retry is in-flight.
+      // The in-flight retry must stay alive and resolve cleanly with no AbortError failure.
+      coordinator.retryDirectory()
+      await retryPage1Started.promise
+      coordinator.showPage(1)
+      releaseRetryPage1.resolve()
+      await vi.waitFor(() => expect(snapshot.browse).toEqual({ kind: 'ready', error: null }))
+      expect(snapshot.pageIndex).toBe(1)
+      expect(snapshot.directoryRetryable).toBe(false)
+      expect(page1Calls).toBe(2)
+      expect(reported).toHaveLength(1)
+      await prefetchPage2Started.promise
+
+      // Scenario 2: On page 1 (page 0 evicted, cursor parked at 2), click Previous (page 0)
+      // and while page 0 is still loading click Next (page 2). Page 0 aborts cleanly and
+      // page 2 resolves directly via cursor@2 without inheriting AbortError.
+      blockPage2Prefetch = false
+      coordinator.showPage(0)
+      await rewindPage0Started.promise
+      coordinator.showPage(2)
+
+      await vi.waitFor(() => expect(snapshot.browse).toEqual({ kind: 'ready', error: null }))
+      expect(snapshot.pageIndex).toBe(2)
+      expect(page0Aborted).toBe(1)
+      expect(reported).toHaveLength(1)
+      releaseRewindPage0.resolve()
+    } finally {
+      coordinator.cancel(new DOMException('Done', 'AbortError'))
+      await joined.close()
+      fixture.close()
+    }
+  })
 })
 
 async function readyController(): Promise<{
@@ -700,6 +821,35 @@ function deferred<T>(): Deferred<T> {
     reject = fail
   })
   return { promise, resolve, reject }
+}
+
+async function sealSignedPages(
+  fixture: SignedCatalogFixture,
+  directoryId: Uint8Array<ArrayBuffer>,
+  generation: Uint8Array<ArrayBuffer>,
+  pageCount: number,
+): Promise<readonly SealedCatalogPage[]> {
+  const pages: SealedCatalogPage[] = []
+  let previousCommitment: Uint8Array<ArrayBuffer> = new Uint8Array(32)
+  for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
+    const sealed = await fixture.sealPage({
+      directoryId,
+      generation,
+      pageIndex,
+      pageCount,
+      previousCommitment,
+      omittedCount: 0n,
+      entries: [{
+        kind: 'file',
+        id: signedCatalogIdentity(0x60 + pageIndex),
+        name: `page-${String(pageIndex).padStart(2, '0')}.bin`,
+        expectedSize: BigInt((pageIndex + 1) * 64),
+      }],
+    })
+    pages.push(sealed)
+    previousCommitment = sealed.commitment
+  }
+  return pages
 }
 
 async function turns(): Promise<void> {

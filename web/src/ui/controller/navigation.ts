@@ -30,7 +30,7 @@ export class BrowserNavigationCoordinator {
   #entries = new Map<string, CatalogEntry>()
   #navigation: AbortController | undefined
   #browseSession: { readonly joined: JoinedBrowserShare; readonly session: BrowseSession } | undefined
-  #pendingNavigationKey: string | undefined
+  #pendingNavigation: { readonly targetKey: string; readonly explicitRetry: boolean } | undefined
   #loadingDirectory: BrowseDirectory | undefined
   #retryableBrowse: RetryableBrowseRequest | undefined
 
@@ -54,7 +54,7 @@ export class BrowserNavigationCoordinator {
     this.#navigation?.abort(reason)
     this.#navigation = undefined
     this.#cancelBrowseSession(reason)
-    this.#pendingNavigationKey = undefined
+    this.#pendingNavigation = undefined
     this.#loadingDirectory = undefined
     this.#retryableBrowse = undefined
   }
@@ -118,14 +118,14 @@ export class BrowserNavigationCoordinator {
     if (candidateRoute.at(-1)?.idText !== directory.idText) {
       throw new TypeError('Browse route does not end at its requested directory')
     }
-    const navigationKey = this.#navigationKey(joined, candidateRoute, pageIndex, explicitRetry)
-    if (this.#isDuplicateNavigation(navigationKey)) return
+    const targetKey = this.#targetKey(joined, candidateRoute, pageIndex)
+    if (this.#isDuplicateNavigation(targetKey, explicitRetry)) return
 
     this.#navigation?.abort(new DOMException('A newer browse request replaced this one', 'AbortError'))
     const session = this.#sessionFor(joined)
     const navigation = new AbortController()
     this.#navigation = navigation
-    this.#pendingNavigationKey = navigationKey
+    this.#pendingNavigation = { targetKey, explicitRetry }
     this.#loadingDirectory = directory
     const hasCachedPage = session.peekCachedPage(directory, pageIndex) !== undefined
     if (!hasCachedPage) {
@@ -161,7 +161,7 @@ export class BrowserNavigationCoordinator {
     } finally {
       if (this.#navigation === navigation) {
         this.#loadingDirectory = undefined
-        this.#pendingNavigationKey = undefined
+        this.#pendingNavigation = undefined
         this.#navigation = undefined
       }
     }
@@ -216,22 +216,24 @@ export class BrowserNavigationCoordinator {
     active.session.cancel(reason)
   }
 
-  #navigationKey(
+  #targetKey(
     joined: JoinedBrowserShare,
     route: readonly BrowseDirectory[],
     pageIndex: number,
-    explicitRetry: boolean,
   ): string {
     return JSON.stringify([
       joined.recoveryIdentity,
       route.map((candidate) => candidate.idText),
       pageIndex,
-      explicitRetry,
     ])
   }
 
-  #isDuplicateNavigation(key: string): boolean {
-    return this.#pendingNavigationKey === key && this.#navigation?.signal.aborted === false
+  #isDuplicateNavigation(targetKey: string, explicitRetry: boolean): boolean {
+    const pending = this.#pendingNavigation
+    if (pending === undefined || this.#navigation?.signal.aborted !== false) return false
+    // An in-flight retry for the same page subsumes a plain pagination click so
+    // impatient clicks do not abort the retry and bounce back to cached failure.
+    return pending.targetKey === targetKey && (!explicitRetry || pending.explicitRetry)
   }
 
   #canPublish(navigation: AbortController, joined: JoinedBrowserShare): boolean {
