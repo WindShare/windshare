@@ -1,9 +1,10 @@
 import { encode, rfc8949EncodeOptions } from 'cborg'
 import { describe, expect, it } from 'vitest'
 
-import { CatalogClient, DirectoryFailureError } from '../../src/catalog/client'
+import { CatalogClient, CatalogClientError, DirectoryFailureError } from '../../src/catalog/client'
 import { CatalogPageFetcher, identityText } from '../../src/catalog/page-fetcher'
 import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
+import { DirectoryPageChainValidator } from '../../src/catalog/page-validator'
 import {
   cachedPageIndicesViaSession,
   createSignedCatalogFixture,
@@ -858,6 +859,261 @@ describe('unified explicitRetry failure-cache gate semantics', () => {
       await runQueuedUpgradeCase(false)
       await runQueuedUpgradeCase(true)
     } finally {
+      fixture.close()
+    }
+  })
+})
+
+describe('narrowed browse fetch result contract', () => {
+  it('returns unified page results without mutating caller validators across launched, joined, and post-queue cached paths', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirA = signedCatalogIdentity(0x81)
+    const dirB = signedCatalogIdentity(0x82)
+    const dirC = signedCatalogIdentity(0x83)
+    const dirAText = identityText(dirA, 'directory ID')
+    const dirBText = identityText(dirB, 'directory ID')
+    const dirCText = identityText(dirC, 'directory ID')
+    const dirAPages = await buildPages(fixture, dirA, signedCatalogIdentity(0x91), 2, 0x10)
+    const dirBPages = await buildPages(fixture, dirB, signedCatalogIdentity(0x92), 1, 0x20)
+    const dirCFailure = encodeRetryableFailure(
+      fixture.descriptor.shareInstance,
+      dirC,
+      signedCatalogIdentity(0x93),
+      250n,
+    )
+    const dirAStarted = deferred<void>()
+    const releaseDirA = deferred<void>()
+    const dirBStarted = deferred<void>()
+    const releaseDirB = deferred<void>()
+
+    const fetcher = new CatalogPageFetcher({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 1,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === dirA[0]) {
+            if (request.pageIndex === 0) {
+              dirAStarted.resolve()
+              await releaseDirA.promise
+            }
+            return dirAPages[request.pageIndex]!.object
+          }
+          if (request.directoryId[0] === dirB[0]) {
+            dirBStarted.resolve()
+            await releaseDirB.promise
+            return dirBPages[0]!.object
+          }
+          return dirCFailure
+        },
+      },
+    })
+
+    const newValidator = () =>
+      new DirectoryPageChainValidator({
+        syntheticRootId: fixture.descriptor.syntheticRootId,
+        checkPageUniqueness: true,
+      })
+
+    try {
+      // 1. Joined path: fetchInteractivePage piggybacks on a non-browse primary flight,
+      //    validates/publishes internally, and leaves the input validator unmutated.
+      const primaryA0 = fetcher.fetchPrimaryFirstPage(dirA, dirAText, { signal: undefined })
+      await dirAStarted.promise
+      const joinedInput = newValidator()
+      const joinedInteractive = fetcher.fetchInteractivePage(
+        dirAText,
+        { directoryId: dirA, pageIndex: 0 },
+        {
+          signal: undefined,
+          explicitRetry: false,
+          startEpoch: fetcher.state.directoryEpoch(dirAText),
+          validator: joinedInput,
+        },
+      )
+      releaseDirA.resolve()
+      const [, joinedResult] = await Promise.all([primaryA0, joinedInteractive])
+      expect(joinedResult.kind).toBe('page')
+      if (joinedResult.kind !== 'page') throw new Error('expected page result')
+      expect(joinedResult.page.pageIndex).toBe(0)
+      expect(joinedResult.validator.nextPageIndex).toBe(1)
+      expect(joinedInput.nextPageIndex).toBe(0)
+      expect(fetcher.state.peekPage(dirAText, 0)?.pageIndex).toBe(0)
+
+      // 2. Launched + post-queue cached paths: while dirB holds the single wire slot,
+      //    queue a second interactive fetch for dirB#0 so it wakes on the cache hit.
+      const launchedInput = newValidator()
+      const launchedB = fetcher.fetchInteractivePage(
+        dirBText,
+        { directoryId: dirB, pageIndex: 0 },
+        {
+          signal: undefined,
+          explicitRetry: false,
+          startEpoch: fetcher.state.directoryEpoch(dirBText),
+          validator: launchedInput,
+        },
+      )
+      await dirBStarted.promise
+      // Speculative fetch yields skipped while the single wire slot is busy.
+      const busySpeculative = await fetcher.fetchSpeculativePage(
+        dirAText,
+        { directoryId: dirA, generation: joinedResult.validator.generation!, pageIndex: 1 },
+        {
+          signal: undefined,
+          startEpoch: fetcher.state.directoryEpoch(dirAText),
+          validator: joinedResult.validator,
+        },
+      )
+      expect(busySpeculative).toEqual({ kind: 'skipped' })
+
+      // Queue an interactive fetch for already-cached dirA#0 behind dirB so it resolves via
+      // the post-queue cache path inside #dispatchWithSlot.
+      const cachedInput = newValidator()
+      const queuedCachedA0 = fetcher.fetchInteractivePage(
+        dirAText,
+        { directoryId: dirA, pageIndex: 0 },
+        {
+          signal: undefined,
+          explicitRetry: false,
+          startEpoch: fetcher.state.directoryEpoch(dirAText),
+          validator: cachedInput,
+        },
+      )
+      releaseDirB.resolve()
+      const [launchedResult, cachedResult] = await Promise.all([launchedB, queuedCachedA0])
+      expect(launchedResult.kind).toBe('page')
+      if (launchedResult.kind !== 'page') throw new Error('expected launched page result')
+      expect(launchedResult.validator.nextPageIndex).toBe(1)
+      expect(launchedInput.nextPageIndex).toBe(0)
+
+      expect(cachedResult.kind).toBe('page')
+      if (cachedResult.kind !== 'page') throw new Error('expected cached page result')
+      expect(cachedResult.page.pageIndex).toBe(0)
+      expect(cachedResult.validator.nextPageIndex).toBe(1)
+      expect(cachedInput.nextPageIndex).toBe(0)
+
+      // 3. Failure path: page-0 DirectoryFailure returns `{ kind: 'failure', failure }`.
+      const failureResult = await fetcher.fetchInteractivePage(
+        dirCText,
+        { directoryId: dirC, pageIndex: 0 },
+        {
+          signal: undefined,
+          explicitRetry: false,
+          startEpoch: fetcher.state.directoryEpoch(dirCText),
+          validator: newValidator(),
+        },
+      )
+      expect(failureResult.kind).toBe('failure')
+      if (failureResult.kind !== 'failure') throw new Error('expected failure result')
+      expect(failureResult.failure.retryable).toBe(true)
+
+      // 4. Speculative launch path returns `{ kind: 'page', page, validator }` without mutating input.
+      const speculativeInput = joinedResult.validator
+      const speculativeResult = await fetcher.fetchSpeculativePage(
+        dirAText,
+        { directoryId: dirA, generation: speculativeInput.generation!, pageIndex: 1 },
+        {
+          signal: undefined,
+          startEpoch: fetcher.state.directoryEpoch(dirAText),
+          validator: speculativeInput,
+        },
+      )
+      expect(speculativeResult.kind).toBe('page')
+      if (speculativeResult.kind !== 'page') throw new Error('expected speculative page result')
+      expect(speculativeResult.page.pageIndex).toBe(1)
+      expect(speculativeResult.validator.nextPageIndex).toBe(2)
+      expect(speculativeInput.nextPageIndex).toBe(1)
+    } finally {
+      fetcher.close(new DOMException('test cleanup', 'AbortError'))
+      fixture.close()
+    }
+  })
+
+  it('funnels chain protocol violations on joined interactive fetches through failProtocol', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dir = signedCatalogIdentity(0x84)
+    const dirText = identityText(dir, 'directory ID')
+    const generation = signedCatalogIdentity(0x94)
+    const pages = await buildPages(fixture, dir, generation, 2, 0x30)
+    const brokenPage1 = await fixture.sealPage({
+      directoryId: dir,
+      generation,
+      pageIndex: 1,
+      pageCount: 2,
+      previousCommitment: new Uint8Array(32).fill(0xee),
+      entries: [
+        { kind: 'file', id: signedCatalogIdentity(0xd1), name: 'file-001.bin', expectedSize: 16n },
+      ],
+    })
+    const started = deferred<void>()
+    const release = deferred<void>()
+    const protocolFailures: unknown[] = []
+
+    const fetcher = new CatalogPageFetcher({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 2,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          if (request.pageIndex === 0) return pages[0]!.object
+          started.resolve()
+          await release.promise
+          return brokenPage1.object
+        },
+        failProtocol: async (reason) => {
+          protocolFailures.push(reason)
+        },
+      },
+    })
+
+    try {
+      const firstValidator = new DirectoryPageChainValidator({
+        syntheticRootId: fixture.descriptor.syntheticRootId,
+        checkPageUniqueness: true,
+      })
+      const first = await fetcher.fetchInteractivePage(
+        dirText,
+        { directoryId: dir, pageIndex: 0 },
+        {
+          signal: undefined,
+          explicitRetry: false,
+          startEpoch: fetcher.state.directoryEpoch(dirText),
+          validator: firstValidator,
+        },
+      )
+      expect(first.kind).toBe('page')
+      if (first.kind !== 'page') throw new Error('expected page 0')
+
+      // Launch a continuation pipeline fetch for page 1 (no publishPlan), then join it interactively.
+      const pipelinePromise = fetcher.pipelineContinuationPages({
+        directoryId: dir,
+        directoryIdText: dirText,
+        generation: generation.slice(),
+        startPageIndex: 1,
+        pageCount: 2,
+        signal: undefined,
+        onPage: () => 'continue',
+      })
+      await started.promise
+
+      const joined = fetcher.fetchInteractivePage(
+        dirText,
+        { directoryId: dir, generation: generation.slice(), pageIndex: 1 },
+        {
+          signal: undefined,
+          explicitRetry: false,
+          startEpoch: fetcher.state.directoryEpoch(dirText),
+          validator: first.validator,
+        },
+      )
+      release.resolve()
+
+      await pipelinePromise
+      await expect(joined).rejects.toBeInstanceOf(CatalogClientError)
+      expect(protocolFailures).toHaveLength(1)
+      expect(fetcher.state.peekPage(dirText, 0)).toBeUndefined()
+    } finally {
+      fetcher.close(new DOMException('test cleanup', 'AbortError'))
       fixture.close()
     }
   })

@@ -10,9 +10,9 @@ import {
 } from './page-fetcher'
 import type { DirectoryPageChainValidator } from './page-validator'
 import type {
-  CatalogObject,
   CatalogPage,
   CatalogPageRequest,
+  DirectoryFailure,
 } from './records'
 
 export interface CatalogBrowseSession {
@@ -296,39 +296,15 @@ export class CatalogBrowseCoordinator {
     if (result.kind === 'skipped') return { outcome: 'skip', cursor: validator }
     if (result.kind === 'invalidated') return { outcome: 'invalidated', cursor: undefined }
     options.signal?.throwIfAborted()
-    if (result.kind === 'published') {
-      return { outcome: 'page', page: result.page, cursor: result.validator }
+    if (result.kind === 'failure') {
+      return this.#handleStepFailure(directoryIdText, result.failure, options.signal)
     }
-    if (result.kind === 'cached') {
-      return this.#acceptStepPage(directoryIdText, result.page, validator, startEpoch)
-    }
-    if (result.object.kind === 'failure') {
-      return this.#handleStepFailure(directoryIdText, result.object.failure, options.signal)
-    }
-    return this.#acceptStepPage(directoryIdText, result.object.page, validator, startEpoch)
-  }
-
-  #acceptStepPage(
-    directoryIdText: string,
-    page: CatalogPage,
-    validator: DirectoryPageChainValidator,
-    startEpoch: number,
-  ): AdvanceStepResult {
-    // Always validate authenticated responses and single-generation consistency
-    // before checking epoch invalidation so protocol violations still failProtocol.
-    this.#fetcher.state.acceptValidatedPage(validator, page)
-    if (!this.#fetcher.state.publishVerifiedBrowsePage(directoryIdText, page, {
-      validator,
-      expectedEpoch: startEpoch,
-    })) {
-      return { outcome: 'invalidated', cursor: undefined }
-    }
-    return { outcome: 'page', page, cursor: validator }
+    return { outcome: 'page', page: result.page, cursor: result.validator }
   }
 
   #handleStepFailure(
     directoryIdText: string,
-    failure: Extract<CatalogObject, { kind: 'failure' }>['failure'],
+    failure: DirectoryFailure,
     signal: AbortSignal | undefined,
   ): AdvanceStepResult {
     if (

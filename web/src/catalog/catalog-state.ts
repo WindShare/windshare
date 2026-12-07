@@ -45,13 +45,59 @@ export interface ResumedBrowseCursor {
 }
 
 /**
+ * Narrow collaborator view of `CatalogState` exposed by `CatalogPageFetcher`.
+ * Omits fetcher-owned lifecycle and wire-settlement mutators (`markClosed`,
+ * `closeStorage`, `invalidateAllBrowse`, `recordDirectoryFailure`,
+ * `clearSupersededFailure`, `checkSingleGeneration`) so sibling catalog
+ * workflows cannot bypass `CatalogPageFetcher` teardown or wire-slot boundaries.
+ */
+export interface CatalogSharedState {
+  readonly descriptor: ShareDescriptor
+  readonly closed: boolean
+  directoryEpoch(directoryIdText: string): number
+  isDirectoryFresh(directoryIdText: string, expectedEpoch: number): boolean
+  requireOpen(): void
+  committedDirectory(directoryIdText: string): CommittedDirectory | undefined
+  nodeOwner(nodeIdText: string): string | undefined
+  beginStaging(directoryIdText: string): CatalogDirectoryStaging
+  peekPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined
+  readBrowsePage(directoryIdText: string, pageIndex: number): CatalogPage | undefined
+  loadCommittedPage(
+    directory: CommittedDirectory,
+    pageIndex: number,
+    signal?: AbortSignal,
+  ): CatalogPage
+  cachedBrowsePages(directoryIdText: string): readonly CatalogPage[]
+  touchBrowsePage(directoryIdText: string, pageIndex: number): void
+  resumeBrowseCursor(
+    directoryIdText: string,
+    targetPageIndex: number,
+    localCursor: DirectoryPageChainValidator | undefined,
+  ): ResumedBrowseCursor
+  hasCachedFailure(directoryIdText: string): boolean
+  checkCachedFailure(directoryIdText: string, explicitRetry: boolean): void
+  acceptValidatedPage(validator: DirectoryPageChainValidator, page: CatalogPage): void
+  publishVerifiedBrowsePage(
+    directoryIdText: string,
+    page: CatalogPage,
+    options?: PublishBrowsePageOptions,
+  ): boolean
+  commitDirectory(staging: CatalogDirectoryStaging, committed: CommittedDirectory): void
+  stageAuthenticatedPage(
+    staging: CatalogDirectoryStaging,
+    page: CatalogPage,
+    signal: AbortSignal,
+  ): void
+}
+
+/**
  * Synchronous single-share catalog state authority encapsulating:
  * - Pinned committed transfer storage (`CatalogPageStore`, 256 MiB budget + ownership indexes)
  * - Evictable uncommitted browse cache (`CatalogBrowseCache`, 16 MiB O(1) LRU + parked cursors)
  * - Directory failure authority, per-directory invalidation epochs, and the
  *   suite-02 single-generation invariant.
  */
-export class CatalogState {
+export class CatalogState implements CatalogSharedState {
   readonly descriptor: ShareDescriptor
   readonly #store: CatalogPageStore
   readonly #browseCache: CatalogBrowseCache
@@ -313,7 +359,7 @@ export class CatalogState {
     staging.commit(committed)
     // Committed storage now owns every page for this generation; drop duplicate
     // uncommitted browse copies and invalidate in-flight browse writes.
-    this.invalidateDirectory(committed.directoryIdText)
+    this.#invalidateDirectory(committed.directoryIdText)
     // Committed storage pins this directory's generation until close; releasing
     // its post-eviction ledger slot leaves room for uncommitted directories.
     this.#observedGenerations.delete(committed.directoryIdText)
@@ -331,11 +377,11 @@ export class CatalogState {
       ? this.#now() + (failure.retryAfterMilliseconds ?? 0)
       : null
     const cached: CachedDirectoryFailure = Object.freeze({ failure, retryAtMilliseconds })
-    this.invalidateDirectory(directoryIdText)
+    this.#invalidateDirectory(directoryIdText)
     this.#store.storeFailure(cached)
   }
 
-  invalidateDirectory(directoryIdText: string): void {
+  #invalidateDirectory(directoryIdText: string): void {
     this.#directoryEpochs.set(directoryIdText, (this.#directoryEpochs.get(directoryIdText) ?? 0) + 1)
     this.#browseCache.delete(directoryIdText)
   }
