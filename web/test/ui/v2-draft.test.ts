@@ -9,14 +9,14 @@ const root = { id: id(1), idText: encodeBase64Url(id(1)), path: [], ancestry: [e
 const folder = { kind: 'directory' as const, id: id(2), idText: encodeBase64Url(id(2)), name: 'Photos' }
 const photo = { kind: 'file' as const, id: id(3), idText: encodeBase64Url(id(3)), name: 'portrait.jpg', expectedSize: 512n }
 const page = (entries: BrowsePage['entries'], facts: Partial<BrowsePage> = {}): BrowsePage =>
-  ({ directory: root, pageIndex: 0, pageCount: 1, entryCount: entries.length, omittedCount: 0n, entries, ...facts })
+  ({ directory: root, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries, ...facts })
 
 describe('authenticated share identity and selection draft', () => {
-  it('uses authenticated whole-root count and omissions rather than one visible row', () => {
+  it('uses authenticated whole-root page count and omissions rather than one visible row', () => {
     expect(shareIdentityFromRoot(page([photo]), 'share')).toMatchObject({ kind: 'photo', name: photo.name })
     expect(shareIdentityFromRoot(page([{ ...photo, expectedSize: 65n * 1024n * 1024n }]), 'share')).toMatchObject({ kind: 'file', name: photo.name })
     expect(shareIdentityFromRoot(page([{ ...photo, name: 'archive.7z' }]), 'share')).toMatchObject({ kind: 'file', name: 'archive.7z' })
-    expect(shareIdentityFromRoot(page([photo], { entryCount: 2, pageCount: 2 }), 'share').kind).toBe('browser')
+    expect(shareIdentityFromRoot(page([photo], { pageCount: 2 }), 'share').kind).toBe('browser')
     expect(shareIdentityFromRoot(page([photo], { omittedCount: 1n }), 'share').kind).toBe('browser')
     expect(shareIdentityFromRoot(page([folder]), 'share')).toMatchObject({
       kind: 'browser', singleFolder: true, name: 'Photos', homeDirectoryId: folder.idText,

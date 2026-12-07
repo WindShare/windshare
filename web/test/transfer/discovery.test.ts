@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { DirectoryFailureError, type CatalogClient } from '../../src/catalog/client'
+import {
+  DirectoryFailureError,
+  SMALL_DIRECTORY_MAX_PAGES,
+  type CatalogRequestOptions,
+  type CatalogScanPageVisitor,
+} from '../../src/catalog/client'
 import {
   CatalogPageStoreError,
   MemoryCatalogPageStore,
@@ -23,6 +28,8 @@ import {
   discoverSelection,
   inspectSelectionShape,
 } from '../../src/transfer/discovery'
+import { SHAPE_EXACT_FLAT_PAGE_LIMIT } from '../../src/transfer/shape-probe'
+import { mockDiscoveryCatalog } from './share-fixture'
 
 interface TreeDirSpec {
   readonly seed: number
@@ -133,7 +140,19 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
     syntheticRootId: rootIdText,
   }) as unknown as ShareDescriptor
 
-  const catalog: CatalogClient = Object.freeze({
+  const readPage = async (directoryId: Uint8Array, pageIndex: number): Promise<CatalogPage> => {
+    const idText = encodeBase64Url(directoryId)
+    if (pageIndex === 0) loadedDirectories.push(idText)
+    loadedPages.push(`${idText}#${pageIndex}`)
+    const record = directories.get(idText)
+    if (record === undefined) throw new Error(`Missing test directory ${idText}`)
+    if (record.failLoad) throw new Error(`Directory ${idText} should not have been loaded`)
+    const page = record.pages[pageIndex]
+    if (page === undefined) throw new Error(`Missing page ${pageIndex} for ${idText}`)
+    return page
+  }
+
+  const catalog = mockDiscoveryCatalog({
     loadDirectory: async (directoryId: Uint8Array) => {
       const idText = encodeBase64Url(directoryId)
       loadedDirectories.push(idText)
@@ -149,11 +168,25 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
       if (page === undefined) throw new Error(`Missing page ${pageIndex} for ${committed.directoryIdText}`)
       return page
     },
-  }) as unknown as CatalogClient
+    scanDirectoryUnordered: async (
+      directoryId: Uint8Array,
+      onPage: CatalogScanPageVisitor,
+      options: CatalogRequestOptions = {},
+    ) => {
+      const firstPage = await readPage(directoryId, 0)
+      if (onPage(firstPage) === 'stop') return
+      for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
+        options.signal?.throwIfAborted()
+        const page = await readPage(directoryId, pageIndex)
+        if (onPage(page) === 'stop') return
+      }
+    },
+  })
 
   return {
     descriptor,
     catalog,
+    readPage,
     rootIdText,
     loadedDirectories,
     loadedPages,
@@ -455,7 +488,13 @@ function treeWithFirstDirectoryFailure(failureForFirst: Error) {
   ]])
   const firstIdText = tree.entry(120).idText
   const loaded: string[] = []
-  const catalog: CatalogClient = Object.freeze({
+  const readPage = async (directoryId: Uint8Array, pageIndex: number): Promise<CatalogPage> => {
+    const idText = encodeBase64Url(directoryId)
+    if (pageIndex === 0) loaded.push(idText)
+    if (idText === firstIdText) throw failureForFirst
+    return tree.readPage(directoryId, pageIndex)
+  }
+  const catalog = mockDiscoveryCatalog({
     loadDirectory: async (directoryId: Uint8Array) => {
       const idText = encodeBase64Url(directoryId)
       loaded.push(idText)
@@ -463,7 +502,20 @@ function treeWithFirstDirectoryFailure(failureForFirst: Error) {
       return tree.catalog.loadDirectory(directoryId)
     },
     page: (committed: CommittedDirectory, pageIndex: number) => tree.catalog.page(committed, pageIndex),
-  }) as unknown as CatalogClient
+    scanDirectoryUnordered: async (
+      directoryId: Uint8Array,
+      onPage: CatalogScanPageVisitor,
+      options: CatalogRequestOptions = {},
+    ) => {
+      const firstPage = await readPage(directoryId, 0)
+      if (onPage(firstPage) === 'stop') return
+      for (let pageIndex = 1; pageIndex < firstPage.pageCount; pageIndex += 1) {
+        options.signal?.throwIfAborted()
+        const page = await readPage(directoryId, pageIndex)
+        if (onPage(page) === 'stop') return
+      }
+    },
+  })
   return { tree, catalog, loaded, firstIdText }
 }
 
@@ -651,6 +703,196 @@ describe('folder offer probing and directory failure tolerance', () => {
     expect(tree.loadedDirectories).toEqual([tree.rootIdText])
     expect(tree.loadedPages).toEqual([`${tree.rootIdText}#0`])
   })
+
+  it('completes 2-4 page flat roots for exact Quick ZIP and size probing, while settling wider roots on page 0', async () => {
+    expect(SHAPE_EXACT_FLAT_PAGE_LIMIT).toBe(SMALL_DIRECTORY_MAX_PAGES)
+    expect(SHAPE_EXACT_FLAT_PAGE_LIMIT).toBe(4)
+
+    const twoPageFlat = makeCatalogTree([
+      [
+        { kind: 'file', seed: 115, name: 'a.jpg', size: 100n },
+        { kind: 'file', seed: 116, name: 'b.jpg', size: 200n },
+      ],
+      [
+        { kind: 'file', seed: 117, name: 'c.jpg', size: 300n },
+      ],
+    ])
+    const twoPageShape = await inspectSelectionShape(
+      twoPageFlat.descriptor,
+      twoPageFlat.catalog,
+      new SelectionPolicy(true).snapshot(),
+      new AbortController().signal,
+    )
+    expect(twoPageShape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 3,
+      knownBytes: 600n,
+      complete: true,
+    })
+    expect(twoPageFlat.loadedPages).toEqual([`${twoPageFlat.rootIdText}#0`, `${twoPageFlat.rootIdText}#1`])
+
+    const fourPageFlat = makeCatalogTree([
+      [
+        { kind: 'file', seed: 130, name: 'p0-a.jpg', size: 100n },
+        { kind: 'file', seed: 131, name: 'p0-b.jpg', size: 200n },
+      ],
+      [{ kind: 'file', seed: 132, name: 'p1.jpg', size: 300n }],
+      [{ kind: 'file', seed: 133, name: 'p2.jpg', size: 400n }],
+      [{ kind: 'file', seed: 134, name: 'p3.jpg', size: 500n }],
+    ])
+    const fourPageShape = await inspectSelectionShape(
+      fourPageFlat.descriptor,
+      fourPageFlat.catalog,
+      new SelectionPolicy(true).snapshot(),
+      new AbortController().signal,
+    )
+    expect(fourPageShape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 5,
+      knownBytes: 1500n,
+      complete: true,
+    })
+    expect(fourPageFlat.loadedPages).toEqual([
+      `${fourPageFlat.rootIdText}#0`,
+      `${fourPageFlat.rootIdText}#1`,
+      `${fourPageFlat.rootIdText}#2`,
+      `${fourPageFlat.rootIdText}#3`,
+    ])
+
+    // Once a flat root exceeds SHAPE_EXACT_FLAT_PAGE_LIMIT (4 pages), settle on page 0 in 1 RTT.
+    const fivePageFlat = makeCatalogTree([
+      [
+        { kind: 'file', seed: 135, name: 'p0-a.jpg', size: 100n },
+        { kind: 'file', seed: 136, name: 'p0-b.jpg', size: 200n },
+      ],
+      [{ kind: 'file', seed: 137, name: 'p1.jpg', size: 300n }],
+      [{ kind: 'file', seed: 138, name: 'p2.jpg', size: 400n }],
+      [{ kind: 'file', seed: 139, name: 'p3.jpg', size: 500n }],
+      [{ kind: 'file', seed: 146, name: 'p4.jpg', size: 600n }],
+    ])
+    const fivePageShape = await inspectSelectionShape(
+      fivePageFlat.descriptor,
+      fivePageFlat.catalog,
+      new SelectionPolicy(true).snapshot(),
+      new AbortController().signal,
+    )
+    expect(fivePageShape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 2,
+      knownBytes: 300n,
+      complete: false,
+    })
+    expect(fivePageFlat.loadedPages).toEqual([`${fivePageFlat.rootIdText}#0`])
+
+    // A 4-page root that encounters a selected subdirectory on page 1 stops early without reading pages 2-3.
+    const mixedFourPage = makeCatalogTree([
+      [
+        { kind: 'file', seed: 147, name: 'a.jpg', size: 100n },
+        { kind: 'file', seed: 148, name: 'b.jpg', size: 200n },
+      ],
+      [{ kind: 'directory', seed: 149, name: 'sub', failLoad: true }],
+      [{ kind: 'file', seed: 150, name: 'c.jpg', size: 400n }],
+      [{ kind: 'file', seed: 151, name: 'd.jpg', size: 500n }],
+    ])
+    const mixedShape = await inspectSelectionShape(
+      mixedFourPage.descriptor,
+      mixedFourPage.catalog,
+      new SelectionPolicy(true).snapshot(),
+      new AbortController().signal,
+    )
+    expect(mixedShape).toEqual({
+      kind: 'tree',
+      suggestedName: 'windshare-download',
+      rootPath: [],
+      knownFileCount: 2,
+      knownBytes: 300n,
+      complete: false,
+    })
+    expect(mixedFourPage.loadedPages).toEqual([`${mixedFourPage.rootIdText}#0`, `${mixedFourPage.rootIdText}#1`])
+  })
+
+  it('matches selected files from cached browse pages without rescanning evicted early pages', async () => {
+    const tree = makeCatalogTree([
+      [{ kind: 'file', seed: 140, name: 'page0.jpg', size: 100n }],
+      [{ kind: 'file', seed: 141, name: 'page1.jpg', size: 200n }],
+      [{ kind: 'file', seed: 142, name: 'page2.jpg', size: 300n }],
+      [{ kind: 'file', seed: 143, name: 'page3.jpg', size: 400n }],
+      [{ kind: 'file', seed: 144, name: 'page4.jpg', size: 500n }],
+      [{ kind: 'file', seed: 145, name: 'page5.jpg', size: 600n }],
+    ])
+    // Simulate a wide root where early pages 0..4 were evicted and only page 5 is hot in browse cache.
+    const page5 = await tree.readPage(tree.descriptor.syntheticRoot, 5)
+    tree.loadedPages.length = 0
+    const cachedCatalog = Object.freeze({
+      scanDirectoryUnordered: async (
+        directoryId: Uint8Array,
+        onPage: CatalogScanPageVisitor,
+        options: CatalogRequestOptions = {},
+      ) => {
+        const delivered = new Set<number>()
+        if (encodeBase64Url(directoryId) === tree.rootIdText) {
+          delivered.add(page5.pageIndex)
+          if (onPage(page5) === 'stop') return
+        }
+        await tree.catalog.scanDirectoryUnordered(
+          directoryId,
+          page => (delivered.has(page.pageIndex) ? 'continue' : onPage(page)),
+          options,
+        )
+      },
+    })
+    const policy = new SelectionPolicy(false)
+    policy.set(tree.entry(145), [tree.rootIdText], true)
+
+    const shape = await inspectSelectionShape(
+      tree.descriptor,
+      cachedCatalog,
+      policy.snapshot(),
+      new AbortController().signal,
+    )
+    expect(shape).toEqual({
+      kind: 'single-file',
+      file: tree.entry(145),
+      sourcePath: ['page5.jpg'],
+      exactBytes: 600n,
+    })
+    expect(tree.loadedPages).toEqual([])
+  })
+
+  it('continues past page 0 when a multi-page root only has one selected file so far', async () => {
+    const tree = makeCatalogTree([
+      [
+        { kind: 'file', seed: 116, name: 'keep.jpg', size: 100n },
+        { kind: 'file', seed: 117, name: 'skip-a.jpg', size: 200n },
+      ],
+      [
+        { kind: 'file', seed: 118, name: 'skip-b.jpg', size: 300n },
+      ],
+    ])
+    const policy = new SelectionPolicy(true)
+    policy.set(tree.entry(117), [tree.rootIdText], false)
+    policy.set(tree.entry(118), [tree.rootIdText], false)
+
+    const shape = await inspectSelectionShape(
+      tree.descriptor,
+      tree.catalog,
+      policy.snapshot(),
+      new AbortController().signal,
+    )
+    expect(shape).toEqual({
+      kind: 'single-file',
+      file: tree.entry(116),
+      sourcePath: ['keep.jpg'],
+      exactBytes: 100n,
+    })
+    expect(tree.loadedPages).toEqual([`${tree.rootIdText}#0`, `${tree.rootIdText}#1`])
+  })
 })
 
 describe('catalog capacity isolation and saturation halting', () => {
@@ -713,33 +955,33 @@ describe('catalog capacity isolation and saturation halting', () => {
       encodedBytesByDir: ReadonlyMap<string, number>,
     ) => {
       const loaded: string[] = []
-      const catalog: CatalogClient = Object.freeze({
+      const catalog = mockDiscoveryCatalog({
         loadDirectory: async (directoryId: Uint8Array) => {
           const idText = encodeBase64Url(directoryId)
           loaded.push(idText)
-          const existing = await store.loadDirectory(idText)
+          const existing = store.loadDirectory(idText)
           if (existing !== undefined) return existing
           const committed = await tree.catalog.loadDirectory(directoryId)
-          await store.begin(idText)
+          const staging = store.begin(idText)
           try {
             const encodedBytes = encodedBytesByDir.get(idText) ?? 64
             for (let pageIndex = 0; pageIndex < committed.pageCount; pageIndex += 1) {
               const rawPage = await tree.catalog.page(committed, pageIndex)
-              await store.stage({ ...rawPage, encodedBytes })
+              staging.stage({ ...rawPage, encodedBytes })
             }
-            await store.commit(committed)
+            staging.commit(committed)
             return committed
           } catch (error) {
-            await store.abort(idText)
+            staging.abort()
             throw error
           }
         },
         page: async (committed: CommittedDirectory, pageIndex: number) => {
-          const stored = await store.loadPage(committed, pageIndex)
+          const stored = store.loadPage(committed, pageIndex)
           if (stored === undefined) throw new Error(`Missing stored page ${pageIndex}`)
           return stored
         },
-      }) as unknown as CatalogClient
+      })
       return { catalog, loaded }
     }
 
@@ -864,7 +1106,7 @@ describe('catalog capacity isolation and saturation halting', () => {
       { kind: 'directory', seed: 155, name: 'unreached', entries: [{ kind: 'file', seed: 156, name: 'skip.txt', size: 1n }] },
     ]])
     const saturatedLoaded: string[] = []
-    const saturatedCatalog: CatalogClient = Object.freeze({
+    const saturatedCatalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => {
         const idText = encodeBase64Url(directoryId)
         saturatedLoaded.push(idText)
@@ -875,7 +1117,7 @@ describe('catalog capacity isolation and saturation halting', () => {
         return saturatedTree.catalog.loadDirectory(directoryId)
       },
       page: (committed: CommittedDirectory, pageIndex: number) => saturatedTree.catalog.page(committed, pageIndex),
-    }) as unknown as CatalogClient
+    })
     const saturatedFiles: string[] = []
     for await (const item of discoverSelection(
       saturatedTree.descriptor,
@@ -908,14 +1150,14 @@ describe('catalog capacity isolation and saturation halting', () => {
       { kind: 'directory', seed: 167, name: 'ok-end', entries: [{ kind: 'file', seed: 168, name: 'end.txt', size: 4n }] },
     ]])
     const bigIds = new Set([160, 161, 162, 165, 166].map(seed => intermittentTree.entry(seed).idText))
-    const intermittentCatalog: CatalogClient = Object.freeze({
+    const intermittentCatalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => {
         const idText = encodeBase64Url(directoryId)
         if (bigIds.has(idText)) throw permanentFailureFor(160)
         return intermittentTree.catalog.loadDirectory(directoryId)
       },
       page: (committed: CommittedDirectory, pageIndex: number) => intermittentTree.catalog.page(committed, pageIndex),
-    }) as unknown as CatalogClient
+    })
     const intermittentFiles: string[] = []
     for await (const item of discoverSelection(
       intermittentTree.descriptor,
@@ -938,14 +1180,14 @@ describe('catalog capacity isolation and saturation halting', () => {
       { kind: 'directory', seed: 175, name: 'healthy', entries: [{ kind: 'file', seed: 176, name: 'later.txt', size: 10n }] },
     ]])
     const busyIds = new Set([170, 171, 172, 173, 174].map(seed => retryableTree.entry(seed).idText))
-    const retryableCatalog: CatalogClient = Object.freeze({
+    const retryableCatalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => {
         const idText = encodeBase64Url(directoryId)
         if (busyIds.has(idText)) throw retryableFailureFor(170)
         return retryableTree.catalog.loadDirectory(directoryId)
       },
       page: (committed: CommittedDirectory, pageIndex: number) => retryableTree.catalog.page(committed, pageIndex),
-    }) as unknown as CatalogClient
+    })
     const retryableFiles: string[] = []
     for await (const item of discoverSelection(
       retryableTree.descriptor,

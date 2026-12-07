@@ -1,54 +1,20 @@
 import { encodeBase64Url, equalBytes } from '../crypto/bytes'
-import { ProtocolViolationError } from '../protocol/error'
-import { catalogNameCollisionKey } from './path-policy'
+import { CatalogProtocolError } from './errors'
 import {
   CatalogPageStoreError,
   type CatalogPageStore,
   type CommittedDirectory,
 } from './page-store'
+import { DirectoryPageChainValidator, validateCatalogPageOrder } from './page-validator'
 import {
   CATALOG_IDENTITY_BYTES,
   decodeCatalogPayload,
   MAX_CATALOG_PAYLOAD_BYTES,
-  type CatalogEntry,
   type CatalogPage,
   type ShareDescriptor,
 } from './records'
 
-const TEXT_ENCODER = new TextEncoder()
-
-/**
- * Raised when an authenticated catalog payload or directory page violates
- * catalog-layer protocol invariants (canonical entry ordering, synthetic-root
- * non-cycle, unique node identities, portable sibling names, or single-page
- * preload shape) rather than low-level CBOR wire encoding.
- */
-export class CatalogProtocolError extends ProtocolViolationError {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options)
-    this.name = 'CatalogProtocolError'
-  }
-}
-
-/**
- * Validates strict UTF-8 byte order for a single catalog page, optionally
- * continuing from the last entry name of the preceding page. Shared between
- * handshake root-preload admission and live LIST_CHILDREN validation.
- */
-export function validateCatalogPageOrder(
-  entries: readonly CatalogEntry[],
-  previous?: Uint8Array<ArrayBuffer>,
-): Uint8Array<ArrayBuffer> | undefined {
-  let last = previous
-  for (const entry of entries) {
-    const encoded = TEXT_ENCODER.encode(entry.name)
-    if (last !== undefined && compareBytes(last, encoded) >= 0) {
-      throw new CatalogProtocolError('Catalog entries are not in strict canonical-name order')
-    }
-    last = encoded
-  }
-  return last
-}
+export { CatalogProtocolError, validateCatalogPageOrder }
 
 /**
  * Authenticates and validates the optional single-page synthetic-root payload
@@ -82,30 +48,35 @@ export async function decodePreloadedRootPage(
   if (!matchesPreloadedRootPage(page, descriptor, rootIdText)) {
     throw new CatalogProtocolError('Preloaded synthetic-root payload must be a single terminal page')
   }
-  validateRootEntries(page.entries, rootIdText)
+  const validator = new DirectoryPageChainValidator({
+    syntheticRootId: rootIdText,
+    checkPageUniqueness: true,
+  })
+  validator.accept(page)
   return page
 }
 
 /**
- * Commits an already-validated single-page synthetic root into the catalog
- * store after handshake selection wins, keeping local storage and cache-budget
- * failures outside handshake diagnostics and initial-join network recovery.
- * Reuses an already-committed directory idempotently when its identity,
- * generation, counts, and terminal commitment match the preloaded page;
- * conflicting state or cached failures still fail fast as local-storage errors.
+ * Commits an already-validated single-page synthetic root into the synchronous
+ * catalog store after handshake selection wins, keeping local storage and
+ * cache-budget failures outside handshake diagnostics and initial-join network
+ * recovery. Reuses an already-committed directory idempotently when its
+ * identity, generation, counts, and terminal commitment match the preloaded
+ * page; conflicting state or cached failures still fail fast as local-storage
+ * errors.
  */
-export async function seedPreloadedRootPage(
+export function seedPreloadedRootPage(
   store: CatalogPageStore,
   descriptor: ShareDescriptor,
   page: CatalogPage,
   signal?: AbortSignal,
-): Promise<CommittedDirectory> {
+): CommittedDirectory {
   signal?.throwIfAborted()
   const rootIdText = requireSyntheticRootId(descriptor.syntheticRoot)
   if (!matchesPreloadedRootPage(page, descriptor, rootIdText)) {
     throw new TypeError('Preloaded synthetic-root page does not match share identity')
   }
-  const existing = await store.loadDirectory(rootIdText)
+  const existing = store.loadDirectory(rootIdText)
   signal?.throwIfAborted()
   if (existing !== undefined) {
     if (matchesCommittedRootDirectory(existing, page, rootIdText)) {
@@ -118,7 +89,7 @@ export async function seedPreloadedRootPage(
       'Preloaded synthetic-root directory conflicts with an already-loaded directory',
     )
   }
-  const cachedFailure = await store.loadFailure(rootIdText)
+  const cachedFailure = store.loadFailure(rootIdText)
   signal?.throwIfAborted()
   if (cachedFailure !== undefined) {
     throw new CatalogPageStoreError(
@@ -127,10 +98,10 @@ export async function seedPreloadedRootPage(
     )
   }
 
-  await store.begin(rootIdText)
+  const staging = store.begin(rootIdText)
   try {
     signal?.throwIfAborted()
-    await store.stage(page)
+    staging.stage(page)
     signal?.throwIfAborted()
     const committed: CommittedDirectory = Object.freeze({
       directoryIdText: rootIdText,
@@ -142,11 +113,15 @@ export async function seedPreloadedRootPage(
       omittedCount: page.omittedCount,
       terminalCommitment: page.objectCommitment.slice(),
     })
-    await store.commit(committed)
+    staging.commit(committed)
     return committed
   } catch (error) {
     // Preserve the primary storage or cancellation error if rollback also fails.
-    await store.abort(rootIdText).catch(() => undefined)
+    try {
+      staging.abort()
+    } catch {
+      // Ignore rollback fault so the primary error propagates unchanged.
+    }
     throw error
   }
 }
@@ -194,33 +169,4 @@ function matchesPreloadedRootPage(
     page.terminal &&
     page.previousCommitment.every((byte) => byte === 0)
   )
-}
-
-function validateRootEntries(entries: readonly CatalogEntry[], rootIdText: string): void {
-  validateCatalogPageOrder(entries)
-  const seenNodes = new Set<string>()
-  const seenCollisionKeys = new Set<string>()
-  for (const entry of entries) {
-    if (entry.idText === rootIdText) {
-      throw new CatalogProtocolError('Preloaded synthetic-root entry reuses the synthetic-root identity')
-    }
-    if (seenNodes.has(entry.idText)) {
-      throw new CatalogProtocolError('Preloaded synthetic-root page contains duplicate node identities')
-    }
-    seenNodes.add(entry.idText)
-    const collisionKey = catalogNameCollisionKey(entry.name)
-    if (seenCollisionKeys.has(collisionKey)) {
-      throw new CatalogProtocolError('Preloaded synthetic-root page contains colliding sibling names')
-    }
-    seenCollisionKeys.add(collisionKey)
-  }
-}
-
-function compareBytes(left: Uint8Array, right: Uint8Array): number {
-  const length = Math.min(left.byteLength, right.byteLength)
-  for (let index = 0; index < length; index += 1) {
-    const difference = (left[index] ?? 0) - (right[index] ?? 0)
-    if (difference !== 0) return difference
-  }
-  return left.byteLength - right.byteLength
 }

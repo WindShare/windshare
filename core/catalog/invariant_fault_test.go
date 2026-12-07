@@ -21,12 +21,14 @@ func TestCatalogCodecRejectsHostileWirePages(t *testing.T) {
 		t.Fatal(err)
 	}
 	pageMutations := map[string]func(*wireCatalogPage){
-		"schema":              func(value *wireCatalogPage) { value.Schema++ },
-		"identity":            func(value *wireCatalogPage) { value.Share = nil },
-		"zero-page-count":     func(value *wireCatalogPage) { value.PageCount = 0 },
-		"overflow-page-count": func(value *wireCatalogPage) { value.PageCount = MaxDirectoryEntries + 1 },
-		"index-out-of-range":  func(value *wireCatalogPage) { value.Index = 1 },
-		"entry":               func(value *wireCatalogPage) { value.Entries[0].Name = "." },
+		"schema":               func(value *wireCatalogPage) { value.Schema++ },
+		"identity":             func(value *wireCatalogPage) { value.Share = nil },
+		"zero-page-count":      func(value *wireCatalogPage) { value.PageCount = 0 },
+		"overflow-page-count":  func(value *wireCatalogPage) { value.PageCount = MaxDirectoryEntries + 1 },
+		"overflow-omitted":     func(value *wireCatalogPage) { value.Omitted = MaxDirectoryEntries + 1 },
+		"entries-plus-omitted": func(value *wireCatalogPage) { value.Omitted = MaxDirectoryEntries },
+		"index-out-of-range":   func(value *wireCatalogPage) { value.Index = 1 },
+		"entry":                func(value *wireCatalogPage) { value.Entries[0].Name = "." },
 		"order": func(value *wireCatalogPage) {
 			second := value.Entries[0]
 			second.Node = idValue[FileID](114).Bytes()
@@ -81,24 +83,27 @@ func TestDirectorySequenceRejectsCrossPageIdentityOrderAndLimitViolations(t *tes
 		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: 1, PageCount: 2,
 		Previous: first.Commitment(), Entries: []Entry{entryA},
 	})
-	var sequence directorySequence
-	if err := sequence.accept(CatalogPage{}); !errors.Is(err, ErrPageSequence) {
+	var chain DirectoryPageChainValidator
+	if err := chain.AcceptPage(CatalogPage{}); !errors.Is(err, ErrPageSequence) {
 		t.Fatalf("commitment-free page = %v", err)
 	}
-	if err := sequence.accept(first); err != nil {
+	if err := chain.AcceptPage(first); err != nil {
 		t.Fatal(err)
 	}
-	if err := sequence.accept(terminal); !errors.Is(err, ErrPageSequence) {
+	if err := chain.AcceptPage(terminal); !errors.Is(err, ErrPageSequence) {
 		t.Fatalf("cross-page order = %v", err)
+	}
+	if chain.NextPageIndex() != 1 || chain.EntryCount() != 1 || chain.Terminal() {
+		t.Fatalf("failed AcceptPage mutated chain state: next=%d entries=%d terminal=%v", chain.NextPageIndex(), chain.EntryCount(), chain.Terminal())
 	}
 
 	identityChange := page(t, CatalogPageSpec{
 		ShareInstance: idValue[ShareInstance](2), DirectoryID: directory, Generation: generation, PageIndex: 1, PageCount: 2,
 		Previous: first.Commitment(), Entries: []Entry{entryZ},
 	})
-	sequence = directorySequence{}
-	_ = sequence.accept(first)
-	if err := sequence.accept(identityChange); !errors.Is(err, ErrPageSequence) {
+	chain = DirectoryPageChainValidator{}
+	_ = chain.AcceptPage(first)
+	if err := chain.AcceptPage(identityChange); !errors.Is(err, ErrPageSequence) {
 		t.Fatalf("generation identity change = %v", err)
 	}
 
@@ -106,41 +111,54 @@ func TestDirectorySequenceRejectsCrossPageIdentityOrderAndLimitViolations(t *tes
 		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: 1, PageCount: 3,
 		Previous: first.Commitment(), Entries: []Entry{entryZ},
 	})
-	sequence = directorySequence{}
-	_ = sequence.accept(first)
-	if err := sequence.accept(pageCountChange); !errors.Is(err, ErrPageSequence) {
+	chain = DirectoryPageChainValidator{}
+	_ = chain.AcceptPage(first)
+	if err := chain.AcceptPage(pageCountChange); !errors.Is(err, ErrPageSequence) {
 		t.Fatalf("page count change = %v", err)
+	}
+
+	omittedCountChange := page(t, CatalogPageSpec{
+		ShareInstance: share, DirectoryID: directory, Generation: generation, PageIndex: 1, PageCount: 2,
+		Previous: first.Commitment(), Entries: []Entry{entryZ}, OmittedCount: 1,
+	})
+	chain = DirectoryPageChainValidator{}
+	_ = chain.AcceptPage(first)
+	if err := chain.AcceptPage(omittedCountChange); !errors.Is(err, ErrPageSequence) {
+		t.Fatalf("omitted count change = %v", err)
 	}
 
 	gap := terminal
 	gap.pageIndex = 2
-	sequence = directorySequence{}
-	_ = sequence.accept(first)
-	if err := sequence.accept(gap); !errors.Is(err, ErrPageSequence) {
+	chain = DirectoryPageChainValidator{}
+	_ = chain.AcceptPage(first)
+	if err := chain.AcceptPage(gap); !errors.Is(err, ErrPageSequence) {
 		t.Fatalf("page gap = %v", err)
 	}
 
-	sequence = directorySequence{identitySet: true, committed: CommittedDirectory{
+	chain = DirectoryPageChainValidator{identitySet: true, committed: CommittedDirectory{
 		shareInstance: share, directoryID: directory, generation: generation, pageCount: 2, entryCount: MaxDirectoryEntries,
 	}}
-	if err := sequence.accept(first); !errors.Is(err, ErrPageLimit) {
+	if err := chain.AcceptPage(first); !errors.Is(err, ErrPageLimit) {
 		t.Fatalf("entry limit = %v", err)
 	}
-	sequence = directorySequence{}
+	chain = DirectoryPageChainValidator{}
 	overOmitted := first
 	overOmitted.pageCount = 1
 	overOmitted.omittedCount = MaxDirectoryEntries
-	if err := sequence.accept(overOmitted); !errors.Is(err, ErrPageLimit) {
+	if err := chain.AcceptPage(overOmitted); !errors.Is(err, ErrPageLimit) {
 		t.Fatalf("omitted limit = %v", err)
 	}
+	if chain.NextPageIndex() != 0 || chain.EntryCount() != 0 || !chain.Generation().IsZero() || chain.OmittedCount() != 0 {
+		t.Fatalf("rejected page 0 mutated chain state: next=%d entries=%d omitted=%d", chain.NextPageIndex(), chain.EntryCount(), chain.OmittedCount())
+	}
 
-	sequence = directorySequence{}
+	chain = DirectoryPageChainValidator{}
 	validTerminal := first
 	validTerminal.pageCount = 1
-	if err := sequence.accept(validTerminal); err != nil {
+	if err := chain.AcceptPage(validTerminal); err != nil {
 		t.Fatal(err)
 	}
-	if err := sequence.accept(validTerminal); !errors.Is(err, ErrPageSequence) {
+	if err := chain.AcceptPage(validTerminal); !errors.Is(err, ErrPageSequence) {
 		t.Fatalf("page after terminal = %v", err)
 	}
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { BrowseDirectory, BrowserReceiverGateway, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
+import type { BrowseDirectory, BrowserReceiverGateway, BrowseSession, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
 import type { ReceiverTraceEvent } from '../../src/application/receive/contracts'
 import { ReceiveCoordinator, type ReceiveWindowPort } from '../../src/application/receive/coordinator'
 import { ReceiveStorage } from '../../src/application/receive/receive-storage'
@@ -123,8 +123,16 @@ function makeSingleFileShare(
     replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
     rootDirectory: () => ({ id: new Uint8Array(16).fill(2), idText: 'root-1', path: [], ancestry: ['root-1'] }),
     page: async (directory: BrowseDirectory) => ({
-      directory, pageIndex: 0, pageCount: 1, entryCount: 1, omittedCount: 0n, entries: [file],
+      directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [file],
     }),
+    createBrowseSession(this: Pick<BrowseSession, 'page'>) {
+      return {
+        page: (directory: BrowseDirectory, pageIndex: number, options?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean }) =>
+          this.page(directory, pageIndex, options),
+        peekCachedPage: () => undefined,
+        cancel: () => undefined,
+      }
+    },
     inspectSelection: async () => ({
       kind: 'single-file' as const,
       file,

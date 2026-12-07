@@ -5,7 +5,6 @@ import {
   loadRetainedTasks,
   resolveWorkspaceRetainedMatch,
 } from '../../src/application/receive/retained'
-import type { CatalogClient } from '../../src/catalog/client'
 import type { CommittedDirectory } from '../../src/catalog/page-store'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
@@ -25,6 +24,7 @@ import { initialReceiveState } from '../../src/transfer/state'
 import { EMPTY_PROGRESS } from '../../src/ui/model'
 import { EMPTY_OUTPUT_PRESENTATION } from '../../src/ui/output'
 import { activeTaskFacts, presentTask, retainedTaskFacts } from '../../src/ui/tasks'
+import { mockDiscoveryCatalog } from '../transfer/share-fixture'
 import { FakeDirectoryHandle, MemoryReceiveStore as FSAMemoryStore } from './fsa-fixture'
 import { createMemoryOPFSEnv, createMockDownloadWindow, MemoryReceiveStore as OPFSMemoryStore } from './opfs-fixture'
 
@@ -121,10 +121,13 @@ function makeOmittedTreeShare() {
     syntheticRootId: encodeBase64Url(rootId),
   }) as unknown as ShareDescriptor
 
-  const catalog = Object.freeze({
+  const catalog = mockDiscoveryCatalog({
     loadDirectory: async (dirId: Uint8Array) => committedById.get(encodeBase64Url(dirId))!.committed,
     page: async (committed: CommittedDirectory) => committedById.get(committed.directoryIdText)!.page,
-  }) as unknown as CatalogClient
+    scanDirectoryUnordered: async (dirId, onPage) => {
+      onPage(committedById.get(encodeBase64Url(dirId))!.page)
+    },
+  })
 
   const payloads = new Map<string, Uint8Array<ArrayBuffer>>([
     [fileAEntry.idText, payloadA],

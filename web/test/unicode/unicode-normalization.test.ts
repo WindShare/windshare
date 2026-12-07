@@ -106,4 +106,13 @@ describe('pinned Unicode normalization tables', () => {
     expect(normalizeNFC15(postUnicode15Composite)).toBe(postUnicode15Composite)
     expect(normalizeNFC15(postUnicode15Sequence)).not.toBe(postUnicode15Composite)
   })
+
+  it('keeps pure 7-bit ASCII strings unchanged while still composing ASCII followed by combining marks', () => {
+    let ascii = ''
+    for (let code = 0; code < 0x80; code += 1) {
+      ascii += String.fromCharCode(code)
+    }
+    expect(normalizeNFC15(ascii)).toBe(ascii)
+    expect(normalizeNFC15('Cafe\u0301.txt')).toBe('Caf\u00e9.txt')
+  })
 })

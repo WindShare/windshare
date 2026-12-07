@@ -1,7 +1,15 @@
 import { createEd25519Verifier } from '../../src/crypto/ed25519'
 import { ed25519 } from '@noble/curves/ed25519.js'
 
-import { PATH_POLICY, type ShareDescriptor } from '../../src/catalog/records'
+import { CatalogBrowseCoordinator } from '../../src/catalog/browse-session'
+import type { CatalogClient, CatalogRequestOptions } from '../../src/catalog/client'
+import {
+  CatalogPageFetcher,
+  identityText,
+  requireNonNegativePageIndex,
+  type CatalogPageFetcherOptions,
+} from '../../src/catalog/page-fetcher'
+import { PATH_POLICY, type CatalogPage, type ShareDescriptor } from '../../src/catalog/records'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { defaultCryptoRuntime } from '../../src/crypto/webcrypto'
 import { encode, rfc8949EncodeOptions } from 'cborg'
@@ -24,6 +32,7 @@ export interface SignedCatalogPageInput {
   readonly pageCount: number
   readonly previousCommitment: Uint8Array<ArrayBuffer>
   readonly entries: readonly SignedCatalogEntryInput[]
+  readonly omittedCount?: bigint
 }
 
 export interface SealedCatalogPage {
@@ -78,7 +87,7 @@ export function createSignedCatalogFixture(): SignedCatalogFixture {
         [5, BigInt(input.pageCount)],
         [6, input.previousCommitment],
         [7, input.entries.map(catalogEntryRecord)],
-        [8, 0n],
+        [8, input.omittedCount ?? 0n],
       ]), rfc8949EncodeOptions)
       const object = Uint8Array.from(plaintext)
       const commitment = new Uint8Array(await subtle.digest('SHA-256', object))
@@ -94,6 +103,70 @@ export function createSignedCatalogFixture(): SignedCatalogFixture {
 
 export function signedCatalogIdentity(first: number): Uint8Array<ArrayBuffer> {
   return fixedIdentity(first)
+}
+
+export function peekCachedPageViaSession(
+  client: CatalogClient,
+  directoryId: Uint8Array,
+  pageIndex: number,
+): CatalogPage | undefined {
+  const session = client.createBrowseSession()
+  try {
+    return session.peekCachedPage(directoryId, pageIndex)
+  } finally {
+    session.cancel()
+  }
+}
+
+export function cachedPageIndicesViaSession(
+  client: CatalogClient,
+  directoryId: Uint8Array,
+  pageCount: number,
+): number[] {
+  const session = client.createBrowseSession()
+  try {
+    const indices: number[] = []
+    for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
+      if (session.peekCachedPage(directoryId, pageIndex) !== undefined) {
+        indices.push(pageIndex)
+      }
+    }
+    return indices
+  } finally {
+    session.cancel()
+  }
+}
+
+export function createBrowseCoordinatorHarness(options: CatalogPageFetcherOptions) {
+  const fetcher = new CatalogPageFetcher(options)
+  const coordinator = new CatalogBrowseCoordinator(fetcher)
+  return {
+    browsePage(
+      directoryId: Uint8Array,
+      pageIndex: number,
+      requestOptions: CatalogRequestOptions = {},
+    ): Promise<CatalogPage> {
+      const directoryIdText = identityText(directoryId, 'directory ID')
+      requireNonNegativePageIndex(pageIndex)
+      return coordinator.browsePage(directoryId.slice(), directoryIdText, pageIndex, requestOptions)
+    },
+    peekCachedPage(directoryId: Uint8Array, pageIndex: number): CatalogPage | undefined {
+      return fetcher.state.peekPage(identityText(directoryId, 'directory ID'), pageIndex)
+    },
+    cachedPageIndices(directoryId: Uint8Array, pageCount: number): number[] {
+      const indices: number[] = []
+      const directoryIdText = identityText(directoryId, 'directory ID')
+      for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
+        if (fetcher.state.peekPage(directoryIdText, pageIndex) !== undefined) {
+          indices.push(pageIndex)
+        }
+      }
+      return indices
+    },
+    close(): void {
+      fetcher.close(new DOMException('Catalog test harness closed', 'AbortError'))
+    },
+  }
 }
 
 function catalogEntryRecord(entry: SignedCatalogEntryInput): readonly unknown[] {

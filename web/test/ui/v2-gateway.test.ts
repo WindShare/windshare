@@ -43,15 +43,19 @@ vi.mock('../../src/catalog/records', async (importOriginal) => {
   }
 })
 
-vi.mock('../../src/catalog/client', () => ({
-  CatalogClient: class {
-    constructor(options: Record<string, unknown>) {
-      captured.catalogOptions.push(options)
-    }
+vi.mock('../../src/catalog/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/catalog/client')>()
+  return {
+    ...actual,
+    CatalogClient: class {
+      constructor(options: Record<string, unknown>) {
+        captured.catalogOptions.push(options)
+      }
 
-    close(): void {}
-  },
-}))
+      close(): void {}
+    },
+  }
+})
 
 vi.mock('../../src/transport/relay/receiver', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/transport/relay/receiver')>()
@@ -259,7 +263,7 @@ describe('v2 browser gateway connectivity injection', () => {
       'https://receiver.test/s/share',
     )
     expect(createCatalogStore).toHaveBeenCalledOnce()
-    const seeded = await customStore.loadDirectory(syntheticRootId)
+    const seeded = customStore.loadDirectory(syntheticRootId)
     expect(seeded?.entryCount).toBe(2)
     await joined.close()
 
@@ -449,6 +453,19 @@ function projectionCatalogFixture() {
       const generation = generations.get(committed.directoryIdText)
       if (generation === undefined) throw new Error('unexpected committed projection generation')
       return generation.page
+    },
+    browsePage: async (directoryId: Uint8Array<ArrayBuffer>) => {
+      const generation = generations.get(encodeBase64Url(directoryId))
+      if (generation === undefined) throw new Error('unexpected projection directory')
+      return generation.page
+    },
+    scanDirectoryUnordered: async (
+      directoryId: Uint8Array<ArrayBuffer>,
+      onPage: (page: CatalogPage) => 'continue' | 'stop',
+    ) => {
+      const generation = generations.get(encodeBase64Url(directoryId))
+      if (generation === undefined) throw new Error('unexpected projection directory')
+      onPage(generation.page)
     },
   })
   return Object.freeze({

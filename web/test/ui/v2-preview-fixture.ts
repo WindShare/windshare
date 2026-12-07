@@ -11,7 +11,18 @@ import { SelectionPolicy } from '../../src/catalog/selection'
 import { type ConnectivityActivation, ConnectivityRouteAuthority } from '../../src/connectivity/receiver-policy'
 import type { FilePreview } from '../../src/preview/preview'
 import { EMPTY_PREVIEW, type ReceiverSnapshot } from '../../src/ui/model'
-import type { BrowseDirectory } from '../../src/application/browser-share/gateway'
+import type {
+  BrowseDirectory,
+  BrowseSession,
+} from '../../src/application/browser-share/gateway'
+
+export function fakeBrowseSession(this: Pick<BrowseSession, 'page'>): BrowseSession {
+  return {
+    page: (directory, pageIndex, options) => this.page(directory, pageIndex, options),
+    peekCachedPage: () => undefined,
+    cancel: () => undefined,
+  }
+}
 
 export const entry: Extract<CatalogEntry, { kind: 'file' }> = Object.freeze({
   kind: 'file',
@@ -75,9 +86,16 @@ export class FakeJoined {
       directory,
       pageIndex: 0,
       pageCount: 1,
-      entryCount: 1,
       omittedCount: 0n,
       entries: [this.entry],
+    }
+  }
+
+  createBrowseSession() {
+    return {
+      page: (directory: BrowseDirectory) => this.page(directory),
+      peekCachedPage: () => undefined,
+      cancel: () => undefined,
     }
   }
 

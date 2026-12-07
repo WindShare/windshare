@@ -17,4 +17,13 @@ describe('pinned Unicode case folding', () => {
   it('normalizes the folded collision identity with the pinned NFC table', () => {
     expect(foldPortableName15('Ångström')).toBe(foldPortableName15('A\u030angstro\u0308m'))
   })
+
+  it('preserves exact Unicode 15 case-folding semantics across all 7-bit ASCII scalars', () => {
+    let ascii = ''
+    for (let code = 0; code < 0x80; code += 1) {
+      ascii += String.fromCharCode(code)
+    }
+    expect(fullCaseFold15(ascii)).toBe(ascii.toLowerCase())
+    expect(foldPortableName15('README-2026_V2.TXT')).toBe('readme-2026_v2.txt')
+  })
 })

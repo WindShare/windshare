@@ -70,6 +70,189 @@ func TestPageCursorStreamsOneGenerationToItsTerminalPage(t *testing.T) {
 	}
 }
 
+func TestPageCursorRejectsOmittedCountChangeAcrossPages(t *testing.T) {
+	instance := shareInstance(t, 70)
+	directory := directoryID(t, 71)
+	want := twoPageSnapshot(t, instance, directory, 72, "first", "second")
+	pages := want.Pages()
+	mismatchedSecond, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+		ShareInstance: instance, DirectoryID: directory, Generation: want.Generation(),
+		PageIndex: 1, PageCount: 2, Previous: pages[0].Commitment(), Entries: pages[1].Entries(), OmittedCount: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec := newMemoryObjectCodec()
+	firstObj, err := codec.LoadPagePayload(context.Background(), pages[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondObj, err := codec.LoadPagePayload(context.Background(), mismatchedSecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewClient(ClientConfig{
+		ShareInstance: instance,
+		Transport: PageTransportFunc(func(_ context.Context, request ListRequest) ([]byte, error) {
+			if request.PageIndex() == 0 {
+				return append([]byte(nil), firstObj...), nil
+			}
+			return append([]byte(nil), secondObj...), nil
+		}),
+		Verifier: codec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+
+	cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, present, err := cursor.Next(context.Background()); err != nil || !present {
+		t.Fatalf("first page = present %v, err %v", present, err)
+	}
+	if _, _, err := cursor.Next(context.Background()); !errors.Is(err, ErrPageConflict) {
+		t.Fatalf("mismatched omitted count = %v, want ErrPageConflict", err)
+	}
+}
+
+func TestPageCursorEnforcesOmittedLimitAndCrossPageOrderOnDemand(t *testing.T) {
+	instance := shareInstance(t, 76)
+	directory := directoryID(t, 77)
+	generation := generationID(t, 78)
+
+	t.Run("wire page with omittedCount exceeding directory limit is rejected on page 0", func(t *testing.T) {
+		hostile := mustCBOR(t, catalogWireEnc, map[uint64]any{
+			0: catalog.PagePayloadSchema, 1: instance.Bytes(), 2: directory.Bytes(), 3: generation.Bytes(),
+			4: uint64(0), 5: uint64(1), 6: make([]byte, catalog.PageCommitmentBytes),
+			7: [][]any{}, 8: uint64(catalog.MaxDirectoryEntries) + 1,
+		})
+		client, err := NewClient(ClientConfig{
+			ShareInstance: instance,
+			Transport: PageTransportFunc(func(context.Context, ListRequest) ([]byte, error) {
+				return append([]byte(nil), hostile...), nil
+			}),
+			Verifier: CatalogPayloadDecoder{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Close)
+
+		cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := cursor.Next(context.Background()); !errors.Is(err, ErrWireObject) {
+			t.Fatalf("hostile omitted count error = %v, want ErrWireObject", err)
+		}
+	})
+
+	t.Run("cumulative entries plus omittedCount exceeding directory limit is rejected", func(t *testing.T) {
+		entryA, err := catalog.NewFileEntry(fileID(t, 79), "alpha", 1, catalog.ModifiedTime{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entryB, err := catalog.NewFileEntry(fileID(t, 80), "beta", 1, catalog.ModifiedTime{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		page0, payload0, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+			ShareInstance: instance, DirectoryID: directory, Generation: generation,
+			PageIndex: 0, PageCount: 2, Entries: []catalog.Entry{entryA},
+			OmittedCount: catalog.MaxDirectoryEntries - 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, payload1, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+			ShareInstance: instance, DirectoryID: directory, Generation: generation,
+			PageIndex: 1, PageCount: 2, Previous: page0.Commitment(), Entries: []catalog.Entry{entryB},
+			OmittedCount: catalog.MaxDirectoryEntries - 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := NewClient(ClientConfig{
+			ShareInstance: instance,
+			Transport: PageTransportFunc(func(_ context.Context, request ListRequest) ([]byte, error) {
+				if request.PageIndex() == 0 {
+					return payload0.Bytes(), nil
+				}
+				return payload1.Bytes(), nil
+			}),
+			Verifier: CatalogPayloadDecoder{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Close)
+
+		cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, present, err := cursor.Next(context.Background()); err != nil || !present {
+			t.Fatalf("page 0 = present %v, err %v", present, err)
+		}
+		if _, _, err := cursor.Next(context.Background()); !errors.Is(err, catalog.ErrPageLimit) {
+			t.Fatalf("cumulative entries+omitted overflow = %v, want catalog.ErrPageLimit", err)
+		}
+	})
+
+	t.Run("cross-page out-of-order entries are rejected", func(t *testing.T) {
+		entryZ, err := catalog.NewFileEntry(fileID(t, 81), "zeta", 1, catalog.ModifiedTime{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entryA, err := catalog.NewFileEntry(fileID(t, 82), "alpha", 1, catalog.ModifiedTime{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		page0, payload0, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+			ShareInstance: instance, DirectoryID: directory, Generation: generation,
+			PageIndex: 0, PageCount: 2, Entries: []catalog.Entry{entryZ},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, payload1, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+			ShareInstance: instance, DirectoryID: directory, Generation: generation,
+			PageIndex: 1, PageCount: 2, Previous: page0.Commitment(), Entries: []catalog.Entry{entryA},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := NewClient(ClientConfig{
+			ShareInstance: instance,
+			Transport: PageTransportFunc(func(_ context.Context, request ListRequest) ([]byte, error) {
+				if request.PageIndex() == 0 {
+					return payload0.Bytes(), nil
+				}
+				return payload1.Bytes(), nil
+			}),
+			Verifier: CatalogPayloadDecoder{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Close)
+
+		cursor, err := client.OpenDirectoryPages(context.Background(), directory, catalog.PageReadOnDemand)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, present, err := cursor.Next(context.Background()); err != nil || !present {
+			t.Fatalf("page 0 = present %v, err %v", present, err)
+		}
+		if _, _, err := cursor.Next(context.Background()); !errors.Is(err, ErrPageConflict) || !errors.Is(err, catalog.ErrPageSequence) {
+			t.Fatalf("cross-page order error = %v, want ErrPageConflict + catalog.ErrPageSequence", err)
+		}
+	})
+}
+
 func TestPageCursorRejectsInvalidAdmissionAndState(t *testing.T) {
 	instance := shareInstance(t, 73)
 	directory := directoryID(t, 74)
