@@ -90,24 +90,25 @@ type ReceivePageError struct {
 }
 
 type ReceiveSessionView struct {
-	SessionID        string              `json:"session_id"`
-	State            ReceiveSessionState `json:"state"`
-	ShareID          string              `json:"share_id,omitempty"`
-	Connectivity     string              `json:"connectivity,omitempty"`
-	ShareInstance    string              `json:"share_instance,omitempty"`
-	SyntheticRoot    string              `json:"synthetic_root,omitempty"`
-	ContentPath      string              `json:"content_path,omitempty"`
-	Breadcrumbs      []ReceiveBreadcrumb `json:"breadcrumbs,omitempty"`
-	CurrentDirectory string              `json:"current_directory,omitempty"`
-	PageIndex        uint32              `json:"page_index"`
-	PageCount        uint32              `json:"page_count"`
-	RootLoaded       bool                `json:"root_loaded,omitempty"`
-	BrowseLoading    *BrowseLoadingView  `json:"browse_loading,omitempty"`
-	OmittedCount     uint64              `json:"omitted_count,omitempty"`
-	Entries          []ReceiveEntryView  `json:"entries,omitempty"`
-	SingleFile       *ReceiveEntryView   `json:"single_file,omitempty"`
-	PageError        *ReceivePageError   `json:"page_error,omitempty"`
-	Error            *Failure            `json:"error,omitempty"`
+	SessionID               string              `json:"session_id"`
+	State                   ReceiveSessionState `json:"state"`
+	ShareID                 string              `json:"share_id,omitempty"`
+	Connectivity            string              `json:"connectivity,omitempty"`
+	ShareInstance           string              `json:"share_instance,omitempty"`
+	SyntheticRoot           string              `json:"synthetic_root,omitempty"`
+	ContentPath             string              `json:"content_path,omitempty"`
+	Breadcrumbs             []ReceiveBreadcrumb `json:"breadcrumbs,omitempty"`
+	CurrentDirectory        string              `json:"current_directory,omitempty"`
+	PageIndex               uint32              `json:"page_index"`
+	PageCount               uint32              `json:"page_count"`
+	RootLoaded              bool                `json:"root_loaded,omitempty"`
+	BrowseLoading           *BrowseLoadingView  `json:"browse_loading,omitempty"`
+	OmittedCount            uint64              `json:"omitted_count,omitempty"`
+	Entries                 []ReceiveEntryView  `json:"entries,omitempty"`
+	SingleFile              *ReceiveEntryView   `json:"single_file,omitempty"`
+	SingleFileSourceChanged bool                `json:"single_file_source_changed,omitempty"`
+	PageError               *ReceivePageError   `json:"page_error,omitempty"`
+	Error                   *Failure            `json:"error,omitempty"`
 }
 
 func (v *ReceiveSessionView) busy() bool {
@@ -147,8 +148,11 @@ type ReceiveItemFailureView struct {
 
 // ReceiveContinuation models whether this specific transfer can continue or
 // restart using its share link. ShareStopped is share-wide, ReopenNeeded is
-// process-session attachment, and SourceChanged is scoped strictly to this
-// transfer's remaining items (sibling items on the same link remain usable).
+// process-session attachment, and SourceChanged disables transfer-row recovery
+// when every remaining unfinished item changed on the sender (whole-share
+// single-file exhaustion is additionally projected via
+// ReceiveSessionView.SingleFileSourceChanged while multi-file sibling items
+// remain usable on the same link).
 type ReceiveContinuation string
 
 const (

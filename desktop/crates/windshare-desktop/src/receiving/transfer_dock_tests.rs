@@ -26,6 +26,7 @@ fn session(share_instance: &str) -> ReceiveSession {
         omitted_count: 0,
         entries: Vec::new(),
         single_file: None,
+        single_file_source_changed: false,
         page_error: None,
         error: None,
     }
@@ -349,4 +350,18 @@ fn dock_keeps_real_faults_ahead_of_quiet_share_stopped_and_omits_zero_bytes() {
             Language::English.text(Text::ShareEnded)
         )
     );
+}
+
+#[test]
+fn matching_resumable_transfers_returns_empty_when_single_file_session_drifted() {
+    let mut drifted_session = session("inst-a");
+    drifted_session.single_file_source_changed = true;
+    let mut resumable = transfer("ret-1", "inst-a", ReceiveTransferState::Paused, true);
+    resumable.can_resume = true;
+    let model = Model {
+        receives: vec![resumable],
+        ..Model::default()
+    };
+    let matched = matching_resumable_transfers(&model, &drifted_session, None, |_| false);
+    assert_eq!(matched.len(), 0);
 }

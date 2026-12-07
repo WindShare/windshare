@@ -29,8 +29,9 @@ pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransf
     if transfer.continuation == ReceiveContinuation::SourceChanged
         && transfer.state != ReceiveTransferState::Cancelled
     {
-        // Preserve direct access to already-published files in a partially completed
-        // directory while still flagging the entry as needing a new link.
+        // Project visible transfer-history status on Explorer rows: keep one-click
+        // Open folder for partially published directories and flag 0-published entries
+        // without locking the Explorer multi-select tree or sibling downloads.
         let reveal_target = transfer
             .can_reveal_output()
             .then(|| transfer.reveal_target())
@@ -235,20 +236,4 @@ pub fn reconcile_inline_single_file_op(
     } else {
         current_op.map(str::to_owned)
     }
-}
-
-/// Reports whether the active single-file share has an in-session transfer settled as
-/// `SourceChanged`, proving the sole shared file is no longer readable on this link.
-pub fn has_single_file_source_changed_transfer(
-    inline_op: Option<&str>,
-    model: &Model,
-    session: &ReceiveSession,
-) -> bool {
-    if session.single_file.is_none() {
-        return false;
-    }
-    find_inline_single_file_transfer(inline_op, model, session).is_some_and(|transfer| {
-        transfer.continuation == ReceiveContinuation::SourceChanged
-            && transfer.state != ReceiveTransferState::Cancelled
-    })
 }

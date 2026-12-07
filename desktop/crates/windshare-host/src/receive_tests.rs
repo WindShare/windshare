@@ -22,6 +22,7 @@ fn connected_session(session_id: &str, share_instance: &str) -> ReceiveSession {
         omitted_count: 0,
         entries: Vec::new(),
         single_file: None,
+        single_file_source_changed: false,
         page_error: None,
         error: None,
     }

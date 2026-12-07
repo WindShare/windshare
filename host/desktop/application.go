@@ -114,48 +114,50 @@ type operation struct {
 // Application owns intents independently of connections, navigation and startup.
 // Only committed state is observed; slow admission and setup never hold mu.
 type Application struct {
-	mu                    sync.Mutex
-	sessionID             string
-	snapshotValue         Snapshot
-	operations            map[string]*operation
-	deps                  dependencies
-	closing               bool
-	work                  sync.WaitGroup
-	readers               sync.WaitGroup
-	subscribers           map[*subscription]struct{}
-	preferences           relayconfig.Preferences
-	communityNotice       uint64
-	setup                 SetupView
-	setupRequests         map[string]setupCommand
-	interruptSetup        context.CancelFunc
-	lifetime              context.Context
-	cancelLifetime        context.CancelFunc
-	redemption            redemptionReceipt
-	accountView           *AccountView
-	accountReloads        chan string
-	accountRequests       map[string][32]byte
-	receiveStage          *receiveSessionRecord
-	receiveSessions       map[string]*receiveSessionRecord
-	receiveSessionSeq     uint64
-	receives              map[string]*receiveTransferRecord
-	stoppedShareInstances map[catalog.ShareInstance]struct{}
-	retainedRoot          string
-	retainedScanSeq       uint64
-	retainedOps           []*retainedReceiveRecord
+	mu                       sync.Mutex
+	sessionID                string
+	snapshotValue            Snapshot
+	operations               map[string]*operation
+	deps                     dependencies
+	closing                  bool
+	work                     sync.WaitGroup
+	readers                  sync.WaitGroup
+	subscribers              map[*subscription]struct{}
+	preferences              relayconfig.Preferences
+	communityNotice          uint64
+	setup                    SetupView
+	setupRequests            map[string]setupCommand
+	interruptSetup           context.CancelFunc
+	lifetime                 context.Context
+	cancelLifetime           context.CancelFunc
+	redemption               redemptionReceipt
+	accountView              *AccountView
+	accountReloads           chan string
+	accountRequests          map[string][32]byte
+	receiveStage             *receiveSessionRecord
+	receiveSessions          map[string]*receiveSessionRecord
+	receiveSessionSeq        uint64
+	receives                 map[string]*receiveTransferRecord
+	stoppedShareInstances    map[catalog.ShareInstance]struct{}
+	sourceChangedSingleFiles map[catalog.ShareInstance]struct{}
+	retainedRoot             string
+	retainedScanSeq          uint64
+	retainedOps              []*retainedReceiveRecord
 }
 
 func newApplication(sessionID string, deps dependencies) *Application {
 	a := &Application{
-		accountRequests:       make(map[string][32]byte),
-		sessionID:             sessionID,
-		operations:            make(map[string]*operation),
-		deps:                  deps,
-		subscribers:           make(map[*subscription]struct{}),
-		setup:                 SetupView{State: "idle"},
-		setupRequests:         make(map[string]setupCommand),
-		receiveSessions:       make(map[string]*receiveSessionRecord),
-		receives:              make(map[string]*receiveTransferRecord),
-		stoppedShareInstances: make(map[catalog.ShareInstance]struct{}),
+		accountRequests:          make(map[string][32]byte),
+		sessionID:                sessionID,
+		operations:               make(map[string]*operation),
+		deps:                     deps,
+		subscribers:              make(map[*subscription]struct{}),
+		setup:                    SetupView{State: "idle"},
+		setupRequests:            make(map[string]setupCommand),
+		receiveSessions:          make(map[string]*receiveSessionRecord),
+		receives:                 make(map[string]*receiveTransferRecord),
+		stoppedShareInstances:    make(map[catalog.ShareInstance]struct{}),
+		sourceChangedSingleFiles: make(map[catalog.ShareInstance]struct{}),
 	}
 	a.preferences = (relayconfig.Config{}).Preferences(deps.defaultFrontend)
 	a.lifetime, a.cancelLifetime = context.WithCancel(context.Background())

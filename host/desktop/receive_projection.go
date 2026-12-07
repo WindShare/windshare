@@ -166,6 +166,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 	}
 
 	shareStopped := a.isShareInstanceStoppedLocked(ret.shareInstance)
+	singleFileSourceChanged := !shareStopped && a.isSingleFileSourceChangedInstanceLocked(ret.shareInstance)
 	view.Continuation = ReceiveContinuationReady
 	switch {
 	case ret.running:
@@ -176,6 +177,8 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		view.Attention = retainedAttentionCode(ret.state, ret.attention)
 		if shareStopped {
 			view.Continuation = ReceiveContinuationShareStopped
+		} else if singleFileSourceChanged {
+			view.Continuation = ReceiveContinuationSourceChanged
 		}
 		view.CanDiscard = !ret.discarding
 		view.RestartReusableBytes = 0
@@ -185,6 +188,11 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		if shareStopped {
 			view.State = stoppedPausedTransferState(ret.publishedFiles, ret.err != nil)
 			view.Continuation = ReceiveContinuationShareStopped
+			break
+		}
+		if singleFileSourceChanged {
+			view.State = stoppedPausedTransferState(ret.publishedFiles, ret.err != nil)
+			view.Continuation = ReceiveContinuationSourceChanged
 			break
 		}
 		if ret.selection != nil && ret.selection.HasSelection() && !ret.shareInstance.IsZero() {
@@ -308,18 +316,19 @@ func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
 		return nil
 	}
 	view := &ReceiveSessionView{
-		SessionID:    rec.id,
-		State:        rec.state,
-		Connectivity: rec.connectivity.String(),
-		PageIndex:    rec.pageIndex,
-		PageCount:    rec.pageCount,
-		RootLoaded:   rec.rootLoaded,
-		OmittedCount: rec.omittedCount,
-		PageError:    clonePageError(rec.pageError),
-		Error:        cloneFailure(rec.err),
-		Breadcrumbs:  append([]ReceiveBreadcrumb(nil), rec.breadcrumbs...),
-		Entries:      cloneReceiveEntries(rec.entries),
-		SingleFile:   cloneReceiveEntry(rec.singleFile),
+		SessionID:               rec.id,
+		State:                   rec.state,
+		Connectivity:            rec.connectivity.String(),
+		PageIndex:               rec.pageIndex,
+		PageCount:               rec.pageCount,
+		RootLoaded:              rec.rootLoaded,
+		OmittedCount:            rec.omittedCount,
+		PageError:               clonePageError(rec.pageError),
+		Error:                   cloneFailure(rec.err),
+		Breadcrumbs:             append([]ReceiveBreadcrumb(nil), rec.breadcrumbs...),
+		Entries:                 cloneReceiveEntries(rec.entries),
+		SingleFile:              cloneReceiveEntry(rec.singleFile),
+		SingleFileSourceChanged: a.isSessionSingleFileSourceChangedLocked(rec),
 	}
 	if rec.activeBrowse != nil {
 		loading := &BrowseLoadingView{

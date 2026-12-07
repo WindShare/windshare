@@ -93,6 +93,9 @@ func (a *Application) logReceiveSessionState(view *ReceiveSessionView) {
 	if view.ContentPath != "" {
 		fields["content_path"] = view.ContentPath
 	}
+	if view.SingleFileSourceChanged {
+		fields["single_file_source_changed"] = true
+	}
 	if view.Error != nil {
 		fields["error_code"] = view.Error.Code
 		if view.Error.EngineCode != "" {

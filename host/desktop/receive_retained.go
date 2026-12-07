@@ -413,6 +413,9 @@ func (a *Application) promoteRetainedTransferLocked(
 			err:  errors.New("share has ended"),
 		}
 	}
+	if a.isSingleFileSourceChangedInstanceLocked(ret.shareInstance) {
+		return receiveNeedsNewLinkError()
+	}
 	if ret.state != recovery.OperationIncomplete && ret.state != recovery.OperationResumable {
 		return errors.New("retained receive transfer cannot be resumed")
 	}
@@ -443,6 +446,7 @@ func (a *Application) promoteRetainedTransferLocked(
 	}
 	tr := newReceiveTransferFromRetained(ret)
 	tr.sessionID = sessionID
+	tr.singleFileShare = sessionRec.singleFile != nil
 	tr.capability = sessionRec.capability
 	tr.connectivity = connectivity
 	if tr.displayName == "" {

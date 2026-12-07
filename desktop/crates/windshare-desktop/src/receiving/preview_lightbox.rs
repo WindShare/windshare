@@ -292,7 +292,7 @@ impl Desktop {
                         session,
                         preview,
                         badge,
-                        preview.inline && self.receive_ui.is_single_file_source_changed(),
+                        preview.inline && session.is_some_and(|s| s.single_file_source_changed),
                         locale,
                         cx,
                     )),

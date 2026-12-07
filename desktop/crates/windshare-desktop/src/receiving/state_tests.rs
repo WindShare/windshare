@@ -288,6 +288,7 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
         omitted_count: 0,
         entries: Vec::new(),
         single_file: None,
+        single_file_source_changed: false,
         page_error: None,
         error: None,
     };

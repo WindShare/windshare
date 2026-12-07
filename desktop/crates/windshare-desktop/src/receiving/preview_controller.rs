@@ -588,29 +588,9 @@ impl Desktop {
                     source_changed,
                     ?reason,
                 );
-                let mut latched_session = None;
                 if let Some(active) = self.receive_ui.active_preview.as_mut() {
-                    let is_inline = active.inline;
-                    let receive_session = active.session_id.clone();
                     active.content = PreviewContent::Failed { reason };
                     active.task = None;
-                    if is_inline && source_changed {
-                        latched_session = Some(receive_session);
-                    }
-                }
-                if let Some(receive_session) = latched_session
-                    && self.receive_ui.mark_single_file_source_changed()
-                {
-                    tracing::info!(
-                        event = "desktop.single_file_source_changed_latched",
-                        session = std::process::id(),
-                        receive_session = %receive_session,
-                        source = if automatic {
-                            "auto_preview"
-                        } else {
-                            "manual_preview"
-                        },
-                    );
                 }
             }
         }

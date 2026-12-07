@@ -435,3 +435,160 @@ func (b *blockingPreviewSession) StreamFilePreview(ctx context.Context, _ engine
 	close(b.canceled)
 	return ctx.Err()
 }
+
+type failingPreviewSession struct {
+	*fakeReceiveSession
+	calls atomic.Int32
+	err   error
+}
+
+func (f *failingPreviewSession) StreamFilePreview(_ context.Context, _ engine.FilePreviewRequest, _ func(engine.FilePreviewMeta) (io.Writer, error)) error {
+	f.calls.Add(1)
+	return f.err
+}
+
+func TestHostDesktopSingleFilePreviewRevisionChangedLocksSessionAndKeepsMultiFileOpen(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	var singleRoot, multiRoot catalog.DirectoryID
+	var singleFileID, multiFileA, multiFileB catalog.FileID
+	singleRoot[0], singleFileID[0] = 0x81, 0x82
+	multiRoot[0], multiFileA[0], multiFileB[0] = 0x83, 0x84, 0x85
+	singleEntry, _ := catalog.NewFileEntry(singleFileID, "photo.png", 1024, catalog.ModifiedTime{})
+	multiEntryA, _ := catalog.NewFileEntry(multiFileA, "a.png", 1024, catalog.ModifiedTime{})
+	multiEntryB, _ := catalog.NewFileEntry(multiFileB, "b.png", 1024, catalog.ModifiedTime{})
+
+	singleFake := &failingPreviewSession{
+		fakeReceiveSession: newFakeReceiveSession(map[catalog.DirectoryID]engine.ReceiveDirectoryPage{
+			singleRoot: {DirectoryID: singleRoot, Entries: []catalog.Entry{singleEntry}},
+		}),
+		err: engine.ErrPreviewRevisionChanged,
+	}
+	multiFake := &failingPreviewSession{
+		fakeReceiveSession: newFakeReceiveSession(map[catalog.DirectoryID]engine.ReceiveDirectoryPage{
+			multiRoot: {DirectoryID: multiRoot, Entries: []catalog.Entry{multiEntryA, multiEntryB}},
+		}),
+		err: engine.ErrPreviewRevisionChanged,
+	}
+
+	openStep := 0
+	var multiStartCalls atomic.Int32
+	app := newApplication("preview-drift-session", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close: func(context.Context) error {
+			singleFake.Close()
+			multiFake.Close()
+			return nil
+		},
+		openReceiveSession: func(_ context.Context, _ engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
+			openStep++
+			if openStep == 1 {
+				singleFake.markConnected(singleRoot)
+				return singleFake, nil
+			}
+			multiFake.markConnected(multiRoot)
+			return multiFake, nil
+		},
+		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			multiStartCalls.Add(1)
+			task := newFakeReceiveTask(engine.TaskID("rx-multi"), filepath.Join(t.TempDir(), "b.png"))
+			task.finish(engine.TaskResult[engine.ReceiveResult]{Outcome: engine.OutcomeSuccess})
+			return task, nil
+		},
+		log: func(string, any) {},
+	})
+	srv, err := listen(app, "preview-drift-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		srv.close()
+		_ = app.close()
+	}()
+
+	getPreview := func(sid string, fid catalog.FileID, expectedSize uint64) (int, Failure) {
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf(
+			"http://%s/receive/preview?session_id=%s&file_id=%s&expected_size=%d&mode=auto",
+			srv.address, sid, encodeIdentity(fid[:]), expectedSize,
+		), nil)
+		req.Header.Set("Authorization", "Bearer preview-drift-secret")
+		resp, reqErr := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if reqErr != nil {
+			t.Fatalf("preview request: %v", reqErr)
+		}
+		var payload Failure
+		_ = json.NewDecoder(resp.Body).Decode(&payload)
+		_ = resp.Body.Close()
+		return resp.StatusCode, payload
+	}
+
+	// 1. Single-file preview RevisionChanged latches host SingleFileSourceChanged,
+	// short-circuits repeat previews, and rejects receive_download.
+	if res := app.execute(Request{ID: "1", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
+		t.Fatalf("open single-file: %+v", res.Error)
+	}
+	singleSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.SingleFile != nil
+	})
+	singleSID := singleSnap.ReceiveSession.SessionID
+
+	// Mismatched expected_size query param must NOT poison the session.
+	status, payload := getPreview(singleSID, singleFileID, 9999)
+	if status != http.StatusConflict || payload.Code != "preview_revision_changed" {
+		t.Fatalf("mismatched size status=%d payload=%+v", status, payload)
+	}
+	if app.snapshot().ReceiveSession.SingleFileSourceChanged {
+		t.Fatal("mismatched expected_size query should not latch SingleFileSourceChanged")
+	}
+
+	// Confirmed revision drift with catalog expected_size latches host authority.
+	status, payload = getPreview(singleSID, singleFileID, 1024)
+	if status != http.StatusConflict || payload.Code != "preview_revision_changed" {
+		t.Fatalf("confirmed drift status=%d payload=%+v", status, payload)
+	}
+	if !app.snapshot().ReceiveSession.SingleFileSourceChanged {
+		t.Fatal("expected SingleFileSourceChanged=true after single-file preview drift")
+	}
+	callsAfterLatch := singleFake.calls.Load()
+
+	// Repeat preview short-circuits in host without hitting the sender stream again.
+	status, payload = getPreview(singleSID, singleFileID, 1024)
+	if status != http.StatusConflict || payload.Code != "preview_revision_changed" {
+		t.Fatalf("short-circuited preview status=%d payload=%+v", status, payload)
+	}
+	if singleFake.calls.Load() != callsAfterLatch {
+		t.Fatalf("expected repeat preview to short-circuit in host, calls=%d want=%d", singleFake.calls.Load(), callsAfterLatch)
+	}
+	if res := app.execute(Request{
+		ID: "2", Command: "receive_download", OperationID: "dl-single-blocked",
+		Receive: &ReceiveInput{SessionID: singleSID, Destination: t.TempDir(), SelectionMode: "paths", Paths: []string{"photo.png"}},
+	}); res.Error == nil || res.Error.Code != "receive_needs_new_link" {
+		t.Fatalf("single-file download after preview drift = %+v, want receive_needs_new_link", res.Error)
+	}
+
+	// 2. Multi-file preview RevisionChanged does NOT lock the session or block sibling downloads.
+	if res := app.execute(Request{ID: "3", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
+		t.Fatalf("open multi-file: %+v", res.Error)
+	}
+	multiSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.SessionID != singleSID && len(s.ReceiveSession.Entries) == 2
+	})
+	multiSID := multiSnap.ReceiveSession.SessionID
+
+	status, payload = getPreview(multiSID, multiFileA, 1024)
+	if status != http.StatusConflict || payload.Code != "preview_revision_changed" {
+		t.Fatalf("multi-file preview drift status=%d payload=%+v", status, payload)
+	}
+	if app.snapshot().ReceiveSession.SingleFileSourceChanged {
+		t.Fatal("multi-file preview drift must not set SingleFileSourceChanged")
+	}
+	if res := app.execute(Request{
+		ID: "4", Command: "receive_download", OperationID: "dl-multi-sibling",
+		Receive: &ReceiveInput{SessionID: multiSID, Destination: t.TempDir(), SelectionMode: "paths", Paths: []string{"b.png"}},
+	}); res.Error != nil {
+		t.Fatalf("multi-file sibling download should remain allowed, got %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return multiStartCalls.Load() == 1
+	})
+}

@@ -56,28 +56,29 @@ func (a *engineReceiveSessionAdapter) StreamFilePreview(ctx context.Context, req
 func (a *engineReceiveSessionAdapter) Close() { a.session.Close() }
 
 type receiveSessionRecord struct {
-	id                string
-	state             ReceiveSessionState
-	pendingURL        string
-	capability        link.Link
-	hasCapability     bool
-	connectivity      engine.ConnectivityPolicy
-	shareInstance     catalog.ShareInstance
-	syntheticRoot     catalog.DirectoryID
-	contentPath       engine.ContentPath
-	breadcrumbs       []ReceiveBreadcrumb
-	currentDirectory  catalog.DirectoryID
-	pageIndex         uint32
-	pageCount         uint32
-	rootBrowseStarted bool
-	rootLoaded        bool
-	activeBrowse      *browseLoadState
-	failedBrowse      *browseTarget
-	omittedCount      uint64
-	entries           []ReceiveEntryView
-	singleFile        *ReceiveEntryView
-	pageError         *ReceivePageError
-	err               *Failure
+	id                      string
+	state                   ReceiveSessionState
+	pendingURL              string
+	capability              link.Link
+	hasCapability           bool
+	connectivity            engine.ConnectivityPolicy
+	shareInstance           catalog.ShareInstance
+	syntheticRoot           catalog.DirectoryID
+	contentPath             engine.ContentPath
+	breadcrumbs             []ReceiveBreadcrumb
+	currentDirectory        catalog.DirectoryID
+	pageIndex               uint32
+	pageCount               uint32
+	rootBrowseStarted       bool
+	rootLoaded              bool
+	activeBrowse            *browseLoadState
+	failedBrowse            *browseTarget
+	omittedCount            uint64
+	entries                 []ReceiveEntryView
+	singleFile              *ReceiveEntryView
+	singleFileSourceChanged bool
+	pageError               *ReceivePageError
+	err                     *Failure
 
 	stageActive     bool
 	stageCtx        context.Context
@@ -269,6 +270,9 @@ func (a *Application) resolveReceivePreviewSession(sessionID string) (receiveSes
 	}
 	if rec == nil || !rec.stageActive || !rec.attachable() || rec.stageCtx == nil {
 		return nil, nil, errors.New("receive session is unavailable for preview")
+	}
+	if a.isSessionSingleFileSourceChangedLocked(rec) {
+		return nil, nil, engine.ErrPreviewRevisionChanged
 	}
 	return rec.handle, rec.stageCtx, nil
 }

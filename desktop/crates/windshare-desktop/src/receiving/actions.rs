@@ -1,7 +1,6 @@
 use super::{
-    preview_model::file_preview_capability,
-    progress_motion::STATUSBAR_REVEAL_DELAY,
-    state::{PendingResumeTarget, has_single_file_source_changed_transfer},
+    preview_model::file_preview_capability, progress_motion::STATUSBAR_REVEAL_DELAY,
+    state::PendingResumeTarget,
 };
 use crate::{
     desktop::Desktop,
@@ -146,21 +145,13 @@ impl Desktop {
         self.receive_ui
             .reconcile_inline_transfer_op(previous, current);
         if let Some(session) = curr_session
-            && has_single_file_source_changed_transfer(
-                self.receive_ui.inline_transfer_op.as_deref(),
-                current,
-                session,
-            )
-            && self.receive_ui.mark_single_file_source_changed()
+            && session.single_file_source_changed
         {
+            let has_inline_transfer = self
+                .find_inline_single_file_transfer(current, session)
+                .is_some();
             self.receive_ui
-                .clear_non_ready_inline_preview(Some(window), cx);
-            tracing::info!(
-                event = "desktop.single_file_source_changed_latched",
-                session = std::process::id(),
-                receive_session = %session.session_id,
-                source = "transfer",
-            );
+                .clear_non_ready_inline_preview(has_inline_transfer, Some(window), cx);
         }
         let location_changed = prev_session.map(|s| (&s.current_directory, s.page_index))
             != curr_session.map(|s| (&s.current_directory, s.page_index));
@@ -183,7 +174,7 @@ impl Desktop {
         if let Some(session) = curr_session
             && session.state == ReceiveSessionState::Connected
             && let Some(single) = session.single_file.as_ref()
-            && !self.receive_ui.is_single_file_source_changed()
+            && !session.single_file_source_changed
             && self.receive_ui.active_preview.is_none()
             && self
                 .find_inline_single_file_transfer(current, session)

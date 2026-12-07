@@ -229,6 +229,7 @@ fn sample_session(state: ReceiveSessionState) -> ReceiveSession {
         omitted_count: 0,
         entries: Vec::new(),
         single_file: None,
+        single_file_source_changed: false,
         page_error: None,
         error: None,
     }
@@ -304,4 +305,29 @@ fn receive_session_deserializes_structured_page_error() {
     assert_eq!(page_error.failure.code, "browse_failed");
     assert!(session.is_root_permanently_unavailable());
     assert!(!session.can_refresh_page());
+}
+
+#[test]
+fn single_file_source_changed_deserializes_and_disables_session_download() {
+    let raw = r#"{
+        "session_id": "rs:2",
+        "state": "connected",
+        "root_loaded": true,
+        "single_file": {
+            "kind": "file",
+            "node_id": "f1",
+            "name": "photo.png",
+            "canonical_path": "photo.png",
+            "size": 1024
+        },
+        "single_file_source_changed": true
+    }"#;
+    let session: ReceiveSession = serde_json::from_str(raw).expect("valid receive session json");
+    assert!(session.single_file_source_changed);
+    assert!(!session.can_download());
+    assert!(session.can_browse());
+
+    let healthy = sample_session(ReceiveSessionState::Connected);
+    assert!(!healthy.single_file_source_changed);
+    assert!(healthy.can_download());
 }

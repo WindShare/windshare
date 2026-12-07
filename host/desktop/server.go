@@ -145,6 +145,11 @@ func (s *server) serveReceivePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	handle, stageCtx, err := s.app.resolveReceivePreviewSession(sessionID)
 	if err != nil {
+		if errors.Is(err, engine.ErrPreviewRevisionChanged) {
+			status, payload := classifyPreviewHTTPError(err)
+			writePreviewError(w, status, payload)
+			return
+		}
 		writePreviewError(w, http.StatusConflict, failure("preview_session_unavailable", err))
 		return
 	}
@@ -181,6 +186,9 @@ func (s *server) serveReceivePreview(w http.ResponseWriter, r *http.Request) {
 	})
 	if streamErr != nil {
 		status, payload := classifyPreviewHTTPError(streamErr)
+		if isPreviewSourceChanged(streamErr, payload) {
+			s.app.recordReceivePreviewSourceChanged(sessionID, req.FileID, req.ExpectedSize)
+		}
 		if !errors.Is(streamErr, context.Canceled) {
 			s.app.deps.log("host.receive_preview_failed", map[string]any{
 				"session_id":   sessionID,
@@ -269,6 +277,11 @@ func parsePreviewRequest(r *http.Request) (engine.FilePreviewRequest, string, er
 		Mode:         mode,
 		AllowText:    allowText,
 	}, sessionID, nil
+}
+
+func isPreviewSourceChanged(err error, payload *Failure) bool {
+	return errors.Is(err, engine.ErrPreviewRevisionChanged) ||
+		(payload != nil && payload.EngineCode == string(engine.FailureSourceChanged))
 }
 
 func classifyPreviewHTTPError(err error) (int, *Failure) {

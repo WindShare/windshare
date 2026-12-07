@@ -133,6 +133,8 @@ pub struct ReceiveSession {
     #[serde(default)]
     pub single_file: Option<ReceiveEntry>,
     #[serde(default)]
+    pub single_file_source_changed: bool,
+    #[serde(default)]
     pub page_error: Option<ReceivePageError>,
     #[serde(default)]
     pub error: Option<Failure>,
@@ -170,7 +172,7 @@ impl ReceiveSession {
         matches!(
             self.state,
             ReceiveSessionState::Connected | ReceiveSessionState::Reconnecting
-        )
+        ) && !self.single_file_source_changed
     }
 
     pub const fn is_in_subdirectory(&self) -> bool {
@@ -269,8 +271,10 @@ pub struct ReceiveItemFailure {
 /// Models whether this specific transfer can continue or restart using its share link.
 ///
 /// `ShareStopped` is share-wide, `ReopenNeeded` is process-session attachment,
-/// and `SourceChanged` is scoped strictly to this transfer's remaining items
-/// (sibling items on the same link remain usable).
+/// and `SourceChanged` disables transfer-row recovery when every remaining
+/// unfinished item changed on the sender (whole-share single-file exhaustion is
+/// additionally projected via `ReceiveSession::single_file_source_changed` while
+/// multi-file sibling items remain usable on the same link).
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiveContinuation {

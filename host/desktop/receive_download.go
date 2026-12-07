@@ -77,6 +77,7 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 		id:              request.OperationID,
 		sessionID:       input.SessionID,
 		shareInstance:   shareInstance,
+		singleFileShare: sessionRec != nil && sessionRec.singleFile != nil,
 		capability:      capability,
 		connectivity:    connectivity,
 		only:            only,
@@ -114,6 +115,9 @@ func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receive
 	}
 	if rec.state == ReceiveSessionStopped || a.isShareInstanceStoppedLocked(rec.shareInstance) {
 		return nil, link.Link{}, 0, requestError{code: "share_stopped", err: errors.New("share has ended")}
+	}
+	if a.isSessionSingleFileSourceChangedLocked(rec) {
+		return nil, link.Link{}, 0, receiveNeedsNewLinkError()
 	}
 	connectivity, ok, err := parseOptionalConnectivity(input)
 	if err != nil {
@@ -276,6 +280,11 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 				code: "share_stopped",
 				err:  errors.New("share has ended"),
 			}
+		case a.isSingleFileSourceChangedInstanceLocked(shareInstance):
+			a.deps.log("host.receive_download_deduplicated", map[string]any{
+				"reason": "single_file_source_changed", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
+			})
+			return true, receiveNeedsNewLinkError()
 		case existing.attention != "":
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "needs_attention", "existing_operation_id": existing.id,
@@ -323,6 +332,12 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 			code: "share_stopped",
 			err:  errors.New("share has ended"),
 		}
+	}
+	if a.isSingleFileSourceChangedInstanceLocked(shareInstance) {
+		a.deps.log("host.receive_download_deduplicated", map[string]any{
+			"reason": "single_file_source_changed", "requested_operation_id": requestOpID,
+		})
+		return true, receiveNeedsNewLinkError()
 	}
 	return a.deduplicateRetainedDownloadLocked(requestOpID, sessionRec, shareInstance, connectivity, absDest, rules)
 }
@@ -383,8 +398,10 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 // ownsOutputLifecycle reports whether a transfer record still owns an active,
 // retryable, or disk-backed operation that download deduplication must protect.
 // Settled history with no retained checkpoint or cleanup attention (Completed,
-// or auto-retired SourceChanged) owns no live output state, so dismissing it
-// remains a pure UI history action and never alters fresh-download eligibility.
+// or auto-retired multi-file SourceChanged) owns no live output state, so
+// dismissing it remains a pure UI history action and never alters fresh-download
+// eligibility (whole-share single-file drift is enforced separately via
+// sourceChangedSingleFiles so Dismiss never resurrects doomed downloads either).
 func (tr *receiveTransferRecord) ownsOutputLifecycle() bool {
 	if tr.running() || tr.discarding {
 		return true
@@ -466,4 +483,153 @@ func sameDestinationRoot(left, right string) bool {
 		return strings.EqualFold(l, r)
 	}
 	return l == r
+}
+
+func (a *Application) isSingleFileSourceChangedInstanceLocked(instance catalog.ShareInstance) bool {
+	if instance.IsZero() {
+		return false
+	}
+	_, changed := a.sourceChangedSingleFiles[instance]
+	return changed
+}
+
+func (a *Application) isSessionSingleFileSourceChangedLocked(rec *receiveSessionRecord) bool {
+	if rec == nil || rec.singleFile == nil {
+		return false
+	}
+	return rec.singleFileSourceChanged || a.isSingleFileSourceChangedInstanceLocked(rec.shareInstance)
+}
+
+// markSingleFileSourceChangedLocked promotes confirmed source drift on a
+// single-file share to host authority so downloads, previews, and idle/retained
+// transfer recovery stay disabled even after Dismiss or reopening the same link.
+func (a *Application) markSingleFileSourceChangedLocked(
+	instance catalog.ShareInstance,
+	sessionID string,
+	source string,
+) bool {
+	changed := false
+	if !instance.IsZero() {
+		if _, already := a.sourceChangedSingleFiles[instance]; !already {
+			a.sourceChangedSingleFiles[instance] = struct{}{}
+			changed = true
+		}
+	}
+	if a.markSingleFileSessionsSourceChangedLocked(instance, sessionID) {
+		changed = true
+	}
+	if a.markSingleFileTransfersSourceChangedLocked(instance, sessionID) {
+		changed = true
+	}
+	if changed {
+		fields := map[string]any{"source": source}
+		if sessionID != "" {
+			fields["session_id"] = sessionID
+		}
+		if !instance.IsZero() {
+			fields["share_instance"] = encodeIdentity(instance[:])
+		}
+		a.deps.log("host.receive_single_file_source_changed", fields)
+	}
+	return changed
+}
+
+func (a *Application) markSingleFileSessionsSourceChangedLocked(
+	instance catalog.ShareInstance,
+	sessionID string,
+) bool {
+	changed := markSingleFileSessionDrifted(a.receiveStage, instance, sessionID)
+	for _, rec := range a.receiveSessions {
+		if markSingleFileSessionDrifted(rec, instance, sessionID) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func markSingleFileSessionDrifted(
+	rec *receiveSessionRecord,
+	instance catalog.ShareInstance,
+	sessionID string,
+) bool {
+	if rec == nil || rec.singleFile == nil || rec.singleFileSourceChanged {
+		return false
+	}
+	matchesSession := sessionID != "" && rec.id == sessionID
+	matchesInstance := !instance.IsZero() && rec.shareInstance == instance
+	if !matchesSession && !matchesInstance {
+		return false
+	}
+	rec.singleFileSourceChanged = true
+	return true
+}
+
+func (a *Application) markSingleFileTransfersSourceChangedLocked(
+	instance catalog.ShareInstance,
+	sessionID string,
+) bool {
+	changed := false
+	for _, tr := range a.receives {
+		if tr.state == ReceiveTransferCompleted || !matchesSingleFileTransferScope(tr, instance, sessionID) {
+			continue
+		}
+		tr.restartOnSettle = nil
+		if tr.running() || tr.continuation == ReceiveContinuationShareStopped {
+			continue
+		}
+		if tr.continuation != ReceiveContinuationSourceChanged || tr.canRetry || tr.restartReusableBytes != 0 || tr.state == ReceiveTransferPaused {
+			tr.continuation = ReceiveContinuationSourceChanged
+			tr.canRetry = false
+			tr.restartReusableBytes = 0
+			if tr.state == ReceiveTransferPaused {
+				tr.state = stoppedPausedTransferState(
+					tr.publishedFiles,
+					tr.err != nil || tr.needsInspection || tr.attention != "",
+				)
+			}
+			changed = true
+		}
+	}
+	return changed
+}
+
+func matchesSingleFileTransferScope(
+	tr *receiveTransferRecord,
+	instance catalog.ShareInstance,
+	sessionID string,
+) bool {
+	if !instance.IsZero() {
+		return tr.shareInstance == instance
+	}
+	return sessionID != "" && tr.sessionID == sessionID
+}
+
+func (a *Application) recordReceivePreviewSourceChanged(
+	sessionID string,
+	fileID catalog.FileID,
+	expectedSize *uint64,
+) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closing {
+		return
+	}
+	var rec *receiveSessionRecord
+	if sessionID != "" {
+		rec = a.receiveSessions[sessionID]
+	} else {
+		rec = a.receiveStage
+	}
+	if rec == nil || rec.closed || rec.singleFile == nil {
+		return
+	}
+	if rec.singleFile.NodeID != encodeIdentity(fileID[:]) {
+		return
+	}
+	if expectedSize != nil && rec.singleFile.Size != nil && *expectedSize != *rec.singleFile.Size {
+		return
+	}
+	if a.markSingleFileSourceChangedLocked(rec.shareInstance, rec.id, "preview") {
+		a.snapshotLocked()
+	}
 }

@@ -21,6 +21,7 @@ fn base_session(state: ReceiveSessionState) -> ReceiveSession {
         omitted_count: 0,
         entries: Vec::new(),
         single_file: None,
+        single_file_source_changed: false,
         page_error: None,
         error: None,
     }

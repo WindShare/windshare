@@ -32,6 +32,7 @@ type receiveTransferRecord struct {
 	id                    string
 	sessionID             string
 	shareInstance         catalog.ShareInstance
+	singleFileShare       bool
 	capability            link.Link
 	connectivity          engine.ConnectivityPolicy
 	only                  []string
@@ -201,7 +202,7 @@ func (a *Application) checkReceiveRestartableLocked(tr *receiveTransferRecord, s
 	if tr.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
 		return requestError{code: "share_stopped", err: errors.New(stoppedMessage)}
 	}
-	if tr.continuation == ReceiveContinuationSourceChanged {
+	if tr.continuation == ReceiveContinuationSourceChanged || a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
 		return receiveNeedsNewLinkError()
 	}
 	if tr.attention != "" {
@@ -244,6 +245,15 @@ func (a *Application) settleRedownloadDiscardLocked(
 			EngineCode: string(engine.FailureShareStopped),
 			Message:    "share has ended",
 		}
+		a.snapshotLocked()
+		return
+	}
+	if tr.continuation == ReceiveContinuationSourceChanged || a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
+		tr.continuation = ReceiveContinuationSourceChanged
+		tr.canRetry = false
+		tr.restartReusableBytes = 0
+		tr.state = ReceiveTransferFailed
+		tr.err = nil
 		a.snapshotLocked()
 		return
 	}
@@ -502,6 +512,12 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	}
 
 	a.applyReceiveOutcomeLocked(tr, result, terminalErr)
+	if tr.continuation == ReceiveContinuationSourceChanged &&
+		tr.state != ReceiveTransferCancelled &&
+		tr.state != ReceiveTransferCompleted &&
+		a.isSingleFileTransferLocked(tr) {
+		a.markSingleFileSourceChangedLocked(tr.shareInstance, tr.sessionID, "transfer")
+	}
 	if tr.continuation == ReceiveContinuationShareStopped && tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" {
 		a.retireStoppedTransferCheckpointLocked(tr)
 	}
@@ -585,6 +601,31 @@ func pausedOrStoppedState(tr *receiveTransferRecord, hasLocalFault bool) Receive
 	return ReceiveTransferPaused
 }
 
+func (a *Application) isSingleFileTransferLocked(tr *receiveTransferRecord) bool {
+	if tr == nil {
+		return false
+	}
+	if tr.singleFileShare {
+		return true
+	}
+	if tr.sessionID != "" {
+		if rec := a.receiveSessions[tr.sessionID]; rec != nil && rec.singleFile != nil {
+			return true
+		}
+	}
+	if !tr.shareInstance.IsZero() {
+		if a.receiveStage != nil && a.receiveStage.shareInstance == tr.shareInstance && a.receiveStage.singleFile != nil {
+			return true
+		}
+		for _, rec := range a.receiveSessions {
+			if rec.shareInstance == tr.shareInstance && rec.singleFile != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (a *Application) resolveTransferContinuationLocked(tr *receiveTransferRecord, shareStopped, sourceChanged bool) ReceiveContinuation {
 	if shareStopped {
 		a.markShareInstanceStoppedLocked(tr.shareInstance)
@@ -592,7 +633,7 @@ func (a *Application) resolveTransferContinuationLocked(tr *receiveTransferRecor
 	if shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
 		return ReceiveContinuationShareStopped
 	}
-	if sourceChanged {
+	if sourceChanged || a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
 		return ReceiveContinuationSourceChanged
 	}
 	return ReceiveContinuationReady

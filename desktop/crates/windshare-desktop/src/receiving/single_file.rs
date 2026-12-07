@@ -204,8 +204,7 @@ impl Desktop {
         });
         let preview_source_changed =
             active_preview.is_some_and(ActiveReceivePreview::is_source_changed);
-        let source_changed =
-            preview_source_changed || self.receive_ui.is_single_file_source_changed();
+        let source_changed = preview_source_changed || session.single_file_source_changed;
         let retained = if inline_transfer.is_none() && !source_changed {
             matching_resumable_transfers(model, session, preferred_op, |_| false)
         } else {
