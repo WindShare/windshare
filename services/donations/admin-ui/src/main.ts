@@ -263,6 +263,10 @@ class DonationsAdminApp {
       this.mountedTab = null
     }
 
+    if (this.mountedTab === 'codes' && this.state.activeTab !== 'codes') {
+      this.codes?.onLeave()
+    }
+
     if (this.state.activeTab === 'donations') {
       if (this.donationsView === null) {
         this.donationsView = createDonationsView(this.makeDonationsModel(), this.donationsCallbacks())

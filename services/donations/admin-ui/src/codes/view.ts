@@ -10,14 +10,9 @@ import {
   type DeliveredCodesCallbacks,
   type PreservedCodesStatus,
 } from './delivered-codes'
-import type { RevokeRequest } from './revoke-dialog'
+import type { BatchDetails, BatchLoadState, RevokeRequest } from './controller'
 
-export type BatchLoadState = 'idle' | 'loading' | 'loaded' | 'failed'
-
-export interface BatchDetails {
-  batchId: string
-  page: CodePage<CodePreview>
-}
+export type { BatchDetails, BatchLoadState }
 export interface BatchView {
   locale: Locale
   batches: CodePage<CodeBatch>
