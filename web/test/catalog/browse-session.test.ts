@@ -657,6 +657,78 @@ describe('CatalogBrowseSession unified WireFlightPool prefetch handoff', () => {
       fixture.close()
     }
   })
+
+  it('keeps pre-slot browseCache publishing intact when foreground browsePage adopts an in-flight prefetch', async () => {
+    const fixture = createSignedCatalogFixture()
+    const targetDir = signedCatalogIdentity(0xad)
+    const evictDir = signedCatalogIdentity(0xae)
+    const targetPages = await sealDirectoryPages(fixture, targetDir, signedCatalogIdentity(0x51), 3, 0xe0)
+    const evictPages = await sealDirectoryPages(fixture, evictDir, signedCatalogIdentity(0x52), 1, 0xe8)
+    const prefetchPage2Started = deferred<void>()
+    const releasePrefetchPage2 = deferred<void>()
+    const reloadPage1Started = deferred<void>()
+    const releaseReloadPage1 = deferred<void>()
+    let targetPage1Calls = 0
+    let targetPage2Calls = 0
+
+    // Holds 2 single-entry pages (~3.4 KiB); maximumConcurrentLoads=3 sets speculativeLimit=2.
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 3,
+      store: new MemoryCatalogPageStore(),
+      browseCacheLimits: { maxBytes: 4_000, maxCursors: 4 },
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === evictDir[0]) return evictPages[0]!.object
+          if (request.pageIndex === 1) {
+            targetPage1Calls += 1
+            if (targetPage1Calls === 2) {
+              reloadPage1Started.resolve()
+              await releaseReloadPage1.promise
+            }
+          } else if (request.pageIndex === 2) {
+            targetPage2Calls += 1
+            if (targetPage2Calls === 1) {
+              prefetchPage2Started.resolve()
+              await releasePrefetchPage2.promise
+            }
+          }
+          return targetPages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    const sessionA = client.createBrowseSession()
+    const sessionB = client.createBrowseSession()
+    try {
+      await sessionA.browsePage(targetDir, 0)
+      await sessionA.browsePage(targetDir, 1)
+      await prefetchPage2Started.promise
+
+      // Promote page 0 and evict page 1 without disturbing parked cursor@2 or sessionA's page-2 prefetch.
+      await sessionB.browsePage(targetDir, 0)
+      await sessionB.browsePage(evictDir, 0)
+
+      // Foreground adoption joins page 2 without aborting the prefetch's publishPlan signal.
+      const adoptedPage2 = sessionA.browsePage(targetDir, 2)
+      const loadTask = client.loadDirectory(targetDir)
+      await reloadPage1Started.promise
+
+      // Settling page 2 must publish into browseCache before slot release wakes loadDirectory's pipeline.
+      releasePrefetchPage2.resolve()
+      expect((await adoptedPage2).pageIndex).toBe(2)
+
+      releaseReloadPage1.resolve()
+      const committed = await loadTask
+      expect(committed.pageCount).toBe(3)
+      expect(targetPage2Calls).toBe(1)
+    } finally {
+      sessionA.cancel()
+      sessionB.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
 })
 
 describe('CatalogBrowseCoordinator multi-page pipeline replay', () => {

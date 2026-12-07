@@ -37,15 +37,10 @@ export interface CatalogBrowseSession {
   cancel(reason?: unknown): void
 }
 
-interface CoordinatorBrowseOptions extends CatalogRequestOptions {
-  readonly onFlightJoined?: (pageIndex: number) => void
-}
-
 interface AdvanceStepOptions {
   readonly signal: AbortSignal | undefined
   readonly speculative: boolean
   readonly explicitRetry: boolean
-  readonly onFlightJoined?: (pageIndex: number) => void
 }
 
 type AdvanceStepResult =
@@ -82,7 +77,7 @@ export class CatalogBrowseCoordinator {
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
     pageIndex: number,
-    options: CoordinatorBrowseOptions = {},
+    options: CatalogRequestOptions = {},
   ): Promise<CatalogPage> {
     this.#fetcher.state.requireOpen()
     options.signal?.throwIfAborted()
@@ -97,7 +92,6 @@ export class CatalogBrowseCoordinator {
       signal: options.signal,
       speculative: false,
       explicitRetry,
-      ...(options.onFlightJoined === undefined ? {} : { onFlightJoined: options.onFlightJoined }),
     })
     if (result === undefined) {
       throw new CatalogClientError('Primary catalog browse page did not complete')
@@ -227,7 +221,6 @@ export class CatalogBrowseCoordinator {
         validator,
         startEpoch,
         options.signal,
-        options.onFlightJoined,
       )
     }
     const request: CatalogPageRequest = pageIndex === 0
@@ -243,7 +236,6 @@ export class CatalogBrowseCoordinator {
     validator: DirectoryPageChainValidator,
     startEpoch: number,
     signal: AbortSignal | undefined,
-    onFlightJoined?: (pageIndex: number) => void,
   ): Promise<AdvanceStepResult> {
     let targetPage: CatalogPage | undefined
     await this.#fetcher.pipelineContinuationPages({
@@ -255,7 +247,6 @@ export class CatalogBrowseCoordinator {
       priority: 'interactive',
       signal,
       shouldContinue: () => this.#fetcher.state.isDirectoryFresh(directoryIdText, startEpoch),
-      ...(onFlightJoined === undefined ? {} : { onFlightJoined }),
       onPage: (page) => {
         // Always validate authenticated responses and single-generation consistency before
         // checking epoch invalidation so protocol violations still trigger failProtocol.
@@ -293,7 +284,6 @@ export class CatalogBrowseCoordinator {
           explicitRetry: options.explicitRetry,
           startEpoch,
           validator,
-          ...(options.onFlightJoined === undefined ? {} : { onFlightJoined: options.onFlightJoined }),
         })
     if (result.kind === 'skipped') return { outcome: 'skip', cursor: validator }
     if (result.kind === 'invalidated') return { outcome: 'invalidated', cursor: undefined }
@@ -326,7 +316,7 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
   readonly #coordinator: CatalogBrowseCoordinator
   #activeCancel: AbortController | undefined
   #prefetch: SessionPrefetchSlot | undefined
-  #generation = 0
+  #navigationSeq = 0
 
   constructor(fetcher: CatalogPageFetcher, coordinator: CatalogBrowseCoordinator) {
     this.#fetcher = fetcher
@@ -339,7 +329,7 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
     options: CatalogRequestOptions = {},
   ): Promise<CatalogPage> {
     const cancelReason = new DOMException('A newer browse request replaced this one', 'AbortError')
-    const generation = ++this.#generation
+    const navigationSeq = ++this.#navigationSeq
     this.#takeActiveCancel()?.abort(cancelReason)
     const callCancel = new AbortController()
     this.#activeCancel = callCancel
@@ -364,7 +354,7 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
         cancelReason,
       )
       if (
-        generation === this.#generation &&
+        navigationSeq === this.#navigationSeq &&
         !this.#fetcher.state.closed &&
         !this.#fetcher.state.protocolFailed &&
         !callCancel.signal.aborted &&
@@ -388,7 +378,7 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
   }
 
   cancel(reason: unknown = new DOMException('Browse session cancelled', 'AbortError')): void {
-    this.#generation += 1
+    this.#navigationSeq += 1
     this.#takeActiveCancel()?.abort(reason)
     this.#takePrefetch()?.controller.abort(reason)
   }
@@ -456,30 +446,23 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
     requestOptions: CatalogRequestOptions,
     cancelReason: unknown,
   ): Promise<CatalogPage> {
-    // Keep the detached prefetch waiter alive across any async steps before
-    // WireFlightPool.joinActive, release it immediately once this foreground
-    // call joins that flight (preventing duplicate post-flight validation or
-    // failProtocol calls), and abort it synchronously if foreground cancels.
-    let unlinkPrefetch: () => void = () => undefined
-    const releasePrefetch = (): void => {
+    // Tie the detached prefetch waiter's lifetime directly to this foreground
+    // call so it survives async hops before WireFlightPool.joinActive, keeps
+    // its publishPlan signal active for pre-slot browseCache publishing, and
+    // aborts synchronously if foreground cancels.
+    const unlinkPrefetch = forwardAbort(requestOptions.signal, prefetch.controller)
+    try {
+      return await this.#coordinator.browsePage(
+        directoryCopy,
+        directoryIdText,
+        pageIndex,
+        requestOptions,
+      )
+    } finally {
       unlinkPrefetch()
-      unlinkPrefetch = () => undefined
       if (!prefetch.controller.signal.aborted) {
         prefetch.controller.abort(cancelReason)
       }
-    }
-    unlinkPrefetch = forwardAbort(requestOptions.signal, prefetch.controller)
-    try {
-      return await this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, {
-        ...requestOptions,
-        onFlightJoined: (joinedPageIndex) => {
-          if (joinedPageIndex === prefetch.pageIndex) {
-            releasePrefetch()
-          }
-        },
-      })
-    } finally {
-      releasePrefetch()
     }
   }
 

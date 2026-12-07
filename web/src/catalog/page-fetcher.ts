@@ -56,7 +56,6 @@ export interface SpeculativePageFetchOptions {
 
 export interface InteractivePageFetchOptions extends SpeculativePageFetchOptions {
   readonly explicitRetry: boolean
-  readonly onFlightJoined?: (pageIndex: number) => void
 }
 
 export interface PrimaryFirstPageOptions {
@@ -73,7 +72,6 @@ export interface ContinuationPipelineOptions {
   readonly priority?: WireSlotPriority
   readonly signal: AbortSignal | undefined
   readonly shouldContinue?: () => boolean
-  readonly onFlightJoined?: (pageIndex: number) => void
   readonly onPage: (page: CatalogPage) => PipelineConsumeAction
 }
 
@@ -89,6 +87,7 @@ export type SpeculativeFetchResult =
 interface BrowsePublishPlan {
   readonly validator: DirectoryPageChainValidator
   readonly expectedEpoch: number
+  readonly callerSignal: AbortSignal | undefined
   published: boolean
 }
 
@@ -225,7 +224,6 @@ export class CatalogPageFetcher {
           mode,
           workerSignal,
           headPriority,
-          options.onFlightJoined,
         ),
       consumePage: (_pageIndex, opened) => {
         signal.throwIfAborted()
@@ -254,13 +252,12 @@ export class CatalogPageFetcher {
     const key = flightKey(directoryIdText, request.pageIndex)
     const joined = this.#wireFlights.joinActive(key, requestGenText, options.signal)
     if (joined !== undefined) {
-      options.onFlightJoined?.(request.pageIndex)
       return this.#finalizeJoinedBrowseObject(directoryIdText, await joined, options)
     }
 
     const releaseSlot = this.#wireFlights.tryAcquirePrimary()
       ?? await this.#wireFlights.acquire('interactive', options.signal ?? NEVER_ABORTED_SIGNAL)
-    const publishPlan = createBrowsePublishPlan(options.validator, options.startEpoch)
+    const publishPlan = createBrowsePublishPlan(options.validator, options.startEpoch, options.signal)
     const outcome = await this.#dispatchWithSlot<CatalogPage | undefined>(releaseSlot, () => {
       this.#state.requireOpen()
       options.signal?.throwIfAborted()
@@ -278,10 +275,7 @@ export class CatalogPageFetcher {
         request,
         requestGenText,
         options.signal,
-        {
-          publishPlan,
-          ...(options.onFlightJoined === undefined ? {} : { onFlightJoined: options.onFlightJoined }),
-        },
+        publishPlan,
       )
     })
     if (outcome.kind === 'done') {
@@ -319,7 +313,7 @@ export class CatalogPageFetcher {
     if (releaseSlot === undefined) {
       return { kind: 'skipped' }
     }
-    const publishPlan = createBrowsePublishPlan(options.validator, options.startEpoch)
+    const publishPlan = createBrowsePublishPlan(options.validator, options.startEpoch, options.signal)
     const object = await this.#launchWireFlight(
       directoryIdText,
       key,
@@ -355,7 +349,6 @@ export class CatalogPageFetcher {
     mode: PipelineFetchMode,
     signal: AbortSignal,
     headPriority: WireSlotPriority,
-    onFlightJoined?: (pageIndex: number) => void,
   ): Promise<CatalogObject> | undefined {
     if (this.#state.closed || this.#state.protocolFailed || signal.aborted) {
       if (mode === 'speculative') return undefined
@@ -375,7 +368,6 @@ export class CatalogPageFetcher {
     const key = flightKey(directoryIdText, pageIndex)
     const joined = this.#wireFlights.joinActive(key, requestGenText, signal)
     if (joined !== undefined) {
-      onFlightJoined?.(pageIndex)
       return joined
     }
     if (mode === 'speculative') {
@@ -394,7 +386,6 @@ export class CatalogPageFetcher {
       requestGenText,
       headPriority,
       signal,
-      onFlightJoined,
     )
   }
 
@@ -405,7 +396,6 @@ export class CatalogPageFetcher {
     requestGenText: string | undefined,
     headPriority: WireSlotPriority,
     signal: AbortSignal,
-    onFlightJoined?: (pageIndex: number) => void,
   ): Promise<CatalogObject> {
     const releaseSlot = await this.#wireFlights.acquire(headPriority, signal)
     const outcome = await this.#dispatchWithSlot<CatalogObject>(releaseSlot, () => {
@@ -421,7 +411,6 @@ export class CatalogPageFetcher {
         request,
         requestGenText,
         signal,
-        onFlightJoined === undefined ? undefined : { onFlightJoined },
       )
     })
     return outcome.kind === 'done' ? outcome.value : outcome.object
@@ -433,14 +422,10 @@ export class CatalogPageFetcher {
     request: CatalogPageRequest,
     generationText: string | undefined,
     signal: AbortSignal | undefined,
-    options?: {
-      readonly publishPlan?: BrowsePublishPlan
-      readonly onFlightJoined?: (pageIndex: number) => void
-    },
+    publishPlan?: BrowsePublishPlan,
   ): Exclude<SlotDispatchDecision<never>, { readonly kind: 'done' }> {
     const existing = this.#wireFlights.joinActive(key, generationText, signal)
     if (existing !== undefined) {
-      options?.onFlightJoined?.(request.pageIndex)
       return { kind: 'join', promise: existing }
     }
     return {
@@ -452,7 +437,7 @@ export class CatalogPageFetcher {
         generationText,
         slot,
         signal,
-        options?.publishPlan,
+        publishPlan,
       ),
     }
   }
@@ -592,10 +577,12 @@ export class CatalogPageFetcher {
         this.#state.descriptor.syntheticRootId,
         true,
       )
-      if (publishPlan !== undefined) {
+      if (publishPlan !== undefined && !publishPlan.callerSignal?.aborted) {
         // Validate and publish interactive/prefetch pages before wire-slot release
         // so woken waiters and speculative pipeline listeners hit browseCache
         // instead of duplicating the RPC across the settlement boundary.
+        // Skip publishing if the browse initiator aborted while a non-polluting
+        // scan still shares the flight, preventing cross-caller cache pollution.
         this.#state.acceptValidatedPage(publishPlan.validator, opened.page)
         publishPlan.published = this.#state.publishVerifiedBrowsePage(
           directoryIdText,
@@ -703,10 +690,12 @@ function isCatalogProtocolViolation(error: unknown): boolean {
 function createBrowsePublishPlan(
   validator: DirectoryPageChainValidator,
   expectedEpoch: number,
+  callerSignal: AbortSignal | undefined,
 ): BrowsePublishPlan {
   return {
     validator: validator.clone(),
     expectedEpoch,
+    callerSignal,
     published: false,
   }
 }

@@ -641,6 +641,86 @@ describe('atomic browse publish and wire-slot release boundaries', () => {
       fixture.close()
     }
   })
+
+  it('skips browseCache publish when an aborted browse or adopted-prefetch flight survives only for non-polluting scanDirectoryUnordered', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirA = signedCatalogIdentity(0x4e)
+    const dirB = signedCatalogIdentity(0x4f)
+    const pagesA = await buildPages(fixture, dirA, signedCatalogIdentity(0x5e), 1, 0xb0)
+    const pagesB = await buildPages(fixture, dirB, signedCatalogIdentity(0x5f), 2, 0xc0)
+    const a0Started = deferred<void>()
+    const releaseA0 = deferred<void>()
+    const b1Started = deferred<void>()
+    const releaseB1 = deferred<void>()
+    const fetchedA: number[] = []
+    const fetchedB: number[] = []
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === dirA[0]) {
+            fetchedA.push(request.pageIndex)
+            a0Started.resolve()
+            await releaseA0.promise
+            return pagesA[0]!.object
+          }
+          fetchedB.push(request.pageIndex)
+          if (request.pageIndex === 1) {
+            b1Started.resolve()
+            await releaseB1.promise
+          }
+          return pagesB[request.pageIndex]!.object
+        },
+      },
+    })
+
+    const session = client.createBrowseSession()
+    try {
+      // 1. Direct interactive page-0 browse aborts while non-polluting scan joins the same flight.
+      const abortA0 = new AbortController()
+      const browseA0 = session.browsePage(dirA, 0, { signal: abortA0.signal })
+      await a0Started.promise
+
+      const scannedA: number[] = []
+      const scanA = client.scanDirectoryUnordered(dirA, (page) => {
+        scannedA.push(page.pageIndex)
+        return 'continue'
+      })
+      abortA0.abort(new DOMException('Cancelled browse A#0', 'AbortError'))
+      await expect(browseA0).rejects.toMatchObject({ name: 'AbortError' })
+
+      releaseA0.resolve()
+      await scanA
+      expect(scannedA).toEqual([0])
+      expect(fetchedA).toEqual([0])
+      expect(peekCachedPageViaSession(client, dirA, 0)).toBeUndefined()
+
+      // 2. Adopted page-1 prefetch aborts synchronously with foreground while non-polluting scan joins.
+      await session.browsePage(dirB, 0)
+      await b1Started.promise
+      const abortB1 = new AbortController()
+      const browseB1 = session.browsePage(dirB, 1, { signal: abortB1.signal })
+      const scannedB: number[] = []
+      const scanB = client.scanDirectoryUnordered(dirB, (page) => {
+        scannedB.push(page.pageIndex)
+        return 'continue'
+      })
+      abortB1.abort(new DOMException('Cancelled adopted browse B#1', 'AbortError'))
+      await expect(browseB1).rejects.toMatchObject({ name: 'AbortError' })
+
+      releaseB1.resolve()
+      await scanB
+      expect(scannedB).toEqual([0, 1])
+      expect(fetchedB).toEqual([0, 1])
+      expect(peekCachedPageViaSession(client, dirB, 1)).toBeUndefined()
+    } finally {
+      session.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
 })
 
 describe('unified explicitRetry failure-cache gate semantics', () => {
