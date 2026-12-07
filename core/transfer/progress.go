@@ -25,6 +25,10 @@ const (
 	DiscoveryFailed
 )
 
+func (value DiscoveryStatus) Valid() bool {
+	return value >= DiscoveryOpen && value <= DiscoveryFailed
+}
+
 // ReceiveProgressSnapshot combines authenticated receive facts with bounded
 // receiver scheduling state. CapacityWait exposes timestamps but leaves the
 // caller's clock and presentation decision outside core, so polling still

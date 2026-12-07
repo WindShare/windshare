@@ -244,7 +244,7 @@ func formatShareResult(result ShareResult, symbols Symbols) terminalcanvas.Line 
 // a TransferJob started), so callers never misreport an uninitialized snapshot
 // as ">=0 B".
 func FormatRetainedProgress(progress transfer.ReceiveProgressSnapshot) (string, bool) {
-	if !hasProgressSnapshot(progress) {
+	if !progress.Discovery.Valid() {
 		return "", false
 	}
 	line := "Saved partials: " + formatCounterBytes(progress.RestartReusableBytes, progress.CountersExact) + "."
@@ -257,13 +257,4 @@ func FormatRetainedProgress(progress transfer.ReceiveProgressSnapshot) (string, 
 			" (" + formatCounterBytes(progress.PreviouslyPublishedBytes, progress.CountersExact) + ")."
 	}
 	return line, true
-}
-
-func hasProgressSnapshot(progress transfer.ReceiveProgressSnapshot) bool {
-	switch progress.Discovery {
-	case transfer.DiscoveryOpen, transfer.DiscoveryComplete, transfer.DiscoveryFailed:
-		return true
-	default:
-		return false
-	}
 }
