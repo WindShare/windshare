@@ -34,6 +34,7 @@ Correlate events across the session using:
 - `engine_task_observed`: Typed `task_started`, `task_stopping` and `task_settled`. Settlement carries `outcome`, `failure_class`, `failure` and separate `cleanup_failure`.
 - `share_workflow`, `receive_generation_changed`, `receive_admission_decision`, `receive_relay_content_claimed`: Source acquisition, session replacement and content-admission diagnostics. Join by task scope and `correlation` identities.
 - `protocol_operation` & `protocol_response_send_returned`: Operation lifecycle, lane selection, and send attempts.
+- `handshake_root_preload`: Sender and receiver handshake root-preload request, outcome (`sent`/`admitted`/`omitted`/`rejected`), omission/failure reason, ciphertext size, and receiver handshake RTT (no filenames or paths).
 - `protocol_error_received`: Authenticated protocol errors (`scope`, `code`, `retryable`, `retry_after_ms`).
 - `sender_session_terminated`: Session shutdown reason, failing component (`source`), error cause chain (`nodes`), and stack trace (`capture_stack`).
 - `peer_attempt`: WebRTC / ICE negotiation and admission stages; admitted attempts carry the actual `route` (`direct` or `turn`). Earlier stages do not claim a route.

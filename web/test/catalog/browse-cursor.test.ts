@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import {
   CatalogClient,
   CatalogClientError,
+  CatalogProtocolError,
   DirectoryFailureError,
 } from '../../src/catalog/client'
 import {
@@ -562,7 +563,7 @@ describe('browse cursor handoff, protocol invariants, and failure lifecycle', ()
       // Background session prefetch swallows the rejection for the UI, but failProtocol must still fire.
       await protocolFailureRecorded.promise
       expect(protocolFailures).toHaveLength(1)
-      expect(protocolFailures[0]).toBeInstanceOf(CatalogClientError)
+      expect(protocolFailures[0]).toBeInstanceOf(CatalogProtocolError)
 
       await expect(session.browsePage(dirCollision, 0)).rejects.toBeInstanceOf(CatalogClientError)
       expect(protocolFailures).toHaveLength(2)

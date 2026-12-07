@@ -1,5 +1,5 @@
 import {
-  CatalogClientError,
+  CatalogProtocolError,
   CatalogProtocolViolation,
   DirectoryFailureError,
   type CatalogRequestOptions,
@@ -234,7 +234,7 @@ function deliverScanIfCommitted(fetcher: CatalogPageFetcher, scan: ScanState): b
   const expectedGeneration = scan.firstPage?.generationText ?? scan.cachedGeneration
   if (expectedGeneration !== undefined && committed.generationText !== expectedGeneration) {
     throw new CatalogProtocolViolation(
-      new CatalogClientError('Catalog directory switched generation within the same share instance'),
+      new CatalogProtocolError('Catalog directory switched generation within the same share instance'),
     )
   }
   const startPageIndex = scan.firstPage !== undefined ? scan.nextPageIndex : 0
@@ -284,7 +284,7 @@ async function pipelineRemainingScanPages(
         scan.signal.throwIfAborted()
         if (opened.kind !== 'page') {
           throw new CatalogProtocolViolation(
-            new CatalogClientError('Unexpected directory failure on continuation page'),
+            new CatalogProtocolError('Unexpected directory failure on continuation page'),
           )
         }
         if (deliverScanPage(fetcher, scan, opened.page)) {
@@ -309,7 +309,7 @@ function deliverScanPage(
   scan.signal.throwIfAborted()
   if (scan.cachedGeneration !== undefined && page.generationText !== scan.cachedGeneration) {
     throw new CatalogProtocolViolation(
-      new CatalogClientError('Catalog directory switched generation within the same share instance'),
+      new CatalogProtocolError('Catalog directory switched generation within the same share instance'),
     )
   }
   fetcher.state.acceptValidatedPage(scan.validator, page)

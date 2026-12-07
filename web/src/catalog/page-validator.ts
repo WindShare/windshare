@@ -1,4 +1,5 @@
 import { equalBytes } from '../crypto/bytes'
+import { CatalogProtocolError } from './errors'
 import { catalogNameCollisionKey } from './path-policy'
 import {
   CATALOG_DIRECTORY_ENTRIES,
@@ -13,11 +14,24 @@ export const MAXIMUM_CATALOG_SPOOL_BYTES = 256 * 1024 * 1024
 const ZERO_COMMITMENT = new Uint8Array(32)
 const TEXT_ENCODER = new TextEncoder()
 
-export class CatalogPageValidationError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options)
-    this.name = 'CatalogPageValidationError'
+/**
+ * Validates strict UTF-8 byte order for a single catalog page, optionally
+ * continuing from the last entry name of the preceding page. Shared between
+ * handshake root-preload admission and live LIST_CHILDREN validation.
+ */
+export function validateCatalogPageOrder(
+  entries: readonly CatalogEntry[],
+  previous?: Uint8Array<ArrayBuffer>,
+): Uint8Array<ArrayBuffer> | undefined {
+  let last = previous
+  for (const entry of entries) {
+    const encoded = TEXT_ENCODER.encode(entry.name)
+    if (last !== undefined && compareBytes(last, encoded) >= 0) {
+      throw new CatalogProtocolError('Catalog entries are not in strict canonical-name order')
+    }
+    last = encoded
   }
+  return last
 }
 
 export interface DirectoryPageChainValidatorOptions {
@@ -108,19 +122,19 @@ export class DirectoryPageChainValidator {
 
   accept(page: CatalogPage): void {
     if (this.#terminal) {
-      throw new CatalogPageValidationError('Catalog page follows the terminal page')
+      throw new CatalogProtocolError('Catalog page follows the terminal page')
     }
     this.#validateHeader(page)
     const nextSpoolBytes = this.#spoolBytes + page.encodedBytes
     if (nextSpoolBytes > MAXIMUM_CATALOG_SPOOL_BYTES) {
-      throw new CatalogPageValidationError('Catalog payload exceeded its spool admission')
+      throw new CatalogProtocolError('Catalog payload exceeded its spool admission')
     }
     const nextEntryCount = this.#entryCount + page.entries.length
     if (
       nextEntryCount > CATALOG_DIRECTORY_ENTRIES ||
       BigInt(nextEntryCount) + page.omittedCount > BigInt(CATALOG_DIRECTORY_ENTRIES)
     ) {
-      throw new CatalogPageValidationError('Catalog directory exceeds its entry limit')
+      throw new CatalogProtocolError('Catalog directory exceeds its entry limit')
     }
     const nextLastName = this.#validateEntries(page.entries)
     this.#commitAccepted(page, nextSpoolBytes, nextEntryCount, nextLastName)
@@ -128,14 +142,14 @@ export class DirectoryPageChainValidator {
 
   #validateHeader(page: CatalogPage): void {
     if (page.pageIndex !== this.#nextPageIndex) {
-      throw new CatalogPageValidationError('Catalog page chain has a gap or generation splice')
+      throw new CatalogProtocolError('Catalog page chain has a gap or generation splice')
     }
     if (this.#generation === undefined) {
       if (page.pageIndex !== 0 || page.pageCount > MAXIMUM_DIRECTORY_PAGES) {
-        throw new CatalogPageValidationError('Catalog directory exceeds its page limit')
+        throw new CatalogProtocolError('Catalog directory exceeds its page limit')
       }
       if (!equalBytes(page.previousCommitment, ZERO_COMMITMENT)) {
-        throw new CatalogPageValidationError('Catalog page chain has a gap or generation splice')
+        throw new CatalogProtocolError('Catalog page chain has a gap or generation splice')
       }
       return
     }
@@ -145,26 +159,23 @@ export class DirectoryPageChainValidator {
       page.omittedCount !== this.#omittedCount ||
       !equalBytes(page.previousCommitment, this.#previousCommitment)
     ) {
-      throw new CatalogPageValidationError('Catalog page chain has a gap or generation splice')
+      throw new CatalogProtocolError('Catalog page chain has a gap or generation splice')
     }
   }
 
   #validateEntries(entries: readonly CatalogEntry[]): Uint8Array<ArrayBuffer> | undefined {
     const seenNodes = this.#checkPageUniqueness ? new Set<string>() : undefined
     const seenNames = this.#checkPageUniqueness ? new Set<string>() : undefined
-    let last = this.#lastEntryName
     for (const entry of entries) {
       if (entry.idText === this.#syntheticRootId) {
         // Every ordinary node is claimed by one parent entry; accepting the
         // synthetic root as a child would create an unarbitratable root cycle.
-        throw new CatalogPageValidationError('Catalog entry reuses the synthetic-root identity')
+        throw new CatalogProtocolError('Catalog entry reuses the synthetic-root identity')
       }
-      const encoded = TEXT_ENCODER.encode(entry.name)
-      if (last !== undefined && compareBytes(last, encoded) >= 0) {
-        throw new CatalogPageValidationError('Catalog entries are not in strict canonical-name order')
-      }
-      last = encoded
-      if (seenNodes !== undefined && seenNames !== undefined) {
+    }
+    const last = validateCatalogPageOrder(entries, this.#lastEntryName)
+    if (seenNodes !== undefined && seenNames !== undefined) {
+      for (const entry of entries) {
         checkPageEntryUniqueness(entry, seenNodes, seenNames)
       }
     }
@@ -198,11 +209,11 @@ function checkPageEntryUniqueness(
   seenNames: Set<string>,
 ): void {
   if (seenNodes.has(entry.idText)) {
-    throw new CatalogPageValidationError('Catalog directory repeats a node identity')
+    throw new CatalogProtocolError('Catalog directory repeats a node identity')
   }
   const nameKey = catalogNameCollisionKey(entry.name)
   if (seenNames.has(nameKey)) {
-    throw new CatalogPageValidationError('Catalog directory repeats a portable sibling name')
+    throw new CatalogProtocolError('Catalog directory repeats a portable sibling name')
   }
   seenNodes.add(entry.idText)
   seenNames.add(nameKey)

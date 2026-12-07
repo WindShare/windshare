@@ -6,10 +6,8 @@ import {
   DEFAULT_BROWSE_CACHE_MAX_BYTES,
   DEFAULT_BROWSE_CACHE_MAX_CURSORS,
 } from '../../src/catalog/browse-cache'
-import {
-  CatalogPageValidationError,
-  DirectoryPageChainValidator,
-} from '../../src/catalog/page-validator'
+import { CatalogProtocolError } from '../../src/catalog/errors'
+import { DirectoryPageChainValidator } from '../../src/catalog/page-validator'
 import type { CatalogEntry, CatalogPage } from '../../src/catalog/records'
 
 const SYNTHETIC_ROOT_ID = 'root-synthetic-id'
@@ -191,7 +189,7 @@ describe('CatalogBrowseCache', () => {
     expect(cache.getCursorFor('dir', 2)?.nextPageIndex).toBe(2)
 
     // Any conflicting generation for the same directory is rejected without mutating cached state.
-    expect(() => cache.recordPage(g2[0]!.page, g2[0]!.validator)).toThrow(CatalogPageValidationError)
+    expect(() => cache.recordPage(g2[0]!.page, g2[0]!.validator)).toThrow(CatalogProtocolError)
     expect(cache.cachedPages('dir').map(page => `${page.generationText}#${page.pageIndex}`)).toEqual([
       'gen-1#0',
       'gen-1#1',

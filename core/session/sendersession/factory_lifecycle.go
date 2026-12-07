@@ -116,6 +116,7 @@ func (factory *Factory) runTerminal(message string) {
 	factory.mu.Lock()
 	clear(factory.authKey)
 	clear(factory.privateKey)
+	factory.rootCatalogPreload = RootCatalogPreloadState{}
 	factory.authKey = nil
 	factory.privateKey = nil
 	factory.catalog = nil

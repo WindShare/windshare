@@ -1,7 +1,9 @@
 import { CatalogBrowseCache, type CatalogBrowseCacheLimits } from './browse-cache'
 import { encodeBase64Url } from '../crypto/bytes'
+import { ProtocolViolationError } from '../protocol/error'
 import {
   CatalogClientError,
+  CatalogProtocolError,
   CatalogProtocolViolation,
   DirectoryFailureError,
 } from './errors'
@@ -12,10 +14,7 @@ import {
   type CatalogPageStore,
   type CommittedDirectory,
 } from './page-store'
-import {
-  CatalogPageValidationError,
-  type DirectoryPageChainValidator,
-} from './page-validator'
+import type { DirectoryPageChainValidator } from './page-validator'
 import type {
   CatalogPage,
   DirectoryFailure,
@@ -164,8 +163,8 @@ export class CatalogState {
     try {
       validator.accept(page)
     } catch (error) {
-      if (error instanceof CatalogPageValidationError) {
-        throw new CatalogProtocolViolation(new CatalogClientError(error.message, { cause: error }))
+      if (error instanceof ProtocolViolationError) {
+        throw new CatalogProtocolViolation(error)
       }
       throw error
     }
@@ -179,13 +178,13 @@ export class CatalogState {
     const committed = this.store.loadDirectory(directoryIdText)
     if (committed !== undefined && committed.generationText !== page.generationText) {
       throw new CatalogProtocolViolation(
-        new CatalogClientError('Catalog directory switched generation within the same share instance'),
+        new CatalogProtocolError('Catalog directory switched generation within the same share instance'),
       )
     }
     const observed = this.#observedGenerations.get(directoryIdText)
     if (observed !== undefined && observed !== page.generationText) {
       throw new CatalogProtocolViolation(
-        new CatalogClientError('Catalog directory switched generation within the same share instance'),
+        new CatalogProtocolError('Catalog directory switched generation within the same share instance'),
       )
     }
   }

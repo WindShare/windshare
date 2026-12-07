@@ -14,7 +14,7 @@ import {
 } from './entry-lookup'
 import {
   awaitWithAbort,
-  CatalogClientError,
+  CatalogProtocolError,
   CatalogProtocolViolation,
   DirectoryFailureError,
   type CatalogOperationClient,
@@ -47,6 +47,7 @@ export type {
 export type { CatalogEntryMatch } from './entry-lookup'
 export {
   CatalogClientError,
+  CatalogProtocolError,
   DirectoryFailureError,
   type CatalogOperationClient,
   type CatalogRequestOptions,
@@ -375,7 +376,7 @@ export class CatalogClient {
     const commitIfComplete = (expectedPageCount: number): CommittedDirectory => {
       if (terminalPage === undefined || !terminalPage.terminal) {
         throw new CatalogProtocolViolation(
-          new CatalogClientError('Catalog directory has no terminal page within its limit'),
+          new CatalogProtocolError('Catalog directory has no terminal page within its limit'),
         )
       }
       const committed = Object.freeze({
@@ -472,7 +473,7 @@ export class CatalogClient {
           signal.throwIfAborted()
           if (opened.kind !== 'page') {
             throw new CatalogProtocolViolation(
-              new CatalogClientError('Unexpected directory failure on continuation page'),
+              new CatalogProtocolError('Unexpected directory failure on continuation page'),
             )
           }
           acceptPage(opened.page)

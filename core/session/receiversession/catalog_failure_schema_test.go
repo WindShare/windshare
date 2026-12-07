@@ -405,7 +405,9 @@ func TestStaleDirectoryFailureClassifiesAsCatalogDirectoryStale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cursor, err := deps.OpenDirectoryPagesLive(context.Background(), fixture.directoryID)
+	cursor, err := deps.OpenDirectoryPagesWithPolicy(
+		context.Background(), fixture.directoryID, catalog.PageReadOnDemand, DirectoryCacheBypass,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}

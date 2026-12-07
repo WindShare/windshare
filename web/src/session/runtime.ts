@@ -17,6 +17,7 @@ import {
 } from './lane-codec'
 import {
   establishReceiver,
+  type EstablishedReceiver,
   laneAdmissionIdentity,
   readLaneAdmission,
   LaneAdmissionRejectedError,
@@ -64,21 +65,23 @@ import type { SessionKeys } from './transcript'
 
 const MAXIMUM_OPERATION_WINDOW_RETRIES = 3
 
-export { SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS } from './lane-admission'
-
 export {
+  SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS,
   LaneAdmissionRejectedError,
   LaneAdmissionTransportError,
   LaneInstallationError,
-} from './lane-admission'
-export type {
-  LaneAdmissionResult,
-  LaneAdoptionOptions,
-  LaneGrantRequestOptions,
+  type LaneAdmissionResult,
+  type LaneAdoptionOptions,
+  type LaneGrantRequestOptions,
 } from './lane-admission'
 export * from './lane-runtime'
 export * from './operation-router'
 export * from './runtime-types'
+
+export interface ConnectedReceiverSession<T = undefined> {
+  readonly session: ReceiverSessionRuntime
+  readonly preloadedRoot: T | undefined
+}
 
 export class ReceiverSessionRuntime {
   readonly descriptor: ShareDescriptor
@@ -98,12 +101,8 @@ export class ReceiverSessionRuntime {
   #closed = false
   #closeTask: Promise<void> | undefined
 
-  private constructor(
-    options: ReceiverSessionOptions,
-    keys: SessionKeys,
-    receiverInstanceId: Uint8Array,
-    reader: ReadableStreamDefaultReader<Uint8Array>,
-  ) {
+  private constructor(options: ReceiverSessionOptions, established: EstablishedReceiver) {
+    const { keys, receiverInstanceId, reader } = established
     this.descriptor = options.descriptor
     this.keys = keys
     this.protocolSessionIdentity = createProtocolSessionIdentity(keys.protocolSessionId)
@@ -122,8 +121,10 @@ export class ReceiverSessionRuntime {
     this.#attach(options.initialChannel, reader, keys.initialLaneId, keys.initialLaneEpoch)
   }
 
-  static async connect(options: ReceiverSessionOptions): Promise<ReceiverSessionRuntime> {
-    return establishReceiver(options, (keys, instance, reader) => new ReceiverSessionRuntime(options, keys, instance, reader))
+  static async connect<T = never>(options: ReceiverSessionOptions<T>): Promise<ConnectedReceiverSession<T>> {
+    return establishReceiver(options, (established, preloadedRoot) =>
+      Object.freeze({ session: new ReceiverSessionRuntime(options, established), preloadedRoot }),
+    )
   }
 
   classifyCapacityWait(laneId: number, cause: unknown, laneEpoch?: number): unknown {
@@ -140,6 +141,8 @@ export class ReceiverSessionRuntime {
     return this.#closed
   }
 
+  get hasAttachedLanes(): boolean { return this.#lanes.size > 0 }
+
   availableLaneIds(): readonly number[] {
     return Object.freeze([...this.#lanes.values()].filter(lane => lane.available).map(lane => lane.id))
   }
@@ -153,8 +156,6 @@ export class ReceiverSessionRuntime {
       if (lane.available) lane.probeLiveness(options)
     }
   }
-
-  get hasAttachedLanes(): boolean { return this.#lanes.size > 0 }
 
   operationCorrelation(operation: SessionOperation): ProtocolCorrelation {
     const laneId = this.#operationLanes.get(operation as OperationQueue)

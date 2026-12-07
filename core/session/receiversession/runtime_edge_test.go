@@ -319,6 +319,7 @@ func sendValidClientHello(t *testing.T, channel *memoryChannel, config senderses
 		bytes.Repeat([]byte{seed + 1}, protocolsession.HandshakeNonceBytes),
 		private.PublicKey(),
 		config.SessionAuthKey,
+		protocolsession.ClientHelloFlagsNone,
 	)
 	if err != nil {
 		t.Fatal(err)

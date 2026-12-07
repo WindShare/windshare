@@ -18,6 +18,7 @@ import {
   planSingleFileDownload,
 } from '../../src/application/receive/single-file'
 import type { BrowseDirectory, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
+import { CatalogPageStoreError } from '../../src/catalog/page-store'
 import { SelectionPolicy, type FrozenSelectionPolicy } from '../../src/catalog/selection'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import type { BrowserOutputWindow, OutputSessionHandle } from '../../src/output/backends/contract'
@@ -216,6 +217,10 @@ describe('receive admission and coordinator', () => {
     expect(mapReceiverFailure(failure, () => 'detail')).toEqual(expected)
     expect(transferFailureReason(failure)).toBe('relay-access-denied')
     expect(transferFailureReason(new AggregateError([denied, new Error('offline')]))).toBe('error')
+
+    const budgetFailure = new CatalogPageStoreError('resource-limit', 'Catalog cache exceeded its budget')
+    expect(joinFailure(budgetFailure, 'detail')).toEqual({ kind: 'browserCatalogLimit', detail: 'detail' })
+    expect(mapReceiverFailure(budgetFailure, () => 'detail')).toEqual({ kind: 'browserCatalogLimit', detail: 'detail' })
   })
 
   it('invokes showDirectoryPicker synchronously inside startDownload before returning', async () => {

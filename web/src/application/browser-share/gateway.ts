@@ -4,7 +4,12 @@ import {
   CatalogClient,
   type CatalogScanProgressListener,
 } from '../../catalog/client'
+import {
+  MemoryCatalogPageStore,
+  type CatalogPageStore,
+} from '../../catalog/page-store'
 import { type CatalogEntry, type CatalogPage, type ShareDescriptor } from '../../catalog/records'
+import { decodePreloadedRootPage, seedPreloadedRootPage } from '../../catalog/root-preload'
 import {
   SelectionPolicy,
   type FrozenSelectionPolicy,
@@ -308,6 +313,7 @@ export interface BrowserReceiverGatewayOptions {
   readonly network?: Pick<BuiltinNetwork, 'resolve' | 'icePool'>
   readonly relayBases?: readonly string[]
   readonly policy?: ConnectivityPolicy
+  readonly createCatalogStore?: () => CatalogPageStore
   readonly offersFactory?: () => OfferChannelFactory
   readonly nativePeerUsable?: () => boolean
   readonly protocolTrace?: ProtocolTraceSource
@@ -323,6 +329,7 @@ export class BrowserReceiverGateway {
   readonly #network: Pick<BuiltinNetwork, 'resolve' | 'icePool'>
   readonly #relayBases: readonly string[] | undefined
   readonly #policy: ConnectivityPolicy
+  readonly #createCatalogStore: () => CatalogPageStore
   readonly #offersFactory: (() => OfferChannelFactory) | undefined
   readonly #nativePeerUsable: (() => boolean) | undefined
   readonly #protocolTrace: ProtocolTraceSource | undefined
@@ -341,6 +348,7 @@ export class BrowserReceiverGateway {
     this.#network = options.network ?? new BuiltinNetwork()
     this.#relayBases = options.relayBases === undefined ? undefined : receiverRelayBases(options.relayBases)
     this.#policy = options.policy ?? 'auto'
+    this.#createCatalogStore = options.createCatalogStore ?? (() => new MemoryCatalogPageStore())
     this.#offersFactory = options.offersFactory
     this.#nativePeerUsable = options.nativePeerUsable
     this.#protocolTrace = options.protocolTrace
@@ -360,19 +368,35 @@ export class BrowserReceiverGateway {
     let relay: RelayReceiverConnection | undefined
     let session: ReceiverSessionRuntime | undefined
     let catalog: CatalogClient | undefined
+    let store: CatalogPageStore | undefined
     let supervisor: ReceiverReconnectSupervisor | undefined
     let sessionFactory: BrowserSessionFactory | undefined
     try {
       capability = await capabilityFromInput(input, pageUrl)
       signal?.throwIfAborted()
-      const resolved = this.#resolveRelays(capability, recovery.onReport)
+      const { onReport, ...initialJoinOptions } = recovery
+      const resolved = this.#resolveRelays(capability, onReport)
       report = resolved.report
       reportAdopted = resolved.reportAdopted
-      const initial = await joinBrowserRelays(resolved.relayBases, capability,
-        signal ?? new AbortController().signal, this.#protocolTrace, recovery)
+      const initial = await joinBrowserRelays({
+        ...initialJoinOptions,
+        relayBases: resolved.relayBases,
+        capability,
+        signal: signal ?? new AbortController().signal,
+        decodeRootPreload: decodePreloadedRootPage,
+        ...(this.#protocolTrace === undefined ? {} : { protocolTrace: this.#protocolTrace }),
+      })
       relay = initial.relay
       session = initial.session
       const descriptor = initial.descriptor
+      signal?.throwIfAborted()
+      // Create and seed the share's catalog store once after handshake selection
+      // wins so local storage or budget failures never trigger relay retries or
+      // masquerade as remote catalog_invalid protocol rejections.
+      store = this.#createCatalogStore()
+      if (initial.preloadedRoot !== undefined) {
+        seedPreloadedRootPage(store, descriptor, initial.preloadedRoot, signal)
+      }
       signal?.throwIfAborted()
       const recoveryIdentity = [
         capability.shareId,
@@ -407,6 +431,7 @@ export class BrowserReceiverGateway {
       catalog = new CatalogClient({
         descriptor,
         operations: supervisor.catalogOperations,
+        store,
       })
       signal?.throwIfAborted()
       return new JoinedBrowserShare({
@@ -420,6 +445,7 @@ export class BrowserReceiverGateway {
       await cleanupFailedJoin({
         report: !reportAdopted || signal?.aborted ? report : undefined,
         catalog,
+        store,
         supervisor,
         session,
         relay,
@@ -461,6 +487,7 @@ function freezeBrowsePage(directory: BrowseDirectory, page: CatalogPage): Browse
 async function cleanupFailedJoin(resources: {
   readonly report: ShareReport | undefined
   readonly catalog: CatalogClient | undefined
+  readonly store: CatalogPageStore | undefined
   readonly supervisor: ReceiverReconnectSupervisor | undefined
   readonly session: ReceiverSessionRuntime | undefined
   readonly relay: RelayReceiverConnection | undefined
@@ -472,7 +499,7 @@ async function cleanupFailedJoin(resources: {
     // The join failure remains the actionable cause; cleanup continues below.
   }
   try {
-    resources.catalog?.close()
+    (resources.catalog ?? resources.store)?.close()
   } catch {
     // The join failure remains the actionable cause; all other resources are
     // still closed below so a failed storage close cannot interrupt cleanup.

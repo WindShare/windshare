@@ -476,7 +476,7 @@ func TestReceiveSessionMultiPageBrowseReusesCursorInO1(t *testing.T) {
 	ch := receiverPipe
 	pipeMu.Unlock()
 
-	for wantPage := uint32(0); wantPage < 3; wantPage++ {
+	for wantPage := range uint32(3) {
 		before := ch.sentCount.Load()
 		page, err := session.ListDirectoryPage(ctx, wideID, wantPage, false)
 		if err != nil {

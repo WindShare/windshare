@@ -1,7 +1,5 @@
-import {
-  CatalogPageValidationError,
-  type DirectoryPageChainValidator,
-} from './page-validator'
+import { CatalogProtocolError } from './errors'
+import type { DirectoryPageChainValidator } from './page-validator'
 import {
   CATALOG_PAGE_ENTRIES,
   MAX_CATALOG_PAYLOAD_BYTES,
@@ -191,7 +189,7 @@ export class CatalogBrowseCache {
       existing.generationText !== '' &&
       existing.generationText !== page.generationText
     ) {
-      throw new CatalogPageValidationError(
+      throw new CatalogProtocolError(
         'Catalog directory switched generation within the same share instance',
       )
     }

@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import {
   CatalogClient,
   CatalogClientError,
+  CatalogProtocolError,
   DirectoryFailureError,
 } from '../../src/catalog/client'
 import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
@@ -399,7 +400,7 @@ describe('queued and protocol-checked browse flight invalidation', () => {
       releaseBadPage1.resolve()
       await expect(inFlightPage1).rejects.toBeInstanceOf(CatalogClientError)
       expect(protocolFailures).toHaveLength(1)
-      expect(protocolFailures[0]).toBeInstanceOf(CatalogClientError)
+      expect(protocolFailures[0]).toBeInstanceOf(CatalogProtocolError)
     } finally {
       sessionA.cancel()
       sessionB.cancel()

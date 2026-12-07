@@ -2,7 +2,9 @@ package receiversession
 
 import (
 	"context"
-	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/framechannel"
@@ -41,17 +43,22 @@ func TestReceiverHandshakeValidationUsesTerminalProtocolBoundary(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					// X25519 accepts this encoded public key but rejects it during
-					// agreement, after the sender's signature has authenticated it.
-					lowOrder, err := ecdh.X25519().NewPublicKey(make([]byte, protocolsession.X25519KeyBytes))
-					if err != nil {
-						return err
-					}
-					response, err := protocolsession.NewServerHello(hello, make([]byte, protocolsession.HandshakeNonceBytes), lowOrder, 1, sender.SenderPrivateKey)
-					if err != nil {
-						return err
-					}
-					payload := response.Encoded()
+					// Build a raw sender-signed ServerHello carrying an all-zero low-order
+					// X25519 public key so ParseServerHello authenticates the signature and
+					// X25519 agreement fails afterwards.
+					clientDigest := sha256.Sum256(hello.Encoded())
+					body := make([]byte, 0, protocolsession.ServerHelloBodySize)
+					body = append(body, "WS2S"...)
+					body = append(body, protocolsession.WireVersion)
+					body = append(body, clientDigest[:]...)
+					body = append(body, make([]byte, protocolsession.HandshakeNonceBytes)...)
+					body = append(body, make([]byte, protocolsession.X25519KeyBytes)...)
+					body = binary.BigEndian.AppendUint32(body, 1)
+					body = binary.BigEndian.AppendUint32(body, 0)
+					body = binary.BigEndian.AppendUint32(body, 0)
+					bodyDigest := sha256.Sum256(body)
+					sig := ed25519.Sign(sender.SenderPrivateKey, append([]byte("windshare/v2 server-hello\x00"), bodyDigest[:]...))
+					payload := append(body, sig...)
 					if test.name == "wire_version" {
 						const wireVersionOffset = 4
 						payload[wireVersionOffset]++

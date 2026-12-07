@@ -1,3 +1,4 @@
+import { ProtocolViolationError } from '../protocol/error'
 import type { CatalogPageRequest, DirectoryFailure } from './records'
 
 export interface CatalogScanProgress {
@@ -34,6 +35,20 @@ export class DirectoryFailureError extends Error {
     super(`Directory scan failed with authenticated code 0x${failure.code.toString(16)}`)
     this.name = 'DirectoryFailureError'
     this.failure = failure
+  }
+}
+
+/**
+ * Raised when an authenticated catalog payload or directory page violates
+ * catalog-layer protocol invariants (canonical entry ordering, synthetic-root
+ * non-cycle, unique node identities, portable sibling names, chain linkage,
+ * single-generation consistency, or single-page preload shape) rather than
+ * low-level CBOR wire encoding.
+ */
+export class CatalogProtocolError extends ProtocolViolationError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'CatalogProtocolError'
   }
 }
 

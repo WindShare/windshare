@@ -75,9 +75,11 @@ type ProtocolOperationObservation struct {
 	BlockWait               contentflow.BlockWaitTimeout
 }
 
+// ProtocolObservation is implemented by both handshake-scoped and
+// operation-scoped session facts emitted on the shared protocol stream.
+// Operation-scoped facts additionally expose Correlation().
 type ProtocolObservation interface {
 	DiagnosticRecord() diagnostics.Record
-	Correlation() ProtocolObservationCorrelation
 	ObservedAt() time.Time
 	protocolObservation()
 }

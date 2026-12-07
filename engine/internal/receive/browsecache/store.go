@@ -127,6 +127,30 @@ func (s *Store) Get(directory catalog.DirectoryID, pageIndex uint32) (catalog.Ca
 	return cached.page, true
 }
 
+// SeedPage pre-populates a complete single-page directory snapshot (such as the
+// synthetic root delivered in ServerHello) when the directory is not already
+// tracked by Store. Subsequent forceRefresh fetches still replace the seeded
+// entry because their sequence numbers start at 1.
+func (s *Store) SeedPage(page catalog.CatalogPage) bool {
+	directory := page.DirectoryID()
+	if s == nil || directory.IsZero() || page.Generation().IsZero() ||
+		page.PageIndex() != 0 || page.PageCount() != 1 || !page.Terminal() {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.dirs[directory] != nil {
+		return false
+	}
+	dir := s.ensureDirLocked(directory)
+	dir.hasGeneration = true
+	dir.generation = page.Generation()
+	dir.pageCount = 1
+	s.storePagesLocked(dir, []catalog.CatalogPage{page})
+	s.pruneDirLocked(directory)
+	return dir.inPageCache
+}
+
 // BeginFetch registers one live fetch and exclusively checks out a reusable
 // forward cursor when !forceRefresh and a parked cursor can advance to
 // targetPage. A forceRefresh leaves existing cached pages, prefetch, and
@@ -198,7 +222,6 @@ func (s *Store) CommitFetch(
 	prefetch PrefetchSink,
 	maxPrefetchBytes uint64,
 ) (keptCursor bool, err error) {
-	var toClose []catalog.DirectoryPageCursor
 	directory := target.DirectoryID()
 	if token != nil && !token.directory.IsZero() {
 		directory = token.directory
@@ -206,12 +229,14 @@ func (s *Store) CommitFetch(
 
 	s.mu.Lock()
 	s.releaseTokenLocked(token)
+	var ctxErr error
 	if ctx != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			s.pruneDirLocked(directory)
-			s.mu.Unlock()
-			return false, ctxErr
-		}
+		ctxErr = ctx.Err()
+	}
+	if ctxErr != nil {
+		s.pruneDirLocked(directory)
+		s.mu.Unlock()
+		return false, ctxErr
 	}
 	if s.closed || len(fetched) == 0 {
 		s.pruneDirLocked(directory)
@@ -220,23 +245,50 @@ func (s *Store) CommitFetch(
 	}
 
 	dir := s.ensureDirLocked(directory)
-	targetGen := target.Generation()
-	if token != nil {
-		if token.startSeq < dir.refreshCommitSeq {
-			s.pruneDirLocked(directory)
-			s.mu.Unlock()
-			return false, nil
-		}
-		if dir.hasGeneration && dir.generation != targetGen && token.originSeq < dir.generationOriginSeq {
-			s.pruneDirLocked(directory)
-			s.mu.Unlock()
-			return false, nil
-		}
+	if isStaleCommit(dir, token, target.Generation()) {
+		s.pruneDirLocked(directory)
+		s.mu.Unlock()
+		return false, nil
 	}
 
+	isNewest, replacePages := applyCommitMetadata(dir, token, target)
+	if replacePages {
+		s.clearDirPagesLocked(dir)
+		dir.pageCount = target.PageCount()
+	}
+	s.storePagesLocked(dir, fetched)
+	s.syncPrefetchLocked(dir, target, prefetch, maxPrefetchBytes)
+
+	var toClose []catalog.DirectoryPageCursor
+	if isNewest {
+		keptCursor, toClose = s.updateParkedCursorLocked(dir, token, target, cursor, nextIndex)
+	}
+
+	s.pruneDirLocked(directory)
+	s.mu.Unlock()
+	closeCursors(toClose)
+	return keptCursor, nil
+}
+
+func isStaleCommit(dir *dirState, token *FetchToken, targetGen catalog.DirectoryGeneration) bool {
+	if token == nil {
+		return false
+	}
+	if token.startSeq < dir.refreshCommitSeq {
+		return true
+	}
+	return dir.hasGeneration && dir.generation != targetGen && token.originSeq < dir.generationOriginSeq
+}
+
+func applyCommitMetadata(
+	dir *dirState,
+	token *FetchToken,
+	target catalog.CatalogPage,
+) (isNewest, replacePages bool) {
+	targetGen := target.Generation()
 	genChanged := dir.hasGeneration && dir.generation != targetGen
 	firstOrNewGen := !dir.hasGeneration || genChanged
-	isNewest := token == nil || firstOrNewGen || token.startSeq > dir.lastCommitSeq
+	isNewest = token == nil || firstOrNewGen || token.startSeq > dir.lastCommitSeq
 
 	if firstOrNewGen {
 		dir.hasGeneration = true
@@ -257,72 +309,86 @@ func (s *Store) CommitFetch(
 	if token != nil && token.forceRefresh && token.startSeq > dir.refreshCommitSeq {
 		dir.refreshCommitSeq = token.startSeq
 	}
+	replacePages = genChanged || dir.pageCount != target.PageCount() || (token != nil && token.forceRefresh && isNewest)
+	return isNewest, replacePages
+}
 
-	replacePages := genChanged || dir.pageCount != target.PageCount() || (token != nil && token.forceRefresh && isNewest)
-	if replacePages {
-		s.clearDirPagesLocked(dir)
-		dir.pageCount = target.PageCount()
+// syncPrefetchLocked runs inside Store.mu so concurrent commits on the same
+// directory cannot reorder RecordPrefetchedDirectory and
+// InvalidatePrefetchedDirectoryGeneration across generations.
+func (s *Store) syncPrefetchLocked(
+	dir *dirState,
+	target catalog.CatalogPage,
+	prefetch PrefetchSink,
+	maxPrefetchBytes uint64,
+) {
+	if prefetch == nil {
+		return
 	}
-	s.storePagesLocked(dir, fetched)
-
-	// Invoke prefetch synchronization inside Store.mu so concurrent commits on
-	// the same directory cannot reorder RecordPrefetchedDirectory and
-	// InvalidatePrefetchedDirectoryGeneration across generations.
-	if prefetch != nil {
-		if target.Terminal() {
-			if fullPages, ok := s.completePagesLocked(dir, targetGen, target.PageCount(), maxPrefetchBytes); ok {
-				prefetch.RecordPrefetchedDirectory(directory, fullPages)
-			} else {
-				prefetch.InvalidatePrefetchedDirectoryGeneration(directory, targetGen)
-			}
-		} else {
-			prefetch.InvalidatePrefetchedDirectoryGeneration(directory, targetGen)
+	targetGen := target.Generation()
+	if target.Terminal() {
+		if fullPages, ok := s.completePagesLocked(dir, targetGen, target.PageCount(), maxPrefetchBytes); ok {
+			prefetch.RecordPrefetchedDirectory(dir.directory, fullPages)
+			return
 		}
 	}
+	prefetch.InvalidatePrefetchedDirectoryGeneration(dir.directory, targetGen)
+}
 
-	if isNewest {
-		if target.Terminal() {
-			if dir.cursor != nil {
-				toClose = append(toClose, dir.cursor.cursor)
-				dir.cursor = nil
-				s.cursorCount--
-			}
-		} else if cursor != nil {
-			if dir.cursor != nil {
-				toClose = append(toClose, dir.cursor.cursor)
-				dir.cursor = nil
-				s.cursorCount--
-			}
-			for s.cursorCount >= s.maxCursorsLimitLocked() {
-				evicted := s.evictOldestCursorLocked()
-				if evicted == nil {
-					break
-				}
-				toClose = append(toClose, evicted)
-			}
-			s.clock++
-			var startSeq, originSeq uint64
-			if token != nil {
-				startSeq = token.startSeq
-				originSeq = token.originSeq
-			}
-			dir.cursor = &parkedCursor{
-				cursor:     cursor,
-				generation: targetGen,
-				nextIndex:  nextIndex,
-				startSeq:   startSeq,
-				originSeq:  originSeq,
-				touched:    s.clock,
-			}
-			s.cursorCount++
-			keptCursor = true
+func (s *Store) updateParkedCursorLocked(
+	dir *dirState,
+	token *FetchToken,
+	target catalog.CatalogPage,
+	cursor catalog.DirectoryPageCursor,
+	nextIndex uint32,
+) (bool, []catalog.DirectoryPageCursor) {
+	if target.Terminal() {
+		if prev := s.detachDirCursorLocked(dir); prev != nil {
+			return false, []catalog.DirectoryPageCursor{prev}
 		}
+		return false, nil
+	}
+	if cursor == nil {
+		return false, nil
 	}
 
-	s.pruneDirLocked(directory)
-	s.mu.Unlock()
-	closeCursors(toClose)
-	return keptCursor, nil
+	var toClose []catalog.DirectoryPageCursor
+	if prev := s.detachDirCursorLocked(dir); prev != nil {
+		toClose = append(toClose, prev)
+	}
+	for s.cursorCount >= s.maxCursorsLimitLocked() {
+		evicted := s.evictOldestCursorLocked()
+		if evicted == nil {
+			break
+		}
+		toClose = append(toClose, evicted)
+	}
+	s.clock++
+	var startSeq, originSeq uint64
+	if token != nil {
+		startSeq = token.startSeq
+		originSeq = token.originSeq
+	}
+	dir.cursor = &parkedCursor{
+		cursor:     cursor,
+		generation: target.Generation(),
+		nextIndex:  nextIndex,
+		startSeq:   startSeq,
+		originSeq:  originSeq,
+		touched:    s.clock,
+	}
+	s.cursorCount++
+	return true, toClose
+}
+
+func (s *Store) detachDirCursorLocked(dir *dirState) catalog.DirectoryPageCursor {
+	if dir.cursor == nil {
+		return nil
+	}
+	detached := dir.cursor.cursor
+	dir.cursor = nil
+	s.cursorCount--
+	return detached
 }
 
 func (s *Store) Close() {
@@ -399,9 +465,7 @@ func (s *Store) evictOldestCursorLocked() catalog.DirectoryPageCursor {
 	if oldest == nil {
 		return nil
 	}
-	evicted := oldest.cursor.cursor
-	oldest.cursor = nil
-	s.cursorCount--
+	evicted := s.detachDirCursorLocked(oldest)
 	s.pruneDirLocked(oldest.directory)
 	return evicted
 }

@@ -134,23 +134,16 @@ func TestReceiverRuntimeCrossScopeOperationErrorIsRemoteSessionUnsafe(t *testing
 	if _, err := io.ReadFull(rand.Reader, senderNonce); err != nil {
 		t.Fatal(err)
 	}
-	serverHello, err := protocolsession.NewServerHello(
+	serverHello, senderKeys, err := protocolsession.SealServerHello(
 		clientHello,
 		senderNonce,
-		senderEphemeral.PublicKey(),
+		senderEphemeral,
 		receiverRuntimeScopeInitialLaneID,
 		registration.SenderPrivateKey,
+		sessionAuthKey,
+		protocolsession.PreloadedRootCatalog{},
 	)
 	clear(senderNonce)
-	if err != nil {
-		t.Fatal(err)
-	}
-	senderKeys, err := protocolsession.DeriveSenderSession(
-		senderEphemeral,
-		sessionAuthKey,
-		clientHello,
-		serverHello,
-	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -452,23 +445,16 @@ func TestReceiverRuntimeOperationRetryRemainsAttemptTransientAndAllowsFreshRetry
 	if _, err := io.ReadFull(rand.Reader, senderNonce); err != nil {
 		t.Fatal(err)
 	}
-	serverHello, err := protocolsession.NewServerHello(
+	serverHello, senderKeys, err := protocolsession.SealServerHello(
 		clientHello,
 		senderNonce,
-		senderEphemeral.PublicKey(),
+		senderEphemeral,
 		receiverRuntimeScopeInitialLaneID,
 		registration.SenderPrivateKey,
+		sessionAuthKey,
+		protocolsession.PreloadedRootCatalog{},
 	)
 	clear(senderNonce)
-	if err != nil {
-		t.Fatal(err)
-	}
-	senderKeys, err := protocolsession.DeriveSenderSession(
-		senderEphemeral,
-		sessionAuthKey,
-		clientHello,
-		serverHello,
-	)
 	if err != nil {
 		t.Fatal(err)
 	}

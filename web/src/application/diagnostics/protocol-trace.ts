@@ -7,6 +7,7 @@ import type {
   ConnectionRecoveryTraceEvent,
   ContentRetryTraceEvent,
   ContentSchedulingTraceEvent,
+  HandshakeRootPreloadTraceEvent,
   LeaseRetirementTraceEvent,
   ProtocolErrorContent,
   ProtocolTraceEvent,
@@ -67,6 +68,8 @@ export function projectProtocolTraceEvent(event: ProtocolTraceEvent): TraceEntry
   const correlation = projectCorrelation(event.correlation)
   const envelope = correlation === undefined ? {} : { correlation }
   switch (event.eventName) {
+    case 'handshake_root_preload':
+      return { event: event.eventName, ...envelope, payload: projectHandshakeRootPreload(event) }
     case 'connection_recovery':
       return { event: event.eventName, ...envelope, payload: projectConnectionRecovery(event) }
     case 'relay_heartbeat':
@@ -318,6 +321,29 @@ function projectLeaseRetirement(event: LeaseRetirementTraceEvent): Readonly<Reco
     return { ...base, reason: event.reason, failure_detail: formatFailure(event.failure) }
   }
   return base
+}
+
+function projectHandshakeRootPreload(
+  event: HandshakeRootPreloadTraceEvent,
+): Readonly<Record<string, unknown>> {
+  const base = {
+    role: 'receiver',
+    requested: event.requested,
+    outcome: event.outcome,
+    handshake_rtt_ms: Math.max(0, Math.round(event.handshakeRttMilliseconds)),
+  }
+  switch (event.outcome) {
+    case 'admitted':
+      return { ...base, ciphertext_bytes: String(event.ciphertextBytes) }
+    case 'omitted':
+      return { ...base, omission_reason: event.omissionReason }
+    case 'rejected':
+      return {
+        ...base,
+        failure_reason: event.failureReason,
+        ...(event.ciphertextBytes === undefined ? {} : { ciphertext_bytes: String(event.ciphertextBytes) }),
+      }
+  }
 }
 
 function projectSenderVerification(event: SenderVerificationTraceEvent): Readonly<Record<string, unknown>> {

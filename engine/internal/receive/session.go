@@ -268,6 +268,9 @@ func (s *Session) activateInitialSession(
 		return s.sessionCompletion(ctx.Err(), task.OutcomeFailed, task.FailureLocal, err, s.teardown(), metrics.Snapshot(true)), true
 	}
 	continuation.BindDownloadMetrics(metrics)
+	if rootPage, ok := initial.runtime.PreloadedRootPage(); ok {
+		s.browse.SeedPage(rootPage)
+	}
 
 	descriptor := initial.runtime.Descriptor()
 	s.mu.Lock()

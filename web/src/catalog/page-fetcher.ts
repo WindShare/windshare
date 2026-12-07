@@ -1,9 +1,10 @@
 import type { CatalogBrowseCacheLimits } from './browse-cache'
 import { encodeBase64Url } from '../crypto/bytes'
-import { CborError } from '../protocol/cbor'
+import { ProtocolViolationError } from '../protocol/error'
 import { CatalogState } from './catalog-state'
 import {
   CatalogClientError,
+  CatalogProtocolError,
   CatalogProtocolViolation,
   type CatalogOperationClient,
   type CatalogScanProgress,
@@ -533,7 +534,7 @@ export class CatalogPageFetcher {
       signal.throwIfAborted()
       if (opened.kind === 'failure' && request.pageIndex !== 0) {
         throw new CatalogProtocolViolation(
-          new CatalogClientError('Unexpected directory failure on continuation page'),
+          new CatalogProtocolError('Unexpected directory failure on continuation page'),
         )
       }
       if (opened.kind === 'page') {
@@ -563,7 +564,7 @@ export class CatalogPageFetcher {
     signal.throwIfAborted()
     if (payload.byteLength === 0 || payload.byteLength > MAX_CATALOG_PAYLOAD_BYTES) {
       throw new CatalogProtocolViolation(
-        new CatalogClientError('Catalog payload exceeded its spool admission'),
+        new CatalogProtocolError('Catalog payload exceeded its spool admission'),
       )
     }
     try {
@@ -572,7 +573,7 @@ export class CatalogPageFetcher {
       return opened
     } catch (error) {
       signal.throwIfAborted()
-      if (error instanceof CborError) {
+      if (error instanceof ProtocolViolationError) {
         throw new CatalogProtocolViolation(error)
       }
       throw error
