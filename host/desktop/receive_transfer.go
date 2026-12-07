@@ -48,8 +48,6 @@ type receiveTransferRecord struct {
 	destinationAdjusted   bool
 	createdAt             time.Time
 	receiveOpID           receivecontract.OperationID
-	blockingOpID          receivecontract.OperationID
-	reconcilingBlocked    bool
 	state                 ReceiveTransferState
 	contentPath           engine.ContentPath
 	discoveredFiles       uint64
@@ -87,7 +85,7 @@ type receiveTransferRecord struct {
 }
 
 func (tr *receiveTransferRecord) running() bool {
-	return tr.admitting || tr.task != nil || tr.reconcilingBlocked
+	return tr.admitting || tr.task != nil
 }
 
 func (a *Application) receiveDownloadLocked(request Request) error {
@@ -213,6 +211,10 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if tr.attention != "" {
 		return receiveNeedsAttentionError()
 	}
+	if tr.needsInspection && !tr.hasRetainedCheckpoint &&
+		tr.err != nil && tr.err.EngineCode == string(engine.FailureOutputNeedsAttention) {
+		return receiveNeedsAttentionError()
+	}
 	if tr.state == ReceiveTransferCompleted {
 		return errors.New("receive transfer is already completed")
 	}
@@ -258,6 +260,12 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	}
 	if tr.attention != "" {
 		return receiveNeedsAttentionError()
+	}
+	if tr.needsInspection && !tr.hasRetainedCheckpoint {
+		if tr.err != nil && tr.err.EngineCode == string(engine.FailureOutputNeedsAttention) {
+			return receiveNeedsAttentionError()
+		}
+		return errors.New("receive transfer requires inspection before redownloading")
 	}
 	if hasOverride {
 		tr.connectivity = overrideConn
@@ -423,8 +431,6 @@ func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
 	tr.hasSourceDrift = false
 	tr.needsInspection = false
 	tr.attention = ""
-	tr.blockingOpID = receivecontract.OperationID{}
-	tr.reconcilingBlocked = false
 	tr.retainedOrigin = false
 	tr.continuation = ReceiveContinuationReady
 	tr.state = ReceiveTransferPreparing
@@ -554,8 +560,6 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 	}
 	if !snap.Operation.IsZero() {
 		tr.receiveOpID = snap.Operation
-		tr.blockingOpID = receivecontract.OperationID{}
-		tr.reconcilingBlocked = false
 		a.evictSupersededReceiveOpLocked(tr)
 	}
 	if snap.Destination != "" {
@@ -603,8 +607,6 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	// Terminal settlement: detach from session exactly once and freeze terminal flags.
 	tr.task = nil
 	tr.bytesPerSecond = 0
-	tr.blockingOpID = receivecontract.OperationID{}
-	tr.reconcilingBlocked = false
 	a.detachTransferSessionLocked(tr)
 
 	rec := result.Value.Recovery
@@ -663,21 +665,15 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		tr.err = terminalFailure()
 		tr.canRetry = !tr.continuation.cannotContinueOnLink() && (rec.Retryable() || (!tr.hasRetainedCheckpoint && !tr.needsInspection))
 		if tr.receiveOpID.IsZero() && !result.Value.BlockingOperation.IsZero() {
-			tr.blockingOpID = result.Value.BlockingOperation
+			// Keep the rejected attempt honestly settled as Failed so the UI
+			// always surfaces the exact failure cause in place while the
+			// retained scan below loads the authoritative on-disk operation.
 			tr.restartOnSettle = nil
-			if a.reconcileBlockedReceiveLocked(tr) {
-				a.scheduleRetainedRefreshLocked()
-				return
-			}
-			if a.canReconcileBlockedViaScanLocked(tr) {
-				// Keep the rejected attempt in Preparing while the async retained scan
-				// loads the authoritative blocking operation so Transfers never flashes
-				// a duplicate Failed shell.
-				tr.state = ReceiveTransferPreparing
-				tr.reconcilingBlocked = true
-				a.scheduleRetainedRefreshLocked()
-				return
-			}
+			a.deps.log("host.receive_blocked_attempt_settled", map[string]any{
+				"operation_id":          tr.id,
+				"blocking_operation_id": encodeIdentity(result.Value.BlockingOperation[:]),
+				"needs_inspection":      tr.needsInspection,
+			})
 		}
 	}
 	if tr.continuation == ReceiveContinuationShareStopped && tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" {

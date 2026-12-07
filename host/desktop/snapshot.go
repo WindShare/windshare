@@ -434,8 +434,9 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		// Paused (including non-retryable OutcomePaused), partial, failed, and
 		// cancelled transfers share the same retryability and retention rules.
 		hasAttention := tr.attention != ""
+		unownedInspection := tr.needsInspection && !tr.hasRetainedCheckpoint
 		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !hasAttention && !tr.discarding
-		view.CanRedownload = !continuation.cannotContinueOnLink() && !hasAttention && !tr.discarding
+		view.CanRedownload = !continuation.cannotContinueOnLink() && !hasAttention && !unownedInspection && !tr.discarding
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
 		view.CanDismiss = !tr.discarding && !tr.hasRetainedCheckpoint
 	}

@@ -418,19 +418,6 @@ impl Desktop {
                 );
             }
         }
-        if self.page != Page::Transfers
-            && let Some(message) = reconciled_blocked_toast(previous, current)
-        {
-            self.notify_with_action(
-                message,
-                Some((
-                    Text::ViewTransfers,
-                    windshare_ui::Icon::Activity,
-                    crate::model::Action::Navigate(Page::Transfers),
-                )),
-                cx,
-            );
-        }
     }
 
     fn should_close_unblocked_account_overlay(
@@ -605,43 +592,6 @@ impl Desktop {
             .host
             .update(cx, |store, cx| store.stop_operation(operation_id, cx))
     }
-}
-
-fn reconciled_blocked_toast(previous: &Model, current: &Model) -> Option<Text> {
-    if previous.session_id.is_none() || previous.session_id != current.session_id {
-        return None;
-    }
-    for old in &previous.receives {
-        if old.retained
-            || !old.is_active()
-            || current
-                .receives
-                .iter()
-                .any(|now| now.operation_id == old.operation_id)
-        {
-            continue;
-        }
-        let blocked = current.receives.iter().find(|now| {
-            let same_root = if cfg!(windows) {
-                now.destination_root
-                    .eq_ignore_ascii_case(&old.destination_root)
-            } else {
-                now.destination_root == old.destination_root
-            };
-            now.retained
-                && (now.external_running || !now.attention.is_empty())
-                && same_root
-                && (old.share_instance.is_empty() || now.share_instance == old.share_instance)
-        });
-        if let Some(retained) = blocked {
-            return Some(if retained.external_running {
-                Text::RunningElsewhere
-            } else {
-                Text::DownloadFailedToast
-            });
-        }
-    }
-    None
 }
 
 fn select_runtime_notice(

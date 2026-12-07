@@ -108,7 +108,6 @@ func (a *Application) updateRetainedRootLocked(input *ReceiveInput) error {
 	if clean != a.retainedRoot {
 		a.retainedRoot = clean
 		a.retainedOps = nil
-		a.finalizeReconcilingBlockedLocked()
 	}
 	return nil
 }
@@ -132,7 +131,6 @@ func (a *Application) scheduleRetainedRefreshLocked() {
 		if err != nil {
 			if isMissingRetainedRootError(err) {
 				a.retainedOps = nil
-				a.finalizeReconcilingBlockedLocked()
 				a.snapshotLocked()
 				return
 			}
@@ -141,9 +139,6 @@ func (a *Application) scheduleRetainedRefreshLocked() {
 				"error_code":        f.Code,
 				"engine_error_code": f.EngineCode,
 			})
-			if a.finalizeReconcilingBlockedLocked() {
-				a.snapshotLocked()
-			}
 			return
 		}
 		a.applyRetainedSnapshotLocked(root, snap)
@@ -168,97 +163,6 @@ func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Sna
 	a.retainedOps = next
 	a.syncOwnedReceiveAttentionLocked()
 	a.retireStoppedRetainedOpsLocked()
-	a.reconcileBlockedReceivesLocked()
-	a.finalizeReconcilingBlockedLocked()
-}
-
-func (a *Application) canReconcileBlockedViaScanLocked(tr *receiveTransferRecord) bool {
-	return !a.closing && a.deps.listRetainedReceives != nil &&
-		a.retainedRoot != "" && sameDestinationRoot(a.retainedRoot, tr.destinationRoot)
-}
-
-func (a *Application) retireBlockedAttemptLocked(tr *receiveTransferRecord, ret *retainedReceiveRecord) {
-	delete(a.receives, tr.id)
-	a.deps.log("host.receive_blocked_attempt_reconciled", map[string]any{
-		"operation_id":          tr.id,
-		"blocking_operation_id": encodeIdentity(tr.blockingOpID[:]),
-		"retained_operation_id": ret.viewID(),
-		"retained_state":        string(ret.state),
-		"retained_running":      ret.running,
-	})
-}
-
-func (a *Application) reconcileBlockedReceiveLocked(tr *receiveTransferRecord) bool {
-	if !tr.receiveOpID.IsZero() || tr.blockingOpID.IsZero() {
-		return false
-	}
-	for _, ret := range a.retainedOps {
-		if ret.opID == tr.blockingOpID && sameDestinationRoot(ret.root, tr.destinationRoot) {
-			a.retireBlockedAttemptLocked(tr, ret)
-			return true
-		}
-	}
-	return false
-}
-
-// reconcileBlockedReceivesLocked retires unowned preparation-rejection records
-// once the authoritative persisted operation blocking them is loaded into
-// retainedOps, avoiding duplicate Failed + Retained rows while preserving
-// fallback visibility when the destination is outside retainedRoot.
-func (a *Application) reconcileBlockedReceivesLocked() {
-	if len(a.retainedOps) == 0 || len(a.receives) == 0 {
-		return
-	}
-	retainedByOp := make(map[receivecontract.OperationID]*retainedReceiveRecord, len(a.retainedOps))
-	for _, ret := range a.retainedOps {
-		if !ret.opID.IsZero() {
-			retainedByOp[ret.opID] = ret
-		}
-	}
-	for _, tr := range a.receives {
-		if tr.admitting || tr.task != nil || tr.discarding || !tr.receiveOpID.IsZero() || tr.blockingOpID.IsZero() {
-			continue
-		}
-		ret, ok := retainedByOp[tr.blockingOpID]
-		if !ok || !sameDestinationRoot(ret.root, tr.destinationRoot) {
-			continue
-		}
-		a.retireBlockedAttemptLocked(tr, ret)
-	}
-}
-
-func (a *Application) finalizeReconcilingBlockedLocked() bool {
-	changed := false
-	for _, tr := range a.receives {
-		if !tr.reconcilingBlocked {
-			continue
-		}
-		tr.reconcilingBlocked = false
-		changed = true
-		if a.isShareInstanceStoppedLocked(tr.shareInstance) {
-			tr.continuation = ReceiveContinuationShareStopped
-			tr.canRetry = false
-			tr.restartReusableBytes = 0
-		}
-		switch {
-		case tr.pauseRequested && !a.closing:
-			tr.state = ReceiveTransferPaused
-			tr.err = nil
-			tr.canRetry = !tr.continuation.cannotContinueOnLink() && !tr.needsInspection
-		case a.closing:
-			tr.state = ReceiveTransferCancelled
-			tr.err = nil
-			tr.canRetry = false
-		default:
-			tr.state = ReceiveTransferFailed
-		}
-		a.deps.log("host.receive_blocked_attempt_fallback", map[string]any{
-			"operation_id":          tr.id,
-			"blocking_operation_id": encodeIdentity(tr.blockingOpID[:]),
-			"state":                 tr.state,
-		})
-	}
-	return changed
 }
 
 func retainedRecordFromOperation(root string, op recovery.Operation) *retainedReceiveRecord {
@@ -615,16 +519,30 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 				"requested_operation_id": requestOpID, "attention": existing.attention,
 			})
 			return true, receiveNeedsAttentionError()
-		case existing.canRetry && !existing.continuation.cannotContinueOnLink():
+		case existing.canRetry && !existing.continuation.cannotContinueOnLink() && existing.hasRetainedCheckpoint:
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "resumed_existing", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
 			return true, nil
 		case !existing.hasRetainedCheckpoint:
+			// An idle attempt without an owned on-disk operation must defer to
+			// any authoritative retained operation discovered in the same root
+			// (blocking cleanup/running records reject synchronously; resumable
+			// records promote and replace the obsolete attempt shell).
+			if handled, err := a.deduplicateRetainedDownloadLocked(requestOpID, sessionRec, shareInstance, connectivity, absDest, rules); handled {
+				if err == nil {
+					delete(a.receives, existing.id)
+				}
+				return true, err
+			}
+			reason := "restarted_failed"
+			if existing.canRetry {
+				reason = "resumed_existing"
+			}
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
-				"reason": "restarted_failed", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
+				"reason": reason, "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
 			return true, nil
 		default:
