@@ -144,8 +144,7 @@ pub struct Model {
     pub account: Option<crate::AccountView>,
     pub receive_session: Option<ReceiveSession>,
     pub receives: Vec<ReceiveTransfer>,
-    pub receive_open_pending: bool,
-    pub receive_open_error: Option<Failure>,
+    pub receive_open_request: crate::ReceiveOpenRequest,
 }
 
 impl Default for Model {
@@ -169,8 +168,7 @@ impl Default for Model {
             account: None,
             receive_session: None,
             receives: Vec::new(),
-            receive_open_pending: false,
-            receive_open_error: None,
+            receive_open_request: crate::ReceiveOpenRequest::Idle,
         }
     }
 }

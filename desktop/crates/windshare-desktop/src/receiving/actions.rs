@@ -115,7 +115,7 @@ impl Desktop {
 
     pub fn clear_native_receive_open_error(&self, cx: &mut Context<Self>) {
         if let Runtime::Native(session) = &self.runtime
-            && session.model(cx).receive_open_error.is_some()
+            && session.model(cx).receive_open_request.error().is_some()
         {
             let host = session.host.clone();
             host.update(cx, crate::live::HostStore::clear_receive_open_error);

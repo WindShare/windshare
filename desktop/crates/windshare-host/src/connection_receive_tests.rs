@@ -1,5 +1,9 @@
 use super::*;
-use crate::{ReceiveDownloadInput, ReceiveSelection, supershare::tests::test_controller};
+use crate::{
+    Connection, Failure, ReceiveConnectivity, ReceiveDownloadInput, ReceiveOpenInput,
+    ReceiveOpenRequest, ReceiveSelection, supershare::tests::test_controller,
+};
+use std::sync::Arc;
 
 fn seed_receive_session(
     controller: &crate::Controller,
@@ -305,4 +309,219 @@ fn concurrent_receive_fences_survive_unrelated_snapshots_and_release_per_reply()
             .has_pending_receive_start("inst-a", "b.bin")
     );
     assert!(controller.model().pending_receive_starts.is_empty());
+}
+
+fn receive_open_input(url: &str) -> ReceiveOpenInput {
+    ReceiveOpenInput {
+        url: url.into(),
+        separate_key: None,
+        connectivity: ReceiveConnectivity::Auto,
+    }
+}
+
+#[test]
+fn stale_receive_open_replies_and_errors_never_clobber_newer_submission() {
+    let (controller, receiver) = test_controller();
+    let mut pending = BTreeMap::new();
+
+    assert!(controller.receive_open(receive_open_input("https://example.test/s/old#k1")));
+    let cmd_old = receiver.try_recv().unwrap();
+    pending.insert(
+        1,
+        Request {
+            id: "1".into(),
+            command: cmd_old,
+        },
+    );
+
+    assert!(controller.receive_open(receive_open_input("https://example.test/s/new#k2")));
+    let cmd_new = receiver.try_recv().unwrap();
+    let Command::ReceiveOpen {
+        pending_id: new_id, ..
+    } = &cmd_new
+    else {
+        panic!("expected ReceiveOpen");
+    };
+    let new_id = *new_id;
+    pending.insert(
+        2,
+        Request {
+            id: "2".into(),
+            command: cmd_new,
+        },
+    );
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Pending { id: new_id }
+    );
+
+    // Stale error from submission #1 must not clear Pending(#2) or surface #1's error.
+    let before_stale_err = controller.model();
+    receive(
+        &controller.shared,
+        &mut pending,
+        r#"{"version":1,"id":"1","error":{"code":"invalid_receive_link","message":"stale link"}}"#,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&before_stale_err, &controller.model()));
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Pending { id: new_id }
+    );
+
+    // Re-insert another superseded request (#3) and verify a stale success reply for #2
+    // does not prematurely unlock Pending(#3).
+    assert!(controller.receive_open(receive_open_input("https://example.test/s/latest#k3")));
+    let cmd_latest = receiver.try_recv().unwrap();
+    let Command::ReceiveOpen {
+        pending_id: latest_id,
+        ..
+    } = &cmd_latest
+    else {
+        panic!("expected ReceiveOpen");
+    };
+    let latest_id = *latest_id;
+    pending.insert(
+        3,
+        Request {
+            id: "3".into(),
+            command: cmd_latest,
+        },
+    );
+
+    let stale_ok = serde_json::json!({
+        "version": 1,
+        "id": "2",
+        "snapshot": {
+            "session_id": "session-1",
+            "revision": 1,
+            "shares": []
+        }
+    });
+    receive(&controller.shared, &mut pending, &stale_ok.to_string()).unwrap();
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Pending { id: latest_id }
+    );
+
+    // Reply for the active request (#3) settles it cleanly.
+    receive(
+        &controller.shared,
+        &mut pending,
+        r#"{"version":1,"id":"3","error":{"code":"invalid_receive_key","message":"wrong key"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Failed(Failure::new("invalid_receive_key", "wrong key"))
+    );
+}
+
+#[test]
+fn receive_close_session_prevents_stale_open_error_from_sticking() {
+    let (controller, receiver) = test_controller();
+    let mut pending = BTreeMap::new();
+
+    assert!(controller.receive_open(receive_open_input("https://example.test/s/a")));
+    pending.insert(
+        1,
+        Request {
+            id: "1".into(),
+            command: receiver.try_recv().unwrap(),
+        },
+    );
+    assert!(controller.receive_close_session());
+    pending.insert(
+        2,
+        Request {
+            id: "2".into(),
+            command: receiver.try_recv().unwrap(),
+        },
+    );
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Idle
+    );
+
+    // Delayed error for the cancelled ReceiveOpen must not resurrect an error on the reset form.
+    receive(
+        &controller.shared,
+        &mut pending,
+        r#"{"version":1,"id":"1","error":{"code":"invalid_receive_key","message":"bad key"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Idle
+    );
+
+    receive(
+        &controller.shared,
+        &mut pending,
+        r#"{"version":1,"id":"2","snapshot":{"session_id":"session-1","revision":1,"shares":[]}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Idle
+    );
+}
+
+#[test]
+fn receive_open_replayed_after_reconnecting_still_settles_reply_and_error() {
+    let (controller, receiver) = test_controller();
+    let mut pending = BTreeMap::new();
+
+    // Error path after transient disconnect + reconnect replay.
+    assert!(controller.receive_open(receive_open_input("https://example.test/s/bad")));
+    pending.insert(
+        1,
+        Request {
+            id: "1".into(),
+            command: receiver.try_recv().unwrap(),
+        },
+    );
+    controller.shared.update(|draft| {
+        draft.set_connection(Connection::Reconnecting("transient drop".into()));
+    });
+    assert!(controller.model().receive_open_request.is_pending());
+    controller.shared.update(|draft| {
+        draft.set_connection(Connection::Connected);
+    });
+    receive(
+        &controller.shared,
+        &mut pending,
+        r#"{"version":1,"id":"1","error":{"code":"invalid_receive_link","message":"bad link"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Failed(Failure::new("invalid_receive_link", "bad link"))
+    );
+
+    // Success path after transient disconnect + reconnect replay.
+    assert!(controller.receive_open(receive_open_input("https://example.test/s/good#k")));
+    pending.insert(
+        2,
+        Request {
+            id: "2".into(),
+            command: receiver.try_recv().unwrap(),
+        },
+    );
+    controller.shared.update(|draft| {
+        draft.set_connection(Connection::Reconnecting("transient drop".into()));
+    });
+    controller.shared.update(|draft| {
+        draft.set_connection(Connection::Connected);
+    });
+    receive(
+        &controller.shared,
+        &mut pending,
+        r#"{"version":1,"id":"2","snapshot":{"session_id":"session-1","revision":1,"shares":[]}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Idle
+    );
 }

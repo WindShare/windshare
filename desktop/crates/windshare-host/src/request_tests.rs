@@ -195,6 +195,7 @@ fn receive_commands_never_log_urls_keys_or_paths() {
             connectivity: Some(crate::ReceiveConnectivity::RelayOnly),
             ..Default::default()
         },
+        pending_id: 7,
     };
     let open_log = format!("{:?}", open.log_fields());
     assert!(!open_log.contains(SECRET_URL));
@@ -202,6 +203,7 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     let open_wire = serde_json::to_value(&open).unwrap();
     assert_eq!(open_wire["command"], "receive_open");
     assert_eq!(open_wire["receive"]["connectivity"], "relay-only");
+    assert!(open_wire.get("pending_id").is_none());
 
     let download = Command::ReceiveDownload {
         operation_id: "receive:7".into(),

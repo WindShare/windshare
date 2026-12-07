@@ -1,8 +1,10 @@
 use crate::{
-    COMMAND_QUEUE_CAPACITY, Connection, ReceiveConnectivity, ReceiveDownloadInput,
-    ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
-    ReceiveTransferState, supershare::tests::test_controller,
+    COMMAND_QUEUE_CAPACITY, Command, Connection, Failure, ReceiveConnectivity,
+    ReceiveDownloadInput, ReceiveOpenInput, ReceiveOpenRequest, ReceiveSelection, ReceiveSession,
+    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    supershare::tests::test_controller,
 };
+use std::sync::Arc;
 
 fn connected_session(session_id: &str, share_instance: &str) -> ReceiveSession {
     ReceiveSession {
@@ -229,4 +231,108 @@ fn enqueue_failures_and_closed_connection_never_strand_pending_receive_fences() 
     controller.begin_shutdown();
     assert!(!controller.receive_resume("op-file", None));
     assert!(controller.model().pending_receive_starts.is_empty());
+}
+
+fn open_input(url: &str) -> ReceiveOpenInput {
+    ReceiveOpenInput {
+        url: url.into(),
+        separate_key: None,
+        connectivity: ReceiveConnectivity::Auto,
+    }
+}
+
+#[test]
+fn receive_open_request_lifecycle_and_connection_transitions() {
+    let (controller, receiver) = test_controller();
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Idle
+    );
+
+    // Enqueueing ReceiveOpen installs Pending with a correlated local ID.
+    assert!(controller.receive_open(open_input("https://example.test/s/a#k1")));
+    let Command::ReceiveOpen {
+        pending_id: first_id,
+        ..
+    } = receiver.try_recv().unwrap()
+    else {
+        panic!("expected ReceiveOpen command");
+    };
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Pending { id: first_id }
+    );
+    assert!(controller.model().receive_open_request.is_pending());
+
+    // clear_receive_open_error is a no-op while Pending (does not mutate or drop Pending).
+    let before_clear = controller.model();
+    controller.clear_receive_open_error();
+    assert!(Arc::ptr_eq(&before_clear, &controller.model()));
+
+    // A newer receive_open supersedes with a strictly distinct pending ID.
+    assert!(controller.receive_open(open_input("https://example.test/s/b#k2")));
+    let Command::ReceiveOpen {
+        pending_id: second_id,
+        ..
+    } = receiver.try_recv().unwrap()
+    else {
+        panic!("expected second ReceiveOpen command");
+    };
+    assert_ne!(first_id, second_id);
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Pending { id: second_id }
+    );
+
+    // Transient Reconnecting preserves Pending so replayed commands still settle.
+    controller.shared.update(|draft| {
+        draft.set_connection(Connection::Reconnecting("socket lost".into()));
+    });
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Pending { id: second_id }
+    );
+
+    // Permanent Closed clears Pending to Idle so the model never remains stuck pending.
+    controller.shared.update(|draft| {
+        draft.set_connection(Connection::Closed(Ok(())));
+    });
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Idle
+    );
+
+    // receive_close_session resets Pending back to Idle immediately.
+    controller.shared.update(|draft| {
+        draft.set_connection(Connection::Connected);
+    });
+    assert!(controller.receive_open(open_input("https://example.test/s/c#k3")));
+    let _ = receiver.try_recv().unwrap();
+    assert!(controller.model().receive_open_request.is_pending());
+    assert!(controller.receive_close_session());
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        Command::ReceiveCloseSession
+    ));
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Idle
+    );
+
+    // Closed preserves an already-surfaced Failed error; clear_receive_open_error clears it.
+    controller.begin_shutdown();
+    assert!(!controller.receive_open(open_input("https://example.test/s/d#k4")));
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Failed(Failure::from("WindShare is closing".to_owned()))
+    );
+    controller.shared.update(|draft| {
+        draft.set_connection(Connection::Closed(Ok(())));
+    });
+    assert!(controller.model().receive_open_request.error().is_some());
+    controller.clear_receive_open_error();
+    assert_eq!(
+        controller.model().receive_open_request,
+        ReceiveOpenRequest::Idle
+    );
 }

@@ -63,6 +63,10 @@ pub enum Command {
     },
     ReceiveOpen {
         receive: crate::model::ReceiveWireInput,
+        /// Retained locally to correlate in-flight open replies and ignore stale
+        /// acknowledgements or errors without altering the wire contract.
+        #[serde(skip_serializing)]
+        pending_id: u64,
     },
     ReceiveBrowse {
         receive: crate::model::ReceiveWireInput,
@@ -247,7 +251,7 @@ impl Command {
                 fields.operation_id = Some(operation_id);
                 "switch_relay"
             }
-            Self::ReceiveOpen { receive } => {
+            Self::ReceiveOpen { receive, .. } => {
                 // Never log share URLs or decryption keys.
                 fields.action = receive.connectivity.map(crate::ReceiveConnectivity::as_str);
                 "receive_open"

@@ -257,10 +257,8 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
         }
     } else if let Some(error) = message.error {
         apply_command_error(draft, command, error);
-    } else if matches!(command, Some(Command::ReceiveOpen { .. })) {
-        let model = draft.write();
-        model.receive_open_pending = false;
-        model.receive_open_error = None;
+    } else if let Some(Command::ReceiveOpen { pending_id, .. }) = &command {
+        settle_receive_open_reply(draft, *pending_id);
     } else if let Some(Command::CancelSetup { setup_id }) = &command
         && let crate::SetupRequest::Pending {
             id,
@@ -441,10 +439,8 @@ fn apply_command_error(
             clear_rejected_stop_fence(draft, &operation_id, Some(&task_id), &error);
             draft.set_command_error(Some(error));
         }
-        Some(Command::ReceiveOpen { .. }) => {
-            let model = draft.write();
-            model.receive_open_pending = false;
-            model.receive_open_error = Some(error);
+        Some(Command::ReceiveOpen { pending_id, .. }) => {
+            settle_receive_open_error(draft, pending_id, error);
         }
         Some(Command::ReceiveDownload {
             operation_id,
@@ -489,6 +485,51 @@ fn apply_command_error(
             draft.set_command_error(Some(error));
         }
         _ => draft.set_command_error(Some(error)),
+    }
+}
+
+fn settle_receive_open_reply(draft: &mut crate::ModelDraft<'_>, pending_id: u64) {
+    if draft
+        .read()
+        .receive_open_request
+        .matches_pending(pending_id)
+    {
+        draft
+            .write()
+            .receive_open_request
+            .settle_success(pending_id);
+    } else {
+        tracing::debug!(
+            event = "desktop.receive_open_stale_reply_ignored",
+            session_id = ?draft.read().session_id,
+            pending_id,
+            active_pending_id = draft.read().receive_open_request.pending_id(),
+        );
+    }
+}
+
+fn settle_receive_open_error(
+    draft: &mut crate::ModelDraft<'_>,
+    pending_id: u64,
+    error: crate::Failure,
+) {
+    if draft
+        .read()
+        .receive_open_request
+        .matches_pending(pending_id)
+    {
+        draft
+            .write()
+            .receive_open_request
+            .settle_failure(pending_id, error);
+    } else {
+        tracing::debug!(
+            event = "desktop.receive_open_stale_error_ignored",
+            session_id = ?draft.read().session_id,
+            pending_id,
+            active_pending_id = draft.read().receive_open_request.pending_id(),
+            error_code = %error.code,
+        );
     }
 }
 

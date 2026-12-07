@@ -10,6 +10,7 @@ mod connection;
 mod model;
 mod preview;
 mod receive;
+pub use receive::ReceiveOpenRequest;
 mod request;
 mod setup;
 mod supershare;
@@ -102,6 +103,12 @@ impl ModelDraft<'_> {
             if matches!(connection, Connection::Closed(_)) {
                 model.supershare_request.close();
                 model.pending_receive_starts.clear();
+                if model.receive_open_request.close() {
+                    tracing::debug!(
+                        event = "desktop.receive_open_closed_while_pending",
+                        session_id = ?model.session_id,
+                    );
+                }
             }
             model.connection = connection;
         }
