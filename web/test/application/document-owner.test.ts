@@ -176,13 +176,14 @@ describe('document runtime ownership', () => {
     owner.openLocation({ capabilityInput: null, pageUrl: 'https://receiver.test/?n=cn1' })
     expect(owner.getSnapshot().view).toBe('portal')
 
-    // Donate URLs, fragmentless URLs, portal anchors, and bare '#' are rejected synchronously
-    // without touching window.location or entering handoff.
+    // Donate URLs, fragmentless URLs, portal anchors, backslash URLs, and bare '#' are rejected
+    // synchronously without touching window.location or entering handoff.
     prepareHandoffUrl.mockClear()
     expect(owner.submitKey('https://receiver.test/donate')).toBe('invalid')
     expect(owner.submitKey('https://receiver.test/donate#secret-donate')).toBe('invalid')
     expect(owner.submitKey('https://receiver.test/')).toBe('invalid')
     expect(owner.submitKey('https://receiver.test/#features')).toBe('invalid')
+    expect(owner.submitKey('https://receiver.test\\s/abc#secret-backslash')).toBe('invalid')
     expect(owner.submitKey('#')).toBe('invalid')
     expect(owner.submitKey('#cli')).toBe('invalid')
     expect(await owner.submitKey('not-a-valid-key')).toBe('invalid')
@@ -199,9 +200,14 @@ describe('document runtime ownership', () => {
     }))
     expect(events).toContainEqual(expect.objectContaining({
       transition: 'handoff-rejected',
+      handoffRejection: 'invalid-url',
+    }))
+    expect(events).toContainEqual(expect.objectContaining({
+      transition: 'handoff-rejected',
       handoffRejection: 'malformed-key',
     }))
     expect(JSON.stringify(events)).not.toContain('secret-donate')
+    expect(JSON.stringify(events)).not.toContain('secret-backslash')
     expect(JSON.stringify(events)).not.toContain('not-a-valid-key')
     await owner.dispose()
 
@@ -336,6 +342,18 @@ describe('document runtime ownership', () => {
     portalPort.dispatchEvent(new Event('hashchange'))
     expect(portalOwner.getSnapshot().view).toBe('portal')
     expect(portalOwner.getSnapshot().handoff).toBeNull()
+
+    // Non-canonical direct links normalize into handoff.shareUrl so location re-inspection stays idempotent.
+    expect(portalOwner.submitKey('HTTPS://RECEIVER.TEST:443/s/ab\r\nc#wrapped-secret')).toBe('accepted')
+    expect(portalPort.location.href).toBe('https://receiver.test/s/abc#wrapped-secret')
+    expect(portalOwner.getSnapshot().handoff).toEqual({
+      browser,
+      shareUrl: 'https://receiver.test/s/abc#wrapped-secret',
+      canUseMenuHandoff: true,
+    })
+    const handoffCountAfterNormalized = countHandoffs(portalEvents)
+    portalOwner.openLocation(inspectLocation(portalPort.location.href))
+    expect(countHandoffs(portalEvents)).toBe(handoffCountAfterNormalized)
 
     stopPortal()
     await portalOwner.dispose()

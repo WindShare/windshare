@@ -106,6 +106,38 @@ describe('in-app browser detection and handoff URLs', () => {
       kind: 'direct-url',
       shareUrl: fullLink,
     })
+    expect(classifyShareHandoffInput('  HTTPS://OTHER.TEST:443/s/abc#secret-key  ')).toEqual({
+      kind: 'direct-url',
+      shareUrl: 'https://other.test/s/abc#secret-key',
+    })
+    expect(classifyShareHandoffInput('\u0000https://other.test/app/tVW-68OSeLBZ\r\nTpU-/.#secret\tkey\u001f')).toEqual({
+      kind: 'direct-url',
+      shareUrl: 'https://other.test/app/tVW-68OSeLBZTpU-/#secretkey',
+    })
+    expect(classifyShareHandoffInput('https://other.test#secret-key')).toEqual({
+      kind: 'direct-url',
+      shareUrl: 'https://other.test/#secret-key',
+    })
+    expect(classifyShareHandoffInput('https://windshare.test\\AbCdEfGhIjKlMnOp#secret-key')).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(classifyShareHandoffInput('https:\\\\windshare.test\\AbCdEfGhIjKlMnOp#secret-key')).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(classifyShareHandoffInput('https://windshare.test/AbCdEfGhIjKlMnOp\\#secret-key')).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(classifyShareHandoffInput('https://windshare.test/AbCdEfGhIjKlMnOp?r=https://r.test\\#secret-key')).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(classifyShareHandoffInput('https://windshare.test/AbCdEfGhIjKlMnOp#secret\\bad')).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
     expect(classifyShareHandoffInput('https://windshare.test/donate')).toEqual({
       kind: 'invalid',
       reason: 'donate-route',
@@ -157,6 +189,10 @@ describe('in-app browser detection and handoff URLs', () => {
     expect(classifyShareHandoffInput('  bare-key  ')).toEqual({
       kind: 'bare-key',
       bareKeyInput: 'bare-key',
+    })
+    expect(classifyShareHandoffInput('bare\\key')).toEqual({
+      kind: 'bare-key',
+      bareKeyInput: 'bare\\key',
     })
   })
 
@@ -283,6 +319,27 @@ describe('in-app browser detection and handoff URLs', () => {
       kind: 'invalid',
       reason: 'donate-route',
     })
+    expect(await resolveBareKeyShareHandoff('bare\\key', splitBareUrl, unavailableCrypto)).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(await resolveBareKeyShareHandoff(
+      key.encoded,
+      pageUrl,
+      async () => `HTTPS://WINDSHARE.TEST:443/${key.shareId}#${key.encoded}`,
+    )).toEqual({
+      kind: 'resolved',
+      shareUrl: `https://windshare.test/${key.shareId}#${key.encoded}`,
+      resolution: 'canonical-bare-key',
+    })
+    expect(await resolveBareKeyShareHandoff(
+      key.encoded,
+      pageUrl,
+      async () => `https://windshare.test\\${key.shareId}#${key.encoded}`,
+    )).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
   })
 
   it('syncs valid same-origin share URLs into location while rejecting donate, fragmentless, portal, and cross-origin URLs', () => {
@@ -292,14 +349,17 @@ describe('in-app browser detection and handoff URLs', () => {
     })
     const port = { location, history: { state: { keep: 1 }, replaceState } } as unknown as Window
 
-    // Fragmentless current URL, /donate routes, and portal anchors must never sync or claim menu handoff.
+    // Fragmentless current URL, /donate routes, portal anchors, and backslash URLs must never sync.
     expect(syncHandoffLocation(port, 'https://windshare.test/')).toBe(false)
     expect(syncHandoffLocation(port, 'https://windshare.test/donate')).toBe(false)
     expect(syncHandoffLocation(port, 'https://windshare.test/donate#secret')).toBe(false)
     expect(syncHandoffLocation(port, 'https://windshare.test/#features')).toBe(false)
+    expect(syncHandoffLocation(port, 'https://windshare.test\\AbCdEfGhIjKlMnOp#same-origin')).toBe(false)
     expect(location.href).toBe('https://windshare.test/')
     expect(replaceState).not.toHaveBeenCalled()
 
+    // Harmless query backslashes on the current landing URL do not block syncing a valid share URL.
+    location.href = 'https://windshare.test/?utm=a\\b'
     expect(syncHandoffLocation(port, 'https://windshare.test/AbCdEfGhIjKlMnOp#same-origin')).toBe(true)
     expect(location.href).toBe('https://windshare.test/AbCdEfGhIjKlMnOp#same-origin')
     expect(replaceState).toHaveBeenCalledTimes(1)

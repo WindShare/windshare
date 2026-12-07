@@ -96,7 +96,10 @@ function normalizeBareKeyInput(capabilityInput: string): string {
   return trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed
 }
 
-function validateShareHandoffUrl(url: URL): ShareHandoffRejectionReason | null {
+function validateShareHandoffUrl(url: URL, rawInput: string): ShareHandoffRejectionReason | null {
+  // Match parseSuite02CapabilityLink and Go core/link: WHATWG URL repairs authority/path
+  // backslashes into '/', whereas net/url does not. Rejecting '\' keeps URL identity unified.
+  if (rawInput.includes('\\')) return 'invalid-url'
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'invalid-url'
   return capabilityUrlRejection(url)
 }
@@ -115,9 +118,9 @@ export function classifyShareHandoffInput(capabilityInput: string): ShareHandoff
 
   const parsed = tryParseUrl(trimmed)
   if (parsed !== null) {
-    const rejection = validateShareHandoffUrl(parsed)
+    const rejection = validateShareHandoffUrl(parsed, trimmed)
     if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
-    return Object.freeze({ kind: 'direct-url', shareUrl: trimmed })
+    return Object.freeze({ kind: 'direct-url', shareUrl: parsed.href })
   }
 
   // Malformed URL-like inputs (e.g. "https://[bad") must not fall through as bare capability keys.
@@ -133,7 +136,7 @@ function fallbackBareKeyHandoff(normalizedKey: string, pageUrl: string): BareKey
   const resolved = tryParseUrl(pageUrl)
   if (resolved === null) return Object.freeze({ kind: 'invalid', reason: 'invalid-url' })
   resolved.hash = normalizedKey
-  const rejection = validateShareHandoffUrl(resolved)
+  const rejection = validateShareHandoffUrl(resolved, resolved.href)
   if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
   return Object.freeze({
     kind: 'resolved',
@@ -160,11 +163,12 @@ export async function resolveBareKeyShareHandoff(
   try {
     const shareUrl = await buildBareKeyUrl(capabilityInput, pageUrl)
     const parsed = tryParseUrl(shareUrl)
-    const rejection = parsed === null ? 'invalid-url' : validateShareHandoffUrl(parsed)
+    if (parsed === null) return Object.freeze({ kind: 'invalid', reason: 'invalid-url' })
+    const rejection = validateShareHandoffUrl(parsed, shareUrl)
     if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
     return Object.freeze({
       kind: 'resolved',
-      shareUrl,
+      shareUrl: parsed.href,
       resolution: 'canonical-bare-key',
     })
   } catch (error: unknown) {
@@ -183,7 +187,7 @@ export async function resolveBareKeyShareHandoff(
  */
 export function syncHandoffLocation(windowPort: LocationSyncPort, shareUrl: string): boolean {
   const target = tryParseUrl(shareUrl)
-  if (target === null || validateShareHandoffUrl(target) !== null) return false
+  if (target === null || validateShareHandoffUrl(target, shareUrl) !== null) return false
   if (windowPort.location.href === target.href) return true
   const current = tryParseUrl(windowPort.location.href)
   if (current === null || target.origin !== current.origin) return false
