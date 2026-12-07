@@ -95,7 +95,7 @@ export class BrowserNavigationCoordinator {
 
   showPage(index: number): void {
     const directory = this.#page?.directory
-    if (directory === undefined || index < 0 || index >= this.#options.snapshot().pageCount) return
+    if (directory === undefined || !isValidPageIndex(index) || index >= this.#options.snapshot().pageCount) return
     this.loadPage(directory, index, this.#directories).catch(() => undefined)
   }
 
@@ -118,6 +118,9 @@ export class BrowserNavigationCoordinator {
     if (candidateRoute.at(-1)?.idText !== directory.idText) {
       throw new TypeError('Browse route does not end at its requested directory')
     }
+    if (!isValidPageIndex(pageIndex)) {
+      throw new RangeError('Catalog page index must be a non-negative safe integer')
+    }
     const targetKey = this.#targetKey(joined, candidateRoute, pageIndex)
     if (this.#isDuplicateNavigation(targetKey, explicitRetry)) return
 
@@ -127,15 +130,16 @@ export class BrowserNavigationCoordinator {
     this.#navigation = navigation
     this.#pendingNavigation = { targetKey, explicitRetry }
     this.#loadingDirectory = directory
-    const hasCachedPage = session.peekCachedPage(directory, pageIndex) !== undefined
-    if (!hasCachedPage) {
-      this.#options.publish({
-        ...this.#options.snapshot(),
-        browse: { kind: 'loading', directoryName: directory.path.at(-1) ?? null, error: null },
-        directoryRetryable: false,
-      })
-    }
     try {
+      // Keep cache probing and loading publication inside try/finally so a
+      // synchronous throw cannot strand pending navigation or loading-directory state.
+      if (session.peekCachedPage(directory, pageIndex) === undefined) {
+        this.#options.publish({
+          ...this.#options.snapshot(),
+          browse: { kind: 'loading', directoryName: directory.path.at(-1) ?? null, error: null },
+          directoryRetryable: false,
+        })
+      }
       const page = await session.page(directory, pageIndex, {
         signal: navigation.signal,
         explicitRetry,
@@ -275,4 +279,8 @@ export class BrowserNavigationCoordinator {
       // Diagnostic reporting cannot alter visible browse results.
     }
   }
+}
+
+function isValidPageIndex(index: number): boolean {
+  return Number.isSafeInteger(index) && index >= 0
 }

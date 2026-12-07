@@ -799,6 +799,140 @@ describe('v2 receiver capability lifecycle', () => {
   })
 })
 
+describe('browser navigation page guards and cleanup', () => {
+  it('ignores NaN and non-integer indices in showPage and rejects them before aborting in loadPage', async () => {
+    const root = directory(1, 'root', [], ['root'])
+    const page0: BrowsePage = Object.freeze({
+      directory: root,
+      pageIndex: 0,
+      pageCount: 3,
+      omittedCount: 0n,
+      entries: Object.freeze([fileEntry(10, 'f-0', 'file-0.txt')]),
+    })
+    const page1: BrowsePage = Object.freeze({
+      directory: root,
+      pageIndex: 1,
+      pageCount: 3,
+      omittedCount: 0n,
+      entries: Object.freeze([fileEntry(11, 'f-1', 'file-1.txt')]),
+    })
+    const pendingPage1 = deferred<BrowsePage>()
+    let page1Signal: AbortSignal | undefined
+    const peekCalls: number[] = []
+    const pageCalls: number[] = []
+
+    const joined = {
+      recoveryIdentity: 'share-page-index-guards',
+      selection: new SelectionPolicy(true),
+      createBrowseSession: (): BrowseSession => ({
+        peekCachedPage: (_dir, pageIndex) => {
+          peekCalls.push(pageIndex)
+          return undefined
+        },
+        page: async (_dir, pageIndex, options = {}) => {
+          pageCalls.push(pageIndex)
+          if (pageIndex === 0) return page0
+          page1Signal = options.signal
+          return pendingPage1.promise
+        },
+        cancel: () => undefined,
+      }),
+    } as unknown as JoinedBrowserShare
+
+    let snapshot = directNavigationSnapshot()
+    const coordinator = new BrowserNavigationCoordinator({
+      currentJoinedShare: () => joined,
+      isDisposed: () => false,
+      snapshot: () => snapshot,
+      publish: next => { snapshot = next },
+      publicError: String,
+    })
+
+    await coordinator.loadPage(root, 0, [root])
+    const loadingPage1 = coordinator.loadPage(root, 1, [root])
+    await vi.waitFor(() => expect(page1Signal).toBeDefined())
+    peekCalls.length = 0
+    pageCalls.length = 0
+
+    for (const invalidIndex of [Number.NaN, 1.5, Number.POSITIVE_INFINITY, -1, 3]) {
+      coordinator.showPage(invalidIndex)
+    }
+    expect(peekCalls).toEqual([])
+    expect(pageCalls).toEqual([])
+    expect(page1Signal?.aborted).toBe(false)
+
+    for (const invalidIndex of [Number.NaN, 0.5, Number.POSITIVE_INFINITY, -1]) {
+      await expect(coordinator.loadPage(root, invalidIndex, [root])).rejects.toThrow(RangeError)
+    }
+    expect(peekCalls).toEqual([])
+    expect(pageCalls).toEqual([])
+    expect(page1Signal?.aborted).toBe(false)
+
+    pendingPage1.resolve(page1)
+    await loadingPage1
+    expect(snapshot.browse).toEqual({ kind: 'ready', error: null })
+    expect(snapshot.pageIndex).toBe(1)
+  })
+
+  it('cleans up pending navigation and loading state when peekCachedPage throws synchronously', async () => {
+    const root = directory(1, 'root', [], ['root'])
+    const page1: BrowsePage = Object.freeze({
+      directory: root,
+      pageIndex: 1,
+      pageCount: 2,
+      omittedCount: 0n,
+      entries: Object.freeze([fileEntry(11, 'f-1', 'file-1.txt')]),
+    })
+    let failPeek = true
+    const reported: FailureReportEvent[] = []
+    const joined = {
+      recoveryIdentity: 'share-peek-throw',
+      selection: new SelectionPolicy(true),
+      createBrowseSession: (): BrowseSession => ({
+        peekCachedPage: () => {
+          if (failPeek) {
+            throw new CatalogPageStoreError('local-storage', 'Catalog page store is closed')
+          }
+          return undefined
+        },
+        page: async () => page1,
+        cancel: () => undefined,
+      }),
+    } as unknown as JoinedBrowserShare
+
+    let snapshot = directNavigationSnapshot()
+    const coordinator = new BrowserNavigationCoordinator({
+      currentJoinedShare: () => joined,
+      isDisposed: () => false,
+      snapshot: () => snapshot,
+      publish: next => { snapshot = next },
+      publicError: error => error instanceof Error ? error.message : 'failed',
+      recordFailure: event => reported.push(event),
+    })
+
+    await coordinator.loadPage(root, 1, [root])
+    expect(snapshot.browse.kind).toBe('failed')
+    expect(snapshot.directoryRetryable).toBe(false)
+    expect(reported).toHaveLength(1)
+
+    // #loadingDirectory must be cleared so subsequent background scan progress
+    // cannot flip the settled failed state back into loading.
+    coordinator.catalogScanProgress(joined, {
+      directoryId: root.id,
+      attemptId: identity(2),
+      discoveredEntries: 42n,
+    })
+    expect(snapshot.browse.kind).toBe('failed')
+
+    // #pendingNavigation / #navigation must be cleared so retrying the same
+    // target page is not suppressed as a duplicate in-flight navigation.
+    failPeek = false
+    await coordinator.loadPage(root, 1, [root])
+    expect(snapshot.browse).toEqual({ kind: 'ready', error: null })
+    expect(snapshot.pageIndex).toBe(1)
+  })
+})
+
 async function readyController(): Promise<{
   readonly controller: ReceiverController
   readonly joined: NavigableJoinedShare
