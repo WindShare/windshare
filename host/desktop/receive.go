@@ -719,3 +719,15 @@ func (a *Application) findAttachableSessionLocked(
 	}
 	return nil
 }
+
+func (a *Application) detachTransferSessionLocked(tr *receiveTransferRecord) {
+	rec := tr.attachedSession
+	if rec == nil {
+		return
+	}
+	tr.attachedSession = nil
+	if rec.activeTransfers > 0 {
+		rec.activeTransfers--
+	}
+	a.releaseReceiveSessionIfUnusedLocked(rec)
+}

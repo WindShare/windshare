@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -160,6 +161,86 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 		}, []string{"wind resume", "Saved partials", "finished partially"})
 	})
 
+	t.Run("pure drift with failed auto-retire keeps new-link guidance and cleanup commands", func(t *testing.T) {
+		operation, jobID := newGetReportingIDs(t)
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completion := engine.TaskCompletion[engine.ReceiveResult]{
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureLocal,
+			Err:          errors.New("remove scratch failed"),
+			CleanupError: errors.New("remove scratch failed"),
+			Value: engine.ReceiveResult{
+				Operation:   operation,
+				Job:         jobID,
+				Destination: t.TempDir(),
+				Transfer:    sourceDriftJob(t),
+				Recovery: engine.ReceiveRecoveryOutcome{
+					Retention:   engine.ReceiveRetentionCleanupPending,
+					Reason:      engine.ReceiveRecoveryNeedsInspection,
+					SourceDrift: engine.ReceiveSourceDriftExhausted,
+				},
+			},
+		}
+		code := app.reportEngineReceive(completion, receiveReportContext{}, runtime, nil)
+		runtime.Close()
+		if code != ExitFailure {
+			t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			changedSourceGuidance,
+			"Inspect the reported failure before removing saved progress.",
+			fmt.Sprintf("%x", operation.Bytes()),
+			"wind resume list",
+			"wind resume discard",
+			"Download stopped",
+			"because the source changed",
+		}, []string{"Saved partials", "before retrying", "wind resume retry"})
+	})
+
+	t.Run("cleanup pending without source drift avoids retry advice", func(t *testing.T) {
+		operation, jobID := newGetReportingIDs(t)
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completion := engine.TaskCompletion[engine.ReceiveResult]{
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureLocal,
+			Err:          errors.New("retire control dir failed"),
+			Value: engine.ReceiveResult{
+				Operation:   operation,
+				Job:         jobID,
+				Destination: t.TempDir(),
+				Transfer: transfer.JobResult{
+					Outcome: transfer.DirectTreeOutcomePaused,
+					Progress: transfer.ReceiveProgressSnapshot{
+						RestartReusableBytes: 4096,
+					},
+				},
+				Recovery: engine.ReceiveRecoveryOutcome{
+					Retention: engine.ReceiveRetentionCleanupPending,
+					Reason:    engine.ReceiveRecoveryNeedsInspection,
+				},
+			},
+		}
+		code := app.reportEngineReceive(completion, receiveReportContext{}, runtime, nil)
+		runtime.Close()
+		if code != ExitFailure {
+			t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			"Unfinished output cleanup did not finish. Inspect the reported failure before removing saved progress.",
+			fmt.Sprintf("%x", operation.Bytes()),
+			"wind resume list",
+			"wind resume discard",
+		}, []string{"Saved partials", "before retrying", "wind resume retry"})
+	})
+
 	t.Run("mixed drift with unfinished sibling keeps same-link retry", func(t *testing.T) {
 		job := sourceDriftJob(t)
 		job.Outcome = transfer.DirectTreeOutcomePaused
@@ -186,7 +267,7 @@ func TestSourceDriftPromptMatchesOfferedActions(t *testing.T) {
 		app, stderr := newSourceDriftReportingApp(t)
 		pause := engine.ReceivePause{
 			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure, HasSourceDrift: true,
+				Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure, SourceDrift: engine.ReceiveSourceDriftPartial,
 			},
 			Failure: engine.Failure{Code: engine.FailureSourceChanged},
 			Actions: []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryRetry, engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},

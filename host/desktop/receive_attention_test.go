@@ -407,7 +407,7 @@ func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDi
 		t.Fatalf("retained cleanup_pending view = %+v", retView)
 	}
 
-	// 2. Owned in-memory transfer whose settlement auto-discard failed gets cleanup_pending mirrored from retained scan.
+	// 2. External on-disk cleanup_pending (e.g., CLI discard failure while paused in memory) mirrors onto owned transfer.
 	if res := app.execute(Request{
 		ID:          "3",
 		Command:     "receive_download",
@@ -584,4 +584,114 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 		}
 		return true
 	})
+}
+
+func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+
+	for _, tc := range []struct {
+		name             string
+		outcome          engine.Outcome
+		recovery         engine.ReceiveRecoveryOutcome
+		wantContinuation ReceiveContinuation
+		wantSourceDrift  bool
+		wantCommandCode  string
+	}{
+		{
+			name:    "source changed auto-discard failure",
+			outcome: engine.OutcomeFailed,
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention:   engine.ReceiveRetentionCleanupPending,
+				Reason:      engine.ReceiveRecoveryNeedsInspection,
+				SourceDrift: engine.ReceiveSourceDriftExhausted,
+			},
+			wantContinuation: ReceiveContinuationSourceChanged,
+			wantSourceDrift:  true,
+			wantCommandCode:  "receive_needs_new_link",
+		},
+		{
+			name:    "share stopped auto-discard failure",
+			outcome: engine.OutcomeFailed,
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCleanupPending,
+				Reason:    engine.ReceiveRecoveryNeedsInspection,
+				ShareStop: engine.ReceiveShareStopSender,
+			},
+			wantContinuation: ReceiveContinuationShareStopped,
+			wantSourceDrift:  false,
+			wantCommandCode:  "share_stopped",
+		},
+		{
+			name:    "finalize success cleanup failure settled as paused",
+			outcome: engine.OutcomePaused,
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCleanupPending,
+				Reason:    engine.ReceiveRecoveryNeedsInspection,
+			},
+			wantContinuation: ReceiveContinuationReady,
+			wantSourceDrift:  false,
+			wantCommandCode:  "output_needs_attention",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opID receivecontract.OperationID
+			opID[0] = 0xe1
+			task := newFakeReceiveTask(engine.TaskID("rx-direct"), filepath.Join(destRoot, "payload.bin"))
+			// Intentionally omit listRetainedReceives so settlement cannot rely on
+			// an async retained scan to backfill attention or clear CanRedownload.
+			app := newApplication("sess", dependencies{
+				defaultFrontend: "https://front.example",
+				load:            func() (relayconfig.Config, error) { return configured(), nil },
+				close:           func(context.Context) error { return nil },
+				log:             func(string, any) {},
+				startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+					return task, nil
+				},
+			})
+			t.Cleanup(func() { _ = app.close() })
+
+			if res := app.execute(Request{
+				ID:          "1",
+				Command:     "receive_download",
+				OperationID: "dl-direct",
+				Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+			}); res.Error != nil {
+				t.Fatalf("download: %+v", res.Error)
+			}
+			task.updateProgress(8_192, 4_096, 4_096, 0, engine.ContentPathRelay)
+			task.finish(engine.TaskResult[engine.ReceiveResult]{
+				Outcome:      tc.outcome,
+				FailureClass: engine.FailureLocal,
+				Err:          errors.New("sharing violation"),
+				CleanupError: errors.New("sharing violation"),
+				Value: engine.ReceiveResult{
+					Operation:   opID,
+					Destination: filepath.Join(destRoot, "payload.bin"),
+					Transfer: transfer.JobResult{
+						Progress: transfer.ReceiveProgressSnapshot{
+							RestartReusableBytes: 4_096,
+						},
+					},
+					Recovery: tc.recovery,
+				},
+			})
+
+			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+				return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferFailed
+			})
+			rx := snap.Receives[0]
+			if rx.Continuation != tc.wantContinuation || rx.Attention != receiveAttentionCleanupPending ||
+				rx.HasSourceDrift != tc.wantSourceDrift || rx.CanResume || rx.CanRedownload ||
+				!rx.CanDiscard || rx.CanDismiss || rx.RestartReusableBytes != 0 || rx.Error == nil {
+				t.Fatalf("direct settlement view = %+v", rx)
+			}
+			for _, cmd := range []string{"receive_resume", "receive_redownload"} {
+				res := app.execute(Request{ID: cmd, Command: cmd, OperationID: "dl-direct"})
+				if res.Error == nil || res.Error.Code != tc.wantCommandCode {
+					t.Fatalf("%s error = %+v, want code %q", cmd, res.Error, tc.wantCommandCode)
+				}
+			}
+		})
+	}
 }

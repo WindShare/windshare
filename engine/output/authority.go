@@ -77,6 +77,9 @@ const (
 type OperationControl interface {
 	// Idle reports whether this binding still owns the operation between output sessions.
 	Idle() bool
+	// CleanupPending reports whether retiring this operation's scratch control
+	// directory failed and requires later cleanup.
+	CleanupPending() bool
 	Discard(context.Context) error
 	// NameAdjustments returns a bounded value snapshot of compatible-name
 	// repairs made for this operation. It remains readable after terminal close.

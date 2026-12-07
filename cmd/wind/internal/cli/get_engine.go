@@ -109,7 +109,7 @@ func buildTransferResult(
 	r := input.Value.Transfer
 	res := humanoutput.TransferResult{
 		Status:               status,
-		SourceDrift:          input.Value.Recovery.HasSourceDrift || input.FailureClass == engine.FailureSourceDrift,
+		SourceDrift:          input.Value.Recovery.HasSourceDrift() || input.FailureClass == engine.FailureSourceDrift,
 		Elapsed:              input.Value.Elapsed,
 		Destination:          input.Value.Destination,
 		DestinationAdjusted:  input.Value.DestinationAdjusted,
@@ -159,13 +159,26 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		}
 	case engine.ReceiveRetentionDiscarded:
 		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
-		if recovery.Reason == engine.ReceiveRecoverySourceChanged {
+		if recovery.SourceExhausted() {
 			a.writeCompleteLine(changedSourceGuidance)
 		}
 		return
 	}
 	if recovery.ShareStopped() {
 		a.reportStoppedReceiveRecovery(result, outputDir)
+		return
+	}
+	if recovery.SourceExhausted() {
+		a.writeCompleteLine(changedSourceGuidance)
+		if recovery.CleanupPending() || recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
+			a.writeCompleteLine("Inspect the reported failure before removing saved progress.")
+		}
+		a.reportRetainedOperationCleanup(result, outputDir)
+		return
+	}
+	if recovery.CleanupPending() {
+		a.writeCompleteLine("Unfinished output cleanup did not finish. Inspect the reported failure before removing saved progress.")
+		a.reportRetainedOperationCleanup(result, outputDir)
 		return
 	}
 	switch recovery.Reason {
@@ -179,11 +192,8 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		if !result.BlockingOperation.IsZero() && result.Recovery.Retention == engine.ReceiveRetentionNone {
 			a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.BlockingOperation.Bytes(), outputDir)
 		}
-	case engine.ReceiveRecoverySourceChanged:
-		a.writeCompleteLine(changedSourceGuidance)
-		a.reportRetainedOperationCleanup(result, outputDir)
 	default:
-		if recovery.HasSourceDrift {
+		if recovery.HasSourceDrift() {
 			a.writeCompleteLine(partialSourceChangeNote)
 		}
 		if recovery.Retention == engine.ReceiveRetentionCheckpoints && recovery.Retryable() {
@@ -193,9 +203,8 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 }
 
 func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {
-	if result.Recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
+	if result.Recovery.CleanupPending() || result.Recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
 		a.writeCompleteLine("The share has stopped. Inspect the reported failure before removing saved progress.")
-		return
 	}
 	a.reportRetainedOperationCleanup(result, outputDir)
 }
@@ -208,7 +217,7 @@ const (
 )
 
 func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, outputDir shellArgument) {
-	if result.Recovery.Retention == engine.ReceiveRetentionCheckpoints && !result.Operation.IsZero() {
+	if result.Recovery.Retention.HasRetainedOutput() && !result.Operation.IsZero() {
 		a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.Operation.Bytes(), outputDir)
 		a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
 	}
@@ -419,7 +428,7 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 	}
 	a.writeCompleteLine("Download paused: %s. Saved partials: %d bytes. Previously delivered: %d files (%d bytes).", receivePauseReason(pause), pause.Transfer.Progress.RestartReusableBytes, pause.Transfer.Progress.FileOutcomes.PreviouslyPublishedFiles, pause.Transfer.Progress.PreviouslyPublishedBytes)
 	a.reportBlockedReceiveItems(pause.ItemFailures)
-	if pause.Allows(engine.ReceiveRecoveryRetry) && pause.Recovery.HasSourceDrift {
+	if pause.Allows(engine.ReceiveRecoveryRetry) && pause.Recovery.HasSourceDrift() {
 		a.writeCompleteLine("%s Retry can finish the rest.", partialSourceChangeNote)
 	}
 	for {

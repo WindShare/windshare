@@ -126,6 +126,10 @@ type outputOperationControl struct {
 
 func (control outputOperationControl) Idle() bool { return control.operation.Idle() }
 
+func (control outputOperationControl) CleanupPending() bool {
+	return control.operation.CleanupPending()
+}
+
 func (control outputOperationControl) Discard(ctx context.Context) error {
 	return sealOutputError(control.operation.Discard(ctx))
 }

@@ -225,6 +225,9 @@ func TestWindowsInteractiveDiscardAndFinalizePreserveJournalWhenLocked(t *testin
 		if err := op.Discard(ctx); err == nil {
 			t.Fatal("Operation.Discard succeeded while .part was locked without delete share")
 		}
+		if !op.CleanupPending() {
+			t.Fatal("Operation.CleanupPending = false after locked Operation.Discard")
+		}
 		inv, err := ListOperations(ctx, root)
 		if err != nil || inv.Status() != RecoveryListReady || inv.UnknownEntries() ||
 			len(inv.Summaries()) != 1 || inv.Summaries()[0].State() != RecoveryOperationCleanupPending {
@@ -279,6 +282,9 @@ func TestWindowsInteractiveDiscardAndFinalizePreserveJournalWhenLocked(t *testin
 
 		if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err == nil {
 			t.Fatal("FinalizeTree(Success) succeeded while scratch file was locked")
+		}
+		if !op.CleanupPending() {
+			t.Fatal("Operation.CleanupPending = false after locked FinalizeTree(Success)")
 		}
 		inv, err := ListOperations(ctx, root)
 		if err != nil || inv.Status() != RecoveryListReady || inv.UnknownEntries() ||

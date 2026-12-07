@@ -552,6 +552,9 @@ func (s *Session) FinalizeTree(
 
 	if outcome == transfer.DirectTreeOutcomeSuccess {
 		if cleanupErr := s.retireCompletedOperation(); cleanupErr != nil {
+			s.authority.mu.Lock()
+			s.op.cleanupPending = true
+			s.authority.mu.Unlock()
 			finalErr := DiagnoseFailure(
 				FailureClose,
 				wrapOutputFaultError(transferfault.OutputStateIO, "retire operation control directory", cleanupErr),

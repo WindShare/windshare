@@ -30,9 +30,10 @@ type Operation struct {
 	summaryMu       sync.Mutex
 	nameAdjustments NameAdjustmentSummary
 
-	opened    bool
-	completed bool
-	closed    bool
+	opened         bool
+	completed      bool
+	closed         bool
+	cleanupPending bool
 }
 
 func (a *Authority) CreateOperation(
@@ -461,6 +462,15 @@ func (op *Operation) Idle() bool {
 	return !op.authority.closed && op.authority.operation == op && !op.closed && !op.completed && !op.opened
 }
 
+func (op *Operation) CleanupPending() bool {
+	if op == nil || op.authority == nil {
+		return false
+	}
+	op.authority.mu.Lock()
+	defer op.authority.mu.Unlock()
+	return op.cleanupPending
+}
+
 func (op *Operation) Discard(ctx context.Context) error {
 	if op == nil || op.authority == nil || ctx == nil {
 		return transfer.ErrInvalidOutputBinding
@@ -488,6 +498,9 @@ func (op *Operation) Discard(ctx context.Context) error {
 	// released ahead of directory removal.
 	retireErr := retireControlDir(root, opDirName, op.closeResources)
 	if retireErr != nil {
+		a.mu.Lock()
+		op.cleanupPending = true
+		a.mu.Unlock()
 		nativeClass, _ := ClassifyNativeError(retireErr)
 		emitTrace(a.diagnostics, traceEvent{
 			component:    "session",

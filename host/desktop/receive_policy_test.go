@@ -362,9 +362,9 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 			Operation:   opID,
 			Destination: filepath.Join(destRoot, "photos"),
 			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention:      engine.ReceiveRetentionDiscarded,
-				Reason:         engine.ReceiveRecoverySourceChanged,
-				HasSourceDrift: true,
+				Retention:   engine.ReceiveRetentionDiscarded,
+				Reason:      engine.ReceiveRecoveryTransferFailure,
+				SourceDrift: engine.ReceiveSourceDriftExhausted,
 			},
 			ItemFailures: engine.ReceiveItemFailures{
 				Directories: []engine.ReceiveDirectoryFailure{

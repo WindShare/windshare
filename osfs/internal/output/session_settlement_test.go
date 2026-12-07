@@ -288,6 +288,9 @@ func TestFinalizeTreeSuccessCleanupFailureCachesErrorWrapsOutputStateIOAndMarksN
 	if op.Idle() {
 		t.Fatal("operation stayed idle after FinalizeTree(Success) entered retirement")
 	}
+	if !op.CleanupPending() {
+		t.Fatal("operation did not report CleanupPending after failed FinalizeTree(Success) retirement")
+	}
 
 	settlement2, err2 := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
 	if settlement2.Kind() != 0 || err2 == nil || !errors.Is(err2, closeErr) {

@@ -234,13 +234,25 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 			}
 		}
 		result.Value.Recovery = RecoveryOutcome{
-			Reason:         recoveryReason(class, failure, r, input.CleanupError),
-			ShareStop:      stop,
-			HasSourceDrift: r.SourceDriftFault.Valid(),
+			Reason:      recoveryReason(class, failure, r, input.CleanupError),
+			ShareStop:   stop,
+			SourceDrift: settledSourceDrift(r),
 		}
 		result.Err = errors.Join(failure, input.diagnosticCauses())
 	}
 	return result, nil
+}
+
+func settledSourceDrift(r transfer.JobResult) SourceDriftState {
+	if !r.SourceDriftFault.Valid() {
+		return SourceDriftNone
+	}
+	// Only a change that leaves no other unfinished work exhausts this link;
+	// mixed outcomes stay partial so retry can still finish unchanged files.
+	if r.OnlySourceChangedItems() {
+		return SourceDriftExhausted
+	}
+	return SourceDriftPartial
 }
 
 func (input SettlementInput) diagnosticCauses() error {
