@@ -379,9 +379,14 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	if continuation.cannotContinueOnLink() || tr.attention != "" {
 		reusableBytes = 0
 	}
+	var createdAt int64
+	if !tr.createdAt.IsZero() {
+		createdAt = tr.createdAt.UnixMilli()
+	}
 	view := ReceiveView{
 		OperationID:          tr.id,
 		SessionID:            tr.sessionID,
+		Retained:             tr.retainedOrigin,
 		Continuation:         continuation,
 		Attention:            tr.attention,
 		Name:                 tr.displayName,
@@ -389,7 +394,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		Destination:          tr.destination,
 		DestinationRoot:      tr.destinationRoot,
 		DestinationAdjusted:  tr.destinationAdjusted,
-		CreatedAt:            tr.createdAt.UnixMilli(),
+		CreatedAt:            createdAt,
 		State:                tr.state,
 		DiscoveredFiles:      tr.discoveredFiles,
 		DiscoveredBytes:      tr.discoveredBytes,

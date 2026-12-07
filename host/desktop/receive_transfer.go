@@ -68,12 +68,16 @@ type receiveTransferRecord struct {
 	canRetry              bool
 	needsInspection       bool
 	hasRetainedCheckpoint bool
-	discarding            bool
-	pauseRequested        bool
-	err                   *Failure
-	itemFailures          []ReceiveItemFailureView
-	omittedItemFailures   uint64
-	nameAdjustmentsCount  uint64
+	// retainedOrigin marks rows materialized from cross-restart checkpoints that
+	// were never resumed in this session (e.g. auto-retired on ShareStopped) so
+	// they stay in Transfers without attaching to the live Receive stage.
+	retainedOrigin       bool
+	discarding           bool
+	pauseRequested       bool
+	err                  *Failure
+	itemFailures         []ReceiveItemFailureView
+	omittedItemFailures  uint64
+	nameAdjustmentsCount uint64
 
 	admitting       bool
 	admitCancel     context.CancelFunc
@@ -421,6 +425,7 @@ func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
 	tr.attention = ""
 	tr.blockingOpID = receivecontract.OperationID{}
 	tr.reconcilingBlocked = false
+	tr.retainedOrigin = false
 	tr.continuation = ReceiveContinuationReady
 	tr.state = ReceiveTransferPreparing
 }

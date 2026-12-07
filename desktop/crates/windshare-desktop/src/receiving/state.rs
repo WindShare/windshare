@@ -16,7 +16,7 @@ use std::{
 };
 use windshare_host::{
     Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveTransfer,
-    ReceiveTransferKind,
+    ReceiveTransferKind, ReceiveTransferState,
 };
 use windshare_ui::{Icon, Input, Tone};
 
@@ -373,6 +373,20 @@ impl PendingResumeTarget {
             saved_bytes: transfer.completed_bytes,
             share_instance: transfer.share_instance.clone(),
         }
+    }
+
+    /// Reports whether the guided resume target is still waiting to be resumed.
+    /// Clears once the transfer starts, completes, runs elsewhere, requires
+    /// attention, or can no longer continue on its original share link.
+    pub fn is_waiting_in(&self, receives: &[ReceiveTransfer]) -> bool {
+        receives.iter().any(|transfer| {
+            transfer.operation_id == self.operation_id
+                && !transfer.is_active()
+                && !transfer.external_running
+                && transfer.state != ReceiveTransferState::Completed
+                && !transfer.continuation.cannot_continue_on_link()
+                && transfer.attention.is_empty()
+        })
     }
 }
 

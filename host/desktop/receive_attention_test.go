@@ -457,3 +457,131 @@ func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDi
 	}
 	t.Fatalf("dl-owned missing from snapshot")
 }
+
+func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing.T) {
+	destRoot := t.TempDir()
+	var shareInstance catalog.ShareInstance
+	shareInstance[0] = 0xe1
+	var retainedOpID receivecontract.OperationID
+	retainedOpID[0] = 0xe2
+	selection, err := transfer.NewPathSelectionRules([]string{"archive"})
+	if err != nil {
+		t.Fatalf("NewPathSelectionRules: %v", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		discardCalls   int
+		allowDiscardOK bool
+		sentinelOpID   receivecontract.OperationID
+		retainedOps    = []recovery.Operation{{
+			ID:    retainedOpID,
+			State: recovery.OperationResumable,
+			Retained: &recovery.RetainedMetadata{
+				ShareInstance:   shareInstance,
+				DestinationName: "archive",
+				PhysicalName:    "archive",
+				EntryKind:       recovery.OperationKindDirectory,
+				Selection:       &selection,
+				PublishedFiles:  7,
+				PublishedBytes:  14_000,
+				StagedBytes:     2_048,
+			},
+		}}
+	)
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		listRetainedReceives: func(_ context.Context, _ string) (recovery.Snapshot, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]recovery.Operation, len(retainedOps))
+			copy(out, retainedOps)
+			return recovery.Snapshot{Operations: out}, nil
+		},
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			discardCalls++
+			if !allowDiscardOK {
+				retainedOps[0].State = recovery.OperationCleanupPending
+				retainedOps[0].Attention = recovery.AttentionCleanup
+				return recovery.DiscardReport{
+					ID:        id,
+					Status:    recovery.DiscardCleanupPending,
+					Attention: recovery.AttentionCleanup,
+				}, errors.New("file locked")
+			}
+			retainedOps = nil
+			return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{ID: "1", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
+		t.Fatalf("refresh retained: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(retainedOpID)
+	})
+
+	app.mu.Lock()
+	app.markShareInstanceStoppedLocked(shareInstance)
+	app.mu.Unlock()
+
+	pendingSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].Attention == receiveAttentionCleanupPending && s.Receives[0].CanDiscard
+	})
+	view := pendingSnap.Receives[0]
+	if view.OperationID != retainedViewID(retainedOpID) || !view.Retained ||
+		view.State != ReceiveTransferFailed || view.Continuation != ReceiveContinuationShareStopped ||
+		view.CanDismiss || view.PublishedFiles != 7 || view.Destination != filepath.Join(destRoot, "archive") ||
+		view.Error == nil || view.Error.Code != "discard_cleanup_pending" {
+		t.Fatalf("cross-restart cleanup_pending view = %+v", view)
+	}
+
+	// A follow-up retained scan must NOT loop auto-discard against the owned cleanup_pending row.
+	sentinelOpID[0] = 0xe3
+	mu.Lock()
+	retainedOps = append(retainedOps, recovery.Operation{
+		ID:    sentinelOpID,
+		State: recovery.OperationResumable,
+		Retained: &recovery.RetainedMetadata{
+			DestinationName: "unrelated",
+			EntryKind:       recovery.OperationKindFile,
+		},
+	})
+	mu.Unlock()
+	if res := app.execute(Request{ID: "2", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
+		t.Fatalf("refresh retained: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		for _, r := range s.Receives {
+			if r.OperationID == retainedViewID(sentinelOpID) {
+				return true
+			}
+		}
+		return false
+	})
+	mu.Lock()
+	callsBeforeManual := discardCalls
+	allowDiscardOK = true
+	mu.Unlock()
+	if callsBeforeManual != 1 {
+		t.Fatalf("auto-retire discard calls = %d, want 1", callsBeforeManual)
+	}
+
+	if res := app.execute(Request{ID: "3", Command: "receive_discard", OperationID: view.OperationID}); res.Error != nil {
+		t.Fatalf("manual retry discard: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		for _, r := range s.Receives {
+			if r.OperationID == view.OperationID {
+				return false
+			}
+		}
+		return true
+	})
+}

@@ -511,8 +511,11 @@ func TestShareStopAutoRetiresIdlePausedAndCrossRestartCheckpoints(t *testing.T) 
 				Retained: &recovery.RetainedMetadata{
 					ShareInstance:   shareInstance,
 					DestinationName: "photos",
+					PhysicalName:    "photos",
 					EntryKind:       recovery.OperationKindDirectory,
 					Selection:       &selection,
+					PublishedFiles:  12,
+					PublishedBytes:  48_000,
 					StagedBytes:     4_096,
 				},
 			},
@@ -634,15 +637,22 @@ func TestShareStopAutoRetiresIdlePausedAndCrossRestartCheckpoints(t *testing.T) 
 		if !retiredBoth {
 			return false
 		}
+		var foundPaused, foundRetained bool
 		for _, r := range s.Receives {
 			if r.OperationID == retainedViewID(retainedOpID) {
-				return false
+				foundRetained = true
+				if !r.CanDismiss || r.CanDiscard {
+					return false
+				}
 			}
-			if r.OperationID == "dl-paused" && (!r.CanDismiss || r.CanDiscard) {
-				return false
+			if r.OperationID == "dl-paused" {
+				foundPaused = true
+				if !r.CanDismiss || r.CanDiscard {
+					return false
+				}
 			}
 		}
-		return true
+		return foundPaused && foundRetained
 	})
 
 	byID := make(map[string]ReceiveView, len(snap.Receives))
@@ -654,6 +664,35 @@ func TestShareStopAutoRetiresIdlePausedAndCrossRestartCheckpoints(t *testing.T) 
 		pausedView.CanResume || pausedView.CanRedownload || pausedView.CanDiscard || !pausedView.CanDismiss {
 		t.Fatalf("paused view after share stop = %+v (present=%t)", pausedView, ok)
 	}
+	retainedView, ok := byID[retainedViewID(retainedOpID)]
+	if !ok || !retainedView.Retained || retainedView.State != ReceiveTransferPaused ||
+		retainedView.Continuation != ReceiveContinuationShareStopped ||
+		retainedView.CanResume || retainedView.CanRedownload || retainedView.CanDiscard || !retainedView.CanDismiss ||
+		retainedView.PublishedFiles != 12 || retainedView.PublishedBytes != 48_000 ||
+		retainedView.CompletedBytes != 48_000 || retainedView.RestartReusableBytes != 0 ||
+		retainedView.Destination != filepath.Join(destRoot, "photos") || retainedView.CreatedAt != 0 {
+		t.Fatalf("cross-restart retained view after share stop = %+v (present=%t)", retainedView, ok)
+	}
+	if res := app.execute(Request{ID: "resume-stopped-retained", Command: "receive_resume", OperationID: retainedView.OperationID}); res.Error == nil || res.Error.Code != "share_stopped" {
+		t.Fatalf("resume retired cross-restart transfer = %+v, want share_stopped", res.Error)
+	}
+	if res := app.execute(Request{ID: "redownload-stopped-retained", Command: "receive_redownload", OperationID: retainedView.OperationID}); res.Error == nil || res.Error.Code != "share_stopped" {
+		t.Fatalf("redownload retired cross-restart transfer = %+v, want share_stopped", res.Error)
+	}
+	if res := app.execute(Request{ID: "dismiss-stopped-retained", Command: "receive_dismiss", OperationID: retainedView.OperationID}); res.Error != nil {
+		t.Fatalf("dismiss retired cross-restart transfer: %+v", res.Error)
+	}
+	if res := app.execute(Request{ID: "refresh-after-dismiss", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
+		t.Fatalf("refresh retained after dismiss: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		for _, r := range s.Receives {
+			if r.OperationID == retainedView.OperationID {
+				return false
+			}
+		}
+		return true
+	})
 	inspectedView, ok := byID["dl-inspected"]
 	if !ok || inspectedView.Continuation != ReceiveContinuationShareStopped ||
 		inspectedView.CanResume || inspectedView.CanRedownload || !inspectedView.CanDiscard || inspectedView.CanDismiss {

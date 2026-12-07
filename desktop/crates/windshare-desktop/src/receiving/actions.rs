@@ -211,15 +211,11 @@ impl Desktop {
             window.focus(&key_focus, cx);
         }
 
-        // Clear guided resume context once its target is gone, active, or completed,
-        // and focus the resume action once when the matching share connects.
+        // Clear guided resume context once its target is gone, active, completed,
+        // uncontinuable, or requires attention, and focus the resume action once
+        // when the matching share connects.
         if let Some(target) = self.receive_ui.pending_resume.clone() {
-            let still_waiting = current.receives.iter().any(|transfer| {
-                transfer.operation_id == target.operation_id
-                    && !transfer.is_active()
-                    && transfer.state != windshare_host::ReceiveTransferState::Completed
-            });
-            if !still_waiting {
+            if !target.is_waiting_in(&current.receives) {
                 self.receive_ui.clear_pending_resume();
             } else if self.page == Page::Receive
                 && let Some(session) = curr_session

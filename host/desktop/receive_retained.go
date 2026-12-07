@@ -350,6 +350,10 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 	a.retireStoppedRetainedOpsLocked()
 }
 
+// retireStoppedRetainedOpsLocked deletes dead .windshare-tmp/<op>/ checkpoints
+// for cross-restart operations whose ShareInstance stopped while keeping a
+// session-local ShareStopped row (with Open folder and one-click Dismiss)
+// consistent with in-session paused transfers.
 func (a *Application) retireStoppedRetainedOpsLocked() {
 	if a.deps.discardReceive == nil || len(a.stoppedShareInstances) == 0 {
 		return
@@ -367,10 +371,66 @@ func (a *Application) retireStoppedRetainedOpsLocked() {
 		if _, owned := ownedOps[ret.opID]; owned {
 			continue
 		}
-		if ret.state == recovery.OperationIncomplete || ret.state == recovery.OperationResumable {
-			_ = a.discardRetainedLocked(ret)
+		if ret.state != recovery.OperationIncomplete && ret.state != recovery.OperationResumable {
+			continue
 		}
+		if tr := a.materializeStoppedRetainedLocked(ret); tr != nil {
+			ownedOps[ret.opID] = struct{}{}
+			a.retireStoppedTransferCheckpointLocked(tr)
+			continue
+		}
+		_ = a.discardRetainedLocked(ret)
 	}
+}
+
+func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransferRecord {
+	var selectionCopy *transfer.SelectionRules
+	var selectionRules transfer.SelectionRules
+	if ret.selection != nil {
+		copied := *ret.selection
+		selectionCopy = &copied
+		selectionRules = copied
+	}
+	saved := ret.savedBytes()
+	knownTotal := ret.knownTotalBytes()
+	return &receiveTransferRecord{
+		id:                    ret.viewID(),
+		shareInstance:         ret.shareInstance,
+		selection:             selectionCopy,
+		selectionRules:        selectionRules,
+		displayName:           ret.destinationName,
+		displayKind:           ret.displayKind(),
+		destinationRoot:       ret.root,
+		destination:           ret.destinationPath(),
+		receiveOpID:           ret.opID,
+		hasRetainedCheckpoint: true,
+		publishedFiles:        ret.publishedFiles,
+		publishedBytes:        ret.publishedBytes,
+		completedBytes:        saved,
+		restartReusableBytes:  saved,
+		discoveredBytes:       knownTotal,
+		discoveryComplete:     ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
+	}
+}
+
+func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecord) *receiveTransferRecord {
+	viewID := ret.viewID()
+	if len(a.receives) >= maximumOperations {
+		return nil
+	}
+	if _, exists := a.receives[viewID]; exists {
+		return nil
+	}
+	tr := newReceiveTransferFromRetained(ret)
+	tr.retainedOrigin = true
+	tr.state = ReceiveTransferPaused
+	tr.continuation = ReceiveContinuationShareStopped
+	tr.restartReusableBytes = 0
+	if len(ret.blockedItems) > 0 {
+		tr.itemFailures, tr.omittedItemFailures = projectBlockedItemViews(ret.blockedItems)
+	}
+	a.receives[tr.id] = tr
+	return tr
 }
 
 // retireStoppedTransferCheckpointLocked deletes a paused/failed transfer's
@@ -402,10 +462,13 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 		case report.Status == recovery.Discarded:
 			tr.hasRetainedCheckpoint = false
 			tr.attention = ""
+			tr.completedBytes = tr.publishedBytes
 			a.removeRetainedByOpIDLocked(opID)
 			a.deps.log("host.receive_stopped_checkpoint_retired", map[string]any{
 				"operation_id":         tr.id,
 				"receive_operation_id": encodeIdentity(opID[:]),
+				"retained_origin":      tr.retainedOrigin,
+				"published_files":      tr.publishedFiles,
 			})
 		default:
 			a.applyReceiveDiscardIncompleteLocked(tr, report, true)
@@ -457,36 +520,15 @@ func (a *Application) promoteRetainedTransferLocked(
 	if attachCandidate != nil {
 		sessionID = attachCandidate.id
 	}
-	selectionCopy := *ret.selection
-	name := ret.destinationName
-	if name == "" {
-		name = "Shared files"
+	tr := newReceiveTransferFromRetained(ret)
+	tr.sessionID = sessionID
+	tr.capability = sessionRec.capability
+	tr.connectivity = connectivity
+	if tr.displayName == "" {
+		tr.displayName = "Shared files"
 	}
-	saved := ret.savedBytes()
-	knownTotal := ret.knownTotalBytes()
-	tr := &receiveTransferRecord{
-		id:                    ret.viewID(),
-		sessionID:             sessionID,
-		shareInstance:         ret.shareInstance,
-		capability:            sessionRec.capability,
-		connectivity:          connectivity,
-		selection:             &selectionCopy,
-		selectionRules:        selectionCopy,
-		displayName:           name,
-		displayKind:           ret.displayKind(),
-		destinationRoot:       ret.root,
-		destination:           ret.destinationPath(),
-		createdAt:             time.Now(),
-		receiveOpID:           ret.opID,
-		hasRetainedCheckpoint: true,
-		publishedFiles:        ret.publishedFiles,
-		publishedBytes:        ret.publishedBytes,
-		completedBytes:        saved,
-		restartReusableBytes:  saved,
-		discoveredBytes:       knownTotal,
-		discoveryComplete:     ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
-		state:                 ReceiveTransferPreparing,
-	}
+	tr.createdAt = time.Now()
+	tr.state = ReceiveTransferPreparing
 	a.receives[tr.id] = tr
 	a.launchReceiveTransferLocked(tr, engine.ReceiveResumeExisting, attachCandidate)
 	return nil

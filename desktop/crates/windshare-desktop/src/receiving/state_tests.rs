@@ -1,8 +1,8 @@
 use super::{
-    EntrySelectionState, EntryTransferBadge, SelectionState, SelectionSummary, content_path_text,
-    file_icon_for_name, host_entry_transfer_badge, short_folder_name,
+    EntrySelectionState, EntryTransferBadge, PendingResumeTarget, SelectionState, SelectionSummary,
+    content_path_text, file_icon_for_name, host_entry_transfer_badge, short_folder_name,
 };
-use crate::localization::Text;
+use crate::localization::{Language, Text};
 use windshare_host::{
     Model, ReceiveContentPath, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind,
     ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
@@ -400,4 +400,78 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
         host_entry_transfer_badge(&model, &session, "docs/c.txt"),
         None
     );
+}
+
+#[test]
+fn pending_resume_target_clears_when_uncontinuable_or_attention_or_terminal() {
+    let base = ReceiveTransfer {
+        operation_id: "retained:abc".into(),
+        receive_operation_id: "abc".into(),
+        session_id: String::new(),
+        share_instance: "inst-a".into(),
+        retained: true,
+        continuation: ReceiveContinuation::ReopenNeeded,
+        external_running: false,
+        attention: String::new(),
+        name: "photos".into(),
+        kind: ReceiveTransferKind::Directory,
+        target_path: String::new(),
+        destination: "/tmp/photos".into(),
+        destination_root: "/tmp".into(),
+        destination_adjusted: false,
+        created_at_ms: 0,
+        state: ReceiveTransferState::Paused,
+        content_path: None,
+        discovered_files: 0,
+        discovered_bytes: 0,
+        published_files: 12,
+        published_bytes: 48_000,
+        completed_bytes: 52_096,
+        restart_reusable_bytes: 52_096,
+        bytes_per_second: 0,
+        discovery_complete: false,
+        counters_exact: false,
+        source_omitted_entries: 0,
+        has_source_drift: false,
+        can_pause: false,
+        can_resume: false,
+        can_redownload: false,
+        can_discard: true,
+        can_dismiss: false,
+        error: None,
+        item_failures: Vec::new(),
+        omitted_item_failures: 0,
+        name_adjustments_count: 0,
+    };
+    let target = PendingResumeTarget::from_transfer(&base, Language::English);
+
+    assert!(target.is_waiting_in(std::slice::from_ref(&base)));
+
+    let mut share_stopped = base.clone();
+    share_stopped.continuation = ReceiveContinuation::ShareStopped;
+    share_stopped.can_discard = false;
+    share_stopped.can_dismiss = true;
+    assert!(!target.is_waiting_in(&[share_stopped]));
+
+    let mut source_changed = base.clone();
+    source_changed.continuation = ReceiveContinuation::SourceChanged;
+    assert!(!target.is_waiting_in(&[source_changed]));
+
+    let mut attention = base.clone();
+    attention.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert!(!target.is_waiting_in(&[attention]));
+
+    let mut external = base.clone();
+    external.external_running = true;
+    assert!(!target.is_waiting_in(&[external]));
+
+    let mut active = base.clone();
+    active.state = ReceiveTransferState::Downloading;
+    assert!(!target.is_waiting_in(&[active]));
+
+    let mut completed = base;
+    completed.state = ReceiveTransferState::Completed;
+    assert!(!target.is_waiting_in(&[completed]));
+
+    assert!(!target.is_waiting_in(&[]));
 }
