@@ -160,6 +160,27 @@ describe('CatalogBrowseCache', () => {
     expect(cache.getCursorFor('dir-c', 2)).toBeUndefined()
   })
 
+  it('stores a verified page without touching parked cursor state when validator is omitted', () => {
+    const cache = new CatalogBrowseCache()
+    const g1 = makeChain('dir-a', 4, { generationText: 'gen-1', generationByte: 1 })
+    const g2 = makeChain('dir-a', 4, { generationText: 'gen-2', generationByte: 2 })
+
+    // Storing k - 1 without a validator caches the page without parking a cursor.
+    cache.recordPage(g1[1]!.page)
+    expect(cache.peekPage('dir-a', 1)?.pageIndex).toBe(1)
+    expect(cache.cursorCount).toBe(0)
+    expect(cache.knownPageCount('dir-a')).toBe(4)
+
+    // Parking k with its validator keeps both pages and advances cursor to k + 1.
+    cache.recordPage(g1[2]!.page, g1[2]!.validator)
+    expect(cache.cachedPages('dir-a').map((page) => page.pageIndex)).toEqual([1, 2])
+    expect(cache.getCursorFor('dir-a', 3)?.nextPageIndex).toBe(3)
+
+    // Single-generation immutability still applies when validator is omitted.
+    expect(() => cache.recordPage(g2[0]!.page)).toThrow(CatalogProtocolError)
+    expect(cache.getCursorFor('dir-a', 3)?.nextPageIndex).toBe(3)
+  })
+
   it('ignores oversized pages without evicting hot pages and deletes cleanly', () => {
     const [small] = makeChain('small', 1, { encodedBytes: 256 })
     const [large] = makeChain('large', 2, { encodedBytes: 4096 })

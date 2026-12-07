@@ -141,8 +141,12 @@ export function lookupCachedEntry(
  * suite-02 single-generation invariant. Resolves in 0 RTT from committed
  * storage or cached browse pages when determinable; otherwise streams pages
  * through the unified bounded pipeline with sorted short-circuiting and
- * publishes only the matched page (+ parked forward cursor) into the browse
- * cache so immediate navigation and selection probing stay 0 RTT.
+ * publishes the matched page `k` (+ parked forward cursor) alongside its
+ * immediate predecessor `k - 1` (when present) into the browse cache. Because
+ * catalog pages form a forward-only hash chain, `k + 1` steps forward in O(1)
+ * via the parked cursor while `k - 1` is the sole immediate neighbor that
+ * cannot rewind in O(1); retaining at most `(k - 1, k)` keeps immediate
+ * bidirectional navigation symmetric without thrashing the browse LRU.
  */
 export async function findDirectoryEntry(
   fetcher: CatalogPageFetcher,
@@ -164,8 +168,13 @@ export async function findDirectoryEntry(
     name,
   )
   if (cachedLookup.kind === 'found') {
-    // Refresh LRU recency so immediate UI navigation to this page hits 0 RTT.
-    fetcher.state.browseCache.getPage(directoryIdText, cachedLookup.match.page.pageIndex)
+    const matchedIndex = cachedLookup.match.page.pageIndex
+    if (matchedIndex > 0) {
+      fetcher.state.browseCache.getPage(directoryIdText, matchedIndex - 1)
+    }
+    // Refresh LRU recency so immediate UI navigation to this page hits 0 RTT
+    // while keeping matched page k fresher than its predecessor k - 1.
+    fetcher.state.browseCache.getPage(directoryIdText, matchedIndex)
     return cachedLookup.match
   }
   if (cachedLookup.kind === 'absent') {
@@ -173,6 +182,7 @@ export async function findDirectoryEntry(
   }
 
   let matched: CatalogEntryMatch | undefined
+  let previousPage: CatalogPage | undefined
   await runDirectoryScan(
     fetcher,
     directoryId,
@@ -182,10 +192,16 @@ export async function findDirectoryEntry(
       if (entry !== undefined) {
         matched = Object.freeze({ entry, page })
         if (freshValidator !== undefined) {
+          if (previousPage !== undefined && previousPage.pageIndex === page.pageIndex - 1) {
+            // Publish k - 1 before k so the matched page stays fresher in the
+            // LRU (and survives under 1-page budgets) while leaving cursor parking to k.
+            fetcher.state.publishVerifiedBrowsePage(directoryIdText, previousPage)
+          }
           fetcher.state.publishVerifiedBrowsePage(directoryIdText, page, freshValidator)
         }
         return 'stop'
       }
+      previousPage = page
       return pagePassedEntryName(page, name) ? 'stop' : 'continue'
     },
     {

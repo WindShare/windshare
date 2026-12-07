@@ -141,13 +141,19 @@ export class CatalogBrowseCache {
   }
 
   /**
-   * Records one verified page and updates the parked cursor frontier.
-   * Terminal pages drop the parked cursor immediately so idle cursor slots stay free.
+   * Records one verified page and optionally updates the parked cursor frontier.
+   * Passing `validator` advances/parks the forward cursor (and drops it on
+   * terminal pages); omitting `validator` stores only the verified page without
+   * disturbing cursor state (e.g., retaining immediate predecessor page `k - 1`).
    */
-  recordPage(page: CatalogPage, validator: DirectoryPageChainValidator): void {
+  recordPage(page: CatalogPage, validator?: DirectoryPageChainValidator): void {
     const dir = this.#prepareDirForPage(page)
     this.#storePage(dir, page)
-    this.#updateCursor(dir, validator)
+    if (validator !== undefined) {
+      this.#updateCursor(dir, validator)
+    } else if (this.#hasContiguousPrefix(dir, dir.pageCount)) {
+      this.#clearDirCursor(dir.directoryIdText)
+    }
     this.#pruneDir(dir)
   }
 

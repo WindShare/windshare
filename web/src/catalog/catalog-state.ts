@@ -209,7 +209,7 @@ export class CatalogState {
   publishVerifiedBrowsePage(
     directoryIdText: string,
     page: CatalogPage,
-    validator: DirectoryPageChainValidator,
+    validator?: DirectoryPageChainValidator,
   ): void {
     if (this.#closed) return
     // Committed storage already owns every page for this directory; never

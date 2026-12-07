@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest'
 
-import { CatalogClient } from '../../src/catalog/client'
 import {
+  CatalogClient,
+  CatalogClientError,
+  CatalogProtocolError,
+} from '../../src/catalog/client'
+import { MemoryCatalogPageStore } from '../../src/catalog/page-store'
+import {
+  cachedPageIndicesViaSession,
   createSignedCatalogFixture,
   signedCatalogIdentity,
   type SealedCatalogPage,
@@ -355,6 +361,217 @@ describe('CatalogBrowseSession explicit prefetch handoff and isolation', () => {
       const pageA2 = await jumpA2
       expect(pageA2.pageIndex).toBe(2)
       expect(a1Calls).toBe(2)
+    } finally {
+      session.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
+})
+
+describe('CatalogBrowseCoordinator multi-page pipeline replay', () => {
+  it('pipelines multi-page rewinds after findEntry or eviction concurrently instead of serial 1-page-per-RTT replay', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0xa4)
+    const pages = await sealDirectoryPages(fixture, dirId, signedCatalogIdentity(0x48), 8, 0x80)
+
+    const fetched: number[] = []
+    const rewindStarted = Array.from({ length: 8 }, () => deferred<void>())
+    const rewindGates = Array.from({ length: 8 }, () => deferred<void>())
+    let gateRewind = false
+    let activeFetches = 0
+    let maxConcurrentRewind = 0
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 4,
+      operations: {
+        fetchPage: async (request) => {
+          const idx = request.pageIndex
+          fetched.push(idx)
+          if (gateRewind && idx > 0) {
+            activeFetches += 1
+            maxConcurrentRewind = Math.max(maxConcurrentRewind, activeFetches)
+            rewindStarted[idx]!.resolve()
+            try {
+              await rewindGates[idx]!.promise
+            } finally {
+              activeFetches -= 1
+            }
+          }
+          return pages[idx]!.object
+        },
+      },
+    })
+
+    const session = client.createBrowseSession()
+    try {
+      // findEntry hitting page 6 retains (5, 6) and parks cursor@7 without caching 0..4.
+      const hit = await client.findEntry(dirId, 'entry-06.bin')
+      expect(hit?.page.pageIndex).toBe(6)
+      expect(cachedPageIndicesViaSession(client, dirId, 8)).toEqual([5, 6])
+
+      // First step back (6 -> 5) resolves in 0 RTT from retained k - 1.
+      const beforePrev1 = fetched.length
+      const page5 = await session.browsePage(dirId, 5)
+      expect(page5.pageIndex).toBe(5)
+      expect(fetched.slice(beforePrev1)).toEqual([])
+
+      // Second step back (5 -> 4) must replay 0..4; pages 1..3 run concurrently via the
+      // bounded sliding-window pipeline (window = 3), not serially 1 RTT at a time.
+      const beforePrev2 = fetched.length
+      gateRewind = true
+      const rewindTo4 = session.browsePage(dirId, 4)
+
+      await Promise.all([
+        rewindStarted[1]!.promise,
+        rewindStarted[2]!.promise,
+        rewindStarted[3]!.promise,
+      ])
+      expect(maxConcurrentRewind).toBe(3)
+      expect(fetched.slice(beforePrev2)).toEqual([0, 1, 2, 3])
+
+      rewindGates[1]!.resolve()
+      rewindGates[2]!.resolve()
+      rewindGates[3]!.resolve()
+      await rewindStarted[4]!.promise
+      rewindGates[4]!.resolve()
+
+      const page4 = await rewindTo4
+      expect(page4.pageIndex).toBe(4)
+      expect(fetched.slice(beforePrev2)).toEqual([0, 1, 2, 3, 4])
+      expect(cachedPageIndicesViaSession(client, dirId, 8)).toEqual([0, 1, 2, 3, 4, 5, 6])
+
+      // Continuing backward through 3..0 now hits cache in 0 RTT.
+      gateRewind = false
+      const beforeCachedBack = fetched.length
+      for (const pageIndex of [3, 2, 1, 0]) {
+        expect((await session.browsePage(dirId, pageIndex)).pageIndex).toBe(pageIndex)
+      }
+      expect(fetched.slice(beforeCachedBack)).toEqual([])
+
+      // Jumping forward to page 7 still reuses the preserved parked cursor@7 (1 RPC only).
+      const beforePage7 = fetched.length
+      const page7 = await session.browsePage(dirId, 7)
+      expect(page7.pageIndex).toBe(7)
+      expect(fetched.slice(beforePage7)).toEqual([7])
+    } finally {
+      session.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('aborts pipelined multi-page rewinds cleanly, converges on mid-pipeline loadDirectory commit, and reports protocol violations', async () => {
+    const fixture = createSignedCatalogFixture()
+    const abortDir = signedCatalogIdentity(0xa5)
+    const commitDir = signedCatalogIdentity(0xa6)
+    const badDir = signedCatalogIdentity(0xa7)
+    const abortPages = await sealDirectoryPages(fixture, abortDir, signedCatalogIdentity(0x49), 6, 0x90)
+    const commitPages = await sealDirectoryPages(fixture, commitDir, signedCatalogIdentity(0x4a), 6, 0xa0)
+    const badGen = signedCatalogIdentity(0x4b)
+    const badPage0 = await fixture.sealPage({
+      directoryId: badDir,
+      generation: badGen,
+      pageIndex: 0,
+      pageCount: 4,
+      previousCommitment: new Uint8Array(32),
+      omittedCount: 1n,
+      entries: [{ kind: 'file', id: signedCatalogIdentity(0xb0), name: 'a.bin', expectedSize: 1n }],
+    })
+    const badPage1 = await fixture.sealPage({
+      directoryId: badDir,
+      generation: badGen,
+      pageIndex: 1,
+      pageCount: 4,
+      previousCommitment: badPage0.commitment,
+      omittedCount: 1n,
+      entries: [{ kind: 'file', id: signedCatalogIdentity(0xb1), name: 'b.bin', expectedSize: 2n }],
+    })
+    const badPage2 = await fixture.sealPage({
+      directoryId: badDir,
+      generation: badGen,
+      pageIndex: 2,
+      pageCount: 4,
+      previousCommitment: badPage1.commitment,
+      omittedCount: 9n, // Protocol violation: omittedCount changed mid-generation.
+      entries: [{ kind: 'file', id: signedCatalogIdentity(0xb2), name: 'c.bin', expectedSize: 3n }],
+    })
+    const badPage3 = await fixture.sealPage({
+      directoryId: badDir,
+      generation: badGen,
+      pageIndex: 3,
+      pageCount: 4,
+      previousCommitment: badPage2.commitment,
+      omittedCount: 1n,
+      entries: [{ kind: 'file', id: signedCatalogIdentity(0xb3), name: 'd.bin', expectedSize: 4n }],
+    })
+    const badPages = [badPage0, badPage1, badPage2, badPage3]
+
+    const abortStarted = Array.from({ length: 4 }, () => deferred<void>())
+    const abortedPages: number[] = []
+    const commitPage1Started = deferred<void>()
+    const releaseCommitPage1 = deferred<void>()
+    const commitFetched: number[] = []
+    const protocolFailures: unknown[] = []
+    const store = new MemoryCatalogPageStore()
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 4,
+      store,
+      operations: {
+        failProtocol: async (reason) => {
+          protocolFailures.push(reason)
+        },
+        fetchPage: async (request, signal) => {
+          if (request.directoryId[0] === abortDir[0]) {
+            if (request.pageIndex === 0) return abortPages[0]!.object
+            abortStarted[request.pageIndex]?.resolve()
+            return new Promise<Uint8Array<ArrayBuffer>>((_resolve, reject) => {
+              signal.addEventListener('abort', () => {
+                abortedPages.push(request.pageIndex)
+                reject(signal.reason)
+              }, { once: true })
+            })
+          }
+          if (request.directoryId[0] === commitDir[0]) {
+            commitFetched.push(request.pageIndex)
+            if (request.pageIndex === 1) {
+              commitPage1Started.resolve()
+              await releaseCommitPage1.promise
+            }
+            return commitPages[request.pageIndex]!.object
+          }
+          return badPages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    const session = client.createBrowseSession()
+    try {
+      // 1. Caller abort cancels all in-flight pipeline workers immediately.
+      const abortController = new AbortController()
+      const pendingAbort = session.browsePage(abortDir, 5, { signal: abortController.signal })
+      await Promise.all([abortStarted[1]!.promise, abortStarted[2]!.promise, abortStarted[3]!.promise])
+      abortController.abort(new DOMException('Cancelled rewind', 'AbortError'))
+      await expect(pendingAbort).rejects.toMatchObject({ name: 'AbortError' })
+      expect(abortedPages.sort((a, b) => a - b)).toEqual([1, 2, 3])
+
+      // 2. Concurrent loadDirectory commit mid-pipeline shares in-flight pages and converges cleanly.
+      const pendingBrowse = session.browsePage(commitDir, 4)
+      await commitPage1Started.promise
+      const loadTask = client.loadDirectory(commitDir)
+      releaseCommitPage1.resolve()
+      const [committed, page4] = await Promise.all([loadTask, pendingBrowse])
+      expect(committed.pageCount).toBe(6)
+      expect(page4.pageIndex).toBe(4)
+      expect(commitFetched.filter((idx) => idx === 1)).toEqual([1])
+
+      // 3. Protocol violation on an intermediate pipelined page invokes failProtocol and rejects.
+      await expect(session.browsePage(badDir, 3)).rejects.toBeInstanceOf(CatalogClientError)
+      expect(protocolFailures).toHaveLength(1)
+      expect(protocolFailures[0]).toBeInstanceOf(CatalogProtocolError)
     } finally {
       session.cancel()
       client.close()

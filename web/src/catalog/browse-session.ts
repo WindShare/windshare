@@ -1,6 +1,7 @@
 import {
   awaitWithAbort,
   CatalogClientError,
+  CatalogProtocolError,
   CatalogProtocolViolation,
   DirectoryFailureError,
   type CatalogRequestOptions,
@@ -10,6 +11,7 @@ import {
   identityText,
   requireNonNegativePageIndex,
 } from './page-fetcher'
+import { runBoundedPagePipeline } from './page-pipeline'
 import { DirectoryPageChainValidator } from './page-validator'
 import type {
   CatalogObject,
@@ -51,6 +53,8 @@ interface SessionPrefetchSlot {
   readonly controller: AbortController
   readonly promise: Promise<CatalogPage | undefined>
 }
+
+const PIPELINE_INVALIDATED_REASON = new DOMException('Catalog browse pipeline invalidated', 'AbortError')
 
 /**
  * On-demand forward cursor walker and interactive browse session factory built
@@ -124,11 +128,7 @@ export class CatalogBrowseCoordinator {
       options.signal?.throwIfAborted()
       if (checkState) {
         const recheck = this.#recheckBeforeStep(
-          directoryIdText,
-          targetPageIndex,
-          localCursor,
-          validatorEpoch,
-          options,
+          directoryIdText, targetPageIndex, localCursor, validatorEpoch, options,
         )
         if (recheck.done) return recheck.page
         localCursor = recheck.cursor
@@ -137,12 +137,7 @@ export class CatalogBrowseCoordinator {
       checkState = true
 
       const step = await this.#advanceOneStep(
-        directoryId,
-        directoryIdText,
-        targetPageIndex,
-        localCursor,
-        validatorEpoch,
-        options,
+        directoryId, directoryIdText, targetPageIndex, localCursor, validatorEpoch, options,
       )
       localCursor = step.cursor
       const completion = this.#completeAdvanceStep(step, targetPageIndex)
@@ -203,10 +198,83 @@ export class CatalogBrowseCoordinator {
       return { outcome: 'skip', cursor: validator }
     }
     const pageIndex = validator.nextPageIndex
+    // Once page 0 establishes generation and pageCount, multi-page advances or
+    // rewinds (>= 2 remaining pages) reuse the bounded sliding-window pipeline
+    // instead of serial 1-page-per-RTT fetches.
+    if (!options.speculative && pageIndex > 0 && pageIndex < targetPageIndex) {
+      return this.#pipelineAdvanceToPage(
+        directoryId, directoryIdText, targetPageIndex, validator, startEpoch, options.signal,
+      )
+    }
     const request: CatalogPageRequest = pageIndex === 0
       ? { directoryId, pageIndex: 0 }
       : { directoryId, generation: validator.generation!, pageIndex }
     return this.#fetchAndAcceptStep(directoryIdText, request, validator, startEpoch, options)
+  }
+
+  async #pipelineAdvanceToPage(
+    directoryId: Uint8Array<ArrayBuffer>,
+    directoryIdText: string,
+    targetPageIndex: number,
+    validator: DirectoryPageChainValidator,
+    startEpoch: number,
+    signal: AbortSignal | undefined,
+  ): Promise<AdvanceStepResult> {
+    const generation = validator.generation!.slice()
+    const pipelineAbort = new AbortController()
+    const unlinkCaller = forwardAbort(signal, pipelineAbort)
+    let invalidated = false
+    let targetPage: CatalogPage | undefined
+    const abortInvalidated = (): void => {
+      invalidated = true
+      if (!pipelineAbort.signal.aborted) pipelineAbort.abort(PIPELINE_INVALIDATED_REASON)
+    }
+    try {
+      await runBoundedPagePipeline({
+        pageCount: targetPageIndex + 1,
+        startPageIndex: validator.nextPageIndex,
+        windowSize: this.#fetcher.pipelineWindowSize,
+        subscribeWake: (listener) => this.#fetcher.subscribePipelineWake(listener),
+        signal: pipelineAbort.signal,
+        startPage: (pageIndex, mode, workerSignal) => {
+          if (this.#isInvalidated(directoryIdText, startEpoch)) {
+            abortInvalidated()
+            return undefined
+          }
+          return this.#fetcher.startPipelinePage(
+            directoryId, directoryIdText, generation, pageIndex, mode, workerSignal, 'interactive',
+          )
+        },
+        consumePage: (_pageIndex, opened) => {
+          if (invalidated) return
+          signal?.throwIfAborted()
+          if (opened.kind !== 'page') {
+            throw new CatalogProtocolViolation(new CatalogProtocolError('Unexpected directory failure on continuation page'))
+          }
+          // Always validate authenticated responses and single-generation consistency before
+          // checking epoch invalidation so protocol violations still trigger failProtocol.
+          this.#fetcher.state.acceptValidatedPage(validator, opened.page)
+          if (this.#isInvalidated(directoryIdText, startEpoch)) {
+            abortInvalidated()
+            return
+          }
+          this.#fetcher.state.publishVerifiedBrowsePage(directoryIdText, opened.page, validator)
+          if (opened.page.pageIndex === targetPageIndex) targetPage = opened.page
+        },
+      })
+    } catch (error) {
+      if (error instanceof CatalogProtocolViolation) {
+        this.#fetcher.state.invalidateDirectory(directoryIdText)
+        return await this.#fetcher.failProtocol(error.reason)
+      }
+      if (invalidated && !signal?.aborted) return { outcome: 'invalidated', cursor: undefined }
+      throw error
+    } finally {
+      unlinkCaller()
+    }
+    return invalidated || targetPage === undefined
+      ? { outcome: 'invalidated', cursor: undefined }
+      : { outcome: 'page', page: targetPage, cursor: validator }
   }
 
   async #fetchAndAcceptStep(

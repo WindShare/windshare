@@ -14,6 +14,7 @@ import {
   DirectoryLoadGate,
   type PipelineFetchMode,
   type PipelinePageSettlement,
+  type WireSlotPriority,
 } from './page-pipeline'
 import type { CatalogPageStore } from './page-store'
 import {
@@ -215,6 +216,7 @@ export class CatalogPageFetcher {
     pageIndex: number,
     mode: PipelineFetchMode,
     signal: AbortSignal,
+    headPriority: WireSlotPriority = 'primary',
   ): Promise<PipelinePageSettlement<CatalogObject>> | undefined {
     if (this.state.closed || signal.aborted) {
       if (mode === 'speculative') return undefined
@@ -240,7 +242,14 @@ export class CatalogPageFetcher {
     if (immediateSlot !== undefined) {
       return this.#launchWireFlight(directoryIdText, key, request, requestGenText, immediateSlot, signal)
     }
-    return this.#fetchPrimaryPipelinePage(directoryIdText, key, request, requestGenText, signal)
+    return this.#fetchPrimaryPipelinePage(
+      directoryIdText,
+      key,
+      request,
+      requestGenText,
+      headPriority,
+      signal,
+    )
   }
 
   /**
@@ -401,9 +410,10 @@ export class CatalogPageFetcher {
     key: string,
     request: CatalogPageRequest,
     requestGenText: string | undefined,
+    headPriority: WireSlotPriority,
     signal: AbortSignal,
   ): Promise<PipelinePageSettlement<CatalogObject>> {
-    const admission = await this.#wireFlights.acquireOrJoin(key, requestGenText, 'primary', signal)
+    const admission = await this.#wireFlights.acquireOrJoin(key, requestGenText, headPriority, signal)
     if (admission.kind === 'joined') {
       return this.#wireFlights.awaitReserved(admission.flight, signal, admission.releaseWaiter)
     }

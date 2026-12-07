@@ -294,20 +294,27 @@ describe('CatalogClient.findEntry pipelined lookup and cache integration', () =>
       expect(match?.entry.name).toBe('item-04.bin')
       expect(match?.page.pageIndex).toBe(4)
 
-      // Only matched page 4 is published into the browse LRU (pages 0..3 did not pollute cache).
-      expect(cachedPageIndicesViaSession(client, dirId, 6)).toEqual([4])
+      // Matched page 4 and its immediate predecessor page 3 are retained in the browse LRU
+      // (earlier pages 0..2 do not pollute cache).
+      expect(cachedPageIndicesViaSession(client, dirId, 6)).toEqual([3, 4])
       // Speculative pages beyond page 4 that had started were aborted on match.
       expect(aborted.every((idx) => idx > 4)).toBe(true)
 
-      // Immediate BrowseSession navigation to page 4 takes 0 RPCs and prefetches ONLY page 5 via the parked cursor (no rewind!).
+      // Immediate BrowseSession navigation to page 4 takes 0 RPCs and prefetches ONLY page 5 via
+      // the parked cursor, while stepping back to page 3 also hits cache in 0 RPCs.
       const beforeNav = fetched.length
       const session = client.createBrowseSession()
       try {
         expect(session.peekCachedPage(dirId, 4)?.pageIndex).toBe(4)
+        expect(session.peekCachedPage(dirId, 3)?.pageIndex).toBe(3)
         const navPage = await session.browsePage(dirId, 4)
         expect(navPage.pageIndex).toBe(4)
         await started[5]!.promise
         gates[5]!.resolve()
+        expect(fetched.slice(beforeNav)).toEqual([5])
+
+        const prevPage = await session.browsePage(dirId, 3)
+        expect(prevPage.pageIndex).toBe(3)
         expect(fetched.slice(beforeNav)).toEqual([5])
       } finally {
         session.cancel()
@@ -408,6 +415,23 @@ describe('CatalogClient.findEntry pipelined lookup and cache integration', () =>
       expect(await client.findEntry(sparseDir, 'j.txt')).toBeUndefined()
       expect(await client.findEntry(sparseDir, 'z.txt')).toBeUndefined()
       expect(fetches).toBe(0)
+      // Under a 1-page browse cache, findEntry keeps matched page k fresher than k - 1 so k survives.
+      const tightDir = signedCatalogIdentity(0x3b)
+      const tightPages = await sealNumberedFilePages(fixture, tightDir, signedCatalogIdentity(0x4c), 3, 0xe8)
+      const tightClient = new CatalogClient({
+        descriptor: fixture.descriptor,
+        browseCacheLimits: { maxBytes: 2_000 },
+        operations: {
+          fetchPage: async (request) => tightPages[request.pageIndex]!.object,
+        },
+      })
+      try {
+        const hit = await tightClient.findEntry(tightDir, 'item-02.bin')
+        expect(hit?.page.pageIndex).toBe(2)
+        expect(cachedPageIndicesViaSession(tightClient, tightDir, 3)).toEqual([2])
+      } finally {
+        tightClient.close()
+      }
     } finally {
       session.cancel()
       client.close()
@@ -616,8 +640,12 @@ describe('JoinedBrowserShare.findEntry and findReplacementFile integration', () 
       const session = joined.createBrowseSession()
       try {
         expect(session.peekCachedPage(found.page.directory, found.page.pageIndex)?.pageIndex).toBe(2)
+        expect(session.peekCachedPage(found.page.directory, found.page.pageIndex - 1)?.pageIndex).toBe(1)
         const navPage = await session.page(found.page.directory, found.page.pageIndex)
         expect(navPage.pageIndex).toBe(2)
+        // Clicking Previous immediately after source replacement hits retained page k - 1 in 0 RTT.
+        const prevPage = await session.page(found.page.directory, found.page.pageIndex - 1)
+        expect(prevPage.pageIndex).toBe(1)
         // Cancel session before inspecting selection so page-3 prefetch does not race our 0-RTT assertion.
         session.cancel()
       } finally {
