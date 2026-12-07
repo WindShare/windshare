@@ -22,14 +22,13 @@ import (
 )
 
 func TestReadJournalHeaderReadsOnlyImmutableFirstRecord(t *testing.T) {
-	ctx := context.Background()
 	root := t.TempDir()
 	auth, op, intent := openActiveSingleFileOp(t, root, 0xd1)
 	opID := intent.OperationID()
 
 	// Append a lifecycle update and force compaction so line 1 is rewritten
 	// through compactLocked, then verify the immutable header remains intact.
-	if err := op.RecordShareStopped(ctx); err != nil {
+	if err := op.journal.recordLifecycle(journalLifecycleAttn, AttentionOperation); err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
 	}
@@ -115,7 +114,7 @@ func TestReadJournalHeaderRejectsMalformedInputs(t *testing.T) {
 			Kind: "retired", Path: "a.bin",
 		})},
 		{name: "lifecycle meta without intent", content: mustEncodeJournalLine(t, journalRecord{
-			Kind: "meta", Lifecycle: journalLifecycleStopped, StateGen: 2,
+			Kind: "meta", Lifecycle: journalLifecycleAttn, StateGen: 2,
 		})},
 		{name: "oversized line without newline", content: bytes.Repeat([]byte("a"), journalMaxLineBytes+64)},
 	}

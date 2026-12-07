@@ -1,11 +1,12 @@
 use super::{
-    EntrySelectionState, EntryTransferBadge, SelectionState, SelectionSummary, content_path_text,
-    file_icon_for_name, host_entry_transfer_badge, short_folder_name,
+    EntrySelectionState, EntryTransferBadge, PendingResumeTarget, SelectionState, SelectionSummary,
+    content_path_text, file_icon_for_name, host_entry_transfer_badge, short_folder_name,
 };
-use crate::localization::Text;
+use crate::localization::{Language, Text};
 use windshare_host::{
-    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveSession,
-    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    Model, ReceiveContentPath, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind,
+    ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
 };
 use windshare_ui::{Icon, Tone};
 
@@ -100,7 +101,6 @@ fn selection_state_uses_paths_for_pure_positive_selection_and_prunes_descendants
         ReceiveSelection::Paths(vec!["photos/a.jpg".into()])
     );
     assert_eq!(built.display_kind, Some(ReceiveTransferKind::File));
-    assert_eq!(built.single_canonical_path.as_deref(), Some("photos/a.jpg"));
 
     // Toggling a mixed parent folder promotes it to fully Selected and prunes descendants.
     selection.toggle(&photos, &root);
@@ -118,7 +118,6 @@ fn selection_state_uses_paths_for_pure_positive_selection_and_prunes_descendants
         ReceiveSelection::Paths(vec!["photos".into()])
     );
     assert_eq!(built.display_kind, Some(ReceiveTransferKind::Directory));
-    assert_eq!(built.single_canonical_path.as_deref(), Some("photos"));
 }
 
 #[test]
@@ -188,7 +187,6 @@ fn selection_state_supports_exclusion_re_inclusion_and_three_state_propagation()
             exclude_file_ids: vec!["file-big".into()],
         }
     );
-    assert_eq!(built.single_canonical_path, None);
 
     // Re-checking huge.mov removes its exclusion cleanly; toggling mixed photos selects all cleanly.
     selection.toggle(&big_file, &photos_ancestry);
@@ -290,6 +288,7 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
         omitted_count: 0,
         entries: Vec::new(),
         single_file: None,
+        single_file_source_changed: false,
         page_error: None,
         error: None,
     };
@@ -301,7 +300,7 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
                 session_id: "rs:1".into(),
                 share_instance: share.into(),
                 retained: false,
-                needs_link: false,
+                continuation: ReceiveContinuation::Ready,
                 external_running: false,
                 attention: String::new(),
                 name: "file.bin".into(),
@@ -323,7 +322,6 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
                 discovery_complete: true,
                 counters_exact: true,
                 source_omitted_entries: 0,
-                share_stopped: false,
                 has_source_drift: false,
                 can_pause: state.is_active(),
                 can_resume,
@@ -403,4 +401,78 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
         host_entry_transfer_badge(&model, &session, "docs/c.txt"),
         None
     );
+}
+
+#[test]
+fn pending_resume_target_clears_when_uncontinuable_or_attention_or_terminal() {
+    let base = ReceiveTransfer {
+        operation_id: "retained:abc".into(),
+        receive_operation_id: "abc".into(),
+        session_id: String::new(),
+        share_instance: "inst-a".into(),
+        retained: true,
+        continuation: ReceiveContinuation::ReopenNeeded,
+        external_running: false,
+        attention: String::new(),
+        name: "photos".into(),
+        kind: ReceiveTransferKind::Directory,
+        target_path: String::new(),
+        destination: "/tmp/photos".into(),
+        destination_root: "/tmp".into(),
+        destination_adjusted: false,
+        created_at_ms: 0,
+        state: ReceiveTransferState::Paused,
+        content_path: None,
+        discovered_files: 0,
+        discovered_bytes: 0,
+        published_files: 12,
+        published_bytes: 48_000,
+        completed_bytes: 52_096,
+        restart_reusable_bytes: 52_096,
+        bytes_per_second: 0,
+        discovery_complete: false,
+        counters_exact: false,
+        source_omitted_entries: 0,
+        has_source_drift: false,
+        can_pause: false,
+        can_resume: false,
+        can_redownload: false,
+        can_discard: true,
+        can_dismiss: false,
+        error: None,
+        item_failures: Vec::new(),
+        omitted_item_failures: 0,
+        name_adjustments_count: 0,
+    };
+    let target = PendingResumeTarget::from_transfer(&base, Language::English);
+
+    assert!(target.is_waiting_in(std::slice::from_ref(&base)));
+
+    let mut share_stopped = base.clone();
+    share_stopped.continuation = ReceiveContinuation::ShareStopped;
+    share_stopped.can_discard = false;
+    share_stopped.can_dismiss = true;
+    assert!(!target.is_waiting_in(&[share_stopped]));
+
+    let mut source_changed = base.clone();
+    source_changed.continuation = ReceiveContinuation::SourceChanged;
+    assert!(!target.is_waiting_in(&[source_changed]));
+
+    let mut attention = base.clone();
+    attention.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert!(!target.is_waiting_in(&[attention]));
+
+    let mut external = base.clone();
+    external.external_running = true;
+    assert!(!target.is_waiting_in(&[external]));
+
+    let mut active = base.clone();
+    active.state = ReceiveTransferState::Downloading;
+    assert!(!target.is_waiting_in(&[active]));
+
+    let mut completed = base;
+    completed.state = ReceiveTransferState::Completed;
+    assert!(!target.is_waiting_in(&[completed]));
+
+    assert!(!target.is_waiting_in(&[]));
 }

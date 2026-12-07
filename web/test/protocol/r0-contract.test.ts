@@ -1,4 +1,5 @@
 import {
+  createDecipheriv,
   diffieHellman,
   hkdfSync,
   verify,
@@ -24,6 +25,7 @@ import {
 import { MAX_FRAME_BYTES } from '../../src/contracts/channel'
 import { DESCRIPTOR_OBJECT_BYTES } from '../../src/crypto/sender-object'
 import { ENVELOPE_MAXIMUM_BYTES, EnvelopeOpener } from '../../src/session/envelope'
+import { SESSION_WIRE_VERSION } from '../../src/session/version'
 import { canonicalRelayEndpoint } from '../../src/network/contracts/relay-endpoint'
 import {
   RELAY_ERROR,
@@ -78,6 +80,30 @@ interface TranscriptVector extends VectorCase {
   readonly handshakeSecretB64: string
   readonly receiverToSenderKeyB64: string
   readonly senderToReceiverKeyB64: string
+  readonly initialLaneId: number
+  readonly initialLaneEpoch: number
+}
+
+interface RootPreloadTranscriptVector extends VectorCase {
+  readonly receiverPrivateB64: string
+  readonly receiverPublicB64: string
+  readonly senderPrivateB64: string
+  readonly senderPublicB64: string
+  readonly sessionAuthKeyB64: string
+  readonly clientHelloB64: string
+  readonly serverBodyB64: string
+  readonly serverSignatureB64: string
+  readonly serverHelloHeaderB64: string
+  readonly serverHelloFrameB64: string
+  readonly transcriptHashB64: string
+  readonly protocolSessionIdB64: string
+  readonly handshakeSecretB64: string
+  readonly receiverToSenderKeyB64: string
+  readonly senderToReceiverKeyB64: string
+  readonly rootPreloadKeyB64: string
+  readonly rootPreloadAadB64: string
+  readonly rootPreloadPlaintextB64: string
+  readonly rootPreloadCiphertextB64: string
   readonly initialLaneId: number
   readonly initialLaneEpoch: number
 }
@@ -314,6 +340,80 @@ it('opens the authenticated Go session envelope with the runtime codec', async (
   })
 })
 
+it('binds encrypted synthetic-root preload in ServerHello', () => {
+  const preload = namedCase<RootPreloadTranscriptVector>(
+    sessionCases,
+    'sender-authenticated-x25519-transcript-with-root-preload',
+  )
+  const senderPublicKey = ed25519Public(bytes(identity.senderPublicKeyB64))
+  const preloadClientHello = bytes(preload.clientHelloB64)
+  expect(preloadClientHello).toHaveLength(134)
+  expect(preloadClientHello[5]).toBe(1)
+  const header = concat(bytes(preload.serverBodyB64), bytes(preload.serverSignatureB64))
+  expect(header).toEqual(bytes(preload.serverHelloHeaderB64))
+  expect(
+    verify(
+      null,
+      concat(utf8('windshare/v2 server-hello\0'), sha256(bytes(preload.serverBodyB64))),
+      senderPublicKey,
+      bytes(preload.serverSignatureB64),
+    ),
+  ).toBe(true)
+  const transcriptHash = sha256(concat(bytes(preload.clientHelloB64), header))
+  const protocolSessionId = sha256(
+    concat(utf8('windshare/v2 protocol-session\0'), transcriptHash),
+  ).subarray(0, 16)
+  const shared = Uint8Array.from(
+    diffieHellman({
+      privateKey: x25519Private(bytes(preload.receiverPrivateB64)),
+      publicKey: x25519Public(bytes(preload.senderPublicB64)),
+    }),
+  )
+  const handshakeSecret = Uint8Array.from(
+    Buffer.from(
+      hkdfSync(
+        'sha256',
+        shared,
+        bytes(preload.sessionAuthKeyB64),
+        concat(utf8('windshare/v2 handshake'), Uint8Array.of(0), transcriptHash),
+        32,
+      ),
+    ),
+  )
+  const preloadKey = derive(handshakeSecret, 'windshare/v2 handshake/root-catalog', transcriptHash)
+  const ciphertext = bytes(preload.rootPreloadCiphertextB64)
+  const aad = concat(
+    utf8('windshare/v2 handshake/root-catalog\0'),
+    Uint8Array.of(SESSION_WIRE_VERSION),
+    bytes(identity.shareInstanceB64),
+    protocolSessionId,
+    u32(ciphertext.byteLength),
+  )
+  expect(transcriptHash).toEqual(bytes(preload.transcriptHashB64))
+  expect(protocolSessionId).toEqual(bytes(preload.protocolSessionIdB64))
+  expect(handshakeSecret).toEqual(bytes(preload.handshakeSecretB64))
+  expect(derive(handshakeSecret, 'windshare/v2 traffic/receiver-to-sender', transcriptHash)).toEqual(
+    bytes(preload.receiverToSenderKeyB64),
+  )
+  expect(derive(handshakeSecret, 'windshare/v2 traffic/sender-to-receiver', transcriptHash)).toEqual(
+    bytes(preload.senderToReceiverKeyB64),
+  )
+  expect(preloadKey).toEqual(bytes(preload.rootPreloadKeyB64))
+  expect(aad).toEqual(bytes(preload.rootPreloadAadB64))
+  expect(concat(header, ciphertext)).toEqual(bytes(preload.serverHelloFrameB64))
+
+  const decipher = createDecipheriv('aes-256-gcm', preloadKey, new Uint8Array(12))
+  decipher.setAAD(aad)
+  decipher.setAuthTag(ciphertext.subarray(ciphertext.byteLength - AES_GCM_TAG_BYTES))
+  const opened = Uint8Array.from(
+    Buffer.concat([
+      decipher.update(ciphertext.subarray(0, ciphertext.byteLength - AES_GCM_TAG_BYTES)),
+      decipher.final(),
+    ]),
+  )
+  expect(opened).toEqual(bytes(preload.rootPreloadPlaintextB64))
+})
+
 describe('R0 relay and ProtocolSession contract', () => {
   it('binds relay registration, X25519 traffic keys, and terminal envelopes', async () => {
     const relayEndpoints = namedCase<RelayEndpointVector>(
@@ -373,9 +473,10 @@ describe('R0 relay and ProtocolSession contract', () => {
     )
 
     expect(clientProof).toEqual(bytes(transcript.clientProofB64))
-    expect(concat(bytes(transcript.clientBodyB64), clientProof)).toEqual(
-      bytes(transcript.clientHelloB64),
-    )
+    const baseClientHello = bytes(transcript.clientHelloB64)
+    expect(baseClientHello).toHaveLength(134)
+    expect(baseClientHello[5]).toBe(0)
+    expect(concat(bytes(transcript.clientBodyB64), clientProof)).toEqual(baseClientHello)
     expect(
       verify(null, serverPreimage, senderPublicKey, bytes(transcript.serverSignatureB64)),
     ).toBe(true)

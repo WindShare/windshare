@@ -1,8 +1,31 @@
+import type {
+  HandshakeRootPreloadFailureReason,
+  HandshakeRootPreloadTraceEvent,
+  ProtocolTraceSource,
+} from './diagnostics'
 import type { LaneGrant, LaneRejection } from './lane-codec'
-import { createProtocolOperationIdentity, type ProtocolOperationIdentity } from './identities'
-import { SessionRuntimeError, SessionHandshakeTimeoutError, type ReceiverSessionOptions } from './runtime-types'
+import {
+  createProtocolOperationIdentity,
+  createProtocolSessionIdentity,
+  type ProtocolOperationIdentity,
+} from './identities'
+import {
+  SessionRuntimeError,
+  SessionHandshakeTimeoutError,
+  type ReceiverSessionOptions,
+  type RootPreloadDecodeResult,
+} from './runtime-types'
 import { capacityWaitFailure } from '../contracts/capacity'
-import { createReceiverHandshake, type ReceiverHandshake, type ReceiverHandshakeOptions, type SessionKeys } from './transcript'
+import {
+  createReceiverHandshake,
+  TranscriptError,
+  type AcceptedServerHello,
+  type AuthenticatedHandshakeIdentity,
+  type ReceiverHandshake,
+  type ReceiverHandshakeOptions,
+  type SessionKeys,
+  type TranscriptErrorCode,
+} from './transcript'
 
 export const SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS = 30_000
 
@@ -119,32 +142,58 @@ export function laneAdmissionIdentity(grant: LaneGrant): LaneAdmissionIdentity {
   })
 }
 
+export interface EstablishedReceiver {
+  readonly keys: SessionKeys
+  readonly receiverInstanceId: Uint8Array<ArrayBuffer>
+  readonly reader: ReadableStreamDefaultReader<Uint8Array>
+}
+
 // Installation transfers reader ownership only after authentication. Every failure,
 // including installation, retires the same channel and handshake secret.
-export async function establishReceiver<T>(
-  options: ReceiverSessionOptions,
-  install: (keys: SessionKeys, receiverInstanceId: Uint8Array, reader: ReadableStreamDefaultReader<Uint8Array>) => T,
-): Promise<T> {
+export async function establishReceiver<TPreload, TResult>(
+  options: ReceiverSessionOptions<TPreload>,
+  install: (established: EstablishedReceiver, preloadedRoot: TPreload | undefined) => TResult,
+): Promise<TResult> {
   const deadline = deadlineSignal(options.signal, SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS,
     new SessionHandshakeTimeoutError(SESSION_HANDSHAKE_TIMEOUT_MILLISECONDS))
+  const requested = options.rootPreload.mode === 'request'
   const handshakeOptions: ReceiverHandshakeOptions = {
-    descriptor: options.descriptor, readSecret: options.readSecret,
+    descriptor: options.descriptor,
+    readSecret: options.readSecret,
+    requestRootPreload: requested,
     ...(options.randomBytes === undefined ? {} : { randomBytes: options.randomBytes }),
   }
   let handshake: ReceiverHandshake | undefined
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  let keys: SessionKeys | undefined
   try {
     deadline.signal.throwIfAborted()
     handshake = await createReceiverHandshake(handshakeOptions)
     reader = options.initialChannel.frames.getReader()
+    const handshakeStartedAt = performance.now()
     await options.initialChannel.send(handshake.clientHello, deadline.signal)
     const response = await readLaneAdmission(reader, deadline.signal)
-    const keys = await handshake.acceptServerHello(response)
-    deadline.signal.throwIfAborted()
-    return install(keys, handshake.receiverInstanceId, reader)
+    const handshakeRttMilliseconds = Math.max(0, performance.now() - handshakeStartedAt)
+    const accepted = await acceptServerHelloWithTrace(
+      handshake, response, requested, handshakeRttMilliseconds, options.protocolTrace,
+    )
+    keys = accepted.keys
+    const preload = await decodePreloadedRootWithTrace(
+      accepted, options.rootPreload, deadline.signal, handshakeRttMilliseconds, options.protocolTrace,
+    )
+    emitHandshakeRootPreload(options.protocolTrace, () => buildPreloadSettledEvent(
+      accepted, preload.admitted, requested, handshakeRttMilliseconds,
+    ))
+    return install({
+      keys,
+      receiverInstanceId: handshake.receiverInstanceId,
+      reader,
+    }, preload.value)
   } catch (error) {
     const failure = error instanceof SessionHandshakeTimeoutError
       ? capacityWaitFailure(options.initialChannel, error) : error
+    keys?.receiverToSenderKey.fill(0)
+    keys?.senderToReceiverKey.fill(0)
     handshake?.discard()
     await reader?.cancel(error).catch(() => undefined)
     reader?.releaseLock()
@@ -173,5 +222,173 @@ export function deadlineSignal(
       globalThis.clearTimeout(timer)
       parent?.removeEventListener('abort', abort)
     },
+  }
+}
+
+function transcriptPreloadFailureReason(code: TranscriptErrorCode): HandshakeRootPreloadFailureReason {
+  switch (code) {
+    case 'unsolicited_root_preload': return 'unsolicited'
+    case 'invalid_root_preload_length': return 'invalid_length'
+    case 'root_preload_auth_failed': return 'auth_failed'
+    case 'root_preload_catalog_invalid': return 'catalog_invalid'
+  }
+}
+
+function sessionCorrelation(identity: AuthenticatedHandshakeIdentity) {
+  return Object.freeze({
+    protocolSessionId: createProtocolSessionIdentity(identity.protocolSessionId),
+    lane: Object.freeze({ id: identity.initialLaneId, epoch: identity.initialLaneEpoch }),
+  })
+}
+
+async function acceptServerHelloWithTrace(
+  handshake: ReceiverHandshake,
+  response: Uint8Array,
+  requested: boolean,
+  handshakeRttMilliseconds: number,
+  protocolTrace: ProtocolTraceSource | undefined,
+): Promise<AcceptedServerHello> {
+  try {
+    return await handshake.acceptServerHello(response)
+  } catch (error) {
+    if (error instanceof TranscriptError && error.code !== undefined) {
+      emitPreloadRejected(protocolTrace, {
+        requested,
+        failureReason: transcriptPreloadFailureReason(error.code),
+        ...(error.ciphertextBytes === undefined ? {} : { ciphertextBytes: error.ciphertextBytes }),
+        handshakeRttMilliseconds,
+        ...(error.sessionIdentity === undefined ? {} : { sessionIdentity: error.sessionIdentity }),
+      })
+    }
+    throw error
+  }
+}
+
+// Track admission explicitly instead of inferring from `value !== undefined` so
+// a decoder returning `undefined` still records an admitted preload trace.
+type PreloadedRootAdmission<T> =
+  | Readonly<{ readonly admitted: true; readonly value: T }>
+  | Readonly<{ readonly admitted: false; readonly value: undefined }>
+
+async function decodePreloadedRootWithTrace<T>(
+  accepted: AcceptedServerHello,
+  rootPreload: ReceiverSessionOptions<T>['rootPreload'],
+  signal: AbortSignal,
+  handshakeRttMilliseconds: number,
+  protocolTrace: ProtocolTraceSource | undefined,
+): Promise<PreloadedRootAdmission<T>> {
+  const requested = rootPreload.mode === 'request'
+  if (accepted.preloadedRootCatalog === undefined) {
+    signal.throwIfAborted()
+    return { admitted: false, value: undefined }
+  }
+  let outcome: RootPreloadDecodeResult<T>
+  try {
+    // Local cancellation (including multi-relay race loss) ends an unsettled
+    // handshake without fabricating a remote preload rejection trace.
+    signal.throwIfAborted()
+    if (rootPreload.mode !== 'request') {
+      throw new SessionRuntimeError('session', 'Received root preload without a decode handler')
+    }
+    outcome = await rootPreload.decode(accepted.preloadedRootCatalog, signal)
+    signal.throwIfAborted()
+  } finally {
+    // Wipe raw decrypted catalog bytes immediately after decoding so neither
+    // SessionKeys nor the long-lived runtime retains a second copy.
+    accepted.preloadedRootCatalog.fill(0)
+  }
+  if (outcome.status === 'invalid') {
+    emitPreloadRejected(protocolTrace, {
+      requested,
+      failureReason: 'catalog_invalid',
+      ciphertextBytes: accepted.rootPreloadCiphertextBytes,
+      handshakeRttMilliseconds,
+      sessionIdentity: accepted.keys,
+    })
+    const message = outcome.cause instanceof Error && outcome.cause.message.length > 0
+      ? outcome.cause.message
+      : 'ServerHello root preload failed catalog validation'
+    // Seal remote catalog rejection at the handshake boundary so recovery fails
+    // closed without coupling to catalog-layer error types.
+    throw new TranscriptError(message, {
+      cause: outcome.cause,
+      code: 'root_preload_catalog_invalid',
+      ciphertextBytes: accepted.rootPreloadCiphertextBytes,
+      sessionIdentity: accepted.keys,
+    })
+  }
+  return { admitted: true, value: outcome.value }
+}
+
+function emitPreloadRejected(
+  protocolTrace: ProtocolTraceSource | undefined,
+  details: Readonly<{
+    readonly requested: boolean
+    readonly failureReason: HandshakeRootPreloadFailureReason
+    readonly ciphertextBytes?: number
+    readonly handshakeRttMilliseconds: number
+    readonly sessionIdentity?: AuthenticatedHandshakeIdentity
+  }>,
+): void {
+  emitHandshakeRootPreload(protocolTrace, () => ({
+    eventName: 'handshake_root_preload',
+    requested: details.requested,
+    outcome: 'rejected',
+    failureReason: details.failureReason,
+    ...(details.ciphertextBytes === undefined ? {} : { ciphertextBytes: details.ciphertextBytes }),
+    handshakeRttMilliseconds: details.handshakeRttMilliseconds,
+    correlation: details.sessionIdentity === undefined
+      ? Object.freeze({})
+      : sessionCorrelation(details.sessionIdentity),
+  }))
+}
+
+function buildPreloadSettledEvent(
+  accepted: AcceptedServerHello,
+  admitted: boolean,
+  requested: boolean,
+  handshakeRttMilliseconds: number,
+): HandshakeRootPreloadTraceEvent {
+  const correlation = sessionCorrelation(accepted.keys)
+  if (admitted) {
+    return {
+      eventName: 'handshake_root_preload',
+      requested: true,
+      outcome: 'admitted',
+      ciphertextBytes: accepted.rootPreloadCiphertextBytes,
+      handshakeRttMilliseconds,
+      correlation,
+    }
+  }
+  if (requested) {
+    return {
+      eventName: 'handshake_root_preload',
+      requested: true,
+      outcome: 'omitted',
+      omissionReason: 'sender_omitted',
+      handshakeRttMilliseconds,
+      correlation,
+    }
+  }
+  return {
+    eventName: 'handshake_root_preload',
+    requested: false,
+    outcome: 'omitted',
+    omissionReason: 'not_requested',
+    handshakeRttMilliseconds,
+    correlation,
+  }
+}
+
+function emitHandshakeRootPreload(
+  source: ProtocolTraceSource | undefined,
+  createEvent: () => HandshakeRootPreloadTraceEvent,
+): void {
+  try {
+    const observer = source?.current
+    if (observer === undefined) return
+    observer(Object.freeze(createEvent()))
+  } catch {
+    // Diagnostic observation cannot acquire handshake or session authority.
   }
 }

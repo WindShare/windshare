@@ -79,6 +79,27 @@ pub struct BrowseLoading {
     pub discovered_entries: Option<u64>,
 }
 
+/// Pairs a directory browse failure with whether retrying the same directory
+/// target on this share link can plausibly succeed.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ReceivePageError {
+    pub failure: Failure,
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+impl ReceivePageError {
+    #[must_use]
+    pub const fn new(failure: Failure, retryable: bool) -> Self {
+        Self { failure, retryable }
+    }
+
+    #[must_use]
+    pub fn is_source_changed(&self) -> bool {
+        self.failure.engine_code.as_deref() == Some("source_changed")
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveSession {
     pub session_id: String,
@@ -112,7 +133,9 @@ pub struct ReceiveSession {
     #[serde(default)]
     pub single_file: Option<ReceiveEntry>,
     #[serde(default)]
-    pub page_error: Option<Failure>,
+    pub single_file_source_changed: bool,
+    #[serde(default)]
+    pub page_error: Option<ReceivePageError>,
     #[serde(default)]
     pub error: Option<Failure>,
 }
@@ -149,11 +172,27 @@ impl ReceiveSession {
         matches!(
             self.state,
             ReceiveSessionState::Connected | ReceiveSessionState::Reconnecting
-        )
+        ) && !self.single_file_source_changed
     }
 
     pub const fn is_in_subdirectory(&self) -> bool {
         self.breadcrumbs.len() > 1
+    }
+
+    /// True when the root directory itself failed permanently on this share link
+    /// (for example, a single-folder share whose sole root folder was replaced).
+    /// Subdirectory browse failures keep parent entries intact so sibling items
+    /// remain usable on the same link.
+    pub fn is_root_permanently_unavailable(&self) -> bool {
+        self.entries.is_empty()
+            && !self.is_in_subdirectory()
+            && self.page_error.as_ref().is_some_and(|err| !err.retryable)
+    }
+
+    pub fn can_refresh_page(&self) -> bool {
+        matches!(self.state, ReceiveSessionState::Connected)
+            && !self.is_loading_page()
+            && !self.is_root_permanently_unavailable()
     }
 
     pub fn current_directory_name(&self) -> Option<&str> {
@@ -229,6 +268,37 @@ pub struct ReceiveItemFailure {
     pub kind: String,
 }
 
+/// Models whether this specific transfer can continue or restart using its share link.
+///
+/// `ShareStopped` is share-wide, `ReopenNeeded` is process-session attachment,
+/// and `SourceChanged` disables transfer-row recovery when every remaining
+/// unfinished item changed on the sender (whole-share single-file exhaustion is
+/// additionally projected via `ReceiveSession::single_file_source_changed` while
+/// multi-file sibling items remain usable on the same link).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveContinuation {
+    /// This transfer can continue or restart using its share link right now.
+    #[default]
+    Ready,
+    /// Retained cross-restart transfer waiting for the user to reopen the original share link.
+    ReopenNeeded,
+    /// The share ended; this link cannot continue or redownload any transfer.
+    ShareStopped,
+    /// Every remaining unfinished item in this transfer changed on the sender; a new share link is required.
+    SourceChanged,
+}
+
+impl ReceiveContinuation {
+    pub const fn cannot_continue_on_link(self) -> bool {
+        matches!(self, Self::ShareStopped | Self::SourceChanged)
+    }
+
+    pub const fn needs_reopen(self) -> bool {
+        matches!(self, Self::ReopenNeeded)
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveTransfer {
@@ -242,7 +312,7 @@ pub struct ReceiveTransfer {
     #[serde(default)]
     pub retained: bool,
     #[serde(default)]
-    pub needs_link: bool,
+    pub continuation: ReceiveContinuation,
     #[serde(default)]
     pub external_running: bool,
     #[serde(default)]
@@ -283,8 +353,6 @@ pub struct ReceiveTransfer {
     #[serde(default)]
     pub source_omitted_entries: u64,
     #[serde(default)]
-    pub share_stopped: bool,
-    #[serde(default)]
     pub has_source_drift: bool,
     #[serde(default)]
     pub can_pause: bool,
@@ -322,8 +390,14 @@ pub enum ReceiveRecoveryIntent {
 }
 
 impl ReceiveTransfer {
+    pub const ATTENTION_CLEANUP_PENDING: &'static str = "cleanup_pending";
+
     pub const fn is_active(&self) -> bool {
         self.state.is_active() && !self.external_running
+    }
+
+    pub fn is_cleanup_pending(&self) -> bool {
+        self.attention == Self::ATTENTION_CLEANUP_PENDING
     }
 
     pub const fn is_clearable_completed(&self) -> bool {
@@ -335,8 +409,17 @@ impl ReceiveTransfer {
             || (!self.is_active() && !self.external_running && self.published_files > 0)
     }
 
-    pub const fn has_saved_partial_data(&self) -> bool {
+    /// True when discarding this transfer would delete progress that could still be resumed
+    /// or needs user inspection before removal.
+    ///
+    /// Covers both staged `.part` bytes and a resumable delivery manifest.
+    /// Transfers that can no longer continue on this link (`ShareStopped`,
+    /// `SourceChanged`) or are already mid-cleanup (`cleanup_pending`) hold no
+    /// reusable progress, and discard never removes already-published files.
+    pub fn has_reusable_progress(&self) -> bool {
         self.can_discard
+            && !self.is_cleanup_pending()
+            && !self.continuation.cannot_continue_on_link()
             && (self.restart_reusable_bytes > 0
                 || self.completed_bytes > 0
                 || self.published_files > 0)
@@ -348,13 +431,35 @@ impl ReceiveTransfer {
         matches!(self.state, ReceiveTransferState::Paused) && self.error.is_some()
     }
 
+    /// True when an idle transfer ended solely because its share stopped and
+    /// its dead scratch checkpoint retired cleanly, leaving no error, cleanup
+    /// attention, source-drift notice, or item failures that require user action.
+    pub const fn is_quietly_share_stopped(&self) -> bool {
+        matches!(self.continuation, ReceiveContinuation::ShareStopped)
+            && self.attention.is_empty()
+            && self.error.is_none()
+            && self.item_failures.is_empty()
+            && self.omitted_item_failures == 0
+            && !self.has_source_drift
+            && !self.can_discard
+    }
+
     pub const fn needs_attention(&self) -> bool {
         !self.attention.is_empty()
-            || matches!(
+            || (matches!(
                 self.state,
                 ReceiveTransferState::Failed | ReceiveTransferState::Partial
-            )
+            ) && !self.is_quietly_share_stopped())
             || self.is_fault_paused()
+    }
+
+    /// True when a Transfers list row should display a live or paused progress bar.
+    /// Uncontinuable transfers (`ShareStopped`, `SourceChanged`) can never resume,
+    /// so they never present a frozen/paused bar.
+    pub const fn shows_row_progress_bar(&self) -> bool {
+        self.is_active()
+            || (matches!(self.state, ReceiveTransferState::Paused)
+                && !self.continuation.cannot_continue_on_link())
     }
 
     pub const fn has_details(&self) -> bool {
@@ -363,6 +468,7 @@ impl ReceiveTransfer {
             || self.source_omitted_entries > 0
             || self.destination_adjusted
             || self.has_source_drift
+            || matches!(self.continuation, ReceiveContinuation::SourceChanged)
             || self.error.is_some()
             || !self.attention.is_empty()
     }
@@ -394,6 +500,8 @@ impl ReceiveTransfer {
         if self.is_active()
             || self.external_running
             || self.state == ReceiveTransferState::Completed
+            || !self.attention.is_empty()
+            || self.continuation.cannot_continue_on_link()
         {
             return ReceiveRecoveryIntent::None;
         }
@@ -413,7 +521,7 @@ impl ReceiveTransfer {
                 ReceiveRecoveryIntent::Retry
             };
         }
-        if self.needs_link {
+        if self.continuation.needs_reopen() {
             return ReceiveRecoveryIntent::OpenLink;
         }
         if self.can_redownload {
@@ -434,6 +542,12 @@ impl ReceiveTransfer {
     pub fn progress_fraction(&self) -> Option<f32> {
         if self.state == ReceiveTransferState::Completed {
             return Some(1.0);
+        }
+        // Uncontinuable transfers (ShareStopped, SourceChanged) can no longer
+        // advance toward completion; suppress percentages and bar fills so
+        // retired checkpoints never animate backward or display a dead 0%.
+        if self.continuation.cannot_continue_on_link() {
+            return None;
         }
         // Progressive folder discovery grows discovered_bytes as subdirectories
         // are scanned; suppress percentages until the total is settled so the

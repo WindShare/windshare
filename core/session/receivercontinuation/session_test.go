@@ -121,6 +121,31 @@ func (f *fixture) connectChannels(senderChannel framechannel.Channel, receiverCh
 	return runtime
 }
 
+func readDirectoryEntries(
+	t *testing.T,
+	ctx context.Context,
+	reader transfer.CatalogReader,
+	directory catalog.DirectoryID,
+) []catalog.Entry {
+	t.Helper()
+	cursor, err := reader.OpenDirectoryPages(ctx, directory, catalog.PageReadOnDemand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cursor.Close() }()
+	var entries []catalog.Entry
+	for {
+		page, ok, err := cursor.Next(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			return entries
+		}
+		entries = append(entries, page.Entries()...)
+	}
+}
+
 type terminal struct{}
 
 func (terminal) StopRecovery()                 {}

@@ -22,6 +22,10 @@ mod registered_socket;
 mod tests;
 
 #[cfg(test)]
+#[path = "connection_receive_tests.rs"]
+mod receive_tests;
+
+#[cfg(test)]
 #[path = "socket_tests.rs"]
 mod socket_tests;
 
@@ -241,6 +245,7 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
     let mut guest_acknowledged = None;
     let stop_acknowledged = message.error.is_none()
         && matches!(command, Some(Command::Stop { .. } | Command::Cancel { .. }));
+    let pending_receive_id = command.as_ref().and_then(Command::pending_receive_id);
     if matches!(command, Some(Command::SetSenderTrace { .. })) {
         let next = if message.error.is_some() {
             SenderTraceChange::Failed
@@ -288,7 +293,11 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
     }
     if let Some(snapshot) = message.snapshot {
         if draft.read().accepts_snapshot(&snapshot) {
-            draft.write().reconcile(snapshot);
+            let model = draft.write();
+            model.reconcile(snapshot);
+            if let Some(id) = pending_receive_id {
+                model.pending_receive_starts.remove(&id);
+            }
         } else if draft.read().matches_session(&snapshot) {
             settle_unchanged_setup_reply(
                 draft,
@@ -297,6 +306,11 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
             );
             if stop_acknowledged && !draft.read().stopping_operations.is_empty() {
                 draft.write().prune_stopping_operations();
+            }
+            if let Some(id) = pending_receive_id
+                && draft.read().pending_receive_starts.contains_key(&id)
+            {
+                draft.write().pending_receive_starts.remove(&id);
             }
         }
     }
@@ -432,7 +446,75 @@ fn apply_command_error(
             model.receive_open_pending = false;
             model.receive_open_error = Some(error);
         }
+        Some(Command::ReceiveDownload {
+            operation_id,
+            pending_id,
+            ..
+        }) => {
+            clear_rejected_receive_fence(
+                draft,
+                "receive_download",
+                &operation_id,
+                pending_id,
+                &error,
+            );
+            draft.set_command_error(Some(error));
+        }
+        Some(Command::ReceiveResume {
+            operation_id,
+            pending_id,
+            ..
+        }) => {
+            clear_rejected_receive_fence(
+                draft,
+                "receive_resume",
+                &operation_id,
+                pending_id,
+                &error,
+            );
+            draft.set_command_error(Some(error));
+        }
+        Some(Command::ReceiveRedownload {
+            operation_id,
+            pending_id,
+            ..
+        }) => {
+            clear_rejected_receive_fence(
+                draft,
+                "receive_redownload",
+                &operation_id,
+                pending_id,
+                &error,
+            );
+            draft.set_command_error(Some(error));
+        }
         _ => draft.set_command_error(Some(error)),
+    }
+}
+
+fn clear_rejected_receive_fence(
+    draft: &mut crate::ModelDraft<'_>,
+    command: &'static str,
+    operation_id: &str,
+    pending_id: Option<u64>,
+    error: &crate::Failure,
+) {
+    let cleared_fence = pending_id.is_some_and(|id| {
+        draft.read().pending_receive_starts.contains_key(&id) && {
+            draft.write().pending_receive_starts.remove(&id);
+            true
+        }
+    });
+    if cleared_fence {
+        // Never log target_path here: user filenames stay out of host control logs.
+        tracing::warn!(
+            event = "desktop.receive_start_rejected",
+            session_id = ?draft.read().session_id,
+            command,
+            %operation_id,
+            error_code = %error.code,
+            cleared_fence,
+        );
     }
 }
 

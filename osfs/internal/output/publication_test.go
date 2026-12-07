@@ -270,7 +270,7 @@ func TestCompatibleNameRepairReusesMappingAcrossRestartWithoutJSONDump(t *testin
 	}
 }
 
-func TestJournalCompactionAndRedownloadAndShareStopped(t *testing.T) {
+func TestJournalCompactionAndRedownload(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	auth, err := New(Config{RootPath: root, CreateRoot: true})
@@ -306,14 +306,11 @@ func TestJournalCompactionAndRedownloadAndShareStopped(t *testing.T) {
 	if op.journal.state.lineCount >= journalCompactMinLines {
 		t.Fatalf("journal did not compact: lineCount=%d", op.journal.state.lineCount)
 	}
-	if err := op.RecordShareStopped(ctx); err != nil {
-		t.Fatal(err)
-	}
 	if err := auth.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// Automatic lookup must report ErrShareStopped; Redownload must start fresh.
+	// Automatic lookup reopens the compacted operation; Redownload starts fresh.
 	check, err := New(Config{RootPath: root})
 	if err != nil {
 		t.Fatal(err)
@@ -321,8 +318,9 @@ func TestJournalCompactionAndRedownloadAndShareStopped(t *testing.T) {
 	if err := check.BindDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := check.SelectOperation(ctx, sel, receivecontract.AutomaticOperation()); !errors.Is(err, ErrShareStopped) {
-		t.Fatalf("automatic select on share-stopped = %v, want ErrShareStopped", err)
+	reopened, err := check.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
+	if err != nil || reopened.Kind() != LookupReopened {
+		t.Fatalf("automatic select after compaction = (%v, %v), want LookupReopened", reopened.Kind(), err)
 	}
 	_ = check.Close()
 
@@ -337,6 +335,65 @@ func TestJournalCompactionAndRedownloadAndShareStopped(t *testing.T) {
 	redlLookup, err := redl.SelectOperation(ctx, sel, receivecontract.RedownloadOperation())
 	if err != nil || redlLookup.Kind() != LookupCreateReady {
 		t.Fatalf("redownload lookup = (%v, %v), want LookupCreateReady", redlLookup.Kind(), err)
+	}
+}
+
+func TestDiscardReleasesSingleFileTopLevelNameAndStagedBytes(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	// Pause a single-file receive with staged .part bytes so it claims "report.pdf".
+	auth1, op1, intent1, fileID1 := openActiveNamedSingleFileOp(t, root, 0x61, "report.pdf")
+	session1, err := auth1.OpenOperation(ctx, op1)
+	if err != nil {
+		_ = auth1.Close()
+		t.Fatal(err)
+	}
+	file1, err := buildSingleFileMaterialization(session1, intent1, fileID1, 0x62, "report.pdf", uint64(len(retirementFullPayload)))
+	if err != nil {
+		_ = auth1.Close()
+		t.Fatal(err)
+	}
+	start1, err := session1.BeginFile(ctx, file1)
+	if err != nil {
+		_ = auth1.Close()
+		t.Fatal(err)
+	}
+	tx1, _, ok := start1.Transaction()
+	if !ok {
+		_ = auth1.Close()
+		t.Fatal("expected active file transaction")
+	}
+	if err := tx1.WriteRange(ctx, 0, []byte(retirementFirstHalf)); err != nil {
+		_ = auth1.Close()
+		t.Fatal(err)
+	}
+	if _, err := tx1.Pause(ctx); err != nil {
+		_ = auth1.Close()
+		t.Fatal(err)
+	}
+	if _, err := session1.PauseTree(ctx); err != nil {
+		_ = auth1.Close()
+		t.Fatal(err)
+	}
+
+	// Retiring the uncontinuable operation must remove .windshare-tmp and free "report.pdf".
+	if err := op1.Discard(ctx); err != nil {
+		t.Fatalf("Discard = %v", err)
+	}
+	if err := auth1.Close(); err != nil {
+		t.Fatalf("Close after Discard = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ControlDirName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("control directory survived Discard: %v", err)
+	}
+
+	// Downloading a replacement link for "report.pdf" must claim the exact name.
+	auth2, _, intent2, _ := openActiveNamedSingleFileOp(t, root, 0x65, "report.pdf")
+	defer auth2.Close()
+	res2, ok := intent2.MaterializationPlan().DestinationReservation()
+	if !ok || res2.PhysicalName() != "report.pdf" || res2.CollisionIndex() != 0 {
+		t.Fatalf("replacement reservation = (%q, collision=%d, ok=%t), want exact report.pdf", res2.PhysicalName(), res2.CollisionIndex(), ok)
 	}
 }
 
@@ -428,35 +485,6 @@ func TestConcurrentAutomaticCreateRechecksSelectionWhilePreservingRedownload(t *
 		intentB, _ := opB.ReceiveIntent()
 		if intentB.OperationID() != intentA.OperationID() {
 			t.Fatalf("create reopened operation ID = %x, want %x", intentB.OperationID().Bytes(), intentA.OperationID().Bytes())
-		}
-	})
-
-	t.Run("stopped rival surfaces ErrShareStopped on create recheck", func(t *testing.T) {
-		root := t.TempDir()
-		sel := testSelectionSpec(t, 0x79)
-		first := openBound(root)
-		second := openBound(root)
-		defer second.Close()
-		lookupA, err := first.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
-		if err != nil || lookupA.Kind() != LookupCreateReady {
-			t.Fatalf("first select = (%v, %v)", lookupA.Kind(), err)
-		}
-		lookupB, err := second.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
-		if err != nil || lookupB.Kind() != LookupCreateReady {
-			t.Fatalf("second select = (%v, %v)", lookupB.Kind(), err)
-		}
-		opA, err := first.CreateOperation(ctx, lookupA, art)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := opA.RecordShareStopped(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if err := first.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := second.CreateOperation(ctx, lookupB, art); !errors.Is(err, ErrShareStopped) {
-			t.Fatalf("create after stopped rival = %v, want ErrShareStopped", err)
 		}
 	})
 

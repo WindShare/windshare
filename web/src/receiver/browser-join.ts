@@ -1,6 +1,7 @@
 import { openShareDescriptor, type ShareDescriptor } from '../catalog/records'
 import type { Suite02CapabilityKey } from '../crypto/suite02-link'
 import { safeRelayIdentity } from '../network/contracts/relay-endpoint'
+import { ProtocolViolationError } from '../protocol/error'
 import type { ProtocolTraceSource } from '../session/diagnostics'
 import { ReceiverSessionRuntime } from '../session/runtime'
 import { dialRelayReceiver } from '../transport/relay/receiver'
@@ -12,25 +13,51 @@ import type { InitialJoinAttempt } from './connection-attempt/initial'
 import { emitRelayDelivery, emitRelayHeartbeat, observeRecovery } from './recovery-observation'
 import { InitialDescriptorAuthenticationError, isDescriptorAuthenticationFailure } from './recovery-failure'
 
-export interface BrowserRelayJoin extends ProtocolGenerationCore {
+/**
+ * Pure protocol-level root preload decoder executed inside each racing
+ * handshake. Returning an immutable value keeps local storage writes and
+ * cache-budget failures out of relay racing and initial-join recovery; remote
+ * wire/catalog violations throw `ProtocolViolationError` and are translated
+ * into explicit handshake admission rejections.
+ */
+export type RootPreloadDecoder<T> = (
+  descriptor: ShareDescriptor,
+  payload: Uint8Array<ArrayBuffer>,
+  signal: AbortSignal,
+) => Promise<T>
+
+export interface BrowserRelayJoin<T> extends ProtocolGenerationCore {
   readonly descriptor: ShareDescriptor
+  readonly preloadedRoot: T | undefined
   readonly relayRecovery: RelayRecovery
 }
 
-export function joinBrowserRelays(
-  relayBases: RelayCandidateSource,
-  capability: Suite02CapabilityKey,
-  signal: AbortSignal,
-  protocolTrace?: ProtocolTraceSource,
-  options: InitialJoinOptions = {},
-): Promise<BrowserRelayJoin> {
-  const relayRecovery = new RelayRecovery(relayBases, options.clock)
+export interface BrowserRelayJoinOptions<T> extends InitialJoinOptions {
+  readonly relayBases: RelayCandidateSource
+  readonly capability: Suite02CapabilityKey
+  readonly signal: AbortSignal
+  readonly decodeRootPreload: RootPreloadDecoder<T>
+  readonly protocolTrace?: ProtocolTraceSource
+}
+
+export function joinBrowserRelays<T>(
+  options: BrowserRelayJoinOptions<T>,
+): Promise<BrowserRelayJoin<T>> {
+  const {
+    relayBases,
+    capability,
+    signal,
+    decodeRootPreload,
+    protocolTrace,
+    ...initialJoinOptions
+  } = options
+  const relayRecovery = new RelayRecovery(relayBases, initialJoinOptions.clock)
   let descriptorAuthenticated = false
-  return runInitialJoin({
-    ...options, signal, close, relayRecovery,
+  return runInitialJoin<BrowserRelayJoin<T>>({
+    ...initialJoinOptions, signal, close, relayRecovery,
     observe: observation => {
       observeRecovery(protocolTrace, { correlation: {}, generationId: 0, shareId: capability.shareId }, observation)
-      options.observe?.(observation)
+      initialJoinOptions.observe?.(observation)
     },
     connect: attempt => relayRecovery.race(attempt.signal,
       (relayBase, relaySignal) => connect(relayBase, relaySignal, attempt), close,
@@ -44,7 +71,11 @@ export function joinBrowserRelays(
     throw error
   })
 
-  async function connect(relayBase: string, attemptSignal: AbortSignal, attempt: InitialJoinAttempt): Promise<BrowserRelayJoin> {
+  async function connect(
+    relayBase: string,
+    attemptSignal: AbortSignal,
+    attempt: InitialJoinAttempt,
+  ): Promise<BrowserRelayJoin<T>> {
     // Losing joins may settle after publication; they never borrow the winner's erased secret.
     const ownedCapability = { ...capability, readSecret: capability.readSecret.slice() }
     try {
@@ -70,14 +101,39 @@ export function joinBrowserRelays(
         attemptSignal.throwIfAborted()
         const untrack = attempt.trackHandshake(relayBase, relay.channel, attemptSignal)
         try {
-          session = await ReceiverSessionRuntime.connect({
+          const connected = await ReceiverSessionRuntime.connect({
             descriptor,
             readSecret: ownedCapability.readSecret,
             initialChannel: relay.channel,
+            rootPreload: {
+              mode: 'request',
+              decode: async (payload, decodeSignal) => {
+                try {
+                  return {
+                    status: 'admitted',
+                    value: await decodeRootPreload(descriptor, payload, decodeSignal),
+                  }
+                } catch (error) {
+                  if (error instanceof ProtocolViolationError) {
+                    return { status: 'invalid', cause: error }
+                  }
+                  throw error
+                }
+              },
+            },
             signal: attemptSignal,
             ...(protocolTrace === undefined ? {} : { protocolTrace }),
           })
-          return Object.freeze({ relayBase, relay, descriptor, session, relayLaneId: session.initialLaneId, relayRecovery })
+          session = connected.session
+          return Object.freeze({
+            relayBase,
+            relay,
+            descriptor,
+            preloadedRoot: connected.preloadedRoot,
+            session,
+            relayLaneId: session.initialLaneId,
+            relayRecovery,
+          })
         } finally { untrack() }
       } catch (error) {
         await relay.close().catch(() => undefined)
@@ -89,6 +145,6 @@ export function joinBrowserRelays(
   }
 }
 
-async function close(core: BrowserRelayJoin): Promise<void> {
-  await Promise.allSettled([core.session.close(), core.relay.close()])
+async function close<T>(completed: BrowserRelayJoin<T>): Promise<void> {
+  await Promise.allSettled([completed.session.close(), completed.relay.close()])
 }

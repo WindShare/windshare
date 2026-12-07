@@ -1,5 +1,5 @@
 use super::{
-    preview_controller::PreviewContent,
+    preview_controller::{ActiveReceivePreview, PreviewContent},
     preview_model::file_preview_capability,
     state::{PendingResumeTarget, file_icon_for_name},
     transfer_dock::matching_resumable_transfers,
@@ -10,6 +10,7 @@ use crate::{
     localization::{Language, Text, language},
     model::{Action, Page},
     motion::reveal,
+    transfers::discard_action_tooltip,
 };
 use gpui::{Div, FocusHandle, prelude::*, px};
 use std::{fmt::Write as _, time::Instant};
@@ -189,14 +190,6 @@ impl Desktop {
             .pending_resume
             .as_ref()
             .map(|target| target.operation_id.as_str());
-        let retained = if inline_transfer.is_none() {
-            matching_resumable_transfers(model, session, preferred_op, |_| false)
-        } else {
-            Vec::new()
-        };
-        let guided_match = preferred_op
-            .is_some_and(|op| retained.first().is_some_and(|item| item.operation_id == op));
-        let mismatch = self.pending_resume_mismatch(session);
         let active_preview = self.receive_ui.active_preview.as_ref().filter(|preview| {
             preview.inline && preview.matches_file(&session.session_id, &entry.node_id)
         });
@@ -209,7 +202,19 @@ impl Desktop {
                     | PreviewContent::Loading { automatic: false }
             )
         });
+        let preview_source_changed =
+            active_preview.is_some_and(ActiveReceivePreview::is_source_changed);
+        let source_changed = preview_source_changed || session.single_file_source_changed;
+        let retained = if inline_transfer.is_none() && !source_changed {
+            matching_resumable_transfers(model, session, preferred_op, |_| false)
+        } else {
+            Vec::new()
+        };
+        let guided_match = preferred_op
+            .is_some_and(|op| retained.first().is_some_and(|item| item.operation_id == op));
+        let mismatch = self.pending_resume_mismatch(session);
         let can_manual_preview = active_preview.is_none()
+            && !source_changed
             && session.can_download()
             && file_preview_capability(&entry.name, entry.size).is_supported();
 
@@ -281,6 +286,10 @@ impl Desktop {
             .child(reveal(hero, "native-single-file", cx.reduce_motion()))
             .child(inline_transfer.map_or_else(
                 || {
+                    if source_changed {
+                        let show_notice = !preview_source_changed && !show_stopped;
+                        return Self::single_file_needs_new_link_controls(theme, show_notice, cx);
+                    }
                     self.single_file_download_controls(
                         theme,
                         session,
@@ -292,6 +301,52 @@ impl Desktop {
                 },
                 |transfer| self.inline_single_file_transfer(theme, transfer, cx),
             ))
+    }
+
+    fn single_file_needs_new_link_controls(
+        theme: Theme,
+        show_notice: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        column()
+            .w_full()
+            .items_center()
+            .gap(px(14.))
+            .when(show_notice, |col| {
+                col.child(
+                    row()
+                        .w_full()
+                        .max_w(px(520.))
+                        .gap(px(8.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(12.))
+                        .bg(Tone::Peach.surface(theme))
+                        .child(icon(Icon::Alert, 15.).text_color(Tone::Peach.text(theme)))
+                        .child(
+                            theme
+                                .label(locale.text(Text::PreviewRevisionChangedError), 14.)
+                                .text_color(Tone::Peach.text(theme))
+                                .flex_1()
+                                .min_w_0(),
+                        ),
+                )
+            })
+            .child(
+                row().justify_center().pt(px(4.)).child(
+                    Button::new(
+                        "single-preview-open-another-link",
+                        locale.text(Text::AnotherLink),
+                    )
+                    .icon(Icon::Link)
+                    .style(ButtonStyle::Secondary)
+                    .large()
+                    .on_press(cx.listener(|this, (), window, cx| {
+                        this.reset_native_receive(window, cx);
+                    })),
+                ),
+            )
     }
 
     fn single_file_download_controls(
@@ -538,14 +593,37 @@ impl Desktop {
                     );
             }
         }
-        if transfer.can_discard {
-            let has_saved = transfer.has_saved_partial_data();
+        // In single-file mode the sole file is the entire share, so once this
+        // transfer can no longer continue on the link, opening another link is
+        // the only recovery path (unlike multi-file Explorer where sibling items remain usable).
+        if transfer.continuation.cannot_continue_on_link() {
             actions = actions.child(
-                Button::new("inline-discard", locale.text(Text::DiscardPartial))
+                Button::new("inline-open-another-link", locale.text(Text::AnotherLink))
+                    .icon(Icon::Link)
+                    .style(ButtonStyle::Secondary)
+                    .on_press(cx.listener(|this, (), window, cx| {
+                        this.reset_native_receive(window, cx);
+                    })),
+            );
+        }
+        if transfer.can_discard {
+            let confirm = transfer.has_reusable_progress();
+            let tip = discard_action_tooltip(transfer);
+            actions = actions.child(
+                Button::new("inline-discard", locale.text(tip))
                     .icon(Icon::Trash)
                     .style(ButtonStyle::Ghost)
                     .on_press(cx.listener(move |this, (), window, cx| {
-                        this.confirm_discard_native_receive(&op_id, has_saved, window, cx);
+                        this.confirm_discard_native_receive(&op_id, confirm, window, cx);
+                    })),
+            );
+        } else if transfer.can_dismiss {
+            actions = actions.child(
+                Button::new("inline-dismiss", locale.text(Text::Dismiss))
+                    .icon(Icon::Close)
+                    .style(ButtonStyle::Ghost)
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.dismiss_native_receive(&op_id, cx);
                     })),
             );
         }

@@ -33,12 +33,7 @@ func TestInterruptedRangeRetainsOnlyAuthenticatedDeliveredIntervals(t *testing.T
 		return next, nil
 	})
 	defer s.Close()
-	snapshot, release, err := s.AcquireDirectory(context.Background(), runtime.Descriptor().SyntheticRoot())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	entries := snapshot.Pages()[0].Entries()
+	entries := readDirectoryEntries(t, context.Background(), s, runtime.Descriptor().SyntheticRoot())
 	if len(entries) != 1 {
 		t.Fatalf("entries=%v", entries)
 	}
@@ -105,18 +100,10 @@ func TestReplacementRevisionDriftRejectsRetainedProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	snapshot, release, err := s.AcquireDirectory(context.Background(), runtime.Descriptor().SyntheticRoot())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	directory, _ := snapshot.Pages()[0].Entries()[0].DirectoryID()
-	children, releaseChildren, err := s.AcquireDirectory(context.Background(), directory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer releaseChildren()
-	file, _ := children.Pages()[0].Entries()[0].FileID()
+	rootEntries := readDirectoryEntries(t, context.Background(), s, runtime.Descriptor().SyntheticRoot())
+	directory, _ := rootEntries[0].DirectoryID()
+	childEntries := readDirectoryEntries(t, context.Background(), s, directory)
+	file, _ := childEntries[0].FileID()
 	opened, err := s.OpenRevision(context.Background(), file)
 	if err != nil {
 		t.Fatal(err)
@@ -178,12 +165,8 @@ func TestRefreshRevisionDriftSurvivesImmediatePathRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	snapshot, release, err := s.AcquireDirectory(t.Context(), runtime.Descriptor().SyntheticRoot())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	file, _ := snapshot.Pages()[0].Entries()[0].FileID()
+	entries := readDirectoryEntries(t, t.Context(), s, runtime.Descriptor().SyntheticRoot())
+	file, _ := entries[0].FileID()
 	opened, err := s.OpenRevision(t.Context(), file)
 	if err != nil {
 		t.Fatal(err)
@@ -249,12 +232,8 @@ func TestFreshLeaseCannotCertifyDifferentRetainedRevision(t *testing.T) {
 	previous, _ := f.connect()
 	next, _ := f.connect()
 	dependencies, _ := previous.TransferDependencies()
-	snapshot, release, err := dependencies.AcquireDirectory(context.Background(), previous.Descriptor().SyntheticRoot())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	file, _ := snapshot.Pages()[0].Entries()[0].FileID()
+	entries := readDirectoryEntries(t, context.Background(), dependencies, previous.Descriptor().SyntheticRoot())
+	file, _ := entries[0].FileID()
 	opened, err := dependencies.OpenRevision(context.Background(), file)
 	if err != nil {
 		t.Fatal(err)

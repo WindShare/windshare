@@ -162,8 +162,6 @@ func projectOperationState(state osfs.RecoveryOperationState) (recovery.Operatio
 		return recovery.OperationIncomplete, nil
 	case osfs.RecoveryOperationResumable:
 		return recovery.OperationResumable, nil
-	case osfs.RecoveryOperationShareStopped:
-		return recovery.OperationShareStopped, nil
 	case osfs.RecoveryOperationCleanupPending:
 		return recovery.OperationCleanupPending, nil
 	case osfs.RecoveryOperationNeedsAttention:

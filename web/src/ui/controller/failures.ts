@@ -91,6 +91,9 @@ export function outcomeFailure(
 export function joinFailure(error: unknown, detail: string): ReceiverFailure {
   if (isRelayAccessDenied(error)) return Object.freeze({ kind: 'relayAccessDenied', detail })
   if (error instanceof InitialDescriptorAuthenticationError) return Object.freeze({ kind: 'invalidLink', detail })
+  if (catalogCapacityReason(error) === 'browser-catalog-limit') {
+    return Object.freeze({ kind: 'browserCatalogLimit', detail })
+  }
   if (!(error instanceof CryptoError)) return Object.freeze({ kind: 'open', detail })
   switch (error.code) {
     case 'malformed-key':

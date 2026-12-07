@@ -15,8 +15,9 @@ import (
 )
 
 type requestError struct {
-	code string
-	err  error
+	code       string
+	engineCode engine.FailureCode
+	err        error
 }
 
 func (e requestError) Error() string { return e.err.Error() }
@@ -54,57 +55,30 @@ func (a *engineReceiveSessionAdapter) StreamFilePreview(ctx context.Context, req
 }
 func (a *engineReceiveSessionAdapter) Close() { a.session.Close() }
 
-type browseTarget struct {
-	directoryID  catalog.DirectoryID
-	pageIndex    uint32
-	breadcrumbs  []ReceiveBreadcrumb
-	forceRefresh bool
-}
-
-func (t browseTarget) clone() browseTarget {
-	return browseTarget{
-		directoryID:  t.directoryID,
-		pageIndex:    t.pageIndex,
-		breadcrumbs:  append([]ReceiveBreadcrumb(nil), t.breadcrumbs...),
-		forceRefresh: t.forceRefresh,
-	}
-}
-
-func (t browseTarget) directoryName() string {
-	if len(t.breadcrumbs) == 0 {
-		return ""
-	}
-	return t.breadcrumbs[len(t.breadcrumbs)-1].Name
-}
-
-type browseLoadState struct {
-	target            browseTarget
-	discoveredEntries *uint64
-}
-
 type receiveSessionRecord struct {
-	id                string
-	state             ReceiveSessionState
-	pendingURL        string
-	capability        link.Link
-	hasCapability     bool
-	connectivity      engine.ConnectivityPolicy
-	shareInstance     catalog.ShareInstance
-	syntheticRoot     catalog.DirectoryID
-	contentPath       engine.ContentPath
-	breadcrumbs       []ReceiveBreadcrumb
-	currentDirectory  catalog.DirectoryID
-	pageIndex         uint32
-	pageCount         uint32
-	rootBrowseStarted bool
-	rootLoaded        bool
-	activeBrowse      *browseLoadState
-	failedBrowse      *browseTarget
-	omittedCount      uint64
-	entries           []ReceiveEntryView
-	singleFile        *ReceiveEntryView
-	pageError         *Failure
-	err               *Failure
+	id                      string
+	state                   ReceiveSessionState
+	pendingURL              string
+	capability              link.Link
+	hasCapability           bool
+	connectivity            engine.ConnectivityPolicy
+	shareInstance           catalog.ShareInstance
+	syntheticRoot           catalog.DirectoryID
+	contentPath             engine.ContentPath
+	breadcrumbs             []ReceiveBreadcrumb
+	currentDirectory        catalog.DirectoryID
+	pageIndex               uint32
+	pageCount               uint32
+	rootBrowseStarted       bool
+	rootLoaded              bool
+	activeBrowse            *browseLoadState
+	failedBrowse            *browseTarget
+	omittedCount            uint64
+	entries                 []ReceiveEntryView
+	singleFile              *ReceiveEntryView
+	singleFileSourceChanged bool
+	pageError               *ReceivePageError
+	err                     *Failure
 
 	stageActive     bool
 	stageCtx        context.Context
@@ -233,6 +207,8 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 		return true, a.receiveOpenLocked(request)
 	case "receive_browse":
 		return true, a.receiveBrowseLocked(request)
+	case "receive_dismiss_page_error":
+		return true, a.receiveDismissPageErrorLocked(request)
 	case "receive_close_session":
 		return true, a.receiveCloseSessionLocked()
 	case "receive_download":
@@ -254,102 +230,6 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 	default:
 		return false, nil
 	}
-}
-
-func (a *Application) receiveBrowseLocked(request Request) error {
-	if a.closing {
-		return engine.ErrClosed
-	}
-	if request.Receive == nil {
-		return errors.New("receive payload is required")
-	}
-	rec := a.receiveStage
-	if rec == nil || !rec.stageActive {
-		return errors.New("no active receive session")
-	}
-	input := request.Receive
-	if input.SessionID != "" && input.SessionID != rec.id {
-		return errors.New("receive session mismatch")
-	}
-	if rec.handle == nil || rec.syntheticRoot.IsZero() {
-		return errors.New("receive session is not connected")
-	}
-	if rec.state == ReceiveSessionStopped || rec.state == ReceiveSessionFailed {
-		return errors.New("receive session is no longer active")
-	}
-
-	if input.Retry && rec.failedBrowse != nil {
-		// Preserve whether the failed operation was an explicit refresh so retrying a
-		// failed page turn does not invalidate already-cached prefix pages.
-		retryTarget := rec.failedBrowse.clone()
-		a.startBrowseLocked(rec, retryTarget, retryTarget.forceRefresh || input.ForceRefresh)
-		return nil
-	}
-	target, err := resolveBrowseTarget(rec, input)
-	if err != nil {
-		return err
-	}
-	a.startBrowseLocked(rec, target, input.ForceRefresh || input.Retry)
-	return nil
-}
-
-func resolveBrowseTarget(rec *receiveSessionRecord, input *ReceiveInput) (browseTarget, error) {
-	breadcrumbs := append([]ReceiveBreadcrumb(nil), rec.breadcrumbs...)
-	var targetDir catalog.DirectoryID
-	switch {
-	case input.BreadcrumbIndex != nil:
-		idx := *input.BreadcrumbIndex
-		if idx < 0 || idx >= len(breadcrumbs) {
-			return browseTarget{}, errors.New("breadcrumb index out of range")
-		}
-		breadcrumbs = breadcrumbs[:idx+1]
-		decoded, err := decodeDirectoryID(breadcrumbs[idx].DirectoryID)
-		if err != nil {
-			return browseTarget{}, err
-		}
-		targetDir = decoded
-	case input.DirectoryID != "":
-		decoded, err := decodeDirectoryID(input.DirectoryID)
-		if err != nil {
-			return browseTarget{}, err
-		}
-		targetDir = decoded
-		if decoded != rec.currentDirectory {
-			breadcrumbs = advanceBrowseBreadcrumbs(breadcrumbs, input.DirectoryID, input.Name)
-		}
-	default:
-		targetDir = rec.currentDirectory
-		if targetDir.IsZero() {
-			targetDir = rec.syntheticRoot
-		}
-	}
-	if len(breadcrumbs) == 0 {
-		breadcrumbs = []ReceiveBreadcrumb{{
-			DirectoryID: encodeIdentity(rec.syntheticRoot[:]),
-			Name:        "",
-		}}
-	}
-	return browseTarget{
-		directoryID: targetDir,
-		pageIndex:   input.PageIndex,
-		breadcrumbs: breadcrumbs,
-	}, nil
-}
-
-func advanceBrowseBreadcrumbs(breadcrumbs []ReceiveBreadcrumb, directoryID, rawName string) []ReceiveBreadcrumb {
-	for i, crumb := range breadcrumbs {
-		if crumb.DirectoryID == directoryID {
-			return breadcrumbs[:i+1]
-		}
-	}
-	name := rawName
-	if strings.TrimSpace(name) == "" {
-		name = directoryID[:min(8, len(directoryID))]
-	}
-	return append(breadcrumbs, ReceiveBreadcrumb{
-		DirectoryID: directoryID,
-		Name:        name,
-	})
 }
 
 func (a *Application) receiveCloseSessionLocked() error {
@@ -391,6 +271,9 @@ func (a *Application) resolveReceivePreviewSession(sessionID string) (receiveSes
 	if rec == nil || !rec.stageActive || !rec.attachable() || rec.stageCtx == nil {
 		return nil, nil, errors.New("receive session is unavailable for preview")
 	}
+	if a.isSessionSingleFileSourceChangedLocked(rec) {
+		return nil, nil, engine.ErrPreviewRevisionChanged
+	}
 	return rec.handle, rec.stageCtx, nil
 }
 
@@ -413,105 +296,6 @@ func (a *Application) releaseReceiveSessionIfUnusedLocked(rec *receiveSessionRec
 		}
 	}
 	delete(a.receiveSessions, rec.id)
-}
-
-// startBrowseLocked keeps the committed directory, breadcrumbs, and entries intact
-// until ListDirectoryPage succeeds so a failed navigation never desynchronizes the UI.
-func (a *Application) startBrowseLocked(rec *receiveSessionRecord, target browseTarget, forceRefresh bool) {
-	if rec == nil || rec.closed || rec.handle == nil {
-		return
-	}
-	if rec.browseCancel != nil {
-		rec.browseCancel()
-	}
-	browseCtx, cancel := context.WithCancel(a.lifetime)
-	rec.browseCancel = cancel
-	rec.browseSeq++
-	seq := rec.browseSeq
-	pending := target.clone()
-	pending.forceRefresh = forceRefresh
-	rec.activeBrowse = &browseLoadState{target: pending}
-	rec.pageError = nil
-	rec.failedBrowse = nil
-	handle := rec.handle
-
-	a.readers.Go(func() {
-		defer cancel()
-		page, err := handle.ListDirectoryPage(browseCtx, pending.directoryID, pending.pageIndex, forceRefresh)
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if rec.closed || !rec.stageActive || rec.browseSeq != seq ||
-			rec.state == ReceiveSessionStopped || rec.state == ReceiveSessionFailed {
-			return
-		}
-		rec.activeBrowse = nil
-		if err != nil {
-			if errors.Is(err, context.Canceled) && a.closing {
-				return
-			}
-			failed := pending.clone()
-			rec.failedBrowse = &failed
-			rec.pageError = engineFailure("browse_failed", err)
-			a.snapshotLocked()
-			return
-		}
-		entries := projectDirectoryEntries(pending.breadcrumbs, page.Entries)
-		if a.tryAutoEnterSingleFolderLocked(rec, pending, page, entries) {
-			a.snapshotLocked()
-			return
-		}
-		if pending.directoryID == rec.syntheticRoot && page.PageIndex == 0 {
-			rec.rootLoaded = true
-		}
-		rec.breadcrumbs = pending.breadcrumbs
-		rec.currentDirectory = page.DirectoryID
-		rec.pageIndex = page.PageIndex
-		rec.pageCount = page.PageCount
-		rec.omittedCount = page.OmittedCount
-		rec.entries = entries
-		rec.pageError = nil
-		rec.failedBrowse = nil
-		rec.singleFile = detectSingleFileShare(rec.syntheticRoot, pending.breadcrumbs, page, entries)
-		a.snapshotLocked()
-	})
-}
-
-func (a *Application) tryAutoEnterSingleFolderLocked(
-	rec *receiveSessionRecord,
-	pending browseTarget,
-	page engine.ReceiveDirectoryPage,
-	entries []ReceiveEntryView,
-) bool {
-	if rec.rootLoaded || pending.directoryID != rec.syntheticRoot || page.PageIndex != 0 ||
-		page.HasMore() || page.OmittedCount != 0 || len(entries) != 1 || entries[0].Kind != "directory" {
-		return false
-	}
-	folderID, err := decodeDirectoryID(entries[0].NodeID)
-	if err != nil {
-		return false
-	}
-	// Promote the sole shared folder to home breadcrumb level immediately so the UI
-	// renders its title and "Receive all" action without flashing a 1-row wrapper.
-	home := []ReceiveBreadcrumb{{
-		DirectoryID: entries[0].NodeID,
-		Name:        entries[0].Name,
-	}}
-	rec.rootLoaded = true
-	rec.breadcrumbs = home
-	rec.currentDirectory = folderID
-	rec.pageIndex = 0
-	rec.pageCount = 0
-	rec.omittedCount = 0
-	rec.entries = nil
-	rec.singleFile = nil
-	rec.pageError = nil
-	rec.failedBrowse = nil
-	a.startBrowseLocked(rec, browseTarget{
-		directoryID: folderID,
-		pageIndex:   0,
-		breadcrumbs: home,
-	}, false)
-	return true
 }
 
 func (a *Application) observeReceiveSession(rec *receiveSessionRecord, handle receiveSessionHandle) {
@@ -649,12 +433,95 @@ func (a *Application) receiveDiagnosticsSink() diagnostics.Sink {
 	return diagnostics.Sink{}
 }
 
+func (a *Application) findAttachableSessionByInstanceLocked(instance catalog.ShareInstance) *receiveSessionRecord {
+	if instance.IsZero() {
+		return nil
+	}
+	if a.receiveStage != nil && a.receiveStage.attachable() && a.receiveStage.shareInstance == instance {
+		return a.receiveStage
+	}
+	for _, rec := range a.receiveSessions {
+		if rec.attachable() && rec.shareInstance == instance {
+			return rec
+		}
+	}
+	return nil
+}
+
+func (a *Application) findAttachableSessionLocked(
+	sessionID string,
+	instance catalog.ShareInstance,
+	connectivity engine.ConnectivityPolicy,
+) *receiveSessionRecord {
+	if candidate := a.receiveSessions[sessionID]; candidate != nil && candidate.attachable() && candidate.connectivity == connectivity {
+		return candidate
+	}
+	if instance.IsZero() {
+		return nil
+	}
+	if a.receiveStage != nil && a.receiveStage.attachable() && a.receiveStage.shareInstance == instance && a.receiveStage.connectivity == connectivity {
+		return a.receiveStage
+	}
+	for _, rec := range a.receiveSessions {
+		if rec.attachable() && rec.shareInstance == instance && rec.connectivity == connectivity {
+			return rec
+		}
+	}
+	return nil
+}
+
+func (a *Application) detachTransferSessionLocked(tr *receiveTransferRecord) {
+	rec := tr.attachedSession
+	if rec == nil {
+		return
+	}
+	tr.attachedSession = nil
+	if rec.activeTransfers > 0 {
+		rec.activeTransfers--
+	}
+	a.releaseReceiveSessionIfUnusedLocked(rec)
+}
+
+func receiveNeedsNewLinkError() error {
+	return requestError{
+		code: "receive_needs_new_link",
+		err:  errors.New("changed items cannot be finished from this link; ask the sender for a new link"),
+	}
+}
+
+func receiveAlreadyRunningError() error {
+	return requestError{
+		code:       "output_operation_already_running",
+		engineCode: engine.FailureOutputOperationAlreadyRunning,
+		err:        errors.New("this download is already running in this folder"),
+	}
+}
+
+func receiveNeedsAttentionError() error {
+	return requestError{
+		code:       "output_needs_attention",
+		engineCode: engine.FailureOutputNeedsAttention,
+		err:        errors.New("existing unfinished data in the save folder needs cleanup before continuing"),
+	}
+}
+
 func parseConnectivityOrDefault(raw string) (engine.ConnectivityPolicy, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return engine.ConnectivityAuto, nil
 	}
 	return engine.ParseConnectivityPolicy(trimmed)
+}
+
+func parseOptionalConnectivity(input *ReceiveInput) (engine.ConnectivityPolicy, bool, error) {
+	if input == nil || strings.TrimSpace(input.Connectivity) == "" {
+		return 0, false, nil
+	}
+	parsed, err := parseConnectivityOrDefault(input.Connectivity)
+	if err != nil {
+		return 0, false, requestError{code: "invalid_connectivity", err: err}
+	}
+	return parsed, true, nil
 }
 
 func classifyReceiveLinkError(err error) error {

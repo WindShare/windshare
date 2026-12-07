@@ -1034,7 +1034,7 @@ fn receive_recovery_intent_and_reveal_eligibility() {
                 "destination_root": "C:/Downloads",
                 "state": "paused",
                 "published_files": 0,
-                "needs_link": true
+                "continuation": "reopen_needed"
             },
             {
                 "operation_id": "rx-done",
@@ -1044,6 +1044,19 @@ fn receive_recovery_intent_and_reveal_eligibility() {
                 "state": "completed",
                 "published_files": 1,
                 "can_dismiss": true
+            },
+            {
+                "operation_id": "rx-drift-exhausted",
+                "name": "docs",
+                "kind": "directory",
+                "destination_root": "C:/Downloads",
+                "state": "partial",
+                "published_files": 3,
+                "has_source_drift": true,
+                "continuation": "source_changed",
+                "can_resume": false,
+                "can_redownload": false,
+                "can_discard": true
             }
         ]
     }))
@@ -1084,4 +1097,10 @@ fn receive_recovery_intent_and_reveal_eligibility() {
     assert_eq!(r[5].recovery_intent(), ReceiveRecoveryIntent::None);
     assert!(r[5].can_reveal_output());
     assert!(r[5].is_clearable_completed());
+
+    assert_eq!(r[6].recovery_intent(), ReceiveRecoveryIntent::None);
+    assert_eq!(r[6].continuation, ReceiveContinuation::SourceChanged);
+    assert!(!r[6].has_reusable_progress());
+    assert!(r[6].has_details());
+    assert!(r[6].can_reveal_output());
 }

@@ -10,7 +10,7 @@ import (
 
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/liveshare"
-
+	"github.com/windshare/windshare/core/session"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
@@ -116,10 +116,21 @@ func NewReceiverRecovery(options ReceiverRecoveryOptions) (*ReceiverRecovery, er
 	return &ReceiverRecovery{options: options, routes: make(map[string]*endpointRecovery)}, nil
 }
 
+type receiverOpenSpec struct {
+	window          time.Duration
+	expiry          error
+	initial         bool
+	omitRootPreload bool
+}
+
 // Join has a finite default window. An explicit caller wait limit also selects
 // how long the caller wants to wait before any usable share has been observed.
 func (recovery *ReceiverRecovery) Join(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
-	return recovery.open(ctx, config, recovery.joinWindow(), ErrReceiverUnavailable, true)
+	return recovery.open(ctx, config, receiverOpenSpec{
+		window:  recovery.joinWindow(),
+		expiry:  ErrReceiverUnavailable,
+		initial: true,
+	})
 }
 
 // Rejoin opens a fresh session for a capability that already authenticated in an
@@ -127,7 +138,10 @@ func (recovery *ReceiverRecovery) Join(ctx context.Context, config ReceiverConfi
 // Join's finite wait window and expiry, while never blaming the capability when
 // relay descriptors later fail AEAD authentication.
 func (recovery *ReceiverRecovery) Rejoin(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
-	return recovery.open(ctx, config, recovery.joinWindow(), ErrReceiverUnavailable, false)
+	return recovery.open(ctx, config, receiverOpenSpec{
+		window: recovery.joinWindow(),
+		expiry: ErrReceiverUnavailable,
+	})
 }
 
 func (recovery *ReceiverRecovery) joinWindow() time.Duration {
@@ -139,66 +153,113 @@ func (recovery *ReceiverRecovery) joinWindow() time.Duration {
 
 // Replace waits through temporary outages until success, terminal rejection, or
 // caller cancellation. The unchanged continuation owns the transfer and output.
+// Replacement sessions belong to an already-bootstrapped receiver and always
+// omit handshake root preload (overriding any valid
+// config.Receiver.RootPreloadPolicy) to avoid resending the synthetic root and
+// keep reconnects minimal.
 func (recovery *ReceiverRecovery) Replace(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
-	return recovery.open(ctx, config, recovery.options.WaitTimeout, ErrReceiverWaitExpired, false)
+	return recovery.open(ctx, config, receiverOpenSpec{
+		window:          recovery.options.WaitTimeout,
+		expiry:          ErrReceiverWaitExpired,
+		omitRootPreload: true,
+	})
 }
 
-func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfig, window time.Duration, expiry error, initial bool) (*Receiver, error) {
-	if ctx == nil {
-		return nil, errors.New("receiver recovery requires caller lifetime")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := validateReceiverCandidates(config); err != nil {
+func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfig, spec receiverOpenSpec) (*Receiver, error) {
+	config, err := recovery.prepareOpenConfig(ctx, config, spec)
+	if err != nil {
 		return nil, err
 	}
 	started := recovery.options.Clock.Now()
-	waitCtx, cancel := recovery.joinWaitContext(ctx, window)
+	waitCtx, cancel := recovery.joinWaitContext(ctx, spec.window)
 	defer cancel()
-	config.recovery = recovery
-	config.Clock = recovery.options.Clock
 	var last error
 	for attempt := uint32(0); ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if waitCtx.Err() != nil || (window > 0 && !recovery.options.Clock.Now().Before(started.Add(window))) {
-			return nil, errors.Join(expiry, last)
+		if waitCtx.Err() != nil || (spec.window > 0 && !recovery.options.Clock.Now().Before(started.Add(spec.window))) {
+			return nil, errors.Join(spec.expiry, last)
 		}
-		set, err := recovery.joinOnce(ctx, waitCtx, &config, initial)
+		set, err := recovery.joinOnce(ctx, waitCtx, &config, spec.initial)
 		if err == nil {
 			return set, nil
 		}
 		last = err
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if terminalErr := terminalAttemptError(ctx, waitCtx, spec.expiry, err); terminalErr != nil {
+			return nil, terminalErr
 		}
-		if isShareWideJoinTerminal(err) {
+		if err := recovery.waitForRetryWave(ctx, waitCtx, started, attempt, config.Receiver.Capability.Relays, spec, last); err != nil {
 			return nil, err
-		}
-		if _, joined := errors.AsType[*ReceiverJoinFailure](err); !joined {
-			if waitCtx.Err() != nil {
-				return nil, errors.Join(expiry, err)
-			}
-			return nil, err
-		}
-		eligible, err := recovery.endpoints(config.Receiver.Capability.Relays)
-		if err != nil {
-			return nil, err
-		}
-		delay, phase := recovery.localRetryDelay(started, attempt, last)
-		delay = recovery.scheduleWave(eligible, phase, delay, last)
-		if window > 0 {
-			delay = min(delay, max(0, started.Add(window).Sub(recovery.options.Clock.Now())))
-		}
-		if err = recovery.options.Clock.Wait(waitCtx, delay); err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, errors.Join(expiry, last)
 		}
 	}
+}
+
+func (recovery *ReceiverRecovery) prepareOpenConfig(
+	ctx context.Context,
+	config ReceiverConfig,
+	spec receiverOpenSpec,
+) (ReceiverConfig, error) {
+	if ctx == nil {
+		return ReceiverConfig{}, errors.New("receiver recovery requires caller lifetime")
+	}
+	if err := ctx.Err(); err != nil {
+		return ReceiverConfig{}, err
+	}
+	if err := validateReceiverCandidates(config); err != nil {
+		return ReceiverConfig{}, err
+	}
+	if !config.Receiver.RootPreloadPolicy.Valid() {
+		return ReceiverConfig{}, session.ErrRuntimeConfig
+	}
+	if spec.omitRootPreload {
+		config.Receiver.RootPreloadPolicy = receiversession.RootPreloadOmit
+	}
+	config.recovery = recovery
+	config.Clock = recovery.options.Clock
+	return config, nil
+}
+
+func terminalAttemptError(ctx, waitCtx context.Context, expiry, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if isShareWideJoinTerminal(err) {
+		return err
+	}
+	if _, joined := errors.AsType[*ReceiverJoinFailure](err); !joined {
+		if waitCtx.Err() != nil {
+			return errors.Join(expiry, err)
+		}
+		return err
+	}
+	return nil
+}
+
+func (recovery *ReceiverRecovery) waitForRetryWave(
+	ctx, waitCtx context.Context,
+	started time.Time,
+	attempt uint32,
+	endpoints []string,
+	spec receiverOpenSpec,
+	last error,
+) error {
+	eligible, err := recovery.endpoints(endpoints)
+	if err != nil {
+		return err
+	}
+	delay, phase := recovery.localRetryDelay(started, attempt, last)
+	delay = recovery.scheduleWave(eligible, phase, delay, last)
+	if spec.window > 0 {
+		delay = min(delay, max(0, started.Add(spec.window).Sub(recovery.options.Clock.Now())))
+	}
+	if err = recovery.options.Clock.Wait(waitCtx, delay); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.Join(spec.expiry, last)
+	}
+	return nil
 }
 
 func isShareWideJoinTerminal(err error) bool {

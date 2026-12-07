@@ -15,11 +15,11 @@ import (
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
-	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/catalogflow"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
@@ -875,36 +875,83 @@ func TestTranslateReceiverRecoveryRequiresRecoveredForConnected(t *testing.T) {
 	}
 }
 
-func TestTranslateReceiverRecoveryTerminalNeverReportsBandwidthWait(t *testing.T) {
+func TestBrowseErrorRetryableAndRetryAfterClassification(t *testing.T) {
 	t.Parallel()
-	const endpoint = "https://relay.example:8443"
-	wrappedProtocol := &framechannel.BandwidthWaitError{
-		Cause:      relayv2.ErrProtocol,
-		RetryAfter: 15 * time.Second,
-	}
+	var shareID catalog.ShareInstance
+	var dirID catalog.DirectoryID
+	var attemptID catalog.ScanAttemptID
+	shareID[0], dirID[0], attemptID[0] = 1, 2, 3
 
-	terminal, ok := translateReceiverRecovery(relayset.ReceiverRecoveryObservation{
-		Endpoint: endpoint, Attempt: 1, Phase: relayset.ReceiverRecoveryTerminal,
-		ConnectionGeneration: 1, Err: wrappedProtocol,
+	staleFault, _ := transferfault.NewCatalog(transferfault.ScopeDirectoryLocal, transferfault.CatalogDirectoryStale)
+	unavailFault, _ := transferfault.NewCatalog(transferfault.ScopeDirectoryLocal, transferfault.CatalogUnavailable)
+	sessionFault, _ := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+
+	staleWire, _ := catalogflow.NewDirectoryFailure(catalogflow.DirectoryFailure{
+		ShareInstance: shareID, DirectoryID: dirID, AttemptID: attemptID,
+		Code: catalogflow.DirectoryCodeStale, Retryable: false,
 	})
-	if !ok || !terminal.Terminal || terminal.State != RelayRecoveryFailed {
-		t.Fatalf("translateReceiverRecovery(terminal) = (%+v, %v), want terminal failed", terminal, ok)
-	}
-	if terminal.WaitReason != RelayWaitConnection {
-		t.Fatalf("terminal WaitReason = %q, want %q", terminal.WaitReason, RelayWaitConnection)
-	}
-	if terminal.Failure == nil || terminal.Failure.Code != FailureRelayUnavailable {
-		t.Fatalf("terminal Failure = %+v, want %q", terminal.Failure, FailureRelayUnavailable)
-	}
+	permWire, _ := catalogflow.NewDirectoryFailure(catalogflow.DirectoryFailure{
+		ShareInstance: shareID, DirectoryID: dirID, AttemptID: attemptID,
+		Code: catalogflow.DirectoryCodePermission, Retryable: false,
+	})
+	transientWire, _ := catalogflow.NewDirectoryFailure(catalogflow.DirectoryFailure{
+		ShareInstance: shareID, DirectoryID: dirID, AttemptID: attemptID,
+		Code: catalogflow.DirectoryCodeTransientIO, Retryable: true, RetryAfter: 2 * time.Second,
+	})
 
-	waiting, ok := translateReceiverRecovery(relayset.ReceiverRecoveryObservation{
-		Endpoint: endpoint, Attempt: 1, Phase: relayset.ReceiverRecoveryWaiting,
-		ConnectionGeneration: 1, Err: &framechannel.BandwidthWaitError{
-			Cause:      relayv2.ErrClosed,
-			RetryAfter: 15 * time.Second,
+	for _, tc := range []struct {
+		name           string
+		err            error
+		wantRetryable  bool
+		wantCode       FailureCode
+		wantRetryAfter time.Duration
+	}{
+		{
+			name:          "stale directory wire failure is non-retryable source_changed",
+			err:           transferfault.Wrap(staleFault, staleWire),
+			wantRetryable: false,
+			wantCode:      FailureSourceChanged,
 		},
-	})
-	if !ok || waiting.Terminal || waiting.State != RelayRecoveryWaiting || waiting.WaitReason != RelayWaitBandwidth {
-		t.Fatalf("translateReceiverRecovery(waiting) = (%+v, %v), want non-terminal waiting bandwidth", waiting, ok)
+		{
+			name:          "permission directory wire failure is non-retryable catalog_unavailable",
+			err:           transferfault.Wrap(unavailFault, permWire),
+			wantRetryable: false,
+			wantCode:      FailureCatalogUnavailable,
+		},
+		{
+			name:           "transient directory wire failure is retryable and preserves retry-after",
+			err:            transferfault.Wrap(unavailFault, transientWire),
+			wantRetryable:  true,
+			wantCode:       FailureCatalogUnavailable,
+			wantRetryAfter: 2 * time.Second,
+		},
+		{
+			name:          "raw ErrDirectoryStale is non-retryable source_changed",
+			err:           catalog.ErrDirectoryStale,
+			wantRetryable: false,
+			wantCode:      FailureSourceChanged,
+		},
+		{
+			name:          "session transport fault remains retryable",
+			err:           transferfault.Wrap(sessionFault, errors.New("connection lost")),
+			wantRetryable: true,
+			wantCode:      FailureSessionFailed,
+		},
+		{
+			name:          "share stopped is not retryable",
+			err:           relayset.ErrReceiverShareStopped,
+			wantRetryable: false,
+			wantCode:      FailureShareStopped,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := BrowseErrorRetryable(tc.err); got != tc.wantRetryable {
+				t.Fatalf("BrowseErrorRetryable(%v) = %v, want %v", tc.err, got, tc.wantRetryable)
+			}
+			described, ok := DescribeFailure(tc.err)
+			if !ok || described.Code != tc.wantCode || described.RetryAfter != tc.wantRetryAfter {
+				t.Fatalf("DescribeFailure(%v) = (%+v, %v), want code=%q retryAfter=%v", tc.err, described, ok, tc.wantCode, tc.wantRetryAfter)
+			}
+		})
 	}
 }

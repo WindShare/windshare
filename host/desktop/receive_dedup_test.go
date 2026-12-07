@@ -682,7 +682,7 @@ func TestShareStoppedPropagatesToPausedRetainedAndSettlingTransfers(t *testing.T
 			return false
 		}
 		for _, r := range s.Receives {
-			if r.OperationID == "dl-a" && r.ShareStopped {
+			if r.OperationID == "dl-a" && r.Continuation == ReceiveContinuationShareStopped {
 				return true
 			}
 		}
@@ -700,47 +700,47 @@ func TestShareStoppedPropagatesToPausedRetainedAndSettlingTransfers(t *testing.T
 	}
 
 	dlA := findView(stoppedSnap, "dl-a")
-	if !dlA.ShareStopped || dlA.CanResume || dlA.CanRedownload || !dlA.CanDiscard {
+	if dlA.State != ReceiveTransferFailed || dlA.Continuation != ReceiveContinuationShareStopped || dlA.CanResume || dlA.CanRedownload || !dlA.CanDiscard || dlA.RestartReusableBytes != 0 {
 		t.Fatalf("paused transfer should lock on share stop: %+v", dlA)
 	}
 	retSame := findView(stoppedSnap, retainedViewID(retainedOpID))
-	if !retSame.ShareStopped || retSame.NeedsLink || retSame.CanResume || !retSame.CanDiscard {
-		t.Fatalf("retained transfer for stopped share should not revert to NeedsLink: %+v", retSame)
+	if retSame.State != ReceiveTransferFailed || retSame.Continuation != ReceiveContinuationShareStopped || retSame.CanResume || !retSame.CanDiscard || retSame.RestartReusableBytes != 0 {
+		t.Fatalf("retained transfer for stopped share should stay share_stopped: %+v", retSame)
 	}
 	retOther := findView(stoppedSnap, retainedViewID(otherRetainedOpID))
-	if retOther.ShareStopped || !retOther.NeedsLink {
+	if retOther.Continuation != ReceiveContinuationReopenNeeded {
 		t.Fatalf("unrelated retained transfer must stay untouched: %+v", retOther)
 	}
 
 	// Release dl-b's pause settlement: even though its cancel result lacks ShareStopped,
-	// it must consult ShareInstance authority and settle non-retryable.
+	// it must consult ShareInstance authority and settle non-retryable without remaining Paused.
 	close(releaseSettlingPause)
 	settledSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == "dl-b" && r.State == ReceiveTransferPaused {
+			if r.OperationID == "dl-b" && r.State == ReceiveTransferFailed {
 				return true
 			}
 		}
 		return false
 	})
 	dlB := findView(settledSnap, "dl-b")
-	if !dlB.ShareStopped || dlB.CanResume || dlB.CanRedownload {
+	if dlB.State != ReceiveTransferFailed || dlB.Continuation != ReceiveContinuationShareStopped || dlB.CanResume || dlB.CanRedownload || dlB.RestartReusableBytes != 0 {
 		t.Fatalf("transfer settling after share stop must stay non-retryable: %+v", dlB)
 	}
 
-	// Rescanning retained checkpoints on disk must not regress ShareStopped back to NeedsLink.
+	// Rescanning retained checkpoints on disk must not regress ShareStopped back to ReopenNeeded.
 	if res := app.execute(Request{ID: "7", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
 		t.Fatalf("rescan retained: %+v", res.Error)
 	}
 	rescanSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
 			if r.OperationID == retainedViewID(retainedOpID) {
-				return r.ShareStopped && !r.NeedsLink
+				return r.Continuation == ReceiveContinuationShareStopped
 			}
 		}
 		return false
 	})
-	if rescanRet := findView(rescanSnap, retainedViewID(retainedOpID)); !rescanRet.ShareStopped || rescanRet.NeedsLink {
+	if rescanRet := findView(rescanSnap, retainedViewID(retainedOpID)); rescanRet.Continuation != ReceiveContinuationShareStopped {
 		t.Fatalf("disk rescan regressed stopped retained record: %+v", rescanRet)
 	}
 
@@ -889,10 +889,10 @@ func TestTransferShareStoppedSettlementPropagatesToSiblingPausedAndRetained(t *t
 	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		var aStopped, retStopped bool
 		for _, r := range s.Receives {
-			if r.OperationID == "dl-a" && r.ShareStopped && !r.CanResume && !r.CanRedownload {
+			if r.OperationID == "dl-a" && r.Continuation == ReceiveContinuationShareStopped && !r.CanResume && !r.CanRedownload {
 				aStopped = true
 			}
-			if r.OperationID == retainedViewID(retID) && r.ShareStopped && !r.NeedsLink && !r.CanResume {
+			if r.OperationID == retainedViewID(retID) && r.Continuation == ReceiveContinuationShareStopped && !r.CanResume {
 				retStopped = true
 			}
 		}
@@ -900,5 +900,223 @@ func TestTransferShareStoppedSettlementPropagatesToSiblingPausedAndRetained(t *t
 	})
 	if len(snap.Receives) != 3 {
 		t.Fatalf("expected 3 receives, got %d", len(snap.Receives))
+	}
+}
+
+func TestReceiveDownloadAllowsFreshAttemptAfterAutoRetiredSourceChanged(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	var rootID, dirID catalog.DirectoryID
+	rootID[0], dirID[0] = 0x7A, 0x7B
+	dirEntry, err := catalog.NewDirectoryEntry(dirID, "photos", catalog.ModifiedTime{})
+	if err != nil {
+		t.Fatalf("NewDirectoryEntry: %v", err)
+	}
+	session := newFakeReceiveSession(map[catalog.DirectoryID]engine.ReceiveDirectoryPage{
+		rootID: {DirectoryID: rootID, Entries: []catalog.Entry{dirEntry}},
+	})
+	destRoot := t.TempDir()
+	var op1, op2 receivecontract.OperationID
+	op1[0], op2[0] = 0xE4, 0xE5
+
+	var (
+		mu       sync.Mutex
+		requests []engine.ReceiveRequest
+		tasks    []*fakeReceiveTask
+	)
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { session.Close(); return nil },
+		log:             func(string, any) {},
+		openReceiveSession: func(_ context.Context, _ engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
+			session.markConnected(rootID)
+			return session, nil
+		},
+		startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			mu.Lock()
+			attempt := len(requests) + 1
+			requests = append(requests, req)
+			dest := filepath.Join(destRoot, "photos")
+			opID := op1
+			if attempt > 1 {
+				dest = filepath.Join(destRoot, "photos (2)")
+				opID = op2
+			}
+			task := newFakeReceiveTask(engine.TaskID("rx-photos"), dest)
+			task.mu.Lock()
+			task.state.Operation = opID
+			task.mu.Unlock()
+			task.onCancel = func(ft *fakeReceiveTask) {
+				ft.finish(engine.TaskResult[engine.ReceiveResult]{
+					Outcome: engine.OutcomeCancelled,
+					Value: engine.ReceiveResult{
+						Operation:   opID,
+						Destination: dest,
+					},
+				})
+			}
+			tasks = append(tasks, task)
+			mu.Unlock()
+			task.updateProgress(100_000, 99_000, 99_000, 1_000, engine.ContentPathDirect)
+			return task, nil
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{ID: "1", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
+		t.Fatalf("receive_open: %+v", res.Error)
+	}
+	openSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.State == ReceiveSessionConnected && s.ReceiveSession.RootLoaded
+	})
+	sid := openSnap.ReceiveSession.SessionID
+
+	if res := app.execute(Request{
+		ID: "2", Command: "receive_download", OperationID: "dl-1",
+		Receive: &ReceiveInput{SessionID: sid, Destination: destRoot, SelectionMode: "paths", Paths: []string{"photos"}},
+	}); res.Error != nil {
+		t.Fatalf("dl-1 start: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferDownloading
+	})
+
+	mu.Lock()
+	firstTask := tasks[0]
+	mu.Unlock()
+	firstTask.finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomePartial,
+		Value: engine.ReceiveResult{
+			Operation:   op1,
+			Destination: filepath.Join(destRoot, "photos"),
+			Transfer: transfer.JobResult{
+				Progress: transfer.ReceiveProgressSnapshot{
+					DiscoveredFiles: 100,
+					DiscoveredBytes: 100_000,
+					PublishedFiles:  99,
+					PublishedBytes:  99_000,
+					Discovery:       transfer.DiscoveryComplete,
+					CountersExact:   true,
+				},
+			},
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention:   engine.ReceiveRetentionDiscarded,
+				Reason:      engine.ReceiveRecoveryTransferFailure,
+				SourceDrift: engine.ReceiveSourceDriftExhausted,
+			},
+			ItemFailures: engine.ReceiveItemFailures{
+				Files: []engine.ReceiveFileFailure{
+					{Path: "photos/50.jpg", Kind: engine.ReceiveFileFailureSourceChanged},
+				},
+			},
+		},
+	})
+
+	settledSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPartial
+	})
+	if settledSnap.Receives[0].CanRedownload || settledSnap.Receives[0].CanResume || !settledSnap.Receives[0].CanDismiss {
+		t.Fatalf("settled partial source-drift row should keep recovery disabled and stay dismissible: %+v", settledSnap.Receives[0])
+	}
+
+	// Without dismissing dl-1, an explicit fresh download from Explorer must start
+	// a new transfer while preserving dl-1's published output record.
+	if res := app.execute(Request{
+		ID: "3", Command: "receive_download", OperationID: "dl-2",
+		Receive: &ReceiveInput{SessionID: sid, Destination: destRoot, SelectionMode: "paths", Paths: []string{"photos"}},
+	}); res.Error != nil {
+		t.Fatalf("fresh download after auto-retired source drift should succeed without Dismiss, got %+v", res.Error)
+	}
+	runningSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		if len(s.Receives) != 2 {
+			return false
+		}
+		var sawNew, sawOld bool
+		for _, r := range s.Receives {
+			if r.OperationID == "dl-2" && r.State == ReceiveTransferDownloading {
+				sawNew = true
+			}
+			if r.OperationID == "dl-1" && r.State == ReceiveTransferPartial && r.PublishedFiles == 99 {
+				sawOld = true
+			}
+		}
+		return sawNew && sawOld
+	})
+	if runningSnap.Receives[0].OperationID != "dl-2" {
+		t.Fatalf("active fresh download should sort ahead of historical partial row, got %+v", runningSnap.Receives)
+	}
+
+	// While dl-2 is active, another trigger for the same target must still deduplicate.
+	if res := app.execute(Request{
+		ID: "4", Command: "receive_download", OperationID: "dl-3",
+		Receive: &ReceiveInput{SessionID: sid, Destination: destRoot, SelectionMode: "paths", Paths: []string{"photos"}},
+	}); res.Error != nil {
+		t.Fatalf("duplicate while fresh download active should be idempotent, got %+v", res.Error)
+	}
+	mu.Lock()
+	reqCount := len(requests)
+	secondAdmission := requests[1].Admission
+	mu.Unlock()
+	if reqCount != 2 || secondAdmission != engine.ReceiveCreateOrResume {
+		t.Fatalf("unexpected fresh download requests: count=%d secondAdmission=%v", reqCount, secondAdmission)
+	}
+}
+
+func TestReceiveDownloadProtectsSourceChangedWithPendingAttentionOrRetainedCheckpoint(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	capLink, err := engine.ResolveReceiveLink(engine.ReceiveLinkInput{URL: fullURL})
+	if err != nil {
+		t.Fatalf("ResolveReceiveLink: %v", err)
+	}
+	destRoot := t.TempDir()
+	var shareInstance catalog.ShareInstance
+	shareInstance[0] = 0x7C
+	rules, err := transfer.NewPathSelectionRules([]string{"photos"})
+	if err != nil {
+		t.Fatalf("NewPathSelectionRules: %v", err)
+	}
+
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	app.mu.Lock()
+	app.receives["dl-attn"] = &receiveTransferRecord{
+		id:                    "dl-attn",
+		shareInstance:         shareInstance,
+		capability:            capLink,
+		selectionRules:        rules,
+		destinationRoot:       destRoot,
+		state:                 ReceiveTransferFailed,
+		continuation:          ReceiveContinuationSourceChanged,
+		hasRetainedCheckpoint: true,
+		attention:             receiveAttentionCleanupPending,
+	}
+	deduped, dedupErr := app.deduplicateReceiveDownloadLocked(
+		"dl-next", "", nil, shareInstance, capLink, engine.ConnectivityAuto, destRoot, rules,
+	)
+	app.mu.Unlock()
+	if !deduped {
+		t.Fatalf("expected cleanup_pending SourceChanged record to deduplicate")
+	}
+	if reqErr, ok := dedupErr.(requestError); !ok || reqErr.code != "output_needs_attention" {
+		t.Fatalf("cleanup_pending SourceChanged dedup error = %#v, want output_needs_attention", dedupErr)
+	}
+
+	app.mu.Lock()
+	app.receives["dl-attn"].attention = ""
+	deduped, dedupErr = app.deduplicateReceiveDownloadLocked(
+		"dl-next-2", "", nil, shareInstance, capLink, engine.ConnectivityAuto, destRoot, rules,
+	)
+	app.mu.Unlock()
+	if !deduped {
+		t.Fatalf("expected retained-checkpoint SourceChanged record to deduplicate")
+	}
+	if reqErr, ok := dedupErr.(requestError); !ok || reqErr.code != "receive_requires_attention" {
+		t.Fatalf("retained SourceChanged dedup error = %#v, want receive_requires_attention", dedupErr)
 	}
 }

@@ -849,63 +849,43 @@ func TestStoppedShareFileReasonMatchesSummary(t *testing.T) {
 	const fileLine = `"dir/file.bin": share stopped`
 	excluded := []string{"transfer or output failure", outputFailureFileReason, transferFailureFileReason}
 
-	t.Run("final report", func(t *testing.T) {
-		app, stderr := newSourceDriftReportingApp(t)
-		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		operation, jobID := newGetReportingIDs(t)
-		settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
-			Result:       job,
-			RuntimeError: testPeerStoppedError(t),
-			Destination:  t.TempDir(),
-			Operation:    operation,
-			Job:          jobID,
+	for _, tc := range []struct {
+		name      string
+		retention engine.ReceiveProgressRetention
+	}{
+		{"auto-retired", engine.ReceiveRetentionDiscarded},
+		{"retained fallback", engine.ReceiveRetentionCheckpoints},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, stderr := newSourceDriftReportingApp(t)
+			runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			operation, jobID := newGetReportingIDs(t)
+			settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+				Result:       job,
+				RuntimeError: testPeerStoppedError(t),
+				Destination:  t.TempDir(),
+				Operation:    operation,
+				Job:          jobID,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			settled.Value.Recovery.Retention = tc.retention
+			code := app.reportEngineReceive(settled, receiveReportContext{}, runtime, nil)
+			runtime.Close()
+			if code != ExitNetwork {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, ExitNetwork, stderr.String())
+			}
+			assertContainsAndExcludes(t, stderr.String(), []string{
+				fileLine,
+				"Download stopped",
+				"Reason: This share has stopped.",
+			}, excluded)
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		settled.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
-		code := app.reportEngineReceive(settled, receiveReportContext{}, runtime, nil)
-		runtime.Close()
-		if code != ExitNetwork {
-			t.Fatalf("exit=%d want=%d stderr=%q", code, ExitNetwork, stderr.String())
-		}
-		assertContainsAndExcludes(t, stderr.String(), []string{
-			fileLine,
-			"Download stopped",
-			"Reason: This share has stopped.",
-		}, excluded)
-	})
-
-	t.Run("recovery prompt", func(t *testing.T) {
-		app, stderr := newSourceDriftReportingApp(t)
-		settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
-			Result:       job,
-			RuntimeError: testPeerStoppedError(t),
-			Destination:  t.TempDir(),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		failure, _ := engine.DescribeFailure(settled.Err)
-		pause := engine.ReceivePause{
-			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention: engine.ReceiveRetentionCheckpoints,
-				Reason:    settled.Value.Recovery.Reason,
-				ShareStop: settled.Value.Recovery.ShareStop,
-			},
-			Failure:      failure,
-			Actions:      []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
-			ItemFailures: settled.Value.ItemFailures,
-			Transfer:     job,
-		}
-		if _, err := app.promptReceiveRecovery(t.Context(), bufio.NewReader(strings.NewReader("e\n")), pause); err != nil {
-			t.Fatal(err)
-		}
-		assertContainsAndExcludes(t, stderr.String(), []string{"Download stopped", fileLine}, excluded)
-	})
+	}
 }
 
 // The stop verdict is task-wide but the label is per file: a local output
@@ -920,6 +900,7 @@ func TestStoppedShareKeepsLocalFaultLabelBesideStoppedFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	operation, jobID := newGetReportingIDs(t)
 	settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
 		Result: transfer.JobResult{
 			Outcome:          transfer.DirectTreeOutcomePaused,
@@ -931,29 +912,59 @@ func TestStoppedShareKeepsLocalFaultLabelBesideStoppedFiles(t *testing.T) {
 		},
 		RuntimeError: testPeerStoppedError(t),
 		Destination:  t.TempDir(),
+		Operation:    operation,
+		Job:          jobID,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	failure, _ := engine.DescribeFailure(settled.Err)
-	pause := engine.ReceivePause{
-		Recovery: engine.ReceiveRecoveryOutcome{
-			Retention: engine.ReceiveRetentionCheckpoints,
-			Reason:    settled.Value.Recovery.Reason,
-			ShareStop: settled.Value.Recovery.ShareStop,
-		},
-		Failure:      failure,
-		Actions:      []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryDiscard, engine.ReceiveRecoveryExit},
-		ItemFailures: settled.Value.ItemFailures,
-		Transfer:     settled.Value.Transfer,
-	}
+	settled.Value.Recovery.Retention = engine.ReceiveRetentionDiscarded
 	app, stderr := newSourceDriftReportingApp(t)
-	if _, err := app.promptReceiveRecovery(t.Context(), bufio.NewReader(strings.NewReader("e\n")), pause); err != nil {
+	runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+	if err != nil {
 		t.Fatal(err)
+	}
+	code := app.reportEngineReceive(settled, receiveReportContext{}, runtime, nil)
+	runtime.Close()
+	if code != ExitNetwork {
+		t.Fatalf("exit=%d want=%d stderr=%q", code, ExitNetwork, stderr.String())
 	}
 	out := stderr.String()
 	assertContainsAndExcludes(t, out, []string{
 		`"a.bin": share stopped`,
 		`"b.bin": ` + outputFailureFileReason,
 	}, []string{`"b.bin": share stopped`, "transfer or output failure"})
+}
+
+func TestNeedsAttentionPreparationReportsBlockingOperationID(t *testing.T) {
+	var blocking receivecontract.OperationID
+	blocking[0] = 0xab
+	blocking[1] = 0xcd
+	outDir := t.TempDir()
+	app, stderr := newSourceDriftReportingApp(t)
+	runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := app.reportEngineReceive(engine.TaskCompletion[engine.ReceiveResult]{
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureLocal,
+		Err:          errors.New("existing operation needs attention"),
+		Value: engine.ReceiveResult{
+			BlockingOperation: blocking,
+			Destination:       outDir,
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionNone,
+				Reason:    engine.ReceiveRecoveryNeedsInspection,
+			},
+		},
+	}, receiveReportContext{outputDirectory: outDir}, runtime, nil)
+	runtime.Close()
+	if code != ExitFailure {
+		t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+	}
+	assertContainsAndExcludes(t, stderr.String(), []string{
+		"Inspect the reported failure before retrying.",
+		fmt.Sprintf("Look for operation ID %x in: wind resume list", blocking.Bytes()),
+	}, nil)
 }

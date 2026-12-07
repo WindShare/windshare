@@ -6,7 +6,7 @@ use crate::{
 };
 use gpui::{Div, prelude::*, px};
 use std::fmt::Write as _;
-use windshare_host::{ReceiveTransfer, ReceiveTransferState};
+use windshare_host::{ReceiveContinuation, ReceiveTransfer, ReceiveTransferState};
 use windshare_ui::{Theme, Tone, column, row};
 
 const MAX_ITEM_FAILURE_HINTS: usize = 2;
@@ -31,12 +31,19 @@ impl Desktop {
                 let (label, tone) = content_path_text(path);
                 el.child(theme.badge(locale.text(label), tone))
             })
-            .when(status.share_ended, |el| {
-                el.child(theme.badge(locale.text(Text::ShareEnded), Tone::Neutral))
+            .when_some(status.continuation_badge, |el, (text, tone)| {
+                el.child(theme.badge(locale.text(text), tone))
             })
     }
 
     pub(crate) fn transfer_progress_facts(transfer: &ReceiveTransfer, locale: Language) -> String {
+        if transfer.continuation.cannot_continue_on_link()
+            && transfer.state != ReceiveTransferState::Completed
+            && transfer.published_files == 0
+            && transfer.completed_bytes == 0
+        {
+            return String::new();
+        }
         let mut parts = Vec::new();
         if transfer.retained && transfer.state != ReceiveTransferState::Completed {
             if transfer.published_files > 0 {
@@ -142,16 +149,8 @@ impl Desktop {
         locale: Language,
     ) -> Option<Div> {
         let mut lines = Vec::new();
-        if let Some(error) = transfer.error.as_ref() {
-            lines.push(locale.failure_message(error));
-        } else if !transfer.attention.is_empty() {
-            lines.push(
-                locale
-                    .retained_attention_detail(&transfer.attention)
-                    .to_owned(),
-            );
-        } else if transfer.has_source_drift {
-            lines.push(locale.text(Text::SourceDriftHint).to_owned());
+        if let Some((primary, _)) = Self::transfer_primary_notice(transfer, locale) {
+            lines.push(primary);
         }
         if !transfer.item_failures.is_empty() {
             let names: Vec<String> = transfer
@@ -181,6 +180,54 @@ impl Desktop {
         )
     }
 
+    // Explicit host/action errors (including failed cleanup or discard) always
+    // outrank static status fallbacks so subsequent failures are never masked.
+    pub(crate) fn transfer_primary_notice(
+        transfer: &ReceiveTransfer,
+        locale: Language,
+    ) -> Option<(String, Tone)> {
+        if let Some(error) = transfer.error.as_ref() {
+            return Some((locale.failure_message(error), Tone::Rose));
+        }
+        if !transfer.attention.is_empty() {
+            return Some((
+                locale
+                    .retained_attention_detail(&transfer.attention)
+                    .to_owned(),
+                Tone::Rose,
+            ));
+        }
+        if transfer.continuation == ReceiveContinuation::SourceChanged {
+            return Some((
+                locale.text(Text::SourceChangedNeedsNewLink).to_owned(),
+                Tone::Rose,
+            ));
+        }
+        if transfer.has_source_drift {
+            return Some((locale.text(Text::SourceDriftHint).to_owned(), Tone::Peach));
+        }
+        None
+    }
+
+    // Expanded details preserve both the active local fault (e.g. cleanup_pending)
+    // and link-exhaustion guidance without bloating collapsed rows or duplicating copy.
+    pub(crate) fn transfer_details_notices(
+        transfer: &ReceiveTransfer,
+        locale: Language,
+    ) -> Vec<(String, Tone)> {
+        let mut notices = Vec::new();
+        if let Some(primary) = Self::transfer_primary_notice(transfer, locale) {
+            notices.push(primary);
+        }
+        if transfer.continuation == ReceiveContinuation::SourceChanged {
+            let new_link = locale.text(Text::SourceChangedNeedsNewLink);
+            if notices.iter().all(|(text, _)| text != new_link) {
+                notices.push((new_link.to_owned(), Tone::Peach));
+            }
+        }
+        notices
+    }
+
     pub(super) fn transfer_details_panel(
         theme: Theme,
         transfer: &ReceiveTransfer,
@@ -191,25 +238,8 @@ impl Desktop {
             .p(px(12.))
             .rounded(px(12.))
             .bg(theme.inset());
-        if let Some(error) = transfer.error.as_ref() {
-            panel = panel.child(
-                theme
-                    .caption(locale.failure_message(error))
-                    .text_color(Tone::Rose.text(theme)),
-            );
-        } else if !transfer.attention.is_empty() {
-            panel = panel.child(
-                theme
-                    .caption(locale.retained_attention_detail(&transfer.attention))
-                    .text_color(Tone::Rose.text(theme)),
-            );
-        }
-        if transfer.has_source_drift && transfer.error.is_none() {
-            panel = panel.child(
-                theme
-                    .caption(locale.text(Text::SourceDriftHint))
-                    .text_color(Tone::Peach.text(theme)),
-            );
+        for (notice, tone) in Self::transfer_details_notices(transfer, locale) {
+            panel = panel.child(theme.caption(notice).text_color(tone.text(theme)));
         }
         if transfer.destination_adjusted {
             panel = panel.child(theme.caption(locale.text(Text::DestinationAdjustedNote)));

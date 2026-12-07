@@ -30,9 +30,10 @@ type Operation struct {
 	summaryMu       sync.Mutex
 	nameAdjustments NameAdjustmentSummary
 
-	opened    bool
-	completed bool
-	closed    bool
+	opened         bool
+	completed      bool
+	closed         bool
+	cleanupPending bool
 }
 
 func (a *Authority) CreateOperation(
@@ -213,11 +214,15 @@ func (a *Authority) settleCreateRecheckLookupLocked(lookup ActiveLookup) error {
 	switch lookup.kind {
 	case LookupAlreadyRunning:
 		emitTrace(a.diagnostics, traceEvent{
-			component: "session",
-			operation: "create_operation",
-			decision:  "already_running",
-			bindingID: a.bindingID,
+			component:   "session",
+			operation:   "create_operation",
+			decision:    "already_running",
+			bindingID:   a.bindingID,
+			operationID: lookup.operationID,
 		})
+		if !lookup.operationID.IsZero() {
+			return &AlreadyRunningError{Operation: lookup.operationID}
+		}
 		return ErrAlreadyRunning
 	case LookupNeedsAttention:
 		reason := lookup.attention
@@ -225,12 +230,13 @@ func (a *Authority) settleCreateRecheckLookupLocked(lookup ActiveLookup) error {
 			reason = AttentionOperation
 		}
 		emitTrace(a.diagnostics, traceEvent{
-			component: "session",
-			operation: "create_operation",
-			decision:  "needs_attention",
-			bindingID: a.bindingID,
+			component:   "session",
+			operation:   "create_operation",
+			decision:    "needs_attention",
+			bindingID:   a.bindingID,
+			operationID: lookup.operationID,
 		})
-		return &AttentionError{Reason: reason}
+		return &AttentionError{Reason: reason, Operation: lookup.operationID}
 	case LookupAmbiguous:
 		emitTrace(a.diagnostics, traceEvent{
 			component: "session",
@@ -456,40 +462,13 @@ func (op *Operation) Idle() bool {
 	return !op.authority.closed && op.authority.operation == op && !op.closed && !op.completed && !op.opened
 }
 
-func (op *Operation) RecordShareStopped(ctx context.Context) error {
-	if op == nil || op.authority == nil || ctx == nil {
-		return transfer.ErrInvalidOutputBinding
-	}
-	if err := ctx.Err(); err != nil {
-		return err
+func (op *Operation) CleanupPending() bool {
+	if op == nil || op.authority == nil {
+		return false
 	}
 	op.authority.mu.Lock()
 	defer op.authority.mu.Unlock()
-	if op.authority.closed || op.authority.operation != op || op.closed || op.completed || op.opened || op.journal == nil {
-		return transfer.ErrInvalidOutputBinding
-	}
-	if op.journal.meta().Lifecycle == journalLifecycleStopped {
-		return nil
-	}
-	if err := op.journal.recordLifecycle(journalLifecycleStopped, AttentionNone); err != nil {
-		nativeClass, _ := ClassifyNativeError(err)
-		emitTrace(op.authority.diagnostics, traceEvent{
-			component:    "session",
-			operation:    "record_share_stopped",
-			decision:     "failed",
-			failed:       true,
-			failureStage: FailureDurability,
-			nativeClass:  nativeClass,
-			bindingID:    op.authority.bindingID,
-			operationID:  op.intent.OperationID(),
-			intentDigest: op.intent.Digest(),
-		})
-		return DiagnoseFailure(
-			FailureDurability,
-			wrapOutputFaultError(transferfault.OutputStateIO, "record share stopped", err),
-		)
-	}
-	return nil
+	return op.cleanupPending
 }
 
 func (op *Operation) Discard(ctx context.Context) error {
@@ -519,6 +498,9 @@ func (op *Operation) Discard(ctx context.Context) error {
 	// released ahead of directory removal.
 	retireErr := retireControlDir(root, opDirName, op.closeResources)
 	if retireErr != nil {
+		a.mu.Lock()
+		op.cleanupPending = true
+		a.mu.Unlock()
 		nativeClass, _ := ClassifyNativeError(retireErr)
 		emitTrace(a.diagnostics, traceEvent{
 			component:    "session",

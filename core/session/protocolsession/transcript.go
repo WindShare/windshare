@@ -19,18 +19,31 @@ import (
 
 const (
 	// The signed hello binds the online message contract independently of links.
-	WireVersion          = byte(3)
-	HandshakeNonceBytes  = 32
-	X25519KeyBytes       = 32
-	SessionAuthKeyBytes  = sha256.Size
-	TrafficKeyBytes      = sha256.Size
-	TranscriptHashBytes  = sha256.Size
-	ClientHelloBodySize  = 4 + 1 + catalog.IdentityBytes + IdentityBytes + HandshakeNonceBytes + X25519KeyBytes
-	ClientHelloSize      = ClientHelloBodySize + sha256.Size
-	ServerHelloBodySize  = 4 + 1 + sha256.Size + HandshakeNonceBytes + X25519KeyBytes + 4 + 4
-	ServerHelloSize      = ServerHelloBodySize + ed25519.SignatureSize
-	ClientHelloReplayTTL = 5 * time.Minute
+	WireVersion           = byte(4)
+	HandshakeNonceBytes   = 32
+	X25519KeyBytes        = 32
+	SessionAuthKeyBytes   = sha256.Size
+	TrafficKeyBytes       = sha256.Size
+	TranscriptHashBytes   = sha256.Size
+	ClientHelloBodySize   = 4 + 1 + 1 + catalog.IdentityBytes + IdentityBytes + HandshakeNonceBytes + X25519KeyBytes
+	ClientHelloSize       = ClientHelloBodySize + sha256.Size
+	ServerHelloBodySize   = 4 + 1 + sha256.Size + HandshakeNonceBytes + X25519KeyBytes + 4 + 4 + 4
+	ServerHelloHeaderSize = ServerHelloBodySize + ed25519.SignatureSize
+	ClientHelloReplayTTL  = 5 * time.Minute
 )
+
+// ClientHelloFlags advertises receiver-requested handshake options in ClientHello.
+// Unknown bits are rejected fail-closed so future flags cannot be silently ignored.
+type ClientHelloFlags uint8
+
+const (
+	ClientHelloFlagsNone              ClientHelloFlags = 0
+	ClientHelloFlagRequestRootPreload ClientHelloFlags = 1 << 0
+	clientHelloKnownFlags                              = ClientHelloFlagRequestRootPreload
+)
+
+func (f ClientHelloFlags) Valid() bool               { return f&^clientHelloKnownFlags == 0 }
+func (f ClientHelloFlags) RequestsRootPreload() bool { return f&ClientHelloFlagRequestRootPreload != 0 }
 
 const (
 	clientHelloMagic             = "WS2C"
@@ -44,18 +57,21 @@ const (
 )
 
 var (
-	ErrHandshakeInput          = errors.New("protocol session handshake input is invalid")
-	ErrClientHelloMalformed    = errors.New("protocol session client hello is malformed")
-	ErrClientHelloProof        = errors.New("protocol session client hello proof is invalid")
-	ErrClientHelloReplay       = errors.New("protocol session client hello was already admitted")
-	ErrClientHelloReplayBudget = errors.New("protocol session client hello replay budget is exhausted")
-	ErrServerHelloMalformed    = errors.New("protocol session server hello is malformed")
-	ErrServerHelloSignature    = errors.New("protocol session server hello signature is invalid")
-	ErrUnexpectedShare         = errors.New("protocol session hello belongs to another share")
-	ErrUnsupportedVersion      = errors.New("protocol session wire version is unsupported")
-	ErrKeyLength               = errors.New("protocol session key must be exactly 32 bytes")
-	ErrTrafficKeyDirection     = errors.New("protocol session traffic key has the wrong direction")
-	ErrKeyAgreement            = errors.New("protocol session X25519 key agreement failed")
+	ErrHandshakeInput                = errors.New("protocol session handshake input is invalid")
+	ErrClientHelloMalformed          = errors.New("protocol session client hello is malformed")
+	ErrClientHelloProof              = errors.New("protocol session client hello proof is invalid")
+	ErrClientHelloReplay             = errors.New("protocol session client hello was already admitted")
+	ErrClientHelloReplayBudget       = errors.New("protocol session client hello replay budget is exhausted")
+	ErrServerHelloMalformed          = errors.New("protocol session server hello is malformed")
+	ErrServerHelloUnsolicitedPreload = errors.New("protocol session server hello carried unsolicited root preload")
+	ErrServerHelloPreloadLength      = errors.New("protocol session server hello root preload length is invalid")
+	ErrServerHelloSignature          = errors.New("protocol session server hello signature is invalid")
+	ErrServerHelloPreloadAuth        = errors.New("protocol session server hello root preload authentication failed")
+	ErrUnexpectedShare               = errors.New("protocol session hello belongs to another share")
+	ErrUnsupportedVersion            = errors.New("protocol session wire version is unsupported")
+	ErrKeyLength                     = errors.New("protocol session key must be exactly 32 bytes")
+	ErrTrafficKeyDirection           = errors.New("protocol session traffic key has the wrong direction")
+	ErrKeyAgreement                  = errors.New("protocol session X25519 key agreement failed")
 )
 
 type TranscriptHash [TranscriptHashBytes]byte
@@ -104,6 +120,7 @@ func (k *TrafficKey) Destroy() {
 
 type ClientHello struct {
 	encoded        [ClientHelloSize]byte
+	flags          ClientHelloFlags
 	share          catalog.ShareInstance
 	receiver       ReceiverInstanceID
 	receiverNonce  [HandshakeNonceBytes]byte
@@ -198,8 +215,9 @@ func NewClientHello(
 	receiverNonce []byte,
 	receiverPublic *ecdh.PublicKey,
 	sessionAuthKey []byte,
+	flags ClientHelloFlags,
 ) (ClientHello, error) {
-	if share.IsZero() || receiver.IsZero() || len(receiverNonce) != HandshakeNonceBytes {
+	if share.IsZero() || receiver.IsZero() || len(receiverNonce) != HandshakeNonceBytes || !flags.Valid() {
 		return ClientHello{}, ErrHandshakeInput
 	}
 	public, err := normalizeX25519Public(receiverPublic)
@@ -213,6 +231,7 @@ func NewClientHello(
 	body := make([]byte, 0, ClientHelloBodySize)
 	body = append(body, clientHelloMagic...)
 	body = append(body, WireVersion)
+	body = append(body, byte(flags))
 	body = append(body, share.Bytes()...)
 	body = append(body, receiver[:]...)
 	body = append(body, receiverNonce...)
@@ -222,6 +241,7 @@ func NewClientHello(
 	var hello ClientHello
 	copy(hello.encoded[:ClientHelloBodySize], body)
 	copy(hello.encoded[ClientHelloBodySize:], proof)
+	hello.flags = flags
 	hello.share = share
 	hello.receiver = receiver
 	copy(hello.receiverNonce[:], receiverNonce)
@@ -231,14 +251,19 @@ func NewClientHello(
 }
 
 func parseClientHello(encoded []byte, expectedShare catalog.ShareInstance, sessionAuthKey []byte) (ClientHello, error) {
-	if len(encoded) != ClientHelloSize {
+	if len(encoded) < len(clientHelloMagic)+1 {
 		return ClientHello{}, fmt.Errorf("%w: got %d bytes", ErrClientHelloMalformed, len(encoded))
 	}
 	if string(encoded[:len(clientHelloMagic)]) != clientHelloMagic {
 		return ClientHello{}, ErrClientHelloMalformed
 	}
+	// Check wire version before full body width so peers on older ClientHello
+	// layouts fail cleanly with ErrUnsupportedVersion.
 	if encoded[len(clientHelloMagic)] != WireVersion {
 		return ClientHello{}, ErrUnsupportedVersion
+	}
+	if len(encoded) != ClientHelloSize {
+		return ClientHello{}, fmt.Errorf("%w: got %d bytes", ErrClientHelloMalformed, len(encoded))
 	}
 	if expectedShare.IsZero() {
 		return ClientHello{}, ErrHandshakeInput
@@ -247,7 +272,8 @@ func parseClientHello(encoded []byte, expectedShare catalog.ShareInstance, sessi
 		return ClientHello{}, err
 	}
 
-	shareOffset := len(clientHelloMagic) + 1
+	flagsOffset := len(clientHelloMagic) + 1
+	shareOffset := flagsOffset + 1
 	share, err := catalog.ShareInstanceFromBytes(encoded[shareOffset : shareOffset+catalog.IdentityBytes])
 	if err != nil {
 		return ClientHello{}, fmt.Errorf("%w: %w", ErrClientHelloMalformed, err)
@@ -255,11 +281,17 @@ func parseClientHello(encoded []byte, expectedShare catalog.ShareInstance, sessi
 	if !share.Equal(expectedShare) {
 		return ClientHello{}, ErrUnexpectedShare
 	}
+	// Authenticate the ClientHello body before inspecting flags or inner fields so
+	// tampered frames fail with ErrClientHelloProof rather than ErrClientHelloMalformed.
 	body := encoded[:ClientHelloBodySize]
 	if !hmac.Equal(clientProof(sessionAuthKey, body), encoded[ClientHelloBodySize:]) {
 		return ClientHello{}, ErrClientHelloProof
 	}
 
+	flags := ClientHelloFlags(encoded[flagsOffset])
+	if !flags.Valid() {
+		return ClientHello{}, ErrClientHelloMalformed
+	}
 	receiverOffset := shareOffset + catalog.IdentityBytes
 	receiver, err := ReceiverInstanceIDFromBytes(encoded[receiverOffset : receiverOffset+IdentityBytes])
 	if err != nil || receiver.IsZero() {
@@ -274,6 +306,7 @@ func parseClientHello(encoded []byte, expectedShare catalog.ShareInstance, sessi
 
 	var hello ClientHello
 	copy(hello.encoded[:], encoded)
+	hello.flags = flags
 	hello.share = share
 	hello.receiver = receiver
 	copy(hello.receiverNonce[:], encoded[nonceOffset:publicOffset])
@@ -284,28 +317,36 @@ func parseClientHello(encoded []byte, expectedShare catalog.ShareInstance, sessi
 
 func (h ClientHello) Encoded() []byte                        { return append([]byte(nil), h.encoded[:]...) }
 func (h ClientHello) Body() []byte                           { return append([]byte(nil), h.encoded[:ClientHelloBodySize]...) }
+func (h ClientHello) Flags() ClientHelloFlags                { return h.flags }
+func (h ClientHello) RequestsRootPreload() bool              { return h.flags.RequestsRootPreload() }
 func (h ClientHello) ShareInstance() catalog.ShareInstance   { return h.share }
 func (h ClientHello) ReceiverInstanceID() ReceiverInstanceID { return h.receiver }
 func (h ClientHello) ReceiverNonce() []byte                  { return append([]byte(nil), h.receiverNonce[:]...) }
 func (h ClientHello) ReceiverPublicKey() *ecdh.PublicKey     { return h.receiverPublic }
 
 type ServerHello struct {
-	encoded       [ServerHelloSize]byte
-	clientDigest  [sha256.Size]byte
-	senderNonce   [HandshakeNonceBytes]byte
-	senderPublic  *ecdh.PublicKey
-	initialLaneID uint32
-	valid         bool
+	encoded               [ServerHelloHeaderSize]byte
+	rootPreloadCiphertext []byte
+	clientDigest          [sha256.Size]byte
+	transcriptHash        TranscriptHash
+	protocolSessionID     ProtocolSessionID
+	senderNonce           [HandshakeNonceBytes]byte
+	senderPublic          *ecdh.PublicKey
+	initialLaneID         uint32
+	valid                 bool
 }
 
-func NewServerHello(
+func buildServerHello(
 	client ClientHello,
 	senderNonce []byte,
 	senderPublic *ecdh.PublicKey,
 	initialLaneID uint32,
+	rootPreloadCiphertextLen uint32,
 	senderSigningKey ed25519.PrivateKey,
 ) (ServerHello, error) {
-	if !client.valid || !client.admitted || len(senderNonce) != HandshakeNonceBytes || initialLaneID == 0 || len(senderSigningKey) != ed25519.PrivateKeySize {
+	if !client.valid || !client.admitted || len(senderNonce) != HandshakeNonceBytes ||
+		initialLaneID == 0 || len(senderSigningKey) != ed25519.PrivateKeySize ||
+		!validRootPreloadCiphertextLength(rootPreloadCiphertextLen) {
 		return ServerHello{}, ErrHandshakeInput
 	}
 	public, err := normalizeX25519Public(senderPublic)
@@ -321,6 +362,7 @@ func NewServerHello(
 	body = append(body, public.Bytes()...)
 	body = binary.BigEndian.AppendUint32(body, initialLaneID)
 	body = binary.BigEndian.AppendUint32(body, 0)
+	body = binary.BigEndian.AppendUint32(body, rootPreloadCiphertextLen)
 	digest := sha256.Sum256(body)
 	signature := ed25519.Sign(senderSigningKey, append([]byte(serverHelloDomain), digest[:]...))
 
@@ -328,6 +370,7 @@ func NewServerHello(
 	copy(hello.encoded[:ServerHelloBodySize], body)
 	copy(hello.encoded[ServerHelloBodySize:], signature)
 	hello.clientDigest = clientDigest
+	hello.transcriptHash, hello.protocolSessionID = deriveTranscriptIdentity(client.encoded, hello.encoded)
 	copy(hello.senderNonce[:], senderNonce)
 	hello.senderPublic = public
 	hello.initialLaneID = initialLaneID
@@ -336,17 +379,22 @@ func NewServerHello(
 }
 
 func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Verifier) (ServerHello, error) {
-	if len(encoded) != ServerHelloSize || !client.valid {
-		return ServerHello{}, fmt.Errorf("%w: got %d bytes", ErrServerHelloMalformed, len(encoded))
-	}
-	if !sender.Valid() {
+	if !client.valid || !sender.Valid() {
 		return ServerHello{}, ErrHandshakeInput
+	}
+	if len(encoded) < len(serverHelloMagic)+1 {
+		return ServerHello{}, fmt.Errorf("%w: got %d bytes", ErrServerHelloMalformed, len(encoded))
 	}
 	if string(encoded[:len(serverHelloMagic)]) != serverHelloMagic {
 		return ServerHello{}, ErrServerHelloMalformed
 	}
+	// Check wire version before the full header length so peers on older fixed-size
+	// ServerHello formats fail cleanly with ErrUnsupportedVersion.
 	if encoded[len(serverHelloMagic)] != WireVersion {
 		return ServerHello{}, ErrUnsupportedVersion
+	}
+	if len(encoded) < ServerHelloHeaderSize {
+		return ServerHello{}, fmt.Errorf("%w: got %d bytes", ErrServerHelloMalformed, len(encoded))
 	}
 
 	clientDigestOffset := len(serverHelloMagic) + 1
@@ -354,42 +402,97 @@ func ParseServerHello(encoded []byte, client ClientHello, sender *senderauth.Ver
 	if subtle.ConstantTimeCompare(encoded[clientDigestOffset:clientDigestOffset+sha256.Size], clientDigest[:]) != 1 {
 		return ServerHello{}, ErrServerHelloMalformed
 	}
+
+	// Authenticate the fixed signed header before evaluating sender-signed preload
+	// framing or opt-in policy so tampered headers fail with ErrServerHelloSignature
+	// and genuine preload rejections carry authenticated session correlation.
 	body := encoded[:ServerHelloBodySize]
 	bodyDigest := sha256.Sum256(body)
 	preimage := append([]byte(serverHelloDomain), bodyDigest[:]...)
-	if !sender.Verify(preimage, encoded[ServerHelloBodySize:]) {
+	if !sender.Verify(preimage, encoded[ServerHelloBodySize:ServerHelloHeaderSize]) {
 		return ServerHello{}, ErrServerHelloSignature
 	}
 
 	nonceOffset := clientDigestOffset + sha256.Size
 	publicOffset := nonceOffset + HandshakeNonceBytes
 	laneOffset := publicOffset + X25519KeyBytes
+	preloadLenOffset := laneOffset + 8
 	public, err := normalizeX25519PublicBytes(encoded[publicOffset:laneOffset])
 	if err != nil {
 		return ServerHello{}, fmt.Errorf("%w: %w", ErrServerHelloMalformed, err)
 	}
 	laneID := binary.BigEndian.Uint32(encoded[laneOffset : laneOffset+4])
-	laneEpoch := binary.BigEndian.Uint32(encoded[laneOffset+4 : ServerHelloBodySize])
+	laneEpoch := binary.BigEndian.Uint32(encoded[laneOffset+4 : preloadLenOffset])
 	if laneID == 0 || laneEpoch != 0 {
 		return ServerHello{}, ErrServerHelloMalformed
 	}
 
-	var hello ServerHello
-	copy(hello.encoded[:], encoded)
-	hello.clientDigest = clientDigest
+	var signedHeader [ServerHelloHeaderSize]byte
+	copy(signedHeader[:], encoded[:ServerHelloHeaderSize])
+	transcriptHash, protocolSessionID := deriveTranscriptIdentity(client.encoded, signedHeader)
+
+	rootPreloadLen := binary.BigEndian.Uint32(encoded[preloadLenOffset:ServerHelloBodySize])
+	// Validate preload framing before opt-in policy so malformed or truncated
+	// lengths classify identically across Go and Web before checking request flags.
+	if !validRootPreloadCiphertextLength(rootPreloadLen) ||
+		uint64(len(encoded)) != uint64(ServerHelloHeaderSize)+uint64(rootPreloadLen) {
+		return ServerHello{}, &ServerHelloPreloadError{
+			cause:         ErrServerHelloPreloadLength,
+			sessionID:     protocolSessionID,
+			initialLaneID: laneID,
+			detail:        fmt.Sprintf("got %d bytes", len(encoded)),
+		}
+	}
+	if rootPreloadLen > 0 && !client.RequestsRootPreload() {
+		return ServerHello{}, &ServerHelloPreloadError{
+			cause:           ErrServerHelloUnsolicitedPreload,
+			sessionID:       protocolSessionID,
+			initialLaneID:   laneID,
+			ciphertextBytes: rootPreloadLen,
+		}
+	}
+
+	hello := ServerHello{
+		encoded:           signedHeader,
+		clientDigest:      clientDigest,
+		transcriptHash:    transcriptHash,
+		protocolSessionID: protocolSessionID,
+		senderPublic:      public,
+		initialLaneID:     laneID,
+		valid:             true,
+	}
+	if rootPreloadLen > 0 {
+		hello.rootPreloadCiphertext = append([]byte(nil), encoded[ServerHelloHeaderSize:]...)
+	}
 	copy(hello.senderNonce[:], encoded[nonceOffset:publicOffset])
-	hello.senderPublic = public
-	hello.initialLaneID = laneID
-	hello.valid = true
 	return hello, nil
 }
 
-func (h ServerHello) Encoded() []byte                  { return append([]byte(nil), h.encoded[:]...) }
+func (h ServerHello) Encoded() []byte {
+	encoded := make([]byte, 0, ServerHelloHeaderSize+len(h.rootPreloadCiphertext))
+	encoded = append(encoded, h.encoded[:]...)
+	return append(encoded, h.rootPreloadCiphertext...)
+}
+
+func (h ServerHello) SignedHeader() []byte             { return append([]byte(nil), h.encoded[:]...) }
 func (h ServerHello) Body() []byte                     { return append([]byte(nil), h.encoded[:ServerHelloBodySize]...) }
 func (h ServerHello) SenderNonce() []byte              { return append([]byte(nil), h.senderNonce[:]...) }
 func (h ServerHello) SenderPublicKey() *ecdh.PublicKey { return h.senderPublic }
-func (h ServerHello) InitialLaneID() uint32            { return h.initialLaneID }
-func (h ServerHello) InitialLaneEpoch() uint32         { return 0 }
+
+// ProtocolSessionID returns the authenticated session identity bound to the
+// verified ClientHello and signed ServerHello header, so callers can correlate
+// post-signature failures even when session key derivation fails closed.
+func (h ServerHello) ProtocolSessionID() ProtocolSessionID { return h.protocolSessionID }
+func (h ServerHello) InitialLaneID() uint32                { return h.initialLaneID }
+func (h ServerHello) InitialLaneEpoch() uint32             { return 0 }
+func (h ServerHello) HasRootPreload() bool                 { return len(h.rootPreloadCiphertext) > 0 }
+func (h ServerHello) RootPreloadCiphertextLen() uint32     { return uint32(len(h.rootPreloadCiphertext)) }
+func (h ServerHello) RootPreloadCiphertext() []byte {
+	if len(h.rootPreloadCiphertext) == 0 {
+		return nil
+	}
+	return append([]byte(nil), h.rootPreloadCiphertext...)
+}
 
 type SessionKeys struct {
 	id               ProtocolSessionID
@@ -403,20 +506,28 @@ func DeriveReceiverSession(
 	sessionAuthKey []byte,
 	client ClientHello,
 	server ServerHello,
-) (SessionKeys, error) {
-	return deriveSession(receiverPrivate, client.receiverPublic, server.senderPublic, sessionAuthKey, client, server)
-}
-
-func DeriveSenderSession(
-	senderPrivate *ecdh.PrivateKey,
-	sessionAuthKey []byte,
-	client ClientHello,
-	server ServerHello,
-) (SessionKeys, error) {
-	if !client.admitted {
-		return SessionKeys{}, ErrClientHelloReplay
+) (SessionKeys, PreloadedRootCatalog, error) {
+	if server.HasRootPreload() && !client.RequestsRootPreload() {
+		return SessionKeys{}, PreloadedRootCatalog{}, ErrHandshakeInput
 	}
-	return deriveSession(senderPrivate, server.senderPublic, client.receiverPublic, sessionAuthKey, client, server)
+	keys, handshakeSecret, err := deriveSessionWithSecret(
+		receiverPrivate, client.receiverPublic, server.senderPublic, sessionAuthKey, client, server,
+	)
+	if err != nil {
+		return SessionKeys{}, PreloadedRootCatalog{}, err
+	}
+	defer clear(handshakeSecret)
+	if !server.HasRootPreload() {
+		return keys, PreloadedRootCatalog{}, nil
+	}
+	plaintext, err := openHandshakeRootPreload(
+		handshakeSecret, client.share, keys.id, keys.transcriptHash, server.rootPreloadCiphertext,
+	)
+	if err != nil {
+		keys.Destroy()
+		return SessionKeys{}, PreloadedRootCatalog{}, err
+	}
+	return keys, PreloadedRootCatalog{payload: plaintext}, nil
 }
 
 func (k SessionKeys) ProtocolSessionID() ProtocolSessionID { return k.id }
@@ -431,81 +542,93 @@ func (k *SessionKeys) Destroy() {
 	k.senderToReceiver.Destroy()
 }
 
-func deriveSession(
+func deriveSessionWithSecret(
 	localPrivate *ecdh.PrivateKey,
 	expectedLocalPublic *ecdh.PublicKey,
 	peerPublic *ecdh.PublicKey,
 	sessionAuthKey []byte,
 	client ClientHello,
 	server ServerHello,
-) (SessionKeys, error) {
+) (SessionKeys, []byte, error) {
 	if !client.valid || !server.valid {
-		return SessionKeys{}, ErrHandshakeInput
+		return SessionKeys{}, nil, ErrHandshakeInput
 	}
 	clientDigest := sha256.Sum256(client.encoded[:])
 	if subtle.ConstantTimeCompare(clientDigest[:], server.clientDigest[:]) != 1 {
-		return SessionKeys{}, ErrHandshakeInput
+		return SessionKeys{}, nil, ErrHandshakeInput
 	}
 	if err := validateSessionAuthKey(sessionAuthKey); err != nil {
-		return SessionKeys{}, err
+		return SessionKeys{}, nil, err
 	}
 	private, err := normalizeX25519Private(localPrivate)
 	if err != nil {
-		return SessionKeys{}, err
+		return SessionKeys{}, nil, err
 	}
 	localPublic := private.PublicKey().Bytes()
 	if expectedLocalPublic == nil || subtle.ConstantTimeCompare(localPublic, expectedLocalPublic.Bytes()) != 1 {
-		return SessionKeys{}, ErrKeyAgreement
+		return SessionKeys{}, nil, ErrKeyAgreement
 	}
 	peer, err := normalizeX25519Public(peerPublic)
 	if err != nil {
-		return SessionKeys{}, err
+		return SessionKeys{}, nil, err
 	}
 	shared, err := private.ECDH(peer)
 	if err != nil {
-		return SessionKeys{}, fmt.Errorf("%w: %w", ErrKeyAgreement, err)
+		return SessionKeys{}, nil, fmt.Errorf("%w: %w", ErrKeyAgreement, err)
 	}
 	defer clear(shared)
 
-	transcriptInput := make([]byte, 0, ClientHelloSize+ServerHelloSize)
-	transcriptInput = append(transcriptInput, client.encoded[:]...)
-	transcriptInput = append(transcriptInput, server.encoded[:]...)
-	transcriptDigest := sha256.Sum256(transcriptInput)
-	transcriptHash := TranscriptHash(transcriptDigest)
+	transcriptHash := server.transcriptHash
+	sessionID := server.protocolSessionID
 
-	sessionPreimage := append([]byte(protocolSessionDomain), transcriptDigest[:]...)
-	sessionDigest := sha256.Sum256(sessionPreimage)
-	var sessionID ProtocolSessionID
-	copy(sessionID[:], sessionDigest[:IdentityBytes])
-
-	handshakeInfo := domainInfo(handshakeDomain, transcriptDigest[:])
+	handshakeInfo := domainInfo(handshakeDomain, transcriptHash[:])
 	handshakeSecret, err := hkdf.Key(sha256.New, shared, sessionAuthKey, string(handshakeInfo), SessionAuthKeyBytes)
 	if err != nil {
-		return SessionKeys{}, fmt.Errorf("derive handshake secret: %w", err)
+		return SessionKeys{}, nil, fmt.Errorf("derive handshake secret: %w", err)
 	}
-	defer clear(handshakeSecret)
 	receiverToSender, err := deriveTrafficKey(
 		handshakeSecret,
 		receiverToSenderTrafficLabel,
-		transcriptDigest[:],
+		transcriptHash[:],
 		DirectionReceiverToSender,
 	)
 	if err != nil {
-		return SessionKeys{}, err
+		clear(handshakeSecret)
+		return SessionKeys{}, nil, err
 	}
 	senderToReceiver, err := deriveTrafficKey(
 		handshakeSecret,
 		senderToReceiverTrafficLabel,
-		transcriptDigest[:],
+		transcriptHash[:],
 		DirectionSenderToReceiver,
 	)
 	if err != nil {
-		return SessionKeys{}, err
+		clear(handshakeSecret)
+		receiverToSender.Destroy()
+		return SessionKeys{}, nil, err
 	}
 	return SessionKeys{
 		id: sessionID, transcriptHash: transcriptHash,
 		receiverToSender: receiverToSender, senderToReceiver: senderToReceiver,
-	}, nil
+	}, handshakeSecret, nil
+}
+
+func deriveTranscriptIdentity(
+	clientEncoded [ClientHelloSize]byte,
+	serverEncoded [ServerHelloHeaderSize]byte,
+) (TranscriptHash, ProtocolSessionID) {
+	var transcriptInput [ClientHelloSize + ServerHelloHeaderSize]byte
+	copy(transcriptInput[:ClientHelloSize], clientEncoded[:])
+	copy(transcriptInput[ClientHelloSize:], serverEncoded[:])
+	transcriptHash := TranscriptHash(sha256.Sum256(transcriptInput[:]))
+
+	var sessionPreimage [len(protocolSessionDomain) + sha256.Size]byte
+	copy(sessionPreimage[:], protocolSessionDomain)
+	copy(sessionPreimage[len(protocolSessionDomain):], transcriptHash[:])
+	sessionDigest := sha256.Sum256(sessionPreimage[:])
+	var sessionID ProtocolSessionID
+	copy(sessionID[:], sessionDigest[:IdentityBytes])
+	return transcriptHash, sessionID
 }
 
 func deriveTrafficKey(secret []byte, label string, context []byte, direction Direction) (TrafficKey, error) {

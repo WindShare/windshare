@@ -53,16 +53,16 @@ func TestTranscriptMatchesGoldenSessionVector(t *testing.T) {
 	clientEncoded := decodeB64(t, vector.ClientHelloB64)
 	sessionAuthKey := decodeB64(t, vector.SessionAuthKeyB64)
 
-	share, err := catalog.ShareInstanceFromBytes(clientBody[5 : 5+catalog.IdentityBytes])
+	share, err := catalog.ShareInstanceFromBytes(clientBody[6 : 6+catalog.IdentityBytes])
 	if err != nil {
 		t.Fatalf("decode vector share identity: %v", err)
 	}
-	receiver, err := ReceiverInstanceIDFromBytes(clientBody[21:37])
+	receiver, err := ReceiverInstanceIDFromBytes(clientBody[22:38])
 	if err != nil {
 		t.Fatalf("decode vector receiver identity: %v", err)
 	}
 	receiverPublic := newX25519Public(t, decodeB64(t, vector.ReceiverPublicB64))
-	client, err := NewClientHello(share, receiver, clientBody[37:69], receiverPublic, sessionAuthKey)
+	client, err := NewClientHello(share, receiver, clientBody[38:70], receiverPublic, sessionAuthKey, ClientHelloFlags(clientBody[5]))
 	if err != nil {
 		t.Fatalf("build client hello: %v", err)
 	}
@@ -78,7 +78,7 @@ func TestTranscriptMatchesGoldenSessionVector(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse client hello: %v", err)
 	}
-	if !parsedClient.ReceiverInstanceID().Equal(receiver) || !bytes.Equal(parsedClient.ReceiverNonce(), clientBody[37:69]) {
+	if !parsedClient.ReceiverInstanceID().Equal(receiver) || !bytes.Equal(parsedClient.ReceiverNonce(), clientBody[38:70]) {
 		t.Fatal("parsed client identity or nonce differs from vector")
 	}
 
@@ -96,14 +96,21 @@ func TestTranscriptMatchesGoldenSessionVector(t *testing.T) {
 
 	receiverPrivate := newX25519Private(t, decodeB64(t, vector.ReceiverPrivateB64))
 	senderPrivate := newX25519Private(t, decodeB64(t, vector.SenderPrivateB64))
-	receiverKeys, err := DeriveReceiverSession(receiverPrivate, sessionAuthKey, parsedClient, server)
+	receiverKeys, receiverPreload, err := DeriveReceiverSession(receiverPrivate, sessionAuthKey, parsedClient, server)
 	if err != nil {
 		t.Fatalf("derive receiver session: %v", err)
 	}
-	senderKeys, err := DeriveSenderSession(senderPrivate, sessionAuthKey, parsedClient, server)
-	if err != nil {
-		t.Fatalf("derive sender session: %v", err)
+	if receiverPreload.Present() {
+		t.Fatalf("unexpected preload on zero-preload vector: %d bytes", receiverPreload.Len())
 	}
+	senderSigningKey := ed25519.NewKeyFromSeed(sequentialBytes(0x20, ed25519.SeedSize))
+	sealedServer, senderKeys, err := SealServerHello(
+		parsedClient, server.SenderNonce(), senderPrivate, vector.InitialLaneID, senderSigningKey, sessionAuthKey, PreloadedRootCatalog{},
+	)
+	if err != nil {
+		t.Fatalf("seal sender session: %v", err)
+	}
+	assertBytes(t, "sealed server hello", sealedServer.Encoded(), serverEncoded)
 	wantSession, err := ProtocolSessionIDFromBytes(decodeB64(t, vector.ProtocolSessionIDB64))
 	if err != nil {
 		t.Fatalf("decode vector protocol session identity: %v", err)
@@ -136,25 +143,28 @@ func TestServerHelloBuilderAndParserBindClientAndSigningKey(t *testing.T) {
 	receiverPrivate := newX25519Private(t, sequentialBytes(0x11, X25519KeyBytes))
 	senderPrivate := newX25519Private(t, sequentialBytes(0x51, X25519KeyBytes))
 	authKey := sequentialBytes(0xa0, SessionAuthKeyBytes)
-	client, err := NewClientHello(share, receiver, sequentialBytes(0x80, HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey)
+	client, err := NewClientHello(share, receiver, sequentialBytes(0x80, HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey, ClientHelloFlagsNone)
 	if err != nil {
 		t.Fatalf("build client hello: %v", err)
 	}
-	if _, err := NewServerHello(
+	if _, _, err := SealServerHello(
 		client,
 		sequentialBytes(0x70, HandshakeNonceBytes),
-		senderPrivate.PublicKey(),
+		senderPrivate,
 		7,
 		ed25519.NewKeyFromSeed(sequentialBytes(0x20, ed25519.SeedSize)),
-	); !errors.Is(err, ErrHandshakeInput) {
+		authKey,
+		PreloadedRootCatalog{},
+	); !errors.Is(err, ErrClientHelloReplay) {
 		t.Fatalf("server hello accepted a client without replay admission: %v", err)
 	}
 	client = admitBuiltClient(t, client, share, authKey)
 	signingKey := ed25519.NewKeyFromSeed(sequentialBytes(0x20, ed25519.SeedSize))
-	server, err := NewServerHello(client, sequentialBytes(0x70, HandshakeNonceBytes), senderPrivate.PublicKey(), 7, signingKey)
+	server, senderKeys, err := SealServerHello(client, sequentialBytes(0x70, HandshakeNonceBytes), senderPrivate, 7, signingKey, authKey, PreloadedRootCatalog{})
 	if err != nil {
 		t.Fatalf("build server hello: %v", err)
 	}
+	defer senderKeys.Destroy()
 	parsed, err := ParseServerHello(server.Encoded(), client, checkedSender(t, signingKey.Public().(ed25519.PublicKey)))
 	if err != nil {
 		t.Fatalf("parse server hello: %v", err)
@@ -173,14 +183,14 @@ func TestServerHelloBuilderAndParserBindClientAndSigningKey(t *testing.T) {
 	if _, err := ParseServerHello(server.Encoded(), client, checkedSender(t, wrongSigningKey)); !errors.Is(err, ErrServerHelloSignature) {
 		t.Fatalf("wrong signing key: got %v", err)
 	}
-	otherClient, err := NewClientHello(share, receiver, sequentialBytes(0x81, HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey)
+	otherClient, err := NewClientHello(share, receiver, sequentialBytes(0x81, HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey, ClientHelloFlagsNone)
 	if err != nil {
 		t.Fatalf("build other client: %v", err)
 	}
 	if _, err := ParseServerHello(server.Encoded(), otherClient, checkedSender(t, signingKey.Public().(ed25519.PublicKey))); !errors.Is(err, ErrServerHelloMalformed) {
 		t.Fatalf("server/client transcript mismatch: got %v", err)
 	}
-	if _, err := DeriveReceiverSession(receiverPrivate, authKey, otherClient, server); !errors.Is(err, ErrHandshakeInput) {
+	if _, _, err := DeriveReceiverSession(receiverPrivate, authKey, otherClient, server); !errors.Is(err, ErrHandshakeInput) {
 		t.Fatalf("derive mismatched transcript pair: got %v", err)
 	}
 }
@@ -191,13 +201,13 @@ func TestTranscriptRejectsMalformedAndUnboundInputs(t *testing.T) {
 	receiverPrivate := newX25519Private(t, sequentialBytes(0x30, X25519KeyBytes))
 	senderPrivate := newX25519Private(t, sequentialBytes(0x50, X25519KeyBytes))
 	authKey := sequentialBytes(0x70, SessionAuthKeyBytes)
-	client, err := NewClientHello(share, receiver, make([]byte, HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey)
+	client, err := NewClientHello(share, receiver, make([]byte, HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey, ClientHelloFlagsNone)
 	if err != nil {
 		t.Fatalf("build client hello: %v", err)
 	}
 	client = admitBuiltClient(t, client, share, authKey)
 	signingKey := ed25519.NewKeyFromSeed(sequentialBytes(0x90, ed25519.SeedSize))
-	server, err := NewServerHello(client, make([]byte, HandshakeNonceBytes), senderPrivate.PublicKey(), 1, signingKey)
+	server, keys, err := SealServerHello(client, make([]byte, HandshakeNonceBytes), senderPrivate, 1, signingKey, authKey, PreloadedRootCatalog{})
 	if err != nil {
 		t.Fatalf("build server hello: %v", err)
 	}
@@ -213,6 +223,13 @@ func TestTranscriptRejectsMalformedAndUnboundInputs(t *testing.T) {
 			_, err := parseClientHello(client.Encoded()[:ClientHelloSize-1], share, authKey)
 			return err
 		}, ErrClientHelloMalformed},
+		{"legacy v3 client length reports unsupported version", func() error {
+			raw := make([]byte, 133)
+			copy(raw, clientHelloMagic)
+			raw[len(clientHelloMagic)] = 3
+			_, err := parseClientHello(raw, share, authKey)
+			return err
+		}, ErrUnsupportedVersion},
 		{"wrong client magic", func() error {
 			raw := client.Encoded()
 			raw[0] ^= 1
@@ -225,6 +242,29 @@ func TestTranscriptRejectsMalformedAndUnboundInputs(t *testing.T) {
 			_, err := parseClientHello(raw, share, authKey)
 			return err
 		}, ErrUnsupportedVersion},
+		{"unknown client flags on build", func() error {
+			_, err := NewClientHello(share, receiver, make([]byte, HandshakeNonceBytes), receiverPrivate.PublicKey(), authKey, ClientHelloFlags(0x80))
+			return err
+		}, ErrHandshakeInput},
+		{"unknown client flags on parse", func() error {
+			raw := client.Encoded()
+			raw[len(clientHelloMagic)+1] = 0x80
+			copy(raw[ClientHelloBodySize:], clientProof(authKey, raw[:ClientHelloBodySize]))
+			_, err := parseClientHello(raw, share, authKey)
+			return err
+		}, ErrClientHelloMalformed},
+		{"tampered client flags reports proof failure", func() error {
+			raw := client.Encoded()
+			raw[len(clientHelloMagic)+1] = 0x80
+			_, err := parseClientHello(raw, share, authKey)
+			return err
+		}, ErrClientHelloProof},
+		{"wrong share with unknown client flags reports unexpected share", func() error {
+			raw := client.Encoded()
+			raw[len(clientHelloMagic)+1] = 0x80
+			_, err := parseClientHello(raw, mustShare(t, sequentialBytes(0x11, IdentityBytes)), authKey)
+			return err
+		}, ErrUnexpectedShare},
 		{"zero expected share", func() error {
 			_, err := parseClientHello(client.Encoded(), catalog.ShareInstance{}, authKey)
 			return err
@@ -235,7 +275,7 @@ func TestTranscriptRejectsMalformedAndUnboundInputs(t *testing.T) {
 		}, ErrUnexpectedShare},
 		{"zero receiver identity", func() error {
 			raw := client.Encoded()
-			receiverOffset := len(clientHelloMagic) + 1 + catalog.IdentityBytes
+			receiverOffset := len(clientHelloMagic) + 2 + catalog.IdentityBytes
 			clear(raw[receiverOffset : receiverOffset+IdentityBytes])
 			copy(raw[ClientHelloBodySize:], clientProof(authKey, raw[:ClientHelloBodySize]))
 			_, err := parseClientHello(raw, share, authKey)
@@ -243,7 +283,7 @@ func TestTranscriptRejectsMalformedAndUnboundInputs(t *testing.T) {
 		}, ErrClientHelloMalformed},
 		{"short auth key", func() error { _, err := parseClientHello(client.Encoded(), share, authKey[:31]); return err }, ErrKeyLength},
 		{"short server", func() error {
-			_, err := ParseServerHello(server.Encoded()[:ServerHelloSize-1], client, checkedSender(t, signingKey.Public().(ed25519.PublicKey)))
+			_, err := ParseServerHello(server.Encoded()[:ServerHelloHeaderSize-1], client, checkedSender(t, signingKey.Public().(ed25519.PublicKey)))
 			return err
 		}, ErrServerHelloMalformed},
 		{"short sender verification key", func() error {
@@ -273,26 +313,26 @@ func TestTranscriptRejectsMalformedAndUnboundInputs(t *testing.T) {
 			return err
 		}, ErrServerHelloMalformed},
 		{"zero lane", func() error {
-			_, err := NewServerHello(client, make([]byte, HandshakeNonceBytes), senderPrivate.PublicKey(), 0, signingKey)
+			_, _, err := SealServerHello(client, make([]byte, HandshakeNonceBytes), senderPrivate, 0, signingKey, authKey, PreloadedRootCatalog{})
 			return err
 		}, ErrHandshakeInput},
-		{"sender derivation without replay admission", func() error {
-			_, err := DeriveSenderSession(senderPrivate, authKey, unadmittedClient, server)
+		{"sender seal without replay admission", func() error {
+			_, _, err := SealServerHello(unadmittedClient, make([]byte, HandshakeNonceBytes), senderPrivate, 1, signingKey, authKey, PreloadedRootCatalog{})
 			return err
 		}, ErrClientHelloReplay},
 		{"invalid client derivation", func() error {
-			_, err := DeriveReceiverSession(receiverPrivate, authKey, ClientHello{}, server)
+			_, _, err := DeriveReceiverSession(receiverPrivate, authKey, ClientHello{}, server)
 			return err
 		}, ErrHandshakeInput},
 		{"short derivation auth key", func() error {
-			_, err := DeriveReceiverSession(receiverPrivate, authKey[:SessionAuthKeyBytes-1], client, server)
+			_, _, err := DeriveReceiverSession(receiverPrivate, authKey[:SessionAuthKeyBytes-1], client, server)
 			return err
 		}, ErrKeyLength},
 		{"nil derivation private key", func() error {
-			_, err := DeriveReceiverSession(nil, authKey, client, server)
+			_, _, err := DeriveReceiverSession(nil, authKey, client, server)
 			return err
 		}, ErrHandshakeInput},
-		{"unbound private", func() error { _, err := DeriveReceiverSession(senderPrivate, authKey, client, server); return err }, ErrKeyAgreement},
+		{"unbound private", func() error { _, _, err := DeriveReceiverSession(senderPrivate, authKey, client, server); return err }, ErrKeyAgreement},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -302,10 +342,6 @@ func TestTranscriptRejectsMalformedAndUnboundInputs(t *testing.T) {
 		})
 	}
 
-	keys, err := DeriveSenderSession(senderPrivate, authKey, client, server)
-	if err != nil {
-		t.Fatalf("derive valid sender session: %v", err)
-	}
 	keys.Destroy()
 	if !keys.ReceiverToSender().Equal(TrafficKey{}) || !keys.SenderToReceiver().Equal(TrafficKey{}) {
 		t.Fatal("destroy did not erase traffic keys")
@@ -355,14 +391,14 @@ func TestTranscriptValuesAreFixedSizeAndCallerIndependent(t *testing.T) {
 	receiver := mustReceiver(t, sequentialBytes(0x20, IdentityBytes))
 	private := newX25519Private(t, sequentialBytes(0x40, X25519KeyBytes))
 	authKey := sequentialBytes(0x80, SessionAuthKeyBytes)
-	client, err := NewClientHello(share, receiver, make([]byte, HandshakeNonceBytes), private.PublicKey(), authKey)
+	client, err := NewClientHello(share, receiver, make([]byte, HandshakeNonceBytes), private.PublicKey(), authKey, ClientHelloFlagsNone)
 	if err != nil {
 		t.Fatalf("build client hello: %v", err)
 	}
 	if !client.ShareInstance().Equal(share) || !bytes.Equal(client.ReceiverPublicKey().Bytes(), private.PublicKey().Bytes()) {
 		t.Fatal("client hello accessors lost transcript fields")
 	}
-	if _, err := NewClientHello(share, receiver, make([]byte, HandshakeNonceBytes), nil, authKey); !errors.Is(err, ErrHandshakeInput) {
+	if _, err := NewClientHello(share, receiver, make([]byte, HandshakeNonceBytes), nil, authKey, ClientHelloFlagsNone); !errors.Is(err, ErrHandshakeInput) {
 		t.Fatalf("nil X25519 public key: got %v", err)
 	}
 }
@@ -372,7 +408,7 @@ func TestClientHelloReplayGuardIsAtomicAndExpiresAtFiveMinutes(t *testing.T) {
 	receiver := mustReceiver(t, sequentialBytes(0x20, IdentityBytes))
 	private := newX25519Private(t, sequentialBytes(0x40, X25519KeyBytes))
 	authKey := sequentialBytes(0x80, SessionAuthKeyBytes)
-	client, err := NewClientHello(share, receiver, sequentialBytes(0xa0, HandshakeNonceBytes), private.PublicKey(), authKey)
+	client, err := NewClientHello(share, receiver, sequentialBytes(0xa0, HandshakeNonceBytes), private.PublicKey(), authKey, ClientHelloFlagsNone)
 	if err != nil {
 		t.Fatalf("build client hello: %v", err)
 	}
@@ -427,6 +463,7 @@ func TestAcceptClientHelloAtomicallyAuthenticatesAndTombstones(t *testing.T) {
 		sequentialBytes(0xf0, HandshakeNonceBytes),
 		private.PublicKey(),
 		authKey,
+		ClientHelloFlagsNone,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -457,11 +494,11 @@ func TestClientHelloReplayTupleExcludesDiagnosticReceiverIdentity(t *testing.T) 
 	private := newX25519Private(t, sequentialBytes(0x40, X25519KeyBytes))
 	authKey := sequentialBytes(0x80, SessionAuthKeyBytes)
 	nonce := sequentialBytes(0xa0, HandshakeNonceBytes)
-	first, err := NewClientHello(share, mustReceiver(t, sequentialBytes(0x20, IdentityBytes)), nonce, private.PublicKey(), authKey)
+	first, err := NewClientHello(share, mustReceiver(t, sequentialBytes(0x20, IdentityBytes)), nonce, private.PublicKey(), authKey, ClientHelloFlagsNone)
 	if err != nil {
 		t.Fatalf("build first client hello: %v", err)
 	}
-	second, err := NewClientHello(share, mustReceiver(t, sequentialBytes(0x21, IdentityBytes)), nonce, private.PublicKey(), authKey)
+	second, err := NewClientHello(share, mustReceiver(t, sequentialBytes(0x21, IdentityBytes)), nonce, private.PublicKey(), authKey, ClientHelloFlagRequestRootPreload)
 	if err != nil {
 		t.Fatalf("build second client hello: %v", err)
 	}
@@ -473,10 +510,10 @@ func TestClientHelloReplayTupleExcludesDiagnosticReceiverIdentity(t *testing.T) 
 		t.Fatalf("admit first client hello: %v", err)
 	}
 	if err := guard.admit(second); !errors.Is(err, ErrClientHelloReplay) {
-		t.Fatalf("receiver identity bypass: got %v", err)
+		t.Fatalf("receiver identity or flags bypass: got %v", err)
 	}
 
-	otherNonce, err := NewClientHello(share, second.ReceiverInstanceID(), sequentialBytes(0xa1, HandshakeNonceBytes), private.PublicKey(), authKey)
+	otherNonce, err := NewClientHello(share, second.ReceiverInstanceID(), sequentialBytes(0xa1, HandshakeNonceBytes), private.PublicKey(), authKey, ClientHelloFlagsNone)
 	if err != nil {
 		t.Fatalf("build new nonce client hello: %v", err)
 	}
@@ -498,7 +535,7 @@ func TestClientHelloReplayGuardHasAnExplicitBoundedBudget(t *testing.T) {
 	private := newX25519Private(t, sequentialBytes(0x40, X25519KeyBytes))
 	authKey := sequentialBytes(0x80, SessionAuthKeyBytes)
 	build := func(nonceFirst byte) ClientHello {
-		hello, err := NewClientHello(share, receiver, sequentialBytes(nonceFirst, HandshakeNonceBytes), private.PublicKey(), authKey)
+		hello, err := NewClientHello(share, receiver, sequentialBytes(nonceFirst, HandshakeNonceBytes), private.PublicKey(), authKey, ClientHelloFlagsNone)
 		if err != nil {
 			t.Fatalf("build client hello: %v", err)
 		}

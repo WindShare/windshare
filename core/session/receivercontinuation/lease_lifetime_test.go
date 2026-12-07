@@ -25,12 +25,8 @@ func TestLongDownloadCrossesLeaseLifetimesWithoutReplacingSession(t *testing.T) 
 			t.Fatal(err)
 		}
 		defer continuation.Close()
-		directory, release, err := continuation.AcquireDirectory(context.Background(), runtime.Descriptor().SyntheticRoot())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer release()
-		file, _ := directory.Pages()[0].Entries()[0].FileID()
+		entries := readDirectoryEntries(t, context.Background(), continuation, runtime.Descriptor().SyntheticRoot())
+		file, _ := entries[0].FileID()
 		opened, err := continuation.OpenRevision(context.Background(), file)
 		if err != nil {
 			t.Fatal(err)

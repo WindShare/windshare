@@ -3,7 +3,7 @@ pub use super::transfer_binding::{
     host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
 };
 use super::{
-    preview_controller::{ActiveReceivePreview, drop_preview_image},
+    preview_controller::{ActiveReceivePreview, PreviewContent, drop_preview_image},
     progress_motion::TransferPresentationState,
 };
 use crate::localization::{Language, Text};
@@ -14,8 +14,8 @@ use std::{
     time::Duration,
 };
 use windshare_host::{
-    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveSession,
-    ReceiveTransfer, ReceiveTransferKind,
+    Model, ReceiveContentPath, ReceiveEntry, ReceiveEntryKind, ReceiveSelection, ReceiveTransfer,
+    ReceiveTransferKind, ReceiveTransferState,
 };
 use windshare_ui::{Icon, Input, Tone};
 
@@ -58,7 +58,6 @@ pub struct BuiltSelection {
     pub selection: ReceiveSelection,
     pub display_name: Option<String>,
     pub display_kind: Option<ReceiveTransferKind>,
-    pub single_canonical_path: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -297,12 +296,10 @@ impl SelectionState {
                 .iter()
                 .map(|rule| rule.canonical_path.clone())
                 .collect();
-            let single_canonical_path = (paths.len() == 1).then(|| paths[0].clone());
             return Some(BuiltSelection {
                 selection: ReceiveSelection::Paths(paths),
                 display_name,
                 display_kind,
-                single_canonical_path,
             });
         }
 
@@ -339,7 +336,6 @@ impl SelectionState {
             },
             display_name,
             display_kind,
-            single_canonical_path: None,
         })
     }
 
@@ -377,6 +373,20 @@ impl PendingResumeTarget {
             share_instance: transfer.share_instance.clone(),
         }
     }
+
+    /// Reports whether the guided resume target is still waiting to be resumed.
+    /// Clears once the transfer starts, completes, runs elsewhere, requires
+    /// attention, or can no longer continue on its original share link.
+    pub fn is_waiting_in(&self, receives: &[ReceiveTransfer]) -> bool {
+        receives.iter().any(|transfer| {
+            transfer.operation_id == self.operation_id
+                && !transfer.is_active()
+                && !transfer.external_running
+                && transfer.state != ReceiveTransferState::Completed
+                && !transfer.continuation.cannot_continue_on_link()
+                && transfer.attention.is_empty()
+        })
+    }
 }
 
 pub struct ReceiveUiState {
@@ -384,9 +394,6 @@ pub struct ReceiveUiState {
     pub resume_focus: FocusHandle,
     session_id: String,
     selection: SelectionState,
-    /// Single-revision optimistic guard preventing duplicate clicks before the host
-    /// emits the snapshot confirming the queued download or resume.
-    pending_entry_downloads: HashMap<String, u64>,
     dismissed_dock_ops: HashSet<String>,
     pub pending_resume: Option<PendingResumeTarget>,
     pending_resume_focused_session: Option<String>,
@@ -414,7 +421,6 @@ impl ReceiveUiState {
             resume_focus: cx.focus_handle(),
             session_id: String::new(),
             selection: SelectionState::default(),
-            pending_entry_downloads: HashMap::new(),
             dismissed_dock_ops: HashSet::new(),
             pending_resume: None,
             pending_resume_focused_session: None,
@@ -525,6 +531,27 @@ impl ReceiveUiState {
         }
     }
 
+    /// Drops stale inline non-drift preview failure cards (and optionally an in-flight
+    /// loading preview) once the host confirms single-file source drift, while preserving
+    /// already-decoded media previews and canonical revision-changed failure cards.
+    pub fn clear_non_ready_inline_preview(
+        &mut self,
+        clear_loading: bool,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        if self.active_preview.as_ref().is_some_and(|preview| {
+            preview.inline
+                && match &preview.content {
+                    PreviewContent::Loading { .. } => clear_loading,
+                    PreviewContent::Failed { reason } => !reason.is_source_changed(),
+                    PreviewContent::Image { .. } | PreviewContent::Text { .. } => false,
+                }
+        }) {
+            self.clear_preview(window, cx);
+        }
+    }
+
     pub fn update_labels(&self, locale: Language, cx: &mut gpui::App) {
         self.key_input.update(cx, |input, cx| {
             input.set_labels(
@@ -546,7 +573,6 @@ impl ReceiveUiState {
             self.session_id.clear();
             self.session_id.push_str(next);
             self.selection.clear();
-            self.pending_entry_downloads.clear();
             self.dismissed_dock_ops.clear();
             self.inline_transfer_op = None;
             self.auto_preview_attempted = None;
@@ -619,61 +645,6 @@ impl ReceiveUiState {
 
     pub fn build_selection(&self) -> Option<BuiltSelection> {
         self.selection.build_selection()
-    }
-
-    pub fn mark_entry_download_pending(&mut self, canonical_path: String, launched_revision: u64) {
-        self.pending_entry_downloads
-            .insert(canonical_path, launched_revision);
-    }
-
-    pub fn prune_pending_entry_downloads(&mut self, current_revision: u64) {
-        self.pending_entry_downloads
-            .retain(|_, launched_revision| *launched_revision == current_revision);
-    }
-
-    pub fn resolve_entry_transfer_badge<'a>(
-        &self,
-        model_revision: u64,
-        host_badges: &'a HashMap<&'a str, EntryTransferBadge>,
-        canonical_path: &str,
-    ) -> Option<&'a EntryTransferBadge> {
-        static DOWNLOADING: EntryTransferBadge = EntryTransferBadge::Downloading;
-        if self
-            .pending_entry_downloads
-            .get(canonical_path)
-            .is_some_and(|launched_revision| *launched_revision == model_revision)
-        {
-            return Some(&DOWNLOADING);
-        }
-        host_badges.get(canonical_path)
-    }
-
-    pub fn entry_transfer_badge(
-        &self,
-        model: &Model,
-        session: &ReceiveSession,
-        canonical_path: &str,
-    ) -> Option<EntryTransferBadge> {
-        if self
-            .pending_entry_downloads
-            .get(canonical_path)
-            .is_some_and(|launched_revision| *launched_revision == model.revision)
-        {
-            return Some(EntryTransferBadge::Downloading);
-        }
-        host_entry_transfer_badge(model, session, canonical_path)
-    }
-
-    pub fn is_entry_downloading(
-        &self,
-        model: &Model,
-        session: &ReceiveSession,
-        canonical_path: &str,
-    ) -> bool {
-        matches!(
-            self.entry_transfer_badge(model, session, canonical_path),
-            Some(EntryTransferBadge::Downloading)
-        )
     }
 }
 

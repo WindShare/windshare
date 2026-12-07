@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"context"
+	"math"
 	"time"
 
 	"github.com/windshare/windshare/core/transfer/fault"
@@ -212,7 +213,7 @@ func (r *jobRun) finish(ctx context.Context) JobResult {
 			r.terminationCause = fault.FromCancellation(ctx, cause)
 		}
 	}
-	directories, files, omittedDirectories, omittedFiles, sourceDriftFailure := r.failureSnapshot()
+	directories, files, omittedDirectories, omittedFiles, sourceDrift, sourceDriftFailure := r.failureSnapshot()
 	if sourceDriftFailure == nil && r.terminationCause != nil && lifecyclePolicyFor(r.terminationCause).sourceDrift() {
 		sourceDriftFailure = r.terminationCause
 	}
@@ -234,6 +235,7 @@ func (r *jobRun) finish(ctx context.Context) JobResult {
 		MissingSelectionPaths:          r.missingSelectionPaths,
 		SourceDriftFailure:             sourceDriftFailure.Err(),
 		SourceDriftFault:               sourceDriftFailure.Fault(),
+		sourceDrift:                    sourceDrift,
 		SucceededFiles:                 progress.PublishedFiles,
 		TerminationCause:               r.terminationCause.Err(),
 		TerminationFault:               r.terminationCause.Fault(),
@@ -255,31 +257,105 @@ func (r *jobRun) selectionFullyPublished() bool {
 		progress.PublishedFiles == progress.FileOutcomes.PublishedFiles()
 }
 
-// OnlySourceChangedFiles proves that discovery completed with exact accounting,
-// the tree finalized as partial without directory/selection/settlement errors,
-// and every unpublished discovered file failed solely because its source changed.
-func (r JobResult) OnlySourceChangedFiles() bool {
+// OnlySourceChangedItems proves that the tree finalized as partial with exact
+// accounting and no selection/settlement errors, and that every unfinished item
+// failed solely because its source changed: each unpublished discovered file
+// (retained, omitted, or suppressed by a drifted selected anchor), and each
+// directory whose discovery found it stale or rejected a drifted selected
+// anchor. Such items can never be read or listed from this link again, so no
+// retryable work remains; any other failure keeps the result retryable.
+func (r JobResult) OnlySourceChangedItems() bool {
 	p := r.Progress
 	f := p.FileOutcomes
 	if r.Outcome != DirectTreeOutcomePartial || !r.SourceDriftFault.Valid() ||
 		r.SelectionResolutionFailure != nil ||
 		r.TerminationCause != nil || r.TerminationFault.Valid() || r.TerminationInterruption != 0 ||
 		r.SettlementFailure != nil || r.SettlementFault.Valid() || r.SettlementInterruption != 0 ||
-		p.Discovery != DiscoveryComplete || !p.CountersExact ||
-		len(r.Directories) != 0 || r.OmittedDirectoryFailures != 0 || r.OmittedFileFailures != 0 ||
-		len(r.Files) == 0 || f.CollisionFiles != 0 || f.ItemBlockedFiles != 0 {
+		!p.CountersExact || f.CollisionFiles != 0 || f.ItemBlockedFiles != 0 {
+		return false
+	}
+	totalFiles, totalUnfinishedFiles, totalDriftedDirectories, ok := r.sourceDriftTotals()
+	if !ok {
+		return false
+	}
+	switch p.Discovery {
+	case DiscoveryComplete:
+		if totalDriftedDirectories != 0 || r.sourceDrift.rejectedAnchorFiles != 0 || totalFiles == 0 {
+			return false
+		}
+	case DiscoveryFailed:
+		if totalDriftedDirectories == 0 && r.sourceDrift.rejectedAnchorFiles == 0 {
+			return false
+		}
+	default:
+		return false
+	}
+	// SourceRevisionChanged does not carry retirement authority, so mid-transfer
+	// drift and mismatched revision reopens settle as FilePaused rather than
+	// FileFailed. Require exact accounting across both buckets instead of
+	// rejecting PausedFiles outright.
+	accountedFileFailures, ok := checkedAdd(f.FailedFiles, f.PausedFiles)
+	if !ok || accountedFileFailures != totalFiles {
 		return false
 	}
 	if p.PublishedFiles != f.PublishedFiles() || p.PublishedFiles > p.DiscoveredFiles ||
-		p.DiscoveredFiles-p.PublishedFiles != uint64(len(r.Files)) {
+		p.DiscoveredFiles-p.PublishedFiles != totalUnfinishedFiles {
 		return false
 	}
+	for _, directory := range r.Directories {
+		if !isStaleDirectoryDiscoveryFailure(directory) {
+			return false
+		}
+	}
 	for _, file := range r.Files {
-		if !file.Fault.SourceChanged() || file.Interruption != 0 || file.SettlementFailure != nil || file.SettlementFault.Valid() {
+		if !isPureSourceChangedFileFailure(file) {
 			return false
 		}
 	}
 	return true
+}
+
+func (r JobResult) sourceDriftTotals() (totalFiles, totalUnfinishedFiles, totalDriftedDirectories uint64, ok bool) {
+	d := r.sourceDrift
+	if !d.recorded {
+		if r.OmittedFileFailures != 0 || r.OmittedDirectoryFailures != 0 {
+			return 0, 0, 0, false
+		}
+		return uint64(len(r.Files)), uint64(len(r.Files)), uint64(len(r.Directories)), true
+	}
+	// Saturated omission or accounting counters cannot prove exact attribution; fail closed.
+	if d.saturated || r.OmittedFileFailures == math.MaxUint64 || r.OmittedDirectoryFailures == math.MaxUint64 ||
+		d.sourceChangedFiles != d.failedFiles || d.staleDirectories != d.failedDirectories {
+		return 0, 0, 0, false
+	}
+	expectedFiles, ok := checkedAdd(uint64(len(r.Files)), r.OmittedFileFailures)
+	if !ok || expectedFiles != d.failedFiles {
+		return 0, 0, 0, false
+	}
+	expectedDirectories, ok := checkedAdd(uint64(len(r.Directories)), r.OmittedDirectoryFailures)
+	if !ok || expectedDirectories != d.failedDirectories {
+		return 0, 0, 0, false
+	}
+	totalUnfinishedFiles, ok = checkedAdd(d.failedFiles, d.rejectedAnchorFiles)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	totalDriftedDirectories, ok = checkedAdd(d.failedDirectories, d.rejectedAnchorDirectories)
+	return d.failedFiles, totalUnfinishedFiles, totalDriftedDirectories, ok
+}
+
+func isPureSourceChangedFileFailure(file FileJobFailure) bool {
+	code, ok := file.Fault.SourceCode()
+	return ok && (code == fault.SourceRevisionChanged || code == fault.SourceRevisionInvalidated) &&
+		file.Interruption == 0 && file.SettlementFailure == nil && !file.SettlementFault.Valid()
+}
+
+func isStaleDirectoryDiscoveryFailure(directory DirectoryJobFailure) bool {
+	if directory.Stage != FailureDirectoryDiscovery {
+		return false
+	}
+	code, ok := directory.Fault.CatalogCode()
+	return ok && code == fault.CatalogDirectoryStale
 }
 
 func (r *jobRun) settleJob(ctx context.Context, outcome DirectTreeOutcome) DirectTreeOutcome {

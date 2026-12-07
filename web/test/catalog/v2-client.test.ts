@@ -17,6 +17,14 @@ import {
   type CatalogPage,
   type ShareDescriptor,
 } from '../../src/catalog/records'
+import {
+  CatalogProtocolError,
+  decodePreloadedRootPage,
+  seedPreloadedRootPage,
+  validateCatalogPageOrder,
+} from '../../src/catalog/root-preload'
+import { CborError } from '../../src/protocol/cbor'
+import { ProtocolViolationError } from '../../src/protocol/error'
 import { contentPayload } from '../protocol/delivery-vectors'
 import { b64ToBytes, loadVectorFile, type VectorCase } from '../vectors'
 import { createSignedRootCollisionFixture } from './signed-root-collision-fixture'
@@ -60,6 +68,7 @@ describe('v2 catalog multi-receiver ownership', () => {
       await expect(client.loadDirectory(fixture.descriptor.syntheticRoot))
         .rejects.toBeInstanceOf(CatalogClientError)
       expect(protocolFailures).toHaveLength(1)
+      expect(protocolFailures[0]).toBeInstanceOf(CatalogProtocolError)
       expect(protocolFailures[0]).toMatchObject({
         message: 'Catalog entry reuses the synthetic-root identity',
       })
@@ -405,6 +414,204 @@ describe('v2 catalog multi-receiver ownership', () => {
     await expect(client.pages(committed).next()).rejects.toBeInstanceOf(CatalogClientError)
     await expect(client.entries(committed).next()).rejects.toBeInstanceOf(CatalogClientError)
     await expect(client.page(committed, 0)).rejects.toBeInstanceOf(CatalogClientError)
+  })
+})
+
+describe('v2 catalog preloaded root admission', () => {
+  it('decodes and seeds a single-page synthetic root once so CatalogClient serves it without RPCs', async () => {
+    const fixture = catalogVectorFixture()
+    const store = new ObservedCatalogStore()
+    const page = await decodePreloadedRootPage(fixture.descriptor, fixture.catalogPayload)
+    const committed = await seedPreloadedRootPage(store, fixture.descriptor, page)
+    expect(store.stages).toBe(1)
+    expect(store.commits).toBe(1)
+    expect(store.aborts).toBe(0)
+
+    await expect(
+      seedPreloadedRootPage(store, fixture.descriptor, page),
+    ).resolves.toEqual(committed)
+    expect(store.stages).toBe(1)
+    expect(store.commits).toBe(1)
+    expect(store.aborts).toBe(0)
+
+    const fetchPage = vi.fn(async () => {
+      throw new Error('preloaded root must be served without LIST_CHILDREN')
+    })
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: { fetchPage },
+      store,
+      storageIdentity: 'preload-single-pass',
+    })
+    try {
+      const loaded = await client.loadDirectory(fixture.directoryId)
+      expect(loaded).toEqual(committed)
+      expect(fetchPage).not.toHaveBeenCalled()
+      await expect(client.page(loaded, 0)).resolves.toBeDefined()
+    } finally {
+      client.close()
+    }
+  })
+
+  it('rejects conflicting committed roots and cached failures as local-storage without clearing committed state', async () => {
+    const fixture = catalogVectorFixture()
+    const page = await decodePreloadedRootPage(fixture.descriptor, fixture.catalogPayload)
+
+    const committedStore = new ObservedCatalogStore()
+    try {
+      const committed = await seedPreloadedRootPage(committedStore, fixture.descriptor, page)
+      const conflictingGeneration = page.generation.slice()
+      conflictingGeneration[0] = (conflictingGeneration[0] ?? 0) ^ 0xff
+      await expect(
+        seedPreloadedRootPage(committedStore, fixture.descriptor, {
+          ...page,
+          generation: conflictingGeneration,
+        }),
+      ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
+
+      const conflictingCommitment = page.objectCommitment.slice()
+      conflictingCommitment[0] = (conflictingCommitment[0] ?? 0) ^ 0xff
+      await expect(
+        seedPreloadedRootPage(committedStore, fixture.descriptor, {
+          ...page,
+          objectCommitment: conflictingCommitment,
+        }),
+      ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
+
+      expect(committedStore.stages).toBe(1)
+      expect(committedStore.commits).toBe(1)
+      expect(committedStore.aborts).toBe(0)
+      await expect(committedStore.loadDirectory(page.directoryIdText)).resolves.toEqual(committed)
+    } finally {
+      committedStore.close()
+    }
+
+    const failedStore = new ObservedCatalogStore()
+    try {
+      const attemptId = Uint8Array.from({ length: 16 }, (_, index) => 0x90 + index)
+      await failedStore.storeFailure({
+        failure: {
+          shareInstance: fixture.descriptor.shareInstance.slice(),
+          directoryId: page.directoryId.slice(),
+          directoryIdText: page.directoryIdText,
+          attemptId,
+          attemptIdText: 'attempt-cached-failure',
+          code: 0x2002,
+          kind: 'permission',
+          retryable: false,
+        },
+        retryAtMilliseconds: null,
+      })
+      await expect(
+        seedPreloadedRootPage(failedStore, fixture.descriptor, page),
+      ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
+      expect(failedStore.stages).toBe(0)
+      expect(failedStore.aborts).toBe(0)
+      await expect(failedStore.loadFailure(page.directoryIdText)).resolves.toBeDefined()
+    } finally {
+      failedStore.close()
+    }
+  })
+
+  it('aborts staged state when AbortSignal cancels during preloaded root seeding', async () => {
+    const fixture = catalogVectorFixture()
+    const page = await decodePreloadedRootPage(fixture.descriptor, fixture.catalogPayload)
+    const stageGate = deferred<void>()
+    const store = new ObservedCatalogStore(stageGate.promise)
+    const cancellation = new AbortController()
+
+    const seeding = seedPreloadedRootPage(
+      store,
+      fixture.descriptor,
+      page,
+      cancellation.signal,
+    )
+    await store.staged.promise
+    cancellation.abort(new DOMException('receiver left during preload', 'AbortError'))
+    stageGate.resolve()
+
+    await expect(seeding).rejects.toMatchObject({ name: 'AbortError' })
+    expect(store.stages).toBe(1)
+    expect(store.commits).toBe(0)
+    expect(store.aborts).toBe(1)
+    expect(await store.loadDirectory(fixture.descriptor.syntheticRootId)).toBeUndefined()
+    store.close()
+  })
+
+  it('preserves primary storage and AbortError failures when rollback store.abort also rejects', async () => {
+    const fixture = catalogVectorFixture()
+    const page = await decodePreloadedRootPage(fixture.descriptor, fixture.catalogPayload)
+
+    const budgetViolation = new CatalogPageStoreError('resource-limit', 'budget exhausted')
+    const failingBudgetStore = new ObservedCatalogStore(undefined, budgetViolation)
+    const abortError = new CatalogPageStoreError('local-storage', 'abort failed')
+    vi.spyOn(failingBudgetStore, 'abort').mockRejectedValueOnce(abortError)
+
+    const budgetCaught = await seedPreloadedRootPage(
+      failingBudgetStore,
+      fixture.descriptor,
+      page,
+    ).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    )
+    expect(budgetCaught).toBe(budgetViolation)
+    failingBudgetStore.close()
+
+    const stageGate = deferred<void>()
+    const cancellingStore = new ObservedCatalogStore(stageGate.promise)
+    const cancelAbortSpy = vi
+      .spyOn(cancellingStore, 'abort')
+      .mockRejectedValueOnce(new CatalogPageStoreError('local-storage', 'store closed'))
+    const cancellation = new AbortController()
+    const abortReason = new DOMException('receiver left during preload', 'AbortError')
+
+    const cancelledSeeding = seedPreloadedRootPage(
+      cancellingStore,
+      fixture.descriptor,
+      page,
+      cancellation.signal,
+    )
+    await cancellingStore.staged.promise
+    cancellation.abort(abortReason)
+    stageGate.resolve()
+
+    await expect(cancelledSeeding).rejects.toBe(abortReason)
+    expect(cancelAbortSpy).toHaveBeenCalledTimes(1)
+    cancellingStore.close()
+  })
+
+  it('rejects a preloaded page whose identity does not match the share synthetic root', async () => {
+    const fixture = catalogVectorFixture()
+    const page = await decodePreloadedRootPage(fixture.descriptor, fixture.catalogPayload)
+    const store = new ObservedCatalogStore()
+    try {
+      await expect(
+        seedPreloadedRootPage(store, fixture.descriptor, {
+          ...page,
+          pageIndex: 1,
+        }),
+      ).rejects.toBeInstanceOf(TypeError)
+      expect(store.stages).toBe(0)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('throws CatalogProtocolError rather than CborError for catalog-layer ordering invariants', () => {
+    const outOfOrder = [
+      { kind: 'file', id: signedCatalogIdentity(1), idText: 'id-1', name: 'z.txt', expectedSize: 1n },
+      { kind: 'file', id: signedCatalogIdentity(2), idText: 'id-2', name: 'a.txt', expectedSize: 1n },
+    ] as const
+    let caught: unknown
+    try {
+      validateCatalogPageOrder(outOfOrder)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(CatalogProtocolError)
+    expect(caught).toBeInstanceOf(ProtocolViolationError)
+    expect(caught).not.toBeInstanceOf(CborError)
   })
 })
 

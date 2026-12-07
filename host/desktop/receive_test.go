@@ -33,6 +33,7 @@ type fakeReceiveSession struct {
 	closed         atomic.Bool
 	pages          map[catalog.DirectoryID]engine.ReceiveDirectoryPage
 	pageErr        error
+	pageErrByDir   map[catalog.DirectoryID]error
 	pageGate       map[catalog.DirectoryID]chan struct{}
 	pageStarted    chan catalog.DirectoryID
 	pageCalls      atomic.Int32
@@ -89,6 +90,9 @@ func (f *fakeReceiveSession) ListDirectoryPage(ctx context.Context, dir catalog.
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.pageErrByDir[dir]; err != nil {
+		return engine.ReceiveDirectoryPage{}, err
+	}
 	if f.pageErr != nil {
 		return engine.ReceiveDirectoryPage{}, f.pageErr
 	}
@@ -630,9 +634,9 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 
 	var shareInst catalog.ShareInstance
 	shareInst[0] = rootID[0] // matches fakeReceiveSession.markConnected(rootID)
-	var retainedOpID, stoppedOpID, externalOpID receivecontract.OperationID
+	var retainedOpID, cleanupOpID, externalOpID receivecontract.OperationID
 	retainedOpID[0] = 0xA1
-	stoppedOpID[0] = 0xA2
+	cleanupOpID[0] = 0xA2
 	externalOpID[0] = 0xA3
 
 	partialRules, err := transfer.NewPathSelectionRules([]string{"docs/guide.pdf"})
@@ -659,8 +663,9 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 				},
 			},
 			{
-				ID:    stoppedOpID,
-				State: recovery.OperationShareStopped,
+				ID:        cleanupOpID,
+				State:     recovery.OperationCleanupPending,
+				Attention: recovery.AttentionCleanup,
 				Retained: &recovery.RetainedMetadata{
 					DestinationName: "old-share",
 					PhysicalName:    "old-share",
@@ -748,31 +753,31 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 		byID[r.OperationID] = r
 	}
 	resumable := byID[retainedViewID(retainedOpID)]
-	if !resumable.Retained || !resumable.NeedsLink || resumable.CanResume || !resumable.CanDiscard || resumable.CanDismiss || resumable.RestartReusableBytes != 12_345 {
+	if !resumable.Retained || resumable.Continuation != ReceiveContinuationReopenNeeded || resumable.CanResume || !resumable.CanDiscard || resumable.CanDismiss || resumable.RestartReusableBytes != 12_345 {
 		t.Fatalf("unexpected resumable retained view before link open: %+v", resumable)
 	}
-	stopped := byID[retainedViewID(stoppedOpID)]
-	if !stopped.Retained || !stopped.ShareStopped || stopped.CanResume || !stopped.CanDiscard || stopped.CanDismiss {
-		t.Fatalf("unexpected share-stopped retained view: %+v", stopped)
+	cleanup := byID[retainedViewID(cleanupOpID)]
+	if !cleanup.Retained || cleanup.State != ReceiveTransferFailed || cleanup.Attention != "cleanup_pending" || cleanup.CanResume || !cleanup.CanDiscard || cleanup.CanDismiss {
+		t.Fatalf("unexpected cleanup-pending retained view: %+v", cleanup)
 	}
 	external := byID[retainedViewID(externalOpID)]
 	if !external.Retained || !external.ExternalRunning || external.CanDiscard || external.CanPause || external.CanResume {
 		t.Fatalf("unexpected external running retained view: %+v", external)
 	}
 
-	// 2. Discard the stopped retained operation directly from desktop.
-	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(stoppedOpID)}); res.Error != nil {
-		t.Fatalf("discard retained stopped op failed: %+v", res.Error)
+	// 2. Discard the cleanup-pending retained operation directly from desktop.
+	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(cleanupOpID)}); res.Error != nil {
+		t.Fatalf("discard retained cleanup op failed: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool { return len(s.Receives) == 2 })
 
-	// 3. Open the matching share link: retained op should flip from NeedsLink -> CanResume!
+	// 3. Open the matching share link: retained op should flip from ReopenNeeded -> CanResume!
 	if res := app.execute(Request{ID: "3", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
 		t.Fatalf("open matching share failed: %+v", res.Error)
 	}
 	matchedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == retainedViewID(retainedOpID) && r.CanResume && !r.NeedsLink {
+			if r.OperationID == retainedViewID(retainedOpID) && r.CanResume && r.Continuation == ReceiveContinuationReady {
 				return true
 			}
 		}

@@ -80,16 +80,17 @@ func productionSenderPreparationDependencies() senderPreparationDependencies {
 type PreparedSender struct {
 	mu sync.Mutex
 
-	capability       link.Link
-	selectedSummary  SelectedRootSummary
-	descriptor       catalog.ShareDescriptor
-	descriptorObject []byte
-	committedRoot    catalog.CommittedRoot
-	privateKey       ed25519.PrivateKey
-	shareIDRaw       []byte
-	pkHash           []byte
-	sessionAuthKey   []byte
-	random           *lockedReader
+	capability         link.Link
+	selectedSummary    SelectedRootSummary
+	descriptor         catalog.ShareDescriptor
+	descriptorObject   []byte
+	committedRoot      catalog.CommittedRoot
+	rootCatalogPreload sendersession.RootCatalogPreloadState
+	privateKey         ed25519.PrivateKey
+	shareIDRaw         []byte
+	pkHash             []byte
+	sessionAuthKey     []byte
+	random             *lockedReader
 
 	source         FileSource
 	catalogStore   *catalog.CatalogStore
@@ -121,9 +122,10 @@ func (authority *senderAuthority) destroy() {
 }
 
 type senderCatalog struct {
-	descriptor       catalog.ShareDescriptor
-	descriptorObject []byte
-	committedRoot    catalog.CommittedRoot
+	descriptor         catalog.ShareDescriptor
+	descriptorObject   []byte
+	committedRoot      catalog.CommittedRoot
+	rootCatalogPreload sendersession.RootCatalogPreloadState
 }
 
 func PrepareSender(ctx context.Context, config SenderConfig) (*PreparedSender, error) {
@@ -288,6 +290,10 @@ func prepareSenderCatalog(
 	if err != nil {
 		return senderCatalog{}, err
 	}
+	rootCatalogPreload, err := extractHandshakeRootPreload(ctx, sender.catalogStore, authority.syntheticRoot)
+	if err != nil {
+		return senderCatalog{}, err
+	}
 	descriptor, err := catalog.NewShareDescriptor(catalog.DescriptorSpec{
 		WireVersion: catalog.WireVersionV2, Suite: catalog.SuiteV2,
 		ShareInstance: authority.shareInstance, SyntheticRoot: authority.syntheticRoot, RootCommit: committedRoot,
@@ -312,7 +318,49 @@ func prepareSenderCatalog(
 	if err != nil {
 		return senderCatalog{}, err
 	}
-	return senderCatalog{descriptor: descriptor, descriptorObject: descriptorObject, committedRoot: committedRoot}, nil
+	return senderCatalog{
+		descriptor:         descriptor,
+		descriptorObject:   descriptorObject,
+		committedRoot:      committedRoot,
+		rootCatalogPreload: rootCatalogPreload,
+	}, nil
+}
+
+// extractHandshakeRootPreload captures the already-committed synthetic root
+// page 0 when it is a single terminal page within the handshake preload cap.
+// Wider roots stay omitted so ServerHello stays compact and receivers fall back
+// to ordinary LIST_CHILDREN paging; the sender-side omission reason is retained
+// for local diagnostics without ever appearing on the wire.
+func extractHandshakeRootPreload(
+	ctx context.Context,
+	store *catalog.CatalogStore,
+	syntheticRoot catalog.DirectoryID,
+) (sendersession.RootCatalogPreloadState, error) {
+	committedDir, found, err := store.Directory(ctx, syntheticRoot)
+	if err != nil {
+		return sendersession.RootCatalogPreloadState{}, err
+	}
+	if !found {
+		return sendersession.RootCatalogPreloadOmitted(sendersession.RootCatalogPreloadUnavailable)
+	}
+	if committedDir.PageCount() != 1 {
+		return sendersession.RootCatalogPreloadOmitted(sendersession.RootCatalogPreloadMultiPage)
+	}
+	payload, found, err := store.PagePayload(ctx, syntheticRoot, committedDir.Generation(), 0)
+	if err != nil {
+		return sendersession.RootCatalogPreloadState{}, err
+	}
+	if !found {
+		return sendersession.RootCatalogPreloadOmitted(sendersession.RootCatalogPreloadUnavailable)
+	}
+	raw := payload.Bytes()
+	if len(raw) == 0 {
+		return sendersession.RootCatalogPreloadOmitted(sendersession.RootCatalogPreloadUnavailable)
+	}
+	if len(raw) > protocolsession.MaxHandshakeRootPreloadBytes {
+		return sendersession.RootCatalogPreloadOmitted(sendersession.RootCatalogPreloadExceedsLimit)
+	}
+	return sendersession.RootCatalogPreloadReady(raw)
 }
 
 func sealPreparedDescriptor(
@@ -386,6 +434,7 @@ func commitSenderPreparation(sender *PreparedSender, authority senderAuthority, 
 	sender.descriptor = catalogState.descriptor
 	sender.descriptorObject = catalogState.descriptorObject
 	sender.committedRoot = catalogState.committedRoot
+	sender.rootCatalogPreload = catalogState.rootCatalogPreload
 	sender.privateKey = append(ed25519.PrivateKey(nil), authority.privateKey...)
 	sender.shareIDRaw = append([]byte(nil), authority.shareIDRaw...)
 	sender.pkHash = append([]byte(nil), authority.capability.PKHash...)
@@ -479,7 +528,8 @@ func (sender *PreparedSender) NewRuntimeFactory(config RuntimeFactoryConfig) (*s
 	})
 	factory, err := sendersession.NewFactory(sendersession.FactoryConfig{
 		ShareInstance: sender.descriptor.ShareInstance(), SessionAuthKey: sender.sessionAuthKey,
-		SenderPrivateKey: sender.privateKey, Catalog: sender.catalogAccess, Content: contentFactory,
+		SenderPrivateKey: sender.privateKey, RootCatalogPreload: sender.rootCatalogPreload,
+		Catalog: sender.catalogAccess, Content: contentFactory,
 		Peers:                   config.PeerHandlers,
 		TerminalSendObserver:    config.TerminalSendObserver,
 		SessionTerminalObserver: config.SessionTerminalObserver,

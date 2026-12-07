@@ -155,6 +155,9 @@ func NewReceiver(ctx context.Context, config ReceiverConfig) (*Receiver, error) 
 	if err := validateReceiverCandidates(config); err != nil {
 		return nil, err
 	}
+	if !config.Receiver.RootPreloadPolicy.Valid() {
+		return nil, session.ErrRuntimeConfig
+	}
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(config.Receiver.Capability.ShareID)
 	if err != nil {
 		return nil, err

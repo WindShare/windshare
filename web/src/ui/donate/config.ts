@@ -3,6 +3,7 @@
 // networks do not misclassify their own frontend origins as allowed by
 // donate.windshare.cc CORS policy.
 export const DONATE_API_ORIGIN = 'https://donate.windshare.cc'
+export const AFDIAN_ORDER_URL = 'https://afdian.com/order/create?user_id=735de47ce57c11f1b2c95254001e7c00'
 export const ALIPAY_QR_URL = 'https://qr.alipay.com/2m614178yyitwgkawcrycfc'
 export const KOFI_PAGE_URL = 'https://ko-fi.com/windshare'
 export const OFFICIAL_DONATE_PAGE_URL = 'https://windshare.cc/donate'

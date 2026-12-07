@@ -93,6 +93,9 @@ func (a *Application) logReceiveSessionState(view *ReceiveSessionView) {
 	if view.ContentPath != "" {
 		fields["content_path"] = view.ContentPath
 	}
+	if view.SingleFileSourceChanged {
+		fields["single_file_source_changed"] = true
+	}
 	if view.Error != nil {
 		fields["error_code"] = view.Error.Code
 		if view.Error.EngineCode != "" {
@@ -100,7 +103,11 @@ func (a *Application) logReceiveSessionState(view *ReceiveSessionView) {
 		}
 	}
 	if view.PageError != nil {
-		fields["page_error_code"] = view.PageError.Code
+		fields["page_error_code"] = view.PageError.Failure.Code
+		if view.PageError.Failure.EngineCode != "" {
+			fields["page_error_engine_code"] = view.PageError.Failure.EngineCode
+		}
+		fields["page_error_retryable"] = view.PageError.Retryable
 	}
 	a.deps.log("host.receive_session_state", fields)
 }
@@ -111,9 +118,13 @@ func (a *Application) logReceiveState(view ReceiveView) {
 		"receive_operation_id": view.ReceiveOperationID,
 		"session_id":           view.SessionID,
 		"state":                view.State,
+		"continuation":         view.Continuation,
 		"content_path":         view.ContentPath,
 		"discovered_files":     view.DiscoveredFiles,
 		"published_files":      view.PublishedFiles,
+	}
+	if view.Attention != "" {
+		fields["attention"] = view.Attention
 	}
 	if view.Error != nil {
 		fields["error_code"] = view.Error.Code
