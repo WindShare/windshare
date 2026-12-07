@@ -602,6 +602,10 @@ func (lane *RuntimeLane) selected() selectedLane {
 	}
 }
 
+// markSelectedClosing eagerly removes a dying lane from future selection while
+// its writer/pump exits. Callers must only invoke this after a lane-loss fault
+// (ErrWriterStopped or *lanewriter.DeliveryError), never on live-lane queue
+// backpressure, because closing is irreversible and does not stop lanes.run.
 func (lanes *runtimeLanes) markSelectedClosing(selected selectedLane) {
 	lanes.mu.Lock()
 	lane := lanes.active[selected.identity.ID]
