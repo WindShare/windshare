@@ -493,3 +493,87 @@ func TestTransferJobMissingPathDescendantLeavesAncestorVirtual(t *testing.T) {
 		t.Fatalf("result=%+v directories=%v finalized=%v", result, output.directories, output.finalized)
 	}
 }
+
+func TestJobResultOnlyMissingSelectionTargets(t *testing.T) {
+	partial, err := NewDirectTreeSettlement(DirectTreeSettlementPartial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, err := NewDirectTreeSettlement(DirectTreeSettlementFailed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drift, err := fault.NewSource(fault.ScopeFileLocal, fault.SourceRevisionChanged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := func() JobResult {
+		return JobResult{
+			Outcome:                    DirectTreeOutcomePartial,
+			Settlement:                 partial,
+			SelectionResolutionFailure: ErrSelectionTargetMissing,
+			MissingSelectionPaths:      []string{"src/nope"},
+			SucceededFiles:             2,
+			Progress: ReceiveProgressSnapshot{
+				Discovery:                DiscoveryComplete,
+				CountersExact:            true,
+				DiscoveredFiles:          2,
+				DiscoveredBytes:          10,
+				PublishedFiles:           2,
+				PublishedBytes:           10,
+				PreviouslyPublishedBytes: 4,
+				VerifiedBytes:            6,
+				NewlyVerifiedBytes:       6,
+				FileOutcomes: FileOutcomeSummary{
+					PreviouslyPublishedFiles: 1,
+					ResumedFiles:             1,
+				},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*JobResult)
+		want   bool
+	}{
+		{"all matched files published including prior delivery and resume", func(*JobResult) {}, true},
+		{"zero matched files with missing target", func(r *JobResult) {
+			r.SucceededFiles = 0
+			r.Progress = ReceiveProgressSnapshot{Discovery: DiscoveryComplete, CountersExact: true}
+		}, true},
+		{"source omissions alongside missing target", func(r *JobResult) {
+			r.Progress.SourceOmittedEntries = 1
+		}, true},
+		{"reusable partial ranges remain", func(r *JobResult) {
+			r.Progress.RestartReusableBytes = 1
+		}, false},
+		{"file outcome published count disagrees with published files", func(r *JobResult) {
+			r.Progress.FileOutcomes.ResumedFiles = 0
+		}, false},
+		{"unpublished matched file", func(r *JobResult) {
+			r.Progress.DiscoveredFiles = 3
+			r.Progress.DiscoveredBytes = 12
+			r.Progress.FileOutcomes.PausedFiles = 1
+		}, false},
+		{"source drift present", func(r *JobResult) {
+			r.SourceDriftFault = drift
+		}, false},
+		{"incomplete discovery", func(r *JobResult) {
+			r.Progress.Discovery = DiscoveryFailed
+		}, false},
+		{"failed settlement", func(r *JobResult) {
+			r.Settlement = failed
+		}, false},
+		{"non-missing selection error", func(r *JobResult) {
+			r.SelectionResolutionFailure = errors.New("other selection failure")
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := base()
+			tc.mutate(&result)
+			if got := result.OnlyMissingSelectionTargets(); got != tc.want {
+				t.Fatalf("OnlyMissingSelectionTargets() = %t, want %t (result=%+v)", got, tc.want, result)
+			}
+		})
+	}
+}

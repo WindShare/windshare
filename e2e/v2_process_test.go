@@ -452,8 +452,9 @@ func TestLongV2ProcessProgressiveCatalogConcurrentReceiversAndSelection(t *testi
 		}
 	}
 
-	// A mixed --only selection must still deliver its matched file, report only
-	// the missing path, and exit with usage status 2.
+	// A mixed --only selection must deliver its matched file, retire its empty
+	// scratch control directory once all matched work is published, report only
+	// the missing path without saved-partials or discard noise, and exit 2.
 	mixedOutput := testoutputroot.New(t).RootPath
 	mixed := startV2Process(
 		t, scenario, v2GetCommandComponent, binaries.wind,
@@ -471,8 +472,13 @@ func TestLongV2ProcessProgressiveCatalogConcurrentReceiversAndSelection(t *testi
 		v2DefaultResultFolder + "/tree/nested":       true,
 		v2DefaultResultFolder + "/tree/nested/a.txt": false,
 	})
+	if _, err := os.Lstat(filepath.Join(mixedOutput, v2OutputControlDirectory)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("finished mixed --only left control directory behind: %v", err)
+	}
 	if mixedStderr := mixed.stderr.String(); !strings.Contains(mixedStderr, `--only "tree/nested/missing.txt"`) ||
-		strings.Contains(mixedStderr, `--only "tree/nested/a.txt"`) {
+		strings.Contains(mixedStderr, `--only "tree/nested/a.txt"`) ||
+		strings.Contains(mixedStderr, "Saved partials") ||
+		strings.Contains(mixedStderr, "Unfinished owned output was discarded") {
 		t.Fatalf("mixed receiver stderr=%q", mixedStderr)
 	}
 	scenario.requireSuccess(t)

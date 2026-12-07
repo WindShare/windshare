@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
@@ -255,6 +256,38 @@ func (r *jobRun) selectionFullyPublished() bool {
 		progress.DiscoveredFiles == progress.PublishedFiles &&
 		progress.DiscoveredBytes == progress.PublishedBytes &&
 		progress.PublishedFiles == progress.FileOutcomes.PublishedFiles()
+}
+
+// PublishedEveryDiscoveredFile proves that discovery completed with exact
+// accounting, no transfer, settlement, source-drift, or item failure occurred,
+// and every discovered file and byte is durably published.
+func (r JobResult) PublishedEveryDiscoveredFile() bool {
+	p := r.Progress
+	f := p.FileOutcomes
+	return r.TerminationCause == nil && !r.TerminationFault.Valid() && r.TerminationInterruption == 0 &&
+		r.SettlementFailure == nil && !r.SettlementFault.Valid() && r.SettlementInterruption == 0 &&
+		r.SourceDriftFailure == nil && !r.SourceDriftFault.Valid() &&
+		len(r.Directories) == 0 && len(r.Files) == 0 &&
+		r.OmittedDirectoryFailures == 0 && r.OmittedFileFailures == 0 &&
+		f.PausedFiles == 0 && f.CollisionFiles == 0 && f.FailedFiles == 0 && f.ItemBlockedFiles == 0 &&
+		p.Discovery == DiscoveryComplete && p.CountersExact &&
+		p.PublishedFiles == f.PublishedFiles() &&
+		p.PublishedFiles == r.SucceededFiles && p.PublishedFiles == p.DiscoveredFiles &&
+		p.PublishedBytes == p.DiscoveredBytes &&
+		p.PreviouslyPublishedBytes <= p.DiscoveredBytes &&
+		p.VerifiedBytes == p.DiscoveredBytes-p.PreviouslyPublishedBytes
+}
+
+// OnlyMissingSelectionTargets proves that the tree finalized as partial solely
+// because an explicit selection target was absent: every matched file is
+// published and no reusable partial ranges remain, so retrying the same link
+// and selection can never complete the missing target.
+func (r JobResult) OnlyMissingSelectionTargets() bool {
+	return r.Outcome == DirectTreeOutcomePartial &&
+		r.Settlement.Kind() == DirectTreeSettlementPartial &&
+		errors.Is(r.SelectionResolutionFailure, ErrSelectionTargetMissing) &&
+		r.Progress.RestartReusableBytes == 0 &&
+		r.PublishedEveryDiscoveredFile()
 }
 
 // OnlySourceChangedItems proves that the tree finalized as partial with exact

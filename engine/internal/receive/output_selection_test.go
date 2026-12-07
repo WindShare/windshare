@@ -197,12 +197,14 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		t.Fatalf("completed=%+v prompts=%d", completed, prompts)
 	}
 
-	// A cleanup error takes precedence and must not report missing selection paths
-	// on preparation settlement, transfer settlement, or deferred authority close.
+	// A cleanup error takes precedence for outcome, failure class, and
+	// inspection while preserving proved missing selection paths orthogonally.
+	wantMissing := []string{"missing-root", "tree/nested/missing.txt"}
 	cleanupSettled := settlePreparationFailure(step, failure, nil, errors.New("cleanup failed"))
-	if cleanupSettled.FailureClass != task.FailureLocal ||
+	if cleanupSettled.Outcome != task.OutcomeFailed ||
+		cleanupSettled.FailureClass != task.FailureLocal ||
 		cleanupSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
-		cleanupSettled.Value.MissingSelectionPaths != nil {
+		!slices.Equal(cleanupSettled.Value.MissingSelectionPaths, wantMissing) {
 		t.Fatalf("cleanupSettled=%+v", cleanupSettled)
 	}
 	closeErr := errors.New("authority close failed")
@@ -216,9 +218,10 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		return settlePreparationFailure(step, failure, nil, nil)
 	})
 	if !errors.Is(authorityCloseSettled.CleanupError, closeErr) ||
+		authorityCloseSettled.Outcome != task.OutcomeFailed ||
 		authorityCloseSettled.FailureClass != task.FailureLocal ||
 		authorityCloseSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
-		authorityCloseSettled.Value.MissingSelectionPaths != nil {
+		!slices.Equal(authorityCloseSettled.Value.MissingSelectionPaths, wantMissing) {
 		t.Fatalf("authorityCloseSettled=%+v", authorityCloseSettled)
 	}
 	transferCleanupSettled, err := Settle(SettlementInput{
@@ -230,8 +233,9 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		},
 		CleanupError: errors.New("cleanup failed"),
 	})
-	if err != nil || transferCleanupSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
-		transferCleanupSettled.Value.MissingSelectionPaths != nil {
+	if err != nil || transferCleanupSettled.Outcome != task.OutcomeFailed ||
+		transferCleanupSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
+		!slices.Equal(transferCleanupSettled.Value.MissingSelectionPaths, []string{"missing-root"}) {
 		t.Fatalf("transferCleanupSettled=%+v err=%v", transferCleanupSettled, err)
 	}
 

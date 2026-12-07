@@ -1,0 +1,167 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/engine"
+)
+
+func TestMissingSelectionAutoRetireReporting(t *testing.T) {
+	partial, err := transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementPartial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishedJob := transfer.JobResult{
+		Outcome:                    transfer.DirectTreeOutcomePartial,
+		Settlement:                 partial,
+		SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
+		MissingSelectionPaths:      []string{"src/nope"},
+		SucceededFiles:             1,
+		Progress: transfer.ReceiveProgressSnapshot{
+			Discovery:          transfer.DiscoveryComplete,
+			CountersExact:      true,
+			DiscoveredFiles:    1,
+			DiscoveredBytes:    128,
+			PublishedFiles:     1,
+			PublishedBytes:     128,
+			VerifiedBytes:      128,
+			NewlyVerifiedBytes: 128,
+			FileOutcomes:       transfer.FileOutcomeSummary{DownloadedFiles: 1},
+		},
+	}
+	selection := receiveSelection{
+		paths: []string{"src/a", "src/nope"},
+		typed: []string{"src/a", "src/nope"},
+	}
+
+	t.Run("retired finished selection reports missing paths without discard or saved-partials noise", func(t *testing.T) {
+		operation, jobID := newGetReportingIDs(t)
+		outDir := t.TempDir()
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+			Result:      finishedJob,
+			Destination: outDir,
+			Operation:   operation,
+			Job:         jobID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		settled.Value.Recovery.Retention = engine.ReceiveRetentionDiscarded
+		code := app.reportEngineReceive(settled, receiveReportContext{
+			selection:       selection,
+			outputDirectory: outDir,
+		}, runtime, nil)
+		runtime.Close()
+		if code != ExitUsage {
+			t.Fatalf("exit=%d want=%d stderr=%q", code, ExitUsage, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			"Not found in this share:",
+			`--only "src/nope"`,
+			"Correct --only and run wind get with the intended selection.",
+			"Download finished partially",
+		}, []string{
+			"Saved partials",
+			"Unfinished owned output was discarded",
+			"wind resume",
+		})
+	})
+
+	t.Run("failed auto-retire keeps missing paths alongside cleanup-pending instructions", func(t *testing.T) {
+		operation, jobID := newGetReportingIDs(t)
+		outDir := t.TempDir()
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanupErr := errors.New("remove scratch failed")
+		completion := engine.TaskCompletion[engine.ReceiveResult]{
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureLocal,
+			Err:          cleanupErr,
+			CleanupError: cleanupErr,
+			Value: engine.ReceiveResult{
+				Operation:             operation,
+				Job:                   jobID,
+				Destination:           outDir,
+				Transfer:              finishedJob,
+				MissingSelectionPaths: []string{"src/nope"},
+				Recovery: engine.ReceiveRecoveryOutcome{
+					Retention: engine.ReceiveRetentionCleanupPending,
+					Reason:    engine.ReceiveRecoveryNeedsInspection,
+				},
+			},
+		}
+		code := app.reportEngineReceive(completion, receiveReportContext{
+			selection:       selection,
+			outputDirectory: outDir,
+		}, runtime, nil)
+		runtime.Close()
+		if code != ExitFailure {
+			t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			"Not found in this share:",
+			`--only "src/nope"`,
+			"Unfinished output cleanup did not finish. Inspect the reported failure before removing saved progress.",
+			fmt.Sprintf("%x", operation.Bytes()),
+			"wind resume list",
+			"wind resume discard",
+		}, []string{
+			"Saved partials",
+			"before retrying",
+			"wind resume retry",
+		})
+	})
+
+	t.Run("unfinished selection stopped by sender keeps discard notice and missing paths", func(t *testing.T) {
+		operation, jobID := newGetReportingIDs(t)
+		outDir := t.TempDir()
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		unfinished := finishedJob
+		unfinished.Progress.DiscoveredFiles = 2
+		unfinished.Progress.DiscoveredBytes = 256
+		unfinished.Progress.FileOutcomes.PausedFiles = 1
+		settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+			Result:       unfinished,
+			RuntimeError: testPeerStoppedError(t),
+			Destination:  outDir,
+			Operation:    operation,
+			Job:          jobID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		settled.Value.Recovery.Retention = engine.ReceiveRetentionDiscarded
+		code := app.reportEngineReceive(settled, receiveReportContext{
+			selection:       selection,
+			outputDirectory: outDir,
+		}, runtime, nil)
+		runtime.Close()
+		if code != ExitUsage {
+			t.Fatalf("exit=%d want=%d stderr=%q", code, ExitUsage, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			"Unfinished owned output was discarded; completed files were kept.",
+			"Not found in this share:",
+			`--only "src/nope"`,
+			"Download stopped",
+		}, []string{
+			"Saved partials",
+			"wind resume",
+		})
+	})
+}

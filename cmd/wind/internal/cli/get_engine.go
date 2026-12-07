@@ -160,14 +160,15 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 			}
 		}
 	case engine.ReceiveRetentionDiscarded:
-		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
-		if recovery.SourceExhausted() {
-			a.writeCompleteLine(changedSourceGuidance)
+		// A finished selection retired only empty bookkeeping (no unfinished matched
+		// items existed), so avoid claiming unfinished output was discarded and let
+		// the missing-path guidance below run.
+		if recovery.Reason != engine.ReceiveRecoverySelectionMissing || recovery.NeedsNewLink() {
+			a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
 		}
-		return
 	}
 	if recovery.ShareStopped() {
-		a.reportStoppedReceiveRecovery(result, outputDir)
+		a.reportStoppedReceiveRecovery(result, report, outputDir)
 		return
 	}
 	if recovery.SourceExhausted() {
@@ -179,6 +180,7 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		return
 	}
 	if recovery.CleanupPending() {
+		a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
 		a.writeCompleteLine("Unfinished output cleanup did not finish. Inspect the reported failure before removing saved progress.")
 		a.reportRetainedOperationCleanup(result, outputDir)
 		return
@@ -190,6 +192,7 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	case engine.ReceiveRecoveryInvalidRequest:
 		a.writeCompleteLine("Correct the request before starting another download.")
 	case engine.ReceiveRecoveryNeedsInspection:
+		a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
 		a.writeCompleteLine("Inspect the reported failure before retrying.")
 		if !result.BlockingOperation.IsZero() && result.Recovery.Retention == engine.ReceiveRetentionNone {
 			a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.BlockingOperation.Bytes(), outputDir)
@@ -204,7 +207,8 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	}
 }
 
-func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {
+func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult, report receiveReportContext, outputDir shellArgument) {
+	a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
 	if result.Recovery.CleanupPending() || result.Recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
 		a.writeCompleteLine("The share has stopped. Inspect the reported failure before removing saved progress.")
 	}

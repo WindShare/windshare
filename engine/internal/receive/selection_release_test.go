@@ -1,0 +1,290 @@
+package receive
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/engine/internal/task"
+)
+
+// publishedMissingSelectionResult is a settled partial tree whose only gap is a
+// proven missing selection target: every matched file is already published.
+func publishedMissingSelectionResult(t *testing.T) transfer.JobResult {
+	t.Helper()
+	settlement, err := transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementPartial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return transfer.JobResult{
+		Outcome:                    transfer.DirectTreeOutcomePartial,
+		Settlement:                 settlement,
+		SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
+		MissingSelectionPaths:      []string{"src/nope"},
+		SucceededFiles:             1,
+		Progress: transfer.ReceiveProgressSnapshot{
+			Discovery:          transfer.DiscoveryComplete,
+			CountersExact:      true,
+			DiscoveredFiles:    1,
+			DiscoveredBytes:    2,
+			PublishedFiles:     1,
+			PublishedBytes:     2,
+			VerifiedBytes:      2,
+			NewlyVerifiedBytes: 2,
+			FileOutcomes:       transfer.FileOutcomeSummary{DownloadedFiles: 1},
+		},
+	}
+}
+
+func runSettledSelectionAttempt(
+	t *testing.T,
+	input SettlementInput,
+	configureAuthority func(*retainedAttemptAuthority),
+	interactive bool,
+) (task.Completion[Result], *retainedAttemptAuthority, []diagnostics.Record) {
+	t.Helper()
+	prepared, authority := recoveryTestPreparation(t)
+	if configureAuthority != nil {
+		configureAuthority(authority)
+	}
+	stream, err := diagnostics.NewStream(16, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := Request{
+		Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+		Connectivity: ConnectivityRelayOnly,
+		Diagnostics:  stream.Sink(),
+	}
+	prompts := 0
+	if interactive {
+		request.OnPause = func(context.Context, Pause) (RecoveryAction, error) {
+			prompts++
+			return RecoveryExit, nil
+		}
+	}
+	attempts := 0
+	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		attempts++
+		*retained = prepared
+		settled, settleErr := Settle(input)
+		if settleErr != nil {
+			t.Fatal(settleErr)
+		}
+		return settled
+	})
+	stream.Close()
+	var records []diagnostics.Record
+	for rec := range stream.Records() {
+		records = append(records, rec)
+	}
+	if attempts != 1 || prompts != 0 || authority.closes != 1 {
+		t.Fatalf("attempts=%d prompts=%d closes=%d", attempts, prompts, authority.closes)
+	}
+	return completed, authority, records
+}
+
+func findDiagnosticRecord(records []diagnostics.Record, name string) (diagnostics.Record, bool) {
+	for _, rec := range records {
+		if rec.Name() == name {
+			return rec, true
+		}
+	}
+	return diagnostics.Record{}, false
+}
+
+func TestFullyPublishedMissingSelectionRetiresItsOperation(t *testing.T) {
+	for _, interactive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interactive=%t", interactive), func(t *testing.T) {
+			completed, authority, records := runSettledSelectionAttempt(
+				t,
+				SettlementInput{Result: publishedMissingSelectionResult(t)},
+				nil,
+				interactive,
+			)
+			if authority.discards != 1 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
+				completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionDiscarded, Reason: RecoverySelectionMissing}) ||
+				!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) {
+				t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+			}
+			retired, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
+			if !ok || retired.Payload().Get("retention").Text() != "discarded" ||
+				retired.Payload().Get("cleanup_pending").Bool() || retired.Payload().Get("failed").Bool() {
+				t.Fatalf("retired diagnostic = (%+v, %t)", retired, ok)
+			}
+		})
+	}
+}
+
+func TestFullyPublishedMissingSelectionWithTeardownShareStopPreservesMissingPaths(t *testing.T) {
+	completed, authority, _ := runSettledSelectionAttempt(
+		t,
+		SettlementInput{
+			Result:          publishedMissingSelectionResult(t),
+			ConnectionError: relayset.ErrReceiverShareStopped,
+		},
+		nil,
+		false,
+	)
+	if authority.discards != 1 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
+		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionDiscarded, Reason: RecoverySelectionMissing}) ||
+		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) {
+		t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+	}
+}
+
+func TestInterruptedMissingSelectionRetiresAfterRetryCompletesMatchedWork(t *testing.T) {
+	prepared, authority := recoveryTestPreparation(t)
+	transport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial, err := transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementPartial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts, prompts := 0, 0
+	request := Request{
+		Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+		Connectivity: ConnectivityRelayOnly,
+		OnPause: func(_ context.Context, pause Pause) (RecoveryAction, error) {
+			prompts++
+			if prompts > 1 || !pause.Allows(RecoveryRetry) || pause.Recovery.Retention != RetentionCheckpoints {
+				t.Fatalf("unexpected pause %d: %+v", prompts, pause)
+			}
+			return RecoveryRetry, nil
+		},
+	}
+	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		attempts++
+		if attempts == 1 {
+			*retained = prepared
+			settled, settleErr := Settle(SettlementInput{
+				Result: transfer.JobResult{
+					Outcome:                    transfer.DirectTreeOutcomePaused,
+					TerminationFault:           transport,
+					SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
+					MissingSelectionPaths:      []string{"src/nope"},
+					SucceededFiles:             1,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:            transfer.DiscoveryComplete,
+						CountersExact:        true,
+						DiscoveredFiles:      2,
+						DiscoveredBytes:      10,
+						PublishedFiles:       1,
+						PublishedBytes:       4,
+						VerifiedBytes:        7,
+						NewlyVerifiedBytes:   7,
+						RestartReusableBytes: 3,
+						FileOutcomes:         transfer.FileOutcomeSummary{DownloadedFiles: 1, PausedFiles: 1},
+					},
+				},
+			})
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			return settled
+		}
+		settled, settleErr := Settle(SettlementInput{
+			Result: transfer.JobResult{
+				Outcome:                    transfer.DirectTreeOutcomePartial,
+				Settlement:                 partial,
+				SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
+				MissingSelectionPaths:      []string{"src/nope"},
+				SucceededFiles:             2,
+				Progress: transfer.ReceiveProgressSnapshot{
+					Discovery:                transfer.DiscoveryComplete,
+					CountersExact:            true,
+					DiscoveredFiles:          2,
+					DiscoveredBytes:          10,
+					PublishedFiles:           2,
+					PublishedBytes:           10,
+					PreviouslyPublishedBytes: 4,
+					VerifiedBytes:            6,
+					NewlyVerifiedBytes:       3,
+					FileOutcomes:             transfer.FileOutcomeSummary{PreviouslyPublishedFiles: 1, ResumedFiles: 1},
+				},
+			},
+		})
+		if settleErr != nil {
+			t.Fatal(settleErr)
+		}
+		return settled
+	})
+	if attempts != 2 || prompts != 1 || authority.discards != 1 || authority.closes != 1 ||
+		completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
+		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionDiscarded, Reason: RecoverySelectionMissing}) ||
+		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) {
+		t.Fatalf("attempts=%d prompts=%d discards=%d closes=%d completion=%+v",
+			attempts, prompts, authority.discards, authority.closes, completed)
+	}
+}
+
+func TestMissingSelectionKeepsOperationWhileOtherWorkRemains(t *testing.T) {
+	drift, err := transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name               string
+		mutate             func(*transfer.JobResult)
+		configureAuthority func(*retainedAttemptAuthority)
+	}{
+		{"reusable partial ranges", func(r *transfer.JobResult) { r.Progress.RestartReusableBytes = 1 }, nil},
+		{"unpublished matched file", func(r *transfer.JobResult) {
+			r.Progress.DiscoveredFiles, r.Progress.DiscoveredBytes = 2, 4
+			r.Progress.FileOutcomes.PausedFiles = 1
+		}, nil},
+		{"file outcomes published mismatch", func(r *transfer.JobResult) {
+			r.Progress.FileOutcomes.DownloadedFiles = 0
+		}, nil},
+		{"source drift", func(r *transfer.JobResult) { r.SourceDriftFault = drift }, nil},
+		{"incomplete discovery", func(r *transfer.JobResult) { r.Progress.Discovery = transfer.DiscoveryFailed }, nil},
+		{"failed settlement", func(r *transfer.JobResult) {
+			r.Settlement, _ = transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementFailed)
+		}, nil},
+		{"busy non-idle operation", nil, func(a *retainedAttemptAuthority) { a.busy = true }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result := publishedMissingSelectionResult(t)
+			if test.mutate != nil {
+				test.mutate(&result)
+			}
+			completed, authority, _ := runSettledSelectionAttempt(
+				t, SettlementInput{Result: result}, test.configureAuthority, false,
+			)
+			if authority.discards != 0 || completed.Value.Recovery.Retention != RetentionCheckpoints {
+				t.Fatalf("discards=%d recovery=%+v", authority.discards, completed.Value.Recovery)
+			}
+		})
+	}
+}
+
+func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingPaths(t *testing.T) {
+	discardErr := errors.New("scratch removal failed")
+	completed, authority, records := runSettledSelectionAttempt(
+		t,
+		SettlementInput{Result: publishedMissingSelectionResult(t)},
+		func(a *retainedAttemptAuthority) { a.discardErr = discardErr },
+		false,
+	)
+	rec := completed.Value.Recovery
+	if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+		rec.Retention != RetentionCleanupPending || !rec.CleanupPending() || rec.Reason != RecoveryNeedsInspection ||
+		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
+		!errors.Is(completed.CleanupError, discardErr) {
+		t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+	}
+	retired, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
+	if !ok || retired.Payload().Get("retention").Text() != "cleanup_pending" ||
+		!retired.Payload().Get("cleanup_pending").Bool() || !retired.Payload().Get("failed").Bool() {
+		t.Fatalf("retired diagnostic = (%+v, %t)", retired, ok)
+	}
+}

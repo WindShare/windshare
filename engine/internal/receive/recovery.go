@@ -300,12 +300,15 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 		}
 		return nil
 	}
-	if result.Recovery.NeedsNewLink() && result.Recovery.Reason != RecoveryNeedsInspection {
-		// Terminal uncontinuable outcomes (confirmed share stop or pure
-		// source-changed exhaustion) hold zero reusable progress. Retire their
+	uncontinuable := result.Recovery.NeedsNewLink() ||
+		(result.Recovery.Reason == RecoverySelectionMissing && onlyMissingSelectionRemains(result.Transfer))
+	if uncontinuable && result.Recovery.Reason != RecoveryNeedsInspection {
+		// Terminal uncontinuable outcomes (confirmed share stop, pure
+		// source-changed exhaustion, or a finished selection whose only gap is
+		// a proven missing target) hold zero retryable progress. Retire their
 		// private scratch container immediately so top-level destination names
-		// and staged .part bytes are freed for the replacement link while
-		// preserving any already-published files.
+		// and staged scratch state are freed while preserving any
+		// already-published files.
 		ctx, cancel := taskControl.CleanupContext()
 		defer cancel()
 		err := control.Discard(ctx)
@@ -336,7 +339,6 @@ func requireOutputInspection(completed *task.Completion[Result], err error) {
 	completed.CleanupError = errors.Join(completed.CleanupError, err)
 	completed.Outcome, completed.FailureClass = task.OutcomeFailed, task.FailureLocal
 	completed.Value.Recovery.Reason = RecoveryNeedsInspection
-	completed.Value.MissingSelectionPaths = nil
 }
 
 func pauseActions(recovery RecoveryOutcome, idle bool) []RecoveryAction {
