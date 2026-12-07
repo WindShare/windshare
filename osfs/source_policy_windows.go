@@ -429,6 +429,10 @@ func openRootObjectNoRecall(root *os.Root, name string) (*os.File, error) {
 	return root.OpenFile(name, os.O_RDONLY|windows.FILE_FLAG_OPEN_NO_RECALL, 0)
 }
 
+// probeDirectoryTraversal is a no-op on Windows: opening a directory already
+// requires list access, and traverse checking is bypassed by default.
+func probeDirectoryTraversal(*os.File) error { return nil }
+
 func inspectSelectedRootKind(absolute string) (sourceObjectIdentity, sourceEntryKind, sourceEntryAudit, error) {
 	path16, err := windows.UTF16PtrFromString(windowsExtendedPath(absolute))
 	if err != nil {

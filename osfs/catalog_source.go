@@ -64,6 +64,8 @@ type SelectedCatalogSource struct {
 	closed               bool
 	inspectChildHandleFn func(string, *os.File) (openedSourceHandle, error)
 	catalogBaselineFn    func(*os.File) (catalog.SourceIdentity, catalog.VersionCandidate, error)
+	// probeChildTraversalFn replaces the native traversal probe in tests.
+	probeChildTraversalFn func(*os.File) error
 }
 
 func NewSelectedCatalogSource(config SelectedCatalogSourceConfig) (*SelectedCatalogSource, error) {
@@ -595,6 +597,9 @@ func (source *SelectedCatalogSource) scanChild(
 	if !sameObject || opened.kind != kind {
 		_ = handle.Close()
 		return catalog.ScannedChild{}, catalog.SourceOmission{}, sourceEntryAudit{}, catalog.NewPermanentScanError(catalog.ErrDirectoryStale)
+	}
+	if omission, denied := source.untraversableChildOmission(name, opened.kind, handle); denied {
+		return catalog.ScannedChild{}, omission, sourceEntryAudit{}, nil
 	}
 	identity, candidate, baselineErr := source.catalogBaseline(handle)
 	closeErr := handle.Close()

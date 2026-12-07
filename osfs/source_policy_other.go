@@ -13,6 +13,7 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/osfs/internal/linkresolve"
 	"github.com/windshare/windshare/osfs/internal/pathfailure"
+	"golang.org/x/sys/unix"
 )
 
 type sourceObjectIdentity struct {
@@ -58,6 +59,33 @@ func classifyPOSIXFileInfo(info fs.FileInfo) sourceEntryKind {
 
 func openRootObjectNoRecall(root *os.Root, name string) (*os.File, error) {
 	return root.Open(name)
+}
+
+// probeDirectoryTraversal looks up "." through an opened directory. POSIX
+// read permission without search permission lists names but cannot open or
+// stat any entry, which is exactly what a later scan of the directory needs.
+// fstatat needs no extra descriptor, so the probe cannot add EMFILE pressure.
+func probeDirectoryTraversal(handle *os.File) error {
+	conn, err := handle.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var probeErr error
+	if err := conn.Control(func(fd uintptr) {
+		var stat unix.Stat_t
+		for {
+			probeErr = unix.Fstatat(int(fd), ".", &stat, unix.AT_SYMLINK_NOFOLLOW)
+			if !errors.Is(probeErr, unix.EINTR) {
+				return
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	if probeErr != nil {
+		return &fs.PathError{Op: "fstatat", Path: handle.Name(), Err: probeErr}
+	}
+	return nil
 }
 
 func inspectSelectedRootKind(absolute string) (sourceObjectIdentity, sourceEntryKind, sourceEntryAudit, error) {

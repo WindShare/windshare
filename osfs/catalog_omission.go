@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sync"
 
@@ -24,6 +25,27 @@ func classifyChildAccessError(name string, err error) (catalog.SourceOmission, e
 		return catalog.SourceOmission{Name: name, Reason: catalog.SourceOmissionAccessDenied}, nil
 	}
 	return catalog.SourceOmission{}, catalog.NewTransientScanError(err, 0)
+}
+
+// A listable but untraversable directory would otherwise be admitted and then
+// fail every later scan for the share lifetime with no sender-side report. The
+// handle is closed when the child is omitted; other probe failures keep their
+// existing classification when the directory itself is scanned.
+func (source *SelectedCatalogSource) untraversableChildOmission(
+	name string, kind sourceEntryKind, handle *os.File,
+) (catalog.SourceOmission, bool) {
+	if kind != sourceEntryDirectory {
+		return catalog.SourceOmission{}, false
+	}
+	probe := probeDirectoryTraversal
+	if source.probeChildTraversalFn != nil {
+		probe = source.probeChildTraversalFn
+	}
+	if err := probe(handle); !errors.Is(err, fs.ErrPermission) {
+		return catalog.SourceOmission{}, false
+	}
+	_ = handle.Close()
+	return catalog.SourceOmission{Name: name, Reason: catalog.SourceOmissionAccessDenied}, true
 }
 
 func (source *SelectedCatalogSource) newScanOmissionReporter(

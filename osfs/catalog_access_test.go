@@ -681,3 +681,57 @@ func TestMidShareDehydratedDirectoryClassifiesAsStale(t *testing.T) {
 		}
 	})
 }
+
+func TestCatalogScanTraversalProbeOnlyOmitsPermissionDenials(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		probeErr error
+		omitted  bool
+	}{
+		{name: "traversable", probeErr: nil},
+		{name: "permission denied", probeErr: &fs.PathError{Op: "openat", Path: "dir", Err: syscall.EACCES}, omitted: true},
+		{name: "operation not permitted", probeErr: &fs.PathError{Op: "openat", Path: "dir", Err: syscall.EPERM}, omitted: true},
+		// Non-permission probe failures keep admitting the child so the later
+		// directory scan applies its existing stale, transient, or permanent rules.
+		{name: "other failure", probeErr: &fs.PathError{Op: "openat", Path: "dir", Err: syscall.EIO}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "dir"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "file.txt"), []byte("content"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			source, err := NewSelectedCatalogSource(SelectedCatalogSourceConfig{
+				Paths: []string{root}, SyntheticRoot: catalog.DirectoryID{1},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = source.Close() })
+			probed := 0
+			source.probeChildTraversalFn = func(*os.File) error {
+				probed++
+				return tc.probeErr
+			}
+			children := &collectingScanChildren{}
+			result, err := source.ScanDirectory(t.Context(), catalog.ScanRequest{
+				Directory: source.SelectedRoots()[0], Work: &countingScanWork{}, Children: children,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if probed != 1 {
+				t.Fatalf("traversal probes = %d, want exactly one for the child directory and none for files", probed)
+			}
+			names := map[string]bool{}
+			for _, child := range children.items {
+				names[child.Name] = true
+			}
+			if !names["file.txt"] || names["dir"] == tc.omitted || (result.OmittedCount == 1) != tc.omitted {
+				t.Fatalf("scan=%+v children=%v, want dir omitted=%t", result, names, tc.omitted)
+			}
+		})
+	}
+}

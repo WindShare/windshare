@@ -194,3 +194,75 @@ func TestReadDirectoryEntriesNormalizesClosedHandleToErrClosedOnPOSIX(t *testing
 		t.Fatalf("readDirectoryEntries(closed) path error = %#v, want Op=readdirent Path=%q", pathErr, handle.Name())
 	}
 }
+
+// denyCatalogTraversal keeps a directory listable but removes search
+// permission, so its names can be read while no entry can be opened.
+func denyCatalogTraversal(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(path, info.Mode().Perm()); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(path, "inside.txt")); err == nil {
+		t.Skip("current privileges bypass search permissions")
+	} else if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("traversal-denial fixture: %v", err)
+	}
+}
+
+func TestCatalogScanOmitsListableButUntraversableChildDirectory(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"readable-dir", "untraversable-dir"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name, "inside.txt"), []byte("content"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "readable.txt"), []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	denyCatalogTraversal(t, filepath.Join(root, "untraversable-dir"))
+	var reports []catalog.SourceOmissions
+	source, err := NewSelectedCatalogSource(SelectedCatalogSourceConfig{
+		Paths: []string{root}, SyntheticRoot: catalog.DirectoryID{1},
+		Omissions: catalog.SourceOmissionObserverFunc(func(report catalog.SourceOmissions) {
+			reports = append(reports, report)
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = source.Close() })
+	children := &collectingScanChildren{}
+	result, err := source.ScanDirectory(t.Context(), catalog.ScanRequest{
+		Directory: source.SelectedRoots()[0], Work: &countingScanWork{}, Children: children,
+	})
+	if err != nil {
+		t.Fatalf("an untraversable child failed the whole directory: %v", err)
+	}
+	result.PublishOmissions(0, nil)
+	names := map[string]bool{}
+	for _, child := range children.items {
+		names[child.Name] = true
+	}
+	if names["untraversable-dir"] {
+		t.Fatalf("untraversable directory was admitted and would fail every later scan: children=%v", names)
+	}
+	if result.OmittedCount != 1 || len(names) != 2 || !names["readable-dir"] || !names["readable.txt"] {
+		t.Fatalf("scan=%+v children=%v", result, names)
+	}
+	if len(reports) != 1 || len(reports[0].Samples) != 1 ||
+		reports[0].Samples[0] != (catalog.SourceOmission{Name: "untraversable-dir", Reason: catalog.SourceOmissionAccessDenied}) {
+		t.Fatalf("sender omission report = %+v, want one access_denied sample for untraversable-dir", reports)
+	}
+}
