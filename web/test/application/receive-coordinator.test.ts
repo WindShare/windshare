@@ -344,7 +344,9 @@ describe('receive admission and coordinator', () => {
       URL: { createObjectURL: vi.fn(), revokeObjectURL: vi.fn() },
       document: { createElement: vi.fn() } as unknown as Document,
       navigator: {
-        storage: { getDirectory: vi.fn() } as unknown as StorageManager,
+        storage: {
+          getDirectory: vi.fn().mockResolvedValue({ getDirectoryHandle: vi.fn() }),
+        } as unknown as StorageManager,
       },
       Worker,
     }
@@ -420,7 +422,9 @@ describe('receive admission and coordinator', () => {
       URL: { createObjectURL: vi.fn(), revokeObjectURL: vi.fn() },
       document: { createElement: vi.fn() } as unknown as Document,
       navigator: {
-        storage: { getDirectory: vi.fn() } as unknown as StorageManager,
+        storage: {
+          getDirectory: vi.fn().mockResolvedValue({ getDirectoryHandle: vi.fn() }),
+        } as unknown as StorageManager,
       },
       Worker,
     }
