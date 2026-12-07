@@ -132,6 +132,17 @@ export class CatalogBrowseCache {
   }
 
   /**
+   * Returns the authenticated generation currently pinned by any retained page
+   * or parked cursor for `directoryIdText` without perturbing LRU recency.
+   */
+  knownGeneration(directoryIdText: string): string | undefined {
+    const dir = this.#dirs.get(directoryIdText)
+    if (dir === undefined || dir.generationText === '') return undefined
+    if (dir.pages.size === 0 && !this.#cursorLru.has(directoryIdText)) return undefined
+    return dir.generationText
+  }
+
+  /**
    * Returns an isolated clone of a parked forward cursor only when it can
    * advance directly to targetPage without rewinding (`nextPageIndex <= targetPage`).
    */

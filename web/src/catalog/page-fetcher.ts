@@ -5,7 +5,6 @@ import { CatalogState } from './catalog-state'
 import {
   CatalogClientError,
   CatalogProtocolError,
-  CatalogProtocolViolation,
   type CatalogOperationClient,
   type CatalogScanProgress,
   type CatalogScanProgressListener,
@@ -18,7 +17,7 @@ import {
   type PipelineFetchMode,
   type WireSlotPriority,
 } from './page-pipeline'
-import type { CatalogPageStore } from './page-store'
+import { CatalogPageStoreError, type CatalogPageStore } from './page-store'
 import { DirectoryPageChainValidator } from './page-validator'
 import {
   decodeCatalogPayload,
@@ -42,6 +41,7 @@ export interface CatalogPageFetcherOptions {
   readonly now?: () => number
   readonly maximumConcurrentLoads?: number
   readonly browseCacheLimits?: CatalogBrowseCacheLimits
+  readonly maxObservedGenerations?: number
 }
 
 export interface InteractivePageFetchOptions {
@@ -104,6 +104,9 @@ export class CatalogPageFetcher {
       store: options.store,
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.browseCacheLimits === undefined ? {} : { browseCacheLimits: options.browseCacheLimits }),
+      ...(options.maxObservedGenerations === undefined
+        ? {}
+        : { maxObservedGenerations: options.maxObservedGenerations }),
     })
     this.maximumConcurrentLoads = maximum
     this.#wireFlights = new WireFlightPool<CatalogObject>(maximum)
@@ -117,8 +120,9 @@ export class CatalogPageFetcher {
   }
 
   /**
-   * Executes an operation and funnels any `CatalogProtocolViolation` through
-   * share-wide browse invalidation and `failProtocol` in one shared place.
+   * Executes an operation and funnels any remote protocol violation
+   * (`ProtocolViolationError` or authenticated-ownership `CatalogPageStoreError`)
+   * through share-wide browse invalidation and `failProtocol` in one shared place.
    */
   async runProtocolGuarded<T>(
     operation: () => Promise<T>,
@@ -126,8 +130,8 @@ export class CatalogPageFetcher {
     try {
       return await operation()
     } catch (error) {
-      if (error instanceof CatalogProtocolViolation) {
-        return await this.failProtocol(error.reason)
+      if (isCatalogProtocolViolation(error)) {
+        return await this.failProtocol(error)
       }
       throw error
     }
@@ -205,9 +209,7 @@ export class CatalogPageFetcher {
       consumePage: (_pageIndex, opened) => {
         signal.throwIfAborted()
         if (opened.kind !== 'page') {
-          throw new CatalogProtocolViolation(
-            new CatalogProtocolError('Unexpected directory failure on continuation page'),
-          )
+          throw new CatalogProtocolError('Unexpected directory failure on continuation page')
         }
         return options.onPage(opened.page)
       },
@@ -442,9 +444,7 @@ export class CatalogPageFetcher {
       signal.throwIfAborted()
       if (opened.kind === 'failure') {
         if (request.pageIndex !== 0) {
-          throw new CatalogProtocolViolation(
-            new CatalogProtocolError('Unexpected directory failure on continuation page'),
-          )
+          throw new CatalogProtocolError('Unexpected directory failure on continuation page')
         }
         // Persist a fresh page-0 directory failure before releasing the wire slot
         // so queued waiters observe failure-cache backoff without duplicating RPCs.
@@ -467,8 +467,11 @@ export class CatalogPageFetcher {
     } catch (error) {
       // Release the wire slot before any async protocol-failure teardown.
       releaseWireSlot()
-      if (error instanceof CatalogProtocolViolation) {
-        return await this.failProtocol(error.reason)
+      // Cancellation takes precedence so a late decode fault on an aborted or
+      // closed flight never fires failProtocol on a torn-down session.
+      signal.throwIfAborted()
+      if (isCatalogProtocolViolation(error)) {
+        return await this.failProtocol(error)
       }
       throw error
     }
@@ -497,21 +500,11 @@ export class CatalogPageFetcher {
     )
     signal.throwIfAborted()
     if (payload.byteLength === 0 || payload.byteLength > MAX_CATALOG_PAYLOAD_BYTES) {
-      throw new CatalogProtocolViolation(
-        new CatalogProtocolError('Catalog payload exceeded its spool admission'),
-      )
+      throw new CatalogProtocolError('Catalog payload exceeded its spool admission')
     }
-    try {
-      const opened = await decodeCatalogPayload(payload, this.state.descriptor, request)
-      signal.throwIfAborted()
-      return opened
-    } catch (error) {
-      signal.throwIfAborted()
-      if (error instanceof ProtocolViolationError) {
-        throw new CatalogProtocolViolation(error)
-      }
-      throw error
-    }
+    const opened = await decodeCatalogPayload(payload, this.state.descriptor, request)
+    signal.throwIfAborted()
+    return opened
   }
 
   #publishScanProgress(progress: CatalogScanProgress): void {
@@ -527,6 +520,13 @@ export class CatalogPageFetcher {
       }
     }
   }
+}
+
+function isCatalogProtocolViolation(error: unknown): boolean {
+  return (
+    error instanceof ProtocolViolationError ||
+    (error instanceof CatalogPageStoreError && error.kind === 'authenticated-ownership')
+  )
 }
 
 function generationTextOf(request: CatalogPageRequest): string | undefined {

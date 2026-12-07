@@ -225,6 +225,38 @@ describe('CatalogBrowseCache', () => {
     expect(cache.cachedBytes).toBe(0)
     expect(cache.cursorCount).toBe(0)
     expect(cache.knownPageCount('large')).toBeUndefined()
+    expect(cache.knownGeneration('small')).toBeUndefined()
+    expect(cache.knownGeneration('large')).toBeUndefined()
+  })
+
+  it('reports knownGeneration for cached pages and cursor-only entries without perturbing LRU', () => {
+    const [small] = makeChain('small', 1, { generationText: 'gen-small', generationByte: 1, encodedBytes: 256 })
+    const [other] = makeChain('other', 1, { generationText: 'gen-other', generationByte: 2, encodedBytes: 256 })
+    const [cursorOnly] = makeChain('cursor-only', 2, { generationText: 'gen-cursor', generationByte: 3, encodedBytes: 4096 })
+    const [evictor] = makeChain('evictor', 1, { generationText: 'gen-evictor', generationByte: 4, encodedBytes: 256 })
+    const smallBytes = catalogBrowsePageCharge(small!.page)
+
+    const cache = new CatalogBrowseCache({ maxBytes: smallBytes * 2, maxCursors: 2 })
+    cache.recordPage(small!.page, small!.validator)
+    cache.recordPage(other!.page, other!.validator)
+    cache.recordPage(cursorOnly!.page, cursorOnly!.validator)
+
+    // Both page-backed and cursor-only directories report their generation.
+    expect(cache.knownGeneration('small')).toBe('gen-small')
+    expect(cache.knownGeneration('other')).toBe('gen-other')
+    expect(cache.knownGeneration('cursor-only')).toBe('gen-cursor')
+    expect(cache.peekPage('cursor-only', 0)).toBeUndefined()
+
+    // Reading knownGeneration must stay read-only: inserting evictor still evicts oldest ('small').
+    cache.recordPage(evictor!.page, evictor!.validator)
+    expect(cache.knownGeneration('small')).toBeUndefined()
+    expect(cache.knownGeneration('other')).toBe('gen-other')
+    expect(cache.knownGeneration('cursor-only')).toBe('gen-cursor')
+    expect(cache.knownGeneration('evictor')).toBe('gen-evictor')
+
+    cache.clear()
+    expect(cache.knownGeneration('other')).toBeUndefined()
+    expect(cache.knownGeneration('cursor-only')).toBeUndefined()
   })
 
   it('enforces single-generation immutability while preserving same-generation rewinds', () => {

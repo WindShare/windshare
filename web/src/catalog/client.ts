@@ -15,7 +15,6 @@ import {
 import {
   awaitWithAbort,
   CatalogProtocolError,
-  CatalogProtocolViolation,
   DirectoryFailureError,
   type CatalogOperationClient,
   type CatalogRequestOptions,
@@ -346,9 +345,7 @@ export class CatalogClient {
     }
     const commitIfComplete = (expectedPageCount: number): CommittedDirectory => {
       if (terminalPage === undefined || !terminalPage.terminal) {
-        throw new CatalogProtocolViolation(
-          new CatalogProtocolError('Catalog directory has no terminal page within its limit'),
-        )
+        throw new CatalogProtocolError('Catalog directory has no terminal page within its limit')
       }
       const committed = Object.freeze({
         directoryIdText,

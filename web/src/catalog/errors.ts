@@ -59,14 +59,6 @@ export class CatalogClientError extends Error {
   }
 }
 
-export class CatalogProtocolViolation {
-  readonly reason: unknown
-
-  constructor(reason: unknown) {
-    this.reason = reason
-  }
-}
-
 export function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (signal === undefined) return promise
   signal.throwIfAborted()

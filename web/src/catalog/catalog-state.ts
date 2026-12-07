@@ -1,18 +1,15 @@
 import { CatalogBrowseCache, type CatalogBrowseCacheLimits } from './browse-cache'
 import { encodeBase64Url } from '../crypto/bytes'
-import { ProtocolViolationError } from '../protocol/error'
 import {
   CatalogClientError,
   CatalogProtocolError,
-  CatalogProtocolViolation,
   DirectoryFailureError,
 } from './errors'
-import {
-  CatalogPageStoreError,
-  type CachedDirectoryFailure,
-  type CatalogDirectoryStaging,
-  type CatalogPageStore,
-  type CommittedDirectory,
+import type {
+  CachedDirectoryFailure,
+  CatalogDirectoryStaging,
+  CatalogPageStore,
+  CommittedDirectory,
 } from './page-store'
 import { DirectoryPageChainValidator } from './page-validator'
 import type {
@@ -23,13 +20,17 @@ import type {
 
 // Bounds the session-scoped directory-generation ledger enforcing suite-02's
 // single-generation invariant across browseCache LRU evictions without unbounded growth.
-const MAX_OBSERVED_DIRECTORY_GENERATIONS = 16_384
+export const DEFAULT_MAX_OBSERVED_DIRECTORY_GENERATIONS = 16_384
+
+const SWITCHED_GENERATION_MESSAGE =
+  'Catalog directory switched generation within the same share instance'
 
 export interface CatalogStateOptions {
   readonly descriptor: ShareDescriptor
   readonly store: CatalogPageStore
   readonly now?: () => number
   readonly browseCacheLimits?: CatalogBrowseCacheLimits
+  readonly maxObservedGenerations?: number
 }
 
 export interface PublishBrowsePageOptions {
@@ -55,16 +56,23 @@ export class CatalogState {
   readonly #store: CatalogPageStore
   readonly #browseCache: CatalogBrowseCache
   readonly #now: () => number
+  readonly #maxObservedGenerations: number
   #browseInvalidationEpoch = 0
   readonly #directoryEpochs = new Map<string, number>()
   readonly #observedGenerations = new Map<string, string>()
   #closed = false
 
   constructor(options: CatalogStateOptions) {
+    const maxObservedGenerations =
+      options.maxObservedGenerations ?? DEFAULT_MAX_OBSERVED_DIRECTORY_GENERATIONS
+    if (!Number.isSafeInteger(maxObservedGenerations) || maxObservedGenerations <= 0) {
+      throw new RangeError('Catalog observed generation limit must be a positive safe integer')
+    }
     this.descriptor = options.descriptor
     this.#store = options.store
     this.#browseCache = new CatalogBrowseCache(options.browseCacheLimits)
     this.#now = options.now ?? (() => Date.now())
+    this.#maxObservedGenerations = maxObservedGenerations
   }
 
   get closed(): boolean {
@@ -126,7 +134,10 @@ export class CatalogState {
       return this.loadCommittedPage(committed, pageIndex)
     }
     const cached = this.#browseCache.getPage(directoryIdText, pageIndex)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) {
+      this.#touchObservedGeneration(directoryIdText, cached.generationText)
+      return cached
+    }
     const knownCount = this.#browseCache.knownPageCount(directoryIdText)
     if (knownCount !== undefined && pageIndex >= knownCount) {
       throw new RangeError('Catalog page index is outside the directory')
@@ -163,7 +174,10 @@ export class CatalogState {
   /** Refreshes browse LRU recency for an already-cached uncommitted page. */
   touchBrowsePage(directoryIdText: string, pageIndex: number): void {
     if (this.#closed) return
-    this.#browseCache.getPage(directoryIdText, pageIndex)
+    const cached = this.#browseCache.getPage(directoryIdText, pageIndex)
+    if (cached !== undefined) {
+      this.#touchObservedGeneration(directoryIdText, cached.generationText)
+    }
   }
 
   /**
@@ -180,18 +194,26 @@ export class CatalogState {
     const reusableLocal = localCursor !== undefined && localCursor.nextPageIndex <= targetPageIndex
       ? localCursor
       : undefined
-    const parked = reusableLocal ?? this.#browseCache.getCursorFor(directoryIdText, targetPageIndex)
-    const validator = parked ?? new DirectoryPageChainValidator({
+    const parkedFromCache = reusableLocal === undefined
+      ? this.#browseCache.getCursorFor(directoryIdText, targetPageIndex)
+      : undefined
+    const validator = reusableLocal ?? parkedFromCache ?? new DirectoryPageChainValidator({
       syntheticRootId: this.descriptor.syntheticRootId,
       checkPageUniqueness: true,
     })
+    let hitBrowseCache = parkedFromCache !== undefined
     while (validator.nextPageIndex <= targetPageIndex && !validator.terminal) {
       const cached = this.#browseCache.getPage(directoryIdText, validator.nextPageIndex)
       if (cached === undefined) break
+      hitBrowseCache = true
       validator.accept(cached)
       if (cached.pageIndex === targetPageIndex) {
+        this.#touchObservedGeneration(directoryIdText, validator.generationText)
         return { validator, replayedTarget: cached }
       }
+    }
+    if (hitBrowseCache) {
+      this.#touchObservedGeneration(directoryIdText, validator.generationText)
     }
     if (validator.pageCount > 0 && targetPageIndex >= validator.pageCount) {
       throw new RangeError('Catalog page index is outside the directory')
@@ -225,33 +247,31 @@ export class CatalogState {
    * single-generation invariant for `(ShareInstance, DirectoryID)`.
    */
   acceptValidatedPage(validator: DirectoryPageChainValidator, page: CatalogPage): void {
-    try {
-      validator.accept(page)
-    } catch (error) {
-      if (error instanceof ProtocolViolationError) {
-        throw new CatalogProtocolViolation(error)
-      }
-      throw error
-    }
+    validator.accept(page)
     this.#recordObservedGeneration(page)
   }
 
-  /** Read-only single-generation check run inside wire flights before caller chain validation. */
+  /**
+   * Read-only single-generation check run inside wire flights before caller chain
+   * validation. Verifies against committed storage, live browse-cache entries
+   * (pages or parked cursors), and the bounded post-eviction generation ledger
+   * so `#observedGenerations` evictions can never split-brain from `browseCache`.
+   */
   checkSingleGeneration(page: CatalogPage): void {
     if (this.#closed) return
     const directoryIdText = page.directoryIdText
-    const committed = this.#store.loadDirectory(directoryIdText)
-    if (committed !== undefined && committed.generationText !== page.generationText) {
-      throw new CatalogProtocolViolation(
-        new CatalogProtocolError('Catalog directory switched generation within the same share instance'),
-      )
-    }
-    const observed = this.#observedGenerations.get(directoryIdText)
-    if (observed !== undefined && observed !== page.generationText) {
-      throw new CatalogProtocolViolation(
-        new CatalogProtocolError('Catalog directory switched generation within the same share instance'),
-      )
-    }
+    this.#assertMatchesGeneration(
+      this.#store.loadDirectory(directoryIdText)?.generationText,
+      page.generationText,
+    )
+    this.#assertMatchesGeneration(
+      this.#browseCache.knownGeneration(directoryIdText),
+      page.generationText,
+    )
+    this.#assertMatchesGeneration(
+      this.#observedGenerations.get(directoryIdText),
+      page.generationText,
+    )
   }
 
   /**
@@ -288,6 +308,9 @@ export class CatalogState {
     // Committed storage now owns every page for this generation; drop duplicate
     // uncommitted browse copies and invalidate in-flight browse writes.
     this.invalidateDirectory(committed.directoryIdText)
+    // Committed storage pins this directory's generation until close; releasing
+    // its post-eviction ledger slot leaves room for uncommitted directories.
+    this.#observedGenerations.delete(committed.directoryIdText)
   }
 
   recordDirectoryFailure(
@@ -326,17 +349,7 @@ export class CatalogState {
     page: CatalogPage,
     signal: AbortSignal,
   ): void {
-    try {
-      staging.stage(page)
-    } catch (error) {
-      if (
-        error instanceof CatalogPageStoreError &&
-        error.kind === 'authenticated-ownership'
-      ) {
-        throw new CatalogProtocolViolation(error)
-      }
-      throw error
-    }
+    staging.stage(page)
     signal.throwIfAborted()
   }
 
@@ -368,21 +381,38 @@ export class CatalogState {
     }
   }
 
+  #assertMatchesGeneration(expected: string | undefined, actual: string): void {
+    if (expected !== undefined && expected !== actual) {
+      throw new CatalogProtocolError(SWITCHED_GENERATION_MESSAGE)
+    }
+  }
+
   #recordObservedGeneration(page: CatalogPage): void {
     if (this.#closed) return
     this.checkSingleGeneration(page)
-    const directoryIdText = page.directoryIdText
+    if (this.#store.loadDirectory(page.directoryIdText) !== undefined) return
+    this.#touchObservedGeneration(page.directoryIdText, page.generationText)
+  }
+
+  /**
+   * Refreshes LRU recency (or re-anchors an entry evicted while still retained
+   * in `browseCache`) so hot browsed directories stay in `#observedGenerations`
+   * even after eventual browse-cache eviction.
+   */
+  #touchObservedGeneration(directoryIdText: string, generationText: string): void {
+    if (this.#closed || generationText === '') return
     const observed = this.#observedGenerations.get(directoryIdText)
     if (observed !== undefined) {
+      this.#assertMatchesGeneration(observed, generationText)
       this.#observedGenerations.delete(directoryIdText)
       this.#observedGenerations.set(directoryIdText, observed)
       return
     }
-    if (this.#observedGenerations.size >= MAX_OBSERVED_DIRECTORY_GENERATIONS) {
+    if (this.#observedGenerations.size >= this.#maxObservedGenerations) {
       const oldest = this.#observedGenerations.keys().next().value
       if (oldest !== undefined) this.#observedGenerations.delete(oldest)
     }
-    this.#observedGenerations.set(directoryIdText, page.generationText)
+    this.#observedGenerations.set(directoryIdText, generationText)
   }
 }
 
