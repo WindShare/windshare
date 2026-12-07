@@ -177,6 +177,7 @@ const (
 	stepLocalFailure
 	stepInvalidRequest
 	stepNetworkFailure
+	stepSourceDrift
 )
 
 // Aliases expose only the caller-owned injection seams, not lifecycle helpers.

@@ -17,6 +17,7 @@ import (
 	"github.com/windshare/windshare/core/session"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
@@ -41,6 +42,7 @@ type observationState struct {
 	relays       map[v2.RelayIdentity]observedSource
 	protocol     observationstream.Producer[sessionobs.ProtocolObservation]
 	failure      error
+	failureFault transferfault.Fault
 	localFailure LocalFailure
 	failureCode  FailureCode
 	destination  string
@@ -129,6 +131,7 @@ func (o getObservation) complete() {
 }
 func (o getObservation) fail(code stepOutcome, cause error) stepOutcome {
 	o.mu.Lock()
+	o.failureFault = transferfault.Fault{}
 	o.localFailure = LocalFailureNone
 	o.failureCode = 0
 	o.destination = ""
@@ -138,6 +141,7 @@ func (o getObservation) fail(code stepOutcome, cause error) stepOutcome {
 }
 func (o getObservation) failDestination(code stepOutcome, destination string, cause error) stepOutcome {
 	o.mu.Lock()
+	o.failureFault = transferfault.Fault{}
 	o.localFailure = LocalFailureNone
 	o.failureCode = 0
 	o.destination = destination
@@ -147,6 +151,7 @@ func (o getObservation) failDestination(code stepOutcome, destination string, ca
 }
 func (o getObservation) failLocal(code stepOutcome, local LocalFailure, cause error) stepOutcome {
 	o.mu.Lock()
+	o.failureFault = transferfault.Fault{}
 	o.localFailure = local
 	o.failureCode = 0
 	o.destination = ""
@@ -156,8 +161,19 @@ func (o getObservation) failLocal(code stepOutcome, local LocalFailure, cause er
 }
 func (o getObservation) failCode(code stepOutcome, failure FailureCode, cause error) stepOutcome {
 	o.mu.Lock()
+	o.failureFault = transferfault.Fault{}
 	o.localFailure = LocalFailureNone
 	o.failureCode = failure
+	o.destination = ""
+	o.failure = cause
+	o.mu.Unlock()
+	return code
+}
+func (o getObservation) failFault(code stepOutcome, fault transferfault.Fault, cause error) stepOutcome {
+	o.mu.Lock()
+	o.failureFault = fault
+	o.localFailure = LocalFailureNone
+	o.failureCode = 0
 	o.destination = ""
 	o.failure = cause
 	o.mu.Unlock()
@@ -331,7 +347,13 @@ func (o getObservation) admission(decision receiverAdmissionDecision) {
 func (o getObservation) failureSnapshot() Failure {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return Failure{Local: o.localFailure, Code: o.failureCode, Destination: o.destination, Cause: o.failure}
+	return Failure{
+		Fault:       o.failureFault,
+		Local:       o.localFailure,
+		Code:        o.failureCode,
+		Destination: o.destination,
+		Cause:       o.failure,
+	}
 }
 func (o getObservation) recordCleanup(cause error) {
 	o.mu.Lock()

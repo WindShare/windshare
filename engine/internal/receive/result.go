@@ -141,7 +141,8 @@ func enrichPreparationFailure(
 		evidence.peerStop,
 		evidence.relayStop,
 	)
-	if step == stepInvalidRequest || failure.Code != 0 || failure.Local != LocalFailureNone || failure.Destination != "" {
+	if step == stepInvalidRequest || step == stepSourceDrift || failure.Fault.SourceChanged() ||
+		failure.Code != 0 || failure.Local != LocalFailureNone || failure.Destination != "" {
 		return step, failure
 	}
 	if evidence.replacementErr != nil {
@@ -201,18 +202,29 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		class = task.FailureUsage
 	case stepNetworkFailure:
 		class = task.FailureNetwork
+	case stepSourceDrift:
+		class = task.FailureSourceDrift
+	}
+	if failure.Fault.SourceChanged() && class != task.FailureUsage {
+		class = task.FailureSourceDrift
 	}
 	if failure.Cause == nil && contextErr != nil {
 		failure.Cause = contextErr
 	}
 	cause := failure.Cause
 	stop := shareStopSource(cause, failure.ReplacementCause)
+	sourceDrift := SourceDriftNone
+	if class == task.FailureSourceDrift {
+		// Preparation aborts before any TransferJob creates partial output, so a
+		// stale catalog ancestor leaves zero retryable work for this request.
+		sourceDrift = SourceDriftExhausted
+	}
 	if failure.Local == LocalSelectionMissing && cleanupErr == nil {
 		// A proven unmatched selection owns no retained operation; keep teardown
 		// share stops from masking the missing-path guidance.
 		stop = ShareStopUnconfirmed
 	}
-	if stop != ShareStopUnconfirmed && failure.Code == 0 && class != task.FailureUsage {
+	if stop != ShareStopUnconfirmed && failure.Code == 0 && class != task.FailureUsage && class != task.FailureSourceDrift {
 		failure = Failure{Code: FailureShareStopped, Cause: cause}
 		class = task.FailureNetwork
 	}
@@ -221,8 +233,9 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		class = task.FailureLocal
 	}
 	value := Result{Recovery: RecoveryOutcome{
-		Reason:    recoveryReason(class, failure, transfer.JobResult{}, cleanupErr),
-		ShareStop: stop,
+		Reason:      recoveryReason(class, failure, transfer.JobResult{}, cleanupErr),
+		ShareStop:   stop,
+		SourceDrift: sourceDrift,
 	}}
 	if cleanupErr == nil && failure.Local == LocalSelectionMissing {
 		if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](cause); ok && unmatched != nil {

@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/connectivity/v2peer/peerset"
 	"github.com/windshare/windshare/connectivity/v2signal"
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -590,9 +591,24 @@ func reportGetOutputAdmissionFailure(observation getObservation, err error) step
 	case errors.Is(err, errGetOutputReservationContract), errors.Is(err, errGetOutputAdapterContract):
 		return observation.failCode(stepLocalFailure, FailureOutputContract, err)
 	default:
-		if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok && boundary != nil &&
-			isTerminalSessionFault(boundary.Fault()) {
-			return observation.fail(stepNetworkFailure, err)
+		if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok && boundary != nil {
+			if boundary.Fault().SourceChanged() {
+				return observation.failFault(stepSourceDrift, boundary.Fault(), err)
+			}
+			if isTerminalSessionFault(boundary.Fault()) {
+				return observation.fail(stepNetworkFailure, err)
+			}
+		}
+		// Continuation reconnect replay surfaces raw ErrDirectoryStale outside a
+		// BoundaryError; normalize it to CatalogDirectoryStale so preparation
+		// preserves source-drift classification across every catalog path.
+		if errors.Is(err, catalog.ErrDirectoryStale) {
+			if fault, faultErr := transferfault.NewCatalog(
+				transferfault.ScopeDirectoryLocal,
+				transferfault.CatalogDirectoryStale,
+			); faultErr == nil {
+				return observation.failFault(stepSourceDrift, fault, err)
+			}
 		}
 		return observation.fail(stepLocalFailure, err)
 	}

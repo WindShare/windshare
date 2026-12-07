@@ -14,7 +14,9 @@ export function FailureNotice({ failure, context }: {
     const { description, desktopGuidance } = presentSaveUnavailable(failure.reason, receiverCopy[language].saving)
     return <div><p>{description}</p>{desktopGuidance !== null && <p>{desktopGuidance}</p>}</div>
   }
-  if (typeof failure !== 'string' && failure.kind === 'source-changed') return <p>{t.sourceChangedHint}</p>
+  if (typeof failure !== 'string' && failure.kind === 'source-changed') {
+    return <p>{context === 'directory' ? t.directorySourceChanged : t.sourceChangedHint}</p>
+  }
   if (typeof failure !== 'string' && failure.kind === 'replacement-not-found') {
     return <p>{t.replacementNotFound(failure.path)}</p>
   }

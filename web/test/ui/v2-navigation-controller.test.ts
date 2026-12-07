@@ -363,6 +363,84 @@ describe('browser navigation failure reporting', () => {
     expect(snapshot.directoryRetryable).toBe(true)
     expect(snapshot.browse).toEqual({ kind: 'failed', error: 'failed' })
   })
+
+  it('maps permanent stale directory failures to non-retryable source-changed', async () => {
+    const joined = new NavigableJoinedShare()
+    const reported: FailureReportEvent[] = []
+    let snapshot = directNavigationSnapshot()
+    const navigation = new BrowserNavigationCoordinator({
+      currentJoinedShare: () => joined as unknown as JoinedBrowserShare,
+      isDisposed: () => false,
+      snapshot: () => snapshot,
+      publish: (next) => { snapshot = next },
+      publicError: () => 'Directory scan failed with authenticated code 0x2001',
+      recordFailure: (event) => reported.push(event),
+    })
+    const requested = directory(2, 'first', ['First'], ['first'])
+    const staleFailure = new DirectoryFailureError(Object.freeze({
+      shareInstance: identity(7),
+      directoryId: identity(2),
+      directoryIdText: 'first',
+      attemptId: identity(5),
+      attemptIdText: identityText(5),
+      code: 0x2001,
+      kind: 'stale',
+      retryable: false,
+    }))
+
+    const firstLoad = navigation.loadPage(requested, 0, Object.freeze([requested]))
+    joined.requests[0]?.result.reject(staleFailure)
+    await firstLoad
+
+    expect(snapshot.directoryRetryable).toBe(false)
+    expect(snapshot.browse).toEqual({
+      kind: 'failed',
+      error: { kind: 'source-changed' },
+    })
+    expect(reported).toEqual([{ stage: 'browse', error: staleFailure, retryable: false }])
+
+    navigation.retryDirectory()
+    expect(joined.requests).toHaveLength(1)
+
+    const staleOperation = new RemoteOperationError(createReceivedProtocolError({
+      requestKind: 'list_children',
+      correlation: Object.freeze({
+        protocolSessionId: createDiagnosticIdentity('protocol_session', identity(9)),
+        protocolOperationId: createDiagnosticIdentity('protocol_operation', 12n),
+      }),
+      content: { scope: 'directory', code: 0x2001, retryable: false },
+    }))
+    const secondLoad = navigation.loadPage(requested, 0, Object.freeze([requested]))
+    joined.requests[1]?.result.reject(staleOperation)
+    await secondLoad
+
+    expect(snapshot.directoryRetryable).toBe(false)
+    expect(snapshot.browse).toEqual({
+      kind: 'failed',
+      error: { kind: 'source-changed' },
+    })
+
+    const retryableStale = new DirectoryFailureError(Object.freeze({
+      shareInstance: identity(7),
+      directoryId: identity(2),
+      directoryIdText: 'first',
+      attemptId: identity(6),
+      attemptIdText: identityText(6),
+      code: 0x2001,
+      kind: 'stale',
+      retryable: true,
+      retryAfterMilliseconds: 250,
+    }))
+    const thirdLoad = navigation.loadPage(requested, 0, Object.freeze([requested]))
+    joined.requests[2]?.result.reject(retryableStale)
+    await thirdLoad
+
+    expect(snapshot.directoryRetryable).toBe(true)
+    expect(snapshot.browse).toEqual({
+      kind: 'failed',
+      error: 'Directory scan failed with authenticated code 0x2001',
+    })
+  })
 })
 
 describe('v2 receiver capability lifecycle', () => {

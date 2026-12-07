@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
@@ -772,4 +773,107 @@ func TestEnrichPreparationFailurePreservesNetworkEvidenceAndLocalPrecedence(t *t
 			}
 		})
 	}
+}
+
+func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) {
+	catalogStale, err := transferfault.NewCatalog(transferfault.ScopeDirectoryLocal, transferfault.CatalogDirectoryStale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalogUnavailable, err := transferfault.NewCatalog(transferfault.ScopeDirectoryLocal, transferfault.CatalogUnavailable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
+
+	t.Run("boundary and raw directory stale classify as non-retryable source drift", func(t *testing.T) {
+		causes := []struct {
+			name string
+			err  error
+		}{
+			{
+				name: "boundary catalog stale",
+				err:  transferfault.Wrap(catalogStale, errors.New("stale directory")),
+			},
+			{
+				name: "raw continuation ErrDirectoryStale",
+				err:  fmt.Errorf("replay failed: %w", catalog.ErrDirectoryStale),
+			},
+		}
+		for _, tc := range causes {
+			t.Run(tc.name, func(t *testing.T) {
+				observation := getObservation{observationState: &observationState{}}
+				step := reportGetOutputAdmissionFailure(observation, tc.err)
+				if step != stepSourceDrift {
+					t.Fatalf("step = %v, want stepSourceDrift", step)
+				}
+				snapshot := observation.failureSnapshot()
+				if snapshot.Fault != catalogStale {
+					t.Fatalf("snapshot.Fault = %v, want %v", snapshot.Fault, catalogStale)
+				}
+				step, enriched := enrichPreparationFailure(step, snapshot, preparationFailureEvidence{
+					admissionErr: errReceiverP2PPathUnavailable,
+				})
+				completed := settlePreparationFailure(step, enriched, nil, nil)
+				failure, ok := errors.AsType[Failure](completed.Err)
+				if !ok {
+					t.Fatalf("missing typed Failure in %v", completed.Err)
+				}
+				rec := completed.Value.Recovery
+				if completed.FailureClass != task.FailureSourceDrift ||
+					failure.Fault != catalogStale ||
+					failure.Code != 0 ||
+					rec.SourceDrift != SourceDriftExhausted ||
+					!rec.SourceExhausted() ||
+					!rec.NeedsNewLink() ||
+					rec.Retryable() {
+					t.Fatalf("settled=(class=%d failure=%+v recovery=%+v)", completed.FailureClass, failure, rec)
+				}
+			})
+		}
+	})
+
+	t.Run("non-stale catalog fault remains local retryable preparation failure", func(t *testing.T) {
+		observation := getObservation{observationState: &observationState{}}
+		step := reportGetOutputAdmissionFailure(observation, transferfault.Wrap(catalogUnavailable, errors.New("permission")))
+		if step != stepLocalFailure {
+			t.Fatalf("step = %v, want stepLocalFailure", step)
+		}
+		completed := settlePreparationFailure(step, observation.failureSnapshot(), nil, nil)
+		rec := completed.Value.Recovery
+		if completed.FailureClass != task.FailureLocal ||
+			rec.SourceDrift != SourceDriftNone ||
+			rec.NeedsNewLink() ||
+			!rec.Retryable() {
+			t.Fatalf("settled=(class=%d recovery=%+v)", completed.FailureClass, rec)
+		}
+	})
+
+	t.Run("share stop and cleanup failures stay orthogonal to preparation source drift", func(t *testing.T) {
+		observation := getObservation{observationState: &observationState{}}
+		step := reportGetOutputAdmissionFailure(observation, transferfault.Wrap(catalogStale, errors.New("stale")))
+		step, enriched := enrichPreparationFailure(step, observation.failureSnapshot(), preparationFailureEvidence{
+			peerStop: peerStop,
+		})
+		stopped := settlePreparationFailure(step, enriched, nil, nil)
+		failure, ok := errors.AsType[Failure](stopped.Err)
+		if !ok || stopped.FailureClass != task.FailureSourceDrift || failure.Fault != catalogStale ||
+			stopped.Value.Recovery.ShareStop != ShareStopSender ||
+			stopped.Value.Recovery.SourceDrift != SourceDriftExhausted ||
+			stopped.Value.Recovery.Retryable() {
+			t.Fatalf("stopped source drift = (class=%d failure=%+v recovery=%+v)",
+				stopped.FailureClass, failure, stopped.Value.Recovery)
+		}
+
+		cleanupErr := errors.New("close failed")
+		cleanupFailed := settlePreparationFailure(step, enriched, nil, cleanupErr)
+		if cleanupFailed.FailureClass != task.FailureLocal ||
+			cleanupFailed.Value.Recovery.Reason != RecoveryNeedsInspection ||
+			cleanupFailed.Value.Recovery.SourceDrift != SourceDriftExhausted ||
+			cleanupFailed.Value.Recovery.ShareStop != ShareStopSender ||
+			cleanupFailed.Value.Recovery.Retryable() {
+			t.Fatalf("cleanup source drift = (class=%d recovery=%+v)",
+				cleanupFailed.FailureClass, cleanupFailed.Value.Recovery)
+		}
+	})
 }
