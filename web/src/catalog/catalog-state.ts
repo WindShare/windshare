@@ -1,5 +1,9 @@
-import { CatalogBrowseCache, type CatalogBrowseCacheLimits } from './browse-cache'
-import { encodeBase64Url } from '../crypto/bytes'
+import {
+  CatalogBrowseCache,
+  type BrowseDirectoryAnchor,
+  type CatalogBrowseCacheLimits,
+} from './browse-cache'
+import { encodeBase64Url, equalBytes } from '../crypto/bytes'
 import {
   CatalogClientError,
   CatalogProtocolError,
@@ -24,6 +28,15 @@ export const DEFAULT_MAX_OBSERVED_DIRECTORY_GENERATIONS = 16_384
 
 const SWITCHED_GENERATION_MESSAGE =
   'Catalog directory switched generation within the same share instance'
+const SPLICED_PAGE_CHAIN_MESSAGE =
+  'Catalog page chain has a gap or generation splice'
+
+interface ObservedDirectoryGeneration {
+  readonly generationText: string
+  readonly pageCount: number
+  readonly omittedCount: bigint
+  page0Commitment: Uint8Array<ArrayBuffer> | undefined
+}
 
 export interface CatalogStateOptions {
   readonly descriptor: ShareDescriptor
@@ -107,7 +120,7 @@ export class CatalogState implements CatalogSharedState {
   readonly #maxObservedGenerations: number
   #browseInvalidationEpoch = 0
   readonly #directoryEpochs = new Map<string, number>()
-  readonly #observedGenerations = new Map<string, string>()
+  readonly #observedGenerations = new Map<string, ObservedDirectoryGeneration>()
   #closed = false
   #protocolFailed = false
   #protocolFailureReason: unknown
@@ -212,7 +225,10 @@ export class CatalogState implements CatalogSharedState {
     }
     const cached = this.#browseCache.getPage(directoryIdText, pageIndex)
     if (cached !== undefined) {
-      this.#touchObservedGeneration(directoryIdText, cached.generationText)
+      this.#touchObservedGeneration(
+        directoryIdText,
+        this.#browseCache.knownAnchor(directoryIdText) ?? anchorFromPage(cached),
+      )
       return cached
     }
     const knownCount = this.#browseCache.knownPageCount(directoryIdText)
@@ -253,7 +269,10 @@ export class CatalogState implements CatalogSharedState {
     if (this.#closed || this.#protocolFailed) return
     const cached = this.#browseCache.getPage(directoryIdText, pageIndex)
     if (cached !== undefined) {
-      this.#touchObservedGeneration(directoryIdText, cached.generationText)
+      this.#touchObservedGeneration(
+        directoryIdText,
+        this.#browseCache.knownAnchor(directoryIdText) ?? anchorFromPage(cached),
+      )
     }
   }
 
@@ -285,12 +304,18 @@ export class CatalogState implements CatalogSharedState {
       hitBrowseCache = true
       validator.accept(cached)
       if (cached.pageIndex === targetPageIndex) {
-        this.#touchObservedGeneration(directoryIdText, validator.generationText)
+        this.#touchObservedGeneration(
+          directoryIdText,
+          this.#browseCache.knownAnchor(directoryIdText) ?? anchorFromPage(cached),
+        )
         return { validator, replayedTarget: cached }
       }
     }
     if (hitBrowseCache) {
-      this.#touchObservedGeneration(directoryIdText, validator.generationText)
+      const anchor = this.#browseCache.knownAnchor(directoryIdText) ?? anchorFromValidator(validator)
+      if (anchor !== undefined) {
+        this.#touchObservedGeneration(directoryIdText, anchor)
+      }
     }
     if (validator.pageCount > 0 && targetPageIndex >= validator.pageCount) {
       throw new RangeError('Catalog page index is outside the directory')
@@ -337,30 +362,29 @@ export class CatalogState implements CatalogSharedState {
     if (this.#closed) return
     this.checkSingleGeneration(page)
     if (this.#protocolFailed || this.#store.loadDirectory(page.directoryIdText) !== undefined) return
-    this.#touchObservedGeneration(page.directoryIdText, page.generationText)
+    this.#touchObservedGeneration(page.directoryIdText, anchorFromPage(page))
   }
 
   /**
-   * Read-only single-generation check run inside wire flights before caller chain
-   * validation. Verifies against committed storage, live browse-cache entries
-   * (pages or parked cursors), and the bounded post-eviction generation ledger
-   * so `#observedGenerations` evictions can never split-brain from `browseCache`.
+   * Read-only single-generation and same-generation consistency check run
+   * inside wire flights before caller chain validation. Verifies against
+   * committed storage, live browse-cache entries (pages, metadata, page-0
+   * anchor, neighbor linkage, and parked cursors), and the bounded
+   * post-eviction generation ledger so `#observedGenerations` evictions can
+   * never split-brain from `browseCache`.
    */
   checkSingleGeneration(page: CatalogPage): void {
     if (this.#closed) return
     const directoryIdText = page.directoryIdText
-    this.#assertMatchesGeneration(
-      this.#store.loadDirectory(directoryIdText)?.generationText,
-      page.generationText,
-    )
-    this.#assertMatchesGeneration(
-      this.#browseCache.knownGeneration(directoryIdText),
-      page.generationText,
-    )
-    this.#assertMatchesGeneration(
-      this.#observedGenerations.get(directoryIdText),
-      page.generationText,
-    )
+    const committed = this.#store.loadDirectory(directoryIdText)
+    if (committed !== undefined) {
+      this.#assertMatchesCommitted(committed, page)
+    }
+    this.#browseCache.assertPageConsistent(page)
+    const observed = this.#observedGenerations.get(directoryIdText)
+    if (observed !== undefined) {
+      assertAnchorMatchesPage(observed, page)
+    }
   }
 
   /**
@@ -380,6 +404,9 @@ export class CatalogState implements CatalogSharedState {
     // Committed storage already owns every page for this directory; never
     // re-populate duplicate entries into the uncommitted browse LRU.
     if (this.#store.loadDirectory(directoryIdText) !== undefined) return true
+    // Validate same-generation cache/cursor invariants BEFORE skip-if-cached or
+    // failure clearing so protocol violations leave store and cache atomic.
+    this.#browseCache.assertPageConsistent(page, options.validator)
     if (options.skipIfCached && this.#browseCache.peekPage(directoryIdText, page.pageIndex) !== undefined) {
       this.#browseCache.clearCursorIfComplete(directoryIdText, options.validator)
       return true
@@ -473,9 +500,19 @@ export class CatalogState implements CatalogSharedState {
     }
   }
 
-  #assertMatchesGeneration(expected: string | undefined, actual: string): void {
-    if (expected !== undefined && expected !== actual) {
+  #assertMatchesCommitted(committed: CommittedDirectory, page: CatalogPage): void {
+    if (committed.generationText !== page.generationText) {
       throw new CatalogProtocolError(SWITCHED_GENERATION_MESSAGE)
+    }
+    if (committed.pageCount !== page.pageCount || committed.omittedCount !== page.omittedCount) {
+      throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+    }
+    if (page.terminal && !equalBytes(committed.terminalCommitment, page.objectCommitment)) {
+      throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+    }
+    const storedPage = this.#store.loadPage(committed, page.pageIndex)
+    if (storedPage !== undefined && !equalBytes(storedPage.objectCommitment, page.objectCommitment)) {
+      throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
     }
   }
 
@@ -484,11 +521,14 @@ export class CatalogState implements CatalogSharedState {
    * in `browseCache`) so hot browsed directories stay in `#observedGenerations`
    * even after eventual browse-cache eviction.
    */
-  #touchObservedGeneration(directoryIdText: string, generationText: string): void {
-    if (this.#closed || generationText === '') return
+  #touchObservedGeneration(directoryIdText: string, anchor: BrowseDirectoryAnchor): void {
+    if (this.#closed || anchor.generationText === '') return
     const observed = this.#observedGenerations.get(directoryIdText)
     if (observed !== undefined) {
-      this.#assertMatchesGeneration(observed, generationText)
+      assertAnchorMatchesAnchor(observed, anchor)
+      if (observed.page0Commitment === undefined && anchor.page0Commitment !== undefined) {
+        observed.page0Commitment = anchor.page0Commitment.slice()
+      }
       this.#observedGenerations.delete(directoryIdText)
       this.#observedGenerations.set(directoryIdText, observed)
       return
@@ -497,7 +537,70 @@ export class CatalogState implements CatalogSharedState {
       const oldest = this.#observedGenerations.keys().next().value
       if (oldest !== undefined) this.#observedGenerations.delete(oldest)
     }
-    this.#observedGenerations.set(directoryIdText, generationText)
+    this.#observedGenerations.set(directoryIdText, {
+      generationText: anchor.generationText,
+      pageCount: anchor.pageCount,
+      omittedCount: anchor.omittedCount,
+      page0Commitment: anchor.page0Commitment?.slice(),
+    })
+  }
+}
+
+function anchorFromPage(page: CatalogPage): BrowseDirectoryAnchor {
+  return {
+    generationText: page.generationText,
+    pageCount: page.pageCount,
+    omittedCount: page.omittedCount,
+    page0Commitment: page.pageIndex === 0 ? page.objectCommitment.slice() : undefined,
+  }
+}
+
+function anchorFromValidator(
+  validator: DirectoryPageChainValidator,
+): BrowseDirectoryAnchor | undefined {
+  if (validator.generationText === '' || validator.pageCount <= 0 || validator.omittedCount === undefined) {
+    return undefined
+  }
+  return {
+    generationText: validator.generationText,
+    pageCount: validator.pageCount,
+    omittedCount: validator.omittedCount,
+    page0Commitment: undefined,
+  }
+}
+
+function assertAnchorMatchesPage(expected: BrowseDirectoryAnchor, page: CatalogPage): void {
+  if (expected.generationText !== page.generationText) {
+    throw new CatalogProtocolError(SWITCHED_GENERATION_MESSAGE)
+  }
+  if (expected.pageCount !== page.pageCount || expected.omittedCount !== page.omittedCount) {
+    throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+  }
+  if (
+    page.pageIndex === 0 &&
+    expected.page0Commitment !== undefined &&
+    !equalBytes(expected.page0Commitment, page.objectCommitment)
+  ) {
+    throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+  }
+}
+
+function assertAnchorMatchesAnchor(
+  expected: BrowseDirectoryAnchor,
+  actual: BrowseDirectoryAnchor,
+): void {
+  if (expected.generationText !== actual.generationText) {
+    throw new CatalogProtocolError(SWITCHED_GENERATION_MESSAGE)
+  }
+  if (expected.pageCount !== actual.pageCount || expected.omittedCount !== actual.omittedCount) {
+    throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+  }
+  if (
+    expected.page0Commitment !== undefined &&
+    actual.page0Commitment !== undefined &&
+    !equalBytes(expected.page0Commitment, actual.page0Commitment)
+  ) {
+    throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
   }
 }
 

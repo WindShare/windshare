@@ -1151,18 +1151,14 @@ describe('narrowed browse fetch result contract', () => {
         syntheticRootId: fixture.descriptor.syntheticRootId,
         checkPageUniqueness: true,
       })
-      const first = await fetcher.fetchInteractivePage(
-        dirText,
-        { directoryId: dir, pageIndex: 0 },
-        {
-          signal: undefined,
-          explicitRetry: false,
-          startEpoch: fetcher.state.directoryEpoch(dirText),
-          validator: firstValidator,
-        },
-      )
+      // Fetch page 0 via non-polluting primary fetch so browseCache stays empty
+      // and brokenPage1 is caught on the joined interactive validation path.
+      const first = await fetcher.fetchPrimaryFirstPage(dir, dirText, {
+        signal: undefined,
+      })
       expect(first.kind).toBe('page')
       if (first.kind !== 'page') throw new Error('expected page 0')
+      fetcher.state.acceptValidatedPage(firstValidator, first.page)
 
       // Launch a continuation pipeline fetch for page 1 (no publishPlan), then join it interactively.
       const pipelinePromise = fetcher.pipelineContinuationPages({
@@ -1183,7 +1179,7 @@ describe('narrowed browse fetch result contract', () => {
           signal: undefined,
           explicitRetry: false,
           startEpoch: fetcher.state.directoryEpoch(dirText),
-          validator: first.validator,
+          validator: firstValidator,
         },
       )
       release.resolve()

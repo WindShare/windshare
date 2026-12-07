@@ -33,12 +33,15 @@ type FetchToken struct {
 }
 
 type parkedCursor struct {
-	cursor     catalog.DirectoryPageCursor
-	generation catalog.DirectoryGeneration
-	nextIndex  uint32
-	startSeq   uint64
-	originSeq  uint64
-	touched    uint64
+	cursor         catalog.DirectoryPageCursor
+	generation     catalog.DirectoryGeneration
+	pageCount      uint32
+	omittedCount   uint64
+	nextIndex      uint32
+	prevCommitment catalog.PageCommitment
+	startSeq       uint64
+	originSeq      uint64
+	touched        uint64
 }
 
 type dirState struct {
@@ -49,6 +52,9 @@ type dirState struct {
 	lastCommitSeq       uint64
 	refreshCommitSeq    uint64
 	pageCount           uint32
+	omittedCount        uint64
+	hasPage0Commitment  bool
+	page0Commitment     catalog.PageCommitment
 
 	inPageCache bool
 	pages       map[uint32]cachedPageEntry
@@ -133,7 +139,7 @@ func (s *Store) Get(directory catalog.DirectoryID, pageIndex uint32) (catalog.Ca
 // entry because their sequence numbers start at 1.
 func (s *Store) SeedPage(page catalog.CatalogPage) bool {
 	directory := page.DirectoryID()
-	if s == nil || directory.IsZero() || page.Generation().IsZero() ||
+	if s == nil || directory.IsZero() || page.Generation().IsZero() || page.Commitment().IsZero() ||
 		page.PageIndex() != 0 || page.PageCount() != 1 || !page.Terminal() {
 		return false
 	}
@@ -146,6 +152,9 @@ func (s *Store) SeedPage(page catalog.CatalogPage) bool {
 	dir.hasGeneration = true
 	dir.generation = page.Generation()
 	dir.pageCount = 1
+	dir.omittedCount = page.OmittedCount()
+	dir.hasPage0Commitment = true
+	dir.page0Commitment = page.Commitment()
 	s.storePagesLocked(dir, []catalog.CatalogPage{page})
 	s.pruneDirLocked(directory)
 	return dir.inPageCache
@@ -245,16 +254,25 @@ func (s *Store) CommitFetch(
 	}
 
 	dir := s.ensureDirLocked(directory)
+	if err := validateFetchedPages(directory, fetched, target); err != nil {
+		s.pruneDirLocked(directory)
+		s.mu.Unlock()
+		return false, err
+	}
+	if err := validateSameGenerationCommit(dir, fetched, target); err != nil {
+		s.pruneDirLocked(directory)
+		s.mu.Unlock()
+		return false, err
+	}
 	if isStaleCommit(dir, token, target.Generation()) {
 		s.pruneDirLocked(directory)
 		s.mu.Unlock()
 		return false, nil
 	}
 
-	isNewest, replacePages := applyCommitMetadata(dir, token, target)
+	isNewest, replacePages := applyCommitMetadata(dir, token, fetched, target)
 	if replacePages {
 		s.clearDirPagesLocked(dir)
-		dir.pageCount = target.PageCount()
 	}
 	s.storePagesLocked(dir, fetched)
 	s.syncPrefetchLocked(dir, target, prefetch, maxPrefetchBytes)
@@ -283,6 +301,7 @@ func isStaleCommit(dir *dirState, token *FetchToken, targetGen catalog.Directory
 func applyCommitMetadata(
 	dir *dirState,
 	token *FetchToken,
+	fetched []catalog.CatalogPage,
 	target catalog.CatalogPage,
 ) (isNewest, replacePages bool) {
 	targetGen := target.Generation()
@@ -294,6 +313,9 @@ func applyCommitMetadata(
 		dir.hasGeneration = true
 		dir.generation = targetGen
 		dir.pageCount = target.PageCount()
+		dir.omittedCount = target.OmittedCount()
+		dir.hasPage0Commitment = false
+		dir.page0Commitment = catalog.PageCommitment{}
 		if token != nil {
 			dir.generationOriginSeq = token.originSeq
 			dir.lastCommitSeq = token.startSeq
@@ -306,10 +328,14 @@ func applyCommitMetadata(
 			dir.lastCommitSeq = token.startSeq
 		}
 	}
+	if fetched[0].PageIndex() == 0 {
+		dir.hasPage0Commitment = true
+		dir.page0Commitment = fetched[0].Commitment()
+	}
 	if token != nil && token.forceRefresh && token.startSeq > dir.refreshCommitSeq {
 		dir.refreshCommitSeq = token.startSeq
 	}
-	replacePages = genChanged || dir.pageCount != target.PageCount() || (token != nil && token.forceRefresh && isNewest)
+	replacePages = genChanged || (token != nil && token.forceRefresh && isNewest)
 	return isNewest, replacePages
 }
 
@@ -370,12 +396,15 @@ func (s *Store) updateParkedCursorLocked(
 		originSeq = token.originSeq
 	}
 	dir.cursor = &parkedCursor{
-		cursor:     cursor,
-		generation: target.Generation(),
-		nextIndex:  nextIndex,
-		startSeq:   startSeq,
-		originSeq:  originSeq,
-		touched:    s.clock,
+		cursor:         cursor,
+		generation:     target.Generation(),
+		pageCount:      target.PageCount(),
+		omittedCount:   target.OmittedCount(),
+		nextIndex:      nextIndex,
+		prevCommitment: target.Commitment(),
+		startSeq:       startSeq,
+		originSeq:      originSeq,
+		touched:        s.clock,
 	}
 	s.cursorCount++
 	return true, toClose

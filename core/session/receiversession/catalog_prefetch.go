@@ -32,6 +32,9 @@ func (runtime *Runtime) RecordPrefetchedDirectory(
 	if !pages[len(pages)-1].Terminal() {
 		return
 	}
+	if !validatePrefetchedDirectoryPages(runtime.descriptor.ShareInstance(), directory, pages) {
+		return
+	}
 	totalBytes := prefetchedPagesBytes(pages)
 	if totalBytes == 0 || totalBytes > MaxPrefetchedDirectoryBytes {
 		return
@@ -114,6 +117,27 @@ func (runtime *Runtime) clearPrefetchedDirectories() {
 	runtime.prefetchedDirs = nil
 	runtime.prefetchedBytes = 0
 	runtime.prefetchMu.Unlock()
+}
+
+func validatePrefetchedDirectoryPages(
+	share catalog.ShareInstance,
+	directory catalog.DirectoryID,
+	pages []catalog.CatalogPage,
+) bool {
+	var validator catalog.DirectoryPageChainValidator
+	for _, page := range pages {
+		if page.ShareInstance() != share || page.DirectoryID() != directory {
+			return false
+		}
+		if err := validator.AcceptPage(page); err != nil {
+			return false
+		}
+	}
+	committed, err := validator.Finish()
+	return err == nil &&
+		committed.ShareInstance() == share &&
+		committed.DirectoryID() == directory &&
+		committed.PageCount() == uint32(len(pages))
 }
 
 func prefetchedPagesBytes(pages []catalog.CatalogPage) uint64 {

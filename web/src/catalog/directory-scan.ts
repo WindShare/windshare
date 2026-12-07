@@ -197,7 +197,7 @@ function deliverCachedPagesFirst(
     scan.deliveredPages.add(page.pageIndex)
     if (scan.onPage(page, undefined) === 'stop') return true
   }
-  return cached.length >= cached[0]!.pageCount
+  return cached.length === cached[0]!.pageCount
 }
 
 function replayCachedScanTail(fetcher: CatalogPageFetcher, scan: ScanState): boolean {

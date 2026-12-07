@@ -48,12 +48,17 @@ async function buildGenerationPages(
   directoryId: Uint8Array<ArrayBuffer>,
   generation: Uint8Array<ArrayBuffer>,
   pageCount: number,
-  options: { readonly entrySeedBase?: number; readonly sizeMultiplier?: bigint } = {},
+  options: {
+    readonly entrySeedBase?: number
+    readonly sizeMultiplier?: bigint
+    readonly omittedCount?: bigint
+  } = {},
 ): Promise<readonly SealedCatalogPage[]> {
   const pages: SealedCatalogPage[] = []
   let previousCommitment: Uint8Array<ArrayBuffer> = new Uint8Array(32)
   const seedBase = options.entrySeedBase ?? 0x80
   const sizeMultiplier = options.sizeMultiplier ?? 100n
+  const omittedCount = options.omittedCount ?? 0n
   for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
     const entryId = makeFileId(seedBase + pageIndex, directoryId[0] ?? 1, pageIndex)
     const sealed = await fixture.sealPage({
@@ -62,7 +67,7 @@ async function buildGenerationPages(
       pageIndex,
       pageCount,
       previousCommitment,
-      omittedCount: 0n,
+      omittedCount,
       entries: [{
         kind: 'file',
         id: entryId,
@@ -298,6 +303,136 @@ describe('catalog single-generation invariant', () => {
       expect(fetched).toEqual([0, 1, 2, 0, 3])
     } finally {
       coordinator.close()
+      fixture.close()
+    }
+  })
+
+  it('invokes failProtocol on same-generation fork splicing and metadata mutations across LRU eviction', async () => {
+    const fixture = createSignedCatalogFixture()
+    const caseSeeds = {
+      'fork-splice': 0xb1,
+      'page-count-mutation': 0xb2,
+      'omitted-count-mutation': 0xb3,
+      'post-full-eviction-page0': 0xb4,
+    } as const
+    const runEquivocationCase = async (
+      mode: keyof typeof caseSeeds,
+    ) => {
+      const seed = caseSeeds[mode]
+      const dirId = signedCatalogIdentity(seed)
+      const otherDirId = signedCatalogIdentity(seed + 0x10)
+      const generation = signedCatalogIdentity(seed + 0x20)
+      const forkA = await buildGenerationPages(fixture, dirId, generation, 3, {
+        entrySeedBase: 0x10,
+        sizeMultiplier: 100n,
+        omittedCount: 0n,
+      })
+      let equivocated: readonly SealedCatalogPage[]
+      if (mode === 'page-count-mutation') {
+        equivocated = await buildGenerationPages(fixture, dirId, generation, 1, { entrySeedBase: 0x50 })
+      } else if (mode === 'omitted-count-mutation') {
+        equivocated = await buildGenerationPages(fixture, dirId, generation, 3, { entrySeedBase: 0x50, omittedCount: 2n })
+      } else {
+        equivocated = await buildGenerationPages(fixture, dirId, generation, 3, { entrySeedBase: 0x50, sizeMultiplier: 200n })
+      }
+      const otherPages = await buildGenerationPages(fixture, otherDirId, signedCatalogIdentity(seed + 0x30), 1, {
+        entrySeedBase: 0x70,
+      })
+      const protocolFailures: unknown[] = []
+      let serveEquivocated = false
+
+      const client = new CatalogClient({
+        descriptor: fixture.descriptor,
+        store: new MemoryCatalogPageStore(),
+        // Retain at most 1 single-entry page so page 1 evicts page 0 while keeping page 1 + cursor@2.
+        browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 1 },
+        operations: {
+          fetchPage: async (request) => {
+            if (request.directoryId[0] === otherDirId[0]) return otherPages[request.pageIndex]!.object
+            return (serveEquivocated ? equivocated : forkA)[request.pageIndex]!.object
+          },
+          failProtocol: async (reason) => {
+            protocolFailures.push(reason)
+          },
+        },
+      })
+
+      const session = client.createBrowseSession()
+      try {
+        await session.browsePage(dirId, 0)
+        if (mode === 'post-full-eviction-page0') {
+          await session.browsePage(otherDirId, 0)
+          expect(cachedPageIndicesViaSession(client, dirId, 2)).toEqual([])
+        } else {
+          await session.browsePage(dirId, 1)
+          expect(peekCachedPageViaSession(client, dirId, 0)).toBeUndefined()
+          expect(peekCachedPageViaSession(client, dirId, 1)?.pageIndex).toBe(1)
+        }
+
+        serveEquivocated = true
+        await expect(session.browsePage(dirId, 0)).rejects.toBeInstanceOf(CatalogClientError)
+        expect(protocolFailures).toHaveLength(1)
+        expect(protocolFailures[0]).toBeInstanceOf(CatalogProtocolError)
+        expect(cachedPageIndicesViaSession(client, dirId, 2)).toEqual([])
+      } finally {
+        session.cancel()
+        client.close()
+      }
+    }
+
+    try {
+      await runEquivocationCase('fork-splice')
+      await runEquivocationCase('page-count-mutation')
+      await runEquivocationCase('omitted-count-mutation')
+      await runEquivocationCase('post-full-eviction-page0')
+    } finally {
+      fixture.close()
+    }
+  })
+
+  it('intercepts same-generation chain violations during non-polluting scans when a neighbor is cached', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0xbc)
+    const generation = signedCatalogIdentity(0xcc)
+    const forkA = await buildGenerationPages(fixture, dirId, generation, 3, { entrySeedBase: 0x10 })
+    const forkB = await buildGenerationPages(fixture, dirId, generation, 3, { entrySeedBase: 0x50 })
+    const protocolFailures: unknown[] = []
+    let serveForkB = false
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      browseCacheLimits: { maxBytes: 2 * 1024, maxCursors: 2 },
+      operations: {
+        fetchPage: async (request) => (serveForkB ? forkB : forkA)[request.pageIndex]!.object,
+        failProtocol: async (reason) => {
+          protocolFailures.push(reason)
+        },
+      },
+    })
+
+    const session = client.createBrowseSession()
+    try {
+      await session.browsePage(dirId, 0)
+      await session.browsePage(dirId, 1)
+      expect(peekCachedPageViaSession(client, dirId, 0)).toBeUndefined()
+      expect(peekCachedPageViaSession(client, dirId, 1)?.pageIndex).toBe(1)
+
+      serveForkB = true
+      const delivered: number[] = []
+      await expect(
+        client.scanDirectoryUnordered(dirId, (page) => {
+          delivered.push(page.pageIndex)
+          return 'continue'
+        }),
+      ).rejects.toBeInstanceOf(CatalogClientError)
+      // Cached page 1 was delivered before remote fetch; equivocated page 0 never reached the visitor.
+      expect(delivered).toEqual([1])
+      expect(protocolFailures).toHaveLength(1)
+      expect(protocolFailures[0]).toBeInstanceOf(CatalogProtocolError)
+    } finally {
+      session.cancel()
+      client.close()
       fixture.close()
     }
   })

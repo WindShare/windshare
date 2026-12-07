@@ -120,6 +120,11 @@ func (s *Store) completePagesLocked(
 		}
 		pages[index] = cached.page
 	}
+	// Verify full hash-chain linkage before publishing pages assembled across
+	// separate browse fetches into transfer prefetch.
+	if !validateCompletePageChain(dir.directory, generation, pages) {
+		return nil, false
+	}
 	return pages, true
 }
 

@@ -1,10 +1,22 @@
+import { equalBytes } from '../crypto/bytes'
 import { CatalogProtocolError } from './errors'
-import type { DirectoryPageChainValidator } from './page-validator'
+import {
+  compareUtf8Bytes,
+  type DirectoryPageChainValidator,
+} from './page-validator'
 import {
   CATALOG_PAGE_ENTRIES,
   MAX_CATALOG_PAYLOAD_BYTES,
   type CatalogPage,
 } from './records'
+
+const ZERO_COMMITMENT = new Uint8Array(32)
+const SWITCHED_GENERATION_MESSAGE =
+  'Catalog directory switched generation within the same share instance'
+const SPLICED_PAGE_CHAIN_MESSAGE =
+  'Catalog page chain has a gap or generation splice'
+const UNORDERED_ENTRIES_MESSAGE =
+  'Catalog entries are not in strict canonical-name order'
 
 export const DEFAULT_BROWSE_CACHE_MAX_BYTES = 16 * 1024 * 1024
 // Parked cursors hold O(1) chain state (~hundreds of bytes), so keeping up to
@@ -44,10 +56,19 @@ interface CachedBrowsePage {
   readonly bytes: number
 }
 
+export interface BrowseDirectoryAnchor {
+  readonly generationText: string
+  readonly pageCount: number
+  readonly omittedCount: bigint
+  readonly page0Commitment: Uint8Array<ArrayBuffer> | undefined
+}
+
 interface BrowseDirectoryEntry {
   readonly directoryIdText: string
   generationText: string
   pageCount: number
+  omittedCount: bigint
+  page0Commitment: Uint8Array<ArrayBuffer> | undefined
   readonly pages: Map<number, CachedBrowsePage>
   bytes: number
 }
@@ -132,14 +153,46 @@ export class CatalogBrowseCache {
   }
 
   /**
+   * Returns the O(1) immutable generation invariants currently pinned by any
+   * retained page or parked cursor for `directoryIdText` without perturbing
+   * LRU recency.
+   */
+  knownAnchor(directoryIdText: string): BrowseDirectoryAnchor | undefined {
+    const dir = this.#dirs.get(directoryIdText)
+    if (dir === undefined || dir.generationText === '') return undefined
+    if (dir.pages.size === 0 && !this.#cursorLru.has(directoryIdText)) return undefined
+    return {
+      generationText: dir.generationText,
+      pageCount: dir.pageCount,
+      omittedCount: dir.omittedCount,
+      page0Commitment: dir.page0Commitment?.slice(),
+    }
+  }
+
+  /**
    * Returns the authenticated generation currently pinned by any retained page
    * or parked cursor for `directoryIdText` without perturbing LRU recency.
    */
   knownGeneration(directoryIdText: string): string | undefined {
-    const dir = this.#dirs.get(directoryIdText)
-    if (dir === undefined || dir.generationText === '') return undefined
-    if (dir.pages.size === 0 && !this.#cursorLru.has(directoryIdText)) return undefined
-    return dir.generationText
+    return this.knownAnchor(directoryIdText)?.generationText
+  }
+
+  /**
+   * Verifies without mutating cache state that `page` (and optional `validator`)
+   * is consistent with the directory's pinned generation invariants, page-0
+   * anchor, resident same-index / adjacent pages, and parked cursor boundary.
+   */
+  assertPageConsistent(
+    page: CatalogPage,
+    validator?: DirectoryPageChainValidator,
+  ): void {
+    if (validator !== undefined) {
+      assertValidatorMatchesPage(validator, page)
+    }
+    const dir = this.#dirs.get(page.directoryIdText)
+    if (dir === undefined || dir.generationText === '') return
+    if (dir.pages.size === 0 && !this.#cursorLru.has(page.directoryIdText)) return
+    this.#assertConsistentWithDir(dir, page)
   }
 
   /**
@@ -160,6 +213,7 @@ export class CatalogBrowseCache {
    * disturbing cursor state (e.g., retaining immediate predecessor page `k - 1`).
    */
   recordPage(page: CatalogPage, validator?: DirectoryPageChainValidator): void {
+    this.assertPageConsistent(page, validator)
     const dir = this.#prepareDirForPage(page)
     this.#storePage(dir, page)
     if (validator !== undefined) {
@@ -209,6 +263,8 @@ export class CatalogBrowseCache {
         directoryIdText,
         generationText: '',
         pageCount: 0,
+        omittedCount: 0n,
+        page0Commitment: undefined,
         pages: new Map(),
         bytes: 0,
       }
@@ -217,23 +273,59 @@ export class CatalogBrowseCache {
     return dir
   }
 
-  #prepareDirForPage(page: CatalogPage): BrowseDirectoryEntry {
-    const existing = this.#dirs.get(page.directoryIdText)
+  #assertConsistentWithDir(dir: BrowseDirectoryEntry, page: CatalogPage): void {
     // Defensive container invariant: `BrowseDirectoryEntry.pages` is keyed only
-    // by `pageIndex` (without generation), so reject cross-generation writes
-    // directly here even though `CatalogState` also enforces the share-wide rule.
+    // by `pageIndex`, so enforce both cross-generation rejection and immutable
+    // same-generation chain/metadata consistency before any cache mutation.
+    if (dir.generationText !== page.generationText) {
+      throw new CatalogProtocolError(SWITCHED_GENERATION_MESSAGE)
+    }
+    if (dir.pageCount !== page.pageCount || dir.omittedCount !== page.omittedCount) {
+      throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+    }
+    if (
+      page.pageIndex === 0 &&
+      dir.page0Commitment !== undefined &&
+      !equalBytes(dir.page0Commitment, page.objectCommitment)
+    ) {
+      throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+    }
+    const existing = dir.pages.get(page.pageIndex)
     if (
       existing !== undefined &&
-      existing.generationText !== '' &&
-      existing.generationText !== page.generationText
+      !equalBytes(existing.page.objectCommitment, page.objectCommitment)
     ) {
-      throw new CatalogProtocolError(
-        'Catalog directory switched generation within the same share instance',
-      )
+      throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+    }
+    if (page.pageIndex > 0) {
+      const left = dir.pages.get(page.pageIndex - 1)
+      if (left !== undefined) {
+        assertAdjacentPageLinkage(left.page, page)
+      }
+    }
+    const right = dir.pages.get(page.pageIndex + 1)
+    if (right !== undefined) {
+      assertAdjacentPageLinkage(page, right.page)
+    }
+    const parked = this.#cursorLru.get(dir.directoryIdText)
+    if (parked !== undefined) {
+      assertPageConsistentWithCursor(page, parked)
+    }
+  }
+
+  #prepareDirForPage(page: CatalogPage): BrowseDirectoryEntry {
+    const existing = this.#dirs.get(page.directoryIdText)
+    if (existing !== undefined && existing.generationText !== '') {
+      if (page.pageIndex === 0 && existing.page0Commitment === undefined) {
+        existing.page0Commitment = page.objectCommitment.slice()
+      }
+      return existing
     }
     const dir = existing ?? this.#ensureDir(page.directoryIdText)
     dir.generationText = page.generationText
     dir.pageCount = page.pageCount
+    dir.omittedCount = page.omittedCount
+    dir.page0Commitment = page.pageIndex === 0 ? page.objectCommitment.slice() : undefined
     return dir
   }
 
@@ -312,9 +404,19 @@ export class CatalogBrowseCache {
 
   #hasContiguousPrefix(dir: BrowseDirectoryEntry, pageCount: number): boolean {
     if (pageCount <= 0 || dir.pages.size < pageCount) return false
+    let expectedPrev: Uint8Array = ZERO_COMMITMENT
     for (let index = 0; index < pageCount; index += 1) {
       const cached = dir.pages.get(index)
-      if (cached === undefined || cached.page.generationText !== dir.generationText) return false
+      if (
+        cached === undefined ||
+        cached.page.generationText !== dir.generationText ||
+        cached.page.pageCount !== dir.pageCount ||
+        cached.page.omittedCount !== dir.omittedCount ||
+        !equalBytes(cached.page.previousCommitment, expectedPrev)
+      ) {
+        return false
+      }
+      expectedPrev = cached.page.objectCommitment
     }
     return true
   }
@@ -361,6 +463,63 @@ export class CatalogBrowseCache {
     if (dir.pages.size === 0 && !this.#cursorLru.has(dir.directoryIdText)) {
       this.#dirs.delete(dir.directoryIdText)
     }
+  }
+}
+
+function assertAdjacentPageLinkage(left: CatalogPage, right: CatalogPage): void {
+  if (!equalBytes(right.previousCommitment, left.objectCommitment)) {
+    throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+  }
+  const leftLast = left.entries.at(-1)
+  const rightFirst = right.entries[0]
+  if (
+    leftLast !== undefined &&
+    rightFirst !== undefined &&
+    compareUtf8Bytes(leftLast.name, rightFirst.name) >= 0
+  ) {
+    throw new CatalogProtocolError(UNORDERED_ENTRIES_MESSAGE)
+  }
+}
+
+function assertPageConsistentWithCursor(
+  page: CatalogPage,
+  cursor: DirectoryPageChainValidator,
+): void {
+  if (cursor.generationText !== page.generationText) {
+    throw new CatalogProtocolError(SWITCHED_GENERATION_MESSAGE)
+  }
+  if (cursor.pageCount !== page.pageCount || cursor.omittedCount !== page.omittedCount) {
+    throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+  }
+  if (
+    cursor.nextPageIndex > 0 &&
+    page.pageIndex === cursor.nextPageIndex - 1 &&
+    !cursor.matchesPreviousCommitment(page.objectCommitment)
+  ) {
+    throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+  }
+  if (
+    page.pageIndex === cursor.nextPageIndex &&
+    !cursor.matchesPreviousCommitment(page.previousCommitment)
+  ) {
+    throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
+  }
+}
+
+function assertValidatorMatchesPage(
+  validator: DirectoryPageChainValidator,
+  page: CatalogPage,
+): void {
+  if (validator.generationText !== page.generationText) {
+    throw new CatalogProtocolError(SWITCHED_GENERATION_MESSAGE)
+  }
+  if (
+    validator.pageCount !== page.pageCount ||
+    validator.omittedCount !== page.omittedCount ||
+    validator.nextPageIndex !== page.pageIndex + 1 ||
+    !validator.matchesPreviousCommitment(page.objectCommitment)
+  ) {
+    throw new CatalogProtocolError(SPLICED_PAGE_CHAIN_MESSAGE)
   }
 }
 

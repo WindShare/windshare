@@ -29,11 +29,21 @@ function makeEntry(seed: number, name: string): CatalogEntry {
 function makeChain(
   directoryIdText: string,
   pageCount: number,
-  options: { readonly generationText?: string; readonly generationByte?: number; readonly encodedBytes?: number } = {},
+  options: {
+    readonly generationText?: string
+    readonly generationByte?: number
+    readonly encodedBytes?: number
+    readonly commitmentSeed?: number
+    readonly omittedCount?: bigint
+    readonly entryNamePrefix?: string
+  } = {},
 ): readonly { readonly page: CatalogPage; readonly validator: DirectoryPageChainValidator }[] {
   const generationByte = options.generationByte ?? 1
   const generationText = options.generationText ?? `gen-${generationByte}`
   const encodedBytes = options.encodedBytes ?? 256
+  const commitmentSeed = options.commitmentSeed ?? generationByte
+  const omittedCount = options.omittedCount ?? 0n
+  const entryNamePrefix = options.entryNamePrefix ?? 'entry'
   const directoryId = new Uint8Array(16)
   directoryId[0] = 1
   const generation = new Uint8Array(16)
@@ -49,7 +59,7 @@ function makeChain(
   let previousCommitment: Uint8Array<ArrayBuffer> = new Uint8Array(32)
   for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
     const commitment = new Uint8Array(32)
-    commitment[0] = generationByte
+    commitment[0] = commitmentSeed
     commitment[1] = pageIndex + 1
     const page: CatalogPage = {
       shareInstance,
@@ -61,8 +71,8 @@ function makeChain(
       pageCount,
       terminal: pageIndex + 1 === pageCount,
       previousCommitment,
-      entries: [makeEntry(pageIndex + 1, `entry-${String(pageIndex).padStart(4, '0')}.txt`)],
-      omittedCount: 0n,
+      entries: [makeEntry(pageIndex + 1, `${entryNamePrefix}-${String(pageIndex).padStart(4, '0')}.txt`)],
+      omittedCount,
       objectCommitment: commitment,
       encodedBytes,
     }
@@ -316,6 +326,63 @@ describe('CatalogBrowseCache', () => {
 
     completeCache.recordPage(dirB[1]!.page)
     expect(completeCache.cursorCount).toBe(0)
+  })
+
+  it('rejects same-generation fork splicing, metadata mutation, and cursor boundary mismatches without mutating cache state', () => {
+    const forkA = makeChain('dir', 3, {
+      generationText: 'gen-1',
+      generationByte: 1,
+      commitmentSeed: 0x11,
+      encodedBytes: 256,
+    })
+    const forkB = makeChain('dir', 3, {
+      generationText: 'gen-1',
+      generationByte: 1,
+      commitmentSeed: 0x22,
+      encodedBytes: 256,
+    })
+    const mutatedPageCount = makeChain('dir', 1, {
+      generationText: 'gen-1',
+      generationByte: 1,
+      commitmentSeed: 0x33,
+      encodedBytes: 256,
+    })
+    const mutatedOmitted = makeChain('dir', 3, {
+      generationText: 'gen-1',
+      generationByte: 1,
+      commitmentSeed: 0x44,
+      omittedCount: 2n,
+      encodedBytes: 256,
+    })
+    const pageBytes = catalogBrowsePageCharge(forkA[0]!.page)
+    // Fit 1 page so recording page 1 evicts page 0 while retaining page 1 and cursor@2.
+    const cache = new CatalogBrowseCache({ maxBytes: pageBytes, maxCursors: 2 })
+    cache.recordPage(forkA[0]!.page, forkA[0]!.validator)
+    cache.recordPage(forkA[1]!.page, forkA[1]!.validator)
+    expect(cache.peekPage('dir', 0)).toBeUndefined()
+    expect(cache.peekPage('dir', 1)?.objectCommitment[0]).toBe(0x11)
+
+    // Rewinding to evicted page 0 with a same-generation fork, mutated pageCount, or mutated omittedCount must fail atomically.
+    expect(() => cache.recordPage(forkB[0]!.page, forkB[0]!.validator)).toThrow(CatalogProtocolError)
+    expect(() => cache.recordPage(mutatedPageCount[0]!.page, mutatedPageCount[0]!.validator)).toThrow(CatalogProtocolError)
+    expect(() => cache.recordPage(mutatedOmitted[0]!.page, mutatedOmitted[0]!.validator)).toThrow(CatalogProtocolError)
+    // Same-index commitment mismatch and broken next-page chain against parked cursor@2 must also fail atomically.
+    expect(() => cache.recordPage(forkB[1]!.page, forkB[1]!.validator)).toThrow(CatalogProtocolError)
+    expect(() => cache.recordPage(forkB[2]!.page, forkB[2]!.validator)).toThrow(CatalogProtocolError)
+
+    // Cache, metadata, and parked cursor remain intact on fork A.
+    expect(cache.knownPageCount('dir')).toBe(3)
+    expect(cache.peekPage('dir', 0)).toBeUndefined()
+    expect(cache.peekPage('dir', 1)?.objectCommitment[0]).toBe(0x11)
+    expect(cache.getCursorFor('dir', 2)?.nextPageIndex).toBe(2)
+
+    // Cursor-only directory (page exceeds maxBytes) still pins page0Commitment and cursor boundary.
+    const cursorOnlyCache = new CatalogBrowseCache({ maxBytes: 128, maxCursors: 2 })
+    cursorOnlyCache.recordPage(forkA[0]!.page, forkA[0]!.validator)
+    expect(cursorOnlyCache.peekPage('dir', 0)).toBeUndefined()
+    expect(() => cursorOnlyCache.recordPage(forkB[0]!.page, forkB[0]!.validator)).toThrow(CatalogProtocolError)
+    expect(() => cursorOnlyCache.recordPage(forkB[1]!.page, forkB[1]!.validator)).toThrow(CatalogProtocolError)
+    expect(cursorOnlyCache.getCursorFor('dir', 1)?.nextPageIndex).toBe(1)
   })
 
   it('rejects non-positive or non-integer limits', () => {

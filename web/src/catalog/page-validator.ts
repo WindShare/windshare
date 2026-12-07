@@ -189,6 +189,15 @@ export class DirectoryPageChainValidator {
   }
 
   /**
+   * Reports whether `commitment` equals the hash of page `nextPageIndex - 1`
+   * (or the all-zero genesis commitment when `nextPageIndex === 0`) without
+   * exposing mutable internal buffer state.
+   */
+  matchesPreviousCommitment(commitment: Uint8Array): boolean {
+    return equalBytes(this.#previousCommitment, commitment)
+  }
+
+  /**
    * Returns an isolated O(1) copy so concurrent or failed browse steps cannot
    * mutate a cursor parked in CatalogBrowseCache.
    */
