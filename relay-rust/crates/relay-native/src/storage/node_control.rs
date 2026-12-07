@@ -305,14 +305,7 @@ impl Database {
             params![slot, issuer.as_slice()],
         )?;
         write_usage_cursor(&transaction, issuer, acknowledged_seq)?;
-        let has_more = transaction
-            .query_row(
-                "SELECT 1 FROM usage_outbox WHERE issuer=?1 LIMIT 1",
-                [issuer.as_slice()],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
+        let has_more = has_pending_usage(&transaction, issuer)?;
         transaction.commit()?;
         drop(connection);
         Ok(has_more)
@@ -408,14 +401,14 @@ fn read_usage_cursor(db: &Connection, issuer: Issuer) -> Result<Option<u64>> {
 }
 
 fn has_pending_usage(db: &Connection, issuer: Issuer) -> Result<bool> {
-    let exists: Option<i64> = db
+    Ok(db
         .query_row(
-            "SELECT slot FROM usage_outbox WHERE issuer=?1 ORDER BY slot LIMIT 1",
+            "SELECT 1 FROM usage_outbox WHERE issuer=?1 LIMIT 1",
             [issuer.as_slice()],
-            |row| row.get(0),
+            |_| Ok(()),
         )
-        .optional()?;
-    Ok(exists.is_some())
+        .optional()?
+        .is_some())
 }
 
 fn stamp_usage_batch(
