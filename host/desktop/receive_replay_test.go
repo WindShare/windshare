@@ -683,12 +683,21 @@ func TestReceiveResumeAndRedownloadReplaySemantics(t *testing.T) {
 		startRequests  []engine.ReceiveRequest
 		tasks          []*fakeReceiveTask
 		shareInstance  catalog.ShareInstance
+		idempotentLogs []map[string]any
 	)
 	app := newApplication("sess", dependencies{
 		defaultFrontend: "https://front.example",
 		load:            func() (relayconfig.Config, error) { return configured(), nil },
 		close:           func(context.Context) error { session.Close(); return nil },
-		log:             func(string, any) {},
+		log: func(event string, data any) {
+			if event == "host.receive_command_idempotent" {
+				if fields, ok := data.(map[string]any); ok {
+					mu.Lock()
+					idempotentLogs = append(idempotentLogs, fields)
+					mu.Unlock()
+				}
+			}
+		},
 		openReceiveSession: func(_ context.Context, _ engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
 			session.markConnected(rootID)
 			mu.Lock()
@@ -866,7 +875,7 @@ func TestReceiveResumeAndRedownloadReplaySemantics(t *testing.T) {
 		t.Fatal("redownload with different connectivity while running must fail")
 	}
 
-	// Finish dl-1 as Completed; replayed resume must be an idempotent no-op.
+	// Finish dl-1 as Completed; replayed resume and redownload must be idempotent no-ops.
 	mu.Lock()
 	redownloadTask := tasks[2]
 	mu.Unlock()
@@ -888,6 +897,29 @@ func TestReceiveResumeAndRedownloadReplaySemantics(t *testing.T) {
 	})
 	if res := app.execute(resumeReq); res.Error != nil || res.Snapshot.Revision != completedSnap.Revision {
 		t.Fatalf("replay resume after completion failed: %+v", res)
+	}
+	if res := app.execute(redownloadReq); res.Error != nil || res.Snapshot.Revision != completedSnap.Revision ||
+		len(res.Snapshot.Receives) != 1 || res.Snapshot.Receives[0].State != ReceiveTransferCompleted {
+		t.Fatalf("replay redownload after completion failed: %+v", res)
+	}
+	if res := app.execute(Request{ID: "13a", Command: "receive_redownload", OperationID: "dl-1"}); res.Error != nil || res.Snapshot.Revision != completedSnap.Revision {
+		t.Fatalf("replay redownload without override after completion failed: %+v", res)
+	}
+	if res := app.execute(Request{
+		ID:          "13b",
+		Command:     "receive_redownload",
+		OperationID: "dl-1",
+		Receive:     &ReceiveInput{Connectivity: "p2p-only"},
+	}); res.Error != nil || res.Snapshot.Revision != completedSnap.Revision {
+		t.Fatalf("replay redownload with different connectivity after completion failed: %+v", res)
+	}
+	if res := app.execute(Request{
+		ID:          "13c",
+		Command:     "receive_redownload",
+		OperationID: "dl-1",
+		Receive:     &ReceiveInput{Connectivity: "invalid-mode"},
+	}); res.Error == nil {
+		t.Fatal("redownload with invalid connectivity on completed transfer must still reject")
 	}
 
 	// Retained promotion replay: first resume promotes retained op, replay while running stays idempotent.
@@ -914,18 +946,33 @@ func TestReceiveResumeAndRedownloadReplaySemantics(t *testing.T) {
 	mu.Lock()
 	totalStarts := len(startRequests)
 	totalDiscards := discardCalls
+	var sawRedownloadCompletedLog bool
+	for _, entry := range idempotentLogs {
+		if entry["command"] == "receive_redownload" &&
+			entry["reason"] == "already_completed" &&
+			entry["state"] == ReceiveTransferCompleted {
+			sawRedownloadCompletedLog = true
+			break
+		}
+	}
 	mu.Unlock()
 	if totalStarts != 4 || totalDiscards != 1 {
 		t.Fatalf("unexpected side effects: starts=%d (want 4), discards=%d (want 1)", totalStarts, totalDiscards)
 	}
+	if !sawRedownloadCompletedLog {
+		t.Fatal("expected host.receive_command_idempotent log for receive_redownload already_completed")
+	}
 
-	// Even after the share stops, replaying resume on an already-Completed row stays an idempotent no-op.
+	// Even after the share stops, replaying resume or redownload on an already-Completed row stays an idempotent no-op.
 	app.mu.Lock()
 	app.markShareInstanceStoppedLocked(shareInstance)
 	stoppedCompletedRev := app.snapshotLocked().Revision
 	app.mu.Unlock()
 	if res := app.execute(resumeReq); res.Error != nil || res.Snapshot.Revision != stoppedCompletedRev {
 		t.Fatalf("replay resume on completed transfer after share stop failed: %+v", res)
+	}
+	if res := app.execute(redownloadReq); res.Error != nil || res.Snapshot.Revision != stoppedCompletedRev {
+		t.Fatalf("replay redownload on completed transfer after share stop failed: %+v", res)
 	}
 }
 

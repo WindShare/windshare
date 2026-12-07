@@ -188,6 +188,10 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 		a.logReceiveCommandIdempotent("receive_redownload", request.OperationID, "already_running_redownload", tr.state)
 		return nil
 	}
+	if tr.state == ReceiveTransferCompleted {
+		a.logReceiveCommandIdempotent("receive_redownload", request.OperationID, "already_completed", tr.state)
+		return nil
+	}
 	if err := a.checkReceiveRestartableLocked(tr, "share has ended"); err != nil {
 		return err
 	}
