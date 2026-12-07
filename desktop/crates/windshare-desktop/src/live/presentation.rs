@@ -62,13 +62,17 @@ impl Desktop {
         let model = session.controller(cx).model();
         let operation = model.operations.iter().find(|op| op.id == operation_id)?;
         session.interaction_epoch += 1;
-        session.picking = false;
-        #[cfg(windows)]
-        {
-            session.picker = None;
-        }
+        let epoch = session.interaction_epoch;
         session.quit_state = QuitState::Running;
         session.error = None;
+        if let Some(token) = self.picker.cancel() {
+            tracing::info!(
+                event = "desktop.picker_preempted",
+                picker_token = token.as_u64(),
+                epoch,
+                operation = operation_id
+            );
+        }
         windshare_ui::dismiss_prompts(cx);
         let existing = self.shares.iter().position(|share| matches!(&share.source, ShareSource::Native { operation_id: id } if id == operation_id));
         let index = if let Some(index) = existing {

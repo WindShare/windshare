@@ -9,6 +9,7 @@ mod session;
 
 pub use host_store::{HostChange, HostStore, host_share_running, host_share_state};
 pub use projection::byte_size;
+pub use selection::NativePickerSlot;
 pub use session::{PREVIEW_DEFAULT_FRONTEND, Runtime};
 
 use crate::desktop::Desktop;

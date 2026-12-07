@@ -9,98 +9,303 @@ use gpui::{Context, Window};
 use std::path::PathBuf;
 use windshare_activation::{Activation, EntrySource, ShareIntent};
 
+#[cfg(windows)]
+pub type NativePickerHandle = windshare_activation::windows::picker::Picker;
+#[cfg(not(windows))]
+pub type NativePickerHandle = ();
+
+pub type NativePickerSlot = PickerSlot<NativePickerHandle>;
+type PickerResult = Result<Option<Vec<PathBuf>>, String>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickerToken(u64);
+
+impl PickerToken {
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+struct ActivePicker<H> {
+    token: PickerToken,
+    _handle: H,
+}
+
+/// Owns the single modal OS file/folder dialog attached to a desktop window.
+///
+/// Pairing occupancy with the OS cancellation handle makes it impossible to
+/// drop a Windows dialog early in `--preview` mode or let a late callback from
+/// a preempted dialog clear or drop a newer picker.
+pub struct PickerSlot<H> {
+    next_token: u64,
+    active: Option<ActivePicker<H>>,
+}
+
+impl<H> PickerSlot<H> {
+    pub const fn new() -> Self {
+        Self {
+            next_token: 0,
+            active: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub const fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Starts a picker only while the slot is idle, atomically retaining its OS
+    /// handle alongside a unique token.
+    pub fn open<R, E>(
+        &mut self,
+        start: impl FnOnce() -> Result<(H, R), E>,
+    ) -> Result<Option<(PickerToken, R)>, E> {
+        if self.active.is_some() {
+            return Ok(None);
+        }
+        let (handle, receiver) = start()?;
+        self.next_token += 1;
+        let token = PickerToken(self.next_token);
+        self.active = Some(ActivePicker {
+            token,
+            _handle: handle,
+        });
+        Ok(Some((token, receiver)))
+    }
+
+    /// Releases the slot only when `token` still owns it, returning whether
+    /// this completion may apply its outcome.
+    pub fn finish(&mut self, token: PickerToken) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.token == token)
+        {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Preempts any active picker, dropping its OS handle so a modal dialog
+    /// cannot block foreground presentation, and returns the invalidated token.
+    pub fn cancel(&mut self) -> Option<PickerToken> {
+        self.active.take().map(|active| active.token)
+    }
+}
+
+impl<H> Default for PickerSlot<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PickerKind {
+    ShareFiles,
+    ShareFolders,
+    SaveDirectory,
+}
+
+const fn share_selection_still_current(
+    opened_epoch: u64,
+    current_epoch: u64,
+    opened_generation: u64,
+    current_generation: u64,
+) -> bool {
+    current_epoch == opened_epoch && current_generation == opened_generation
+}
+
+const fn save_directory_still_current(opened_epoch: Option<u64>, current_epoch: u64) -> bool {
+    match opened_epoch {
+        Some(expected) => current_epoch == expected,
+        None => true,
+    }
+}
+
+#[cfg(windows)]
+fn open_platform_picker(
+    kind: PickerKind,
+    title: String,
+    window: &Window,
+    _cx: &Context<Desktop>,
+) -> Result<
+    (
+        NativePickerHandle,
+        impl Future<Output = PickerResult> + use<>,
+    ),
+    String,
+> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windshare_activation::windows::picker::{Picker, PickerMode};
+
+    let owner = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+        _ => 0,
+    };
+    let mode = match kind {
+        PickerKind::ShareFiles => PickerMode::ShareFiles,
+        PickerKind::ShareFolders => PickerMode::ShareFolders,
+        PickerKind::SaveDirectory => PickerMode::SaveDirectory,
+    };
+    let (picker, receiver) =
+        Picker::start(owner, mode, title).map_err(|error| error.to_string())?;
+    Ok((picker, async move {
+        receiver
+            .recv()
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(std::convert::identity)
+    }))
+}
+
+#[cfg(not(windows))]
+// Keep the same fallible signature as Windows `Picker::start`.
+#[allow(clippy::unnecessary_wraps)]
+fn open_platform_picker(
+    kind: PickerKind,
+    title: String,
+    _window: &Window,
+    cx: &Context<Desktop>,
+) -> Result<
+    (
+        NativePickerHandle,
+        impl Future<Output = PickerResult> + use<>,
+    ),
+    String,
+> {
+    let options = match kind {
+        PickerKind::ShareFiles => PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(title.into()),
+        },
+        PickerKind::ShareFolders => PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some(title.into()),
+        },
+        PickerKind::SaveDirectory => PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(title.into()),
+        },
+    };
+    let selection = cx.prompt_for_paths(options);
+    Ok(((), async move {
+        selection
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|value| value.map_err(|error| error.to_string()))
+    }))
+}
+
 impl Desktop {
+    fn open_picker(
+        &mut self,
+        kind: PickerKind,
+        title: String,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<(PickerToken, impl Future<Output = PickerResult> + use<>)> {
+        match self
+            .picker
+            .open(|| open_platform_picker(kind, title, window, cx))
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                tracing::warn!(event = "desktop.picker_open_failed", ?kind, %error);
+                if let Runtime::Native(session) = &mut self.runtime {
+                    session.error = Some(error);
+                }
+                None
+            }
+        }
+    }
+
     pub fn choose_native(&mut self, folders: bool, window: &Window, cx: &Context<Self>) {
-        if self.runtime.selection_disabled(cx) {
+        if self.runtime.selection_disabled(cx) || !matches!(self.runtime, Runtime::Native(_)) {
             return;
         }
-        let Runtime::Native(session) = &mut self.runtime else {
+        let kind = if folders {
+            PickerKind::ShareFolders
+        } else {
+            PickerKind::ShareFiles
+        };
+        let title = language(cx)
+            .text(if folders {
+                Text::ChooseFolder
+            } else {
+                Text::ChooseFiles
+            })
+            .to_owned();
+        let Some((token, selection)) = self.open_picker(kind, title, window, cx) else {
             return;
         };
-        if session.picking {
+        let Runtime::Native(session) = &mut self.runtime else {
+            self.picker.finish(token);
             return;
-        }
-        session.picking = true;
+        };
         session.error = None;
         session.interaction_epoch += 1;
         let epoch = session.interaction_epoch;
-        #[cfg(not(windows))]
-        let selection = cx.prompt_for_paths(PathPromptOptions {
-            files: !folders,
-            directories: folders,
-            multiple: true,
-            prompt: Some(
-                language(cx)
-                    .text(if folders {
-                        Text::ChooseFolder
-                    } else {
-                        Text::ChooseFiles
-                    })
-                    .into(),
-            ),
-        });
-        #[cfg(windows)]
-        let selection = {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            let owner = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
-                Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
-                _ => 0,
-            };
-            let title = language(cx)
-                .text(if folders {
-                    Text::ChooseFolder
-                } else {
-                    Text::ChooseFiles
-                })
-                .to_owned();
-            let mode = if folders {
-                windshare_activation::windows::picker::PickerMode::ShareFolders
-            } else {
-                windshare_activation::windows::picker::PickerMode::ShareFiles
-            };
-            match windshare_activation::windows::picker::Picker::start(owner, mode, title) {
-                Ok((picker, receiver)) => {
-                    session.picker = Some(picker);
-                    receiver
-                }
-                Err(error) => {
-                    session.picking = false;
-                    session.error = Some(error.to_string());
+        let generation = session.application.generation();
+        tracing::info!(
+            event = "desktop.selection_opened",
+            folders,
+            epoch,
+            picker_token = token.as_u64()
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let result = selection.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                if !this.picker.finish(token) {
+                    tracing::debug!(
+                        event = "desktop.selection_stale_ignored",
+                        picker_token = token.as_u64(),
+                        epoch
+                    );
                     return;
                 }
-            }
-        };
-        let generation = session.application.generation();
-        tracing::info!(event = "desktop.selection_opened", folders, epoch);
-        cx.spawn_in(window, async move |view, cx| {
-            #[cfg(not(windows))]
-            let result = selection
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|value| value.map_err(|error| error.to_string()));
-            #[cfg(windows)]
-            let result = selection
-                .recv()
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(std::convert::identity);
-            let _ = view.update_in(cx, |this, window, cx| {
                 let Runtime::Native(session) = &mut this.runtime else {
                     return;
                 };
-                if session.interaction_epoch != epoch
-                    || session.application.generation() != generation
-                {
+                if !share_selection_still_current(
+                    epoch,
+                    session.interaction_epoch,
+                    generation,
+                    session.application.generation(),
+                ) {
+                    tracing::debug!(
+                        event = "desktop.selection_superseded_ignored",
+                        picker_token = token.as_u64(),
+                        epoch,
+                        current_epoch = session.interaction_epoch,
+                        generation,
+                        current_generation = session.application.generation()
+                    );
                     return;
                 }
-                session.picking = false;
                 match result {
                     Ok(Some(paths)) if !paths.is_empty() => {
                         this.submit_native_share(paths, EntrySource::Picker, window, cx);
                     }
-                    Ok(_) => tracing::info!(event = "desktop.selection_cancelled"),
-
-                    Err(error) => session.error = Some(error),
+                    Ok(_) => tracing::info!(
+                        event = "desktop.selection_cancelled",
+                        picker_token = token.as_u64()
+                    ),
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "desktop.selection_failed",
+                            picker_token = token.as_u64(),
+                            %error
+                        );
+                        session.error = Some(error);
+                    }
                 }
                 cx.notify();
             });
@@ -112,77 +317,70 @@ impl Desktop {
         if self.runtime.selection_disabled(cx) {
             return;
         }
-        if let Runtime::Native(session) = &mut self.runtime {
-            if session.picking {
-                return;
-            }
-            session.picking = true;
-            session.error = None;
-        }
         let title = language(cx).text(Text::ChooseSaveFolder).to_owned();
-        #[cfg(not(windows))]
-        let selection = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(title.into()),
-        });
-        #[cfg(windows)]
-        let selection = {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            let owner = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
-                Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
-                _ => 0,
-            };
-            match windshare_activation::windows::picker::Picker::start(
-                owner,
-                windshare_activation::windows::picker::PickerMode::SaveDirectory,
-                title,
-            ) {
-                Ok((picker, receiver)) => {
-                    if let Runtime::Native(session) = &mut self.runtime {
-                        session.picker = Some(picker);
-                    }
-                    receiver
-                }
-                Err(error) => {
-                    if let Runtime::Native(session) = &mut self.runtime {
-                        session.picking = false;
-                        session.error = Some(error.to_string());
-                    }
+        let Some((token, selection)) =
+            self.open_picker(PickerKind::SaveDirectory, title, window, cx)
+        else {
+            return;
+        };
+        let epoch = if let Runtime::Native(session) = &mut self.runtime {
+            session.error = None;
+            session.interaction_epoch += 1;
+            Some(session.interaction_epoch)
+        } else {
+            None
+        };
+        tracing::info!(
+            event = "desktop.save_directory_picker_opened",
+            picker_token = token.as_u64(),
+            ?epoch,
+            preview = self.runtime.is_preview()
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let result = selection.await;
+            let _ = view.update_in(cx, |this, _, cx| {
+                if !this.picker.finish(token) {
+                    tracing::debug!(
+                        event = "desktop.save_directory_picker_stale_ignored",
+                        picker_token = token.as_u64(),
+                        ?epoch
+                    );
                     return;
                 }
-            }
-        };
-        tracing::info!(event = "desktop.save_directory_picker_opened");
-        cx.spawn_in(window, async move |view, cx| {
-            #[cfg(not(windows))]
-            let result = selection
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|value| value.map_err(|error| error.to_string()));
-            #[cfg(windows)]
-            let result = selection
-                .recv()
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(std::convert::identity);
-            let _ = view.update_in(cx, |this, _, cx| {
                 if let Runtime::Native(session) = &mut this.runtime {
-                    session.picking = false;
-                    #[cfg(windows)]
-                    {
-                        session.picker = None;
+                    // Interaction epoch guards against preemption that superseded the
+                    // modal dialog; unlike `choose_native`, an unrelated incoming share
+                    // generation does not discard a folder choice confirmed before
+                    // preemption cancelled the dialog.
+                    if !save_directory_still_current(epoch, session.interaction_epoch) {
+                        tracing::debug!(
+                            event = "desktop.save_directory_picker_superseded_ignored",
+                            picker_token = token.as_u64(),
+                            ?epoch,
+                            current_epoch = session.interaction_epoch
+                        );
+                        return;
                     }
                     if let Err(error) = &result {
                         session.error = Some(error.clone());
                     }
                 }
-                if let Ok(Some(paths)) = result
-                    && let Some(folder) = paths.into_iter().next()
-                {
-                    crate::preferences::select_download_directory(folder, cx);
-                    this.refresh_retained_receives(cx);
+                match result {
+                    Ok(Some(paths)) => {
+                        if let Some(folder) = paths.into_iter().next() {
+                            crate::preferences::select_download_directory(folder, cx);
+                            this.refresh_retained_receives(cx);
+                        }
+                    }
+                    Ok(None) => tracing::info!(
+                        event = "desktop.save_directory_picker_cancelled",
+                        picker_token = token.as_u64()
+                    ),
+                    Err(error) => tracing::warn!(
+                        event = "desktop.save_directory_picker_failed",
+                        picker_token = token.as_u64(),
+                        %error
+                    ),
                 }
                 cx.notify();
             });
@@ -243,3 +441,7 @@ impl Desktop {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "selection_tests.rs"]
+mod tests;
