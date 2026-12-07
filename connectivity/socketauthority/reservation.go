@@ -54,7 +54,7 @@ func (r *Request) ReserveOptional() (*Reservation, error) { return r.reserve(tru
 func (r *Request) SamePool(other *Request) bool           { return r.authority == other.authority }
 func (a *Authority) essentialReserveLocked() int {
 	reserve := 0
-	for _, path := range a.paths {
+	for path := range a.entries {
 		if path.optional {
 			reserve = max(reserve, len(path.addresses))
 		}
@@ -83,8 +83,13 @@ func (r *Request) reserve(optional bool) (*Reservation, error) {
 		if !slices.Equal(entry.addresses, r.addresses) {
 			return nil, ErrInvalid
 		}
-		entry.refs++
-		return &Reservation{request: r, lease: &Lease{authority: a, entry: entry}}, nil
+		// Reuse the warm local endpoints across serialized retries once the
+		// prior ICE owner has released its claim. If an active ICE owner still
+		// holds this allocation, reserve a fresh replacement allocation below.
+		if entry.owner == iceUnclaimed && a.reservations[r.key] == nil {
+			entry.refs++
+			return &Reservation{request: r, lease: &Lease{authority: a, entry: entry}}, nil
+		}
 	}
 	reserve := 0
 	if optional {
@@ -127,10 +132,7 @@ func (r *Reservation) Activate() (*Lease, error) {
 	}
 	delete(a.reservations, r.request.key)
 	a.udpReserved -= len(r.request.addresses)
-	lease, err := a.acquireLocked(r.request.key, r.request.addresses)
-	if err == nil {
-		lease.entry.optional = r.optional
-	}
+	lease, err := a.acquireLocked(r.request.key, r.request.addresses, r.optional)
 	a.notifyLocked()
 	a.mu.Unlock()
 	return lease, err

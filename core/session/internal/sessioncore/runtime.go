@@ -410,10 +410,13 @@ func (runtime *Runtime) LaneDone(identity session.LaneIdentity) (<-chan struct{}
 	runtime.lanes.mu.Lock()
 	defer runtime.lanes.mu.Unlock()
 	lane := runtime.lanes.active[identity.ID]
-	if lane == nil || lane.identity != identity {
-		return nil, false
+	if lane != nil && lane.identity == identity {
+		return lane.done, true
 	}
-	return lane.done, true
+	if done := runtime.lanes.draining[identity]; done != nil {
+		return done, true
+	}
+	return nil, false
 }
 
 // ConfigureLanes binds role dependencies before Start.

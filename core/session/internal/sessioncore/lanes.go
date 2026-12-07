@@ -112,6 +112,11 @@ type runtimeLanes struct {
 
 	mu     sync.Mutex
 	active map[uint32]*RuntimeLane
+	// draining retains exact-epoch completion channels between leaving active
+	// and completeLane closing lane.done (after physical transport Close), so
+	// DetachLane and LaneDone remain reliable teardown barriers without delaying
+	// failover behind slow transport shutdown.
+	draining map[session.LaneIdentity]<-chan struct{}
 	// Lane IDs are reusable logical slots, bounded by the issuing LaneRegistry.
 	// Retaining their epochs and order across physical detach rejects stale owners
 	// and keeps replacement channels selectable without appending duplicate slots.
@@ -133,6 +138,7 @@ func newRuntimeLanes(runtime *Runtime) *runtimeLanes {
 	return &runtimeLanes{
 		runtime:         runtime,
 		active:          make(map[uint32]*RuntimeLane),
+		draining:        make(map[session.LaneIdentity]<-chan struct{}),
 		latestEpochByID: make(map[uint32]uint32),
 	}
 }
@@ -421,6 +427,7 @@ func (lanes *runtimeLanes) finishLane(lane *RuntimeLane) {
 	lanes.mu.Lock()
 	if lanes.active[lane.identity.ID] == lane {
 		delete(lanes.active, lane.identity.ID)
+		lanes.draining[lane.identity] = lane.done
 	}
 	hook := lanes.onDetach
 	lastActive := !lanes.stopping && !lanes.hasActiveLocked()
@@ -453,6 +460,9 @@ func (lanes *runtimeLanes) completeLane(lane *RuntimeLane) {
 	lane.completeOnce.Do(func() {
 		lanes.retireLane(lane)
 		lane.releaseRuntimeReferences()
+		lanes.mu.Lock()
+		delete(lanes.draining, lane.identity)
+		lanes.mu.Unlock()
 		close(lane.done)
 	})
 }
@@ -619,12 +629,20 @@ func (lanes *runtimeLanes) markSelectedClosing(selected selectedLane) {
 func (lanes *runtimeLanes) detach(identity session.LaneIdentity) bool {
 	lanes.mu.Lock()
 	lane := lanes.active[identity.ID]
-	if lane == nil || lane.identity != identity || lane.closing {
+	if lane == nil || lane.identity != identity {
+		done := lanes.draining[identity]
 		lanes.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return false
 	}
+	// Even when lane.closing is already set (by lanes.run or markSelectedClosing),
+	// drive teardown and join lane.done so callers never observe an in-flight
+	// transport Close still holding physical sockets after DetachLane returns.
+	alreadyClosing := lane.closing
 	lanes.detachAndUnlock(lane)
-	return true
+	return !alreadyClosing
 }
 
 // Remove this exact epoch before dropping the registry lock. Transport teardown
@@ -632,6 +650,7 @@ func (lanes *runtimeLanes) detach(identity session.LaneIdentity) bool {
 func (lanes *runtimeLanes) detachAndUnlock(lane *RuntimeLane) {
 	lane.closing = true
 	delete(lanes.active, lane.identity.ID)
+	lanes.draining[lane.identity] = lane.done
 	cancel, channel := lane.cancel, lane.channel
 	lanes.mu.Unlock()
 	if cancel != nil {
@@ -708,6 +727,9 @@ func (lanes *runtimeLanes) shutdown() {
 	active := make([]ownedLane, 0, len(lanes.active))
 	for _, lane := range lanes.active {
 		lane.closing = true
+		if lane.started {
+			lanes.draining[lane.identity] = lane.done
+		}
 		active = append(active, ownedLane{lane: lane, cancel: lane.cancel, channel: lane.channel})
 	}
 	lanes.active = make(map[uint32]*RuntimeLane)
@@ -722,6 +744,9 @@ func (lanes *runtimeLanes) shutdown() {
 	for _, owned := range active {
 		owned.lane.releaseRuntimeReferences()
 	}
+	lanes.mu.Lock()
+	clear(lanes.draining)
+	lanes.mu.Unlock()
 }
 
 func (lanes *runtimeLanes) abort() {
@@ -732,6 +757,7 @@ func (lanes *runtimeLanes) abort() {
 		active = append(active, lane)
 	}
 	lanes.active = make(map[uint32]*RuntimeLane)
+	clear(lanes.draining)
 	lanes.mu.Unlock()
 	for _, lane := range active {
 		lane.closeChannel()

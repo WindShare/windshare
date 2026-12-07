@@ -9,7 +9,12 @@ import (
 	"time"
 
 	pion "github.com/pion/webrtc/v4"
+	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/nativepeer"
+	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/pionpeer"
+	"github.com/windshare/windshare/connectivity/reachability"
+	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/framechannel"
 	coreSession "github.com/windshare/windshare/core/session"
@@ -285,4 +290,154 @@ func TestSenderTURNRenewalNewLaneClosesBeforeOldLaneDrains(t *testing.T) {
 		sendOffer(binding, third.GrantID, true)
 		_ = receiveTest(t, opened)
 	})
+}
+
+func makeValidTestOfferSDP(t *testing.T) string {
+	t.Helper()
+	pc, err := pion.NewPeerConnection(pion.Configuration{})
+	if err != nil {
+		t.Fatalf("create offerer PeerConnection: %v", err)
+	}
+	defer pc.Close()
+	if _, err := pc.CreateDataChannel(transportwebrtc.ChannelLabel, transportwebrtc.DefaultDataChannelInit()); err != nil {
+		t.Fatalf("create offerer DataChannel: %v", err)
+	}
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("create valid SDP offer: %v", err)
+	}
+	return offer.SDP
+}
+
+func TestSenderDirectPathRecoveryProductionNativeWiringWhilePreviousLaneStillOpen(t *testing.T) {
+	pool, err := icepolicy.NewICEEndpointPool(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leases := make(chan *socketauthority.Lease, 4)
+	native := newTestNative(t, nativepeer.Config{
+		Pool:         func() icepolicy.ICEEndpointPool { return pool },
+		Monitor:      networkstate.NewMonitor(processPhaseNetwork{}, time.Nanosecond),
+		Reachability: reachability.New(reachability.Config{}),
+		Connect: func(config pion.Configuration, request pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
+			conn, connectErr := pionpeer.NewPeerConnection(config, request)
+			if connectErr == nil {
+				leases <- request.SocketLease
+			}
+			return conn, connectErr
+		},
+	})
+	collector := &senderObservationCollector{}
+	channels := make(chan *testPeerChannel, 2)
+	// Leave PeerConnections nil to exercise the production nativepeer ->
+	// socketauthority -> pionpeer.NewPeerConnection wiring.
+	factory := mustTestFactoryWithSenderCollector(t, collector, Config{
+		Native: native,
+		DataChannels: DataChannelAdapterFunc(func(*pion.DataChannel) (PeerDataChannel, error) {
+			ch := newTestPeerChannel()
+			channels <- ch
+			return ch, nil
+		}),
+	})
+	session := newTestPeerSession(81)
+	handler, ctx, cancel, runDone := startSenderTestRuntime(t, factory, session)
+	stopRuntime := sync.OnceFunc(func() { stopSenderTestRuntime(t, cancel, runDone) })
+	defer stopRuntime()
+
+	offerSDP := makeValidTestOfferSDP(t)
+	sendOffer := func(opSeed byte, binding v2signal.Binding) p.Operation {
+		t.Helper()
+		body, encodeErr := v2signal.EncodeOffer(v2signal.Offer{Binding: binding, SDP: offerSDP})
+		if encodeErr != nil {
+			t.Fatal(encodeErr)
+		}
+		op := testPeerOperation(testOperationID(opSeed))
+		if handleErr := handler.HandleMessage(
+			ctx, op, testMessage(t, p.MessagePeerOffer, op.ID(), body),
+		); handleErr != nil {
+			t.Fatalf("send offer seq=%d: %v", binding.AttemptSequence, handleErr)
+		}
+		return op
+	}
+
+	firstBinding := testBinding(82)
+	firstOp := sendOffer(83, firstBinding)
+	answer1 := receiveTest(t, session.controls)
+	if answer1.kind != p.MessagePeerAnswer || answer1.operation != firstOp.ID() {
+		t.Fatalf("first answer = %+v, want answer for %v", answer1, firstOp.ID())
+	}
+	lease1 := receiveTest(t, leases)
+	attempt1 := handler.lookupAttempt(firstOp.ID())
+	if attempt1 == nil {
+		t.Fatal("first attempt missing before DataChannel delivery")
+	}
+	attempt1.receiveDataChannel(&pion.DataChannel{})
+	ch1 := receiveTest(t, channels)
+	receiveTest(t, session.admissions)
+	owner1 := receiveTest(t, session.ownedAdmissions)
+	defer owner1.Close()
+
+	receiveTest(t, attempt1.done)
+	handler.mu.Lock()
+	if handler.attempts[firstOp.ID()] != nil || len(handler.inFlight) != 0 {
+		handler.mu.Unlock()
+		t.Fatal("first admitted attempt did not leave handler.inFlight")
+	}
+	handler.mu.Unlock()
+
+	// Send same-PeerPathID direct recovery while the real pionpeer.Connection
+	// backing owner1 is still open and holding its socketauthority Claim.
+	recoveryBinding := firstBinding
+	recoveryBinding.Purpose = v2signal.Recovery
+	recoveryBinding.AttemptID[0]++
+	recoveryBinding.AttemptSequence++
+	session.lane = coreSession.LaneIdentity{ID: session.lane.ID + 1, Epoch: 1}
+	recoveryOp := sendOffer(84, recoveryBinding)
+
+	select {
+	case answer2 := <-session.controls:
+		if answer2.kind != p.MessagePeerAnswer || answer2.operation != recoveryOp.ID() {
+			t.Fatalf("recovery control = %+v, want answer for %v", answer2, recoveryOp.ID())
+		}
+	case failure := <-session.failures:
+		t.Fatalf("production-wired recovery on same PeerPathID failed while prior lane open: %+v", failure)
+	case <-time.After(peerTestTimeout):
+		t.Fatal("timed out waiting for production-wired recovery answer")
+	}
+	lease2 := receiveTest(t, leases)
+	if lease1.SameAllocation(lease2) {
+		t.Fatal("recovery attempt did not allocate an isolated socket lease")
+	}
+	attempt2 := handler.lookupAttempt(recoveryOp.ID())
+	if attempt2 == nil {
+		t.Fatal("recovery attempt missing before DataChannel delivery")
+	}
+	attempt2.receiveDataChannel(&pion.DataChannel{})
+	ch2 := receiveTest(t, channels)
+	receiveTest(t, session.admissions)
+	owner2 := receiveTest(t, session.ownedAdmissions)
+	defer owner2.Close()
+
+	receiveTest(t, attempt2.done)
+	handler.mu.Lock()
+	if handler.attempts[recoveryOp.ID()] != nil || len(handler.inFlight) != 0 {
+		handler.mu.Unlock()
+		t.Fatal("recovery admitted attempt did not leave handler.inFlight")
+	}
+	handler.mu.Unlock()
+	if !senderAttemptReachedTerminal(collector.forAttempt(recoveryBinding.AttemptID), SenderAttemptAdmitted) {
+		t.Fatalf("recovery attempt did not reach admitted: %+v", collector.forAttempt(recoveryBinding.AttemptID))
+	}
+	if ch1.State() != framechannel.Open || ch2.State() != framechannel.Open {
+		t.Fatal("admitted direct lanes closed prematurely")
+	}
+
+	stopRuntime()
+	if err := owner1.Close(); err != nil {
+		t.Fatalf("close first admitted direct lane: %v", err)
+	}
+	if err := owner2.Close(); err != nil {
+		t.Fatalf("close recovery admitted direct lane: %v", err)
+	}
+	handler.Close()
 }

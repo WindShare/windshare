@@ -420,16 +420,21 @@ func (n *NativePeerConnectivity) egressLocked(address netip.Addr) string {
 	return ""
 }
 
+func (n *NativePeerConnectivity) withdrawReachabilityLocked(key pathKey, path *pathResources) {
+	if n.config.Reachability == nil || path.lease == nil {
+		return
+	}
+	for index := range n.pathEndpointsLocked(path) {
+		n.config.Reachability.Withdraw(demandID(key, index))
+	}
+}
+
 func (n *NativePeerConnectivity) releaseLeaseLocked(key pathKey, path *pathResources) {
 	if path.mapped && !n.closed {
 		n.scheduleCleanupLocked(n.config.Reachability, false)
 	}
 	if path.lease != nil {
-		if n.config.Reachability != nil {
-			for index := range n.pathEndpointsLocked(path) {
-				n.config.Reachability.Withdraw(demandID(key, index))
-			}
-		}
+		n.withdrawReachabilityLocked(key, path)
 		_ = path.lease.Close()
 	}
 	path.lease = nil

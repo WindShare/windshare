@@ -208,3 +208,191 @@ func TestRuntimeCompletionStillJoinsRetiredLaneDrain(t *testing.T) {
 		t.Fatal("runtime finished without joining retired lane cleanup")
 	}
 }
+
+func TestDetachLaneJoinsInFlightTransportTeardown(t *testing.T) {
+	t.Run("mid-close after lanes.run retires lane from active", func(t *testing.T) {
+		runtime, _ := newUnstartedRuntime(t, protocolsession.RoleReceiver)
+		base, peer := newMemoryChannelPair()
+		defer peer.Close()
+		closeEntered := make(chan struct{})
+		releaseClose := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(releaseClose) })
+		defer unblock()
+		channel := &reentrantLaneCloseChannel{
+			FrameChannel: base,
+			onClose: func() {
+				close(closeEntered)
+				<-releaseClose
+			},
+		}
+		lane, err := runtime.lanes.add(session.LaneIdentity{ID: 2, Epoch: 1}, channel, permissiveInboundAuthenticator(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retired := make(chan struct{})
+		runtime.ConfigureLanes(nil, func(identity session.LaneIdentity) {
+			if identity == lane.identity {
+				close(retired)
+			}
+		})
+		runtime.Start()
+		defer func() {
+			unblock()
+			runtime.BeginClose()
+			runtime.WaitClosed()
+		}()
+
+		// Trigger natural lane teardown via underlying transport close and wait
+		// until finishLane has already removed the lane from active while
+		// channel.Close() is still blocked inside <-drained.
+		_ = base.Close()
+		select {
+		case <-closeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("natural teardown did not start channel.Close")
+		}
+		select {
+		case <-retired:
+		case <-time.After(time.Second):
+			t.Fatal("natural teardown did not retire lane from active")
+		}
+		doneCh, live := runtime.LaneDone(lane.identity)
+		if !live || doneCh != lane.done {
+			t.Fatalf("LaneDone during in-flight drain = (%v, %t), want live lane.done", doneCh, live)
+		}
+
+		detachResult := make(chan bool, 1)
+		go func() { detachResult <- runtime.DetachLane(lane.identity) }()
+		select {
+		case detached := <-detachResult:
+			t.Fatalf("DetachLane returned (%t) while transport Close was still in flight", detached)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		unblock()
+		select {
+		case detached := <-detachResult:
+			if detached {
+				t.Fatal("DetachLane reported initiating detach for an already-draining lane")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("DetachLane did not unblock after transport Close finished")
+		}
+		select {
+		case <-lane.done:
+		default:
+			t.Fatal("DetachLane returned before lane.done closed")
+		}
+		if _, stillLive := runtime.LaneDone(lane.identity); stillLive {
+			t.Fatal("LaneDone remained live after lane.done closed")
+		}
+	})
+
+	t.Run("markSelectedClosing without run stop does not deadlock DetachLane", func(t *testing.T) {
+		runtime, _ := newUnstartedRuntime(t, protocolsession.RoleReceiver)
+		base, peer := newMemoryChannelPair()
+		defer peer.Close()
+		lane, err := runtime.lanes.add(session.LaneIdentity{ID: 2, Epoch: 1}, base, permissiveInboundAuthenticator(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runtime.Start()
+		defer func() {
+			runtime.BeginClose()
+			runtime.WaitClosed()
+		}()
+
+		// Even if markSelectedClosing set closing=true before lanes.run observed
+		// exit, DetachLane must drive teardown rather than wait forever on
+		// lane.done.
+		runtime.lanes.markSelectedClosing(lane.selected())
+		detachResult := make(chan bool, 1)
+		go func() { detachResult <- runtime.DetachLane(lane.identity) }()
+		select {
+		case detached := <-detachResult:
+			if detached {
+				t.Fatal("DetachLane reported initiating detach for lane already marked closing")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("DetachLane deadlocked on markSelectedClosing lane")
+		}
+		select {
+		case <-lane.done:
+		default:
+			t.Fatal("DetachLane returned before lane.done closed")
+		}
+	})
+
+	t.Run("mid-close while lane is still in active with closing set", func(t *testing.T) {
+		runtime, _ := newUnstartedRuntime(t, protocolsession.RoleReceiver)
+		base, peer := newMemoryChannelPair()
+		defer peer.Close()
+		closeEntered := make(chan struct{})
+		releaseClose := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(releaseClose) })
+		defer unblock()
+		// Pause pump so lanes.run enters markClosing + closeChannelReference
+		// before second result arrives and before finishLane removes from active.
+		paused := &pausedLanePump{FrameChannel: base, started: make(chan struct{}), resume: make(chan struct{})}
+		resumePaused := sync.OnceFunc(func() { close(paused.resume) })
+		defer resumePaused()
+		channel := &reentrantLaneCloseChannel{
+			FrameChannel: paused,
+			onClose: func() {
+				close(closeEntered)
+				<-releaseClose
+			},
+		}
+		lane, err := runtime.lanes.add(session.LaneIdentity{ID: 2, Epoch: 1}, channel, permissiveInboundAuthenticator(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runtime.Start()
+		defer func() {
+			resumePaused()
+			unblock()
+			runtime.BeginClose()
+			runtime.WaitClosed()
+		}()
+		<-paused.started
+		// Cancel the lane context so writer.Run exits while runPump is still
+		// blocked in paused.Recv(), leaving lanes.run parked between
+		// markClosing + closeChannelReference and finishLane.
+		lane.cancel()
+		select {
+		case <-closeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("lanes.run did not start channel.Close")
+		}
+		runtime.lanes.mu.Lock()
+		stillActiveAndClosing := runtime.lanes.active[lane.identity.ID] == lane && lane.closing
+		runtime.lanes.mu.Unlock()
+		if !stillActiveAndClosing {
+			t.Fatal("expected lane to remain in active with closing=true before pump exits")
+		}
+
+		detachResult := make(chan bool, 1)
+		go func() { detachResult <- runtime.DetachLane(lane.identity) }()
+		select {
+		case detached := <-detachResult:
+			t.Fatalf("DetachLane returned (%t) while active closing lane transport Close was blocked", detached)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		resumePaused()
+		unblock()
+		select {
+		case detached := <-detachResult:
+			if detached {
+				t.Fatal("DetachLane reported initiating detach for lane already marked closing")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("DetachLane did not unblock after active closing lane finished")
+		}
+		select {
+		case <-lane.done:
+		default:
+			t.Fatal("DetachLane returned before lane.done closed")
+		}
+	})
+}

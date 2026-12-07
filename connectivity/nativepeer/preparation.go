@@ -3,6 +3,7 @@ package nativepeer
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/pionpeer"
+	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2signal"
 )
 
@@ -96,6 +98,7 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 	if path.lease != nil && path.lease.GenerationID() != snapshot.GenerationID() {
 		// Retired providers retain their own references until teardown. The path
 		// must drop its obsolete demand before waiting for replacement capacity.
+		n.withdrawReachabilityLocked(key, path)
 		_ = path.lease.Close()
 		path.lease = nil
 	}
@@ -208,19 +211,30 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		return nil, err
 	}
 	leaseInstalled := false
-	if path.lease == nil || path.lease.GenerationID() != p.snapshot.GenerationID() {
+	var staleLease *socketauthority.Lease
+	if !path.lease.SameAllocation(lease) {
+		generationChanged := path.lease == nil || path.lease.GenerationID() != p.snapshot.GenerationID()
 		if path.lease != nil {
-			_ = path.lease.Close()
+			n.withdrawReachabilityLocked(p.key, path)
+			staleLease = path.lease
+			// A fresh replacement allocation supersedes an active or obsolete
+			// lane, so reachability mapping demand must be eligible again until
+			// the new attempt itself is admitted direct.
+			path.direct = false
 		}
 		path.lease = lease
 		leaseInstalled = true
 		previous := path.generation
 		path.generation = p.snapshot.GenerationID()
-		n.observeLifecycleLocked(p.key, path, NetworkChanged, previous)
+		if generationChanged {
+			n.observeLifecycleLocked(p.key, path, NetworkChanged, previous)
+		}
 		path.mapped = false
+		path.mappedLocal = netip.AddrPort{}
+		path.mappedProtocol = 0
 	} else {
 		// The path already owns this allocation across serialized ICE attempts.
-		_ = lease.Close()
+		staleLease = lease
 	}
 	// Prepare optional passive TCP listeners before refreshing reachability so
 	// UPnP/PCP/NAT-PMP can map TCP alongside UDP; capacity/bind failures leave
@@ -229,6 +243,7 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	iceConfiguration, err := iceconfig.NewDirect(p.profile.URLs())
 	if err != nil {
 		n.mu.Unlock()
+		_ = staleLease.Close()
 		return nil, err
 	}
 	config := pionpeer.AttemptConfig{ProtocolSessionID: p.key.session, PeerPathID: [16]byte(p.key.path), AttemptID: [16]byte(p.request.Binding.AttemptID),
@@ -254,6 +269,7 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		n.wakeMaintenanceLocked()
 	}
 	n.mu.Unlock()
+	_ = staleLease.Close()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

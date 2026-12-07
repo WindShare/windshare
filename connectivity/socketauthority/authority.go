@@ -63,8 +63,13 @@ type pathSockets struct {
 
 // Authority owns physical sockets; leases own only demand references.
 type Authority struct {
-	mu             sync.Mutex
-	config         Config
+	mu     sync.Mutex
+	config Config
+	// entries tracks every live physical socket allocation (current or
+	// superseded) so Close and essential-reserve accounting cover all open
+	// endpoints even after a replacement attempt supersedes an active entry.
+	entries map[*pathSockets]struct{}
+	// paths maps each (session, generation, path) to its latest reusable slot.
 	paths          map[pathKey]*pathSockets
 	retiredThrough uint64
 	udpCount       int
@@ -88,7 +93,13 @@ func New(config Config) *Authority {
 	if config.ListenPacket == nil {
 		config.ListenPacket = net.ListenPacket
 	}
-	return &Authority{config: config, paths: make(map[pathKey]*pathSockets), reservations: make(map[pathKey]*Reservation), changed: make(chan struct{})}
+	return &Authority{
+		config:       config,
+		entries:      make(map[*pathSockets]struct{}),
+		paths:        make(map[pathKey]*pathSockets),
+		reservations: make(map[pathKey]*Reservation),
+		changed:      make(chan struct{}),
+	}
 }
 
 // Acquire freezes addresses for this generation/path. Callers must allocate a
@@ -100,7 +111,7 @@ func (a *Authority) Acquire(session [16]byte, generation uint64, path [16]byte, 
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.acquireLocked(request.key, request.addresses)
+	return a.acquireLocked(request.key, request.addresses, false)
 }
 
 // Request freezes the exact mandatory UDP cost without opening endpoints.
@@ -131,7 +142,7 @@ func (a *Authority) Request(session [16]byte, generation uint64, path [16]byte, 
 	return &Request{authority: a, key: key, addresses: addresses}, nil
 }
 
-func (a *Authority) acquireLocked(key pathKey, addresses []netip.Addr) (*Lease, error) {
+func (a *Authority) acquireLocked(key pathKey, addresses []netip.Addr, optional bool) (*Lease, error) {
 	for {
 		if a.closing != nil {
 			return nil, ErrClosed
@@ -152,6 +163,12 @@ func (a *Authority) acquireLocked(key pathKey, addresses []netip.Addr) (*Lease, 
 		}
 		if !slices.Equal(addresses, entry.addresses) {
 			return nil, ErrInvalid
+		}
+		if entry.owner == iceActive {
+			// A live ICE owner (for example, a still half-open direct lane)
+			// holds this mux exclusively. Leave it retained by its existing
+			// leases and allocate an isolated replacement below.
+			break
 		}
 		entry.refs++
 		return &Lease{authority: a, entry: entry}, nil
@@ -177,7 +194,8 @@ func (a *Authority) acquireLocked(key pathKey, addresses []netip.Addr) (*Lease, 
 			XORMappedAddrCacheTTL: -time.Nanosecond,
 		}))
 	}
-	entry := &pathSockets{key: key, addresses: addresses, mux: mux, refs: 1}
+	entry := &pathSockets{optional: optional, key: key, addresses: addresses, mux: mux, refs: 1}
+	a.entries[entry] = struct{}{}
 	a.paths[key] = entry
 	a.udpCount += len(addresses)
 	return &Lease{authority: a, entry: entry}, nil
@@ -218,6 +236,11 @@ func (l *Lease) Retain() (*Lease, error) {
 func (l *Lease) SessionID() [16]byte  { return l.entry.key.session }
 func (l *Lease) GenerationID() uint64 { return l.entry.key.generation }
 func (l *Lease) PathID() [16]byte     { return l.entry.key.path }
+
+// SameAllocation reports whether two leases refer to the same physical socket set.
+func (l *Lease) SameAllocation(other *Lease) bool {
+	return l != nil && other != nil && l.authority == other.authority && l.entry == other.entry
+}
 func (l *Lease) Endpoints() []netip.AddrPort {
 	addresses := l.entry.mux.GetListenAddresses()
 	result := make([]netip.AddrPort, 0, len(addresses))
