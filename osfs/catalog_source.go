@@ -445,7 +445,7 @@ func (source *SelectedCatalogSource) enumerateCatalogChildren(
 	captureSamples := source.omissions != nil || source.diagnostics.Enabled()
 	fingerprint := newCatalogDirectoryFingerprint()
 	for {
-		entries, readErr := handle.ReadDir(catalogEnumerationBatchSize)
+		entries, readErr := readDirectoryEntries(handle, catalogEnumerationBatchSize)
 		for _, entry := range entries {
 			// Every enumerated entry becomes either admitted or omitted, so exceeding
 			// maxEntries always fails commit validation; fail fast before consuming
@@ -516,7 +516,7 @@ func catalogDirectoryFingerprint(ctx context.Context, handle *os.File) ([sha256.
 		if err := ctx.Err(); err != nil {
 			return [sha256.Size]byte{}, err
 		}
-		entries, err := handle.ReadDir(catalogEnumerationBatchSize)
+		entries, err := readDirectoryEntries(handle, catalogEnumerationBatchSize)
 		for _, entry := range entries {
 			fingerprint.add(entry)
 		}

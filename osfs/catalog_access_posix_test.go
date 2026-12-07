@@ -175,3 +175,22 @@ func TestScanDirectoryPOSIXSymlinkReplacementClassifiesAsStale(t *testing.T) {
 		}
 	})
 }
+
+func TestReadDirectoryEntriesNormalizesClosedHandleToErrClosedOnPOSIX(t *testing.T) {
+	root := t.TempDir()
+	handle, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, readErr := readDirectoryEntries(handle, catalogEnumerationBatchSize)
+	if !errors.Is(readErr, fs.ErrClosed) {
+		t.Fatalf("readDirectoryEntries(closed) = %v, want fs.ErrClosed", readErr)
+	}
+	var pathErr *fs.PathError
+	if !errors.As(readErr, &pathErr) || pathErr.Op != "readdirent" || pathErr.Path != handle.Name() {
+		t.Fatalf("readDirectoryEntries(closed) path error = %#v, want Op=readdirent Path=%q", pathErr, handle.Name())
+	}
+}
