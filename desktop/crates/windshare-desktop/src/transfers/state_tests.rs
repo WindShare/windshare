@@ -148,22 +148,43 @@ fn status_presentation_eliminates_duplicate_attention_labels() {
         Some((Text::NewLinkNeeded, Tone::Peach))
     ));
 
-    // Cleanup attention outranks the secondary source-changed badge so two peach badges do not stack.
-    let mut drift_cleanup = drift_stopped.clone();
-    drift_cleanup.attention = "cleanup_pending".into();
-    let p_drift_cleanup = transfer_status_presentation(&drift_cleanup);
-    assert!(matches!(
-        p_drift_cleanup.status_badge,
-        Some((Text::NeedsCleanup, Tone::Peach))
-    ));
-    assert!(p_drift_cleanup.continuation_badge.is_none());
-
     // When the share itself ended, surface ShareEnded instead of NewLinkNeeded.
     drift_stopped.continuation = ReceiveContinuation::ShareStopped;
     let p_ended = transfer_status_presentation(&drift_stopped);
     assert!(matches!(
         p_ended.continuation_badge,
         Some((Text::ShareEnded, Tone::Neutral))
+    ));
+}
+
+#[test]
+fn status_presentation_keeps_new_link_badge_neutral_under_attention() {
+    let mut drift_cleanup = sample_transfer("dl-drift-clean", ReceiveTransferState::Failed);
+    drift_cleanup.has_source_drift = true;
+    drift_cleanup.continuation = ReceiveContinuation::SourceChanged;
+    drift_cleanup.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    let p_cleanup = transfer_status_presentation(&drift_cleanup);
+    assert!(p_cleanup.caption.is_none());
+    assert!(matches!(
+        p_cleanup.status_badge,
+        Some((Text::NeedsCleanup, Tone::Peach))
+    ));
+    assert!(matches!(
+        p_cleanup.continuation_badge,
+        Some((Text::NewLinkNeeded, Tone::Neutral))
+    ));
+
+    let mut drift_attention = drift_cleanup;
+    drift_attention.attention = "destination-ownership-unknown".into();
+    let p_attention = transfer_status_presentation(&drift_attention);
+    assert!(p_attention.caption.is_none());
+    assert!(matches!(
+        p_attention.status_badge,
+        Some((Text::NeedsAttention, Tone::Rose))
+    ));
+    assert!(matches!(
+        p_attention.continuation_badge,
+        Some((Text::NewLinkNeeded, Tone::Neutral))
     ));
 }
 
@@ -231,6 +252,55 @@ fn primary_notice_prefers_explicit_action_error_over_source_changed_fallback() {
     assert_eq!(
         Desktop::transfer_primary_notice(&drift, Language::English),
         Some((expected_error, Tone::Rose))
+    );
+}
+
+#[test]
+fn details_notices_preserve_source_changed_alongside_cleanup_without_duplication() {
+    let new_link = Language::English
+        .text(Text::SourceChangedNeedsNewLink)
+        .to_owned();
+
+    let mut drift = sample_transfer("dl-drift", ReceiveTransferState::Partial);
+    drift.has_source_drift = true;
+    drift.continuation = ReceiveContinuation::SourceChanged;
+    assert_eq!(
+        Desktop::transfer_details_notices(&drift, Language::English),
+        vec![(new_link.clone(), Tone::Rose)]
+    );
+
+    let mut attention_only = drift.clone();
+    attention_only.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert_eq!(
+        Desktop::transfer_details_notices(&attention_only, Language::English),
+        vec![
+            (
+                Language::English
+                    .retained_attention_detail(ReceiveTransfer::ATTENTION_CLEANUP_PENDING)
+                    .to_owned(),
+                Tone::Rose,
+            ),
+            (new_link.clone(), Tone::Peach),
+        ]
+    );
+
+    let cleanup_error = Failure::new("discard_cleanup_pending", "partial files remain on disk");
+    let expected_error = Language::English.failure_message(&cleanup_error);
+    let mut cleanup_with_error = attention_only;
+    cleanup_with_error.error = Some(cleanup_error);
+    assert_eq!(
+        Desktop::transfer_details_notices(&cleanup_with_error, Language::English),
+        vec![
+            (expected_error, Tone::Rose),
+            (new_link.clone(), Tone::Peach)
+        ]
+    );
+
+    let mut same_message_error = drift;
+    same_message_error.error = Some(Failure::new("receive_needs_new_link", "source changed"));
+    assert_eq!(
+        Desktop::transfer_details_notices(&same_message_error, Language::English),
+        vec![(new_link, Tone::Rose)]
     );
 }
 

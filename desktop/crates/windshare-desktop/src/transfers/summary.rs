@@ -202,6 +202,25 @@ impl Desktop {
         None
     }
 
+    // Expanded details preserve both the active local fault (e.g. cleanup_pending)
+    // and link-exhaustion guidance without bloating collapsed rows or duplicating copy.
+    pub(crate) fn transfer_details_notices(
+        transfer: &ReceiveTransfer,
+        locale: Language,
+    ) -> Vec<(String, Tone)> {
+        let mut notices = Vec::new();
+        if let Some(primary) = Self::transfer_primary_notice(transfer, locale) {
+            notices.push(primary);
+        }
+        if transfer.continuation == ReceiveContinuation::SourceChanged {
+            let new_link = locale.text(Text::SourceChangedNeedsNewLink);
+            if notices.iter().all(|(text, _)| text != new_link) {
+                notices.push((new_link.to_owned(), Tone::Peach));
+            }
+        }
+        notices
+    }
+
     pub(super) fn transfer_details_panel(
         theme: Theme,
         transfer: &ReceiveTransfer,
@@ -212,7 +231,7 @@ impl Desktop {
             .p(px(12.))
             .rounded(px(12.))
             .bg(theme.inset());
-        if let Some((notice, tone)) = Self::transfer_primary_notice(transfer, locale) {
+        for (notice, tone) in Self::transfer_details_notices(transfer, locale) {
             panel = panel.child(theme.caption(notice).text_color(tone.text(theme)));
         }
         if transfer.destination_adjusted {

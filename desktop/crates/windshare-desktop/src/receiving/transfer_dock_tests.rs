@@ -278,6 +278,19 @@ fn compact_transfer_subtitle_surfaces_continuation_badges() {
         "expected NewLinkNeeded in subtitle: {drift_subtitle}"
     );
 
+    drift.continuation = ReceiveContinuation::SourceChanged;
+    drift.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    let (cleanup_drift_subtitle, _) = compact_transfer_subtitle(&drift, Language::English);
+    assert!(
+        cleanup_drift_subtitle.contains(Language::English.text(Text::NeedsCleanup)),
+        "expected NeedsCleanup in subtitle: {cleanup_drift_subtitle}"
+    );
+    assert!(
+        cleanup_drift_subtitle.contains(Language::English.text(Text::NewLinkNeeded)),
+        "expected NewLinkNeeded alongside NeedsCleanup in subtitle: {cleanup_drift_subtitle}"
+    );
+
+    drift.attention.clear();
     drift.continuation = ReceiveContinuation::ShareStopped;
     let (ended_subtitle, _) = compact_transfer_subtitle(&drift, Language::English);
     assert!(

@@ -267,12 +267,17 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
     let continuation_badge = if inactive_non_completed {
         match transfer.continuation {
             ReceiveContinuation::ShareStopped => Some((Text::ShareEnded, Tone::Neutral)),
-            ReceiveContinuation::SourceChanged if status_badge.is_none() => {
-                Some((Text::NewLinkNeeded, Tone::Peach))
+            ReceiveContinuation::SourceChanged => {
+                // Keep link-exhaustion visible alongside cleanup/attention badges,
+                // demoting tone to Neutral so two warm status pills do not compete.
+                let tone = if status_badge.is_some() {
+                    Tone::Neutral
+                } else {
+                    Tone::Peach
+                };
+                Some((Text::NewLinkNeeded, tone))
             }
-            ReceiveContinuation::Ready
-            | ReceiveContinuation::ReopenNeeded
-            | ReceiveContinuation::SourceChanged => None,
+            ReceiveContinuation::Ready | ReceiveContinuation::ReopenNeeded => None,
         }
     } else {
         None
