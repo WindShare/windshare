@@ -388,12 +388,13 @@ impl Desktop {
             .icon(Icon::Download)
             .disabled(!can_download)
             .tooltip(locale.text(quick_tip))
-            .on_press(cx.listener(move |this, (), _, cx| {
+            .on_press(cx.listener(move |this, (), window, cx| {
                 this.start_entry_quick_download(
                     session_id.clone(),
                     quick_path.clone(),
                     quick_name.clone(),
                     quick_kind,
+                    window,
                     cx,
                 );
             }))

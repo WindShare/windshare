@@ -28,6 +28,78 @@ const WEBP_VP8L_DIM_MASK: u32 = 0x3fff;
 const WEBP_VP8L_VERSION_SHIFT: u32 = 29;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewOrigin {
+    /// Embedded on the single-file Receive card; may also be temporarily expanded
+    /// into `Overlay::ReceivePreview` while ready and survives lightbox dismissal.
+    InlineSingleFile,
+    /// Owned exclusively by the Explorer `Overlay::ReceivePreview` lightbox;
+    /// closing the overlay tears down the preview and clearing the preview closes it.
+    ExplorerModal,
+}
+
+impl PreviewOrigin {
+    pub const fn is_inline(self) -> bool {
+        matches!(self, Self::InlineSingleFile)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewLoadState {
+    Loading { automatic: bool },
+    Ready,
+    Failed { source_changed: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadPreviewAction {
+    Keep,
+    ClearAndCloseOverlay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayDismissAction {
+    KeepPreview,
+    ClearPreview,
+}
+
+pub const fn download_preview_action(state: PreviewLoadState) -> DownloadPreviewAction {
+    match state {
+        // Yield in-flight preview reads so explicit downloads do not fetch the
+        // same file twice over P2P/relay; decoded media and failure cards stay put.
+        PreviewLoadState::Loading { .. } => DownloadPreviewAction::ClearAndCloseOverlay,
+        PreviewLoadState::Ready | PreviewLoadState::Failed { .. } => DownloadPreviewAction::Keep,
+    }
+}
+
+pub const fn preview_overlay_dismiss_action(origin: PreviewOrigin) -> OverlayDismissAction {
+    match origin {
+        PreviewOrigin::InlineSingleFile => OverlayDismissAction::KeepPreview,
+        PreviewOrigin::ExplorerModal => OverlayDismissAction::ClearPreview,
+    }
+}
+
+pub const fn can_expand_inline_preview(origin: PreviewOrigin, state: PreviewLoadState) -> bool {
+    matches!(
+        (origin, state),
+        (PreviewOrigin::InlineSingleFile, PreviewLoadState::Ready)
+    )
+}
+
+pub const fn should_clear_inline_preview_on_source_drift(
+    origin: PreviewOrigin,
+    state: PreviewLoadState,
+    clear_loading: bool,
+) -> bool {
+    match (origin, state) {
+        (PreviewOrigin::InlineSingleFile, PreviewLoadState::Loading { .. }) => clear_loading,
+        (PreviewOrigin::InlineSingleFile, PreviewLoadState::Failed { source_changed }) => {
+            !source_changed
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewCapability {
     Image { auto_photo: bool },
     Text,

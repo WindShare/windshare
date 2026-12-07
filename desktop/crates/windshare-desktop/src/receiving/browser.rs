@@ -544,11 +544,12 @@ impl Desktop {
                             .max_width(gpui::relative(1.))
                             .disabled(!can_download)
                             .focus_handle(&self.primary_focus)
-                            .on_press(cx.listener(move |this, (), _, cx| {
+                            .on_press(cx.listener(move |this, (), window, cx| {
                                 this.download_explorer_selection(
                                     session_id.clone(),
                                     scope_path.clone(),
                                     scope_name.clone(),
+                                    window,
                                     cx,
                                 );
                             })),

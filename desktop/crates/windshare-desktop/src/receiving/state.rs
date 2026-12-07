@@ -3,7 +3,7 @@ pub use super::transfer_binding::{
     host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
 };
 use super::{
-    preview_controller::{ActiveReceivePreview, PreviewContent, drop_preview_image},
+    preview_controller::{ActiveReceivePreview, drop_preview_image},
     progress_motion::TransferPresentationState,
 };
 use crate::localization::{Language, Text};
@@ -398,7 +398,7 @@ pub struct ReceiveUiState {
     pub pending_resume: Option<PendingResumeTarget>,
     pending_resume_focused_session: Option<String>,
     pub inline_transfer_op: Option<String>,
-    pub active_preview: Option<ActiveReceivePreview>,
+    active_preview: Option<ActiveReceivePreview>,
     preview_generation: u64,
     auto_preview_attempted: Option<(String, String)>,
     browse_loading_visible: bool,
@@ -515,41 +515,36 @@ impl ReceiveUiState {
         true
     }
 
-    pub fn clear_preview(&mut self, window: Option<&mut Window>, cx: &mut App) {
-        if let Some(previous) = self.active_preview.take() {
+    pub(super) const fn active_preview(&self) -> Option<&ActiveReceivePreview> {
+        self.active_preview.as_ref()
+    }
+
+    pub(super) const fn active_preview_mut(&mut self) -> Option<&mut ActiveReceivePreview> {
+        self.active_preview.as_mut()
+    }
+
+    /// Replaces the active preview atomically without exposing a `None` gap
+    /// between lightbox navigations or retries.
+    pub(super) fn replace_preview(
+        &mut self,
+        next: ActiveReceivePreview,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        if let Some(previous) = self.active_preview.replace(next) {
             drop_preview_image(&previous, window, cx);
         }
     }
 
-    pub fn cancel_loading_preview(&mut self, window: Option<&mut Window>, cx: &mut App) {
-        if self
-            .active_preview
-            .as_ref()
-            .is_some_and(ActiveReceivePreview::is_loading)
-        {
-            self.clear_preview(window, cx);
+    /// Clears only the preview payload inside `ReceiveUiState`.
+    /// Callers outside `preview_controller` must go through `Desktop::clear_receive_preview`
+    /// so `Overlay::ReceivePreview` can never be stranded without a backing preview.
+    pub(super) fn take_preview(&mut self, window: Option<&mut Window>, cx: &mut App) -> bool {
+        if let Some(previous) = self.active_preview.take() {
+            drop_preview_image(&previous, window, cx);
+            return true;
         }
-    }
-
-    /// Drops stale inline non-drift preview failure cards (and optionally an in-flight
-    /// loading preview) once the host confirms single-file source drift, while preserving
-    /// already-decoded media previews and canonical revision-changed failure cards.
-    pub fn clear_non_ready_inline_preview(
-        &mut self,
-        clear_loading: bool,
-        window: Option<&mut Window>,
-        cx: &mut App,
-    ) {
-        if self.active_preview.as_ref().is_some_and(|preview| {
-            preview.inline
-                && match &preview.content {
-                    PreviewContent::Loading { .. } => clear_loading,
-                    PreviewContent::Failed { reason } => !reason.is_source_changed(),
-                    PreviewContent::Image { .. } | PreviewContent::Text { .. } => false,
-                }
-        }) {
-            self.clear_preview(window, cx);
-        }
+        false
     }
 
     pub fn update_labels(&self, locale: Language, cx: &mut gpui::App) {

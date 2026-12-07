@@ -102,8 +102,7 @@ impl Desktop {
                 store.receive_close_session(cx);
             });
         }
-        self.receive_ui.clear_preview(Some(window), cx);
-        self.close_receive_preview_overlay_if_open(window, cx);
+        self.clear_receive_preview(window, cx);
         let _ = self.receive_ui.sync_session(None);
         self.link_input
             .update(cx, |input, cx| input.set_value("", cx));
@@ -150,8 +149,7 @@ impl Desktop {
             let has_inline_transfer = self
                 .find_inline_single_file_transfer(current, session)
                 .is_some();
-            self.receive_ui
-                .clear_non_ready_inline_preview(has_inline_transfer, Some(window), cx);
+            self.clear_non_ready_inline_receive_preview(has_inline_transfer, window, cx);
         }
         let location_changed = prev_session.map(|s| (&s.current_directory, s.page_index))
             != curr_session.map(|s| (&s.current_directory, s.page_index));
@@ -165,8 +163,7 @@ impl Desktop {
             self.receive_ui.clear_selection();
         }
         if session_changed || location_changed || session_unavailable {
-            self.receive_ui.clear_preview(Some(window), cx);
-            self.close_receive_preview_overlay_if_open(window, cx);
+            self.clear_receive_preview(window, cx);
         }
 
         // Speculatively preview small still single-photo shares (<= 4 MiB) once on load,
@@ -175,7 +172,7 @@ impl Desktop {
             && session.state == ReceiveSessionState::Connected
             && let Some(single) = session.single_file.as_ref()
             && !session.single_file_source_changed
-            && self.receive_ui.active_preview.is_none()
+            && self.receive_ui.active_preview().is_none()
             && self
                 .find_inline_single_file_transfer(current, session)
                 .is_none()
@@ -233,8 +230,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.receive_ui.clear_preview(Some(window), cx);
-        self.close_receive_preview_overlay_if_open(window, cx);
+        self.clear_receive_preview(window, cx);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| {
@@ -258,8 +254,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.receive_ui.clear_preview(Some(window), cx);
-        self.close_receive_preview_overlay_if_open(window, cx);
+        self.clear_receive_preview(window, cx);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| {
@@ -283,8 +278,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.receive_ui.clear_preview(Some(window), cx);
-        self.close_receive_preview_overlay_if_open(window, cx);
+        self.clear_receive_preview(window, cx);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| {
@@ -331,6 +325,7 @@ impl Desktop {
         session_id: String,
         scope_path: Option<String>,
         scope_name: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (selection, display_name, display_kind) = match self.receive_ui.build_selection() {
@@ -351,6 +346,7 @@ impl Desktop {
             display_name,
             display_kind,
             false,
+            window,
             cx,
         );
     }
@@ -361,6 +357,7 @@ impl Desktop {
         canonical_path: String,
         display_name: String,
         kind: ReceiveTransferKind,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.is_native_entry_downloading(&canonical_path, cx) {
@@ -372,6 +369,7 @@ impl Desktop {
             Some(display_name),
             Some(kind),
             false,
+            window,
             cx,
         );
     }
@@ -404,6 +402,7 @@ impl Desktop {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_native_receive_download(
         &mut self,
         session_id: String,
@@ -411,17 +410,19 @@ impl Desktop {
         display_name: Option<String>,
         display_kind: Option<ReceiveTransferKind>,
         inline: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        // Yield any in-flight speculative preview so the user's explicit download
-        // immediately gets full P2P and relay priority; already-decoded images stay visible.
-        self.receive_ui.cancel_loading_preview(None, cx);
         let destination = cx.global::<DownloadDirectorySettings>().display_path();
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         let Runtime::Native(session) = &self.runtime else {
             return None;
         };
         let host = session.host.clone();
+        // Yield any in-flight loading preview so the user's explicit download gets
+        // full P2P/relay priority without fetching the file twice; already-decoded
+        // previews stay visible and any loading lightbox closes cleanly.
+        self.yield_loading_receive_preview_for_download(window, cx);
         let op_id = host.update(cx, |store, cx| {
             store.receive_download(
                 ReceiveDownloadInput {
