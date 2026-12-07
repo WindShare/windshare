@@ -48,11 +48,12 @@ func normalizeICEHost(parsed *url.URL) (string, error) {
 	if err := urlhost.Normalize(parsed); err != nil {
 		return "", fmt.Errorf("%w: STUN host", ErrInvalid)
 	}
+	bracketed := strings.HasPrefix(parsed.Host, "[")
 	host := strings.ToLower(parsed.Hostname())
-	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" && bracketed == ip.Is6() {
 		host = ip.Unmap().String()
-	} else if strings.HasPrefix(parsed.Host, "[") {
-		return "", fmt.Errorf("%w: bracketed STUN host must be an IP literal", ErrInvalid)
+	} else if bracketed {
+		return "", fmt.Errorf("%w: bracketed STUN host must be an IPv6 literal", ErrInvalid)
 	} else if err := ValidateDNSHost(host); err != nil {
 		return "", err
 	}

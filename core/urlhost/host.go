@@ -39,6 +39,15 @@ func Normalize(u *url.URL) error {
 	if hostname == "" {
 		return ErrInvalidHost
 	}
+	if strings.HasPrefix(u.Host, "[") {
+		// Brackets enclose IP literals (RFC 3986 / WHATWG IPv6), never IDNA
+		// domains. Returning before IDNA also ensures Normalize never strips
+		// brackets from u.Host and bypasses downstream bracket checks.
+		if needsIDNA(hostname) {
+			return ErrInvalidHost
+		}
+		return nil
+	}
 	if !needsIDNA(hostname) {
 		return nil
 	}

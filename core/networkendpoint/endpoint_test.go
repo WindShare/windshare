@@ -101,9 +101,22 @@ func TestSTUNAuthorityCannotAcquireTransportOrCredentials(t *testing.T) {
 	}
 	for _, raw := range []string{"", "turn:host:3478", "stuns:host:5349", "stun:host", "stun://host:3478", "stun:user@host:3478",
 		"stun:host:0", "stun:host:65536", "stun:host:1?transport=tcp", "stun:host:1#secret", "stun:host_name:3478",
-		"stun:-host:3478", "stun:127.1:3478", "stun:2130706433:3478", "stun:[bad]:3478", "stun:host:abc", "stun:host\\other:3478"} {
+		"stun:-host:3478", "stun:127.1:3478", "stun:2130706433:3478", "stun:[bad]:3478", "stun:[192.0.2.1]:3478",
+		"stun:[xn--bcher-kva.example]:3478", "stun:[bücher.example]:3478", "stun:[\uff11\uff12\uff17.\uff10.\uff10.\uff11]:3478",
+		"stun:host:abc", "stun:host\\other:3478"} {
 		if _, err := NormalizeSTUN(raw); err == nil {
 			t.Fatal(raw)
+		}
+	}
+	for _, raw := range []string{
+		"https://[192.0.2.1]",
+		"https://[ws.example]",
+		"https://[xn--bcher-kva.example]",
+		"https://[bücher.example]:443",
+		"http://[\uff11\uff12\uff17.\uff10.\uff10.\uff11]",
+	} {
+		if _, err := NormalizeRelay(raw); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("NormalizeRelay(%q) = %v, want ErrInvalid", raw, err)
 		}
 	}
 }
