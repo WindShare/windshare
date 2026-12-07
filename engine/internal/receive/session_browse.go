@@ -336,6 +336,15 @@ func (l *ContentLease) ObserveContent(ctx context.Context) ContentPath {
 	return path
 }
 
+func (s *Session) replacementFailure() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.replacementErr
+}
+
 func (l *ContentLease) SettlementErrors() (admissionErr, runtimeErr, connectionErr, replacementErr, peerStop, relayStop error) {
 	s := l.session
 	s.mu.Lock()

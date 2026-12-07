@@ -15,7 +15,6 @@ import (
 
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	"github.com/windshare/windshare/core/transfer"
-	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine/internal/task"
 )
 
@@ -132,7 +131,10 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 	cleanupErr := active.close()
 	elapsed := max(active.runner.clock.Now().Sub(startedAt), 0)
 	connectivity := active.metrics.Snapshot(true)
-	var peerStop, relayStop error
+	var admissionErr, peerStop, relayStop error
+	if active.execution != nil && active.execution.admission != nil {
+		admissionErr = active.execution.admission.Err()
+	}
 	if active.session != nil {
 		if err := active.session.runtime.Err(); session.PeerStopped(err) {
 			peerStop = err
@@ -158,17 +160,13 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 		}
 		return completed
 	}
-	failure := active.observation.failureSnapshot()
-	replacementErr := active.replacementFailure()
-	failure.Cause = errors.Join(failure.Cause, replacementErr, peerStop, relayStop)
-	if replacementErr != nil && failure.Code == 0 && failure.Local == LocalFailureNone {
-		if boundary, ok := errors.AsType[*transferfault.BoundaryError](failure.Cause); ok &&
-			boundary != nil && IsTerminalSessionTransportFault(boundary.Fault()) {
-			failure.Fault = boundary.Fault()
-			failure.ReplacementCause = replacementErr
-			step = stepNetworkFailure
-		}
-	}
+	step, failure := enrichPreparationFailure(step, active.observation.failureSnapshot(), preparationFailureEvidence{
+		admissionErr:   admissionErr,
+		replacementErr: active.replacementFailure(),
+		peerStop:       peerStop,
+		relayStop:      relayStop,
+		contextErr:     ctx.Err(),
+	})
 	completed := settlePreparationFailure(step, failure, ctx.Err(), cleanupErr)
 	completed.Value.Destination = active.input.outDir
 	completed.Value.Elapsed = elapsed
@@ -225,9 +223,10 @@ func runAttachedAttempt(
 	}
 	var lease *ContentLease
 	var settlement *SettlementInput
+	acquireAttempted := false
 	step := stepReady
 	defer func() {
-		completed = finishAttachedAttempt(ctx, a, input, startedAt, lease, observation, settlement, step)
+		completed = finishAttachedAttempt(ctx, a, input, startedAt, lease, acquireAttempted, observation, settlement, step)
 	}()
 
 	if retained.authority == nil {
@@ -241,6 +240,7 @@ func runAttachedAttempt(
 	outputPrep.paths = newReceiverContentPaths(observation)
 
 	var err error
+	acquireAttempted = true
 	lease, err = input.session.AcquireContent(ctx, deps.Tracker)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -260,10 +260,6 @@ func runAttachedAttempt(
 
 	continuation := lease.Continuation()
 	runtime := continuation.Runtime()
-	if runtime == nil {
-		step = observation.fail(stepNetworkFailure, ErrSessionUnavailable)
-		return
-	}
 	observation.session = runtime.ProtocolSessionID()
 	observation.paths = outputPrep.paths
 
@@ -317,14 +313,17 @@ func finishAttachedAttempt(
 	input preparedRequest,
 	startedAt time.Time,
 	lease *ContentLease,
+	acquireAttempted bool,
 	observation getObservation,
 	settlement *SettlementInput,
 	step stepOutcome,
 ) task.Completion[Result] {
-	var peerStop, relayStop error
+	var admissionErr, replacementErr, peerStop, relayStop error
 	if lease != nil {
-		_, _, _, _, peerStop, relayStop = lease.SettlementErrors()
+		admissionErr, _, _, replacementErr, peerStop, relayStop = lease.SettlementErrors()
 		lease.Release()
+	} else if acquireAttempted && ctx.Err() == nil {
+		replacementErr = input.session.replacementFailure()
 	}
 	observation.complete()
 	elapsed := max(a.clock.Now().Sub(startedAt), 0)
@@ -348,8 +347,13 @@ func finishAttachedAttempt(
 		}
 		return settled
 	}
-	failure := observation.failureSnapshot()
-	failure.Cause = errors.Join(failure.Cause, peerStop, relayStop)
+	step, failure := enrichPreparationFailure(step, observation.failureSnapshot(), preparationFailureEvidence{
+		admissionErr:   admissionErr,
+		replacementErr: replacementErr,
+		peerStop:       peerStop,
+		relayStop:      relayStop,
+		contextErr:     ctx.Err(),
+	})
 	completed := settlePreparationFailure(step, failure, ctx.Err(), nil)
 	completed.Value.Destination = input.outDir
 	completed.Value.Elapsed = elapsed

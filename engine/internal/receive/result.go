@@ -1,10 +1,10 @@
 package receive
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"github.com/windshare/windshare/engine/output"
-	"github.com/windshare/windshare/engine/recovery"
+	"io/fs"
 	"slices"
 	"time"
 
@@ -16,6 +16,8 @@ import (
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
+	"github.com/windshare/windshare/engine/output"
+	"github.com/windshare/windshare/engine/recovery"
 )
 
 var ErrInvalidResult = errors.New("receive result violates its settlement contract")
@@ -112,6 +114,84 @@ type SettlementInput struct {
 	Operation                                                                                   receivecontract.OperationID
 	Job                                                                                         transfer.TransferJobID
 	Connectivity                                                                                downloadmetrics.Snapshot
+}
+
+type preparationFailureEvidence struct {
+	admissionErr   error
+	replacementErr error
+	peerStop       error
+	relayStop      error
+	contextErr     error
+}
+
+// enrichPreparationFailure merges session-owned replacement, share-stop, and
+// p2p-only admission evidence into a preparation failure so standalone and
+// attached attempts settle network causes identically without masking local
+// output, usage, or caller-cancellation outcomes.
+func enrichPreparationFailure(
+	step stepOutcome,
+	failure Failure,
+	evidence preparationFailureEvidence,
+) (stepOutcome, Failure) {
+	primaryCause := failure.Cause
+	failure.Cause = errors.Join(
+		failure.Cause,
+		evidence.admissionErr,
+		evidence.replacementErr,
+		evidence.peerStop,
+		evidence.relayStop,
+	)
+	if step == stepInvalidRequest || failure.Code != 0 || failure.Local != LocalFailureNone || failure.Destination != "" {
+		return step, failure
+	}
+	if evidence.replacementErr != nil {
+		if boundary, ok := errors.AsType[*transferfault.BoundaryError](primaryCause); ok &&
+			boundary != nil && IsTerminalSessionTransportFault(boundary.Fault()) {
+			failure.Fault = boundary.Fault()
+			failure.ReplacementCause = evidence.replacementErr
+			return stepNetworkFailure, failure
+		}
+		// In attached mode, Session teardown cancels attemptCtx when replacement
+		// fails. Project ReplacementCause under a terminal SessionTransport fault
+		// so engine.DescribeFailure applies classifyReplacementCause's allowlist
+		// instead of misreporting caller cancellation.
+		if evidence.contextErr == nil && errors.Is(primaryCause, context.Canceled) {
+			if sessionTransport, err := transferfault.NewSession(
+				transferfault.ScopeSessionTerminal,
+				transferfault.SessionTransport,
+			); err == nil {
+				failure.Fault = sessionTransport
+				failure.ReplacementCause = evidence.replacementErr
+				return stepNetworkFailure, failure
+			}
+		}
+	}
+	if evidence.contextErr == nil &&
+		errors.Is(evidence.admissionErr, errReceiverP2PPathUnavailable) &&
+		!isLocalOutputCause(primaryCause) {
+		step = stepNetworkFailure
+		if shareStopSource(failure.Cause, failure.ReplacementCause) == ShareStopUnconfirmed {
+			failure.Code = FailurePeerStopped
+		}
+	}
+	return step, failure
+}
+
+func isLocalOutputCause(cause error) bool {
+	if cause == nil {
+		return false
+	}
+	if _, ok := output.FindDiagnostic(cause); ok {
+		return true
+	}
+	if boundary, ok := errors.AsType[*transferfault.BoundaryError](cause); ok &&
+		boundary != nil && isLocalStorageFault(boundary.Fault()) {
+		return true
+	}
+	if _, ok := errors.AsType[*fs.PathError](cause); ok {
+		return true
+	}
+	return false
 }
 
 func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cleanupErr error) task.Completion[Result] {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"testing"
 	"time"
 
@@ -599,5 +600,176 @@ func TestPreparationReplacementFailureClassifiesNetworkAndShareStopPrecedence(t 
 	if !errors.Is(combined, primaryCause) || !errors.Is(combined, replacementCause) {
 		t.Fatalf("combined Failure lost unwrapped cause: primary=%v replacement=%v",
 			errors.Is(combined, primaryCause), errors.Is(combined, replacementCause))
+	}
+}
+
+func TestEnrichPreparationFailurePreservesNetworkEvidenceAndLocalPrecedence(t *testing.T) {
+	sessionTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputIO, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputStateIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedOutputErr, ok := output.SealFailure(errors.New("disk full"), output.FailureDiagnostic{Stage: output.FailureCreate})
+	if !ok {
+		t.Fatal("failed to seal output diagnostic")
+	}
+	waitExpired := errors.Join(relayset.ErrReceiverWaitExpired, &relayv2.RelayError{Code: v2.ErrorNotFound})
+	shareStopped := errors.Join(relayset.ErrReceiverShareStopped, &relayv2.RelayError{Code: v2.ErrorStopped})
+	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
+
+	tests := []struct {
+		name            string
+		step            stepOutcome
+		failure         Failure
+		evidence        preparationFailureEvidence
+		wantClass       task.FailureClass
+		wantCode        FailureCode
+		wantLocal       LocalFailure
+		wantFault       transferfault.Fault
+		wantReplacement error
+		wantStop        ShareStopSource
+	}{
+		{
+			name:      "terminal session transport boundary promotes replacement cause",
+			step:      stepNetworkFailure,
+			failure:   Failure{Cause: transferfault.Wrap(sessionTransport, waitExpired)},
+			evidence:  preparationFailureEvidence{replacementErr: waitExpired},
+			wantClass: task.FailureNetwork,
+			wantFault: sessionTransport, wantReplacement: waitExpired,
+			wantStop: ShareStopUnconfirmed,
+		},
+		{
+			name:      "attached teardown cancel promotes replacement share stop",
+			step:      stepLocalFailure,
+			failure:   Failure{Cause: context.Canceled},
+			evidence:  preparationFailureEvidence{replacementErr: shareStopped},
+			wantClass: task.FailureNetwork,
+			wantCode:  FailureShareStopped,
+			wantStop:  ShareStopRelays,
+		},
+		{
+			name:            "attached teardown cancel projects non-stop replacement under session transport",
+			step:            stepLocalFailure,
+			failure:         Failure{Cause: context.Canceled},
+			evidence:        preparationFailureEvidence{replacementErr: waitExpired},
+			wantClass:       task.FailureNetwork,
+			wantFault:       sessionTransport,
+			wantReplacement: waitExpired,
+			wantStop:        ShareStopUnconfirmed,
+		},
+		{
+			name:      "caller cancel does not promote non-stop replacement to network",
+			step:      stepLocalFailure,
+			failure:   Failure{Cause: context.Canceled},
+			evidence:  preparationFailureEvidence{replacementErr: waitExpired, contextErr: context.Canceled},
+			wantClass: task.FailureLocal,
+			wantStop:  ShareStopUnconfirmed,
+		},
+		{
+			name:      "p2p-only admission failure classifies network direct unavailable",
+			step:      stepLocalFailure,
+			failure:   Failure{Cause: session.ErrRuntimeClosed},
+			evidence:  preparationFailureEvidence{admissionErr: errReceiverP2PPathUnavailable},
+			wantClass: task.FailureNetwork,
+			wantCode:  FailurePeerStopped,
+			wantStop:  ShareStopUnconfirmed,
+		},
+		{
+			name:      "confirmed share stop outranks p2p-only admission failure",
+			step:      stepLocalFailure,
+			failure:   Failure{Cause: session.ErrRuntimeClosed},
+			evidence:  preparationFailureEvidence{admissionErr: errReceiverP2PPathUnavailable, peerStop: peerStop},
+			wantClass: task.FailureNetwork,
+			wantCode:  FailureShareStopped,
+			wantStop:  ShareStopSender,
+		},
+		{
+			name:      "caller cancel does not promote p2p-only admission failure",
+			step:      stepLocalFailure,
+			failure:   Failure{Cause: context.Canceled},
+			evidence:  preparationFailureEvidence{admissionErr: errReceiverP2PPathUnavailable, contextErr: context.Canceled},
+			wantClass: task.FailureLocal,
+			wantStop:  ShareStopUnconfirmed,
+		},
+		{
+			name:      "missing selection keeps usage precedence over replacement and admission",
+			step:      stepInvalidRequest,
+			failure:   Failure{Local: LocalSelectionMissing, Cause: errors.New("unmatched")},
+			evidence:  preparationFailureEvidence{admissionErr: errReceiverP2PPathUnavailable, replacementErr: shareStopped},
+			wantClass: task.FailureUsage,
+			wantLocal: LocalSelectionMissing,
+			wantStop:  ShareStopUnconfirmed,
+		},
+		{
+			name:      "typed output failure keeps local precedence over p2p-only admission",
+			step:      stepLocalFailure,
+			failure:   Failure{Code: FailureOutputNeedsAttention, Cause: errors.New("needs attention")},
+			evidence:  preparationFailureEvidence{admissionErr: errReceiverP2PPathUnavailable},
+			wantClass: task.FailureLocal,
+			wantCode:  FailureOutputNeedsAttention,
+			wantStop:  ShareStopUnconfirmed,
+		},
+		{
+			name:      "destination binding keeps local precedence",
+			step:      stepLocalFailure,
+			failure:   Failure{Destination: "C:/downloads", Cause: errors.New("read-only")},
+			evidence:  preparationFailureEvidence{admissionErr: errReceiverP2PPathUnavailable, replacementErr: waitExpired},
+			wantClass: task.FailureLocal,
+			wantStop:  ShareStopUnconfirmed,
+		},
+		{
+			name:      "output boundary fault is not masked by p2p-only admission",
+			step:      stepLocalFailure,
+			failure:   Failure{Cause: transferfault.Wrap(outputIO, errors.New("io"))},
+			evidence:  preparationFailureEvidence{admissionErr: errReceiverP2PPathUnavailable},
+			wantClass: task.FailureLocal,
+			wantStop:  ShareStopUnconfirmed,
+		},
+		{
+			name:      "sealed output diagnostic is not masked by p2p-only admission",
+			step:      stepLocalFailure,
+			failure:   Failure{Cause: sealedOutputErr},
+			evidence:  preparationFailureEvidence{admissionErr: errReceiverP2PPathUnavailable},
+			wantClass: task.FailureLocal,
+			wantStop:  ShareStopUnconfirmed,
+		},
+		{
+			name:      "fs path error is not masked by p2p-only admission",
+			step:      stepLocalFailure,
+			failure:   Failure{Cause: &fs.PathError{Op: "open", Path: "x", Err: errors.New("denied")}},
+			evidence:  preparationFailureEvidence{admissionErr: errReceiverP2PPathUnavailable},
+			wantClass: task.FailureLocal,
+			wantStop:  ShareStopUnconfirmed,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			step, enriched := enrichPreparationFailure(tc.step, tc.failure, tc.evidence)
+			completed := settlePreparationFailure(step, enriched, tc.evidence.contextErr, nil)
+			failure, ok := errors.AsType[Failure](completed.Err)
+			if !ok {
+				t.Fatalf("missing typed Failure in %v", completed.Err)
+			}
+			if completed.FailureClass != tc.wantClass ||
+				failure.Code != tc.wantCode ||
+				failure.Local != tc.wantLocal ||
+				failure.Fault != tc.wantFault ||
+				completed.Value.Recovery.ShareStop != tc.wantStop {
+				t.Fatalf("settled=(class=%d stop=%d failure=%+v), want=(class=%d stop=%d code=%d local=%d fault=%v)",
+					completed.FailureClass, completed.Value.Recovery.ShareStop, failure,
+					tc.wantClass, tc.wantStop, tc.wantCode, tc.wantLocal, tc.wantFault)
+			}
+			if tc.wantReplacement == nil {
+				if failure.ReplacementCause != nil {
+					t.Fatalf("unexpected ReplacementCause = %v", failure.ReplacementCause)
+				}
+			} else if failure.ReplacementCause != tc.wantReplacement || !errors.Is(completed.Err, tc.wantReplacement) {
+				t.Fatalf("ReplacementCause = %v, want %v", failure.ReplacementCause, tc.wantReplacement)
+			}
+		})
 	}
 }

@@ -322,9 +322,6 @@ func (a *runner) finishGetTransfer(ctx context.Context, request preparedRequest,
 		ctx, execution.runtime, output, request.selection, observation, dependencies,
 	)
 	if code != stepReady {
-		if code != stepInvalidRequest && errors.Is(execution.admission.Err(), errReceiverP2PPathUnavailable) {
-			return nil, stepNetworkFailure
-		}
 		return nil, code
 	}
 	// Lane timing may queue relay admission while shape and destination authority
