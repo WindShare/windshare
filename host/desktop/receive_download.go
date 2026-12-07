@@ -137,6 +137,9 @@ func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receive
 	if rec.state == ReceiveSessionStopped || a.isShareInstanceStoppedLocked(rec.shareInstance) {
 		return nil, link.Link{}, 0, requestError{code: "share_stopped", err: errors.New("share has ended")}
 	}
+	if rec.state == ReceiveSessionFailed {
+		return nil, link.Link{}, 0, errors.New("receive session is no longer active")
+	}
 	if a.isSessionSingleFileSourceChangedLocked(rec) {
 		return nil, link.Link{}, 0, receiveNeedsNewLinkError()
 	}

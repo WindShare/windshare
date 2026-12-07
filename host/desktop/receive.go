@@ -442,6 +442,7 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 	}
 	if !snap.ShareInstance.IsZero() {
 		rec.shareInstance = snap.ShareInstance
+		a.backfillSessionTransferShareInstanceLocked(rec.id, snap.ShareInstance)
 	}
 	if !snap.SyntheticRoot.IsZero() {
 		rec.syntheticRoot = snap.SyntheticRoot
@@ -534,6 +535,38 @@ func (a *Application) receiveDiagnosticsSink() diagnostics.Sink {
 		return a.deps.senderTrace.captureSink()
 	}
 	return diagnostics.Sink{}
+}
+
+func (a *Application) backfillSessionTransferShareInstanceLocked(
+	sessionID string,
+	instance catalog.ShareInstance,
+) {
+	if sessionID == "" || instance.IsZero() {
+		return
+	}
+	for _, tr := range a.receives {
+		if tr.sessionID == sessionID {
+			a.backfillTransferShareInstanceLocked(tr, instance, "session_snapshot")
+		}
+	}
+}
+
+func (a *Application) backfillTransferShareInstanceLocked(
+	tr *receiveTransferRecord,
+	instance catalog.ShareInstance,
+	source string,
+) {
+	if tr == nil || !tr.shareInstance.IsZero() || instance.IsZero() {
+		return
+	}
+	tr.shareInstance = instance
+	if a.deps.log != nil {
+		a.deps.log("host.receive_share_instance_backfilled", map[string]any{
+			"operation_id":   tr.id,
+			"share_instance": encodeIdentity(instance[:]),
+			"source":         source,
+		})
+	}
 }
 
 func (a *Application) findAttachableSessionByInstanceLocked(instance catalog.ShareInstance) *receiveSessionRecord {

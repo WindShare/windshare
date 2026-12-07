@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/transfer"
@@ -90,9 +91,10 @@ type Result struct {
 	// ItemFailures is the bounded consumer-facing projection of unfinished files
 	// and directories computed once at settlement time from transfer evidence
 	// and authoritative task verdicts.
-	ItemFailures ItemFailures
-	Transfer     transfer.JobResult
-	Operation    receivecontract.OperationID
+	ItemFailures  ItemFailures
+	Transfer      transfer.JobResult
+	ShareInstance catalog.ShareInstance
+	Operation     receivecontract.OperationID
 	// BlockingOperation identifies an existing unowned persisted operation at the
 	// destination that rejected preparation (already running or needing
 	// attention). Unlike Operation, this attempt never claimed or modified it.
@@ -111,6 +113,7 @@ type SettlementInput struct {
 	Destination                                                                                 string
 	DestinationAdjusted                                                                         bool
 	NameAdjustments                                                                             output.NameAdjustmentSummary
+	ShareInstance                                                                               catalog.ShareInstance
 	Operation                                                                                   receivecontract.OperationID
 	Job                                                                                         transfer.TransferJobID
 	Connectivity                                                                                downloadmetrics.Snapshot
@@ -308,7 +311,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	}
 	result := task.Completion[Result]{
 		Outcome: outcome, FailureClass: class, CleanupError: input.CleanupError,
-		Value: Result{MissingSelectionPaths: settledMissingSelectionPaths(r, input.CleanupError), Transfer: r, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
+		Value: Result{MissingSelectionPaths: settledMissingSelectionPaths(r, input.CleanupError), Transfer: r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
 	}
 	if outcome != task.OutcomeSuccess {
 		// The typed reason keeps application precedence while the error tree retains

@@ -241,6 +241,7 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 	}
 	defer session.Close()
 
+	var sessionShareInstance catalog.ShareInstance
 	for {
 		changes := session.Changes()
 		snap := session.Snapshot()
@@ -248,6 +249,7 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 			if snap.ShareInstance.IsZero() || snap.SyntheticRoot.IsZero() {
 				t.Fatalf("connected snapshot missing identities: %+v", snap)
 			}
+			sessionShareInstance = snap.ShareInstance
 			break
 		}
 		if snap.State == ReceiveSessionFailed || snap.State == ReceiveSessionStopped || snap.State == ReceiveSessionClosed {
@@ -314,6 +316,10 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 	if snapSingle.Phase != ReceiveFinished || snapSingle.Result == nil || snapSingle.Progress.PublishedFiles != 1 {
 		t.Fatalf("terminal single snapshot = %+v", snapSingle)
 	}
+	if snapSingle.ShareInstance != sessionShareInstance || singleRes.Value.ShareInstance != sessionShareInstance {
+		t.Fatalf("attached receive missing share instance: snap=%x result=%x want=%x",
+			snapSingle.ShareInstance, singleRes.Value.ShareInstance, sessionShareInstance)
+	}
 
 	// Download whole share with exclusion of beta.txt using SelectionByNodeID (zero opaque search!).
 	betaID, _ := albumPage.Entries[1].FileID()
@@ -352,6 +358,28 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 	dialMu.Unlock()
 	if totalDials != 1 {
 		t.Fatalf("expected 1 shared relay dial across browse + 2 downloads, got %d", totalDials)
+	}
+
+	// Standalone StartReceive (without Session) must also project ShareInstance into snapshot & result.
+	destStandalone := t.TempDir()
+	standaloneTask, err := receiverEngine.StartReceive(ctx, ReceiveRequest{
+		Capability:   capability,
+		Only:         []string{"album/alpha.txt"},
+		Connectivity: ConnectivityRelayOnly,
+		Output:       filesystem.FilesystemOutput{RootPath: destStandalone, CreateRoot: true},
+		Destination:  destStandalone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	standaloneRes, err := standaloneTask.Wait(ctx)
+	if err != nil || standaloneRes.Outcome != OutcomeSuccess {
+		t.Fatalf("standalone download = %+v, %v", standaloneRes, err)
+	}
+	snapStandalone := standaloneTask.Snapshot()
+	if snapStandalone.ShareInstance != sessionShareInstance || standaloneRes.Value.ShareInstance != sessionShareInstance {
+		t.Fatalf("standalone receive missing share instance: snap=%x result=%x want=%x",
+			snapStandalone.ShareInstance, standaloneRes.Value.ShareInstance, sessionShareInstance)
 	}
 
 	// Verify share stop cleanly transitions session to ReceiveSessionStopped.

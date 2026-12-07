@@ -498,6 +498,13 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 	if tr.task != handle {
 		return
 	}
+	if tr.shareInstance.IsZero() {
+		shareInstance := snap.ShareInstance
+		if shareInstance.IsZero() && snap.Result != nil {
+			shareInstance = snap.Result.Value.ShareInstance
+		}
+		a.backfillTransferShareInstanceLocked(tr, shareInstance, "task_snapshot")
+	}
 	if !snap.Operation.IsZero() {
 		tr.receiveOpID = snap.Operation
 		a.evictSupersededReceiveOpLocked(tr)

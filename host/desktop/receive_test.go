@@ -227,6 +227,9 @@ func (f *fakeReceiveTask) finish(result engine.TaskResult[engine.ReceiveResult])
 	f.state.State = engine.TaskFinished
 	f.state.Phase = engine.ReceiveFinished
 	f.state.BytesPerSecond = 0
+	if !result.Value.ShareInstance.IsZero() {
+		f.state.ShareInstance = result.Value.ShareInstance
+	}
 	if !result.Value.Operation.IsZero() {
 		f.state.Operation = result.Value.Operation
 	}

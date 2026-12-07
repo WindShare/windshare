@@ -8,6 +8,7 @@ import (
 	"github.com/windshare/windshare/connectivity/nativepeer"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/connectivity/v2peer/peerset"
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/session"
@@ -57,6 +58,10 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 	active.session, step = a.connectGetReceiver(ctx, input, hasRetainedOperation, observation)
 	if step != stepReady {
 		return
+	}
+	shareInstance := active.session.runtime.Descriptor().ShareInstance()
+	if deps.Tracker != nil {
+		deps.Tracker.SetShareInstance(shareInstance)
 	}
 	observation.emit(GenerationChanged{Current: active.session.runtime.ProtocolSessionID()})
 	nativeConfig := nativepeer.Config{Side: nativepeer.SideReceiver, Now: a.clock.Now, Pool: deps.ICEPool}
@@ -119,6 +124,7 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 		Destination:         prepared.destination,
 		DestinationAdjusted: prepared.destinationAdjusted,
 		NameAdjustments:     nameAdjustments,
+		ShareInstance:       shareInstance,
 		Operation:           prepared.job.ReceiveIntent().OperationID(),
 		Job:                 prepared.job.JobID(),
 	}
@@ -131,11 +137,15 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 	cleanupErr := active.close()
 	elapsed := max(active.runner.clock.Now().Sub(startedAt), 0)
 	connectivity := active.metrics.Snapshot(true)
+	var shareInstance catalog.ShareInstance
 	var admissionErr, peerStop, relayStop error
 	if active.execution != nil && active.execution.admission != nil {
 		admissionErr = active.execution.admission.Err()
 	}
 	if active.session != nil {
+		if active.session.runtime != nil {
+			shareInstance = active.session.runtime.Descriptor().ShareInstance()
+		}
 		if err := active.session.runtime.Err(); session.PeerStopped(err) {
 			peerStop = err
 		}
@@ -144,6 +154,9 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 		}
 	}
 	if settlement != nil {
+		if settlement.ShareInstance.IsZero() {
+			settlement.ShareInstance = shareInstance
+		}
 		if peerStop != nil {
 			settlement.RuntimeError = peerStop
 		}
@@ -168,6 +181,7 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 		contextErr:     ctx.Err(),
 	})
 	completed := settlePreparationFailure(step, failure, ctx.Err(), cleanupErr)
+	completed.Value.ShareInstance = shareInstance
 	completed.Value.Destination = active.input.outDir
 	completed.Value.Elapsed = elapsed
 	completed.Value.Connectivity = connectivity
@@ -260,6 +274,10 @@ func runAttachedAttempt(
 
 	continuation := lease.Continuation()
 	runtime := continuation.Runtime()
+	shareInstance := runtime.Descriptor().ShareInstance()
+	if deps.Tracker != nil {
+		deps.Tracker.SetShareInstance(shareInstance)
+	}
 	observation.session = runtime.ProtocolSessionID()
 	observation.paths = outputPrep.paths
 
@@ -301,6 +319,7 @@ func runAttachedAttempt(
 		Destination:         destination,
 		DestinationAdjusted: adjusted,
 		NameAdjustments:     nameAdjustments,
+		ShareInstance:       shareInstance,
 		Operation:           job.ReceiveIntent().OperationID(),
 		Job:                 job.JobID(),
 	}
@@ -318,17 +337,29 @@ func finishAttachedAttempt(
 	settlement *SettlementInput,
 	step stepOutcome,
 ) task.Completion[Result] {
+	var shareInstance catalog.ShareInstance
 	var admissionErr, replacementErr, peerStop, relayStop error
 	if lease != nil {
+		if cont := lease.Continuation(); cont != nil {
+			if rt := cont.Runtime(); rt != nil {
+				shareInstance = rt.Descriptor().ShareInstance()
+			}
+		}
 		admissionErr, _, _, replacementErr, peerStop, relayStop = lease.SettlementErrors()
 		lease.Release()
 	} else if acquireAttempted && ctx.Err() == nil {
 		replacementErr = input.session.replacementFailure()
 	}
+	if shareInstance.IsZero() && input.session != nil {
+		shareInstance = input.session.Snapshot().ShareInstance
+	}
 	observation.complete()
 	elapsed := max(a.clock.Now().Sub(startedAt), 0)
 	connectivity := input.session.MetricsSnapshot(true)
 	if settlement != nil {
+		if settlement.ShareInstance.IsZero() {
+			settlement.ShareInstance = shareInstance
+		}
 		if peerStop != nil {
 			settlement.RuntimeError = peerStop
 		}
@@ -355,6 +386,7 @@ func finishAttachedAttempt(
 		contextErr:     ctx.Err(),
 	})
 	completed := settlePreparationFailure(step, failure, ctx.Err(), nil)
+	completed.Value.ShareInstance = shareInstance
 	completed.Value.Destination = input.outDir
 	completed.Value.Elapsed = elapsed
 	completed.Value.Connectivity = connectivity

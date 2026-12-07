@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -32,6 +33,7 @@ const (
 // task's progress, resolved destination, active content path, and transfer rate.
 type Snapshot struct {
 	Phase               Phase
+	ShareInstance       catalog.ShareInstance
 	Operation           receivecontract.OperationID
 	Job                 transfer.TransferJobID
 	Destination         string
@@ -95,6 +97,23 @@ func (t *Tracker) SetPhase(phase Phase) {
 		return
 	}
 	t.snapshot.Phase = phase
+	notify := t.notify
+	t.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
+}
+
+func (t *Tracker) SetShareInstance(instance catalog.ShareInstance) {
+	if t == nil || instance.IsZero() {
+		return
+	}
+	t.mu.Lock()
+	if t.settled || t.snapshot.ShareInstance == instance {
+		t.mu.Unlock()
+		return
+	}
+	t.snapshot.ShareInstance = instance
 	notify := t.notify
 	t.mu.Unlock()
 	if notify != nil {
@@ -193,6 +212,9 @@ func (t *Tracker) Finish(result Result) {
 	t.mu.Lock()
 	t.settled = true
 	t.snapshot.Phase = PhaseFinished
+	if !result.ShareInstance.IsZero() {
+		t.snapshot.ShareInstance = result.ShareInstance
+	}
 	if !result.Operation.IsZero() {
 		t.snapshot.Operation = result.Operation
 	}

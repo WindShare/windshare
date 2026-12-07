@@ -30,6 +30,7 @@ const (
 type ReceiveSnapshot struct {
 	State               TaskState
 	Phase               ReceivePhase
+	ShareInstance       catalog.ShareInstance
 	Operation           receivecontract.OperationID
 	Job                 transfer.TransferJobID
 	Destination         string
@@ -67,6 +68,9 @@ func (current *ReceiveTask) terminalSnapshot() ReceiveSnapshot {
 	snapshot.State = TaskFinished
 	snapshot.Phase = ReceiveFinished
 	snapshot.BytesPerSecond = 0
+	if !result.Value.ShareInstance.IsZero() {
+		snapshot.ShareInstance = result.Value.ShareInstance
+	}
 	if !result.Value.Operation.IsZero() {
 		snapshot.Operation = result.Value.Operation
 	}
@@ -89,6 +93,7 @@ func projectReceiveSnapshot(state receive.Snapshot) ReceiveSnapshot {
 	}
 	return ReceiveSnapshot{
 		Phase:               state.Phase,
+		ShareInstance:       state.ShareInstance,
 		Operation:           state.Operation,
 		Job:                 state.Job,
 		Destination:         state.Destination,
