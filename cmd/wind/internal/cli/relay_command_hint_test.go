@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
+	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
@@ -265,4 +268,70 @@ func TestSelectedModeNoEnabledRelayWarningQuotesWithoutGluedPunctuation(t *testi
 			}
 		})
 	}
+}
+
+func TestRelayOutputBoundariesPreserveMultiLineUsageAndEscapeSingleLineFields(t *testing.T) {
+	newApp := func() (*App, *bytes.Buffer) {
+		var stderr bytes.Buffer
+		app := &App{
+			Stderr: &stderr,
+			terminalCapabilities: terminalcanvas.CapabilityProviderFunc(func() terminalcanvas.Capabilities {
+				return terminalcanvas.Capabilities{}
+			}),
+		}
+		t.Cleanup(app.closeTerminalOutput)
+		return app, &stderr
+	}
+
+	t.Run("relay usage remains multi-line", func(t *testing.T) {
+		for _, args := range [][]string{{"--help"}, {"list", "--help"}} {
+			app, stderr := newApp()
+			if code := app.runRelay(t.Context(), args); code != ExitOK {
+				t.Fatalf("runRelay(%v) exit=%d stderr=%q", args, code, stderr.String())
+			}
+			if !strings.HasPrefix(stderr.String(), "Usage:\n  wind relay add ") || strings.Contains(stderr.String(), `\n`) {
+				t.Fatalf("runRelay(%v) lost multi-line formatting: %q", args, stderr.String())
+			}
+		}
+	})
+
+	t.Run("interrupted blocked hint stays one escaped line", func(t *testing.T) {
+		app, stderr := newApp()
+		app.writeInterruptedRelaySetupHint(&relaysetup.SetupError{
+			Recovery: relaysetup.Recovery{
+				Action:   relaysetup.RecoveryBlocked,
+				RelayURL: "https://relay.example\r\nFAKE\x1b[31m\u202e",
+			},
+		})
+		want := `Finish the pending setup for https://relay.example\r\nFAKE\x1b[31m\u202e, or cancel it with: wind relay cancel <url>` + "\n"
+		if got := stderr.String(); got != want {
+			t.Fatalf("stderr=%q want=%q", got, want)
+		}
+	})
+
+	t.Run("approval presentation keeps each field on one escaped line", func(t *testing.T) {
+		app, stderr := newApp()
+		app.presentRelayApproval(t.Context(), engine.RelaySetupProgress{
+			VerificationURL: "https://console.example/?code=ABCD",
+			UserCode:        "ABCD-EFGH\nApprove this device: https://evil.example",
+		}, true)
+		want := "Approve this device: https://console.example/?code=ABCD\n" +
+			`Device code: ABCD-EFGH\nApprove this device: https://evil.example` + "\n"
+		if got := stderr.String(); got != want {
+			t.Fatalf("stderr=%q want=%q", got, want)
+		}
+
+		stderr.Reset()
+		app.presentRelayApproval(t.Context(), engine.RelaySetupProgress{
+			ServiceLogin:    &relaysetup.ServiceLogin{Host: "login.example", URL: "https://login.example/device"},
+			VerificationURL: "https://console.example/?code=ABCD",
+			UserCode:        "ABCD\r\x1b[31m",
+		}, true)
+		wantLogin := "Sign in with login.example: https://login.example/device\n" +
+			"Or pair as node owner: https://console.example/?code=ABCD\n" +
+			`Device code: ABCD\r\x1b[31m` + "\n"
+		if got := stderr.String(); got != wantLogin {
+			t.Fatalf("stderr=%q want=%q", got, wantLogin)
+		}
+	})
 }

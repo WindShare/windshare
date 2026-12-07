@@ -76,6 +76,16 @@ func (output canvasLineOutput) WriteLines(records ...string) {
 	output.canvas.Insert(lines)
 }
 
+// writeLine commits a single complete line without splitting embedded line
+// breaks, so TerminalCanvas escapes any CR or LF inside interpolated values
+// instead of letting them forge extra lines.
+func (output canvasLineOutput) writeLine(record string) {
+	if output.canvas == nil {
+		return
+	}
+	output.canvas.Insert([]terminalcanvas.Line{terminalcanvas.Plain(record)})
+}
+
 func (output canvasLineOutput) jsonHandler() *slog.JSONHandler {
 	return slog.NewJSONHandler(jsonLogRecordWriter{output: output}, nil)
 }

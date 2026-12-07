@@ -33,7 +33,7 @@ func (app *App) parseRelayPreferenceArgs(args []string) (string, string, int, bo
 	if action == "list" {
 		err := command.ParseNoPositionals(flags, args[1:])
 		if errors.Is(err, command.ErrHelp) {
-			app.writeCompleteLine("%s", relayUsage)
+			app.stderrLines().WriteLines(relayUsage)
 			return "", "", ExitOK, false
 		}
 		if err != nil {
@@ -44,7 +44,7 @@ func (app *App) parseRelayPreferenceArgs(args []string) (string, string, int, bo
 	}
 	positionals, err := command.ParseInterleaved(flags, args[1:])
 	if errors.Is(err, command.ErrHelp) {
-		app.writeCompleteLine("%s", relayUsage)
+		app.stderrLines().WriteLines(relayUsage)
 		return "", "", ExitOK, false
 	}
 	if err != nil {
@@ -52,7 +52,7 @@ func (app *App) parseRelayPreferenceArgs(args []string) (string, string, int, bo
 		return "", "", command.ParseExitCode(err).Int(), false
 	}
 	if len(positionals) != 1 || positionals[0] == "" {
-		app.writeCompleteLine("%s", relayUsage)
+		app.stderrLines().WriteLines(relayUsage)
 		return "", "", ExitUsage, false
 	}
 	return action, positionals[0], ExitOK, true

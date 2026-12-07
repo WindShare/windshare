@@ -44,6 +44,22 @@ func TestTerminalLineOutputCommitsRecordsWithoutFlush(t *testing.T) {
 	}
 }
 
+func TestWriteCompleteLineKeepsEmbeddedLineBreaksOnOneEscapedLine(t *testing.T) {
+	var stderr bytes.Buffer
+	app := &App{
+		Stderr: &stderr,
+		terminalCapabilities: terminalcanvas.CapabilityProviderFunc(func() terminalcanvas.Capabilities {
+			return terminalcanvas.Capabilities{}
+		}),
+	}
+	t.Cleanup(app.closeTerminalOutput)
+	app.writeCompleteLine("Value: %s", "first\r\nsecond\rthird\x1b[31m\u202e")
+	want := `Value: first\r\nsecond\rthird\x1b[31m\u202e` + "\n"
+	if got := stderr.String(); got != want {
+		t.Fatalf("stderr=%q want=%q", got, want)
+	}
+}
+
 func TestTerminalLogHandlerPreservesJSONRecords(t *testing.T) {
 	var stderr bytes.Buffer
 	app := &App{Stderr: &stderr}

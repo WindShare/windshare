@@ -458,11 +458,10 @@ func (a *App) usage() {
 	a.stderrLines().WriteLines(usageText)
 }
 
-// writeCompleteLine is reserved for command parsing, prompts, resume, and
-// private-test diagnostics that occur outside a command event runtime.
+// writeCompleteLine commits exactly one line outside a command event runtime.
+// Static multi-line blocks such as usage text belong on stderrLines().WriteLines.
 func (a *App) writeCompleteLine(format string, args ...any) {
-	message := fmt.Sprintf(format, args...)
-	a.stderrLines().WriteLines(message)
+	a.stderrLines().writeLine(fmt.Sprintf(format, args...))
 }
 
 // stderrLines keeps record boundaries explicit while TerminalCanvas coordinates
