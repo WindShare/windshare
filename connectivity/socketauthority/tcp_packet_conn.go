@@ -33,8 +33,7 @@ func (f *framedTCPConn) close() error {
 type tcpPacketConnConfig struct {
 	localAddr     *net.TCPAddr
 	queueCapacity int
-	claimed       bool
-	initialRefs   int
+	maxConns      int
 	now           func() time.Time
 	onClose       func(*tcpPacketConn)
 }
@@ -44,19 +43,18 @@ type tcpPacketConnConfig struct {
 type tcpPacketConn struct {
 	localAddr *net.TCPAddr
 	recvCh    chan framedPacket
+	maxConns  int
 	now       func() time.Time
 	onClose   func(*tcpPacketConn)
 
 	closedCh chan struct{}
 	doneCh   chan struct{}
 
-	mu                 sync.Mutex
-	closed             bool
-	claimed            bool
-	refs               int
-	writeDeadline      time.Time
-	unclaimedTimerStop timerStopper
-	conns              map[string]*framedTCPConn
+	mu            sync.Mutex
+	closed        bool
+	refs          int
+	writeDeadline time.Time
+	conns         map[string]*framedTCPConn
 
 	wg sync.WaitGroup
 }
@@ -70,62 +68,34 @@ func newTCPPacketConn(cfg tcpPacketConnConfig) *tcpPacketConn {
 	if queueCap <= 0 {
 		queueCap = tcpMuxReadQueueCapacity
 	}
+	maxConns := cfg.maxConns
+	if maxConns <= 0 {
+		maxConns = defaultMaxTCPSocketsPerUfrag
+	}
 	return &tcpPacketConn{
 		localAddr: cloneTCPAddr(cfg.localAddr),
 		recvCh:    make(chan framedPacket, queueCap),
+		maxConns:  maxConns,
 		now:       now,
 		onClose:   cfg.onClose,
 		closedCh:  make(chan struct{}),
 		doneCh:    make(chan struct{}),
-		claimed:   cfg.claimed,
-		refs:      cfg.initialRefs,
+		refs:      1,
 		conns:     make(map[string]*framedTCPConn),
 	}
 }
 
-func (c *tcpPacketConn) startUnclaimedTimer(ttl time.Duration, afterFunc func(time.Duration, func()) timerStopper) {
-	if ttl <= 0 || afterFunc == nil {
-		return
-	}
-	c.mu.Lock()
-	if c.closed || c.claimed {
-		c.mu.Unlock()
-		return
-	}
-	c.unclaimedTimerStop = afterFunc(ttl, c.closeIfUnclaimed)
-	c.mu.Unlock()
-}
-
-// claim marks a packet connection owned by a GetConnByUfrag caller, cancels any
-// unclaimed STUN TTL timer, and increments its handle reference count.
-func (c *tcpPacketConn) claim() bool {
+// retainHandle increments the shared handle reference count while the packet
+// connection is still open.
+func (c *tcpPacketConn) retainHandle() bool {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return false
 	}
-	c.claimed = true
-	stopTimer := c.unclaimedTimerStop
-	c.unclaimedTimerStop = nil
 	c.refs++
 	c.mu.Unlock()
-	if stopTimer != nil {
-		stopTimer()
-	}
 	return true
-}
-
-func (c *tcpPacketConn) closeIfUnclaimed() {
-	c.mu.Lock()
-	if c.closed || c.claimed {
-		c.mu.Unlock()
-		return
-	}
-	conns, stopTimer, started := c.beginCloseLocked()
-	c.mu.Unlock()
-	if started {
-		c.finishClose(conns, stopTimer)
-	}
 }
 
 func (c *tcpPacketConn) attachConn(conn net.Conn, remoteAddr net.Addr) (*framedTCPConn, error) {
@@ -139,6 +109,10 @@ func (c *tcpPacketConn) attachConn(conn net.Conn, remoteAddr net.Addr) (*framedT
 	if _, exists := c.conns[remoteKey]; exists {
 		c.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", errDuplicateTCPConn, remoteKey)
+	}
+	if len(c.conns) >= c.maxConns {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("%w: %d", errTCPConnLimitReached, c.maxConns)
 	}
 	entry := &framedTCPConn{
 		conn:       conn,
@@ -279,10 +253,10 @@ func (c *tcpPacketConn) releaseHandle() error {
 		c.mu.Unlock()
 		return nil
 	}
-	conns, stopTimer, started := c.beginCloseLocked()
+	conns, started := c.beginCloseLocked()
 	c.mu.Unlock()
 	if started {
-		c.finishClose(conns, stopTimer)
+		c.finishClose(conns)
 	}
 	<-c.doneCh
 	return nil
@@ -290,35 +264,30 @@ func (c *tcpPacketConn) releaseHandle() error {
 
 func (c *tcpPacketConn) Close() error {
 	c.mu.Lock()
-	conns, stopTimer, started := c.beginCloseLocked()
+	conns, started := c.beginCloseLocked()
 	c.mu.Unlock()
 	if started {
-		c.finishClose(conns, stopTimer)
+		c.finishClose(conns)
 	}
 	<-c.doneCh
 	return nil
 }
 
-func (c *tcpPacketConn) beginCloseLocked() ([]*framedTCPConn, timerStopper, bool) {
+func (c *tcpPacketConn) beginCloseLocked() ([]*framedTCPConn, bool) {
 	if c.closed {
-		return nil, nil, false
+		return nil, false
 	}
 	c.closed = true
 	close(c.closedCh)
-	stopTimer := c.unclaimedTimerStop
-	c.unclaimedTimerStop = nil
 	conns := make([]*framedTCPConn, 0, len(c.conns))
 	for _, entry := range c.conns {
 		conns = append(conns, entry)
 	}
 	clear(c.conns)
-	return conns, stopTimer, true
+	return conns, true
 }
 
-func (c *tcpPacketConn) finishClose(conns []*framedTCPConn, stopTimer timerStopper) {
-	if stopTimer != nil {
-		stopTimer()
-	}
+func (c *tcpPacketConn) finishClose(conns []*framedTCPConn) {
 	for _, entry := range conns {
 		_ = entry.close()
 	}
