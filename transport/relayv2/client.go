@@ -325,7 +325,26 @@ func (connection *ReceiverConnection) Descriptor() []byte {
 func (connection *ReceiverConnection) Channel() *Channel          { return connection.channel }
 func (connection *ReceiverConnection) Endpoint() v2.RelayEndpoint { return connection.endpoint }
 func (connection *ReceiverConnection) Done() <-chan struct{}      { return connection.link.done }
-func (connection *ReceiverConnection) Err() error                 { return connection.link.Err() }
+
+// Err reports the authoritative failure of this fixed receiver route.
+// Link-level failures win when present; before socket teardown completes
+// (for example when SettlementNotice retires the session while SettlementAck
+// drains), the fixed channel's retirement cause is already authoritative.
+// A local Channel.Close() retires with nil cause and keeps Err nil.
+func (connection *ReceiverConnection) Err() error {
+	if connection == nil {
+		return nil
+	}
+	if connection.link != nil {
+		if err := connection.link.Err(); err != nil {
+			return err
+		}
+	}
+	if connection.channel != nil {
+		return connection.channel.Err()
+	}
+	return nil
+}
 
 // LifecycleTrace is nil when lifecycle observations were not enabled at dial.
 func (connection *ReceiverConnection) LifecycleTrace() <-chan LifecycleTrace {

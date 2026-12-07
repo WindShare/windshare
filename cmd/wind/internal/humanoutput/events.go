@@ -121,7 +121,7 @@ func formatRelayRecovery(event engine.RelayRecovery, symbols Symbols) terminalca
 	if event.Failure != nil && event.Failure.Code == engine.FailureRelayStopped {
 		return statusLine(symbols.Warning, failureReason(*event.Failure), terminalcanvas.StyleWarning)
 	}
-	if event.WaitReason == engine.RelayWaitBandwidth {
+	if !event.Terminal && event.WaitReason == engine.RelayWaitBandwidth {
 		return statusLine(symbols.Relay, "Relay bandwidth is busy; your download will resume automatically.", terminalcanvas.StyleDefault)
 	}
 	relay := event.Origin.HostPort()

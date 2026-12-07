@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -104,6 +105,8 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 		{"receiver auth", relayset.ErrReceiverAuthentication, FailureSessionFailed},
 		{"per-endpoint descriptor auth stays session failed", errors.Join(relayset.ErrReceiverAuthentication, liveshare.ErrDescriptorAuthentication), FailureSessionFailed},
 		{"relay protocol", relayv2.ErrProtocol, FailureRelayUnavailable},
+		{"relay closed", relayv2.ErrClosed, FailureRelayUnavailable},
+		{"relay session retired", relayv2.ErrSessionRetired, FailureRelayUnavailable},
 		{"webrtc closed", wsrtc.ErrChannelClosed, FailureDirectUnavailable},
 		{"output busy", output.ErrBusy, FailureOutputBusy},
 		{"path error", &fs.PathError{Op: "open", Path: "x", Err: errors.New("io")}, FailureOutputFailed},
@@ -869,5 +872,39 @@ func TestTranslateReceiverRecoveryRequiresRecoveredForConnected(t *testing.T) {
 				t.Fatalf("translateReceiverRecovery(%+v) = %+v, want succeeded generation=%d attempt=%d", tc.obs, got, tc.wantGen, tc.obs.Attempt)
 			}
 		})
+	}
+}
+
+func TestTranslateReceiverRecoveryTerminalNeverReportsBandwidthWait(t *testing.T) {
+	t.Parallel()
+	const endpoint = "https://relay.example:8443"
+	wrappedProtocol := &framechannel.BandwidthWaitError{
+		Cause:      relayv2.ErrProtocol,
+		RetryAfter: 15 * time.Second,
+	}
+
+	terminal, ok := translateReceiverRecovery(relayset.ReceiverRecoveryObservation{
+		Endpoint: endpoint, Attempt: 1, Phase: relayset.ReceiverRecoveryTerminal,
+		ConnectionGeneration: 1, Err: wrappedProtocol,
+	})
+	if !ok || !terminal.Terminal || terminal.State != RelayRecoveryFailed {
+		t.Fatalf("translateReceiverRecovery(terminal) = (%+v, %v), want terminal failed", terminal, ok)
+	}
+	if terminal.WaitReason != RelayWaitConnection {
+		t.Fatalf("terminal WaitReason = %q, want %q", terminal.WaitReason, RelayWaitConnection)
+	}
+	if terminal.Failure == nil || terminal.Failure.Code != FailureRelayUnavailable {
+		t.Fatalf("terminal Failure = %+v, want %q", terminal.Failure, FailureRelayUnavailable)
+	}
+
+	waiting, ok := translateReceiverRecovery(relayset.ReceiverRecoveryObservation{
+		Endpoint: endpoint, Attempt: 1, Phase: relayset.ReceiverRecoveryWaiting,
+		ConnectionGeneration: 1, Err: &framechannel.BandwidthWaitError{
+			Cause:      relayv2.ErrClosed,
+			RetryAfter: 15 * time.Second,
+		},
+	})
+	if !ok || waiting.Terminal || waiting.State != RelayRecoveryWaiting || waiting.WaitReason != RelayWaitBandwidth {
+		t.Fatalf("translateReceiverRecovery(waiting) = (%+v, %v), want non-terminal waiting bandwidth", waiting, ok)
 	}
 }

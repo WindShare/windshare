@@ -49,12 +49,12 @@ func (failure *ReceiverJoinFailure) RetryEndpoints() []string {
 // itself is healthy and transitions to demand-driven lane attachment.
 var errInitialHandshakeSuperseded = errors.New("initial relay handshake superseded")
 
-// errRelayLaneRetired covers a closed lane whose channel exposes no cause: a
-// local Channel.Close() retires with a nil cause, and a transport may not expose
-// Err at all. The lane is a relay session, so its loss classifies like the relay's
-// own retirement (retryable, no extra backoff) rather than as ErrClosed, which
-// would read as a deliberate local shutdown of the whole receiver.
-var errRelayLaneRetired = fmt.Errorf("relay lane retired: %w", relayv2.ErrSessionRetired)
+// errRelayLaneClosed covers a closed receiver lane whose connection recorded no
+// transport or relay-session failure (such as a local Channel.Close() or a test
+// stub without Err). Wrapping relayv2.ErrClosed keeps the failure retryable and
+// classified as relay_unavailable without claiming the relay sent a
+// SettlementNotice (relayv2.ErrSessionRetired).
+var errRelayLaneClosed = fmt.Errorf("relay lane closed: %w", relayv2.ErrClosed)
 
 func receiverEndpointRetryable(err error) bool {
 	if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok {
@@ -370,27 +370,19 @@ func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (uint32, R
 	return attempt, connection, err
 }
 
-// retiredLaneError names why a served lane ended. The lane can retire before the
-// shared link records its own failure (the relay retires the session when the
-// sender disappears, and link teardown follows), so a closed channel is
-// attributed to its own retirement cause instead of an anonymous error that
-// callers could only report as unexpected. A link failure still wins when
-// present, so protocol violations recorded by the link stay terminal; the channel
-// cause only ever adds ErrSessionRetired, ErrIngressOverflow (both retryable) or
-// the nil-cause fallback above.
+// retiredLaneError names why a served lane ended. Transport and relay-session
+// failures reported by connection.Err() (including link protocol violations and
+// relayv2.ErrSessionRetired from SettlementNotice) return directly without
+// WithCapacityWait, preserving its progress/deadline boundary contract. Only a
+// causeless closed channel (such as local teardown during capacity pressure)
+// carries optional BandwidthWaitError evidence.
 func retiredLaneError(connection ReceiverConnection) error {
 	if err := connection.Err(); err != nil {
 		return err
 	}
 	channel := connection.Channel()
 	if channel.State() == framechannel.Closed {
-		cause := errRelayLaneRetired
-		if retired, ok := channel.(interface{ Err() error }); ok {
-			if err := retired.Err(); err != nil {
-				cause = err
-			}
-		}
-		return framechannel.WithCapacityWait(channel, cause)
+		return framechannel.WithCapacityWait(channel, errRelayLaneClosed)
 	}
 	return nil
 }
