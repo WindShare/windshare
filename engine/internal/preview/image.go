@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	// HeaderWindowBytes bounds each serial sniff window for JPEG segments and PNG chunks.
+	// HeaderWindowBytes bounds each serial sniff window for JPEG segments, PNG chunks, and WebP RIFF chunks.
 	HeaderWindowBytes uint64 = 64 * 1024
 	// MaxHeaderWindows caps total metadata walk reads (at most 4 MiB), matching the browser previewer.
 	MaxHeaderWindows = 64
@@ -31,7 +31,6 @@ const (
 	pngIHDREnd       = 33
 	pngChunkHeader   = 8
 	pngChunkFraming  = 12
-	webpMinHeader    = 30
 	gifHeaderBytes   = 13
 	gifImageDescSize = 10
 )
@@ -61,7 +60,7 @@ type ImageHeader struct {
 type WindowReader func(offset, maxLen uint64) ([]byte, error)
 
 // SniffImageHeader inspects initial (covering offset 0..len(initial)) and, when
-// needed for JPEG/PNG metadata before image data, walks bounded subsequent windows.
+// needed for JPEG/PNG/WebP metadata before image data, walks bounded subsequent windows.
 // It returns matched=false when the file does not begin with a supported image magic.
 func SniffImageHeader(initial []byte, exactSize uint64, readWindow WindowReader) (ImageHeader, bool, error) {
 	switch {
@@ -72,7 +71,7 @@ func SniffImageHeader(initial []byte, exactSize uint64, readWindow WindowReader)
 		header, err := sniffJPEG(initial, exactSize, readWindow)
 		return header, true, err
 	case len(initial) >= 12 && string(initial[0:4]) == "RIFF" && string(initial[8:12]) == "WEBP":
-		header, err := parseWebP(initial, exactSize)
+		header, err := sniffWebP(initial, exactSize, readWindow)
 		return header, true, err
 	case bytes.HasPrefix(initial, gif87a) || bytes.HasPrefix(initial, gif89a):
 		header, err := parseGIFHeader(initial, exactSize)
@@ -402,72 +401,6 @@ func isJPEGFrameMarker(marker byte) bool {
 		(marker >= 0xc5 && marker <= 0xc7) ||
 		(marker >= 0xc9 && marker <= 0xcb) ||
 		(marker >= 0xcd && marker <= 0xcf)
-}
-
-func parseWebP(data []byte, exactSize uint64) (ImageHeader, error) {
-	if len(data) < webpMinHeader {
-		return ImageHeader{}, fmt.Errorf("%w: WebP header is truncated", ErrCorrupt)
-	}
-	declared := uint64(binary.LittleEndian.Uint32(data[4:8])) + 8
-	if declared != exactSize {
-		return ImageHeader{}, fmt.Errorf("%w: WebP RIFF length %d does not match file size %d", ErrCorrupt, declared, exactSize)
-	}
-	offset := uint64(12)
-	for offset+8 <= uint64(len(data)) {
-		chunkType := string(data[offset : offset+4])
-		chunkLen := uint64(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
-		payload := offset + 8
-		next := payload + chunkLen + (chunkLen & 1)
-		if next < payload || next > exactSize {
-			break
-		}
-		if chunkType == "ANIM" || chunkType == "ANMF" {
-			return ImageHeader{}, fmt.Errorf("%w: animated WebP preview is not supported", ErrUnsupportedFormat)
-		}
-		if header, ok, err := decodeWebPChunk(data, chunkType, payload, chunkLen); err != nil {
-			return ImageHeader{}, err
-		} else if ok {
-			return validateStillImage(header, exactSize)
-		}
-		if next >= uint64(len(data)) {
-			break
-		}
-		offset = next
-	}
-	return ImageHeader{}, fmt.Errorf("%w: WebP dimensions not found within bounded header", ErrCorrupt)
-}
-
-func decodeWebPChunk(data []byte, chunkType string, payload, chunkLen uint64) (ImageHeader, bool, error) {
-	switch chunkType {
-	case "VP8X":
-		if chunkLen < 10 || payload+10 > uint64(len(data)) {
-			return ImageHeader{}, false, nil
-		}
-		if data[payload]&0x02 != 0 {
-			return ImageHeader{}, false, fmt.Errorf("%w: animated WebP preview is not supported", ErrUnsupportedFormat)
-		}
-		w := uint32(data[payload+4]) | uint32(data[payload+5])<<8 | uint32(data[payload+6])<<16
-		h := uint32(data[payload+7]) | uint32(data[payload+8])<<8 | uint32(data[payload+9])<<16
-		return ImageHeader{MIMEType: "image/webp", Width: w + 1, Height: h + 1}, true, nil
-	case "VP8 ":
-		if chunkLen < 10 || payload+10 > uint64(len(data)) ||
-			data[payload+3] != 0x9d || data[payload+4] != 0x01 || data[payload+5] != 0x2a {
-			return ImageHeader{}, false, nil
-		}
-		w := uint32(binary.LittleEndian.Uint16(data[payload+6:payload+8]) & 0x3fff)
-		h := uint32(binary.LittleEndian.Uint16(data[payload+8:payload+10]) & 0x3fff)
-		return ImageHeader{MIMEType: "image/webp", Width: w, Height: h}, true, nil
-	case "VP8L":
-		if chunkLen < 5 || payload+5 > uint64(len(data)) || data[payload] != 0x2f {
-			return ImageHeader{}, false, nil
-		}
-		bits := binary.LittleEndian.Uint32(data[payload+1 : payload+5])
-		w := (bits & 0x3fff) + 1
-		h := ((bits >> 14) & 0x3fff) + 1
-		return ImageHeader{MIMEType: "image/webp", Width: w, Height: h}, true, nil
-	default:
-		return ImageHeader{}, false, nil
-	}
 }
 
 func parseGIFHeader(data []byte, exactSize uint64) (ImageHeader, error) {

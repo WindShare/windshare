@@ -1,6 +1,7 @@
 use super::preview_model::{
     AUTO_PREVIEW_TIMEOUT_MS, adjacent_preview_entry, file_preview_capability,
     oriented_dimensions_match, sanitize_copy_text, sanitize_preview_text,
+    validate_webp_payload_dimensions,
 };
 use crate::{
     desktop::Desktop,
@@ -267,6 +268,18 @@ fn decode_image_payload(
     bytes: Vec<u8>,
     svg_renderer: SvgRenderer,
 ) -> FetchOutcome {
+    if format == ReceivePreviewImageFormat::Webp
+        && let Err(reason) = validate_webp_payload_dimensions(&bytes, header_w, header_h)
+    {
+        tracing::warn!(
+            event = "desktop.preview_webp_precheck_rejected",
+            reason,
+            header_w,
+            header_h,
+            bytes = bytes.len(),
+        );
+        return FetchOutcome::Failed(PreviewFailureReason::Corrupt);
+    }
     let decoded =
         match Image::from_bytes(to_gpui_image_format(format), bytes).to_image_data(svg_renderer) {
             Ok(image) => image,

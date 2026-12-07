@@ -111,3 +111,159 @@ fn navigates_only_previewable_entries_on_current_page() {
     assert!(adjacent_preview_entry(&entries, "f1", -1).is_none());
     assert!(adjacent_preview_entry(&entries, "f3", 1).is_none());
 }
+
+fn build_webp(chunks: &[(&[u8; 4], &[u8], bool)]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"WEBP");
+    for (fourcc, body, pad) in chunks {
+        payload.extend_from_slice(*fourcc);
+        let len = u32::try_from(body.len()).expect("test chunk fits u32");
+        payload.extend_from_slice(&len.to_le_bytes());
+        payload.extend_from_slice(body);
+        if *pad && body.len() % 2 == 1 {
+            payload.push(0);
+        }
+    }
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(b"RIFF");
+    let riff_len = u32::try_from(payload.len()).expect("test RIFF fits u32");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+fn vp8x_body(width: u32, height: u32, flags: u8) -> [u8; 10] {
+    let w = width - 1;
+    let h = height - 1;
+    [
+        flags,
+        0,
+        0,
+        0,
+        (w & 0xff) as u8,
+        ((w >> 8) & 0xff) as u8,
+        ((w >> 16) & 0xff) as u8,
+        (h & 0xff) as u8,
+        ((h >> 8) & 0xff) as u8,
+        ((h >> 16) & 0xff) as u8,
+    ]
+}
+
+fn vp8_body(width: u16, height: u16, keyframe: bool, extra_len: usize) -> Vec<u8> {
+    let mut body = vec![0u8; 10 + extra_len];
+    if !keyframe {
+        body[0] = 0x01;
+    }
+    body[3] = 0x9d;
+    body[4] = 0x01;
+    body[5] = 0x2a;
+    body[6..8].copy_from_slice(&(width & 0x3fff).to_le_bytes());
+    body[8..10].copy_from_slice(&(height & 0x3fff).to_le_bytes());
+    body
+}
+
+fn vp8l_body(width: u32, height: u32) -> [u8; 10] {
+    let mut body = [0u8; 10];
+    body[0] = 0x2f;
+    let bits = (width - 1) | ((height - 1) << 14);
+    body[1..5].copy_from_slice(&bits.to_le_bytes());
+    body
+}
+
+#[test]
+fn validates_webp_payload_dimensions_and_rejects_crafted_vp8x_bombs() {
+    // Crafted 48-byte VP8X(1x1, flags=0) + VP8 (16383x16383) bomb.
+    let canvas_tiny = vp8x_body(1, 1, 0);
+    let lossy_bomb = vp8_body(16383, 16383, true, 0);
+    let crafted = build_webp(&[(b"VP8X", &canvas_tiny, true), (b"VP8 ", &lossy_bomb, true)]);
+    assert_eq!(crafted.len(), 48);
+    assert_eq!(
+        validate_webp_payload_dimensions(&crafted, 1, 1),
+        Err("vp8_dimensions_exceed_limit")
+    );
+
+    // Smaller inconsistent VP8X vs VP8 dimensions are still rejected.
+    let canvas_small = vp8x_body(100, 100, 0);
+    let lossy_medium = vp8_body(200, 200, true, 0);
+    let mismatched = build_webp(&[
+        (b"VP8X", &canvas_small, true),
+        (b"VP8 ", &lossy_medium, true),
+    ]);
+    assert_eq!(
+        validate_webp_payload_dimensions(&mismatched, 100, 100),
+        Err("vp8x_bitstream_dimension_mismatch")
+    );
+
+    // Header vs stream mismatch (e.g. TOCTOU across range reads) is rejected.
+    let canvas_medium = vp8x_body(200, 200, 0);
+    let valid_medium = build_webp(&[
+        (b"VP8X", &canvas_medium, true),
+        (b"VP8 ", &lossy_medium, true),
+    ]);
+    assert_eq!(
+        validate_webp_payload_dimensions(&valid_medium, 100, 100),
+        Err("header_bitstream_dimension_mismatch")
+    );
+
+    // Trailing or leading ANIM/ANMF chunks with cleared anim flag are rejected.
+    let dummy_anmf = [0u8; 24];
+    let trailing_anmf = build_webp(&[
+        (b"VP8X", &canvas_medium, true),
+        (b"VP8 ", &lossy_medium, true),
+        (b"ANMF", &dummy_anmf, true),
+    ]);
+    assert_eq!(
+        validate_webp_payload_dimensions(&trailing_anmf, 200, 200),
+        Err("animated_webp_chunk")
+    );
+
+    // Mixed VP8 + VP8L bitstreams and VP8X without bitstream are rejected.
+    let lossless_medium = vp8l_body(200, 200);
+    let duplicate = build_webp(&[
+        (b"VP8X", &canvas_medium, true),
+        (b"VP8 ", &lossy_medium, true),
+        (b"VP8L", &lossless_medium, true),
+    ]);
+    assert_eq!(
+        validate_webp_payload_dimensions(&duplicate, 200, 200),
+        Err("duplicate_bitstream_chunk")
+    );
+
+    let vp8x_only = build_webp(&[(b"VP8X", &canvas_medium, true)]);
+    assert_eq!(
+        validate_webp_payload_dimensions(&vp8x_only, 200, 200),
+        Err("missing_bitstream_chunk")
+    );
+
+    // Valid extended VP8X + ICCP + ALPH + VP8 + EXIF and unpadded odd-length final VP8 pass.
+    let iccp = [0x01; 64];
+    let alph = [0x02; 128];
+    let exif = [0x03; 32];
+    let valid_extended = build_webp(&[
+        (b"VP8X", &canvas_medium, true),
+        (b"ICCP", &iccp, true),
+        (b"ALPH", &alph, true),
+        (b"VP8 ", &lossy_medium, true),
+        (b"EXIF", &exif, true),
+    ]);
+    assert_eq!(
+        validate_webp_payload_dimensions(&valid_extended, 200, 200),
+        Ok(())
+    );
+
+    let lossy_odd = vp8_body(200, 200, true, 1);
+    let odd_unpadded = build_webp(&[
+        (b"VP8X", &canvas_medium, true),
+        (b"VP8 ", &lossy_odd, false),
+    ]);
+    assert_eq!(
+        validate_webp_payload_dimensions(&odd_unpadded, 200, 200),
+        Ok(())
+    );
+
+    let simple_lossless = build_webp(&[(b"VP8L", &lossless_medium, true)]);
+    assert_eq!(
+        validate_webp_payload_dimensions(&simple_lossless, 200, 200),
+        Ok(())
+    );
+}

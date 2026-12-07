@@ -67,6 +67,28 @@ func makeFrameBombGIFBytes(width, height uint16, frames int) []byte {
 	return buf.Bytes()
 }
 
+func makeCraftedVP8XBombWebPBytes() []byte {
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	var riffLen [4]byte
+	binary.LittleEndian.PutUint32(riffLen[:], 40)
+	buf.Write(riffLen[:])
+	buf.WriteString("WEBP")
+	buf.WriteString("VP8X")
+	var chunkLen [4]byte
+	binary.LittleEndian.PutUint32(chunkLen[:], 10)
+	buf.Write(chunkLen[:])
+	buf.Write(make([]byte, 10)) // 1x1 canvas, flags = 0
+	buf.WriteString("VP8 ")
+	buf.Write(chunkLen[:])
+	buf.Write([]byte{0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a})
+	var dims [4]byte
+	binary.LittleEndian.PutUint16(dims[0:2], 16383)
+	binary.LittleEndian.PutUint16(dims[2:4], 16383)
+	buf.Write(dims[:])
+	return buf.Bytes()
+}
+
 func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -82,14 +104,17 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 	longLogBytes := []byte(strings.Repeat("中文日志记录 WindShare 预览测试\n", 10_000))
 	binaryBytes := []byte{0x7f, 'E', 'L', 'F', 0x00, 0x01, 0x02, 0x03}
 	bombGifBytes := makeFrameBombGIFBytes(2000, 2000, 12)
+	bombWebPBytes := makeCraftedVP8XBombWebPBytes()
 
-	for name, data := range map[string][]byte{
+	files := map[string][]byte{
 		"photo.png":   photoBytes,
 		"long.log":    longLogBytes,
 		"app.bin":     binaryBytes,
 		"bomb.gif":    bombGifBytes,
+		"bomb.webp":   bombWebPBytes,
 		"drifted.txt": []byte("before modification"),
-	} {
+	}
+	for name, data := range files {
 		if err := os.WriteFile(filepath.Join(sharedDir, name), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -222,10 +247,10 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap := readUntil(func(s Snapshot) bool {
-		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 5
+		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == len(files)
 	})
 
-	entries := make(map[string]ReceiveEntryView, 5)
+	entries := make(map[string]ReceiveEntryView, len(files))
 	for _, e := range snap.ReceiveSession.Entries {
 		entries[e.Name] = e
 	}
@@ -329,6 +354,23 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge || bombErr.Code != "preview_too_large" {
 		t.Fatalf("expected 413 preview_too_large, got %d %+v", resp.StatusCode, bombErr)
+	}
+
+	// 6b. Crafted 48-byte VP8X(1x1) + VP8 (16383x16383) WebP is rejected in both auto and manual modes.
+	bombWebP := entries["bomb.webp"]
+	resp = doPreview(fmt.Sprintf("session_id=%s&file_id=%s&expected_size=%d&mode=auto&allow_text=0", sid, bombWebP.NodeID, *bombWebP.Size), "preview-secret", "")
+	var autoWebPErr Failure
+	_ = json.NewDecoder(resp.Body).Decode(&autoWebPErr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || autoWebPErr.Code != "preview_deferred" {
+		t.Fatalf("expected 409 preview_deferred for crafted WebP in auto mode, got %d %+v", resp.StatusCode, autoWebPErr)
+	}
+	resp = doPreview(fmt.Sprintf("session_id=%s&file_id=%s&expected_size=%d&mode=manual&allow_text=0", sid, bombWebP.NodeID, *bombWebP.Size), "preview-secret", "")
+	var manualWebPErr Failure
+	_ = json.NewDecoder(resp.Body).Decode(&manualWebPErr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity || manualWebPErr.Code != "preview_corrupt" {
+		t.Fatalf("expected 422 preview_corrupt for crafted WebP in manual mode, got %d %+v", resp.StatusCode, manualWebPErr)
 	}
 
 	// 7. Modifying a shared file on disk after catalog commit returns 409 preview_revision_changed.
