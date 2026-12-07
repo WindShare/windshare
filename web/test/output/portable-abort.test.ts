@@ -1,6 +1,5 @@
 import { assert, describe, expect, it, vi } from 'vitest'
 import { retainedSnapshot } from '../../src/application/receive/retained'
-import type { CatalogClient } from '../../src/catalog/client'
 import { CatalogPageStoreError, type CommittedDirectory } from '../../src/catalog/page-store'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
@@ -19,7 +18,7 @@ import { TransferJob } from '../../src/transfer/job'
 import { selectionKey, selectionSpecFromPolicy } from '../../src/transfer/selection'
 import { initialReceiveState } from '../../src/transfer/state'
 import { presentTask, retainedTaskFacts } from '../../src/ui/tasks'
-import { gate, id, makeShareFixture, outputFile } from '../transfer/share-fixture'
+import { gate, id, makeShareFixture, mockDiscoveryCatalog, outputFile } from '../transfer/share-fixture'
 
 const REVISION_CODE_DRIFT = 0x3007
 const SELECTION = new SelectionPolicy(true).snapshot()
@@ -154,7 +153,7 @@ describe('portable all-or-nothing abort semantics', () => {
     }) as unknown as ShareDescriptor
 
     const loadedDirs: string[] = []
-    const catalog = Object.freeze({
+    const catalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array, options?: { readonly signal?: AbortSignal }) => {
         options?.signal?.throwIfAborted()
         const key = encodeBase64Url(directoryId)
@@ -165,7 +164,7 @@ describe('portable all-or-nothing abort semantics', () => {
         signal?.throwIfAborted()
         return pages.get(committed.directoryIdText)!.page
       },
-    }) as unknown as CatalogClient
+    })
 
     const openedRevisions: string[] = []
     const releasedRevisions: string[] = []
@@ -360,7 +359,7 @@ describe('portable all-or-nothing abort semantics', () => {
 
     const result = await new TransferJob({
       descriptor,
-      catalog: Object.freeze({
+      catalog: mockDiscoveryCatalog({
         loadDirectory: async (directoryId: Uint8Array) => {
           const key = encodeBase64Url(directoryId)
           queriedDirs.push(key)
@@ -368,7 +367,7 @@ describe('portable all-or-nothing abort semantics', () => {
           return pages.get(key)!.committed
         },
         page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
-      }) as unknown as CatalogClient,
+      }),
       selection: SELECTION,
       revisions: { open: openSpy },
       broker: { readRange: async function* () { yield { offset: 0n, data: new Uint8Array(0) } } },

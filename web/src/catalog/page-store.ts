@@ -47,6 +47,11 @@ export interface CatalogPageStore {
   loadDirectory(directoryIdText: string): CommittedDirectory | undefined
   loadFailure(directoryIdText: string): CachedDirectoryFailure | undefined
   loadPage(directory: CommittedDirectory, pageIndex: number): CatalogPage | undefined
+  /**
+   * Returns the owning directory ID text for a node currently tracked by a
+   * committed or actively staged directory, or `undefined` when unowned.
+   */
+  nodeOwner(nodeIdText: string): string | undefined
   begin(directoryIdText: string): CatalogDirectoryStaging
   storeFailure(cached: CachedDirectoryFailure): void
   clearFailure(directoryIdText: string): void
@@ -148,6 +153,11 @@ export class MemoryCatalogPageStore implements CatalogPageStore {
   ): CatalogPage | undefined {
     this.#requireOpen()
     return this.#pages.get(directory.directoryIdText)?.get(directory.generationText)?.get(pageIndex)
+  }
+
+  nodeOwner(nodeIdText: string): string | undefined {
+    this.#requireOpen()
+    return this.#nodeOwners.get(nodeIdText)
   }
 
   begin(directoryIdText: string): CatalogDirectoryStaging {

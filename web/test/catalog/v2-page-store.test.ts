@@ -470,6 +470,16 @@ describe('v2 catalog page store lifecycle', () => {
     const openStaging = store.begin('staged')
     openStaging.stage(page(0, 'staged', [entry(2, 'beta')]))
 
+    expect(store.nodeOwner(entry(1, 'alpha').idText)).toBe('committed')
+    expect(store.nodeOwner(entry(2, 'beta').idText)).toBe('staged')
+    expect(store.nodeOwner(entry(99, 'missing').idText)).toBeUndefined()
+
+    const abortedStaging = store.begin('aborted')
+    abortedStaging.stage(page(0, 'aborted', [entry(4, 'delta')]))
+    expect(store.nodeOwner(entry(4, 'delta').idText)).toBe('aborted')
+    abortedStaging.abort()
+    expect(store.nodeOwner(entry(4, 'delta').idText)).toBeUndefined()
+
     store.storeFailure({
       failure: directoryFailure('failed', false),
       retryAtMilliseconds: null,
@@ -485,6 +495,7 @@ describe('v2 catalog page store lifecycle', () => {
     expect(() => store.loadDirectory('committed')).toThrow(closedError)
     expect(() => store.loadFailure('failed')).toThrow(closedError)
     expect(() => store.loadPage(committed, 0)).toThrow(closedError)
+    expect(() => store.nodeOwner(entry(1, 'alpha').idText)).toThrow(closedError)
     expect(() => store.begin('next')).toThrow(closedError)
     expect(() => openStaging.stage(page(0, 'staged', [entry(3, 'gamma')]))).toThrow(closedError)
     expect(() => openStaging.commit(committed)).toThrow(closedError)

@@ -979,6 +979,10 @@ class ObservedCatalogStore implements CatalogPageStore {
     return this.#inner.loadPage(directory, pageIndex)
   }
 
+  nodeOwner(nodeIdText: string): string | undefined {
+    return this.#inner.nodeOwner(nodeIdText)
+  }
+
   begin(directoryIdText: string): CatalogDirectoryStaging {
     const inner = this.#inner.begin(directoryIdText)
     return {

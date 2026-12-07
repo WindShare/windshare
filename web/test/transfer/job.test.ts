@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { CatalogClient } from '../../src/catalog/client'
 import { CatalogPageStoreError, type CommittedDirectory } from '../../src/catalog/page-store'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
@@ -19,7 +18,7 @@ import { discoverSelection, inspectSelectionShape } from '../../src/transfer/dis
 import { TransferJob } from '../../src/transfer/job'
 import type { TransferFileRequest, TransferOutputFile, TransferOutputSession } from '../../src/transfer/output-port'
 
-import { id, makeShareFixture, outputFile } from './share-fixture'
+import { id, makeShareFixture, mockDiscoveryCatalog, outputFile } from './share-fixture'
 
 describe('transfer discovery and job execution', () => {
   it('classifies single-file and multi-file selections cleanly', async () => {
@@ -283,13 +282,13 @@ describe('transfer discovery and job execution', () => {
         syntheticRoot: rootId,
         syntheticRootId: encodeBase64Url(rootId),
       }) as unknown as ShareDescriptor
-      const catalog = Object.freeze({
+      const catalog = mockDiscoveryCatalog({
         loadDirectory: async (dirId: Uint8Array) => committedById.get(encodeBase64Url(dirId))!.committed,
         page: async (committed: CommittedDirectory) => committedById.get(committed.directoryIdText)!.page,
-        scanDirectoryUnordered: async (dirId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
+        scanDirectoryUnordered: async (dirId, onPage) => {
           onPage(committedById.get(encodeBase64Url(dirId))!.page)
         },
-      }) as unknown as CatalogClient
+      })
       return { descriptor, catalog }
     }
 
@@ -529,10 +528,10 @@ function makeSingleFileCatalog(fileId: Uint8Array<ArrayBuffer>, name: string, ex
     syntheticRoot: rootId,
     syntheticRootId: committed.directoryIdText,
   }) as unknown as ShareDescriptor
-  const catalog = Object.freeze({
+  const catalog = mockDiscoveryCatalog({
     loadDirectory: async () => committed,
     page: async () => page,
-  }) as unknown as CatalogClient
+  })
   return { shareInstance, descriptor, catalog }
 }
 
@@ -970,10 +969,10 @@ describe('TransferJob resumable interruption handling', () => {
     // 4. Discovery-time transient lane outage pauses resumable backends instead of failing discovery.
     const discoveryResult = await new TransferJob({
       descriptor,
-      catalog: {
+      catalog: mockDiscoveryCatalog({
         loadDirectory: async () => { throw new SessionRuntimeError('lane', 'catalog lane dropped') },
         page: async () => { throw new Error('unused') },
-      } as unknown as CatalogClient,
+      }),
       selection: new SelectionPolicy(true).snapshot(),
       revisions: { open: async () => { throw new Error('unused') } },
       broker: { readRange: async function* () { yield { offset: 0n, data: new Uint8Array(0) } } },
@@ -1051,7 +1050,7 @@ describe('TransferJob resumable interruption handling', () => {
     const oversizedError = new CatalogPageStoreError('resource-limit', 'Catalog cache exceeded its share entry or metadata budget')
     const oversizedQueries: string[] = []
     const oversizedCommittedPaths: string[] = []
-    const oversizedCatalog = {
+    const oversizedCatalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => {
         const dirText = encodeBase64Url(directoryId)
         oversizedQueries.push(dirText)
@@ -1064,7 +1063,7 @@ describe('TransferJob resumable interruption handling', () => {
       page: async (committed: CommittedDirectory) => (
         committed.directoryIdText === rootIdText ? rootPage : siblingPage
       ),
-    } as unknown as CatalogClient
+    })
 
     const oversizedResult = await new TransferJob({
       descriptor,
@@ -1110,7 +1109,7 @@ describe('TransferJob resumable interruption handling', () => {
       { storeExhausted: true },
     )
     const saturatedQueries: string[] = []
-    const saturatedCatalog = {
+    const saturatedCatalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => {
         const dirText = encodeBase64Url(directoryId)
         saturatedQueries.push(dirText)
@@ -1120,7 +1119,7 @@ describe('TransferJob resumable interruption handling', () => {
         throw new Error(`unexpected directory query ${dirText}`)
       },
       page: async () => rootPage,
-    } as unknown as CatalogClient
+    })
 
     let saturatedCommittedFiles = 0
     const saturatedResult = await new TransferJob({

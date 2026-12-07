@@ -1,6 +1,5 @@
 import { BlobReader, Uint8ArrayWriter, ZipReader, type FileEntry } from '@zip.js/zip.js'
 import { assert, describe, expect, it } from 'vitest'
-import type { CatalogClient } from '../../src/catalog/client'
 import type { CommittedDirectory } from '../../src/catalog/page-store'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
@@ -22,6 +21,7 @@ import type { ReceiveFileRecord, ReceiveTaskRecord } from '../../src/output/stor
 import { TransferJob } from '../../src/transfer/job'
 import { selectionKey, selectionSpecFromPolicy } from '../../src/transfer/selection'
 import { initialReceiveState } from '../../src/transfer/state'
+import { mockDiscoveryCatalog } from '../transfer/share-fixture'
 
 function fixedId(seed: number): Uint8Array<ArrayBuffer> {
   return new Uint8Array(16).fill(seed)
@@ -252,10 +252,10 @@ function createReopenShareFixture(name: string, payload: Uint8Array<ArrayBuffer>
     syntheticRoot: rootId,
     syntheticRootId: committed.directoryIdText,
   }) as unknown as ShareDescriptor
-  const catalog = Object.freeze({
+  const catalog = mockDiscoveryCatalog({
     loadDirectory: async () => committed,
     page: async () => page,
-  }) as unknown as CatalogClient
+  })
 
   let openCount = 0
   const revisions: RevisionReader = {

@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { CatalogClient } from '../../src/catalog/client'
 import type { CommittedDirectory } from '../../src/catalog/page-store'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import { frozenSelectionPolicy } from '../../src/catalog/selection'
@@ -7,7 +6,7 @@ import { encodeBase64Url } from '../../src/crypto/bytes'
 import { discoverSelection, type MissingSelectionTarget } from '../../src/transfer/discovery'
 import { TransferJob } from '../../src/transfer/job'
 import type { TransferOutputSession } from '../../src/transfer/output-port'
-import { id, makeShareFixture, outputFile } from './share-fixture'
+import { id, makeShareFixture, mockDiscoveryCatalog, outputFile } from './share-fixture'
 
 function makeMultiDirCatalog(options: Readonly<{
   rootEntries: readonly CatalogEntry[]
@@ -61,22 +60,19 @@ function makeMultiDirCatalog(options: Readonly<{
     syntheticRootId: rootIdText,
   }) as unknown as ShareDescriptor
 
-  const catalog = Object.freeze({
+  const catalog = mockDiscoveryCatalog({
     loadDirectory: async (directoryId: Uint8Array) => {
       const key = encodeBase64Url(directoryId)
       if (options.failingDirs?.has(key)) throw new Error(`load failed for ${key}`)
       return dirs.get(key)!.committed
     },
     page: async (committed: CommittedDirectory) => dirs.get(committed.directoryIdText)!.page,
-    scanDirectoryUnordered: async (
-      directoryId: Uint8Array,
-      onPage: (page: CatalogPage) => 'continue' | 'stop',
-    ) => {
+    scanDirectoryUnordered: async (directoryId, onPage) => {
       const key = encodeBase64Url(directoryId)
       if (options.failingDirs?.has(key)) throw new Error(`load failed for ${key}`)
       onPage(dirs.get(key)!.page)
     },
-  }) as unknown as CatalogClient
+  })
 
   return { descriptor, catalog }
 }

@@ -102,6 +102,11 @@ export class CatalogState {
     return this.#store.loadDirectory(directoryIdText)
   }
 
+  nodeOwner(nodeIdText: string): string | undefined {
+    if (this.#closed) return undefined
+    return this.#store.nodeOwner(nodeIdText)
+  }
+
   beginStaging(directoryIdText: string): CatalogDirectoryStaging {
     this.requireOpen()
     return this.#store.begin(directoryIdText)

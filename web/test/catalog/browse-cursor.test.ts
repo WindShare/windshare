@@ -593,6 +593,7 @@ describe('browse cursor handoff, protocol invariants, and failure lifecycle', ()
       loadDirectory: (id) => inner.loadDirectory(id),
       loadFailure: (id) => inner.loadFailure(id),
       loadPage: (dir, idx) => inner.loadPage(dir, idx),
+      nodeOwner: (id) => inner.nodeOwner(id),
       begin: (id) => {
         const staging = inner.begin(id)
         return {

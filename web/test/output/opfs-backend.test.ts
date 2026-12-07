@@ -1,7 +1,6 @@
 import { BlobReader, Uint8ArrayWriter, ZipReader, type FileEntry } from '@zip.js/zip.js'
 import { assert, describe, expect, it } from 'vitest'
 import { executeRetainedTaskAction, loadRetainedTasks } from '../../src/application/receive/retained'
-import type { CatalogClient } from '../../src/catalog/client'
 import type { CommittedDirectory } from '../../src/catalog/page-store'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
@@ -24,6 +23,7 @@ import { FaultScope, SourceFaultCode, TransferFaultError, sourceFault } from '..
 import { TransferJob } from '../../src/transfer/job'
 import { selectionKey, selectionSpecFromPolicy } from '../../src/transfer/selection'
 import { initialReceiveState } from '../../src/transfer/state'
+import { mockDiscoveryCatalog } from '../transfer/share-fixture'
 import { createMemoryOPFSEnv, createMockDownloadWindow, MemoryReceiveStore } from './opfs-fixture'
 
 async function readZipFiles(blob: Blob): Promise<Map<string, Uint8Array>> {
@@ -93,10 +93,10 @@ function makeShareFixture(files: readonly {
     syntheticRoot: rootId,
     syntheticRootId: committed.directoryIdText,
   }) as unknown as ShareDescriptor
-  const catalog = Object.freeze({
+  const catalog = mockDiscoveryCatalog({
     loadDirectory: async () => committed,
     page: async () => page,
-  }) as unknown as CatalogClient
+  })
 
   const byId = new Map(files.map(file => [encodeBase64Url(fixedId(file.seed)), file]))
   const openedFileIds: string[] = []

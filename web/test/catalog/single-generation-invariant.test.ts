@@ -555,6 +555,7 @@ describe('catalog generation ledger binding and unified protocol violations', ()
       loadDirectory: (id) => innerStore.loadDirectory(id),
       loadFailure: (id) => innerStore.loadFailure(id),
       loadPage: (dir, index) => innerStore.loadPage(dir, index),
+      nodeOwner: (id) => innerStore.nodeOwner(id),
       begin: (id): CatalogDirectoryStaging => {
         const staging = innerStore.begin(id)
         return {

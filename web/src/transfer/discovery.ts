@@ -1,9 +1,10 @@
 import {
   CatalogClientError,
-  CatalogProtocolError,
   type CatalogClient,
+  type CatalogDiscoveryPageOwnership,
+  type CatalogDiscoverySession,
 } from '../catalog/client'
-import { catalogNameCollisionKey, snapshotCatalogPath } from '../catalog/path-policy'
+import { snapshotCatalogPath } from '../catalog/path-policy'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../catalog/records'
 import type { FrozenSelectionPolicy } from '../catalog/selection'
 import { isRelayAccessDenied } from '../receiver/recovery-failure'
@@ -24,10 +25,7 @@ export {
   type SelectionShape,
 } from './shape-probe'
 
-export type DiscoveryCatalog = Pick<
-  CatalogClient,
-  'loadDirectory' | 'page' | 'scanDirectoryUnordered' | 'failProtocol'
->
+export type DiscoveryCatalog = Pick<CatalogClient, 'createDiscoverySession'>
 
 export interface DiscoveredDirectory {
   readonly kind: 'directory'
@@ -69,8 +67,6 @@ interface DiscoveryState {
   readonly selection: FrozenSelectionPolicy
   readonly tracker: SelectionDiscoveryTracker
   readonly visitedDirectories: Set<string>
-  readonly claimedExplicitFiles: Set<string>
-  readonly unselectedSiblingNames: Map<string, Set<string>>
   readonly queues: DiscoveryQueues<DiscoveryFrame>
   readonly rootPath: readonly string[]
   readonly signal: AbortSignal
@@ -99,6 +95,7 @@ export async function* discoverSelection(
   signal: AbortSignal,
   callbacks: DiscoveryCallbacks = {},
 ): AsyncGenerator<DiscoveredItem, void> {
+  const session = catalog.createDiscoverySession()
   const tracker = new SelectionDiscoveryTracker(selection, descriptor.syntheticRootId)
   const queues = new DiscoveryQueues<DiscoveryFrame>()
   const rootFrame: DiscoveryFrame = {
@@ -114,8 +111,6 @@ export async function* discoverSelection(
     selection,
     tracker,
     visitedDirectories: new Set<string>([descriptor.syntheticRootId]),
-    claimedExplicitFiles: new Set<string>(),
-    unselectedSiblingNames: new Map<string, Set<string>>(),
     queues,
     rootPath,
     signal,
@@ -129,8 +124,8 @@ export async function* discoverSelection(
     const next = state.queues.next(state.tracker)
     if (next === undefined) break
     const outcome = next.frame.selected
-      ? yield* discoverSelectedDirectory(catalog, state, next.frame)
-      : yield* discoverUnselectedDirectory(catalog, state, next.frame, next.guided)
+      ? yield* discoverSelectedDirectory(session, state, next.frame)
+      : yield* discoverUnselectedDirectory(session, state, next.frame, next.guided)
     if (outcome === 'stop') break
   }
   // Only report unmatched explicit targets once the entire reachable catalog
@@ -141,13 +136,13 @@ export async function* discoverSelection(
 }
 
 async function* discoverSelectedDirectory(
-  catalog: DiscoveryCatalog,
+  session: CatalogDiscoverySession,
   state: DiscoveryState,
   current: DiscoveryFrame,
 ): AsyncGenerator<DiscoveredItem, DirectoryStepOutcome> {
   let committed: CommittedDir
   try {
-    committed = await catalog.loadDirectory(current.id, { signal: state.signal })
+    committed = await session.loadDirectory(current.id, { signal: state.signal })
   } catch (error) {
     return handleDirectoryFailure(state, current.idText, error)
   }
@@ -157,18 +152,12 @@ async function* discoverSelectedDirectory(
   }
   for (let pageIndex = 0; pageIndex < committed.pageCount; pageIndex++) {
     state.signal.throwIfAborted()
-    const page = await catalog.page(committed, pageIndex, state.signal)
+    const page = await session.page(committed, pageIndex, state.signal)
     for (const entry of page.entries) {
       state.signal.throwIfAborted()
-      let emitted: DiscoveredItem | undefined
-      try {
-        emitted = classifyDiscoveryEntry(state, current, entry)
-      } catch (error) {
-        if (error instanceof CatalogProtocolError) {
-          return await failDiscoveryProtocol(catalog, state, current.idText, error)
-        }
-        throw error
-      }
+      state.tracker.observe(entry)
+      const selected = state.selection.selected(entry, current.ancestry)
+      const emitted = materializeDiscoveryEntry(state, current, entry, selected)
       if (emitted !== undefined) yield* emitDiscoveredItem(state, emitted)
     }
   }
@@ -176,7 +165,7 @@ async function* discoverSelectedDirectory(
 }
 
 async function* discoverUnselectedDirectory(
-  catalog: DiscoveryCatalog,
+  session: CatalogDiscoverySession,
   state: DiscoveryState,
   current: DiscoveryFrame,
   guided: boolean,
@@ -187,14 +176,20 @@ async function* discoverUnselectedDirectory(
   let visitorError: unknown
 
   try {
-    await catalog.scanDirectoryUnordered(
+    await session.scanDirectoryUnordered(
       current.id,
-      page => {
+      (page, ownership) => {
         if (scannedPages.has(page.pageIndex)) return 'continue'
         scannedPages.add(page.pageIndex)
-        try {
-          collectUnselectedPageEntries(state, current, page, queuedGuidedChildren, emitted)
-        } catch (error) {
+        const error = collectUnselectedPageEntries(
+          state,
+          current,
+          page,
+          ownership,
+          queuedGuidedChildren,
+          emitted,
+        )
+        if (error !== undefined) {
           visitorError = error
           return 'stop'
         }
@@ -217,12 +212,7 @@ async function* discoverUnselectedDirectory(
     return outcome
   }
 
-  if (visitorError !== undefined) {
-    if (visitorError instanceof CatalogProtocolError) {
-      return await failDiscoveryProtocol(catalog, state, current.idText, visitorError)
-    }
-    throw visitorError
-  }
+  if (visitorError !== undefined) throw visitorError
   state.consecutiveCapacityFailures = 0
   yield* emitDiscoveredBatch(state, emitted)
   return 'continue'
@@ -232,14 +222,30 @@ function collectUnselectedPageEntries(
   state: DiscoveryState,
   current: DiscoveryFrame,
   page: CatalogPage,
+  ownership: CatalogDiscoveryPageOwnership,
   queuedGuidedChildren: Set<string>,
   emitted: DiscoveredItem[],
-): void {
+): unknown {
   for (const entry of page.entries) {
     state.signal.throwIfAborted()
-    const item = classifyDiscoveryEntry(state, current, entry, queuedGuidedChildren)
-    if (item !== undefined) emitted.push(item)
+    state.tracker.observe(entry)
+    const selected = state.selection.selected(entry, current.ancestry)
+    if (entry.kind === 'file') {
+      if (!selected) continue
+      // Protocol violations thrown by claimEntry propagate directly into
+      // CatalogClient's scan guard rather than being captured as visitorError.
+      ownership.claimEntry(entry, { checkSiblingName: true })
+    } else {
+      ownership.claimEntry(entry, { checkSiblingName: selected })
+    }
+    try {
+      const item = materializeDiscoveryEntry(state, current, entry, selected, queuedGuidedChildren)
+      if (item !== undefined) emitted.push(item)
+    } catch (error) {
+      return error
+    }
   }
+  return undefined
 }
 
 function deferUnselectedDirectory(
@@ -259,25 +265,6 @@ function deferUnselectedDirectory(
   })
 }
 
-async function failDiscoveryProtocol(
-  catalog: DiscoveryCatalog,
-  state: DiscoveryState,
-  directoryIdText: string,
-  error: CatalogProtocolError,
-): Promise<never> {
-  let protocolFailure: unknown
-  try {
-    await catalog.failProtocol(error)
-    protocolFailure = new CatalogClientError('Authenticated catalog traffic violated its protocol', {
-      cause: error,
-    })
-  } catch (failure) {
-    protocolFailure = failure
-  }
-  handleDirectoryFailure(state, directoryIdText, protocolFailure)
-  throw protocolFailure
-}
-
 function handleDirectoryFailure(
   state: DiscoveryState,
   directoryIdText: string,
@@ -288,8 +275,7 @@ function handleDirectoryFailure(
   state.callbacks.onDirectoryFailed?.(directoryIdText, error)
   if (
     isRelayAccessDenied(error) ||
-    error instanceof CatalogClientError ||
-    error instanceof CatalogProtocolError
+    error instanceof CatalogClientError
   ) {
     throw error
   }
@@ -321,62 +307,23 @@ function* emitDiscoveredItem(
   yield item
 }
 
-function classifyDiscoveryEntry(
+function materializeDiscoveryEntry(
   state: DiscoveryState,
   current: DiscoveryFrame,
   entry: CatalogEntry,
+  selected: boolean,
   queuedGuidedChildren?: Set<string>,
 ): DiscoveredItem | undefined {
-  state.tracker.observe(entry)
-  const sourcePath = snapshotCatalogPath([...current.path, entry.name])
-  const selected = state.selection.selected(entry, current.ancestry)
   if (entry.kind === 'file') {
     if (!selected) return undefined
-    claimEmittedFileIdentity(state, current, entry)
+    const sourcePath = snapshotCatalogPath([...current.path, entry.name])
     const stripped = stripRootPath(sourcePath, state.rootPath)
     const relativePath = stripped.length > 0 ? stripped : Object.freeze([entry.name])
     return Object.freeze({ kind: 'file', entry, sourcePath, relativePath })
   }
-  return classifyDirectoryEntry(state, current, entry, sourcePath, selected, queuedGuidedChildren)
-}
-
-function claimEmittedFileIdentity(
-  state: DiscoveryState,
-  current: DiscoveryFrame,
-  entry: Extract<CatalogEntry, { kind: 'file' }>,
-): void {
-  // Unselected directories bypass CatalogPageStore's share-wide ownership map, so
-  // guard explicit file targets (<= MAXIMUM_SELECTION_RULE_OVERRIDES) against
-  // cross-page/cross-directory duplicate IDs, file/dir aliasing, and sibling collisions.
-  if (state.visitedDirectories.has(entry.idText)) {
-    throw new CatalogProtocolError('Catalog directory repeats a node identity')
-  }
-  if (!current.selected || state.tracker.isPositiveFileTarget(entry.idText)) {
-    if (state.claimedExplicitFiles.has(entry.idText)) {
-      throw new CatalogProtocolError('Catalog directory repeats a node identity')
-    }
-    state.claimedExplicitFiles.add(entry.idText)
-  }
-  if (!current.selected) {
-    claimUnselectedSiblingName(state.unselectedSiblingNames, current.idText, entry.name)
-  }
-}
-
-function classifyDirectoryEntry(
-  state: DiscoveryState,
-  current: DiscoveryFrame,
-  entry: Extract<CatalogEntry, { kind: 'directory' }>,
-  sourcePath: readonly string[],
-  selected: boolean,
-  queuedGuidedChildren?: Set<string>,
-): DiscoveredDirectory | undefined {
-  if (state.visitedDirectories.has(entry.idText) || state.claimedExplicitFiles.has(entry.idText)) {
-    throw new CatalogProtocolError('Catalog directory repeats a node identity')
-  }
+  if (state.visitedDirectories.has(entry.idText)) return undefined
   state.visitedDirectories.add(entry.idText)
-  if (selected && !current.selected) {
-    claimUnselectedSiblingName(state.unselectedSiblingNames, current.idText, entry.name)
-  }
+  const sourcePath = snapshotCatalogPath([...current.path, entry.name])
   if (shouldTraverseDirectory(state.selection, state.tracker, entry.idText, current.ancestry, selected)) {
     const childAncestry = [...current.ancestry, entry.idText]
     const hinted = state.tracker.isHintedDirectory(childAncestry)
@@ -398,23 +345,6 @@ function classifyDirectoryEntry(
         selected: true,
       })
     : undefined
-}
-
-function claimUnselectedSiblingName(
-  byDirectory: Map<string, Set<string>>,
-  directoryIdText: string,
-  name: string,
-): void {
-  const key = catalogNameCollisionKey(name)
-  let names = byDirectory.get(directoryIdText)
-  if (names === undefined) {
-    names = new Set<string>()
-    byDirectory.set(directoryIdText, names)
-  }
-  if (names.has(key)) {
-    throw new CatalogProtocolError('Catalog directory repeats a portable sibling name')
-  }
-  names.add(key)
 }
 
 function stripRootPath(

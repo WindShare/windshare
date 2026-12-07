@@ -1,6 +1,5 @@
 import { BlobReader, Uint8ArrayWriter, ZipReader, type FileEntry } from '@zip.js/zip.js'
 import { assert, describe, expect, it, vi } from 'vitest'
-import type { CatalogClient } from '../../src/catalog/client'
 import { CatalogPageStoreError, type CommittedDirectory } from '../../src/catalog/page-store'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
@@ -25,6 +24,7 @@ import { FaultScope, TransferFaultError, isPortableLimitExceededError } from '..
 import { TransferJob } from '../../src/transfer/job'
 import { artifactRootPath, selectionKey, selectionSpecFromPolicy } from '../../src/transfer/selection'
 import { initialReceiveState } from '../../src/transfer/state'
+import { mockDiscoveryCatalog } from '../transfer/share-fixture'
 
 class MemoryNativeObjectIO implements NativeObjectIO {
   bytes = new Uint8Array(0)
@@ -411,13 +411,13 @@ describe('ZIP writers (portable streaming & OPFS progressive)', () => {
       syntheticRootId: encodeBase64Url(rootId),
     }) as unknown as ShareDescriptor
 
-    const catalog = Object.freeze({
+    const catalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
-      scanDirectoryUnordered: async (directoryId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
+      scanDirectoryUnordered: async (directoryId, onPage) => {
         onPage(pages.get(encodeBase64Url(directoryId))!.page)
       },
-    }) as unknown as CatalogClient
+    })
 
     const rev = fixedId(70)
     const revisions: RevisionReader = {
@@ -665,13 +665,13 @@ describe('ZIP result-root layout integration', () => {
       syntheticRoot: rootId,
       syntheticRootId: encodeBase64Url(rootId),
     }) as unknown as ShareDescriptor
-    const catalog = Object.freeze({
+    const catalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
-      scanDirectoryUnordered: async (directoryId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
+      scanDirectoryUnordered: async (directoryId, onPage) => {
         onPage(pages.get(encodeBase64Url(directoryId))!.page)
       },
-    }) as unknown as CatalogClient
+    })
     const revisions: RevisionReader = {
       open: async (fileId: Uint8Array) => {
         const key = encodeBase64Url(fileId)
@@ -897,13 +897,13 @@ describe('ZIP result-root layout integration', () => {
       syntheticRoot: rootId,
       syntheticRootId: encodeBase64Url(rootId),
     }) as unknown as ShareDescriptor
-    const catalog = Object.freeze({
+    const catalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
-      scanDirectoryUnordered: async (directoryId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
+      scanDirectoryUnordered: async (directoryId, onPage) => {
         onPage(pages.get(encodeBase64Url(directoryId))!.page)
       },
-    }) as unknown as CatalogClient
+    })
 
     const openedRevisions: string[] = []
     const readPayloads: string[] = []

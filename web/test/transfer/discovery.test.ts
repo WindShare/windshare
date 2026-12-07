@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
   DirectoryFailureError,
-  type CatalogClient,
   type CatalogRequestOptions,
   type CatalogScanPageVisitor,
 } from '../../src/catalog/client'
@@ -29,6 +28,7 @@ import {
   inspectSelectionShape,
 } from '../../src/transfer/discovery'
 import { SHAPE_EXACT_FLAT_PAGE_LIMIT } from '../../src/transfer/shape-probe'
+import { mockDiscoveryCatalog } from './share-fixture'
 
 interface TreeDirSpec {
   readonly seed: number
@@ -151,7 +151,7 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
     return page
   }
 
-  const catalog: CatalogClient = Object.freeze({
+  const catalog = mockDiscoveryCatalog({
     loadDirectory: async (directoryId: Uint8Array) => {
       const idText = encodeBase64Url(directoryId)
       loadedDirectories.push(idText)
@@ -180,7 +180,7 @@ function makeCatalogTree(rootPages: readonly (readonly TreeNodeSpec[])[]) {
         if (onPage(page) === 'stop') return
       }
     },
-  }) as unknown as CatalogClient
+  })
 
   return {
     descriptor,
@@ -493,7 +493,7 @@ function treeWithFirstDirectoryFailure(failureForFirst: Error) {
     if (idText === firstIdText) throw failureForFirst
     return tree.readPage(directoryId, pageIndex)
   }
-  const catalog: CatalogClient = Object.freeze({
+  const catalog = mockDiscoveryCatalog({
     loadDirectory: async (directoryId: Uint8Array) => {
       const idText = encodeBase64Url(directoryId)
       loaded.push(idText)
@@ -514,7 +514,7 @@ function treeWithFirstDirectoryFailure(failureForFirst: Error) {
         if (onPage(page) === 'stop') return
       }
     },
-  }) as unknown as CatalogClient
+  })
   return { tree, catalog, loaded, firstIdText }
 }
 
@@ -953,7 +953,7 @@ describe('catalog capacity isolation and saturation halting', () => {
       encodedBytesByDir: ReadonlyMap<string, number>,
     ) => {
       const loaded: string[] = []
-      const catalog: CatalogClient = Object.freeze({
+      const catalog = mockDiscoveryCatalog({
         loadDirectory: async (directoryId: Uint8Array) => {
           const idText = encodeBase64Url(directoryId)
           loaded.push(idText)
@@ -979,7 +979,7 @@ describe('catalog capacity isolation and saturation halting', () => {
           if (stored === undefined) throw new Error(`Missing stored page ${pageIndex}`)
           return stored
         },
-      }) as unknown as CatalogClient
+      })
       return { catalog, loaded }
     }
 
@@ -1104,7 +1104,7 @@ describe('catalog capacity isolation and saturation halting', () => {
       { kind: 'directory', seed: 155, name: 'unreached', entries: [{ kind: 'file', seed: 156, name: 'skip.txt', size: 1n }] },
     ]])
     const saturatedLoaded: string[] = []
-    const saturatedCatalog: CatalogClient = Object.freeze({
+    const saturatedCatalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => {
         const idText = encodeBase64Url(directoryId)
         saturatedLoaded.push(idText)
@@ -1115,7 +1115,7 @@ describe('catalog capacity isolation and saturation halting', () => {
         return saturatedTree.catalog.loadDirectory(directoryId)
       },
       page: (committed: CommittedDirectory, pageIndex: number) => saturatedTree.catalog.page(committed, pageIndex),
-    }) as unknown as CatalogClient
+    })
     const saturatedFiles: string[] = []
     for await (const item of discoverSelection(
       saturatedTree.descriptor,
@@ -1148,14 +1148,14 @@ describe('catalog capacity isolation and saturation halting', () => {
       { kind: 'directory', seed: 167, name: 'ok-end', entries: [{ kind: 'file', seed: 168, name: 'end.txt', size: 4n }] },
     ]])
     const bigIds = new Set([160, 161, 162, 165, 166].map(seed => intermittentTree.entry(seed).idText))
-    const intermittentCatalog: CatalogClient = Object.freeze({
+    const intermittentCatalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => {
         const idText = encodeBase64Url(directoryId)
         if (bigIds.has(idText)) throw permanentFailureFor(160)
         return intermittentTree.catalog.loadDirectory(directoryId)
       },
       page: (committed: CommittedDirectory, pageIndex: number) => intermittentTree.catalog.page(committed, pageIndex),
-    }) as unknown as CatalogClient
+    })
     const intermittentFiles: string[] = []
     for await (const item of discoverSelection(
       intermittentTree.descriptor,
@@ -1178,14 +1178,14 @@ describe('catalog capacity isolation and saturation halting', () => {
       { kind: 'directory', seed: 175, name: 'healthy', entries: [{ kind: 'file', seed: 176, name: 'later.txt', size: 10n }] },
     ]])
     const busyIds = new Set([170, 171, 172, 173, 174].map(seed => retryableTree.entry(seed).idText))
-    const retryableCatalog: CatalogClient = Object.freeze({
+    const retryableCatalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => {
         const idText = encodeBase64Url(directoryId)
         if (busyIds.has(idText)) throw retryableFailureFor(170)
         return retryableTree.catalog.loadDirectory(directoryId)
       },
       page: (committed: CommittedDirectory, pageIndex: number) => retryableTree.catalog.page(committed, pageIndex),
-    }) as unknown as CatalogClient
+    })
     const retryableFiles: string[] = []
     for await (const item of discoverSelection(
       retryableTree.descriptor,

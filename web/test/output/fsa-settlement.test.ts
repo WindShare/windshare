@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
 import { loadRetainedTasks, retainedTaskEnvironment } from '../../src/application/receive/retained'
-import type { CatalogClient } from '../../src/catalog/client'
 import type { CommittedDirectory } from '../../src/catalog/page-store'
 import { CatalogPageStoreError } from '../../src/catalog/page-store'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
@@ -20,6 +19,7 @@ import { summarizeStoredTaskFiles, type ReceiveFileRecord } from '../../src/outp
 import { FileDestinationConflictError, OutputFaultCode } from '../../src/transfer/fault'
 import { TransferJob, type SettledTransferJobResult, type TransferJobFacts } from '../../src/transfer/job'
 import { initialReceiveState, type ReceivePartialReason } from '../../src/transfer/state'
+import { mockDiscoveryCatalog } from '../transfer/share-fixture'
 import { FakeDirectoryHandle, FakeFileHandle, MemoryReceiveStore } from './fsa-fixture'
 
 const SIGNAL = new AbortController().signal
@@ -489,10 +489,10 @@ describe('TransferJob partialReason and FSA terminal directory cleanup', () => {
     }
     const stopJob = new TransferJob({
       descriptor,
-      catalog: {
+      catalog: mockDiscoveryCatalog({
         loadDirectory: async (dirId: Uint8Array) => stopPages.get(encodeBase64Url(dirId))!.committed,
         page: async (committed: CommittedDirectory) => stopPages.get(committed.directoryIdText)!.page,
-      } as unknown as CatalogClient,
+      }),
       selection: new SelectionPolicy(true).snapshot(),
       revisions: stopRevisions,
       broker,
@@ -531,13 +531,13 @@ describe('TransferJob partialReason and FSA terminal directory cleanup', () => {
     })
     const pageFailResult = await new TransferJob({
       descriptor,
-      catalog: {
+      catalog: mockDiscoveryCatalog({
         loadDirectory: async () => page0.committed,
         page: async (_committed: CommittedDirectory, pageIndex: number) => {
           if (pageIndex === 0) return page0.page
           throw new Error('corrupt catalog page')
         },
-      } as unknown as CatalogClient,
+      }),
       selection: new SelectionPolicy(true).snapshot(),
       revisions: { open: openRevision },
       broker,
@@ -561,10 +561,10 @@ describe('TransferJob partialReason and FSA terminal directory cleanup', () => {
     const portableRef: { current?: TransferJob } = {}
     const portableJob = new TransferJob({
       descriptor,
-      catalog: {
+      catalog: mockDiscoveryCatalog({
         loadDirectory: async () => portablePage.committed,
         page: async () => portablePage.page,
-      } as unknown as CatalogClient,
+      }),
       selection: new SelectionPolicy(true).snapshot(),
       revisions: {
         open: async fileId => {

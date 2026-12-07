@@ -1,4 +1,9 @@
-import type { CatalogClient } from '../../src/catalog/client'
+import type {
+  CatalogClient,
+  CatalogDiscoveryPageOwnership,
+  CatalogDiscoverySession,
+  CatalogScanOptions,
+} from '../../src/catalog/client'
 import type { CommittedDirectory } from '../../src/catalog/page-store'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import type { BlockRangeReader } from '../../src/content/broker'
@@ -20,6 +25,37 @@ export function outputFile(overrides: Partial<TransferOutputFile>): TransferOutp
     pause: async () => undefined, commit: async () => undefined, abort: async () => undefined,
     ...overrides,
   }
+}
+
+const NOOP_DISCOVERY_OWNERSHIP: CatalogDiscoveryPageOwnership = Object.freeze({
+  claimEntry: () => undefined,
+})
+
+export function mockDiscoveryCatalog(methods: {
+  readonly loadDirectory: CatalogDiscoverySession['loadDirectory']
+  readonly page: CatalogDiscoverySession['page']
+  readonly scanDirectoryUnordered?: (
+    directoryId: Uint8Array,
+    onPage: (page: CatalogPage) => 'continue' | 'stop',
+    options?: CatalogScanOptions,
+  ) => Promise<void>
+}): CatalogClient {
+  const scan = methods.scanDirectoryUnordered ?? (async () => {
+    throw new Error('unexpected scanDirectoryUnordered')
+  })
+  return Object.freeze({
+    loadDirectory: methods.loadDirectory,
+    page: methods.page,
+    scanDirectoryUnordered: scan,
+    createDiscoverySession(): CatalogDiscoverySession {
+      return Object.freeze<CatalogDiscoverySession>({
+        loadDirectory: (directoryId, options) => this.loadDirectory(directoryId, options),
+        page: (directory, pageIndex, signal) => this.page(directory, pageIndex, signal),
+        scanDirectoryUnordered: (directoryId, onPage, options) =>
+          this.scanDirectoryUnordered(directoryId, (page: CatalogPage) => onPage(page, NOOP_DISCOVERY_OWNERSHIP), options),
+      })
+    },
+  }) as unknown as CatalogClient
 }
 
 export function id(seed: number): Uint8Array<ArrayBuffer> {
@@ -73,13 +109,13 @@ export function makeShareFixture(files: readonly {
     syntheticRoot: rootId,
     syntheticRootId: committed.directoryIdText,
   }) as unknown as ShareDescriptor
-  const catalog = Object.freeze({
+  const catalog = mockDiscoveryCatalog({
     loadDirectory: async () => committed,
     page: async () => page,
-    scanDirectoryUnordered: async (_dirId: Uint8Array, onPage: (value: CatalogPage) => 'continue' | 'stop') => {
+    scanDirectoryUnordered: async (_dirId, onPage) => {
       onPage(page)
     },
-  }) as unknown as CatalogClient
+  })
 
   const byId = new Map(files.map(file => [encodeBase64Url(id(file.seed)), file]))
   const openedFileIds: string[] = []

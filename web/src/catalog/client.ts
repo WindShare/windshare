@@ -4,7 +4,9 @@ import {
   type CatalogBrowseSession,
 } from './browse-session'
 import {
+  createCatalogDiscoverySession,
   streamDirectoryPagesUnordered,
+  type CatalogDiscoverySession,
   type CatalogScanOptions,
   type CatalogScanPageVisitor,
 } from './directory-scan'
@@ -39,6 +41,10 @@ import type {
 
 export { type CatalogBrowseSession } from './browse-session'
 export type {
+  CatalogDiscoveryClaimOptions,
+  CatalogDiscoveryPageOwnership,
+  CatalogDiscoveryScanVisitor,
+  CatalogDiscoverySession,
   CatalogScanAction,
   CatalogScanOptions,
   CatalogScanPageVisitor,
@@ -152,13 +158,24 @@ export class CatalogClient {
   }
 
   /**
+   * Creates a transfer-discovery session combining full committed directory
+   * loads with early-stopping unselected scans under bounded cross-page,
+   * cross-directory, and cross-store ownership enforcement.
+   */
+  createDiscoverySession(): CatalogDiscoverySession {
+    return createCatalogDiscoverySession(
+      this.#fetcher,
+      (directoryId, options) => this.loadDirectory(directoryId, options),
+    )
+  }
+
+  /**
    * Streams authenticated pages for order-independent consumers (such as
-   * selection shape probing and unselected-directory traversal), delivering
-   * already-verified cached pages (including sparse browse LRU pages) first in
-   * 0 RTT before fetching missing pages over the network without duplicate
-   * `pageIndex` callbacks. Non-polluting by default unless
-   * `options.cacheSmallDirectory` opts small directories into bounded
-   * browse-cache retention.
+   * selection shape probing), delivering already-verified cached pages
+   * (including sparse browse LRU pages) first in 0 RTT before fetching missing
+   * pages over the network without duplicate `pageIndex` callbacks.
+   * Non-polluting by default unless `options.cacheSmallDirectory` opts small
+   * directories into bounded browse-cache retention.
    */
   async scanDirectoryUnordered(
     directoryId: Uint8Array,
@@ -169,17 +186,6 @@ export class CatalogClient {
     options.signal?.throwIfAborted()
     const directoryIdText = identityText(directoryId, 'directory ID')
     await streamDirectoryPagesUnordered(this.#fetcher, directoryId.slice(), directoryIdText, onPage, options)
-  }
-
-  /**
-   * Terminates the share protocol after a caller detects an authenticated
-   * catalog invariant violation spanning pages or directories outside
-   * `loadDirectory`, clearing all uncommitted browse state and rejecting with
-   * `CatalogClientError`.
-   */
-  async failProtocol(reason: CatalogProtocolError): Promise<never> {
-    this.#fetcher.state.requireOpen()
-    return this.#fetcher.failProtocol(reason)
   }
 
   /**

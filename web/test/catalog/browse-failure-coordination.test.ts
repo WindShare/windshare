@@ -92,6 +92,7 @@ function observeStore(options: {
     loadDirectory: (id) => inner.loadDirectory(id),
     loadFailure: (id) => inner.loadFailure(id),
     loadPage: (dir, idx) => inner.loadPage(dir, idx),
+    nodeOwner: (id) => inner.nodeOwner(id),
     begin: (id) => inner.begin(id),
     storeFailure: (cached) => {
       counts.stores += 1

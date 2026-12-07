@@ -1,5 +1,4 @@
 import { assert, describe, expect, it } from 'vitest'
-import type { CatalogClient } from '../../src/catalog/client'
 import type { CommittedDirectory } from '../../src/catalog/page-store'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
@@ -20,6 +19,7 @@ import { TransferJob } from '../../src/transfer/job'
 import { artifactRootPath, selectionKey, selectionSpecFromPolicy } from '../../src/transfer/selection'
 import { initialReceiveState } from '../../src/transfer/state'
 
+import { mockDiscoveryCatalog } from '../transfer/share-fixture'
 import { FakeDirectoryHandle, FakeFileHandle, MemoryReceiveStore } from './fsa-fixture'
 
 describe('FSA backend safety boundaries', () => {
@@ -568,13 +568,13 @@ describe('FSA result-root layout integration', () => {
       syntheticRoot: rootId,
       syntheticRootId: encodeBase64Url(rootId),
     }) as unknown as ShareDescriptor
-    const catalog: CatalogClient = Object.freeze({
+    const catalog = mockDiscoveryCatalog({
       loadDirectory: async (directoryId: Uint8Array) => pages.get(encodeBase64Url(directoryId))!.committed,
       page: async (committed: CommittedDirectory) => pages.get(committed.directoryIdText)!.page,
-      scanDirectoryUnordered: async (directoryId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
+      scanDirectoryUnordered: async (directoryId, onPage) => {
         onPage(pages.get(encodeBase64Url(directoryId))!.page)
       },
-    }) as unknown as CatalogClient
+    })
     const revisions: RevisionReader = {
       open: async (fileId: Uint8Array) => {
         const key = encodeBase64Url(fileId)
@@ -788,7 +788,7 @@ describe('FSA resume completion skip', () => {
       shareInstance, shareInstanceId: encodeBase64Url(shareInstance),
       syntheticRoot: rootId, syntheticRootId: committed.directoryIdText,
     }) as unknown as ShareDescriptor
-    const catalog = Object.freeze({ loadDirectory: async () => committed, page: async () => page }) as unknown as CatalogClient
+    const catalog = mockDiscoveryCatalog({ loadDirectory: async () => committed, page: async () => page })
 
     const payloads = new Map<string, Uint8Array<ArrayBuffer>>([
       [idBText, payloadB],
@@ -878,7 +878,7 @@ describe('FSA resume completion skip', () => {
       shareInstance, shareInstanceId: encodeBase64Url(shareInstance),
       syntheticRoot: rootId, syntheticRootId: committed.directoryIdText,
     }) as unknown as ShareDescriptor
-    const catalog = Object.freeze({ loadDirectory: async () => committed, page: async () => page }) as unknown as CatalogClient
+    const catalog = mockDiscoveryCatalog({ loadDirectory: async () => committed, page: async () => page })
     const rev = new Uint8Array(16).fill(45)
     const fileDesc: FileRevisionDescriptor = Object.freeze({
       shareInstance, shareInstanceId: descriptor.shareInstanceId,

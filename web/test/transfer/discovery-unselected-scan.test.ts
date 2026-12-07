@@ -5,12 +5,10 @@ import {
   CatalogClientError,
   CatalogProtocolError,
   type CatalogOperationClient,
-  type CatalogScanPageVisitor,
 } from '../../src/catalog/client'
 import {
   CatalogPageStoreError,
   MemoryCatalogPageStore,
-  type CommittedDirectory,
 } from '../../src/catalog/page-store'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catalog/records'
 import {
@@ -32,6 +30,7 @@ import {
   type SignedCatalogEntryInput,
   type SignedCatalogFixture,
 } from '../catalog/signed-catalog-fixture'
+import { mockDiscoveryCatalog } from './share-fixture'
 
 function makeNodeId(group: number, index: number): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(16)
@@ -87,15 +86,6 @@ function makeWireOperations(
             protocolFailures.push(reason)
           },
         }),
-  }
-}
-
-function makeMockFailProtocol(recorded?: CatalogProtocolError[]): DiscoveryCatalog['failProtocol'] {
-  return async (reason) => {
-    recorded?.push(reason)
-    throw new CatalogClientError('Authenticated catalog traffic violated its protocol', {
-      cause: reason,
-    })
   }
 }
 
@@ -447,18 +437,17 @@ describe('deferred fallback resume', () => {
       [actualDir.idText, [makeMockPage(shareInstance, actualDir.id, makeNodeId(41, 3), 0, 1, [movedInActual])]],
     ])
     const deliveredPages: string[] = []
-    const catalog: DiscoveryCatalog = {
+    const catalog = mockDiscoveryCatalog({
       loadDirectory: async () => { throw new Error('loadDirectory should not be called for unselected dirs') },
       page: async () => { throw new Error('page should not be called for unselected dirs') },
-      scanDirectoryUnordered: async (dirId: Uint8Array, onPage: CatalogScanPageVisitor) => {
+      scanDirectoryUnordered: async (dirId, onPage) => {
         const idText = encodeBase64Url(dirId)
         for (const page of subPages.get(idText) ?? []) {
           deliveredPages.push(`${idText}#${page.pageIndex}`)
           if (onPage(page) === 'stop') return
         }
       },
-      failProtocol: makeMockFailProtocol(),
-    }
+    })
     const descriptor = Object.freeze({
       shareInstance,
       shareInstanceId: encodeBase64Url(shareInstance),
@@ -496,10 +485,10 @@ describe('deferred fallback resume', () => {
       makeMockPage(shareInstance, rootId, makeNodeId(41, 4), 3, 4, [makeFileEntry(40, 33, 'never-read.txt')]),
     ]
     const directDelivered: string[] = []
-    const directCatalog: DiscoveryCatalog = {
+    const directCatalog = mockDiscoveryCatalog({
       loadDirectory: async () => { throw new Error('unexpected loadDirectory') },
       page: async () => { throw new Error('unexpected page') },
-      scanDirectoryUnordered: async (dirId: Uint8Array, onPage: CatalogScanPageVisitor) => {
+      scanDirectoryUnordered: async (dirId, onPage) => {
         const idText = encodeBase64Url(dirId)
         const pages = idText === rootIdText ? directRootPages : (subPages.get(idText) ?? [])
         for (const page of pages) {
@@ -507,8 +496,7 @@ describe('deferred fallback resume', () => {
           if (onPage(page) === 'stop') return
         }
       },
-      failProtocol: makeMockFailProtocol(),
-    }
+    })
     const directStalePolicy = makeStaleHintPolicy([
       { kind: 'file', entry: movedOnRootPage2, ancestry: [rootIdText, staleDir.idText] },
     ])
@@ -518,8 +506,8 @@ describe('deferred fallback resume', () => {
   })
 })
 
-describe('unselected ownership guards and mid-scan errors', () => {
-  it('rejects duplicate explicit file IDs and colliding selected sibling names in unselected directories while ignoring collisions on unselected pages', async () => {
+describe('unselected visitor errors and mid-scan failures', () => {
+  it('propagates non-protocol visitor TypeErrors directly without invoking onDirectoryFailed', async () => {
     const shareInstance = makeNodeId(50, 1)
     const rootId = makeNodeId(50, 2)
     const rootIdText = encodeBase64Url(rootId)
@@ -530,97 +518,15 @@ describe('unselected ownership guards and mid-scan errors', () => {
       syntheticRootId: rootIdText,
     }) as unknown as ShareDescriptor
 
-    // 1. Duplicate fileId across page 0 and page 1 of an unselected directory -> failProtocol + CatalogClientError.
-    const dupFile = makeFileEntry(50, 10, 'dup-a.txt')
-    const dupFileClone: Extract<CatalogEntry, { kind: 'file' }> = Object.freeze({
-      ...dupFile,
-      name: 'dup-b.txt',
-    })
-    const secondTarget = makeFileEntry(50, 11, 'other.txt')
-    const dupPages = [
-      makeMockPage(shareInstance, rootId, makeNodeId(51, 1), 0, 2, [dupFile]),
-      makeMockPage(shareInstance, rootId, makeNodeId(51, 1), 1, 2, [dupFileClone, secondTarget]),
-    ]
-    const dupProtocolReasons: CatalogProtocolError[] = []
-    const dupCatalog: DiscoveryCatalog = {
-      loadDirectory: async () => { throw new Error('unexpected loadDirectory') },
-      page: async () => { throw new Error('unexpected page') },
-      scanDirectoryUnordered: async (_dirId, onPage) => {
-        for (const page of dupPages) {
-          if (onPage(page) === 'stop') return
-        }
-      },
-      failProtocol: makeMockFailProtocol(dupProtocolReasons),
-    }
-    const dupPolicy = frozenSelectionPolicy(false, [
-      { kind: 'file', id: dupFile.id.slice(), selected: true },
-      { kind: 'file', id: secondTarget.id.slice(), selected: true },
-    ])
-    const dupNotified: string[] = []
-    const dupFailedDirs: string[] = []
-    await expect(
-      collectDiscovery(descriptor, dupCatalog, dupPolicy, [], new AbortController().signal, {
-        onDirectoryFailed: id => dupFailedDirs.push(id),
-        onFileDiscovered: file => dupNotified.push(file.entry.idText),
-      }),
-    ).rejects.toSatisfy(
-      error => error instanceof CatalogClientError && error.cause instanceof CatalogProtocolError,
-    )
-    expect(dupProtocolReasons).toHaveLength(1)
-    expect(dupFailedDirs).toEqual([rootIdText])
-    // Corrupted scan throws before yielding or notifying onFileDiscovered.
-    expect(dupNotified).toEqual([])
-
-    // 2. Cross-page portable sibling name collision among two explicitly selected files -> failProtocol + CatalogClientError.
-    const upper = makeFileEntry(50, 20, 'Apple.txt')
-    const lower = makeFileEntry(50, 21, 'apple.txt')
-    const collisionPages = [
-      makeMockPage(shareInstance, rootId, makeNodeId(51, 2), 0, 2, [upper]),
-      makeMockPage(shareInstance, rootId, makeNodeId(51, 2), 1, 2, [lower]),
-    ]
-    const visitedCollisionPages: number[] = []
-    const collisionProtocolReasons: CatalogProtocolError[] = []
-    const collisionCatalog: DiscoveryCatalog = {
-      loadDirectory: async () => { throw new Error('unexpected loadDirectory') },
-      page: async () => { throw new Error('unexpected page') },
-      scanDirectoryUnordered: async (_dirId, onPage) => {
-        for (const page of collisionPages) {
-          visitedCollisionPages.push(page.pageIndex)
-          if (onPage(page) === 'stop') return
-        }
-      },
-      failProtocol: makeMockFailProtocol(collisionProtocolReasons),
-    }
-    const bothSelected = frozenSelectionPolicy(false, [
-      { kind: 'file', id: upper.id.slice(), selected: true },
-      { kind: 'file', id: lower.id.slice(), selected: true },
-    ])
-    await expect(collectDiscovery(descriptor, collisionCatalog, bothSelected)).rejects.toSatisfy(
-      error => error instanceof CatalogClientError && error.cause instanceof CatalogProtocolError,
-    )
-    expect(collisionProtocolReasons).toHaveLength(1)
-
-    // 3. When only Apple.txt (page 0) is selected, unselected apple.txt on page 1 is never read.
-    visitedCollisionPages.length = 0
-    const onlyUpper = frozenSelectionPolicy(false, [{ kind: 'file', id: upper.id.slice(), selected: true }])
-    const singleResult = await collectDiscovery(descriptor, collisionCatalog, onlyUpper)
-    expect(singleResult.map(item => item.relativePath.join('/'))).toEqual(['Apple.txt'])
-    expect(visitedCollisionPages).toEqual([0])
-    expect(collisionProtocolReasons).toHaveLength(1)
-
-    // 4. Non-protocol visitor TypeError (e.g. path exceeding portable path budget) propagates directly
-    //    without triggering failProtocol or being swallowed into per-directory failure handling.
-    const pathLimitProtocolReasons: CatalogProtocolError[] = []
     const pathLimitFailedDirs: string[] = []
     const oversizedEntry = makeFileEntry(50, 22, 'b'.repeat(4097))
-    const oversizedCatalog: DiscoveryCatalog = {
+    const oversizedCatalog = mockDiscoveryCatalog({
       loadDirectory: async () => { throw new Error('unexpected loadDirectory') },
       page: async () => { throw new Error('unexpected page') },
       scanDirectoryUnordered: async (_dirId, onPage) => {
         onPage(makeMockPage(shareInstance, rootId, makeNodeId(51, 4), 0, 1, [oversizedEntry]))
       },
-      failProtocol: makeMockFailProtocol(pathLimitProtocolReasons),
-    }
+    })
     const oversizedPolicy = frozenSelectionPolicy(false, [
       { kind: 'file', id: oversizedEntry.id.slice(), selected: true },
     ])
@@ -629,104 +535,7 @@ describe('unselected ownership guards and mid-scan errors', () => {
         onDirectoryFailed: id => pathLimitFailedDirs.push(id),
       }),
     ).rejects.toBeInstanceOf(TypeError)
-    expect(pathLimitProtocolReasons).toEqual([])
     expect(pathLimitFailedDirs).toEqual([])
-  })
-
-  it('rejects duplicate directory or explicit file identities spanning unselected and selected branches', async () => {
-    const shareInstance = makeNodeId(60, 1)
-    const rootId = makeNodeId(60, 2)
-    const rootIdText = encodeBase64Url(rootId)
-    const unselectedDir = makeDirEntry(60, 10, 'Unselected')
-    const selectedDir = makeDirEntry(60, 11, 'Selected')
-    const aliasedSubdir = makeDirEntry(60, 12, 'SharedSub')
-    const keepFile = makeFileEntry(60, 13, 'keep.txt')
-
-    const pagesByDir = new Map<string, readonly CatalogPage[]>([
-      [rootIdText, [makeMockPage(shareInstance, rootId, makeNodeId(61, 1), 0, 1, [unselectedDir, selectedDir])]],
-      [unselectedDir.idText, [makeMockPage(shareInstance, unselectedDir.id, makeNodeId(61, 2), 0, 1, [aliasedSubdir, keepFile])]],
-      [selectedDir.idText, [makeMockPage(shareInstance, selectedDir.id, makeNodeId(61, 3), 0, 1, [aliasedSubdir])]],
-      [aliasedSubdir.idText, [makeMockPage(shareInstance, aliasedSubdir.id, makeNodeId(61, 4), 0, 1, [])]],
-    ])
-    const committedFor = (id: Uint8Array<ArrayBuffer>): CommittedDirectory => {
-      const idText = encodeBase64Url(id)
-      const pages = pagesByDir.get(idText)!
-      return Object.freeze({
-        directoryId: id,
-        directoryIdText: idText,
-        generation: pages[0]!.generation,
-        generationText: pages[0]!.generationText,
-        pageCount: pages.length,
-        entryCount: pages.reduce((sum, page) => sum + page.entries.length, 0),
-        omittedCount: 0n,
-        terminalCommitment: new Uint8Array(32),
-      })
-    }
-    const dirAliasProtocolReasons: CatalogProtocolError[] = []
-    const catalog: DiscoveryCatalog = {
-      loadDirectory: async (dirId) => committedFor(dirId as Uint8Array<ArrayBuffer>),
-      page: async (committed, pageIndex) => pagesByDir.get(committed.directoryIdText)![pageIndex]!,
-      scanDirectoryUnordered: async (dirId, onPage) => {
-        for (const page of pagesByDir.get(encodeBase64Url(dirId)) ?? []) {
-          if (onPage(page) === 'stop') return
-        }
-      },
-      failProtocol: makeMockFailProtocol(dirAliasProtocolReasons),
-    }
-    const descriptor = Object.freeze({
-      shareInstance,
-      shareInstanceId: encodeBase64Url(shareInstance),
-      syntheticRoot: rootId,
-      syntheticRootId: rootIdText,
-    }) as unknown as ShareDescriptor
-
-    // 1. Unselected branch visits aliasedSubdir first; selected branch must failProtocol instead of silently skipping it.
-    const dirAliasPolicy = new SelectionPolicy(false)
-    dirAliasPolicy.set(selectedDir, [rootIdText], true)
-    dirAliasPolicy.set(keepFile, [rootIdText, unselectedDir.idText], true)
-    await expect(collectDiscovery(descriptor, catalog, dirAliasPolicy.snapshot())).rejects.toSatisfy(
-      error => error instanceof CatalogClientError && error.cause instanceof CatalogProtocolError,
-    )
-    expect(dirAliasProtocolReasons).toHaveLength(1)
-
-    // 2. Explicit file target duplicated inside a selected sibling directory also fails protocol regardless of visit order.
-    const dupFilePages = new Map<string, readonly CatalogPage[]>([
-      [rootIdText, [makeMockPage(shareInstance, rootId, makeNodeId(61, 5), 0, 1, [selectedDir, unselectedDir])]],
-      [selectedDir.idText, [makeMockPage(shareInstance, selectedDir.id, makeNodeId(61, 6), 0, 1, [keepFile])]],
-      [unselectedDir.idText, [makeMockPage(shareInstance, unselectedDir.id, makeNodeId(61, 7), 0, 1, [keepFile])]],
-    ])
-    const fileAliasProtocolReasons: CatalogProtocolError[] = []
-    const dupFileCatalog: DiscoveryCatalog = {
-      loadDirectory: async (dirId) => {
-        const id = dirId as Uint8Array<ArrayBuffer>
-        const idText = encodeBase64Url(id)
-        const pages = dupFilePages.get(idText)!
-        return Object.freeze({
-          directoryId: id,
-          directoryIdText: idText,
-          generation: pages[0]!.generation,
-          generationText: pages[0]!.generationText,
-          pageCount: pages.length,
-          entryCount: pages.reduce((sum, page) => sum + page.entries.length, 0),
-          omittedCount: 0n,
-          terminalCommitment: new Uint8Array(32),
-        })
-      },
-      page: async (committed, pageIndex) => dupFilePages.get(committed.directoryIdText)![pageIndex]!,
-      scanDirectoryUnordered: async (dirId, onPage) => {
-        for (const page of dupFilePages.get(encodeBase64Url(dirId)) ?? []) {
-          if (onPage(page) === 'stop') return
-        }
-      },
-      failProtocol: makeMockFailProtocol(fileAliasProtocolReasons),
-    }
-    const fileAliasPolicy = new SelectionPolicy(false)
-    fileAliasPolicy.set(selectedDir, [rootIdText], true)
-    fileAliasPolicy.set(keepFile, [rootIdText, unselectedDir.idText], true)
-    await expect(collectDiscovery(descriptor, dupFileCatalog, fileAliasPolicy.snapshot())).rejects.toSatisfy(
-      error => error instanceof CatalogClientError && error.cause instanceof CatalogProtocolError,
-    )
-    expect(fileAliasProtocolReasons).toHaveLength(1)
   })
 
   it('handles mid-scan directory failures cleanly for partial vs all-or-nothing outputs and fails fast on CatalogClientError', async () => {
@@ -747,14 +556,13 @@ describe('unselected ownership guards and mid-scan errors', () => {
       { kind: 'file', id: missingB.id.slice(), selected: true },
     ])
 
-    const makeFailingCatalog = (errorToThrow: Error): DiscoveryCatalog => ({
+    const makeFailingCatalog = (errorToThrow: Error): DiscoveryCatalog => mockDiscoveryCatalog({
       loadDirectory: async () => { throw new Error('unexpected loadDirectory') },
       page: async () => { throw new Error('unexpected page') },
       scanDirectoryUnordered: async (_dirId, onPage) => {
         if (onPage(page0) === 'stop') return
         throw errorToThrow
       },
-      failProtocol: makeMockFailProtocol(),
     })
 
     // 1. Resumable/partial output: yields page-0 match, records directory failure, suppresses false unmatched target.
@@ -842,6 +650,7 @@ describe('failProtocol closure and browse-cache invalidation with real CatalogCl
       expect(browse.peekCachedPage(rootId, 0)).toBeDefined()
       expect(browse.peekCachedPage(rootId, 1)).toBeDefined()
 
+      // 1. Cross-page duplicate when both occurrences are selected targets.
       const policy = frozenSelectionPolicy(false, [
         { kind: 'file', id: dupFileId.slice(), selected: true },
         { kind: 'file', id: otherFileId.slice(), selected: true },
@@ -863,6 +672,36 @@ describe('failProtocol closure and browse-cache invalidation with real CatalogCl
       expect(discovered).toEqual([])
       expect(browse.peekCachedPage(rootId, 0)).toBeUndefined()
       expect(browse.peekCachedPage(rootId, 1)).toBeUndefined()
+
+      // 2. Duplicate on page 1 is also caught via read-only claimed-node check even when only
+      //    page 0's occurrence and another page-1 file are selected (page 1's duplicate is unselected).
+      const unselectedDupId = makeNodeId(80, 3)
+      const secondDupSealed = await sealPages(fixture, rootId, signedCatalogIdentity(0x81), [
+        [{ kind: 'file', id: dupFileId, name: 'a-first.bin', expectedSize: 128n }],
+        [
+          { kind: 'file', id: dupFileId, name: 'b-unselected-dup.bin', expectedSize: 128n },
+          { kind: 'file', id: unselectedDupId, name: 'c-other.bin', expectedSize: 256n },
+        ],
+      ])
+      const dup2Failures: unknown[] = []
+      const client2 = new CatalogClient({
+        descriptor: fixture.descriptor,
+        operations: makeWireOperations(new Map([[rootIdText, secondDupSealed]]), [], dup2Failures),
+        store: new MemoryCatalogPageStore(),
+      })
+      try {
+        const policy2 = frozenSelectionPolicy(false, [
+          { kind: 'file', id: dupFileId.slice(), selected: true },
+          { kind: 'file', id: unselectedDupId.slice(), selected: true },
+        ])
+        await expect(collectDiscovery(fixture.descriptor, client2, policy2)).rejects.toSatisfy(
+          error => error instanceof CatalogClientError && error.cause instanceof CatalogProtocolError,
+        )
+        expect(dup2Failures).toHaveLength(1)
+        expect(dup2Failures[0]).toBeInstanceOf(CatalogProtocolError)
+      } finally {
+        client2.close()
+      }
     } finally {
       client.close()
       fixture.close()
@@ -879,14 +718,23 @@ describe('failProtocol closure and browse-cache invalidation with real CatalogCl
       [{ kind: 'file', id: upperId, name: 'Apple.txt', expectedSize: 64n }],
       [{ kind: 'file', id: lowerId, name: 'apple.txt', expectedSize: 64n }],
     ])
+    const fetchedWirePages: string[] = []
     const protocolFailures: unknown[] = []
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
-      operations: makeWireOperations(new Map([[rootIdText, sealed]]), [], protocolFailures),
+      operations: makeWireOperations(new Map([[rootIdText, sealed]]), fetchedWirePages, protocolFailures),
       store: new MemoryCatalogPageStore(),
     })
 
     try {
+      // 1. Selecting only Apple.txt on page 0 stops early without reading page 1.
+      const onlyUpper = frozenSelectionPolicy(false, [{ kind: 'file', id: upperId.slice(), selected: true }])
+      const single = await collectDiscovery(fixture.descriptor, client, onlyUpper)
+      expect(single.map(item => item.relativePath.join('/'))).toEqual(['Apple.txt'])
+      expect(fetchedWirePages).toEqual([`${rootIdText}#0`])
+      expect(protocolFailures).toEqual([])
+
+      // 2. Selecting both colliding siblings across pages triggers failProtocol and clears browse cache.
       const browse = client.createBrowseSession()
       await browse.browsePage(rootId, 0)
       await browse.browsePage(rootId, 1)
@@ -906,6 +754,181 @@ describe('failProtocol closure and browse-cache invalidation with real CatalogCl
       expect(browse.peekCachedPage(rootId, 1)).toBeUndefined()
     } finally {
       client.close()
+      fixture.close()
+    }
+  })
+})
+
+describe('cross-boundary store ownership and bounded unselected scans with real CatalogClient', () => {
+  it('catches cross-boundary inherited-file aliases against committed store in both visit orders without indexing unselected files', async () => {
+    const fixture = createSignedCatalogFixture()
+    const rootId = fixture.descriptor.syntheticRoot
+    const rootIdText = fixture.descriptor.syntheticRootId
+    const selectedId = makeNodeId(85, 1)
+    const selectedIdText = encodeBase64Url(selectedId)
+    const unselectedId = makeNodeId(85, 2)
+    const unselectedIdText = encodeBase64Url(unselectedId)
+    const inheritedFileId = makeNodeId(85, 3)
+    const keepFileId = makeNodeId(85, 4)
+
+    // Case 1: SelectedDir commits FIRST (with inherited file inheritedFileId), then UnselectedDir
+    // scans a page containing an unselected entry with the same ID -> store.nodeOwner catches it in O(1).
+    const selectedFirstPages = new Map<string, readonly SealedCatalogPage[]>([
+      [
+        rootIdText,
+        await sealPages(fixture, rootId, signedCatalogIdentity(0x91), [
+          [
+            { kind: 'directory', id: selectedId, name: 'Selected' },
+            { kind: 'directory', id: unselectedId, name: 'Unselected' },
+          ],
+        ]),
+      ],
+      [
+        selectedIdText,
+        await sealPages(fixture, selectedId, signedCatalogIdentity(0x92), [
+          [{ kind: 'file', id: inheritedFileId, name: 'inherited.txt', expectedSize: 64n }],
+        ]),
+      ],
+      [
+        unselectedIdText,
+        await sealPages(fixture, unselectedId, signedCatalogIdentity(0x93), [
+          [
+            { kind: 'file', id: inheritedFileId, name: 'alias-unselected.txt', expectedSize: 64n },
+            { kind: 'file', id: keepFileId, name: 'keep.txt', expectedSize: 32n },
+          ],
+        ]),
+      ],
+    ])
+    const case1Failures: unknown[] = []
+    const client1 = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: makeWireOperations(selectedFirstPages, [], case1Failures),
+      store: new MemoryCatalogPageStore(),
+    })
+    try {
+      // Pre-commit SelectedDir so its inherited file is owned in MemoryCatalogPageStore.
+      await client1.loadDirectory(selectedId)
+      const browse = client1.createBrowseSession()
+      await browse.browsePage(unselectedId, 0)
+      browse.cancel()
+      expect(browse.peekCachedPage(unselectedId, 0)).toBeDefined()
+
+      // Download keep.txt from UnselectedDir (SelectedDir is not even in this policy);
+      // store.nodeOwner catches alias-unselected.txt immediately in O(1).
+      const policy1 = frozenSelectionPolicy(false, [
+        { kind: 'file', id: keepFileId.slice(), selected: true },
+      ])
+      const failedDirs1: string[] = []
+      await expect(
+        collectDiscovery(fixture.descriptor, client1, policy1, [], new AbortController().signal, {
+          onDirectoryFailed: id => failedDirs1.push(id),
+        }),
+      ).rejects.toSatisfy(
+        error => error instanceof CatalogClientError && error.cause instanceof CatalogProtocolError,
+      )
+      expect(case1Failures).toHaveLength(1)
+      expect(case1Failures[0]).toBeInstanceOf(CatalogProtocolError)
+      expect(failedDirs1).toEqual([unselectedIdText])
+      expect(browse.peekCachedPage(unselectedId, 0)).toBeUndefined()
+    } finally {
+      client1.close()
+    }
+
+    // Case 2: UnselectedDir runs guided FIRST (claiming directory alias with inheritedFileId),
+    // then SelectedDir commits via loadDirectory containing inherited file inheritedFileId ->
+    // session.loadDirectory catches the cross-boundary alias before yielding any file from SelectedDir.
+    const unselectedFirstPages = new Map<string, readonly SealedCatalogPage[]>([
+      [
+        rootIdText,
+        await sealPages(fixture, rootId, signedCatalogIdentity(0x94), [
+          [
+            { kind: 'directory', id: selectedId, name: 'Selected' },
+            { kind: 'directory', id: unselectedId, name: 'Unselected' },
+          ],
+        ]),
+      ],
+      [
+        unselectedIdText,
+        await sealPages(fixture, unselectedId, signedCatalogIdentity(0x95), [
+          [
+            { kind: 'directory', id: inheritedFileId, name: 'AliasedAsDir' },
+            { kind: 'file', id: keepFileId, name: 'keep.txt', expectedSize: 32n },
+          ],
+        ]),
+      ],
+      [
+        selectedIdText,
+        await sealPages(fixture, selectedId, signedCatalogIdentity(0x96), [
+          [
+            { kind: 'file', id: makeNodeId(85, 9), name: 'a-earlier.txt', expectedSize: 16n },
+            { kind: 'file', id: makeNodeId(85, 10), name: 'b-extra.txt', expectedSize: 16n },
+            { kind: 'file', id: makeNodeId(85, 11), name: 'c-extra.txt', expectedSize: 16n },
+            { kind: 'file', id: inheritedFileId, name: 'z-inherited.txt', expectedSize: 64n },
+          ],
+        ]),
+      ],
+    ])
+    const case2Failures: unknown[] = []
+    const client2 = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: makeWireOperations(unselectedFirstPages, [], case2Failures),
+      store: new MemoryCatalogPageStore(),
+    })
+    try {
+      const browse = client2.createBrowseSession()
+      const rootPage = await browse.browsePage(rootId, 0)
+      const unselectedPage = await browse.browsePage(unselectedId, 0)
+      browse.cancel()
+      const selectedEntry = rootPage.entries.find(entry => entry.idText === selectedIdText)!
+      const keepEntry = unselectedPage.entries.find(entry => entry.idText === encodeBase64Url(keepFileId))!
+
+      const policy2 = new SelectionPolicy(false)
+      policy2.set(selectedEntry, [rootIdText], true)
+      policy2.set(keepEntry, [rootIdText, unselectedIdText], true)
+      const discovered2: string[] = []
+      const failedDirs2: string[] = []
+      await expect(
+        collectDiscovery(fixture.descriptor, client2, policy2.snapshot(), [], new AbortController().signal, {
+          onDirectoryFailed: id => failedDirs2.push(id),
+          onFileDiscovered: file => discovered2.push(file.sourcePath.join('/')),
+        }),
+      ).rejects.toSatisfy(
+        error => error instanceof CatalogClientError && error.cause instanceof CatalogProtocolError,
+      )
+      expect(case2Failures).toHaveLength(1)
+      expect(case2Failures[0]).toBeInstanceOf(CatalogProtocolError)
+      expect(failedDirs2).toEqual([selectedIdText])
+      // SelectedDir failed before yielding a-earlier.txt; only keep.txt from UnselectedDir was emitted earlier.
+      expect(discovered2).toEqual(['Unselected/keep.txt'])
+      expect(browse.peekCachedPage(unselectedId, 0)).toBeUndefined()
+    } finally {
+      client2.close()
+    }
+
+    // Case 3: Bounded memory regression — scanning past unselected files exceeding tight store budget
+    // to locate a single file on the final page succeeds without committing or indexing unselected files.
+    const widePages = Array.from({ length: 12 }, (_, pageIndex): SignedCatalogEntryInput[] => [{
+      kind: 'file',
+      id: makeNodeId(86, pageIndex),
+      name: `file-${String(pageIndex).padStart(2, '0')}.bin`,
+      expectedSize: 1_024n,
+    }])
+    const wideSealed = await sealPages(fixture, rootId, signedCatalogIdentity(0x97), widePages)
+    const tightStore = new MemoryCatalogPageStore({ maxEntries: 4, maxMetadataBytes: 1024 * 1024 })
+    const wideClient = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: makeWireOperations(new Map([[rootIdText, wideSealed]]), []),
+      store: tightStore,
+    })
+    try {
+      const lastTargetPolicy = frozenSelectionPolicy(false, [
+        { kind: 'file', id: makeNodeId(86, 11), selected: true },
+      ])
+      const discovered = await collectDiscovery(fixture.descriptor, wideClient, lastTargetPolicy)
+      expect(discovered.map(item => item.relativePath.join('/'))).toEqual(['file-11.bin'])
+      expect(tightStore.loadDirectory(rootIdText)).toBeUndefined()
+    } finally {
+      wideClient.close()
       fixture.close()
     }
   })
@@ -986,9 +1009,8 @@ describe('failProtocol closure and browse-cache invalidation with real CatalogCl
       expect(browse.peekCachedPage(rootId, 0)).toBeUndefined()
       expect(browse.peekCachedPage(unselectedId, 0)).toBeUndefined()
 
-      // 2. When a previously committed directory (selectedId from step 1) is later scanned as an
-      //    unselected directory via scanCommitted and triggers a cross-directory alias, it still
-      //    invokes failProtocol and clears uncommitted browse caches.
+      // 2. Now that selectedId is already committed in store (owning SharedSub), scanning unselectedId
+      //    catches the cross-boundary alias immediately via store.nodeOwner without waiting to scan selectedId.
       await browse.browsePage(unselectedId, 0)
       browse.cancel()
       expect(browse.peekCachedPage(unselectedId, 0)).toBeDefined()
@@ -1005,13 +1027,52 @@ describe('failProtocol closure and browse-cache invalidation with real CatalogCl
         error => error instanceof CatalogClientError && error.cause instanceof CatalogProtocolError,
       )
       expect(protocolFailures).toHaveLength(2)
-      expect(committedFailedDirs).toEqual([selectedIdText])
+      expect(committedFailedDirs).toEqual([unselectedIdText])
       expect(browse.peekCachedPage(unselectedId, 0)).toBeUndefined()
 
-      // 3. failProtocol rejects with a closed-client error without invoking operations after close.
+      // 3. When a directory commits concurrently after an unselected sibling already claimed the
+      //    aliased node in the same discovery session, scanning the committed directory via
+      //    scanCommitted still triggers failProtocol and clears uncommitted browse caches.
+      const raceFailures: unknown[] = []
+      const raceClient = new CatalogClient({
+        descriptor: fixture.descriptor,
+        operations: makeWireOperations(sealedByDir, [], raceFailures),
+        store: new MemoryCatalogPageStore(),
+      })
+      try {
+        const raceBrowse = raceClient.createBrowseSession()
+        await raceBrowse.browsePage(unselectedId, 0)
+        raceBrowse.cancel()
+        const session = raceClient.createDiscoverySession()
+        await session.scanDirectoryUnordered(unselectedId, (page, ownership) => {
+          for (const entry of page.entries) {
+            ownership.claimEntry(entry, { checkSiblingName: entry.kind === 'file' })
+          }
+          return 'stop'
+        })
+        await raceClient.loadDirectory(selectedId)
+        expect(raceBrowse.peekCachedPage(unselectedId, 0)).toBeDefined()
+        await expect(
+          session.scanDirectoryUnordered(selectedId, () => 'continue'),
+        ).rejects.toSatisfy(
+          error => error instanceof CatalogClientError && error.cause instanceof CatalogProtocolError,
+        )
+        expect(raceFailures).toHaveLength(1)
+        expect(raceFailures[0]).toBeInstanceOf(CatalogProtocolError)
+        expect(raceBrowse.peekCachedPage(unselectedId, 0)).toBeUndefined()
+      } finally {
+        raceClient.close()
+      }
+
+      // 4. Public failProtocol escape hatch is gone, and discovery sessions reject cleanly after close.
+      expect('failProtocol' in client).toBe(false)
+      const closedSession = client.createDiscoverySession()
       client.close()
       await expect(
-        client.failProtocol(new CatalogProtocolError('Closed client check')),
+        closedSession.scanDirectoryUnordered(unselectedId, () => 'continue'),
+      ).rejects.toBeInstanceOf(CatalogClientError)
+      await expect(
+        closedSession.loadDirectory(selectedId),
       ).rejects.toBeInstanceOf(CatalogClientError)
       expect(protocolFailures).toHaveLength(2)
     } finally {
