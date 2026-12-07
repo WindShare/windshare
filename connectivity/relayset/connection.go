@@ -9,6 +9,9 @@ import (
 )
 
 // ReceiverConnection is the authority needed to attach and retire one relay lane.
+// Done tracks underlying transport teardown, while Err reports both link-level
+// failures and fixed-session retirement causes (such as relayv2.ErrSessionRetired)
+// as soon as the fixed channel retires, even before Done closes.
 type ReceiverConnection interface {
 	Descriptor() []byte
 	Channel() protocolsession.FrameChannel

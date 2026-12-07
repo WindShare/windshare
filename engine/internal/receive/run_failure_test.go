@@ -1,16 +1,23 @@
 package receive
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"io"
+	"net/http"
+	"sync"
 	"testing"
+
+	"github.com/coder/websocket"
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
@@ -214,4 +221,118 @@ func TestRunWithSleepInhibitionRecordsDiagnosticTransitions(t *testing.T) {
 			t.Fatalf("outcome = %v, want %v", got.Outcome, expected.Outcome)
 		}
 	})
+}
+
+type scriptedReceiveRelaySocket struct {
+	reads  chan []byte
+	writes chan []byte
+	done   chan struct{}
+	once   sync.Once
+}
+
+func newScriptedReceiveRelaySocket() *scriptedReceiveRelaySocket {
+	return &scriptedReceiveRelaySocket{
+		reads:  make(chan []byte, 16),
+		writes: make(chan []byte, 16),
+		done:   make(chan struct{}),
+	}
+}
+
+func (s *scriptedReceiveRelaySocket) Read(ctx context.Context) (websocket.MessageType, []byte, error) {
+	select {
+	case <-ctx.Done():
+		return 0, nil, ctx.Err()
+	case <-s.done:
+		return 0, nil, websocket.CloseError{Code: websocket.StatusNormalClosure}
+	case frame := <-s.reads:
+		return websocket.MessageBinary, bytes.Clone(frame), nil
+	}
+}
+
+func (s *scriptedReceiveRelaySocket) Write(ctx context.Context, _ websocket.MessageType, data []byte) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		return io.ErrClosedPipe
+	case s.writes <- bytes.Clone(data):
+		return nil
+	}
+}
+
+func (s *scriptedReceiveRelaySocket) Close(websocket.StatusCode, string) error {
+	s.once.Do(func() { close(s.done) })
+	return nil
+}
+
+func (*scriptedReceiveRelaySocket) SetReadLimit(int64) {}
+
+func TestReceiverTerminationErrorsPreserveSessionRetirementAcrossTeardown(t *testing.T) {
+	socket := newScriptedReceiveRelaySocket()
+	var shareID v2.ShareID
+	shareID[0] = 4
+	var sessionID v2.RelaySessionID
+	sessionID[0] = 6
+
+	delivery, err := (v2.DescriptorDelivery{RelaySessionID: sessionID, Object: []byte("descriptor")}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket.reads <- delivery
+
+	conn, err := relayset.DialReceiver(context.Background(), relayv2.ReceiverConfig{
+		RelayBaseURL: "https://relay.example",
+		ShareID:      shareID,
+		Dial: relayv2.DialOptions{
+			SocketDialer: func(context.Context, string, http.Header) (relayv2.BinarySocket, error) {
+				return socket, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	notice, err := (v2.SettlementNotice{RelaySessionID: sessionID}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket.reads <- notice
+	for range conn.Channel().Recv() {
+	}
+
+	assertRetiredSettlement := func(stage string) {
+		t.Helper()
+		runtimeErr, connectionErr := receiverTerminationErrors(nil, conn)
+		if !errors.Is(connectionErr, relayv2.ErrSessionRetired) {
+			t.Fatalf("%s: connectionErr = %v, want %v", stage, connectionErr, relayv2.ErrSessionRetired)
+		}
+		if reason := getSettlementStopReason(nil, nil, runtimeErr, connectionErr); reason != ReceiverLocalStopRuntimeSessionFailure {
+			t.Fatalf("%s: stop reason = %v, want %v", stage, reason, ReceiverLocalStopRuntimeSessionFailure)
+		}
+		settled, settleErr := Settle(SettlementInput{
+			Result:          transfer.JobResult{Outcome: transfer.DirectTreeOutcomePaused},
+			ConnectionError: connectionErr,
+		})
+		if settleErr != nil {
+			t.Fatalf("%s: Settle error = %v", stage, settleErr)
+		}
+		if settled.FailureClass != task.FailureNetwork || !errors.Is(settled.Err, relayv2.ErrSessionRetired) {
+			t.Fatalf("%s: settled = %+v, want network failure wrapping ErrSessionRetired", stage, settled)
+		}
+	}
+
+	// Before socket teardown completes (SettlementNotice beat WS close).
+	select {
+	case <-conn.Done():
+		t.Fatal("expected underlying socket to remain open before relay close")
+	default:
+	}
+	assertRetiredSettlement("before socket close")
+
+	// After normal relay WebSocket closure following settlement.
+	_ = socket.Close(websocket.StatusNormalClosure, "")
+	<-conn.Done()
+	assertRetiredSettlement("after normal socket close")
 }
