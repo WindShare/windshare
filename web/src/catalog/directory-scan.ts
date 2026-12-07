@@ -101,7 +101,7 @@ export async function runDirectoryScan(
     firstPage: undefined,
     nextPageIndex: 0,
   }
-  await fetcher.runProtocolGuarded(directoryIdText, async () => {
+  await fetcher.runProtocolGuarded(async () => {
     if (deliverLocalScanPrefix(fetcher, scan)) return
     await scanRemoteRemainder(fetcher, scan)
   })

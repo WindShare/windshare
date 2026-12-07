@@ -173,6 +173,17 @@ export class CatalogClient {
   }
 
   /**
+   * Terminates the share protocol after a caller detects an authenticated
+   * catalog invariant violation spanning pages or directories outside
+   * `loadDirectory`, clearing all uncommitted browse state and rejecting with
+   * `CatalogClientError`.
+   */
+  async failProtocol(reason: CatalogProtocolError): Promise<never> {
+    this.#fetcher.state.requireOpen()
+    return this.#fetcher.failProtocol(reason)
+  }
+
+  /**
    * Locates a single entry by canonical UTF-8 name under the suite-02
    * single-generation invariant, using 0-RTT committed/cached lookups when
    * determinable and pipelined streaming with matched-page retention otherwise.
@@ -300,7 +311,7 @@ export class CatalogClient {
     const committed = this.#fetcher.state.committedDirectory(directoryIdText)
     if (committed !== undefined) return committed
     try {
-      return await this.#fetcher.runProtocolGuarded(directoryIdText, () =>
+      return await this.#fetcher.runProtocolGuarded(() =>
         this.#stageAndCommitDirectory(
           directoryId,
           directoryIdText,

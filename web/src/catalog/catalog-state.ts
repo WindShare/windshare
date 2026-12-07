@@ -55,6 +55,7 @@ export class CatalogState {
   readonly #store: CatalogPageStore
   readonly #browseCache: CatalogBrowseCache
   readonly #now: () => number
+  #browseInvalidationEpoch = 0
   readonly #directoryEpochs = new Map<string, number>()
   readonly #observedGenerations = new Map<string, string>()
   #closed = false
@@ -71,7 +72,7 @@ export class CatalogState {
   }
 
   directoryEpoch(directoryIdText: string): number {
-    return this.#directoryEpochs.get(directoryIdText) ?? 0
+    return this.#browseInvalidationEpoch + (this.#directoryEpochs.get(directoryIdText) ?? 0)
   }
 
   isDirectoryFresh(directoryIdText: string, expectedEpoch: number): boolean {
@@ -310,6 +311,16 @@ export class CatalogState {
     this.#browseCache.delete(directoryIdText)
   }
 
+  /**
+   * Drops all uncommitted browse pages and parked cursors across the share and
+   * advances every directory's freshness epoch so in-flight browse/scan writes
+   * cannot repopulate cached pages after a share-wide protocol violation.
+   */
+  invalidateAllBrowse(): void {
+    this.#browseInvalidationEpoch += 1
+    this.#browseCache.clear()
+  }
+
   stageAuthenticatedPage(
     staging: CatalogDirectoryStaging,
     page: CatalogPage,
@@ -331,6 +342,7 @@ export class CatalogState {
 
   closeStorage(pending: readonly Promise<unknown>[]): void {
     this.#browseCache.clear()
+    this.#browseInvalidationEpoch = 0
     this.#directoryEpochs.clear()
     this.#observedGenerations.clear()
     if (pending.length === 0) {

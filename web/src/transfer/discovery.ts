@@ -26,7 +26,7 @@ export {
 
 export type DiscoveryCatalog = Pick<
   CatalogClient,
-  'loadDirectory' | 'page' | 'scanDirectoryUnordered'
+  'loadDirectory' | 'page' | 'scanDirectoryUnordered' | 'failProtocol'
 >
 
 export interface DiscoveredDirectory {
@@ -160,7 +160,15 @@ async function* discoverSelectedDirectory(
     const page = await catalog.page(committed, pageIndex, state.signal)
     for (const entry of page.entries) {
       state.signal.throwIfAborted()
-      const emitted = classifyDiscoveryEntry(state, current, entry)
+      let emitted: DiscoveredItem | undefined
+      try {
+        emitted = classifyDiscoveryEntry(state, current, entry)
+      } catch (error) {
+        if (error instanceof CatalogProtocolError) {
+          return await failDiscoveryProtocol(catalog, state, current.idText, error)
+        }
+        throw error
+      }
       if (emitted !== undefined) yield* emitDiscoveredItem(state, emitted)
     }
   }
@@ -209,7 +217,12 @@ async function* discoverUnselectedDirectory(
     return outcome
   }
 
-  if (visitorError !== undefined) throw visitorError
+  if (visitorError !== undefined) {
+    if (visitorError instanceof CatalogProtocolError) {
+      return await failDiscoveryProtocol(catalog, state, current.idText, visitorError)
+    }
+    throw visitorError
+  }
   state.consecutiveCapacityFailures = 0
   yield* emitDiscoveredBatch(state, emitted)
   return 'continue'
@@ -244,6 +257,25 @@ function deferUnselectedDirectory(
     selected: false,
     resume: { scannedPages, pageCount },
   })
+}
+
+async function failDiscoveryProtocol(
+  catalog: DiscoveryCatalog,
+  state: DiscoveryState,
+  directoryIdText: string,
+  error: CatalogProtocolError,
+): Promise<never> {
+  let protocolFailure: unknown
+  try {
+    await catalog.failProtocol(error)
+    protocolFailure = new CatalogClientError('Authenticated catalog traffic violated its protocol', {
+      cause: error,
+    })
+  } catch (failure) {
+    protocolFailure = failure
+  }
+  handleDirectoryFailure(state, directoryIdText, protocolFailure)
+  throw protocolFailure
 }
 
 function handleDirectoryFailure(

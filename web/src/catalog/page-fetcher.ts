@@ -118,17 +118,16 @@ export class CatalogPageFetcher {
 
   /**
    * Executes an operation and funnels any `CatalogProtocolViolation` through
-   * directory invalidation and `failProtocol` in one shared place.
+   * share-wide browse invalidation and `failProtocol` in one shared place.
    */
   async runProtocolGuarded<T>(
-    directoryIdText: string,
     operation: () => Promise<T>,
   ): Promise<T> {
     try {
       return await operation()
     } catch (error) {
       if (error instanceof CatalogProtocolViolation) {
-        return await this.#failProtocolViolation(directoryIdText, error.reason)
+        return await this.failProtocol(error.reason)
       }
       throw error
     }
@@ -469,14 +468,18 @@ export class CatalogPageFetcher {
       // Release the wire slot before any async protocol-failure teardown.
       releaseWireSlot()
       if (error instanceof CatalogProtocolViolation) {
-        return await this.#failProtocolViolation(directoryIdText, error.reason)
+        return await this.failProtocol(error.reason)
       }
       throw error
     }
   }
 
-  async #failProtocolViolation(directoryIdText: string, reason: unknown): Promise<never> {
-    this.state.invalidateDirectory(directoryIdText)
+  /**
+   * Invalidates all uncommitted browse state for the share, notifies the
+   * session to fail terminally, and rejects with `CatalogClientError`.
+   */
+  async failProtocol(reason: unknown): Promise<never> {
+    this.state.invalidateAllBrowse()
     await this.#operations.failProtocol?.(reason)
     throw new CatalogClientError('Authenticated catalog traffic violated its protocol', {
       cause: reason,

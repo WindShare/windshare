@@ -115,7 +115,7 @@ export class CatalogBrowseCoordinator {
     targetPageIndex: number,
     options: AdvanceStepOptions,
   ): Promise<CatalogPage | undefined> {
-    return this.#fetcher.runProtocolGuarded(directoryIdText, async () => {
+    return this.#fetcher.runProtocolGuarded(async () => {
       let localCursor: DirectoryPageChainValidator | undefined
       let validatorEpoch = this.#fetcher.state.directoryEpoch(directoryIdText)
       let checkState = false
