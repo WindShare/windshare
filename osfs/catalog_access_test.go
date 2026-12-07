@@ -319,8 +319,8 @@ func TestClassifyDirectoryOpenRootAndHandleErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("permanent policy and handle errors do not masquerade as stale or transient IO", func(t *testing.T) {
-		for _, cause := range []error{errSourceCloudPlaceholder, content.ErrUnsupportedStability, fs.ErrClosed, fs.ErrInvalid} {
+	t.Run("permanent stability and handle errors do not masquerade as stale or transient IO", func(t *testing.T) {
+		for _, cause := range []error{content.ErrUnsupportedStability, fs.ErrClosed, fs.ErrInvalid} {
 			err := classifyDirectoryScanError(cause)
 			if errors.Is(err, catalog.ErrDirectoryStale) {
 				t.Fatalf("permanent error %v misclassified as stale: %v", cause, err)
@@ -332,6 +332,28 @@ func TestClassifyDirectoryOpenRootAndHandleErrors(t *testing.T) {
 			if failure.Kind != catalog.FailureKindPermanentIO || failure.Transient {
 				t.Fatalf("permanent failure for %v = %+v, want permanent FailureKindPermanentIO", cause, failure)
 			}
+		}
+	})
+
+	t.Run("mid-share cloud placeholder dehydration classifies as stale", func(t *testing.T) {
+		err := classifyDirectoryScanError(errSourceCloudPlaceholder)
+		if !errors.Is(err, catalog.ErrDirectoryStale) || errors.Is(err, errSourceCloudPlaceholder) {
+			t.Fatalf("cloud placeholder scan err = %v, want ErrDirectoryStale without errSourceCloudPlaceholder", err)
+		}
+		failure := runDirectoryScanErrorThroughStore(t, err)
+		if failure.Kind != catalog.FailureKindStale || failure.Transient {
+			t.Fatalf("cloud placeholder failure = %+v, want permanent FailureKindStale", failure)
+		}
+		var sourceErr *catalog.SourceError
+		wrapped := classifySourceError("scan directory", catalog.SourceReference{}, err)
+		if !errors.As(wrapped, &sourceErr) || sourceErr.Failure != catalog.SourceFailureStale {
+			t.Fatalf("wrapped source error = %v, want SourceFailureStale", wrapped)
+		}
+		if canceled := classifyDirectoryScanError(errors.Join(errSourceCloudPlaceholder, context.Canceled)); !errors.Is(canceled, context.Canceled) {
+			t.Fatalf("joined cancellation = %v, want context.Canceled", canceled)
+		}
+		if denied := classifyDirectoryScanError(errors.Join(errSourceCloudPlaceholder, fs.ErrPermission)); !errors.Is(denied, fs.ErrPermission) || errors.Is(denied, catalog.ErrDirectoryStale) {
+			t.Fatalf("joined permission = %v, want fs.ErrPermission without ErrDirectoryStale", denied)
 		}
 	})
 
@@ -516,4 +538,146 @@ func TestMidShareDeniedChildDirectoryIsNotMislabeledAsStale(t *testing.T) {
 	if !errors.Is(err, fs.ErrPermission) || errors.Is(err, catalog.ErrDirectoryStale) {
 		t.Fatalf("mid-share permission denial = %v, want fs.ErrPermission without ErrDirectoryStale", err)
 	}
+}
+
+func TestMidShareDehydratedDirectoryClassifiesAsStale(t *testing.T) {
+	t.Run("open probe classifies dehydrated leaf or ancestor segment as stale", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "a", "b"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		authority, err := os.OpenRoot(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = authority.Close() })
+		unknown := errors.New("unclassified open failure")
+
+		for _, tc := range []struct {
+			name          string
+			dehydratedSeg string
+		}{
+			{name: "leaf segment", dehydratedSeg: "b"},
+			{name: "intermediate ancestor", dehydratedSeg: "a"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				classified := classifyDirectoryOpenErrorWith(authority, filepath.Join("a", "b"), unknown, func(_ *os.Root, segment string) (sourceEntryKind, error) {
+					if segment == tc.dehydratedSeg {
+						return sourceEntryCloudPlaceholder, nil
+					}
+					return sourceEntryDirectory, nil
+				})
+				if !errors.Is(classified, catalog.ErrDirectoryStale) || errors.Is(classified, errSourceCloudPlaceholder) || !errors.Is(classified, unknown) {
+					t.Fatalf("classified = %v, want ErrDirectoryStale wrapping original error without errSourceCloudPlaceholder", classified)
+				}
+				failure := runDirectoryScanErrorThroughStore(t, classified)
+				if failure.Kind != catalog.FailureKindStale || failure.Transient {
+					t.Fatalf("failure = %+v, want permanent FailureKindStale", failure)
+				}
+				var sourceErr *catalog.SourceError
+				wrapped := classifySourceError("scan directory", catalog.SourceReference{}, classified)
+				if !errors.As(wrapped, &sourceErr) || sourceErr.Failure != catalog.SourceFailureStale {
+					t.Fatalf("wrapped source error = %v, want SourceFailureStale", wrapped)
+				}
+			})
+		}
+	})
+
+	t.Run("published directory dehydrating before or during scan classifies as stale", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			failOnCall int
+		}{
+			{name: "before enumeration", failOnCall: 1},
+			{name: "after enumeration", failOnCall: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				subPath := filepath.Join(root, "sub")
+				if err := os.Mkdir(subPath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				source, err := NewSelectedFileSource(t.Context(), SelectedCatalogSourceConfig{
+					Paths: []string{root}, SyntheticRoot: catalog.DirectoryID{1},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = source.Close() })
+				childRecord := discoverChildDirectoryRecord(t, source.selected, source.SelectedRoots()[0], "sub")
+
+				calls := 0
+				source.selected.catalogBaselineFn = func(handle *os.File) (catalog.SourceIdentity, catalog.VersionCandidate, error) {
+					calls++
+					if calls == tc.failOnCall {
+						return catalog.SourceIdentity{}, catalog.VersionCandidate{}, errSourceCloudPlaceholder
+					}
+					return platformCatalogBaseline(handle)
+				}
+
+				_, err = source.ScanDirectory(t.Context(), catalog.ScanRequest{
+					Directory: childRecord, Work: &countingScanWork{}, Children: &collectingScanChildren{},
+				})
+				if calls != tc.failOnCall {
+					t.Fatalf("baseline calls = %d, want %d", calls, tc.failOnCall)
+				}
+				var sourceErr *catalog.SourceError
+				if !errors.As(err, &sourceErr) || sourceErr.Failure != catalog.SourceFailureStale {
+					t.Fatalf("ScanDirectory err = %v, want SourceFailureStale", err)
+				}
+				if !errors.Is(err, catalog.ErrDirectoryStale) || errors.Is(err, errSourceCloudPlaceholder) {
+					t.Fatalf("ScanDirectory err = %v, want ErrDirectoryStale without errSourceCloudPlaceholder", err)
+				}
+				failure := runDirectoryScanErrorThroughStore(t, err)
+				if failure.Kind != catalog.FailureKindStale || failure.Transient {
+					t.Fatalf("store failure = %+v, want permanent FailureKindStale", failure)
+				}
+			})
+		}
+	})
+
+	t.Run("undiscovered child dehydrating at baseline still omits as cloud placeholder", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Mkdir(filepath.Join(root, "cloud-sub"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("local"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var observed []catalog.SourceOmissions
+		source, err := NewSelectedCatalogSource(SelectedCatalogSourceConfig{
+			Paths: []string{root}, SyntheticRoot: catalog.DirectoryID{1},
+			Omissions: catalog.SourceOmissionObserverFunc(func(report catalog.SourceOmissions) {
+				observed = append(observed, report)
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = source.Close() })
+
+		source.catalogBaselineFn = func(handle *os.File) (catalog.SourceIdentity, catalog.VersionCandidate, error) {
+			if filepath.Base(handle.Name()) == "cloud-sub" {
+				return catalog.SourceIdentity{}, catalog.VersionCandidate{}, errSourceCloudPlaceholder
+			}
+			return platformCatalogBaseline(handle)
+		}
+
+		children := &collectingScanChildren{}
+		result, err := source.ScanDirectory(t.Context(), catalog.ScanRequest{
+			Directory: source.SelectedRoots()[0], Work: &countingScanWork{}, Children: children,
+		})
+		if err != nil {
+			t.Fatalf("ScanDirectory failed on child dehydration: %v", err)
+		}
+		if result.OmittedCount != 1 || len(children.items) != 1 || children.items[0].Name != "keep.txt" {
+			t.Fatalf("result=(omitted=%d children=%+v), want 1 omitted and keep.txt kept", result.OmittedCount, children.items)
+		}
+		result.PublishOmissions(0, nil)
+		if len(observed) != 1 || len(observed[0].Samples) != 1 ||
+			observed[0].Samples[0].Name != "cloud-sub" ||
+			observed[0].Samples[0].Reason != catalog.SourceOmissionCloudPlaceholder {
+			t.Fatalf("omissions = %+v, want cloud-sub omitted as SourceOmissionCloudPlaceholder", observed)
+		}
+	})
 }
