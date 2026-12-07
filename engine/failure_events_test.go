@@ -105,6 +105,8 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 		{"receiver auth", relayset.ErrReceiverAuthentication, FailureSessionFailed},
 		{"per-endpoint descriptor auth stays session failed", errors.Join(relayset.ErrReceiverAuthentication, liveshare.ErrDescriptorAuthentication), FailureSessionFailed},
 		{"relay protocol", relayv2.ErrProtocol, FailureRelayUnavailable},
+		{"relay closed", relayv2.ErrClosed, FailureRelayUnavailable},
+		{"relay session retired", relayv2.ErrSessionRetired, FailureRelayUnavailable},
 		{"webrtc closed", wsrtc.ErrChannelClosed, FailureDirectUnavailable},
 		{"output busy", output.ErrBusy, FailureOutputBusy},
 		{"path error", &fs.PathError{Op: "open", Path: "x", Err: errors.New("io")}, FailureOutputFailed},

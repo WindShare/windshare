@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -47,6 +48,13 @@ func (failure *ReceiverJoinFailure) RetryEndpoints() []string {
 // session while this endpoint was racing its initial handshake. The endpoint
 // itself is healthy and transitions to demand-driven lane attachment.
 var errInitialHandshakeSuperseded = errors.New("initial relay handshake superseded")
+
+// errRelayLaneClosed covers a closed receiver lane whose connection recorded no
+// transport or relay-session failure (such as a local Channel.Close() or a test
+// stub without Err). Wrapping relayv2.ErrClosed keeps the failure retryable and
+// classified as relay_unavailable without claiming the relay sent a
+// SettlementNotice (relayv2.ErrSessionRetired).
+var errRelayLaneClosed = fmt.Errorf("relay lane closed: %w", relayv2.ErrClosed)
 
 func receiverEndpointRetryable(err error) bool {
 	if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok {
@@ -365,12 +373,19 @@ func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (uint32, R
 	return attempt, connection, err
 }
 
+// retiredLaneError names why a served lane ended. Explicit transport and
+// relay-session causes from connection.Err() (including link protocol
+// violations and relayv2.ErrSessionRetired from SettlementNotice) return
+// directly so they are never misclassified as BandwidthWaitError. Only a
+// causeless local close (such as egress-overflow teardown during relay
+// congestion) consults optional capacity-pressure evidence.
 func retiredLaneError(connection ReceiverConnection) error {
 	if err := connection.Err(); err != nil {
 		return err
 	}
-	if connection.Channel().State() == framechannel.Closed {
-		return framechannel.WithCapacityWait(connection.Channel(), errors.New("relay lane retired during capacity wait"))
+	channel := connection.Channel()
+	if channel.State() == framechannel.Closed {
+		return framechannel.WithCapacityWait(channel, errRelayLaneClosed)
 	}
 	return nil
 }

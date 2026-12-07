@@ -21,6 +21,9 @@ func TestSealCancelsAdmissionsAndCloseJoinsTheirCleanup(t *testing.T) {
 		if !gate.Seal() || gate.Seal() {
 			t.Fatal("sealing did not choose exactly one shutdown owner")
 		}
+		if !errors.Is(ctx.Err(), context.Canceled) || caller.Err() != nil {
+			t.Fatal("sealing must synchronously cancel admitted work before returning without canceling its caller")
+		}
 		if late, end, admitted := gate.Begin(caller); admitted || late != nil || end != nil {
 			t.Fatal("sealed gate admitted new work")
 		}
@@ -29,9 +32,6 @@ func TestSealCancelsAdmissionsAndCloseJoinsTheirCleanup(t *testing.T) {
 			go func() { gate.Close(); closed <- struct{}{} }()
 		}
 		synctest.Wait()
-		if !errors.Is(ctx.Err(), context.Canceled) || caller.Err() != nil {
-			t.Fatal("sealing must cancel admitted work without canceling its caller")
-		}
 		if len(closed) != 0 {
 			t.Fatal("close returned before admitted work released its resources")
 		}

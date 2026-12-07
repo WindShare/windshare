@@ -121,6 +121,31 @@ func TestRelayRecoverySeparatesNonTerminalReasonsFromTerminalAdvice(t *testing.T
 		t.Fatalf("terminal recovery line omitted actionable advice: %q", terminal)
 	}
 
+	terminalWithBandwidth := lineText(formatRelayRecovery(engine.RelayRecovery{
+		Origin:     origin,
+		Attempt:    1,
+		State:      engine.RelayRecoveryFailed,
+		Terminal:   true,
+		WaitReason: engine.RelayWaitBandwidth,
+		Failure:    &denied,
+	}, SelectSymbols(false)))
+	if strings.Contains(terminalWithBandwidth, "resume automatically") ||
+		!strings.Contains(terminalWithBandwidth, "Relay recovery needs attention") {
+		t.Fatalf("terminal recovery line must not claim automatic bandwidth resume: %q", terminalWithBandwidth)
+	}
+
+	succeededWithBandwidth := lineText(formatRelayRecovery(engine.RelayRecovery{
+		Origin:     origin,
+		Attempt:    2,
+		Generation: 2,
+		State:      engine.RelayRecoverySucceeded,
+		WaitReason: engine.RelayWaitBandwidth,
+	}, SelectSymbols(false)))
+	if strings.Contains(succeededWithBandwidth, "resume automatically") ||
+		!strings.Contains(succeededWithBandwidth, "Relay connection restored") {
+		t.Fatalf("succeeded recovery line must not render bandwidth wait: %q", succeededWithBandwidth)
+	}
+
 	harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
 	harness.renderer.RenderWarning(engine.Failure{Code: engine.FailureRelayNotFound, RetryAfter: 5 * time.Second})
 	warning := harness.buffer.String()

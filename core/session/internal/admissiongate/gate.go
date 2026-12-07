@@ -9,11 +9,11 @@ import (
 // Gate's zero value admits work. Sealing is permanent; role-specific shutdown
 // and the lifetime of resources transferred by admitted work remain with the owner.
 type Gate struct {
-	mu       sync.Mutex
-	sealed   bool
-	lifetime context.Context
-	cancel   context.CancelFunc
-	pending  sync.WaitGroup
+	mu      sync.Mutex
+	sealed  bool
+	nextID  uint64
+	cancels map[uint64]context.CancelFunc
+	pending sync.WaitGroup
 }
 
 // Begin borrows the caller's context without making it the gate's lifetime.
@@ -22,30 +22,35 @@ func (gate *Gate) Begin(caller context.Context) (context.Context, func(), bool) 
 	if gate == nil || caller == nil {
 		return nil, nil, false
 	}
+	ctx, cancel := context.WithCancel(caller)
 	gate.mu.Lock()
 	if gate.sealed {
 		gate.mu.Unlock()
+		cancel()
 		return nil, nil, false
 	}
-	if gate.lifetime == nil {
-		gate.lifetime, gate.cancel = context.WithCancel(context.Background())
+	if gate.cancels == nil {
+		gate.cancels = make(map[uint64]context.CancelFunc)
 	}
+	gate.nextID++
+	id := gate.nextID
+	gate.cancels[id] = cancel
 	// Admission and sealing share the lock so Close cannot race a late Add.
 	gate.pending.Add(1)
-	lifetime := gate.lifetime
 	gate.mu.Unlock()
 
-	ctx, cancel := context.WithCancel(caller)
-	stopLifetime := context.AfterFunc(lifetime, cancel)
 	return ctx, sync.OnceFunc(func() {
-		stopLifetime()
+		gate.mu.Lock()
+		delete(gate.cancels, id)
+		gate.mu.Unlock()
 		cancel()
 		gate.pending.Done()
 	}), true
 }
 
-// Seal rejects new work and cancels admitted work without waiting for cleanup.
-// Only the first caller returns true, allowing one owner to initiate shutdown.
+// Seal rejects new work and synchronously cancels all admitted contexts before
+// returning, without waiting for admitted cleanup. Only the first caller
+// returns true, allowing one owner to initiate shutdown.
 func (gate *Gate) Seal() bool {
 	if gate == nil {
 		return false
@@ -56,11 +61,14 @@ func (gate *Gate) Seal() bool {
 		return false
 	}
 	gate.sealed = true
-	if gate.cancel != nil {
-		gate.cancel()
-		gate.lifetime = nil
-		gate.cancel = nil
+	// Cancel each admitted context directly under the lock rather than via
+	// context.AfterFunc so callers returning from Seal (including reentrant
+	// BeginClose callbacks) immediately observe ctx.Err() != nil without a
+	// goroutine scheduling race.
+	for _, cancel := range gate.cancels {
+		cancel()
 	}
+	gate.cancels = nil
 	return true
 }
 

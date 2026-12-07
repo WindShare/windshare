@@ -633,8 +633,10 @@ func translateReceiverRecovery(value relayset.ReceiverRecoveryObservation) (Rela
 		return RelayRecovery{}, false
 	}
 	waitReason := RelayWaitConnection
-	if _, waiting := errors.AsType[*framechannel.BandwidthWaitError](value.Err); waiting {
-		waitReason = RelayWaitBandwidth
+	if value.Phase == relayset.ReceiverRecoveryWaiting || value.Phase == relayset.ReceiverRecoveryRetrying {
+		if _, waiting := errors.AsType[*framechannel.BandwidthWaitError](value.Err); waiting {
+			waitReason = RelayWaitBandwidth
+		}
 	}
 	return RelayRecovery{
 		Origin:            origin,

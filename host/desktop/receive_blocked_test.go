@@ -383,6 +383,9 @@ func TestUnownedFailedAttemptDefersToRunningAndResumableRetainedOps(t *testing.T
 		}
 		return hasFailed && hasRet
 	})
+	mu.Lock()
+	startsBeforePromote := len(startedReqs)
+	mu.Unlock()
 	if res := app.execute(Request{
 		ID: "6", Command: "receive_download", OperationID: "dl-resumable-2",
 		Receive: &ReceiveInput{SessionID: sid, Destination: destRoot, SelectionMode: "paths", Paths: []string{"resumable-dir"}},
@@ -390,6 +393,12 @@ func TestUnownedFailedAttemptDefersToRunningAndResumableRetainedOps(t *testing.T
 		t.Fatalf("promote resumable over unowned failed attempt: %+v", res.Error)
 	}
 	promotedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		mu.Lock()
+		started := len(startedReqs)
+		mu.Unlock()
+		if started <= startsBeforePromote {
+			return false
+		}
 		hasPromoted := false
 		for _, r := range s.Receives {
 			if r.OperationID == "dl-resumable" {
@@ -407,8 +416,12 @@ func TestUnownedFailedAttemptDefersToRunningAndResumableRetainedOps(t *testing.T
 		}
 	}
 	mu.Lock()
-	lastReq := startedReqs[len(startedReqs)-1]
+	startCount := len(startedReqs)
+	lastReq := startedReqs[startCount-1]
 	mu.Unlock()
+	if startCount != startsBeforePromote+1 {
+		t.Fatalf("startReceive calls = %d, want %d", startCount, startsBeforePromote+1)
+	}
 	if lastReq.Admission != engine.ReceiveResumeExisting || lastReq.OperationID != resumableOp {
 		t.Fatalf("promoted request = %+v, want ReceiveResumeExisting for %x", lastReq, resumableOp.Bytes())
 	}

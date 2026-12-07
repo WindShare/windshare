@@ -3,6 +3,7 @@ package osfs
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -81,6 +82,25 @@ type selectedLinkResolution struct {
 	identity    sourceObjectIdentity
 	kind        sourceEntryKind
 	audit       sourceEntryAudit
+}
+
+// readDirectoryEntries wraps handle.ReadDir and translates Go's leaked
+// internal/poll.ErrFileClosing on Unix/Darwin closed handles into fs.ErrClosed.
+// Unlike Read/Stat/Close, Go's os/dir_unix.go and os/dir_darwin.go construct
+// PathError directly without File.wrapErr, leaving closed-handle ReadDir errors
+// unmatched by fs.ErrClosed (which would otherwise default to TransientIO).
+func readDirectoryEntries(handle *os.File, count int) ([]fs.DirEntry, error) {
+	entries, err := handle.ReadDir(count)
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, fs.ErrClosed) || handle == nil {
+		return entries, err
+	}
+	// Probe only on the error path: File.Stat passes through File.wrapErr,
+	// turning poll.ErrFileClosing into fs.ErrClosed inside fd.incref without
+	// issuing a syscall when the descriptor is already closed on Unix/Darwin.
+	if _, statErr := handle.Stat(); errors.Is(statErr, fs.ErrClosed) {
+		return entries, &fs.PathError{Op: "readdirent", Path: handle.Name(), Err: fs.ErrClosed}
+	}
+	return entries, err
 }
 
 // classifyDirectoryScanError classifies directory-level scan failures using
