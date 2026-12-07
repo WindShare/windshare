@@ -3,12 +3,15 @@ package receiversession
 import (
 	"context"
 	"errors"
+	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/session/sendersession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type provisionalTestChannel struct {
@@ -116,5 +119,59 @@ func TestProvisionalTransportLaneConfirmationAndRollback(t *testing.T) {
 				t.Fatalf("lane count = %d, want %d", sender.AttachedLanes(), want)
 			}
 		})
+	}
+}
+
+type pressureRelayTestChannel struct {
+	protocolsession.FrameChannel
+	wait      time.Duration
+	clearance chan struct{}
+}
+
+func (c *pressureRelayTestChannel) CapacityWait() time.Duration        { return c.wait }
+func (c *pressureRelayTestChannel) CapacityCleared() bool              { return false }
+func (c *pressureRelayTestChannel) CapacityClearance() <-chan struct{} { return c.clearance }
+
+func TestAttachedSecondaryRelayLanePreservesCapacityPressure(t *testing.T) {
+	fixture := newVerticalFixture(t)
+	sender, receiver := connectVerticalPair(t, fixture.senderFactory, fixture.receiverFactory)
+	defer sender.Close()
+	defer receiver.Close()
+
+	grant := mustRequestLane(t, receiver)
+	senderBase, receiverBase := newMemoryChannelPair()
+	defer senderBase.Close()
+	defer receiverBase.Close()
+
+	clearance := make(chan struct{})
+	receiverChannel := &pressureRelayTestChannel{
+		FrameChannel: receiverBase,
+		wait:         15 * time.Second,
+		clearance:    clearance,
+	}
+
+	admitErr := make(chan error, 1)
+	go func() {
+		_, err := fixture.senderFactory.AdmitChannel(t.Context(), senderBase)
+		admitErr <- err
+	}()
+	settlement, err := receiver.AttachLane(t.Context(), grant, receiverChannel, transferlanes.RouteRelay)
+	if err != nil || settlement.LaneInstallation != LaneInstalled {
+		t.Fatalf("AttachLane = (%+v, %v), want installed", settlement, err)
+	}
+	if err := <-admitErr; err != nil {
+		t.Fatalf("sender AdmitChannel: %v", err)
+	}
+
+	classified := receiver.core.ClassifyLaneWait(settlement.Lane, contentflow.ErrBlockResponseInactivity)
+	wait, ok := errors.AsType[*framechannel.BandwidthWaitError](classified)
+	if !ok {
+		t.Fatalf("ClassifyLaneWait on secondary attached lane = %T (%v), want *BandwidthWaitError", classified, classified)
+	}
+	if wait.RetryAfter != 15*time.Second || wait.Pressure != receiverChannel {
+		t.Fatalf("wait = (retry=%v, pressure=%#v), want (15s, receiverChannel)", wait.RetryAfter, wait.Pressure)
+	}
+	if wait.Pressure.CapacityClearance() != clearance {
+		t.Fatal("secondary attached relay lane lost CapacityClearance signal")
 	}
 }

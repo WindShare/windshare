@@ -1,6 +1,7 @@
 package framechannel
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -65,5 +66,88 @@ func TestClassifiedSendFailureCannotBeReclassified(t *testing.T) {
 	rejected := RejectSend(cause)
 	if got := RetireSend(rejected); got != rejected || SendDispositionOf(got) != SendRejected {
 		t.Fatalf("rejection was reclassified: %v disposition=%d", got, SendDispositionOf(got))
+	}
+}
+
+type stubCapabilityChannel struct {
+	controlCalls int
+}
+
+func (*stubCapabilityChannel) Send(context.Context, Frame) error         { return nil }
+func (*stubCapabilityChannel) SendTerminal(context.Context, Frame) error { return nil }
+func (*stubCapabilityChannel) Recv() <-chan Frame                        { return nil }
+func (*stubCapabilityChannel) State() ChannelState                       { return Open }
+func (*stubCapabilityChannel) Close() error                              { return nil }
+
+func (c *stubCapabilityChannel) SendControl(context.Context, Frame) error {
+	c.controlCalls++
+	return nil
+}
+
+type unwrappingStubChannel struct {
+	Channel
+}
+
+func (w *unwrappingStubChannel) Unwrap() Channel {
+	if w == nil {
+		return nil
+	}
+	return w.Channel
+}
+
+type shadowingControlWrapper struct {
+	Channel
+	controlCalls int
+}
+
+func (w *shadowingControlWrapper) Unwrap() Channel { return w.Channel }
+func (w *shadowingControlWrapper) SendControl(context.Context, Frame) error {
+	w.controlCalls++
+	return nil
+}
+
+type opaqueSendWrapper struct {
+	Channel
+}
+
+type nonComparableCyclicWrapper struct {
+	Channel
+	tag []byte
+}
+
+func (w nonComparableCyclicWrapper) Unwrap() Channel { return w }
+
+func TestResolveWalksUnwrapperChainAndRespectsBoundaries(t *testing.T) {
+	base := &stubCapabilityChannel{}
+	nested := &unwrappingStubChannel{Channel: &unwrappingStubChannel{Channel: base}}
+	resolved, ok := Resolve[ControlSender](nested)
+	if !ok || resolved != base {
+		t.Fatalf("Resolve(nested) = (%v, %v), want base", resolved, ok)
+	}
+
+	shadow := &shadowingControlWrapper{Channel: nested}
+	outerWrapped := &unwrappingStubChannel{Channel: shadow}
+	resolved, ok = Resolve[ControlSender](outerWrapped)
+	if !ok || resolved != shadow {
+		t.Fatalf("Resolve(shadow) = (%v, %v), want outer shadow", resolved, ok)
+	}
+
+	opaque := &unwrappingStubChannel{Channel: &opaqueSendWrapper{Channel: base}}
+	if got, ok := Resolve[ControlSender](opaque); ok || got != nil {
+		t.Fatalf("Resolve bypassed non-unwrapping wrapper: (%v, %v)", got, ok)
+	}
+
+	var typedNil *unwrappingStubChannel
+	for name, candidate := range map[string]any{
+		"nil":            nil,
+		"typed nil":      typedNil,
+		"nil inner":      &unwrappingStubChannel{},
+		"cyclic wrapper": nonComparableCyclicWrapper{Channel: &opaqueSendWrapper{}, tag: []byte("non-comparable")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, ok := Resolve[ControlSender](candidate); ok || got != nil {
+				t.Fatalf("Resolve(%s) = (%v, %v), want (nil, false)", name, got, ok)
+			}
+		})
 	}
 }

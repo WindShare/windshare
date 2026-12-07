@@ -103,6 +103,8 @@ func (s *SendCapacity) reserve(stop <-chan struct{}, check func() error, bytes u
 	}
 }
 
+var _ framechannel.ControlSender = (*Channel)(nil)
+
 // SendControl borrows the shared control reserve without changing wire ordering.
 func (c *Channel) SendControl(ctx context.Context, frame framechannel.Frame) error {
 	return c.send(ctx, frame, true)

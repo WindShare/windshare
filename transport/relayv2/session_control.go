@@ -14,6 +14,8 @@ var closedCapacityClearance = func() chan struct{} {
 	return ch
 }()
 
+var _ framechannel.CapacityPressure = (*Channel)(nil)
+
 // CapacityWait retains pressure briefly across local retirement so a completed
 // handshake timeout can still be classified by its recovery owner.
 func (c *Channel) CapacityWait() time.Duration {

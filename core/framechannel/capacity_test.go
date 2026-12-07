@@ -55,3 +55,28 @@ func TestCapacityEvidenceNeverReclassifiesCancellationOrTransportFailure(t *test
 		}
 	}
 }
+
+type capacityStubChannel struct {
+	*stubCapabilityChannel
+	*capacityEvidence
+}
+
+func TestWithCapacityWaitResolvesUnderlyingPressureAcrossWrappers(t *testing.T) {
+	clearance := make(chan struct{})
+	base := &capacityStubChannel{
+		stubCapabilityChannel: &stubCapabilityChannel{},
+		capacityEvidence:      &capacityEvidence{remaining: 12 * time.Second, clearance: clearance},
+	}
+	wrapped := &unwrappingStubChannel{Channel: &unwrappingStubChannel{Channel: base}}
+	classified := WithCapacityWait(wrapped, context.DeadlineExceeded)
+	wait, ok := errors.AsType[*BandwidthWaitError](classified)
+	if !ok {
+		t.Fatalf("WithCapacityWait(wrapped) = %T (%v), want *BandwidthWaitError", classified, classified)
+	}
+	if wait.RetryAfter != 12*time.Second || wait.Pressure != base {
+		t.Fatalf("wait = (retry=%v, pressure=%#v), want (12s, base)", wait.RetryAfter, wait.Pressure)
+	}
+	if wait.Pressure.CapacityClearance() != clearance {
+		t.Fatal("wrapped capacity pressure lost clearance channel")
+	}
+}
